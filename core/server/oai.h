@@ -55,7 +55,7 @@ ApiError err_overloaded(const std::string& why);
 
 /* ================================================================== a parsed request */
 
-enum class Endpoint { Chat, Completion, Embedding };
+enum class Endpoint { Chat, Completion, Embedding, Messages };
 
 struct PromptInput {
     std::vector<int32_t> tokens;
@@ -228,6 +228,10 @@ struct ChoiceOut {
     std::string   text;          /* raw generated text */
     ParsedMessage msg;           /* chat: content / reasoning / tool_calls after parsing */
     Finish        finish = Finish::None;
+    /* The stop string the generation ended on, when it ended on one: the text was cut at its
+     * start, so the choice no longer holds it and the endpoint that reports it (Anthropic's
+     * `stop_sequence`) needs it carried here. "" when the choice ended any other way. */
+    std::string   stop_str;
     std::vector<LogprobEntry> logprobs;
 };
 
@@ -290,34 +294,76 @@ std::string chat_usage_chunk(const OaiRequest& r, const UsageOut& u,
 /* The `timings` object, for a stream's final chunks. */
 json timings_json(const TimingsOut& t);
 
+/* The SSE terminator and the OpenAI refusal event, declared before the streams: the base class
+ * below answers a failure after the headers are gone with it. */
+extern const char* const SSE_DONE;
+std::string sse_event(const std::string& json_text);
+std::string sse_error(const ApiError& e);
+
 /* ================================================================== streaming
  *
  * One of these per choice. It feeds the generated text to the choice's reply reader as it grows
- * and forwards each increment the reader completes as an SSE chunk. The reader never revises
- * what it has delivered, so nothing here diffs, holds back or reconciles: a delta is the next
- * piece of the answer, and the chunks a client concatenates are the answer the buffered path
- * returns.
+ * and forwards each increment the reader completes in the wire format of the endpoint it serves.
+ * The reader never revises what it has delivered, so nothing here diffs, holds back or
+ * reconciles: a delta is the next piece of the answer, and what the client reassembles from the
+ * stream is the answer the buffered path returns.
+ *
+ * The base is the seam the generation machinery talks to; the OpenAI and Anthropic formats are
+ * the two concrete spellings of it (ChatDeltaStream, AnthDeltaStream). What the reader completes
+ * is format-independent -- text, reasoning, calls -- so both streams read the same increments
+ * and only their wire differs, which is what keeps the two endpoints answering the same
+ * generation identically.
  */
-class ChatDeltaStream {
+class DeltaStream {
+public:
+    virtual ~DeltaStream() = default;
+
+    /* The opener before any content: whatever the endpoint's clients expect to see first. */
+    virtual std::string first_chunk() = 0;
+
+    /* Feed the text generated since the last push; returns zero or more stream events.
+     * `is_final` says the generation is over, which resolves whatever the reader was holding. */
+    virtual std::string push(std::string_view appended, bool is_final) = 0;
+
+    /* The choice's terminating event(s). `stop_sequence` is the stop string the generation
+     * ended on, null for none; `completion_tokens` the choice's produced count; `t` this
+     * choice's `timings` when valid, null for none. */
+    virtual std::string final_chunk(Finish f, const char* stop_sequence, int64_t completion_tokens,
+                                    const TimingsOut* t) = 0;
+
+    /* What the whole generation parsed to -- the non-streaming shape. Complete once push has
+     * been called with is_final. */
+    virtual const ParsedMessage& parsed() const = 0;
+
+    /* The choice's outcome once the reply has been read: a stop that produced complete calls is
+     * a tool call, and no more. */
+    virtual Finish adjusted_finish(Finish f) const = 0;
+
+    /* The wire for a failure after the stream's headers are already gone: the event a client
+     * reading this stream recognises as a refusal. */
+    virtual std::string error_event(const ApiError& e) { return sse_error(e); }
+};
+
+class ChatDeltaStream : public DeltaStream {
 public:
     ChatDeltaStream(const OaiRequest& r, int index, const IReplyParser* parser);
 
     /* The `role: assistant` opener OpenAI clients expect before any content. */
-    std::string first_chunk();
+    std::string first_chunk() override;
 
     /* Feed the text generated since the last push; returns zero or more SSE `data:` lines.
      * `is_final` says the generation is over, which resolves whatever the reader was holding. */
-    std::string push(std::string_view appended, bool is_final);
+    std::string push(std::string_view appended, bool is_final) override;
 
     /* The terminating chunk carrying finish_reason, and this choice's `timings` when they are
      * valid -- on the final chunk whether or not the request asked for a usage chunk, as
      * llama.cpp sends them. The usage chunk is the stream's, not the choice's: chat_usage_chunk. */
-    std::string final_chunk(Finish f, const TimingsOut& t = TimingsOut());
+    std::string final_chunk(Finish f, const char*, int64_t, const TimingsOut* t) override;
 
     /* What the whole generation parsed to -- the non-streaming shape. Complete once push has
      * been called with is_final. */
-    const ParsedMessage& parsed() const { return last_; }
-    Finish adjusted_finish(Finish f) const;
+    const ParsedMessage& parsed() const override { return last_; }
+    Finish adjusted_finish(Finish f) const override;
 
 private:
     std::string chunk(json delta, const char* finish_reason, const TimingsOut* t = nullptr);
@@ -333,14 +379,23 @@ private:
     std::vector<ReplyDelta>  ev_;
 };
 
-/* The SSE terminator. Written once at the end of every stream, including a failed one, because a
- * client blocked on the reader has no other way to learn the stream is over. */
-extern const char* const SSE_DONE;
-
-std::string sse_event(const std::string& json_text);
-std::string sse_error(const ApiError& e);
-
 /* ================================================================== small shared helpers */
+
+/* Typed getters that refuse rather than coerce: clients that send "0.7" as a string are sending
+ * a bug, and silently accepting it hides it until the day the string is "warm". Shared by the
+ * OpenAI and Anthropic parsers, because the two must refuse the same malformations the same way. */
+bool get_num(const json& b, const char* k, double* out, ApiError* err);
+bool get_int(const json& b, const char* k, int64_t* out, ApiError* err);
+bool get_bool(const json& b, const char* k, bool* out, ApiError* err);
+bool get_str(const json& b, const char* k, std::string* out, ApiError* err);
+
+/* The body of every generation endpoint: one JSON object, parsed into a bounded tree. */
+int parse_request_object(const std::string& body, const OaiLimits& lim, json* b, ApiError* err);
+
+/* The choice's outcome once its reply has been read: a stop that produced complete calls is a
+ * tool call, and a stop that produced half a call is the stop it was. One definition for the
+ * two wire formats, because the reading is the same and only the words differ. */
+Finish finish_from_parsed(Finish f, const ParsedMessage& m);
 
 std::string base64_encode(const void* data, size_t len);
 bool        base64_decode(const std::string& in, std::vector<uint8_t>* out);

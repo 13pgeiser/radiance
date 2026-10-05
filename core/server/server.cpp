@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include <cstdio>
+#include "anth.h"
 #include "json_partial.h"
 #include "rad_internal.h"
 
@@ -18,7 +19,7 @@ namespace server {
 struct Server::Generation {
     std::shared_ptr<Sink>         sink;
     std::unique_ptr<IDetokenizer> detok;
-    std::unique_ptr<ChatDeltaStream> delta;   /* chat streaming only */
+    std::unique_ptr<DeltaStream>  delta;   /* chat and messages streaming only */
     uint64_t    id = 0;
     int         index = 0;
     int         prompt_index = 0;
@@ -31,6 +32,9 @@ struct Server::Generation {
     bool        closed = false;      /* the server has decided this choice is over */
     size_t      scanned = 0;         /* how far the stop-string scan has reached */
     size_t      stop_cut = std::string::npos;
+    /* The stop string the generation ended on, when it ended on one. The scan below finds it;
+     * the path the decoder itself reports a stop cannot say WHICH, and leaves this empty. */
+    std::string stop_str;
     size_t      emitted = 0;         /* streaming: text already handed to the delta stream */
     bool        retired = false;     /* reap() has been said for this id, at most once */
 };
@@ -120,6 +124,7 @@ void Server::drain_graveyard(int timeout_ms) {
  * neither is worth a 405 on a health probe. */
 void Server::register_routes() {
     router_.post("/v1/chat/completions", [this](const HttpRequest& q) { return handle_chat(q); });
+    router_.post("/v1/messages",         [this](const HttpRequest& q) { return handle_messages(q); });
     router_.post("/v1/completions",      [this](const HttpRequest& q) { return handle_completion(q); });
     router_.post("/v1/embeddings",       [this](const HttpRequest& q) { return handle_embeddings(q); });
     router_.get ("/v1/models",           [this](const HttpRequest& q) { return handle_models(q); });
@@ -256,7 +261,8 @@ static std::string from_peer(const std::string& peer) {
     return peer.empty() ? std::string() : " from " + peer;
 }
 
-HttpResponse Server::error_response(const ApiError& e, const std::string& peer) {
+HttpResponse Server::error_response(const ApiError& e, const std::string& peer,
+                                    bool anthropic) {
     metrics_.observe_http(e.status);
     /* A refusal is the line the operator is looking for when a client says "rejected": the
      * status, the type, the message, and who asked. 4xx is the client's doing and said at info;
@@ -267,7 +273,8 @@ HttpResponse Server::error_response(const ApiError& e, const std::string& peer) 
     else
         RAD_INFO("req refused%s -> %d %s: %s", from_peer(peer).c_str(), e.status, e.type.c_str(),
                  e.message.c_str());
-    HttpResponse r = HttpResponse::json_body(e.status, e.dump());
+    HttpResponse r = HttpResponse::json_body(
+        e.status, anthropic ? anthropic_error_body(e) : e.dump());
     if (e.status == 429) r.set_header("Retry-After", std::to_string(opt_.retry_after_s));
     return r;
 }
@@ -277,8 +284,11 @@ HttpResponse Server::error_response(const ApiError& e, const std::string& peer) 
 void Server::log_admitted(const OaiRequest& r) const {
     int64_t n_prompt = 0;
     for (const auto& p : r.prompts) n_prompt += (int64_t)p.tokens.size();
-    const char* kind = r.endpoint == Endpoint::Chat ? "chat" : "completion";
-    if (r.endpoint == Endpoint::Chat)
+    const bool chatlike = r.endpoint == Endpoint::Chat || r.endpoint == Endpoint::Messages;
+    const char* kind =
+        r.endpoint == Endpoint::Chat ? "chat" :
+        r.endpoint == Endpoint::Messages ? "messages" : "completion";
+    if (chatlike)
         RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
                  r.model.c_str(), r.n_messages, r.n_tools, (long long)n_prompt, r.n,
@@ -434,8 +444,10 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
             for (const auto& s : r.stop) {
                 if (s.empty()) continue;
                 size_t at = g.text.find(s, start);
-                if (at != std::string::npos && (g.stop_cut == std::string::npos || at < g.stop_cut))
+                if (at != std::string::npos && (g.stop_cut == std::string::npos || at < g.stop_cut)) {
                     g.stop_cut = at;
+                    g.stop_str = s;
+                }
             }
             g.scanned = g.text.size();
             if (g.stop_cut != std::string::npos) {
@@ -630,9 +642,10 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
         ChoiceOut c;
         c.index = g.index;
         c.finish = g.finish;
+        c.stop_str = g.stop_str;
         c.logprobs = std::move(g.logprobs);
 
-        if (r.endpoint == Endpoint::Chat) {
+        if (r.endpoint == Endpoint::Chat || r.endpoint == Endpoint::Messages) {
             /* Parse whenever there is a parser, not only when tools were sent: the same parser
              * separates the reasoning block from the answer, and a request with no tools still
              * wants `reasoning_content` split out rather than glued to the front of the reply.
@@ -659,7 +672,11 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
             } else {
                 c.msg.content = g.text;
             }
-            for (auto& tc : c.msg.tool_calls) if (tc.id.empty()) tc.id = random_id("call_");
+            /* The id the wire gives a call: the endpoint's own prefix, the one its clients
+             * expect to see back in a tool result. */
+            const char* call_prefix =
+                r.endpoint == Endpoint::Messages ? "toolu_" : "call_";
+            for (auto& tc : c.msg.tool_calls) if (tc.id.empty()) tc.id = random_id(call_prefix);
         } else {
             c.text = r.echo ? r.prompts[g.prompt_index].text + g.text : g.text;
         }
@@ -691,9 +708,13 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     release(r.n_choices());
 
     const TimingsOut timings = timings_of(gens);
-    std::string body = r.endpoint == Endpoint::Chat
-                           ? chat_completion_body(r, choices, usage, timings)
-                           : text_completion_body(r, choices, usage, timings);
+    std::string body;
+    if (r.endpoint == Endpoint::Messages)
+        body = messages_body(r, choices, usage, timings);
+    else if (r.endpoint == Endpoint::Chat)
+        body = chat_completion_body(r, choices, usage, timings);
+    else
+        body = text_completion_body(r, choices, usage, timings);
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, std::move(body));
 }
@@ -728,9 +749,16 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
         release(r.n_choices());
         return error_response(err, req.peer);
     }
-    if (st->r.endpoint == Endpoint::Chat)
+    if (st->r.endpoint == Endpoint::Chat) {
         for (auto& g : st->gens)
             g.delta.reset(new ChatDeltaStream(st->r, g.index, st->r.reply_parser.get()));
+    } else if (st->r.endpoint == Endpoint::Messages) {
+        for (auto& g : st->gens)
+            g.delta.reset(new AnthDeltaStream(
+                st->r, st->r.reply_parser.get(),
+                (int64_t)st->r.prompts[(size_t)g.prompt_index].tokens.size(),
+                g.sink->n_cached()));
+    }
 
     HttpResponse res;
     res.status = 200;
@@ -749,7 +777,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
 
         if (!st->opened) {
             st->opened = true;
-            if (st->r.endpoint == Endpoint::Chat) {
+            if (st->r.endpoint == Endpoint::Chat || st->r.endpoint == Endpoint::Messages) {
                 for (auto& g : st->gens) out += g.delta->first_chunk();
             } else if (st->r.echo) {
                 /* `echo`, ON THE STREAMING PATH. The buffered path applies it by prepending the
@@ -792,7 +820,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                 if (safe <= g.emitted) continue;
             }
 
-            if (st->r.endpoint == Endpoint::Chat) {
+            if (st->r.endpoint == Endpoint::Chat || st->r.endpoint == Endpoint::Messages) {
                 /* Only what is new: the reader keeps its own place in the reply, which is what
                  * makes a long reply cost its length rather than its length squared. */
                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
@@ -812,8 +840,10 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                  * usage chunk still has them, as llama.cpp sends them. */
                 const Sink* one = g.sink.get();
                 const TimingsOut gt = timings_of(&one, 1);
-                if (st->r.endpoint == Endpoint::Chat) {
-                    out += g.delta->final_chunk(g.finish, gt);
+                if (st->r.endpoint == Endpoint::Chat || st->r.endpoint == Endpoint::Messages) {
+                    /* The stop string rides the final chunk for the endpoint that reports it;
+                     * the OpenAI one does not, and its shape has no room for it either. */
+                    out += g.delta->final_chunk(g.finish, g.stop_str.c_str(), u.completion, &gt);
                     Finish adj = g.delta->adjusted_finish(g.finish);
                     if (adj == Finish::Error || adj == Finish::Cancelled) overall = adj;
                     else if (adj == Finish::ToolCalls) overall = adj;
@@ -829,7 +859,9 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                     e.status = 500;
                     e.type = "internal_server_error";
                     e.message = engine_failure(*g.sink);
-                    out += sse_error(e);
+                    /* The event in the wire's own shape: an OpenAI client reads a data: line,
+                     * an Anthropic one an error event. */
+                    out += g.delta ? g.delta->error_event(e) : sse_error(e);
                 }
             }
             /* THE USAGE CHUNK. `stream_options.include_usage` is parsed and validated on both
@@ -846,7 +878,10 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                                                         : text_usage_chunk(st->r, u, t);
             }
 
-            out += SSE_DONE;
+            /* The OpenAI wire ends with a [DONE] sentinel. The Anthropic one ends with the
+             * message_stop final_chunk already sent, after which the client expects nothing,
+             * so a sentinel there is a line it has no rule for. */
+            if (st->r.endpoint != Endpoint::Messages) out += SSE_DONE;
             st->done_sent = true;
             self->record(st->r, st->gens, overall);
             self->retire(st->gens);
@@ -897,6 +932,30 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
         return error_response(err_overloaded(
             "the admission queue is full; retry after " + std::to_string(opt_.retry_after_s) +
             "s. The server refuses rather than queueing without bound"), req.peer);
+    }
+    log_admitted(r);
+    return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
+}
+
+/* The Anthropic endpoint, admitted like the OpenAI one. The parse is the translation; from the
+ * parsed request on, the generation machinery is the one it already runs. */
+HttpResponse Server::handle_messages(const HttpRequest& req) {
+    if (!deps_.sched || !deps_.tok)
+        return error_response(err_not_implemented("the server has no engine attached"), req.peer,
+                              true);
+
+    OaiRequest r;
+    ApiError err;
+    if (parse_messages_request(req.body, odeps_, lim_, &r, &err) < 0)
+        return error_response(err, req.peer, true);
+    r.peer = req.peer;
+
+    sweep_abandoned();
+    if (!admit(r.n_choices())) {
+        metrics_.observe_rejected();
+        return error_response(err_overloaded(
+            "the admission queue is full; retry after " + std::to_string(opt_.retry_after_s) +
+            "s. The server refuses rather than queueing without bound"), req.peer, true);
     }
     log_admitted(r);
     return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);

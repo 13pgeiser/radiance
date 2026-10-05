@@ -164,6 +164,7 @@ private:
     void register_routes();
 
     HttpResponse handle_chat(const HttpRequest& req);
+    HttpResponse handle_messages(const HttpRequest& req);
     HttpResponse handle_completion(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
     HttpResponse handle_models(const HttpRequest& req);
@@ -189,7 +190,9 @@ private:
     HttpResponse handle_stats(const HttpRequest& req);
     HttpResponse handle_graph(const HttpRequest& req);
 
-    HttpResponse error_response(const ApiError& e, const std::string& peer);
+    /* `anthropic` serves the refusal in the /v1/messages envelope: the same sentence, the
+     * status's own type word, the shape Anthropic clients read. */
+    HttpResponse error_response(const ApiError& e, const std::string& peer, bool anthropic = false);
     /* THE REQUEST LOG. One line when a request is admitted and one from record() when it ends,
      * at the info level, so `docker logs` answers "who asked what, how long, how did it end"
      * without the engine's own levels. The debug level adds the last user message's opening. */

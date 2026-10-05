@@ -234,7 +234,7 @@ Timing time_new(const Bench& b, const std::vector<std::string>& pieces, int reps
             server::ChatDeltaStream st(req, 0, &bridge);
             size_t n = st.first_chunk().size();
             for (const std::string& p : pieces) n += st.push(p, false).size();
-            n += st.final_chunk(server::Finish::Stop).size();
+            n += st.final_chunk(server::Finish::Stop, "", 0, nullptr).size();
             if (n == 0) std::fprintf(stderr, "no output\n");
         }
         best.sse = std::min(best.sse, since(t0));

@@ -270,8 +270,12 @@ int vet_keys(const json& body, Endpoint ep, ApiError* err) {
     return RAD_OK;
 }
 
-/* Typed getters that refuse rather than coerce: OpenAI clients that send "0.7" as a string are
- * sending a bug, and silently accepting it hides it until the day the string is "warm". */
+}  /* namespace */
+
+/* ================================================================== shared parsing */
+
+/* Typed getters that refuse rather than coerce: clients that send "0.7" as a string are sending
+ * a bug, and silently accepting it hides it until the day the string is "warm". */
 bool get_num(const json& b, const char* k, double* out, ApiError* err) {
     auto it = b.find(k);
     if (it == b.end() || it->is_null()) return true;
@@ -279,7 +283,7 @@ bool get_num(const json& b, const char* k, double* out, ApiError* err) {
     *out = it->get<double>();
     return true;
 }
-/* EVERY INTEGER FIELD THIS FILE READS IS STORED IN 32 BITS, so a value that does not fit is
+/* EVERY INTEGER FIELD READ THROUGH THIS IS STORED IN 32 BITS, so a value that does not fit is
  * refused here rather than narrowed at the call site. Narrowing is not a clamp: 2^32 becomes 0
  * and 2^31 becomes negative, and for `max_tokens` both of those read downstream as "no limit".
  * The unsigned branch matters too -- nlohmann keeps a literal above INT64_MAX as unsigned, and
@@ -313,7 +317,6 @@ bool get_str(const json& b, const char* k, std::string* out, ApiError* err) {
     return true;
 }
 
-
 /* The body of every generation endpoint: one JSON object, parsed into a bounded tree. */
 int parse_request_object(const std::string& body, const OaiLimits& lim, json* b, ApiError* err) {
     bool over = false, deep = false;
@@ -338,7 +341,15 @@ int parse_request_object(const std::string& body, const OaiLimits& lim, json* b,
     return RAD_OK;
 }
 
-}  /* namespace */
+/* The reading both wire formats share (oai.h). Only a complete call counts: a truncated
+ * arguments object reported as a tool call is a tool invoked with the wrong arguments. */
+Finish finish_from_parsed(Finish f, const ParsedMessage& m) {
+    if (f != Finish::Stop && f != Finish::StopString) return f;
+    if (m.tool_calls.empty()) return f;
+    for (const auto& tc : m.tool_calls)
+        if (tc.name.empty() || !json_complete(tc.arguments)) return f;
+    return Finish::ToolCalls;
+}
 
 /* ================================================================== sampling params */
 
@@ -2054,20 +2065,14 @@ std::string ChatDeltaStream::push(std::string_view appended, bool is_final) {
 }
 
 Finish ChatDeltaStream::adjusted_finish(Finish f) const {
-    if (f != Finish::Stop && f != Finish::StopString) return f;
-    if (last_.tool_calls.empty()) return f;
-    /* Only claim tool_calls if every call's arguments actually parse. A truncated arguments
-     * object reported as a tool call is a tool invoked with the wrong arguments (json_partial.h). */
-    for (const auto& tc : last_.tool_calls)
-        if (tc.name.empty() || !json_complete(tc.arguments)) return f;
-    return Finish::ToolCalls;
+    return finish_from_parsed(f, last_);
 }
 
-std::string ChatDeltaStream::final_chunk(Finish f, const TimingsOut& t) {
+std::string ChatDeltaStream::final_chunk(Finish f, const char*, int64_t, const TimingsOut* t) {
     /* The generation is over, so whatever the reader was holding is resolved now. A caller that
      * already said so gets nothing twice. */
     std::string out = push(std::string_view(), true);
-    out += chunk(json::object(), finish_reason_oai(adjusted_finish(f)), &t);
+    out += chunk(json::object(), finish_reason_oai(adjusted_finish(f)), t);
     return out;
 }
 

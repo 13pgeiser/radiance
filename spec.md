@@ -1542,6 +1542,21 @@ its state was seen before or not, and compiling happens where the request is adm
 a real `/v1/embeddings`, tool calls in and out, and a Prometheus `/metrics` endpoint with
 vLLM-compatible metric names so existing dashboards work unchanged.
 
+`/v1/messages` is the same generation in Anthropic's wire: the Anthropic Messages API, so a client
+that speaks it — Claude Code among them — runs against the engine with `ANTHROPIC_BASE_URL` pointed
+here and nothing else changed. The request is lowered to the OpenAI message shape this server
+already parses — tool_use to tool_calls, tool_result to a tool message, thinking to
+reasoning_content, system to a leading system message — and so goes through the same template,
+grammar and sampler as `/v1/chat/completions`; a request the template refuses is a 400 in the
+template's own words, in Anthropic's error envelope (`{"type":"error","error":{...}}`). The answer
+comes back as an Anthropic message: content blocks in the order the reply produced them, the
+`stop_reason` mapping (end_turn, tool_use, max_tokens, stop_sequence), and the usage split
+Anthropic keeps — `input_tokens` excluding what the cache supplied, `cache_read_input_tokens`
+apart. Streaming is Anthropic's event stream (message_start, content_block_* with indices over the
+whole message, message_delta, message_stop) rather than OpenAI's deltas and `[DONE]`. The
+`x-api-key` header is accepted alongside `Authorization: Bearer`, because that is the header the
+Anthropic clients send.
+
 Beside those, the operational set: `/health`, `/ping`, `/load`, `/version`, `/server_info`,
 `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`. Method spellings follow
 vLLM's, including the ones that look wrong — `/tokenize` and `/detokenize` are POST because their

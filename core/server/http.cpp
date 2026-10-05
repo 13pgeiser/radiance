@@ -352,7 +352,11 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     auto gate = [api_key, cors](const httplib::Request& hreq, httplib::Response& hres) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
-            hres.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+            /* x-api-key is how the Anthropic clients carry the credential; the anthropic-*
+             * headers are theirs to send and nothing here reads. */
+            hres.set_header("Access-Control-Allow-Headers",
+                            "Content-Type, Authorization, x-api-key, anthropic-version, "
+                            "anthropic-beta");
             hres.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         }
         /* THE PROBE PATHS ARE EXEMPT, AND THE DASHBOARD PAGE. A load balancer cannot carry a
@@ -364,16 +368,25 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
          * chat template. This does not. */
         const std::string& p = hreq.path;
         if (!api_key.empty() && p != "/health" && p != "/ping" && p != "/" && p != "/dashboard") {
+            /* THE CREDENTIAL IN EITHER OF THE TWO HEADERS THE API FAMILIES SEND. OpenAI clients
+             * carry it as a bearer token, Anthropic clients as x-api-key; the value is the same
+             * key in both, and which header it arrives in changes only the envelope the refusal
+             * below wears. */
             std::string got = hreq.get_header_value("Authorization");
             const std::string want = "Bearer " + api_key;
-            if (got != want) {
+            std::string xkey = hreq.get_header_value("x-api-key");
+            if (got != want && xkey != api_key) {
                 /* Said like every other refusal (Server::error_response), which this one never
-                 * reaches: the gate answers before the router does. */
+                 * reaches: the gate answers before the router does. The envelope follows the
+                 * path, for the same reason the handlers' do. */
                 RAD_INFO("req refused from %s:%d -> 401 authentication_error: invalid api key",
                          hreq.remote_addr.c_str(), hreq.remote_port);
                 hres.status = 401;
-                hres.set_content(error_body("authentication_error", "invalid api key"),
-                                 "application/json");
+                const char* body = p == "/v1/messages"
+                                       ? "{\"type\":\"error\",\"error\":{\"type\":\""
+                                         "authentication_error\",\"message\":\"invalid api key\"}}"
+                                       : error_body("authentication_error", "invalid api key").c_str();
+                hres.set_content(body, "application/json");
                 return false;
             }
         }
@@ -456,7 +469,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     svr.Options(".*", [cors](const httplib::Request&, httplib::Response& res) {
         if (cors) {
             res.set_header("Access-Control-Allow-Origin", "*");
-            res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+            res.set_header("Access-Control-Allow-Headers",
+                           "Content-Type, Authorization, x-api-key, anthropic-version, "
+                           "anthropic-beta");
             res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         }
         res.status = 204;

@@ -1017,6 +1017,7 @@ for a model that takes no images or video.
 | | |
 |---|---|
 | `POST /v1/chat/completions` | chat, with tools, reasoning and streaming |
+| `POST /v1/messages` | the same generation in Anthropic's wire — the Messages API, for the clients that speak it. See §5.10 |
 | `POST /v1/completions` | raw text completion |
 | `POST /v1/embeddings` | needs a model with an embedding head, else 501 |
 | `GET /v1/models`, `/v1/models/:id` | what is loaded |
@@ -1327,6 +1328,65 @@ When streaming, each choice's final chunk (the one with `finish_reason`) carries
 `timings`, whether or not the request asked for `stream_options.include_usage`. The usage chunk,
 when asked for, carries the request's. `/metrics` stays the aggregate surface (§6.3). It sums
 the same quantities over every request, so it cannot say which request they belong to.
+
+### 5.10 The Anthropic Messages API (`/v1/messages`)
+
+The same generation as `/v1/chat/completions`, in Anthropic's wire: the request is lowered to the
+message shape this server already parses — `tool_use` to tool calls, `tool_result` to a tool
+message, `thinking` to the reasoning block, `system` to a leading system message — so it goes
+through the same template, grammar and sampler. A request the template refuses is a 400 in the
+template's own words.
+
+```sh
+curl -s http://localhost:8000/v1/messages \
+  -H 'content-type: application/json' \
+  -H 'x-api-key: anything' \
+  -d '{
+    "model": "m",
+    "max_tokens": 200,
+    "messages": [{"role": "user", "content": "Explain merge sort briefly."}]
+  }' | jq '.content[0].text, .stop_reason, .usage'
+```
+
+The answer is an Anthropic message: `content` blocks in the order the reply produced them
+(`thinking`, `text`, `tool_use`), a `stop_reason` (`end_turn`, `tool_use`, `max_tokens`,
+`stop_sequence`), and the usage split Anthropic keeps — `input_tokens` excluding what the prefix
+cache supplied, `cache_read_input_tokens` apart, `cache_creation_input_tokens` zero because this
+server does not write cache entries. Refusals wear Anthropic's envelope too,
+`{"type":"error","error":{"type":...,"message":...}}`, so a client that reads `error.type` and
+`error.message` gets the words of the refusal either way.
+
+**From Claude Code.** Point it at the server and name the model it is served as:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8000
+export ANTHROPIC_API_KEY=local            # any value, unless the server runs with --api-key
+export ANTHROPIC_MODEL=qwen3.8-flash-next # the --served-model-name
+claude
+```
+
+`x-api-key` is accepted alongside `Authorization: Bearer` because that is the header the
+Anthropic clients send; with `--api-key`, it must equal it.
+
+**Request fields.** `model`, `messages`, `system`, `tools`, `tool_choice`, `stop_sequences`,
+`max_tokens` (required, ≥ 1), `temperature` ([0, 1]), `top_p`, `top_k`, `stream`, `thinking`,
+`speed` ("standard"). `thinking` maps onto the reasoning block: `{"type":"enabled",
+"budget_tokens": N}` needs `N ≥ 1024` and becomes `enable_thinking` with a
+`thinking_token_budget` (§5.2); `{"type":"adaptive"}` enables without a budget;
+`{"type":"disabled"}` turns it off. `tool_choice` "auto" and "none" work; "any" and a named tool
+are refused, for the reason §5.4 gives for `tool_choice: "required"` on the OpenAI side.
+`redacted_thinking` blocks are dropped — they carry no content the model can read back. Image
+blocks: a base64 source becomes the `data:` URL the engine decodes; a url source is a 400, for
+the reason the OpenAI side gives one — the server does not fetch remote URLs on a request's
+behalf.
+
+**Streaming** is Anthropic's event stream, not OpenAI's deltas: `message_start` (the message
+skeleton and the input half of the usage, read at stream open), `content_block_start` /
+`content_block_delta` / `content_block_stop` for each block it opens — the indices run over the
+whole message, so a reply that thinks, answers and calls a tool is blocks 0, 1 and 2 — then
+`message_delta` (the `stop_reason` and the output token count) and `message_stop`. There is no
+`[DONE]`. A tool call opens its block with the id and name the server minted — the model writes
+no ids — and its arguments then flow as `input_json_delta`.
 
 ## 6. Operate it
 

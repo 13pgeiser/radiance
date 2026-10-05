@@ -88,6 +88,10 @@ struct FakeChatTemplate : IChatTemplate {
      * reached the template rather than being dropped between the two. */
     mutable ChatRenderOptions last_opt;
     mutable int last_n_tools = 0;
+    /* What the last render SAW: the prompt as rendered, and how many tool messages the caller
+     * sent -- the only two things a conversion test can assert on after the fact. */
+    mutable std::string last_prompt;
+    mutable int last_tool_msgs = 0;
 
     int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
               ChatRender* out, std::string* why) const override {
@@ -100,18 +104,26 @@ struct FakeChatTemplate : IChatTemplate {
             return RAD_E_UNSUPPORTED;
         }
         std::string s;
+        int tool_msgs = 0;
         if (!tools.empty()) s += "[tools:" + std::to_string(tools.size()) + "]";
         if (!opt.enable_thinking) s += "[nothink]";
         for (const auto& kv : opt.template_kwargs) s += "[" + kv.first + "=" + kv.second + "]";
         for (const auto& m : messages) {
-            s += "<" + m.value("role", std::string("?")) + ">";
-            const auto& c = m.at("content");
-            if (c.is_string()) s += c.get<std::string>();
-            else for (const auto& p : c) if (p.value("type", std::string()) == "text")
+            const std::string role = m.value("role", std::string("?"));
+            s += "<" + role + ">";
+            if (role == "tool") ++tool_msgs;
+            /* An assistant turn that is tool calls only carries no content, as the converted
+             * Anthropic tool_use turn does -- the loop above must not throw on it. */
+            const auto fc = m.find("content");
+            if (fc == m.end()) continue;
+            if (fc->is_string()) s += fc->get<std::string>();
+            else for (const auto& p : *fc) if (p.value("type", std::string()) == "text")
                 s += p.value("text", std::string());
         }
         if (opt.add_generation_prompt) s += "<assistant>";
         out->prompt = s;
+        last_prompt = s;
+        last_tool_msgs = tool_msgs;
         /* A tool-calling template's grammar is lazy, and the tests care that the laziness
          * survives the trip: a non-lazy one would constrain the whole reply to be a call. */
         if (!tools.empty()) {
@@ -123,7 +135,8 @@ struct FakeChatTemplate : IChatTemplate {
         }
         /* The parser is built per render and reads calls only for a request that sent tools --
          * the contract the real bridge keeps (IReplyParser). */
-        if (with_parser) out->parser = std::make_shared<FakeReplyParser>(!tools.empty());
+        if (with_parser && think_reply) out->parser = std::make_shared<FakeThinkParser>();
+        else if (with_parser) out->parser = std::make_shared<FakeReplyParser>(!tools.empty());
         out->think_open = think_open;
         out->think_close = think_close;
         out->think_starts_open = think_starts_open;
@@ -134,6 +147,8 @@ struct FakeChatTemplate : IChatTemplate {
     std::string tool_refusal() const override { return refusal; }
 
     bool        with_parser = false;
+    /* The reply reads as reasoning then content, not as a tool call. */
+    bool        think_reply = false;
     std::string refusal;
     std::string refuse_kwarg;
     /* The reasoning block a render reports. FakeTokenizer makes a one-byte marker one token. */
@@ -196,6 +211,65 @@ struct FakeChatTemplate : IChatTemplate {
             return std::unique_ptr<IReplyReader>(new FakeReplyReader(calls_));
         }
         bool calls_;
+    };
+
+    /* A reply whose first line is reasoning and the rest is content: everything up to the first
+     * newline arrives as Reasoning deltas, the rest as Content. The newline is the last byte
+     * held back until it is confirmed, as the real parser holds back a possible marker. */
+    struct FakeThinkReader : IReplyReader {
+        void feed(std::string_view t, std::vector<ReplyDelta>* out) override {
+            text_.append(t);
+            step(out);
+        }
+        void finish(std::vector<ReplyDelta>* out) override {
+            if (!resolved_ && text_.size() > reason_sent_) {
+                emit(out, ReplyDelta::Reasoning, text_.substr(reason_sent_));
+                reason_sent_ = text_.size();
+                msg_.reasoning = text_;
+                resolved_ = true;
+            }
+        }
+        ParsedMessage message() const override { return msg_; }
+    private:
+        void emit(std::vector<ReplyDelta>* out, ReplyDelta::Kind k, std::string s) {
+            if (out && !s.empty()) out->push_back({ k, 0, std::move(s) });
+        }
+        void step(std::vector<ReplyDelta>* out) {
+            if (!resolved_) {
+                const size_t nl = text_.find('\n');
+                if (nl == std::string::npos) {
+                    /* The last byte may still be the newline; hold it. */
+                    const size_t up = text_.empty() ? 0 : text_.size() - 1;
+                    if (up > reason_sent_) {
+                        emit(out, ReplyDelta::Reasoning, text_.substr(reason_sent_, up - reason_sent_));
+                        reason_sent_ = up;
+                    }
+                    return;
+                }
+                emit(out, ReplyDelta::Reasoning, text_.substr(reason_sent_, nl - reason_sent_));
+                msg_.reasoning = text_.substr(0, nl);
+                reason_sent_ = nl;
+                nl_ = cont_sent_ = nl + 1;
+                resolved_ = true;
+            }
+            if (text_.size() > cont_sent_) {
+                emit(out, ReplyDelta::Content, text_.substr(cont_sent_));
+                msg_.content = text_.substr(nl_);
+                cont_sent_ = text_.size();
+            }
+        }
+        std::string text_;
+        ParsedMessage msg_;
+        bool        resolved_ = false;
+        size_t      reason_sent_ = 0;
+        size_t      cont_sent_ = 0;
+        size_t      nl_ = 0;
+    };
+
+    struct FakeThinkParser : IReplyParser {
+        std::unique_ptr<IReplyReader> open() const override {
+            return std::unique_ptr<IReplyReader>(new FakeThinkReader());
+        }
     };
 };
 
@@ -1406,6 +1480,27 @@ static std::vector<std::string> sse_payloads(const std::string& body, int* failu
         if (ev.rfind("data: ", 0) != 0) { *failures_at_line = __LINE__; break; }
         out.push_back(ev.substr(6));
         i = end + 2;
+    }
+    return out;
+}
+
+/* The Anthropic framing: every event is "event: <name>\ndata: <payload>\n\n", and the payload
+ * is one compact line of JSON. Split a body into (name, payload) pairs, and stop -- flagging
+ * `failures_at_line` -- at the first block that does not follow it. */
+struct AnthEvent { std::string name, payload; };
+static std::vector<AnthEvent> anth_events(const std::string& body, int* failures_at_line) {
+    std::vector<AnthEvent> out;
+    size_t i = 0;
+    while (i < body.size()) {
+        size_t end = body.find("\n\n", i);
+        if (end == std::string::npos) { *failures_at_line = __LINE__; break; }
+        const std::string blk = body.substr(i, end - i);
+        i = end + 2;
+        if (blk.rfind("event: ", 0) != 0) { *failures_at_line = __LINE__; break; }
+        const size_t nl = blk.find('\n');
+        if (nl == std::string::npos || nl <= 7) { *failures_at_line = __LINE__; break; }
+        if (blk.compare(nl + 1, 6, "data: ") != 0) { *failures_at_line = __LINE__; break; }
+        out.push_back({ blk.substr(7, nl - 7), blk.substr(nl + 7) });
     }
     return out;
 }
@@ -2676,6 +2771,344 @@ TEST(a_429_carries_the_deployments_retry_after) {
     for (auto& r : live) if (r.on_close) r.on_close(false);
     sched.join_all();
     srv.reset();
+}
+
+/* ================================================================== /v1/messages
+ * The Anthropic endpoint. Every test goes through the same router a socket would: the conversion
+ * is the unit under test, and the fakes see what the converted request became. */
+
+static const char* const kMsgTool = R"({"name":"get_weather","description":"d",
+    "input_schema":{"type":"object","properties":{"city":{"type":"string"}}}})";
+
+/* A refusal on this endpoint wears the Anthropic envelope, not the OpenAI one: the same sentence,
+ * the status's own type word, the shape an Anthropic client reads. */
+static void check_anthropic_error(const HttpResponse& r, int status, const char* needle) {
+    CHECK_EQ(r.status, status);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["type"].get<std::string>(), std::string("error"));
+    CHECK_EQ(j["error"]["type"].get<std::string>(),
+             std::string(status == 400 ? "invalid_request_error" : "api_error"));
+    CHECK(j["error"]["message"].get<std::string>().find(needle) != std::string::npos);
+}
+
+TEST(messages_requires_a_max_tokens) {
+    Fixture f;
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model",
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    check_anthropic_error(r, 400, "max_tokens");
+}
+
+TEST(messages_refuse_unknown_keys_in_their_own_envelope) {
+    Fixture f;
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,"logprobs":1,
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    check_anthropic_error(r, 400, "logprobs");
+}
+
+TEST(messages_refuse_a_conversation_that_does_not_end_with_the_user) {
+    Fixture f;
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "messages":[{"role":"user","content":"hi"},
+                                                  {"role":"assistant","content":"yo"}]})");
+    check_anthropic_error(r, 400, "user");
+}
+
+TEST(messages_refuse_a_speed_tier_they_do_not_run) {
+    Fixture f;
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,"speed":"fast",
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    check_anthropic_error(r, 400, "speed");
+}
+
+TEST(messages_refuse_a_thinking_budget_below_1024) {
+    Fixture f;
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "thinking":{"type":"enabled","budget_tokens":512},
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    check_anthropic_error(r, 400, "thinking");
+}
+
+TEST(messages_render_a_turn_and_report_the_usage_split) {
+    Fixture f;
+    f.sched.reply = "hi there";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,"system":"be brief",
+                                      "messages":[{"role":"user","content":"hello"}]})");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK(j["id"].get<std::string>().rfind("msg_", 0) == 0);
+    CHECK_EQ(j["type"].get<std::string>(), std::string("message"));
+    CHECK_EQ(j["role"].get<std::string>(), std::string("assistant"));
+    CHECK_EQ(j["model"].get<std::string>(), std::string("test-model"));
+    CHECK_EQ(j["content"].size(), (size_t)1);
+    CHECK_EQ(j["content"][0]["type"].get<std::string>(), std::string("text"));
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
+    CHECK_EQ(j["stop_reason"].get<std::string>(), std::string("end_turn"));
+    CHECK(j["stop_sequence"].is_null());
+    /* The split Anthropic keeps: the input minus what the cache supplied, the cache reads apart,
+     * the creation half zero because this server does not write cache entries. */
+    const auto& u = j["usage"];
+    CHECK_EQ(u["input_tokens"].get<int64_t>(), (int64_t)f.tmpl.last_prompt.size() - 4);
+    CHECK_EQ(u["cache_read_input_tokens"].get<int64_t>(), (int64_t)4);
+    CHECK_EQ(u["cache_creation_input_tokens"].get<int64_t>(), (int64_t)0);
+    CHECK_EQ(u["output_tokens"].get<int64_t>(), (int64_t)8);
+    CHECK(!u.contains("output_tokens_details"));
+    /* The system text reached the template as its own message, ahead of the conversation. */
+    CHECK(f.tmpl.last_prompt.rfind("<system>be brief", 0) == 0);
+}
+
+TEST(messages_return_a_tool_call_as_a_tool_use_block) {
+    Fixture f;
+    f.sched.reply = "TOOL:get_weather:{\"city\":\"Paris\"}";
+    const HttpResponse r = f.post("/v1/messages",
+                                  std::string(R"({"model":"test-model","max_tokens":128,
+                                      "tools":[)") + kMsgTool + R"(],
+                                      "messages":[{"role":"user","content":"weather in Paris?"}]})");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["stop_reason"].get<std::string>(), std::string("tool_use"));
+    CHECK_EQ(j["content"].size(), (size_t)1);
+    const auto& b = j["content"][0];
+    CHECK_EQ(b["type"].get<std::string>(), std::string("tool_use"));
+    CHECK(b["id"].get<std::string>().rfind("toolu_", 0) == 0);
+    CHECK_EQ(b["name"].get<std::string>(), std::string("get_weather"));
+    CHECK_EQ(b["input"].dump(), std::string(R"({"city":"Paris"})"));
+    /* The call the model wrote, named before its arguments, reached the template as a call. */
+    CHECK(f.tmpl.last_n_tools == 1);
+}
+
+TEST(messages_turns_a_tool_result_back_into_a_tool_message) {
+    Fixture f;
+    f.sched.reply = "sunny";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "tools":[)" + std::string(kMsgTool) + R"(],
+                                      "messages":[
+                                          {"role":"user","content":"weather in Paris?"},
+                                          {"role":"assistant","content":[
+                                              {"type":"text","text":"Let me check."},
+                                              {"type":"tool_use","id":"toolu_1",
+                                               "name":"get_weather","input":{"city":"Paris"}}]},
+                                          {"role":"user","content":[
+                                              {"type":"tool_result","tool_use_id":"toolu_1",
+                                               "content":"sunny, 21C"}]}]})");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("sunny"));
+    /* The tool_use turn became an assistant turn carrying the call, and the tool_result its own
+     * tool message -- the shape the template side of the house wants. */
+    CHECK_EQ(f.tmpl.last_tool_msgs, 1);
+    CHECK(f.tmpl.last_prompt.find("<tool>") != std::string::npos);
+    CHECK(f.tmpl.last_prompt.find("sunny, 21C") != std::string::npos);
+}
+
+TEST(messages_drop_a_turn_of_redacted_thinking_only) {
+    Fixture f;
+    f.sched.reply = "fine";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "messages":[
+                                          {"role":"user","content":"hi"},
+                                          {"role":"assistant","content":[
+                                              {"type":"redacted_thinking","data":"AAAA"}]},
+                                          {"role":"user","content":"again"}]})");
+    CHECK_EQ(r.status, 200);
+    /* The turn carried nothing the template can render, so it is not in what the template saw:
+     * the conversation is the two user messages and nothing between them. */
+    CHECK_EQ(f.tmpl.last_prompt, std::string("<user>hi<user>again<assistant>"));
+}
+
+TEST(messages_report_the_stop_sequence_that_ended_them) {
+    Fixture f;
+    f.sched.reply = "hello world";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "stop_sequences":[" world"],
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hello"));
+    CHECK_EQ(j["stop_reason"].get<std::string>(), std::string("stop_sequence"));
+    CHECK_EQ(j["stop_sequence"].get<std::string>(), std::string(" world"));
+}
+
+TEST(messages_carry_the_thinking_budget_to_the_sampler) {
+    Fixture f;
+    f.tmpl.think_open = "T";
+    f.tmpl.think_close = "t";
+    f.sched.reply = "fine";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "thinking":{"type":"enabled","budget_tokens":2048},
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK(f.tmpl.last_opt.enable_thinking);
+    CHECK_EQ(f.sched.last_sp.thinking_budget, (int32_t)2048);
+}
+
+TEST(messages_disable_thinking_when_asked) {
+    Fixture f;
+    f.sched.reply = "fine";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "thinking":{"type":"disabled"},
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+}
+
+/* The stream is Anthropic's, not OpenAI's: named events, one message_start and one message_stop
+ * each, the blocks indexed over the whole message in the order they open, and no [DONE]. */
+TEST(messages_stream_is_the_anthropic_event_sequence) {
+    Fixture f;
+    f.sched.reply = "hi there";
+    HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,"stream":true,
+                                      "messages":[{"role":"user","content":"hello"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK(r.streaming());
+    CHECK(r.content_type.rfind("text/event-stream", 0) == 0);
+
+    const std::string body = drain(r);
+    CHECK(body.find("[DONE]") == std::string::npos);
+    int bad = 0;
+    const std::vector<AnthEvent> evs = anth_events(body, &bad);
+    CHECK_EQ(bad, 0);
+    REQUIRE(evs.size() >= 5);
+
+    const auto& e0 = evs.front();
+    CHECK_EQ(e0.name, std::string("message_start"));
+    {
+        const auto j = json::parse(e0.payload);
+        CHECK_EQ(j["message"]["type"].get<std::string>(), std::string("message"));
+        CHECK(j["message"]["id"].get<std::string>().rfind("msg_", 0) == 0);
+        CHECK_EQ(j["message"]["usage"]["output_tokens"].get<int64_t>(), (int64_t)0);
+        /* The cache count is read at stream open, before prefill is done, so it may be the whole
+         * input or part of it -- the split must stay a split. */
+        CHECK_EQ(j["message"]["usage"]["input_tokens"].get<int64_t>() +
+                 j["message"]["usage"]["cache_read_input_tokens"].get<int64_t>(),
+                 (int64_t)f.tmpl.last_prompt.size());
+    }
+    CHECK_EQ(evs[1].name, std::string("content_block_start"));
+    CHECK_EQ(json::parse(evs[1].payload)["content_block"]["type"].get<std::string>(),
+             std::string("text"));
+    CHECK_EQ(json::parse(evs[1].payload)["index"].get<int>(), 0);
+
+    /* Everything between the first block and its stop is a delta for that block; the tail after
+     * it is the stop, the message_delta and the message_stop, and nothing else. */
+    std::string text;
+    size_t i = 2;
+    for (; i + 3 < evs.size(); ++i) {
+        CHECK_EQ(evs[i].name, std::string("content_block_delta"));
+        const auto j = json::parse(evs[i].payload);
+        CHECK_EQ(j["index"].get<int>(), 0);
+        CHECK_EQ(j["delta"]["type"].get<std::string>(), std::string("text_delta"));
+        text += j["delta"]["text"].get<std::string>();
+    }
+    CHECK(i > 2);
+    CHECK_EQ(text, std::string("hi there"));
+    CHECK_EQ(evs[i].name, std::string("content_block_stop"));
+    CHECK_EQ(json::parse(evs[i].payload)["index"].get<int>(), 0);
+    CHECK_EQ(evs[i + 1].name, std::string("message_delta"));
+    {
+        const auto j = json::parse(evs[i + 1].payload);
+        CHECK_EQ(j["delta"]["stop_reason"].get<std::string>(), std::string("end_turn"));
+        CHECK(j["delta"]["stop_sequence"].is_null());
+        CHECK_EQ(j["usage"]["output_tokens"].get<int64_t>(), (int64_t)8);
+    }
+    CHECK_EQ(evs[i + 2].name, std::string("message_stop"));
+    CHECK(i + 3 == evs.size());
+}
+
+TEST(messages_stream_a_tool_call_as_blocks) {
+    Fixture f;
+    f.sched.reply = "TOOL:get_weather:{\"city\":\"Paris\"}";
+    HttpResponse r = f.post("/v1/messages",
+                                  std::string(R"({"model":"test-model","max_tokens":128,"stream":true,
+                                      "tools":[)") + kMsgTool + R"(],
+                                      "messages":[{"role":"user","content":"weather in Paris?"}]})");
+    CHECK_EQ(r.status, 200);
+    int bad = 0;
+    const std::vector<AnthEvent> evs = anth_events(drain(r), &bad);
+    CHECK_EQ(bad, 0);
+    REQUIRE(evs.size() >= 5);
+    CHECK_EQ(evs[1].name, std::string("content_block_start"));
+    {
+        const auto j = json::parse(evs[1].payload);
+        CHECK_EQ(j["index"].get<int>(), 0);
+        const auto& blk = j["content_block"];
+        CHECK_EQ(blk["type"].get<std::string>(), std::string("tool_use"));
+        CHECK(blk["id"].get<std::string>().rfind("toolu_", 0) == 0);
+        CHECK_EQ(blk["name"].get<std::string>(), std::string("get_weather"));
+        CHECK_EQ(blk["input"], json::object());
+    }
+    std::string args;
+    size_t i = 2;
+    for (; i + 3 < evs.size(); ++i) {
+        CHECK_EQ(evs[i].name, std::string("content_block_delta"));
+        const auto j = json::parse(evs[i].payload);
+        CHECK_EQ(j["index"].get<int>(), 0);
+        CHECK_EQ(j["delta"]["type"].get<std::string>(), std::string("input_json_delta"));
+        args += j["delta"]["partial_json"].get<std::string>();
+    }
+    CHECK(i > 2);
+    CHECK_EQ(args, std::string(R"({"city":"Paris"})"));
+    CHECK_EQ(evs[i].name, std::string("content_block_stop"));
+    CHECK_EQ(evs[i + 1].name, std::string("message_delta"));
+    CHECK_EQ(json::parse(evs[i + 1].payload)["delta"]["stop_reason"].get<std::string>(),
+             std::string("tool_use"));
+    CHECK_EQ(evs[i + 2].name, std::string("message_stop"));
+}
+
+TEST(messages_stream_a_thinking_reply_as_blocks) {
+    Fixture f;
+    f.tmpl.think_reply = true;
+    f.tmpl.think_open = "T";
+    f.tmpl.think_close = "t";
+    f.sched.reply = "think think\nanswer";
+    HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,"stream":true,
+                                      "thinking":{"type":"enabled","budget_tokens":2048},
+                                      "messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r.status, 200);
+    int bad = 0;
+    const std::vector<AnthEvent> evs = anth_events(drain(r), &bad);
+    CHECK_EQ(bad, 0);
+
+    /* The reply opens two blocks, in order: the thinking first, then the text -- indexed over
+     * the whole message, so the second block is one, not zero. */
+    REQUIRE(evs.size() >= 7);
+    std::string think, text;
+    for (const auto& e : evs) {
+        if (e.name != "content_block_delta") continue;
+        const auto j = json::parse(e.payload);
+        if (j["delta"]["type"].get<std::string>() == "thinking_delta") {
+            CHECK_EQ(j["index"].get<int>(), 0);
+            think += j["delta"]["thinking"].get<std::string>();
+        } else {
+            CHECK_EQ(j["delta"]["type"].get<std::string>(), std::string("text_delta"));
+            CHECK_EQ(j["index"].get<int>(), 1);
+            text += j["delta"]["text"].get<std::string>();
+        }
+    }
+    CHECK_EQ(think, std::string("think think"));
+    CHECK_EQ(text, std::string("answer"));
+    /* The blocks opened as their type, in the order above. */
+    const auto starts = [&evs](const char* t) {
+        int n = 0;
+        for (const auto& e : evs)
+            if (e.name == "content_block_start" &&
+                json::parse(e.payload)["content_block"]["type"].get<std::string>() == t)
+                ++n;
+        return n;
+    };
+    CHECK_EQ(starts("thinking"), 1);
+    CHECK_EQ(starts("text"), 1);
 }
 
 RAD_TEST_MAIN()
