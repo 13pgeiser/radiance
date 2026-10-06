@@ -2849,6 +2849,38 @@ TEST(messages_take_a_context_management_policy_they_do_not_act_on) {
     CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
 }
 
+TEST(messages_take_an_effort_policy_they_do_not_act_on) {
+    /* The clients that send it do so as a quality hint, not a contract: the request is
+     * honoured and the generation is the one at the effort the model runs at. */
+    Fixture f;
+    f.sched.reply = "hi there";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "output_config":{"effort":"xhigh"},
+                                      "messages":[{"role":"user","content":"hello"}]})");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
+}
+
+TEST(messages_render_a_mid_conversation_system_message_in_place) {
+    /* The mid-conversation-system spelling the clients that carry the beta send: a system
+     * message at its position, lowered to the message shape the template renders a system
+     * message in, where it sits -- the conversation may END on one. */
+    Fixture f;
+    f.sched.reply = "hi there";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "messages":[{"role":"user","content":"hello"},
+                                                  {"role":"system",
+                                                   "content":[{"type":"text","text":"be brief",
+                                                               "cache_control":{"type":"ephemeral"}}]}]})");
+    CHECK_EQ(r.status, 200);
+    /* The system message sits where it was sent -- after the user turn -- and the render ends
+     * with the assistant opener where the reply goes, as every render does. */
+    CHECK_EQ(f.tmpl.last_prompt, std::string("<user>hello<system>be brief<assistant>"));
+}
+
 TEST(messages_render_a_turn_and_report_the_usage_split) {
     Fixture f;
     f.sched.reply = "hi there";

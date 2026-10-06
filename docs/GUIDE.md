@@ -1378,12 +1378,16 @@ are refused, for the reason §5.4 gives for `tool_choice: "required"` on the Ope
 `redacted_thinking` blocks are dropped — they carry no content the model can read back. Image
 blocks: a base64 source becomes the `data:` URL the engine decodes; a url source is a 400, for
 the reason the OpenAI side gives one — the server does not fetch remote URLs on a request's
-behalf. A few top-level fields the clients carry are taken and not acted on, named so the
-"we ignore it" is a decision: `metadata`, `service_tier`, `billing_headers`,
-`inference_geo_id`, and `context_management` — the last asks the server to edit the
-conversation's own history (clear old tool uses past a token trigger), which a server that does
-not rewrite history cannot do, and the client sends it anyway and keeps its window with its own
-compaction, so it is a token-saving no-op here rather than a 400 that stops the client.
+behalf. A `system` message inside `messages` is the mid-conversation-system spelling the clients
+that carry the beta send — an instruction at its position, not a preamble — and it lowers to the
+system message the template renders one, in place; a conversation may end on one. A few
+top-level fields the clients carry are taken and not acted on, named so the "we ignore it" is a
+decision: `metadata`, `service_tier`, `billing_headers`, `inference_geo_id`,
+`context_management` — which asks the server to edit the conversation's own history (clear old
+tool uses past a token trigger), and a server that does not rewrite history cannot do that, and
+the client keeps its window with its own compaction, so it is a token-saving no-op here rather
+than a 400 that stops the client — and `output_config`, the client's effort policy, which the
+sampler has no knob for and which the client sends as a quality hint, not a contract.
 `cache_control` on the system, messages and tools is likewise read and dropped.
 
 **Streaming** is Anthropic's event stream, not OpenAI's deltas: `message_start` (the message

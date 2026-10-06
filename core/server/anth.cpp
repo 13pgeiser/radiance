@@ -121,9 +121,13 @@ const char* kMessagesKeys[] = {
  * context_management asks the server to edit the conversation's own history (clear old tool
  * uses past a token trigger); a server that does not rewrite history answers the same
  * generation, and the client -- which sends it -- keeps its window with its own compaction,
- * so the policy is a token-saving no-op here rather than a refusal that stops the client. */
+ * so the policy is a token-saving no-op here rather than a refusal that stops the client.
+ * output_config carries the client's effort policy ({"effort": "low"|"medium"|"high"|"xhigh"});
+ * the sampler has no effort knob, and the client sends the policy as a quality hint, not a
+ * contract -- a reply it can work with is the reply at the effort the model runs at. */
 const char* kInertMessages[] = {
-    "metadata", "service_tier", "billing_headers", "inference_geo_id", "context_management",
+    "metadata", "service_tier", "billing_headers", "inference_geo_id",
+    "context_management", "output_config",
 };
 
 struct RejectedMsg { const char* key; const char* why; };
@@ -239,16 +243,61 @@ int tool_result_content(const json& blk, json* out, ApiError* err) {
     return RAD_OK;
 }
 
+/* A system text, a string or an array of text blocks: the top-level `system` field and a
+ * mid-conversation system message spell it the same way. `where` names the field in the error. */
+int system_text(const json& sys, const char* where, std::string* out, ApiError* err) {
+    std::string s;
+    if (sys.is_string()) {
+        s = sys.get<std::string>();
+    } else if (sys.is_array()) {
+        for (const auto& blk : sys) {
+            if (!blk.is_object() || blk.value("type", "") != "text" ||
+                !blk.contains("text") || !blk.at("text").is_string()) {
+                *err = err_bad(where, "a system text is a string or an array of "
+                                      "{\"type\":\"text\",\"text\":...} blocks");
+                return RAD_E_INVAL;
+            }
+            s += blk.at("text").get<std::string>();
+        }
+    } else {
+        *err = err_bad(where, "is a string or an array of text blocks");
+        return RAD_E_INVAL;
+    }
+    *out = std::move(s);
+    return RAD_OK;
+}
+
 /* One message lowered to the OpenAI shape the template reads. User messages come back as one or
  * more messages -- a tool_result is its own tool message, in block order, and the text around
  * them stays a user message. Assistant messages come back as one, with the tool calls on it and
  * the thinking in reasoning_content, the field the vendored chat layer renders for earlier
- * turns. */
+ * turns. A system message comes back as itself, at its position. */
 int lower_message(const json& m, json* out_msgs, ApiError* err) {
     const std::string role = m.value("role", "");
+    if (role == "system") {
+        /* A system message at its position in the conversation, the mid-conversation-system
+         * spelling the clients that carry the beta send: an instruction where it sits, not a
+         * preamble. It lowers to the message shape the template renders a system message in. */
+        auto cit = m.find("content");
+        if (cit == m.end()) {
+            *err = err_bad("messages[].content", "is required");
+            return RAD_E_INVAL;
+        }
+        std::string s;
+        RAD_TRY(system_text(*cit, "messages[].content", &s, err));
+        if (s.empty()) {
+            *err = err_bad("messages[].content", "must not be empty");
+            return RAD_E_INVAL;
+        }
+        json msg;
+        msg["role"] = "system";
+        msg["content"] = s;
+        out_msgs->push_back(std::move(msg));
+        return RAD_OK;
+    }
     if (role != "user" && role != "assistant") {
-        *err = err_bad("messages[].role", "must be \"user\" or \"assistant\", got \"" + role +
-                                           "\" (the system text is the `system` field)");
+        *err = err_bad("messages[].role", "must be \"user\", \"assistant\" or \"system\", got \"" +
+                                           role + "\"");
         return RAD_E_INVAL;
     }
 
@@ -638,22 +687,7 @@ int parse_messages_request(const std::string& body, const OaiDeps& d, const OaiL
     auto sys = b.find("system");
     if (sys != b.end() && !sys->is_null()) {
         std::string s;
-        if (sys->is_string()) {
-            s = sys->get<std::string>();
-        } else if (sys->is_array()) {
-            for (const auto& blk : *sys) {
-                if (!blk.is_object() || blk.value("type", "") != "text" ||
-                    !blk.contains("text") || !blk.at("text").is_string()) {
-                    *err = err_bad("system", "a system array carries {\"type\":\"text\","
-                                              "\"text\":...} blocks");
-                    return RAD_E_INVAL;
-                }
-                s += blk.at("text").get<std::string>();
-            }
-        } else {
-            *err = err_bad("system", "is a string or an array of text blocks");
-            return RAD_E_INVAL;
-        }
+        RAD_TRY(system_text(*sys, "system", &s, err));
         if (!s.empty()) {
             json m;
             m["role"] = "system";
@@ -671,8 +705,10 @@ int parse_messages_request(const std::string& body, const OaiDeps& d, const OaiL
         *err = err_bad("messages", "must be a non-empty array");
         return RAD_E_INVAL;
     }
-    if (mit2->back().value("role", "") != "user") {
-        *err = err_bad("messages", "the last message must be from the user");
+    const std::string last_role = mit2->back().value("role", std::string());
+    if (last_role != "user" && last_role != "system") {
+        *err = err_bad("messages", "the last message must be from the user, or a mid-conversation "
+                                   "system message");
         return RAD_E_INVAL;
     }
     for (const auto& m : *mit2) RAD_TRY(lower_message(m, &msgs, err));
