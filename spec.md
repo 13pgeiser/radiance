@@ -1556,8 +1556,11 @@ apart. Streaming is Anthropic's event stream (message_start, content_block_* wit
 whole message, message_delta, message_stop) rather than OpenAI's deltas and `[DONE]`. The
 `x-api-key` header is accepted alongside `Authorization: Bearer`, because that is the header the
 Anthropic clients send. A `system` message inside `messages` — the mid-conversation-system
-spelling — lowers to the system message the template renders one, in place, and a conversation
-may end on one. A few top-level fields the clients send are taken and not acted on, named as a
+spelling — is an instruction at its position, not a preamble: the templates read a system
+message only where it leads, so it lowers to a user message there, in place, the system messages
+at the head of the conversation join the `system` field in the one leading block, and a
+conversation may end on a mid-conversation one. A few top-level fields the clients send are taken
+and not acted on, named as a
 decision rather than silently dropped: `metadata`, `service_tier`, `billing_headers`,
 `inference_geo_id`, `context_management` — which asks the server to edit the conversation's own
 history, and the client keeps its window with its own compaction — and `output_config`, the

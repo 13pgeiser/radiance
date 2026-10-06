@@ -1379,8 +1379,11 @@ are refused, for the reason §5.4 gives for `tool_choice: "required"` on the Ope
 blocks: a base64 source becomes the `data:` URL the engine decodes; a url source is a 400, for
 the reason the OpenAI side gives one — the server does not fetch remote URLs on a request's
 behalf. A `system` message inside `messages` is the mid-conversation-system spelling the clients
-that carry the beta send — an instruction at its position, not a preamble — and it lowers to the
-system message the template renders one, in place; a conversation may end on one. A few
+that carry the beta send — an instruction at its position, not a preamble. The templates read a
+system message only where it leads, so a `system` message at its position lowers to a user
+message there, in place — the position the client chose is the point — while system messages at
+the head of the conversation join the `system` field in the one leading system block, and a
+conversation may end on a mid-conversation one. A few
 top-level fields the clients carry are taken and not acted on, named so the "we ignore it" is a
 decision: `metadata`, `service_tier`, `billing_headers`, `inference_geo_id`,
 `context_management` — which asks the server to edit the conversation's own history (clear old

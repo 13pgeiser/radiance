@@ -271,13 +271,19 @@ int system_text(const json& sys, const char* where, std::string* out, ApiError* 
  * more messages -- a tool_result is its own tool message, in block order, and the text around
  * them stays a user message. Assistant messages come back as one, with the tool calls on it and
  * the thinking in reasoning_content, the field the vendored chat layer renders for earlier
- * turns. A system message comes back as itself, at its position. */
+ * turns. A system message comes back as a user message at its position: the templates read a
+ * system message only where it leads, and a system message elsewhere in the conversation is the
+ * conversation's content where it sits, not a preamble. (The leading run is the caller's to
+ * read; it joins the system block ahead of the conversation.) */
 int lower_message(const json& m, json* out_msgs, ApiError* err) {
     const std::string role = m.value("role", "");
     if (role == "system") {
         /* A system message at its position in the conversation, the mid-conversation-system
-         * spelling the clients that carry the beta send: an instruction where it sits, not a
-         * preamble. It lowers to the message shape the template renders a system message in. */
+         * spelling the clients that carry the beta send: an instruction where it sits -- a
+         * reminder re-sent at its place, the user's own input surfaced mid-turn -- not a
+         * preamble. The templates read a system message only where it leads, so the
+         * instruction lowers to the conversation's own role at its position: a user message,
+         * in place, where the client put it. */
         auto cit = m.find("content");
         if (cit == m.end()) {
             *err = err_bad("messages[].content", "is required");
@@ -290,7 +296,7 @@ int lower_message(const json& m, json* out_msgs, ApiError* err) {
             return RAD_E_INVAL;
         }
         json msg;
-        msg["role"] = "system";
+        msg["role"] = "user";
         msg["content"] = s;
         out_msgs->push_back(std::move(msg));
         return RAD_OK;
@@ -681,19 +687,15 @@ int parse_messages_request(const std::string& body, const OaiDeps& d, const OaiL
         }
     }
 
-    /* The system text, a string or an array of text blocks, as a system message ahead of the
-     * conversation. */
-    json msgs = json::array();
+    /* The system text, a string or an array of text blocks. The `system` field and any system
+     * messages at the head of the conversation are one leading block ahead of the conversation:
+     * the templates read a system message only where it leads. A system message elsewhere in
+     * the conversation is the conversation's content at its position; lower_message renders
+     * it in place. */
+    std::string lead;
     auto sys = b.find("system");
     if (sys != b.end() && !sys->is_null()) {
-        std::string s;
-        RAD_TRY(system_text(*sys, "system", &s, err));
-        if (!s.empty()) {
-            json m;
-            m["role"] = "system";
-            m["content"] = s;
-            msgs.push_back(std::move(m));
-        }
+        RAD_TRY(system_text(*sys, "system", &lead, err));
     }
 
     auto mit2 = b.find("messages");
@@ -711,7 +713,35 @@ int parse_messages_request(const std::string& body, const OaiDeps& d, const OaiL
                                    "system message");
         return RAD_E_INVAL;
     }
-    for (const auto& m : *mit2) RAD_TRY(lower_message(m, &msgs, err));
+    json msgs = json::array();
+    auto add_lead = [&lead](const std::string& t) {
+        if (!lead.empty()) lead += "\n\n";
+        lead += t;
+    };
+    size_t i = 0;
+    for (; i < mit2->size(); ++i) {
+        const auto& m = (*mit2)[i];
+        if (!m.is_object() || m.value("role", std::string()) != "system") break;
+        auto cit = m.find("content");
+        if (cit == m.end()) {
+            *err = err_bad("messages[].content", "is required");
+            return RAD_E_INVAL;
+        }
+        std::string s;
+        RAD_TRY(system_text(*cit, "messages[].content", &s, err));
+        if (s.empty()) {
+            *err = err_bad("messages[].content", "must not be empty");
+            return RAD_E_INVAL;
+        }
+        add_lead(s);
+    }
+    if (!lead.empty()) {
+        json m;
+        m["role"] = "system";
+        m["content"] = std::move(lead);
+        msgs.push_back(std::move(m));
+    }
+    for (; i < mit2->size(); ++i) RAD_TRY(lower_message((*mit2)[i], &msgs, err));
 
     /* The converted request. It carries only the fields this endpoint has a meaning for, and
      * the OpenAI parse reads the deployment's defaults for everything it omits -- the sampler

@@ -2863,10 +2863,11 @@ TEST(messages_take_an_effort_policy_they_do_not_act_on) {
     CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
 }
 
-TEST(messages_render_a_mid_conversation_system_message_in_place) {
+TEST(messages_lower_a_mid_conversation_system_message_to_user_in_place) {
     /* The mid-conversation-system spelling the clients that carry the beta send: a system
-     * message at its position, lowered to the message shape the template renders a system
-     * message in, where it sits -- the conversation may END on one. */
+     * message at its position. The templates read a system message only where it leads, so
+     * the instruction lowers to the conversation's own role at its position -- a user
+     * message, in place, where the client put it. The conversation may END on one. */
     Fixture f;
     f.sched.reply = "hi there";
     const HttpResponse r = f.post("/v1/messages",
@@ -2876,9 +2877,40 @@ TEST(messages_render_a_mid_conversation_system_message_in_place) {
                                                    "content":[{"type":"text","text":"be brief",
                                                                "cache_control":{"type":"ephemeral"}}]}]})");
     CHECK_EQ(r.status, 200);
-    /* The system message sits where it was sent -- after the user turn -- and the render ends
-     * with the assistant opener where the reply goes, as every render does. */
-    CHECK_EQ(f.tmpl.last_prompt, std::string("<user>hello<system>be brief<assistant>"));
+    /* The instruction sits where it was sent -- after the user turn, as a user message -- and
+     * the render ends with the assistant opener where the reply goes, as every render does. */
+    CHECK_EQ(f.tmpl.last_prompt, std::string("<user>hello<user>be brief<assistant>"));
+}
+
+TEST(messages_keep_a_leading_system_message_as_the_system_block) {
+    /* A system message at the head of the conversation is where the templates read one: it
+     * stays a system block, in place. */
+    Fixture f;
+    f.sched.reply = "hi there";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "messages":[{"role":"system","content":"be brief"},
+                                                  {"role":"user","content":"hello"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(f.tmpl.last_prompt, std::string("<system>be brief<user>hello<assistant>"));
+}
+
+TEST(messages_join_the_leading_system_messages_into_the_system_block) {
+    /* The `system` field and system messages at the head of the conversation are one leading
+     * block: a request may carry both, and a run of leading system messages, and they render
+     * as the one system message ahead of the conversation. */
+    Fixture f;
+    f.sched.reply = "hi there";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "system":"preamble",
+                                      "messages":[{"role":"system","content":"first"},
+                                                  {"role":"system",
+                                                   "content":[{"type":"text","text":"second"}]},
+                                                  {"role":"user","content":"hello"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(f.tmpl.last_prompt,
+             std::string("<system>preamble\n\nfirst\n\nsecond<user>hello<assistant>"));
 }
 
 TEST(messages_render_a_turn_and_report_the_usage_split) {
