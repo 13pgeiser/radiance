@@ -2833,6 +2833,22 @@ TEST(messages_refuse_a_thinking_budget_below_1024) {
     check_anthropic_error(r, 400, "thinking");
 }
 
+TEST(messages_take_a_context_management_policy_they_do_not_act_on) {
+    /* The clients that send it keep their own window with their own compaction, so the policy
+     * is a no-op here: the request is honoured and the generation is the one without it. */
+    Fixture f;
+    f.sched.reply = "hi there";
+    const HttpResponse r = f.post("/v1/messages",
+                                  R"({"model":"test-model","max_tokens":32,
+                                      "context_management":{"edits":[{"type":"clear_tool_uses_20250919",
+                                          "trigger":{"type":"input_tokens","value":100000},
+                                          "keep":{"type":"output_messages","value":4}}]},
+                                      "messages":[{"role":"user","content":"hello"}]})");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
+}
+
 TEST(messages_render_a_turn_and_report_the_usage_split) {
     Fixture f;
     f.sched.reply = "hi there";

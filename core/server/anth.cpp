@@ -117,9 +117,13 @@ const char* kMessagesKeys[] = {
 };
 
 /* The labels the API carries and that do nothing anywhere here: routing, bookkeeping, the
- * billing and geography headers the SDKs add. Named so that "we ignore it" is a decision. */
+ * billing and geography headers the SDKs add. Named so that "we ignore it" is a decision.
+ * context_management asks the server to edit the conversation's own history (clear old tool
+ * uses past a token trigger); a server that does not rewrite history answers the same
+ * generation, and the client -- which sends it -- keeps its window with its own compaction,
+ * so the policy is a token-saving no-op here rather than a refusal that stops the client. */
 const char* kInertMessages[] = {
-    "metadata", "service_tier", "billing_headers", "inference_geo_id",
+    "metadata", "service_tier", "billing_headers", "inference_geo_id", "context_management",
 };
 
 struct RejectedMsg { const char* key; const char* why; };

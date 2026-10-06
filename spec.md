@@ -1555,7 +1555,12 @@ Anthropic keeps — `input_tokens` excluding what the cache supplied, `cache_rea
 apart. Streaming is Anthropic's event stream (message_start, content_block_* with indices over the
 whole message, message_delta, message_stop) rather than OpenAI's deltas and `[DONE]`. The
 `x-api-key` header is accepted alongside `Authorization: Bearer`, because that is the header the
-Anthropic clients send.
+Anthropic clients send. A few top-level fields the clients send are taken and not acted on, named
+as a decision rather than silently dropped: `metadata`, `service_tier`, `billing_headers`,
+`inference_geo_id` and `context_management` — the last asks the server to edit the conversation's
+own history, which a server that does not rewrite history cannot do, and the client keeps its
+window with its own compaction; `cache_control` on the system, messages and tools is read and
+dropped.
 
 Beside those, the operational set: `/health`, `/ping`, `/load`, `/version`, `/server_info`,
 `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`. Method spellings follow
