@@ -2976,9 +2976,13 @@ static inline bool r4d_moe_decode_band(long long T, long long n_expert) {
  * The four-bit formats gain at one and two tokens and not in between, which is where a
  * speculative decode step sits (one sequence at depth 3 is 40 rows); the five-bit format's one
  * block a pass is two to three times slower from 40 rows on, and two blocks are the faster at
- * every row count. */
+ * every row count.
+ *
+ * IN A WHOLE STEP THE FOUR-BIT FORMATS TAKE TWO BLOCKS UP TO 80 ROWS. The pass alone is a hair
+ * slower at 40 rows, but a one-stream decode step at depth 3 on Flash-Next (w4nl64a8h) is 1.1 %
+ * shorter at TP4 with two blocks than with one. */
 template <int W4>
-constexpr long long kMoeGuFk256Rows = W4 == 4 ? (1ll << 40) : (W4 == 2 || W4 == 3) ? 20 : 0;
+constexpr long long kMoeGuFk256Rows = W4 == 4 ? (1ll << 40) : (W4 == 2 || W4 == 3) ? 80 : 0;
 /* THE STAGED K OF THE DECODE FORM, pinned for a test: 0 is kMoeGuFk256Rows's rule, 1 one 128-wide
  * block a pass, 2 two wherever the shape allows it. r4d_selftest compares the two byte for byte,
  * so the two-block path is held to the one-block bytes whatever the row limit is. */
