@@ -232,7 +232,7 @@ not.
 | `ple_gate` |   | device | host |
 | `qk_norm_rope` |   | - | host |
 | `qk_norm_rope_gate` |   | device | - |
-| `qsa_block_key` |   | device | - |
+| `qsa_block_key` |   | device | host |
 | `qsa_score` |   | device | - |
 | `qsa_select` |   | device | - |
 | `qsa_tail_store` |   | device | - |
@@ -252,6 +252,7 @@ not.
 | `sample_argmax` | yes | device | host |
 | `sample_chain` |   | device | - |
 | `sample_dry` | yes | device | host |
+| `sample_logprobs` |   | device | host |
 | `sample_mask` | yes | device | host |
 | `sample_merge_topk` |   | device | host |
 | `sample_minp` | yes | device | host |

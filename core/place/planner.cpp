@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace rad {
 
@@ -79,7 +80,7 @@ int strategy_parse(const char* s, Strategy* out) {
 Budgets Budgets::from(const Config& c) {
     Budgets b;
     b.vram_weights = c.vram_weights_mib * 1024 * 1024;
-    b.host_pool    = c.host_pool_mib * 1024 * 1024;
+    b.host_pool    = (c.host_pool_mib + c.embedding_host_mib) * 1024 * 1024;
     b.ssd          = c.weights_disk_tier;
     return b;
 }
@@ -101,8 +102,28 @@ int64_t weight_bytes(const WeightInfo& w) {
 /* See planner.h. Planner::resolve_sites, Planner::build_units and Planner::pin_mapped, run over
  * the same program without allocating a Plan -- the budget resolver calls this before a Planner
  * exists. Kept adjacent to the three so a change to any of them has this in the same diff. */
+int64_t file_stage_reserve(int64_t widest, bool routed) {
+    return (int64_t)RAD_PLACE_FILE_STAGE_SLOTS * widest +
+           (routed ? (int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES : 0);
+}
+
+int64_t expert_vram_floor(const WeightFootprint& wf, int64_t host_room) {
+    if (wf.experts <= 0) return 0;
+    const int64_t all = wf.experts + wf.expert_spare;
+    return std::min(all, std::max<int64_t>(all + 2 * wf.expert_unit_max - host_room, 0));
+}
+
+int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
+    if (p.vram_budget == pool_bytes) return RAD_OK;
+    RAD_ERR("placement: rank %d planned against a %s weights budget (%lld bytes) and its weights "
+            "pool holds %s (%lld bytes): the planner and the pool were given different splits",
+            p.rank, humanb(p.vram_budget).c_str(), (long long)p.vram_budget,
+            humanb(pool_bytes).c_str(), (long long)pool_bytes);
+    return RAD_E_STATE;
+}
+
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
-                      TablePlacement ngram) {
+                      TablePlacement ngram, bool host_backend, bool container) {
     if (!out) return;
     *out = WeightFootprint{};
 
@@ -125,7 +146,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     /* build_units: a model-level weight is its own unit, everything else groups by the declared
      * (layer, expert). Ordered, for the same reason build_units is. */
     struct U { int32_t layer = -1, expert = -1; int64_t bytes = 0; bool mapped = false;
-               bool emb = false, ngram = false, host = true; };
+               bool emb = false, ngram = false, host = true, direct = true; };
     std::map<std::pair<int32_t, int32_t>, size_t> by_group;
     std::vector<U> units;
 
@@ -154,6 +175,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         mu.bytes = align_up(mu.bytes, a) + weight_bytes(wi);
         /* pin_mapped: THE WHOLE UNIT GOES, not the one weight. */
         if (w < device_ok.size() && !device_ok[w]) mu.mapped = true;
+        if (!weight_file_direct(wi, prog.ctx.world_size)) mu.direct = false;
         if (w < host_ok.size() && !host_ok[w]) mu.host = false;
         /* The placement flags' tables: model-level, so the unit is this one weight. */
         if (layer < 0) {
@@ -165,7 +187,9 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     /* And one align_up a unit, because that is how Mover::init spends the slab: `us.static_off =
      * align_up(static_need, RAD_ALIGN_UNIT)` before every unit it places. A budget that summed raw
      * bytes would be short by one alignment per unit, which on a 512-expert MoE is real. */
+    for (U& mu : units) mu.mapped = mapped_unit(mu.mapped, container && mu.direct, host_backend);
     std::map<int32_t, int64_t> layer_experts;
+    std::set<int64_t> expert_strides;
     bool ngram_host = true;
     for (const U& mu : units) if (mu.ngram && !mu.host) ngram_host = false;
     for (const U& mu : units) {
@@ -178,9 +202,20 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
          * placed in VRAM. */
         if (mu.mapped || (mu.ngram && ngram != TablePlacement::Vram)) out->mapped += b;
         else if (mu.emb && embedding == TablePlacement::Ram) out->hosted += b;
-        else if (mu.expert >= 0) { out->experts += b; layer_experts[mu.layer] += b; }
+        else if (mu.expert >= 0) {
+            out->experts += b;
+            layer_experts[mu.layer] += b;
+            out->expert_unit_max = std::max(out->expert_unit_max, b);
+            expert_strides.insert(b);
+        }
         else                     out->statics += b;
+        if (mu.layer >= 0 && !mu.mapped) out->layer_unit_max = std::max(out->layer_unit_max, b);
+        if (mu.expert >= 0 && mu.layer >= 0) out->routed = true;
     }
+    /* build_classes: one expert slab class a stride. */
+    for (int64_t s : expert_strides)
+        out->expert_spare += (int64_t)(RAD_PLACE_SHADOW_SLOTS + RAD_PLACE_STAGE_RING) * s +
+                             RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
     out->ngram_host = out->ngram > 0 && ngram_host;
@@ -251,8 +286,8 @@ void Planner::resolve_sites(const Program& prog) {
  * consulted, because it is not a budget question -- and so is an n-gram table --ngram-placement put
  * in RAM or on disk, whatever kernels could read it on a card. The other three off-device tiers are
  * what the planner falls back to when VRAM runs out; this one is where the weight has to be
- * whatever the budgets say, and charging a pool for bytes that are never copied would make the
- * operator size a pool against a number that does not exist.
+ * whatever the budgets say, and charging a pool for bytes that are never copied would size that
+ * pool against a number that does not exist.
  *
  * THE WHOLE UNIT GOES, not the one weight. A unit is the movement granularity and a half-mapped one
  * has no meaning -- and it costs nothing here, because `device_ok_` is cleared for EVERY weight
@@ -262,9 +297,15 @@ void Planner::resolve_sites(const Program& prog) {
 void Planner::pin_mapped(const Program& prog, Plan* p) {
     const TablePlacement ng = in_.config->ngram_resolved;
     for (MoveUnit& mu : p->units) {
-        bool host_only = false;
-        for (rad_weight w : mu.weights)
+        bool host_only = false, direct = in_.container;
+        for (rad_weight w : mu.weights) {
             if (w < device_ok_.size() && !device_ok_[w]) host_only = true;
+            if (w < prog.weights.size() &&
+                !weight_file_direct(prog.weights[w], prog.ctx.world_size)) direct = false;
+        }
+        /* On the host backend a unit stored in another form than its host kernel reads is placed
+         * like any other weight, in the pool its kernel can read too (mapped_unit). */
+        host_only = mapped_unit(host_only, direct, in_.host_backend);
         /* --ngram-placement keeps an n-gram table OFF THE CARD unless it says vram, whether or not
          * a device kernel could read it there: ram and disk are where the operator put it, and the
          * strategies below would otherwise spend the card on 48 GB of rows read sixteen a token. */
@@ -586,8 +627,8 @@ int Planner::assign_all_vram(Plan* p) {
         used += mu.slot_bytes;
     }
     if (p->vram_budget > 0 && used > p->vram_budget) {
-        p->notes.push_back(fmt("all_vram needs %s of weights against a --vram-weights-mib "
-                                  "budget of %s: %s short",
+        p->notes.push_back(fmt("all_vram needs %s of weights against a weights pool "
+                                  "of %s: %s short",
                                   humanb(used).c_str(), humanb(p->vram_budget).c_str(),
                                   humanb(used - p->vram_budget).c_str()));
         return RAD_E_NOMEM;
@@ -735,9 +776,9 @@ int Planner::assign_expert_tiered(Plan* p) {
     rank_units(p, &order);
 
     /* RESERVE THE SPARE SLOTS OUT OF THE BUDGET. The slab has to hold the residents AND the
-     * shadow slots a promotion writes into, and they all come out of --vram-weights-mib -- so a
+     * shadow slots a promotion writes into, and they all come out of the weights pool -- so a
      * fill that spends the whole budget on residents leaves the mover with nowhere to move into
-     * and, worse, makes the mover's allocation overrun the pool the operator sized.
+     * and, worse, makes the mover's allocation overrun the weights pool.
      *
      * Two passes, and the second is enough: the reserve depends only on the first pass's slot
      * counts, and the first pass over-counts (it had more room), so the reserve it produces is an
@@ -867,7 +908,7 @@ int Planner::assign_expert_tiered(Plan* p) {
             k = fill(uncapped, --cap);
         if (fixed + k.used + k.spare + k.file > p->vram_budget) {
             p->notes.push_back(fmt("the file tier's two layer buffers need %s, beside %s of "
-                                   "fixed weights, against a --vram-weights-mib budget of %s",
+                                   "fixed weights, against a weights pool of %s",
                                    humanb(k.file).c_str(), humanb(fixed).c_str(),
                                    humanb(p->vram_budget).c_str()));
             return RAD_E_NOMEM;
@@ -1086,8 +1127,8 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
         mu.host_forced = true;
         mu.reason = "--embedding-placement ram; read over the link in place";
         RAD_INFO("placement: '%s' (%s) in the pinned host pool, read in place "
-                 "(--embedding-placement %s)", name.c_str(), humanb(mu.bytes).c_str(),
-                 cfg.embedding_placement == TablePlacement::Auto ? "auto" : "ram");
+                 "(--embedding-placement ram%s)", name.c_str(), humanb(mu.bytes).c_str(),
+                 cfg.embedding_placement_given ? "" : ", the default");
     }
     /* Engine::plan resolves Ram only where weight_footprint found a table with this same test,
      * so an empty pass is a plan built from a different program than the budget was: a wiring
@@ -1157,7 +1198,7 @@ int Planner::plan(Plan* out) {
         }
         const int64_t windows = routed ? (int64_t)RAD_PLACE_FILE_WINDOWS *
                                          RAD_PLACE_FILE_WINDOW_BYTES : 0;
-        const int64_t need = (int64_t)RAD_PLACE_FILE_STAGE_SLOTS * widest + windows;
+        const int64_t need = file_stage_reserve(widest, routed);
         if (need > 0) {
             if (need >= out->host_budget) {
                 RAD_ERR("placement: the file tier needs %s of pinned staging (%d slots of %s%s) "
@@ -1210,7 +1251,8 @@ int Planner::assign(Plan* p) {
         /* Every pool is budgeted explicitly (spec §6). An offload strategy with no number to
          * spill against would have to infer one from free VRAM, and an engine that quietly
          * re-optimises its own split is an engine whose benchmarks do not reproduce. */
-        RAD_ERR("placement: %s needs --vram-weights-mib; there is nothing to spill against",
+        RAD_ERR("placement: %s needs a weights budget and none was resolved; there is nothing to "
+                "spill against",
                 strategy_name(s));
         return RAD_E_INVAL;
     }

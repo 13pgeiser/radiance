@@ -44,7 +44,7 @@ void usage() {
         "\n"
         "  -m, --model FILE   the .rad whose declared graph supplies the shapes\n"
         "      --home DIR     $RADIANCE_HOME; the cache is written to <home>/tune/<machine>.tune\n"
-        "      --kernels A:B  kernel plugin hierarchy, first wins\n"
+        "      --kernels A:B  the kernel libraries to load, first wins; default every library found\n"
         "      --op NAME      tune only ops whose name starts with NAME\n"
         "      --machine KEY  override the machine key (for writing a cache for another box)\n"
         "      --reps N       timing reps, median reported (default 5)\n"
@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
     meta.n_expert = mi("n_expert", 0);  meta.n_expert_used = mi("n_expert_used", 0);
     meta.n_expert_shared = mi("n_expert_shared", 0);
     meta.rms_eps = mf("rms_eps", 1e-6); meta.rope_theta = mf("rope_theta", 10000.f);
-    meta.rope_scale = mf("rope_scale", 1.f);
+    meta.rope_scale = 1.f;   /* the rotary's scaling is the free-form rope keys (rad_builder.h) */
 
     std::vector<std::string> kk, kv;
     std::vector<const char*> kp, vp;

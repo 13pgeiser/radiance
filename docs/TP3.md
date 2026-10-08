@@ -1,124 +1,165 @@
-# Three ranks: padding a checkpoint to a world its geometry does not divide
+# Any world size: the attention world, uneven delta-net heads, and nothing padded
 
-Radiance shards by dividing: `n_head`, `n_head_kv`, the GDN head counts and the vocabulary each
-split evenly across the world, and a count that does not divide is **refused at declare, by name**
-(`share.cpp`, `rad_arch.h`). Four ranks got through for Qwen3.8-Flash-Next by replicating the two
-KV heads in rank pairs (1.0.7). Three ranks cannot: 24 query heads, 2 KV heads, 16 GDN K heads and
-48 GDN V heads have no even share in 3, and replication needs a world that is a multiple of the
-head count. The engine is right to refuse. What this document describes is how to **change the
-checkpoint** so there is nothing to refuse, exactly, and what the engine gained so that the padded
-checkpoint then serves at three ranks.
+Radiance shards by dividing: `n_head`, `n_head_kv`, the delta-net head counts and the vocabulary
+each split across the world, and a count that does not divide is **refused at declare, by name**
+(`share.cpp`, `rad_arch.h`). Four ranks get through for Qwen3.8-Flash-Next by replicating the two
+KV heads in rank pairs; three did not: 24 query heads, 2 KV heads, 16 GDN K heads and 48 GDN V
+heads have no even share in 3, and replication needs a world that is a multiple of the head count.
+Padding the checkpoint offline (`tools/pad_tp.py`: zero heads appended so that 36 / 3 / 18 / 54
+divide) served three ranks exactly, at the cost of a second 115 GiB container for every model and
+a third of the attention and 2 of 18 delta-net heads computing zeros.
 
-The regime is tcclaviger's `vllm/config/tp_padding.py`, which pads the same model to the same
-shape at load time inside vLLM. Radiance has no load-time pad -- a container is served as it was
-converted -- so the pad is done once, offline, before `rad-convert`.
+This document describes what replaced it: **the shipped container serves at any world size**, with
+no tool and no second file. Two rules, both built from machinery the engine already had.
 
-## 1. What is padded, and why it is exact
+## 1. The attention world
 
-Every padded weight gains **zeros**, placed where a zero contributes nothing to the forward pass:
+`rad_arch.h` `geom_from` handles a world *above* the KV head count by replication, when the world
+is a multiple of the count. For a plugin that asks for it (`attn_world_ok`; qwen4exp does) it also
+handles a world that is **neither a divisor nor a multiple** of it:
 
-| block | tensor | gains | exact because |
-|---|---|---|---|
-| attention | `k_proj`, `v_proj` | zero **rows** (new KV heads) | a zero KV head stores zeros and is read only by zero query heads |
-| attention | `q_proj` (fused q+gate on Flash-Next: 512-row head blocks) | zero rows so every KV group has the new ratio | a zero query head attends uniformly, and its `o_proj` column is zero, so its output is 0 |
-| attention | `o_proj` | zero **columns** in the same head order | the zero heads' outputs are multiplied by zero |
-| GDN | `in_proj_qkvz`, `in_proj_ba` | zero rows per the fused layout (new K and V heads) | a zero head carries a zero state |
-| GDN | `conv1d` | zero channels | zero input, zero output |
-| GDN | `A_log`, `dt_bias` | zero heads | a zero head decays nothing |
-| GDN | `out_proj` | zero columns | the zero heads are multiplied by zero |
+> attention is served on the largest multiple of the KV head count under the world -- the
+> **attention world** -- and the ranks past it are **attention-zero**.
 
-Norms, embeddings, the lm_head, the router and the experts are untouched: their only width is
-`n_embd`. The experts stay at the model's own 640 and the plugin slices them by parity across the
-ranks (1.0.8: at three ranks the five 128-wide blocks go 2, 2, 1), so the +20 % expert bytes of a
-640 → 768 pad are not paid.
+Three ranks over two KV heads: the attention world is 2. Ranks 0 and 1 split the heads exactly as
+the two-rank serve does -- 12 query heads, one KV head, gqa 12, the same kernels -- and rank 2
+**computes no attention**: `rad_block_attn_gated_fp8.h` declares no projections, no attention and
+no cache store on it, and writes the block's output wire to zero with one `fill` (`docs/OPS.md`).
+The all-reduce and the residual after it see what they always saw, and the zero adds exactly
+nothing to the reduce. Five ranks over two: attention world 4 (two replicated pairs), rank 4
+attention-zero. Six: three pairs, no zero rank. A plugin that does not ask is refused at a world
+like these, by name, as before.
 
-For Qwen3.8-Flash-Next the pad is **24 → 36 query heads, 2 → 3 KV heads, GDN 16 → 18 K heads and
-48 → 54 V heads** -- head_dim 256 for attention and 128 for GDN are unchanged, so every rank at
-three declares 12 query heads, 1 KV head and gqa 12: **the same per-rank attention geometry the
-two-rank serve declares**, and the same kernels resolve. Dummies go **last**, as the vLLM pad does,
-so rank 2 carries them.
+**The KV groups stay in the same order on every rank.** The scheduler sees one program
+(`core/sched/batch.cpp` indexes `kv_groups[i]` by position) and one block table serves every rank,
+so an attention-zero rank declares its attention group like its peers and marks it
+`rad_kv_group_zero`: it carves nothing for it, holds the shared table's block count, lends none of
+it, and the tiers skip it when they move an entry. Every rank carves the same block count -- each
+is planned, asked what it could page (`KVManager::paged_tokens`; a rank whose only paged groups are
+zero limits nobody) and capped at the least before any carves.
 
-The cost is the dummies' arithmetic: 12 of 36 query heads and 2 of 18 GDN heads are zeros on the
-last rank, so three ranks do 1.5× the attention work of two for 1.5× the cards.
+**The attention-zero rank's pools are its own.** The budget resolver derives one split for every
+card, the dearest rank's -- and an attention-zero rank's cache costs a fraction of its peers' per
+token (at TP3 on Flash-Next it keeps only the QSA block keys: 2.3 GiB at the worst case where an
+attention rank's costs 15.2). Under `expert_tiered` with both pools derived, `Engine::plan` gives
+such a rank a KV pool that pages exactly the common token count (`KVManager::pool_mib_for_tokens`,
+the inverse of `paged_tokens`: the least whole MiB whose paged split reaches the count, exact
+because the split is monotone in the budget and its alignment is among the fixed costs) and moves the
+difference into its weights pool, no further than every one of its weights resident. Both readers
+of the resolved sizes take the rank's own split -- `Pools::configure` and the planner -- so the
+grown pool is planned into, and startup refuses a rank whose plan and weights pool disagree, or
+whose re-sized KV pool pages fewer tokens than it was sized for. The token count, the carve, the
+loan and the attention ranks' pools are unchanged, and `auto` keeps the common split (a fully
+resident rank would choose all_vram while its peers spill). `--deterministic` and a device without virtual memory
+management re-split like any other: the cache does not lend there, and the bytes the rank never
+pages are as much its experts' as they are under a lending cache. The condition is the cost, not
+the world: a rank is re-split only where its cache costs less per token than the dearest rank's,
+which at TP2/TP4 no rank does. A rank that qualifies and keeps the common split names the reason on
+its `kv: rank N's cache costs ...` line. The pinned host pool is not re-split: every rank allocates
+its whole `--host-pool-mib`, and a re-split rank whose weights all fit on the card says so
+(`its pinned host pool holds no weights`). The log line, and the mover on the third rank:
 
-## 2. The tool
-
-`tools/pad_tp.py` (Python, numpy only; no torch) rewrites a Hugging Face safetensors checkpoint:
-
-```sh
-tools/pad_tp.py SRC DST --heads 36 --kv-heads 3 --gdn-k 18 --gdn-v 54 --sparse
-tools/pad_verify.py SRC DST
+```
+kv: rank 2's cache costs 2.27 GiB at the worst case where its dearest peer's costs 15.16 GiB, so its KV pool pages the common 1446302 tokens in 1811 MiB instead of 10881; its weights pool grows 19747 -> 21692 MiB (every weight resident wants 21.18 GiB), and 7125 MiB stay unclaimed
+I[2] mover: 25142 slab slots (64 shadow), 0 pinned pool slots
 ```
 
-It streams one tensor at a time (a 336 GiB checkpoint pads in a few GB of RAM), reads bf16 as raw
-u16 (no arithmetic happens), rewrites `config.json` with the new counts and an explicit `head_dim`,
-and handles the fused layouts: the Flash-Next `q_proj` that carries the attention gate beside each
-query head, and the GDN `in_proj_qkvz` / `in_proj_ba` row order.
+The settle check's INFO line on that card names the unclaimed MiB and points at this line rather
+than at the budget's `unusable` line alone.
 
-`--sparse` is for checkpoints larger than the free disk. Instead of copying, it **reflinks** every
-original shard (btrfs, XFS; `cp --reflink`) and writes only the padded tensors into new shards named
-`model-00000-of-NNNNN-tp3pad-*.safetensors`. Radiance's reader lists the index's shards sorted by
-name and keeps the **first** tensor of a name (`checkpoint.cpp`, `emplace`), so the new shards
-shadow the originals by sorting first. Flash-Next: 340 tensors, 6.6 GB of new bytes, the 131
-original shards shared.
+Under a smaller attention world the plain even shard over `world` is the wrong cut for every
+attention projection, so the attention ranks declare **spans** (`rad_weight_shard_span`, the same
+call the KV replication uses for k/v): q|gate rows and output columns `[attn_rank * n_head,
++n_head)` heads, k/v rows at `kv_off`. When the attention world is the world -- every TP2 and TP4
+deployment -- no span is declared and the block declares as it always did.
 
-`tools/pad_verify.py` reads both checkpoints back and checks every tensor: an untouched tensor is
-byte-identical, a padded one is the source in its place and zeros everywhere else. Run it before
-`rad-convert`; a pad that passes it cannot change what the model computes.
+## 2. Uneven delta-net heads
 
-Padding proved on Llama-3.2-3B (24/8 heads, gqa 3 → 36/9, gqa 4): a 28-layer numpy forward on the
-padded weights gives the same argmax as the original with max |Δlogit| 2.1e-5 (fp32 summation
-order), and on the engine TP1 on the padded checkpoint produces the same text as TP1 on the
-original at temperature 0.
+The delta net has no KV-head constraint: its kernels are bound on head *widths* (`head_k`,
+`head_v`, the chunk) and take any head count. So 16 K heads over three ranks are **5, 5 and 6**,
+each rank's V heads the same multiple of its K heads (48 / 16 = 3: 15, 15, 18), every rank real
+heads, nothing padded. The extra head goes to the rank without attention (`remainder_place` in
+`rad_arch.h`): it has the time, and the rank that would otherwise hold the extra head AND attention
+is the step's slowest. The experts' extra block stays on the parity rotation (`qwen4exp_fp8.cpp`
+says why). `qwen4exp` computes the split and `rad_block_gdn_fp8.h` declares it as spans of the
+container's rows. Each rank's recurrent state is its own size, so a fresh slot is cleared, a
+snapshot taken and a tier entry laid out by each rank's own plan: a slot of the snapshot store or
+the tiers is the sum of the ranks' shares, each rank's where the ones before it end.
 
-## 3. What the engine gained for three ranks
+That needed one thing the span call could not say. `in_proj_qkv|z` is four projections stacked
+along dim 0 -- q 2048, k 2048, v 6144, z 6144 rows -- and `rad_weight_shard_span` takes one
+`[lo, hi)` applied to every stacked part, which assumes the parts are equal.
+**`rad_weight_shard_span_parts`** (an additive export) takes a span per part together with each
+part's whole extent in the container; `share.cpp` cuts every part by its own rows. The conv
+channels `[q|k|v]`, the `[a|b]` projections, `A_log`, `dt_bias` and the output projection's
+columns take the same rank's heads. The even split, when the counts divide, is untouched.
 
-- **libr4d: `all_reduce` and `all_gather` at world 3.** `ar_oneshot_3rank_exact` is the wide
-  one-shot family's template at 3; `ar_gather_3rank` the same for the gather the vocab-parallel
-  sampler declares. Both share the wide family's instance (scratch, `[block][source]` flags, seq
-  counters). There is no two-shot at 3: it shards the message `world` ways and a residual width
-  such as 2560 does not divide by 3. `wht6` is a two-rank wire; three ranks take the exact one, as
-  four do. Selftest: `--case ar_oneshot_3rank_exact` and `--case ar_gather_3rank`, bit-exact against
-  the host sum / concatenation on three gfx1201 cards, with the two-rank controls unchanged.
-- **The vocabulary at a world that does not divide it.** 248 320 rows do not divide by 3 and
-  `share.cpp` refuses a row shard without a declared span. `qwen4exp` now declares the rank's span
-  for `token_embd` and `output`, and the split rule (`rad_arch.h` `shard_extent` / `shard_begin`,
-  restated in `core/engine.cpp`) keeps the even share whenever the world divides the vocabulary and
-  otherwise rounds the per-rank count up to a **128-row block** -- a block-scaled fp8 head refuses a
-  cut inside a tile. At three the ranks take 82 816, 82 816 and 82 688; two and four ranks divide
-  248 320 evenly and are untouched.
-- Everything else three ranks need was already there by 1.0.8: the width split of the experts at
-  any world up to the block count, the uneven tile share of the plain bf16 (protected) experts, the
-  N-rank gather's placement.
+## 3. What this is built from
+
+- `rad_weight_shard_span_parts(b, w, lo, hi, total, n)` -- a span per stacked part.
+- `rad_kv_group_zero(b, g)` -- this rank keeps no cache for a paged group.
+- the `fill` op -- libr4d's `fill_bf16`, libref's `ref_fill`.
+- `Geom::attn_world / attn_rank / attn_zero`, set by `geom_from` under `attn_world_ok`;
+  `GdnFP8::Config::k_first / v_first`, set by the plugin.
+- The exports are additive: `RAD_ABI_VERSION` does not move, and a plugin that does not call them
+  declares as before. `tests/share_test.cpp` holds the per-part cut, `tests/arch_test.cpp` the
+  three-rank declaration, `tests/mem_test.cpp` the capped carve, the zero group and a tier entry
+  moved across ranks with unequal shares.
+
+**A load check that came with it.** The relayout pool refuses to finish when any staged weight was
+never delivered: a slot nothing wrote holds whatever the card had there -- zeros on a card whose
+freed memory the driver wipes, garbage after a reset ("VRAM is lost"). The instrument that shows
+such a read on any card:
+
+    RADIANCE_DEBUG_POISON_ALLOC=255 radiance --model stock.rad --tp 3 ...
+
+fills every fresh device allocation with 0xFF (NaN in every float width) before it is handed out;
+the serve must answer exactly as without it. `RADIANCE_DEBUG_POISON_RANGE=lo:hi` narrows the fill
+to a thread's allocation ordinals for a bisect (`core/device/dispatch.cpp`).
 
 ## 4. Serving
 
 ```sh
-tools/pad_tp.py ~/models/Qwen3.8-Flash-Next ~/models/Qwen3.8-Flash-Next-tp3pad \
-    --heads 36 --kv-heads 3 --gdn-k 18 --gdn-v 54 --sparse
-tools/pad_verify.py ~/models/Qwen3.8-Flash-Next ~/models/Qwen3.8-Flash-Next-tp3pad
-build/bin/rad-convert ~/models/Qwen3.8-Flash-Next-tp3pad -o qfn-tp3pad.rad \
-    --recipe data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe
-radiance --model qfn-tp3pad.rad --tp 3 --tp-wire exact --max-num-seqs 8 --max-model-len 200000 \
-    --placement expert_tiered --host-pool-mib 8192 --gpu-headroom-mib 96 \
-    --expert-vs-cache-ratio 0.82 --kv-cache-dtype fp8 --num-speculative-tokens 3 \
-    --max-num-batched-tokens 2048
+radiance --model qwen3.8-next-flash-fp8-iq4r-moe.rad --tp 3 --tp-wire exact --max-num-seqs 8 \
+    --max-model-len 262144 --placement expert_tiered --host-pool-mib 8192 \
+    --gpu-headroom-mib 96 --kv-cache-dtype fp8 \
+    --num-speculative-tokens 3 --max-num-batched-tokens 2048
 ```
 
-Measured on three Radeon AI PRO R9700 (gfx1201, PCIe Gen5 x16, Threadripper PRO 9955WX), the
-uncensored Flash-Next fine-tune padded as above and converted with the shipped recipe
-(`qwen4exp-w4nl64-i8-hc8m`, here without Hessians: nearest into the codebook), on 1.0.8 with
-the changes above; the two-rank column is the shipped `qwen3.8-next-flash-fp8-iq4r-moe.rad` on the same box:
+The exact all-reduce at three ranks is the wide family's one-shot up to 1 MiB a message (every
+decode step) and its two-shot above it (every prefill chunk): reduce-scatter + all-gather, which
+sends 4/3 of the message per rank instead of twice it. A message rarely divides into thirds -- a
+2048-wide bf16 row is 256 16-byte words -- so the first `words % 3` shards take one word more.
+Both rows fold in fp32 in ascending rank order, so the band edge between them changes no bits.
+`--tp-wire wht6` at three ranks is the four-rank tiered-int8 wire over the same uneven two-shot,
+above `--tp-wire-min-kb`; under it, the exact one-shot.
 
-| | three ranks, padded | two ranks, shipped container |
-|---|---|---|
-| READY from cold | 45 s | 35 s |
-| 1 / 4 / 8 streams, aggregate t/s | 173.5 / 332.2 / 410.9 | 156 / 320 / 404 |
-| 4 streams at 100 K context, per stream | 41.8 | 41.2 |
-| warm-prefix TTFT, 60 K prompt, second time | 0.3 s (cold 8.2 s) | — |
-| HumanEval / GSM8K | 0.854 / 0.915 | 0.854 / 0.940 |
+The log says what the geometry did:
 
-The GSM8K gap is the Hessians the shipped container was quantised against and this one was not;
-the GPTQ'd conversion of the same padded checkpoint is the comparison that closes it. Hi-vocab
-tokens (CJK, Cyrillic -- rank 2's lm_head shard, the three-rank gather) decode correctly; no engine
-warnings; every band the run issued resolved to a device kernel.
+```
+radiance: world_size = 3 over n_head_kv = 2: attention on 2 rank(s), rank(s) 2..2 carry no attention and take the delta net's remainder first
+radiance: qwen4exp: rank 0 takes delta-net K heads [6, 11) of 16 and V heads [18, 33) of 48
+radiance: qwen4exp: rank 1 takes delta-net K heads [11, 16) of 16 and V heads [33, 48) of 48
+radiance: qwen4exp: rank 2 takes delta-net K heads [0, 6) of 16 and V heads [0, 18) of 48
+```
+
+Measured by the contributor on three Radeon AI PRO R9700 (gfx1201, PCIe Gen5 x16) at an earlier
+state of this design -- the attention-zero rank then ran its projections on zero weights, and the
+extra delta-net head sat on rank 0 -- with the uncensored Flash-Next fine-tune. Hot = 1 / 4 / 8
+streams, 8 K prompt, 1 K generated, aggregate tok/s; crowd = 4 streams at 100 K context, per
+stream; HumanEval 164 and a 200-question GSM8K subset at temperature 0:
+
+| container | `--tp` | hot c1 / c4 / c8 | crowd | HE | GSM8K |
+|---|---|---|---|---|---|
+| unpadded | 3 | 191 / 309 / 353 | 42.7 | 0.878 | 0.925 |
+| unpadded, the same file | 2 | 177 / 308 / 377 | 33.8 | 0.884 | 0.915 |
+| padded offline | 3 | 182 / 288 / 395 | 43.5 | 0.848 | 0.935 |
+
+Three ranks buy the single stream and the long-context crowd, not the eight-stream aggregate. The
+quality rows are within a rerun of each other (HumanEval moves by about 3 of 164 between runs of one
+container); unpadded and padded at three ranks gave the same answers on 40 prompts at temperature
+0, bit-identical on one -- the head regroup changes the order the all-reduce sums in, and near-ties
+flip.
+
+`tools/pad_tp.py` and `tools/pad_verify.py` remain in the tree: they are how a checkpoint is padded
+for an engine that has no attention world, and how a pad is verified, and nothing here needs them.

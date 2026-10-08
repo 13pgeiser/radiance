@@ -16,6 +16,7 @@
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_runtime.h"
+#include "rad_yarn.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -576,6 +577,18 @@ struct Geom {
      * declares a row-sharded k/v passes it straight through as `span_lo`. Zero on every split
      * deployment, which is what keeps TP2 reading the projection exactly as it always did. */
     int64_t kv_off   = 0;
+    /* THE ATTENTION WORLD. A world size the KV head count neither divides nor is a multiple of
+     * -- three ranks over Flash-Next's two KV heads -- serves attention on the largest multiple
+     * of the head count below it (`attn_world`, here 2: split, or replicated when that is still
+     * above the count) and the remaining ranks are ATTENTION-ZERO: they declare the same heads and
+     * the same program as their peers, compute no attention (a `fill` of the block's output and
+     * a zero KV group, rad_kv_group_zero) and add exactly zero to the reduce. `attn_rank` is this
+     * rank's index inside the attention world (an attention-zero rank clamps to the last). When
+     * attn_world == world nothing here is used and every block declares as it always did. Set
+     * only for a plugin that asks for it (geom_from's `attn_world_ok`). */
+    int     attn_world = 1;
+    int     attn_rank  = 0;
+    bool    attn_zero  = false;
     int64_t n_ff       = 0;    /* per rank */
     int64_t n_ff_all   = 0;
     int64_t max_tok    = 0;
@@ -614,6 +627,7 @@ struct Geom {
     float   wadd_qk    = 0.0f;
     float   theta      = 1e6f;
     float   rope_scale = 1.0f;
+    RadYarn yarn;
     /* M-RoPE: the checkpoint's `mrope_section`, when it has one. A model whose rotary has several
      * position components declares `rope` with `rope_mode` and these sections and hands it
      * RadBatch::rope_pos; empty, the rotary is one-component NeoX over `positions`. Stored here
@@ -717,13 +731,35 @@ inline long long meta_int2(const RadModelMeta* m, const char* gguf_key, const ch
     return v == sentinel ? dflt : v;
 }
 
+/* THE REMAINDER-FIRST ORDER OF THE RANKS. What does not divide evenly over the world and is a
+ * HEAD'S worth of work -- the extra delta-net head -- goes to the ranks with NO attention first:
+ * they pay nothing for attention (rad_block_attn_gated_fp8.h: one fill) and keep no attention
+ * cache (rad_kv_group_zero), so they have the time for it, and the rank that held the extra head
+ * AND attention -- the step's slowest -- is lighter for it. An expert's extra block is not a
+ * head's worth (qwen4exp_fp8.cpp says why it stays on the rotation). This is a rank's PLACE in
+ * that order: the attention-zero ranks take places 0..n-1 whatever `parity` is, and the attention
+ * ranks follow in the rotation by `parity` -- so where no rank is attention-zero (every world the
+ * heads divide) the place is exactly (rank - parity) mod world and every cut is the even one. */
+inline int64_t remainder_place(const Geom& g, int rank, int parity) {
+    const int nz = g.world - g.attn_world;
+    if (rank >= g.attn_world) return rank - g.attn_world;
+    const int aw = g.attn_world;
+    return nz + ((rank - parity) % aw + aw) % aw;
+}
+
 /* `arch_splits_ff`: the plugin divides the feed-forward width across the ranks ITSELF (qwen4exp:
  * the routed experts' width is cut by whole fp8 blocks, by parity, at any world up to the block
  * count). With it set, a width the world does not divide is left whole in g.n_ff and the plugin
  * takes its slice from there; without it the refusal stands, because for every other plugin g.n_ff
  * IS the per-rank width. A width that does divide is unaffected either way. */
+/* `attn_world`: the plugin's attention block serves a SMALLER ATTENTION WORLD (Geom::attn_world)
+ * -- it declares the attention-zero rank's fill and zero KV group and spans the attention
+ * projections by `attn_rank`. Only rad_block_attn_gated_fp8.h does. Without it a world the KV head
+ * count neither divides nor is a multiple of is refused here, by name, rather than declared with
+ * an even shard the block would then cut wrongly. */
 inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
-                     const char* dtype, uint32_t act_dtype, bool arch_splits_ff = false) {
+                     const char* dtype, uint32_t act_dtype, bool arch_splits_ff = false,
+                     bool attn_world_ok = false) {
     if (!m || !c) return RAD_E_INVAL;
     if (c->is_draft) {
         /* A drafter declared into this plugin would need a second set of per-rank handles and a
@@ -755,7 +791,7 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.wire_min_bytes = c->tp_wire_min_bytes;
     g.eps       = m->rms_eps;
     g.theta     = m->rope_theta;
-    g.rope_scale= m->rope_scale ? m->rope_scale : 1.0f;
+    g.rope_scale= 1.0f;   /* yarn_from reads the model's rotary scaling */
     g.dtype     = dtype;
     g.act_dtype = act_dtype;
     {
@@ -786,7 +822,23 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     }
 
     int s;
-    if ((s = divide_or_fail(g.n_head_all,    g.world, "n_head",    &g.n_head))    < 0) return s;
+    /* THE ATTENTION WORLD (see the field). Below the KV head count, or a multiple of it, it is the
+     * world and the two rules that follow run on the world as before. Otherwise it is the largest
+     * multiple of the head count under the world, and the ranks past it carry zero attention. */
+    g.attn_world = g.world;
+    g.attn_rank  = g.rank;
+    g.attn_zero  = false;
+    if (attn_world_ok && g.world > g.n_head_kv_all && g.world % g.n_head_kv_all != 0) {
+        g.attn_world = (int)(g.n_head_kv_all * (g.world / g.n_head_kv_all));
+        g.attn_zero  = g.rank >= g.attn_world;
+        g.attn_rank  = g.attn_zero ? g.attn_world - 1 : g.rank;
+        fprintf(stderr, "radiance: world_size = %d over n_head_kv = %lld: attention on %d rank(s), "
+                        "rank(s) %d..%d carry no attention and take the delta net's remainder "
+                        "first\n", g.world, (long long)g.n_head_kv_all,
+                g.attn_world, g.attn_world, g.world - 1);
+    }
+    const int aw = g.attn_world, ar = g.attn_rank;
+    if ((s = divide_or_fail(g.n_head_all, aw, "n_head", &g.n_head)) < 0) return s;
     /* THE KV HEADS ARE REPLICATED WHEN THERE ARE NOT ENOUGH TO SPLIT. There is one row-span per KV
      * head and no way to hand four ranks half a head, so `divide_or_fail` on n_head_kv is the
      * wrong verb once world exceeds the head count -- the question is not rounding, it is whether
@@ -805,19 +857,24 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
      *
      * When world <= n_head_kv_all the split below is untouched, so a world that divides the KV
      * heads -- TP2 on this family -- declares exactly as it did before replication existed. */
-    if (g.world > g.n_head_kv_all) {
-        if (g.world % g.n_head_kv_all != 0) {
+    if (aw > g.n_head_kv_all) {
+        /* aw is a multiple of the head count by construction (the world itself, checked here, or
+         * the attention world, which is one). */
+        if (aw % g.n_head_kv_all != 0) {
             fprintf(stderr, "radiance: world_size = %d cannot replicate n_head_kv = %lld; "
                             "replication needs world to be a multiple of the KV head count\n",
-                    g.world, (long long)g.n_head_kv_all);
+                    aw, (long long)g.n_head_kv_all);
             return RAD_E_INVAL;
         }
-        g.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
-        g.kv_off    = (g.rank / (g.world / g.n_head_kv_all)) * g.head_dim;
-    } else if ((s = divide_or_fail(g.n_head_kv_all, g.world, "n_head_kv", &g.n_head_kv)) < 0) {
+        g.n_head_kv = 1;   /* aw / n_head_kv_all ranks share each KV head */
+        g.kv_off    = (ar / (aw / g.n_head_kv_all)) * g.head_dim;
+    } else if ((s = divide_or_fail(g.n_head_kv_all, aw, "n_head_kv", &g.n_head_kv)) < 0) {
         return s;
     } else {
-        g.kv_off = 0;   /* a split rank reads the rows the plain row-shard already gives it */
+        /* A split rank reads the rows the plain row-shard gives it -- when the attention world
+         * is the world. Under a smaller attention world the even shard over `world` is the wrong
+         * cut, and the block spans [kv_off, kv_off + kv_dim) instead. */
+        g.kv_off = aw == g.world ? 0 : ar * g.n_head_kv * g.head_dim;
     }
     if (arch_splits_ff && g.world > 1 && g.n_ff_all % g.world != 0) {
         g.n_ff = g.n_ff_all;   /* the plugin slices it (see the parameter's comment) */
@@ -968,19 +1025,140 @@ inline RadOperand rope_posmc(const Geom& g, const RadBatch* b, int64_t T) {
  * cannot rotate. */
 inline bool rope_mixed(const RadBatch* b) { return b->rope_pos && b->rope_mixed; }
 
+/* A rotary op declared with the geometry's YaRN coefficients appended. A model without YaRN declares
+ * exactly the parameters it was given, so its op identities and tune keys are unchanged. */
+inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
+                          const RadParam* params, int n, const rad_weight* weights, int nw) {
+    if (g.yarn.factor == 0.0f) return rad_decl_op(b, name, params, n, weights, nw);
+    std::vector<RadParam> p(params, params + n);
+    p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
+    p.push_back(RAD_F64("yarn_low", g.yarn.low));
+    p.push_back(RAD_F64("yarn_high", g.yarn.high));
+    p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
+    return rad_decl_op(b, name, p.data(), (int)p.size(), weights, nw);
+}
+
+/* THE ONE READER OF A MODEL'S ROTARY SCALING. Every architecture calls it after geom_from, for the
+ * target ("") and for a drafter with a config of its own ("draft."), and it sets `g.rope_scale` and
+ * `g.yarn` from the free-form keys and from nothing else. RadModelMeta::rope_scale is not read: a
+ * factor without its type would be a linear position divide for a scheme that is not one.
+ *
+ * The object read is the first of `text_config.rope_parameters.`, `rope_parameters.`,
+ * `text_config.rope_scaling.`, `rope_scaling.` (a drafter: `draft.rope_parameters.`,
+ * `draft.rope_scaling.`) that names a type in `rope_type` or `type`; a multimodal target's
+ * text_config is authoritative. core/format/rope_override.h writes --rope-scaling into the same
+ * object, found in the same order.
+ *
+ *   default, mrope   no scaling (`mrope` is the legacy Qwen2-VL spelling of default + sections)
+ *   linear           positions divided by `factor`
+ *   yarn             static YaRN: frequencies blended over the correction range that `factor`,
+ *                    `original_max_position_embeddings`, `beta_fast`/`beta_slow` and `truncate`
+ *                    give, cos/sin scaled by `attention_factor` (default 1 + 0.1 ln factor). The
+ *                    factor is the config's, read as vLLM and transformers read it.
+ *
+ * Anything else -- llama3, longrope, dynamic -- is refused by name, as is YaRN's `mscale` form. A
+ * refusal leaves the geometry as it was. */
+inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int64_t rot) {
+    const std::string root(prefix);
+    const char* who = root.empty() ? "target" : "draft";
+    const std::vector<std::string> homes = root.empty()
+        ? std::vector<std::string>{"text_config.rope_parameters.", "rope_parameters.",
+                                    "text_config.rope_scaling.", "rope_scaling."}
+        : std::vector<std::string>{root + "rope_parameters.", root + "rope_scaling."};
+    std::string home, type_key;
+    const char* type = nullptr;
+    for (const auto& h : homes) {
+        for (const char* t : {"rope_type", "type"})
+            if ((type = rad_meta_gets(meta, (h + t).c_str(), nullptr))) { type_key = h + t; break; }
+        if (type) { home = h; break; }
+    }
+    if (!type || !std::strcmp(type, "default") || !std::strcmp(type, "mrope")) {
+        g.yarn = {};
+        g.rope_scale = 1.0f;
+        return RAD_OK;
+    }
+    auto get = [&](const char* key, double fallback) {
+        const char* text = rad_meta_gets(meta, (home + key).c_str(), nullptr);
+        if (!text) return fallback;
+        char* end = nullptr;
+        const double value = std::strtod(text, &end);
+        if (end == text) return (double)NAN;
+        while (*end == ' ' || *end == '\t' || *end == '\n') ++end;
+        return *end ? (double)NAN : value;
+    };
+    if (!std::strcmp(type, "linear")) {
+        const double factor = get("factor", 0.0);
+        const float scale = (float)factor;
+        if (!std::isfinite(factor) || factor <= 0.0 || !std::isfinite(scale) || scale <= 0.0f) {
+            fprintf(stderr, "radiance: %s linear rotary scaling (%s) needs a finite factor > 0\n",
+                    who, home.c_str());
+            return RAD_E_INVAL;
+        }
+        g.yarn = {};
+        g.rope_scale = scale;
+        return RAD_OK;
+    }
+    if (std::strcmp(type, "yarn")) {
+        fprintf(stderr, "radiance: %s rotary type '%s' (%s) is not implemented; default, linear "
+                        "and yarn are\n", who, type, type_key.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    /* `truncate` is a JSON boolean, which the converter writes as 1 or 0; true and false spelled
+     * out are the same answer. */
+    double truncate = 1.0;
+    if (const char* t = rad_meta_gets(meta, (home + "truncate").c_str(), nullptr))
+        truncate = !std::strcmp(t, "true") ? 1.0 : !std::strcmp(t, "false") ? 0.0 : get("truncate", 1.0);
+    const double factor = get("factor", 0.0), original = get("original_max_position_embeddings", 0.0);
+    const double fast = get("beta_fast", 32.0), slow = get("beta_slow", 1.0);
+    const double magnitude = get("attention_factor", factor > 1.0 ? 1.0 + 0.1 * std::log(factor) : 1.0);
+    if (!std::isfinite(factor) || factor < 1.0 || !std::isfinite(original) || original < 1.0 ||
+        original != std::floor(original) || (truncate != 0.0 && truncate != 1.0) ||
+        !std::isfinite(fast) || !std::isfinite(slow) || slow <= 0.0 || fast < slow ||
+        !std::isfinite(magnitude) || magnitude <= 0.0 || !std::isfinite(g.theta) || g.theta <= 1.0f ||
+        rot < 2 || (rot & 1)) {
+        fprintf(stderr, "radiance: %s YaRN (%s) needs a finite factor >= 1, an integral "
+                        "original_max_position_embeddings > 0, beta_fast >= beta_slow > 0, "
+                        "attention_factor > 0 and truncate true or false\n", who, home.c_str());
+        return RAD_E_INVAL;
+    }
+    /* mscale variants are a different contract; never silently ignore them. */
+    for (const char* k : {"mscale", "mscale_all_dim"})
+        if (rad_meta_gets(meta, (home + k).c_str(), nullptr)) {
+            fprintf(stderr, "radiance: %s YaRN %s%s is not implemented; attention_factor is\n",
+                    who, home.c_str(), k);
+            return RAD_E_UNSUPPORTED;
+        }
+    auto correction = [&](double beta) {
+        return rot * std::log(original / (beta * 2.0 * 3.14159265358979323846)) /
+               (2.0 * std::log((double)g.theta));
+    };
+    double low = correction(fast), high = correction(slow);
+    if (truncate != 0.0) { low = std::floor(low); high = std::ceil(high); }
+    const RadYarn y = {(float)factor, (float)std::max(0.0, low),
+                       (float)std::min((double)rot - 1, high), (float)magnitude};
+    if (!rad_yarn_valid(y)) {
+        fprintf(stderr, "radiance: %s YaRN (%s) resolves to an empty correction range\n", who,
+                home.c_str());
+        return RAD_E_INVAL;
+    }
+    g.yarn = y;
+    g.rope_scale = 1.0f; /* YaRN blends frequencies; it does not divide positions. */
+    return RAD_OK;
+}
+
 /* `rope` declared for the geometry's rotary: M-RoPE's mode and sections when the model has them,
  * `mode` otherwise. */
 inline rad_op decl_rope(RadBuilder* b, const Geom& g, int64_t rows, int64_t head_dim,
                         int64_t n_head, int64_t n_head_kv, int64_t rot, const char* mode) {
     if (g.rope_mc)
-        return RAD_OP(b, "rope",
+        return decl_rotary(b, g, "rope",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", head_dim),
                                  RAD_INT("n_head", n_head), RAD_INT("n_head_kv", n_head_kv),
                                  RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
                                  RAD_STR("mode", g.rope_mode), RAD_INT("rotary_dim", rot),
                                  RAD_STR("sections", g.rope_sections)),
                       RAD_NOWEIGHTS);
-    return RAD_OP(b, "rope",
+    return decl_rotary(b, g, "rope",
                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", head_dim),
                              RAD_INT("n_head", n_head), RAD_INT("n_head_kv", n_head_kv),
                              RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),

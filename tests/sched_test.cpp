@@ -16,6 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <string>
+
+#include <unistd.h>
 
 using namespace rad;
 
@@ -280,6 +283,11 @@ struct FakeKV : IKVManager {
         it->second.dirty[(size_t)g] = INT64_MAX;
         return d;
     }
+    /* Snapshot slots the store has given back; every other slot is held. */
+    std::vector<int32_t> ck_gone;
+    bool checkpoint_held(int32_t slot) const override {
+        return std::find(ck_gone.begin(), ck_gone.end(), slot) == ck_gone.end();
+    }
     /* Blocks an elastic pool has handed back to the card: still carved and free, but not
      * available to hand out until the pool grows again. free_blocks() is bounded by that and
      * held_blocks() is not, which is the difference an elastic pool presents. */
@@ -359,14 +367,35 @@ struct FakePC : IPrefixCache {
     }
 
     mutable int64_t lookups = 0;
-    CacheHit lookup(const Request&, std::vector<std::vector<int32_t>>* out) const override {
+    /* A cap (HitCap) as prefix.cpp applies one: attention ends at a block at or below it, the
+     * linear state at the deepest checkpoint under that -- checkpoints at multiples of `interval`,
+     * none below `ckpt_lo` -- and the whole hit stands if that gives back too much. */
+    int64_t ckpt_lo = 0;
+    CacheHit lookup(const Request&, std::vector<std::vector<int32_t>>* out,
+                    const HitCap* cap) const override {
         ++lookups;
         if (out) {
             out->resize(groups.size());
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
                 (*out)[i] = seeded[i];
         }
-        return CacheHit{ attn, lin, src };
+        CacheHit h{ attn, lin, src };
+        const int64_t whole = src >= 0 ? lin : 0;
+        if (cap && attn > cap->tokens / 16 * 16 && whole > cap->tokens) {
+            const int64_t a = cap->tokens / 16 * 16;
+            int64_t l = std::min<int64_t>(lin, a) / interval * interval;
+            if (l < ckpt_lo) l = 0;
+            if (whole - l <= cap->max_give_back) {
+                h.n_attn_tokens = (int32_t)a;
+                h.n_linear_tokens = (int32_t)l;
+                h.checkpoint_slot = l > 0 ? src : -1;
+                h.given_back = (int32_t)(whole - l);
+                if (out)
+                    for (auto& b : *out)
+                        if ((int64_t)b.size() > a / 16) b.resize((size_t)(a / 16));
+            }
+        }
+        return h;
     }
     const std::vector<int32_t>& cached_groups() const override { return groups; }
 
@@ -388,9 +417,29 @@ struct FakePC : IPrefixCache {
         ++evict_calls;
         if (evict_grant <= 0) return 0;
         int64_t took = n < evict_grant ? n : evict_grant;
+        if (evict_frees) {
+            /* An entry is one block in every cached group: give that many back to the pool. */
+            int64_t have = seeded.empty() ? 0 : (int64_t)seeded[0].size();
+            took = std::min(took, have);
+            for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
+                for (int64_t k = 0; k < took; ++k) {
+                    kv->release(groups[i], seeded[i].back());
+                    seeded[i].pop_back();
+                }
+        }
         evict_grant -= took;
         evicted += took;
         return took;
+    }
+    bool evict_frees = false;    /* evict() returns the seeded blocks to the pool */
+    std::vector<uint64_t> holds, releases;
+    void hold(const Request& r) override { holds.push_back(r.id); }
+    void release(const Request& r) override { releases.push_back(r.id); }
+    /* What the reserve asked for, call by call. */
+    std::vector<int64_t> trims;
+    int64_t trim(int64_t n) override {
+        trims.push_back(n);
+        return 0;
     }
     /* Cumulative, like the real cache's: the scheduler publishes it as a counter and the
      * server takes deltas, so a fake that reported per-call would read as a cache that
@@ -402,7 +451,11 @@ struct FakePC : IPrefixCache {
         return ((pos / interval) + 1) * interval;
     }
     std::vector<int64_t> committed;
-    void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
+    std::vector<int64_t> resumed;                    /* the commits marked as resume points */
+    void commit_checkpoint(const Request&, int64_t pos, bool resume) override {
+        committed.push_back(pos);
+        if (resume) resumed.push_back(pos);
+    }
     int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
         ++reserved;
         *slot_out = next_slot++;
@@ -438,7 +491,8 @@ struct Fixture {
 
     ~Fixture() { sch.fini(); for (void* p : owned) std::free(p); }
 
-    void build(int64_t blocks = 4096, int64_t states = 64, int64_t max_tok = 512) {
+    void build(int64_t blocks = 4096, int64_t states = 64, int64_t max_tok = 512,
+               int64_t max_ctx = 4096) {
         g_gdn_ki = RadKernelInfo{};
         g_gdn_ki.name = "gdn_fake";
         g_gdn_ki.op = "gdn_chunked";
@@ -489,7 +543,7 @@ struct Fixture {
 
         cfg.max_tok = max_tok;
         cfg.max_seqs = 32;
-        cfg.max_ctx = 4096;
+        cfg.max_ctx = max_ctx;
         cfg.checkpoint_interval = 256;
         cfg.prefix_cache = true;
         /* `Config::n_spec` defaults to -1, which is `auto`: a REQUEST that engine_bringup resolves
@@ -618,10 +672,23 @@ TEST(prefill_chunks_split_at_the_checkpoint_interval) {
     CHECK_EQ(f.sch.plan_chunk(256, 1000, 512, &ck), 256);
     CHECK_EQ(ck, 512);
 
-    /* The final chunk is allowed to be short -- that is the accepted cost of owning the
-     * boundaries -- and writes no checkpoint because it does not reach one. */
-    CHECK_EQ(f.sch.plan_chunk(768, 1000, 512, &ck), 232);
+    /* The final chunk ends at the prompt's last quantum boundary and writes a checkpoint there:
+     * the next turn of a conversation resumes from it instead of from 768. The remainder, under a
+     * quantum, is the chunk after it and writes none -- that is the accepted cost of owning the
+     * boundaries. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1000, 512, &ck), 192);
+    CHECK_EQ(ck, 960);
+    CHECK_EQ(f.sch.plan_chunk(960, 1000, 512, &ck), 40);
     CHECK_EQ(ck, -1);
+    /* A prompt that ends less than a quantum past where the chunk starts has no boundary to
+     * split at, and one inside the first interval is cheap enough to prefill again. */
+    CHECK_EQ(f.sch.plan_chunk(768, 830, 512, &ck), 62);
+    CHECK_EQ(ck, -1);
+    CHECK_EQ(f.sch.plan_chunk(0, 200, 512, &ck), 200);
+    CHECK_EQ(ck, -1);
+    /* And a prompt ending on a quantum boundary takes its checkpoint at the end, unsplit. */
+    CHECK_EQ(f.sch.plan_chunk(768, 960, 512, &ck), 192);
+    CHECK_EQ(ck, 960);
 
     /* A budget short of the interval still ends on a quantum, never in the middle of a tile. */
     CHECK_EQ(f.sch.plan_chunk(0, 1000, 100, &ck), 64);
@@ -784,6 +851,23 @@ TEST(a_prefix_hit_starts_the_request_at_the_last_usable_checkpoint) {
     CHECK_EQ(f.pc.committed[0], 512);        /* ctx_len 256 + ckpt_tok 255 + 1 */
 }
 
+/* THE DEEPEST CHECKPOINT A PROMPT GETS IS ITS RESUME POINT, and it alone is committed as one: it is
+ * the state the next turn resumes from, and the tiers copy it off the card at once rather than
+ * with the rest of the conversation at its publish. */
+TEST(only_a_prompt_s_deepest_checkpoint_is_its_resume_point) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(1000, 8);
+    for (int i = 0; i < 64 && f.sch.find(a)->n_computed < 1000; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    REQUIRE(f.pc.committed.size() >= 2u);
+    REQUIRE_EQ(f.pc.resumed.size(), 1u);
+    CHECK_EQ(f.pc.resumed[0], f.pc.committed.back());
+}
+
 /* A hit that skipped tokens with no snapshot to resume from is the corruption this whole mechanism
  * exists to prevent, so it is refused outright rather than served with a zeroed state. */
 TEST(a_hit_with_no_checkpoint_slot_reuses_nothing) {
@@ -798,6 +882,35 @@ TEST(a_hit_with_no_checkpoint_slot_reuses_nothing) {
     CHECK(f.sch.step() != nullptr);
     CHECK_EQ(f.sch.find(a)->n_computed, 0);
     CHECK_EQ(f.sch.metrics().linear_cached_tokens, 0);
+}
+
+/* A RESTORE FROM A SLOT THE STORE GAVE BACK IS NEVER BUILT. The cache keeps a handed-out snapshot
+ * until the step that restores it has run, so this is a guard: a step that finds one is abandoned,
+ * the request gives its hit back and goes to the queue, and the next step prefills it from a fresh
+ * lookup rather than the engine stopping on the restore. */
+TEST(a_restore_from_a_slot_the_store_gave_back_is_prefilled_again) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    f.pc.seed(304);
+    f.pc.lin = 256;
+    f.pc.src = 3;
+    f.kv.ck_gone = {3};
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(1000, 8);
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ(f.sch.find(a)->n_computed, 0);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.kv.free_blocks(0), free_before);      /* the adopted blocks went back */
+
+    /* The next lookup finds no snapshot, and the request runs from zero. */
+    f.pc.src = -1;
+    f.kv.ck_gone.clear();
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->ctx_lens[0], 0);
+    CHECK_EQ(f.sch.plan().e[0].ckpt_restore, -1);
 }
 
 TEST(a_hit_that_no_checkpoint_covers_replays_from_zero) {
@@ -1154,14 +1267,88 @@ TEST(a_prefix_hit_does_not_stop_a_full_attention_drafter) {
      * wrote: there is no hole and the floor is 0. Taking the floor to be the hit position
      * instead stops a windowless drafter from ever drafting again after a hit.
      *
-     * THE OTHER SIDE -- a drafter whose group the cache SKIPS must still decline -- is not
-     * testable here: giving the fixture a second paged group the FakePC does not index makes
-     * its lookup hand back a block list that does not cover it, so the hit is refused and
-     * ctx_len is 0 either way. That case needs a windowed drafter over a cache that leaves a
-     * hole, which this fixture cannot construct. */
+     * THE OTHER SIDE -- a windowed drafter whose group the cache SKIPS, so a hit leaves a hole
+     * -- is the draft-refill cases below. */
     Scheduler::BlockRow rows[4];
     CHECK_EQ(f.sch.block_begin(/*block=*/8, /*depth=*/7, /*window=*/0, /*mask=*/99, rows, 4), 1);
     CHECK_EQ((int)rows[0].seq, (int)a);
+}
+
+/* ====================================== a prefix hit and a windowed block drafter (draft refill)
+ * The drafter's own windowed KV group is not prefix-cached, so a hit leaves it without K and V for
+ * the cached tokens, and block_begin declines the sequence until the window has slid past the hole.
+ * The scheduler ends such a hit one drafter window before the end of the prompt, at a checkpoint,
+ * so the recompute covers the window and the drafter drafts from the first decode step. */
+namespace {
+struct RefillRun {
+    int64_t n_after_first = 0;     /* n_computed after the admitting step */
+    int rows = -1;                 /* drafting rows block_begin offers at the first decode step */
+    SchedMetrics m;
+};
+RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.window = 512;
+    KVGroupInfo w;                 /* the drafter's own group: paged, windowed, not prefix-cached */
+    w.name = "draft";
+    w.decl.kind = RAD_KV_WINDOW;
+    w.decl.window = 512;
+    w.block_size = 16;
+    f.prog.kv_groups.push_back(w);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.pc.groups = { 0 };
+    f.pc.ckpt_lo = ckpt_lo;
+    CHECK_OK(f.start());
+    if (seeded > 0) { f.pc.seed(seeded); f.pc.lin = seeded; f.pc.src = 3; }
+    RefillRun r;
+    const uint64_t a = f.submit(n_prompt, 64);
+    Scheduler::BlockRow rows[4];
+    for (int st = 0; st < 40; ++st) {
+        CHECK(f.sch.step() != nullptr);
+        if (st == 0) r.n_after_first = f.sch.find(a)->n_computed;
+        f.commit_plain(11);
+        const int n = f.sch.block_begin(8, 7, 512, 99, rows, 4);
+        f.sch.block_end();
+        if (!f.sch.find(a)->output.empty()) { r.rows = n; break; }
+    }
+    r.m = f.sch.metrics();
+    return r;
+}
+}  /* namespace */
+
+TEST(a_prefix_hit_ends_a_drafter_window_before_the_prompt_and_the_drafter_drafts_at_once) {
+    const RefillRun r = refill_run(/*prompt=*/1100, /*seeded=*/1024);
+    /* The cap is 1100 - 512 = 588: attention 576, and the checkpoint under it 512. */
+    CHECK_EQ(r.n_after_first, 512);
+    CHECK_EQ(r.rows, 1);
+    CHECK_EQ(r.m.draft_refills, (int64_t)1);
+    CHECK_EQ(r.m.draft_refill_tokens, (int64_t)512);
+    CHECK_EQ(r.m.linear_cached_tokens, (int64_t)512);    /* what was actually skipped */
+}
+
+TEST(a_prefix_hit_already_a_window_back_is_kept_whole) {
+    /* 5000 - 512 is past the 1024-token hit: the drafter's window is recomputed anyway. */
+    const RefillRun r = refill_run(5000, 1024);
+    CHECK_EQ(r.n_after_first, 1024);
+    CHECK_EQ(r.m.draft_refills, (int64_t)0);
+    CHECK_EQ(r.rows, 1);
+}
+
+TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
+    /* No checkpoint below 2048: the cap would give back all 2048 tokens, more than two windows,
+     * so the whole hit stands and the drafter waits for its window as it would without a cap. */
+    const RefillRun r = refill_run(2200, 2048, /*ckpt_lo=*/2048);
+    CHECK_EQ(r.m.draft_refills, (int64_t)0);
+    CHECK_EQ(r.m.linear_cached_tokens, (int64_t)2048);
+    CHECK_EQ(r.rows, 0);
+}
+
+TEST(no_prefix_hit_gives_nothing_back) {
+    const RefillRun r = refill_run(1100, 0);
+    CHECK_EQ(r.m.draft_refills, (int64_t)0);
+    CHECK_EQ(r.rows, 1);
 }
 
 /* ================================================================== speculation */
@@ -1418,6 +1605,598 @@ TEST(the_draft_depth_is_the_configured_one_whatever_the_acceptance_trace) {
     z.max_depth = 0;
     CHECK_OK(d3.configure(z));
     CHECK_EQ(d3.next_depth(), 0);
+}
+
+/* ------------------------------------------------------------------ the adaptive window
+ * --draft-window adaptive (draft.h). The controller cases turn the policy on through Params, which
+ * is what Scheduler::init does with a serial drafter; the scheduler cases start a Fixture whose
+ * program declares one and whose Config asks for the window. */
+
+namespace {
+/* A small deterministic coin, the one the static case above uses. */
+struct Coin {
+    uint64_t s = 12345;
+    bool operator()(double pr) {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        return ((double)((s >> 33) & 0xFFFFFF) / (double)0x1000000) < pr;
+    }
+};
+
+DraftController adaptive_controller(int max_depth) {
+    DraftController c;
+    DraftController::Params p;
+    p.max_depth = max_depth;
+    p.adapt = true;
+    CHECK_OK(c.configure(p));
+    return c;
+}
+
+/* An estimate as a test states it: acceptance `a0` at the first position and `rest` after it,
+ * started, with its stop where the controller puts it. */
+DraftAdapt estimate(const DraftController& c, double a0, double rest) {
+    DraftAdapt s;
+    s.a[0] = (float)a0;
+    for (int j = 1; j < RAD_SCHED_MAX_SPEC; ++j) s.a[j] = (float)rest;
+    /* The stop draft.h states: the deepest draft emitted at least kDraftMinChance of the time. */
+    double p = 1.0;
+    int d = 0;
+    while (d < c.next_depth()) {
+        p *= (double)s.a[d];
+        if (p < DraftController::kDraftMinChance) break;
+        ++d;
+    }
+    s.depth = d < DraftController::kMinDepth ? DraftController::kMinDepth : d;
+    return s;
+}
+
+/* What a scheduler fixture with the adaptive window looks like: a serial head of `depth`
+ * declared by the program, --num-speculative-tokens `depth`, --draft-window adaptive. */
+void adaptive_fixture(Fixture& f, int depth) {
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = depth;
+    f.cfg.draft_window = DraftWindow::Adaptive;
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.drafter.depth = depth;
+}
+
+/* Everything written to stderr while `fn` runs: the log lines a case checks for. */
+template <class F> std::string stderr_of(F fn) {
+    std::string text;
+    FILE* tmp = std::tmpfile();
+    if (!tmp) return text;
+    const Log level = log_level();
+    log_set_level(Log::Info);
+    std::fflush(stderr);
+    const int saved = dup(2);
+    dup2(fileno(tmp), 2);
+    fn();
+    std::fflush(stderr);
+    dup2(saved, 2);
+    log_set_level(level);
+    close(saved);
+    std::rewind(tmp);
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, tmp)) > 0) text.append(buf, n);
+    std::fclose(tmp);
+    return text;
+}
+}  /* namespace */
+
+TEST(the_adaptive_window_follows_each_sequences_own_acceptance) {
+    DraftController c = adaptive_controller(6);
+    CHECK(c.adaptive());
+    CHECK_EQ(c.next_depth(), 6);                 /* the ceiling is still the flag */
+    CHECK_EQ(c.step_depth(), 0);                 /* no step has chosen D: the ceiling stands */
+
+    /* Nothing measured yet: both start from the prior, which drafts the whole window. */
+    DraftAdapt code, summary;
+    CHECK_EQ(c.window_for(code), 6);
+    CHECK_EQ(c.window_for(summary), 6);
+
+    /* Two texts through one controller. The drafter almost always agrees on one; on the other it
+     * agrees at the first position and rarely after it. Each stop follows its own text. */
+    Coin coin;
+    for (int t = 0; t < 600; ++t) {
+        int d = c.window_for(code), a = 0;
+        while (a < d && coin(0.95)) ++a;
+        c.observe(d, a);
+        c.adapt_observe(code, d, a);
+
+        d = c.window_for(summary);
+        a = 0;
+        while (a < d && coin(a == 0 ? 0.6 : 0.2)) ++a;
+        c.observe(d, a);
+        c.adapt_observe(summary, d, a);
+    }
+    CHECK_EQ(c.window_for(code), 6);
+    CHECK(c.window_for(summary) >= 1);
+    CHECK(c.window_for(summary) <= 2);
+    CHECK(code.a[0] > 0.85f);
+    CHECK_NEAR(summary.a[0], 0.6, 0.2);
+    CHECK(c.yield(code, 6) > c.yield(summary, 6));
+    /* The global hazard is still counted, and the windows the verifies carried. */
+    CHECK(c.reached(0) == 1200);
+    CHECK(c.verified_at(6) >= 600);
+    CHECK(c.verified_at(1) + c.verified_at(2) > 0);
+    CHECK_EQ(c.verified_at(1) + c.verified_at(2) + c.verified_at(3) + c.verified_at(4) +
+             c.verified_at(5) + c.verified_at(6), (int64_t)1200);
+
+    /* And a stop that went shallow comes back when the text changes: the positions it stopped
+     * drafting drift toward the deepest it still drafts, so a text the drafter predicts again is
+     * found without anyone drafting deep first. */
+    for (int t = 0; t < 600; ++t) {
+        const int d = c.window_for(summary);
+        int a = 0;
+        while (a < d && coin(0.95)) ++a;
+        c.adapt_observe(summary, d, a);
+    }
+    CHECK_EQ(c.window_for(summary), 6);
+}
+
+/* A STOP MOVES ONLY PAST THE HOLD: it is the sequence's share of the step's pass shape, and a shape
+ * that followed every flicker of its estimate would re-record its passes for nothing
+ * (runtime/ctx.h). And it never goes below one draft, or the estimate could never recover. */
+TEST(the_adaptive_window_moves_only_past_its_hold_and_never_below_one_draft) {
+    DraftController c = adaptive_controller(6);
+    DraftAdapt s;
+    CHECK_EQ(c.window_for(s), 6);
+    for (int t = 0; t < DraftController::kHold - 1; ++t) CHECK_EQ(c.adapt_observe(s, 6, 0), 6);
+    CHECK(c.adapt_observe(s, 6, 0) < 6);                       /* the kHold-th moves */
+
+    for (int t = 0; t < 400; ++t) c.adapt_observe(s, c.window_for(s), 0);
+    CHECK_EQ(c.window_for(s), DraftController::kMinDepth);
+
+    /* Off, the window is the flag and an observation is not taken. */
+    DraftController off;
+    DraftController::Params q;
+    q.max_depth = 5;
+    CHECK_OK(off.configure(q));
+    CHECK(!off.adaptive());
+    DraftAdapt w;
+    CHECK_EQ(off.window_for(w), 5);
+    CHECK_EQ(off.adapt_observe(w, 5, 0), 5);
+    CHECK_EQ(w.depth, 0);
+    off.observe(5, 2);
+    CHECK_EQ(off.verified_at(5), (int64_t)0);
+    off.step_time(3, 1, 12.0);                                  /* and no step is timed */
+    CHECK_EQ(off.cost_samples(3, 1), (int64_t)0);
+
+    /* Adaptive with no speculation is no policy at all. */
+    DraftController zero = adaptive_controller(0);
+    CHECK(!zero.adaptive());
+}
+
+/* THE STEP COST IS MEASURED. A key -- the step's deepest window and its class of running
+ * sequences -- with samples is its own mean; one without borrows the nearest measured key's,
+ * scaled by the prior's shape; nothing measured is the prior. The same times give the same
+ * choice, which is what makes the policy a function of what it was shown. */
+TEST(the_adaptive_window_prices_a_step_from_measured_step_times) {
+    DraftController c = adaptive_controller(6);
+    CHECK_NEAR(c.step_cost(1, 1), 1.06, 1e-12);                /* the prior */
+    CHECK_NEAR(c.step_cost(6, 1), 1.36, 1e-12);
+
+    for (int i = 0; i < 10; ++i) c.step_time(3, 1, 12.0);
+    CHECK_EQ(c.cost_samples(3, 1), (int64_t)10);
+    CHECK_NEAR(c.step_cost(3, 1), 12.0, 1e-9);
+    CHECK_NEAR(c.step_cost(5, 1), 12.0 * 1.30 / 1.18, 1e-9);   /* borrowed, the prior's shape */
+    CHECK_NEAR(c.step_cost(3, 9), 12.0, 1e-9);                 /* the nearest class */
+    CHECK_EQ(c.cost_samples(3, 9), (int64_t)0);
+    /* The classes: 1, 2-3, 4-7, 8-15, 16 and up. */
+    c.step_time(3, 2, 20.0);
+    CHECK_NEAR(c.step_cost(3, 3), 20.0, 1e-9);
+    CHECK_NEAR(c.step_cost(3, 4), 20.0, 1e-9);                 /* 4-7 borrows from 2-3 */
+    c.step_time(3, 16, 40.0);
+    CHECK_NEAR(c.step_cost(3, 1000), 40.0, 1e-9);
+    CHECK_NEAR(c.step_cost(3, 9), 40.0, 1e-9);                 /* 8-15: the nearest, 16 and up */
+
+    /* A step that waited on something else counts for at most four times the mean. */
+    const double before = c.step_cost(3, 1);
+    c.step_time(3, 1, 1.0e6);
+    CHECK(c.step_cost(3, 1) <= before * 4.0);
+    CHECK(c.step_cost(3, 1) > before);
+
+    /* Nonsense is not a sample. */
+    c.step_time(0, 1, 5.0);
+    c.step_time(7, 1, 5.0);
+    c.step_time(2, 1, -1.0);
+    c.step_time(2, 0, 5.0);
+    CHECK_EQ(c.cost_samples(2, 1), (int64_t)0);
+
+    /* One sequence that accepts nearly everything: on the prior the whole window pays... */
+    DraftController p = adaptive_controller(6);
+    DraftAdapt s = estimate(p, 0.9, 0.9);
+    DraftAdapt* one[1] = { &s };
+    CHECK_EQ(p.plan_step(one, 1, 1), 6);
+    /* ...and where the steps past three were measured dear, three is what pays. */
+    DraftController m = adaptive_controller(6);
+    const double t[7] = { 0, 10.0, 11.0, 12.0, 30.0, 30.0, 30.0 };
+    for (int d = 1; d <= 6; ++d) m.step_time(d, 1, t[d]);
+    DraftAdapt u = estimate(m, 0.9, 0.9);
+    DraftAdapt* mu[1] = { &u };
+    CHECK_EQ(m.plan_step(mu, 1, 1), 3);
+    CHECK_EQ(m.window_for(u), 3);
+    /* Deterministic: the same times and the same estimate give the same depth. */
+    DraftController m2 = adaptive_controller(6);
+    for (int d = 1; d <= 6; ++d) m2.step_time(d, 1, t[d]);
+    DraftAdapt u2 = estimate(m2, 0.9, 0.9);
+    DraftAdapt* mu2[1] = { &u2 };
+    CHECK_EQ(m2.plan_step(mu2, 1, 1), 3);
+}
+
+/* THE HEAD DEPTH IS THE STEP'S. A serial head runs as many rounds as the deepest window in the
+ * step, so a sequence that accepts deep is worth deep rounds only while what its neighbours lose
+ * to them -- every round is a pass over every drafting row -- does not outweigh it. */
+TEST(the_adaptive_window_chooses_the_head_depth_over_the_whole_batch) {
+    DraftController c = adaptive_controller(6);
+    DraftAdapt deep = estimate(c, 0.95, 0.95);
+    DraftAdapt shallow = estimate(c, 0.5, 0.15);
+    CHECK_EQ(deep.depth, 6);
+    CHECK_EQ(shallow.depth, 1);                 /* its second draft is emitted 7.5 % of the time */
+
+    /* Side by side on the prior: deep rounds pay for the deep sequence, and the shallow one stops
+     * at its own first draft under them. */
+    DraftAdapt* two[2] = { &deep, &shallow };
+    CHECK_EQ(c.plan_step(two, 2, 2), 6);
+    CHECK_EQ(c.window_for(deep), 6);
+    CHECK_EQ(c.window_for(shallow), 1);
+
+    /* The same deep sequence among seven shallow ones, at a class whose steps were measured to
+     * grow by three units a round: what the rounds cost is paid by eight rows, and the one
+     * that gains from them does not repay it. Every window comes down to one. */
+    DraftController b = adaptive_controller(6);
+    for (int d = 1; d <= 6; ++d) b.step_time(d, 8, 10.0 + 3.0 * d);
+    DraftAdapt bd = estimate(b, 0.95, 0.95);
+    DraftAdapt bs[7];
+    DraftAdapt* eight[8] = { &bd };
+    for (int i = 0; i < 7; ++i) { bs[i] = estimate(b, 0.5, 0.15); eight[i + 1] = &bs[i]; }
+    CHECK_EQ(b.plan_step(eight, 8, 8), 1);
+    CHECK_EQ(b.window_for(bd), 1);
+    /* Alone at its own class, unmeasured, the same sequence takes the whole window. */
+    DraftController a = adaptive_controller(6);
+    for (int d = 1; d <= 6; ++d) a.step_time(d, 8, 10.0 + 3.0 * d);
+    DraftAdapt ad = estimate(a, 0.95, 0.95);
+    DraftAdapt* lone[1] = { &ad };
+    CHECK(a.plan_step(lone, 1, 1) > 1);
+
+    /* Rows that do not draft are part of the step: they emit a token whatever D is and pay for
+     * every round. Here three plain rows beside one drafting row at the same measured class. */
+    DraftController r = adaptive_controller(6);
+    for (int d = 1; d <= 6; ++d) r.step_time(d, 4, 10.0 + 3.0 * d);
+    DraftAdapt rd = estimate(r, 0.95, 0.95);
+    DraftAdapt* rone[1] = { &rd };
+    const int with_plain = r.plan_step(rone, 1, 4);
+    DraftController r2 = adaptive_controller(6);
+    for (int d = 1; d <= 6; ++d) r2.step_time(d, 4, 10.0 + 3.0 * d);
+    DraftAdapt rd2 = estimate(r2, 0.95, 0.95);
+    DraftAdapt* rone2[1] = { &rd2 };
+    const int alone = r2.plan_step(rone2, 1, 1);    /* class 1 unmeasured: borrows class 4-7 */
+    CHECK(with_plain <= alone);
+
+    /* D MOVES PAST A HOLD AND A HYSTERESIS. The first step that drafts takes the best outright;
+     * after that a better depth waits kHold steps. */
+    DraftController h = adaptive_controller(6);
+    DraftAdapt hs = estimate(h, 0.95, 0.95);
+    DraftAdapt* hone[1] = { &hs };
+    CHECK_EQ(h.plan_step(hone, 1, 1), 6);
+    for (int d = 1; d <= 6; ++d) h.step_time(d, 1, d <= 2 ? 10.0 : 40.0);
+    for (int t = 0; t < DraftController::kHold - 1; ++t) CHECK_EQ(h.plan_step(hone, 1, 1), 6);
+    CHECK_EQ(h.plan_step(hone, 1, 1), 2);
+    /* No drafting sequence: D stays where it is. */
+    CHECK_EQ(h.plan_step(hone, 0, 3), 2);
+}
+
+/* THE FLAG, AND ONLY FOR A SERIAL HEAD. --draft-window adaptive with a block drafter, with prompt
+ * lookup alone, or with no speculation keeps the configured depth and says so at startup; the
+ * proposal then reaches the step uncut. The default is the fixed window. */
+TEST(the_adaptive_window_is_a_flag_for_a_serial_drafter_and_said_when_it_is_not) {
+    {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        int st = RAD_E_STATE;
+        const std::string log = stderr_of([&] { st = f.start(); });
+        CHECK_OK(st);
+        CHECK(f.sch.draft().adaptive());
+        CHECK(log.find("ADAPTIVE") != std::string::npos);
+    }
+    {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.cfg.draft_window = DraftWindow::Fixed;
+        CHECK_OK(f.start());
+        CHECK(!f.sch.draft().adaptive());
+        Config d;
+        CHECK(d.draft_window == kDraftWindowDefault);      /* the default */
+    }
+    for (int kind : { (int)RAD_DRAFT_BLOCK, (int)RAD_DRAFT_NONE }) {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = (decltype(f.prog.drafter.kind))kind;
+        if (kind == RAD_DRAFT_NONE) f.prog.drafter.depth = 0;
+        int st = RAD_E_STATE;
+        const std::string log = stderr_of([&] { st = f.start(); });
+        CHECK_OK(st);
+        CHECK(!f.sch.draft().adaptive());
+        CHECK(log.find("--draft-window adaptive: the window is fixed at 4") != std::string::npos);
+        CHECK(log.find(kind == RAD_DRAFT_BLOCK ? "a block drafter" : "prompt lookup only") !=
+              std::string::npos);
+
+        const uint64_t a = f.submit(160, 64);
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        CHECK_OK(f.sch.set_draft(a, draft, 4));
+        CHECK_EQ(f.sch.find(a)->n_draft, 4);
+        CHECK(!f.sch.metrics().draft_adaptive);
+    }
+    {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.cfg.n_spec = 0;
+        const std::string log = stderr_of([&] { CHECK_OK(f.start()); });
+        CHECK(!f.sch.draft().adaptive());
+        CHECK(log.find("does not speculate") != std::string::npos);
+    }
+}
+
+/* EACH SEQUENCE ITS OWN STOP, AND THE ROUNDS FOLLOW THE DEEPEST. The step issued ahead of a commit
+ * verifies, for each sequence, the first of those rounds up to its own window -- and the drafter's
+ * longer proposal is taken cut to that count rather than refused as a mismatch. */
+TEST(the_adaptive_window_is_per_sequence_and_the_rounds_follow_the_deepest) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    CHECK_OK(f.start());
+    REQUIRE(f.sch.draft().adaptive());
+
+    const uint64_t a = f.submit(160, 2000);
+    const uint64_t b = f.submit(160, 2000);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+
+    /* `a`'s drafts are never taken and `b`'s always are. */
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    auto commit_ab = [&]() {
+        const StepPlan& pl = f.sch.plan();
+        std::vector<int32_t> acc(pl.e.size(), 0), tok(pl.e.size(), 9);
+        std::vector<uint8_t> eos(pl.e.size(), 0);
+        for (size_t i = 0; i < pl.e.size(); ++i) acc[i] = pl.e[i].seq == b ? pl.e[i].n_spec : 0;
+        Scheduler::StepResult r;
+        r.n_seq = (int)pl.e.size();
+        r.n_accepted = acc.data();
+        r.token = tok.data();
+        r.eos = eos.data();
+        CHECK_OK(f.sch.commit(r));
+    };
+    for (int t = 0; t < 64; ++t) {
+        CHECK_OK(f.sch.set_draft(a, draft, 4));
+        CHECK_OK(f.sch.set_draft(b, draft, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        commit_ab();
+    }
+
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    CHECK_OK(f.sch.set_draft(b, draft, 4));
+    const RadBatch* s = f.sch.step();
+    REQUIRE(s != nullptr);
+    CHECK_EQ(f.sch.draft().step_depth(), 4);
+    CHECK_EQ(s->n_spec, 4);
+    CHECK_EQ(s->n_tok, 2 + 5);
+    for (const StepEntry& e : f.sch.plan().e) CHECK_EQ(e.n_spec, e.seq == a ? 1 : 4);
+    CHECK_NEAR(f.sch.metrics().draft_depth_adaptive, 2.5, 1e-6);
+
+    /* The head runs for the deepest. */
+    int rounds = 4;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 2);
+    CHECK_EQ(rounds, 4);
+    REQUIRE(f.sch.serial_batch(0, 1) != nullptr);
+    for (int rd = 2; rd <= rounds; ++rd) REQUIRE(f.sch.serial_batch(rd, 1) != nullptr);
+
+    /* The step issued ahead: `a` verifies one of the four rounds, `b` all four. */
+    f.sch.find(a)->speculation_fixed = true;
+    f.sch.find(b)->speculation_fixed = true;
+    f.sch.expect_draft(a, rounds);
+    f.sch.expect_draft(b, rounds);
+    const RadBatch* nb = f.sch.step_next();
+    REQUIRE(nb != nullptr);
+    CHECK_EQ(nb->n_spec, 4);
+    CHECK_EQ(nb->n_tok, 2 + 5);
+
+    /* Its commit, the watermark, and the proposals published for the step already on the card:
+     * four rounds' worth to both, and each keeps what its step was planned to verify. */
+    commit_ab();
+    f.sch.serial_end(rounds);
+    CHECK_OK(f.sch.set_draft(a, draft, rounds));
+    CHECK_OK(f.sch.set_draft(b, draft, rounds));
+    CHECK_EQ(f.sch.find(a)->n_draft, 1);
+    CHECK_EQ(f.sch.find(b)->n_draft, 4);
+    f.sch.promote_next();
+    for (const StepEntry& e : f.sch.plan().e) CHECK_EQ(e.n_spec, e.seq == a ? 1 : 4);
+    CHECK(f.sch.metrics().draft_verify_depth[1] > 0);
+    CHECK(f.sch.metrics().draft_verify_depth[4] > 0);
+}
+
+/* A NEW SEQUENCE STARTS FROM THE SEQUENCES THAT FINISHED, ONE VOTE EACH. Pooled over verifies, a
+ * deep position is measured almost only on the texts good enough to be given a window that
+ * reaches it; here two texts the head predicts and two it does not, and the deep positions start
+ * a new sequence from all four. Until four have finished, the fixed prior. */
+TEST(the_adaptive_window_starts_a_sequence_from_finished_sequences_not_pooled_verifies) {
+    DraftController c = adaptive_controller(6);
+    /* The pooled counts a deep-drafting good text leaves: position 5 accepted 95 % of the times
+     * it was reached. They do not set the prior. */
+    for (int t = 0; t < 1000; ++t) c.observe(6, 6);
+    CHECK_NEAR(c.prior_at(5), DraftController::kPrior, 1e-9);
+    DraftAdapt fresh;
+    (void)c.window_for(fresh);
+    CHECK_NEAR(fresh.a[5], DraftController::kPrior, 1e-6);
+
+    auto finished = [&](double a0, double rest) {
+        DraftAdapt s = estimate(c, a0, rest);
+        s.n[0] = 100;
+        return s;
+    };
+    /* Too few verifies to be more than its own prior: not counted. */
+    DraftAdapt young = finished(0.1, 0.1);
+    young.n[0] = 3;
+    c.adapt_retire(young);
+    c.adapt_retire(finished(0.95, 0.95));
+    c.adapt_retire(finished(0.95, 0.95));
+    c.adapt_retire(finished(0.3, 0.2));
+    CHECK_NEAR(c.prior_at(5), DraftController::kPrior, 1e-9);   /* three: not yet */
+    c.adapt_retire(finished(0.3, 0.2));
+    CHECK_NEAR(c.prior_at(0), (0.95 + 0.95 + 0.3 + 0.3) / 4.0, 1e-6);
+    CHECK_NEAR(c.prior_at(5), (0.95 + 0.95 + 0.2 + 0.2) / 4.0, 1e-6);
+    DraftAdapt next;
+    (void)c.window_for(next);
+    CHECK_NEAR(next.a[5], (0.95 + 0.95 + 0.2 + 0.2) / 4.0, 1e-6);
+    /* An unstarted estimate is not a sequence to count. */
+    c.adapt_retire(DraftAdapt{});
+    CHECK_NEAR(c.prior_at(5), (0.95 + 0.95 + 0.2 + 0.2) / 4.0, 1e-6);
+
+    /* And through the scheduler: four requests whose head drafts are all refused finish, and the
+     * fifth starts at one draft where the first four started at the whole window. */
+    Fixture f;
+    adaptive_fixture(f, 4);
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < 4; ++i) ids.push_back(f.submit(160, 48));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    CHECK_NEAR(f.sch.metrics().draft_depth_adaptive, 0.0, 1e-6);     /* none drafted yet */
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    for (uint64_t id : ids) CHECK_OK(f.sch.set_draft(id, draft, 4));
+    CHECK_NEAR(f.sch.metrics().draft_depth_adaptive, 4.0, 1e-6);
+    for (int t = 0; t < 200 && f.sch.metrics().finished < 4; ++t) {
+        for (uint64_t id : ids)
+            if (f.sch.find(id)) (void)f.sch.set_draft(id, draft, 4);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+    }
+    CHECK_EQ(f.sch.metrics().finished, (int64_t)4);
+    CHECK(f.sch.draft().prior_at(0) < 0.2);
+    /* The step depth came down with them; a fresh sequence that started at the fixed prior would
+     * take it back to four at its first cycle (the hold has long passed), and this one does not. */
+    CHECK_EQ(f.sch.draft().step_depth(), 1);
+    const uint64_t e = f.submit(160, 48);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    CHECK_OK(f.sch.set_draft(e, draft, 4));
+    REQUIRE(f.sch.step() != nullptr);                  /* its first cycle chooses D */
+    f.commit_plain(11);
+    CHECK_EQ(f.sch.draft().step_depth(), 1);
+    CHECK_OK(f.sch.set_draft(e, draft, 4));
+    CHECK_EQ(f.sch.find(e)->n_draft, 1);
+}
+
+/* PROMPT LOOKUP IS NOT THE HEAD. When the head declines and the n-gram fallback proposes, the
+ * outcome is counted in the reported acceptance like any other draft and kept out of the
+ * sequence's estimate, which prices the head's next window. A run of lookups that are all refused
+ * leaves the head's window where it was; the same run of refusals from the head brings it down. */
+TEST(the_adaptive_window_is_not_fed_by_prompt_lookup) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    CHECK_OK(f.start());
+    REQUIRE(f.sch.draft().adaptive());
+
+    /* A prompt that repeats, so the lookup always has a continuation to propose. */
+    auto r = std::make_unique<Request>();
+    r->id = f.next_id++;
+    r->max_tokens = 2000;
+    r->prompt.resize(160);
+    for (int i = 0; i < 160; ++i) r->prompt[(size_t)i] = 100 + i % 8;
+    const uint64_t a = r->id;
+    CHECK_OK(f.sch.add(std::move(r)));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(100);                               /* the pattern goes on */
+
+    int lookups = 0;
+    for (int t = 0; t < 4 * DraftController::kHold; ++t) {
+        REQUIRE(f.sch.step() != nullptr);              /* nothing published: the lookup fills */
+        const StepEntry& e = f.sch.plan().e[0];
+        if (e.n_spec > 0) {
+            CHECK(e.ngram);
+            CHECK(e.n_spec <= f.sch.draft().step_window());
+            ++lookups;
+        }
+        f.commit_plain(100 + (t + 1) % 8);             /* every lookup refused */
+    }
+    CHECK(lookups >= 2 * DraftController::kHold);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK(m.draft_tokens > 0);                         /* reported, as ever */
+    CHECK(m.draft_pos_reached[0] >= lookups);
+    CHECK_EQ(m.draft_accepted, (int64_t)0);
+    CHECK_NEAR(m.draft_depth_adaptive, 4.0, 1e-6);     /* the head's window did not move */
+
+    /* The head's own refusals are what move it. */
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    for (int t = 0; t < 4 * DraftController::kHold; ++t) {
+        CHECK_OK(f.sch.set_draft(a, draft, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(!f.sch.plan().e[0].ngram);
+        f.commit_plain(100 + (t + 1) % 8);
+    }
+    CHECK_NEAR(f.sch.metrics().draft_depth_adaptive, 1.0, 1e-6);
+}
+
+/* THE SCHEDULER'S HALF OF THE COST: a decode step that verified drafts is timed at its deepest
+ * window and its row count when it finishes, and the head depth the next cycle chooses reads it.
+ * Measured dear past one round at two rows, both sequences' windows come down to one, and the
+ * rounds with them. */
+TEST(the_adaptive_window_times_its_steps_and_the_next_cycle_reads_them) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    CHECK_OK(f.start());
+    REQUIRE(f.sch.draft().adaptive());
+
+    const uint64_t a = f.submit(160, 2000);
+    const uint64_t b = f.submit(160, 2000);
+    /* Every draft taken, so both stops stay at the whole window and only the cost moves D. */
+    auto commit_all = [&]() {
+        const StepPlan& pl = f.sch.plan();
+        std::vector<int32_t> acc(pl.e.size(), 0), tok(pl.e.size(), 9);
+        std::vector<uint8_t> eos(pl.e.size(), 0);
+        for (size_t i = 0; i < pl.e.size(); ++i) acc[i] = pl.e[i].is_prefill ? 0 : pl.e[i].n_spec;
+        Scheduler::StepResult r;
+        r.n_seq = (int)pl.e.size();
+        r.n_accepted = acc.data();
+        r.token = tok.data();
+        r.eos = eos.data();
+        CHECK_OK(f.sch.commit(r));
+    };
+    REQUIRE(f.sch.step() != nullptr);                  /* both prompts */
+    commit_all();
+    f.sch.step_finished();                             /* a prefill step: not a sample */
+    for (int d = 1; d <= 4; ++d) CHECK_EQ(f.sch.draft().cost_samples(d, 2), (int64_t)0);
+
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    CHECK_OK(f.sch.set_draft(b, draft, 4));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().n_spec, 4);
+    commit_all();
+    f.sch.step_finished();
+    CHECK_EQ(f.sch.draft().cost_samples(4, 2), (int64_t)1);
+
+    /* The hold, then a cycle that reads steps past one round as four times dearer. */
+    for (int d = 1; d <= 4; ++d)
+        for (int i = 0; i < 64; ++i) f.sch.draft().step_time(d, 2, d == 1 ? 10.0 : 40.0);
+    for (int t = 0; t < DraftController::kHold + 1; ++t) {
+        CHECK_OK(f.sch.set_draft(a, draft, 4));
+        CHECK_OK(f.sch.set_draft(b, draft, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        commit_all();
+    }
+    CHECK_EQ(f.sch.draft().step_depth(), 1);
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    CHECK_OK(f.sch.set_draft(b, draft, 4));
+    REQUIRE(f.sch.step() != nullptr);
+    for (const StepEntry& e : f.sch.plan().e) CHECK_EQ(e.n_spec, 1);
+    int rounds = 4;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 2);
+    CHECK_EQ(rounds, 1);
+    f.sch.serial_end(0);
+    CHECK_NEAR(f.sch.metrics().draft_depth_adaptive, 1.0, 1e-6);
 }
 
 /* ================================================================== the step path */
@@ -2031,6 +2810,63 @@ TEST(the_cache_trim_does_not_mistake_released_vram_for_occupancy) {
     f.commit_plain();                                /* finishes and publishes */
     CHECK_EQ((int)f.pc.published.size(), 1);
     CHECK_EQ(f.pc.evict_calls, 0);
+    CHECK(f.pc.trims.empty());
+}
+
+/* WHEN LIVE SEQUENCES HOLD MORE THAN THE RESERVE ALLOWS, THE TRIM ASKS FOR THE SHORTFALL ONCE.
+ * Nothing the cache can give closes it entirely, and a loop that kept evicting until it did would
+ * take the conversation this close has just published along with everything else on the list. */
+TEST(the_cache_trim_asks_for_the_shortfall_and_not_for_the_whole_cache) {
+    Fixture f;
+    f.build(/*blocks=*/40, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.evict_grant = 1 << 20;
+
+    f.submit(160, /*max_tokens=*/1);                 /* 10 blocks, finishes on the first commit */
+    f.submit(176, /*max_tokens=*/64);                /* 11 blocks each, still running after it */
+    f.submit(176, /*max_tokens=*/64);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(f.kv.held_blocks(0), 32ll);             /* 8 free against a reserve of 10 */
+    f.commit_plain();
+    CHECK_EQ((int)f.pc.published.size(), 1);
+    REQUIRE(f.pc.trims.size() == 1u);
+    CHECK_EQ(f.pc.trims[0], 2ll);
+    CHECK_EQ(f.pc.evict_calls, 0);
+}
+
+/* THE CACHE GIVES WAY TO A NEW REQUEST AS IT DOES TO A RUNNING ONE. With nothing running, no
+ * other path takes blocks back from the cache, and a pool full of finished conversations would
+ * keep the request waiting for good. */
+TEST(an_admission_short_of_blocks_takes_them_from_the_cache) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.seed(240);                                  /* 15 of 20 held by finished conversations */
+    f.pc.attn = 0;                                   /* and none of them is this prompt */
+    f.pc.evict_frees = true;
+    f.pc.evict_grant = 1 << 20;
+    const uint64_t a = f.submit(160, 8);             /* 10 blocks, 5 free */
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK(f.pc.evict_calls >= 1);
+    CHECK(f.pc.holds.empty());
+}
+
+/* A REFUSED ADMISSION HOLDS WHAT ITS RESTORE BROUGHT BACK, and lets go once the request is gone,
+ * so the next attempt finds the chain on the card instead of copying it again. */
+TEST(a_refused_admission_holds_its_chain_until_the_request_goes) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.seed(240);
+    f.pc.attn = 0;
+    const uint64_t a = f.submit(160, 8);             /* the cache gives nothing back */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+    REQUIRE_EQ(f.pc.holds.size(), 1u);
+    CHECK_EQ(f.pc.holds[0], a);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK(std::find(f.pc.releases.begin(), f.pc.releases.end(), a) != f.pc.releases.end());
 }
 
 /* AN ENGINE THAT HAS STOPPED ANSWERS EVERY REQUEST IT HELD AND REFUSES NEW ONES, rather than

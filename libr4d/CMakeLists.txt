@@ -63,10 +63,17 @@ set(R4D_UNITS
   # Twelve, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers are 24 over 2. Four lines that
   # set the ratio and include the unit above, which is the parameterised body.
   "r4d_attn_paged_h256_gqa12|"
+  # Four, head_dim 256: Qwen3.5-0.8B is 8 over 2 at the 27B's head width. Again the body above
+  # with the ratio set.
+  "r4d_attn_paged_h256_gqa4|"
   # Six, head_dim 256 and the same 4-token page: the same QSA layers at four ranks, where each KV
   # head is replicated across a rank pair. Again four lines that set the ratio and include the body.
   "r4d_attn_paged_h256_gqa6_bs4|"
   "r4d_attn_vit_h72_bf16|"
+  # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
+  # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
+  "r4d_attn_dense_bf16|"
+  "r4d_encoder_bf16|"
   # The vision tower's own small ops: layer norm, the learned-grid position embedding, and the
   # biased GEMM with a linear layer's activation and residual in its store.
   "r4d_vit_bf16|"
@@ -108,6 +115,8 @@ set(R4D_UNITS
   "r4d_gemm_w4a8_tiled|-DR4D_GEMM_W4A8_GROUP=${RAD_W4_GROUP}"
   "r4d_gemm_w4a8_prefill|-DR4D_GEMM_W4A8_GROUP=${RAD_W4_GROUP}"
   "r4d_gemm_mxfp4a8_nt_m64|"
+  "r4d_gemm_mxfp4a8_tiled|"
+  "r4d_gemm_mxfp4a8_decode|"
   # Block-scaled FP8 -- the format Qwen3.8-27B-FP8 ships in.
   # No -D: the 128x128 block is a property of the checkpoint on disk and not a quantiser choice
   # like RAD_W4_GROUP, so it is a constant in the source and the entry points reject a mismatch.

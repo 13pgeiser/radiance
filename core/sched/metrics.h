@@ -75,6 +75,9 @@ struct SchedMetrics {
         /* Tokens one block covers, 0 for a stateful group. A pool measured in blocks cannot be
          * compared with a request measured in tokens, and every reader wants that comparison. */
         int64_t block_tokens = 0;
+        /* A WINDOWED GROUP recycles its blocks below the window, so its carve says how far back a
+         * sequence keeps context and nothing about how much context fits. */
+        bool    window = false;
         /* AND THE SAME GROUP IN BYTES, which is the measure that survives being added to the next
          * group's. Neither blocks nor tokens does: a stateful group has no token axis, and two
          * paged groups share one, so a token of context takes a slot in both and summing them
@@ -120,6 +123,10 @@ struct SchedMetrics {
     /* Speculation (§10). */
     int64_t draft_tokens = 0;
     int64_t draft_accepted = 0;
+    /* Prefix hits ended early so a windowed block drafter has context (Scheduler::draft_refill_),
+     * and the reusable tokens they gave back to be recomputed. */
+    int64_t draft_refills = 0;
+    int64_t draft_refill_tokens = 0;
     float   draft_acceptance = 0.0f;
     int     draft_depth = 0;          /* what the controller would choose right now */
     /* Per draft POSITION, so a cliff can be told from a decay: `reached` is how often every
@@ -130,6 +137,13 @@ struct SchedMetrics {
     int     draft_depth_seen = 0;
     int64_t draft_pos_reached [RAD_METRICS_MAX_SPEC] = {};
     int64_t draft_pos_accepted[RAD_METRICS_MAX_SPEC] = {};
+    /* THE ADAPTIVE WINDOW (--draft-window adaptive, draft.h), all zero while it is off. The mean
+     * window it gives the sequences running now -- at one sequence, that sequence's window -- and
+     * the verifies by the window they carried, index = drafts verified, cumulative: the gauge says
+     * where the policy stands, the histogram where it has been. */
+    bool    draft_adaptive = false;
+    float   draft_depth_adaptive = 0.0f;
+    int64_t draft_verify_depth[RAD_METRICS_MAX_SPEC + 1] = {};
 };
 
 }  /* namespace rad */

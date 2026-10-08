@@ -320,8 +320,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* arch_splits_ff: the routed experts' width (640 = five fp8 blocks) is split by the plugin
      * below, by whole blocks and parity, at any world up to the block count -- three ranks included,
-     * which 640 does not divide. geom_from must not refuse what the plugin then answers. */
-    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true));
+     * which 640 does not divide. geom_from must not refuse what the plugin then answers.
+     * attn_world_ok: every attention block this plugin declares is rad_block_attn_gated_fp8.h's,
+     * which serves the smaller attention world of a world the two KV heads do not divide. */
+    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
+                           /*attn_world_ok=*/true));
     Geom& g = m.g;
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` -- `Qwen3NextRMSNorm.forward` is
@@ -361,6 +364,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
         }
     }
+    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot));
     /* THERE IS NO BRING-UP SLICE, and the rule is worth stating: if a model ever arrives too large
      * for the target device, the answer is a converter flag that writes a NAMED partial container
      * -- not an environment variable that makes a full one silently mean something else. A slice
@@ -406,9 +410,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)gc.conv_width);
             return RAD_E_INVAL;
         }
-        int s;
-        if ((s = divide_or_fail(nk, g.world, "linear_num_key_heads",   &gc.n_head_k)) < 0) return s;
-        if ((s = divide_or_fail(nv, g.world, "linear_num_value_heads", &gc.n_head_v)) < 0) return s;
+        /* THE HEADS SPLIT EVENLY WHEN THEY CAN, as before, and UNEVENLY WHEN THEY CANNOT: 16 K
+         * heads over three ranks are 6, 5 and 5, each rank's V heads the same multiple of its K
+         * heads (48 / 16 = 3 -> 18, 15, 15), declared as spans of the container's rows
+         * (rad_block_gdn_fp8.h Config::k_first). Nothing is padded and every rank holds real
+         * heads; the kernels take any head count. A V count that is not a multiple of the K count
+         * cannot be grouped that way and is refused. */
+        gc.n_head_k_all = nk;
+        gc.n_head_v_all = nv;
+        if (g.world > 1 && (nk % g.world != 0 || nv % g.world != 0)) {
+            if (nv % nk != 0) {
+                fprintf(stderr, "radiance: qwen4exp: %lld value heads over %lld key heads do not "
+                                "group, so an uneven split over %d ranks is not defined\n",
+                        (long long)nv, (long long)nk, g.world);
+                return RAD_E_INVAL;
+            }
+            const int64_t ratio = nv / nk, base = nk / g.world, rem = nk % g.world;
+            /* The extra heads go to the ranks without attention first (rad_arch.h
+             * remainder_place); with none, this is the rank's own place and the split as before. */
+            const int64_t pl = remainder_place(g, g.rank, 0);
+            gc.n_head_k = base + (pl < rem ? 1 : 0);
+            gc.k_first  = pl * base + (pl < rem ? pl : rem);
+            gc.n_head_v = ratio * gc.n_head_k;
+            gc.v_first  = ratio * gc.k_first;
+            fprintf(stderr, "radiance: qwen4exp: rank %d takes delta-net K heads [%lld, %lld) of "
+                            "%lld and V heads [%lld, %lld) of %lld\n", g.rank,
+                    (long long)gc.k_first, (long long)(gc.k_first + gc.n_head_k), (long long)nk,
+                    (long long)gc.v_first, (long long)(gc.v_first + gc.n_head_v), (long long)nv);
+        } else {
+            int s;
+            if ((s = divide_or_fail(nk, g.world, "linear_num_key_heads",   &gc.n_head_k)) < 0) return s;
+            if ((s = divide_or_fail(nv, g.world, "linear_num_value_heads", &gc.n_head_v)) < 0) return s;
+        }
     }
 
     /* ---- the routed feed-forward.
@@ -488,8 +521,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
         {
             MoeFP8::Src ps{};
-            ps.experts_gate_up = nm.ckpt("model.language_model.layers.0.mlp.experts.gate_up_proj");
-            ps.experts_down    = nm.ckpt("model.language_model.layers.0.mlp.experts.down_proj");
+            RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
+                                            "model.language_model.layers.0.mlp.experts", &ps));
             RAD_ARCH_TRY(MoeFP8::probe(b, nm, 0, ps, &mc));
         }
         /* A CHECKPOINT SERVED AS IT SHIPS IS bf16 THROUGHOUT. Plain experts mean a container
@@ -576,7 +609,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  * the ranks to fit inside the two parities' blocks together. */
                 const int64_t base = nb / g.world, extra = nb % g.world;
                 for (int q = 0; q < 2; ++q) {
-                    /* This rank's place in expert parity q's split: first for its own parity. */
+                    /* This rank's place in expert parity q's split: first for its own parity.
+                     * THE EXPERTS DO NOT GO REMAINDER-FIRST (rad_arch.h remainder_place): an
+                     * expert block is a whole GEMM of every routed token, and a rank taking the
+                     * extra block of every class became the step's slowest rank -- measured at
+                     * three ranks, Flash-Next: 50/25/25 cost 25% a step single-stream, and even
+                     * one class's extra block (37/25/37) swung 16-19 ms between boots. The delta
+                     * net's remainder is a head's worth of work and goes to the rank without
+                     * attention; the experts stay on the rotation every world has always had. */
                     const int64_t p = (g.rank - q + g.world) % g.world;
                     const int64_t b0 = p * base + std::min<int64_t>(p, extra);
                     const int64_t b1 = b0 + base + (p < extra ? 1 : 0);
@@ -961,7 +1001,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * one step; the symptom is fluent output with one arm of the model reading the other's
      * leftovers, which nothing downstream flags.
      */
-    m.op_rope_cs = rw(b, RAD_OP(b, "rope_table",
+    m.op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
                          RAD_PARAMS(RAD_RANGE("M", 1, qk_fuse_rows(g)),
                                     RAD_INT("rot", m.n_rot), RAD_F64("theta", g.theta),
                                     RAD_F64("scale", g.rope_scale), RAD_STR("dtype", "f32")),
@@ -1104,6 +1144,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.attn.qsa_exact_to = m.qsacfg.budget + m.qsacfg.ratio - 1;
             }
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
+            /* AN ATTENTION-ZERO RANK KEEPS NO ATTENTION CACHE. Its block is a fill of zeros
+             * (rad_block_attn_gated_fp8.h) and never stores or reads a key; the indexer below
+             * reads only the group's block table, which every rank shares. Once per model: the
+             * group is one and the call is idempotent, but the first layer is the honest place. */
+            if (g.attn_zero && m.kv_full) RAD_ARCH_TRY(rad_kv_group_zero(b, m.kv_full));
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
@@ -1161,8 +1206,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         MoeFP8::Src ms{};
         ms.cfg              = m.moecfg;
         ms.router           = nm.ckpt("%s.%lld.mlp.gate.weight", pre, (long long)l);
-        ms.experts_gate_up  = nm.ckpt("%s.%lld.mlp.experts.gate_up_proj", pre, (long long)l);
-        ms.experts_down     = nm.ckpt("%s.%lld.mlp.experts.down_proj",    pre, (long long)l);
+        RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
+                                        nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
         if (m.moecfg.n_ff_shared > 0) {
             ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert", pre, (long long)l);
             ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight", pre, (long long)l);
@@ -1323,8 +1368,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         ts.mlp.cfg             = m.moecfg;
         ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
-        ts.mlp.experts_gate_up = nm.ckpt("%s.layers.0.mlp.experts.gate_up_proj", mpre);
-        ts.mlp.experts_down    = nm.ckpt("%s.layers.0.mlp.experts.down_proj", mpre);
+        RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("%s.layers.0.mlp.experts", mpre),
+                                        &ts.mlp));
         if (m.moecfg.n_ff_shared > 0) {
             ts.mlp.shared      = nm.ckpt("%s.layers.0.mlp.shared_expert", mpre);
             ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);

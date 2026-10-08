@@ -262,6 +262,11 @@ int r4d_p2p_copy2d(long dst, long src, long dpitch, long spitch, long width, lon
 void r4d_ar_ipc_free(long p);
 void r4d_ar_ipc_memzero(long p, long size);
 void r4d_ar_ipc_enable_peer(long peer);
+// Exchange buffers in pinned, fine-grained HOST memory, for cards that cannot reach each other's
+// VRAM: every card reads and writes the same host pages over its own link. Zeroed, and the
+// returned address is valid on every card and on the CPU alike. Startup-only.
+long r4d_ar_host_alloc(long size);
+void r4d_ar_host_free(long p);
 // Exact sum, fp32 accumulate, bf16 / fp16 / fp32 payload (dtype 0 / 1 / 2).
 void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
@@ -327,7 +332,8 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
 // [block][source rank]; seq_ctrs is 2 * max_blocks words, a handshake and a slot-parity counter
 // per block of capacity (r4d_ar_seq.h).
 // Three ranks: the same kernel instantiated at WS=3 (two peers). Nothing in the wide family is
-// power-of-two; the two-shot cannot serve 3 because it shards the message `world` ways.
+// power-of-two; the two-shot serves 3 too, with shards one word uneven where the message does not
+// divide (r4d_ar_twoshot_3rank_exact, below).
 void r4d_ar_oneshot_3rank_exact(long peer_scratch0, long peer_scratch1,
                                 long peer_flags0, long peer_flags1,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
@@ -386,14 +392,21 @@ void r4d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long p
 int  r4d_ar_gather_inv(long inv, long sorted, long T, long stream);
 void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers);
 
-// ---- all-reduce: two-shot, 4 or 8 ranks over P2P -------------------------------------------
+// ---- all-reduce: two-shot, 3, 4 or 8 ranks over P2P ----------------------------------------
 // Reduce-scatter + all-gather on the same buffer trio and peer-argument order as the wide
-// one-shot (r4d_ar_twoshot_Nrank_exact.hip): shard s, a contiguous 1/ws of the message, is
-// reduced by rank s (fp32, ascending rank order), then gathered. Sends 2*(ws-1)/ws*N bytes
-// per rank in two hops. Covers the sizes where the one-shot's (ws-1)*N send is too heavy.
-// Regions A and B sit at 0 and shard16, so the slot stride must hold 2*shard16. Above this bound
-// the caller falls back:
+// one-shot (r4d_ar_twoshot_Nrank_exact.hip): shard s, a contiguous run of the message's 16-byte
+// words, is reduced by rank s (fp32, ascending rank order), then gathered. Sends 2*(ws-1)/ws*N
+// bytes per rank in two hops. Covers the sizes where the one-shot's (ws-1)*N send is too heavy.
+// Shards are as even as the word count allows (the first n16 % ws take one more word), so a
+// message need not divide by the rank count -- at three it almost never does. Regions A and B sit
+// at 0 and the longest shard, so the slot stride must hold twice that. Above this bound the caller
+// falls back:
 enum { R4D_AR_TWOSHOT_WIDE_MAX_ELEMS = 20971520 };  // a 4096-token hidden-5120 prefill chunk
+void r4d_ar_twoshot_3rank_exact(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
+                                long slot_stride16, long inp, long out, long n_elem, long dtype,
+                                long rank, long stream, long nblocks, long nthreads, long drain,
+                                long acq, long pub);
 void r4d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_flags0, long peer_flags1, long peer_flags2,
                                 long my_scratch, long my_flags, long seq_ctrs,
@@ -409,12 +422,19 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long out, long n_elem, long dtype, long rank, long stream,
                                 long nblocks, long nthreads, long drain, long acq, long pub);
 // The tiered int8 wire on both of the two-shot's hops (r4d_ar_twoshot_Nrank_ti8.hip; codec
-// in r4d_ar_ti8.h), 4 ranks only. The wire: int8 groups of 32 with an fp16 scale and a
+// in r4d_ar_ti8.h), 3 or 4 ranks. The wire: int8 groups of 32 with an fp16 scale and a
 // per-group record (T1 plain, T2 top-1-exact, T3 wht32) 38 bytes/group, deterministic
 // tiering, bit-identical across ranks. Same peer-argument order and flag layout as the exact
 // pair; slot stride in bytes (the wire is not 16B-aligned), holding two wire images; the 
-// encoder writes its own slot too (no loc_pack). numel must tile 32-elem groups over the ws
-// shards (numel % 128).
+// encoder writes its own slot too (no loc_pack). numel must be whole 32-elem groups; the
+// groups split over the ranks as evenly as they divide (the first ng % ws shards one group
+// longer) and every slot is laid out for the longest shard. The 4-rank entry still asks for
+// numel % 128, the even split.
+void r4d_ar_twoshot_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                              long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
+                              long slot_stride_bytes, long inp, long out, long n_elem,
+                              long dtype, long rank, long stream, long nblocks,
+                              long nthreads, long drain, long acq, long pub);
 void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                               long peer_flags0, long peer_flags1, long peer_flags2,
                               long my_scratch, long my_flags, long seq_ctrs,
@@ -547,10 +567,25 @@ void r4d_gemm_w8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, i
 
 // OCP-MXFP4 weight, fp8 activation. e2m1 elements with one E8M0 exponent per 32 K, folded
 // against a per-row reference exponent so the inner loop has no rescale; fp8 WMMA.
+// as_group 0 = one f32 activation scale per row, 128 = one per (row, 128 of K) at row stride as_rs.
 void r4d_gemm_mxfp4a8_nt_m64(long a, long ascale, long wq, long ws, long wref, long c,
-                             int M, int K, int N, int WV, int SK, int MB, int NPW, long stream);
+                             int M, int K, int N, int WV, int SK, int MB, int NPW,
+                             int as_group, int as_rs, long stream);
 int  r4d_gemm_mxfp4a8_nt_m64_max_m(void);
 int  r4d_gemm_mxfp4a8_nt_m64_group(void);
+// The same weight tiled for PREFILL: a 256-row block reads A fragments straight from a
+// FRAGMENT-ORDERED copy of the activation (`at`, written by r4d_mxfp4a8_tile_a, at least
+// r4d_mxfp4a8_tile_a_bytes long) and unpacks the weight once per K slab. TN (2 or 4, 0 = by M) is
+// the per-wave column width in 16-column fragments. as_group 0 = one f32 activation scale per row,
+// 128 = one per (row, 128 of K) at row stride as_rs.
+void r4d_gemm_mxfp4a8_tiled(long at, long ascale, long wq, long ws, long wref, long c,
+                            int M, int K, int N, int TN, int as_group, int as_rs, long stream);
+void r4d_mxfp4a8_tile_a(long a, long at, int M, int K, long stream);
+long r4d_mxfp4a8_tile_a_bytes(int M, int K);
+int  r4d_gemm_mxfp4a8_tiled_group(void);
+// The DECODE band (M <= 128) is r4d_rad_gemm_mxfp4a8_decode alone: its split-K partial is the op's
+// scratch, which only the plugin ABI hands over.
+int  r4d_gemm_mxfp4a8_decode_max_m(void);
 
 // ---- BLOCK-SCALED FP8: the format a checkpoint ships in ----------------------------------------
 //
@@ -627,10 +662,33 @@ void r4d_qsa_score_pin_form(int form);
 // prefill form, 2 the (tile, run) decode form, 3 the uniform prefill grid. r4d_selftest --perfmoe
 // times each and compares it with form 1.
 void r4d_moe_gemm_pin_prefill(int form);
+// THE DECODE FORM'S STAGED K, pinned for a test: 0 is the launcher's row limit (kMoeGuFk256Rows),
+// 1 one 128-wide block a pass, 2 two wherever the shape allows it (the token-operand projection,
+// every class's K a multiple of 256, a format that folds scale groups). The two are bit-identical,
+// and r4d_selftest compares their bytes.
+void r4d_moe_gemm_pin_fk(int pin);
+// THE RUN-ALIGNED FORM'S COLUMN TILE, pinned for a test: 0 is the launcher's shape rule (the down
+// projection's 256-column tile wherever the sorted operand, one part, a w4 weight and every class's
+// width allow it), 1 never that tile, 2 that tile -- refused where the shape cannot take it or the
+// launch is not the aligned form. Bit-identical, and r4d_selftest compares their bytes.
+void r4d_moe_gemm_pin_down_tile(int pin);
+// THE GATHER'S FORM, pinned for a test: 0 is the launcher's rule, 1 a column a thread
+// (gather_kernel), 2 a wave a token and sixteen bytes a lane (gather_wide_kernel), refused on a
+// shape it cannot take. Bit-identical, and r4d_selftest compares their bytes.
+void r4d_moe_gather_pin_form(int form);
+// THE SORTED OPERAND'S DECODE KERNEL, pinned for a test: 0 is the launcher's rule
+// (moe_down_dec_kernel on the sorted operand, one part, at most 512 experts, at a column-tile count
+// set by the routed rows -- kMoeDownDecG2Rows), -1 the (tile, run) form, n > 0 moe_down_dec_kernel
+// at n column tiles a block, capped at 16 and refused on a shape the kernel does not serve. Inside
+// the decode form only, which r4d_moe_gemm_pin_prefill(2) pins. Bit-identical, and r4d_selftest
+// compares their bytes.
+void r4d_moe_gemm_pin_down_dec(int pin);
 // THE GATED RESIDUAL READ'S PREFILL TILE, pinned for a test: 0 is the launcher's rule, 1 the decode
 // tiles' kernels at 128 rows (hc_down_tiled, then hc_up_tiled into `ubuf` and hc_mix), 2 the wide
-// kernels (which then refuse a shape they are not built for). The two are bit-identical by
-// construction, and r4d_selftest compares their bytes.
+// kernels (which then refuse a shape they are not built for), 3 the PF2 kernels the rule takes from
+// 512 rows (refused likewise, and also at a band under 512 rows, whose scratch is not sized for
+// their weight planes). All are bit-identical by construction, and r4d_selftest compares their
+// bytes.
 void r4d_hc_read_pin_prefill(int form);
 // THE SAME NARROW GEMM WITH r4d_gated_quant_fp8's PASS IN ITS EPILOGUE, for a gate_up projection
 // whose only consumer is that quantiser.  `wq` is the [2*nout][K] gate_up plane -- gate first, the
@@ -847,6 +905,7 @@ int r4d_rmsnorm_bf16(long x, long w, long y, int M, int n, float eps, float wadd
 int r4d_binary_bf16(long a, long b, long y, int M, int n, int op,
                     int a_ld, int b_ld, int y_ld, long stream);
 int r4d_sigmoid_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream);
+int r4d_fill_bf16(long y, int M, int n, int y_ld, float value, long stream);
 // y[.., i] = silu(gu[.., i]) * gu[.., n + i].  The GATE IS THE FIRST HALF -- the order rad-convert
 // fuses gate_proj and up_proj in.
 int r4d_silu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream);

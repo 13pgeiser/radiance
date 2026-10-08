@@ -116,10 +116,11 @@ public:
         c.host_freed = s.host_freed; c.host_drops = s.host_drops; c.failures = s.failures;
         c.fetched = s.fetched; c.ck_fetched = s.ck_fetched;
         c.host_bytes = s.host_bytes; c.disk_bytes = s.disk_bytes;
-        c.ck_to_host = s.ck_to_host; c.ck_to_disk = s.ck_to_disk; c.ck_promoted = s.ck_promoted;
-        c.ck_drops = s.ck_drops; c.ck_starved = s.ck_starved;
+        c.ck_to_disk = s.ck_to_disk; c.ck_drops = s.ck_drops;
+        c.restores = s.restores; c.restore_ns = s.restore_ns;
+        c.flushes = s.flushes; c.flush_ns = s.flush_ns;
         c.ck_bytes = tiers_->ckpt_bytes();
-        c.ck_host_slots = tiers_->ckpt_arena().capacity();
+        c.ck_host_slots = tiers_->ckpt_slots();
         c.ck_disk_slots = tiers_->ckpt_disk_slots();
         c.host_on = tiers_->host_on();
         c.disk_on = tiers_->disk_on();
@@ -141,6 +142,7 @@ public:
             SessionStat o;
             o.id        = s.id;
             o.model     = s.model;
+            o.label     = s.label;
             o.n_tokens  = s.n_tokens;
             o.bytes     = s.bytes;
             o.idle_s    = now > s.last_used_ns  ? (double)(now - s.last_used_ns)  / 1e9 : 0.0;
@@ -150,7 +152,6 @@ public:
             o.on_disk   = s.on_disk;
             o.moving    = s.moving;
             o.snapshots   = s.snapshots;
-            o.snap_device = s.snap_device;
             o.snap_host   = s.snap_host;
             o.snap_disk   = s.snap_disk;
             o.snap_bytes  = s.snap_bytes;
@@ -246,6 +247,9 @@ public:
             o.kv_bytes_total += m.kv[i].bytes_total;
             o.kv_bytes_used  += m.kv[i].bytes_used;
             o.kv_bytes_carved += m.kv[i].bytes_carved;
+            if (m.kv[i].block_tokens <= 0 || m.kv[i].window) continue;
+            const int64_t t = m.kv[i].blocks_total * m.kv[i].block_tokens;
+            if (o.kv_tokens_max == 0 || t < o.kv_tokens_max) o.kv_tokens_max = t;
         }
 
         /* vLLM's gpu_prefix_cache_hit_rate is a single number and attention caching is what it
@@ -265,6 +269,7 @@ public:
         o.draft_acceptance = m.draft_acceptance;
         o.prefill_tokens = m.prefill_tokens;   o.decode_tokens = m.decode_tokens;
         o.draft_tokens = m.draft_tokens;       o.draft_accepted = m.draft_accepted;
+        o.draft_refills = m.draft_refills;     o.draft_refill_tokens = m.draft_refill_tokens;
         o.linear_hit_rate = m.linear_hit_rate;
         o.attn_cached_tokens = m.attn_cached_tokens;
         o.linear_cached_tokens = m.linear_cached_tokens;
@@ -275,6 +280,13 @@ public:
         for (int j = 0; j < o.draft_depth_seen; ++j) {
             o.draft_pos_reached [j] = m.draft_pos_reached [j];
             o.draft_pos_accepted[j] = m.draft_pos_accepted[j];
+        }
+        o.draft_adaptive = m.draft_adaptive;
+        o.draft_depth_adaptive = m.draft_depth_adaptive;
+        {
+            const int ka = (int)(sizeof m.draft_verify_depth / sizeof m.draft_verify_depth[0]);
+            const int kb = (int)(sizeof o.draft_verify_depth / sizeof o.draft_verify_depth[0]);
+            for (int d = 0; d < ka && d < kb; ++d) o.draft_verify_depth[d] = m.draft_verify_depth[d];
         }
         o.preemptions = m.preemptions;
         o.total_requests = m.admitted;
@@ -308,6 +320,8 @@ public:
     std::string push(int32_t t) override { return d_.push(t); }
     std::string flush() override { return d_.flush(); }
     bool stopped() const override { return d_.stopped(); }
+    std::string stop_hit() const override { return d_.stop_hit(); }
+    void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
 private:
     Detokenizer d_;
 };
@@ -363,6 +377,14 @@ public:
     std::string piece(int32_t id) const override {
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return utf8_sanitize(vocab_->text(id));
+    }
+    std::string token_bytes(int32_t id) const override {
+        if (id < 0 || id >= vocab_->n_tokens()) return std::string();
+        return tok_.decode({ id }, /*render_special=*/true);
+    }
+    std::string reply_bytes(int32_t id) const override {
+        if (id < 0 || id >= vocab_->n_tokens()) return std::string();
+        return tok_.decode({ id }, /*render_special=*/false);
     }
 
     std::unique_ptr<IDetokenizer> detokenizer(
@@ -432,7 +454,12 @@ public:
         m.reasoning = r.reasoning;
         m.tool_calls.reserve(r.calls.size());
         for (const ReplyCall& c : r.calls) m.tool_calls.push_back({ std::string(), c.name, c.arguments });
+        m.open_call = !r.calls.empty() && !r.calls.back().closed;
         return m;
+    }
+
+    std::string content_with_open_call(std::string_view reply) const override {
+        return s_->content_with_open_call(reply);
     }
 
 private:
@@ -532,7 +559,21 @@ public:
     bool supports_tools() const override { return t_.caps().tools; }
     bool supports_reasoning() const override { return t_.caps().preserve_reasoning; }
     std::string tool_refusal() const override { return tool_refusal_; }
-    const std::string& source() const { return t_.source(); }
+    std::string source() const override { return t_.source(); }
+    /* Under llama-server's names (its chat_template_caps), from the same probe. */
+    std::string caps() const override {
+        const ChatCaps& c = t_.caps();
+        json o;
+        o["supports_tools"]               = c.tools;
+        o["supports_tool_calls"]          = c.tool_calls;
+        o["supports_system_role"]         = c.system_role;
+        o["supports_parallel_tool_calls"] = c.parallel_tool_calls;
+        o["supports_preserve_reasoning"]  = c.preserve_reasoning;
+        o["supports_string_content"]      = c.string_content;
+        o["supports_typed_content"]       = c.typed_content;
+        o["supports_object_arguments"]    = c.object_arguments;
+        return o.dump();
+    }
 
     int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
               ChatRender* out, std::string* why) const override {
@@ -542,9 +583,11 @@ public:
         o.parallel_tool_calls   = opt.parallel_tool_calls;
         o.tool_choice           = opt.tool_choice;
         o.reasoning_format      = opt.reasoning_format;
+        o.continue_final        = opt.continue_final;
         o.grammar               = opt.grammar;
         o.json_schema           = opt.json_schema;
         o.template_kwargs       = opt.template_kwargs;
+        o.quiet                 = opt.quiet;
 
         ChatPrompt p;
         const int st = t_.apply(messages, tools, o, &p);
@@ -587,6 +630,8 @@ public:
             gq.generation_prompt   = p.generation_prompt;
             gq.parallel_tool_calls = opt.parallel_tool_calls;
             gq.extract_reasoning   = opt.reasoning_format != "none";
+            gq.require_call        = calls && opt.tool_choice == "required";
+            gq.only_tool           = opt.tool_name;
             ChatGrammar g;
             std::string gerr;
             if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
@@ -678,14 +723,17 @@ public:
         if (!p_ || !mm::decoder_available()) return false;
         if (k == MediaKind::Image) return (mod_ & RAD_MM_IMAGE) != 0;
         if (k == MediaKind::Video) return (mod_ & RAD_MM_VIDEO) != 0;
+        if (k == MediaKind::Audio) return (mod_ & RAD_MM_AUDIO) != 0 && p_->has_audio();
         return false;
     }
 
-    int prepare(MediaKind k, const std::vector<uint8_t>& bytes, std::shared_ptr<mm::Item>* out,
-                std::string* why) override {
+    int prepare(MediaKind k, const std::vector<uint8_t>& bytes, const MediaOpts& opts,
+                std::shared_ptr<mm::Item>* out, std::string* why) override {
         if (!accepts(k)) { if (why) *why = "this kind of media is not served"; return RAD_E_UNSUPPORTED; }
-        return k == MediaKind::Image ? p_->image(bytes.data(), bytes.size(), out, why)
-                                     : p_->video(bytes.data(), bytes.size(), out, why);
+        if (k == MediaKind::Audio) return p_->audio(bytes.data(), bytes.size(), out, why);
+        return k == MediaKind::Image
+                   ? p_->image(bytes.data(), bytes.size(), opts.image_tokens, out, why)
+                   : p_->video(bytes.data(), bytes.size(), out, why);
     }
 
 private:

@@ -67,6 +67,11 @@ struct SchedMetrics {
     int64_t kv_bytes_total = 0;
     /* What the pool was carved to address, which an elastic pool may not be holding. */
     int64_t kv_bytes_carved = 0;
+    /* THE MOST CONTEXT THE CACHE CAN HOLD: every block of its carve, the ones lent to the expert
+     * slab taken back. `kv_bytes_carved` is the same figure in bytes. The paged groups share one
+     * token axis, so it is the smallest of theirs; a windowed group is left out, because its carve
+     * bounds how far back a sequence keeps context rather than how much fits. */
+    int64_t kv_tokens_max = 0;
 
     double  prefix_hit_rate = 0.0;    /* 0..1 */
     /* Cumulative prefix-cache evictions. `prefix_hit_rate` falls only AFTER a prefix that
@@ -97,6 +102,9 @@ struct SchedMetrics {
     /* The exact pair the ratio is computed from, for the same reason. */
     int64_t draft_tokens = 0;
     int64_t draft_accepted = 0;
+    /* Prefix hits ended early for a windowed block drafter, and the tokens they gave back. */
+    int64_t draft_refills = 0;
+    int64_t draft_refill_tokens = 0;
     /* THE PER-POSITION DRAFT HAZARD. `draft_acceptance` above is pooled over the whole window and
      * cannot distinguish a drafter that decays with depth from one whose later rounds are broken:
      * both read as one small number. These carry the conditional rate at each position -- of the
@@ -106,6 +114,11 @@ struct SchedMetrics {
     int     draft_depth_seen = 0;
     int64_t draft_pos_reached [MAX_DRAFT_POS] = {};
     int64_t draft_pos_accepted[MAX_DRAFT_POS] = {};
+    /* THE ADAPTIVE DRAFT WINDOW (--draft-window adaptive), all zero while it is off: the mean window
+     * of the running sequences, and the verifies by the window they carried (index = drafts). */
+    bool    draft_adaptive = false;
+    double  draft_depth_adaptive = 0.0;
+    int64_t draft_verify_depth[MAX_DRAFT_POS + 1] = {};
     int64_t preemptions = 0;
     int64_t total_requests = 0;
     /* ENGINE STEPS. One forward pass of the model plus whatever draft rounds followed it, which
@@ -147,6 +160,7 @@ struct SchedMetrics {
 struct SessionStat {
     uint64_t    id = 0;
     std::string model;            /* the container it was built against */
+    std::string label;            /* the client's name for it (`session_id`), or "" */
     int64_t     n_tokens = 0;
     int64_t     bytes = 0;
     double      idle_s = 0;       /* since its last turn */
@@ -157,7 +171,7 @@ struct SessionStat {
      * back and re-run every recurrent layer over its whole transcript -- which the hit rate will
      * report as a hit. Zero everywhere on a model that has no recurrent state. */
     int64_t     snapshots = 0;
-    int64_t     snap_device = 0, snap_host = 0, snap_disk = 0;
+    int64_t     snap_host = 0, snap_disk = 0;    /* in the store; only on disk */
     int64_t     snap_bytes = 0;
     /* The prefix a return skips: the deepest snapshot's position (IdleTiers::SessionInfo). */
     int64_t     resume_tokens = 0;
@@ -264,11 +278,12 @@ public:
         int64_t fetched = 0, ck_fetched = 0;
         int64_t host_bytes = 0, disk_bytes = 0;
         /* THE LINEAR HALF, MOVED. Separate counters because a hybrid server can move every block
-         * it has and no snapshots at all -- the arena too small, the device slots contended --
-         * and no block counter can tell that apart from tiering working. */
-        int64_t ck_to_host = 0, ck_to_disk = 0, ck_promoted = 0, ck_drops = 0, ck_starved = 0;
+         * it has and no snapshots at all, and no block counter can tell that apart from tiering
+         * working. `ck_drops` is snapshots whose only copy was lost. */
+        int64_t ck_to_disk = 0, ck_drops = 0;
         int64_t ck_bytes = 0;      /* one snapshot; 0 on a model with no recurrent state */
-        int64_t ck_host_slots = 0, ck_disk_slots = 0;
+        int64_t ck_host_slots = 0, ck_disk_slots = 0;   /* the store's; the disk store's */
+        int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;   /* IdleTiers::Stats */
         /* WHETHER ANYTHING CAN MOVE AT ALL, which no counter above can answer: a tier that is on
          * and has had nothing to do reads the same as one that was never given a size, and the
          * two call for opposite responses from whoever is looking. */
@@ -293,6 +308,11 @@ public:
      * search text that can no longer contain what it is searching for, and the generation would
      * run to max_tokens. Default false, for a decoder that leaves stop handling to us. */
     virtual bool stopped() const { return false; }
+    /* The stop string that stopped it, "" when none has. */
+    virtual std::string stop_hit() const { return std::string(); }
+    /* Match the stop strings only after `marker` has been generated (core/text Detokenizer::
+     * defer_stops_until): the reply starts inside its reasoning block. */
+    virtual void defer_stops_until(const std::string& /*marker*/) {}
 };
 
 class ITokenizer {
@@ -332,6 +352,15 @@ public:
      * turned the flag on to see. "" when the id is out of range. */
     virtual std::string piece(int32_t /*id*/) const { return std::string(); }
 
+    /* THE BYTES ONE ID DECODES TO, unsanitised, control tokens rendered: llama-server's
+     * `with_pieces`. Not necessarily whole UTF-8 -- a byte-fallback or a split multi-byte
+     * character is a fragment -- so the caller checks before putting it in a JSON string. */
+    virtual std::string token_bytes(int32_t /*id*/) const { return std::string(); }
+    /* The bytes one id adds to a REPLY: token_bytes with control tokens rendered as nothing, as
+     * the decoder renders them -- what a logprobs entry spells the token as, so the entries'
+     * texts add up to the reply, as llama-server's do. */
+    virtual std::string reply_bytes(int32_t id) const { return token_bytes(id); }
+
     /* One incremental decoder per in-flight generation. It is made by the tokenizer rather than
      * default-constructed by the caller, because it needs the vocabulary to decode anything.
      * `stops` is passed down because core/text's Detokenizer can suppress a stop string that
@@ -361,10 +390,17 @@ struct ChatRenderOptions {
     bool        enable_thinking = true;
     bool        parallel_tool_calls = true;
     std::string tool_choice = "auto";        /* auto | none | required */
+    std::string tool_name;                   /* a named tool_choice's function, or "" */
     std::string grammar;                     /* the caller's GBNF, or "" */
     std::string json_schema;                 /* a response_format schema, as JSON text, or "" */
     std::string reasoning_format = "auto";
+    /* ASSISTANT PREFILL: continue the conversation's last (assistant) message rather than open a
+     * new turn. "" off, else llama.cpp's "auto", "content" or "reasoning_content". */
+    std::string continue_final;
     std::map<std::string, std::string> template_kwargs;
+    /* A render whose refusal is an answer and not an error -- the startup probes of what the
+     * template takes -- so the template's refusal is not logged. */
+    bool        quiet = false;
 };
 
 /* What it gives back. A STRING IS NOT ENOUGH, and that is the whole reason this struct exists: a
@@ -417,6 +453,13 @@ public:
      * request that sends tools is refused with this sentence rather than answered with calls
      * nobody can read back. */
     virtual std::string tool_refusal() const { return std::string(); }
+
+    /* THE TEMPLATE'S SOURCE TEXT and what the capability probe found in it, for /props: what
+     * llama-server reports as `chat_template` and `chat_template_caps`, so a client built against
+     * it can render a prompt the way this server will. "" when unknown; the caps are a JSON
+     * object as text, "{}" when unknown. */
+    virtual std::string source() const { return std::string(); }
+    virtual std::string caps() const { return "{}"; }
 };
 
 /* A reply taken apart: what core/text's reply parser gives back once the reply is complete. */
@@ -430,6 +473,8 @@ struct ParsedMessage {
     std::string           content;
     std::string           reasoning;    /* "" unless the template supports reasoning */
     std::vector<ToolCall> tool_calls;
+    /* The reply ended inside its last call: that call never closed, and is no call to run. */
+    bool                  open_call = false;
 };
 
 /* One increment of a reply that is being read as it is generated. What has been delivered is
@@ -458,6 +503,10 @@ public:
     virtual void finish(std::vector<ReplyDelta>* out) = 0;
     /* The whole reply, once finish() has run. */
     virtual ParsedMessage message() const = 0;
+    /* Once finish() has run: the content with an open last call (ParsedMessage::open_call) read
+     * as the text it was written as -- the content before the call, then the call's own bytes
+     * from `reply`, the whole text fed. The content alone when no call is open. */
+    virtual std::string content_with_open_call(std::string_view reply) const = 0;
 };
 
 /* A request's reply format. Each choice opens its own reader, and a request that sent no tools
@@ -488,13 +537,32 @@ public:
 
 /* ================================================================== optional backends */
 
-/* /v1/embeddings. Absent, the endpoint is 501 naming that this model was not loaded with an
- * embedding head -- not an empty 200. */
+/* /v1/embeddings: WHAT THE LOADED MODEL EMBEDS, present only when it is an embedding model
+ * (rad_declare_pooled). Absent, the endpoint is 501 naming that -- not an empty 200.
+ *
+ * The vectors themselves come through the scheduler like any other request: the server submits
+ * one Request a input with Request::embed set, and each finishes at its one step with its pooled
+ * vector in its sink (Sink::embedding). So batching, admission, media encoding and cancellation
+ * are the scheduler's, exactly as they are for a completion. */
 class IEmbedder {
 public:
     virtual ~IEmbedder() = default;
-    virtual int     embed(const std::vector<int32_t>& tokens, std::vector<float>& out) = 0;
+    /* The width of a pooled vector. */
     virtual int64_t dim() const = 0;
+    /* The longest input one step carries: an input is never split, so a longer one is refused. */
+    virtual int64_t max_input() const = 0;
+    /* THE MODEL'S NAMED PROMPTS (sentence-transformers' `prompts`): the text a `prompt_name` puts
+     * in front of an input -- "query" -> "task: search result | query: ". False when the model
+     * states no prompt of that name. */
+    virtual bool prompt(const std::string& name, std::string* text) const {
+        (void)name; (void)text;
+        return false;
+    }
+    /* The prompt an input takes when the request names none, "" for none. */
+    virtual std::string default_prompt() const { return std::string(); }
+    /* The template a `messages` input renders through -- the model's chat template -- or null
+     * when it has none. */
+    virtual IChatTemplate* message_template() const { return nullptr; }
 };
 
 /* Multimodal preprocessing (spec §11). The server pulls the bytes out of a content part; the
@@ -509,6 +577,13 @@ enum class MediaKind { Image, Video, Audio };
  * the templates are the same templates. */
 #define RAD_MEDIA_MARKER "<__media__>"
 
+/* WHAT A REQUEST ASKED OF ITS MEDIA, beside the bytes. Zero is the server's default. */
+struct MediaOpts {
+    /* Soft tokens (encoder output rows) an image may become, for a processor that sizes images
+     * by a token budget (Gemma 4's: 70, 140, 280, 560 or 1120). */
+    int32_t image_tokens = 0;
+};
+
 class IMultimodal {
 public:
     virtual ~IMultimodal() = default;
@@ -516,7 +591,7 @@ public:
     /* Decode and process one part. `bytes` is the decoded file, not a URL: the server never
      * fetches a remote URL on a request's behalf. On success `*out` carries the patches and the
      * token run that replaces the marker; on failure `why` says what is wrong with the media. */
-    virtual int prepare(MediaKind k, const std::vector<uint8_t>& bytes,
+    virtual int prepare(MediaKind k, const std::vector<uint8_t>& bytes, const MediaOpts& opts,
                         std::shared_ptr<mm::Item>* out, std::string* why) = 0;
 };
 

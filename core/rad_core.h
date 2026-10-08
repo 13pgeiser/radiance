@@ -122,13 +122,35 @@ enum class Tier { VRAM = 0, HostPinned = 1, HostPageable = 2, SSD = 3, Mapped = 
  * it, and why the operator gets to choose.
  *
  *   Vram   resident on the card, a weight like any other.
- *   Ram    in host memory the card or a host kernel reads in place: the embedding in the pinned
- *          host pool, read over the link; an n-gram table as a locked copy made at load.
- *   Disk   read from the container on demand.
- *   Auto   the fastest of the three that has room once every other weight is placed; Engine::plan
- *          decides it and writes the answer into Config, so every rank plans from one choice. */
+ *   Ram    in host memory the card or a host kernel reads in place: the embedding pinned beside
+ *          the host pool, read over the link; an n-gram table as a copy made at load.
+ *   Disk   read from the container on demand; the n-gram table's only.
+ *   Auto   the fastest of the three that has room once every other weight is placed; the n-gram
+ *          table's only. Engine::plan decides it and writes the answer into Config, so every rank
+ *          plans from one choice. The embedding takes Ram or Vram. */
 enum class TablePlacement { Auto = 0, Vram = 1, Ram = 2, Disk = 3 };
 const char* table_placement_name(TablePlacement p);
+/* --draft-window: how many drafts a step verifies for each sequence (core/sched/draft.h).
+ *   Fixed     every sequence drafts --num-speculative-tokens.
+ *   Adaptive  that is the ceiling; each step's head depth and each sequence's stop follow the
+ *             measured acceptance and the measured step cost. A serial drafter's policy only.
+ * The default is kDraftWindowDefault, and the help text and the startup line read it from there.
+ *
+ * FIXED IS THE DEFAULT BECAUSE ADAPTIVE LOSES WHERE A SERVER IS BUSY. Qwen3.8-Flash-Next at TP2 on
+ * two R9700, distinct prompts a sequence, tokens a second over a steady window against fixed depth 3:
+ *
+ *      concurrent sequences        1        2        4        8
+ *      adaptive, ceiling 3       +0.4%    -0.1%    +1.7%    -0.3%
+ *      adaptive, ceiling 5       +7.1%    -2.3%    +7.4%   -11.9%
+ *
+ * At eight the head runs five rounds for little more text: 43.0 against 36.3 ms a step (1.18x) for
+ * 23.3 against 22.3 tokens. The cost model's prior puts depth 5 over depth 3 at 1.10x, and a depth
+ * not yet timed at a load is priced on the prior. */
+enum class DraftWindow { Fixed = 0, Adaptive = 1 };
+constexpr DraftWindow kDraftWindowDefault = DraftWindow::Fixed;
+inline const char* draft_window_name(DraftWindow w) {
+    return w == DraftWindow::Adaptive ? "adaptive" : "fixed";
+}
 enum class Site { Device = 0, DeviceStaged = 1, DeviceZeroCopy = 2, Host = 3 };
 
 /* Tier-indexed arrays are sized by this rather than by a literal: the report, the live view and
@@ -146,6 +168,11 @@ struct WeightInfo {
     /* An uneven shard's slice of the split dimension (rad_weight_shard_span); hi 0 is the even
      * split. */
     int64_t        shard_lo = 0, shard_hi = 0;
+    /* rad_weight_shard_span_parts: a span per stacked part and each part's rows in the
+     * container; n_part_spans 0 is shard_lo/hi (one span for every part) or the even share. */
+    int            n_part_spans = 0;
+    int64_t        part_lo[RAD_MAX_ROW_PARTS] = {0}, part_hi[RAD_MAX_ROW_PARTS] = {0};
+    int64_t        part_total[RAD_MAX_ROW_PARTS] = {0};
 
     /* WHAT IT IS A VIEW OF (RadWeightDecl::source and ::planes, spec §4.3). `enc` is the source's
      * encoding as the model holds it -- or, with nothing behind the builder, plain in the declared
@@ -201,6 +228,10 @@ struct WeightInfo {
     WeightInfo& operator=(const WeightInfo& o) {
         name = o.name; decl = o.decl; logical_bytes = o.logical_bytes;
         shard_lo = o.shard_lo; shard_hi = o.shard_hi;
+        n_part_spans = o.n_part_spans;
+        for (int i = 0; i < RAD_MAX_ROW_PARTS; ++i) {
+            part_lo[i] = o.part_lo[i]; part_hi[i] = o.part_hi[i]; part_total[i] = o.part_total[i];
+        }
         source = o.source; enc = o.enc; enc_known = o.enc_known; n_sel = o.n_sel;
         for (int i = 0; i < RAD_ENC_MAX_PLANES; ++i) {
             sel[i] = o.sel[i]; sel_rows[i] = o.sel_rows[i]; sel_cols[i] = o.sel_cols[i];
@@ -283,6 +314,7 @@ struct KVGroupInfo {
     int64_t         bytes_per_block = 0;
     int64_t         bytes_per_state = 0;   /* linear/conv: per sequence */
     std::vector<int> layers;
+    bool            zero = false;       /* rad_kv_group_zero: declared for position, nothing carved */
 };
 
 /* A RAD_KV_CONV GROUP'S WINDOW, IN ENTRIES: conv_width - 1 of history and one more for every
@@ -315,6 +347,9 @@ public:
      * purpose -- the engine refuses to SERVE such a program and says so at startup, rather
      * than discovering at the first step that there is nothing to sample. */
     rad_buf logits_buf = 0;
+    /* The buffer the plugin named as this step's pooled vectors (rad_declare_pooled): set only by
+     * an EMBEDDING program, which then has no logits buffer. */
+    rad_buf pooled_buf = 0;
 
     /* THE DRAFT HEAD THIS PLUGIN DECLARED (rad_declare_drafter). `kind == RAD_DRAFT_NONE` when
      * it declared none, which is the normal case -- the engine then speculates with the
@@ -328,6 +363,9 @@ public:
      * media (RadBuildCtx::max_enc_patches 0). `encoder_name` for the reason `drafter_name` is. */
     RadEncoderDecl encoder{};
     std::string    encoder_name;
+    /* ...and the audio encoder, the second a program may declare (RAD_MM_AUDIO). */
+    RadEncoderDecl audio_encoder{};
+    std::string    audio_encoder_name;
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
      * colours the domains SEPARATELY -- a transient may share storage only with a transient in the
@@ -368,9 +406,18 @@ public:
         std::string span;         /* the band, as Band::span */
         std::string why;
         int         domain = 0;   /* RAD_DOMAIN_DEVICE | RAD_DOMAIN_HOST */
+        int32_t     index = 0;    /* the instance that missed (OpInfo::index): bands are its own */
         std::string line() const; /* "op  geometry  [domain] -> why", the full-detail rendering */
     };
     std::vector<Miss> misses;
+    /* THE DEVICE MISSES A REQUEST CAN FALL INTO, in `misses` order: the device bands no kernel
+     * serves and no host kernel stands in for. A host kernel for the same band stands in on the
+     * host backend, where every op without a device row runs on the host (Ctx::bind_ops); on a
+     * card it stands in only for an op that has weights, because the planner moves an op to the
+     * host by placing its weights there and has nothing to place for an op without them --
+     * attention over a cache that lives in VRAM is the case that matters. One rule for the engine
+     * that refuses to start on a hole and for the tools that count them. */
+    std::vector<const Miss*> device_holes(bool host_backend) const;
 
     /* Every (kernel, shape) pair rad-tune would need to benchmark (spec §15). */
     /* `info` is the kernel's own row, so rad-tune can read its RadTunable axes and expand the
@@ -445,6 +492,24 @@ struct ReasoningCount {
     bool inside() const { return st == Think; }
 };
 
+/* THE MOST ALTERNATIVES ONE TOKEN'S LOGPROBS MAY CARRY: OpenAI's bound on top_logprobs. A request
+ * above it is refused. The sampler declares `sample_logprobs` one wider (Sampler::kLpK), for the
+ * width of the row the split-vocabulary gather moves; the extra pair is never reported. */
+static constexpr int RAD_MAX_LOGPROBS = 20;
+
+/* One emitted token's log-probability under the model's RAW distribution -- the logits before any
+ * penalty, temperature, mask or cut -- and its `n_top` most likely alternatives in descending
+ * order, ties to the lower id. What OpenAI's `logprobs` and llama-server's `n_probs` report.
+ * `token` -1 is a token whose logprobs could not be computed (a row with no finite logit): the
+ * scheduler fails its request rather than report a number for it. */
+struct TokenLogprobs {
+    int32_t token = -1;
+    float   logprob = 0.0f;
+    int32_t n_top = 0;
+    int32_t top_id[RAD_MAX_LOGPROBS] = {};
+    float   top_lp[RAD_MAX_LOGPROBS] = {};
+};
+
 struct SamplingParams {
     float  temp = 1.0f;
     int    top_k = 0;                /* 0 = off */
@@ -461,6 +526,14 @@ struct SamplingParams {
     int    dry_penalty_last_n = -1;
     float  xtc_probability = 0.0f;
     float  xtc_threshold = 0.1f;
+    /* TEMPERATURE AFTER THE CUTS rather than before them: top-p, min-p, typical and XTC read the
+     * distribution at temperature 1 and the pick draws at `temp`. llama.cpp's default order; the
+     * default here is vLLM's, temperature first. A request names the order with `samplers`. */
+    bool   temp_last = false;
+    /* LOGPROBS: -1 is none; 0..RAD_MAX_LOGPROBS returns every emitted token's logprob and that
+     * many alternatives. Speculation is unaffected: every verified position is a row of its own,
+     * and an accepted draft is the token the target drew there. */
+    int    n_probs = -1;
     uint64_t seed = 0;
     bool   greedy() const { return top_k == 1 || temp <= 0.0f; }
     std::string grammar;             /* GBNF, or "" */
@@ -567,14 +640,29 @@ struct Request {
      * it; the logits buffer is sized for it there and nowhere else. */
     bool                 score = false;
 
+    /* AN EMBEDDING REQUEST: the whole prompt in ONE step, never split -- an encoder that attends
+     * both ways cannot be fed half its input -- and finished at that step with its pooled vector
+     * in the sink (Sink::embedding). Nothing is generated and nothing is emitted. Only an
+     * embedding program (rad_declare_pooled) serves these, and it serves nothing else. */
+    bool                 embed = false;
+
+    /* THE CONVERSATION AS THE CLIENT NAMES IT (OpenRouter's `session_id`), "" when it names
+     * none: carried to the session the prefix cache records for it, as a label on /sessions and
+     * the dashboard. It changes nothing about how the request is served. */
+    std::string          session_label;
+
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */
 };
 
 /* ================================================================== engine config */
 
+/* --p2p: whether the collectives use the cards' peer access. */
+enum { RAD_P2P_AUTO = 0, RAD_P2P_ON = 1, RAD_P2P_OFF = 2 };
+
 struct Config {
-    std::string model;                 /* path to the .rad */
+    std::string model;                 /* path to the .rad, or a Hugging Face repo id (hf_model.h) */
+    std::string download_dir;          /* where a repo id is fetched to; empty = the XDG cache */
     std::string radiance_home;
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 
@@ -599,12 +687,24 @@ struct Config {
      * floor that compresses everything which benefits while leaving single-sequence decode
      * exact. */
     int64_t tp_wire_min_kb = 128;     /* --tp-wire-min-kb */
+    /* HOW THE COLLECTIVES REACH THE OTHER CARDS. Auto asks the driver, for every ordered pair of
+     * the ranks' cards, whether one can address the other's memory, and takes the P2P kernels only
+     * if every pair can. A driver can answer yes on a board where peer traffic is broken or slower
+     * than going through host memory, and that is what `off` is for: it takes the host-mailbox
+     * collectives whatever the driver says. `on` takes the P2P kernels and stops startup naming
+     * the pairs the driver refuses, rather than falling back -- a deployment that was measured on
+     * P2P should not quietly serve on something else. */
+    int   p2p = RAD_P2P_AUTO;         /* --p2p auto|on|off */
     int64_t max_tok = 8192;            /* --max-num-batched-tokens */
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
+    /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
+     * model card's extension past its trained context, no reconvert); "none" takes a checkpoint's
+     * YaRN off; empty serves what the checkpoint says. Engine::apply_rope_scaling. */
+    std::string rope_scaling;
 
-    /* THE OPERATOR STATES A BUDGET OR THE ENGINE DERIVES ONE FROM THE CARD, AND EITHER WAY IT IS
-     * STATED IN FULL BEFORE ANYTHING IS ALLOCATED.
+    /* THE ENGINE DERIVES THE BUDGET FROM THE CARD, AND IT IS STATED IN FULL BEFORE ANYTHING IS
+     * ALLOCATED.
      *
      * Spec §6 forbids a derived budget because a budget derived from the FREE VRAM at startup is
      * a benchmark that moves when a desktop opens a window. What it does not forbid is arithmetic
@@ -613,9 +713,12 @@ struct Config {
      * what the driver already holds is measured rather than assumed. core/mem/vram_budget.cpp does
      * that sum and writes the answer back into the two fields below, so every consumer downstream
      * -- the planner, the KV manager, the pool report -- reads one resolved number and there is no
-     * second place for them to disagree.
+     * second place for them to disagree. Engine::plan derives each rank's own copy from it
+     * (rank_cfg_, see docs/TP3.md §1), and the rank's pools and planner both read that copy --
+     * still one number per card, and the same number on every card whose cache costs as much per
+     * token as the dearest rank's.
      *
-     * Zero means "derive"; a stated --vram-weights-mib / --vram-kv-mib still wins outright. */
+     * NO FLAG SETS THEM: zero until the resolver has run. */
     int64_t vram_weights_mib = 0;
     int64_t vram_kv_mib = 0;
     int64_t gpu_headroom_mib = 96;     /* --gpu-headroom, left unclaimed on every card */
@@ -628,12 +731,6 @@ struct Config {
      * a third name for the second one, and a flag whose values are not all distinct is a flag
      * whose log line cannot be read back. */
     std::string kv_cache_dtype = "bf16";
-    double  expert_cache_ratio = 0.75; /* --expert-vs-cache-ratio, weights vs KV of the remainder */
-    /* SET BY THE RESOLVER, NOT BY A FLAG. vram_budget_resolve writes the two budgets above into
-     * this config, which erases the only evidence of whether they were stated or derived -- and
-     * Pools needs that to know whether unspent VRAM is a mis-stated budget worth warning about or
-     * a split it made itself and already printed a receipt for. */
-    bool    vram_budget_derived = false;
     int64_t host_pool_mib = 0;
     /* THE FILE TIER FOR WEIGHTS: what fits neither the VRAM slab nor the pinned host pool is read
      * from the container itself, with O_DIRECT, ahead of the ops that read it -- a scheduled unit by
@@ -645,11 +742,19 @@ struct Config {
 
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement, as asked (TablePlacement says what each tier
-     * is), and what Engine::plan resolved them to before any rank planned: never Auto. */
-    TablePlacement embedding_placement = TablePlacement::Auto;
+     * is), and what Engine::plan resolved them to before any rank planned: never Auto. The
+     * embedding's default is Ram; `embedding_placement_given` says whether the operator named it,
+     * because a named tier that cannot be honoured stops the server where the default gives way
+     * to the card with the reason. */
+    TablePlacement embedding_placement = TablePlacement::Ram;
+    bool           embedding_placement_given = false;
     TablePlacement ngram_placement     = TablePlacement::Auto;
     TablePlacement embedding_resolved  = TablePlacement::Vram;
     TablePlacement ngram_resolved      = TablePlacement::Disk;
+    /* SET BY THE RESOLVER: the pinned host room the token embedding takes when it resolves to Ram,
+     * a rank, ON TOP OF host_pool_mib -- so the table never takes the experts' share of the pool,
+     * and a dense model that has no pool still has a place for it. */
+    int64_t embedding_host_mib = 0;
     bool    deterministic = false;
     int64_t checkpoint_interval = 2048;   /* linear-state checkpoints (spec §7.3) */
     /* HOW MANY LINEAR-STATE SNAPSHOTS THE SERVER MAY HOLD AT ONCE -- a CAP and not a charge.
@@ -701,8 +806,8 @@ struct Config {
      * code object, which HIP loads on the kernel's FIRST LAUNCH and not at startup, and which
      * faults inside the HIP runtime rather than returning an error when there is no room. */
 
-    /* The speculative window, and the whole of the draft policy: the depth is constant and this
-     * is it. See core/sched/draft.h. */
+    /* The speculative window: the depth, or under --draft-window adaptive its ceiling. See
+     * core/sched/draft.h. */
     /* -1 is `auto`: engine_bringup asks rad_arch_probe for the depth THIS container's drafter was
      * trained at, and a container with no draft head resolves to 0 with a line saying so.
      *
@@ -712,6 +817,7 @@ struct Config {
      * paying for it again in VRAM, and then running at one token a step -- a small fraction of
      * the throughput the same container gives at its declared depth. */
     int     n_spec = -1;                /* --num-speculative-tokens; -1 = auto, 0 = off */
+    DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
 
     /* ---------------- KL DIVERGENCE AGAINST A REFERENCE (core/kld.h) ----------------
      *
@@ -731,11 +837,17 @@ struct Config {
      * when the container carries a vision tower and 0 when it does not. 0 serves text only and
      * keeps a tower the container carries off the card. */
     int64_t mm_max_patches = -1;
+    /* The audio encoder's pass in frames, resolved at bring-up from the plugin's probe when the
+     * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
+    int64_t mm_audio_frames = -1;
 
     std::string host = "0.0.0.0";
     /* The chat endpoint's default `reasoning_effort`, empty for the template's own default.
      * Passed through verbatim: the legal set belongs to the template, not to us. */
     std::string reasoning_effort;
+    /* --reasoning-effort-map FROM=TO,...: an effort a request sends, replaced before the template
+     * sees it. */
+    std::map<std::string, std::string> reasoning_effort_map;
     /* --thinking-token-budget: the chat endpoint's default `thinking_token_budget`, -1 for none. */
     int64_t     thinking_token_budget = -1;
     int         port = 8000;
@@ -817,10 +929,12 @@ struct Config {
     std::optional<double>  video_fps;
     std::optional<int32_t> video_min_frames, video_max_frames, video_max_frame_tokens;
     std::optional<int64_t> max_source_pixels;
+    /* A token-budget processor's (Gemma 4's) soft tokens an image. */
+    std::optional<int32_t> image_tokens;
     bool media_flags_set() const {
         return image_min_pixels || image_max_pixels || video_min_pixels || video_max_pixels ||
                video_fps || video_min_frames || video_max_frames || video_max_frame_tokens ||
-               max_source_pixels;
+               max_source_pixels || image_tokens;
     }
 
     /* An operator-supplied generation_config.json, overriding the search described above. */

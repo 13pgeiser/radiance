@@ -52,6 +52,8 @@ target architecture. They are reported by the `r4d_*_dims()` accessors in
 | `gemm_w8a16_nt_m64` | 8-bit weight, f16 activation, skinny |
 | `gemm_w2a8_nt` | 2-bit weight against int8 activation — the fast draft head |
 | `gemm_mxfp4a8_nt_m64` | OCP-MXFP4 weight, fp8 activation, skinny |
+| `gemm_mxfp4a8_decode` | the same operands for the decode band (M ≤ 128): split-K across workgroups with a last-arriver reduction, the partial in the op's scratch |
+| `gemm_mxfp4a8_tiled` | the prefill sibling: the activation re-tiled into fragment order in the op's scratch and read straight into registers, the weight unpacked once per K slab for a 256-row block |
 | `attn_decode_h128_gqa4_fp8kv` / `..._bf16kv` | head_dim 128, 4 queries per KV head, sliding window — a block-diffusion drafter's geometry. Decode only; `attn_h128_gqa4_have_prefill()` reports 0 so a caller routes long queries to its own fallback |
 | `rowtopk_bf16` / `rowtopk_bf16_chunks` | exact per-row top-K over a bf16 matrix, two-stage |
 | `dflash_conv_t2_g16_bf16` | the drafter's causal conv, two taps, 16 groups |
@@ -64,7 +66,7 @@ target architecture. They are reported by the `r4d_*_dims()` accessors in
 | `gated_had_quant_i8` | `silu(a)*b` or `sigmoid(a)*b`, then the same rotation and quantiser |
 | `gdn_gated_norm_had_quant_i8` | the gdn gated norm with the rotation and quantiser fused onto it |
 | `qk_norm_rope_gate` | q/k rms-norm, rope and the attention gate in one kernel |
-| `ar_oneshot_{4,8}rank_exact`, `ar_twoshot_{4,8}rank_exact`, `ar_twoshot_4rank_ti8` | the wider-world all-reduces (TP4/TP8), exact and int8-wire |
+| `ar_oneshot_{3,4,8}rank_exact`, `ar_twoshot_{3,4,8}rank_exact`, `ar_twoshot_{3,4}rank_ti8`, `ar_gather_3rank` | the wider-world collectives (TP3/TP4/TP8), exact and int8-wire |
 | `p2p_copy2d`, `p2p_copy2d_kernel`, `p2p_fence` | strided peer device-to-device copy, through the copy engines or a kernel |
 ## Asking the library instead of remembering
 

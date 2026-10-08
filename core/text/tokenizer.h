@@ -213,6 +213,9 @@ private:
  * would hide that the model produced something undecodable. Well-formed input is returned byte for
  * byte, so this is a no-op on every normal completion. */
 std::string utf8_sanitize(std::string_view s);
+/* How much of `s` is well-formed UTF-8 from its start, by the same rules: what a JSON string can
+ * carry of a byte-level token that ends inside a character. */
+size_t utf8_valid_prefix(std::string_view s);
 
 
 /* Byte-level BPE emits partial UTF-8 sequences -- a single token can be one byte of a
@@ -247,6 +250,19 @@ public:
     bool               stopped() const { return stopped_; }
     const std::string& stop_hit() const { return stop_hit_; }
 
+    /* STOP STRINGS ARE THE ANSWER'S, NOT THE REASONING'S. A generation that starts inside its
+     * reasoning block is matched against its stop strings only after `marker` -- the block's
+     * closer -- has been generated, and only in the text after it. Otherwise a stop string the
+     * model happens to write while thinking ends the request with the reasoning cut short and no
+     * answer at all: a few-shot harness that stops on "Q:" loses every reply whose reasoning
+     * restates the question. "" = match from the first token, the behaviour of every request that
+     * does not start in a block. */
+    void defer_stops_until(std::string marker) {
+        arm_after_ = std::move(marker);
+        armed_ = arm_after_.empty();
+        arm_scanned_ = 0;
+    }
+
     /* Everything pushed so far, stop string included. The scheduler wants this to decide whether
      * a request finished on a stop or on a length limit. */
     const std::string& text() const { return all_; }
@@ -264,6 +280,11 @@ private:
     std::string stop_hit_;
     size_t      max_stop_ = 0;
     bool        first_ = true;
+    std::string arm_after_;        /* see defer_stops_until */
+    bool        armed_ = true;
+    size_t      arm_scanned_ = 0;  /* how far into all_ the search for arm_after_ has reached */
+    Tokenizer   tok_;              /* over v_, set up by the first push */
+    bool        tok_ready_ = false;
 
     size_t safe_prefix() const;   /* how much of pending_ can be released */
 };

@@ -112,6 +112,7 @@ private:
     std::string labels_;        /* {model_name="...",engine="0"} */
 
     Gauge   g_running_, g_waiting_, g_kv_util_, g_prefix_hit_;
+    Gauge   g_kv_max_tokens_, g_kv_max_bytes_;
     Gauge   g_prefill_tps_, g_decode_tps_, g_draft_accept_, g_preempted_;
     Gauge   queue_depth_;
     /* The per-position draft hazard, kept as plain gauges because that is what it is: a
@@ -120,7 +121,15 @@ private:
     enum { MAX_DRAFT_POS = 64 };
     Gauge   g_draft_pos_[MAX_DRAFT_POS];
     Gauge   g_draft_pos_reached_[MAX_DRAFT_POS];
+    Gauge   g_draft_pos_accepted_[MAX_DRAFT_POS];
     std::atomic<int> draft_pos_seen_{0};
+    /* THE ADAPTIVE DRAFT WINDOW (--draft-window adaptive): the mean window of the running sequences,
+     * and the verifies by the window they carried, index = drafts. Rendered only while the policy
+     * is on, so a deployment without it exposes exactly what it always did. */
+    Gauge   g_draft_depth_adapt_;
+    Gauge   g_draft_vdepth_[MAX_DRAFT_POS + 1];
+    std::atomic<bool> draft_adapt_on_{false};
+    std::atomic<int>  draft_vdepth_top_{0};   /* the deepest window with a verify counted */
 
     /* sample() turns the scheduler's cumulative totals into counter increments by reading each
      * counter and adding the difference. Two scrapes doing that at once both read the old value
@@ -143,6 +152,7 @@ private:
      * answers "how much between these two scrapes", and only the second survives a comparison
      * between two runs that settled into different mixes. */
     Counter c_prefill_tokens_, c_decode_tokens_, c_draft_tokens_, c_draft_accepted_;
+    Counter c_draft_refills_, c_draft_refill_tokens_;
     Counter c_attn_cached_, c_linear_cached_, c_checkpoints_;
     Counter c_prefix_evict_, c_prefix_ckpt_evict_;
     Gauge   g_linear_hit_;

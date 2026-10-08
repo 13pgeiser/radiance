@@ -22,6 +22,7 @@
 #pragma once
 #include "rad_core.h"
 #include "build/startup.h"
+#include "mem/hostarena.h"
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
 #include "sample/vocab_view.h"
@@ -92,6 +93,15 @@ private:
     std::vector<std::thread>           rank_threads_;
 
     Config cfg_;
+    /* THE SPLIT EACH RANK ACTUALLY TAKES. Equal to cfg_ on every rank whose cache costs as much per
+     * token as the dearest rank's -- every rank of a world whose ranks all cost the same; a rank
+     * whose cache costs less (an attention-zero rank) gets a KV pool sized for the common token
+     * count and the difference in its weights pool. Engine::plan fills it, and every reader of the
+     * resolved pool sizes -- Pools::configure and the planner -- takes its rank's entry, never
+     * cfg_: a grown pool the planner never reads is an empty pool, and plan() refuses a rank whose
+     * plan and weights pool disagree. */
+    std::vector<Config> rank_cfg_;
+    int64_t kv_planned_tokens_ = 0;   /* the common token count plan() sized the re-split pools for */
 
     /* The model's source, one of the two. A container stays mapped for the life of the engine:
      * the mapped and file tiers read it where it lies (spec §4.2). A checkpoint served directly
@@ -116,6 +126,9 @@ private:
     int load_plugins();
     int read_metadata();
     int read_checkpoint_metadata();
+    /* --rope-scaling over the free-form keys, then the startup line and the context checks;
+     * runs on meta_kv_k_/meta_kv_v_ before their pointer arrays are built. */
+    int apply_rope_scaling();
     int declare();
     int plan();
     /* --embedding-placement and --ngram-placement, resolved into Config before the card is split
@@ -153,6 +166,9 @@ private:
         std::vector<int32_t>  token;      /* [n_seq] */
         std::vector<int32_t>  accepted;   /* [n_seq] */
         std::vector<uint8_t>  eos;        /* [n_seq] */
+        /* [n_rows] each sampled row's logprobs, for the rows of requests that asked for them;
+         * empty on a step with none. */
+        std::vector<TokenLogprobs> lp;
     };
 
     /* The text frontend, loaded out of the container. `vocab_view_` is what the sampler's
@@ -224,6 +240,7 @@ private:
      * wait left until after them. */
     int  collect_issue(const RadBatch* b, StepOut& so);
     int  collect_step(const RadBatch* b, StepOut& so);
+    int  row_logprobs(StepOut& so, int32_t row, int32_t token);
     /* WHERE THE STEP ENDS ON THE CARD: after its last draft pass and the copies the host reads,
      * and before the step issued ahead of it. collect_step waits for this and not for the
      * stream, so the card runs the next step while the host commits this one. */
@@ -255,6 +272,15 @@ private:
         ~Readback();
     };
     Readback             readback_;
+    /* AN EMBEDDING PROGRAM (rad_declare_pooled): no sampler, and a step's answer is the pooled
+     * buffer's first n_seq rows rather than sampled ids. `pooled_host_` is their pinned landing
+     * place, [max_seqs, pooled_dim_] f32; collect_pooled copies them there behind the step and
+     * hands each row to its request's sink after the step's one wait. */
+    bool                 embedding_ = false;
+    int64_t              pooled_dim_ = 0;
+    float*               pooled_host_ = nullptr;
+    int  collect_pooled_issue(const RadBatch* b, StepOut& so);
+    int  collect_pooled(const RadBatch* b, StepOut& so);
     bool serial_drafting() const;
     int  advance_all(int mode, int round, bool from_proposal, int rows = -1);
     int  issue_serial_drafter(int step, const RadBatch* b, StepOut& so);
@@ -306,6 +332,15 @@ private:
      * and the scheduler's lock is held only around the bookkeeping. */
     void tier_tick();
     bool submit_fetch(uint64_t tag, std::vector<TierJob>&& jobs);
+    /* A MARK ON EVERY RANK'S STREAMS, for the disk thread to wait on before it touches a slot:
+     * the transfer streams' when `transfer`, the compute streams' when `compute`, in that order,
+     * one a rank each; `st` is the first failure to make one. destroy_fences gives them back on
+     * their own cards. */
+    std::vector<RadEvent> rank_fences(bool transfer, bool compute, int* st = nullptr);
+    void destroy_fences(std::vector<RadEvent>& f);
+    /* Every host copy that is waiting, issued and landed now. Under the scheduler's lock, from an
+     * eviction that would otherwise erase what the copies cover. True when any landed. */
+    bool flush_copies();
     uint64_t tier_last_ns_ = 0;
     /* THE LOAN: what the KV cache is not using, lent to every rank's expert slab at the addresses
      * the cache already owns (KVManager, the loan block). Here rather than inside the scheduler
@@ -327,19 +362,16 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
-    /* WHETHER THIS DRIVER RETURNS DECOMMITTED VRAM TO THE CARD, for the checkpoint slots -- the
-     * one part of the KV pool still backed on demand. Measured once at the end of bringup; it is
-     * not something the API promises. */
-    bool     release_frees_card_ = true;
     /* WHAT THE VRAM BUDGET KEPT FOR ALLOCATIONS MADE AFTER start(), on top of --gpu-headroom-mib:
      * the step batch's staging, which serve() allocates, and what is built on first use, if
-     * ever -- the KV tiers' copy staging and the second compute lane's queue. The checkpoint
-     * slots backed at the end of bringup leave both free, and the bringup's closing reading is
-     * checked against both. */
+     * ever -- the KV tiers' copy staging and the second compute lane's queue. The bringup's
+     * closing reading is checked against both. */
     int64_t  late_step_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
-    /* Every rank's checkpoint floor: a slot is backed only while the card keeps `keep` free. */
-    void set_checkpoint_floors(int64_t keep);
+    /* THE LINEAR-STATE SNAPSHOT STORE: pinned host memory, --checkpoint-slots slots, each holding
+     * every rank's shard of one snapshot (KVManager::set_checkpoint_store). Not on the card: a
+     * snapshot is read by no kernel, only copied back into a sequence's state. */
+    HostArena ck_store_;
     int  run_server();
     /* THE KL MODE (core/kld.h), in place of run_server: the corpus's documents submitted as
      * scoring requests, and every step's scored rows copied to the host and handed to `kld_`.

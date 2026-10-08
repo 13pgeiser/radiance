@@ -54,11 +54,13 @@ struct ChatOptions {
     bool        parallel_tool_calls = false;
     std::string tool_choice = "auto";           /* auto | none | required */
     std::string reasoning_format = "auto";      /* none | auto | deepseek | deepseek-legacy */
+    std::string continue_final;                 /* "" | auto | content | reasoning_content */
     std::string grammar;                        /* a user-supplied GBNF, or empty */
     std::string json_schema;                    /* response_format json_schema, or empty */
     bool        add_bos = false;
     bool        add_eos = false;
     std::map<std::string, std::string> template_kwargs;
+    bool        quiet = false;                  /* a refusal is not logged: a startup probe */
 };
 
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */

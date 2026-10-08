@@ -45,6 +45,10 @@ struct RecWeight {
      * checked. A weight with no span -- every even shard -- has `span_set` false. */
     bool            span_set = false;
     int64_t         span_lo = 0, span_hi = 0;
+    /* rad_weight_shard_span_parts, recorded the same way. */
+    int             n_part_spans = 0;
+    int64_t         part_lo[RAD_MAX_ROW_PARTS] = {0}, part_hi[RAD_MAX_ROW_PARTS] = {0};
+    int64_t         part_total[RAD_MAX_ROW_PARTS] = {0};
 };
 struct RecBuf    { std::string name; RadBufDecl    d{}; };
 struct RecOp {
@@ -61,7 +65,7 @@ struct RecMap {
     std::vector<std::string> src;
     int                      concat_dim = 0;
 };
-struct RecKV    { std::string name; RadKVGroupDecl d{}; };
+struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; };
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -86,9 +90,12 @@ struct RadBuilder {
     /* The buffer the plugin named as this step's logits (rad_declare_logits). */
     rad_buf logits = 0;
 
-    /* The vision tower's declaration (rad_declare_encoder), when the plugin made one. */
+    /* The vision tower's declaration (rad_declare_encoder), when the plugin made one, and the
+     * audio encoder's. */
     RadEncoderDecl encoder{};
     std::string    encoder_name;
+    RadEncoderDecl audio_encoder{};
+    std::string    audio_encoder_name;
 
     /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
      * is a builder with no model behind it, where every weight is plain in its declared dtype. */
@@ -168,7 +175,7 @@ extern "C" int rad_op_resolved(RadBuilder* b, rad_op h) {
 
 extern "C" rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name,
                                          const RadKVGroupDecl* d) {
-    b->kv_groups.push_back({name, *d});
+    b->kv_groups.push_back({name, *d, false});
     return (rad_kvgroup)b->kv_groups.size();
 }
 
@@ -217,12 +224,38 @@ extern "C" int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, in
     rw.span_hi  = hi;
     return RAD_OK;
 }
+extern "C" int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo,
+                                           const int64_t* hi, const int64_t* total, int n) {
+    if (!b || w == 0 || w > b->weights.size() || !lo || !hi || !total) return RAD_E_INVAL;
+    if (n < 2 || n > RAD_MAX_ROW_PARTS) return RAD_E_INVAL;
+    RecWeight& rw = b->weights[w - 1];
+    if (rw.d.n_row_parts != n) return RAD_E_INVAL;
+    for (int g = 0; g < n; ++g) {
+        if (lo[g] < 0 || hi[g] <= lo[g] || hi[g] > total[g]) return RAD_E_INVAL;
+        if (rw.d.row_parts[g] != hi[g] - lo[g]) return RAD_E_SHAPE;
+        rw.part_lo[g] = lo[g];
+        rw.part_hi[g] = hi[g];
+        rw.part_total[g] = total[g];
+    }
+    rw.n_part_spans = n;
+    return RAD_OK;
+}
+extern "C" int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
+    if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
+    b->kv_groups[g - 1].zero = true;
+    return RAD_OK;
+}
 extern "C" int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d) {
     (void)b; (void)d;
     return RAD_OK;
 }
 extern "C" int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d) {
     if (!b || !d || !d->name || !d->modalities) return RAD_E_INVAL;
+    if (d->modalities == RAD_MM_AUDIO) {
+        b->audio_encoder = *d;
+        b->audio_encoder_name = d->name;
+        return RAD_OK;
+    }
     b->encoder = *d;
     b->encoder_name = d->name;
     return RAD_OK;
@@ -281,6 +314,8 @@ extern "C" void* rad_buf_ptr   (RadCtx* c, rad_buf    b) { (void)c; return (void
 #include "../arch/qwen35_bf16/qwen35_bf16.cpp"
 /* And the production architecture, for its sizing declare (RadBuildCtx::shape_probe). */
 #include "../arch/qwen4exp_fp8/qwen4exp_fp8.cpp"
+/* And the LLaMA family, for how it reads its rotary scaling. */
+#include "../arch/llama_fp8/llama_fp8.cpp"
 /* The PLE block on its own: no architecture in this file declares it, and what its step() hands
  * the two windowed ops is a contract of its own (rad_block_ple.h). */
 #include <arch/rad_block_ple.h>
@@ -523,6 +558,86 @@ TEST(declare_is_a_qwen35_trunk) {
     CHECK_EQ(count_op(b, "rope"), 4);
     /* One MLP per layer, and the MLP is the same block on both kinds. */
     CHECK_EQ(count_op(b, "silu_mul"), 8);
+}
+
+TEST(qwen35_bf16_yarn_reaches_every_text_rotary_op) {
+    RadModelMeta meta = qwen35_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    keys.insert(keys.end(), {"rope_parameters.rope_type", "rope_parameters.factor",
+                            "rope_parameters.original_max_position_embeddings"});
+    vals.insert(vals.end(), {"yarn", "2", "262144"});
+    meta.n_kv = (int)keys.size(); meta.kv_key = keys.data(); meta.kv_val = vals.data();
+    RadBuildCtx ctx = build_ctx();
+    RadBuilder b;
+    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    int rotary = 0;
+    for (const auto& op : b.ops) if (op.op == "rope") {
+        ++rotary;
+        int found = 0;
+        for (const auto& p : op.p) {
+            if (p.key == "yarn_factor") { CHECK_EQ(p.dval, 2.0); ++found; }
+            if (p.key == "yarn_magnitude") { CHECK_NEAR(p.dval, 1.069314718, 1e-7); ++found; }
+            if (p.key == "scale") CHECK_EQ(p.dval, 1.0);
+        }
+        CHECK_EQ(found, 2);
+    }
+    CHECK_EQ(rotary, 4);
+    vals[vals.size()-2] = "nan";
+    RadBuilder invalid;
+    CHECK_EQ(qwen35_bf16::declare(&invalid, &meta, &ctx), RAD_E_INVAL);
+}
+
+/* THE LLAMA FAMILY READS ITS ROTARY SCALING THROUGH THE SAME READER. A Llama 3.1 checkpoint says
+ * `rope_type: llama3` with a factor of 8; read as a bare factor that is a linear position divide
+ * by 8 and fluent nonsense, so it is refused by name at declare. Linear stays linear and YaRN
+ * reaches the rope op. */
+TEST(llama_reads_its_rotary_scaling_by_type) {
+    (void)&llama_fp8::step;        /* included for its declare; nothing here runs a step */
+    (void)&llama_fp8::probe;
+    auto declare = [](const char* type, const char* factor, RadBuilder* b) {
+        const char* keys[] = {"rope_scaling.rope_type", "rope_scaling.factor",
+                              "rope_scaling.original_max_position_embeddings"};
+        const char* vals[] = {type, factor, "8192"};
+        RadModelMeta m{};
+        m.arch_id = "llama"; m.name = "test-llama"; m.quant = "fp8_e4m3";
+        m.n_layers = 2; m.n_embd = 1024; m.n_head = 8; m.n_head_kv = 2; m.head_dim = 128;
+        m.n_ff = 2048; m.n_vocab = 32000; m.n_ctx_train = 8192;
+        m.rms_eps = 1e-5f; m.rope_theta = 5e5f; m.rope_scale = 1.0f;
+        m.n_kv = type ? 3 : 0; m.kv_key = keys; m.kv_val = vals;
+        RadBuildCtx c = build_ctx();
+        return llama_fp8::declare(b, &m, &c);
+    };
+    for (const char* refused : {"llama3", "longrope", "dynamic"}) {
+        RadBuilder b;
+        CHECK_EQ(declare(refused, "8", &b), RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        CHECK_OK(declare("linear", "2", &b));
+        CHECK(count_op(b, "rope") > 0);
+        for (const auto& op : b.ops) if (op.op == "rope") {
+            CHECK_EQ(pflt(&op, "scale"), 2.0);
+            CHECK(!param(&op, "yarn_factor"));
+        }
+    }
+    {
+        RadBuilder b;
+        CHECK_OK(declare("yarn", "4", &b));
+        CHECK(count_op(b, "rope") > 0);
+        for (const auto& op : b.ops) if (op.op == "rope") {
+            CHECK_EQ(pflt(&op, "scale"), 1.0);
+            CHECK_EQ(pflt(&op, "yarn_factor"), 4.0);
+        }
+    }
+    {
+        RadBuilder b;
+        CHECK_OK(declare(nullptr, "", &b));
+        for (const auto& op : b.ops) if (op.op == "rope") {
+            CHECK_EQ(pflt(&op, "scale"), 1.0);
+            CHECK(!param(&op, "yarn_factor"));
+        }
+    }
 }
 
 TEST(the_alternation_puts_full_attention_at_3_and_7) {
@@ -1519,6 +1634,35 @@ RadModelMeta qwen4exp_meta() {
  * convert and at load. Asked about a model whose recipe made them int4-rotated, E4M3 rows and u2,
  * it declares the rotated expert kernels, the E4M3 mix and the 2-bit head; asked about one with
  * nothing behind it, the fp8 experts and the bf16 mix. */
+TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
+    RadModelMeta meta = qwen4exp_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    keys.insert(keys.end(), {"text_config.rope_parameters.rope_type", "text_config.rope_parameters.factor",
+                            "text_config.rope_parameters.original_max_position_embeddings"});
+    vals.insert(vals.end(), {"yarn", "2", "262144"});
+    meta.n_kv = (int)keys.size(); meta.kv_key = keys.data(); meta.kv_val = vals.data();
+    RadBuildCtx c = build_ctx(0, 1);
+    c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 524288;
+    RadBuilder b;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    int direct = 0, table = 0, compressed = 0;
+    for (const auto& op : b.ops) {
+        if (op.op == "rope") ++direct;
+        else if (op.op == "rope_table") ++table;
+        else if (op.op == "qsa_block_key") ++compressed;
+        else continue;
+        int found = 0;
+        for (const auto& p : op.p) {
+            if (p.key == "yarn_factor") { CHECK_EQ(p.dval, 2.0); ++found; }
+            if (p.key == "yarn_magnitude") { CHECK_NEAR(p.dval, 1.069314718, 1e-7); ++found; }
+            if (p.key == "scale") CHECK_EQ(p.dval, 1.0);
+        }
+        CHECK_EQ(found, 2);
+    }
+    CHECK(direct > 0); CHECK(table > 0); CHECK(compressed > 0);
+}
+
 TEST(the_encodings_the_model_holds_choose_the_flash_next_kernels) {
     RadModelMeta meta = qwen4exp_meta();
     RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
@@ -2210,13 +2354,27 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         }
     }
 
-    /* A WORLD THAT CANNOT REPLICATE -- not a multiple of the KV head count -- is refused by name,
-     * not rounded into a half head. */
+    /* A WORLD THAT CANNOT REPLICATE -- not a multiple of the KV head count -- declares: qwen4exp
+     * asks for the attention world (geom_from's `attn_world_ok`), so attention is served on the
+     * largest multiple under it and the rest of the ranks compute none (the tp3 case below holds
+     * the shapes). Nothing is rounded into a half head: the replication rule refuses an attention
+     * world that is not a multiple, which geom_from's construction cannot produce. A plugin that
+     * does not ask is refused at this world, by geom_from itself. */
     {
         RadBuilder b3;
         RadBuildCtx c3 = build_ctx(0, 3);
         c3.max_tok = 2048; c3.max_seqs = 8; c3.max_spec = 3; c3.max_ctx = 200000;
-        CHECK(qwen4exp_fp8::declare(&b3, &meta, &c3) != RAD_OK);
+        CHECK_EQ(qwen4exp_fp8::declare(&b3, &meta, &c3), RAD_OK);
+    }
+    {
+        rad::arch::Geom g3{};
+        RadBuildCtx c3 = build_ctx(0, 3);
+        c3.max_tok = 2048; c3.max_seqs = 8; c3.max_spec = 3; c3.max_ctx = 200000;
+        CHECK_EQ(rad::arch::geom_from(g3, &meta, &c3, "bf16", RAD_BF16, /*arch_splits_ff=*/true), RAD_E_INVAL);
+        CHECK_EQ(rad::arch::geom_from(g3, &meta, &c3, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
+                           /*attn_world_ok=*/true), RAD_OK);
+        CHECK(g3.attn_zero == false);
+        CHECK_EQ(g3.attn_world, 2);
     }
 
     /* ---- A LAYER THAT KEEPS EXPERTS PLAIN STAYS AT FOUR CLASSES. Two plain experts leave 510
@@ -2441,6 +2599,168 @@ const RecIssue* issue_of(const RadBuilder& b, const RadCtx& c, const std::string
 }
 
 }  /* namespace */
+
+/* THREE RANKS OVER TWO KV HEADS: the attention world is 2 (rad_arch.h), rank 2 computes no
+ * attention -- a `fill` of its output wire and a zero KV group -- and the delta net's 16 K heads
+ * go 5, 5, 6 with the V heads at the same multiple, the extra head on the rank without attention
+ * -- declared as spans of the container, nothing padded. */
+TEST(flashnext_tp3_zeroes_the_third_ranks_attention_and_splits_gdn_heads_unevenly) {
+    RadModelMeta meta = qwen4exp_meta();
+    const int      world     = 3;
+    const int64_t  n_head    = meta.n_head;       /* 24 */
+    const int64_t  n_head_kv = meta.n_head_kv;    /* 2: neither divides 3 nor divides into it */
+    const int64_t  head_dim  = meta.head_dim;     /* 256 */
+    const int64_t  nk = atoll(rad_meta_gets(&meta, "linear_num_key_heads", "0"));     /* 16 */
+    const int64_t  nv = atoll(rad_meta_gets(&meta, "linear_num_value_heads", "0"));   /* 48 */
+    const int64_t  hk = atoll(rad_meta_gets(&meta, "linear_key_head_dim", "0"));      /* 128 */
+    const int64_t  hv = atoll(rad_meta_gets(&meta, "linear_value_head_dim", "0"));    /* 128 */
+    REQUIRE(n_head_kv < world && world % n_head_kv != 0);
+    REQUIRE(nk % world != 0);
+    const int attn_world = (int)(n_head_kv * (world / n_head_kv));   /* 2 */
+
+    const int lfull = 3;
+    const std::string kq = "blk." + std::to_string(lfull) + ".attn_k.weight";
+    const std::string kv = "blk." + std::to_string(lfull) + ".attn_v.weight";
+    const std::string qg = "blk." + std::to_string(lfull) + ".attn_qg.weight";
+    const std::string oo = "blk." + std::to_string(lfull) + ".attn_output.weight";
+
+    RadBuilder b[world];
+    RadBuildCtx  c[world];
+    for (int r = 0; r < world; ++r) {
+        c[r] = build_ctx(r, world);
+        c[r].max_tok  = 2048;
+        c[r].max_seqs = 8;
+        c[r].max_spec = 3;
+        c[r].max_ctx  = 200000;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b[r], &meta, &c[r]), RAD_OK);
+    }
+
+    /* EVERY RANK DECLARES THE SAME KV GROUPS IN THE SAME ORDER: the scheduler indexes groups by
+     * position and one block table serves every rank. The OPS are each rank's own -- issue walks
+     * a rank's program -- and the attention ranks declare the same ops as each other. */
+    for (int r = 1; r < world; ++r) {
+        REQUIRE_EQ(b[r].kv_groups.size(), b[0].kv_groups.size());
+        for (size_t g = 0; g < b[0].kv_groups.size(); ++g) {
+            CHECK_EQ(b[r].kv_groups[g].name, b[0].kv_groups[g].name);
+            CHECK_EQ(b[r].kv_groups[g].d.kind, b[0].kv_groups[g].d.kind);
+        }
+        if (r < attn_world) {
+            REQUIRE_EQ(b[r].ops.size(), b[0].ops.size());
+            for (size_t i = 0; i < b[0].ops.size(); ++i) CHECK_EQ(b[r].ops[i].op, b[0].ops[i].op);
+        }
+    }
+
+    std::vector<std::pair<int64_t, int64_t>> k_span((size_t)world);   /* each rank's K heads, [lo, hi) */
+    for (int r = 0; r < world; ++r) {
+        const bool zero = r >= attn_world;
+        CHECK_EQ(b[r].kv_groups[0].d.n_head_kv, 1);
+        /* THE ATTENTION-ZERO RANK COMPUTES NO ATTENTION: no attention op, no projection weight,
+         * a `fill` of its output wire, and no cache carved for the attention group. */
+        if (zero) {
+            CHECK(find_op(b[r], "attn_paged") == nullptr);
+            CHECK(find_op(b[r], "kv_store") == nullptr);
+            CHECK(find_op(b[r], "fill") != nullptr);
+            CHECK(find_w(b[r], kq) == nullptr);
+            CHECK(find_w(b[r], qg) == nullptr);
+            CHECK(find_w(b[r], oo) == nullptr);
+            CHECK(b[r].kv_groups[0].zero);
+            /* The all-reduce it still joins, and the indexer it still runs. */
+            CHECK(find_op(b[r], "qsa_select") != nullptr);
+        } else {
+            CHECK(!b[r].kv_groups[0].zero);
+            CHECK(find_op(b[r], "fill") == nullptr);
+        }
+        /* (1) ATTENTION: every attention rank the two-rank geometry -- 12 heads, one KV head,
+         * gqa 12. */
+        const RecOp* at = find_op(b[r], "attn_paged");
+        if (!zero) {
+            REQUIRE(at != nullptr);
+            CHECK_EQ(pint(at, "n_head"), n_head / attn_world);
+            CHECK_EQ(pint(at, "gqa"), n_head / attn_world);
+        }
+        /* (2) THE PROJECTIONS: the span of this rank's heads in the container. */
+        for (const std::string& wn : {kq, kv}) {
+            if (zero) break;
+            const RecWeight* w = find_w(b[r], wn);
+            REQUIRE(w != nullptr);
+            CHECK_EQ(w->d.shape[0], head_dim);
+            CHECK(w->span_set);
+            const int ar = zero ? attn_world - 1 : r;
+            CHECK_EQ(w->span_lo, (int64_t)ar * head_dim);
+            CHECK_EQ(w->span_hi, w->span_lo + head_dim);
+        }
+        if (!zero) {
+            const RecWeight* w = find_w(b[r], qg);
+            REQUIRE(w != nullptr);
+            const int ar = zero ? attn_world - 1 : r;
+            const int64_t qg_rows = 2 * (n_head / attn_world) * head_dim;
+            CHECK_EQ(w->d.shape[0], qg_rows);
+            CHECK(w->span_set);
+            CHECK_EQ(w->span_lo, (int64_t)ar * qg_rows);
+            const RecWeight* o = find_w(b[r], oo);
+            REQUIRE(o != nullptr);
+            CHECK_EQ(o->d.shard, RAD_SHARD_COL);
+            CHECK(o->span_set);
+            CHECK_EQ(o->span_lo, (int64_t)ar * (n_head / attn_world) * head_dim);
+        }
+        /* (3) THE DELTA NET: 5, 5, 6 K heads and 15, 15, 18 V heads, real on every rank, as
+         * per-part spans of [q|k|v|z] and of the conv channels, a one-span of A_log. */
+        const int64_t base = nk / world, rem = nk % world;
+        /* The extra head goes to the rank without attention first (rad_arch.h remainder_place):
+         * rank 2 takes 6, ranks 0 and 1 take 5 each. */
+        const int64_t pl   = r >= attn_world ? r - attn_world : (world - attn_world) + r % attn_world;
+        const int64_t my_k = base + (pl < rem ? 1 : 0);
+        const int64_t k0   = pl * base + (pl < rem ? pl : rem);
+        const int64_t my_v = (nv / nk) * my_k, v0 = (nv / nk) * k0;
+        const RecWeight* in = find_w(b[r], "blk.0.ssm_inz.weight");
+        REQUIRE(in != nullptr);
+        REQUIRE_EQ(in->d.n_row_parts, 4);
+        CHECK_EQ(in->d.row_parts[0], my_k * hk);
+        CHECK_EQ(in->d.row_parts[2], my_v * hv);
+        REQUIRE_EQ(in->n_part_spans, 4);
+        CHECK_EQ(in->part_lo[0], k0 * hk);
+        CHECK_EQ(in->part_lo[1], k0 * hk);
+        CHECK_EQ(in->part_lo[2], v0 * hv);
+        CHECK_EQ(in->part_lo[3], v0 * hv);
+        CHECK_EQ(in->part_total[0], nk * hk);
+        CHECK_EQ(in->part_total[2], nv * hv);
+        k_span[(size_t)r] = { in->part_lo[0] / hk, in->part_hi[0] / hk };
+        const RecWeight* cv = find_w(b[r], "blk.0.ssm_conv1d.weight");
+        REQUIRE(cv != nullptr);
+        REQUIRE_EQ(cv->n_part_spans, 3);
+        CHECK_EQ(cv->part_lo[2], v0 * hv);
+        CHECK_EQ(cv->part_hi[2], (v0 + my_v) * hv);
+        const RecWeight* al = find_w(b[r], "blk.0.ssm_a_log");
+        REQUIRE(al != nullptr);
+        CHECK_EQ(al->d.shape[0], my_v);
+        CHECK(al->span_set);
+        CHECK_EQ(al->span_lo, v0);
+        CHECK_EQ(al->span_hi, v0 + my_v);
+        const RecWeight* ow = find_w(b[r], "blk.0.ssm_out.weight");
+        REQUIRE(ow != nullptr);
+        CHECK_EQ(ow->d.shard, RAD_SHARD_COL);
+        CHECK(ow->span_set);
+        CHECK_EQ(ow->span_lo, v0 * hv);
+        CHECK_EQ(ow->span_hi, (v0 + my_v) * hv);
+        /* The GDN state group holds this rank's V heads, uneven across ranks. */
+        bool seen = false;
+        for (const auto& g : b[r].kv_groups)
+            if (g.name == "kv_gdn_state") { seen = true; CHECK_EQ(g.d.n_head_kv, (int)my_v); }
+        CHECK(seen);
+    }
+    /* The three ranks' K heads, read back from the declared spans, are the container's 16, each
+     * exactly once. */
+    {
+        std::vector<int> owner((size_t)nk, -1);
+        for (int r = 0; r < world; ++r)
+            for (int64_t h = k_span[(size_t)r].first; h < k_span[(size_t)r].second; ++h) {
+                REQUIRE(h >= 0 && h < nk);
+                CHECK_EQ(owner[(size_t)h], -1);
+                owner[(size_t)h] = r;
+            }
+        for (int64_t h = 0; h < nk; ++h) CHECK(owner[(size_t)h] >= 0);
+    }
+}
 
 TEST(a_vision_container_declares_the_tower_when_the_engine_asks_for_it) {
     /* No encoder budget: the tower is not declared, whatever the container carries. */

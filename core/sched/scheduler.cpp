@@ -87,10 +87,39 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  n_paged, pc->cached_groups().size(),
                  hit_holes_draft_ ? "LEAVES a hole in a drafter's own KV" : "leaves no hole");
     }
+    draft_refill_ = 0;
+    if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter.window > 0 &&
+        hit_holes_draft_) {
+        draft_refill_ = prog.drafter.window;
+        RAD_INFO("draft refill: a prefix hit ends %lld tokens before the prompt's end, so the "
+                 "drafter's window is recomputed", (long long)draft_refill_);
+    }
 
     DraftController::Params dp;
     dp.max_depth = cfg.n_spec;
+    /* THE ADAPTIVE WINDOW IS THE SERIAL DRAFTER'S POLICY (draft.h): it prices a draft as one more
+     * round of the head. A block drafter proposes its block in one pass and prompt lookup runs no
+     * pass at all, so for either the window stays fixed -- decided here, once, before any step
+     * has counted an acceptance, and said, because a flag that changes nothing reads exactly
+     * like a flag that made no difference. */
+    if (cfg.draft_window == DraftWindow::Adaptive) {
+        const RadDrafterDecl& dd = prog.drafter;
+        if (cfg.n_spec <= 0)
+            RAD_WARN("--draft-window adaptive: this deployment does not speculate "
+                     "(--num-speculative-tokens %d), so there is no window to adapt", cfg.n_spec);
+        else if (dd.kind != RAD_DRAFT_SERIAL || dd.depth <= 0)
+            RAD_WARN("--draft-window adaptive: the window is fixed at %d with %s -- the adaptive "
+                     "window prices the rounds of a serial draft head, which this deployment does "
+                     "not run", cfg.n_spec,
+                     dd.kind == RAD_DRAFT_BLOCK ? "a block drafter, which proposes its block in one "
+                                                  "pass"
+                                                : "prompt lookup only");
+        else
+            dp.adapt = true;
+    }
     RAD_TRY(draft_.configure(dp));
+    draft_est_.clear();
+    draft_est_.reserve((size_t)cfg.max_seqs);
 
     RAD_TRY(builder_.init(prog, cfg, geo_, kvgeom_, ranks));
     /* The builder's bound and not a second derivation of it: it is what the block tables were
@@ -148,6 +177,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     if (!r) return RAD_E_INVAL;
     if (r->prompt.empty()) return RAD_E_INVAL;
     if (by_id_.count(r->id)) return RAD_E_DUPLICATE;
+    /* AN EMBEDDING INPUT RUNS IN ONE STEP OR NOT AT ALL (Request::embed), so one longer than a
+     * step could never be admitted and would wait for good. */
+    if (r->embed && (int64_t)r->prompt.size() > cfg_.max_tok) return RAD_E_INVAL;
     /* NO ENGINE BEHIND THE QUEUE ANY MORE. Accepting would leave the caller waiting on a step
      * that is never coming, so the sink is failed here -- it is the one thing the caller is
      * listening to -- and the refusal says why. */
@@ -171,6 +203,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.card = -1;
     s.running = false;
     s.drafter_reset();
+    /* A NEW REQUEST'S TEXT, so a new estimate: the slot's last tenant was writing something else. */
+    s.adapt.depth = 0;
+    s.adapt.held  = 0;
     s.sched_tokens = 0;
     s.entry = -1;
     s.entry_next = -1;
@@ -214,8 +249,15 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n) {
 
     /* THE NEXT STEP ALREADY VERIFIES THESE. It was planned with the count the drafter issued, and
      * the card already put the tokens in its batch; the host copy is what that step's commit
-     * emits the accepted ones from, so it takes exactly those, unclamped. */
+     * emits the accepted ones from, so it takes exactly those, unclamped.
+     *
+     * UNDER THE ADAPTIVE WINDOW THE DRAFTER RAN AS MANY ROUNDS AS THE DEEPEST SEQUENCE WANTED,
+     * and expect_draft() already cut this one's count to its own window -- the card verifies the
+     * FIRST draft_next of the proposals, which are these. So a longer proposal is cut to that
+     * count here, against the number the step was planned with: the window itself may have moved
+     * at the commit in between, and the planned step is what these tokens are for. */
     if (next_open_ && s.entry_next >= 0) {
+        if (draft_.adaptive() && n > s.draft_next) n = s.draft_next;
         if (n != s.draft_next) {
             RAD_ERR("request %llu: %d draft(s) published for a step planned to verify %d",
                     (unsigned long long)id, n, s.draft_next);
@@ -237,7 +279,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n) {
         return RAD_OK;
     }
 
-    int cap = draft_.next_depth();
+    int cap = draft_cap(s);
     if (n > cap) n = cap;
     if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
     for (int i = 0; i < n; ++i) s.draft[i] = tokens[i];
@@ -280,7 +322,16 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * So a reserve is kept free. It is a fraction of the pool rather than a token count because the
  * thing being protected is the ability to admit ANY sequence, and how big that is depends on the
  * deployment. Trimming happens after a publish, off the step path, where the blocks were just
- * added -- not during admission, where the cost lands on a request that did nothing wrong. */
+ * added -- not during admission, where the cost lands on a request that did nothing wrong.
+ *
+ * THE RESERVE IS NOT ALWAYS THE CACHE'S TO MEET. Live sequences count against it too, and once they
+ * hold more than three quarters of the pool -- five or six agent sessions at 70K tokens each -- no
+ * amount of trimming reaches it. Evicting in LRU order until it did would take everything on the
+ * list: the entries running sequences share, which frees no block, and the conversation the
+ * request being closed has just published, before its host copy can land -- so every agent's next
+ * turn would re-prefill its whole context. The trim therefore asks the cache for the blocks it is
+ * short and nothing more, and the cache gives only what frees a block without losing a
+ * conversation (PrefixCache::trim). */
 
 /* Drop every entry, in VRAM or off it -- IPrefixCache::reset, because an eviction does not
  * mean "forgotten" for an entry the idle tiers hold a copy of. */
@@ -300,17 +351,12 @@ void Scheduler::trim_prefix_cache() {
     const int64_t total = kv_->total_blocks(g);
     if (total <= 0) return;
     const int64_t reserve = total / 4;              /* a quarter of the pool stays free */
-    for (int guard = 0; guard < 4096; ++guard) {
-        /* FREE AGAINST THE CARVE, not free_blocks(). On an elastic pool free_blocks() is bounded
-         * by the live mark, so a pool that has handed its unused top back reads as nearly full
-         * however little anything holds -- and this loop would then drain the whole cache to
-         * make room the pool can grow back into on demand. */
-        if (total - kv_->held_blocks(g) >= reserve) return;
-        if (pc_->evict(256) <= 0) return;           /* nothing left to give back */
-    }
-    RAD_WARN("prefix cache: could not free %lld of %lld blocks in group %d after 4096 rounds; the "
-             "pool is held by live sequences rather than by the cache",
-             (long long)reserve, (long long)total, (int)g);
+    /* FREE AGAINST THE CARVE, not free_blocks(). On an elastic pool free_blocks() is bounded by
+     * the live mark, so a pool that has handed its unused top back reads as nearly full however
+     * little anything holds -- and the trim would then drain the whole cache to make room the pool
+     * can grow back into on demand. */
+    const int64_t short_by = reserve - (total - kv_->held_blocks(g));
+    if (short_by > 0) (void)pc_->trim(short_by);
 }
 
 void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free,
@@ -339,6 +385,14 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
                           (unsigned long long)s.req->id, rad_strerror(rc));
             trim_prefix_cache();
         }
+    }
+
+    if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+    /* What the draft head did on this text is now part of what the next text starts from --
+     * once: the estimate is marked unstarted, so a second close of the same request adds nothing. */
+    if (draft_.adaptive()) {
+        draft_.adapt_retire(s.adapt);
+        s.adapt.depth = 0;
     }
 
     if (defer_free) {
@@ -665,7 +719,22 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         const int64_t I = geo_.checkpoint_interval;
         int64_t next = ((n_computed / I) + 1) * I;      /* strictly after n_computed */
         if (n_computed + want > next) want = next - n_computed;
-        if (n_computed + want == next && checkpoint_pos) *checkpoint_pos = next;
+        if (n_computed + want == next) {
+            if (checkpoint_pos) *checkpoint_pos = next;
+        } else if (n_computed + want == n_target) {
+            /* AND ONE AT THE TAIL OF THE PROMPT. The next turn of a conversation is this prompt
+             * with more on the end, and it resumes from the deepest snapshot under its hit -- on
+             * the interval alone that is up to an interval short of where this prompt ended, and
+             * every one of those tokens is prefilled again on every turn. The last quantum
+             * boundary is as far as a chunk may end short of the target, so the final chunk is
+             * split there and the remainder, under a quantum, runs as the next step's chunk
+             * (tail_checkpoint says where it is worth that step). */
+            const int64_t tail = tail_checkpoint(n_target);
+            if (tail > n_computed) {
+                want = tail - n_computed;
+                if (checkpoint_pos) *checkpoint_pos = tail;
+            }
+        }
     }
 
     if (want < remaining) {
@@ -686,6 +755,26 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         }
     }
     return want;
+}
+
+/* THE DEEPEST CHECKPOINT A PROMPT OF `target` TOKENS GETS, asked of one at `pos`: no interval
+ * boundary is left before the target and no tail checkpoint will follow (plan_chunk's rules). It
+ * is the state the prompt's next turn resumes from. */
+bool Scheduler::last_checkpoint(int64_t pos, int64_t target) const {
+    if (!geo_.checkpoints()) return false;
+    const int64_t I = geo_.checkpoint_interval;
+    if ((pos / I + 1) * I <= target) return false;
+    return tail_checkpoint(target) <= pos;
+}
+
+/* THE TAIL CHECKPOINT OF A PROMPT OF `target` TOKENS, or -1: its last quantum boundary, past the
+ * first interval -- a shorter prompt is cheap to prefill again -- and only where it buys a quarter
+ * of an interval or more over the interval checkpoint below it, which is worth the extra step. */
+int64_t Scheduler::tail_checkpoint(int64_t target) const {
+    const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
+    if (I <= 0 || Q <= 0) return -1;
+    const int64_t tail = target / Q * Q;
+    return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
 }
 
 /* ------------------------------------------------------------------ preemption */
@@ -734,13 +823,29 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget) {
         s.hit_owed = true;
     }
 
+    /* WHAT NO HIT CAN CHANGE IS ASKED FIRST: a free sequence and a budget that can take a chunk.
+     * A restore copies the whole context back, and an admission refused after it would give that
+     * hit back and copy it again on the next attempt. */
+    if (s.card < 0 && free_cards_.empty()) return RAD_E_FULL;
+    if (budget < std::max<int64_t>(geo_.quantum, 1) && budget < s.seq_len() - r.n_computed)
+        return RAD_E_FULL;
+
     if (r.n_computed == 0 && cfg_.prefix_cache) {
         /* BEFORE the lookup, because the lookup stops at the first block the tiers hold -- an
          * honest shorter hit, but a shorter one. This is where a cold session gets its
          * context back instead of re-prefilling it: it costs a copy, and the alternative
          * costs a prefill. */
         if (pc_->restore(r) == IPrefixCache::Restore::Wait) return kAdmitWait;
-        CacheHit h = pc_->lookup(r, &hit_blocks_);
+        HitCap cap;
+        if (draft_refill_ > 0) {
+            cap.tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - draft_refill_);
+            cap.max_give_back = 2 * draft_refill_;
+        }
+        const CacheHit h = pc_->lookup(r, &hit_blocks_, draft_refill_ > 0 ? &cap : nullptr);
+        if (h.given_back > 0) {
+            m_.draft_refill_tokens += h.given_back;
+            ++m_.draft_refills;
+        }
         int32_t reuse = h.n_attn_tokens;
         if (geo_.checkpoints() && h.n_linear_tokens < reuse) {
             /* A hit landing between checkpoints reuses the attention blocks and must replay the
@@ -770,9 +875,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget) {
 
         /* Claim the cached blocks. Without this the hit is only an accounting entry: the sequence
          * would skip computing those tokens and then attend to blocks it does not own. adopt()
-         * takes a whole block multiple, which `reuse` is -- it is a multiple of the checkpoint
-         * interval, which geometry.h made a multiple of the quantum, which is a multiple of the
-         * block size. */
+         * takes a whole block multiple, which `reuse` is -- a whole number of blocks, or a
+         * checkpoint position, which is on the interval or on a quantum boundary at a prompt's tail
+         * (plan_chunk), and geometry.h made both multiples of the block size. */
         if (reuse > 0) {
             const std::vector<int32_t>& cg = pc_->cached_groups();
             for (size_t i = 0; i < cg.size() && i < hit_blocks_.size(); ++i) {
@@ -798,10 +903,23 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget) {
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
     int64_t want = plan_chunk(r.n_computed, target, budget, &ckpt);
+    /* The whole input or nothing this step (Request::embed): the next step starts with a whole
+     * budget, and add_locked refused an input no budget holds. */
+    if (r.embed && want < target - (int64_t)r.n_computed) want = 0;
     int rc = RAD_OK;
     if (want <= 0)                                          rc = RAD_E_FULL;
     else if (s.card < 0 && free_cards_.empty())             rc = RAD_E_FULL;
-    else if (kv_->ensure(r.id, r.n_computed + want) < 0)    rc = RAD_E_NOMEM;
+    else {
+        /* THE CACHE GIVES WAY TO A NEW REQUEST as it does to a running one: with nothing running,
+         * no other path would ever take blocks back from it, and the request would wait for good. */
+        int rounds = 0;
+        while (kv_->ensure(r.id, r.n_computed + want) < 0) {
+            if (++rounds > 256 || !cfg_.prefix_cache || pc_->evict(256) <= 0) {
+                rc = RAD_E_NOMEM;
+                break;
+            }
+        }
+    }
     if (rc < 0) {
         /* A HIT THAT RESUMES FROM A SNAPSHOT IS NOT KEPT ACROSS A FAILED ATTEMPT. The slot is
          * named by id only, and until this request's first step restores from it nothing stops
@@ -811,6 +929,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget) {
          * a lookup; the attention-only hit of a model with no recurrent state holds only
          * refcounted blocks and is kept. */
         if (s.ckpt_src >= 0) undo_hit(s);
+        /* AND WHAT THE RESTORE BROUGHT BACK STAYS for the next attempt (IPrefixCache::hold). */
+        if (cfg_.prefix_cache) pc_->hold(r);
         return rc;
     }
 
@@ -828,6 +948,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget) {
     r.state = ReqState::Running;
     s.running = true;
     server::sink_admitted(r.sink);
+    server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
     ++m_.admitted;
@@ -848,6 +969,8 @@ void Scheduler::undo_hit(SchedReq& s) {
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step() {
     std::lock_guard<std::mutex> lk(mu_);
+    /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
+    draft_cycle();
 
     /* The drafter's snapshots describe the step before this one and nothing reads them from here
      * on. block_end() and serial_end() clear them already; this covers a drafter that stopped
@@ -903,10 +1026,22 @@ const RadBatch* Scheduler::step() {
             /* THE LAST GATE, and it has to be here rather than only at set_draft, because the
              * n-gram fallback below fills any proposal a drafter left empty -- so refusing a
              * draft upstream and stopping there hands the request a different draft instead of
-             * none. Request::may_speculate says why a request can be ineligible. */
+             * none. Request::may_speculate says why a request can be ineligible.
+             *
+             * AND THE CAP IS THE SEQUENCE'S OWN WINDOW, which is `depth` unless the adaptive
+             * policy is on -- then it is what this sequence's acceptance of the HEAD's drafts pays
+             * for. The n-gram fallback is not the head and that estimate says nothing about it, so
+             * it is held to the step's window instead: as deep as the head drafts this step and no
+             * deeper, which adds no pass shape the head's own windows do not. */
+            const int cap = draft_.adaptive() ? draft_cap(s) : depth;
+            bool ngram = false;
             if (!r.may_speculate) s.n_draft = 0;
-            else if (s.n_draft == 0) s.n_draft = (int32_t)draft_ngram(s, depth);
-            if (s.n_draft > depth) s.n_draft = depth;
+            else if (s.n_draft == 0) {
+                s.n_draft = (int32_t)draft_ngram(s, draft_.step_window());
+                ngram = s.n_draft > 0;
+            }
+            if (!ngram && s.n_draft > cap) s.n_draft = cap;
+            s.draft_ngram = ngram;
             /* NO VERIFIED POSITION AT OR PAST THE CONTEXT. The step computes positions n_computed
              * .. n_computed + n_draft, and nothing past ctx_limit_ - 1 has a rotary row or a
              * block-table column. commit() finishes a sequence before its length reaches the
@@ -993,6 +1128,7 @@ const RadBatch* Scheduler::step() {
         e.draft = s.draft;
         e.n_draft = s.n_draft;
         e.is_prefill = prefill;
+        e.ngram = !prefill && s.draft_ngram && s.n_draft > 0;
         e.produces_token = (r.n_computed + want >= target);
         /* The snapshot a hit resumes from, consumed once: the state is in the slot for the whole
          * sequence after this, and restoring it again on a later chunk would rewind it. */
@@ -1187,8 +1323,23 @@ const RadBatch* Scheduler::step() {
     }();
     if (force_mixed && plan_.phase == RAD_PHASE_DECODE) plan_.phase = RAD_PHASE_MIXED;
 
+    /* EVERY SNAPSHOT THIS STEP RESTORES FROM IS STILL IN THE STORE. The prefix cache keeps a
+     * handed-out snapshot's slot until the next step begins (PrefixCache::begin_step), so this
+     * holds by construction; it is checked because a restore from a slot the store gave back
+     * reads another session's state or nothing, and the engine can only stop on it. A step that
+     * finds one is abandoned like a failed staging, below: the request gives its hit back and is
+     * prefilled again, and the rest re-schedule unchanged. */
+    bool lost_restore = false;
+    for (const StepEntry& e : plan_.e) {
+        if (e.ckpt_restore < 0 || kv_->checkpoint_held(e.ckpt_restore)) continue;
+        RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer "
+                "holds; its hit is given back and its prompt prefilled again",
+                (unsigned long long)e.seq, (int)e.ckpt_restore);
+        lost_restore = true;
+    }
+
     step_start_ = std::chrono::steady_clock::now();
-    const RadBatch* b = builder_.build(plan_, *kv_, step_);
+    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_);
     if (!b) {
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
          * advance: the next step re-schedules the same chunks and the KV allocations already made
@@ -1244,12 +1395,39 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
     out->swap(enc_want_);
 }
 
+/* ------------------------------------------------------------------ the step's head depth */
+void Scheduler::draft_cycle() {
+    if (!draft_.adaptive()) return;
+    /* THE ROWS THE OPENING STEP WILL DECODE: every running sequence past its prompt. Those that
+     * may speculate draft, and their estimates choose D; the rest emit one token each, which is
+     * part of what the step yields and of what it costs. A sequence still prefilling is neither. */
+    draft_est_.clear();
+    int n_rows = 0;
+    for (int32_t slot : running_) {
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running) continue;
+        const Request& r = *s.req;
+        if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
+        ++n_rows;
+        if (r.may_speculate) draft_est_.push_back(&s.adapt);
+    }
+    (void)draft_.plan_step(draft_est_.data(), (int)draft_est_.size(), n_rows);
+}
+
 /* ------------------------------------------------------------------ the next step */
 void Scheduler::expect_draft(uint64_t id, int n) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return;
-    reqs_[(size_t)it->second]->draft_next = n > 0 ? n : 0;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    /* UNDER THE ADAPTIVE WINDOW THE ROUNDS RAN FOR THE DEEPEST SEQUENCE, and this one verifies the
+     * first of them up to its own window -- the cap serial_begin sized the rounds from, unchanged
+     * since: nothing commits between the two, and D is the cycle's (draft_cycle). */
+    if (draft_.adaptive() && n > 0) {
+        const int cap = draft_cap(s);
+        if (n > cap) n = cap;
+    }
+    s.draft_next = n > 0 ? n : 0;
 }
 
 const RadBatch* Scheduler::step_next() {
@@ -1333,6 +1511,10 @@ const RadBatch* Scheduler::step_next_locked() {
 void Scheduler::promote_next() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!next_open_) return;
+    /* The other place a cycle opens: the step issued ahead becomes this one, and step() is not
+     * called. Its proposals were counted under the last cycle's D; the next ones are drafted
+     * under this one. */
+    draft_cycle();
     std::swap(plan_, plan_next_);
     plan_next_.reset();
     step_prefill_tok_ = 0;
@@ -1406,6 +1588,10 @@ int Scheduler::commit(const StepResult& res) {
         bool eos = res.eos && res.eos[i] && !r.ignore_eos;
 
         bool overflowed = false;
+        /* A token whose logprobs the engine could not compute (TokenLogprobs::token -1) for a
+         * request that asked for them: the request fails with the reason rather than send that
+         * token without the numbers it was asked for, and nothing after it is sent. */
+        bool lp_failed = false;
 
         /* THE SNAPSHOT THE ENGINE JUST TOOK IS NOW READABLE. Marking it here rather than at
          * reservation is the difference between a checkpoint and a promise: reserve_checkpoint
@@ -1413,20 +1599,32 @@ int Scheduler::commit(const StepResult& res) {
          * still holding the previous tenant's state. Stream ordering does the rest -- a later
          * restore is enqueued on the same stream behind this save, so validity does not have to
          * wait on the copy landing, only on it being issued. */
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_)
-            pc_->commit_checkpoint(r, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_) {
+            const int64_t pos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
+            pc_->commit_checkpoint(r, pos, last_checkpoint(pos, s.seq_len()));
+        }
 
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
             step_prefill_tok_ += e.n_tokens;
+            server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(),
+                                         r.n_cached);
             /* Once, when the prompt is fully placed: the admission accounting the usage block
              * reports. `n_cached` is what the prefix cache supplied and is not recomputed here. */
             if (r.n_computed >= (int64_t)r.prompt.size())
                 server::sink_prompt_stats(r.sink, (int32_t)r.prompt.size(), r.n_cached);
-            if (e.produces_token && res.token) {
+            if (e.produces_token && res.token && r.embed) {
+                /* The answer is the pooled vector the engine already put in the sink; there is
+                 * no token to emit, and `eos` ends the request below. */
+                if (!s.first_tok_us) s.first_tok_us = mono_us();
+            } else if (e.produces_token && res.token) {
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 r.output.push_back(res.token[i]);
-                overflowed = !server::sink_push(r.sink, res.token[i]);
+                const TokenLogprobs* lp =
+                    res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
+                        ? &res.lp[res.first_row[i]] : nullptr;
+                if (lp && lp->token < 0) lp_failed = true;
+                else overflowed = !server::sink_push(r.sink, res.token[i], lp);
                 /* The conv window absorbed this chunk; the cursor advances by one committed
                  * position, exactly as it does in decode. */
                 s.conv_cursor = (int32_t)((s.conv_cursor + 1) % (W ? W : 1));
@@ -1474,20 +1672,48 @@ int Scheduler::commit(const StepResult& res) {
             /* AND THE CONTEXT BOUNDS IT WHATEVER max_tokens SAYS, including "no limit": a
              * sequence may not grow past the positions this deployment can address. */
             if (ctx_limit_ > 0 && ctx_limit_ - s.seq_len() < room) room = ctx_limit_ - s.seq_len();
-            auto emit = [&](int32_t t) {
+            /* `j` is the token's place in the step's emission: its logprobs row is the entry's
+             * j-th, when the request asked for them. */
+            auto emit = [&](int32_t t, int32_t j) {
                 if (room <= 0) return;
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 r.output.push_back(t);
-                if (!server::sink_push(r.sink, t)) overflowed = true;
+                const TokenLogprobs* lp =
+                    res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
+                        ? &res.lp[res.first_row[i] + j] : nullptr;
+                if (lp_failed || (lp && lp->token < 0)) { lp_failed = true; return; }
+                if (!server::sink_push(r.sink, t, lp)) overflowed = true;
             };
-            for (int32_t j = 0; j < a; ++j) emit(s.draft[j]);
-            if (res.token) emit(res.token[i]);
+            for (int32_t j = 0; j < a; ++j) emit(s.draft[j], j);
+            if (res.token) emit(res.token[i], a);
             r.n_computed = valid;
             step_decode_tok_ += 1 + a;
 
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
+                /* AND THIS SEQUENCE'S OWN ESTIMATE, from the same outcome, under the adaptive
+                 * window -- when the head drafted it. A prompt-lookup proposal is accepted on
+                 * different text by a different rule, and folding it in would price the head's
+                 * next window on what the lookup found. A move takes effect at the next draft:
+                 * this step's drafter has already run, sized from the estimate as it stood before
+                 * this commit. */
+                if (draft_.adaptive() && !e.ngram) {
+                    const int was = s.adapt.depth;
+                    const int now = draft_.adapt_observe(s.adapt, e.n_spec, a);
+                    if (now != was && was > 0 && (int)log_level() >= (int)Log::Debug) {
+                        char est[8 * RAD_SCHED_MAX_SPEC];
+                        int o = 0;
+                        for (int j = 0; j < draft_.next_depth() && o < (int)sizeof est - 8; ++j)
+                            o += std::snprintf(est + o, sizeof est - (size_t)o, "%s%.2f",
+                                               j ? " " : "", (double)s.adapt.a[j]);
+                        est[o] = 0;
+                        RAD_DEBUG("draft window: request %llu stops at %d, was %d (expected "
+                                  "tokens a verify %.3f -> %.3f; acceptance by position %s)",
+                                  (unsigned long long)r.id, now, was, draft_.yield(s.adapt, was),
+                                  draft_.yield(s.adapt, now), est);
+                    }
+                }
                 m_.draft_tokens += e.n_spec;
                 m_.draft_accepted += a;
                 server::sink_drafts(r.sink, e.n_spec, a);
@@ -1508,6 +1734,11 @@ int Scheduler::commit(const StepResult& res) {
             /* The sink has already failed the request -- a consumer that far behind is gone --
              * so all that is left is to stop generating for it and give its blocks back. */
             close_request(s, ReqState::Failed, "sink_overflow", carried);
+            ++m_.failed;
+            completed_.push_back(r.id);
+        } else if (lp_failed) {
+            close_request(s, ReqState::Failed, "logprobs", carried, true, RAD_E_STATE,
+                          "the logprobs of a token it generated could not be computed");
             ++m_.failed;
             completed_.push_back(r.id);
         } else if (server::sink_cancelled(r.sink)) {
@@ -1614,6 +1845,16 @@ void Scheduler::step_finished() {
         if (m_.prefill_tps < 0.05f) m_.prefill_tps = 0.0f;
         if (m_.decode_tps  < 0.05f) m_.decode_tps  = 0.0f;
     }
+    /* AND WHAT THE STEP COST AT ITS DEPTH, for the adaptive window (draft.h): the same wall time,
+     * which is the step's share of the loop -- the draft rounds that followed it included, and a
+     * step issued ahead counted from the end of the one before rather than twice. A decode step
+     * only: a prefill chunk's time is the chunk's, not the window's. Keyed by the deepest window
+     * the step verified, which is the head depth it ran at whenever D held from the step before. */
+    if (draft_.adaptive() && plan_.phase == RAD_PHASE_DECODE && plan_.n_spec > 0 && wall > 0) {
+        int rows = 0;
+        for (const StepEntry& e : plan_.e) rows += (e.produces_token && !e.is_prefill) ? 1 : 0;
+        draft_.step_time((int)plan_.n_spec, rows, wall * 1e3);
+    }
     last_step_at_ = step_end;
     /* So a second call, or one on a loop iteration that ran no step, charges nothing. */
     step_start_ = {};
@@ -1646,6 +1887,27 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     bool may_draft = depth > 0;
     if (depth > 0 && *rounds > depth) *rounds = depth;
     if (*rounds > RAD_SCHED_MAX_SPEC) *rounds = RAD_SCHED_MAX_SPEC;
+
+    /* UNDER THE ADAPTIVE WINDOW, NO MORE ROUNDS THAN THE DEEPEST SEQUENCE WANTS. A round is one
+     * pass of the head over every drafting row, so the step runs as many as its deepest window,
+     * and a sequence that wants fewer verifies the first of them (expect_draft, set_draft); a
+     * round past the deepest window is a pass whose proposal nobody verifies. Only a row that will
+     * draft and be given its drafts counts. When no row does, the rounds stay as they are: round 0
+     * is the history pass, and that still has to run. The reservation below is then made for the
+     * rounds that will actually run, which is what it is for. */
+    if (may_draft && draft_.adaptive()) {
+        int want = 0;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || s.req->state != ReqState::Running || !s.running ||
+                !s.req->may_speculate)
+                continue;
+            const int c = draft_cap(s);
+            if (c > want) want = c;
+        }
+        if (want > 0 && *rounds > want) *rounds = want;
+    }
 
     int n_draft_rows = 0;
     int64_t cu = 0;                     /* this entry's first token in the step just run */
@@ -2172,6 +2434,7 @@ SchedMetrics Scheduler::metrics_locked() const {
         m.kv[i].blocks_free = fr;
         m.kv[i].utilisation = tot > 0 ? (float)(1.0 - (double)fr / (double)tot) : 0.0f;
         m.kv[i].block_tokens = kv_->block_tokens(i);
+        m.kv[i].window       = gs[(size_t)i].decl.kind == RAD_KV_WINDOW;
         m.kv[i].bytes_total  = kv_->pool_bytes(i);
         m.kv[i].bytes_used   = kv_->pool_bytes_used(i);
         m.kv[i].bytes_carved = kv_->pool_bytes_carved(i);
@@ -2198,6 +2461,22 @@ SchedMetrics Scheduler::metrics_locked() const {
     for (int j = 0; j < m.draft_depth_seen && j < kPos; ++j) {
         m.draft_pos_reached [j] = draft_.reached(j);
         m.draft_pos_accepted[j] = draft_.hits(j);
+    }
+    if (draft_.adaptive()) {
+        m.draft_adaptive = true;
+        /* Over the running sequences whose estimate has started; one that has not drafted yet
+         * has no window to report. */
+        int64_t sum = 0, n = 0;
+        for (int32_t slot : running_) {
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (s.adapt.depth <= 0) continue;
+            /* The window it drafts into: its stop under the step's head depth. */
+            sum += draft_.window_of(s.adapt);
+            ++n;
+        }
+        m.draft_depth_adaptive = n ? (float)((double)sum / (double)n) : 0.0f;
+        const int kDepth = (int)(sizeof m.draft_verify_depth / sizeof m.draft_verify_depth[0]);
+        for (int d = 0; d < kDepth; ++d) m.draft_verify_depth[d] = draft_.verified_at(d);
     }
     return m;
 }

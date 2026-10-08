@@ -255,20 +255,21 @@ TEST(plugin_surface) {
 TEST(op_vocabulary) {
     static const char* kOps[] = {
         "rmsnorm", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "mtp_enter",
-        "layernorm", "add", "mul", "silu_mul", "gelu", "silu",
-        "sigmoid", "gather_rows", "scatter_rows", "ngram_ids", "ple_gate", "ple_conv",
+        "layernorm", "add", "mul", "mul_weight", "silu_mul", "act_mul", "seg_mean", "pool_rows",
+        "relu", "clamp", "conv2d", "conv1d_dw", "rel_sinusoid", "attn_local_rel", "gelu", "silu",
+        "sigmoid", "fill", "gather_rows", "scatter_rows", "ngram_ids", "ple_gate", "ple_conv",
         "embed_lookup_q", "cast",
         "scale_rows",
         "softmax",
         "quant_act_i8", "quant_act_fp8", "had_quant_act_fp8", "had_quant_act_i8", "gram_accum",
         /* The fused fp8 forms. A host run needs EVERY op covered, so these are what stands
-         * between RADIANCE_HOST_DOMAIN and "site 'host' is unavailable for this band". */
+         * between a host-backend run and "site 'host' is unavailable for this band". */
         "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant",
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
-        "attn_paged", "attn_dense", "kv_store", "rope", "rope_table", "qk_norm_rope",
+        "attn_paged", "attn_dense", "kv_store", "rope", "rope_table", "qk_norm_rope", "qsa_block_key",
         "router_topk", "moe_scatter", "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather",
         "row_topk",
         "row_topk_merge", "logit_rerank",
@@ -278,7 +279,7 @@ TEST(op_vocabulary) {
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_temp", "sample_topk", "sample_topp",
         "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
-        "sample_argmax", "sample_merge_topk",
+        "sample_argmax", "sample_merge_topk", "sample_logprobs",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -1712,6 +1713,266 @@ TEST(op_attn_dense) {
     CHECK_NEAR(o.at(3), 1.0f / sum, 1e-6);
 }
 
+/* THE WINDOW IS TWO-SIDED WHEN THE ATTENTION IS: with window 2 a key one position away either
+ * side is visible and one two away is not. Three tokens, unit queries and keys, values that say
+ * which key they came from -- token 0 sees keys 0..1, token 1 sees 0..2, token 2 sees 1..2. */
+TEST(op_attn_dense_window) {
+    T q(RAD_F32, {3, 1, 1}); q.f({0, 0, 0});           /* zero scores: a plain mean of the keys */
+    T k(RAD_F32, {3, 1, 1}); k.f({0, 0, 0});
+    T v(RAD_F32, {3, 1, 1}); v.f({1, 10, 100});
+    T cu(RAD_I32, {2});      cu.n({0, 3});
+    T o(RAD_F32, {3, 1, 1});
+    A a; a.t(q).t(k).t(v).t(cu).t(o)
+          .i("M", 3).i("head_dim", 1).i("gqa", 1).i("causal", 0).i("window", 2)
+          .s("dtype", "f32");
+    CHECK_OK(run("attn_dense", a));
+    CHECK_NEAR(o.at(0), 11.0f / 2, 1e-5);
+    CHECK_NEAR(o.at(1), 111.0f / 3, 1e-5);
+    CHECK_NEAR(o.at(2), 110.0f / 2, 1e-5);
+    /* Causal with the same window: token 2 sees keys 1..2 and nothing after itself. */
+    T o2(RAD_F32, {3, 1, 1});
+    A c; c.t(q).t(k).t(v).t(cu).t(o2)
+          .i("M", 3).i("head_dim", 1).i("gqa", 1).i("causal", 1).i("window", 2)
+          .s("dtype", "f32");
+    CHECK_OK(run("attn_dense", c));
+    CHECK_NEAR(o2.at(0), 1.0f, 1e-5);
+    CHECK_NEAR(o2.at(1), 11.0f / 2, 1e-5);
+    CHECK_NEAR(o2.at(2), 110.0f / 2, 1e-5);
+}
+
+/* act_mul over two column slices of one fused row, the way an MLP's gate_up reaches it. */
+TEST(op_act_mul) {
+    T gu(RAD_F32, {2, 4}); gu.f({ 1, -2, 3, 4,   0.5f, 0, -1, 2 });
+    T g(RAD_F32, {2, 2}), u(RAD_F32, {2, 2});
+    g.t.data = gu.t.data;                         g.t.stride[0] = 4;
+    u.t.data = (void*)((float*)gu.t.data + 2);    u.t.stride[0] = 4;
+    T y(RAD_F32, {2, 2});
+    auto gt = [](float x) { return 0.5f * x * (1.0f + std::tanh(0.7978845608f * (x + 0.044715f * x * x * x))); };
+    A a; a.t(g).t(u).t(y).i("M", 2).i("n", 2).s("act", "gelu_tanh").s("dtype", "f32");
+    CHECK_OK(run("act_mul", a));
+    CHECK_NEAR(y.at(0), gt(1) * 3, 1e-5);
+    CHECK_NEAR(y.at(1), gt(-2) * 4, 1e-5);
+    CHECK_NEAR(y.at(2), gt(0.5f) * -1, 1e-5);
+    CHECK_NEAR(y.at(3), 0.0f, 1e-6);
+    A bad; bad.t(g).t(u).t(y).i("M", 2).i("n", 2).s("act", "relu").s("dtype", "f32");
+    CHECK(run("act_mul", bad) < 0);
+}
+
+/* seg_mean: one row a segment, an empty segment a zero row. */
+TEST(op_seg_mean) {
+    T x(RAD_F32, {4, 2}); x.f({ 1, 2,  3, 4,  5, 6,  7, 9 });
+    T cu(RAD_I32, {4});    cu.n({0, 3, 3, 4});
+    T y(RAD_F32, {3, 2});
+    A a; a.t(x).t(cu).t(y).i("M", 4).i("n", 2).s("dtype", "f32");
+    CHECK_OK(run("seg_mean", a));
+    CHECK_NEAR(y.at(0), 3.0f, 1e-6); CHECK_NEAR(y.at(1), 4.0f, 1e-6);
+    CHECK_EQ(y.at(2), 0.0f);         CHECK_EQ(y.at(3), 0.0f);
+    CHECK_NEAR(y.at(4), 7.0f, 1e-6); CHECK_NEAR(y.at(5), 9.0f, 1e-6);
+}
+
+/* relu and clamp: the plain element rules. */
+TEST(op_relu_clamp) {
+    T x(RAD_F32, {1, 3}); x.f({ -3.0f, 0.5f, 4.0f });
+    T y(RAD_F32, {1, 3});
+    A a; a.t(x).t(y).i("M", 1).i("n", 3).s("dtype", "f32");
+    CHECK_OK(run("relu", a));
+    CHECK_EQ(y.at(0), 0.0f); CHECK_EQ(y.at(1), 0.5f); CHECK_EQ(y.at(2), 4.0f);
+    T lo(RAD_F32, {1}); lo.f({ -1.0f });
+    T hi(RAD_F32, {1}); hi.f({ 2.0f });
+    A c; c.t(x).t(lo).t(hi).t(y).i("M", 1).i("n", 3).s("dtype", "f32");
+    CHECK_OK(run("clamp", c));
+    CHECK_EQ(y.at(0), -1.0f); CHECK_EQ(y.at(1), 0.5f); CHECK_EQ(y.at(2), 2.0f);
+}
+
+/* rmsnorm's mult scales the normed row; act_mul's sigmoid is a GLU gate. */
+TEST(op_rmsnorm_mult_act_sigmoid) {
+    T x(RAD_F32, {1, 2}); x.f({ 3, 4 });
+    T y(RAD_F32, {1, 2});
+    A a; a.t(x).tnull().t(y).i("M", 1).i("n", 2).d("eps", 0.0).d("mult", 0.5).s("dtype", "f32");
+    CHECK_OK(run("rmsnorm", a));
+    const float r = 0.5f / std::sqrt(12.5f);
+    CHECK_NEAR(y.at(0), 3.0f * r, 1e-6); CHECK_NEAR(y.at(1), 4.0f * r, 1e-6);
+    T g(RAD_F32, {1, 2}); g.f({ 0.0f, 2.0f });
+    T u(RAD_F32, {1, 2}); u.f({ 3.0f, 1.0f });
+    A b; b.t(g).t(u).t(y).i("M", 1).i("n", 2).s("act", "sigmoid").s("dtype", "f32");
+    CHECK_OK(run("act_mul", b));
+    CHECK_NEAR(y.at(0), 1.5f, 1e-6);
+    CHECK_NEAR(y.at(1), 1.0f / (1.0f + std::exp(-2.0f)), 1e-6);
+}
+
+/* conv2d: a 3x3 stride-2 window of ones over (time, width), each segment padded at its own
+ * edges, and the row mask. */
+TEST(op_conv2d) {
+    T x(RAD_F32, {4, 2}); x.f({ 1, 2,  3, 4,  5, 6,  7, 8 });
+    T w(RAD_F32, {1, 1, 3, 3}); w.f({ 1, 1, 1, 1, 1, 1, 1, 1, 1 });
+    T cu(RAD_I32, {2}); cu.n({ 0, 4 });
+    T y(RAD_F32, {2, 1});
+    auto args = [&](A& a) {
+        a.i("M", 4).i("width", 2).i("cin", 1).i("cout", 1).i("kh", 3).i("kw", 3).i("stride", 2)
+         .i("pad", 1).s("dtype", "f32");
+    };
+    A a; a.t(x).t(w).t(cu).tnull().t(y); args(a);
+    CHECK_OK(run("conv2d", a));
+    CHECK_NEAR(y.at(0), 1 + 2 + 3 + 4, 1e-6);          /* rows -1..1, cols -1..1 */
+    CHECK_NEAR(y.at(1), 3 + 4 + 5 + 6 + 7 + 8, 1e-6);  /* rows 1..3 */
+    T valid(RAD_I32, {4}); valid.n({ 1, 1, 0, 1 });
+    A b; b.t(x).t(w).t(cu).t(valid).t(y); args(b);
+    CHECK_OK(run("conv2d", b));
+    CHECK_NEAR(y.at(1), 3 + 4 + 7 + 8, 1e-6);          /* row 2 masked */
+    T cu2(RAD_I32, {3}); cu2.n({ 0, 2, 4 });
+    A c; c.t(x).t(w).t(cu2).tnull().t(y); args(c);
+    CHECK_OK(run("conv2d", c));
+    CHECK_NEAR(y.at(0), 1 + 2 + 3 + 4, 1e-6);
+    CHECK_NEAR(y.at(1), 5 + 6 + 7 + 8, 1e-6);          /* row 1 is the other segment's */
+}
+
+/* conv1d_dw: causal, the taps before a segment's start read as zero. */
+TEST(op_conv1d_dw) {
+    T x(RAD_F32, {4, 1}); x.f({ 1, 1, 1, 1 });
+    T w(RAD_F32, {1, 1, 3}); w.f({ 1, 2, 3 });
+    T cu(RAD_I32, {3}); cu.n({ 0, 2, 4 });
+    T y(RAD_F32, {4, 1});
+    A a; a.t(x).t(w).t(cu).t(y).i("M", 4).i("n", 1).i("k", 3).s("dtype", "f32");
+    CHECK_OK(run("conv1d_dw", a));
+    CHECK_NEAR(y.at(0), 3.0f, 1e-6); CHECK_NEAR(y.at(1), 5.0f, 1e-6);
+    CHECK_NEAR(y.at(2), 3.0f, 1e-6); CHECK_NEAR(y.at(3), 5.0f, 1e-6);
+}
+
+/* rel_sinusoid: sin then cos over the timescales. */
+TEST(op_rel_sinusoid) {
+    T y(RAD_F32, {2, 4});
+    A a; a.t(y).i("M", 2).i("n", 4).d("max_timescale", 10000.0).s("dtype", "f32");
+    CHECK_OK(run("rel_sinusoid", a));
+    const float inv1 = std::exp(-std::log(10000.0f));
+    CHECK_EQ(y.at(0), 0.0f); CHECK_EQ(y.at(2), 1.0f);
+    CHECK_NEAR(y.at(4), std::sin(1.0f), 1e-6); CHECK_NEAR(y.at(5), std::sin(inv1), 1e-9);
+    CHECK_NEAR(y.at(6), std::cos(1.0f), 1e-6); CHECK_NEAR(y.at(7), std::cos(inv1), 1e-6);
+}
+
+/* attn_local_rel: the window, the relative term and the softcap, against the formula. */
+TEST(op_attn_local_rel) {
+    const int Tn = 3, D = 2, L = 1;
+    T q(RAD_F32, {Tn, D}); q.f({ 0.5f, -1.0f, 1.0f, 0.25f, -0.5f, 2.0f });
+    T k(RAD_F32, {Tn, D}); k.f({ 1.0f, 0.0f, 0.5f, 0.5f, -1.0f, 1.5f });
+    T v(RAD_F32, {Tn, D}); v.f({ 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f });
+    T rk(RAD_F32, {L + 1, D}); rk.f({ 0.1f, 0.2f, -0.3f, 0.4f });
+    T pds(RAD_F32, {D}); pds.f({ 0.0f, 1.0f });
+    T cu(RAD_I32, {2}); cu.n({ 0, Tn });
+    T o(RAD_F32, {Tn, D});
+    A a; a.t(q).t(k).t(v).t(rk).t(pds).t(cu).t(o).i("M", Tn).i("head_dim", D).i("n_head", 1)
+          .i("left", L).i("right", 0).d("softcap", 5.0).s("dtype", "f32");
+    CHECK_OK(run("attn_local_rel", a));
+    const float qs = (float)(1.0 / std::sqrt((double)D) / std::log(2.0));
+    const float ks = (float)(std::log(1.0 + std::exp(1.0)) / std::log(2.0));
+    for (int i = 0; i < Tn; ++i) {
+        float lg[2], p[2], qf[2];
+        for (int d = 0; d < D; ++d) {
+            const float x = pds.at(d);
+            qf[d] = q.at(i * D + d) * qs * std::log1p(std::exp(x));
+        }
+        const int j0 = i - L > 0 ? i - L : 0;
+        float mx = -1e30f, sum = 0.0f;
+        for (int j = j0; j <= i; ++j) {
+            float s = 0.0f;
+            for (int d = 0; d < D; ++d)
+                s += qf[d] * k.at(j * D + d) * ks + qf[d] * rk.at((i - j) * D + d);
+            lg[j - j0] = 5.0f * std::tanh(s / 5.0f);
+            mx = lg[j - j0] > mx ? lg[j - j0] : mx;
+        }
+        for (int j = j0; j <= i; ++j) { p[j - j0] = std::exp(lg[j - j0] - mx); sum += p[j - j0]; }
+        for (int d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (int j = j0; j <= i; ++j) acc += p[j - j0] / sum * v.at(j * D + d);
+            CHECK_NEAR(o.at(i * D + d), acc, 1e-5);
+        }
+    }
+}
+
+/* pool_rows: the mean of every k rows, rounded, then the multiplier. */
+TEST(op_pool_rows) {
+    T x(RAD_F32, {4, 2}); x.f({ 1, 2,  3, 4,  5, 6,  7, 9 });
+    T y(RAD_F32, {2, 2});
+    A a; a.t(x).t(y).i("M", 4).i("n", 2).i("k", 2).d("mult", 2.0).s("dtype", "f32");
+    CHECK_OK(run("pool_rows", a));
+    CHECK_NEAR(y.at(0), 4.0f, 1e-6);  CHECK_NEAR(y.at(1), 6.0f, 1e-6);
+    CHECK_NEAR(y.at(2), 12.0f, 1e-6); CHECK_NEAR(y.at(3), 15.0f, 1e-6);
+    A bad; bad.t(x).t(y).i("M", 4).i("n", 2).i("k", 3).s("dtype", "f32");
+    CHECK(run("pool_rows", bad) < 0);
+}
+
+/* rmsnorm with no gain: a unit gain. */
+TEST(op_rmsnorm_no_gain) {
+    T x(RAD_F32, {1, 2}); x.f({ 3, 4 });
+    T y(RAD_F32, {1, 2});
+    A a; a.t(x).tnull().t(y).i("M", 1).i("n", 2).d("eps", 0.0).s("dtype", "f32");
+    CHECK_OK(run("rmsnorm", a));
+    const float r = 1.0f / std::sqrt(12.5f);
+    CHECK_NEAR(y.at(0), 3.0f * r, 1e-6); CHECK_NEAR(y.at(1), 4.0f * r, 1e-6);
+}
+
+/* qk_norm_rope `blocks`: each section rotates its own channel block by its own component. */
+TEST(op_qk_norm_rope_blocks) {
+    /* one token, one q head and one k head of 8 channels; sections "2 2", comps "1 0". */
+    T qkv(RAD_F32, {1, 24});
+    std::vector<float> v(24);
+    for (int i = 0; i < 24; ++i) v[(size_t)i] = 0.1f * (float)(i + 1);
+    qkv.f(v);
+    T pos(RAD_I32, {2, 1}); pos.n({ 3, 5 });
+    T qw(RAD_F32, {8}); qw.f({ 1, 1, 1, 1, 1, 1, 1, 1 });
+    T kw(RAD_F32, {8}); kw.f({ 1, 1, 1, 1, 1, 1, 1, 1 });
+    A a; a.t(qkv).t(pos).t(qw).t(kw).i("M", 1).i("head_dim", 8).i("n_head", 1).i("n_head_kv", 1)
+          .d("theta", 100.0).d("eps", 0.0).s("mode", "blocks").s("sections", "2 2").s("comps", "1 0");
+    CHECK_OK(run("qk_norm_rope", a));
+    /* The q head: normed, then block 0 (channels 0..3) turned by component 1 (5) and block 1
+     * (channels 4..7) by component 0 (3), pairs (j, j+2) at theta^(-j/2). */
+    float h[8], ss = 0.0f;
+    for (int i = 0; i < 8; ++i) { h[i] = 0.1f * (float)(i + 1); ss += h[i] * h[i]; }
+    const float sc = 1.0f / std::sqrt(ss / 8.0f);
+    for (int i = 0; i < 8; ++i) h[i] *= sc;
+    const float p[2] = { 5.0f, 3.0f };
+    for (int c = 0; c < 2; ++c)
+        for (int j = 0; j < 2; ++j) {
+            const float ang = p[c] / std::pow(100.0f, (float)j / 2.0f);
+            const float x0 = h[4 * c + j], x1 = h[4 * c + 2 + j];
+            CHECK_NEAR(qkv.at(4 * c + j), x0 * std::cos(ang) - x1 * std::sin(ang), 1e-5);
+            CHECK_NEAR(qkv.at(4 * c + 2 + j), x0 * std::sin(ang) + x1 * std::cos(ang), 1e-5);
+        }
+}
+
+/* mul_weight: a one-element weight scales every element, a one-row weight every column. */
+TEST(op_mul_weight) {
+    T x(RAD_F32, {2, 3}); x.f({ 1, 2, 3, 4, 5, 6 });
+    T s(RAD_F32, {1});    s.f({ 0.5f });
+    T y(RAD_F32, {2, 3});
+    A a; a.t(x).t(s).t(y).i("M", 2).i("n", 3).s("dtype", "f32");
+    CHECK_OK(run("mul_weight", a));
+    for (int i = 0; i < 6; ++i) CHECK_NEAR(y.at(i), 0.5f * (float)(i + 1), 1e-6);
+    T r(RAD_F32, {3});    r.f({ 1, 10, 100 });
+    A b; b.t(x).t(r).t(y).i("M", 2).i("n", 3).s("dtype", "f32");
+    CHECK_OK(run("mul_weight", b));
+    CHECK_NEAR(y.at(4), 50.0f, 1e-6);
+    T bad(RAD_F32, {2});  bad.f({ 1, 2 });
+    A c; c.t(x).t(bad).t(y).i("M", 2).i("n", 3).s("dtype", "f32");
+    CHECK(run("mul_weight", c) < 0);
+}
+
+/* v_norm: the v heads are RMS-normed with unit gain and not rotated; q and k as before. */
+TEST(op_qk_norm_rope_v_norm) {
+    T qkv(RAD_F32, {1, 6}); qkv.f({ 3, 4,   1, 1,   6, 8 });   /* one q, one k, one v head of 2 */
+    T pos(RAD_I32, {1});    pos.n({ 0 });                       /* position 0: no rotation */
+    T qw(RAD_F32, {2});     qw.f({ 1, 1 });
+    T kw(RAD_F32, {2});     kw.f({ 2, 2 });
+    A a; a.t(qkv).t(pos).t(qw).t(kw)
+          .i("M", 1).i("head_dim", 2).i("n_head", 1).i("n_head_kv", 1)
+          .d("theta", 10000.0).d("eps", 0.0).i("v_norm", 1);
+    CHECK_OK(run("qk_norm_rope", a));
+    const float r = 1.0f / std::sqrt(12.5f);
+    CHECK_NEAR(qkv.at(0), 3 * r, 1e-5);   CHECK_NEAR(qkv.at(1), 4 * r, 1e-5);
+    CHECK_NEAR(qkv.at(2), 2.0f, 1e-5);    CHECK_NEAR(qkv.at(3), 2.0f, 1e-5);
+    const float rv = 1.0f / std::sqrt(50.0f);
+    CHECK_NEAR(qkv.at(4), 6 * rv, 1e-5);  CHECK_NEAR(qkv.at(5), 8 * rv, 1e-5);
+}
+
 TEST(op_kv_store) {
     T k(RAD_F32, {2, 1, 2}); k.f({1, 2, 5, 6});
     T v(RAD_F32, {2, 1, 2}); v.f({3, 4, 7, 8});
@@ -1777,6 +2038,226 @@ TEST(op_rope) {
     CHECK_NEAR(qkv.at(3), std::sin(1.0f), 1e-6);
     CHECK_EQ(qkv.at(4), 9.0f);          /* the value heads are left alone */
     CHECK_EQ(qkv.at(5), 9.0f);
+}
+
+/* STATIC YaRN, IN DOUBLE: cos and sin of rotary pair i at one position -- the inverse frequency
+ * theta^(-2i/rot), blended toward inv/factor over the linear ramp [low, high] as vLLM's
+ * YaRNScalingRotaryEmbedding blends it, times the magnitude. The bounds are vLLM's correction range
+ * at factor 2 over 262144 trained positions, theta 1e7 (tests/yarn_test.cpp holds yarn_from to the
+ * same integers), so these and the formula are the whole of the vLLM agreement.
+ *
+ * `tol` is what an f32 evaluation may differ by: 8 ulp of the angle (powf, the reciprocal, the blend
+ * and the product each cost about one) plus the rounding of the result. It is a few 1e-5 where the
+ * ramp sits at position 524287 and loose only in the fastest pairs there, which YaRN leaves
+ * unscaled and no f32 rotary places better than its angle's own ulp. */
+struct YarnRef { double c, s, tol; };
+YarnRef yarn_ref(double pos, int i, int rot, double low, double high) {
+    const double theta = 1e7, factor = 2.0, magnitude = 1.0 + 0.1 * std::log(2.0);
+    const double inv  = std::pow(theta, -2.0 * i / rot);
+    const double ramp = std::min(1.0, std::max(0.0, (i - low) / (high == low ? 0.001 : high - low)));
+    const double a    = pos * (inv / factor * ramp + inv * (1.0 - ramp));
+    return { std::cos(a) * magnitude, std::sin(a) * magnitude,
+             magnitude * (std::fabs(a) * 0x1p-20 + 0x1p-21) };
+}
+
+TEST(yarn_rotary_matches_a_double_yarn_through_524287) {
+    const std::vector<int64_t> positions = { 0, 1, 4096, 262143, 262144, 500000, 524287 };
+    const double magnitude = 1.0 + 0.1 * std::log(2.0);
+    const struct { int rot; double low, high; } cases[] = { { 64, 14, 22 }, { 128, 28, 43 },
+                                                            { 256, 56, 85 } };
+    for (const auto& c : cases) {
+        const int rot = c.rot, half = rot / 2, hd = rot + 16;
+        T pos(RAD_I32, {(int64_t)positions.size()}); pos.n(positions);
+        T qkv(RAD_F32, {(int64_t)positions.size(), hd * 3});
+        std::vector<float> values(positions.size() * hd * 3, 9.0f);
+        for (size_t m = 0; m < positions.size(); ++m)
+            for (int h = 0; h < 2; ++h)
+                for (int i = 0; i < rot; ++i) values[m * hd * 3 + h * hd + i] = i < half ? 1.0f : 0.0f;
+        qkv.f(values);
+        A direct; direct.t(qkv).t(pos).i("M", positions.size()).i("head_dim", hd).i("n_head", 1).i("n_head_kv", 1)
+            .i("rotary_dim", rot).d("theta", 1e7).d("scale", 1).s("mode", "neox")
+            .d("yarn_factor", 2).d("yarn_low", c.low).d("yarn_high", c.high).d("yarn_magnitude", magnitude);
+        CHECK_OK(run("rope", direct));
+        /* The table is position-addressed. Allocate its real extent, not a compact stand-in. */
+        T table(RAD_F32, {524288, rot});
+        A ta; ta.t(pos).t(table).i("M", positions.size()).i("rot", rot).d("theta", 1e7).d("scale", 1).s("dtype", "f32")
+            .d("yarn_factor", 2).d("yarn_low", c.low).d("yarn_high", c.high).d("yarn_magnitude", magnitude);
+        CHECK_OK(run("rope_table", ta));
+        for (size_t m = 0; m < positions.size(); ++m) {
+            for (int i = 0; i < half; ++i) {
+                const YarnRef y = yarn_ref((double)positions[m], i, rot, c.low, c.high);
+                /* A unit pair (1, 0) rotated is (cos, sin). */
+                CHECK_NEAR(qkv.at(m * hd * 3 + i), y.c, y.tol);
+                CHECK_NEAR(qkv.at(m * hd * 3 + half + i), y.s, y.tol);
+                CHECK_EQ(table.at(positions[m] * rot + i), qkv.at(m * hd * 3 + i));
+                CHECK_EQ(table.at(positions[m] * rot + half + i), qkv.at(m * hd * 3 + half + i));
+                CHECK_EQ(qkv.at(m * hd * 3 + hd + i), qkv.at(m * hd * 3 + i));
+            }
+            for (int i = rot; i < hd; ++i) CHECK_EQ(qkv.at(m * hd * 3 + i), 9.0f);
+            for (int i = 0; i < hd; ++i) CHECK_EQ(qkv.at(m * hd * 3 + 2 * hd + i), 9.0f);
+        }
+    }
+}
+
+/* THE REFERENCE IS NOT VACUOUS: the same op with the bounds one pair off, or without the
+ * magnitude, lands outside yarn_ref's bound somewhere in the ramp. */
+TEST(yarn_reference_bound_sees_a_shifted_ramp_and_a_missing_magnitude) {
+    const int rot = 64, hd = 64;
+    const double magnitude = 1.0 + 0.1 * std::log(2.0);
+    for (int variant = 0; variant < 2; ++variant) {
+        T pos(RAD_I32, {1}); pos.n({500000});
+        T qkv(RAD_F32, {1, hd});
+        std::vector<float> values((size_t)hd, 0.0f);
+        for (int i = 0; i < rot / 2; ++i) values[(size_t)i] = 1.0f;
+        qkv.f(values);
+        A a; a.t(qkv).t(pos).i("M", 1).i("head_dim", hd).i("n_head", 1).i("n_head_kv", 0)
+            .i("rotary_dim", rot).d("theta", 1e7).d("scale", 1).s("mode", "neox")
+            .d("yarn_factor", 2).d("yarn_low", variant == 0 ? 15 : 14)
+            .d("yarn_high", variant == 0 ? 23 : 22).d("yarn_magnitude", variant == 0 ? magnitude : 1.0);
+        CHECK_OK(run("rope", a));
+        int outside = 0;
+        for (int i = 0; i < rot / 2; ++i) {
+            const YarnRef y = yarn_ref(500000.0, i, rot, 14, 22);
+            outside += std::fabs(qkv.at(i) - y.c) > y.tol || std::fabs(qkv.at(rot / 2 + i) - y.s) > y.tol;
+        }
+        CHECK(outside > 0);
+    }
+}
+
+/* QSA's compressed key. Identical unit keys pool to one and a unit gain with eps 0 norms to one,
+ * so what is left is the rotation at the block's position: c - s, then s + c, then the unrotated
+ * tail -- held to yarn_ref with YaRN on. Then the three things the op does besides rotate: the
+ * mean ROUNDED to k's dtype before the norm, `page` choosing the output row (and -1 none), and a
+ * [M, 3] position list read per frequency under imrope. */
+TEST(op_qsa_block_key) {
+    const int64_t n = 128, ratio = 4, rot = 64;
+    const double magnitude = 1.0 + 0.1 * std::log(2.0);
+    {
+        const std::vector<int64_t> blocks = { 0, 262144, 524287 };
+        const int64_t M = (int64_t)blocks.size();
+        T k(RAD_F32, {M * ratio, n}); k.f(std::vector<float>((size_t)(M * ratio * n), 1.0f));
+        T w(RAD_F32, {n}); w.f(std::vector<float>((size_t)n, 1.0f));
+        T pos(RAD_I32, {M}); pos.n(blocks);
+        T out(RAD_F32, {M, n});
+        A a; a.t(k).t(w).tnull().t(pos).t(out).i("M", M).i("n", n).i("ratio", ratio)
+            .i("rotary_dim", rot).d("eps", 0).d("theta", 1e7).d("scale", 1).d("wadd", 0)
+            .s("dtype", "f32").d("yarn_factor", 2).d("yarn_low", 14).d("yarn_high", 22)
+            .d("yarn_magnitude", magnitude);
+        CHECK_OK(run("qsa_block_key", a));
+        for (int64_t b = 0; b < M; ++b)
+            for (int64_t i = 0; i < n; ++i) {
+                if (i >= rot) { CHECK_EQ(out.at(b * n + i), 1.0f); continue; }
+                const YarnRef y = yarn_ref((double)blocks[(size_t)b], (int)(i % (rot / 2)), (int)rot,
+                                           14, 22);
+                CHECK_NEAR(out.at(b * n + i), i < rot / 2 ? y.c - y.s : y.c + y.s, 2 * y.tol + 1e-6);
+            }
+    }
+    {   /* bf16 keys whose lane-0 mean, 1 + 2^-9, rounds to 1 before the norm reads it. */
+        T k(RAD_BF16, {ratio, 2});
+        k.f({ 1.0f, 2.0f, 1.0f, 2.0f, 1.0f, 2.0f, 1.0f + 0x1p-7f, 2.0f });
+        T w(RAD_F32, {2}); w.f({ 1.0f, 1.0f });
+        T out(RAD_F32, {1, 2});
+        A a; a.t(k).t(w).tnull().tnull().t(out).i("M", 1).i("n", 2).i("ratio", ratio)
+            .i("rotary_dim", 0).i("pos0", 0).d("eps", 0).d("theta", 1e7).d("wadd", 0)
+            .s("dtype", "bf16");
+        CHECK_OK(run("qsa_block_key", a));
+        CHECK_NEAR(out.at(0), 1.0 / std::sqrt(2.5), 1e-6);
+        CHECK_NEAR(out.at(1), 2.0 / std::sqrt(2.5), 1e-6);
+    }
+    {   /* page: block 0 to row 1, block 1 nowhere, block 2 to row 0. Block b's lanes are
+         * (1, b + 1), so each normed row says which block it came from. */
+        T k(RAD_F32, {3 * ratio, 2});
+        std::vector<float> kv;
+        for (int b = 0; b < 3; ++b)
+            for (int r = 0; r < ratio; ++r) { kv.push_back(1.0f); kv.push_back((float)(b + 1)); }
+        k.f(kv);
+        T w(RAD_F32, {2}); w.f({ 1.0f, 1.0f });
+        T page(RAD_I32, {3}); page.n({ 1, -1, 0 });
+        T out(RAD_F32, {2, 2}); out.f({ 7, 7, 7, 7 });
+        A a; a.t(k).t(w).t(page).tnull().t(out).i("M", 3).i("n", 2).i("ratio", ratio)
+            .i("rotary_dim", 0).i("pos0", 0).d("eps", 0).d("theta", 1e7).d("wadd", 0)
+            .s("dtype", "f32");
+        CHECK_OK(run("qsa_block_key", a));
+        CHECK_NEAR(out.at(0), 1.0 / std::sqrt(5.0), 1e-6);
+        CHECK_NEAR(out.at(1), 3.0 / std::sqrt(5.0), 1e-6);
+        CHECK_NEAR(out.at(2), 1.0, 1e-6);
+        CHECK_NEAR(out.at(3), 1.0, 1e-6);
+    }
+    {   /* imrope with a [M, 3] list: equal components are the one-position rotation, and moving
+         * component 1 moves frequency 1 (i % 3 == 1) and leaves frequency 0 alone. */
+        T k(RAD_F32, {ratio, n}); k.f(std::vector<float>((size_t)(ratio * n), 1.0f));
+        T w(RAD_F32, {n}); w.f(std::vector<float>((size_t)n, 1.0f));
+        auto key = [&](std::vector<int64_t> p, bool multi) {
+            T pos(RAD_I32, multi ? std::vector<int64_t>{1, 3} : std::vector<int64_t>{1}); pos.n(p);
+            T out(RAD_F32, {1, n});
+            A a; a.t(k).t(w).tnull().t(pos).t(out).i("M", 1).i("n", n).i("ratio", ratio)
+                .i("rotary_dim", rot).d("eps", 0).d("theta", 1e7).d("wadd", 0).s("dtype", "f32")
+                .s("mode", "imrope").s("sections", "11 11 10");
+            CHECK_OK(run("qsa_block_key", a));
+            std::vector<float> v((size_t)n);
+            for (int64_t i = 0; i < n; ++i) v[(size_t)i] = out.at(i);
+            return v;
+        };
+        const std::vector<float> one = key({ 5000 }, false), same = key({ 5000, 5000, 5000 }, true);
+        const std::vector<float> moved = key({ 5000, 9000, 5000 }, true);
+        for (int64_t i = 0; i < n; ++i) CHECK_EQ(same[(size_t)i], one[(size_t)i]);
+        CHECK_EQ(moved[0], one[0]);
+        CHECK(std::fabs(moved[1] - one[1]) > 1e-3);
+    }
+}
+
+TEST(disabled_yarn_ignores_auxiliary_coefficients) {
+    for (double magnitude : {2.0, (double)NAN}) {
+        T pos(RAD_I32, {1}); pos.n({0});
+        T qkv(RAD_F32, {1, 4}); qkv.f({1, 2, 3, 4});
+        A direct; direct.t(qkv).t(pos).i("M", 1).i("head_dim", 4)
+            .i("n_head", 1).i("n_head_kv", 0).d("theta", 10000).d("scale", 1)
+            .s("mode", "neox").d("yarn_factor", 0).d("yarn_low", NAN)
+            .d("yarn_high", NAN).d("yarn_magnitude", magnitude);
+        CHECK_OK(run("rope", direct));
+        for (int i = 0; i < 4; ++i) CHECK_EQ(qkv.at(i), (float)(i + 1));
+        T table(RAD_F32, {1, 4});
+        A ta; ta.t(pos).t(table).i("M", 1).i("rot", 4).d("theta", 10000)
+            .d("scale", 1).s("dtype", "f32").d("yarn_factor", 0)
+            .d("yarn_low", NAN).d("yarn_high", NAN).d("yarn_magnitude", magnitude);
+        CHECK_OK(run("rope_table", ta));
+        CHECK_EQ(table.at(0), 1.0f); CHECK_EQ(table.at(1), 1.0f);
+        CHECK_EQ(table.at(2), 0.0f); CHECK_EQ(table.at(3), 0.0f);
+    }
+}
+
+TEST(yarn_multimodal_positions_and_invalid_parameters) {
+    const int rot = 64, hd = 80;
+    T positions(RAD_I32, {3, 1}); positions.n({262144, 500000, 524287});
+    T mixed(RAD_F32, {1, hd});
+    std::vector<float> seed(hd, 9.0f);
+    for (int i = 0; i < rot; ++i) seed[i] = i < rot/2 ? 1.0f : 0.0f;
+    mixed.f(seed);
+    auto params = [&](A& a, const char* mode) -> A& {
+        return a.i("M", 1).i("head_dim", hd).i("n_head", 1).i("n_head_kv", 0)
+            .i("rotary_dim", rot).d("theta", 1e7).d("scale", 1).s("mode", mode)
+            .s("sections", "11 11 10").d("yarn_factor", 2).d("yarn_low", 14)
+            .d("yarn_high", 22).d("yarn_magnitude", 1.069314718);
+    };
+    A ma; ma.t(mixed).t(positions); params(ma, "imrope");
+    CHECK_OK(run("rope", ma));
+    for (int component = 0; component < 3; ++component) {
+        T plain(RAD_F32, {1, hd}); plain.f(seed);
+        T pos(RAD_I32, {1}); pos.n({positions.iat(component)});
+        A a; a.t(plain).t(pos); params(a, "neox");
+        CHECK_OK(run("rope", a));
+        for (int i = 0; i < 32; ++i) {
+            const int selected = i % 3 == 1 && i < 33 ? 1 : (i % 3 == 2 && i < 30 ? 2 : 0);
+            if (selected != component) continue;
+            CHECK_EQ(mixed.at(i), plain.at(i)); CHECK_EQ(mixed.at(i+32), plain.at(i+32));
+        }
+    }
+    for (int i = rot; i < hd; ++i) CHECK_EQ(mixed.at(i), 9.0f);
+    T single(RAD_I32, {1}); single.n({1});
+    A invalid; invalid.t(mixed).t(single); params(invalid, "axial");
+    CHECK_EQ(run("rope", invalid), RAD_E_UNSUPPORTED);
+    for (auto& p : invalid.ps) if (!std::strcmp(p.key, "yarn_factor")) p = RAD_F64("yarn_factor", NAN);
+    CHECK_EQ(run("rope", invalid), RAD_E_INVAL);
 }
 
 /* THE EPILOGUE IS THE UNFUSED CHAIN: the biased product, then the activation of it, then the
@@ -2601,6 +3082,27 @@ TEST(op_sample_temp_topk_argmax) {
     A d; d.t(lg).t(spz.operand()).i("M", 1).i("n_vocab", 4);
     CHECK_OK(run("sample_temp", d));
     CHECK_EQ(lg.at(1), 6.0f);
+}
+
+/* The raw distribution's summary: max, sum of exp(l - max), the k largest with the lower id first
+ * on a tie, slots past the vocabulary as holes, global ids under an offset, and a row without the
+ * flag left as it was. */
+TEST(op_sample_logprobs) {
+    T lg(RAD_F32, {2, 4}); lg.f({1, 3, 2, 3,  0, 0, 0, 0});
+    T st(RAD_F32, {2, 2 + 2 * 5});
+    st.f(std::vector<float>(2 * 12, 9.0f));
+    SP sp(2); sp[0].flags = RAD_SP_LOGPROBS;
+    A a; a.t(lg).t(sp.operand()).t(st).i("M", 2).i("n_vocab", 4).i("k", 5).i("vocab_off", 100);
+    CHECK_OK(run("sample_logprobs", a));
+    CHECK_EQ(st.at(0), 3.0f);
+    CHECK_NEAR(st.at(1), std::exp(-2.0f) + 1.0f + std::exp(-1.0f) + 1.0f, 1e-6);
+    CHECK_EQ(st.at(2), 101.0f); CHECK_EQ(st.at(3), 3.0f);     /* the tie: id 1 before id 3 */
+    CHECK_EQ(st.at(4), 103.0f); CHECK_EQ(st.at(5), 3.0f);
+    CHECK_EQ(st.at(6), 102.0f); CHECK_EQ(st.at(7), 2.0f);
+    CHECK_EQ(st.at(8), 100.0f); CHECK_EQ(st.at(9), 1.0f);
+    CHECK_EQ(st.at(10), -1.0f);                                /* four tokens, five slots */
+    CHECK(st.at(11) == -INFINITY);
+    CHECK_EQ(st.at(12), 9.0f);                                 /* row 1 asked for nothing */
 }
 
 TEST(op_sample_narrowing) {

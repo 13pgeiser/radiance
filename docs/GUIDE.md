@@ -66,7 +66,9 @@ lifts. There is nothing to `apt install` beyond a toolchain.
 **A machine with no GPU is a supported configuration.** The host backend is a real implementation,
 not a stub: the core, scheduler, planner, tokeniser, server and `libref` all run through it and
 the full test suite passes. It is slow, and it will not serve a production model — but it is a
-complete development and inspection environment.
+complete development and inspection environment. A build with ROCm, or the container image, runs
+the same host backend on a machine where no card is visible: the GPU library's kernels are left out
+there and every op takes its host kernel.
 
 ### 1.2 Build
 
@@ -191,8 +193,8 @@ code is built for every family's generic target besides, whatever is named here.
 ## 2. Five things to know before you start
 
 **1. A model is a checkpoint served as it stands, or a `.rad` container.** A checkpoint whose
-weights are bf16, f16, f32 or block-scaled fp8 is served at that precision straight from its
-directory. Anything that needs quantising is quantised once, by `rad-convert` and a recipe, into a
+weights are bf16, f16, f32, block-scaled fp8 or Quark's MXFP4 is served at that precision straight
+from its directory. Anything that needs quantising is quantised once, by `rad-convert` and a recipe, into a
 container. A container holds each weight as the planes of its *encoding* — codes, scales, zero
 points, a rotation — in one canonical arrangement, plus the tokeniser, the chat template, the
 metadata, the recipe it was quantised with and optionally a draft head. No kernel library is named
@@ -201,14 +203,15 @@ library can change without a reconvert.
 
 **2. Kernels are plugins, and the order matters.** The engine resolves every op in the model
 against an ordered list of kernel libraries: first one that matches an op wins. `--kernels
-mylib,libref` states that order. With no list, the loader orders what it finds and puts a
-library that declares itself a reference implementation last.
+mylib,libref` names the libraries to use and their order; a library it leaves out is not loaded.
+With no list, every library found loads, and the loader puts one that declares itself a reference
+implementation last.
 
 Three ship with the tree:
 
 | library | |
 |---|---|
-| `libr4d` | the device library: AMD RDNA4 (`gfx12xx`). Paged and dense attention, gated delta net, P2P all-reduce, skinny and tiled quantised GEMM, rotate-and-quantise fusions. Built when ROCm is present and the build targets a `gfx12` card |
+| `libr4d` | the device library: AMD RDNA4 (`gfx12xx`). Paged and dense attention, gated delta net, all-reduce over P2P or a host-memory mailbox, skinny and tiled quantised GEMM, rotate-and-quantise fusions. Built when ROCm is present and the build targets a `gfx12` card |
 | `libref` | every op naively and generically. The last-resort fallback **and** the correctness oracle `rad-kbench` measures against |
 | `libavx` | the host library: the same vocabulary in hand-written x86 SIMD, dispatched by CPU feature at load. Serves every op placed on the host, the n-gram embedding's gather among them. Built on x86-64 |
 
@@ -250,6 +253,24 @@ skipped and a short one is continued. It also skips duplicate weight formats —
 `.safetensors` it will not also pull the `.bin`, the ONNX export and the GGUF.
 
 Set `HF_TOKEN` for a gated or private repo. `HFGET_JOBS` sets concurrency (default 4).
+
+A complete fetch records each file's content key (its LFS sha256, or the size of a small file) in
+`.hfget-manifest`, so the next run also fetches a file that changed at the same size. The free-space
+check counts only what is still to fetch.
+
+**The server can do this itself.** `--model` takes a repo id where it would take a path:
+
+```sh
+radiance --model StillDeadcode/minicpm5-2b-fp8 --port 8000
+```
+
+It runs the same script (installed beside the binary, in `libexec/radiance/`) into
+`--download-dir/<owner>/<name>` before bring-up, then serves the one `.rad` at the repo's top level,
+or the directory as a checkpoint (§3.4) when it holds none. A repo with several containers is
+refused by name; pass the file. Every start checks the hub and fetches what changed. A start that
+cannot read the listing, or whose update does not fit, serves the copy a complete earlier fetch
+left and says so; a transfer that fails part-way stops startup. A path that exists is always a
+path, and a name ending in `.rad`, `.safetensors`, `.gguf` or `.json` is never looked up.
 
 ### 3.2 Convert it
 
@@ -306,10 +327,49 @@ rad-convert $SRC -o out.rad --draft-model ~/models/openbmb/MiniCPM5-2B-DSpark
 
 # Re-quantise some weights and copy the rest from an earlier container
 rad-convert $SRC -o new.rad --recipe new.recipe --reuse old.rad
+
+# A bf16 Qwen3.8-27B -- the base release or a finetune of it -- as Qwen's block fp8: the recipe
+# writes the linears, and --set states the format, which is what selects the fp8 plugin
+rad-convert ~/models/ukisai/Swift-1.5-Qwen3.8-27b -o swift-27b-fp8.rad \
+    --draft-model ~/models/z-lab/Qwen3.8-27B-DFlash2 --recipe data/recipes/q38-27b-fp8block-df2.recipe \
+    --set quantization_config.quant_method=fp8 --set quantization_config.fmt=e4m3 \
+    --set "quantization_config.weight_block_size=128 128" --set quantization_config.activation_scheme=dynamic
 ```
+
+A checkpoint directory's `model.safetensors.index.json` decides which shard each tensor is read
+from. A finetune that changed only some tensors can be assembled from them and the base model: its
+changed tensors in shards of their own, links to the base model's shards for the rest, and an index
+that points each name at its copy. A name two shards hold that no index entry settles is refused.
 
 The conversions of record live in `scripts/convfn.sh` and `scripts/convdspark.sh`, with their
 recipes in `data/recipes/`.
+
+**A release someone else already quantised is read as it ships.** Two forms are imported weight
+by weight, so their quantised linears need no recipe rule:
+
+| `quantization_config` | read as | |
+|---|---|---|
+| `quark`, MXFP4 weights (fp4, per_group 32, e8m0) | `fp4_e2m1*e8m0[1x32]` | byte for byte: the same codes and exponents. A checkpoint of this form is also served as it stands (§3.4) |
+| `auto-round` with `packing_format: auto_round:auto_gptq`, and `gptq` (v1) | `i4*bf16[1x128]` or `i8*bf16[1x128]` | the GPTQ-packed codes transposed and made signed, the f16 scales rounded to bf16. Symmetric, group 128 or a multiple of it (per channel included), no act-order. Convert-time only, because the scales are not served as shipped |
+
+The width is read per tensor, so a release mixing int4 experts with int8 projections imports both.
+What an import cannot read — an asymmetric zero point, an act-order index, a group under 128 — is
+refused by name at the weight. The release's `quantization_config` names the tool, not a served
+form, so it is kept in the container as `imported_quantization_config.*`, and the model is served by
+its family's quantised plugin (`qwen35_fp8` for Qwen3.8-27B; `qwen4exp_fp8` for Flash-Next).
+
+A weight the architecture declares in another form than the release holds still takes a rule: the
+recipe dequantises the import exactly and quantises from that. The two recipes of record:
+
+```sh
+# AMD's Quark AWQ-MXFP4 Qwen3.8-27B with the DFlash2 drafter
+rad-convert ~/models/amd/Qwen3.8-27B-Quark-AWQ-MXFP4 --draft-model ~/models/z-lab/Qwen3.8-27B-DFlash2 \
+    --recipe data/recipes/q38-27b-quark-mxfp4-df2.recipe -o q38-27b-quark-mxfp4-df2.rad
+
+# An AutoRound int4 Qwen3.8-Flash-Next: its experts imported, its int4 projections made int8
+rad-convert ~/models/ukisai/Swift-1.5-Qwen3.8-Flash-Next-W4A16-AutoRound \
+    --recipe data/recipes/qwen4exp-autoround-i8-hc8m.recipe -o swift-autoround.rad
+```
 
 ### 3.3 Look at what you built
 
@@ -402,46 +462,58 @@ radiance --model m.rad --debug-placement    # just the placement plan
 
 ### 4.3 Memory: how the card gets split
 
-The card is split into **resident weights** and the **paged KV pool**. You can state the split
-outright:
+The card is split into **resident weights** and the **paged KV pool**, and the engine derives the
+split from the card and the model; no flag states either pool. What you move are its inputs:
+`--gpu-headroom-mib` leaves card space alone, `--max-model-len` and `--max-num-seqs` bound the
+cache, and `--host-pool-mib` decides which experts must stay on the card. The startup receipt
+prints every term. On a machine with no visible card (the host backend) half of RAM stands in for
+the card and is split the same way; the weights pool is then host memory, holding the weights a
+host kernel cannot read where the container stores them.
 
-```sh
-radiance --model m.rad --vram-weights-mib 24000 --vram-kv-mib 6000
-```
+The non-expert weights come off the top of what is claimed. The rest — the `elastic` line of the startup receipt — is shared by
+the expert slab and the KV cache, and no flag divides it:
 
-or let the engine derive it from the card and tell it only the ratio:
+- **The cache lends** under `--placement auto` or `expert_tiered`, without `--deterministic`, on a
+  device with virtual memory management. The experts keep on the card exactly what the pinned host
+  pool (`--host-pool-mib`) cannot hold, plus one expert unit of packing slack; they have nowhere
+  else to be. The cache takes everything else, up to what it could ever address
+  (`--max-num-seqs` x `--max-model-len`), and every block no live request holds is lent back to the
+  expert slab in place. The prefill staging region comes out of the cache's side.
+- **Without a lender** — `--deterministic`, a stated `--placement all_vram` or `layer_offload`, or
+  no virtual memory management — a block the cache does not use would sit empty, so the experts
+  come first and the cache keeps one `--max-model-len` sequence.
 
-```sh
-radiance --model m.rad --expert-vs-cache-ratio 0.82
-```
+The cache never gets less than one `--max-model-len` sequence, and when both sides fit, both are
+whole. With a lending cache, `--host-pool-mib` is what moves the split: a larger pool takes experts
+off the card and gives the cache more.
 
-`--expert-vs-cache-ratio` is the **weights** share of what is claimed. 0.75 (the default) gives
-three quarters to weights and a quarter to KV.
+**An uneven world re-splits its cheaper ranks.** The split above is worked out once, for the rank
+whose cache costs most, and one block table serves every rank. Where a rank's cache costs less per
+token -- an attention-zero rank at `--tp 3` keeps no attention cache -- it gets, under
+`expert_tiered`, a KV pool that pages exactly the common token count and the
+difference in its weights pool, up to every one of its weights resident; the startup log names the
+rank and both sizes (`kv: rank N's cache costs ...`). It holds with or without a lending cache:
+under `--deterministic`, or on a device without virtual memory management, the bytes that rank
+would never page go to its experts all the same. A rank whose cache costs as much per token as the dearest
+rank's is never re-split -- which at `--tp 2` and `--tp 4` is every rank. A rank that costs less and
+keeps the common split says why on the same `kv: rank N's cache costs ...` line. Every rank still
+allocates its whole `--host-pool-mib`, a re-split rank whose weights all fit on the card included,
+and that rank's log says its pinned host pool holds no weights ([`TP3.md`](TP3.md) §1).
 
-**This flag decides whether multi-turn works, which is more than the split it names.** The KV side
-is not only concurrency: prefix caching holds a finished sequence's blocks so the next turn can
-reuse them. When the pool cannot hold the *live sessions*, the cache drops prefixes the next turn
-wanted and that turn re-prefills its whole context. At long contexts that is two orders of magnitude
-of time-to-first-token, bought back for a fraction of a percent of the decode step.
-
-Measured on Qwen3.8-Flash-Next at a 200K context, two ~184K-token sessions, byte-identical text:
-
-| ratio | turn 1 | turn 2 | prefix hit |
-|---|---|---|---|
-| 0.87 | 207.4 s | 173.0 s | 0.0% |
-| 0.82 | 227.7 s | **3.0 s** | 99.0% |
-
-Same model, same prompts. The only difference is whether the pool could hold both sessions. 57x on
-the second turn, paid for with ~10% on the cold first turn and ~1.4% of the decode step — experts
-lose 5% of the elastic pool and the MoE GEMM is residency-bound.
-
-The cliff is sharp and it is worth knowing where: at this shape 0.84 is **not** enough (49.7% hit,
-one of the two sessions), and watching `kv_util` finds it — between 0.75 and 0.81 of the pool the
-hit rate falls from 80.7% to 49.4%.
+**The cache's size decides whether multi-turn works.** The KV side is not only concurrency: prefix
+caching holds a finished sequence's blocks so the next turn can reuse them. When the pool cannot
+hold the *live sessions*, the cache drops prefixes the next turn wanted and that turn re-prefills
+its whole context. At long contexts that is two orders of magnitude of time-to-first-token.
+Measured on Qwen3.8-Flash-Next at a 200K context with two ~184K-token sessions and byte-identical
+text, the second turn took 173.0 s at a 0.0% prefix hit with a pool that could not hold both
+sessions, and 3.0 s at 99.0% with one that could. The fall-off is sharp, and `kv_util` shows a
+pool approaching it.
 
 To size it yourself: work out what a token of context costs across **all** paged groups for your
 model (the startup log prints this), multiply by the context you actually serve, multiply by the
-sessions you want live at once, and give the KV side at least that.
+sessions you want live at once, and compare that with the cache the receipt reports. The cache
+already has everything the experts can do without; a larger `--host-pool-mib` (RAM permitting) or
+`--kv-cache-dtype fp8` gives it more.
 
 Worked, on Qwen3.8-Flash-Next: two paged groups share one token axis — `kv_attn` at 26.00 KiB and
 `kv_qsa_bkey` at 3.25 KiB per 4-token block — so a token of context costs **7.32 KiB**, and a
@@ -468,7 +540,7 @@ Related flags:
 --gpu-headroom-mib 96      # VRAM left unclaimed on every card
 --kv-cache-dtype fp8       # halve what a token of context costs (a real quantisation)
 --host-pool-mib 8192       # pinned host tier for weights
---embedding-placement ram   # the token embedding off the card (below)
+--embedding-placement vram  # keep the token embedding on the card (below)
 --ngram-placement ram       # an n-gram table in RAM instead of read from disk (below)
 --weights-disk-tier       # stream what fits neither from the container; needs O_DIRECT
 ```
@@ -478,25 +550,27 @@ never the whole table, so a tier below the card serves them at little or no cost
 
 | | `vram` | `ram` | `disk` |
 |---|---|---|---|
-| `--embedding-placement` | on the card, with the other weights | the pinned host pool, read over the link in place | refused |
+| `--embedding-placement` | on the card, with the other weights | pinned host memory of its own, read over the link in place (the default) | refused |
 | `--ngram-placement` | on the card, every card holding all of it | a copy in RAM made at load, read by the card over the link | read from the container through a row cache |
 
-Both default to `auto`, the fastest tier that has room once every other weight is placed. Startup
-prints what each resolved to and why. A tier the flag names that cannot be honoured stops the
-server with the reason; nothing falls back quietly.
+The embedding defaults to `ram`; the n-gram table defaults to `auto`, the fastest tier that has
+room once every other weight is placed. Startup prints what each resolved to and why. A tier the
+flag names that cannot be honoured stops the server with the reason.
 
 **The token embedding** is the largest model-level weight a dense model has -- 248320 x 5120 in bf16
-is 1.18 GiB a card at `--tp 2`. With `ram` it is placed in the pinned host pool before any strategy
-runs and the lookup reads it over the link in place, so it costs no VRAM and the KV pool gets its
-share. The pool must hold it (`--host-pool-mib`, every rank its own shard). `auto` keeps it on the
-card unless the card cannot hold the other weights with it, or a derived KV pool could then not
-hold one `--max-model-len` sequence; then it takes `ram` if the host pool can hold it. The table is
-found by what reads it: a model-level weight only `embed_lookup` reads. A head tied to it is read by
-a GEMM too and is never moved, since it would stream whole every step. `disk` is refused: the lookup
-writes activations the card reads, and a host kernel reading the container cannot write them.
+is 1.18 GiB a card at `--tp 2`. By default (`ram`) it is pinned in host memory of its own, every
+rank its own shard, on top of `--host-pool-mib` -- the experts' pool keeps all of that -- and the
+lookup reads a step's rows over the link in place, so the table costs no VRAM and the KV pool and
+the experts get its share. The table is found by what reads it: a model-level weight only
+`embed_lookup` reads. A head tied to it is read by a GEMM too and is never moved, since it would
+stream whole every step, so such a model keeps it on the card; so does a host that cannot pin it
+(available memory and memory cgroups, after the pools, with 4 GiB to spare). Startup says which
+and why. Naming `ram` turns either case into a refusal; `vram` keeps the table on the card.
+`disk` is refused: the lookup writes activations the card reads, and a host kernel reading the
+container cannot write them.
 
 ```sh
-radiance --model m.rad --tp 2 --host-pool-mib 1280 --embedding-placement ram
+radiance --model m.rad --tp 2 --embedding-placement vram   # the table on the cards
 ```
 
 **An n-gram table** (Qwen3.8-Flash-Next's is 47.7 GiB) is read a few rows a token, which is why it
@@ -544,16 +618,18 @@ run to pay for cache nobody is using.
 
 What it leans on is `--gpu-headroom-mib`. That reserve is what the card keeps for allocations
 this engine does not make — chief among them a kernel's code object, which HIP loads on the
-kernel's *first launch*, not at startup. A deployment whose budget settles *below* its stated
-headroom has already spent it, and the slab growing into what is left collides with the first
-kernel that has never run: a draft head's, a sampler chain's, whatever the early requests did not
-reach. It fails its load and faults inside the HIP runtime, which arrives as a segfault in a
-kernel that is correct, on a server that had been serving fine.
+kernel's *first launch*, not at startup. A card with too little of it left collides with the
+first kernel that has never run: a draft head's, a sampler chain's, whatever the early requests
+did not reach. It fails its load and faults inside the HIP runtime, which arrives as a segfault in
+a kernel that is correct, on a server that had been serving fine.
 
-Startup measures that shortfall and holds it back on top of the reserve, so a run that did not
-quite keep its headroom is safe rather than fatal — but it is costing you the VRAM twice. Raise
-`--gpu-headroom-mib` past the number startup names, so the budget resolver sees it and the expert
-plane is sized against it instead of trimmed afterwards.
+Startup checks what is left once everything is allocated (`card N settled at ... free`). Memory
+taken after the budget read the card — another process on it, such as a desktop, or a driver
+allocation — comes out of the headroom, and the line says how much. It warns only when the room
+left for first launches is under the 96 MiB the engine allows for its own, and then names the
+`--gpu-headroom-mib` value that clears it: what is left rises one for one with the flag, so that
+value is a fixed point. A larger headroom that lost part of itself to another process is reported
+on the INFO line and not warned.
 
 What the engine itself allocates after the card is read is charged before the split, so it never
 comes out of the headroom: the step staging, the KV tiers' copy staging, and its hardware queues.
@@ -564,8 +640,7 @@ holds at that price.
 ### 4.4 Long context
 
 ```sh
-radiance --model m.rad --max-model-len 200000 --kv-cache-dtype fp8 \
-         --expert-vs-cache-ratio 0.82 --max-num-seqs 8
+radiance --model m.rad --max-model-len 200000 --kv-cache-dtype fp8 --max-num-seqs 8
 ```
 
 `--max-model-len` does not reserve anything per request — it sets the worst case the pool is sized
@@ -584,11 +659,10 @@ per sequence whether it is used or not:
 
 - **Recurrent state.** On a hybrid model every sequence owns its delta-net state, and with
   speculation two copies of it. Qwen3.8-Flash-Next keeps 54 MiB a copy on each card, so 32
-  sequences take 3.4 GiB of the cache share before a single token is cached. At
-  `--expert-vs-cache-ratio 0.82` the attention cache then holds about 116K tokens, less than one
-  200K request, and startup warns that a longer one would be refused; 0.78 brings it back, and the
-  experts it moves off the card cost single-stream decode about 15%. The 27B in bf16 lands at
-  117K the same way. The 27B in FP8 holds 2.8 full-length sessions at 32, the 35B-A3B ten.
+  sequences take 3.4 GiB of the cache share before a single token is cached. The 27B in bf16,
+  with no experts to give way, then holds about 117K tokens of attention cache, less than one 200K
+  request, and startup warns that a longer one would be refused. The 27B in FP8 holds 2.8
+  full-length sessions at 32, the 35B-A3B ten.
 - **Block tables.** The step batch's tables are carved for every sequence at the full context.
   They are charged to the VRAM budget (`step staging` in the startup receipt), so they come out of
   the cache share and not out of `--gpu-headroom-mib`.
@@ -700,6 +774,42 @@ error that says so rather than being quietly ignored.
 
 When you measure speculation, **measure step time, not tokens per second.**
 
+A drafter with a sliding window over its own cache (DFlash2) keeps that cache outside the prefix
+cache, so a prefix hit leaves it with nothing to attend to for the cached part of the prompt, and
+it cannot draft until its window has slid past the hit. On the follow-up turn of a chat that is
+most of the reply. Such a hit is therefore ended one drafter window before the end of the prompt,
+at a checkpoint: the window is recomputed, which costs that much prefill, and the drafter drafts
+from the first token. The reply is the same either way. A hit whose nearest checkpoint below that
+point would give back more than two windows is kept whole. `radiance:draft_refills_total` counts
+the hits ended early and `radiance:draft_refill_tokens_total` the tokens they recomputed.
+
+**One depth for every request is a compromise; `--draft-window adaptive` lets the text decide.**
+Acceptance depends on the text: code and JSON keep accepting deep into the window, prose and
+summaries fall off after a position or two. With the adaptive window, `--num-speculative-tokens` is
+the ceiling and the engine keeps a smoothed acceptance per draft position for every sequence:
+
+```sh
+radiance --model m.rad --num-speculative-tokens 6 --draft-window adaptive
+```
+
+A serial draft head runs as many rounds as the deepest window in the step, so the depth is chosen
+for the step, not for one sequence: each step's head depth is the one that maximises the tokens all
+its sequences are expected to emit over what such a step costs. The cost is measured as the server
+runs — the time of every decode step, by its depth and by how many sequences it carried — so there
+is nothing to enter; a depth not yet measured is priced from the nearest one that was. Under that
+depth each sequence stops at the first draft that would be emitted — it and every draft before it
+accepted — less than one time in ten, so a prose reply beside a code reply does not pay verify rows
+for drafts nobody takes. The depth moves only after eight steps and for a two-percent gain, because
+every new window is a new pass shape and a new recording. A new sequence starts from what the
+sequences before it finished on, each counted once.
+
+The adaptive window is the serial draft head's policy. With a block drafter, with prompt lookup
+alone, or with speculation off the window stays fixed, and the server says so at startup. Prompt
+lookup proposals made when the head declines are counted in the acceptance metrics but do not move
+the head's window. At temperature 0 the text is that of a fixed depth wherever fixed depths agree
+with each other; above 0 it is distribution-exact. `radiance:draft_depth_adaptive` and
+`radiance:draft_verify_depth_total` (§6.3) show where the windows stand. The default is `fixed`.
+
 ### 4.7 Two cards
 
 ```sh
@@ -715,12 +825,13 @@ which is why it is a named flag and not a heuristic.
 `--tp-wire-min-kb` is the floor below which messages are still served exactly — 128 KiB leaves
 single-sequence decode exact and compresses prefill, which is where the win is.
 
-At four ranks `wht6` selects a different lossy wire with the same floor: tiered int8 over a
-two-shot all-reduce, both hops quantised. Eight ranks have no lossy wire, and `--tp 8 --tp-wire
-wht6` stops at startup naming the all-reduce it found no kernel for. The exact wire at four and
-eight ranks is one-shot up to 1 MiB a message and two-shot above it, which sends
-2·(ranks−1)/ranks of the message per rank instead of (ranks−1) times it; the two produce the same
-bits.
+At three and four ranks `wht6` selects a different lossy wire with the same floor: tiered int8
+over a two-shot all-reduce, both hops quantised (at three the shards are whole 32-element groups,
+one group uneven where the message does not divide). Eight ranks have no lossy wire, and
+`--tp 8 --tp-wire wht6` stops at startup naming the all-reduce it found no kernel for, and
+`--tp-wire exact`. The exact wire at three, four and eight ranks is one-shot up to 1 MiB a message
+and two-shot above it, which sends 2·(ranks−1)/ranks of the message per rank instead of
+(ranks−1) times it; the two produce the same bits.
 
 On a model with a gated residual (Qwen3.8-Flash-Next) the all-reduce rides inside the residual's
 write, with the MoE gather in front of it. At two ranks that holds on either wire: the rotated
@@ -732,13 +843,25 @@ the decode and verify steps — up to `--max-num-seqs` × (1 + `--num-speculativ
 prefill chunk, and a message that goes out on the tiered-int8 wire, runs the unfused chain, where
 the all-reduce's own size choice between one-shot and two-shot applies.
 
-**The cards must reach each other's memory directly** (peer to peer, P2P). The all-reduce
-kernels push into the other card's memory. At launch radiance asks the driver, for every pair of
-the cards it will use, whether that works, and logs the answer. When some pair cannot, those
-kernels are not selected, and startup stops naming `device.p2p` instead of the first all-reduce
-faulting or hanging. Whether P2P works is decided by the platform: the IOMMU setting, the PCIe
-topology, and whether the cards sit behind a switch that allows peer traffic. The startup line
-names the pairs that failed.
+**Cards that cannot reach each other's memory still serve.** The all-reduce kernels normally push
+into the other card's memory directly (peer to peer, P2P). At launch radiance asks the driver,
+for every pair of the cards it will use, whether that works, and logs the answer. Whether it does
+is decided by the platform: the IOMMU setting, the PCIe topology, and whether the cards sit behind
+a switch that allows peer traffic. When some pair cannot, the same kernels run with their
+exchange buffers in pinned host memory instead: every card writes its share to host RAM over its
+own link and reads the others' back the same way, and no card touches another card's VRAM. The
+startup line names the pairs that failed, and the selection report names the `_host` rows that
+took the collectives. The results are the same bytes either way; the cost is a message crossing
+two links instead of one. On two R9700s on PCIe 4.0 that cost is within run-to-run noise for
+decode, at one stream and at four, and 2–10% on a 23.6K-token prefill, because there the peer
+link is no faster than the host link. A machine whose cards reach host memory over a narrower
+link than they reach each other pays more.
+
+`--p2p` overrides the driver's answer. `off` takes the host-memory path even where the driver
+reports peer access, for a board where peer traffic is broken or slow while the driver still says
+it works. `on` takes the peer-to-peer kernels and stops at startup, naming the pairs, if the driver
+refuses any of them, so a deployment measured on P2P never quietly serves on host memory. `auto`,
+the default, trusts the driver.
 
 ### 4.8 Finished conversations: copied to host, VRAM given up on demand
 
@@ -763,18 +886,21 @@ radiance --model m.rad \
     --prefix-cache-disk-mib 65536 --prefix-cache-dir /var/cache/radiance
 ```
 
-- `--prefix-cache-host-mib N` — **this is the switch.** Without a size, nothing is copied. Part of
-  it goes to linear-state snapshots on a hybrid model; startup says how many. Size it for the
-  conversations you expect to come back: one that does not fit comes back from disk instead.
+- `--prefix-cache-host-mib N` — **this is the switch.** Without a size, nothing is copied. It holds
+  attention blocks only; a hybrid model's linear-state snapshots are in host memory already, in the
+  `--checkpoint-slots` store. Size it for the conversations you expect to come back: one that does
+  not fit comes back from disk instead.
 - `--prefix-cache-disk-mib N` — the disk tier's size. Everything that reaches host memory is
-  written here too, so it sees the same bytes the host tier does.
+  written here too, snapshots included, so a full snapshot store detaches its least recently used
+  snapshot instead of losing it.
 - `--prefix-cache-dir DIR` — where the disk tier lives. **Not `--weights-disk-tier`**, which is about
   *weights*. The disk tier holds conversation content unencrypted.
 - Recovering a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
-On a hybrid model this includes the recurrent state, not just the attention blocks — restoring the
+On a hybrid model the recurrent state matters as much as the attention blocks — restoring the
 blocks alone leaves the session re-running every linear layer over its whole transcript, which
-every hit-rate counter reports as a hit. `/sessions` shows what is stored, where, and whether the
+every hit-rate counter reports as a hit. The snapshots never take VRAM: each is copied to host
+memory after the step that produced it and back before the step that resumes from it. `/sessions` shows what is stored, where, and whether the
 linear half is being served.
 
 ### 4.9 What a request that leaves a field out gets
@@ -853,6 +979,24 @@ refuses is a warning at startup: requests that send their own effort still work.
 radiance --model m.rad --reasoning-effort medium
 ```
 
+**The template's set is probed at startup** by rendering each of `low`, `medium`, `high`, `xhigh`
+and `max`, and startup names the ones it takes. `/server_info` publishes them as
+`capabilities.reasoning_efforts` (with `none` and `minimal`, which are the server's own; `null`
+when the template takes any word). A request outside the set gets a 400 with `param:
+"reasoning_effort"`, `code: "unsupported_value"` and the set in `error.supported`, rather than the
+template's traceback.
+
+**`--reasoning-effort-map FROM=TO,...`** rewrites a request's effort before the template sees it,
+for a client that always sends a word of OpenAI's ladder. Qwen3.8 has no `high`, so:
+
+```sh
+radiance --model m.rad --reasoning-effort-map high=xhigh
+```
+
+It applies to both spellings (`reasoning_effort` and `chat_template_kwargs.reasoning_effort`), and
+before `none` and `minimal` are read, so `minimal=low` keeps thinking on. A `TO` the template
+refuses stops startup.
+
 **`--thinking-token-budget N`** caps the reasoning instead of its depth. At N tokens inside the
 reasoning block the block is closed, by masking the next position to its end token
 (`</think>`), and the answer follows. This makes a client's `max_tokens` buy an answer, where
@@ -874,9 +1018,10 @@ one line naming each one the command line moved.
 
 | flag | |
 |---|---|
-| `--model PATH` | the `.rad` container, or a checkpoint served as it stands (§3.4) (**required**) |
+| `--model PATH` | the `.rad` container, a checkpoint served as it stands (§3.4), or a Hugging Face repo id fetched before startup (§3.1) (**required**) |
+| `--download-dir DIR` | where a repo id is fetched to. Default `$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf` |
 | `--radiance-home DIR` | where `kernels/` and `architectures/` live |
-| `--kernels LIST` | kernel plugin hierarchy, comma-separated, first wins |
+| `--kernels LIST` | the kernel libraries to use, comma-separated, first wins; a library not named is not loaded. Default: every library found |
 
 **Batch shape**
 
@@ -885,18 +1030,16 @@ one line naming each one the command line moved.
 | `--max-num-batched-tokens N` | 8192 | largest token count one step may carry |
 | `--max-num-seqs N` | 256 | largest number of sequences one step may carry |
 | `--max-model-len N` | 0 | context bound; 0 takes the model's training context |
+| `--rope-scaling SPEC` | — | `yarn:FACTOR[:ORIG]`: static YaRN over the container's own rotary keys, no reconvert; `none` takes a checkpoint's YaRN off ([YARN.md](YARN.md)) |
 
 **Memory**
 
 | flag | default | |
 |---|---|---|
 | `--gpu-headroom-mib N` | 96 | VRAM left unclaimed on every card |
-| `--expert-vs-cache-ratio R` | 0.75 | weights share of what is claimed |
-| `--vram-weights-mib N` | derive | the resident weight slab |
-| `--vram-kv-mib N` | derive | the paged KV pool |
 | `--kv-cache-dtype T` | bf16 | `bf16` or `fp8` |
 | `--host-pool-mib N` | 0 | pinned host tier (weights) |
-| `--embedding-placement WHERE` | auto | `auto`, `vram` or `ram`: the token embedding on the card or in the pinned host pool, read in place; `disk` is refused. See §4.3 |
+| `--embedding-placement WHERE` | ram | `ram` or `vram`: the token embedding pinned in host memory beside `--host-pool-mib` and read in place, or on the card. See §4.3 |
 | `--ngram-placement WHERE` | auto | `auto`, `vram`, `ram` or `disk`: an n-gram table on the card, as a copy in RAM made at load and read by the card, or read from the container. See §4.3 |
 | `--weights-disk-tier` | off | read weights that fit neither VRAM nor the host pool from the container (O_DIRECT); routed experts a layer at a time |
 
@@ -915,7 +1058,7 @@ one line naming each one the command line moved.
 | `--placement MODE` | auto | `all_vram`, `layer_offload`, `expert_tiered`, `auto` |
 | `--deterministic` | off | pin placement to the loader's plan, so the resident set cannot change under the heat engine |
 | `--checkpoint-interval N` | 2048 | linear-attention state checkpoint interval, in tokens |
-| `--checkpoint-slots N` | 8 | linear-state snapshots the server may hold at once, **in total**, not per sequence. A cap, not a charge: slots are backed as they are taken, so unused ones cost no VRAM. Raising it trades addressable context, since the range comes out of the KV pool |
+| `--checkpoint-slots N` | 8 | linear-state snapshots the server may hold at once, **in total**, not per sequence. They live in pinned host memory, not VRAM: one slot is a snapshot of every rank's shard (113 MB on Flash-Next at `--tp 2`), allocated at startup. A snapshot is copied off the card after the step that produced it and back before the step that resumes from it. With a disk tier a full store detaches its least recently used snapshot to disk instead of losing it |
 | `--checkpoint-policy NAME` | geometric-backoff | also `tip-only`, `keep-all` |
 | `--no-prefix-cache` | — | disable prefix caching |
 
@@ -926,12 +1069,14 @@ one line naming each one the command line moved.
 | `--tp N` | 1 | tensor-parallel ranks |
 | `--tp-wire MODE` | exact | `exact` or `wht6`, the lossy wire (§4.7) |
 | `--tp-wire-min-kb N` | 128 | smallest all-reduce the lossy wire is used for |
+| `--p2p MODE` | auto | `auto` asks the driver, `on` requires peer access, `off` exchanges through host memory (§4.7) |
 
 **Speculation**
 
 | flag | default | |
 |---|---|---|
-| `--num-speculative-tokens N` | auto | speculative window; 0 disables |
+| `--num-speculative-tokens N` | auto | speculative window; 0 disables. The ceiling under `--draft-window adaptive` |
+| `--draft-window MODE` | fixed | `fixed` drafts N every step; `adaptive` follows each sequence's acceptance and the measured step cost, serial draft heads only (§4.6) |
 | `--draft-model PATH` | — | **not implemented** — merge at convert time |
 
 **Server**
@@ -940,7 +1085,7 @@ one line naming each one the command line moved.
 |---|---|---|
 | `--host ADDR` | 0.0.0.0 | listen address |
 | `--port N` | 8000 | listen port |
-| `--api-key KEY` | — | require `Authorization: Bearer KEY` on every request but `/health`, `/ping` and the dashboard page (§6.6) |
+| `--api-key KEY` | — | require `Authorization: Bearer KEY` or `X-Api-Key: KEY` on every request but `/health`, `/v1/health`, `/ping` and the dashboard page (§6.6) |
 | `--served-model-name NAME` | container's name | the model id `/v1/models` lists, the metrics carry and a response names when its request named none. A request may name any model; the one loaded serves it |
 | `--mm-max-patches N` | auto | patches one vision-encoder pass carries, and so the largest image (a patch is 16x16 pixels). `auto` is 16384 when the container carries a vision tower; 0 serves text only and keeps the tower off the card |
 | `--override-chat-template PATH` | container's | a Jinja chat template file served in place of the one the container carries. The reply format (reasoning markers, tool calls) is derived from it too, unless the architecture plugin declares one. An unreadable or empty file stops startup |
@@ -972,6 +1117,7 @@ that names the field wins.
 | `--max-stop-strings N`, `--max-stop-bytes N` | 64, 4096 | how many stop strings a request may send, and how long each may be |
 | `--chat-template-kwargs JSON` | — | variables for the chat template on every chat request; a JSON object or `@FILE`, repeatable |
 | `--reasoning-effort S` | template's own | default `reasoning_effort` for chat |
+| `--reasoning-effort-map MAP` | — | `FROM=TO,...`: a request's `reasoning_effort` rewritten before the template sees it; `TO` is checked at startup |
 | `--thinking-token-budget N` | none | default `thinking_token_budget` for chat: the reasoning block is closed at N tokens |
 | `--reasoning-format MODE` | auto | `auto` returns reasoning as `reasoning_content`; `none` leaves it inline in `content` |
 
@@ -984,7 +1130,8 @@ for a model that takes no images or video.
 | `--video-min-pixels N`, `--video-max-pixels N` | container's | the same for a video's sampled frames together |
 | `--video-fps F` | container's, else 2 | frames sampled per second of video |
 | `--video-min-frames N`, `--video-max-frames N` | container's, else 4 and 768 | the fewest and most frames sampled from a video |
-| `--video-max-frame-tokens N` | container's, else 768 | the most prompt tokens one frame may become; 0 is no cap |
+| `--video-max-frame-tokens N` | container's, else 768 | the most prompt tokens one frame may become; 0 is no cap. A token-budget processor (Gemma 4's) takes 70, 140, 280, 560 or 1120 |
+| `--image-tokens N` | container's | a token-budget processor's image budget (Gemma 4's: 70, 140, 280, 560, 1120); a request's `image_tokens` overrides it. The pixel-band flags are refused on such a model |
 | `--max-source-pixels N` | 67108864 | the largest image or frame the decoder accepts, before any resize |
 
 **Quality measurement** — instead of serving; see [TOOLS.md](TOOLS.md#the-kl-mode)
@@ -1017,16 +1164,21 @@ for a model that takes no images or video.
 | | |
 |---|---|
 | `POST /v1/chat/completions` | chat, with tools, reasoning and streaming |
-| `POST /v1/messages` | the same generation in Anthropic's wire — the Messages API, for the clients that speak it. See §5.10 |
 | `POST /v1/completions` | raw text completion |
 | `POST /v1/embeddings` | needs a model with an embedding head, else 501 |
-| `GET /v1/models`, `/v1/models/:id` | what is loaded |
-| `GET /health`, `/ping`, `POST /ping` | liveness |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, for Claude Code and the Anthropic SDKs — §5.9; what the clients carry, §5.11 |
+| `POST /v1/responses`, `POST /v1/responses/input_tokens` | OpenAI's Responses API, for Codex and the OpenAI SDKs' `responses` client — §5.9 |
+| `POST /completion`, `/completions`, `POST /infill` | llama-server's native completion and fill-in-the-middle, for llama.vim, llama.vscode and the clients built on llama-server's own API — §5.9 |
+| `GET /v1/models`, `/v1/models/:id` | what is loaded, with `max_model_len` (the context it serves) and `root` (the `--model` path), as vLLM reports them, and `capabilities` (the same object `/server_info` reports); `:id` answers the entry itself, as OpenAI's retrieve does |
+| `GET /health`, `/v1/health`, `/ping`, `POST /ping` | liveness |
 | `GET /load` | current load |
 | `GET /version` | server version |
+| `GET /props` | llama-server's props for the clients built against it: `n_ctx`, `total_slots`, `modalities`, `model_path`, the chat template and its capabilities, `bos_token`/`eos_token`, and the request defaults under llama-server's names |
+| `POST /apply-template` | the prompt a chat request renders to, as llama-server answers it |
+| `POST /v1/chat/completions/input_tokens` | how many tokens that prompt is |
 | `GET /server_info` | the whole configuration of the running engine |
 | `GET /metrics` | Prometheus |
-| `POST /tokenize`, `POST /detokenize` | |
+| `POST /tokenize`, `POST /detokenize` | vLLM's shape (`prompt` or `messages` in, `prompt` out) and llama-server's (`content` in and out, `with_pieces`) |
 | `GET /get_tokenizer_info` | |
 | `POST /reset_prefix_cache` | drop every cached prefix |
 | `GET /` or `/dashboard` | the web dashboard |
@@ -1034,7 +1186,9 @@ for a model that takes no images or video.
 
 Method spellings follow vLLM's, including the ones that look odd: `/tokenize` is POST because its
 input is a body, and `/ping` answers both GET and POST because different load balancers send
-different ones.
+different ones. As llama-server does, `/chat/completions`, `/embeddings` and `/models` answer without the `/v1`
+too, for a client configured with the bare host as its base URL -- and `/completions` without it is
+llama-server's native completion, as it is there. A path nothing serves is a JSON 404.
 
 A text prompt to `/v1/completions`, `/v1/embeddings` or `/tokenize` reads the model's control
 tokens as tokens, as vLLM and llama.cpp do: a client that renders its own chat template can send
@@ -1168,7 +1322,8 @@ grammar: this model's chat template produced no grammar for it, so the constrain
 be enforced
 ```
 
-That is the refused-not-ignored rule (§5.8) doing its job: an unconstrained 200 would leave you
+That is §5.8's rule doing its job -- a field that would change the answer is honoured or
+refused, never dropped: an unconstrained 200 would leave you
 parsing free prose against a schema you were told was enforced. `/v1/completions` has no template
 in the way, so the same grammar works there — which is why the example above uses it.
 
@@ -1189,9 +1344,54 @@ curl -s http://localhost:8000/tokenize -H 'Content-Type: application/json' \
 
 curl -s http://localhost:8000/detokenize -H 'Content-Type: application/json' \
   -d '{"tokens":[15339,1917]}'
+
+curl -s http://localhost:8000/tokenize -H 'Content-Type: application/json' \
+  -d '{"content":"hello world","with_pieces":true}'          # llama-server's shape
 ```
 
-`/tokenize` takes `prompt` **or** `messages`, not both.
+`/tokenize` takes one of `prompt`, `messages` or llama-server's `content` (a string, or strings and
+token ids mixed, with its `add_special` and `parse_special` and their defaults); the `content`
+form answers `tokens` as llama-server does, as `{id, piece}` objects with `with_pieces`.
+`/detokenize` answers the text as both `prompt` (vLLM) and `content` (llama-server).
+
+**An embedding model** (EmbeddingGemma 2) serves `/v1/embeddings` and nothing else; completions and
+chat answer 501. One input is one vector, and an input is never split: it has to fit one step
+(`--max-num-batched-tokens`), and a longer one is refused with `context_length_exceeded`.
+
+```sh
+# text, a batch of texts, or token ids
+curl -s http://localhost:8000/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"input":["first document","second document"]}'
+
+# the model's named prompt in front ("query" -> "task: search result | query: ")
+curl -s http://localhost:8000/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"input":"what is the capital of France?","prompt_name":"query"}'
+
+# Matryoshka: the first 256 dimensions, renormalised
+curl -s http://localhost:8000/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"input":"hello","dimensions":256}'
+
+# one vector for text and media together: content parts, in order
+curl -s http://localhost:8000/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"input":[{"type":"text","text":"a photo of "},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}],
+       "image_tokens":560}'
+
+# or the chat form, rendered through the model's template
+curl -s http://localhost:8000/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":[{"type":"input_audio",
+        "input_audio":{"data":"<base64 wav>","format":"wav"}}]}]}'
+```
+
+`input` is a string, an array of token ids, one array of content parts, or a batch of any of
+those. A content part is `text`, `image_url`, `video_url`, `input_audio` (wav, mp3, flac, ogg,
+opus, m4a, aac, webm or aiff, base64) or `audio_url`; media comes as `data:` URLs, never fetched.
+An image becomes up to 280 tokens by default (`--image-tokens`, or a request's `image_tokens`: 70,
+140, 280, 560 or 1120), a video one frame a second, at most 32 frames of 140 tokens
+(`--video-fps`, `--video-max-frames`, `--video-max-frame-tokens`), and audio 25 tokens a second,
+cut at 30 seconds. `prompt_name` takes the names the model's sentence-transformers configuration
+states (`query`, `document`, `Retrieval-query`, `STS`, ...) and applies to text and content-part
+inputs; a model that states a default prompt applies it when the request names none.
 
 ### 5.7 Request fields
 
@@ -1199,13 +1399,13 @@ curl -s http://localhost:8000/detokenize -H 'Content-Type: application/json' \
 |---|---|
 | `model` | accepted and not enforced — one server serves one model |
 | `messages` / `prompt` / `input` | chat / completion / embedding |
-| `max_tokens`, `max_completion_tokens` | default: what the context leaves after the prompt (`--default-max-tokens`). Clamped to what the context leaves, and to `--max-tokens-cap`, rather than refused — see §5.8 |
+| `max_tokens`, `max_completion_tokens`, `n_predict` | default: what the context leaves after the prompt (`--default-max-tokens`); -1 is llama-server's "no limit", the same without the default. Clamped to what the context leaves, and to `--max-tokens-cap`, rather than refused — see §5.8 |
 | `temperature` | [0, 2] |
 | `top_p` | (0, 1] |
 | `top_k` | ≥ 0, 0 disables |
 | `min_p`, `typical_p` | |
 | `presence_penalty`, `frequency_penalty` | [-2, 2] |
-| `repetition_penalty`, `repeat_last_n` | |
+| `repetition_penalty` (or `repeat_penalty`), `repeat_last_n` | |
 | `xtc_probability`, `xtc_threshold` | |
 | `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` | |
 | `seed` | absent means "pick one" — **not** seed 0 |
@@ -1214,54 +1414,64 @@ curl -s http://localhost:8000/detokenize -H 'Content-Type: application/json' \
 | `stop` | a string or an array; at most 64 strings of 4096 bytes (`--max-stop-strings`, `--max-stop-bytes`) |
 | `ignore_eos` | generate to `max_tokens` whatever the model emits |
 | `stream`, `stream_options.include_usage` | |
-| `logprobs`, `top_logprobs` | **not implemented** — refused, not returned as nulls. `/server_info` reports `logprobs: false` |
-| `tools`, `tool_choice`, `parallel_tool_calls` | chat only |
+| `timings_per_token`, `return_progress` | llama-server's: `timings` on every chunk, and `prompt_progress` chunks while the prompt is read |
+| `samplers` | llama-server's sampler order, names or letters. A stage it leaves out is off. The chain here is penalties, DRY, top-k, top-p, min-p, typical, XTC with temperature first (the default) or last (llama-server's default), so a list in either of those orders is honoured and any other is refused by name |
+| `session_id` | OpenRouter's conversation id: labels the conversation on `/sessions` and the dashboard |
+| `logprobs`, `top_logprobs`, `n_probs` | each generated token's logprob and up to 20 alternatives — see §5.12. Chat: `logprobs: true` with `top_logprobs` alternatives (0 when absent); completions: `logprobs: N`; any endpoint: llama-server's `n_probs: N`, which wins. Not with `echo` (the prompt's logprobs are not computed) |
+| `tools`, `tool_choice`, `parallel_tool_calls` | chat only. `tool_choice` is `auto`, `none`, `required` or `{"type":"function","function":{"name":...}}`; the last two hold the whole reply to calls (after the reasoning block), the named form to that one function, and cannot be combined with `response_format` or `grammar` |
 | `add_generation_prompt`, `chat_template_kwargs` | chat only |
-| `reasoning_effort`, `enable_thinking` | chat only |
-| `thinking_token_budget`, `thinking_budget` | chat only. ≥ 0: the reasoning tokens after which the block is closed — see §5.2. Default `--thinking-token-budget`, else none |
+| `continue_final_message` | chat only. A conversation ending in an assistant message is continued rather than answered, as llama-server and the Anthropic API do -- the reply carries that message's text and what follows it. `true`, `"content"` or `"reasoning_content"` names it explicitly; `add_generation_prompt: true` opens a new turn instead |
+| `reasoning_format` | chat only, llama-server's: `none` keeps the reasoning in `content`; `auto` and `deepseek` split it into `reasoning_content`, the default |
+| `reasoning_effort`, `enable_thinking` | chat only. The levels are the template's (`capabilities.reasoning_efforts` on `/server_info`); `none` and `minimal` turn thinking off |
+| `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`, `reasoning_budget_tokens` | chat only. ≥ 0: the reasoning tokens after which the block is closed — see §5.2; -1 is none. Default `--thinking-token-budget`, else none |
 | `preserve_thinking` | chat only. The chat template variable of that name, as llama.cpp maps it; Qwen3.6 and later keep earlier turns' reasoning in the prompt with it |
-| `response_format` | chat only. Mutually exclusive with `grammar` |
+| `response_format`, `json_schema` | chat only. `json_schema` is llama-server's shorthand: the schema itself. Mutually exclusive with `grammar` |
+| `functions`, `function_call` | chat only: OpenAI's deprecated spellings of `tools` and `tool_choice`. The reply answers in the old shape too: one call at most, as `message.function_call` with `finish_reason: "function_call"`; the next turn's assistant `function_call` and `function` message are read as the call and its result |
 | `grammar` | a GBNF grammar directly. On chat it passes through the chat template and a template that drops it makes the request a refusal — see §5.5 |
 | `echo` | `/v1/completions` only |
-| `encoding_format` | `/v1/embeddings` only: `float` or `base64`. `dimensions` is refused — the embedding width is fixed |
+| `encoding_format` | `/v1/embeddings` only: `float` or `base64` |
+| `dimensions`, `prompt_name`, `image_tokens` | `/v1/embeddings` only (an embedding model, §5.6). `dimensions` truncates to the first N and renormalises; it cannot exceed the model's width |
 
 Any field the request omits keeps the deployment default (§4.9). A field the request names wins.
 
-### 5.8 A parameter this server does not implement is **refused**, not ignored
+### 5.8 What a field this server does not implement does
 
-This is the one place radiance deliberately differs from what an OpenAI client may expect, and it
-will be the first thing you hit pointing an existing client at it:
+Four kinds of field, and the rule they serve is that **a request that returns 200 had every field
+that could change its answer honoured**:
+
+- **Accepted** — the table above, in OpenAI's, vLLM's and llama-server's spellings.
+- **Inert** — fields that change nothing about the answer, accepted and ignored: OpenAI's and
+  OpenRouter's bookkeeping (`user`, `metadata`, `store`, `service_tier`, `safety_identifier`,
+  `prompt_cache_key`, `prediction`), and llama-server's knobs for its own speed and slots
+  (`cache_prompt`, `id_slot`, `n_cache_reuse`, `backend_sampling`, `reasoning_control`, `n_keep`,
+  `n_discard`, `speculative.*`, ...). The prefix cache and speculation here are the server's own
+  and never change the output.
+- **Guarded** — known, not implemented, and able to change the answer. llama-server's clients send
+  every one of them on every request at its off value, so each is accepted there and refused,
+  naming it, at any other:
 
 ```json
-{"error": {"message": "mirostat: mirostat is not one of the device samplers (spec 13)", ...}}
+{"error": {"message": "mirostat: mirostat is not one of the device samplers (spec 13); it is accepted only at 0, where it does nothing", ...}}
 ```
 
-The rule is that **a request that returns 200 means every field of it was honoured**. Silently
-dropping a sampler setting and answering 200 is how a deployment ends up serving a model at
-settings nobody chose.
+| guarded | accepted at | because |
+|---|---|---|
+| `logit_bias` | empty | the device sampler has no per-token bias stage |
+| `mirostat` | 0 | not one of the device samplers |
+| `top_n_sigma` | ≤ 0 | not one of the device samplers |
+| `dynatemp_range` | 0 | not one of the device samplers |
+| `min_keep` | 0 | the cuts keep no minimum count |
+| `post_sampling_probs` | false | logprobs are the raw distribution's; the sampler's are not returned |
+| `best_of` | 1 | not implemented |
+| `suffix` | empty | infilling through `/v1/completions` is not implemented |
+| `lora` | empty | explicitly out of scope |
+| `modalities`, `audio` | `["text"]`, null | output other than text is not implemented |
+| `n_indent`, `t_max_predict_ms`, `return_tokens` | 0, 0, false | not implemented |
+| `grammar_lazy`, `grammar_triggers`, `preserved_tokens` | off, empty | the chat format decides them |
 
-Three lists decide it:
-
-- **Accepted** — the table above.
-- **Inert** — OpenAI metadata that genuinely does nothing anywhere, accepted and ignored so the
-  official SDKs work: `user`, `metadata`, `store`, `service_tier`, `safety_identifier`,
-  `prompt_cache_key`.
-- **Refused with a reason** — known, not implemented, each named:
-
-| refused | because |
-|---|---|
-| `logit_bias` | the device sampler has no per-token bias stage |
-| `functions`, `function_call` | deprecated — send `tools` / `tool_choice` |
-| `best_of` | sampling n candidates and returning the best is not implemented |
-| `suffix` | infilling is not implemented |
-| `mirostat`, `mirostat_tau`, `mirostat_eta` | not one of the device samplers |
-| `top_n_sigma`, `dynatemp_range`, `dynatemp_exponent` | not one of the device samplers |
-| `lora` | explicitly out of scope |
-| `modalities`, `audio`, `prediction` | not implemented |
-| `continue_final_message` | assistant prefill is not implemented |
-| `cache_prompt` | prefix caching is a server-wide setting, not per request |
-
-Anything else unrecognised is refused too, naming the key.
+- **Anything else is ignored**, as llama-server and vLLM ignore it: a field this server has never
+  heard of is a client's own extension far more often than a request it misunderstood. The names
+  are logged at debug.
 
 **The one exception is `max_tokens`.** If `prompt + max_tokens` would exceed the context, the
 server clamps `max_tokens` to what is left and serves the request:
@@ -1293,7 +1503,56 @@ precisely without running the model.
 
 ---
 
-### 5.9 What a response says about its own speed
+
+### 5.9 Anthropic's, OpenAI's Responses and llama-server's native APIs
+
+`POST /v1/messages` takes Anthropic's request and answers in Anthropic's shapes, streamed
+(`message_start`, content blocks, `message_delta`, `message_stop`) or not, so Claude Code and the
+Anthropic SDKs work against radiance as they do against llama-server:
+
+```sh
+ANTHROPIC_BASE_URL=http://localhost:8000 ANTHROPIC_API_KEY="$KEY" claude
+```
+
+It is translated into the chat request it means and served by the chat path, so the template
+defaults, refusals and limits are the chat endpoint's. `system` (a string or text blocks), text and
+image blocks, `tool_use` and `tool_result`, client tools and `tool_choice`, `stop_sequences`,
+`thinking` (`enabled` with a `budget_tokens`, `disabled`, `adaptive`) and `metadata.user_id` (the
+conversation's label on `/sessions`) are honoured. A conversation that ends in an assistant message
+is continued, and the answer carries what follows it. Thinking blocks come back with an empty
+`signature`. Claude Code's per-request billing stamp at the head of the system prompt is held
+constant, as llama-server holds it, or no turn could reuse the prefix of the one before.
+`document` blocks and Anthropic's server tools (`web_search_…`, `code_execution_…`) run on
+Anthropic's side and are refused by name. `POST /v1/messages/count_tokens` answers the prompt's
+length. The key may come as `X-Api-Key` (§6.6).
+
+`POST /v1/responses` is OpenAI's Responses API, translated the same way: `instructions` and `input`
+(a string, or message, `function_call`, `function_call_output` and `reasoning` items) become the
+conversation, `max_output_tokens` and `reasoning.effort` and `text.format` the chat request's
+fields, and every field the Responses API does not define passes through to the chat request as it
+does in llama-server (`chat_template_kwargs`, `top_k`, ...). The answer is a response object, or
+its event stream with every event's `output_index`, `content_index` and `sequence_number`; a reply
+cut at `max_output_tokens` is `incomplete`. Function tools are offered to the model; the built-in
+tools (web search, file search, computer use) and freeform custom tools have no counterpart here
+and are left out, as llama-server leaves them out. Responses are not stored, so
+`previous_response_id` is refused: send the conversation as `input`. What a response object
+cannot carry is refused rather than computed and dropped: `n` other than 1, and logprobs
+(`include` naming `message.output_text.logprobs`, `top_logprobs`, `logprobs`, `n_probs`) --
+`/v1/chat/completions` serves those. A failed generation ends the stream in
+`response.failed`, as one on `/v1/messages` ends in Anthropic's `error` event.
+
+`POST /completion` (and `/completions` without `/v1`, as llama-server names it) is llama-server's
+native completion: a prompt string, token ids, or strings and ids mixed as one prompt; the
+request fields of §5.7; and llama-server's answer -- `content`, `stop_type` (`eos`, `limit`,
+`word`), `stopping_word`, `tokens_predicted`, `tokens_evaluated`, `generation_settings`,
+`timings`, and the generated ids with `return_tokens`. A stream is its chunks with the ids that
+made each, then the final result, with no `[DONE]`. `POST /infill` completes between
+`input_prefix` and `input_suffix`, with `input_extra` (files, `{filename, text}`) and `prompt`, in
+the repository-level fill-in-the-middle layout llama-server builds, byte for byte. It needs a model
+with fill-in-the-middle tokens (the Qwen, StarCoder, DeepSeek and CodeLlama spellings are
+recognised) and answers 501 without them; the extra files give way first when the prompt does not
+fit.
+### 5.10 What a response says about its own speed
 
 Every chat and completion response carries a top-level `timings` object for the request. It uses
 llama.cpp's field names, so a proxy or dashboard built against llama-server (llama-swap's activity
@@ -1329,13 +1588,13 @@ When streaming, each choice's final chunk (the one with `finish_reason`) carries
 when asked for, carries the request's. `/metrics` stays the aggregate surface (§6.3). It sums
 the same quantities over every request, so it cannot say which request they belong to.
 
-### 5.10 The Anthropic Messages API (`/v1/messages`)
+### 5.11 The Anthropic Messages API, in the field
 
-The same generation as `/v1/chat/completions`, in Anthropic's wire: the request is lowered to the
-message shape this server already parses — `tool_use` to tool calls, `tool_result` to a tool
-message, `thinking` to the reasoning block, `system` to a leading system message — so it goes
-through the same template, grammar and sampler. A request the template refuses is a 400 in the
-template's own words.
+What the clients that carry the beta actually send, and how the endpoint takes it — the §5.9
+contract with the field rules beside it. The lowering is the §5.9 one: `tool_use` to tool calls,
+`tool_result` to a tool message, `thinking` to the reasoning block — so a request goes through
+the same template, grammar and sampler, and one the template refuses is a 400 in the template's
+own words.
 
 ```sh
 curl -s http://localhost:8000/v1/messages \
@@ -1351,8 +1610,11 @@ curl -s http://localhost:8000/v1/messages \
 The answer is an Anthropic message: `content` blocks in the order the reply produced them
 (`thinking`, `text`, `tool_use`), a `stop_reason` (`end_turn`, `tool_use`, `max_tokens`,
 `stop_sequence`), and the usage split Anthropic keeps — `input_tokens` excluding what the prefix
-cache supplied, `cache_read_input_tokens` apart, `cache_creation_input_tokens` zero because this
-server does not write cache entries. Refusals wear Anthropic's envelope too,
+cache supplied, `cache_read_input_tokens` what it supplied, `cache_creation_input_tokens` zero,
+because the cache is the server's own and writes nothing on a request's behalf. The split is the
+final usage: the body's, in a non-streamed answer, `message_delta`'s, in a stream. `message_start`
+carries the prompt's whole count as `input_tokens`, read at stream open, when the cache's share is
+not known yet. Refusals wear Anthropic's envelope too,
 `{"type":"error","error":{"type":...,"message":...}}`, so a client that reads `error.type` and
 `error.message` gets the words of the refusal either way.
 
@@ -1365,41 +1627,81 @@ export ANTHROPIC_MODEL=qwen3.8-flash-next # the --served-model-name
 claude
 ```
 
-`x-api-key` is accepted alongside `Authorization: Bearer` because that is the header the
-Anthropic clients send; with `--api-key`, it must equal it.
+**`system` inside `messages`.** The clients that carry the beta put system content in the
+conversation, not only in the `system` field — a reminder re-sent at its place, the user's own
+input surfaced mid-turn. The templates read a system message only where it leads, so the endpoint
+takes it at its position: system messages at the head of the conversation join the `system` field
+in the one leading system block, and one elsewhere in the conversation lowers to a user message
+there, in place — the position the client chose is the point, and a conversation may end on one.
 
-**Request fields.** `model`, `messages`, `system`, `tools`, `tool_choice`, `stop_sequences`,
-`max_tokens` (required, ≥ 1), `temperature` ([0, 1]), `top_p`, `top_k`, `stream`, `thinking`,
-`speed` ("standard"). `thinking` maps onto the reasoning block: `{"type":"enabled",
-"budget_tokens": N}` needs `N ≥ 1024` and becomes `enable_thinking` with a
-`thinking_token_budget` (§5.2); `{"type":"adaptive"}` enables without a budget;
-`{"type":"disabled"}` turns it off. `tool_choice` "auto" and "none" work; "any" and a named tool
-are refused, for the reason §5.4 gives for `tool_choice: "required"` on the OpenAI side.
-`redacted_thinking` blocks are dropped — they carry no content the model can read back. Image
-blocks: a base64 source becomes the `data:` URL the engine decodes; a url source is a 400, for
-the reason the OpenAI side gives one — the server does not fetch remote URLs on a request's
-behalf. A `system` message inside `messages` is the mid-conversation-system spelling the clients
-that carry the beta send — an instruction at its position, not a preamble. The templates read a
-system message only where it leads, so a `system` message at its position lowers to a user
-message there, in place — the position the client chose is the point — while system messages at
-the head of the conversation join the `system` field in the one leading system block, and a
-conversation may end on a mid-conversation one. A few
-top-level fields the clients carry are taken and not acted on, named so the "we ignore it" is a
-decision: `metadata`, `service_tier`, `billing_headers`, `inference_geo_id`,
-`context_management` — which asks the server to edit the conversation's own history (clear old
-tool uses past a token trigger), and a server that does not rewrite history cannot do that, and
+**`tool_choice`.** The string spelling beside the object one: `"auto"` and `"none"` as the chat
+path takes them, `"any"` as its `"required"` — a forced tool call, §5.4 — and a named tool in the
+object spelling.
+
+**`thinking` and `max_tokens`.** `thinking` maps onto the reasoning block as §5.9 says, with
+`budget_tokens` becoming the chat request's `thinking_token_budget`, validated like one.
+`max_tokens` is not required: what the context leaves after the prompt, as on the chat path. An
+image's base64 source becomes the `data:` URL the engine decodes; a `url` source is a 400, for the
+reason the OpenAI side gives one — the server does not fetch remote URLs on a request's behalf.
+`redacted_thinking` blocks are dropped — they carry no content the model can read back.
+
+**What the clients carry that changes nothing** is inert — §5.8's rule: taken, logged at debug,
+not acted on. `context_management` asks the server to edit the conversation's own history (clear
+old tool uses past a token trigger), and a server that does not rewrite history cannot do that —
 the client keeps its window with its own compaction, so it is a token-saving no-op here rather
-than a 400 that stops the client — and `output_config`, the client's effort policy, which the
+than a 400 that stops the client. `output_config` is the client's effort policy, which the
 sampler has no knob for and which the client sends as a quality hint, not a contract.
-`cache_control` on the system, messages and tools is likewise read and dropped.
+`service_tier`, `billing_headers` and `inference_geo_id` are Anthropic's bookkeeping, and
+`cache_control` on the system, messages and tools is read and dropped.
 
 **Streaming** is Anthropic's event stream, not OpenAI's deltas: `message_start` (the message
 skeleton and the input half of the usage, read at stream open), `content_block_start` /
 `content_block_delta` / `content_block_stop` for each block it opens — the indices run over the
 whole message, so a reply that thinks, answers and calls a tool is blocks 0, 1 and 2 — then
-`message_delta` (the `stop_reason` and the output token count) and `message_stop`. There is no
-`[DONE]`. A tool call opens its block with the id and name the server minted — the model writes
-no ids — and its arguments then flow as `input_json_delta`.
+`message_delta` (the `stop_reason`, the output token count and the usage split) and
+`message_stop`. There is no `[DONE]`. A tool call opens its block with the id and name the server
+minted — the model writes no ids — and its arguments then flow as `input_json_delta`.
+
+### 5.12 Logprobs
+
+The numbers are the **raw distribution's** — the logits as the model wrote them, before any
+penalty, temperature, grammar mask or cut — which is what OpenAI and llama-server report. Each
+generated token carries its own logprob and its `top_logprobs` most likely alternatives, at most 20.
+
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Say hi"}], "temperature": 0,
+  "logprobs": true, "top_logprobs": 2, "max_tokens": 4 }' | jq -c '.choices[0].logprobs.content[0]'
+```
+
+Qwen3.5-0.8B, thinking off:
+
+```json
+{"id":9419,"token":"Hello","bytes":[72,101,108,108,111],"logprob":-0.7186,
+ "top_logprobs":[{"id":9419,"token":"Hello","bytes":[72,101,108,108,111],"logprob":-0.7186},
+                 {"id":12675,"token":"Hi","bytes":[72,105],"logprob":-1.3188}]}
+```
+
+- **Chat** answers in OpenAI's shape, with llama-server's `id` beside each token; a stream carries
+  each token's entry on the chunk that carries its text.
+- **`/v1/completions`** answers OpenAI's legacy arrays (`tokens`, `token_logprobs`, `top_logprobs`
+  as one `{text: logprob}` object a token, `text_offset`) and llama-server's `content` array beside
+  them.
+- **`/completion`** (`n_probs`) answers llama-server's `completion_probabilities`.
+- A token that ends inside a UTF-8 character has the readable part as `token` and every byte in
+  `bytes`, as llama-server does. A stop string's own tokens are not reported, since their text never
+  went out.
+
+Speculation is unaffected — every verified position is scored, and an accepted draft is the token
+the model drew there. The cost is a top-k's worth of work for each row that asks
+(`sample_logprobs`, docs/OPS.md): about 0.12 ms a step on an R9700 at a 248K vocabulary, on the
+card. The chosen token's logprob is exact when it is among the raw top 20; otherwise it is
+recovered from the value it was drawn at by undoing temperature, DRY and the penalties, which
+agrees to float rounding.
+
+**Where llama-server differs:** `logprobs: true` without `top_logprobs` returns 20 alternatives
+there and none here, which is OpenAI's default. The values themselves agree with llama-server's to
+bf16 rounding (within 0.1 on Qwen3.5-0.8B, sampled tokens far down the tail included).
 
 ## 6. Operate it
 
@@ -1449,8 +1751,9 @@ the startup log too — but a startup log is on a machine, in a file, from a pro
 been restarted since.
 
 Its `request_defaults` object says what a request that leaves a field out is served with: every
-sampler field, `max_tokens`, `reasoning_effort`, `chat_template_kwargs` and `reasoning_format`,
-under the request's own spelling of each. `server.default_max_tokens` is `null` for `auto`, and
+sampler field, `max_tokens`, `reasoning_effort`, `reasoning_effort_map`, `chat_template_kwargs` and
+`reasoning_format`, under the request's own spelling of each. `capabilities.reasoning_efforts`
+lists the efforts the chat template takes, or is `null` when it takes any. `server.default_max_tokens` is `null` for `auto`, and
 `server.max_tokens_cap` is `null` when there is none.
 
 ### 6.3 Metrics
@@ -1472,8 +1775,10 @@ under the request's own spelling of each. `server.default_max_tokens` is `null` 
 | `decode_tokens_total`, `prefill_tokens_total` | |
 | `decode_tokens_per_second`, `prefill_tokens_per_second` | |
 | `draft_tokens_total`, `draft_accepted_total`, `draft_acceptance_ratio` | |
-| `draft_position_reached_total`, `draft_position_acceptance_ratio` | acceptance by position, since start |
+| `draft_position_reached_total`, `draft_position_accepted_total`, `draft_position_acceptance_ratio` | acceptance by position: the two counters over any window, the ratio since start |
+| `draft_refills_total`, `draft_refill_tokens_total` | prefix hits ended a drafter window early, and the tokens recomputed (§4.6) |
 | `decode_rows_unspeculated_total` | rows that never drafted at all |
+| `draft_depth_adaptive`, `draft_verify_depth_total{depth}` | the adaptive window's mean over the running sequences, and verifies by the drafts they carried; only with `--draft-window adaptive` (§4.6) |
 | `attn_cached_tokens_total`, `linear_cached_tokens_total` | prefix reuse, both halves |
 | `linear_checkpoints_written_total`, `linear_prefix_cache_hit_rate` | |
 | `prefix_cache_evictions_total`, `prefix_cache_ckpt_evictions_total` | |
@@ -1524,12 +1829,13 @@ any origin can call the API from a browser; `--no-cors` turns it off.
 radiance --model m.rad --api-key "$KEY"
 ```
 
-With a key, every request must carry `Authorization: Bearer KEY` or it is answered 401 —
-`/tokenize` and `/server_info` included, since they hand out the vocabulary, the chat template and
-the configuration. Three paths are exempt: `/health` and `/ping`, because a load balancer cannot
-carry a bearer token and an authenticated probe is a server that reports itself down, and the
-dashboard page itself (`/`, `/dashboard`), which holds no data — on a 401 it shows a key field,
-keeps the key in the browser's storage and sends it on every fetch of data it makes.
+With a key, every request must carry `Authorization: Bearer KEY` (or Anthropic's `X-Api-Key: KEY`)
+or it is answered 401 — `/tokenize` and `/server_info` included, since they hand out the
+vocabulary, the chat template and the configuration. Three paths are exempt: `/health` (and
+`/v1/health`) and `/ping`, because a load balancer cannot carry a bearer token and an
+authenticated probe is a server that reports itself down, and the dashboard page itself (`/`,
+`/dashboard`), which holds no data — on a 401 it shows a key field, keeps the key in the browser's
+storage and sends it on every fetch of data it makes.
 
 The key is checked, not encrypted: on any network you do not control, bind to localhost and put a
 TLS-terminating reverse proxy in front:
@@ -1553,15 +1859,16 @@ released until it does.
 | What you see | What it means | What to do |
 |---|---|---|
 | `N declared op(s) resolve to libref` and the engine exits | No kernel library covers those ops on this card. Serving from the reference implementation would be orders of magnitude slow with nothing to say so | Install a library that covers them, or accept the cost with `--debug-accept-reference-kernels`. The named ops are exactly what a new library must implement |
-| `did not fit` at load, naming a weight class or a KV group | The split left one side too little. A routed expert cannot be served from the file tier, so it has nowhere else to go | If **weights** did not fit: **raise** `--expert-vs-cache-ratio`, lower `--max-model-len` or `--max-num-seqs`, or add `--host-pool-mib`. If a **KV group** did not fit: lower the ratio, or `--kv-cache-dtype fp8`. The plan report names which, by class, with the shortfall |
+| `did not fit` at load, naming a weight class or a KV group | The split left one side too little. A routed expert cannot be served from the file tier, so it has nowhere else to go | If **weights** did not fit: add or raise `--host-pool-mib`, or lower `--max-model-len` or `--max-num-seqs`. If a **KV group** did not fit: `--kv-cache-dtype fp8`, or a larger `--host-pool-mib` (RAM permitting), which takes experts off the card. The plan report names which, by class, with the shortfall |
 | `chat is 501` in the startup line | The container carries no chat template | Re-convert with `--tokenizer`, and check that a `chat_template.jinja` sits beside `tokenizer_config.json` in the checkpoint. Meanwhile use `/v1/completions` |
 | `does not read '<weight>' encoded <encoding>` at startup | No loaded kernel takes that weight's encoding for the op that reads it | Convert with a recipe that writes an encoding a loaded kernel reads, or load the library that reads it |
-| Prefix hit rate 0% and every turn re-prefills | The KV pool cannot hold the live sessions, so the cache evicts what the next turn wanted | Lower `--expert-vs-cache-ratio` (more to KV), or `--kv-cache-dtype fp8`, or fewer/shorter sessions. See §4.3 |
-| The server dies with no log line, on a request it had been serving fine | A kernel whose code object had never been loaded could not be: the card has no room left. HIP faults inside the launch rather than returning an error, so there is nothing to print | A card that never met `--gpu-headroom-mib` — see §4.3. Raise the headroom past the shortfall startup names. `coredumpctl info` names the kernel; `AMD_LOG_LEVEL=1` prints `HSA_STATUS_ERROR_OUT_OF_RESOURCES` just above the fault |
+| Prefix hit rate 0% and every turn re-prefills | The KV pool cannot hold the live sessions, so the cache evicts what the next turn wanted | The cache already has everything the experts can do without: a larger `--host-pool-mib` (RAM permitting), `--kv-cache-dtype fp8`, or fewer/shorter sessions. See §4.3 |
+| The server dies with no log line, on a request it had been serving fine | A kernel whose code object had never been loaded could not be: the card has no room left. HIP faults inside the launch rather than returning an error, so there is nothing to print | A card left with too little room for a first launch — see §4.3. Set `--gpu-headroom-mib` to the value the startup warning names. `coredumpctl info` names the kernel; `AMD_LOG_LEVEL=1` prints `HSA_STATUS_ERROR_OUT_OF_RESOURCES` just above the fault |
 | KV in VRAM stays high with one session and nothing moves | The idle tiers are **off** — they are sized, and with no size nothing is copied | Pass `--prefix-cache-host-mib N` |
 | `out of memory` / `the carve reserved N of address space and the card would not back it` | Something else is holding VRAM | Check with `rocm-smi`; stop the other process. The budget is stated before allocation, so the log says what it asked for |
 | `pool allocation refused` with `backing allocation of … refused` on the second card, after the first card's pools succeeded | The VRAM budget is measured before any rank allocates. A card that refuses its weights pool lost that memory to another process in between (the line below the refusal says how much is free now). A refused `host_pool` is pinned memory: **every rank pins its own `--host-pool-mib`**, so `--tp 2` pins it twice, and the amdgpu driver caps pinned memory system-wide at `ttm.pages_limit`, half of RAM by default | Stop the other process (`rocm-smi --showpids`). For the host pool, keep `--tp` × `--host-pool-mib` under the cap the refusal names, or raise it with the kernel parameter `ttm.pages_limit` |
-| `host_pool: backing allocation of … refused: rad_dev_alloc(…): locking piece K of N`, and `failed to pin userptr` in `journalctl -k` | The IOMMU would not DMA-map one piece of the pinned host pool. Pinned host memory is locked in pieces of at most 1 GiB because an Intel VT-d host in scalable mode was seen to refuse any single pin above about 2.5 GiB; a piece failing means this machine refuses smaller pins still, or a total its IOMMU will not map | Keep IOMMU translation on: `iommu=pt` lets every pin through but on that host also removed peer access between the cards, and every multi-rank kernel requires it. Report the kernel version, the IOMMU mode and the refusal line |
+| `host_pool: backing allocation of … refused: rad_dev_alloc(…): locking piece K of N`, and `failed to pin userptr` in `journalctl -k` | The IOMMU would not DMA-map one piece of the pinned host pool. Pinned host memory is locked in pieces of at most 1 GiB because an Intel VT-d host in scalable mode was seen to refuse any single pin above about 2.5 GiB; a piece failing means this machine refuses smaller pins still, or a total its IOMMU will not map | Keep IOMMU translation on: `iommu=pt` lets every pin through but on that host also removed peer access between the cards, which moves every all-reduce onto the slower host-memory path. Report the kernel version, the IOMMU mode and the refusal line |
+| `a synchronisation has waited 5 s` naming a kernel, then `no queue has advanced`, then `HW Exception … GPU Hang` and a reset in `journalctl -k` (`MES failed to respond to msg=REMOVE_QUEUE`, `MODE1 reset`) | The card stopped running the queue. The kernel named is where it stopped, not necessarily why. The driver resets the whole card, VRAM included, and the engine is aborted. The usual cause is compute wave save/restore being off: the driver evicts a process's queues whenever host memory the card maps is moved under memory pressure, and with `cwsr_enable=0` it cannot preempt a running queue, so the eviction waits for a queue a serve never lets drain. A voltage offset or other clock instability is the other cause seen on R9700s. If the stall line says the queues **advanced**, the wait was long rather than stuck, and nothing is wrong | `cat /sys/module/amdgpu/parameters/cwsr_enable` must print `1` (the engine warns at startup when it is `0`); set `amdgpu.cwsr_enable=1`, rebuild the initramfs and reboot. Remove any `OD_VDDGFX_OFFSET` (`pp_od_clk_voltage`). A reset puts the power cap, fan curve and voltage offset back to firmware defaults, so re-apply them before every start rather than once at boot. Keep the devcoredump under `/sys/class/drm/card*/device/devcoredump/data`; a reboot loses it. `docker inspect` shows exit code 0 for a container Docker has already restarted, which says nothing about how the old process ended |
 | `--draft-model is not implemented` | This engine loads its drafter from the container | `rad-convert --draft-model DIR` at conversion time |
 | `context_length_exceeded` on a request | The **prompt alone** does not fit the context. `max_tokens` is clamped rather than refused, so this fires only when there is no room left to generate at all | Shorten the prompt by the number of tokens the message names, or raise `--max-model-len` if the model allows it |
 | `unknown option '--foo'` and the engine exits | Deliberate. A typo in a budget flag is the difference between the plan you asked for and one the planner invented | Check `radiance --help` |
@@ -1585,10 +1892,11 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct at al
 | | |
 |---|---|
 | `RADIANCE_HOME` | where `kernels/`, `architectures/` and `quantizers/` live; a `:`-separated search path, the first home winning. Same as `--radiance-home` |
-| `RADIANCE_KERNELS` | default kernel hierarchy, comma-separated. Same as `--kernels`, read by the engine *and* every tool, so a plugin validated with `rad-kbench` can be served without editing launchers |
+| `RADIANCE_KERNELS` | default kernel libraries, comma-separated. Same as `--kernels`, read by the engine *and* every tool, so a plugin validated with `rad-kbench` can be served without editing launchers |
 | `RADIANCE_LOG` | `error` \| `warn` \| `info` \| `debug` \| `trace` |
 | `ROCM_PATH` | where ROCm lives, if not `/opt/rocm` |
-| `HF_TOKEN` | for `scripts/hfget.sh` on a gated repo |
+| `HF_TOKEN` | for `scripts/hfget.sh`, and `--model <owner/name>`, on a gated or private repo |
+| `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 
 **Tooling**
 

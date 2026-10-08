@@ -39,6 +39,10 @@ typedef struct RadModelMeta {
 
     float   rms_eps;
     float   rope_theta;
+    /* Always 1. A rotary's scaling is a TYPE with parameters -- linear, YaRN, llama3, longrope --
+     * and it is carried in the free-form keys below (rope_parameters.* / rope_scaling.*, with
+     * text_config.* and draft.* forms), which arch/common/rad_arch.h's yarn_from reads and refuses
+     * by name. A bare factor here would read every scheme as a linear position divide. */
     float   rope_scale;
 
     /* Free-form key/value from the container header, for anything the struct above does not
@@ -130,6 +134,15 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  max_out_rows;
+
+    /* THE MOST FRAMES ONE AUDIO ENCODER PASS MAY CARRY, and 0 means this deployment serves no
+     * audio: the plugin declares no audio encoder. An audio encoder's `max_tok`, the way
+     * max_enc_patches is a vision tower's -- its activations are sized against it -- and it bounds
+     * the longest clip, since one clip is one segment. The engine takes it from
+     * RadArchProbe::audio_frames, which is the plugin's statement of its longest clip.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int64_t  max_audio_frames;
 } RadBuildCtx;
 
 /* ================================================================== weights */
@@ -364,6 +377,24 @@ int rad_buf_concurrent(RadBuilder* b, rad_buf buf);
  * groups the span would cut. */
 int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi);
 
+/* A STACKED weight's span, ONE [lo, hi) PER ROW PART, with each part's whole extent in the
+ * container: the delta net's [q|k|v|z] is 2048, 2048, 6144, 6144 rows on Flash-Next, and parts
+ * that are not the same width cannot take rad_weight_shard_span's one span. `n` is the declared
+ * part count; part g of the container is `total[g]` rows, of which this rank takes [lo[g], hi[g])
+ * and declared `hi[g] - lo[g]`; the totals must sum to the entry's rows. A rank's UNEVEN share of
+ * the heads -- 6 of 16 K heads where three ranks take 6, 5 and 5 -- is declared this way, and
+ * nothing is padded. Additive export: a plugin that does not call it declares as before. */
+int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, const int64_t* hi,
+                                const int64_t* total, int n);
+
+/* THIS RANK KEEPS NO CACHE FOR THE GROUP. The group is declared as on every other rank -- the
+ * scheduler indexes groups by position and one block table serves every rank, so it must exist
+ * here with the same block size and layers -- and nothing is carved for it: it costs this rank no
+ * pool. It is for a rank the geometry gives no attention heads (rad_arch.h Geom::attn_zero),
+ * whose attention is a `fill` of zeros and never reads a key. No op on this rank may name the
+ * group as a RAD_KV operand after this; the engine refuses one at issue. Additive export. */
+int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g);
+
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
 
@@ -420,6 +451,25 @@ int rad_decl_name_map(RadBuilder* b, const RadNameMap* m);
  * A Program with no logits buffer cannot serve, and the engine says so at startup rather than at
  * the first step. An embedding-only or encoder-only plugin declares none, deliberately. */
 int rad_declare_logits(RadBuilder* b, rad_buf logits);
+
+/* WHICH BUFFER HOLDS THIS STEP'S POOLED VECTORS: what an EMBEDDING model returns instead of logits,
+ * one row a sequence of the step -- row s is sequence s's whole input pooled into one vector,
+ * whatever pooling the model was trained with (a mean, the last token, a CLS row). The core reads
+ * rows [0, n_seq) back after the step and hands each to its request; it does not normalise them,
+ * because that is the API's choice and not the model's.
+ *
+ * DECLARING IT MAKES THE PROGRAM AN EMBEDDING PROGRAM, and that changes what a step is:
+ *
+ *   - every sequence in a step is a WHOLE input. The scheduler never splits one across steps,
+ *     because an encoder that attends both ways cannot be fed half of its input, and it refuses
+ *     an input longer than one step's tokens rather than truncating it;
+ *   - there is no sampler, no drafter and no prefix cache, and nothing is generated: a request
+ *     ends at the step that carried it.
+ *
+ * f32, device, [>= max_seqs, dim]: `dim` is the vector's width and the extent the core reads. A
+ * Program declares this or logits, never both -- a model that both generates and embeds is two
+ * deployments. */
+int rad_declare_pooled(RadBuilder* b, rad_buf pooled);
 
 
 /* ================================================================== the drafter */
@@ -509,17 +559,21 @@ int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d);
  * the processor's (core/mm), which reads its geometry from the container: the two agree through
  * `patch_dim` and `merge`, and the core refuses a program whose encoder disagrees with the
  * processor about either. */
+/* A PROGRAM DECLARES AT MOST TWO: one serving images and video, one serving audio. An audio
+ * encoder's "patch" is one feature frame (a mel row), its `merge` is frames per output row, and
+ * its `max_patches` is RadBuildCtx::max_audio_frames. RadBatch::enc names which one a pass runs. */
 enum {
     RAD_MM_IMAGE = 1u << 0,
     RAD_MM_VIDEO = 1u << 1,
+    RAD_MM_AUDIO = 1u << 2,
 };
 
 typedef struct RadEncoderDecl {
     const char* name;            /* "vision" -- for messages */
-    uint32_t    modalities;      /* RAD_MM_* this encoder serves */
+    uint32_t    modalities;      /* RAD_MM_* this encoder serves: IMAGE|VIDEO, or AUDIO alone */
     int64_t     patch_dim;       /* elements in one input patch row */
     int64_t     merge;           /* input patches per output row */
-    int64_t     max_patches;     /* must equal RadBuildCtx::max_enc_patches */
+    int64_t     max_patches;     /* must equal RadBuildCtx::max_enc_patches (max_audio_frames) */
     int64_t     n_embd;          /* the width of an output row, the model's embedding width */
     /* [max_patches / merge, n_embd] bf16: where a pass leaves its rows. The core reads it after
      * the pass and before any other pass runs, so the planner may share its bytes with buffers
@@ -590,6 +644,17 @@ typedef struct RadArchProbe {
      * function reads untouched. Zero -- what a plugin that never heard of it leaves -- means the
      * core does not ask, and the activation arena is not lent. */
     int shape_probe_ok;
+
+    /* THE ENCODER'S MERGE: input patches a output row (RadEncoderDecl::merge), when the plugin
+     * declares an encoder. A pass carries whole output rows, so the core rounds the pass size it
+     * picks itself (`--mm-max-patches auto`) down to a multiple of this; a size the operator
+     * names is the operator's, and a plugin refuses one that does not divide. 0 is no opinion. */
+    int64_t enc_merge;
+
+    /* THE LONGEST AUDIO CLIP THE PLUGIN'S AUDIO ENCODER TAKES, in feature frames (a whole
+     * number of its merge), when it declares one: the engine sizes the audio pass with it
+     * (RadBuildCtx::max_audio_frames). 0 is no audio. */
+    int64_t audio_frames;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -666,7 +731,8 @@ typedef struct RadChatFormat {
 
     uint32_t    string_value;        /* RAD_CHAT_VALUE_RAW or _CDATA: a string-typed argument */
     uint32_t    other_value;         /* RAD_CHAT_VALUE_JSON: any other type (or _RAW, as text) */
-    /* Non-zero: one newline at each end of a value is punctuation, not part of the value. */
+    /* Non-zero: one newline at each end of a value is punctuation, not part of the value -- at
+     * its start only where the tag before it does not end with that newline itself. */
     uint32_t    value_newlines;
 
     /* The literal words that start constrained decoding of a call. None: no grammar, and the

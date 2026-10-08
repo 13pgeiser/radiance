@@ -17,6 +17,7 @@
 #include "sched/scheduler.h"
 #include "server/adapters.h"
 #include "server/server.h"
+#include "server/sink.h"
 #include "server/liveview.h"
 #include "text/tokenizer.h"
 
@@ -59,6 +60,7 @@ Engine::~Engine() {
      * says nothing is worse than no flag at all. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     /* The disk thread first: it reads the host arena and writes the store, both of which go with
      * the ranks and kv_disk_ below. */
     if (pump_) pump_->io.stop();
@@ -408,7 +410,7 @@ int Engine::step_loop() {
     std::vector<uint64_t> cancel;
     /* Not in the KL mode: its scored rows are copied out of the logits buffer after the step is
      * collected, and a pass issued ahead would have overwritten them by then. */
-    pipelining_ = !cfg_.kld() && drafter_.kind != RAD_DRAFT_BLOCK &&
+    pipelining_ = !cfg_.kld() && !embedding_ && drafter_.kind != RAD_DRAFT_BLOCK &&
                   (serial_drafting() || cfg_.n_spec <= 0);
     const bool t_on = (int)log_level() >= (int)Log::Debug;
     /* Read once. See the block in the idle branch below for what it is for. */
@@ -534,15 +536,20 @@ int Engine::step_loop() {
          * recorded the grab and cannot do the write itself (StateClear in core/mem/kv.h); this is
          * the first moment a stream exists and the last before the ranks are released, and it is
          * off the hot path -- the list is empty on every step but a sequence's first. Every rank
-         * clears its own pool: the slot number is the scheduler's, the memory is the rank's. */
+         * clears its own pool BY ITS OWN PLAN: the slot number is the scheduler's, the memory and
+         * its size are the rank's. A state is as large as the heads this rank holds of the group,
+         * and the ranks' shares need not be equal (rad_arch.h remainder_place): a rank clearing
+         * rank 0's byte count of a larger state leaves its tail as the last sequence left it, and
+         * the recurrence reads it from the first token. */
         for (const StateClear& c : ranks_[0]->kv.state_clears()) {
-            const KVGroupPlan* gp = ranks_[0]->kv.plan(c.group);
-            if (!gp || !gp->stateful()) continue;
-            const int64_t bytes = gp->layer_bytes_per_state();
-            for (auto& rk : ranks_)
+            for (auto& rk : ranks_) {
+                const KVGroupPlan* gp = rk->kv.plan(c.group);
+                if (!gp || !gp->stateful()) continue;
+                const int64_t bytes = gp->layer_bytes_per_state();
                 for (int64_t l = 0; l < gp->n_layers; ++l)
                     if (void* p = rk->kv.state_ptr(c.group, (int32_t)l, c.slot))
                         rad_memset_async(p, 0, bytes, rk->ctx.stream());
+            }
         }
         ranks_[0]->kv.clear_state_clears();
 
@@ -577,7 +584,7 @@ int Engine::step_loop() {
          * rank threads are reading through batch_for() while this runs; they are applied after the
          * join, ahead of collect_step. */
         auto stage_sampler = [&]() -> int {
-        if (!so.reqs.empty()) {
+        if (!so.reqs.empty() && !embedding_) {
             /* PER-REQUEST SAMPLER STATE IS BUILT HERE, ON FIRST SIGHT. A grammar arrives compiled
              * from admission and is only positioned here; a DRY sequence-breaker set is resolved
              * against the vocabulary once. Both belong off the step path, and this is the first
@@ -646,13 +653,13 @@ int Engine::step_loop() {
         }
 
         /* THE RECURRENT HALF OF A PREFIX HIT, restored BEFORE the step that reads it. The adopted
-         * blocks carry the attention layers; this carries the recurrent ones. Enqueued on each
-         * rank's own stream ahead of the release, so it is ordered before the kernels without a
-         * synchronisation -- the same way collect_step's readback is ordered after them.
+         * blocks carry the attention layers; this carries the recurrent ones, copied out of the
+         * snapshot's slot in host memory. Enqueued on each rank's own stream ahead of the
+         * release, so it is ordered before the kernels without a synchronisation -- the same way
+         * collect_step's readback is ordered after them.
          *
-         * UNDER THE SCHEDULER'S LOCK, because it reads the sequence table and backs checkpoint
-         * slots in rank 0's manager, which an HTTP thread's cancel mutates under that lock. Taken
-         * only on a step that has a restore in it. */
+         * UNDER THE SCHEDULER'S LOCK, because it reads the sequence table, which an HTTP thread's
+         * cancel mutates under that lock. Taken only on a step that has a restore in it. */
         bool any_restore = false;
         for (const StepEntry& e : plan.e) if (e.ckpt_restore >= 0) { any_restore = true; break; }
         if (any_restore) {
@@ -660,21 +667,17 @@ int Engine::step_loop() {
                 for (const StepEntry& e : plan.e) {
                     if (e.ckpt_restore < 0) continue;
                     if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
-                    for (auto& rk : ranks_) {
-                    /* THIS RANK'S DEVICE, BECAUSE THE COPY MAY HAVE TO MAP MEMORY FIRST. A
-                     * checkpoint slot is backed by the rank that writes it
-                     * (KVManager::back_checkpoint), and a commit must land on the card whose pool
-                     * it backs -- a commit on card 0 mapped into rank 1's range succeeds, grants
-                     * access to the wrong card, and rank 1's next kernel faults on a page that is
-                     * present somewhere else. */
+                    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                        auto& rk = ranks_[ri];
+                        /* This rank's device, for its own stream and its own state slots. */
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         const int s = rk->kv.checkpoint_restore(ckpt_slots_.data(),
                                                                 (int)ckpt_slots_.size(),
                                                                 e.ckpt_restore, rk->ctx.stream());
                         if (s < 0) {
-                            RAD_ERR("could not restore sequence %llu from checkpoint slot %d: %s",
-                                    (unsigned long long)e.seq, (int)e.ckpt_restore,
-                                    rad_strerror(s));
+                            RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
+                                    "rank %d: %s", (unsigned long long)e.seq,
+                                    (int)e.ckpt_restore, (int)ri, rad_strerror(s));
                             if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                             return s;
                         }
@@ -702,7 +705,8 @@ int Engine::step_loop() {
                 build_status_ = RAD_OK;
             }
             if (const int ps = prepare_release(b); ps < 0) return fail_loop(ps);
-            issue_what_.store(kIssueAll, std::memory_order_release);
+            /* An embedding program has no sampler to issue behind its pass. */
+            issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();      /* release the ranks */
             {
@@ -754,8 +758,9 @@ int Engine::step_loop() {
 
         /* AND THE SNAPSHOT, taken AFTER the step that produced the state. The chunker split this
          * chunk so its last token IS the checkpoint position, so what copy 0 holds now is exactly
-         * the state at that position. It is issued before collect_step's readback synchronises, so
-         * the copy overlaps whatever is left of the step rather than adding to it.
+         * the state at that position. It is a copy across the link into the snapshot's slot in host
+         * memory, issued before collect_step's readback synchronises and ahead of any step issued
+         * behind this one, which is what orders the next write of the state after it.
          *
          * Under the scheduler's lock for the reason the restore above is, and only on a step that
          * writes a checkpoint. */
@@ -768,8 +773,6 @@ int Engine::step_loop() {
                     if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
                     if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
                     for (auto& rk : ranks_) {
-                    /* THIS RANK'S DEVICE, for the reason the restore gives: the copy may have to
-                     * back the slot first, and the pages belong on this rank's card. */
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         const int s = rk->kv.checkpoint_save(ckpt_slots_.data(),
                                                              (int)ckpt_slots_.size(),
@@ -805,7 +808,7 @@ int Engine::step_loop() {
          * wait, commit and staging all happen while it runs. */
         st = issue_ahead(&ahead);
         if (st < 0) return fail_loop(st);
-        st = collect_step(b, so);
+        st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
         if (cfg_.kld()) {
@@ -864,6 +867,10 @@ int Engine::step_loop() {
         res.n_accepted = so.accepted.data();
         res.token      = so.token.data();
         res.eos        = so.eos.data();
+        if (!so.lp.empty()) {
+            res.lp        = so.lp.data();
+            res.first_row = so.first_row.data();
+        }
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -947,8 +954,68 @@ int Engine::collect_issue(const RadBatch* b, StepOut& so) {
 }
 
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {
-    if (so.n_rows > 0 && !so.rb) RAD_TRY(collect_issue(b, so));
+    if (embedding_) RAD_TRY(collect_pooled_issue(b, so));
+    else if (so.n_rows > 0 && !so.rb) RAD_TRY(collect_issue(b, so));
     return rad_event_record(step_end_, ranks_[0]->ctx.stream());
+}
+
+/* AN EMBEDDING STEP'S ANSWER, ON ITS WAY TO THE HOST: the pooled buffer's first n_seq rows, copied
+ * into pinned memory behind the pass on rank 0's stream -- every rank holds the same vectors, so
+ * one copy is the answer. Nothing waits here; collect_pooled does, once. */
+int Engine::collect_pooled_issue(const RadBatch* b, StepOut& /*so*/) {
+    if (b->n_seq <= 0) return RAD_OK;
+    Rank& r0 = *ranks_[0];
+    const void* src = r0.ctx.buf_ptr(r0.program.pooled_buf);
+    if (!src) {
+        RAD_ERR("the pooled output was declared but never planned");
+        return RAD_E_STATE;
+    }
+    return rad_memcpy_async(pooled_host_, src,
+                            (int64_t)b->n_seq * pooled_dim_ * (int64_t)sizeof(float),
+                            r0.ctx.stream());
+}
+
+/* Each sequence's vector to its request's sink, and the step's three per-sequence arrays set so
+ * the commit FINISHES every request it carried: an embedding request is one step long. The token
+ * is never emitted (Request::embed), so its value is irrelevant; eos is what ends the request. */
+int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
+    const StepPlan& plan = sched_.plan();
+    so.token.assign(plan.e.size(), 0);
+    so.accepted.assign(plan.e.size(), 0);
+    so.eos.assign(plan.e.size(), 1);
+    if (plan.e.empty()) return RAD_OK;
+    RAD_TRY(rad_event_sync(step_end_));
+    if ((int64_t)plan.e.size() != (int64_t)b->n_seq) {
+        RAD_ERR("an embedding step planned %zu sequences and its batch carries %lld",
+                plan.e.size(), (long long)b->n_seq);
+        return RAD_E_STATE;
+    }
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.req) continue;
+        if (!e.produces_token) {
+            RAD_ERR("an embedding step carried part of request %llu's input; an encoder must see "
+                    "the whole of it in one step", (unsigned long long)e.req->id);
+            return RAD_E_STATE;
+        }
+        const float* row = pooled_host_ + (int64_t)i * pooled_dim_;
+        server::sink_embedding(e.req->sink, row, pooled_dim_);
+    }
+    return RAD_OK;
+}
+
+/* One sampled row's logprobs into the step's table, which is sized on the first row that asks.
+ * A ROW WHOSE LOGPROBS CANNOT BE COMPUTED FAILS ITS REQUEST, NOT THE STEP: its numbers are not
+ * finite (RAD_E_INVAL), so its entry is left at token -1 (TokenLogprobs), which the scheduler
+ * answers by failing that request with the reason, and every other sequence in the batch goes on.
+ * A row outside the step, or one that was never staged for logprobs, is the engine's own fault. */
+int Engine::row_logprobs(StepOut& so, int32_t row, int32_t token) {
+    if (so.lp.empty()) so.lp.resize((size_t)so.n_rows);
+    if (row < 0 || row >= so.n_rows) return RAD_E_STATE;
+    TokenLogprobs& lp = so.lp[(size_t)row];
+    const int s = ranks_[0]->sampler.logprobs_for(row, token, &lp);
+    if (s == RAD_E_INVAL) { lp = TokenLogprobs{}; return RAD_OK; }
+    return s;
 }
 
 /* Wait for the sampled ids and turn them into the three per-sequence arrays the scheduler wants.
@@ -959,6 +1026,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     so.token.assign(plan.e.size(), 0);
     so.accepted.assign(plan.e.size(), 0);
     so.eos.assign(plan.e.size(), 0);
+    so.lp.clear();
     if (so.n_rows <= 0) return RAD_OK;
 
     so.rows.resize((size_t)so.n_rows);
@@ -1048,6 +1116,11 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             so.accepted[i] = acc;
             so.token[i]    = out[acc];
             so.eos[i]      = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+            /* Each emitted token's logprobs from its own row: an accepted draft is the token the
+             * target drew at its position, so its row is the distribution it came from. */
+            if (e.req && e.req->sp.n_probs >= 0)
+                for (int32_t j = 0; j <= acc; ++j)
+                    RAD_TRY(row_logprobs(so, so.first_row[i] + j, out[j]));
             /* EVERY token that leaves, in order: the grammar's state has to advance over the
              * accepted drafts too, or the next step's mask is built n_accepted tokens behind.
              * Bounded by the truncated `acc`, so it sees exactly the tokens the client does. */
@@ -1073,6 +1146,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
         }
         so.token[i] = so.rows[(size_t)so.first_row[i]];
         so.eos[i]   = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+        if (e.req && e.req->sp.n_probs >= 0)
+            RAD_TRY(row_logprobs(so, so.first_row[i], so.token[i]));
         /* The grammar must see the token it just emitted, or the next step's mask is built from a
          * state one token behind the sequence. EVERY rank, not just rank 0: each rank builds the
          * mask for its own vocabulary shard from its own automaton, so a rank whose grammar did
@@ -1142,15 +1217,8 @@ void Engine::loan_tick(bool idle) {
     const auto lk = sched_.hold();
     Rank& lead = *ranks_[0];
 
-    /* A FINISHED CONVERSATION'S VRAM GOES FIRST, when the slabs have a use for it. An entry whose
-     * host copy has landed loses nothing by leaving -- a return restores it from host memory --
-     * so while any slab has slots the loan does not yet cover, every such entry is released and
-     * its blocks count toward what the cache can spare below. Past that point the VRAM would sit
-     * empty in the slab, and the entries stay where a return finds them for free. */
-    int64_t ceiling = 0;
-    for (auto& r : ranks_) ceiling = std::max(ceiling, r->mover.loan_ceiling(Mover::kLendKV));
-    if (lead.kv.loan_tokens() < ceiling) (void)lead.prefix.drop_clean();
-
+    /* A FINISHED CONVERSATION'S VRAM IS ALREADY FREE by the time this runs: tier_tick gives up
+     * every entry whose host copy has landed, so what the cache can spare below counts it. */
     /* WHAT THE CACHE CAN DO WITHOUT, AND WHAT THE SLABS STILL OCCUPY. A loan grows as soon as the
      * cache can spare it -- the slots are filled on the next dispatch or the next idle tick -- but
      * only by at least a prefill chunk, so a cache breathing by a few blocks does not have its
@@ -1291,14 +1359,20 @@ void Engine::tier_tick() {
     {
         TierIO::Fetch f;
         while (P.io.take_fetch(&f)) {
-            for (size_t i = 0; i < f.fences.size() && i < ranks_.size(); ++i) {
-                if (!f.fences[i]) continue;
-                (void)rad_dev_set(ranks_[i]->device);
-                rad_event_destroy(f.fences[i]);
-            }
-            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+            destroy_fences(f.fences);
             const auto lk = sched_.hold();
             lead.tierx.report_pass(f.jobs, f.ok, now);
+            /* A SNAPSHOT READ BACK INTO ITS SLOT goes to the cache's index entry, which the lookup
+             * then serves. One whose entry went while the read was out has nothing to land in, and
+             * the record must not go on naming a slot the store will hand to somebody else. */
+            for (const TierJob& j : f.jobs) {
+                if (!j.ck_want || j.ck_slot < 0 || !lead.tiers.snapshot_in_slot(j.key, j.ck_slot))
+                    continue;
+                if (lead.prefix.reattach_snapshot(j.key, j.ck_slot) != RAD_OK) {
+                    lead.tiers.snapshot_detached(j.key);
+                    lead.kv.free_checkpoint(j.ck_slot);
+                }
+            }
             P.waiting.erase(std::remove(P.waiting.begin(), P.waiting.end(), f.tag), P.waiting.end());
         }
     }
@@ -1307,7 +1381,9 @@ void Engine::tier_tick() {
     {
         std::vector<TierJob> jobs;
         std::vector<char> ok;
-        if (P.io.take(&jobs, &ok)) {
+        std::vector<RadEvent> fences;
+        if (P.io.take(&jobs, &ok, &fences)) {
+            destroy_fences(fences);
             const auto lk = sched_.hold();
             lead.tierx.report_pass(jobs, ok, now);
         }
@@ -1329,6 +1405,22 @@ void Engine::tier_tick() {
         }
     }
 
+    /* ---- what is not live leaves VRAM -------------------------------------------------------- */
+    /* AS SOON AS ITS COPY HAS LANDED, WHILE THE EXPERT SLAB HAS A USE FOR THE BLOCKS. An entry no
+     * running sequence reads and whose host copy is in place costs nothing to give up -- a later
+     * turn restores it in a copy -- and its blocks are lent to the slab. With no lender, or a slab
+     * whose loan already covers every slot it has, the blocks would sit empty in the pool, so the
+     * entry stays where the next turn finds it for free; a request that needs the room takes it
+     * through trim, which drops the same entries on demand.
+     *
+     * NOT THE SNAPSHOTS: they are in host memory already and hold no VRAM. */
+    if (lending_) {
+        int64_t ceiling = 0;
+        for (auto& r : ranks_) ceiling = std::max(ceiling, r->mover.loan_ceiling(Mover::kLendKV));
+        const auto lk = sched_.hold();
+        if (lead.kv.loan_tokens() < ceiling) (void)lead.prefix.drop_clean();
+    }
+
     /* ---- the slow half ---------------------------------------------------------------------- */
     /* AS SOON AS A DISK COPY IS WAITING, not on the clock: until it lands, the entry's host slot
      * cannot be given up for nothing, and a full arena is then a restore that cannot read through
@@ -1338,7 +1430,25 @@ void Engine::tier_tick() {
         tier_last_ns_ = now;
         std::vector<TierJob> jobs;
         lead.tiers.plan(P.slow_budget, &jobs);
-        if (!jobs.empty() && !P.io.submit(std::move(jobs))) {
+        /* A SNAPSHOT'S SLOT IS FILLED BY A COPY ON THE COMPUTE STREAM, issued after the step that
+         * produced the state and before the cache was told of it; the write waits for that copy to
+         * land, and every one of its kind is behind this mark. */
+        bool snaps = false;
+        for (const TierJob& j : jobs) snaps = snaps || j.ck_slot >= 0;
+        int fst = RAD_OK;
+        std::vector<RadEvent> fences = snaps ? rank_fences(false, true, &fst)
+                                             : std::vector<RadEvent>{};
+        /* A mark that could not be made leaves nothing to order the write by: the batch is
+         * reported failed, and every record keeps what it had. */
+        if (fst != RAD_OK) {
+            destroy_fences(fences);
+            const std::vector<char> ok(jobs.size(), 0);
+            const auto lk = sched_.hold();
+            lead.tierx.report_pass(jobs, ok, now);
+            return;
+        }
+        if (!jobs.empty() && !P.io.submit(std::move(jobs), std::move(fences))) {
+            destroy_fences(fences);
             /* The thread is not running -- no disk tier -- and a plan without one holds only drops,
              * which move nothing. They are reported here. */
             std::vector<char> ok(jobs.size(), 1);
@@ -1346,6 +1456,74 @@ void Engine::tier_tick() {
             lead.tierx.report_pass(jobs, ok, now);
         }
     }
+}
+
+std::vector<RadEvent> Engine::rank_fences(bool transfer, bool compute, int* st) {
+    std::vector<RadEvent> out;
+    int rc = RAD_OK;
+    for (int pass = 0; pass < 2; ++pass) {
+        if ((pass == 0 && !transfer) || (pass == 1 && !compute)) continue;
+        for (auto& r : ranks_) {
+            RadEvent e = nullptr;
+            const int s = r->tierx.fence(&e, pass == 1 ? r->ctx.stream() : nullptr);
+            if (s != RAD_OK && rc == RAD_OK) rc = s;
+            out.push_back(e);
+        }
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    if (st) *st = rc;
+    return out;
+}
+
+void Engine::destroy_fences(std::vector<RadEvent>& f) {
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (!f[i]) continue;
+        (void)rad_dev_set(ranks_[i % ranks_.size()]->device);
+        rad_event_destroy(f[i]);
+    }
+    f.clear();
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+}
+
+bool Engine::flush_copies() {
+    if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
+    TierPump& P = *pump_;
+    Rank& lead = *ranks_[0];
+    bool landed = false;
+    const uint64_t t0 = rad_mono_ns();
+    /* Counted only when something was in flight or waiting: a call that found nothing to land
+     * stalled nobody. */
+    struct Note {
+        IdleTiers& t; uint64_t t0; bool worked = false;
+        ~Note() { if (worked) t.note_flush((int64_t)(rad_mono_ns() - t0)); }
+    } note{lead.tiers, t0};
+    /* BOUNDED: each round lands one batch of P.max_copy entries, and a pool short of more than
+     * that many rounds' worth is a pool the tiers cannot relieve in one step. */
+    for (int round = 0; round < 64; ++round) {
+        if (!P.copy.empty()) {
+            note.worked = true;
+            bool good = true;
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (P.copy_st[i] == 0) P.copy_st[i] = ranks_[i]->tierx.wait_copy();
+                if (P.copy_st[i] < 0) good = false;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+            const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
+            lead.tierx.report_pass(P.copy, ok, rad_mono_ns());
+            P.copy.clear();
+            landed = landed || good;
+        }
+        if (!lead.tiers.writeback_waiting()) break;
+        lead.tiers.plan_writeback(P.max_copy, &P.copy);
+        if (P.copy.empty()) break;
+        P.copy_st.assign(ranks_.size(), 0);
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            const int st = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
+            if (st < 0) P.copy_st[i] = st;
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+    }
+    return landed;
 }
 
 /* HAND A READ OFF DISK TO THE IO THREAD, fenced on every rank's transfer stream: the slots it
@@ -1357,25 +1535,20 @@ bool Engine::submit_fetch(uint64_t tag, std::vector<TierJob>&& jobs) {
     TierIO::Fetch f;
     f.tag = tag;
     f.jobs = std::move(jobs);
+    /* THE TRANSFER STREAMS, for the restores that read block slots, and THE COMPUTE STREAMS when a
+     * snapshot comes in: its store slot may have been given up by a snapshot a restore on that
+     * stream is still copying out of. */
+    bool snap = false;
+    for (const TierJob& j : f.jobs) snap = snap || (j.ck_want && j.ck_slot >= 0);
     int st = RAD_OK;
-    for (auto& r : ranks_) {
-        RadEvent e = nullptr;
-        if (st == RAD_OK) st = r->tierx.fence(&e);
-        f.fences.push_back(e);
-    }
-    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    f.fences = rank_fences(true, snap, &st);
     if (st == RAD_OK && P.io.submit_fetch(std::move(f))) {
         P.waiting.push_back(tag);
         return true;
     }
     RAD_ERR("kv tiers: a read off disk could not be handed to the IO thread (%s); the request is "
             "admitted with what host memory holds", st < 0 ? rad_strerror(st) : "not running");
-    for (size_t i = 0; i < f.fences.size(); ++i) {
-        if (!f.fences[i]) continue;
-        (void)rad_dev_set(ranks_[i]->device);
-        rad_event_destroy(f.fences[i]);
-    }
-    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    destroy_fences(f.fences);
     const std::vector<char> ok(f.jobs.size(), 0);
     ranks_[0]->tierx.report_pass(f.jobs, ok, rad_mono_ns());
     return false;
@@ -1395,19 +1568,51 @@ int Engine::serve() {
         RAD_ERR("serve: start() has not run, or stopped at --debug-graph");
         return RAD_E_STATE;
     }
-    if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE) {
-        RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits), so there is "
-                "nothing to sample. An encoder-only plugin cannot serve completions.",
-                plugins_.arch_plugin.c_str());
+    embedding_ = ranks_[0]->program.pooled_buf != RAD_NULL_HANDLE;
+    if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_) {
+        RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits) and no pooled "
+                "output (rad_declare_pooled), so a step produces nothing anyone can read. An "
+                "encoder-only plugin cannot serve.", plugins_.arch_plugin.c_str());
         return RAD_E_UNSUPPORTED;
+    }
+    if (embedding_) {
+        if (cfg_.kld() || cfg_.n_spec > 0) {
+            RAD_ERR("the '%s' plugin is an embedding model: it generates nothing, so --kld and "
+                    "speculative decoding have nothing to work on", plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        const Program& p0 = ranks_[0]->program;
+        pooled_dim_ = p0.buffers[p0.pooled_buf].decl.shape[1];
+        for (size_t i = 1; i < ranks_.size(); ++i) {
+            const Program& pi = ranks_[i]->program;
+            if (pi.pooled_buf == RAD_NULL_HANDLE ||
+                pi.buffers[pi.pooled_buf].decl.shape[1] != pooled_dim_) {
+                RAD_ERR("rank %zu declared a different pooled output from rank 0's", i);
+                return RAD_E_STATE;
+            }
+        }
+        pooled_host_ = static_cast<float*>(
+            rad_dev_alloc(cfg_.max_seqs * pooled_dim_ * (int64_t)sizeof(float),
+                          RAD_MEM_HOST_PINNED));
+        if (!pooled_host_) {
+            RAD_ERR("no pinned host memory for a step's pooled rows (%lld x %lld f32)",
+                    (long long)cfg_.max_seqs, (long long)pooled_dim_);
+            return RAD_E_NOMEM;
+        }
+        /* NO PREFIX CACHE: an encoder keeps no KV to reuse, and attending both ways means a
+         * shared prefix does not even compute to the same rows. */
+        cfg_.prefix_cache = false;
+        RAD_INFO("embedding model: %lld-wide pooled vectors, one step an input, up to %lld "
+                 "tokens an input", (long long)pooled_dim_, (long long)cfg_.max_tok);
     }
 
     /* The scheduler drives ONE block manager. Block ids are pure bookkeeping and identical on
-     * every rank -- the heads divide equally, so every rank's pool has the same geometry and its
-     * free list evolves identically. What differs per rank is the pool BASE, and that lives in
-     * KVPoolBinding. So rank 0's manager owns the bookkeeping and the others exist to own their
-     * own card's allocation. If the geometries ever disagree the block tables mean different
-     * things on different cards, so it is checked rather than assumed. */
+     * every rank: every rank carves the same block count (Engine::configure_kv caps each at the
+     * least rank's), so its free list evolves identically even where the ranks' shares of a
+     * group differ in bytes, or are zero (rad_kv_group_zero). What differs per rank is the pool
+     * BASE, and that lives in KVPoolBinding. So rank 0's manager owns the bookkeeping and the
+     * others exist to own their own card's allocation. If the counts ever disagree the block
+     * tables mean different things on different cards, so it is checked rather than assumed. */
     for (size_t i = 1; i < ranks_.size(); ++i) {
         const auto& a = ranks_[0]->kv.plans();
         const auto& c = ranks_[i]->kv.plans();
@@ -1447,12 +1652,9 @@ int Engine::serve() {
         /* CALLED FROM INSIDE Scheduler::step(), UNDER ITS LOCK -- which is what makes it safe to
          * touch the cache and rank 0's manager here, and why nothing below may call back into the
          * scheduler. */
-        /* A restored session's state needs a device checkpoint slot, and which snapshot gives
-         * one up is the cache's decision: it knows which ones a lookup this step handed out. */
-        ranks_[0]->tierx.set_checkpoint_room(
-            [this] { return ranks_[0]->prefix.free_checkpoint_for_restore(); });
         b->restore_fn = [this](const Request& req) -> IPrefixCache::Restore {
             using R = IPrefixCache::Restore;
+            const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
             TierPump& P = *pump_;
             if (std::find(P.waiting.begin(), P.waiting.end(), req.id) != P.waiting.end())
@@ -1463,13 +1665,27 @@ int Engine::serve() {
             const std::vector<BlockHash> want = pc.restorable_from(req.prompt, mk, &chain);
             /* THE DISK PART IS READ FIRST, ON THE IO THREAD, while this request waits and every
              * other one runs; the restore below then copies host memory and nothing else. Asked
-             * only when something could be on disk or in flight: a chain wholly in VRAM is the
-             * common case, and it is thousands of keys. */
-            if (!want.empty() || !P.waiting.empty()) {
+             * on every attempt, because a chain wholly in VRAM can still want a read: its deepest
+             * snapshot may have given its store slot up and be on disk alone.
+             *
+             * THAT SNAPSHOT NEEDS A STORE SLOT TO LAND IN, and the store's free list is rank 0's
+             * manager's: one is taken here -- making room by detaching a snapshot the disk also
+             * holds, which is the cache's choice -- and handed to the plan, which gives it back
+             * when it does not read the snapshot after all. */
+            {
                 std::vector<TierJob> reads;
-                if (ranks_[0]->tiers.plan_fetch(chain, &reads, rad_mono_ns())) {
-                    if (reads.empty() || submit_fetch(req.id, std::move(reads))) return R::Wait;
+                int32_t ck = -1;
+                if (ranks_[0]->tiers.snapshot_fetch_wanted(chain) &&
+                    ranks_[0]->kv.alloc_checkpoint(&ck) != RAD_OK) {
+                    ck = -1;
+                    if (pc.free_checkpoint_for_restore() &&
+                        ranks_[0]->kv.alloc_checkpoint(&ck) != RAD_OK)
+                        ck = -1;
                 }
+                const bool wait = ranks_[0]->tiers.plan_fetch(chain, &reads, rad_mono_ns(), &ck);
+                if (ck >= 0) ranks_[0]->kv.free_checkpoint(ck);
+                if (wait && (reads.empty() || submit_fetch(req.id, std::move(reads))))
+                    return R::Wait;
             }
             if (want.empty()) return R::Done;
             /* THE WHOLE CHAIN IN ONE RESTORE. A 4-token block makes a long conversation tens of
@@ -1508,22 +1724,20 @@ int Engine::serve() {
                      * them too, and would be released later from under whoever the pool gives them
                      * to. Both are let go, so the blocks return to the pool and the key is simply
                      * unknown. */
+                    ranks_[0]->tierx.quiesce();
                     for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
                         if (j.blocks[k] >= 0) ranks_[0]->kv.release_block(cg[k], j.blocks[k]);
                     ranks_[0]->tiers.forget(j.key);
-                    if (j.ck_dev >= 0) ranks_[0]->kv.free_checkpoint(j.ck_dev);
-                    continue;
                 }
-                /* AND THE RECURRENT HALF, into the slot the restore allocated for it. Without this
-                 * the session gets its attention hit back and replays every linear layer from
-                 * token zero, which on a long transcript is most of a prefill. NOBODY ELSE OWNS
-                 * THAT SLOT UNTIL THE CACHE TAKES IT: if the index entry the snapshot belongs to
-                 * was retired, the slot has no path back to the free list. */
-                if (j.ck_dev >= 0 && pc.reattach_snapshot(j.key, j.ck_dev) != RAD_OK)
-                    ranks_[0]->kv.free_checkpoint(j.ck_dev);
             }
+            ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
             return R::Done;
         };
+        /* AN EVICTION THAT WOULD LOSE AN ENTRY WAITS FOR ITS COPY INSTEAD. Called by the
+         * prefix cache binding under the scheduler's lock, on this thread, when dropping the
+         * entries that already have a host copy did not free enough: every copy waiting is
+         * planned, issued and landed now, so the entries it covers can leave VRAM and be kept. */
+        b->flush_fn = [this]() -> bool { return flush_copies(); };
     }
     /* EVERY RANK'S CARD, STREAM AND ARENA. The batch is one build shared by pointer (spec §1) and
      * that is right for the host side; the DEVICE side is staged per rank, because a rank reading
@@ -1534,10 +1748,6 @@ int Engine::serve() {
     for (auto& rk : ranks_)
         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program });
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
-    /* The step staging the budget kept room for exists now, so a checkpoint slot backed from here
-     * on leaves the headroom and only what is still to be built on first use. */
-    set_checkpoint_floors(std::max<int64_t>(cfg_.gpu_headroom_mib, 0) * (1ll << 20) +
-                          late_lazy_bytes_);
 
     for (auto& r : ranks_) r->sampler.attach_vocab(vocab_view_.get());
 
@@ -2024,8 +2234,42 @@ int Engine::run_server() {
     /* load_from_vocab warns on its own when the template is missing or will not compile; all we
      * decide here is whether the endpoint exists. The reply format is the architecture plugin's
      * when it declares one, and the template's otherwise. */
+    /* WHAT AN EMBEDDING MODEL SERVES: /v1/embeddings, and no chat. */
+    /* Its named prompts are the checkpoint's sentence-transformers configuration
+     * (`sentence_transformers.prompts.*`), and a `messages` input renders through its chat
+     * template. */
+    struct EmbedInfo final : server::IEmbedder {
+        int64_t d = 0, n = 0;
+        const RadModelMeta* meta = nullptr;
+        server::IChatTemplate* tpl = nullptr;
+        int64_t dim() const override { return d; }
+        int64_t max_input() const override { return n; }
+        bool prompt(const std::string& name, std::string* text) const override {
+            const std::string key = "sentence_transformers.prompts." + name;
+            const char* v = rad_meta_gets(meta, key.c_str(), nullptr);
+            if (!v) return false;
+            *text = v;
+            return true;
+        }
+        std::string default_prompt() const override {
+            const char* v = rad_meta_gets(meta, "sentence_transformers.default_prompt_name", "");
+            return v ? std::string(v) : std::string();
+        }
+        server::IChatTemplate* message_template() const override { return tpl; }
+    } embed_info;
+    embed_info.d = pooled_dim_;
+    embed_info.n = cfg_.max_tok;
+    embed_info.meta = &meta_;
+    if (embedding_) d.embed = &embed_info;
+
     const RadChatFormat* declared_format = rad_tools_chat_format(plugins_, meta_);
-    if (vocab_ && !vocab_->chat_template().empty() &&
+    if (embedding_) {
+        /* No chat endpoint: the model's template, when it has one, renders a `messages` input. */
+        if (vocab_ && !vocab_->chat_template().empty() &&
+            chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
+            chat_bridge.ready())
+            embed_info.tpl = &chat_bridge;
+    } else if (vocab_ && !vocab_->chat_template().empty() &&
         chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
         chat_bridge.ready()) {
         d.chat = &chat_bridge;
@@ -2035,6 +2279,7 @@ int Engine::run_server() {
     }
 
     server::ServerOptions o{};
+    o.embedding_model = embedding_;
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
                : meta_.name && *meta_.name       ? meta_.name : "radiance";
     o.host     = cfg_.host;
@@ -2045,10 +2290,14 @@ int Engine::run_server() {
      * more choices a request; the floor keeps a small batch from refusing what it would queue. */
     o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
     o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+    o.model_path = cfg_.model;
     o.default_reasoning_effort = cfg_.reasoning_effort;
+    o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
     o.default_sampling = resolve_sampling_defaults(meta_, file_ != nullptr, cfg_);
     o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
+    /* An embedding model samples nothing, so it has no logprobs to give. */
+    o.supports_logprobs = !embedding_ && ranks_[0]->sampler.has_logprobs();
     /* -1 leaves ServerOptions' own default, which is `auto` (0). That is resolved per request
      * against the context, so it needs one to resolve against. */
     if (cfg_.default_max_tokens >= 0) o.default_max_tokens = cfg_.default_max_tokens;
@@ -2097,15 +2346,37 @@ int Engine::run_server() {
         }
         vc.max_patches = encd.max_patches;
         /* THE COMMAND LINE OVER THE CONTAINER, field by field, and the result checked as a whole:
-         * a minimum stated alone can land above the maximum the container states. */
-        if (cfg_.image_min_pixels)       vc.image_min_pixels  = *cfg_.image_min_pixels;
-        if (cfg_.image_max_pixels)       vc.image_max_pixels  = *cfg_.image_max_pixels;
-        if (cfg_.video_min_pixels)       vc.video_min_pixels  = *cfg_.video_min_pixels;
-        if (cfg_.video_max_pixels)       vc.video_max_pixels  = *cfg_.video_max_pixels;
+         * a minimum stated alone can land above the maximum the container states.
+         *
+         * A TOKEN-BUDGET PROCESSOR (Gemma 4's) sizes images and frames by soft tokens, not pixel
+         * bands: the band flags would do nothing on it, so they are refused by name, and the
+         * budgets come from --image-tokens and --video-max-frame-tokens. */
+        if (vc.family == mm::Family::Gemma4) {
+            if (cfg_.image_min_pixels || cfg_.image_max_pixels || cfg_.video_min_pixels ||
+                cfg_.video_max_pixels || cfg_.video_min_frames) {
+                RAD_ERR("media: this model's processor sizes images and video frames by a token "
+                        "budget, so --image-min/max-pixels, --video-min/max-pixels and "
+                        "--video-min-frames do nothing; use --image-tokens and "
+                        "--video-max-frame-tokens");
+                return RAD_E_INVAL;
+            }
+            if (cfg_.image_tokens)           vc.image_soft_tokens = *cfg_.image_tokens;
+            if (cfg_.video_max_frame_tokens) vc.video_soft_tokens = *cfg_.video_max_frame_tokens;
+        } else {
+            if (cfg_.image_tokens) {
+                RAD_ERR("media: --image-tokens is a token budget, and this model's processor "
+                        "sizes images by pixels (--image-min-pixels, --image-max-pixels)");
+                return RAD_E_INVAL;
+            }
+            if (cfg_.image_min_pixels)       vc.image_min_pixels  = *cfg_.image_min_pixels;
+            if (cfg_.image_max_pixels)       vc.image_max_pixels  = *cfg_.image_max_pixels;
+            if (cfg_.video_min_pixels)       vc.video_min_pixels  = *cfg_.video_min_pixels;
+            if (cfg_.video_max_pixels)       vc.video_max_pixels  = *cfg_.video_max_pixels;
+            if (cfg_.video_min_frames)       vc.min_frames        = *cfg_.video_min_frames;
+            if (cfg_.video_max_frame_tokens) vc.max_frame_rows    = *cfg_.video_max_frame_tokens;
+        }
         if (cfg_.video_fps)              vc.fps               = *cfg_.video_fps;
-        if (cfg_.video_min_frames)       vc.min_frames        = *cfg_.video_min_frames;
         if (cfg_.video_max_frames)       vc.max_frames        = *cfg_.video_max_frames;
-        if (cfg_.video_max_frame_tokens) vc.max_frame_rows    = *cfg_.video_max_frame_tokens;
         if (cfg_.max_source_pixels)      vc.max_source_pixels = *cfg_.max_source_pixels;
         if (cfg_.media_flags_set() && vc.check(&why) < 0) {
             RAD_ERR("media: the media flags and what the container states disagree: %s",
@@ -2127,18 +2398,32 @@ int Engine::run_server() {
                     (long long)encd.patch_dim, (long long)encd.merge);
             return RAD_E_INVAL;
         }
+        if (vc.family == mm::Family::Gemma4 &&
+            (int64_t)std::max(vc.image_soft_tokens, vc.video_soft_tokens) * vc.merge * vc.merge >
+                encd.max_patches) {
+            RAD_ERR("media: an image of %d soft tokens or a video frame of %d is more patches than "
+                    "one encoder pass holds (--mm-max-patches %lld)", vc.image_soft_tokens,
+                    vc.video_soft_tokens, (long long)encd.max_patches);
+            return RAD_E_INVAL;
+        }
         mm_proc = std::make_unique<mm::Processor>();
         RAD_TRY(mm_proc->init(vc, [&tok_bridge](const std::string& t) {
             return tok_bridge.encode(t, /*add_special=*/false, /*parse_special=*/false);
         }));
-        mm_bridge = std::make_unique<server::MultimodalBridge>(mm_proc.get(), encd.modalities);
-        d.mm = mm_bridge.get();
         o.allow_image = (encd.modalities & RAD_MM_IMAGE) != 0;
         o.allow_video = (encd.modalities & RAD_MM_VIDEO) != 0;
         if (!mm::decoder_available())
             RAD_WARN("media: the '%s' encoder is loaded but this build has no media decoder "
                      "(RAD_WITH_FFMPEG), so every media part will be refused",
                      ranks_[0]->program.encoder_name.c_str());
+        else if (mm_proc->config().family == mm::Family::Gemma4)
+            RAD_INFO("media: %s%s through '%s'; an image becomes at most %d soft tokens (a "
+                     "request's image_tokens may ask for 70..1120), a video %d a frame at %.3g "
+                     "frames a second, at most %d frames; %lld patches a pass",
+                     o.allow_image ? "images" : "", o.allow_video ? " and video" : "",
+                     ranks_[0]->program.encoder_name.c_str(), mm_proc->config().image_soft_tokens,
+                     mm_proc->config().video_soft_tokens, mm_proc->config().fps,
+                     mm_proc->config().max_frames, (long long)encd.max_patches);
         else
             RAD_INFO("media: %s%s through '%s'; an image resizes to at most %lld pixels (%lld "
                      "patches a pass), a video to %lld pixels over all its frames",
@@ -2147,8 +2432,42 @@ int Engine::run_server() {
                      (long long)mm_proc->config().image_max_pixels, (long long)encd.max_patches,
                      (long long)mm_proc->config().video_max_pixels);
     }
+    /* AUDIO, WHEN THE PROGRAM DECLARED AN AUDIO ENCODER: the feature extractor reads its framing
+     * from the container, and the encoder states the frame width and the frames an output row. */
+    const RadEncoderDecl& aend = ranks_[0]->program.audio_encoder;
+    if (aend.modalities != 0) {
+        mm::AudioConfig ac;
+        std::string why;
+        if (ac.from_meta(meta_, &why) < 0) {
+            RAD_ERR("the '%s' encoder has no feature extractor: %s",
+                    ranks_[0]->program.audio_encoder_name.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+        if (ac.n_mels != aend.patch_dim) {
+            RAD_ERR("the container's feature extractor makes %d-bin frames; the '%s' encoder takes "
+                    "%lld", ac.n_mels, ranks_[0]->program.audio_encoder_name.c_str(),
+                    (long long)aend.patch_dim);
+            return RAD_E_INVAL;
+        }
+        ac.merge = (int32_t)aend.merge;
+        ac.max_frames = aend.max_patches;
+        if (!mm_proc) mm_proc = std::make_unique<mm::Processor>();
+        RAD_TRY(mm_proc->init_audio(ac));
+        o.allow_audio = true;
+        if (mm::decoder_available())
+            RAD_INFO("media: audio through '%s'; a clip is cut at %.3g s, %d mel bins a %d ms frame, "
+                     "%d frames a token; %lld frames a pass",
+                     ranks_[0]->program.audio_encoder_name.c_str(),
+                     (double)ac.max_samples / (double)ac.rate, ac.n_mels,
+                     ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
+    }
+    if (mm_proc) {
+        mm_bridge = std::make_unique<server::MultimodalBridge>(
+            mm_proc.get(), encd.modalities | aend.modalities);
+        d.mm = mm_bridge.get();
+    }
 
-    if (encd.modalities == 0 && cfg_.media_flags_set())
+    if (encd.modalities == 0 && aend.modalities == 0 && cfg_.media_flags_set())
         RAD_WARN("media: the media flags do nothing here -- this model %s",
                  cfg_.mm_max_patches == 0 ? "is served text only (--mm-max-patches 0)"
                                           : "takes no images or video");
@@ -2172,6 +2491,28 @@ int Engine::run_server() {
                      "that sends no reasoning effort of its own will be answered 400: %s",
                      cfg_.reasoning_effort.c_str(), eff_why.c_str());
     }
+    /* THE EFFORTS THE TEMPLATE TAKES, said once: a client sending another gets this set back in
+     * its 400 and can read it off /server_info beforehand. A map whose target the template
+     * refuses would refuse every request it maps, so it stops startup. */
+    if (d.chat) {
+        const std::vector<std::string> efforts = srv.probe_reasoning_efforts();
+        std::string mapped;
+        for (const auto& [from, to] : cfg_.reasoning_effort_map)
+            mapped += fmt("%s%s -> %s", mapped.empty() ? "" : ", ", from.c_str(), to.c_str());
+        if (!efforts.empty()) {
+            std::string list;
+            for (const std::string& e : efforts) list += (list.empty() ? "" : ", ") + e;
+            RAD_INFO("chat: the template takes reasoning_effort %s, and none or minimal turn "
+                     "thinking off%s%s", list.c_str(), mapped.empty() ? "" : "; mapped: ",
+                     mapped.c_str());
+        } else if (!mapped.empty()) {
+            RAD_INFO("chat: reasoning_effort mapped: %s", mapped.c_str());
+        }
+        if (const std::string why = srv.check_reasoning_effort_map(); !why.empty()) {
+            RAD_ERR("--reasoning-effort-map %s", why.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     /* A BUDGET THE MODEL CANNOT HOLD STOPS STARTUP, as --chat-template-kwargs does: the default
      * would apply to no request at all, and the operator who set it would not find out. */
     if (const std::string why = srv.check_thinking_budget(); !why.empty()) {
@@ -2179,9 +2520,13 @@ int Engine::run_server() {
                 why.c_str());
         return RAD_E_INVAL;
     }
-    RAD_INFO("serving on http://%s:%d  (/v1/completions%s)%s", o.host.c_str(), o.port,
-             d.chat ? "; /v1/chat/completions with tools and reasoning" : "; chat is 501",
-             o.api_key.empty() ? "" : "  -- a bearer key is required");
+    if (embedding_)
+        RAD_INFO("serving on http://%s:%d  (/v1/embeddings; completions and chat are 501)%s",
+                 o.host.c_str(), o.port, o.api_key.empty() ? "" : "  -- a bearer key is required");
+    else
+        RAD_INFO("serving on http://%s:%d  (/v1/completions%s)%s", o.host.c_str(), o.port,
+                 d.chat ? "; /v1/chat/completions with tools and reasoning" : "; chat is 501",
+                 o.api_key.empty() ? "" : "  -- a bearer key is required");
 
     /* THE LIVE VIEW (spec §16), constructed here and nowhere else.
      *

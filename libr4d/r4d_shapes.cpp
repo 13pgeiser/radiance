@@ -382,11 +382,12 @@ extern "C" int r4d_shape_cast(const RadParam* p, int n_p, int operand,
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
     /* `from` and `to` are separate keys because the whole point of the op is that the two ends
-     * differ. This row is compiled for bf16 -> bf16 only -- it is a strided row copy -- and the
-     * shim refuses anything else on dtype, so a geometry that names another pair is declined here
-     * rather than described into a refusal. */
+     * differ. Two rows serve it -- bf16 -> bf16 (a strided row copy) and bf16 -> f32 (the
+     * widening) -- and the shims refuse anything else on dtype, so a geometry that names another
+     * pair is declined here rather than described into a refusal. */
     const uint32_t f = dt_par(p, n_p, "from"), t = dt_par(p, n_p, "to");
-    if (f != (uint32_t)RAD_BF16 || t != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
+    if (f != (uint32_t)RAD_BF16 || (t != (uint32_t)RAD_BF16 && t != (uint32_t)RAD_F32))
+        return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = { opd(f, M, n), opd(t, M, n) };
     R4D_PICK(l);
 }
@@ -525,6 +526,25 @@ extern "C" int r4d_shape_binary(const RadParam* p, int n_p, int operand,
     const int64_t n = pi(p, n_p, "n");
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
+/* mul_weight: the one-row form of the weight (a per-channel gain), or with `scalar` the
+ * one-element form. */
+extern "C" int r4d_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t wn = pi(p, n_p, "scalar") ? 1 : n;
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, 1, wn), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_fill(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n) };
     R4D_PICK(l);
 }
 
@@ -757,6 +777,20 @@ extern "C" int r4d_shape_sample_argmax(const RadParam* p, int n_p, int operand,
         opd((uint32_t)RAD_F32, M, nv),
         opd_sample_params(M),
         opd((uint32_t)RAD_I32, M),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_sample_logprobs(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t nv = pi(p, n_p, "n_vocab");
+    const int64_t k  = pi(p, n_p, "k");
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, nv),
+        opd_sample_params(M),
+        opd((uint32_t)RAD_F32, M, 2 + 2 * k),
     };
     R4D_PICK(l);
 }
@@ -1274,6 +1308,35 @@ extern "C" int r4d_shape_router_topk_scatter(const RadParam* p, int n_p, int ope
         opd((uint32_t)RAD_I32, M * k),
         opd((uint32_t)RAD_I32, nl + 1),
         opd((uint32_t)RAD_I32, nl),
+    };
+    R4D_PICK(l);
+}
+/* The router's gemm_nt in front of router_topk_scatter, and the shared gate's gemm_nt at N = 1
+ * beside it: the three lists, with `logits` named once as the GEMM's output. */
+extern "C" int r4d_shape_router_gemm_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                  RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    /* 512 experts: the selection keeps sixteen logits a lane (kMaxExpert in r4d_moe.hip), which
+     * is the shim's bound and the row's constraint. */
+    if (ne <= 0 || ne > 512 || k <= 0 || k > ne || K <= 0) return RAD_E_UNSUPPORTED;
+    if (M > 64 || M * k > 1024) return RAD_E_UNSUPPORTED;
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd(D, ne, K),
+        opd(D, 1, K),
+        opd(D, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd(D, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+        opd(D, M, 1),
     };
     R4D_PICK(l);
 }

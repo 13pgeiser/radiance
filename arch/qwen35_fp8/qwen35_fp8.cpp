@@ -339,7 +339,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dg.eps           = (float)rad_meta_getf(meta, "draft.rms_norm_eps", 0.0);
     dg.theta         = (float)rad_meta_getf(meta, "draft.rope_parameters.rope_theta",
                                             rad_meta_getf(meta, "draft.rope_theta", 0.0));
-    dg.rope_scale    = 1.0f;
+    RAD_ARCH_TRY(yarn_from(dg, meta, "draft.", dg.head_dim));
     /* PLAIN RMS NORM. The drafter uses the ordinary norm where the trunk uses GemmaRMSNorm, and
      * the checkpoint agrees rather than only vLLM -- rad_block_dflash2.h has the numbers. Two
      * conventions in one process, which is exactly why this is a second Geom and not a flag. */
@@ -493,13 +493,24 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
      * vocab-sharded, asked here rather than re-derived, because a buffer that disagreed with the
      * op declared over it is a read past its end. */
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, dc.sel_topk});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, dc.sel_topk});
+    /* THE CANDIDATES ARE RESCORED against the target's head when logit_rerank can read its plane
+     * (fp8 or int8 rows) and every candidate a rank proposes is one it owns -- the rule the block
+     * applies; the planes are then kRerankR wide and the selector reads the first sel_topk. */
+    {
+        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
+            m.df.w_lm  = m.w_lm_head;
+            m.df.top_w = Dflash2::kRerankR;
+        }
+    }
+    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
+    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
+    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
     /* The vocab-parallel candidate exchange, and only when there is one: this rank's top-R as
      * (int32 id, float value) pairs and the all-gathered world_size * R of them. */
     if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, dc.sel_topk, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * dc.sel_topk, 2});
+        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
+        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
     }
     /* NAMED, because the engine reads the draft out of it by name: a DFlash2 pass proposes through
      * the selector and never through the sampler's token buffer. */
@@ -635,6 +646,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_INVAL;
     }
 
+    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot));
     GdnFP8::Config& gc = m.gcfg;
     const int64_t n_head_k_all = meta_int2(meta, "qwen35.ssm.group_count",
                                            "linear_num_key_heads", 0);
@@ -677,7 +689,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * the 16 attention layers pay it, because the 48 delta-net layers carry fixed-size state
      * instead. At eight sequences of 16k that is 4.3 GB of read traffic a step, which is most of
      * what depth costs at that concurrency, and halving the width halves it. It also halves what a
-     * sequence costs in --vram-kv-mib, which is context and batch size as well as time.
+     * sequence costs in the KV pool, which is context and batch size as well as time.
      *
      * IT IS OFF BY DEFAULT ON A QUALITY ARGUMENT, not as a precaution. Greedy continuations from a
      * long prompt agree between bf16 and fp8 for the first few hundred tokens and then diverge,
@@ -952,7 +964,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * which is why `aw.cos_sin` is cleared rather than left pointing at a plane nothing fills. Its
      * band is the fused prologue's (qk_fuse_rows), so a step the prologue does not serve -- a
      * prefill chunk, where the fill's grid is one block a TOKEN -- issues no fill either. */
-    m.op_rope_cs = rw(b, RAD_OP(b, "rope_table",
+    m.op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
                          RAD_PARAMS(RAD_RANGE("M", 1, qk_fuse_rows(g)), RAD_INT("rot", m.n_rot),
                                     RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
                                     RAD_STR("dtype", "f32")),

@@ -10,6 +10,7 @@
 #include "mm/processor.h"
 #include "rad_test.h"
 
+#include "server/adapters.h"
 #include "server/http.h"
 #include "server/json_partial.h"
 #include "server/liveview.h"
@@ -17,6 +18,8 @@
 #include "server/oai.h"
 #include "server/server.h"
 #include "server/sink.h"
+#include "text/chatfmt.h"
+#include "text/chatparse.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,8 +64,16 @@ struct FakeDetok : IDetokenizer {
 
 struct FakeTokenizer : ITokenizer {
     mutable bool last_parse_special = false;
+    /* A vocabulary with llama's three fill-in-the-middle markers as special tokens, for /infill. */
+    bool fim = false;
+    static const char* fim_name(int32_t id) {
+        return id == 1001 ? "<PRE>" : id == 1002 ? "<SUF>" : id == 1003 ? "<MID>" : nullptr;
+    }
     std::vector<int32_t> encode(const std::string& s, bool, bool parse_special) const override {
         last_parse_special = parse_special;
+        if (fim && parse_special)
+            for (int32_t id = 1001; id <= 1003; ++id)
+                if (s == fim_name(id)) return { id };
         std::vector<int32_t> v;
         v.reserve(s.size());
         for (unsigned char c : s) v.push_back((int32_t)c);
@@ -69,8 +81,12 @@ struct FakeTokenizer : ITokenizer {
     }
     std::string decode(const std::vector<int32_t>& t) const override {
         std::string s;
-        for (int32_t x : t) if (x > 0) s.push_back((char)x);
+        for (int32_t x : t) if (x > 0) s += token_bytes(x);
         return s;
+    }
+    std::string token_bytes(int32_t id) const override {
+        if (fim && fim_name(id)) return fim_name(id);
+        return std::string(1, (char)id);
     }
     int32_t eos() const override { return 0; }
     int32_t bos() const override { return 1; }
@@ -102,6 +118,14 @@ struct FakeChatTemplate : IChatTemplate {
         if (!refuse_kwarg.empty() && opt.template_kwargs.count(refuse_kwarg)) {
             if (why) *why = "the template does not take " + refuse_kwarg;
             return RAD_E_UNSUPPORTED;
+        }
+        /* And one with a set of its own, as Qwen3.8's xhigh|medium|low. */
+        if (!efforts.empty() && opt.template_kwargs.count("reasoning_effort")) {
+            const std::string& v = opt.template_kwargs.at("reasoning_effort");
+            if (std::find(efforts.begin(), efforts.end(), v) == efforts.end()) {
+                if (why) *why = "Jinja Exception: Unexpected reasoning effort " + v;
+                return RAD_E_UNSUPPORTED;
+            }
         }
         std::string s;
         int tool_msgs = 0;
@@ -135,7 +159,8 @@ struct FakeChatTemplate : IChatTemplate {
         }
         /* The parser is built per render and reads calls only for a request that sent tools --
          * the contract the real bridge keeps (IReplyParser). */
-        if (with_parser && think_reply) out->parser = std::make_shared<FakeThinkParser>();
+        if (real_parser) out->parser = real_parser;
+        else if (with_parser && think_reply) out->parser = std::make_shared<FakeThinkParser>();
         else if (with_parser) out->parser = std::make_shared<FakeReplyParser>(!tools.empty());
         out->think_open = think_open;
         out->think_close = think_close;
@@ -149,23 +174,33 @@ struct FakeChatTemplate : IChatTemplate {
     bool        with_parser = false;
     /* The reply reads as reasoning then content, not as a tool call. */
     bool        think_reply = false;
+    /* A real reply parser to hand out instead of the fake one. */
+    std::shared_ptr<IReplyParser> real_parser;
     std::string refusal;
     std::string refuse_kwarg;
+    std::vector<std::string> efforts;   /* JSON text, as the template context carries them */
     /* The reasoning block a render reports. FakeTokenizer makes a one-byte marker one token. */
     std::string think_open, think_close;
     bool        think_starts_open = false;
 
     /* Reads "TOOL:<name>:<json...>" -- everything after the second colon is the arguments,
      * however incomplete, and it arrives a piece at a time. That is exactly the shape the
-     * streaming path has to cope with. With calls off every byte is content. */
+     * streaming path has to cope with. With calls off every byte is content. The call is open
+     * when the reply ends before its arguments are whole, and its text is then the reply. */
     struct FakeReplyReader : IReplyReader {
         explicit FakeReplyReader(bool calls) : calls_(calls) {}
         void feed(std::string_view t, std::vector<ReplyDelta>* out) override {
             text_.append(t);
             step(out, false);
         }
-        void finish(std::vector<ReplyDelta>* out) override { step(out, true); }
+        void finish(std::vector<ReplyDelta>* out) override {
+            step(out, true);
+            msg_.open_call = !msg_.tool_calls.empty() && !json_complete(msg_.tool_calls[0].arguments);
+        }
         ParsedMessage message() const override { return msg_; }
+        std::string content_with_open_call(std::string_view reply) const override {
+            return msg_.open_call ? std::string(reply) : msg_.content;
+        }
     private:
         void emit(std::vector<ReplyDelta>* out, ReplyDelta::Kind k, std::string s) {
             if (out) out->push_back({ k, 0, std::move(s) });
@@ -230,6 +265,10 @@ struct FakeChatTemplate : IChatTemplate {
             }
         }
         ParsedMessage message() const override { return msg_; }
+        std::string content_with_open_call(std::string_view) const override {
+            /* The reader never opens a call, so there is nothing to read back. */
+            return msg_.content;
+        }
     private:
         void emit(std::vector<ReplyDelta>* out, ReplyDelta::Kind k, std::string s) {
             if (out && !s.empty()) out->push_back({ k, 0, std::move(s) });
@@ -291,8 +330,8 @@ struct FakeGrammar : IGrammarCompiler {
  * server's own validation of them. */
 struct FakeMultimodal : IMultimodal {
     bool accepts(MediaKind) const override { return true; }
-    int prepare(MediaKind, const std::vector<uint8_t>&, std::shared_ptr<mm::Item>* out,
-                std::string*) override {
+    int prepare(MediaKind, const std::vector<uint8_t>&, const MediaOpts&,
+                std::shared_ptr<mm::Item>* out, std::string*) override {
         auto it = std::make_shared<mm::Item>();
         it->expand = { 0 };
         *out = std::move(it);
@@ -313,11 +352,14 @@ struct FakeScheduler : IScheduler {
     /* Nonzero: every token after the first is a verify step that proposed this many drafts and
      * accepted one, as a speculating engine reports them. */
     int32_t drafts = 0;
-    SchedMetrics m;
+    server::SchedMetrics m;
 
     std::mutex mu;
     std::vector<uint64_t> submitted;
     SamplingParams last_sp;              /* what the last submitted request was to sample with */
+    std::vector<std::string> last_stop;  /* ...and the stop strings it was handed */
+    std::string last_label;              /* ...its session label */
+    int32_t last_max_tokens = 0;         /* ...and its max_tokens */
     std::vector<uint64_t> cancelled;
     std::vector<std::thread> workers;
     std::atomic<uint64_t> next_id{1};
@@ -335,6 +377,9 @@ struct FakeScheduler : IScheduler {
             std::lock_guard<std::mutex> lk(mu);
             submitted.push_back(id);
             last_sp = r.sp;
+            last_stop = r.stop;
+            last_label = r.session_label;
+            last_max_tokens = r.max_tokens;
         }
         void* sink = r.sink;
         int32_t cap = r.max_tokens;
@@ -343,9 +388,10 @@ struct FakeScheduler : IScheduler {
         const int fst = fail_status;
         const char* fwhy = fail_why;
         const int32_t nd = drafts;
+        const int np = r.sp.n_probs;
         /* Under the lock: over a real socket, submits arrive from several HTTP workers at once. */
         std::lock_guard<std::mutex> lk(mu);
-        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd] {
+        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np] {
             sink_admitted(sink);
             sink_prompt_stats(sink, 8, 4);
             int32_t n = 0;
@@ -353,7 +399,17 @@ struct FakeScheduler : IScheduler {
                 if (n >= cap) break;
                 if (sink_cancelled(sink)) { sink_finish(sink, Finish::Cancelled); return; }
                 if (n > 0 && nd > 0) sink_drafts(sink, nd, 1);
-                if (!sink_push(sink, (int32_t)(unsigned char)c)) return;
+                /* Logprobs when asked: the n-th token at -(n+1)/4, and alternatives 'x', 'y', ...
+                 * at -1, -2, ... */
+                TokenLogprobs lp;
+                lp.token = (int32_t)(unsigned char)c;
+                lp.logprob = -0.25f * (float)(n + 1);
+                lp.n_top = np > 0 ? np : 0;
+                for (int j = 0; j < lp.n_top; ++j) {
+                    lp.top_id[j] = 'x' + j;
+                    lp.top_lp[j] = -1.0f - (float)j;
+                }
+                if (!sink_push(sink, (int32_t)(unsigned char)c, np >= 0 ? &lp : nullptr)) return;
                 ++n;
                 if (h && n >= 3) break;
             }
@@ -376,7 +432,7 @@ struct FakeScheduler : IScheduler {
         cancelled.push_back(id);
     }
 
-    SchedMetrics metrics() const override { return m; }
+    server::SchedMetrics metrics() const override { return m; }
 
     bool saw_cancel() {
         std::lock_guard<std::mutex> lk(mu);
@@ -392,7 +448,8 @@ struct Fixture {
     FakeGrammar      gram;
     std::unique_ptr<Server> srv;
 
-    explicit Fixture(bool with_tools = true) {
+    explicit Fixture(bool with_tools = true, int64_t max_ctx = 0, const char* model_path = "",
+                     bool logprobs = false) {
         Deps d;
         d.sched = &sched;
         d.tok = &tok;
@@ -405,6 +462,9 @@ struct Fixture {
         o.model_id = "test-model";
         o.default_max_tokens = 32;
         o.max_seqs = 4;
+        o.max_ctx = max_ctx;
+        o.model_path = model_path;
+        o.supports_logprobs = logprobs;
         srv.reset(new Server(d, o));
     }
 
@@ -889,12 +949,25 @@ TEST(unsupported_parameters_are_400_and_name_themselves) {
     CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("unsupported_parameter"));
     CHECK(e["error"]["message"].get<std::string>().find("logit_bias") != std::string::npos);
 
-    /* A parameter nobody has heard of is refused too, rather than silently dropped. */
+    /* A parameter nobody has heard of is a client's own extension, and is ignored as llama.cpp
+     * and vLLM ignore it (#47: OpenRouter's session_id, refused, broke the client). */
     HttpResponse r2 = f.post("/v1/chat/completions",
-                             R"({"messages":[{"role":"user","content":"hi"},{}],
-                                 "wobble":1})");
-    CHECK_EQ(r2.status, 400);
-    CHECK(r2.body.find("wobble") != std::string::npos);
+                             R"({"messages":[{"role":"user","content":"hi"}],
+                                 "wobble":1,"session_id":"abc"})");
+    CHECK_EQ(r2.status, 200);
+
+    /* What llama.cpp-built clients send on every request: the samplers this server does not run,
+     * at their off values. Accepted there, and refused by name the moment one is switched on. */
+    HttpResponse off = f.post("/v1/chat/completions",
+                             R"({"messages":[{"role":"user","content":"hi"}],
+                                 "mirostat":0,"top_n_sigma":-1,"dynatemp_range":0,
+                                 "logit_bias":{},"cache_prompt":true,"id_slot":-1,
+                                 "backend_sampling":false,"speculative.n_max":16})");
+    CHECK_EQ(off.status, 200);
+    HttpResponse on = f.post("/v1/chat/completions",
+                             R"({"messages":[{"role":"user","content":"hi"}],"mirostat":2})");
+    CHECK_EQ(on.status, 400);
+    CHECK_EQ(json::parse(on.body)["error"]["param"].get<std::string>(), std::string("mirostat"));
 
     /* Out-of-range values name the field and the range. */
     HttpResponse r3 = f.post("/v1/chat/completions",
@@ -902,23 +975,6 @@ TEST(unsupported_parameters_are_400_and_name_themselves) {
                                  "temperature":9})");
     CHECK_EQ(r3.status, 400);
     CHECK(r3.body.find("temperature") != std::string::npos);
-
-    /* A forced tool choice is refused rather than approximated: the template's forced-call
-     * grammar does not terminate, so honouring it would mean a reply that runs to max_tokens. */
-    HttpResponse r4 = f.post("/v1/chat/completions",
-                             R"({"messages":[{"role":"user","content":"hi"}],
-                                 "tools":[{"type":"function","function":{"name":"f"}}],
-                                 "tool_choice":"required"})");
-    CHECK_EQ(r4.status, 400);
-    CHECK(r4.body.find("tool_choice") != std::string::npos);
-
-    /* ...and the object form is the same refusal, not a different one. */
-    HttpResponse r4b = f.post("/v1/chat/completions",
-                              R"({"messages":[{"role":"user","content":"hi"}],
-                                  "tools":[{"type":"function","function":{"name":"f"}}],
-                                  "tool_choice":{"type":"function","function":{"name":"f"}}})");
-    CHECK_EQ(r4b.status, 400);
-    CHECK(r4b.body.find("tool_choice") != std::string::npos);
 
     /* logprobs without sampler support is refused rather than answered with nulls. */
     HttpResponse r5 = f.post("/v1/chat/completions",
@@ -1333,6 +1389,109 @@ TEST(a_template_default_the_template_refuses_is_found_before_a_caller_sends_one)
     CHECK(kw_why.empty() && eff_why.empty());
 }
 
+/* AN EFFORT THE TEMPLATE REFUSES IS NAMED AS ONE. The template's own set is probed at startup, a
+ * request outside it is answered as OpenAI answers an unsupported value -- `reasoning_effort`,
+ * `unsupported_value`, the set in `supported` -- and /server_info publishes the set beforehand.
+ * Codeberg #31: the 400 blamed `messages` and carried the set only inside a Jinja traceback. */
+TEST(an_effort_the_template_refuses_is_answered_with_the_set_it_takes) {
+    Fixture f;
+    f.tmpl.efforts = { "\"xhigh\"", "\"medium\"", "\"low\"" };
+    const std::vector<std::string> set = f.srv->probe_reasoning_efforts();
+    REQUIRE_EQ(set.size(), 3u);
+    CHECK_EQ(set[0], std::string("low"));
+    CHECK_EQ(set[1], std::string("medium"));
+    CHECK_EQ(set[2], std::string("xhigh"));
+
+    OaiLimits lim = f.limits();
+    lim.reasoning_efforts = set;
+    for (const char* extra : { R"("reasoning_effort":"high")",
+                               R"("chat_template_kwargs":{"reasoning_effort":"high"})" }) {
+        OaiRequest r;
+        ApiError e;
+        const std::string body =
+            std::string(R"({"messages":[{"role":"user","content":"hi"}],)") + extra + "}";
+        CHECK(parse_chat_request(body, f.odeps(), lim, &r, &e) < 0);
+        CHECK_EQ(e.status, 400);
+        CHECK_EQ(e.param, std::string("reasoning_effort"));
+        CHECK_EQ(e.code, std::string("unsupported_value"));
+        CHECK(!has(e.message, "Jinja"));
+        CHECK(has(e.message, "'xhigh'"));
+        const json env = json::parse(e.dump());
+        REQUIRE(env["error"]["supported"].is_array());
+        CHECK_EQ(env["error"]["supported"].size(), 5u);
+        CHECK_EQ(env["error"]["supported"][0].get<std::string>(), std::string("none"));
+        CHECK_EQ(env["error"]["supported"][4].get<std::string>(), std::string("xhigh"));
+    }
+    chat_with(f, lim, R"("reasoning_effort":"xhigh")");
+    chat_with(f, lim, R"("reasoning_effort":"none")");
+
+    const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
+    const json& caps = j["capabilities"]["reasoning_efforts"];
+    REQUIRE(caps.is_array());
+    CHECK_EQ(caps.size(), 5u);
+    CHECK_EQ(caps[2].get<std::string>(), std::string("low"));
+}
+
+/* A TEMPLATE THAT TAKES ANY WORD has no set to publish or to refuse with, and a template that
+ * refuses for another reason keeps blaming `messages` with its own sentence. */
+TEST(a_template_that_takes_any_effort_publishes_no_set) {
+    Fixture f;
+    CHECK(f.srv->probe_reasoning_efforts().empty());
+    const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
+    CHECK(j["capabilities"]["reasoning_efforts"].is_null());
+
+    f.tmpl.refuse_kwarg = "custom";
+    OaiLimits lim = f.limits();
+    lim.reasoning_efforts = { "low" };
+    OaiRequest r;
+    ApiError e;
+    CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],
+                                 "reasoning_effort":"low","chat_template_kwargs":{"custom":1}})",
+                             f.odeps(), lim, &r, &e) < 0);
+    CHECK_EQ(e.param, std::string("messages"));
+    CHECK(has(e.message, "does not take custom"));
+}
+
+/* --reasoning-effort-map: the deployment's word replaces the request's before the template sees
+ * it, in either spelling; a word mapped to "none" turns thinking off; a target the template
+ * refuses is found at startup. */
+TEST(a_mapped_effort_reaches_the_template_as_the_deployments_word) {
+    Fixture f;
+    f.tmpl.efforts = { "\"xhigh\"", "\"medium\"", "\"low\"" };
+    OaiLimits lim = f.limits();
+    lim.reasoning_effort_map = { { "high", "xhigh" }, { "minimal", "low" }, { "max", "none" } };
+    chat_with(f, lim, R"("reasoning_effort":"high")");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"xhigh\""));
+    chat_with(f, lim, R"("chat_template_kwargs":{"reasoning_effort":"high"})");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"xhigh\""));
+    chat_with(f, lim, R"("reasoning_effort":"medium")");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"medium\""));
+    chat_with(f, lim, R"("reasoning_effort":"max")");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    /* The map is read before "none" and "minimal" are, so it can name either. */
+    chat_with(f, lim, R"("reasoning_effort":"minimal")");
+    CHECK(f.tmpl.last_opt.enable_thinking);
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"low\""));
+
+    auto check = [&](const std::map<std::string, std::string>& m) {
+        FakeScheduler sched;
+        FakeTokenizer tok;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.chat = &f.tmpl;
+        ServerOptions o;
+        o.reasoning_effort_map = m;
+        Server srv(d, o);
+        const json j = json::parse(srv.router().call("GET", "/server_info").body);
+        CHECK_EQ(j["request_defaults"]["reasoning_effort_map"].size(), m.size());
+        return srv.check_reasoning_effort_map();
+    };
+    CHECK(check({ { "high", "xhigh" }, { "max", "none" } }).empty());
+    CHECK(has(check({ { "high", "ultra" } }), "high=ultra"));
+}
+
 TEST(server_info_reports_what_a_request_that_leaves_a_field_out_gets) {
     FakeScheduler sched;
     FakeTokenizer tok;
@@ -1397,9 +1556,10 @@ TEST(preserve_thinking_at_the_top_level_reaches_the_template) {
     CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],"preserve_thinking":"yes"})",
                                 f.odeps(), lim, &r, &e), RAD_E_INVAL);
     CHECK_EQ(e.param, std::string("preserve_thinking"));
-    /* A chat field, not a completion one: /v1/completions has no template to hand it to. */
+    /* A chat field, not a completion one: /v1/completions has no template to hand it to, and
+     * ignores it as it ignores any field it does not read. */
     CHECK_EQ(parse_completion_request(R"({"prompt":"ab","preserve_thinking":true})", f.odeps(), lim,
-                                      &r, &e), RAD_E_INVAL);
+                                      &r, &e), RAD_OK);
 }
 
 /* parallel_tool_calls reaches the template, because it is the one tool-choice knob the generated
@@ -1414,6 +1574,47 @@ TEST(parallel_tool_calls_false_reaches_the_template) {
     CHECK_EQ(r.status, 200);
     CHECK(!f.tmpl.last_opt.parallel_tool_calls);
     CHECK_EQ(f.tmpl.last_n_tools, 1);
+}
+
+/* A forced choice reaches the template as "required", with the function it names; the grammar
+ * that holds the reply to it is built from that (chatparse_test). */
+TEST(a_forced_tool_choice_reaches_the_template) {
+    Fixture f;
+    f.sched.reply = "TOOL:a:{}";
+    HttpResponse r = f.post("/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,
+                                "tools":[{"type":"function","function":{"name":"a"}}],
+                                "tool_choice":"required"})");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(f.tmpl.last_opt.tool_choice, std::string("required"));
+    CHECK(f.tmpl.last_opt.tool_name.empty());
+
+    HttpResponse r2 = f.post("/v1/chat/completions",
+                             R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,
+                                 "tools":[{"type":"function","function":{"name":"a"}},
+                                          {"type":"function","function":{"name":"b"}}],
+                                 "tool_choice":{"type":"function","function":{"name":"b"}}})");
+    CHECK_EQ(r2.status, 200);
+    CHECK_EQ(f.tmpl.last_opt.tool_choice, std::string("required"));
+    CHECK_EQ(f.tmpl.last_opt.tool_name, std::string("b"));
+    CHECK_EQ(f.tmpl.last_n_tools, 2);
+}
+
+/* What cannot be forced is a 400 naming tool_choice: a call with no tools, a function the request
+ * does not offer, and a call that would have to share the whole reply with a document. */
+TEST(a_forced_tool_choice_that_cannot_be_kept_is_refused) {
+    Fixture f;
+    auto refused = [&](const std::string& body) {
+        HttpResponse r = f.post("/v1/chat/completions", body);
+        return r.status == 400 && r.body.find("tool_choice") != std::string::npos;
+    };
+    CHECK(refused(R"({"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"})"));
+    CHECK(refused(R"({"messages":[{"role":"user","content":"hi"}],
+                      "tools":[{"type":"function","function":{"name":"a"}}],
+                      "tool_choice":{"type":"function","function":{"name":"zz"}}})"));
+    CHECK(refused(R"({"messages":[{"role":"user","content":"hi"}],
+                      "tools":[{"type":"function","function":{"name":"a"}}],
+                      "tool_choice":"required","response_format":{"type":"json_object"}})"));
 }
 
 /* A grammar the compiler cannot run is a 400 at admission, not a request that dies mid-stream. */
@@ -1606,6 +1807,88 @@ TEST(a_request_the_engine_failed_says_what_failed) {
              std::string("the engine failed this request: unsupported"));
 }
 
+/* A REPLY THAT ENDS INSIDE ITS LAST CALL, read by the real parser in Qwen's format: that call is
+ * the text the model wrote, after the content before it, and nothing else moves -- the reasoning
+ * stays reasoning, a call that closed before it stays a call, and the finish reason is "stop",
+ * streamed or not. The stream has sent the open call's deltas already and cannot take them back;
+ * its finish reason is what says not to run it, and it is the buffered one. */
+static std::shared_ptr<IReplyParser> qwen_reply_parser(const json& tools) {
+    ChatFormat f;
+    f.reasoning_open = "<think>\n";
+    f.reasoning_close = "\n</think>\n\n";
+    f.reasoning_breaks = { "<tool_call>\n" };
+    f.call_open = "<tool_call>\n";
+    f.call_close = "</tool_call>";
+    f.name_prefix = "<function=";
+    f.name_suffix = ">\n";
+    f.call_end = "</function>\n";
+    f.arg_prefix = "<parameter=";
+    f.arg_name_suffix = ">\n";
+    f.arg_value_suffix = "</parameter>\n";
+    f.triggers = { "<tool_call>\n" };
+    std::shared_ptr<const ReplyFormat> rf;
+    std::string why;
+    if (ReplyFormat::compile(f, &rf, &why) < 0) return nullptr;
+    ReplyOptions ro;
+    ro.generation_prompt = "<|im_start|>assistant\n<think>\n";
+    ro.tools = &tools;
+    std::shared_ptr<const ReplyParser> rp;
+    if (ReplyParser::create(rf, ro, &rp, &why) < 0) return nullptr;
+    return std::make_shared<ReplyParserBridge>(rp);
+}
+
+TEST(a_reply_ending_inside_a_call_keeps_its_reasoning_and_earlier_calls) {
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"bash",
+        "parameters":{"type":"object","properties":{"command":{"type":"string"}},
+                      "required":["command"]}}}])");
+    const std::string call1 = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n"
+                              "</function>\n</tool_call>\n";
+    const std::string open = "<tool_call>\n<function=bash>\n<parameter=command>\ncat /a";
+    const std::string reply = "Look first.\n</think>\n\nChecking.\n" + call1 + open;
+    const std::string body = R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1000,
+        "tools":)" + tools.dump();
+
+    Fixture f;
+    f.tmpl.real_parser = qwen_reply_parser(tools);
+    REQUIRE(f.tmpl.real_parser != nullptr);
+    f.sched.reply = reply;
+    HttpResponse r = f.post("/v1/chat/completions", body + "}");
+    CHECK_EQ(r.status, 200);
+    const json c = json::parse(r.body)["choices"][0];
+    CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("stop"));
+    CHECK_EQ(c["message"]["reasoning_content"].get<std::string>(), std::string("Look first.\n"));
+    CHECK_EQ(c["message"]["content"].get<std::string>(), "Checking.\n" + open);
+    REQUIRE(c["message"].contains("tool_calls") && c["message"]["tool_calls"].size() == 1);
+    CHECK_EQ(c["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>(),
+             std::string("{\"command\":\"ls\"}"));
+
+    /* Streamed: the same reasoning, the closed call, the same finish reason. */
+    HttpResponse s = f.post("/v1/chat/completions", body + R"(,"stream":true})");
+    CHECK_EQ(s.status, 200);
+    int bad = 0;
+    std::string reasoning, finish;
+    std::vector<std::string> args;
+    for (const std::string& p : sse_payloads(drain(s), &bad)) {
+        if (p == "[DONE]") continue;
+        const json j = json::parse(p);
+        if (j["choices"].empty()) continue;
+        const json& ch = j["choices"][0];
+        if (!ch["finish_reason"].is_null()) finish = ch["finish_reason"].get<std::string>();
+        const json& d = ch["delta"];
+        if (d.contains("reasoning_content")) reasoning += d["reasoning_content"].get<std::string>();
+        if (!d.contains("tool_calls")) continue;
+        const size_t k = d["tool_calls"][0]["index"].get<size_t>();
+        if (k >= args.size()) args.resize(k + 1);
+        if (d["tool_calls"][0]["function"].contains("arguments"))
+            args[k] += d["tool_calls"][0]["function"]["arguments"].get<std::string>();
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(finish, std::string("stop"));
+    CHECK_EQ(reasoning, std::string("Look first.\n"));
+    REQUIRE(!args.empty());
+    CHECK_EQ(args[0], std::string("{\"command\":\"ls\"}"));
+}
+
 TEST(a_streamed_tool_call_is_named_before_its_arguments_flow) {
     Fixture f;
     f.sched.reply = "TOOL:lookup:{\"q\":\"x\"}";
@@ -1796,14 +2079,48 @@ TEST(usage_reports_the_reasoning_tokens_inside_completion_tokens) {
     }
 }
 
-/* THE BUDGET REACHES THE ENGINE in either spelling, with the block it is held on; one the block
- * cannot hold, a negative one, and two spellings that disagree are 400s naming the field. */
+/* A REPLY THAT STARTS INSIDE ITS REASONING BLOCK keeps its stop strings for the answer: one
+ * written while thinking is text, and the first one after the closer cuts. The scheduler, which
+ * cannot tell reasoning from answer, is handed none. A closer of several tokens arrives across
+ * drains, which the incremental search for it has to bridge. */
+TEST(stop_strings_wait_for_the_reasoning_closer) {
+    for (const char* close : { "|", "</t>" }) {
+        Fixture f;
+        f.tmpl.think_close = close;
+        f.tmpl.think_starts_open = true;
+        f.sched.reply = std::string("aENDb") + close + "cENDd";
+        HttpResponse r = f.post("/v1/chat/completions",
+                                R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(),
+                 std::string("aENDb") + close + "c");
+        CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
+        CHECK(f.sched.last_stop.empty());
+    }
+    /* A stop string only inside the reasoning never stops the reply. */
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    f.sched.reply = "aENDb|cd";
+    HttpResponse r = f.post("/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})");
+    CHECK_EQ(r.status, 200);
+    const json j = json::parse(r.body);
+    CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(), std::string("aENDb|cd"));
+    CHECK(!f.sched.saw_cancel());             /* ended by the reply itself, not cut */
+}
+
+/* THE BUDGET REACHES THE ENGINE in every spelling -- vLLM's, Qwen's and llama.cpp's two -- with
+ * the block it is held on; one the block cannot hold and two spellings that disagree are 400s
+ * naming the field, and a negative one is llama.cpp's "no budget". */
 TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     Fixture f;
     f.tmpl.think_open = "{";
     f.tmpl.think_close = "|";
     f.tmpl.think_starts_open = true;
-    for (const char* k : { "thinking_token_budget", "thinking_budget" }) {
+    for (const char* k : { "thinking_token_budget", "thinking_budget", "thinking_budget_tokens",
+                           "reasoning_budget_tokens" }) {
         HttpResponse r = f.post("/v1/chat/completions",
                                 std::string(R"({"messages":[{"role":"user","content":"hi"}],")") +
                                     k + R"(":7})");
@@ -1817,8 +2134,7 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
     }
 
     struct Case { const char* extra; const char* param; };
-    for (const Case& c : { Case{ R"("thinking_token_budget":-1)", "thinking_token_budget" },
-                           Case{ R"("thinking_token_budget":3,"thinking_budget":4)",
+    for (const Case& c : { Case{ R"("thinking_token_budget":3,"thinking_budget":4)",
                                  "thinking_budget" },
                            Case{ R"("thinking_budget":"3")", "thinking_budget" } }) {
         HttpResponse r = f.post("/v1/chat/completions",
@@ -1826,6 +2142,16 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
                                     c.extra + "}");
         CHECK_EQ(r.status, 400);
         CHECK_EQ(json::parse(r.body)["error"]["param"].get<std::string>(), std::string(c.param));
+    }
+
+    {
+        HttpResponse r = f.post("/v1/chat/completions",
+                                R"({"messages":[{"role":"user","content":"hi"}],
+                                    "reasoning_budget_tokens":-1})");
+        CHECK_EQ(r.status, 200);
+        f.sched.join_all();
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK_EQ(f.sched.last_sp.thinking_budget, -1);
     }
 
     Fixture multi;
@@ -1858,6 +2184,7 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     lim.default_thinking_budget = 64;
     CHECK_EQ(chat_with(f, lim, "").sp.thinking_budget, 64);
     CHECK_EQ(chat_with(f, lim, R"("thinking_token_budget":3)").sp.thinking_budget, 3);
+    CHECK_EQ(chat_with(f, lim, R"("reasoning_budget_tokens":-1)").sp.thinking_budget, -1);
     CHECK_EQ(chat_with(f, f.limits(), "").sp.thinking_budget, -1);
 
     f.tmpl.think_close.clear();
@@ -2248,7 +2575,7 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
  * each total once: however many of them run, the counter ends at the total. */
 TEST(concurrent_scrapes_count_each_total_once) {
     Metrics m("m", 1024);
-    SchedMetrics s;
+    server::SchedMetrics s;
     s.steps = 1000;
     s.prefill_tokens = 5000;
     s.draft_depth_seen = 3;
@@ -2273,6 +2600,67 @@ TEST(concurrent_scrapes_count_each_total_once) {
     CHECK_EQ(value("radiance:prefill_tokens_total"), 5000.0);
 }
 
+/* EACH DRAFT POSITION'S ACCEPTANCES ARE A COUNTER NEXT TO ITS REACH. At a fixed depth position
+ * j+1's reach is j's acceptances, but an adaptive window can end at j with j taken, so a ratio
+ * over a window needs both. Here two verifies end at position 1 with it accepted. */
+TEST(each_draft_position_counts_its_acceptances) {
+    Metrics m("m", 1024);
+    server::SchedMetrics s;
+    s.draft_depth_seen = 3;
+    s.draft_pos_reached[0] = 10; s.draft_pos_accepted[0] = 7;
+    s.draft_pos_reached[1] = 7;  s.draft_pos_accepted[1] = 5;
+    s.draft_pos_reached[2] = 3;  s.draft_pos_accepted[2] = 2;
+    m.sample(s);
+    PromDoc d = parse_prom(m.render());
+    CHECK_EQ((int)d.errors.size(), 0);
+    CHECK_EQ(d.type["radiance:draft_position_accepted_total"], std::string("counter"));
+    CHECK_EQ(d.type["radiance:draft_position_reached_total"], std::string("counter"));
+    auto value = [&d](const std::string& name) {
+        auto it = d.samples.find(name);
+        return it == d.samples.end() ? -1.0 : it->second;
+    };
+    const std::string L = "{model_name=\"m\",engine=\"0\"";
+    const std::string A = "radiance:draft_position_accepted_total" + L + ",position=";
+    CHECK_NEAR(value(A + "\"0\"}"), 7.0, 1e-9);
+    CHECK_NEAR(value(A + "\"1\"}"), 5.0, 1e-9);
+    CHECK_NEAR(value(A + "\"2\"}"), 2.0, 1e-9);
+    CHECK_NEAR(value(A + "\"3\"}"), -1.0, 1e-9);
+    CHECK_NEAR(value("radiance:draft_position_acceptance_ratio" + L + ",position=\"1\"}"),
+               5.0 / 7.0, 1e-9);
+}
+
+/* THE ADAPTIVE DRAFT WINDOW (--draft-window adaptive) IS EXPOSED ONLY WHILE IT IS ON, so a
+ * deployment without it scrapes exactly what it always did -- and when it is on, the gauge and the
+ * histogram are well-formed families with the labels every other sample carries. */
+TEST(the_adaptive_draft_window_is_exposed_only_while_it_is_on) {
+    Metrics m("m", 1024);
+    server::SchedMetrics s;
+    m.sample(s);
+    std::string body = m.render();
+    CHECK(body.find("radiance:draft_depth_adaptive") == std::string::npos);
+    CHECK(body.find("radiance:draft_verify_depth_total") == std::string::npos);
+
+    s.draft_adaptive = true;
+    s.draft_depth_adaptive = 2.5;
+    s.draft_verify_depth[2] = 7;
+    s.draft_verify_depth[5] = 3;
+    m.sample(s);
+    PromDoc d = parse_prom(m.render());
+    CHECK_EQ((int)d.errors.size(), 0);
+    CHECK_EQ(d.type["radiance:draft_depth_adaptive"], std::string("gauge"));
+    CHECK_EQ(d.type["radiance:draft_verify_depth_total"], std::string("counter"));
+    auto value = [&d](const std::string& name) {
+        auto it = d.samples.find(name);
+        return it == d.samples.end() ? -1.0 : it->second;
+    };
+    const std::string L = "{model_name=\"m\",engine=\"0\"";
+    CHECK_NEAR(value("radiance:draft_depth_adaptive" + L + "}"), 2.5, 1e-9);
+    CHECK_NEAR(value("radiance:draft_verify_depth_total" + L + ",depth=\"1\"}"), 0.0, 1e-9);
+    CHECK_NEAR(value("radiance:draft_verify_depth_total" + L + ",depth=\"2\"}"), 7.0, 1e-9);
+    CHECK_NEAR(value("radiance:draft_verify_depth_total" + L + ",depth=\"5\"}"), 3.0, 1e-9);
+    CHECK_NEAR(value("radiance:draft_verify_depth_total" + L + ",depth=\"6\"}"), -1.0, 1e-9);
+}
+
 TEST(models_and_health_answer) {
     Fixture f;
     HttpResponse r = f.get("/v1/models");
@@ -2281,12 +2669,45 @@ TEST(models_and_health_answer) {
     CHECK_EQ(j["object"].get<std::string>(), std::string("list"));
     CHECK_EQ(j["data"][0]["id"].get<std::string>(), std::string("test-model"));
 
-    CHECK_EQ(f.get("/v1/models/test-model").status, 200);
+    HttpResponse one = f.get("/v1/models/test-model");
+    CHECK_EQ(one.status, 200);
+    /* The entry itself, the way OpenAI's retrieve answers it. */
+    CHECK_EQ(json::parse(one.body).value("id", std::string()), std::string("test-model"));
+    CHECK_EQ(json::parse(one.body).value("object", std::string()), std::string("model"));
     CHECK_EQ(f.get("/v1/models/other").status, 404);
 
     HttpResponse h = f.get("/health");
     CHECK_EQ(h.status, 200);
     CHECK(json::parse(h.body)["status"].get<std::string>() == "ok");
+}
+
+TEST(the_model_entry_carries_the_context_length_the_server_was_started_with) {
+    /* Both routes a client sizes its window from: the list, and the entry it fetches by id. */
+    Fixture f(true, 262144, "/models/m.rad");
+    CHECK_EQ(json::parse(f.get("/v1/models/test-model").body).value("root", std::string()),
+             std::string("/models/m.rad"));
+    HttpResponse list = f.get("/v1/models");
+    CHECK_EQ(list.status, 200);
+    CHECK_EQ(json::parse(list.body)["data"][0].value("max_model_len", (int64_t)0), (int64_t)262144);
+    HttpResponse one = f.get("/v1/models/test-model");
+    CHECK_EQ(one.status, 200);
+    CHECK_EQ(json::parse(one.body).value("max_model_len", (int64_t)0), (int64_t)262144);
+    Fixture unknown;
+    CHECK(!json::parse(unknown.get("/v1/models").body)["data"][0].contains("max_model_len"));
+}
+
+TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
+    Fixture f;
+    const json info = json::parse(f.get("/server_info").body)["capabilities"];
+    const json list = json::parse(f.get("/v1/models").body)["data"][0]["capabilities"];
+    const json one  = json::parse(f.get("/v1/models/test-model").body)["capabilities"];
+    CHECK(info.is_object());
+    CHECK(list == info);
+    CHECK(one == info);
+    /* Read per request, not frozen at startup: a template that takes no tools says so. */
+    CHECK(info.value("tools", false));
+    f.tmpl.tools_ok = false;
+    CHECK(!json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("tools", true));
 }
 
 TEST(embeddings_without_an_embedder_is_501_not_an_empty_200) {
@@ -2324,6 +2745,43 @@ TEST(a_stable_prefix_never_cuts_a_code_point_or_an_escape) {
     /* A half-typed \u escape is held back until all four digits are there. */
     CHECK_EQ((long long)json_stable_prefix("x\\u00"), 1LL);
     CHECK_EQ((long long)json_stable_prefix("x\\u0041"), 7LL);
+}
+
+/* A string literal is written exactly as nlohmann writes it, and refused exactly where nlohmann
+ * refuses: every byte value alone and after each lead byte, and random strings drawn from the
+ * bytes that decide -- controls, the quote and backslash, DEL, continuation and lead bytes. */
+TEST(a_quoted_string_is_what_nlohmann_writes) {
+    auto agree = [](const std::string& s) {
+        std::string got = "x";
+        const bool ok = json_quote_append(got, s);
+        std::string want;
+        bool refused = false;
+        try {
+            want = "x" + json(s).dump();
+        } catch (const nlohmann::json::type_error&) {
+            refused = true;
+        }
+        CHECK_EQ(ok, !refused);
+        if (ok) CHECK_EQ(got, want);
+        else CHECK_EQ(got, std::string("x"));
+        return ok == !refused && (!ok || got == want);
+    };
+    for (int a = 0; a < 256; ++a) {
+        agree(std::string(1, (char)a));
+        for (int b = 0; b < 256; ++b) agree(std::string{ (char)a, (char)b, 'z' });
+    }
+    const unsigned char pool[] = { 0x00, 0x01, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x1f, 0x20, '"',
+                                   '\\', '/', 'a', 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf,
+                                   0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xed, 0xee, 0xef, 0xf0, 0xf4,
+                                   0xf5, 0xff };
+    std::mt19937 rng(7);
+    int bad = 0;
+    for (int i = 0; i < 200000 && bad < 4; ++i) {
+        std::string s(rng() % 12, '\0');
+        for (char& c : s) c = (char)pool[rng() % sizeof pool];
+        if (!agree(s)) ++bad;
+    }
+    CHECK_EQ(bad, 0);
 }
 
 /* ================================================================== the live view */
@@ -2467,6 +2925,45 @@ TEST(server_info_lists_the_router_rather_than_a_copy_of_it) {
     for (const std::string& sig : f.srv->router().routes()) CHECK(has(r.body, sig));
 }
 
+TEST(props_answers_what_a_llama_server_client_reads) {
+    Fixture f;
+    HttpResponse r = f.get("/props");
+    CHECK_EQ(r.status, 200);
+    const json p = json::parse(r.body);
+    CHECK_EQ(p.value("total_slots", (int64_t)0), (int64_t)4);
+    /* No media pipeline attached: no image button. */
+    CHECK(!p["modalities"].value("vision", true));
+    /* The fixture knows no context length, so none is invented. */
+    CHECK(!p["default_generation_settings"].contains("n_ctx"));
+    /* The same defaults /server_info reports, under llama-server's names. */
+    const json defs = json::parse(f.get("/server_info").body)["request_defaults"];
+    const json params = p["default_generation_settings"]["params"];
+    CHECK_NEAR(params.value("temperature", -1.0), defs.value("temperature", -2.0), 1e-9);
+    CHECK_NEAR(params.value("repeat_penalty", -1.0), defs.value("repetition_penalty", -2.0), 1e-9);
+    CHECK_EQ(params.value("n_predict", (int64_t)0), (int64_t)32);   /* the fixture's default */
+    CHECK(has(p.value("build_info", std::string()), "radiance"));
+}
+
+TEST(props_reports_the_context_one_request_may_use) {
+    /* The fixture with a known length: build one rather than widen the shared Fixture. */
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeChatTemplate tmpl;
+    FakeGrammar gram;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.chat = &tmpl;
+    d.grammar = &gram;
+    ServerOptions o;
+    o.model_id = "test-model";
+    o.max_ctx = 262144;
+    Server srv(d, o);
+    const json p = json::parse(srv.router().call("GET", "/props").body);
+    CHECK_EQ(p["default_generation_settings"].value("n_ctx", (int64_t)0), (int64_t)262144);
+    sched.join_all();
+}
+
 TEST(server_info_drops_an_engine_blob_that_is_not_an_object) {
     /* A malformed blob must not corrupt the response: /server_info missing a section beats
      * /server_info being unparseable. */
@@ -2535,6 +3032,75 @@ TEST(a_raw_prompt_parses_control_tokens_on_every_endpoint_that_takes_one) {
         f.tok.last_parse_special = false;
         CHECK_OK(parse_embeddings_request(body, f.odeps(), f.limits(), &r, &e));
         CHECK(f.tok.last_parse_special);
+    }
+}
+
+/* An embedding model's request fields: prompt_name puts the model's named prompt in front of text
+ * and content-part inputs and is refused on token ids and on a name the model does not state;
+ * dimensions must be a positive integer; image_tokens one of the trained budgets; a messages input
+ * renders through the model's template and excludes `input`. */
+struct FakeEmbedder final : IEmbedder {
+    IChatTemplate* tpl = nullptr;
+    int64_t dim() const override { return 768; }
+    int64_t max_input() const override { return 8192; }
+    bool prompt(const std::string& name, std::string* text) const override {
+        if (name != "query") return false;
+        *text = "task: search result | query: ";
+        return true;
+    }
+    IChatTemplate* message_template() const override { return tpl; }
+};
+
+TEST(embeddings_take_the_models_named_prompts_and_its_fields) {
+    Fixture f;
+    FakeEmbedder emb;
+    emb.tpl = &f.tmpl;
+    OaiDeps d = f.odeps();
+    d.embed = &emb;
+    {
+        OaiRequest r; ApiError e;
+        CHECK_OK(parse_embeddings_request(R"({"input":"capital?","prompt_name":"query"})", d,
+                                          f.limits(), &r, &e));
+        CHECK_EQ(r.prompts.size(), (size_t)1);
+        CHECK_EQ(r.prompts[0].text, std::string("task: search result | query: capital?"));
+    }
+    {
+        OaiRequest r; ApiError e;
+        CHECK_OK(parse_embeddings_request(R"({"input":["a","b"],"prompt_name":"query"})", d,
+                                          f.limits(), &r, &e));
+        CHECK_EQ(r.prompts.size(), (size_t)2);
+        CHECK_EQ(r.prompts[1].text, std::string("task: search result | query: b"));
+    }
+    {
+        OaiRequest r; ApiError e;
+        CHECK(parse_embeddings_request(R"({"input":"x","prompt_name":"nope"})", d, f.limits(),
+                                       &r, &e) < 0);
+        CHECK_EQ(e.param, std::string("prompt_name"));
+    }
+    {
+        OaiRequest r; ApiError e;
+        CHECK(parse_embeddings_request(R"({"input":[1,2,3],"prompt_name":"query"})", d,
+                                       f.limits(), &r, &e) < 0);
+    }
+    {
+        OaiRequest r; ApiError e;
+        CHECK_OK(parse_embeddings_request(R"({"input":"x","dimensions":256})", d, f.limits(), &r,
+                                          &e));
+        CHECK_EQ(r.dimensions, (int64_t)256);
+        CHECK(parse_embeddings_request(R"({"input":"x","dimensions":0})", d, f.limits(), &r,
+                                       &e) < 0);
+        CHECK(parse_embeddings_request(R"({"input":"x","image_tokens":300})", d, f.limits(), &r,
+                                       &e) < 0);
+    }
+    {
+        OaiRequest r; ApiError e;
+        CHECK_OK(parse_embeddings_request(
+            R"({"messages":[{"role":"user","content":"hello"}]})", d, f.limits(), &r, &e));
+        CHECK_EQ(r.prompts.size(), (size_t)1);
+        CHECK(!r.prompts[0].tokens.empty());
+        CHECK(parse_embeddings_request(
+                  R"({"input":"x","messages":[{"role":"user","content":"hello"}]})", d,
+                  f.limits(), &r, &e) < 0);
     }
 }
 
@@ -2780,57 +3346,57 @@ TEST(a_429_carries_the_deployments_retry_after) {
 static const char* const kMsgTool = R"({"name":"get_weather","description":"d",
     "input_schema":{"type":"object","properties":{"city":{"type":"string"}}}})";
 
-/* A refusal on this endpoint wears the Anthropic envelope, not the OpenAI one: the same sentence,
- * the status's own type word, the shape an Anthropic client reads. */
-static void check_anthropic_error(const HttpResponse& r, int status, const char* needle) {
-    CHECK_EQ(r.status, status);
-    const auto j = json::parse(r.body);
-    CHECK_EQ(j["type"].get<std::string>(), std::string("error"));
-    CHECK_EQ(j["error"]["type"].get<std::string>(),
-             std::string(status == 400 ? "invalid_request_error" : "api_error"));
-    CHECK(j["error"]["message"].get<std::string>().find(needle) != std::string::npos);
-}
-
-TEST(messages_requires_a_max_tokens) {
+TEST(messages_take_a_request_without_a_max_tokens) {
+    /* Not required here, as on the chat path: what the context leaves after the prompt. */
     Fixture f;
+    f.sched.reply = "hi there";
     const HttpResponse r = f.post("/v1/messages",
                                   R"({"model":"test-model",
                                       "messages":[{"role":"user","content":"hi"}]})");
-    check_anthropic_error(r, 400, "max_tokens");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
 }
 
-TEST(messages_refuse_unknown_keys_in_their_own_envelope) {
+TEST(messages_ignore_a_top_level_key_the_chat_path_would_take) {
+    /* The chat path's fields are not this endpoint's: a key the endpoint does not name goes
+     * out without it, the way llama-server and vLLM let an unknown field through. */
     Fixture f;
+    f.sched.reply = "hi there";
     const HttpResponse r = f.post("/v1/messages",
                                   R"({"model":"test-model","max_tokens":32,"logprobs":1,
                                       "messages":[{"role":"user","content":"hi"}]})");
-    check_anthropic_error(r, 400, "logprobs");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
+    CHECK(!j.contains("logprobs"));
 }
 
-TEST(messages_refuse_a_conversation_that_does_not_end_with_the_user) {
+TEST(messages_take_a_speed_tier_they_do_not_act_on) {
     Fixture f;
-    const HttpResponse r = f.post("/v1/messages",
-                                  R"({"model":"test-model","max_tokens":32,
-                                      "messages":[{"role":"user","content":"hi"},
-                                                  {"role":"assistant","content":"yo"}]})");
-    check_anthropic_error(r, 400, "user");
-}
-
-TEST(messages_refuse_a_speed_tier_they_do_not_run) {
-    Fixture f;
+    f.sched.reply = "hi there";
     const HttpResponse r = f.post("/v1/messages",
                                   R"({"model":"test-model","max_tokens":32,"speed":"fast",
                                       "messages":[{"role":"user","content":"hi"}]})");
-    check_anthropic_error(r, 400, "speed");
+    CHECK_EQ(r.status, 200);
+    const auto j = json::parse(r.body);
+    CHECK_EQ(j["content"][0]["text"].get<std::string>(), std::string("hi there"));
 }
 
-TEST(messages_refuse_a_thinking_budget_below_1024) {
+TEST(messages_take_a_thinking_budget_the_chat_path_validates) {
+    /* The budget goes out as the chat request's thinking_token_budget, so its rules are the
+     * chat path's: the fixture's markers make the span one token each, so it is held at any
+     * size the request names. */
     Fixture f;
+    f.tmpl.think_open = "T";
+    f.tmpl.think_close = "t";
+    f.sched.reply = "fine";
     const HttpResponse r = f.post("/v1/messages",
                                   R"({"model":"test-model","max_tokens":32,
                                       "thinking":{"type":"enabled","budget_tokens":512},
                                       "messages":[{"role":"user","content":"hi"}]})");
-    check_anthropic_error(r, 400, "thinking");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(f.sched.last_sp.thinking_budget, (int32_t)512);
 }
 
 TEST(messages_take_a_context_management_policy_they_do_not_act_on) {
@@ -2955,7 +3521,9 @@ TEST(messages_return_a_tool_call_as_a_tool_use_block) {
     CHECK_EQ(j["content"].size(), (size_t)1);
     const auto& b = j["content"][0];
     CHECK_EQ(b["type"].get<std::string>(), std::string("tool_use"));
-    CHECK(b["id"].get<std::string>().rfind("toolu_", 0) == 0);
+    /* The call's id is the chat path's: the same generation, so the same id the OpenAI-side
+     * answer would carry. */
+    CHECK(b["id"].get<std::string>().rfind("call_", 0) == 0);
     CHECK_EQ(b["name"].get<std::string>(), std::string("get_weather"));
     CHECK_EQ(b["input"].dump(), std::string(R"({"city":"Paris"})"));
     /* The call the model wrote, named before its arguments, reached the template as a call. */
@@ -3068,11 +3636,11 @@ TEST(messages_stream_is_the_anthropic_event_sequence) {
         CHECK_EQ(j["message"]["type"].get<std::string>(), std::string("message"));
         CHECK(j["message"]["id"].get<std::string>().rfind("msg_", 0) == 0);
         CHECK_EQ(j["message"]["usage"]["output_tokens"].get<int64_t>(), (int64_t)0);
-        /* The cache count is read at stream open, before prefill is done, so it may be the whole
-         * input or part of it -- the split must stay a split. */
-        CHECK_EQ(j["message"]["usage"]["input_tokens"].get<int64_t>() +
-                 j["message"]["usage"]["cache_read_input_tokens"].get<int64_t>(),
+        /* The input arrives whole at stream open, before prefill is done; the split the cache
+         * makes is not known yet and shows in message_delta, when it is. */
+        CHECK_EQ(j["message"]["usage"]["input_tokens"].get<int64_t>(),
                  (int64_t)f.tmpl.last_prompt.size());
+        CHECK(!j["message"]["usage"].contains("cache_read_input_tokens"));
     }
     CHECK_EQ(evs[1].name, std::string("content_block_start"));
     CHECK_EQ(json::parse(evs[1].payload)["content_block"]["type"].get<std::string>(),
@@ -3100,6 +3668,11 @@ TEST(messages_stream_is_the_anthropic_event_sequence) {
         CHECK_EQ(j["delta"]["stop_reason"].get<std::string>(), std::string("end_turn"));
         CHECK(j["delta"]["stop_sequence"].is_null());
         CHECK_EQ(j["usage"]["output_tokens"].get<int64_t>(), (int64_t)8);
+        /* The final usage is the split: the input minus what the cache supplied, the reads
+         * apart, as the non-streamed body's. */
+        CHECK_EQ(j["usage"]["input_tokens"].get<int64_t>() +
+                 j["usage"]["cache_read_input_tokens"].get<int64_t>(),
+                 (int64_t)f.tmpl.last_prompt.size());
     }
     CHECK_EQ(evs[i + 2].name, std::string("message_stop"));
     CHECK(i + 3 == evs.size());
@@ -3123,7 +3696,7 @@ TEST(messages_stream_a_tool_call_as_blocks) {
         CHECK_EQ(j["index"].get<int>(), 0);
         const auto& blk = j["content_block"];
         CHECK_EQ(blk["type"].get<std::string>(), std::string("tool_use"));
-        CHECK(blk["id"].get<std::string>().rfind("toolu_", 0) == 0);
+        CHECK(blk["id"].get<std::string>().rfind("call_", 0) == 0);
         CHECK_EQ(blk["name"].get<std::string>(), std::string("get_weather"));
         CHECK_EQ(blk["input"], json::object());
     }
@@ -3164,18 +3737,28 @@ TEST(messages_stream_a_thinking_reply_as_blocks) {
      * the whole message, so the second block is one, not zero. */
     REQUIRE(evs.size() >= 7);
     std::string think, text;
+    int signatures = 0;
     for (const auto& e : evs) {
         if (e.name != "content_block_delta") continue;
         const auto j = json::parse(e.payload);
-        if (j["delta"]["type"].get<std::string>() == "thinking_delta") {
+        const std::string t = j["delta"]["type"].get<std::string>();
+        if (t == "thinking_delta") {
             CHECK_EQ(j["index"].get<int>(), 0);
             think += j["delta"]["thinking"].get<std::string>();
+        } else if (t == "signature_delta") {
+            /* The thinking block ends with its signature, which a client hands back with the
+             * block on the next turn; a local model has none, and the empty one is what
+             * llama-server sends. */
+            CHECK_EQ(j["index"].get<int>(), 0);
+            CHECK_EQ(j["delta"]["signature"].get<std::string>(), std::string(""));
+            ++signatures;
         } else {
-            CHECK_EQ(j["delta"]["type"].get<std::string>(), std::string("text_delta"));
+            CHECK_EQ(t, std::string("text_delta"));
             CHECK_EQ(j["index"].get<int>(), 1);
             text += j["delta"]["text"].get<std::string>();
         }
     }
+    CHECK_EQ(signatures, 1);
     CHECK_EQ(think, std::string("think think"));
     CHECK_EQ(text, std::string("answer"));
     /* The blocks opened as their type, in the order above. */
@@ -3189,6 +3772,741 @@ TEST(messages_stream_a_thinking_reply_as_blocks) {
     };
     CHECK_EQ(starts("thinking"), 1);
     CHECK_EQ(starts("text"), 1);
+}
+
+/* ================================================================== llama-server parity */
+
+/* llama-server's spellings reach the engine as the fields they name, and two spellings of one
+ * field that disagree are refused. -1 is llama-server's "no limit": not the deployment's default
+ * (the fixture's is 32) and not a refusal. */
+TEST(llama_server_spellings_reach_the_engine) {
+    Fixture f;
+    auto post = [&](const std::string& extra) {
+        HttpResponse r = f.post("/v1/chat/completions",
+                                R"({"messages":[{"role":"user","content":"hi"}])" + extra + "}");
+        f.sched.join_all();
+        return r;
+    };
+    CHECK_EQ(post(R"(,"repeat_penalty":1.25,"n_predict":5)").status, 200);
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK_NEAR(f.sched.last_sp.rep_penalty, 1.25, 1e-6);
+        CHECK_EQ(f.sched.last_max_tokens, 5);
+    }
+    CHECK_EQ(post(R"(,"repeat_penalty":1.2,"repetition_penalty":1.3)").status, 400);
+    CHECK_EQ(post(R"(,"max_tokens":4,"n_predict":5)").status, 400);
+    CHECK_EQ(post("").status, 200);
+    { std::lock_guard<std::mutex> lk(f.sched.mu); CHECK_EQ(f.sched.last_max_tokens, 32); }
+    CHECK_EQ(post(R"(,"max_tokens":-1)").status, 200);
+    { std::lock_guard<std::mutex> lk(f.sched.mu); CHECK(f.sched.last_max_tokens != 32); }
+    CHECK_EQ(post(R"(,"max_tokens":0)").status, 400);
+}
+
+/* `samplers`: a stage left out is off, temperature after the cuts sets temp_last, and an order
+ * the chain cannot run is refused by name -- as is a sampler it does not have. */
+TEST(the_sampler_order_is_honoured_or_refused) {
+    Fixture f;
+    auto post = [&](const std::string& extra) {
+        HttpResponse r = f.post("/v1/chat/completions",
+                                R"({"messages":[{"role":"user","content":"hi"}],"temperature":1.5,)"
+                                R"("top_p":0.5,"top_k":40)" + extra + "}");
+        f.sched.join_all();
+        return r;
+    };
+    CHECK_EQ(post(R"(,"samplers":"kpt")").status, 200);
+    { std::lock_guard<std::mutex> lk(f.sched.mu); CHECK(f.sched.last_sp.temp_last); }
+    CHECK_EQ(post(R"(,"samplers":["top_k","temperature","top_p"])").status, 200);
+    { std::lock_guard<std::mutex> lk(f.sched.mu); CHECK(!f.sched.last_sp.temp_last); }
+    /* llama.cpp's default list, typ_p before top_p: typical is off, so its place is free. */
+    CHECK_EQ(post(R"(,"samplers":["penalties","dry","top_n_sigma","top_k","typ_p","top_p","min_p","xtc","temperature"])").status, 200);
+    { std::lock_guard<std::mutex> lk(f.sched.mu); CHECK(f.sched.last_sp.temp_last); }
+    CHECK_EQ(post(R"(,"samplers":["top_p"])").status, 200);
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK_EQ(f.sched.last_sp.top_k, 0);                       /* left out: off */
+        CHECK_NEAR(f.sched.last_sp.temp, 1.0, 1e-6);
+    }
+    HttpResponse bad = post(R"(,"min_p":0.1,"samplers":["top_p","temperature","min_p"])");
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(json::parse(bad.body)["error"]["param"].get<std::string>(), std::string("samplers"));
+    CHECK_EQ(post(R"(,"samplers":["infill"])").status, 400);
+}
+
+/* OpenRouter's session_id travels to the engine as the conversation's label, and nothing else. */
+TEST(the_session_id_labels_the_request) {
+    Fixture f;
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"session_id":"conv-7"})").status,
+             200);
+    f.sched.join_all();
+    std::lock_guard<std::mutex> lk(f.sched.mu);
+    CHECK_EQ(f.sched.last_label, std::string("conv-7"));
+}
+
+/* ASSISTANT PREFILL: a conversation ending in an assistant message is continued unless the
+ * request asks for a generation prompt; asking for both explicitly is refused. */
+TEST(a_trailing_assistant_message_is_continued) {
+    Fixture f;
+    const std::string msgs =
+        R"("messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"The"}])";
+    CHECK_EQ(f.post("/v1/chat/completions", "{" + msgs + "}").status, 200);
+    CHECK_EQ(f.tmpl.last_opt.continue_final, std::string("auto"));
+    CHECK(!f.tmpl.last_opt.add_generation_prompt);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    "{" + msgs + R"(,"continue_final_message":"content"})").status, 200);
+    CHECK_EQ(f.tmpl.last_opt.continue_final, std::string("content"));
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    "{" + msgs + R"(,"add_generation_prompt":true})").status, 200);
+    CHECK(f.tmpl.last_opt.continue_final.empty());
+    CHECK(f.tmpl.last_opt.add_generation_prompt);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    "{" + msgs + R"(,"continue_final_message":true,"add_generation_prompt":true})")
+                 .status, 400);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"continue_final_message":true})")
+                 .status, 400);
+    f.sched.join_all();
+}
+
+/* The deprecated functions API, llama-server's json_schema and reasoning_format reach the
+ * template as the fields they spell. */
+TEST(older_and_llama_server_chat_spellings_reach_the_template) {
+    Fixture f;
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],
+                        "functions":[{"name":"f","parameters":{"type":"object"}}]})").status, 200);
+    CHECK_EQ(f.tmpl.last_n_tools, 1);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"functions":[],"tools":[]})")
+                 .status, 400);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"reasoning_format":"none"})")
+                 .status, 200);
+    CHECK_EQ(f.tmpl.last_opt.reasoning_format, std::string("none"));
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],
+                        "reasoning_format":"deepseek-legacy"})").status, 400);
+    /* The fake template makes no grammar of a schema, so this one is refused after the render;
+     * what is checked is that the schema reached it. */
+    (void)f.post("/v1/chat/completions",
+                 R"({"messages":[{"role":"user","content":"hi"}],"json_schema":{"type":"object"}})");
+    CHECK_EQ(f.tmpl.last_opt.json_schema, std::string(R"({"type":"object"})"));
+    f.sched.join_all();
+}
+
+/* The routes llama-server answers and this server now does too: without /v1, the token count,
+ * the rendered prompt, and llama-server's /tokenize and /detokenize shapes. */
+TEST(llama_server_routes_answer) {
+    Fixture f;
+    CHECK_EQ(f.post("/chat/completions", R"({"messages":[{"role":"user","content":"hi"}]})").status,
+             200);
+    CHECK_EQ(f.post("/completions", R"({"prompt":"ab"})").status, 200);
+    CHECK_EQ(f.get("/models").status, 200);
+    CHECK_EQ(f.get("/v1/health").status, 200);
+    f.sched.join_all();
+
+    HttpResponse at = f.post("/apply-template", R"({"messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(at.status, 200);
+    const std::string prompt = json::parse(at.body).value("prompt", std::string());
+    CHECK(has(prompt, "<user>hi"));
+    HttpResponse it = f.post("/v1/chat/completions/input_tokens",
+                             R"({"messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(it.status, 200);
+    CHECK_EQ(json::parse(it.body).value("input_tokens", (int64_t)-1), (int64_t)prompt.size());
+
+    HttpResponse t = f.post("/tokenize", R"({"content":["ab",7]})");
+    CHECK_EQ(t.status, 200);
+    CHECK(json::parse(t.body)["tokens"] == json::array({ 97, 98, 7 }));
+    HttpResponse tp = f.post("/tokenize", R"({"content":"a","with_pieces":true})");
+    CHECK_EQ(json::parse(tp.body)["tokens"][0].value("piece", std::string()), std::string("a"));
+    HttpResponse d = f.post("/detokenize", R"({"tokens":[104,105]})");
+    CHECK_EQ(json::parse(d.body).value("content", std::string()), std::string("hi"));
+    CHECK_EQ(json::parse(d.body).value("prompt", std::string()), std::string("hi"));
+
+    const json p = json::parse(f.get("/props").body);
+    CHECK_EQ(p.value("role", std::string()), std::string("model"));
+    CHECK(p["default_generation_settings"]["params"]["samplers"].is_array());
+    CHECK_EQ(p["default_generation_settings"]["params"].value("mirostat", -1), 0);
+}
+
+/* A prompt the context cannot hold names itself in both of the phrasings the agents that compact
+ * on overflow look for, with llama-server's two numbers beside OpenAI's code. */
+TEST(an_overflow_reads_as_one_to_the_clients_that_compact) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeChatTemplate tmpl;
+    FakeGrammar gram;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.chat = &tmpl;
+    d.grammar = &gram;
+    ServerOptions o;
+    o.model_id = "test-model";
+    o.max_ctx = 8;
+    Server srv(d, o);
+    HttpResponse r = srv.router().call("POST", "/v1/chat/completions",
+                                       R"({"messages":[{"role":"user","content":"a long prompt"}]})");
+    CHECK_EQ(r.status, 400);
+    const json e = json::parse(r.body)["error"];
+    CHECK_EQ(e.value("code", std::string()), std::string("context_length_exceeded"));
+    CHECK(has(e.value("message", std::string()), "maximum context length is 8 tokens"));
+    CHECK(has(e.value("message", std::string()), "exceeds the available context size"));
+    CHECK_EQ(e.value("n_ctx", (int64_t)0), (int64_t)8);
+    CHECK(e.value("n_prompt_tokens", (int64_t)0) > 8);
+    sched.join_all();
+}
+
+/* ================================================================== Anthropic's Messages API */
+
+/* The translation is the chat request the Anthropic one means: the system blocks as one system
+ * message with Claude Code's billing stamp held still, a tool result as a tool message ahead of
+ * the user's own words, the tools and the choice, thinking, stop sequences and the label. */
+TEST(an_anthropic_request_becomes_the_chat_request_it_means) {
+    OaiLimits lim;
+    std::string chat, label;
+    ApiError e;
+    CHECK_OK(anthropic_to_chat(R"({
+        "model":"x","max_tokens":9,"stop_sequences":["END"],
+        "system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=1; cch=a5145;"},
+                  {"type":"text","text":"Be terse.","cache_control":{"type":"ephemeral"}}],
+        "metadata":{"user_id":"user_1_session_9"},
+        "thinking":{"type":"disabled"},
+        "tools":[{"name":"get","description":"d","input_schema":{"type":"object"}}],
+        "tool_choice":{"type":"any","disable_parallel_tool_use":true},
+        "messages":[
+          {"role":"user","content":"weather?"},
+          {"role":"assistant","content":[{"type":"text","text":"Looking."},
+                                         {"type":"tool_use","id":"t1","name":"get","input":{"c":"P"}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"sun"},
+                                    {"type":"text","text":"thanks"}]}]})",
+        lim, &chat, &label, &e));
+    const json c = json::parse(chat);
+    CHECK_EQ(c["messages"][0].value("role", ""), std::string("system"));
+    CHECK(has(c["messages"][0].value("content", ""), "cch=fffff;"));
+    CHECK(has(c["messages"][0].value("content", ""), "Be terse."));
+    CHECK_EQ(c["messages"][2]["tool_calls"][0]["function"].value("arguments", ""),
+             std::string(R"({"c":"P"})"));
+    CHECK_EQ(c["messages"][3].value("role", ""), std::string("tool"));        /* result first */
+    CHECK_EQ(c["messages"][3].value("tool_call_id", ""), std::string("t1"));
+    CHECK_EQ(c["messages"][4].value("role", ""), std::string("user"));        /* then the words */
+    CHECK_EQ(c.value("tool_choice", ""), std::string("required"));
+    CHECK(!c.value("parallel_tool_calls", true));
+    CHECK(!c.value("enable_thinking", true));
+    CHECK_EQ(c["stop"][0].get<std::string>(), std::string("END"));
+    CHECK_EQ(label, std::string("user_1_session_9"));
+
+    /* What would change the answer and cannot be served is refused, by name. */
+    CHECK(anthropic_to_chat(R"({"messages":[{"role":"user","content":[{"type":"document"}]}]})",
+                            lim, &chat, &label, &e) < 0);
+    CHECK(anthropic_to_chat(R"({"messages":[{"role":"user","content":"x"}],
+                                "tools":[{"type":"web_search_20250305","name":"web_search"}]})",
+                            lim, &chat, &label, &e) < 0);
+}
+
+/* The answer and the errors in Anthropic's shapes, through the server. */
+TEST(the_messages_api_answers_in_anthropics_shapes) {
+    Fixture f;
+    HttpResponse r = f.post("/v1/messages",
+                            R"({"model":"x","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r.status, 200);
+    const json m = json::parse(r.body);
+    CHECK_EQ(m.value("type", ""), std::string("message"));
+    CHECK(has(m.value("id", ""), "msg_"));
+    CHECK_EQ(m["content"][0].value("type", ""), std::string("text"));
+    CHECK_EQ(m["content"][0].value("text", ""), std::string("hello"));
+    CHECK_EQ(m.value("stop_reason", ""), std::string("end_turn"));
+    CHECK(m["usage"].contains("input_tokens") && m["usage"].contains("output_tokens"));
+    f.sched.join_all();
+
+    HttpResponse bad = f.post("/v1/messages", R"({"model":"x","max_tokens":16})");
+    CHECK_EQ(bad.status, 400);
+    const json e = json::parse(bad.body);
+    CHECK_EQ(e.value("type", ""), std::string("error"));
+    CHECK_EQ(e["error"].value("type", ""), std::string("invalid_request_error"));
+
+    HttpResponse n = f.post("/v1/messages/count_tokens",
+                            R"({"model":"x","messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(n.status, 200);
+    CHECK(json::parse(n.body).value("input_tokens", (int64_t)0) > 0);
+
+    /* The stream: message_start, a text block opened, filled and stopped, then message_delta
+     * and message_stop -- and no [DONE]. */
+    HttpResponse s = f.post("/v1/messages", R"({"model":"x","max_tokens":16,"stream":true,
+                                               "messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(s.status, 200);
+    const std::string body = drain(s);
+    std::vector<std::string> types;
+    for (size_t at = 0; (at = body.find("event: ", at)) != std::string::npos;) {
+        const size_t nl = body.find('\n', at);
+        types.push_back(body.substr(at + 7, nl - at - 7));
+        at = nl;
+    }
+    CHECK(!types.empty() && types.front() == "message_start");
+    CHECK(types.size() >= 2 && types.back() == "message_stop");
+    CHECK(std::find(types.begin(), types.end(), "content_block_start") != types.end());
+    CHECK(std::find(types.begin(), types.end(), "message_delta") != types.end());
+    CHECK(!has(body, "[DONE]"));
+    f.sched.join_all();
+}
+
+/* ================================================================== OpenAI's Responses API */
+
+/* The translation: instructions as the system message, input items as the turns they are --
+ * a reasoning item and a call joined into one assistant turn, the call's output as a tool message
+ * -- function tools only, max_output_tokens, reasoning.effort, text.format, and every field the
+ * Responses API does not define passed through. */
+TEST(a_responses_request_becomes_the_chat_request_it_means) {
+    OaiLimits lim;
+    std::string chat, echo;
+    ApiError e;
+    CHECK_OK(responses_to_chat(R"({
+        "model":"m","instructions":"Be terse.","max_output_tokens":7,
+        "reasoning":{"effort":"low"},"top_k":5,
+        "text":{"format":{"type":"json_schema","name":"a","schema":{"type":"object"}}},
+        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}},
+                 {"type":"web_search"}],
+        "input":[
+          {"role":"user","content":"weather?"},
+          {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"think"}]},
+          {"type":"function_call","call_id":"c1","name":"get","arguments":"{}"},
+          {"type":"function_call_output","call_id":"c1","output":"sun"}]})",
+        lim, &chat, &echo, &e));
+    const json c = json::parse(chat);
+    CHECK_EQ(c["messages"][0].value("role", ""), std::string("system"));
+    CHECK_EQ(c["messages"][1].value("role", ""), std::string("user"));
+    CHECK_EQ(c["messages"][2].value("reasoning_content", ""), std::string("think"));
+    CHECK_EQ(c["messages"][2]["tool_calls"][0].value("id", ""), std::string("c1"));
+    CHECK_EQ(c["messages"][3].value("role", ""), std::string("tool"));
+    CHECK_EQ(c["tools"].size(), (size_t)1);                       /* web_search left out */
+    CHECK_EQ(c.value("max_tokens", 0), 7);
+    CHECK_EQ(c.value("reasoning_effort", ""), std::string("low"));
+    CHECK_EQ(c.value("top_k", 0), 5);                             /* passed through */
+    CHECK_EQ(c["response_format"].value("type", ""), std::string("json_schema"));
+    CHECK(!c.contains("input") && !c.contains("text") && !c.contains("instructions"));
+    CHECK_EQ(json::parse(echo).value("instructions", ""), std::string("Be terse."));
+
+    CHECK(responses_to_chat(R"({"input":"x","previous_response_id":"resp_1"})", lim, &chat,
+                            &echo, &e) < 0);
+}
+
+TEST(the_responses_api_answers_with_a_response_object_and_its_events) {
+    Fixture f;
+    HttpResponse r = f.post("/v1/responses", R"({"model":"m","input":"hi"})");
+    CHECK_EQ(r.status, 200);
+    const json o = json::parse(r.body);
+    CHECK_EQ(o.value("object", ""), std::string("response"));
+    CHECK(has(o.value("id", ""), "resp_"));
+    CHECK_EQ(o.value("status", ""), std::string("completed"));
+    CHECK_EQ(o["output"][0].value("type", ""), std::string("message"));
+    CHECK_EQ(o["output"][0]["content"][0].value("text", ""), std::string("hello"));
+    CHECK(o["usage"].contains("total_tokens"));
+    f.sched.join_all();
+
+    HttpResponse n = f.post("/v1/responses/input_tokens", R"({"model":"m","input":"hi"})");
+    CHECK_EQ(json::parse(n.body).value("object", ""), std::string("response.input_tokens"));
+
+    HttpResponse s = f.post("/v1/responses", R"({"model":"m","input":"hi","stream":true})");
+    const std::string body = drain(s);
+    std::vector<std::string> types;
+    int64_t last_seq = -1;
+    bool ordered = true;
+    for (size_t at = 0; (at = body.find("data: ", at)) != std::string::npos;) {
+        const size_t nl = body.find('\n', at);
+        const json ev = json::parse(body.substr(at + 6, nl - at - 6), nullptr, false);
+        at = nl;
+        if (!ev.is_object()) continue;
+        types.push_back(ev.value("type", ""));
+        const int64_t q = ev.value("sequence_number", (int64_t)-1);
+        ordered = ordered && q == last_seq + 1;
+        last_seq = q;
+    }
+    CHECK(ordered);
+    CHECK(!types.empty() && types.front() == "response.created");
+    CHECK(!types.empty() && types.back() == "response.completed");
+    CHECK(std::find(types.begin(), types.end(), "response.output_text.delta") != types.end());
+    CHECK(!has(body, "[DONE]"));
+    f.sched.join_all();
+}
+
+/* ================================================================== llama-server's native shape */
+
+/* /completion and /completions answer llama-server's native result: the text, how it ended, the
+ * counts, the settings it ran with -- with the generated ids when asked -- and a prompt of strings
+ * and ids mixed is one prompt. */
+TEST(the_native_completion_answers_in_llama_servers_shape) {
+    Fixture f;
+    HttpResponse r = f.post("/completion", R"({"prompt":["a",98],"n_predict":10,"return_tokens":true})");
+    CHECK_EQ(r.status, 200);
+    const json o = json::parse(r.body);
+    CHECK_EQ(o.value("content", ""), std::string("hello"));
+    CHECK(o.value("stop", false));
+    CHECK_EQ(o.value("stop_type", ""), std::string("eos"));
+    CHECK_EQ(o.value("tokens_evaluated", (int64_t)0), (int64_t)2);      /* 'a' and 98: one prompt */
+    CHECK_EQ(o["tokens"].size(), (size_t)5);
+    CHECK(o.contains("generation_settings") && o["generation_settings"].contains("samplers"));
+    f.sched.join_all();
+
+    /* The stream: chunks with the ids that made them, a final result, no [DONE]. */
+    HttpResponse s = f.post("/completions", R"({"prompt":"ab","stream":true})");
+    const std::string body = drain(s);
+    CHECK(has(body, "\"tokens\":["));
+    CHECK(has(body, "\"stop\":true"));
+    CHECK(!has(body, "[DONE]"));
+    f.sched.join_all();
+
+    /* return_tokens is the native endpoint's own; elsewhere it is guarded at its off value. */
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"ab","return_tokens":true})").status, 400);
+}
+
+/* ================================================================== logprobs */
+
+/* A sink carries each token's alternatives beside it, for a request that enabled them. */
+TEST(the_sink_carries_a_tokens_alternatives) {
+    Sink s(16);
+    s.enable_logprobs(3);
+    TokenLogprobs lp;
+    lp.logprob = -0.5f;
+    lp.n_top = 2;
+    lp.top_id[0] = 7; lp.top_lp[0] = -0.1f;
+    lp.top_id[1] = 9; lp.top_lp[1] = -2.0f;
+    CHECK(s.push(5, &lp));
+    CHECK(s.push(6));
+    SinkToken buf[4];
+    SinkAlt alts[4 * 3];
+    CHECK_EQ((long long)s.read(buf, 4, alts), 2LL);
+    CHECK_EQ(buf[0].token, 5);
+    CHECK_EQ(buf[0].logprob, -0.5f);
+    CHECK_EQ(buf[0].n_alt, 2);
+    CHECK_EQ(alts[0].id, 7);
+    CHECK_EQ(alts[1].id, 9);
+    CHECK_EQ(alts[1].logprob, -2.0f);
+    CHECK_EQ(buf[1].n_alt, 0);
+}
+
+/* Chat: `logprobs` and `top_logprobs` reach the sampler as n_probs, and every token comes back in
+ * OpenAI's shape with llama-server's id beside it. */
+TEST(chat_logprobs_come_back_per_token_with_their_alternatives) {
+    Fixture f(true, 0, "", true);
+    f.sched.reply = "abc";
+    HttpResponse r = f.post("/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"hi"}],
+                                "logprobs":true,"top_logprobs":2})");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(f.sched.last_sp.n_probs, 2);
+    const json c = json::parse(r.body)["choices"][0]["logprobs"]["content"];
+    CHECK_EQ(c.size(), (size_t)3);
+    CHECK_EQ(c[1]["token"].get<std::string>(), std::string("b"));
+    CHECK_EQ(c[1]["id"].get<int>(), (int)'b');
+    CHECK_EQ(c[1]["logprob"].get<float>(), -0.5f);
+    CHECK_EQ(c[1]["bytes"][0].get<int>(), (int)'b');
+    CHECK_EQ(c[1]["top_logprobs"].size(), (size_t)2);
+    CHECK_EQ(c[1]["top_logprobs"][1]["token"].get<std::string>(), std::string("y"));
+    CHECK_EQ(c[1]["top_logprobs"][1]["logprob"].get<float>(), -2.0f);
+    f.sched.join_all();
+
+    /* `logprobs` alone is the token's own and no alternatives -- OpenAI's default of 0. */
+    HttpResponse z = f.post("/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true})");
+    CHECK_EQ(f.sched.last_sp.n_probs, 0);
+    const json zc = json::parse(z.body)["choices"][0]["logprobs"]["content"];
+    CHECK_EQ(zc.size(), (size_t)3);
+    CHECK(zc[0]["top_logprobs"].empty());
+    f.sched.join_all();
+
+    /* Streamed: each token's entry rides a chunk, and together they are the reply's. */
+    HttpResponse s = f.post("/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"hi"}],"stream":true,
+                                "logprobs":true,"top_logprobs":1})");
+    const std::string body = drain(s);
+    size_t n = 0;
+    for (size_t at = body.find("data: {"); at != std::string::npos;
+         at = body.find("data: {", at + 1)) {
+        const json ev = json::parse(body.substr(at + 6, body.find("\n\n", at) - at - 6));
+        const json& ch = ev["choices"][0];
+        if (ch.contains("logprobs") && ch["logprobs"].is_object())
+            n += ch["logprobs"]["content"].size();
+    }
+    CHECK_EQ(n, (size_t)3);
+    f.sched.join_all();
+}
+
+TEST(logprobs_are_refused_out_of_range_and_with_echo) {
+    Fixture f(true, 0, "", true);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"logprobs":true,
+                        "top_logprobs":21})").status, 400);
+    CHECK_EQ(f.post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"top_logprobs":2})").status,
+             400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","logprobs":2,"echo":true})").status,
+             400);
+    CHECK_EQ(f.post("/completion", R"({"prompt":"hi","n_probs":2,"post_sampling_probs":true})")
+                 .status, 400);
+}
+
+/* Legacy completions: OpenAI's parallel arrays, with llama-server's content array beside them. */
+TEST(completion_logprobs_have_the_legacy_shape) {
+    Fixture f(true, 0, "", true);
+    f.sched.reply = "abc";
+    HttpResponse r = f.post("/v1/completions", R"({"prompt":"hi","logprobs":2})");
+    CHECK_EQ(r.status, 200);
+    const json lp = json::parse(r.body)["choices"][0]["logprobs"];
+    CHECK_EQ(lp["tokens"].size(), (size_t)3);
+    CHECK_EQ(lp["tokens"][2].get<std::string>(), std::string("c"));
+    CHECK_EQ(lp["token_logprobs"][2].get<float>(), -0.75f);
+    CHECK_EQ(lp["top_logprobs"][0]["x"].get<float>(), -1.0f);
+    CHECK_EQ(lp["text_offset"][2].get<int>(), 2);
+    CHECK_EQ(lp["content"].size(), (size_t)3);
+    f.sched.join_all();
+}
+
+/* A stop string's own tokens never went out, so their logprobs do not either. */
+TEST(logprobs_end_where_the_stop_string_cut_the_reply) {
+    Fixture f(true, 0, "", true);
+    f.sched.reply = "abXYc";
+    HttpResponse r = f.post("/v1/completions", R"({"prompt":"hi","logprobs":1,"stop":["XY"]})");
+    const json o = json::parse(r.body)["choices"][0];
+    CHECK_EQ(o["text"].get<std::string>(), std::string("ab"));
+    CHECK_EQ(o["logprobs"]["tokens"].size(), (size_t)2);
+    f.sched.join_all();
+}
+
+/* llama-server's native n_probs: completion_probabilities on the answer, and on each streamed
+ * chunk instead when streaming. */
+TEST(native_n_probs_return_completion_probabilities) {
+    Fixture f(true, 0, "", true);
+    f.sched.reply = "ab";
+    HttpResponse r = f.post("/completion", R"({"prompt":"hi","n_probs":3})");
+    CHECK_EQ(r.status, 200);
+    const json o = json::parse(r.body);
+    CHECK_EQ(o["completion_probabilities"].size(), (size_t)2);
+    CHECK_EQ(o["completion_probabilities"][0]["top_logprobs"].size(), (size_t)3);
+    CHECK_EQ(o["completion_probabilities"][0]["id"].get<int>(), (int)'a');
+    CHECK_EQ(o["generation_settings"]["n_probs"].get<int>(), 3);
+    f.sched.join_all();
+
+    HttpResponse s = f.post("/completion", R"({"prompt":"hi","n_probs":1,"stream":true})");
+    const std::string body = drain(s);
+    CHECK(has(body, "\"completion_probabilities\":[{"));
+    f.sched.join_all();
+}
+
+/* A model with no fill-in-the-middle tokens -- the fixture's -- cannot infill, and says so. */
+TEST(infill_without_fim_tokens_is_refused_by_name) {
+    Fixture f;
+    HttpResponse r = f.post("/infill", R"({"input_prefix":"def f():\n    ","input_suffix":"\n"})");
+    CHECK_EQ(r.status, 501);
+    CHECK(has(r.body, "fill-in-the-middle"));
+}
+
+/* With the markers, a fill is served; a field of the wrong type, or a body nested past the
+ * bound every generation endpoint holds, is a 400. */
+TEST(infill_serves_a_fill_and_refuses_a_malformed_body) {
+    Fixture f;
+    f.tok.fim = true;
+    CHECK_EQ(f.post("/infill", R"({"input_prefix":"a","input_suffix":"b",
+                                   "input_extra":[{"filename":"x.py","text":"y"}]})").status, 200);
+    f.sched.join_all();
+    for (const char* body : { R"({"input_prefix":"a","n_predict":"many"})",
+                              R"({"input_prefix":"a","max_tokens":1.5})",
+                              R"({"input_prefix":"a","input_extra":[{"filename":5}]})",
+                              R"({"input_prefix":"a","input_extra":[{"text":["y"]}]})" })
+        CHECK_EQ(f.post("/infill", body).status, 400);
+    const std::string deep = R"({"input_prefix":"a","input_extra":)" + std::string(2000, '[') +
+                             std::string(2000, ']') + "}";
+    CHECK_EQ(f.post("/infill", deep).status, 400);
+}
+
+/* ================================================================== malformed and failed */
+
+/* A FIELD OF THE WRONG TYPE is a 400 naming it on every API, never a 500: the translators read
+ * the client's fields before the chat parser checks them, and the chat parser reads a few before
+ * its own validation. */
+TEST(a_field_of_the_wrong_type_is_a_400_on_every_api) {
+    Fixture f;
+    struct Case { const char* path; const char* body; const char* param; };
+    for (const Case& c : {
+             Case{ "/v1/messages", R"({"model":"x","max_tokens":9,"messages":[{"role":1,"content":"hi"}]})",
+                   "messages[].role" },
+             Case{ "/v1/messages", R"({"model":"x","max_tokens":9,"messages":[{"role":"user",
+                   "content":[{"type":"text","text":5}]}]})", "messages[].content[].text" },
+             Case{ "/v1/messages", R"({"model":"x","max_tokens":9,"messages":[{"role":"user",
+                   "content":[{"type":"image","source":"x"}]}]})", "messages[].content[].source" },
+             Case{ "/v1/messages", R"({"model":"x","max_tokens":9,"system":[{"type":"text","text":[]}],
+                   "messages":[{"role":"user","content":"hi"}]})", "system[].text" },
+             Case{ "/v1/messages", R"({"model":"x","max_tokens":9,"tool_choice":{"type":"auto",
+                   "disable_parallel_tool_use":"yes"},"messages":[{"role":"user","content":"hi"}]})",
+                   "disable_parallel_tool_use" },
+             Case{ "/v1/chat/completions", R"({"messages":["x",{"role":"assistant","content":"hi"}]})",
+                   "messages[]" },
+             Case{ "/v1/chat/completions", R"({"messages":[{"role":"user",
+                   "content":[{"type":"text","text":5}]}]})", "messages[].content[].text" },
+             Case{ "/v1/responses", R"({"input":[{"type":5}]})", "input[].type" },
+             Case{ "/v1/responses", R"({"input":[{"role":"user","content":[{"type":"input_text",
+                   "text":5}]}]})", "input[].content[].text" },
+             Case{ "/v1/responses", R"({"input":[{"type":"function_call","name":"f","arguments":{}}]})",
+                   "input[].arguments" },
+             Case{ "/v1/responses", R"({"input":"hi","tool_choice":{"type":"function","name":7}})",
+                   "tool_choice.name" } }) {
+        HttpResponse r = f.post(c.path, c.body);
+        CHECK_EQ(r.status, 400);
+        const json e = json::parse(r.body, nullptr, false);
+        CHECK(e.is_object() && e.contains("error"));
+        if (e.is_object() && e["error"].contains("param"))
+            CHECK_EQ(e["error"]["param"].get<std::string>(), std::string(c.param));
+        else
+            CHECK(has(r.body, c.param));
+    }
+}
+
+/* A STREAM THE ENGINE FAILED ends in its API's own failure, never in its success event: a
+ * client that stops reading at the terminal event must not take the partial reply as whole. */
+TEST(a_failed_stream_ends_in_its_apis_own_failure) {
+    Fixture f;
+    f.sched.reply = "he";
+    f.sched.fail_status = RAD_E_UNSUPPORTED;
+    f.sched.fail_why = "boom";
+
+    HttpResponse a = f.post("/v1/messages", R"({"model":"x","max_tokens":16,"stream":true,
+                                               "messages":[{"role":"user","content":"hi"}]})");
+    const std::string ab = drain(a);
+    CHECK(has(ab, "event: error\ndata: {\"type\":\"error\""));
+    CHECK(has(ab, "boom"));
+    CHECK(!has(ab, "message_delta"));
+    CHECK(!has(ab, "message_stop"));
+    f.sched.join_all();
+
+    HttpResponse r = f.post("/v1/responses", R"({"model":"m","input":"hi","stream":true})");
+    const std::string rb = drain(r);
+    CHECK(has(rb, "event: response.failed"));
+    CHECK(has(rb, "\"status\":\"failed\""));
+    CHECK(has(rb, "boom"));
+    CHECK(!has(rb, "response.completed"));
+    f.sched.join_all();
+
+    HttpResponse c = f.post("/v1/chat/completions", R"({"stream":true,
+                                                       "messages":[{"role":"user","content":"hi"}]})");
+    const std::string cb = drain(c);
+    CHECK(has(cb, "\"finish_reason\":\"error\""));
+    CHECK(has(cb, "boom"));
+    f.sched.join_all();
+}
+
+/* ================================================================== the functions API */
+
+/* OpenAI's DEPRECATED functions API end to end: the reply's call is `function_call` with
+ * finish_reason "function_call", streamed and not, one call at most; and the next turn -- the
+ * assistant's function_call and the `function` message with its result -- is served. */
+TEST(the_functions_api_answers_and_continues_in_its_own_shape) {
+    Fixture f;
+    f.sched.reply = R"(TOOL:get:{"c":"P"})";
+    const std::string fns = R"("functions":[{"name":"get","parameters":{"type":"object"}}],)";
+    HttpResponse r = f.post("/v1/chat/completions",
+                            "{" + fns + R"("messages":[{"role":"user","content":"weather?"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK(!f.tmpl.last_opt.parallel_tool_calls);
+    const json c = json::parse(r.body)["choices"][0];
+    CHECK_EQ(c["finish_reason"].get<std::string>(), std::string("function_call"));
+    CHECK_EQ(c["message"]["function_call"]["name"].get<std::string>(), std::string("get"));
+    CHECK_EQ(c["message"]["function_call"]["arguments"].get<std::string>(),
+             std::string(R"({"c":"P"})"));
+    CHECK(!c["message"].contains("tool_calls"));
+    f.sched.join_all();
+
+    HttpResponse s = f.post("/v1/chat/completions",
+                            "{" + fns + R"("stream":true,"messages":[{"role":"user","content":"w"}]})");
+    const std::string body = drain(s);
+    CHECK(has(body, R"("delta":{"function_call":{"name":"get","arguments":""}})"));
+    CHECK(has(body, R"("finish_reason":"function_call")"));
+    CHECK(!has(body, "tool_calls"));
+    f.sched.join_all();
+
+    f.sched.reply = "sunny";
+    HttpResponse t = f.post("/v1/chat/completions", "{" + fns + R"("messages":[
+        {"role":"user","content":"weather?"},
+        {"role":"assistant","content":null,"function_call":{"name":"get","arguments":"{\"c\":\"P\"}"}},
+        {"role":"function","name":"get","content":"sun"}]})");
+    CHECK_EQ(t.status, 200);
+    CHECK_EQ(json::parse(t.body)["choices"][0]["message"]["content"].get<std::string>(),
+             std::string("sunny"));
+    f.sched.join_all();
+}
+
+/* ================================================================== odds and ends */
+
+/* What the Responses API cannot carry is refused rather than computed and dropped: several
+ * choices, and logprobs in any spelling. The chat stream's own extras are dropped. */
+TEST(the_responses_api_refuses_what_a_response_cannot_carry) {
+    Fixture f(true, 0, "", true);
+    for (const char* extra : { R"("n":2)", R"("logprobs":true)", R"("top_logprobs":3)",
+                               R"("n_probs":2)", R"("include":["message.output_text.logprobs"])" })
+        CHECK_EQ(f.post("/v1/responses", std::string(R"({"input":"hi",)") + extra + "}").status, 400);
+    HttpResponse ok = f.post("/v1/responses", R"({"input":"hi","stream":true,"return_progress":true,
+                                                  "stream_options":{"include_usage":true},
+                                                  "include":["reasoning.encrypted_content"]})");
+    CHECK_EQ(ok.status, 200);
+    const std::string body = drain(ok);
+    CHECK(!has(body, "chat.completion.chunk"));
+    CHECK(has(body, "response.completed"));
+    f.sched.join_all();
+}
+
+/* text_offset is where each token's text starts in the reply, streamed or not, even where a token
+ * carries half a character and its own text is empty. */
+TEST(text_offset_is_the_same_streamed_and_not_past_a_split_character) {
+    Fixture f(true, 0, "", true);
+    f.sched.reply = "a\xC3\xA9" "b";
+    HttpResponse r = f.post("/v1/completions", R"({"prompt":"hi","logprobs":1})");
+    CHECK_EQ(r.status, 200);
+    const json want = json::array({ 0, 1, 2, 3 });
+    CHECK(json::parse(r.body)["choices"][0]["logprobs"]["text_offset"] == want);
+    f.sched.join_all();
+
+    HttpResponse s = f.post("/v1/completions", R"({"prompt":"hi","logprobs":1,"stream":true})");
+    json got = json::array();
+    int bad = 0;
+    for (const std::string& p : sse_payloads(drain(s), &bad)) {
+        if (p == "[DONE]") continue;
+        const json j = json::parse(p);
+        const json& lp = j["choices"][0]["logprobs"];
+        if (lp.is_object()) for (const json& o : lp["text_offset"]) got.push_back(o);
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(got == want);
+    f.sched.join_all();
+}
+
+/* A piece that is not whole UTF-8 goes as its bytes, 0 to 255, as llama-server sends it. */
+TEST(tokenize_pieces_carry_bytes_unsigned) {
+    Fixture f;
+    HttpResponse r = f.post("/tokenize", R"({"content":"\u00e9","with_pieces":true})");
+    CHECK_EQ(r.status, 200);
+    const json t = json::parse(r.body)["tokens"];
+    CHECK_EQ(t.size(), (size_t)2);
+    CHECK(t[0]["piece"] == json::array({ 0xC3 }));
+    CHECK(t[1]["piece"] == json::array({ 0xA9 }));
+}
+
+/* A conversation label is cut to 128 bytes where a character starts, so it stays text. */
+TEST(a_long_session_label_is_cut_on_a_character) {
+    Fixture f;
+    const std::string id = std::string(127, 'a') + "\xC3\xA9";
+    CHECK_EQ(f.post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],
+                                               "session_id":")" + id + "\"}").status, 200);
+    f.sched.join_all();
+    std::lock_guard<std::mutex> lk(f.sched.mu);
+    CHECK_EQ(f.sched.last_label, std::string(127, 'a'));
+}
+
+/* Anthropic's reply names the model the request asked for, as Anthropic's does. */
+TEST(the_messages_api_names_the_requested_model) {
+    Fixture f;
+    HttpResponse r = f.post("/v1/messages", R"({"model":"claude-x","max_tokens":4,
+                                               "messages":[{"role":"user","content":"hi"}]})");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(json::parse(r.body).value("model", ""), std::string("claude-x"));
+    f.sched.join_all();
 }
 
 RAD_TEST_MAIN()

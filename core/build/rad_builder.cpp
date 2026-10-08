@@ -10,6 +10,7 @@
  * and have fusion be a selection rather than a compiler pass (spec §2.3).
  */
 #include "rad_build.h"
+#include "../device/device.h"
 
 #include <algorithm>
 #include <climits>
@@ -43,6 +44,26 @@ const char* bld_domain_name(int d) { return d == RAD_DOMAIN_HOST ? "host" : "dev
 std::string Program::Miss::line() const {
     return fmt("%-22s %s  [%s] -> %s", op.c_str(), geom.c_str(), bld_domain_name(domain),
                why.c_str());
+}
+
+std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const {
+    /* By INSTANCE, because bands are: two declarations of one op can differ in geometry and in
+     * whether they carry a weight, and only the instance that missed decides whether the planner
+     * can move it to the host. */
+    std::set<std::pair<int32_t, std::string>> no_host;
+    for (const Miss& m : misses)
+        if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.index, m.span);
+    std::vector<const Miss*> out;
+    for (const Miss& m : misses) {
+        if (m.domain == RAD_DOMAIN_HOST) continue;
+        const bool host_kernel = no_host.count(std::make_pair(m.index, m.span)) == 0;
+        /* An instance with no weight has nothing the planner places, so nothing moves it. */
+        const bool weightless = m.index > 0 && (size_t)m.index < ops.size() &&
+                                ops[(size_t)m.index].weights.empty();
+        if (host_kernel && (host_backend || !weightless)) continue;
+        out.push_back(&m);
+    }
+    return out;
 }
 
 const char* bld_access_name(int a) {
@@ -565,7 +586,7 @@ void Builder::resolve_bands(OpInfo& oi) {
                  * reports the list whole (spec §3.1). */
                 prog_.misses.push_back({ oi.op, display_geometry(oi, b).str(), b.span,
                                          b.miss[d].empty() ? "no kernel matched" : b.miss[d],
-                                         d });
+                                         d, oi.index });
                 continue;
             }
 
@@ -616,7 +637,7 @@ void Builder::finish_instances() {
                     r.geom.str().c_str(), rad_strerror(s));
                 b.miss[d] = fmt("init() refused the instance: %s", rad_strerror(s));
                 prog_.misses.push_back({ oi.op, display_geometry(oi, b).str(), b.span,
-                                         b.miss[d], d });
+                                         b.miss[d], d, oi.index });
                 r = Resolved{};
             }
         }
@@ -892,6 +913,58 @@ int Builder::weight_shard_span(rad_weight h, int64_t lo, int64_t hi) {
     return RAD_OK;
 }
 
+int Builder::weight_shard_span_parts(rad_weight h, const int64_t* lo, const int64_t* hi,
+                                     const int64_t* total, int n) {
+    if (finished_) { err(RAD_E_STATE, "weight_shard_span_parts after declare finished"); return RAD_E_STATE; }
+    if (h == 0 || h >= prog_.weights.size() || !lo || !hi || !total) return RAD_E_INVAL;
+    WeightInfo& w = prog_.weights[h];
+    const RadWeightDecl& d = w.decl;
+    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || n != d.n_row_parts) {
+        err(RAD_E_INVAL, "weight '%s': per-part spans need a row-sharded weight of %d stacked "
+                         "parts, and %d span(s) were given", w.name.c_str(), d.n_row_parts, n);
+        return RAD_E_INVAL;
+    }
+    for (int g = 0; g < n; ++g) {
+        if (lo[g] < 0 || hi[g] <= lo[g] || hi[g] > total[g]) {
+            err(RAD_E_INVAL, "weight '%s': part %d span [%lld, %lld) is empty or outside its "
+                             "%lld rows", w.name.c_str(), g, (long long)lo[g], (long long)hi[g],
+                (long long)total[g]);
+            return RAD_E_INVAL;
+        }
+        if (d.row_parts[g] != hi[g] - lo[g]) {
+            err(RAD_E_SHAPE, "weight '%s': part %d span [%lld, %lld) is %lld wide and the "
+                             "declared part is %lld", w.name.c_str(), g, (long long)lo[g],
+                (long long)hi[g], (long long)(hi[g] - lo[g]), (long long)d.row_parts[g]);
+            return RAD_E_SHAPE;
+        }
+        w.part_lo[g] = lo[g];
+        w.part_hi[g] = hi[g];
+        w.part_total[g] = total[g];
+    }
+    w.n_part_spans = n;
+    w.shard_lo = 0;
+    w.shard_hi = 0;
+    return RAD_OK;
+}
+
+int Builder::kv_group_zero(rad_kvgroup h) {
+    if (finished_) { err(RAD_E_STATE, "kv_group_zero after declare finished"); return RAD_E_STATE; }
+    if (h == 0 || h >= prog_.kv_groups.size()) return RAD_E_INVAL;
+    /* PAGED GROUPS ONLY. A zero group is one whose rank computes nothing that reads or writes it,
+     * and a paged group's absence is invisible to the others: they index the shared block table
+     * and this rank has no shard to index. A linear or conv group carries per-sequence state the
+     * snapshot store saves and the step clears on every rank, and a zero-sized one would make
+     * each of those copies a size mismatch. */
+    const int kind = prog_.kv_groups[h].decl.kind;
+    if (kind != RAD_KV_FULL && kind != RAD_KV_WINDOW) {
+        err(RAD_E_INVAL, "kv group '%s': kv_group_zero on a group that is not paged",
+            prog_.kv_groups[h].name.c_str());
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].zero = true;
+    return RAD_OK;
+}
+
 /* ================================================================== name map */
 int Builder::decl_name_map(const RadNameMap* m) {
     if (finished_) { err(RAD_E_STATE, "decl_name_map after declare finished"); return RAD_E_STATE; }
@@ -984,7 +1057,47 @@ int Builder::declare_logits(rad_buf b) {
             prog_.buffers[prog_.logits_buf].name.c_str(), prog_.buffers[b].name.c_str());
         return RAD_E_STATE;
     }
+    if (prog_.pooled_buf != RAD_NULL_HANDLE) {
+        err(RAD_E_STATE, "declare_logits: this program already declared '%s' as its pooled "
+                         "output; a program generates or embeds, not both",
+            prog_.buffers[prog_.pooled_buf].name.c_str());
+        return RAD_E_STATE;
+    }
     prog_.logits_buf = b;
+    return RAD_OK;
+}
+
+/* The embedding program's output (rad_declare_pooled). Checked here for the logits buffer's
+ * reasons, and for shape: the core reads `n_seq` f32 rows of it from the device after every step,
+ * so a buffer narrower than a step's sequences, or in another dtype or domain, is refused now
+ * rather than read past or misread at the first request. */
+int Builder::declare_pooled(rad_buf b) {
+    if (finished_) { err(RAD_E_STATE, "declare_pooled after declare finished"); return RAD_E_STATE; }
+    if (b == RAD_NULL_HANDLE || (size_t)b >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "declare_pooled: %u is not a declared buffer", (unsigned)b);
+        return RAD_E_INVAL;
+    }
+    if (prog_.pooled_buf != RAD_NULL_HANDLE && prog_.pooled_buf != b) {
+        err(RAD_E_STATE, "declare_pooled: '%s' was already named as the pooled output; '%s' is a "
+                         "second one", prog_.buffers[prog_.pooled_buf].name.c_str(),
+            prog_.buffers[b].name.c_str());
+        return RAD_E_STATE;
+    }
+    if (prog_.logits_buf != RAD_NULL_HANDLE) {
+        err(RAD_E_STATE, "declare_pooled: this program already declared '%s' as its logits; a "
+                         "program generates or embeds, not both",
+            prog_.buffers[prog_.logits_buf].name.c_str());
+        return RAD_E_STATE;
+    }
+    const RadBufDecl& d = prog_.buffers[b].decl;
+    if (d.dtype != RAD_F32 || d.domain != RAD_DOMAIN_DEVICE || d.rank != 2 ||
+        d.shape[0] < prog_.ctx.max_seqs || d.shape[1] <= 0) {
+        err(RAD_E_INVAL, "declare_pooled: '%s' must be a device f32 buffer of [>= %lld, dim] -- "
+                         "one row a sequence of the step",
+            prog_.buffers[b].name.c_str(), (long long)prog_.ctx.max_seqs);
+        return RAD_E_INVAL;
+    }
+    prog_.pooled_buf = b;
     return RAD_OK;
 }
 
@@ -1002,30 +1115,36 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
     if (!d) { err(RAD_E_INVAL, "declare_encoder: null declaration"); return RAD_E_INVAL; }
     if (d->modalities == 0) return RAD_OK;   /* declaring nothing is declaring nothing */
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.encoder.modalities != 0) {
-        err(RAD_E_STATE, "declare_encoder: '%s' already declared this program's encoder; '%s' is "
-                         "a second one", prog_.encoder_name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if ((d->modalities & ~(uint32_t)(RAD_MM_IMAGE | RAD_MM_VIDEO)) != 0) {
+    /* One vision encoder (images and video) and one audio encoder, each at most once. */
+    const bool audio = d->modalities == RAD_MM_AUDIO;
+    if (!audio && (d->modalities & ~(uint32_t)(RAD_MM_IMAGE | RAD_MM_VIDEO)) != 0) {
         err(RAD_E_INVAL, "declare_encoder '%s': modalities 0x%x names a kind this engine has no "
-                         "processor for", nm, (unsigned)d->modalities);
+                         "processor for (an audio encoder serves audio alone)", nm,
+            (unsigned)d->modalities);
         return RAD_E_INVAL;
     }
+    RadEncoderDecl& slot = audio ? prog_.audio_encoder : prog_.encoder;
+    std::string& slot_name = audio ? prog_.audio_encoder_name : prog_.encoder_name;
+    if (slot.modalities != 0) {
+        err(RAD_E_STATE, "declare_encoder: '%s' already declared this program's %s encoder; '%s' "
+                         "is a second one", slot_name.c_str(), audio ? "audio" : "image and video",
+            nm);
+        return RAD_E_STATE;
+    }
+    const int64_t want = audio ? prog_.ctx.max_audio_frames : prog_.ctx.max_enc_patches;
     if (d->patch_dim <= 0 || d->merge <= 0 || d->n_embd <= 0) {
         err(RAD_E_INVAL, "declare_encoder '%s': patch_dim %lld, merge %lld, n_embd %lld -- all "
                          "three must be positive", nm, (long long)d->patch_dim,
             (long long)d->merge, (long long)d->n_embd);
         return RAD_E_INVAL;
     }
-    if (d->max_patches <= 0 || d->max_patches != prog_.ctx.max_enc_patches ||
-        d->max_patches % d->merge != 0) {
+    if (d->max_patches <= 0 || d->max_patches != want || d->max_patches % d->merge != 0) {
         err(RAD_E_INVAL, "declare_encoder '%s': max_patches %lld, but this program was declared "
-                         "with max_enc_patches %lld and a merge of %lld. The plugin sized its "
-                         "activations with max_enc_patches and the core stages up to that many "
-                         "patches a pass; they cannot differ, and a pass's patches must divide into "
-                         "whole output rows.", nm, (long long)d->max_patches,
-            (long long)prog_.ctx.max_enc_patches, (long long)d->merge);
+                         "with %s %lld and a merge of %lld. The plugin sized its activations with "
+                         "that and the core stages up to that many patches a pass; they cannot "
+                         "differ, and a pass's patches must divide into whole output rows.", nm,
+            (long long)d->max_patches, audio ? "max_audio_frames" : "max_enc_patches",
+            (long long)want, (long long)d->merge);
         return RAD_E_INVAL;
     }
     if (d->out == RAD_NULL_HANDLE || (size_t)d->out >= prog_.buffers.size()) {
@@ -1044,9 +1163,9 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
             (long long)d->n_embd);
         return RAD_E_INVAL;
     }
-    prog_.encoder = *d;
-    prog_.encoder_name = nm;
-    prog_.encoder.name = nullptr;   /* the plugin's storage; encoder_name is the copy */
+    slot = *d;
+    slot_name = nm;
+    slot.name = nullptr;   /* the plugin's storage; the name is the copy */
     return RAD_OK;
 }
 
@@ -1474,6 +1593,8 @@ void Builder::finish_buffer_liveness() {
          * empty and nothing that shared with logits before is prevented from doing so. The
          * undeclared-use guard in core/runtime/issue.cpp is what refuses the untruthful version. */
         if ((rad_buf)i == prog_.logits_buf && last_op > b.last_use) b.last_use = last_op;
+        /* The pooled output for the same reason: the engine reads it after the last op. */
+        if ((rad_buf)i == prog_.pooled_buf && last_op > b.last_use) b.last_use = last_op;
     }
 }
 
@@ -1521,16 +1642,11 @@ int Builder::finish() {
          * SPLIT BY DOMAIN, because the two counts mean different things and one total means
          * neither. Every caller of this that is not the engine -- rad-check, rad-tune, rad-convert
          * -- reads this line and nothing else, so it has to say which kind it found. */
-        /* A device miss whose op resolved on the HOST for the same band is not a hole -- the
-         * planner runs it there (engine_bringup.cpp's miss_report says the same thing at more
-         * length). Counting it as a device miss makes a deliberately host-only op open every run
-         * with a warning that names a hole there is not. */
-        std::set<std::pair<std::string, std::string>> no_host;
-        for (const Program::Miss& m : prog_.misses)
-            if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.op, m.span);
-        size_t dev = 0;
-        for (const Program::Miss& m : prog_.misses)
-            if (m.domain != RAD_DOMAIN_HOST && no_host.count(std::make_pair(m.op, m.span))) ++dev;
+        /* A device miss a host kernel stands in for is not a hole -- the planner runs it there
+         * (Program::device_holes has the rule, engine_bringup.cpp's miss_report the longer
+         * account). Counting it as a device miss makes a deliberately host-only op open every
+         * run with a warning that names a hole there is not. */
+        const size_t dev = prog_.device_holes(device_is_host()).size();
         /* A host-only miss set is not a warning at all -- see the report in engine_bringup.cpp --
          * so it does not get warned about here either. The device count is the one that means
          * something to a tool reading this line and nothing else. */
@@ -1615,6 +1731,17 @@ int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi) {
     return B(b)->weight_shard_span(w, lo, hi);
 }
 
+int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, const int64_t* hi,
+                                const int64_t* total, int n) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->weight_shard_span_parts(w, lo, hi, total, n);
+}
+
+int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_zero(g);
+}
+
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
     if (!b) return RAD_E_INVAL;
     return B(b)->decl_name_map(m);
@@ -1623,6 +1750,11 @@ int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
 int rad_declare_logits(RadBuilder* b, rad_buf logits) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_logits(logits);
+}
+
+int rad_declare_pooled(RadBuilder* b, rad_buf pooled) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_pooled(pooled);
 }
 
 int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d) {

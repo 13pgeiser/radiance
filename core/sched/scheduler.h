@@ -109,6 +109,14 @@ struct SchedReq {
         draft_hi     = 0;
     }
 
+    /* THE ADAPTIVE DRAFT WINDOW'S ESTIMATE FOR THIS REQUEST (--draft-window adaptive, draft.h), and
+     * deliberately NOT in drafter_reset(): it describes the text the request is writing, which a
+     * preemption does not change, rather than any cache the request holds. A recycled slot starts
+     * it over in add_locked. Untouched while the policy is off. */
+    DraftAdapt adapt;
+    /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
+    bool       draft_ngram = false;
+
     int32_t  sched_tokens = 0;   /* tokens given to this request in the current step */
     int32_t  entry = -1;         /* its index in the current StepPlan, or -1 */
     /* Its index in the NEXT step, already issued while this one runs (step_next), or -1; and the
@@ -168,6 +176,10 @@ public:
         const int32_t*  n_accepted = nullptr;  /* [n_seq] drafted tokens accepted, 0..n_spec */
         const int32_t*  token = nullptr;       /* [n_seq] token sampled at the accepted position */
         const uint8_t*  eos = nullptr;         /* [n_seq] 1 when the sequence ended */
+        /* LOGPROBS, null on a step where no request asked: entry i's j-th emitted token (its
+         * accepted drafts first, then the sampled token) is lp[first_row[i] + j]. */
+        const TokenLogprobs* lp = nullptr;
+        const int32_t*       first_row = nullptr;  /* [n_seq] */
     };
 
     /* `geo` is the already-resolved chunk geometry. The engine resolves it once and passes it,
@@ -280,7 +292,8 @@ public:
      * the one that is stuck. Returns how many were written. */
     int requests(ReqStat* out, int max) const;
 
-    /* The drafter's proposal for a request's next step. n is clamped to the controller's depth. */
+    /* The drafter's proposal for a request's next step. n is clamped to the sequence's window
+     * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n);
 
     /* ---------------------------------------------------------- media the encoder owes
@@ -292,11 +305,11 @@ public:
     bool     encodes_pending() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
-    const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step) {
+    const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
+                                  const RadEncoderDecl& enc) {
         std::lock_guard<std::mutex> lk(mu_);
-        return builder_.build_encoder(parts, step);
+        return builder_.build_encoder(parts, step, enc);
     }
-    int64_t  encoder_patches() const { return builder_.encoder_patches(); }
 
     /* Drop every prefix-cache entry, returning how many were dropped, or RAD_E_UNSUPPORTED when
      * this engine has no prefix cache. Under the step lock: releasing the cache's references is
@@ -318,7 +331,8 @@ public:
      * from one to the other.
      *
      *   expect_draft   after the drafter is issued: how many drafts it proposes for a sequence,
-     *               which is how many the next step verifies.
+     *               which is how many the next step verifies -- capped at the sequence's window,
+     *               which under the adaptive policy can be fewer than the rounds that ran.
      *   step_next      plans and builds that step: every row of this one, as a device row, at
      *               the furthest context it can reach. Null -- and the engine plans with step()
      *               after this one commits -- whenever the step needs a decision only a
@@ -445,6 +459,9 @@ public:
 
     /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
      * token budget, and the checkpoint position it will land on (-1 for none). */
+    /* plan_chunk's checkpoint rules, asked after the fact (see the definitions). */
+    bool    last_checkpoint(int64_t pos, int64_t target) const;
+    int64_t tail_checkpoint(int64_t target) const;
     int64_t plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                        int64_t* checkpoint_pos) const;
 
@@ -469,6 +486,15 @@ private:
      * also skips on a block-size mismatch. A bound like this lives in exactly one place; a second
      * copy is free to drift out of step with the first. */
     bool          hit_holes_draft_ = true;
+    /* DRAFT REFILL. Where a hit leaves a hole in a WINDOWED block drafter's cache, the drafter is
+     * declined until its window has slid past the hole, which on the follow-up turn of a chat --
+     * the turn a prefix hit is for -- is most or all of the reply. So the hit is ended one window
+     * before the end of the prompt (HitCap): the trunk recomputes that window, the drafter's
+     * context pass covers it, and the sequence drafts from its first decode step. Output is
+     * unchanged; only which tokens are recomputed moves. A hit whose nearest checkpoint below
+     * that point would give back more than two windows is kept whole. The drafter's window, or 0
+     * where no hit can leave such a hole. */
+    int64_t       draft_refill_ = 0;
     BatchBuilder  builder_;
     DraftController draft_;
 
@@ -478,6 +504,29 @@ private:
         if (s.draft_hi != 0 || s.draft_lo != 0) return s.draft_lo;
         return hit_holes_draft_ ? ctx_len : 0;
     }
+
+    /* THE WINDOW A SEQUENCE MAY DRAFT INTO: the configured depth, or under the adaptive window
+     * min(D, its stop) (DraftController::window_for, which starts the estimate on the first ask).
+     * It is the rule every site that caps a proposal applies -- step(), set_draft(),
+     * expect_draft() and the rounds in serial_begin() -- and with the policy off it is
+     * next_depth(), exactly as before. */
+    int draft_cap(SchedReq& s) const {
+        return draft_.adaptive() ? draft_.window_for(s.adapt) : draft_.next_depth();
+    }
+
+    /* THE STEP'S HEAD DEPTH D IS CHOSEN ONCE A CYCLE AND HELD, by draft_cycle(), which is the
+     * first thing step() and promote_next() do -- every cycle opens with exactly one of the two.
+     * A cycle's proposal passes through four sites -- the plan that verifies it, the rounds that
+     * draft the next one, expect_draft() and set_draft() -- and the step issued ahead holds them
+     * to agree: it was built with the count expect_draft() gave it, and set_draft() refuses a
+     * different one. A D read live could move between them, because a commit or a client hanging
+     * up changes the running set mid-cycle; held, it moves only where a cycle starts, and a
+     * proposal drafted under one D and planned under the next is only ever cut shorter.
+     *
+     * `draft_est_` is the list plan_step reads, reserved at init so the step path does not
+     * allocate. */
+    std::vector<DraftAdapt*> draft_est_;
+    void    draft_cycle();
 
     /* The built-in prompt-lookup drafter (scheduler.cpp). Fills s.draft and returns how many
      * tokens it proposed; 0 when the sequence has no repeated pattern to extend. The pattern

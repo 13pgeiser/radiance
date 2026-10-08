@@ -622,6 +622,40 @@ TEST(an_op_with_no_host_kernel_is_a_miss_per_band_not_a_failure) {
     CHECK(host_miss);
 }
 
+/* A DEVICE HOLE IS DECIDED PER INSTANCE. Two declarations of one op, one with a weight and one
+ * without, are two instances with bands of their own: the weighted one's device miss is covered
+ * by its host kernel, because the planner moves it to the host by placing its weight there, and
+ * on a card only the weightless instance's miss is a hole. */
+TEST(a_device_hole_is_decided_per_instance) {
+    Program p;
+    p.ops.resize(3);
+    p.ops[1].op = "rmsnorm";                          /* no weight */
+    p.ops[1].index = 1;
+    p.ops[2].op = "rmsnorm";
+    p.ops[2].index = 2;
+    p.ops[2].weights = { 1 };
+    auto miss = [](int32_t index, int domain) {
+        Program::Miss m;
+        m.op = "rmsnorm";
+        m.span = "M <= 64";
+        m.why = "no kernel matched";
+        m.domain = domain;
+        m.index = index;
+        return m;
+    };
+    p.misses.push_back(miss(2, RAD_DOMAIN_DEVICE));   /* the weighted one; its host kernel exists */
+    CHECK_EQ((int)p.device_holes(false).size(), 0);
+
+    p.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));   /* the weightless one */
+    CHECK_EQ((int)p.device_holes(false).size(), 1);
+    CHECK_EQ(p.device_holes(false)[0]->index, 1);
+    CHECK_EQ((int)p.device_holes(true).size(), 0);    /* the host backend runs both on the host */
+
+    p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
+    CHECK_EQ((int)p.device_holes(true).size(), 1);
+    CHECK_EQ(p.device_holes(true)[0]->index, 2);
+}
+
 /* ================================================================== init, after the whole graph */
 TEST(a_refusing_init_becomes_a_miss_and_not_an_abort) {
     NEED_PLUGIN(reg)
@@ -1347,6 +1381,45 @@ TEST(the_gate_names_its_caller) {
         say([&] { st = rad_gate_reference_kernels(p, false, "the container's layout"); });
     CHECK_EQ(st, RAD_E_NOKERNEL);
     CHECK(has(msg, "the container's layout"));
+}
+
+/* A span and per-part spans have to SURVIVE THE WEIGHT LIST GROWING: WeightInfo's copy is
+ * hand-written (the atomic), so a field the copy leaves out is reset on every weight declared
+ * before the vector's last reallocation, and the loader then sees an uneven share as an even one
+ * and refuses it. */
+TEST(shard_spans_survive_the_weight_list_reallocating) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    /* Two weights declared first and marked, then enough declared after them to grow the
+     * list several times over. */
+    RadWeightDecl d{};
+    d.dtype = RAD_BF16; d.rank = 2; d.shape[0] = 36; d.shape[1] = 64;
+    d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_ROW; d.group = rad_group_layer(0);
+    d.n_row_parts = 2; d.row_parts[0] = 18; d.row_parts[1] = 18;
+    const rad_weight ab = b.decl_weight("ab", &d);
+    REQUIRE(ab != 0);
+    const int64_t lo[2] = { 0, 0 }, hi[2] = { 18, 18 }, tot[2] = { 48, 48 };
+    CHECK_EQ(b.weight_shard_span_parts(ab, lo, hi, tot, 2), RAD_OK);
+
+    const rad_weight sp = decl_w(b, "span", 18, 64);
+    CHECK_EQ(b.weight_shard_span(sp, 6, 24), RAD_OK);
+
+
+    for (int i = 0; i < 300; ++i) {
+        char n[32]; snprintf(n, sizeof n, "w%d", i);
+        REQUIRE(decl_w(b, n, 64, 64) != 0);
+    }
+
+    const WeightInfo* w = b.program().weight(ab);
+    REQUIRE(w != nullptr);
+    CHECK_EQ(w->n_part_spans, 2);
+    CHECK_EQ((long long)w->part_lo[1], 0LL);
+    CHECK_EQ((long long)w->part_hi[1], 18LL);
+    CHECK_EQ((long long)w->part_total[1], 48LL);
+    w = b.program().weight(sp);
+    CHECK_EQ((long long)w->shard_lo, 6LL);
+    CHECK_EQ((long long)w->shard_hi, 24LL);
+    CHECK_EQ((int)b.errors().size(), 0);
 }
 
 RAD_TEST_MAIN()

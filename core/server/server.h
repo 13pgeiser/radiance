@@ -53,6 +53,14 @@ struct Deps {
 
 struct ServerOptions {
     std::string model_id = "radiance";
+    /* AN EMBEDDING MODEL (rad_declare_pooled) GENERATES NOTHING: /v1/chat/completions and
+     * /v1/completions answer 501 naming /v1/embeddings, rather than queueing a request the engine
+     * would finish after one step with no text. */
+    bool        embedding_model = false;
+    /* What --model named, reported as the model entry's `root` the way vLLM reports the path it
+     * loaded: a served name chosen for clients says nothing about which file is behind it. Empty
+     * leaves the field out. */
+    std::string model_path;
     std::string host = "0.0.0.0";
     int         port = 8000;
     int         n_threads = 0;
@@ -85,6 +93,8 @@ struct ServerOptions {
     bool        default_dry_breakers_set = false;
     /* The deployment's chat template variables and reply format. See OaiLimits. */
     std::map<std::string, std::string> default_template_kwargs;
+    /* --reasoning-effort-map. See OaiLimits::reasoning_effort_map. */
+    std::map<std::string, std::string> reasoning_effort_map;
     std::string reasoning_format = "auto";
     bool        allow_image = false;
     bool        allow_video = false;
@@ -148,6 +158,15 @@ public:
      * would ask for it. Empty when this model's reasoning block can hold one; otherwise the 400 a
      * request naming the budget would get, which says why. */
     std::string check_thinking_budget() const;
+    /* THE EFFORTS THE CHAT TEMPLATE TAKES, found by parsing a one-message chat with each word this
+     * server knows of (low, medium, high, xhigh, max) the way a request would send it, with no
+     * deployment defaults. A template that takes a word nobody uses takes any word, and the answer
+     * is empty. Kept for the refusal of a word outside the set and for /server_info; called once,
+     * before run(). */
+    std::vector<std::string> probe_reasoning_efforts();
+    /* --reasoning-effort-map's targets, each rendered as a request's effort would be. Empty when
+     * the template takes every one; otherwise the first refusal, naming the target. */
+    std::string check_reasoning_effort_map() const;
     void stop();
     int  port() const { return transport_.port(); }   /* 0 until run() is accepting */
 
@@ -164,7 +183,6 @@ private:
     void register_routes();
 
     HttpResponse handle_chat(const HttpRequest& req);
-    HttpResponse handle_messages(const HttpRequest& req);
     HttpResponse handle_completion(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
     HttpResponse handle_models(const HttpRequest& req);
@@ -177,11 +195,28 @@ private:
     HttpResponse handle_health(const HttpRequest& req);
     HttpResponse handle_ping(const HttpRequest& req);
     HttpResponse handle_version(const HttpRequest& req);
+    HttpResponse handle_props(const HttpRequest& req);
+    HttpResponse handle_apply_template(const HttpRequest& req);
+    HttpResponse handle_input_tokens(const HttpRequest& req);
+    HttpResponse handle_messages(const HttpRequest& req);
+    HttpResponse handle_count_tokens(const HttpRequest& req);
+    HttpResponse handle_responses(const HttpRequest& req);
+    HttpResponse handle_responses_tokens(const HttpRequest& req);
+    /* A request another API's shape was translated into: admitted and served like a chat one,
+     * answered in `r.shape`. */
+    HttpResponse serve_translated(const HttpRequest& req, OaiRequest& r);
+    HttpResponse handle_native_completion(const HttpRequest& req);
+    HttpResponse handle_infill(const HttpRequest& req);
+    json native_result(const OaiRequest& r, const Generation& g, const std::string& content);
     HttpResponse handle_load(const HttpRequest& req);
     HttpResponse handle_tokenize(const HttpRequest& req);
     HttpResponse handle_detokenize(const HttpRequest& req);
     HttpResponse handle_tokenizer_info(const HttpRequest& req);
     HttpResponse handle_server_info(const HttpRequest& req);
+    /* What this deployment can do -- chat, tools, reasoning, grammar, media, logprobs, the
+     * reasoning efforts it takes -- as /server_info's `capabilities` and the model entry both
+     * report it, built in one place so the two cannot disagree. */
+    json capabilities() const;
     HttpResponse handle_sessions(const HttpRequest& req);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
 
@@ -190,9 +225,8 @@ private:
     HttpResponse handle_stats(const HttpRequest& req);
     HttpResponse handle_graph(const HttpRequest& req);
 
-    /* `anthropic` serves the refusal in the /v1/messages envelope: the same sentence, the
-     * status's own type word, the shape Anthropic clients read. */
-    HttpResponse error_response(const ApiError& e, const std::string& peer, bool anthropic = false);
+    HttpResponse error_response(const ApiError& e, const std::string& peer,
+                                ApiShape shape = ApiShape::OpenAI);
     /* THE REQUEST LOG. One line when a request is admitted and one from record() when it ends,
      * at the info level, so `docker logs` answers "who asked what, how long, how did it end"
      * without the engine's own levels. The debug level adds the last user message's opening. */

@@ -14,6 +14,7 @@
 #include "device/device.h"
 #include "device/directio.h"
 #include "format/radfile.h"
+#include "format/rope_override.h"
 #include "format/share.h"
 #include "format/table_copy.h"
 #include "rad_plugin.h"
@@ -51,15 +52,17 @@ namespace rad {
 /* ================================================================== the miss report */
 /* WHAT DID NOT RESOLVE, in the three shapes the three answers want.
  *
- * A DEVICE miss WITH NO HOST KERNEL EITHER is a hole. The band exists, a request can land in it,
- * and the step that does fails at ISSUE rather than here -- declare completes either way -- so
- * every one gets a line of its own carrying the geometry and the constraint that refused it.
+ * A DEVICE miss NO HOST KERNEL STANDS IN FOR is a hole (Program::device_holes has the rule). The
+ * band exists and a request can land in it, so the engine refuses to start on one rather than
+ * serve until the first step that does -- and every one gets a line of its own carrying the
+ * geometry and the constraint that refused it.
  *
- * A DEVICE miss whose op DID resolve on the host is not a hole at all. The planner puts that op's
+ * A DEVICE miss a host kernel stands in for is not a hole at all. The planner puts that op's
  * arithmetic on the host and its weights in the container's mapping, which is how `embed_lookup_q`
  * serves a table too large to copy into VRAM when no device kernel for it is loaded. Reporting
  * that as fatal produces an error nobody believes, and an error nobody believes is how a real one
- * goes unread.
+ * goes unread. An op with no weights has nothing to place, so on a card its host kernel does not
+ * stand in: paged attention reads a cache in VRAM, and only a device kernel can.
  *
  * A HOST miss removes ONE placement option for ONE op, and for a kernel library written for a GPU
  * it is the ordinary case rather than news: most ops have no host implementation and never will.
@@ -69,7 +72,7 @@ namespace rad {
  * with thousands of lines of `E` that are all host misses, and a real device hole is invisible
  * among them. */
 struct MissReport {
-    std::vector<std::string> device;   /* one line each; fatal at issue */
+    std::vector<std::string> device;   /* one line each; the engine does not start */
     std::string              host;     /* one line, or empty */
     /* Device bands whose op DOES have a host kernel. Not a hole: the planner runs such an op on
      * the host and pins its weights there (Tier::Mapped), which is the whole of how a table too
@@ -77,29 +80,43 @@ struct MissReport {
      * operator has to learn to ignore -- and an error nobody believes is how a real one goes
      * unread. */
     std::string              host_only;
+    /* A hole is an all-reduce instance declared on the lossy wire (`exact` 0, which the model
+     * plugin derives from --tp-wire, rad_builder.h). The libraries may serve that world size on
+     * the exact wire, so the refusal names the flag that asks for it. */
+    bool                     lossy_wire = false;
 
     bool operator==(const MissReport& o) const {
-        return device == o.device && host == o.host && host_only == o.host_only;
+        return device == o.device && host == o.host && host_only == o.host_only &&
+               lossy_wire == o.lossy_wire;
     }
 };
 
-static MissReport miss_report(const Program& p) {
+static MissReport miss_report(const Program& p, bool host_backend) {
     MissReport r;
     std::vector<std::string>              host_ops;    /* in first-seen order */
     std::map<std::string, std::string>    host_spans;  /* op -> "M <= 64, M in (64, 512]" */
 
-    /* (op, band) pairs the HOST could not serve either. A device miss that is in this set is a
-     * hole; one that is not has a host kernel standing behind it. */
-    std::set<std::pair<std::string, std::string>> no_host;
+    const std::vector<const Program::Miss*> holes = p.device_holes(host_backend);
+    std::set<std::pair<int32_t, std::string>> no_host;   /* (instance, band) with no host kernel */
     for (const Program::Miss& m : p.misses)
-        if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.op, m.span);
+        if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.index, m.span);
+    for (const Program::Miss* m : holes) {
+        long long exact = 1;
+        if (m->index > 0 && (size_t)m->index < p.ops.size() &&
+            p.ops[(size_t)m->index].base.get_i("exact", &exact) && exact == 0)
+            r.lossy_wire = true;
+        r.device.push_back(m->line());
+        if (!no_host.count(std::make_pair(m->index, m->span)))
+            r.device.back() += " (its host kernel cannot stand in: the op has no weights for "
+                               "the planner to place on the host)";
+    }
 
     std::vector<std::string> host_only_ops;
     for (const Program::Miss& m : p.misses) {
         if (m.domain != RAD_DOMAIN_HOST) {
-            if (no_host.count(std::make_pair(m.op, m.span))) r.device.push_back(m.line());
-            else if (std::find(host_only_ops.begin(), host_only_ops.end(), m.op) ==
-                     host_only_ops.end()) host_only_ops.push_back(m.op);
+            if (std::find(holes.begin(), holes.end(), &m) == holes.end() &&
+                std::find(host_only_ops.begin(), host_only_ops.end(), m.op) ==
+                    host_only_ops.end()) host_only_ops.push_back(m.op);
             continue;
         }
         auto it = host_spans.find(m.op);
@@ -231,15 +248,29 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
                 }
             }
         }
-        RAD_ERR("host: --host-pool-mib %lld is pinned once per rank, so %d rank(s) pin %s; this "
+        /* A refusal with room under both is not a capacity one, and advice to shrink the pool
+         * would send the reader after the wrong cause: the device's reason above is the answer. */
+        const int64_t pool = (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024;
+        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const bool fits = cap > 0 && avail >= 0 && want <= cap && want <= avail;
+        RAD_ERR("host: --host-pool-mib %lld%s is pinned once per rank, so %d rank(s) pin %s; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps pinned memory system-wide at %s (ttm.pages_limit, half of RAM unless "
-                "raised), and %s of RAM is available. Lower --host-pool-mib, or raise the cap",
-                (long long)cfg.host_pool_mib, cfg.tp,
-                humanb((int64_t)cfg.tp * cfg.host_pool_mib * 1024 * 1024).c_str(),
+                "raised), and %s of RAM is available. %s",
+                (long long)cfg.host_pool_mib,
+                cfg.embedding_host_mib
+                    ? fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib).c_str()
+                    : "",
+                cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 cap > 0 ? humanb(cap).c_str() : "an unreadable limit",
-                avail >= 0 ? humanb(avail).c_str() : "an unknown amount");
+                avail >= 0 ? humanb(avail).c_str() : "an unknown amount",
+                fits ? "The pools fit under both, so the refusal is not one of size; the reason "
+                       "the device gave is above"
+                     : cfg.embedding_host_mib
+                         ? "Lower --host-pool-mib, keep the embedding on the card with "
+                           "--embedding-placement vram, or raise the cap"
+                         : "Lower --host-pool-mib, or raise the cap");
     }
 }
 
@@ -409,7 +440,8 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
 bool Engine::ngram_gather_to_host() {
     for (auto& r : ranks_) {
         WeightFootprint f;
-        weight_footprint(r->program, &f, TablePlacement::Vram, TablePlacement::Disk);
+        weight_footprint(r->program, &f, TablePlacement::Vram, TablePlacement::Disk,
+                         device_is_host(), file_ != nullptr);
         if (!f.ngram_host) return false;
     }
     for (auto& r : ranks_)
@@ -424,19 +456,22 @@ bool Engine::ngram_gather_to_host() {
 /* WHERE THE TWO LOOKUP TABLES GO (--embedding-placement, --ngram-placement), decided once for every
  * rank before the card is split, and written into Config for the planner and the load phase.
  *
- * THE EMBEDDING: Auto keeps it on the card -- where every other weight a step reads lives --
- * unless that leaves the split unable to hold the fixed weights, or leaves a derived KV pool
- * unable to hold one --max-model-len sequence (`kv_floor`); then the pinned host pool takes it if
- * --host-pool-mib can, the card's lookup reading it over the link in place. Disk is refused: the
+ * THE EMBEDDING: Ram, the default, pins it in host memory of its own beside --host-pool-mib
+ * (Config::embedding_host_mib), the card's lookup reading its M rows a step over the link in
+ * place, so its VRAM goes to the KV cache and the experts. Where it cannot -- a model whose output
+ * head is tied to the table reads it whole every step, and a host without the memory has nowhere
+ * to pin it -- the default keeps it on the card and says why, and a named `ram` stops the server.
+ * Vram keeps it on the card with every other weight a step reads. There is no third tier: the
  * lookup writes the activations a card reads, which a host kernel reading the container cannot
  * reach -- an architecture declares a buffer's domain, and the token embedding's is the device.
  *
  * THE N-GRAM TABLE: Vram where a device kernel gathers it and the card holds it; Ram as a copy,
  * pinned for that kernel to read over the link or locked for the host gather; Disk in the
  * container, read by the host gather. Each tier is refused where no kernel reads it there. Auto
- * takes the first that holds the table, in that order: the card's test is the embedding's, and
- * RAM's is lockable_room's -- the memory and every cgroup after the pools still to be allocated,
- * and the memlock limit for a locked copy. */
+ * takes the first that holds the table, in that order: the card's test is the fixed weights and a
+ * KV pool for one --max-model-len sequence (`kv_floor`) beside it, and RAM's is lockable_room's --
+ * the memory and every cgroup after the pools still to be allocated, and the memlock limit for a
+ * locked copy. */
 int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                                     const std::vector<int64_t>& emb_bytes, int64_t kv_floor,
                                     int64_t ngram_bytes, bool ngram_device, bool ngram_host) {
@@ -445,65 +480,65 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     for (int64_t b : emb_bytes) emb_max = std::max(emb_max, b);
 
     TablePlacement emb = cfg_.embedding_placement;
+    const bool emb_asked = cfg_.embedding_placement_given;
     std::string emb_why;
-    if (emb == TablePlacement::Disk) {
-        RAD_ERR("--embedding-placement disk: the token embedding's lookup writes activations the "
-                "card reads, and a host kernel reading the container cannot write them -- the "
-                "architecture declares that buffer on the device. Use vram, ram or auto.");
-        return RAD_E_INVAL;
-    }
+    /* THE HOST MEMORY THE TABLE WOULD PIN, every rank its own shard, after the pools and the prefix
+     * cache's host tier still to be allocated: lockable_room's test, without the memlock limit,
+     * which a pin the cards read is not charged to. */
+    const int64_t emb_pin = (int64_t)cfg_.tp * align_up(emb_max, (int64_t)MiB);
+    const int64_t pools_still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB +
+                                cfg_.prefix_cache_host_mib * MiB;
+    std::string emb_room_why;
+    auto emb_room = [&]() { return lockable_room(emb_pin, pools_still, false, &emb_room_why); };
     if (emb_max == 0) {
-        if (emb == TablePlacement::Ram) {
+        if (emb == TablePlacement::Ram && emb_asked) {
             RAD_ERR("--embedding-placement ram: this model has no token embedding table that only "
                     "embed_lookup reads. An output head tied to the table reads it too, and would "
                     "stream it over the link every step.");
             return RAD_E_INVAL;
         }
         emb = TablePlacement::Vram;
-        emb_why = "no table only embed_lookup reads";
-    } else if (emb == TablePlacement::Auto) {
-        VramBudget tb;
-        const int st = vram_budget_trial(cfg_, facts, &tb);
-        const bool holds = st == RAD_OK && (!tb.derived_kv || tb.kv >= kv_floor);
-        const bool host  = cfg_.host_pool_mib * MiB >= emb_max;
-        if (holds) {
+        emb_why = "no table only embed_lookup reads (an output head tied to it reads it too, "
+                  "whole, every step)";
+    } else if (emb == TablePlacement::Ram) {
+        if (!emb_room()) {
+            if (emb_asked) {
+                RAD_ERR("--embedding-placement ram: the token embedding (%s a rank, pinned on "
+                        "every rank) cannot be held in host memory: %s. Use vram.",
+                        humanb(emb_max).c_str(), emb_room_why.c_str());
+                return RAD_E_NOMEM;
+            }
             emb = TablePlacement::Vram;
-            emb_why = "the card holds it beside the other weights and a KV pool for one "
-                      "--max-model-len sequence";
-        } else if (host) {
-            emb = TablePlacement::Ram;
-            emb_why = st != RAD_OK
-                ? "the card cannot hold the other weights with it, and the pinned host pool can"
-                : fmt("with it on the card the KV pool is %s, short of the %s one --max-model-len "
-                      "sequence needs, and the pinned host pool can hold it",
-                      humanb(tb.kv).c_str(), humanb(kv_floor).c_str());
+            emb_why = "the host cannot pin it: " + emb_room_why;
         } else {
-            emb = TablePlacement::Vram;
-            emb_why = fmt("the card is short of room for it, and --host-pool-mib %lld cannot hold "
-                          "%s either", (long long)cfg_.host_pool_mib, humanb(emb_max).c_str());
+            emb_why = emb_asked ? "as asked"
+                                : "pinned in host memory and read over the link in place, so its "
+                                  "VRAM goes to the KV cache and the experts";
         }
     } else {
         emb_why = "as asked";
     }
     cfg_.embedding_resolved = emb;
+    cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
     /* THE FASTEST TIER WITH THE ROOM, the card first: the table on the card, every rank holding
      * all of it (a lookup is not sharded), with the fixed weights and a KV pool for one
-     * --max-model-len sequence beside it, as the embedding's test is; then a copy in RAM -- pinned
+     * --max-model-len sequence beside it; then a copy in RAM -- pinned
      * for a device kernel to read over the link, or locked for the host gather; then the
      * container, which only the host gather reads. Each is open only where a kernel reads it. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB +
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
                           cfg_.prefix_cache_host_mib * MiB;
     const int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     auto card_holds = [&](std::string* why) {
         std::vector<VramFacts> with = facts;
         int64_t fixed = 0;
-        for (VramFacts& f : with) {
+        for (size_t i = 0; i < with.size(); ++i) {
+            VramFacts& f = with[i];
             f.statics += ngram_bytes;
-            if (emb == TablePlacement::Ram) f.statics -= emb_max;
+            if (emb == TablePlacement::Ram) f.statics -= emb_bytes[i];
             fixed = std::max(fixed, f.statics);
         }
         /* `fixed` and not the trial's own statics: the split clamps those to what the card can give
@@ -511,12 +546,21 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         VramBudget tb;
         const int st = vram_budget_trial(cfg_, with, &tb);
         const bool over = st == RAD_OK && fixed >= tb.claimable;
-        if (st == RAD_OK && !over && (!tb.derived_kv || tb.kv >= kv_floor)) return true;
+        /* AND THE EXPERTS KEEP A TIER: where the cache lends, those the host pool cannot hold have
+         * only the card, and a table that took their room would leave them nowhere. */
+        const bool starved = st == RAD_OK && tb.lends && tb.expert_ceiling > 0 &&
+                             tb.experts < tb.expert_floor;
+        if (st == RAD_OK && !over && !starved && tb.kv >= kv_floor)
+            return true;
         if (st != RAD_OK)
             *why = "the card cannot hold the other weights with it";
         else if (over)
             *why = fmt("with it the fixed weights want %s of a card that has %s to give",
                        humanb(fixed).c_str(), humanb(tb.claimable).c_str());
+        else if (starved)
+            *why = fmt("with it on the card the experts get %s, short of the %s the pinned host "
+                       "pool cannot hold", humanb(tb.experts).c_str(),
+                       humanb(tb.expert_floor).c_str());
         else
             *why = fmt("with it on the card the KV pool is %s, short of the %s one "
                        "--max-model-len sequence needs", humanb(tb.kv).c_str(),
@@ -586,8 +630,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
 
     if (emb_max > 0)
         RAD_INFO("placement: token embedding (%s a rank) %s%s: %s", humanb(emb_max).c_str(),
-                 table_placement_name(emb),
-                 cfg_.embedding_placement == TablePlacement::Auto ? " (auto)" : "", emb_why.c_str());
+                 table_placement_name(emb), emb_asked ? "" : " (default)", emb_why.c_str());
     if (ngram_bytes > 0)
         RAD_INFO("placement: n-gram table (%s) %s%s: %s", humanb(ngram_bytes).c_str(),
                  table_placement_name(ng),
@@ -662,7 +705,9 @@ int Engine::read_metadata() {
     meta_.n_expert_shared = geti("n_expert_shared", 0);
     meta_.rms_eps         = getf("rms_eps", 1e-6);
     meta_.rope_theta      = getf("rope_theta", 10000.0);
-    meta_.rope_scale      = getf("rope_scale", 1.0);
+    /* 1 (abi/rad_builder.h): the rotary's scaling is read with its type from the free-form keys.
+     * An older container's `rope_scale` key holds the factor alone and is not read. */
+    meta_.rope_scale      = 1.0f;
 
     /* A container that says nothing about its own shape is refused HERE, by name, rather than at
      * declare as an "invalid argument" from a plugin that was handed zeros. */
@@ -686,6 +731,7 @@ int Engine::read_metadata() {
             default:         meta_kv_v_.push_back(file_->str(kv.v.s)); break;
         }
     }
+    RAD_TRY(apply_rope_scaling());
     meta_kv_kp_.clear(); meta_kv_vp_.clear();
     for (auto& s : meta_kv_k_) meta_kv_kp_.push_back(s.c_str());
     for (auto& s : meta_kv_v_) meta_kv_vp_.push_back(s.c_str());
@@ -720,6 +766,7 @@ int Engine::read_checkpoint_metadata() {
     }
     meta_kv_k_ = mo.keys;
     meta_kv_v_ = mo.vals;
+    RAD_TRY(apply_rope_scaling());
     meta_kv_kp_.clear(); meta_kv_vp_.clear();
     for (auto& k : meta_kv_k_) meta_kv_kp_.push_back(k.c_str());
     for (auto& v : meta_kv_v_) meta_kv_vp_.push_back(v.c_str());
@@ -733,10 +780,61 @@ int Engine::read_checkpoint_metadata() {
     return RAD_OK;
 }
 
+/* --rope-scaling (format/rope_override.h): YaRN written into the container's own rotary keys at
+ * load, where the architecture's reader takes them, so an existing container serves past its
+ * trained context with no reconvert -- and is checked by the same reader a converted one is. The
+ * drafter, when there is one, gets the same factor over its own trained length. Then one line says
+ * what the rotary is, and a context past what it covers is named. */
+int Engine::apply_rope_scaling() {
+    RopeSpec spec;
+    if (!rope_spec_parse(cfg_.rope_scaling.c_str(), &spec)) {
+        RAD_ERR("--rope-scaling '%s': yarn:FACTOR (above 1) with an optional :ORIG, or none",
+                cfg_.rope_scaling.c_str());
+        return RAD_E_INVAL;
+    }
+    if (spec.kind != RopeSpec::Keep) {
+        std::string why;
+        if (!rope_override_group(meta_kv_k_, meta_kv_v_, spec, "", meta_.n_ctx_train, &why)) {
+            RAD_ERR("--rope-scaling %s: %s", cfg_.rope_scaling.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+        RopeKeys kv{ meta_kv_k_, meta_kv_v_ };
+        if (kv.any_prefix("draft.")) {
+            int64_t dtrain = meta_.n_ctx_train;
+            if (const std::string* t = kv.get("draft.max_position_embeddings"))
+                dtrain = std::atoll(t->c_str());
+            if (!rope_override_group(meta_kv_k_, meta_kv_v_, spec, "draft.", dtrain, &why)) {
+                RAD_ERR("--rope-scaling %s: %s", cfg_.rope_scaling.c_str(), why.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+    }
+
+    const RopeResolved r = rope_resolve(meta_kv_k_, meta_kv_v_, "");
+    const long long want = cfg_.max_ctx > 0 ? (long long)cfg_.max_ctx : (long long)meta_.n_ctx_train;
+    if (r.type == "yarn" && r.factor > 1.0) {
+        const long long reach = (long long)(r.orig * r.factor);
+        RAD_INFO("rope: YaRN factor %g over %lld trained positions -- the rotary reaches %lld; "
+                 "--max-model-len %lld%s", r.factor, (long long)r.orig, reach, want,
+                 spec.kind == RopeSpec::Yarn ? " (--rope-scaling)" : " (the container's own)");
+        if (want > reach)
+            RAD_WARN("--max-model-len %lld is past the %lld positions YaRN factor %g covers; "
+                     "positions beyond them are extrapolated", want, reach, r.factor);
+    } else if (meta_.n_ctx_train > 0 && want > meta_.n_ctx_train &&
+               !(r.type == "linear" && r.factor > 1.0)) {
+        RAD_WARN("--max-model-len %lld is past the %lld positions the model was trained on and "
+                 "nothing scales its rotary, so positions beyond them are extrapolated; a model "
+                 "card's YaRN extension is --rope-scaling yarn:FACTOR (docs/YARN.md)", want,
+                 (long long)meta_.n_ctx_train);
+    }
+    return RAD_OK;
+}
+
 /* ================================================================== 3 + 4. plugins, declare */
 int Engine::load_plugins() {
     int s = rad_tools_load_plugins(cfg_.radiance_home, cfg_.kernel_hierarchy,
-                                   meta_.arch_id, meta_.quant ? meta_.quant : "", &plugins_);
+                                   meta_.arch_id, meta_.quant ? meta_.quant : "", &plugins_,
+                                   ckpt_ && ckpt_->imports() != Checkpoint::Import::None);
     if (s < 0) {
         /* rad_tools_load_plugins has said why -- a plugin refused, or no architecture plugin for
          * this model -- each by name. What it does not know is that this was the engine's start. */
@@ -765,6 +863,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
     bc.scope      = "";
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;
+    bc.max_audio_frames = cfg_.mm_audio_frames > 0 ? cfg_.mm_audio_frames : 0;
     /* A row at every token of the step and the sampler's row a sequence before them
      * (core/kld.h); the KL mode has no speculation, so a sequence samples one. */
     bc.max_out_rows = cfg_.kld() ? max_tok + cfg_.max_seqs : 0;
@@ -824,10 +923,26 @@ int Engine::declare() {
      * vision_config is a tower whose weights are in it. 16384 patches is a 2048 x 2048 image, the
      * largest one pass takes; the reference processor allows sixteen times that area, which would
      * need an activation region sixteen times as large on every card for one picture. */
+    /* THE AUDIO ENCODER'S PASS: the plugin's longest clip, when the model file carries an audio
+     * encoder (`radiance.encoder` names one) and the deployment did not ask for text only. */
+    if (cfg_.mm_audio_frames < 0) {
+        const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
+        const bool named = enc && std::strstr(enc, "audio") != nullptr;
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb);
+        const bool text_only = cfg_.mm_max_patches == 0;
+        cfg_.mm_audio_frames = !text_only && pb.audio_frames > 0 && (named || !file_)
+                                   ? pb.audio_frames : 0;
+    }
     if (cfg_.mm_max_patches < 0) {
         const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
         const bool tower = rad_meta_geti(&meta_, "vision_config.patch_size", 0) > 0;
         cfg_.mm_max_patches = (enc && *enc) || (!file_ && tower) ? 16384 : 0;
+        /* Whole output rows a pass: the plugin's merge, when it states one. */
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb);
+        if (cfg_.mm_max_patches > 0 && pb.enc_merge > 1)
+            cfg_.mm_max_patches -= cfg_.mm_max_patches % pb.enc_merge;
         if (cfg_.mm_max_patches == 0 && tower)
             RAD_INFO("media: off -- the checkpoint has a vision tower but this container was "
                      "converted without its weights; convert again to serve images and video");
@@ -862,9 +977,9 @@ int Engine::declare() {
         const int64_t exact_rows = (cfg_.tp_wire_min_kb * 1024 + row_bytes - 1) / row_bytes - 1;
         RAD_WARN("tp wire: LOSSY (--tp-wire wht6) at %lld KiB a message and above. A cross-rank "
                  "all-reduce of that size carries a quantised payload instead of bf16 (libr4d's "
-                 "is Walsh-Hadamard-rotated 6-bit at two ranks and tiered int8 at four), so this "
-                 "process does not compute the same function the exact wire does. Steps of at "
-                 "most %lld rows are exact: single-sequence decode, and a "
+                 "is Walsh-Hadamard-rotated 6-bit at two ranks and tiered int8 at three and "
+                 "four), so this process does not compute the same function the exact wire does. "
+                 "Steps of at most %lld rows are exact: single-sequence decode, and a "
                  "decode step until sequences x (1 + speculative depth) passes that; prefill and "
                  "a busy decode step are lossy. --tp-wire-min-kb moves the floor.",
                  (long long)cfg_.tp_wire_min_kb, (long long)exact_rows);
@@ -882,7 +997,7 @@ int Engine::declare() {
      * rank whose report differs is itself worth seeing, and gets its own. */
     {
         std::vector<MissReport> rep;
-        for (auto& r : ranks_) rep.push_back(miss_report(r->program));
+        for (auto& r : ranks_) rep.push_back(miss_report(r->program, device_is_host()));
         bool same = true;
         for (size_t i = 1; i < rep.size(); ++i) if (!(rep[i] == rep[0])) same = false;
 
@@ -898,6 +1013,23 @@ int Engine::declare() {
             if (!rep[i].host_only.empty()) RAD_INFO("%s", rep[i].host_only.c_str());
             if (!rep[i].host.empty()) RAD_INFO("%s", rep[i].host.c_str());
         }
+        /* A HOLE IS A REFUSAL HERE, not an error the first request finds. Every band is one a
+         * request can land in -- the bands are cut from the limits this run was started with --
+         * and the step that lands in one fails at issue and takes the engine down with it. A
+         * kernel library that serves the op (--kernels), or a model whose geometry the installed
+         * one covers, is the remedy; serving until then is not. --debug-graph serves nothing, so
+         * it goes on to print the graph the holes are in, and its exit status says they are there
+         * (Engine::dump). */
+        for (const MissReport& m : rep)
+            if (!m.device.empty() && !cfg_.debug_graph) {
+                if (m.lossy_wire)
+                    RAD_ERR("the band(s) above include the lossy wire --tp-wire wht6 asks for, "
+                            "which the loaded kernel libraries do not implement at --tp %d; "
+                            "--tp-wire exact asks for the exact one", cfg_.tp);
+                RAD_ERR("not starting: the kernel libraries loaded have no kernel for the device "
+                        "band(s) above, and this model needs them");
+                return RAD_E_UNSUPPORTED;
+            }
     }
     /* A CHECKPOINT WEIGHT THAT IS NOT SERVED AS IT STANDS was declared as plain and nothing can
      * load it: every one is named, with the remedy, whatever declare made of the rest. */
@@ -1064,6 +1196,7 @@ int Engine::plan() {
         /* The placement flags' tables, per rank where they are sharded (the embedding) and once
          * where they are not (the n-gram table every rank reads from the one mapping). */
         std::vector<int64_t> emb_bytes;
+        std::vector<WeightFootprint> wfs;
         int64_t ngram_bytes = 0, kv_floor = 0;
         bool ngram_device = false, ngram_host = false;
         const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
@@ -1103,23 +1236,30 @@ int Engine::plan() {
              * already this card's even share of the static weights: declare ran once per rank
              * with every dimension divided. */
             WeightFootprint wf;
-            weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk);
+            weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
+                             device_is_host(), file_ != nullptr);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            wfs.push_back(wf);
+            /* THE CACHE LENDS where units move and the pool can give its blocks back in place. */
+            f.lends = VMem::supported() && !cfg_.deterministic &&
+                      (cfg_.placement == "auto" || cfg_.placement == "expert_tiered");
             emb_bytes.push_back(wf.embedding);
             ngram_bytes = std::max(ngram_bytes, wf.ngram);
             ngram_device = ngram_device || wf.ngram_device;
             ngram_host = ngram_host || wf.ngram_host;
             /* ONE --max-model-len SEQUENCE'S CACHE: the same groups planned for a single
              * sequence, which is the least a KV pool can hold and still serve every request the
-             * API accepts (configure_kv warns below it). --embedding-placement auto keeps the
-             * table off the card only to stay above it. */
+             * API accepts (configure_kv warns below it). --ngram-placement auto puts the table
+             * on the card only where the pool stays above it. */
             {
                 Config one = cfg_;
                 one.max_seqs = 1;
                 KVManager single;
-                if (single.plan_groups(r->program.kv_groups, one) == RAD_OK)
+                if (single.plan_groups(r->program.kv_groups, one) == RAD_OK) {
                     kv_floor = std::max(kv_floor, single.ceiling(ctx));
+                    f.kv_one = single.ceiling(ctx);
+                }
             }
             /* THE STAGING REGION IS SIZED ONLY WHERE THE ARENA LENDS ITS TOP: with no smaller level
              * nothing gives the region back to the slab at decode, and a deterministic plan moves
@@ -1167,6 +1307,15 @@ int Engine::plan() {
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
         }
+        /* THE PINNED HOST POOL IS THE EXPERTS' OTHER HOME, less the file tier's staging, which
+         * Planner::plan takes out of it before any expert. The embedding placed in host memory
+         * brings its own room (Config::embedding_host_mib), so it leaves this floor as it is. */
+        for (size_t i = 0; i < facts.size(); ++i) {
+            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
+            if (cfg_.weights_disk_tier)
+                room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+            facts[i].expert_floor = expert_vram_floor(wfs[i], std::max<int64_t>(room, 0));
+        }
         RAD_TRY(resolve_table_placement(facts, emb_bytes, kv_floor, ngram_bytes, ngram_device,
                                         ngram_host));
         /* The n-gram table was counted off the card; on it, it is every rank's whole table. */
@@ -1187,9 +1336,108 @@ int Engine::plan() {
                 r->program.arena_stage_bytes = vb.stage;
                 r->program.arena_bytes       = r->program.arena_stage_off + vb.stage;
             }
+
+        /* ---- AN UNEVEN WORLD: EACH RANK'S OWN POOLS FOR THE ONE TOKEN COUNT -------------------
+         *
+         * The split above is the dearest rank's, applied to every card, and one block table serves
+         * every rank -- configure_kv caps each at the least rank's paged tokens. A rank whose cache
+         * costs less per token (an attention-zero rank keeps no attention cache, only what its
+         * other groups cost) would reserve the common KV pool and page a fraction of it, while its
+         * experts beyond the common weights pool sit in the pinned host pool. So such a rank gets a
+         * KV pool that pages exactly the common token count and the difference in its weights
+         * pool, up to every one of its weights resident. The token count, the carve, the loan and
+         * the dearest ranks' pools are what they were.
+         *
+         * Only a split under expert_tiered is re-split: under `auto` a rank whose grown pool covers all of
+         * its weights would choose all_vram while its peers spill -- one strategy per world is the
+         * contract that keeps their movers alike, so `auto` keeps the common split. A cache that
+         * does not lend (--deterministic, or a device without virtual memory management) is
+         * re-split all the same: the bytes it would never page are bytes its experts can hold, and
+         * without virtual memory management they are allocated whole.
+         * Where every rank's cache costs the same per token no rank qualifies and rank_cfg_ is cfg_
+         * on every rank, field for field. A rank that qualifies and is not re-split is named with
+         * the reason, once. */
+        rank_cfg_.assign(ranks_.size(), cfg_);
+        kv_planned_tokens_ = 0;
+        constexpr int64_t kMiB = (int64_t)1 << 20;
+        int64_t kv_max = 0;
+        for (const VramFacts& f : facts) kv_max = std::max(kv_max, f.kv_ceiling);
+        std::vector<size_t> cheaper;
+        for (size_t i = 0; i < facts.size() && i < ranks_.size(); ++i)
+            if (facts[i].kv_ceiling < kv_max) cheaper.push_back(i);
+        /* Why no cheaper rank is re-split, where the reason holds for the whole world. */
+        std::string kept;
+        std::vector<std::unique_ptr<KVManager>> probes(ranks_.size());
+        int64_t T = -1;
+        if (cheaper.empty()) {
+            /* Every rank's cache costs the same per token: there is nothing to re-split. */
+        } else if (cfg_.placement != "expert_tiered") {
+            kept = fmt("--placement %s keeps one split for every card; only expert_tiered re-splits",
+                       cfg_.placement.c_str());
+        } else {
+            /* THE TOKEN COUNT configure_kv WILL SETTLE ON: every rank's paged tokens in the common
+             * pool, the least of them. Asked of the same plan configure_kv makes, against the same
+             * bytes: nothing reserves from a KV pool before its carve. */
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                probes[i] = std::make_unique<KVManager>();
+                if (probes[i]->plan_groups(ranks_[i]->program.kv_groups, cfg_) != RAD_OK) {
+                    kept = fmt("rank %d's KV groups did not plan", ranks_[i]->index);
+                    break;
+                }
+                const int64_t t = probes[i]->paged_tokens(cfg_.vram_kv_mib * kMiB);
+                if (t == KVManager::kUnboundedTokens) continue;
+                if (T < 0 || t < T) T = t;
+            }
+            if (kept.empty() && T <= 0)
+                kept = "no rank's cache pages a bounded token count in the common pool";
+        }
+        for (size_t i : cheaper) {
+            const std::string costs =
+                fmt("kv: rank %d's cache costs %s at the worst case where its dearest peer's costs "
+                    "%s", ranks_[i]->index, humanb(facts[i].kv_ceiling).c_str(),
+                    humanb(kv_max).c_str());
+            if (!kept.empty()) {
+                RAD_INFO("%s; its pools stay the common split: %s", costs.c_str(), kept.c_str());
+                continue;
+            }
+            /* EXACT, NO MARGIN: paged_split is monotone in the budget, so the least whole MiB that
+             * pages T here pages at least T in configure_kv -- the same plan, the same arithmetic,
+             * a pool whose budget is exactly this many MiB. The pool's own alignment is already
+             * among the plan's fixed costs (a RAD_ALIGN_UNIT a reservation). */
+            const int64_t need = probes[i]->pool_mib_for_tokens(T, cfg_.vram_kv_mib);
+            if (need < 0) {
+                RAD_INFO("%s; its pools stay the common split: it does not page the common %lld "
+                         "tokens in the common %lld MiB", costs.c_str(), (long long)T,
+                         (long long)cfg_.vram_kv_mib);
+                continue;
+            }
+            const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
+            const RankSplit rs =
+                vram_budget_rank_split(cfg_.vram_weights_mib, cfg_.vram_kv_mib, need, cap);
+            if (!rs.resplit) {
+                RAD_INFO("%s; its pools stay the common split: it needs all %lld MiB of the common "
+                         "pool to page the common %lld tokens", costs.c_str(),
+                         (long long)cfg_.vram_kv_mib, (long long)T);
+                continue;
+            }
+            rank_cfg_[i].vram_kv_mib      = rs.kv_mib;
+            rank_cfg_[i].vram_weights_mib = rs.weights_mib;
+            kv_planned_tokens_ = T;
+            RAD_INFO("%s, so its KV pool pages the common %lld tokens in %lld MiB instead of %lld; "
+                     "its weights pool grows %lld -> %lld MiB (every weight resident wants %s)%s",
+                     costs.c_str(), (long long)T, (long long)rs.kv_mib, (long long)cfg_.vram_kv_mib,
+                     (long long)cfg_.vram_weights_mib, (long long)rs.weights_mib,
+                     humanb(cap).c_str(),
+                     rs.unusable_mib > 0
+                         ? fmt(", and %lld MiB stay unclaimed", (long long)rs.unusable_mib).c_str()
+                         : "");
+        }
     }
 
-    for (auto& r : ranks_) {
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
+        /* This rank's own split: cfg_ field for field unless the block above re-split it. */
+        const Config& rc = rank_cfg_[ri];
         LogRank lr(r->index);
         /* THE MAIN THREAD RUNS EVERY RANK'S STARTUP, one rank after another, and every allocator
          * reachable from here takes the CURRENT device -- rad_dev_alloc has no device argument.
@@ -1203,18 +1451,18 @@ int Engine::plan() {
         /* Every pool is budgeted explicitly. No profiling pass, no utilisation fraction, no
          * inference about what the workload will be (spec §6). Pools refuses by name and by how
          * much rather than shrinking anything. */
-        int s = r->pools.configure(cfg_, props.vram_bytes);
+        int s = r->pools.configure(rc, props.vram_bytes);
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {
-            report_pool_refusal(r->index, r->device, r->pools, cfg_);
+            report_pool_refusal(r->index, r->device, r->pools, rc);
             return s;
         }
 
         /* Under tensor parallel the placement unit is a SHARD of a weight, so each rank plans
-         * against its own card's budget (spec §5.3). */
+         * against its own card's budget (spec §5.3) -- the same split its pools were given. */
         PlannerInput in{};
         in.program    = &r->program;
-        in.config     = &cfg_;
+        in.config     = &rc;
         in.rank       = r->index;
         in.world_size = cfg_.tp;
         if (file_ && file_->header().prof_count) {
@@ -1222,11 +1470,22 @@ int Engine::plan() {
             in.n_profile = (int64_t)file_->header().prof_count;
         }
         in.container = file_ != nullptr;
+        in.host_backend = device_is_host();
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
             fputs(r->plan.report(r->program).c_str(), stderr);
         if (s < 0) return s;
+        /* The slab the planner filled is the pool the mover will fill: one split, read twice. */
+        RAD_TRY(plan_check_weights_pool(r->plan, r->pools.weights().bytes()));
+        /* --host-pool-mib IS ONE NUMBER FOR EVERY RANK, allocated whole by Pools::configure, so a
+         * re-split rank whose grown weights pool took every weight still holds it. Said, because
+         * the `kv: rank N ...` line above reads as if that rank's memory were all accounted for. */
+        if (rc.vram_kv_mib < cfg_.vram_kv_mib && cfg_.host_pool_mib > 0 &&
+            r->plan.totals.bytes[(int)Tier::HostPinned] == 0)
+            RAD_INFO("kv: rank %d's weights all fit its grown weights pool, so its pinned host pool "
+                     "holds no weights; its %lld MiB (--host-pool-mib) stay allocated, as on every "
+                     "rank", r->index, (long long)cfg_.host_pool_mib);
     }
     return RAD_OK;
 }
@@ -1388,6 +1647,27 @@ public:
                 rad_stream_destroy(uplinks_[(size_t)d].st);
                 uplinks_[(size_t)d].st = nullptr;
             }
+        /* EVERY STAGED WEIGHT MUST HAVE BEEN DELIVERED. One nothing arrived for was never laid out
+         * and its slot holds whatever the card had there: zeros on a card whose freed memory the
+         * driver wipes, which is how such a slot serves for months unnoticed, and garbage on one
+         * that has just been through a reset. Refusing here is what makes the hole visible. */
+        if (status_ == RAD_OK && !audited_) {
+            audited_ = true;
+            int64_t undelivered = 0;
+            for (const StagedWeight& s : items_)
+                if (s.remaining > 0) {
+                    if (undelivered < 4)
+                        RAD_ERR("load: '%s' was staged and nothing delivered its %s: its slot was "
+                                "never written", s.prog->weights[s.wi].name.c_str(),
+                                humanb(s.remaining).c_str());
+                    ++undelivered;
+                }
+            if (undelivered) {
+                RAD_ERR("load: %lld staged weight(s) were never delivered; the model cannot run",
+                        (long long)undelivered);
+                status_ = RAD_E_STATE;
+            }
+        }
         return status_;
     }
 
@@ -1664,6 +1944,7 @@ private:
     std::vector<int>           out_;      /* copies outstanding out of each sweep window */
     int64_t budget_ = 0, held_ = 0, pending_ = 0, peak_ = 0;
     bool done_ = false;
+    bool audited_ = false;   /* finish() runs its delivery audit once; the destructor calls it again */
     std::atomic<bool> failed_{false};
     int status_ = RAD_OK;
 };
@@ -1979,11 +2260,11 @@ static int fill_from_checkpoint(const CkptWeight& cw, const std::vector<PlaneSha
     std::string why;
     for (size_t k = 0; k < shares.size(); ++k) {
         const PlaneShare& sh = shares[k];
+        uint8_t* at = in + offs[k];
         const RadEncPlane& p = cw.enc.plane[sel[k]];
         int64_t pr = 0, pc = 0;
         rad_enc_plane_dims(&p, cw.rows, cw.cols, &pr, &pc);
         const int64_t crb = rad_enc_row_bytes(p.dtype, pc);
-        uint8_t* at = in + offs[k];
         for (const PlaneShare::Rect& q : sh.rects) {
             if (q.byte0 == 0 && q.bytes == sh.row_bytes) {
                 const int64_t off = q.row0 * sh.row_bytes, n = q.rows * sh.row_bytes;
@@ -2077,7 +2358,7 @@ int Engine::load_weights() {
          * past the end of the weights pool is a write to device memory the process does not own,
          * and on this driver that does not fault -- the copy is accepted, never completes, and
          * the host thread spins inside the runtime with the copy engine idle and no I/O. It looks
-         * exactly like a hang, and it moves with --vram-weights-mib because a bigger pool is a
+         * exactly like a hang, and it moves with the weights pool's size because a bigger pool is a
          * later overrun. Cheap enough to check on every copy, and checked before any of them
          * start rather than as each one is issued. */
         const uint8_t* wp_lo = (const uint8_t*)r->pools.weights().base();
@@ -2484,21 +2765,93 @@ int Engine::configure_kv() {
     /* Resolved once, for the cache below and for Scheduler::init later. Resolving it separately in
      * each is how the two come to disagree, and the interval is the field where that shows. */
     RAD_TRY(chunk_geometry_resolve(ranks_[0]->program, cfg_, &geo_));
+    /* ONE BLOCK TABLE SERVES EVERY RANK (serve() checks it), so every rank carves the SAME number
+     * of paged blocks. The ranks' pools are not the same size under an uneven tensor-parallel
+     * split -- a rank with more delta-net heads holds more recurrent state, a rank with zero
+     * attention weights has more pool -- so each is planned first, asked what it could carve, and
+     * every rank is capped at the least before any carves. At an even split the cap is what
+     * every rank would have carved anyway. */
+    int64_t least = -1;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        auto& r = ranks_[i];
+        LogRank lr(r->index);
+        RAD_TRY(r->kv.plan_groups(r->program.kv_groups, cfg_));
+        const int64_t t = r->kv.paged_tokens(r->pools.kv().avail());
+        /* A RANK plan() RE-SIZED FOR THE COMMON TOKEN COUNT PAGES AT LEAST THAT COUNT, by
+         * construction: its pool is the least whole MiB whose paged split reaches it, asked of the
+         * same plan against the same bytes. Short of it, this rank would set every rank's count
+         * under what its dearest peer pages -- a broken construction, refused by name. */
+        if (rank_cfg_[i].vram_kv_mib < cfg_.vram_kv_mib && t < kv_planned_tokens_) {
+            RAD_ERR("kv: rank %d's KV pool was sized at %lld MiB to page the common %lld tokens "
+                    "and pages %lld: the pool and the plan that sized it disagree", r->index,
+                    (long long)rank_cfg_[i].vram_kv_mib, (long long)kv_planned_tokens_,
+                    (long long)t);
+            return RAD_E_STATE;
+        }
+        if (t == KVManager::kUnboundedTokens) continue;   /* holds no cache; limits nobody */
+        if (least < 0 || t < least) least = t;
+    }
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the CURRENT device; see plan() */
-        RAD_TRY(r->kv.configure(r->program.kv_groups, cfg_, r->pools.kv()));
+        if (ranks_.size() > 1) {
+            const int64_t own = r->kv.paged_tokens(r->pools.kv().avail());
+            if (own > least && own != KVManager::kUnboundedTokens)
+                RAD_INFO("kv: rank %d could page %lld tokens and carves %lld, the least rank's, so "
+                         "that one block table serves every rank", r->index, (long long)own,
+                         (long long)least);
+            r->kv.cap_paged_tokens(least);
+        }
+        RAD_TRY(r->kv.carve(r->pools.kv()));
         /* THE ONE CASE WHERE THE CACHE CANNOT GIVE ANYTHING BACK, said once and named. Every
          * caller is written against the elastic contract and runs unchanged here -- the pool
          * simply holds its whole carve -- so nothing fails, and the only symptom is an expert
-         * plane that never grows and a split that stays where --expert-vs-cache-ratio put it.
+         * plane that never grows and a split that stays where the budget put it.
          * That is worth a line, because it is indistinguishable from a working run in every
          * counter this engine reports. */
         if (r->index == 0 && !r->pools.kv().elastic())
             RAD_WARN("this device has no virtual memory management, so the KV cache holds its "
-                     "whole carve and the expert slab has nothing to grow into. The split stays "
-                     "where --expert-vs-cache-ratio put it.");
+                     "whole carve and the expert slab has nothing to grow into. The experts were "
+                     "given the card first and the cache one full-length sequence.");
         if (cfg_.debug_placement) fputs(r->kv.report().c_str(), stderr);
+    }
+
+    /* ---------------- the linear-state snapshot store ---------------- */
+    /* PINNED HOST MEMORY, NOT THE CARD. A snapshot is a copy of a sequence's recurrent state that
+     * no kernel reads: a save copies the state out after the step that produced it and a hit
+     * copies it back before the step that resumes from it, each a few milliseconds across the
+     * link. Holding it in VRAM would charge the KV pool for memory the live cache could use.
+     *
+     * One slot holds every rank's shard, each at its own offset, so the disk tier moves a slot as
+     * one payload; rank 0's manager hands the ids out. Opened only where there is something to
+     * snapshot and a cache to serve it. */
+    {
+        /* THE SHARDS NEED NOT BE EQUAL: a rank's state holds its own heads of each group, and a
+         * world the heads do not divide gives the ranks different shares. A slot is the sum of
+         * the ranks' shards and a rank's starts where the ranks before it end. */
+        std::vector<int64_t> shard_off(ranks_.size(), 0);
+        int64_t slot = 0;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            shard_off[i] = slot;
+            slot += ranks_[i]->kv.checkpoint_bytes();
+        }
+        const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
+        if (slot > 0 && n > 0 && cfg_.prefix_cache) {
+            if (ck_store_.open(slot, slot * n) != RAD_OK) {
+                RAD_WARN("checkpoint slots: no pinned host memory for %lld snapshot(s) of %s; a "
+                         "hybrid session's prefix hits replay their linear layers from zero. "
+                         "Lower --checkpoint-slots.", (long long)n, humanb(slot).c_str());
+            } else {
+                RAD_INFO("checkpoint slots: %lld linear-state snapshot(s) of %s in pinned host "
+                         "memory (%s), none of it on the card", (long long)n,
+                         humanb(slot).c_str(), humanb(ck_store_.cap_bytes()).c_str());
+            }
+        }
+        for (auto& r : ranks_)
+            r->kv.set_checkpoint_store(&ck_store_, shard_off[(size_t)(&r - &ranks_[0])]);
+    }
+    for (auto& r : ranks_) {
+        LogRank lr(r->index);
         RAD_TRY(r->prefix.configure(cfg_, &r->kv, geo_.checkpoint_interval));
     }
 
@@ -2516,17 +2869,29 @@ int Engine::configure_kv() {
     {
         const bool tier_asked = cfg_.prefix_cache_host_mib > 0 || cfg_.prefix_cache_disk_mib > 0;
         const std::vector<int32_t>& cg = ranks_[0]->prefix.cached_groups();
-        int64_t entry_bytes = 0;
-        for (int32_t g : cg) {
-            const KVGroupPlan* p = ranks_[0]->kv.plan(g);
-            if (p && p->paged()) entry_bytes += p->bytes_per_block;
-        }
         /* ONE SLOT HOLDS EVERY RANK'S SHARD. An entry under tensor parallelism is n_ranks
          * pieces of KV that are not interchangeable, so the unit the tiers store and budget
-         * in is the whole thing; each rank writes only its own window of it. */
-        const int64_t slot_bytes = entry_bytes * (int64_t)ranks_.size();
+         * in is the whole thing; each rank writes only its own window of it. THE SHARDS NEED
+         * NOT BE EQUAL -- a rank's block holds its own heads of a group, and a world the heads
+         * do not divide gives the ranks different shares, or none (rad_kv_group_zero) -- so a
+         * slot is the SUM of the ranks' entries and a rank's window starts where the ranks
+         * before it end. Where every rank's share is the same this is n_ranks times one entry
+         * at offsets of one entry, as it always was. The sizing below (TierExec::sizes) takes
+         * the largest rank's entry: the staging ring is a rank's own, and the ring that fits
+         * the largest fits every one. */
+        std::vector<int64_t> rank_entry(ranks_.size(), 0), entry_off(ranks_.size(), 0);
+        int64_t entry_bytes = 0, slot_bytes = 0;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            for (int32_t g : cg) {
+                const KVGroupPlan* p = ranks_[i]->kv.plan(g);
+                if (p && p->paged()) rank_entry[i] += p->bytes_per_block;
+            }
+            entry_off[i] = slot_bytes;
+            slot_bytes += rank_entry[i];
+            entry_bytes = std::max(entry_bytes, rank_entry[i]);
+        }
 
-        /* ---- how the tier is split between the two halves of a session ----
+        /* ---- how the disk tier is split between the two halves of a session ----
          *
          * ON THIS BUILD A RESTORED HYBRID SESSION WITH NO SNAPSHOT REUSES NOTHING AT ALL. The
          * scheduler clamps its reuse to the last reachable checkpoint and says why: RadBatch
@@ -2551,9 +2916,12 @@ int Engine::configure_kv() {
          *
          * Two thirds is the ceiling. Not because the arithmetic asks for one, but because the
          * clamp above is a property of THIS build rather than of the design, and a tier with
-         * almost no room for blocks would be badly sized the day it is lifted. */
-        const int64_t ck_slot_bytes = ranks_[0]->kv.checkpoint_bytes() * (int64_t)ranks_.size();
-        int64_t ck_host_cap = 0, ck_disk_slots = 0;
+         * almost no room for blocks would be badly sized the day it is lifted.
+         *
+         * THE HOST TIER IS NOT SPLIT: snapshots live in the checkpoint store, which
+         * --checkpoint-slots sizes, and --prefix-cache-host-mib is the blocks' alone. */
+        const int64_t ck_slot_bytes = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+        int64_t ck_disk_slots = 0;
         if (ck_slot_bytes > 0) {
             const int64_t bs = ranks_[0]->prefix.block_size();
             const int64_t iv = ranks_[0]->prefix.checkpoint_interval();
@@ -2566,19 +2934,13 @@ int Engine::configure_kv() {
             const int64_t sess_blocks = bs > 0 ? (mlen / bs) * slot_bytes : slot_bytes;
             const int64_t sess_snaps  = retained * ck_slot_bytes;
             const int64_t denom = sess_blocks + sess_snaps;
-            const int64_t host_cap = cfg_.prefix_cache_host_mib << 20;
             const int64_t disk_cap = cfg_.prefix_cache_disk_mib << 20;
-            const int64_t host_ck  = std::min(host_cap * 2 / 3, denom > 0 ? host_cap / denom * sess_snaps
-                                                                            + host_cap % denom * sess_snaps / denom
-                                                                          : 0);
             const int64_t disk_ck  = std::min(disk_cap * 2 / 3, denom > 0 ? disk_cap / denom * sess_snaps
                                                                             + disk_cap % denom * sess_snaps / denom
                                                                           : 0);
-            ck_host_cap   = (host_ck / ck_slot_bytes) * ck_slot_bytes;
             ck_disk_slots = disk_ck / ck_slot_bytes;
-            /* One of each where there is room for one at all: a tier that holds a session's blocks
-             * and not one snapshot holds nothing usable. */
-            if (ck_host_cap == 0 && host_cap >= ck_slot_bytes * 2) ck_host_cap = ck_slot_bytes;
+            /* One where there is room for one at all: a tier that holds a session's blocks and not
+             * one snapshot holds nothing usable. */
             if (ck_disk_slots == 0 && disk_cap >= ck_slot_bytes * 2) ck_disk_slots = 1;
         }
         if (cg.empty() || entry_bytes <= 0) {
@@ -2601,16 +2963,20 @@ int Engine::configure_kv() {
                     sc.n_ckpt_slots  = ck_disk_slots;
                     sc.n_block_slots = ((cfg_.prefix_cache_disk_mib << 20)
                                         - ck_disk_slots * ck_slot_bytes) / slot_bytes;
-                    /* THE FINGERPRINT IS WHAT MAKES A PERSISTED STORE SAFE. A cached block is only
-                     * meaningful under the container and layout that produced it; read back under
-                     * another, it is a lossless function of somebody else's weights. */
                     /* THE FINGERPRINT IS WHAT MAKES A PERSISTED STORE SAFE, and it is built from
                      * everything a cached block's bytes actually depend on. Read back under a
-                     * different container, layout or KV width, a block is a lossless function of
-                     * somebody else's weights -- fluent, confident and wrong. There is no cheaper
-                     * check than refusing the whole store, because a block carries no evidence of
-                     * what produced it beyond the tokens it was keyed by. */
+                     * different container, layout, KV width or rotary, a block is a lossless
+                     * function of somebody else's weights -- fluent, confident and wrong. There is
+                     * no cheaper check than refusing the whole store, because a block carries no
+                     * evidence of what produced it beyond the tokens it was keyed by.
+                     *
+                     * The rotary is the RESOLVED one, target and drafter, after --rope-scaling
+                     * (rope_identity): a YaRN container converted from the same checkpoint has the
+                     * same name and shapes as the stock one, and every cached key and QSA block key
+                     * is rotated differently under it. */
                     {
+                        char theta[32];
+                        std::snprintf(theta, sizeof theta, "%.9g", (double)meta_.rope_theta);
                         const std::string id =
                             std::string(meta_.name ? meta_.name : "") + "|" +
                             std::string(meta_.arch_id ? meta_.arch_id : "") + "|" +
@@ -2618,7 +2984,8 @@ int Engine::configure_kv() {
                             std::to_string(ranks_[0]->prefix.block_size()) + "|" +
                             std::to_string(slot_bytes) + "|" + std::to_string(ck_slot_bytes) + "|" +
                             cfg_.kv_cache_dtype + "|" +
-                            std::to_string((long long)ranks_.size()) + "|" + RAD_VERSION;
+                            std::to_string((long long)ranks_.size()) + "|" + RAD_VERSION +
+                            "|theta=" + theta + "|" + rope_identity(meta_kv_k_, meta_kv_v_);
                         uint64_t h = 1469598103934665603ull;
                         for (char c : id) { h ^= (unsigned char)c; h *= 1099511628211ull; }
                         sc.fingerprint = h;
@@ -2638,7 +3005,7 @@ int Engine::configure_kv() {
             tc.disk_cap_bytes  = kv_disk_ ? (cfg_.prefix_cache_disk_mib << 20) : 0;
             tc.entry_bytes     = slot_bytes;
             tc.ckpt_bytes      = ck_slot_bytes;
-            tc.ckpt_cap_bytes  = ck_host_cap;
+            tc.ckpt_slots      = ck_store_.capacity();
             tc.ckpt_disk_slots = kv_disk_ ? ck_disk_slots : 0;
 
             /* THE POLICY IS RANK 0'S AND THE TRANSFER IS EVERY RANK'S. A session is not sharded --
@@ -2690,8 +3057,8 @@ int Engine::configure_kv() {
                                            max_batch, max_copy, max_chain,
                                            /*leader=*/&r == &ranks_[0],
                                            r->device,
-                                           (int64_t)(&r - &ranks_[0]) * entry_bytes,
-                                           (int64_t)(&r - &ranks_[0]) * ranks_[0]->kv.checkpoint_bytes(),
+                                           entry_off[(size_t)(&r - &ranks_[0])],
+                                           &ck_store_,
                                            /*shared=*/r->mover.transfer_stream())
                             != RAD_OK) {
                         all = false;
@@ -2707,7 +3074,7 @@ int Engine::configure_kv() {
                     T.close();
                     kv_disk_.reset();
                     tc.host_cap_bytes = tc.disk_cap_bytes = 0;
-                    tc.ckpt_cap_bytes = tc.ckpt_disk_slots = 0;
+                    tc.ckpt_disk_slots = 0;
                     RAD_TRY(T.configure(tc, nullptr));
                 } else {
                     /* The tiers can lose an entry without the cache asking: a capacity drop, or a
@@ -2716,10 +3083,10 @@ int Engine::configure_kv() {
                     T.set_drop_sink([this](const BlockHash& h) {
                         ranks_[0]->prefix.drop_offdevice(h);
                     });
-                    /* And the linear half on its own. The snapshot store is far smaller than the
-                     * block store, so it overflows first and by itself; an index entry left
-                     * behind would be a checkpoint the cache goes on offering whose bytes nobody
-                     * holds, which is the recurrent-state form of the same corruption. */
+                    /* And the linear half on its own: a snapshot whose only copy was on disk and
+                     * that the disk store let go of. An index entry left behind would be a
+                     * checkpoint the cache goes on offering whose bytes nobody holds, which is the
+                     * recurrent-state form of the same corruption. */
                     T.set_snapshot_drop_sink([this](const BlockHash& h) {
                         ranks_[0]->prefix.drop_snapshot(h);
                     });
@@ -2784,9 +3151,10 @@ int Engine::configure_kv() {
              * that request is accepted by the API and can never complete, whatever the load. */
             RAD_WARN("kv group '%s' holds %lld tokens but the context limit is %lld: ONE request "
                      "longer than %lld tokens is accepted by the API and then refused as too "
-                     "large to ever fit -- this is a hard limit, not a backing ratio. Raise "
-                     "--expert-vs-cache-ratio toward the cache (about %lld MiB more for the whole "
-                     "context), halve the cost a token with --kv-cache-dtype fp8, or lower "
+                     "large to ever fit -- this is a hard limit, not a backing ratio. Give the "
+                     "cache more (about %lld MiB for the whole context: a larger --host-pool-mib "
+                     "takes experts off the card), halve the cost a token with --kv-cache-dtype fp8, "
+                     "or lower "
                      "--max-model-len to %lld.",
                      p->name.c_str(), (long long)cap, (long long)want, (long long)cap,
                      (long long)(((want - cap) / p->block_size * p->bytes_per_block) >> 20),
@@ -2855,18 +3223,6 @@ static void bind_kv_pools(const Program& p, const KVManager& kv, std::vector<KVP
 }
 
 /* ================================================================== start */
-void Engine::set_checkpoint_floors(int64_t keep) {
-    for (auto& r : ranks_) {
-        const int dev = r->device;
-        r->kv.set_checkpoint_floor([dev](int64_t* free_now) -> int {
-            RadDeviceProps p{};
-            RAD_TRY(rad_dev_props(dev, &p));
-            *free_now = p.vram_free;
-            return RAD_OK;
-        }, keep);
-    }
-}
-
 int Engine::start() {
     std::vector<int> devs;
     std::string inventory;
@@ -2890,6 +3246,7 @@ int Engine::start() {
     /* The cards are chosen, so a kernel library's device code is checked against the ones the
      * ranks will run on and not against whichever device the backend happens to list first. */
     rad_tools_registry().set_code_device(devs[0]);
+    rad_tools_registry().set_no_device_code(device_is_host());
     RAD_TRY(load_plugins());
 
     ranks_.clear();
@@ -2903,9 +3260,11 @@ int Engine::start() {
     /* PEER ACCESS, MEASURED BEFORE ANYTHING IS SELECTED. A kernel that reads or writes another
      * card's memory says so with a constraint on device.p2p (rad_types.h), and the selector reads
      * it from here: on a machine where some pair of the ranks' cards cannot reach each other such a
-     * kernel is not selected, and declare names the constraint instead of the all-reduce faulting
-     * or hanging on its first message. Every ordered pair, because access is granted one way at a
-     * time. */
+     * kernel is not selected, and one that exchanges through host memory takes the op instead (or
+     * declare names the constraint) rather than the all-reduce faulting or hanging on its first
+     * message. Every ordered pair, because access is granted one way at a time. --p2p overrides the
+     * answer in one direction each way (Config::p2p): off turns it down whatever the driver says,
+     * on refuses to start without it. */
     {
         long long p2p = 1;
         std::string blocked;
@@ -2923,14 +3282,27 @@ int Engine::start() {
                     blocked += fmt("%s%d->%d", blocked.empty() ? "" : ", ", devs[i], devs[j]);
                 }
             }
+        if (cfg_.tp > 1 && cfg_.p2p == RAD_P2P_ON && !p2p) {
+            RAD_ERR("device: --p2p on, but the driver reports no peer-to-peer access between cards "
+                    "%s. IOMMU settings and the PCIe topology decide this, not radiance; --p2p auto "
+                    "serves through host memory instead", blocked.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        const bool forced_off = cfg_.p2p == RAD_P2P_OFF;
+        if (forced_off) p2p = 0;
         rad_tools_registry().set_device_fact(RAD_FACT_P2P, p2p);
         if (cfg_.tp > 1) {
             if (p2p) RAD_INFO("device: the %d cards reach each other's memory directly (peer to "
                               "peer)", cfg_.tp);
-            else RAD_WARN("device: no peer-to-peer access between cards %s. A kernel that needs "
-                          "it (device.p2p == 1) is not selected; if nothing else implements its "
-                          "op, startup stops below naming it. IOMMU settings and the PCIe "
-                          "topology decide this, not radiance", blocked.c_str());
+            else if (forced_off)
+                RAD_INFO("device: --p2p off: the collectives exchange through pinned host memory%s",
+                         blocked.empty() ? " although the driver reports peer-to-peer access"
+                                         : "");
+            else RAD_WARN("device: no peer-to-peer access between cards %s. The collectives "
+                          "exchange through pinned host memory instead, and a kernel that needs "
+                          "peer access (device.p2p == 1) is not selected; if nothing else "
+                          "implements its op, startup stops below naming it. IOMMU settings and "
+                          "the PCIe topology decide this, not radiance", blocked.c_str());
         }
     }
 
@@ -3011,32 +3383,6 @@ int Engine::start() {
             r->ctx.set_stager(&r->fstager);
         }
 
-        /* RADIANCE_HOST_DOMAIN puts EVERY op on the host domain, which is how you run the whole
-         * model on libref. The oracle the entire correctness story leans on is a per-op
-         * one -- it compares one kernel against ref on the operands the device handed it -- and
-         * that can never answer "is the GRAPH right", because both sides read the same graph. A
-         * whole forward pass on the reference implementation can, and it is the only thing that
-         * can be diffed against another engine's.
-         *
-         * The site is a per-op property already (spec §5.1) and set_op_domain refuses by name
-         * where a band has no host kernel, so this is the existing seam and not a new one. It
-         * belongs with HIP_VISIBLE_DEVICES=-1, which drops the backend to host so the arena is
-         * host memory a host kernel may dereference; without that this asks ref to read VRAM. */
-        if (std::getenv("RADIANCE_HOST_DOMAIN")) {
-            if (!device_is_host())
-                RAD_WARN("RADIANCE_HOST_DOMAIN on the %s backend: the arena is device memory and "
-                         "a host kernel cannot read it. Set HIP_VISIBLE_DEVICES=-1 as well.",
-                         device_backend_name());
-            int moved = 0;
-            for (size_t i = 1; i < r->program.ops.size(); ++i) {
-                const int st = r->ctx.set_op_domain((rad_op)i, RAD_DOMAIN_HOST);
-                if (st < 0) return st;
-                ++moved;
-            }
-            RAD_WARN("RADIANCE_HOST_DOMAIN: %d op(s) on the host. This is the reference "
-                     "implementation running the whole model, and it is as slow as that sounds.",
-                     moved);
-        }
     }
     /* ---- THE LOAN: the cache's idle blocks, lent to the expert slab in place ----------------
      *
@@ -3066,6 +3412,35 @@ int Engine::start() {
         if (r->mover.flex_capacity() > 0) lending_ = true;
     }
     (void)rad_dev_set(ranks_[0]->device);
+
+    /* THE MOST THE CACHE CAN HOLD, said once in one line: the whole carve, with every block it lends
+     * the experts taken back -- which a request that needs them does, the same step. Tokens are the
+     * paged groups' shared axis, so the smallest of theirs; a windowed group bounds how far back a
+     * sequence keeps context, not how much fits, and is left out. The /stats and /metrics figures
+     * (kv_tokens_max, radiance:kv_cache_max_tokens) are the same numbers. */
+    {
+        const KVManager& kv = ranks_[0]->kv;
+        int64_t bytes = 0, state = 0, tokens = 0;
+        for (const KVGroupPlan& p : kv.plans()) {
+            bytes += kv.pool_bytes_carved(p.index);
+            if (p.stateful()) state += kv.pool_bytes_carved(p.index);
+            if (!p.paged() || p.kind == RAD_KV_WINDOW || p.block_size <= 0) continue;
+            const int64_t t = p.n_blocks * p.block_size;
+            if (tokens == 0 || t < tokens) tokens = t;
+        }
+        const int64_t mlen = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
+        const int64_t lent = lending_ ? ranks_[0]->mover.flex_capacity() : 0;
+        if (bytes > 0)
+            RAD_INFO("kv: the cache can grow to %s a card -- %lld tokens of context, %.1f sessions at "
+                     "%lld -- with every block it lends the experts taken back; %s of that is "
+                     "per-sequence state, and %s",
+                     humanb(bytes).c_str(), (long long)tokens,
+                     mlen > 0 ? (double)tokens / (double)mlen : 0.0, (long long)mlen,
+                     humanb(state).c_str(),
+                     lent > 0 ? fmt("up to %s is lent to the experts while no request holds it",
+                                    humanb(lent).c_str()).c_str()
+                              : "nothing is lent: it is all the cache's");
+    }
 
     /* ---- AND THE TOP OF THE ACTIVATION ARENA, lent while the steps are small ----------------
      *
@@ -3163,141 +3538,89 @@ int Engine::start() {
      *
      * Everything above this line allocated: the two pools, the activation arena, the step batch
      * staging, the weight tables a grouped GEMM walks. What is left on the card should now be
-     * --gpu-headroom-mib and nothing else, and this is the only place that can say whether it is.
+     * --gpu-headroom-mib plus what the budget kept for later, and this is the only place that can
+     * say whether it is.
      *
-     * Both directions are worth a line. TOO LITTLE means the terms the resolver could not compute
-     * -- anything still allocated lazily, and whatever the driver took after the reading -- ate
-     * into the memory the operator asked to keep, and the next thing to allocate on this card is
-     * whatever fails. TOO MUCH means the budget left VRAM on the floor, which on a model whose
-     * experts do not fit is milliseconds of decode step for every unspent GiB -- the exact
-     * failure this resolver exists to remove.
+     * TOO LITTLE is memory taken after the budget read the card that the budget did not count:
+     * another process on the card (a desktop, a second server), or a driver allocation made
+     * after the reading. It comes out of the room a kernel's first launch allocates its code
+     * object and scratch from, and running out of that is a fault inside the HIP runtime.
      *
-     * A slack of one arena is tolerated silently: MiB rounding and a kernel plugin's own
-     * workspaces live in there, and naming a number this close to right would be noise. */
-    /* DOES A DECOMMIT GIVE THE CARD BACK? The checkpoint slots are the one part of the KV pool
-     * backed on demand, and releasing a freed slot's pages is only worth a driver call where the
-     * card actually gets them back. That is a claim about the driver rather than about the API,
-     * so it is measured here, once, on a range nothing else owns: commit it, read the card,
-     * decommit it, read again. tools/vmemprobe.cpp asks the same question in more detail, and on
-     * ROCm 7.2 / gfx1201 the answer is no -- hipMemUnmap returns nothing, and a reservation is
-     * charged for its high-water commit until hipMemAddressFree.
+     * THE WARNING IS ON THE ROOM, NOT ON THE FLAG. Raising --gpu-headroom-mib raises what is left
+     * here and what this compares it with by the same amount, so a check of free memory against
+     * the flag can never be satisfied by the flag: the gap is whatever was taken after the
+     * reading, and it is there at every value. The room a first launch has -- what is free less
+     * what the budget kept for later -- is what the flag actually moves, and it is held against
+     * this engine's own allowance for its first launches (the flag's default). A card short of
+     * that is warned with the value that clears it; one that kept the allowance but lost part of
+     * a larger stated headroom says so on its INFO line.
      *
-     * The expert slab does not depend on the answer. It borrows the cache's idle blocks at the
-     * addresses the cache already owns, so no page ever changes hands (Engine::loan_tick). */
-    if (!ranks_.empty() && VMem::supported()) {
-        VMem      v;
-        const int64_t g = VMem::granularity();
-        const int64_t n = std::max<int64_t>(64ll << 20, g > 0 ? g * 16 : 0);
-        RadDeviceProps a{}, b{};
-        release_frees_card_ = false;
-        if (rad_dev_set(ranks_[0]->device) >= 0 && v.reserve(n) >= 0 && v.commit(0, n) >= 0 &&
-            rad_dev_props(ranks_[0]->device, &a) >= 0 && v.decommit(0, n) >= 0 &&
-            rad_dev_props(ranks_[0]->device, &b) >= 0)
-            release_frees_card_ = (b.vram_free - a.vram_free) > n / 2;
-        for (auto& r : ranks_) r->kv.set_release_frees_card(release_frees_card_);
-        if (!release_frees_card_)
-            RAD_INFO("this driver does not return decommitted VRAM to the card (%s unmapped, the "
-                     "free counter did not move), so a freed checkpoint slot keeps its pages. The "
-                     "expert slab is unaffected: it borrows the cache's idle blocks in place.",
-                     humanb(n).c_str());
-    }
-
-    /* A CHECKPOINT SLOT IS BACKED ON EVERY CARD BEFORE ITS ID IS HANDED OUT, AND NEVER INTO THE
-     * HEADROOM. Rank 0's free list hands the ids out and every rank writes its shard of a snapshot
-     * into the same slot of its own pool; backing a slot on one card and meeting a refusal on the
-     * other at the snapshot copy would stop the engine mid-serve. See
-     * KVManager::set_checkpoint_floor for why the floor is the headroom.
-     *
-     * AND NOT INTO WHAT THE BUDGET KEPT FOR LATER either: the step staging serve() allocates, and
-     * what is built on first use. serve() lowers the floor once the staging exists. */
-    const int64_t headroom = std::max<int64_t>(cfg_.gpu_headroom_mib, 0) * (1ll << 20);
-    const int64_t keep_now = headroom + late_step_bytes_ + late_lazy_bytes_;
-    if (!ranks_.empty()) {
-        set_checkpoint_floors(keep_now);
-        std::vector<KVManager*> peers;
-        for (size_t i = 1; i < ranks_.size(); ++i) peers.push_back(&ranks_[i]->kv);
-        ranks_[0]->kv.set_checkpoint_peers(std::move(peers));
-    }
-    /* AND ON A DRIVER THAT KEEPS WHAT IT MAPS, BACKED NOW. A slot backed later would cost the card
-     * exactly what it costs now and could never be given back, so waiting would only move the
-     * region's cost out of the reading below and into the middle of serving -- where the budget's
-     * misses (allocations made after it was resolved) may already have taken part of it. Backed
-     * here, the reading includes the slots, and a slot the cards have no room for is withdrawn
-     * here and said so. */
-    if (!release_frees_card_ && !ranks_.empty() && ranks_[0]->kv.free_checkpoint_slots() > 0) {
-        KVManager& lead = ranks_[0]->kv;
-        const int64_t asked = lead.free_checkpoint_slots();
-        int64_t gone = 0;
-        RAD_TRY(lead.back_free_checkpoints(&gone));
-        if (gone > 0) {
-            const int64_t stride = lead.checkpoint_stride();
-            int64_t short_by = 0;
-            for (auto& r : ranks_) {
-                RadDeviceProps p{};
-                if (rad_dev_props(r->device, &p) < 0) continue;
-                short_by = std::max(short_by, gone * stride - (p.vram_free - keep_now));
-            }
-            RAD_WARN("checkpoint slots: %lld of %lld backed (%s each), %lld withdrawn -- one more "
-                     "would take a card under the %s it has to keep free: the %s "
-                     "--gpu-headroom-mib, the room a kernel's first launch allocates from, and %s "
-                     "the budget kept for the step staging and for what is built on first use. "
-                     "The prefix cache holds %lld linear-state snapshots on the card and its "
-                     "retention policy decides which. The budget counted all %lld; the card is %s "
-                     "short of them, which is allocations made after the budget was resolved.",
-                     (long long)(asked - gone), (long long)asked, humanb(stride).c_str(),
-                     (long long)gone, humanb(keep_now).c_str(), humanb(headroom).c_str(),
-                     humanb(late_step_bytes_ + late_lazy_bytes_).c_str(), (long long)(asked - gone),
-                     (long long)asked, humanb(short_by).c_str());
-        }
-    }
-
-    for (auto& r : ranks_) {
+     * TOO MUCH means the budget left VRAM on the floor, which on a model whose experts do not
+     * fit is milliseconds of decode step for every unspent GiB. A slack of 256 MiB is tolerated
+     * silently: MiB rounding and a kernel plugin's own workspaces live in there. */
+    const int64_t MiB = 1024 * 1024;
+    const int64_t headroom = std::max<int64_t>(cfg_.gpu_headroom_mib, 0) * MiB;
+    const int64_t allowance = Config{}.gpu_headroom_mib * MiB;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
         LogRank lr(r->index);
         RadDeviceProps props{};
         if (rad_dev_props(r->device, &props) < 0 || props.vram_bytes <= 0) continue;
 
         /* AGAINST THE HEADROOM AND WHAT THE BUDGET KEPT FOR LATER, because both are still free
          * here: the step staging is allocated by serve(), and the KV tiers' staging and a second
-         * compute lane are built on first use. A card at exactly the headroom now would be under
-         * it once those exist. */
-        const int64_t MiB  = 1024 * 1024;
+         * compute lane are built on first use. */
         const int64_t late = late_step_bytes_ + late_lazy_bytes_;
         const int64_t want = headroom + late;
         const int64_t got  = props.vram_free;
+        const int64_t room = got - late;
         const std::string asked =
             late > 0 ? fmt("%s (the %s --gpu-headroom-mib and %s kept for the step staging and "
                            "for what is built on first use)", humanb(want).c_str(),
                            humanb(headroom).c_str(), humanb(late).c_str())
                      : fmt("%s --gpu-headroom-mib", humanb(want).c_str());
-        if (got < want) {
-            /* WHAT THIS SHORTFALL THREATENS is whatever allocates after startup: a kernel's code
-             * object, loaded on its FIRST launch, and a spilling kernel's scratch, sized on its
-             * first launch by the whole grid. Neither is knowable when the budget is resolved, and
-             * running out for either is a fault inside the HIP runtime rather than an error. */
-            RAD_WARN("card %d settled at %s free against %s. The difference is allocations "
-                     "made after the budget was resolved, and it comes out of the room a kernel's "
-                     "first launch allocates from. Raise --gpu-headroom-mib by at least %s so the "
-                     "budget is resolved against the right number.",
-                     r->device, humanb(got).c_str(), asked.c_str(), humanb(want - got).c_str());
-        }
-        else if (got > want + 256 * MiB) {
-            /* AND "TOO MUCH" IS ONLY A FAULT WHERE SOMEBODY STATED THE BUDGET. Where the resolver
-             * made the split, what is left is left because neither pool could address another
-             * byte -- a small dense model already at the largest context its cache can hold
-             * leaves most of the card -- and vram_budget.cpp printed it on the `unusable` line.
-             * Warning here would contradict that receipt and send the reader looking for a flag
-             * to set. */
-            if (cfg_.vram_budget_derived)
+        if (room < allowance) {
+            const int64_t raise_mib = (allowance - room + MiB - 1) / MiB;
+            RAD_WARN("card %d settled at %s free against %s, which leaves %s for a kernel's first "
+                     "launch to load its code object and size its scratch in -- under the %s this "
+                     "engine allows for its own. %s Set --gpu-headroom-mib to at least %lld: what "
+                     "is left here rises with it one for one.",
+                     r->device, humanb(got).c_str(), asked.c_str(),
+                     humanb(std::max<int64_t>(room, 0)).c_str(), humanb(allowance).c_str(),
+                     got < want
+                         ? fmt("%s of the headroom was taken after the budget read the card, by "
+                               "another process on it or an allocation the budget does not "
+                               "count.", humanb(want - got).c_str()).c_str()
+                         : "",
+                     (long long)(std::max<int64_t>(cfg_.gpu_headroom_mib, 0) + raise_mib));
+        } else if (got < want) {
+            RAD_INFO("card %d settled at %s free against %s: %s of the headroom was taken after "
+                     "the budget read the card, by another process on it or an allocation the "
+                     "budget does not count, and %s is left for first launches",
+                     r->device, humanb(got).c_str(), asked.c_str(), humanb(want - got).c_str(),
+                     humanb(room).c_str());
+        } else if (got > want + 256 * MiB) {
+            /* "TOO MUCH" IS NOT A FAULT: the resolver made the split, and what is left is left
+             * because neither pool could address another byte -- a small dense model already at
+             * the largest context its cache can hold leaves most of the card -- and vram_budget.cpp
+             * printed it on the `unusable` line. A rank plan() re-split for the common token count
+             * also leaves what its weights could not use, and the `kv: rank N ...` line said how
+             * much. */
+            const int64_t unclaimed_mib =
+                (cfg_.vram_weights_mib + cfg_.vram_kv_mib) -
+                (rank_cfg_[ri].vram_weights_mib + rank_cfg_[ri].vram_kv_mib);
+            if (unclaimed_mib > 0)
+                RAD_INFO("card %d settled at %s free against %s. The split accounted for it: %lld "
+                         "MiB are what rank %d's weights could not use of what its KV pool did not "
+                         "need, on the `kv: rank %d ...` line above, and the rest is the `unusable` "
+                         "line of the VRAM budget.",
+                         r->device, humanb(got).c_str(), asked.c_str(), (long long)unclaimed_mib,
+                         r->index, r->index);
+            else
                 RAD_INFO("card %d settled at %s free against %s. The split accounted for it: "
                          "neither pool could address another byte, which is the `unusable` line of "
                          "the VRAM budget above.",
                          r->device, humanb(got).c_str(), asked.c_str());
-            else
-                RAD_WARN("card %d settled at %s free against %s, so %s is unused. On a model that "
-                         "does not fit in VRAM every unused GiB is weight that has to be moved "
-                         "instead of read, and that is decode step time.",
-                         r->device, humanb(got).c_str(), asked.c_str(),
-                         humanb(got - want).c_str());
         } else
             RAD_INFO("card %d settled at %s free, against %s",
                      r->device, humanb(got).c_str(), asked.c_str());
@@ -3314,17 +3637,12 @@ int Engine::dump() {
     Program& p = ranks_[0]->program;
     fputs(dump_graph_str(p, nullptr).c_str(), stdout);
     if (cfg_.debug_selection) fputs(rad_tools_registry().selection_table().c_str(), stdout);
-    /* A HOST miss is not a failure -- see miss_report(). The exit code answers "is there a
-     * hole a request can fall into", and a host miss is not one. NOR IS A DEVICE MISS WHOSE OP
-     * HAS A HOST KERNEL: the planner places that op on the host and pins its weights in the
-     * container's mapping, which is how a table too large to copy into VRAM is served at all. A
-     * hole is a band NEITHER domain resolved. */
-    std::set<std::pair<std::string, std::string>> no_host;
-    for (const Program::Miss& m : p.misses)
-        if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.op, m.span);
-    for (const Program::Miss& m : p.misses)
-        if (m.domain != RAD_DOMAIN_HOST && no_host.count(std::make_pair(m.op, m.span)))
-            return RAD_E_NOKERNEL;
+    /* The exit code answers "is there a hole a request can fall into", by the rule declare()
+     * refuses to serve on (Program::device_holes, miss_report()): a device band no kernel
+     * resolved, unless a host kernel stands in for an op whose weights the planner can place on
+     * the host. A host miss is not one. */
+    for (auto& r : ranks_)
+        if (!r->program.device_holes(device_is_host()).empty()) return RAD_E_NOKERNEL;
     return RAD_OK;
 }
 

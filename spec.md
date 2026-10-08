@@ -37,7 +37,8 @@ source. An engine you have to fork to change is not extensible; it just has a pa
 
 **In, v1:** continuous batching, paged KV, prefix caching, tensor parallel, speculative decoding,
 hybrid KV (full + sliding-window + linear-attention state in one model), weight placement across
-VRAM / RAM / SSD with runtime re-placement, an OpenAI-compatible server, a quantiser.
+VRAM / RAM / SSD with runtime re-placement, a server for OpenAI, Anthropic and llama-server
+clients, a quantiser.
 
 **Multimodal: pictures and video, on the Qwen plugins (§11).** The vision tower is declared by the
 language model's own architecture plugin, its embeddings travel in the step batch, and an image is
@@ -946,16 +947,13 @@ last-moment rescue. That is the trade, and it buys a run phase with no device ro
 
 ## 6. Memory and budgets
 
-Every pool is budgeted explicitly, and where the operator does not state a budget the engine
-derives one **from the card and prints every term of it**. There is still no profiling pass, no
-utilisation fraction and no inference about what the workload will be:
+Every pool is budgeted explicitly: the engine derives each budget **from the card and prints every
+term of it**, and the operator moves its inputs rather than stating a pool. There is no profiling
+pass, no utilisation fraction and no inference about what the workload will be:
 
 | | |
 |---|---|
 | `--gpu-headroom-mib` | VRAM left unclaimed on every card (default 96) |
-| `--expert-vs-cache-ratio` | weights vs KV split of what is claimed (default 0.75) |
-| `--vram-weights-mib` | the resident weight slab; 0 derives it from the card |
-| `--vram-kv-mib` | the paged KV pool; 0 derives it from the card |
 | `--host-pool-mib` | pinned host tier |
 | `--weights-disk-tier` | file tier for weights, read from the container; needs `O_DIRECT` |
 
@@ -974,7 +972,8 @@ and what is left is spent in **two steps**, because only one of the two is a tra
     claimable           31.19 GiB
     static weights       3.94 GiB   off the top: every rank's own shard, not a share of anything
     ------------------------------
-    elastic             27.25 GiB   what --expert-vs-cache-ratio divides
+    elastic             27.25 GiB   the experts keep what the host pool cannot hold; the cache takes the rest
+                                    and lends what no live request holds to the expert slab
       experts           26.18 GiB
       kv cache           1.08 GiB   a full cache for 8 sequences at 2048 tokens
     ==============================
@@ -985,9 +984,21 @@ and what is left is spent in **two steps**, because only one of the two is a tra
 projections, the norms, the embedding, the head — has to be resident for the model to run at a
 sensible speed at all, and under tensor parallel each rank already holds its own even share of
 them (declare runs per rank with every dimension divided, §9). Dividing the weights *as a whole*
-by a ratio would let `--expert-vs-cache-ratio 0.3` demote an attention projection to host memory
-to make room for a cache nothing will fill. So they come out whole first, and what remains is the
-one genuinely two-sided trade this engine has: the expert plane against the KV cache.
+would let the cache's side demote an attention projection to host memory to make room for blocks
+nothing will fill. So they come out whole first, and what remains is the one genuinely two-sided
+trade this engine has: the expert plane against the KV cache.
+
+**Where the cache lends, that trade has nothing to guess.** Under `--placement auto` or
+`expert_tiered`, without `--deterministic`, on a device with virtual memory management, the
+experts keep on the card exactly what the pinned host pool (`--host-pool-mib`) cannot hold, plus
+one expert unit of packing slack — they have nowhere else to be — and the cache takes the rest, up
+to what it could ever address. Every block no live request holds is lent back to the expert slab
+in place, so the cache is as large as the work needs at the moment and the experts have everything
+else, for a long-context server and a high-concurrency one alike. `--host-pool-mib` is what moves
+the split: a larger pool takes experts off the card and gives the cache more. The prefill staging
+region comes out of the cache's side. Without a lender a block the cache does not use would sit
+empty, so the experts come first and the cache keeps one max-length sequence. Either way the cache
+never gets less than that sequence.
 
 **Both sides are then capped at what they could use, and the slack crosses over.** The ceilings
 are upper bounds and not targets. An expert plane that is entirely resident has no use for another
@@ -1008,11 +1019,9 @@ What *is* a hard limit, and is still checked: the pool must hold **one** max-len
 context no single request can ever complete is a configuration error however much slack the pool
 has, because the API accepts that request and admission then refuses it.
 
-The trade between KV blocks and resident weights is real and workload-dependent — a long-context
-low-concurrency server and a short-context high-concurrency one want opposite splits — and stating
-it is still the operator's to do: `--vram-weights-mib` and `--vram-kv-mib` win outright wherever
-they are given, and nothing re-optimises a split that was stated. An engine that quietly
-re-optimises is an engine whose benchmarks do not reproduce.
+There is no flag that states either pool: the split is the resolver's, computed once from numbers
+that are all printed, and nothing re-optimises it afterwards. An engine that quietly re-optimises is
+an engine whose benchmarks do not reproduce.
 A fixed weight-slab budget also means dynamic re-placement (§5.4) never competes with the KV pool.
 The mover works inside its own slab and cannot evict a KV block to promote an expert.
 
@@ -1539,33 +1548,41 @@ its state was seen before or not, and compiling happens where the request is adm
 ## 14. Server
 
 `/v1/chat/completions` (streaming and not), `/v1/completions`, `/v1/models` and `/v1/models/:id`,
-a real `/v1/embeddings`, tool calls in and out, and a Prometheus `/metrics` endpoint with
+a real `/v1/embeddings`, tool calls in and out, logprobs, and a Prometheus `/metrics` endpoint with
 vLLM-compatible metric names so existing dashboards work unchanged.
+
+The other clients' own APIs are translated onto the same chat request rather than served by a
+second path: Anthropic's `/v1/messages`, OpenAI's `/v1/responses`, and llama-server's native
+`/completion` and `/infill`, with `/props` and `/apply-template` for the front-ends built against
+llama-server. A request field this server does not implement is ignored when it cannot change the
+output and refused by name when it would, unless it carries its off value (GUIDE §5.8).
 
 `/v1/messages` is the same generation in Anthropic's wire: the Anthropic Messages API, so a client
 that speaks it — Claude Code among them — runs against the engine with `ANTHROPIC_BASE_URL` pointed
 here and nothing else changed. The request is lowered to the OpenAI message shape this server
 already parses — tool_use to tool_calls, tool_result to a tool message, thinking to
-reasoning_content, system to a leading system message — and so goes through the same template,
-grammar and sampler as `/v1/chat/completions`; a request the template refuses is a 400 in the
-template's own words, in Anthropic's error envelope (`{"type":"error","error":{...}}`). The answer
-comes back as an Anthropic message: content blocks in the order the reply produced them, the
-`stop_reason` mapping (end_turn, tool_use, max_tokens, stop_sequence), and the usage split
-Anthropic keeps — `input_tokens` excluding what the cache supplied, `cache_read_input_tokens`
-apart. Streaming is Anthropic's event stream (message_start, content_block_* with indices over the
-whole message, message_delta, message_stop) rather than OpenAI's deltas and `[DONE]`. The
-`x-api-key` header is accepted alongside `Authorization: Bearer`, because that is the header the
-Anthropic clients send. A `system` message inside `messages` — the mid-conversation-system
-spelling — is an instruction at its position, not a preamble: the templates read a system
-message only where it leads, so it lowers to a user message there, in place, the system messages
-at the head of the conversation join the `system` field in the one leading block, and a
-conversation may end on a mid-conversation one. A few top-level fields the clients send are taken
-and not acted on, named as a
-decision rather than silently dropped: `metadata`, `service_tier`, `billing_headers`,
-`inference_geo_id`, `context_management` — which asks the server to edit the conversation's own
-history, and the client keeps its window with its own compaction — and `output_config`, the
-client's effort policy, which the sampler has no knob for; `cache_control` on the system,
-messages and tools is read and dropped.
+reasoning_content, the `system` field and the system messages at the head of the conversation to
+the one leading system block — and so goes through the same template, grammar and sampler as
+`/v1/chat/completions`; a request the template refuses is a 400 in the template's own words, in
+Anthropic's error envelope (`{"type":"error","error":{...}}`). The answer comes back as an
+Anthropic message: content blocks in the order the reply produced them, the `stop_reason` mapping
+(end_turn, tool_use, max_tokens, stop_sequence), and the usage split Anthropic keeps —
+`input_tokens` excluding what the cache supplied, `cache_read_input_tokens` apart. Streaming is
+Anthropic's event stream (message_start, content_block_* with indices over the whole message,
+message_delta, message_stop) rather than OpenAI's deltas and `[DONE]`. The `x-api-key` header is
+accepted alongside `Authorization: Bearer`, because that is the header the Anthropic clients send.
+A `system` message elsewhere in the conversation — the mid-conversation-system spelling — is an
+instruction at its position, not a preamble: the templates read a system message only where it
+leads, so it lowers to a user message there, in place, while the system messages at the head of
+the conversation join the `system` field in the one leading block, and a conversation may end on
+a mid-conversation one. `tool_choice` takes the string spellings beside the object one — `auto`,
+`none`, `any` (a forced tool call). `metadata.user_id` is the conversation's label on
+`/sessions`; the other top-level fields the clients send are taken and not acted on, named as a
+decision rather than silently dropped: `service_tier`, `billing_headers`, `inference_geo_id`,
+`context_management` — which asks the server to edit the conversation's own history, and the
+client keeps its window with its own compaction — and `output_config`, the client's effort policy,
+which the sampler has no knob for; `cache_control` on the system, messages and tools is read and
+dropped.
 
 Beside those, the operational set: `/health`, `/ping`, `/load`, `/version`, `/server_info`,
 `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`. Method spellings follow
@@ -1790,11 +1807,13 @@ out of that card's selection at load rather than failing at its first launch.
 `$RADIANCE_HOME` defaults to `share/radiance` under the install prefix, and is a search path of homes
 separated by `:`, the first winning; `architectures/`, `kernels/` and `quantizers/` under each are
 scanned at startup as one set. Kernel hierarchy is configured, not discovered — an ordered list
-(`--kernels`, or `RADIANCE_KERNELS`). A library named there takes that position, one present but
-unnamed loads after every named one, and a library that declares itself a reference implementation
-(`rad_plugin_reference`) sits below every unnamed one, because it matches every op and would
-otherwise shadow whatever ranked behind it. So adding a kernel library is dropping an `.so` in a
-home, and substituting one for another is naming it ahead of the other.
+(`--kernels`, or `RADIANCE_KERNELS`). A library named there takes that position, and one present but
+unnamed is not loaded: the list chooses the libraries as well as ordering them, because selection
+runs per domain and an order alone could not keep a library out of a domain the named ones leave
+empty. With no list every library found loads, and a library that declares itself a reference
+implementation (`rad_plugin_reference`) sits below every other, because it matches every op and
+would otherwise shadow whatever ranked behind it. So adding a kernel library is dropping an `.so`
+in a home, and substituting one for another is naming it ahead of the other.
 
 The plugins that ship are plugins like any other. Each directory builds inside the tree or on its
 own against an installed radiance through `find_package(radiance)` and the same `rad_add_plugin`, and

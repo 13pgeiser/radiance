@@ -6,6 +6,7 @@
  * (spec §6).
  */
 #include "rad_core.h"
+#include "format/rope_override.h"
 #include "sample/host_ref.h"
 #include "server/oai.h"
 
@@ -28,40 +29,45 @@ struct Flag {
     const char* help;
 };
 
+/* Built from kDraftWindowDefault, so the default is stated in one place. Defined before the table
+ * that points at it: the two are initialised in this order. */
+static const std::string g_draft_window_help =
+    std::string("fixed | adaptive: how many drafts each sequence carries. fixed drafts\n"
+                "                                    --num-speculative-tokens every step; adaptive makes that\n"
+                "                                    the ceiling and follows each sequence's acceptance and the\n"
+                "                                    measured step cost (a serial draft head only). Default ") +
+    draft_window_name(kDraftWindowDefault);
+
 static const Flag g_flags[] = {
-    { "--model",              "PATH",   "the .rad container, or a checkpoint served as it stands" },
+    { "--model",              "PATH",   "the .rad container, a checkpoint served as it stands, or a\n"
+                                        "Hugging Face repo id (owner/name), fetched before startup" },
+    { "--download-dir",       "DIR",    "where a repo id is fetched to; default\n"
+                                        "$XDG_CACHE_HOME/radiance/hf, else ~/.cache/radiance/hf" },
     { "--radiance-home",      "DIRS",   "where kernels/, architectures/ and quantizers/ live; several\n"
                                         "homes separated by ':' are searched in order, the first winning" },
-    { "--kernels",            "LIST",   "kernel plugin hierarchy, comma-separated, first wins" },
+    { "--kernels",            "LIST",   "the kernel libraries to use, comma-separated, first wins; unnamed ones are not loaded. Default: every library found" },
 
     { "--tp",                 "N",      "tensor-parallel ranks" },
     { "--tp-wire",            "MODE",   "cross-rank all-reduce payload: exact (default) or wht6, a\n"
-                                        "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 4,\n"
-                                        "none at 8" },
+                                        "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
+                                        "and 4, none at 8" },
     { "--tp-wire-min-kb",     "N",      "smallest all-reduce, in KiB, the lossy wire is used for" },
+    { "--p2p",                "MODE",   "how the collectives reach the other cards: auto (default)\n"
+                                        "asks the driver, on requires peer access and stops without\n"
+                                        "it, off exchanges through pinned host memory" },
     { "--max-num-batched-tokens", "N",  "the largest token count one step may carry" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
+    { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
+                                        "keys, no reconvert (docs/YARN.md); none: off" },
 
     { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 96)" },
-    /* THE FLAG THAT DECIDES WHETHER MULTI-TURN WORKS, which is more than the split it names.
-     * The KV side is not just concurrency: prefix caching holds a finished sequence's blocks
-     * so the next turn can reuse them, so when the pool cannot hold the LIVE SESSIONS the
-     * cache drops prefixes the next turn wanted and that turn re-prefills its whole context.
-     * At long contexts that is two orders of magnitude of time-to-first-token, bought back for
-     * a fraction of a percent of the decode step. See core/mem/prefix.h. */
-    { "--expert-vs-cache-ratio", "R",   "weights vs KV split of what is claimed (default "
-                                          "0.75). The KV side also holds cached prefixes, so "
-                                          "too little of it makes every agent turn re-prefill" },
-    { "--vram-weights-mib",   "N",      "the resident weight slab; 0 derives it from the card" },
-    { "--vram-kv-mib",        "N",      "the paged KV pool; 0 derives it from the card" },
     { "--kv-cache-dtype",     "T",      "bf16 | fp8 -- fp8 halves what a token of context costs" },
     { "--host-pool-mib",      "N",      "pinned host tier" },
-    { "--embedding-placement", "WHERE", "auto (default) | vram | ram: where the token embedding lives. ram\n"
-    "                                    keeps it in the pinned host pool, read over the link in place;\n"
-    "                                    auto keeps it on the card unless the KV cache could then not\n"
-    "                                    hold one --max-model-len sequence. disk is refused: the lookup\n"
-    "                                    writes the card's activations, which no host read can reach" },
+    { "--embedding-placement", "WHERE", "ram (default) | vram: where the token embedding lives. ram\n"
+    "                                    pins it in host memory beside --host-pool-mib, read over the\n"
+    "                                    link in place; by default a model whose output head reads the\n"
+    "                                    table, or a host without the memory, keeps it on the card" },
     { "--ngram-placement",    "WHERE",  "auto (default) | vram | ram | disk: where an n-gram\n"
     "                                    embedding table lives (Qwen3.8-Flash-Next: 47.7 GiB).\n"
     "                                    vram puts all of it on every card; ram copies it into\n"
@@ -89,13 +95,14 @@ static const Flag g_flags[] = {
     "                                    this does NOT make the engine bit-reproducible across\n"
     "                                    batch positions -- see spec §19" },
     { "--checkpoint-interval","N",      "linear-attention state checkpoint interval, in tokens" },
-    /* TOTAL, NOT PER SEQUENCE. `ck_free_` is one global free list of N slots handed out by
-     * pop_back (core/mem/kv.cpp), so an operator reading "per sequence" and setting 2 gets
+    /* TOTAL, NOT PER SEQUENCE. The snapshot store is one pool of N slots for the whole server
+     * (KVManager::set_checkpoint_store), so an operator reading "per sequence" and setting 2 gets
      * 2 for the whole server rather than 2 x --max-num-seqs. At the default 8 slots and
      * 8 sequences that is one snapshot a sequence, which is what an append-only chat wants --
      * the next turn's hit lands at the end of the last one. */
     { "--checkpoint-slots",   "N",      "linear-state snapshots retained IN TOTAL (not "
-                                          "per sequence); compare against --max-num-seqs" },
+                                          "per sequence), in pinned host memory; compare "
+                                          "against --max-num-seqs" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--checkpoint-policy",  "NAME",   "which snapshots a session retains: geometric-backoff "
                                         "(default), tip-only, keep-all" },
@@ -103,6 +110,7 @@ static const Flag g_flags[] = {
     { "--num-speculative-tokens", "N",  "speculative window; 0 disables. Default `auto`: the drafter's\n"
     "                                    own operating point, which the plugin states. A container\n"
     "                                    with no draft head is unaffected -- auto resolves to 0." },
+    { "--draft-window",       "MODE",   g_draft_window_help.c_str() },
     { "--draft-model",        "PATH",   "NOT IMPLEMENTED -- merge the drafter at convert time" },
 
     { "--host",               "ADDR",   "listen address" },
@@ -128,6 +136,10 @@ static const Flag g_flags[] = {
     "                                    set is the template's: Qwen3.8 takes xhigh|medium|low and defaults\n"
     "                                    to xhigh, which on a short task can spend the whole token budget\n"
     "                                    inside <think> and answer nothing. \"none\" turns thinking off" },
+    { "--reasoning-effort-map", "MAP",  "FROM=TO[,FROM=TO...]: a `reasoning_effort` a request sends, replaced before\n"
+    "                                    the chat template sees it -- high=xhigh lets a client that always sends\n"
+    "                                    OpenAI's top level reach Qwen3.8's. TO is checked against the template at\n"
+    "                                    startup; none and minimal turn thinking off. Repeatable" },
     { "--thinking-token-budget", "N",   "default `thinking_token_budget` for chat requests that do not set one: at\n"
     "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"
     "                                    so a client's max_tokens is not spent on reasoning alone. Unset is no\n"
@@ -180,7 +192,10 @@ static const Flag g_flags[] = {
     { "--video-fps",          "F",      "frames sampled per second of video" },
     { "--video-min-frames",   "N",      "the fewest frames sampled from a video" },
     { "--video-max-frames",   "N",      "the most frames sampled from a video" },
-    { "--video-max-frame-tokens", "N",  "the most prompt tokens one video frame may become; 0 is no cap" },
+    { "--video-max-frame-tokens", "N",  "the most prompt tokens one video frame may become; 0 is no cap (a token\n"
+    "                                    budget processor -- Gemma 4's -- takes 70, 140, 280, 560 or 1120)" },
+    { "--image-tokens",       "N",      "a token-budget processor's image budget (Gemma 4: 70, 140, 280, 560, 1120;\n"
+    "                                    default the container's); a request's `image_tokens` overrides it" },
     { "--max-source-pixels",  "N",      "the largest image or video frame the decoder accepts, before any resize\n"
     "                                    (default 67108864). The media flags above default to what the container\n"
     "                                    states, and do nothing for a model that takes no media" },
@@ -211,10 +226,19 @@ static const Flag g_flags[] = {
 
 void config_usage(const char* argv0) {
     fprintf(stderr, "usage: %s --model FILE [options]\n\n", argv0);
+    /* A help text's continuation lines start under its first line, whatever indentation the
+     * string itself carries. */
     for (const Flag& f : g_flags) {
         char left[64];
         snprintf(left, sizeof left, "%s%s%s", f.name, f.arg ? " " : "", f.arg ? f.arg : "");
-        fprintf(stderr, "  %-32s %s\n", left, f.help);
+        std::string help;
+        for (const char* p = f.help; *p; ++p) {
+            help += *p;
+            if (*p != '\n') continue;
+            help.append(35, ' ');
+            while (p[1] == ' ') ++p;
+        }
+        fprintf(stderr, "  %-32s %s\n", left, help.c_str());
     }
     fprintf(stderr,
         "\nEvery pool is budgeted explicitly. The trade between KV blocks and resident weights\n"
@@ -361,6 +385,7 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("-v"))                      log_set_level(Log::Debug);
         else if (S("-vv"))                     log_set_level(Log::Trace);
         else if (S("--model"))                 { if (!(v = need(i))) return RAD_E_INVAL; c->model = v; }
+        else if (S("--download-dir"))          { if (!(v = need(i))) return RAD_E_INVAL; c->download_dir = v; }
         else if (S("--radiance-home"))         { if (!(v = need(i))) return RAD_E_INVAL; c->radiance_home = v; }
         else if (S("--kernels"))               { if (!(v = need(i))) return RAD_E_INVAL; c->kernel_hierarchy = split_commas(v); }
         else if (S("--tp"))                    { if (!(v = need(i))) return RAD_E_INVAL; c->tp = atoi(v); }
@@ -370,12 +395,39 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!std::strcmp(v, "wht6"))  c->tp_wire_exact = 0;
             else { RAD_ERR("--tp-wire takes exact or wht6, not '%s'", v); return RAD_E_INVAL; }
         }
+        else if (S("--p2p")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "auto")) c->p2p = RAD_P2P_AUTO;
+            else if (!std::strcmp(v, "on"))   c->p2p = RAD_P2P_ON;
+            else if (!std::strcmp(v, "off"))  c->p2p = RAD_P2P_OFF;
+            else { RAD_ERR("--p2p takes auto, on or off, not '%s'", v); return RAD_E_INVAL; }
+        }
         else if (S("--tp-wire-min-kb"))        { if (!(v = need(i))) return RAD_E_INVAL; c->tp_wire_min_kb = atoll(v); }
         else if (S("--max-num-batched-tokens")){ if (!(v = need(i))) return RAD_E_INVAL; c->max_tok = atoll(v); }
         else if (S("--max-num-seqs"))          { if (!(v = need(i))) return RAD_E_INVAL; c->max_seqs = atoll(v); }
         else if (S("--max-model-len"))         { if (!(v = need(i))) return RAD_E_INVAL; c->max_ctx = atoll(v); }
-        else if (S("--vram-weights-mib"))      { if (!(v = need(i))) return RAD_E_INVAL; c->vram_weights_mib = atoll(v); }
-        else if (S("--vram-kv-mib"))           { if (!(v = need(i))) return RAD_E_INVAL; c->vram_kv_mib = atoll(v); }
+        else if (S("--rope-scaling")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            /* Checked here, so a typo is a refusal at the command line and not a model served
+             * with its trained rotary at a length it cannot reach. */
+            RopeSpec rs;
+            if (!rope_spec_parse(v, &rs) || rs.kind == RopeSpec::Keep) {
+                RAD_ERR("--rope-scaling takes yarn:FACTOR (above 1) with an optional :ORIG trained "
+                        "length, or none -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->rope_scaling = v;
+        }
+        /* THE TWO POOLS ARE THE BUDGET RESOLVER'S, always (core/mem/vram_budget.h). A launch
+         * line that tries to size them is told which flags move the split, rather than "unknown
+         * option". */
+        else if (S("--vram-weights-mib") || S("--vram-kv-mib")) {
+            RAD_ERR("%s was removed: the card is split between the weights and the cache from what "
+                    "the model needs. --gpu-headroom-mib takes card space away, --max-model-len and "
+                    "--max-num-seqs bound the cache, and --host-pool-mib decides which experts stay "
+                    "on the card", a.c_str());
+            return RAD_E_INVAL;
+        }
         /* --gpu-headroom takes the short name too: it is the flag an operator reaches for and
          * "-mib" is the unit, which every other size flag in this list also spells out. Both
          * parse to the same field. */
@@ -389,26 +441,25 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->kv_cache_dtype = v;
         }
-        else if (S("--expert-vs-cache-ratio")) {
-            if (!(v = need(i))) return RAD_E_INVAL;
-            c->expert_cache_ratio = atof(v);
-            if (!(c->expert_cache_ratio > 0.0 && c->expert_cache_ratio < 1.0)) {
-                RAD_ERR("--expert-vs-cache-ratio is the WEIGHTS share of what is claimed and must "
-                        "be strictly between 0 and 1, not '%s'. 0.75 gives three quarters to "
-                        "weights and a quarter to the KV cache.", v);
-                return RAD_E_INVAL;
-            }
-        }
         else if (S("--host-pool-mib"))         { if (!(v = need(i))) return RAD_E_INVAL; c->host_pool_mib = atoll(v); }
         else if (S("--embedding-placement") || S("--ngram-placement")) {
             const bool emb = S("--embedding-placement");
             if (!(v = need(i))) return RAD_E_INVAL;
             TablePlacement p;
-            if (!parse_table_placement(v, &p)) {
+            /* The embedding has two tiers: its lookup writes activations the card reads, which a
+             * host kernel reading the container cannot reach, so there is no disk -- and with
+             * ram the default wherever it can be honoured, nothing left for auto to choose. */
+            if (emb && (!parse_table_placement(v, &p) ||
+                        (p != TablePlacement::Ram && p != TablePlacement::Vram))) {
+                RAD_ERR("--embedding-placement takes ram or vram, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            if (!emb && !parse_table_placement(v, &p)) {
                 RAD_ERR("%s takes auto, vram, ram or disk, not '%s'", a.c_str(), v);
                 return RAD_E_INVAL;
             }
             (emb ? c->embedding_placement : c->ngram_placement) = p;
+            if (emb) c->embedding_placement_given = true;
         }
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-host-mib"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_host_mib = atoll(v); }
@@ -444,6 +495,15 @@ int config_parse(int argc, char** argv, Config* c) {
             if (std::strcmp(v, "auto") && c->n_spec < 0) {
                 RAD_ERR("--num-speculative-tokens takes auto or a depth >= 0 (0 turns speculation "
                         "off), not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--draft-window")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "fixed"))    c->draft_window = DraftWindow::Fixed;
+            else if (!std::strcmp(v, "adaptive")) c->draft_window = DraftWindow::Adaptive;
+            else {
+                RAD_ERR("--draft-window takes fixed or adaptive, not '%s'", v);
                 return RAD_E_INVAL;
             }
         }
@@ -488,6 +548,24 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--reasoning-effort"))      { if (!(v = need(i))) return RAD_E_INVAL;
                                                  c->reasoning_effort = v; }
+        else if (S("--reasoning-effort-map"))  {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            const std::string all = v;
+            size_t at = 0;
+            while (at <= all.size()) {
+                const size_t end = std::min(all.find(',', at), all.size());
+                const std::string pair = all.substr(at, end - at);
+                const size_t eq = pair.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 == pair.size() ||
+                    pair.find('=', eq + 1) != std::string::npos) {
+                    RAD_ERR("--reasoning-effort-map takes FROM=TO pairs separated by commas, "
+                            "not '%s'", pair.c_str());
+                    return RAD_E_INVAL;
+                }
+                c->reasoning_effort_map[pair.substr(0, eq)] = pair.substr(eq + 1);
+                at = end + 1;
+            }
+        }
         else if (S("--thinking-token-budget")) { if (!(v = need(i)) ||
                                                      !parse_int(a.c_str(), v, 0, INT32_MAX,
                                                                 &c->thinking_token_budget))
@@ -633,6 +711,12 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!(d > 0.0)) { RAD_ERR("--video-fps must be > 0, not '%s'", v); return RAD_E_INVAL; }
             c->video_fps = d;
         }
+        else if (S("--image-tokens")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            int64_t n = 0;
+            if (!parse_int(a.c_str(), v, 1, INT32_MAX, &n)) return RAD_E_INVAL;
+            c->image_tokens = (int32_t)n;
+        }
         else if (S("--video-min-frames") || S("--video-max-frames") || S("--video-max-frame-tokens")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             int64_t n = 0;
@@ -678,12 +762,12 @@ int config_parse(int argc, char** argv, Config* c) {
      * rank the one that IS installed behind the reference implementation, which matches every op
      * and would answer for all of them.
      *
-     * An empty hierarchy is not "no order". The loader orders what it finds: everything named by
-     * --kernels or RADIANCE_KERNELS first, then every other plugin, then the reference library
-     * last by construction because it matches anything (core/plugin/loader.cpp). So dropping a
-     * kernel library into $RADIANCE_HOME/kernels is enough to be used, on any card, with no
-     * configuration -- and naming one ahead of another is what settles a tie between two that
-     * both serve an op. */
+     * An empty hierarchy is not "no order". The loader loads everything it finds and orders it,
+     * the reference library last by construction because it matches anything
+     * (core/plugin/loader.cpp). So dropping a kernel library into $RADIANCE_HOME/kernels is
+     * enough to be used, on any card, with no configuration. A list names the libraries to use:
+     * only those load, in its order, so naming one ahead of another settles a tie between two that
+     * both serve an op and leaving one out keeps it out. */
     if (c->model.empty()) {
         RAD_ERR("--model is required");
         return RAD_E_INVAL;

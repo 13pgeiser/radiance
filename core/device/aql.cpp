@@ -57,6 +57,7 @@
 #include <cstring>
 #include <memory>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <new>
@@ -563,6 +564,14 @@ void on_queue_error(hsa_status_t st, hsa_queue_t*, void* data) {
  * Nothing on the step path takes that long, so a wait that does is a queue stuck on a packet --
  * a barrier on a signal nothing will decrement, or a kernel that faulted without a report -- and
  * the packet at the read index is the answer. */
+/* Every queue's read index, summed: it only grows, so an unchanged sum is "no queue moved". */
+uint64_t read_progress() {
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    uint64_t n = 0;
+    for (Stream* s : G().streams) n += hsa_queue_load_read_index_scacquire(s->q);
+    return n;
+}
+
 void dump_queues(const char* where) {
     std::lock_guard<std::mutex> lk(G().streams_mu);
     RAD_ERR("device: %s has waited 5 s; the queues:", where);
@@ -599,22 +608,40 @@ void dump_queues(const char* where) {
 constexpr uint32_t kStallMs = 5000;
 
 /* A spin that notices when it has gone on too long. Checked every 64k iterations, so the clock
- * is read a few thousand times a second at most. */
+ * is read a few thousand times a second at most.
+ *
+ * SLOW OR STUCK: the dump alone cannot say. A long prefill at a deep context can hold one wait past
+ * five seconds while the queue drains packet after packet, and a hung kernel holds it with the
+ * read index frozen. So the read indices are noted with the dump and looked at once more a stall
+ * period later: advanced is a long wait, unchanged is a queue the GPU is not running. */
 struct Stall {
     const char* where;
     uint32_t n = 0;
-    bool told = false;
+    int told = 0;                 /* 0 nothing said, 1 the dump, 2 the verdict */
+    uint64_t progress = 0;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     explicit Stall(const char* w) : where(w) {}
     void tick() {
-        if (told || (++n & 0xffff)) return;
+        if (told == 2 || (++n & 0xffff)) return;
         check();
     }
     /* Every call, for a loop that sleeps between calls and so makes few of them. */
     void check() {
-        if (!told && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(kStallMs)) {
-            told = true;
+        if (told == 2) return;
+        const auto waited = std::chrono::steady_clock::now() - t0;
+        if (told == 0 && waited > std::chrono::milliseconds(kStallMs)) {
+            told = 1;
+            progress = read_progress();
             dump_queues(where);
+        } else if (told == 1 && waited > std::chrono::milliseconds(2 * kStallMs)) {
+            told = 2;
+            if (read_progress() != progress)
+                RAD_WARN("device: the queues advanced in the %u s since; %s is long, not stuck",
+                         kStallMs / 1000, where);
+            else
+                RAD_ERR("device: no queue has advanced in the %u s since: the GPU is not running "
+                        "the packet named above -- a hung kernel, or a queue the driver evicted and "
+                        "could not restore (amdgpu cwsr_enable=0 is one cause)", kStallMs / 1000);
         }
     }
 };
@@ -1023,10 +1050,15 @@ void loc_keep(const void* host_base, size_t bytes, intptr_t shift, uint64_t owne
     h.gen = gen;
 }
 
-/* The host ranges this backend pinned itself (see "pinned host memory, in pieces"): base ->
- * length, ordered so an inner address finds its range. */
+/* The host ranges this backend pinned itself (see "pinned host memory, in pieces"), by base,
+ * ordered so an inner address finds its range. `pool` is the host-pool allocation the range sits
+ * in when it was not locked in pieces, and null when it was. */
+struct Pinned {
+    int64_t len = 0;
+    void* pool = nullptr;
+};
 std::mutex g_pinned_mu;
-std::map<uintptr_t, int64_t> g_pinned;
+std::map<uintptr_t, Pinned> g_pinned;
 
 bool pinned_range(const void* p, uintptr_t* lo, int64_t* len) {
     const uintptr_t a = (uintptr_t)p;
@@ -1034,9 +1066,9 @@ bool pinned_range(const void* p, uintptr_t* lo, int64_t* len) {
     auto it = g_pinned.upper_bound(a);
     if (it == g_pinned.begin()) return false;
     --it;
-    if (a - it->first >= (uintptr_t)it->second) return false;
+    if (a - it->first >= (uintptr_t)it->second.len) return false;
     if (lo) *lo = it->first;
-    if (len) *len = it->second;
+    if (len) *len = it->second.len;
     return true;
 }
 
@@ -2040,10 +2072,31 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
  * of one reservation are consecutive on the card too. Each piece is checked rather than assumed,
  * because the pools, the mover and the activation arena all hand a kernel base + offset.
  *
- * What hipHostMalloc does besides the pin is kept, so the pages are the same pages: shared
- * anonymous memory, huge pages advised from 2 MiB up, a preferred NUMA node that is the one
- * nearest the current card (ROCr allocates from that node's pool), fine-grained coherence (the
- * pool locked to), and access from every card.
+ * THAT TAKES THE KERNEL DRIVER'S SVM API, AND WITHOUT IT THE RANGE IS ONE ALLOCATION OF THE HOST
+ * POOL. A lock lands at its host address because ROCr's thunk registers the range through the
+ * KFD's SVM API, which maps a range where it is. A driver that does not offer it -- amdgpu could
+ * not register the card's memory with HMM, seen in a KVM guest with both cards passed through --
+ * gets a userptr buffer object instead, at an address the thunk's own aperture hands out: below
+ * the host address, and each piece a guard page away from the one before, so the pieces are
+ * neither where the host has them nor next to each other on the card. hsa_amd_vmem cannot join
+ * them (ROCm 7.2 refuses a vmem handle on the host pool). The host pool's own allocation can: the
+ * thunk maps it for the CPU at the address the aperture gave the cards. It is one buffer object,
+ * as hipHostMalloc made before the pieces, so a host whose IOMMU refuses a large pin AND whose
+ * driver has no SVM API has no large pinned range at all; the refusal names both. Which path a
+ * process takes is the runtime's HSA_AMD_SYSTEM_INFO_SVM_SUPPORTED, the same capability the thunk
+ * decides by, and the log says it once.
+ *
+ * What hipHostMalloc does besides the pin is kept: huge pages advised from 2 MiB up, a preferred
+ * NUMA node that is the one nearest the current card (ROCr allocates from that node's pool),
+ * fine-grained coherence (the pool locked to), and access from every card. The memory is PRIVATE
+ * anonymous memory and not hipHostMalloc's shared kind, because the advice is only as good as the
+ * policy behind it: shared anonymous memory is shmem, whose huge pages follow
+ * transparent_hugepage/shmem_enabled, `never` on stock Ubuntu, so the pool got 4 KiB pages there
+ * whatever it advised. Private memory follows transparent_hugepage/enabled, `madvise` on the same
+ * hosts. Where an IOMMU translates the cards' reads (Intel VT-d, which these pieces exist for) each
+ * page is a translation of its own, and a pool streamed from at 4 KiB measured 10-21% slower
+ * prefill on such a host. MADV_DONTFORK keeps the range out of any child: a private range
+ * a card has pinned is copied whole into a forked child, where it is of no use.
  *
  * kPinPiece is a power of two well under the failing size. The cost is one buffer object per piece
  * per card: a few dozen for the largest pools. */
@@ -2088,18 +2141,82 @@ void prefer_numa_node(void* p, int64_t len, int node) {
                  std::strerror(errno));
 }
 
+/* TRANSPARENT HUGE PAGES TURNED OFF leave every pinned range at 4 KiB pages whatever it advises:
+ * said once, because on a host whose IOMMU translates the cards' reads that is a slower stream
+ * from the host pool and nothing else on the log points at it. */
+void warn_if_no_huge_pages() {
+    static std::atomic<bool> said{false};
+    if (said.exchange(true)) return;
+    std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string mode;
+    if (!std::getline(f, mode) || mode.find("[never]") == std::string::npos) return;
+    RAD_WARN("device: transparent huge pages are off (/sys/kernel/mm/transparent_hugepage/enabled "
+             "is never), so pinned host memory gets 4 KiB pages; where an IOMMU translates the "
+             "cards' reads, streaming from the host pool is slower. 'madvise' gives the pinned "
+             "ranges huge pages and nothing else.");
+}
+
 const char* hsa_why(hsa_status_t st) {
     const char* m = nullptr;
     return hsa_status_string(st, &m) == HSA_STATUS_SUCCESS && m ? m : "unknown HSA status";
 }
 
+/* Whether every card's driver offers the SVM API, so that a locked piece is mapped in place. */
+bool svm_in_place() {
+    static const bool on = [] {
+        bool svm = false;
+        if (hsa_system_get_info((hsa_system_info_t)HSA_AMD_SYSTEM_INFO_SVM_SUPPORTED, &svm) !=
+            HSA_STATUS_SUCCESS)
+            svm = false;
+        if (!svm)
+            RAD_INFO("device: the kernel driver offers no SVM API, so a pinned host range is one "
+                     "allocation of the host pool rather than locked in pieces of %s",
+                     humanb(kPinPiece).c_str());
+        return svm;
+    }();
+    return on;
+}
+
+/* The range as one allocation of the host pool, for a driver without the SVM API. The pool
+ * aligns only a buffer's end to 2 MiB, so one alignment more is asked for and the base rounded
+ * up inside it. */
+void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
+    const int64_t align = RAD_ALIGN_POOL;
+    const int64_t len = align_up(bytes, 4096);
+    const int64_t ask = align_up(len, align) + align;
+    void* q = nullptr;
+    hsa_status_t st = hsa_amd_memory_pool_allocate(G().host_fine, (size_t)ask, 0, &q);
+    if (st != HSA_STATUS_SUCCESS) {
+        device_set_error("rad_dev_alloc(%s): the kernel driver offers no SVM API, so a pinned "
+                         "range has to be one allocation of the host pool (locked pieces would "
+                         "land apart on the cards), and the pool refused %s: %s",
+                         humanb(bytes).c_str(), humanb(ask).c_str(), hsa_why(st));
+        return nullptr;
+    }
+    st = hsa_amd_agents_allow_access((uint32_t)cards.size(), cards.data(), nullptr, q);
+    if (st != HSA_STATUS_SUCCESS) {
+        device_set_error("rad_dev_alloc(%s): giving the cards access to the host-pool range: %s",
+                         humanb(bytes).c_str(), hsa_why(st));
+        (void)hsa_amd_memory_pool_free(q);
+        return nullptr;
+    }
+    char* const p = (char*)(((uintptr_t)q + (uintptr_t)align - 1) & ~((uintptr_t)align - 1));
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    g_pinned.emplace((uintptr_t)p, Pinned{len, q});
+    return p;
+}
+
 void* pin_pieces(int64_t bytes) {
+    std::vector<hsa_agent_t> cards;
+    for (const Dev& d : G().dev) cards.push_back(d.agent);
+    if (!svm_in_place()) return pin_whole(bytes, cards);
+
     const int64_t align = RAD_ALIGN_POOL;
     const int64_t len = align_up(bytes, 4096);
     /* One alignment over, trimmed at both ends, so the range starts on a 2 MiB boundary: a pool's
      * fixed-stride slots inherit its base alignment, and a huge page needs it. */
     void* m = ::mmap(nullptr, (size_t)(len + align), PROT_READ | PROT_WRITE,
-                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) {
         device_set_error("rad_dev_alloc(%s): mmap: %s", humanb(bytes).c_str(), std::strerror(errno));
         return nullptr;
@@ -2111,10 +2228,12 @@ void* pin_pieces(int64_t bytes) {
     char* const p = (char*)at;
 
     prefer_numa_node(p, len, current_card_numa_node());
-    if (len >= ((int64_t)2 << 20)) ::madvise(p, (size_t)len, MADV_HUGEPAGE);
+    if (len >= ((int64_t)2 << 20)) {
+        ::madvise(p, (size_t)len, MADV_HUGEPAGE);
+        warn_if_no_huge_pages();
+    }
+    (void)::madvise(p, (size_t)len, MADV_DONTFORK);
 
-    std::vector<hsa_agent_t> cards;
-    for (const Dev& d : G().dev) cards.push_back(d.agent);
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
     int done = 0;
     for (; done < pieces; ++done) {
@@ -2133,7 +2252,9 @@ void* pin_pieces(int64_t bytes) {
         if (on_card != p + off) {
             ++done;
             device_set_error("rad_dev_alloc(%s): piece %d of %d is mapped on the cards at %p, not "
-                             "at its host address %p, so the pieces are not one range there",
+                             "at its host address %p, so the pieces are not one range there, "
+                             "although the kernel driver reports the SVM API that maps a lock in "
+                             "place",
                              humanb(bytes).c_str(), done, pieces, on_card, (void*)(p + off));
             break;
         }
@@ -2144,12 +2265,12 @@ void* pin_pieces(int64_t bytes) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lk(g_pinned_mu);
-    g_pinned.emplace((uintptr_t)p, len);
+    g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr});
     return p;
 }
 
 void unpin_pieces(void* p) {
-    int64_t len = 0;
+    Pinned r;
     {
         std::lock_guard<std::mutex> lk(g_pinned_mu);
         auto it = g_pinned.find((uintptr_t)p);
@@ -2158,9 +2279,16 @@ void unpin_pieces(void* p) {
                      "leaked rather than unpinned", p);
             return;
         }
-        len = it->second;
+        r = it->second;
         g_pinned.erase(it);
     }
+    if (r.pool) {
+        const hsa_status_t st = hsa_amd_memory_pool_free(r.pool);
+        if (st != HSA_STATUS_SUCCESS)
+            RAD_WARN("device: freeing pinned host-pool range %p: %s", r.pool, hsa_why(st));
+        return;
+    }
+    const int64_t len = r.len;
     for (int64_t off = 0; off < len; off += kPinPiece) {
         const hsa_status_t st = hsa_amd_memory_unlock((char*)p + off);
         if (st != HSA_STATUS_SUCCESS)
@@ -2241,6 +2369,8 @@ int a_code_runs(size_t from, size_t to, int device, char* why, int cap) {
 DeviceBackend g_aql;
 
 }  // namespace
+
+size_t aql_code_registered(void) { return a_code_mark(); }
 
 const DeviceBackend* aql_backend_if_present(void) {
     static const DeviceBackend* b = []() -> const DeviceBackend* {

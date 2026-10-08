@@ -73,6 +73,10 @@ struct StepEntry {
     bool    draft_out = false;
     bool    is_prefill = false;
     bool    produces_token = false;   /* this entry's last token is the sequence's last */
+    /* ITS DRAFTS CAME FROM PROMPT LOOKUP, not from the declared drafter. Their outcome is counted
+     * in the reported acceptance like any other, and kept out of the adaptive window's estimate,
+     * which describes the draft head (DraftController, draft.h). */
+    bool    ngram = false;
     /* A DEVICE ROW: the card fills its tokens, positions, rollback count and slots from the slot's
      * StepSlot before the pass runs (advance.h), and what the host staged for them is replaced.
      * `ctx_len` is then an upper bound, which is what the host-side ceilings read. The other three
@@ -164,9 +168,11 @@ public:
         const mm::Item* item = nullptr;
         int32_t         seg0 = 0, n_seg = 0;
     };
-    const RadBatch* build_encoder(const std::vector<EncoderPart>& parts, int step);
+    /* `enc` is the encoder the pass runs: its patch width, pass size and merge bound the parts,
+     * and its modalities are RadBatch::enc. */
+    const RadBatch* build_encoder(const std::vector<EncoderPart>& parts, int step,
+                                  const RadEncoderDecl& enc);
     bool    has_encoder() const { return mm_on_; }
-    int64_t encoder_patches() const { return enc_patches_; }
 
 
 private:
@@ -362,9 +368,10 @@ private:
     uint16_t*              mm_host_ = nullptr;
     RadEvent               mm_ev_ = nullptr;
     bool                   mm_ev_live_ = false;
-    /* ...and the encoder's inputs: patches, their coordinates and the segment boundaries, the
-     * largest pass the plugin declared. One copy a rank, since each runs the tower itself. */
-    int64_t                enc_patches_ = 0, enc_dim_ = 0, enc_segs_ = 0;
+    /* ...and the encoders' inputs: patches, their coordinates and the segment boundaries, sized
+     * for the larger of the passes the plugin declared (a vision tower's and an audio encoder's
+     * run one at a time and share it). One copy a rank, since each runs the tower itself. */
+    int64_t                enc_patches_ = 0, enc_pix_elems_ = 0, enc_segs_ = 0;
     std::vector<void*>     enc_pix_dev_, enc_coord_dev_, enc_cu_dev_;
     uint16_t*              enc_pix_host_ = nullptr;
     int32_t*               enc_coord_host_ = nullptr;

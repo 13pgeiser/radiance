@@ -130,6 +130,8 @@ void Metrics::sample(const SchedMetrics& m) {
     g_waiting_.set((double)m.waiting);
     g_preempted_.set((double)m.preempted);
     g_kv_util_.set(m.kv_util);
+    g_kv_max_tokens_.set((double)m.kv_tokens_max);
+    g_kv_max_bytes_.set((double)m.kv_bytes_carved);
     g_prefix_hit_.set(m.prefix_hit_rate);
     g_prefill_tps_.set(m.prefill_tps);
     g_decode_tps_.set(m.decode_tps);
@@ -138,11 +140,23 @@ void Metrics::sample(const SchedMetrics& m) {
     for (int j = 0; j < seen; ++j) {
         const int64_t r = m.draft_pos_reached[j];
         g_draft_pos_reached_[j].set((double)r);
+        g_draft_pos_accepted_[j].set((double)m.draft_pos_accepted[j]);
         g_draft_pos_[j].set(r ? (double)m.draft_pos_accepted[j] / (double)r : 0.0);
     }
     /* Published after the gauges it bounds, so a concurrent render never lists a position whose
      * gauge has not been written yet. */
     draft_pos_seen_.store(seen, std::memory_order_release);
+    if (m.draft_adaptive) {
+        g_draft_depth_adapt_.set(m.draft_depth_adaptive);
+        int top = 0;
+        for (int d = 1; d <= (int)MAX_DRAFT_POS; ++d) {
+            g_draft_vdepth_[d].set((double)m.draft_verify_depth[d]);
+            if (m.draft_verify_depth[d] > 0) top = d;
+        }
+        /* After the gauges, for the reason above. */
+        draft_vdepth_top_.store(top, std::memory_order_release);
+        draft_adapt_on_.store(true, std::memory_order_release);
+    }
     c_preemptions_.inc(std::max(0.0, (double)m.preemptions - c_preemptions_.get()));
     c_steps_.inc(std::max(0.0, (double)m.steps - c_steps_.get()));
     c_steps_prefill_.inc(std::max(0.0, (double)m.steps_prefill - c_steps_prefill_.get()));
@@ -158,6 +172,9 @@ void Metrics::sample(const SchedMetrics& m) {
     c_decode_tokens_.inc(std::max(0.0, (double)m.decode_tokens - c_decode_tokens_.get()));
     c_draft_tokens_.inc(std::max(0.0, (double)m.draft_tokens - c_draft_tokens_.get()));
     c_draft_accepted_.inc(std::max(0.0, (double)m.draft_accepted - c_draft_accepted_.get()));
+    c_draft_refills_.inc(std::max(0.0, (double)m.draft_refills - c_draft_refills_.get()));
+    c_draft_refill_tokens_.inc(
+        std::max(0.0, (double)m.draft_refill_tokens - c_draft_refill_tokens_.get()));
     c_attn_cached_.inc(std::max(0.0, (double)m.attn_cached_tokens - c_attn_cached_.get()));
     c_linear_cached_.inc(std::max(0.0, (double)m.linear_cached_tokens - c_linear_cached_.get()));
     c_checkpoints_.inc(std::max(0.0, (double)m.checkpoints_written - c_checkpoints_.get()));
@@ -239,6 +256,12 @@ std::string Metrics::render() const {
             "GPU KV-cache usage. 1 means 100 percent usage.", L, g_kv_util_.get());
     w.gauge("vllm:kv_cache_usage_perc",
             "KV-cache usage. 1 means 100 percent usage.", L, g_kv_util_.get());
+    w.gauge("radiance:kv_cache_max_tokens",
+            "Tokens of context the KV cache holds with every block it lends the experts taken "
+            "back.", L, g_kv_max_tokens_.get());
+    w.gauge("radiance:kv_cache_max_bytes",
+            "VRAM the KV cache holds with every block it lends the experts taken back, one card.",
+            L, g_kv_max_bytes_.get());
     w.gauge("vllm:gpu_prefix_cache_hit_rate",
             "GPU prefix cache block hit rate.", L, g_prefix_hit_.get());
 
@@ -337,6 +360,12 @@ std::string Metrics::render() const {
     w.counter("radiance:draft_accepted_total",
               "Speculative tokens accepted; the pair the acceptance ratio is computed from.",
               L, c_draft_accepted_.get());
+    w.counter("radiance:draft_refills_total",
+              "Prefix hits ended a drafter window early so a windowed block drafter has context.",
+              L, c_draft_refills_.get());
+    w.counter("radiance:draft_refill_tokens_total",
+              "Cached prompt tokens those hits gave back to be recomputed.",
+              L, c_draft_refill_tokens_.get());
 
     /* PREFIX CACHING, DECOUPLED (spec §7.3). vllm:gpu_prefix_cache_hit_rate is the ATTENTION one,
      * because that is what vLLM's single number has always meant. The linear side hits at a
@@ -365,7 +394,9 @@ std::string Metrics::render() const {
     /* CONDITIONAL, per draft position: of the verifies that reached position j -- every earlier
      * one accepted -- the fraction that took j as well. The pooled ratio above cannot tell a
      * drafter that decays from one whose later rounds are broken; these can, and the companion
-     * `_reached_total` says how much evidence each position carries. */
+     * `_reached_total` says how much evidence each position carries. `_accepted_total` gives the
+     * same ratio over any window: at a fixed depth the next position's reach would do, but an
+     * adaptive window can end at j with j taken. */
     const int seen = draft_pos_seen_.load(std::memory_order_acquire);
     if (seen > 0) {
         const std::string base = L.substr(0, L.size() - 1);
@@ -380,6 +411,29 @@ std::string Metrics::render() const {
         for (int j = 0; j < seen; ++j)
             w.out += "radiance:draft_position_reached_total" + base + ",position=\"" +
                      std::to_string(j) + "\"} " + num(g_draft_pos_reached_[j].get()) + '\n';
+        w.help("radiance:draft_position_accepted_total",
+               "Verifies that accepted each draft position.", "counter");
+        for (int j = 0; j < seen; ++j)
+            w.out += "radiance:draft_position_accepted_total" + base + ",position=\"" +
+                     std::to_string(j) + "\"} " + num(g_draft_pos_accepted_[j].get()) + '\n';
+    }
+    /* THE ADAPTIVE DRAFT WINDOW, only while --draft-window adaptive is in force: where the policy stands --
+     * at one sequence, that sequence's window -- and where it has been, as verifies by the
+     * number of drafts they carried. */
+    if (draft_adapt_on_.load(std::memory_order_acquire)) {
+        w.gauge("radiance:draft_depth_adaptive",
+                "Mean draft window the adaptive policy gives the running sequences.",
+                L, g_draft_depth_adapt_.get());
+        const int top = draft_vdepth_top_.load(std::memory_order_acquire);
+        if (top > 0) {
+            const std::string base = L.substr(0, L.size() - 1);
+            w.help("radiance:draft_verify_depth_total",
+                   "Verifies by the number of drafts they carried, under the adaptive window.",
+                   "counter");
+            for (int d = 1; d <= top; ++d)
+                w.out += "radiance:draft_verify_depth_total" + base + ",depth=\"" +
+                         std::to_string(d) + "\"} " + num(g_draft_vdepth_[d].get()) + '\n';
+        }
     }
     w.gauge("radiance:num_requests_preempted",
             "Requests currently preempted and awaiting recompute.", L, g_preempted_.get());

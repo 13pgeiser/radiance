@@ -117,7 +117,6 @@ TEST(a_flag_missing_its_argument_is_refused_rather_than_read_past) {
     CHECK_EQ(parse({ "--tp" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--port" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-cache-dtype" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio" }, &c), RAD_E_INVAL);
     Args a{ "--model" };
     CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c), RAD_E_INVAL);
 }
@@ -162,14 +161,21 @@ TEST(the_model_is_required_and_nothing_else_is) {
 
 /* ================================================================== taken */
 
+TEST(the_pool_size_flags_are_gone_and_say_what_replaced_them) {
+    /* The card's split is the resolver's (core/mem/vram_budget.h); a launch line that sizes a
+     * pool is refused by name, not served with a split other than the one it asked for. */
+    Config c;
+    CHECK_EQ(parse({ "--vram-weights-mib", "20480" }, &c), RAD_E_INVAL);
+    Config k;
+    CHECK_EQ(parse({ "--vram-kv-mib", "6144" }, &k), RAD_E_INVAL);
+}
+
 TEST(the_sizes_and_counts_reach_the_fields_they_name) {
     Config c;
     CHECK_EQ(parse({ "--tp", "2",
                      "--max-num-batched-tokens", "512",
                      "--max-num-seqs", "8",
                      "--max-model-len", "200000",
-                     "--vram-weights-mib", "20480",
-                     "--vram-kv-mib", "6144",
                      "--host-pool-mib", "12288",
                      "--prefix-cache-host-mib", "4096",
                      "--prefix-cache-disk-mib", "65536",
@@ -181,8 +187,6 @@ TEST(the_sizes_and_counts_reach_the_fields_they_name) {
     CHECK_EQ(c.max_tok, 512ll);
     CHECK_EQ(c.max_seqs, 8ll);
     CHECK_EQ(c.max_ctx, 200000ll);
-    CHECK_EQ(c.vram_weights_mib, 20480ll);
-    CHECK_EQ(c.vram_kv_mib, 6144ll);
     CHECK_EQ(c.host_pool_mib, 12288ll);
     CHECK_EQ(c.prefix_cache_host_mib, 4096ll);
     CHECK_EQ(c.prefix_cache_disk_mib, 65536ll);
@@ -308,6 +312,22 @@ TEST(the_wire_mode_is_one_of_two_names) {
     CHECK_EQ(parse({ "--tp-wire", "EXACT" }, &c), RAD_E_INVAL);
 }
 
+TEST(the_p2p_mode_is_one_of_three_names) {
+    Config c;
+    CHECK_EQ(c.p2p, RAD_P2P_AUTO);
+    CHECK_EQ(parse({ "--p2p", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.p2p, RAD_P2P_ON);
+    CHECK_EQ(parse({ "--p2p", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.p2p, RAD_P2P_OFF);
+    CHECK_EQ(parse({ "--p2p", "auto" }, &c), RAD_OK);
+    CHECK_EQ(c.p2p, RAD_P2P_AUTO);
+    /* A name this build does not know stops the server: `on` exists so a deployment measured on
+     * P2P cannot quietly serve on host memory, and a typo falling through to auto would do that. */
+    CHECK_EQ(parse({ "--p2p", "yes" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--p2p", "" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--p2p", "OFF" }, &c), RAD_E_INVAL);
+}
+
 TEST(the_kv_cache_dtype_is_one_of_two_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
@@ -324,22 +344,32 @@ TEST(the_kv_cache_dtype_is_one_of_two_names) {
     CHECK_EQ(d.kv_cache_dtype, std::string("bf16"));
 }
 
-/* THE TWO TABLE PLACEMENTS take the same four names and nothing else, default to auto, and leave
- * the resolved values to Engine::plan: a parse never decides a tier. Where each table may go is
- * the engine's to refuse, with the model in hand -- not the parser's. */
-TEST(the_table_placements_are_auto_vram_ram_or_disk) {
+/* THE TWO TABLE PLACEMENTS: the embedding takes ram (the default) or vram, the n-gram table auto
+ * (the default), vram, ram or disk, and nothing else. A parse records whether the embedding's was
+ * named and leaves the resolved values to Engine::plan: where each table may go is the engine's to
+ * refuse, with the model in hand -- not the parser's. */
+TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
-    CHECK(d.embedding_placement == TablePlacement::Auto);
+    CHECK(d.embedding_placement == TablePlacement::Ram);
+    CHECK(!d.embedding_placement_given);
     CHECK(d.ngram_placement == TablePlacement::Auto);
+    CHECK_EQ(d.embedding_host_mib, 0ll);                     /* the resolver's */
     Config c;
     CHECK_EQ(parse({ "--embedding-placement", "ram", "--ngram-placement", "disk" }, &c), RAD_OK);
     CHECK(c.embedding_placement == TablePlacement::Ram);
+    CHECK(c.embedding_placement_given);
     CHECK(c.ngram_placement == TablePlacement::Disk);
-    CHECK_EQ(parse({ "--embedding-placement", "vram", "--ngram-placement", "auto" }, &c), RAD_OK);
-    CHECK(c.embedding_placement == TablePlacement::Vram);
-    CHECK(c.ngram_placement == TablePlacement::Auto);
-    CHECK(c.embedding_resolved == TablePlacement::Vram);     /* untouched until plan */
+    Config v;
+    CHECK_EQ(parse({ "--embedding-placement", "vram", "--ngram-placement", "auto" }, &v), RAD_OK);
+    CHECK(v.embedding_placement == TablePlacement::Vram);
+    CHECK(v.embedding_placement_given);
+    CHECK(v.ngram_placement == TablePlacement::Auto);
+    CHECK(v.embedding_resolved == TablePlacement::Vram);     /* untouched until plan */
+    CHECK_EQ(parse({ "--ngram-placement", "ram" }, &v), RAD_OK);
+    CHECK(v.ngram_placement == TablePlacement::Ram);
+    for (const char* bad : { "auto", "disk" })
+        CHECK_EQ(parse({ "--embedding-placement", bad }, &c), RAD_E_INVAL);
     for (const char* bad : { "RAM", "memory", "host", "" }) {
         CHECK_EQ(parse({ "--embedding-placement", bad }, &c), RAD_E_INVAL);
         CHECK_EQ(parse({ "--ngram-placement", bad }, &c), RAD_E_INVAL);
@@ -347,28 +377,26 @@ TEST(the_table_placements_are_auto_vram_ram_or_disk) {
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
 }
 
-/* THE FLAG THAT DECIDES WHETHER MULTI-TURN WORKS. It is the WEIGHTS share, strictly inside
- * (0, 1): either endpoint gives one side of the split nothing at all, and the server would come
- * up and then fail to place either the experts or the cache. */
-TEST(the_expert_cache_ratio_is_strictly_between_zero_and_one) {
-    Config c;
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "0.82" }, &c), RAD_OK);
-    CHECK_NEAR(c.expert_cache_ratio, 0.82, 1e-9);
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "0.5" }, &c), RAD_OK);
-
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "0" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "1" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "1.5" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "-0.5" }, &c), RAD_E_INVAL);
-    /* A PERCENTAGE IS THE OBVIOUS MISREADING of a flag documented as a ratio, and 82 is outside
-     * the range rather than clamped to it -- which is the difference between a server that says
-     * what is wrong and one that quietly serves a different split. */
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "82" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--expert-vs-cache-ratio", "high" }, &c), RAD_E_INVAL);
-
+/* --draft-window takes its two names and nothing else; the default is kDraftWindowDefault, and the
+ * help text states it from there. Whether the window CAN adapt -- a serial drafter, a depth above
+ * zero -- is the scheduler's to say with the program in hand, not the parser's. */
+TEST(the_draft_window_is_fixed_or_adaptive) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
-    CHECK_NEAR(d.expert_cache_ratio, 0.75, 1e-9);
+    CHECK(d.draft_window == kDraftWindowDefault);
+    Config c;
+    CHECK_EQ(parse({ "--draft-window", "adaptive" }, &c), RAD_OK);
+    CHECK(c.draft_window == DraftWindow::Adaptive);
+    CHECK_EQ(parse({ "--draft-window", "fixed" }, &c), RAD_OK);
+    CHECK(c.draft_window == DraftWindow::Fixed);
+    CHECK_EQ(parse({ "--draft-window", "adaptive", "--num-speculative-tokens", "6" }, &c), RAD_OK);
+    CHECK(c.draft_window == DraftWindow::Adaptive);
+    CHECK_EQ(c.n_spec, 6);
+    for (const char* bad : { "Adaptive", "auto", "dynamic", "1", "" })
+        CHECK_EQ(parse({ "--draft-window", bad }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-window" }, &c), RAD_E_INVAL);
+    CHECK_EQ(std::string(draft_window_name(DraftWindow::Adaptive)), std::string("adaptive"));
+    CHECK_EQ(std::string(draft_window_name(DraftWindow::Fixed)), std::string("fixed"));
 }
 
 /* A POLICY NAME THIS BUILD DOES NOT KNOW WOULD FALL THROUGH TO THE DEFAULT, and a measurement
@@ -781,6 +809,17 @@ TEST(the_environment_supplies_what_the_line_left_unsaid) {
 
 /* LATER WINS, for every flag that takes a value. Scripts build these lines by appending, and a
  * parser that kept the first occurrence would make an override a no-op. */
+TEST(the_download_dir_is_taken_and_left_empty_until_given) {
+    /* Empty means "the XDG cache", which hf_model.cpp resolves only when --model is a repo id:
+     * a server started on a local file never reads HOME for it. */
+    Config c;
+    CHECK_EQ(parse({}, &c), 0);
+    CHECK(c.download_dir.empty());
+    Config d;
+    CHECK_EQ(parse({ "--download-dir", "/big/models" }, &d), 0);
+    CHECK_EQ(d.download_dir, std::string("/big/models"));
+}
+
 TEST(a_repeated_flag_takes_the_last_one) {
     Config c;
     CHECK_EQ(parse({ "--port", "1", "--port", "8100" }, &c), RAD_OK);
@@ -814,9 +853,12 @@ TEST(usage_names_every_flag_it_documents) {
     fclose(f);
 
     CHECK(text.find("--model") != std::string::npos);
-    CHECK(text.find("--expert-vs-cache-ratio") != std::string::npos);
+    CHECK(text.find("--host-pool-mib") != std::string::npos);
     CHECK(text.find("--kv-cache-dtype") != std::string::npos);
     CHECK(text.find("--num-speculative-tokens") != std::string::npos);
+    CHECK(text.find("--draft-window") != std::string::npos);
+    CHECK(text.find(std::string("Default ") + draft_window_name(kDraftWindowDefault)) !=
+          std::string::npos);
     CHECK(text.find("--checkpoint-policy") != std::string::npos);
     CHECK(text.find("--prefix-cache-host-mib") != std::string::npos);
     CHECK(text.find("--tp-wire") != std::string::npos);
@@ -828,9 +870,28 @@ TEST(usage_names_every_flag_it_documents) {
                            "--dry-sequence-breakers", "--chat-template-kwargs",
                            "--reasoning-format", "--max-n", "--max-queued-requests",
                            "--max-stop-strings", "--http-threads", "--max-body-mib", "--no-cors",
-                           "--image-max-pixels", "--video-fps", "--max-source-pixels" })
+                           "--image-max-pixels", "--video-fps", "--max-source-pixels",
+                           "--download-dir" })
         CHECK(text.find(f) != std::string::npos);
     CHECK(text.size() > 1000);
+}
+
+/* --rope-scaling is checked at the command line: a typo is a refusal, not a model served with its
+ * trained rotary at a length it cannot reach. */
+TEST(rope_scaling_takes_yarn_with_a_factor_above_one_or_none) {
+    for (const char* ok : { "yarn:4", "yarn:2.5", "yarn:4:262144", "none" }) {
+        Config c;
+        CHECK_EQ(parse({ "--rope-scaling", ok }, &c), RAD_OK);
+        CHECK_EQ(c.rope_scaling, std::string(ok));
+    }
+    for (const char* bad : { "yarn:1", "yarn:0.5", "yarn:4x", "yarn:", "yarn:4:", "yarn:4:0",
+                             "yarn:4:12k", "linear:2", "yarn" }) {
+        Config c;
+        CHECK(parse({ "--rope-scaling", bad }, &c) < 0);
+    }
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.rope_scaling.empty());
 }
 
 RAD_TEST_MAIN()

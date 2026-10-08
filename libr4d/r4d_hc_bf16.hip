@@ -1291,17 +1291,20 @@ void hc_up_mix_kernel(const void* __restrict__ upv, long uld,
     }
 }
 
-/* THE GROUP SIZE IS THE ROW COUNT, ROUNDED DOWN TO AN INSTANTIATION. RG is a template parameter
- * because `acc[RG]` has to be registers; a runtime bound makes it scratch, and one private-memory
- * round trip an element would cost more than the weight re-read it is here to remove.
+/* THE GROUP SIZE IS THE ROW COUNT, UP TO EIGHT. RG is a template parameter because `acc[RG]` has
+ * to be registers; a runtime bound makes it scratch, and one private-memory round trip an element
+ * would cost more than the weight re-read it is here to remove. Every group from 1 to 8 is
+ * instantiated, so a row count up to eight is ONE group and the weight is read once: a five- or
+ * six-row verify (depth 4 or 5) split as 4 + 1 or 4 + 2 would read W_up twice. The output is the
+ * same bytes at any group, because only the loop nest over rows changes.
  *
  * The LDS cap is the real bound: RG rows of `d` are RG*lr floats beside the 4 KiB of staging
- * slots, so a model with a wide low rank gets a smaller group rather than a launch failure. */
-
+ * slots, so a model with a wide low rank gets a smaller group rather than a launch failure -- the
+ * largest that fits, one row at a time, since every size below eight is an instantiation. */
 static inline long hc_up_rg(long long rows, long long lr) {
     constexpr long kLdsCap = 60 * 1024;          /* leave the 4 KiB of staging slots room */
-    long rg = (rows >= 8) ? 8 : (rows >= 4) ? 4 : (rows >= 2) ? 2 : 1;
-    while (rg > 1 && (long long)rg * lr * (long long)sizeof(float) > kLdsCap) rg >>= 1;
+    long rg = rows < 8 ? (rows > 1 ? (long)rows : 1) : 8;
+    while (rg > 1 && (long long)rg * lr * (long long)sizeof(float) > kLdsCap) --rg;
     return rg;
 }
 
@@ -1319,7 +1322,11 @@ static inline int hc_up_launch(const RadTensor* up, long uld, bool f8, const uns
                        ubuf, (long)rows, (long)HN, (long)lr)
     switch (rg) {
         case 8:  if (f8) HC_UP1_CASE(8, true); else HC_UP1_CASE(8, false); break;
+        case 7:  if (f8) HC_UP1_CASE(7, true); else HC_UP1_CASE(7, false); break;
+        case 6:  if (f8) HC_UP1_CASE(6, true); else HC_UP1_CASE(6, false); break;
+        case 5:  if (f8) HC_UP1_CASE(5, true); else HC_UP1_CASE(5, false); break;
         case 4:  if (f8) HC_UP1_CASE(4, true); else HC_UP1_CASE(4, false); break;
+        case 3:  if (f8) HC_UP1_CASE(3, true); else HC_UP1_CASE(3, false); break;
         case 2:  if (f8) HC_UP1_CASE(2, true); else HC_UP1_CASE(2, false); break;
         default: if (f8) HC_UP1_CASE(1, true); else HC_UP1_CASE(1, false); break;
     }
@@ -1352,7 +1359,11 @@ static inline int hc_up_mix_launch(const RadTensor* up, long uld, bool f8, bool 
     do { if (i8) HC_UPMIX_CASE3(RG_, F8_, true); else HC_UPMIX_CASE3(RG_, F8_, false); } while (0)
     switch (rg) {
         case 8:  if (f8) HC_UPMIX_CASE(8, true); else HC_UPMIX_CASE(8, false); break;
+        case 7:  if (f8) HC_UPMIX_CASE(7, true); else HC_UPMIX_CASE(7, false); break;
+        case 6:  if (f8) HC_UPMIX_CASE(6, true); else HC_UPMIX_CASE(6, false); break;
+        case 5:  if (f8) HC_UPMIX_CASE(5, true); else HC_UPMIX_CASE(5, false); break;
         case 4:  if (f8) HC_UPMIX_CASE(4, true); else HC_UPMIX_CASE(4, false); break;
+        case 3:  if (f8) HC_UPMIX_CASE(3, true); else HC_UPMIX_CASE(3, false); break;
         case 2:  if (f8) HC_UPMIX_CASE(2, true); else HC_UPMIX_CASE(2, false); break;
         default: if (f8) HC_UPMIX_CASE(1, true); else HC_UPMIX_CASE(1, false); break;
     }
@@ -1704,7 +1715,9 @@ constexpr int kWideRT = 128, kWideNT = 112, kWideCH = 16;
 
 /* THE PREFILL TILE'S FORM, pinned for a test: 0 is the launcher's rule, 1 the decode tiles'
  * kernels at RT 128 (hc_down_tiled, then hc_up_tiled into `ubuf` and hc_mix), 2 the wide kernels
- * (which then refuse a shape they are not built for). */
+ * (which then refuse a shape they are not built for), 3 the PF2 form (hc_pf2_launch; refused
+ * likewise, and also at a band under kPf2MinRows, whose `u` is not sized for its weight
+ * planes). */
 static int g_hc_prefill_form = 0;
 
 /* ==================================================== d = silu(W_down @ N / hc) at the PREFILL tile
@@ -2183,8 +2196,17 @@ void hc_up_mix_tiled_kernel(const void* __restrict__ upv, long uld,
  *
  * THE FP8 TWIN is the arrival counter's, as in hc_up_mix_tiled_kernel: a workgroup owns 16 of a
  * scale group's 128 channels, and the last of the eight covering a group quantises it for the
- * tile's rows. */
-template <int HC, bool F8>
+ * tile's rows.
+ *
+ * RT IS THE ROW TILE, MW = RT / 128 m-tiles a wave: 128 here (one m-tile a wave), 256 in the PF2
+ * form over the mix_up its prologue decoded (two, so each B fragment read out of LDS feeds two
+ * WMMAs). The m-tile loops are the only difference, and at MW 1 each runs once over the same
+ * expressions in the same order as a body without them. The accumulators are ONE FLAT ARRAY,
+ * acc[mi * HC + c], because at MW 1 that is acc[c] exactly: an [MW][HC] array is the same values
+ * but reaches the register allocator in another shape, and gfx1201's code for the 128-row form then
+ * moves its zeros in another order. The rows keep their place in a 16-row tile at either RT (a
+ * tile starts at a multiple of RT), so both are the same bytes. */
+template <int HC, bool F8, int RT = kWideRT>
 __global__ __launch_bounds__(kThreads)
 void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
                            const unsigned short* __restrict__ dbuf,
@@ -2192,8 +2214,9 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
                            const float* __restrict__ scalein,
                            unsigned short* __restrict__ x,
                            long rows, long n, long lr, long hrow, long xrow, float wadd) {
-    constexpr int RT = kWideRT, CH = kWideCH, NT = HC * CH;
-    static_assert(RT / 16 == kWaves, "one m-tile a wave");
+    constexpr int CH = kWideCH, NT = HC * CH;
+    constexpr int MW = RT / 16 / kWaves;                        /* m-tiles a wave */
+    static_assert(MW >= 1 && MW * 16 * kWaves == RT, "the waves cover the rows");
     static_assert(RT * NT <= RT * kTAP, "N must fit in the A tile's LDS");
     __shared__ unsigned short sA[RT * kTAP];
     __shared__ unsigned short sB[NT * kTAP];
@@ -2265,9 +2288,9 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
         }
     };
 
-    v8f acc[HC];
+    v8f acc[MW * HC];
 #pragma unroll
-    for (int c = 0; c < HC; ++c) acc[c] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int c = 0; c < MW * HC; ++c) acc[c] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     fetch(0);
     for (long k0 = 0; k0 < lr; k0 += kTKT) {
@@ -2289,14 +2312,22 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
         }
         __syncthreads();
         if (k0 + kTKT < lr) fetch(k0 + kTKT);
-        /* A's fragment is read once a k step and taken to every n-tile. Each accumulator still
-         * sees its k steps in ascending order, which is all its bytes depend on. */
+        /* A's fragments are read once a k step and taken to every n-tile, and B's to every m-tile.
+         * Each accumulator still sees its k steps in ascending order, which is all its bytes
+         * depend on. */
 #pragma unroll
         for (int ks = 0; ks < kTKT / 16; ++ks) {
-            const v8bf af = frag(sA, kTAP, wave * 16, ks * 16, lane);
+            v8bf af[MW];
 #pragma unroll
-            for (int c = 0; c < HC; ++c)
-                acc[c] = mma(af, frag(sB, kTAP, c * 16, ks * 16, lane), acc[c]);
+            for (int mi = 0; mi < MW; ++mi)
+                af[mi] = frag(sA, kTAP, (wave * MW + mi) * 16, ks * 16, lane);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const v8bf bf = frag(sB, kTAP, c * 16, ks * 16, lane);
+#pragma unroll
+                for (int mi = 0; mi < MW; ++mi)
+                    acc[mi * HC + c] = mma(af[mi], bf, acc[mi * HC + c]);
+            }
         }
     }
     __syncthreads();
@@ -2321,15 +2352,17 @@ void hc_up_mix_wide_kernel(const void* __restrict__ upv, long uld,
     const float inv_hc = 1.0f / (float)HC;
     const int   e0 = 8 * (lane >> 4), nn = lane & 15;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int  rl = wave * 16 + e0 + e;
-        const long r  = r0 + rl;
-        float a = 0.0f;
+    for (int mi = 0; mi < MW; ++mi)
 #pragma unroll
-        for (int c = 0; c < HC; ++c)
-            a += bf2f(f2bf(sigmoidf_(acc[c][e]))) * bf2f(sN[(rl * HC + c) * CH + nn]);
-        if (r < rows) x[r * xrow + i0 + nn] = f2bf(a * inv_hc);
-    }
+        for (int e = 0; e < 8; ++e) {
+            const int  rl = (wave * MW + mi) * 16 + e0 + e;
+            const long r  = r0 + rl;
+            float a = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+                a += bf2f(f2bf(sigmoidf_(acc[mi * HC + c][e]))) * bf2f(sN[(rl * HC + c) * CH + nn]);
+            if (r < rows) x[r * xrow + i0 + nn] = f2bf(a * inv_hc);
+        }
 }
 
 /* THE FP8 CODES OF `x` AT THE PREFILL TILE, and the rotated twin: one wave a (row, 128-channel
@@ -2425,6 +2458,24 @@ static inline void hc_up_mix_tiled_launch(int rt, bool f8, bool i8, const void* 
 #undef HC_UM_CASE3
 }
 
+/* The codes of `x` and the rotated twin, after a mix that writes `x` alone: hc_quant_rows_kernel
+ * over every (row, scale group). Nothing to do without codes. */
+static inline void hc_quant_rows_launch(bool i8, const unsigned short* x, unsigned char* q,
+                                        float* qs, unsigned char* rq, float* rqs, long rows,
+                                        long n, long xrow, long qrow, long srow, long rqrow,
+                                        long rsrow, RadStream s) {
+    if (!q) return;
+    const long items = rows * (n / kUpTB);
+    if (i8)
+        hipLaunchKernelGGL(hc_quant_rows_kernel<true>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
+                           dim3(kThreads), 0, (hipStream_t)s, x, q, qs, rq, rqs, rows, n / kUpTB,
+                           xrow, qrow, srow, rqrow, rsrow);
+    else
+        hipLaunchKernelGGL(hc_quant_rows_kernel<false>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
+                           dim3(kThreads), 0, (hipStream_t)s, x, q, qs, rq, rqs, rows, n / kUpTB,
+                           xrow, qrow, srow, rqrow, rsrow);
+}
+
 static inline void hc_up_mix_wide_launch(bool f8, bool i8, const void* up, long uld,
                                          const unsigned short* dbuf, const unsigned short* h,
                                          const float* w, const float* scale, unsigned short* x,
@@ -2439,16 +2490,305 @@ static inline void hc_up_mix_wide_launch(bool f8, bool i8, const void* up, long 
                        up, uld, dbuf, h, w, scale, x, rows, n, lr, hrow, xrow, wadd)
     if (f8) HC_UMW_CASE(true); else HC_UMW_CASE(false);
 #undef HC_UMW_CASE
-    if (!q) return;
-    const long items = rows * (n / kUpTB);
-    if (i8)
-        hipLaunchKernelGGL(hc_quant_rows_kernel<true>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
-                           dim3(kThreads), 0, (hipStream_t)s, x, q, qs, rq, rqs, rows, n / kUpTB,
-                           xrow, qrow, srow, rqrow, rsrow);
-    else
-        hipLaunchKernelGGL(hc_quant_rows_kernel<false>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
-                           dim3(kThreads), 0, (hipStream_t)s, x, q, qs, rq, rqs, rows, n / kUpTB,
-                           xrow, qrow, srow, rqrow, rsrow);
+    hc_quant_rows_launch(i8, x, q, qs, rq, rqs, rows, n, xrow, qrow, srow, rqrow, rsrow, s);
+}
+
+/* ==================================================== hc_read, the SECOND PREFILL FORM (PF2)
+ *
+ * THE LAUNCHER'S RULE AT A PREFILL CHUNK of kPf2MinRows rows or more whose shape it is built for --
+ * hc 4, n a multiple of 256, at most kPf2MaxNT n-tiles of columns -- with either dtype of mixing
+ * matrix; pinned form 3 takes it at any 128-row tile of such a band for a test. Every other
+ * prefill call is the wide form's. The same five steps as the wide form and the same bytes out of
+ * every one of them -- what moves is which workgroup does which part of the work, and how often
+ * (711 -> 611 us a call at a 2048-row chunk on gfx1201, E4M3 matrices):
+ *
+ *   THE A OPERAND OF THE DOWN PRODUCT IS BUILT ONCE. hc_down_wide_kernel owns 112 columns, so the
+ *   three column tiles of a row tile each rebuild N from `h` -- the norm weight, the scale and the
+ *   rounding to bf16, three times for every element of a 42 MB stream. A PF2 workgroup owns 64
+ *   rows and EVERY column, so `h` is read and N is built exactly once a call.
+ *   THE WEIGHT IS DECODED ONCE. Every row tile of the wide form decodes the E4M3 rows of both
+ *   mixing matrices it stages -- sixteen decodes of each matrix a call at a 2048-row chunk. A PF2
+ *   call decodes each matrix once, in its prologue, into the `u` scratch, which no fused form
+ *   uses. At bf16 the prologue copies mix_down and mix_up is read where it is stored.
+ *   THE DOWN PRODUCT'S B OPERAND SKIPS LDS. With every column in one workgroup, each 16-column
+ *   n-tile belongs to exactly one wave, so nothing is shared and nothing needs staging: the
+ *   prologue writes the decoded matrix in WMMA FRAGMENT ORDER and a wave's fragment is one
+ *   512-byte load. Only N goes through LDS, double-buffered, one barrier a slice.
+ *   THE UP PRODUCT'S TILE IS 256 ROWS: hc_up_mix_wide_kernel at RT 256 over a bf16 mix_up, two
+ *   m-tiles a wave. Each B fragment read out of LDS feeds two WMMAs instead of one, and the weight
+ *   is staged and read half as often.
+ *
+ * WHAT KEEPS IT THE SAME BYTES. Every output element is the same chain of 16x16x16 WMMAs over
+ * the same fragments in the same order: N is the same expression, the decoded weight is the bf16
+ * the wide form stages into LDS, the fragment layout is r4d_gdn_wmma.h's, rows and columns keep
+ * their place inside a 16x16 tile, and the down product keeps the K-split of hc_down_kchunk at
+ * the 128-row tile, partial for partial, summed by the same reduce. The norm scales are
+ * hc_norm_scale_kernel's sums in hc_norm_scale_kernel's order (see the prologue). r4d_selftest
+ * compares all three forms byte for byte, at both dtypes.
+ *
+ * THE PLANES' ROOM IS RESERVED, NOT HOPED FOR. r4d_rad_hc_read_scratch sizes `u` for both planes
+ * at every band that reaches kPf2MinRows (hc_u_rows), so the rule never meets a `u` too small. */
+constexpr int  kPf2RT      = 64;                 // down product: rows a workgroup, four m-tiles
+constexpr int  kPf2NW      = 3;                  // down product: n-tiles a wave, at most
+constexpr int  kPf2MaxNT   = kWaves * kPf2NW;    // ...so ceil((lr + hc) / 16) <= 24
+constexpr int  kPf2UpRT    = 256;                // up product: rows a workgroup, two m-tiles a wave
+constexpr long kPf2MinRows = 512;                // the rule's floor, and where `u` holds the planes
+
+/* THE PROLOGUE: the per-stream norm scales and the two weight planes, in ONE launch, because
+ * the down product needs all three and none of them needs another.
+ *
+ * Blocks [0, nnb) are the scales, one WAVE a (row, stream). hc_norm_scale_kernel gives a
+ * (row, stream) a workgroup: thread t sums the squares of elements t, t + 256, ... in ascending
+ * order, each wave folds its 32 sums with r4d_wave_sum, and thread 0 adds the eight wave totals
+ * in ascending order. Here lane L loads elements 8L .. 8L + 7 of each 256-element chunk -- so it
+ * holds threads 8L .. 8L + 7's running sums, each over the same elements in the same order --
+ * and a wave-private slot of LDS turns them back into thread order, so that lane L of the k-th
+ * r4d_wave_sum holds thread 32k + L's sum, as wave k's lane L did. Same squares, same sums, same
+ * butterfly, same eight adds: the same scale. A wave's LDS operations complete in order and no
+ * other wave touches its slot, so the round trip needs no barrier (wave_dot_lds relies on the
+ * same rule).
+ *
+ * Blocks [nnb, ...) write the planes, a 16-byte vector an item:
+ *
+ *   `plane`, the down product's B in FRAGMENT ORDER: [ntt][HN/16][32 lanes][8 bf16]. Lane l of
+ *   the fragment for n-tile nt and k-step g holds column nt*16 + (l & 15) at k = 16g + 4(l >> 4)
+ *   + {0..3, 8..11} -- what frag() reads out of an LDS tile, in the order it reads it. Columns
+ *   below lr are mix_down decoded (or copied, at bf16), the next hc the inject weights, and the
+ *   pad up to the n-tile clamps to the last real column, as the wide form's staging does.
+ *   `udec`, mix_up decoded to plain [HN][lr] bf16 (E4M3 only; a bf16 mix_up is read in place).
+ *
+ * Every decoded element is f2bf(code * scale) of the same code and the same group scale the wide
+ * form's staging multiplies -- the same bf16. */
+__global__ __launch_bounds__(kThreads)
+void hc_pf2_prep_kernel(const unsigned short* __restrict__ h, float* __restrict__ scaleout,
+                        long rows, long n, int hc, long hrow, float eps, long nnb,
+                        const void* __restrict__ downv, long dld, bool f8,
+                        const unsigned short* __restrict__ injw,
+                        const unsigned char* __restrict__ up8, long uld,
+                        uint4* __restrict__ plane, unsigned short* __restrict__ udec,
+                        long lr, long ncol, long ntt) {
+    __shared__ float s_t[kWaves][kThreads];
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const long HN = (long)hc * n;
+    if ((long)blockIdx.x < nnb) {
+        const long p = (long)blockIdx.x * kWaves + wave;
+        if (p >= rows * hc) return;
+        const long r = p / hc;
+        const int  c = (int)(p - r * hc);
+        const unsigned short* hp = h + r * hrow + (long)c * n;
+        /* Five chunks' loads in flight before the first is summed; the chunks are still summed
+         * in ascending order, so a thread's running sum is the same sequence of adds. */
+        constexpr int kU = 5;
+        float acc[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+        long j0 = 0;
+        for (; j0 + kU * kThreads <= n; j0 += kU * kThreads) {
+            uint4 v[kU];
+#pragma unroll
+            for (int u = 0; u < kU; ++u) v[u] = *(const uint4*)(hp + j0 + u * kThreads + lane * 8);
+#pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                float f[8];
+                bf16x8(v[u], f);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] += f[e] * f[e];
+            }
+        }
+        for (; j0 < n; j0 += kThreads) {
+            float f[8];
+            bf16x8(*(const uint4*)(hp + j0 + lane * 8), f);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] += f[e] * f[e];
+        }
+        float* const st = s_t[wave];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) st[lane * 8 + e] = acc[e];
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kWaves; ++k) ss += wave_sum(st[k * kWave + lane]);
+        if (lane == 0) scaleout[r * kHcMax + c] = __frsqrt_rn(ss / (float)n + eps);
+        return;
+    }
+
+    const long KS   = HN / 16;
+    const long nswz = ntt * KS * kWave;
+    const long nup  = udec ? HN * (lr / 8) : 0;
+    const long step = ((long)gridDim.x - nnb) * kThreads;
+    for (long v = ((long)blockIdx.x - nnb) * kThreads + tid; v < nswz + nup; v += step) {
+        if (v < nswz) {
+            const long f   = v / kWave;
+            const int  l   = (int)(v - f * kWave);
+            const long nt  = f / KS, g = f - nt * KS;
+            long col = nt * 16 + (l & 15);
+            if (col >= ncol) col = ncol - 1;
+            const long k = g * 16 + 4 * (l >> 4);
+            uint4 o;
+            if (col < lr && f8) {
+                const unsigned char* row = (const unsigned char*)downv + col * dld;
+                const float sc = ((const float*)(row + HN))[k / r4d_hc8::kDownGroup];
+                float fv[8];
+                e4m3x8(*(const uint32_t*)(row + k), *(const uint32_t*)(row + k + 8), fv);
+                union { uint4 v; unsigned short s[8]; } u;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) u.s[e] = f2bf(fv[e] * sc);
+                o = u.v;
+            } else {
+                const unsigned short* src = (col < lr) ? (const unsigned short*)downv + col * HN
+                                                       : injw + (col - lr) * HN;
+                const uint2 lo = *(const uint2*)(src + k), hi = *(const uint2*)(src + k + 8);
+                o = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+            plane[v] = o;
+        } else {
+            const long u  = v - nswz;
+            const long j  = u / (lr / 8), k8 = (u - j * (lr / 8)) * 8;
+            const unsigned char* row = up8 + j * uld;
+            *(uint4*)(udec + j * lr + k8) =
+                e4m3x8_bf16(row + k8, ((const float*)(row + lr))[k8 / r4d_hc8::up_group(lr)]);
+        }
+    }
+}
+
+/* d = silu(W_down @ N / hc) and the inject gains, PF2: a workgroup owns 64 rows, every column and
+ * one K chunk -- hc_down_kchunk's at the 128-row tile, so the partials are the wide form's.
+ *
+ * Wave w owns n-tiles w, w + 8 and w + 16 (those below ntt) across all four m-tiles: twelve
+ * accumulators, a fragment of B taken to four WMMAs and a fragment of A to three. B comes straight
+ * from `plane`, a slice ahead: the loads of the next slice's fragment for a k-step are issued as
+ * soon as the WMMAs of this slice's have read it, so they have a whole slice to land. N is built
+ * from `h` into one of two LDS tiles while the other is read, one barrier a slice.
+ *
+ * Each accumulator sees the K steps of its chunk in ascending order from zero, its fragments are
+ * the ones the wide form's would be, and its element sits at the same place in its 16x16 tile:
+ * the same partial, written to the same place, or the same epilogue applied when there is one
+ * chunk. */
+__global__ __launch_bounds__(kThreads)
+void hc_down_pf2_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
+                        const uint4* __restrict__ plane, const float* __restrict__ scalein,
+                        unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+                        float* __restrict__ part,
+                        long rows, long n, int hc, long lr, long ncol, long ntt, long hrow,
+                        long irow, long kc, float wadd) {
+    constexpr int RT = kPf2RT, MT = RT / 16, NW = kPf2NW;
+    constexpr int kKV = kTKT / 8;                    /* 16-byte vectors a staged row */
+    constexpr int kRS = kThreads / kKV;              /* rows between a thread's A rows */
+    constexpr int kAV = RT / kRS;
+    constexpr int KST = kTKT / 16;                   /* k-steps a slice */
+    static_assert(RT % kRS == 0 && MT * 16 == RT, "whole A rows a pass");
+    __shared__ unsigned short sA[2 * RT * kTAP];
+
+    /* `wave` through readfirstlane: the n-tile a wave skips is then a scalar branch around its
+     * WMMAs rather than an EXEC mask over them. */
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1);
+    const int  wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const long HN = (long)hc * n, KS = HN / 16;
+    const long r0 = (long)blockIdx.x * RT;
+    const long ka = (long)blockIdx.y * kc;
+    const long kb = (ka + kc < HN) ? ka + kc : HN;
+    if (r0 >= rows || ka >= HN) return;
+    const long nsl = (kb - ka) / kTKT;
+
+    const int k8a = (tid % kKV) * 8, ar = tid / kKV;
+    long arow[kAV];
+#pragma unroll
+    for (int i = 0; i < kAV; ++i) {
+        const long r = r0 + ar + i * kRS;
+        arow[i] = r < rows ? r : rows - 1;
+    }
+    uint4 pa[kAV];
+    float psc[kAV], pw[8];
+    auto fetchA = [&](long k0) {
+        const int c = (int)(k0 / n);
+#pragma unroll
+        for (int i = 0; i < kAV; ++i) {
+            pa[i]  = *(const uint4*)(h + arow[i] * hrow + k0 + k8a);
+            psc[i] = scalein[arow[i] * kHcMax + c];
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) pw[e] = w[k0 + k8a + e];
+    };
+    auto stageA = [&](unsigned short* dst) {
+#pragma unroll
+        for (int i = 0; i < kAV; ++i) {
+            union { uint4 v; unsigned short s[8]; } in, out;
+            in.v = pa[i];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out.s[e] = f2bf(bf2f(in.s[e]) * psc[i] * (pw[e] + wadd));
+            *(uint4*)(dst + (ar + i * kRS) * kTAP + k8a) = out.v;
+        }
+    };
+
+    /* This lane's fragment stream for each of the wave's n-tiles, from the chunk's first k-step. */
+    bool live[NW];
+    const uint4* bp[NW];
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        const long nt = wave + i * kWaves;
+        live[i] = nt < ntt;
+        bp[i] = plane + ((live[i] ? nt : 0) * KS + ka / 16) * kWave + lane;
+    }
+    uint4 rb[KST][NW];
+#pragma unroll
+    for (int s = 0; s < KST; ++s)
+#pragma unroll
+        for (int i = 0; i < NW; ++i)
+            rb[s][i] = live[i] ? bp[i][(long)s * kWave] : make_uint4(0u, 0u, 0u, 0u);
+
+    v8f acc[MT][NW];
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < NW; ++i) acc[m][i] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    /* THE LOOP BODY HAS NO BRANCH ON THE SLICE. The last slice prefetches itself again and stages
+     * into the tile nobody reads next, which costs one slice of redundant loads a call and keeps
+     * every load's wait a straight-line count. */
+    fetchA(ka);
+    stageA(sA);
+    __syncthreads();
+    for (long t = 0; t < nsl; ++t) {
+        const long tn = (t + 1 < nsl) ? t + 1 : t;
+        const unsigned short* const cur = sA + (t & 1) * (RT * kTAP);
+        fetchA(ka + tn * kTKT);
+#pragma unroll
+        for (int s = 0; s < KST; ++s) {
+            v8bf af[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) af[m] = frag(cur, kTAP, m * 16, s * 16, lane);
+#pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                if (!live[i]) continue;
+                union { uint4 q; v8bf f; } bu;
+                bu.q = rb[s][i];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[m][i] = mma(af[m], bu.f, acc[m][i]);
+                rb[s][i] = bp[i][(tn * KST + s) * kWave];
+            }
+        }
+        stageA(sA + ((t + 1) & 1) * (RT * kTAP));
+        __syncthreads();
+    }
+
+    const float inv_hc = 1.0f / (float)hc;
+    const int   e0 = 8 * (lane >> 4), nn = lane & 15;
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        if (!live[i]) continue;
+        const long col = (long)(wave + i * kWaves) * 16 + nn;
+        if (col >= ncol) continue;
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const long r = r0 + m * 16 + e0 + e;
+                if (r >= rows) continue;
+                const float v = acc[m][i][e];
+                if (part)          part[((long)blockIdx.y * rows + r) * ncol + col] = v;
+                else if (col < lr) dout[r * lr + col] = f2bf(siluf_(v * inv_hc));
+                else               inj[r * irow + (col - lr)] = f2bf(2.0f * sigmoidf_(v * inv_hc));
+            }
+    }
 }
 
 
@@ -3086,6 +3426,77 @@ static inline void hc_up_tiled_launch(int rt, bool f8, const void* up, long uld,
     }
 #undef HC_UP_CASE
 }
+
+/* THE PF2 FORM'S WEIGHT PLANES in the `u` scratch, in bytes: mix_down (and the inject weights) in
+ * fragment order over ntt n-tiles, then -- E4M3 only -- mix_up decoded to [HN][lr] bf16. */
+static inline long long pf2_plane_bytes(long long HN, long long lr, long long ntt, bool f8) {
+    return ntt * 16 * HN * 2 + (f8 ? HN * lr * 2 : 0);
+}
+
+/* `u`'S ROWS IN THE SCRATCH, [rows][HN] bf16: the band's M, and at a band that reaches the PF2 rule
+ * at least the rows its planes take at the widest fold (ncol = lr + hc) and either dtype --
+ * ceil((lr + hc) / 16) * 16 + lr. The scratch hook and the launcher both size `u` from this, so the
+ * offsets behind it agree, and the rule never finds the planes without room. */
+static inline long long hc_u_rows(long long M, long long lr, long long hc) {
+    const long long pf2 = ((lr + hc + 15) / 16) * 16 + lr;
+    return (M >= kPf2MinRows && pf2 > M) ? pf2 : M;
+}
+
+/* THE PF2 FORM, start to finish: prologue, down product, reduce, up product and mix, codes. `wsp`
+ * is the plane space -- the `u` buffer, which no fused form uses -- and the caller has checked it
+ * holds pf2_plane_bytes() and that hc is 4. Returns a RAD code. */
+static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float* w,
+                         const void* down, long dld, const void* up, long uld,
+                         const unsigned short* injw, unsigned short* dbuf, float* scale,
+                         unsigned char* wsp, float* part, unsigned short* x,
+                         unsigned short* inj, unsigned char* q, float* qs, unsigned char* rq,
+                         float* rqs, long rows, long n, int hc, long lr, long ncol, long hrow,
+                         long irow, long xrow, long qrow, long srow, long rqrow, long rsrow,
+                         long kc, int ks, float eps, float wadd, RadStream s) {
+    const long HN  = (long)hc * n;
+    const long ntt = (ncol + 15) / 16;                        /* plane n-tiles */
+    uint4* const          plane = (uint4*)wsp;
+    unsigned short* const udec  = f8 ? (unsigned short*)(wsp + ntt * 16 * HN * 2) : nullptr;
+    const unsigned short* ubf   = f8 ? udec : (const unsigned short*)up;
+
+    const long nnb  = (rows * hc + kWaves - 1) / kWaves;
+    const long work = ntt * (HN / 16) * kWave + (udec ? HN * (lr / 8) : 0);
+    long ndec = (work + kThreads - 1) / kThreads;
+    if (ndec > 512) ndec = 512;
+    hipLaunchKernelGGL(hc_pf2_prep_kernel, dim3((unsigned)(nnb + ndec)), dim3(kThreads), 0,
+                       (hipStream_t)s, h, scale, rows, n, hc, hrow, eps, nnb, down, dld, f8, injw,
+                       (const unsigned char*)up, uld, plane, udec, lr, ncol, ntt);
+    if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+
+    float* const kpart = ks > 1 ? part : nullptr;
+    hipLaunchKernelGGL(hc_down_pf2_kernel,
+                       dim3((unsigned)((rows + kPf2RT - 1) / kPf2RT), (unsigned)ks),
+                       dim3(kThreads), 0, (hipStream_t)s, h, w, (const uint4*)plane,
+                       (const float*)scale, dbuf, inj, kpart, rows, n, hc, lr, ncol, ntt, hrow,
+                       irow, kc, wadd);
+    if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+
+    if (ks > 1) {
+        const long tot = rows * ncol;
+        hipLaunchKernelGGL(hc_down_reduce_kernel,
+                           dim3((unsigned)((tot + kThreads - 1) / kThreads)), dim3(kThreads), 0,
+                           (hipStream_t)s, (const float*)part, dbuf, inj, rows, lr, ncol, irow, ks,
+                           1.0f / (float)hc);
+        if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+    }
+
+    /* The up product and mix: the wide kernel at 256 rows over a bf16 mix_up, whose row pitch is
+     * lr -- the decoded plane, or the stored matrix at bf16. */
+    hipLaunchKernelGGL((hc_up_mix_wide_kernel<4, false, kPf2UpRT>),
+                       dim3((unsigned)(n / kWideCH), (unsigned)((rows + kPf2UpRT - 1) / kPf2UpRT)),
+                       dim3(kThreads), 0, (hipStream_t)s, (const void*)ubf, lr,
+                       (const unsigned short*)dbuf, h, w, (const float*)scale, x, rows, n, lr, hrow,
+                       xrow, wadd);
+    if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+    hc_quant_rows_launch(i8, x, q, qs, rq, rqs, rows, n, xrow, qrow, srow, rqrow, rsrow, s);
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
 }  // namespace
 
 // ============================================================== the plugin ABI entry points
@@ -3320,7 +3731,9 @@ extern "C" int64_t r4d_rad_hc_read_scratch(const RadArgs* a) {
     const long long hc = r4d_geti_or(a, "hc", 0);
     if (M <= 0 || lr <= 0 || n <= 0 || hc <= 0) return R4D_NO(RAD_E_SHAPE);
     /* `d` [M, lowrank] bf16, the per-stream norm scales [M, kHcMax] f32, and `u` [M, hc*n] bf16 --
-     * 20 KiB a row at this model's shape, which is what buys the up-matvec its own grid.
+     * 20 KiB a row at this model's shape, which is what buys the up-matvec its own grid. A band
+     * that reaches the PF2 rule holds its weight planes in `u` as well, so `u` there has at least
+     * the rows they take (hc_u_rows).
      *
      * PLUS THE SPLIT-K PARTIALS. Every row count below a few thousand takes a split, so this is
      * not a decode-only buffer and is not bounded by kTileMinRows -- hc_part_bytes
@@ -3331,7 +3744,7 @@ extern "C" int64_t r4d_rad_hc_read_scratch(const RadArgs* a) {
      * alone and the buffer is sized for the widest ncol a fold can produce. Deriving it from ncol
      * here and from lr there gives two different split counts for the same shape, and the partial
      * buffer then overruns. */
-    return M * ((long long)lr * 2 + (long long)kHcMax * 4 + hc * n * 2)
+    return M * ((long long)lr * 2 + (long long)kHcMax * 4) + hc_u_rows(M, lr, hc) * HN * 2
            + hc_part_bytes(M, lr, HN);
 }
 
@@ -3452,7 +3865,8 @@ static int rad_hc_read_body(const RadArgs* a, const R4dSink& sk) {
     /* `d`, the scales and `u` are all sized from the BAND, so a step wider than the band it was
      * planned for does not run slowly -- it writes past three buffers. */
     if (rows > Mband) return R4D_NO(RAD_E_SHAPE);
-    const long long fixed = Mband * (lr * 2 + (long long)kHcMax * 4 + HN * 2);
+    const long long ubytes = hc_u_rows(Mband, lr, hc) * HN * 2;
+    const long long fixed  = Mband * (lr * 2 + (long long)kHcMax * 4) + ubytes;
     if (!a->scratch || a->scratch_bytes < fixed) return R4D_NO(RAD_E_SCRATCH);
     unsigned short* dbuf  = (unsigned short*)a->scratch;
     float*          scale = (float*)((unsigned char*)a->scratch + Mband * lr * 2);
@@ -3503,6 +3917,33 @@ static int rad_hc_read_body(const RadArgs* a, const R4dSink& sk) {
         if (ks > 1 && a->scratch_bytes < fixed + (long long)ks * rows * ncol * 4)
             return R4D_NO(RAD_E_SCRATCH);
         float*     part = (ks > 1) ? (float*)((unsigned char*)a->scratch + fixed) : nullptr;
+
+        /* THE SECOND PREFILL FORM (hc_pf2_launch), at the 128-row tile and for the same bytes:
+         * the rule from kPf2MinRows rows wherever the shape is one it is built for -- hc 4, n a
+         * multiple of 256, at most kPf2MaxNT column n-tiles -- and the wide form's below that or
+         * at any other shape. Its weight planes live in `u`, which no fused form touches and which
+         * the scratch hook sizes for them at every band the rule reaches, so the room check below
+         * can only refuse the PIN, at a band under kPf2MinRows. The pin refuses a shape the form
+         * is not built for as well, so a test cannot pass on a form it did not ask for. */
+        const long ntt       = (ncol + 15) / 16;
+        const bool pf2_shape = rt == kWideRT && hc == 4 && (n % kThreads) == 0
+                               && ntt <= (long)kPf2MaxNT;
+        const bool pf2       = g_hc_prefill_form == 3
+                               || (g_hc_prefill_form == 0 && rows >= kPf2MinRows && pf2_shape);
+        if (pf2) {
+            if (!pf2_shape) return R4D_NO(RAD_E_SHAPE);
+            if (ubytes < pf2_plane_bytes(HN, lr, ntt, f8)) return R4D_NO(RAD_E_SCRATCH);
+            const int prc = hc_pf2_launch(
+                f8, i8, (const unsigned short*)h->data, (const float*)w->data, down->data,
+                (long)dld, up->data, (long)uld, fold ? (const unsigned short*)injw->data : nullptr,
+                dbuf, scale, (unsigned char*)ubuf, part, (unsigned short*)x->data,
+                fold ? (unsigned short*)inj->data : nullptr,
+                q ? (unsigned char*)q->data : nullptr, q ? (float*)qs->data : nullptr,
+                rq ? (unsigned char*)rq->data : nullptr, rq ? (float*)rqs->data : nullptr,
+                (long)rows, (long)n, (int)hc, (long)lr, ncol, (long)hrow, (long)irow, (long)xrow,
+                (long)qrow, (long)srow, (long)rqrow, (long)rsrow, kc, ks, eps, wadd, s);
+            return prc == RAD_OK ? RAD_OK : R4D_NO(prc);
+        }
 
         /* The per-stream norm scales, on a grid: one workgroup a (row, stream). */
         hipLaunchKernelGGL(hc_norm_scale_kernel,

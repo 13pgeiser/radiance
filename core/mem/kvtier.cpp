@@ -18,87 +18,6 @@ const char* kv_tier_name(KVTier t) {
     return "?";
 }
 
-/* ------------------------------------------------------------------ HostArena */
-
-HostArena::~HostArena() { close(); }
-
-int HostArena::open(int64_t slot_bytes, int64_t cap_bytes) {
-    close();
-    if (slot_bytes <= 0 || cap_bytes < slot_bytes) return RAD_E_INVAL;
-    const int64_t n = cap_bytes / slot_bytes;
-    /* PINNED, and the allocation is refused rather than downgraded. A pageable host buffer on
-     * this path does not fail, it just collapses -- an async copy to pageable memory serialises
-     * against the stream and the whole point of moving instead of dropping is gone. Better to
-     * start without the tier and say so than to run it at a tenth of the rate it was budgeted at. */
-    base_ = rad_dev_alloc(n * slot_bytes, RAD_MEM_HOST_PINNED);
-    if (!base_) return RAD_E_NOMEM;
-    slot_bytes_ = slot_bytes;
-    used_ = 0;
-    cap_slots_ = n;
-    cursor_ = 0;
-    bits_.assign((size_t)((n + 63) / 64), 0ull);
-    return RAD_OK;
-}
-
-void HostArena::close() {
-    if (base_) rad_dev_free(base_, RAD_MEM_HOST_PINNED);
-    base_ = nullptr;
-    slot_bytes_ = 0;
-    used_ = 0;
-    cap_slots_ = 0;
-    cursor_ = 0;
-    bits_.clear();
-}
-
-int32_t HostArena::alloc() {
-    int32_t got = 0;
-    return alloc_run(1, &got);
-}
-
-/* THE FIRST FREE RUN AT OR AFTER THE CURSOR, wrapping once. A whole word of used slots is skipped
- * in one compare, so a nearly full arena costs a scan of its bitmap -- a few thousand words at the
- * sizes an operator gives this -- and an arena with room costs nothing. The cursor makes
- * consecutive calls hand out consecutive slots, which is what lets a batch be one copy a run. */
-int32_t HostArena::alloc_run(int32_t want, int32_t* got) {
-    *got = 0;
-    if (want <= 0 || !base_ || full()) return -1;
-    int64_t s = -1;
-    for (int pass = 0; pass < 2 && s < 0; ++pass) {
-        const int64_t lo = pass == 0 ? cursor_ : 0;
-        const int64_t hi = pass == 0 ? cap_slots_ : cursor_;
-        for (int64_t i = lo; i < hi;) {
-            const uint64_t w = bits_[(size_t)(i >> 6)];
-            if ((i & 63) == 0 && w == ~0ull) { i += 64; continue; }
-            if (!is_used(i)) { s = i; break; }
-            ++i;
-        }
-    }
-    if (s < 0) return -1;
-    int64_t n = 0;
-    while (n < want && s + n < cap_slots_ && !is_used(s + n)) {
-        bits_[(size_t)((s + n) >> 6)] |= 1ull << ((s + n) & 63);
-        ++n;
-    }
-    used_ += n;
-    cursor_ = s + n >= cap_slots_ ? 0 : s + n;
-    *got = (int32_t)n;
-    return (int32_t)s;
-}
-
-void HostArena::free(int32_t slot) {
-    if (slot < 0 || slot >= cap_slots_) return;
-    /* A slot that is already free is refused rather than counted twice: the used count is what the
-     * sessions view reports and what `full` answers, and a negative one hides the next leak. */
-    if (!is_used(slot)) return;
-    bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
-    --used_;
-}
-
-void* HostArena::at(int32_t slot) const {
-    if (!base_ || slot < 0 || slot >= cap_slots_) return nullptr;
-    return (char*)base_ + (int64_t)slot * slot_bytes_;
-}
-
 /* ------------------------------------------------------------------ IdleTiers */
 
 int IdleTiers::configure(const Config& c, SSDTier* disk) {
@@ -107,46 +26,24 @@ int IdleTiers::configure(const Config& c, SSDTier* disk) {
     cfg_ = c;
     disk_ = disk;
 
-    /* THE SNAPSHOT STORE IS CARVED OUT OF THE TIER, NOT ADDED TO IT. engine_bringup decides how
-     * much; what matters here is that the block arena is opened against what is left, so the two
-     * together never exceed what --prefix-cache-host-mib asked for. */
-    if (cfg_.ckpt_bytes > 0 && cfg_.ckpt_cap_bytes >= cfg_.ckpt_bytes && cfg_.host_cap_bytes > 0) {
-        if (ck_arena_.open(cfg_.ckpt_bytes, cfg_.ckpt_cap_bytes) != RAD_OK) {
-            RAD_WARN("kv tiers: no pinned host memory for %s of linear-state snapshots; a hybrid "
-                     "session's blocks will tier and its recurrent state will not",
-                     humanb(cfg_.ckpt_cap_bytes).c_str());
-            cfg_.ckpt_cap_bytes = 0;
-        } else {
-            cfg_.host_cap_bytes -= ck_arena_.cap_bytes();
-        }
-    } else {
-        cfg_.ckpt_cap_bytes = 0;
-    }
-
     if (cfg_.host_cap_bytes > 0 && cfg_.entry_bytes > 0) {
         const int st = arena_.open(cfg_.entry_bytes, cfg_.host_cap_bytes);
         if (st != RAD_OK) {
             RAD_WARN("kv tiers: no pinned host memory for %s, the host tier is off",
                      humanb(cfg_.host_cap_bytes).c_str());
             cfg_.host_cap_bytes = 0;
-            /* The snapshot store rides on the host tier: nothing reaches disk except through it,
-             * so a snapshot arena under no block arena would fill once and never drain. */
-            ck_arena_.close();
-            cfg_.ckpt_cap_bytes = 0;
         }
     } else {
         cfg_.host_cap_bytes = 0;
-        ck_arena_.close();
-        cfg_.ckpt_cap_bytes = 0;
     }
     if (!disk_ || !disk_->enabled()) cfg_.disk_cap_bytes = 0;
 
-    /* A disk tier under no host tier is legal and it is not a mistake: the path to disk runs
-     * through host memory, so with no host tier nothing ever reaches disk, and saying so at
+    /* A disk tier under no host tier is legal and it is not a mistake: the blocks' path to disk
+     * runs through host memory, so with no host tier no block ever reaches disk, and saying so at
      * startup is cheaper than an operator reading a disk tier's zero counters for an afternoon. */
     if (!host_on() && disk_on())
         RAD_WARN("kv tiers: --prefix-cache-disk-mib is set but --prefix-cache-host-mib is not, and the "
-                 "path to disk runs through host memory -- nothing will be written");
+                 "blocks' path to disk runs through host memory -- only snapshots will be written");
 
     char buf[512];
     if (!any_on()) {
@@ -166,19 +63,20 @@ int IdleTiers::configure(const Config& c, SSDTier* disk) {
                       humanb(cfg_.entry_bytes).c_str());
         report_ = buf;
         /* SAID EVEN WHEN IT IS ZERO, on a model that has recurrent state. A hybrid server whose
-         * snapshots do not tier looks identical from every block counter there is, and the
+         * snapshots do not reach disk looks identical from every block counter there is, and the
          * difference it makes is a full linear replay of the transcript on what the hit rate will
          * happily report as a hit. */
         if (cfg_.ckpt_bytes > 0) {
             std::snprintf(buf, sizeof buf,
-                          "\nkv tiers: a session's linear state moves with its blocks -- %lld "
-                          "snapshot(s) of %s in host memory, %lld on disk",
-                          (long long)ck_arena_.capacity(), humanb(cfg_.ckpt_bytes).c_str(),
-                          (long long)cfg_.ckpt_disk_slots);
+                          "\nkv tiers: a session's linear state is saved to host memory -- %lld "
+                          "snapshot slot(s) of %s -- and %s",
+                          (long long)cfg_.ckpt_slots, humanb(cfg_.ckpt_bytes).c_str(),
+                          ckpt_disk_on()
+                              ? fmt("written on to disk (%lld slots), so a full store detaches "
+                                    "the least recently used instead of losing it",
+                                    (long long)cfg_.ckpt_disk_slots).c_str()
+                              : "with no disk copy a full store retires the least recently used");
             report_ += buf;
-            if (!ckpt_on())
-                report_ += " -- NONE, so an idle hybrid session comes back needing a full "
-                           "linear replay; give --prefix-cache-host-mib more room";
         }
     }
     return RAD_OK;
@@ -197,13 +95,15 @@ void IdleTiers::reset() {
     host_lru_.clear();
     disk_lru_.clear();
     wb_q_.clear();
+    resume_q_.clear();
     dk_q_.clear();
     clean_q_.clear();
+    ck_reading_.clear();
+    ck_free_after_.clear();
     ck_frees_.clear();
     starved_ = 0;
     wb_stuck_ = false;
     arena_.close();
-    ck_arena_.close();
     disk_ = nullptr;
     cfg_ = Config{};
     report_.clear();
@@ -230,24 +130,17 @@ void IdleTiers::relist(const BlockHash& key, Rec& r) {
 
 bool IdleTiers::wants_copy(const Rec& r) const {
     if (r.pending || r.doomed) return false;
-    const bool blocks = host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.on_disk &&
-                        !r.blocks.empty();
-    return blocks || wants_ck_copy(r);
+    return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.on_disk &&
+           !r.blocks.empty();
 }
 
-bool IdleTiers::wants_ck_copy(const Rec& r) const {
-    /* A snapshot on a disk record stays where it is: the record's blocks are already past the
-     * host tier, and the device slot it still holds is reachable the moment they come back. */
-    return ckpt_on() && r.ck_dev >= 0 && r.ck_host < 0 && !r.ck_on_disk && !r.ck_skip &&
-           r.tier != KVTier::Disk;
+bool IdleTiers::wants_ck_disk(const Rec& r) const {
+    return ckpt_disk_on() && !r.doomed && r.ck_slot >= 0 && !r.ck_on_disk && r.ck_disk_src < 0;
 }
 
 bool IdleTiers::wants_disk(const Rec& r) const {
     if (!disk_on() || r.doomed) return false;
-    const bool blocks = r.host_slot >= 0 && !r.on_disk && r.disk_src < 0;
-    const bool snap = cfg_.ckpt_disk_slots > 0 && r.ck_host >= 0 && !r.ck_on_disk &&
-                      r.ck_disk_src < 0;
-    return blocks || snap;
+    return (r.host_slot >= 0 && !r.on_disk && r.disk_src < 0) || wants_ck_disk(r);
 }
 
 void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
@@ -274,12 +167,6 @@ void IdleTiers::free_host(Rec& r) {
     r.host_slot = -1;
 }
 
-void IdleTiers::free_ck_host(Rec& r) {
-    if (r.ck_host < 0) return;
-    if (r.ck_host != r.ck_disk_src) ck_arena_.free(r.ck_host);
-    r.ck_host = -1;
-}
-
 /* THE ONE PLACE `on_disk` CHANGES, because the disk figure in the occupancy view is kept beside it
  * rather than counted, and an entry landing on disk is also what unblocks a stuck write-back. */
 void IdleTiers::set_on_disk(Rec& r, bool v) {
@@ -295,79 +182,69 @@ void IdleTiers::queue_clean(const BlockHash& key, Rec& r) {
     r.clean_q = true;
 }
 
-/* EVERYTHING THIS RECORD HOLDS OFF THE CARD, both halves. The blocks' arena slot and the
- * snapshot's are different arenas with different slot sizes; SSDTier owns its own slots either way
- * and reclaims them by LRU, so there is nothing to give back for a disk-resident record.
+/* EVERYTHING THIS RECORD HOLDS OFF THE CARD. The blocks' arena slot is the tiers'; SSDTier owns
+ * its own slots and reclaims them by LRU, so there is nothing to give back for a disk-resident
+ * copy of either half.
  *
- * A snapshot still in its device slot is the CACHE'S, not this object's: the cache retires device
- * snapshots by its own retention policy and the slot is still correct and indexed. Only a snapshot
- * that exists nowhere but here is lost with the record, and only that loss is announced -- the
- * cache learns about a lost ENTRY from set_drop_sink at the sites that erase one, and this is also
+ * A snapshot in its store slot is the CACHE'S, not this object's: the cache retires snapshots by
+ * its own retention policy and the slot is still correct and indexed. Only a snapshot that exists
+ * nowhere but on disk is lost with the record, and only that loss is announced -- the cache
+ * learns about a lost ENTRY from set_drop_sink at the sites that erase one, and this is also
  * called from forget(), where the cache is the caller and already knows. */
 void IdleTiers::release_storage(const BlockHash& key, Rec& r) {
     free_host(r);
     set_on_disk(r, false);
-    const bool lost_ck = r.ck_dev < 0 && (r.ck_host >= 0 || r.ck_on_disk);
-    free_ck_host(r);
+    const bool lost_ck = r.ck_slot < 0 && r.ck_on_disk;
     r.ck_on_disk = false;
     if (lost_ck) { ++stats_.ck_drops; if (on_ck_drop_) on_ck_drop_(key); }
 }
 
 /* ------------------------------------------------------------------ the linear half */
 
-void IdleTiers::note_snapshot(const BlockHash& key, int32_t dev_slot, int64_t pos) {
-    if (dev_slot < 0) return;
+void IdleTiers::note_snapshot(const BlockHash& key, int32_t slot, int64_t pos, bool resume) {
+    if (slot < 0) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
-    /* A FRESH DEVICE SNAPSHOT REPLACES WHATEVER COPY THERE WAS, never joins it. The host copy
+    /* A FRESH SNAPSHOT REPLACES WHATEVER DISK COPY THERE WAS, never joins it. The disk copy
      * described the state as it was last written; the slot now holds it as it was just written,
-     * and a record that called the two the same bytes would restore the older one. The copy goes
-     * and the snapshot is queued for a new one.
-     *
-     * Never while a copy is outstanding, for the same reason: report() owns the slot the job was
-     * handed and frees it when it sees the record's device slot has changed under it. */
-    if (!r.pending) free_ck_host(r);
+     * and a record that called the two the same bytes would read the older one back. */
     r.ck_on_disk = false;
-    r.ck_dev = dev_slot;
+    r.ck_slot = slot;
     r.ck_pos = pos;
-    r.ck_skip = false;
-    /* COPIED ONCE ITS RECORD IS PUBLISHED, like the blocks: note_used queues it then. A request
-     * commits its checkpoints as its prefill passes them, so copying each at commit would send the
-     * shallow ones across first, one at a time, while the tip does not exist yet -- and the tip is
-     * the one the next turn resumes from. Published together, they are planned together, and the
-     * plan takes the deepest first. A record the request had already published takes a new
-     * commit at once. */
-    if (r.tier != KVTier::Device || !r.blocks.empty()) queue_copy(key, r);
+    /* WRITTEN TO DISK ONCE ITS RECORD IS PUBLISHED, like the blocks: note_used queues it then. A
+     * request commits its checkpoints as its prefill passes them and the store's retention policy
+     * thins them as it goes, so writing each at commit would send most of them to disk to be
+     * retired a moment later. A record the request had already published takes a new commit at
+     * once. A RESUME POINT does not wait: it is the snapshot the next turn needs, and until it is
+     * on disk a full store can only retire it. */
+    if (r.tier != KVTier::Device || !r.blocks.empty()) queue_disk(key, r);
+    if (resume && !r.resume_q && wants_ck_disk(r)) {
+        resume_q_.push_back(key);
+        r.resume_q = true;
+    }
 }
 
-bool IdleTiers::release_snapshot(const BlockHash& key) {
+bool IdleTiers::release_snapshot(const BlockHash& key, int32_t slot) {
     std::lock_guard lk(mu_);
-    auto it = recs_.find(key);
-    if (it == recs_.end()) return false;
-    Rec& r = it->second;
-    /* A COPY IS READING THE DEVICE SLOT. The record forgets the snapshot now -- the cache no longer
-     * has it -- but the slot itself is held until the copy reports, because freeing it here lets
-     * the pool decommit a page an asynchronous transfer is still reading. */
-    if (r.ck_reading && r.ck_dev >= 0) {
-        r.ck_free_after = r.ck_dev;
-        r.ck_dev = -1;
-        free_ck_host(r);
-        r.ck_on_disk = false;
-        return true;
+    bool held = false;
+    if (slot >= 0 &&
+        std::find(ck_reading_.begin(), ck_reading_.end(), slot) != ck_reading_.end()) {
+        ck_free_after_.push_back(slot);
+        held = true;
     }
-    /* The host copy is the record's to free unless a job is carrying it: a pending host or disk
-     * record is being restored out of that very slot, and report() gives it back. A pending device
-     * record is a copy of its blocks, whose snapshot half -- if it has one -- is the record's own. */
-    if (!r.pending || r.tier == KVTier::Device) free_ck_host(r);
+    auto it = recs_.find(key);
+    if (it == recs_.end()) return held;
+    Rec& r = it->second;
+    r.ck_slot = -1;
     r.ck_on_disk = false;
-    r.ck_dev = -1;
     /* A RECORD THAT ONLY EVER EXISTED FOR THE SNAPSHOT GOES WITH IT. note_snapshot creates one at
      * commit time, which is mid-request and long before the chain is published; a request that
      * never publishes -- a rebased block table, a cancel before the first whole block -- would
      * otherwise leave a record with no blocks, no storage and no way to be reached again. */
-    if (!r.pending && r.tier == KVTier::Device && r.blocks.empty() && r.host_slot < 0)
+    if (!r.pending && r.tier == KVTier::Device && r.blocks.empty() && r.host_slot < 0 &&
+        r.ck_disk_src < 0 && !r.disk_q)
         recs_.erase(it);
-    return false;
+    return held;
 }
 
 void IdleTiers::take_checkpoint_frees(std::vector<int32_t>* out) {
@@ -376,66 +253,15 @@ void IdleTiers::take_checkpoint_frees(std::vector<int32_t>* out) {
     ck_frees_.clear();
 }
 
-bool IdleTiers::snapshot_reading(const BlockHash& key) const {
+bool IdleTiers::slot_reading(int32_t slot) const {
     std::lock_guard lk(mu_);
-    auto it = recs_.find(key);
-    return it != recs_.end() && it->second.ck_reading;
+    return slot >= 0 && std::find(ck_reading_.begin(), ck_reading_.end(), slot) != ck_reading_.end();
 }
 
-int32_t IdleTiers::evict_snapshot_slot(bool lossless) {
-    /* EVERY RECORD HOLDING A SNAPSHOT'S HOST COPY IS A CANDIDATE, on the lists or not. A session
-     * still in VRAM holds its snapshots' host copies from the moment they land, and a search that
-     * looked only at the off-device lists would not see them: the first snapshot to land would keep
-     * the slot and every later one -- the running session's own tip among them -- would be refused
-     * for good. The arena is a few slots deep, so the walk is over the records, once, and only
-     * when a copy has found the arena full.
-     *
-     * THREE PRICES, cheapest first. A copy the disk store also holds costs nothing. A copy of a
-     * snapshot still in its device slot costs that slot its backing: the checkpoint pool can no
-     * longer detach it, only retire it, and a restore that needs a device slot can no longer take
-     * it. A copy that is the snapshot's only one costs the state. A restore takes only the first
-     * kind -- anything else trades one session's state for another's.
-     *
-     * THE TIP IS THE ONE WORTH KEEPING, so within a price the earliest POSITION loses: within a
-     * session that is exactly "not the tip", which is the one position an appending conversation
-     * will ask for and the one that makes its replay short. Across sessions it is a choice between
-     * snapshots that are equally not tips, and the older one goes.
-     *
-     * The slot is returned to the caller rather than freed, because the caller is about to
-     * allocate one: going through the free list would be the same slot and two more operations. */
-    Rec* best = nullptr;
-    const BlockHash* best_key = nullptr;
-    int best_price = 3;
-    const uint64_t now = rad_mono_ns();
-    for (auto& kv : recs_) {
-        Rec& r = kv.second;
-        if (r.pending || r.doomed || r.ck_host < 0 || r.ck_host == r.ck_disk_src ||
-            held_by_fetch(r, now))
-            continue;
-        const int price = r.ck_on_disk ? 0 : r.ck_dev >= 0 ? 1 : 2;
-        if (lossless && price > 0) continue;
-        if (best && (price > best_price ||
-                     (price == best_price &&
-                      (r.ck_pos > best->ck_pos ||
-                       (r.ck_pos == best->ck_pos && r.used_ns >= best->used_ns)))))
-            continue;
-        best = &r;
-        best_key = &kv.first;
-        best_price = price;
-    }
-    if (!best) return -1;
-    Rec& r = *best;
-    const int32_t s = r.ck_host;
-    r.ck_host = -1;
-    if (best_price == 2) {
-        ++stats_.ck_drops;
-        if (on_ck_drop_) on_ck_drop_(*best_key);
-    } else if (best_price == 1) {
-        /* Still in its device slot and nowhere else off the card: its index entry is as good as
-         * it was, and it is not queued for another copy (Rec::ck_skip). */
-        r.ck_skip = true;
-    }
-    return s;
+bool IdleTiers::snapshot_in_slot(const BlockHash& key, int32_t slot) const {
+    std::lock_guard lk(mu_);
+    auto it = recs_.find(key);
+    return it != recs_.end() && slot >= 0 && it->second.ck_slot == slot;
 }
 
 /* ------------------------------------------------------------------ the cache's notices */
@@ -455,6 +281,8 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
         relist(key, r);
     }
     queue_copy(key, r);
+    /* A snapshot the request committed under this key goes to disk now that its chain is out. */
+    if (wants_ck_disk(r)) queue_disk(key, r);
 }
 
 void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
@@ -550,12 +378,12 @@ bool IdleTiers::writeback_waiting() const {
      * to give up, so a plan would pop the queue, find no slot and put it back, every tick, until
      * a slot is freed or a disk copy lands -- which is what ends the wait. */
     if (wb_stuck_ && arena_.full()) return false;
-    return !wb_q_.empty() && (host_on() || ckpt_on());
+    return !wb_q_.empty() && host_on();
 }
 
 bool IdleTiers::disk_waiting() const {
     std::lock_guard lk(mu_);
-    return !dk_q_.empty();
+    return !dk_q_.empty() || !resume_q_.empty();
 }
 
 int64_t IdleTiers::make_room(int64_t n) {
@@ -622,14 +450,7 @@ bool IdleTiers::starved() const {
 void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     if (!host_on() || max_entries <= 0) return;
     std::lock_guard lk(mu_);
-    /* A SEPARATE, MUCH SMALLER BUDGET FOR SNAPSHOTS, because they are not the same size of thing.
-     * A block entry is tens of kilobytes; a snapshot on a production hybrid is a hundred megabytes
-     * or more. Copying a session's whole retained set in one pass would queue most of a second of
-     * link time ahead of whatever the transfer stream is asked for next. */
-    int ck_budget = 2;
-    std::vector<BlockHash> later;           /* wanted only a snapshot the budget could not take */
-    std::vector<size_t> ck_jobs;            /* jobs whose record wants its snapshot copied too */
-    size_t first = out->size();
+    const size_t first = out->size();
     while (!wb_q_.empty() && (int64_t)(out->size() - first) < max_entries) {
         const BlockHash key = wb_q_.front();
         wb_q_.pop_front();
@@ -642,56 +463,16 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         j.kind = TierJob::Kind::WriteBack;
         j.key = key;
         j.bytes = cfg_.entry_bytes;
-        if (r.tier == KVTier::Device && r.host_slot < 0 && !r.on_disk) j.blocks = r.blocks;
-        if (wants_ck_copy(r)) {
-            j.ck_pos = r.ck_pos;
-            ck_jobs.push_back(out->size());
-        }
+        j.blocks = r.blocks;
         out->push_back(std::move(j));
-    }
-
-    /* THE SNAPSHOT BUDGET GOES TO THE DEEPEST FIRST. A session commits its checkpoints in order,
-     * so the queue holds its shallow ones ahead of its tip -- and the tip is the one its next turn
-     * resumes from. Taken in queue order, the shallow ones would fill a snapshot arena a few slots
-     * deep and the tip would be refused for good. Across sessions a position says nothing, and the
-     * order among them is the queue's, which is as arbitrary as any. */
-    std::stable_sort(ck_jobs.begin(), ck_jobs.end(),
-                     [out](size_t a, size_t b) { return (*out)[a].ck_pos > (*out)[b].ck_pos; });
-    for (size_t idx : ck_jobs) {
-        TierJob& j = (*out)[idx];
-        if (ck_budget <= 0) continue;           /* a later pass; the record is queued again */
-        Rec& r = recs_[j.key];
-        int32_t cs = ck_arena_.alloc();
-        if (cs < 0) cs = evict_snapshot_slot(/*lossless=*/false);
-        if (cs >= 0) {
-            j.ck_dev   = r.ck_dev;
-            j.ck_host  = cs;
-            j.ck_bytes = cfg_.ckpt_bytes;
-            --ck_budget;
-        } else {
-            /* Nowhere to put it, and nothing to evict: this snapshot goes without a copy until a
-             * new commit replaces it. Waiting would retry it every pass for the same answer. */
-            ++stats_.ck_starved;
-            r.ck_skip = true;
-        }
-    }
-    for (size_t i = first; i < out->size();) {
-        const TierJob& j = (*out)[i];
-        if (j.blocks.empty() && j.ck_host < 0) {
-            later.push_back(j.key);
-            out->erase(out->begin() + (long)i);
-            continue;
-        }
-        ++i;
     }
 
     /* THE HOST SLOTS, AS RUNS. Taken for the whole batch at once so that entries planned together
      * sit together in the arena and each run crosses the link as one copy. A batch the arena
-     * cannot hold is cut where the arena ran out: the entries past that point keep only their
-     * snapshot half, or go back to the front of the queue, and the maintenance plan is told how
-     * many copies were refused so it can make that much room. */
-    int64_t want = 0;
-    for (size_t i = first; i < out->size(); ++i) if (!(*out)[i].blocks.empty()) ++want;
+     * cannot hold is cut where the arena ran out: the entries past that point go back to the
+     * front of the queue, and the maintenance plan is told how many copies were refused so it can
+     * make that much room. */
+    const int64_t want = (int64_t)(out->size() - first);
     if (want > arena_.free_slots()) make_room_locked(want - arena_.free_slots());
     std::vector<int32_t> slots;
     slots.reserve((size_t)want);
@@ -705,41 +486,28 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     std::vector<BlockHash> refused;
     for (size_t i = first; i < out->size();) {
         TierJob& j = (*out)[i];
-        if (!j.blocks.empty()) {
-            if (next < slots.size()) {
-                j.host_slot = slots[next++];
-            } else {
-                ++starved_;
-                j.blocks.clear();
-                if (j.ck_host < 0) {
-                    refused.push_back(j.key);
-                    out->erase(out->begin() + (long)i);
-                    continue;
-                }
-            }
+        if (next < slots.size()) {
+            j.host_slot = slots[next++];
+            ++i;
+            continue;
         }
-        ++i;
+        ++starved_;
+        refused.push_back(j.key);
+        out->erase(out->begin() + (long)i);
     }
     if (want > 0 && slots.empty()) wb_stuck_ = true;
     for (size_t i = first; i < out->size(); ++i) {
-        const TierJob& j = (*out)[i];
-        Rec& r = recs_[j.key];
+        Rec& r = recs_[(*out)[i].key];
         unlist(r);
         r.pending = true;
-        r.ck_reading = j.ck_host >= 0;
     }
-    /* Back where they were: the refused ones at the front, in order, so the oldest conversation is
-     * still the first copied once there is room; the snapshot-only ones at the back, since the
-     * budget and not the arena is what held them. */
+    /* Back where they were, at the front and in order, so the oldest conversation is still the
+     * first copied once there is room. */
     for (auto it = refused.rbegin(); it != refused.rend(); ++it) {
         auto ri = recs_.find(*it);
         if (ri == recs_.end() || ri->second.queued) continue;
         wb_q_.push_front(*it);
         ri->second.queued = true;
-    }
-    for (const BlockHash& k : later) {
-        auto ri = recs_.find(k);
-        if (ri != recs_.end()) queue_copy(k, ri->second);
     }
 }
 
@@ -779,15 +547,14 @@ bool IdleTiers::snapshot_backed(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
-    return !r.pending && !r.doomed && !r.ck_reading && r.ck_dev >= 0 &&
-           (r.ck_host >= 0 || r.ck_on_disk);
+    return !r.doomed && r.ck_slot >= 0 && r.ck_on_disk && r.ck_disk_src < 0;
 }
 
 void IdleTiers::snapshot_detached(const BlockHash& key) {
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
     if (it == recs_.end()) return;
-    it->second.ck_dev = -1;
+    it->second.ck_slot = -1;
 }
 
 /* ------------------------------------------------------------------ the slow half */
@@ -795,7 +562,7 @@ void IdleTiers::snapshot_detached(const BlockHash& key) {
 void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     if (!any_on() || budget <= 0) return;
     std::lock_guard lk(mu_);
-    /* ---- disk copies, in the order the host copies landed ---------------------------------- */
+    /* ---- disk copies: the resume points first, then in the order the host copies landed --- */
     /* ONE SNAPSHOT BUDGET FOR THE WAY TO DISK, apart from the blocks'. A snapshot is a hundred
      * megabytes or more and the disk store copies it twice on the way out (an aligned bounce, then
      * the write), so a plan that sent a session's whole retained set at once would hold the IO
@@ -803,6 +570,34 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
      * blocks, and goes to the back of the queue for the rest. */
     int ck_disk_budget = 2;
     int n = 0;
+    auto take_ck = [&](const BlockHash& key, Rec& r, TierJob& j) {
+        j.ck_slot  = r.ck_slot;
+        j.ck_pos   = r.ck_pos;
+        j.ck_bytes = cfg_.ckpt_bytes;
+        r.ck_disk_src = r.ck_slot;
+        ck_reading_.push_back(r.ck_slot);
+        --ck_disk_budget;
+        (void)key;
+    };
+    /* A RESUME POINT IS THE SNAPSHOT THE NEXT TURN NEEDS, and the store can only retire it until
+     * the disk holds it. Its record's blocks are not waited for: they go through the host tier on
+     * their own clock. */
+    while (ckpt_disk_on() && ck_disk_budget > 0 && !resume_q_.empty() && n < budget) {
+        const BlockHash key = resume_q_.front();
+        resume_q_.pop_front();
+        auto ri = recs_.find(key);
+        if (ri == recs_.end()) continue;
+        Rec& r = ri->second;
+        r.resume_q = false;
+        if (!wants_ck_disk(r)) continue;
+        TierJob j;
+        j.kind = TierJob::Kind::ToDisk;
+        j.key = key;
+        j.bytes = cfg_.entry_bytes;
+        take_ck(key, r, j);
+        out->push_back(std::move(j));
+        ++n;
+    }
     std::vector<BlockHash> later;
     while (disk_on() && !dk_q_.empty() && n < budget) {
         const BlockHash key = dk_q_.front();
@@ -821,18 +616,11 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
             j.host_slot = r.host_slot;
             r.disk_src = r.host_slot;
         }
-        if (cfg_.ckpt_disk_slots > 0 && r.ck_host >= 0 && !r.ck_on_disk && r.ck_disk_src < 0) {
-            if (ck_disk_budget > 0) {
-                j.ck_host  = r.ck_host;
-                j.ck_pos   = r.ck_pos;
-                j.ck_bytes = cfg_.ckpt_bytes;
-                r.ck_disk_src = r.ck_host;
-                --ck_disk_budget;
-            } else {
-                later.push_back(key);
-            }
+        if (wants_ck_disk(r)) {
+            if (ck_disk_budget > 0) take_ck(key, r, j);
+            else later.push_back(key);
         }
-        if (j.host_slot < 0 && j.ck_host < 0) continue;
+        if (j.host_slot < 0 && j.ck_slot < 0) continue;
         out->push_back(std::move(j));
         ++n;
     }
@@ -861,7 +649,6 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
         j.key = ri->first;
         j.host_slot = r.host_slot;
         j.bytes = cfg_.entry_bytes;
-        j.ck_host = r.ck_host;
         unlist(r);
         r.pending = true;
         out->push_back(std::move(j));
@@ -882,29 +669,44 @@ bool IdleTiers::plan_promote(const BlockHash& key, TierJob* out) {
     out->key = key;
     out->host_slot = r.host_slot;
     out->bytes = cfg_.entry_bytes;
-    /* THE STATE COMES BACK WITH THE BLOCKS OR THE PROMOTION IS HALF A PROMOTION. `ck_dev` is an
-     * output: the engine allocates the device slot, because only it holds a KVManager, and fills
-     * it before this record is told the move succeeded. A snapshot still in its device slot needs
-     * nothing -- the cache's index entry for it was never detached. */
-    out->ck_dev  = -1;
-    out->ck_host = r.ck_host;
-    out->ck_pos  = r.ck_pos;
-    out->ck_want = r.ck_dev < 0 && (r.ck_host >= 0 || r.ck_on_disk);
-    out->ck_bytes = cfg_.ckpt_bytes;
     if (r.fetched_ns) ++stats_.disk_hits; else ++stats_.host_hits;
     unlist(r);
     r.pending = true;
     return true;
 }
 
+/* THE DEEPEST SNAPSHOT ON THE CHAIN, wherever it is and whatever tier its blocks are on: that is
+ * the one the hit resumes from, and it is read off disk only when the disk is the one place it
+ * is. Its record may be in VRAM -- a snapshot can leave its slot while its blocks stay -- and then
+ * the read is of the snapshot alone. A record with a job out is passed over. */
+size_t IdleTiers::deepest_snapshot(const std::vector<BlockHash>& chain) const {
+    size_t deep = chain.size();
+    for (size_t i = 0; i < chain.size(); ++i) {
+        auto it = recs_.find(chain[i]);
+        if (it == recs_.end()) continue;
+        const Rec& r = it->second;
+        if (r.pending || r.doomed) continue;
+        if (r.ck_slot >= 0 || r.ck_on_disk) deep = i;
+    }
+    return deep;
+}
+
+bool IdleTiers::snapshot_fetch_wanted(const std::vector<BlockHash>& chain) const {
+    if (!ckpt_disk_on() || chain.empty()) return false;
+    std::lock_guard lk(mu_);
+    const size_t deep = deepest_snapshot(chain);
+    if (deep >= chain.size()) return false;
+    const Rec& r = recs_.find(chain[deep])->second;
+    return r.ck_slot < 0 && r.ck_on_disk;
+}
+
 bool IdleTiers::plan_fetch(const std::vector<BlockHash>& chain, std::vector<TierJob>* out,
-                           uint64_t now_ns) {
+                           uint64_t now_ns, int32_t* ck_slot) {
     if (!disk_on() || chain.empty()) return false;
     std::lock_guard lk(mu_);
     bool wait = false;
     std::vector<Rec*> recs(chain.size(), nullptr);
     std::vector<size_t> need;          /* chain positions whose blocks are only on disk */
-    size_t deep = chain.size();        /* the deepest record a restore wants a snapshot for */
     for (size_t i = 0; i < chain.size(); ++i) {
         auto it = recs_.find(chain[i]);
         if (it == recs_.end()) continue;
@@ -913,16 +715,18 @@ bool IdleTiers::plan_fetch(const std::vector<BlockHash>& chain, std::vector<Tier
         if (r.pending || r.doomed || r.tier == KVTier::Device) continue;
         recs[i] = &r;
         if (r.tier == KVTier::Disk) need.push_back(i);
-        if (r.ck_dev < 0 && (r.ck_host >= 0 || r.ck_on_disk)) deep = i;
     }
-    const bool ck_read = deep < chain.size() && recs[deep]->ck_host < 0 &&
-                         cfg_.ckpt_disk_slots > 0 && ck_arena_.enabled();
+    const size_t deep = deepest_snapshot(chain);
+    Rec* deep_rec = deep < chain.size() ? &recs_.find(chain[deep])->second : nullptr;
+    const bool ck_read = deep_rec && deep_rec->ck_slot < 0 && deep_rec->ck_on_disk &&
+                         ckpt_disk_on() && ck_slot && *ck_slot >= 0;
     if (need.empty() && !ck_read) return wait;
 
     /* THE ROOM, OUT OF EVERYTHING BUT THIS CHAIN. What the disk also holds goes for nothing
      * (make_room); the chain's own host copies are what the restore is about to read, and giving
      * one up to read another would only move the gap. */
     for (Rec* r : recs) if (r) r->keep = true;
+    if (deep_rec) deep_rec->keep = true;
     std::vector<int32_t> slots;
     if (!need.empty()) {
         const int64_t want = (int64_t)need.size();
@@ -935,12 +739,8 @@ bool IdleTiers::plan_fetch(const std::vector<BlockHash>& chain, std::vector<Tier
             for (int32_t k = 0; k < got; ++k) slots.push_back(s + k);
         }
     }
-    int32_t ck_slot = -1;
-    if (ck_read) {
-        ck_slot = ck_arena_.alloc();
-        if (ck_slot < 0) ck_slot = evict_snapshot_slot(/*lossless=*/true);
-    }
     for (Rec* r : recs) if (r) r->keep = false;
+    if (deep_rec) deep_rec->keep = false;
 
     /* IN CHAIN ORDER, AND CUT WHERE THE SLOTS RAN OUT: a hit needs a contiguous prefix, so an entry
      * read past a gap would be read for nothing. */
@@ -953,26 +753,24 @@ bool IdleTiers::plan_fetch(const std::vector<BlockHash>& chain, std::vector<Tier
         j.bytes = cfg_.entry_bytes;
         out->push_back(std::move(j));
     }
-    if (ck_slot >= 0) {
-        /* Only a snapshot the restore will reach: every disk entry at or before it has a slot. */
-        const bool reached = slots.size() == need.size() || need[slots.size()] > deep;
-        if (!reached) {
-            ck_arena_.free(ck_slot);
-        } else {
-            TierJob* j = nullptr;
-            for (size_t k = first; k < out->size(); ++k)
-                if ((*out)[k].key == chain[deep]) { j = &(*out)[k]; break; }
-            if (!j) {
-                out->push_back(TierJob{});
-                j = &out->back();
-                j->kind = TierJob::Kind::ToHost;
-                j->key = chain[deep];
-                j->bytes = cfg_.entry_bytes;
-            }
-            j->ck_host  = ck_slot;
-            j->ck_pos   = recs[deep]->ck_pos;
-            j->ck_bytes = cfg_.ckpt_bytes;
+    /* ONLY A SNAPSHOT THE RESTORE WILL REACH: every disk entry at or before it has a slot.
+     * Otherwise the store slot stays the caller's. */
+    if (ck_read && (slots.size() == need.size() || need[slots.size()] > deep)) {
+        TierJob* j = nullptr;
+        for (size_t k = first; k < out->size(); ++k)
+            if ((*out)[k].key == chain[deep]) { j = &(*out)[k]; break; }
+        if (!j) {
+            out->push_back(TierJob{});
+            j = &out->back();
+            j->kind = TierJob::Kind::ToHost;
+            j->key = chain[deep];
+            j->bytes = cfg_.entry_bytes;
         }
+        j->ck_want  = true;
+        j->ck_slot  = *ck_slot;
+        j->ck_pos   = deep_rec->ck_pos;
+        j->ck_bytes = cfg_.ckpt_bytes;
+        *ck_slot = -1;
     }
     for (size_t k = first; k < out->size(); ++k) {
         Rec& r = recs_[(*out)[k].key];
@@ -1000,39 +798,49 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (!r || r->host_slot != job.host_slot) give_slot(job.host_slot);
             else if (ok) { set_on_disk(*r, true); ++stats_.to_disk; }
         }
-        if (job.ck_host >= 0) {
-            if (r && r->ck_disk_src == job.ck_host) r->ck_disk_src = -1;
-            if (!r || r->ck_host != job.ck_host) ck_arena_.free(job.ck_host);
-            else if (ok && job.ck_ok) { r->ck_on_disk = true; ++stats_.ck_to_disk; }
+        if (job.ck_slot >= 0) {
+            /* THE STORE SLOT IS FREE TO WRITE AGAIN, and one the cache let go of meanwhile goes
+             * back now. */
+            auto rd = std::find(ck_reading_.begin(), ck_reading_.end(), job.ck_slot);
+            if (rd != ck_reading_.end()) ck_reading_.erase(rd);
+            auto fa = std::find(ck_free_after_.begin(), ck_free_after_.end(), job.ck_slot);
+            if (fa != ck_free_after_.end()) {
+                ck_free_after_.erase(fa);
+                ck_frees_.push_back(job.ck_slot);
+            }
+            /* ON DISK ONLY IF THE RECORD STILL NAMES THE SLOT THE WRITE READ. A new commit at this
+             * key, or a release by the cache, moved it while the write ran, and the bytes that
+             * landed describe a state nobody holds any more; a new commit is written on its own. */
+            if (r && r->ck_disk_src == job.ck_slot) {
+                r->ck_disk_src = -1;
+                if (ok && job.ck_ok && r->ck_slot == job.ck_slot) {
+                    r->ck_on_disk = true;
+                    ++stats_.ck_to_disk;
+                }
+            }
+            if (r) queue_disk(job.key, *r);
         }
         /* A write that failed is not tried again: a store that refused it once will refuse the
          * next, and the entry stays host-only, which is what it was before. */
         return;
     }
 
+    /* A store slot a read was given and nothing took goes back to the store. */
+    auto ck_back = [&] { if (job.ck_want && job.ck_slot >= 0) ck_frees_.push_back(job.ck_slot); };
+
     if (it == recs_.end()) {
-        /* Nothing names the slots a copy was handed but the job itself. */
-        if (job.kind == TierJob::Kind::WriteBack) {
-            give_slot(job.host_slot);
-            ck_arena_.free(job.ck_host);
-        }
+        /* Nothing names the slots a job was handed but the job itself. */
+        if (job.kind == TierJob::Kind::WriteBack) give_slot(job.host_slot);
+        ck_back();
         return;
     }
     Rec& r = it->second;
     r.pending = false;
     r.fetching = false;
-    const bool was_reading = r.ck_reading;
-    r.ck_reading = false;
     /* A promotion the chain was cut before, or a read that never ran, is not a failure: nothing
      * was tried. */
     const bool may_skip = job.kind == TierJob::Kind::ToDevice || job.kind == TierJob::Kind::ToHost;
     if (!ok && (!may_skip || job.started)) ++stats_.failures;
-
-    /* A device slot the cache let go of while this copy read it is free to go now. */
-    if (was_reading && r.ck_free_after >= 0) {
-        ck_frees_.push_back(r.ck_free_after);
-        r.ck_free_after = -1;
-    }
 
     /* A record that was forgotten mid-transfer is finished off here and nowhere else. Doing it at
      * the top, before the per-kind handling, means no branch below has to remember to check. */
@@ -1042,7 +850,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
          * slot the record never owned; freeing only the record's would leak those, and freeing
          * the job's as well where they ARE the record's would return one slot twice. */
         if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
-        if (job.ck_host   >= 0 && job.ck_host   != r.ck_host)   ck_arena_.free(job.ck_host);
+        ck_back();
         release_storage(job.key, r);
         recs_.erase(it);
         return;
@@ -1058,21 +866,10 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                     give_slot(job.host_slot);
                 }
             }
-            if (job.ck_host >= 0) {
-                /* THE SNAPSHOT IS KEPT ONLY IF IT IS STILL THE ONE THAT WAS COPIED. A new commit
-                 * at this key, or a release by the cache, moved the record's device slot while the
-                 * copy ran, and the bytes that landed describe a state nobody holds any more. */
-                if (ok && job.ck_ok && r.ck_dev == job.ck_dev && r.ck_host < 0) {
-                    r.ck_host = job.ck_host;
-                    ++stats_.ck_to_host;
-                } else {
-                    ck_arena_.free(job.ck_host);
-                }
-            }
             relist(job.key, r);
             /* Clean now: the cache is asked whether the VRAM copy can go. */
             if (r.tier == KVTier::Device && r.host_slot >= 0) queue_clean(job.key, r);
-            /* A copy that failed, or a snapshot the budget left behind, is tried again. */
+            /* A copy that failed is tried again. */
             queue_copy(job.key, r);
             /* And what landed goes on to disk. */
             queue_disk(job.key, r);
@@ -1092,30 +889,6 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 /* THE CLOCK RESTARTS: the entry came back because a request is about to hit it. */
                 if (now_ns) r.used_ns = now_ns;
                 r.fetched_ns = 0;
-                if (job.ck_dev >= 0) {
-                    r.ck_dev = job.ck_dev;
-                    r.ck_host = job.ck_host;
-                    ++stats_.ck_promoted;
-                } else if (job.ck_want && job.ck_host >= 0 && job.ck_ok) {
-                    /* THE BLOCKS CAME BACK AND THE STATE DID NOT -- no device slot was free for it.
-                     * This turn replays its linear layers from an older checkpoint or from zero,
-                     * but the host copy is intact and is KEPT: the cache's entry for it stays
-                     * detached, and the next time the blocks leave VRAM and come back the snapshot
-                     * comes with them. Dropping it here would make one full slot pool cost the
-                     * session its state for good. */
-                    r.ck_host = job.ck_host;
-                } else if (job.ck_want && job.ck_ok && r.ck_on_disk) {
-                    /* No host slot to read the state through, and every one the arena holds is
-                     * some other session's only copy. It stays on disk, reachable next time. */
-                } else if (job.ck_want) {
-                    /* The host copy itself could not be read -- from disk, or it was never there.
-                     * There is nothing left to offer and the cache has to hear so. */
-                    if (job.ck_host >= 0 && job.ck_host != r.ck_host) ck_arena_.free(job.ck_host);
-                    free_ck_host(r);
-                    r.ck_on_disk = false;
-                    ++stats_.ck_drops;
-                    if (on_ck_drop_) on_ck_drop_(job.key);
-                }
                 ++stats_.promoted;
                 queue_clean(job.key, r);
                 queue_disk(job.key, r);
@@ -1135,22 +908,16 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
              * still holds an entry naming blocks that are not ours any more, and left alone it
              * would serve them. */
             if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
-            if (job.ck_host >= 0 && job.ck_host != r.ck_host) ck_arena_.free(job.ck_host);
-            {
-                const bool had_ck = r.ck_on_disk || r.ck_host >= 0 || job.ck_want;
-                free_host(r);
-                set_on_disk(r, false);
-                free_ck_host(r);
-                recs_.erase(it);
-                if (had_ck) { ++stats_.ck_drops; if (on_ck_drop_) on_ck_drop_(job.key); }
-            }
+            release_storage(job.key, r);
+            recs_.erase(it);
             if (on_drop_) on_drop_(job.key);
             return;
 
         case TierJob::Kind::DropHost:
             give_slot(job.host_slot);
             ++stats_.host_drops;
-            if (job.ck_host >= 0) { ck_arena_.free(job.ck_host); ++stats_.ck_drops; }
+            r.host_slot = -1;
+            release_storage(job.key, r);
             recs_.erase(it);
             if (on_drop_) on_drop_(job.key);
             return;
@@ -1159,7 +926,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (!job.started) {
                 /* NEVER READ: the slots go back and the record is where it was, on disk. */
                 give_slot(job.host_slot);
-                if (job.ck_host >= 0) ck_arena_.free(job.ck_host);
+                ck_back();
                 relist(job.key, r);
                 return;
             }
@@ -1168,13 +935,9 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                  * not tell the tiers, and a slot that fails its verify is dropped by the read. The
                  * record claims bytes nobody has, so it goes, and the cache has to hear so. */
                 give_slot(job.host_slot);
-                if (job.ck_host >= 0) ck_arena_.free(job.ck_host);
-                const bool had_ck = r.ck_dev < 0 && (r.ck_on_disk || r.ck_host >= 0);
-                free_host(r);
-                set_on_disk(r, false);
-                free_ck_host(r);
+                ck_back();
+                release_storage(job.key, r);
                 recs_.erase(it);
-                if (had_ck) { ++stats_.ck_drops; if (on_ck_drop_) on_ck_drop_(job.key); }
                 if (on_drop_) on_drop_(job.key);
                 return;
             }
@@ -1183,14 +946,17 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 r.tier = KVTier::Host;
                 ++stats_.fetched;
             }
-            if (job.ck_host >= 0) {
-                if (job.ck_ok && r.ck_host < 0 && r.ck_dev < 0) {
-                    r.ck_host = job.ck_host;
+            if (job.ck_want && job.ck_slot >= 0) {
+                /* THE SNAPSHOT IS IN ITS STORE SLOT AGAIN, and keeps its disk copy -- which is what
+                 * lets the slot go again for nothing. The engine hands the slot to the cache's
+                 * index entry (PrefixCache::reattach_snapshot). */
+                if (job.ck_ok && r.ck_slot < 0) {
+                    r.ck_slot = job.ck_slot;
                     ++stats_.ck_fetched;
                 } else {
-                    ck_arena_.free(job.ck_host);
-                    if (!job.ck_ok && r.ck_dev < 0 && r.ck_host < 0 && r.ck_on_disk) {
-                        /* The snapshot store lost it; the blocks are still good. */
+                    ck_back();
+                    if (!job.ck_ok && r.ck_slot < 0 && r.ck_on_disk) {
+                        /* The disk store lost it; the blocks are still good. */
                         r.ck_on_disk = false;
                         ++stats_.ck_drops;
                         if (on_ck_drop_) on_ck_drop_(job.key);
@@ -1222,7 +988,7 @@ static bool chain_extends(const std::vector<BlockHash>& shorter,
 }
 
 void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
-                             uint64_t now_ns) {
+                             uint64_t now_ns, const std::string& label) {
     if (chain.empty()) return;
     std::lock_guard lk(mu_);
 
@@ -1242,6 +1008,9 @@ void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, i
      * to say which of them republished. So the most recent of them is touched and no row is
      * added, which is the one answer that is wrong about nothing. */
     uint64_t first_seen = 0;
+    /* A conversation's label outlives the turn that sent it: a later turn without one keeps the
+     * name an earlier one gave. */
+    std::string kept_label = label;
     bool absorbed = false;
     std::vector<uint64_t>& at_root = roots_[chain[0]];
     for (size_t i = 0; i < at_root.size();) {
@@ -1250,6 +1019,7 @@ void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, i
         if (!chain_extends(it->second.chain, chain)) { ++i; continue; }
         if (first_seen == 0 || it->second.first_seen_ns < first_seen)
             first_seen = it->second.first_seen_ns;
+        if (kept_label.empty()) kept_label = it->second.label;
         sessions_.erase(it);
         at_root.erase(at_root.begin() + (long)i);
         absorbed = true;
@@ -1262,7 +1032,11 @@ void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, i
             if (it == sessions_.end() || !chain_extends(chain, it->second.chain)) continue;
             if (!newest || it->second.last_used_ns > newest->last_used_ns) newest = &it->second;
         }
-        if (newest) { newest->last_used_ns = now_ns; return; }
+        if (newest) {
+            newest->last_used_ns = now_ns;
+            if (!label.empty()) newest->label = label;
+            return;
+        }
     }
 
     Session& s = sessions_[id];
@@ -1270,6 +1044,7 @@ void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, i
     s.n_tokens = n_tokens;
     s.first_seen_ns = first_seen ? first_seen : now_ns;
     s.chain = chain;
+    s.label = std::move(kept_label);
     at_root.push_back(id);
 }
 
@@ -1313,16 +1088,17 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
             si.model = model_;
             si.n_tokens = kv.second.n_tokens;
             si.first_seen_ns = kv.second.first_seen_ns;
+            si.label = kv.second.label;
             si.last_used_ns = kv.second.last_used_ns;
             si.bytes = (int64_t)kv.second.chain.size() * cfg_.entry_bytes;
             out.push_back(std::move(si));
         }
     }
-    /* SNAPSHOTS ON DISK, each once. Nothing keeps a running count of them -- a host snapshot has
-     * an arena slot to count and a disk one has only a flag on its record -- and this walk visits
+    /* SNAPSHOTS IN THE STORE AND ON DISK, each once. The store is the engine's and is not read
+     * from this thread, and a disk snapshot has only a flag on its record -- but this walk visits
      * every record a stored conversation reaches, so it counts them here. They are sparse, one
-     * per checkpoint interval, so the set stays small beside the walk that fills it. */
-    std::unordered_set<BlockHash, BlockHashHash> disk_snaps;
+     * per checkpoint interval, so the sets stay small beside the walk that fills them. */
+    std::unordered_set<BlockHash, BlockHashHash> disk_snaps, host_snaps;
     size_t kept = 0;
     for (size_t k = 0; k < out.size(); ++k) {
         SessionInfo& si = out[k];
@@ -1351,15 +1127,13 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
                     case KVTier::Disk:   ++si.on_disk;   break;
                 }
                 /* THE LINEAR HALF, COUNTED WHERE ITS BYTES ACTUALLY ARE and not where the blocks
-                 * are. They normally agree, because a snapshot moves with the record it belongs
-                 * to; when they do not -- a snapshot that could not be placed and stayed on the
-                 * device -- the page says so rather than averaging the two into something neither
-                 * is. */
-                const bool ck = rr.ck_dev >= 0 || rr.ck_host >= 0 || rr.ck_on_disk;
-                if (rr.ck_dev >= 0)        { ++si.snapshots; ++si.snap_device; }
-                else if (rr.ck_host >= 0)  { ++si.snapshots; ++si.snap_host; }
+                 * are: a snapshot is in host memory from the moment it is saved, whatever tier
+                 * its blocks are on, and on disk alone once the store has given its slot up. */
+                const bool ck = rr.ck_slot >= 0 || rr.ck_on_disk;
+                if (rr.ck_slot >= 0)       { ++si.snapshots; ++si.snap_host; }
                 else if (rr.ck_on_disk)    { ++si.snapshots; ++si.snap_disk; }
                 if (rr.ck_on_disk && occ) disk_snaps.insert(h);
+                if (rr.ck_slot >= 0 && occ) host_snaps.insert(h);
                 if (ck && rr.ck_pos > si.resume_tokens) si.resume_tokens = rr.ck_pos;
             }
             if (at >= chain.size()) break;
@@ -1377,11 +1151,12 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
     if (occ) {
         Slice lk(mu_);
         occ->host_bytes = arena_.used_slots() * cfg_.entry_bytes +
-                          ck_arena_.used_slots() * cfg_.ckpt_bytes;
+                          (int64_t)host_snaps.size() * cfg_.ckpt_bytes;
         occ->disk_bytes = stats_.disk_bytes + (int64_t)disk_snaps.size() * cfg_.ckpt_bytes;
-        /* The cap the operator gave, which the snapshot store was carved out of -- the same scope
-         * as `host_bytes` above, which counts both arenas. */
-        occ->host_cap_bytes = host_on() ? cfg_.host_cap_bytes + ck_arena_.cap_bytes() : 0;
+        /* What the operator gave the block arena and the snapshot store -- the same scope as
+         * `host_bytes` above, which counts both. */
+        occ->host_cap_bytes = (host_on() ? cfg_.host_cap_bytes : 0) +
+                              cfg_.ckpt_slots * cfg_.ckpt_bytes;
         occ->disk_cap_bytes = disk_on() ? cfg_.disk_cap_bytes : 0;
     }
     return out;

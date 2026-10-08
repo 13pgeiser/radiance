@@ -73,9 +73,20 @@ int ref_grid_embed         (const RadArgs*, RadStream);
 int ref_add                (const RadArgs*, RadStream);
 int ref_mul                (const RadArgs*, RadStream);
 int ref_silu_mul           (const RadArgs*, RadStream);
+int ref_act_mul            (const RadArgs*, RadStream);
+int ref_mul_weight         (const RadArgs*, RadStream);
+int ref_seg_mean           (const RadArgs*, RadStream);
+int ref_pool_rows          (const RadArgs*, RadStream);
+int ref_relu               (const RadArgs*, RadStream);
+int ref_clamp              (const RadArgs*, RadStream);
+int ref_conv2d             (const RadArgs*, RadStream);
+int ref_conv1d_dw          (const RadArgs*, RadStream);
+int ref_rel_sinusoid       (const RadArgs*, RadStream);
+int ref_attn_local_rel     (const RadArgs*, RadStream);
 int ref_gelu               (const RadArgs*, RadStream);
 int ref_silu               (const RadArgs*, RadStream);
 int ref_sigmoid            (const RadArgs*, RadStream);
+int ref_fill               (const RadArgs*, RadStream);
 int ref_gather_rows        (const RadArgs*, RadStream);
 int ref_scatter_rows       (const RadArgs*, RadStream);
 int ref_ngram_ids          (const RadArgs*, RadStream);
@@ -114,6 +125,7 @@ int ref_kv_store           (const RadArgs*, RadStream);
 int ref_rope               (const RadArgs*, RadStream);
 int ref_rope_table         (const RadArgs*, RadStream);
 int ref_qk_norm_rope       (const RadArgs*, RadStream);
+int ref_qsa_block_key      (const RadArgs*, RadStream);
 
 /* ---- mixture of experts */
 int ref_router_topk        (const RadArgs*, RadStream);
@@ -156,6 +168,7 @@ int ref_sample_merge_topk  (const RadArgs*, RadStream);
 int ref_sample_mask        (const RadArgs*, RadStream);
 int ref_sample_pick        (const RadArgs*, RadStream);
 int ref_sample_argmax      (const RadArgs*, RadStream);
+int ref_sample_logprobs    (const RadArgs*, RadStream);
 
 /* ============================== OPERAND DESCRIPTION ==============================
  *
@@ -189,9 +202,20 @@ REF_SHAPE_FN(ref_grid_embed);
 REF_SHAPE_FN(ref_add);
 REF_SHAPE_FN(ref_mul);
 REF_SHAPE_FN(ref_silu_mul);
+REF_SHAPE_FN(ref_act_mul);
+REF_SHAPE_FN(ref_mul_weight);
+REF_SHAPE_FN(ref_seg_mean);
+REF_SHAPE_FN(ref_pool_rows);
+REF_SHAPE_FN(ref_relu);
+REF_SHAPE_FN(ref_clamp);
+REF_SHAPE_FN(ref_conv2d);
+REF_SHAPE_FN(ref_conv1d_dw);
+REF_SHAPE_FN(ref_rel_sinusoid);
+REF_SHAPE_FN(ref_attn_local_rel);
 REF_SHAPE_FN(ref_gelu);
 REF_SHAPE_FN(ref_silu);
 REF_SHAPE_FN(ref_sigmoid);
+REF_SHAPE_FN(ref_fill);
 REF_SHAPE_FN(ref_gather_rows);
 REF_SHAPE_FN(ref_scatter_rows);
 REF_SHAPE_FN(ref_ngram_ids);
@@ -227,6 +251,7 @@ REF_SHAPE_FN(ref_kv_store);
 REF_SHAPE_FN(ref_rope);
 REF_SHAPE_FN(ref_rope_table);
 REF_SHAPE_FN(ref_qk_norm_rope);
+REF_SHAPE_FN(ref_qsa_block_key);
 
 REF_SHAPE_FN(ref_router_topk);
 REF_SHAPE_FN(ref_moe_scatter);
@@ -262,6 +287,7 @@ REF_SHAPE_FN(ref_sample_merge_topk);
 REF_SHAPE_FN(ref_sample_mask);
 REF_SHAPE_FN(ref_sample_pick);
 REF_SHAPE_FN(ref_sample_argmax);
+REF_SHAPE_FN(ref_sample_logprobs);
 
 }  /* extern "C" */
 #endif /* RAD_REF_OPS_H */

@@ -129,7 +129,7 @@ static std::vector<std::string> home_subdirs(const std::string& home, const char
 
 int rad_tools_load_plugins(const std::string& home, const std::vector<std::string>& hierarchy,
                            const std::string& arch_id, const std::string& quant,
-                           LoadedPlugins* out) {
+                           LoadedPlugins* out, bool imported) {
     if (!out) return RAD_E_INVAL;
     *out = LoadedPlugins{};
 
@@ -185,6 +185,35 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
             out->arch_version = p.version;
             out->arch_id      = p.arch_id;
             out->arch_quant   = p.arch_quant;
+        }
+    }
+
+    /* AN IMPORTED QUANTISATION is served by the family's quantised plugin (startup.h). */
+    if (imported && !arch_id.empty() && out->arch_plugin.empty()) {
+        std::vector<const Plugin*> fam, quantised;
+        for (const Plugin& p : r.plugins())
+            if (p.kind == RAD_PLUGIN_ARCH && p.arch_id == arch_id) {
+                fam.push_back(&p);
+                if (!p.arch_quant.empty()) quantised.push_back(&p);
+            }
+        const Plugin* pick = quantised.size() == 1 ? quantised[0]
+                           : quantised.empty() && fam.size() == 1 ? fam[0] : nullptr;
+        if (!pick && quantised.size() > 1) {
+            std::string names;
+            for (const Plugin* p : quantised) names += (names.empty() ? "" : ", ") + p->arch_quant;
+            RAD_ERR("'%s' is quantised by %s and imported weight by weight, and '%s' has more than "
+                    "one quantised plugin (%s) to serve it; none is chosen for it",
+                    arch_id.c_str(), quant.c_str(), arch_id.c_str(), names.c_str());
+            return RAD_E_NOTFOUND;
+        }
+        if (pick) {
+            out->arch_plugin  = pick->name;
+            out->arch_version = pick->version;
+            out->arch_id      = pick->arch_id;
+            out->arch_quant   = pick->arch_quant;
+            RAD_INFO("quantisation '%s' is imported weight by weight; '%s' serves it as %s",
+                     quant.c_str(), pick->name.c_str(),
+                     pick->arch_quant.empty() ? "(unquantised)" : pick->arch_quant.c_str());
         }
     }
 
@@ -347,7 +376,9 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
      * the same resolution as the plugin's. A sampler op that does not resolve is deliberately NOT
      * a declare failure -- a deployment that never sends `typical_p` does not need a typical
      * kernel -- so this returning negative means something structural, not a miss. */
-    if (also) {
+    /* NOT FOR AN EMBEDDING PROGRAM (rad_declare_pooled): it samples nothing, so a sampler chain
+     * in it would be ops and buffers no step ever issues. */
+    if (also && b.program().pooled_buf == RAD_NULL_HANDLE) {
         /* THE WIDTH THE PLUGIN ACTUALLY DECLARED, handed over rather than re-derived. The sampler
          * needs to know how much vocabulary THIS RANK produces, and the one place that is a fact
          * is the logits buffer the plugin just named. Computing it a second time from n_vocab and

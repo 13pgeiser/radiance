@@ -18,8 +18,11 @@
 #include <cstring>
 #include <atomic>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <cstdint>
 
 namespace rad {
 
@@ -64,16 +67,50 @@ static std::string device_inventory(const DeviceBackend* b) {
     return s;
 }
 
+/* COMPUTE WAVE SAVE/RESTORE OFF IS A GPU HANG WAITING FOR AN EVICTION. The driver evicts a
+ * process's queues whenever host memory the card maps is moved or reclaimed under memory pressure,
+ * and a serve with a host pool or a host KV tier maps gigabytes of it. With
+ * amdgpu.cwsr_enable=0 it cannot preempt a running queue and waits for it to drain, which a queue
+ * a serve keeps fed never does: the queue stops inside whatever kernel it was running, MES fails
+ * REMOVE_QUEUE, and the driver resets the card. Said at startup because nothing later can tell
+ * that hang from a kernel bug. */
+static void warn_cwsr_off() {
+    FILE* f = std::fopen("/sys/module/amdgpu/parameters/cwsr_enable", "r");
+    if (!f) return;
+    int v = -1;
+    const int got = std::fscanf(f, "%d", &v);
+    std::fclose(f);
+    if (got == 1 && v == 0)
+        RAD_WARN("device: amdgpu cwsr_enable is 0, so the driver cannot preempt a running queue: "
+                 "any queue eviction (host memory the card maps, moved under memory pressure) waits "
+                 "for a queue a serve never lets drain, and ends in a GPU hang and reset. Set "
+                 "amdgpu.cwsr_enable=1 (module option, then rebuild the initramfs and reboot)");
+}
+
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+/* THE HOST BACKEND IN A BUILD THAT HAS HIP STILL COUNTS THE GPU CODE PLUGINS BRING. The
+ * registration hooks are this build's own exported symbols and see every dlopen'ed kernel
+ * library's fat binaries, card or no card, so the plugin loader can bracket each dlopen and know
+ * which library brought device code. An engine serving here leaves that library's device rows out
+ * of selection (Registry::set_no_device_code); a tool that only selects keeps them. */
+static DeviceBackend g_host_beside_hip;
+#endif
+
 static const DeviceBackend* select_backend() {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     if (const DeviceBackend* b = aql_backend_if_present()) {
         RAD_INFO("device: AQL backend, %d device(s) [%s]", b->count(),
                  device_inventory(b).c_str());
+        warn_cwsr_off();
         return b;
     }
     RAD_INFO("device: built with HIP but no device is visible -- using the host backend");
-#endif
+    g_host_beside_hip = *host_backend();
+    g_host_beside_hip.code_mark = aql_code_registered;
+    const DeviceBackend* b = &g_host_beside_hip;
+#else
     const DeviceBackend* b = host_backend();
+#endif
     RAD_INFO("device: host backend, %d device(s) [%s]", b->count(), device_inventory(b).c_str());
     return b;
 }
@@ -113,7 +150,19 @@ const char* device_backend_name() { return dev()->name; }
  * exactly that reason -- the ledger says what the core spent, the card says what was spent.
  *
  * RADIANCE_TRACE_ALLOC=N logs every allocation of at least N bytes as it happens. That is the
- * instrument; the counters are the summary. */
+ * instrument; the counters are the summary.
+ *
+ * RADIANCE_DEBUG_POISON_ALLOC=B fills every fresh DEVICE allocation with byte B (0..255) before
+ * it is handed out, so a buffer that is read before anything wrote it shows up as garbage rather
+ * than as the zeros a wiped card hands back by luck. A card that has just been through a driver
+ * reset ("VRAM is lost") is that garbage for real, which is where such a read is otherwise first
+ * seen. A correct engine serves the same output with it set. RADIANCE_DEBUG_POISON_RANGE=lo:hi
+ * narrows the fill to device allocations with ordinal in [lo, hi) -- ordinals count from 1 in
+ * allocation order ON THE ALLOCATING THREAD, the `#n on this thread` the trace prints -- to bisect
+ * to the one allocation that matters. Both are instruments: the fill is synchronous, through one
+ * stream per thread and device that lives until exit (a stream is a hardware queue, and creating
+ * and destroying one per allocation is both slow and the queue churn ROCr's Trim path faults on).
+ * A byte outside 0..255 or a range that does not parse is refused at the first allocation. */
 namespace rad {
 namespace {
 
@@ -136,6 +185,36 @@ int64_t trace_floor() {
         return x >= 0 ? (int64_t)x : (int64_t)0;
     }();
     return v;
+}
+
+/* -1 when off; otherwise the byte. */
+int poison_byte() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_DEBUG_POISON_ALLOC");
+        if (!e || !*e) return -1;
+        char* end = nullptr;
+        const long x = std::strtol(e, &end, 0);
+        if (*end || x < 0 || x > 255) {
+            RAD_ERR("RADIANCE_DEBUG_POISON_ALLOC=%s is not a byte (0..255)", e);
+            std::abort();
+        }
+        return (int)x;
+    }();
+    return v;
+}
+
+/* [lo, hi) over device-allocation ordinals; the whole run when unset. */
+bool poison_in_range(int64_t ordinal) {
+    static const std::pair<int64_t, int64_t> r = [] {
+        const char* e = std::getenv("RADIANCE_DEBUG_POISON_RANGE");
+        long long lo = 0, hi = INT64_MAX;
+        if (e && *e && (std::sscanf(e, "%lld:%lld", &lo, &hi) != 2 || lo < 0 || hi <= lo)) {
+            RAD_ERR("RADIANCE_DEBUG_POISON_RANGE=%s is not lo:hi with 0 <= lo < hi", e);
+            std::abort();
+        }
+        return std::make_pair((int64_t)lo, (int64_t)hi);
+    }();
+    return ordinal >= r.first && ordinal < r.second;
 }
 
 const char* kind_name(int kind) {
@@ -367,21 +446,47 @@ using rad::dev;
 extern "C" {
 
 int  rad_dev_count(void)                          { return dev()->count(); }
-int  rad_dev_set(int device)                      { return dev()->set(device); }
+/* The device this thread last selected, for the poison fill's stream (rad_dev_alloc). */
+static thread_local int t_device = 0;
+static thread_local std::map<int, RadStream> t_poison_stream;
+int  rad_dev_set(int device) {
+    const int st = dev()->set(device);
+    if (st == RAD_OK) t_device = device;
+    return st;
+}
 int  rad_dev_props(int device, RadDeviceProps* o)  { return dev()->props(device, o); }
 int  rad_dev_enable_peer(int self, int peer)      { return dev()->enable_peer(self, peer); }
 
 void* rad_dev_alloc(int64_t bytes, int kind) {
+    /* The poison range is over THIS THREAD's device allocations, because a rank brings itself up on
+     * its own thread in a fixed order while the threads interleave freely: a process-wide ordinal
+     * would name a different allocation on every run, and a bisect over it would not converge. */
+    thread_local int64_t t_device_ordinal = 0;
     void* p = dev()->alloc(bytes, kind);
     if (p && kind >= 0 && kind < 4) {
         rad::g_ledger[kind].bytes.fetch_add(bytes, std::memory_order_relaxed);
-        rad::g_ledger[kind].count.fetch_add(1, std::memory_order_relaxed);
+        const int64_t total = rad::g_ledger[kind].count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const int64_t ordinal = kind == RAD_MEM_DEVICE ? ++t_device_ordinal : total;
         const int64_t floor_ = rad::trace_floor();
         if (floor_ >= 0 && bytes >= floor_)
-            RAD_INFO("alloc %s %s (%lld live in %lld allocations)", rad::kind_name(kind),
-                     rad::humanb(bytes).c_str(),
+            RAD_INFO("alloc %s %s (#%lld on this thread; %lld live in %lld allocations)",
+                     rad::kind_name(kind), rad::humanb(bytes).c_str(), (long long)ordinal,
                      (long long)rad::g_ledger[kind].bytes.load(std::memory_order_relaxed),
-                     (long long)rad::g_ledger[kind].count.load(std::memory_order_relaxed));
+                     (long long)total);
+        /* The poison fill (see the top of this file). Through the backend's own stream so it
+         * holds on both backends; synchronous, so the bytes are there before the caller sees p. */
+        const int poison = rad::poison_byte();
+        if (poison >= 0 && kind == RAD_MEM_DEVICE && rad::poison_in_range(ordinal)) {
+            RadStream& s = t_poison_stream[t_device];
+            if (!s && dev()->stream_create(&s, 0) != RAD_OK) s = nullptr;
+            if (!s || dev()->memset_async(p, poison, bytes, s) != RAD_OK ||
+                dev()->stream_sync(s) != RAD_OK)
+                RAD_WARN("poison: device allocation #%lld (%s) was not filled",
+                         (long long)ordinal, rad::humanb(bytes).c_str());
+            else if (floor_ >= 0 && bytes >= floor_)
+                RAD_INFO("poison: device allocation #%lld filled with 0x%02x", (long long)ordinal,
+                         poison);
+        }
     }
     return p;
 }

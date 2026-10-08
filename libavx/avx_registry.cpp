@@ -75,9 +75,13 @@
 #define ARR(a)  (a), (int)(sizeof(a) / sizeof((a)[0]))
 
 /* ---- elementwise and norms ---------------------------------------------------------------- */
+/* rmsnorm_add has no `mult`: it is the fused pair, and nothing fuses a scaled branch. */
+static const RadParamSpec pRmsnormAdd[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"),
+                                          P_F64O("wadd") };
 static const RadParamSpec pRmsnorm[]   = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"),
-                                           P_F64O("wadd") };
-static const RadOperandSpec oRmsnorm[] = { OPD("x"), WGT("w"), OUT("y") };
+                                           P_F64O("wadd"), P_F64O("mult") };
+/* `w` optional: absent, the gain is one. */
+static const RadOperandSpec oRmsnorm[] = { OPD("x"), WGT_O("w"), OUT("y") };
 
 static const RadParamSpec pHcRead[]    = { P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"),
                                            P_F64("eps"), P_STR("dtype"), P_F64O("wadd"),
@@ -126,9 +130,38 @@ static const RadParamSpec pGridEmbed[]   = { P_INT("M"), P_INT("n"), P_INT("side
 static const RadOperandSpec oGridEmbed[] = { INOUT("x"), WGT("table"), OPD("coord") };
 
 static const RadParamSpec pMnD[]      = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadParamSpec pMulWeight[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("scalar") };
 static const RadOperandSpec oBinary[] = { OPD("a"), OPD("b"), OUT("y") };
+static const RadOperandSpec oMulWeight[] = { OPD("x"), WGT("w"), OUT("y") };
+static const RadParamSpec pActMul[]   = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
+static const RadParamSpec pSegMean[]  = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oSegMean[] = { OPD("x"), OPD("cu_seqlens"), OUT("y") };
+static const RadParamSpec pPoolRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_F64O("mult"),
+                                          P_STR("dtype") };
 static const RadOperandSpec oGateUp[] = { OPD("gate_up"), OUT("y") };
 static const RadOperandSpec oUnary[]  = { OPD("x"), OUT("y") };
+/* The audio (USM conformer) tower's operators; libref's lists, field for field. */
+static const RadOperandSpec oClamp[]  = { OPD("x"), WGT("lo"), WGT("hi"), OUT("y") };
+static const RadParamSpec pConv2d[]   = { P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("cout"),
+                                          P_INT("kh"), P_INT("kw"), P_INT("stride"), P_INT("pad"),
+                                          P_INTO("cu_div"), P_INTO("valid_stride"),
+                                          P_STR("dtype") };
+static const RadOperandSpec oConv2d[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OPD_O("valid"),
+                                          OUT("y") };
+static const RadParamSpec pConv1dDw[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
+                                          P_STR("dtype") };
+static const RadOperandSpec oConv1dDw[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OUT("y") };
+static const RadParamSpec pRelSin[]   = { P_INT("M"), P_INT("n"), P_F64O("max_timescale"),
+                                          P_STR("dtype") };
+static const RadOperandSpec oRelSin[] = { OUT("y") };
+static const RadParamSpec pAttnLocalRel[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
+                                              P_INT("left"), P_INT("right"), P_F64("softcap"),
+                                              P_INTO("cu_div"), P_STR("dtype") };
+static const RadOperandSpec oAttnLocalRel[] = { OPD("q"), OPD("k"), OPD("v"), OPD("relk"),
+                                                WGT("pds"), OPD("cu_seqlens"), OUT("out") };
+/* `fill` has no input: `value` is the whole of what it writes. */
+static const RadParamSpec pFill[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("value") };
+static const RadOperandSpec oFill[] = { OUT("y") };
 static const RadOperandSpec oGather[] = { OPD("x"), OPD("idx"), OUT("y") };
 static const RadOperandSpec oScatterRows[] = { OPD("v"), OPD("idx"), INOUT("x") };
 
@@ -203,7 +236,7 @@ static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 
 static const RadParamSpec pAttnDense[]   = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"),
                                              P_INT("causal"), P_STR("dtype"), P_F64O("scale"),
-                                             P_INTO("max_seqlen") };
+                                             P_INTO("max_seqlen"), P_INTO("window") };
 static const RadOperandSpec oAttnDense[] = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"),
                                              OUT("out") };
 
@@ -215,17 +248,35 @@ static const RadOperandSpec oKvStore[] = { OPD("k"), OPD("v"), OPD("slot_mapping
 
 static const RadParamSpec pRope[]   = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
                                         P_INT("n_head_kv"), P_F64("theta"), P_F64("scale"),
-                                        P_STR("mode"), P_INTO("rotary_dim"), P_STRO("sections") };
+                                        P_STR("mode"), P_INTO("rotary_dim"), P_STRO("sections"),
+                                        P_F64O("yarn_factor"), P_F64O("yarn_low"),
+                                        P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
 static const RadParamSpec pRopeTable[]   = { P_INT("M"), P_INT("rot"), P_F64("theta"),
-                                             P_F64("scale"), P_STR("dtype") };
+                                             P_F64("scale"), P_STR("dtype"),
+                                             P_F64O("yarn_factor"), P_F64O("yarn_low"),
+                                             P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
 static const RadOperandSpec oRopeTable[] = { OPD("positions"), OUT("cos_sin") };
+
+/* QSA's compressed key, libr4d's schema exactly (libr4d/r4d_rows.cpp): `block_size` is `ratio`
+ * spelled for the KV group the block-key store is, `page` and `pos` are optional. */
+static const RadParamSpec pQsaBlockKey[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
+                                             P_INT("rotary_dim"), P_INTO("pos0"),
+                                             P_INTO("block_size"), P_F64("eps"), P_F64("theta"),
+                                             P_F64O("scale"), P_F64O("wadd"), P_STR("dtype"),
+                                             P_STRO("mode"), P_STRO("sections"),
+                                             P_F64O("yarn_factor"), P_F64O("yarn_low"),
+                                             P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
+static const RadOperandSpec oQsaBlockKey[] = { OPD("k"), WGT("w"), OPD_O("page"), OPD_O("pos"),
+                                               OUT("out") };
 
 static const RadParamSpec pQkNormRope[]   = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
                                               P_INT("n_head_kv"), P_F64("theta"), P_F64("eps"),
                                               P_F64O("scale"), P_STRO("mode"),
-                                              P_INTO("rotary_dim"), P_F64O("wadd") };
+                                              P_INTO("rotary_dim"), P_F64O("wadd"),
+                                              P_INTO("v_norm"), P_STRO("sections"),
+                                              P_STRO("comps") };
 static const RadOperandSpec oQkNormRope[] = { INOUT("qkv"), OPD("positions"), WGT("q_w"),
                                               WGT("k_w") };
 
@@ -372,6 +423,9 @@ static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y") };
 static const RadParamSpec pEmbed[]    = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"),
                                           P_STR("dtype"), P_INTO("vocab_offset"),
                                           P_F64O("wscale") };
+static const RadParamSpec pEmbedM[]   = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"),
+                                          P_STR("dtype"), P_INTO("vocab_offset"),
+                                          P_F64O("wscale"), P_F64O("mult") };
 static const RadOperandSpec oEmbed[]  = { OPD("tokens"), WGT("wte"), OUT("x") };
 static const RadOperandSpec oEmbedQ[] = { OPD("tokens"), WGT("wte"), WGT_O("scale"), OUT("x"),
                                           OPD_O("ahead") };
@@ -396,6 +450,9 @@ static const RadParamSpec pTopk[]        = { P_INT("M"), P_INT("n_vocab"), P_INT
 static const RadOperandSpec oTopk[]      = { OPD("logits"), OPD("params"),
                                              OUT("cand_idx"), OUT("cand_val"), OUT_O("pairs") };
 static const RadOperandSpec oArgmax[]    = { OPD("logits"), OPD("params"), OUT("token") };
+static const RadParamSpec pLogprobs[]    = { P_INT("M"), P_INT("n_vocab"), P_INT("k"),
+                                             P_INTO("vocab_off") };
+static const RadOperandSpec oLogprobs[]  = { OPD("logits"), OPD("params"), OUT("stats") };
 static const RadOperandSpec oNarrow[]    = { INOUT("cand_idx"), INOUT("cand_val"), OPD("params") };
 static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), OPD("params"),
                                              OUT("token") };
@@ -419,7 +476,7 @@ static const RadOpSchema kSchemas[] = {
 { "rmsnorm", ARR(pRmsnorm), ARR(oRmsnorm),
   "y = x * rsqrt(mean(x^2) + eps) * (w + wadd). The sum of squares is a four-accumulator vector "
   "reduction, so it does not sum in libref's order and does not claim to." },
-{ "rmsnorm_add", ARR(pRmsnorm), ARR(oRmsnormAdd),
+{ "rmsnorm_add", ARR(pRmsnormAdd), ARR(oRmsnormAdd),
   "residual_out = x + residual, then y = rmsnorm(residual_out) * w. The variance is taken from the "
   "unrounded f32 sum and the multiply reads residual_out back AFTER narrowing -- both are libref's "
   "rule and both are observable, so both are reproduced exactly." },
@@ -441,11 +498,29 @@ static const RadOpSchema kSchemas[] = {
 { "add", ARR(pMnD), ARR(oBinary), "elementwise sum." },
 { "mul", ARR(pMnD), ARR(oBinary),
   "elementwise product; `b` may have extent 1 on any axis `a` does not and is broadcast along it." },
+{ "mul_weight", ARR(pMulWeight), ARR(oMulWeight),
+  "y = x * w, `w` a weight of one element or one row, broadcast; f32 product rounded once." },
+{ "act_mul", ARR(pActMul), ARR(oBinary),
+  "y = act(a) * b, act silu / gelu / gelu_tanh, the activation rounded to y's dtype first." },
+{ "seg_mean", ARR(pSegMean), ARR(oSegMean),
+  "y[s] = the mean of x's rows in cu_seqlens segment s, summed in double, rounded once." },
+{ "relu", ARR(pMnD), ARR(oUnary), "y = max(x, 0)." },
+{ "clamp", ARR(pMnD), ARR(oClamp), "y = min(max(x, lo), hi), lo and hi one-element weights." },
+{ "conv2d", ARR(pConv2d), ARR(oConv2d),
+  "segment-wise 2-D convolution over (time, width), channels innermost, optional row mask." },
+{ "conv1d_dw", ARR(pConv1dDw), ARR(oConv1dDw),
+  "segment-wise causal depthwise convolution over time." },
+{ "rel_sinusoid", ARR(pRelSin), ARR(oRelSin), "the sinusoidal relative-position table." },
+{ "attn_local_rel", ARR(pAttnLocalRel), ARR(oAttnLocalRel),
+  "local attention with a relative-position term and a softcap (Gemma 4's audio)." },
+{ "pool_rows", ARR(pPoolRows), ARR(oUnary),
+  "y[r] = the mean of x's rows [r*k, r*k + k), rounded to y's dtype, times mult, rounded again." },
 { "silu_mul", ARR(pMnD), ARR(oGateUp),
   "silu-gated product over a fused [M, 2n] gate_up: y = silu(gate) * up." },
 { "gelu", ARR(pMnD), ARR(oUnary), "exact erf gelu." },
 { "silu", ARR(pMnD), ARR(oUnary), "silu." },
 { "sigmoid", ARR(pMnD), ARR(oUnary), "logistic sigmoid." },
+{ "fill", ARR(pFill), ARR(oFill), "y = value over [M, n], rounded once to y's dtype (default 0)." },
 { "ple_gate", ARR(pPleGate), ARR(oPleGate),
   "PLE gate: three grouped norms, a dot, a signed sqrt." },
 { "ple_conv", ARR(pPleConv), ARR(oPleConv),
@@ -502,6 +577,10 @@ static const RadOpSchema kSchemas[] = {
 { "attn_dense", ARR(pAttnDense), ARR(oAttnDense), "dense varlen attention over cu_seqlens." },
 { "kv_store", ARR(pKvStore), ARR(oKvStore), "scatter k and v into the paged cache." },
 { "rope_table", ARR(pRopeTable), ARR(oRopeTable), "cos/sin at each position's own row." },
+{ "qsa_block_key", ARR(pQsaBlockKey), ARR(oQsaBlockKey),
+  "QSA's compressed key: the mean of a block's `ratio` rows rounded to k's dtype, RMS-normed with "
+  "gain (wadd + w), rotated at the block's position with `rope`'s ladder and YaRN; libref's "
+  "arithmetic with the angles from one table a block." },
 { "rope", ARR(pRope), ARR(oRope), "rotary embedding in place." },
 { "qk_norm_rope", ARR(pQkNormRope), ARR(oQkNormRope), "per-head QK norm then rotary embedding." },
 { "scale_rows", ARR(pScaleRows), ARR(oScaleRows),
@@ -538,7 +617,8 @@ static const RadOpSchema kSchemas[] = {
 { "all_reduce", ARR(pAllReduce), ARR(oAllReduce),
   "sum across ranks, f32, ascending rank order." },
 { "all_gather", ARR(pAllGather), ARR(oAllGather), "gather every rank's shard." },
-{ "embed_lookup", ARR(pEmbed), ARR(oEmbed), "embedding gather, vocab-parallel with an offset." },
+{ "embed_lookup", ARR(pEmbedM), ARR(oEmbed),
+  "embedding gather, vocab-parallel with an offset; `mult` multiplies every row (rounded once)." },
 { "embed_lookup_q", ARR(pEmbed), ARR(oEmbedQ),
   "embedding gather, one scale for the table; without a scale the table is read as it is." },
 { "logits_gemm", ARR(pLogits), ARR(oLogits), "the lm_head projection." },
@@ -559,6 +639,9 @@ static const RadOpSchema kSchemas[] = {
   "stream has to come out of a host reference, a device kernel and a rerun." },
 { "sample_merge_topk", ARR(pMCand), ARR(oMerge), "the vocab-parallel candidate merge." },
 { "sample_argmax", ARR(pMVocab), ARR(oArgmax), "greedy, ties to the lower token id." },
+{ "sample_logprobs", ARR(pLogprobs), ARR(oLogprobs),
+  "the raw logits' max, sum of exp(l - max) and k largest (id, logit) pairs, for a row with "
+  "RAD_SP_LOGPROBS." },
 { "dflash_select", ARR(pDflashSelect), ARR(oDflashSelect),
   "a greedy walk over a candidate lattice: score[l, c] = unary[l, c] + sum_r pred[pid(l)][r] * "
   "hp[l][r] * succ[cand[l, c]][r], pid(0) the anchor and pid(l) the walk's own previous pick. "
@@ -616,11 +699,30 @@ SIMPLE("avx_grid_embed", "grid_embed", "elem",
        "bilinear resample of a learned position grid, added in", DT_FLOAT, L(grid_embed)),
 SIMPLE("avx_add", "add", "elem", "elementwise sum", DT_FLOAT, L(add)),
 SIMPLE("avx_mul", "mul", "elem", "elementwise product, broadcasting b", DT_FLOAT, L(mul)),
+SIMPLE("avx_act_mul", "act_mul", "elem", "act(a) * b over two operands", DT_FLOAT, L(act_mul)),
+SIMPLE("avx_mul_weight", "mul_weight", "elem", "x * a scalar or one-row weight", DT_FLOAT,
+       L(mul_weight)),
+SIMPLE("avx_seg_mean", "seg_mean", "elem", "mean of each cu_seqlens segment's rows", DT_FLOAT,
+       L(seg_mean)),
+SIMPLE("avx_pool_rows", "pool_rows", "elem", "mean of every k consecutive rows, then a multiplier",
+       DT_FLOAT, L(pool_rows)),
+SIMPLE("avx_relu", "relu", "elem", "max(x, 0)", DT_FLOAT, L(relu)),
+SIMPLE("avx_clamp", "clamp", "elem", "x clamped to two weight scalars", DT_FLOAT, L(clamp)),
+SIMPLE("avx_conv2d", "conv2d", "elem", "segment-wise 2-D convolution, channels innermost",
+       DT_FLOAT, L(conv2d)),
+SIMPLE("avx_conv1d_dw", "conv1d_dw", "elem", "segment-wise causal depthwise convolution",
+       DT_FLOAT, L(conv1d_dw)),
+SIMPLE("avx_rel_sinusoid", "rel_sinusoid", "elem", "sinusoidal relative-position table",
+       DT_FLOAT, L(rel_sinusoid)),
+SIMPLE("avx_attn_local_rel", "attn_local_rel", "attn",
+       "local attention with a relative-position term and a softcap", DT_FLOAT,
+       L(attn_local_rel)),
 SIMPLE("avx_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
        L(silu_mul)),
 SIMPLE("avx_gelu", "gelu", "elem", "exact erf gelu", DT_FLOAT, L(gelu)),
 SIMPLE("avx_silu", "silu", "elem", "silu", DT_FLOAT, L(silu)),
 SIMPLE("avx_sigmoid", "sigmoid", "elem", "logistic sigmoid", DT_FLOAT, L(sigmoid)),
+SIMPLE("avx_fill", "fill", "elem", "constant fill", DT_FLOAT, L(fill)),
 SIMPLE("avx_gather_rows", "gather_rows", "elem", "y[i,:] = x[idx[i],:]", DT_ANY, L(gather_rows)),
 SIMPLE("avx_scatter_rows", "scatter_rows", "elem", "x[idx[i],:] = v[i,:]", DT_ANY,
        L(scatter_rows)),
@@ -688,6 +790,9 @@ ROW("avx_kv_store", "kv_store", "attn", "scatter k and v into the paged cache", 
 SIMPLE("avx_rope", "rope", "attn", "rotary embedding in place", DT_FLOAT, L(rope)),
 SIMPLE("avx_rope_table", "rope_table", "attn", "cos/sin at each position's own row", DT_FLOAT,
        L(rope_table)),
+SIMPLE("avx_qsa_block_key", "qsa_block_key", "attn",
+       "QSA compressed key: pooled, normed and rotated at the block's position", DT_FLOAT,
+       L(qsa_block_key)),
 SIMPLE("avx_qk_norm_rope", "qk_norm_rope", "attn", "per-head QK norm then rotary embedding",
        DT_FLOAT, L(qk_norm_rope)),
 
@@ -779,6 +884,8 @@ SIMPLE("avx_sample_mask", "sample_mask", "sample", "grammar bitmask application"
 SIMPLE("avx_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        L(sample_pick)),
 SIMPLE("avx_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, L(sample_argmax)),
+SIMPLE("avx_sample_logprobs", "sample_logprobs", "sample", "the raw distribution's summary",
+       DT_FLOAT, L(sample_logprobs)),
 SIMPLE("avx_dflash_select", "dflash_select", "draft",
        "DFlash2's greedy walk over the candidate lattice",
        "i32 candidates and tokens, float unary and codebooks", L(dflash_select)),

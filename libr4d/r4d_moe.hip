@@ -57,11 +57,17 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_plugin.h"
 #include "r4d_emit.h"
+#include "r4d_gemm_args.h"
+
+#include <hip/hip_bf16.h>
 
 #include <cstdlib>
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -555,33 +561,63 @@ __global__ __launch_bounds__(kScatterTile) void scatter_hist_kernel(
         bcnt[(size_t)b * n_expert + e] = s_h[e];
 }
 
-/* One workgroup: totals per expert, the exclusive scan across experts, and the exclusive scan
- * across tiles within each expert -- the last one in place, so `bcnt[b][e]` becomes "how many of
- * expert e are in tiles before b". One thread an expert, which at n_expert 256 is one wave-group
- * and no cross-thread communication at all. */
-__global__ __launch_bounds__(256) void scatter_scan_kernel(
+/* ONE WORKGROUP, ONE THREAD AN EXPERT: the exclusive scan across tiles within each expert, in
+ * place -- so `bcnt[b][e]` becomes "how many of expert e are in tiles before b" -- each expert's
+ * total, and the exclusive scan of the totals across experts.
+ *
+ * A thread's column of `bcnt` comes in kScanBatch loads at a time, all issued before any is used:
+ * at a 2048-token chunk and top 10 that is 80 tiles, and walked a load at a time -- load, add,
+ * store, then the next load -- it is 80 dependent round trips on the one workgroup a layer's sort
+ * waits for. The prefix across experts is the small sort's: a DPP scan in each wave and one
+ * exchange of the wave totals. Integers, and every sum has one answer whatever order it is formed
+ * in. */
+constexpr uint32_t kScanBatch = 16;
+
+__global__ __launch_bounds__(kMaxExpert) void scatter_scan_kernel(
     int32_t* __restrict__ bcnt, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t n_tile, uint32_t n_expert) {
-    __shared__ int32_t s_cnt[kMaxExpert + 1];
-    const uint32_t tid = threadIdx.x;
-    for (uint32_t e = tid; e < n_expert; e += blockDim.x) {
-        int32_t run = 0;
-        for (uint32_t b = 0; b < n_tile; ++b) {
-            const int32_t v = bcnt[(size_t)b * n_expert + e];
-            bcnt[(size_t)b * n_expert + e] = run;
-            run += v;
+    constexpr uint32_t NW = kMaxExpert / kWave;
+    __shared__ int32_t s_wt[NW];
+    const uint32_t e = threadIdx.x, lane = e % kWave, wave = e / kWave;
+    int32_t run = 0;
+    if (e < n_expert) {
+        for (uint32_t b0 = 0; b0 < n_tile; b0 += kScanBatch) {
+            /* Every load in bounds -- a row past the last is the last row again, and discarded --
+             * so none of them sits in a branch the next one has to wait behind. */
+            int32_t v[kScanBatch];
+#pragma unroll
+            for (uint32_t k = 0; k < kScanBatch; ++k) {
+                const uint32_t b = b0 + k < n_tile ? b0 + k : n_tile - 1u;
+                v[k] = bcnt[(size_t)b * n_expert + e];
+            }
+#pragma unroll
+            for (uint32_t k = 0; k < kScanBatch; ++k) {
+                if (b0 + k >= n_tile) break;
+                bcnt[(size_t)(b0 + k) * n_expert + e] = run;
+                run += v[k];
+            }
         }
-        s_cnt[e] = run;
-        cnt[e]   = run;
+        cnt[e] = run;
     }
-    __syncthreads();
-    if (tid == 0) {
-        int32_t run = 0;
-        for (uint32_t e = 0; e < n_expert; ++e) { off[e] = run; run += s_cnt[e]; }
-        off[n_expert] = run;
+    const int32_t x = wave_incl_scan_i32(run, lane);
+    if (lane == kWave - 1) s_wt[wave] = x;
+    lds_barrier();
+    int32_t below = 0, tot = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < NW; ++w) {
+        const int32_t c = s_wt[w];
+        below += (w < wave) ? c : 0;
+        tot   += c;
     }
+    if (e < n_expert) off[e] = below + x - run;     /* inclusive -> exclusive */
+    if (e == 0) off[n_expert] = tot;
 }
 
+/* THE PLACEMENT, AND THE TAIL. Every routed slot of the tile goes to its expert's offset, plus the
+ * expert's count in the tiles before this one, plus its rank in this tile. The sorted rows past the
+ * live count are -1; they are never a placement target (every placed slot lands below
+ * `off[n_expert]`), so the placement's own threads write them, each its own index, and no thread
+ * can race another for a row. */
 __global__ __launch_bounds__(kScatterTile) void scatter_place_kernel(
     const int32_t* __restrict__ ids, const int32_t* __restrict__ bcnt,
     const int32_t* __restrict__ off, int32_t* __restrict__ sorted,
@@ -595,6 +631,8 @@ __global__ __launch_bounds__(kScatterTile) void scatter_place_kernel(
     const int32_t  l = (i < T) ? ids[i] - base : -1;
     const int32_t  e = (l >= 0 && l < (int32_t)n_expert) ? sort_place(l, n_expert, prot) : -1;
     s_id[tid] = e;
+    const uint32_t live = (uint32_t)off[n_expert];
+    if (i >= live && i < T) sorted[i] = -1;
     __syncthreads();
     if (i >= T || e < 0) return;
     /* Rank within the tile: how many earlier slots of this tile chose the same expert. A serial
@@ -603,14 +641,6 @@ __global__ __launch_bounds__(kScatterTile) void scatter_place_kernel(
     for (uint32_t j = 0; j < tid; ++j) rank += (s_id[j] == e);
     sorted[off[e] + bcnt[(size_t)b * n_expert + e] + rank] = (int32_t)i;
 }
-
-__global__ void scatter_tail_kernel(const int32_t* __restrict__ off, int32_t* __restrict__ sorted,
-                                    uint32_t T, uint32_t n_expert) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t live = (uint32_t)off[n_expert];
-    if (i >= live && i < T) sorted[i] = -1;
-}
-
 
 /* ================================================================== the 4-bit expert weight
  *
@@ -691,6 +721,67 @@ __device__ __forceinline__ Stage8 w5_expand(uint4 p, uint32_t sg, const uint32_t
  * weight scale of zero. */
 __device__ __forceinline__ uint4 w4_load(const uint8_t* __restrict__ src, bool live) {
     return live ? *(const uint4*)src : make_uint4(0, 0, 0, 0);
+}
+
+/* ---- UW: THE WEIGHT STREAM FROM A UNIFORM GLOBAL ADDRESS ----------------------------------------
+ *
+ * The weight and its scales are reached through the table, so their base pointer is a value LOADED
+ * by the kernel: `e` comes out of LDS, the compiler cannot prove it uniform, and the table entry is
+ * fetched with a vector load into VGPRs and then used as a GENERIC pointer -- every weight load is
+ * a flat_load. On gfx12 that combination serialises the staging. A flat load may also reach LDS, so
+ * once one is in flight the waitcnt pass can only wait for a vector-load count of ZERO; and the
+ * base pointer's own load is never seen as retired across the exec-masked `live` branches. The
+ * disassembly of the decode form shows the result: `s_wait_loadcnt 0x0` in front of every weight
+ * load, so a pass's activation, first weight row and second weight row go to memory one after the
+ * other -- three round trips where one was written.
+ *
+ * Under UW the two table entries are made uniform (readfirstlane: `e` is block-uniform, every lane
+ * holds the same pointer) and the loads go through address_space(1), as the dense w4 kernels do:
+ * an SGPR base, global_load, and nothing for the waitcnt pass to wait on until the LDS store that
+ * consumes them. The same bytes reach the same registers: bit-identical. A table entry that points
+ * into host memory (a pooled expert) is still a global address; nothing here can be LDS. */
+typedef unsigned r4d_moe_u4v __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(1))) const r4d_moe_u4v* r4d_moe_gu4;
+typedef __attribute__((address_space(1))) const uint32_t*    r4d_moe_gu32;
+typedef __attribute__((address_space(1))) const uint16_t*    r4d_moe_gu16;
+
+template <bool UW, typename P>
+__device__ __forceinline__ const P* uw_ptr(const P* p) {
+    if constexpr (!UW) return p;
+    const uint64_t v  = (uint64_t)(uintptr_t)p;
+    const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)v);
+    const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)(v >> 32));
+    return (const P*)(uintptr_t)(((uint64_t)hi << 32) | lo);
+}
+template <bool UW>
+__device__ __forceinline__ uint4 w4_load_w(const uint8_t* __restrict__ src, bool live) {
+    if constexpr (!UW) return w4_load(src, live);
+    if (!live) return make_uint4(0, 0, 0, 0);
+    const r4d_moe_u4v v = *(r4d_moe_gu4)src;
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+template <bool UW>
+__device__ __forceinline__ Stage8 stage8_load_w(const uint8_t* __restrict__ src, bool live) {
+    if constexpr (!UW) return stage8_load(src, live);
+    Stage8 r;
+    r.v = make_uint4(0, 0, 0, 0);
+    r.w = make_uint4(0, 0, 0, 0);
+    if (live) {
+        const r4d_moe_u4v a = *(r4d_moe_gu4)src, b = *(r4d_moe_gu4)(src + 16);
+        r.v = make_uint4(a.x, a.y, a.z, a.w);
+        r.w = make_uint4(b.x, b.y, b.z, b.w);
+    }
+    return r;
+}
+template <bool UW>
+__device__ __forceinline__ uint32_t u32_load_w(const uint32_t* p) {
+    if constexpr (!UW) return *p;
+    return *(r4d_moe_gu32)p;
+}
+template <bool UW>
+__device__ __forceinline__ uint16_t u16_load_w(const uint16_t* p) {
+    if constexpr (!UW) return *p;
+    return *(r4d_moe_gu16)p;
 }
 
 /* ================================================================== moe_gemm_q
@@ -812,9 +903,9 @@ __device__ __forceinline__ uint4 w4_load(const uint8_t* __restrict__ src, bool l
  * why the median sits near the resident cost and the upper quantiles near one and two misses.
  *
  * SO THE LEVER IS THE MISS RATE AND NOTHING ELSE. Residency is 82% of 256 experts a layer and it
- * is not raisable here: --expert-vs-cache-ratio already gives the experts everything the KV pool
- * does not need, and the KV pool is sized by --max-num-seqs and --max-model-len, which are the
- * deployment's capability rather than a tuning knob. If every routed expert were resident this
+ * is not raisable here: the KV pool lends the experts every block no live request holds, and what
+ * live requests hold is set by --max-num-seqs and --max-model-len, which are the deployment's
+ * capability rather than a tuning knob. If every routed expert were resident this
  * kernel would run at its resident rate and its share of device time would roughly halve. That is
  * the size of the prize for anything that raises capacity or sharpens the ranking, and it is why
  * the kernel's own arithmetic is not the lever.
@@ -853,9 +944,27 @@ static_assert(sizeof(MoeTab) == 16, "the code table is four words");
  * same at one a (row, 32 of K) (w4nl32a8h), 4 five-bit codes -- 2's magnitudes and scales, and a
  * sign bit a code from the plane after a row's nibbles (w5nl64a8h). At 2, 3 and 4 a staged
  * 128-wide tile holds two or four scale groups, each summed in its own accumulator; a tile's E4M3
- * scales are one sixteen- or thirty-two-bit load. */
+ * scales are one sixteen- or thirty-two-bit load.
+ *
+ * FK IS THE K STAGED A PASS: kFK, one 128-wide scale block, or -- at W4 2 to 4 only -- two of them.
+ * At FK 256 a pass stages two blocks' worth of weight, so a block has twice the bytes in flight
+ * behind each barrier pair and the K chain is half as many passes. Every scale group still has its
+ * own accumulator, started fresh at its first WMMA, and the fold runs the two 128-wide blocks one
+ * after the other in K order, each exactly the expression the 128 pass folds once a pass, under
+ * its own activation scale. Same products, same sums, same order: bit-identical to FK 128.
+ *
+ * UW reads the weight and its scales from a uniform global base -- see the UW note at w4_load.
+ * The decode form and the run-aligned prefill form always take it; the aligned form needs it for
+ * the first pass of weight it issues at the map read (see THE ALIGNED FORM'S FIRST PASS, below
+ * the map read), and was measured with it. The uniform prefill grid keeps the plain loads: its
+ * timing under UW was never measured, so its instructions stay as they were.
+ *
+ * RS finds an ES block's run in one round trip -- see the RS note at the run search. It covers
+ * up to kMaxExpert experts; a wider expert count takes the chunked search, which numbers the runs
+ * the same way. */
 template <uint32_t MT, uint32_t NTL, uint32_t WGM, uint32_t WGN, int W4 = 0,
-          bool ES = false, bool AL = false, bool SK = false>
+          bool ES = false, bool AL = false, bool SK = false, uint32_t FK = kFK, bool UW = false,
+          bool RS = false>
 __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     const uint8_t* __restrict__ Aq, const float* __restrict__ As,
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
@@ -870,20 +979,29 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     constexpr uint32_t NTHR = WGM * WGN * kWave;
     constexpr uint32_t WM = MT / WGM, WN = NTL / WGN;
     static_assert(MT % WGM == 0 && NTL % WGN == 0, "the wave grid must divide the tile");
-    static_assert(kBlock % FN == 0, "a block's N rows must sit in one 128-row weight scale row");
-    /* Scale groups a staged tile: one, or at W4 2, 3 and 4 the 64- or 32-column ones. */
+    /* The block-fp8 weight has one scale a 128x128 tile; a w4 weight one a ROW, so its block may
+     * span two of the fp8 grid's scale rows (the aligned form's 256-column down tile). */
+    static_assert(W4 != 0 || kBlock % FN == 0,
+                  "a block's N rows must sit in one 128-row weight scale row");
+    /* Scale groups a 128-wide block: one, or at W4 2, 3 and 4 the 64- or 32-column ones. */
     constexpr uint32_t kSub = W4 == 3 ? 4u : (W4 == 2 || W4 == 4) ? 2u : 1u;
-    static_assert(kFK % (kSub * r4d_fp8::kK) == 0, "a scale group is whole WMMA K steps");
+    /* 128-wide blocks a staged pass (one, or two at FK 256), and so scale groups a pass. */
+    constexpr uint32_t kBpS  = FK / kBlock;
+    constexpr uint32_t kSubT = kSub * kBpS;
+    static_assert(FK == kFK || (FK == 2 * kFK && kSub > 1),
+                  "FK is one scale block, or two where the fold already sums groups (W4 2 to 4)");
+    static_assert(FK % (kSubT * r4d_fp8::kK) == 0, "a scale group is whole WMMA K steps");
     static_assert(FM + FN <= NTHR, "a thread stages each row's and each column's scale: see "
                                    "THE SCALES RIDE WITH THE TILE");
 
-    __shared__ uint8_t s_a[FM * lds_pitch<kFK>()];
-    __shared__ uint8_t s_b[FN * lds_pitch<kFK>()];
+    __shared__ uint8_t s_a[FM * lds_pitch<FK>()];
+    __shared__ uint8_t s_b[FN * lds_pitch<FK>()];
     __shared__ int32_t s_tok[FM];
     /* The staged K block's scales: one an activation row, and one a weight column (w4) or one for
-     * the whole block (fp8). See THE SCALES RIDE WITH THE TILE, at the K loop. */
-    __shared__ float   s_as[FM];
-    __shared__ float   s_ws[kSub * FN];
+     * the whole block (fp8) -- each once a 128-wide block of the pass. See THE SCALES RIDE WITH THE
+     * TILE, at the K loop. */
+    __shared__ float   s_as[kBpS * FM];
+    __shared__ float   s_ws[kSubT * FN];
 
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
     const uint32_t wgm = wave / WGN, wgn = wave % WGN;
@@ -893,23 +1011,153 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     /* UNDER AL THE BLOCK IS NAMED BY THE MAP, not by arithmetic on blockIdx: entry i is
      * (expert, first row) and the block serves that run and no other. The grid is the upper bound
      * `n_expert + T/FM`, so the blocks past the real count exit here. */
+    const uint32_t n0 = blockIdx.y * FN;
     uint32_t r0, rN, e_al = 0;
-    bool tail = false;
+    [[maybe_unused]] uint32_t al_end = 0;      /* AL: the run's end, off[e_al + 1] */
     if constexpr (AL) {
         if (blockIdx.x >= map[0]) return;
         const uint32_t* ent = map + 1 + 2 * blockIdx.x;
         e_al = ent[0];
         r0   = ent[1];
-        tail = (e_al == kMapTail);
-        const uint32_t lim = tail ? T : (uint32_t)off[e_al + 1];
-        rN = (r0 + FM < lim) ? (r0 + FM) : lim;
+        /* A TAIL BLOCK OWNS NO RUN: it exists to zero the rows past the live count, which no
+         * expert owns, and it does that here and leaves -- before the first pass's weight below is
+         * issued for an expert it does not have. Block-uniform (the map entry is the block's), so
+         * the early loads below are on one path with no join behind them. */
+        if (e_al == kMapTail) {
+            const uint32_t live = (uint32_t)off[n_expert];
+            const uint32_t rT = (r0 + FM < T) ? (r0 + FM) : T;
+            for (uint32_t r = (r0 > live ? r0 : live); r < rT; ++r)
+                for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
+                    Y[(size_t)r * y_ld + n0 + c] = 0;
+            return;
+        }
+        /* The run's end, clamped to the output's rows: an operand may name fewer rows than its
+         * buffer, never more. */
+        const uint32_t oe = (uint32_t)off[e_al + 1];
+        al_end = oe < T ? oe : T;
+        rN = (r0 + FM < al_end) ? (r0 + FM) : al_end;
     } else {
         r0 = (ES ? (blockIdx.x / FM) : blockIdx.x) * FM;
         if (r0 >= T) return;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
     }
-    const uint32_t n0 = blockIdx.y * FN;
 
+    /* THE ALIGNED FORM'S FIRST PASS OF WEIGHT, IN FLIGHT AS SOON AS THE MAP HAS NAMED THE EXPERT
+     * (the `ew_` registers: the early weight). Under AL the map entry names the expert, and
+     * nothing the weight's address needs comes later -- not the tokens, not the run's rows, not
+     * the live count. Loaded in the run loop, the weight would wait behind the token loads, the
+     * barrier that publishes them, the live count, the run's end read again and the table entry:
+     * four round trips in front of the one that carries the bytes, on a block whose whole K is one
+     * or two passes at the down projection.
+     *
+     * So the block's loads go out in the order their waits want them. First everything the token
+     * barrier needs -- the block's sorted rows and the live count -- then the table entries
+     * (uniform: scalar) and the first pass's weight. The vector-load counter retires in order, so
+     * the wait for the tokens leaves the weight in flight; the token barrier orders LDS alone; and
+     * the run's end is the one the map read already loaded. The weight comes off UW's uniform global
+     * base, which a block whose expert the map names has as much as a decode block does -- a flat
+     * load would also count against the LDS counter the barrier waits on. The first issue() then
+     * takes these registers instead of loading. The same bytes reach the same registers and the
+     * same tokens the same LDS slots: bit-identical.
+     *
+     * EVERY EARLY LOAD IS UNCONDITIONAL. A load under an exec mask -- `if (live) load` -- may not be
+     * issued at all, and the waitcnt pass, not knowing how many went out, then waits for every one
+     * of them where it needs the first. So a dead row (past the class's width) reads the expert's
+     * row 0 instead, a dead token slot reads a real one, and the zero is selected where the value
+     * is used -- the first issue() for the weight, the token's store for the slot. A tail block
+     * has already left: it has no expert to load for. */
+    constexpr uint32_t kEwTPR = FK / 32, kEwRPP = NTHR / kEwTPR;
+    constexpr uint32_t kEwBP = (FN + kEwRPP - 1) / kEwRPP;
+    [[maybe_unused]] uint4    ew_b4[AL && W4 ? kEwBP : 1];
+    [[maybe_unused]] uint32_t ew_sp[AL && W4 == 4 ? kEwBP : 1];
+    [[maybe_unused]] Stage8   ew_b8[AL && !W4 ? kEwBP : 1];
+    [[maybe_unused]] bool     ew_ok[AL ? kEwBP : 1];
+    [[maybe_unused]] const uint8_t*  ew_wp  = nullptr;
+    [[maybe_unused]] const uint16_t* ew_wsp = nullptr;
+    [[maybe_unused]] int32_t  ew_f = -1;
+    [[maybe_unused]] uint32_t ew_live = 0;
+    if constexpr (AL) {
+        static_assert(!ES && !RS && UW && FM <= NTHR,
+                      "the aligned form issues its first pass early, on UW's uniform weight base");
+        {
+            const uint32_t i = r0 + tid % FM;           /* a real row whatever the thread */
+            ew_f = sorted[i < T ? i : T - 1u];
+        }
+        ew_live = (uint32_t)off[n_expert];
+        /* Nothing below is scheduled in front of these two: the counter retires in order. */
+        __builtin_amdgcn_sched_barrier(0);
+        const uint32_t cls = e_al & ((1u << cshift) - 1u);
+        const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+        const uint32_t fy = N / parts, part = n0 / fy, j0 = n0 - part * fy;
+        const uint32_t fc = C.n / parts, wn0 = part * fc + j0;
+        ew_wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, e_al >> cshift));
+        ew_wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, e_al >> cshift));
+        const uint32_t sn = tid / kEwTPR, sk = (tid % kEwTPR) * 32u;
+        /* Where a staging pass covers the tile's rows exactly, every thread's every row exists:
+         * no guard, so no exec mask around a load (a thread's `sn` is below kEwRPP). */
+#pragma unroll
+        for (uint32_t p = 0; p < kEwBP; ++p) {
+            const uint32_t r = sn + p * kEwRPP;
+            if constexpr (FN % kEwRPP != 0) { if (r >= FN) continue; }
+            ew_ok[p] = (j0 + r) < fc;
+            const uint8_t* wr = ew_wp + (size_t)(ew_ok[p] ? wn0 + r : 0u) * C.w_ld;
+            if constexpr (W4) {
+                ew_b4[p] = w4_load_w<true>(wr + (sk >> 1), true);
+                if constexpr (W4 == 4)
+                    ew_sp[p] = u32_load_w<true>((const uint32_t*)(wr + (C.k >> 1) + (sk >> 3)));
+            } else
+                ew_b8[p] = stage8_load_w<true>(wr + sk, true);
+        }
+    }
+
+    /* RS: this thread's NPT experts' offsets (and the next one's), which of them hold a run that
+     * meets the tile, and its wave's running count of those -- carried from the loads below to the
+     * run search further down. See the RS note there. */
+    constexpr uint32_t NPT = RS ? kMaxExpert / NTHR : 1;
+    static_assert(!RS || (ES && kMaxExpert % NTHR == 0 && FM <= NTHR),
+                  "RS is the decode grid's search: the offsets divide over the block's threads");
+    __shared__ uint32_t s_rc[RS ? NTHR / kWave : 1];
+    __shared__ uint32_t s_sel[RS ? 3 : 1];
+    [[maybe_unused]] uint32_t rs_ov[NPT + 1], rs_pm = 0, rs_cnt = 0, rs_inc = 0;
+
+    uint32_t live;
+    if constexpr (RS) {
+        /* EVERY LOAD THE SEARCH NEEDS, ISSUED AT ONCE: the block's sorted rows, its thread's share
+         * of the offsets and the live count. One round trip, then one barrier publishes the
+         * tokens and the waves' counts together. */
+        int32_t f = -1;
+        if (tid < FM && r0 + tid < rN) f = sorted[r0 + tid];
+#pragma unroll
+        for (uint32_t k = 0; k <= NPT; ++k) {
+            const uint32_t x = tid * NPT + k;
+            rs_ov[k] = x <= n_expert ? (uint32_t)off[x] : 0u;
+        }
+        live = (uint32_t)off[n_expert];
+        if (tid < FM)
+            s_tok[tid] = f < 0 ? -1 : (a_sorted ? (int32_t)(r0 + tid) : f / (int32_t)top_k);
+#pragma unroll
+        for (uint32_t k = 0; k < NPT; ++k) {
+            const uint32_t x = tid * NPT + k;
+            const bool p = x < n_expert && rs_ov[k] < rs_ov[k + 1] && rs_ov[k] < rN &&
+                           rs_ov[k + 1] > r0;
+            rs_pm |= (uint32_t)p << k;
+            rs_cnt += p ? 1u : 0u;
+        }
+        rs_inc = (uint32_t)wave_incl_scan_i32((int32_t)rs_cnt, lane);
+        if (lane == kWave - 1) s_rc[wave] = rs_inc;
+        /* Both of RS's barriers order LDS alone -- the tokens, the counts, the selection. */
+        lds_barrier();
+    } else if constexpr (AL) {
+        /* The tokens and the live count were loaded with the weight, ahead of it; see THE ALIGNED
+         * FORM'S FIRST PASS. A row past the block's is a dropped slot, as the loop of the plain
+         * form writes it. */
+        if (tid < FM) {
+            const int32_t f = r0 + tid < rN ? ew_f : -1;
+            s_tok[tid] = f < 0 ? -1 : (a_sorted ? (int32_t)(r0 + tid) : f / (int32_t)top_k);
+        }
+        lds_barrier();
+        live = ew_live;
+    } else {
     /* The token each of the block's sorted rows reads its activation from, resolved once. -1 marks
      * a dropped slot, whose output row is zero. */
     for (uint32_t r = tid; r < FM; r += NTHR) {
@@ -923,18 +1171,18 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     }
     __syncthreads();
 
-    const uint32_t live = (uint32_t)off[n_expert];
+    live = (uint32_t)off[n_expert];
+    }
     /* Rows past the live count are dropped slots: zeroed here, and then the run loop below has
      * nothing left to do for them. No run owns them, so under ES exactly one of the tile's blocks
-     * must -- every block writing the same zeros would be a benign race and is still a race. */
-    if (!ES || jrun == 0)
-    for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
-        for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
-            Y[(size_t)r * y_ld + n0 + c] = 0;
-
-    /* A TAIL BLOCK HAS NOW DONE ALL ITS WORK: it exists to zero rows no expert owns and holds no
-     * run for the loop below. Block-uniform, so no barrier is skipped by some threads only. */
-    if constexpr (AL) { if (tail) return; }
+     * must -- every block writing the same zeros would be a benign race and is still a race. Under
+     * AL the tail blocks zeroed them at the map read, and every other block's rows are its run's. */
+    if constexpr (!AL) {
+        if (!ES || jrun == 0)
+            for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
+                for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
+                    Y[(size_t)r * y_ld + n0 + c] = 0;
+    }
 
     /* THE EXPERT OF THE BLOCK'S FIRST RUN. The row-tile grid finds the expert of its first row by
      * binary search over the offsets and walks the runs from there, which the loop below does.
@@ -953,9 +1201,50 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
      * stops once it has found the block's run. The same rows reach the same expert: bit-identical.
      */
     uint32_t e = 0;
+    [[maybe_unused]] uint32_t rs_first = 0, rs_end = 0;
     if constexpr (AL) {
-        e = tail ? 0u : e_al;          /* the map already named it; a tail block owns no expert */
+        e = e_al;                      /* the map already named it */
+    } else if constexpr (RS) {
+        /* RS: THE SAME SEARCH, IN ONE ROUND TRIP AND TWO BARRIERS. The pass above walks the
+         * experts a chunk of NTHR at a time, each chunk a broadcast load to skip it or two
+         * dependent loads and two barriers to scan it, after the tokens' own load and barrier and
+         * the live count's load: a block pays four to six round trips to L2 before it knows its
+         * expert, and a block past the tile's last run pays them to learn it has nothing to do.
+         *
+         * Here every thread holds NPT consecutive experts' offsets from the one batch of loads
+         * above. The hits are numbered in expert order -- a thread's own in order, then a running
+         * count over the wave (DPP) and the waves before it -- which is the order the chunked pass
+         * numbers them in, so run `jrun` is the same expert. Its owner hands the expert and the
+         * run's bounds over LDS, so neither `off[e]` nor `off[e + 1]` is loaded again. The same
+         * rows reach the same expert: bit-identical. */
+        uint32_t before = rs_inc - rs_cnt, nrun = 0;
+        for (uint32_t w = 0; w < NTHR / kWave; ++w) {
+            if (w < wave) before += s_rc[w];
+            nrun += s_rc[w];
+        }
+        if (jrun >= before && jrun < before + rs_cnt) {
+            uint32_t m = jrun - before;
+#pragma unroll
+            for (uint32_t k = 0; k < NPT; ++k) {
+                if (!((rs_pm >> k) & 1u)) continue;
+                if (m == 0) {
+                    s_sel[0] = tid * NPT + k;
+                    s_sel[1] = rs_ov[k] > r0 ? rs_ov[k] : r0;
+                    s_sel[2] = rs_ov[k + 1];
+                }
+                --m;
+            }
+        }
+        lds_barrier();
+        if (jrun >= nrun) return;       /* the tile has fewer runs than this block's index */
+        e = s_sel[0];
+        rs_first = s_sel[1];
+        rs_end = s_sel[2];
     } else if constexpr (ES) {
+        /* THE CHUNKED SEARCH SERVES THE DECODE FORM ABOVE kMaxExpert EXPERTS. RS holds a thread's
+         * share of the offsets in NPT registers sized for kMaxExpert, so a wider expert count is
+         * this loop's, which walks any count a chunk of NTHR at a time. r4d_selftest runs the
+         * decode form at 640 experts against the uniform prefill grid, byte for byte. */
         __shared__ int32_t  s_run[FM];
         __shared__ uint32_t s_wc[NTHR / kWave];
         uint32_t nrun = 0;
@@ -1003,7 +1292,7 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     const uint32_t part = n0 / fy, j0 = n0 - part * fy;
 
     constexpr uint32_t kSeg = 32;                     /* bytes a thread stages, contiguous */
-    constexpr uint32_t kTPR = kFK / kSeg;             /* threads covering one staged row */
+    constexpr uint32_t kTPR = FK / kSeg;              /* threads covering one staged row */
     constexpr uint32_t kRPP = NTHR / kTPR;            /* rows one staging pass covers */
     constexpr uint32_t kAP  = (FM + kRPP - 1) / kRPP;
     constexpr uint32_t kBP  = (FN + kRPP - 1) / kRPP;
@@ -1012,7 +1301,10 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     /* Under ES the block's run was found above, so the loop starts at it: its first row in the
      * tile, and the run count already at `jrun`. */
     uint32_t rs = r0, run = 0;
-    if constexpr (ES) {
+    if constexpr (RS) {
+        rs = rs_first;
+        run = jrun;
+    } else if constexpr (ES) {
         const uint32_t a = (uint32_t)off[e];
         rs = a > r0 ? a : r0;
         run = jrun;
@@ -1020,10 +1312,15 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
     while (rs < rN && rs < live) {
         /* This run: rows [rs, re) all belong to expert `e`. The advance is at the TOP so `e` can
          * never be walked past the last expert -- `off[e + 1]` is read only for e < n_expert, and
-         * off[n_expert] is the live row count, which is the bound the loop already respects. */
-        while (e < n_expert && (uint32_t)off[e + 1] <= rs) ++e;
-        if (e >= n_expert) break;
-        const uint32_t ehi = (uint32_t)off[e + 1];
+         * off[n_expert] is the live row count, which is the bound the loop already respects.
+         * Under RS the search handed over the run's end, and its start meets it: nothing to walk. */
+        if constexpr (!RS && !AL) {
+            while (e < n_expert && (uint32_t)off[e + 1] <= rs) ++e;
+            if (e >= n_expert) break;
+        }
+        /* AL: the map's run is e_al's from r0 on, so there is nothing to walk, and its end is the
+         * one the map read loaded. */
+        const uint32_t ehi = RS ? rs_end : AL ? al_end : (uint32_t)off[e + 1];
         const uint32_t re  = rN < live ? (rN < ehi ? rN : ehi) : (live < ehi ? live : ehi);
         if (re <= rs) break;
         /* Not this block's run: walk past it. Block-uniform, so no barrier is skipped by some
@@ -1052,8 +1349,19 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
         const uint32_t kb_n = wn0 / kBlock;           /* the weight scale's N row for this block */
         if constexpr (W4) (void)kb_n;                 /* w4 scales vary per ROW, not per N block */
 
-        const uint8_t*  Wp  = wtab_at(C.w, C.w_s0, e >> cshift);
-        const uint16_t* Wsp = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> cshift);
+        /* Both table entries are loaded before either is made uniform, so under UW the two
+         * readfirstlanes wait on one round trip and not on two. */
+        const uint8_t*  Wp0;
+        const uint16_t* Wsp0;
+        if constexpr (AL) {
+            Wp0  = ew_wp;                 /* loaded at the map read; AL's run is e_al's */
+            Wsp0 = ew_wsp;
+        } else {
+            Wp0  = wtab_at(C.w, C.w_s0, e >> cshift);
+            Wsp0 = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> cshift);
+        }
+        const uint8_t*  Wp   = uw_ptr<UW>(Wp0);
+        const uint16_t* Wsp  = uw_ptr<UW>(Wsp0);
 
         /* SK: A WAVE WHOSE M TILES ARE ALL PAST THE RUN has nothing to accumulate. Under AL the
          * run is the block's rows [rs, re) from its first row, so that is a wave-uniform test;
@@ -1061,9 +1369,10 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
          * WMMA and its scale fold are skipped. */
         const bool wlive = !SK || (r0 + wgm * WM * 16 < re);
         f8v raw[WM][WN], out[WM][WN];
-        /* The other scale groups' accumulators at W4 2 and 3 (`raw` is the first's); one unused
-         * element otherwise. Each starts fresh in its group's first WMMA, so none is zeroed. */
-        f8v rx[kSub > 1 ? kSub - 1 : 1][kSub > 1 ? WM : 1][kSub > 1 ? WN : 1];
+        /* The other scale groups' accumulators at W4 2 and 3 (`raw` is the first's) -- the pass's,
+         * so both blocks' at FK 256; one unused element otherwise. Each starts fresh in its group's
+         * first WMMA, so none is zeroed. */
+        f8v rx[kSubT > 1 ? kSubT - 1 : 1][kSubT > 1 ? WM : 1][kSubT > 1 ? WN : 1];
 #pragma unroll
         for (uint32_t i = 0; i < WM; ++i)
 #pragma unroll
@@ -1110,24 +1419,70 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
         uint4  bpre4[kBP];      /* W4: packed nibbles, expanded at store time as before */
         uint32_t spre[W4 == 4 ? kBP : 1];   /* W4 4: the same 32 elements' sign bits */
         Stage8 bpre8[kBP];      /* otherwise: the fp8 bytes themselves */
-        float    pas = 0.0f;    /* thread tid < FM: its row's activation scale */
-        /* thread FM + c: column c's weight scale (w4), or the block's (fp8); at W4 3 its four */
-        std::conditional_t<W4 == 3, uint32_t, uint16_t> pws = 0;
+        /* thread tid < FM: its row's activation scale, one a 128-wide block of the pass */
+        float    pas[kBpS] = {};
+        /* thread FM + c: column c's weight scale (w4), or the block's (fp8); at W4 3 its four --
+         * again one a 128-wide block of the pass */
+        using PwsT = std::conditional_t<W4 == 3, uint32_t, uint16_t>;
+        PwsT pws[kBpS] = {};
+        /* UW: the thread's scale as loaded, and whether it is live -- the zero is selected where
+         * it is staged. Two registers, one a role, and NOT initialised: the two branches run in
+         * one wave, gfx12 retires two vector loads into one register in no promised order, and a
+         * role initialised to zero is provably zero in the other role's branch, where the
+         * compiler then writes that zero -- each a wait for the other branch's load. */
+        float pau[UW ? kBpS : 1];
+        PwsT  pwu[UW ? kBpS : 1];
+        bool  pok = false;
         auto issue = [&](uint32_t cc) {
             const uint32_t kbk = cc / kBlock;
-            if (tid < FM) {
+            if constexpr (UW) {
+                /* UNDER UW THE SCALE LOADS ARE UNCONDITIONAL -- from a row that exists when this
+                 * one is dead -- and the zero is selected at the LDS store. Selected here, the zero
+                 * is a VALU write into a register that another lane's scale load is still filling
+                 * (the two branches run in one wave), and the waitcnt pass answers that write by
+                 * waiting for the load, in front of every other load of the pass. */
+                if (tid < FM) {
+                    const int32_t tok = s_tok[tid];
+                    pok = tok >= 0 && (r0 + tid) >= rs && (r0 + tid) < re;
+                    const size_t ar = (size_t)(pok ? tok : 0) * as_ld + kbk;
+#pragma unroll
+                    for (uint32_t h = 0; h < kBpS; ++h) pau[h] = As[ar + h];
+                } else if (tid < FM + FN) {
+                    const uint32_t nn = tid - FM;
+                    pok = j0 + nn < fc;
+                    const size_t wr = (size_t)(pok ? wn0 + nn : wn0) * ws_ld + kbk;
+#pragma unroll
+                    for (uint32_t h = 0; h < kBpS; ++h) {
+                        if constexpr (W4 == 3)
+                            pwu[h] = u32_load_w<UW>((const uint32_t*)Wsp + wr + h);
+                        else if constexpr (W4)
+                            pwu[h] = u16_load_w<UW>(Wsp + wr + h);
+                        else
+                            pwu[h] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk + h);
+                    }
+                }
+            } else if (tid < FM) {
                 const int32_t tok = s_tok[tid];
                 const bool    ok  = tok >= 0 && (r0 + tid) >= rs && (r0 + tid) < re;
-                pas = ok ? As[(size_t)tok * as_ld + kbk] : 0.0f;
+#pragma unroll
+                for (uint32_t h = 0; h < kBpS; ++h)
+                    pas[h] = ok ? As[(size_t)tok * as_ld + kbk + h] : 0.0f;
             } else if (tid < FM + FN) {
                 const uint32_t nn = tid - FM;
-                if constexpr (W4 == 3)
-                    pws = j0 + nn < fc ? ((const uint32_t*)Wsp)[(size_t)(wn0 + nn) * ws_ld + kbk]
-                                       : 0u;
-                else if constexpr (W4)
-                    pws = j0 + nn < fc ? Wsp[(size_t)(wn0 + nn) * ws_ld + kbk] : (uint16_t)0;
-                else if (nn == 0)
-                    pws = Wsp[(size_t)kb_n * ws_ld + kbk];
+#pragma unroll
+                for (uint32_t h = 0; h < kBpS; ++h) {
+                    if constexpr (W4 == 3)
+                        pws[h] = j0 + nn < fc
+                                     ? u32_load_w<UW>((const uint32_t*)Wsp +
+                                                      (size_t)(wn0 + nn) * ws_ld + kbk + h)
+                                     : 0u;
+                    else if constexpr (W4)
+                        pws[h] = j0 + nn < fc
+                                     ? u16_load_w<UW>(Wsp + (size_t)(wn0 + nn) * ws_ld + kbk + h)
+                                     : (uint16_t)0;
+                    else if (nn == 0)
+                        pws[h] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk + h);
+                }
             }
 #pragma unroll
             for (uint32_t p = 0; p < kAP; ++p) {
@@ -1136,6 +1491,25 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
                 const int32_t tok = s_tok[r];
                 const bool    ok  = tok >= 0 && (r0 + r) >= rs && (r0 + r) < re;
                 apre[p] = stage8_load(Aq + (size_t)(ok ? tok : 0) * a_ld + cc + sk, ok);
+            }
+            if constexpr (AL) {
+                static_assert(kEwBP == kBP && kEwRPP == kRPP,
+                              "the early weight stages the pass issue() would");
+                if (cc == 0) {                /* the first pass's weight is already in flight */
+#pragma unroll
+                    for (uint32_t p = 0; p < kBP; ++p) {
+                        if (sn + p * kRPP >= FN) continue;
+                        /* The dead rows' zeros, as w4_load / stage8_load give them. */
+                        if constexpr (W4) {
+                            bpre4[p] = ew_ok[p] ? ew_b4[p] : make_uint4(0, 0, 0, 0);
+                            if constexpr (W4 == 4) spre[p] = ew_ok[p] ? ew_sp[p] : 0u;
+                        } else {
+                            bpre8[p].v = ew_ok[p] ? ew_b8[p].v : make_uint4(0, 0, 0, 0);
+                            bpre8[p].w = ew_ok[p] ? ew_b8[p].w : make_uint4(0, 0, 0, 0);
+                        }
+                    }
+                    return;
+                }
             }
 #pragma unroll
             for (uint32_t p = 0; p < kBP; ++p) {
@@ -1147,50 +1521,88 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
                  * sign plane follows its K/2 bytes of nibbles, a bit an element. */
                 if constexpr (W4) {
                     const uint8_t* wr = Wp + (size_t)(wn0 + r) * w_ld;
-                    bpre4[p] = w4_load(wr + ((cc + sk) >> 1), ok);
+                    bpre4[p] = w4_load_w<UW>(wr + ((cc + sk) >> 1), ok);
                     if constexpr (W4 == 4)
-                        spre[p] = ok ? *(const uint32_t*)(wr + (K >> 1) + ((cc + sk) >> 3)) : 0u;
+                        spre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
+                                                                        ((cc + sk) >> 3)))
+                                     : 0u;
                 } else
-                    bpre8[p] = stage8_load(Wp + (size_t)(wn0 + r) * w_ld + cc + sk, ok);
+                    bpre8[p] = stage8_load_w<UW>(Wp + (size_t)(wn0 + r) * w_ld + cc + sk, ok);
             }
         };
         /* `s_tok` is settled by the barrier above the run loop and no run rewrites it, so priming
          * ahead of the loop's own barrier reads nothing another thread is still writing. */
         issue(0);
 
-        for (uint32_t c0 = 0; c0 < K; c0 += kFK) {
-            __syncthreads();                       /* the previous run's reads are done */
+        /* THE K LOOP'S BARRIERS ORDER LDS AND NOTHING ELSE -- no thread reads what another wrote
+         * to global memory inside it. __syncthreads() is a workgroup fence over every address
+         * space, and on gfx12 that is `s_wait_loadcnt 0` in front of the barrier: the pass's
+         * prefetch is waited for right after it is issued, before the WMMA it was meant to hide
+         * behind. Under UW the barriers are lds_barrier(), and the loads stay in flight until the
+         * next pass's LDS store collects them.
+         *
+         * AND THAT COLLECTION IS ONE EXPLICIT WAIT, for everything, where the stores begin. Left
+         * to the waitcnt pass, the wait sits inside the exec-masked branches of the stores; a wave
+         * that skips one keeps the register "in flight" as far as the pass can tell, and it then
+         * guards the next pass's load into that register with `s_wait_loadcnt 0` -- after the
+         * load just ahead of it has been issued, so the pass's loads are serial again. Nothing is
+         * in flight at this point that the stores do not need. */
+        auto kbar = [] {
+            if constexpr (UW) lds_barrier();
+            else __syncthreads();
+        };
+        for (uint32_t c0 = 0; c0 < K; c0 += FK) {
+            kbar();                                /* the previous run's reads are done */
+            /* The wait, as a release fence on the global address space: the only spelling of
+             * `s_wait_loadcnt 0` the waitcnt pass reads as one, so it then knows every register
+             * of the pass's prefetch has landed. No invalidate -- that is the acquire half. */
+            if constexpr (UW) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
 #pragma unroll
             for (uint32_t p = 0; p < kAP; ++p) {
                 const uint32_t r = sn + p * kRPP;
                 if (r >= FM) continue;
-                stage8_store<kFK>(s_a, r, sk, apre[p]);
+                stage8_store<FK>(s_a, r, sk, apre[p]);
             }
 #pragma unroll
             for (uint32_t p = 0; p < kBP; ++p) {
                 const uint32_t r = sn + p * kRPP;
                 if (r >= FN) continue;
                 if constexpr (W4 == 4)
-                    stage8_store<kFK>(s_b, r, sk, w5_expand(bpre4[p], spre[p], tab.v));
+                    stage8_store<FK>(s_b, r, sk, w5_expand(bpre4[p], spre[p], tab.v));
                 else if constexpr (W4)
-                    stage8_store<kFK>(s_b, r, sk, w4_expand(bpre4[p], tab.v));
+                    stage8_store<FK>(s_b, r, sk, w4_expand(bpre4[p], tab.v));
                 else
-                    stage8_store<kFK>(s_b, r, sk, bpre8[p]);
+                    stage8_store<FK>(s_b, r, sk, bpre8[p]);
             }
-            if (tid < FM) s_as[tid] = pas;
-            else if (tid < FM + FN) {
-                if constexpr (kSub > 1) {
-                    /* The tile's scale groups in column order, the first in the low byte. */
+            /* The scales as issued; under UW the dead ones are zeroed here (see issue). */
+            auto pas_v = [&](uint32_t h) {
+                if constexpr (UW) return pok ? pau[h] : 0.0f;
+                else return pas[h];
+            };
+            auto pws_v = [&](uint32_t h) {
+                if constexpr (UW) return pok ? pwu[h] : (PwsT)0;
+                else return pws[h];
+            };
+            if (tid < FM) {
 #pragma unroll
-                    for (uint32_t q = 0; q < kSub; ++q)
-                        s_ws[q * FN + tid - FM] =
-                            r4d_fp8::e4m3((uint32_t)((pws >> (8 * q)) & 0xFFu)) * kW4G64Scale;
+                for (uint32_t h = 0; h < kBpS; ++h) s_as[h * FM + tid] = pas_v(h);
+            } else if (tid < FM + FN) {
+                if constexpr (kSub > 1) {
+                    /* The tile's scale groups in column order, the first in the low byte; at
+                     * FK 256 the first block's groups, then the second's. */
+#pragma unroll
+                    for (uint32_t h = 0; h < kBpS; ++h)
+#pragma unroll
+                        for (uint32_t q = 0; q < kSub; ++q)
+                            s_ws[(h * kSub + q) * FN + tid - FM] =
+                                r4d_fp8::e4m3((uint32_t)((pws_v(h) >> (8 * q)) & 0xFFu)) *
+                                kW4G64Scale;
                 } else {
-                    s_ws[tid - FM] = (W4 || tid == FM) ? bscale(pws) : 0.0f;
+                    s_ws[tid - FM] = (W4 || tid == FM) ? bscale(pws_v(0)) : 0.0f;
                 }
             }
-            if (c0 + kFK < K) issue(c0 + kFK);
-            __syncthreads();
+            if (c0 + FK < K) issue(c0 + FK);
+            kbar();
 
             if (!wlive) continue;
             /* One K step of the tile into the accumulator `acc`; `fresh` starts it from zero
@@ -1200,11 +1612,11 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
 #pragma unroll
                 for (uint32_t i = 0; i < WM; ++i) {
                     if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
-                    af[i] = frag<kFK>(s_a, (wgm * WM + i) * 16, ks, lane);
+                    af[i] = frag<FK>(s_a, (wgm * WM + i) * 16, ks, lane);
                 }
 #pragma unroll
                 for (uint32_t j = 0; j < WN; ++j)
-                    bf[j] = frag<kFK>(s_b, (wgn * WN + j) * 16, ks, lane);
+                    bf[j] = frag<FK>(s_b, (wgn * WN + j) * 16, ks, lane);
 #pragma unroll
                 for (uint32_t i = 0; i < WM; ++i) {
                     if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
@@ -1217,19 +1629,21 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
              * has its own scale: folding a group as it ends would make the next group's WMMA wait
              * on its results, and at a decode step -- a serial chain of tiles -- that wait is most
              * of what the finer groups would cost. They fold once, at the end of the tile, and
-             * each group's first step starts its accumulator, so the fold resets none. */
-            if constexpr (kSub > 1) {
-                constexpr uint32_t kG = kFK / kSub;
+             * each group's first step starts its accumulator, so the fold resets none. At FK 256
+             * that is every group of both 128-wide blocks: group g of the pass is group g % kSub
+             * of block g / kSub, in K order. */
+            if constexpr (kSubT > 1) {
+                constexpr uint32_t kG = FK / kSubT;
 #pragma unroll
                 for (uint32_t ks = 0; ks < kG; ks += r4d_fp8::kK) kstep(ks, raw, ks == 0);
 #pragma unroll
-                for (uint32_t q = 1; q < kSub; ++q)
+                for (uint32_t q = 1; q < kSubT; ++q)
 #pragma unroll
                     for (uint32_t ks = q * kG; ks < (q + 1) * kG; ks += r4d_fp8::kK)
                         kstep(ks, rx[q - 1], ks == q * kG);
             } else {
 #pragma unroll
-                for (uint32_t ks = 0; ks < kFK; ks += r4d_fp8::kK) kstep(ks, raw);
+                for (uint32_t ks = 0; ks < FK; ks += r4d_fp8::kK) kstep(ks, raw);
             }
             {
                 /* THE GRIDS DIFFER IN WHAT THE WEIGHT SCALE VARIES OVER, and that is the only
@@ -1247,16 +1661,18 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
                  * The fp8 form is written out separately rather than folded into a common
                  * expression because a * (b * c) and (a * b) * c differ in the last bit, and that
                  * kernel's output is byte-checked. */
-                float as[WM][8];
+                float as[kBpS][WM][8];
 #pragma unroll
-                for (uint32_t i = 0; i < WM; ++i)
+                for (uint32_t h = 0; h < kBpS; ++h)
 #pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        as[i][t] = s_as[(wgm * WM + i) * 16 + acc_row(lane, t)];
+                    for (uint32_t i = 0; i < WM; ++i)
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            as[h][i][t] = s_as[h * FM + (wgm * WM + i) * 16 + acc_row(lane, t)];
                 if constexpr (kSub > 1) {
-                    float wq[kSub][WN];
+                    float wq[kSubT][WN];
 #pragma unroll
-                    for (uint32_t q = 0; q < kSub; ++q)
+                    for (uint32_t q = 0; q < kSubT; ++q)
 #pragma unroll
                         for (uint32_t j = 0; j < WN; ++j)
                             wq[q][j] = s_ws[q * FN + (wgn * WN + j) * 16 + frag_c(lane)];
@@ -1269,7 +1685,17 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
                                 float v = raw[i][j][t] * wq[0][j];
 #pragma unroll
                                 for (uint32_t q = 1; q < kSub; ++q) v += rx[q - 1][i][j][t] * wq[q][j];
-                                out[i][j][t] += v * as[i][t];
+                                out[i][j][t] += v * as[0][i][t];
+                                if constexpr (kBpS > 1) {
+                                    /* FK 256: the pass's second 128-wide block, folded after the
+                                     * first in the very expression the next 128 pass would fold
+                                     * it with, so `out` sees the same sequence of updates. */
+                                    float v1 = rx[kSub - 1][i][j][t] * wq[kSub][j];
+#pragma unroll
+                                    for (uint32_t q = 1; q < kSub; ++q)
+                                        v1 += rx[kSub + q - 1][i][j][t] * wq[kSub + q][j];
+                                    out[i][j][t] += v1 * as[1][i][t];
+                                }
                             }
                 } else if constexpr (W4) {
                     float wsj[WN];
@@ -1282,7 +1708,7 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
                         for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
                             for (uint32_t t = 0; t < 8; ++t) {
-                                out[i][j][t] += raw[i][j][t] * as[i][t] * wsj[j];
+                                out[i][j][t] += raw[i][j][t] * as[0][i][t] * wsj[j];
                                 raw[i][j][t] = 0.0f;
                             }
                 } else {
@@ -1290,14 +1716,14 @@ __global__ __launch_bounds__(WGM * WGN * kWave) void moe_gemm_q_kernel(
 #pragma unroll
                     for (uint32_t i = 0; i < WM; ++i)
 #pragma unroll
-                        for (uint32_t t = 0; t < 8; ++t) as[i][t] *= ws;
+                        for (uint32_t t = 0; t < 8; ++t) as[0][i][t] *= ws;
 #pragma unroll
                     for (uint32_t i = 0; i < WM; ++i)
 #pragma unroll
                         for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
                             for (uint32_t t = 0; t < 8; ++t) {
-                                out[i][j][t] += raw[i][j][t] * as[i][t];
+                                out[i][j][t] += raw[i][j][t] * as[0][i][t];
                                 raw[i][j][t] = 0.0f;
                             }
                 }
@@ -1332,6 +1758,362 @@ static_assert(MoeQArgs::bytes() <= RAD_KPARAM_BLOB,
               "moe_gemm_q_kernel's arguments overflow RAD_KPARAM_BLOB");
 static_assert(MoeQArgs::count <= RAD_MAX_KPARAMS,
               "moe_gemm_q_kernel has more arguments than RAD_MAX_KPARAMS");
+
+/* ================================================================== moe_gemm_q, the down decode form
+ *
+ * THE SORTED-OPERAND PROJECTION AT DECODE, ONE BLOCK A RUN TILE, G COLUMN TILES A BLOCK.
+ *
+ * The (tile, run) grid above gives down -- K 128 or 256 a rank, N the model width -- one block for
+ * every 16-row tile's every run slot and every 64 columns: at sixteen sequences, 640 routed rows
+ * over some three hundred experts, that is 640 x 40 = 25 600 blocks for about 63 MB of weight.
+ * More than half of them find no run and leave after the search, and each of the others stages
+ * 4 or 8 KB of weight behind a search, a table load and a barrier pair -- one or two K passes, so
+ * nothing of its own to overlap. A run that crosses a tile boundary is staged by two blocks.
+ *
+ * Here a block owns ONE 16-ROW TILE OF ONE RUN -- the tiles start at the run's first row, as the
+ * run-aligned prefill form's do -- and G 64-column tiles of its output:
+ *
+ *   - THE GRID IS (run tile, column group). A run of n rows is ceil(n / 16) tiles, so there are at
+ *     most min(T, n_expert) + T/16 of them; block j finds the j-th in expert order in one round
+ *     trip (every offset, four a thread, one load wave, a DPP count and one exchange of the waves'
+ *     totals), the way RS finds a tile's run. One more block at the end zeroes the rows past the
+ *     live count, which no run owns.
+ *   - A RUN IS NEVER SPLIT AT AN ARBITRARY ROW: a run of up to sixteen rows is one tile however it
+ *     falls, so an expert's weight is staged once a column tile, not once for each 16-row band of
+ *     the sorted rows it touches. A longer run is a block a tile, side by side, rather than one
+ *     block walking all of them -- a popular expert does not become the kernel's tail.
+ *   - THE PASSES OF ALL G COLUMN TILES ARE ONE PIPELINE: (column tile, K block), each pass's
+ *     operands loaded one pass ahead as in the K loop above -- so the next tile's weight is in
+ *     flight while this one's last block is computed. The chain the (tile, run) form pays once a
+ *     block -- search, table, first load -- is paid once a G tiles here.
+ *
+ * G is the launcher's (kMoeDownDecG2Rows, kMoeDownDecG4Rows): one at a step of a few sequences,
+ * where every run is needed to fill the part, and up to four at sixteen, where there are runs
+ * enough. At most kMoeDownDecMaxG, so the block's column tiles are bits of one word. The loads are
+ * UW's throughout -- uniform global bases and LDS-only barriers -- because a barrier that waits for
+ * the prefetch would make the pipeline a chain again.
+ *
+ * BIT-IDENTICAL to the (tile, run) form: an output element is one wave's WMMA chain over the same K
+ * in the same order, folded by the same expression under the same scales; only which block, and
+ * which row of its 16-row tile, computes it moves -- the argument the AL form makes, and the
+ * selftest compares every form with this one byte for byte.
+ *
+ * ONLY THE SORTED OPERAND, where a run's activation rows are its own rows: [rs, re) of `Aq`, with
+ * no gather. Inside a run every row is a placed slot -- the scatter fills [0, off[n_expert]) and
+ * nothing else -- so `sorted` decides nothing here and is not read. */
+template <int W4>
+__global__ __launch_bounds__(4 * kWave) void moe_down_dec_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
+    const int32_t* __restrict__ off, uint16_t* __restrict__ Y,
+    uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
+    constexpr bool UW = true;
+    constexpr uint32_t FM = 16, FN = 64, FK = kFK, NTHR = 4 * kWave;
+    constexpr uint32_t kSub = W4 == 3 ? 4u : (W4 == 2 || W4 == 4) ? 2u : 1u;
+    constexpr uint32_t NPT = kMaxExpert / NTHR;
+    static_assert(kMaxExpert % NTHR == 0, "the offsets divide over the block's threads");
+    static_assert(FK % (kSub * r4d_fp8::kK) == 0, "a scale group is whole WMMA K steps");
+    static_assert(FM + FN <= NTHR, "a thread stages each row's and each column's scale");
+    const uint32_t cshift = (mode >> 1) & 3u, parts = mode >> 8;
+
+    __shared__ uint8_t  s_a[FM * lds_pitch<FK>()];
+    __shared__ uint8_t  s_b[FN * lds_pitch<FK>()];
+    __shared__ float    s_as[FM];
+    __shared__ float    s_ws[kSub * FN];
+    __shared__ uint32_t s_rc[NTHR / kWave];
+    __shared__ uint32_t s_sel[3];
+
+    const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+    /* The block's columns: G 64-wide tiles from cg0, the last group cut at N. */
+    const uint32_t cg0 = blockIdx.y * G * FN;
+    if (cg0 >= N) return;               /* the launcher's grid has none; block-uniform */
+    const uint32_t cend = cg0 + G * FN < N ? cg0 + G * FN : N;
+    const uint32_t ng = (cend - cg0 + FN - 1) / FN;
+
+    /* THE LAST BLOCK OWNS NO RUN: the rows past the live count are dropped slots, or the protected
+     * experts' rows their own GEMM writes after this one, and here they are zero -- every column,
+     * as the (tile, run) form's first block of a tile leaves them. */
+    if (blockIdx.x == gridDim.x - 1) {
+        const uint32_t live = (uint32_t)off[n_expert];
+        for (uint32_t r = live; r < T; ++r)
+            for (uint32_t c = cg0 + tid; c < cend; c += NTHR) Y[(size_t)r * y_ld + c] = 0;
+        return;
+    }
+
+    /* THE TILE: the j-th 16-row tile of a run, in expert order and then row order. Every thread
+     * holds NPT consecutive experts' offsets and the next one, from one wave of loads; the tiles
+     * are numbered a thread's own in order, then over the wave (DPP) and the waves before it.
+     * Both barriers order LDS.
+     *
+     * EVERY OFFSET IS CLAMPED TO T, so every run ends at the output's last row at the latest, as
+     * the (tile, run) form's runs do: an operand may name fewer rows than its buffer, never more.
+     * A run that would start past T is then empty and has no tile, so the tile count also stays
+     * inside the grid's bound. */
+    uint32_t ov[NPT + 1];
+#pragma unroll
+    for (uint32_t k = 0; k <= NPT; ++k) {
+        const uint32_t x = tid * NPT + k;
+        const uint32_t o = x <= n_expert ? (uint32_t)off[x] : 0u;
+        ov[k] = o < T ? o : T;
+    }
+    uint32_t nt[NPT], cnt = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < NPT; ++k) {
+        nt[k] = tid * NPT + k < n_expert ? (ov[k + 1] - ov[k] + FM - 1) / FM : 0u;
+        cnt += nt[k];
+    }
+    const uint32_t inc = (uint32_t)wave_incl_scan_i32((int32_t)cnt, lane);
+    if (lane == kWave - 1) s_rc[wave] = inc;
+    lds_barrier();
+    uint32_t before = inc - cnt, ntile = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < NTHR / kWave; ++w) {
+        const uint32_t c = s_rc[w];
+        before += w < wave ? c : 0u;
+        ntile += c;
+    }
+    const uint32_t j = blockIdx.x;
+    if (j >= ntile) return;             /* fewer tiles than slots: block-uniform */
+    if (j >= before && j < before + cnt) {
+        uint32_t m = j - before;
+        bool hit = false;
+#pragma unroll
+        for (uint32_t k = 0; k < NPT; ++k) {
+            if (!hit && m < nt[k]) {
+                s_sel[0] = tid * NPT + k;
+                s_sel[1] = ov[k] + m * FM;
+                s_sel[2] = ov[k + 1];
+                hit = true;
+            }
+            if (!hit) m -= nt[k];
+        }
+    }
+    lds_barrier();
+    /* Block-uniform from here on, and said so: the class, the table entry and every pass bound
+     * below are then scalar. The block's rows are [rs, re), at most a tile. */
+    const uint32_t e  = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[0]);
+    const uint32_t rs = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[1]);
+    const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[2]);
+    const uint32_t re = rs + FM < r1 ? rs + FM : r1;
+
+    const uint32_t cls = e & ((1u << cshift) - 1u);
+    const MoeCls& C = cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3;
+    const uint32_t fy = N / parts, fc = C.n / parts;
+    const uint32_t K = C.k, w_ld = C.w_ld, ws_ld = C.s_ld;
+    const uint8_t*  Wp0  = wtab_at(C.w, C.w_s0, e >> cshift);
+    const uint16_t* Wsp0 = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> cshift);
+    const uint8_t*  Wp   = uw_ptr<UW>(Wp0);
+    const uint16_t* Wsp  = uw_ptr<UW>(Wsp0);
+
+    /* A COLUMN TILE PAST THE CLASS'S WIDTH holds no weight: the run's rows there are zero, as the
+     * (tile, run) form writes them, and it takes no pass. The others are `npm`. */
+    uint32_t npm = 0;
+    for (uint32_t g = 0; g < ng; ++g) {
+        const uint32_t n0 = cg0 + g * FN, part = n0 / fy, j0 = n0 - part * fy;
+        if (j0 < fc) { npm |= 1u << g; continue; }
+        const uint32_t nr = re - rs;
+        for (uint32_t x = tid; x < nr * FN; x += NTHR) {
+            const uint32_t c = x % FN;
+            if (n0 + c < N) Y[(size_t)(rs + x / FN) * y_ld + n0 + c] = 0;
+        }
+    }
+    if (!npm) return;
+
+    /* THE PASSES: (column tile, K block), K innermost. The last pass's successor is never
+     * issued. */
+    const uint32_t nK = K / FK;
+    const uint32_t P = (uint32_t)__builtin_popcount(npm) * nK;
+    struct Pass { uint32_t g, kp; };
+    auto advance = [&](Pass s) {
+        if (++s.kp < nK) return s;
+        s.kp = 0;
+        const uint32_t rest = npm & ~((2u << s.g) - 1u);
+        s.g = rest ? (uint32_t)__builtin_ctz(rest) : s.g;
+        return s;
+    };
+
+    constexpr uint32_t kSeg = 32;                     /* bytes a thread stages, contiguous */
+    constexpr uint32_t kTPR = FK / kSeg;              /* threads covering one staged row */
+    constexpr uint32_t kRPP = NTHR / kTPR;            /* rows one staging pass covers */
+    constexpr uint32_t kAP  = (FM + kRPP - 1) / kRPP;
+    constexpr uint32_t kBP  = (FN + kRPP - 1) / kRPP;
+    const uint32_t sn = tid / kTPR, sk = (tid % kTPR) * kSeg;
+
+    /* The operands one pass ahead, as moe_gemm_q_kernel's UW path holds them: the scale loads
+     * unconditional, the zero selected at the LDS store, and the two scale roles' registers not
+     * initialised -- see the note there. */
+    Stage8 apre[kAP];
+    uint4  bpre4[kBP];
+    uint32_t spre[W4 == 4 ? kBP : 1];
+    Stage8 bpre8[kBP];
+    using PwsT = std::conditional_t<W4 == 3, uint32_t, uint16_t>;
+    float pau[1];
+    PwsT  pwu[1];
+    bool  pok = false;
+    auto issue = [&](const Pass& s) {
+        const uint32_t cc = s.kp * FK, kbk = s.kp;    /* FK is one 128-wide scale block */
+        const uint32_t n0 = cg0 + s.g * FN, part = n0 / fy, j0 = n0 - part * fy;
+        const uint32_t wn0 = part * fc + j0;          /* the weight row of the tile's column 0 */
+        const uint32_t kb_n = wn0 / kBlock;
+        if constexpr (W4) (void)kb_n;
+        if (tid < FM) {
+            const uint32_t row = rs + tid;
+            pok = row < re;
+            pau[0] = As[(size_t)(pok ? row : 0u) * as_ld + kbk];
+        } else if (tid < FM + FN) {
+            const uint32_t nn = tid - FM;
+            pok = j0 + nn < fc;
+            const size_t wr = (size_t)(pok ? wn0 + nn : wn0) * ws_ld + kbk;
+            if constexpr (W4 == 3)
+                pwu[0] = u32_load_w<UW>((const uint32_t*)Wsp + wr);
+            else if constexpr (W4)
+                pwu[0] = u16_load_w<UW>(Wsp + wr);
+            else
+                pwu[0] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk);
+        }
+#pragma unroll
+        for (uint32_t p = 0; p < kAP; ++p) {
+            const uint32_t r = sn + p * kRPP;
+            if (r >= FM) continue;
+            const uint32_t row = rs + r;
+            const bool ok = row < re;
+            apre[p] = stage8_load(Aq + (size_t)(ok ? row : 0u) * a_ld + cc + sk, ok);
+        }
+#pragma unroll
+        for (uint32_t p = 0; p < kBP; ++p) {
+            const uint32_t r = sn + p * kRPP;
+            if (r >= FN) continue;
+            const bool ok = (j0 + r) < fc;
+            if constexpr (W4) {
+                const uint8_t* wr = Wp + (size_t)(wn0 + r) * w_ld;
+                bpre4[p] = w4_load_w<UW>(wr + ((cc + sk) >> 1), ok);
+                if constexpr (W4 == 4)
+                    spre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
+                                                                    ((cc + sk) >> 3)))
+                                 : 0u;
+            } else
+                bpre8[p] = stage8_load_w<UW>(Wp + (size_t)(wn0 + r) * w_ld + cc + sk, ok);
+        }
+    };
+
+    f8v raw = acc_zero(), out = acc_zero();
+    /* The other scale groups' accumulators at W4 2 to 4; each starts fresh at its group's first
+     * WMMA, so none is zeroed. */
+    f8v rx[kSub > 1 ? kSub - 1 : 1];
+    Pass cur{(uint32_t)__builtin_ctz(npm), 0u};
+    issue(cur);
+    for (uint32_t p = 0; p < P; ++p) {
+        lds_barrier();                         /* the previous pass's reads are done */
+        /* The prefetch collected in one wait, as at moe_gemm_q_kernel's UW K loop head. */
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
+#pragma unroll
+        for (uint32_t q = 0; q < kAP; ++q) {
+            const uint32_t r = sn + q * kRPP;
+            if (r >= FM) continue;
+            stage8_store<FK>(s_a, r, sk, apre[q]);
+        }
+#pragma unroll
+        for (uint32_t q = 0; q < kBP; ++q) {
+            const uint32_t r = sn + q * kRPP;
+            if (r >= FN) continue;
+            if constexpr (W4 == 4)
+                stage8_store<FK>(s_b, r, sk, w5_expand(bpre4[q], spre[q], tab.v));
+            else if constexpr (W4)
+                stage8_store<FK>(s_b, r, sk, w4_expand(bpre4[q], tab.v));
+            else
+                stage8_store<FK>(s_b, r, sk, bpre8[q]);
+        }
+        if (tid < FM) {
+            s_as[tid] = pok ? pau[0] : 0.0f;
+        } else if (tid < FM + FN) {
+            const PwsT pws = pok ? pwu[0] : (PwsT)0;
+            if constexpr (kSub > 1) {
+#pragma unroll
+                for (uint32_t q = 0; q < kSub; ++q)
+                    s_ws[q * FN + tid - FM] =
+                        r4d_fp8::e4m3((uint32_t)((pws >> (8 * q)) & 0xFFu)) * kW4G64Scale;
+            } else {
+                s_ws[tid - FM] = (W4 || tid == FM) ? bscale(pws) : 0.0f;
+            }
+        }
+        const Pass nxt = advance(cur);
+        if (p + 1 < P) issue(nxt);
+        lds_barrier();
+
+        /* moe_gemm_q_kernel's K step and fold at one M tile by one N tile a wave. */
+        auto kstep = [&](uint32_t ks, f8v& acc, bool fresh = false) {
+            const i2v af = frag<FK>(s_a, 0, ks, lane);
+            const i2v bf = frag<FK>(s_b, wave * 16, ks, lane);
+            acc = mma(af, bf, fresh ? acc_zero() : acc);
+        };
+        if constexpr (kSub > 1) {
+            constexpr uint32_t kG = FK / kSub;
+#pragma unroll
+            for (uint32_t ks = 0; ks < kG; ks += r4d_fp8::kK) kstep(ks, raw, ks == 0);
+#pragma unroll
+            for (uint32_t q = 1; q < kSub; ++q)
+#pragma unroll
+                for (uint32_t ks = q * kG; ks < (q + 1) * kG; ks += r4d_fp8::kK)
+                    kstep(ks, rx[q - 1], ks == q * kG);
+        } else {
+#pragma unroll
+            for (uint32_t ks = 0; ks < FK; ks += r4d_fp8::kK) kstep(ks, raw);
+        }
+        {
+            float as[8];
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) as[t] = s_as[acc_row(lane, t)];
+            if constexpr (kSub > 1) {
+                float wq[kSub];
+#pragma unroll
+                for (uint32_t q = 0; q < kSub; ++q) wq[q] = s_ws[q * FN + wave * 16 + frag_c(lane)];
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    float v = raw[t] * wq[0];
+#pragma unroll
+                    for (uint32_t q = 1; q < kSub; ++q) v += rx[q - 1][t] * wq[q];
+                    out[t] += v * as[t];
+                }
+            } else if constexpr (W4) {
+                const float wsj = s_ws[wave * 16 + frag_c(lane)];
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    out[t] += raw[t] * as[t] * wsj;
+                    raw[t] = 0.0f;
+                }
+            } else {
+                const float ws = s_ws[0];
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) as[t] *= ws;
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    out[t] += raw[t] * as[t];
+                    raw[t] = 0.0f;
+                }
+            }
+        }
+
+        /* The tile's last K block: its rows of the run, then a fresh accumulator. */
+        if (cur.kp + 1 == nK) {
+            const uint32_t n0 = cg0 + cur.g * FN;
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) {
+                const uint32_t row = rs + acc_row(lane, t);
+                const uint32_t c = wave * 16 + frag_c(lane);
+                if (row >= re || n0 + c >= N) continue;
+                Y[(size_t)row * y_ld + n0 + c] = f32_to_bf16(out[t]);
+            }
+            out = acc_zero();
+        }
+        cur = nxt;
+    }
+}
+using MoeDnArgs = R4dParams<decltype(moe_down_dec_kernel<2>)>;
+static_assert(MoeDnArgs::bytes() <= RAD_KPARAM_BLOB,
+              "moe_down_dec_kernel's arguments overflow RAD_KPARAM_BLOB");
+static_assert(MoeDnArgs::count <= RAD_MAX_KPARAMS,
+              "moe_down_dec_kernel has more arguments than RAD_MAX_KPARAMS");
 
 /* ================================================================== moe_gemm, bf16
  *
@@ -1711,6 +2493,107 @@ __global__ __launch_bounds__(NTHR) void gather_kernel(
     }
 }
 
+/* ---- THE PREFILL GATHER, A WAVE A TOKEN AND EIGHT COLUMNS A LANE ---------------------------------
+ *
+ * At a prefill chunk this op is a read of `ye` -- one row a routed slot, 105 MB a layer at a 2048
+ * chunk of Qwen3.8-Flash-Next on a rank of four -- and gather_kernel moves it TWO BYTES A LANE: a
+ * block is one token's 256 columns, each of its loads one slot's 64 bytes a wave, and a lane's slots
+ * are a loop whose loads wait on the slot table one after the other. That is about two thirds of
+ * the part's cold-stream rate on the op's bytes.
+ *
+ * Here a wave owns one token and 256 columns, eight a lane. The token's slot table is read first
+ * (uniform: scalar loads), then every slot's sixteen bytes are issued before any is used, then
+ * summed. THE ARITHMETIC IS gather_kernel's: per column, ascending slot order, a dropped slot skipped,
+ * `acc += w * x` in f32, and the shared arm's two narrows exactly as there -- the same bits.
+ */
+constexpr uint32_t kGatherWideSlots = 16;      /* top_k at most this: the slots live in registers */
+constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-byte load */
+static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
+
+template <uint32_t NW>
+__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+    const uint16_t* __restrict__ ye, const uint16_t* __restrict__ ew,
+    const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
+    const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+    uint32_t sh_ld, uint32_t sg_ld, int sig) {
+    const uint32_t lane = threadIdx.x % kWave;
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
+    const uint32_t t = blockIdx.x * NW + wave;
+    const uint32_t c = (blockIdx.y * kWave + lane) * kGatherWideCols;
+    /* No barrier anywhere below, so a wave past the last token simply leaves. */
+    if (t >= M) return;
+
+    /* THE TOKEN'S SLOTS AND WEIGHTS IN ONE LOAD: lane j fetches slot j (a lane past top_k fetches
+     * slot 0 again, in bounds and never used) and every lane then reads them off the lanes, as
+     * constants into scalar registers. Loaded one a slot, each would be a scalar load waited on
+     * just before its own row's load is issued. Every lane of the wave takes part -- a lane past
+     * the last column leaves only after -- since a value is read off ANY lane. */
+    const uint32_t jl = lane < top_k ? lane : 0u;
+    const int32_t  il = inv[(size_t)t * top_k + jl];
+    const int32_t  wl = (int32_t)ew[(size_t)t * ew_ld + jl];
+    int32_t si[kGatherWideSlots];
+    float   sw[kGatherWideSlots];
+#pragma unroll
+    for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
+        si[j] = __builtin_amdgcn_readlane(il, (int)j);
+        sw[j] = bf16_to_f32((uint16_t)__builtin_amdgcn_readlane(wl, (int)j));
+    }
+    if (c >= n) return;
+    /* NO break AND NO continue IN THESE LOOPS: with an early exit the compiler keeps the slot loop
+     * rolled, `yv[j]` is then indexed at run time, and the whole array goes to scratch. Written as
+     * uniform branches over a constant trip count, every index is a constant and every slot a
+     * register. A slot is live exactly where gather_kernel's loop reaches it and does not skip it. */
+    bool  lv[kGatherWideSlots];
+    uint4 yv[kGatherWideSlots];
+#pragma unroll
+    for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
+        lv[j] = j < top_k && si[j] >= 0;
+        yv[j] = make_uint4(0, 0, 0, 0);
+        if (lv[j]) yv[j] = *(const uint4*)(ye + (size_t)si[j] * ye_ld + c);
+    }
+    /* The shared arm after the slots, so nothing it waits on stands in front of their loads. */
+    float gate = 0.0f;
+    uint4 shv  = make_uint4(0, 0, 0, 0);
+    if (sh) {
+        const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+        gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+        shv  = *(const uint4*)(sh + (size_t)t * sh_ld + c);
+    }
+
+    float acc[kGatherWideCols];
+#pragma unroll
+    for (uint32_t q = 0; q < kGatherWideCols; ++q) acc[q] = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
+        if (lv[j]) {
+            const float    wj   = sw[j];
+            const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
+#pragma unroll
+            for (uint32_t q = 0; q < 4; ++q) {
+                acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
+                acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+            }
+        }
+    }
+
+    const uint32_t s[4] = { shv.x, shv.y, shv.z, shv.w };
+    uint32_t o[4];
+#pragma unroll
+    for (uint32_t q = 0; q < 4; ++q) {
+        uint16_t lo = f32_to_bf16(acc[2 * q]), hi = f32_to_bf16(acc[2 * q + 1]);
+        if (sh) {
+            /* THE SHARED ARM, FOLDED, with gather_kernel's two narrows. */
+            const uint16_t plo = f32_to_bf16(bf16_to_f32((uint16_t)(s[q] & 0xFFFFu)) * gate);
+            const uint16_t phi = f32_to_bf16(bf16_to_f32((uint16_t)(s[q] >> 16)) * gate);
+            lo = f32_to_bf16(bf16_to_f32(plo) + bf16_to_f32(lo));
+            hi = f32_to_bf16(bf16_to_f32(phi) + bf16_to_f32(hi));
+        }
+        o[q] = (uint32_t)lo | ((uint32_t)hi << 16);
+    }
+    *(uint4*)(y + (size_t)t * y_ld + c) = make_uint4(o[0], o[1], o[2], o[3]);
+}
+
 /* ================================================================== scale_rows
  *
  * y[m, i] = x[m, i] * act(s[m]). One workgroup a row, grid-strided along the row, and the scalar
@@ -1738,6 +2621,13 @@ __global__ __launch_bounds__(NTHR) void scale_rows_kernel(
 }
 
 }  /* namespace */
+
+/* THE GATHER'S FORM, pinned for a test: 0 is the launcher's rule, 1 gather_kernel (a column a
+ * thread), 2 gather_wide_kernel (a wave a token). The rule takes 2 past the self-scan bound wherever
+ * the shape allows it; see r4d_rad_moe_gather. A pinned form the shape cannot take is refused. Both
+ * are bit-identical, and r4d_selftest compares their bytes. */
+static int g_moe_gather_pin = 0;
+extern "C" void r4d_moe_gather_pin_form(int form) { g_moe_gather_pin = form; }
 
 /* ============================================================== the plugin ABI entry points */
 
@@ -1956,15 +2846,12 @@ extern "C" int r4d_rad_moe_scatter(const RadArgs* a, RadStream s) {
                        (unsigned)(n_expert * sizeof(int32_t)), (hipStream_t)s,
                        idp, bcnt, (uint32_t)T, (uint32_t)n_expert, (int32_t)base, prot);
     R4D_MOE_CHK();
-    hipLaunchKernelGGL(scatter_scan_kernel, dim3(1), dim3(256), 0, (hipStream_t)s,
+    hipLaunchKernelGGL(scatter_scan_kernel, dim3(1), dim3(kMaxExpert), 0, (hipStream_t)s,
                        bcnt, op, cp, (uint32_t)n_tile, (uint32_t)n_expert);
     R4D_MOE_CHK();
     hipLaunchKernelGGL(scatter_place_kernel, dim3((unsigned)n_tile), dim3(kScatterTile), 0,
                        (hipStream_t)s, idp, bcnt, op, sp, (uint32_t)T, (uint32_t)n_expert,
                        (int32_t)base, prot);
-    R4D_MOE_CHK();
-    hipLaunchKernelGGL(scatter_tail_kernel, dim3((unsigned)((T + 255) / 256)), dim3(256), 0,
-                       (hipStream_t)s, op, sp, (uint32_t)T, (uint32_t)n_expert);
     R4D_MOE_CHK();
     return RAD_OK;
 }
@@ -2071,6 +2958,76 @@ constexpr long long kPrefillCols = 128;
 static inline bool r4d_moe_decode_band(long long T, long long n_expert) {
     return 2 * T <= 3 * n_expert;
 }
+/* THE ROW LIMIT OF TWO 128-WIDE K BLOCKS A PASS, by weight format: the decode form of the
+ * TOKEN-operand projection (gate_up) stages two blocks a pass instead of one -- see FK at the
+ * kernel -- at most this many routed rows. Only a shape whose weight format already folds scale
+ * groups (W4 2 to 4) and whose every class's K is a multiple of 256 can take two; anything else
+ * keeps one block. The two are bit-identical. A constant, so a recorded pass and a live one take
+ * the same kernel.
+ *
+ * MEASURED, `r4d_selftest --perfmoe M` on gfx1201 at rank 0's tp2 width split (512 experts, top
+ * 10), gate_up in us, one block a pass / two:
+ *
+ *      tokens (rows)     1 (10)   2 (20)   4 (40)   8 (80)   16 (160)   32 (320)
+ *      w4nl64a8h  (2)   17.9/15.6 25.6/22.4 36.4/37.3 65.6/67.8 164.6/170.2 328.7/310.8
+ *      w4nl32a8h  (3)   19.5/17.0 26.2/24.0 40.0/40.5 71.6/77.7 177.9/177.5 337.0/321.0
+ *      w5nl64a8h  (4)   20.3/17.6 30.0/25.5 122.3/43.1 212.9/78.6 373.2/219.8 672.3/380.5
+ *
+ * The four-bit formats gain at one and two tokens and not in between, which is where a
+ * speculative decode step sits (one sequence at depth 3 is 40 rows); the five-bit format's one
+ * block a pass is two to three times slower from 40 rows on, and two blocks are the faster at
+ * every row count. */
+template <int W4>
+constexpr long long kMoeGuFk256Rows = W4 == 4 ? (1ll << 40) : (W4 == 2 || W4 == 3) ? 20 : 0;
+/* THE STAGED K OF THE DECODE FORM, pinned for a test: 0 is kMoeGuFk256Rows's rule, 1 one 128-wide
+ * block a pass, 2 two wherever the shape allows it. r4d_selftest compares the two byte for byte,
+ * so the two-block path is held to the one-block bytes whatever the row limit is. */
+static int g_moe_fk_pin = 0;
+template <int W4>
+static inline bool r4d_moe_gu_fk256(long long T, bool a_sorted) {
+    if (a_sorted || g_moe_fk_pin == 1) return false;
+    if (g_moe_fk_pin == 2) return true;
+    return T <= kMoeGuFk256Rows<W4>;
+}
+/* THE SORTED-OPERAND PROJECTION'S DECODE KERNEL, and its column tiles a block. The decode form of
+ * down -- the sorted operand, one part, at most kMaxExpert experts -- is moe_down_dec_kernel: a
+ * block a 16-row tile of a run and G 64-column tiles a block, see its note. Any other shape takes
+ * the (tile, run) form. G follows the routed-row count: one below kMoeDownDecG2Rows, two below
+ * kMoeDownDecG4Rows, four from there, which keeps a few thousand working blocks from one sequence
+ * to sixteen. Bit-identical to the (tile, run) form at every G. Constants, so a recorded pass and
+ * a live one take the same kernel.
+ *
+ * MEASURED at TP4 on four R9700 (gfx1201), MTP depth 3, end to end: ms a decode step with this
+ * rule against the (tile, run) form at the same concurrency.
+ *
+ *      concurrent sequences        4        8        16
+ *      ms a step                 -0.9%    -3.1%    -7.8%
+ *
+ * At TP2 on two R9700, Qwen3.8-Flash-Next, MTP depth 3, distinct prompts a sequence, the same
+ * measure (one window each; boot to boot the same arm moves about 0.5%):
+ *
+ *      concurrent sequences        1        4        6        8
+ *      (tile, run) form         14.78    25.64      -      36.15   ms a step
+ *      this rule                14.64    25.53      -      36.26
+ *      G = 1 always                -        -      31.58    36.37
+ *      G = 2 always                -      25.59    31.17    36.15
+ *      G = 4 always                -        -      31.66    36.48
+ *
+ * Nothing at TP2 moves by more than that noise, so the TP4 thresholds stand: a rank holding twice
+ * each expert's width already keeps its blocks busy at the (tile, run) form's grid. */
+constexpr long long kMoeDownDecG2Rows = 200;
+constexpr long long kMoeDownDecG4Rows = 480;
+/* G's bound: the kernel keeps its column tiles in one 32-bit mask. */
+constexpr long long kMoeDownDecMaxG = 16;
+/* THE SORTED OPERAND'S DECODE KERNEL, pinned for a test: 0 is the rule above, -1 the (tile, run)
+ * form, n > 0 moe_down_dec_kernel at n column tiles a block (capped at kMoeDownDecMaxG). A pin to
+ * the kernel on a shape it does not serve is refused. */
+static int g_moe_down_dec_pin = 0;
+static inline long long r4d_moe_down_dec_g(long long T) {
+    if (g_moe_down_dec_pin < 0) return 0;
+    if (g_moe_down_dec_pin > 0) return g_moe_down_dec_pin;
+    return T >= kMoeDownDecG4Rows ? 4 : T >= kMoeDownDecG2Rows ? 2 : 1;
+}
 /* THE MAP'S UPPER BOUND, stated once because the scratch hook and the launcher must agree about
  * it exactly: a hook that answers for a different shape than the launch uses is how a kernel ends
  * up writing past the arena it was given. Every expert contributes one block, plus one more for
@@ -2086,13 +3043,21 @@ static inline long long r4d_blockmap_bytes(long long cap) {
 
 /* ONE WORKGROUP, because the whole of it is a scan over at most kMaxExpert counters and a second
  * launch to split that across the device would cost more than the scan does. The offsets are read
- * into LDS once so the scan is not 512 dependent global loads. */
+ * into LDS once so the scan is not 512 dependent global loads.
+ *
+ * THE PREFIX IS PARALLEL: a DPP scan in each wave and one exchange of the wave totals, 256 counts
+ * a tile -- three tiles at 512 experts, whose n_expert + 1 counts end one past the second. On one
+ * thread it is 513 dependent LDS round trips in front of a GEMM that waits for the map, and the map
+ * is built twice a routed layer. Integers: the offsets have one answer whatever order the sums are
+ * formed in. */
 __global__ __launch_bounds__(256) void moe_blockmap_kernel(
     const int32_t* __restrict__ off, uint32_t n_expert, uint32_t T, uint32_t FM, uint32_t cap,
     uint32_t* __restrict__ map) {
+    constexpr uint32_t NT = 256, NW = NT / kWave, kTiles = (kMaxExpert + NT) / NT;
     __shared__ uint32_t s_cnt[kMaxExpert + 1];
     __shared__ int32_t  s_off[kMaxExpert + 1];
-    const uint32_t tid = threadIdx.x;
+    __shared__ int32_t  s_wt[kTiles][NW];
+    const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
 
     for (uint32_t e = tid; e <= n_expert; e += blockDim.x) s_off[e] = off[e];
     __syncthreads();
@@ -2107,13 +3072,26 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
     if (tid == 0) s_cnt[n_expert] = T > live ? (T - live + FM - 1) / FM : 0u;
     __syncthreads();
 
-    /* Exclusive scan, one thread. kMaxExpert + 1 adds is nothing beside the launch, and a parallel
-     * scan here would be three barriers to save a microsecond on a kernel that runs once a layer. */
-    if (tid == 0) {
-        uint32_t acc = 0;
-        for (uint32_t e = 0; e <= n_expert; ++e) { const uint32_t c = s_cnt[e]; s_cnt[e] = acc; acc += c; }
-        map[0] = acc < cap ? acc : cap;      /* the count, clamped to what the grid can serve */
+    /* Exclusive scan over the n_expert + 1 counts, a tile of NT at a time. Each tile has its own
+     * exchange slots, so no tile's writes meet the reads of the one before it. */
+    uint32_t carry = 0;
+    for (uint32_t b = 0, tl = 0; b <= n_expert; b += NT, ++tl) {
+        const uint32_t e = b + tid;
+        const int32_t  v = e <= n_expert ? (int32_t)s_cnt[e] : 0;
+        const int32_t  x = wave_incl_scan_i32(v, lane);
+        if (lane == kWave - 1) s_wt[tl][wave] = x;
+        lds_barrier();
+        int32_t below = 0, tot = 0;
+#pragma unroll
+        for (uint32_t k = 0; k < NW; ++k) {
+            const int32_t c = s_wt[tl][k];
+            below += (k < wave) ? c : 0;
+            tot   += c;
+        }
+        if (e <= n_expert) s_cnt[e] = carry + (uint32_t)(below + x - v);
+        carry += (uint32_t)tot;
     }
+    if (tid == 0) map[0] = carry < cap ? carry : cap;    /* the count, clamped to the grid */
     __syncthreads();
 
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) {
@@ -2139,6 +3117,11 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
  * (tile, run) decode form and 3 the uniform prefill grid, whatever the band. r4d_selftest --perfmoe
  * times each on one input and compares it with form 1: all three must match byte for byte. */
 static int g_moe_prefill_form = 0;
+/* THE ALIGNED FORM'S COLUMN TILE, pinned for a test: 0 is the launcher's shape rule, 1 never the
+ * down projection's 256-column tile (the 128- or 64-column one), 2 the 256-column tile, refused
+ * where the shape cannot take it or the launch is not the aligned form. r4d_selftest compares the
+ * two byte for byte. */
+static int g_moe_down_tile_pin = 0;
 
 /* Both instantiations, from one body. The only things that differ are the weight table's dtype and
  * its two pitches, so the fp8 launcher and the w4 one are the same forty lines with three values
@@ -2299,7 +3282,45 @@ static int moe_gemm_launch(const RadArgs* a, const R4dSink& sk, int ncls = 2) {
         /* THE DECODE GRID IS (tile, run) WIDE -- see the kernel's ES note. One tile of rows is all
          * a decode step has, so without this the whole layer runs on N/64 workgroups. */
         const unsigned tiles = (unsigned)((T + 15) / 16);
-        emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<1, 4, 1, 4, W4, true>),
+        /* THE SORTED OPERAND'S OWN DECODE KERNEL, a block a run tile and G column tiles -- see
+         * moe_down_dec_kernel and kMoeDownDecG2Rows. Its grid is the run tiles' upper bound, a
+         * tile for every run and one more for every 16 rows, and one block for the dropped tail,
+         * by the column groups. */
+        const bool dn_dec = a_sorted && parts == 1 && n_expert <= (long long)kMaxExpert;
+        const long long g2 = r4d_moe_down_dec_g(T);
+        if (!dn_dec && g_moe_down_dec_pin > 0) return R4D_NO(RAD_E_UNSUPPORTED);
+        if (dn_dec && g2 > 0) {
+            const unsigned slots  = (unsigned)(std::min(T, n_expert) + (T + 15) / 16);
+            const unsigned groups = (unsigned)((N + 64 * g2 - 1) / (64 * g2));
+            emit_rc = R4D_EMIT(sk, (moe_down_dec_kernel<W4>),
+                               dim3(slots + 1u, groups), dim3(4 * kWave), 0,
+                               (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                               (const int32_t*)off->data, (uint16_t*)Y->data,
+                               (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+            if (emit_rc != RAD_OK) return emit_rc;
+            if (!sk.desc) R4D_MOE_CHK();
+            return RAD_OK;
+        }
+        /* WHICH INSTANTIATION: the weight from a uniform global base (UW) always; the run search
+         * in one round trip (RS) up to kMaxExpert experts and the chunked search above that; and
+         * two 128-wide K blocks a pass where kMoeGuFk256Rows admits the row count, every class's
+         * K is whole passes of 256 and the format folds scale groups. All of them are
+         * bit-identical; the function moves with the choice, which a recorded pass sees as a new
+         * node. */
+        const bool rs = n_expert <= (long long)kMaxExpert;
+        auto pick = [&](auto fk) {
+            constexpr uint32_t F = decltype(fk)::value;
+            return rs ? &moe_gemm_q_kernel<1, 4, 1, 4, W4, true, false, false, F, true, true>
+                      : &moe_gemm_q_kernel<1, 4, 1, 4, W4, true, false, false, F, true, false>;
+        };
+        auto kern = pick(std::integral_constant<uint32_t, kFK>{});
+        if constexpr (W4 >= 2) {
+            bool fk2 = r4d_moe_gu_fk256<W4>(T, a_sorted);
+            for (int q = 0; q < ncls; ++q) fk2 = fk2 && Kc[q] % (2 * (long long)kBlock) == 0;
+            if (fk2) kern = pick(std::integral_constant<uint32_t, 2 * kFK>{});
+        }
+        emit_rc = R4D_EMIT(sk, kern,
                            dim3(tiles * 16u, ny), dim3(4 * kWave), 0,
                            (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                            (const int32_t*)sorted->data, (const int32_t*)off->data,
@@ -2322,27 +3343,55 @@ static int moe_gemm_launch(const RadArgs* a, const R4dSink& sk, int ncls = 2) {
         /* The 128-column tile where no column tile straddles two parts of the weight. */
         const bool wide_n = (N / parts) % kPrefillCols == 0;
         const unsigned nyw = (unsigned)(N / kPrefillCols);
+        /* THE DOWN PROJECTION'S 256-COLUMN TILE, a rule of shape: the sorted operand, one part, a
+         * w4 weight whose scale is a row's, and every class's width whole tiles of it take 256
+         * columns over sixteen waves instead of 128 over eight. Each wave's share is the
+         * 128-column tile's: one 16-row M tile by two N tiles, the same K passes and the same fold,
+         * so every element is the same sum in the same order. What the wider block buys is its
+         * rows' activation and its run's prologue once for twice the columns. Any other shape keeps
+         * the 128- or 64-column tile. */
+        bool dn_wide = W4 != 0 && a_sorted && parts == 1 && N % (2 * kPrefillCols) == 0;
+        for (int q = 0; q < ncls; ++q) dn_wide = dn_wide && Nc[q] % (2 * kPrefillCols) == 0;
+        const int tpin = g_moe_down_tile_pin;
+        if (tpin < 0 || tpin > 2) return R4D_NO(RAD_E_INVAL);
+        if (tpin == 2 && (!map || !dn_wide)) return R4D_NO(RAD_E_UNSUPPORTED);
+        if (tpin == 1) dn_wide = false;
         if (map) {
             emit_rc = R4D_EMIT(sk, moe_blockmap_kernel, dim3(1), dim3(256), 0,
                                (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
                                (uint32_t)kPrefillRows, (uint32_t)cap, map);
             if (emit_rc != RAD_OK) return emit_rc;
-            if (wide_n)
-                emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, true, true>),
-                                   dim3((unsigned)cap, nyw), dim3(8 * kWave), 0,
-                                   (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
-                                   (const int32_t*)sorted->data, (const int32_t*)off->data,
-                                   (uint16_t*)Y->data, (const uint32_t*)map,
-                                   (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                                   (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
-            else
-            emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<kPrefillRows / 16, 4, 2, 2, W4, false, true, true>),
+            /* Every aligned instantiation reads the weight from a uniform base (UW) and issues its
+             * first pass at the map read -- see THE ALIGNED FORM'S FIRST PASS at the kernel. */
+            if (dn_wide) {
+                /* Only a w4 weight takes it (dn_wide is false otherwise), and the block-fp8
+                 * instantiation would not compile: its scale is a 128x128 tile's. */
+                if constexpr (W4 != 0)
+                    emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<kPrefillRows / 16, 2 * kPrefillCols / 16, 2, 8, W4, false, true, true, kFK, true>),
+                               dim3((unsigned)cap, (unsigned)(N / (2 * kPrefillCols))),
+                               dim3(16 * kWave), 0,
+                               (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                               (const int32_t*)sorted->data, (const int32_t*)off->data,
+                               (uint16_t*)Y->data, (const uint32_t*)map,
+                               (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+            } else if (wide_n) {
+                emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, true, true, kFK, true>),
+                               dim3((unsigned)cap, nyw), dim3(8 * kWave), 0,
+                               (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                               (const int32_t*)sorted->data, (const int32_t*)off->data,
+                               (uint16_t*)Y->data, (const uint32_t*)map,
+                               (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+            } else {
+                emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<kPrefillRows / 16, 4, 2, 2, W4, false, true, true, kFK, true>),
                                dim3((unsigned)cap, ny), dim3(4 * kWave), 0,
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+            }
         } else if (wide_n) {
             emit_rc = R4D_EMIT(sk, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, false, true>),
                                dim3((unsigned)((T + kPrefillRows - 1) / kPrefillRows), nyw),
@@ -2394,6 +3443,11 @@ extern "C" int64_t r4d_rad_moe_gemm_q_scratch(const RadArgs* a)    { return moe_
 extern "C" int64_t r4d_rad_moe_gemm_w4a8_scratch(const RadArgs* a) { return moe_gemm_map_scratch(a); }
 
 extern "C" void r4d_moe_gemm_pin_prefill(int form) { g_moe_prefill_form = form; }
+extern "C" void r4d_moe_gemm_pin_fk(int pin) { g_moe_fk_pin = pin; }
+extern "C" void r4d_moe_gemm_pin_down_tile(int pin) { g_moe_down_tile_pin = pin; }
+extern "C" void r4d_moe_gemm_pin_down_dec(int pin) {
+    g_moe_down_dec_pin = pin < (int)kMoeDownDecMaxG ? pin : (int)kMoeDownDecMaxG;
+}
 
 extern "C" int r4d_rad_moe_gemm_q(const RadArgs* a, RadStream s) {
     return moe_gemm_launch<0>(a, r4d_stream_sink(s));
@@ -2599,6 +3653,35 @@ extern "C" int r4d_rad_moe_gather(const RadArgs* a, RadStream s) {
         else if (act && std::strcmp(act, "none"))  return R4D_NO(RAD_E_UNSUPPORTED);
     }
 
+    /* THE PREFILL FORM, a wave a token and sixteen bytes a lane (gather_wide_kernel), past the
+     * self-scan bound wherever the slots fit its registers and every row it reads or writes starts
+     * on sixteen bytes. The same sums as gather_kernel's; see the kernel. Anything else -- a decode
+     * step, a top_k past kGatherWideSlots, a width or a pitch sixteen-byte pieces do not tile --
+     * takes gather_kernel. */
+    auto al16 = [](const void* p, long long ld) {
+        return ((uintptr_t)p % 16) == 0 && ld % (long long)kGatherWideCols == 0;
+    };
+    const bool wide_ok = !self && top_k <= (long long)kGatherWideSlots &&
+                         n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
+                         al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
+    const int gpin = g_moe_gather_pin;
+    if (gpin < 0 || gpin > 2) return R4D_NO(RAD_E_INVAL);
+    if (gpin >= 2 && !wide_ok) return R4D_NO(RAD_E_UNSUPPORTED);
+    if ((gpin == 0 && wide_ok) || gpin >= 2) {
+        constexpr uint32_t NW = 8;
+        const unsigned gw = (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
+        hipLaunchKernelGGL((gather_wide_kernel<NW>), dim3((unsigned)((M + NW - 1) / NW), gw),
+                           dim3(NW * kWave), 0, (hipStream_t)s,
+                           (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
+                           (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+                           (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
+                           sh ? (const uint16_t*)sh->data : nullptr,
+                           sh ? (const uint16_t*)sg->data : nullptr,
+                           (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        R4D_MOE_CHK();
+        return RAD_OK;
+    }
+
     const unsigned gy = (unsigned)((n + 255) / 256);
     hipLaunchKernelGGL((gather_kernel<256>), dim3((unsigned)M, gy), dim3(256), 0, (hipStream_t)s,
                        (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
@@ -2656,3 +3739,386 @@ extern "C" int r4d_rad_scale_rows(const RadArgs* a, RadStream s) {
     R4D_MOE_CHK();
     return RAD_OK;
 }
+
+/* ================================================================== router GEMM + router_topk_scatter
+ *
+ * THE ROUTER, ITS SELECTION AND ITS SORT IN ONE LAUNCH -- and, where the layer has a shared expert,
+ * that expert's one-column gate beside them. rad_block_moe_fp8.h asks for it wherever it declares
+ * router_topk_scatter and issues it up to kRgMaxM rows; this is the kernel and its shim.
+ *
+ * At a decode step the router is a [n_expert, n_embd] bf16 GEMM over a handful of rows, and what
+ * follows it -- `router_topk_scatter` -- is one workgroup with almost no work in it. They are two
+ * DEPENDENT dispatches on every routed layer, and the boundary between them is a command-processor
+ * gap plus a second launch, on the critical path. The selection needs every logit of a row, so it
+ * cannot run inside a column tile; it runs in whichever workgroup finishes LAST, which an arrival
+ * counter names. That is the device-wide pattern gemm_fp8a8's split-K finisher and hc_up_mix's
+ * quantiser already use, and its rule is theirs: self-resetting, and never shared by two launches
+ * that can run at once. Here it is the op instance's, taken at init -- see THE ARRIVAL COUNTER.
+ *
+ * The shared expert's gate is a gemm_nt at N = 1 over the SAME input, a launch of its own for one
+ * output column. It rides along as one more workgroup of this grid (`skg` > 0), so the launch the
+ * routed gate_up was overlapping disappears from the queue.
+ *
+ * BYTE-IDENTICAL TO THE LAUNCHES IT STANDS IN FOR, and the claim rests on two things:
+ *
+ *   - THE GEMM IS r4d_gemm_bf16_nt_m64_kernel'S ARITHMETIC, ELEMENT BY ELEMENT. An output element of
+ *     that kernel is SK partial tiles, each ONE wave's WMMA chain over one contiguous K slice in
+ *     ascending K, summed in ascending split order from 0.f and narrowed by the language's own
+ *     conversion. Which block owns the tile, how many tiles a block holds (WV, MB) and how many
+ *     waves a block has do not enter it -- only SK does. So the split counts are asked of the law
+ *     the unfused launches ask (cfg_for with the same N-tile count: a 512-wide router and a
+ *     one-column gate get different ones), and a wave here may run several (tile, split) items
+ *     one after another: each item is the same chain from zero into an LDS slot of its own, so the
+ *     sum sees exactly the operands it saw before.
+ *   - THE SELECTION AND THE SORT ARE router_topk_scatter_kernel'S BODY: the same two device
+ *     functions over the same logits, wave-local per row and stable without an atomic ordering
+ *     anything, so the number of waves the last block happens to have moves no bit.
+ *
+ * A TUNED POINT for the unfused router would break the first of those: this row is NOTUNE and
+ * always takes the law's split. No shipped configuration tunes these GEMMs.
+ *
+ * DECODE ONLY: at most kRgMaxM rows (four 16-row tiles), which is the skinny GEMM's decode band;
+ * past it the router is the tiled kernel and the architecture issues the pair. */
+constexpr long long kRgMaxM = 64;
+
+namespace {
+
+constexpr int kRgKU = 8;                  /* r4d_gemm_bf16_nt_m64's KU: the unroll, not the order */
+
+typedef __bf16 rg_v8bf __attribute__((ext_vector_type(8)));
+typedef float  rg_v8f  __attribute__((ext_vector_type(8)));
+/* Global-address-space pointer for the fragment loads, as r4d_gemm_bf16_nt_m64.hip holds it. */
+typedef __attribute__((address_space(1))) const unsigned long long* rg_gu2;
+
+__device__ __forceinline__ rg_v8f rg_mma(rg_v8bf a, rg_v8bf b, rg_v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+/* r4d_gemm_bf16_nt_m64.hip's fragU: k step `u` of a K-contiguous row, two runs of four. */
+__device__ __forceinline__ rg_v8bf rg_fragU(rg_gu2 p, int u) {
+    union { unsigned long long w[2]; rg_v8bf f; } x;
+    x.w[0] = p[4 * u];
+    x.w[1] = p[4 * u + 2];
+    return x.f;
+}
+/* r4d_gdn_wmma.h's rowGo: this lane's row, clamped to `lim`, as a 32-bit element offset. */
+__device__ __forceinline__ unsigned rg_rowGo(unsigned rowstride, int row0, int lim, int lane) {
+    int r = row0 + (lane & 15);
+    r = r < lim ? r : lim;
+    return (unsigned)r * rowstride + 4u * (unsigned)(lane >> 4);
+}
+
+/* ONE (tile, split) ITEM: the 16 x 16 partial tile r4d_gemm_bf16_nt_m64_kernel's wave (n0, ks)
+ * accumulates at MT = 1 -- the same loads, the same WMMA chain in the same order from zero. */
+__device__ __forceinline__ rg_v8f rg_item(const uint16_t* __restrict__ A,
+                                          const uint16_t* __restrict__ W, int M, int K, int N,
+                                          int n0, int m0, int ks, int SK, int lane) {
+    const int Ks = K / SK, ksteps = Ks / 16, kbase = ks * Ks;
+    rg_v8f acc = (rg_v8f)(0.f);
+    const unsigned woff = rg_rowGo((unsigned)K, n0, N - 1, lane) + (unsigned)kbase;
+    const unsigned aoff = rg_rowGo((unsigned)K, m0, M - 1, lane) + (unsigned)kbase;
+    if (n0 < N) {
+        rg_gu2 pw = (rg_gu2)(const unsigned long long*)(W + woff);
+        rg_gu2 pa = (rg_gu2)(const unsigned long long*)(A + aoff);
+        int s = 0;
+        for (; s + kRgKU <= ksteps; s += kRgKU) {
+#pragma unroll
+            for (int u = 0; u < kRgKU; u++) {
+                const rg_v8bf b = rg_fragU(pw, u);
+                acc = rg_mma(rg_fragU(pa, u), b, acc);
+            }
+            pw += kRgKU * 4;
+            pa += kRgKU * 4;
+        }
+        for (; s < ksteps; s++) {
+            const rg_v8bf b = rg_fragU(pw, 0);
+            pw += 4;
+            acc = rg_mma(rg_fragU(pa, 0), b, acc);
+            pa += 4;
+        }
+    }
+    return acc;
+}
+
+/* The launch geometry, one argument: `sk` the router's split and `tpb` its 16-column tiles a
+ * block, `nrb` the router's blocks along x, `skg` the gate's split (0: no gate; its block is
+ * x = nrb). Rows are tiled along y, one 16-row tile a block. */
+struct RgGeom {
+    uint32_t M, K, n_expert, n_local, top_k, lg_ld;
+    int32_t  norm, base;
+    uint32_t sk, tpb, nrb, skg;
+};
+
+/* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
+template <uint32_t MAXOWN, uint32_t NW>
+__global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    const uint16_t* __restrict__ Wg, uint16_t* lg, uint16_t* __restrict__ gate,
+    int32_t* __restrict__ ids, uint16_t* __restrict__ w, int32_t* __restrict__ sorted,
+    int32_t* __restrict__ off, int32_t* __restrict__ cnt, unsigned int* __restrict__ ctr,
+    RgGeom g, Protect prot) {
+    /* The partial tiles of the GEMM, then -- in the last block only, after two barriers -- the
+     * sort's LDS. The shim sizes it for the larger of the two. */
+    extern __shared__ __align__(16) unsigned char rg_smem[];
+    float* const red = (float*)rg_smem;
+    const uint32_t tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
+
+    const bool      gb  = g.skg > 0 && blockIdx.x == g.nrb;
+    const int       SK  = (int)(gb ? g.skg : g.sk);
+    const uint32_t  nti = gb ? 1u : g.tpb;
+    const int       N   = gb ? 1 : (int)g.n_expert;
+    const uint32_t  nt0 = gb ? 0u : blockIdx.x * g.tpb;
+    const uint16_t* Wb  = gb ? Wg : W;
+    const int       m0  = (int)(blockIdx.y * 16u);
+
+    const uint32_t items = nti * (uint32_t)SK;
+    for (uint32_t it = wave; it < items; it += NW) {
+        const uint32_t j = it / (uint32_t)SK, ks = it % (uint32_t)SK;
+        const rg_v8f acc = rg_item(A, Wb, (int)g.M, (int)g.K, N, (int)((nt0 + j) * 16u), m0,
+                                   (int)ks, SK, (int)lane);
+        float* const slot = red + (size_t)it * 256;           /* it == j * SK + ks */
+#pragma unroll
+        for (int e = 0; e < 8; e++) slot[e * (int)kWave + (int)lane] = acc[e];
+    }
+    __syncthreads();
+    /* THE REDUCTION, r4d_gemm_bf16_nt_m64_kernel's: the splits in ascending order from 0.f, and
+     * the language's float-to-bf16 conversion -- not f32_to_bf16, which is the same only away
+     * from NaN. */
+    for (uint32_t idx = tid; idx < nti * 256u; idx += NW * kWave) {
+        const uint32_t j = idx >> 8, o = idx & 255u;
+        float v = 0.f;
+        for (int s = 0; s < SK; s++) v += red[((size_t)j * (size_t)SK + (size_t)s) * 256 + o];
+        const uint32_t l = o & 31u;
+        const int n = (int)((nt0 + j) * 16u + (l & 15u));
+        const int m = m0 + (int)(8u * (l >> 4) + (o >> 5));
+        if (n < N && m < (int)g.M) {
+            if (gb) ((__hip_bfloat16*)gate)[m] = (__hip_bfloat16)v;
+            else    ((__hip_bfloat16*)lg)[(size_t)m * g.lg_ld + (size_t)n] = (__hip_bfloat16)v;
+        }
+    }
+
+    /* ---- THE LAST BLOCK RANKS. Every store above is made visible device-wide before the
+     * arrival is published, and the block that completes the count resets it for the next
+     * launch and acquires the other blocks' logits. */
+    __threadfence();
+    __syncthreads();
+    __shared__ unsigned int s_arrived;
+    if (tid == 0)
+        s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if (s_arrived + 1u != gridDim.x * gridDim.y) return;
+    if (tid == 0) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
+
+    /* router_topk_scatter_kernel, from here to the end. */
+    ScatterLds<NW>& sl = *reinterpret_cast<ScatterLds<NW>*>(rg_smem);
+    for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0;
+    const SlotSink snk{sl.e, g.base, g.n_local, prot};
+    for (uint32_t m = wave; m < g.M; m += NW)
+        router_topk_row<MAXOWN>(lg, ids, w, m, g.n_expert, g.top_k, g.lg_ld, g.norm, lane, snk);
+    lds_barrier();
+    scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
+}
+
+/* THE ARRIVAL COUNTER IS THE OP INSTANCE'S, taken at init and not on the launch path.
+ *
+ * It has to persist between launches, zeroed: the last block of every launch resets it, and a
+ * launch that found it non-zero would rank before the GEMM was done. A scratch hook cannot carry
+ * that -- the scratch is one arena region every other op's kernel writes between two of these
+ * launches. The other counters in this library (gemm_fp8a8's split_ctr, hc_bf16's mix counters)
+ * are allocated on first use from the launch path, which leaves them out of the VRAM budget and
+ * puts an allocation on the describe path that must not allocate. The init hook has neither
+ * problem: the engine calls it once per resolved instance during declare, on the rank's device,
+ * and reads the free VRAM for its budget after every init has run, so what init takes is
+ * counted.
+ *
+ * ONE COUNTER AN INSTANCE -- one declared op, one band, one domain, one rank. Each routed layer
+ * declares its own op, so two layers never share one, and the launches of one instance are
+ * ordered: every one of them writes the same declared sort outputs, which the engine does not
+ * reorder or overlap. The counters are 64-byte slots of one zeroed block a device, so a model's
+ * few hundred instances cost one allocation; the block is freed with its last instance. */
+constexpr uint32_t kRgCtrStride = 16;       /* uint32 words a slot: one 64-byte line each */
+constexpr uint32_t kRgCtrSlots  = 4096;     /* instances a device; a model declares hundreds */
+
+struct RgCtrBlock {
+    unsigned int* base = nullptr;
+    uint32_t next = 0;                      /* slots handed out since the block was made */
+    uint32_t live = 0;                      /* instances holding one */
+};
+struct RgInst {
+    int dev = 0;
+    unsigned int* ctr = nullptr;
+};
+std::mutex g_rg_mu;
+std::map<int, RgCtrBlock> g_rg_blocks;
+
+}  /* namespace */
+
+extern "C" int r4d_rad_router_gemm_topk_scatter_init(const RadParam*, int, int, int,
+                                                     void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
+    std::lock_guard<std::mutex> lk(g_rg_mu);
+    RgCtrBlock& blk = g_rg_blocks[dev];
+    if (!blk.base) {
+        const size_t bytes = (size_t)kRgCtrSlots * kRgCtrStride * sizeof(unsigned int);
+        void* p = nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return RAD_E_NOMEM;
+        /* Zero before any launch can read it: the memset is ordered on the null stream, and the
+         * engine's streams need not wait for that one, so it is waited for here. */
+        if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+            (void)hipFree(p);
+            return RAD_E_DEVICE;
+        }
+        blk.base = (unsigned int*)p;
+        blk.next = 0;
+    }
+    /* A slot is never handed out twice while its block lives: one returned by fini is not known
+     * to be zero if its last launch did not finish, so it is not reused. */
+    if (blk.next >= kRgCtrSlots) return RAD_E_FULL;
+    RgInst* in = new RgInst;
+    in->dev = dev;
+    in->ctr = blk.base + (size_t)blk.next * kRgCtrStride;
+    ++blk.next;
+    ++blk.live;
+    *out = in;
+    return RAD_OK;
+}
+
+extern "C" void r4d_rad_router_gemm_topk_scatter_fini(void* inst) {
+    RgInst* in = (RgInst*)inst;
+    if (!in) return;
+    std::lock_guard<std::mutex> lk(g_rg_mu);
+    auto it = g_rg_blocks.find(in->dev);
+    if (it != g_rg_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
+        int prev = 0;
+        const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
+                           hipSetDevice(in->dev) == hipSuccess;
+        (void)hipFree(it->second.base);
+        if (moved) (void)hipSetDevice(prev);
+        g_rg_blocks.erase(it);
+    }
+    delete in;
+}
+
+/* Operands: a, b (the router), gate_b? -> logits, expert_ids, expert_w, sorted_tok,
+ * expert_offset, expert_count, gate?. The two optional ones come together or not at all. Every
+ * check of the two shims it stands in for is made here too; nothing new is asserted beyond the
+ * row bound. */
+static int rad_router_gemm_topk_scatter_body(const RadArgs* a, const R4dSink& sk) {
+    int emit_rc = RAD_OK;
+    const RadTensor* x      = r4d_opt(a, 0);
+    const RadTensor* wr     = r4d_opt(a, 1);
+    const RadTensor* wg     = r4d_opt(a, 2);
+    const RadTensor* lg     = r4d_opt(a, 3);
+    const RadTensor* ids    = r4d_opt(a, 4);
+    const RadTensor* w      = r4d_opt(a, 5);
+    const RadTensor* sorted = r4d_opt(a, 6);
+    const RadTensor* off    = r4d_opt(a, 7);
+    const RadTensor* cnt    = r4d_opt(a, 8);
+    const RadTensor* gate   = r4d_opt(a, 9);
+    if (!x || !wr || !lg || !ids || !w || !sorted || !off || !cnt) return R4D_NO(RAD_E_INVAL);
+    if ((wg != nullptr) != (gate != nullptr)) return R4D_NO(RAD_E_INVAL);
+
+    const long long n_expert = r4d_geti_or(a, "n_expert", 0);
+    const long long n_local  = r4d_geti_or(a, "n_local", n_expert);
+    const long long top_k    = r4d_geti_or(a, "top_k", 0);
+    const long long norm     = r4d_geti_or(a, "norm", 0);
+    const long long base     = r4d_geti_or(a, "expert_base", 0);
+    if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || top_k > n_expert)
+        return R4D_NO(RAD_E_SHAPE);
+    if (top_k > (long long)kWave) return R4D_NO(RAD_E_SHAPE);
+    if (n_local <= 0 || n_local > n_expert) return R4D_NO(RAD_E_SHAPE);
+    if (base < 0 || base + n_local > n_expert) return R4D_NO(RAD_E_SHAPE);
+    Protect prot;
+    const int prc = protect_of(a, n_local, &prot);
+    if (prc != RAD_OK) return prc;
+    if (x->dtype != RAD_BF16 || wr->dtype != RAD_BF16 || lg->dtype != RAD_BF16 ||
+        w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (wg && (wg->dtype != RAD_BF16 || gate->dtype != RAD_BF16)) return R4D_NO(RAD_E_DTYPE);
+    if (ids->dtype != RAD_I32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32 ||
+        cnt->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+
+    /* The GEMM's operands, as gemm_ops reads them: A [M, K] contiguous, the output contiguous,
+     * A and the weights 16-byte aligned. */
+    long long M = 0, K = 0;
+    if (r4d_rows_of(x, &M, &K) != RAD_OK) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(x)) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_geti_or(a, "K", K) != K) return R4D_NO(RAD_E_SHAPE);
+    if (M > kRgMaxM) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_aligned(x->data, 16) || !r4d_aligned(wr->data, 16) ||
+        (wg && !r4d_aligned(wg->data, 16))) return R4D_NO(RAD_E_ALIGN);
+    if (r4d_numel(wr) < n_expert * K || (wg && r4d_numel(wg) < K)) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(lg) || r4d_numel(lg) < M * n_expert) return R4D_NO(RAD_E_STRIDE);
+    if (gate && (!r4d_contig(gate) || r4d_numel(gate) < M)) return R4D_NO(RAD_E_STRIDE);
+
+    const long long T = M * top_k;
+    if (T > (long long)kScatterSmall) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(ids) || !r4d_contig(w) || !r4d_contig(sorted) || !r4d_contig(off) ||
+        !r4d_contig(cnt)) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(ids) < T || r4d_numel(w) < T) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(sorted) < T) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(off) < n_local + 1 || r4d_numel(cnt) < n_local) return R4D_NO(RAD_E_SHAPE);
+
+    /* THE SPLITS THE UNFUSED LAUNCHES TAKE: gemm_bf16_nt_m16/_m64 ask cfg_for with ceil(N/16)
+     * tiles, so the router asks with its own width and the gate with one tile. */
+    const long long ntiles = (n_expert + 15) / 16;
+    Cfg cr{}, cg{};
+    int rc = cfg_for(a, K, M, 16, BR_FLAT, &cr, ntiles);
+    if (rc != RAD_OK) return rc;
+    if (wg) {
+        rc = cfg_for(a, K, M, 16, BR_FLAT, &cg, 1);
+        if (rc != RAD_OK) return rc;
+    }
+    /* The instance's counter (see THE ARRIVAL COUNTER). A caller that ran no init has none, and
+     * the op is refused: a launch without it would have no last block to rank. */
+    const RgInst* const inst = (const RgInst*)a->instance;
+    if (!inst || !inst->ctr) return R4D_NO(RAD_E_STATE);
+    unsigned int* const ctr = inst->ctr;
+
+    /* THE WAVE COUNT IS THE SELECTION'S, router_topk_scatter's rule: a wave a row up to 32. The
+     * GEMM then takes as many 16-column tiles a block as fills those waves at its split. */
+    const uint32_t nw = M <= 8 ? 8u : M <= 16 ? 16u : 32u;
+    long long tpb = (long long)nw / cr.sk;
+    if (tpb < 1) tpb = 1;
+    if (tpb > ntiles) tpb = ntiles;
+    const long long nrb = (ntiles + tpb - 1) / tpb;
+    size_t lds = (size_t)(tpb * cr.sk) * 256 * sizeof(float);
+    if (wg) lds = std::max(lds, (size_t)cg.sk * 256 * sizeof(float));
+    const size_t sort_lds = nw == 8 ? sizeof(ScatterLds<8>)
+                          : nw == 16 ? sizeof(ScatterLds<16>) : sizeof(ScatterLds<32>);
+    lds = std::max(lds, sort_lds);
+
+    RgGeom g{};
+    g.M = (uint32_t)M;               g.K = (uint32_t)K;
+    g.n_expert = (uint32_t)n_expert; g.n_local = (uint32_t)n_local;
+    g.top_k = (uint32_t)top_k;       g.lg_ld = (uint32_t)n_expert;
+    g.norm = (int32_t)norm;          g.base = (int32_t)base;
+    g.sk = (uint32_t)cr.sk;          g.tpb = (uint32_t)tpb;
+    g.nrb = (uint32_t)nrb;           g.skg = wg ? (uint32_t)cg.sk : 0u;
+    const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
+
+#define R4D_RG_L(OWN, NWV)                                                                      \
+    emit_rc = R4D_EMIT(sk, (router_gemm_topk_scatter_kernel<OWN, NWV>), grid,                   \
+                       dim3((NWV) * kWave), lds,                                                \
+                       (const uint16_t*)x->data, (const uint16_t*)wr->data,                     \
+                       wg ? (const uint16_t*)wg->data : (const uint16_t*)nullptr,               \
+                       (uint16_t*)lg->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,  \
+                       (int32_t*)ids->data, (uint16_t*)w->data, (int32_t*)sorted->data,         \
+                       (int32_t*)off->data, (int32_t*)cnt->data, ctr, g, prot)
+    if (n_expert <= (long long)(8 * kWave)) {
+        if      (nw == 8)  R4D_RG_L(8, 8);
+        else if (nw == 16) R4D_RG_L(8, 16);
+        else               R4D_RG_L(8, 32);
+    } else {
+        if      (nw == 8)  R4D_RG_L(16, 8);
+        else if (nw == 16) R4D_RG_L(16, 16);
+        else               R4D_RG_L(16, 32);
+    }
+#undef R4D_RG_L
+    if (emit_rc != RAD_OK) return emit_rc;
+    if (!sk.desc) R4D_MOE_CHK();
+    return RAD_OK;
+}
+R4D_ENTRY(r4d_rad_router_gemm_topk_scatter, rad_router_gemm_topk_scatter_body)

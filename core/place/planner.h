@@ -111,7 +111,7 @@ struct MoveUnit {
 
     /* WHAT THE UNIT ACTUALLY COSTS A POOL, which is its class's slot stride and not `bytes`. The
      * planner budgets against this and the mover allocates this, so the two cannot drift -- and
-     * the direction they would drift in is an overrun of the pool the operator sized. `bytes` is
+     * the direction they would drift in is an overrun of the weights pool. `bytes` is
      * still what the report attributes to the weights, because padding is not a weight. */
     int64_t slot_bytes = 0;
 
@@ -179,7 +179,7 @@ struct SlabClass {
 /* SHADOW SLOTS: slab slots that are allocated but hold no unit, so a promotion writes into one
  * and only then publishes and never DMAs over a slot a kernel might still be reading (mover.h).
  *
- * THEY COME OUT OF --vram-weights-mib, like everything else in the slab. Taking them from
+ * THEY COME OUT OF THE WEIGHTS POOL, like everything else in the slab. Taking them from
  * whatever VRAM is left over after the slabs is not an option: spec §6 budgets every pool
  * explicitly and --gpu-headroom-mib is memory the engine promises NOT to touch. So dynamic
  * placement costs a few resident units, and the plan report prints exactly how many.
@@ -260,7 +260,7 @@ public:
      * routed layer starts (place/stager.h, FileStager). `file_layer_max` is the most one layer's
      * file-tier units take in a buffer, each at its own size rounded to RAD_ALIGN_UNIT, which is
      * how the stager packs them; `file_stage_vram` is the two buffers, taken out of
-     * --vram-weights-mib before any expert is made resident. Both 0 when nothing routed is on the
+     * the weights pool before any expert is made resident. Both 0 when nothing routed is on the
      * file tier. */
     int64_t file_layer_max = 0;
     int64_t file_stage_vram = 0;
@@ -310,7 +310,22 @@ struct PlannerInput {
      * served directly is neither grouped by movement unit nor aligned for O_DIRECT, so with this
      * false no unit is file-direct and both tiers are closed (spec §4.3). */
     bool                  container = true;
+    /* No card is visible and the device backend is the host's own memory (device_is_host()), so a
+     * host kernel can read the weights pool as well as the container's mapping. See
+     * mapped_unit(). */
+    bool                  host_backend = false;
 };
+
+/* DOES A UNIT STAY IN THE CONTAINER'S MAPPING because only a host kernel can read it? On a card,
+ * always: a host kernel cannot read VRAM, and the mapping is the one host address its bytes
+ * already have. On the host backend the weights pool is host memory too, and a unit whose stored
+ * form is not the container's (a widening or a relayout its host kernel asked for at load, or a
+ * checkpoint served directly) has no place in the mapping that looks the way its kernel reads it,
+ * so there it takes a converted copy in the weights pool like any other weight. One rule, for the
+ * planner and the budget alike. */
+inline bool mapped_unit(bool host_only, bool direct, bool host_backend) {
+    return host_only && (direct || !host_backend);
+}
 
 class Planner {
 public:
@@ -361,9 +376,8 @@ int64_t weight_bytes(const WeightInfo& w);
  * order: how much room is there, and only then what goes in it. And the split matters more than
  * the total. A model's static weights -- everything that is not an expert -- have to be resident
  * for the model to run at a sensible speed at all, so they come off the top; the expert plane is
- * the only thing that trades against the KV cache, and it is what --expert-vs-cache-ratio divides.
- * Applying a ratio to the two together would let a 0.3 setting demote the attention projections to
- * host memory to make room for a cache nothing will fill.
+ * the only thing that trades against the KV cache. Dividing the two together would let the cache's
+ * side demote the attention projections to host memory to make room for blocks nothing will fill.
  *
  * The three answers are per RANK, and under tensor parallel that is already the even split across
  * devices: declare runs once per rank with every dimension ALREADY DIVIDED (spec §9), so summing
@@ -377,6 +391,13 @@ struct WeightFootprint {
     int64_t statics = 0;   /* non-expert and device-readable -- the floor under any budget */
     int64_t experts = 0;   /* the elastic plane: what streams from host when it does not fit */
     int64_t expert_layer_max = 0;   /* the most expert bytes any one routed layer holds */
+    int64_t expert_unit_max  = 0;   /* the largest expert unit's slot */
+    /* THE SLAB'S SPARE SLOTS beside the residents of an expert-tiered plan, at their most: per
+     * expert slab class, the shadow slots and the staging ring and the tail pad
+     * (Planner::assign_expert_tiered). They come out of the same weight budget as the residents. */
+    int64_t expert_spare     = 0;
+    int64_t layer_unit_max   = 0;   /* the widest per-layer unit's slot: the file tier's staging */
+    bool    routed           = false;   /* a layer has experts: the file tier's read windows */
     int64_t mapped  = 0;   /* no device kernel can read them; they never enter a pool at all */
     int64_t hosted  = 0;   /* --embedding-placement ram: in the pinned host pool, off the card */
     /* The tables the two placement flags move, wherever the buckets above count them: `embedding`
@@ -393,10 +414,31 @@ struct WeightFootprint {
 };
 /* `embedding` is what the token embedding's placement resolved to; only Ram moves it out of the
  * statics. `ngram` is the n-gram table's; only Vram puts it among them, and only where a device
- * kernel reads it. Stated by every caller, so the budget and the planner cannot count it
- * differently. */
+ * kernel reads it. `host_backend` and `container` are PlannerInput's: whether a host kernel can
+ * read the weights pool, and whether the weights lie in a container at all (a checkpoint served
+ * directly has no mapping a unit could stay in). Stated by every caller, so the budget and the
+ * planner cannot count it differently. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
-                      TablePlacement ngram);
+                      TablePlacement ngram, bool host_backend, bool container);
+
+/* THE PINNED STAGING THE FILE TIER TAKES OUT OF --host-pool-mib before any unit is placed in it:
+ * RAD_PLACE_FILE_STAGE_SLOTS of the widest per-layer unit, and the read windows when a routed
+ * layer can stream from the container. Planner::plan spends it; the budget counts it the same. */
+int64_t file_stage_reserve(int64_t widest, bool routed);
+
+/* THE EXPERT BYTES THE CARD MUST HOLD when `host_room` bytes of the pinned host pool are free for
+ * experts: everything the pool cannot take, the slab's spare slots beside them, and one unit of
+ * first-fit slack on each side -- the resident fill and the pool fill each skip a unit that does
+ * not fit and can leave up to one unit's room unspent. At most every expert and the spare slots.
+ * A weight budget of the statics and this much places every expert in VRAM or the host pool. */
+int64_t expert_vram_floor(const WeightFootprint& wf, int64_t host_room);
+
+/* THE PLAN AND ITS RANK'S WEIGHTS POOL READ ONE SPLIT. The planner places against
+ * Plan::vram_budget and the mover fills the pool Pools::configure allocated, each from the Config
+ * it was handed; a rank given two different Configs plans a slab the pool does not have, or leaves
+ * part of the pool unplanned and empty, and nothing downstream would say so. RAD_E_STATE, naming
+ * the rank and both sizes, when they differ. */
+int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
 
 /* THE TABLES THE PLACEMENT FLAGS MOVE, by what reads them and not by name: a model-level weight
  * that at least one op reads and that only `embed_lookup` reads is a token embedding table, and
