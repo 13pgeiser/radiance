@@ -775,6 +775,72 @@ another 239 resident experts (9219 to 8980) and the extra amortisation does not 
 a model whose prefill is bound by the link carrying non-resident experts, the chunk stops winning
 as soon as it starts costing residency.
 
+**One way a 4096 budget does pay: a prefill alone in its step, two intervals at a time**
+(`--prefill-span`). A chunk ends on every checkpoint interval, so an architecture never holds more
+than one interval of a prompt in a step, and has no second piece of work to run beside the first's
+collectives. With
+
+```sh
+radiance --model m.rad --max-num-batched-tokens 4096 --prefill-span 2
+```
+
+a prefill that is **alone in its step** carries two intervals, each of them exactly the chunk a
+span of 1 makes. Flash-Next (`qwen4exp_fp8`) at four ranks runs everything row-local an interval
+at a time and puts every all-reduce of such a step on the second lane, so each runs beside the
+other interval's work -- at TP4 the 97 tiered-int8 all-reduces of a chunk are about a quarter of
+its time. On 4x R9700 at 215 W, against `--max-num-batched-tokens 2048` with the same build, mean
+of two interleaved runs:
+
+| prompt | 2048 chunks | span 2 | |
+|---|---|---|---|
+| 1K | 140.9 ms | 141.3 ms | -0.3 % |
+| 2K | 258.7 ms | 260.2 ms | -0.6 % |
+| 4K | 529.0 ms | 531.8 ms | -0.5 % |
+| 4.7K | 639.5 ms | 627.1 ms | **+1.9 %** |
+| 6K | 784.9 ms | 747.9 ms | **+4.7 %** |
+| 8K | 1043 ms | 1004 ms | **+3.8 %** |
+| 18K | 2345 ms | 2181 ms | **+7.0 %** |
+| 32K | 4197 ms | 3893 ms | **+7.2 %** |
+| 64K | 8536 ms | 7867 ms | **+7.8 %** |
+
+Up to two intervals and a little past them a prompt runs the same steps either way -- the first
+interval is never spanned, and a last chunk that would carry less than a quarter interval past a
+boundary stops on it -- so the first four rows are the run-to-run spread (-0.3 to +0.3 % in the
+second run alone).
+
+What it does not change:
+
+- **The text.** Every all-reduce message, connection read, MoE pass and delta-net piece has the
+  rows of a 2048 chunk, and the first interval of a prompt is never spanned (QSA's dense path is
+  taken where it was), so greedy output, logprobs and multi-turn sessions resuming from the prefix
+  cache are the 2048 chunks' byte for byte.
+- **Any step with something else in it.** A step that carries decode rows, another prefill or a
+  request being admitted is planned at the shared budget -- `--max-num-batched-tokens` less the
+  span's extra intervals, here 2048 -- exactly as without the span, `--busy-prefill-chunk`
+  included. Startup says both numbers:
+
+  ```
+  chunk geometry: a prefill alone in its step spans up to 2 intervals; every other step is
+  planned at 2048 tokens
+  ```
+- **Where the next turn resumes.** The last chunk of a prompt still writes the tail checkpoint or
+  the last interval boundary, so a follow-up turn resumes where it did.
+- **A model with no interval grid.** Window snapshots (Gemma 4) split no chunk, so nothing spans
+  there; the flag only plans every step but a lone prefill at the shared budget.
+- **Decode.** A step uploads its step-sized arrays only as far as it filled them, so the larger
+  budget costs a decode step nothing measurable (+0.15 %, within the spread), where copying the
+  budget-sized arrays every step cost +0.5 %.
+
+What it costs:
+
+- **The checkpoints inside a span are not written.** A later request that shares only part of a
+  prompt -- a long system prompt with a different question -- resumes up to one interval earlier.
+- **Some activation memory.** The arena is sized for 4096-row steps, but its largest buffer, the
+  indexer's score plane, stays a pass tall (a wider step is one sequence, scored in windows), and
+  the connection reads stay a pass wide. On Flash-Next TP4 at 256K context the KV pool goes from
+  12.42 to 12.14 GiB a card (6.3 to 6.2 full-length sessions); the same budget without the span
+  costs 11.53.
+
 **It does not cost the requests already running.** A longer chunk holds the device longer per
 step, so a decode step queued behind one waits longer — but the prefill it is queued behind
 finishes sooner, and that is the larger term. Four decoders with a long prompt landing beside
@@ -1137,6 +1203,7 @@ one line naming each one the command line moved.
 | `--placement MODE` | auto | `all_vram`, `layer_offload`, `expert_tiered`, `auto` |
 | `--deterministic` | off | pin placement to the loader's plan, so the resident set cannot change under the heat engine |
 | `--checkpoint-interval N` | 2048 | linear-attention state checkpoint interval, in tokens |
+| `--prefill-span N` | 1 | checkpoint intervals a prefill alone in its step may carry past the first; needs `--max-num-batched-tokens` of N intervals, and every other step is planned at the budget less the extra intervals (§4.5) |
 | `--checkpoint-slots N` | 8 | linear-state (hybrid) or sliding-window snapshots the server may hold at once, **in total**, not per sequence. They live in pinned host memory, not VRAM: one slot is a snapshot of every rank's shard (113 MB on Flash-Next at `--tp 2`; on Gemma 4 31B the 1024-token window of every sliding layer, 406 MiB at `--tp 2`), allocated at startup. A snapshot is copied off the card after the step that produced it and back before the step that resumes from it. A full store retires its least recently used snapshot |
 | `--checkpoint-policy NAME` | geometric-backoff | also `tip-only`, `keep-all` |
 | `--no-prefix-cache` | — | disable prefix caching |

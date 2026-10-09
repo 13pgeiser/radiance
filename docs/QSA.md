@@ -216,6 +216,14 @@ ties at the back — but the attention accumulates a softmax over the pages *in 
 float addition is not associative. A second implementation reproduces the first's layout slot for
 slot or it changes the model's output.
 
+**The score plane is the one buffer whose size is a product of the deployment's bounds** — a row
+of `max_ctx / ratio` floats a query, 512 MiB at a 2048-row step and 256K of context — so it is
+declared for the widest step that can mix sequences (`RadBuildCtx::max_mixed_tok`) and not for
+`--max-num-batched-tokens`. Under `--prefill-span` a wider step is one sequence, and it is scored
+and selected in windows of the plane's rows, each handed as a sequence of its own rows; every
+operand a query row reads is its own (query, position, selection), so a row is scored and selected
+exactly as in one pass, and a row two windows share is written twice with the same bytes.
+
 **And the caller says how much history there is.** Both ops size their grid from the *declared*
 width, because the live count is device data and a grid is a host-side number — so without help a
 short prompt launches for the whole `--max-model-len`. The architecture narrows the score operand's column
