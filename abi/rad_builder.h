@@ -143,6 +143,15 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  max_audio_frames;
+
+    /* THE MOST TOKENS A STEP OF MORE THAN ONE SEQUENCE MAY CARRY, when that is less than max_tok:
+     * under --prefill-span a prefill alone in its step may take max_tok and every other step is
+     * planned at a shared budget, so a step wider than this is ONE sequence. A plugin may size a
+     * buffer that holds a row per query of every sequence in a step at this and serve a wider
+     * step a window at a time. 0 is max_tok: every step may mix sequences up to it.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int64_t  max_mixed_tok;
 } RadBuildCtx;
 
 /* ================================================================== weights */

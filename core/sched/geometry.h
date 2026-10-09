@@ -75,6 +75,12 @@ struct ChunkGeometry {
  * required number is in out->min_max_tok and the reason in out->why, and the caller is expected to
  * print both and stop. Returns RAD_E_SHAPE when two kernels' constraints cannot be satisfied at
  * once, which is a kernel-set bug and not an operator one. */
+/* THE BUDGET OF A STEP A SPAN DOES NOT TAKE (ChunkGeometry::shared_tok), from the configuration
+ * alone: --max-num-batched-tokens less the span's extra intervals, at least one interval, and the
+ * whole budget without a span. The engine states it to the plugin before declare
+ * (RadBuildCtx::max_mixed_tok) and the scheduler plans by it, so the two cannot disagree. */
+int64_t prefill_shared_tok(const Config& cfg);
+
 int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry* out);
 
 }  /* namespace rad */

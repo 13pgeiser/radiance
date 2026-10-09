@@ -972,7 +972,8 @@ TEST(a_shared_step_under_a_span_is_planned_as_without_one) {
 }
 
 /* NO GRID, NO SPAN. A window snapshot splits no chunk, and a model with no checkpoints has no
- * interval at all: the flag plans every step as without it, admissions included. */
+ * interval at all: no chunk spans. The shared budget still follows the flag, as the engine states
+ * it to the plugin (RadBuildCtx::max_mixed_tok), and steps that share it admit as before. */
 TEST(a_span_needs_an_interval_grid) {
     Program prog;
     prog.meta.n_layers = 16;
@@ -999,7 +1000,7 @@ TEST(a_span_needs_an_interval_grid) {
     CHECK_OK(chunk_geometry_resolve(prog, cfg, &g));
     CHECK(g.window_ckpt);
     CHECK_EQ(g.span, 1ll);
-    CHECK_EQ(g.shared_tok, 512ll);
+    CHECK_EQ(g.shared_tok, 256ll);
 
     Fixture f;
     f.build();

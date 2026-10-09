@@ -1203,7 +1203,10 @@ const RadBatch* Scheduler::step() {
      * kind end on the same interval grid, so a prompt may switch between them at any step. */
     span_now_ = true;
     struct SpanReset { bool& f; ~SpanReset() { f = true; } } span_reset{span_now_};
-    if (geo_.span > 1) {
+    /* On --prefill-span itself and not on whether this model has intervals to span: the engine
+     * told the plugin that a step wider than shared_tok is one sequence (RadBuildCtx::
+     * max_mixed_tok), so that holds whatever the geometry turned out to be. */
+    if (cfg_.prefill_span > 1) {
         bool lone = false;
         const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
                                     (int64_t)running_.size() < cfg_.max_seqs;
@@ -1439,7 +1442,7 @@ const RadBatch* Scheduler::step() {
         while (at < waiting_.size() &&
                (int64_t)plan_.e.size() < cfg_.max_seqs && budget > 0) {
             /* A step planned for one prefill holds that one (span_now_ above). */
-            if (geo_.span > 1 && span_now_ && !plan_.e.empty()) break;
+            if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
             /* A SEQUENCE THE CONTEXT CANNOT HOLD IS NEVER RUN. Its prompt alone reaches the last
@@ -2489,8 +2492,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     /* THE QUERY PASS IS `block` TOKENS A DRAFTING SEQUENCE, and the builder's staging arrays are
      * sized at max_tok. A decode step is one token a sequence, so nothing before this could ever
      * put more rows in a batch than sequences -- this pass can, and eight rows a sequence against
-     * a small token budget is exactly the shape that would run off the end of h_tok. */
-    if ((int64_t)max * block > cfg_.max_tok) max = (int)(cfg_.max_tok / block);
+     * a small token budget is exactly the shape that would run off the end of h_tok. Under
+     * --prefill-span a step of several sequences is bounded by the shared budget instead
+     * (RadBuildCtx::max_mixed_tok), which is max_tok without a span. */
+    const int64_t mixed = geo_.shared_tok > 0 ? geo_.shared_tok : cfg_.max_tok;
+    if ((int64_t)max * block > mixed) max = (int)(mixed / block);
     if (max <= 0) return 0;
 
     int n_draft_rows = 0;

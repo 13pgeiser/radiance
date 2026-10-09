@@ -39,6 +39,12 @@ static void note(std::string& why, const char* what, int64_t v, const char* from
     why += fmt("%s=%lld from %s", what, (long long)v, from);
 }
 
+int64_t prefill_shared_tok(const Config& cfg) {
+    if (cfg.prefill_span <= 1 || cfg.checkpoint_interval <= 0) return cfg.max_tok;
+    const int64_t I = cfg.checkpoint_interval;
+    return std::max(std::min(cfg.max_tok, I), cfg.max_tok - (cfg.prefill_span - 1) * I);
+}
+
 int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry* out) {
     if (!out) return RAD_E_INVAL;
     ChunkGeometry g;
@@ -139,10 +145,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     /* A window snapshot splits no chunk (plan_chunk), so there is no interval grid to span. */
     g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
            ? cfg.prefill_span : 1;
-    g.shared_tok = cfg.max_tok;
-    if (g.span > 1)
-        g.shared_tok = std::max(std::min(cfg.max_tok, g.checkpoint_interval),
-                                cfg.max_tok - (g.span - 1) * g.checkpoint_interval);
+    g.shared_tok = prefill_shared_tok(cfg);
 
     /* One full quantum has to fit in one step. Below that, every chunk is short, no chunk ever
      * ends on a boundary, and the checkpoint lands wherever the step happened to end -- which is
@@ -175,7 +178,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
              (long long)g.quantum, (long long)g.attn_block, (long long)g.state_chunk,
              (long long)g.checkpoint_interval, (long long)cfg.max_tok, (long long)eff,
              eff < cfg.max_tok ? " (the checkpoint interval times the span, not the budget)" : "");
-    if (g.span > 1)
+    if (cfg.prefill_span > 1)
         RAD_INFO("chunk geometry: a prefill alone in its step spans up to %lld intervals; every "
                  "other step is planned at %lld tokens", (long long)g.span,
                  (long long)g.shared_tok);

@@ -936,6 +936,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* A row at every token of the step and the sampler's row a sequence before them
      * (core/kld.h); the KL mode has no speculation, so a sequence samples one. */
     bc.max_out_rows = cfg_.kld() ? max_tok + cfg_.max_seqs : 0;
+    /* Under --prefill-span every step but a lone prefill is planned at the shared budget
+     * (Scheduler::step), so a wider step is one sequence; 0 without a span. */
+    bc.max_mixed_tok = cfg_.prefill_span > 1 ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
     return bc;
 }
 
