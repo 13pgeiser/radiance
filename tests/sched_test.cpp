@@ -77,11 +77,16 @@ __attribute__((weak)) int rad_memset_async(void* d, int v, int64_t n, RadStream)
     if (n > 0) std::memset(d, v, (size_t)n);
     return RAD_OK;
 }
+/* What the last upload carried, for the case that prices it. */
+static int64_t g_upload_bytes = 0;
 __attribute__((weak)) int rad_memcpy_ranges_async(void* d, const void* s, int64_t prefix,
                                                   const RadCopyRange* r, int n, RadStream) {
+    g_upload_bytes = prefix;
     if (prefix > 0) std::memcpy(d, s, (size_t)prefix);
-    for (int i = 0; i < n; ++i)
+    for (int i = 0; i < n; ++i) {
         std::memcpy((char*)d + r[i].dst, (const char*)s + r[i].src, (size_t)r[i].bytes);
+        g_upload_bytes += r[i].bytes;
+    }
     return RAD_OK;
 }
 __attribute__((weak)) int rad_memcpy_list_async(const RadCopySeg* g, int n, unsigned, RadStream) {
@@ -1006,6 +1011,42 @@ TEST(a_span_needs_an_interval_grid) {
     f.submit(100, 3);
     CHECK(f.sch.step() != nullptr);
     CHECK_EQ((int64_t)f.sch.plan().e.size(), 2ll);
+}
+
+/* A DECODE STEP CARRIES THE ROWS IT FILLS, NOT THE BUDGET. The token, position, output and slot
+ * arrays are carved for max_num_batched_tokens rows; a decode step after a long prefill fills one
+ * row of each, and its upload is the per-sequence prefix and those rows -- not the arrays' carved
+ * length, which every decode step would otherwise pay at every budget. What it carried is what the
+ * step reads. */
+TEST(a_decode_step_uploads_the_rows_it_fills_not_the_budget) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    f.cfg.checkpoint_interval = 2048;     /* one chunk for the whole prompt */
+    CHECK_OK(f.start());
+    f.submit(1500, 8);
+    const RadBatch* b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, 1500);
+    const int64_t prefill_bytes = g_upload_bytes;
+    CHECK(b->token_ids[0] == 1000 && b->token_ids[1499] == 2499);
+    CHECK(b->positions[0] == 0 && b->positions[1499] == 1499);
+    f.commit_plain(7);
+    b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, 1);
+    const int64_t decode_bytes = g_upload_bytes;
+    /* Seven step-sized arrays of 2048 rows here (tokens twice over, positions, outputs and a slot
+     * map per KV group) are 56 KiB, which every step carried whole (RADIANCE_STAGE_WHOLE=1: some
+     * 90 KiB a step); the decode step's upload is a small fraction of it... */
+    CHECK(decode_bytes < 16 * 1024);
+    /* ...and the prefill chunk carried its 1500 rows of tokens, positions and three slot maps. */
+    CHECK(prefill_bytes >= 5 * 1500 * 4);
+    CHECK_EQ(b->token_ids[0], 7);
+    CHECK_EQ(b->positions[0], 1500);
+    CHECK_EQ(b->n_out, 1);
+    CHECK_EQ(b->out_ids[0], 0);
+    for (int i = 0; i < b->n_kv_groups; ++i)
+        if (b->kv[i].slot_mapping) CHECK(b->kv[i].slot_mapping[0] >= 0);
 }
 
 TEST(a_chunk_ending_on_a_checkpoint_carries_it_into_the_batch) {

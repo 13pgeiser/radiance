@@ -214,6 +214,13 @@ private:
          * holds every group's worst table. */
         int32_t* bt_h0 = nullptr;  int32_t* bt_d0 = nullptr;
         int64_t  bt_base = 0;
+        /* THE STEP-SIZED ARRAYS START AT `live_base`. Below it are the per-sequence arrays, which
+         * cross whole every build; from it, the arrays carved for max_num_batched_tokens rows,
+         * which cross only as far as this step filled them (BatchBuilder::build), and past them
+         * the host-only staging, which never crosses. `live_ranges` bounds the ranges the filled
+         * parts can take. */
+        int64_t  live_base = 0;
+        int64_t  live_ranges = 0;
         /* ONE DEVICE SLAB PER RANK, and this is not an optimisation.
          *
          * The batch is built once and shared BY POINTER (spec §1), which is right for the host

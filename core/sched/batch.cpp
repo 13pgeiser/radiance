@@ -111,11 +111,8 @@ void BatchBuilder::carve(Set& s, char* h) {
         *ph = ::rad::carve<int32_t>(h, oh, n);
         *pd = ::rad::carve<int32_t>(d, od, n);
     };
-    /* Twice the step: its own tokens, then up to a step of the prompt that follows
-     * (RadBatch::n_ahead). */
-    pair(&s.h_tok,    &s.d_tok,    2 * T);
-    pair(&s.h_pos,    &s.d_pos,    T);
-    pair(&s.h_parent, &s.d_parent, T);
+    /* THE PER-SEQUENCE ARRAYS FIRST: a few kilobytes at most, and every one of them crosses whole
+     * on every build (num_accepted among them -- see the copy in build()). */
     pair(&s.h_cu,     &s.d_cu,     S + 1);
     pair(&s.h_sid,    &s.d_sid,    S);
     pair(&s.h_q,      &s.d_q,      S);
@@ -123,7 +120,6 @@ void BatchBuilder::carve(Set& s, char* h) {
     pair(&s.h_acc,    &s.d_acc,    S);
     pair(&s.h_cktok,  &s.d_cktok,  S);
     pair(&s.h_ckslot, &s.d_ckslot, S);
-    pair(&s.h_out,    &s.d_out,    O);
     pair(&s.h_dout,   &s.d_dout,   S);
     pair(&s.h_rows,   &s.d_rows,   4 * S);
     pair(&s.h_first,  &s.d_first,  S * (int64_t)s.groups.size());
@@ -131,15 +127,35 @@ void BatchBuilder::carve(Set& s, char* h) {
     s.d_grp = ::rad::carve<AdvGroup>(d, od, (int64_t)s.groups.size());
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         Group& g = s.groups[gi];
-        pair(&g.h_slot, &g.d_slot, T);
         pair(&g.h_used, &g.d_used, S);
         pair(&g.h_sidx, &g.d_sidx, S * g.sidx_pitch);
+    }
+    /* THEN THE ARRAYS SIZED FOR A WHOLE STEP, which cross only as far as a build fills them: a
+     * decode step fills a few rows of arrays carved for max_num_batched_tokens, and copying them
+     * whole would make every decode step pay for the budget's size (BatchBuilder::build). */
+    s.live_base = od;
+    int64_t live_ranges = 0;
+    auto live = [&](int32_t** ph, int32_t** pd, int64_t n) {
+        pair(ph, pd, n);
+        live_ranges += (n * (int64_t)sizeof(int32_t) + k_range_max - 1) / k_range_max;
+    };
+    /* Twice the step: its own tokens, then up to a step of the prompt that follows
+     * (RadBatch::n_ahead). */
+    live(&s.h_tok,    &s.d_tok,    2 * T);
+    live(&s.h_pos,    &s.d_pos,    T);
+    live(&s.h_out,    &s.d_out,    O);
+    for (size_t gi = 0; gi < s.groups.size(); ++gi) {
+        Group& g = s.groups[gi];
+        live(&g.h_slot, &g.d_slot, T);
     }
     /* THE ROTARY PLANES AND THE ENCODER-ROW TARGETS, only for a program with an encoder: nothing
      * else can move a rotary position off the token index, and a text-only deployment should not
      * upload twelve bytes a token of copies of `positions` every step. */
-    pair(&s.h_rope,  &s.d_rope,  mm_on_ ? 3 * T : 0);
-    pair(&s.h_mmrow, &s.d_mmrow, mm_on_ ? T : 0);
+    live(&s.h_rope,  &s.d_rope,  mm_on_ ? 3 * T : 0);
+    live(&s.h_mmrow, &s.d_mmrow, mm_on_ ? T : 0);
+    s.live_ranges = live_ranges;
+    /* A tree draft's parents: refused before a build, so nothing stages or reads them. */
+    pair(&s.h_parent, &s.d_parent, T);
     /* Host-only: derived metadata is copied into the arena the buffer plan already placed. Carved
      * in the pair anyway, so the device offsets stay the host's -- a few kilobytes of slab nobody
      * reads. */
@@ -923,7 +939,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     /* THE SPAN: the fixed prefix, the payload, and the range list behind it, each at its bound --
      * a range a row or state group plus one a k_range_max of payload. What the build turns out to
      * use is usually far less, and only that is held once it is known. */
-    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1;
+    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1 +
+                               s.live_ranges;
     int64_t off = 0;
     const int64_t need = align_up(s.bt_base + align_up(pay_need, 16) +
                                   max_ranges * (int64_t)sizeof(RadCopyRange), k_carve_align);
@@ -1096,6 +1113,33 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
         return nullptr;
     }
+    /* THE STEP-SIZED ARRAYS AS FAR AS THIS BUILD FILLED THEM, as ranges behind the per-sequence
+     * prefix (carve, Set::live_base). Their offsets are the same in the span and on the card. */
+    static const bool whole = [] {
+        const char* e = std::getenv("RADIANCE_STAGE_WHOLE");
+        return e && *e == '1';
+    }();
+    if (!whole) {
+        char* const span = ring_.host + off;
+        auto live = [&](const int32_t* h, int64_t n) {
+            int64_t o = (int64_t)((const char*)h - span);
+            int64_t nb = n * (int64_t)sizeof(int32_t);
+            while (nb > 0) {
+                const int64_t t = std::min(nb, k_range_max);
+                ranges_.push_back(RadCopyRange{ o, o, t });
+                o += t; nb -= t;
+            }
+        };
+        live(s.h_tok, n_tok + n_ahead);
+        live(s.h_pos, n_tok);
+        live(s.h_out, n_out);
+        for (const Group& g : s.groups) live(g.h_slot, n_tok);
+        if (mm_on_) {
+            live(s.h_rope, 3 * n_tok);
+            live(s.h_mmrow, n_tok);
+        }
+    }
+    const int64_t prefix = whole ? s.bt_base : s.live_base;
     const int64_t rng_at = s.bt_base + align_up(pay_words_ * (int64_t)sizeof(int32_t), 16);
     const int n_rng = (int)ranges_.size();
     if (n_rng > max_ranges) {
@@ -1123,14 +1167,17 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * rank -- and at that size the bytes are the smallest part of the cost: each transfer costs a
      * dispatch plus the dependent gap behind it, which together dominate the DMA.
      *
-     * The over-copy is the unused tail of the arrays sized by max_num_batched_tokens. At a full
-     * prefill chunk it is nothing at all -- the same bytes cross either way and only the launch
-     * count differs -- and at decode a few microseconds of DMA buys back dozens of dispatches.
-     *
-     * It also removes the need for a gate on `num_accepted`: the kernels read that operand
-     * whenever the DEPLOYMENT speculates, not only when the step drafted, so copying it
-     * conditionally leaves them reading the arena on exactly the step that had something to roll
-     * back. Everything in the slab crosses on every step.
+     * BUT THE STEP-SIZED ARRAYS CROSS ONLY AS FAR AS THEY ARE FILLED, as ranges of the same
+     * dispatch. Copied whole, their tails were the bulk of a decode step's transfer -- some 48
+     * bytes a token of max_num_batched_tokens on a model with seven KV groups, a card reading
+     * 96 KiB across the link before every decode step at a budget of 2048 and twice that at 4096
+     * -- and the copy runs on the compute stream ahead of the step, so a larger budget made every
+     * decode step slower by what it added. The per-sequence arrays below Set::live_base still
+     * cross whole: a few kilobytes, and it keeps the copy free of a gate on `num_accepted`, which
+     * the kernels read whenever the DEPLOYMENT speculates, not only when the step drafted --
+     * copying it conditionally would leave them reading the arena on exactly the step that had
+     * something to roll back. RADIANCE_STAGE_WHOLE=1 copies everything below bt_base, as before,
+     * for a measurement.
      *
      * AND IT STAYS ON THE COMPUTE STREAM, which is not an oversight. Moving it to a third,
      * staging stream -- so that a producer on the second lane could see its batch without
@@ -1141,7 +1188,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * the compute stream lets it issue in line. That is three cross-stream round-trips a step a
      * rank against a prize of a few percent. Do not rebuild the staging stream. */
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
+        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, prefix, rng, n_rng,
                                                ranks_[r].stream);
         if (st < 0) {
             forget_tables();
