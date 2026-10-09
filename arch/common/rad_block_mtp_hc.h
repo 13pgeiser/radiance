@@ -174,6 +174,9 @@ struct MtpHcBlock {
     HyperConn    hc_attn{}, hc_mlp{}, mixer{};
     AttnGatedFP8 attn{};
     QsaIndexer   qsa{};
+    /* The indexer's window bounds for a pass wider than its score plane (QsaIndexer::step), set by
+     * the caller before step(); null where no pass is. */
+    const int32_t* qsa_win_cu = nullptr;
     MoeFP8       mlp{};
 
     rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
@@ -540,7 +543,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     /* THE INDEXER RUNS FIRST, because the attention reads its selection. It can: this block's
      * input is normed and quantised by the connection above, so `w.h` is already what it will be
      * when the attention runs. */
-    qsa.step(c, attn.w.h, batch);
+    qsa.step(c, attn.w.h, batch, qsa_win_cu);
     attn.step(c, batch);
 
     hc_attn.write(c, T, 0, T);

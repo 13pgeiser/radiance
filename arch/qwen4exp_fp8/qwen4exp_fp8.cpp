@@ -194,8 +194,8 @@ struct Model {
     /* Whether a step can be pipelined at all (a world over one, a max_tok wider than a MoE pass),
      * as the real declare found it; a sizing declare takes it from there for the same reason. */
     bool      pipe_on = false;
-    /* {0, pass, T} for a pipelined step of one prefill sequence (ArPieces::cu): the delta net runs
-     * a piece at a time over these bounds. A transient (declare), uploaded by every step that reads
+    /* {0, pass, T} for a step wider than a pass (pipe_bounds): the windows of the indexer's score
+     * plane and the delta net's pieces. A transient (declare), uploaded by every step that reads
      * it -- the first two from the pinned host copy `pipe_cu_h`, made once. */
     rad_buf   b_pipe_cu = 0;
     int32_t*  pipe_cu_h = nullptr;
@@ -891,23 +891,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsaw.bpos  = g.rope_mc ? decl_b(b, nm.f("qsa_bpos"), RAD_I32, { wk, 3 })
                                  : decl_b(b, nm.f("qsa_bpos"), RAD_I32, { wk });
         m.qsaw.nc    = decl_b(b, nm.f("qsa_nc"),    RAD_I32, { g.max_seqs });
+        /* A PASS TALL, where every step wider than a pass is one sequence (RadBuildCtx::
+         * max_mixed_tok): such a step -- a lone prefill spanning two intervals -- scores and
+         * selects in windows of a pass (QsaIndexer::step), and the plane is the largest buffer the
+         * span would otherwise double, max_ctx / ratio floats a query row (512 MiB more at 4096
+         * rows and 256K of context). The windows need their bounds (b_pipe_cu), so only where a
+         * step can be pipelined at all. */
+        const int64_t qsa_rows = (m.pipe_on && ctx->max_mixed_tok > 0 &&
+                                  ctx->max_mixed_tok <= m.moecfg.rows && m.moecfg.rows < g.max_tok)
+                                     ? m.moecfg.rows : g.max_tok;
+        m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
         /* ONE ROW A QUERY, not one a sequence -- QSA Stage B, arch/common/rad_qsa.h. The score
          * plane is the only buffer in this model whose size is a PRODUCT of the two deployment
          * bounds, so it is refused here by name rather than discovered as an allocation failure
          * halfway through the arena: 2 GiB is already an absurd answer and the message says which
          * two flags produced it. */
-        const int64_t sc_elems = g.max_tok * m.qsacfg.max_blocks;
+        const int64_t sc_elems = qsa_rows * m.qsacfg.max_blocks;
         if (sc_elems > (int64_t)512 * 1024 * 1024) {
             fprintf(stderr,
                 "radiance: qwen4exp: the QSA score plane would be %lld MiB -- "
                 "--max-num-batched-tokens %lld by --max-ctx %lld / compress ratio %lld. "
                 "Lower either.\n",
-                (long long)(sc_elems * 4 / (1024 * 1024)), (long long)g.max_tok,
+                (long long)(sc_elems * 4 / (1024 * 1024)), (long long)qsa_rows,
                 (long long)g.max_ctx, (long long)m.qsacfg.ratio);
             return RAD_E_UNSUPPORTED;
         }
         m.qsaw.score = decl_b(b, nm.f("qsa_score"), RAD_F32,
-                              { g.max_tok, m.qsacfg.max_blocks });
+                              { qsa_rows, m.qsacfg.max_blocks });
         m.qsaw.sel   = decl_b(b, nm.f("qsa_sel"),   RAD_I32,
                               { g.max_tok, m.qsacfg.topk + 1 });
         m.qsaw.nsel  = decl_b(b, nm.f("qsa_nsel"),  RAD_I32, { g.max_tok });
@@ -1592,7 +1602,37 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
     if (s.l1) rad_lane(s.c, 0);
 }
 
-static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m) {
+/* THE BOUNDS A STEP WIDER THAN A PASS IS CUT BY, device: {0, pass, T}. The first two are the
+ * window of the indexer's score plane (QsaIndexer::step, Config::plane_rows) and the first piece
+ * of the delta net's (ArPieces::cu), uploaded from the pinned host copy; T is the step's own,
+ * copied on the card from its cu_seqlens. Both ahead of every layer, on the step's stream, by
+ * every step of one sequence wider than a pass -- the buffer is a transient (declare). Null where
+ * no step can be wider than a pass (no b_pipe_cu) or the pinned copy could not be had. */
+static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
+    if (!m.b_pipe_cu) return nullptr;
+    if (!m.pipe_cu_tried) {
+        m.pipe_cu_tried = true;
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (m.pipe_cu_h) {
+            m.pipe_cu_h[0] = 0;
+            m.pipe_cu_h[1] = (int32_t)m.moecfg.rows;
+        } else if (m.g.rank == 0) {
+            fprintf(stderr, "radiance: qwen4exp: no pinned host memory for the window bounds; a "
+                            "step wider than a pass cannot run\n");
+        }
+    }
+    if (!m.pipe_cu_h) return nullptr;
+    int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+    if (batch->n_tok > m.moecfg.rows && batch->n_seq == 1) {
+        const RadStream s = rad_stream(c);
+        if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
+            rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+            return nullptr;
+    }
+    return d;
+}
+
+static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, R = m.moecfg.rows;
     const int64_t K = (T + R - 1) / R;
@@ -1625,28 +1665,10 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m) {
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
-    /* THE DELTA NET'S PIECE BOUNDS (ArPieces::cu), for a step of one prefill sequence in two:
-     * {0, R} from the pinned host copy and T from the step's own cu_seqlens, both uploaded on the
-     * step's stream ahead of every layer. */
-    const int32_t* pcu = nullptr;
-    if (pipe_cut() && pipe_gdn_split() && m.b_pipe_cu && K == 2 && batch->n_seq == 1 &&
-        batch->phase == RAD_PHASE_PREFILL) {
-        if (!m.pipe_cu_tried) {
-            m.pipe_cu_tried = true;
-            m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
-            if (m.pipe_cu_h) { m.pipe_cu_h[0] = 0; m.pipe_cu_h[1] = (int32_t)R; }
-            if (g.rank == 0)
-                fprintf(stderr, "radiance: qwen4exp: a pipelined step of one prefill sequence runs "
-                                "the delta net a piece at a time%s\n",
-                        m.pipe_cu_h ? "" : " -- NOT: no pinned host memory for the piece bounds");
-        }
-        int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
-        const RadStream s = rad_stream(c);
-        if (m.pipe_cu_h &&
-            rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) == RAD_OK &&
-            rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) == RAD_OK)
-            pcu = d;
-    }
+    /* The delta net runs a piece at a time over the bounds (ArPieces::cu) in a step of one
+     * prefill sequence in two. */
+    const int32_t* gcu = pipe_cut() && pipe_gdn_split() && pcu && K == 2 && batch->n_seq == 1 &&
+                         batch->phase == RAD_PHASE_PREFILL ? pcu : nullptr;
 
     const int64_t n = (int64_t)m.layers.size();
     if (n > 0) {
@@ -1660,8 +1682,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m) {
          * first piece's all-reduce runs beside the next piece's attention or out projection. */
         MixAr ms{c, &l, l1};
         ArPieces pc{};
-        if (pipe_cut()) { pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = pcu; }
-        if (l.full) { l.qsa.step(c, l.attn.w.h, batch); l.attn.step(c, batch, false, &pc); }
+        if (pipe_cut()) { pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu; }
+        if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch, false, &pc); }
         else        l.gdn.step(c, batch, false, &pc);
         auto ar_mix = [&](int64_t p) {
             if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
@@ -1706,7 +1728,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m) {
 
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
-static void step_serial(RadCtx* c, const RadBatch* batch, Model& m) {
+static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
     RAD_ISSUE(c, m.op_embed,
@@ -1733,7 +1755,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m) {
             /* THE INDEXER RUNS FIRST, because the attention reads its selection. It can: this
              * block's input is normed and quantised by the caller (`ext_in`), so `w.h` is already
              * what it will be when the attention runs. */
-            if (l.full) { l.qsa.step(c, l.attn.w.h, batch); l.attn.step(c, batch); }
+            if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch); }
             else        l.gdn.step(c, batch);
             l.hc_mix.write(c, T, 0, T);
         }
@@ -1792,12 +1814,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
          * never write a row a reader disagrees with. */
         if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
             RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+        m.mtp.qsa_win_cu = pipe_bounds(c, batch, m);
         m.mtp.step(c, batch);
         return;
     }
 
-    if (pipelined(m, T)) step_pipelined(c, batch, m);
-    else                 step_serial(c, batch, m);
+    const int32_t* pcu = pipe_bounds(c, batch, m);
+    if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
+    else                 step_serial(c, batch, m, pcu);
 
     m.mixer.read_pieces(c, T, m.moecfg.rows);
 

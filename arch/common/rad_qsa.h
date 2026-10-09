@@ -69,6 +69,10 @@ struct QsaIndexer {
          * this model they are the largest op in the indexer. Declared either way, so the graph and
          * the buffer plan do not depend on it. */
         bool        emit_sel   = true;
+        /* THE ROWS THE SCORE PLANE WAS DECLARED WITH, 0 for max_tok. Fewer only where a step wider
+         * than them is one sequence (RadBuildCtx::max_mixed_tok): such a step scores and selects
+         * in windows of this many rows (step()). */
+        int64_t     plane_rows = 0;
     };
 
     /* The two planes the front half produces. `qk` is the projection whole -- `heads` query heads
@@ -113,9 +117,11 @@ struct QsaIndexer {
          * `score` IS THE BIG ONE: max_tok * max_ctx/ratio floats, 134 MB at a 2048-token chunk and
          * 64K of context. It is one buffer for the whole model rather than one a layer, and
          * declare() refuses a geometry whose product is unreasonable rather than discovering it as
-         * an allocation failure. Tiling the query axis would cap it, and the reason it is not done
-         * is that `cu` is absolute over the batch: a tile would need its rows rebased, which means
-         * a per-token sequence id operand -- qsa_work is where it would come from. */
+         * an allocation failure. A step of ONE sequence is tiled on the query axis when it is
+         * wider than the plane (Config::plane_rows): a window of it is a sequence of its own rows.
+         * A step of several is not, because `cu` is absolute over the batch: a tile would need its
+         * rows rebased, which means a per-token sequence id operand -- qsa_work is where it would
+         * come from. */
         rad_buf score = 0;   /* [max_tok, max_blocks] f32 */
         rad_buf sel   = 0;   /* [max_tok, topk + 1]   i32 */
         rad_buf nsel  = 0;   /* [max_tok]             i32 */
@@ -153,7 +159,10 @@ struct QsaIndexer {
      * before its own consumer, the binding cannot be anything else. */
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Config& cfg,
                 const Wire& wire, const ActFP8& in, rad_kvgroup* bk);
-    void step(RadCtx* c, const ActFP8& in, const RadBatch* batch) const;
+    /* `win_cu`, device: {0, plane_rows}, the one sequence of a window of a step wider than the
+     * score plane (Config::plane_rows); null where no step is. */
+    void step(RadCtx* c, const ActFP8& in, const RadBatch* batch,
+              const int32_t* win_cu = nullptr) const;
     /* The block keys and the tail of the pass's rows and nothing else: no query, no score, no
      * selection. What a pass that only leaves the layer's state behind asks for (see
      * AttnGatedFP8::store_kv); the stores are the ones step() makes. */
@@ -381,7 +390,8 @@ inline void QsaIndexer::store(RadCtx* c_, const ActFP8& in, const RadBatch* batc
     (void)store_keys(c_, batch);
 }
 
-inline void QsaIndexer::step(RadCtx* c_, const ActFP8& in, const RadBatch* batch) const {
+inline void QsaIndexer::step(RadCtx* c_, const ActFP8& in, const RadBatch* batch,
+                             const int32_t* win_cu) const {
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
@@ -436,6 +446,38 @@ inline void QsaIndexer::step(RadCtx* c_, const ActFP8& in, const RadBatch* batch
     if (live > c.max_blocks) live = c.max_blocks;
     if (live < 1) live = 1;
 
+    /* A STEP WIDER THAN THE SCORE PLANE IS ONE SEQUENCE (Config::plane_rows), and it is scored
+     * and selected in windows of the plane's rows: from the front, the last one ending at the
+     * step's end and overlapping the one before it. A window is handed as a sequence of its own
+     * rows (`win_cu` = {0, rows}) -- every operand a query row of it reads is the row's own, its
+     * query, its position, its selection; the sequence's block table and complete-block count are
+     * the step's -- so each row is scored and selected exactly as in one pass over the step, and a
+     * row two windows share is written twice with the same bytes. */
+    const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
+    if (T > PR) {
+        if (S != 1 || !win_cu) {
+            rad_step_fail(c_, "qsa: a step wider than the score plane must be one sequence with "
+                              "its window bounds (RadBuildCtx::max_mixed_tok)");
+            return;
+        }
+        for (int64_t w0 = 0;;) {
+            RAD_ISSUE_N(c_, op_score, PR,
+                        brow_slice(w.q, w0, PR, qw), kv_cache(kv_bk, layer),
+                        praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                        praw(win_cu, RAD_I32, 2), brows(w.nc, S),
+                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR));
+            RAD_ISSUE_N(c_, op_select, PR,
+                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR),
+                        praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                        brows(w.nc, S), praw(batch->positions + w0, RAD_I32, PR),
+                        praw(win_cu, RAD_I32, 2),
+                        brow_slice(w.sel, w0, PR, c.topk + 1), brow_slice(w.nsel, w0, PR, 1),
+                        brow_slice(w.sequ, w0, PR, 1));
+            if (w0 + PR >= T) break;
+            w0 = w0 + PR + PR <= T ? w0 + PR : T - PR;
+        }
+        return;
+    }
     RAD_ISSUE_N(c_, op_score, T,
                 brows(w.q, T), kv_cache(kv_bk, layer),
                 praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),

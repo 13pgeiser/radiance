@@ -2051,11 +2051,17 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
     /* 4096 at two ranks is a deployment that pipelines its prefill (step_pipelined): the real
      * declare adds a capped all-reduce a block, and the sizing declare, at a max_tok no wider than
      * a MoE pass, has to add the same ones. */
-    for (int64_t real_tok : { (int64_t)2048, (int64_t)4096 })
+    /* ...and with the engine saying that a step wider than 2048 is one sequence
+     * (RadBuildCtx::max_mixed_tok), where the indexer's score plane is a pass tall. */
+    struct Shape { int64_t tok, mixed; };
+    for (const Shape sh : { Shape{ 2048, 0 }, Shape{ 4096, 0 }, Shape{ 4096, 2048 } })
     for (int world : { 1, 2 }) {
         for (int rank = 0; rank < world; ++rank) {
+            const int64_t real_tok = sh.tok;
+            const bool mixed = sh.mixed > 0;
             RadBuildCtx c = build_ctx(rank, world);
             c.max_tok  = real_tok;
+            c.max_mixed_tok = sh.mixed;
             c.max_seqs = 8;
             c.max_spec = 3;
             c.max_ctx  = 200000;
@@ -2064,6 +2070,13 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
             const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
             const int64_t max_tok = m.g.max_tok;
             const int64_t max_work = m.qsacfg.max_work;
+            /* The score plane: a pass tall only where a wider step is one sequence AND the step
+             * can be pipelined (two ranks), max_tok rows otherwise. */
+            if (const RecBuf* sc = find_b(full, "qsa_score")) {
+                const int64_t want = (mixed && world > 1) ? 2048 : c.max_tok;
+                CHECK_EQ(sc->d.shape[0], want);
+                CHECK_EQ(m.qsacfg.plane_rows, want < c.max_tok ? want : 0);
+            }
             const rad_op last_op = (rad_op)full.ops.size();
             CHECK_EQ(max_tok, real_tok);
 
