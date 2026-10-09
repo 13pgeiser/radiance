@@ -179,6 +179,15 @@ struct HyperConn {
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    /* THE READ OVER ROWS [0, T) IN PIECES OF AT MOST `piece`. The read's down product splits its
+     * K by how many row tiles it is handed (hc_down_kchunk in libr4d), so one read over twice the
+     * rows sums in a different order than two reads over half of them. A step wider than the piece
+     * a model otherwise reads at -- its MoE pass -- reads in those pieces and so computes what the
+     * narrower steps did. */
+    void read_pieces(RadCtx* c_, int64_t T, int64_t piece) const {
+        if (piece <= 0 || T <= piece) { read(c_, T, 0, T); return; }
+        for (int64_t r0 = 0; r0 < T; r0 += piece) read(c_, T, r0, T - r0 < piece ? T - r0 : piece);
+    }
 };
 
 inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const char* name,

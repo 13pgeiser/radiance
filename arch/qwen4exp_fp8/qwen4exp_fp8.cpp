@@ -185,6 +185,21 @@ struct Model {
 
     HcEnter   enter;
     HyperConn mixer;            /* the 97th connection: no write half */
+    /* Whether this rank has said that it pipelines a prefill step (step_pipelined), once. */
+    bool      pipe_noted = false;
+    /* The block cap the real declare gave the pipelined all-reduces (pipe_ar_blocks), 0 for none.
+     * A sizing declare takes it from here: it runs at a max_tok no wider than a pass, where
+     * pipe_ar_blocks says 0, and it has to declare the same ops the real one did. */
+    int64_t   pipe_nb = 0;
+    /* Whether a step can be pipelined at all (a world over one, a max_tok wider than a MoE pass),
+     * as the real declare found it; a sizing declare takes it from there for the same reason. */
+    bool      pipe_on = false;
+    /* {0, pass, T} for a pipelined step of one prefill sequence (ArPieces::cu): the delta net runs
+     * a piece at a time over these bounds. A transient (declare), uploaded by every step that reads
+     * it -- the first two from the pinned host copy `pipe_cu_h`, made once. */
+    rad_buf   b_pipe_cu = 0;
+    int32_t*  pipe_cu_h = nullptr;
+    bool      pipe_cu_tried = false;
 
     std::vector<Layer> layers;
 
@@ -304,6 +319,21 @@ static int64_t ngram_table_rows(int64_t base, int64_t heads, int64_t divisor) {
 static int64_t shared_place(int64_t n_ff_all, int world, int rank) {
     const int64_t first = (n_ff_all / 64) % world;
     return (rank - first + world) % world;
+}
+
+/* THE BLOCK COUNT OF A PIPELINED PREFILL'S ALL-REDUCES (step_pipelined), declared as the
+ * collective's `overlap`. At a 2048-row piece the two-shot sizes itself to 24 blocks of 1024
+ * threads -- the fastest point for a collective on its own -- and every one of them holds a CU while
+ * it waits on the link; beside the MoE passes they are a third of the card. Measured on
+ * Flash-Next at four ranks, pinned for every all-reduce: 4 beats 8 by about 1.6 % at 18K..64K, and
+ * 8 beat 16 and the size-chosen 24. RADIANCE_PF_ARNB overrides it for a measurement; 0 declares
+ * none, and the pipelined path issues the size-chosen collective. Only where a step can be
+ * pipelined at all. */
+static int64_t pipe_ar_blocks(const Geom& g, int64_t pass_rows) {
+    if (g.world <= 1 || g.max_tok <= pass_rows) return 0;
+    const char* e = std::getenv("RADIANCE_PF_ARNB");
+    if (e && *e) return std::strtoll(e, nullptr, 10) > 0 ? std::strtoll(e, nullptr, 10) : 0;
+    return 4;
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -815,6 +845,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.b_h   = decl_b(b, nm.f("h_wide"), g.act_dtype, {T, HN});
     m.a_x.x = decl_b(b, nm.f("x"),      g.act_dtype, {T, g.n_embd});
+    /* THE ALL-REDUCES OF A PIPELINED PREFILL RUN ON THE SECOND LANE (step_pipelined), in place over
+     * `x`, so it is the one buffer that lane touches. It is live over the whole program anyway. */
+    if (g.world > 1) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_x.x));
+    m.pipe_on = ctx->shape_probe ? g_model[ctx->rank].pipe_on
+                                 : (g.world > 1 && g.max_tok > m.moecfg.rows);
+    /* A TRANSIENT AND NOT A PERSISTENT BUFFER, though only its last entry changes. A persistent one
+     * is the fixed region's, and the fixed region sits under every transient: one more alignment
+     * unit there moves every activation of every step by 256 bytes, and on Flash-Next at four
+     * ranks that alone measured the MoE gather 73 % slower and a prefill 3 % slower, at every
+     * prompt length. So it is rewritten by every step that reads it. */
+    if (m.pipe_on)
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
     RAD_ARCH_TRY(m.a_x.declare_qs(b, nm, g, "x", g.n_embd, 0, m.trunk_i8));
     /* THE CONNECTIONS WRITE THE INT8 CODES THEMSELVES when every reader of their codes is an int8
      * linear: the trunk's are, and the routed experts read the rotated twin (or the bf16 plane),
@@ -1038,9 +1080,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.layers.resize((size_t)g.n_layer);
     const char* pre = "model.language_model.layers";
+    const int64_t pipe_nb = ctx->shape_probe ? g_model[ctx->rank].pipe_nb
+                                             : pipe_ar_blocks(g, m.moecfg.rows);
+    m.pipe_nb = pipe_nb;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = (int)pipe_nb;
 
         /* PLE COMES FIRST, BEFORE THE ATTENTION CONNECTION READS THE STREAM, because the reference
          * adds it into `hidden_states` at the top of the decoder layer's forward -- so the gated
@@ -1446,6 +1492,261 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 }
 
 
+/* ============================== A PREFILL STEP WIDER THAN ONE MoE PASS ==============================
+ *
+ * Every layer of a prefill chunk makes two all-reduces, the mixer's and the MoE's, and each sits in
+ * a hard chain: mixer -> all-reduce -> write -> read -> MoE -> all-reduce -> write -> read. At
+ * four ranks the chunk's 97 tiered-int8 two-shots are about a quarter of its time, and on one
+ * stream nothing runs beside them.
+ *
+ * A STEP OF TWO PIECES HAS SECOND WORK IN HAND. The scheduler hands one to a prefill alone in its
+ * step when the operator lets a chunk span two checkpoint intervals (--prefill-span), and then each
+ * piece is exactly the interval-sized chunk a span of 1 would have made. Everything a piece can run
+ * by itself runs a piece at a time, and every all-reduce goes out on the second lane, so each runs
+ * beside the other piece's work on the first:
+ *
+ *   the mixer       the delta net runs whole a piece at a time -- projection, convolution, solve
+ *                   and scan over the piece's bounds, the state handed on through the cache as
+ *                   between two chunks -- and the attention runs its gated sparse path a piece at
+ *                   a time; each hands its first piece's all-reduce off behind that piece's out
+ *                   projection (ArPieces), so it runs beside the second piece's mixer;
+ *   the MoE         a pass a piece, as it always was: the mixer's all-reduce of piece 1 runs beside
+ *                   piece 0's write, read and pass, the MoE's of piece 0 beside piece 1's;
+ *   the last one    the MoE's all-reduce of piece 1 runs beside piece 0's write and the next
+ *                   layer's read.
+ *
+ * The indexer's selection and the embedding run over the whole step.
+ *
+ * THE SAME BYTES AS THE NARROWER CHUNKS, and that is the point of cutting at the interval: every
+ * all-reduce message has a piece's rows, so the tiered-int8 shards and their owners are the ones a
+ * span of 1 sends; every connection read is a piece, so its down product splits K as it did
+ * (HyperConn::read_pieces); every MoE pass and every delta-net piece is a chunk's; the attention's
+ * rows are its own. The first interval of a prompt is never spanned (Scheduler::plan_chunk), so
+ * the dense attention below QSA's exactness bound is still taken where it was, and the last piece
+ * of a step is never a sliver.
+ *
+ * WHAT THE SECOND LANE ASKS FOR holds (Ctx::lane1_): every collective of the step is on it,
+ * including the embedding's; none of them carries an arrival counter; and the one buffer it touches
+ * is out of the sharing pool (declare). The collectives there run capped (`overlap`,
+ * pipe_ar_blocks): beside work, the link needs far fewer blocks than a collective alone takes.
+ *
+ * RADIANCE_PF_PIPE is a MEASUREMENT switch. `lane0` issues such a step in this order on one stream,
+ * the same bytes, and measures what the order costs by itself. `0` issues it the serial way, as one
+ * wide chunk -- whose all-reduce messages and connection reads span both pieces and so are NOT the
+ * same bytes; it is the unpipelined wide chunk to compare against, not a fallback to serve. */
+enum { kPipeOff = 0, kPipeLane0 = 1, kPipeLane1 = 2 };
+static int pipe_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("RADIANCE_PF_PIPE");
+        if (!e || !*e) return (int)kPipeLane1;
+        if (!std::strcmp(e, "0") || !std::strcmp(e, "off")) return (int)kPipeOff;
+        if (!std::strcmp(e, "lane0")) return (int)kPipeLane0;
+        return (int)kPipeLane1;
+    }();
+    return mode;
+}
+
+/* RADIANCE_PF_CUT=0 keeps the mixer's output whole (the first variant, measured on its own). */
+static bool pipe_cut() {
+    static const bool cut = [] {
+        const char* e = std::getenv("RADIANCE_PF_CUT");
+        return !(e && !std::strcmp(e, "0"));
+    }();
+    return cut;
+}
+
+static bool pipelined(const Model& m, int64_t T) {
+    const int64_t R = m.moecfg.rows;
+    if (pipe_mode() == kPipeOff || m.g.world <= 1 || R <= 0 || T <= R) return false;
+    if (m.moecfg.calib || dbg_resid_on() || !m.op_embed_ar) return false;
+    if (m.n_run != (int64_t)m.layers.size()) return false;
+    for (const Layer& l : m.layers) {
+        if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
+        if (!l.mlp.issues_ar(T, R)) return false;
+    }
+    return true;
+}
+
+/* RADIANCE_PF_GDN_SPLIT=0 is a MEASUREMENT switch: the delta net runs its projection, convolution
+ * and scan over the whole step and cuts only its output (the previous variant). */
+static bool pipe_gdn_split() {
+    static const bool split = [] {
+        const char* e = std::getenv("RADIANCE_PF_GDN_SPLIT");
+        return !(e && !std::strcmp(e, "0"));
+    }();
+    return split;
+}
+
+/* The mixer's reduction of a piece the block has finished (ArPieces), on the second lane behind
+ * the out projection that wrote it. */
+struct MixAr {
+    RadCtx*      c = nullptr;
+    const Layer* l = nullptr;
+    bool         l1 = false;
+};
+static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
+    const MixAr& s = *(const MixAr*)u;
+    if (s.l1) { rad_lane(s.c, 1); rad_lane_join(s.c, 0, 1); }
+    if (s.l->full) s.l->attn.issue_ar(s.c, r0, n);
+    else           s.l->gdn.issue_ar(s.c, r0, n);
+    if (s.l1) rad_lane(s.c, 0);
+}
+
+static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m) {
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok, R = m.moecfg.rows;
+    const int64_t K = (T + R - 1) / R;
+    const bool l1 = pipe_mode() == kPipeLane1;
+    auto r0 = [&](int64_t p) { return p * R; };
+    auto rn = [&](int64_t p) { return T - p * R < R ? T - p * R : R; };
+    /* A collective on the second lane: built first, then ordered behind lane 0 where it reads what
+     * lane 0 just wrote (a join to an unbuilt lane is a no-op). */
+    auto on1 = [&](bool behind0, auto&& issue) {
+        if (l1) { rad_lane(c, 1); if (behind0) rad_lane_join(c, 0, 1); }
+        issue();
+        if (l1) rad_lane(c, 0);
+    };
+    auto wait1 = [&] { if (l1) rad_lane_join(c, 1, 0); };
+    if (!m.pipe_noted) {
+        m.pipe_noted = true;
+        if (g.rank == 0)
+            fprintf(stderr, "radiance: qwen4exp: prefill steps wider than a MoE pass are pipelined: "
+                            "%lld rows in %lld pieces of %lld, all-reduces on lane %d\n",
+                    (long long)T, (long long)K, (long long)R, l1 ? 1 : 0);
+    }
+
+    RAD_ISSUE(c, m.op_embed,
+              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
+    m.mrows.step(c, batch, m.a_x.x, T);
+    on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
+    wait1();
+    if (m.ple_layer >= 0) m.ple.ids(c, batch);
+    m.enter.step(c, T);
+    if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
+        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+
+    /* THE DELTA NET'S PIECE BOUNDS (ArPieces::cu), for a step of one prefill sequence in two:
+     * {0, R} from the pinned host copy and T from the step's own cu_seqlens, both uploaded on the
+     * step's stream ahead of every layer. */
+    const int32_t* pcu = nullptr;
+    if (pipe_cut() && pipe_gdn_split() && m.b_pipe_cu && K == 2 && batch->n_seq == 1 &&
+        batch->phase == RAD_PHASE_PREFILL) {
+        if (!m.pipe_cu_tried) {
+            m.pipe_cu_tried = true;
+            m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+            if (m.pipe_cu_h) { m.pipe_cu_h[0] = 0; m.pipe_cu_h[1] = (int32_t)R; }
+            if (g.rank == 0)
+                fprintf(stderr, "radiance: qwen4exp: a pipelined step of one prefill sequence runs "
+                                "the delta net a piece at a time%s\n",
+                        m.pipe_cu_h ? "" : " -- NOT: no pinned host memory for the piece bounds");
+        }
+        int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+        const RadStream s = rad_stream(c);
+        if (m.pipe_cu_h &&
+            rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) == RAD_OK &&
+            rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) == RAD_OK)
+            pcu = d;
+    }
+
+    const int64_t n = (int64_t)m.layers.size();
+    if (n > 0) {
+        if (m.ple_layer == 0) m.ple.step(c, batch);
+        for (int64_t p = 0; p < K; ++p) m.layers[0].hc_mix.read(c, T, r0(p), rn(p));
+    }
+    for (int64_t li = 0; li < n; ++li) {
+        const Layer& l = m.layers[(size_t)li];
+        /* The mixer finishes its output a piece at a time where its last stages are per row and
+         * hands the first pieces' reductions to the second lane as it goes (ArPieces): then the
+         * first piece's all-reduce runs beside the next piece's attention or out projection. */
+        MixAr ms{c, &l, l1};
+        ArPieces pc{};
+        if (pipe_cut()) { pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = pcu; }
+        if (l.full) { l.qsa.step(c, l.attn.w.h, batch); l.attn.step(c, batch, false, &pc); }
+        else        l.gdn.step(c, batch, false, &pc);
+        auto ar_mix = [&](int64_t p) {
+            if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
+            else        l.gdn.issue_ar(c, r0(p), rn(p));
+        };
+        /* Without that, the first piece's mixer all-reduce is the one nothing covers. */
+        if (pc.handed == 0) on1(true, [&] { ar_mix(0); });
+        wait1();
+        int64_t issued = pc.handed > 0 ? pc.handed : 1;
+        bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
+        for (int64_t p = 0; p < K; ++p) {
+            if (p + 1 < K && p + 1 >= issued) {
+                on1(!behind, [&] { ar_mix(p + 1); });
+                behind = true;
+                issued = p + 2;
+            }
+            l.hc_mix.write(c, T, r0(p), rn(p));
+            l.hc_ffn.read(c, T, r0(p), rn(p));
+            l.mlp.pass(c, T, r0(p), rn(p), false);
+            /* Lane 0 waits here for the next piece's mixer all-reduce and the last piece's MoE
+             * one, both issued before this pass, and lane 1 then takes this piece's behind its
+             * gather. */
+            wait1();
+            on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+        }
+        l.mlp.route_report(c);
+        /* The writes, and the next layer's reads beside the last piece's all-reduce. PLE adds into
+         * every row of the stream before the next layer reads it, so there the reads wait. */
+        const Layer* nx = li + 1 < n ? &m.layers[(size_t)li + 1] : nullptr;
+        const bool ple_next = nx && li + 1 == m.ple_layer;
+        for (int64_t p = 0; p < K; ++p) {
+            if (p == K - 1) wait1();
+            l.hc_ffn.write(c, T, r0(p), rn(p));
+            if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
+        }
+        if (ple_next) {
+            m.ple.step(c, batch);
+            for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
+        }
+    }
+}
+
+/* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
+ * other where step_pipelined's conditions do not hold. */
+static void step_serial(RadCtx* c, const RadBatch* batch, Model& m) {
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok;
+    RAD_ISSUE(c, m.op_embed,
+              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
+    m.mrows.step(c, batch, m.a_x.x, T);
+    /* Unconditional, unlike qwen35_fp8's: there is no norm in front of the first block to fold it
+     * into, because the first thing that touches the stream is a gated-residual read. */
+    if (m.op_embed_ar)
+        RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+    /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
+     * between the two keep the device busy while the host gathers (rad_block_ple.h). */
+    if (m.ple_layer >= 0) m.ple.ids(c, batch);
+    m.enter.step(c, T);
+
+    if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
+        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+
+    for (int64_t li = 0; li < m.n_run && li < (int64_t)m.layers.size(); ++li) {
+        const Layer& l = m.layers[(size_t)li];
+        /* Before the attention connection reads the stream, which is where the reference puts it. */
+        if (li == m.ple_layer) m.ple.step(c, batch);
+        {
+            l.hc_mix.read(c, T, 0, T);
+            /* THE INDEXER RUNS FIRST, because the attention reads its selection. It can: this
+             * block's input is normed and quantised by the caller (`ext_in`), so `w.h` is already
+             * what it will be when the attention runs. */
+            if (l.full) { l.qsa.step(c, l.attn.w.h, batch); l.attn.step(c, batch); }
+            else        l.gdn.step(c, batch);
+            l.hc_mix.write(c, T, 0, T);
+        }
+        dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
+        {
+            l.hc_ffn.read(c, T, 0, T);
+            l.mlp.step(c, batch);
+            l.hc_ffn.write(c, T, 0, T);
+        }
+        dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
+    }
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_rank(c)];
     const Geom& g = m.g;
@@ -1495,44 +1796,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
 
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
-    m.mrows.step(c, batch, m.a_x.x, T);
-    /* Unconditional, unlike qwen35_fp8's: there is no norm in front of the first block to fold it
-     * into, because the first thing that touches the stream is a gated-residual read. */
-    if (m.op_embed_ar)
-        RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
-    /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
-     * between the two keep the device busy while the host gathers (rad_block_ple.h). */
-    if (m.ple_layer >= 0) m.ple.ids(c, batch);
-    m.enter.step(c, T);
+    if (pipelined(m, T)) step_pipelined(c, batch, m);
+    else                 step_serial(c, batch, m);
 
-    if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
-        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
-
-    for (int64_t li = 0; li < m.n_run && li < (int64_t)m.layers.size(); ++li) {
-        const Layer& l = m.layers[(size_t)li];
-        /* Before the attention connection reads the stream, which is where the reference puts it. */
-        if (li == m.ple_layer) m.ple.step(c, batch);
-        {
-            l.hc_mix.read(c, T, 0, T);
-            /* THE INDEXER RUNS FIRST, because the attention reads its selection. It can: this
-             * block's input is normed and quantised by the caller (`ext_in`), so `w.h` is already
-             * what it will be when the attention runs. */
-            if (l.full) { l.qsa.step(c, l.attn.w.h, batch); l.attn.step(c, batch); }
-            else        l.gdn.step(c, batch);
-            l.hc_mix.write(c, T, 0, T);
-        }
-        dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
-        {
-            l.hc_ffn.read(c, T, 0, T);
-            l.mlp.step(c, batch);
-            l.hc_ffn.write(c, T, 0, T);
-        }
-        dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
-    }
-
-    m.mixer.read(c, T, 0, T);
+    m.mixer.read_pieces(c, T, m.moecfg.rows);
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,

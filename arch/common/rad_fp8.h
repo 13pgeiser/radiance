@@ -406,6 +406,27 @@ inline bool ar_taken(const Geom& g, int64_t T, bool out, int take) {
     return ar_fused_ok(g, T);
 }
 
+/* A CALLER THAT TAKES A BLOCK'S ALL-REDUCE A PIECE AT A TIME (qwen4exp_fp8's pipelined prefill).
+ * A block whose last stages are per row finishes its output `rows` rows at a time and calls `done`
+ * behind every piece but the last, so the caller can start that piece's reduction while the block
+ * works on the next; `handed` counts the pieces it called. A block that cannot cut its output that
+ * way calls nothing, and the caller issues every piece itself. The last piece is always the
+ * caller's: it has to wait for the first pieces, and a wait on the second lane is a wait on
+ * everything issued there. */
+struct ArPieces {
+    int64_t rows = 0;
+    void  (*done)(void* u, int64_t r0, int64_t n) = nullptr;
+    void*   u = nullptr;
+    int64_t handed = 0;
+    /* OPTIONAL, device: {0, rows, T} for a step of ONE prefill sequence in two pieces, so a block
+     * whose recurrence runs over cu_seqlens can run it a piece at a time -- each piece then the
+     * chunk a span of 1 makes, with the state carried through the cache between them -- and hand
+     * the first piece's reduction off before the second piece's projection. Null: no such step. */
+    const int32_t* cu = nullptr;
+    bool cuts(int64_t T) const { return done && rows > 0 && T > rows; }
+    void hand(int64_t r0, int64_t n) { done(u, r0, n); ++handed; }
+};
+
 /* WHETHER A MoE BLOCK'S GATHER RIDES IN FRONT OF THE REDUCTION THAT FOLLOWS IT (ar_gather_hc_write).
  * `rows` and `rows6` are the bounds the fused op was declared for on the exact and on the rotated
  * wire, 0 where it was not: at most the tokens one MoE pass carries, so a step it serves is one

@@ -523,7 +523,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE(c, op_enter, brows(w.hin, T), brows(w.e, T), RAD_W(w_pre_h), RAD_W(w_pre_e),
               RAD_W(w_fc_h), RAD_W(w_fc_e), brows(w.hw, T));
 
-    hc_attn.read(c, T, 0, T);
+    hc_attn.read_pieces(c, T, mlp.c.rows);
 
     /* A HISTORY PASS THAT DRAFTS NOTHING ONLY LEAVES THE HEAD'S STATE BEHIND: the K and V of its
      * rows and the indexer's block keys and tail, all of which come from the block's input. The
@@ -559,7 +559,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_dback, L, brows(w.hin, L), brows(w.hw, L));
     }
 
-    hc_mlp.read(c, L, 0, L);
+    hc_mlp.read_pieces(c, L, mlp.c.rows);
     mlp.step_rows(c, L);
     hc_mlp.write(c, L, 0, L);
 

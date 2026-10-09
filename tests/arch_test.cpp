@@ -2048,10 +2048,14 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
     CHECK_OK(qwen4exp_fp8::probe(&meta, &pb));
     CHECK(pb.shape_probe_ok);
 
+    /* 4096 at two ranks is a deployment that pipelines its prefill (step_pipelined): the real
+     * declare adds a capped all-reduce a block, and the sizing declare, at a max_tok no wider than
+     * a MoE pass, has to add the same ones. */
+    for (int64_t real_tok : { (int64_t)2048, (int64_t)4096 })
     for (int world : { 1, 2 }) {
         for (int rank = 0; rank < world; ++rank) {
             RadBuildCtx c = build_ctx(rank, world);
-            c.max_tok  = 2048;
+            c.max_tok  = real_tok;
             c.max_seqs = 8;
             c.max_spec = 3;
             c.max_ctx  = 200000;
@@ -2061,7 +2065,7 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
             const int64_t max_tok = m.g.max_tok;
             const int64_t max_work = m.qsacfg.max_work;
             const rad_op last_op = (rad_op)full.ops.size();
-            CHECK_EQ(max_tok, 2048);
+            CHECK_EQ(max_tok, real_tok);
 
             RadBuildCtx p = c;
             p.max_tok = 256;

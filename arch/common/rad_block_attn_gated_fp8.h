@@ -167,12 +167,22 @@ struct AttnGatedFP8 {
                  int64_t rotary_dim, const Wire& wire, const Src& src,
                  bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch) const;
     /* The pass's K and V into the cache and nothing else: no query, no attention, no output. What a
      * pass that only leaves the layer's state behind asks for -- the MTP head's history pass over
      * a prompt chunk with no row that drafts. The keys are the ones step() stores: the same
      * projection, norm, rotation and store. */
     void store_kv(RadCtx* c, const RadBatch* batch) const;
+    /* `own_ar` false: the caller issues the all-reduce itself (GdnFP8::step says when). */
+    void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
+              ArPieces* pieces = nullptr) const;
+    bool issues_ar(int64_t T) const { return op_ar && !ar_taken(g, T, ar_out, ar_out_take); }
+    void issue_ar(RadCtx* c, int64_t r0, int64_t rows) const {
+        RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
+                    brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
+    }
+    /* Set before declare: the block count issue_ar's collective is capped at, 0 for none. */
+    int    ar_overlap = 0;
+    rad_op op_ar_ov = 0;
 };
 
 inline int AttnGatedFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
@@ -463,6 +473,17 @@ inline int AttnGatedFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                   RAD_INT("min_bytes", g.wire_min_bytes)),
                        RAD_NOWEIGHTS),
                    {w.h.x}, {w.h.x});
+    /* THE SAME COLLECTIVE FOR A CALLER THAT RUNS IT BESIDE OTHER WORK (issue_ar, a pipelined
+     * prefill): `overlap` caps its blocks, so it holds fewer CUs while it waits on the link. */
+    if (g.world > 1 && ar_overlap > 0)
+        op_ar_ov = rw(b, RAD_OP(b, "all_reduce",
+                          RAD_PARAMS(RAD_INT("world_size", g.world),
+                                     RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
+                                     RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
+                                     RAD_INT("min_bytes", g.wire_min_bytes),
+                                     RAD_INT("overlap", ar_overlap)),
+                          RAD_NOWEIGHTS),
+                      {w.h.x}, {w.h.x});
 
     /* Only where the NEXT block's norm will not do it; see rad_fp8.h's NormQuantFP8. */
     if (add_out)
@@ -489,7 +510,8 @@ inline void AttnGatedFP8::store_kv(RadCtx* c, const RadBatch* batch) const {
               brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
 }
 
-inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch) const {
+inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
+                               ArPieces* pieces) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -501,7 +523,7 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch) const {
     if (op_fill) {
         /* The attention-zero rank: the output wire is zero, then the reduce and the residual. */
         RAD_ISSUE_N(c, op_fill, T, brows(w.h.x, T));
-        if (op_ar && !ar_taken(g, T, ar_out, ar_out_take))
+        if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
             RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
         if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
         return;
@@ -561,6 +583,34 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch) const {
     const bool    sparse = qsa_sel && qsa_sequ &&
                            (T == batch->n_seq || qsa_exact_to <= 0 || reach > qsa_exact_to);
     const bool gated = sparse && op_attn_gq;
+    /* A PIECE AT A TIME where the caller takes the all-reduce that way (ArPieces): on the gated
+     * sparse path every query row is its own (q_len 1) and the gate rides in the merge, so the
+     * attention and the out projection can finish a piece's rows and hand its reduction off
+     * while the next piece's attention runs. Each piece is launched as the step a piece's width
+     * would have launched it. */
+    if (gated && !own_ar && pieces && pieces->cuts(T) && !op_add) {
+        const int64_t chunk = qsa_gq_rows();
+        const int64_t qw = g.q_dim(), hd = g.head_dim;
+        for (int64_t p0 = 0; p0 < T; p0 += pieces->rows) {
+            const int64_t pn = T - p0 < pieces->rows ? T - p0 : pieces->rows;
+            for (int64_t off = p0; off < p0 + pn; off += chunk) {
+                const int64_t rows = (p0 + pn - off) < chunk ? (p0 + pn - off) : chunk;
+                RAD_ISSUE_N(c, op_attn_gq, 1,
+                            brow_slice(w.q, off, rows, qw),
+                            kv_cache(kv, layer),
+                            brow_slice(qsa_sel, off, rows, qsa_topk + 1),
+                            brow_slice(qsa_sequ, off, rows, 1),
+                            RAD_NONE, RAD_NONE, RAD_NONE,
+                            brow_slice(w.attn.x, off, rows, qw),
+                            bcol_at(w.qg, off, g.n_head * 2 * hd, hd, hd, rows),
+                            brow_slice(w.attn.cq(), off, rows, qw),
+                            brow_slice(w.attn.cs(), off, rows, fp8_blocks(qw)));
+            }
+            o.step(c, w.attn, w.h.x, T, p0, pn);
+            if (p0 + pn < T) pieces->hand(p0, pn);
+        }
+        return;
+    }
     if (gated) {
         const int64_t chunk = qsa_gq_rows();
         const int64_t qw = g.q_dim(), hd = g.head_dim;
@@ -615,7 +665,7 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch) const {
                     brows(w.attn.cq(), T), brows(w.attn.cs(), T), brows(w.attn.x, T));
 
     o.step(c, w.attn, w.h.x, T);
-    if (op_ar && !ar_taken(g, T, ar_out, ar_out_take))
+    if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
 }

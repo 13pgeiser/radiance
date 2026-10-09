@@ -161,7 +161,21 @@ struct GdnFP8 {
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s,
                  bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* `own_ar` false: the caller issues this step's all-reduce itself, a row slice at a time
+     * (issue_ar), where it can overlap them with other work -- the plugin's pipelined prefill.
+     * Only on a block without a trailing add, which would read the delta before the reduction. */
+    void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
+              ArPieces* pieces = nullptr) const;
+    /* Whether a step of T rows issues the all-reduce itself, which is what a caller asks before
+     * taking it over; and that all-reduce over rows [r0, r0 + rows) of the output. */
+    bool issues_ar(int64_t T) const { return op_ar && !ar_taken(g, T, ar_out, ar_out_take); }
+    void issue_ar(RadCtx* c, int64_t r0, int64_t rows) const {
+        RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
+                    brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
+    }
+    /* Set before declare: the block count issue_ar's collective is capped at, 0 for none. */
+    int    ar_overlap = 0;
+    rad_op op_ar_ov = 0;
 };
 
 inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -415,6 +429,17 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                   RAD_INT("min_bytes", g.wire_min_bytes)),
                        RAD_NOWEIGHTS),
                    {w.h.x}, {w.h.x});
+    /* THE SAME COLLECTIVE FOR A CALLER THAT RUNS IT BESIDE OTHER WORK (issue_ar, a pipelined
+     * prefill): `overlap` caps its blocks, so it holds fewer CUs while it waits on the link. */
+    if (g.world > 1 && ar_overlap > 0)
+        op_ar_ov = rw(b, RAD_OP(b, "all_reduce",
+                          RAD_PARAMS(RAD_INT("world_size", g.world),
+                                     RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
+                                     RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
+                                     RAD_INT("min_bytes", g.wire_min_bytes),
+                                     RAD_INT("overlap", ar_overlap)),
+                          RAD_NOWEIGHTS),
+                      {w.h.x}, {w.h.x});
     /* Only where the NEXT block's norm will not do it; see rad_fp8.h's NormQuantFP8. */
     if (add_out)
         op_add = rw(b, RAD_OP(b, "add",
@@ -425,7 +450,8 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
     return RAD_OK;
 }
 
-inline void GdnFP8::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
+                         ArPieces* pieces) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
     const int32_t* st_idx = st ? st->state_index : nullptr;
@@ -441,6 +467,50 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch) const {
     /* The two halves of `w.in.x`: the convolution's [q|k|v] and the output gate behind it. */
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t v_dim    = cfg.v_dim();
+
+    /* ONE PREFILL SEQUENCE IN TWO PIECES (ArPieces::cu): the whole block a piece at a time. Each
+     * piece is the chunk a span of 1 would have made -- the projection over its rows, the
+     * convolution, the triangular solve and the scan over its bounds with the state handed on
+     * through the cache, then the gated norm, the quantiser and the out projection -- so the
+     * first piece's reduction runs beside all of the second piece's work. The second piece reads
+     * the history the first left in the convolution slot (`has_init`: this step is past the
+     * prompt's first interval, so its context is never zero). */
+    if (!own_ar && pieces && pieces->cu && pieces->cuts(T) && T <= 2 * pieces->rows && ext_in &&
+        !op_add && S == 1 && batch->phase == RAD_PHASE_PREFILL) {
+        const int64_t in_w = conv_dim + v_dim;
+        for (int64_t p = 0; p < 2; ++p) {
+            const int64_t r0 = p * pieces->rows;
+            const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
+            const int32_t* cu = pieces->cu + p;
+            in.step(c, w.h, w.in.x, T, r0, n);
+            RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                        brow_slice(w.ab, r0, n, 2 * H));
+            RAD_ISSUE_N(c, op_conv_prep, n,
+                        bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        praw(cv_idx, RAD_I32, 1), praw(batch->ctx_lens, RAD_I32, 1),
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        brows(w.gdec, T), brows(w.beta, T));
+            RAD_ISSUE_N(c, op_kkt, n,
+                        brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                        praw(cu, RAD_I32, 2), brows(w.kkt, T));
+            RAD_ISSUE_N(c, op_scan, n,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                        brows(w.gdec, T), brows(w.beta, T),
+                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                        brows(w.o.x, T), kv_cache(kv_state, layer),
+                        praw2(st_idx, RAD_I32, 1, st_w));
+            RAD_ISSUE_N(c, op_gnorm, n,
+                        brow_slice(w.o.x, r0, n, v_dim),
+                        bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                        RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+            q_o.step(c, T, r0, n);
+            out.step(c, w.o, w.h.x, T, r0, n);
+            if (p == 0) pieces->hand(r0, n);
+        }
+        return;
+    }
 
     if (!ext_in) nq_h.step(c, T);
     in.step(c, w.h, w.in.x, T);
@@ -505,6 +575,10 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch) const {
                     w.o.cq() ? brows(w.o.cs(), DT) : RAD_NONE);
     }
 
+    /* THE OUTPUT A PIECE AT A TIME where the caller takes the all-reduce that way (ArPieces): the
+     * gated norm, the quantiser and the out projection are per row, so a pure prefill step can
+     * finish them a piece at a time and hand each piece's reduction off behind it. */
+    const bool cut = !own_ar && pieces && pieces->cuts(T) && D == 0 && P > 0 && !op_add;
     if (P > 0) {
         RAD_ISSUE(c, op_conv_prep,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
@@ -523,6 +597,19 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch) const {
                   kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                   brows(w.o.x, T), kv_cache(kv_state, layer),
                   praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+        if (cut) {
+            for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
+                const int64_t n = T - r0 < pieces->rows ? T - r0 : pieces->rows;
+                RAD_ISSUE_N(c, op_gnorm, n,
+                            brow_slice(w.o.x, r0, n, v_dim),
+                            bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                            RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+                q_o.step(c, T, r0, n);
+                out.step(c, w.o, w.h.x, T, r0, n);
+                if (r0 + n < T) pieces->hand(r0, n);
+            }
+            return;
+        }
         /* PER TOKEN, so this one is a row slice and not a sequence sub-array. Over the decode
          * rows the recurrent kernel has already applied the gate in its own epilogue. */
         RAD_ISSUE_N(c, op_gnorm, PT,
@@ -539,7 +626,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch) const {
     }
 
     out.step(c, w.o, w.h.x, T);
-    if (op_ar && !ar_taken(g, T, ar_out, ar_out_take))
+    if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
 }

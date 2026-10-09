@@ -475,8 +475,23 @@ struct MoeFP8 {
      * than its batch has asks for: the MTP head's history pass, which reads the head's output only
      * at its drafting rows. */
     void step_rows(RadCtx* c, int64_t T) const;
-    /* One pass of at most `c.rows` tokens. */
-    void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const;
+    /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
+     * all-reduce itself (issue_ar), as GdnFP8::step describes. */
+    void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true) const;
+    /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
+    void route_report(RadCtx* c) const;
+    bool issues_ar(int64_t T, int64_t rows) const {
+        return op_ar && !ar_taken(g, ar_out_take != kArOutNorm ? T : rows, ar_out, ar_out_take);
+    }
+    /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the
+     * size-chosen block count and not the overlap cap, which only pays beside other work. */
+    void issue_ar(RadCtx* c, int64_t r0, int64_t rows, bool beside = true) const {
+        RAD_ISSUE_N(c, beside && op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
+                    brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
+    }
+    /* Set before declare: the block count issue_ar's collective is capped at, 0 for none. */
+    int    ar_overlap = 0;
+    rad_op op_ar_ov = 0;
     void shared_up(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool gate_done = false) const;
 };
 
@@ -1476,6 +1491,17 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   RAD_INT("min_bytes", g.wire_min_bytes)),
                        RAD_NOWEIGHTS),
                    {w.h.x}, {w.h.x});
+    /* THE SAME COLLECTIVE FOR A CALLER THAT RUNS IT BESIDE OTHER WORK (issue_ar, a pipelined
+     * prefill): `overlap` caps its blocks, so it holds fewer CUs while it waits on the link. */
+    if (g.world > 1 && ar_overlap > 0)
+        op_ar_ov = rw(b, RAD_OP(b, "all_reduce",
+                          RAD_PARAMS(RAD_INT("world_size", g.world),
+                                     RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
+                                     RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
+                                     RAD_INT("min_bytes", g.wire_min_bytes),
+                                     RAD_INT("overlap", ar_overlap)),
+                          RAD_NOWEIGHTS),
+                      {w.h.x}, {w.h.x});
 
     if (add_out)
         op_add = rw(b, RAD_OP(b, "add",
@@ -1532,7 +1558,7 @@ inline void MoeFP8::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
     sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
 
-inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
+inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar) const {
     /* `ne` is THIS RANK'S expert count and `ne_all` the model's: the logits plane and the top-k
      * are the model's width, everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -1724,8 +1750,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const 
 
     /* A write that takes the all-reduce does it ONCE over the whole step, so it answers on T and
      * this pass has to ask the same question of the same T, not of its own rows. */
-    if (op_ar && !ar_taken(g, ar_out_take != kArOutNorm ? T : rows, ar_out, ar_out_take))
-        RAD_ISSUE_N(c_, op_ar, rows * g.n_embd, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
+    if (own_ar && issues_ar(T, rows)) issue_ar(c_, r0, rows, false);
     if (op_add)
         RAD_ISSUE_N(c_, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),
                     brow_slice(w.h.x, r0, rows, g.n_embd),
@@ -1786,7 +1811,10 @@ inline void MoeFP8::step_rows(RadCtx* c_, int64_t T) const {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
         pass(c_, T, r0, n);
     }
+    route_report(c_);
+}
 
+inline void MoeFP8::route_report(RadCtx* c_) const {
     /* ---- THE HANDOFF TO THE HEAT ENGINE, and it is a handoff and not a computation: the buffers
      * below were written by ops this block already issued. `rad_route_report` copies the histogram
      * back ASYNCHRONOUSLY and the heat engine consumes it on the NEXT step, so nothing here blocks
