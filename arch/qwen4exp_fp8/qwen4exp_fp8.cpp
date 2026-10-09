@@ -857,6 +857,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * prompt length. So it is rewritten by every step that reads it. */
     if (m.pipe_on)
         m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+    /* EVERY CONNECTION READS A STEP WIDER THAN A PASS IN PASS-SIZED PIECES (read_pieces, and the
+     * pipelined step's own reads), so the reads are declared no wider than a pass: their scratch
+     * is sized for the band, on both lanes' regions. */
+    if (m.pipe_on) m.hccfg.read_rows = m.moecfg.rows;
     RAD_ARCH_TRY(m.a_x.declare_qs(b, nm, g, "x", g.n_embd, 0, m.trunk_i8));
     /* THE CONNECTIONS WRITE THE INT8 CODES THEMSELVES when every reader of their codes is an int8
      * linear: the trunk's are, and the routed experts read the rotated twin (or the bf16 plane),
@@ -1542,8 +1546,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  *
  * RADIANCE_PF_PIPE is a MEASUREMENT switch. `lane0` issues such a step in this order on one stream,
  * the same bytes, and measures what the order costs by itself. `0` issues it the serial way, as one
- * wide chunk -- whose all-reduce messages and connection reads span both pieces and so are NOT the
- * same bytes; it is the unpipelined wide chunk to compare against, not a fallback to serve. */
+ * wide chunk -- whose all-reduce messages span both pieces and so are NOT the same bytes (its
+ * connection reads still take a pass at a time); it is the unpipelined wide chunk to compare
+ * against, not a fallback to serve. */
 enum { kPipeOff = 0, kPipeLane0 = 1, kPipeLane1 = 2 };
 static int pipe_mode() {
     static const int mode = [] {
@@ -1751,7 +1756,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) m.ple.step(c, batch);
         {
-            l.hc_mix.read(c, T, 0, T);
+            l.hc_mix.read_pieces(c, T, m.moecfg.rows);
             /* THE INDEXER RUNS FIRST, because the attention reads its selection. It can: this
              * block's input is normed and quantised by the caller (`ext_in`), so `w.h` is already
              * what it will be when the attention runs. */
@@ -1761,7 +1766,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         }
         dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         {
-            l.hc_ffn.read(c, T, 0, T);
+            l.hc_ffn.read_pieces(c, T, m.moecfg.rows);
             l.mlp.step(c, batch);
             l.hc_ffn.write(c, T, 0, T);
         }

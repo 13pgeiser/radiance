@@ -2077,6 +2077,20 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
                 CHECK_EQ(sc->d.shape[0], want);
                 CHECK_EQ(m.qsacfg.plane_rows, want < c.max_tok ? want : 0);
             }
+            /* And every connection read is declared no wider than a pass where a step can be
+             * pipelined: a wider step reads in pieces, and the read's scratch follows its band. */
+            {
+                const int64_t want = (world > 1 && c.max_tok > 2048) ? 2048 : c.max_tok;
+                int reads = 0, wide = 0;
+                for (const auto& o : full.ops) {
+                    if (o.op != "hc_read") continue;
+                    ++reads;
+                    const RecParam* pm = param(&o, "M");
+                    if (!pm || pm->ihi != want) ++wide;
+                }
+                CHECK(reads > 0);
+                CHECK_EQ(wide, 0);
+            }
             const rad_op last_op = (rad_op)full.ops.size();
             CHECK_EQ(max_tok, real_tok);
 

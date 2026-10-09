@@ -108,6 +108,11 @@ struct HyperConn {
          * is one quantiser launch fewer a consumer. The rotated twin stays E4M3 either way -- it
          * is the routed experts' operand. */
         int     codes_i8 = 0;
+        /* THE MOST ROWS ONE READ IS HANDED, 0 for max_tok: a step wider than it reads in pieces
+         * (read_pieces). The read's scratch is sized for its band's rows -- some 22 KiB a row at
+         * Flash-Next's shape, on every lane that has a scratch region -- so a model that reads a
+         * wider step in pieces anyway declares the band no wider than a piece. */
+        int64_t read_rows = 0;
     };
 
     struct Wire {
@@ -280,7 +285,9 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     if (c.rotate) { wr[n_wr++] = w.rq;  wr[n_wr++] = w.rs; }
 
     op_read = RAD_OP(b, "hc_read",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                  RAD_PARAMS(RAD_RANGE("M", 1, c.read_rows > 0 && c.read_rows < g.max_tok
+                                                   ? c.read_rows : g.max_tok),
+                             RAD_INT("n", g.n_embd),
                              RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
                              RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
                              RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
