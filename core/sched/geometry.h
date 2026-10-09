@@ -38,6 +38,18 @@ struct ChunkGeometry {
      * Zero when the model has no linear state and checkpointing means nothing. */
     int64_t checkpoint_interval = 0;
 
+    /* How many intervals one prefill chunk may carry from an interval boundary past the first
+     * (Config::prefill_span); 1 without checkpoints. plan_chunk is where it acts. */
+    int64_t span = 1;
+
+    /* THE BUDGET OF EVERY STEP A SPAN DOES NOT TAKE: --max-num-batched-tokens less the span's
+     * extra intervals, at least one interval. A span is for a prefill alone in its step
+     * (Scheduler::step); a step that carries anything else -- decode rows, another prefill, a
+     * request being admitted -- is planned as a deployment without a span plans it at this budget,
+     * so the extra rows the span needs never lengthen a step other requests are waiting on.
+     * --max-num-batched-tokens when there is no span. */
+    int64_t shared_tok = 0;
+
     /* The smallest --max-num-batched-tokens this geometry can be served with. */
     int64_t min_max_tok = 1;
 

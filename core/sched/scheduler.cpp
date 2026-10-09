@@ -759,9 +759,24 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         const int64_t I = geo_.checkpoint_interval;
         int64_t next = ((n_computed / I) + 1) * I;      /* strictly after n_computed */
         if (geo_.window_ckpt) next = INT64_MAX;          /* a window snapshot: the tail only */
-        if (n_computed + want > next) want = next - n_computed;
-        if (n_computed + want == next) {
-            if (checkpoint_pos) *checkpoint_pos = next;
+        /* A SPAN OF SEVERAL INTERVALS (ChunkGeometry::span), and only from an interval boundary
+         * past the first interval. From there the chunk is the span's intervals in a row, each the
+         * piece a span of 1 would have made its own chunk, so an architecture that runs its
+         * row-local work a piece at a time computes exactly what it did. Not from the start of a
+         * prompt: the first interval's chunk is the one a model may serve on a different path
+         * (QSA's dense attention below its exactness bound), and a wider first chunk would leave
+         * it. Not from a tail checkpoint either: that piece is short, and the pieces after it
+         * would no longer start on the interval. A chunk the budget cuts short of the span's end
+         * steps back to the last boundary it crosses, so it still ends on one. */
+        int64_t far = next;
+        if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0)
+            far = n_computed + geo_.span * I;
+        if (n_computed + want > far)
+            want = far - n_computed;
+        else if (n_computed + want > next && n_computed + want < n_target)
+            want = (n_computed + want) / I * I - n_computed;
+        if (!geo_.window_ckpt && (n_computed + want) % I == 0) {
+            if (checkpoint_pos) *checkpoint_pos = n_computed + want;
         } else if (n_computed + want == n_target) {
             /* AND ONE AT THE TAIL OF THE PROMPT. The next turn of a conversation is this prompt
              * with more on the end, and it resumes from the deepest snapshot under its hit -- on
@@ -774,6 +789,13 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             if (tail > n_computed) {
                 want = tail - n_computed;
                 if (checkpoint_pos) *checkpoint_pos = tail;
+            } else if (n_computed + want > next) {
+                /* A SPANNED LAST CHUNK WITH NO TAIL CHECKPOINT still ends on the last boundary it
+                 * crosses, where a span of 1 writes the prompt's deepest checkpoint; the rest,
+                 * under a quarter interval, is the next chunk. Run through to the end it would
+                 * leave the next turn to resume up to an interval earlier. */
+                want = (n_computed + want) / I * I - n_computed;
+                if (checkpoint_pos) *checkpoint_pos = n_computed + want;
             }
         }
         /* AND ONE WHERE THE REQUEST ASKED (Request::checkpoint_at), on its quantum: the end of a
@@ -1170,6 +1192,32 @@ const RadBatch* Scheduler::step() {
     int64_t budget = cfg_.max_tok;
     bool preempted_here = false;
 
+    /* A SPAN IS FOR A PREFILL ALONE IN ITS STEP (ChunkGeometry::span). A step of several
+     * intervals is what lets an architecture overlap one interval's collectives with the next's
+     * work, and it takes as long as the intervals it carries: a decode row riding along would
+     * wait that long for its token, a request waiting to start that long to begin. So the span
+     * is taken only when the step can hold nothing but the one prefill -- a single running
+     * request with prompt left and no admission possible, or a single request in an otherwise
+     * empty engine -- and every other step is planned at ChunkGeometry::shared_tok, exactly as a
+     * deployment without a span plans it (--busy-prefill-chunk included). The chunks of either
+     * kind end on the same interval grid, so a prompt may switch between them at any step. */
+    span_now_ = true;
+    struct SpanReset { bool& f; ~SpanReset() { f = true; } } span_reset{span_now_};
+    if (geo_.span > 1) {
+        bool lone = false;
+        const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
+                                    (int64_t)running_.size() < cfg_.max_seqs;
+        if (running_.size() == 1 && !admit_possible) {
+            const SchedReq& s0 = *reqs_[(size_t)running_[0]];
+            lone = s0.req->n_computed < (int64_t)s0.req->prompt.size() ||
+                   s0.req->n_computed + 1 < s0.seq_len();
+        } else if (running_.empty() && waiting_.size() == 1) {
+            lone = true;
+        }
+        span_now_ = lone;
+        if (!lone) budget = geo_.shared_tok;
+    }
+
     /* A STEP THAT ALSO CARRIES A PREFILL TAKES A DRAFT LIKE ANY OTHER, and that rests on how the
      * linear blocks issue a mixed step.
      *
@@ -1189,8 +1237,9 @@ const RadBatch* Scheduler::step() {
      * and one share when a request is waiting and a sequence slot is free for it. Counted down as
      * the loop walks, so a row's reserve is what is BEHIND it. No allocation: two counters. */
     const bool share_step = cfg_.busy_prefill_chunk != 0;
+    /* An eighth of THIS step's budget: under a span a shared step is planned at shared_tok. */
     const int64_t share_tok = std::max<int64_t>(std::max<int64_t>(geo_.quantum, 1),
-                                                cfg_.max_tok / 8 / std::max<int64_t>(geo_.quantum, 1)
+                                                budget / 8 / std::max<int64_t>(geo_.quantum, 1)
                                                     * std::max<int64_t>(geo_.quantum, 1));
     const int64_t dec_row_tok = 1 + std::max<int64_t>(depth, draft_.step_window());
     int64_t behind_dec = 0, behind_pf = 0;
@@ -1389,6 +1438,8 @@ const RadBatch* Scheduler::step() {
         size_t at = 0;
         while (at < waiting_.size() &&
                (int64_t)plan_.e.size() < cfg_.max_seqs && budget > 0) {
+            /* A step planned for one prefill holds that one (span_now_ above). */
+            if (geo_.span > 1 && span_now_ && !plan_.e.empty()) break;
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
             /* A SEQUENCE THE CONTEXT CANNOT HOLD IS NEVER RUN. Its prompt alone reaches the last

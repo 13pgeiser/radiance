@@ -101,6 +101,11 @@ static const Flag g_flags[] = {
     "                                    this does NOT make the engine bit-reproducible across\n"
     "                                    batch positions -- see spec §19" },
     { "--checkpoint-interval","N",      "linear-attention state checkpoint interval, in tokens" },
+    { "--prefill-span",       "N",      "checkpoint intervals a prefill alone in its step may carry\n"
+    "                                    past the first (default 1); needs --max-num-batched-tokens\n"
+    "                                    of N intervals, and every other step is planned at the\n"
+    "                                    budget less the extra intervals. The checkpoints inside a\n"
+    "                                    span are not written" },
     /* TOTAL, NOT PER SEQUENCE. The snapshot store is one pool of N slots for the whole server
      * (KVManager::set_checkpoint_store), so an operator reading "per sequence" and setting 2 gets
      * 2 for the whole server rather than 2 x --max-num-seqs. At the default 8 slots and
@@ -517,6 +522,15 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--placement"))             { if (!(v = need(i))) return RAD_E_INVAL; c->placement = v; }
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--checkpoint-interval"))   { if (!(v = need(i))) return RAD_E_INVAL; c->checkpoint_interval = atoll(v); }
+        else if (S("--prefill-span"))          {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->prefill_span = atoll(v);
+            if (c->prefill_span < 1) {
+                RAD_ERR("--prefill-span takes a whole number of checkpoint intervals, 1 or more, "
+                        "not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--checkpoint-slots"))      { if (!(v = need(i))) return RAD_E_INVAL; c->checkpoint_slots = atoll(v); }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--checkpoint-policy")) {
@@ -958,6 +972,7 @@ const ShowRow kShow[] = {
     { "--placement",          [](const Config& c) { return c.placement; } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
+    { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },
     { "--checkpoint-slots",   [](const Config& c) { return num(c.checkpoint_slots); } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },

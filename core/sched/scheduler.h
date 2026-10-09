@@ -496,6 +496,10 @@ private:
     int64_t       stage_rows_ = 0;
     /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
     int64_t       admit_full_ = 0;
+    /* WHETHER THIS STEP'S PREFILL MAY SPAN (ChunkGeometry::span): set by step() for the step it
+     * plans -- true only for a prefill alone in its step -- and read by plan_chunk. True outside a
+     * step, so plan_chunk asked directly answers for the span. */
+    bool          span_now_ = true;
     IKVManager*   kv_ = nullptr;
     IPrefixCache* pc_ = nullptr;
 

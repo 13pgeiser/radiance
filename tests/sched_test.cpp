@@ -798,6 +798,216 @@ TEST(prefill_chunks_split_where_the_request_asks_for_a_checkpoint) {
     CHECK_EQ(ck, 128);
 }
 
+TEST(prefill_chunks_span_intervals_on_the_same_pieces) {
+    Fixture f;
+    f.build();                            /* interval 256, budget 512 */
+    f.cfg.prefill_span = 2;
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().span, 2);
+
+    int64_t ck = -1;
+    /* The first interval is never spanned. */
+    CHECK_EQ(f.sch.plan_chunk(0, 2000, 512, &ck), 256);
+    CHECK_EQ(ck, 256);
+    /* From a boundary past it, two intervals and a checkpoint at the end; the one between them
+     * is not written. */
+    CHECK_EQ(f.sch.plan_chunk(256, 2000, 512, &ck), 512);
+    CHECK_EQ(ck, 768);
+    CHECK_EQ(f.sch.plan_chunk(1280, 2000, 512, &ck), 512);
+    CHECK_EQ(ck, 1792);
+    /* The tail checkpoint where a span of 1 puts it. */
+    CHECK_EQ(f.sch.plan_chunk(1792, 2000, 512, &ck), 192);
+    CHECK_EQ(ck, 1984);
+    /* A last chunk that reaches the prompt's end runs through to its tail checkpoint: the pieces
+     * are [512, 768) and [768, 960), as a span of 1 cuts them. */
+    CHECK_EQ(f.sch.plan_chunk(512, 1000, 512, &ck), 448);
+    CHECK_EQ(ck, 960);
+    /* And without one, it stops on the last boundary it crosses, where a span of 1 writes the
+     * prompt's deepest checkpoint; the rest is the next chunk. */
+    CHECK_EQ(f.sch.plan_chunk(512, 830, 512, &ck), 256);
+    CHECK_EQ(ck, 768);
+    CHECK_EQ(f.sch.plan_chunk(768, 830, 512, &ck), 62);
+    CHECK_EQ(ck, -1);
+    /* A budget short of the span steps back to the last boundary it crosses. */
+    CHECK_EQ(f.sch.plan_chunk(256, 2000, 500, &ck), 256);
+    CHECK_EQ(ck, 512);
+    /* Off the interval (a resume from a tail checkpoint) the chunk ends at the next boundary. */
+    CHECK_EQ(f.sch.plan_chunk(960, 3000, 512, &ck), 64);
+    CHECK_EQ(ck, 1024);
+}
+
+/* A SPAN MOVES NO CHECKPOINT AND NO PIECE, from the start of a prompt or from any checkpoint a
+ * turn resumes from. Every chunk end a span makes is one a span of 1 makes, every checkpoint it
+ * writes is one a span of 1 writes, and the deepest one -- what the next turn of a conversation
+ * resumes from -- is the same. */
+TEST(a_span_writes_a_subset_of_the_checkpoints_and_the_same_deepest_one) {
+    struct Walk { std::vector<int64_t> ends, cks; };
+    auto walk = [](Fixture& f, int64_t from, int64_t target) {
+        Walk w;
+        for (int64_t n = from; n < target; ) {
+            int64_t ck = -1;
+            const int64_t c = f.sch.plan_chunk(n, target, f.cfg.max_tok, &ck);
+            if (c <= 0) break;
+            n += c;
+            w.ends.push_back(n);
+            if (ck >= 0) w.cks.push_back(ck);
+        }
+        return w;
+    };
+    Fixture one;
+    one.build();                          /* interval 256, budget 512, quantum 64 */
+    CHECK_OK(one.start());
+    Fixture two;
+    two.build();
+    two.cfg.prefill_span = 2;
+    CHECK_OK(two.start());
+    int bad_end = 0, bad_ck = 0, bad_deep = 0, spanned = 0;
+    for (int64_t target = 1; target <= 2600; target += 7) {
+        const Walk ref = walk(one, 0, target);
+        /* From the start, and from every checkpoint a span of 1 leaves to resume from. */
+        std::vector<int64_t> from = { 0 };
+        for (int64_t c : ref.cks) if (c < target) from.push_back(c);
+        for (int64_t s0 : from) {
+            const Walk a = walk(one, s0, target);
+            const Walk b = walk(two, s0, target);
+            for (int64_t e : b.ends)
+                bad_end += std::find(a.ends.begin(), a.ends.end(), e) == a.ends.end();
+            for (int64_t c : b.cks)
+                bad_ck += std::find(a.cks.begin(), a.cks.end(), c) == a.cks.end();
+            const int64_t da = a.cks.empty() ? -1 : a.cks.back();
+            const int64_t db = b.cks.empty() ? -1 : b.cks.back();
+            bad_deep += da != db;
+            spanned += b.ends.size() < a.ends.size();
+        }
+    }
+    CHECK_EQ(bad_end, 0);
+    CHECK_EQ(bad_ck, 0);
+    CHECK_EQ(bad_deep, 0);
+    CHECK(spanned > 0);
+
+    /* One prompt by hand: the first interval alone, then two a chunk, and the last chunk to the
+     * tail checkpoint a span of 1 writes (1664) with the rest, under a quantum, after it. */
+    int64_t ck = -1;
+    CHECK_EQ(two.sch.plan_chunk(0, 1700, 512, &ck), 256);    CHECK_EQ(ck, 256);
+    CHECK_EQ(two.sch.plan_chunk(256, 1700, 512, &ck), 512);  CHECK_EQ(ck, 768);
+    CHECK_EQ(two.sch.plan_chunk(768, 1700, 512, &ck), 512);  CHECK_EQ(ck, 1280);
+    CHECK_EQ(two.sch.plan_chunk(1280, 1700, 512, &ck), 384); CHECK_EQ(ck, 1664);
+    CHECK_EQ(two.sch.plan_chunk(1664, 1700, 512, &ck), 36);  CHECK_EQ(ck, -1);
+}
+
+/* A SPAN IS FOR A PREFILL ALONE IN ITS STEP. Alone it takes two intervals; once another request is
+ * in the engine -- being admitted, prefilling, decoding -- no step is longer than the shared
+ * budget (one interval here) and the long prompt does not span; when it is alone again it spans
+ * again from the next boundary. */
+TEST(a_span_is_taken_only_by_a_prefill_alone_in_its_step) {
+    Fixture f;
+    f.build();                            /* interval 256, budget 512 */
+    f.cfg.prefill_span = 2;
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().shared_tok, 256);
+    const uint64_t a = f.submit(3000, 4);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_tokens, 256);           /* the first interval */
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_tokens, 512);           /* alone: a span */
+    f.commit_plain();
+    const uint64_t b = f.submit(100, 3);
+    int with_b = 0, wide_with_b = 0, spans_after = 0;
+    for (int k = 0; k < 40; ++k) {
+        if (!f.sch.step()) break;
+        const StepPlan& p = f.sch.plan();
+        bool has_b = false;
+        int64_t a_tok = 0;
+        for (const StepEntry& e : p.e) {
+            if (e.seq == b) has_b = true;
+            if (e.seq == a) a_tok = e.n_tokens;
+        }
+        if (has_b) {
+            ++with_b;
+            if (p.n_tok > 256 || a_tok > 256) ++wide_with_b;
+        } else if (with_b > 0 && a_tok > 256) {
+            ++spans_after;                /* b has finished: a is alone again */
+        }
+        f.commit_plain();
+    }
+    CHECK(with_b >= 3);
+    CHECK_EQ(wide_with_b, 0);
+    CHECK(spans_after >= 1);
+}
+
+/* AND A SHARED STEP IS PLANNED AS A DEPLOYMENT WITHOUT A SPAN PLANS IT. Two requests from the
+ * start: every step they share is the same, entry for entry, at budget 512 with a span of two as
+ * at budget 256 with none -- --busy-prefill-chunk's shares included. */
+TEST(a_shared_step_under_a_span_is_planned_as_without_one) {
+    std::vector<std::vector<std::pair<uint64_t, int32_t>>> plans[2];
+    for (int m = 0; m < 2; ++m) {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/m == 0 ? 512 : 256);
+        if (m == 0) f.cfg.prefill_span = 2;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(3000, 4);
+        const uint64_t b = f.submit(300, 6);
+        (void)a;
+        for (int k = 0; k < 40; ++k) {
+            if (!f.sch.step()) break;
+            std::vector<std::pair<uint64_t, int32_t>> row;
+            bool has_b = false;
+            for (const StepEntry& e : f.sch.plan().e) {
+                row.push_back({ e.seq, e.n_tokens });
+                has_b = has_b || e.seq == b;
+            }
+            if (!has_b) break;            /* b has finished: from here a is alone */
+            plans[m].push_back(row);
+            f.commit_plain();
+        }
+    }
+    CHECK(plans[0].size() >= 4);
+    CHECK(plans[0] == plans[1]);
+}
+
+/* NO GRID, NO SPAN. A window snapshot splits no chunk, and a model with no checkpoints has no
+ * interval at all: the flag plans every step as without it, admissions included. */
+TEST(a_span_needs_an_interval_grid) {
+    Program prog;
+    prog.meta.n_layers = 16;
+    prog.kv_groups.emplace_back();
+    KVGroupInfo attn;
+    attn.name = "attn";
+    attn.decl.kind = RAD_KV_FULL;
+    attn.block_size = 16;
+    attn.layers = { 0 };
+    prog.kv_groups.push_back(attn);
+    KVGroupInfo win;
+    win.name = "swa";
+    win.decl.kind = RAD_KV_WINDOW;
+    win.decl.window = 64;
+    win.block_size = 16;
+    win.layers = { 1 };
+    prog.kv_groups.push_back(win);
+    Config cfg;
+    cfg.max_tok = 512;
+    cfg.checkpoint_interval = 256;
+    cfg.prefix_cache = true;
+    cfg.prefill_span = 2;
+    ChunkGeometry g;
+    CHECK_OK(chunk_geometry_resolve(prog, cfg, &g));
+    CHECK(g.window_ckpt);
+    CHECK_EQ(g.span, 1ll);
+    CHECK_EQ(g.shared_tok, 512ll);
+
+    Fixture f;
+    f.build();
+    f.cfg.checkpoint_interval = 0;
+    f.cfg.prefill_span = 2;
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().span, 1ll);
+    f.submit(100, 3);
+    f.submit(100, 3);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int64_t)f.sch.plan().e.size(), 2ll);
+}
+
 TEST(a_chunk_ending_on_a_checkpoint_carries_it_into_the_batch) {
     Fixture f;
     f.build();

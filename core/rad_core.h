@@ -823,6 +823,15 @@ struct Config {
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
     bool    deterministic = false;
     int64_t checkpoint_interval = 2048;   /* linear-state checkpoints (spec §7.3) */
+    /* HOW MANY CHECKPOINT INTERVALS A PREFILL ALONE IN ITS STEP MAY CARRY, from an interval
+     * boundary past the first interval. 1 is the chunk split at every interval. More keeps every
+     * chunk's rows on the same interval-sized pieces a span of 1 would cut -- an architecture that
+     * runs its row-local work a piece at a time computes them identically -- and lets it overlap
+     * one piece's collectives with the next piece's work. Every step that carries anything else
+     * is planned at the budget less the extra intervals (ChunkGeometry::shared_tok), as without a
+     * span. The checkpoints inside a span are not written; the ones at its end and at a prompt's
+     * tail are, at the positions a span of 1 writes them. */
+    int64_t prefill_span = 1;
     /* HOW MANY LINEAR-STATE SNAPSHOTS THE SERVER MAY HOLD AT ONCE -- a CAP and not a charge.
      * The slots are address space in the KV pool and are backed as they are handed out, so a
      * run that writes no snapshot pays nothing for them and one holding two pays for two. What

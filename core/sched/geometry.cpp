@@ -3,6 +3,7 @@
  */
 #include "geometry.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace rad {
@@ -135,6 +136,13 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     else
         g.checkpoint_interval = 0;
     g.window_ckpt = !has_linear && g.checkpoint_interval > 0;
+    /* A window snapshot splits no chunk (plan_chunk), so there is no interval grid to span. */
+    g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
+           ? cfg.prefill_span : 1;
+    g.shared_tok = cfg.max_tok;
+    if (g.span > 1)
+        g.shared_tok = std::max(std::min(cfg.max_tok, g.checkpoint_interval),
+                                cfg.max_tok - (g.span - 1) * g.checkpoint_interval);
 
     /* One full quantum has to fit in one step. Below that, every chunk is short, no chunk ever
      * ends on a boundary, and the checkpoint lands wherever the step happened to end -- which is
@@ -159,14 +167,18 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
      * "prefill is flat against the chunk" when nothing about the chunk changed. The clamp itself
      * is correct; a budget that silently does nothing is what has to be visible. A window
      * snapshot is taken at the prompt's tail and splits nothing. */
-    const int64_t eff = (g.checkpoint_interval > 0 && !g.window_ckpt &&
-                         g.checkpoint_interval < cfg.max_tok)
-                      ? g.checkpoint_interval : cfg.max_tok;
+    const int64_t span_tok = g.checkpoint_interval * g.span;
+    const int64_t eff = (g.checkpoint_interval > 0 && !g.window_ckpt && span_tok < cfg.max_tok)
+                      ? span_tok : cfg.max_tok;
     RAD_INFO("chunk geometry: quantum %lld (attn block %lld, state chunk %lld), checkpoint "
              "interval %lld, max_tok %lld -> prefill chunks of at most %lld%s",
              (long long)g.quantum, (long long)g.attn_block, (long long)g.state_chunk,
              (long long)g.checkpoint_interval, (long long)cfg.max_tok, (long long)eff,
-             eff < cfg.max_tok ? " (the checkpoint interval, not the budget)" : "");
+             eff < cfg.max_tok ? " (the checkpoint interval times the span, not the budget)" : "");
+    if (g.span > 1)
+        RAD_INFO("chunk geometry: a prefill alone in its step spans up to %lld intervals; every "
+                 "other step is planned at %lld tokens", (long long)g.span,
+                 (long long)g.shared_tok);
     return RAD_OK;
 }
 
