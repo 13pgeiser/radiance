@@ -76,6 +76,18 @@ std::vector<Case> build_cases() {
         add("conv2d", { HI("M", 24), HI("width", 8), HI("cin", 20), HI("cout", 12), HI("kh", 3),
                         HI("kw", 3), HI("stride", 2), HI("pad", 1), HI("cu_div", 2),
                         HI("valid_stride", 2), HS("dtype", dt) });
+        /* Qwen3-ASR's: a [mel, time] kernel (time last), a bias and gelu after it; and its
+         * output projection as a 1 x 16 convolution over the frequency axis. */
+        add("conv2d", { HI("M", 24), HI("width", 16), HI("cin", 6), HI("cout", 10), HI("kh", 3),
+                        HI("kw", 3), HI("stride", 2), HI("pad", 1), HS("dtype", dt),
+                        HI("t_last", 1), HS("act", "gelu") });
+        add("conv2d", { HI("M", 8), HI("width", 16), HI("cin", 6), HI("cout", 20), HI("kh", 1),
+                        HI("kw", 16), HI("stride", 1), HI("pad", 0), HS("dtype", dt) });
+        for (int tl : { 0, 1 })
+            add("conv2d_unfold", { HI("M", 24), HI("width", 16), HI("cin", 6), HI("kh", 3),
+                                   HI("kw", 3), HI("stride", 2), HI("pad", 1),
+                                   HI("cu_div", 2), HI("valid_stride", 2), HI("t_last", tl),
+                                   HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 26), HI("n", 645), HI("k", 5), HS("dtype", dt) });
         add("conv1d_dw", { HI("M", 24), HI("n", 64), HI("k", 5), HI("cu_div", 4), HS("dtype", dt) });
         add("rel_sinusoid", { HI("M", 13), HI("n", 1024), HF("max_timescale", 10000.0),
@@ -237,6 +249,14 @@ std::vector<Case> build_cases() {
             add("attn_dense", { HI("M", 24), HI("head_dim", 64), HI("gqa", 2),
                                 HI("causal", causal), HS("dtype", dt), HF("scale", 0.125),
                                 HI("max_seqlen", 24), HI("window", 5) });
+    /* Blocks: each segment cut into blocks of 7 rows that attend within themselves -- a chunked
+     * encoder's windows, the last block of a segment short. */
+    for (const char* dt : { "f32", "bf16" })
+        add("attn_dense", { HI("M", 24), HI("head_dim", 64), HI("gqa", 1), HI("causal", 0),
+                            HS("dtype", dt), HF("scale", 0.125), HI("max_seqlen", 24),
+                            HI("block", 7) });
+    for (const char* dt : { "f32", "bf16" })
+        add("seg_sinusoid", { HI("M", 30), HI("n", 64), HI("period", 13), HS("dtype", dt) });
     /* Gemma 4's audio attention: left 12 over segments longer than the window. */
     for (const char* dt : { "f32", "bf16" })
         for (int cd : { 1, 4 })

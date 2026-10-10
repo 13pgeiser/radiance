@@ -11246,6 +11246,11 @@ static void device_phase(const Plugin& pl) {
     attn_case(pl, "attn_decode_h256_gqa6_bf16kv",  256, 6,  1, "bf16",     0);
     attn_case(pl, "attn_decode_h128_gqa4_fp8kv",   128, 4,  1, "fp8_e4m3", 0);
     attn_case(pl, "attn_decode_h128_gqa4_bf16kv",  128, 4,  1, "bf16",     0);
+    /* Two queries per KV head at 128: Qwen3-1.7B, Qwen3-ASR's decoder. */
+    attn_case(pl, "attn_prefill_h128_gqa2_fp8kv",  128, 2, 32, "fp8_e4m3", 1);
+    attn_case(pl, "attn_prefill_h128_gqa2_bf16kv", 128, 2, 32, "bf16",     1);
+    attn_case(pl, "attn_decode_h128_gqa2_fp8kv",   128, 2,  1, "fp8_e4m3", 0);
+    attn_case(pl, "attn_decode_h128_gqa2_bf16kv",  128, 2,  1, "bf16",     0);
     attn_gq_fold_case(pl, 3, false);
     attn_gq_fold_case(pl, 24, false);
     attn_gq_fold_case(pl, 3, true);
@@ -11552,6 +11557,7 @@ static void device_phase(const Plugin& pl) {
                                               T(dw, RAD_BF16, { g.cout, g.cin, kh, kw }),
                                               T(dcu, RAD_I32, { 3 }),
                                               T(dv, RAD_I32, { g.M * g.vst }),
+                                              RadTensor{},
                                               T(dy, RAD_BF16, { Mo, Wo * g.cout }) };
                 std::vector<RadParam> ps = { PI("M", g.M), PI("width", g.W), PI("cin", g.cin),
                                              PI("cout", g.cout), PI("kh", kh), PI("kw", kw),
@@ -11581,6 +11587,195 @@ static void device_phase(const Plugin& pl) {
                             }
                 check(g.cin == 1 ? "conv2d_bf16 layer0 numerics" : "conv2d_bf16 layer1 numerics",
                       down(dy, want.size()), want, 1e-2);
+            }
+            /* Qwen3-ASR's: a [mel, time] kernel (time last) with a bias and gelu, over seconds
+             * staged 13 rows apart with the alignment rows masked; and the 7680 -> 1024 linear as
+             * a 1 x W convolution over the frequency axis. Small channel counts, same indexing. */
+            struct Q { int64_t M, W, cin, cout, kh, kw, st, pad, tl; bool bias, gelu; };
+            for (const Q& q : { Q{ 26, 16, 6, 10, 3, 3, 2, 1, 1, true, true },
+                                Q{ 13, 8, 6, 12, 1, 8, 1, 0, 0, false, false } }) {
+                if (!r) break;
+                const int64_t Wo = (q.W + 2 * q.pad - q.kw) / q.st + 1;
+                const int64_t To = (q.M + 2 * q.pad - q.kh) / q.st + 1;
+                std::vector<float> x = randv((size_t)(q.M * q.W * q.cin), 1.0f);
+                std::vector<float> w = randv((size_t)(q.cout * q.cin * q.kh * q.kw), 0.3f);
+                std::vector<float> bias = randv((size_t)q.cout, 0.5f);
+                std::vector<int32_t> cu = { 0, (int32_t)q.M };
+                std::vector<int32_t> valid((size_t)q.M, 1);
+                if (q.bias) for (int64_t t = 0; t < q.M; ++t) valid[(size_t)t] = t % 13 < 11;
+                void* dx = up(x);
+                void* dw = up(w);
+                void* db = up(bias);
+                void* dcu = dalloc(cu.size() * 4);
+                void* dv = dalloc(valid.size() * 4);
+                fill_i32(dcu, cu);
+                fill_i32(dv, valid);
+                void* dy = dalloc((size_t)(To * Wo * q.cout) * 2);
+                std::vector<RadTensor> ts = { T(dx, RAD_BF16, { q.M, q.W * q.cin }),
+                                              T(dw, RAD_BF16, { q.cout, q.cin, q.kh, q.kw }),
+                                              T(dcu, RAD_I32, { 2 }),
+                                              q.bias ? T(dv, RAD_I32, { q.M }) : RadTensor{},
+                                              q.bias ? T(db, RAD_BF16, { q.cout }) : RadTensor{},
+                                              T(dy, RAD_BF16, { To, Wo * q.cout }) };
+                std::vector<RadParam> ps = { PI("M", q.M), PI("width", q.W), PI("cin", q.cin),
+                                             PI("cout", q.cout), PI("kh", q.kh), PI("kw", q.kw),
+                                             PI("stride", q.st), PI("pad", q.pad),
+                                             PS("dtype", "bf16"), PI("t_last", q.tl),
+                                             PS("act", q.gelu ? "gelu" : "none") };
+                run_case(r, ts, ps);
+                std::vector<float> want((size_t)(To * Wo * q.cout), 0.0f);
+                for (int64_t to = 0; to < To; ++to)
+                    for (int64_t wo = 0; wo < Wo; ++wo)
+                        for (int64_t co = 0; co < q.cout; ++co) {
+                            float acc = 0.0f;
+                            for (int64_t i = 0; i < q.kh; ++i) {
+                                const int64_t ti = to * q.st - q.pad + i;
+                                if (ti < 0 || ti >= q.M || (q.bias && !valid[(size_t)ti])) continue;
+                                for (int64_t j = 0; j < q.kw; ++j) {
+                                    const int64_t wi = wo * q.st - q.pad + j;
+                                    if (wi < 0 || wi >= q.W) continue;
+                                    for (int64_t ci = 0; ci < q.cin; ++ci) {
+                                        const int64_t wix = q.tl
+                                            ? ((co * q.cin + ci) * q.kw + j) * q.kh + i
+                                            : ((co * q.cin + ci) * q.kh + i) * q.kw + j;
+                                        acc += x[(size_t)((ti * q.W + wi) * q.cin + ci)] *
+                                               w[(size_t)wix];
+                                    }
+                                }
+                            }
+                            if (q.bias) acc += bias[(size_t)co];
+                            if (q.gelu) {
+                                const float v = h_bf16(h_to_bf16(acc));
+                                acc = 0.5f * v * (1.0f + std::erf(v * 0.70710678118654752f));
+                            }
+                            want[(size_t)((to * Wo + wo) * q.cout + co)] = acc;
+                        }
+                check(q.gelu ? "conv2d_bf16 time-last bias gelu numerics"
+                             : "conv2d_bf16 1 x W projection numerics",
+                      down(dy, want.size()), want, 1e-2);
+            }
+        }
+        if (sel("conv2d_unfold_bf16")) {
+            /* The receptive fields of a [mel, time] 3x3 stride-2 convolution over one segment with
+             * a masked row, columns in the time-last weight's order. A copy: exact. */
+            const RadKernelInfo* r = find(pl, "conv2d_unfold_bf16");
+            if (!r) ok("conv2d_unfold_bf16", false, "row absent");
+            else {
+                const int64_t M = 10, W = 6, cin = 5, Wo = 3, To = 5, K = cin * 9;
+                std::vector<float> x = randv((size_t)(M * W * cin), 1.0f);
+                std::vector<int32_t> cu = { 0, (int32_t)M };
+                std::vector<int32_t> valid((size_t)M, 1);
+                valid[4] = 0;
+                void* dx = up(x);
+                void* dcu = dalloc(8);
+                void* dv = dalloc((size_t)M * 4);
+                fill_i32(dcu, cu);
+                fill_i32(dv, valid);
+                void* dy = dalloc((size_t)(To * Wo * K) * 2);
+                std::vector<RadTensor> ts = { T(dx, RAD_BF16, { M, W * cin }), T(dcu, RAD_I32, { 2 }),
+                                              T(dv, RAD_I32, { M }),
+                                              T(dy, RAD_BF16, { To * Wo, K }) };
+                std::vector<RadParam> ps = { PI("M", M), PI("width", W), PI("cin", cin),
+                                             PI("kh", 3), PI("kw", 3), PI("stride", 2),
+                                             PI("pad", 1), PI("t_last", 1), PS("dtype", "bf16") };
+                run_case(r, ts, ps);
+                std::vector<float> want((size_t)(To * Wo * K), 0.0f);
+                for (int64_t to = 0; to < To; ++to)
+                    for (int64_t wo = 0; wo < Wo; ++wo)
+                        for (int64_t ci = 0; ci < cin; ++ci)
+                            for (int64_t j = 0; j < 3; ++j)
+                                for (int64_t i = 0; i < 3; ++i) {
+                                    const int64_t ti = to * 2 - 1 + i, wi = wo * 2 - 1 + j;
+                                    float v = 0.0f;
+                                    if (ti >= 0 && ti < M && wi >= 0 && wi < W && valid[(size_t)ti])
+                                        v = x[(size_t)((ti * W + wi) * cin + ci)];
+                                    want[(size_t)((to * Wo + wo) * K + (ci * 3 + j) * 3 + i)] = v;
+                                }
+                check("conv2d_unfold_bf16 numerics", down(dy, want.size()), want, 1e-6);
+            }
+        }
+        if (sel("seg_sinusoid_bf16")) {
+            const RadKernelInfo* r = find(pl, "seg_sinusoid_bf16");
+            if (!r) ok("seg_sinusoid_bf16", false, "row absent");
+            else {
+                /* Two clips of 30 and 17 rows in units of 8, positions mod 13. */
+                const int64_t M = 47, n = 64;
+                std::vector<int32_t> cu = { 0, 240, 376 };
+                void* dcu = dalloc(cu.size() * 4);
+                fill_i32(dcu, cu);
+                void* dy = dalloc((size_t)(M * n) * 2);
+                std::vector<RadTensor> ts = { T(dcu, RAD_I32, { 3 }), T(dy, RAD_BF16, { M, n }) };
+                std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("period", 13),
+                                             PI("cu_div", 8), PS("dtype", "bf16") };
+                run_case(r, ts, ps);
+                std::vector<float> want((size_t)(M * n));
+                const float inc = (float)(std::log(10000.0) / (double)(n / 2 - 1));
+                for (int64_t row = 0; row < M; ++row) {
+                    const int64_t p = (row < 30 ? row : row - 30) % 13;
+                    for (int64_t i = 0; i < n / 2; ++i) {
+                        const float ang = (float)p * std::exp((float)i * -inc);
+                        want[(size_t)(row * n + i)] = std::sin(ang);
+                        want[(size_t)(row * n + n / 2 + i)] = std::cos(ang);
+                    }
+                }
+                check("seg_sinusoid_bf16 numerics", down(dy, want.size()), want, 5e-3);
+            }
+        }
+        if (sel("attn_dense_h64_bf16")) {
+            /* BLOCKS: two clips of 30 and 17 rows (cu_seqlens in units of 8), each cut into
+             * blocks of 13 rows from its start, attending within the block; 2 heads of 64 in one
+             * fused [q|k|v] row. Against a host softmax over the same bf16 inputs. */
+            const RadKernelInfo* r = find(pl, "attn_dense_h64_bf16");
+            if (r) {
+                const int64_t M = 47, H = 2, D = 64, width = 3 * H * D, blk = 13;
+                std::vector<float> qkv = randv((size_t)(M * width), 1.0f);
+                std::vector<int32_t> cu = { 0, 240, 376 };
+                void* dq = up(qkv);
+                void* dcu = dalloc(cu.size() * 4);
+                fill_i32(dcu, cu);
+                void* dout = dalloc((size_t)(M * H * D) * 2);
+                auto col = [&](int64_t first) {
+                    RadTensor t = T(dq, RAD_BF16, { M, H * D });
+                    t.data = (void*)((uint16_t*)dq + first);
+                    t.stride[0] = width;
+                    return t;
+                };
+                std::vector<RadTensor> ts = { col(0), col(H * D), col(2 * H * D),
+                                              T(dcu, RAD_I32, { 3 }),
+                                              T(dout, RAD_BF16, { M, H * D }) };
+                std::vector<RadParam> ps = { PI("M", M), PI("head_dim", D), PI("gqa", 1),
+                                             PI("causal", 0), PS("dtype", "bf16"),
+                                             PF("scale", 0.125), PI("max_seqlen", M),
+                                             PI("cu_div", 8), PI("block", blk) };
+                run_case(r, ts, ps);
+                std::vector<float> want((size_t)(M * H * D), 0.0f);
+                for (int64_t i = 0; i < M; ++i) {
+                    const int64_t s0 = i < 30 ? 0 : 30, s1 = i < 30 ? 30 : M;
+                    const int64_t b0 = s0 + (i - s0) / blk * blk;
+                    const int64_t b1 = std::min(s1, b0 + blk);
+                    for (int64_t h = 0; h < H; ++h) {
+                        std::vector<double> sc((size_t)(b1 - b0));
+                        double mx = -1e30;
+                        for (int64_t j = b0; j < b1; ++j) {
+                            double d = 0;
+                            for (int64_t e = 0; e < D; ++e)
+                                d += qkv[(size_t)(i * width + h * D + e)] *
+                                     qkv[(size_t)(j * width + H * D + h * D + e)];
+                            sc[(size_t)(j - b0)] = d * 0.125;
+                            mx = std::max(mx, sc[(size_t)(j - b0)]);
+                        }
+                        double sum = 0;
+                        for (auto& v : sc) { v = std::exp(v - mx); sum += v; }
+                        for (int64_t e = 0; e < D; ++e) {
+                            double a = 0;
+                            for (int64_t j = b0; j < b1; ++j)
+                                a += sc[(size_t)(j - b0)] *
+                                     qkv[(size_t)(j * width + 2 * H * D + h * D + e)];
+                            want[(size_t)(i * H * D + h * D + e)] = (float)(a / sum);
+                        }
+                    }
+                }
+                check("attn_dense_h64_bf16 blocks numerics", down(dout, want.size()), want, 2e-2);
             }
         }
         if (sel("conv1d_dw_bf16")) {

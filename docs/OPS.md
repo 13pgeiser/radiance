@@ -174,9 +174,11 @@ adding a kernel plugin; "refused at load" names one op and leaves you to find th
 | `pool_rows` | `M`(range) `n` `k` `mult`:f64/opt `dtype` | `x` → `y` (one mean row a window of k rows) |
 | `relu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `clamp` | `M`(range) `n` `dtype` | `x`, `lo`w, `hi`w → `y` |
-| `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` | `x`, `w`w, `cu_seqlens`, `valid`? → `y` |
+| `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt | `x`, `w`w, `cu_seqlens`, `valid`?, `b`w? → `y` |
+| `conv2d_unfold` | `M`(range) `width` `cin` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `t_last`/opt `dtype` | `x`, `cu_seqlens`, `valid`? → `y` |
 | `conv1d_dw` | `M`(range) `n` `k` `cu_div`/opt `dtype` | `x`, `w`w, `cu_seqlens` → `y` |
 | `rel_sinusoid` | `M`(range) `n` `max_timescale`:f64/opt `dtype` | → `y` |
+| `seg_sinusoid` | `M`(range) `n` `period` `max_timescale`:f64/opt `cu_div`/opt `dtype` | `cu_seqlens` → `y` |
 | `gelu` / `silu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `cast` | `M`(range) `n` `from` `to` | `x` → `y` |
 | `softmax` | `M`(range) `n` `dtype` | `x` → `y` |
@@ -280,6 +282,34 @@ rounding.
   `sin(d * inv[i])` over the first half and `cos(d * inv[i])` over the second, `inv[i] = exp(i *
   -log(max_timescale) / max(n/2 - 1, 1))`, each step in f32 as the reference's torch expressions
   are, then rounded.
+
+**The Whisper-style audio encoder's** (Qwen3-ASR's, `arch/qwen3asr_bf16`), which convolves each
+second of a clip apart and attends in windows of eight seconds:
+
+- **`conv2d`'s `t_last`, `b` and `act`.** `t_last` 1 reads the weight as PyTorch's `[cout, cin, kw,
+  kh]` -- TIME LAST, the kernel of a model that convolves a `[mel, time]` spectrogram, whose first
+  spatial axis is the one this op calls width. `b` is a bias per output channel, added to the f32
+  sum before the one rounding; `act` (`none`, `gelu` exact) is then applied to the rounded value and
+  rounded again -- `gemm_nt_bias`'s epilogue, each step what a separate tensor holds. A linear over
+  a `(width, channel)` row whose weight is stored channel-major is a `1 x width` convolution with
+  `kh` 1: its `[N, cin * width]` weight IS PyTorch's `[N, cin, 1, width]`.
+- **`conv2d_unfold`** is `conv2d`'s receptive fields as rows, so a convolution with many channels
+  is a GEMM: row `(to, wo)` -- output time row `to` of conv2d's numbering, output column `wo` --
+  holds, for every input channel and kernel tap, the value conv2d multiplies that tap's weight by,
+  and zero where the tap falls in the padding or on a row `valid` masks. Its columns are in the
+  WEIGHT'S order, `(ci, i, j)` for `[cout, cin, kh, kw]` and `(ci, j, i)` with `t_last`, so `y`
+  times the weight read as `[cout, cin * kh * kw]` is conv2d's output, `[rows * Wo, cout]` being the
+  same bytes as conv2d's `[rows, Wo * cout]`. Segments, `cu_div` and `valid` are conv2d's; `M` is the
+  INPUT time rows.
+- **`seg_sinusoid`** is `rel_sinusoid`'s table at ABSOLUTE positions that restart: row `r` of
+  segment `s` (rows `[cu[s] / cu_div, cu[s+1] / cu_div)`) takes position `(r - cu[s] / cu_div) mod
+  period`. Qwen3-ASR adds it to each second's rows, which start again at position 0. A row no
+  segment covers is left alone.
+- **`attn_dense`'s `block` and `cu_div`.** `block` cuts a segment into blocks of that many rows from
+  its start -- the last one short -- each attending only within itself, which is a chunked
+  encoder's window (Qwen3-ASR's 104 rows, eight seconds). `cu_div` reads `cu_seqlens` in units that
+  many rows apart, as the other encoder ops do, so a tower can bound its rows by the pass's frame
+  boundaries.
 
 ## Quantisation and rotation
 
@@ -426,7 +456,7 @@ that folds dequantisation into its epilogue still receives them.
 | op | params | operands |
 |---|---|---|
 | `attn_paged` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` |
-| `attn_dense` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt `max_seqlen`/opt `window`/opt | `q`, `k`, `v`, `cu_seqlens` → `out` |
+| `attn_dense` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt `max_seqlen`/opt `window`/opt `cu_div`/opt `block`/opt | `q`, `k`, `v`, `cu_seqlens` → `out` |
 | `attn_local_rel` | `M`(range) `head_dim` `n_head` `left` `right` `softcap`:f64 `cu_div`/opt `dtype` | `q`, `k`, `v`, `relk`, `pds`w, `cu_seqlens` → `out` |
 | `kv_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
 | `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `qkv`:inout, `positions` |

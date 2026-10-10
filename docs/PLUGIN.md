@@ -404,7 +404,15 @@ What to know first:
 - **Read §8** if the model has a linear or recurrent block.
 - **Images go through the Qwen-VL processor** (`core/mm`): patching, the pad-token expansion and
   three-part rotary positions are the core's. A vision model with another image pipeline needs a
-  core change today.
+  core change today. Audio goes through one of two feature extractors, Gemma 4's and Qwen3-ASR's
+  (Whisper's), chosen by `audio_config.model_type`.
+- **A speech model says how it hears**, through the optional
+  `const RadAudioFormat* rad_arch_audio_format(const RadModelMeta*)` (`RAD_ARCH_AUDIO_FORMAT`): the
+  tokens around a clip when its config names none, and the turn a transcription is asked in, how a
+  language is forced and named, and where the transcript starts in the reply. That is the whole of
+  what `/v1/audio/transcriptions` knows about a model, so a new speech model is a plugin, not a
+  server change. Like `rad_arch_chat_format`, the struct grows only at its end, behind its
+  `struct_size`.
 
 ---
 

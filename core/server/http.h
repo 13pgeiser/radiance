@@ -24,10 +24,22 @@ struct CiLess {
     bool operator()(const std::string& a, const std::string& b) const;
 };
 
+/* ONE PART OF A multipart/form-data BODY: a form field, or a file with its name and type. */
+struct FormPart {
+    std::string name;
+    std::string filename;        /* "" for a plain field */
+    std::string content_type;
+    std::string data;
+};
+
 struct HttpRequest {
     std::string method = "GET";
     std::string path;                                    /* no query string */
     std::string body;
+    /* A multipart/form-data body's parts, in order, and `body` empty: the one form of body a route
+     * takes besides JSON, because OpenAI's speech routes take an upload. Empty for every other
+     * body. */
+    std::vector<FormPart> form;
     std::map<std::string, std::string, CiLess> headers;
     std::map<std::string, std::string> query;
     std::map<std::string, std::string> params;           /* from a ":name" route segment */
@@ -40,6 +52,8 @@ struct HttpRequest {
 
     std::string header(const std::string& k, const std::string& def = "") const;
     std::string param(const std::string& k, const std::string& def = "") const;
+    /* The first form part named `k` (a field or a file), or null. */
+    const FormPart* part(const std::string& k) const;
     bool        peer_gone() const { return closed && closed(); }
 };
 

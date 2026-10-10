@@ -14,6 +14,7 @@ into the id an architecture plugin claims.
 | `arch/qwen35moe_fp8` | `qwen35moe` | `fp8_e4m3` | `qwen35_fp8` with the feed-forward routed |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert |
 | `arch/embgemma2` | `embeddinggemma2` | *(empty)* | EmbeddingGemma 2: a bidirectional encoder with Gemma 4's vision tower and audio conformer, pooled to one vector |
+| `arch/qwen3asr_bf16` | `qwen3asr` | *(empty)* | Qwen3-ASR: a Whisper-style audio encoder over a dense Qwen3 decoder, speech to text |
 
 This document is the geometry of each, and the handful of readings that are **arithmetically
 silent** — wrong in a way that produces fluent output and no error anywhere.
@@ -445,4 +446,59 @@ The traps:
 - **An audio clip's tokens are ceil(real frames / 4)**, real frames being those whose last sample
   is a real one; the processor stages exactly those plus zero frames to whole rows, which
   reproduces every row the reference keeps.
+
+---
+
+# `qwen3asr` -- speech to text
+
+`model_type: qwen3_asr` (`Qwen3ASRForConditionalGeneration`), served from the checkpoint as it
+ships: Qwen3-ASR 1.7B is a Whisper-style audio encoder, a two-layer projector and a dense Qwen3-1.7B
+decoder, all bf16. The reference is transformers' `modeling_qwen3_asr` with its
+`Qwen3ASRFeatureExtractor`, which core/mm reproduces (`AudioFamily::Qwen3ASR`).
+
+```
+features   Whisper log-mel, 128 bins: n_fft 400, hop 160, torch.stft centred with REFLECTED padding,
+           power spectra, the last frame dropped (n samples -> n / 160 frames), Slaney mel bank and
+           area norm, log10 floored at the clip's maximum less 8, then (x + 4) / 4; a clip under
+           8000 samples zero-padded to 8000 first
+encoder    each second (100 frames) convolved ON ITS OWN: 3 x Conv2d 3x3 / stride 2 / pad 1, 480
+           channels, exact gelu, over [mel, time] -> 16 mel x 13 rows a second; 7680 -> 1024 linear
+           (no bias); sinusoidal positions 0..12 added to every second's rows; 24 pre-LayerNorm
+           layers, d_model 1024, 16 heads of 64, biased q/k/v/o and FFN 4096 with exact gelu,
+           BIDIRECTIONAL in blocks of 104 rows (8 s) from the clip's start; LayerNorm
+projector  1024 -> 1024, gelu, 1024 -> 2048
+decoder    28 layers, hidden 2048, 16 heads over 8 KV heads of 128 (GQA 2), per-head q/k RMS norms,
+           NeoX rope over the whole head at theta 1e6, SwiGLU 6144, RMS eps 1e-6, vocab 151936,
+           lm_head TIED to the embedding
+prompt     <|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|> pads
+           <|audio_end|><|im_end|>\n<|im_start|>assistant\n[language English<asr_text>]
+```
+
+The traps, each of which loads and transcribes plausibly when wrong:
+
+- **A second's convolution must not see the next second.** The reference pads every second to 100
+  frames and convolves the batch; one convolution over the clip with no seam reads one second's
+  frames into the next's. core/mm stages a whole second as 104 frames whose last four the encoder
+  reads as zero (`conv2d`'s `valid`, at strides 1, 2 and 4), and the last, shorter second as 8 x the
+  rows the reference keeps of it -- so the rows the tower writes are exactly the rows the
+  reference keeps, and nothing is compacted. The zero frames INSIDE the last second's window are
+  real input (the reference's padding) and are read, which is what its last kept row depends on.
+- **The kernels are [mel, time]**, so PyTorch's weight is `[cout, cin, mel, time]`: time LAST,
+  where `conv2d` convolves (time, width). `t_last` reads it as stored; reading it the other way is a
+  transposed kernel, and it still "works".
+- **The 7680 -> 1024 linear takes channel-major features** (`c * 16 + f`) where the convolution
+  writes frequency-major ones. Declared as a 1 x 16 convolution over frequency, its weight IS
+  PyTorch's `[1024, 480, 1, 16]`; declared as a GEMM, it would need a permutation the name map has
+  no form for.
+- **Positions restart every second** (`seg_sinusoid`, period 13) and **attention runs in blocks of
+  104 rows**, the last one short (`attn_dense`'s `block`); positions counted over the whole clip, or
+  attention over all of it, is a different model that still writes text.
+- **The decoder's positions are the tokens' indices**: plain Qwen3, no M-RoPE -- the audio
+  placeholders count up like text.
+
+A pass carries 30 s (3120 staged frames); `/v1/audio/transcriptions` cuts longer recordings into
+clips at their pauses (docs/GUIDE.md §5.12). Measured against transformers on LibriSpeech
+test-clean and test-other clips, the encoder's rows are within 1.1-1.3% relative L2 of the bf16
+reference's; on the one clip where they differed by 5%, the reference itself was 5.3% from a
+float32 run of the same model and ours 0.8%. The transcripts match word for word.
 

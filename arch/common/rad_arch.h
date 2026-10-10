@@ -1242,6 +1242,15 @@ inline const RadKVGroupBatch* kv_batch(const RadBatch* b, rad_kvgroup group) {
         return NS::chat_format(m);                                                             \
     }
 
+/* THE AUDIO FORMAT, ALSO OPT-IN: a model with an audio encoder states how its prompt carries a
+ * clip and asks for a transcript (RadAudioFormat). NS::audio_format returns a pointer to static
+ * storage with struct_size = sizeof(RadAudioFormat), or null for a model that serves no speech
+ * route. */
+#define RAD_ARCH_AUDIO_FORMAT(NS)                                                              \
+    extern "C" const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* m) {            \
+        return NS::audio_format(m);                                                            \
+    }
+
 }  /* namespace arch */
 }  /* namespace rad */
 

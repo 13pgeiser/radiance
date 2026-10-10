@@ -55,6 +55,11 @@ using std::max;
 #define R4D_ATTN_GQA  8
 #define R4D_ATTN_H128 1      /* this ratio also serves head_dim 128 -- MiniCPM5-2B is 16 over 2 */
 #endif
+/* The head_dim 256 leg, which every ratio but two has: a unit that serves only head_dim 128
+ * leaves its entry points out, as R4D_ATTN_H128 0 does the other way round. */
+#ifndef R4D_ATTN_H256
+#define R4D_ATTN_H256 1
+#endif
 #define GQ_JOIN_(a, b, c) a##b##c
 #define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
 #define GQ_SYM(pre, suf)  GQ_JOIN(pre, R4D_ATTN_GQA, suf)
@@ -202,6 +207,7 @@ static int g8_decode_launch(const R4DArgs* a, const R4dSink& sk,
 
 // ============================================================== the plugin ABI entry points
 
+#if R4D_ATTN_H256
 extern "C" int GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _fp8)(const RadArgs* a, RadStream s) {
     R4DArgs r;
     const int rc = fill_paged(a, &r, 256);
@@ -216,6 +222,7 @@ extern "C" int GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _bf16)(const RadArgs* a, Ra
     if (rc != RAD_OK) return rc;
     return g8_prefill_launch<256, G8_P_OPT_256, 1>(&r, (hipStream_t)s);
 }
+#endif
 #if R4D_ATTN_H128
 extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _fp8)(const RadArgs* a, RadStream s) {
     R4DArgs r;
@@ -271,9 +278,11 @@ static int64_t g8_decode_scratch(const RadArgs* a, int head_dim) {
     return GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r);
 }
 
+#if R4D_ATTN_H256
 extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h256_gqa, _scratch)(const RadArgs* a) {
     return g8_decode_scratch(a, 256);
 }
+#endif
 #if R4D_ATTN_H128
 extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h128_gqa, _scratch)(const RadArgs* a) {
     return g8_decode_scratch(a, 128);
@@ -291,6 +300,7 @@ static int g8_decode_common(const RadArgs* a, R4DArgs* r, int head_dim) {
     return RAD_OK;
 }
 
+#if R4D_ATTN_H256
 static int GQ_SYM(rad_attn_decode_h256_gqa, _fp8_body)(const RadArgs* a, const R4dSink& sk) {
     R4DArgs r;
     const int rc = g8_decode_common(a, &r, 256);
@@ -422,6 +432,7 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_gq_h256_gqa, _bf16_describe)(
     R4dSink sk; sk.stream = s; sk.desc = d; sk.cap = cap; sk.n = n;
     return GQ_SYM(rad_attn_decode_gq_h256_gqa, _bf16_body)(a, sk);
 }
+#endif
 #if R4D_ATTN_H128
 extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _fp8)(const RadArgs* a, RadStream s) {
     R4DArgs r;

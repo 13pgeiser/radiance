@@ -591,7 +591,7 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
                                             const RadTensor* v, const RadTensor* cu,
                                             const RadTensor* o, int64_t D, int64_t gqa,
                                             int64_t kv_heads, int causal, int64_t window,
-                                            float scale, int64_t q_rs, int64_t q_hs, int64_t q_ds,
+                                            int64_t block, int64_t cdiv, float scale, int64_t q_rs, int64_t q_hs, int64_t q_ds,
                                             int64_t k_rs, int64_t k_hs, int64_t k_ds, int64_t v_rs,
                                             int64_t v_hs, int64_t v_ds, int64_t o_rs, int64_t o_hs,
                                             int64_t o_ds) {
@@ -605,7 +605,7 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
     /* The task list: (segment, kv head, query block), flattened through a prefix over segments. */
     std::vector<int64_t> first((size_t)n_seq + 1, 0);
     for (int64_t s = 0; s < n_seq; ++s) {
-        const int64_t len = ldi(cu, offlin(cu, s + 1)) - ldi(cu, offlin(cu, s));
+        const int64_t len = ldi(cu, offlin(cu, s + 1)) / cdiv - ldi(cu, offlin(cu, s)) / cdiv;
         first[(size_t)s + 1] = first[(size_t)s] + kv_heads * ((len + QB - 1) / QB);
     }
     const int64_t n_task = first[(size_t)n_seq];
@@ -619,7 +619,8 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
 #endif
     for (int64_t t = 0; t < n_task; ++t) {
         int64_t s = (int64_t)(std::upper_bound(first.begin(), first.end(), t) - first.begin()) - 1;
-        const int64_t b0 = ldi(cu, offlin(cu, s)), len = ldi(cu, offlin(cu, s + 1)) - b0;
+        const int64_t b0 = ldi(cu, offlin(cu, s)) / cdiv;
+        const int64_t len = ldi(cu, offlin(cu, s + 1)) / cdiv - b0;
         const int64_t local = t - first[(size_t)s];
         const int64_t nqb = (len + QB - 1) / QB;
         const int64_t kh = local / nqb, q0 = (local % nqb) * QB;
@@ -649,6 +650,10 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
             jbeg = std::max<int64_t>(0, q0 - window + 1);
             if (!causal) jend = std::min<int64_t>(len, q1 - 1 + window);
         }
+        if (block > 0) {
+            jbeg = std::max<int64_t>(jbeg, q0 / block * block);
+            jend = std::min<int64_t>(jend, ((q1 - 1) / block + 1) * block);
+        }
         for (int64_t j0 = jbeg; j0 < jend; j0 += KT) {
             const int64_t kt = std::min(KT, jend - j0);
             /* The key tile packed once for every row of the task: pairs interleaved by key, the
@@ -665,13 +670,14 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
             for (; r + 6 <= R; r += 6) qk_rows<6>(qrow + r, kpack, D2, scale, S + r * KT, KT);
             for (; r < R; ++r) qk_rows<1>(qrow + r, kpack, D2, scale, S + r * KT, KT);
             /* The mask, by position inside the segment. */
-            if (causal || window > 0) {
+            if (causal || window > 0 || block > 0) {
                 for (int64_t r = 0; r < R; ++r) {
                     const int64_t i = q0 + r / gqa;
                     for (int64_t j = 0; j < kt; ++j) {
                         const int64_t d = i - (j0 + j);
                         bool ok = !causal || d >= 0;
                         if (window > 0) ok = ok && (causal ? d < window : (d < window && -d < window));
+                        if (block > 0) ok = ok && i / block == (j0 + j) / block;
                         if (!ok) S[r * KT + j] = -INFINITY;
                     }
                 }
@@ -784,9 +790,12 @@ AVX_KERNEL(attn_dense) {
     const int64_t head_dim = p_int(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
     const int64_t gqa = p_int(a, "gqa", 1);
     const int causal = (int)p_int(a, "causal", 0);
-    /* libref's window: causal, i - j < window; non-causal, |i - j| < window; 0 none. */
+    /* libref's window: causal, i - j < window; non-causal, |i - j| < window; 0 none. A `block`
+     * cuts a segment into blocks attending within themselves; `cu_div` reads cu_seqlens in units
+     * that many rows apart. */
     const int64_t window = p_int(a, "window", 0);
-    if (head_dim <= 0 || gqa <= 0 || window < 0) return RAD_E_SHAPE;
+    const int64_t block = p_int(a, "block", 0), cdiv = p_int(a, "cu_div", 1);
+    if (head_dim <= 0 || gqa <= 0 || window < 0 || block < 0 || cdiv <= 0) return RAD_E_SHAPE;
     if (head_dim > AVX_HD_MAX) return RAD_E_UNSUPPORTED;
 
     /* A rank-2 operand is [tokens, heads * head_dim], so its head count is its width over the
@@ -819,7 +828,8 @@ AVX_KERNEL(attn_dense) {
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
 #if AVX_LEVEL == 3
-    if (attn_dense_bf16(q, k, v, cu, o, head_dim, gqa, kv_heads, causal, window, scale, q_rs,
+    if (attn_dense_bf16(q, k, v, cu, o, head_dim, gqa, kv_heads, causal, window, block, cdiv,
+                        scale, q_rs,
                         q_hs, q_ds, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, o_rs, o_hs, o_ds))
         return RAD_OK;
 #endif
@@ -827,8 +837,8 @@ AVX_KERNEL(attn_dense) {
     AVX_PARALLEL_FOR_IF(n_seq * q_heads >= 2)
     for (int64_t sh = 0; sh < n_seq * q_heads; ++sh) {
         const int64_t s = sh / q_heads, h = sh % q_heads, kh = h / gqa;
-        const int64_t b0 = ldi(cu, offlin(cu, s));
-        const int64_t b1 = ldi(cu, offlin(cu, s + 1));
+        const int64_t b0 = ldi(cu, offlin(cu, s)) / cdiv;
+        const int64_t b1 = ldi(cu, offlin(cu, s + 1)) / cdiv;
         float* frame = (float*)scratch_f32((size_t)(4 * head_dim + AVX_KV_TILE) + 16);
         float* qbuf = frame;
         float* kbuf = frame + head_dim;
@@ -843,6 +853,11 @@ AVX_KERNEL(attn_dense) {
             if (window > 0) {
                 jbeg = std::max<int64_t>(b0, i - window + 1);
                 if (!causal) jend = std::min<int64_t>(b1, i + window);
+            }
+            if (block > 0) {
+                const int64_t blk = b0 + (i - b0) / block * block;
+                jbeg = std::max<int64_t>(jbeg, blk);
+                jend = std::min<int64_t>(jend, blk + block);
             }
             const float* qv = head_f32(q, qb, q_ds, head_dim, 1.0f, qbuf);
             for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;

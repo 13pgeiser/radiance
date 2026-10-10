@@ -91,6 +91,7 @@ int64_t r4d_rad_attn_decode_h256_scratch(const RadArgs*);
 int64_t r4d_rad_attn_decode_h128_scratch(const RadArgs*);
 int     r4d_rad_attn_vit              (const RadArgs*, RadStream);
 int     r4d_rad_attn_dense            (const RadArgs*, RadStream);
+int     r4d_rad_seg_sinusoid          (const RadArgs*, RadStream);
 /* Eight queries per KV head (r4d_attn_paged_gqa8.hip): the routed 35B-A3B at head_dim 256
  * and MiniCPM5-2B at 128. A decode workgroup holds 64 rows of q_len*gqa, so the verify
  * width is 8 here against the gqa6 leg's 10 -- which is the row's constraint value. */
@@ -111,6 +112,13 @@ int     r4d_rad_attn_prefill_h256_gqa4_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_h256_gqa4_fp8  (const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_h256_gqa4_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa4_scratch(const RadArgs*);
+/* Two queries per KV head at head_dim 128 (Qwen3-1.7B, Qwen3-ASR's decoder): the gqa8 body at
+ * gqa 2 (r4d_attn_paged_h128_gqa2.hip). */
+int     r4d_rad_attn_prefill_h128_gqa2_fp8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa2_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa2_fp8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa2_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
 /* Twelve queries a KV head, head_dim 256 only -- Qwen3.8-Flash-Next's QSA layers. Same body,
  * different instantiation; r4d_attn_paged_h256_gqa12.hip is four lines. */
 int     r4d_rad_attn_prefill_h256_gqa12_fp8 (const RadArgs*, RadStream);
@@ -431,6 +439,7 @@ int r4d_rad_clamp           (const RadArgs*, RadStream);
 int r4d_rad_conv2d          (const RadArgs*, RadStream);
 int r4d_rad_conv1d_dw       (const RadArgs*, RadStream);
 int r4d_rad_rel_sinusoid    (const RadArgs*, RadStream);
+int r4d_rad_conv2d_unfold   (const RadArgs*, RadStream);
 int r4d_rad_attn_local_rel  (const RadArgs*, RadStream);
 int r4d_rad_sigmoid         (const RadArgs*, RadStream);
 int r4d_rad_fill            (const RadArgs*, RadStream);

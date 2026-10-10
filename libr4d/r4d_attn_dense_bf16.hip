@@ -16,6 +16,11 @@
 //   interior tile pays nothing. Sliding layers at |i - j| <= 512 then cost O(T * window), not
 //   O(T^2).
 //
+//   BLOCKS. `block` cuts a segment into blocks of that many rows from its start, each attending
+//   only within itself (a chunked audio encoder's windows); the key range is cut to the blocks
+//   the workgroup's queries are in, and the per-element test runs where a workgroup or a tile
+//   straddles a block edge. `cu_div` reads cu_seqlens in units that many rows apart.
+//
 //   A HEAD SPLIT ACROSS WAVES (DSPLIT). One lane's output is head_dim / 2 floats, so head_dim 512
 //   would need 256 accumulator VGPRs before the query fragments -- more than a lane has. At
 //   DSPLIT 2 two waves own the same 16 queries and half the head each: each contracts its half
@@ -35,8 +40,8 @@ template<int HD, int GQA, int NQB, int DSPLIT, int TILE>
 __global__ __launch_bounds__(NQB * GQA * DSPLIT * 32)
 void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
                            const uint16_t* __restrict__ gv, uint16_t* __restrict__ go,
-                           const int* __restrict__ cu, float scale, int window,
-                           int q_ld, int k_ld, int v_ld, int o_ld)
+                           const int* __restrict__ cu, float scale, int window, int block,
+                           int cdiv, int q_ld, int k_ld, int v_ld, int o_ld)
 {
     typedef DT16<1> D;
     typedef D::frag frag16;
@@ -73,7 +78,7 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
     const int kvh = blockIdx.y, seq = blockIdx.z;
     const int hq  = kvh * GQA + g;
 
-    const int s0 = cu[seq], slen = cu[seq + 1] - s0;
+    const int s0 = cu[seq] / cdiv, slen = cu[seq + 1] / cdiv - s0;
     const int q0 = blockIdx.x * BQ;
     if (slen <= 0 || q0 >= slen) return;
     const int qlast = min(q0 + BQ, slen) - 1;
@@ -84,6 +89,13 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
         kb = max(0, q0 - (window - 1));
         ke = min(slen, qlast + window);
     }
+    const bool blocks = block > 0;
+    if (blocks) {
+        kb = max(kb, q0 / block * block);
+        ke = min(ke, (qlast / block + 1) * block);
+    }
+    // A workgroup whose queries are all in one block masks only the tiles crossing its edges.
+    const bool q_straddle = blocks && q0 / block != qlast / block;
 
     const float mul = scale * 1.44269504089f;
     const int  qpos = q0 + qbi * 16 + c;
@@ -121,7 +133,9 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
         // uniform over the workgroup, so the interior tiles skip the test entirely.
         const bool mask = (k0 + TILE > ke) ||
                           (window > 0 && (k0 < qlast - (window - 1) ||
-                                          k0 + TILE - 1 > q0 + (window - 1)));
+                                          k0 + TILE - 1 > q0 + (window - 1))) ||
+                          (blocks && (q_straddle || k0 / block != (k0 + TILE - 1) / block ||
+                                      k0 / block != q0 / block));
 
         uint4 kr[KP], vr[VP];
         #pragma unroll
@@ -213,7 +227,8 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
                 for (int e = 0; e < 8; ++e) {
                     const int key = kq + e;
                     const int d = qpos - key;
-                    const bool ok = key < ke && (window <= 0 || (d < window && -d < window));
+                    const bool ok = key < ke && (window <= 0 || (d < window && -d < window)) &&
+                                    (!blocks || key / block == qpos / block);
                     sc[e] = ok ? sc[e] : -INFINITY;
                 }
             }
@@ -290,45 +305,46 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
 template<int HD, int GQA, int NQB, int DSPLIT, int TILE>
 static int r4d_attn_dense_launch(const void* q, const void* k, const void* v, void* o,
                                  const void* cu, int num_seqs, int max_seqlen, int n_head_kv,
-                                 float scale, int window, int q_ld, int k_ld, int v_ld, int o_ld,
-                                 hipStream_t s)
+                                 float scale, int window, int block, int cdiv, int q_ld, int k_ld,
+                                 int v_ld, int o_ld, hipStream_t s)
 {
     constexpr int BQ = NQB * 16;
     dim3 grid((max_seqlen + BQ - 1) / BQ, n_head_kv, num_seqs);
     hipLaunchKernelGGL((r4d_attn_dense_kernel<HD, GQA, NQB, DSPLIT, TILE>), grid,
                        dim3(NQB * GQA * DSPLIT * 32), 0, s, (const uint16_t*)q, (const uint16_t*)k,
-                       (const uint16_t*)v, (uint16_t*)o, (const int*)cu, scale, window, q_ld,
-                       k_ld, v_ld, o_ld);
+                       (const uint16_t*)v, (uint16_t*)o, (const int*)cu, scale, window, block,
+                       cdiv, q_ld, k_ld, v_ld, o_ld);
     const hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
 // q, o: [tokens, n_head * head_dim]; k, v: [tokens, n_head_kv * head_dim], each at its own token
 // pitch in elements. cu_seqlens is [num_seqs + 1] int32 on the device; max_seqlen is a host-side
-// bound on the segment lengths and sizes the grid. window 0 is the whole segment.
+// bound on the segment lengths, in rows, and sizes the grid. window 0 is the whole segment, block
+// 0 no blocks; cu_seqlens counts in units cdiv rows apart.
 extern "C" int r4d_attn_dense_bf16(const void* q, const void* k, const void* v, void* o,
                                    const void* cu_seqlens, int num_seqs, int max_seqlen,
                                    int n_head, int n_head_kv, int head_dim, float scale,
-                                   int window, int q_ld, int k_ld, int v_ld, int o_ld,
-                                   void* stream)
+                                   int window, int block, int cdiv, int q_ld, int k_ld, int v_ld,
+                                   int o_ld, void* stream)
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
-    if (window < 0) return -4;
+    if (window < 0 || block < 0 || cdiv <= 0) return -4;
     if (num_seqs <= 0 || max_seqlen <= 0) return 0;
     const int gqa = n_head / n_head_kv;
     hipStream_t s = (hipStream_t)stream;
     if (head_dim == 64 && gqa == 1)
         return r4d_attn_dense_launch<64, 1, 8, 1, 64>(q, k, v, o, cu_seqlens, num_seqs, max_seqlen,
-                                                      n_head_kv, scale, window, q_ld, k_ld, v_ld,
+                                                      n_head_kv, scale, window, block, cdiv, q_ld, k_ld, v_ld,
                                                       o_ld, s);
     if (head_dim == 256 && gqa == 2)
         return r4d_attn_dense_launch<256, 2, 8, 1, 32>(q, k, v, o, cu_seqlens, num_seqs,
-                                                       max_seqlen, n_head_kv, scale, window, q_ld,
+                                                       max_seqlen, n_head_kv, scale, window, block, cdiv, q_ld,
                                                        k_ld, v_ld, o_ld, s);
     if (head_dim == 512 && gqa == 4)
         return r4d_attn_dense_launch<512, 4, 2, 2, 16>(q, k, v, o, cu_seqlens, num_seqs,
-                                                       max_seqlen, n_head_kv, scale, window, q_ld,
+                                                       max_seqlen, n_head_kv, scale, window, block, cdiv, q_ld,
                                                        k_ld, v_ld, o_ld, s);
     return -1;
 }
@@ -375,10 +391,13 @@ extern "C" int r4d_rad_attn_dense(const RadArgs* a, RadStream s) {
     if (msl <= 0 || msl > total) msl = total;
     const float scale = (float)r4d_getf(a, "scale", 1.0 / std::sqrt((double)head_dim));
     const long long window = r4d_geti_or(a, "window", 0);
+    const long long block  = r4d_geti_or(a, "block", 0);
+    const long long cdiv   = r4d_geti_or(a, "cu_div", 1);
 
     const int e = r4d_attn_dense_bf16(q->data, k->data, v->data, o->data, cu->data, num_seqs,
                                       (int)msl, (int)nh, (int)hk, (int)head_dim, scale,
-                                      (int)window, (int)q_ld, (int)k_ld, (int)v_ld, (int)o_ld, s);
+                                      (int)window, (int)block, (int)cdiv, (int)q_ld, (int)k_ld,
+                                      (int)v_ld, (int)o_ld, s);
     if (e == -1) return R4D_NO(RAD_E_SHAPE);
     return e == 0 ? RAD_OK : R4D_NO(e == -3 ? RAD_E_STRIDE : RAD_E_DEVICE);
 }

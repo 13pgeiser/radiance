@@ -466,28 +466,43 @@ int ref_clamp(const RadArgs* a, RadStream) {
  * x is [M, W * cin]: row t is time t, element (t, w, c) at column w * cin + c. Each cu_seqlens
  * segment [cu[s] / cu_div, cu[s+1] / cu_div) is convolved ON ITS OWN, zero-padded by `pad` at its
  * edges on both axes -- two clips in one pass must not see each other -- and its output rows start
- * at cu[s] / (cu_div * stride). `w` is PyTorch's [cout, cin, kh, kw]. With the optional `valid`
- * operand, input row t (pass-global) is read as zeros unless valid[t * valid_stride] != 0: the
- * frame mask Gemma 4's subsampler multiplies in before each convolution. f32 accumulation, one
- * rounding. */
+ * at cu[s] / (cu_div * stride). `w` is PyTorch's [cout, cin, kh, kw], kh over time; with `t_last`
+ * it is [cout, cin, kw, kh], time LAST -- a model that convolves a [mel, time] spectrogram, whose
+ * kernel's first spatial axis is the one this op calls width. With the optional `valid` operand,
+ * input row t (pass-global) is read as zeros unless valid[t * valid_stride] != 0: the frame mask
+ * Gemma 4's subsampler multiplies in before each convolution, and the chunk boundary Qwen3-ASR's
+ * encoder convolves each second of audio apart by. The optional `b` adds a bias per output
+ * channel before the one rounding; `act` (`none`, `gelu`) is then applied to the rounded value and
+ * rounded again -- gemm_nt_bias's epilogue, each step what a separate tensor would hold. f32
+ * accumulation. */
 int ref_conv2d(const RadArgs* a, RadStream) {
-    if (!a || a->n_t < 5 || !a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[4].data)
+    if (!a || a->n_t < 6 || !a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[5].data)
         return RAD_E_INVAL;
-    const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[4];
+    const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[5];
     const RadTensor* V = a->t[3].data ? &a->t[3] : nullptr;
+    const RadTensor* B = a->t[4].data ? &a->t[4] : nullptr;
     const int64_t W = p_int(a, "width", 0), cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0);
     const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
     const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
+    const bool tlast = p_int(a, "t_last", 0) != 0;
+    const char* act = p_str(a, "act", "none");
+    const bool gelu = !std::strcmp(act, "gelu");
+    if (!gelu && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
     if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 ||
         vst <= 0)
         return RAD_E_SHAPE;
     const int64_t Wo = (W + 2 * pad - kw) / st + 1;
     if (Wo <= 0 || numel(Wt) < cout * cin * kh * kw) return RAD_E_SHAPE;
+    if (B && numel(B) < cout) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
     const int64_t rin = W * cin, rout = Wo * cout;
     const int64_t Min = rows_of(X, rin), Mout = rows_of(Y, rout);
+    /* Kernel tap (i over time, j over width) of channel pair (co, ci). */
+    auto widx = [&](int64_t co, int64_t ci, int64_t i, int64_t j) {
+        return tlast ? ((co * cin + ci) * kw + j) * kh + i : ((co * cin + ci) * kh + i) * kw + j;
+    };
 
     for (int64_t s = 0; s < S; ++s) {
         const int64_t c0 = ld_int(cu->dtype, cu->data, offlin(cu, s));
@@ -516,12 +531,76 @@ int ref_conv2d(const RadArgs* a, RadStream) {
                             const int64_t wi = wo * st - pad + j;
                             if (wi < 0 || wi >= W) continue;
                             for (int64_t ci = 0; ci < cin; ++ci)
-                                acc += ldt(X, xb + (wi * cin + ci) * xs) *
-                                       ldt(Wt, ((co * cin + ci) * kh + i) * kw + j);
+                                acc += ldt(X, xb + (wi * cin + ci) * xs) * ldt(Wt, widx(co, ci, i, j));
                         }
                     }
-                    stt(Y, yb + (wo * cout + co) * ys, acc);
+                    if (B) acc += ldt(B, offlin(B, co));
+                    const int64_t yo = yb + (wo * cout + co) * ys;
+                    stt(Y, yo, acc);
+                    if (gelu) stt(Y, yo, act_gelu(ldt(Y, yo)));
                 }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ conv2d_unfold */
+/* conv2d's receptive fields as rows, so a GEMM against the weight is the convolution: row
+ * (o0 + to) * Wo + wo of y holds, for every input channel and kernel tap, the value conv2d would
+ * multiply that tap's weight by -- zero where the tap falls in the padding or on a row `valid`
+ * masks. Its columns are in the WEIGHT'S order, (ci, i, j) for PyTorch's [cout, cin, kh, kw] and
+ * (ci, j, i) with t_last, so y times the weight viewed as [cout, cin * kh * kw] is conv2d's output
+ * with no relayout of either: row (to, wo) of the product is column block wo of conv2d's row to.
+ * Segments, cu_div and valid as conv2d's; rows no segment covers are left alone. */
+int ref_conv2d_unfold(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 4 || !a->t[0].data || !a->t[1].data || !a->t[3].data) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[3];
+    const RadTensor* V = a->t[2].data ? &a->t[2] : nullptr;
+    const int64_t W = p_int(a, "width", 0), cin = p_int(a, "cin", 0);
+    const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
+    const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
+    const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
+    const bool tlast = p_int(a, "t_last", 0) != 0;
+    if (W <= 0 || cin <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 || vst <= 0)
+        return RAD_E_SHAPE;
+    const int64_t Wo = (W + 2 * pad - kw) / st + 1, K = cin * kh * kw;
+    const int64_t S = numel(cu) - 1;
+    if (Wo <= 0 || S <= 0) return RAD_E_SHAPE;
+    const int64_t rin = W * cin, Min = rows_of(X, rin), Mout = rows_of(Y, K);
+
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t c0 = ld_int(cu->dtype, cu->data, offlin(cu, s));
+        const int64_t c1 = ld_int(cu->dtype, cu->data, offlin(cu, s + 1));
+        if (c0 % cdiv || c1 % cdiv || (c0 / cdiv) % st || c1 < c0) return RAD_E_SHAPE;
+        const int64_t t0 = c0 / cdiv, T = c1 / cdiv - t0;
+        if (T <= 0) continue;
+        const int64_t To = (T + 2 * pad - kh) / st + 1, o0 = t0 / st;
+        if (To <= 0) continue;
+        if (t0 + T > Min || (o0 + To) * Wo > Mout) return RAD_E_SHAPE;
+        if (V && numel(V) < (t0 + T - 1) * vst + 1) return RAD_E_SHAPE;
+
+        #pragma omp parallel for schedule(static)
+        for (int64_t to = 0; to < To; ++to) {
+            const int64_t ys = laststride(Y), xs = laststride(X);
+            for (int64_t wo = 0; wo < Wo; ++wo) {
+                const int64_t yb = rowoff(Y, (o0 + to) * Wo + wo, K);
+                for (int64_t i = 0; i < kh; ++i) {
+                    const int64_t ti = to * st - pad + i;
+                    const int64_t tg = t0 + ti;
+                    const bool row_ok = ti >= 0 && ti < T &&
+                                        !(V && ld_int(V->dtype, V->data, offlin(V, tg * vst)) == 0);
+                    for (int64_t j = 0; j < kw; ++j) {
+                        const int64_t wi = wo * st - pad + j;
+                        const bool ok = row_ok && wi >= 0 && wi < W;
+                        for (int64_t ci = 0; ci < cin; ++ci) {
+                            const int64_t k = tlast ? (ci * kw + j) * kh + i : (ci * kh + i) * kw + j;
+                            const float v = ok ? ldt(X, rowoff(X, tg, rin) + (wi * cin + ci) * xs)
+                                               : 0.0f;
+                            stt(Y, yb + k * ys, v);
+                        }
+                    }
+                }
+            }
         }
     }
     return RAD_OK;
@@ -587,6 +666,43 @@ int ref_rel_sinusoid(const RadArgs* a, RadStream) {
             const float ang = (float)d * inv;
             stt(Y, yb + i * ys, std::sin(ang));
             stt(Y, yb + (h + i) * ys, std::cos(ang));
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_sinusoid */
+/* A Whisper-style ABSOLUTE position table, restarting every `period` rows of a segment: row r of
+ * segment s (rows [cu[s] / cu_div, cu[s+1] / cu_div)) takes position p = (r - cu[s] / cu_div) mod
+ * period, and is sin(p * inv[i]) then cos(p * inv[i]) over n/2 timescales, inv[i] as
+ * rel_sinusoid's, each step in f32 and rounded once. Qwen3-ASR's encoder adds it to every chunk's
+ * rows, which restart at position 0 with each second of audio; a row no segment covers is left
+ * alone. */
+int ref_seg_sinusoid(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *cu = &a->t[0], *Y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0), period = p_int(a, "period", 0), cdiv = p_int(a, "cu_div", 1);
+    if (n <= 0 || n % 2 || period <= 0 || cdiv <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n), S = numel(cu) - 1;
+    if (rows <= 0 || S <= 0) return RAD_E_SHAPE;
+    const int64_t h = n / 2;
+    const double mt = (double)p_f32(a, "max_timescale", 10000.0f);
+    const float inc = (float)(std::log(mt / 1.0) / (double)(h - 1 > 1 ? h - 1 : 1));
+
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t c0 = ld_int(cu->dtype, cu->data, offlin(cu, s));
+        const int64_t c1 = ld_int(cu->dtype, cu->data, offlin(cu, s + 1));
+        if (c0 % cdiv || c1 % cdiv || c1 < c0 || c1 / cdiv > rows) return RAD_E_SHAPE;
+        #pragma omp parallel for schedule(static)
+        for (int64_t r = c0 / cdiv; r < c1 / cdiv; ++r) {
+            const int64_t p = (r - c0 / cdiv) % period;
+            const int64_t yb = rowoff(Y, r, n), ys = laststride(Y);
+            for (int64_t i = 0; i < h; ++i) {
+                const float inv = std::exp((float)i * -inc);
+                const float ang = (float)p * inv;
+                stt(Y, yb + i * ys, std::sin(ang));
+                stt(Y, yb + (h + i) * ys, std::cos(ang));
+            }
         }
     }
     return RAD_OK;

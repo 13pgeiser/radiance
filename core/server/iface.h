@@ -594,6 +594,41 @@ public:
      * token run that replaces the marker; on failure `why` says what is wrong with the media. */
     virtual int prepare(MediaKind k, const std::vector<uint8_t>& bytes, const MediaOpts& opts,
                         std::shared_ptr<mm::Item>* out, std::string* why) = 0;
+
+    /* AUDIO IN TWO HALVES, for a route that cuts a long recording into clips itself
+     * (/v1/audio/transcriptions): the file decoded to mono samples at audio_rate(), at most
+     * `max_samples` of them -- RAD_E_INVAL past that, never a silent cut -- and a clip of at most
+     * audio_max_samples() processed as prepare() would. Zero rate: no audio is served. */
+    virtual int32_t audio_rate() const { return 0; }
+    virtual int64_t audio_max_samples() const { return 0; }
+    virtual int decode_audio(const std::vector<uint8_t>& bytes, int64_t max_samples,
+                             std::vector<float>* out, std::string* why) {
+        (void)bytes; (void)max_samples; (void)out;
+        if (why) *why = "this server decodes no audio";
+        return RAD_E_UNSUPPORTED;
+    }
+    virtual int prepare_audio(const std::vector<float>& samples, std::shared_ptr<mm::Item>* out,
+                              std::string* why) {
+        (void)samples; (void)out;
+        if (why) *why = "this server serves no audio";
+        return RAD_E_UNSUPPORTED;
+    }
+};
+
+/* HOW THE MODEL HEARS, as the architecture plugin states it (RadAudioFormat, abi/rad_builder.h),
+ * copied out of the plugin at startup: the speech routes' whole knowledge of the model. */
+struct SpeechFormat {
+    std::string transcribe_prompt;   /* {context}, {audio}, {language} */
+    std::string language_prompt;     /* {language} */
+    std::string transcript_open;
+    std::string language_lead;
+    /* (ISO 639-1 code, the model's name for it) */
+    std::vector<std::pair<std::string, std::string>> languages;
+
+    bool transcribes() const { return !transcribe_prompt.empty(); }
+    /* The model's name for `lang`, which may be a code or a name in any case; "" when the model
+     * names no such language. */
+    std::string language_name(const std::string& lang) const;
 };
 
 

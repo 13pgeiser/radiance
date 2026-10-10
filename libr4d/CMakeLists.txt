@@ -69,6 +69,9 @@ set(R4D_UNITS
   # Six, head_dim 256 and the same 4-token page: the same QSA layers at four ranks, where each KV
   # head is replicated across a rank pair. Again four lines that set the ratio and include the body.
   "r4d_attn_paged_h256_gqa6_bs4|"
+  # Two, head_dim 128 only: Qwen3-1.7B is 16 over 8 -- Qwen3-ASR's decoder. Again the body above
+  # with the ratio set.
+  "r4d_attn_paged_h128_gqa2|"
   "r4d_attn_vit_h72_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.

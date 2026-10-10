@@ -96,6 +96,9 @@ struct Plugin {
     /* OPTIONAL (rad_builder.h): null when the plugin exports none, and the reply format is then
      * derived from the chat template. */
     const RadChatFormat* (*arch_chat_format)(const RadModelMeta*) = nullptr;
+    /* OPTIONAL (rad_builder.h): null when the plugin exports none, and the model then serves no
+     * speech route. */
+    const RadAudioFormat* (*arch_audio_format)(const RadModelMeta*) = nullptr;
 
     RadPluginCloseFn close = nullptr;
 };

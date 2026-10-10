@@ -316,6 +316,8 @@ extern "C" void* rad_buf_ptr   (RadCtx* c, rad_buf    b) { (void)c; return (void
 #include "../arch/qwen4exp_fp8/qwen4exp_fp8.cpp"
 /* And the LLaMA family, for how it reads its rotary scaling. */
 #include "../arch/llama_fp8/llama_fp8.cpp"
+/* And Qwen3-ASR: a Whisper-style audio tower over a dense Qwen3 decoder. */
+#include "../arch/qwen3asr_bf16/qwen3asr_bf16.cpp"
 /* The PLE block on its own: no architecture in this file declares it, and what its step() hands
  * the two windowed ops is a contract of its own (rad_block_ple.h). */
 #include <arch/rad_block_ple.h>
@@ -3086,3 +3088,185 @@ TEST(the_per_expert_tap_keeps_each_experts_gram_whole) {
     }
     CHECK_EQ(bad, 0);
 }
+
+/* ==================================================================== qwen3asr */
+
+/* Qwen3-ASR 1.7B's shape, its decoder and its audio tower each cut to TWO layers. */
+const char* k_asr_keys[] = {
+    "audio_config.model_type", "audio_config.d_model", "audio_config.encoder_attention_heads",
+    "audio_config.encoder_ffn_dim", "audio_config.downsample_hidden_size",
+    "audio_config.num_mel_bins", "audio_config.encoder_layers", "audio_config.n_window",
+    "audio_config.n_window_infer", "audio_config.output_dim", "audio_config.num_key_value_heads",
+    "audio_config.activation_function", "audio_token_id",
+};
+const char* k_asr_vals[] = { "qwen3_asr_encoder", "1024", "16", "4096", "480", "128", "2", "50",
+                             "800", "2048", "16", "gelu", "151676" };
+
+RadModelMeta qwen3asr_meta() {
+    RadModelMeta m{};
+    m.arch_id     = "qwen3asr";
+    m.name        = "test-qwen3-asr-1.7b";
+    m.quant       = "bf16";
+    m.n_layers    = 2;
+    m.n_embd      = 2048;
+    m.n_head      = 16;
+    m.n_head_kv   = 8;
+    m.head_dim    = 128;
+    m.n_ff        = 6144;
+    m.n_vocab     = 151936;
+    m.n_ctx_train = 65536;
+    m.rms_eps     = 1e-6f;
+    m.rope_theta  = 1e6f;
+    m.rope_scale  = 1.0f;
+    m.n_kv        = (int)(sizeof(k_asr_keys) / sizeof(k_asr_keys[0]));
+    m.kv_key      = k_asr_keys;
+    m.kv_val      = k_asr_vals;
+    return m;
+}
+
+/* THE DECODER IS PLAIN QWEN3 AND THE TOWER IS DECLARED AS THE AUDIO ENCODER: GQA 2 paged attention
+ * with NeoX rotary over the whole head and a tied head; the two 480-channel convolutions as unfold
+ * plus GEMM against the checkpoint's kernels read as matrices; positions a second at a time and
+ * attention in blocks of 104 rows read at cu_div 8. */
+TEST(qwen3asr_declares_a_qwen3_decoder_and_its_audio_tower) {
+    RadModelMeta meta = qwen3asr_meta();
+    RadArchProbe pb{};
+    CHECK_OK(qwen3asr_bf16::probe(&meta, &pb));
+    CHECK_EQ(pb.audio_frames, (int64_t)3120);
+
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_audio_frames = pb.audio_frames;
+    CHECK_OK(qwen3asr_bf16::declare(&b, &meta, &ctx));
+
+    CHECK_EQ(b.audio_encoder_name, std::string("audio"));
+    CHECK_EQ(b.audio_encoder.modalities, (uint32_t)RAD_MM_AUDIO);
+    CHECK_EQ(b.audio_encoder.patch_dim, 128);
+    CHECK_EQ(b.audio_encoder.merge, 8);
+    CHECK_EQ(b.audio_encoder.max_patches, 3120);
+    CHECK_EQ(b.audio_encoder.n_embd, 2048);
+
+    for (const auto& o : b.ops)
+        if (o.op == "attn_paged") {
+            CHECK_EQ(pint(&o, "gqa"), 2);
+            CHECK_EQ(pint(&o, "head_dim"), 128);
+            CHECK_EQ(pint(&o, "causal"), 1);
+        }
+    int rope = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "rope") {
+            ++rope;
+            CHECK_EQ(pstr(&o, "mode"), std::string("neox"));
+            CHECK_EQ(pint(&o, "rotary_dim"), 128);
+        }
+    CHECK_EQ(rope, 4);
+    const RecMap* head = find_map(b, "output.weight");
+    REQUIRE(head != nullptr);
+    REQUIRE_EQ(head->src.size(), (size_t)2);
+    CHECK_EQ(head->src[1], std::string("model.language_model.embed_tokens.weight"));
+
+    CHECK_EQ(count_op(b, "conv2d"), 1);
+    CHECK_EQ(count_op(b, "conv2d_unfold"), 3);
+    CHECK_EQ(count_op(b, "seg_sinusoid"), 1);
+    const RecWeight* c2 = find_w(b, "a.conv2.w");
+    REQUIRE(c2 != nullptr);
+    CHECK_EQ(c2->d.rank, 2u);
+    CHECK_EQ(c2->d.shape[0], 480);
+    CHECK_EQ(c2->d.shape[1], 4320);
+    const RecMap* qkv = find_map(b, "a.blk.1.qkv.w");
+    REQUIRE(qkv != nullptr);
+    REQUIRE_EQ(qkv->src.size(), (size_t)3);
+    CHECK_EQ(qkv->src[2], std::string("model.audio_tower.layers.1.self_attn.v_proj.weight"));
+    int dense = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "attn_dense") {
+            ++dense;
+            CHECK_EQ(pint(&o, "block"), 104);
+            CHECK_EQ(pint(&o, "cu_div"), 8);
+            CHECK_EQ(pint(&o, "head_dim"), 64);
+        }
+    CHECK_EQ(dense, 2);
+    for (const auto& o : b.ops)
+        if (o.op == "conv2d_unfold" || o.op == "conv2d")
+            CHECK_EQ(pint(&o, "t_last"), pint(&o, "kh") == 3 ? 1 : 0);
+    CHECK_EQ(count_op(b, "scatter_rows"), 1);
+
+    /* How it hears: the clip's markers and a transcription turn with every slot. */
+    const RadAudioFormat* f = qwen3asr_bf16::audio_format(&meta);
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f->struct_size, (uint32_t)sizeof(RadAudioFormat));
+    CHECK_EQ(std::string(f->audio_open), std::string("<|audio_start|>"));
+    CHECK(std::string(f->transcribe_prompt).find("{audio}") != std::string::npos);
+    CHECK(std::string(f->transcribe_prompt).find("{context}") != std::string::npos);
+    CHECK_EQ(f->n_languages, 30u);
+}
+
+/* AN AUDIO PASS RUNS THE TOWER, IN ORDER, AND READS THE CORE'S PLANES: the first convolution and the
+ * unfolds take plane 1 as their mask, the positions and the attention the pass's clip bounds. */
+TEST(a_qwen3asr_audio_pass_issues_the_tower_and_nothing_else) {
+    RadModelMeta meta = qwen3asr_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_audio_frames = 3120;
+    CHECK_OK(qwen3asr_bf16::declare(&b, &meta, &ctx));
+
+    /* One clip of two whole seconds: 208 staged frames, 26 rows. */
+    static uint16_t frames[208 * 128];
+    static int32_t  coord[4 * 208];
+    static const int32_t cu[] = { 0, 208 };
+    RadBatch batch{};
+    batch.enc         = RAD_MM_AUDIO;
+    batch.enc_n_patch = 208;
+    batch.enc_pixels  = frames;
+    batch.enc_coord   = coord;
+    batch.enc_n_seg   = 1;
+    batch.enc_cu      = cu;
+    batch.enc_max_seg = 208;
+    RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+    qwen3asr_bf16::step(&c, &batch);
+    CHECK(c.step_fail.empty());
+
+    std::vector<std::string> want = { "conv2d", "conv2d_unfold", "gemm_nt_bias", "conv2d_unfold",
+                                      "gemm_nt_bias", "conv2d_unfold", "gemm_nt", "seg_sinusoid",
+                                      "add" };
+    for (int l = 0; l < 2; ++l)
+        for (const char* s : { "layernorm", "gemm_nt_bias", "attn_dense", "gemm_nt_bias",
+                               "layernorm", "gemm_nt_bias", "gemm_nt_bias" })
+            want.push_back(s);
+    for (const char* s : { "layernorm", "gemm_nt_bias", "gemm_nt_bias" }) want.push_back(s);
+    CHECK_EQ(join(issued_ops(b, c)), join(want));
+
+    const RecIssue* c1 = issue_of(b, c, "conv2d");
+    REQUIRE(c1 != nullptr);
+    CHECK_EQ(c1->n, 208);
+    CHECK(c1->opd[3].raw == coord + 208);
+    /* The second convolution's GEMM runs over 52 time rows of 32 positions. */
+    const RecIssue* g2 = issue_of(b, c, "gemm_nt_bias");
+    REQUIRE(g2 != nullptr);
+    CHECK_EQ(g2->n, 52 * 32);
+    const RecIssue* at = issue_of(b, c, "attn_dense");
+    REQUIRE(at != nullptr);
+    CHECK_EQ(at->n, 26);
+    CHECK(at->opd[3].raw == cu);
+    CHECK_EQ(c.issues.back().n, 26);
+}
+
+/* WHAT THIS TOWER DOES NOT CARRY IS REFUSED BY NAME. */
+TEST(qwen3asr_refuses_a_tower_it_does_not_serve) {
+    static const char* vals[] = { "qwen3_asr_encoder", "1024", "16", "4096", "480", "128", "2",
+                                  "50", "800", "2048", "16", "silu", "151676" };
+    RadModelMeta meta = qwen3asr_meta();
+    meta.kv_val = vals;
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_audio_frames = 3120;
+    CHECK_EQ(qwen3asr_bf16::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
+    /* No audio budget: the decoder alone, and no tower. */
+    RadModelMeta ok = qwen3asr_meta();
+    RadBuilder bt;
+    RadBuildCtx text = build_ctx();
+    CHECK_OK(qwen3asr_bf16::declare(&bt, &ok, &text));
+    CHECK(bt.audio_encoder_name.empty());
+    CHECK_EQ(count_op(bt, "conv2d"), 0);
+}
+

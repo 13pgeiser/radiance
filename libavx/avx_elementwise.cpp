@@ -232,14 +232,21 @@ AVX_KERNEL(clamp) {
 
 /* ------------------------------------------------------------------ conv2d */
 /* libref's segment-wise convolution over (time, width), channels innermost. The weight is turned
- * once a launch from PyTorch's [cout, cin, kh, kw] into [kh][kw][cin][cout], so each input value is
- * broadcast against a contiguous run of output channels: the inner loop is a vector FMA over cout
- * rather than a dot product over cin. Same sum (in a different order), one rounding. */
+ * once a launch from PyTorch's [cout, cin, kh, kw] (or [cout, cin, kw, kh] with t_last) into
+ * [kh][kw][cin][cout], so each input value is broadcast against a contiguous run of output
+ * channels: the inner loop is a vector FMA over cout rather than a dot product over cin. Same sum
+ * (in a different order) plus the optional bias, one rounding; then `act` and a second rounding,
+ * as libref does. */
 AVX_KERNEL(conv2d) {
-    if (!a || a->n_t < 5 || !a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[4].data)
+    if (!a || a->n_t < 6 || !a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[5].data)
         return RAD_E_INVAL;
-    const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[4];
+    const RadTensor *X = &a->t[0], *Wt = &a->t[1], *cu = &a->t[2], *Y = &a->t[5];
     const RadTensor* V = a->t[3].data ? &a->t[3] : nullptr;
+    const RadTensor* B = a->t[4].data ? &a->t[4] : nullptr;
+    const bool tlast = p_int(a, "t_last", 0) != 0;
+    const char* act = p_str(a, "act", "none");
+    const bool gelu = !std::strcmp(act, "gelu");
+    if (!gelu && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
     const int64_t W = p_int(a, "width", 0), cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0);
     const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
@@ -249,19 +256,23 @@ AVX_KERNEL(conv2d) {
         return RAD_E_SHAPE;
     const int64_t Wo = (W + 2 * pad - kw) / st + 1;
     if (Wo <= 0 || numel(Wt) < cout * cin * kh * kw) return RAD_E_SHAPE;
+    if (B && numel(B) < cout) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
     const int64_t rin = W * cin, rout = Wo * cout;
     const int64_t Min = rows_of(X, rin), Mout = rows_of(Y, rout);
 
-    float* wt = (float*)scratch_raw((size_t)(kh * kw * cin * cout) * sizeof(float) + 64);
+    float* wt = (float*)scratch_raw((size_t)(kh * kw * cin * cout + cout) * sizeof(float) + 64);
+    float* bias = wt + kh * kw * cin * cout;
+    for (int64_t co = 0; co < cout; ++co) bias[co] = B ? ldt(B, offlin(B, co)) : 0.0f;
     const int64_t ws = laststride(Wt);
     for (int64_t co = 0; co < cout; ++co)
         for (int64_t ci = 0; ci < cin; ++ci)
             for (int64_t i = 0; i < kh; ++i)
                 for (int64_t j = 0; j < kw; ++j)
                     wt[((i * kw + j) * cin + ci) * cout + co] =
-                        ldt(Wt, (((co * cin + ci) * kh + i) * kw + j) * ws);
+                        ldt(Wt, (tlast ? ((co * cin + ci) * kw + j) * kh + i
+                                       : ((co * cin + ci) * kh + i) * kw + j) * ws);
 
     for (int64_t s = 0; s < S; ++s) {
         const int64_t c0 = ldi(cu, offlin(cu, s)), c1 = ldi(cu, offlin(cu, s + 1));
@@ -302,7 +313,73 @@ AVX_KERNEL(conv2d) {
                     }
                 }
             }
+            if (B)
+                for (int64_t wo = 0; wo < Wo; ++wo)
+                    for (int64_t co = 0; co < cout; ++co) acc[wo * cout + co] += bias[co];
             out_row(Y, rowoff(Y, o0 + to, rout), rout, acc);
+            if (gelu) {
+                /* The biased sum as y's dtype holds it, then the activation of THAT. */
+                const float* yr = in_row(Y, rowoff(Y, o0 + to, rout), rout, acc);
+                for (int64_t e = 0; e < rout; ++e) acc[e] = act_of(1, yr[e]);
+                out_row(Y, rowoff(Y, o0 + to, rout), rout, acc);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ conv2d_unfold */
+/* libref's receptive fields as rows, a copy: each input row is widened once and the taps are
+ * gathered from it. */
+AVX_KERNEL(conv2d_unfold) {
+    if (!a || a->n_t < 4 || !a->t[0].data || !a->t[1].data || !a->t[3].data) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[3];
+    const RadTensor* V = a->t[2].data ? &a->t[2] : nullptr;
+    const int64_t W = p_int(a, "width", 0), cin = p_int(a, "cin", 0);
+    const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
+    const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
+    const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
+    const bool tlast = p_int(a, "t_last", 0) != 0;
+    if (W <= 0 || cin <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 || vst <= 0)
+        return RAD_E_SHAPE;
+    const int64_t Wo = (W + 2 * pad - kw) / st + 1, K = cin * kh * kw;
+    const int64_t S = numel(cu) - 1;
+    if (Wo <= 0 || S <= 0) return RAD_E_SHAPE;
+    const int64_t rin = W * cin, Min = rows_of(X, rin), Mout = rows_of(Y, K);
+
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t c0 = ldi(cu, offlin(cu, s)), c1 = ldi(cu, offlin(cu, s + 1));
+        if (c0 % cdiv || c1 % cdiv || (c0 / cdiv) % st || c1 < c0) return RAD_E_SHAPE;
+        const int64_t t0 = c0 / cdiv, T = c1 / cdiv - t0;
+        if (T <= 0) continue;
+        const int64_t To = (T + 2 * pad - kh) / st + 1, o0 = t0 / st;
+        if (To <= 0) continue;
+        if (t0 + T > Min || (o0 + To) * Wo > Mout) return RAD_E_SHAPE;
+        if (V && numel(V) < (t0 + T - 1) * vst + 1) return RAD_E_SHAPE;
+
+        AVX_PARALLEL_FOR_IF(To * Wo * K >= AVX_PAR_MIN)
+        for (int64_t to = 0; to < To; ++to) {
+            float* row = scratch_f32((size_t)K);
+            float* sx = scratch_f32_b((size_t)(kh * rin));
+            const float* xr[16];
+            for (int64_t i = 0; i < kh && i < 16; ++i) {
+                const int64_t ti = to * st - pad + i, tg = t0 + ti;
+                const bool ok = ti >= 0 && ti < T && !(V && ldi(V, offlin(V, tg * vst)) == 0);
+                xr[i] = ok ? in_row(X, rowoff(X, tg, rin), rin, sx + i * rin) : nullptr;
+            }
+            for (int64_t wo = 0; wo < Wo; ++wo) {
+                for (int64_t i = 0; i < kh; ++i)
+                    for (int64_t j = 0; j < kw; ++j) {
+                        const int64_t wi = wo * st - pad + j;
+                        const float* xv = (i < 16 && xr[i] && wi >= 0 && wi < W) ? xr[i] + wi * cin
+                                                                                  : nullptr;
+                        for (int64_t ci = 0; ci < cin; ++ci) {
+                            const int64_t k = tlast ? (ci * kw + j) * kh + i : (ci * kh + i) * kw + j;
+                            row[k] = xv ? xv[ci] : 0.0f;
+                        }
+                    }
+                out_row(Y, rowoff(Y, (o0 + to) * Wo + wo, K), K, row);
+            }
         }
     }
     return RAD_OK;
@@ -374,6 +451,39 @@ AVX_KERNEL(rel_sinusoid) {
             sy[h + i] = std::cos(ang);
         }
         out_row(Y, rowoff(Y, d, n), n, sy);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ seg_sinusoid */
+/* libref's per-segment table, to the operation: position (r - start) mod period. */
+AVX_KERNEL(seg_sinusoid) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *cu = &a->t[0], *Y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0), period = p_int(a, "period", 0), cdiv = p_int(a, "cu_div", 1);
+    if (n <= 0 || n % 2 || period <= 0 || cdiv <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n), S = numel(cu) - 1;
+    if (rows <= 0 || S <= 0) return RAD_E_SHAPE;
+    const int64_t h = n / 2;
+    const double mt = (double)p_f32(a, "max_timescale", 10000.0f);
+    const float inc = (float)(std::log(mt / 1.0) / (double)(h - 1 > 1 ? h - 1 : 1));
+
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t c0 = ldi(cu, offlin(cu, s)), c1 = ldi(cu, offlin(cu, s + 1));
+        if (c0 % cdiv || c1 % cdiv || c1 < c0 || c1 / cdiv > rows) return RAD_E_SHAPE;
+        const int64_t r0 = c0 / cdiv, r1 = c1 / cdiv;
+        AVX_PARALLEL_FOR_IF((r1 - r0) * n >= AVX_PAR_MIN)
+        for (int64_t r = r0; r < r1; ++r) {
+            float* sy = scratch_f32((size_t)n);
+            const int64_t p = (r - r0) % period;
+            for (int64_t i = 0; i < h; ++i) {
+                const float inv = std::exp((float)i * -inc);
+                const float ang = (float)p * inv;
+                sy[i] = std::sin(ang);
+                sy[h + i] = std::cos(ang);
+            }
+            out_row(Y, rowoff(Y, r, n), n, sy);
+        }
     }
     return RAD_OK;
 }

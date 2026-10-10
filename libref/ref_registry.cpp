@@ -167,9 +167,17 @@ static const RadOperandSpec oClamp[]  = { OPD("x"), WGT("lo"), WGT("hi"), OUT("y
 static const RadParamSpec pConv2d[]   = { P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("cout"),
                                           P_INT("kh"), P_INT("kw"), P_INT("stride"), P_INT("pad"),
                                           P_INTO("cu_div"), P_INTO("valid_stride"),
-                                          P_STR("dtype") };
+                                          P_STR("dtype"), P_INTO("t_last"), P_STRO("act") };
 static const RadOperandSpec oConv2d[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OPD_O("valid"),
-                                          OUT("y") };
+                                          WGT_O("b"), OUT("y") };
+/* `M` is the INPUT time rows; y is [output rows * Wo, cin * kh * kw]. */
+static const RadParamSpec pConv2dUnfold[] = { P_INT("M"), P_INT("width"), P_INT("cin"),
+                                              P_INT("kh"), P_INT("kw"), P_INT("stride"),
+                                              P_INT("pad"), P_INTO("cu_div"),
+                                              P_INTO("valid_stride"), P_INTO("t_last"),
+                                              P_STR("dtype") };
+static const RadOperandSpec oConv2dUnfold[] = { OPD("x"), OPD("cu_seqlens"), OPD_O("valid"),
+                                                OUT("y") };
 static const RadParamSpec pConv1dDw[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
                                           P_STR("dtype") };
 static const RadOperandSpec oConv1dDw[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OUT("y") };
@@ -177,6 +185,10 @@ static const RadOperandSpec oConv1dDw[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"
 static const RadParamSpec pRelSin[]   = { P_INT("M"), P_INT("n"), P_F64O("max_timescale"),
                                           P_STR("dtype") };
 static const RadOperandSpec oRelSin[] = { OUT("y") };
+/* `M` is the output rows; `period` the rows a position cycle takes. */
+static const RadParamSpec pSegSin[]   = { P_INT("M"), P_INT("n"), P_INT("period"),
+                                          P_F64O("max_timescale"), P_INTO("cu_div"), P_STR("dtype") };
+static const RadOperandSpec oSegSin[] = { OPD("cu_seqlens"), OUT("y") };
 static const RadParamSpec pAttnLocalRel[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
                                               P_INT("left"), P_INT("right"), P_F64("softcap"),
                                               P_INTO("cu_div"), P_STR("dtype") };
@@ -300,7 +312,8 @@ static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 
 static const RadParamSpec pAttnDense[] = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"),
                                            P_INT("causal"), P_STR("dtype"), P_F64O("scale"),
-                                           P_INTO("max_seqlen"), P_INTO("window") };
+                                           P_INTO("max_seqlen"), P_INTO("window"),
+                                           P_INTO("cu_div"), P_INTO("block") };
 static const RadOperandSpec oAttnDense[] = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"),
                                              OUT("out") };
 
@@ -677,15 +690,25 @@ static const RadOpSchema kSchemas[] = {
   "y = min(max(x, lo), hi), `lo` and `hi` WEIGHTS of one element each: a clipped linear's range." },
 { "conv2d", ARR(pConv2d), ARR(oConv2d),
   "A 2-D convolution over (time, width), channels innermost: x[t, w*cin + c] -> y[t, w*cout + c], "
-  "w [cout, cin, kh, kw]. Each cu_seqlens segment (rows cu/cu_div) is convolved on its own with "
-  "zero padding `pad` at its edges; its output rows start at cu/(cu_div*stride). With `valid`, "
-  "input row t reads as zeros unless valid[t * valid_stride] != 0. f32 sum, one rounding." },
+  "w [cout, cin, kh, kw] ([cout, cin, kw, kh] with t_last). Each cu_seqlens segment (rows "
+  "cu/cu_div) is convolved on its own with zero padding `pad` at its edges; its output rows start "
+  "at cu/(cu_div*stride). With `valid`, input row t reads as zeros unless valid[t * valid_stride] "
+  "!= 0. f32 sum plus the optional bias `b`, one rounding; then `act` (none, gelu) rounded." },
+{ "conv2d_unfold", ARR(pConv2dUnfold), ARR(oConv2dUnfold),
+  "conv2d's receptive fields as rows: row (to, wo) holds, per input channel and kernel tap, what "
+  "conv2d multiplies that tap's weight by (zero in the padding and on masked rows), its columns "
+  "in the weight's order -- (ci, i, j), or (ci, j, i) with t_last -- so a GEMM against the weight "
+  "as [cout, cin*kh*kw] is the convolution. Segments, cu_div and valid as conv2d's." },
 { "conv1d_dw", ARR(pConv1dDw), ARR(oConv1dDw),
   "Causal depthwise convolution over time: y[t, c] = sum_j w[c, 0, j] * x[t - (k-1) + j, c], rows "
   "before the segment's start (cu/cu_div) read as zeros. f32 sum, one rounding." },
 { "rel_sinusoid", ARR(pRelSin), ARR(oRelSin),
   "Row d: sin(d * inv[i]) then cos(d * inv[i]) over n/2 timescales, inv[i] = exp(i * "
   "-log(max_timescale) / max(n/2 - 1, 1)), each step in f32, rounded once." },
+{ "seg_sinusoid", ARR(pSegSin), ARR(oSegSin),
+  "Row r of segment s (rows cu/cu_div) takes position p = (r - cu[s]/cu_div) mod period: sin(p * "
+  "inv[i]) then cos(p * inv[i]) over n/2 timescales, inv as rel_sinusoid's, each step in f32, "
+  "rounded once. Rows no segment covers are left alone." },
 { "attn_local_rel", ARR(pAttnLocalRel), ARR(oAttnLocalRel),
   "Local attention with a relative-position term (Gemma 4's audio): query i of a segment sees "
   "keys j with 0 <= i - j <= left (`right` 0). qf = q * head_dim^-0.5/ln2 * softplus(pds); logit "
@@ -840,8 +863,10 @@ static const RadOpSchema kSchemas[] = {
   "including this step's query rows. k_descale / v_descale are optional and apply to an fp8 "
   "cache. `scale` is not in docs/OPS.md and defaults to 1/sqrt(head_dim)." },
 { "attn_dense", ARR(pAttnDense), ARR(oAttnDense),
-  "Dense varlen attention over cu_seqlens segments. Nothing paged. `window` is attn_paged's rule "
-  "over a segment's positions: causal, i - j < window; non-causal, |i - j| < window; 0 none." },
+  "Dense varlen attention over cu_seqlens segments (rows cu/cu_div). Nothing paged. `window` is "
+  "attn_paged's rule over a segment's positions: causal, i - j < window; non-causal, |i - j| < "
+  "window; 0 none. `block` cuts a segment into blocks of that many rows from its start, each "
+  "attending within itself; 0 none." },
 { "kv_store", ARR(pKvStore), ARR(oKvStore),
   "Writes k and v into the paged cache at slot_mapping; a negative slot is skipped. The cache is "
   "INOUT rather than the OUT docs/OPS.md draws, because the op touches only the mapped slots." },
@@ -1109,10 +1134,16 @@ SIMPLE("ref_relu", "relu", "elem", "max(x, 0)", DT_FLOAT, ref_relu),
 SIMPLE("ref_clamp", "clamp", "elem", "x clamped to two weight scalars", DT_FLOAT, ref_clamp),
 SIMPLE("ref_conv2d", "conv2d", "elem", "segment-wise 2-D convolution, channels innermost",
        DT_FLOAT, ref_conv2d),
+SIMPLE("ref_conv2d_unfold", "conv2d_unfold", "elem",
+       "a convolution's receptive fields as rows, for a GEMM against its weight", DT_FLOAT,
+       ref_conv2d_unfold),
 SIMPLE("ref_conv1d_dw", "conv1d_dw", "elem", "segment-wise causal depthwise convolution",
        DT_FLOAT, ref_conv1d_dw),
 SIMPLE("ref_rel_sinusoid", "rel_sinusoid", "elem", "sinusoidal relative-position table", DT_FLOAT,
        ref_rel_sinusoid),
+SIMPLE("ref_seg_sinusoid", "seg_sinusoid", "elem",
+       "sinusoidal absolute positions, restarting every `period` rows of a segment", DT_FLOAT,
+       ref_seg_sinusoid),
 SIMPLE("ref_attn_local_rel", "attn_local_rel", "attn",
        "local attention with a relative-position term and a softcap", DT_FLOAT,
        ref_attn_local_rel),

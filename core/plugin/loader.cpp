@@ -223,6 +223,9 @@ int Registry::commit_(Staged& s, int order) {
          * model's format read off the chat template. */
         p.arch_chat_format = dl_fn<const RadChatFormat* (*)(const RadModelMeta*)>(
             s.handle, "rad_arch_chat_format");
+        /* AND HOW IT HEARS: a model with no speech route says nothing. */
+        p.arch_audio_format = dl_fn<const RadAudioFormat* (*)(const RadModelMeta*)>(
+            s.handle, "rad_arch_audio_format");
 
         /* One plugin implements one architecture id AT ONE QUANTISATION, and no two may claim the
          * same pair: the pair is what selects the plugin, so two claimants is a coin toss over

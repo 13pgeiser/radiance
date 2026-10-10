@@ -214,8 +214,10 @@ typedef struct RadBatch {
      * patches, which the core reads back after the pass.
      *
      * An AUDIO pass's patches are feature frames and its coordinates are 1-D: plane 0 the frame's
-     * index in its clip, plane 1 whether the frame is real (1) or the zero padding that makes the
-     * clip whole output rows (0), plane 2 the clip's real frames and plane 3 its staged ones.
+     * index in its clip, plane 1 whether the frame takes part in the convolution (1) or is staging
+     * the encoder reads as zero (0) -- for a clip staged whole, the zero padding that makes it
+     * whole output rows; for one staged a second at a time (Qwen3-ASR), the frames that align each
+     * second to whole rows -- plane 2 the clip's real frames and plane 3 its staged ones.
      *
      * Patches are grouped into SEGMENTS -- one per image, and one per temporal group of a video
      * -- and attention runs within a segment. `enc_coord` gives each patch its place in its

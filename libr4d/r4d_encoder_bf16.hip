@@ -293,15 +293,32 @@ __global__ __launch_bounds__(kThreads) void clamp_kernel(
 
 struct ConvGeom {
     int W, cin, cout, kh, kw, st, pad, cdiv, vst, Wo, S;
+    int tl;     /* the weight is [cout, cin, kw, kh]: time last */
+    int gelu;   /* the epilogue's activation */
 };
+
+// Kernel tap (i over time, j over width) of channel pair (co, ci), in either weight layout; the
+// next input channel is kh * kw further on in both.
+__device__ __forceinline__ size_t conv_w(const ConvGeom& g, int co, int ci, int i, int j) {
+    return g.tl ? (((size_t)co * g.cin + ci) * g.kw + j) * g.kh + i
+                : (((size_t)co * g.cin + ci) * g.kh + i) * g.kw + j;
+}
+
+// ref_conv2d's epilogue: the sum plus the bias, one rounding; gelu of THAT, a second rounding.
+__device__ __forceinline__ uint16_t conv_out(const ConvGeom& g, float acc,
+                                             const uint16_t* __restrict__ bias, int co) {
+    if (bias) acc += bf2f(bias[co]);
+    const uint16_t r = f32_to_bf16(acc);
+    return g.gelu ? f32_to_bf16(act_of<1>(bf2f(r))) : r;
+}
 
 // ref_conv2d. A workgroup an OUTPUT time row of the pass: it finds the segment whose output rows
 // hold it (a scan over cu_seqlens, which is a handful of entries), and a thread computes output
 // elements (width, channel) of that row. Rows no segment covers are left alone, as libref does.
 __global__ __launch_bounds__(kThreads) void conv2d_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const int* __restrict__ cu,
-    const int* __restrict__ valid, uint16_t* __restrict__ y, ConvGeom g, uint32_t x_ld,
-    uint32_t y_ld) {
+    const int* __restrict__ valid, const uint16_t* __restrict__ bias, uint16_t* __restrict__ y,
+    ConvGeom g, uint32_t x_ld, uint32_t y_ld) {
     const int r = (int)blockIdx.x;
     int t0 = -1, T = 0, to = 0;
     for (int s = 0; s < g.S; ++s) {
@@ -327,12 +344,47 @@ __global__ __launch_bounds__(kThreads) void conv2d_kernel(
                 const int wi = wo * g.st - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xr + (size_t)wi * g.cin;
-                const uint16_t* wv = w + (((size_t)co * g.cin) * g.kh + i) * g.kw + j;
+                const uint16_t* wv = w + conv_w(g, co, 0, i, j);
                 for (int ci = 0; ci < g.cin; ++ci)
                     acc += bf2f(xv[ci]) * bf2f(wv[(size_t)ci * g.kh * g.kw]);
             }
         }
-        y[(size_t)r * y_ld + e] = f32_to_bf16(acc);
+        y[(size_t)r * y_ld + e] = conv_out(g, acc, bias, co);
+    }
+}
+
+// ref_conv2d_unfold. A workgroup an OUTPUT time row, found as conv2d_kernel finds it, and a thread
+// a (wo, k) element of its Wo unfolded rows: the tap value conv2d would multiply weight column k
+// by, or zero in the padding and on a masked row. Columns in the weight's order, so the writes of
+// a row are consecutive.
+__global__ __launch_bounds__(kThreads) void conv2d_unfold_kernel(
+    const uint16_t* __restrict__ x, const int* __restrict__ cu, const int* __restrict__ valid,
+    uint16_t* __restrict__ y, ConvGeom g, uint32_t x_ld, uint32_t y_ld) {
+    const int r = (int)blockIdx.x;
+    int t0 = -1, T = 0, to = 0;
+    for (int s = 0; s < g.S; ++s) {
+        const int c0 = cu[s], c1 = cu[s + 1];
+        if (c0 % g.cdiv || c1 % g.cdiv || (c0 / g.cdiv) % g.st || c1 < c0) continue;
+        const int a = c0 / g.cdiv, Ts = c1 / g.cdiv - a;
+        if (Ts <= 0) continue;
+        const int To = (Ts + 2 * g.pad - g.kh) / g.st + 1, o0 = a / g.st;
+        if (r >= o0 && r < o0 + To) { t0 = a; T = Ts; to = r - o0; break; }
+    }
+    if (t0 < 0) return;
+    const int K = g.cin * g.kh * g.kw, nel = g.Wo * K;
+    for (int e = threadIdx.x; e < nel; e += kThreads) {
+        const int wo = e / K, k = e % K;
+        int ci, i, j;
+        if (g.tl) { i = k % g.kh; j = (k / g.kh) % g.kw; ci = k / (g.kh * g.kw); }
+        else      { j = k % g.kw; i = (k / g.kw) % g.kh; ci = k / (g.kh * g.kw); }
+        const int ti = to * g.st - g.pad + i, wi = wo * g.st - g.pad + j;
+        uint16_t v = 0;
+        if (ti >= 0 && ti < T && wi >= 0 && wi < g.W) {
+            const int tg = t0 + ti;
+            if (!valid || valid[(size_t)tg * g.vst] != 0)
+                v = x[(size_t)tg * x_ld + (size_t)wi * g.cin + ci];
+        }
+        y[((size_t)r * g.Wo + wo) * y_ld + k] = v;
     }
 }
 
@@ -349,8 +401,8 @@ constexpr int kConvWs   = 12288;    /* kw * cin * cout, one kernel row's weights
 
 __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const int* __restrict__ cu,
-    const int* __restrict__ valid, uint16_t* __restrict__ y, ConvGeom g, uint32_t x_ld,
-    uint32_t y_ld) {
+    const int* __restrict__ valid, const uint16_t* __restrict__ bias, uint16_t* __restrict__ y,
+    ConvGeom g, uint32_t x_ld, uint32_t y_ld) {
     __shared__ uint16_t xs[kConvXs];
     __shared__ uint16_t ws[kConvWs];
     const int r = (int)blockIdx.x;
@@ -379,7 +431,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
         for (int e = tid; e < nx; e += kThreads) xs[e] = xr[e];
         for (int e = tid; e < nw; e += kThreads) {
             const int co = e % g.cout, rest = e / g.cout, ci = rest % g.cin, j = rest / g.cin;
-            ws[e] = w[(((size_t)co * g.cin + ci) * g.kh + i) * g.kw + j];
+            ws[e] = w[conv_w(g, co, ci, i, j)];
         }
         __syncthreads();
         #pragma unroll
@@ -401,7 +453,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
     #pragma unroll
     for (int q = 0; q < kConvEpt; ++q) {
         const int e = tid + q * kThreads;
-        if (e < nel) y[(size_t)r * y_ld + e] = f32_to_bf16(acc[q]);
+        if (e < nel) y[(size_t)r * y_ld + e] = conv_out(g, acc[q], bias, e % g.cout);
     }
 }
 
@@ -439,6 +491,27 @@ __global__ __launch_bounds__(kThreads) void rel_sinusoid_kernel(
         const float ang = (float)d * inv;
         y[(size_t)d * y_ld + i] = f32_to_bf16(sinf(ang));
         y[(size_t)d * y_ld + h + i] = f32_to_bf16(cosf(ang));
+    }
+}
+
+// ref_seg_sinusoid: rel_sinusoid's table at position (r - segment start) mod period. A workgroup a
+// row; the row's segment is found by a scan over cu_seqlens (a handful of entries), and a row no
+// segment covers is left alone, as libref does.
+__global__ __launch_bounds__(kThreads) void seg_sinusoid_kernel(
+    const int* __restrict__ cu, uint16_t* __restrict__ y, uint32_t h, float inc, uint32_t y_ld,
+    int S, int cdiv, int period) {
+    const int r = (int)blockIdx.x;
+    int p = -1;
+    for (int s = 0; s < S; ++s) {
+        const int r0 = cu[s] / cdiv, r1 = cu[s + 1] / cdiv;
+        if (r >= r0 && r < r1) { p = (r - r0) % period; break; }
+    }
+    if (p < 0) return;
+    for (uint32_t i = threadIdx.x; i < h; i += kThreads) {
+        const float inv = expf((float)i * -inc);
+        const float ang = (float)p * inv;
+        y[(size_t)r * y_ld + i] = f32_to_bf16(sinf(ang));
+        y[(size_t)r * y_ld + h + i] = f32_to_bf16(cosf(ang));
     }
 }
 
@@ -622,8 +695,8 @@ extern "C" int r4d_clamp_bf16(long x, long lo, long hi, int b_f32, long y, int M
 
 /* `rows_out` is the output operand's rows: a workgroup each, every one a segment does not cover
  * returning at once. */
-extern "C" int r4d_conv2d_bf16(long x, long w, long cu, long valid, long y, int rows_out,
-                               const ConvGeom* g, int x_ld, int y_ld, long stream) {
+extern "C" int r4d_conv2d_bf16(long x, long w, long cu, long valid, long bias, long y,
+                               int rows_out, const ConvGeom* g, int x_ld, int y_ld, long stream) {
     if (!x || !w || !cu || !y || !g) return -1;
     if (rows_out <= 0 || g->Wo <= 0 || g->S <= 0) return -2;
     const bool lds = g->W * g->cin <= kConvXs && g->kw * g->cin * g->cout <= kConvWs &&
@@ -631,13 +704,24 @@ extern "C" int r4d_conv2d_bf16(long x, long w, long cu, long valid, long y, int 
     if (lds)
         hipLaunchKernelGGL(conv2d_lds_kernel, dim3((uint32_t)rows_out), dim3(kThreads), 0,
                            (hipStream_t)stream, (const uint16_t*)x, (const uint16_t*)w,
-                           (const int*)cu, (const int*)valid, (uint16_t*)y, *g, (uint32_t)x_ld,
-                           (uint32_t)y_ld);
+                           (const int*)cu, (const int*)valid, (const uint16_t*)bias, (uint16_t*)y,
+                           *g, (uint32_t)x_ld, (uint32_t)y_ld);
     else
         hipLaunchKernelGGL(conv2d_kernel, dim3((uint32_t)rows_out), dim3(kThreads), 0,
                            (hipStream_t)stream, (const uint16_t*)x, (const uint16_t*)w,
-                           (const int*)cu, (const int*)valid, (uint16_t*)y, *g, (uint32_t)x_ld,
-                           (uint32_t)y_ld);
+                           (const int*)cu, (const int*)valid, (const uint16_t*)bias, (uint16_t*)y,
+                           *g, (uint32_t)x_ld, (uint32_t)y_ld);
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+/* `rows_out` is the output's TIME rows -- the operand's rows over Wo -- a workgroup each. */
+extern "C" int r4d_conv2d_unfold_bf16(long x, long cu, long valid, long y, int rows_out,
+                                      const ConvGeom* g, int x_ld, int y_ld, long stream) {
+    if (!x || !cu || !y || !g) return -1;
+    if (rows_out <= 0 || g->Wo <= 0 || g->S <= 0) return -2;
+    hipLaunchKernelGGL(conv2d_unfold_kernel, dim3((uint32_t)rows_out), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const uint16_t*)x, (const int*)cu,
+                       (const int*)valid, (uint16_t*)y, *g, (uint32_t)x_ld, (uint32_t)y_ld);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -661,6 +745,18 @@ extern "C" int r4d_rel_sinusoid_bf16(long y, int rows, int n, double max_timesca
     const float inc = (float)(std::log(max_timescale / 1.0) / (double)(h - 1 > 1 ? h - 1 : 1));
     hipLaunchKernelGGL(rel_sinusoid_kernel, dim3((uint32_t)rows), dim3(kThreads), 0,
                        (hipStream_t)stream, (uint16_t*)y, (uint32_t)h, inc, (uint32_t)y_ld);
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r4d_seg_sinusoid_bf16(long cu, int S, long y, int rows, int n, int period, int cdiv,
+                                     double max_timescale, int y_ld, long stream) {
+    if (!cu || !y) return -1;
+    if (rows <= 0 || n <= 0 || (n & 1) || period <= 0 || cdiv <= 0 || S <= 0) return -2;
+    const int h = n / 2;
+    const float inc = (float)(std::log(max_timescale / 1.0) / (double)(h - 1 > 1 ? h - 1 : 1));
+    hipLaunchKernelGGL(seg_sinusoid_kernel, dim3((uint32_t)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const int*)cu, (uint16_t*)y, (uint32_t)h, inc,
+                       (uint32_t)y_ld, S, cdiv, period);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -906,11 +1002,13 @@ extern "C" int r4d_rad_conv2d(const RadArgs* a, RadStream s) {
     const RadTensor* Wt = r4d_opt(a, 1);
     const RadTensor* cu = r4d_opt(a, 2);
     const RadTensor* V  = r4d_opt(a, 3);
-    const RadTensor* Y  = r4d_opt(a, 4);
+    const RadTensor* B  = r4d_opt(a, 4);
+    const RadTensor* Y  = r4d_opt(a, 5);
     if (!X || !Wt || !cu || !Y) return R4D_NO(RAD_E_INVAL);
     R4D_NEED(dt_bf16(X));
     R4D_NEED(dt_bf16(Wt));
     R4D_NEED(dt_bf16(Y));
+    if (B && (dt_bf16(B) != RAD_OK || !r4d_contig(B))) return R4D_NO(RAD_E_DTYPE);
     if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
     if (V && (V->dtype != RAD_I32 || !r4d_contig(V))) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(Wt)) return R4D_NO(RAD_E_STRIDE);
@@ -924,6 +1022,11 @@ extern "C" int r4d_rad_conv2d(const RadArgs* a, RadStream s) {
     g.pad = (int)r4d_geti_or(a, "pad", 0);
     g.cdiv = (int)r4d_geti_or(a, "cu_div", 1);
     g.vst = (int)r4d_geti_or(a, "valid_stride", 1);
+    g.tl = r4d_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
+    const char* act = r4d_gets(a, "act");
+    if (!act) act = "none";
+    g.gelu = !std::strcmp(act, "gelu") ? 1 : 0;
+    if (!g.gelu && std::strcmp(act, "none")) return R4D_NO(RAD_E_UNSUPPORTED);
     if (g.W <= 0 || g.cin <= 0 || g.cout <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.pad < 0 ||
         g.cdiv <= 0 || g.vst <= 0)
         return R4D_NO(RAD_E_SHAPE);
@@ -931,14 +1034,52 @@ extern "C" int r4d_rad_conv2d(const RadArgs* a, RadStream s) {
     g.S = (int)(r4d_numel(cu) - 1);
     if (g.Wo <= 0 || r4d_numel(Wt) < (long long)g.cout * g.cin * g.kh * g.kw)
         return R4D_NO(RAD_E_SHAPE);
+    if (B && r4d_numel(B) < g.cout) return R4D_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;
     const long long x_ld = r4d_rows_pitch(X, (long long)g.W * g.cin, &Mx);
     const long long y_ld = r4d_rows_pitch(Y, (long long)g.Wo * g.cout, &My);
     if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (Mx <= 0 || My <= 0) return R4D_NO(RAD_E_SHAPE);
     return r4d_conv2d_bf16(r4d_addr(X), r4d_addr(Wt), r4d_addr(cu), V ? r4d_addr(V) : 0,
-                           r4d_addr(Y), (int)My, &g, (int)x_ld, (int)y_ld,
+                           B ? r4d_addr(B) : 0, r4d_addr(Y), (int)My, &g, (int)x_ld, (int)y_ld,
                            (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int r4d_rad_conv2d_unfold(const RadArgs* a, RadStream s) {
+    const RadTensor* X  = r4d_opt(a, 0);
+    const RadTensor* cu = r4d_opt(a, 1);
+    const RadTensor* V  = r4d_opt(a, 2);
+    const RadTensor* Y  = r4d_opt(a, 3);
+    if (!X || !cu || !Y) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_bf16(X));
+    R4D_NEED(dt_bf16(Y));
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    if (V && (V->dtype != RAD_I32 || !r4d_contig(V))) return R4D_NO(RAD_E_DTYPE);
+    ConvGeom g{};
+    g.W = (int)r4d_geti_or(a, "width", 0);
+    g.cin = (int)r4d_geti_or(a, "cin", 0);
+    g.cout = 1;
+    g.kh = (int)r4d_geti_or(a, "kh", 0);
+    g.kw = (int)r4d_geti_or(a, "kw", 0);
+    g.st = (int)r4d_geti_or(a, "stride", 1);
+    g.pad = (int)r4d_geti_or(a, "pad", 0);
+    g.cdiv = (int)r4d_geti_or(a, "cu_div", 1);
+    g.vst = (int)r4d_geti_or(a, "valid_stride", 1);
+    g.tl = r4d_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
+    if (g.W <= 0 || g.cin <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.pad < 0 ||
+        g.cdiv <= 0 || g.vst <= 0)
+        return R4D_NO(RAD_E_SHAPE);
+    g.Wo = (g.W + 2 * g.pad - g.kw) / g.st + 1;
+    g.S = (int)(r4d_numel(cu) - 1);
+    if (g.Wo <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long Mx = 0, My = 0;
+    const long long x_ld = r4d_rows_pitch(X, (long long)g.W * g.cin, &Mx);
+    const long long y_ld = r4d_rows_pitch(Y, (long long)g.cin * g.kh * g.kw, &My);
+    if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (Mx <= 0 || My <= 0 || My % g.Wo) return R4D_NO(RAD_E_SHAPE);
+    return r4d_conv2d_unfold_bf16(r4d_addr(X), r4d_addr(cu), V ? r4d_addr(V) : 0, r4d_addr(Y),
+                                  (int)(My / g.Wo), &g, (int)x_ld, (int)y_ld,
+                                  (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int r4d_rad_conv1d_dw(const RadArgs* a, RadStream s) {
@@ -979,6 +1120,25 @@ extern "C" int r4d_rad_rel_sinusoid(const RadArgs* a, RadStream s) {
      * that is not a float is rounded in both. */
     const double mt = (double)(float)r4d_getf(a, "max_timescale", 10000.0);
     return r4d_rel_sinusoid_bf16(r4d_addr(Y), (int)M, (int)n, mt, (int)y_ld,
+                                 (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int r4d_rad_seg_sinusoid(const RadArgs* a, RadStream s) {
+    const RadTensor* cu = r4d_opt(a, 0);
+    const RadTensor* Y  = r4d_opt(a, 1);
+    if (!cu || !Y) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_bf16(Y));
+    if (cu->dtype != RAD_I32 || !r4d_contig(cu) || r4d_numel(cu) < 2) return R4D_NO(RAD_E_SHAPE);
+    const long long n = r4d_geti_or(a, "n", 0), period = r4d_geti_or(a, "period", 0);
+    const long long cdiv = r4d_geti_or(a, "cu_div", 1);
+    if (n <= 0 || (n & 1) || period <= 0 || cdiv <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0;
+    const long long y_ld = r4d_rows_pitch(Y, n, &M);
+    if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    const double mt = (double)(float)r4d_getf(a, "max_timescale", 10000.0);
+    return r4d_seg_sinusoid_bf16(r4d_addr(cu), (int)(r4d_numel(cu) - 1), r4d_addr(Y), (int)M,
+                                 (int)n, (int)period, (int)cdiv, mt, (int)y_ld,
                                  (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 

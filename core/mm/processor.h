@@ -92,35 +92,72 @@ struct VisionConfig {
     int from_meta(const RadModelMeta& m, std::string* why);
 };
 
-/* WHAT AN AUDIO CLIP BECOMES: Gemma 4's feature extractor (Gemma4AudioFeatureExtractor), read
- * from the container's `preprocessor.*` (the checkpoint's preprocessor_config.json) and its
- * audio_config. The samples are mono at `rate`, cut at `max_samples`; `frame_length / 2` zeros go
- * in front; frame i is samples [i * hop, i * hop + frame_length) of that, pre-emphasised when the
- * config says so, times a periodic Hann window, through a `fft`-point real FFT; its magnitudes go
- * through an HTK mel bank (no area normalisation) and log(x + mel_floor), optionally standardised
- * per bin. A frame is real when its last sample is a real one -- the reference's mask -- so a clip
- * of n samples has floor((n - frame_length / 2 - 1) / hop) + 1 real frames and the reference's
- * output keeps ceil(real / merge) rows of it: that many placeholders, between <boa> and <eoa>.
- * The staged patches are the real frames then zero frames to a whole number of rows -- equal, for
- * every row the reference keeps, to the frames past the end the reference zeroes. */
+/* THE AUDIO FEATURE EXTRACTOR FAMILY, from the container's audio_config.model_type. The two
+ * differ in the spectrogram and in how a clip's frames are laid out for the encoder; the Item
+ * they produce and everything after it is shared.
+ *
+ *   Gemma4    Gemma4AudioFeatureExtractor: a frame_length / 2 zero lead, a periodic Hann window
+ *             through an fft-point FFT, magnitudes through an HTK mel bank, log(x + mel_floor).
+ *             The clip's real frames, then zero frames to whole output rows.
+ *
+ *   Qwen3ASR  Qwen3ASRFeatureExtractor, which is Whisper's: a clip shorter than `min_samples` is
+ *             zero-padded to it; frames are torch.stft's, centred with a REFLECTED n_fft / 2 at
+ *             each end, a periodic Hann window and power spectra, the last frame dropped -- so n
+ *             samples are n / hop frames; a Slaney mel bank with Slaney area normalisation;
+ *             log10(max(x, 1e-10)), floored at the clip's maximum less 8, then (x + 4) / 4.
+ *             The encoder convolves each `chunk` frames (one second) ON ITS OWN, each padded with
+ *             zero frames to a whole chunk, and keeps `chunk_rows(L)` rows of a chunk of L real
+ *             frames -- three stride-2 convolutions' worth. So a chunk is staged as
+ *             merge * chunk_rows(L) frames: its real frames, the zero frames the reference pads
+ *             it with, and -- only where that is more than a chunk, for a whole one -- frames
+ *             past the chunk the encoder must read as zero. Plane 1 of the coordinates marks
+ *             those (RadBatch::enc_coord), which is what keeps one chunk's convolution from seeing
+ *             the next; every row the encoder writes is a row the reference keeps. */
+enum class AudioFamily { Gemma4, Qwen3ASR };
+
+/* WHAT AN AUDIO CLIP BECOMES (AudioFamily says which extractor), read from the container: Gemma
+ * 4's framing from `preprocessor.*` (preprocessor_config.json), Qwen3-ASR's from
+ * `processor.feature_extractor.*` (processor_config.json), and the encoder's own from
+ * audio_config. For Gemma 4 the samples are mono at `rate`, cut at `max_samples`;
+ * `frame_length / 2` zeros go in front; frame i is samples [i * hop, i * hop + frame_length) of
+ * that, pre-emphasised when the config says so, times a periodic Hann window, through a
+ * `fft`-point real FFT; its magnitudes go through an HTK mel bank (no area normalisation) and
+ * log(x + mel_floor), optionally standardised per bin. A frame is real when its last sample is a
+ * real one -- the reference's mask -- so a clip of n samples has floor((n - frame_length / 2 - 1)
+ * / hop) + 1 real frames and the reference's output keeps ceil(real / merge) rows of it: that many
+ * placeholders, between <boa> and <eoa>. The staged patches are the real frames then zero frames
+ * to a whole number of rows -- equal, for every row the reference keeps, to the frames past the
+ * end the reference zeroes. */
 struct AudioConfig {
+    AudioFamily family = AudioFamily::Gemma4;
     int32_t rate = 0, frame_length = 0, hop = 0, fft = 0, n_mels = 0;
     double  min_freq = 0.0, max_freq = 0.0, mel_floor = 0.0;
     double  preemphasis = 0.0, input_scale = 1.0;
     bool    preemphasis_htk = true;
     std::vector<double> bin_mean, bin_std;      /* empty: no per-bin standardisation */
-    /* The longest clip in samples: Gemma 4's extractor truncates at 480000 (30 s at 16 kHz). */
+    /* The longest clip in samples: Gemma 4's extractor truncates at 480000 (30 s at 16 kHz).
+     * Qwen3-ASR's does not truncate, and its longest clip is what one encoder pass holds. */
     int64_t max_samples = 0;
+    /* Qwen3ASR: a shorter clip is zero-padded to this many samples first (the reference's
+     * min_length); the frames the encoder convolves on their own (2 * n_window). */
+    int64_t min_samples = 0;
+    int32_t chunk = 0;
     int32_t tok_audio = -1, tok_start = -1, tok_end = -1;
 
     /* THE ENCODER'S: frames an output row, and the most frames a pass carries. */
     int32_t merge = 0;
     int64_t max_frames = 0;
 
-    /* Read from the container; refuses one that states no Gemma 4 audio tower. */
+    /* Read from the container; refuses one that states no audio tower this processor knows.
+     * Qwen3-ASR's config names no token around its placeholders, so tok_start and tok_end stay
+     * -1 for the caller to resolve (the architecture plugin spells them; see
+     * RadAudioFormat::audio_open). */
     int from_meta(const RadModelMeta& m, std::string* why);
     /* The real frames of an n-sample clip. */
     int64_t real_frames(int64_t n_samples) const;
+    /* Qwen3ASR: the encoder rows a chunk of `frames` real frames keeps -- three convolutions of
+     * kernel 3, stride 2 and padding 1, so a whole chunk of 100 is 13. */
+    static int64_t chunk_rows(int64_t frames);
 };
 
 /* One media part after processing: its patches, its place in the prompt's token stream, and --
@@ -139,6 +176,10 @@ struct Item {
     /* An audio clip's REAL feature frames; the rest of its `grid_h` are the zero frames that make
      * it whole output rows. 0 for a picture or a video. */
     int32_t valid = 0;
+    /* An audio clip staged in CHUNKS (AudioFamily::Qwen3ASR): each chunk but the last is
+     * `chunk_staged` frames of which the first `chunk_read` take part in the convolution and the
+     * rest read as zero. 0 for a clip staged whole. */
+    int32_t chunk_staged = 0, chunk_read = 0;
     int64_t n_rows() const { return (int64_t)n_seg * seg_rows; }
 
     /* THE TOKENS THAT REPLACE THE MEDIA MARKER, and where in them each segment's run of
@@ -262,11 +303,15 @@ private:
     VisionConfig cfg_{};
     AudioConfig  acfg_{};
     bool         audio_on_ = false;
+    int audio_qwen3asr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                       std::string* why) const;
+
     std::vector<float>  hann_;          /* the window, float32 as the reference stores it */
     std::vector<double> mel_;           /* [n_mels, fft/2 + 1]: filter b's weight on bin k */
     std::vector<int32_t> mel_lo_, mel_hi_;  /* filter b's nonzero bins, [lo, hi) */
     std::vector<double> tw_re_, tw_im_;     /* exp(-2 pi i k / fft), k < fft/2 */
     std::vector<int32_t> brev_;             /* the FFT's bit-reversal permutation */
+    std::vector<int32_t> radix_;            /* a non-power-of-two FFT's factors, smallest first */
     std::function<std::vector<int32_t>(const std::string&)> encode_text_;
 };
 

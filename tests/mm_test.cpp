@@ -409,4 +409,96 @@ TEST(the_audio_front_end_is_the_references) {
     CHECK_EQ(it->expand.size(), (size_t)2);
 }
 
+/* QWEN3-ASR'S FRONT END IS THE REFERENCE'S, AND ITS CHUNKS ARE STAGED APART. Qwen3ASRFeatureExtractor
+ * (transformers 5.18) on the same two-tone signal: 23456 samples are 146 real frames, one whole
+ * chunk of 100 and one of 46, which the encoder keeps 13 and 6 rows of -- so 19 placeholders and
+ * 104 + 48 staged frames, the whole chunk's last four read as zero. 3000 samples are zero-padded to
+ * the extractor's 8000 first: 50 frames, 7 rows, and the padding's frames sit at the clip's floor
+ * (its maximum less 8, then (x + 4) / 4). */
+TEST(the_qwen3_asr_front_end_is_the_references) {
+    mm::AudioConfig c;
+    c.family = mm::AudioFamily::Qwen3ASR;
+    c.rate = 16000; c.frame_length = 400; c.hop = 160; c.fft = 400; c.n_mels = 128;
+    c.min_freq = 0.0; c.max_freq = 8000.0; c.min_samples = 8000; c.chunk = 100;
+    c.tok_audio = 151676; c.tok_start = 151669; c.tok_end = 151670;
+    c.merge = 8; c.max_frames = 3120;
+    mm::Processor p;
+    CHECK_EQ(p.init_audio(c), RAD_OK);
+    CHECK_EQ(p.audio_config().max_samples, (int64_t)480000);
+    auto tone = [](int n) {
+        std::vector<float> x((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            const float t = (float)i / 16000.0f;
+            x[(size_t)i] = 0.5f * std::sin(2.0f * 3.14159265358979f * 440.0f * t) +
+                           0.25f * std::sin(2.0f * 3.14159265358979f * 3000.0f * t);
+        }
+        return x;
+    };
+    struct Want { int frame, bin; float v; };
+    auto staged_at = [](int frame) { return (frame / 100) * 104 + frame % 100; };
+    std::shared_ptr<mm::Item> it;
+    std::string why;
+
+    CHECK_EQ(p.audio_from(tone(23456), &it, &why), RAD_OK);
+    CHECK(it != nullptr);
+    if (!it) return;
+    CHECK_EQ(it->valid, 146);
+    CHECK_EQ(it->seg_rows, 19);
+    CHECK_EQ(it->grid_h, 152);
+    CHECK_EQ(it->n_seg, 1);
+    CHECK_EQ(it->expand.size(), (size_t)21);
+    CHECK_EQ(it->expand.front(), 151669);
+    CHECK_EQ(it->expand[1], 151676);
+    CHECK_EQ(it->expand.back(), 151670);
+    const Want want[] = { { 0, 18, 0.7657754421234131f }, { 1, 18, 1.4826123714447021f },
+                          { 50, 17, 1.3374924659729004f }, { 50, 18, 1.4853556156158447f },
+                          { 50, 88, 1.16568124294281f }, { 99, 88, 1.1656821966171265f },
+                          { 100, 18, 1.485356092453003f }, { 145, 18, 1.485353708267212f },
+                          { 145, 89, -0.5146430730819702f }, { 144, 19, 1.2752504348754883f },
+                          { 70, 0, -0.5146430730819702f } };
+    for (const Want& w : want) {
+        const float got = rad_bf16_to_f32(it->pixels[(size_t)(staged_at(w.frame) * 128 + w.bin)]);
+        CHECK_NEAR(got, w.v, 0.008f * std::max(1.0f, std::fabs(w.v)));
+    }
+    /* The whole chunk's alignment frames are zeros and read as zero; the next chunk reads from its
+     * first frame; the last chunk's padding past its 46 real frames is the reference's zeros. */
+    for (int f = 100; f < 104; ++f)
+        for (int b = 0; b < 128; ++b) CHECK_EQ(it->pixels[(size_t)(f * 128 + b)], 0);
+    std::vector<int32_t> planes(4 * 152);
+    it->coords(0, 152, planes.data());
+    for (int f = 0; f < 152; ++f) {
+        CHECK_EQ(planes[(size_t)f], f);
+        CHECK_EQ(planes[(size_t)(152 + f)], (f >= 100 && f < 104) ? 0 : 1);
+        CHECK_EQ(planes[(size_t)(2 * 152 + f)], 146);
+        CHECK_EQ(planes[(size_t)(3 * 152 + f)], 152);
+    }
+    for (int f = 104 + 46; f < 152; ++f) CHECK_EQ(it->pixels[(size_t)(f * 128 + 18)], 0);
+
+    CHECK_EQ(p.audio_from(tone(3000), &it, &why), RAD_OK);
+    CHECK_EQ(it->valid, 50);
+    CHECK_EQ(it->seg_rows, 7);
+    CHECK_EQ(it->grid_h, 56);
+    const Want short_want[] = { { 0, 18, 0.7657754421234131f }, { 1, 18, 1.4826123714447021f },
+                                { 49, 18, -0.5146448612213135f }, { 49, 89, -0.5146448612213135f },
+                                { 48, 19, -0.5146448612213135f } };
+    for (const Want& w : short_want) {
+        const float got = rad_bf16_to_f32(it->pixels[(size_t)(w.frame * 128 + w.bin)]);
+        CHECK_NEAR(got, w.v, 0.008f * std::max(1.0f, std::fabs(w.v)));
+    }
+    /* Longer than one pass is refused, not cut: the reference does not truncate. */
+    CHECK_EQ(p.audio_from(std::vector<float>(480001, 0.0f), &it, &why), RAD_E_INVAL);
+    CHECK(why.find("longer than one audio encoder pass") != std::string::npos);
+}
+
+/* A WHOLE CHUNK KEEPS 13 ROWS: three convolutions of kernel 3, stride 2, padding 1 -- and the
+ * chunk shorter than that keeps what the reference's _post_cnn_length gives it. */
+TEST(a_chunk_keeps_the_rows_three_convolutions_leave) {
+    CHECK_EQ(mm::AudioConfig::chunk_rows(100), 13);
+    CHECK_EQ(mm::AudioConfig::chunk_rows(97), 13);
+    CHECK_EQ(mm::AudioConfig::chunk_rows(96), 12);
+    CHECK_EQ(mm::AudioConfig::chunk_rows(46), 6);
+    CHECK_EQ(mm::AudioConfig::chunk_rows(1), 1);
+    CHECK_EQ(mm::AudioConfig::chunk_rows(0), 0);
+}
+
 RAD_TEST_MAIN()

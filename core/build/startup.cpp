@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
@@ -277,6 +278,21 @@ const RadChatFormat* rad_tools_chat_format(const LoadedPlugins& lp, const RadMod
     const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
     if (!ap || !ap->arch_chat_format) return nullptr;
     return ap->arch_chat_format(&meta);
+}
+
+const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& lp, const RadModelMeta& meta) {
+    const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
+    if (!ap || !ap->arch_audio_format) return nullptr;
+    const RadAudioFormat* f = ap->arch_audio_format(&meta);
+    if (!f) return nullptr;
+    /* THE PLUGIN'S STRUCT MAY BE OLDER THAN OURS: copied into a zeroed one of the size it says it
+     * is, so a field it predates reads as null (rad_builder.h). */
+    static thread_local RadAudioFormat copy;
+    copy = RadAudioFormat{};
+    const size_t n = f->struct_size < sizeof copy ? f->struct_size : sizeof copy;
+    std::memcpy(&copy, f, n);
+    copy.struct_size = (uint32_t)sizeof copy;
+    return &copy;
 }
 
 WeightSourceFn rad_container_sources(const RadFile& f) {

@@ -1185,6 +1185,7 @@ for a model that takes no images or video.
 | `POST /v1/chat/completions` | chat, with tools, reasoning and streaming |
 | `POST /v1/completions` | raw text completion |
 | `POST /v1/embeddings` | needs a model with an embedding head, else 501 |
+| `POST /v1/audio/transcriptions` | OpenAI's speech to text, for a model whose plugin transcribes (Qwen3-ASR), else 501 — §5.12 |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, for Claude Code and the Anthropic SDKs — §5.9 |
 | `POST /v1/responses`, `POST /v1/responses/input_tokens` | OpenAI's Responses API, for Codex and the OpenAI SDKs' `responses` client — §5.9 |
 | `POST /completion`, `/completions`, `POST /infill` | llama-server's native completion and fill-in-the-middle, for llama.vim, llama.vscode and the clients built on llama-server's own API — §5.9 |
@@ -1647,6 +1648,47 @@ agrees to float rounding.
 **Where llama-server differs:** `logprobs: true` without `top_logprobs` returns 20 alternatives
 there and none here, which is OpenAI's default. The values themselves agree with llama-server's to
 bf16 rounding (within 0.1 on Qwen3.5-0.8B, sampled tokens far down the tail included).
+
+### 5.12 Speech to text
+
+A model whose architecture plugin says how it transcribes -- Qwen3-ASR, served as its checkpoint
+ships -- answers OpenAI's `POST /v1/audio/transcriptions`:
+
+```sh
+radiance --model ~/models/Qwen/Qwen3-ASR-1.7B-hf
+
+curl -s http://localhost:8000/v1/audio/transcriptions \
+  -F file=@meeting.wav -F model=qwen3-asr                    # {"text": "...", "usage": {...}}
+curl -s http://localhost:8000/v1/audio/transcriptions \
+  -F file=@clip.mp3 -F language=en -F response_format=text    # the transcript, as plain text
+curl -sN http://localhost:8000/v1/audio/transcriptions \
+  -F file=@clip.flac -F stream=true                           # transcript.text.delta events
+```
+
+The form is OpenAI's: `file` (wav, mp3, flac, ogg, opus, m4a, aac, webm or aiff), `model`,
+`language`, `prompt`, `response_format` and `stream`.
+
+- **`language`** is an ISO 639-1 code or a name the model knows (`en`, `English`); it forces the
+  language, and without it the model says which it heard -- `verbose_json` reports it. A language
+  the model does not know is a 400 that lists the ones it does.
+- **`prompt`** is context for the recognition -- a name, a domain's words -- read as plain text, so
+  no part of it can be taken for one of the model's control tokens.
+- **`response_format`** is `json` (`text` and token `usage`), `text`, or `verbose_json`, which adds
+  the language, the duration and one segment a clip, each with its start and end in seconds. `srt`
+  and `vtt` are refused, and so are word timestamps.
+- **`stream=true`** sends `transcript.text.delta` events as the transcript is written, then one
+  `transcript.text.done` with the whole text and the usage.
+- **`temperature`** must be 0 or absent: the decode is greedy, as the model's reference is.
+
+**A recording longer than one encoder pass -- 30 seconds for Qwen3-ASR -- is cut into clips,** each
+ending at the quietest 100 ms of the last five seconds before the pass would be full, so the cuts
+land in pauses. The clips run together, a few at a time, and their transcripts are joined with a
+space. A request takes up to an hour of audio.
+
+The same model answers `/v1/chat/completions` with an `input_audio` part through a chat template
+that renders the part's marker where the audio goes (`--override-chat-template`); the checkpoint's
+own template renders audio only for content parts of type `audio`, which this server does not hand
+it.
 
 ## 6. Operate it
 

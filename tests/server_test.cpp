@@ -3975,4 +3975,243 @@ TEST(the_messages_api_names_the_requested_model) {
     f.sched.join_all();
 }
 
+/* ================================================================== speech: /v1/audio/transcriptions */
+
+/* The audio side: the "file" is its own samples, one byte a sample -- 0 silence, anything else a
+ * tone -- and every clip handed to prepare_audio is recorded. */
+struct FakeAudio : IMultimodal {
+    int64_t max_clip = 16000;
+    std::vector<int64_t> clips;
+    bool accepts(MediaKind k) const override { return k == MediaKind::Audio; }
+    int prepare(MediaKind, const std::vector<uint8_t>&, const MediaOpts&,
+                std::shared_ptr<mm::Item>*, std::string* why) override {
+        if (why) *why = "not this way";
+        return RAD_E_UNSUPPORTED;
+    }
+    int32_t audio_rate() const override { return 16000; }
+    int64_t audio_max_samples() const override { return max_clip; }
+    int decode_audio(const std::vector<uint8_t>& bytes, int64_t max_samples,
+                     std::vector<float>* out, std::string* why) override {
+        out->clear();
+        for (size_t i = 0; i < bytes.size(); ++i) out->push_back(bytes[i] ? (i & 1 ? 0.5f : -0.5f) : 0.0f);
+        if ((int64_t)out->size() > max_samples) { if (why) *why = "too long"; return RAD_E_INVAL; }
+        return RAD_OK;
+    }
+    int prepare_audio(const std::vector<float>& samples, std::shared_ptr<mm::Item>* out,
+                      std::string*) override {
+        clips.push_back((int64_t)samples.size());
+        auto it = std::make_shared<mm::Item>();
+        it->expand = { 7, 7, 7 };
+        *out = std::move(it);
+        return RAD_OK;
+    }
+};
+
+/* A model that transcribes, in a format of the test's own: the reply names its language as
+ * "lang <Name>" before "<t>", unless the request forced one. */
+struct SpeechRig {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeAudio     audio;
+    SpeechFormat  fmt;
+    std::unique_ptr<Server> srv;
+    explicit SpeechRig(bool transcribes = true) {
+        fmt.transcribe_prompt = transcribes ? "<s>{context}|{audio}|{language}" : "";
+        fmt.language_prompt = "lang {language}<t>";
+        fmt.transcript_open = "<t>";
+        fmt.language_lead = "lang ";
+        fmt.languages = { { "en", "English" }, { "zh", "Chinese" } };
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.mm = &audio;
+        d.speech = &fmt;
+        ServerOptions o;
+        o.model_id = "asr-model";
+        o.max_seqs = 4;
+        srv.reset(new Server(d, o));
+    }
+    ~SpeechRig() {
+        sched.join_all();
+        srv.reset();
+    }
+    HttpResponse post(std::vector<FormPart> form) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/audio/transcriptions";
+        q.form = std::move(form);
+        return srv->router().dispatch(std::move(q));
+    }
+};
+
+static FormPart field(const char* name, const std::string& v) { return { name, "", "", v }; }
+static FormPart audio_file(const std::string& bytes) { return { "file", "a.wav", "audio/wav", bytes }; }
+static std::string tone(size_t n) { return std::string(n, '\x01'); }
+
+/* THE REPLY IS READ AS THE MODEL'S FORMAT SAYS: the language it named before the opener, the
+ * transcript after it -- and the request decoded greedily. */
+TEST(a_transcription_reads_the_language_and_the_transcript_out_of_the_reply) {
+    SpeechRig r;
+    r.sched.reply = "lang English<t> hello there";
+    HttpResponse res = r.post({ audio_file(tone(8000)), field("model", "asr-model") });
+    CHECK_EQ(res.status, 200);
+    json j = json::parse(res.body);
+    CHECK_EQ(j["text"].get<std::string>(), std::string("hello there"));
+    CHECK_EQ(j["usage"]["type"].get<std::string>(), std::string("tokens"));
+    CHECK_EQ(j["usage"]["output_tokens"].get<int>(), (int)r.sched.reply.size());
+    CHECK(r.sched.last_sp.greedy());
+
+    res = r.post({ audio_file(tone(8000)), field("response_format", "verbose_json") });
+    CHECK_EQ(res.status, 200);
+    j = json::parse(res.body);
+    CHECK_EQ(j["task"].get<std::string>(), std::string("transcribe"));
+    CHECK_EQ(j["language"].get<std::string>(), std::string("english"));
+    CHECK_NEAR(j["duration"].get<double>(), 0.5, 1e-9);
+    CHECK_EQ((int)j["segments"].size(), 1);
+    CHECK_EQ(j["segments"][0]["text"].get<std::string>(), std::string("hello there"));
+
+    res = r.post({ audio_file(tone(8000)), field("response_format", "text") });
+    CHECK_EQ(res.status, 200);
+    CHECK_EQ(res.body, std::string("hello there\n"));
+}
+
+/* A FORCED LANGUAGE is the model's own name for it, from a code or a name; the reply is then the
+ * transcript alone. */
+TEST(a_forced_language_is_named_as_the_model_names_it) {
+    SpeechRig r;
+    r.sched.reply = " ni hao ";
+    HttpResponse res = r.post({ audio_file(tone(8000)), field("language", "zh"),
+                                field("response_format", "verbose_json") });
+    CHECK_EQ(res.status, 200);
+    json j = json::parse(res.body);
+    CHECK_EQ(j["text"].get<std::string>(), std::string("ni hao"));
+    CHECK_EQ(j["language"].get<std::string>(), std::string("chinese"));
+    res = r.post({ audio_file(tone(8000)), field("language", "ENGLISH") });
+    CHECK_EQ(res.status, 200);
+}
+
+/* WHAT THE ROUTE CANNOT SERVE IS REFUSED BY NAME. */
+TEST(a_transcription_it_cannot_serve_is_refused_by_name) {
+    SpeechRig r;
+    CHECK_EQ(r.post({}).status, 400);
+    CHECK_EQ(r.post({ field("model", "asr-model") }).status, 400);
+    HttpResponse res = r.post({ audio_file(tone(800)), field("language", "xx") });
+    CHECK_EQ(res.status, 400);
+    CHECK(has(res.body, "en, zh"));
+    CHECK_EQ(r.post({ audio_file(tone(800)), field("response_format", "srt") }).status, 400);
+    CHECK_EQ(r.post({ audio_file(tone(800)), field("temperature", "0.7") }).status, 400);
+    CHECK_EQ(r.post({ audio_file(tone(800)), field("temperature", "0") }).status, 200);
+    CHECK_EQ(r.post({ audio_file(tone(800)), field("timestamp_granularities[]", "word") }).status,
+             400);
+    CHECK_EQ(r.post({ audio_file(tone(800)), field("stream", "maybe") }).status, 400);
+
+    SpeechRig deaf(/*transcribes=*/false);
+    CHECK_EQ(deaf.post({ audio_file(tone(800)) }).status, 501);
+}
+
+/* A LONG RECORDING IS CUT AT ITS PAUSES into clips one pass each, and their transcripts are
+ * joined. Clips of at most a second here: the cuts fall in the two silences, and the verbose
+ * segments say where. */
+TEST(a_long_recording_is_cut_at_its_pauses_and_joined) {
+    SpeechRig r;
+    r.sched.reply = "lang English<t>hi";
+    std::string pcm = tone(40000);
+    for (size_t i = 13500; i < 14500; ++i) pcm[i] = 0;
+    for (size_t i = 26500; i < 27500; ++i) pcm[i] = 0;
+    HttpResponse res = r.post({ audio_file(pcm), field("response_format", "verbose_json") });
+    CHECK_EQ(res.status, 200);
+    json j = json::parse(res.body);
+    CHECK_EQ(j["text"].get<std::string>(), std::string("hi hi hi"));
+    REQUIRE_EQ((int)j["segments"].size(), 3);
+    REQUIRE_EQ(r.audio.clips.size(), (size_t)3);
+    int64_t sum = 0;
+    for (int64_t n : r.audio.clips) { CHECK(n <= 16000); sum += n; }
+    CHECK_EQ(sum, (int64_t)40000);
+    const double c1 = j["segments"][0]["end"].get<double>() * 16000.0;
+    const double c2 = j["segments"][1]["end"].get<double>() * 16000.0;
+    CHECK(c1 >= 13500 && c1 <= 14500);
+    CHECK(c2 >= 26500 && c2 <= 27500);
+}
+
+/* THE STREAM carries the transcript and nothing of the language prefix, and its deltas add up to
+ * the text its done event reports. */
+TEST(a_streamed_transcription_sends_the_transcript_and_ends_with_done) {
+    SpeechRig r;
+    r.sched.reply = "lang English<t> hello";
+    HttpResponse res = r.post({ audio_file(tone(8000)), field("stream", "true") });
+    CHECK_EQ(res.status, 200);
+    REQUIRE(res.streaming());
+    const std::string all = drain(res);
+    std::string deltas, done;
+    size_t at = 0;
+    while ((at = all.find("data: ", at)) != std::string::npos) {
+        const size_t e = all.find("\n\n", at);
+        json j = json::parse(all.substr(at + 6, e - at - 6));
+        if (j["type"] == "transcript.text.delta") deltas += j["delta"].get<std::string>();
+        if (j["type"] == "transcript.text.done") done = j["text"].get<std::string>();
+        at = e;
+    }
+    CHECK_EQ(deltas, std::string("hello"));
+    CHECK_EQ(done, std::string("hello"));
+    CHECK(!has(all, "lang "));
+}
+
+/* AN UPLOAD OVER A REAL SOCKET reaches the route as form parts: the transport reads a
+ * multipart/form-data body part by part rather than discarding it. */
+TEST(a_multipart_upload_reaches_the_transcription_route_over_a_socket) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeAudio audio;
+    SpeechFormat fmt;
+    fmt.transcribe_prompt = "{audio}{language}";
+    fmt.transcript_open = "<t>";
+    fmt.languages = { { "en", "English" } };
+    sched.reply = "<t>socket words";
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.mm = &audio;
+    d.speech = &fmt;
+    ServerOptions o;
+    o.host = "127.0.0.1";
+    o.port = 0;
+    o.n_threads = 2;
+    o.max_seqs = 2;
+    std::unique_ptr<Server> srv(new Server(d, o));
+    std::thread serving([&] { srv->run(); });
+    for (int i = 0; i < 500 && srv->port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(srv->port() > 0);
+
+    const std::string b = "BoUnDaRy";
+    std::string body = "--" + b + "\r\nContent-Disposition: form-data; name=\"file\"; "
+                       "filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n" + tone(4000) +
+                       "\r\n--" + b + "\r\nContent-Disposition: form-data; "
+                       "name=\"response_format\"\r\n\r\ntext\r\n--" + b + "--\r\n";
+    const std::string req = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: t\r\n"
+                            "Content-Type: multipart/form-data; boundary=" + b + "\r\n"
+                            "Content-Length: " + std::to_string(body.size()) +
+                            "\r\nConnection: close\r\n\r\n" + body;
+    const int fd = dial(srv->port(), 5);
+    REQUIRE(fd >= 0);
+    CHECK(send_all(fd, req));
+    std::string got;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        got.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    CHECK(has(got, " 200 "));
+    CHECK(has(got, "socket words\n"));
+    CHECK_EQ(audio.clips.size(), (size_t)1);
+    if (!audio.clips.empty()) CHECK_EQ(audio.clips[0], (int64_t)4000);
+
+    srv->stop();
+    serving.join();
+    sched.join_all();
+    srv.reset();
+}
+
 RAD_TEST_MAIN()

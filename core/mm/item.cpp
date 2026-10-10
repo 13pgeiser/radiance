@@ -7,13 +7,16 @@ namespace rad {
 namespace mm {
 
 void Item::coords(int64_t first, int64_t count, int32_t* planes) const {
-    /* AN AUDIO CLIP IS 1-D (RadBatch::enc): the frame's index, whether it is real, the clip's real
-     * frames and its staged ones. */
+    /* AN AUDIO CLIP IS 1-D (RadBatch::enc): the frame's index, whether it takes part in the
+     * convolution, the clip's real frames and its staged ones. A clip staged whole reads its real
+     * frames; one staged in chunks reads each chunk's first `chunk_read` frames, the rest of a
+     * chunk being the alignment the encoder reads as zero (AudioFamily::Qwen3ASR). */
     if (kind == Kind::Audio) {
         for (int64_t k = 0; k < count; ++k) {
             const int64_t f = first + k;
             planes[k]             = (int32_t)f;
-            planes[count + k]     = f < valid ? 1 : 0;
+            planes[count + k]     = chunk_staged > 0 ? (f % chunk_staged < chunk_read ? 1 : 0)
+                                                     : (f < valid ? 1 : 0);
             planes[2 * count + k] = valid;
             planes[3 * count + k] = grid_h;
         }

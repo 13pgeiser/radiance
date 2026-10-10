@@ -798,11 +798,51 @@ static std::vector<double> read_list(const RadModelMeta& m, const char* key) {
     return v;
 }
 
+int64_t AudioConfig::chunk_rows(int64_t frames) {
+    for (int i = 0; i < 3; ++i) frames = frames > 0 ? (frames - 1) / 2 + 1 : 0;
+    return frames;
+}
+
+/* Qwen3ASRFeatureExtractor's framing, from processor_config.json's `feature_extractor` and the
+ * encoder's audio_config. The mel band (0 to 8000 Hz) is the extractor's own constant, not a
+ * key. */
+static int qwen3asr_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* why) {
+    auto gi = [&](const char* k, int64_t d) {
+        char key[128];
+        std::snprintf(key, sizeof key, "processor.feature_extractor.%s", k);
+        return rad_meta_geti(&m, key, d);
+    };
+    c->family       = AudioFamily::Qwen3ASR;
+    c->rate         = (int32_t)gi("sampling_rate", 16000);
+    c->hop          = (int32_t)gi("hop_length", 160);
+    c->fft          = (int32_t)gi("n_fft", 400);
+    c->frame_length = c->fft;
+    c->n_mels       = (int32_t)gi("feature_size", rad_meta_geti(&m, "audio_config.num_mel_bins", 128));
+    c->min_samples  = gi("min_length", 8000);
+    c->chunk        = (int32_t)(2 * gi("n_window", rad_meta_geti(&m, "audio_config.n_window", 50)));
+    c->min_freq     = 0.0;
+    c->max_freq     = 8000.0;
+    c->tok_audio    = (int32_t)rad_meta_geti(&m, "audio_token_id", -1);
+    if (rad_meta_getf(&m, "processor.feature_extractor.dither", 0.0) != 0.0) {
+        if (why) *why = "the feature extractor dithers its input (feature_extractor.dither), which "
+                        "no deterministic front end reproduces";
+        return RAD_E_UNSUPPORTED;
+    }
+    if (c->rate <= 0 || c->hop <= 0 || c->fft < 2 || c->n_mels <= 0 || c->chunk <= 0 ||
+        c->min_samples < 0 || c->tok_audio < 0 || 2.0 * c->max_freq > (double)c->rate) {
+        if (why) *why = "the container's Qwen3-ASR feature configuration is incomplete or "
+                        "inconsistent (rate, hop, n_fft, mel bins, n_window, audio_token_id)";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
     const char* mt = rad_meta_gets(&m, "audio_config.model_type", "");
+    if (mt && !std::strcmp(mt, "qwen3_asr_encoder")) return qwen3asr_from_meta(m, this, why);
     if (!mt || std::strcmp(mt, "gemma4_audio")) {
         if (why) *why = "the container states no audio tower this processor knows (audio_config."
-                        "model_type gemma4_audio)";
+                        "model_type gemma4_audio or qwen3_asr_encoder)";
         return RAD_E_NOTFOUND;
     }
     rate         = (int32_t)rad_meta_geti(&m, "preprocessor.sampling_rate", 16000);
@@ -878,6 +918,40 @@ void fft_inplace(std::vector<double>& re, std::vector<double>& im,
     }
 }
 
+/* A MIXED-RADIX complex FFT, for a length that is not a power of two -- Whisper's 400 points are
+ * 2^4 * 5^2. Decimation in time over `radix` (the length's prime factors): n points at stride s
+ * are p transforms of n / p points at stride s * p, combined by p-point DFTs with twiddles. `tw`
+ * is exp(-2 pi i k / N) for k < N, N the outermost length, read at stride N / n by a level of n
+ * points; `work` is scratch, 2n doubles a level, the levels below reusing what follows. */
+void fft_mixed(const double* in_re, const double* in_im, int64_t stride, int64_t n,
+               double* out_re, double* out_im, const int32_t* radix,
+               const std::vector<double>& tw_re, const std::vector<double>& tw_im, double* work) {
+    if (n == 1) { out_re[0] = in_re[0]; out_im[0] = in_im[0]; return; }
+    const int64_t p = radix[0], m = n / p;
+    for (int64_t q = 0; q < p; ++q)
+        fft_mixed(in_re + q * stride, in_im + q * stride, stride * p, m, out_re + q * m,
+                  out_im + q * m, radix + 1, tw_re, tw_im, work + 2 * n);
+    /* X[k + s m] = sum_q W_n^(q (k + s m)) Y_q[k]: Y_q is periodic in m. */
+    const int64_t step = (int64_t)tw_re.size() / n;
+    double* t_re = work;
+    double* t_im = work + n;
+    for (int64_t k = 0; k < m; ++k)
+        for (int64_t s = 0; s < p; ++s) {
+            const int64_t at = k + s * m;
+            double ar = 0.0, ai = 0.0;
+            for (int64_t q = 0; q < p; ++q) {
+                const int64_t e = (q * at) % n * step;
+                const double yr = out_re[q * m + k], yi = out_im[q * m + k];
+                ar += yr * tw_re[(size_t)e] - yi * tw_im[(size_t)e];
+                ai += yr * tw_im[(size_t)e] + yi * tw_re[(size_t)e];
+            }
+            t_re[at] = ar;
+            t_im[at] = ai;
+        }
+    std::memcpy(out_re, t_re, (size_t)n * sizeof(double));
+    std::memcpy(out_im, t_im, (size_t)n * sizeof(double));
+}
+
 /* numpy.linspace's values: start + i * step, the last exactly `stop`. */
 std::vector<double> linspace(double a, double b, int64_t n) {
     std::vector<double> v((size_t)n);
@@ -891,31 +965,52 @@ std::vector<double> linspace(double a, double b, int64_t n) {
 
 int Processor::init_audio(const AudioConfig& cfg) {
     if (cfg.merge <= 0 || cfg.max_frames <= 0 || cfg.max_frames % cfg.merge) return RAD_E_INVAL;
+    const bool qwen = cfg.family == AudioFamily::Qwen3ASR;
     acfg_ = cfg;
-    /* np.hanning(frame_length + 1)[:-1], the periodic window, stored as float32. */
+    if (qwen) {
+        /* A whole chunk is staged as merge * chunk_rows(chunk) frames, which must hold it; a
+         * clip's longest is as many whole chunks as one pass takes. */
+        const int64_t staged = (int64_t)cfg.merge * AudioConfig::chunk_rows(cfg.chunk);
+        if (staged < cfg.chunk || cfg.max_frames < staged || cfg.tok_start < 0 || cfg.tok_end < 0)
+            return RAD_E_INVAL;
+        acfg_.max_samples = cfg.max_frames / staged * cfg.chunk * cfg.hop;
+    }
+    /* np.hanning(frame_length + 1)[:-1] -- torch.hann_window's periodic window -- stored as
+     * float32. */
     hann_.resize((size_t)cfg.frame_length);
     for (int32_t i = 0; i < cfg.frame_length; ++i)
         hann_[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i /
                                                         (double)cfg.frame_length));
-    /* transformers' mel_filter_bank(norm=None, mel_scale="htk"): triangles between consecutive
-     * mel points, in Hz, over the FFT bins' frequencies. */
+    /* transformers' mel_filter_bank: triangles between consecutive mel points, in Hz, over the
+     * FFT bins' frequencies -- Gemma 4's on the HTK scale with no area normalisation, Qwen3-ASR's
+     * (Whisper's) on the Slaney scale, each triangle scaled to unit area by 2 / (its width in
+     * Hz). */
     const int64_t nb = cfg.fft / 2 + 1, nm = cfg.n_mels;
-    auto hz2mel = [](double f) { return 2595.0 * std::log10(1.0 + f / 700.0); };
-    auto mel2hz = [](double m) { return 700.0 * (std::pow(10.0, m / 2595.0) - 1.0); };
+    auto htk2mel = [](double f) { return 2595.0 * std::log10(1.0 + f / 700.0); };
+    auto mel2htk = [](double m) { return 700.0 * (std::pow(10.0, m / 2595.0) - 1.0); };
+    const double slaney_step = 27.0 / std::log(6.4);
+    auto slaney2mel = [&](double f) {
+        return f >= 1000.0 ? 15.0 + std::log(f / 1000.0) * slaney_step : 3.0 * f / 200.0;
+    };
+    auto mel2slaney = [&](double m) {
+        return m >= 15.0 ? 1000.0 * std::exp((m - 15.0) / slaney_step) : 200.0 * m / 3.0;
+    };
     const std::vector<double> fft_f = linspace(0.0, (double)(cfg.rate / 2), nb);
-    std::vector<double> filt = linspace(hz2mel(cfg.min_freq), hz2mel(cfg.max_freq), nm + 2);
-    for (double& f : filt) f = mel2hz(f);
+    std::vector<double> filt = qwen ? linspace(slaney2mel(cfg.min_freq), slaney2mel(cfg.max_freq), nm + 2)
+                                    : linspace(htk2mel(cfg.min_freq), htk2mel(cfg.max_freq), nm + 2);
+    for (double& f : filt) f = qwen ? mel2slaney(f) : mel2htk(f);
     mel_.assign((size_t)(nb * nm), 0.0);
     mel_lo_.assign((size_t)nm, 0);
     mel_hi_.assign((size_t)nm, 0);
     for (int64_t i = 0; i < nm; ++i) {
+        const double enorm = qwen ? 2.0 / (filt[(size_t)i + 2] - filt[(size_t)i]) : 1.0;
         int32_t lo = -1, hi = 0;
         for (int64_t k = 0; k < nb; ++k) {
             const double down = -(filt[(size_t)i] - fft_f[(size_t)k]) /
                                 (filt[(size_t)i + 1] - filt[(size_t)i]);
             const double up = (filt[(size_t)i + 2] - fft_f[(size_t)k]) /
                               (filt[(size_t)i + 2] - filt[(size_t)i + 1]);
-            const double w = std::max(0.0, std::min(down, up));
+            const double w = std::max(0.0, std::min(down, up)) * enorm;
             mel_[(size_t)(i * nb + k)] = w;
             if (w != 0.0) { if (lo < 0) lo = (int32_t)k; hi = (int32_t)k + 1; }
         }
@@ -924,17 +1019,29 @@ int Processor::init_audio(const AudioConfig& cfg) {
         mel_hi_[(size_t)i] = hi;
     }
     /* The FFT's twiddles, once: a butterfly that evaluates its own sin and cos makes the
-     * transform cost a 30 s clip over 100 ms. */
-    brev_.assign((size_t)cfg.fft, 0);
-    for (int32_t i = 1, j = 0; i < cfg.fft; ++i) {
-        int32_t bit = cfg.fft >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        brev_[(size_t)i] = j;
+     * transform cost a 30 s clip over 100 ms. A power of two runs radix 2 over half a turn; any
+     * other length runs mixed radix over its prime factors and a whole turn. */
+    radix_.clear();
+    brev_.clear();
+    const bool pow2 = (cfg.fft & (cfg.fft - 1)) == 0;
+    if (pow2) {
+        brev_.assign((size_t)cfg.fft, 0);
+        for (int32_t i = 1, j = 0; i < cfg.fft; ++i) {
+            int32_t bit = cfg.fft >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            brev_[(size_t)i] = j;
+        }
+    } else {
+        int32_t r = cfg.fft;
+        for (int32_t f = 2; f * f <= r; ++f)
+            while (r % f == 0) { radix_.push_back(f); r /= f; }
+        if (r > 1) radix_.push_back(r);
     }
-    tw_re_.resize((size_t)cfg.fft / 2);
-    tw_im_.resize((size_t)cfg.fft / 2);
-    for (int32_t k = 0; k < cfg.fft / 2; ++k) {
+    const int32_t n_tw = pow2 ? cfg.fft / 2 : cfg.fft;
+    tw_re_.resize((size_t)n_tw);
+    tw_im_.resize((size_t)n_tw);
+    for (int32_t k = 0; k < n_tw; ++k) {
         const double ang = -2.0 * M_PI * (double)k / (double)cfg.fft;
         tw_re_[(size_t)k] = std::cos(ang);
         tw_im_[(size_t)k] = std::sin(ang);
@@ -943,10 +1050,123 @@ int Processor::init_audio(const AudioConfig& cfg) {
     return RAD_OK;
 }
 
+/* QWEN3-ASR'S CLIP (AudioFamily::Qwen3ASR): Whisper's log-mel over the whole clip, then staged a
+ * chunk at a time. The spectrum is computed in double, two real frames a complex transform as the
+ * Gemma 4 path does; the reference's is float32 torch, and the difference is far below the bf16
+ * the features are staged in. */
+int Processor::audio_qwen3asr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
+                              std::string* why) const {
+    const AudioConfig& c = acfg_;
+    if ((int64_t)samples.size() > c.max_samples) {
+        if (why) *why = "the clip is longer than one audio encoder pass holds (" +
+                        std::to_string(c.max_samples / c.rate) + " s)";
+        return RAD_E_INVAL;
+    }
+    /* Shorter than min_samples is zero-padded to it, and the reflected padding is of THAT. */
+    const int64_t n = std::max<int64_t>((int64_t)samples.size(), c.min_samples);
+    const int64_t pad = c.fft / 2;
+    if (n <= pad) {
+        if (why) *why = "the clip is too short to frame";
+        return RAD_E_INVAL;
+    }
+    /* torch.stft(center=True) makes 1 + n / hop frames and the extractor drops the last. */
+    const int64_t real = n / c.hop;
+    const int64_t full = real / c.chunk, rem = real % c.chunk;
+    const int64_t rows_full = AudioConfig::chunk_rows(c.chunk);
+    const int64_t rows_rem = AudioConfig::chunk_rows(rem);
+    const int64_t staged_full = (int64_t)c.merge * rows_full;
+    const int64_t rows = full * rows_full + rows_rem;
+    const int64_t frames = full * staged_full + (int64_t)c.merge * rows_rem;
+    if (frames > c.max_frames) {
+        if (why) *why = "the clip is more frames than one audio encoder pass holds";
+        return RAD_E_INVAL;
+    }
+
+    /* x[q] of the padded clip, reflected at both ends: torch's "reflect" leaves the edge sample
+     * out, so x[-1] is x[1] and x[n] is x[n - 2]. */
+    auto sample = [&](int64_t p) -> double {
+        int64_t q = p - pad;
+        if (q < 0) q = -q;
+        if (q >= n) q = 2 * (n - 1) - q;
+        return q < (int64_t)samples.size() ? (double)samples[(size_t)q] : 0.0;
+    };
+    const int64_t N = c.fft, nb = N / 2 + 1, nm = c.n_mels;
+    std::vector<double> re((size_t)N), im((size_t)N), ore((size_t)N), oim((size_t)N);
+    std::vector<double> work((size_t)(4 * N));
+    std::vector<double> pw((size_t)nb), pw2((size_t)nb);
+    auto window = [&](int64_t t, double* dst) {
+        for (int64_t j = 0; j < N; ++j)
+            dst[j] = (double)((float)sample(t * c.hop + j) * hann_[(size_t)j]);
+    };
+    std::vector<double> logmel((size_t)(real * nm));
+    double top = -INFINITY;
+    auto emit = [&](int64_t t, const double* p) {
+        double* dst = logmel.data() + t * nm;
+        for (int64_t b = 0; b < nm; ++b) {
+            double s = 0.0;
+            const double* w = mel_.data() + (size_t)b * nb;
+            for (int32_t k = mel_lo_[(size_t)b]; k < mel_hi_[(size_t)b]; ++k) s += p[k] * w[k];
+            const double v = std::log10(std::max(s, 1e-10));
+            dst[b] = v;
+            if (v > top) top = v;
+        }
+    };
+    for (int64_t t = 0; t < real; t += 2) {
+        const bool pair = t + 1 < real;
+        window(t, re.data());
+        if (pair) window(t + 1, im.data());
+        else std::fill(im.begin(), im.end(), 0.0);
+        fft_mixed(re.data(), im.data(), 1, N, ore.data(), oim.data(), radix_.data(), tw_re_,
+                  tw_im_, work.data());
+        for (int64_t k = 0; k < nb; ++k) {
+            const size_t a = (size_t)k, b = k ? (size_t)(N - k) : 0;
+            const double ar = 0.5 * (ore[a] + ore[b]), ai = 0.5 * (oim[a] - oim[b]);
+            const double br = 0.5 * (oim[a] + oim[b]), bi = -0.5 * (ore[a] - ore[b]);
+            pw[a]  = ar * ar + ai * ai;
+            pw2[a] = br * br + bi * bi;
+        }
+        emit(t, pw.data());
+        if (pair) emit(t + 1, pw2.data());
+    }
+
+    auto it = std::make_shared<Item>();
+    it->kind = Kind::Audio;
+    it->grid_t = 1;
+    it->grid_h = (int32_t)frames;
+    it->grid_w = 1;
+    it->patch_dim = nm;
+    it->n_patch = frames;
+    it->valid = (int32_t)real;
+    it->chunk_staged = (int32_t)staged_full;
+    it->chunk_read = c.chunk;
+    it->rows_h = (int32_t)rows;
+    it->rows_w = 1;
+    it->seg_rows = (int32_t)rows;
+    it->n_seg = rows > 0 ? 1 : 0;
+    /* Chunk k's real frames at row k * staged_full; everything else stays zero -- the reference's
+     * padding inside the last chunk, and the alignment past a whole one. */
+    it->pixels.assign((size_t)(frames * nm), 0);
+    const double floor_v = top - 8.0;
+    for (int64_t t = 0; t < real; ++t) {
+        uint16_t* dst = it->pixels.data() + ((t / c.chunk) * staged_full + t % c.chunk) * nm;
+        const double* src = logmel.data() + t * nm;
+        for (int64_t b = 0; b < nm; ++b)
+            dst[b] = rad_f32_to_bf16((float)((std::max(src[b], floor_v) + 4.0) / 4.0));
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    it->expand.push_back(c.tok_start);
+    it->seg_at.push_back(1);
+    it->expand.insert(it->expand.end(), (size_t)rows, c.tok_audio);
+    it->expand.push_back(c.tok_end);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
 int Processor::audio_from(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                           std::string* why) const {
     if (!audio_on_) { if (why) *why = "this program declares no audio encoder"; return RAD_E_UNSUPPORTED; }
     const AudioConfig& c = acfg_;
+    if (c.family == AudioFamily::Qwen3ASR) return audio_qwen3asr(samples, out, why);
     const int64_t n = std::min<int64_t>((int64_t)samples.size(), c.max_samples);
     const int64_t real = c.real_frames(n);
     const int64_t rows = (real + c.merge - 1) / c.merge;
@@ -1044,7 +1264,10 @@ int Processor::audio(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
                      std::string* why) const {
     if (!audio_on_) { if (why) *why = "this program declares no audio encoder"; return RAD_E_UNSUPPORTED; }
     std::vector<float> s;
-    RAD_TRY(decode_audio(bytes, n, acfg_.rate, acfg_.max_samples, &s, why));
+    /* Gemma 4's extractor truncates at max_samples; Qwen3-ASR's does not, so one sample more is
+     * decoded and a clip past a pass is refused rather than cut. */
+    const bool whole = acfg_.family == AudioFamily::Qwen3ASR;
+    RAD_TRY(decode_audio(bytes, n, acfg_.rate, acfg_.max_samples + (whole ? 1 : 0), &s, why));
     return audio_from(s, out, why);
 }
 

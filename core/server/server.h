@@ -40,6 +40,7 @@ struct Deps {
     IGrammarCompiler* grammar = nullptr;   /* absent -> response_format is 501 */
     IEmbedder*        embed   = nullptr;   /* absent -> /v1/embeddings is 501 */
     IMultimodal*      mm      = nullptr;   /* absent -> image and audio parts are 501 */
+    const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
     /* WHAT ONLY THE ENGINE CAN SEE: per-card VRAM, the expert plane. The server holds interfaces
      * and no device handle, so this dependency is a function rather than an object -- there is
@@ -174,6 +175,7 @@ public:
 
 private:
     struct Generation;
+    struct TranscriptionJob;   /* speech.cpp */
     struct StreamState;
 
     static UsageOut usage_of(const OaiRequest& r, const std::vector<Generation>& gens);
@@ -185,6 +187,8 @@ private:
     HttpResponse handle_chat(const HttpRequest& req);
     HttpResponse handle_completion(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
+    /* OpenAI's /v1/audio/transcriptions, from the model's own RadAudioFormat (speech.cpp). */
+    HttpResponse handle_transcription(const HttpRequest& req);
     HttpResponse handle_models(const HttpRequest& req);
     HttpResponse handle_metrics(const HttpRequest& req);
 

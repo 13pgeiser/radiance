@@ -145,15 +145,25 @@ static const RadOperandSpec oClamp[]  = { OPD("x"), WGT("lo"), WGT("hi"), OUT("y
 static const RadParamSpec pConv2d[]   = { P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("cout"),
                                           P_INT("kh"), P_INT("kw"), P_INT("stride"), P_INT("pad"),
                                           P_INTO("cu_div"), P_INTO("valid_stride"),
-                                          P_STR("dtype") };
+                                          P_STR("dtype"), P_INTO("t_last"), P_STRO("act") };
 static const RadOperandSpec oConv2d[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OPD_O("valid"),
-                                          OUT("y") };
+                                          WGT_O("b"), OUT("y") };
+static const RadParamSpec pConv2dUnfold[] = { P_INT("M"), P_INT("width"), P_INT("cin"),
+                                              P_INT("kh"), P_INT("kw"), P_INT("stride"),
+                                              P_INT("pad"), P_INTO("cu_div"),
+                                              P_INTO("valid_stride"), P_INTO("t_last"),
+                                              P_STR("dtype") };
+static const RadOperandSpec oConv2dUnfold[] = { OPD("x"), OPD("cu_seqlens"), OPD_O("valid"),
+                                                OUT("y") };
 static const RadParamSpec pConv1dDw[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
                                           P_STR("dtype") };
 static const RadOperandSpec oConv1dDw[] = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OUT("y") };
 static const RadParamSpec pRelSin[]   = { P_INT("M"), P_INT("n"), P_F64O("max_timescale"),
                                           P_STR("dtype") };
 static const RadOperandSpec oRelSin[] = { OUT("y") };
+static const RadParamSpec pSegSin[]   = { P_INT("M"), P_INT("n"), P_INT("period"),
+                                          P_F64O("max_timescale"), P_INTO("cu_div"), P_STR("dtype") };
+static const RadOperandSpec oSegSin[] = { OPD("cu_seqlens"), OUT("y") };
 static const RadParamSpec pAttnLocalRel[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
                                               P_INT("left"), P_INT("right"), P_F64("softcap"),
                                               P_INTO("cu_div"), P_STR("dtype") };
@@ -236,7 +246,8 @@ static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 
 static const RadParamSpec pAttnDense[]   = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"),
                                              P_INT("causal"), P_STR("dtype"), P_F64O("scale"),
-                                             P_INTO("max_seqlen"), P_INTO("window") };
+                                             P_INTO("max_seqlen"), P_INTO("window"),
+                                             P_INTO("cu_div"), P_INTO("block") };
 static const RadOperandSpec oAttnDense[] = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"),
                                              OUT("out") };
 
@@ -511,6 +522,10 @@ static const RadOpSchema kSchemas[] = {
 { "conv1d_dw", ARR(pConv1dDw), ARR(oConv1dDw),
   "segment-wise causal depthwise convolution over time." },
 { "rel_sinusoid", ARR(pRelSin), ARR(oRelSin), "the sinusoidal relative-position table." },
+{ "conv2d_unfold", ARR(pConv2dUnfold), ARR(oConv2dUnfold),
+  "a convolution's receptive fields as rows, columns in the weight's order." },
+{ "seg_sinusoid", ARR(pSegSin), ARR(oSegSin),
+  "sinusoidal absolute positions restarting every `period` rows of a segment." },
 { "attn_local_rel", ARR(pAttnLocalRel), ARR(oAttnLocalRel),
   "local attention with a relative-position term and a softcap (Gemma 4's audio)." },
 { "pool_rows", ARR(pPoolRows), ARR(oUnary),
@@ -714,6 +729,12 @@ SIMPLE("avx_conv1d_dw", "conv1d_dw", "elem", "segment-wise causal depthwise conv
        DT_FLOAT, L(conv1d_dw)),
 SIMPLE("avx_rel_sinusoid", "rel_sinusoid", "elem", "sinusoidal relative-position table",
        DT_FLOAT, L(rel_sinusoid)),
+SIMPLE("avx_conv2d_unfold", "conv2d_unfold", "elem",
+       "a convolution's receptive fields as rows, for a GEMM against its weight",
+       DT_FLOAT, L(conv2d_unfold)),
+SIMPLE("avx_seg_sinusoid", "seg_sinusoid", "elem",
+       "sinusoidal absolute positions, restarting every `period` rows of a segment",
+       DT_FLOAT, L(seg_sinusoid)),
 SIMPLE("avx_attn_local_rel", "attn_local_rel", "attn",
        "local attention with a relative-position term and a softcap", DT_FLOAT,
        L(attn_local_rel)),

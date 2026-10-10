@@ -225,9 +225,14 @@ int ref_attn_dense(const RadArgs* a, RadStream) {
     const int64_t gqa      = p_int(a, "gqa", 1);
     const int     causal   = (int)p_int(a, "causal", 0);
     /* `window` is attn_paged's rule over a segment's own positions: causal, key j is visible to
-     * query i when i - j < window; non-causal, when |i - j| < window. 0 is no window. */
+     * query i when i - j < window; non-causal, when |i - j| < window. 0 is no window. `block`
+     * cuts a segment into blocks of that many rows from its start, each attending only within
+     * itself -- a chunked encoder's windows. `cu_div` reads cu_seqlens in units of that many
+     * rows: a segment is rows [cu[s] / cu_div, cu[s+1] / cu_div). */
     const int64_t window   = p_int(a, "window", 0);
-    if (head_dim <= 0 || gqa <= 0 || window < 0) return RAD_E_SHAPE;
+    const int64_t block    = p_int(a, "block", 0);
+    const int64_t cdiv     = p_int(a, "cu_div", 1);
+    if (head_dim <= 0 || gqa <= 0 || window < 0 || block < 0 || cdiv <= 0) return RAD_E_SHAPE;
     if (head_dim > REF_HD_MAX) return RAD_E_UNSUPPORTED;
 
     /* [tokens, heads, head_dim], or [tokens, heads * head_dim] -- a column slice of a fused
@@ -261,14 +266,19 @@ int ref_attn_dense(const RadArgs* a, RadStream) {
     #pragma omp parallel for schedule(static)
     for (int64_t sh = 0; sh < n_seq * q_heads; ++sh) {
         const int64_t s = sh / q_heads, h = sh % q_heads, kh = h / gqa;
-        const int64_t b0 = ld_int(cu->dtype, cu->data, offlin(cu, s));
-        const int64_t b1 = ld_int(cu->dtype, cu->data, offlin(cu, s + 1));
+        const int64_t b0 = ld_int(cu->dtype, cu->data, offlin(cu, s)) / cdiv;
+        const int64_t b1 = ld_int(cu->dtype, cu->data, offlin(cu, s + 1)) / cdiv;
         for (int64_t i = b0; i < b1; ++i) {
             const int64_t qb = i * q_rs + h * q_hs, ob = i * o_rs + h * o_hs;
             int64_t jbeg = b0, jend = causal ? (i + 1) : b1;
             if (window > 0) {
                 jbeg = std::max<int64_t>(b0, i - window + 1);
                 if (!causal) jend = std::min<int64_t>(b1, i + window);
+            }
+            if (block > 0) {
+                const int64_t blk = b0 + (i - b0) / block * block;
+                jbeg = std::max<int64_t>(jbeg, blk);
+                jend = std::min<int64_t>(jend, blk + block);
             }
             float mx = -INFINITY;
             for (int64_t j = jbeg; j < jend; ++j) {

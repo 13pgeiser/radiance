@@ -744,6 +744,58 @@ typedef struct RadChatFormat {
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);
 
+/* HOW THIS MODEL HEARS, AS DATA. OPTIONAL: only a model with an audio encoder has anything to say,
+ * and a plugin that does not export it is a model the speech routes do not serve.
+ *
+ * What a speech model's prompt looks like around its audio is the model's own business -- the
+ * tokens that open and close a clip, the turn a transcription request is asked in, how a language
+ * is named and forced, where the transcript starts in the reply -- and this states it, so the
+ * core's routes need know nothing of any one model. Qwen3-ASR, for example:
+ *
+ *   audio_open "<|audio_start|>"  audio_close "<|audio_end|>"
+ *   transcribe_prompt  "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n{audio}"
+ *                      "<|im_end|>\n<|im_start|>assistant\n{language}"
+ *   language_prompt    "language {language}<asr_text>"
+ *   transcript_open "<asr_text>"   language_lead "language "
+ *   languages { "en", "English", "zh", "Chinese", ... }
+ *
+ * Every string is NUL-terminated UTF-8 and NULL reads as "". The engine copies what it needs while
+ * loading, so static storage in the plugin is enough.
+ *
+ * THE STRUCT GROWS AT ITS END AND NEVER CHANGES IN THE MIDDLE, exactly as RadChatFormat does:
+ * `struct_size` is sizeof(RadAudioFormat) as the plugin was compiled, the engine reads only the
+ * fields that size covers, and a field added later reads as zero for an older plugin. Additive,
+ * so it does not move RAD_ABI_VERSION. */
+typedef struct RadAudioFormat {
+    uint32_t    struct_size;
+
+    /* The literal tokens around a clip's placeholder run, as the vocabulary spells them, for a
+     * model whose config names no id for them. NULL: the config's own (boa/eoa_token_id). */
+    const char* audio_open;
+    const char* audio_close;
+
+    /* TRANSCRIPTION (POST /v1/audio/transcriptions). The prompt, with three slots: {context} is
+     * the request's `prompt` text, {audio} the clip, and {language} `language_prompt` with the
+     * request's language named in it -- or "" when the request names none and the model is to
+     * say which it heard. Each slot appears once. NULL: this model does not transcribe. */
+    const char* transcribe_prompt;
+    const char* language_prompt;
+
+    /* A REPLY THE LANGUAGE WAS NOT FORCED IN says it first: `language_lead` and the language's
+     * name, then `transcript_open`, then the transcript. "" for a model whose reply is the
+     * transcript alone. */
+    const char* transcript_open;
+    const char* language_lead;
+
+    /* The languages the model names, as n_languages (ISO 639-1 code, the model's own name) pairs:
+     * a request's `language` matches either spelling, and the name is what {language} takes. */
+    const char* const* languages;
+    uint32_t    n_languages;
+} RadAudioFormat;
+
+/* Return the format, or NULL when this model serves no speech route. Called once at startup. */
+const RadAudioFormat* rad_arch_audio_format(const RadModelMeta* meta);
+
 int         rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
 /* Forward declaration; the signature is in rad_runtime.h. */
 struct RadCtx;

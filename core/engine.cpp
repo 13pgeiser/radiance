@@ -2345,6 +2345,8 @@ int Engine::run_server() {
      * and the merge, and a disagreement is refused here rather than discovered as garbage rows. */
     std::unique_ptr<mm::Processor> mm_proc;
     std::unique_ptr<server::MultimodalBridge> mm_bridge;
+    /* How the model hears, for the speech routes: the plugin's RadAudioFormat copied out. */
+    server::SpeechFormat speech_fmt;
     const RadEncoderDecl& encd = ranks_[0]->program.encoder;
     if (encd.modalities != 0) {
         mm::VisionConfig vc;
@@ -2459,6 +2461,40 @@ int Engine::run_server() {
                     (long long)aend.patch_dim);
             return RAD_E_INVAL;
         }
+        /* THE TOKENS AROUND A CLIP: the config's ids where it names them (Gemma 4's boa/eoa), else
+         * the spellings the architecture plugin states (RadAudioFormat) -- each ONE token of this
+         * vocabulary, or the prompt would carry text where the model was trained on a marker. */
+        const RadAudioFormat* afmt = rad_tools_audio_format(plugins_, meta_);
+        auto one_token = [&](const char* spell, int32_t* id) -> int {
+            if (*id >= 0 || !spell || !*spell) return RAD_OK;
+            const std::vector<int32_t> t = tok_bridge.encode(spell, /*add_special=*/false,
+                                                             /*parse_special=*/true);
+            if (t.size() != 1) {
+                RAD_ERR("the architecture plugin spells a clip's marker '%s', which this "
+                        "vocabulary reads as %zu tokens rather than one", spell, t.size());
+                return RAD_E_INVAL;
+            }
+            *id = t[0];
+            return RAD_OK;
+        };
+        if (afmt) {
+            RAD_TRY(one_token(afmt->audio_open, &ac.tok_start));
+            RAD_TRY(one_token(afmt->audio_close, &ac.tok_end));
+            auto str = [](const char* p) { return std::string(p ? p : ""); };
+            speech_fmt.transcribe_prompt = str(afmt->transcribe_prompt);
+            speech_fmt.language_prompt   = str(afmt->language_prompt);
+            speech_fmt.transcript_open   = str(afmt->transcript_open);
+            speech_fmt.language_lead     = str(afmt->language_lead);
+            for (uint32_t i = 0; afmt->languages && i < afmt->n_languages; ++i)
+                speech_fmt.languages.emplace_back(str(afmt->languages[2 * i]),
+                                                  str(afmt->languages[2 * i + 1]));
+        }
+        if (ac.tok_start < 0 || ac.tok_end < 0) {
+            RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
+                    "names none and the architecture plugin states none (rad_arch_audio_format)",
+                    ranks_[0]->program.audio_encoder_name.c_str());
+            return RAD_E_INVAL;
+        }
         ac.merge = (int32_t)aend.merge;
         ac.max_frames = aend.max_patches;
         if (!mm_proc) mm_proc = std::make_unique<mm::Processor>();
@@ -2468,13 +2504,18 @@ int Engine::run_server() {
             RAD_INFO("media: audio through '%s'; a clip is cut at %.3g s, %d mel bins a %d ms frame, "
                      "%d frames a token; %lld frames a pass",
                      ranks_[0]->program.audio_encoder_name.c_str(),
-                     (double)ac.max_samples / (double)ac.rate, ac.n_mels,
+                     (double)mm_proc->audio_config().max_samples / (double)ac.rate, ac.n_mels,
                      ac.hop * 1000 / ac.rate, ac.merge, (long long)aend.max_patches);
     }
     if (mm_proc) {
         mm_bridge = std::make_unique<server::MultimodalBridge>(
             mm_proc.get(), encd.modalities | aend.modalities);
         d.mm = mm_bridge.get();
+        if (speech_fmt.transcribes() && o.allow_audio) {
+            d.speech = &speech_fmt;
+            RAD_INFO("speech: /v1/audio/transcriptions through '%s', %zu languages",
+                     ranks_[0]->program.audio_encoder_name.c_str(), speech_fmt.languages.size());
+        }
     }
 
     if (encd.modalities == 0 && aend.modalities == 0 && cfg_.media_flags_set())

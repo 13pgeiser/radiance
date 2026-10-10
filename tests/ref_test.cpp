@@ -256,7 +256,9 @@ TEST(op_vocabulary) {
     static const char* kOps[] = {
         "rmsnorm", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "mtp_enter",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "act_mul", "seg_mean", "pool_rows",
-        "relu", "clamp", "conv2d", "conv1d_dw", "rel_sinusoid", "attn_local_rel", "gelu", "silu",
+        "relu", "clamp", "conv2d", "conv2d_unfold", "conv1d_dw", "rel_sinusoid", "seg_sinusoid",
+        "attn_local_rel",
+        "gelu", "silu",
         "sigmoid", "fill", "gather_rows", "scatter_rows", "ngram_ids", "ple_gate", "ple_conv",
         "embed_lookup_q", "cast",
         "scale_rows",
@@ -1740,6 +1742,26 @@ TEST(op_attn_dense_window) {
     CHECK_NEAR(o2.at(2), 110.0f / 2, 1e-5);
 }
 
+/* BLOCKS CUT A SEGMENT INTO WINDOWS THAT DO NOT SEE EACH OTHER, counted from the segment's start;
+ * cu_div reads the bounds in units finer than the rows. Five tokens over two segments [0, 2) and
+ * [2, 5) as cu {0, 4, 10} at cu_div 2, blocks of 2: token 2 and 3 see each other, token 4 alone. */
+TEST(op_attn_dense_block) {
+    T q(RAD_F32, {5, 1, 1}); q.f({0, 0, 0, 0, 0});
+    T k(RAD_F32, {5, 1, 1}); k.f({0, 0, 0, 0, 0});
+    T v(RAD_F32, {5, 1, 1}); v.f({1, 10, 100, 1000, 10000});
+    T cu(RAD_I32, {3});      cu.n({0, 4, 10});
+    T o(RAD_F32, {5, 1, 1});
+    A a; a.t(q).t(k).t(v).t(cu).t(o)
+          .i("M", 5).i("head_dim", 1).i("gqa", 1).i("causal", 0).i("block", 2).i("cu_div", 2)
+          .s("dtype", "f32");
+    CHECK_OK(run("attn_dense", a));
+    CHECK_NEAR(o.at(0), 11.0f / 2, 1e-4);
+    CHECK_NEAR(o.at(1), 11.0f / 2, 1e-4);
+    CHECK_NEAR(o.at(2), 1100.0f / 2, 1e-3);
+    CHECK_NEAR(o.at(3), 1100.0f / 2, 1e-3);
+    CHECK_NEAR(o.at(4), 10000.0f, 1e-2);
+}
+
 /* act_mul over two column slices of one fused row, the way an MLP's gate_up reaches it. */
 TEST(op_act_mul) {
     T gu(RAD_F32, {2, 4}); gu.f({ 1, -2, 3, 4,   0.5f, 0, -1, 2 });
@@ -1811,19 +1833,101 @@ TEST(op_conv2d) {
         a.i("M", 4).i("width", 2).i("cin", 1).i("cout", 1).i("kh", 3).i("kw", 3).i("stride", 2)
          .i("pad", 1).s("dtype", "f32");
     };
-    A a; a.t(x).t(w).t(cu).tnull().t(y); args(a);
+    A a; a.t(x).t(w).t(cu).tnull().tnull().t(y); args(a);
     CHECK_OK(run("conv2d", a));
     CHECK_NEAR(y.at(0), 1 + 2 + 3 + 4, 1e-6);          /* rows -1..1, cols -1..1 */
     CHECK_NEAR(y.at(1), 3 + 4 + 5 + 6 + 7 + 8, 1e-6);  /* rows 1..3 */
     T valid(RAD_I32, {4}); valid.n({ 1, 1, 0, 1 });
-    A b; b.t(x).t(w).t(cu).t(valid).t(y); args(b);
+    A b; b.t(x).t(w).t(cu).t(valid).tnull().t(y); args(b);
     CHECK_OK(run("conv2d", b));
     CHECK_NEAR(y.at(1), 3 + 4 + 7 + 8, 1e-6);          /* row 2 masked */
     T cu2(RAD_I32, {3}); cu2.n({ 0, 2, 4 });
-    A c; c.t(x).t(w).t(cu2).tnull().t(y); args(c);
+    A c; c.t(x).t(w).t(cu2).tnull().tnull().t(y); args(c);
     CHECK_OK(run("conv2d", c));
     CHECK_NEAR(y.at(0), 1 + 2 + 3 + 4, 1e-6);
     CHECK_NEAR(y.at(1), 5 + 6 + 7 + 8, 1e-6);          /* row 1 is the other segment's */
+}
+
+/* conv2d's epilogue and the time-last kernel. A 3x3 kernel whose taps say where they are, over a
+ * single input value at (time 1, width 1): output (0, 0) reads it through tap (time 1, width 1)
+ * either way, and output (1, 0) at stride 1 reads it through tap (0, 1) -- time first -- or the
+ * tap at kernel index [1][0] when the checkpoint's kernel is [width][time]. The bias lands before
+ * the rounding and gelu after it. */
+TEST(op_conv2d_bias_gelu_time_last) {
+    T x(RAD_F32, {3, 3}); x.f({ 0, 0, 0,  0, 1, 0,  0, 0, 0 });
+    T w(RAD_F32, {1, 1, 3, 3}); w.f({ 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+    T cu(RAD_I32, {2}); cu.n({ 0, 3 });
+    T bias(RAD_F32, {1}); bias.f({ 0.5f });
+    T y(RAD_F32, {3, 3});
+    auto args = [&](A& a, int tlast, const char* act) {
+        a.i("M", 3).i("width", 3).i("cin", 1).i("cout", 1).i("kh", 3).i("kw", 3).i("stride", 1)
+         .i("pad", 1).s("dtype", "f32").i("t_last", tlast).s("act", act);
+    };
+    A a; a.t(x).t(w).t(cu).tnull().t(bias).t(y); args(a, 0, "none");
+    CHECK_OK(run("conv2d", a));
+    CHECK_NEAR(y.at(0), 9 + 0.5f, 1e-6);               /* tap [2][2] */
+    CHECK_NEAR(y.at(1), 8 + 0.5f, 1e-6);               /* tap [2][1]: time 2, width 1 */
+    CHECK_NEAR(y.at(3), 6 + 0.5f, 1e-6);               /* tap [1][2]: time 1, width 2 */
+    A b; b.t(x).t(w).t(cu).tnull().t(bias).t(y); args(b, 1, "none");
+    CHECK_OK(run("conv2d", b));
+    CHECK_NEAR(y.at(1), 6 + 0.5f, 1e-6);               /* time 2, width 1 is [width 1][time 2] */
+    CHECK_NEAR(y.at(3), 8 + 0.5f, 1e-6);
+    A c; c.t(x).t(w).t(cu).tnull().t(bias).t(y); args(c, 0, "gelu");
+    CHECK_OK(run("conv2d", c));
+    const float v = 9.5f;
+    CHECK_NEAR(y.at(0), 0.5f * v * (1.0f + std::erf(v / std::sqrt(2.0f))), 1e-5);
+    CHECK_NEAR(y.at(8), 0.5f * 1.5f * (1.0f + std::erf(1.5f / std::sqrt(2.0f))), 1e-5);
+}
+
+/* conv2d_unfold TIMES THE WEIGHT IS conv2d: two segments, a masked row, stride 2, both kernel
+ * layouts, against conv2d itself over the same input. */
+TEST(op_conv2d_unfold_then_a_gemm_is_conv2d) {
+    const int M = 8, W = 5, cin = 3, cout = 4, K = cin * 9;
+    T x(RAD_F32, {M, W * cin});
+    std::vector<float> xv;
+    for (int i = 0; i < M * W * cin; ++i) xv.push_back(std::sin(0.37f * (float)i + 0.1f));
+    x.f(xv);
+    T w(RAD_F32, {cout, cin, 3, 3});
+    std::vector<float> wv;
+    for (int i = 0; i < cout * K; ++i) wv.push_back(std::cos(0.23f * (float)i));
+    w.f(wv);
+    T cu(RAD_I32, {3}); cu.n({ 0, 4, 8 });
+    T valid(RAD_I32, {M}); valid.n({ 1, 1, 0, 1, 1, 1, 1, 0 });
+    const int To = 4, Wo = 3;
+    for (int tl : { 0, 1 }) {
+        T y(RAD_F32, {To, Wo * cout});
+        A a; a.t(x).t(w).t(cu).t(valid).tnull().t(y)
+              .i("M", M).i("width", W).i("cin", cin).i("cout", cout).i("kh", 3).i("kw", 3)
+              .i("stride", 2).i("pad", 1).s("dtype", "f32").i("t_last", tl);
+        CHECK_OK(run("conv2d", a));
+        T u(RAD_F32, {To * Wo, K});
+        A b; b.t(x).t(cu).t(valid).t(u)
+              .i("M", M).i("width", W).i("cin", cin).i("kh", 3).i("kw", 3).i("stride", 2)
+              .i("pad", 1).s("dtype", "f32").i("t_last", tl);
+        CHECK_OK(run("conv2d_unfold", b));
+        for (int r = 0; r < To * Wo; ++r)
+            for (int co = 0; co < cout; ++co) {
+                float s = 0.0f;
+                for (int k = 0; k < K; ++k) s += u.at(r * K + k) * wv[(size_t)(co * K + k)];
+                CHECK_NEAR(s, y.at(r * cout + co), 1e-4);
+            }
+    }
+}
+
+/* seg_sinusoid: positions restart at each segment's start and every `period` rows inside it. */
+TEST(op_seg_sinusoid) {
+    T cu(RAD_I32, {3}); cu.n({ 0, 5, 7 });
+    T y(RAD_F32, {7, 4});
+    A a; a.t(cu).t(y).i("M", 7).i("n", 4).i("period", 3).s("dtype", "f32");
+    CHECK_OK(run("seg_sinusoid", a));
+    const int pos[7] = { 0, 1, 2, 0, 1, 0, 1 };
+    const float inc = std::log(10000.0f) / 1.0f;
+    for (int r = 0; r < 7; ++r)
+        for (int i = 0; i < 2; ++i) {
+            const float ang = (float)pos[r] * std::exp((float)i * -inc);
+            CHECK_NEAR(y.at(r * 4 + i), std::sin(ang), 1e-6);
+            CHECK_NEAR(y.at(r * 4 + 2 + i), std::cos(ang), 1e-6);
+        }
 }
 
 /* conv1d_dw: causal, the taps before a segment's start read as zero. */

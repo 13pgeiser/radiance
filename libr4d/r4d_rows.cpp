@@ -193,6 +193,10 @@ static const RadParamSpec pAttnDense[] = {
     P_INTO("max_seqlen"),
     /* attn_paged's window over a segment's own positions (docs/OPS.md); 0 is none. */
     P_INTO("window"),
+    /* cu_seqlens read in units that many rows apart, and blocks of `block` rows from a segment's
+     * start that attend only within themselves (a chunked encoder's windows). */
+    P_INTO("cu_div"),
+    P_INTO("block"),
 };
 static const RadOperandSpec oAttnDense[] = {
     { "q",          RAD_OPD_IN,  0 },
@@ -1584,13 +1588,25 @@ static const RadOperandSpec oClamp[] = {
 static const RadParamSpec pConv2d[] = {
     P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("cout"), P_INT("kh"), P_INT("kw"),
     P_INT("stride"), P_INT("pad"), P_INTO("cu_div"), P_INTO("valid_stride"), P_STR("dtype"),
+    P_INTO("t_last"), P_STRO("act"),
 };
 static const RadOperandSpec oConv2d[] = {
     { "x",          RAD_OPD_IN,     0 },
     { "w",          RAD_OPD_WEIGHT, 0 },
     { "cu_seqlens", RAD_OPD_IN,     0 },
     { "valid",      RAD_OPD_IN,     1 },
+    { "b",          RAD_OPD_WEIGHT, 1 },
     { "y",          RAD_OPD_OUT,    0 },
+};
+static const RadParamSpec pConv2dUnfold[] = {
+    P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("kh"), P_INT("kw"), P_INT("stride"),
+    P_INT("pad"), P_INTO("cu_div"), P_INTO("valid_stride"), P_INTO("t_last"), P_STR("dtype"),
+};
+static const RadOperandSpec oConv2dUnfold[] = {
+    { "x",          RAD_OPD_IN,  0 },
+    { "cu_seqlens", RAD_OPD_IN,  0 },
+    { "valid",      RAD_OPD_IN,  1 },
+    { "y",          RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pConv1dDw[] = {
     P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"), P_STR("dtype"),
@@ -1606,6 +1622,14 @@ static const RadParamSpec pRelSin[] = {
 };
 static const RadOperandSpec oRelSin[] = {
     { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pSegSin[] = {
+    P_INT("M"), P_INT("n"), P_INT("period"), P_F64O("max_timescale"), P_INTO("cu_div"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSegSin[] = {
+    { "cu_seqlens", RAD_OPD_IN,  0 },
+    { "y",          RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pAttnLocalRel[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("left"), P_INT("right"),
@@ -1973,16 +1997,26 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("clamp", pMnDtype, oClamp,
            "y = min(max(x, lo), hi), lo and hi WEIGHTS of one element each: a clipped linear's range."),
     SCHEMA("conv2d", pConv2d, oConv2d,
-           "A 2-D convolution over (time, width), channels innermost, w [cout, cin, kh, kw]. Each "
-           "cu_seqlens segment (rows cu/cu_div) is convolved on its own with zero padding at its "
-           "edges; its output rows start at cu/(cu_div*stride). With `valid`, input row t reads "
-           "as zeros unless valid[t * valid_stride] != 0. f32 sum, one rounding."),
+           "A 2-D convolution over (time, width), channels innermost, w [cout, cin, kh, kw] "
+           "([cout, cin, kw, kh] with t_last). Each cu_seqlens segment (rows cu/cu_div) is "
+           "convolved on its own with zero padding at its edges; its output rows start at "
+           "cu/(cu_div*stride). With `valid`, input row t reads as zeros unless valid[t * "
+           "valid_stride] != 0. f32 sum plus the optional bias `b`, one rounding; then `act` "
+           "(none, gelu) rounded."),
+    SCHEMA("conv2d_unfold", pConv2dUnfold, oConv2dUnfold,
+           "conv2d's receptive fields as rows: row (to, wo) holds, per input channel and kernel "
+           "tap, what conv2d multiplies that tap's weight by (zero in the padding and on masked "
+           "rows), its columns in the weight's order -- (ci, i, j), or (ci, j, i) with t_last -- so "
+           "a GEMM against the weight as [cout, cin*kh*kw] is the convolution."),
     SCHEMA("conv1d_dw", pConv1dDw, oConv1dDw,
            "Causal depthwise convolution over time, w [C, 1, k], rows before the segment's start "
            "(cu/cu_div) reading as zeros. f32 sum, one rounding."),
     SCHEMA("rel_sinusoid", pRelSin, oRelSin,
            "The sinusoidal relative-position table: row d is sin(d * inv[i]) then cos(d * inv[i]), "
            "inv[i] = exp(i * -log(max_timescale) / max(n/2 - 1, 1)), in f32, rounded once."),
+    SCHEMA("seg_sinusoid", pSegSin, oSegSin,
+           "Row r of segment s (rows cu/cu_div) takes position p = (r - cu[s]/cu_div) mod period: "
+           "sin(p * inv[i]) then cos(p * inv[i]), inv as rel_sinusoid's, in f32, rounded once."),
     SCHEMA("attn_local_rel", pAttnLocalRel, oAttnLocalRel,
            "Local attention with a relative-position term and a softcap (Gemma 4's audio): query i "
            "of a segment sees keys j with 0 <= i - j <= left; qf = q * head_dim^-0.5/ln2 * "
@@ -2109,8 +2143,9 @@ static const RadOpSchema kSchemas[] = {
            "merged (token, head) row is gated, rounded, written to `out` and quantised to E4M3 "
            "with one scale per 128 columns into `q8` / `q8_scale`."),
     SCHEMA("attn_dense", pAttnDense, oAttnDense,
-           "dense attention over cu_seqlens segments, with attn_paged's window rule over a "
-           "segment's positions."),
+           "dense attention over cu_seqlens segments (rows cu/cu_div), with attn_paged's window "
+           "rule over a segment's positions and optional blocks of `block` rows that attend "
+           "within themselves."),
     SCHEMA("qk_norm_rope_gate", pQkNormRopeGate, oQkNormRopeGate,
            "split [q|gate] per head, QK RMS norm over the head, partial NeoX RoPE and the gate "
            "copy, in one pass. Not docs/OPS.md's qk_norm_rope: different operands, and a "
@@ -2573,6 +2608,25 @@ static const RadConstraint cAttnDecodeH128G8Fp8[] = {
 static const RadConstraint cAttnDecodeH128G8Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* TWO QUERIES PER KV HEAD at head_dim 128 (Qwen3-1.7B, Qwen3-ASR's decoder): the gqa8 pair's
+ * constraints with the ratio and the decode verify width moved together -- a decode workgroup
+ * holds 64 (query, head) rows, so q_len <= 32 at gqa 2. */
+static const RadConstraint cAttnPrefillH128G2Fp8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
+};
+static const RadConstraint cAttnPrefillH128G2Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G2Fp8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
+};
+static const RadConstraint cAttnDecodeH128G2Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* KEY RENAME. libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype` because nothing about a dense bf16 tower is mixed-precision. The
@@ -3615,13 +3669,22 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_clamp, nullptr, nullptr, nullptr },
 
 { "conv2d_bf16", "conv2d", "elem",
-  "segment-wise 2-D convolution over (time, width), channels innermost, optional row mask",
+  "segment-wise 2-D convolution over (time, width), channels innermost, optional row mask, bias "
+  "and gelu, either kernel layout",
   "any geometry; a workgroup an output time row, a thread an output element; sized for an audio "
   "subsampler (a few thousand frames, kernels of 3)",
   "bf16 x / w / y, i32 cu_seqlens and mask, f32 accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r4d_rad_conv2d, nullptr, nullptr, nullptr },
+
+{ "conv2d_unfold_bf16", "conv2d_unfold", "elem",
+  "a convolution's receptive fields as rows, for a GEMM against its weight",
+  "any geometry; a workgroup an output time row, a thread an unfolded element",
+  "bf16 x / y, i32 cu_seqlens and mask",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_conv2d_unfold, nullptr, nullptr, nullptr },
 
 { "conv1d_dw_bf16", "conv1d_dw", "elem",
   "segment-wise causal depthwise convolution over time",
@@ -3638,6 +3701,15 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r4d_rad_rel_sinusoid, nullptr, nullptr, nullptr },
+
+{ "seg_sinusoid_bf16", "seg_sinusoid", "elem",
+  "sinusoidal absolute positions restarting every `period` rows of a segment (Whisper-style "
+  "chunk positions)",
+  "any rows and even width; a workgroup a row, its segment by a scan over cu_seqlens",
+  "bf16 out, i32 cu_seqlens, f32 libm sin / cos / exp",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_seg_sinusoid, nullptr, nullptr, nullptr },
 
 { "attn_local_rel_bf16", "attn_local_rel", "attn",
   "local attention with a relative-position term and a softcap (Gemma 4's audio)",
@@ -4269,6 +4341,44 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr,
   r4d_shape_attn_paged },
 
+{ "attn_prefill_h128_gqa2_fp8kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 2 queries per kv head, paged block 16, varlen",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128G2Fp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2_fp8, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_prefill_h128_gqa2_bf16kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 2 queries per kv head, paged block 16, varlen",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128G2Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa2_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h128_gqa2_fp8kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify)",
+  "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128G2Fp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2_fp8, r4d_rad_attn_decode_h128_gqa2_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h128_gqa2_bf16kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify)",
+  "head_dim 128, 2 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128G2Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2_bf16, r4d_rad_attn_decode_h128_gqa2_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+
 { "attn_vit_h72_bf16", "attn_dense", "attn",
   "dense non-causal vision-encoder attention, varlen over images / windows",
   "head_dim 72 native (no padding to 128), multi-head (no GQA), contiguous q/k/v/o, "
@@ -4279,7 +4389,8 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_attn_vit, nullptr, nullptr, nullptr },
 
 { "attn_dense_h64_bf16", "attn_dense", "attn",
-  "dense bidirectional encoder attention, varlen over cu_seqlens, optional two-sided window",
+  "dense bidirectional encoder attention, varlen over cu_seqlens, optional two-sided window or "
+  "blocks",
   "head_dim 64, multi-head (no GQA), q/k/v/o at their own token pitches (column slices of a "
   "fused projection allowed)",
   "bf16 query / key / value / out, f16 operands, fp32 accumulate",

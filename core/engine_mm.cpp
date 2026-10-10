@@ -22,6 +22,7 @@
 
 #include "mm/processor.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -31,6 +32,7 @@ int Engine::run_encodes() {
     std::vector<std::shared_ptr<mm::Item>> items;
     sched_.take_encodes(&items);
     if (items.empty()) return RAD_OK;
+    const auto t0 = std::chrono::steady_clock::now();
 
     /* A DIAGNOSTIC: RADIANCE_DEBUG_MM_DUMP=<dir> writes each item's patches (`.pix.bf16`, the
      * processor's output in merge-block order) and its rows (`.bf16`) there as raw bf16, named by
@@ -149,7 +151,9 @@ int Engine::run_encodes() {
         it.pixels.shrink_to_fit();
         if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
     }
-    RAD_DEBUG("encoder: %zu item(s) encoded", items.size());
+    RAD_DEBUG("encoder: %zu item(s) encoded in %.1f ms", items.size(),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                  .count());
     return RAD_OK;
 }
 

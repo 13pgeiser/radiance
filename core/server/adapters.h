@@ -737,6 +737,30 @@ public:
                    : p_->video(bytes.data(), bytes.size(), out, why);
     }
 
+    int32_t audio_rate() const override {
+        return accepts(MediaKind::Audio) ? p_->audio_config().rate : 0;
+    }
+    int64_t audio_max_samples() const override {
+        return accepts(MediaKind::Audio) ? p_->audio_config().max_samples : 0;
+    }
+    int decode_audio(const std::vector<uint8_t>& bytes, int64_t max_samples,
+                     std::vector<float>* out, std::string* why) override {
+        if (!accepts(MediaKind::Audio)) { if (why) *why = "audio is not served"; return RAD_E_UNSUPPORTED; }
+        /* One sample past the bound is decoded, so a longer file is refused rather than cut. */
+        RAD_TRY(mm::decode_audio(bytes.data(), bytes.size(), p_->audio_config().rate,
+                                 max_samples + 1, out, why));
+        if ((int64_t)out->size() > max_samples) {
+            if (why) *why = "the recording is longer than this server transcribes";
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+    int prepare_audio(const std::vector<float>& samples, std::shared_ptr<mm::Item>* out,
+                      std::string* why) override {
+        if (!accepts(MediaKind::Audio)) { if (why) *why = "audio is not served"; return RAD_E_UNSUPPORTED; }
+        return p_->audio_from(samples, out, why);
+    }
+
 private:
     const mm::Processor* p_;
     uint32_t             mod_;

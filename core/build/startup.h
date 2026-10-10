@@ -91,6 +91,11 @@ int rad_tools_probe(const LoadedPlugins& plugins, const RadModelMeta& meta, RadA
  * declares none and the format is to be derived from the chat template. */
 const RadChatFormat* rad_tools_chat_format(const LoadedPlugins& plugins, const RadModelMeta& meta);
 
+/* The architecture plugin's declared audio format (rad_arch_audio_format), or null when it
+ * declares none -- a model the speech routes do not serve. A format whose struct_size is too
+ * small to hold a field reads that field as null. */
+const RadAudioFormat* rad_tools_audio_format(const LoadedPlugins& plugins, const RadModelMeta& meta);
+
 /* `ref`, when given, makes this a SIZING declare (RadBuildCtx::shape_probe, Builder::
  * set_reference): the plugin declares against the bands `ref` resolved and nothing is selected
  * or initialised. The Program that comes back is for its buffers and nothing else. */

@@ -547,11 +547,31 @@ int ref_conv2d_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t To = (T + 2 * pad - kh) / st + 1, Wo = (W + 2 * pad - kw) / st + 1;
     Opd o;
     o.t(D, { T, W * cin });                                   /* x */
-    o.t(D, { cout, cin, kh, kw });                            /* w */
+    if (gi(p, n_p, "t_last", 0)) o.t(D, { cout, cin, kw, kh });   /* w, time last */
+    else                         o.t(D, { cout, cin, kh, kw });   /* w */
     o.t_idx({ 2 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);        /* cu_seqlens */
     o.t_idx({ T * vst }, 2, -1, 0);                           /* valid: 0 or 1 a row */
+    o.t(D, { cout });                                         /* b */
     o.t(D, { To, Wo * cout });                                /* y */
     return o.finish("conv2d", operand, out);
+}
+
+int ref_conv2d_unfold_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), W = gi(p, n_p, "width", 0), cin = gi(p, n_p, "cin", 0);
+    const int64_t kh = gi(p, n_p, "kh", 0), kw = gi(p, n_p, "kw", 0);
+    const int64_t st = gi(p, n_p, "stride", 1), pad = gi(p, n_p, "pad", 0);
+    const int64_t cdiv = gi(p, n_p, "cu_div", 1), vst = gi(p, n_p, "valid_stride", 1);
+    if (M <= 0 || W <= 0 || st <= 0 || cdiv <= 0 || vst <= 0 || M % (cdiv * st))
+        return RAD_E_UNSUPPORTED;
+    const int64_t T = M / cdiv;
+    const int64_t To = (T + 2 * pad - kh) / st + 1, Wo = (W + 2 * pad - kw) / st + 1;
+    Opd o;
+    o.t(D, { T, W * cin });                                   /* x */
+    o.t_idx({ 2 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);        /* cu_seqlens */
+    o.t_idx({ T * vst }, 2, -1, 0);                           /* valid */
+    o.t(D, { To * Wo, cin * kh * kw });                       /* y */
+    return o.finish("conv2d_unfold", operand, out);
 }
 
 int ref_conv1d_dw_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -573,6 +593,16 @@ int ref_rel_sinusoid_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     Opd o;
     o.t(D, { M, n });          /* y */
     return o.finish("rel_sinusoid", operand, out);
+}
+
+int ref_seg_sinusoid_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (gi(p, n_p, "cu_div", 1) != 1) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t_idx({ 2 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);        /* cu_seqlens */
+    o.t(D, { M, n });                                         /* y */
+    return o.finish("seg_sinusoid", operand, out);
 }
 
 int ref_attn_local_rel_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -1050,6 +1080,8 @@ int ref_attn_dense_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     const int64_t hd  = gi(p, n_p, "head_dim", 0);
     const int64_t gqa = gi(p, n_p, "gqa", 1);
     if (M <= 0 || hd <= 0 || gqa <= 0) return RAD_E_UNSUPPORTED;
+    /* A segment read in units finer than the rows has no [0, ..., T] description. */
+    if (gi(p, n_p, "cu_div", 1) != 1) return RAD_E_UNSUPPORTED;
     /* THE HEAD COUNT IS NOT IN THIS SCHEMA -- `gqa` is the RATIO and the count is read off `q` at
      * launch -- so it is chosen here, and `gqa` query heads against one KV head is the smallest
      * geometry that exercises the grouping at all. That is a choice about the case and not about
