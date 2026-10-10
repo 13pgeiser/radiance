@@ -709,6 +709,11 @@ private:
      * nothing adding time to it, and metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();
     int64_t step_prefill_tok_ = 0, step_decode_tok_ = 0;
+    /* --prefill-interleave: decode-only steps still owed before the next chunk, and how many
+     * prefilling requests the last step() held back (step_next_locked refuses to issue ahead past
+     * a held chunk, or the chunk would wait for as long as the decoders keep stepping ahead). */
+    int64_t interleave_left_ = 0;
+    int64_t held_prefill_ = 0;
     /* The throughput window (step_finished): each kind's tokens and the wall time the steps
      * covered, both decayed with the same time constant, so their ratio is tokens over time. */
     double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;

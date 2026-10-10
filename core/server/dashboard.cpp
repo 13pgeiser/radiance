@@ -186,6 +186,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         o["steps_mixed"]     = m.steps_mixed;
         o["prefill_chunks_capped"] = m.prefill_chunks_capped;
         o["steps_decode"]    = m.steps_decode;
+        o["steps_held"]      = m.steps_held;
         /* WHAT THE STEPS COST, so the page does not have to divide wall clock by a step count.
          * That is the derivation this handler's header calls the page's job, and it is the one
          * derivation the page cannot do: the browser's two endpoints bracket the engine's IDLE

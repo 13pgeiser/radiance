@@ -769,6 +769,14 @@ max_tok 4096 -> prefill chunks of at most 2048 (the checkpoint interval, not the
 Read that line, and `RADIANCE_LOG_STEPS=1` prints the token count of every step if you want to see
 it per step.
 
+**Decoders beside a chunk: `--prefill-interleave N`.** A step that carries a chunk takes the
+chunk's time, and every sequence decoding beside it waits that long for its next token. With
+`--prefill-interleave 2` the scheduler runs two decode-only steps after every step that carried a
+chunk while other sequences were decoding, then schedules the next chunk; the prompt's
+time-to-first-token grows by those steps and the decoders keep their cadence. `0` (the default)
+schedules as before. `/stats` counts the steps in which a ready chunk was held back as
+`steps_held`.
+
 Raising both — `--max-num-batched-tokens 4096 --checkpoint-interval 4096`, which does run 4096
 chunks — does not help either: 2610 tok/s against 2748, because the arena takes
 another 239 resident experts (9219 to 8980) and the extra amortisation does not pay for them. On

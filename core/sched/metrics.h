@@ -40,6 +40,7 @@ struct SchedMetrics {
     int64_t steps_prefill = 0;
     int64_t steps_mixed = 0;
     int64_t steps_decode = 0;
+    int64_t steps_held = 0;            /* --prefill-interleave: steps in which a ready chunk was held back */
     int64_t decode_rows_unspeculated = 0;
     /* STEPS ISSUED AHEAD: a step whose forward pass went onto the card behind the step before it,
      * before that step committed (Scheduler::step_next). Every other step waits for the host's

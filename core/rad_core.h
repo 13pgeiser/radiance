@@ -751,6 +751,7 @@ struct Config {
      * step has left, as 1.3.0 did. N > 0: the chunk is held to N tokens on such a step.
      * Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
+    int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks */
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the

@@ -1169,6 +1169,24 @@ const RadBatch* Scheduler::step() {
 
     int64_t budget = cfg_.max_tok;
     bool preempted_here = false;
+    /* --prefill-interleave: after a step that carried a chunk beside decoding sequences, the next N
+     * steps carry decode rows only. A chunk waits; the decoders tick. Nothing decoding = nothing
+     * to protect, and the hold is dropped. */
+    bool any_decoding = false;
+    bool hold_prefill = false;
+    held_prefill_ = 0;
+    if (cfg_.prefill_interleave > 0) {
+        for (int32_t slot : running_) {
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || !s.running) continue;
+            const Request& r = *s.req;
+            if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
+            any_decoding = true;
+            break;
+        }
+        if (!any_decoding) interleave_left_ = 0;
+        hold_prefill = interleave_left_ > 0;
+    }
 
     /* A STEP THAT ALSO CARRIES A PREFILL TAKES A DRAFT LIKE ANY OTHER, and that rests on how the
      * linear blocks issue a mixed step.
@@ -1229,6 +1247,7 @@ const RadBatch* Scheduler::step() {
 
         int64_t ckpt = -1;
         int64_t want;
+        if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
         if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t reserve = share_step ? behind_dec + share_tok * shares : 0;
@@ -1381,7 +1400,7 @@ const RadBatch* Scheduler::step() {
     /* Skipped entirely in a step that preempted: the pool just refused a request that already had
      * blocks, so it will refuse a new one, and the front of the queue is now the request we just
      * took them from. Probing would cost a lookup per step and admit nothing. */
-    if (!preempted_here) {
+    if (!preempted_here && !hold_prefill) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
@@ -1515,7 +1534,7 @@ const RadBatch* Scheduler::step() {
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
     }
 
-    if (plan_.e.empty()) return nullptr;
+    if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; return nullptr; }
 
     /* THE DECODE ROWS FIRST, and both halves therefore contiguous.
      *
@@ -1559,6 +1578,11 @@ const RadBatch* Scheduler::step() {
         case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
         case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
         default:                ++m_.steps_decode;  break;
+    }
+    if (cfg_.prefill_interleave > 0) {
+        if (any_pf) interleave_left_ = any_decoding ? cfg_.prefill_interleave : 0;
+        else if (interleave_left_ > 0) --interleave_left_;
+        if (held_prefill_ > 0) ++m_.steps_held;
     }
     for (const StepEntry& e : plan_.e)
         if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
@@ -1728,6 +1752,8 @@ const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
     /* An admission is a decision about the pool and the queue that the full step makes. */
     if (!waiting_.empty()) return nullptr;
+    /* A held chunk is served by the next full step, not starved behind steps issued ahead. */
+    if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
 
     plan_next_.reset();
     for (const StepEntry& e : plan_.e) {
@@ -1812,6 +1838,7 @@ void Scheduler::promote_next() {
         if (s.req) { s.req->n_draft = plan_.e[i].n_spec; s.req->draft = s.draft; }
     }
     ++m_.steps_decode;
+    if (interleave_left_ > 0) --interleave_left_;
     ++m_.steps_ahead;
     for (const StepEntry& e : plan_.e)
         if (e.n_spec == 0) ++m_.decode_rows_unspeculated;
