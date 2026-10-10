@@ -102,6 +102,18 @@ void Server::register_routes() {
                  [this](const HttpRequest& q) { return handle_transcription(q); });
     router_.post("/audio/transcriptions",
                  [this](const HttpRequest& q) { return handle_transcription(q); });
+    /* ...and live, over a WebSocket (OpenAI's realtime transcription session). A plain GET there
+     * is told what the path wants. */
+    router_.socket("/v1/realtime", [this](const HttpRequest& q, WsConn& c) { handle_realtime(q, c); });
+    router_.get ("/v1/realtime", [this](const HttpRequest& q) {
+        ApiError e;
+        e.status = 426;
+        e.type = "invalid_request_error";
+        e.message = "/v1/realtime is a WebSocket: connect with an Upgrade: websocket request";
+        HttpResponse r = error_response(e, q.peer);
+        r.set_header("Upgrade", "websocket");
+        return r;
+    });
     router_.get ("/v1/models",           [this](const HttpRequest& q) { return handle_models(q); });
     router_.get ("/v1/models/:id",       [this](const HttpRequest& q) { return handle_models(q); });
     /* THE SAME ROUTES WITHOUT /v1, as llama-server answers them: a client configured with the
@@ -488,7 +500,8 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
             progress = true;
             for (size_t i = 0; i < n; ++i) {
                 g.think.push(r.sp.reasoning, buf[i].token);
-                if (r.shape == ApiShape::LlamaNative) g.tokens.push_back(buf[i].token);
+                if (r.shape == ApiShape::LlamaNative || r.return_tokens)
+                    g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
                 if (!piece.empty()) g.text += piece;
                 if (!r.want_logprobs) continue;
@@ -651,7 +664,8 @@ static SuccessReason to_reason(Finish f) {
     }
 }
 
-void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Finish overall) {
+void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Finish overall,
+                    bool quiet) {
     int64_t n_prompt = 0;
     for (const auto& p : r.prompts) n_prompt += (int64_t)p.tokens.size();
 
@@ -688,10 +702,16 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
     if (ttft >= 0) std::snprintf(ttft_s, sizeof ttft_s, "ttft=%.2fs", ttft);
     char rate_s[32] = "";
     if (rate > 0) std::snprintf(rate_s, sizeof rate_s, " %.1f tok/s", rate);
-    RAD_INFO("req %s done%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
-             r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
-             (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen, reason,
-             ttft_s, rate_s, e2e);
+    if (quiet)
+        RAD_DEBUG("req %s done%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
+                  r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
+                  (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen,
+                  reason, ttft_s, rate_s, e2e);
+    else
+        RAD_INFO("req %s done%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
+                 r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
+                 (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen,
+                 reason, ttft_s, rate_s, e2e);
 }
 
 /* ------------------------------------------------------------------ non-streaming */

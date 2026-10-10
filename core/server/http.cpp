@@ -120,6 +120,22 @@ void Router::add(std::string method, std::string path, Handler h) {
     routes_.push_back(Route{std::move(method), split_path(path), std::move(h)});
 }
 
+void Router::socket(std::string path, SocketHandler h) {
+    sockets_.emplace_back(std::move(path), std::move(h));
+}
+
+const SocketHandler* Router::socket_for(const std::string& path) const {
+    for (const auto& s : sockets_)
+        if (s.first == path) return &s.second;
+    return nullptr;
+}
+
+std::vector<std::string> Router::socket_routes() const {
+    std::vector<std::string> out;
+    for (const auto& s : sockets_) out.push_back(s.first);
+    return out;
+}
+
 std::vector<std::string> Router::routes() const {
     std::vector<std::string> out;
     for (auto& r : routes_) {
@@ -319,6 +335,50 @@ static void apply(const HttpResponse& r, httplib::Response& res) {
     for (auto& h : r.headers) res.set_header(h.first, h.second);
 }
 
+/* httplib's WebSocket as a WsConn. Sending from another thread is httplib's own practice -- its
+ * writes are under a mutex and its heartbeat pings from a thread of its own -- and so is closing
+ * from one: its heartbeat closes on a pong timeout while the route's thread is reading. */
+class HttplibConn final : public WsConn {
+public:
+    explicit HttplibConn(httplib::ws::WebSocket& ws) : ws_(ws) {}
+    bool read(std::string* msg, bool* binary) override {
+        const httplib::ws::ReadResult r = ws_.read(*msg);
+        if (r == httplib::ws::Fail) return false;
+        *binary = r == httplib::ws::Binary;
+        return true;
+    }
+    bool send(const std::string& text) override { return ws_.send(text); }
+    void close(int code, const std::string& reason) override {
+        ws_.close((httplib::ws::CloseStatus)code, reason);
+    }
+
+private:
+    httplib::ws::WebSocket& ws_;
+};
+
+static std::string lower_ascii(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+/* THE API KEY A BROWSER'S SOCKET CARRIES. A browser cannot set a header on a WebSocket, so
+ * OpenAI's browser clients offer it as a subprotocol, `openai-insecure-api-key.<key>`, beside
+ * `realtime`; the subprotocol chosen is never that one. */
+static bool offers_key(const std::string& protocols, const std::string& key) {
+    const std::string want = "openai-insecure-api-key." + key;
+    size_t i = 0;
+    while (i <= protocols.size()) {
+        size_t j = protocols.find(',', i);
+        if (j == std::string::npos) j = protocols.size();
+        size_t a = i, b = j;
+        while (a < b && protocols[a] == ' ') ++a;
+        while (b > a && protocols[b - 1] == ' ') --b;
+        if (protocols.compare(a, b - a, want) == 0 && b - a == want.size()) return true;
+        i = j + 1;
+    }
+    return false;
+}
+
 int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     auto& svr = impl_->svr;
 
@@ -473,6 +533,64 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             bridge(q, std::move(body), s, std::move(form));
         });
     }
+    /* THE SOCKET ROUTES. An upgrade is gated before it is answered -- httplib runs the pre-routing
+     * handler ahead of the 101 -- by the same key, carried the ways a socket client can carry it,
+     * and, with CORS off, by its Origin: a browser lets any page open a socket to any host, and
+     * CORS is the only thing that would otherwise have kept another site's page out. */
+    svr.set_pre_routing_handler([api_key, cors, &router](const httplib::Request& q,
+                                                          httplib::Response& s) {
+        if (lower_ascii(q.get_header_value("Upgrade")) != "websocket" || !router.socket_for(q.path))
+            return httplib::Server::HandlerResponse::Unhandled;
+        auto refuse = [&](int status, const char* type, const std::string& why) {
+            RAD_INFO("req refused from %s:%d -> %d %s: %s", q.remote_addr.c_str(), q.remote_port,
+                     status, type, why.c_str());
+            s.status = status;
+            s.set_content(error_body(type, why), "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        };
+        if (!cors && q.has_header("Origin")) {
+            std::string origin = q.get_header_value("Origin");
+            const size_t at = origin.find("://");
+            if (at != std::string::npos) origin = origin.substr(at + 3);
+            if (lower_ascii(origin) != lower_ascii(q.get_header_value("Host")))
+                return refuse(403, "permission_error",
+                              "a page on another origin may not open this socket (--no-cors)");
+        }
+        if (!api_key.empty()) {
+            const bool ok = q.get_header_value("Authorization") == "Bearer " + api_key ||
+                            q.get_header_value("X-Api-Key") == api_key ||
+                            offers_key(q.get_header_value("Sec-WebSocket-Protocol"), api_key);
+            if (!ok) return refuse(401, "authentication_error", "invalid api key");
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+    for (const std::string& path : router.socket_routes()) {
+        const SocketHandler h = *router.socket_for(path);
+        svr.WebSocket(
+            path,
+            [h](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
+                HttpRequest req;
+                req.method = hreq.method;
+                req.path = hreq.path;
+                req.peer = hreq.remote_addr + ":" + std::to_string(hreq.remote_port);
+                for (auto& hd : hreq.headers) req.headers[hd.first] = hd.second;
+                for (auto& p : hreq.params) req.query[p.first] = p.second;
+                HttplibConn conn(ws);
+                try {
+                    h(req, conn);
+                } catch (const std::exception& e) {
+                    RAD_ERR("server: %s on %s", e.what(), req.path.c_str());
+                    conn.close(1011, "internal error");
+                }
+            },
+            /* `realtime` when it is offered, as OpenAI's server answers; otherwise none. */
+            [](const std::vector<std::string>& offered) -> std::string {
+                for (const auto& p : offered)
+                    if (p == "realtime") return p;
+                return std::string();
+            });
+    }
+
     /* THE PREFLIGHT ALLOWS WHATEVER HEADERS IT IS ASKED ABOUT. A browser client sends more than
      * the two this server reads -- the OpenAI SDK adds its x-stainless-* set -- and a preflight
      * that does not list one fails the request before it is sent. A wildcard would not do: CORS

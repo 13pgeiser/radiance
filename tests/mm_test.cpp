@@ -14,6 +14,7 @@
 #include "rad_types.h"
 #include "mm/media.h"
 #include "mm/processor.h"
+#include "mm/resample.h"
 #include "mm_golden.h"
 #include "rad_plugin.h"
 
@@ -499,6 +500,59 @@ TEST(a_chunk_keeps_the_rows_three_convolutions_leave) {
     CHECK_EQ(mm::AudioConfig::chunk_rows(46), 6);
     CHECK_EQ(mm::AudioConfig::chunk_rows(1), 1);
     CHECK_EQ(mm::AudioConfig::chunk_rows(0), 0);
+}
+
+/* A STREAM RESAMPLES AS ONE PIECE WOULD, and cleanly: a tone under the lower Nyquist frequency
+ * comes through at its frequency and level, one over it is taken out rather than folded back, a
+ * constant stays that constant, and pushing the stream in pieces changes no sample. */
+TEST(a_resampled_stream_is_its_tone_whether_pushed_whole_or_in_pieces) {
+    auto tone = [](double hz, int32_t rate, size_t n) {
+        std::vector<float> x(n);
+        for (size_t i = 0; i < n; ++i)
+            x[i] = (float)(0.5 * std::sin(2.0 * M_PI * hz * (double)i / rate));
+        return x;
+    };
+    const std::vector<float> in = tone(1000.0, 24000, 24000);
+    mm::Resampler whole(24000, 16000), parts(24000, 16000);
+    std::vector<float> a, b;
+    whole.push(in.data(), in.size(), &a);
+    whole.flush(&a);
+    for (size_t i = 0, k = 1; i < in.size(); i += k, k = k % 997 + 13)
+        parts.push(in.data() + i, std::min(k, in.size() - i), &b);
+    parts.flush(&b);
+    CHECK_EQ(a.size(), (size_t)16000);
+    CHECK(a == b);
+    const std::vector<float> want = tone(1000.0, 16000, 16000);
+    double err = 0.0;
+    for (size_t i = 200; i < 15800; ++i) err = std::max(err, (double)std::fabs(a[i] - want[i]));
+    CHECK(err < 2e-3);
+
+    /* 10 kHz is past 16 kHz's Nyquist frequency: gone, not folded back to 6 kHz. */
+    const std::vector<float> high = tone(10000.0, 24000, 24000);
+    mm::Resampler down(24000, 16000);
+    std::vector<float> c;
+    down.push(high.data(), high.size(), &c);
+    down.flush(&c);
+    double rms = 0.0;
+    for (size_t i = 200; i + 200 < c.size(); ++i) rms += (double)c[i] * c[i];
+    rms = std::sqrt(rms / (double)(c.size() - 400));
+    CHECK(rms < 0.005);   /* it went in at 0.35 */
+
+    /* Up from 8 kHz: a constant is that constant, and the length doubles. */
+    const std::vector<float> dc(4000, 0.25f);
+    mm::Resampler up(8000, 16000);
+    std::vector<float> u;
+    up.push(dc.data(), dc.size(), &u);
+    up.flush(&u);
+    CHECK_EQ(u.size(), (size_t)8000);
+    for (size_t i = 100; i < 7900; ++i) CHECK_NEAR(u[i], 0.25f, 1e-4f);
+
+    mm::Resampler same(16000, 16000);
+    std::vector<float> p;
+    same.push(in.data(), 100, &p);
+    CHECK(std::equal(p.begin(), p.end(), in.begin()) && p.size() == 100);
+    CHECK(mm::Resampler::takes(24000) && mm::Resampler::takes(44100));
+    CHECK(!mm::Resampler::takes(23999));
 }
 
 RAD_TEST_MAIN()

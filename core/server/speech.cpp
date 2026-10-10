@@ -67,24 +67,17 @@ std::string trim(const std::string& s) {
 }
 
 /* WHERE A LONG RECORDING IS CUT: [start, end) clips of at most `max_n` samples, each ending at the
- * centre of the quietest 100 ms window in the last five seconds (or half a clip, if that is
- * shorter) before the clip would be full. */
+ * quietest point in the last five seconds (or half a clip, if that is shorter) before the clip
+ * would be full. */
 std::vector<std::pair<int64_t, int64_t>> cut_clips(const std::vector<float>& x, int64_t max_n,
                                                    int32_t rate) {
     std::vector<std::pair<int64_t, int64_t>> out;
     const int64_t n = (int64_t)x.size();
-    const int64_t win = std::max<int64_t>(2, rate / 10);
     const int64_t search = std::min<int64_t>(max_n / 2, (int64_t)rate * 5);
     int64_t start = 0;
     while (n - start > max_n) {
-        const int64_t hi = start + max_n, lo = hi - search;
-        int64_t best = hi;
-        double best_e = INFINITY;
-        for (int64_t a = lo; a + win <= hi; a += win / 2) {
-            double e = 0.0;
-            for (int64_t i = a; i < a + win; ++i) e += (double)x[(size_t)i] * x[(size_t)i];
-            if (e < best_e) { best_e = e; best = a + win / 2; }
-        }
+        const int64_t hi = start + max_n;
+        const int64_t best = speech_quiet_point(x, hi - search, hi, rate);
         out.emplace_back(start, best);
         start = best;
     }
@@ -92,10 +85,41 @@ std::vector<std::pair<int64_t, int64_t>> cut_clips(const std::vector<float>& x, 
     return out;
 }
 
-/* The plugin's template with its slots filled, as tokens and as text for the log. */
-int fill_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& context,
-                const std::string& language_text, const std::shared_ptr<mm::Item>& item,
-                PromptInput* out) {
+/* What one clip's reply says: the transcript, and the language when the model named it. A reply
+ * the language was forced in is the transcript alone. */
+struct Heard {
+    std::string language;
+    std::string text;
+};
+
+Heard read_reply(const SpeechFormat& f, const std::string& reply, const std::string& forced) {
+    if (!forced.empty() || f.transcript_open.empty()) return { forced, trim(reply) };
+    const size_t at = reply.find(f.transcript_open);
+    if (at == std::string::npos) return { std::string(), trim(reply) };
+    Heard h;
+    h.text = trim(reply.substr(at + f.transcript_open.size()));
+    const std::string head = reply.substr(0, at);
+    const size_t lead = f.language_lead.empty() ? std::string::npos : head.rfind(f.language_lead);
+    const std::string said = trim(lead == std::string::npos ? head
+                                                            : head.substr(lead + f.language_lead.size()));
+    /* A name the model does not list -- its own "None" for a clip with no speech -- is no
+     * language. */
+    h.language = f.language_name(said);
+    return h;
+}
+
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+}  /* namespace */
+
+/* ------------------------------------------------------------------ shared with realtime.cpp */
+
+int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& context,
+                  const std::string& language_text, const std::shared_ptr<mm::Item>& item,
+                  PromptInput* out) {
     auto pm = std::make_shared<mm::PromptMedia>();
     const std::string& t = f.transcribe_prompt;
     auto add = [&](const std::string& text, bool special) {
@@ -137,38 +161,15 @@ int fill_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& conte
     return RAD_OK;
 }
 
-/* What one clip's reply says: the transcript, and the language when the model named it. A reply
- * the language was forced in is the transcript alone. */
-struct Heard {
-    std::string language;
-    std::string text;
-};
-
-Heard read_reply(const SpeechFormat& f, const std::string& reply, const std::string& forced) {
-    if (!forced.empty() || f.transcript_open.empty()) return { forced, trim(reply) };
-    const size_t at = reply.find(f.transcript_open);
-    if (at == std::string::npos) return { std::string(), trim(reply) };
-    Heard h;
-    h.text = trim(reply.substr(at + f.transcript_open.size()));
-    const std::string head = reply.substr(0, at);
-    const size_t lead = f.language_lead.empty() ? std::string::npos : head.rfind(f.language_lead);
-    const std::string said = trim(lead == std::string::npos ? head
-                                                            : head.substr(lead + f.language_lead.size()));
-    /* A name the model does not list -- its own "None" for a clip with no speech -- is no
-     * language. */
-    h.language = f.language_name(said);
-    return h;
+std::string speech_language_text(const SpeechFormat& f, const std::string& name) {
+    std::string t = f.language_prompt;
+    const size_t at = t.find("{language}");
+    if (at != std::string::npos) t.replace(at, 10, name);
+    return t;
 }
 
-std::string lower(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-
-/* The transcript text a clip's reply has settled so far: what follows the transcript's opener,
- * once it has been generated, with its leading whitespace dropped. A reply that never names it
- * settles nothing until it ends. */
-size_t transcript_start(const SpeechFormat& f, const std::string& text, bool forced, bool closed) {
+size_t speech_transcript_start(const SpeechFormat& f, const std::string& text, bool forced,
+                               bool closed) {
     size_t s = 0;
     if (!forced && !f.transcript_open.empty()) {
         const size_t at = text.find(f.transcript_open);
@@ -179,7 +180,18 @@ size_t transcript_start(const SpeechFormat& f, const std::string& text, bool for
     return s;
 }
 
-}  /* namespace */
+int64_t speech_quiet_point(const std::vector<float>& x, int64_t lo, int64_t hi, int32_t rate) {
+    const int64_t win = std::max<int64_t>(2, rate / 10);
+    lo = std::max<int64_t>(lo, 0);
+    int64_t best = hi;
+    double best_e = INFINITY;
+    for (int64_t a = lo; a + win <= hi; a += win / 2) {
+        double e = 0.0;
+        for (int64_t i = a; i < a + win; ++i) e += (double)x[(size_t)i] * x[(size_t)i];
+        if (e < best_e) { best_e = e; best = a + win / 2; }
+    }
+    return best;
+}
 
 /* THE JOB: the clips, the request each wave of them runs as, and what each clip heard. Shared
  * between the handler and, for a stream, the transport's callbacks. */
@@ -283,12 +295,8 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
     auto job = std::make_shared<TranscriptionJob>();
     const SpeechFormat* fp = &f;
     job->forced = forced;
-    std::string language_text;
-    if (!forced.empty()) {
-        language_text = f.language_prompt;
-        const size_t at = language_text.find("{language}");
-        if (at != std::string::npos) language_text.replace(at, 10, forced);
-    }
+    const std::string language_text = forced.empty() ? std::string()
+                                                     : speech_language_text(f, forced);
     for (const auto& c : cut_clips(samples, max_clip > 0 ? max_clip : (int64_t)samples.size(),
                                    rate)) {
         const std::vector<float> clip(samples.begin() + c.first, samples.begin() + c.second);
@@ -297,7 +305,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
         if (s < 0 || !item)
             return error_response(err_bad("file", "the audio could not be used: " + why), req.peer);
         PromptInput p;
-        if (fill_prompt(f, *deps_.tok, context, language_text, item, &p) < 0)
+        if (speech_prompt(f, *deps_.tok, context, language_text, item, &p) < 0)
             return error_response(err_not_implemented("the model's transcription template has no "
                                                       "{audio} slot"),
                                   req.peer);
@@ -484,7 +492,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
             const Generation* g = in_wave ? &job->gens[k - job->next] : nullptr;
             const bool closed = g ? g->closed : k < job->next;
             const std::string& text = g ? g->text : job->replies[k];
-            const size_t s = transcript_start(*fp, text, !job->forced.empty(), closed);
+            const size_t s = speech_transcript_start(*fp, text, !job->forced.empty(), closed);
             if (s != std::string::npos) {
                 std::string end = closed ? trim(text.substr(std::min(s, text.size())))
                                          : text.substr(s);

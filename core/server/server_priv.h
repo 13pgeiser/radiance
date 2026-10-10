@@ -1,6 +1,6 @@
 /* server_priv.h -- the Server's per-request state, shared by the units that serve requests
- * (server.cpp, speech.cpp). Not part of the server's interface: nothing outside core/server
- * includes it. */
+ * (server.cpp, speech.cpp, realtime.cpp). Not part of the server's interface: nothing outside
+ * core/server includes it. */
 #pragma once
 #include "server.h"
 #include "rad_internal.h"
@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace rad {
+namespace mm { struct Item; }
 namespace server {
 
 /* ------------------------------------------------------------------ per-choice state */
@@ -62,6 +63,26 @@ inline std::string engine_failure(const Sink& s) {
     return why ? fmt("the engine failed this request: %s (%s)", why, rad_strerror(st))
                : fmt("the engine failed this request: %s", rad_strerror(st));
 }
+
+/* ------------------------------------------------------------------ speech (speech.cpp)
+ * The model's transcription format put to use, by the upload route and the realtime one alike. */
+
+/* The plugin's template with its three slots filled -- `context` as plain text, the clip's
+ * placeholder run, `language_text` (speech_language_text, or "") -- as tokens, with the clip
+ * placed. RAD_E_INVAL when the template has no {audio} slot. */
+int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& context,
+                  const std::string& language_text, const std::shared_ptr<mm::Item>& item,
+                  PromptInput* out);
+/* What a forced language puts in the {language} slot: the plugin's language_prompt naming it. */
+std::string speech_language_text(const SpeechFormat& f, const std::string& name);
+/* Where the transcript starts in a reply so far: past the transcript's opener, once it has been
+ * generated, and past the whitespace after it. npos while a reply that is not `closed` has not
+ * named it yet; a closed reply that never named it is all transcript. */
+size_t speech_transcript_start(const SpeechFormat& f, const std::string& text, bool forced,
+                               bool closed);
+/* The centre of the quietest 100 ms of x[lo, hi): where a recording too long for one pass is cut,
+ * between words when there is a pause to cut in. */
+int64_t speech_quiet_point(const std::vector<float>& x, int64_t lo, int64_t hi, int32_t rate);
 
 }  /* namespace server */
 }  /* namespace rad */

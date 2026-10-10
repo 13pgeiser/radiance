@@ -176,6 +176,7 @@ public:
 private:
     struct Generation;
     struct TranscriptionJob;   /* speech.cpp */
+    struct RealtimeSession;    /* realtime.cpp */
     struct StreamState;
 
     static UsageOut usage_of(const OaiRequest& r, const std::vector<Generation>& gens);
@@ -189,6 +190,10 @@ private:
     HttpResponse handle_embeddings(const HttpRequest& req);
     /* OpenAI's /v1/audio/transcriptions, from the model's own RadAudioFormat (speech.cpp). */
     HttpResponse handle_transcription(const HttpRequest& req);
+    /* OpenAI's realtime transcription session over a WebSocket at /v1/realtime: audio streamed
+     * in, the transcript streamed out while it is spoken (realtime.cpp). */
+    void handle_realtime(const HttpRequest& req, WsConn& ws);
+    void realtime_run(RealtimeSession& s, WsConn& ws);
     HttpResponse handle_models(const HttpRequest& req);
     HttpResponse handle_metrics(const HttpRequest& req);
 
@@ -255,7 +260,10 @@ private:
     HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r);
     HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r);
 
-    void  record(const OaiRequest& r, const std::vector<Generation>& gens, Finish overall);
+    /* `quiet` says the request's line at the debug level: one of the many small passes a
+     * realtime session makes, which its own lines account for. */
+    void  record(const OaiRequest& r, const std::vector<Generation>& gens, Finish overall,
+                 bool quiet = false);
 
     Deps           deps_;
     ServerOptions  opt_;
@@ -267,6 +275,7 @@ private:
 
     std::atomic<int64_t> in_flight_{0};
     int64_t              queue_depth_ = 0;
+    std::atomic<int64_t> realtime_sessions_{0};
     std::atomic<bool>    stopping_{false};
     int64_t              started_at_ = 0;
 

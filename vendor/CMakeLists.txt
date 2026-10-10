@@ -62,7 +62,11 @@ target_compile_definitions(rad_vendor_httplib PUBLIC
   CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=1048576
   CPPHTTPLIB_LISTEN_BACKLOG=512
   CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=32768
-  CPPHTTPLIB_TCP_NODELAY=1)
+  CPPHTTPLIB_TCP_NODELAY=1
+  # A WebSocket read waits this long for a frame. The server pings every 30 s, so a live peer --
+  # one that answers the ping -- is never cut off; one that stops answering holds its socket,
+  # and a server shutdown waiting on it, for a minute rather than httplib's five.
+  CPPHTTPLIB_WEBSOCKET_READ_TIMEOUT_SECOND=60)
 
 # ---------------------------------------------------------------- the public face
 # Header-only vendors need no compilation, only a path:

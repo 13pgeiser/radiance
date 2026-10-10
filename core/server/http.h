@@ -82,6 +82,26 @@ struct HttpResponse {
 
 using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
+/* ONE WEBSOCKET CONNECTION, as a socket route sees it: messages in, messages out, and a close.
+ * The route runs for the connection's whole life on the transport's thread for it, reading on
+ * that thread and free to send and close from another -- which is what a route that answers
+ * while it listens needs. In-process, a test hands the route a connection of its own. */
+class WsConn {
+public:
+    virtual ~WsConn() = default;
+    /* Blocks for the next message: true with it in `*msg` and `*binary` saying which frame it came
+     * in, false once the connection is gone. */
+    virtual bool read(std::string* msg, bool* binary) = 0;
+    /* A text message. Safe from any thread; false once the connection is gone. */
+    virtual bool send(const std::string& text) = 0;
+    /* Ends the connection with a close code and reason (RFC 6455 §7.4); a read() blocked on it
+     * returns false once the peer has answered or gone. Safe from any thread. */
+    virtual void close(int code, const std::string& reason) = 0;
+};
+
+/* A socket route: the upgrade request, and the connection it became. */
+using SocketHandler = std::function<void(const HttpRequest&, WsConn&)>;
+
 /* Exact-match routing plus a single ":name" wildcard segment, which is all the OpenAI surface
  * needs (/v1/models/:id). No regex, no priority rules, nothing to reason about. */
 class Router {
@@ -89,6 +109,12 @@ public:
     void add(std::string method, std::string path, Handler h);
     void get(std::string path, Handler h)  { add("GET",  std::move(path), std::move(h)); }
     void post(std::string path, Handler h) { add("POST", std::move(path), std::move(h)); }
+    /* A WebSocket route, exact path. An upgrade request to it becomes a connection the handler
+     * is given; a plain GET to the same path is whatever add() registered there, if anything. */
+    void socket(std::string path, SocketHandler h);
+    /* The handler for an upgrade to `path`, or null. */
+    const SocketHandler* socket_for(const std::string& path) const;
+    std::vector<std::string> socket_routes() const;
 
     /* 404 with a body naming the path, 405 when the path exists under another method. By value,
      * so the transport can move a request -- body included -- into the handler rather than copy
@@ -108,6 +134,7 @@ private:
         Handler h;
     };
     std::vector<Route> routes_;
+    std::vector<std::pair<std::string, SocketHandler>> sockets_;
 };
 
 /* Split "/v1/models/foo?x=1" into path and decoded query parameters. */

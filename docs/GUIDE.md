@@ -1186,6 +1186,7 @@ for a model that takes no images or video.
 | `POST /v1/completions` | raw text completion |
 | `POST /v1/embeddings` | needs a model with an embedding head, else 501 |
 | `POST /v1/audio/transcriptions` | OpenAI's speech to text, for a model whose plugin transcribes (Qwen3-ASR), else 501 — §5.12 |
+| `GET /v1/realtime` (WebSocket) | OpenAI's realtime transcription session: audio streamed in, the words back as they are spoken — §5.12 |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, for Claude Code and the Anthropic SDKs — §5.9 |
 | `POST /v1/responses`, `POST /v1/responses/input_tokens` | OpenAI's Responses API, for Codex and the OpenAI SDKs' `responses` client — §5.9 |
 | `POST /completion`, `/completions`, `POST /infill` | llama-server's native completion and fill-in-the-middle, for llama.vim, llama.vscode and the clients built on llama-server's own API — §5.9 |
@@ -1689,6 +1690,52 @@ The same model answers `/v1/chat/completions` with an `input_audio` part through
 that renders the part's marker where the audio goes (`--override-chat-template`); the checkpoint's
 own template renders audio only for content parts of type `audio`, which this server does not hand
 it.
+
+#### Live: `/v1/realtime`
+
+The same model transcribes speech while it is spoken over a WebSocket at `/v1/realtime`, speaking
+OpenAI's realtime transcription protocol, so a client written for OpenAI's works unchanged. The
+client streams audio in and commits each turn; the server answers with the words as they settle
+and a completed transcript for each turn:
+
+| client sends | server answers |
+|---|---|
+| `session.update` (`session.type: "transcription"`), or the beta's `transcription_session.update` | `session.updated` (`session.created` comes first, unasked) |
+| `input_audio_buffer.append` — base64 of 16-bit little-endian mono PCM; a binary frame of the same bytes also works | `conversation.item.input_audio_transcription.delta` as words settle |
+| `input_audio_buffer.commit` — the turn is over | `input_audio_buffer.committed`, then `...transcription.completed` with the turn's whole transcript and its token usage |
+| `input_audio_buffer.clear` | `input_audio_buffer.cleared` |
+
+The session's settings live under `session.audio.input`:
+
+- **`format`** is `{"type": "audio/pcm", "rate": 24000}` as OpenAI's is; 8, 11.025, 12, 16, 22.05,
+  32, 44.1 and 48 kHz are taken as well, and resampled to the model's 16 kHz.
+- **`transcription`**: `language` (or a one-entry `languages`) forces the language, as `language`
+  does on the upload route; `prompt` and `keywords` are context; `delay` -- `minimal`, `low`,
+  `medium` (the default), `high`, `xhigh` -- trades how soon a word settles for how sure it is.
+- **`turn_detection`** is `null` (the default, as for OpenAI's live models: the client commits
+  each turn) or `{"type": "server_vad", "threshold", "prefix_padding_ms", "silence_duration_ms"}`,
+  which ends a turn at each pause the server hears, with `speech_started` / `speech_stopped`
+  events around it. `semantic_vad` is refused.
+
+**How words settle.** The encoder hears a clip whole, so a turn in progress is heard again from its
+start each time another half second of audio has come in: one short pass, held to the words the
+earlier passes settled and decoding only what follows them. Each pass settles its reply but for the
+last few tokens -- the ones the end of the audio can still change -- and a settled word is never
+taken back: the deltas, joined, are the start of the completed transcript. The words not yet
+settled go out as `radiance.input_audio_transcription.tentative` (`item_id`, `text`), which each
+pass replaces; it is not an OpenAI event, and a client that does not know it ignores it. On
+LibriSpeech streamed at real time, the first word shows half a second into the audio, a word
+settles a median 1.5 s after it first shows (2 s at the 90th percentile), and a turn's completed
+transcript arrives about 0.1 s after its commit -- the same text the upload route gives the same
+audio.
+
+A turn that reaches one encoder pass -- 30 seconds -- is committed at the quietest point of its
+last five seconds, and the rest goes on as the next turn; nothing settles in those five seconds, so
+no word heard after the cut has already gone out as the turn's. A server holds as many sessions as
+`--max-num-seqs`; each runs one pass at a time. With `--api-key`, a socket carries the key as
+`Authorization: Bearer`, or -- from a browser, which cannot set a header on one -- as the
+subprotocol `openai-insecure-api-key.<key>` beside `realtime`, as OpenAI's browser clients send it.
+With `--no-cors`, a page from another origin may not open the socket.
 
 ## 6. Operate it
 
