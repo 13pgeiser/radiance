@@ -943,6 +943,8 @@ const ShowRow kShow[] = {
     { "--busy-prefill-chunk", [](const Config& c) {
           return c.busy_prefill_chunk < 0 ? std::string("auto")
                : c.busy_prefill_chunk == 0 ? std::string("off") : num(c.busy_prefill_chunk); } },
+    { "--prefill-interleave", [](const Config& c) {
+          return c.prefill_interleave > 0 ? num(c.prefill_interleave) : std::string("off"); } },
     { "--max-num-seqs",       [](const Config& c) { return num(c.max_seqs); } },
     { "--max-model-len",      [](const Config& c) {
           return c.max_ctx ? num(c.max_ctx) : std::string("0 (the model's training context)"); } },
