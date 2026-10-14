@@ -1426,8 +1426,17 @@ int Engine::arena_step(const RadBatch* b) {
             }
         }
         RAD_TRY(r->ctx.set_level(level));
-        /* The full plan lends nothing, so its top -- the staging region -- is the step's. */
-        r->stager.set_full_arena(level == 0);
+        /* The full plan lends nothing, so its top -- the staging region -- is the step's; the
+         * span's shared level keeps a place of its own for the ring (stager.h); every other
+         * level lends both. */
+        char* const ring = level == 0 ? r->stager.ring_full()
+                         : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0
+                               ? r->stager.ring_low() : nullptr;
+        r->stager.set_ring(ring);
+        /* The next step's first layers go ahead only from the full plan, into the region at the
+         * top that no level's buffers use. At the shared level the ring is memory the full plan
+         * computes in, and a copy still going there when such a step starts would race it; a
+         * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);

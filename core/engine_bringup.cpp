@@ -1204,6 +1204,11 @@ int Engine::declare() {
     return RAD_OK;
 }
 
+/* The mebibyte between a level's highest buffer and the memory above it, which is lent or holds
+ * the stager's ring: what a kernel writes past the rows it was given lands there rather than in
+ * an expert's weights. */
+static constexpr int64_t kArenaGuard = 1ll << 20;
+
 /* THE ACTIVATION ARENA'S SMALLER LEVELS, sized by the plugin itself.
  *
  * Every activation is declared for the largest step, and a decode step is a few dozen rows of the
@@ -1219,6 +1224,10 @@ int Engine::declare() {
  * a multiple of every tile, and a level is held to the same property so that padding never reaches
  * the next buffer or the memory past the level's end. Each level above is four times the one
  * below, up to the chunk.
+ *
+ * UNDER --prefill-span ONE LEVEL MORE: the step that shares its budget (prefill_shared_tok). The
+ * full plan is sized for a spanned step, which only a prefill alone in its step takes; every other
+ * step is at most the shared size, and at this level the span's extra rows are lent while it runs.
  *
  * A refusal costs a level and nothing else: the arena is lent from the levels that were accepted,
  * or not at all. */
@@ -1237,6 +1246,13 @@ void Engine::probe_arena_levels() {
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;
     for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
+    arena_span_rows_ = 0;
+    const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
+    if (span_rows >= lo && span_rows < cfg_.max_tok &&
+        std::find(want.begin(), want.end(), span_rows) == want.end()) {
+        want.push_back(span_rows);
+        std::sort(want.begin(), want.end());
+    }
 
     /* One sizing declare a (level, rank), all of them side by side: a sizing declare selects and
      * initialises nothing, so they share no state, and each is a whole declare of the model. */
@@ -1285,6 +1301,7 @@ void Engine::probe_arena_levels() {
         }
         for (size_t i = 0; i < nr; ++i)
             ranks_[i]->arena_levels.push_back(std::move(got[l * nr + i]));
+        if (R == span_rows) arena_span_rows_ = R;
         said += fmt("%s%lld tokens use %s", said.empty() ? "" : ", ", (long long)R,
                     humanb(ranks_[0]->arena_levels.back().end).c_str());
     }
@@ -3474,10 +3491,21 @@ int Engine::start() {
          * arena level is the only one that finds the region unlent, so that is the smallest pass
          * it arms for. */
         if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && !r->arena_levels.empty()) {
+            /* The smallest pass is one past every level that lends the ring. The span's shared
+             * level does not: it keeps its own place for it, right above its buffers and the
+             * guard, wherever that is below the region at the top (stager.h). */
             int64_t top_level = 0;
-            for (const ArenaLevel& lv : r->arena_levels) top_level = std::max(top_level, lv.rows);
+            r->arena_low_off = -1;
+            for (const ArenaLevel& lv : r->arena_levels) {
+                if (lv.rows != arena_span_rows_) { top_level = std::max(top_level, lv.rows); continue; }
+                const int64_t off = (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) /
+                                    RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+                r->arena_low_off = std::min(off, r->program.arena_stage_off);
+            }
+            char* const base = (char*)r->ctx.arena_base();
             RAD_TRY(r->stager.init(r->program, r->plan, &r->mover,
-                                   (char*)r->ctx.arena_base() + r->program.arena_stage_off,
+                                   base + r->program.arena_stage_off,
+                                   r->arena_low_off >= 0 ? base + r->arena_low_off : nullptr,
                                    r->program.arena_stage_bytes, top_level + 1));
             if (r->stager.enabled() && r->index == 0)
                 RAD_INFO("prefill staging: a %s ring at the top of the arena; a step of more "
@@ -3594,7 +3622,6 @@ int Engine::start() {
      * would stay corrupt for as long as the unit stayed resident. */
     arena_rows_.clear();
     if (!ranks_.empty() && !ranks_[0]->arena_levels.empty() && ranks_[0]->heat.enabled()) {
-        static constexpr int64_t kGuard = 1ll << 20;
         bool ok = true;
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
@@ -3603,8 +3630,14 @@ int Engine::start() {
             const int64_t top = P.arena_bytes;
             for (const ArenaLevel& lv : r->arena_levels) {
                 if (r->ctx.add_level(lv.rows, lv.offset, lv.decl) < 0) { ok = false; break; }
-                const int64_t edge = (lv.end + kGuard + RAD_ALIGN_UNIT - 1) /
-                                     RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+                /* The span's shared level keeps the stager's ring above its buffers: it lends
+                 * what is above the ring. */
+                const bool ring = lv.rows == arena_span_rows_ && r->arena_low_off >= 0 &&
+                                  r->stager.enabled();
+                const int64_t edge = ring
+                    ? (r->arena_low_off + P.arena_stage_bytes + RAD_ALIGN_UNIT - 1) /
+                          RAD_ALIGN_UNIT * RAD_ALIGN_UNIT
+                    : (lv.end + kArenaGuard + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
                 r->arena_lent.push_back(top > edge ? top - edge : 0);
             }
             if (!ok) break;

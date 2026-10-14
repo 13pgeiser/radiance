@@ -373,6 +373,10 @@ private:
     int  arena_step(const RadBatch* b);
     void arena_tick(uint64_t now_ns);
     std::vector<int64_t> arena_rows_;
+    /* The span's shared level (Engine::probe_arena_levels): the rows of the level a step of one
+     * interval runs at under --prefill-span, where the prefill stager's ring is the level's own
+     * (stager.h); 0 without one. */
+    int64_t  arena_span_rows_ = 0;
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;

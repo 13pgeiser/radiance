@@ -24,7 +24,16 @@
  * smaller than the arena's full plan LENDS that top to the expert slab, so the region is the
  * stager's only in a step at the full plan -- which is exactly the steps worth staging for -- and
  * the rest of the time it holds resident experts like any other lent slot. The scheduler says
- * which it is, pass by pass (set_full_arena).
+ * which it is, pass by pass (set_ring).
+ *
+ * UNDER --prefill-span THE RING HAS A SECOND PLACE. The full plan is sized for a spanned step, and
+ * a step of one interval -- every chunk that shares its step, every short prompt -- runs at the
+ * level of that size (Engine::probe_arena_levels). That level puts the ring right above its own
+ * buffers, so everything over it, the span's extra rows included, is lent to the slab while such
+ * steps run, and the step is still staged. A pass whose ring is in the other place than the
+ * last one's moves it first (rebase): the copies still going into the old place finish before
+ * the compute stream reaches the new step, and the copies into the new place wait for the work
+ * already on the compute stream, which used that memory for its own buffers.
  *
  * ---- WHY A RING AND NOT TWO BUFFERS ------------------------------------------------------------
  *
@@ -102,14 +111,20 @@ public:
     ~PrefillStager() override;
 
     /* The routed layers of `plan` and the ops that read them, and `bytes` of device memory at
-     * `region` as the ring. `min_rows` is the smallest pass it arms for. Leaves it disabled --
-     * enabled() false -- when the plan has no routed layer with a pooled unit to stage. */
-    int init(const Program& prog, const Plan& plan, Mover* mover, char* region, int64_t bytes,
-             int64_t min_rows);
+     * `region` as the ring -- or at `low`, the ring's place under the span's shared level, when
+     * there is one (null otherwise). `min_rows` is the smallest pass it arms for. Leaves it
+     * disabled -- enabled() false -- when the plan has no routed layer with a pooled unit to
+     * stage. */
+    int init(const Program& prog, const Plan& plan, Mover* mover, char* region, char* low,
+             int64_t bytes, int64_t min_rows);
 
-    /* Per pass, before it is released: whether the step runs at the arena's full plan, which is
-     * when the region is not lent. */
-    void set_full_arena(bool full) { full_ = full; }
+    /* Per pass, before it is released: where the ring is for the step -- the region at the full
+     * plan, `low` at the span's shared level -- or null when the step's level lends both. */
+    void set_ring(char* base) { want_ = base; }
+    /* The ring's two places: at the full plan, and at the span's shared level (the same one when
+     * there is no such level). */
+    char*   ring_full() const { return region_; }
+    char*   ring_low() const { return low_; }
     /* Per step, before it is released: whether the step after it goes on with a prompt in a pass
      * this stager arms for, so this step's trunk pass stages that pass's first layers. */
     void set_next_prefill(bool more) { next_prefill_ = more; }
@@ -166,6 +181,12 @@ private:
 
     Mover*   mover_ = nullptr;
     char*    region_ = nullptr;
+    char*    low_ = nullptr;           /* the ring's place at the span's shared level, or null */
+    char*    base_ = nullptr;          /* where the places in the ring are */
+    char*    want_ = nullptr;          /* where this pass wants it (set_ring) */
+    bool     rebase_ = false;          /* the pass moves the ring before its first copy */
+    RadEvent moved_t_ = nullptr;       /* the move's two waits: behind the mover's stream, */
+    RadEvent moved_c_ = nullptr;       /* and behind the compute stream */
     int64_t  ring_ = 0;
     int64_t  head_ = 0;                /* bytes handed out since bring-up */
     int64_t  min_rows_ = 0;
@@ -179,7 +200,6 @@ private:
     int32_t  gate_li_[kGates] = {};    /* the layer each gate was recorded at this pass, or -1 */
     int32_t  first_li_ = -1;           /* the pass's first routed layer */
 
-    bool     full_ = false;
     bool     armed_ = false;
     /* armed_ as the last trunk pass's begin_pass set it, which end_pass leaves alone: the engine
      * asks after the pass has ended. */
@@ -196,6 +216,7 @@ private:
     void withdraw_early();
     int  take(int64_t want, bool partial, int32_t* out);
     int  recycle_front();
+    int  rebase(RadStream s);
     void retire(Place& p);
 };
 

@@ -12,10 +12,12 @@ PrefillStager::~PrefillStager() {
     }
     for (RadEvent& g : gate_)
         if (g) rad_event_destroy(g);
+    if (moved_t_) rad_event_destroy(moved_t_);
+    if (moved_c_) rad_event_destroy(moved_c_);
 }
 
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
-                        int64_t bytes, int64_t min_rows) {
+                        char* low, int64_t bytes, int64_t min_rows) {
     layers_.clear();
     if (!mover || !region || bytes <= 0) return RAD_OK;
 
@@ -62,6 +64,10 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
 
     mover_ = mover;
     region_ = region;
+    low_ = low ? low : region;
+    base_ = region;
+    want_ = nullptr;
+    rebase_ = false;
     ring_ = bytes / 2 / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT * 2;
     head_ = 0;
     min_rows_ = min_rows;
@@ -83,21 +89,30 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
         }
         gate_li_[i] = -1;
     }
+    if ((!moved_t_ && rad_event_create_local(&moved_t_) < 0) ||
+        (!moved_c_ && rad_event_create_local(&moved_c_) < 0)) {
+        layers_.clear();
+        return RAD_E_DEVICE;
+    }
     /* The backend opens what its first list needs -- the card's DMA queue -- here at bring-up, not
      * inside the first long prompt's first step. */
     return rad_memcpy_list_async(nullptr, 0, 0, mover_->transfer_stream());
 }
 
-/* A TRUNK PASS AT THE FULL PLAN AND LARGE ENOUGH, and only that (see the top of stager.h). The
- * next trunk pass's first layers, staged at the end of the last one, are this pass's if it arms
- * and go back to the pool if it does not. */
+/* A TRUNK PASS WHOSE LEVEL HAS A RING AND LARGE ENOUGH, and only that (see the top of
+ * stager.h). The next trunk pass's first layers, staged at the end of the last one, are this
+ * pass's if it arms with the ring where they are, and go back to the pool if it does not. */
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
-    armed_ = full_ && enabled() && b->n_tok >= min_rows_;
+    armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
     staged_ = armed_;
     if (!armed_) {
         withdraw_early();
         return false;
+    }
+    if (want_ != base_) {
+        withdraw_early();
+        rebase_ = true;
     }
     first_op_ = true;
     next_ = 0;
@@ -135,6 +150,25 @@ int PrefillStager::recycle_front() {
     p.free_rec = p.read = p.retired = false;
     ring_order_.pop_front();
     spare_.push_back(i);
+    return RAD_OK;
+}
+
+/* THE RING MOVES (see the top of stager.h), at the first op of a pass whose ring is not where the
+ * last armed pass left it. Nothing in it is published any more (begin_pass withdrew it), so it
+ * starts over, empty, at its new place -- behind two waits, since either place is the other
+ * level's buffers: the compute stream does not reach the new step before the copies still going
+ * into the old place have landed, and the first copy into the new place does not start before the
+ * work already on the compute stream, which read and wrote it, is done. */
+int PrefillStager::rebase(RadStream s) {
+    rebase_ = false;
+    const RadStream t = mover_->transfer_stream();
+    RAD_TRY(rad_event_record(moved_t_, t));
+    RAD_TRY(rad_event_wait(s, moved_t_));
+    RAD_TRY(rad_event_record(moved_c_, s));
+    RAD_TRY(rad_event_wait(t, moved_c_));
+    while (!ring_order_.empty()) RAD_TRY(recycle_front());
+    head_ = 0;
+    base_ = want_;
     return RAD_OK;
 }
 
@@ -190,8 +224,8 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     if (gate) RAD_TRY(rad_event_wait(mover_->transfer_stream(), gate));
     /* A place that runs past the region's end goes on at its start. */
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
-    Mover::StageSpan sp[2] = { { region_ + off, std::min(len, ring_ - off) },
-                               { region_, len - std::min(len, ring_ - off) } };
+    Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
+                               { base_, len - std::min(len, ring_ - off) } };
     RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged));
     if (p.staged.empty()) {
         p.li = -1;
@@ -233,6 +267,7 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
      * the ring allow. The layers the pass before staged for it are its own from here. */
     if (first_op_) {
         first_op_ = false;
+        if (rebase_) RAD_TRY(rebase(s));
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
                                          [](const Layer& L, int32_t op) { return L.first_op < op; });
         if (it != layers_.end()) {

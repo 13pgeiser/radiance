@@ -74,6 +74,9 @@ struct Engine::Rank {
     /* Per Ctx level (0 is the full plan): the bytes at the top of this rank's arena that level
      * leaves to the expert slab. */
     std::vector<int64_t>    arena_lent;
+    /* Where the prefill stager's ring is at the span's shared level, from the arena's base; -1
+     * without that level. */
+    int64_t                 arena_low_off = -1;
     /* THE PREFILL STAGER (core/place/stager.h): the next routed layer's pooled experts, copied into
      * the top of this rank's arena while a full-plan step runs the layer before. */
     PrefillStager stager;

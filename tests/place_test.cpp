@@ -2436,11 +2436,20 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
 
     const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
     const int64_t half = each * 8;
-    std::vector<char> region((size_t)(2 * half));
+    /* The ring's region and, above it, its other place (the span's shared level). */
+    std::vector<char> region((size_t)(4 * half));
+    char* const low = region.data() + 2 * half;
     auto in_ring = [&](const std::vector<rad_weight>& ws) {
         for (rad_weight w : ws) {
             const char* p = (const char*)m.residency()->lookup(w)->ptr;
             if (p < region.data() || p >= region.data() + 2 * half) return false;
+        }
+        return true;
+    };
+    auto in_low = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < low || p >= low + 2 * half) return false;
         }
         return true;
     };
@@ -2450,19 +2459,19 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     };
 
     PrefillStager st;
-    CHECK_OK(st.init(f.prog, plan, &m, region.data(), 2 * half, 64));
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
     REQUIRE(st.enabled());
     CHECK_EQ(st.n_layers(), (size_t)2);
     CHECK_EQ(st.ring_bytes(), 2 * half);
 
     RadBatch b{};
     b.n_tok = 8;
-    st.set_full_arena(true);
+    st.set_ring(st.ring_full());
     CHECK(!st.begin_pass(&b));                        /* too few rows */
     b.n_tok = 128;
-    st.set_full_arena(false);
-    CHECK(!st.begin_pass(&b));                        /* the arena's top is lent */
-    st.set_full_arena(true);
+    st.set_ring(nullptr);
+    CHECK(!st.begin_pass(&b));                        /* the level lends the ring's places */
+    st.set_ring(st.ring_full());
     CHECK(st.begin_pass(&b));
 
     bool resync = false;
@@ -2499,6 +2508,26 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK(st.begin_pass(&b));
     CHECK_OK(st.before_op(0, compute, &resync));
     CHECK(in_ring(p0));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+
+    /* At the span's shared level the ring is in its other place: the pass moves it there, and the
+     * next pass at the full plan moves it back. */
+    st.set_ring(st.ring_low());
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK(resync);
+    CHECK(in_low(p0));
+    CHECK(in_low(p1));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+    st.set_ring(st.ring_full());
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK(in_ring(p0));
+    CHECK(in_ring(p1));
     CHECK_OK(st.end_pass(compute));
     CHECK(at_home(p0));
     CHECK(at_home(p1));
@@ -2562,7 +2591,7 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
     const int64_t ring = most * 7 / 2 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
     std::vector<char> region((size_t)ring);
     PrefillStager st;
-    CHECK_OK(st.init(f.prog, plan, &m, region.data(), ring, 64));
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, ring, 64));
     REQUIRE(st.enabled());
     CHECK_EQ(st.n_layers(), (size_t)kL);
     REQUIRE(st.ring_bytes() == ring);
@@ -2593,7 +2622,7 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
 
     RadBatch b{};
     b.n_tok = 128;
-    st.set_full_arena(true);
+    st.set_ring(st.ring_full());
     bool ran_ahead = false;
     std::vector<int> ls;
     for (int pass = 0; pass < 3; ++pass) {
@@ -2686,7 +2715,7 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     const int64_t ring = most * 8 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
     std::vector<char> region((size_t)ring);
     PrefillStager st;
-    CHECK_OK(st.init(f.prog, plan, &m, region.data(), ring, 64));
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, ring, 64));
     REQUIRE(st.enabled());
     CHECK_EQ(st.n_layers(), (size_t)(kL - 1));
     const int lead = (int)PrefillStager::lead();
@@ -2729,7 +2758,7 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
 
     RadBatch b{};
     b.n_tok = 128;
-    st.set_full_arena(true);
+    st.set_ring(st.ring_full());
 
     /* No next step: the end leaves everything home. The engine asks whether the step staged
      * after the pass has ended, so the answer outlives end_pass. */
