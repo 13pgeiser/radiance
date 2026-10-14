@@ -12608,6 +12608,15 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
                 for (int64_t i = 0; i < T; ++i)
                     if (ex[(size_t)i] == e) sorted[(size_t)pos++] = (int32_t)i;
         }
+        /* ye's rows are in sorted order, so the kernel resolves token tok, slot j to the sorted
+         * ROW holding slot f = tok*k+j -- the inverse of `sorted` (s_i[f - lo] = i in
+         * r4d_ar_oneshot_2rank_exact.hip's scan, inv[f] = i in r4d_ar_gather_inv_kernel). The
+         * oracle inverts the same way; reading sorted forward would gather the wrong row. */
+        std::vector<int32_t> inv((size_t)(gather ? T : 0), -1);
+        for (int64_t i = 0; gather && i < T; ++i) {
+            const int32_t f = sorted[(size_t)i];
+            if (f >= 0 && f < T) inv[(size_t)f] = (int32_t)i;
+        }
 
         std::vector<ArHc> t((size_t)world);
         std::vector<std::thread> th;
@@ -12665,7 +12674,7 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
                 for (int64_t e = 0; e < n; ++e) {
                     float acc = 0.0f;
                     for (int64_t j = 0; j < k; ++j) {
-                        const int32_t idx = x.sorted[(size_t)(tok * k + j)];
+                        const int32_t idx = inv[(size_t)(tok * k + j)];
                         if (idx < 0) continue;
                         acc += h_bf16(x.ew[(size_t)(tok * k + j)]) *
                                h_bf16(x.ye[(size_t)(idx * n + e)]);
