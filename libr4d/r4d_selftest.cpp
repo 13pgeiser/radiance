@@ -12461,6 +12461,7 @@ struct ArHc {
     int64_t M = 0, n = 0, hc = 2, top_k = 0;   /* top_k 0: the plain fused write */
     const char* act = nullptr;                 /* gather's shared arm: null operand, "none", "sigmoid" */
     bool use_scratch = false;                  /* hand the inverse table's scratch to the gather */
+    bool ts = false;                           /* the declare states `ts` 1: the two-shot fused write */
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
     std::vector<uint16_t> y_in, inj, h0;       /* what we hand the kernel */
@@ -12477,6 +12478,7 @@ static void ar_hc_worker(ArHc* t) {
                                  PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 0) };
     if (gather) ps.push_back(PI("top_k", t->top_k));
     if (t->act) ps.push_back(PS("act", t->act));
+    if (t->ts) ps.push_back(PI("ts", 1));   /* as the prefill declares state it (cArTsHcWrite4) */
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
 
@@ -12557,7 +12559,7 @@ static uint16_t h_bf16_away(float f) {
 }
 
 static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
-                             int world, bool want_gather) {
+                             int world, bool want_gather, bool ts) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if ((int)devs.size() < world) {
@@ -12566,7 +12568,16 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
     }
     struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
     std::vector<Shape> shapes;
-    if (!want_gather) {
+    if (ts) {
+        /* The two-shot's own territory. The first two are the one-shot case's shapes -- the
+         * two rows must agree at the sizes the OTHER one serves too; M=205 at n=2560 is the band
+         * edge itself, the first row count whose message passes 524288 elems (204 * 2560 is
+         * under, 205 * 2560 = 65600 words is the first the two-shot's rows take, and its entry
+         * refuses any message whose 16B words do not divide by four -- it does: 65600 % 4 == 0);
+         * M=2048 is the shipped prefill chunk. */
+        shapes = { { 8, 1024, 4, 0, nullptr, false }, { 64, 2560, 2, 0, nullptr, false },
+                   { 205, 2560, 2, 0, nullptr, false }, { 2048, 2560, 2, 0, nullptr, false } };
+    } else if (!want_gather) {
         /* A decode step's rows and a chunk's, both under the one-shot bands. */
         shapes = { { 8, 1024, 4, 0, nullptr, false }, { 64, 2560, 2, 0, nullptr, false } };
     } else {
@@ -12624,6 +12635,7 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
             ArHc& x = t[(size_t)r];
             x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world;
             x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act; x.use_scratch = sh.scratch;
+            x.ts = ts;
             x.y_in.resize((size_t)(M * n));
             x.inj.resize((size_t)(M * hc));
             x.h0.resize((size_t)(M * hc * n));
@@ -14677,24 +14689,30 @@ static void device_phase(const Plugin& pl) {
     /* THE FUSED WRITE ROWS, at both shipped widths and both of their gathers. The `_host` twins
      * take the same calls -- the twins differ only in where the mailbox lives. */
     for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
-                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank" }) {
+                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
+                              "ar_twoshot_hc_write_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             if (!g_case) std::printf("\ncross-rank, fused with the gated residual write\n");
             std::printf("  %s\n", n.c_str());
             ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
-                             std::strstr(base, "gather") != nullptr);
+                             std::strstr(base, "gather") != nullptr,
+                             std::strstr(base, "twoshot") != nullptr);
         }
     }
-    /* The 8-rank rows cannot be exercised on a four-card box. Reported as skipped rather
+    /* The 4- and 8-rank rows cannot be exercised on a two-card box. Reported as skipped rather
      * than quietly passing: a row that has never been launched is not a row that works. */
     auto skip_pair = [](const char* base, const char* why) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" })
             if (sel(n.c_str())) skip(n.c_str(), why);
     };
-    /* Only the 8-rank rows now: the four-rank ones are dispatched above and skip themselves with
-     * the width they need. */
-    for (const char* n : { "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact", "ar_gather_8rank" })
+    /* The fused two-shot write is dispatched above and skips itself with the width it needs;
+     * the other four-rank families ride the blanket skip until the wide harness lands. */
+    for (const char* n : { "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+                           "ar_twoshot_4rank_ti8" })
+        skip_pair(n, "needs 4 or 8 cards");
+    for (const char* n : { "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact",
+                           "ar_gather_8rank" })
         skip_pair(n, "needs 8 cards");
     skip_pair("ar_oneshot_2rank_wht6", "lossy wire: needs a tolerance harness, not a smoke test");
     skip_pair("ar_ln_had_quant_i8", "two-rank fusion: needs the same harness as the wht6 wire");
