@@ -146,6 +146,10 @@ struct HyperConn {
      * and the payload is 2.6x smaller than the exact one. */
     rad_op     op_ar_write = 0;
     rad_op     op_ar_write6 = 0;
+    /* The same write on the four-rank exact TWO-SHOT, declared only over the prefill band (the
+     * rows above ar_wide_write_rows) and keyed on `ts` 1; 0 where not declared. ar_write picks it
+     * for exactly the steps ar_wide_write_exact takes above the decode/verify bound. */
+    rad_op     op_ar_ts_write = 0;
     /* AND WITH THE MoE GATHER FOLDED IN FRONT OF THAT: the block behind this write leaves its
      * routed experts' rows unsummed, and the reduction's message is their sum. Declared by
      * declare_gather() after the block, whose buffers it reads; `gather_rows` is the bound it serves
@@ -164,6 +168,8 @@ struct HyperConn {
      * has no fused form, and the block's own collective then runs in front of the plain write. At
      * four ranks there is no rotated form, so a step ar_exact_write_takes declines gets 0. */
     rad_op ar_write(int64_t T) const {
+        if (g.world == 4 && op_ar_ts_write && T > ar_wide_write_rows(g) && ar_wide_write_exact(g, T))
+            return op_ar_ts_write;
         return ar_exact_write_takes(g, T) ? op_ar_write : op_ar_write6;
     }
     /* WHETHER THIS STEP'S WRITE REDUCES THE BLOCK'S OUTPUT. The block in front asks the same
@@ -323,6 +329,21 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
                                 RAD_NOWEIGHTS),
                              {w.x.x, w.inj, w.h}, {w.x.x, w.h});
+        /* AND THE TWO-SHOT'S BYTES ABOVE THAT BAND, at four ranks only: a prefill chunk's message
+         * is where the two hops beat the one-shot's (ws-1)*N send. Declared over the rows the
+         * one-shot's band leaves, with `ts` 1 stated -- the row that serves it constrains `ts`, so
+         * this declare cannot land on the one-shot row and the decode/verify declares (which omit
+         * `ts`) cannot land on that one. A handle that did not resolve is 0 and the prefill steps
+         * keep the unfused pair, exactly as the one-shot's absence keeps it. */
+        if (op_ar_write && c.reduce && g.world == 4 && ar_rows + 1 <= g.max_tok)
+            op_ar_ts_write = rw(b, RAD_OP(b, "ar_hc_write",
+                                  RAD_PARAMS(RAD_RANGE("M", ar_rows + 1, g.max_tok),
+                                             RAD_INT("n", g.n_embd),
+                                             RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
+                                             RAD_STR("dtype", g.dtype), RAD_INT("wire", 0),
+                                             RAD_INT("ts", 1)),
+                                  RAD_NOWEIGHTS),
+                               {w.x.x, w.inj, w.h}, {w.x.x, w.h});
         /* The rotated form at two ranks only: the op has no four-rank form on that wire
          * (docs/OPS.md), and an op declared that nothing resolves is reported at startup as a
          * band a request cannot run in. */
