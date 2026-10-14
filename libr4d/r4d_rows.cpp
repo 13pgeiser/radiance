@@ -517,6 +517,7 @@ static const RadOperandSpec oHcWrite[] = {
 static const RadParamSpec pArHcWrite[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("world_size"), P_STR("dtype"),
     P_INTO("wire"),   /* 0 = exact bf16, 6 = rotated 6-bit */
+    P_INTO("ts"),     /* 1 = the two-shot's bytes are wanted (the prefill-sized steps at 4 ranks) */
 };
 static const RadOperandSpec oArHcWrite[] = {
     { "y", RAD_OPD_INOUT, 0 }, { "inj", RAD_OPD_IN, 0 }, { "h", RAD_OPD_INOUT, 0 },
@@ -3579,6 +3580,15 @@ static const RadConstraint cArHcWrite4[] = {
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
+/* The four-rank fused write on the TWO-SHOT: cArHcWrite4 plus `ts` 1, stated only on the prefill-
+ * sized declares. A constraint on an absent key does not hold (cArHcWrite4's reason restated), so
+ * the decode/verify declares -- which omit `ts` -- cannot reach this row, and a prefill declare
+ * that states `ts` 1 matches both rows and R4D_PRIO_AR_TWOSHOT hands it to this one. */
+static const RadConstraint cArTsHcWrite4[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("wire", 0), C_EQ("ts", 1),
+    C_P2P,
+};
 /* ar_hc_write's bounds and the gather's: top_k up to the 64 slots a row's table holds in LDS. */
 static const RadConstraint cArGatherHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
@@ -6330,6 +6340,23 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   ROW(cArHcWrite4), ROW(tAr), nullptr,
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_hc_write_4rank, nullptr, nullptr, nullptr,
   r4d_shape_ar_hc_write },
+
+{ "ar_twoshot_hc_write_4rank", "ar_hc_write", "norm",
+  "the four-rank exact TWO-SHOT all-reduce and the gated residual's write that follows it, in one "
+  "kernel: h[s] += inj[s] * y over the reduced y, behind both the reduce and the assemble",
+  "exactly 4 ranks, all peer-accessible; exact wire only, and `ts` 1 stated -- a declare that "
+  "omits `ts` belongs to the one-shot row; n a multiple of 8 and y unpitched, because y is the "
+  "message and a block pushes it as 16B words; the stream pitch a multiple of 8; hc 2..8; the "
+  "message shards evenly over the ranks and 2x a shard fits the slot, as ar_twoshot_4rank_exact; "
+  "the two-shot's handshake, slots and shard partition on the wide family's flag/seq set, an "
+  "instance keyed by its own M bound; cudagraph-safe",
+  "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the "
+  "four-rank exact two-shot stores it, and the write in hc_write's arithmetic over that bf16 "
+  "value -- byte-identical to the pair it replaces",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_TWOSHOT,
+  ROW(cArTsHcWrite4), ROW(tAr), nullptr,
+  r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_hc_write_4rank,
+  nullptr, nullptr, nullptr, r4d_shape_ar_hc_write },
 
 { "ar_gather_hc_write", "ar_gather_hc_write", "norm",
   "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the "

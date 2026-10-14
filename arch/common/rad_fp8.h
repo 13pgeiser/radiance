@@ -359,16 +359,27 @@ inline int64_t ar_exact_write_rows(const Geom& g) {
  *             so the architecture holds no copy of it. The fused one-shot serves any message it was
  *             declared for with the same bytes, so this bound is a cost, not a correctness line.
  *   exact     --tp-wire exact, or a message the four-rank lossy row serves exactly itself: one
- *             kArWideWireTile does not tile, or one under `min_bytes`, both of which that row hands
- *             to the exact sum. ar_wire_is_exact's three facts, with that wire's tile.
+ *             kArWideWireTile does not tile, or one under `min_bytes`, both of which that wire's
+ *             row hands to the exact sum. ar_wire_is_exact's three facts, with that wire's tile.
+ *
+ * Above ar_wide_write_rows the step is a prefill chunk, and where the wire says exact the fused
+ * write rides the TWO-SHOT's bytes there (the ar_twoshot_hc_write_4rank row, declared over that
+ * band and keyed on `ts` 1) -- two hops beat the one-shot's (ws-1)*N send at these sizes. Such a
+ * message must also shard evenly over the ranks in whole 16B words, which the row's entry refuses,
+ * so the predicate declines it and the step keeps the unfused pair. Both sides ask THIS predicate
+ * -- the write (HyperConn::ar_write) and the block in front (ar_taken with kArOutExact) -- so they
+ * cannot diverge on any of these facts.
  *
  * ar_wire_is_exact itself stays false off two ranks: the embedding's collective asks it whether
  * layer 0's fused norm absorbs that reduction, and at four no norm does. Every rank evaluates this
  * on the same T, so none can take a different branch. */
 inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
-    if (g.world != 4 || T < 1 || T > ar_wide_write_rows(g)) return false;
+    if (g.world != 4 || T < 1 || T > g.max_tok) return false;
     const int64_t numel = T * g.n_embd;
     if (numel <= 0) return false;
+    /* Past the one-shot's band the fused write is the two-shot, which shards the message in whole
+     * 16B words: words16 = numel / 8 at bf16. */
+    if (T > ar_wide_write_rows(g) && (numel / 8) % g.world) return false;
     if (g.wire_exact) return true;
     if (numel % kArWideWireTile) return true;
     return numel * 2 < g.wire_min_bytes;   /* bf16 on the wire */

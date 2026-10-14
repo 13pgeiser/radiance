@@ -2306,6 +2306,9 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK(count_op(b[r], "ar_gather_hc_write") <= count_op(b[r], "moe_gather"));
         for (const RecOp& o : b[r].ops) {
             if (o.op != "ar_hc_write" && o.op != "ar_gather_hc_write") continue;
+            /* The two-shot's prefill-band declare is over the rows the one-shot's band leaves, so
+             * the decode/verify bound below holds only for the declares that omit `ts`. */
+            if (param(&o, "ts") != nullptr) continue;
             CHECK_EQ(pint(&o, "world_size"), world);
             CHECK_EQ(pint(&o, "wire"), 0);                 /* exact only, and stated */
             const RecParam* m = param(&o, "M");
@@ -2496,6 +2499,7 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK(count_op(b4, "ar_gather_hc_write") > 0);
         for (const RecOp& o : b4.ops) {
             if (o.op != "ar_hc_write" && o.op != "ar_gather_hc_write") continue;
+            if (param(&o, "ts") != nullptr) continue;      /* the two-shot's prefill band, above */
             CHECK_EQ(pint(&o, "wire"), 0);
             const RecParam* m = param(&o, "M");
             REQUIRE(m != nullptr);

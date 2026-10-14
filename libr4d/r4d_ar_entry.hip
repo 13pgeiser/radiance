@@ -1615,3 +1615,49 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               cfgv.drain, cfgv.acq, cfgv.pub));
     return RAD_OK;
 }
+
+/* THE FUSED WRITE ON THE FOUR-RANK TWO-SHOT: the same bytes as r4d_rad_ar_hc_write_4rank for the
+ * messages where the two-shot's traffic (2*(ws-1)/ws*N per rank in two hops) beats the one-shot's
+ * ((ws-1)*N in one), i.e. the prefill-sized steps. The row is keyed on an optional `ts` 1 the
+ * architecture states only on those declares; the decode/verify declares omit it and a constraint
+ * on an absent key does not hold, so the one-shot row keeps them (cArTsHcWrite4).
+ *
+ * The guards are the two-shot's own (r4d_rad_ar_twoshot_4rank_exact) over the write's message;
+ * every early return below is RAD_E_* and safe: the launch never ran, so nothing incremented and
+ * there is no link hold to end (this row answers collective=1 — the barrier ends the step, no
+ * link_gate wiring, exactly as the one-shot fused row). The block rule is the two-shot's shard
+ * basis (words16/world, cap clamped to 24) — the same rule ar_setup applies with shard_nb=1. */
+extern "C" int r4d_rad_ar_twoshot_hc_write_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    HcWriteArgs w;
+    const int arc = ar_hc_write_args(a, in, &w);
+    if (arc != RAD_OK) return arc;
+    if (w.wire != 0) return RAD_E_UNSUPPORTED;
+
+    /* The two-shot's own message rules, so nothing the launcher throws on reaches it. */
+    if (w.M * w.n > R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) return RAD_E_SHAPE;
+    const long words16 = (long)(w.M * w.n * 2 / 16);
+    if (words16 % in->world) return RAD_E_SHAPE;
+    if (2 * (w.M * w.n * 2) / in->world > in->slot_bytes) return RAD_E_SCRATCH;
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    int cap = in->nb_cap;
+    if (cap > 24) cap = 24;              /* the two-shots' tighter ceiling (ar_setup's shard rule) */
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16 / in->world, cap);
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+
+    R4D_TRY("ar_twoshot_hc_write_4rank",
+        r4d_ar_twoshot_hc_write_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                      in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                      in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                      r4d_addr(w.y), r4d_addr(w.inj), r4d_addr(w.h),
+                                      (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
+                                      (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
+                                      cfgv.drain, cfgv.acq, cfgv.pub));
+    return RAD_OK;
+}
