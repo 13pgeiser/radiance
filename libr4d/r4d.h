@@ -358,7 +358,11 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub);
+                                long pub, long gate, long gate_ctr);
+// The two wide releases' extra pair at four ranks: `gate` is the engine's link word (0 when this
+// launch holds nothing -- the host mailbox, a recorded pass, or a width the row does not release),
+// `gate_ctr` the block counter beside the sequence counters (r4d_ar_seq.h). The 3- and 8-rank
+// entries take neither: their rows answer 1 and the engine releases by barrier.
 // ---- all-gather at width (r4d_ar_gather_Nrank.hip) ------------------------------------------
 // The 2-rank gather's placement on the wide family's transport: `out` is world * n_elem elements,
 // rank r's slice at r * n_elem, or row-interleaved [rows][world][row] when row_elems > 0. Shares
@@ -385,7 +389,7 @@ void r4d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scr
                            long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                            long y, long inj, long h, long M, long n, long hc, long irow,
                            long hrow, long rank, long stream, long nblocks, long nthreads,
-                           long drain, long acq, long pub);
+                           long drain, long acq, long pub, long gate, long gate_ctr);
 // r4d_ar_gather_hc_write at four ranks: r4d_ar_hc_write_4rank with the MoE gather as its prologue
 // -- byte-identical to moe_gather, then the 4-rank exact all-reduce, then hc_write. The gather's
 // operands, `inv` and the grid rule are r4d_ar_gather_hc_write's; the buffers, peer order, flag
@@ -398,7 +402,7 @@ void r4d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long p
                                   long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
                                   long sg_ld, long top_k, long sig, long rank, long stream,
                                   long nblocks, long nthreads, long drain, long acq, long pub,
-                                  long inv);
+                                  long inv, long gate, long gate_ctr);
 // The inverse slot table both widths' gather forms read at a prefill-sized call: inv[f] = the
 // sorted row holding slot f, -1 where none does, over T = M*top_k int32. One block, on `stream`.
 // Returns 0 or a negative / HIP error code.
@@ -429,7 +433,7 @@ void r4d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs,
                                 long slot_stride16, long inp, long out, long n_elem, long dtype,
                                 long rank, long stream, long nblocks, long nthreads, long drain,
-                                long acq, long pub);
+                                long acq, long pub, long gate, long gate_ctr);
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -457,7 +461,8 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long my_scratch, long my_flags, long seq_ctrs,
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
-                              long nthreads, long drain, long acq, long pub);
+                              long nthreads, long drain, long acq, long pub, long gate,
+                              long gate_ctr);
 void r4d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------

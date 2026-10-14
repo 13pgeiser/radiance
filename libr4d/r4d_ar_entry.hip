@@ -626,7 +626,8 @@ extern "C" void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long
                                     long my_scratch, long my_flags, long seq_ctrs,
                                     long slot_stride16, long inp, long out, long n_elem,
                                     long dtype, long rank, long row_elems, long stream,
-                                    long nblocks, long nthreads, long drain, long acq, long pub);
+                                    long nblocks, long nthreads, long drain, long acq, long pub,
+                                    long gate, long gate_ctr);
 extern "C" void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                     long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -707,13 +708,16 @@ extern "C" int r4d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
     long long row = 0;
     int rc = ar_gather_wide_setup(a, 4, &in, &c, &row);
     if (rc != RAD_OK) return rc;
+    /* One handshake, placement after it local: the release is the one-shot's. */
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_gather_4rank",
         r4d_ar_gather_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                             in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                             c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub));
-    return RAD_OK;
+                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
+                            early, early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
@@ -845,14 +849,19 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.in->world != 4) return RAD_E_SHAPE;
     const ArInst* in = c.in;
+    /* The wide release, the two-rank family's rule: over P2P the kernel ends the engine's hold
+     * itself once the peers' pushes have landed (the kernel after the handshake is local VRAM
+     * traffic); through the host mailbox the reduce reads the bytes across the link, so early
+     * stays 0 and the engine releases by barrier. */
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_oneshot_4rank_exact",
         r4d_ar_oneshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub));
-    return RAD_OK;
+                                   c.pub, early, early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_ar_oneshot_8rank_exact(const RadArgs* a, RadStream s) {
@@ -924,14 +933,17 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     if (words16 % c.in->world) return RAD_E_SHAPE;
     if (2 * (c.numel * c.in->esize) / c.in->world > c.in->slot_bytes) return RAD_E_SCRATCH;
     const ArInst* in = c.in;
+    /* Released after the SECOND handshake only -- the two-shot's reduce is fused with the
+     * phase-2 push, so the first handshake still has this launch's bytes to carry. */
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_twoshot_4rank_exact",
         r4d_ar_twoshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub));
-    return RAD_OK;
+                                   c.pub, early, early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_ar_twoshot_8rank_exact(const RadArgs* a, RadStream s) {
@@ -1025,14 +1037,16 @@ extern "C" int r4d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
     if (c.nthreads % 32) return RAD_E_INVAL;
 
     const ArInst* in = c.in;
+    /* Released after the SECOND handshake only, as in the exact two-shot. */
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_twoshot_4rank_ti8",
         r4d_ar_twoshot_4rank_ti8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                  in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                  in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
                                  c.inp, c.out, c.numel, in->dtype, in->rank,
                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                 c.pub));
-    return RAD_OK;
+                                 c.pub, early, early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* ------------------------------------------------------------------ the fused all-reduce + norm */
@@ -1472,6 +1486,7 @@ extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
     const long words16 = (long)(g.M * g.n * 2 / 16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
 
     R4D_TRY("ar_gather_hc_write_4rank",
         r4d_ar_gather_hc_write_4rank(
@@ -1483,8 +1498,9 @@ extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
             g.sh ? r4d_addr(g.sh) : 0L, g.sh ? r4d_addr(g.sg) : 0L, (long)g.ye_ld,
             (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
             (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
-            cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L));
-    return RAD_OK;
+            cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
+            early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* The inverse slot table the exact wire's prefill form reads: one int a (token, slot) at the
@@ -1604,6 +1620,9 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
     const long words16 = (long)(w.M * w.n * 2 / 16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    /* The two-rank fused write's release, at width: the reduce and the write behind the
+     * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
 
     R4D_TRY("ar_hc_write_4rank",
         r4d_ar_hc_write_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1612,6 +1631,7 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               r4d_addr(w.y), r4d_addr(w.inj), r4d_addr(w.h),
                               (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
                               (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
-                              cfgv.drain, cfgv.acq, cfgv.pub));
-    return RAD_OK;
+                              cfgv.drain, cfgv.acq, cfgv.pub, early,
+                              early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }

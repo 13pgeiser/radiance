@@ -28,10 +28,12 @@ __global__ void r4d_ar_twoshot_wide_ti8_kernel(
     const T* __restrict__ in, R4DArWidePeers<char, WS - 1> peers, char* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, T* __restrict__ out,
     unsigned int* __restrict__ seq_ctrs, int n_groups, long slot_stride_bytes,
-    long b_off_bytes, int rank, int drain, int acq, int pub) {
+    long b_off_bytes, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
@@ -117,6 +119,11 @@ __global__ void r4d_ar_twoshot_wide_ti8_kernel(
     ti8_store8(my_out + k * TI8_EPL, v2);
   }
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  /* THE RELEASE POINT, the exact two-shot's rule: after the SECOND handshake only -- the reduce
+   * above is fused with the phase-2 wire push, so the first handshake still has this launch's
+   * bytes to carry. Here both directions are quiescent and only the local decode-assemble is
+   * left (r4d_ar_seq.h). */
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   // ---- assemble: decode each peer-owned shard from region B, the mirror of the owner's
   // roundtrip store.
@@ -147,7 +154,8 @@ static void ar_twoshot_ti8_launch(const long* peer_scratch, const long* peer_fla
                                   long my_scratch, long my_flags, long seq_ctrs,
                                   long slot_stride_bytes, long inp, long out, long n_elem,
                                   long dtype, long rank, long stream_i, long nblocks,
-                                  long nthreads, long drain, long acq, long pub) {
+                                  long nthreads, long drain, long acq, long pub, long gate,
+                                  long gate_ctr) {
   constexpr int NPEERS = WS - 1;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("ti8 ar: rank " + std::to_string(rank) +
@@ -213,7 +221,7 @@ static void ar_twoshot_ti8_launch(const long* peer_scratch, const long* peer_fla
   r4d_ar_twoshot_wide_ti8_kernel<T, WS><<<nb, nt, 0, st>>>(                             \
       (const T*)inp, peers, (char*)my_scratch, (unsigned int*)my_flags, (T*)out,        \
       (unsigned int*)seq_ctrs, (int)n_groups, (long)slot_stride_bytes, b_off, (int)rank, \
-      (int)drain, (int)acq, (int)pub)
+      (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr)
   if (dtype == 0) R4D_AR_TS8_LAUNCH(__hip_bfloat16);
   else R4D_AR_TS8_LAUNCH(__half);
 #undef R4D_AR_TS8_LAUNCH
@@ -226,9 +234,10 @@ void r4d_ar_twoshot_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long nthreads, long drain, long acq, long pub) {
   const long ps[2] = {peer_scratch0, peer_scratch1};
   const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_twoshot_ti8_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, inp,
                            out, n_elem, dtype, rank, stream, nblocks, nthreads, drain,
-                           acq, pub);
+                           acq, pub, 0L, 0L);
 }
 
 void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -236,12 +245,13 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long my_scratch, long my_flags, long seq_ctrs,
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
-                              long nthreads, long drain, long acq, long pub) {
+                              long nthreads, long drain, long acq, long pub, long gate,
+                              long gate_ctr) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_twoshot_ti8_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, inp,
                            out, n_elem, dtype, rank, stream, nblocks, nthreads, drain,
-                           acq, pub);
+                           acq, pub, gate, gate_ctr);
 }
 
 // The tiered-int8 wire format, which the caller needs to size its packed scratch.

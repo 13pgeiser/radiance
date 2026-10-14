@@ -6848,10 +6848,25 @@ extern "C" int rad_kernel_collective(int i) {
     const bool coll = host_init_for(k->init) != nullptr || k->init == r4d_rad_ar_host_init ||
                       k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init;
     if (!coll) return 0;
-    /* The two-rank hc writes end the engine's link hold themselves, through `link_gate`, as soon as
-     * the peer's push has landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
-     * to the engine. */
-    return (k->launch == r4d_rad_ar_hc_write || k->launch == r4d_rad_ar_gather_hc_write) ? 2 : 1;
+    /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
+     * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
+     * to the engine (`in->host` keeps `early` 0, so the launch returns RAD_OK and the barrier
+     * release stands). THE RULE for joining this list: only a launch whose DEVICE kernel calls
+     * r4d_ar_link_landed on EVERY path that follows its last handshake may answer 2 -- a row
+     * answering 2 whose kernel never decrements leaves the gate odd and every yielding DMA list
+     * on that card stalls forever (the wait packet retries forever). The one-shot family releases
+     * after its single handshake, the two-shot family after its SECOND one (its reduce is fused
+     * with the phase-2 push, so the first handshake still has the launch's bytes to carry); the
+     * 3- and 8-rank entries pass no gate and their rows keep answering 1. */
+    static const RadLaunchFn kReleasing[] = {
+        r4d_rad_ar_hc_write, r4d_rad_ar_gather_hc_write,
+        r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_twoshot_4rank_exact,
+        r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
+        r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
+    };
+    for (RadLaunchFn f : kReleasing)
+        if (k->launch == f) return 2;
+    return 1;
 }
 
 /* ------------------------------------------------------------------------ tuned config access

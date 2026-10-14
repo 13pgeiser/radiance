@@ -30,10 +30,12 @@ __global__ void r4d_ar_twoshot_wide_exact_kernel(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n16,
-    int slot_stride16, int rank, int drain, int acq, int pub) {
+    int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
@@ -93,6 +95,13 @@ __global__ void r4d_ar_twoshot_wide_exact_kernel(
     for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;  // region B
   }
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  /* THE RELEASE POINT: after the SECOND handshake, never the first. The reduce above is fused
+   * with the phase-2 push (every reduced word goes to each peer's region B), so at the first
+   * handshake the link still has this launch's phase-2 bytes to carry, and releasing there would
+   * put the stager's copies on exactly that crossing. Here every phase-1 AND phase-2 remote store
+   * retired behind its own flag store and every peer's pushes to me have been waited on: both
+   * directions are quiescent and only the local assemble is left (r4d_ar_seq.h). */
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   // ---- assemble: every peer-owned shard from my region B copies
   for (int p = 0; p < NPEERS; ++p) {
@@ -111,7 +120,8 @@ template <int WS>
 static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, long my_scratch,
                               long my_flags, long seq_ctrs, long slot_stride16, long inp,
                               long out, long n_elem, long dtype, long rank, long stream_i,
-                              long nblocks, long nthreads, long drain, long acq, long pub) {
+                              long nblocks, long nthreads, long drain, long acq, long pub,
+                              long gate, long gate_ctr) {
   constexpr int NPEERS = WS - 1;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("all_reduce: rank " + std::to_string(rank) +
@@ -173,7 +183,8 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
   r4d_ar_twoshot_wide_exact_kernel<T, LN, WS><<<nb, nt, 0, st>>>(                     \
       (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,      \
       (int4*)out, (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16,              \
-      (int)rank, (int)drain, (int)acq, (int)pub)
+      (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                    \
+      (unsigned int*)gate_ctr)
   if (dtype == 0) R4D_AR_TS_LAUNCH(__hip_bfloat16, 8);
   else if (dtype == 1) R4D_AR_TS_LAUNCH(__half, 8);
   else if (dtype == 2) R4D_AR_TS_LAUNCH(float, 4);
@@ -188,8 +199,9 @@ void r4d_ar_twoshot_3rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long acq, long pub) {
   const long ps[2] = {peer_scratch0, peer_scratch1};
   const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_twoshot_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub);
+                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
 }
 
 void r4d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -197,11 +209,11 @@ void r4d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs,
                                 long slot_stride16, long inp, long out, long n_elem, long dtype,
                                 long rank, long stream, long nblocks, long nthreads, long drain,
-                                long acq, long pub) {
+                                long acq, long pub, long gate, long gate_ctr) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub);
+                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr);
 }
 
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -216,6 +228,7 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
                       peer_flags4, peer_flags5, peer_flags6};
+  /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_twoshot_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub);
+                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
 }
