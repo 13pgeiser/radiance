@@ -180,7 +180,7 @@ struct AttnGatedFP8 {
         RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
                     brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
     }
-    /* Set before declare: the block count issue_ar's collective is capped at, 0 for none. */
+    /* Set before declare: the `overlap` issue_ar's collective is declared at, 0 for none. */
     int    ar_overlap = 0;
     rad_op op_ar_ov = 0;
 };
@@ -474,7 +474,7 @@ inline int AttnGatedFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                        RAD_NOWEIGHTS),
                    {w.h.x}, {w.h.x});
     /* THE SAME COLLECTIVE FOR A CALLER THAT RUNS IT BESIDE OTHER WORK (issue_ar, a pipelined
-     * prefill): `overlap` caps its blocks, so it holds fewer CUs while it waits on the link. */
+     * prefill): `overlap` picks the rows that hold fewer CUs while it waits on the link. */
     if (g.world > 1 && ar_overlap > 0)
         op_ar_ov = rw(b, RAD_OP(b, "all_reduce",
                           RAD_PARAMS(RAD_INT("world_size", g.world),

@@ -187,9 +187,9 @@ struct Model {
     HyperConn mixer;            /* the 97th connection: no write half */
     /* Whether this rank has said that it pipelines a prefill step (step_pipelined), once. */
     bool      pipe_noted = false;
-    /* The block cap the real declare gave the pipelined all-reduces (pipe_ar_blocks), 0 for none.
+    /* The `overlap` the real declare gave the pipelined all-reduces (pipe_ar_overlap), 0 for none.
      * A sizing declare takes it from here: it runs at a max_tok no wider than a pass, where
-     * pipe_ar_blocks says 0, and it has to declare the same ops the real one did. */
+     * pipe_ar_overlap says 0, and it has to declare the same ops the real one did. */
     int64_t   pipe_nb = 0;
     /* Whether a step can be pipelined at all (a world over one, a max_tok wider than a MoE pass),
      * as the real declare found it; a sizing declare takes it from there for the same reason. */
@@ -321,19 +321,13 @@ static int64_t shared_place(int64_t n_ff_all, int world, int rank) {
     return (rank - first + world) % world;
 }
 
-/* THE BLOCK COUNT OF A PIPELINED PREFILL'S ALL-REDUCES (step_pipelined), declared as the
- * collective's `overlap`. At a 2048-row piece the two-shot sizes itself to 24 blocks of 1024
- * threads -- the fastest point for a collective on its own -- and every one of them holds a CU while
- * it waits on the link; beside the MoE passes they are a third of the card. Measured on
- * Flash-Next at four ranks, pinned for every all-reduce: 4 beats 8 by about 1.6 % at 18K..64K, and
- * 8 beat 16 and the size-chosen 24. RADIANCE_PF_ARNB overrides it for a measurement; 0 declares
- * none, and the pipelined path issues the size-chosen collective. Only where a step can be
- * pipelined at all. */
-static int64_t pipe_ar_blocks(const Geom& g, int64_t pass_rows) {
-    if (g.world <= 1 || g.max_tok <= pass_rows) return 0;
-    const char* e = std::getenv("RADIANCE_PF_ARNB");
-    if (e && *e) return std::strtoll(e, nullptr, 10) > 0 ? std::strtoll(e, nullptr, 10) : 0;
-    return 4;
+/* A PIPELINED PREFILL'S ALL-REDUCES (step_pipelined) ARE DECLARED AT `overlap` 1: they run beside
+ * the other piece's work, and the rows for that leave the CUs to it (tArLane, tArTs4Lane in
+ * libr4d/r4d_rows.cpp). At a 2048-row piece the size-chosen two-shot takes 24 blocks of 1024
+ * threads, every one of them holding a CU while it waits on the link -- beside the MoE passes a
+ * third of the card. Only where a step can be pipelined at all. */
+static int64_t pipe_ar_overlap(const Geom& g, int64_t pass_rows) {
+    return g.world > 1 && g.max_tok > pass_rows ? 1 : 0;
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -1095,7 +1089,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)g.n_layer);
     const char* pre = "model.language_model.layers";
     const int64_t pipe_nb = ctx->shape_probe ? g_model[ctx->rank].pipe_nb
-                                             : pipe_ar_blocks(g, m.moecfg.rows);
+                                             : pipe_ar_overlap(g, m.moecfg.rows);
     m.pipe_nb = pipe_nb;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -1542,7 +1536,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * WHAT THE SECOND LANE ASKS FOR holds (Ctx::lane1_): every collective of the step is on it,
  * including the embedding's; none of them carries an arrival counter; and the one buffer it touches
  * is out of the sharing pool (declare). The collectives there run capped (`overlap`,
- * pipe_ar_blocks): beside work, the link needs far fewer blocks than a collective alone takes.
+ * pipe_ar_overlap): beside work, the link needs far fewer blocks than a collective alone takes.
  *
  * RADIANCE_PF_PIPE is a MEASUREMENT switch. `lane0` issues such a step in this order on one stream,
  * the same bytes, and measures what the order costs by itself. `0` issues it the serial way, as one
