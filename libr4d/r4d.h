@@ -682,10 +682,10 @@ void r4d_qsa_score_pin_form(int form);
 // prefill form, 2 the (tile, run) decode form, 3 the uniform prefill grid. r4d_selftest --perfmoe
 // times each and compares it with form 1.
 void r4d_moe_gemm_pin_prefill(int form);
-// THE DECODE FORM'S STAGED K, pinned for a test: 0 is the launcher's row limit (kMoeGuFk256Rows),
-// 1 one 128-wide block a pass, 2 two wherever the shape allows it (the token-operand projection,
-// every class's K a multiple of 256, a format that folds scale groups). The two are bit-identical,
-// and r4d_selftest compares their bytes.
+// THE DECODE FORM'S STAGED K, pinned for a test: 0 is the launcher's row limit (kMoeGuFk256Rows,
+// kMoeGuFk256Rows4 over four classes), 1 one 128-wide block a pass, 2 two wherever the shape
+// allows it (the token-operand projection, every class's K a multiple of 256, a format that folds
+// scale groups). The two are bit-identical, and r4d_selftest compares their bytes.
 void r4d_moe_gemm_pin_fk(int pin);
 // THE RUN-ALIGNED FORM'S COLUMN TILE, pinned for a test: 0 is the launcher's shape rule (the down
 // projection's 256-column tile wherever the sorted operand, one part, a w4 weight and every class's

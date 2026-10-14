@@ -3070,18 +3070,33 @@ static inline bool r4d_moe_decode_band(long long T, long long n_expert) {
  * The four-bit formats gain at one and two tokens and not in between, which is where a
  * speculative decode step sits (one sequence at depth 3 is 40 rows); the five-bit format's one
  * block a pass is two to three times slower from 40 rows on, and two blocks are the faster at
- * every row count. */
+ * every row count.
+ *
+ * THE FOUR-CLASS TABLE HAS ITS OWN LIMIT, 80. A rank of four holds two blocks of its own class of
+ * every five-block expert and one of each other, so every launch runs the widest class's K over
+ * two thirds of the two-class split's column parallelism, and the narrow classes fill the rest of
+ * the tile with zeros: the same pass buys more for the same barrier here than the table above
+ * prices at the two-class split. Upstream PR 79 measures a whole one-stream depth-3 decode step
+ * 1.1 % shorter at 40 rows on four cards; the pass alone is a hair slower there, which is exactly
+ * what the table above measures at the two-class split - so the raise is keyed to the table, not
+ * made global, and the two-class limit stands at 20. */
 template <int W4>
 constexpr long long kMoeGuFk256Rows = W4 == 4 ? (1ll << 40) : (W4 == 2 || W4 == 3) ? 20 : 0;
-/* THE STAGED K OF THE DECODE FORM, pinned for a test: 0 is kMoeGuFk256Rows's rule, 1 one 128-wide
- * block a pass, 2 two wherever the shape allows it. r4d_selftest compares the two byte for byte,
- * so the two-block path is held to the one-block bytes whatever the row limit is. */
+/* THE SAME BY FORMAT OVER THE FOUR-CLASS TABLE, the limit PR 79 measures. It raises the four-bit
+ * formats' 20 to 80 and never moves a format that already has a limit of its own. */
+template <int W4>
+constexpr long long kMoeGuFk256Rows4 = W4 == 4 ? (1ll << 40) : (W4 == 2 || W4 == 3) ? 80 : 0;
+/* THE STAGED K OF THE DECODE FORM, pinned for a test: 0 is the row limit -- kMoeGuFk256Rows at
+ * the two-class table, kMoeGuFk256Rows4 at the four-class one, the table only a rank of four
+ * builds -- 1 one 128-wide block a pass, 2 two wherever the shape allows it. r4d_selftest
+ * compares the two byte for byte, so the two-block path is held to the one-block bytes whatever
+ * the row limit is. */
 static int g_moe_fk_pin = 0;
 template <int W4>
-static inline bool r4d_moe_gu_fk256(long long T, bool a_sorted) {
+static inline bool r4d_moe_gu_fk256(long long T, bool a_sorted, int ncls) {
     if (a_sorted || g_moe_fk_pin == 1) return false;
     if (g_moe_fk_pin == 2) return true;
-    return T <= kMoeGuFk256Rows<W4>;
+    return T <= (ncls == 4 ? kMoeGuFk256Rows4<W4> : kMoeGuFk256Rows<W4>);
 }
 /* THE SORTED-OPERAND PROJECTION'S DECODE KERNEL, and its column tiles a block. The decode form of
  * down -- the sorted operand, one part, at most kMaxExpert experts -- is moe_down_dec_kernel: a
@@ -3413,7 +3428,8 @@ static int moe_gemm_launch(const RadArgs* a, const R4dSink& sk, int ncls = 2) {
         }
         /* WHICH INSTANTIATION: the weight from a uniform global base (UW) always; the run search
          * in one round trip (RS) up to kMaxExpert experts and the chunked search above that; and
-         * two 128-wide K blocks a pass where kMoeGuFk256Rows admits the row count, every class's
+         * two 128-wide K blocks a pass where the table's row limit admits the row count,
+         * every class's
          * K is whole passes of 256 and the format folds scale groups. All of them are
          * bit-identical; the function moves with the choice, which a recorded pass sees as a new
          * node. */
@@ -3425,7 +3441,7 @@ static int moe_gemm_launch(const RadArgs* a, const R4dSink& sk, int ncls = 2) {
         };
         auto kern = pick(std::integral_constant<uint32_t, kFK>{});
         if constexpr (W4 >= 2) {
-            bool fk2 = r4d_moe_gu_fk256<W4>(T, a_sorted);
+            bool fk2 = r4d_moe_gu_fk256<W4>(T, a_sorted, ncls);
             for (int q = 0; q < ncls; ++q) fk2 = fk2 && Kc[q] % (2 * (long long)kBlock) == 0;
             if (fk2) kern = pick(std::integral_constant<uint32_t, 2 * kFK>{});
         }

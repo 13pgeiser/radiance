@@ -13985,15 +13985,20 @@ static void device_phase(const Plugin& pl) {
             { "512 experts, down, sorted rows, 256 x K 128", 256, 128, 256, 128, 1, 512, true },
         };
         for (const MoeW4Shape& sh : kShapes4)
-            for (const int64_t t : { (int64_t)24, (int64_t)200, (int64_t)600 }) {
+            /* T 40 is a depth-3 decode step's routed rows: the row count the four-class table's
+             * two-block limit is set around, so the rule's own pick is held to the two-class op's
+             * bytes at the operating point, not only under the pin. */
+            for (const int64_t t : { (int64_t)24, (int64_t)40, (int64_t)200, (int64_t)600 }) {
                 moe_w4_gemm(pl, t, sh, 0, false, true);
                 moe_w4_gemm(pl, t, sh, 2, false, true);
                 moe_w4_gemm(pl, t, sh, 4, false, true);
                 moe_w4_gemm(pl, t, sh, 2, true, true);
             }
-        /* And every class at its own geometry, one of classes 1 to 3 the only wide one. */
+        /* And every class at its own geometry, one of classes 1 to 3 the only wide one -- and at
+         * T 40 as well, a depth-3 decode step's routed rows, the row count the four-class
+         * two-block limit is set around. */
         for (const MoeQ4Shape& sh : kMoeQ4Shapes)
-            for (const int64_t t : { (int64_t)24, (int64_t)200, (int64_t)600 })
+            for (const int64_t t : { (int64_t)24, (int64_t)40, (int64_t)200, (int64_t)600 })
                 for (const char* dt : { "w4a8", "w4nl64a8h", "w4nl32a8h", "w5nl64a8h" })
                     moe_q4_gemm(pl, t, sh, dt);
         /* The sorted operand at decode, and its own kernel against the (tile, run) form: one
