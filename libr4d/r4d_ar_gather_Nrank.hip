@@ -45,7 +45,8 @@ extern "C" void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long
                                     long my_scratch, long my_flags, long seq_ctrs,
                                     long slot_stride16, long inp, long out, long n_elem,
                                     long dtype, long rank, long row_elems, long stream,
-                                    long nblocks, long nthreads, long drain, long acq, long pub);
+                                    long nblocks, long nthreads, long drain, long acq, long pub,
+                                    long gate, long gate_ctr);
 extern "C" void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                     long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                     long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -72,7 +73,8 @@ __global__ void r4d_ar_gather_wide_kernel(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
-    int n16, int slot_stride16, int rank, int row16, int drain, int acq, int pub) {
+    int n16, int slot_stride16, int rank, int row16, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
   // The placement holds WS source words live per output word, so the 2x unroll spills at ws=8 --
   // the same ceiling the one-shot all-reduce draws for the same reason.
@@ -80,6 +82,7 @@ __global__ void r4d_ar_gather_wide_kernel(
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
@@ -121,6 +124,9 @@ __global__ void r4d_ar_gather_wide_kernel(
   // r4d_ar_wide.h's, shared with the all-reduces this instance's buffers serve, and a handshake
   // that cannot complete traps rather than pass stale bytes on as a peer's.
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  // One handshake, and the placement after it reads this card's scratch and input only: the last
+  // block here ends the engine's hold, as in the one-shot all-reduce this rides beside.
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   // The peers' slices, now staged in this rank's scratch, into the places that name them. Slot
   // [parity][our rank] of my own scratch is written by nobody, so -- exactly as in the all-reduce
@@ -158,7 +164,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
                                   long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                   long out, long n_elem, long dtype, long rank, long row_elems,
                                   long stream_i, long nblocks, long nthreads, long drain, long acq,
-                                  long pub) {
+                                  long pub, long gate, long gate_ctr) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -218,7 +224,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   r4d_ar_gather_wide_kernel<WS><<<nb, nt, 0, st>>>(
       (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out, (unsigned int*)my_flags,
       (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, (int)drain, (int)acq,
-      (int)pub);
+      (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
 }
 
 /* Three ranks: the same launch with two peers. The vocab-parallel sampler's gather at a world of
@@ -230,19 +236,23 @@ void r4d_ar_gather_3rank(long peer_scratch0, long peer_scratch1,
                          long nblocks, long nthreads, long drain, long acq, long pub) {
   const long ps[2] = {peer_scratch0, peer_scratch1};
   const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_gather_wide_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                           dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub);
+                           dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
+                           0L, 0L);
 }
 
 void r4d_ar_gather_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                          long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
                          long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                          long n_elem, long dtype, long rank, long row_elems, long stream,
-                         long nblocks, long nthreads, long drain, long acq, long pub) {
+                         long nblocks, long nthreads, long drain, long acq, long pub, long gate,
+                         long gate_ctr) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_gather_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                           dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub);
+                           dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
+                           gate, gate_ctr);
 }
 
 void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -257,6 +267,8 @@ void r4d_ar_gather_8rank(long peer_scratch0, long peer_scratch1, long peer_scrat
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
                       peer_flags4, peer_flags5, peer_flags6};
+  /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_gather_wide_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                           dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub);
+                           dtype, rank, row_elems, stream, nblocks, nthreads, drain, acq, pub,
+                           0L, 0L);
 }

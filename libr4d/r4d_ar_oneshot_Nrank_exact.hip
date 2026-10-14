@@ -48,13 +48,14 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
     const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16, int rank,
-    int drain, int acq, int pub) {
+    int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
   // The reduce holds WS source words live per output word, so the 2-rank unroll spills at ws=8.
   constexpr int RU = (WS <= 4) ? 2 : 1;
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
@@ -95,6 +96,9 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   // sizes the stride for the largest family in the mix -- so a crossover neighbour can
   // never overlap this AR's bytes.
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  // Every peer's push for this launch has landed and my own retired behind its flag store, so
+  // the link is free for the reduce: the last block here ends the engine's hold (r4d_ar_seq.h).
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   // Our own contribution comes from the input; slot[my rank] in my scratch is never written.
   const int4* src[WS];
@@ -131,11 +135,13 @@ __global__ void r4d_ar_hc_write_wide_kernel(
     int4* __restrict__ y4, R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n16, int n,
-    int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub) {
+    int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
@@ -166,6 +172,9 @@ __global__ void r4d_ar_hc_write_wide_kernel(
   }
 
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  // The two-rank fused write's release, at width: the reduce and the hc write behind it are
+  // local VRAM traffic, so the last block here ends the engine's hold (r4d_ar_seq.h).
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   const int4* src[WS];
 #pragma unroll
@@ -202,7 +211,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n16, int n,
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
-    R4dArGather G, const int* __restrict__ inv) {
+    R4dArGather G, const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -210,6 +219,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
   __shared__ int   s_i[R4D_ARG_ROWS * R4D_ARG_SLOTS];
   __shared__ float s_w[R4D_ARG_ROWS * R4D_ARG_SLOTS];
   __shared__ float s_g[R4D_ARG_ROWS];
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
@@ -259,6 +269,9 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
   }
 
   r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  // As in the kernel this is the gather form of: from the handshake on, the reduce and the
+  // write are local, so the last block here ends the engine's hold (r4d_ar_seq.h).
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   const int4* src[WS];
 #pragma unroll
@@ -280,7 +293,8 @@ template <int WS>
 static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, long my_scratch,
                            long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                            long n_elem, long dtype, long rank, long stream_i, long nblocks,
-                           long nthreads, long drain, long acq, long pub) {
+                           long nthreads, long drain, long acq, long pub, long gate,
+                           long gate_ctr) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -336,7 +350,7 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   r4d_ar_oneshot_wide_exact_kernel<T, LN, WS><<<nb, nt, 0, st>>>(                     \
       (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,      \
       (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,        \
-      (int)drain, (int)acq, (int)pub)
+      (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr)
   if (dtype == 0) R4D_AR_WIDE_LAUNCH(__hip_bfloat16, 8);
   else if (dtype == 1) R4D_AR_WIDE_LAUNCH(__half, 8);
   else if (dtype == 2) R4D_AR_WIDE_LAUNCH(float, 4);
@@ -357,8 +371,9 @@ void r4d_ar_oneshot_3rank_exact(long peer_scratch0, long peer_scratch1,
                                 long pub) {
   const long ps[2] = {peer_scratch0, peer_scratch1};
   const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_wide_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
 }
 
 void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -366,11 +381,11 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub) {
+                                long pub, long gate, long gate_ctr) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr);
 }
 
 void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -385,8 +400,9 @@ void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
                       peer_flags4, peer_flags5, peer_flags6};
+  /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_wide_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
 }
 
 // ar_wide_launch's checks, for the fused write: the same rank range, slot stride, grid clamps and
@@ -396,7 +412,8 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
                                     long my_scratch, long my_flags, long seq_ctrs,
                                     long slot_stride16, long y, long inj, long h, long M, long n,
                                     long hc, long irow, long hrow, long rank, long stream_i,
-                                    long nblocks, long nthreads, long drain, long acq, long pub) {
+                                    long nblocks, long nthreads, long drain, long acq, long pub,
+                                    long gate, long gate_ctr) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -449,7 +466,8 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
   r4d_ar_hc_write_wide_kernel<WS><<<nb, nt, 0, st>>>(
       (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
       (const unsigned short*)inj, (unsigned short*)h, n16, (int)n, (int)hc, irow, hrow,
-      (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub);
+      (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,
+      (unsigned int*)gate_ctr);
 }
 
 void r4d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -457,12 +475,12 @@ void r4d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scr
                            long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                            long y, long inj, long h, long M, long n, long hc, long irow,
                            long hrow, long rank, long stream, long nblocks, long nthreads,
-                           long drain, long acq, long pub) {
+                           long drain, long acq, long pub, long gate, long gate_ctr) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_hc_write_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y, inj, h,
                              M, n, hc, irow, hrow, rank, stream, nblocks, nthreads, drain, acq,
-                             pub);
+                             pub, gate, gate_ctr);
 }
 
 // ar_hc_write_wide_launch's checks plus the gather's, and the two-rank gather's grid rule: at least
@@ -475,7 +493,8 @@ static void ar_gather_hc_write_wide_launch(
     long seq_ctrs, long slot_stride16, long y, long inj, long h, long M, long n, long hc,
     long irow, long hrow, long ye, long ew, long sorted, long sh, long sg, long ye_ld,
     long ew_ld, long sh_ld, long sg_ld, long top_k, long sig, long rank, long stream_i,
-    long nblocks, long nthreads, long drain, long acq, long pub, long inv) {
+    long nblocks, long nthreads, long drain, long acq, long pub, long inv, long gate,
+    long gate_ctr) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -561,13 +580,13 @@ static void ar_gather_hc_write_wide_launch(
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
         (unsigned int*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, n16, (int)n,
         (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
-        (const int*)inv);
+        (const int*)inv, (long long*)gate, (unsigned int*)gate_ctr);
   } else {
     r4d_ar_gather_hc_write_wide_kernel<WS, false><<<nb, nt, 0, st>>>(
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
         (unsigned int*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, n16, (int)n,
         (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
-        nullptr);
+        nullptr, (long long*)gate, (unsigned int*)gate_ctr);
   }
 }
 
@@ -579,13 +598,13 @@ void r4d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long p
                                   long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
                                   long sg_ld, long top_k, long sig, long rank, long stream,
                                   long nblocks, long nthreads, long drain, long acq, long pub,
-                                  long inv) {
+                                  long inv, long gate, long gate_ctr) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_gather_hc_write_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y,
                                     inj, h, M, n, hc, irow, hrow, ye, ew, sorted, sh, sg, ye_ld,
                                     ew_ld, sh_ld, sg_ld, top_k, sig, rank, stream, nblocks,
-                                    nthreads, drain, acq, pub, inv);
+                                    nthreads, drain, acq, pub, inv, gate, gate_ctr);
 }
 
 void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers) {
