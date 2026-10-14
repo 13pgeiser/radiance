@@ -840,6 +840,19 @@ What it costs:
   the connection reads stay a pass wide. On Flash-Next TP4 at 256K context the KV pool goes from
   12.42 to 12.14 GiB a card (6.3 to 6.2 full-length sessions); the same budget without the span
   costs 11.53.
+- **Expert residency, where routed experts are in host memory** (`--placement expert_tiered`). The
+  span's extra rows are VRAM the expert slab does not get: 320 MiB a card on Flash-Next at TP2
+  (18.37 instead of 18.69 GiB). Every step but a spanned one runs at an arena level of the shared
+  size, which lends those rows back to the slab and keeps the prefill stager's ring right above
+  its own buffers. And a prefill there spans only from eight intervals (16K tokens), where the span
+  starts to win. On 2x R9700 at 215 W, Flash-Next TP2 with a 12 GiB host pool, against 2048
+  chunks: 2K -5.5 %, 4K-12K -1 to -2 %, 18K +2 %, 64K +9 %, 192K +23 %, 250K +49 %. Startup says
+  it:
+
+  ```
+  scheduler: --prefill-span: a prefill spans when it is 16384 tokens or longer -- routed experts
+  are read from host memory, and the arena a spanned step takes is room they lose for it
+  ```
 
 **It does not cost the requests already running.** A longer chunk holds the device longer per
 step, so a decode step queued behind one waits longer — but the prefill it is queued behind
