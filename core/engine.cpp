@@ -1795,6 +1795,14 @@ int Engine::serve() {
         for (auto& rk : ranks_)
             if (rk->stager.enabled()) stage_rows = std::max(stage_rows, rk->stager.min_rows());
         sched_.set_stage_rows(stage_rows);
+        /* AND THE SHORTEST PROMPT A SPAN PAYS FOR, where routed experts are read from host memory:
+         * a spanned step runs at the full plan, which lends the expert slab nothing, while every
+         * other step runs at the span's shared level and lends it the span's extra rows. Measured
+         * on Qwen3.8-Flash-Next at TP2 on two R9700 (12 GiB host pool), the span lost to steps of
+         * one interval up to 12K tokens and gained from 18K: eight intervals. With every expert on
+         * the card there is no such cost and every lone prefill spans. */
+        sched_.set_span_min(stage_rows > 0 && arena_span_rows_ > 0
+                                ? 8 * std::max<int64_t>(geo_.checkpoint_interval, 0) : 0);
     }
 
     for (auto& r : ranks_) r->sampler.attach_vocab(vocab_view_.get());

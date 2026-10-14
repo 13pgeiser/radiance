@@ -847,6 +847,14 @@ int64_t Scheduler::tail_checkpoint(int64_t target) const {
 }
 
 /* ------------------------------------------------------------------ a prefill sharing a step */
+void Scheduler::set_span_min(int64_t tokens) {
+    span_min_ = tokens > 0 ? tokens : 0;
+    if (span_min_ > 0 && geo_.span > 1)
+        RAD_INFO("scheduler: --prefill-span: a prefill spans when it is %lld tokens or longer -- "
+                 "routed experts are read from host memory, and the arena a spanned step takes is "
+                 "room they lose for it", (long long)span_min_);
+}
+
 void Scheduler::set_stage_rows(int64_t rows) {
     stage_rows_ = rows > 0 ? rows : 0;
     const int64_t n = cfg_.busy_prefill_chunk;
@@ -1214,8 +1222,13 @@ const RadBatch* Scheduler::step() {
             const SchedReq& s0 = *reqs_[(size_t)running_[0]];
             lone = s0.req->n_computed < (int64_t)s0.req->prompt.size() ||
                    s0.req->n_computed + 1 < s0.seq_len();
+            /* By the whole prefill and not what is left of it, so a prompt does not stop spanning
+             * for its last intervals (set_span_min). */
+            if (lone && span_min_ > 0)
+                lone = std::max<int64_t>((int64_t)s0.req->prompt.size(), s0.seq_len()) >= span_min_;
         } else if (running_.empty() && waiting_.size() == 1) {
-            lone = true;
+            const SchedReq& w = *reqs_[(size_t)waiting_[0]];
+            lone = span_min_ == 0 || (w.req && (int64_t)w.req->prompt.size() >= span_min_);
         }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;

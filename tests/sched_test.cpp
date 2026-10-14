@@ -941,6 +941,37 @@ TEST(a_span_is_taken_only_by_a_prefill_alone_in_its_step) {
     CHECK(spans_after >= 1);
 }
 
+/* AND ONLY A PREFILL LONG ENOUGH, where the engine sets a shortest one (set_span_min): a shorter
+ * prompt alone in the engine takes one interval a step, a longer one spans -- all the way, its last
+ * intervals included. */
+TEST(a_span_min_keeps_a_short_prompt_at_one_interval) {
+    Fixture f;
+    f.build();                            /* interval 256, budget 512 */
+    f.cfg.prefill_span = 2;
+    CHECK_OK(f.start());
+    f.sch.set_span_min(2048);
+    const uint64_t a = f.submit(1500, 2);
+    int wide = 0, steps = 0;
+    for (int k = 0; k < 40; ++k) {
+        if (!f.sch.step()) break;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == a && e.is_prefill) { ++steps; wide += e.n_tokens > 256; }
+        f.commit_plain();
+    }
+    CHECK(steps >= 5);
+    CHECK_EQ(wide, 0);
+    const uint64_t b = f.submit(3000, 2);
+    int spans = 0, last_pf = 0;
+    for (int k = 0; k < 40; ++k) {
+        if (!f.sch.step()) break;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == b && e.is_prefill) { spans += e.n_tokens > 256; last_pf = e.n_tokens; }
+        f.commit_plain();
+    }
+    CHECK(spans >= 4);
+    CHECK(last_pf > 0);
+}
+
 /* AND A SHARED STEP IS PLANNED AS A DEPLOYMENT WITHOUT A SPAN PLANS IT. Two requests from the
  * start: every step they share is the same, entry for entry, at budget 512 with a span of two as
  * at budget 256 with none -- --busy-prefill-chunk's shares included. */

@@ -475,6 +475,11 @@ public:
      * engine after init. --busy-prefill-chunk keeps a held-back chunk at or above it; see
      * busy_cap. Also where the resolved policy is stated at startup. */
     void    set_stage_rows(int64_t rows);
+    /* THE SHORTEST PREFILL THAT SPANS, in tokens (0 = every one alone in its step), set once by the
+     * engine after init. Where routed experts are read from host memory, the arena a spanned step
+     * takes is room the experts lose for that step, and on a short prompt that costs more than the
+     * span saves (Engine::start). */
+    void    set_span_min(int64_t tokens);
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
     bool    prefill_continues() const;
@@ -494,6 +499,8 @@ private:
     bool          has_linear_state_ = false;
     /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed. */
     int64_t       stage_rows_ = 0;
+    /* set_span_min: the shortest prefill a span is taken for, 0 for any. */
+    int64_t       span_min_ = 0;
     /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
     int64_t       admit_full_ = 0;
     /* WHETHER THIS STEP'S PREFILL MAY SPAN (ChunkGeometry::span): set by step() for the step it
