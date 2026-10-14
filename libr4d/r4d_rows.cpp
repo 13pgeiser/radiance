@@ -3251,6 +3251,11 @@ static const RadConstraint cArTi8Ts4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
     C_P2P,
 };
+/* And at `overlap` 1 (tArTs4Lane). */
+static const RadConstraint cArTi8Ts4Lane[] = {
+    C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
+    C_EQ("overlap", 1), C_P2P,
+};
 
 /* ---- GEMM ------------------------------------------------------------------------------------
  * DFlash2's grouped dynamic depthwise convolution. block_size is not listed as a predicate: the
@@ -3913,6 +3918,18 @@ static const RadTunable tAr[] = {
  * their time alone, which ate the whole overlap. Eight blocks of 256 threads still keep the link
  * busy, and the same picture went 13.8 -> 13.0 s at 2048^2, bit for bit the same; 8 x 512 and
  * 24 x 256 were 13.4 and 13.5. */
+/* THE FOUR-RANK TWO-SHOT BESIDE COMPUTE: four blocks of 1024. A pipelined Flash-Next prefill at
+ * TP4 (qwen4exp_fp8) runs every all-reduce of a 2048-row piece beside the other piece's MoE passes,
+ * and there the size-chosen 24 blocks hold a third of the card while they wait on the link.
+ * Measured with every all-reduce pinned: 4 beat 8 by about 1.6 % at 18K..64K, and 8 beat 16 and
+ * 24. */
+static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
+static const RadTunable tArTs4Lane[] = {
+  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
+  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
+};
 static const RadTunable tArLane[] = {
   { "nblocks",  kArNblocks,  NELEM(kArNblocks),  8, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 256, "threads per block" },
@@ -5382,6 +5399,20 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   "ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArTi8Ts4), ROW(tAr), nullptr,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_ti8, nullptr, nullptr, nullptr,
+  r4d_shape_all_reduce },
+
+/* The row above at `overlap` 1: the same entry point and the same arithmetic, a launch that leaves
+ * the CUs to the compute running beside it (tArTs4Lane). */
+{ "ar_twoshot_4rank_ti8_lane", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather on the tiered-int8 wire -- lossy; narrow launch "
+  "beside compute",
+  "exactly 4 ranks, all peer-accessible, overlap 1; groups of 32 per shard (numel tiles 128); "
+  "cudagraph-safe",
+  "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in "
+  "ascending rank order, bit-identical across ranks and to the wide row",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT + 1,
+  ROW(cArTi8Ts4Lane), ROW(tArTs4Lane), nullptr,
   r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_ti8, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
