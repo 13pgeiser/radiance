@@ -442,6 +442,12 @@ struct WeightFootprint {
     int64_t embedding = 0;
     int64_t ngram     = 0;
     int64_t tower     = 0;
+    /* THE PART OF `tower` THAT IS ALSO `embedding`: a tower's own lookup table, model-level, read
+     * once a request and only by embed_lookup -- Gemma 4's patch-position tables -- which both
+     * tests take. Where the embedding resolves to Ram pin_embedding pins it first and pin_towers
+     * skips what is already pinned, so the towers' own share is `tower` less this one; a budget
+     * that takes both `embedding` and `tower` out of the statics takes the table out twice. */
+    int64_t tower_lookup = 0;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;

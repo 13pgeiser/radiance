@@ -495,8 +495,10 @@ bool Engine::ngram_gather_to_host() {
  * locked copy. */
 int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                                     const std::vector<int64_t>& emb_bytes,
-                                    const std::vector<int64_t>& tower_bytes, int64_t kv_floor,
+                                    std::vector<int64_t>* towers,
+                                    const std::vector<int64_t>& tower_lookup, int64_t kv_floor,
                                     int64_t ngram_bytes, bool ngram_device, bool ngram_host) {
+    std::vector<int64_t>& tower_bytes = *towers;
     const int64_t MiB = (int64_t)1 << 20;
     int64_t emb_max = 0;
     for (int64_t b : emb_bytes) emb_max = std::max(emb_max, b);
@@ -542,6 +544,18 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     }
     cfg_.embedding_resolved = emb;
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
+
+    /* WHAT THE EMBEDDING PINS IS NOT THE TOWERS' TO PIN AGAIN. A tower may read a lookup table of
+     * its own -- Gemma 4's patch-position tables, read once an image and only by embed_lookup --
+     * and the footprint counts it in both (WeightFootprint::tower_lookup). Pinned with the
+     * embedding, it leaves the card and the towers' pin once, so from here on a rank's towers are
+     * the rest: the pin below, the card test and the split in Engine::plan read this one number.
+     * Counted twice, the card was split short by the tables, the host pool allocated long by them,
+     * and the plan offloaded the last layers in issue order -- a draft head's -- to make up bytes
+     * that had never been on the card. */
+    if (emb == TablePlacement::Ram)
+        for (size_t i = 0; i < tower_bytes.size() && i < tower_lookup.size(); ++i)
+            tower_bytes[i] -= tower_lookup[i];
 
     /* THE ENCODER TOWERS: on the card unless ram was named, and then pinned beside the pool or the
      * server stops -- the flag has no default to give way to. Every rank pins a whole tower: an
@@ -1312,7 +1326,7 @@ int Engine::plan() {
         late_step_bytes_ = late_lazy_bytes_ = 0;
         /* The placement flags' tables, per rank where they are sharded (the embedding) and once
          * where they are not (the n-gram table every rank reads from the one mapping). */
-        std::vector<int64_t> emb_bytes, tower_bytes;
+        std::vector<int64_t> emb_bytes, tower_bytes, tower_lookup;
         std::vector<WeightFootprint> wfs;
         int64_t ngram_bytes = 0, kv_floor = 0;
         bool ngram_device = false, ngram_host = false;
@@ -1378,6 +1392,7 @@ int Engine::plan() {
                       (cfg_.placement == "auto" || cfg_.placement == "expert_tiered");
             emb_bytes.push_back(wf.embedding);
             tower_bytes.push_back(wf.tower);
+            tower_lookup.push_back(wf.tower_lookup);
             ngram_bytes = std::max(ngram_bytes, wf.ngram);
             ngram_device = ngram_device || wf.ngram_device;
             ngram_host = ngram_host || wf.ngram_host;
@@ -1450,13 +1465,14 @@ int Engine::plan() {
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
             facts[i].expert_floor = expert_vram_floor(wfs[i], std::max<int64_t>(room, 0));
         }
-        RAD_TRY(resolve_table_placement(facts, emb_bytes, tower_bytes, kv_floor, ngram_bytes,
-                                        ngram_device, ngram_host));
+        RAD_TRY(resolve_table_placement(facts, emb_bytes, &tower_bytes, tower_lookup, kv_floor,
+                                        ngram_bytes, ngram_device, ngram_host));
         /* The n-gram table was counted off the card; on it, it is every rank's whole table. */
         if (cfg_.ngram_resolved == TablePlacement::Vram)
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
+        /* The towers' own share: the resolver took out the tables the embedding pins. */
         if (cfg_.tower_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= tower_bytes[i];
         VramBudget vb;

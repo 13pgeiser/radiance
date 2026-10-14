@@ -136,10 +136,13 @@ private:
     int declare();
     int plan();
     /* --embedding-placement, --vision-tower-placement and --ngram-placement, resolved into Config
-     * before the card is split (engine_bringup.cpp says how auto chooses). */
+     * before the card is split (engine_bringup.cpp says how auto chooses). `towers` is every
+     * rank's WeightFootprint::tower on the way in and the towers' own share on the way out: less
+     * `tower_lookup` where the embedding resolved to Ram, which then pins those tables itself. */
     int resolve_table_placement(const std::vector<VramFacts>& facts,
                                 const std::vector<int64_t>& emb_bytes,
-                                const std::vector<int64_t>& tower_bytes, int64_t kv_floor,
+                                std::vector<int64_t>* towers,
+                                const std::vector<int64_t>& tower_lookup, int64_t kv_floor,
                                 int64_t ngram_bytes, bool ngram_device, bool ngram_host);
     /* --ngram-placement ram: the copy of the container's [src, src + n), file offset `foff`, made
      * once and shared by every rank -- locked for the host gather, or pinned for a device kernel

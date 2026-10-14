@@ -3235,6 +3235,61 @@ TEST(the_footprint_counts_an_encoder_tower_at_every_level) {
     CHECK_EQ(fp.tower, 0ll);
 }
 
+/* A TOWER'S OWN LOOKUP TABLE: model-level, read once a request and only by embed_lookup -- Gemma
+ * 4's patch-position tables. The embedding's test and the tower's both take it. */
+rad_weight add_tower_lookup(Fixture& f, int64_t bytes) {
+    const rad_weight t = f.weight("v.pos_x.weight", bytes, RAD_ACCESS_PER_REQUEST, -1, -1);
+    f.op("embed_lookup", {t}, false);
+    return t;
+}
+
+/* BOTH FLAGS RAM AND A TABLE BOTH TAKE: it leaves the card once. The footprint names it in
+ * `embedding` and in `tower`, and `tower_lookup` says so; pin_embedding pins it and pin_towers
+ * skips it, so the split Engine::plan makes -- the statics less the embedding and less the towers'
+ * own share -- is exactly what the planner keeps on the card, and every text weight stays there.
+ * Taken out twice, the split is the table short and auto offloads the last layers in issue order,
+ * which on a model with a draft head are the head's. */
+TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+    const rad_weight pos = add_tower_lookup(f, 1 * MiB);
+    WeightFootprint fp;
+    weight_footprint(f.prog, &fp, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.embedding, 1 * MiB + 1 * MiB);                      /* the token table and pos */
+    CHECK_EQ(fp.tower, 1 * MiB + 3 * 2 * MiB + 1 * MiB + 1 * MiB);  /* stem, blocks, merger, pos */
+    CHECK_EQ(fp.tower_lookup, 1 * MiB);
+
+    const int64_t emb = fp.embedding, towers = fp.tower - fp.tower_lookup;
+    Config cfg = base_config();
+    cfg.placement = "auto";
+    cfg.vram_weights_mib = (fp.statics - emb - towers) / MiB;       /* the layers and the head */
+    cfg.host_pool_mib = 0;
+    cfg.embedding_placement = TablePlacement::Ram;
+    cfg.embedding_resolved = TablePlacement::Ram;
+    cfg.embedding_host_mib = emb / MiB;
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = towers / MiB;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    CHECK(plan.strategy == Strategy::AllVram);
+    CHECK(plan.weight[pos].tier == Tier::HostPinned);
+    CHECK_EQ(plan.embedding_host_bytes, emb);
+    CHECK_EQ(plan.tower_host_bytes, towers);
+    CHECK_EQ(plan.host_budget, 0ll);
+    int64_t vram = 0;
+    for (const MoveUnit& mu : plan.units)
+        if (mu.tier == Tier::VRAM) vram += mu.slot_bytes;
+    CHECK_EQ(vram, cfg.vram_weights_mib * MiB);
+
+    /* The table taken out of the statics twice: a table short, and the tail leaves the card. */
+    cfg.vram_weights_mib = (fp.statics - emb - fp.tower) / MiB;
+    Plan plan2;
+    CHECK(Planner(in).plan(&plan2) < 0);
+    CHECK(plan2.strategy == Strategy::LayerOffload);
+}
+
 /* --vision-tower-placement ram: EVERY TOWER UNIT goes to the pinned pool, read in place, before
  * any strategy ran -- so a weights budget that holds only the text model plans, and the text model
  * stays on the card. Vram leaves the tower with the other weights. */

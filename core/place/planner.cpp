@@ -202,8 +202,13 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         if (mu.emb && !mu.mapped) out->embedding += b;
         if (mu.ngram) out->ngram += b;
         if (mu.ngram && !mu.mapped) out->ngram_device = true;
-        /* pin_towers moves an encoder tower's unit out of the statics on the same test. */
-        if (mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0) out->tower += b;
+        /* pin_towers moves an encoder tower's unit out of the statics on the same test -- all but
+         * a lookup table pin_embedding pins first, which is the tower's and the embedding's both:
+         * `tower_lookup` names it, so the budget takes it out of the statics once. */
+        if (mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0) {
+            out->tower += b;
+            if (mu.emb) out->tower_lookup += b;
+        }
         /* pin_mapped: an n-gram table a device kernel reads stays off the card unless it was
          * placed in VRAM. */
         if (mu.mapped || (mu.ngram && ngram != TablePlacement::Vram)) out->mapped += b;
