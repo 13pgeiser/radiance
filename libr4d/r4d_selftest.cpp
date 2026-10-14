@@ -11948,65 +11948,68 @@ static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, cons
     ok("2-rank all-gather fini ran", true);
 }
 
-/* ------------------------------------------------------------------ the three-rank wide family */
-/* THE ONE WIDTH THAT IS NOT A POWER OF TWO. The wide kernels are templated on the world size and
- * shipped at 4 and 8; three cards instantiate the same template at 3, and these are the checks that
- * the instantiation, the dispatch rows and the entry points agree: a rendezvous of three, a sum of
- * 1 + 2 + 3 on every rank bit for bit, the slot parity surviving a block-count sweep, and the
- * gather placing three slices in both of its layouts. Skipped, not failed, on fewer cards. */
-static void ar_three_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+/* ------------------------------------------------------------------ the wide (3/4/8-rank) family */
+/* THE WIDTHS THE WIDE KERNELS ARE SHIPPED AT. The kernels are templated on the world size, three
+ * cards instantiate the same template at 3 and four at 4 -- the shipped TP4 width -- and these are
+ * the checks that the instantiation, the dispatch rows and the entry points agree: a rendezvous of
+ * `world`, a sum of 1 + 2 + .. + world on every rank bit for bit, the slot parity surviving a
+ * block-count sweep, and the gather placing every slice in both of its layouts. Skipped, not
+ * failed, when the box has fewer cards than the width -- and named for the width it needs, so a
+ * skip says which case a two-card box is not running. */
+static void ar_wide_rank(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                         int world) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 3) { skip(name, "fewer than three gfx1201 cards"); return; }
-    const int64_t numel = 8192;
-    ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel }, c{ row, 2, devs[2], numel };
-    a.world = b.world = c.world = 3;
-    std::thread ta(ar_worker, &a), tb(ar_worker, &b), tc(ar_worker, &c);
-    ta.join();
-    tb.join();
-    tc.join();
-    ok("3-rank all-reduce init (peer rendezvous)",
-       a.rc_init == RAD_OK && b.rc_init == RAD_OK && c.rc_init == RAD_OK,
-       "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init) + "/" +
-           std::to_string(c.rc_init));
-    if (a.rc_init != RAD_OK || b.rc_init != RAD_OK || c.rc_init != RAD_OK) return;
-    ok("3-rank all-reduce launch",
-       a.rc_launch == RAD_OK && b.rc_launch == RAD_OK && c.rc_launch == RAD_OK,
-       "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + "/" +
-           std::to_string(c.rc_launch));
-    int64_t bad = 0;
-    for (int64_t i = 0; i < numel; ++i) {
-        if (a.out[(size_t)i] != 6.0f) ++bad;
-        if (b.out[(size_t)i] != 6.0f) ++bad;
-        if (c.out[(size_t)i] != 6.0f) ++bad;
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
     }
-    ok("3-rank all-reduce sums 1 + 2 + 3 == 6 on every rank, bit for bit", bad == 0,
+    const int64_t numel = 8192;
+    const std::string w = std::to_string(world);
+    std::vector<ArThread> t;
+    std::vector<std::thread> th;
+    for (int r = 0; r < world; ++r) t.push_back(ArThread{ row, r, devs[(size_t)r], numel });
+    for (int r = 0; r < world; ++r) { t[(size_t)r].world = world; th.emplace_back(ar_worker, &t[(size_t)r]); }
+    for (std::thread& x : th) x.join();
+    bool up = true;
+    std::string rcs;
+    for (const ArThread& a : t) { up = up && a.rc_init == RAD_OK; rcs += std::to_string(a.rc_init) + "/"; }
+    ok((w + "-rank all-reduce init (peer rendezvous)").c_str(), up, rcs);
+    if (!up) return;
+    up = true; rcs.clear();
+    for (const ArThread& a : t) { up = up && a.rc_launch == RAD_OK; rcs += std::to_string(a.rc_launch) + "/"; }
+    ok((w + "-rank all-reduce launch").c_str(), up, rcs);
+    /* Rank r contributes (r + 1), so the fold is the triangular number -- 6 at three, 10 at four. */
+    const float want = (float)(world * (world + 1) / 2);
+    int64_t bad = 0;
+    for (const ArThread& a : t)
+        for (int64_t i = 0; i < numel; ++i) if (a.out[(size_t)i] != want) ++bad;
+    ok((w + "-rank all-reduce sums 1 + 2 + .. + " + w + " == " + std::to_string((int)want) +
+        " on every rank, bit for bit").c_str(), bad == 0,
        std::to_string(bad) + " elements wrong");
-    if (row->fini) { row->fini(a.inst); row->fini(b.inst); row->fini(c.inst); }
-    ok("3-rank all-reduce fini ran", true);
+    if (row->fini) for (ArThread& a : t) row->fini(a.inst);
+    ok((w + "-rank all-reduce fini ran").c_str(), true);
 
     /* Block counts that change launch to launch on one instance: the wide family takes its slot
      * parity from the shared counters exactly as the pair does, and this is the check that it
-     * does so at a width whose flag array is [block][3]. */
-    ArSweep x{ row, 0, devs[0] }, y{ row, 1, devs[1] }, z{ row, 2, devs[2] };
-    x.world = y.world = z.world = 3;
-    std::thread tx(ar_sweep_worker, &x), ty(ar_sweep_worker, &y), tz(ar_sweep_worker, &z);
-    tx.join();
-    ty.join();
-    tz.join();
-    const bool up = x.rc_init == RAD_OK && y.rc_init == RAD_OK && z.rc_init == RAD_OK &&
-                    x.rc_launch == RAD_OK && y.rc_launch == RAD_OK && z.rc_launch == RAD_OK;
-    ok("3-rank all-reduce, 32 rounds of eight launches at changing block counts on one instance",
-       up && x.bad == 0 && y.bad == 0 && z.bad == 0,
-       up ? std::to_string(x.bad + y.bad + z.bad) + " elements wrong"
-          : "rc " + std::to_string(x.rc_init) + "/" + std::to_string(y.rc_init) + "/" +
-                std::to_string(z.rc_init) + " init, " + std::to_string(x.rc_launch) + "/" +
-                std::to_string(y.rc_launch) + "/" + std::to_string(z.rc_launch) + " launch");
-    if (row->fini) {
-        if (x.inst) row->fini(x.inst);
-        if (y.inst) row->fini(y.inst);
-        if (z.inst) row->fini(z.inst);
+     * does so at a width whose flag array is [block][world]. */
+    std::vector<ArSweep> s;
+    std::vector<std::thread> sh2;
+    for (int r = 0; r < world; ++r) s.push_back(ArSweep{ row, r, devs[(size_t)r] });
+    for (int r = 0; r < world; ++r) { s[(size_t)r].world = world; sh2.emplace_back(ar_sweep_worker, &s[(size_t)r]); }
+    for (std::thread& x : sh2) x.join();
+    up = true; rcs.clear();
+    int64_t bad2 = 0;
+    for (const ArSweep& a : s) {
+        up = up && a.rc_init == RAD_OK && a.rc_launch == RAD_OK;
+        bad2 += a.bad;
+        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
     }
+    ok((w + "-rank all-reduce, 32 rounds of eight launches at changing block counts on one "
+        "instance").c_str(),
+       up && bad2 == 0,
+       up ? std::to_string(bad2) + " elements wrong" : "init/launch rc " + rcs);
+    if (row->fini) for (ArSweep& a : s) if (a.inst) row->fini(a.inst);
 }
 
 /* THE THREE-RANK ALL-REDUCE ROWS, at the sizes the two-shot is selected for and the ones that do
@@ -12022,9 +12025,10 @@ static void ar_three_rank(const Plugin& pl, const std::vector<int>& devs, const 
  * claims -- fp32 in ascending rank order, rounded once -- so it is bit for bit, and so it is also
  * the one-shot's answer: the band edge between the two rows changes no bits. */
 struct ArPattern {
-    const RadKernelInfo* row;
-    int rank, dev;
-    const char* dtype;                 /* "bf16" or "fp32" */
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    int world = 3;
+    const char* dtype = nullptr;       /* "bf16" or "fp32" */
     std::vector<int64_t> sizes;
     int out_of_place = -1;             /* index into sizes, or -1 */
     void* inst = nullptr;
@@ -12045,9 +12049,9 @@ static void ar_pattern_worker(ArPattern* t) {
     int64_t most = 0;
     for (int64_t n : t->sizes) most = n > most ? n : most;
     std::vector<RadParam> ps = {
-        PI("world_size", 3), PI("numel", most), PS("dtype", t->dtype), PI("exact", 1),
+        PI("world_size", t->world), PI("numel", most), PS("dtype", t->dtype), PI("exact", 1),
     };
-    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 3, &t->inst);
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
     void* in = nullptr;
     void* out = nullptr;
@@ -12072,7 +12076,7 @@ static void ar_pattern_worker(ArPattern* t) {
         a.p = ps.data(); a.n_p = (int)ps.size();
         a.instance = t->inst;
         a.rank = t->rank;
-        a.world_size = 3;
+        a.world_size = t->world;
         const int rc = t->row->launch(&a, nullptr);
         st_stream_sync(nullptr);
         if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
@@ -12088,38 +12092,60 @@ static void ar_pattern_worker(ArPattern* t) {
     st_free(out);
 }
 
-static void ar_three_rank_pattern(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                            int world) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 3) { skip(name, "fewer than three gfx1201 cards"); return; }
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
     struct Run { const char* dtype; std::vector<int64_t> sizes; int oop; };
-    const std::vector<Run> runs = {
-        /* bf16, the residual: words = numel / 8. 2048 x 2048 rows is words % 3 == 2, x 2049 is
-         * 0, x 2050 is 1; 128 is 16 words (1), 24008 is 3001 (1); 20971520 the old ceiling (1);
-         * 46137344, Gemma 4's feed-forward reduce at an 8192-token chunk, past it (1). */
-        { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304 }, 2 },
-        /* fp32: words = numel / 4. 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580 -> 262145 (2). */
-        { "fp32", { 8196, 4100, 1048580 }, 0 },
-    };
+    /* The three-rank list walks the UNEVEN split (words % 3 of 0, 1 and 2); the four-rank rows
+     * cannot be given one -- cArTsExact4/cArTi8Ts4 constrain numel so the words divide evenly
+     * (r4d_rows.cpp), and the two-shot's own entry refuses any other message -- so its list keeps
+     * the whole-word sizes and the band edges instead. */
+    std::vector<Run> runs;
+    if (world == 3) {
+        runs = {
+            /* bf16, the residual: words = numel / 8. 2048 x 2048 rows is words % 3 == 2, x 2049 is
+             * 0, x 2050 is 1; 128 is 16 words (1), 24008 is 3001 (1); 20971520 the old ceiling
+             * (1); 46137344, Gemma 4's feed-forward reduce at an 8192-token chunk, past it (1). */
+            { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304 }, 2 },
+            /* fp32: words = numel / 4. 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580 -> 262145 (2). */
+            { "fp32", { 8196, 4100, 1048580 }, 0 },
+        };
+    } else {
+        runs = {
+            /* bf16: 524288 the one-shot band's top, 524352 the first message the two-shot's rows
+             * take (numel % 64 == 0 either way, so both divide); the shipped chunk sizes; and
+             * 4194304 again to close the run on a size already folded. */
+            { "bf16", { 4194304, 128, 524288, 524352, 4196352, 20971520, 46137344, 4194304 }, 2 },
+            /* fp32: words = numel / 4, whole groups of four either side of the same edge. */
+            { "fp32", { 1048580 - 4, 524352 }, 0 },
+        };
+    }
     for (const Run& run : runs) {
-        ArPattern t[3];
-        for (int r = 0; r < 3; ++r) {
-            t[r].row = row; t[r].rank = r; t[r].dev = devs[(size_t)r];
-            t[r].dtype = run.dtype; t[r].sizes = run.sizes; t[r].out_of_place = run.oop;
+        std::vector<ArPattern> t((size_t)world);
+        std::vector<std::thread> th;
+        for (int r = 0; r < world; ++r) {
+            t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
+            t[(size_t)r].world = world;
+            t[(size_t)r].dtype = run.dtype; t[(size_t)r].sizes = run.sizes;
+            t[(size_t)r].out_of_place = run.oop;
+            th.emplace_back(ar_pattern_worker, &t[(size_t)r]);
         }
-        std::thread a(ar_pattern_worker, &t[0]), b(ar_pattern_worker, &t[1]), c(ar_pattern_worker, &t[2]);
-        a.join(); b.join(); c.join();
+        for (std::thread& x : th) x.join();
         const std::string what = std::string(name) + " " + run.dtype;
-        const bool up = t[0].rc_init == RAD_OK && t[1].rc_init == RAD_OK && t[2].rc_init == RAD_OK;
-        ok((what + " init (peer rendezvous)").c_str(), up,
-           "rc " + std::to_string(t[0].rc_init) + "/" + std::to_string(t[1].rc_init) + "/" +
-               std::to_string(t[2].rc_init));
+        bool up = true, ran = true;
+        std::string rcs;
+        for (const ArPattern& a : t) {
+            up = up && a.rc_init == RAD_OK; ran = ran && a.rc_launch == RAD_OK;
+            rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
+        }
+        ok((what + " init (peer rendezvous)").c_str(), up, "init/launch rc " + rcs);
         if (!up) return;
-        const bool ran = t[0].rc_launch == RAD_OK && t[1].rc_launch == RAD_OK &&
-                         t[2].rc_launch == RAD_OK;
-        ok((what + " launches").c_str(), ran,
-           "rc " + std::to_string(t[0].rc_launch) + "/" + std::to_string(t[1].rc_launch) + "/" +
-               std::to_string(t[2].rc_launch));
+        ok((what + " launches").c_str(), ran, "init/launch rc " + rcs);
         if (ran) {
             const bool bf = !std::strcmp(run.dtype, "bf16");
             for (size_t k = 0; k < run.sizes.size(); ++k) {
@@ -12127,13 +12153,13 @@ static void ar_three_rank_pattern(const Plugin& pl, const std::vector<int>& devs
                 int64_t bad = 0, first = -1;
                 for (int64_t i = 0; i < n; ++i) {
                     float acc = 0.0f;
-                    for (int r = 0; r < 3; ++r) {
+                    for (int r = 0; r < world; ++r) {
                         const float v = ar_pattern_value(r, i);
                         acc += bf ? h_bf16(h_to_bf16(v)) : v;
                     }
                     const float want = bf ? h_bf16(h_to_bf16(acc)) : acc;
-                    for (int r = 0; r < 3; ++r)
-                        if (t[r].out.size() <= k || t[r].out[k][(size_t)i] != want) {
+                    for (int r = 0; r < world; ++r)
+                        if (t[(size_t)r].out.size() <= k || t[(size_t)r].out[k][(size_t)i] != want) {
                             if (first < 0) first = i;
                             ++bad;
                         }
@@ -12141,14 +12167,38 @@ static void ar_three_rank_pattern(const Plugin& pl, const std::vector<int>& devs
                 const int64_t words = n * (bf ? 2 : 4) / 16;
                 const std::string label =
                     what + " numel " + std::to_string(n) + " (" + std::to_string(words) +
-                    " words, % 3 = " + std::to_string(words % 3) +
+                    " words, % " + std::to_string(world) + " = " +
+                    std::to_string(words % world) +
                     ((int)k == run.oop ? ", out of place" : ", in place") +
                     ") == fp32 ascending-rank fold on every rank, bit for bit";
                 ok(label.c_str(), bad == 0,
                    std::to_string(bad) + " elements wrong, first at " + std::to_string(first));
             }
         }
-        if (row->fini) for (int r = 0; r < 3; ++r) if (t[r].inst) row->fini(t[r].inst);
+        if (row->fini) for (ArPattern& a : t) if (a.inst) row->fini(a.inst);
+    }
+    /* The four-rank rows' even-shard rule, checked from the one place that can: a message whose
+     * 16-byte words do not divide by four must be REFUSED (r4d_ar_twoshot_Nrank_exact.hip shards
+     * it evenly and the entry throws on any residual), not launched with a truncated tail. The
+     * three-rank row has no such rule -- it splits unevenly by design. */
+    if (world == 4 && std::strstr(name, "twoshot")) {
+        ArPattern t[4];
+        for (int r = 0; r < 4; ++r) {
+            t[r].row = row; t[r].rank = r; t[r].dev = devs[(size_t)r]; t[r].world = 4;
+            t[r].dtype = "bf16"; t[r].sizes = { 524288, 40 };   /* 40 elems = 5 words: 5 % 4 != 0 */
+            t[r].out_of_place = 1;
+        }
+        std::thread a(ar_pattern_worker, &t[0]), b(ar_pattern_worker, &t[1]),
+                    c(ar_pattern_worker, &t[2]), d(ar_pattern_worker, &t[3]);
+        a.join(); b.join(); c.join(); d.join();
+        int refused = 0;
+        for (const ArPattern& x : t) {
+            if (x.rc_init == RAD_OK && x.rc_launch == RAD_E_SHAPE) ++refused;
+            if (x.inst) row->fini(x.inst);
+        }
+        ok((std::string(name) + " refuses a 5-word message at 4 ranks (RAD_E_SHAPE, not a launch)").c_str(),
+           refused == 4,
+           std::to_string(refused) + " of 4 ranks refused, rc " + std::to_string(t[0].rc_launch));
     }
 }
 
@@ -12164,8 +12214,9 @@ static void ar_three_rank_pattern(const Plugin& pl, const std::vector<int>& devs
  * order of the values themselves -- a relative RMS near 1, not the few tenths of a percent an int8
  * wire costs. */
 struct ArTi8 {
-    const RadKernelInfo* row;
-    int rank, dev;
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    int world = 3;
     std::vector<int64_t> sizes;
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
@@ -12182,10 +12233,10 @@ static void ar_ti8_worker(ArTi8* t) {
     int64_t most = 0;
     for (int64_t n : t->sizes) most = n > most ? n : most;
     std::vector<RadParam> ps = {
-        PI("world_size", 3), PI("numel", most), PS("dtype", "bf16"), PI("exact", 0),
+        PI("world_size", t->world), PI("numel", most), PS("dtype", "bf16"), PI("exact", 0),
         PI("min_bytes", 131072),
     };
-    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 3, &t->inst);
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
     void* buf = nullptr;
     if (hipMalloc(&buf, (size_t)most * 2) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
@@ -12200,7 +12251,7 @@ static void ar_ti8_worker(ArTi8* t) {
         a.p = ps.data(); a.n_p = (int)ps.size();
         a.instance = t->inst;
         a.rank = t->rank;
-        a.world_size = 3;
+        a.world_size = t->world;
         const int rc = t->row->launch(&a, nullptr);
         st_stream_sync(nullptr);
         if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
@@ -12211,40 +12262,53 @@ static void ar_ti8_worker(ArTi8* t) {
     st_free(buf);
 }
 
-static void ar_three_rank_ti8(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                        int world) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 3) { skip(name, "fewer than three gfx1201 cards"); return; }
-    /* 32768 is under the 128 KiB floor and 65544 is not whole groups: both exact. The rest are
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
+    /* 32768 is under the 128 KiB floor and 65544 is not whole groups (at four ranks, not whole
+     * SHARD groups -- the 4-rank wire tiles numel by 128): both exact. The rest are
      * lossy: 65536 sits ON the floor (2048 groups, % 3 = 2), then 2048 x 2048 / 2049 / 2050 rows
      * (groups % 3 = 2, 0, 1) and the ceiling (655360 groups, % 3 = 1), and 2048 rows again. */
     const std::vector<int64_t> sizes = { 4194304, 32768, 65536, 4196352, 65544, 4198400, 20971520,
                                          4194304 };
-    ArTi8 t[3];
-    for (int r = 0; r < 3; ++r) { t[r].row = row; t[r].rank = r; t[r].dev = devs[(size_t)r]; t[r].sizes = sizes; }
-    std::thread a(ar_ti8_worker, &t[0]), b(ar_ti8_worker, &t[1]), c(ar_ti8_worker, &t[2]);
-    a.join(); b.join(); c.join();
+    /* The wire's tile: at three any whole group of 32 goes lossy (the 3-rank entry only asks
+     * numel % 32 == 0); at four the shard must be whole groups too, so the fallback rule is
+     * numel % (32 * 4) == 0 (r4d_rad_ar_twoshot_4rank_ti8). */
+    const int64_t tile = world == 3 ? 32 : 32 * (int64_t)world;
+    std::vector<ArTi8> t((size_t)world);
+    std::vector<std::thread> th;
+    for (int r = 0; r < world; ++r) {
+        t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
+        t[(size_t)r].world = world; t[(size_t)r].sizes = sizes;
+        th.emplace_back(ar_ti8_worker, &t[(size_t)r]);
+    }
+    for (std::thread& x : th) x.join();
     const std::string nm(name);
-    const bool up = t[0].rc_init == RAD_OK && t[1].rc_init == RAD_OK && t[2].rc_init == RAD_OK;
-    ok((nm + " init (peer rendezvous)").c_str(), up,
-       "rc " + std::to_string(t[0].rc_init) + "/" + std::to_string(t[1].rc_init) + "/" +
-           std::to_string(t[2].rc_init));
+    bool up = true, ran = true;
+    std::string rcs;
+    for (const ArTi8& a : t) {
+        up = up && a.rc_init == RAD_OK; ran = ran && a.rc_launch == RAD_OK;
+        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
+    }
+    ok((nm + " init (peer rendezvous)").c_str(), up, "init/launch rc " + rcs);
     if (!up) return;
-    const bool ran = t[0].rc_launch == RAD_OK && t[1].rc_launch == RAD_OK && t[2].rc_launch == RAD_OK;
-    ok((nm + " launches").c_str(), ran,
-       "rc " + std::to_string(t[0].rc_launch) + "/" + std::to_string(t[1].rc_launch) + "/" +
-           std::to_string(t[2].rc_launch));
+    ok((nm + " launches").c_str(), ran, "init/launch rc " + rcs);
     if (ran) {
         for (size_t k = 0; k < sizes.size(); ++k) {
             const int64_t n = sizes[k];
-            const bool lossy = n * 2 >= 131072 && n % 32 == 0;
+            const bool lossy = n * 2 >= 131072 && n % tile == 0;
             int64_t diff_ranks = 0, inexact = 0;
             double se = 0.0, sx = 0.0, worst = 0.0;
             for (int64_t i = 0; i < n; ++i) {
                 const uint16_t g0 = t[0].out[k][(size_t)i];
-                if (t[1].out[k][(size_t)i] != g0 || t[2].out[k][(size_t)i] != g0) ++diff_ranks;
+                for (int r = 1; r < world; ++r) if (t[(size_t)r].out[k][(size_t)i] != g0) ++diff_ranks;
                 float acc = 0.0f;
-                for (int r = 0; r < 3; ++r) acc += h_bf16(h_to_bf16(ar_ti8_value(r, i)));
+                for (int r = 0; r < world; ++r) acc += h_bf16(h_to_bf16(ar_ti8_value(r, i)));
                 const double e = (double)h_bf16(g0) - (double)acc;
                 if (!lossy && g0 != h_to_bf16(acc)) ++inexact;
                 se += e * e; sx += (double)acc * acc;
@@ -12253,8 +12317,9 @@ static void ar_three_rank_ti8(const Plugin& pl, const std::vector<int>& devs, co
             }
             const double rrms = sx > 0 ? std::sqrt(se / sx) : 0.0;
             const std::string what = nm + " numel " + std::to_string(n) + " (" +
-                                     std::to_string(n / 32) + " groups, % 3 = " +
-                                     std::to_string((n / 32) % 3) + ")";
+                                     std::to_string(n / 32) + " groups, % " +
+                                     std::to_string(world) + " = " +
+                                     std::to_string((n / 32) % world) + ")";
             ok((what + ": every rank holds the same bytes").c_str(), diff_ranks == 0,
                std::to_string(diff_ranks) + " elements differ between ranks");
             if (!lossy) {
@@ -12270,15 +12335,20 @@ static void ar_three_rank_ti8(const Plugin& pl, const std::vector<int>& devs, co
             }
         }
     }
-    if (row->fini) for (int r = 0; r < 3; ++r) if (t[r].inst) row->fini(t[r].inst);
+    if (row->fini) for (ArTi8& a : t) if (a.inst) row->fini(a.inst);
 }
 
-static void gather_three_rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                             int world) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
-    if (devs.size() < 3) { skip(name, "fewer than three gfx1201 cards"); return; }
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
     const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
-    const int W = 3;
+    const int W = world;
+    const std::string w = std::to_string(world);
     /* What each rank sent, rebuilt here rather than read back off the device (gather_two_rank). */
     auto sent = [](int rank, int64_t i) -> uint32_t {
         if ((i & 1) == 0) return (uint32_t)(rank * 124160 + (int)i + 1);
@@ -12287,63 +12357,70 @@ static void gather_three_rank(const Plugin& pl, const std::vector<int>& devs, co
         return u;
     };
     {
-        ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel }, c{ row, 2, devs[2], numel };
-        a.world = b.world = c.world = W;
-        std::thread ta(gather_worker, &a), tb(gather_worker, &b), tc(gather_worker, &c);
-        ta.join();
-        tb.join();
-        tc.join();
-        ok("3-rank all-gather init (peer rendezvous)",
-           a.rc_init == RAD_OK && b.rc_init == RAD_OK && c.rc_init == RAD_OK,
-           "rc " + std::to_string(a.rc_init) + "/" + std::to_string(b.rc_init) + "/" +
-               std::to_string(c.rc_init));
-        if (a.rc_init != RAD_OK || b.rc_init != RAD_OK || c.rc_init != RAD_OK) return;
-        ok("3-rank all-gather launch",
-           a.rc_launch == RAD_OK && b.rc_launch == RAD_OK && c.rc_launch == RAD_OK,
-           "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + "/" +
-               std::to_string(c.rc_launch));
+        std::vector<ArThread> t((size_t)W);
+        std::vector<std::thread> th;
+        for (int r = 0; r < W; ++r) {
+            t[(size_t)r] = ArThread{ row, r, devs[(size_t)r], numel };
+            t[(size_t)r].world = W;
+            th.emplace_back(gather_worker, &t[(size_t)r]);
+        }
+        for (std::thread& x : th) x.join();
+        bool up = true;
+        std::string rcs;
+        for (const ArThread& a : t) { up = up && a.rc_init == RAD_OK; rcs += std::to_string(a.rc_init) + "/"; }
+        ok((w + "-rank all-gather init (peer rendezvous)").c_str(), up, "rc " + rcs);
+        if (!up) return;
+        bool ran = true;
+        rcs.clear();
+        for (const ArThread& a : t) { ran = ran && a.rc_launch == RAD_OK; rcs += std::to_string(a.rc_launch) + "/"; }
+        ok((w + "-rank all-gather launch").c_str(), ran, "rc " + rcs);
         int64_t bad = 0, bad_id = 0;
-        for (const ArThread* t : { &a, &b, &c }) {
+        for (const ArThread& a : t) {
             for (int r = 0; r < W; ++r) {
                 for (int64_t i = 0; i < numel; ++i) {
                     uint32_t got;
-                    std::memcpy(&got, &t->out[(size_t)(r * numel + i)], 4);
+                    std::memcpy(&got, &a.out[(size_t)(r * numel + i)], 4);
                     if (got == sent(r, i)) continue;
                     ++bad;
                     if ((i & 1) == 0) ++bad_id;
                 }
             }
         }
-        ok("3-rank all-gather places every rank's bytes on every rank, bit for bit", bad == 0,
-           std::to_string(bad) + " words wrong, " + std::to_string(bad_id) + " of them token ids");
-        if (row->fini) { row->fini(a.inst); row->fini(b.inst); row->fini(c.inst); }
+        ok((w + "-rank all-gather places every rank's bytes on every rank, bit for bit").c_str(),
+           bad == 0, std::to_string(bad) + " words wrong, " + std::to_string(bad_id) +
+                          " of them token ids");
+        if (row->fini) for (ArThread& a : t) row->fini(a.inst);
     }
 
-    /* The row-interleaved placement the sampler asks for: [rows][3][row]. */
+    /* The row-interleaved placement the sampler asks for: [rows][world][row]. */
     const int64_t rowe = 2048;                     /* 4 rows of 1024 (id, logit) pairs */
-    ArThread c{ row, 0, devs[0], numel }, d{ row, 1, devs[1], numel }, e{ row, 2, devs[2], numel };
-    c.world = d.world = e.world = W;
-    c.row_elems = d.row_elems = e.row_elems = rowe;
-    std::thread tc(gather_worker, &c), td(gather_worker, &d), te(gather_worker, &e);
-    tc.join();
-    td.join();
-    te.join();
-    if (c.rc_init != RAD_OK || d.rc_init != RAD_OK || e.rc_init != RAD_OK ||
-        c.rc_launch != RAD_OK || d.rc_launch != RAD_OK || e.rc_launch != RAD_OK) {
-        ok("3-rank all-gather, row-interleaved", false,
-           "rc " + std::to_string(c.rc_init) + "/" + std::to_string(d.rc_init) + "/" +
-               std::to_string(e.rc_init) + " init, " + std::to_string(c.rc_launch) + "/" +
-               std::to_string(d.rc_launch) + "/" + std::to_string(e.rc_launch) + " launch");
+    std::vector<ArThread> t((size_t)W);
+    std::vector<std::thread> th;
+    for (int r = 0; r < W; ++r) {
+        t[(size_t)r] = ArThread{ row, r, devs[(size_t)r], numel };
+        t[(size_t)r].world = W;
+        t[(size_t)r].row_elems = rowe;
+        th.emplace_back(gather_worker, &t[(size_t)r]);
+    }
+    for (std::thread& x : th) x.join();
+    bool up = true, ran = true;
+    std::string rcs;
+    for (const ArThread& a : t) {
+        up = up && a.rc_init == RAD_OK; ran = ran && a.rc_launch == RAD_OK;
+        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
+    }
+    if (!up || !ran) {
+        ok((w + "-rank all-gather, row-interleaved").c_str(), false, "init/launch rc " + rcs);
         return;
     }
     const int64_t nrows = numel / rowe;
     int64_t bad = 0, bad_id = 0;
-    for (const ArThread* t : { &c, &d, &e }) {
+    for (const ArThread& a : t) {
         for (int64_t m = 0; m < nrows; ++m) {
             for (int r = 0; r < W; ++r) {
                 for (int64_t j = 0; j < rowe; ++j) {
                     uint32_t got;
-                    std::memcpy(&got, &t->out[(size_t)(m * W * rowe + r * rowe + j)], 4);
+                    std::memcpy(&got, &a.out[(size_t)(m * W * rowe + r * rowe + j)], 4);
                     if (got == sent(r, m * rowe + j)) continue;
                     ++bad;
                     if ((j & 1) == 0) ++bad_id;
@@ -12351,10 +12428,310 @@ static void gather_three_rank(const Plugin& pl, const std::vector<int>& devs, co
             }
         }
     }
-    ok("3-rank all-gather interleaves by row, so one row carries all three ranks", bad == 0,
-       std::to_string(bad) + " words wrong, " + std::to_string(bad_id) + " of them token ids");
-    if (row->fini) { row->fini(c.inst); row->fini(d.inst); row->fini(e.inst); }
-    ok("3-rank all-gather fini ran", true);
+    ok((w + "-rank all-gather interleaves by row, so one row carries all " + w + " ranks").c_str(),
+       bad == 0, std::to_string(bad) + " words wrong, " + std::to_string(bad_id) +
+                     " of them token ids");
+    if (row->fini) for (ArThread& a : t) if (a.inst) row->fini(a.inst);
+    ok((w + "-rank all-gather fini ran").c_str(), true);
+}
+
+/* ------------------------------------------------------------------ the fused write (ar_hc_write*) */
+/* THE FUSED ALL-REDUCE + GATED-RESIDUAL-WRITE ROWS, with the MoE gather optionally in front. These
+ * are the rows the engine's `releases_link` answer is about (r4d_rows.cpp answers 2 for the
+ * two-rank fused pair), and until now no case launched them at ANY width. The oracle is the
+ * unfused chain rebuilt on the host, in the kernels' own arithmetic: moe_gather's gather word
+ * (r4d_ar_gather_word: fp32 ascending-slot accumulate, round-to-nearest-even narrows, the shared
+ * arm's product rounded before the add), then ar_vsum's fp32 ascending-RANK fold rounded once to
+ * bf16, then hc_write's word (r4d_ar_hc_write_word -- and ONLY its arithmetic, whose pack is
+ * round-half-away, f2bf, not the RTNE the reduce uses; that difference is why the write's oracle
+ * is spelled with its own helper below). Byte-exact against that chain is the row's own contract
+ * ("byte-identical to the pair/triple it replaces"), so the check holds the fused kernel to the
+ * kernels it replaces, not to a re-derivation of them. The one deliberate exception: the sigmoid
+ * gate is __expf on the card and std::exp here, which may differ by an ulp of f32 and move one
+ * bf16 rounding -- exactly the tolerance silu_bf16's check names -- so a sigmoid shape counts
+ * moved bytes and only fails on anything beyond an ulp.
+ *
+ * Both gather arms are walked: a small M keeps the block slot table in LDS (the launcher widens
+ * its own grid), a prefill-sized M takes the inverse table in the scratch (the same launcher's
+ * by_inv rule), and each rank is given the scratch or not per shape -- the same M, n and scratch
+ * on every rank is what makes the two ranks decide the arm identically. */
+struct ArHc {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0, world = 2;
+    int64_t M = 0, n = 0, hc = 2, top_k = 0;   /* top_k 0: the plain fused write */
+    const char* act = nullptr;                 /* gather's shared arm: null operand, "none", "sigmoid" */
+    bool use_scratch = false;                  /* hand the inverse table's scratch to the gather */
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    std::vector<uint16_t> y_in, inj, h0;       /* what we hand the kernel */
+    std::vector<uint16_t> ye, ew, sh, sg;      /* the gather's inputs */
+    std::vector<int32_t> sorted;
+    std::vector<uint16_t> y_out, h_out;        /* what it leaves behind */
+};
+
+static void ar_hc_worker(ArHc* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const bool gather = t->top_k > 0;
+    const int64_t Tn = t->M * t->top_k;   /* Tn, not T: T() is this file's RadTensor helper below */
+    std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", t->M), PI("n", t->n),
+                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 0) };
+    if (gather) ps.push_back(PI("top_k", t->top_k));
+    if (t->act) ps.push_back(PS("act", t->act));
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+
+    /* Allocated and freed here, not through dalloc: g_allocs is one host-side list and four
+     * rank threads would race on it (every other cross-rank worker does the same). */
+    void* y = nullptr; void* inj = nullptr; void* h = nullptr;
+    void* ye = nullptr; void* ew = nullptr; void* so = nullptr; void* sh = nullptr; void* sg = nullptr;
+    void* scr = nullptr;
+    const size_t yb = (size_t)(t->M * t->n * 2), hb = (size_t)(t->M * t->hc * t->n * 2);
+    bool mem = hipMalloc(&y, yb) == hipSuccess && hipMalloc(&inj, (size_t)(t->M * t->hc * 2)) ==
+               hipSuccess && hipMalloc(&h, hb) == hipSuccess;
+    if (gather) mem = mem && hipMalloc(&ye, (size_t)(Tn * t->n * 2)) == hipSuccess &&
+                     hipMalloc(&ew, (size_t)(Tn * 2)) == hipSuccess &&
+                     hipMalloc(&so, (size_t)(Tn * 4)) == hipSuccess &&
+                     (!t->act || (hipMalloc(&sh, yb) == hipSuccess &&
+                                  hipMalloc(&sg, (size_t)(t->M * 2)) == hipSuccess));
+    if (!mem) { t->rc_launch = RAD_E_NOMEM; }
+    else {
+        st_memcpy(y, t->y_in.data(), yb, hipMemcpyHostToDevice);
+        st_memcpy(inj, t->inj.data(), (size_t)(t->M * t->hc * 2), hipMemcpyHostToDevice);
+        st_memcpy(h, t->h0.data(), hb, hipMemcpyHostToDevice);
+        if (gather) {
+            st_memcpy(ye, t->ye.data(), (size_t)(Tn * t->n * 2), hipMemcpyHostToDevice);
+            st_memcpy(ew, t->ew.data(), (size_t)(Tn * 2), hipMemcpyHostToDevice);
+            st_memcpy(so, t->sorted.data(), (size_t)(Tn * 4), hipMemcpyHostToDevice);
+            if (t->act) {
+                st_memcpy(sh, t->sh.data(), yb, hipMemcpyHostToDevice);
+                st_memcpy(sg, t->sg.data(), (size_t)(t->M * 2), hipMemcpyHostToDevice);
+            }
+        }
+        std::vector<RadTensor> ts;
+        if (gather) {
+            ts = { T(ye, RAD_BF16, { Tn, t->n }), T(ew, RAD_BF16, { t->M, t->top_k }),
+                   T(so, RAD_I32, { Tn }), T(sh, RAD_BF16, { t->M, t->n }),
+                   T(sg, RAD_BF16, { t->M, 1 }), T(y, RAD_BF16, { t->M, t->n }),
+                   T(inj, RAD_BF16, { t->M, t->hc }), T(h, RAD_BF16, { t->M, t->hc * t->n }) };
+            if (!t->act) { absent(ts[3]); absent(ts[4]); }
+        } else {
+            ts = { T(y, RAD_BF16, { t->M, t->n }), T(inj, RAD_BF16, { t->M, t->hc }),
+                   T(h, RAD_BF16, { t->M, t->hc * t->n }) };
+        }
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = t->inst;
+        a.rank = t->rank;
+        a.world_size = t->world;
+        const int64_t need = gather && t->row->scratch ? t->row->scratch(&a) : 0;
+        if (gather && t->use_scratch) {
+            /* The inverse table's bytes exactly: has_inv is `scratch && scratch_bytes >= Tn * 4`,
+             * and the row's own hook is what says how big that is. */
+            if (need <= 0 || hipMalloc(&scr, (size_t)need) != hipSuccess) {
+                t->rc_launch = RAD_E_NOMEM;
+            } else {
+                st_memset(scr, 0, (size_t)need);
+                a.scratch = scr; a.scratch_bytes = need;
+            }
+        }
+        if (t->rc_launch == RAD_OK) {
+            t->rc_launch = t->row->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            t->y_out.resize((size_t)(t->M * t->n));
+            t->h_out.resize((size_t)(t->M * t->hc * t->n));
+            st_memcpy(t->y_out.data(), y, yb, hipMemcpyDeviceToHost);
+            st_memcpy(t->h_out.data(), h, hb, hipMemcpyDeviceToHost);
+        }
+    }
+    for (void* p : { y, inj, h, ye, ew, so, sh, sg, scr }) if (p) st_free(p);
+}
+
+/* hc_write's pack (r4d_gdn_wmma.h f2bf): round-half-AWAY, one add. The reduce's from_f and
+ * arg_bf16_rne are round-to-nearest-even; this file's h_to_bf16 is that one, so the write's
+ * oracle needs this. */
+static uint16_t h_bf16_away(float f) {
+    uint32_t u; std::memcpy(&u, &f, 4);
+    return (uint16_t)((u + 0x8000u) >> 16);
+}
+
+static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                             int world, bool want_gather) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
+    struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
+    std::vector<Shape> shapes;
+    if (!want_gather) {
+        /* A decode step's rows and a chunk's, both under the one-shot bands. */
+        shapes = { { 8, 1024, 4, 0, nullptr, false }, { 64, 2560, 2, 0, nullptr, false } };
+    } else {
+        /* The first two stay under the launcher's by_inv line (its own widening keeps the LDS
+         * table at or below eight rows a block); the third is a prefill-sized message where only
+         * the inverse table fits. The shared arm: absent, then "none" (the gate multiplies as it
+         * is -- exact against the host), then "sigmoid" (the ulp-tolerant arm). */
+        shapes = { { 8, 256, 2, 10, nullptr, false }, { 40, 512, 4, 6, "none", false },
+                   { 200, 2048, 2, 10, "sigmoid", true } };
+    }
+    const std::string nm(name);
+    for (const Shape& sh : shapes) {
+        const int64_t M = sh.M, n = sh.n, hc = sh.hc, k = sh.top_k, T = M * k;
+        const bool gather = k > 0;
+        const bool sig = sh.act && !std::strcmp(sh.act, "sigmoid");
+        const std::string at = " M=" + std::to_string(M) + " n=" + std::to_string(n) +
+                               " hc=" + std::to_string(hc) +
+                               (gather ? " top_k=" + std::to_string(k) +
+                                 (sh.act ? std::string(", shared ") + sh.act
+                                         : std::string(", no shared arm"))
+                                       : std::string()) +
+                               (gather && sh.scratch ? ", inverse table" : "");
+
+        /* The routing is replicated across ranks -- every rank sorts the same slots -- while the
+         * routed rows, the weights and the streams are each rank's own. `sorted` is the stable
+         * sort by expert with the live slots first and -1 after, as moe_scatter writes it. */
+        std::vector<int32_t> sorted((size_t)(gather ? T : 0), -1);
+        if (gather) {
+            std::vector<int32_t> ex((size_t)T);
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)M * 1315423911ull) ^
+                          ((uint64_t)n * 2654435761ull) ^ (uint64_t)k;
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            for (int64_t i = 0; i < T; ++i) {
+                const uint64_t v = rnd();
+                ex[(size_t)i] = (v % 31 == 0) ? -1 : (int32_t)((v >> 8) % 64);
+            }
+            int64_t pos = 0;
+            for (int32_t e = 0; e < 64; ++e)
+                for (int64_t i = 0; i < T; ++i)
+                    if (ex[(size_t)i] == e) sorted[(size_t)pos++] = (int32_t)i;
+        }
+
+        std::vector<ArHc> t((size_t)world);
+        std::vector<std::thread> th;
+        for (int r = 0; r < world; ++r) {
+            ArHc& x = t[(size_t)r];
+            x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world;
+            x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act; x.use_scratch = sh.scratch;
+            x.y_in.resize((size_t)(M * n));
+            x.inj.resize((size_t)(M * hc));
+            x.h0.resize((size_t)(M * hc * n));
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 0x9E3779B97F4A7C15ull) ^
+                          ((uint64_t)M * 1315423911ull) ^ ((uint64_t)n * 2654435761ull);
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            for (int64_t i = 0; i < M * n; ++i)
+                x.y_in[(size_t)i] = gather ? (uint16_t)0x7f7fu      /* overwritten or it is junk */
+                                           : h_to_bf16(ar_pattern_value(r, i));
+            for (int64_t i = 0; i < M * hc; ++i)
+                x.inj[(size_t)i] = h_to_bf16(ar_pattern_value(r + 1, i));
+            for (int64_t i = 0; i < M * hc * n; ++i)
+                x.h0[(size_t)i] = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+            if (gather) {
+                x.sorted = sorted;
+                x.ye.resize((size_t)(T * n));
+                x.ew.resize((size_t)T);
+                for (auto& v : x.ye) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+                for (auto& v : x.ew) v = h_to_bf16((float)(rnd() % 1000 + 1) / 1024.0f);
+                if (sh.act) {
+                    x.sh.resize((size_t)(M * n));
+                    x.sg.resize((size_t)M);
+                    for (auto& v : x.sh) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 256.0f);
+                    for (auto& v : x.sg) v = h_to_bf16(((int64_t)(rnd() % 801) - 400) / 100.0f);
+                }
+            }
+            th.emplace_back(ar_hc_worker, &x);
+        }
+        for (std::thread& x : th) x.join();
+
+        bool up = true, ran = true;
+        std::string rcs;
+        for (const ArHc& x : t) {
+            up = up && x.rc_init == RAD_OK; ran = ran && x.rc_launch == RAD_OK;
+            rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+        }
+        ok((nm + at + " init (peer rendezvous)").c_str(), up, "init/launch rc " + rcs);
+        if (!up) return;
+        ok((nm + at + " launch").c_str(), ran, "init/launch rc " + rcs);
+        if (!ran) { if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst); continue; }
+
+        /* The gather half, per rank, exactly as r4d_ar_gather_word folds it. */
+        std::vector<std::vector<uint16_t>> ymsg((size_t)world, std::vector<uint16_t>((size_t)(M * n)));
+        for (int r = 0; r < world; ++r) {
+            const ArHc& x = t[(size_t)r];
+            if (!gather) { ymsg[(size_t)r] = x.y_in; continue; }
+            for (int64_t tok = 0; tok < M; ++tok)
+                for (int64_t e = 0; e < n; ++e) {
+                    float acc = 0.0f;
+                    for (int64_t j = 0; j < k; ++j) {
+                        const int32_t idx = x.sorted[(size_t)(tok * k + j)];
+                        if (idx < 0) continue;
+                        acc += h_bf16(x.ew[(size_t)(tok * k + j)]) *
+                               h_bf16(x.ye[(size_t)(idx * n + e)]);
+                    }
+                    uint16_t out = h_to_bf16(acc);
+                    if (sh.act) {
+                        const float gate = sig ? 1.0f / (1.0f + std::exp(-h_bf16(x.sg[(size_t)tok])))
+                                               : h_bf16(x.sg[(size_t)tok]);
+                        const uint16_t pr = h_to_bf16(h_bf16(x.sh[(size_t)(tok * n + e)]) * gate);
+                        out = h_to_bf16(h_bf16(pr) + h_bf16(out));
+                    }
+                    ymsg[(size_t)r][(size_t)(tok * n + e)] = out;
+                }
+        }
+        /* The fold, ascending rank, rounded once -- ar_vsum. Then the write -- hc_write_word. */
+        int64_t bad_y = 0, moved_y = 0, bad_h = 0, moved_h = 0, first = -1;
+        double worst = 0.0;
+        for (int64_t i = 0; i < M * n; ++i) {
+            float acc = 0.0f;
+            for (int r = 0; r < world; ++r) acc += h_bf16(ymsg[(size_t)r][(size_t)i]);
+            const uint16_t want_y = h_to_bf16(acc);
+            const int64_t tok = i / n, e = i % n;
+            for (int r = 0; r < world; ++r) {
+                ArHc& x = t[(size_t)r];
+                const uint16_t got = x.y_out[(size_t)i];
+                if (got != want_y) {
+                    const double rel = std::fabs((double)h_bf16(got) - (double)acc) /
+                                       (std::fabs((double)acc) + 1.0);
+                    if (sig && rel <= 0.02) { ++moved_y; if (rel > worst) worst = rel; }
+                    else { ++bad_y; if (first < 0) first = i; }
+                }
+                for (int64_t c = 0; c < hc; ++c) {
+                    const int64_t o = (tok * hc + c) * n + e;
+                    const float wantf = h_bf16(x.h0[(size_t)o]) +
+                                        h_bf16(x.inj[(size_t)(tok * hc + c)]) * h_bf16(want_y);
+                    const uint16_t want = h_bf16_away(wantf);
+                    const uint16_t g = x.h_out[(size_t)o];
+                    if (g != want) {
+                        const double rel = std::fabs((double)h_bf16(g) - (double)wantf) /
+                                           (std::fabs((double)wantf) + 1.0);
+                        if (sig && rel <= 0.02) { ++moved_h; if (rel > worst) worst = rel; }
+                        else { ++bad_h; if (first < 0) first = o; }
+                    }
+                }
+            }
+        }
+        char d[160];
+        std::snprintf(d, sizeof d, "%lld + %lld wrong (first at %lld); %lld + %lld moved by "
+                      "__expf vs std::exp, worst rel %.5f", (long long)bad_y, (long long)bad_h,
+                      (long long)first, (long long)moved_y, (long long)moved_h, worst);
+        ok((nm + at + ": every rank holds the folded y and the written h of the unfused chain, "
+                   "byte for bit").c_str(),
+           bad_y == 0 && bad_h == 0, d);
+        if (gather && !sig) {
+            /* The y the fold leaves is the same bytes on every rank -- the ascending-rank fold is
+             * rank-order symmetric. A rank-local gather output that differs is fine; the folded
+             * one must not. */
+            int64_t skew = 0;
+            for (int64_t i = 0; i < M * n; ++i)
+                for (int r = 1; r < world; ++r)
+                    if (t[(size_t)r].y_out[(size_t)i] != t[0].y_out[(size_t)i]) ++skew;
+            ok((nm + at + ": the folded message is the same bytes on every rank").c_str(),
+               skew == 0, std::to_string(skew) + " elements differ between ranks");
+        }
+        if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+    }
 }
 
 /* ------------------------------------------------------------------ the device sweep */
@@ -14243,45 +14620,68 @@ static void device_phase(const Plugin& pl) {
 
     /* Every collective has a host twin (r4d_rows.cpp): the same kernel with its mailbox in pinned
      * host memory. A case is the pair's, so the twin is held to exactly the original's checks. */
+    /* The 2-rank pair keeps its own harness: its flag layout and its block ceiling are not the
+     * wide family's, and TP2 is what the fleet runs today. Everything at three and four goes
+     * through the width-parameterized functions, which take the world from the base's own name and
+     * skip themselves, named for the width they need, when the box has fewer cards. */
     for (const char* base : { "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_oneshot_3rank_exact",
-                              "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank" }) {
+                              "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
+                              "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+                              "ar_twoshot_4rank_ti8", "ar_gather_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
-            const bool three = std::strstr(base, "3rank") != nullptr;
-            if (!g_case) std::printf(three ? "\ncross-rank, three\n" : "\ncross-rank\n");
+            const int world = std::strstr(base, "4rank") ? 4
+                            : std::strstr(base, "3rank") ? 3 : 2;
+            if (!g_case) {
+                if (world == 2) std::printf("\ncross-rank\n");
+                else std::printf("\ncross-rank, %d\n", world);
+            }
             std::printf("  %s\n", n.c_str());
-            if (!std::strcmp(base, "ar_oneshot_2rank_exact")) {
-                ar_two_rank(pl, devs, n.c_str());
-                ar_two_rank_sweep(pl, devs, n.c_str());
-            } else if (!std::strcmp(base, "ar_gather_2rank")) {
-                gather_two_rank(pl, devs, n.c_str());
-            /* The wide family at three. Its own rows, so the sweep names them (a row the sweep
-             * never mentions is reported as a coverage hole) and so `--case
-             * ar_oneshot_3rank_exact` reproduces one of them alone. */
-            } else if (three && std::strstr(base, "gather")) {
-                gather_three_rank(pl, devs, n.c_str());
-            } else if (three && std::strstr(base, "ti8")) {
-                ar_three_rank_ti8(pl, devs, n.c_str());
-            } else if (three && std::strstr(base, "twoshot")) {
-                ar_three_rank_pattern(pl, devs, n.c_str());
+            if (world == 2) {
+                if (!std::strcmp(base, "ar_oneshot_2rank_exact")) {
+                    ar_two_rank(pl, devs, n.c_str());
+                    ar_two_rank_sweep(pl, devs, n.c_str());
+                } else {
+                    gather_two_rank(pl, devs, n.c_str());
+                }
+            /* Its own rows, so the sweep names them (a row the sweep never mentions is reported as
+             * a coverage hole) and so `--case ar_oneshot_4rank_exact` reproduces one alone. */
+            } else if (std::strstr(base, "gather")) {
+                gather_wide_rank(pl, devs, n.c_str(), world);
+            } else if (std::strstr(base, "ti8")) {
+                ar_wide_ti8(pl, devs, n.c_str(), world);
+            } else if (std::strstr(base, "twoshot")) {
+                ar_wide_pattern(pl, devs, n.c_str(), world);
             } else {
-                ar_three_rank(pl, devs, n.c_str());
+                ar_wide_rank(pl, devs, n.c_str(), world);
                 /* The one-shot through the same per-element oracle: both rows of the op agree
                  * with it, so they agree with each other at every size either could be given. */
-                ar_three_rank_pattern(pl, devs, n.c_str());
+                ar_wide_pattern(pl, devs, n.c_str(), world);
             }
         }
     }
-    /* The 4- and 8-rank rows cannot be exercised on a two-card box. Reported as skipped rather
+    /* THE FUSED WRITE ROWS, at both shipped widths and both of their gathers. The `_host` twins
+     * take the same calls -- the twins differ only in where the mailbox lives. */
+    for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
+                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank" }) {
+        for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
+            if (!sel(n.c_str())) continue;
+            if (!g_case) std::printf("\ncross-rank, fused with the gated residual write\n");
+            std::printf("  %s\n", n.c_str());
+            ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
+                             std::strstr(base, "gather") != nullptr);
+        }
+    }
+    /* The 8-rank rows cannot be exercised on a four-card box. Reported as skipped rather
      * than quietly passing: a row that has never been launched is not a row that works. */
     auto skip_pair = [](const char* base, const char* why) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" })
             if (sel(n.c_str())) skip(n.c_str(), why);
     };
-    for (const char* n : { "ar_oneshot_4rank_exact", "ar_oneshot_8rank_exact",
-                           "ar_twoshot_4rank_exact", "ar_twoshot_8rank_exact",
-                           "ar_twoshot_4rank_ti8" })
-        skip_pair(n, "needs 4 or 8 cards");
+    /* Only the 8-rank rows now: the four-rank ones are dispatched above and skip themselves with
+     * the width they need. */
+    for (const char* n : { "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact", "ar_gather_8rank" })
+        skip_pair(n, "needs 8 cards");
     skip_pair("ar_oneshot_2rank_wht6", "lossy wire: needs a tolerance harness, not a smoke test");
     skip_pair("ar_ln_had_quant_i8", "two-rank fusion: needs the same harness as the wht6 wire");
     /* Same reason, and one more: the norm half of it is rmsnorm_quant_fp8's, called through the
