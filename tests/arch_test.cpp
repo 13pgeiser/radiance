@@ -2444,13 +2444,16 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         }
     }
 
-    /* THE FOUR-RANK FUSED WRITE'S STEPS: the decode and verify steps -- max_seqs * (1 + max_spec)
-     * rows, never more than max_tok -- whose message goes out exact, which on the lossy wire means
-     * under its floor or off its 128-element tile. The bound is the architecture's own and not a
-     * message size: 64 sequences at depth 3 are 256 rows, 1.25 MiB, and still take it, while a
-     * prefill chunk keeps the pair at any size. The block in front and the write ask the same
-     * predicate. At two ranks it is ar_wire_is_exact unchanged, and ar_wire_is_exact itself stays
-     * false at four. */
+    /* THE FOUR-RANK FUSED WRITE'S STEPS: every step of at most max_tok rows whose message goes out
+     * exact -- on the lossy wire that means under its floor or off its 128-element tile. At or
+     * below ar_wide_write_rows (the decode and verify steps: max_seqs * (1 + max_spec), capped by
+     * max_tok) the fused write is the one-shot; above it a prefill chunk rides the TWO-SHOT's
+     * fused write (ar_twoshot_hc_write_4rank, `ts` 1) up to max_tok, where the message shards in
+     * whole 16B words over the ranks -- always true at these dims. Only a chunk beyond max_tok, or
+     * one the two-shot cannot shard, keeps the unfused pair. The rows bound is the architecture's
+     * own and not a message size: 64 sequences at depth 3 are 256 rows, 1.25 MiB, and the one-shot
+     * takes it. The block in front and the write ask the same predicate. At two ranks it is
+     * ar_wire_is_exact unchanged, and ar_wire_is_exact itself stays false at four. */
     {
         rad::arch::Geom g4{};
         g4.world = 4; g4.n_embd = 2560; g4.wire_exact = 1; g4.wire_min_bytes = 128 * 1024;
@@ -2461,8 +2464,8 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK(rad::arch::ar_exact_write_takes(g4, 1));
         CHECK(rad::arch::ar_exact_write_takes(g4, 8));      /* a decode step */
         CHECK(rad::arch::ar_exact_write_takes(g4, 32));     /* every sequence verifying 1 + 3 */
-        CHECK(!rad::arch::ar_exact_write_takes(g4, 33));    /* more: a prefill chunk's */
-        CHECK(!rad::arch::ar_exact_write_takes(g4, 2048));
+        CHECK(rad::arch::ar_exact_write_takes(g4, 33));     /* a prefill chunk: the two-shot's */
+        CHECK(rad::arch::ar_exact_write_takes(g4, 2048));   /* the two-shot rides to max_tok */
         CHECK(!rad::arch::ar_wire_is_exact(g4, 8));
         g4.wire_exact = 0;
         CHECK(rad::arch::ar_exact_write_takes(g4, 25));     /* 125 KiB, under the floor */
@@ -2472,10 +2475,10 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         g4.max_spec = 0;                                    /* one row a sequence */
         CHECK_EQ(rad::arch::ar_wide_write_rows(g4), (int64_t)8);
         CHECK(rad::arch::ar_exact_write_takes(g4, 8));
-        CHECK(!rad::arch::ar_exact_write_takes(g4, 9));
+        CHECK(rad::arch::ar_exact_write_takes(g4, 9));      /* above the one-shot: the two-shot's */
         g4.max_seqs = 64; g4.max_spec = 3;
         CHECK(rad::arch::ar_exact_write_takes(g4, 256));    /* 1.25 MiB */
-        CHECK(!rad::arch::ar_exact_write_takes(g4, 257));
+        CHECK(rad::arch::ar_exact_write_takes(g4, 257));    /* and past this band the two-shot's */
         g4.max_tok = 128;                                   /* a step holds no more than this */
         CHECK_EQ(rad::arch::ar_wide_write_rows(g4), (int64_t)128);
         CHECK(rad::arch::ar_exact_write_takes(g4, 128));
@@ -2494,16 +2497,21 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         }
     }
     /* THE FOUR-RANK GATHER'S STEPS: the fused write's, and within one MoE pass. The exact bound
-     * is the only one at four (the rotated form is never declared there, so `rows6` is 0), and a
-     * step the write declines keeps its gather. At two ranks the bound is still picked by
-     * ar_wire_is_exact. */
+     * is the only one at four (the rotated form is never declared there, so `rows6` is 0), and the
+     * exact bound is what the predicate picks wherever the write takes the step -- the two-shot's
+     * prefill band included. declare_gather clamps that bound to the ONE-SHOT's rows
+     * (ar_exact_write_rows, unchanged by the two-shot), so no gather is ever offered for a prefill
+     * chunk. At two ranks the bound is still picked by ar_wire_is_exact. */
     {
         rad::arch::Geom g4{};
         g4.world = 4; g4.n_embd = 2560; g4.wire_exact = 1; g4.wire_min_bytes = 128 * 1024;
         g4.max_tok = 2048; g4.max_seqs = 8; g4.max_spec = 3;
         CHECK(rad::arch::gather_taken(g4, 8, 32, 0));        /* a decode step */
         CHECK(rad::arch::gather_taken(g4, 32, 32, 0));       /* a verify step, one pass */
-        CHECK(!rad::arch::gather_taken(g4, 33, 2048, 0));    /* the write declines it */
+        CHECK(rad::arch::gather_taken(g4, 33, 2048, 0));     /* the two-shot takes this write; a
+                                                              * real declare never offers 2048 */
+        CHECK(!rad::arch::gather_taken(g4, 33, 32, 0));      /* and it caps rows at 32, so a real
+                                                              * prefill chunk keeps its gather */
         CHECK(!rad::arch::gather_taken(g4, 8, 0, 0));        /* not declared */
         CHECK(!rad::arch::gather_taken(g4, 20, 16, 0));      /* two passes */
         g4.wire_exact = 0;
