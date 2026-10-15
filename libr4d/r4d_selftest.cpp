@@ -12462,12 +12462,16 @@ struct ArHc {
     const char* act = nullptr;                 /* gather's shared arm: null operand, "none", "sigmoid" */
     bool use_scratch = false;                  /* hand the inverse table's scratch to the gather */
     bool ts = false;                           /* the declare states `ts` 1: the two-shot fused write */
+    bool ti8 = false;                          /* the declare states `ti8` 1 and no wire: the fused write on the tiered-int8 two-shot -- oracle is the unfused PAIR, byte for byte */
+    const RadKernelInfo* row_ar = nullptr;     /* ti8: ar_twoshot_4rank_ti8, the pair's first half */
+    const RadKernelInfo* row_write = nullptr;  /* ti8: hc_write_bf16, the pair's second half */
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
     std::vector<uint16_t> y_in, inj, h0;       /* what we hand the kernel */
     std::vector<uint16_t> ye, ew, sh, sg;      /* the gather's inputs */
     std::vector<int32_t> sorted;
     std::vector<uint16_t> y_out, h_out;        /* what it leaves behind */
+    std::vector<uint16_t> y_pair, h_pair;      /* ti8: what the unfused pair leaves behind */
 };
 
 static void ar_hc_worker(ArHc* t) {
@@ -12475,7 +12479,13 @@ static void ar_hc_worker(ArHc* t) {
     const bool gather = t->top_k > 0;
     const int64_t Tn = t->M * t->top_k;   /* Tn, not T: T() is this file's RadTensor helper below */
     std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", t->M), PI("n", t->n),
-                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 0) };
+                                 PI("hc", t->hc), PS("dtype", "bf16") };
+    /* The exact fused rows state `wire` 0; the ti8 row states `ti8` 1 and NO wire (cArTi8HcWrite4)
+     * plus the wire's floor, as the arch declare does -- the entry mirrors that floor, so a shape
+     * under it is refused rather than served exact. 131072 is the case table's floor (ar_wide_ti8's
+     * own) and every ti8 shape below clears it. */
+    if (t->ti8) { ps.push_back(PI("ti8", 1)); ps.push_back(PI("min_bytes", 131072)); }
+    else        { ps.push_back(PI("wire", 0)); }
     if (gather) ps.push_back(PI("top_k", t->top_k));
     if (t->act) ps.push_back(PS("act", t->act));
     if (t->ts) ps.push_back(PI("ts", 1));   /* as the prefill declares state it (cArTsHcWrite4) */
@@ -12546,6 +12556,57 @@ static void ar_hc_worker(ArHc* t) {
             st_memcpy(t->y_out.data(), y, yb, hipMemcpyDeviceToHost);
             st_memcpy(t->h_out.data(), h, hb, hipMemcpyDeviceToHost);
         }
+        /* THE UNFUSED PAIR on the same starting bytes: ar_twoshot_4rank_ti8 in place over `y`,
+         * then hc_write_bf16 over the reduced `y` and a re-uploaded `h`. That is the chain the
+         * fused row stands in for, and byte-for-bit agreement with it -- on every rank -- is the
+         * row's whole contract. The ar half gets its own instance: r4d_rad_ar_init keys on
+         * `numel`, the fused row's init on M*n through the same acquire, so the two are the same
+         * size and the instance cache hands out one -- which is exactly what the engine sees,
+         * and what makes a shared-slot interleave real here. */
+        if (t->ti8 && t->rc_launch == RAD_OK && t->row_ar && t->row_write) {
+            st_memcpy(y, t->y_in.data(), yb, hipMemcpyHostToDevice);
+            st_memcpy(h, t->h0.data(), hb, hipMemcpyHostToDevice);
+            std::vector<RadParam> ap = { PI("world_size", t->world), PI("numel", t->M * t->n),
+                                         PS("dtype", "bf16"), PI("exact", 0),
+                                         PI("min_bytes", 131072) };
+            void* ar_inst = nullptr;
+            t->rc_launch = t->row_ar->init(ap.data(), (int)ap.size(), t->rank, t->world,
+                                           &ar_inst);
+            if (t->rc_launch == RAD_OK) {
+                RadTensor at[1] = { T(y, RAD_BF16, { t->M, t->n }) };
+                RadArgs aa;
+                std::memset(&aa, 0, sizeof(aa));
+                aa.t = at; aa.n_t = 1;
+                aa.p = ap.data(); aa.n_p = (int)ap.size();
+                aa.instance = ar_inst;
+                aa.rank = t->rank; aa.world_size = t->world;
+                const int rc = t->row_ar->launch(&aa, nullptr);
+                st_stream_sync(nullptr);
+                if (rc != RAD_OK) t->rc_launch = rc;
+            }
+            if (t->rc_launch == RAD_OK) {
+                std::vector<RadParam> wp = { PI("M", t->M), PI("n", t->n), PI("hc", t->hc),
+                                             PS("dtype", "bf16") };
+                RadTensor wt[3] = { T(y, RAD_BF16, { t->M, t->n }),
+                                    T(inj, RAD_BF16, { t->M, t->hc }),
+                                    T(h, RAD_BF16, { t->M, t->hc * t->n }) };
+                RadArgs wa;
+                std::memset(&wa, 0, sizeof(wa));
+                wa.t = wt; wa.n_t = 3;
+                wa.p = wp.data(); wa.n_p = (int)wp.size();
+                wa.rank = t->rank; wa.world_size = t->world;
+                const int rc = t->row_write->launch(&wa, nullptr);
+                st_stream_sync(nullptr);
+                if (rc != RAD_OK) t->rc_launch = rc;
+            }
+            if (ar_inst && t->row_ar->fini) t->row_ar->fini(ar_inst);
+            if (t->rc_launch == RAD_OK) {
+                t->y_pair.resize((size_t)(t->M * t->n));
+                t->h_pair.resize((size_t)(t->M * t->hc * t->n));
+                st_memcpy(t->y_pair.data(), y, yb, hipMemcpyDeviceToHost);
+                st_memcpy(t->h_pair.data(), h, hb, hipMemcpyDeviceToHost);
+            }
+        }
     }
     for (void* p : { y, inj, h, ye, ew, so, sh, sg, scr }) if (p) st_free(p);
 }
@@ -12559,7 +12620,7 @@ static uint16_t h_bf16_away(float f) {
 }
 
 static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
-                             int world, bool want_gather, bool ts) {
+                             int world, bool want_gather, bool ts, bool ti8 = false) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if ((int)devs.size() < world) {
@@ -12568,7 +12629,17 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
     }
     struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
     std::vector<Shape> shapes;
-    if (ts) {
+    if (ti8) {
+        /* The tiered-int8 fused write's own territory: messages the WIRE carries -- M*n*2 at or
+         * over the 128 KiB floor the case states, numel a whole number of shard groups -- because
+         * the row REFUSES the rest (that step belongs to the exact fused rows, checked above).
+         * M=26 at n=2560 is the crossover itself: 133120 bytes, the first that clears the floor
+         * (25 rows are 128000, under it -- and 26 * 2560 tiles 128, as every M*2560 does).
+         * M=2048 is the shipped prefill chunk, whose bytes this row must reproduce even though
+         * the architecture only issues it at decode and verify steps. */
+        shapes = { { 26, 2560, 4, 0, nullptr, false }, { 32, 2560, 2, 0, nullptr, false },
+                   { 64, 1024, 2, 0, nullptr, false }, { 2048, 2560, 2, 0, nullptr, false } };
+    } else if (ts) {
         /* The two-shot's own territory. The first two are the one-shot case's shapes -- the
          * two rows must agree at the sizes the OTHER one serves too; M=205 at n=2560 is the band
          * edge itself, the first row count whose message passes 524288 elems (204 * 2560 is
@@ -12631,11 +12702,18 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
 
         std::vector<ArHc> t((size_t)world);
         std::vector<std::thread> th;
+        const RadKernelInfo* row_ar = ti8 ? find(pl, "ar_twoshot_4rank_ti8") : nullptr;
+        const RadKernelInfo* row_write = ti8 ? find(pl, "hc_write_bf16") : nullptr;
+        if (ti8 && (!row_ar || !row_write)) {
+            ok(name, false, "the unfused pair's rows are absent -- nothing to be identical to");
+            return;
+        }
         for (int r = 0; r < world; ++r) {
             ArHc& x = t[(size_t)r];
             x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world;
             x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act; x.use_scratch = sh.scratch;
             x.ts = ts;
+            x.ti8 = ti8; x.row_ar = row_ar; x.row_write = row_write;
             x.y_in.resize((size_t)(M * n));
             x.inj.resize((size_t)(M * hc));
             x.h0.resize((size_t)(M * hc * n));
@@ -12676,6 +12754,40 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
         if (!up) return;
         ok((nm + at + " launch").c_str(), ran, "init/launch rc " + rcs);
         if (!ran) { if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst); continue; }
+
+        /* THE TI8 CONTRACT IS THE PAIR'S BYTES, not a host re-derivation: the wire's fold runs
+         * in fp32 from quantised codes no host model of the tiers can promise bit for bit (the
+         * tier classifier's shuffles and rintf ARE the answer). But the fused kernel and the
+         * unfused pair run the SAME wire on the SAME inputs, and the wire's words are identical
+         * on every rank by construction -- so the pair is the oracle, exactly. Compare every
+         * byte of y and h, fused against pair, per rank; and the pair's own y across ranks, the
+         * cross-rank identity that makes the first comparison mean anything. */
+        if (ti8) {
+            int64_t bad_y = 0, bad_h = 0, first = -1, skew = 0;
+            for (int64_t i = 0; i < M * n; ++i) {
+                for (int r = 0; r < world; ++r) {
+                    ArHc& x = t[(size_t)r];
+                    if (x.y_out[(size_t)i] != x.y_pair[(size_t)i]) { ++bad_y; if (first < 0) first = i; }
+                    for (int64_t c = 0; c < hc; ++c) {
+                        const int64_t o = ((i / n) * hc + c) * n + (i % n);
+                        if (x.h_out[(size_t)o] != x.h_pair[(size_t)o]) {
+                            ++bad_h; if (first < 0) first = o;
+                        }
+                    }
+                }
+                for (int r = 1; r < world; ++r)
+                    if (t[(size_t)r].y_pair[(size_t)i] != t[0].y_pair[(size_t)i]) ++skew;
+            }
+            char d[160];
+            std::snprintf(d, sizeof d, "%lld y + %lld h bytes differ (first at %lld)",
+                          (long long)bad_y, (long long)bad_h, (long long)first);
+            ok((nm + at + ": the fused write and the unfused pair leave the SAME bytes, every rank").c_str(),
+               bad_y == 0 && bad_h == 0, d);
+            ok((nm + at + ": the pair's wire output is the same bytes on every rank").c_str(),
+               skew == 0, std::to_string(skew) + " elements differ between ranks");
+            if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+            continue;
+        }
 
         /* The gather half, per rank, exactly as r4d_ar_gather_word folds it. */
         std::vector<std::vector<uint16_t>> ymsg((size_t)world, std::vector<uint16_t>((size_t)(M * n)));
@@ -14690,14 +14802,16 @@ static void device_phase(const Plugin& pl) {
      * take the same calls -- the twins differ only in where the mailbox lives. */
     for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
                               "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
-                              "ar_twoshot_hc_write_4rank" }) {
+                              "ar_twoshot_hc_write_4rank", "ar_twoshot_hc_write_4rank_ti8" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             if (!g_case) std::printf("\ncross-rank, fused with the gated residual write\n");
             std::printf("  %s\n", n.c_str());
             ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
                              std::strstr(base, "gather") != nullptr,
-                             std::strstr(base, "twoshot") != nullptr);
+                             std::strstr(base, "twoshot") != nullptr &&
+                                 !std::strstr(base, "ti8"),
+                             std::strstr(base, "ti8") != nullptr);
         }
     }
     /* The 4- and 8-rank rows cannot be exercised on a two-card box. Reported as skipped rather
