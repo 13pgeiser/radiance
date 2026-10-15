@@ -445,6 +445,18 @@ void r4d_ar_twoshot_hc_write_4rank(long peer_scratch0, long peer_scratch1, long 
                                    long slot_stride16, long y, long inj, long h, long M, long n,
                                    long hc, long irow, long hrow, long rank, long stream,
                                    long nblocks, long nthreads, long drain, long acq, long pub);
+// r4d_ar_twoshot_4rank_ti8 with hc_write as its epilogue: the same wire, the same slots and flag
+// values, and r4d_ar_hc_write_word behind BOTH stores -- the reduce's round-tripped word and the
+// assemble's mirror (r4d_ar_twoshot_Nrank_ti8.hip) -- byte-identical to that all-reduce then
+// hc_write. bf16 only; `slot_stride_bytes` and the gate are the standalone ti8 call's, `irow`/
+// `hrow` r4d_ar_hc_write's; y is tight and is the message, in place.
+void r4d_ar_twoshot_hc_write_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                       long peer_flags0, long peer_flags1, long peer_flags2,
+                                       long my_scratch, long my_flags, long seq_ctrs,
+                                       long slot_stride_bytes, long y, long inj, long h, long M,
+                                       long n, long hc, long irow, long hrow, long rank,
+                                       long stream, long nblocks, long nthreads, long drain,
+                                       long acq, long pub, long gate, long gate_ctr);
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,

@@ -3594,6 +3594,17 @@ static const RadConstraint cArTsHcWrite4[] = {
     C_EQ("world_size", 4), C_EQ("wire", 0), C_EQ("ts", 1),
     C_P2P,
 };
+/* The fused write on the TIERED-INT8 two-shot: cArHcWrite4's bounds keyed on an optional `ti8` 1
+ * instead of `wire` 0 -- the ti8 lane has no `wire` key at all (exact=0 already separates it,
+ * cArTi8Ts4's comment), and `wire` 6 names the two-rank rotated codec, so a declare that states
+ * `ti8` 1 and omits `wire` reaches this row and no other: the exact fused rows constrain `wire` 0
+ * and a constraint on an absent key does not hold, while this one's `wire` 0 never holds for a
+ * declare that leaves `wire` out. */
+static const RadConstraint cArTi8HcWrite4[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("ti8", 1),
+    C_P2P,
+};
 /* ar_hc_write's bounds and the gather's: top_k up to the 64 slots a row's table holds in LDS. */
 static const RadConstraint cArGatherHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
@@ -6389,6 +6400,25 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_hc_write_4rank,
   nullptr, nullptr, nullptr, r4d_shape_ar_hc_write },
 
+{ "ar_twoshot_hc_write_4rank_ti8", "ar_hc_write", "norm",
+  "the four-rank tiered-int8 TWO-SHOT all-reduce and the gated residual's write that follows it, in "
+  "one kernel: h[s] += inj[s] * y over the wire's round-tripped word, behind both the reduce and "
+  "the assemble",
+  "exactly 4 ranks, all peer-accessible; the tiered-int8 wire, stated with `ti8` 1 and no `wire` "
+  "-- a declare stating `wire` 0 belongs to the exact rows; n a multiple of 8 and y unpitched, "
+  "because y is the message and the wire moves it in whole 32-element groups (numel tiles 128, "
+  "the ti8 two-shot's own rule); the stream pitch a multiple of 8; hc 2..8; a message under "
+  "`min_bytes` or off that tile is REFUSED, not served exact -- that step belongs to the exact "
+  "fused rows; the two-shot's handshake, slots and group partition on the wide family's flag/seq "
+  "set, an instance keyed by its own M bound; cudagraph-safe",
+  "bf16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in "
+  "ascending rank order; the write in hc_write's arithmetic over the SAME bf16 bytes the wire's "
+  "decode stores -- byte-identical to ar_twoshot_4rank_ti8 then hc_write_bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_TWOSHOT,
+  ROW(cArTi8HcWrite4), ROW(tAr), nullptr,
+  r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_hc_write_4rank_ti8,
+  nullptr, nullptr, nullptr, r4d_shape_ar_hc_write },
+
 { "ar_gather_hc_write", "ar_gather_hc_write", "norm",
   "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the "
   "routed experts' rows, keeps the result as its message, and then reduces and writes exactly as "
@@ -6921,6 +6951,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
+        r4d_rad_ar_twoshot_hc_write_4rank_ti8,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;

@@ -1681,3 +1681,71 @@ extern "C" int r4d_rad_ar_twoshot_hc_write_4rank(const RadArgs* a, RadStream s) 
                                       cfgv.drain, cfgv.acq, cfgv.pub));
     return RAD_OK;
 }
+
+/* THE FUSED WRITE ON THE FOUR-RANK TIERED-INT8 TWO-SHOT: r4d_rad_ar_twoshot_4rank_ti8 with
+ * hc_write as its epilogue, for the lossy install's decode and verify steps -- the band where
+ * ar_wide_write_exact answers no and the standalone wire would run in front of hc_write_bf16.
+ * The row is keyed on an optional `ti8` 1 the architecture states only on those declares (the
+ * exact declares omit it and a constraint on an absent key does not hold), NEVER on `wire` 6,
+ * which names the two-rank rotated codec and whose payload does not exist at four ranks.
+ *
+ * THE FALLBACK IS A REFUSAL, NOT A SUBSTITUTION. r4d_rad_ar_twoshot_4rank_ti8 serves a message
+ * under `min_bytes` or one the shard groups do not tile with the EXACT one-shot; this entry
+ * mirrors both tests and answers RAD_E_UNSUPPORTED instead, because silently serving them here
+ * would put exact bytes behind an epilogue whose caller expects the wire's, and the architecture
+ * already declines such steps -- it asks the same two facts (arch/common/rad_fp8.h) and keeps
+ * the exact fused form for them. Every early return is safe: the launch never ran, so nothing
+ * incremented and there is no link hold to end. */
+extern "C" int r4d_rad_ar_twoshot_hc_write_4rank_ti8(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    HcWriteArgs w;
+    const int arc = ar_hc_write_args(a, in, &w);
+    if (arc != RAD_OK) return arc;
+    if (w.wire != 0) return RAD_E_UNSUPPORTED;
+    if (r4d_geti_or(a, "ti8", 0) != 1) return RAD_E_UNSUPPORTED;
+
+    int group = 0, group_bytes = 0;
+    r4d_ar_ti8_dims(&group, &group_bytes);
+    if (group <= 0) return RAD_E_DEVICE;
+    const long long numel = w.M * w.n;
+    const long long floor_b = r4d_pgeti_or(a->p, a->n_p, "min_bytes", R4D_AR_WHT6_MIN_BYTES);
+    /* The standalone wire's two fallbacks (r4d_rad_ar_twoshot_4rank_ti8): the floor and the shard
+     * groups. The arch predicate mirrors both, so a step the architecture issues never lands
+     * here; a cold caller that asks for one gets a miss that names the wire, not a kernel. */
+    if (numel * 2 < floor_b || numel % ((long long)group * in->world)) return RAD_E_UNSUPPORTED;
+    /* The slot holds two wire images of one shard, as the standalone entry checks. */
+    const long wire = (numel / in->world / group) * group_bytes;
+    if (2 * wire > in->slot_bytes) return RAD_E_SCRATCH;
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    /* nthreads must be a multiple of the encoder's group width (the launcher throws on it).
+     * A cfg value the standalone path clamps before the check, so clamp the same way here. */
+    if (cfgv.nthreads < 64) cfgv.nthreads = 64;
+    if (cfgv.nthreads > 1024) cfgv.nthreads = 1024;
+    if (cfgv.nthreads % 32) return RAD_E_INVAL;
+    /* The two-shot's block rule (ar_setup's shard basis, cap clamped to 24). */
+    int cap = in->nb_cap;
+    if (cap > 24) cap = 24;
+    const long words16 = (long)(numel * in->esize / 16);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16 / in->world, cap);
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+
+    /* Released after the SECOND handshake only, as the standalone wire is: the kernel calls
+     * r4d_ar_link_landed there, before the local assemble and the write behind it. */
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    R4D_TRY("ar_twoshot_hc_write_4rank_ti8",
+        r4d_ar_twoshot_hc_write_4rank_ti8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                      in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                      in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
+                                      r4d_addr(w.y), r4d_addr(w.inj), r4d_addr(w.h),
+                                      (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
+                                      (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
+                                      cfgv.drain, cfgv.acq, cfgv.pub, early,
+                                      early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}

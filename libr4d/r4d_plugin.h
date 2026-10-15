@@ -283,6 +283,10 @@ int  r4d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 /* The same write on the four-rank exact TWO-SHOT, for the prefill-sized steps; selected by a
  * `ts` 1 the architecture states only on those declares (cArTsHcWrite4). */
 int  r4d_rad_ar_twoshot_hc_write_4rank(const RadArgs*, RadStream);
+/* The same write on the four-rank TIERED-INT8 two-shot, for the lossy install's decode and verify
+ * steps; selected by a `ti8` 1 the architecture states only on those declares (cArTi8HcWrite4).
+ * Stated with `ti8`, never with `wire` 6 -- that names the two-rank rotated codec. */
+int  r4d_rad_ar_twoshot_hc_write_4rank_ti8(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t r4d_rad_ar_gather_hc_write_scratch(const RadArgs*);
 /* ar_gather_hc_write at four ranks, exact wire only, on an instance from the same init. */
