@@ -385,6 +385,31 @@ inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
     return numel * 2 < g.wire_min_bytes;   /* bf16 on the wire */
 }
 
+/* THE FOUR-RANK FUSED WRITE'S TI8 STEPS: the same decode and verify band, on the steps whose
+ * message the TIERED-INT8 WIRE actually carries -- a lossy install whose message tiles the wire's
+ * 128 and clears its floor, which is exactly where ar_wide_write_exact answers no. The fused form
+ * rides that wire (ar_twoshot_hc_write_4rank_ti8) and reproduces its bytes, so the pair's launch
+ * disappears without the sum moving by one bit.
+ *
+ * The band ends at ar_wide_write_rows for the reason the exact fused one-shot's does AND one more:
+ * above it the step is a prefill chunk, and with `--prefill-span`/overlap every chunk AR is issued
+ * on the second lane beside the other piece's compute. A fused write would move hc_write's read-
+ * and-write into that narrow, CU-yielding, spin-waiting launch and serialise it behind the link --
+ * there the unfused pair is deliberately better. The decode and verify band has no second lane and
+ * no such conflict. The two refusals the standalone wire's entry makes (off the tile, under the
+ * floor) are refused here too, so a step this answers yes to is never one the entry declines.
+ *
+ * Both sides ask THIS predicate -- the write (HyperConn::ar_write) and the block in front (ar_taken
+ * with kArOutTi8) -- on the same T, so none can take a different branch. */
+inline bool ar_wide_write_ti8(const Geom& g, int64_t T) {
+    if (g.world != 4 || T < 1 || T > g.max_tok || g.wire_exact) return false;
+    const int64_t numel = T * g.n_embd;
+    if (numel <= 0) return false;
+    if (numel % kArWideWireTile) return false;        /* the wire's entry serves it exact */
+    if (numel * 2 < g.wire_min_bytes) return false;   /* bf16 on the wire */
+    return T <= ar_wide_write_rows(g);
+}
+
 /* WHETHER A GATED RESIDUAL'S EXACT FUSED WRITE TAKES THE ALL-REDUCE AT T ROWS: at two ranks on every
  * step whose wire is exact, at four where ar_wide_write_exact says so. The write
  * (HyperConn::ar_write) and the block in front (ar_taken with kArOutExact) both ask exactly this. */
@@ -401,11 +426,17 @@ inline bool ar_exact_write_takes(const Geom& g, int64_t T) {
  *                go out compressed stays with the block (ar_exact_write_takes -- at four ranks
  *                also one of a step larger than a decode or verify step);
  *   kArOutBoth   a gated residual's write with a fused form on each wire, which takes every
- *                message (HyperConn::ar_take). */
+ *                message (HyperConn::ar_take).
+ *   kArOutTi8    a gated residual's write with the exact fused form AND the tiered-int8 one on
+ *                its own band, so a lossy install's decode and verify steps stay with the write
+ *                and its prefill chunks stay with the block (ar_exact_write_takes ||
+ *                ar_wide_write_ti8 -- at four ranks only, where that wire and its fused form
+ *                exist). */
 enum ArOut : int {
     kArOutNorm  = 0,
     kArOutExact = 1,
     kArOutBoth  = 2,
+    kArOutTi8   = 3,
 };
 
 /* WHETHER A BLOCK SKIPS ITS OWN ALL-REDUCE because its consumer takes it. The consumer asks the
@@ -414,6 +445,7 @@ inline bool ar_taken(const Geom& g, int64_t T, bool out, int take) {
     if (!out) return false;
     if (take == kArOutBoth)  return true;
     if (take == kArOutExact) return ar_exact_write_takes(g, T);
+    if (take == kArOutTi8)   return ar_exact_write_takes(g, T) || ar_wide_write_ti8(g, T);
     return ar_fused_ok(g, T);
 }
 

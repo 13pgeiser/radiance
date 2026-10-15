@@ -719,6 +719,12 @@ extern "C" int r4d_fuse_ar_gather_hc_write(const RadParam* p, int n_p, uint64_t 
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), k = pi(p, n_p, "top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    /* The four-rank tiered-int8 fused write is keyed on `ti8` and states no `wire` (its row
+     * cannot be told apart by a `wire` that is absent). This hook mirrors `wire` and nothing
+     * else, so a gather geometry that carried `ti8` would unfuse to an `ar_hc_write` step whose
+     * key no gather-serving row answers with that wire -- refuse it rather than mis-map it. No
+     * gather row takes `ti8` today; this names the rule for the day one does. */
+    if (pi(p, n_p, "ti8") != 0) return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: {
         Step s(out, "moe_gather");

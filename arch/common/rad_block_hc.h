@@ -150,6 +150,12 @@ struct HyperConn {
      * rows above ar_wide_write_rows) and keyed on `ts` 1; 0 where not declared. ar_write picks it
      * for exactly the steps ar_wide_write_exact takes above the decode/verify bound. */
     rad_op     op_ar_ts_write = 0;
+    /* AND ON THE TIERED-INT8 WIRE, at a lossy install: the same write over the decode and verify
+     * band (M <= ar_wide_write_rows), keyed on `ti8` 1 and stating no `wire`; 0 where not
+     * declared. ar_write picks it for exactly the steps ar_wide_write_ti8 takes -- the lossy
+     * install's messages the ti8 wire actually carries -- and ar_take tells the block in front
+     * so, on kArOutTi8. */
+    rad_op     op_ar_ti8_write = 0;
     /* AND WITH THE MoE GATHER FOLDED IN FRONT OF THAT: the block behind this write leaves its
      * routed experts' rows unsummed, and the reduction's message is their sum. Declared by
      * declare_gather() after the block, whose buffers it reads; `gather_rows` is the bound it serves
@@ -170,14 +176,19 @@ struct HyperConn {
     rad_op ar_write(int64_t T) const {
         if (g.world == 4 && op_ar_ts_write && T > ar_wide_write_rows(g) && ar_wide_write_exact(g, T))
             return op_ar_ts_write;
+        if (op_ar_ti8_write && ar_wide_write_ti8(g, T)) return op_ar_ti8_write;
         return ar_exact_write_takes(g, T) ? op_ar_write : op_ar_write6;
     }
     /* WHETHER THIS STEP'S WRITE REDUCES THE BLOCK'S OUTPUT. The block in front asks the same
      * question of the same T -- ar_taken with ar_take() -- before skipping its own collective. */
     bool takes_ar(int64_t T) const { return ar_write(T) != 0; }
     /* What that block is told: which wires this write takes. The rotated form is declared only
-     * beside the exact one, so the two together take every message. */
-    int ar_take() const { return op_ar_write6 ? kArOutBoth : kArOutExact; }
+     * beside the exact one, so the two together take every message. The ti8 form is a BAND, not
+     * a wire: kArOutTi8 says "exact steps and my ti8 band", which is every message the lossy
+     * four-rank write takes and no prefill chunk -- those stay with the block's own lane. */
+    int ar_take() const {
+        return op_ar_write6 ? kArOutBoth : op_ar_ti8_write ? kArOutTi8 : kArOutExact;
+    }
     bool takes_gather(int64_t T) const {
         return takes_ar(T) && gather_taken(g, T, gather_rows, gather_rows6);
     }
@@ -344,6 +355,25 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                                              RAD_INT("ts", 1)),
                                   RAD_NOWEIGHTS),
                                {w.x.x, w.inj, w.h}, {w.x.x, w.h});
+        /* AND ON THE TIERED-INT8 WIRE'S OWN STEPS, at a lossy install and four ranks only: the
+         * decode and verify messages that wire actually carries (ar_wide_write_ti8), written in
+         * the same kernel pass that puts them on it. Keyed on `ti8` 1 and stating NO `wire` --
+         * `wire` 6 names the two-rank rotated codec and its payload does not exist here -- so
+         * this declare cannot land on the exact rows (which constrain `wire` 0, and a constraint
+         * on an absent key does not hold) and they cannot land on it. Declared over the exact
+         * one-shot's band: the same instance bound (ar_wide_write_rows at this width), so no
+         * fresh scratch appears under the VRAM budget. `min_bytes` is the standalone wire's,
+         * stated so the row's entry mirrors the arch predicate's floor identically. A handle
+         * that did not resolve is 0 and the band keeps the unfused pair. */
+        if (op_ar_write && c.reduce && !g.wire_exact && g.world == 4)
+            op_ar_ti8_write = rw(b, RAD_OP(b, "ar_hc_write",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, ar_rows),
+                                              RAD_INT("n", g.n_embd),
+                                              RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
+                                              RAD_STR("dtype", g.dtype), RAD_INT("ti8", 1),
+                                              RAD_INT("min_bytes", g.wire_min_bytes)),
+                                   RAD_NOWEIGHTS),
+                                {w.x.x, w.inj, w.h}, {w.x.x, w.h});
         /* The rotated form at two ranks only: the op has no four-rank form on that wire
          * (docs/OPS.md), and an op declared that nothing resolves is reported at startup as a
          * band a request cannot run in. */

@@ -518,6 +518,11 @@ static const RadParamSpec pArHcWrite[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("world_size"), P_STR("dtype"),
     P_INTO("wire"),   /* 0 = exact bf16, 6 = rotated 6-bit */
     P_INTO("ts"),     /* 1 = the two-shot's bytes are wanted (the prefill-sized steps at 4 ranks) */
+    P_INTO("ti8"),    /* 1 = the tiered-int8 two-shot's bytes (the lossy install at 4 ranks),
+                       * stated with NO `wire` -- the exact rows constrain `wire` 0 and a
+                       * constraint on an absent key does not hold */
+    P_INTO("min_bytes"),  /* the ti8 wire's floor, stated so the fused entry mirrors the arch
+                           * predicate's crossover exactly (cArTi8HcWrite4's row) */
 };
 static const RadOperandSpec oArHcWrite[] = {
     { "y", RAD_OPD_INOUT, 0 }, { "inj", RAD_OPD_IN, 0 }, { "h", RAD_OPD_INOUT, 0 },

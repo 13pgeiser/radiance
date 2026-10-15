@@ -2471,6 +2471,25 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK(rad::arch::ar_exact_write_takes(g4, 25));     /* 125 KiB, under the floor */
         CHECK(!rad::arch::ar_exact_write_takes(g4, 26));    /* 130 KiB, the ti8 wire's */
         CHECK(!rad::arch::ar_exact_write_takes(g4, 32));
+        /* THE TI8 FUSED WRITE takes exactly those declined steps, within the same decode/verify
+         * band: the 26-row/130 KiB edge is the wire's crossover at n=2560, the band ends at
+         * ar_wide_write_rows, and an exact install takes none of it. */
+        CHECK(!rad::arch::ar_wide_write_ti8(g4, 0));
+        CHECK(!rad::arch::ar_wide_write_ti8(g4, 25));   /* 125 KiB: the exact fused one-shot's */
+        CHECK(rad::arch::ar_wide_write_ti8(g4, 26));    /* 130 KiB, the ti8 wire's */
+        CHECK(rad::arch::ar_wide_write_ti8(g4, 32));    /* the band's last row */
+        CHECK(!rad::arch::ar_wide_write_ti8(g4, 33));   /* a chunk: the lane-1 pair keeps it */
+        /* ar_taken with kArOutTi8 is the mirror the block in front asks: every step either fused
+         * write takes, and no prefill chunk. */
+        for (int64_t T : { 1, 8, 25, 26, 32, 33, 2048 })
+            CHECK(rad::arch::ar_taken(g4, T, true, rad::arch::kArOutTi8) ==
+                  (rad::arch::ar_exact_write_takes(g4, T) ||
+                   rad::arch::ar_wide_write_ti8(g4, T)));
+        CHECK(!rad::arch::ar_taken(g4, 26, true, rad::arch::kArOutExact));
+        CHECK(!rad::arch::ar_taken(g4, 26, false, rad::arch::kArOutTi8));  /* not a consumer */
+        g4.wire_exact = 1;
+        for (int64_t T : { 8, 26, 32 })
+            CHECK(!rad::arch::ar_wide_write_ti8(g4, T));  /* an exact install takes none */
         g4.wire_exact = 1;
         g4.max_spec = 0;                                    /* one row a sequence */
         CHECK_EQ(rad::arch::ar_wide_write_rows(g4), (int64_t)8);
@@ -2526,7 +2545,9 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
             }
     }
     /* ...and the lossy wire at four declares no rotated write and no rotated gather form: the
-     * exact ones only, stating `wire` 0, for the decode and verify steps under the floor. */
+     * exact ones stating `wire` 0 for the steps under the floor, and the tiered-int8 fused write
+     * -- keyed on `ti8` 1, stating NO wire, over the decode and verify band -- for the steps that
+     * wire carries. */
     {
         RadBuilder b4;
         RadBuildCtx c4 = build_ctx(0, world);
@@ -2536,14 +2557,31 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         REQUIRE_EQ(qwen4exp_fp8::declare(&b4, &meta, &c4), RAD_OK);
         CHECK(count_op(b4, "ar_hc_write") > 0);
         CHECK(count_op(b4, "ar_gather_hc_write") > 0);
+        int ti8_writes = 0;
         for (const RecOp& o : b4.ops) {
             if (o.op != "ar_hc_write" && o.op != "ar_gather_hc_write") continue;
             if (param(&o, "ts") != nullptr) continue;      /* the two-shot's prefill band, above */
+            if (param(&o, "ti8") != nullptr) {
+                /* The fused ti8 write: one per gated residual, keyed on `ti8` 1 with NO `wire`
+                 * (the exact rows constrain `wire` 0 and cannot take it), banded to the decode
+                 * and verify rows, stating the wire's floor so the entry mirrors the predicate. */
+                REQUIRE(o.op == "ar_hc_write");
+                ++ti8_writes;
+                CHECK_EQ(pint(&o, "ti8"), 1);
+                CHECK(param(&o, "wire") == nullptr);
+                CHECK_EQ(pint(&o, "min_bytes"), c4.tp_wire_min_bytes);
+                const RecParam* m = param(&o, "M");
+                REQUIRE(m != nullptr);
+                CHECK_EQ(m->ihi, c4.max_seqs * (1 + c4.max_spec));
+                continue;
+            }
             CHECK_EQ(pint(&o, "wire"), 0);
             const RecParam* m = param(&o, "M");
             REQUIRE(m != nullptr);
             CHECK_EQ(m->ihi, c4.max_seqs * (1 + c4.max_spec));
         }
+        /* Both gated residuals of every layer take the fused ti8 write (mixer and MoE). */
+        CHECK_EQ(ti8_writes, 2 * (int)meta.n_layers);
     }
 
     /* A WORLD THAT CANNOT REPLICATE -- not a multiple of the KV head count -- declares: qwen4exp

@@ -966,6 +966,20 @@ TEST(libr4d_resolves_the_four_rank_fused_writes_on_the_exact_wire_only) {
 
     CHECK_EQ(names(bands("ar_hc_write", 4, 0)), "32:ar_hc_write_4rank ");
     CHECK_EQ(names(bands("ar_gather_hc_write", 4, 0)), "32:ar_gather_hc_write_4rank ");
+    /* THE TIERED-INT8 FUSED WRITE: a declare that states `ti8` 1 and NO wire resolves to the
+     * ti8 row over the whole band, and the exact rows' `wire` 0 cannot take it. The wire's own
+     * floor and tile refusals live in the entry, not in the row, so the band is the declare's. */
+    {
+        Geometry g;
+        g.set_i("n", 2560);
+        g.set_i("hc", 4);
+        g.set_i("world_size", 4);
+        g.set_s("dtype", "bf16");
+        g.set_i("ti8", 1);
+        g.set_i("min_bytes", 128 * 1024);
+        CHECK_EQ(names(r.build_bands("ar_hc_write", "M", 1, rows, g)),
+                 "32:ar_twoshot_hc_write_4rank_ti8 ");
+    }
     for (int wire : { 0, 6 }) {
         CHECK_EQ(names(bands("ar_hc_write", 2, wire)), "32:ar_hc_write ");
         CHECK_EQ(names(bands("ar_gather_hc_write", 2, wire)), "32:ar_gather_hc_write ");
