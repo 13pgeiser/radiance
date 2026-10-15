@@ -1113,7 +1113,7 @@ by ~1 ULP, which breaks the replicated-state invariant. The build sets it global
 |---|---|---|
 | `ar_rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `ar_rmsnorm_quant_i8` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
-| `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt `ts`/opt | `y`:inout, `inj`, `h`:inout |
+| `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt `ts`/opt `ti8`/opt `min_bytes`/opt | `y`:inout, `inj`, `h`:inout |
 | `ar_gather_hc_write` | `M`(range) `n` `hc` `top_k` `world_size` `dtype` `act`/opt `wire`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout, `inj`, `h`:inout |
 | `ar_ln_had_quant_i8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gdn_gated_norm_had_quant_i8` | `M` `n` `head_dim` `group` `eps`:f64 `dtype` `zgrp`/opt `zblk`/opt | `x`, `z`, `w`w → `q`, `scale` |
@@ -1127,7 +1127,11 @@ and the input, and the reduced sum lands in it.
 output feeds a gated residual rather than a norm. `y` is INOUT for the same reason `x` is above.
 It serves both wires, one op a wire: a caller declares the rotated form beside the exact one and
 issues whichever the step's message goes out on, and a `wire` of 6 is 6 at every size. At four
-ranks only the exact form exists. A caller states `wire` 0 on the exact form rather than leaving it
+ranks the exact form and a tiered-int8 one exist: the ti8 fused form is stated with `ti8` 1 and
+NO `wire` — `wire` 6 names the two-rank rotated codec and the ti8 lane has no `wire` key — with
+`min_bytes` the standalone wire's floor, so the fused entry refuses exactly what that wire's entry
+refuses, and it is byte-identical to `ar_twoshot_4rank_ti8` followed by `hc_write`. A caller states
+`wire` 0 on the exact form rather than leaving it
 out: a row that serves one wire only says so with a constraint on `wire`, and a constraint on an
 absent key does not hold.
 
@@ -1135,7 +1139,7 @@ absent key does not hold.
 message, so `y` is written by the gather half before it is reduced in place, and the five gather
 operands and `act` mean exactly what they mean on `moe_gather`. `wire` is `ar_hc_write`'s. On
 either wire, byte-identical to the three kernels it stands in for. At four ranks only the exact
-form exists, as for `ar_hc_write`.
+form exists — a gather geometry carrying `ti8` is refused by the fuse hook, not mis-mapped.
 
 ## Vocabulary edges
 

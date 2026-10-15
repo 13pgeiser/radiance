@@ -2580,8 +2580,16 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
             REQUIRE(m != nullptr);
             CHECK_EQ(m->ihi, c4.max_seqs * (1 + c4.max_spec));
         }
-        /* Both gated residuals of every layer take the fused ti8 write (mixer and MoE). */
-        CHECK_EQ(ti8_writes, 2 * (int)meta.n_layers);
+        /* Both gated residuals of every layer take the fused ti8 write (mixer and MoE) -- AND
+         * THE MTP HEAD HAS TWO OF ITS OWN. It declares the trunk's HyperConn::Config unchanged
+         * (rad_block_mtp_hc.h's hc_attn/hc_mlp, `reduce` 1 as here), and a draft round is one row a
+         * sequence, inside the ti8 band, so the same declare fires there. The head is declared
+         * when the checkpoint carries one AND the deployment speculates (qwen4exp_fp8.cpp's
+         * `nextn > 0 && g.max_spec > 0`), which is the case in this fixture. */
+        const int mtp_layers = c4.max_spec > 0
+                                   ? (int)atoll(rad_meta_gets(&meta, "mtp_num_hidden_layers", "0"))
+                                   : 0;
+        CHECK_EQ(ti8_writes, 2 * ((int)meta.n_layers + mtp_layers));
     }
 
     /* A WORLD THAT CANNOT REPLICATE -- not a multiple of the KV head count -- declares: qwen4exp
