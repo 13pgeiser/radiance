@@ -254,14 +254,16 @@ TEST(plugin_surface) {
  * which is a decision and not an oversight (docs/OPS.md). */
 TEST(op_vocabulary) {
     static const char* kOps[] = {
-        "rmsnorm", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "mtp_enter",
-        "layernorm", "add", "mul", "mul_weight", "silu_mul", "act_mul", "seg_mean", "pool_rows",
-        "relu", "clamp", "conv2d", "conv1d_dw", "rel_sinusoid", "attn_local_rel", "gelu", "silu",
-        "sigmoid", "fill", "gather_rows", "scatter_rows", "ngram_ids", "ple_gate", "ple_conv",
+        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "mtp_enter",
+        "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
+        "pool_rows", "relu", "clamp", "conv2d", "conv1d_dw", "rel_sinusoid", "attn_local_rel",
+        "gelu", "silu", "sigmoid", "logit_softcap", "scale", "fill",
+        "gather_rows", "scatter_rows", "ngram_ids", "ple_gate", "ple_conv", "causal_conv1d",
         "embed_lookup_q", "cast",
         "scale_rows",
         "softmax",
-        "quant_act_i8", "quant_act_fp8", "had_quant_act_fp8", "had_quant_act_i8", "gram_accum",
+        "quant_act_i8", "quant_act_fp8", "had_quant_act_fp8", "givens_dense_quant", "givens_rotate", "had_quant_act_i8",
+        "gram_accum",
         /* The fused fp8 forms. A host run needs EVERY op covered, so these are what stands
          * between a host-backend run and "site 'host' is unavailable for this band". */
         "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
@@ -269,10 +271,11 @@ TEST(op_vocabulary) {
         "gated_had_quant_i8",
         "dequant",
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
+        "grid_embed_aa",
         "attn_paged", "attn_dense", "kv_store", "rope", "rope_table", "qk_norm_rope", "qsa_block_key",
         "router_topk", "moe_scatter", "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather",
         "row_topk",
-        "row_topk_merge", "logit_rerank",
+        "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "all_reduce", "all_gather",
@@ -280,6 +283,12 @@ TEST(op_vocabulary) {
         "sample_penalties", "sample_dry", "sample_temp", "sample_topk", "sample_topp",
         "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
+        /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
+         * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
+        "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
+        "randn_lanes", "flow_euler", "chan_affine", "conv2d_nhwc", "l2norm_chan", "d2s_add",
+        "s2d_avg_add", "to_rgba8", "gelu_tanh", "scatter_add_rows", "attn_prefix_self",
+        "ln_mod_quant_fp8",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -448,6 +457,24 @@ TEST(op_rmsnorm) {
     CHECK_NEAR(y2.at(3), 4 * s, 1e-6);
 }
 
+/* The weightless rmsnorm: same normalisation as rmsnorm with no gain, so the row divides by its
+ * rms and stops. The literals are exactly op_rmsnorm's, because a plain norm IS rmsnorm whose gain
+ * is one. */
+TEST(op_rmsnorm_p) {
+    T x(RAD_F32, {1, 4}); x.f({1, 2, 3, 4});
+    T y(RAD_F32, {1, 4});
+    A a; a.t(x).t(y).i("M", 1).i("n", 4).d("eps", 0).s("dtype", "f32");
+    CHECK_OK(run("rmsnorm_p", a));
+    /* rms = sqrt((1+4+9+16)/4) = sqrt(7.5) = 2.7386128 */
+    const float s = 1.0f / 2.7386128f;
+    CHECK_NEAR(y.at(0), 1 * s, 1e-6);
+    CHECK_NEAR(y.at(3), 4 * s, 1e-6);
+
+    /* A non-positive n is not a normalisation, so it is refused rather than answered. */
+    A bb; bb.t(x).t(y).i("M", 1).i("n", 0).d("eps", 0).s("dtype", "f32");
+    CHECK(run("rmsnorm_p", bb) != RAD_OK);
+}
+
 TEST(op_rmsnorm_add) {
     T x(RAD_F32, {1, 2});   x.f({1, 3});
     T res(RAD_F32, {1, 2}); res.f({1, 1});
@@ -519,6 +546,107 @@ TEST(op_silu_mul_and_unary) {
     A c; c.t(x).t(s).i("M", 1).i("n", 2).s("dtype", "f32");
     CHECK_OK(run("silu", c));
     CHECK_NEAR(s.at(1), 0.73105858f, 1e-6);
+}
+
+/* Gemma's gated FFN, on paper: same fused layout as silu_mul (gate the first half, up the second)
+ * but the gate runs the tanh GELU, not silu. gelu_tanh matches the gemm_nt_bias tanh epilogue and
+ * differs from the unary `gelu` (exact erf) -- the check at 1.0 pins that difference: erf gelu(1) is
+ * 0.84134..., the tanh form is 0.84119.... */
+TEST(op_gelu_mul) {
+    T gu(RAD_F32, {1, 4}); gu.f({1, 2, 3, 4});      /* gate [1,2], up [3,4] */
+    T y(RAD_F32, {1, 2});
+    A a; a.t(gu).t(y).i("M", 1).i("n", 2).s("dtype", "f32");
+    CHECK_OK(run("gelu_mul", a));
+    CHECK_NEAR(y.at(0), 0.84119199f * 3.0f, 1e-6);   /* gelu_tanh(1) * up */
+    CHECK_NEAR(y.at(1), 1.95459769f * 4.0f, 1e-6);   /* gelu_tanh(2) * up */
+    /* And the negative side, where tanh gelu and erf gelu drift furthest. */
+    T gx(RAD_F32, {1, 4}); gx.f({-2, -1, 3, 4});     /* gate [-2,-1], up [3,4] */
+    T gy(RAD_F32, {1, 2});
+    A b; b.t(gx).t(gy).i("M", 1).i("n", 2).s("dtype", "f32");
+    CHECK_OK(run("gelu_mul", b));
+    CHECK_NEAR(gy.at(0), -0.04540231f * 3.0f, 1e-6); /* gelu_tanh(-2) * up */
+    CHECK_NEAR(gy.at(1), -0.15880801f * 4.0f, 1e-6); /* gelu_tanh(-1) * up */
+}
+
+/* The final-logit softcap, on paper. `cap` at 30 -- Gemma's value -- and the input the kernel
+ * actually sees after a logits_gemm, reduced to the five ratios the formula can take: 0, cap/2,
+ * both signs of cap, and 2 cap. Every ratio is exact in f32, so the literals below are tanh of a
+ * small integer, and the check is the f32 rounding of the product and nothing else. */
+TEST(op_logit_softcap) {
+    T x(RAD_F32, {5}); x.f({ 0.0f, 15.0f, 30.0f, -30.0f, 60.0f });
+    T y(RAD_F32, {5});
+    A a; a.t(x).t(y).i("M", 1).i("n", 5).d("cap", 30.0).s("dtype", "f32");
+    CHECK_OK(run("logit_softcap", a));
+    CHECK_EQ(y.at(0), 0.0f);
+    CHECK_NEAR(y.at(1), 30.0f * 0.4621171573f, 1e-5);   /* tanh(1/2) */
+    CHECK_NEAR(y.at(2), 30.0f * 0.7615941560f, 1e-5);   /* tanh(1)   */
+    CHECK_NEAR(y.at(3), -30.0f * 0.7615941560f, 1e-5);  /* tanh(-1)  */
+    CHECK_NEAR(y.at(4), 30.0f * 0.9640275801f, 1e-5);   /* tanh(2)   */
+
+    /* A non-positive cap is a division by zero in every lane, so it is refused, not answered. */
+    T y2(RAD_F32, {5});
+    A b; b.t(x).t(y2).i("M", 1).i("n", 5).d("cap", 0.0).s("dtype", "f32");
+    CHECK(run("logit_softcap", b) != RAD_OK);
+}
+
+/* The per-tensor scalar scale. `s` is a [1] weight broadcast over every element, so the answer is
+ * a literal times the literal -- not a second call into the same multiply. The negative case is a
+ * scalar with no element: that is a shape error, not a broadcast of zero (a zero scalar would be a
+ * plausible number, which is the thing this file's rule exists to rule out). */
+TEST(op_scale) {
+    T x(RAD_F32, {5}); x.f({ 0.0f, 2.0f, 4.0f, -6.0f, 8.0f });
+    T s(RAD_F32, {1}); s.f({ 3.0f });
+    T y(RAD_F32, {5});
+    A a; a.t(x).t(s).t(y).i("M", 1).i("n", 5).s("dtype", "f32");
+    CHECK_OK(run("scale", a));
+    CHECK_EQ(y.at(0), 0.0f);
+    CHECK_EQ(y.at(1), 6.0f);
+    CHECK_EQ(y.at(2), 12.0f);
+    CHECK_EQ(y.at(3), -18.0f);
+    CHECK_EQ(y.at(4), 24.0f);
+
+    /* A scalar with no element is a shape error, not a broadcast of zero. */
+    T s0(RAD_F32, {0});
+    T y2(RAD_F32, {5});
+    A b; b.t(x).t(s0).t(y2).i("M", 1).i("n", 5).s("dtype", "f32");
+    CHECK(run("scale", b) != RAD_OK);
+}
+
+/* The sharded draft head's merge at R = 1, on paper: three rows of four gathered pairs, each case
+ * one rule. Row 0 ties on 2.0 between ids 9 and 3 (the lower id wins, whatever slot it sits in)
+ * beside a pad carrying the row's largest value (dropped: a pad is a negative id, not a value);
+ * row 1 is all pads (-1 and -inf, nothing invented); row 2 is all negative values (the largest is
+ * still the answer). `idx` is written at a pitch of two, as a proposal lands in a token buffer laid
+ * out for something else, and the slots between are left alone. */
+TEST(op_pair_argmax) {
+    struct P { int32_t id; float v; };
+    const P rows[3][4] = {
+        { { 5, 1.0f }, { 9, 2.0f }, { 3, 2.0f }, { -1, 7.0f } },
+        { { -1, 9.0f }, { -1, 9.0f }, { -1, 9.0f }, { -1, 9.0f } },
+        { { 7, -3.0f }, { 2, -4.0f }, { 11, -1.0f }, { 4, -1.5f } },
+    };
+    T pairs(RAD_F32, {3, 4, 2});
+    float* pf = (float*)pairs.t.data;
+    for (int m = 0; m < 3; ++m)
+        for (int j = 0; j < 4; ++j) {
+            std::memcpy(&pf[(m * 4 + j) * 2], &rows[m][j].id, 4);
+            pf[(m * 4 + j) * 2 + 1] = rows[m][j].v;
+        }
+    T idx(RAD_I32, {3, 2}); idx.n({ 100, 100, 100, 100, 100, 100 });
+    idx.t.shape[1] = 1;                     /* [3, 1] at a row pitch of 2 */
+    T val(RAD_F32, {3});
+    A a; a.t(pairs).t(idx).t(val).i("M", 3).i("n", 4).s("dtype", "f32");
+    CHECK_OK(run("pair_argmax", a));
+    CHECK_EQ(idx.iat(0), 3);   CHECK_EQ(val.at(0), 2.0f);
+    CHECK_EQ(idx.iat(2), -1);  CHECK(std::isinf(val.at(1)) && val.at(1) < 0);
+    CHECK_EQ(idx.iat(4), 11);  CHECK_EQ(val.at(2), -1.0f);
+    CHECK_EQ(idx.iat(1), 100); CHECK_EQ(idx.iat(3), 100);
+
+    /* `val` is optional, and the ids do not depend on it. */
+    T idx2(RAD_I32, {3});
+    A b; b.t(pairs).t(idx2).tnull().i("M", 3).i("n", 4).s("dtype", "f32");
+    CHECK_OK(run("pair_argmax", b));
+    CHECK_EQ(idx2.iat(0), 3); CHECK_EQ(idx2.iat(1), -1); CHECK_EQ(idx2.iat(2), 11);
 }
 
 /* The quantised gather. Three things, and the scale is the least interesting of them.
@@ -717,6 +845,110 @@ TEST(op_ple_conv) {
         /* off = num_accepted - 1 = 2, so the window is cs[2..5] = (2, 0, 3, 0) and t=0 reads
          * hist[0]=2, hist[2]=3, x[0]=1 -> 231. Read at offset 0 it would have been 9,2,1 = 921. */
         CHECK_NEAR(y.at(0), 1000.0f + silu(231.0f), 1e-3);
+    }
+}
+
+/* SigLIP2's position resample, against torch's own F.interpolate(bilinear, align_corners=False,
+ * antialias=True) of the same 4 x 4 x 2 table: shrinking to 2 x 3 (the filter widens), growing to
+ * 6 x 5 (half-pixel taps, edges clamped) and to 1 x 1 (the whole table, averaged). */
+TEST(op_grid_embed_aa_is_torchs_antialiased_bilinear) {
+    const int side = 4, n = 2;
+    T tab(RAD_F32, {side * side, n});
+    tab.f({ 0.0f, -0.5f, 0.25f, 1.25f, 0.5f, 0.0f, 0.75f, 1.75f, 1.0f, 2.0f, 1.25f, 0.75f, 1.5f, 2.5f,
+            1.75f, 1.25f, 2.0f, 1.5f, 2.25f, 3.25f, 2.5f, 2.0f, 2.75f, 3.75f, 3.0f, 4.0f, 3.25f,
+            2.75f, 3.5f, 4.5f, 3.75f, 3.25f });
+    struct G { int h, w; std::vector<float> want; };
+    const G cases[] = {
+        { 2, 3, { 0.789286f, 0.996429f, 1.089286f, 1.339286f, 1.389286f, 1.682143f, 2.360714f,
+                  2.653571f, 2.660714f, 2.910714f, 2.960714f, 3.167857f } },
+        { 6, 5, { 0.0f, -0.5f, 0.175f, 0.725f, 0.375f, 0.625f, 0.575f, 0.525f, 0.75f, 1.75f, 0.5f,
+                  0.75f, 0.675f, 0.925f, 0.875f, 1.125f, 1.075f, 1.325f, 1.25f, 1.5f, 1.166667f,
+                  1.916667f, 1.341667f, 1.391667f, 1.541667f, 1.791667f, 1.741667f, 2.191667f,
+                  1.916667f, 1.666667f, 1.833333f, 1.583333f, 2.008333f, 2.458334f, 2.208333f,
+                  2.458333f, 2.408334f, 2.458333f, 2.583333f, 3.333334f, 2.5f, 2.75f, 2.675f,
+                  2.925f, 2.875f, 3.125f, 3.075f, 3.325f, 3.25f, 3.5f, 3.0f, 4.0f, 3.175f, 3.125f,
+                  3.375f, 3.625f, 3.575f, 4.125f, 3.75f, 3.25f } },
+        { 1, 1, { 1.875f, 2.125f } },
+    };
+    for (const G& g : cases) {
+        const int M = g.h * g.w;
+        T x(RAD_F32, {M, n});
+        std::vector<float> zero((size_t)(M * n), 0.0f);
+        x.f(zero);
+        T crd(RAD_I32, {4, M});
+        std::vector<int64_t> c((size_t)(4 * M));
+        for (int r = 0; r < M; ++r) {
+            c[(size_t)r] = r / g.w;
+            c[(size_t)(M + r)] = r % g.w;
+            c[(size_t)(2 * M + r)] = g.h;
+            c[(size_t)(3 * M + r)] = g.w;
+        }
+        crd.n(c);
+        A a; a.t(x).t(tab).t(crd).i("M", M).i("n", n).i("side", side).s("dtype", "f32");
+        CHECK_OK(run("grid_embed_aa", a));
+        for (int i = 0; i < M * n; ++i) CHECK_NEAR(x.at(i), g.want[(size_t)i], 2e-5);
+    }
+}
+
+/* LFM2's short convolution: ple_conv's window at dilation one, with no activation. */
+TEST(op_causal_conv1d) {
+    const int n = 1, wid = 3;
+    /* COLD: zeros in front of the sequence, and the last width-1 inputs left at offset zero. */
+    {
+        T x(RAD_F32, {4, 1}); x.f({ 1, 2, 3, 4 });
+        T w(RAD_F32, {1, 3}); w.f({ 100, 10, 1 });
+        T cs(RAD_F32, {1, 1, 2}); cs.f({ 7, 7 });          /* a recycled slot's leftovers */
+        T cu(RAD_I32, {2}); cu.n({ 0, 4 });
+        T ci(RAD_I32, {1}); ci.n({ 0 });
+        T hi(RAD_I32, {1}); hi.n({ 0 });
+        T y(RAD_F32, {4, 1});
+        A a; a.t(x).t(w).t(cs).t(cu).t(ci).t(hi).tnull().t(y)
+             .i("M", 4).i("n", n).i("width", wid).s("dtype", "f32");
+        CHECK_OK(run("causal_conv1d", a));
+        CHECK_NEAR(y.at(0), 1.0f, 1e-5);                 /* 0, 0, 1 -- no silu */
+        CHECK_NEAR(y.at(1), 12.0f, 1e-5);                /* 0, 1, 2 */
+        CHECK_NEAR(y.at(3), 234.0f, 1e-5);               /* 2, 3, 4 */
+        CHECK_EQ(cs.at(0), 3.0f);
+        CHECK_EQ(cs.at(1), 4.0f);
+    }
+    /* WARM, as two chunks, then a decode step read at num_accepted - 1. */
+    {
+        T w(RAD_F32, {1, 3}); w.f({ 100, 10, 1 });
+        T cs(RAD_F32, {1, 1, 4}); cs.f({ 0, 0, 0, 0 });
+        T ci(RAD_I32, {1}); ci.n({ 0 });
+        T cold(RAD_I32, {1}); cold.n({ 0 });
+        T warm(RAD_I32, {1}); warm.n({ 1 });
+        T x1(RAD_F32, {3, 1}); x1.f({ 1, 2, 3 });
+        T cu1(RAD_I32, {2}); cu1.n({ 0, 3 });
+        T y1(RAD_F32, {3, 1});
+        A a; a.t(x1).t(w).t(cs).t(cu1).t(ci).t(cold).tnull().t(y1)
+             .i("M", 3).i("n", n).i("width", wid).s("dtype", "f32");
+        CHECK_OK(run("causal_conv1d", a));
+        T x2(RAD_F32, {1, 1}); x2.f({ 4 });
+        T cu2(RAD_I32, {2}); cu2.n({ 0, 1 });
+        T y2(RAD_F32, {1, 1});
+        A b; b.t(x2).t(w).t(cs).t(cu2).t(ci).t(warm).tnull().t(y2)
+             .i("M", 1).i("n", n).i("width", wid).s("dtype", "f32");
+        CHECK_OK(run("causal_conv1d", b));
+        CHECK_NEAR(y2.at(0), 234.0f, 1e-5);              /* the one-pass t=3 */
+        /* A verify of two drafts (5, 6) behind it, then a step that kept one of them. */
+        T x3(RAD_F32, {2, 1}); x3.f({ 5, 6 });
+        T cu3(RAD_I32, {2}); cu3.n({ 0, 2 });
+        T na1(RAD_I32, {1}); na1.n({ 1 });
+        T y3(RAD_F32, {2, 1});
+        A c; c.t(x3).t(w).t(cs).t(cu3).t(ci).t(warm).t(na1).t(y3)
+             .i("M", 2).i("n", n).i("width", wid).s("dtype", "f32");
+        CHECK_OK(run("causal_conv1d", c));
+        CHECK_NEAR(y3.at(0), 345.0f, 1e-5);
+        CHECK_NEAR(y3.at(1), 456.0f, 1e-5);
+        T x4(RAD_F32, {1, 1}); x4.f({ 9 });
+        T cu4(RAD_I32, {2}); cu4.n({ 0, 1 });
+        T na2(RAD_I32, {1}); na2.n({ 1 });               /* only 5 was kept: history is (4, 5) */
+        T y4(RAD_F32, {1, 1});
+        A d; d.t(x4).t(w).t(cs).t(cu4).t(ci).t(warm).t(na2).t(y4)
+             .i("M", 1).i("n", n).i("width", wid).s("dtype", "f32");
+        CHECK_OK(run("causal_conv1d", d));
+        CHECK_NEAR(y4.at(0), 459.0f, 1e-5);
     }
 }
 
@@ -1456,6 +1688,182 @@ TEST(op_gemm_nt_q) {
     CHECK_EQ(y3.at(1), (3 * 2.0f + 4 * 4.0f) * 1.0f);
 }
 
+/* A weight whose row PARTS meet their own copy of the activation: parts = 2 rows [0, 16) and
+ * [16, 32) over K = 128, the copies side by side in one row of `a`. The parted product must be the
+ * plain product of each part's rows against its own copy -- computed here as two plain calls. */
+TEST(op_gemm_nt_q_parts_read_their_own_activation_copy) {
+    const int64_t M = 3, N = 32, K = 128, P = 2;
+    uint32_t rng = 7;
+    auto nxt = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 9; };
+    T a2(RAD_F8E4M3, {M, P * K});
+    std::vector<float> av((size_t)(M * P * K));
+    for (auto& v : av) v = (float)((int)(nxt() % 15) - 7) * 0.25f;
+    a2.f(av);
+    T as2(RAD_F32, {M, P});
+    std::vector<float> asv((size_t)(M * P));
+    for (auto& v : asv) v = 0.01f * (float)(1 + nxt() % 9);
+    as2.f(asv);
+    T b_(RAD_FP4E2M1, {N, K});
+    for (int64_t i = 0; i < N * K / 2; ++i) b_.mem[(size_t)i] = (uint8_t)nxt();
+    T bs(RAD_U8, {N, K / 32});
+    for (int64_t i = 0; i < N * K / 32; ++i) bs.mem[(size_t)i] = (uint8_t)(124 + nxt() % 5);
+
+    T y(RAD_BF16, {M, N});
+    A a; a.t(a2).t(as2).t(b_).t(bs).t(y).tnull().tnull()
+          .i("M", M).i("N", N).i("K", K).i("group", 32).s("dtype", "mxfp4a8").i("pb1", 16);
+    CHECK_OK(run("gemm_nt_q", a));
+
+    for (int64_t p = 0; p < P; ++p) {
+        T ap(RAD_F8E4M3, {M, K}), asp(RAD_F32, {M, 1});
+        std::vector<float> v1((size_t)(M * K)), v2((size_t)M);
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t k = 0; k < K; ++k) v1[(size_t)(m * K + k)] = av[(size_t)(m * P * K + p * K + k)];
+            v2[(size_t)m] = asv[(size_t)(m * P + p)];
+        }
+        ap.f(v1);
+        asp.f(v2);
+        T bp(RAD_FP4E2M1, {N / P, K}), bsp(RAD_U8, {N / P, K / 32});
+        std::memcpy(bp.mem.data(), b_.mem.data() + p * (N / P) * K / 2, (size_t)((N / P) * K / 2));
+        std::memcpy(bsp.mem.data(), bs.mem.data() + p * (N / P) * K / 32, (size_t)((N / P) * K / 32));
+        T yp(RAD_BF16, {M, N / P});
+        A c; c.t(ap).t(asp).t(bp).t(bsp).t(yp).tnull().tnull()
+              .i("M", M).i("N", N / P).i("K", K).i("group", 32).s("dtype", "mxfp4a8");
+        CHECK_OK(run("gemm_nt_q", c));
+        int bad = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t n = 0; n < N / P; ++n)
+                if (y.at(m * N + p * (N / P) + n) != yp.at(m * (N / P) + n)) ++bad;
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* ParoQuant's activation quantiser, the rotation as dense per-group matrices. T[j][i] of a (part, group) is
+ * the group's composed network applied to the unit vector e_i, built here in double from the same pairs and
+ * angles the device layout hook reads; with it the dequantised row is the rotated row to within the
+ * quantiser's grid (plus the f16 rounding of T), and the rotation preserves the row's norm -- both checked
+ * per part against a double-precision rotation. With T the identity and unit channel scales it IS
+ * quant_act_fp8, exactly. Run for both quantisers `out` names. */
+TEST(op_givens_dense_quant) {
+    const int64_t M = 3, n = 256, S = 3, P = 2, G = 128;
+    uint32_t rng = 99;
+    auto nxt = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+    auto frand = [&](float lo, float hi) { return lo + (hi - lo) * (float)(nxt() % 10000) / 10000.0f; };
+    T x(RAD_BF16, {M, n});
+    std::vector<float> xv((size_t)(M * n));
+    for (auto& v : xv) v = frand(-3.0f, 3.0f);
+    for (int64_t m = 0; m < M; ++m) xv[(size_t)(m * n + 7)] = 0;      // a zero in the mix
+    x.f(xv);
+    // a pairing of each group of 128 per stage per part
+    std::vector<int32_t> pairs((size_t)(P * S * n));
+    for (int64_t ps = 0; ps < P * S; ++ps)
+        for (int64_t g = 0; g < n / G; ++g) {
+            std::vector<int32_t> perm((size_t)G);
+            for (int i = 0; i < G; ++i) perm[(size_t)i] = (int32_t)(g * G + i);
+            for (int i = (int)G - 1; i > 0; --i) std::swap(perm[(size_t)i], perm[nxt() % (i + 1)]);
+            for (int i = 0; i < G; ++i) pairs[(size_t)(ps * n + g * G + i)] = perm[(size_t)i];
+        }
+    std::vector<float> av((size_t)(P * S * n / 2)), sv((size_t)(P * n));
+    for (auto& v : av) v = frand(-3.0f, 3.0f);
+    for (auto& v : sv) v = frand(0.5f, 2.0f);
+    T rs(RAD_F32, {P, n});
+    rs.f(sv);
+
+    // the composed matrices, [P * n/G groups][G (j)][G (i)], as f16
+    auto compose = [&](const std::vector<float>& angles, std::vector<float>* tm) {
+        tm->assign((size_t)(P * (n / G) * G * G), 0.0f);
+        for (int64_t p = 0; p < P; ++p)
+            for (int64_t g = 0; g < n / G; ++g)
+                for (int64_t i = 0; i < G; ++i) {
+                    std::vector<double> v((size_t)G, 0.0);
+                    v[(size_t)i] = 1.0;
+                    for (int64_t st = 0; st < S; ++st)
+                        for (int64_t j = 0; j < G / 2; ++j) {
+                            const int64_t ia = pairs[(size_t)((p * S + st) * n + g * G + 2 * j)] - g * G;
+                            const int64_t ib = pairs[(size_t)((p * S + st) * n + g * G + 2 * j + 1)] - g * G;
+                            const double t = angles[(size_t)((p * S + st) * (n / 2) + g * (G / 2) + j)];
+                            const double c = std::cos(t), sn = std::sin(t);
+                            const double va = v[(size_t)ia], vb = v[(size_t)ib];
+                            v[(size_t)ia] = va * c + vb * sn;
+                            v[(size_t)ib] = vb * c - va * sn;
+                        }
+                    for (int64_t j = 0; j < G; ++j)
+                        (*tm)[(size_t)(((p * (n / G) + g) * G + j) * G + i)] = (float)v[(size_t)j];
+                }
+    };
+    std::vector<float> tmv;
+    compose(av, &tmv);
+    T tm(RAD_F16, {P * n, G});
+    tm.f(tmv);
+
+    for (int i8 = 0; i8 < 2; ++i8) {
+        const double qmax = i8 ? 127.0 : 448.0;
+        const uint32_t qdt = i8 ? RAD_I8 : RAD_F8E4M3;
+        T q(qdt, {M, P * n}), s(RAD_F32, {M, P * n / G});
+        A a; a.t(x).t(tm).t(rs).t(q).t(s)
+              .i("M", M).i("n", n).i("group", G).s("dtype", "bf16").i("parts", P).s("out", i8 ? "i8" : "fp8");
+        CHECK_OK(run("givens_dense_quant", a));
+        double worst = 0;
+        int bad_norm = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t p = 0; p < P; ++p) {
+                std::vector<double> b((size_t)n);
+                double n0 = 0;
+                for (int64_t k = 0; k < n; ++k) {
+                    b[(size_t)k] = (double)x.at(m * n + k) / (double)sv[(size_t)(p * n + k)];
+                    n0 += b[(size_t)k] * b[(size_t)k];
+                }
+                for (int64_t st = 0; st < S; ++st)
+                    for (int64_t j = 0; j < n / 2; ++j) {
+                        const int64_t ia = pairs[(size_t)((p * S + st) * n + 2 * j)];
+                        const int64_t ib = pairs[(size_t)((p * S + st) * n + 2 * j + 1)];
+                        const double t = av[(size_t)((p * S + st) * (n / 2) + j)], c = std::cos(t), sn = std::sin(t);
+                        const double va = b[(size_t)ia], vb = b[(size_t)ib];
+                        b[(size_t)ia] = va * c + vb * sn;
+                        b[(size_t)ib] = vb * c - va * sn;
+                    }
+                double n1 = 0;
+                for (int64_t k = 0; k < n; ++k) n1 += b[(size_t)k] * b[(size_t)k];
+                if (std::fabs(n1 - n0) > 1e-9 * n0) ++bad_norm;
+                for (int64_t g = 0; g < n / G; ++g) {
+                    double amax = 0;
+                    for (int64_t i = 0; i < G; ++i) amax = std::max(amax, std::fabs(b[(size_t)(g * G + i)]));
+                    const double sc = s.at(m * (P * n / G) + p * (n / G) + g);
+                    CHECK(std::fabs(sc - amax / qmax) < 2e-3 * amax / qmax + 1e-12);   // T is f16
+                    for (int64_t i = 0; i < G; ++i) {
+                        const double deq = (double)q.at(m * P * n + p * n + g * G + i) * sc;
+                        worst = std::max(worst, std::fabs(deq - b[(size_t)(g * G + i)]) / amax);
+                    }
+                }
+            }
+        CHECK_EQ(bad_norm, 0);
+        CHECK(worst < (i8 ? 0.006 : 0.04));   // half a step of the grid (int8: 1/254 of the maximum), and T's f16
+    }
+
+    // T the identity, unit scales: exactly quant_act_fp8
+    std::vector<float> eye((size_t)(P * (n / G) * G * G), 0.0f), ones((size_t)(P * n), 1.0f);
+    for (int64_t pg = 0; pg < P * (n / G); ++pg)
+        for (int64_t i = 0; i < G; ++i) eye[(size_t)((pg * G + i) * G + i)] = 1.0f;
+    T tid(RAD_F16, {P * n, G}), rs1(RAD_F32, {P, n});
+    tid.f(eye);
+    rs1.f(ones);
+    T q1(RAD_F8E4M3, {M, P * n}), s1(RAD_F32, {M, P * n / G});
+    A b; b.t(x).t(tid).t(rs1).t(q1).t(s1)
+          .i("M", M).i("n", n).i("group", G).s("dtype", "bf16").i("parts", P).s("out", "fp8");
+    CHECK_OK(run("givens_dense_quant", b));
+    T q2(RAD_F8E4M3, {M, n}), s2(RAD_F32, {M, n / G});
+    A c; c.t(x).t(q2).t(s2).i("M", M).i("n", n).i("group", G).s("dtype", "bf16");
+    CHECK_OK(run("quant_act_fp8", c));
+    int diff = 0;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t p = 0; p < P; ++p) {
+            for (int64_t k = 0; k < n; ++k)
+                if (q1.mem[(size_t)(m * P * n + p * n + k)] != q2.mem[(size_t)(m * n + k)]) ++diff;
+            for (int64_t g = 0; g < n / G; ++g)
+                if (s1.at(m * (P * n / G) + p * (n / G) + g) != s2.at(m * (n / G) + g)) ++diff;
+        }
+    CHECK_EQ(diff, 0);
+}
+
 /* A BLOCK GRID WHOSE LAST BLOCK IS PARTIAL, on both axes. K = 300 at 128 is three scales over 128,
  * 128 and 44 columns; N = 129 is two row blocks, the second of one row, and N = 300 is three. The
  * expected value of every output is written out from that definition: with every code 1, output
@@ -1597,6 +2005,16 @@ TEST(op_vocab_edges) {
     CHECK_EQ(x.at(0), 5.0f); CHECK_EQ(x.at(1), 6.0f);
     CHECK_EQ(x.at(2), 1.0f); CHECK_EQ(x.at(3), 2.0f);
     CHECK_EQ(x.at(4), 0.0f); CHECK_EQ(x.at(5), 0.0f);   /* a negative id is padding */
+
+    /* A runtime gather scale multiplies the rows that are found; a missed row stays zero, not
+     * zero times the scale. Absent it, the lookup is the plain gather (the first block). */
+    T xs(RAD_F32, {3, 2});
+    A as; as.t(tok).t(wte).t(xs).i("M", 3).i("n_embd", 2).i("n_vocab", 3)
+          .s("dtype", "f32").d("mult", 2.0);
+    CHECK_OK(run("embed_lookup", as));
+    CHECK_EQ(xs.at(0), 10.0f); CHECK_EQ(xs.at(1), 12.0f);
+    CHECK_EQ(xs.at(2), 2.0f);  CHECK_EQ(xs.at(3), 4.0f);
+    CHECK_EQ(xs.at(4), 0.0f);  CHECK_EQ(xs.at(5), 0.0f);
 
     /* An id at or above n_vocab fails the launch rather than returning a plausible row. */
     T bad(RAD_I32, {1}); bad.n({7});
@@ -2344,6 +2762,51 @@ TEST(op_rope_multi_component) {
             const float ang = (c ? 9.0f : 5.0f) * inv;
             CHECK_NEAR(got.at(i), std::cos(ang) - std::sin(ang), 1e-6);
         }
+    }
+}
+
+/* THE PROPORTIONAL LADDER. With head_dim wider than rotary_dim, the two ladders give frequency 1 a
+ * different angle: `rotary` divides by rotary_dim, `head` by head_dim. And they pair different
+ * channels: `rotary` is a complete rotary of rotary_dim's own width, pair i = (i, i + rot/2) with
+ * the tail past rot untouched, while `head` is HF's proportional RoPE
+ * (_compute_proportional_rope_parameters + rotate_half over the WHOLE head): pair i is
+ * (i, i + head_dim/2) and every frequency past rot/2 is zero, so only those rot/2 pairs turn.
+ * Frequency 0 is theta^0 under both; frequency 1 pins the ladder, the partner index the pairing. */
+TEST(op_rope_ladder) {
+    const int64_t hd = 8, rot = 4;        /* two frequencies, a partial rotary (hd > rot) */
+    const float pos = 7.0f;
+    for (const char* lad : { "rotary", "head" }) {
+        const bool head = lad[0] == 'h';
+        const int64_t den = head ? hd : rot;
+        const int64_t poff = head ? hd / 2 : rot / 2;   /* where pair i's partner sits */
+        T got(RAD_F32, { 1, hd });
+        got.f(std::vector<float>(hd, 1.0f));
+        T p1(RAD_I32, { 1 }); p1.n({ 7 });
+        A a; a.t(got).t(p1).i("M", 1).i("head_dim", hd).i("n_head", 1).i("n_head_kv", 0)
+              .d("theta", 100).d("scale", 1).s("mode", "neox").i("rotary_dim", rot)
+              .s("ladder", lad);
+        CHECK_OK(run("rope", a));
+        std::vector<bool> turned(hd, false);
+        for (int i = 0; i < rot / 2; ++i) {
+            const float inv = 1.0f / std::pow(100.0f, (float)(2 * i) / (float)den);
+            const float ang = pos * inv;
+            CHECK_NEAR(got.at(i), std::cos(ang) - std::sin(ang), 1e-5);
+            CHECK_NEAR(got.at(i + poff), std::sin(ang) + std::cos(ang), 1e-5);
+            turned[i] = turned[i + poff] = true;
+        }
+        for (int d = 0; d < hd; ++d)
+            if (!turned[d]) CHECK_EQ(got.at(d), 1.0f);   /* every other channel untouched */
+    }
+    /* absent ladder == rotary: the models that never set it keep the old angles bit-for-bit */
+    {
+        T got(RAD_F32, { 1, hd });
+        got.f(std::vector<float>(hd, 1.0f));
+        T p1(RAD_I32, { 1 }); p1.n({ 7 });
+        A a; a.t(got).t(p1).i("M", 1).i("head_dim", hd).i("n_head", 1).i("n_head_kv", 0)
+              .d("theta", 100).d("scale", 1).s("mode", "neox").i("rotary_dim", rot);
+        CHECK_OK(run("rope", a));
+        const float ang = pos * (1.0f / std::pow(100.0f, (float)(2 * 1) / (float)rot));
+        CHECK_NEAR(got.at(1), std::cos(ang) - std::sin(ang), 1e-5);
     }
 }
 

@@ -39,10 +39,13 @@ made knowingly.
 - `dtype` is always present and always a string. It names the **operand combination**, which is
   why a weight format and an activation format share one key: `bf16`, `f16`/`fp16`, `f32`/`fp32`,
   `fp8_e4m3`, `fp8a8`, `fp8a16`, `w4`, `w4a8`, `w4a8_asym`, `w4a8h`, `w8a8`, `w4a16`, `w8a16`,
-  `w2a8`, `mxfp4a8`. `w4a8h` is `w4a8` with a `group`-wide Walsh–Hadamard along K baked into the
-  stored weight (`docs/MOE-W4.md`), `w4a8_asym` the unsigned-nibble-minus-zero-point grid rather
-  than the symmetric one, and `fp8a8`/`fp8a16` say whether a block-scaled E4M3 weight is met by
-  an fp8 activation or a bf16 one. `q_dtype` and `kv_dtype` are the same key split in two where
+  `w2a8`, `mxfp4a8`, `w5a16`, `w4a16_asym`, `w5a8i8`, `w4a8i8_asym`. `w4a8h` is `w4a8` with a
+  `group`-wide Walsh–Hadamard along K baked into the stored weight (`docs/MOE-W4.md`), `w4a8_asym`
+  the unsigned-nibble-minus-zero-point grid rather than the symmetric one, and `fp8a8`/`fp8a16` say
+  whether a block-scaled E4M3 weight is met by an fp8 activation or a bf16 one. `w5a16` and
+  `w4a16_asym` are ParoQuant's int5 and z-lab's int4 (u5 / u4 codes, an f16 scale and a u8 zero
+  point a 128 of K) against an f16 activation, and `w5a8i8` / `w4a8i8_asym` the same weights
+  against an int8 one with an f32 scale per (row, 128 of K). `q_dtype` and `kv_dtype` are the same key split in two where
   attention reads two formats at once.
 - `M` is the ranged parameter wherever a token count appears. **At most one ranged parameter per
   op** — that is what keeps `rad_issue` a single integer on the hot path.
@@ -159,12 +162,14 @@ adding a kernel plugin; "refused at load" names one op and leaves you to find th
 | op | params | operands |
 |---|---|---|
 | `rmsnorm` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`, `w`w? → `y` (no gain operand: a gain of one) |
+| `rmsnorm_p` | `M`(range) `n` `eps`:f64 `dtype` | `x` → `y` |
 | `rmsnorm_add` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`, `w`w → `y`, `residual_out` |
 | `hc_enter` | `M`(range) `n` `hc` `dtype` | `x` → `h` |
 | `hc_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`, `w`w, `mix_down`w, `mix_up`w, `inject_w`w? → `x`, `inj`?, `q`?, `scale`?, `rq`?, `rscale`? |
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
+| `grid_embed_aa` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `add` | `M`(range) `n` `dtype` | `a`, `b` → `y` |
 | `mul` | `M`(range) `n` `dtype` | `a`, `b` → `y` |
 | `silu_mul` | `M`(range) `n` `dtype` | `gate_up` → `y` (splits `[M,2n]` into gate·up) |
@@ -177,10 +182,13 @@ adding a kernel plugin; "refused at load" names one op and leaves you to find th
 | `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` | `x`, `w`w, `cu_seqlens`, `valid`? → `y` |
 | `conv1d_dw` | `M`(range) `n` `k` `cu_div`/opt `dtype` | `x`, `w`w, `cu_seqlens` → `y` |
 | `rel_sinusoid` | `M`(range) `n` `max_timescale`:f64/opt `dtype` | → `y` |
+| `gelu_mul` | `M`(range) `n` `dtype` | `gate_up` → `y` (splits `[M,2n]` into gelu·up, tanh approx) |
 | `gelu` / `silu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `cast` | `M`(range) `n` `from` `to` | `x` → `y` |
 | `softmax` | `M`(range) `n` `dtype` | `x` → `y` |
 | `sigmoid` | `M`(range) `n` `dtype` | `x` → `y` |
+| `logit_softcap` | `M`(range) `n` `cap`:f64 `dtype` | `x` → `y` |
+| `scale` | `M`(range) `n` `dtype` | `x`, `s`w → `y` |
 | `silu` | `M` `n` `dtype` | `x` → `y` |
 | `fill` | `M`(range) `n` `dtype` `value`:f64/opt | → `y` |
 
@@ -189,6 +197,15 @@ names one op.
 
 `rmsnorm_add` exists because the residual add and the next norm are one pass in every real
 implementation. A plugin asks for it first and falls back to `add` + `rmsnorm` (`spec.md` §2.3).
+
+`rmsnorm_p` is `rmsnorm` with the gain removed: `x * rsqrt(mean(x^2) + eps)` and no `w` at all.
+Gemma's attention normalises the value with a bare RMS (a weightless norm) while normalising the
+key with the `k_norm` gain in the same layer, and there is no checkpoint plane to feed the value
+through a gain -- `rmsnorm` would need a phantom all-zero weight to say the same thing.
+
+`gelu_mul` is `silu_mul` with the tanh GELU instead of silu -- Gemma's gated FFN is trained with
+`gelu_pytorch_tanh`, and gated feed-forwards ask for the tanh form rather than the unary `gelu`'s
+exact erf one. Both split the fused `gate_up` with the gate in the FIRST half.
 
 `hc_read` / `hc_write` are the GATED RESIDUAL pair, which is what a hyper-connection model has
 instead of a pre-norm and a residual add. The stream is `hc` times the model width and every block
@@ -281,6 +298,60 @@ rounding.
   -log(max_timescale) / max(n/2 - 1, 1))`, each step in f32 as the reference's torch expressions
   are, then rounded.
 
+### Gemma 4's fusions: the sandwich-norm joins, `expert_scale`, `attn_paged_qrow` — no reference row
+
+| op | params | operands |
+|---|---|---|
+| `norm_add_norm` | `M`(range) `n` `eps`:f64 `dtype` | `a`, `w_a`w, `x`:inout, `w_y`w → `y` |
+| `norm_add_norm_route` | `M`(range) `n` `eps`:f64 `dtype` `mult`:f64 `group` | `a`, `w_a`w, `x`:inout, `w_y`w → `y`; `w_r`w → `r`; `w_e`w → `q`, `qs` |
+| `join_add_scale` | `M`(range) `n` `eps`:f64 `dtype` | `d`, `w_d`w, `r`, `w_r`w, `w_j`w, `x`:inout, `s`w, `w_n`w? → `y`? |
+| `expert_scale` | `M`(range) `n_expert` `top_k` `dtype` | `ids`, `w_e`w, `ew`:inout |
+| `attn_paged_qrow` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` |
+
+Gemma's sandwich norms, each one kernel in place of a chain of `rmsnorm`, `add` and `mul_weight`.
+`norm_add_norm` is `t = rmsnorm(a) * w_a; x += t; y = rmsnorm(x) * w_y` -- a post-norm, the
+residual add, the next pre-norm. `join_add_scale` is `x = (x + rmsnorm(rmsnorm(d) * w_d +
+rmsnorm(r) * w_r) * w_j) * s` -- two arms' post-norms, their sum, its norm, the residual add and a
+one-element layer scalar (Gemma 4's MoE feed-forward) -- and, given `w_n` and `y` (both or
+neither), `y = rmsnorm(x) * w_n` over the `x` it writes: the next layer's input norm, or the final
+norm after the last layer, which would otherwise be a launch of its own reading that `x` back.
+Every value the chain stores is rounded to the activation dtype at the same point, so the two
+differ from the chain only in the order a sum of squares is added in: with the same order they are
+bit-identical to it, and against a chain summed in another block width a norm factor can differ in
+its last bit.
+
+`norm_add_norm_route` is `norm_add_norm` and, from the same norm of the `x` it writes, a MoE
+layer's two routed inputs: `r = rmsnorm(x) * w_r * mult` -- `rmsnorm`'s expression with `mult` --
+and `q`, `qs` = `rmsnorm_quant_fp8` of `x` under `w_e`: E4M3 codes of the bf16-rounded norm, an
+f32 scale per (row, `group` columns) of `amax / 448` (1 for an all-zero group), the value over it
+clamped to +-448. `n` is whole groups and `group` 128. In Gemma 4 it replaces the router's
+`rmsnorm` and the experts' `rmsnorm_quant_fp8`, two launches a layer that read back the `x` the
+join had just written.
+
+`expert_scale` is `ew[t, k] = ew[t, k] * w_e[ids[t, k]]` over `[M, top_k]`, `w_e` an `[n_expert]`
+table and an id outside it reading 0: Gemma 4's per_expert_scale on the renormalised routing
+weights, in place of an `embed_lookup` of the table by the ids and a `mul` into the weights. One
+product rounded once, so the pair's value bit for bit.
+
+`attn_paged_qrow` is `attn_paged` -- the same parameters, operands and values -- with `q` read at
+its own row pitch: a column slice of a wider row, the q part of a fused `[q|k|v]` projection, read
+where it lies instead of lifted into a dense block by a `cast` first. It is a name of its own
+because an `attn_paged` kernel may refuse a pitched `q` (libr4d's other attention kernels do, with
+`RAD_E_STRIDE`, at the first step), and under `attn_paged` whichever library is first in `--kernels` wins the op: an
+architecture handing it the slice would depend on an order it cannot see. Asked for by name, the op
+resolves to a library that reads the pitch or to nothing, and the architecture lifts `q` for
+`attn_paged` where it is nothing.
+
+**libref has no row for any of them, on purpose.** An architecture asks for a join and declares the
+chain where it does not resolve (`rad_op_resolved`), and a reference row would resolve it
+everywhere -- so a model loaded without the library that serves the join would resolve it to the
+reference and be refused at serve, instead of running the chain on libr4d or libavx. libr4d
+declares them, with device rows only, so the host backend runs the chains too. With no oracle, its
+kernels are held to a chain summed in their own block order, bit for bit, by `tests/r4d_emu`. No row
+declares `replaces`: rad-kbench's fusion oracle runs the replaced chain out of the fusing library's
+own rows and compares bytes, and libr4d's `rmsnorm` adds its sums of squares in another block
+order, which can move a norm factor's last bit.
+
 ## Quantisation and rotation
 
 | op | params | operands |
@@ -362,9 +433,39 @@ spelling of `act`, not the vocabulary's.
 |---|---|---|
 | `quant_act_fp8` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `had_quant_act_fp8` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
+| `givens_dense_quant` | `M` `n` `group` `dtype` `parts` `out`:str | `x`, `tdense`w, `rscale`w → `q`, `scale` |
+| `givens_rotate` | `M` `n` `group` `dtype` `stages` `parts` | `x`, `pairs`w, `angle`w, `rscale`w → `y` |
 | `rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gated_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gemm_nt_q_gated` | `M` `N` `K` `group` `dtype` `act` | `a`, `a_scale`, `b`w, `b_scale`w → `q`, `scale`, `out_bf16`? |
+
+### `givens_dense_quant`: ParoQuant's rotated activation
+
+A weight stored with the `givens` transform (`abi/rad_encoding.h`) is `v = w . D . G_1 ... G_S`: the
+channel scale `D` and `S` stages of disjoint pairwise rotations were applied to each row BEFORE it
+was quantised (ParoQuant, z-lab), so the product the GEMM contracts is `<v, x'>` with
+`x' = x . D^-1 . G_1 ... G_S` -- the activation takes the same rotation, forward, once a token.
+`givens_dense_quant` is that: `x / rscale`, then the rotation, then a block-scaled quantiser (`out`
+names it: `fp8` is `quant_act_fp8`'s, scale `amax / 448`; `i8` is `quant_act_i8g`'s, scale
+`amax / 127`, round to nearest) per `group` columns. The rotation is applied as ONE dense 128 x 128
+f16 matrix a (part, group) -- `tdense`, `[parts * n, 128]` -- the composition of the group's `stages`
+rounds `a' = a cos t + b sin t, b' = b cos t - a sin t` over its pairs. A weight's `pairs` and `angle`
+tables are column indices and angles of the row and each pair lies inside ONE scale group (ParoQuant's
+are within groups of 128), so the matrices are the weight's own: rad-convert composes them once, in f64,
+and stores them as the weight's `t.dense` table, which the layout hook (`r4d_rad_layout_gdense`) only
+moves. The consumers are `gemm_nt_q` at `mxfp4a8`
+(`out` fp8) and at `w4a8i8_asym` / `w5a8i8` (`out` i8); nothing in the weight's codes or exponents
+changed.
+
+A fused projection (gate|up, qkv|z) was rotated PER CHECKPOINT TENSOR, so it has `parts` rotated
+copies of the activation, written side by side -- `q` is `[M, parts * n]`, `scale`
+`[M, parts * n / group]` -- and `pairs` and `angle` stack the parts' `stages` rows each, `rscale`
+one row a part. `gemm_nt_q` then takes `pb1` and `pb2`, the row bounds of the weight's parts: its
+rows `[0, pb1)`, `[pb1, pb2)` and `[pb2, N)` meet copy 0, 1 and 2, and `a`/`a_scale` are the wide
+planes. `givens_rotate` is the same rotation done stage by stage, with no quantiser, `y` in its own dtype (f16), for the 16-bit-activation weights `w5a16` and `w4a16_asym`; their GEMM serves any `M` (rows past 64 run as chunks of 64). The int8 activation of `w5a8i8` / `w4a8i8_asym` is `givens_dense_quant`'s at `out` `i8`. `pb1` absent is one part; `pb2` absent ends the second part at `N`. The `mxfp4a8` rows and the
+asymmetric 4- and 5-bit rows (`w5a16`, `w4a16_asym`, `w5a8i8`, `w4a8i8_asym`) read them, and the
+host rows that do not (`libavx`) refuse a call that names one rather than contract against the
+wrong copy.
 
 ### The int8 and gated fp8 fusions — device-only
 
@@ -374,6 +475,17 @@ spelling of `act`, not the vocabulary's.
 | `had_quant_act_i8g` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `gated_had_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gate_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate`, `x` → `q`, `scale`, `out_bf16`? |
+| `rmsnorm_quant_i8` | `M` `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
+| `gelu_mul_quant_i8` | `M` `n` `dtype` | `gate_up` → `q`, `scale`, `out_bf16`? |
+
+`gelu_mul_quant_i8` is `gelu_mul` with the same quantiser on its pass, byte-identical to the pair.
+
+`rmsnorm_quant_i8` is `rmsnorm` with `quant_act_i8`'s quantiser on its pass — fragment-order int8
+codes and one f32 scale per row, the grid `gemm_nt_q` reads at `dtype=w4a8`. With `residual` the
+norm is of `residual + x`, stored back; `w_post` normalises `x` before that add and `scalar` (`[1]`)
+multiplies the sum after it, which together are a sandwich-norm model's residual junction
+(`rmsnorm` → `add` → `scale` → `rmsnorm` → `quant_act_i8`). Byte-identical to that chain: every
+intermediate the chain stores is rounded to bf16, and both sums of squares take `rmsnorm`'s partition.
 
 `gemm_nt_q_gated` is the row above pulled into the projection that feeds it: `gemm_nt_q` over a
 `[N, K]` gate_up plane — `N` is the WEIGHT's rows, twice the fused width, gate half first — with
@@ -410,7 +522,7 @@ waiting on the mover's event — a read of weight bytes that may not have arrive
 |---|---|---|
 | `gemm_nt` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
-| `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
+| `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
 | `gemm_nt_q_bias` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`, `b`w, `b_scale`w, `bias`w → `y` |
 
 `nt` is A row-major `[M,K]` times B **transposed** `[N,K]`, giving `[M,N]` — the layout every
@@ -429,9 +541,10 @@ that folds dequantisation into its epilogue still receives them.
 | `attn_dense` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt `max_seqlen`/opt `window`/opt | `q`, `k`, `v`, `cu_seqlens` → `out` |
 | `attn_local_rel` | `M`(range) `head_dim` `n_head` `left` `right` `softcap`:f64 `cu_div`/opt `dtype` | `q`, `k`, `v`, `relk`, `pds`w, `cu_seqlens` → `out` |
 | `kv_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
-| `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `qkv`:inout, `positions` |
-| `rope_table` | `M`(range) `rot` `theta`:f64 `scale`:f64 `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `positions` → `cos_sin` |
+| `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt | `qkv`:inout, `positions` |
+| `rope_table` | `M`(range) `rot` `theta`:f64 `scale`:f64 `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `head_dim`/opt `ladder`/opt | `positions` → `cos_sin` |
 | `qk_norm_rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `eps`:f64 `scale`:f64/opt `mode`/opt `rotary_dim`/opt `wadd`:f64/opt `v_norm`/opt `sections`/opt `comps`/opt | `qkv`:inout, `positions`, `q_w`w, `k_w`w |
+| `qkv_norm_rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `eps`:f64 `scale`:f64/opt `mode`/opt `rotary_dim`/opt `ladder`/opt `wadd`:f64/opt `v_from_k`/opt `dtype` | `q`:inout, `k`:inout, `v`:inout, `positions`, `q_w`w, `k_w`w |
 
 **`attn_local_rel`** is Gemma 4's audio attention: local, with a relative-position term and a
 softcap. Query row `i` of a segment sees the key rows `j` of the same segment with `0 <= i - j <=
@@ -464,6 +577,11 @@ of radius `r` (`|i - j| <= r`) is `window = r + 1`. `q`, `k` and `v` may each be
 `[tokens, heads * head_dim]`, and the second form may be a column slice of a fused projection read
 at that projection's row pitch -- which is how a tower's `[q|k|v]` row reaches it without a copy.
 
+**`qkv_norm_rope`** is the same prologue over SEPARATE `q`, `k` and `v` projections (Gemma 4's text
+attention, three GEMMs): the q and k norms, the unit-gain value norm and the rotary in one dispatch.
+`v_from_k` 1 takes v from the RAW k before the k norm (the k == v global class). The rotary parameters
+are `rope`'s, `ladder` included; byte-identical to `rmsnorm_p` + `rmsnorm` x2 + `rope` x2.
+
 **`qk_norm_rope`'s `v_norm`** set to 1 also RMS-norms every v head of the fused row with a UNIT
 gain and does not rotate it: Gemma 4's value norm, which has no weight to name.
 
@@ -484,6 +602,16 @@ restarts the frequency ladder in each, `theta^(-2j / (2 s_c))` for the run's `j`
 vision tower's 2-D rotary over row and column). With `[M]` positions every component is that one
 position, so `mrope` and `imrope` over a text batch are `neox` exactly.
 
+**`ladder` names the width the base frequency ladder is measured in.** Absent, or `rotary`, the
+exponent divides by `rotary_dim`: a partial rotary is a complete rotation of its own width, and
+every existing model is bit-for-bit unchanged. `head` divides by `head_dim` instead -- the
+**proportional** variant, where the `rotary_dim / 2` frequencies are a prefix of the full-width
+table rather than a table rescaled to the rotated width: at `head_dim 512, rotary_dim 128`,
+frequency `i = 1` wants `theta^(-1 / 256)`, not `theta^(-1 / 64)`. Only the base ladder moves
+(`axial` keeps its per-section ladders), and the tail of the head past `rotary_dim` is untouched
+either way. `rope_table` carries a `head_dim` param for the same reason: its angles must stay
+`rope`'s to the last operation.
+
 **`gemm_nt_bias`'s epilogue** is a linear layer's: the biased product rounded to `y`'s dtype, then
 `act` of it (`none`, `gelu` exact, `gelu_tanh`) rounded, then `res` added and rounded -- each step
 what a separate tensor would hold, so the fused form is the unfused chain to the bit.
@@ -492,6 +620,12 @@ what a separate tensor would hold, so the fused form is the unfused chain to the
 is `[4, M]` (row, column, grid height, grid width), sampled bilinearly with the grid's corners on the
 table's (align_corners), edge taps clamped, the four taps summed in f32 and rounded to `x`'s dtype
 before the add.
+
+**`grid_embed_aa`** is the same addition with SigLIP2's resample: torch's
+`F.interpolate(mode="bilinear", align_corners=False, antialias=True)`. Per axis a triangle filter on
+half-pixel centres, widened by the scale when the grid is smaller than the table, its taps inside the
+table normalised to sum to one; separable, f32, rounded once. A different function from
+`grid_embed`'s, and so a different op rather than a mode a library could ignore.
 
 | op | params | operands |
 |---|---|---|
@@ -560,6 +694,95 @@ nearly cancel the ULP comes out as a few percent and the transcript moves after 
 The kernel reproduces the reference's fold exactly: the widths above the head dim contribute zeros
 and adding 0.0f is exact, so a block sum over 8 wave partials and over 32 are the same number.
 
+## Image generation
+
+The ops a diffusion image generator declares (`rad_declare_generator`, abi/rad_builder.h): a
+single-stream diffusion transformer's adaptive norm and gated residual, the timestep embedding, the
+per-image latent LANES and the flow-matching sampler over them, attention over a cached
+conditioning prefix, and an image decoder's convolution, channel norm, resampling shortcuts and
+pixel output. Each rounds where the reference model materialises a bf16 tensor; the libref
+function says which (libref/ref_gen.cpp).
+
+| op | params | operands |
+|---|---|---|
+| `ln_mod` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `s`, `cu_seqlens` → `y` |
+| `gate_add` | `M`(range) `n` `dtype` | `y`, `g`, `cu_seqlens`, `x`:inout |
+| `ln_mod_quant_fp8` | `M`(range) `n` `eps`:f64 `group` `gated` `dtype` | `y`?, `g`?, `s`, `cu_seqlens`, `x`:inout → `q`, `scale`, `z`? |
+| `timestep_embed` | `M`(range) `n` `scale`:f64 `max_period`:f64 `round`/opt `dtype` | `t` → `y` |
+| `gather_rows2` | `M`(range) `n` `dtype` | `a`, `b`, `idx` → `y` |
+| `lane_gather` | `M`(range) `n` `stride` `dtype` | `src`, `lane`, `cu_seqlens` → `y` |
+| `lane_store` | `M`(range) `n` `stride` `dtype` | `src`, `lane`, `dst`:inout |
+| `randn_lanes` | `M`(range) `n` `stride` `dtype` | `flags`, `seed`, `lane`, `cu_seqlens`, `dst`:inout |
+| `flow_euler` | `M`(range) `n` `stride` `dtype` | `v`, `sigma`, `sigma_next`, `cfg`, `pair`, `lane`, `flags`, `seed`, `cu_seqlens`, `inp_lat`?, `inp_mask`?, `state`:inout, `preview`:inout? |
+| `chan_affine` | `M`(range) `n` `mul` `add` `mode` `dtype` | `x` → `y` |
+| `conv2d_nhwc` | `M`(range) `cin` `cout` `k` `stride` `pad` `up` `dtype` | `x`, `w`w, `b`w → `y` |
+| `l2norm_chan` | `M`(range) `n` `act` `dtype` | `x`, `gamma`w → `y` |
+| `d2s_add` | `M`(range) `cin` `cout` `ft` `dtype` | `x`, `y`:inout |
+| `s2d_avg_add` | `M`(range) `cin` `cout` `ft` `dtype` | `x`, `y`:inout |
+| `to_rgba8` | `M`(range) `n` `dtype` | `x` → `y` |
+| `gelu_tanh` | `M`(range) `n` `dtype` | `x` → `y` |
+| `scatter_add_rows` | `M`(range) `n` `dtype` | `v`, `idx`, `x`:inout |
+| `attn_prefix_self` | `q_len` `head_dim` `gqa` `block_size`/der `causal` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `qk`/opt | `q`, `k`, `v`, `kv_cache`, `block_table`, `seqused`, `cu_seqlens`, `k_descale`?, `v_descale`?, `k_i8`?, `k_scale`? → `out` |
+
+**Sequences and lanes.** `cu_seqlens` partitions the rows into entries (`[n_seq+1]` i32, entry `e`
+owning `[cu[e], cu[e+1])`; it need not start at 0). `ln_mod` and `gate_add` take each row's
+modulation row from `s`/`g`, `[n_seq, >= n]` at its own row pitch -- a column slice of one shared
+modulation projection. A LANE is one image's latent in a per-image state buffer, `stride` rows
+apart: `lane_gather` copies entry `e`'s rows out of lane `lane[e]`, `lane_store` copies one
+source into every listed lane (a repainted picture's latent into each of its images).
+
+- `ln_mod`: `y = bf16(bf16(LN(x)) * bf16(1 + s[seq]))`, a layer norm with no gain and no bias.
+- `gate_add`: `x = bf16(x + bf16(bf16(tanh(g[seq])) * y))`.
+- `ln_mod_quant_fp8`: with `gated` 1, `gate_add` first; then `z = ln_mod(x)` and
+  `(q, scale) = quant_act_fp8(z, group)`, `z` written when bound -- the three in one pass, each
+  rounded as its own store would round it, so the bytes are the three ops'.
+- `timestep_embed`: `[cos | sin]` of `t' * f_i`, `f_i = exp(-ln(max_period) * i / (n/2))` in f32,
+  `t' = scale * t`; with `round` 1, `t' = scale * bf16(bf16(t * scale) / scale)` -- the value
+  diffusers' pipeline hands its transformer. `t` is f32 `[M]`.
+- `gather_rows2`: `y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]`, zeros past either source.
+- `randn_lanes`: for entries whose `flags` carry 1, the lane's rows become the entry's seed's
+  standard-normal stream (abi/rad_philox.h), element `(k, c)` the stream's `k * n + c`. `seed` is
+  `[n_seq, 2]` u32, low word first.
+- `flow_euler`: for every entry with `pair != -2` (an entry that IS a negative conditioning moves
+  no lane), `v' = pair >= 0 ? bf16(neg + bf16(cfg * bf16(v - neg))) : v`, `neg` the paired entry's
+  rows; flag 4 writes `bf16(x - sigma * v')` to the lane's `preview`; then
+  `x' = bf16(x + bf16(bf16(sigma_next - sigma) * v'))`; flag 2 restores the kept region,
+  `x' = bf16(m x' + (1 - m)((1 - sigma_next) src + sigma_next noise))` with `m` the lane's f32
+  `inp_mask` row, `src` its `inp_lat` row and `noise` the seed's stream.
+
+**Images** are `[height, width * channels]`, dense, and the ops read both sizes off the operand
+shapes: an image's size is a request's, and a parameter is fixed at declare.
+
+- `conv2d_nhwc`: `w` is PyTorch's `[cout, cin, k, k]` (a kernel may store it permuted through its
+  layout hook), `b` `[cout]`; `up` 2 reads the input upsampled 2x nearest-neighbour; `pad` `same`
+  is `k/2` zeros a side, `down` is none above and left and one below and right (`ZeroPad2d((0,1,0,1))`
+  before a stride-2 conv). f32 accumulation, the bias added, one rounding.
+- `l2norm_chan`: each pixel's channels to unit L2 (eps 1e-12), times `sqrt(n)`, times `gamma` --
+  three roundings -- then `act` `none` or `silu`.
+- `chan_affine`: `mul` and `add` are space-separated lists of `n` values, each rounded to bf16;
+  `fma` is `bf16(bf16(x * mul) + add)`, `inv` is `bf16(bf16(x - add) / mul)`.
+- `d2s_add` (Wan's DupUp3D on one frame): `y[2r+i, 2c+j, o] += x[r, c, (o F + off + 2i + j) /
+  rep]`, `F = 4 ft`, `off = 4` when `ft` is 2, `rep = cout F / cin`.
+- `s2d_avg_add` (AvgDown3D on one frame): `y` gains the mean of each output channel's group of
+  `cin F / cout` dealt values, a dealt channel being `(c, t, i, j)` at `c F + 4t + 2i + j`; with
+  `ft` 2 the frame `t = 0` is the zero frame the reference pads in, which the mean still counts.
+- `to_rgba8`: `round(clamp(bf16(bf16(clamp(x, -1, 1) / 2) + 0.5), 0, 1) * 255)`, u8 out.
+
+**`attn_prefix_self`** attends over two key sources: entry `s`'s first `seqused[s]` keys in the
+paged cache, all visible, and the pass's own rows `k`/`v` beside `q` (dense, at their own pitch,
+rows indexed as `q`'s), of which row `i` sees `j <= i` with `causal` and all of them without. It
+is an image's latent rows against its conditioning, and one segment of a conditioning against the
+segments before it. `qk` `"i8"` is the int8 score form and takes `k_i8` [tokens, kv_heads *
+head_dim] and `k_scale` [tokens, kv_heads] f32, the own keys as `quant_act_i8g` writes them at
+group `head_dim`; the query and every prefix key are quantised inside the op by the same rule
+(scale `amax/127`, 1 for an all-zero row; code `rint(clamp(x * (1/scale), +-127))`) and a score is
+the exact integer dot product times both scales. `k` is then not read for the own rows.
+
+`qk_norm_rope` takes two more `mode`s for these models: `gptj_blocks` is `blocks` with each
+section's pairs ADJACENT, `(start + 2j, start + 2j + 1)` -- a 3-axis image rotary's complex form
+-- and `imrope` is the interleaved M-RoPE of Qwen3-VL's text attention over NeoX pairs (`rope`'s
+`imrope`), reading three position planes.
+
 ## Mixture of experts
 
 | op | params | operands |
@@ -572,6 +795,7 @@ and adding 0.0f is exact, so a block sum over 8 wave partials and over 32 are th
 | `moe_gather` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`? → `y` |
 | `row_topk` | `M`(range) `N` `R` `vocab_off`/opt `dtype` | `x` → `idx`, `val`, `pairs`? |
 | `row_topk_merge` | `M` `R` `world_size` `dtype` | `gathered` → `idx`, `val` |
+| `pair_argmax` | `M`(range) `n` `dtype` | `pairs` → `idx`, `val`? |
 | `logit_rerank` | `M`(range) `R` `n_vocab` `n_embd` `vocab_off`/opt `dtype` | `x`, `head`w, `idx_in` → `idx`, `val`, `pairs`? |
 
 `row_topk` and `row_topk_merge` are a pair, and the second only means anything with the first's
@@ -586,6 +810,14 @@ its own shard's top-R, and both stages break ties on the lower id, so the result
 over the unsharded plane element for element. A slot a shard could not fill carries id -1 in
 `pairs` and is dropped -- a sentinel rather than a -inf value, because a masked logit takes that
 value legitimately.
+
+`pair_argmax` is the merge at R = 1, for a vocab-sharded draft head that wants each position's
+winner as a proposal: `idx` gets the id of the largest value among a row's `n` gathered pairs,
+ties to the lower id, a negative id skipped, -1 (and -inf in `val`) when nothing is valid --
+written one element a row at the output's own pitch, which is what a block drafter's contiguous
+proposal needs. It is not `row_topk_merge` with R = 1 because a rank still sends R >= 2 pairs: a
+row-interleaved `all_gather` moves whole 16-byte words and one pair is 8 bytes, so `n` is
+`world_size * R` and the op takes the top-1 of all of them.
 
 `logit_rerank` is the second half of a COARSE top-R. A speculative step can afford a cheap draft
 head -- the target verifies every proposal, so a worse draft costs acceptance and never a token --
@@ -834,7 +1066,7 @@ and the third is what needs the token stride carried separately.
 
 | op | params | operands |
 |---|---|---|
-| `all_reduce` | `world_size` `numel`(range) `dtype` `exact` `min_bytes`/opt `hops`/opt | `x`:inout, `y`:out? |
+| `all_reduce` | `world_size` `numel`(range) `dtype` `exact` `min_bytes`/opt `hops`/opt `overlap`/opt | `x`:inout, `y`:out? |
 | `all_gather` | `world_size` `numel` `dtype` `row`/opt | `x` → `y` |
 
 `exact` separates the exact sum from the quantised wire, and a caller has to say which it wants: a
@@ -845,6 +1077,9 @@ libr4d separates one-shot from two-shot, at a width that has both, by message si
 rows start above 524288 elements, which makes that a band edge of the ranged `numel`, so a caller
 states nothing for it. `hops` is a caller's request for one or the other (1 or 2); libref accepts
 and ignores it, and no libr4d row reads it. Every all-reduce kernel serves `y` absent, in place.
+`overlap` 1 says the caller issues the collective on its second lane, beside compute: libr4d then
+serves it with rows whose launch is narrow (8 blocks of 256 threads at two ranks), which compute
+the same bits and leave the CUs to the kernels running beside them; libref ignores it.
 
 libr4d serves these at **2, 3, 4 and 8 ranks**. Two ranks have their own kernels (one flag word a
 block, the rotated 6-bit wire, the fused norm-and-reduce forms). The wide family is one template on
@@ -876,6 +1111,7 @@ by ~1 ULP, which breaks the replicated-state invariant. The build sets it global
 | op | params | operands |
 |---|---|---|
 | `ar_rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
+| `ar_rmsnorm_quant_i8` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt | `y`:inout, `inj`, `h`:inout |
 | `ar_gather_hc_write` | `M`(range) `n` `hc` `top_k` `world_size` `dtype` `act`/opt `wire`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout, `inj`, `h`:inout |
 | `ar_ln_had_quant_i8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
@@ -910,6 +1146,7 @@ form exists, as for `ar_hc_write`.
 | `ngram_ids` | `M`(range) `heads` `ngram` `eos` | `tok`, `state`:inout, `cu`, `mult`w, `vocab_sizes`w, `offsets`w, `cache_idx`?, `has_init`?, `num_accepted`? → `ids`, `ahead_ids`? |
 | `ple_gate` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `gate_eps`:f64/opt | `k`, `q`, `v`, `w_key`w, `w_query`w, `w_conv`w → `gv`, `gvn` |
 | `ple_conv` | `M`(range) `n` `width` `dilation` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `resid`?, `cache_idx`?, `has_init`?, `num_accepted`? → `y` |
+| `causal_conv1d` | `M`(range) `n` `width` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `cache_idx`?, `has_init`?, `num_accepted`? → `y` |
 
 Separate from `gemm_nt` because `lm_head` is its own access class (`RAD_ACCESS_VOCAB`) and because
 the sampler wants to fuse against it: at a 151K vocab and batch 256 the logits are ~77 MiB a step,
@@ -991,6 +1228,24 @@ holds only where the rank holds the WHOLE vocabulary -- `world_size` 1, not mere
 0. **Rank 0 of a vocab-parallel split has offset 0** and legitimately sees ids past its own slice
 on most steps, so a check keyed on the offset alone refuses correct calls. Bounding ids is the
 caller's, and the tokeniser and the sampler both already are.
+
+### `embed_lookup`'s runtime `mult`
+
+`mult` (optional f64, default 1) multiplies the rows that are FOUND: `x[m] = wte[id] * mult`.
+A missed row — negative padding or another rank's token — writes zero, not zero times the scale.
+Absent it is the plain gather the op has always been, which is what keeps every other caller in
+the tree bit-identical.
+
+**Not `wscale`.** `wscale` is the scale `embed_lookup_q`'s LAYOUT quantises with — a property of
+the stored table, read back as the dequant. `mult` is applied AFTER the gather, to the rows that
+come out of it; `embed_lookup_q` takes no `mult` at all, because its rows arrive already scaled by
+the table's own dequant.
+
+**Why it exists**: Gemma 4 scales its embedding by `sqrt(n_embd)` at the lookup — the reference's
+`build_inp_embd` and HF's `Gemma4TextScaledWordEmbedding` both do it there, and the checkpoint's
+table is plain. Baking it into the table instead would untie it from the head, which the model
+ties and which the checkpoint stores twice; scaling the lookup leaves the table and the head the
+same tensor the weights loader already maps.
 
 ### `embed_lookup_q`, the n-gram gather
 
@@ -1171,6 +1426,16 @@ it takes the union of the two contracts instead: `has_init` is prefill's questio
 
 The residual add is folded in because the reference is `gv + silu(conv(gvn))` and the two tensors
 are both `[M, hc*n]` — 10240 wide here. `resid` absent leaves the plain convolution.
+
+### `causal_conv1d`: `ple_conv` without the PLE
+
+    y[t] = sum_j w[c][j] * x[t - (width-1-j)]
+
+LFM2's short convolution: depthwise, causal, undilated, with no activation and no residual — the
+gates around it are separate `mul`s in the architecture. The window and its three optional operands
+are `ple_conv`'s at dilation one, so an architecture issues it the same way, once over its decode
+rows with `num_accepted` and once over its prefill rows without. libr4d, libref and libavx each
+serve both ops from one implementation.
 
 ## Sampling
 

@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include "json_partial.h"
+#include "systemone.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -136,6 +137,9 @@ void Server::register_routes() {
     router_.post("/v1/chat/completions", [this](const HttpRequest& q) { return handle_chat(q); });
     router_.post("/v1/completions",      [this](const HttpRequest& q) { return handle_completion(q); });
     router_.post("/v1/embeddings",       [this](const HttpRequest& q) { return handle_embeddings(q); });
+    router_.post("/v1/images/generations", [this](const HttpRequest& q) { return handle_images(q, false); });
+    router_.post("/v1/images/edits",     [this](const HttpRequest& q) { return handle_images(q, true); });
+    router_.post("/v1/systemone",        [this](const HttpRequest& q) { return handle_systemone(q); });
     router_.get ("/v1/models",           [this](const HttpRequest& q) { return handle_models(q); });
     router_.get ("/v1/models/:id",       [this](const HttpRequest& q) { return handle_models(q); });
     /* THE SAME ROUTES WITHOUT /v1, as llama-server answers them: a client configured with the
@@ -147,6 +151,8 @@ void Server::register_routes() {
     router_.post("/completions",         [this](const HttpRequest& q) { return handle_native_completion(q); });
     router_.post("/infill",              [this](const HttpRequest& q) { return handle_infill(q); });
     router_.post("/embeddings",          [this](const HttpRequest& q) { return handle_embeddings(q); });
+    router_.post("/images/generations",  [this](const HttpRequest& q) { return handle_images(q, false); });
+    router_.post("/images/edits",        [this](const HttpRequest& q) { return handle_images(q, true); });
     router_.get ("/models",              [this](const HttpRequest& q) { return handle_models(q); });
     /* llama-server's: the prompt a chat request renders to, and how many tokens it is. */
     router_.post("/apply-template",      [this](const HttpRequest& q) { return handle_apply_template(q); });
@@ -175,6 +181,7 @@ void Server::register_routes() {
     router_.get ("/version",             [this](const HttpRequest& q) { return handle_version(q); });
     router_.get ("/server_info",         [this](const HttpRequest& q) { return handle_server_info(q); });
     router_.get ("/props",               [this](const HttpRequest& q) { return handle_props(q); });
+    router_.get ("/diagnostics",         [this](const HttpRequest& q) { return handle_diagnostics(q); });
 
     router_.post("/tokenize",            [this](const HttpRequest& q) { return handle_tokenize(q); });
     router_.post("/detokenize",          [this](const HttpRequest& q) { return handle_detokenize(q); });
@@ -632,8 +639,9 @@ UsageOut Server::usage_of(const OaiRequest& r, const std::vector<Generation>& ge
 
 /* WHERE THE REQUEST'S TIME WENT, from its sinks: one for a choice's final chunk, all of them for
  * the request. Every time is moved onto one clock first -- each sink counts from its own
- * construction. See TimingsOut for what each field means. */
-TimingsOut Server::timings_of(const Sink* const* sinks, size_t n) {
+ * construction, and `received_ns` (the body's arrival, -1 when unknown) is on that clock already.
+ * See TimingsOut for what each field means. */
+TimingsOut Server::timings_of(const Sink* const* sinks, size_t n, int64_t received_ns) {
     TimingsOut t;
     int64_t admit = INT64_MAX, first_lo = INT64_MAX, first_hi = INT64_MIN, last = INT64_MIN;
     bool admitted = true;
@@ -659,14 +667,18 @@ TimingsOut Server::timings_of(const Sink* const* sinks, size_t n) {
     if (!t.valid) return t;
     if (admitted) t.prompt_ms = (double)(first_hi - admit) * 1e-6;
     t.predicted_ms = (double)(last - first_lo) * 1e-6;
+    if (received_ns >= 0) {
+        t.ttft_ms  = (double)(first_lo - received_ns) * 1e-6;
+        t.total_ms = (double)(last - received_ns) * 1e-6;
+    }
     return t;
 }
 
-TimingsOut Server::timings_of(const std::vector<Generation>& gens) {
+TimingsOut Server::timings_of(const std::vector<Generation>& gens, int64_t received_ns) {
     std::vector<const Sink*> v;
     v.reserve(gens.size());
     for (const auto& g : gens) v.push_back(g.sink.get());
-    return timings_of(v.data(), v.size());
+    return timings_of(v.data(), v.size(), received_ns);
 }
 
 /* ------------------------------------------------------------------ metrics bookkeeping */
@@ -719,7 +731,7 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
     /* THE OTHER HALF OF THE REQUEST LOG. The same figures /metrics aggregates, for this one
      * request: how it ended, what the prefix cache spared, the reasoning share when the parser
      * knows it, time to first token, the decode rate after it, and the whole. */
-    const TimingsOut t = timings_of(gens);
+    const TimingsOut t = timings_of(gens, r.t_received_ns);
     const UsageOut u = usage_of(r, gens);
     const double rate = (decode > 0.0 && n_gen > 1) ? (double)(n_gen - 1) / decode : -1.0;
     char reason[32] = "";
@@ -737,6 +749,7 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
 /* ------------------------------------------------------------------ non-streaming */
 
 HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) {
+    r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
     ApiError err;
     if (submit_all(r, &gens, &err) < 0) {
@@ -843,7 +856,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     retire(gens);
     release(r.n_choices());
 
-    const TimingsOut timings = timings_of(gens);
+    const TimingsOut timings = timings_of(gens, r.t_received_ns);
     if (r.shape == ApiShape::LlamaNative) {
         /* llama-server answers one result, and an array of them for several prompts. */
         json res = json::array();
@@ -915,7 +928,7 @@ static const char* native_stop_type(Finish f) {
  * in the chunks before it. */
 json Server::native_result(const OaiRequest& r, const Generation& g, const std::string& content) {
     const Sink* one = g.sink.get();
-    const TimingsOut t = timings_of(&one, 1);
+    const TimingsOut t = timings_of(&one, 1, r.t_received_ns);
     const int64_t n_prompt = (int64_t)r.prompts[(size_t)g.prompt_index].tokens.size();
     nlohmann::ordered_json o;
     o["index"]   = g.index;
@@ -1011,6 +1024,7 @@ static std::string progress_chunk(const OaiRequest& r, int index, const Sink& s)
 }
 
 HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r) {
+    r.t_received_ns = req.t_received_ns;
     auto st = std::make_shared<StreamState>();
     st->r = r;
     st->peer_closed = req.closed;
@@ -1118,7 +1132,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             TimingsOut now;
             if (st->r.timings_per_token) {
                 const Sink* one = g.sink.get();
-                now = timings_of(&one, 1);
+                now = timings_of(&one, 1, st->r.t_received_ns);
                 if (g.delta) g.delta->set_timings(now);
             }
             if (st->r.endpoint == Endpoint::Chat) {
@@ -1169,7 +1183,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                 /* EACH CHOICE'S OWN TIMINGS ON ITS FINAL CHUNK, so a client that asked for no
                  * usage chunk still has them, as llama.cpp sends them. */
                 const Sink* one = g.sink.get();
-                const TimingsOut gt = timings_of(&one, 1);
+                const TimingsOut gt = timings_of(&one, 1, st->r.t_received_ns);
                 /* A failed generation cannot become a non-200 -- the headers left long ago -- so
                  * it travels as an error event in the stream. Silence would look like a normal
                  * end of stream and the client would use a truncated answer. */
@@ -1209,7 +1223,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
              * prompt and one total, so emitting it per generation would count the prompt n times
              * and interleave usage between the choices' final chunks. */
             if (st->r.include_usage) {
-                const TimingsOut t = timings_of(st->gens);
+                const TimingsOut t = timings_of(st->gens, st->r.t_received_ns);
                 out += st->r.endpoint == Endpoint::Chat ? chat_usage_chunk(st->r, u, t)
                                                         : text_usage_chunk(st->r, u, t);
             }
@@ -1257,6 +1271,11 @@ HttpResponse Server::handle_chat(const HttpRequest& req) {
     if (opt_.embedding_model)
         return error_response(err_not_implemented("this is an embedding model: it serves "
                                                   "/v1/embeddings and generates no text"),
+                              req.peer);
+    if (opt_.image_model)
+        return error_response(err_not_implemented("this is an image model: it serves "
+                                                  "/v1/images/generations and /v1/images/edits "
+                                                  "and generates no text"),
                               req.peer);
 
     OaiRequest r;
@@ -1319,6 +1338,11 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
         return error_response(err_not_implemented("this is an embedding model: it serves "
                                                   "/v1/embeddings and generates no text"),
                               req.peer, ApiShape::Anthropic);
+    if (opt_.image_model)
+        return error_response(err_not_implemented("this is an image model: it serves "
+                                                  "/v1/images/generations and /v1/images/edits "
+                                                  "and generates no text"),
+                              req.peer, ApiShape::Anthropic);
     std::string chat, label;
     ApiError err;
     OaiRequest r;
@@ -1352,6 +1376,11 @@ HttpResponse Server::handle_native_completion(const HttpRequest& req) {
     if (opt_.embedding_model)
         return error_response(err_not_implemented("this is an embedding model: it serves "
                                                   "/v1/embeddings and generates no text"),
+                              req.peer);
+    if (opt_.image_model)
+        return error_response(err_not_implemented("this is an image model: it serves "
+                                                  "/v1/images/generations and /v1/images/edits "
+                                                  "and generates no text"),
                               req.peer);
     OaiRequest r;
     ApiError err;
@@ -1515,6 +1544,11 @@ HttpResponse Server::handle_responses(const HttpRequest& req) {
         return error_response(err_not_implemented("this is an embedding model: it serves "
                                                   "/v1/embeddings and generates no text"),
                               req.peer);
+    if (opt_.image_model)
+        return error_response(err_not_implemented("this is an image model: it serves "
+                                                  "/v1/images/generations and /v1/images/edits "
+                                                  "and generates no text"),
+                              req.peer);
     std::string chat, echo;
     ApiError err;
     OaiRequest r;
@@ -1568,6 +1602,11 @@ HttpResponse Server::handle_completion(const HttpRequest& req) {
         return error_response(err_not_implemented("this is an embedding model: it serves "
                                                   "/v1/embeddings and generates no text"),
                               req.peer);
+    if (opt_.image_model)
+        return error_response(err_not_implemented("this is an image model: it serves "
+                                                  "/v1/images/generations and /v1/images/edits "
+                                                  "and generates no text"),
+                              req.peer);
 
     OaiRequest r;
     ApiError err;
@@ -1592,7 +1631,9 @@ HttpResponse Server::handle_embeddings(const HttpRequest& req) {
                               req.peer);
     if (!deps_.embed)
         return error_response(err_not_implemented(
-            "/v1/embeddings requires an embedding model; this one generates text"), req.peer);
+            opt_.image_model ? "/v1/embeddings requires an embedding model; this one makes images"
+                             : "/v1/embeddings requires an embedding model; this one generates "
+                               "text"), req.peer);
 
     OaiRequest r;
     ApiError err;
@@ -1721,6 +1762,158 @@ HttpResponse Server::handle_embeddings(const HttpRequest& req) {
     release(n_in);
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, embeddings_body(r, vecs, u));
+}
+
+/* /v1/systemone (systemone.h): one request a question, each reading its answer's candidates at
+ * the prompt's last position (Request::token_scores) and sampling one token nobody reads.
+ *
+ * SEVERAL QUESTIONS SHARE THE STATE THEY ARE ASKED OVER, and it is read once. The first question
+ * runs alone and leaves the state at the end of that shared head in the prefix cache -- its
+ * attention blocks, and a checkpoint of the convolutions there (Request::checkpoint_at) -- and the
+ * rest are submitted together once it has finished, each starting from that head and computing
+ * only its own tail. d1's own runner shares the head the same way, as one batched tree. */
+HttpResponse Server::handle_systemone(const HttpRequest& req) {
+    if (!deps_.sched || !deps_.tok)
+        return error_response(err_not_implemented("the server has no engine attached"), req.peer);
+    if (opt_.decision_type != "d1")
+        return error_response(err_not_implemented(
+            "/v1/systemone serves a decision model; this container does not declare one "
+            "(convert d1 with --set decision.type=d1)"), req.peer);
+
+    DecisionRequest r;
+    ApiError err;
+    if (parse_decision_request(req.body, odeps_, lim_, opt_.model_id, &r, &err) < 0)
+        return error_response(err, req.peer);
+
+    sweep_abandoned();
+    const int n = (int)r.questions.size();
+    if (!admit(n)) {
+        metrics_.observe_rejected();
+        return error_response(err_overloaded(
+            "the admission queue is full; retry after " + std::to_string(opt_.retry_after_s) +
+            "s. The server refuses rather than queueing without bound"), req.peer);
+    }
+    RAD_INFO("systemone admitted%s questions=%d prompt=%lld tok", from_peer(req.peer).c_str(), n,
+             (long long)r.input_tokens);
+
+    std::vector<Generation> gens;
+    std::vector<Request> rqs;
+    std::vector<std::shared_ptr<TokenScores>> scores;
+    for (int i = 0; i < n; ++i) {
+        Generation g;
+        g.index = i;
+        g.sink = std::make_shared<Sink>(16);
+        auto ts = std::make_shared<TokenScores>();
+        ts->tokens = r.questions[(size_t)i].candidates;
+        Request rq;
+        rq.prompt = r.questions[(size_t)i].tokens;
+        rq.media = r.media;
+        rq.token_scores = ts;
+        rq.max_tokens = 1;
+        rq.sp.temp = 0.0f;
+        rq.sink = g.sink.get();
+        if (i == 0 && n > 1) rq.checkpoint_at = r.trunk;
+        rqs.push_back(std::move(rq));
+        gens.push_back(std::move(g));
+        scores.push_back(std::move(ts));
+    }
+    /* The questions handed to the scheduler so far: an early exit retires those and drops the
+     * rest, whose sinks nothing will ever finish. */
+    size_t submitted = 0;
+    auto fail = [&](const std::string& why) {
+        gens.resize(submitted);
+        retire(gens);
+        release(n);
+        ApiError e;
+        e.status = 500;
+        e.type = "internal_server_error";
+        e.message = why;
+        return error_response(e, req.peer);
+    };
+
+    /* Questions [first, last) submitted together and waited for. A non-null response is the
+     * call's answer already: the scheduler refused one, the client left, or the server stops. */
+    std::unique_ptr<HttpResponse> early;
+    auto run = [&](int first, int last) {
+        std::vector<Request> part(std::make_move_iterator(rqs.begin() + first),
+                                  std::make_move_iterator(rqs.begin() + last));
+        std::vector<uint64_t> ids;
+        deps_.sched->submit_all(part, &ids);
+        submitted = (size_t)last;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            Generation& g = gens[(size_t)first + k];
+            g.id = ids[k];
+            g.sink->id = ids[k];
+            if (!ids[k]) {
+                early = std::make_unique<HttpResponse>(
+                    fail("the scheduler refused question " + r.questions[(size_t)first + k].name));
+                return;
+            }
+        }
+        for (;;) {
+            bool all = true;
+            for (int i = first; i < last; ++i) {
+                Generation& g = gens[(size_t)i];
+                if (!g.closed && g.sink->done()) { g.closed = true; g.finish = g.sink->finish_reason(); }
+                all = all && g.closed;
+            }
+            if (all) return;
+            if (req.peer_gone()) {
+                gens.resize(submitted);
+                cancel_all(gens, true);
+                retire(gens);
+                release(n);
+                metrics_.observe_http(499);
+                early = std::make_unique<HttpResponse>(
+                    HttpResponse::text(499, "client closed request\n"));
+                return;
+            }
+            if (stopping_.load()) {
+                gens.resize(submitted);
+                cancel_all(gens, false);
+                retire(gens);
+                release(n);
+                early = std::make_unique<HttpResponse>(
+                    error_response(err_overloaded("the server is shutting down"), req.peer));
+                return;
+            }
+            for (int i = first; i < last; ++i)
+                if (!gens[(size_t)i].closed) { gens[(size_t)i].sink->wait(); break; }
+        }
+    };
+    run(0, 1);
+    if (early) return std::move(*early);
+    /* A first question that failed fails the call; the rest would only repeat it. */
+    if (gens[0].finish == Finish::Error || gens[0].finish == Finish::Cancelled)
+        return fail(gens[0].finish == Finish::Error ? engine_failure(*gens[0].sink)
+                                                    : "the engine cancelled question " +
+                                                          r.questions[0].name);
+    if (n > 1) {
+        run(1, n);
+        if (early) return std::move(*early);
+    }
+
+    json answers = json::object();
+    for (size_t i = 0; i < gens.size(); ++i) {
+        const Generation& g = gens[i];
+        if (g.finish == Finish::Error || g.finish == Finish::Cancelled)
+            return fail(g.finish == Finish::Error ? engine_failure(*g.sink)
+                                                  : "the engine cancelled question " +
+                                                        r.questions[i].name);
+        json a;
+        if (decision_answer(r.questions[i], scores[i]->logits, &a, &err) < 0) {
+            retire(gens);
+            release(n);
+            return error_response(err, req.peer);
+        }
+        answers[r.questions[i].name] = std::move(a);
+    }
+    retire(gens);
+    release(n);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
 }
 
 HttpResponse Server::handle_models(const HttpRequest& req) {

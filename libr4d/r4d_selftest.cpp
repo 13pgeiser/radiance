@@ -393,6 +393,7 @@ static void cross_check(const Plugin& pl) {
 
     /* The libr4d orderings the integer priority has to preserve. */
     int p_ts = -1, p_os = -1, p_dec = -1, p_pre = -1, p_m16 = -1, p_m64 = -1, p_bt = -1;
+    int p_g2dec = -1, p_g2pre = -1, p_g2win = -1;
     for (int k = 0; k < nk; ++k) {
         const RadKernelInfo* r = pl.kernel_at(k);
         if (!std::strcmp(r->name, "ar_twoshot_4rank_exact")) p_ts = r->priority;
@@ -402,16 +403,24 @@ static void cross_check(const Plugin& pl) {
         if (!std::strcmp(r->name, "gemm_bf16_nt_m16")) p_m16 = r->priority;
         if (!std::strcmp(r->name, "gemm_bf16_nt_m64")) p_m64 = r->priority;
         if (!std::strcmp(r->name, "gemm_bf16_nt_tiled")) p_bt = r->priority;
+        if (!std::strcmp(r->name, "attn_decode_h256_gqa2_fp8kv"))  p_g2dec = r->priority;
+        if (!std::strcmp(r->name, "attn_prefill_h256_gqa2_fp8kv")) p_g2pre = r->priority;
+        if (!std::strcmp(r->name, "attn_window_h256_gqa2_fp8kv"))  p_g2win = r->priority;
     }
     ok("two-shot all-reduce outranks one-shot (libr4d row order)", p_ts > p_os && p_ts > 0);
     ok("paged decode outranks paged prefill in the shared band", p_dec > p_pre && p_dec > 0);
     ok("gemm_bf16_nt_m16 outranks _m64 (libr4d row order, see the ladder)", p_m16 > p_m64);
     ok("gemm_bf16_nt_tiled outranks _m64 and not _m16 (M > 64 is its band)",
        p_bt > p_m64 && p_bt < p_m16);
+    ok("the h256/gqa2 legs outrank the windowed kernel in both their bands",
+       p_g2win > 0 && p_g2dec > p_g2win && p_g2pre > p_g2win);
     std::printf("\n");
 }
 
 /* ================================================================== the device phase */
+/* --cold MIB: bytes read through the caches before every timed launch; see st_time_us. */
+static int64_t g_cold = 0;
+
 #ifdef RAD_HAVE_HIP
 
 /* EVERY hipError_t IN THIS FILE IS CHECKED, and that is not pedantry about a `nodiscard`. A
@@ -463,6 +472,63 @@ static void* dalloc(size_t bytes) {
     st_memset(p, 0, bytes);
     g_allocs.push_back(p);
     return p;
+}
+
+/* ---- THE TIMED WINDOW, WARM OR COLD (--cold MIB).
+ *
+ * Warm, a perf mode launches `iters` times back to back on one set of operands, so a weight that
+ * fits in L2 (8 MiB here) or the last-level cache (64 MiB) is read from cache after the first
+ * launch: --perfmoe's whole expert set times at ten thousand GB/s "of weight", sixteen times what
+ * the part's DRAM delivers. The engine streams its weights cold every step, and a change in how a
+ * kernel waits on memory can look free warm and cost microseconds there.
+ *
+ * Cold, every launch is preceded by a read of g_cold bytes through the hierarchy and timed alone
+ * between two events, and the median launch is the figure. The read is device copies into one
+ * kColdChunk destination: copied in full, the span would leave that many dirty lines for the
+ * timed launch to write back, which inflates exactly the bandwidth-bound kernels this mode is for.
+ * The flush buffers are allocated outside dalloc because dfree_all runs between shapes. */
+constexpr int64_t kColdChunk = 4ll << 20;
+
+template <class F>
+static double st_time_us(F&& launch, int iters, hipStream_t s) {
+    if (iters <= 0) return 0.0;
+    if (g_cold <= 0) {
+        hipEvent_t e0, e1;
+        st_ev_create(&e0); st_ev_create(&e1);
+        st_ev_record(e0, s);
+        for (int i = 0; i < iters; ++i) launch(i);
+        st_ev_record(e1, s);
+        st_ev_sync(e1);
+        float ms = 0.0f;
+        st_ev_elapsed(&ms, e0, e1);
+        st_ev_destroy(e0); st_ev_destroy(e1);
+        return (double)ms * 1000.0 / iters;
+    }
+    static void* src = nullptr;
+    static void* dst = nullptr;
+    if (!src && (hipMalloc(&src, (size_t)g_cold) != hipSuccess ||
+                 hipMalloc(&dst, (size_t)std::min(g_cold, kColdChunk)) != hipSuccess)) {
+        std::printf("--cold: no %lld MiB of device memory for the flush\n",
+                    (long long)(g_cold >> 20));
+        std::exit(1);
+    }
+    std::vector<hipEvent_t> ev(2 * (size_t)iters);
+    for (hipEvent_t& e : ev) st_ev_create(&e);
+    for (int i = 0; i < iters; ++i) {
+        for (int64_t off = 0; off < g_cold; off += kColdChunk)
+            hip_ck(hipMemcpyAsync(dst, (const char*)src + off,
+                                  (size_t)std::min(kColdChunk, g_cold - off),
+                                  hipMemcpyDeviceToDevice, s), "hipMemcpyAsync", __LINE__);
+        st_ev_record(ev[2 * (size_t)i], s);
+        launch(i);
+        st_ev_record(ev[2 * (size_t)i + 1], s);
+    }
+    st_ev_sync(ev.back());
+    std::vector<float> t((size_t)iters);
+    for (int i = 0; i < iters; ++i) st_ev_elapsed(&t[(size_t)i], ev[2 * (size_t)i], ev[2 * (size_t)i + 1]);
+    for (hipEvent_t e : ev) st_ev_destroy(e);
+    std::sort(t.begin(), t.end());
+    return (double)t[t.size() / 2] * 1000.0;
 }
 
 static void dfree_all() {
@@ -711,7 +777,7 @@ static const RadKernelInfo* find(const Plugin& pl, const char* name) {
 /* ------------------------------------------------------------------ per-family smoke tests */
 
 static void attn_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
-                      int64_t q_len, const char* kv_dtype, int prefill) {
+                      int64_t q_len, const char* kv_dtype, int prefill, int window = 0) {
     if (!sel(name)) return;
     const RadKernelInfo* r = find(pl, name);
     if (!r) { ok(name, false, "row absent"); return; }
@@ -743,7 +809,7 @@ static void attn_case(const Plugin& pl, const char* name, int64_t head_dim, int6
     absent(ts[6]);
     std::vector<RadParam> ps = {
         PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa), PI("block_size", bs),
-        PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
+        PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
     };
     (void)prefill;
     run_case(r, ts, ps);
@@ -824,6 +890,186 @@ static float h_e4m3(uint8_t b) {
     return sign * (1.0f + (float)mn / 8.0f) * std::ldexp(1.0f, (int)ex - 7);
 }
 
+/* Two avalanche-random values for the numeric attention check: a bounded bf16 in [-1, 1] and an
+ * e4m3 code, each a function of its index so a wrong pitch or lane map reads unrelated numbers. */
+static uint16_t st_rand_bf16(uint32_t i) {
+    const uint32_t x = st_mix32(i);
+    const float f = ((x & 0x00ffffffu) / 16777215.0f) * 2.0f - 1.0f;
+    return h_to_bf16(f);
+}
+static uint8_t st_rand_e4m3(uint32_t i) {
+    const uint32_t x = st_mix32(i + 0x9e3779b9u);
+    /* Bounded to [-1, 1] (the positive magnitudes below), mirroring st_rand_bf16. The full e4m3
+     * range (up to 448) makes the attention scores reach ~448*head_dim/sqrt(head_dim), so the
+     * softmax dominates by e^score and a 1-ulp difference between the device's v_cvt_f32_fp8 and
+     * this software h_e4m3 flips the max into a large output error; bounded, the scores stay ~22
+     * (the passing bf16 path) and the comparison is stable. */
+    static const uint8_t mag[] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,   /* subnormal, 0 .. 7/64 */
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,   /* exp 4, 0.125 .. 0.234375 */
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,   /* exp 5, 0.25 .. 0.46875 */
+        0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,   /* exp 6, 0.5 .. 0.9375 */
+        0x38,                                             /* exp 7, 1.0 */
+    };
+    const uint8_t m = mag[(x >> 1) % (sizeof mag / sizeof mag[0])];
+    return (uint8_t)(m | (((x >> 8) & 1u) << 7));
+}
+
+/* The inline paged-attention oracle: a port of ref_attn_paged (libref/ref_attn.cpp) for the
+ * uniform batch, bf16 q, fp8-e4m3 or bf16 k/v, f32 descales. The selftest does not link libref,
+ * so the reference the kbench byte-equality uses is carried here; the mask, the two-pass softmax
+ * and the k/v dequant are the same, so a wrong kernel fails the comparison. One (row, head) at a
+ * time: `i` is the query's position within its sequence's query, and `pos = ctx - qlen + i`. */
+static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8,
+                            int64_t head_dim, int64_t kv_heads, int64_t block_size, int64_t kh,
+                            const int* block_table, int64_t max_blocks, int ctx,
+                            float kds, float vds, int causal, int window, float scale,
+                            int64_t qlen, int64_t i, float* out) {
+    const int ew = kv_is_fp8 ? 1 : 2;
+    const int64_t pos = ctx - qlen + i;
+    const int64_t sb = kv_heads * block_size * 2 * head_dim;
+    const int64_t sh = block_size * 2 * head_dim;
+    const int64_t so = 2 * head_dim;
+    const auto kslot = [&](int64_t blk, int64_t slot, int64_t d) {
+        const uint8_t* p = kv + (blk * sb + kh * sh + slot * so + d) * ew;
+        return kv_is_fp8 ? h_e4m3(p[0]) : h_bf16(*(const uint16_t*)p);
+    };
+    const auto vslot = [&](int64_t blk, int64_t slot, int64_t d) {
+        const uint8_t* p = kv + (blk * sb + kh * sh + slot * so + head_dim + d) * ew;
+        return kv_is_fp8 ? h_e4m3(p[0]) : h_bf16(*(const uint16_t*)p);
+    };
+    const auto visible = [&](int64_t j) {
+        if (causal ? (j > pos) : (j >= ctx)) return false;
+        if (window > 0) { const int64_t d = pos - j;
+            if (causal ? (d >= window) : (d >= window || d <= -window)) return false; }
+        return true;
+    };
+    float mx = -INFINITY;
+    for (int64_t j = 0; j < ctx; ++j) {
+        if (!visible(j)) continue;
+        if (j / block_size >= max_blocks) break;
+        int blk = block_table[j / block_size];
+        if (blk < 0) continue;
+        float dot = 0.0f;
+        for (int64_t d = 0; d < head_dim; ++d) dot += h_bf16(qh[d]) * (kslot(blk, j % block_size, d) * kds);
+        dot *= scale;
+        if (dot > mx) mx = dot;
+    }
+    if (mx == -INFINITY) { for (int64_t d = 0; d < head_dim; ++d) out[d] = 0.0f; return; }
+    float sum = 0.0f;
+    for (int64_t d = 0; d < head_dim; ++d) out[d] = 0.0f;
+    for (int64_t j = 0; j < ctx; ++j) {
+        if (!visible(j)) continue;
+        if (j / block_size >= max_blocks) break;
+        int blk = block_table[j / block_size];
+        if (blk < 0) continue;
+        float dot = 0.0f;
+        for (int64_t d = 0; d < head_dim; ++d) dot += h_bf16(qh[d]) * (kslot(blk, j % block_size, d) * kds);
+        const float w = std::exp(dot * scale - mx);
+        sum += w;
+        for (int64_t d = 0; d < head_dim; ++d) out[d] += w * (vslot(blk, j % block_size, d) * vds);
+    }
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int64_t d = 0; d < head_dim; ++d) out[d] *= inv;
+}
+
+/* The numeric attention check: fill q and the paged k/v with avalanche-random data, run the row,
+ * and compare the bf16 output against the inline oracle above. The launch smoke (attn_case) proves
+ * the kernel starts; this proves it computes. A negative control corrupts a share of the reference
+ * and requires the comparison to FAIL -- the proof the check has teeth. */
+static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
+                              int64_t q_len, const char* kv_dtype, int window, int64_t ctx = 64) {
+    if (!sel(name)) return;
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok(name, false, "row absent"); return; }
+    const int64_t seqs = 1, kv_heads = 2, bs = 16;
+    const int64_t q_heads = kv_heads * gqa;
+    const int64_t max_blocks = ctx / bs;
+    const int64_t total_q = seqs * q_len;
+    const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
+    const uint32_t kvdt = kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const int ew = kv_is_fp8 ? 1 : 2;
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+
+    std::vector<uint16_t> qh((size_t)total_q * q_heads * head_dim);
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i);
+    const int64_t nelem = max_blocks * kv_heads * bs * 2 * head_dim;
+    std::vector<uint8_t> kv((size_t)nelem * ew);
+    for (int64_t e = 0; e < nelem; ++e) {
+        const size_t bo = (size_t)e * ew;
+        if (kv_is_fp8) kv[bo] = st_rand_e4m3(e);
+        else { const uint16_t h = st_rand_bf16(e); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+    }
+    const std::vector<int32_t> bt = iota_i32(max_blocks);
+
+    void* d_q  = dalloc((size_t)total_q * q_heads * head_dim * 2);
+    st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+    void* d_kv = dalloc(kv.size());
+    st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
+    void* d_out = dalloc((size_t)total_q * q_heads * head_dim * 2);
+
+    std::vector<RadTensor> ts = {
+        T(d_q,   RAD_BF16, { total_q, q_heads, head_dim }),
+        T(d_kv,  kvdt,     { max_blocks, kv_heads, bs, 2 * head_dim }),
+        TI32({ seqs, max_blocks }, bt),
+        TI32({ seqs }, rep_i32(seqs, (int32_t)ctx)),
+        TF32({ seqs, kv_heads }, 1.0f),
+        TF32({ seqs, kv_heads }, 1.0f),
+        T(nullptr, RAD_I32,  { seqs + 1 }),
+        T(d_out, RAD_BF16, { total_q, q_heads, head_dim }),
+    };
+    if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
+    absent(ts[6]);
+    std::vector<RadParam> ps = {
+        PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa), PI("block_size", bs),
+        PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
+    };
+    run_case(r, ts, ps);
+
+    std::vector<uint16_t> oh((size_t)total_q * q_heads * head_dim);
+    st_memcpy(oh.data(), d_out, oh.size() * 2, hipMemcpyDeviceToHost);
+
+    const float abs_tol = 1e-3f, rel_tol = 2e-2f;
+    std::vector<float> oref((size_t)total_q * q_heads * head_dim);
+    float max_err = 0.0f; int nbad = 0;
+    for (int64_t tok = 0; tok < total_q; ++tok)
+      for (int64_t h = 0; h < q_heads; ++h) {
+        const int64_t kh = h / gqa;
+        float o[512];
+        attn_oracle_one(&qh[(tok * q_heads + h) * head_dim], kv.data(), kv_is_fp8,
+                        head_dim, kv_heads, bs, kh, bt.data(), max_blocks, ctx,
+                        1.0f, 1.0f, 1, window, scale, q_len, tok, o);
+        for (int64_t d = 0; d < head_dim; ++d) {
+            const size_t idx = (size_t)(tok * q_heads + h) * head_dim + d;
+            oref[idx] = o[d];
+            const float got = h_bf16(oh[idx]);
+            const float diff = std::fabs(got - o[d]);
+            if (diff > abs_tol + rel_tol * std::fabs(o[d])) ++nbad;
+            if (diff > max_err) max_err = diff;
+        }
+    }
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s numeric", name);
+    ok(nm, nbad == 0,
+       fmt("max_err=%.5g bad=%d/%d", max_err, nbad, (int)oref.size()));
+
+    /* Negative control: corrupt a share of the reference and require the comparison to FAIL -- the
+     * proof the check has teeth, since a broken (always-passing) comparison would flag nothing. */
+    for (size_t idx = 0; idx < oref.size(); ++idx)
+        if ((idx & 7) == 0) oref[idx] += 0.5f;
+    float nmax = 0.0f; int nbadc = 0;
+    for (size_t idx = 0; idx < oref.size(); ++idx) {
+        const float got = h_bf16(oh[idx]);
+        const float diff = std::fabs(got - oref[idx]);
+        if (diff > abs_tol + rel_tol * std::fabs(oref[idx])) ++nbadc;
+        if (diff > nmax) nmax = diff;
+    }
+    std::snprintf(nm, sizeof nm, "%s numeric-negctl", name);
+    ok(nm, nbadc > 0,
+       fmt("corrupted ref must fail: max_err=%.5g bad=%d", nmax, nbadc));
+}
+
+
 /* ================================================================== a weight's canonical planes
  *
  * A container holds a weight as the planes of its encoding, row-major (spec §4.1), and a kernel's
@@ -864,6 +1110,42 @@ struct Planes {
         }
     }
 };
+
+/* gemm_nt_q's `pb1`/`pb2` over N rows (ParoQuant): rows [0, e1), [e1, e2), [e2, N) meet copies 0, 1,
+ * 2 of the activation, side by side in a row; `parts` is how many copies there are. 0 leaves a
+ * bound out, as the kernels read it. */
+struct PartCut {
+    int64_t e1, e2;
+    int     parts;
+    PartCut(int64_t N, int64_t pb1, int64_t pb2)
+        : e1(pb1 > 0 ? std::min(pb1, N) : N),
+          e2(pb2 > 0 ? std::max(e1, std::min(pb2, N)) : N),
+          parts(e2 < N ? 3 : (e1 < N ? 2 : 1)) {}
+    int part_of(int64_t n) const { return (int)(n >= e1) + (int)(n >= e2); }
+};
+
+/* An ASYMMETRIC grid's planes for a [N, K] weight: `bits`-bit codes (a bit stream along K), an f16
+ * scale and a u8 zero point 0 .. 2^bits - 1 a 128 of K, drawn through st_mix32 of their coordinates. */
+static Planes asym_planes(int bits, int64_t N, int64_t K) {
+    Planes p;
+    p.enc = rad_enc_affine(bits == 4 ? RAD_U4 : RAD_U5, RAD_F16, 1, 128);
+    rad_enc_add_plane(&p.enc, "zero", RAD_U8, 1, 128);
+    p.size(N, K);
+    const int ic = p.find("codes"), is = p.find("scale"), iz = p.find("zero");
+    const int64_t rb = p.row_bytes(ic), G = K / 128;
+    const uint32_t top = (1u << bits) - 1;
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t k = 0; k < K; ++k)
+            rad_store_code(p.data[(size_t)ic].data() + n * rb, p.enc.plane[ic].dtype, k,
+                           (int)(st_mix32((uint32_t)(n * K + k) ^ 0x5eedu) & top));
+        for (int64_t g = 0; g < G; ++g) {
+            const uint32_t h = st_mix32((uint32_t)(n * G + g) ^ 0x2545u);
+            rad_store_f32(p.data[(size_t)is].data(), RAD_F16, n * G + g, 0.002f * (float)(1 + h % 40));
+            p.data[(size_t)iz][(size_t)(n * G + g)] = (uint8_t)((h >> 8) & top);
+        }
+    }
+    return p;
+}
 
 /* The unnormalised Sylvester Walsh-Hadamard transform of `n` values, in place: (a + b) to the lower
  * index and (a - b) to the upper, the transform an "fwhtN" encoding names. H_n H_n = n I. */
@@ -3604,11 +3886,17 @@ static float mxfp4_act(int64_t i, int64_t k, uint32_t seed) {
  * spread over two decades and every eleventh block's is ZERO with zero codes behind it (an
  * all-zero activation block), which is the case the kernels carry their previous scale through. */
 static void mxfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N, int64_t K,
-                            int tn, bool ablk = false, std::vector<RadParam> extra = {}) {
+                            int tn, bool ablk = false, std::vector<RadParam> extra = {},
+                            int64_t pb1 = 0, int64_t pb2 = 0) {
     if (!sel(row)) return;
+    /* PARTS (ParoQuant): the weight's rows [0, pb1), [pb1, pb2), [pb2, N) each meet their own copy
+     * of the activation, the copies side by side in a row. `K` is one copy's width. */
+    const PartCut cut(N, pb1, pb2);
+    const int parts = cut.parts;
     char nm[160];
     std::string ex;
     for (const RadParam& p : extra) ex += std::string(" ") + p.key + "=" + std::to_string(p.ival);
+    if (parts > 1) ex += " parts=" + std::to_string(parts);
     std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld tn=%d%s%s", row, (long long)M,
                   (long long)N, (long long)K, tn, ablk ? " ascale=row x 128" : "", ex.c_str());
     const RadKernelInfo* r = find(pl, row);
@@ -3633,20 +3921,21 @@ static void mxfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_
     }
 
     const int64_t nkb = (K + 127) / 128, asc = ablk ? nkb : 1;
-    std::vector<uint8_t> ha((size_t)(M * K));
-    std::vector<float> av((size_t)(M * K)), as((size_t)(M * asc));
+    const int64_t PK = parts * K, PA = parts * asc;           /* a row of `a`, and of its scale */
+    std::vector<uint8_t> ha((size_t)(M * PK));
+    std::vector<float> av((size_t)(M * PK)), as((size_t)(M * PA));
     for (int64_t i = 0; i < M; ++i) {
-        for (int64_t c = 0; c < asc; ++c) {
-            const uint32_t h = st_mix32((uint32_t)(i * asc + c) ^ 0xa5u);
-            as[(size_t)(i * asc + c)] =
+        for (int64_t c = 0; c < PA; ++c) {
+            const uint32_t h = st_mix32((uint32_t)(i * PA + c) ^ 0xa5u);
+            as[(size_t)(i * PA + c)] =
                 ablk ? ((i + c) % 11 == 5 ? 0.0f : 0.002f * (float)(1 + h % 97))
                      : 0.0125f * (float)(1 + h % 5);
         }
-        for (int64_t k = 0; k < K; ++k) {
-            const bool zero = ablk && as[(size_t)(i * asc + k / 128)] == 0.0f;
+        for (int64_t k = 0; k < PK; ++k) {
+            const bool zero = ablk && as[(size_t)(i * PA + (k / K) * asc + (k % K) / 128)] == 0.0f;
             const float v = zero ? 0.0f : mxfp4_act(i, k, 0x3cu);
-            rad_store_f32(ha.data(), RAD_F8E4M3, i * K + k, v);
-            av[(size_t)(i * K + k)] = rad_load_f32(ha.data(), RAD_F8E4M3, i * K + k);
+            rad_store_f32(ha.data(), RAD_F8E4M3, i * PK + k, v);
+            av[(size_t)(i * PK + k)] = rad_load_f32(ha.data(), RAD_F8E4M3, i * PK + k);
         }
     }
     std::vector<uint16_t> hy((size_t)(M * N), 0);
@@ -3663,8 +3952,8 @@ static void mxfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_
     st_memcpy(d_e, ws.data(), ws.size(), hipMemcpyHostToDevice);
     st_memcpy(d_r, wr.data(), wr.size(), hipMemcpyHostToDevice);
     std::vector<RadTensor> ts = {
-        T(d_a, RAD_F8E4M3, { M, K }),
-        ablk ? T(d_s, RAD_F32, { M, asc }) : T(d_s, RAD_F32, { M }),
+        T(d_a, RAD_F8E4M3, { M, PK }),
+        ablk ? T(d_s, RAD_F32, { M, PA }) : T(d_s, RAD_F32, { M }),
         T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_e, RAD_U8, { (int64_t)ws.size() }),
         T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(d_r, RAD_U8, { (int64_t)wr.size() }),
     };
@@ -3672,6 +3961,8 @@ static void mxfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_
     std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 32),
                                  PS("dtype", "mxfp4a8") };
     if (tn) ps.push_back(PI("tn", tn));
+    if (pb1) ps.push_back(PI("pb1", pb1));
+    if (pb2) ps.push_back(PI("pb2", pb2));
     for (const RadParam& p : extra) ps.push_back(p);
     RadArgs a;
     std::memset(&a, 0, sizeof(a));
@@ -3702,11 +3993,12 @@ static void mxfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_
     for (int64_t i = 0; i < M; ++i)
         for (int64_t n = 0; n < N; n = (n + 1 == N) ? N : std::min(n + nstep, N - 1)) {
             double acc = 0;
+            const int pt = cut.part_of(n);
             for (int64_t k = 0; k < K; ++k) {
                 const double w = (double)rad_load_f32(p.data[(size_t)ic].data(), RAD_FP4E2M1, n * K + k) *
                                  (double)rad_load_f32(p.data[(size_t)is].data(), RAD_E8M0, n * nblk + k / 32);
-                acc += (double)av[(size_t)(i * K + k)] * w *
-                       (ablk ? (double)as[(size_t)(i * asc + k / 128)] : 1.0);
+                acc += (double)av[(size_t)(i * PK + pt * K + k)] * w *
+                       (ablk ? (double)as[(size_t)(i * PA + pt * asc + k / 128)] : 1.0);
             }
             if (!ablk) acc *= (double)as[(size_t)i];
             const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
@@ -3717,6 +4009,468 @@ static void mxfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_
     const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
     char d[96];
     std::snprintf(d, sizeof d, "rel_l2 %.3e, worst %.3e", rel, worst);
+    ok(nm, rel < 1e-2, d);
+}
+
+
+/* PAROQUANT'S ACTIVATION QUANTISER AGAINST A DOUBLE-PRECISION ROTATION. The tables are real
+ * pairings -- every stage of every group is a random permutation of the group's 128 columns read
+ * as 64 pairs -- with angles over (-pi, pi) and channel scales over (0.5, 2), drawn through
+ * st_mix32 of their coordinates. The reference divides, rotates in f64 and takes the absmax; the
+ * kernel's scale must match it to the rounding of its f32 sincos, and every dequantised element
+ * must sit within the E4M3 grid of the reference (half a step at the top of the range is 1/16 of
+ * the group's maximum, so 7% of it is a bound a wrong pair or a wrong angle cannot meet). */
+/* What givens_numeric runs: the sequential rotation to f16, or the dense rotation with either quantiser. */
+enum class GvCase { Rotate, DenseFp8, DenseI8 };
+
+static void givens_numeric(const Plugin& pl, int64_t M, int64_t K, int parts, int stages, GvCase mode) {
+    const bool rot_only = mode == GvCase::Rotate, i8 = mode == GvCase::DenseI8, dense = !rot_only;
+    const char* row = dense ? "givens_dense_quant" : "givens_rotate";
+    if (!sel(row)) return;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s %s numeric M=%lld K=%lld parts=%d stages=%d", row,
+                  dense ? (i8 ? "i8" : "fp8") : "", (long long)M, (long long)K, parts, stages);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->launch) { ok(nm, false, "row absent"); return; }
+    const int64_t G = 128, ng = K / G;
+    std::vector<uint16_t> hx((size_t)(M * K));
+    std::vector<float> xv((size_t)(M * K));
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t k = 0; k < K; ++k) {
+            const uint32_t h = st_mix32((uint32_t)(i * 0x10001 + k) ^ 0x77u);
+            const float v = (float)((int)(h % 4001) - 2000) * 0.002f * (i % 4 == 3 ? 40.0f : 1.0f);
+            hx[(size_t)(i * K + k)] = h_to_bf16(v);
+            xv[(size_t)(i * K + k)] = h_bf16(hx[(size_t)(i * K + k)]);
+        }
+    const int64_t NPS = (int64_t)parts * stages;
+    std::vector<int32_t> pairs((size_t)(NPS * K));
+    std::vector<float> ang((size_t)(NPS * K / 2)), rs((size_t)(parts * K));
+    for (int64_t ps = 0; ps < NPS; ++ps) {
+        for (int64_t g = 0; g < ng; ++g) {
+            std::vector<int32_t> perm((size_t)G);
+            for (int i = 0; i < G; ++i) perm[(size_t)i] = i;
+            for (int i = (int)G - 1; i > 0; --i)
+                std::swap(perm[(size_t)i],
+                          perm[st_mix32((uint32_t)(ps * 7919 + g * 104729 + i)) % (uint32_t)(i + 1)]);
+            for (int i = 0; i < G; ++i) pairs[(size_t)(ps * K + g * G + i)] = (int32_t)(g * G + perm[(size_t)i]);
+        }
+        for (int64_t j = 0; j < K / 2; ++j)
+            ang[(size_t)(ps * K / 2 + j)] =
+                (float)(st_mix32((uint32_t)(ps * 31337 + j) ^ 0x5bu) % 6283) / 1000.0f - 3.1415f;
+    }
+    for (int64_t i = 0; i < parts * K; ++i)
+        rs[(size_t)i] = 0.5f + (float)(st_mix32((uint32_t)i ^ 0xc3u) % 1500) / 1000.0f;
+
+    void* d_x = dalloc(hx.size() * 2);
+    void* d_p = dalloc(pairs.size() * 4);
+    void* d_a = dalloc(ang.size() * 4);
+    void* d_r = dalloc(rs.size() * 4);
+    void* d_q = dalloc((size_t)(M * parts * K) * (rot_only ? 2 : 1));
+    void* d_s = dalloc((size_t)(M * parts * ng) * 4);
+    void* d_t = nullptr;
+    if (!d_x || !d_p || !d_a || !d_r || !d_q || !d_s) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_p, pairs.data(), pairs.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_a, ang.data(), ang.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_r, rs.data(), rs.size() * 4, hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = {
+        T(d_x, RAD_BF16, { M, K }), T(d_p, RAD_I32, { NPS, K }), T(d_a, RAD_F32, { NPS, K / 2 }),
+        T(d_r, RAD_F32, { (int64_t)parts, K }),
+        T(d_q, rot_only ? (uint32_t)RAD_F16 : i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3, { M, parts * K }),
+        T(d_s, RAD_F32, { M, parts * ng }),
+    };
+    if (rot_only) ts.pop_back();
+    std::vector<RadParam> ps = { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"),
+                                 PI("stages", stages), PI("parts", parts) };
+    if (dense) {
+        // The matrices as a container stores them (the "t.dense" table, abi/rad_encoding.h): one
+        // 128x128 f16 matrix a (part, group), row p * ng + g, element [j][i] the image of column i
+        // under the stages, composed in f64 as rad-convert does. Through the row's own layout hook.
+        std::vector<uint16_t> dm((size_t)(parts * ng * G * G));
+        std::vector<double> v((size_t)G);
+        for (int p = 0; p < parts; ++p)
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t i = 0; i < G; ++i) {
+                    std::fill(v.begin(), v.end(), 0.0);
+                    v[(size_t)i] = 1.0;
+                    for (int st = 0; st < stages; ++st)
+                        for (int64_t j = g * G / 2; j < (g + 1) * G / 2; ++j) {   // group g's pairs
+                            const int64_t ia = pairs[(size_t)((p * stages + st) * K + 2 * j)] - g * G;
+                            const int64_t ib = pairs[(size_t)((p * stages + st) * K + 2 * j + 1)] - g * G;
+                            const double t = ang[(size_t)((p * stages + st) * (K / 2) + j)];
+                            const double c = std::cos(t), sn = std::sin(t);
+                            const double va = v[(size_t)ia], vb = v[(size_t)ib];
+                            v[(size_t)ia] = va * c + vb * sn;
+                            v[(size_t)ib] = vb * c - va * sn;
+                        }
+                    for (int64_t j = 0; j < G; ++j)
+                        dm[(size_t)(((p * ng + g) * G + j) * G + i)] = rad_f32_to_f16((float)v[(size_t)j]);
+                }
+        Planes pp;
+        pp.enc = rad_enc_plain(RAD_BF16);
+        rad_enc_add_table(&pp.enc, "t.dense", RAD_F16, parts * ng, G * G);
+        pp.data.assign(2, {});
+        pp.rows = { 0, parts * ng };
+        pp.cols = { 0, G * G };
+        pp.data[1].assign((const uint8_t*)dm.data(), (const uint8_t*)(dm.data() + dm.size()));
+        std::vector<RadParam> lp = { PI("n", K), PI("parts", parts) };
+        std::vector<uint8_t> blob;
+        const int rl = stored(r, lp, 1, pp, { "t.dense" }, &blob);
+        if (rl != RAD_OK) { ok(nm, false, "relayout rc " + std::to_string(rl)); return; }
+        d_t = dalloc(blob.size());
+        if (!d_t) { ok(nm, false, "hipMalloc failed"); return; }
+        st_memcpy(d_t, blob.data(), blob.size(), hipMemcpyHostToDevice);
+        ts = { T(d_x, RAD_BF16, { M, K }), T(d_t, RAD_F16, { parts * K, 128 }), T(d_r, RAD_F32, { (int64_t)parts, K }),
+               T(d_q, i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3, { M, parts * K }), T(d_s, RAD_F32, { M, parts * ng }) };
+        ps = { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"), PI("parts", parts),
+               PS("out", i8 ? "i8" : "fp8") };
+    }
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(nm, false, "rc=" + std::to_string(rc)); return; }
+    std::vector<uint8_t> hq((size_t)(M * parts * K) * (rot_only ? 2 : 1));
+    std::vector<float> hs((size_t)(M * parts * ng));
+    st_memcpy(hq.data(), d_q, hq.size(), hipMemcpyDeviceToHost);
+    st_memcpy(hs.data(), d_s, hs.size() * 4, hipMemcpyDeviceToHost);
+
+    double worst_scale = 0, worst_val = 0;
+    std::vector<double> b((size_t)K);
+    for (int64_t i = 0; i < M; ++i)
+        for (int p = 0; p < parts; ++p) {
+            for (int64_t k = 0; k < K; ++k) b[(size_t)k] = (double)xv[(size_t)(i * K + k)] / (double)rs[(size_t)(p * K + k)];
+            for (int st = 0; st < stages; ++st)
+                for (int64_t j = 0; j < K / 2; ++j) {
+                    const int64_t ia = pairs[(size_t)((p * stages + st) * K + 2 * j)];
+                    const int64_t ib = pairs[(size_t)((p * stages + st) * K + 2 * j + 1)];
+                    const double t = ang[(size_t)((p * stages + st) * (K / 2) + j)], c = std::cos(t), sn = std::sin(t);
+                    const double va = b[(size_t)ia], vb = b[(size_t)ib];
+                    b[(size_t)ia] = va * c + vb * sn;
+                    b[(size_t)ib] = vb * c - va * sn;
+                }
+            for (int64_t g = 0; g < ng; ++g) {
+                double amax = 0;
+                for (int k = 0; k < G; ++k) amax = std::max(amax, std::fabs(b[(size_t)(g * G + k)]));
+                if (rot_only) {                 // f16: relative 2^-11 of the value, 1e-3 of the group max
+                    for (int k = 0; k < G; ++k) {
+                        const double y = rad_load_f32(hq.data(), RAD_F16, i * parts * K + p * K + g * G + k);
+                        worst_val = std::max(worst_val, std::fabs(y - b[(size_t)(g * G + k)]) / (amax + 1e-30));
+                    }
+                    continue;
+                }
+                const double sc = hs[(size_t)(i * parts * ng + p * ng + g)];
+                const double qmax = i8 ? 127.0 : 448.0;
+                worst_scale = std::max(worst_scale, std::fabs(sc - amax / qmax) / (amax / qmax + 1e-30));
+                for (int k = 0; k < G; ++k) {
+                    const double deq = (double)rad_load_f32(hq.data(), i8 ? RAD_I8 : RAD_F8E4M3, i * parts * K + p * K + g * G + k) * sc;
+                    worst_val = std::max(worst_val, std::fabs(deq - b[(size_t)(g * G + k)]) / (amax + 1e-30));
+                }
+            }
+        }
+    char d[128];
+    std::snprintf(d, sizeof d, "scale rel %.2e, value/amax %.3f", worst_scale, worst_val);
+    if (M >= 1024) {                                  // a prefill chunk: say how fast it ran
+        hipEvent_t e0, e1;
+        st_ev_create(&e0); st_ev_create(&e1);
+        for (int i = 0; i < 3; ++i) r->launch(&a, nullptr);
+        st_ev_record(e0, nullptr);
+        for (int i = 0; i < 20; ++i) r->launch(&a, nullptr);
+        st_ev_record(e1, nullptr);
+        st_ev_sync(e1);
+        float ms = 0;
+        st_ev_elapsed(&ms, e0, e1);
+        st_ev_destroy(e0); st_ev_destroy(e1);
+        std::printf("        %.1f us a launch   (%s)\n", (double)ms * 50.0, d);
+    }
+    // the dense form carries f16 matrices: its scale reads ~1e-3 off the f32 network's, its values stay within the
+    // quantiser's own step
+    ok(nm, rot_only ? worst_val < 1e-3
+                    : (worst_scale < (dense ? 3e-3 : 1e-4) && worst_val < (i8 ? 0.01 : 0.07)), d);
+}
+
+
+/* PARO'S 5-BIT SKINNY GEMM against what the planes mean: u5 codes (a bit stream along K), an f16 scale
+ * and a zero point 0..31 a 128 of K, an f16 activation, the weight stored through the row's hooks.
+ * `pb1`/`pb2` give a partitioned weight (the activation copies side by side). M past 64 runs the
+ * dispatcher's 64-row chunks. */
+static void w5a16_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int64_t pb1 = 0,
+                          int64_t pb2 = 0) {
+    const char* row = "gemm_w5a16_nt_m64";
+    if (!sel(row)) return;
+    const PartCut cut(N, pb1, pb2);
+    const int parts = cut.parts;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld parts=%d", row, (long long)M,
+                  (long long)N, (long long)K, parts);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t G = K / 128;
+    const Planes p = asym_planes(5, N, K);
+    const int ic = p.find("codes"), is = p.find("scale"), iz = p.find("zero");
+    const int64_t rb = p.row_bytes(ic);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128) };
+    std::vector<uint8_t> wq, ws;
+    const int rw = stored(r, lp, 2, p, { "codes" }, &wq);
+    const int rs = stored(r, lp, 3, p, { "scale", "zero" }, &ws);
+    if (rw != RAD_OK || rs != RAD_OK) {
+        ok(nm, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+        return;
+    }
+    const int64_t PK = parts * K;
+    std::vector<uint16_t> ha((size_t)(M * PK));
+    std::vector<float> av((size_t)(M * PK));
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t k = 0; k < PK; ++k) {
+            const uint32_t h = st_mix32((uint32_t)(i * 0x10001 + k) ^ 0x3cu);
+            const float v = (float)((int)(h % 401) - 200) * 0.01f;
+            rad_store_f32(&ha[(size_t)(i * PK + k)], RAD_F16, 0, v);
+            av[(size_t)(i * PK + k)] = rad_load_f32(&ha[(size_t)(i * PK + k)], RAD_F16, 0);
+        }
+    std::vector<uint16_t> hy((size_t)(M * N), 0);
+    void* d_a = dalloc(ha.size() * 2);
+    void* d_w = dalloc(wq.size());
+    void* d_s = dalloc(ws.size());
+    void* d_y = dalloc(hy.size() * 2);
+    if (!d_a || !d_w || !d_s || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_a, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, ws.data(), ws.size(), hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = {
+        T(d_a, RAD_F16, { M, PK }), T(nullptr, RAD_F32, { 1 }),
+        T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
+        T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_F32, { 1 }),
+    };
+    absent(ts[1]); absent(ts[5]); absent(ts[6]);
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                 PS("dtype", "w5a16") };
+    if (pb1) ps.push_back(PI("pb1", pb1));
+    if (pb2) ps.push_back(PI("pb2", pb2));
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(nm, false, "rc=" + std::to_string(rc)); return; }
+    st_memcpy(hy.data(), d_y, hy.size() * 2, hipMemcpyDeviceToHost);
+    const int64_t nstep = N > 96 ? N / 96 : 1;
+    double num = 0, den = 0;
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t n = 0; n < N; n = (n + 1 == N) ? N : std::min(n + nstep, N - 1)) {
+            const int pt = cut.part_of(n);
+            double acc = 0;
+            for (int64_t k = 0; k < K; ++k) {
+                const double q = rad_load_f32(p.data[(size_t)ic].data() + n * rb, RAD_U5, k);
+                const double z = p.data[(size_t)iz][(size_t)(n * G + k / 128)];
+                const double sc = rad_load_f32(p.data[(size_t)is].data(), RAD_F16, n * G + k / 128);
+                acc += (double)av[(size_t)(i * PK + pt * K + k)] * (q - z) * sc;
+            }
+            const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
+            num += d * d;
+            den += acc * acc;
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[64];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
+    ok(nm, rel < 1e-2, d);
+}
+
+
+/* TIMING OF THE 5/4-BIT GEMM AT ONE PREFILL CHUNK, over the row's tuned axes. `--case w5a16_perf`
+ * only (it is a measurement, not a check). One weight buffer is replicated past the last-level cache
+ * and walked in turn, as perf_row does, so the GB/s printed is the weight stream's. */
+static void w5a16_perf(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t K) {
+    if (!g_case || std::strcmp(g_case, "w5a16_perf")) return;
+    const char* row = bits == 5 ? "gemm_w5a16_nt_m64" : "gemm_w4a16_asym_nt_m64";
+    const RadKernelInfo* r = find(pl, row);
+    if (!r) { std::printf("row absent\n"); return; }
+    const int64_t G = K / 128;
+    Planes p;
+    p.enc = rad_enc_affine(bits == 5 ? RAD_U5 : RAD_U4, RAD_F16, 1, 128);
+    rad_enc_add_plane(&p.enc, "zero", RAD_U8, 1, 128);
+    p.size(N, K);
+    for (auto& d : p.data[0]) d = (uint8_t)st_mix32((uint32_t)(&d - p.data[0].data()));
+    for (int64_t i = 0; i < N * G; ++i) {
+        rad_store_f32(p.data[1].data(), RAD_F16, i, 0.01f);
+        p.data[2][(size_t)i] = 8;
+    }
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128),
+                                 PS("dtype", bits == 5 ? "w5a16" : "w4a16_asym") };
+    std::vector<uint8_t> wq, ws;
+    if (stored(r, lp, 2, p, { "codes" }, &wq) != RAD_OK || stored(r, lp, 3, p, { "scale", "zero" }, &ws) != RAD_OK) {
+        std::printf("relayout failed\n");
+        return;
+    }
+    const size_t copies = std::max<size_t>(2, (size_t)(256u << 20) / wq.size() + 1);
+    void* d_w = dalloc(wq.size() * copies);
+    void* d_s = dalloc(ws.size() * copies);
+    void* d_a = dalloc((size_t)(M * K * 2));
+    void* d_y = dalloc((size_t)(M * N * 2));
+    if (!d_w || !d_s || !d_a || !d_y) { std::printf("hipMalloc failed\n"); return; }
+    for (size_t c = 0; c < copies; ++c) {
+        st_memcpy((uint8_t*)d_w + c * wq.size(), wq.data(), wq.size(), hipMemcpyHostToDevice);
+        st_memcpy((uint8_t*)d_s + c * ws.size(), ws.data(), ws.size(), hipMemcpyHostToDevice);
+    }
+    std::printf("%s M=%lld N=%lld K=%lld  (weight %.1f MiB)\n", row, (long long)M, (long long)N,
+                (long long)K, wq.size() / 1048576.0);
+    struct Cfg { int wv, sk, mb, npw, nt; };
+    std::vector<Cfg> cfgs;
+    for (int sk : { 0, 1, 2, 4, 5, 8 })
+        for (int mb : { 0, 1, 2, 4 })
+            for (int npw : { 1, 4 })
+                for (int wv : { 1, 2, 4 }) cfgs.push_back({ wv, sk, mb, npw, 1 });
+    double best = 1e30;
+    Cfg bc{};
+    for (const Cfg& c : cfgs) {
+        std::vector<RadTensor> ts = {
+            T(d_a, RAD_F16, { M, K }), T(nullptr, RAD_F32, { 1 }), T(d_w, RAD_U8, { (int64_t)wq.size() }),
+            T(d_s, RAD_U8, { (int64_t)ws.size() }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
+            T(nullptr, RAD_F32, { 1 }) };
+        absent(ts[1]); absent(ts[5]); absent(ts[6]);
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                     PS("dtype", bits == 5 ? "w5a16" : "w4a16_asym"),
+                                     PI("wv", c.wv), PI("sk", c.sk), PI("mb", c.mb), PI("npw", c.npw),
+                                     PI("nt", c.nt) };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        if (r->launch(&a, nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) continue;
+        hipEvent_t e0, e1;
+        st_ev_create(&e0); st_ev_create(&e1);
+        st_ev_record(e0, nullptr);
+        const int iters = 12;
+        for (int i = 0; i < iters; ++i) {
+            ts[2].data = (uint8_t*)d_w + (size_t)(i % copies) * wq.size();
+            ts[3].data = (uint8_t*)d_s + (size_t)(i % copies) * ws.size();
+            r->launch(&a, nullptr);
+        }
+        st_ev_record(e1, nullptr);
+        st_ev_sync(e1);
+        float ms = 0;
+        st_ev_elapsed(&ms, e0, e1);
+        st_ev_destroy(e0); st_ev_destroy(e1);
+        const double us = (double)ms * 1000.0 / iters;
+        const double tf = 2.0 * M * N * K / (us * 1e6);
+        std::printf("  wv=%d sk=%d mb=%d npw=%d  %9.1f us  %6.1f TF/s  %6.1f GB/s\n", c.wv, c.sk, c.mb,
+                    c.npw, us, tf, (double)wq.size() / (us * 1e3));
+        if (us < best) { best = us; bc = c; }
+    }
+    std::printf("best wv=%d sk=%d mb=%d npw=%d: %.1f us\n", bc.wv, bc.sk, bc.mb, bc.npw, best);
+}
+
+
+/* THE 4/5-BIT ASYMMETRIC x INT8 PREFILL GEMM against what the planes mean: u4/u5 codes, an f16 scale and
+ * a u8 zero a 128 of K, an int8 activation with an f32 scale a (row, 128), parts side by side. */
+static void wpa8i8_numeric(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t K, int64_t pb1 = 0,
+                            int64_t pb2 = 0) {
+    const char* row = bits == 4 ? "gemm_w4a8i8_tiled" : "gemm_w5a8i8_tiled";
+    if (!sel(row)) return;
+    const PartCut cut(N, pb1, pb2);
+    const int parts = cut.parts;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld parts=%d", row, (long long)M,
+                  (long long)N, (long long)K, parts);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t G = K / 128;
+    const Planes p = asym_planes(bits, N, K);
+    const int ic = p.find("codes"), is = p.find("scale"), iz = p.find("zero");
+    const int64_t rb = p.row_bytes(ic);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", bits == 4 ? "w4a8i8_asym" : "w5a8i8") };
+    std::vector<uint8_t> wq, ws;
+    const int rw = stored(r, lp, 2, p, { "codes" }, &wq);
+    const int rs = stored(r, lp, 3, p, { "scale", "zero" }, &ws);
+    if (rw != RAD_OK || rs != RAD_OK) {
+        ok(nm, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+        return;
+    }
+    const int64_t PK = parts * K, PG = parts * G;
+    std::vector<uint8_t> ha((size_t)(M * PK));
+    std::vector<float> av((size_t)(M * PK)), as((size_t)(M * PG));
+    for (int64_t i = 0; i < M; ++i) {
+        for (int64_t c = 0; c < PG; ++c)
+            as[(size_t)(i * PG + c)] = 0.002f * (float)(1 + st_mix32((uint32_t)(i * PG + c) ^ 0xa5u) % 97);
+        for (int64_t k = 0; k < PK; ++k) {
+            const int q8 = (int)(st_mix32((uint32_t)(i * PK + k) ^ 0x3cu) % 255u) - 127;
+            ha[(size_t)(i * PK + k)] = (uint8_t)(int8_t)q8;
+            av[(size_t)(i * PK + k)] = (float)q8;
+        }
+    }
+    std::vector<uint16_t> hy((size_t)(M * N), 0);
+    void* d_a = dalloc(ha.size());
+    void* d_s = dalloc(as.size() * 4);
+    void* d_w = dalloc(wq.size());
+    void* d_e = dalloc(ws.size());
+    void* d_y = dalloc(hy.size() * 2);
+    if (!d_a || !d_s || !d_w || !d_e || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_a, ha.data(), ha.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, as.data(), as.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_e, ws.data(), ws.size(), hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = {
+        T(d_a, RAD_I8, { M, PK }), T(d_s, RAD_F32, { M, PG }),
+        T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_e, RAD_U8, { (int64_t)ws.size() }),
+        T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_F32, { 1 }),
+    };
+    absent(ts[5]); absent(ts[6]);
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                 PS("dtype", bits == 4 ? "w4a8i8_asym" : "w5a8i8") };
+    if (pb1) ps.push_back(PI("pb1", pb1));
+    if (pb2) ps.push_back(PI("pb2", pb2));
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    if (r->scratch) {
+        const int64_t sb = r->scratch(&a);
+        if (sb > 0) { a.scratch = dalloc((size_t)sb); a.scratch_bytes = sb; }
+    }
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(nm, false, "rc=" + std::to_string(rc)); return; }
+    st_memcpy(hy.data(), d_y, hy.size() * 2, hipMemcpyDeviceToHost);
+    const int64_t nstep = N > 96 ? N / 96 : 1;
+    double num = 0, den = 0;
+    for (int64_t i = 0; i < M; i += (M > 64 ? 3 : 1))
+        for (int64_t n = 0; n < N; n = (n + 1 == N) ? N : std::min(n + nstep, N - 1)) {
+            const int pt = cut.part_of(n);
+            double acc = 0;
+            for (int64_t g = 0; g < G; ++g) {
+                double grp = 0;
+                const double z = p.data[(size_t)iz][(size_t)(n * G + g)];
+                const double sc = rad_load_f32(p.data[(size_t)is].data(), RAD_F16, n * G + g);
+                for (int64_t k = g * 128; k < (g + 1) * 128; ++k) {
+                    const double q = rad_load_f32(p.data[(size_t)ic].data() + n * rb, p.enc.plane[ic].dtype, k);
+                    grp += (double)av[(size_t)(i * PK + pt * K + k)] * (q - z);
+                }
+                acc += grp * sc * (double)as[(size_t)(i * PG + pt * G + g)];
+            }
+            const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
+            num += d * d;
+            den += acc * acc;
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[96];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
+    if (M >= 1024) {                                  // a prefill chunk: say how fast it ran
+        hipEvent_t e0, e1;
+        st_ev_create(&e0); st_ev_create(&e1);
+        st_ev_record(e0, nullptr);
+        for (int i = 0; i < 10; ++i) r->launch(&a, nullptr);
+        st_ev_record(e1, nullptr);
+        st_ev_sync(e1);
+        float ms = 0;
+        st_ev_elapsed(&ms, e0, e1);
+        st_ev_destroy(e0); st_ev_destroy(e1);
+        std::snprintf(d, sizeof d, "rel_l2 %.3e, %.0f us, %.1f TF/s", rel, ms * 100.0,
+                      2.0 * M * N * K / ((double)ms * 100.0 * 1e6));
+        std::printf("        %s\n", d);
+    }
     ok(nm, rel < 1e-2, d);
 }
 
@@ -4107,6 +4861,376 @@ static void bf16_tiled_identity(const Plugin& pl, int64_t M, int64_t N, int64_t 
     ok(nm, all, d);
 }
 
+/* logit_softcap, against an f64 evaluation of the same formula.
+ *
+ * THE CAP IS THE PARAMETER THE MODEL LIVES IN (Gemma 4's graph issues it at 30.0), so the case
+ * runs at two values: the model's, and a smaller one that moves every answer -- a kernel that
+ * hard-wires 30.0, or one that swaps `cap` with its inverse, passes one cap and fails the other.
+ *
+ * The inputs are 0, half, one, two and five TIMES THE CAP, signed: x/cap is then an exact small
+ * half-integer, the f64 oracle cap * tanh(x/cap) is five constants deep, and the only room for an
+ * error in the comparison is the kernel's own f32 arithmetic and its bf16 store. The tolerance is
+ * this file's f32-against-f64 one (1% relative, 1e-3 absolute). */
+static void logit_softcap_case(const Plugin& pl) {
+    const char* what = "logit_softcap vs an f64 evaluation of the same formula";
+    /* Both device legs run the case: bf16 (the gemm's own dtype) and f32 (the 1.3.0 sampling
+     * chain, where the logits reach the softcap as f32 rows). The f32 leg answers in the
+     * arithmetic dtype itself, so its oracle compare reads f32, not a bf16 round trip. */
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        const char* row = dt == RAD_BF16 ? "logit_softcap_bf16" : "logit_softcap_f32";
+        const size_t es = dt == RAD_BF16 ? 2 : 4;
+        const RadKernelInfo* r = find(pl, row);
+        if (!r) { ok(what, false, std::string("row absent: ") + row); return; }
+
+        const int64_t M = 7, n = 128;
+        for (const double capd : { 30.0, 10.0 }) {
+            std::vector<uint16_t> xh((size_t)M * n);
+            std::vector<float>    xf((size_t)M * n);
+            std::vector<double>  want((size_t)M * n);
+            const double mags[5] = { 0.0, 0.5, 1.0, 2.0, 5.0 };
+            for (int64_t i = 0; i < M * n; ++i) {
+                const double mag = mags[(int)((i * 31) % 5)];
+                const double sgn = (mag == 0.0 || (i * 17) % 2 == 0) ? 1.0 : -1.0;
+                const double xv = sgn * mag * capd;
+                xh[(size_t)i] = h_to_bf16((float)xv);
+                xf[(size_t)i] = (float)xv;
+                want[(size_t)i] = capd * std::tanh(xv / capd);
+            }
+
+            void* d_x = dalloc((size_t)(M * n) * es);
+            void* d_o = dalloc((size_t)(M * n) * es);
+            if (!d_x || !d_o) { ok(what, false, "hipMalloc failed"); return; }
+            st_memcpy(d_x, dt == RAD_BF16 ? (const void*)xh.data() : (const void*)xf.data(),
+                      (size_t)(M * n) * es, hipMemcpyHostToDevice);
+
+            std::vector<RadTensor> ts = {
+                T(d_x, dt, { M, n }),
+                T(d_o, dt, { M, n }),
+            };
+            std::vector<RadParam> ps = { PI("n", n), PF("cap", capd) };
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps.data(); a.n_p = (int)ps.size();
+
+            const int rc = r->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            if (rc != RAD_OK) {
+                ok(what, false, "launch rc=" + std::to_string(rc) + " cap=" + std::to_string(capd));
+                return;
+            }
+
+            std::vector<uint16_t> got((size_t)(M * n));
+            std::vector<float>    gotf((size_t)(M * n));
+            st_memcpy(dt == RAD_BF16 ? (void*)got.data() : (void*)gotf.data(), d_o,
+                      (size_t)(M * n) * es, hipMemcpyDeviceToHost);
+            double worst = 0.0;
+            int64_t bad = 0;
+            for (int64_t i = 0; i < M * n; ++i) {
+                const double v = dt == RAD_BF16 ? (double)h_bf16(got[(size_t)i])
+                                                : (double)gotf[(size_t)i];
+                const double e = v - want[(size_t)i];
+                if (std::fabs(e) > worst) worst = std::fabs(e);
+                if (std::fabs(e) > 1e-2 * (std::fabs(want[(size_t)i]) + 1e-3)) ++bad;
+            }
+            ok(what, bad == 0, std::string(row) + " cap=" + std::to_string(capd) +
+                 " worst_abs=" + std::to_string(worst) + " bad=" + std::to_string(bad));
+        }
+    }
+}
+
+/* rmsnorm_p, against an f64 evaluation of the weightless normalisation.
+ *
+ * THE EPS IS THE PARAMETER THE MODEL LIVES IN (Gemma 4 issues it at 1e-6), so the case runs at
+ * two values: the model's, and a larger one (1e-2) that moves every answer -- a kernel that hard-
+ * wires 1e-6, or one that drops the +eps and answers a bare 1/rms, passes the small one and fails
+ * the large.
+ *
+ * The inputs are a fixed set of magnitudes, signed, so the f64 oracle x * rsqrt(mean(x^2) + eps)
+ * is exact and the only room for an error in the comparison is the kernel's own f32 accumulation
+ * and its bf16 store. The oracle is computed from the bf16 values the kernel actually reads. The
+ * tolerance is this file's f32-against-f64 one (1% relative, 1e-3 absolute). */
+static void rmsnorm_p_case(const Plugin& pl) {
+    const char* what = "rmsnorm_p vs an f64 evaluation of the weightless normalisation";
+    const RadKernelInfo* r = find(pl, "rmsnorm_p_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+
+    const int64_t M = 7, n = 640;
+    for (const double epsd : { 1e-6, 1e-2 }) {
+        std::vector<uint16_t> xh((size_t)M * n);
+        const double mags[5] = { 0.0, 0.5, 1.0, 2.0, 5.0 };
+        for (int64_t i = 0; i < M * n; ++i) {
+            const double mag = mags[(int)((i * 31) % 5)];
+            const double sgn = (mag == 0.0 || (i * 17) % 2 == 0) ? 1.0 : -1.0;
+            xh[(size_t)i] = h_to_bf16((float)(sgn * mag));
+        }
+
+        // f64 oracle from the bf16 values the kernel reads: y = x * rsqrt(mean(x^2) + eps).
+        std::vector<double> want((size_t)M * n);
+        for (int64_t m = 0; m < M; ++m) {
+            double ss = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double v = (double)h_bf16(xh[(size_t)m * n + i]);
+                ss += v * v;
+            }
+            const double s = 1.0 / std::sqrt(ss / (double)n + epsd);
+            for (int64_t i = 0; i < n; ++i)
+                want[(size_t)m * n + i] = (double)h_bf16(xh[(size_t)m * n + i]) * s;
+        }
+
+        void* d_x = dalloc(xh.size() * 2);
+        void* d_o = dalloc((size_t)(M * n) * 2);
+        if (!d_x || !d_o) { ok(what, false, "hipMalloc failed"); return; }
+        st_memcpy(d_x, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
+
+        std::vector<RadTensor> ts = {
+            T(d_x, RAD_BF16, { M, n }),
+            T(d_o, RAD_BF16, { M, n }),
+        };
+        std::vector<RadParam> ps = { PI("n", n), PF("eps", epsd) };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) {
+            ok(what, false, "launch rc=" + std::to_string(rc) + " eps=" + std::to_string(epsd));
+            return;
+        }
+
+        std::vector<uint16_t> got((size_t)(M * n));
+        st_memcpy(got.data(), d_o, got.size() * 2, hipMemcpyDeviceToHost);
+        double worst = 0.0;
+        int64_t bad = 0;
+        for (int64_t i = 0; i < M * n; ++i) {
+            const double e = (double)h_bf16(got[(size_t)i]) - want[(size_t)i];
+            if (std::fabs(e) > worst) worst = std::fabs(e);
+            if (std::fabs(e) > 1e-2 * (std::fabs(want[(size_t)i]) + 1e-3)) ++bad;
+        }
+        ok(what, bad == 0, "eps=" + std::to_string(epsd) +
+             " worst_abs=" + std::to_string(worst) + " bad=" + std::to_string(bad));
+    }
+}
+
+/* gelu_mul, against an f64 evaluation of the tanh-approximation GELU.
+ *
+ * The inputs are a fixed set of magnitudes, signed, for both the gate and the up half, so the f64
+ * oracle 0.5*g*(1 + tanh(0.7978845608028654*(g + 0.044715*g^3))) * u is exact and the only room for
+ * an error in the comparison is the kernel's own f32 tanhf and its bf16 store. The oracle is computed
+ * from the bf16 values the kernel reads; the gate is the first half of the [M, 2n] row. The
+ * tolerance is this file's f32-against-f64 one (1% relative, 1e-3 absolute). */
+static void gelu_mul_case(const Plugin& pl) {
+    const char* what = "gelu_mul vs an f64 evaluation of the tanh GELU";
+    const RadKernelInfo* r = find(pl, "gelu_mul_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+
+    const int64_t M = 7, n = 640;
+    std::vector<uint16_t> gh((size_t)M * 2 * n);
+    const double mags[5] = { 0.0, 0.5, 1.0, 2.0, 5.0 };
+    for (int64_t i = 0; i < M * 2 * n; ++i) {
+        const double mag = mags[(int)((i * 31) % 5)];
+        const double sgn = (mag == 0.0 || (i * 17) % 2 == 0) ? 1.0 : -1.0;
+        gh[(size_t)i] = h_to_bf16((float)(sgn * mag));
+    }
+
+    // f64 oracle from the bf16 values the kernel reads: y = gelu_tanh(gate) * up, gate the first half.
+    std::vector<double> want((size_t)M * n);
+    const double k0 = 0.7978845608028654, k1 = 0.044715;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t i = 0; i < n; ++i) {
+            const double g = (double)h_bf16(gh[(size_t)m * 2 * n + i]);
+            const double u = (double)h_bf16(gh[(size_t)m * 2 * n + n + i]);
+            const double gelu = 0.5 * g * (1.0 + std::tanh(k0 * (g + k1 * g * g * g)));
+            want[(size_t)m * n + i] = gelu * u;
+        }
+    }
+
+    void* d_g = dalloc(gh.size() * 2);
+    void* d_o = dalloc((size_t)(M * n) * 2);
+    if (!d_g || !d_o) { ok(what, false, "hipMalloc failed"); return; }
+    st_memcpy(d_g, gh.data(), gh.size() * 2, hipMemcpyHostToDevice);
+
+    std::vector<RadTensor> ts = {
+        T(d_g, RAD_BF16, { M, 2 * n }),
+        T(d_o, RAD_BF16, { M, n }),
+    };
+    std::vector<RadParam> ps = { PI("n", n) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+
+    const int rc = r->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    if (rc != RAD_OK) {
+        ok(what, false, "launch rc=" + std::to_string(rc));
+        return;
+    }
+
+    std::vector<uint16_t> got((size_t)(M * n));
+    st_memcpy(got.data(), d_o, got.size() * 2, hipMemcpyDeviceToHost);
+    double worst = 0.0;
+    int64_t bad = 0;
+    for (int64_t i = 0; i < M * n; ++i) {
+        const double e = (double)h_bf16(got[(size_t)i]) - want[(size_t)i];
+        if (std::fabs(e) > worst) worst = std::fabs(e);
+        if (std::fabs(e) > 1e-2 * (std::fabs(want[(size_t)i]) + 1e-3)) ++bad;
+    }
+    ok(what, bad == 0, "worst_abs=" + std::to_string(worst) + " bad=" + std::to_string(bad));
+}
+
+/* scale, against an f64 evaluation of the same multiply.
+ *
+ * THE SCALAR IS THE [1] WEIGHT THE MODEL LIVES IN (Gemma 4's per-layer scalar, 0.03-0.99), so the
+ * case runs at three values: two positive of different magnitude (a kernel that hard-wires one of
+ * them, or one that squares the scalar, passes one and fails the other) and a negative (a kernel
+ * that drops the sign passes the positives and fails this).
+ *
+ * The inputs are a fixed set of magnitudes, signed, so the f64 oracle x * s is five constants deep
+ * and the only room for an error in the comparison is the kernel's own f32 arithmetic and its bf16
+ * store. The tolerance is this file's f32-against-f64 one (1% relative, 1e-3 absolute). The scalar
+ * is stored as f32 (the kernel's branch reads it as such); a bf16 `s` takes the other branch and is
+ * not exercised here, which is fine -- the multiply is the same either way. */
+static void scale_case(const Plugin& pl) {
+    const char* what = "scale vs an f64 evaluation of the same multiply";
+    const RadKernelInfo* r = find(pl, "scale_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+
+    const int64_t M = 7, n = 128;
+    for (const double sv : { 2.0, 0.5, -1.5 }) {
+        std::vector<uint16_t> xh((size_t)M * n);
+        std::vector<double>  want((size_t)M * n);
+        const double mags[5] = { 0.0, 0.5, 1.0, 2.0, 3.0 };
+        for (int64_t i = 0; i < M * n; ++i) {
+            const double mag = mags[(int)((i * 31) % 5)];
+            const double sgn = (mag == 0.0 || (i * 17) % 2 == 0) ? 1.0 : -1.0;
+            const double xv = sgn * mag;
+            xh[(size_t)i] = h_to_bf16((float)xv);
+            want[(size_t)i] = xv * sv;
+        }
+
+        void* d_x = dalloc(xh.size() * 2);
+        void* d_s = dalloc(4);
+        void* d_o = dalloc((size_t)(M * n) * 2);
+        if (!d_x || !d_s || !d_o) { ok(what, false, "hipMalloc failed"); return; }
+        st_memcpy(d_x, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
+        const float sf = (float)sv;
+        st_memcpy(d_s, &sf, 4, hipMemcpyHostToDevice);
+
+        std::vector<RadTensor> ts = {
+            T(d_x, RAD_BF16, { M, n }),
+            T(d_s, RAD_F32, { 1 }),
+            T(d_o, RAD_BF16, { M, n }),
+        };
+        std::vector<RadParam> ps = { PI("n", n) };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) {
+            ok(what, false, "launch rc=" + std::to_string(rc) + " s=" + std::to_string(sv));
+            return;
+        }
+
+        std::vector<uint16_t> got((size_t)(M * n));
+        st_memcpy(got.data(), d_o, got.size() * 2, hipMemcpyDeviceToHost);
+        double worst = 0.0;
+        int64_t bad = 0;
+        for (int64_t i = 0; i < M * n; ++i) {
+            const double e = (double)h_bf16(got[(size_t)i]) - want[(size_t)i];
+            if (std::fabs(e) > worst) worst = std::fabs(e);
+            if (std::fabs(e) > 1e-2 * (std::fabs(want[(size_t)i]) + 1e-3)) ++bad;
+        }
+        ok(what, bad == 0, "s=" + std::to_string(sv) +
+             " worst_abs=" + std::to_string(worst) + " bad=" + std::to_string(bad));
+    }
+}
+
+/* rope_bf16, against an f32 mirror of rope_kernel at each ladder width. `den` is the ladder's
+ * width -- `rot` for `rotary`/absent and `head_dim` for `head` -- so the same kernel body is
+ * checked under both. The V head is untouched in every case; the absences there would be invisible
+ * in magnitude (the rotation preserves length) and rel_l2 is what sees the angle itself. */
+static void rope_ladder_case(const Plugin& pl) {
+    const char* what = "rope ladder vs an f32 mirror of rope_kernel at each width";
+    const RadKernelInfo* r = find(pl, "rope_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+
+    const int64_t M = 5, hd = 64, rot = 32, half = rot / 2;
+    const int64_t n_head = 2, nkv = 1, n_rope = n_head + nkv;   /* 3 rotate, one V does not */
+    const int64_t row = (n_head + 2 * nkv) * hd;
+    const float theta = 10000.0f;
+    const int32_t pos[5] = { 0, 1, 7, 128, 4096 };
+
+    for (const char* lad : std::initializer_list<const char*>{ nullptr, "rotary", "head" }) {
+        const int64_t den = (lad && !std::strcmp(lad, "head")) ? hd : rot;
+        const char* tag = lad ? lad : "absent";
+
+        std::vector<uint16_t> saved((size_t)M * row);
+        for (int64_t i = 0; i < M * row; ++i) {
+            float v = (float)(((i * 5) % 17) - 8) / 9.0f;
+            if (i % 13 == 0) v *= 4.0f;                        /* a few big channels */
+            saved[(size_t)i] = h_to_bf16(v);
+        }
+
+        void* d_qkv = dalloc(saved.size() * 2);
+        void* d_pos = dalloc(M * 4);
+        if (!d_qkv || !d_pos) { ok(what, false, "hipMalloc failed"); return; }
+        st_memcpy(d_qkv, saved.data(), saved.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_pos, pos, M * 4, hipMemcpyHostToDevice);
+
+        std::vector<RadTensor> ts = { T(d_qkv, RAD_BF16, { M, row }), T(d_pos, RAD_I32, { M }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head", n_head),
+                                     PI("n_head_kv", nkv), PF("theta", (double)theta),
+                                     PF("scale", 1.0), PS("mode", "neox"),
+                                     PI("rotary_dim", rot) };
+        if (lad) ps.push_back(PS("ladder", lad));
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) { ok(what, false, std::string("ladder=") + tag + " rc=" + std::to_string(rc)); return; }
+
+        std::vector<uint16_t> got((size_t)M * row);
+        st_memcpy(got.data(), d_qkv, got.size() * 2, hipMemcpyDeviceToHost);
+
+        double num = 0.0, dnorm = 0.0;
+        int64_t untouched_bad = 0;
+        for (int64_t m = 0; m < M; ++m) {
+            const size_t base = (size_t)m * row;
+            for (int64_t h = 0; h < n_rope; ++h) {
+                for (int64_t i = 0; i < half; ++i) {
+                    const size_t i0 = base + (size_t)h * hd + i;
+                    /* `head` is HF's proportional RoPE: pair i is (i, i + head_dim/2). */
+                    const size_t i1 = i0 + ((lad && !std::strcmp(lad, "head")) ? hd / 2 : half);
+                    const float x0 = h_bf16(saved[(size_t)i0]), x1 = h_bf16(saved[(size_t)i1]);
+                    const float inv = 1.0f / powf(theta, (float)(2 * i) / (float)den);
+                    float s, c;
+                    sincosf((float)pos[(size_t)m] * inv, &s, &c);
+                    const float w0 = x0 * c - x1 * s, w1 = x0 * s + x1 * c;
+                    const float g0 = h_bf16(got[(size_t)i0]), g1 = h_bf16(got[(size_t)i1]);
+                    num += (double)(g0 - w0) * (double)(g0 - w0) +
+                           (double)(g1 - w1) * (double)(g1 - w1);
+                    dnorm += (double)w0 * w0 + (double)w1 * w1;
+                }
+            }
+            for (int64_t e = 0; e < hd; ++e)   /* the V head is untouched, so exact */
+                if (got[base + (size_t)n_rope * hd + e] != saved[base + (size_t)n_rope * hd + e])
+                    ++untouched_bad;
+        }
+        const double rel = dnorm > 0.0 ? std::sqrt(num / dnorm) : 0.0;
+        ok(what, rel < 2e-3 && untouched_bad == 0, std::string("ladder=") + tag + " rel_l2=" +
+             std::to_string(rel) + " vhead-moved=" + std::to_string(untouched_bad));
+    }
+}
+
 /* ---- the two fp8 fusions, against the pair each one replaces -------------------------------- */
 //
 // THE INVARIANT IS NOT "CLOSE", IT IS BYTE-IDENTICAL, which is why this compares against the
@@ -4369,6 +5493,254 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
         for (size_t i = 0; i < r0.size(); ++i) nd += r0[i] != r1[i];
         ok("rmsnorm_quant_fp8 leaves the same residual behind", nd == 0,
            "differs " + std::to_string(nd));
+    }
+}
+
+/* ---- gelu_mul_quant_i8, against gelu_mul + quant_act_i8 -------------------------------------
+ * Gemma 4 31B's per-rank feed-forward width (10752 of 21504 at two ranks), both batch widths. */
+static void gelu_mul_quant_i8_numeric(const Plugin& pl) {
+    const RadKernelInfo* gm = find(pl, "gelu_mul_bf16");
+    const RadKernelInfo* qz = find(pl, "quant_act_i8");
+    const RadKernelInfo* fz = find(pl, "gelu_mul_quant_i8");
+    if (!gm || !qz || !fz) { ok("gelu_mul_quant_i8 vs its pair", false, "rows absent"); return; }
+    for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)40 }) {
+        const int64_t n = 10752;
+        std::vector<uint16_t> hgu((size_t)M * 2 * n);
+        for (size_t i = 0; i < hgu.size(); ++i)
+            hgu[i] = h_to_bf16(std::ldexp(1.0f, (int)((i / 512) % 5) - 2) * (0.029f * (float)((i * 41) % 103) - 1.5f));
+        void* dgu = dalloc(hgu.size() * 2);
+        void* dy[2] = { dalloc((size_t)M * n * 2), dalloc((size_t)M * n * 2) };
+        void* dq[2] = { dalloc((size_t)M * n), dalloc((size_t)M * n) };
+        void* ds[2] = { dalloc((size_t)M * 4), dalloc((size_t)M * 4) };
+        if (!dgu || !dy[1] || !dq[1] || !ds[1]) { ok("gelu_mul_quant_i8 alloc", false, "hipMalloc failed"); return; }
+        st_memcpy(dgu, hgu.data(), hgu.size() * 2, hipMemcpyHostToDevice);
+        int rc = launch_row(gm, { T(dgu, RAD_BF16, { M, 2 * n }), T(dy[0], RAD_BF16, { M, n }) },
+                            { PI("M", M), PI("n", n), PS("dtype", "bf16") });
+        if (rc == RAD_OK)
+            rc = launch_row(qz, { T(dy[0], RAD_BF16, { M, n }), T(dq[0], RAD_I8, { M, n }), T(ds[0], RAD_F32, { M }),
+                                  T(nullptr, RAD_F32, {}) },
+                            { PI("M", M), PI("n", n), PI("group", n), PS("dtype", "bf16") });
+        if (rc == RAD_OK)
+            rc = launch_row(fz, { T(dgu, RAD_BF16, { M, 2 * n }), T(dq[1], RAD_I8, { M, n }), T(ds[1], RAD_F32, { M }),
+                                  T(dy[1], RAD_BF16, { M, n }) },
+                            { PI("M", M), PI("n", n), PS("dtype", "bf16") });
+        const std::string what = "gelu_mul_quant_i8 M=" + std::to_string(M);
+        if (rc != RAD_OK) { ok((what + " vs gelu_mul + quant_act_i8").c_str(), false, "rc=" + std::to_string(rc)); continue; }
+        std::vector<uint16_t> y0((size_t)M * n), y1((size_t)M * n);
+        std::vector<uint8_t>  q0((size_t)M * n), q1((size_t)M * n);
+        std::vector<float>    s0((size_t)M), s1((size_t)M);
+        st_memcpy(y0.data(), dy[0], y0.size() * 2, hipMemcpyDeviceToHost);
+        st_memcpy(y1.data(), dy[1], y1.size() * 2, hipMemcpyDeviceToHost);
+        st_memcpy(q0.data(), dq[0], q0.size(), hipMemcpyDeviceToHost);
+        st_memcpy(q1.data(), dq[1], q1.size(), hipMemcpyDeviceToHost);
+        st_memcpy(s0.data(), ds[0], s0.size() * 4, hipMemcpyDeviceToHost);
+        st_memcpy(s1.data(), ds[1], s1.size() * 4, hipMemcpyDeviceToHost);
+        int ny = 0, nq = 0, ns = 0, nz = 0;
+        for (size_t i = 0; i < y0.size(); ++i) ny += y0[i] != y1[i];
+        for (size_t i = 0; i < q0.size(); ++i) { nq += q0[i] != q1[i]; nz += q1[i] != 0; }
+        for (size_t i = 0; i < s0.size(); ++i) ns += std::memcmp(&s0[i], &s1[i], 4) != 0;
+        ok((what + " is byte-identical to gelu_mul + quant_act_i8").c_str(), ny == 0 && nq == 0 && ns == 0 && nz > (int)q1.size() / 2,
+           "bf16 differs " + std::to_string(ny) + ", codes " + std::to_string(nq) + ", scales " + std::to_string(ns) +
+           ", nonzero codes " + std::to_string(nz));
+    }
+}
+
+/* ---- qkv_norm_rope, against the five ops it replaces ------------------------------------------
+ *
+ * rmsnorm_p (v, or the raw k under v_from_k), rmsnorm over the q heads and over the k heads, then
+ * rope over q and over k -- kernel by kernel, against the one dispatch. Both of Gemma 4 31B's
+ * classes at one rank of two: sliding (head_dim 256, 16 q over 8 kv heads, full rotary, separate v)
+ * and global (512, 16 over 2, the proportional `head` ladder over 128, k == v), at batch heights
+ * that put the q/k norms at every width r4d_act_threads answers -- including 256 at head_dim 512,
+ * where a thread of the standalone norm folds two channels. */
+static void qkv_norm_rope_numeric(const Plugin& pl) {
+    const RadKernelInfo* np  = find(pl, "rmsnorm_p_bf16");
+    const RadKernelInfo* nrm = find(pl, "rmsnorm_bf16");
+    const RadKernelInfo* rp  = find(pl, "rope_bf16");
+    const RadKernelInfo* fz  = find(pl, "qkv_norm_rope_bf16");
+    if (!np || !nrm || !rp || !fz) { ok("qkv_norm_rope vs its five", false, "rows absent"); return; }
+    struct Cls { int64_t hd, nq, nkv, rot; const char* ladder; double theta; bool vk; };
+    for (const Cls& cl : { Cls{ 256, 16, 8, 256, "rotary", 10000.0, false },
+                           Cls{ 512, 16, 2, 128, "head", 1000000.0, true } }) {
+        for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)40 }) {
+            const int64_t QD = cl.nq * cl.hd, KD = cl.nkv * cl.hd;
+            std::vector<uint16_t> hq((size_t)M * QD), hk((size_t)M * KD), hv((size_t)M * KD);
+            std::vector<uint16_t> hqw((size_t)cl.hd), hkw((size_t)cl.hd);
+            std::vector<int32_t>  hp((size_t)M);
+            for (size_t i = 0; i < hq.size(); ++i) hq[i] = h_to_bf16(0.031f * (float)((i * 37) % 97) - 1.4f);
+            for (size_t i = 0; i < hk.size(); ++i) hk[i] = h_to_bf16(0.027f * (float)((i * 53) % 89) - 1.1f);
+            for (size_t i = 0; i < hv.size(); ++i) hv[i] = h_to_bf16(0.023f * (float)((i * 29) % 83) - 0.9f);
+            for (int64_t c = 0; c < cl.hd; ++c) {
+                hqw[(size_t)c] = h_to_bf16(0.6f + 0.004f * (float)((c * 19) % 51));
+                hkw[(size_t)c] = h_to_bf16(0.5f + 0.005f * (float)((c * 11) % 47));
+            }
+            for (int64_t m = 0; m < M; ++m) hp[(size_t)m] = (int32_t)(1000 + 7 * m);
+            void* dq[2] = { dalloc(hq.size() * 2), dalloc(hq.size() * 2) };
+            void* dk[2] = { dalloc(hk.size() * 2), dalloc(hk.size() * 2) };
+            void* dv[2] = { dalloc(hv.size() * 2), dalloc(hv.size() * 2) };
+            void* dqw = dalloc(hqw.size() * 2);
+            void* dkw = dalloc(hkw.size() * 2);
+            void* dp  = dalloc(hp.size() * 4);
+            if (!dq[1] || !dk[1] || !dv[1] || !dqw || !dkw || !dp) { ok("qkv_norm_rope alloc", false, "hipMalloc failed"); return; }
+            for (int j = 0; j < 2; ++j) {
+                st_memcpy(dq[j], hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+                st_memcpy(dk[j], hk.data(), hk.size() * 2, hipMemcpyHostToDevice);
+                st_memcpy(dv[j], hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+            }
+            st_memcpy(dqw, hqw.data(), hqw.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(dkw, hkw.data(), hkw.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(dp, hp.data(), hp.size() * 4, hipMemcpyHostToDevice);
+            const double eps = 1e-6, wadd = 0.0;
+            /* --- the five, in the order the unfused block issues them --- */
+            int rc = launch_row(np, { T(cl.vk ? dk[0] : dv[0], RAD_BF16, { M * cl.nkv, cl.hd }), T(dv[0], RAD_BF16, { M * cl.nkv, cl.hd }) },
+                                { PI("M", M * cl.nkv), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16") });
+            if (rc == RAD_OK)
+                rc = launch_row(nrm, { T(dq[0], RAD_BF16, { M * cl.nq, cl.hd }), T(dqw, RAD_BF16, { cl.hd }), T(dq[0], RAD_BF16, { M * cl.nq, cl.hd }) },
+                                { PI("M", M * cl.nq), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd) });
+            if (rc == RAD_OK)
+                rc = launch_row(nrm, { T(dk[0], RAD_BF16, { M * cl.nkv, cl.hd }), T(dkw, RAD_BF16, { cl.hd }), T(dk[0], RAD_BF16, { M * cl.nkv, cl.hd }) },
+                                { PI("M", M * cl.nkv), PI("n", cl.hd), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd) });
+            for (int j = 0; j < 2 && rc == RAD_OK; ++j)
+                rc = launch_row(rp, { T(j ? dk[0] : dq[0], RAD_BF16, { M, (j ? cl.nkv : cl.nq) * cl.hd }), T(dp, RAD_I32, { M }) },
+                                { PI("M", M), PI("head_dim", cl.hd), PI("n_head", j ? cl.nkv : cl.nq), PI("n_head_kv", 0),
+                                  PF("theta", cl.theta), PF("scale", 1.0), PS("mode", "neox"), PI("rotary_dim", cl.rot),
+                                  PS("ladder", cl.ladder) });
+            /* --- the one --- */
+            if (rc == RAD_OK)
+                rc = launch_row(fz, { T(dq[1], RAD_BF16, { M, QD }), T(dk[1], RAD_BF16, { M, KD }), T(dv[1], RAD_BF16, { M, KD }),
+                                      T(dp, RAD_I32, { M }), T(dqw, RAD_BF16, { cl.hd }), T(dkw, RAD_BF16, { cl.hd }) },
+                                { PI("M", M), PI("head_dim", cl.hd), PI("n_head", cl.nq), PI("n_head_kv", cl.nkv),
+                                  PF("theta", cl.theta), PF("eps", eps), PF("scale", 1.0), PS("mode", "neox"),
+                                  PI("rotary_dim", cl.rot), PS("ladder", cl.ladder), PF("wadd", wadd),
+                                  PI("v_from_k", cl.vk ? 1 : 0), PS("dtype", "bf16") });
+            const std::string what = std::string("qkv_norm_rope hd=") + std::to_string(cl.hd) + " M=" + std::to_string(M);
+            if (rc != RAD_OK) { ok((what + " vs its five").c_str(), false, "rc=" + std::to_string(rc)); continue; }
+            int nd = 0, moved = 0;
+            for (int t = 0; t < 3; ++t) {
+                void* const* d = t == 0 ? dq : (t == 1 ? dk : dv);
+                const size_t n = t == 0 ? hq.size() : hk.size();
+                std::vector<uint16_t> a(n), b(n);
+                st_memcpy(a.data(), d[0], n * 2, hipMemcpyDeviceToHost);
+                st_memcpy(b.data(), d[1], n * 2, hipMemcpyDeviceToHost);
+                const std::vector<uint16_t>& h0 = t == 0 ? hq : (t == 1 ? hk : hv);
+                for (size_t i = 0; i < n; ++i) { nd += a[i] != b[i]; moved += b[i] != h0[i]; }
+            }
+            ok((what + " is byte-identical to rmsnorm_p + rmsnorm x2 + rope x2").c_str(), nd == 0 && moved > 0,
+               "differs " + std::to_string(nd) + ", changed from the input " + std::to_string(moved));
+        }
+    }
+}
+
+/* ---- rmsnorm_quant_i8, against the chain it replaces ------------------------------------------
+ *
+ * Byte-identical, for the reason the fp8 fusions above give, in all three forms a sandwich-norm
+ * model issues: the plain norm + quantiser (a first block's entry), the junction without a scalar
+ * (attention -> feed-forward) and with one (feed-forward -> the next layer). The unfused chain is
+ * rmsnorm(x; w_post) -> add(residual) -> scale -> rmsnorm(residual; w) -> quant_act_i8, run here
+ * kernel by kernel. bf16 gains, which is what Gemma's checkpoint stores, and two batch heights so
+ * both of r4d_act_threads' widths a decode step meets are covered (1024 at M <= 32, 512 above). */
+static void rmsnorm_quant_i8_numeric(const Plugin& pl) {
+    const RadKernelInfo* nrm = find(pl, "rmsnorm_bf16");
+    const RadKernelInfo* ad  = find(pl, "add_bf16");
+    const RadKernelInfo* scl = find(pl, "scale_bf16");
+    const RadKernelInfo* qz  = find(pl, "quant_act_i8");
+    const RadKernelInfo* rq  = find(pl, "rmsnorm_quant_i8");
+    if (!nrm || !ad || !scl || !qz || !rq) { ok("rmsnorm_quant_i8 vs its chain", false, "rows absent"); return; }
+    for (const int64_t M : { (int64_t)1, (int64_t)8, (int64_t)40 }) {
+        const int64_t K = 5376;   /* Gemma 4 31B's hidden width: 336 sixteen-byte k steps, not a power of two */
+        std::vector<uint16_t> hx((size_t)M * K), hr((size_t)M * K), hw((size_t)K), hp((size_t)K);
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t c = 0; c < K; ++c) {
+                const float m = std::ldexp(1.0f, (int)((c / 384) % 6) - 3);
+                const float v = m * (0.037f * (float)((r * 29 + c * 13) % 71) - 1.3f);
+                hx[(size_t)r * K + c] = h_to_bf16(c == (r * 37) % K ? v * 19.0f : v);
+                hr[(size_t)r * K + c] = h_to_bf16(0.019f * (float)((r * 13 + c * 29) % 67) - 0.6f);
+            }
+        for (int64_t c = 0; c < K; ++c) {
+            hw[(size_t)c] = h_to_bf16(0.004f * (float)((c * 19) % 51) - 0.1f);
+            hp[(size_t)c] = h_to_bf16(0.9f + 0.003f * (float)((c * 7) % 41));
+        }
+        const uint16_t hs = h_to_bf16(0.373f);
+        void* d_x = dalloc((size_t)M * K * 2);
+        void* d_w = dalloc((size_t)K * 2);
+        void* d_p = dalloc((size_t)K * 2);
+        void* d_sc = dalloc(4);
+        void* d_t = dalloc((size_t)M * K * 2);
+        void* d_r[2] = { dalloc((size_t)M * K * 2), dalloc((size_t)M * K * 2) };
+        void* d_y[2] = { dalloc((size_t)M * K * 2), dalloc((size_t)M * K * 2) };
+        void* d_q[2] = { dalloc((size_t)M * K), dalloc((size_t)M * K) };
+        void* d_s[2] = { dalloc((size_t)M * 4), dalloc((size_t)M * 4) };
+        if (!d_x || !d_w || !d_p || !d_sc || !d_t || !d_r[1] || !d_y[1] || !d_q[1] || !d_s[1]) {
+            ok("rmsnorm_quant_i8 alloc", false, "hipMalloc failed");
+            return;
+        }
+        st_memcpy(d_x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_w, hw.data(), hw.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_p, hp.data(), hp.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_sc, &hs, 2, hipMemcpyHostToDevice);
+        const double eps = 1e-6, wadd = 0.0;
+        const std::vector<RadParam> pn = { PI("M", M), PI("n", K), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd) };
+        const std::vector<RadParam> pe = { PI("M", M), PI("n", K), PS("dtype", "bf16") };
+        const std::vector<RadParam> pq = { PI("M", M), PI("n", K), PI("group", K), PS("dtype", "bf16") };
+
+        auto compare = [&](const std::string& what, bool res) {
+            std::vector<uint16_t> y0((size_t)M * K), y1((size_t)M * K), r0((size_t)M * K), r1((size_t)M * K);
+            std::vector<uint8_t>  q0((size_t)M * K), q1((size_t)M * K);
+            std::vector<float>    s0((size_t)M), s1((size_t)M);
+            st_memcpy(y0.data(), d_y[0], y0.size() * 2, hipMemcpyDeviceToHost);
+            st_memcpy(y1.data(), d_y[1], y1.size() * 2, hipMemcpyDeviceToHost);
+            st_memcpy(q0.data(), d_q[0], q0.size(), hipMemcpyDeviceToHost);
+            st_memcpy(q1.data(), d_q[1], q1.size(), hipMemcpyDeviceToHost);
+            st_memcpy(s0.data(), d_s[0], s0.size() * 4, hipMemcpyDeviceToHost);
+            st_memcpy(s1.data(), d_s[1], s1.size() * 4, hipMemcpyDeviceToHost);
+            st_memcpy(r0.data(), d_r[0], r0.size() * 2, hipMemcpyDeviceToHost);
+            st_memcpy(r1.data(), d_r[1], r1.size() * 2, hipMemcpyDeviceToHost);
+            int ny = 0, nq = 0, ns = 0, nr = 0, nz = 0;
+            for (size_t i = 0; i < y0.size(); ++i) ny += y0[i] != y1[i];
+            for (size_t i = 0; i < q0.size(); ++i) nq += q0[i] != q1[i];
+            for (size_t i = 0; i < s0.size(); ++i) ns += std::memcmp(&s0[i], &s1[i], 4) != 0;
+            if (res) for (size_t i = 0; i < r0.size(); ++i) nr += r0[i] != r1[i];
+            for (size_t i = 0; i < q1.size(); ++i) nz += q1[i] != 0;
+            ok((what + " M=" + std::to_string(M)).c_str(), ny == 0 && nq == 0 && ns == 0 && nr == 0 && nz > (int)q1.size() / 2,
+               "bf16 differs " + std::to_string(ny) + ", codes " + std::to_string(nq) + ", scales " +
+               std::to_string(ns) + ", residual " + std::to_string(nr) + ", nonzero codes " + std::to_string(nz));
+        };
+        auto norm_quant = [&](void* src) {   /* rmsnorm(src; w) -> quant_act_i8, into slot 0 */
+            int rc = launch_row(nrm, { T(src, RAD_BF16, { M, K }), T(d_w, RAD_BF16, { K }), T(d_y[0], RAD_BF16, { M, K }) }, pn);
+            if (rc == RAD_OK)
+                rc = launch_row(qz, { T(d_y[0], RAD_BF16, { M, K }), T(d_q[0], RAD_I8, { M, K }),
+                                      T(d_s[0], RAD_F32, { M }), T(nullptr, RAD_F32, {}) }, pq);
+            return rc;
+        };
+
+        /* --- the plain form --- */
+        int rc = norm_quant(d_x);
+        if (rc == RAD_OK)
+            rc = launch_row(rq, { T(d_x, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}), T(d_w, RAD_BF16, { K }),
+                                  T(d_q[1], RAD_I8, { M, K }), T(d_s[1], RAD_F32, { M }), T(d_y[1], RAD_BF16, { M, K }),
+                                  T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}) }, pn);
+        if (rc != RAD_OK) ok("rmsnorm_quant_i8 vs rmsnorm + quant_act_i8", false, "rc=" + std::to_string(rc));
+        else compare("rmsnorm_quant_i8 is byte-identical to rmsnorm + quant_act_i8", false);
+
+        /* --- the junction, without and with the scalar --- */
+        for (const bool with_sc : { false, true }) {
+            st_memcpy(d_r[0], hr.data(), hr.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(d_r[1], hr.data(), hr.size() * 2, hipMemcpyHostToDevice);
+            rc = launch_row(nrm, { T(d_x, RAD_BF16, { M, K }), T(d_p, RAD_BF16, { K }), T(d_t, RAD_BF16, { M, K }) }, pn);
+            if (rc == RAD_OK)
+                rc = launch_row(ad, { T(d_r[0], RAD_BF16, { M, K }), T(d_t, RAD_BF16, { M, K }), T(d_r[0], RAD_BF16, { M, K }) }, pe);
+            if (rc == RAD_OK && with_sc)
+                rc = launch_row(scl, { T(d_r[0], RAD_BF16, { M, K }), T(d_sc, RAD_BF16, { 1 }), T(d_r[0], RAD_BF16, { M, K }) }, pe);
+            if (rc == RAD_OK) rc = norm_quant(d_r[0]);
+            if (rc == RAD_OK)
+                rc = launch_row(rq, { T(d_x, RAD_BF16, { M, K }), T(d_r[1], RAD_BF16, { M, K }), T(d_w, RAD_BF16, { K }),
+                                      T(d_q[1], RAD_I8, { M, K }), T(d_s[1], RAD_F32, { M }), T(d_y[1], RAD_BF16, { M, K }),
+                                      T(d_p, RAD_BF16, { K }),
+                                      with_sc ? T(d_sc, RAD_BF16, { 1 }) : T(nullptr, RAD_BF16, {}) }, pn);
+            const std::string what = with_sc ? "rmsnorm_quant_i8 junction with scalar" : "rmsnorm_quant_i8 junction";
+            if (rc != RAD_OK) ok((what + " vs rmsnorm + add + scale + rmsnorm + quant_act_i8").c_str(), false, "rc=" + std::to_string(rc));
+            else compare(what + " is byte-identical to its chain", true);
+        }
     }
 }
 
@@ -5328,21 +6700,10 @@ static void perf_row(const Plugin& pl, const char* name, std::vector<RadTensor> 
         return;
     }
 
-    hipEvent_t e0, e1;
-    st_ev_create(&e0);
-    st_ev_create(&e1);
-    st_ev_record(e0, nullptr);
-    for (int i = 0; i < iters; ++i) {
+    const double us = st_time_us([&](int i) {
         ts[widx].data = (uint8_t*)wbase + (size_t)(i % copies) * wbytes;
         r->launch(&a, nullptr);
-    }
-    st_ev_record(e1, nullptr);
-    st_ev_sync(e1);
-    float ms = 0;
-    st_ev_elapsed(&ms, e0, e1);
-    st_ev_destroy(e0);
-    st_ev_destroy(e1);
-    const double us = (double)ms * 1000.0 / iters;
+    }, iters, nullptr);
     std::printf("  %-22s %8.1f us   %6.1f GB/s\n", name, us, bytes / (us * 1e3));
 }
 
@@ -5557,16 +6918,7 @@ static void qsa_perf(const Plugin& pl, int64_t ctx, int64_t M, int iters) {
             }
             st_ev_destroy(w0); st_ev_destroy(w1);
         }
-        hipEvent_t e0, e1;
-        st_ev_create(&e0); st_ev_create(&e1);
-        st_ev_record(e0, nullptr);
-        for (int i = 0; i < iters; ++i) r->launch(&a, nullptr);
-        st_ev_record(e1, nullptr);
-        st_ev_sync(e1);
-        float ms = 0;
-        st_ev_elapsed(&ms, e0, e1);
-        st_ev_destroy(e0); st_ev_destroy(e1);
-        const double us = (double)ms * 1000.0 / iters;
+        const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
         std::printf("  %-30s %9.2f us   %6.1f GB/s\n", name, us, bytes / (us * 1e3));
     };
 
@@ -5869,16 +7221,7 @@ static void moe_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E = 512,
                 }
                 st_ev_destroy(w0); st_ev_destroy(w1);
             }
-            hipEvent_t e0, e1;
-            st_ev_create(&e0); st_ev_create(&e1);
-            st_ev_record(e0, nullptr);
-            for (int i = 0; i < iters; ++i) r->launch(&a, nullptr);
-            st_ev_record(e1, nullptr);
-            st_ev_sync(e1);
-            float ms = 0.0f;
-            st_ev_elapsed(&ms, e0, e1);
-            st_ev_destroy(e0); st_ev_destroy(e1);
-            const double us = (double)ms * 1000.0 / iters;
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
             st_memcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost);
             std::string same = "";
             if (f == 0) {
@@ -6193,16 +7536,7 @@ static void hc_prefill(const Plugin& pl, int64_t M, int iters, bool timed, bool 
                 st_ev_elapsed(&wms, w0, w1);
             }
             st_ev_destroy(w0); st_ev_destroy(w1);
-            hipEvent_t e0, e1;
-            st_ev_create(&e0); st_ev_create(&e1);
-            st_ev_record(e0, hs);
-            for (int i = 0; i < iters; ++i) r->launch(&a, rst);
-            st_ev_record(e1, hs);
-            st_ev_sync(e1);
-            float ms = 0.0f;
-            st_ev_elapsed(&ms, e0, e1);
-            st_ev_destroy(e0); st_ev_destroy(e1);
-            const double us = (double)ms * 1000.0 / iters;
+            const double us = st_time_us([&](int) { r->launch(&a, rst); }, iters, hs);
             const double flop = 2.0 * (double)M * (double)HN * (double)(2 * lr + hc);
             std::printf("%s at M=%lld (n %lld, hc %lld, lowrank %lld, inject, fp8 twin + "
                         "rotated), %s: %.1f us a call, %.1f TFLOP/s\n", rn, (long long)M,
@@ -10280,18 +11614,9 @@ static void moe16_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, int
                 if (pl.pin_moe) pl.pin_moe(0);
                 continue;
             }
-            hipEvent_t e0, e1;
-            st_ev_create(&e0); st_ev_create(&e1);
             for (int i = 0; i < 3; ++i) r->launch(&a, nullptr);
-            st_ev_record(e0, nullptr);
-            for (int i = 0; i < iters; ++i) r->launch(&a, nullptr);
-            st_ev_record(e1, nullptr);
-            st_ev_sync(e1);
-            float ms = 0.0f;
-            st_ev_elapsed(&ms, e0, e1);
-            st_ev_destroy(e0); st_ev_destroy(e1);
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
             if (pl.pin_moe) pl.pin_moe(0);
-            const double us = (double)ms * 1000.0 / iters;
             st_memcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost);
             std::string same;
             if (f == 0) first = got;
@@ -10691,7 +12016,7 @@ static void ar_three_rank(const Plugin& pl, const std::vector<int>& devs, const 
  * sums correctly. This one gives every element its own value, so a word reduced by the wrong
  * owner, gathered from the wrong slot or dropped at a short shard's end is a wrong number at a
  * known index. The sizes walk the uneven split: words % 3 of 0, 1 and 2, from a 16-word message
- * to the row's 20971520-element ceiling, in place (how every block issues it) and once out of
+ * to past the old 20971520 ceiling, in place (how every block issues it) and once out of
  * place, back to back on ONE instance so the slot parity and the changing block count are
  * exercised the way a step's mixed messages exercise them. The oracle is the fold the kernel
  * claims -- fp32 in ascending rank order, rounded once -- so it is bit for bit, and so it is also
@@ -10770,8 +12095,9 @@ static void ar_three_rank_pattern(const Plugin& pl, const std::vector<int>& devs
     struct Run { const char* dtype; std::vector<int64_t> sizes; int oop; };
     const std::vector<Run> runs = {
         /* bf16, the residual: words = numel / 8. 2048 x 2048 rows is words % 3 == 2, x 2049 is
-         * 0, x 2050 is 1; 128 is 16 words (1), 24008 is 3001 (1); 20971520 the ceiling (1). */
-        { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 4194304 }, 2 },
+         * 0, x 2050 is 1; 128 is 16 words (1), 24008 is 3001 (1); 20971520 the old ceiling (1);
+         * 46137344, Gemma 4's feed-forward reduce at an 8192-token chunk, past it (1). */
+        { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304 }, 2 },
         /* fp32: words = numel / 4. 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580 -> 262145 (2). */
         { "fp32", { 8196, 4100, 1048580 }, 0 },
     };
@@ -11246,6 +12572,43 @@ static void device_phase(const Plugin& pl) {
     attn_case(pl, "attn_decode_h256_gqa6_bf16kv",  256, 6,  1, "bf16",     0);
     attn_case(pl, "attn_decode_h128_gqa4_fp8kv",   128, 4,  1, "fp8_e4m3", 0);
     attn_case(pl, "attn_decode_h128_gqa4_bf16kv",  128, 4,  1, "bf16",     0);
+    attn_case(pl, "attn_prefill_h64_gqa4_bf16kv",   64, 4, 32, "bf16",     1);
+    attn_case(pl, "attn_prefill_h64_gqa4_bf16kv",   64, 4,  1, "bf16",     1);
+    /* Gemma 4 dense sliding window: decode only, so the window is threaded through -- 1024 is the
+     * model's window. It exercises the windowed split law and the WIN=1 template the way the
+     * drafter leg does; max_ctx here is smaller than the window, so the span clamps to the context. */
+    attn_case(pl, "attn_decode_h256_gqa2_fp8kv",   256, 2,  1, "fp8_e4m3", 0, 1024);
+    attn_case(pl, "attn_decode_h256_gqa2_bf16kv", 256, 2,  1, "bf16",     0, 1024);
+    /* Gemma 4 dense sliding window: the PREFILL leg, the band above q_len 32 that a trunk layer
+     * needs on the device (libref is an opt-in fallback the engine refuses by default, spec §17).
+     * The windowed query-tiled prefill kernel; window 1024 is the model's, threaded through to
+     * instantiate WIN=1 the way the decode leg does. max_ctx here (64) is smaller than the window, so the span clamps to the
+     * context and the launch is the full-attention form. */
+    attn_case(pl, "attn_prefill_h256_gqa2_fp8kv",  256, 2, 32, "fp8_e4m3", 1, 1024);
+    attn_case(pl, "attn_prefill_h256_gqa2_bf16kv", 256, 2, 32, "bf16",     1, 1024);
+    /* Gemma 4 dense global: head_dim 512, full attention, on the windowed kernel -- one row for
+     * every q_len, so a prefill-shaped launch (q_len 32) and a decode one (1) of the same row; the
+     * numeric check of both follows. */
+    attn_case(pl, "attn_window_h512_gqa8_fp8kv",  512, 8, 32, "fp8_e4m3", 1);
+    attn_case(pl, "attn_window_h512_gqa8_bf16kv", 512, 8, 32, "bf16",     1);
+    attn_case(pl, "attn_window_h512_gqa8_fp8kv",  512, 8,  1, "fp8_e4m3", 0);
+    attn_case(pl, "attn_window_h512_gqa8_bf16kv", 512, 8,  1, "bf16",     0);
+    /* The numeric attention check: the same rows, but with random data and a comparison
+     * against the inline oracle, plus a negative control. */
+    attn_numeric_case(pl, "attn_window_h512_gqa8_fp8kv",  512, 8, 32, "fp8_e4m3", 0);
+    attn_numeric_case(pl, "attn_window_h512_gqa8_bf16kv", 512, 8, 32, "bf16",     0);
+    attn_numeric_case(pl, "attn_window_h512_gqa8_fp8kv",  512, 8,  1, "fp8_e4m3", 0);
+    attn_numeric_case(pl, "attn_window_h512_gqa8_bf16kv", 512, 8,  1, "bf16",     0);
+    /* The h256/gqa2 PREFILL numeric check. Unlike the decode leg (ctx 64 < window, so the window
+     * clamps to the context), ctx here is 2048 > window 1024, so the window actually bites: for
+     * query row 0, pos = 2048-64 = 1984 and the visible keys are [961..1984], so the kernel's
+     * wlo0 = 961 and tstart = 961/48 = 20 -- exercising both the window mask (keys below 961 are
+     * masked) and the below-window tile skip (tiles 0..19 are never walked). The oracle's
+     * visible() is the same bound, so the two agree. */
+    attn_numeric_case(pl, "attn_prefill_h256_gqa2_fp8kv",    256, 2, 64, "fp8_e4m3", 1024, 2048);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa2_bf16kv",   256, 2, 64, "bf16",     1024, 2048);
+    attn_numeric_case(pl, "attn_decode_h256_gqa2_fp8kv",    256, 2,  1, "fp8_e4m3", 1024);
+    attn_numeric_case(pl, "attn_decode_h256_gqa2_bf16kv",   256, 2,  1, "bf16",     1024);
     attn_gq_fold_case(pl, 3, false);
     attn_gq_fold_case(pl, 24, false);
     attn_gq_fold_case(pl, 3, true);
@@ -12233,6 +13596,17 @@ static void device_phase(const Plugin& pl) {
         mxfp4a8_numeric(pl, "gemm_mxfp4a8_decode", 64, 512, 2560, 0, true);
         mxfp4a8_numeric(pl, "gemm_mxfp4a8_decode", 5, 1040, 576, 0, true);
         mxd_overlap_case(pl);
+        /* PARTS (ParoQuant): each part of the weight against its own copy of the activation, with
+         * bounds that do not fall on a tile of any kernel's, two parts and three, at every band. */
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_nt_m64", 7, 400, 640, 0, true, {}, 144);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_nt_m64", 40, 400, 640, 0, true, {}, 144, 288);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_decode", 8, 400, 2560, 0, true, {}, 128);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_decode", 40, 512, 2560, 0, true, {}, 128, 384);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_decode", 4, 34816, 5120, 0, true, {}, 17408);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_tiled", 300, 400, 640, 2, true, {}, 192);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_tiled", 300, 400, 640, 4, true, {}, 96, 304);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_tiled", 2100, 512, 2560, 0, true, {}, 256);
+        mxfp4a8_numeric(pl, "gemm_mxfp4a8_tiled", 300, 34816, 5120, 0, true, {}, 17408);
         /* Above 64 rows, every branch of the measured table: 110+ column blocks, 48+, 8 or
          * fewer (with a K that is not a multiple of 128, so the slab falls back to 64), a deep K
          * on both sides of M=80, and the plain case; then every split and slab forced. */
@@ -12529,6 +13903,31 @@ static void device_phase(const Plugin& pl) {
         qsa_block_key_yarn_case(pl);
     }
 
+    if (sel("logit_softcap_bf16")) {
+        if (!g_case) std::printf("\nthe final-logit softcap, against the formula it implements\n");
+        logit_softcap_case(pl);
+    }
+
+    if (sel("rmsnorm_p_bf16")) {
+        if (!g_case) std::printf("\nthe weightless RMS norm, against the formula it implements\n");
+        rmsnorm_p_case(pl);
+    }
+
+    if (sel("gelu_mul_bf16")) {
+        if (!g_case) std::printf("\nthe gelu-gated product, against the formula it implements\n");
+        gelu_mul_case(pl);
+    }
+
+    if (sel("scale_bf16")) {
+        if (!g_case) std::printf("\nthe per-tensor scalar scale, against the multiply it implements\n");
+        scale_case(pl);
+    }
+
+    if (sel("rope_bf16")) {
+        if (!g_case) std::printf("\nthe rotary ladder, against an f32 mirror of the kernel at each width\n");
+        rope_ladder_case(pl);
+    }
+
     if (sel("moe_gemm_w4a8")) {
         if (!g_case) std::printf("\nthe 4-bit grouped MoE GEMM, against a host decode\n");
         /* One geometry; a gate/up pair whose odd experts are half as wide; a down projection
@@ -12649,6 +14048,58 @@ static void device_phase(const Plugin& pl) {
         moe_w4_rot(pl);
     }
 
+    if (g_case && !std::strcmp(g_case, "w5a16_perf")) {
+        w5a16_perf(pl, 4, 64, 17408, 5120);
+        w5a16_perf(pl, 4, 64, 5120, 17408);
+        w5a16_perf(pl, 4, 16, 17408, 5120);
+    }
+    for (int bits : { 4, 5 }) {
+        const char* row = bits == 4 ? "gemm_w4a8i8_tiled" : "gemm_w5a8i8_tiled";
+        if (!sel(row)) continue;
+        if (!g_case) std::printf("\nParoQuant int%d prefill GEMM (int8 WMMA), against the planes' meaning\n", bits);
+        wpa8i8_numeric(pl, bits, 300, 400, 640);
+        wpa8i8_numeric(pl, bits, 70, 272, 1280);
+        wpa8i8_numeric(pl, bits, 300, 400, 640, 192);
+        wpa8i8_numeric(pl, bits, 600, 512, 2560, 128, 384);
+        wpa8i8_numeric(pl, bits, 2100, 34816, 5120, 17408);
+        wpa8i8_numeric(pl, bits, 2048, 17408, 5120);
+        wpa8i8_numeric(pl, bits, 2048, 5120, 17408);
+    }
+
+    if (sel("gemm_w5a16_nt_m64")) {
+        if (!g_case) std::printf("\nParoQuant's 5-bit GEMM, against the planes' meaning\n");
+        w5a16_numeric(pl, 8, 272, 640);
+        w5a16_numeric(pl, 64, 400, 2560);
+        w5a16_numeric(pl, 5, 400, 640, 144);
+        w5a16_numeric(pl, 40, 512, 2560, 128, 384);
+        w5a16_numeric(pl, 300, 400, 640, 192);
+        w5a16_numeric(pl, 4, 34816, 5120, 17408);
+        w5a16_numeric(pl, 150, 5120, 17408);
+    }
+
+    if (sel("givens_rotate")) {
+        if (!g_case) std::printf("\nParoQuant's rotation to f16, against an f64 rotation\n");
+        givens_numeric(pl, 3, 5120, 1, 8, GvCase::Rotate);
+        givens_numeric(pl, 5, 5120, 2, 8, GvCase::Rotate);
+        givens_numeric(pl, 300, 6144, 2, 8, GvCase::Rotate);
+    }
+
+    if (sel("givens_dense_quant")) {
+        if (!g_case) std::printf("\nParoQuant's rotation as dense per-group matrices, int8 and E4M3 output, against libm's rotation\n");
+        for (const GvCase mode : { GvCase::DenseFp8, GvCase::DenseI8 }) {
+            givens_numeric(pl, 1, 128, 1, 8, mode);
+            givens_numeric(pl, 5, 5120, 2, 8, mode);
+            givens_numeric(pl, 8, 5120, 2, 8, mode);
+            givens_numeric(pl, 16, 5120, 1, 8, mode);
+            givens_numeric(pl, 300, 6144, 2, 8, mode);
+            givens_numeric(pl, 2048, 5120, 1, 8, mode);
+            givens_numeric(pl, 2048, 5120, 2, 8, mode);
+            givens_numeric(pl, 64, 17408, 1, 8, mode);
+            givens_numeric(pl, 2048, 17408, 1, 8, mode);
+            givens_numeric(pl, 7, 5120, 3, 2, mode);
+        }
+    }
+
     if (sel("gram_accum")) {
         if (!g_case) std::printf("\nthe GPTQ calibration accumulator, against an f64 host Gram\n");
         gram_accum_case(pl);
@@ -12748,6 +14199,18 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe fp8 fusions, against the pair each one replaces\n");
         fused_quant_fp8_numeric(pl);
     }
+    if (sel("gelu_mul_quant_i8")) {
+        if (!g_case) std::printf("\ngelu_mul_quant_i8, against the pair it replaces\n");
+        gelu_mul_quant_i8_numeric(pl);
+    }
+    if (sel("qkv_norm_rope_bf16")) {
+        if (!g_case) std::printf("\nqkv_norm_rope, against the five ops it replaces\n");
+        qkv_norm_rope_numeric(pl);
+    }
+    if (sel("rmsnorm_quant_i8")) {
+        if (!g_case) std::printf("\nrmsnorm_quant_i8, against the chain it replaces\n");
+        rmsnorm_quant_i8_numeric(pl);
+    }
 
     /* The MTP head's fc is K=10240; the DFlash2 drafter's is 25600, the largest K any shape in
      * the tree asks these kernels for.
@@ -12828,6 +14291,7 @@ static void device_phase(const Plugin& pl) {
      * at every one of the 128 sites, and the generated text is compared byte for byte against a
      * build that issues the pair instead. */
     skip_pair("ar_rmsnorm_quant_fp8", "two-rank fusion: needs a peer rank");
+    skip_pair("ar_rmsnorm_quant_i8", "two-rank fusion: needs a peer rank");
 
     dfree_all();
 }
@@ -12934,6 +14398,11 @@ static void usage(void) {
                 "             prefill-tile form (PF2 from M=512) compared byte for byte and timed\n"
                 "             as one op each;\n"
                 "             run it under libr4d/isa/trace.sh for its launches.\n"
+                "  --cold MIB:  with a --perf mode, time cold: read MIB through the caches before\n"
+                "             every timed launch (256 empties this card's L2 and last level) and\n"
+                "             time each launch alone, the median reported. Warm, a weight under\n"
+                "             64 MiB is read from cache after the first launch; the engine reads\n"
+                "             its weights cold.\n"
                 "  --perfmoe M [iters] [experts] [top_k] [pooled%%]:  the routed-expert w4 GEMM,\n"
                 "             both projections at rank 0's tp2 width split, over a skewed routing of\n"
                 "             an M-token chunk (512 experts, top 10 by default); every form, each\n"
@@ -13016,6 +14485,9 @@ int main(int argc, char** argv) {
             qsa_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) qsa_m = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) qsa_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--cold")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            g_cold = std::strtoll(argv[++i], nullptr, 0) << 20;
         } else if (!std::strcmp(argv[i], "--perfmoe")) {
             /* The routed-expert GEMM at a prefill chunk of M tokens, every prefill form. */
             if (i + 1 >= argc) { usage(); return 2; }

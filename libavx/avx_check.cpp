@@ -624,6 +624,31 @@ static bool hand_cases(const Lib& ref, const Lib& avx, bool verbose, int* n_chec
          .pi("M", BAND).pi("n", N).pi("width", WIDTH).pi("dilation", DIL).ps("dtype", "f32");
         hs.push_back(std::move(c));
 
+        /* LFM2's form of the same window: width 3, undilated, no residual and no activation. */
+        const int64_t CW = 3, CHIST = CW - 1, CSL = CHIST + 2;
+        Hand k("M = 64 over 5 rows, verifies of 3 and 2", "causal_conv1d", 1e-5);
+        k.dense(RAD_F32, { T, N }, hfill(55))
+         .dense(RAD_F32, { N, CW }, hfill(56, 0.5f))
+         .dense(RAD_F32, { 2, N, CSL }, hfill(57), true)
+         .idx({ 0, 3, 5 })
+         .idx({ 1, 0 })
+         .idx({ 7, 9 })
+         .idx({ 2, 3 })
+         .dense(RAD_F32, { T, N }, hfill(58), true)
+         .pi("M", BAND).pi("n", N).pi("width", CW).ps("dtype", "f32");
+        hs.push_back(std::move(k));
+
+        /* The antialiased resample ENLARGING a 4 x 4 table (a drawn case's grid is never larger
+         * than the table), one row shrinking it, and a 1 x 1 grid. */
+        static const int32_t kAaCrd[4][6] = { { 0, 6, 3, 1, 0, 5 }, { 0, 8, 4, 2, 0, 1 },
+                                              { 7, 7, 7, 2, 1, 7 }, { 9, 9, 9, 3, 1, 9 } };
+        Hand ga("a 4 x 4 table onto 7 x 9, 2 x 3 and 1 x 1 grids", "grid_embed_aa", 1e-6);
+        ga.dense(RAD_F32, { 6, N }, hfill(59), true)
+          .dense(RAD_F32, { 16, N }, hfill(60))
+          .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kAaCrd[i / 6][i % 6]; })
+          .pi("M", 6).pi("n", N).pi("side", 4).ps("dtype", "f32");
+        hs.push_back(std::move(ga));
+
         Hand n("M = 64 over 5 rows, verifies of 3 and 2", "ngram_ids", 0.0);
         n.idx({ 11, 12, 13, 21, 22 })
          .dense(RAD_I32, { 2, 2 + 2 }, [](int64_t i) { return (float)(100 + i); }, true)
@@ -746,6 +771,55 @@ static bool hand_cases(const Lib& ref, const Lib& avx, bool verbose, int* n_chec
         hs.push_back(std::move(s));
     }
 
+    /* ---- ParoQuant's rotation over real pairings: every stage of every group a permutation of
+     * its 128 columns read as pairs, two parts of three stages. The dense form over a drawn matrix
+     * a (part, group) -- the op takes whatever matrices the weight stores. --------------------- */
+    {
+        const int64_t M = 5, K = 256, S = 3, P = 2, G = 128;
+        std::vector<int32_t> pr((size_t)(P * S * K));
+        for (int64_t ps = 0; ps < P * S; ++ps)
+            for (int64_t g = 0; g < K / G; ++g) {
+                std::vector<int32_t> perm((size_t)G);
+                for (int64_t i = 0; i < G; ++i) perm[(size_t)i] = (int32_t)i;
+                uint64_t x = 0x9E3779B97F4A7C15ull * (uint64_t)(ps * 31 + g + 1);
+                for (int64_t i = G - 1; i > 0; --i) {
+                    x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+                    std::swap(perm[(size_t)i], perm[(size_t)(x % (uint64_t)(i + 1))]);
+                }
+                for (int64_t i = 0; i < G; ++i)
+                    pr[(size_t)(ps * K + g * G + i)] = (int32_t)(g * G + perm[(size_t)i]);
+            }
+        const auto h63 = hfill(63);
+        const auto scl = [h63](int64_t i) { return 1.25f + 0.75f * h63(i); };   /* (0.5, 2) */
+        const auto zero = [](int64_t) { return 0.0f; };
+        for (uint32_t ydt : { (uint32_t)RAD_F16, (uint32_t)RAD_F32 }) {
+            Hand h(ydt == RAD_F16 ? "two parts of three stages, y f16" : "two parts of three stages, y f32",
+                   "givens_rotate", 1e-5);
+            h.dense(RAD_BF16, { M, K }, hfill(61))
+             .dense(RAD_I32, { P * S, K }, [pr](int64_t i) { return (float)pr[(size_t)i]; })
+             .dense(RAD_F32, { P * S, K / 2 }, hfill(62, 3.0f))
+             .dense(RAD_F32, { P, K }, scl)
+             .dense(ydt, { M, P * K }, zero, true)
+             .pi("M", M).pi("n", K).pi("group", G).ps("dtype", "bf16").pi("stages", S)
+             .pi("parts", P);
+            hs.push_back(std::move(h));
+        }
+        /* A code may sit on a rounding edge that libref's f64 sum and libavx's f32 sum land on
+         * either side of, one step of the grid: the tolerance is a few such codes in 2560. */
+        for (const char* outq : { "fp8", "i8" }) {
+            const bool i8 = outq[0] == 'i';
+            Hand h(i8 ? "two parts, i8" : "two parts, fp8", "givens_dense_quant", 5e-3);
+            h.dense(RAD_BF16, { M, K }, hfill(64))
+             .dense(RAD_F16, { P * K, G }, hfill(65, 0.1f))
+             .dense(RAD_F32, { P, K }, scl)
+             .dense(i8 ? RAD_I8 : RAD_F8E4M3, { M, P * K }, zero, true)
+             .dense(RAD_F32, { M, P * K / G }, zero, true)
+             .pi("M", M).pi("n", K).pi("group", G).ps("dtype", "bf16").pi("parts", P)
+             .ps("out", outq);
+            hs.push_back(std::move(h));
+        }
+    }
+
     bool ok = true;
     int fails = 0;
     for (Hand& h : hs) {
@@ -863,18 +937,38 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    /* ---- 2. coverage */
-    int missing = 0;
+    /* ---- 2. coverage
+     *
+     * OPS WITH NO CPU PATH BY DECISION, named one by one: the image generator's (arch/qwenimage21).
+     * A DiT step at 2048^2 is about 4e14 FLOP, minutes on a CPU, so the generator is a GPU program
+     * and libavx serves none of its ops. The list is what keeps the rule a rule -- an op missing
+     * from libavx and not named here is still a kernel built and never wired. */
+    static const char* const kNoCpuPath[] = {
+        "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
+        "randn_lanes", "flow_euler", "chan_affine", "conv2d_nhwc", "l2norm_chan", "d2s_add",
+        "s2d_avg_add", "to_rgba8", "gelu_tanh", "scatter_add_rows", "attn_prefix_self",
+        "ln_mod_quant_fp8",
+    };
+    auto no_cpu_path = [](const char* op) {
+        for (const char* o : kNoCpuPath)
+            if (!std::strcmp(o, op)) return true;
+        return false;
+    };
+    int missing = 0, exempt = 0;
     for (int i = 0, n = ref.kernel_count(); i < n; ++i) {
         const RadKernelInfo* kr = ref.kernel_at(i);
         if (!kr || !kr->op) continue;
+        if (!avx.row(kr->op) && no_cpu_path(kr->op)) {
+            ++exempt;
+            continue;
+        }
         if (!avx.row(kr->op)) {
             std::printf("COVER   %-24s libref implements it, libavx does not\n", kr->op);
             ++missing;
         }
     }
-    std::printf("coverage: libref %d rows, libavx %d rows, %d op(s) missing\n",
-                ref.kernel_count(), avx.kernel_count(), missing);
+    std::printf("coverage: libref %d rows, libavx %d rows, %d op(s) missing, %d with no CPU path "
+                "(the image generator's)\n", ref.kernel_count(), avx.kernel_count(), missing, exempt);
 
     /* ---- 3/4. the numbers, per ISA level */
     const std::vector<Case> cases = build_cases();

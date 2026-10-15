@@ -57,6 +57,9 @@ set(RAD_W4_GROUP 128 CACHE STRING "libr4d quantised-weight group size (must matc
 set(R4D_UNITS
   "r4d_attn_paged_h256_gqa6|"
   "r4d_attn_paged_h128_gqa4|"
+  # Gemma 4 dense sliding window: head_dim 256, 2 queries per KV head, windowed decode and
+  # prefill. The windowed twin of the drafter leg above.
+  "r4d_attn_paged_h256_gqa2|"
   # Eight queries per KV head, at both head widths: the routed 35B-A3B is 16 over 2 at 256
   # and MiniCPM5-2B is 16 over 2 at 128. Same device code, different instantiations.
   "r4d_attn_paged_gqa8|"
@@ -69,11 +72,20 @@ set(R4D_UNITS
   # Six, head_dim 256 and the same 4-token page: the same QSA layers at four ranks, where each KV
   # head is replicated across a rank pair. Again four lines that set the ratio and include the body.
   "r4d_attn_paged_h256_gqa6_bs4|"
+  # head_dim 256 and 512 at 1, 2, 4 or 8 queries per KV head with ANY window: Gemma 4's sliding
+  # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers. One kernel a geometry for
+  # every q_len, reading q at any row pitch, which is what attn_paged_qrow is.
+  "r4d_attn_paged_window|"
   "r4d_attn_vit_h72_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
   "r4d_attn_dense_bf16|"
   "r4d_encoder_bf16|"
+  # The image generator: attention over a paged prefix and the pass's own rows, the causal
+  # head_dim-128 dense form and the 1152-wide decoder head; and the sampler, adaptive norm,
+  # implicit-GEMM convolution and pixel ops around them.
+  "r4d_attn_gen|"
+  "r4d_gen|"
   # The vision tower's own small ops: layer norm, the learned-grid position embedding, and the
   # biased GEMM with a linear layer's activation and residual in its store.
   "r4d_vit_bf16|"
@@ -107,6 +119,9 @@ set(R4D_UNITS
   "r4d_gemm_bf16_nt_m64|"
   "r4d_gemm_bf16_nt_tiled|"
   "r4d_gemm_w4a16_nt_m64|-DR4D_GEMM_W4_GROUP=${RAD_W4_GROUP}"
+  "r4d_gemm_w5a16_nt_m64|-DR4D_GEMM_W4_GROUP=${RAD_W4_GROUP}"
+  "r4d_gemm_wpa8i8_tiled|"
+  "r4d_givens_dense|"
   "r4d_gemm_w8a16_nt_m64|-DR4D_GEMM_W8_GROUP=${RAD_W4_GROUP}"
   "r4d_gemm_w2a8_nt|-DR4D_GEMM_W2A8_GROUP=${RAD_W4_GROUP}"
   "r4d_gemm_w4a8_nt_m64|-DR4D_GEMM_W4A8_GROUP=${RAD_W4_GROUP}"
@@ -123,6 +138,7 @@ set(R4D_UNITS
   "r4d_gemm_fp8a16_nt_m1|"
   "r4d_gemm_fp8a8|"
   "r4d_quant_act_fp8|"
+  "r4d_givens_rotate|"
   "r4d_fused_quant_fp8|"
   "r4d_gram_accum_fp8|"
   "r4d_qsa_block_key_bf16|"
@@ -134,6 +150,9 @@ set(R4D_UNITS
   "r4d_model_bf16|"
   "r4d_sample_stages_f32|"
   "r4d_quant_act_i8|"
+  "r4d_rmsnorm_quant_i8|"
+  "r4d_qkv_norm_rope|"
+  "r4d_gelu_mul_quant_i8|"
   "r4d_had_quant_act_i8|"
   "r4d_rmsnorm_had_quant_i8|"
   "r4d_ar_ln_had_quant_i8|"
@@ -142,6 +161,12 @@ set(R4D_UNITS
   "r4d_gdn_gated_norm_had_quant_i8|"
   "r4d_dequant_w4_bf16|"
   "r4d_rowtopk_bf16|"
+  # The vocab-sharded draft head's cross-rank top-1, one id a row.
+  "r4d_pair_argmax_f32|"
+  # Gemma 4's two sandwich-norm joins (norm_add_norm, norm_add_norm_route, join_add_scale) and
+  # expert_scale: each one kernel for a chain of small ones.
+  "r4d_norm_join_bf16|"
+  "r4d_expert_scale_bf16|"
   "r4d_dflash_conv_t2_g16_bf16|"
   "r4d_dflash_select_bf16|"
   # The routed mixture of experts: router, scatter, the grouped block-scaled fp8 GEMM and

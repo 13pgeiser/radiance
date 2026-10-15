@@ -53,6 +53,11 @@ struct KernelRow {
      * their operands and their scratch, so one may run beside another that shares none of those
      * bytes. False when the plugin does not say. */
     bool                 concurrent = false;
+    /* The plugin's rad_kernel_collective answer for this row: its launches exchange data with
+     * the other ranks' cards, and -- `releases_link` -- end the engine's hold on the link
+     * themselves, through `link_gate`. False when the plugin does not say. */
+    bool                 collective = false;
+    bool                 releases_link = false;
     /* The row's plugin declared itself a reference implementation (RadPluginReferenceFn). */
     bool                 reference = false;
 };
@@ -315,6 +320,9 @@ struct KVGroupInfo {
     int64_t         bytes_per_state = 0;   /* linear/conv: per sequence */
     std::vector<int> layers;
     bool            zero = false;       /* rad_kv_group_zero: declared for position, nothing carved */
+    /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
+     * Set at declare (Builder::finish_kv_groups). */
+    bool            drafter = false;
 };
 
 /* A RAD_KV_CONV GROUP'S WINDOW, IN ENTRIES: conv_width - 1 of history and one more for every
@@ -357,6 +365,12 @@ public:
      * RadDrafterDecl::name points into the plugin's own storage. */
     RadDrafterDecl drafter{};
     std::string    drafter_name;
+    /* A SERIAL HEAD WITH NO CACHE OF ITS OWN (rad_drafter_shared_kv): it reads the trunk's K and V
+     * and writes none, so the driver owes it no history and runs every round at the committed
+     * position. `drafter_pos_offset` is where those rows sit for the rotary, 0 or 1 past it. Both
+     * are false and 0 for every drafter that did not ask, which is every one that predates it. */
+    bool           drafter_shared_kv = false;
+    int32_t        drafter_pos_offset = 0;
 
     /* THE MEDIA ENCODER THIS PLUGIN DECLARED (rad_declare_encoder). `modalities == 0` when it
      * declared none, which is every text-only program and every deployment that asked for no
@@ -366,6 +380,16 @@ public:
     /* ...and the audio encoder, the second a program may declare (RAD_MM_AUDIO). */
     RadEncoderDecl audio_encoder{};
     std::string    audio_encoder_name;
+    /* THE IMAGE GENERATOR THIS PLUGIN DECLARED (rad_declare_generator); `layout` 0 when it declared
+     * none. The strings and the fixed schedule it points at are the copies below, not the plugin's
+     * storage. A generator program has no logits and no pooled vectors. */
+    RadGeneratorDecl generator{};
+    struct GenStrings {
+        std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
+                    tmpl_transparent;
+        std::vector<double> sigmas;
+    } gen_str;
+    bool is_generator() const { return generator.layout != 0; }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
      * colours the domains SEPARATELY -- a transient may share storage only with a transient in the
@@ -573,6 +597,17 @@ struct SamplingParams {
     std::shared_ptr<const GbnfProgram> grammar_program;
 };
 
+/* THE RAW LOGITS AT CHOSEN VOCABULARY IDS, read at the prompt's last position: what a caller
+ * that answers from a distribution over a handful of tokens needs (/v1/systemone), and nothing
+ * more of the vocabulary. The caller fills `tokens` before submission; the engine writes `logits`
+ * in the same order, from the logits row BEFORE the sampler touches it, and before the request's
+ * sink finishes. Read them only after a successful finish. Shared, so the result outlives a
+ * caller that left mid-step. */
+struct TokenScores {
+    std::vector<int32_t> tokens;
+    std::vector<float>   logits;
+};
+
 struct Request {
     uint64_t             id = 0;
     std::vector<int32_t> prompt;
@@ -640,6 +675,19 @@ struct Request {
      * it; the logits buffer is sized for it there and nowhere else. */
     bool                 score = false;
 
+    /* THE END OF A PREFIX OTHER REQUESTS WILL START FROM, in prompt tokens; 0 for none. On a
+     * model with linear state (convolutions, a recurrence) a prefix hit resumes from a state
+     * checkpoint, and those are written only on the checkpoint interval and at a long prompt's
+     * tail -- neither is where a shared head of a few hundred tokens ends. The scheduler ends a
+     * prefill chunk here, rounded down to its quantum, and writes a checkpoint as it does on the
+     * interval (Scheduler::plan_chunk), so the requests that follow reuse the whole head.
+     * /v1/systemone sets it on the first question of several over one state. */
+    int64_t              checkpoint_at = 0;
+
+    /* NON-NULL: read the raw logits at these ids at the prompt's last position (TokenScores).
+     * The request still samples the one token max_tokens allows; the caller discards it. */
+    std::shared_ptr<TokenScores> token_scores;
+
     /* AN EMBEDDING REQUEST: the whole prompt in ONE step, never split -- an encoder that attends
      * both ways cannot be fed half its input -- and finished at that step with its pooled vector
      * in the sink (Sink::embedding). Nothing is generated and nothing is emitted. Only an
@@ -696,6 +744,13 @@ struct Config {
      * P2P should not quietly serve on something else. */
     int   p2p = RAD_P2P_AUTO;         /* --p2p auto|on|off */
     int64_t max_tok = 8192;            /* --max-num-batched-tokens */
+    /* --busy-prefill-chunk: how much of a step a prefill chunk may take when other work is
+     * pending in it (decode rows behind it, another prefill, a request waiting to be admitted).
+     * -1 = auto: the chunk leaves those their rows and a share for admission, and keeps at least
+     * the smallest pass the prefill stager arms for. 0 = off: the chunk takes every token the
+     * step has left, as 1.3.0 did. N > 0: the chunk is held to N tokens on such a step.
+     * Scheduler::step, docs/GUIDE.md. */
+    int64_t busy_prefill_chunk = -1;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the
@@ -755,6 +810,17 @@ struct Config {
      * a rank, ON TOP OF host_pool_mib -- so the table never takes the experts' share of the pool,
      * and a dense model that has no pool still has a place for it. */
     int64_t embedding_host_mib = 0;
+    /* --vision-tower-placement: where a model's encoder towers live. A tower is every weight its
+     * architecture declared read once per request (RAD_ACCESS_PER_REQUEST) -- the vision tower,
+     * and the audio encoder where a model has one -- and Vram, the default, keeps it on the card
+     * with the rest. Ram pins it in host memory of its own, `tower_host_mib` a rank on top of
+     * host_pool_mib as the embedding's is, and the encoder's kernels read it over the link in
+     * place, once an image: what it held on the card goes to the KV cache. */
+    TablePlacement tower_placement = TablePlacement::Vram;
+    TablePlacement tower_resolved  = TablePlacement::Vram;
+    int64_t        tower_host_mib  = 0;
+    /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
+    int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
     bool    deterministic = false;
     int64_t checkpoint_interval = 2048;   /* linear-state checkpoints (spec §7.3) */
     /* HOW MANY LINEAR-STATE SNAPSHOTS THE SERVER MAY HOLD AT ONCE -- a CAP and not a charge.
@@ -777,23 +843,19 @@ struct Config {
      * live and the least valuable thing in it once the session stops. With a host tier, a
      * finished conversation is COPIED to host memory at once and its VRAM given up the moment
      * something wants it -- the expert slab's loan, or a request -- so no threshold decides when
-     * it leaves the card: the copy makes leaving free. With a disk tier every host copy is copied
-     * on to disk too, so a full host tier gives the oldest slots up for nothing in the same way.
+     * it leaves the card: the copy makes leaving free. A full host tier drops its least recently
+     * used entries. Nothing is written to a drive.
      *
      * Moving is worth it because the alternative is a re-prefill. Recovering a 200K-token turn
      * costs a copy over PCIe; recomputing it costs minutes. The two are not the same order.
      *
      * CAPACITY IS WHAT TURNS THEM ON. Nothing is copied until the host tier has a size: a tier of
-     * zero bytes holds nothing, so the feature is off until an operator says how much memory and
-     * how much disk it may have. */
-    int64_t prefix_cache_host_mib = 0;        /* the host tier's size. 0 is off */
-    int64_t prefix_cache_disk_mib = 0;        /* the disk tier's size. 0 is off */
-    /* WHERE THE DISK TIER LIVES, and a flag of its own rather than a second meaning for
-     * --weights-disk-tier. That one is the WEIGHT planner's permission to place weights on the file
-     * tier -- it reads the container, needs pinned staging, and refuses startup without it. The
-     * two have nothing in common but the word "disk", and a shared flag would make asking for a KV
-     * cache also ask for weight offload, which fails for want of a host pool nobody wanted. */
-    std::string prefix_cache_dir;
+     * zero bytes holds nothing, so the feature is off until an operator says how much memory it
+     * may have. */
+    int64_t prefix_cache_mib = 0;             /* the host tier's size. 0 is off */
+    /* HOW LONG AN UNUSED CONVERSATION IS KEPT, in seconds, whichever tier holds it: VRAM, host
+     * memory, and its snapshots. 0 keeps everything until the memory is wanted. */
+    int64_t prefix_cache_ttl = 3600;
 
     /* THE CACHE ALWAYS LENDS AND THERE IS NO FLAG FOR IT. It keeps the blocks it is using plus a
      * buffer it derives, and lends the rest to the expert plane at the addresses it already owns;
@@ -957,6 +1019,12 @@ struct Config {
      * output to say so, so it is refused unless this says otherwise -- deliberately, and by a
      * flag with `debug` in its name (startup.h, rad_gate_reference_kernels). */
     bool    accept_reference_kernels = false;
+
+    /* WHERE EACH OPTION THE OPERATOR SET CAME FROM, keyed by the option table's spelling:
+     * "command line", or the environment variable that supplied it. An option absent here took
+     * its default or was resolved at startup -- the distinction the startup report
+     * (core/diag/diag.h) prints beside every value. */
+    std::map<std::string, std::string> given;
 };
 
 }  /* namespace rad */

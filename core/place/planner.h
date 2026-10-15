@@ -95,10 +95,12 @@ struct MoveUnit {
     Site    site = Site::Device;
     int32_t slab_slot = -1;
     bool    movable = false;     /* may the heat engine relocate it after load */
-    bool    host_forced = false; /* --embedding-placement ram put it in the pinned pool */
+    bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's
+                                  * or the encoder tower's */
 
     /* PLACED BEFORE ANY STRATEGY RAN, so every assignment pass skips it and no VRAM total counts
-     * it: the mapped tier (no device kernel can read it) and --embedding-placement ram. */
+     * it: the mapped tier (no device kernel can read it), --embedding-placement ram and
+     * --vision-tower-placement ram. */
     bool preplaced() const { return tier == Tier::Mapped || host_forced; }
     const char* reason = "fits in vram";   /* a fixed string, so the report never guesses */
 
@@ -176,6 +178,18 @@ struct SlabClass {
 #define RAD_PLACE_FILE_WINDOWS 4
 #define RAD_PLACE_FILE_WINDOW_BYTES ((int64_t)32 << 20)
 
+/* THE HEAT ENGINE'S MOVE BUDGET: swaps a STEP, a slab class. HeatParams::moves_per_step defaults
+ * to it, and the free slots below are sized from it, because the two are one quantity: a swap
+ * that finds no free slot does not happen.
+ *
+ * The engine proposes once a step (Engine::tiering_dispatch), and a step routes every layer, so
+ * the budget has to cover the whole model's turnover. Replaying the routing of a mixed workload
+ * through the engine's policy at Qwen3.8-Flash-Next TP1 (40% of the experts resident), the hit
+ * rate on decode rows is 63.8% at 8 a step, 74.1% at 32, 77.1% at 64 and 77.8% at 128 -- and an
+ * oracle that knows every future routing, held to the same 64 swaps a step, reaches 78.0%. Past
+ * this the move rate, not the ranking, is what bounds the hit rate. */
+#define RAD_PLACE_MOVES_PER_STEP 64
+
 /* SHADOW SLOTS: slab slots that are allocated but hold no unit, so a promotion writes into one
  * and only then publishes and never DMAs over a slot a kernel might still be reading (mover.h).
  *
@@ -184,11 +198,27 @@ struct SlabClass {
  * explicitly and --gpu-headroom-mib is memory the engine promises NOT to touch. So dynamic
  * placement costs a few resident units, and the plan report prints exactly how many.
  *
- * 32 is far past where the knob stops mattering, and MORE is the wrong end of the problem: extra
- * shadows raise the move rate and run SLOWER, because more copies in flight contend with the
- * zero-copy tier for the same link. The quarter-of-the-slab cap only ever binds on a slab too
- * small for the number to be meaningful. */
+ * THESE ARE THE SLOTS THE ENGINE CAN ALWAYS COUNT ON, and the expert floor charges for them
+ * (expert_vram_floor), so every slot here is one the KV cache can never have. The rest of what the
+ * move budget needs is RAD_PLACE_TURNOVER_SLOTS, taken out of the cache's loan instead. The
+ * quarter-of-the-slab cap only ever binds on a slab too small for the number to be meaningful. */
 #define RAD_PLACE_SHADOW_SLOTS 32
+
+/* THE TURNOVER SLOTS: free slab slots the mover keeps out of a loan (Mover::lend_from), past the
+ * shadow slots, by filling the loan's slots only up to them. A swap holds a slot for about three
+ * steps -- the copies go out behind the step that proposed them, the next step's retire publishes
+ * them, and the slot the demotion left comes back only once the compute stream has passed the
+ * quarantine recorded after that publish -- so a budget of RAD_PLACE_MOVES_PER_STEP needs three
+ * times as many free slots, and with fewer the budget is smaller than it says. At 64 a step,
+ * replaying the routing with 32 slots in all reaches 65.9% against 77.9% with 192.
+ *
+ * Out of the loan because that costs the cache nothing: a lent slot left free is one the experts
+ * were borrowing anyway, and charged to the expert floor instead the same slots would come out of
+ * the cache's largest size. When the cache takes memory back, the free slots at the loan's top go
+ * first and the mover rebuilds them by dropping its coldest lent units, which still have their
+ * host copies (Mover::balance); only once nothing is lent does the move rate fall back to what
+ * the shadow slots alone allow. */
+#define RAD_PLACE_TURNOVER_SLOTS (3 * RAD_PLACE_MOVES_PER_STEP - RAD_PLACE_SHADOW_SLOTS)
 
 /* ------------------------------------------------------------------ per-weight result */
 struct Placement {
@@ -206,6 +236,8 @@ class Plan {
 public:
     int      rank = 0, world_size = 1;
     Strategy strategy = Strategy::Auto;
+    /* Why `strategy` is the one it is, when `auto` chose it; empty when it was asked for. */
+    std::string strategy_why;
 
     /* False under Config::deterministic. Dynamic placement sets which experts are resident and
      * residency sets the summation order, so identical inputs do not give identical outputs
@@ -244,11 +276,13 @@ public:
     int64_t vram_budget = 0, host_budget = 0;
     int64_t file_stage_reserve = 0;
     int64_t file_windows = 0;          /* the read windows' part of it */
-    /* --embedding-placement ram: the pool slots taken out of --host-pool-mib before any strategy
-     * ran, like the file staging above, and reported beside it rather than among the pooled units.
-     * `embedding_host_used` is the same tables' weight bytes, the unit the tier totals count in. */
+    /* --embedding-placement ram and --vision-tower-placement ram: the pool slots each flag's
+     * units took before any strategy ran, like the file staging above, and reported beside it
+     * rather than among the pooled units. `forced_host_used` is both flags' weight bytes, the unit
+     * the tier totals count in, which the pooled weights' figures leave out. */
     int64_t embedding_host_bytes = 0;
-    int64_t embedding_host_used = 0;
+    int64_t tower_host_bytes = 0;
+    int64_t forced_host_used = 0;
     /* --ngram-placement ram: the n-gram tables the load phase copies into host memory. They stay
      * on the mapped tier as far as every pool is concerned; this is what the copy costs in RAM.
      * `ngram_copy_card` says which copy: pinned memory a device kernel reads in place over the
@@ -349,6 +383,7 @@ private:
     void build_units(const Program& prog, Plan* p);
     void pin_mapped(const Program& prog, Plan* p);
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
+    int  pin_towers(const Config& cfg, Plan* p) const;
     void build_classes(Plan* p);
     void rank_units(Plan* p, std::vector<int32_t>* order) const;
     int  assign(Plan* p);
@@ -400,11 +435,13 @@ struct WeightFootprint {
     bool    routed           = false;   /* a layer has experts: the file tier's read windows */
     int64_t mapped  = 0;   /* no device kernel can read them; they never enter a pool at all */
     int64_t hosted  = 0;   /* --embedding-placement ram: in the pinned host pool, off the card */
-    /* The tables the two placement flags move, wherever the buckets above count them: `embedding`
+    /* The tables the placement flags move, wherever the buckets above count them: `embedding`
      * is inside statics or hosted, `ngram` inside statics when a device kernel reads it and it is
-     * placed in VRAM, inside mapped otherwise. */
+     * placed in VRAM, inside mapped otherwise. `tower` is the encoder towers' units, every weight
+     * of which the architecture declared read once per request, inside statics. */
     int64_t embedding = 0;
     int64_t ngram     = 0;
+    int64_t tower     = 0;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;

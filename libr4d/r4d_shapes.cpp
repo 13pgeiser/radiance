@@ -1272,6 +1272,17 @@ extern "C" int r4d_shape_scale_rows(const RadParam* p, int n_p, int operand, Rad
     R4D_PICK(l);
 }
 
+/* The per-tensor scalar: one [1] weight broadcast over the whole [M, n] extent. `s` is the middle
+ * operand; its extent is 1, not M (that would be scale_rows) and not M*n (that would be a
+ * per-element mask). The scalar's dtype is the stream's, so a bf16 or f32 `s` both read. */
+extern "C" int r4d_shape_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, 1), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_router_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M");
     const int64_t ne = pi(p, n_p, "n_expert");
@@ -1504,6 +1515,21 @@ extern "C" int r4d_shape_row_topk_merge(const RadParam* p, int n_p, int operand,
         opd((uint32_t)RAD_F32, M, W * R, 2),
         opd((uint32_t)RAD_I32, M, R),
         opd((uint32_t)RAD_F32, M, R),
+    };
+    R4D_PICK(l);
+}
+
+/* pair_argmax (r4d_pair_argmax_f32.hip): row_topk_merge at R = 1 over `n` gathered pairs, so the
+ * same f32 plane and the same reading of it -- the value lane draws proper floats, the id lane
+ * their bit patterns, a negative one a pad and a positive one a legal id -- and one id and one
+ * value a row out. */
+extern "C" int r4d_shape_pair_argmax(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, n, 2),
+        opd((uint32_t)RAD_I32, M),
+        opd((uint32_t)RAD_F32, M),
     };
     R4D_PICK(l);
 }

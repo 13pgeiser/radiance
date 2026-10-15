@@ -9,6 +9,7 @@
 #include "format/rope_override.h"
 #include "sample/host_ref.h"
 #include "server/oai.h"
+#include "diag/diag.h"
 
 #include <nlohmann/json.hpp>
 
@@ -56,6 +57,9 @@ static const Flag g_flags[] = {
                                         "asks the driver, on requires peer access and stops without\n"
                                         "it, off exchanges through pinned host memory" },
     { "--max-num-batched-tokens", "N",  "the largest token count one step may carry" },
+    { "--busy-prefill-chunk", "MODE",   "a prefill chunk's share of a step that has other work: auto\n"
+                                        "(default) leaves decode rows and new requests their room,\n"
+                                        "off takes the whole step, N holds the chunk to N tokens" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
@@ -68,6 +72,10 @@ static const Flag g_flags[] = {
     "                                    pins it in host memory beside --host-pool-mib, read over the\n"
     "                                    link in place; by default a model whose output head reads the\n"
     "                                    table, or a host without the memory, keeps it on the card" },
+    { "--vision-tower-placement", "WHERE", "vram (default) | ram: where the encoder towers live (the\n"
+    "                                    vision tower; the audio encoder too). ram pins them in host\n"
+    "                                    memory beside --host-pool-mib, read over the link once an\n"
+    "                                    image, and gives their VRAM to the KV cache" },
     { "--ngram-placement",    "WHERE",  "auto (default) | vram | ram | disk: where an n-gram\n"
     "                                    embedding table lives (Qwen3.8-Flash-Next: 47.7 GiB).\n"
     "                                    vram puts all of it on every card; ram copies it into\n"
@@ -78,15 +86,13 @@ static const Flag g_flags[] = {
     { "--weights-disk-tier",  nullptr,  "read weights that fit neither VRAM nor the host pool from the\n"
     "                                    container on disk (O_DIRECT); a routed expert is read a layer\n"
     "                                    at a time, so a step is paced by the drive" },
-    { "--prefix-cache-host-mib", "N",   "copy finished conversations' KV to host memory, up to N MiB,\n"
+    { "--prefix-cache-mib",   "N",      "copy finished conversations' KV to host memory, up to N MiB,\n"
     "                                    so their VRAM can go to experts and a return restores\n"
-    "                                    instead of re-prefilling. 0 is off. Part of it holds\n"
-    "                                    linear-state snapshots on a hybrid model; startup says how many" },
-    { "--prefix-cache-dir",   "DIR",    "where the disk tier keeps them. Not --weights-disk-tier, which is\n"
-    "                                    about WEIGHTS" },
-    { "--prefix-cache-disk-mib", "N",   "and copy them on to disk under --prefix-cache-dir, up to N MiB,\n"
-    "                                    so a full host tier gives slots up for nothing. Holds\n"
-    "                                    conversation content unencrypted. 0 is off" },
+    "                                    instead of re-prefilling. A full tier drops its least\n"
+    "                                    recently used entries. 0 is off" },
+    { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
+    "                                    or host memory (default 3600). 0 keeps it until the memory\n"
+    "                                    is wanted" },
 
     { "--placement",          "MODE",   "all_vram | layer_offload | expert_tiered | auto" },
     { "--deterministic",      nullptr,  "pin placement to the plan the loader made, so the resident\n"
@@ -100,7 +106,8 @@ static const Flag g_flags[] = {
      * 2 for the whole server rather than 2 x --max-num-seqs. At the default 8 slots and
      * 8 sequences that is one snapshot a sequence, which is what an append-only chat wants --
      * the next turn's hit lands at the end of the last one. */
-    { "--checkpoint-slots",   "N",      "linear-state snapshots retained IN TOTAL (not "
+    { "--checkpoint-slots",   "N",      "linear-state or sliding-window snapshots "
+                                          "retained IN TOTAL (not "
                                           "per sequence), in pinned host memory; compare "
                                           "against --max-num-seqs" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
@@ -404,6 +411,18 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--tp-wire-min-kb"))        { if (!(v = need(i))) return RAD_E_INVAL; c->tp_wire_min_kb = atoll(v); }
         else if (S("--max-num-batched-tokens")){ if (!(v = need(i))) return RAD_E_INVAL; c->max_tok = atoll(v); }
+        else if (S("--busy-prefill-chunk")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            char* end = nullptr;
+            const long long n = std::strtoll(v, &end, 10);
+            if      (!std::strcmp(v, "auto")) c->busy_prefill_chunk = -1;
+            else if (!std::strcmp(v, "off"))  c->busy_prefill_chunk = 0;
+            else if (end && end != v && *end == '\0' && n > 0) c->busy_prefill_chunk = n;
+            else {
+                RAD_ERR("--busy-prefill-chunk takes auto, off or a positive token count, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--max-num-seqs"))          { if (!(v = need(i))) return RAD_E_INVAL; c->max_seqs = atoll(v); }
         else if (S("--max-model-len"))         { if (!(v = need(i))) return RAD_E_INVAL; c->max_ctx = atoll(v); }
         else if (S("--rope-scaling")) {
@@ -451,7 +470,12 @@ int config_parse(int argc, char** argv, Config* c) {
              * ram the default wherever it can be honoured, nothing left for auto to choose. */
             if (emb && (!parse_table_placement(v, &p) ||
                         (p != TablePlacement::Ram && p != TablePlacement::Vram))) {
-                RAD_ERR("--embedding-placement takes ram or vram, not '%s'", v);
+                if (parse_table_placement(v, &p) && p == TablePlacement::Auto)
+                    RAD_ERR("--embedding-placement auto was removed in 1.3.0: ram, the default, "
+                            "holds the table in pinned host memory, and vram keeps it on the card. "
+                            "Drop the flag or name one of the two");
+                else
+                    RAD_ERR("--embedding-placement takes ram or vram, not '%s'", v);
                 return RAD_E_INVAL;
             }
             if (!emb && !parse_table_placement(v, &p)) {
@@ -461,10 +485,35 @@ int config_parse(int argc, char** argv, Config* c) {
             (emb ? c->embedding_placement : c->ngram_placement) = p;
             if (emb) c->embedding_placement_given = true;
         }
+        else if (S("--vision-tower-placement")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            TablePlacement p;
+            /* Two tiers, for the embedding's reason: an encoder writes activations the card reads. */
+            if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
+                RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->tower_placement = p;
+        }
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
-        else if (S("--prefix-cache-host-mib"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_host_mib = atoll(v); }
-        else if (S("--prefix-cache-dir"))          { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_dir = v; }
-        else if (S("--prefix-cache-disk-mib"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_disk_mib = atoll(v); }
+        else if (S("--prefix-cache-mib"))          { if (!(v = need(i)) ||
+                                                         !parse_int(a.c_str(), v, 0, INT32_MAX, &c->prefix_cache_mib))
+                                                         return RAD_E_INVAL; }
+        else if (S("--prefix-cache-ttl"))          { if (!(v = need(i)) ||
+                                                         !parse_int(a.c_str(), v, 0, INT32_MAX, &c->prefix_cache_ttl))
+                                                         return RAD_E_INVAL; }
+        /* THE PREFIX CACHE KEEPS NOTHING ON A DRIVE: a tier there wore it at the rate the server
+         * prefills, and its copies never outlived the process. The old size flags are told what
+         * replaced them rather than "unknown option". */
+        else if (S("--prefix-cache-host-mib")) {
+            RAD_ERR("--prefix-cache-host-mib was renamed: use --prefix-cache-mib");
+            return RAD_E_INVAL;
+        }
+        else if (S("--prefix-cache-dir") || S("--prefix-cache-disk-mib")) {
+            RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
+                    "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
+            return RAD_E_INVAL;
+        }
         else if (S("--placement"))             { if (!(v = need(i))) return RAD_E_INVAL; c->placement = v; }
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--checkpoint-interval"))   { if (!(v = need(i))) return RAD_E_INVAL; c->checkpoint_interval = atoll(v); }
@@ -740,11 +789,16 @@ int config_parse(int argc, char** argv, Config* c) {
             RAD_ERR("unknown option '%s'", a.c_str());
             return RAD_E_INVAL;
         }
+        /* WHERE EACH OPTION CAME FROM, for the startup report (core/diag/diag.h): every branch
+         * above that returned refused the option, so reaching here is the option taken. Under the
+         * table's spelling, so an alias reports as the option it is. */
+        c->given[S("--gpu-headroom") ? "--gpu-headroom-mib" : a] = "command line";
     }
 
     if (c->radiance_home.empty()) {
         const char* h = getenv("RADIANCE_HOME");
         c->radiance_home = h ? h : RAD_DEFAULT_HOME;
+        if (h) c->given["--radiance-home"] = "environment (RADIANCE_HOME)";
     }
     if (c->kernel_hierarchy.empty()) {
         /* RADIANCE_KERNELS, ahead of the built-in default.
@@ -754,7 +808,10 @@ int config_parse(int argc, char** argv, Config* c) {
          * plugin with rad-kbench or rad-tune has no way to serve with it short of editing every
          * launcher's command line. Same spelling, same separator. */
         const char* e = getenv("RADIANCE_KERNELS");
-        if (e && *e) c->kernel_hierarchy = split_commas(e);
+        if (e && *e) {
+            c->kernel_hierarchy = split_commas(e);
+            c->given["--kernels"] = "environment (RADIANCE_KERNELS)";
+        }
     }
     /* AND THERE IS NO BUILT-IN DEFAULT, deliberately. Naming a library here -- the RDNA4 one, say
      * -- would make the core carry the name of one card's kernels, and on any other machine that
@@ -834,5 +891,191 @@ int config_parse(int argc, char** argv, Config* c) {
 
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ the startup report's rows */
+namespace {
+
+std::string onoff(bool b) { return b ? "on" : "off"; }
+std::string num(int64_t v) { return std::to_string(v); }
+std::string or_none(const std::string& s, const char* none) { return s.empty() ? std::string(none) : s; }
+std::string fnum(double v) {
+    char b[48];
+    snprintf(b, sizeof b, "%g", v);
+    return b;
+}
+template <class T>
+std::string opt(const std::optional<T>& v, const char* unset) {
+    if (!v) return unset;
+    if constexpr (std::is_floating_point_v<T>) return fnum((double)*v);
+    else return std::to_string(*v);
+}
+std::string joined(const std::map<std::string, std::string>& m, const char* sep) {
+    std::string s;
+    for (const auto& [k, v] : m) s += (s.empty() ? "" : ",") + k + sep + v;
+    return s.empty() ? "none" : s;
+}
+
+using Show = std::string (*)(const Config&);
+struct ShowRow { const char* flag; Show show; };
+
+/* HOW EACH OPTION'S VALUE IS SHOWN, one entry an option of the table above, under the same
+ * spelling. config_rows walks the TABLE, so an option missing here still appears in the report --
+ * as "(not shown)" -- and diag_test fails naming it. A sentinel a field uses for "resolved at
+ * startup" (-1, 0, empty) is shown as what it means; the engine's decisions replace it with the
+ * value it resolved to. */
+const ShowRow kShow[] = {
+    { "--model",              [](const Config& c) { return c.model; } },
+    { "--download-dir",       [](const Config& c) { return or_none(c.download_dir, "the XDG cache (~/.cache/radiance/hf)"); } },
+    { "--radiance-home",      [](const Config& c) { return c.radiance_home; } },
+    { "--kernels",            [](const Config& c) {
+          std::string s;
+          for (const std::string& k : c.kernel_hierarchy) s += (s.empty() ? "" : ",") + k;
+          return or_none(s, "every library found"); } },
+    { "--tp",                 [](const Config& c) { return num(c.tp); } },
+    { "--tp-wire",            [](const Config& c) { return std::string(c.tp_wire_exact ? "exact" : "wht6"); } },
+    { "--tp-wire-min-kb",     [](const Config& c) { return num(c.tp_wire_min_kb); } },
+    { "--p2p",                [](const Config& c) {
+          return std::string(c.p2p == RAD_P2P_ON ? "on" : c.p2p == RAD_P2P_OFF ? "off" : "auto"); } },
+    { "--max-num-batched-tokens", [](const Config& c) { return num(c.max_tok); } },
+    { "--busy-prefill-chunk", [](const Config& c) {
+          return c.busy_prefill_chunk < 0 ? std::string("auto")
+               : c.busy_prefill_chunk == 0 ? std::string("off") : num(c.busy_prefill_chunk); } },
+    { "--max-num-seqs",       [](const Config& c) { return num(c.max_seqs); } },
+    { "--max-model-len",      [](const Config& c) {
+          return c.max_ctx ? num(c.max_ctx) : std::string("0 (the model's training context)"); } },
+    { "--rope-scaling",       [](const Config& c) { return or_none(c.rope_scaling, "the checkpoint's own"); } },
+    { "--gpu-headroom-mib",   [](const Config& c) { return num(c.gpu_headroom_mib); } },
+    { "--kv-cache-dtype",     [](const Config& c) { return c.kv_cache_dtype; } },
+    { "--host-pool-mib",      [](const Config& c) { return num(c.host_pool_mib); } },
+    { "--embedding-placement", [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); } },
+    { "--ngram-placement",    [](const Config& c) { return std::string(table_placement_name(c.ngram_placement)); } },
+    { "--vision-tower-placement", [](const Config& c) { return std::string(table_placement_name(c.tower_placement)); } },
+    { "--weights-disk-tier",  [](const Config& c) { return onoff(c.weights_disk_tier); } },
+    { "--prefix-cache-mib",   [](const Config& c) {
+          return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
+    { "--prefix-cache-ttl",   [](const Config& c) {
+          return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--placement",          [](const Config& c) { return c.placement; } },
+    { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
+    { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
+    { "--checkpoint-slots",   [](const Config& c) { return num(c.checkpoint_slots); } },
+    { "--no-prefix-cache",    [](const Config& c) {
+          return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
+    { "--checkpoint-policy",  [](const Config& c) { return c.checkpoint_policy; } },
+    { "--num-speculative-tokens", [](const Config& c) { return c.n_spec < 0 ? std::string("auto") : num(c.n_spec); } },
+    { "--draft-window",       [](const Config& c) { return std::string(draft_window_name(c.draft_window)); } },
+    { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
+    { "--host",               [](const Config& c) { return c.host; } },
+    { "--port",               [](const Config& c) { return num(c.port); } },
+    /* A SECRET IS NOT A VALUE. Whether one is set is what a reader of the log needs. */
+    { "--api-key",            [](const Config& c) { return std::string(c.api_key.empty() ? "not set" : "set"); } },
+    { "--served-model-name",  [](const Config& c) { return or_none(c.served_model_name, "the container's name"); } },
+    { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
+    { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
+    { "--override-chat-template", [](const Config& c) { return or_none(c.override_chat_template, "none (the container's)"); } },
+    { "--temp",               [](const Config& c) { return c.sample_temp < 0 ? std::string("unset") : fnum(c.sample_temp); } },
+    { "--top-k",              [](const Config& c) { return c.sample_top_k < 0 ? std::string("unset") : num(c.sample_top_k); } },
+    { "--top-p",              [](const Config& c) { return c.sample_top_p < 0 ? std::string("unset") : fnum(c.sample_top_p); } },
+    { "--min-p",              [](const Config& c) { return c.sample_min_p < 0 ? std::string("unset") : fnum(c.sample_min_p); } },
+    { "--reasoning-effort",   [](const Config& c) { return or_none(c.reasoning_effort, "the template's default"); } },
+    { "--reasoning-effort-map", [](const Config& c) { return joined(c.reasoning_effort_map, "="); } },
+    { "--thinking-token-budget", [](const Config& c) {
+          return c.thinking_token_budget < 0 ? std::string("none") : num(c.thinking_token_budget); } },
+    { "--typical-p",          [](const Config& c) { return opt(c.sample_typical_p, "the request default"); } },
+    { "--presence-penalty",   [](const Config& c) { return opt(c.sample_pres_penalty, "the request default"); } },
+    { "--frequency-penalty",  [](const Config& c) { return opt(c.sample_freq_penalty, "the request default"); } },
+    { "--repetition-penalty", [](const Config& c) { return opt(c.sample_rep_penalty, "the request default"); } },
+    { "--repeat-last-n",      [](const Config& c) { return opt(c.sample_penalty_last_n, "the request default"); } },
+    { "--dry-multiplier",     [](const Config& c) { return opt(c.sample_dry_multiplier, "the request default"); } },
+    { "--dry-base",           [](const Config& c) { return opt(c.sample_dry_base, "the request default"); } },
+    { "--dry-allowed-length", [](const Config& c) { return opt(c.sample_dry_allowed_length, "the request default"); } },
+    { "--dry-penalty-last-n", [](const Config& c) { return opt(c.sample_dry_penalty_last_n, "the request default"); } },
+    { "--dry-sequence-breakers", [](const Config& c) {
+          /* Replaced, not thrown on, like every dump in the report: the strings reach Config from
+           * outside the engine, and a serialiser that throws would end a startup that is otherwise
+           * sound over one line of its log. */
+          return c.sample_dry_seq_breakers
+                     ? nlohmann::json(*c.sample_dry_seq_breakers)
+                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+                     : std::string("the request default"); } },
+    { "--xtc-probability",    [](const Config& c) { return opt(c.sample_xtc_probability, "the request default"); } },
+    { "--xtc-threshold",      [](const Config& c) { return opt(c.sample_xtc_threshold, "the request default"); } },
+    { "--default-max-tokens", [](const Config& c) {
+          return c.default_max_tokens > 0 ? num(c.default_max_tokens)
+                                          : std::string("auto (what the context leaves after the prompt)"); } },
+    { "--max-tokens-cap",     [](const Config& c) { return c.max_tokens_cap > 0 ? num(c.max_tokens_cap) : std::string("none"); } },
+    { "--max-n",              [](const Config& c) {
+          return c.max_n > 0 ? num(c.max_n)
+                             : std::string("auto (the larger of 8 and --max-num-seqs)"); } },
+    { "--max-queued-requests", [](const Config& c) {
+          return c.max_queued_requests > 0 ? num(c.max_queued_requests)
+                                           : std::string("auto (8 x --max-num-seqs)"); } },
+    { "--max-stop-strings",   [](const Config& c) { return num(c.max_stop_strings); } },
+    { "--max-stop-bytes",     [](const Config& c) { return num(c.max_stop_bytes); } },
+    { "--chat-template-kwargs", [](const Config& c) { return joined(c.chat_template_kwargs, "="); } },
+    { "--reasoning-format",   [](const Config& c) { return c.reasoning_format; } },
+    { "--http-threads",       [](const Config& c) {
+          return c.http_threads > 0 ? num(c.http_threads)
+                                    : std::string("auto (one a hardware thread, at least 4)"); } },
+    { "--read-timeout",       [](const Config& c) { return num(c.http_read_timeout_s) + " s"; } },
+    { "--write-timeout",      [](const Config& c) { return num(c.http_write_timeout_s) + " s"; } },
+    { "--keep-alive-timeout", [](const Config& c) { return num(c.http_keep_alive_timeout_s) + " s"; } },
+    { "--max-body-mib",       [](const Config& c) { return num(c.http_max_body_mib); } },
+    { "--retry-after",        [](const Config& c) { return num(c.retry_after_s) + " s"; } },
+    { "--no-cors",            [](const Config& c) {
+          return std::string(c.cors ? "not given: CORS headers sent" : "no CORS headers"); } },
+    { "--image-min-pixels",   [](const Config& c) { return opt(c.image_min_pixels, "the container's"); } },
+    { "--image-max-pixels",   [](const Config& c) { return opt(c.image_max_pixels, "the container's"); } },
+    { "--video-min-pixels",   [](const Config& c) { return opt(c.video_min_pixels, "the container's"); } },
+    { "--video-max-pixels",   [](const Config& c) { return opt(c.video_max_pixels, "the container's"); } },
+    { "--video-fps",          [](const Config& c) { return opt(c.video_fps, "the container's"); } },
+    { "--video-min-frames",   [](const Config& c) { return opt(c.video_min_frames, "the container's"); } },
+    { "--video-max-frames",   [](const Config& c) { return opt(c.video_max_frames, "the container's"); } },
+    { "--video-max-frame-tokens", [](const Config& c) { return opt(c.video_max_frame_tokens, "the container's"); } },
+    { "--image-tokens",       [](const Config& c) { return opt(c.image_tokens, "the container's"); } },
+    { "--max-source-pixels",  [](const Config& c) { return opt(c.max_source_pixels, "67108864"); } },
+    { "--kld-record",         [](const Config& c) { return or_none(c.kld_record, "none"); } },
+    { "--kld-ref",            [](const Config& c) { return or_none(c.kld_ref, "none"); } },
+    { "--kld-corpus",         [](const Config& c) { return or_none(c.kld_corpus, "none"); } },
+    { "--kld-out",            [](const Config& c) { return or_none(c.kld_out, "none"); } },
+    { "--debug-graph",        [](const Config& c) { return onoff(c.debug_graph); } },
+    { "--debug-selection",    [](const Config& c) { return onoff(c.debug_selection); } },
+    { "--debug-placement",    [](const Config& c) { return onoff(c.debug_placement); } },
+    { "--debug-accept-reference-kernels", [](const Config& c) { return onoff(c.accept_reference_kernels); } },
+    { "--profile-ops",        [](const Config& c) { return onoff(c.profile_ops); } },
+    { "--live",               [](const Config& c) { return onoff(c.live_view); } },
+    { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
+    { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },
+};
+
+}  /* namespace */
+
+namespace diag {
+
+std::vector<ConfigRow> config_rows(const Config& c) {
+    std::vector<ConfigRow> out;
+    for (const Flag& f : g_flags) {
+        /* --help asks for this text and serves nothing; it is not a setting. */
+        if (!std::strcmp(f.name, "--help")) continue;
+        ConfigRow r;
+        r.flag = f.name;
+        r.value = "(not shown)";
+        for (const ShowRow& s : kShow)
+            if (!std::strcmp(s.flag, f.name)) { r.value = s.show(c); break; }
+        auto g = c.given.find(f.name);
+        r.source = g != c.given.end() ? g->second : "default";
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+std::vector<std::string> config_option_names() {
+    std::vector<std::string> out;
+    for (const Flag& f : g_flags)
+        if (std::strcmp(f.name, "--help")) out.push_back(f.name);
+    return out;
+}
+
+}  /* namespace diag */
 
 }  /* namespace rad */

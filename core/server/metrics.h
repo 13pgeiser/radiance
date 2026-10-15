@@ -144,6 +144,7 @@ private:
     /* STEPS BY SHAPE, and the decode rows a mixed step cost speculation. Exposed as counters so
      * two scrapes give the rate over a window rather than a number dominated by startup. */
     Counter c_steps_prefill_, c_steps_mixed_, c_steps_decode_, c_rows_unspec_, c_steps_ahead_;
+    Counter c_prefill_capped_;
     /* SECONDS SPENT INSIDE A STEP, and the decode half of it. A step time is not wall clock over
      * a step count -- SchedMetrics::step_ns says why -- and without these every scraper has to
      * assume a saturated window and no prefill in it. */
@@ -155,6 +156,7 @@ private:
     Counter c_draft_refills_, c_draft_refill_tokens_;
     Counter c_attn_cached_, c_linear_cached_, c_checkpoints_;
     Counter c_prefix_evict_, c_prefix_ckpt_evict_;
+    Counter c_prefix_expired_, c_prefix_ckpt_expired_;
     Gauge   g_linear_hit_;
     Counter c_success_[(size_t)SuccessReason::N_];
     Counter c_rejected_, c_disconnect_, c_overflow_;

@@ -124,6 +124,11 @@ static const RadParamSpec pPleConv[] = { P_INT("M"), P_INT("n"), P_INT("width"),
 static const RadOperandSpec oPleConv[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
                                           OPD_O("resid"), OPD_O("cache_idx"), OPD_O("has_init"),
                                           OPD_O("num_accepted"), OUT("y") };
+static const RadParamSpec pCausalConv[] = { P_INT("M"), P_INT("n"), P_INT("width"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oCausalConv[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
+                                             OPD_O("cache_idx"), OPD_O("has_init"),
+                                             OPD_O("num_accepted"), OUT("y") };
 
 static const RadParamSpec pHcWrite[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_STR("dtype") };
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
@@ -150,6 +155,9 @@ static const RadParamSpec pMnD[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
 /* `scalar` 1 says `w` is one element rather than one row: a kernel reads that off the operand, and
  * the parameter is what lets a shape description say which of the two geometries it is. */
 static const RadParamSpec pMulWeight[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("scalar") };
+/* `cap` required and not optional: a softcap without a cap is a different op, and the one model in
+ * scope whose graph issues it (Gemma 4) has a value for it. */
+static const RadParamSpec pMnCap[] = { P_INT("M"), P_INT("n"), P_F64("cap"), P_STR("dtype") };
 static const RadOperandSpec oBinary[]  = { OPD("a"), OPD("b"), OUT("y") };
 static const RadOperandSpec oGateUp[]  = { OPD("gate_up"), OUT("y") };
 static const RadOperandSpec oMulWeight[] = { OPD("x"), WGT("w"), OUT("y") };
@@ -185,6 +193,7 @@ static const RadOperandSpec oAttnLocalRel[] = { OPD("q"), OPD("k"), OPD("v"), OP
 /* `fill` has no input: `value` is the whole of what it writes. */
 static const RadParamSpec pFill[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("value") };
 static const RadOperandSpec oFill[] = { OUT("y") };
+static const RadOperandSpec oScale[]   = { OPD("x"), WGT("s"), OUT("y") };
 static const RadOperandSpec oGather[]  = { OPD("x"), OPD("idx"), OUT("y") };
 static const RadOperandSpec oScatterRows[] = { OPD("v"), OPD("idx"), INOUT("x") };
 
@@ -201,6 +210,17 @@ static const RadOperandSpec oHadQuant[] = { OPD("x"), OUT("q"), OUT("scale") };
 /* No `asum`: that output exists for the asymmetric integer grids and an fp8 grid is symmetric by
  * construction (libr4d/r4d_rows.cpp says the same). */
 static const RadOperandSpec oQuantFp8[]  = { OPD("x"), OUT("q"), OUT("scale") };
+/* ParoQuant's rotation: a rotation per part, to f16 for the 16-bit GEMMs. The three
+ * tables are the "givens" encoding's (abi/rad_encoding.h) and are WEIGHT operands, so they are
+ * resolved, moved and placed with the weight they belong to. */
+static const RadParamSpec pGivensRotate[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                             P_INT("stages"), P_INT("parts") };
+static const RadParamSpec pGivensDense[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                             P_INT("parts"), P_STR("out") };
+static const RadOperandSpec oGivensDense[] = { OPD("x"), WGT("tdense"), WGT("rscale"), OUT("q"),
+                                               OUT("scale") };
+static const RadOperandSpec oGivensRotate[] = { OPD("x"), WGT("pairs"), WGT("angle"), WGT("rscale"),
+                                                OUT("y") };
 
 /* ---- the fp8 fusions ----------------------------------------------------------------------
  * A fused op's operands are the unfused pair's minus the tensor between them, and `out_bf16`
@@ -264,7 +284,10 @@ static const RadOperandSpec oGemmBias[] = { OPD("a"), WGT("b"), WGT("bias"), OPD
                                             OUT("y") };
 
 static const RadParamSpec pGemmQ[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
-                                       P_STR("dtype") };
+                                       P_STR("dtype"), P_INTO("pb1"), P_INTO("pb2") };
+/* The bias form has no parts: a fused projection rotated apart is the plain product's. */
+static const RadParamSpec pGemmQBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
+                                           P_STR("dtype") };
 /* `a_sum` and `b_ref` are libr4d's, appended AFTER `y` so docs/OPS.md's list stays a positional
  * prefix: the asymmetric 4-bit and 2-bit grids subtract the activation's per-group code sums, and
  * mxfp4 folds a per-output-row reference exponent. Neither is expressible as a weight aux stream,
@@ -318,7 +341,8 @@ static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_he
                                       P_INT("n_head_kv"), P_F64("theta"), P_F64("scale"),
                                       P_STR("mode"), P_INTO("rotary_dim"), P_STRO("sections"),
                                       P_F64O("yarn_factor"), P_F64O("yarn_low"),
-                                      P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
+                                      P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+                                      P_STRO("ladder") };
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
 /* The cos/sin plane a fused prologue reads instead of theta: written at each position's OWN row
@@ -327,7 +351,8 @@ static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 static const RadParamSpec pRopeTable[] = { P_INT("M"), P_INT("rot"), P_F64("theta"),
                                            P_F64("scale"), P_STR("dtype"),
                                            P_F64O("yarn_factor"), P_F64O("yarn_low"),
-                                           P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
+                                           P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+                                           P_INTO("head_dim"), P_STRO("ladder") };
 static const RadOperandSpec oRopeTable[] = { OPD("positions"), OUT("cos_sin") };
 
 /* QSA's compressed key, libr4d's schema exactly (libr4d/r4d_rows.cpp): `block_size` is `ratio`
@@ -438,6 +463,8 @@ static const RadOperandSpec oRowTopk[] = { OPD("x"), OUT("idx"), OUT("val"), OUT
 static const RadParamSpec pRowTopkMerge[] = { P_INT("M"), P_INT("R"), P_INT("world_size"),
                                               P_STR("dtype") };
 static const RadOperandSpec oRowTopkMerge[] = { OPD("gathered"), OUT("idx"), OUT("val") };
+static const RadParamSpec pPairArgmax[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oPairArgmax[] = { OPD("pairs"), OUT("idx"), OUT_O("val") };
 
 static const RadParamSpec pLogitRerank[] = { P_INT("M"), P_INT("R"), P_INT("n_vocab"),
                                             P_INT("n_embd"), P_INTO("vocab_off"), P_STR("dtype") };
@@ -517,7 +544,7 @@ static const RadOperandSpec oGatedNorm[] = { OPD("x"), OPD("z"), WGT("w"), OUT("
 /* ---- collectives -------------------------------------------------------------------------- */
 static const RadParamSpec pAllReduce[] = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
                                            P_INT("exact"), P_INTO("min_bytes"),
-                                           P_INTO("hops") };
+                                           P_INTO("hops"), P_INTO("overlap") };
 /* `y` is an optional SECOND operand: absent means in place, which is what docs/OPS.md draws and
  * what every one-shot kernel does. libr4d's two-shot rows are not safe in place -- a rank gathers
  * into the output while its own input is still being read for the scatter -- so they need the
@@ -615,6 +642,46 @@ static const RadOperandSpec oPick[]      = { OPD("cand_idx"), OPD("cand_val"), O
 static const RadOperandSpec oMerge[]     = { OPD("gathered"), OPD("params"),
                                              OUT("cand_idx"), OUT("cand_val") };
 
+/* ---- image generation (ref_gen.cpp) --------------------------------------------------------- */
+static const RadParamSpec pLnMod[]   = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadOperandSpec oLnMod[] = { OPD("x"), OPD("s"), OPD("cu_seqlens"), OUT("y") };
+static const RadOperandSpec oGateAdd[] = { OPD("y"), OPD("g"), OPD("cu_seqlens"), INOUT("x") };
+static const RadParamSpec pLnModQ[]  = { P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("group"),
+                                         P_INT("gated"), P_STR("dtype") };
+static const RadOperandSpec oLnModQ[] = { OPD_O("y"), OPD_O("g"), OPD("s"), OPD("cu_seqlens"),
+                                          INOUT("x"), OUT("q"), OUT("scale"), OUT_O("z") };
+static const RadParamSpec pTimestep[] = { P_INT("M"), P_INT("n"), P_F64("scale"), P_F64("max_period"),
+                                          P_INTO("round"), P_STR("dtype") };
+static const RadOperandSpec oTimestep[] = { OPD("t"), OUT("y") };
+static const RadOperandSpec oGather2[]  = { OPD("a"), OPD("b"), OPD("idx"), OUT("y") };
+static const RadParamSpec pLane[] = { P_INT("M"), P_INT("n"), P_INT("stride"), P_STR("dtype") };
+static const RadOperandSpec oLaneGather[] = { OPD("src"), OPD("lane"), OPD("cu_seqlens"), OUT("y") };
+static const RadOperandSpec oLaneStore[]  = { OPD("src"), OPD("lane"), INOUT("dst") };
+static const RadOperandSpec oRandnLanes[] = { OPD("flags"), OPD("seed"), OPD("lane"),
+                                              OPD("cu_seqlens"), INOUT("dst") };
+static const RadOperandSpec oFlowEuler[]  = { OPD("v"), OPD("sigma"), OPD("sigma_next"), OPD("cfg"),
+                                              OPD("pair"), OPD("lane"), OPD("flags"), OPD("seed"),
+                                              OPD("cu_seqlens"), OPD_O("inp_lat"), OPD_O("inp_mask"),
+                                              INOUT("state"), INOUT_O("preview") };
+static const RadParamSpec pChanAffine[] = { P_INT("M"), P_INT("n"), P_STR("mul"), P_STR("add"),
+                                            P_STR("mode"), P_STR("dtype") };
+static const RadParamSpec pConvNhwc[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"),
+                                          P_INT("stride"), P_STR("pad"), P_INT("up"), P_STR("dtype") };
+static const RadOperandSpec oConvNhwc[] = { OPD("x"), WGT("w"), WGT("b"), OUT("y") };
+static const RadParamSpec pL2Norm[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
+static const RadOperandSpec oL2Norm[] = { OPD("x"), WGT("gamma"), OUT("y") };
+static const RadParamSpec pSpaceDepth[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("ft"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oSpaceDepth[] = { OPD("x"), INOUT("y") };
+static const RadParamSpec pAttnPS[] = { P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"),
+                                        P_INTD("block_size"), P_INT("causal"), P_STR("q_dtype"),
+                                        P_STR("kv_dtype"), P_F64O("scale"), P_INTO("max_ctx"),
+                                        P_INTO("n_head"), P_INTO("max_seqs"), P_STRO("qk") };
+static const RadOperandSpec oAttnPS[] = { OPD("q"), OPD("k"), OPD("v"), OPD("kv_cache"),
+                                          OPD("block_table"), OPD("seqused"), OPD("cu_seqlens"),
+                                          OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("k_i8"),
+                                          OPD_O("k_scale"), OUT("out") };
+
 /* ================================================================== the schema table */
 static const RadOpSchema kSchemas[] = {
 { "rmsnorm", ARR(pRmsnorm), ARR(oRmsnorm),
@@ -623,6 +690,11 @@ static const RadOpSchema kSchemas[] = {
   "Spelled `wadd` and not `w_add` because that is what libr4d's fused norms call it and one "
   "vocabulary cannot have two spellings of one parameter. `mult` (default 1) scales the row "
   "before its one rounding." },
+{ "rmsnorm_p", ARR(pLayernorm), ARR(oUnary),
+  "y = x * rsqrt(mean(x^2) + eps); an rmsnorm with NO gain tensor at all. wadd is 1 so the result "
+  "is a plain normalisation. Gemma's attention normalises the value with a bare RMS (a weightless "
+  "ggml_rms_norm) and the key with the k_norm gain in the same layer, which one op with a required "
+  "gain cannot express." },
 { "rmsnorm_add", ARR(pRmsnormAdd), ARR(oRmsnormAdd),
   "residual_out = x + residual, then y = rmsnorm(residual_out) * w. The variance is taken from "
   "the unrounded f32 sum; the multiply reads residual_out back AFTER it has been narrowed, which "
@@ -655,6 +727,11 @@ static const RadOpSchema kSchemas[] = {
   "`coord` is [4, M] -- row, column, grid height, grid width -- and the position is sampled "
   "bilinearly with the grid's corners on the table's corners (align_corners), edge taps clamped. "
   "The taps are summed in f32 and rounded to x's dtype, then added to x and rounded again." },
+{ "grid_embed_aa", ARR(pGridEmbed), ARR(oGridEmbed),
+  "x += the side x side table resampled as torch's F.interpolate(bilinear, align_corners=False, "
+  "antialias=True) resamples it to the row's grid -- SigLIP2's position embedding: per axis a "
+  "triangle filter on half-pixel centres, widened by the scale when shrinking, its in-table taps "
+  "normalised. Separable, f32, rounded once before the add; coordinates clamp into their grid." },
 { "add", ARR(pMnD), ARR(oBinary),
   "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along "
   "rows; nothing else broadcasts." },
@@ -694,6 +771,10 @@ static const RadOpSchema kSchemas[] = {
 { "silu_mul", ARR(pMnD), ARR(oGateUp),
   "y[i] = silu(gate_up[i]) * gate_up[n + i]. The GATE IS THE FIRST HALF, which is the order "
   "rad-convert fuses gate and up into one weight in." },
+{ "gelu_mul", ARR(pMnD), ARR(oGateUp),
+  "y[i] = gelu_tanh(gate_up[i]) * gate_up[n + i], the tanh approximation (gemma's "
+  "gelu_pytorch_tanh), and the GATE IS THE FIRST HALF as in silu_mul. Its own op, not gelu, because "
+  "gated feed-forwards are trained with the tanh form and the unary gelu is the exact erf one." },
 { "gelu", ARR(pMnD), ARR(oUnary),
   "y = 0.5x(1 + erf(x/sqrt(2))). The exact erf form, not the tanh approximation." },
 { "silu", ARR(pMnD), ARR(oUnary), "y = x * sigmoid(x)." },
@@ -702,6 +783,10 @@ static const RadOpSchema kSchemas[] = {
   "y = value, every element of an [M, n] extent (default 0), rounded once to y's dtype. The op a "
   "rank issues where it computes nothing and a reader downstream -- an all-reduce, a residual -- "
   "still expects a defined buffer." },
+{ "logit_softcap", ARR(pMnCap), ARR(oUnary), "y = cap * tanh(x / cap); the final-logit softcap." },
+{ "scale", ARR(pMnD), ARR(oScale),
+  "y = x * s, s a [1] weight broadcast over every element; the per-tensor scalar (per-layer scalar, "
+  "`mul` broadcasts a row, `scale_rows` a column-per-row)." },
 { "ple_gate", ARR(pPleGate), ARR(oPleGate),
   "Per-Layer Embedding's gate. K = grouped_rmsnorm(k) * (w_key + wadd) and Q likewise over `q`, "
   "one rsqrt per `n`-wide stream and one gain across all hc*n; s[c] = sum_d K[c][d]*Q[c][d] / "
@@ -723,6 +808,12 @@ static const RadOpSchema kSchemas[] = {
   "(width-1)*dilation - 1 slots plus one a token. Absent, every token commits: the read is at "
   "offset zero and the last (width-1)*dilation inputs land at offset zero, which is the prefill "
   "chunk. `resid` absent drops the add and leaves the plain convolution." },
+{ "causal_conv1d", ARR(pCausalConv), ARR(oCausalConv),
+  "y[t] = sum_j w[c][j] * x[t - (width-1-j)], a DEPTHWISE CAUSAL convolution with no activation "
+  "and no residual (LFM2's short convolution, whose gates the caller applies). The state, "
+  "`has_init`, `cache_idx` and `num_accepted` are ple_conv's at dilation one: a window of width-1 "
+  "values, read at `num_accepted - 1` and rewritten shifted by one with every input of a decode "
+  "step behind it, or left as the chunk's last width-1 inputs when `num_accepted` is absent." },
 { "ngram_ids", ARR(pNgramIds), ARR(oNgramIds),
   "ids[m][h] = remainder(hash of the n-gram ending at m, vocab_sizes[h]) + offsets[h], where "
   "hash = t0*mult[0] ^ t1*mult[1] ^ ... over as many shifted tokens as head h's block needs -- "
@@ -790,6 +881,17 @@ static const RadOpSchema kSchemas[] = {
   "previous pick. `hp` absent is a plane of ones, which drops the form to a plain low-rank "
   "bigram. Serial in l by construction -- the predecessor is not known until the previous step "
   "has been decided." },
+{ "givens_dense_quant", ARR(pGivensDense), ARR(oGivensDense),
+  "ParoQuant's activation quantiser with the rotation as a dense per-group matrix: y = T (x / "
+  "rscale) for each of `parts` rotated copies, T the [128, 128] f16 matrix a (part, 128-column "
+  "group) that its Givens stages compose to, then the block-scaled quantiser `out` names "
+  "(\"i8\": scale amax / 127, round to nearest; \"fp8\": E4M3, amax / 448). q is [M, parts * n] "
+  "and scale [M, parts * n / group]; tdense is [parts * n, 128]. The same activation as "
+  "the sequential rotation, up to the f16 rounding of T." },
+{ "givens_rotate", ARR(pGivensRotate), ARR(oGivensRotate),
+  "ParoQuant's rotation without a quantiser: y = x / rscale rotated by `stages` rounds of Givens "
+  "pairs, `parts` copies side by side ([M, parts * n]) in y's own dtype. For a weight whose GEMM "
+  "reads a 16-bit activation. `group` is the width a pair stays inside." },
 { "had_quant_act_fp8", ARR(pQuant), ARR(oQuantFp8),
   "A Walsh-Hadamard rotation of width `group` along n, then symmetric E4M3 per group: scale = "
   "amax(rotated) / 448, shaped [M, n/group] in f32. n must be a multiple of `group` -- a rotation "
@@ -831,7 +933,7 @@ static const RadOpSchema kSchemas[] = {
   "gemm_nt with quantised operands. The group sub-sum is accumulated from the raw codes and "
   "scaled once per group, which is what an int8 or fp8 WMMA kernel does. Scale streams are "
   "[rows, groups] or [rows]; an mxfp4 weight's u8 scale stream is read as OCP e8m0." },
-{ "gemm_nt_q_bias", ARR(pGemmQ), ARR(oGemmQBias), "gemm_nt_q with a per-column bias." },
+{ "gemm_nt_q_bias", ARR(pGemmQBias), ARR(oGemmQBias), "gemm_nt_q with a per-column bias." },
 
 { "attn_paged", ARR(pAttnPaged), ARR(oAttnPaged),
   "Paged attention over kv_cache[num_blocks, kv_heads, block_size, 2*head_dim] (K then V per "
@@ -916,6 +1018,11 @@ static const RadOpSchema kSchemas[] = {
   "(idx, val) form the single-rank top-R produces. `gathered` is [M, world_size * R, 2] pairs, "
   "rank r's at [r*R, (r+1)*R); id -1 is a pad and is dropped. Ties break on the LOWER id, which is "
   "what makes the merged answer agree with a top-R over the unsharded plane." },
+{ "pair_argmax", ARR(pPairArgmax), ARR(oPairArgmax),
+  "idx[m] = the id of the largest value among pairs[m, 0..n), each pair an int32 id in the first "
+  "f32 slot and its value in the second (row_topk's `pairs`, all-gathered): ties to the lower "
+  "id, a negative id skipped, -1 and -inf where nothing is valid. row_topk_merge at R = 1, "
+  "written one element a row at the output's own pitch." },
 
 { "logit_rerank", ARR(pLogitRerank), ARR(oLogitRerank),
   "Rescore R candidate ids a row EXACTLY against the full-precision head and re-sort on those "
@@ -974,7 +1081,7 @@ static const RadOpSchema kSchemas[] = {
   "is a no-op. On the host backend the ranks are threads in one address space, so this is a "
   "rendezvous rather than a transfer. exact=0 is served exactly, so `min_bytes` -- the byte "
   "floor under which a lossy row must serve the message exactly anyway -- is accepted and "
-  "ignored, as is `hops`. "
+  "ignored, as is `hops`, and so is `overlap` (the caller issues it beside compute). "
   "`y` absent is the in-place form; present, the sum lands in y and x is left alone." },
 { "all_gather", ARR(pAllGather), ARR(oAllGather),
   "y is [world_size * numel] with rank r's contribution at offset r * numel. `row` -- one row of "
@@ -1044,6 +1151,67 @@ static const RadOpSchema kSchemas[] = {
 { "sample_logprobs", ARR(pLogprobs), ARR(oLogprobs),
   "For a row with RAD_SP_LOGPROBS: the raw logits' max, sum of exp(l - max) and k largest as (id, "
   "logit) pairs, descending, ties to the lower id. Other rows are not written." },
+/* ---- image generation -------------------------------------------------------------------- */
+{ "ln_mod_quant_fp8", ARR(pLnModQ), ARR(oLnModQ),
+  "the DiT block's norm in front of a quantised linear, in one pass: with `gated` 1 the branch "
+  "before it is added first, x = bf16(x + bf16(bf16(tanh(g[seq])) * y)); then z = ln_mod(x) and "
+  "(q, scale) = quant_act_fp8(z, group) -- written when bound, z." },
+{ "ln_mod", ARR(pLnMod), ARR(oLnMod),
+  "y = bf16(bf16(LN(x)) * bf16(1 + s[seq])): a layer norm with no gain or bias, then the row's "
+  "sequence's modulation row of `s` ([n_seq, >= n] at its own pitch). A diffusion transformer's "
+  "adaptive norm without a shift." },
+{ "gate_add", ARR(pMnD), ARR(oGateAdd),
+  "x = bf16(x + bf16(bf16(tanh(g[seq])) * y)): a residual added through its sequence's gate row." },
+{ "timestep_embed", ARR(pTimestep), ARR(oTimestep),
+  "the sinusoidal timestep embedding, [cos | sin] of t' * exp(-ln(max_period) * i / (n/2)) with "
+  "t' = scale * t; `round` 1 takes t through bf16 at scale and back first, as diffusers' "
+  "pipeline hands it to its transformer." },
+{ "gather_rows2", ARR(pMnD), ARR(oGather2),
+  "y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]: a sequence assembled from two sources." },
+{ "lane_gather", ARR(pLane), ARR(oLaneGather),
+  "y[cu[e] + k] = src[lane[e] * stride + k]: each entry's rows out of its lane of a per-image "
+  "state." },
+{ "lane_store", ARR(pLane), ARR(oLaneStore),
+  "dst[l * stride + k] = src[k] for every lane l listed: one source's rows into several lanes." },
+{ "randn_lanes", ARR(pLane), ARR(oRandnLanes),
+  "an image's first step: its lane's rows become its seed's standard-normal stream "
+  "(abi/rad_philox.h), element (k, c) the stream's k * n + c; entries without flag 1 are left." },
+{ "flow_euler", ARR(pLane), ARR(oFlowEuler),
+  "one Euler step of a flow-matching sampler per entry that moves a lane: guidance against the "
+  "paired entry, x' = bf16(x + bf16(bf16(sigma_next - sigma) * v)), a preview of the clean "
+  "latent with flag 4, the kept region of a repaint restored with flag 2 (docs/OPS.md)." },
+{ "chan_affine", ARR(pChanAffine), ARR(oUnary),
+  "a per-channel affine from two parameter lists of n values (rounded to bf16): `fma` is "
+  "bf16(bf16(x * mul) + add), `inv` bf16(bf16(x - add) / mul)." },
+{ "conv2d_nhwc", ARR(pConvNhwc), ARR(oConvNhwc),
+  "an image convolution, channels innermost: x [Hin, Win * cin] and y [Hout, Wout * cout] dense, "
+  "the sizes read off them; PyTorch's [cout, cin, k, k] weight and a bias; `up` 2 reads the input "
+  "upsampled nearest-neighbour; `pad` same (k/2 a side) or down (0 above and left, 1 below and "
+  "right)." },
+{ "l2norm_chan", ARR(pL2Norm), ARR(oL2Norm),
+  "each row normalised to unit L2 (eps 1e-12), times sqrt(n), times gamma -- three bf16 roundings "
+  "-- then `act` none or silu: an image decoder's channel norm." },
+{ "d2s_add", ARR(pSpaceDepth), ARR(oSpaceDepth),
+  "y [2H, 2W * cout] += x [H, W * cin] repeated and dealt into 2x2 blocks: an upsampling "
+  "shortcut (Wan's DupUp3D on one frame; ft 2 keeps the second frame)." },
+{ "s2d_avg_add", ARR(pSpaceDepth), ARR(oSpaceDepth),
+  "y [H, W * cout] += the 2x2 blocks of x [2H, 2W * cin] dealt into channels and averaged in "
+  "groups: a downsampling shortcut (Wan's AvgDown3D on one frame; ft 2 counts the zero frame)." },
+{ "to_rgba8", ARR(pMnD), ARR(oUnary),
+  "decoded pixels in [-1, 1] to bytes as diffusers' postprocess makes them: "
+  "round(clamp(bf16(bf16(clamp(x) / 2) + 0.5), 0, 1) * 255), u8 out." },
+{ "gelu_tanh", ARR(pMnD), ARR(oUnary), "the tanh approximation of gelu." },
+{ "scatter_add_rows", ARR(pMnD), ARR(oScatterRows),
+  "x[idx[i]] += v[i], rounded to x's dtype; a negative index adds nothing." },
+{ "attn_prefix_self", ARR(pAttnPS), ARR(oAttnPS),
+  "attention over two key sources: `seqused[s]` prefix positions in the paged cache and the "
+  "step's own rows `k`/`v` beside `q`; self row i sees every prefix key and its own rows j <= i "
+  "with `causal`, all of them without. `qk` \"i8\" with `k_i8` [tokens, kv_heads * head_dim] and "
+  "`k_scale` [tokens, kv_heads] selects the int8 Q.K form: they are the own keys as quant_act_i8g "
+  "writes them at group head_dim (scale amax/127, 1 for an all-zero row; code "
+  "rint(clamp(x * (1/scale), +-127))), the query and each prefix key are quantised by the same "
+  "rule per (row, head), and a score is the exact integer dot product times both scales. `k` is "
+  "then not read for the own rows." },
 };
 
 /* ================================================================== the kernel table */
@@ -1079,6 +1247,8 @@ static const RadOpSchema kSchemas[] = {
 static const RadKernelInfo kKernels[] = {
 SIMPLE("ref_rmsnorm", "rmsnorm", "norm", "root-mean-square norm with a gain", DT_FLOAT,
        ref_rmsnorm),
+SIMPLE("ref_rmsnorm_p", "rmsnorm_p", "norm", "weightless RMS norm (no gain, plain x/rms)", DT_FLOAT,
+       ref_rmsnorm_p),
 SIMPLE("ref_rmsnorm_add", "rmsnorm_add", "norm", "residual add then RMS norm", DT_FLOAT,
        ref_rmsnorm_add),
 SIMPLE("ref_hc_enter", "hc_enter", "norm", "gated residual entry: hc copies of x", DT_FLOAT,
@@ -1094,10 +1264,13 @@ SIMPLE("ref_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT
        ref_layernorm),
 SIMPLE("ref_grid_embed", "grid_embed", "elem",
        "bilinear resample of a learned position grid, added in", DT_FLOAT, ref_grid_embed),
+SIMPLE("ref_grid_embed_aa", "grid_embed_aa", "elem",
+       "antialiased half-pixel bilinear resample of a position grid, added in", DT_FLOAT,
+       ref_grid_embed_aa),
 SIMPLE("ref_add", "add", "elem", "elementwise sum", DT_FLOAT, ref_add),
 SIMPLE("ref_mul", "mul", "elem", "elementwise product", DT_FLOAT, ref_mul),
 SIMPLE("ref_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
-       ref_silu_mul),
+        ref_silu_mul),
 SIMPLE("ref_act_mul", "act_mul", "elem", "act(a) * b over two operands", DT_FLOAT, ref_act_mul),
 SIMPLE("ref_mul_weight", "mul_weight", "elem", "x * a scalar or one-row weight", DT_FLOAT,
        ref_mul_weight),
@@ -1120,12 +1293,21 @@ SIMPLE("ref_gelu", "gelu", "elem", "exact erf gelu", DT_FLOAT, ref_gelu),
 SIMPLE("ref_silu", "silu", "elem", "silu", DT_FLOAT, ref_silu),
 SIMPLE("ref_sigmoid", "sigmoid", "elem", "logistic sigmoid", DT_FLOAT, ref_sigmoid),
 SIMPLE("ref_fill", "fill", "elem", "constant fill", DT_FLOAT, ref_fill),
+SIMPLE("ref_gelu_mul", "gelu_mul", "elem",
+       "tanh-gelu-gated product over a fused gate_up (gemma's gelu_pytorch_tanh)", DT_FLOAT,
+       ref_gelu_mul),
+SIMPLE("ref_logit_softcap", "logit_softcap", "elem", "final-logit softcap: cap * tanh(x / cap)",
+       DT_FLOAT, ref_logit_softcap),
+SIMPLE("ref_scale", "scale", "elem", "per-tensor scalar scale: y = x * s (s a [1] weight)",
+       DT_FLOAT, ref_scale),
 SIMPLE("ref_ngram_ids", "ngram_ids", "vocab", "hashed n-gram row ids for PLE", DT_ANY,
        ref_ngram_ids),
 SIMPLE("ref_ple_gate", "ple_gate", "norm", "PLE gate: three grouped norms, a dot, a signed sqrt",
        DT_FLOAT, ref_ple_gate),
 SIMPLE("ref_ple_conv", "ple_conv", "norm", "PLE's dilated depthwise conv, silu and residual add",
        DT_FLOAT, ref_ple_conv),
+SIMPLE("ref_causal_conv1d", "causal_conv1d", "conv", "depthwise causal conv, no activation",
+       DT_FLOAT, ref_causal_conv1d),
 SIMPLE("ref_gather_rows", "gather_rows", "elem", "y[i,:] = x[idx[i],:]", DT_ANY, ref_gather_rows),
 SIMPLE("ref_scatter_rows", "scatter_rows", "elem", "x[idx[i],:] = v[i,:]", DT_ANY, ref_scatter_rows),
 SIMPLE("ref_cast", "cast", "elem", "dtype conversion", DT_ANY, ref_cast),
@@ -1152,6 +1334,13 @@ SIMPLE("ref_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
 SIMPLE("ref_dflash_select", "dflash_select", "draft",
        "DFlash2's greedy walk over the candidate lattice",
        "i32 candidates, bf16 codebooks, i32 tokens out", ref_dflash_select),
+SIMPLE("ref_givens_rotate", "givens_rotate", "quant",
+       "channel scale and Givens rotations per part, in the output's dtype",
+       "float in, float out; int32 pairs, f32 angles and channel scales", ref_givens_rotate),
+SIMPLE("ref_givens_dense_quant", "givens_dense_quant", "quant",
+       "the rotation as a dense per-group matrix, then the block-scaled int8 or E4M3 quantiser",
+       "float in, int8 or fp8_e4m3 out, f32 scale per group; f16 matrices and f32 channel scales",
+       ref_givens_dense_quant),
 SIMPLE("ref_had_quant_act_fp8", "had_quant_act_fp8", "quant",
        "width-`group` Hadamard, then the same symmetric block-scaled E4M3 quantiser",
        "float in, fp8_e4m3 out, f32 scale per group; n a multiple of group",
@@ -1216,6 +1405,7 @@ SIMPLE("ref_qsa_block_key", "qsa_block_key", "attn",
        ref_qsa_block_key),
 SIMPLE("ref_row_topk", "row_topk", "moe", "exact per-row top-R", DT_FLOAT, ref_row_topk),
 SIMPLE("ref_row_topk_merge", "row_topk_merge", "moe", "the global top-R of the gathered per-rank candidate sets", DT_FLOAT, ref_row_topk_merge),
+SIMPLE("ref_pair_argmax", "pair_argmax", "moe", "the global top-1 of a row of gathered (id, value) pairs, one id a row", DT_FLOAT, ref_pair_argmax),
 SIMPLE("ref_logit_rerank", "logit_rerank", "moe", "R candidates a row rescored exactly against the full-precision head", DT_FLOAT, ref_logit_rerank),
 
 SIMPLE("ref_gdn_conv_prep", "gdn_conv_prep", "gdn",
@@ -1272,6 +1462,40 @@ SIMPLE("ref_sample_xtc", "sample_xtc", "sample", "exclude-top-choices narrowing 
        DT_FLOAT, ref_sample_xtc),
 SIMPLE("ref_sample_merge_topk", "sample_merge_topk", "sample",
        "vocab-parallel candidate merge", DT_FLOAT, ref_sample_merge_topk),
+SIMPLE("ref_ln_mod", "ln_mod", "norm", "gainless layer norm times (1 + a sequence's scale row)",
+       DT_FLOAT, ref_ln_mod),
+SIMPLE("ref_gate_add", "gate_add", "elem", "x += tanh(gate row) * y", DT_FLOAT, ref_gate_add),
+SIMPLE("ref_ln_mod_quant_fp8", "ln_mod_quant_fp8", "norm",
+       "gated residual, gainless layer norm times (1 + scale row), block-scaled E4M3",
+       DT_FLOAT, ref_ln_mod_quant_fp8),
+SIMPLE("ref_timestep_embed", "timestep_embed", "elem", "sinusoidal timestep embedding",
+       DT_FLOAT, ref_timestep_embed),
+SIMPLE("ref_gather_rows2", "gather_rows2", "elem", "rows from two sources by a signed index",
+       DT_ANY, ref_gather_rows2),
+SIMPLE("ref_lane_gather", "lane_gather", "elem", "each entry's rows out of its lane", DT_ANY,
+       ref_lane_gather),
+SIMPLE("ref_lane_store", "lane_store", "elem", "one source's rows into several lanes", DT_ANY,
+       ref_lane_store),
+SIMPLE("ref_randn_lanes", "randn_lanes", "elem", "a lane's rows from its seed's normal stream",
+       DT_FLOAT, ref_randn_lanes),
+SIMPLE("ref_flow_euler", "flow_euler", "elem", "a flow-matching Euler step with guidance",
+       DT_FLOAT, ref_flow_euler),
+SIMPLE("ref_chan_affine", "chan_affine", "elem", "a per-channel affine from parameter lists",
+       DT_FLOAT, ref_chan_affine),
+SIMPLE("ref_conv2d_nhwc", "conv2d_nhwc", "elem", "an image convolution, channels innermost",
+       DT_FLOAT, ref_conv2d_nhwc),
+SIMPLE("ref_l2norm_chan", "l2norm_chan", "norm", "unit-L2 channel norm, scaled, optional silu",
+       DT_FLOAT, ref_l2norm_chan),
+SIMPLE("ref_d2s_add", "d2s_add", "elem", "an upsampling shortcut added in", DT_FLOAT,
+       ref_d2s_add),
+SIMPLE("ref_s2d_avg_add", "s2d_avg_add", "elem", "a downsampling shortcut added in", DT_FLOAT,
+       ref_s2d_avg_add),
+SIMPLE("ref_to_rgba8", "to_rgba8", "elem", "decoded pixels to bytes", DT_FLOAT, ref_to_rgba8),
+SIMPLE("ref_gelu_tanh", "gelu_tanh", "elem", "tanh gelu", DT_FLOAT, ref_gelu_tanh),
+SIMPLE("ref_scatter_add_rows", "scatter_add_rows", "elem", "x[idx[i]] += v[i]", DT_FLOAT,
+       ref_scatter_add_rows),
+SIMPLE("ref_attn_prefix_self", "attn_prefix_self", "attn",
+       "attention over a paged prefix and the step's own rows", DT_FLOAT, ref_attn_prefix_self),
 };
 
 /* ================================================================== plugin exports */
@@ -1304,4 +1528,10 @@ extern "C" int rad_kernel_count(void) {
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
     return &kKernels[i];
+}
+/* The rows that join the other ranks (ref_collective.cpp), said through the ABI
+ * (RadKernelCollectiveFn) so the gather counts as one as well as the all-reduce. */
+extern "C" int rad_kernel_collective(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    return k && k->init == ref_collective_init;
 }

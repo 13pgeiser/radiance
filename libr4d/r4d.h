@@ -108,6 +108,15 @@ int  r4d_attn_h128_gqa4_have_prefill(void);
 // Bytes of split-KV partial buffer one decode launch of this shape needs. Independent of the cache
 // dtype: the partials are f16 either way.
 long r4d_attn_decode_h256_gqa6_scratch_bytes(const R4DArgs* a);
+ // The Gemma 4 dense sliding-window geometry: head_dim 256, 2 queries per KV head, sliding window.
+ // Both bands: the decode band (q_len*gqa <= 64, i.e. q_len <= 32) and the windowed prefill band
+ // (a prefill-length query, WIN on). The prefill leg is the same r4d_attn_prefill_kernel the
+ // h256/gqa6 dispatch instantiates, with the window bit turned on.
+ int  r4d_attn_prefill_h256_gqa2_fp8kv (const R4DArgs* a, hipStream_t stream);
+ int  r4d_attn_prefill_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t stream);
+ int  r4d_attn_decode_h256_gqa2_fp8kv  (const R4DArgs* a, hipStream_t stream);
+ int  r4d_attn_decode_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t stream);
+ long r4d_attn_decode_h256_gqa2_scratch_bytes(const R4DArgs* a);
 // The geometry the attention kernels above are compiled for, so a caller can test a model against
 // it instead of discovering the mismatch at the first launch.
 void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max_decode_rows);
@@ -281,11 +290,13 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
                                long stream, long nblocks, long nthreads, long drain, long acq);
 // The exact all-reduce of `y` [M][n] bf16 with hc_write as its epilogue: h[r][c*n + i] +=
 // inj[r][c] * y[r][i] over the reduced y, byte-identical to all_reduce then hc_write. `irow` and
-// `hrow` are the pitches of inj [M][hc] and h [M][hc*n] in elements; y is tight.
+// `hrow` are the pitches of inj [M][hc] and h [M][hc*n] in elements; y is tight. A non-zero `gate`
+// is the engine's link word, ended once the peer's push has landed (r4d_ar_link_landed); `gate_ctr`
+// is the instance's block counter for it. The gather form below takes the same pair.
 void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                      long seq_ctrs, long slot_stride16, long y, long inj, long h, long M, long n,
                      long hc, long irow, long hrow, long stream, long nblocks, long nthreads,
-                     long drain, long acq);
+                     long drain, long acq, long gate, long gate_ctr);
 // The same with the MoE gather as its prologue: y is not read but produced -- the routed experts'
 // rows `ye` [M*top_k][ye_ld] summed back to token order by the weights `ew` [M][ew_ld] and the
 // sorted list `sorted` [M*top_k], with the shared arm `sh` [M][sh_ld] and its gate `sg` folded
@@ -298,19 +309,21 @@ int  r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags,
                             long n, long hc, long irow, long hrow, long ye, long ew, long sorted,
                             long sh, long sg, long ye_ld, long ew_ld, long sh_ld, long sg_ld,
                             long top_k, long sig, long stream, long nblocks, long nthreads,
-                            long drain, long acq, long inv);
+                            long drain, long acq, long inv, long gate, long gate_ctr);
 // r4d_ar_hc_write and r4d_ar_gather_hc_write on the rotated 6-bit wire (r4d_ar_oneshot_2rank_wht6's
 // format and arithmetic, its loc_pack and scratch split): byte-identical to all_reduce on that wire
 // then hc_write, and with `ye` non-zero to moe_gather, then those two. The gather's operands are
 // r4d_ar_gather_hc_write's; its slot table is built in LDS, and the grid is widened until a
-// block's table fits. M*n must be a multiple of 64. Returns 0, or a negative code for a shape it
-// does not serve.
+// block's table fits. M*n must be a multiple of 64. A non-zero `gate` is the engine's link word,
+// ended by the launch once the peer's bytes have landed (r4d_ar_link_landed); `gate_ctr` is the
+// instance's block counter for it. Returns 0, or a negative code for a shape it does not serve.
 int  r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                           long seq_ctrs, long loc_pack, long slot_stride_bytes,
                           long scale_off_bytes, long y, long inj, long h, long M, long n, long hc,
                           long irow, long hrow, long ye, long ew, long sorted, long sh, long sg,
                           long ye_ld, long ew_ld, long sh_ld, long sg_ld, long top_k, long sig,
-                          long stream, long nblocks, long nthreads, long drain, long acq);
+                          long stream, long nblocks, long nthreads, long drain, long acq,
+                          long gate, long gate_ctr);
 int  r4d_ar_max_blocks(void);                                   // the two 2-rank kernels
 void r4d_ar_wht6_dims(int* group, int* bits, int* chunk_elems); // rotated-6-bit payload only
 
@@ -400,8 +413,12 @@ void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers);
 // Shards are as even as the word count allows (the first n16 % ws take one more word), so a
 // message need not divide by the rank count -- at three it almost never does. Regions A and B sit
 // at 0 and the longest shard, so the slot stride must hold twice that. Above this bound the caller
-// falls back:
-enum { R4D_AR_TWOSHOT_WIDE_MAX_ELEMS = 20971520 };  // a 4096-token hidden-5120 prefill chunk
+// falls back to the one-shot. The bound guards the kernel's int word offsets (the message, the
+// slot stride) and nothing else: 2^28 elements is 2^26 words at fp32. It was 20971520 -- a
+// 4096-token chunk of a 5120-wide residual -- which handed every larger prefill chunk back to the
+// one-shot and its (ws-1)*N send: an 8192-token chunk at Gemma 4's 2816 is 23M elements at the
+// attention's reduce and 46M at the feed-forward's, which carries both branches.
+enum { R4D_AR_TWOSHOT_WIDE_MAX_ELEMS = 268435456 };
 void r4d_ar_twoshot_3rank_exact(long peer_scratch0, long peer_scratch1, long peer_flags0,
                                 long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
                                 long slot_stride16, long inp, long out, long n_elem, long dtype,
@@ -570,7 +587,8 @@ void r4d_gemm_w8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, i
 // as_group 0 = one f32 activation scale per row, 128 = one per (row, 128 of K) at row stride as_rs.
 void r4d_gemm_mxfp4a8_nt_m64(long a, long ascale, long wq, long ws, long wref, long c,
                              int M, int K, int N, int WV, int SK, int MB, int NPW,
-                             int as_group, int as_rs, long stream);
+                             int as_group, int as_rs, long stream,
+                             int lda = 0, int ldws = 0, int ldc = 0);
 int  r4d_gemm_mxfp4a8_nt_m64_max_m(void);
 int  r4d_gemm_mxfp4a8_nt_m64_group(void);
 // The same weight tiled for PREFILL: a 256-row block reads A fragments straight from a
@@ -579,8 +597,10 @@ int  r4d_gemm_mxfp4a8_nt_m64_group(void);
 // the per-wave column width in 16-column fragments. as_group 0 = one f32 activation scale per row,
 // 128 = one per (row, 128 of K) at row stride as_rs.
 void r4d_gemm_mxfp4a8_tiled(long at, long ascale, long wq, long ws, long wref, long c,
-                            int M, int K, int N, int TN, int as_group, int as_rs, long stream);
-void r4d_mxfp4a8_tile_a(long a, long at, int M, int K, long stream);
+                            int M, int K, int N, int TN, int as_group, int as_rs, long stream,
+                            int ldws = 0, int ldc = 0);
+// `lda` is the activation's row pitch in bytes (0 = K), for a window of a wider plane.
+void r4d_mxfp4a8_tile_a(long a, long at, int M, int K, long stream, int lda = 0);
 long r4d_mxfp4a8_tile_a_bytes(int M, int K);
 int  r4d_gemm_mxfp4a8_tiled_group(void);
 // The DECODE band (M <= 128) is r4d_rad_gemm_mxfp4a8_decode alone: its split-K partial is the op's
@@ -780,6 +800,15 @@ int  r4d_ar_rmsnorm_quant_fp8(long peer_scratch, long my_scratch, long peer_flag
                               long loc_pack, long loc_scale_off);
 int  r4d_ar_rmsnorm_quant_fp8_chunk_elems(void);
 
+// The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of the
+// reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8 GEMM's
+// per-row int8 quantiser. Exact wire only; `x` is the message and takes no pitch.
+int  r4d_ar_rmsnorm_quant_i8(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                             long seq_ctrs, long slot_stride16, long x, long res, long w, long wp,
+                             long sc, int sc_f32, long y, long q, long s, int M, int n, float eps,
+                             float wadd, int w_f32, int r_ld, int y_ld, long stream, int nblocks,
+                             int drain, int acq);
+
 // ---- sampling ----------------------------------------------------------------------------------
 //
 // One workgroup a position: temperature, softmax, top_k, top_p, min_p, renormalise and the draw, in
@@ -892,6 +921,11 @@ void r4d_dequant_w4_bf16(long wq, long ws, long out, int N, int K, int group, in
 // whole table, an unsliced lookup.
 int r4d_embed_lookup_bf16(long tok, long wte, long x, int M, int n_embd, int n_vocab,
                           int vocab_off, int x_ld, long stream);
+// The same lookup with a RUNTIME gather scale on the rows that are found (x = table[id] *
+// scale); 1.0 is the plain copy, and a missed row still writes zero rather than zero * scale.
+// Gemma 4's embedding is scaled by sqrt(n_embd) at the lookup, not baked into the table.
+int r4d_embed_lookup_bf16_scaled(long tok, long wte, long x, int M, int n_embd, int n_vocab,
+                                 int vocab_off, int x_ld, float scale, long stream);
 int r4d_gather_rows_bf16(long x, long idx, long y, int M, int n, int src_rows,
                          int x_ld, int y_ld, long stream);
 // y = x * rsqrt(mean(x^2) + eps) * (w + wadd).  `wadd` is GemmaRMSNorm's `1 +`, added in f32 after
@@ -900,6 +934,9 @@ int r4d_gather_rows_bf16(long x, long idx, long y, int M, int n, int src_rows,
 // is -- or bf16. The activation either side is bf16 in both cases.
 int r4d_rmsnorm_bf16(long x, long w, long y, int M, int n, float eps, float wadd, int w_f32,
                      int x_ld, int y_ld, long stream);
+// y = x * rsqrt(mean(x^2) + eps).  The weightless RMS: the same two-pass sum of squares as rmsnorm
+// with the gain multiply dropped, gemma's bare value normalisation.
+int r4d_rmsnorm_p_bf16(long x, long y, int M, int n, float eps, int x_ld, int y_ld, long stream);
 // `op` 0 sums, 1 multiplies.  A `b_ld` of 0 is the ONE broadcast form: every row reads the same n
 // elements, which is what makes a bias add this op rather than a second one.
 int r4d_binary_bf16(long a, long b, long y, int M, int n, int op,
@@ -909,6 +946,9 @@ int r4d_fill_bf16(long y, int M, int n, int y_ld, float value, long stream);
 // y[.., i] = silu(gu[.., i]) * gu[.., n + i].  The GATE IS THE FIRST HALF -- the order rad-convert
 // fuses gate_proj and up_proj in.
 int r4d_silu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream);
+// y[.., i] = gelu_tanh(gu[.., i]) * gu[.., n + i].  The GATE IS THE FIRST HALF, the tanh
+// approximation (gemma's gelu_pytorch_tanh), not the erf one.
+int r4d_gelu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream);
 // In place over `n_rope_heads` consecutive heads of a row; anything after them (the V heads of a
 // fused projection) is untouched.  `gptj` 0 pairs i with i + rot/2 (NeoX, and mrope, which is the
 // same arithmetic when every position component is equal); 1 pairs 2i with 2i+1.  `rot` may be less
@@ -918,9 +958,12 @@ int r4d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads, int
                   float theta, float rscale, int row_pitch, long stream);
 // The multi-component rotary (docs/OPS.md, `rope`): `mode` 2 mrope, 3 imrope, 4 axial over
 // `sec[0..n_sec)`, component c of token m at pos[c * plane + m]. plane 0 is the call above.
-int r4d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot, int gptj,
-                     float theta, float rscale, int row_pitch, int mode, const int* sec, int n_sec,
-                     int plane, long stream);
+// `den` is the width the base ladder's exponent divides by: `rot` (the `rotary` ladder, the
+// default) or `head_dim` (the `head` ladder, the proportional variant). The `rope` row resolves it
+// from its `ladder` param; the plain form above passes `rot`.
+int r4d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot, int den,
+                      int gptj, float theta, float rscale, int row_pitch, int mode, const int* sec,
+                      int n_sec, int plane, long stream);
 // C[M,N] f32 = A[M,K] bf16 @ W[N,K]^T bf16, f32 accumulate. THE OUTPUT IS f32 and that is why this
 // is not r4d_gemm_bf16_nt_m16 under another name: the engine declares its logits buffer f32,
 // because a bf16 logit has eight bits of mantissa and a nucleus cut compares neighbouring

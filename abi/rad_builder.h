@@ -404,6 +404,13 @@ int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g);
  * becomes one only if the plugin issues it. */
 int rad_op_resolved(RadBuilder* b, rad_op h);
 
+/* Does a loaded kernel library declare op `op` -- is it in the vocabulary at all? Declaring an op
+ * nobody declares is an error, because that is what a misspelt name looks like; an op that is
+ * declared and only resolved to no kernel is not (rad_op_resolved). A plugin asks this first for a
+ * fused op that only an optional library defines, and emits the chain when the answer is 0.
+ * Additive export. */
+int rad_op_declared(RadBuilder* b, const char* op);
+
 /* ================================================================== checkpoint name map */
 /* The plugin owns the map from checkpoint tensor names to declared weight names, including
  * convert-time fusions -- q/k/v into a single qkv, gate and up into gate_up. It is the only
@@ -546,6 +553,31 @@ typedef struct RadDrafterDecl {
 
 int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d);
 
+/* A SERIAL HEAD WITH NO CACHE OF ITS OWN. Every attention layer of it reads one of the TRUNK's
+ * layers' K and V and writes none -- Gemma 4's assistant head, whose layers have a query
+ * projection and nothing else, reads the last sliding and the last global trunk layer. Called
+ * once, after rad_declare_drafter, by a plugin whose serial head is that shape. Additive export: a
+ * plugin that does not call it drafts exactly as before, and RAD_ABI_VERSION does not move.
+ *
+ * What it changes in the serial driver, and each item follows from the head writing nothing:
+ *
+ *   NO HISTORY IS OWED. A history pass exists to fill a head's own K and V, and there are none to
+ *   fill. The pass carries round 1 alone: ONE row a drafting sequence, at the committed position,
+ *   with the token the trunk chose after it and the trunk's hidden state there (out_ids). A
+ *   sequence that does not draft gets no row, and a step with nothing to draft no pass.
+ *
+ *   EVERY ROUND RUNS AT THAT SAME POSITION, OVER THE SAME CONTEXT. A head with a cache of its own
+ *   steps one position a round and attends to what it wrote there. This one has nowhere to write,
+ *   and the trunk's cache past the committed position holds the K and V of drafts the last verify
+ *   REJECTED, or of nothing. So every round's `seqused` ends at the committed position, and what
+ *   the head proposed travels forward in its hidden state and its next input token instead.
+ *
+ * `pos_offset` is where those rows sit for the rotary, as an offset from the committed position:
+ * 0 is the position of the trunk hidden state the head continues from, 1 the position of the token
+ * it embeds. It moves nothing else -- the context ends at the committed position either way -- and
+ * which one a checkpoint was trained with is the plugin's to know. */
+int rad_drafter_shared_kv(RadBuilder* b, int pos_offset);
+
 /* ================================================================== the encoder */
 /* A MEDIA ENCODER THE PLUGIN RUNS ON AN ENCODER PASS (RadBatch::enc), declared for the reason the
  * logits buffer and the drafter are: the core drives the pass and reads its result, so it has to
@@ -582,6 +614,106 @@ typedef struct RadEncoderDecl {
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);
+
+/* ================================================================== the image generator */
+/* A PROGRAM THAT MAKES IMAGES: a conditioning network that reads a prompt (and pictures), a
+ * denoiser that turns a latent from noise into an image's latent over a number of steps, and a
+ * decoder that turns the latent into pixels. Declared for the reason the logits buffer is: the
+ * core drives the passes, so it has to be told what it is driving, and only the plugin knows.
+ *
+ * DECLARING ONE MAKES THE PROGRAM A GENERATOR, and a generator is driven by passes rather than by
+ * token steps (RadBatch::gen):
+ *
+ *   RAD_GEN_PASS_COND     one conditioning sequence -- the prompt, and any reference pictures --
+ *                         encoded into the generator's KV group. Read once per request (twice
+ *                         with guidance: the negative prompt is a sequence of its own).
+ *   RAD_GEN_PASS_DENOISE  one step of every image in flight that the pass carries: each image's
+ *                         latent rows, read from and written back to the plugin's own state at the
+ *                         image's lane, against its conditioning's KV.
+ *   RAD_GEN_PASS_DECODE   one image's latent to pixels, in `image_out`, which the core reads back.
+ *
+ * A program declares this, logits or pooled vectors -- one of the three.
+ *
+ * WHAT IS HERE IS THE MODEL'S CONTRACT WITH A CLIENT: the prompt it was trained on, the sizes it
+ * makes, the schedule its sampler follows. The core turns a request into passes with it and
+ * nothing in the core names a model. */
+enum { RAD_GEN_PASS_COND = 1, RAD_GEN_PASS_DENOISE = 2, RAD_GEN_PASS_DECODE = 3 };
+
+/* HOW THE GENERATOR'S SEQUENCE IS LAID OUT, which the core builds from the conditioning prompt.
+ *
+ *   JOINT_GRID   the prompt's rows after `drop_prefix`, each media slot standing for `slot_rows`
+ *                rows that a reference picture's latent tokens take in raster order, then the
+ *                image being made. Rotary positions are three components: a text row counts up
+ *                in all three; a picture of h x w tokens holds the count in the first, and its row
+ *                and column, centred on zero (-(n - n/2) .. n/2 - 1), in the other two, after which
+ *                the count moves on by max(h, w). Text rows attend causally, a picture's rows to
+ *                each other both ways, every row to every row before it. */
+enum { RAD_GEN_LAYOUT_JOINT_GRID = 1 };
+
+typedef struct RadGeneratorDecl {
+    const char* name;             /* "qwen-image" -- for messages */
+    int32_t     layout;           /* RAD_GEN_LAYOUT_* */
+
+    /* THE CONDITIONING PROMPT, as text the core tokenises. `{prompt}` is replaced by the user's
+     * prompt; in `tmpl_edit`, `{images}` by one `tmpl_image` for each reference picture, joined by
+     * `tmpl_image_sep`. In `tmpl_image`, `{n}` is the picture's 1-based number and `{image}` where
+     * the picture's own tokens go -- the run the media processor makes of it, its markers
+     * included. */
+    const char* tmpl_text;
+    const char* tmpl_edit;
+    const char* tmpl_image;
+    const char* tmpl_image_sep;
+    /* The tokens this text tokenises to at the start of the prompt are ENCODED but not handed to
+     * the generator: the conditioning starts after them (a fixed system turn, say). */
+    const char* drop_prefix;
+    /* A TRANSPARENT IMAGE, asked for in the words the model was trained on: `{prompt}` is the
+     * user's description. Empty when the model makes no alpha. */
+    const char* tmpl_transparent;
+
+    /* GEOMETRY. One latent token covers `latent_scale` x `latent_scale` pixels and holds
+     * `latent_channels` values; a side is a multiple of `size_multiple` pixels; an image has
+     * `pixel_channels` channels (4: RGBA). A media slot of the conditioning prompt -- one
+     * encoder output row -- stands for `slot_rows` rows of the generator's sequence. */
+    int64_t latent_channels;
+    int64_t latent_scale;
+    int64_t size_multiple;
+    int64_t pixel_channels;
+    int64_t slot_rows;
+    /* The largest image, in latent tokens: every buffer the plugin sized for one image. */
+    int64_t max_tokens;
+    /* Reference pictures: at most `max_refs` a request, each resized to `ref_area` pixels. */
+    int64_t max_refs;
+    int64_t ref_area;
+    /* The size a request that names none is made at. */
+    int64_t default_width, default_height;
+
+    /* THE SAMPLER: flow matching, an Euler step from sigma 1 towards 0.
+     *   A FIXED SCHEDULE: `n_sigmas` values, the terminal 0 implied; a request may not change the
+     *   step count. Otherwise `default_steps` sigmas from 1 to 1/steps, shifted:
+     *     dyn_shift 0   sigma' = shift * s / (1 + (shift - 1) * s)
+     *     dyn_shift 1   mu linear in the image's token count, 256 -> base_shift .. max_seq ->
+     *                   max_shift; shift_exp 1: exp(mu) / (exp(mu) + (1/s - 1)), 0: mu / (mu + ...)
+     *   then, with shift_terminal > 0, stretched so the last sigma is shift_terminal. */
+    int64_t       default_steps;
+    int32_t       n_sigmas;
+    const double* sigmas;
+    double        shift;
+    int32_t       dyn_shift;
+    int32_t       shift_exp;
+    double        base_shift, max_shift;
+    int64_t       base_seq, max_seq;
+    double        shift_terminal;
+    /* Guidance a request gets when it names none; 1 is off. */
+    double        default_cfg;
+
+    /* WHERE THINGS ARE. `max_lanes` images may be in flight at once, each in a lane of the
+     * plugin's own state; `image_out` is [max_tokens * latent_scale^2, pixel_channels] u8 on the
+     * device, row-major pixels of the image a decode pass made. */
+    int64_t max_lanes;
+    rad_buf image_out;
+} RadGeneratorDecl;
+
+int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
 
 /* ================================================================== diagnostics */
 /* A plugin may annotate the graph dump. Free-form, printed under --debug-graph. */
@@ -655,6 +787,15 @@ typedef struct RadArchProbe {
      * number of its merge), when it declares one: the engine sizes the audio pass with it
      * (RadBuildCtx::max_audio_frames). 0 is no audio. */
     int64_t audio_frames;
+
+    /* AN IMAGE GENERATOR (rad_declare_generator), and the rows its largest pass carries: the
+     * engine sizes the step for it before declare -- a denoise pass carries an image's every
+     * latent row at once, twice with guidance -- and turns off what a generator has no use for.
+     * 0 is a program that generates text or embeds. */
+    int64_t gen_rows;
+    /* ...and the patches its conditioning pass encodes at most: every reference picture a request
+     * may carry, at the size the model resizes them to. The encoder's pass size (max_enc_patches). */
+    int64_t gen_patches;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -679,6 +820,18 @@ int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
  * UTF-8; NULL reads as "". The engine copies what it needs while loading, so static storage in
  * the plugin is enough.
  *
+ * The other family is a call written as a name and ONE object holding its arguments
+ * (args_form = RAD_CHAT_ARGS_OBJECT):
+ *
+ *   [call_open] name_prefix NAME name_suffix { key: value, ... } [call_end] [call_close]
+ *
+ * The object is JSON, or a dialect of it: strings between object_string_open and
+ * object_string_close, their text verbatim, and keys written bare (object_bare_keys). Gemma 4 is
+ * "<|tool_call>" / "<tool_call|>", "call:" / "" / "", strings "<|\"|>" / "<|\"|>", bare keys --
+ * `<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>` -- and the reply's JSON
+ * arguments are that object respelled as JSON. The arg_* fields describe tagged arguments only
+ * and are empty in this family.
+ *
  * THE STRUCT GROWS AT ITS END AND NEVER CHANGES IN THE MIDDLE. `struct_size` is
  * sizeof(RadChatFormat) as the plugin was compiled; the engine reads only the fields that size
  * covers and treats the rest as zero, so a plugin built against an older header keeps loading
@@ -698,6 +851,11 @@ enum {
     RAD_CHAT_THINK_FROM_PROMPT = 0,
     RAD_CHAT_THINK_ALWAYS      = 1,  /* the reply is inside a reasoning block from its first byte */
     RAD_CHAT_THINK_NEVER       = 2   /* the model opens its own block, if any */
+};
+
+enum {
+    RAD_CHAT_ARGS_TAGGED = 0,  /* each argument in its own tags: arg_prefix .. arg_value_suffix */
+    RAD_CHAT_ARGS_OBJECT = 1   /* one object after the name, in JSON or the object_* dialect */
 };
 
 typedef struct RadChatFormat {
@@ -739,6 +897,23 @@ typedef struct RadChatFormat {
      * reply is read unconstrained. */
     const char* const* triggers;
     uint32_t    n_triggers;
+
+    /* RAD_CHAT_ARGS_*: how a call's arguments are written. Zero is the tagged family above. With
+     * RAD_CHAT_ARGS_OBJECT, name_suffix may be empty -- the name then ends where the object
+     * begins -- and so may call_end, when the object's own closing brace ends the call. */
+    uint32_t    args_form;
+    /* RAD_CHAT_ARGS_OBJECT: a string delimiter of the object's dialect besides JSON's `"`. What
+     * stands between the two is the string, verbatim -- the dialect has no escapes. NULL: the
+     * object writes JSON strings only. */
+    const char* object_string_open;
+    const char* object_string_close;
+    /* RAD_CHAT_ARGS_OBJECT: non-zero when the dialect writes a key bare, `key:value`. */
+    uint32_t    object_bare_keys;
+
+    /* Non-zero: a reasoning block may open again LATER in the reply -- after its answer, between
+     * calls -- and is read as reasoning there as well, and a reasoning_close with no block open
+     * is not part of the answer. Zero: only a block the reply starts with is reasoning. */
+    uint32_t    reasoning_anywhere;
 } RadChatFormat;
 
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */

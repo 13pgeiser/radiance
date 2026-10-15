@@ -38,7 +38,7 @@
 #include <vector>
 #include <chrono>
 
-static_assert(R4D_AR_TWOSHOT_WIDE_MAX_ELEMS == 20971520,
+static_assert(R4D_AR_TWOSHOT_WIDE_MAX_ELEMS == 268435456,
               "r4d_rows.cpp restates this bound; libr4d changed it");
 static_assert(R4D_MAX_RANKS == 8, "the 8-rank entry point names exactly seven peers");
 
@@ -123,6 +123,7 @@ struct ArInst {
     /* Where the exchange buffers live: 0 in each rank's own VRAM, written by its peers over P2P;
      * 1 in pinned host memory that every card reaches over its own link (build, below). */
     int  host       = 0;
+    long gate_ctr   = 0;      /* the blocks that have seen their peer's bytes land (r4d_ar_seq.h) */
 };
 
 /* A parameter that may have been declared as a RANGE: init is handed the frozen geometry for one
@@ -138,6 +139,10 @@ long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
 }
 
 long align16(long v) { return (v + 15) & ~15L; }
+
+/* The sequence counters' allocation in words: 2 * nbw (r4d_ar_seq.h) and, after them, the block
+ * counter r4d_ar_link_landed keeps, padded to a cache line. */
+long kSeqWords(long nbw) { return 2L * nbw + 32; }
 
 /* Build the world. `max_numel` is the largest message any launch on this instance will carry.
  *
@@ -220,8 +225,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             fl = r4d_ar_ipc_alloc(flag_words * 4, 1, handle, &hlen);
             if (!fl) { fine_fl = 0; fl = r4d_ar_ipc_alloc(flag_words * 4, 0, handle, &hlen); }
         }
-        sq = r4d_ar_ipc_alloc(2L * maxb * 4, 1, handle, &hlen);
-        if (!sq) { fine_sq = 0; sq = r4d_ar_ipc_alloc(2L * maxb * 4, 0, handle, &hlen); });
+        sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 1, handle, &hlen);
+        if (!sq) { fine_sq = 0; sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen); });
     if (!sc || !fl || !sq) return RAD_E_NOMEM;
 
     /* SAY IT, because the fallback above changes what the KERNEL's fence settings mean. The
@@ -254,6 +259,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     in->my_flags   = fl;
     in->my_seq     = sq;
     in->locpack    = lp;
+    in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
 
     {
         std::lock_guard<std::mutex> lk(g_rv.m);
@@ -481,6 +487,15 @@ extern "C" void r4d_rad_ar_fini(void* instance) {
 }
 
 /* ------------------------------------------------------------------ launch helpers */
+
+/* THE ENGINE'S LINK WORD, where it handed one (rad_abi.h, `link_gate`). Over P2P the fused kernels
+ * end the hold as the peer's push lands, on either wire, and say so (RAD_LINK_ENDED); through the
+ * host mailbox it is the reduce that reads those bytes across the link, so those launches return
+ * RAD_OK and leave the hold to the engine. */
+static long link_gate(const RadArgs* a) {
+    long long g = 0;
+    return rad_args_geti(a, "link_gate", &g) ? (long)g : 0L;
+}
 
 enum { AR_X = 0, AR_Y };
 
@@ -1231,6 +1246,62 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
+/* THE ALL-REDUCE AND THE SANDWICH-NORM JUNCTION AFTER IT, int8 out: `all_reduce` (exact) of `x`, then
+ * `rmsnorm_quant_i8` -- post-norm of the reduced x, the residual add, the scalar, the norm and the
+ * per-row int8 quantiser the w4a8 skinny GEMM reads. Operands are rmsnorm_quant_i8's with `x`
+ * INOUT, because it is the message and the reduced sum lands back in it. The exact wire only: a
+ * deployment that allows the lossy one keeps the standalone all-reduce. Width and block count as
+ * ar_rmsnorm_quant_fp8 resolves them, for the same reasons: the norm's width from M, one block a
+ * row. */
+enum { AQ8_X = 0, AQ8_RES, AQ8_W, AQ8_Q, AQ8_S, AQ8_Y, AQ8_WP, AQ8_SC };
+
+extern "C" int r4d_rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    const RadTensor* x  = r4d_opt(a, AQ8_X);
+    const RadTensor* rs = r4d_opt(a, AQ8_RES);
+    const RadTensor* w  = r4d_opt(a, AQ8_W);
+    const RadTensor* q  = r4d_opt(a, AQ8_Q);
+    const RadTensor* sc = r4d_opt(a, AQ8_S);
+    const RadTensor* ob = r4d_opt(a, AQ8_Y);
+    const RadTensor* wp = r4d_opt(a, AQ8_WP);
+    const RadTensor* sl = r4d_opt(a, AQ8_SC);
+    if (!x || !w || !q || !sc) return RAD_E_INVAL;
+    if ((wp || sl) && !rs) return RAD_E_INVAL;
+    if (!r4d_contig(w) || (wp && !r4d_contig(wp))) return RAD_E_STRIDE;
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return RAD_E_DTYPE;
+    long long M = 0, K = 0;
+    if (r4d_rows_of(x, &M, &K) != RAD_OK) return RAD_E_SHAPE;
+    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    if (K % 16) return RAD_E_SHAPE;
+    if (r4d_numel(w) != K || (w->dtype != RAD_F32 && w->dtype != RAD_BF16)) return RAD_E_DTYPE;
+    if (wp && (r4d_numel(wp) != K || wp->dtype != w->dtype)) return RAD_E_SHAPE;
+    if (sl && (r4d_numel(sl) != 1 || (sl->dtype != RAD_F32 && sl->dtype != RAD_BF16))) return RAD_E_SHAPE;
+    if (r4d_numel(q) != M * K || !r4d_contig(q)) return RAD_E_SHAPE;
+    if (r4d_numel(sc) != M || !r4d_contig(sc)) return RAD_E_SHAPE;
+    if (ob && r4d_numel(ob) != M * K) return RAD_E_SHAPE;
+    if (rs && r4d_numel(rs) != M * K) return RAD_E_SHAPE;
+    const long long xp = r4d_row_pitch(x), yp = ob ? r4d_row_pitch(ob) : 0, rp = rs ? r4d_row_pitch(rs) : 0;
+    if (xp != K || yp < 0 || rp < 0) return RAD_E_STRIDE;   /* x is the message: tight */
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_INVAL;
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (nblocks > (int)M) nblocks = (int)M;
+    if (nblocks > 256) nblocks = 256;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+    const int e = r4d_ar_rmsnorm_quant_i8(
+        in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
+        in->slot16, r4d_addr(x), r4d_addr(rs), r4d_addr(w), r4d_addr(wp), r4d_addr(sl),
+        sl ? (sl->dtype == RAD_F32) : 0, r4d_addr(ob), r4d_addr(q), r4d_addr(sc), (int)M, (int)K,
+        (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0), w->dtype == RAD_F32,
+        (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq);
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+}
+
 /* THE ALL-REDUCE WITH THE GATED RESIDUAL'S WRITE IN IT: `all_reduce` of `y` and then `hc_write`
  * of the reduced `y` into `h`, one kernel. A block whose output feeds a hyper-connection write
  * skips its own collective when this runs, and the write carries it.
@@ -1350,26 +1421,32 @@ extern "C" int r4d_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
         if (!in->locpack) return RAD_E_STATE;
         int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, R4D_AR_WHT6_NB_CAP);
         if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+        const long gate = link_gate(a), early = in->host ? 0L : gate;
         const int rc = r4d_ar_hc_write_wht6(
             in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
             in->locpack, in->slot_bytes, in->slot_bytes / 2, r4d_addr(y), r4d_addr(inj),
             r4d_addr(h), (long)M, (long)n, (long)hc, (long)irow, (long)hrow, r4d_addr(ye),
             r4d_addr(ew), r4d_addr(so), sh ? r4d_addr(sh) : 0L, sh ? r4d_addr(sg) : 0L,
             (long)ye_ld, (long)ew_ld, (long)sh_ld, (long)sg_ld, (long)top_k, (long)sig,
-            (long)(uintptr_t)s, nblocks, R4D_AR_WHT6_FUSED_THREADS, cfgv.drain, cfgv.acq);
-        return rc == 0 ? RAD_OK : RAD_E_SHAPE;
+            (long)(uintptr_t)s, nblocks, R4D_AR_WHT6_FUSED_THREADS, cfgv.drain, cfgv.acq,
+            early, early ? in->gate_ctr : 0L);
+        if (rc != 0) return RAD_E_SHAPE;
+        return early ? RAD_LINK_ENDED : RAD_OK;
     }
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
 
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     const int rc = r4d_ar_gather_hc_write(
         in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
         in->slot16, r4d_addr(y), r4d_addr(inj), r4d_addr(h), (long)M, (long)n, (long)hc,
         (long)irow, (long)hrow, r4d_addr(ye), r4d_addr(ew), r4d_addr(so),
         sh ? r4d_addr(sh) : 0L, sh ? r4d_addr(sg) : 0L, (long)ye_ld, (long)ew_ld, (long)sh_ld,
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
-        cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L);
-    return rc == 0 ? RAD_OK : RAD_E_SHAPE;
+        cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
+        early ? in->gate_ctr : 0L);
+    if (rc != 0) return RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* AT FOUR RANKS, EXACT WIRE ONLY: r4d_rad_ar_hc_write_4rank with the gather in front, on an
@@ -1477,23 +1554,27 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
         if (!in->locpack) return RAD_E_STATE;
         int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, R4D_AR_WHT6_NB_CAP);
         if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+        const long gate = link_gate(a), early = in->host ? 0L : gate;
         const int rc = r4d_ar_hc_write_wht6(
             in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
             in->locpack, in->slot_bytes, in->slot_bytes / 2, r4d_addr(y), r4d_addr(inj),
             r4d_addr(h), (long)M, (long)n, (long)hc, (long)irow, (long)hrow, 0L, 0L, 0L, 0L, 0L,
             0L, 0L, 0L, 0L, 0L, 0L, (long)(uintptr_t)s, nblocks, R4D_AR_WHT6_FUSED_THREADS,
-            cfgv.drain, cfgv.acq);
-        return rc == 0 ? RAD_OK : RAD_E_SHAPE;
+            cfgv.drain, cfgv.acq, early, early ? in->gate_ctr : 0L);
+        if (rc != 0) return RAD_E_SHAPE;
+        return early ? RAD_LINK_ENDED : RAD_OK;
     }
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
 
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_hc_write",
         r4d_ar_hc_write(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                         in->my_seq, in->slot16, r4d_addr(y), r4d_addr(inj), r4d_addr(h),
                         (long)M, (long)n, (long)hc, (long)irow, (long)hrow, (long)(uintptr_t)s,
-                        nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq));
-    return RAD_OK;
+                        nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq, early,
+                        early ? in->gate_ctr : 0L));
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* AT FOUR RANKS, EXACT WIRE ONLY: the wide one-shot with the write as its epilogue. The four-rank

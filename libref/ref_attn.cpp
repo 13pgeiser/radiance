@@ -40,10 +40,10 @@ using namespace ref;
 
 namespace {
 
-/* The largest head this reference accumulates in one stack frame. MLA's 576 is the widest head in
- * circulation and libr4d's widest is 256, so 1024 is headroom rather than a limit anyone will
- * meet; above it the op says RAD_E_UNSUPPORTED by name instead of overflowing a frame. */
-enum { REF_HD_MAX = 1024 };
+/* The largest head this reference accumulates in one stack frame. The widest in circulation is an
+ * image VAE's single-head mid-block attention at 1152 (Qwen-Image 2.1), so 2048 is headroom; above
+ * it the op says RAD_E_UNSUPPORTED by name instead of overflowing a frame. */
+enum { REF_HD_MAX = 2048 };
 
 struct KVView {
     const RadTensor* t;
@@ -395,8 +395,11 @@ struct RopeFreq {
 };
 
 /* Which component and inverse frequency each of the rot/2 frequencies uses. */
-static int rope_freqs(int mode, int64_t rot, float theta, const int64_t* sec, int n_sec,
-                      RopeFreq* f) {
+/* `den` is the width the BASE ladder is measured in: `rot` for a `rotary` ladder (a partial rotary
+ * is a complete rotation of its own width) and `head_dim` for `head`, the proportional variant. The
+ * loop count and the NeoX/GPT-J pairing still come from `rot`; `axial` overrides `inv` below. */
+static int rope_freqs(int mode, int64_t rot, int64_t den, float theta, const int64_t* sec,
+                      int n_sec, RopeFreq* f) {
     const int64_t half = rot / 2;
     if (half > REF_HD_MAX / 2) return RAD_E_UNSUPPORTED;
     int64_t start[8] = {}, total = 0;
@@ -404,7 +407,7 @@ static int rope_freqs(int mode, int64_t rot, float theta, const int64_t* sec, in
     if ((mode == ROPE_MROPE || mode == ROPE_AXIAL) && n_sec > 0 && total != half) return RAD_E_SHAPE;
     for (int64_t i = 0; i < half; ++i) {
         int c = 0;
-        float inv = 1.0f / std::pow(theta, (float)(2 * i) / (float)rot);
+        float inv = 1.0f / std::pow(theta, (float)(2 * i) / (float)den);
         if (n_sec > 0 && (mode == ROPE_MROPE || mode == ROPE_AXIAL)) {
             while (c + 1 < n_sec && i >= start[c + 1]) ++c;
             if (mode == ROPE_AXIAL) {
@@ -450,6 +453,21 @@ static int rope_sections(const RadArgs* a, int64_t* sec) {
     return n;
 }
 
+/* `ladder` names the width the base frequency ladder is measured in -- see rope_freqs. Absent and
+ * `rotary` divide by `rot` (every existing model); `head` divides by `head_dim`, which it needs. An
+ * unknown value is a schema error, not a silent default: a mistyped ladder is a silent wrong angle. */
+static int rope_ladder(const RadArgs* a, int64_t rot, int64_t head_dim, int64_t* den) {
+    const char* lad = p_str(a, "ladder", nullptr);
+    if (!lad) { *den = rot; return RAD_OK; }
+    if (!std::strcmp(lad, "rotary")) { *den = rot; return RAD_OK; }
+    if (!std::strcmp(lad, "head")) {
+        if (head_dim <= 0) return RAD_E_SHAPE;
+        *den = head_dim;
+        return RAD_OK;
+    }
+    return RAD_E_UNSUPPORTED;
+}
+
 }  /* namespace */
 
 int ref_rope(const RadArgs* a, RadStream) {
@@ -466,6 +484,8 @@ int ref_rope(const RadArgs* a, RadStream) {
     if (mode < 0) return RAD_E_UNSUPPORTED;
     int64_t rot = p_int(a, "rotary_dim", head_dim);
     if (head_dim <= 0 || n_head <= 0 || rot <= 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
+    int64_t den;
+    RAD_REF_TRY(rope_ladder(a, rot, head_dim, &den));
 
     int64_t sec[8] = {};
     const int n_sec = rope_sections(a, sec);
@@ -479,14 +499,21 @@ int ref_rope(const RadArgs* a, RadStream) {
         const int64_t need = mode == ROPE_IMROPE ? 3 : n_sec;
         if (n_comp < need || n_comp > 8) return RAD_E_SHAPE;
     }
+    /* THE PROPORTIONAL LADDER (`head`) is HF's: the rotation spans the whole head -- pair i is
+     * (i, i + head_dim/2) -- and every frequency past rotary_dim/2 is zero, so those pairs turn by
+     * nothing. A rotary of rotary_dim's own width, pairing (i, i + rot/2), turns other channels. */
+    const int64_t nfreq = rot / 2;
+    if (den == head_dim && rot < head_dim && !multi && mode == ROPE_NEOX) rot = head_dim;
     RopeFreq f;
-    RAD_REF_TRY(rope_freqs(mode, rot, theta, sec, multi ? n_sec : 0, &f));
+    RAD_REF_TRY(rope_freqs(mode, rot, den, theta, sec, multi ? n_sec : 0, &f));
     const RadYarn yarn = rad_yarn_args(a);
     if (!rad_yarn_valid(yarn)) return RAD_E_INVAL;
     if (yarn.factor != 0.0f) {
         if (mode == ROPE_AXIAL || rscale != 1.0f) return RAD_E_UNSUPPORTED;
         for (int64_t i = 0; i < rot / 2; ++i) f.inv[i] = yarn.frequency(f.inv[i], (int)i);
     }
+    for (int64_t i = nfreq; i < rot / 2; ++i) f.inv[i] = 0.0f;
+
 
     const int64_t stride_row = (n_head + 2 * n_head_kv) * head_dim;
     if (M <= 0 || numel(qkv) < M * stride_row) return RAD_E_SHAPE;
@@ -537,10 +564,15 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
     const float   rscale    = p_f32(a, "scale", 1.0f);
     const float   wadd      = p_f32(a, "wadd", 0.0f);
     const int     v_norm    = (int)p_int(a, "v_norm", 0);
-    static const char* kModes[] = { "neox", "gptj", "blocks" };
-    const int mode = p_enum(a, "mode", kModes, 3, 0);
+    /* `gptj_blocks` is `blocks` with each section's pairs ADJACENT -- (start + 2j, start + 2j + 1),
+     * the complex-number form a 3-axis image rotary takes (Qwen-Image's). `imrope` is `rope`'s
+     * interleaved M-RoPE over NeoX pairs, after the norm (Qwen3-VL's text attention). */
+    static const char* kModes[] = { "neox", "gptj", "blocks", "gptj_blocks", "imrope" };
+    const int mode = p_enum(a, "mode", kModes, 5, 0);
     if (mode < 0) return RAD_E_UNSUPPORTED;
-    const bool blocks = mode == 2;
+    const bool blocks = mode == 2 || mode == 3;
+    const bool adjacent = mode == 3;
+    const bool im = mode == 4;
     int64_t rot = p_int(a, "rotary_dim", head_dim);
     if (head_dim <= 0 || n_head <= 0 || rot <= 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
     if (numel(qw) < head_dim || numel(kw) < head_dim) return RAD_E_SHAPE;
@@ -551,6 +583,10 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
      * fill the rotated prefix exactly. Positions are [C, M], component-major. */
     int64_t sec[8] = {}, comp[8] = {};
     int n_sec = 0;
+    if (im) {
+        n_sec = rope_sections(a, sec);
+        if (n_sec < 3) return RAD_E_SHAPE;
+    }
     if (blocks) {
         n_sec = rope_sections(a, sec);
         if (n_sec <= 0) return RAD_E_SHAPE;
@@ -572,8 +608,9 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
     const bool multi = pos->rank >= 2;
     const int64_t n_comp = multi ? pos->shape[0] : 1;
     const int64_t M = multi ? pos->shape[1] : numel(pos);
-    if (multi && !blocks) return RAD_E_SHAPE;
-    for (int c = 0; c < n_sec; ++c)
+    if (multi && !blocks && !im) return RAD_E_SHAPE;
+    if (multi && im && n_comp < 3) return RAD_E_SHAPE;
+    for (int c = 0; blocks && c < n_sec; ++c)
         if (comp[c] < 0 || comp[c] >= n_comp) return RAD_E_SHAPE;
     const int64_t pcs = multi ? pos->stride[0] : 0, pms = multi ? pos->stride[1] : 0;
 
@@ -582,7 +619,10 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
     const int64_t rs = qkv->rank >= 2 ? qkv->stride[qkv->rank - 2] : stride_row;
     const int64_t ds = laststride(qkv);
     RopeFreq f;
-    if (!blocks) RAD_REF_TRY(rope_freqs(mode, rot, theta, nullptr, 0, &f));
+    /* No `ladder` on this row yet: the fused norm+rope measures by `rot`, as it always has. */
+    if (im) RAD_REF_TRY(rope_freqs(ROPE_IMROPE, rot, rot, theta, sec, multi ? n_sec : 0, &f));
+    else    RAD_REF_TRY(rope_freqs(blocks ? 0 : mode, rot, rot, theta, nullptr, 0, &f));
+
 
     #pragma omp parallel for schedule(static)
     for (int64_t m = 0; m < M; ++m) {
@@ -608,7 +648,7 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
             for (int64_t d = 0; d < head_dim; ++d)
                 stt(qkv, base + d * ds, ldt(qkv, base + d * ds) * sc * (ldt(w, d * ws) + wadd));
             if (!blocks) {
-                rope_head(qkv, base, ds, rot, mode, f, p);
+                rope_head(qkv, base, ds, rot, im ? ROPE_IMROPE : mode, f, p);
                 continue;
             }
             int64_t start = 0;
@@ -617,7 +657,8 @@ int ref_qk_norm_rope(const RadArgs* a, RadStream) {
                     const float inv = 1.0f / std::pow(theta, (float)j / (float)sec[c]);
                     const float ang = p[comp[c]] * inv;
                     const float cs = std::cos(ang), sn = std::sin(ang);
-                    const int64_t i0 = start + j, i1 = start + sec[c] + j;
+                    const int64_t i0 = adjacent ? start + 2 * j : start + j;
+                    const int64_t i1 = adjacent ? start + 2 * j + 1 : start + sec[c] + j;
                     const float x0 = ldt(qkv, base + i0 * ds), x1 = ldt(qkv, base + i1 * ds);
                     stt(qkv, base + i0 * ds, x0 * cs - x1 * sn);
                     stt(qkv, base + i1 * ds, x0 * sn + x1 * cs);
@@ -746,10 +787,13 @@ int ref_attn_local_rel(const RadArgs* a, RadStream) {
 int ref_rope_table(const RadArgs* a, RadStream) {
     if (!have(a, 2)) return RAD_E_INVAL;
     const RadTensor *pos = &a->t[0], *cs = &a->t[1];
-    const int64_t rot   = p_int(a, "rot", 0);
+    const int64_t rot      = p_int(a, "rot", 0);
+    const int64_t head_dim = p_int(a, "head_dim", 0);
     const float   theta = p_f32(a, "theta", 10000.0f);
     const float   rscale = p_f32(a, "scale", 1.0f);
     if (rot < 2 || (rot & 1)) return RAD_E_SHAPE;
+    int64_t den;
+    RAD_REF_TRY(rope_ladder(a, rot, head_dim, &den));
     const int64_t M = numel(pos);
     if (M <= 0 || numel(cs) % rot) return RAD_E_SHAPE;
     const int64_t rows = numel(cs) / rot;
@@ -763,7 +807,7 @@ int ref_rope_table(const RadArgs* a, RadStream) {
         if (pp < 0 || pp >= rows) continue;
         const float p = (float)pp / (rscale != 0.0f ? rscale : 1.0f);
         for (int64_t i = 0; i < half; ++i) {
-            const float inv = yarn.frequency(1.0f / std::pow(theta, (float)(2 * i) / (float)rot), (int)i);
+            const float inv = yarn.frequency(1.0f / std::pow(theta, (float)(2 * i) / (float)den), (int)i);
             const float ang = p * inv;
             stt(cs, offlin(cs, pp * rot + i),        std::cos(ang) * yarn.magnitude);
             stt(cs, offlin(cs, pp * rot + half + i), std::sin(ang) * yarn.magnitude);
@@ -820,7 +864,7 @@ int ref_qsa_block_key(const RadArgs* a, RadStream) {
     if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && (rot <= 0 || rscale != 1.0f)))
         return RAD_E_INVAL;
     RopeFreq f;
-    RAD_REF_TRY(rope_freqs(mc ? mode : ROPE_NEOX, rot, theta, sec, mc ? n_sec : 0, &f));
+    RAD_REF_TRY(rope_freqs(mc ? mode : ROPE_NEOX, rot, rot, theta, sec, mc ? n_sec : 0, &f));
     for (int64_t i = 0; i < rot / 2; ++i) f.inv[i] = yarn.frequency(f.inv[i], (int)i);
 
     #pragma omp parallel for schedule(static)

@@ -429,12 +429,17 @@ json Server::capabilities() const {
     caps["chat"]      = deps_.chat != nullptr;
     caps["tools"]     = deps_.chat && deps_.chat->supports_tools();
     caps["reasoning"] = deps_.chat && deps_.chat->supports_reasoning();
-    caps["grammar"]   = deps_.grammar != nullptr;
+    /* An image model reads pictures for its edits and nothing else, and writes no text a grammar
+     * could constrain -- whatever its conditioning network's processor would take. */
+    const bool img = opt_.image_model;
+    caps["grammar"]   = !img && deps_.grammar != nullptr;
     caps["embedding"] = deps_.embed != nullptr;
     caps["image"]     = deps_.mm && deps_.mm->accepts(MediaKind::Image);
-    caps["video"]     = deps_.mm && deps_.mm->accepts(MediaKind::Video);
-    caps["audio"]     = deps_.mm && deps_.mm->accepts(MediaKind::Audio);
+    caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
+    caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
     caps["logprobs"]  = opt_.supports_logprobs;
+    caps["image_generation"] = deps_.images != nullptr;
+    caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     /* THE EFFORTS A CHAT REQUEST MAY SEND, as probed from the template at startup: null when it
      * takes any word. "none" and "minimal" are this server's, and turn thinking off. */
     if (lim_.reasoning_efforts.empty()) {
@@ -532,6 +537,32 @@ HttpResponse Server::handle_server_info(const HttpRequest&) {
     }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));
+}
+
+/* ================================================================== /diagnostics */
+/* The startup report, read again for this request (ServerOptions::diagnostics_json). Behind the
+ * bearer key like /server_info: it names the machine's devices and boot parameters.
+ *
+ * AND WITHOUT A KEY, ONLY TO THIS MACHINE. /server_info without a key describes the model a
+ * client is already talking to; this describes the host -- its kernel, its boot parameters, its
+ * PCI layout, its memory limits -- which a server bound to 0.0.0.0 with no key would otherwise
+ * hand to anyone who can reach the port. A key is the operator's statement of who may ask. */
+HttpResponse Server::handle_diagnostics(const HttpRequest& req) {
+    if (!opt_.diagnostics_json)
+        return error_response(err_not_implemented(
+            "the server was not given a diagnostics provider; this build has no engine attached"),
+                req.peer);
+    if (opt_.api_key.empty() && !req.peer_is_loopback()) {
+        ApiError e;
+        e.status = 403;
+        e.type = "permission_error";
+        e.message = "/diagnostics describes this machine, and a server started without --api-key "
+                    "answers it only to a client on the same machine (a loopback address); start "
+                    "it with --api-key to read it from elsewhere";
+        return error_response(e, req.peer);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, opt_.diagnostics_json());
 }
 
 /* ================================================================== /reset_prefix_cache */

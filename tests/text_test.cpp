@@ -706,6 +706,7 @@ TEST(vocab_section_round_trip) {
     in.bos = -1; in.eos = 2; in.eot = 2; in.unk = 0; in.pad = -1; in.sep = -1;
     in.add_bos = false;
     in.add_eos = true;
+    in.ignore_merges = true;
     in.chat_template = "{{ messages }}";
     VocabStep s0; s0.kind = RAD_NORM_NFC;             in.steps.push_back(s0);
     VocabStep s1; s1.kind = RAD_PRE_SPLIT; s1.arg0 = "\\p{N}"; s1.iarg = 1; in.steps.push_back(s1);
@@ -749,6 +750,7 @@ TEST(vocab_section_round_trip) {
     CHECK_EQ(out.eos, in.eos);
     CHECK_EQ(out.unk, in.unk);
     CHECK_EQ(out.add_eos, in.add_eos);
+    CHECK_EQ(out.ignore_merges, in.ignore_merges);
     CHECK_EQ(out.chat_template, in.chat_template);
     CHECK_EQ(out.steps.size(), in.steps.size());
     for (size_t i = 0; i < out.steps.size(); ++i) {
@@ -953,6 +955,52 @@ TEST(vocab_treats_an_out_of_range_special_id_as_absent) {
     CHECK_EQ(v->unk(), -1);
     CHECK_EQ(v->bos(), -1);
     CHECK_EQ(v->pad(), -1);
+}
+
+/* The checkpoint's own end-of-generation list -- generation_config.json's eos_token_id, which the
+ * container carries as `generation.eos_token_id` -- ends a generation on every id it names: Gemma 4
+ * names <|tool_response> there, where the model stops after its calls. An id naming no token is
+ * no id. */
+TEST(vocab_ends_a_generation_on_every_id_the_checkpoint_names) {
+    VocabBuild vb;
+    vb.kind   = RAD_TOK_BPE;
+    vb.tokens = { "a", "<eos>", "<|tool_response>", "<|tool_call>" };
+    vb.types  = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    vb.eos = 1;
+    vb.eos_ids = { 1, 2, 99, -3 };
+    auto v = std::make_shared<Vocab>();
+    CHECK_OK(v->load(std::move(vb)));
+    CHECK(v->is_eog(1));
+    CHECK(v->is_eog(2));
+    CHECK(!v->is_eog(3));
+    CHECK(!v->is_eog(0));
+    CHECK_EQ(v->eog().size(), (size_t)2);
+}
+
+/* The names the loader completes the set from, for a container that declares one eos and no list:
+ * Gemma 4's turn end and its tool-response opener end a generation; `</s>` does not where the
+ * vocabulary has a turn marker of its own, and does where it has none. */
+TEST(vocab_completes_the_end_set_from_known_control_names_and_keeps_a_turn_vocabularys_s_tag_as_text) {
+    VocabBuild vb;
+    vb.kind   = RAD_TOK_BPE;
+    vb.tokens = { "a", "<eos>", "<turn|>", "<|tool_response>", "</s>" };
+    vb.types  = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    vb.eos = 1;
+    auto v = std::make_shared<Vocab>();
+    CHECK_OK(v->load(std::move(vb)));
+    CHECK(v->is_eog(1));
+    CHECK(v->is_eog(2));
+    CHECK(v->is_eog(3));
+    CHECK(!v->is_eog(4));
+
+    VocabBuild plain;
+    plain.kind   = RAD_TOK_BPE;
+    plain.tokens = { "a", "<eos>", "</s>" };
+    plain.types  = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    plain.eos = 1;
+    auto w = std::make_shared<Vocab>();
+    CHECK_OK(w->load(std::move(plain)));
+    CHECK(w->is_eog(2));
 }
 
 /* ================================================================== chain steps */

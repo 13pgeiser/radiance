@@ -379,6 +379,7 @@ struct TokEncoder {
     uint32_t kind = RAD_TOK_BPE;
     bool     bytelevel = false;              /* the chain has a ByteLevel pre-tokeniser */
     bool     byte_fallback = false;
+    bool     ignore_merges = false;          /* VocabBuild::ignore_merges */
     /* The ByteLevel step at this index is the last step that rewrites text, so the mapping is
      * never materialised: the BPE merges raw bytes against `raw` instead. -1 when that does not
      * hold (no ByteLevel, or a step after it that reads the mapped text). */
@@ -407,6 +408,7 @@ struct TokEncoder {
 
 int TokEncoder::build(const VocabBuild& b, const std::vector<int32_t>& special) {
     kind = b.kind;
+    ignore_merges = b.ignore_merges;
     types = b.types;
     unk = b.unk;
 
@@ -603,16 +605,34 @@ int Vocab::load(VocabBuild b) {
     if (b_.eos >= 0) eog_.push_back(b_.eos);
     if (b_.eot >= 0 && b_.eot != b_.eos) eog_.push_back(b_.eot);
     {
+        /* Gemma 4 ends a turn on `<turn|>` and a tool-calling turn on `<|tool_response>` -- the
+         * opener of the result the CALLER supplies, which the model writes after its last
+         * `<tool_call|>` -- and declares neither: its eos is `<eos>`. llama.cpp's loader lists
+         * both for it, and both are control tokens nothing else spells. */
         static const char* const kEogNames[] = {
             "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<|end_of_text|>", "<end_of_turn>",
             "<|end|>", "<|EOT|>", "<|eom_id|>", "<|return|>", "<eos>", "</s>",
+            "<turn|>", "<|tool_response>",
         };
+        /* `</s>` IS A DOCUMENT'S END, NOT A TURN'S. A vocabulary with a turn marker of its own
+         * ends a reply on that marker, and there `</s>` -- where it is a control token at all
+         * and not the declared eos -- is text a reply may write: Gemma 4 spells the HTML tag with
+         * it. So it joins the set only in a vocabulary that has no turn marker. */
+        static const char* const kTurnEnds[] = {
+            "<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "<|EOT|>", "<turn|>",
+        };
+        bool has_turn_end = false;
+        for (int32_t id : special_) {
+            if (b_.types[id] != RAD_TT_CONTROL) continue;
+            for (const char* n : kTurnEnds) if (b_.tokens[id] == n) has_turn_end = true;
+        }
         std::string added;
         for (int32_t id : special_) {
             if (b_.types[id] != RAD_TT_CONTROL) continue;
             if (std::find(eog_.begin(), eog_.end(), id) != eog_.end()) continue;
             bool known = false;
             for (const char* n : kEogNames) if (b_.tokens[id] == n) { known = true; break; }
+            if (has_turn_end && b_.tokens[id] == "</s>") known = false;
             if (!known) continue;
             eog_.push_back(id);
             added += (added.empty() ? "" : " ") + b_.tokens[id] + "=" + std::to_string(id);
@@ -621,6 +641,22 @@ int Vocab::load(VocabBuild b) {
             RAD_INFO("vocab: end-of-generation also on %s (a control token the container declares "
                      "neither as eos nor eot; without this a turn ending on it runs on)",
                      added.c_str());
+
+        /* AND WHAT THE CHECKPOINT ITSELF NAMES. generation_config.json's eos_token_id is the
+         * model's own list of tokens a generation ends on, and the one that is not a guess:
+         * Gemma 4 names <|tool_response> there beside <eos> and <turn|>, because after its calls
+         * the model writes it and waits for the response -- a turn that runs past it answers
+         * its own call. Every id in range is honoured, as transformers honours them. */
+        std::string named;
+        for (int32_t id : b_.eos_ids) {
+            if (id < 0 || id >= (int32_t)b_.tokens.size()) continue;
+            if (std::find(eog_.begin(), eog_.end(), id) != eog_.end()) continue;
+            eog_.push_back(id);
+            named += (named.empty() ? "" : " ") + b_.tokens[id] + "=" + std::to_string(id);
+        }
+        if (!named.empty())
+            RAD_INFO("vocab: end-of-generation also on %s (named by the checkpoint's "
+                     "generation_config.json)", named.c_str());
     }
 
     /* The encoder: the chain compiled and the tables flattened. A pattern the regex compiler
@@ -1029,15 +1065,16 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
      * the vocabulary promises to round-trip; decomposing one into codepoints and merging back
      * can land on a different sequence, because the merge table was never fitted over them.
      *
-     * ORDINARY VOCABULARY ENTRIES STILL GO THROUGH THE MERGE LOOP, which is HuggingFace's
-     * behaviour at `ignore_merges: false` and is what every checkpoint in scope declares. A
-     * vocabulary setting it TRUE wants the same short-circuit for any word that is already a
-     * token, and this engine does not honour the flag: core/text/tokenizer_json.cpp only warns
-     * when it is set, and the vocabulary has nowhere to carry it. Such a model would tokenise
-     * differently here than it does in transformers, mostly on rare words. Supporting it is a
-     * vocabulary field, not a change to this loop. */
+     * ORDINARY VOCABULARY ENTRIES GO THROUGH THE MERGE LOOP unless the vocabulary sets
+     * `ignore_merges`, which is HuggingFace's short-circuit for a word that is already a token:
+     * the merge table can reach a different split of a rare word than the entry it ships. The
+     * word is the pre-token after the declared chain, and the raw-byte table looks the same entry
+     * up under its byte spelling. A CONTROL entry is not taken whole even then: one that reaches
+     * this loop is text the caller asked to have read as text, and the flag must not turn it back
+     * into the marker. */
     const int32_t whole = table.find(w);
-    if (whole >= 0 && e.types[whole] == RAD_TT_USER_DEFINED) {
+    if (whole >= 0 && (e.types[whole] == RAD_TT_USER_DEFINED ||
+                       (e.ignore_merges && e.types[whole] != RAD_TT_CONTROL))) {
         out.push_back(whole);
         return;
     }

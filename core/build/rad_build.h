@@ -130,11 +130,14 @@ public:
     rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
                               const rad_weight* w, int n_w);
     int         op_resolved  (rad_op h) const;
+    int         op_declared  (const char* op) const;
     int         decl_name_map(const RadNameMap* m);
     int         declare_logits(rad_buf b);
     int         declare_pooled(rad_buf b);
     int         declare_drafter(const RadDrafterDecl* d);
+    int         drafter_shared_kv(int pos_offset);
     int         declare_encoder(const RadEncoderDecl* d);
+    int         declare_generator(const RadGeneratorDecl* d);
     void        note_v       (const char* f, va_list ap);
 
     /* The buffer operands of an op.

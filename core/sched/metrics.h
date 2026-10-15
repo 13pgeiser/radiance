@@ -46,6 +46,11 @@ struct SchedMetrics {
      * commit and staging with the card idle, so steps_ahead against steps is how much of the run
      * kept the card fed through the host's part of it. */
     int64_t steps_ahead = 0;
+    /* PREFILL CHUNKS HELD BACK for other work in the same step (--busy-prefill-chunk): each is a
+     * chunk that would have taken more of the step and left decode rows behind it, or a request
+     * waiting to be admitted, with nothing. Zero under `off`, and on a load that never overlaps a
+     * prefill with anything else. */
+    int64_t prefill_chunks_capped = 0;
 
     /* HOW LONG THE ENGINE SPENT INSIDE A STEP, cumulative nanoseconds, and the decode half of it
      * separately. Neither is a derived rate -- they are counters, and that is the point.
@@ -102,6 +107,7 @@ struct SchedMetrics {
      * mean the pool cannot hold the working set and turn-2 latency is about to collapse. */
     int64_t prefix_evictions = 0;
     int64_t prefix_ckpt_evictions = 0;
+    int64_t prefix_expired = 0, prefix_ckpt_expired = 0;   /* --prefix-cache-ttl */
     /* WHAT THE CACHE IS HOLDING ON ITS OWN NOW, in tokens of context: the part of the pool that
      * an eviction would actually free, because no live sequence is reading it. The pool figure
      * above counts a held block whoever holds it, and on a server serving conversations most of

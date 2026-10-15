@@ -90,6 +90,8 @@ struct MlpFP8 {
                  const Src& src, bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
     void step(RadCtx* c, const RadBatch* batch) const;
+    /* The block over the first `T` rows of its buffers (MoeFP8::step_rows says who asks). */
+    void step_rows(RadCtx* c, int64_t T) const { slice(c, T, 0, T); }
     /* One row slice of the whole block; `rows <= 0` means the rest of the step. */
     void slice(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const;
 };
@@ -123,10 +125,10 @@ inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     /* The fold, over the same weights and into the same activation the pair writes. Not
      * RAD_ARCH_TRY: a plugin without the row is the ordinary case and the pair still runs. It
      * multiplies fp8 codes by a block-fp8 gate_up, so a plain gate_up has no fold -- and neither
-     * has an MXFP4 one: libr4d's gated fold is an fp8a8 tile, and the pair serves it. */
+     * has an MXFP4 one: libr4d's gated fold is an fp8a8 tile, and the pair serves it (a rotated 5-bit one neither). */
     {
         const int64_t hi = g.max_tok < 64 ? g.max_tok : 64;
-        if (hi > 0 && !gate_up.bf16 && !gate_up.mx) {
+        if (hi > 0 && !gate_up.bf16 && !gate_up.mx && !gate_up.paro5) {
             op_gated = rw(b, RAD_OP(b, "gemm_nt_q_gated",
                              RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", gate_up.N),
                                         RAD_INT("K", gate_up.K),

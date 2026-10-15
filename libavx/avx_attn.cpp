@@ -61,11 +61,11 @@
 
 using namespace avx;
 
-/* The widest head this accumulates in one frame. MLA's 576 is the widest in circulation and
- * libr4d's widest is 256, so 1024 is headroom rather than a limit anyone meets; above it the op
+/* The widest head this accumulates in one frame. The widest in circulation is an image VAE's
+ * single-head mid-block attention at 1152 (Qwen-Image 2.1), so 2048 is headroom; above it the op
  * says RAD_E_UNSUPPORTED by name instead of overflowing. Same number as libref's, so the two
  * refuse the same calls. */
-enum { AVX_HD_MAX = 1024 };
+enum { AVX_HD_MAX = 2048 };
 
 /* Keys per online-softmax tile. Sized so a tile of scores and the key rows behind it stay in L1
  * beside the query head and the accumulator: at head_dim 128 that is 64 keys x 128 floats = 32 KiB
@@ -1149,11 +1149,29 @@ static void rope_head(const RadTensor* t, int64_t base, int64_t ds, int64_t rot,
     }
 }
 
-static float* inv_freqs(int64_t half, int64_t rot, float theta) {
+/* `den` is the width the base ladder is measured in: `rot` for a `rotary` ladder (a partial rotary
+ * is a complete rotation of its own width) and `head_dim` for `head`, the proportional variant.
+ * Shared by `rope` and `rope_table` because the two must compute the same angles. */
+static float* inv_freqs(int64_t half, int64_t den, float theta) {
     float* f = (float*)scratch_raw((size_t)half * sizeof(float));
     for (int64_t i = 0; i < half; ++i)
-        f[i] = 1.0f / std::pow(theta, (float)(2 * i) / (float)rot);
+        f[i] = 1.0f / std::pow(theta, (float)(2 * i) / (float)den);
     return f;
+}
+
+/* `ladder` names the width the base frequency ladder is measured in -- see inv_freqs. Absent and
+ * `rotary` divide by `rot` (every existing model); `head` divides by `head_dim`, which it needs. An
+ * unknown value is a schema error, not a silent default. */
+static int rope_ladder(const RadArgs* a, int64_t rot, int64_t head_dim, int64_t* den) {
+    const char* lad = p_str(a, "ladder", nullptr);
+    if (!lad) { *den = rot; return RAD_OK; }
+    if (!std::strcmp(lad, "rotary")) { *den = rot; return RAD_OK; }
+    if (!std::strcmp(lad, "head")) {
+        if (head_dim <= 0) return RAD_E_SHAPE;
+        *den = head_dim;
+        return RAD_OK;
+    }
+    return RAD_E_UNSUPPORTED;
 }
 
 AVX_KERNEL(rope) {
@@ -1168,8 +1186,11 @@ AVX_KERNEL(rope) {
     static const char* kModes[] = { "neox", "gptj", "mrope", "imrope", "axial" };
     const int mode = p_enum(a, "mode", kModes, 5, -1);
     if (mode < 0) return RAD_E_UNSUPPORTED;
-    const int64_t rot = p_int(a, "rotary_dim", head_dim);
+    int64_t rot = p_int(a, "rotary_dim", head_dim);
     if (head_dim <= 0 || n_head <= 0 || rot <= 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
+    int64_t den;
+    const int lrc = rope_ladder(a, rot, head_dim, &den);
+    if (lrc != RAD_OK) return lrc;
 
     /* [M] one component a token, or [C, M] component-major with `sections`. */
     int64_t sec[8] = {};
@@ -1193,8 +1214,12 @@ AVX_KERNEL(rope) {
     if (M <= 0 || numel(qkv) < M * stride_row) return RAD_E_SHAPE;
     const int64_t rs = qkv->rank >= 2 ? qkv->stride[qkv->rank - 2] : stride_row;
     const int64_t ds = laststride(qkv);
+    /* THE PROPORTIONAL LADDER (`head`) is HF's: the rotation spans the whole head -- pair i is
+     * (i, i + head_dim/2) -- and every frequency past rotary_dim/2 is zero (libref, ref_rope). */
+    const int64_t nfreq = rot / 2;
+    if (den == head_dim && rot < head_dim && !multi && mode == ROPE_NEOX) rot = head_dim;
     const int64_t half = rot / 2;
-    float* invf = inv_freqs(half, rot, theta);
+    float* invf = inv_freqs(half, den, theta);
     int comp[512] = {};
     if (half > 512) return RAD_E_UNSUPPORTED;
     if (multi) {
@@ -1222,6 +1247,7 @@ AVX_KERNEL(rope) {
         if (mode == ROPE_AXIAL || rscale != 1.0f) return RAD_E_UNSUPPORTED;
         for (int64_t i = 0; i < half; ++i) invf[i] = yarn.frequency(invf[i], (int)i);
     }
+    for (int64_t i = nfreq; i < half; ++i) invf[i] = 0.0f;
     const int64_t pcs = multi ? pos->stride[0] : 0, pms = multi ? pos->stride[1] : 0;
 
     AVX_PARALLEL_FOR_IF(M * (n_head + n_head_kv) * rot >= AVX_PAR_MIN)
@@ -1416,19 +1442,24 @@ AVX_KERNEL(qk_norm_rope) {
 AVX_KERNEL(rope_table) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *pos = &a->t[0], *cs = &a->t[1];
-    const int64_t rot = p_int(a, "rot", 0);
+    const int64_t rot      = p_int(a, "rot", 0);
+    const int64_t head_dim = p_int(a, "head_dim", 0);
     const float theta = p_f32(a, "theta", 10000.0f);
     const float rscale = p_f32(a, "scale", 1.0f);
     if (rot < 2 || (rot & 1)) return RAD_E_SHAPE;
+    int64_t den;
+    const int lrc = rope_ladder(a, rot, head_dim, &den);
+    if (lrc != RAD_OK) return lrc;
     const int64_t M = numel(pos);
     if (M <= 0 || numel(cs) % rot) return RAD_E_SHAPE;
     const int64_t rows = numel(cs) / rot;
     const int64_t half = rot / 2;
-    float* invf = inv_freqs(half, rot, theta);
+    float* invf = inv_freqs(half, den, theta);
     const RadYarn yarn = rad_yarn_args(a);
     if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && rscale != 1.0f)) return RAD_E_INVAL;
     if (yarn.factor != 0.0f)
         for (int64_t i = 0; i < half; ++i) invf[i] = yarn.frequency(invf[i], (int)i);
+
 
     AVX_PARALLEL_FOR_IF(M * rot >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {

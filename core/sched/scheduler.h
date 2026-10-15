@@ -191,8 +191,14 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
-    /* The advance's view of that build on one rank; see BatchBuilder::advance_args. */
-    AdvanceArgs advance_args(int rank) const { return builder_.advance_args(rank); }
+    /* The advance's view of that build on one rank; see BatchBuilder::advance_args. It carries
+     * the serial head's shape as well, which only the draft passes' modes read. */
+    AdvanceArgs advance_args(int rank) const {
+        AdvanceArgs a = builder_.advance_args(rank);
+        a.shared_kv = serial_shared_ ? 1 : 0;
+        a.rot_shift = serial_rot_shift_;
+        return a;
+    }
     void fini();
 
     /* ---------------------------------------------------------- off the step path */
@@ -457,13 +463,27 @@ public:
     SchedMetrics         observed_metrics() const;
     int                  observed_requests(ReqStat* out, int max) const;
 
-    /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
-     * token budget, and the checkpoint position it will land on (-1 for none). */
-    /* plan_chunk's checkpoint rules, asked after the fact (see the definitions). */
-    bool    last_checkpoint(int64_t pos, int64_t target) const;
+    /* plan_chunk's tail-checkpoint rule (see the definition). */
     int64_t tail_checkpoint(int64_t target) const;
+    /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
+     * token budget, and the checkpoint position it will land on (-1 for none). `keep_at` is the
+     * request's own checkpoint (Request::checkpoint_at), 0 for none. */
     int64_t plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
-                       int64_t* checkpoint_pos) const;
+                       int64_t* checkpoint_pos, int64_t keep_at = 0) const;
+
+    /* THE SMALLEST STEP THE PREFILL STAGER OVERLAPS, in tokens (0 = no stager), set once by the
+     * engine after init. --busy-prefill-chunk keeps a held-back chunk at or above it; see
+     * busy_cap. Also where the resolved policy is stated at startup. */
+    void    set_stage_rows(int64_t rows);
+    /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
+     * to prefill, so the next step most likely carries a chunk the stager arms for. */
+    bool    prefill_continues() const;
+    /* Visible for tests: the most a prefill chunk at `n_computed` of a `n_target`-token sequence
+     * may take of `budget` when `reserve` tokens of other work are still to be planned in the step
+     * and `shared` says rows are already planned ahead of it. Returns `budget` when
+     * --busy-prefill-chunk is off, or when auto has nothing to reserve. */
+    int64_t busy_cap(int64_t n_computed, int64_t n_target, int64_t budget, int64_t reserve,
+                     bool shared = false, bool rows_only = false) const;
 
 private:
     Program*      prog_ = nullptr;
@@ -472,6 +492,10 @@ private:
     KVGeom        kvgeom_{};
     /* Does this model carry recurrent state a prefix hit would have to restore? See admit_one. */
     bool          has_linear_state_ = false;
+    /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed. */
+    int64_t       stage_rows_ = 0;
+    /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
+    int64_t       admit_full_ = 0;
     IKVManager*   kv_ = nullptr;
     IPrefixCache* pc_ = nullptr;
 
@@ -486,6 +510,18 @@ private:
      * also skips on a block-size mismatch. A bound like this lives in exactly one place; a second
      * copy is free to drift out of step with the first. */
     bool          hit_holes_draft_ = true;
+    /* DOES A HIT HOLE THE TRUNK ITSELF? hit_holes_draft_ is the drafter's guard, and draft_refill_
+     * repairs a drafter hole by recomputing the prompt's TAIL. A TRUNK group the cache does not
+     * index admits no such repair: the adopted blocks cover the cached groups only, while the
+     * windowed trunk layers read the positions below ctx_len this sequence never wrote — the KV of
+     * whoever held these blocks last. So a trunk hole refuses the hit outright.
+     *
+     * THE TRUNK IS WHICH GROUPS? The one a drafter borrows is bound at `base_layer` and above —
+     * the drafter's layers run after the trunk's (rad_bind_layer_kv at the drafter declare), so a
+     * group with a bound layer below meta.n_layers belongs to the trunk and a hit must cover it;
+     * a drafter's own group is the refill's business, not this clamp's. Read off the Program,
+     * which carries both the bindings and the trunk's layer count. */
+    bool          hit_holes_trunk_ = false;
     /* DRAFT REFILL. Where a hit leaves a hole in a WINDOWED block drafter's cache, the drafter is
      * declined until its window has slid past the hole, which on the follow-up turn of a chat --
      * the turn a prefix hit is for -- is most or all of the reply. So the hit is ended one window
@@ -495,6 +531,12 @@ private:
      * that point would give back more than two windows is kept whole. The drafter's window, or 0
      * where no hit can leave such a hole. */
     int64_t       draft_refill_ = 0;
+    /* A SERIAL HEAD WITH NO CACHE OF ITS OWN (rad_drafter_shared_kv), off the Program at init. It
+     * owes no history, so serial_begin gives it one row a drafting sequence and none to a sequence
+     * that does not draft, and its rounds stay at the committed position (advance.h). False and 0
+     * for every other drafter, whose passes are staged exactly as before. */
+    bool          serial_shared_ = false;
+    int32_t       serial_rot_shift_ = 0;
     BatchBuilder  builder_;
     DraftController draft_;
 
@@ -716,11 +758,11 @@ private:
     void preempt_back();
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();
-    /* RAD_OK, a negative status when the request cannot be admitted now -- nothing behind it is
-     * either -- or kAdmitWait when its context is still being read off disk and the next request
-     * may go ahead of it. */
-    int  admit_one(SchedReq& s, int64_t budget);
-    static constexpr int kAdmitWait = 1;
+    /* RAD_OK, or a negative status when the request cannot be admitted now -- nothing behind it is
+     * either. */
+    /* `reserve`: tokens of the step to leave for the requests queued behind this one
+     * (--busy-prefill-chunk; busy_cap). 0 plans the chunk on the whole budget, as before. */
+    int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0);
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
 

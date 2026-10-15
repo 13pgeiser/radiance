@@ -5,6 +5,7 @@
  * engine_priv.h for what the four share.
  */
 #include "engine_priv.h"
+#include "gen/driver.h"
 #include "kld.h"
 #include "mm/processor.h"
 
@@ -34,12 +35,16 @@
 #include <utility>
 #include <vector>
 #include <thread>
+#include <unistd.h>
 
 namespace rad {
 
 
 
-Engine::Engine(Config cfg) : cfg_(std::move(cfg)) {}
+/* The RADIANCE_* names are taken here, before start(): bring-up sets one of its own
+ * (RADIANCE_GDN_ANCHOR, Engine::configure_kv), and the report lists what the operator set. */
+Engine::Engine(Config cfg)
+    : cfg_(std::move(cfg)), env_set_(diag::env_names(environ, "RADIANCE_")) {}
 
 int32_t* Engine::Readback::reserve(int64_t count) {
     if (count <= n) return p;
@@ -61,9 +66,7 @@ Engine::~Engine() {
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
-    /* The disk thread first: it reads the host arena and writes the store, both of which go with
-     * the ranks and kv_disk_ below. */
-    if (pump_) pump_->io.stop();
+    for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
     /* WHAT THE TIERING ACTUALLY DID, and it is printed here for the same reason: this is the last
      * moment the plan the rows name is still alive. Only when the plan was dynamic -- a static
      * one has nothing to say and a banner saying nothing is a banner people learn to skip. The
@@ -79,6 +82,13 @@ Engine::~Engine() {
                  (unsigned long long)r->ctx.route_dropped());
         RAD_INFO("%s", r->mover.report().c_str());
     }
+    /* THE TRANSFER STREAM BEFORE THE CONTEXTS. Ctx::shutdown drains the compute streams and then
+     * frees the arena, but the mover's stream copies into the arena too -- the prefill stager's
+     * ring is its top, and an idle arena lends its slots to the expert slab -- and is drained only
+     * when the mover goes, after it. A fill still landing in a lent arena slot at that moment is
+     * a GPU memory fault on the way out. */
+    for (auto& r : ranks_)
+        if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
     for (auto& r : ranks_) r->ctx.shutdown();
     step_state_fini();
     ranks_.clear();
@@ -259,8 +269,13 @@ void Engine::tiering_dispatch(Rank& r, int step) {
         ++r.heat_credited;
     }
 
+    /* NO SWAPS BEHIND A PASS THE STAGER ARMED. Such a step is bound by its own copies -- every
+     * pooled expert of every routed layer crosses the link on the transfer stream a swap would
+     * share -- and the turnover slots a swap would land in are filled for it (below). The
+     * histograms are credited all the same, and the next step that stages nothing swaps on what
+     * they said. */
     std::vector<Swap> swaps;
-    if (r.heat.step(&swaps) < 0) return;
+    if (!r.stager.staged() && r.heat.step(&swaps) < 0) return;
     for (const Swap& s : swaps) {
         /* CONTRACT: every unit the engine named is BUSY on the way out, and a proposal that is
          * silently dropped leaves the pair busy forever. `issue` clears it; `abandon` is what
@@ -270,8 +285,25 @@ void Engine::tiering_dispatch(Rank& r, int step) {
 
     /* AFTER the swaps, because a swap is what the policy asked for and a fill is what the memory
      * allows: spending a move record on a fill that the next swap then needs would let a
-     * boundary the arbiter happens to be moving reorder the engine's own decisions. */
-    (void)r.mover.balance(&r.heat);
+     * boundary the arbiter happens to be moving reorder the engine's own decisions.
+     *
+     * Behind a staged pass the turnover slots are filled too: that step swaps nothing, and kept
+     * free they are residents its stager copies instead -- at TP2 a 160K-token prompt staged
+     * 9.6% more and ran 3-5% slower.
+     *
+     * AND THEY STAY FILLED UNTIL kTurnoverAfter STEPS IN A ROW HAVE STAGED NOTHING, idle ticks
+     * included. A prompt answered in a token or two -- or a pause before the next one -- would
+     * otherwise drop them and copy them straight back at the next prompt's first chunk, across the
+     * link the chunk stages over, and each round trip scatters the lent residents through the
+     * pool runs the stager coalesces its copies on: at TP2, 26K-token prompts back to back ran
+     * 33 copies a staged layer that way against 16 held, and the first prompt after a pause up to
+     * 0.4% slower. A decode run reaches the count in a few steps, and its swaps land in the working
+     * slots until it does. */
+    constexpr int kTurnoverAfter = 4;
+    r.unstaged_steps = r.stager.staged() ? 0 : r.unstaged_steps + 1;
+    const bool hold = r.unstaged_steps < kTurnoverAfter;
+    r.mover.hold_turnover(hold);
+    (void)r.mover.balance(&r.heat, !hold);
 }
 /* ------------------------------------------------------------------ the rank thread */
 void Engine::rank_loop(int index) {
@@ -290,7 +322,7 @@ void Engine::rank_loop(int index) {
             /* This rank's view of the step: the same numbers, pointed at this card's staging.
              * The upload that filled it was issued on THIS stream, so the ordering is an
              * ordinary same-stream dependency and no cross-rank fence is needed. */
-            const RadBatch* mine = sched_.batch_for(index);
+            const RadBatch* mine = gen_ ? gen_->batch_for(index) : sched_.batch_for(index);
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
@@ -318,7 +350,9 @@ void Engine::rank_loop(int index) {
                  * host synchronisation between them: it is more ops on the compute stream and not
                  * a second phase (spec §13). */
                 if (bst >= 0) {
-                    s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
+                    /* The scored rows first: the sampler may rewrite a row in place. */
+                    if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                    if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
@@ -467,6 +501,7 @@ int Engine::step_loop() {
                 sched_.release_deferred();
             }
             tier_tick();
+            expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
             /* RADIANCE_DEBUG_IDLE_SCRUB -- a DIAGNOSTIC, not a fix, and the one question it
              * answers is whether request N+1 differs from request N because of bytes request N
@@ -574,6 +609,7 @@ int Engine::step_loop() {
             so.reqs.push_back(const_cast<Request*>(e.req));
         }
         so.n_rows = logit_row;
+        if (const int ss = stage_scored_rows(plan, so); ss < 0) return fail_loop(ss);
 
         /* THE SAMPLER'S HOST WORK, staged by this lambda either in front of the ranks or -- by
          * default, see build_mu_ in engine.h -- underneath them. It touches request state and the
@@ -667,13 +703,21 @@ int Engine::step_loop() {
                 for (const StepEntry& e : plan.e) {
                     if (e.ckpt_restore < 0) continue;
                     if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
+                    /* The window behind the hit, in the blocks admit_one seeded at its floor. */
+                    if (ranks_[0]->kv.has_window_snapshot() &&
+                        !ranks_[0]->kv.window_rows(e.seq, e.ctx_len, &ckpt_win_)) {
+                        RAD_ERR("sequence %llu: no window rows at %d to restore into",
+                                (unsigned long long)e.seq, (int)e.ctx_len);
+                        return RAD_E_STATE;
+                    }
                     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                         auto& rk = ranks_[ri];
                         /* This rank's device, for its own stream and its own state slots. */
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         const int s = rk->kv.checkpoint_restore(ckpt_slots_.data(),
                                                                 (int)ckpt_slots_.size(),
-                                                                e.ckpt_restore, rk->ctx.stream());
+                                                                e.ckpt_restore, rk->ctx.stream(),
+                                                                &ckpt_win_);
                         if (s < 0) {
                             RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
                                     "rank %d: %s", (unsigned long long)e.seq,
@@ -772,11 +816,23 @@ int Engine::step_loop() {
                 for (const StepEntry& e : plan.e) {
                     if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
                     if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
+                    /* The window behind the checkpoint position. The chunk that ends there
+                     * still holds it (its ensure kept the window behind the chunk's first
+                     * query), so a miss is a broken invariant -- and skipping would leave the
+                     * cache a slot it commits as valid with somebody else's pages in it. */
+                    if (ranks_[0]->kv.has_window_snapshot() &&
+                        !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
+                                                   &ckpt_win_)) {
+                        RAD_ERR("sequence %llu: the window behind checkpoint %d is not held",
+                                (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1));
+                        return RAD_E_STATE;
+                    }
                     for (auto& rk : ranks_) {
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         const int s = rk->kv.checkpoint_save(ckpt_slots_.data(),
                                                              (int)ckpt_slots_.size(),
-                                                             e.ckpt_slot, rk->ctx.stream());
+                                                             e.ckpt_slot, rk->ctx.stream(),
+                                                             &ckpt_win_);
                         if (s < 0) {
                             RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                     "%d: %s", rk->index, (unsigned long long)e.seq,
@@ -891,7 +947,9 @@ int Engine::step_loop() {
         sched_.step_finished();
         tier_tick();
         loan_tick(/*idle=*/false);
-        arena_tick(rad_mono_ns());
+        const uint64_t now = rad_mono_ns();
+        arena_tick(now);
+        expire_tick(now);
         drain_completed();
         sched_.publish(/*idle=*/false);
 
@@ -1004,6 +1062,76 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
     return RAD_OK;
 }
 
+/* THE SCORED ROWS (Request::token_scores): the logits row at a scored prompt's last position, on
+ * its way to the host before the sampler can rewrite it in place. Three parts, on three threads'
+ * turns: which rows, decided with the rows themselves and while every rank is parked
+ * (stage_scored_rows); one copy a row on each rank's own stream, right ahead of its sampler
+ * (issue_scored_rows); and each request's ids read out of the staging after the step's one wait
+ * (collect_scored_rows), which is ahead of the commit that finishes the request. A whole row
+ * crosses, not the ids: one copy of 512 KB at a 128K vocabulary is cheaper than a copy an id. */
+int Engine::stage_scored_rows(const StepPlan& plan, const StepOut& so) {
+    score_rows_.clear();
+    if (embedding_) return RAD_OK;
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const Request* r = plan.e[i].req;
+        if (so.first_row[i] < 0 || !r || !r->token_scores || !r->output.empty()) continue;
+        score_rows_.push_back({ so.first_row[i], r->token_scores.get() });
+    }
+    if (score_rows_.empty()) return RAD_OK;
+    const int64_t n = (int64_t)score_rows_.size();
+    for (auto& rk : ranks_) {
+        if (n <= rk->score_rows_cap) continue;
+        if (ranks_.size() > 1) RAD_TRY(rad_dev_set(rk->device));
+        if (rk->score_host) rad_dev_free(rk->score_host, RAD_MEM_HOST_PINNED);
+        const int64_t width = rk->sampler.config().n_vocab_local;
+        rk->score_host = static_cast<float*>(
+            rad_dev_alloc(n * width * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+        rk->score_rows_cap = rk->score_host ? n : 0;
+        if (!rk->score_host) {
+            RAD_ERR("scored rows: no pinned memory for %lld logits rows", (long long)n);
+            return RAD_E_NOMEM;
+        }
+    }
+    if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
+    return RAD_OK;
+}
+
+int Engine::issue_scored_rows(Rank& r) {
+    const int64_t width = r.sampler.config().n_vocab_local;
+    const char* logits = static_cast<const char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    if (!logits || !r.score_host) return RAD_E_STATE;
+    for (size_t k = 0; k < score_rows_.size(); ++k)
+        RAD_TRY(rad_memcpy_async(r.score_host + (int64_t)k * width,
+                                 logits + (int64_t)score_rows_[k].first * width * 4,
+                                 width * 4, r.ctx.stream()));
+    return RAD_OK;
+}
+
+int Engine::collect_scored_rows() {
+    if (score_rows_.empty()) return RAD_OK;
+    /* step_end_ fences rank 0's stream; every other rank's copies are fenced here. */
+    for (size_t i = 1; i < ranks_.size(); ++i) {
+        RAD_TRY(rad_dev_set(ranks_[i]->device));
+        RAD_TRY(rad_stream_sync(ranks_[i]->ctx.stream()));
+    }
+    if (ranks_.size() > 1) RAD_TRY(rad_dev_set(ranks_[0]->device));
+    for (size_t k = 0; k < score_rows_.size(); ++k) {
+        TokenScores& ts = *score_rows_[k].second;
+        ts.logits.assign(ts.tokens.size(), 0.0f);
+        for (size_t j = 0; j < ts.tokens.size(); ++j) {
+            const int64_t t = ts.tokens[j];
+            for (auto& rk : ranks_) {
+                const SamplerConfig& sc = rk->sampler.config();
+                if (t < sc.vocab_off || t >= sc.vocab_off + sc.n_vocab_local) continue;
+                ts.logits[j] = rk->score_host[(int64_t)k * sc.n_vocab_local + (t - sc.vocab_off)];
+                break;
+            }
+        }
+    }
+    score_rows_.clear();
+    return RAD_OK;
+}
+
 /* One sampled row's logprobs into the step's table, which is sized on the first row that asks.
  * A ROW WHOSE LOGPROBS CANNOT BE COMPUTED FAILS ITS REQUEST, NOT THE STEP: its numbers are not
  * finite (RAD_E_INVAL), so its entry is left at token -1 (TokenLogprobs), which the scheduler
@@ -1035,6 +1163,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     RAD_TRY(rad_event_sync(step_end_));
     std::memcpy(so.rows.data(), so.rb, (size_t)so.n_rows * sizeof(int32_t));
     so.rb = nullptr;
+    RAD_TRY(collect_scored_rows());
     const std::vector<float>& lg = so.lg;
     const int64_t nv = meta_.n_vocab;
     if (!lg.empty()) {
@@ -1177,9 +1306,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
 /* EVERY ITERATION, ON BOTH PATHS. A copy to host memory is asynchronous and reported when its
  * event has signalled, so the tick that collects it is simply the first one after it landed; the
  * next copy is handed out on the same tick. Tying either to a slower clock would only delay the
- * moment a finished conversation's VRAM can be given up. The disk half runs once a second -- its
- * thresholds are measured in minutes -- and at once when the host tier has refused a copy for
- * want of room, since that copy is waiting on it.
+ * moment a finished conversation's VRAM can be given up. Room in a full arena is made at once
+ * when the host tier has refused a copy for want of it, since that copy is waiting on it.
  *
  * THE SCHEDULER'S LOCK IS HELD FOR THE BOOKKEEPING ONLY. Planning a batch and reporting one touch
  * rank 0's manager, the prefix cache and -- through the tiers' drop sinks -- the index an HTTP
@@ -1281,6 +1409,10 @@ int Engine::arena_step(const RadBatch* b) {
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
     if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; }
+    /* Whether the step after this one goes on with a prompt, for the stager to stage that step's
+     * first layers at this one's end. A step issued ahead is a decode step and the plan the
+     * scheduler holds is not its own, so it never says so. */
+    const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
     for (auto& r : ranks_) {
         const int64_t allow = r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow ||
@@ -1296,6 +1428,7 @@ int Engine::arena_step(const RadBatch* b) {
         RAD_TRY(r->ctx.set_level(level));
         /* The full plan lends nothing, so its top -- the staging region -- is the step's. */
         r->stager.set_full_arena(level == 0);
+        r->stager.set_next_prefill(more && level == 0);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
@@ -1353,42 +1486,6 @@ void Engine::tier_tick() {
         }
     }
 
-    /* ---- reads off disk that have landed --------------------------------------------------- */
-    /* THEIR REQUESTS GO NEXT STEP: the records are host records now, held for them, and the
-     * admission that asks again restores them out of host memory. */
-    {
-        TierIO::Fetch f;
-        while (P.io.take_fetch(&f)) {
-            destroy_fences(f.fences);
-            const auto lk = sched_.hold();
-            lead.tierx.report_pass(f.jobs, f.ok, now);
-            /* A SNAPSHOT READ BACK INTO ITS SLOT goes to the cache's index entry, which the lookup
-             * then serves. One whose entry went while the read was out has nothing to land in, and
-             * the record must not go on naming a slot the store will hand to somebody else. */
-            for (const TierJob& j : f.jobs) {
-                if (!j.ck_want || j.ck_slot < 0 || !lead.tiers.snapshot_in_slot(j.key, j.ck_slot))
-                    continue;
-                if (lead.prefix.reattach_snapshot(j.key, j.ck_slot) != RAD_OK) {
-                    lead.tiers.snapshot_detached(j.key);
-                    lead.kv.free_checkpoint(j.ck_slot);
-                }
-            }
-            P.waiting.erase(std::remove(P.waiting.begin(), P.waiting.end(), f.tag), P.waiting.end());
-        }
-    }
-
-    /* ---- the disk batch the thread finished ------------------------------------------------ */
-    {
-        std::vector<TierJob> jobs;
-        std::vector<char> ok;
-        std::vector<RadEvent> fences;
-        if (P.io.take(&jobs, &ok, &fences)) {
-            destroy_fences(fences);
-            const auto lk = sched_.hold();
-            lead.tierx.report_pass(jobs, ok, now);
-        }
-    }
-
     /* ---- the next copy ---------------------------------------------------------------------- */
     if (P.copy.empty() && lead.tiers.writeback_waiting()) {
         {
@@ -1421,68 +1518,27 @@ void Engine::tier_tick() {
         if (lead.kv.loan_tokens() < ceiling) (void)lead.prefix.drop_clean();
     }
 
-    /* ---- the slow half ---------------------------------------------------------------------- */
-    /* AS SOON AS A DISK COPY IS WAITING, not on the clock: until it lands, the entry's host slot
-     * cannot be given up for nothing, and a full arena is then a restore that cannot read through
-     * it. The thread takes one batch at a time, so this is also as fast as the disk takes them. */
-    if (!P.io.busy() && (lead.tiers.disk_waiting() || lead.tiers.starved() ||
-                         now - tier_last_ns_ >= 1000000000ull)) {
-        tier_last_ns_ = now;
+    /* ---- capacity ---------------------------------------------------------------------------- */
+    /* WHEN THE ARENA HAS REFUSED A COPY: the oldest host-only entries make room for it. The drops
+     * move no bytes, so the plan is reported as soon as it is made. */
+    if (lead.tiers.starved()) {
         std::vector<TierJob> jobs;
         lead.tiers.plan(P.slow_budget, &jobs);
-        /* A SNAPSHOT'S SLOT IS FILLED BY A COPY ON THE COMPUTE STREAM, issued after the step that
-         * produced the state and before the cache was told of it; the write waits for that copy to
-         * land, and every one of its kind is behind this mark. */
-        bool snaps = false;
-        for (const TierJob& j : jobs) snaps = snaps || j.ck_slot >= 0;
-        int fst = RAD_OK;
-        std::vector<RadEvent> fences = snaps ? rank_fences(false, true, &fst)
-                                             : std::vector<RadEvent>{};
-        /* A mark that could not be made leaves nothing to order the write by: the batch is
-         * reported failed, and every record keeps what it had. */
-        if (fst != RAD_OK) {
-            destroy_fences(fences);
-            const std::vector<char> ok(jobs.size(), 0);
-            const auto lk = sched_.hold();
-            lead.tierx.report_pass(jobs, ok, now);
-            return;
-        }
-        if (!jobs.empty() && !P.io.submit(std::move(jobs), std::move(fences))) {
-            destroy_fences(fences);
-            /* The thread is not running -- no disk tier -- and a plan without one holds only drops,
-             * which move nothing. They are reported here. */
-            std::vector<char> ok(jobs.size(), 1);
+        if (!jobs.empty()) {
+            const std::vector<char> ok(jobs.size(), 1);
             const auto lk = sched_.hold();
             lead.tierx.report_pass(jobs, ok, now);
         }
     }
 }
 
-std::vector<RadEvent> Engine::rank_fences(bool transfer, bool compute, int* st) {
-    std::vector<RadEvent> out;
-    int rc = RAD_OK;
-    for (int pass = 0; pass < 2; ++pass) {
-        if ((pass == 0 && !transfer) || (pass == 1 && !compute)) continue;
-        for (auto& r : ranks_) {
-            RadEvent e = nullptr;
-            const int s = r->tierx.fence(&e, pass == 1 ? r->ctx.stream() : nullptr);
-            if (s != RAD_OK && rc == RAD_OK) rc = s;
-            out.push_back(e);
-        }
-    }
-    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-    if (st) *st = rc;
-    return out;
-}
-
-void Engine::destroy_fences(std::vector<RadEvent>& f) {
-    for (size_t i = 0; i < f.size(); ++i) {
-        if (!f[i]) continue;
-        (void)rad_dev_set(ranks_[i % ranks_.size()]->device);
-        rad_event_destroy(f[i]);
-    }
-    f.clear();
-    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+void Engine::expire_tick(uint64_t now_ns) {
+    if (cfg_.prefix_cache_ttl <= 0 || now_ns - expire_last_ns_ < 1000000000ull) return;
+    expire_last_ns_ = now_ns;
+    PrefixCache& pc = ranks_[0]->prefix;
+    if (!pc.enabled()) return;
+    const auto lk = sched_.hold();
+    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
 }
 
 bool Engine::flush_copies() {
@@ -1526,34 +1582,6 @@ bool Engine::flush_copies() {
     return landed;
 }
 
-/* HAND A READ OFF DISK TO THE IO THREAD, fenced on every rank's transfer stream: the slots it
- * writes may have been given up by entries a restore is still copying out of. False when it could
- * not be handed over, and then the reads are reported unstarted -- the records stay on disk and the
- * request is admitted with what the host tier holds. */
-bool Engine::submit_fetch(uint64_t tag, std::vector<TierJob>&& jobs) {
-    TierPump& P = *pump_;
-    TierIO::Fetch f;
-    f.tag = tag;
-    f.jobs = std::move(jobs);
-    /* THE TRANSFER STREAMS, for the restores that read block slots, and THE COMPUTE STREAMS when a
-     * snapshot comes in: its store slot may have been given up by a snapshot a restore on that
-     * stream is still copying out of. */
-    bool snap = false;
-    for (const TierJob& j : f.jobs) snap = snap || (j.ck_want && j.ck_slot >= 0);
-    int st = RAD_OK;
-    f.fences = rank_fences(true, snap, &st);
-    if (st == RAD_OK && P.io.submit_fetch(std::move(f))) {
-        P.waiting.push_back(tag);
-        return true;
-    }
-    RAD_ERR("kv tiers: a read off disk could not be handed to the IO thread (%s); the request is "
-            "admitted with what host memory holds", st < 0 ? rad_strerror(st) : "not running");
-    destroy_fences(f.fences);
-    const std::vector<char> ok(f.jobs.size(), 0);
-    ranks_[0]->tierx.report_pass(f.jobs, ok, rad_mono_ns());
-    return false;
-}
-
 void Engine::drain_completed() {
     /* TAKEN, NOT READ. The list is appended to by HTTP threads' cancels, so walking it by
      * reference would race them; and nothing else consumes it -- the server learns of a terminal
@@ -1569,11 +1597,29 @@ int Engine::serve() {
         return RAD_E_STATE;
     }
     embedding_ = ranks_[0]->program.pooled_buf != RAD_NULL_HANDLE;
-    if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_) {
-        RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits) and no pooled "
-                "output (rad_declare_pooled), so a step produces nothing anyone can read. An "
-                "encoder-only plugin cannot serve.", plugins_.arch_plugin.c_str());
+    const bool generator = ranks_[0]->program.is_generator();
+    if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_ && !generator) {
+        RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits), no pooled output "
+                "(rad_declare_pooled) and no image generator (rad_declare_generator), so a step "
+                "produces nothing anyone can read. An encoder-only plugin cannot serve.",
+                plugins_.arch_plugin.c_str());
         return RAD_E_UNSUPPORTED;
+    }
+    if (generator) {
+        if (cfg_.kld() || cfg_.n_spec > 0) {
+            RAD_ERR("the '%s' plugin makes images: --kld and speculative decoding have no tokens to "
+                    "work on", plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        for (size_t i = 1; i < ranks_.size(); ++i)
+            if (!ranks_[i]->program.is_generator()) {
+                RAD_ERR("rank %zu declared no image generator and rank 0 did", i);
+                return RAD_E_STATE;
+            }
+        cfg_.prefix_cache = false;
+        prefix_off_why_ = "an image generator: a conditioning is read by its own request's images "
+                          "and by nothing after them";
+        decide("--no-prefix-cache", "prefix caching off", prefix_off_why_);
     }
     if (embedding_) {
         if (cfg_.kld() || cfg_.n_spec > 0) {
@@ -1602,6 +1648,9 @@ int Engine::serve() {
         /* NO PREFIX CACHE: an encoder keeps no KV to reuse, and attending both ways means a
          * shared prefix does not even compute to the same rows. */
         cfg_.prefix_cache = false;
+        prefix_off_why_ = "an embedding model: an encoder keeps no KV to reuse, and attending both "
+                          "ways means a shared prefix does not compute to the same rows";
+        decide("--no-prefix-cache", "prefix caching off", prefix_off_why_);
         RAD_INFO("embedding model: %lld-wide pooled vectors, one step an input, up to %lld "
                  "tokens an input", (long long)pooled_dim_, (long long)cfg_.max_tok);
     }
@@ -1652,42 +1701,13 @@ int Engine::serve() {
         /* CALLED FROM INSIDE Scheduler::step(), UNDER ITS LOCK -- which is what makes it safe to
          * touch the cache and rank 0's manager here, and why nothing below may call back into the
          * scheduler. */
-        b->restore_fn = [this](const Request& req) -> IPrefixCache::Restore {
-            using R = IPrefixCache::Restore;
+        b->restore_fn = [this](const Request& req) {
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
-            TierPump& P = *pump_;
-            if (std::find(P.waiting.begin(), P.waiting.end(), req.id) != P.waiting.end())
-                return R::Wait;
-            std::vector<BlockHash> chain;
             std::vector<MMContentKey> mk;
             media_keys(req, &mk);
-            const std::vector<BlockHash> want = pc.restorable_from(req.prompt, mk, &chain);
-            /* THE DISK PART IS READ FIRST, ON THE IO THREAD, while this request waits and every
-             * other one runs; the restore below then copies host memory and nothing else. Asked
-             * on every attempt, because a chain wholly in VRAM can still want a read: its deepest
-             * snapshot may have given its store slot up and be on disk alone.
-             *
-             * THAT SNAPSHOT NEEDS A STORE SLOT TO LAND IN, and the store's free list is rank 0's
-             * manager's: one is taken here -- making room by detaching a snapshot the disk also
-             * holds, which is the cache's choice -- and handed to the plan, which gives it back
-             * when it does not read the snapshot after all. */
-            {
-                std::vector<TierJob> reads;
-                int32_t ck = -1;
-                if (ranks_[0]->tiers.snapshot_fetch_wanted(chain) &&
-                    ranks_[0]->kv.alloc_checkpoint(&ck) != RAD_OK) {
-                    ck = -1;
-                    if (pc.free_checkpoint_for_restore() &&
-                        ranks_[0]->kv.alloc_checkpoint(&ck) != RAD_OK)
-                        ck = -1;
-                }
-                const bool wait = ranks_[0]->tiers.plan_fetch(chain, &reads, rad_mono_ns(), &ck);
-                if (ck >= 0) ranks_[0]->kv.free_checkpoint(ck);
-                if (wait && (reads.empty() || submit_fetch(req.id, std::move(reads))))
-                    return R::Wait;
-            }
-            if (want.empty()) return R::Done;
+            const std::vector<BlockHash> want = pc.restorable_from(req.prompt, mk);
+            if (want.empty()) return;
             /* THE WHOLE CHAIN IN ONE RESTORE. A 4-token block makes a long conversation tens of
              * thousands of entries, and one transfer an entry is tens of thousands of host round
              * trips before the turn can start; as one restore it is a launch per (group, layer)
@@ -1699,7 +1719,7 @@ int Engine::serve() {
                 if (!ranks_[0]->tierx.plan_promote(h, &j)) break;
                 jobs.push_back(std::move(j));
             }
-            if (jobs.empty()) return R::Done;
+            if (jobs.empty()) return;
             std::vector<char> ok(jobs.size(), 1);
             for (auto& r : ranks_) {
                 std::vector<char> mine;
@@ -1731,7 +1751,6 @@ int Engine::serve() {
                 }
             }
             ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
-            return R::Done;
         };
         /* AN EVICTION THAT WOULD LOSE AN ENTRY WAITS FOR ITS COPY INSTEAD. Called by the
          * prefix cache binding under the scheduler's lock, on this thread, when dropping the
@@ -1747,7 +1766,27 @@ int Engine::serve() {
     rio.reserve(ranks_.size());
     for (auto& rk : ranks_)
         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program });
+    if (generator) {
+        /* THE GENERATOR'S DRIVER IN PLACE OF THE SCHEDULER: the scheduler is never initialised,
+         * so its step staging -- sized for token steps the generator never runs -- is never
+         * allocated, and nothing calls it. */
+        std::vector<gen::Driver::RankIO> gio;
+        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
+        gen_ = std::make_unique<gen::Driver>();
+        RAD_TRY(gen_->init(ranks_[0]->program, cfg_, kv_iface_.get(), gio));
+        RAD_TRY(rad_dev_set(ranks_[0]->device));
+    } else
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    /* THE SMALLEST STEP THE PREFILL STAGER OVERLAPS. A prefill chunk the scheduler holds back for
+     * other work in the step (--busy-prefill-chunk) is kept at or above it: under it every routed
+     * layer reads its pooled experts synchronously, which costs a long prefill far more than the
+     * step it shares saves. The largest over the ranks, since the step waits for the slowest. */
+    {
+        int64_t stage_rows = 0;
+        for (auto& rk : ranks_)
+            if (rk->stager.enabled()) stage_rows = std::max(stage_rows, rk->stager.min_rows());
+        sched_.set_stage_rows(stage_rows);
+    }
 
     for (auto& r : ranks_) r->sampler.attach_vocab(vocab_view_.get());
 
@@ -1759,8 +1798,9 @@ int Engine::serve() {
 
     rank_threads_.clear();
     for (int i = 0; i < cfg_.tp; ++i) rank_threads_.emplace_back([this, i] { rank_loop(i); });
-    std::thread stepper([this] { step_loop(); });
+    std::thread stepper([this] { if (gen_) gen_loop(); else step_loop(); });
 
+    if (cfg_.kld()) print_startup_report(RAD_OK);
     int s = cfg_.kld() ? run_kld() : run_server();
 
     /* Stop the step loop before anything the server owns is destroyed: Request::sink is a raw
@@ -1797,7 +1837,8 @@ bool Engine::state_slots_of(uint64_t seq, std::vector<int32_t>* out) const {
         (*out)[(size_t)g] = s;
         any = true;
     }
-    return any;
+    /* A window snapshot is a snapshot with no state slots (KVManager::has_window_snapshot). */
+    return any || (kv.has_window_snapshot() && kv.has_sequence(seq));
 }
 
 /* ------------------------------------------------------------------ the HTTP frontend */
@@ -1844,6 +1885,8 @@ std::string Engine::engine_info() const {
                                     { "resolved", table_placement_name(cfg_.embedding_resolved) } };
     e["ngram_placement"]        = { { "asked", table_placement_name(cfg_.ngram_placement) },
                                     { "resolved", table_placement_name(cfg_.ngram_resolved) } };
+    e["vision_tower_placement"] = { { "asked", table_placement_name(cfg_.tower_placement) },
+                                    { "resolved", table_placement_name(cfg_.tower_resolved) } };
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     e["deterministic"]          = cfg_.deterministic;
@@ -1942,9 +1985,13 @@ void on_signal(int) { g_signalled.store(true, std::memory_order_relaxed); }
  *   SamplingParams' own defaults            the untruncated floor
  *
  * Each source is consulted only if the one above it said nothing at all, so a deployment that
- * names a file gets that file's sampler and not a blend of it with the container's. */
+ * names a file gets that file's sampler and not a blend of it with the container's.
+ *
+ * `stated` and `source`, when given, receive what the source in force read and its name ("" for
+ * none): gen_sampling_sources turns the two into the reason for each field. */
 SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
-                                         const Config& cfg) {
+                                         const Config& cfg, GenSampling* stated = nullptr,
+                                         std::string* source = nullptr) {
     GenSampling g;
     std::string src;
 
@@ -1989,6 +2036,8 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
 
     const std::string from = src.empty() ? (over.empty() ? "nothing stated it" : "the command line")
                                          : src;
+    if (stated) *stated = g;
+    if (source) *source = src;
     RAD_INFO("sampling defaults for requests that send none: %s (from %s%s%s)",
              GenSampling::describe(sp).c_str(), from.c_str(),
              over.empty() || src.empty() ? "" : ", overridden by", over.c_str());
@@ -2156,6 +2205,7 @@ int Engine::run_server() {
                 s.experts.staged_units   = (int64_t)ms.staged_units;
                 s.experts.staged_bytes   = (int64_t)ms.staged_bytes;
                 s.experts.stage_overflow = (int64_t)ms.stage_overflow;
+                s.experts.stage_copies   = (int64_t)ms.stage_copies;
                 s.experts.flex_bytes    = ranks_[0]->mover.flex_used_bytes();
                 s.experts.flex_capacity = ranks_[0]->mover.flex_offered_bytes();
                 /* THE HEAT ENGINE'S OWN TALLY, which answers a different question from the
@@ -2269,6 +2319,8 @@ int Engine::run_server() {
             chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
             chat_bridge.ready())
             embed_info.tpl = &chat_bridge;
+    } else if (gen_) {
+        /* An image model's template is its conditioning network's; nothing is served as chat. */
     } else if (vocab_ && !vocab_->chat_template().empty() &&
         chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
         chat_bridge.ready()) {
@@ -2280,6 +2332,8 @@ int Engine::run_server() {
 
     server::ServerOptions o{};
     o.embedding_model = embedding_;
+    o.image_model = gen_ != nullptr;
+    o.decision_type = rad_meta_gets(&meta_, "decision.type", "");
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
                : meta_.name && *meta_.name       ? meta_.name : "radiance";
     o.host     = cfg_.host;
@@ -2289,12 +2343,27 @@ int Engine::run_server() {
     /* `n` fans one request out over the batch, so a server that runs more sequences a step takes
      * more choices a request; the floor keeps a small batch from refusing what it would queue. */
     o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
+    if (cfg_.max_n <= 0)
+        decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
     o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     o.model_path = cfg_.model;
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
-    o.default_sampling = resolve_sampling_defaults(meta_, file_ != nullptr, cfg_);
+    {
+        /* THE FOUR SAMPLER DEFAULTS A FILE CAN STATE, where no flag set them: the value served and,
+         * field by field, the file or metadata it came from. */
+        GenSampling stated;
+        std::string src;
+        o.default_sampling =
+            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src);
+        for (const GenFieldSource& f : gen_sampling_sources(stated, src, o.default_sampling, cfg_))
+            decide(f.flag, f.value, f.why);
+    }
+    if (cfg_.served_model_name.empty())
+        decide("--served-model-name", o.model_id,
+               meta_.name && *meta_.name ? "the name the container states"
+                                         : "the container states no name");
     o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
     /* An embedding model samples nothing, so it has no logprobs to give. */
     o.supports_logprobs = !embedding_ && ranks_[0]->sampler.has_logprobs();
@@ -2313,7 +2382,10 @@ int Engine::run_server() {
     o.max_stop_bytes  = cfg_.max_stop_bytes;
     o.default_template_kwargs = cfg_.chat_template_kwargs;
     o.reasoning_format = cfg_.reasoning_format;
-    o.n_threads       = cfg_.http_threads;
+    o.n_threads       = server::idle_workers(cfg_.http_threads);
+    if (cfg_.http_threads <= 0)
+        decide("--http-threads", std::to_string(o.n_threads),
+               "one a hardware thread, at least 4");
     o.read_timeout_s  = cfg_.http_read_timeout_s;
     o.write_timeout_s = cfg_.http_write_timeout_s;
     o.keep_alive_timeout_s = cfg_.http_keep_alive_timeout_s;
@@ -2329,6 +2401,9 @@ int Engine::run_server() {
     /* Per request, not once: the dump carries OpInfo::issued, which only becomes true once the
      * run phase has run. See ServerOptions::graph_json. */
     o.graph_json  = [this] { return dump_graph_json(ranks_[0]->program); };
+    /* Read again for a request, from a reading at most a second old (Engine::diagnostics_json):
+     * the links and clocks it reports are only telling under load. */
+    o.diagnostics_json = [this] { return diagnostics_json(); };
 
     /* MEDIA, WHEN THE PROGRAM DECLARED AN ENCODER. The processor reads its geometry from the
      * container and the encoder states the one it was built for; the two meet at the patch width
@@ -2351,6 +2426,14 @@ int Engine::run_server() {
          * A TOKEN-BUDGET PROCESSOR (Gemma 4's) sizes images and frames by soft tokens, not pixel
          * bands: the band flags would do nothing on it, so they are refused by name, and the
          * budgets come from --image-tokens and --video-max-frame-tokens. */
+        /* LFM2-VL's processor takes pictures only, so the video flags would do nothing on it. */
+        if (vc.family == mm::Family::Lfm2 &&
+            (cfg_.video_min_pixels || cfg_.video_max_pixels || cfg_.video_min_frames ||
+             cfg_.video_max_frames || cfg_.video_fps || cfg_.video_max_frame_tokens)) {
+            RAD_ERR("media: this model's processor takes pictures, not video, so the --video-* "
+                    "flags do nothing on it");
+            return RAD_E_INVAL;
+        }
         if (vc.family == mm::Family::Gemma4) {
             if (cfg_.image_min_pixels || cfg_.image_max_pixels || cfg_.video_min_pixels ||
                 cfg_.video_max_pixels || cfg_.video_min_frames) {
@@ -2407,15 +2490,33 @@ int Engine::run_server() {
             return RAD_E_INVAL;
         }
         mm_proc = std::make_unique<mm::Processor>();
-        RAD_TRY(mm_proc->init(vc, [&tok_bridge](const std::string& t) {
-            return tok_bridge.encode(t, /*add_special=*/false, /*parse_special=*/false);
-        }));
+        const int pi = mm_proc->init(
+            vc,
+            [&tok_bridge](const std::string& t) {
+                return tok_bridge.encode(t, /*add_special=*/false, /*parse_special=*/false);
+            },
+            [this](const std::string& t) { return vocab_->find(t); });
+        if (pi < 0) {
+            RAD_ERR("media: the container's processor configuration does not fit this deployment "
+                    "or this vocabulary (a marker it names is missing, or a segment is larger "
+                    "than one encoder pass): %s", rad_strerror(pi));
+            return pi;
+        }
         o.allow_image = (encd.modalities & RAD_MM_IMAGE) != 0;
         o.allow_video = (encd.modalities & RAD_MM_VIDEO) != 0;
         if (!mm::decoder_available())
             RAD_WARN("media: the '%s' encoder is loaded but this build has no media decoder "
                      "(RAD_WITH_FFMPEG), so every media part will be refused",
                      ranks_[0]->program.encoder_name.c_str());
+        else if (mm_proc->config().family == mm::Family::Lfm2)
+            RAD_INFO("media: images through '%s'; a picture resizes to %lld..%lld pixels, or one "
+                     "past %g times that is cut into %d..%d tiles of %d pixels a side plus a "
+                     "thumbnail; %lld patches a pass", ranks_[0]->program.encoder_name.c_str(),
+                     (long long)mm_proc->config().image_min_pixels,
+                     (long long)mm_proc->config().image_max_pixels,
+                     mm_proc->config().max_pixels_tolerance, mm_proc->config().min_tiles,
+                     mm_proc->config().max_tiles, mm_proc->config().tile,
+                     (long long)encd.max_patches);
         else if (mm_proc->config().family == mm::Family::Gemma4)
             RAD_INFO("media: %s%s through '%s'; an image becomes at most %d soft tokens (a "
                      "request's image_tokens may ask for 70..1120), a video %d a frame at %.3g "
@@ -2467,12 +2568,76 @@ int Engine::run_server() {
         d.mm = mm_bridge.get();
     }
 
+    /* AN IMAGE GENERATOR'S ENDPOINTS: the driver's queue, the model's declared prompts and sizes,
+     * and the processor for the conditioning network's view of a reference picture. */
+    struct ImageBridge final : server::IImageGen {
+        gen::Driver*         drv = nullptr;
+        const mm::Processor* proc = nullptr;
+        server::ImageGenInfo inf;
+        const server::ImageGenInfo& info() const override { return inf; }
+        int submit(std::unique_ptr<gen::Request> r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+        int picture(const mm::Frame& f, std::shared_ptr<mm::Item>* out, std::string* why) override {
+            if (!proc) {
+                if (why) *why = "this model reads no pictures";
+                return RAD_E_UNSUPPORTED;
+            }
+            return proc->image_from(f, out, why);
+        }
+        int64_t queued() const override { return drv->queued(); }
+        int64_t running() const override { return drv->running(); }
+    } image_bridge;
+    if (gen_) {
+        const Program& pg = ranks_[0]->program;
+        const RadGeneratorDecl& gd = pg.generator;
+        server::ImageGenInfo& in = image_bridge.inf;
+        in.name = pg.gen_str.name;
+        in.tmpl_text = pg.gen_str.tmpl_text;
+        in.tmpl_edit = pg.gen_str.tmpl_edit;
+        in.tmpl_image = pg.gen_str.tmpl_image;
+        in.tmpl_image_sep = pg.gen_str.tmpl_image_sep;
+        in.drop_prefix = pg.gen_str.drop_prefix;
+        in.tmpl_transparent = pg.gen_str.tmpl_transparent;
+        in.latent_scale = gd.latent_scale;
+        in.size_multiple = gd.size_multiple;
+        in.pixel_channels = gd.pixel_channels;
+        in.max_tokens = gd.max_tokens;
+        /* Edits need the conditioning network to read pictures. */
+        in.max_refs = mm_proc ? gd.max_refs : 0;
+        in.ref_area = gd.ref_area;
+        in.default_width = gd.default_width;
+        in.default_height = gd.default_height;
+        in.default_steps = gd.default_steps;
+        in.max_lanes = gd.max_lanes;
+        in.max_cond_tokens = gen_->max_cond_tokens();
+        in.fixed_schedule = !pg.gen_str.sigmas.empty();
+        in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
+        in.default_cfg = gd.default_cfg;
+        image_bridge.drv = gen_.get();
+        image_bridge.proc = mm_proc.get();
+        d.images = &image_bridge;
+        /* The model a client lists and names is the generator's own (qwen-image-2.1), not the
+         * architecture a diffusers pipeline's container is named after. */
+        if (cfg_.served_model_name.empty() && !in.name.empty()) {
+            o.model_id = in.name;
+            decide("--served-model-name", o.model_id, "an image generator: its own name");
+        }
+        RAD_INFO("images: '%s', %lldx%lld by default, up to %lld latent tokens, %lld picture(s) an "
+                 "edit, %s", in.name.c_str(), (long long)in.default_width,
+                 (long long)in.default_height, (long long)in.max_tokens, (long long)in.max_refs,
+                 in.fixed_schedule ? (std::to_string(in.fixed_steps) + " fixed steps").c_str()
+                                   : (std::to_string(in.default_steps) + " steps by default").c_str());
+    }
+
     if (encd.modalities == 0 && aend.modalities == 0 && cfg_.media_flags_set())
         RAD_WARN("media: the media flags do nothing here -- this model %s",
                  cfg_.mm_max_patches == 0 ? "is served text only (--mm-max-patches 0)"
                                           : "takes no images or video");
 
     server::Server srv(d, o);
+    if (cfg_.max_queued_requests <= 0)
+        decide("--max-queued-requests", std::to_string(srv.queue_cap()), "8 x --max-num-seqs");
 
     /* A TEMPLATE DEFAULT THE TEMPLATE REFUSES is a 400 on every chat request that leaves it to
      * the default, found by the first caller rather than the operator. --chat-template-kwargs
@@ -2520,9 +2685,15 @@ int Engine::run_server() {
                 why.c_str());
         return RAD_E_INVAL;
     }
+    print_startup_report(RAD_OK);
     if (embedding_)
         RAD_INFO("serving on http://%s:%d  (/v1/embeddings; completions and chat are 501)%s",
                  o.host.c_str(), o.port, o.api_key.empty() ? "" : "  -- a bearer key is required");
+    else if (gen_)
+        RAD_INFO("serving on http://%s:%d  (/v1/images/generations%s; completions and chat are "
+                 "501)%s", o.host.c_str(), o.port,
+                 d.images && d.images->info().max_refs > 0 ? " and /v1/images/edits" : "",
+                 o.api_key.empty() ? "" : "  -- a bearer key is required");
     else
         RAD_INFO("serving on http://%s:%d  (/v1/completions%s)%s", o.host.c_str(), o.port,
                  d.chat ? "; /v1/chat/completions with tools and reasoning" : "; chat is 501",

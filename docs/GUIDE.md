@@ -57,6 +57,7 @@ driver on the host. [`DOCKER.md`](DOCKER.md) covers it, along with ready compose
 |---|---|
 | **Required** | Linux, a C++20 compiler, CMake 3.21+, Ninja, pthreads |
 | **Optional** | ROCm with `hipcc`, for AMD device kernels. Without it you get the host backend. Set `ROCM_PATH` if it is not at `/opt/rocm` |
+| **With a card** | Resizable BAR on (Above 4G Decoding and Resizable BAR in the firmware setup): the host writes every dispatch's arguments into VRAM, and startup refuses a card whose memory the CPU cannot reach |
 | **Optional** | OpenMP, used by the host kernel libraries if present |
 | **For the shell harnesses** | `curl` and `jq` |
 
@@ -334,6 +335,19 @@ rad-convert ~/models/ukisai/Swift-1.5-Qwen3.8-27b -o swift-27b-fp8.rad \
     --draft-model ~/models/z-lab/Qwen3.8-27B-DFlash2 --recipe data/recipes/q38-27b-fp8block-df2.recipe \
     --set quantization_config.quant_method=fp8 --set quantization_config.fmt=e4m3 \
     --set "quantization_config.weight_block_size=128 128" --set quantization_config.activation_scheme=dynamic
+
+# gemma-4-26B-A4B-it with z-lab's DFlash drafter, the routed experts' gate_up as block fp8 (served by
+# arch/gemma4; docs/ARCHITECTURES.md says why down stays bf16 unless the experts were padded to 768)
+rad-convert ~/models/google/gemma-4-26B-A4B-it -o gemma4-26b-a4b-df.rad \
+    --draft-model ~/models/z-lab/gemma-4-26B-A4B-it-DFlash --recipe data/recipes/gemma4-26b-a4b-df.recipe
+
+# Qwen-Image 2.1 or 2.1-Turbo, an image model (§5.6): the diffusers pipeline directory is the
+# checkpoint -- text encoder, DiT, VAE and the tokenizer together. fp8 blocks for the text encoder
+# and the DiT (17 GB, one card or two), or the checkpoint's bf16 (31 GB, two cards)
+rad-convert ~/models/Qwen/Qwen-Image-2.1 -o qwen-image-2.1-fp8.rad \
+    --recipe data/recipes/qwen-image-2.1-fp8.recipe
+rad-convert ~/models/Qwen/Qwen-Image-2.1-Turbo -o qwen-image-2.1-turbo-fp8.rad \
+    --recipe data/recipes/qwen-image-2.1-fp8.recipe
 ```
 
 A checkpoint directory's `model.safetensors.index.json` decides which shard each tensor is read
@@ -344,12 +358,14 @@ that points each name at its copy. A name two shards hold that no index entry se
 The conversions of record live in `scripts/convfn.sh` and `scripts/convdspark.sh`, with their
 recipes in `data/recipes/`.
 
-**A release someone else already quantised is read as it ships.** Two forms are imported weight
+**A release someone else already quantised is read as it ships.** Four forms are imported weight
 by weight, so their quantised linears need no recipe rule:
 
 | `quantization_config` | read as | |
 |---|---|---|
 | `quark`, MXFP4 weights (fp4, per_group 32, e8m0) | `fp4_e2m1*e8m0[1x32]` | byte for byte: the same codes and exponents. A checkpoint of this form is also served as it stands (§3.4) |
+| `paroquant_mxfp4` (z-lab's ParoQuant on the MXFP4 grid: `format mxfp4`, `mxfp4_block 32`, `group_size 128`) | `fp4_e2m1*e8m0[1x32]/givens` | the codes and exponents byte for byte, plus the learned rotation as the encoding's `givens` tables: per checkpoint tensor the Givens pairs (made whole-row columns), angles and `1 / channel_scales`, a fused gate\|up or qkv\|z carrying one set a part. Convert-time only (the tables are built, not mapped); served by the rotating activation quantiser `givens_dense_quant` and the ordinary MXFP4 GEMM (docs/OPS.md). Its fp8 heads and embedding (one f32 scale a row) are read exactly, for a recipe's `cast`/`rtn` rule |
+| `paroquant`, `format int5-bitplane` (bits 5, group 128) and z-lab's plain `paroquant` (bits 4, group 128) | `u5*f16[1x128]-u8[1x128]/givens` and `u4*f16[1x128]-u8[1x128]/givens` | the AWQ-packed low nibbles (plus the fifth-bit plane) re-laid as a code bit stream along K, the f16 scales and the integer zero points transposed to `[N, K/128]`, and the rotation as the `givens` tables above. Convert-time only; served by `givens_rotate` and `gemm_nt_q` at `w5a16` / `w4a16_asym` over an f16 activation (docs/OPS.md) |
 | `auto-round` with `packing_format: auto_round:auto_gptq`, and `gptq` (v1) | `i4*bf16[1x128]` or `i8*bf16[1x128]` | the GPTQ-packed codes transposed and made signed, the f16 scales rounded to bf16. Symmetric, group 128 or a multiple of it (per channel included), no act-order. Convert-time only, because the scales are not served as shipped |
 
 The width is read per tensor, so a release mixing int4 experts with int8 projections imports both.
@@ -359,12 +375,20 @@ form, so it is kept in the container as `imported_quantization_config.*`, and th
 its family's quantised plugin (`qwen35_fp8` for Qwen3.8-27B; `qwen4exp_fp8` for Flash-Next).
 
 A weight the architecture declares in another form than the release holds still takes a rule: the
-recipe dequantises the import exactly and quantises from that. The two recipes of record:
+recipe dequantises the import exactly and quantises from that. The recipes of record:
 
 ```sh
 # AMD's Quark AWQ-MXFP4 Qwen3.8-27B with the DFlash2 drafter
 rad-convert ~/models/amd/Qwen3.8-27B-Quark-AWQ-MXFP4 --draft-model ~/models/z-lab/Qwen3.8-27B-DFlash2 \
     --recipe data/recipes/q38-27b-quark-mxfp4-df2.recipe -o q38-27b-quark-mxfp4-df2.rad
+
+# A ParoQuant MXFP4 Qwen3.8-27B (rotated MXFP4 trunk imported with its rotations; fp16 parts cast to bf16)
+rad-convert ~/models/MisterSnrub/Qwen3.8-27B-PARO-MXFP4-v2 --draft-model ~/models/z-lab/Qwen3.8-27B-DFlash2 \
+    --recipe data/recipes/q38-27b-paro-mxfp4-df2.recipe -o q38-27b-paro-mxfp4-df2.rad
+
+# ParoQuant int5 (Launch80/Qwen3.8-27B-PARO-int5) and z-lab's int4 (z-lab/Qwen3.8-27B-PARO): same recipe
+rad-convert ~/models/Launch80/Qwen3.8-27B-PARO-int5 --draft-model ~/models/z-lab/Qwen3.8-27B-DFlash2 \
+    --recipe data/recipes/q38-27b-paro-mxfp4-df2.recipe -o q38-27b-paro-int5-df2.rad
 
 # An AutoRound int4 Qwen3.8-Flash-Next: its experts imported, its int4 projections made int8
 rad-convert ~/models/ukisai/Swift-1.5-Qwen3.8-Flash-Next-W4A16-AutoRound \
@@ -487,6 +511,27 @@ The cache never gets less than one `--max-model-len` sequence, and when both sid
 whole. With a lending cache, `--host-pool-mib` is what moves the split: a larger pool takes experts
 off the card and gives the cache more.
 
+**The next layer's experts are fetched ahead at decode.** The experts kept only in the pinned host
+pool are read across the link by the routed GEMMs that need them, while those GEMMs run. At each
+routed layer of a decode pass of up to 16 rows, the engine applies the *next* routed layer's router
+to this layer's router input -- it predicts that layer's choice well -- and the card's second DMA
+engine copies the two likeliest experts that are only in the pool onto the card while the rest of
+this layer runs. Just before the next layer's GEMMs, their weight tables point at the copies that
+have landed, so those GEMMs read them from VRAM. A copy holds the bytes of the pool slot it was made
+from, so this changes no output; a copy that lands late is not used. It is on wherever the pool
+holds experts (`--placement expert_tiered` or `auto`), off under `--deterministic` and where the
+device backend has no second DMA engine, and the startup log says which (`expert prefetch on` /
+`off`). It costs one hardware queue and a ring of six expert units on the card, both in the VRAM
+receipt (`hardware queues`, `expert prefetch`).
+
+It pays only where the steps use enough of what it copies, so it measures that: every 2048
+predictions it looks at the share of its copies the steps routed, and under 30% it rests -- no
+prediction, no copy -- for 8192 passes before measuring again (`expert prefetch resting`, once, in
+the log). On Qwen3.8-Flash-Next at `--tp 1` with the `flashnext-tp1` flags the steps use about half
+of the copies, and the decode step goes from 29.0 to 28.0 ms at one sequence and from 101.3 to 95.3
+ms at four. At `--tp 2` each card keeps most of its experts and the pool holds the ones the steps
+rarely route; under a quarter of the copies were used, it was a loss, and the prefetch rests there.
+
 **An uneven world re-splits its cheaper ranks.** The split above is worked out once, for the rank
 whose cache costs most, and one block table serves every rank. Where a rank's cache costs less per
 token -- an attention-zero rank at `--tp 3` keeps no attention cache -- it gets, under
@@ -542,6 +587,7 @@ Related flags:
 --host-pool-mib 8192       # pinned host tier for weights
 --embedding-placement vram  # keep the token embedding on the card (below)
 --ngram-placement ram       # an n-gram table in RAM instead of read from disk (below)
+--vision-tower-placement ram  # the encoder towers in host memory, their VRAM to the KV cache (below)
 --weights-disk-tier       # stream what fits neither from the container; needs O_DIRECT
 ```
 
@@ -571,6 +617,21 @@ container cannot write them.
 
 ```sh
 radiance --model m.rad --tp 2 --embedding-placement vram   # the table on the cards
+```
+
+**The encoder towers** -- a vision tower, and an audio encoder where a model has one -- are read
+once an image, a clip or a recording, never on a text step. On the card (`vram`, the default) they
+are weights like any other and the KV pool is carved from what is left: Qwen3.8-27B's vision tower
+is 0.86 GiB a card, about 24,000 tokens of fp8 context. `--vision-tower-placement ram` pins them in
+host memory of their own, every rank a whole tower, on top of `--host-pool-mib`, and their kernels
+read the weights over the link in place: that VRAM goes to the KV cache, and every image costs one
+read of the tower over the link (about 55 ms for 0.86 GiB on PCIe 4.0 x16). Text-only requests do
+not touch it. A tower is every weight the model's architecture declares read once per request.
+`ram` is refused, naming the reason, where the model has no tower, where `--mm-max-patches 0`
+declared none, or where the host cannot pin it.
+
+```sh
+radiance --model qwen3.8-27b-fp8.rad --tp 1 --vision-tower-placement ram
 ```
 
 **An n-gram table** (Qwen3.8-Flash-Next's is 47.7 GiB) is read a few rows a token, which is why it
@@ -718,6 +779,24 @@ as soon as it starts costing residency.
 step, so a decode step queued behind one waits longer — but the prefill it is queued behind
 finishes sooner, and that is the larger term. Four decoders with a long prompt landing beside
 them finished in 29.5 s at a 2048 chunk against 31.9 s at 512.
+
+**Nor does a long prefill lock out the work behind it** (`--busy-prefill-chunk`, default `auto`).
+A chunk used to take every token the step had left, so for the whole of a long prompt's prefill —
+a minute or more at 256K — a decode row behind it in the batch got no rows and a request that
+arrived was not even admitted: a mostly-cached turn that needed a few hundred tokens waited for
+somebody else's prompt to finish. Now, when other work is pending in a step, the chunk leaves it
+room: one row plus the draft window for every decode row behind it, and a share of the budget
+(an eighth, at least one quantum) for each prefill behind it and for the next request waiting to
+start. It never drops under the smallest step the prefill stager overlaps (1025 tokens by
+default), because under that every routed layer reads its pooled experts synchronously and the
+prefill slows far more than the shared step saves; and where holding a chunk back for a waiting
+request or another prefill would leave a short remainder before the checkpoint boundary, the
+interval is split into two staged halves instead. Decode rows alone only take their few tokens: the
+chunk ends a quantum short of the boundary and the next step finishes it, the same pair of steps a
+prefill already runs when decode rows are ahead of it. A prompt with nothing beside it is planned exactly as before. `off` restores the old
+behaviour; `--busy-prefill-chunk N` holds a shared chunk to N tokens (the startup line warns when
+N is under the stager's step). `radiance:engine_prefill_chunks_capped_total` counts the chunks
+held back.
 
 **And check it did not cost you the prefix cache.** The arena it grows is charged before the
 split (§4.3), so the KV pool shrinks a little — here 516,864 → 499,920 pool tokens, 3.3% — and
@@ -875,26 +954,25 @@ serve. A conversation that comes back before that resumes from VRAM; one that co
 restored from host memory and keeps its host copy, so its next turn copies only what that turn
 added. There is no idle threshold on the way out of VRAM.
 
-With a disk tier the same happens one level down: every host copy is written on to disk in the
-background and keeps its host slot, and once the write has landed the slot can be given up for
-nothing. A full host tier gives up its oldest slots when a new copy or a restore needs one, so a
-conversation that no longer fits in host memory is on disk already rather than lost.
+A full host tier drops its least recently used conversations to make room. Nothing is written to a
+drive: the prefix cache lives in VRAM and host memory only.
+
+**Every stored conversation expires.** One that no request has used for `--prefix-cache-ttl`
+seconds (an hour by default) is taken out of whichever tier holds it — its VRAM blocks go back to
+the pool, its host slot back to the arena, its snapshots back to the store. It is not moved
+anywhere first. A conversation in use stays: a hit or a new turn counts as a use, and a system
+prompt that several conversations share stays for as long as any of them is used.
 
 ```sh
-radiance --model m.rad \
-    --prefix-cache-host-mib 8192 \
-    --prefix-cache-disk-mib 65536 --prefix-cache-dir /var/cache/radiance
+radiance --model m.rad --prefix-cache-mib 8192 --prefix-cache-ttl 3600
 ```
 
-- `--prefix-cache-host-mib N` — **this is the switch.** Without a size, nothing is copied. It holds
+- `--prefix-cache-mib N` — **this is the switch.** Without a size, nothing is copied. It holds
   attention blocks only; a hybrid model's linear-state snapshots are in host memory already, in the
   `--checkpoint-slots` store. Size it for the conversations you expect to come back: one that does
-  not fit comes back from disk instead.
-- `--prefix-cache-disk-mib N` — the disk tier's size. Everything that reaches host memory is
-  written here too, snapshots included, so a full snapshot store detaches its least recently used
-  snapshot instead of losing it.
-- `--prefix-cache-dir DIR` — where the disk tier lives. **Not `--weights-disk-tier`**, which is about
-  *weights*. The disk tier holds conversation content unencrypted.
+  not fit is prefilled again.
+- `--prefix-cache-ttl S` — seconds an unused conversation is kept (default 3600). `0` keeps
+  everything until the memory is wanted.
 - Recovering a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
 On a hybrid model the recurrent state matters as much as the attention blocks — restoring the
@@ -1028,6 +1106,7 @@ one line naming each one the command line moved.
 | flag | default | |
 |---|---|---|
 | `--max-num-batched-tokens N` | 8192 | largest token count one step may carry |
+| `--busy-prefill-chunk MODE` | auto | a prefill chunk's share of a step that has other work: `auto` leaves decode rows behind it and waiting requests their room (§4.5), `off` takes the whole step, `N` holds it to N tokens |
 | `--max-num-seqs N` | 256 | largest number of sequences one step may carry |
 | `--max-model-len N` | 0 | context bound; 0 takes the model's training context |
 | `--rope-scaling SPEC` | — | `yarn:FACTOR[:ORIG]`: static YaRN over the container's own rotary keys, no reconvert; `none` takes a checkpoint's YaRN off ([YARN.md](YARN.md)) |
@@ -1041,15 +1120,15 @@ one line naming each one the command line moved.
 | `--host-pool-mib N` | 0 | pinned host tier (weights) |
 | `--embedding-placement WHERE` | ram | `ram` or `vram`: the token embedding pinned in host memory beside `--host-pool-mib` and read in place, or on the card. See §4.3 |
 | `--ngram-placement WHERE` | auto | `auto`, `vram`, `ram` or `disk`: an n-gram table on the card, as a copy in RAM made at load and read by the card, or read from the container. See §4.3 |
+| `--vision-tower-placement WHERE` | vram | `vram` or `ram`: the encoder towers (vision, and audio where a model has one) on the card, or pinned in host memory beside `--host-pool-mib` and read in place once an image. See §4.3 |
 | `--weights-disk-tier` | off | read weights that fit neither VRAM nor the host pool from the container (O_DIRECT); routed experts a layer at a time |
 
 **Idle session tiers**
 
 | flag | default | |
 |---|---|---|
-| `--prefix-cache-host-mib N` | 0 (off) | copy finished conversations' KV to host memory |
-| `--prefix-cache-disk-mib N` | 0 (off) | and copy them on to disk |
-| `--prefix-cache-dir DIR` | — | where the disk tier keeps them |
+| `--prefix-cache-mib N` | 0 (off) | copy finished conversations' KV to host memory |
+| `--prefix-cache-ttl S` | 3600 | seconds an unused conversation is kept, in VRAM or host memory; `0` never expires |
 
 **Placement and state**
 
@@ -1058,7 +1137,7 @@ one line naming each one the command line moved.
 | `--placement MODE` | auto | `all_vram`, `layer_offload`, `expert_tiered`, `auto` |
 | `--deterministic` | off | pin placement to the loader's plan, so the resident set cannot change under the heat engine |
 | `--checkpoint-interval N` | 2048 | linear-attention state checkpoint interval, in tokens |
-| `--checkpoint-slots N` | 8 | linear-state snapshots the server may hold at once, **in total**, not per sequence. They live in pinned host memory, not VRAM: one slot is a snapshot of every rank's shard (113 MB on Flash-Next at `--tp 2`), allocated at startup. A snapshot is copied off the card after the step that produced it and back before the step that resumes from it. With a disk tier a full store detaches its least recently used snapshot to disk instead of losing it |
+| `--checkpoint-slots N` | 8 | linear-state (hybrid) or sliding-window snapshots the server may hold at once, **in total**, not per sequence. They live in pinned host memory, not VRAM: one slot is a snapshot of every rank's shard (113 MB on Flash-Next at `--tp 2`; on Gemma 4 31B the 1024-token window of every sliding layer, 406 MiB at `--tp 2`), allocated at startup. A snapshot is copied off the card after the step that produced it and back before the step that resumes from it. A full store retires its least recently used snapshot |
 | `--checkpoint-policy NAME` | geometric-backoff | also `tip-only`, `keep-all` |
 | `--no-prefix-cache` | — | disable prefix caching |
 
@@ -1166,6 +1245,8 @@ for a model that takes no images or video.
 | `POST /v1/chat/completions` | chat, with tools, reasoning and streaming |
 | `POST /v1/completions` | raw text completion |
 | `POST /v1/embeddings` | needs a model with an embedding head, else 501 |
+| `POST /v1/images/generations`, `POST /v1/images/edits` | OpenAI's images API, needs an image model (Qwen-Image 2.1), else 501 — §5.6 |
+| `POST /v1/systemone` | LiquidAI d1's decisions over a state: named yes/no, choice and score questions answered as probabilities, nothing generated; needs a container converted as d1, else 501 — §5.13 |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, for Claude Code and the Anthropic SDKs — §5.9; what the clients carry, §5.11 |
 | `POST /v1/responses`, `POST /v1/responses/input_tokens` | OpenAI's Responses API, for Codex and the OpenAI SDKs' `responses` client — §5.9 |
 | `POST /completion`, `/completions`, `POST /infill` | llama-server's native completion and fill-in-the-middle, for llama.vim, llama.vscode and the clients built on llama-server's own API — §5.9 |
@@ -1177,6 +1258,7 @@ for a model that takes no images or video.
 | `POST /apply-template` | the prompt a chat request renders to, as llama-server answers it |
 | `POST /v1/chat/completions/input_tokens` | how many tokens that prompt is |
 | `GET /server_info` | the whole configuration of the running engine |
+| `GET /diagnostics` | the startup report as JSON — every option and its source, the hardware read again now, the findings — §7.1. Without `--api-key` it answers only a client on the same machine (§6.6) |
 | `GET /metrics` | Prometheus |
 | `POST /tokenize`, `POST /detokenize` | vLLM's shape (`prompt` or `messages` in, `prompt` out) and llama-server's (`content` in and out, `with_pieces`) |
 | `GET /get_tokenizer_info` | |
@@ -1327,7 +1409,7 @@ refused, never dropped: an unconstrained 200 would leave you
 parsing free prose against a schema you were told was enforced. `/v1/completions` has no template
 in the way, so the same grammar works there — which is why the example above uses it.
 
-### 5.6 Completions, embeddings, tokenising
+### 5.6 Completions, embeddings, images, tokenising
 
 ```sh
 curl -s http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
@@ -1392,6 +1474,69 @@ An image becomes up to 280 tokens by default (`--image-tokens`, or a request's `
 cut at 30 seconds. `prompt_name` takes the names the model's sentence-transformers configuration
 states (`query`, `document`, `Retrieval-query`, `STS`, ...) and applies to text and content-part
 inputs; a model that states a default prompt applies it when the request names none.
+
+**An image model** (Qwen-Image 2.1 or 2.1-Turbo) serves OpenAI's images API and nothing else;
+completions, chat and embeddings answer 501. Clients written against OpenAI's images endpoints
+(Open WebUI, the OpenAI SDKs) work as they are; the picture always comes back in the response.
+
+```sh
+# a picture from a prompt: b64_json, 2048x2048 unless `size` says otherwise
+curl -s http://localhost:8000/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"prompt":"a lighthouse at dusk, oil painting","size":"1536x1024","seed":7}'
+
+# an edit: one picture or up to ten (`image[]`), multipart as OpenAI's SDKs send it
+curl -s http://localhost:8000/v1/images/edits -F 'prompt=put a red scarf on the fox' \
+  -F 'image[]=@fox.png'
+
+# repaint only where the mask is transparent; the rest comes back exactly as it was
+curl -s http://localhost:8000/v1/images/edits -F 'prompt=a green wool hat' \
+  -F 'image=@fox.png' -F 'mask=@mask.png'
+
+# progress as server-sent events: `partial_images` previews, then the picture
+curl -sN http://localhost:8000/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"prompt":"a red apple, product shot","background":"transparent","stream":true,
+       "partial_images":2}'
+```
+
+| field | |
+|---|---|
+| `prompt` | required |
+| `size` | `WxH` or `auto`; each side is rounded down to a multiple of 32. `auto` is the model's native 2048x2048, and for an edit the last picture's aspect at that area. Larger than the model makes (16800 latent tokens, about 2400x1792) is refused |
+| `n` | pictures from one prompt, 1..16; picture i uses seed + i |
+| `seed` | the noise; the same seed, prompt and size give the same picture |
+| `quality` | `auto`/`high` the model's step count (40 for 2.1), `medium` three quarters, `low` half |
+| `num_inference_steps` | the step count itself; refused by a model with a fixed schedule (Turbo: 8) |
+| `negative_prompt`, `true_cfg_scale` | guidance against the negative prompt, at twice the cost of a step; `true_cfg_scale` above 1 needs a `negative_prompt` |
+| `background` | `transparent` asks the model for one (png or webp), `opaque` flattens on white, `auto` keeps the transparency of an edit's input and is opaque otherwise |
+| `output_format`, `output_compression` | `png` (default), `jpeg` or `webp`; compression 0..100 for jpeg and webp |
+| `stream`, `partial_images` | OpenAI's `image_generation.partial_image` / `image_edit.partial_image` events, 0..3 previews of the clean picture the step predicts, then `.completed` |
+| `image`, `image[]`, `mask` | an edit's pictures (png, jpeg, webp; up to ten) and the first picture's mask: alpha below 128 is where the picture may change |
+
+`response_format: url` is refused: nothing here stores a picture to serve later. The response
+carries `usage` (input tokens: the prompt and the pictures' tokens; output: latent tokens) and
+each picture's `seed` and `revised_prompt` (the prompt as given).
+
+On two cards the step's two all-reduces of the image's rows (128 MB each at 2048x2048, over the
+cards' link) run on a second stream: the rows go through each block in two halves, and one half's
+all-reduce travels while the card computes the other's. `--tp-wire wht6` sends them as 6-bit and
+makes a picture about 9% faster still (2048x2048, 40 steps: 61 -> 56 s; Turbo 12.9 -> 11.9 s, at
+1024x1024 2.6 -> 2.2 s), within a dB of the exact wire against diffusers. Exact is the default.
+The VAE decoder is split by rows across the cards after its mid-block, with the same pixels.
+
+On an fp8 container the denoising attention computes its scores in int8 (about 16% faster
+attention); a picture moves by less than switching between two exact attention implementations
+moves it. A bf16 container keeps bf16 scores.
+
+Two cards (`--tp 2`) are the fastest picture; two servers of one card each make the most
+pictures an hour (each takes 1.7x as long and there are two). A card runs these models at its
+300 W limit, in the DiT's GEMMs and attention alike.
+
+A reference picture costs 4096 rows of the conditioning's KV cache at the model's 1024x1024
+reference area -- its latent rows, which take its vision tokens' places. One card holds the fp8
+container and a cache of 20256 rows: four pictures with their prompt. Two cards (`--tp 2`) hold
+all ten the model takes, and the bf16 container. A request the cache can never hold is a 400
+that says how many rows it needed. The models are under Qwen's research license,
+non-commercial.
 
 ### 5.7 Request fields
 
@@ -1564,7 +1709,8 @@ view, for one) reads it unchanged:
   "prompt_per_token_ms": 4.0, "prompt_per_second": 250.0,
   "predicted_n": 64, "predicted_ms": 711.0,
   "predicted_per_token_ms": 11.29, "predicted_per_second": 88.6,
-  "draft_n": 78, "draft_n_accepted": 37
+  "draft_n": 78, "draft_n_accepted": 37,
+  "ttft_ms": 297.5, "total_ms": 1008.5
 }
 ```
 
@@ -1578,6 +1724,8 @@ view, for one) reads it unchanged:
 | `predicted_ms` | from the first generated token to the last |
 | `predicted_per_second`, `predicted_per_token_ms` | the `predicted_n − 1` tokens after the first, over `predicted_ms`. The first token is the prefill's product. It is the same figure as `/metrics`' time per output token, and with speculative decoding it counts every token a step accepts |
 | `draft_n`, `draft_n_accepted` | speculative tokens proposed for this request and how many were accepted. Present when any were proposed, as llama.cpp does |
+| `ttft_ms` | the server's time to first token: from the moment it had the whole request body to the first generated token. It holds parsing the request, rendering the chat template, tokenising, the wait for admission and the prefill. The time the body took to reach the server is not in it, so a client on a slow link can tell the server's share of the time it measured from the network's. Not a llama.cpp field |
+| `total_ms` | from the same moment to the last generated token: `ttft_ms + predicted_ms`. Not a llama.cpp field |
 
 Milliseconds are wall-clock milliseconds, and the rates are tokens per second. A rate whose count
 or time is zero is `null`. A request with several choices (`n`, or a batch of prompts) sums the
@@ -1703,6 +1851,69 @@ agrees to float rounding.
 there and none here, which is OpenAI's default. The values themselves agree with llama-server's to
 bf16 rounding (within 0.1 on Qwen3.5-0.8B, sampled tokens far down the tail included).
 
+### 5.13 Decisions: `/v1/systemone`
+
+LiquidAI's d1-3B is a decision model on LFM2-VL. It is given a state — text, any JSON value,
+pictures, or a mix — and named questions, and each answer is read off the model's distribution at
+the position after the assistant header: `yes`/`no` for a `noul`, one code an option for a
+`choice`, a digit a level for a `score`. Nothing is generated, so an answer is always in its
+schema. The request and response are d1's own (`api.py` in the model's repository), and the
+prompt it renders is d1's `prompt.py` string for string, since the model was trained on exactly
+those.
+
+The endpoint answers only a container that says it is d1, which the checkpoint does not: convert
+it with `--set decision.type=d1`. d1's prompt text, which radiance carries, is Liquid AI's under the
+LFM Open License v1.0, as the model is (NOTICE).
+
+```sh
+rad-convert ~/models/LiquidAI/d1-3B -o d1-3b-bf16.rad --set decision.type=d1
+radiance --model d1-3b-bf16.rad --port 8000
+
+curl -s localhost:8000/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "I was charged twice this month, please refund one of them.",
+  "questions": {
+    "refund":  {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+    "team":    {"type": "choice", "instructions": "Which team should handle this?",
+                "criteria": {"billing": "Charges, refunds, invoices", "technical": "App or site faults"}},
+    "urgency": {"type": "score", "instructions": "How urgent is this?",
+                "criteria": ["Can wait", "Today", "Blocking the customer now"]}}}'
+```
+
+The answer is an object of the same names, in the same order:
+
+```
+{"answers": {
+   "refund":  {"type": "noul",   "noul": P(yes)},
+   "team":    {"type": "choice", "choice": "billing", "confidence": P(billing),
+               "probabilities": {"billing": ..., "technical": ...}},
+   "urgency": {"type": "score",  "score": the expected level, "confidence": P(likeliest level),
+               "probabilities": {"0": ..., "1": ..., "2": ...},
+               "legend": {"0": "Can wait", "1": "Today", "2": "Blocking the customer now"}}},
+ "usage": {"input_tokens": N, "output_tokens": 0}}
+```
+
+- **`state`** is required: a string, any JSON value (rendered as indented JSON, keys in the order
+  sent), or `null` with pictures alone.
+- **`questions`** is an object of named questions, answered in the order sent. A question is
+  `type` (`noul`, `choice` — the default — or `score`), `instructions`, and `criteria`: for a
+  `noul` optionally `{"true": ..., "false": ...}`; for a `choice` the options, name to description;
+  for a `score` 2 to 10 level descriptions, lowest first.
+- **`images`** is an array of `data:` URLs, placed ahead of the state. Each picture is first
+  scaled down to at most 1024 x 1024 pixels' area, as d1's runner does, then cut as LFM2-VL's
+  processor cuts it: whole when it is small, else into 512-pixel tiles plus a thumbnail.
+- **`noul`** is P(yes); a `choice` names its most probable option; a `score` is the expected level.
+  Each answer is a softmax over its options' raw logits, an option scoring its best spelling.
+- **`usage.input_tokens`** counts what the model read as d1 counts it: the shared state once and
+  each question's own tail.
+
+**Several questions read the state once.** The first runs alone and leaves the state's end in the
+prefix cache — its attention blocks and a checkpoint of LFM2's convolutions there — and the rest
+start from it together, each computing only its own question. A single question is one pass of
+the whole prompt, tokenised as one text, as d1 does.
+
+Against d1's own runner in float32, on eight text cases (one and several questions, JSON and long
+log states): every choice and every `input_tokens` equal, worst probability difference 0.0044.
+
 ## 6. Operate it
 
 ### 6.1 The dashboard
@@ -1743,6 +1954,7 @@ curl -s localhost:8000/stats | jq          # counters, memory, throughput
 curl -s localhost:8000/sessions | jq       # what is stored and where
 curl -s localhost:8000/graph | jq          # the resolved kernel graph
 curl -s localhost:8000/server_info | jq    # model, cards, KV, draft depth, wire
+curl -s localhost:8000/diagnostics | jq    # the startup report, hardware read again now (§7.1)
 ```
 
 `/server_info` is the operator's first question asked of a process that is already running: which
@@ -1782,6 +1994,7 @@ lists the efforts the chat template takes, or is `null` when it takes any. `serv
 | `attn_cached_tokens_total`, `linear_cached_tokens_total` | prefix reuse, both halves |
 | `linear_checkpoints_written_total`, `linear_prefix_cache_hit_rate` | |
 | `prefix_cache_evictions_total`, `prefix_cache_ckpt_evictions_total` | |
+| `prefix_cache_expired_total`, `prefix_cache_ckpt_expired_total` | what `--prefix-cache-ttl` took (§4.8) |
 | `num_requests_preempted` | |
 | `http_queue_depth`, `http_responses_total`, `http_admission_rejected_total` | |
 | `client_disconnect_total`, `stream_overflow_total` | |
@@ -1837,14 +2050,17 @@ authenticated probe is a server that reports itself down, and the dashboard page
 `/dashboard`), which holds no data — on a 401 it shows a key field, keeps the key in the browser's
 storage and sends it on every fetch of data it makes.
 
+Without a key, `/diagnostics` answers only a client on the same machine (a loopback address) and
+every other one 403: it describes the host — kernel, boot parameters, PCI layout, memory limits —
+and not just the model. Read it with `curl localhost:8000/diagnostics` on the machine, or start
+the server with `--api-key` to read it from elsewhere.
+
 The key is checked, not encrypted: on any network you do not control, bind to localhost and put a
 TLS-terminating reverse proxy in front:
 
 ```sh
 radiance --model m.rad --host 127.0.0.1 --port 8000 --api-key "$KEY"
 ```
-
-Also note `--prefix-cache-disk-mib` writes **conversation content unencrypted** under `--prefix-cache-dir`.
 
 ### 6.7 Restarting and stopping
 
@@ -1856,6 +2072,70 @@ released until it does.
 
 ## 7. When something goes wrong
 
+### 7.1 Start with the startup report
+
+The last thing startup prints before `serving on` is one block, `STARTUP REPORT`, in three parts.
+A startup that stops prints it too, after the error, with what it had resolved by then, and ends
+it with an `E` line that repeats the error, so the tail of the log still shows it. It is the part
+of a log to paste into an issue.
+
+- **CONFIGURATION** lists every option the command line takes, from the same table `--help`
+  prints. Each line shows the value in force and where it came from: `default`, `command line`,
+  an environment variable, or `auto`. An `auto` line carries the reason under it: the drafter's
+  depth, where the embedding and the n-gram table went and why, the VRAM split, the placement
+  strategy, and each sampler default with the file it came from, or the built-in default the
+  file left it at. `--api-key` shows only `set` or `not set`.
+- **ENVIRONMENT** names the `RADIANCE_*` variables that are set (§8). It shows only the names,
+  never the values.
+- **DERIVED** shows what startup worked out that no single option states: the VRAM split with the
+  budget report under it, the weights by tier, the KV cache, and the kernel libraries selection
+  used, with the attention rows by name.
+- **HARDWARE** reads the machine from `/proc` and `/sys`, the same files inside the image. It
+  covers the CPU, RAM, swap, kernel, container, cgroup and memlock limits, transparent huge
+  pages, the IOMMU mode from the cards' own groups, TTM's page limit (`ttm.pages_limit`) and
+  `cwsr_enable`. Each display device gets its gfx target, VRAM and BAR, and its PCIe link **at
+  every hop up to the root port**. A card with a switch on it reports its own link at full speed
+  whatever the slot does, so a root port parked at half speed only shows here. The block also
+  shows the card's PCIe power levels, its power cap against its default and its maximum, any
+  voltage offset, and its runtime power management. The cgroup limit is the tightest one from
+  the process's own cgroup up to the root.
+- **FINDINGS** lists warnings first, then notes. Each says what was seen, what it costs, and the
+  fix. Every warning is also printed as a `W` line of its own.
+
+```
+I STARTUP REPORT -- radiance 1.6.0
+I CONFIGURATION -- every option, the value in force, and where it came from
+I   --model                            /models/flashnext.rad                       [command line]
+I   --tp                               2                                           [command line]
+I   --num-speculative-tokens           3                                           [auto]
+I                                        the depth the drafter in this container states as its operating point
+I   --embedding-placement              ram                                         [auto]
+I                                        the table is 606.25 MiB a rank: pinned in host memory and read over the link in place, ...
+I   ...
+I HARDWARE
+I   card 0000:07:00.0  rank 1 (device 1)  gfx1201 "AMD Radeon AI PRO R9700"  31.86 GiB VRAM  NUMA -1  driver amdgpu card1
+I       link   00:01.3 16.0 GT/s x8 (max 32.0 GT/s x8) -> 05:00.0 32.0 GT/s x16 (max 32.0 GT/s x16) -> ... -> 07:00.0 32.0 GT/s x16 (max 32.0 GT/s x16)  [read at 90% busy]
+I       pcie   0: 2.5GT/s, x8 250Mhz | *1: 16.0GT/s, x8 616Mhz | 2: 32.0GT/s, x8 1143Mhz
+I       power  cap 280 W (default 300 W, max 330 W) | voltage offset -75 mV | sclk 500-2350 MHz | ...
+I FINDINGS -- 3 warnings, 4 notes
+I   WARN link-below-max: card 0000:07:00.0 (rank 1): the PCIe link at 0000:00:01.3 runs 16.0 GT/s x8 of its 32.0 GT/s x8 while the card is 90% busy
+I        why: every copy between host memory and the card ... cross this link, so ... a tensor-parallel step waits for it
+I        fix: a link stuck one level down after long uptime has been cleared by a reboot; ...
+```
+
+A PCIe link at rest parks at its lowest speed, so a link below its maximum is only a finding when
+the card was busy as it was read. At startup the cards are mostly idle. `GET /diagnostics` reads
+the hardware again and runs the same checks, so call it during a long prefill to see the links and
+power levels under load. A reading is reused for a second, and the power-management files (DPM
+levels, power caps, busy percentage) are read only for the cards the server runs on: the driver
+answers them from the card's firmware under a lock, and wakes a sleeping card to do it.
+
+```sh
+curl -s -H "Authorization: Bearer $KEY" localhost:8000/diagnostics | jq '.findings'
+```
+
+### 7.2 Messages and what they mean
+
 | What you see | What it means | What to do |
 |---|---|---|
 | `N declared op(s) resolve to libref` and the engine exits | No kernel library covers those ops on this card. Serving from the reference implementation would be orders of magnitude slow with nothing to say so | Install a library that covers them, or accept the cost with `--debug-accept-reference-kernels`. The named ops are exactly what a new library must implement |
@@ -1864,11 +2144,11 @@ released until it does.
 | `does not read '<weight>' encoded <encoding>` at startup | No loaded kernel takes that weight's encoding for the op that reads it | Convert with a recipe that writes an encoding a loaded kernel reads, or load the library that reads it |
 | Prefix hit rate 0% and every turn re-prefills | The KV pool cannot hold the live sessions, so the cache evicts what the next turn wanted | The cache already has everything the experts can do without: a larger `--host-pool-mib` (RAM permitting), `--kv-cache-dtype fp8`, or fewer/shorter sessions. See §4.3 |
 | The server dies with no log line, on a request it had been serving fine | A kernel whose code object had never been loaded could not be: the card has no room left. HIP faults inside the launch rather than returning an error, so there is nothing to print | A card left with too little room for a first launch — see §4.3. Set `--gpu-headroom-mib` to the value the startup warning names. `coredumpctl info` names the kernel; `AMD_LOG_LEVEL=1` prints `HSA_STATUS_ERROR_OUT_OF_RESOURCES` just above the fault |
-| KV in VRAM stays high with one session and nothing moves | The idle tiers are **off** — they are sized, and with no size nothing is copied | Pass `--prefix-cache-host-mib N` |
+| KV in VRAM stays high with one session and nothing moves | The idle tiers are **off** — they are sized, and with no size nothing is copied | Pass `--prefix-cache-mib N` |
 | `out of memory` / `the carve reserved N of address space and the card would not back it` | Something else is holding VRAM | Check with `rocm-smi`; stop the other process. The budget is stated before allocation, so the log says what it asked for |
-| `pool allocation refused` with `backing allocation of … refused` on the second card, after the first card's pools succeeded | The VRAM budget is measured before any rank allocates. A card that refuses its weights pool lost that memory to another process in between (the line below the refusal says how much is free now). A refused `host_pool` is pinned memory: **every rank pins its own `--host-pool-mib`**, so `--tp 2` pins it twice, and the amdgpu driver caps pinned memory system-wide at `ttm.pages_limit`, half of RAM by default | Stop the other process (`rocm-smi --showpids`). For the host pool, keep `--tp` × `--host-pool-mib` under the cap the refusal names, or raise it with the kernel parameter `ttm.pages_limit` |
+| `pool allocation refused` with `backing allocation of … refused` on the second card, after the first card's pools succeeded | The VRAM budget is measured before any rank allocates. A card that refuses its weights pool lost that memory to another process in between (the line below the refusal says how much is free now). A refused `host_pool` is pinned memory: **every rank pins its own `--host-pool-mib`**, so `--tp 2` pins it twice, and the amdgpu driver caps what every process together pins at RAM less 1/64 and 1.5 GiB. The pool is locked user memory, which `ttm.pages_limit` does not count | Stop the other process (`rocm-smi --showpids`). For the host pool, keep `--tp` × `--host-pool-mib` under both the cap and the available RAM the refusal names. `amdgpu.no_system_mem_limit=1` lifts the driver's cap, but not the RAM |
 | `host_pool: backing allocation of … refused: rad_dev_alloc(…): locking piece K of N`, and `failed to pin userptr` in `journalctl -k` | The IOMMU would not DMA-map one piece of the pinned host pool. Pinned host memory is locked in pieces of at most 1 GiB because an Intel VT-d host in scalable mode was seen to refuse any single pin above about 2.5 GiB; a piece failing means this machine refuses smaller pins still, or a total its IOMMU will not map | Keep IOMMU translation on: `iommu=pt` lets every pin through but on that host also removed peer access between the cards, which moves every all-reduce onto the slower host-memory path. Report the kernel version, the IOMMU mode and the refusal line |
-| `a synchronisation has waited 5 s` naming a kernel, then `no queue has advanced`, then `HW Exception … GPU Hang` and a reset in `journalctl -k` (`MES failed to respond to msg=REMOVE_QUEUE`, `MODE1 reset`) | The card stopped running the queue. The kernel named is where it stopped, not necessarily why. The driver resets the whole card, VRAM included, and the engine is aborted. The usual cause is compute wave save/restore being off: the driver evicts a process's queues whenever host memory the card maps is moved under memory pressure, and with `cwsr_enable=0` it cannot preempt a running queue, so the eviction waits for a queue a serve never lets drain. A voltage offset or other clock instability is the other cause seen on R9700s. If the stall line says the queues **advanced**, the wait was long rather than stuck, and nothing is wrong | `cat /sys/module/amdgpu/parameters/cwsr_enable` must print `1` (the engine warns at startup when it is `0`); set `amdgpu.cwsr_enable=1`, rebuild the initramfs and reboot. Remove any `OD_VDDGFX_OFFSET` (`pp_od_clk_voltage`). A reset puts the power cap, fan curve and voltage offset back to firmware defaults, so re-apply them before every start rather than once at boot. Keep the devcoredump under `/sys/class/drm/card*/device/devcoredump/data`; a reboot loses it. `docker inspect` shows exit code 0 for a container Docker has already restarted, which says nothing about how the old process ended |
+| `a synchronisation has waited 5 s` naming a kernel, then `no queue has advanced`, then `HW Exception … GPU Hang` and a reset in `journalctl -k` (`MES failed to respond to msg=REMOVE_QUEUE`, `MODE1 reset`) | The card stopped running the queue. The kernel named is where it stopped, not necessarily why. The driver resets the whole card, VRAM included, and the engine is aborted. The usual cause is compute wave save/restore being off: the driver evicts a process's queues whenever host memory the card maps is moved under memory pressure, and with `cwsr_enable=0` it cannot preempt a running queue, so the eviction waits for a queue a serve never lets drain. A voltage offset or other clock instability is the other cause seen on R9700s. If the stall line says the queues **advanced**, the wait was long rather than stuck, and nothing is wrong | `cat /sys/module/amdgpu/parameters/cwsr_enable` must print `1` (the startup report warns when it is `0`); set `amdgpu.cwsr_enable=1`, rebuild the initramfs and reboot. Remove any `OD_VDDGFX_OFFSET` (`pp_od_clk_voltage`). A reset puts the power cap, fan curve and voltage offset back to firmware defaults, so re-apply them before every start rather than once at boot. Keep the devcoredump under `/sys/class/drm/card*/device/devcoredump/data`; a reboot loses it. `docker inspect` shows exit code 0 for a container Docker has already restarted, which says nothing about how the old process ended |
 | `--draft-model is not implemented` | This engine loads its drafter from the container | `rad-convert --draft-model DIR` at conversion time |
 | `context_length_exceeded` on a request | The **prompt alone** does not fit the context. `max_tokens` is clamped rather than refused, so this fires only when there is no room left to generate at all | Shorten the prompt by the number of tokens the message names, or raise `--max-model-len` if the model allows it |
 | `unknown option '--foo'` and the engine exits | Deliberate. A typo in a budget flag is the difference between the plan you asked for and one the planner invented | Check `radiance --help` |

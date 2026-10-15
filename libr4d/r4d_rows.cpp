@@ -71,7 +71,7 @@
 
 /* libr4d's R4D_AR_TWOSHOT_WIDE_MAX_ELEMS, restated because this file must not include r4d.h.
  * r4d_ar_entry.hip static_asserts the two against each other. */
-#define R4D_AR_TWOSHOT_WIDE_MAX_ELEMS 20971520
+#define R4D_AR_TWOSHOT_WIDE_MAX_ELEMS 268435456
 
 /* The largest message, in elements, a 4- or 8-rank exact all-reduce keeps on the one-shot; above it
  * the two-shot rows take it. 1 MiB of a 16-bit payload. The one-shot sends (ws-1)*N bytes a rank
@@ -277,11 +277,13 @@ static const RadParamSpec pRopeTable[] = {
     { "rot",   RAD_P_INT, RAD_REQUIRED },
     P_F64("theta"),
     P_F64("scale"),
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    { "yarn_factor", RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_low", RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_high", RAD_P_F64, RAD_OPTIONAL },
+    { "dtype",        RAD_P_STR, RAD_REQUIRED },
+    { "yarn_factor",  RAD_P_F64, RAD_OPTIONAL },
+    { "yarn_low",     RAD_P_F64, RAD_OPTIONAL },
+    { "yarn_high",    RAD_P_F64, RAD_OPTIONAL },
     { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL },
+    { "head_dim",     RAD_P_INT, RAD_OPTIONAL },   /* needed only by the `head` ladder */
+    { "ladder",       RAD_P_STR, RAD_OPTIONAL },   /* the base ladder's width: rotary|head */
 };
 static const RadOperandSpec oRopeTable[] = {
     { "positions", RAD_OPD_IN,  0 },
@@ -658,6 +660,10 @@ static const RadParamSpec pAllReduce[] = {
      * plugin reads it, because the message size picks the two-shot (the all-reduce constraints
      * below). */
     { "hops",       RAD_P_INT, RAD_OPTIONAL },
+    /* 1 when the caller issues this collective on its second lane, beside compute (rad_lane). It
+     * picks the rows whose launch is narrow -- see tArLane -- and changes nothing the kernel
+     * computes. */
+    { "overlap",    RAD_P_INT, RAD_OPTIONAL },
 };
 /* docs/OPS.md has `x` -> `x` (inout). Every kernel here is safe in place -- the thread that
  * overwrites a word of the input is the one that read it (r4d_ar_entry.hip says so per kernel) --
@@ -704,12 +710,19 @@ static const RadOperandSpec oGemmNt[] = {
     { "y", RAD_OPD_OUT,    0 },
 };
 
+/* `pb1` and `pb2` are ParoQuant's, and the mxfp4a8 rows and the 4- and 5-bit asymmetric rows (w5a16,
+ * w4a16_asym, w4a8i8_asym, w5a8i8) read them: the weight's rows
+ * [0, pb1), [pb1, pb2) and [pb2, N) each meet their own copy of the activation, side by side in a
+ * row of `a` (so `a` is [M, parts * K]). 0 leaves a bound out. Optional, and absent from every
+ * other grid: a fused projection whose pieces were not rotated apart has one activation. */
 static const RadParamSpec pGemmNtQ[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "N",     RAD_P_INT, RAD_REQUIRED },
     { "K",     RAD_P_INT, RAD_REQUIRED },
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "pb1",   RAD_P_INT, RAD_OPTIONAL },
+    { "pb2",   RAD_P_INT, RAD_OPTIONAL },
 };
 /* docs/OPS.md's `gemm_nt_q` is `a`, `a_scale`, `b`w, `b_scale`w -> `y`. Two of libr4d's six
  * quantised GEMMs need a seventh operand each and neither is expressible as a weight aux stream,
@@ -1045,6 +1058,45 @@ static const RadOperandSpec oQuantActFp8[] = {
     { "scale", RAD_OPD_OUT, 0 },
 };
 
+/* `givens_rotate` is ParoQuant's activation side for the 16-bit GEMMs, and libref declared this schema
+ * first (the loader refuses two that differ). The tables are the "givens" encoding's, as WEIGHT
+ * operands; see libref/ref_quant.cpp for the contract and r4d_givens_rotate.hip for the kernel. */
+static const RadParamSpec pGivensRotate[] = {
+    { "M",      RAD_P_INT, RAD_REQUIRED },
+    { "n",      RAD_P_INT, RAD_REQUIRED },
+    { "group",  RAD_P_INT, RAD_REQUIRED },
+    { "dtype",  RAD_P_STR, RAD_REQUIRED },
+    { "stages", RAD_P_INT, RAD_REQUIRED },
+    { "parts",  RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oGivensRotate[] = {
+    { "x",      RAD_OPD_IN,     0 },
+    { "pairs",  RAD_OPD_WEIGHT, 0 },
+    { "angle",  RAD_OPD_WEIGHT, 0 },
+    { "rscale", RAD_OPD_WEIGHT, 0 },
+    { "y",      RAD_OPD_OUT,    0 },
+};
+
+/* `givens_dense_quant` is ParoQuant's activation quantiser, the rotation done by a dense per-group matrix on the
+ * matrix cores (r4d_givens_dense.hip). The matrices are the weight -- the givens encoding's "t.dense" table,
+ * which rad-convert composes -- so its tables are `tdense` and the channel scale `rscale`.
+ * `out` is the quantiser: "i8" (scale amax / 127) or "fp8" (E4M3, amax / 448), as q's dtype says. */
+static const RadParamSpec pGivensDense[] = {
+    { "M",      RAD_P_INT, RAD_REQUIRED },
+    { "n",      RAD_P_INT, RAD_REQUIRED },
+    { "group",  RAD_P_INT, RAD_REQUIRED },
+    { "dtype",  RAD_P_STR, RAD_REQUIRED },
+    { "parts",  RAD_P_INT, RAD_REQUIRED },
+    { "out",    RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oGivensDense[] = {
+    { "x",      RAD_OPD_IN,     0 },
+    { "tdense", RAD_OPD_WEIGHT, 0 },
+    { "rscale", RAD_OPD_WEIGHT, 0 },
+    { "q",      RAD_OPD_OUT,    0 },
+    { "scale",  RAD_OPD_OUT,    0 },
+};
+
 /* `gram_accum` is a NEW OP and this plugin fixes its schema. It is the calibration half of GPTQ:
  * `h += x^T x` over an E4M3 activation, accumulated across every launch of a corpus.
  *
@@ -1312,6 +1364,97 @@ static const RadOperandSpec oArRmsNormQuantFp8[] = {
     { "out_bf16", RAD_OPD_OUT,    1 },
 };
 
+/* `rmsnorm_quant_i8` is the norm with r4d_gemm_w4a8_nt_m64's own activation producer on its pass:
+ * int8 codes in the GEMM's fragment order and ONE f32 scale per row -- quant_act_i8's grid, not
+ * quant_act_i8g's per-group one and not the rotated rmsnorm_had_quant_i8's. Its first six operands
+ * are rmsnorm_quant_fp8's, so the residual is the fused_add_rms_norm form; two optional weights
+ * after them make it a sandwich-norm model's whole residual junction: `w_post` normalises the
+ * branch output BEFORE the add and `scalar` multiplies the sum after it (Gemma's per-layer
+ * scalar). Every stage rounds to bf16 where the chain it replaces stores bf16, so the op is
+ * byte-identical to that chain. */
+static const RadParamSpec pRmsNormQuantI8[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    P_F64("eps"),
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    P_F64O("wadd"),
+};
+static const RadOperandSpec oRmsNormQuantI8[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "residual", RAD_OPD_INOUT,  1 },   /* present = the norm is of residual + (post-normed) x */
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "w_post",   RAD_OPD_WEIGHT, 1 },   /* rmsnorm(x; w_post) before the add; needs the residual */
+    { "scalar",   RAD_OPD_WEIGHT, 1 },   /* [1], multiplies the sum; needs the residual */
+};
+
+/* `qkv_norm_rope` is `qk_norm_rope` over SEPARATE q, k and v projections rather than one fused row:
+ * the per-head q and k norms, the weightless value norm and the rotary of q and k, in one
+ * dispatch -- Gemma 4's attention prologue, whose projections are three GEMMs. `v_from_k` 1 is its
+ * global class (k == v): v is the value norm of the RAW k, written before the k norm rewrites it.
+ * The rotary parameters are `rope`'s (`ladder` included), the norm parameters `rmsnorm`'s, and the
+ * op is byte-identical to rmsnorm_p + rmsnorm + rmsnorm + rope + rope. */
+static const RadParamSpec pQkvNormRope[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
+    { "n_head",     RAD_P_INT, RAD_REQUIRED },
+    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
+    P_F64("theta"),
+    P_F64("eps"),
+    P_F64O("scale"),
+    { "mode",       RAD_P_STR, RAD_OPTIONAL },
+    { "rotary_dim", RAD_P_INT, RAD_OPTIONAL },
+    { "ladder",     RAD_P_STR, RAD_OPTIONAL },
+    P_F64O("wadd"),
+    { "v_from_k",   RAD_P_INT, RAD_OPTIONAL },
+    { "dtype",      RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oQkvNormRope[] = {
+    { "q",         RAD_OPD_INOUT,  0 },
+    { "k",         RAD_OPD_INOUT,  0 },
+    { "v",         RAD_OPD_INOUT,  0 },   /* written from the raw k under v_from_k */
+    { "positions", RAD_OPD_IN,     0 },
+    { "q_w",       RAD_OPD_WEIGHT, 0 },
+    { "k_w",       RAD_OPD_WEIGHT, 0 },
+};
+
+/* `gelu_mul_quant_i8` is `gelu_mul` with quant_act_i8's quantiser on its pass: the down projection
+ * input of a GELU-gated feed-forward on the w4a8 grid, byte-identical to the pair. */
+static const RadParamSpec pGeluMulQuantI8[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oGeluMulQuantI8[] = {
+    { "gate_up",  RAD_OPD_IN,  0 },
+    { "q",        RAD_OPD_OUT, 0 },
+    { "scale",    RAD_OPD_OUT, 0 },
+    { "out_bf16", RAD_OPD_OUT, 1 },
+};
+
+/* `ar_rmsnorm_quant_i8` is rmsnorm_quant_i8 with the two-rank exact all-reduce of `x` in front:
+ * same operands, `x` INOUT because the reduced sum lands back in it, plus `world_size`. */
+static const RadParamSpec pArRmsNormQuantI8[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "n",          RAD_P_INT, RAD_REQUIRED },
+    P_F64("eps"),
+    { "world_size", RAD_P_INT, RAD_REQUIRED },
+    { "dtype",      RAD_P_STR, RAD_REQUIRED },
+    P_F64O("wadd"),
+};
+static const RadOperandSpec oArRmsNormQuantI8[] = {
+    { "x",        RAD_OPD_INOUT,  0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "w_post",   RAD_OPD_WEIGHT, 1 },
+    { "scalar",   RAD_OPD_WEIGHT, 1 },
+};
+
 static const RadParamSpec pGatedQuantFp8[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "n",     RAD_P_INT, RAD_REQUIRED },
@@ -1536,6 +1679,16 @@ static const RadParamSpec pMnDtype[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
 };
+/* `logit_softcap`'s, matched field for field to ref's `pMnCap` so the two plugins agree (spec
+ * §2.3). `cap` is required and must be > 0; a non-positive cap is a division by zero in every
+ * lane, so the op refuses it rather than answering with NaNs. */
+static const RadParamSpec pMnCap[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    P_F64("cap"),
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+
 static const RadOperandSpec oBinary[] = {
     { "a", RAD_OPD_IN,  0 },
     { "b", RAD_OPD_IN,  0 },
@@ -1640,6 +1793,11 @@ static const RadParamSpec pFill[] = {
 static const RadOperandSpec oFill[] = {
     { "y", RAD_OPD_OUT, 0 },
 };
+static const RadOperandSpec oScale[] = {
+    { "x", RAD_OPD_IN,     0 },
+    { "s", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
 /* `cast`'s two dtype keys are STRINGS and not one `dtype`, because the whole point of the op is
  * that the two ends differ. ref's spelling, matched field for field so the two plugins agree. */
 static const RadParamSpec pCast[] = {
@@ -1674,6 +1832,7 @@ static const RadParamSpec pRope[] = {
     { "yarn_low", RAD_P_F64, RAD_OPTIONAL },
     { "yarn_high", RAD_P_F64, RAD_OPTIONAL },
     { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL },
+    { "ladder",     RAD_P_STR, RAD_OPTIONAL },   /* the base ladder's width: rotary|head */
 };
 
 /* ---------------------------------------------------------------------- the vision tower */
@@ -1738,7 +1897,7 @@ static const RadParamSpec pEmbed[] = {
     { "dtype",   RAD_P_STR, RAD_REQUIRED },
     { "vocab_offset", RAD_P_INT, RAD_OPTIONAL },  /* first GLOBAL row; vocab-parallel embedding */
     /* The scale embed_lookup_q's layout quantises with. That op shares this parameter list and
-     * libref fixes it for both, so it is spelled here to match; embed_lookup reads no scale. */
+     * libref fixes it for both, so it is spelled here to match. */
     { "wscale",  RAD_P_F64, RAD_OPTIONAL },
 };
 /* embed_lookup's own: pEmbed and `mult`, the factor every gathered row is multiplied by (Gemma's
@@ -1805,6 +1964,23 @@ static const RadOperandSpec oPleConv[] = {
     { "conv_state",   RAD_OPD_INOUT,  0 },
     { "cu",           RAD_OPD_IN,     0 },
     { "resid",        RAD_OPD_IN,     1 },
+    { "cache_idx",    RAD_OPD_IN,     1 },
+    { "has_init",     RAD_OPD_IN,     1 },
+    { "num_accepted", RAD_OPD_IN,     1 },
+    { "y",            RAD_OPD_OUT,    0 },
+};
+/* ple_conv's operands without `resid`, its parameters without `dilation`. */
+static const RadParamSpec pCausalConv[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "width", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oCausalConv[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "w",            RAD_OPD_WEIGHT, 0 },
+    { "conv_state",   RAD_OPD_INOUT,  0 },
+    { "cu",           RAD_OPD_IN,     0 },
     { "cache_idx",    RAD_OPD_IN,     1 },
     { "has_init",     RAD_OPD_IN,     1 },
     { "num_accepted", RAD_OPD_IN,     1 },
@@ -1938,12 +2114,167 @@ static const RadOperandSpec oMergeTopk[] = {
     { "cand_val", RAD_OPD_OUT, 0 },
 };
 
+/* ------------------------------------------------------- pair_argmax, the joins, expert_scale
+ *
+ * pair_argmax is libref's schema restated field for field. The other four ops are this library's
+ * own, and attn_paged_qrow, whose schema is attn_paged's above: libref has no row for any of them
+ * ON PURPOSE. A reference row would resolve them wherever this library is not loaded -- a CPU-only
+ * build, a --kernels list without it -- and the architecture's fallback to the chain each one
+ * replaces would never be taken. docs/OPS.md carries all six, which is what the ops_doc test holds
+ * them to. */
+static const RadParamSpec pPairArgmax[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oPairArgmax[] = {
+    { "pairs", RAD_OPD_IN,  0 },
+    { "idx",   RAD_OPD_OUT, 0 },
+    { "val",   RAD_OPD_OUT, 1 },
+};
+static const RadParamSpec pNormJoin[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oNormAddNorm[] = {
+    { "a",   RAD_OPD_IN,     0 },
+    { "w_a", RAD_OPD_WEIGHT, 0 },
+    { "x",   RAD_OPD_INOUT,  0 },
+    { "w_y", RAD_OPD_WEIGHT, 0 },
+    { "y",   RAD_OPD_OUT,    0 },
+};
+static const RadParamSpec pNormAddNormRoute[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_STR("dtype"),
+    P_F64("mult"),
+    P_INT("group"),
+};
+static const RadOperandSpec oNormAddNormRoute[] = {
+    { "a",   RAD_OPD_IN,     0 },
+    { "w_a", RAD_OPD_WEIGHT, 0 },
+    { "x",   RAD_OPD_INOUT,  0 },
+    { "w_y", RAD_OPD_WEIGHT, 0 },
+    { "y",   RAD_OPD_OUT,    0 },
+    { "w_r", RAD_OPD_WEIGHT, 0 },
+    { "r",   RAD_OPD_OUT,    0 },
+    { "w_e", RAD_OPD_WEIGHT, 0 },
+    { "q",   RAD_OPD_OUT,    0 },
+    { "qs",  RAD_OPD_OUT,    0 },
+};
+static const RadOperandSpec oJoinAddScale[] = {
+    { "d",   RAD_OPD_IN,     0 },
+    { "w_d", RAD_OPD_WEIGHT, 0 },
+    { "r",   RAD_OPD_IN,     0 },
+    { "w_r", RAD_OPD_WEIGHT, 0 },
+    { "w_j", RAD_OPD_WEIGHT, 0 },
+    { "x",   RAD_OPD_INOUT,  0 },
+    { "s",   RAD_OPD_WEIGHT, 0 },
+    { "w_n", RAD_OPD_WEIGHT, 1 },
+    { "y",   RAD_OPD_OUT,    1 },
+};
+static const RadParamSpec pExpertScale[] = {
+    P_INT("M"),
+    P_INT("n_expert"),
+    P_INT("top_k"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oExpertScale[] = {
+    { "ids", RAD_OPD_IN,     0 },
+    { "w_e", RAD_OPD_WEIGHT, 0 },
+    { "ew",  RAD_OPD_INOUT,  0 },
+};
+
 #define SCHEMA(op, p, o, doc) { (op), ROW(p), ROW(o), (doc) }
+
+/* ---- image generation (r4d_gen.hip, r4d_attn_gen.hip) -------------------------------------
+ * ref's spellings (libref/ref_registry.cpp), field for field: the first plugin to declare an op
+ * fixes its schema and the second is refused if it disagrees. */
+static const RadParamSpec pGenMn[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadParamSpec pLnMod[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadOperandSpec oLnMod[] = {
+    { "x", RAD_OPD_IN, 0 }, { "s", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pLnModQ[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("group"),
+                                        P_INT("gated"), P_STR("dtype") };
+static const RadOperandSpec oLnModQ[] = {
+    { "y", RAD_OPD_IN, 1 }, { "g", RAD_OPD_IN, 1 }, { "s", RAD_OPD_IN, 0 },
+    { "cu_seqlens", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 }, { "q", RAD_OPD_OUT, 0 },
+    { "scale", RAD_OPD_OUT, 0 }, { "z", RAD_OPD_OUT, 1 },
+};
+static const RadOperandSpec oGateAdd[] = {
+    { "y", RAD_OPD_IN, 0 }, { "g", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "x", RAD_OPD_INOUT, 0 },
+};
+static const RadParamSpec pTimestep[] = { P_INT("M"), P_INT("n"), P_F64("scale"),
+                                          P_F64("max_period"), P_INTO("round"), P_STR("dtype") };
+static const RadOperandSpec oTimestep[] = { { "t", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+static const RadOperandSpec oGather2[] = {
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pLane[] = { P_INT("M"), P_INT("n"), P_INT("stride"), P_STR("dtype") };
+static const RadOperandSpec oLaneGather[] = {
+    { "src", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oLaneStore[] = {
+    { "src", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 },
+};
+static const RadOperandSpec oRandnLanes[] = {
+    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
+    { "cu_seqlens", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 },
+};
+static const RadOperandSpec oFlowEuler[] = {
+    { "v", RAD_OPD_IN, 0 }, { "sigma", RAD_OPD_IN, 0 }, { "sigma_next", RAD_OPD_IN, 0 },
+    { "cfg", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
+    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "inp_lat", RAD_OPD_IN, 1 }, { "inp_mask", RAD_OPD_IN, 1 }, { "state", RAD_OPD_INOUT, 0 },
+    { "preview", RAD_OPD_INOUT, 1 },
+};
+static const RadParamSpec pChanAffine[] = { P_INT("M"), P_INT("n"), P_STR("mul"), P_STR("add"),
+                                            P_STR("mode"), P_STR("dtype") };
+static const RadOperandSpec oGenUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pConvNhwc[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"),
+                                          P_INT("stride"), P_STR("pad"), P_INT("up"),
+                                          P_STR("dtype") };
+static const RadOperandSpec oConvNhwc[] = {
+    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pL2Norm[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
+static const RadOperandSpec oL2Norm[] = {
+    { "x", RAD_OPD_IN, 0 }, { "gamma", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pSpaceDepth[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("ft"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oSpaceDepth[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_INOUT, 0 } };
+static const RadOperandSpec oScatterAdd[] = {
+    { "v", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
+};
+static const RadParamSpec pAttnPS[] = { P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"),
+                                        P_INTD("block_size"), P_INT("causal"), P_STR("q_dtype"),
+                                        P_STR("kv_dtype"), P_F64O("scale"), P_INTO("max_ctx"),
+                                        P_INTO("n_head"), P_INTO("max_seqs"), P_STRO("qk") };
+static const RadOperandSpec oAttnPS[] = {
+    { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
+    { "kv_cache", RAD_OPD_IN, 0 }, { "block_table", RAD_OPD_IN, 0 }, { "seqused", RAD_OPD_IN, 0 },
+    { "cu_seqlens", RAD_OPD_IN, 0 }, { "k_descale", RAD_OPD_IN, 1 }, { "v_descale", RAD_OPD_IN, 1 },
+    { "k_i8", RAD_OPD_IN, 1 }, { "k_scale", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 },
+};
 
 static const RadOpSchema kSchemas[] = {
     SCHEMA("rmsnorm", pRmsNorm, oRmsNorm,
            "y = x * rsqrt(mean(x^2) + eps) * (w + wadd). `wadd` is GemmaRMSNorm's `1 +`, added in "
            "f32 after the load because forming it in bf16 first costs 0.3% per channel."),
+    SCHEMA("rmsnorm_p", pLayernorm, oUnary,
+           "y = x * rsqrt(mean(x^2) + eps); an rmsnorm with NO gain tensor at all. Gemma's "
+           "attention normalises the value with a bare RMS (a weightless ggml_rms_norm) and the "
+           "key with the k_norm gain in the same layer, which one op with a required gain cannot "
+           "express."),
     SCHEMA("add", pMnDtype, oBinary,
            "y = a + b. `b` carrying exactly n elements against an output of M rows broadcasts "
            "along rows, and nothing else broadcasts at all."),
@@ -1953,7 +2284,12 @@ static const RadOpSchema kSchemas[] = {
            "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once."),
     SCHEMA("silu_mul", pMnDtype, oGateUp,
            "y[.., i] = silu(gate_up[.., i]) * gate_up[.., n + i]. The GATE IS THE FIRST HALF, "
-           "which is the order rad-convert fuses gate_proj and up_proj in."),
+            "which is the order rad-convert fuses gate_proj and up_proj in."),
+    SCHEMA("gelu_mul", pMnDtype, oGateUp,
+           "y[.., i] = gelu_tanh(gate_up[.., i]) * gate_up[.., n + i], the tanh approximation "
+           "(gemma's gelu_pytorch_tanh), and the GATE IS THE FIRST HALF as in silu_mul. Its own "
+           "op, not gelu, because gated feed-forwards are trained with the tanh form and the "
+           "unary gelu is the exact erf one."),
     SCHEMA("act_mul", pActMul, oBinary,
            "y = act(a) * b, the activation (silu, gelu, gelu_tanh) rounded to y's dtype before "
            "the product: silu_mul with its two halves in two operands."),
@@ -1991,6 +2327,12 @@ static const RadOpSchema kSchemas[] = {
            "y = value, every element of an [M, n] extent (default 0). The op a rank issues where "
            "it computes nothing and a reader downstream -- an all-reduce, a residual -- still "
            "expects a defined buffer: a wire shared across layers cannot be zeroed once a step."),
+    SCHEMA("logit_softcap", pMnCap, oUnary,
+           "y = cap * tanh(x / cap); the final-logit softcap. `cap` is required and > 0."),
+    SCHEMA("scale", pMnDtype, oScale,
+           "y = x * s, s a [1] weight broadcast over every element; the per-tensor scalar "
+           "(per-layer scalar). `mul` broadcasts a row, `scale_rows` a column-per-row."),
+
     SCHEMA("cast", pCast, oUnary,
            "y = x, converted. `from` and `to` are for the selector; the bytes are described by the "
            "tensors' own dtypes and those are what the kernel reads."),
@@ -2015,6 +2357,12 @@ static const RadOpSchema kSchemas[] = {
            "x += a side x side table resampled bilinearly (corners aligned, taps clamped) to each "
            "row's grid; coord is [4, M] row, column, height, width. The taps are summed in f32 "
            "and rounded before the add."),
+    SCHEMA("grid_embed_aa", pGridEmbed, oGridEmbed,
+           "x += the side x side table resampled as torch's F.interpolate(bilinear, "
+           "align_corners=False, antialias=True) resamples it to the row's grid -- SigLIP2's "
+           "position embedding: per axis a triangle filter on half-pixel centres, widened by the "
+           "scale when shrinking, its in-table taps normalised. Separable, f32, rounded once "
+           "before the add; coordinates clamp into their grid."),
     SCHEMA("gemm_nt_bias", pGemmBias, oGemmBias,
            "y = res + act(a @ b^T + bias), rounded to bf16 after the biased product, after the "
            "activation and after the residual -- the unfused chain's three tensors."),
@@ -2051,6 +2399,10 @@ static const RadOpSchema kSchemas[] = {
            "Absent, every token commits: the read is at offset zero and the last "
            "(width-1)*dilation inputs land at offset zero, which is the prefill chunk. "
            "`resid` absent drops the add and leaves the plain convolution."),
+    SCHEMA("causal_conv1d", pCausalConv, oCausalConv,
+           "y[t] = sum_j w[c][j] * x[t - (width-1-j)], ple_conv at dilation one with no "
+           "activation and no residual: LFM2's short convolution, whose gates the caller applies. "
+           "The window, `has_init`, `cache_idx` and `num_accepted` are ple_conv's."),
     SCHEMA("ngram_ids", pNgramIds, oNgramIds,
            "ids[m][h] = remainder(hash of the n-gram ending at m, vocab_sizes[h]) + offsets[h]. "
            "Heads are `ngram - 1` equal blocks, block b using the (b+2)-gram. A shift that would "
@@ -2104,6 +2456,17 @@ static const RadOpSchema kSchemas[] = {
            "paged causal attention, varlen. The ranged parameter is q_len, not M: one query row "
            "at decode, up to 64/gqa at a speculative verify, thousands in a prefill chunk, and "
            "libr4d has a different kernel for each band."),
+    /* attn_paged under a name of its own, for a q read at its own row pitch. The windowed kernels
+     * (r4d_attn_paged_window.hip) read q where a fused [q|k|v] projection left it; the other
+     * attn_paged kernels, this library's included, read q dense and refuse the slice
+     * (RAD_E_STRIDE), which stops the engine at the first step. Under attn_paged, whichever row
+     * resolved would decide whether the slice works; under this name the op resolves to a kernel
+     * that takes it or to nothing, and the architecture lifts q into a dense block for attn_paged
+     * where it is nothing. */
+    SCHEMA("attn_paged_qrow", pAttnPaged, oAttnPaged,
+           "attn_paged, parameter for parameter and value for value, with q read at its own row "
+           "pitch: a column slice of a wider row -- the q part of a fused [q|k|v] projection -- read "
+           "where it lies rather than lifted into a dense block first."),
     SCHEMA("attn_paged_gate_quant", pAttnPagedGq, oAttnPagedGq,
            "attn_paged followed by gate_quant_fp8 over its output, in the split-KV merge: each "
            "merged (token, head) row is gated, rounded, written to `out` and quantised to E4M3 "
@@ -2270,6 +2633,17 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rmsnorm_quant_fp8", pRmsNormQuantFp8, oRmsNormQuantFp8,
            "RMS norm and the fp8 activation quantiser in one pass over the row. The bf16 norm "
            "output the unfused pair wrote is still written, and the codes are taken over it."),
+    SCHEMA("rmsnorm_quant_i8", pRmsNormQuantI8, oRmsNormQuantI8,
+           "RMS norm and the per-row int8 quantiser the w4a8 skinny GEMM reads, in one pass; with "
+           "a residual the norm is of residual + x (+ a post-norm of x, x a scalar), stored back."),
+    SCHEMA("qkv_norm_rope", pQkvNormRope, oQkvNormRope,
+           "per-head q and k RMS norms, the weightless v norm and the rotary of q and k over separate "
+           "q, k and v projections, in one dispatch; v from the raw k under v_from_k."),
+    SCHEMA("gelu_mul_quant_i8", pGeluMulQuantI8, oGeluMulQuantI8,
+           "gelu(gate) * up (tanh form) and the per-row int8 quantiser the w4a8 skinny GEMM reads, in "
+           "one pass."),
+    SCHEMA("ar_rmsnorm_quant_i8", pArRmsNormQuantI8, oArRmsNormQuantI8,
+           "the two-rank exact all-reduce of x and rmsnorm_quant_i8 after it, in one kernel."),
     SCHEMA("gated_quant_fp8", pGatedQuantFp8, oGatedQuantFp8,
            "silu(a)*b or sigmoid(a)*b, then the same quantiser, in one pass."),
     SCHEMA("gated_had_quant_fp8", pGatedQuantFp8, oGatedQuantFp8,
@@ -2298,6 +2672,17 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("had_quant_act_i8g", pQuantActFp8, oQuantActFp8,
            "quant_act_i8g with a `group`-wide Hadamard along K first; pairs with an i8 weight stored "
            "rotated, its scale carrying the residual factor of `group`."),
+    SCHEMA("givens_rotate", pGivensRotate, oGivensRotate,
+           "ParoQuant's rotation without a quantiser: y = x / rscale rotated by `stages` rounds of "
+           "Givens pairs, `parts` copies side by side ([M, parts * n]) in y's own dtype. For a weight "
+           "whose GEMM reads a 16-bit activation. `group` is the width a pair stays inside."),
+    SCHEMA("givens_dense_quant", pGivensDense, oGivensDense,
+           "ParoQuant's activation quantiser with the rotation as a dense per-group matrix: y = T (x / "
+           "rscale) for each of `parts` rotated copies, T the [128, 128] f16 matrix a (part, 128-column "
+           "group) that its Givens stages compose to, then the block-scaled quantiser `out` names "
+           "(\"i8\": scale amax / 127, round to nearest; \"fp8\": E4M3, amax / 448). q is [M, parts * n] "
+           "and scale [M, parts * n / group]; tdense is [parts * n, 128]. The same activation as "
+           "the sequential rotation, up to the f16 rounding of T."),
     SCHEMA("had_quant_act_fp8", pQuantActFp8, oQuantActFp8,
            "the same, with a `group`-wide Hadamard along K applied BEFORE the absmax. Pairs with "
            "an expert weight stored at dtype w4a8h, which carries the matching rotation and the "
@@ -2387,6 +2772,66 @@ static const RadOpSchema kSchemas[] = {
            "token order (with the shared arm folded when present) ARE the all-reduce's message, "
            "and the gated residual's write follows the reduction. Both wires at two ranks, the "
            "exact one at four."),
+    SCHEMA("pair_argmax", pPairArgmax, oPairArgmax,
+           "idx[m] = the id of the largest value among pairs[m, 0..n), each pair an int32 id in "
+           "the first f32 slot and its value in the second (row_topk's `pairs`, all-gathered): ties "
+           "to the lower id, a negative id skipped, -1 and -inf where nothing is valid. "
+           "row_topk_merge at R = 1, written one element a row at the output's own pitch."),
+    SCHEMA("norm_add_norm", pNormJoin, oNormAddNorm,
+           "t = rmsnorm(a) * w_a; x = x + t; y = rmsnorm(x) * w_y, over [M, n] rows; every value "
+           "the unfused rmsnorm, add, rmsnorm chain stores is rounded to the activation dtype at "
+           "the same point. A post-norm, the residual add and the next pre-norm (Gemma's "
+           "sandwich)."),
+    SCHEMA("norm_add_norm_route", pNormAddNormRoute, oNormAddNormRoute,
+           "norm_add_norm, then from the same rmsnorm of the x it writes r = rmsnorm(x) * w_r * "
+           "mult and the E4M3 codes q of rmsnorm(x) * w_e with an f32 scale qs per (row, `group` "
+           "columns): rmsnorm_quant_fp8's codes, taken over the bf16-rounded norm. A MoE layer's "
+           "router input and its experts' fp8 input, written by the attention join that already "
+           "holds the norm."),
+    SCHEMA("join_add_scale", pNormJoin, oJoinAddScale,
+           "x = (x + rmsnorm(rmsnorm(d) * w_d + rmsnorm(r) * w_r) * w_j) * s, over [M, n] rows, s "
+           "one element; and with w_n and y, y = rmsnorm(x) * w_n over the x written. Rounding "
+           "where the unfused chain rounds. Two arms' post-norms, their sum, its norm, the residual "
+           "add, a per-layer scalar and the next layer's input norm (Gemma 4's feed-forward "
+           "join)."),
+    SCHEMA("expert_scale", pExpertScale, oExpertScale,
+           "ew[t, k] = ew[t, k] * w_e[ids[t, k]] over [M, top_k], w_e an [n_expert] table, an id "
+           "outside it reading 0; one product rounded once, so the embed_lookup + mul pair's value "
+           "bit for bit. Gemma 4's per_expert_scale on the renormalised routing weights."),
+    SCHEMA("ln_mod", pLnMod, oLnMod,
+           "y = bf16(bf16(LN(x)) * bf16(1 + s[seq])): a layer norm with no gain or bias, then the "
+           "row's sequence's modulation row of `s`."),
+    SCHEMA("ln_mod_quant_fp8", pLnModQ, oLnModQ,
+           "gated 1: x = bf16(x + bf16(bf16(tanh(g[seq])) * y)) first; then z = ln_mod(x) and "
+           "(q, scale) = quant_act_fp8(z, group), z written when bound."),
+    SCHEMA("gate_add", pGenMn, oGateAdd,
+           "x = bf16(x + bf16(bf16(tanh(g[seq])) * y)): a residual through its sequence's gate."),
+    SCHEMA("timestep_embed", pTimestep, oTimestep,
+           "the sinusoidal timestep embedding, [cos | sin] of t' * exp(-ln(max_period) * i / (n/2))."),
+    SCHEMA("gather_rows2", pGenMn, oGather2,
+           "y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]."),
+    SCHEMA("lane_gather", pLane, oLaneGather, "y[cu[e] + k] = src[lane[e] * stride + k]."),
+    SCHEMA("lane_store", pLane, oLaneStore, "dst[l * stride + k] = src[k] for every lane listed."),
+    SCHEMA("randn_lanes", pLane, oRandnLanes,
+           "an image's first step: its lane's rows become its seed's normal stream."),
+    SCHEMA("flow_euler", pLane, oFlowEuler,
+           "one Euler step of a flow-matching sampler per entry that moves a lane."),
+    SCHEMA("chan_affine", pChanAffine, oGenUnary,
+           "a per-channel affine from two parameter lists of n values."),
+    SCHEMA("conv2d_nhwc", pConvNhwc, oConvNhwc,
+           "an image convolution, channels innermost, the sizes read off the operands."),
+    SCHEMA("l2norm_chan", pL2Norm, oL2Norm,
+           "unit-L2 per row, times sqrt(n), times gamma, then `act`: an image decoder's norm."),
+    SCHEMA("d2s_add", pSpaceDepth, oSpaceDepth, "an upsampling shortcut added in."),
+    SCHEMA("s2d_avg_add", pSpaceDepth, oSpaceDepth, "a downsampling shortcut added in."),
+    SCHEMA("to_rgba8", pGenMn, oGenUnary, "decoded pixels in [-1, 1] to bytes."),
+    SCHEMA("gelu_tanh", pGenMn, oGenUnary, "the tanh approximation of gelu."),
+    SCHEMA("scatter_add_rows", pGenMn, oScatterAdd, "x[idx[i]] += v[i]; a negative index adds nothing."),
+    SCHEMA("attn_prefix_self", pAttnPS, oAttnPS,
+           "attention over a paged prefix and the step's own rows, causal over the own rows or not. "
+           "`qk` \"i8\" with `k_i8` and `k_scale` selects the INT8 Q.K form: the own keys as quant_act_i8g "
+           "codes and scales at group head_dim, the query and the prefix keys quantised the same "
+           "way inside the op, the score product exact in integers and P.V as in the bf16 form."),
 };
 
 /* ================================================================================ constraints
@@ -2427,6 +2872,32 @@ static const RadConstraint cAttnDecodeH128Fp8[] = {
 static const RadConstraint cAttnDecodeH128Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Gemma 4 dense sliding window: head_dim 256, 2 queries per kv head, windowed decode
+ * (r4d_attn_paged_h256_gqa2.hip). window is a launch argument -- 1024 in the model, 0 = full
+ * attention -- so it is constrained on both sides like the drafter leg, not fixed. q_len <= 32 is
+ * the q_len*gqa <= 64 of the prose at gqa 2, and the bucket boundary that keeps prefill out. */
+static const RadConstraint cAttnDecodeH256Gqa2Fp8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
+};
+static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Gemma 4 dense sliding-window PREFILL (r4d_attn_paged_h256_gqa2.hip): the same geometry as the
+ * decode leg above, but no q_len bound -- it serves the prefill band (q_len > 32, the bucket the
+ * decode leg's C_LE leaves). window is a launch argument (1024 in the model) exactly as on the
+ * decode leg, so C_GE on both sides; the kernel's WIN bit masks the window and skips the below-
+ * window tiles. This was the band the decode-only leg left as a hole: a base-model prefill with no
+ * device kernel is fatal (spec §17 -- libref is an opt-in fallback the engine refuses by default). */
+static const RadConstraint cAttnPrefillH256Gqa2Fp8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
+};
+static const RadConstraint cAttnPrefillH256Gqa2Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* EIGHT QUERIES PER KV HEAD, at both head widths (r4d_attn_paged_gqa8.hip). q_len <= 8 is the
  * `q_len * gqa <= 64` of the prose at gqa 8, and the difference from the gqa6 leg's 10 is the whole
@@ -2469,6 +2940,42 @@ static const RadConstraint cAttnDecodeH256G4Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* The prefill pair at head_dim 64 (LFM2: 32 query heads over 8). There is no decode row at this
+ * width -- the split-KV kernel's lanes hold 128 or 256 columns -- so the query-tiled kernel serves
+ * every q_len. */
+static const RadConstraint cAttnPrefillH64G4Fp8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 64), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
+};
+static const RadConstraint cAttnPrefillH64G4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 64), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* THE WINDOWED KERNELS (r4d_attn_paged_window.hip): head_dim 256 and 512, 1/2/4/8 queries per KV
+ * head, ANY window, causal or not -- Gemma 4's sliding layers are h256/gqa2 with a 1024-token
+ * window, its full layers h512 at gqa 8 (TP1/TP2), 4 (TP4) or 2 (TP8). One kernel serves every
+ * q_len -- decode, verify and prefill, splitting the key range where there are too few tiles to
+ * fill the card -- so `q_len` carries no constraint and cuts no band. `causal` and `window` are
+ * runtime fields of the kernel; block_size is the kernel's (RAD_DERIVED): 16.
+ *
+ * h256 AT gqa 4 AND 8 TAKE A WINDOW ONLY (C_GE 1): their window-0 band is the gqa4 / gqa8 legs'
+ * above (Qwen3.5-0.8B, the routed 35B-A3B), which these rows leave to them. At h256/gqa2 the
+ * rows overlap the sliding leg's two bands and rank below it (R4D_PRIO_ATTN_WINDOW says why);
+ * every other geometry here is these rows' alone. */
+#define R4D_WIN_C(NAME, HD, G, KV, WMIN)                                                           \
+    static const RadConstraint NAME[] = {                                                          \
+        C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
+        C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
+    };
+R4D_WIN_C(cWinH256G1Bf16, 256, 1, "bf16", 0) R4D_WIN_C(cWinH256G1Fp8, 256, 1, "fp8_e4m3", 0)
+R4D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0) R4D_WIN_C(cWinH256G2Fp8, 256, 2, "fp8_e4m3", 0)
+R4D_WIN_C(cWinH256G4Bf16, 256, 4, "bf16", 1) R4D_WIN_C(cWinH256G4Fp8, 256, 4, "fp8_e4m3", 1)
+R4D_WIN_C(cWinH256G8Bf16, 256, 8, "bf16", 1) R4D_WIN_C(cWinH256G8Fp8, 256, 8, "fp8_e4m3", 1)
+R4D_WIN_C(cWinH512G1Bf16, 512, 1, "bf16", 0) R4D_WIN_C(cWinH512G1Fp8, 512, 1, "fp8_e4m3", 0)
+R4D_WIN_C(cWinH512G2Bf16, 512, 2, "bf16", 0) R4D_WIN_C(cWinH512G2Fp8, 512, 2, "fp8_e4m3", 0)
+R4D_WIN_C(cWinH512G4Bf16, 512, 4, "bf16", 0) R4D_WIN_C(cWinH512G4Fp8, 512, 4, "fp8_e4m3", 0)
+R4D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0) R4D_WIN_C(cWinH512G8Fp8, 512, 8, "fp8_e4m3", 0)
+#undef R4D_WIN_C
 /* TWELVE QUERIES PER KV HEAD, head_dim 256 (r4d_attn_paged_h256_gqa12.hip) -- Qwen3.8-Flash-Next's
  * QSA layers, 24 query heads over 2. `q_len <= 5` is the same `q_len * gqa <= 64` bound the two
  * ratios above state, and it is TIGHTER than the legal speculation depths: a verify of depth 7 is
@@ -2620,7 +3127,7 @@ static const RadConstraint cAttnDenseH512G4[] = {
 /* A head in a wave's registers with a rotary pair in one lane: head_dim a multiple of 32 up to
  * 1024. The shim refuses a rotary_dim whose half is not a multiple of 32 (neox) by name. */
 static const RadConstraint cQkNormRope[] = {
-    C_LE("head_dim", 1024), C_DIV("head_dim", 32),
+    C_LE("head_dim", 1024), C_DIV("head_dim", 2),
 };
 
 /* ---- gated delta net ----------------------------------------------------------------------- */
@@ -2726,6 +3233,15 @@ static const RadConstraint cArWht6[] = {
     C_EQ("world_size", 2), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 64),
     C_P2P,
 };
+/* The same two at `overlap` 1: the rows below whose launch defaults leave the CUs to compute. */
+static const RadConstraint cArExactLane[] = {
+    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"), C_EQ("overlap", 1),
+    C_P2P,
+};
+static const RadConstraint cArWht6Lane[] = {
+    C_EQ("world_size", 2), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 64),
+    C_EQ("overlap", 1), C_P2P,
+};
 /* DIV 32, not 96: the three-rank split is uneven in whole groups (r4d_rad_ar_twoshot_3rank_ti8). */
 static const RadConstraint cArTi8Ts3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
@@ -2746,6 +3262,21 @@ static const RadConstraint cDflashConv[] = {
 static const RadConstraint cDflashSelect[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_IN("dtype", "bf16"),
+};
+/* The sandwich-norm joins hold 24 elements a thread over a 256-thread block (n <= 6144), and the
+ * route form quantises in whole 128-column groups. pair_argmax takes any row; expert_scale's top_k
+ * is the router's, at most 64. */
+static const RadConstraint cNormJoin[] = {
+    C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cNormJoinRoute[] = {
+    C_GE("n", 128), C_LE("n", 6144), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cPairArgmax[] = {
+    C_GE("n", 1), C_IN("dtype", "f32 fp32"),
+};
+static const RadConstraint cExpertScale[] = {
+    C_GE("top_k", 1), C_LE("top_k", 64), C_GE("n_expert", 1), C_IN("dtype", "bf16"),
 };
 
 /* ---- the routed mixture of experts ----------------------------------------------------------
@@ -2890,6 +3421,19 @@ static const RadConstraint cGemmNtTiled[] = {
 static const RadConstraint cGemmNtW4[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w4a16"),
 };
+/* w5a16 serves any M: the dispatcher takes rows past 64 as chunks of 64. */
+static const RadConstraint cGemmNtW5[] = {
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w5a16"),
+};
+static const RadConstraint cGemmNtW4Asym[] = {
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w4a16_asym"),
+};
+static const RadConstraint cGemmNtW4A8I8[] = {
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w4a8i8_asym"),
+};
+static const RadConstraint cGemmNtW5A8I8[] = {
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w5a8i8"),
+};
 static const RadConstraint cGemmNtW2A8[] = {
     C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w2a8"),
 };
@@ -2952,6 +3496,11 @@ static const RadConstraint cQuantActFp8[] = {
  * that was rotated the same way. */
 static const RadConstraint cHadQuantActFp8[] = {
     C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+/* ParoQuant's dense rotation: the same whole-group rule (a rotation group cannot straddle a row's end),
+ * and `out` one of the two quantisers its epilogue has. */
+static const RadConstraint cGivensDense[] = {
+    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"), C_IN("out", "i8 fp8"),
 };
 
 /* The dtype is the INPUT's, and the input is already quantised -- so it is `fp8a8` and not `bf16`
@@ -3078,6 +3627,24 @@ static const RadConstraint cSampleChain[] = {
 
 static const RadConstraint cQuantActI8[] = {
     C_DIV("n", 16), C_IN("dtype", "bf16"),
+};
+/* `n DIV 16`: a k step of the fragment order is sixteen bytes of one row. The row is staged in LDS
+ * as bf16 for the cross-thread fragment store: `n <= 30720` is the 60 KiB the shims bound it to,
+ * stated here so a wider row is refused at selection, where the caller can keep the unfused chain,
+ * and not at its first launch. */
+static const RadConstraint cRmsNormQuantI8[] = {
+    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"),
+};
+/* head_dim 256 or 512: a workgroup is one head, a thread one channel. */
+static const RadConstraint cQkvNormRope[] = {
+    C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGeluMulQuantI8[] = {
+    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"),
+};
+/* x is the message, pushed as 16B words, and the row is staged in LDS for the fragment store. */
+static const RadConstraint cArRmsNormQuantI8[] = {
+    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
 };
 static const RadConstraint cHadQuantActI8[] = {
     C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
@@ -3339,6 +3906,19 @@ static const RadTunable tAr[] = {
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
 };
+/* THE SAME AXES WITH NARROW DEFAULTS, for a collective issued beside compute (`overlap` 1). The
+ * wide launch -- up to 24 blocks of 1024 threads, 768 waves pushing over the link and then
+ * spinning on peer flags -- is right when the all-reduce has the card to itself and wrong when a
+ * GEMM shares it: on Qwen-Image's two-rank pass the GEMMs that ran beside it took 1.45 to 2.1x
+ * their time alone, which ate the whole overlap. Eight blocks of 256 threads still keep the link
+ * busy, and the same picture went 13.8 -> 13.0 s at 2048^2, bit for bit the same; 8 x 512 and
+ * 24 x 256 were 13.4 and 13.5. */
+static const RadTunable tArLane[] = {
+  { "nblocks",  kArNblocks,  NELEM(kArNblocks),  8, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kArNthreads, NELEM(kArNthreads), 256, "threads per block" },
+  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
+};
 
 /* --------------------------------------------------------------------------------- row top-k
  * NCH is a REQUEST -- libr4d rounds the chunk width up to a multiple of eight columns -- so the
@@ -3381,6 +3961,7 @@ static const RadTunable tMv[] = {
  * cannot match a query that forgot to say what it wanted -- the same reasoning cSampleChain gives.
  * n_cand is bounded because the top-k's bitonic sort runs in LDS over a power-of-two padding. */
 static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
+static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
 static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
 /* Opaque byte rows, four at a time. The width constraint is the vectorised copy's
@@ -3402,6 +3983,9 @@ static const RadConstraint cPleGate[]   = { C_IN("dtype", "bf16"), C_GE("n", 1),
 static const RadConstraint cPleConv[]   = { C_IN("dtype", "bf16"), C_GE("width", 1),
                                             C_LE("width", 5), C_GE("dilation", 1),
                                             C_LE("dilation", 4) };
+/* The same kernel undilated: the window is width-1 deep, and the taps are held in registers. */
+static const RadConstraint cCausalConv[] = { C_IN("dtype", "bf16"), C_GE("width", 2),
+                                             C_LE("width", 8) };
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 static const RadConstraint cKvStoreFp8[] = { C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3") };
 static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
@@ -3443,6 +4027,33 @@ static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtyp
 /* No axes: one implementation with nothing to tune. The core appends no choices and the kernel
  * reads no tuned key. */
 #define NOTUNE nullptr, 0, nullptr
+
+/* ---- image generation ------------------------------------------------------------------- */
+/* Rows read 16 bytes at a time, so the widths are whole eights. */
+static const RadConstraint cGenRows8[] = { C_IN("dtype", "bf16"), C_DIV("n", 8) };
+static const RadConstraint cGenBf16[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cLnModQ[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
+                                         C_EQ("group", 128) };
+/* The lane copies move 32-bit words, so any row of whole words: bf16 latents and an f32 mask. */
+static const RadConstraint cGenLanes[] = { C_IN("dtype", "bf16 f32") };
+/* The two lists are kernel arguments, 64 floats each at most (r4d_gen.hip). */
+static const RadConstraint cGenAffine[] = { C_IN("dtype", "bf16"), C_LE("n", 64) };
+static const RadConstraint cGenTimestep[] = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
+/* The paged prefix at libr4d's block of 16, both caches bf16, up to eight query heads a KV head
+ * (the shim takes 1, 2, 4 and 8). */
+static const RadConstraint cAttnPrefixSelf[] = {
+    C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
+    C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH128[] = {
+    C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH768[] = {
+    C_EQ("head_dim", 768), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH1152[] = {
+    C_EQ("head_dim", 1152), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
 
 static const RadKernelInfo kKernels[] = {
 /* ---------------------------------- the small model ops (r4d_model_bf16.hip) ----------------
@@ -3489,6 +4100,15 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cPleConv), NOTUNE,
   nullptr, nullptr, r4d_rad_ple_conv, nullptr, nullptr, nullptr,
+  nullptr, nullptr },
+
+{ "causal_conv1d_bf16", "causal_conv1d", "conv",
+  "depthwise causal conv with no activation (ple_conv's kernel); one thread a channel",
+  "width 2 to 8, undilated",
+  "bf16 activations, weights and conv state; i32 cu, slots, has_init and num_accepted",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cCausalConv), NOTUNE,
+  nullptr, nullptr, r4d_rad_causal_conv1d, nullptr, nullptr, nullptr,
   nullptr, nullptr },
 
 { "ngram_ids_i32", "ngram_ids", "vocab",
@@ -3580,9 +4200,10 @@ static const RadKernelInfo kKernels[] = {
 
 { "qk_norm_rope_bf16", "qk_norm_rope", "attn",
   "per-head RMS norm of q and k (and optionally v, unit gain) with rotary on q and k, in place",
-  "head_dim a multiple of 32 up to 1024, neox (rotary_dim / 2 a multiple of 32), gptj, or "
-  "blocks (sections of 16 or a multiple of 32 pairs, each starting on a 32-channel slice); one "
-  "workgroup a token and a wave a head, sin/cos computed once for all its heads",
+  "head_dim up to 1024, a multiple of 32 for neox (rotary_dim / 2 a multiple of 32) and gptj; "
+  "blocks at any even head_dim and section size (sections of 16 or a multiple of 32 pairs, each "
+  "on a 32-channel slice, in registers; others a lane a pair); one workgroup a token and a wave "
+  "a head, sin/cos computed once for all its heads",
   "bf16 qkv and gains, i32 positions, f32 arithmetic, the norm rounded before the rotation",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cQkNormRope), NOTUNE,
@@ -3666,6 +4287,15 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_rmsnorm, nullptr, nullptr, nullptr,
   r4d_shape_rmsnorm },
 
+{ "rmsnorm_p_bf16", "rmsnorm_p", "norm",
+  "weightless root-mean-square norm (no gain), two passes over the row",
+  "any n; the sum of squares accumulates in f32 and only the store narrows",
+  "bf16 x / y, fp32 reduction",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_rmsnorm_p, nullptr, nullptr, nullptr,
+  r4d_shape_unary },
+
 { "layernorm_bf16", "layernorm", "norm",
   "layer norm with a gain and an optional bias, two passes over the row",
   "any n; mean and variance accumulate in f32 and only the store narrows",
@@ -3683,6 +4313,15 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGridEmbed), NOTUNE,
   nullptr, nullptr, r4d_rad_grid_embed, nullptr, nullptr, nullptr,
   r4d_shape_grid_embed, nullptr, nullptr, r4d_rad_grid_embed_describe },
+
+{ "grid_embed_aa_bf16", "grid_embed_aa", "elem",
+  "a learned position grid resampled as torch's antialiased bilinear and added in (SigLIP2)",
+  "side up to 1024, any n; coord [4, M] dense; one workgroup a row, its taps in LDS",
+  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGridEmbed), NOTUNE,
+  nullptr, nullptr, r4d_rad_grid_embed_aa, nullptr, nullptr, nullptr,
+  r4d_shape_grid_embed, nullptr, nullptr, r4d_rad_grid_embed_aa_describe },
 
 { "gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
   "biased GEMM C = res + act(A @ W^T + bias): eight waves over an LDS-staged 64-deep K tile, "
@@ -3739,6 +4378,33 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_sigmoid, nullptr, nullptr, nullptr,
   r4d_shape_unary },
 
+{ "logit_softcap_bf16", "logit_softcap", "elem",
+   "cap * tanh(x / cap), the final-logit softcap, a row spread over up to 64 blocks",
+   "any extent; contiguous in and out",
+   "bf16 in and out, fp32 arithmetic",
+   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+   ROW(cBf16Row), NOTUNE,
+   nullptr, nullptr, r4d_rad_logit_softcap, nullptr, nullptr, nullptr,
+   r4d_shape_unary },
+
+{ "logit_softcap_f32", "logit_softcap", "elem",
+   "cap * tanh(x / cap), the final-logit softcap, a row spread over up to 64 blocks",
+   "any extent; contiguous in and out",
+   "f32 in and out — the 1.3.0 sampling chain carries the logits as f32 from the gemm",
+   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+   ROW(cF32Row), NOTUNE,
+   nullptr, nullptr, r4d_rad_logit_softcap, nullptr, nullptr, nullptr,
+   r4d_shape_unary },
+
+{ "scale_bf16", "scale", "elem",
+   "x * s, s a [1] weight broadcast over the whole extent, grid-strided",
+   "any extent; contiguous in and out",
+   "bf16 in and out, fp32 arithmetic, s f32 or bf16",
+   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+   ROW(cBf16Row), NOTUNE,
+   nullptr, nullptr, r4d_rad_scale, nullptr, nullptr, nullptr,
+   r4d_shape_scale },
+
 { "silu_mul_bf16", "silu_mul", "elem",
   "silu-gated product over a fused [M, 2n] gate_up",
   "any n; the gate is the first half",
@@ -3746,6 +4412,15 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r4d_rad_silu_mul, nullptr, nullptr, nullptr,
+  r4d_shape_silu_mul },
+
+{ "gelu_mul_bf16", "gelu_mul", "elem",
+  "gelu-gated product over a fused [M, 2n] gate_up",
+  "any n; the gate is the first half",
+  "bf16 in and out, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_gelu_mul, nullptr, nullptr, nullptr,
   r4d_shape_silu_mul },
 
 { "rope_bf16", "rope", "attn",
@@ -4021,6 +4696,48 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr,
   r4d_shape_attn_paged },
 
+{ "attn_prefill_h256_gqa2_fp8kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 2 queries per kv head, paged block 16, varlen, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256Gqa2Fp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa2_fp8, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_prefill_h256_gqa2_bf16kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 2 queries per kv head, paged block 16, varlen, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256Gqa2Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa2_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h256_gqa2_fp8kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / verify)",
+  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256Gqa2Fp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_fp8, r4d_rad_attn_decode_h256_gqa2_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h256_gqa2_bf16kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / verify)",
+  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256Gqa2Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_bf16, r4d_rad_attn_decode_h256_gqa2_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+
 { "attn_prefill_h256_gqa8_fp8kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
   "head_dim 256, 8 queries per kv head, paged block 16, varlen",
@@ -4096,6 +4813,56 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_attn_decode_h256_gqa4_bf16, r4d_rad_attn_decode_h256_gqa4_scratch,
   nullptr, nullptr,
   r4d_shape_attn_paged },
+
+{ "attn_prefill_h64_gqa4_fp8kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 64, 4 queries per kv head, paged block 16, varlen",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH64G4Fp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h64_gqa4_fp8, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_prefill_h64_gqa4_bf16kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 64, 4 queries per kv head, paged block 16, varlen",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH64G4Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h64_gqa4_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+/* The windowed kernels (r4d_attn_paged_window.hip), under attn_paged and, the same launches with
+ * the same constraints, under attn_paged_qrow. The qrow rows carry no opd_shape: libref has no row
+ * for that op, so there is no oracle to run them against, and tests/r4d_emu's attention cases
+ * already take q as a pitched slice of a wider row. */
+#define R4D_WIN_ROW(HD, G, KVN, KVS, C, KVDOC)                                                    \
+{ "attn_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                   \
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",        \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_WINDOW,                                                         \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r4d_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r4d_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr,                                                                                \
+  r4d_shape_attn_paged },                                                                          \
+{ "attn_qrow_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow", "attn",                                \
+  "paged attention reading q at its own row pitch, any window, causal or not",                    \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                        \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r4d_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r4d_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr, nullptr },
+#define R4D_WIN_PAIR(HD, GQ)                                                                       \
+    R4D_WIN_ROW(HD, GQ, bf16kv, bf16, cWinH##HD##G##GQ##Bf16, "bf16")                              \
+    R4D_WIN_ROW(HD, GQ, fp8kv, fp8, cWinH##HD##G##GQ##Fp8, "fp8-e4m3 (per-(seq,head) descales)")
+R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256, 8)
+R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512, 8)
+#undef R4D_WIN_PAIR
+#undef R4D_WIN_ROW
 
 { "attn_prefill_h256_gqa12_fp8kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
@@ -4533,6 +5300,27 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
+/* The two above at `overlap` 1: the same entry points and the same arithmetic, a launch that
+ * leaves the CUs to the compute running beside it (tArLane). */
+{ "ar_oneshot_2rank_exact_lane", "all_reduce", "ar",
+  "all-reduce (sum), one-shot push over P2P IPC scratch, narrow launch beside compute",
+  "exactly 2 ranks, peer-accessible, overlap 1; scratch sized by the full message; cudagraph-safe",
+  "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks and to the wide row",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT + 1,
+  ROW(cArExactLane), ROW(tArLane), nullptr,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr,
+  r4d_shape_all_reduce },
+
+{ "ar_oneshot_2rank_wht6_lane", "all_reduce", "ar",
+  "all-reduce (sum) with a Walsh-Hadamard-rotated 6-bit wire payload -- lossy; narrow launch "
+  "beside compute",
+  "exactly 2 ranks, peer-accessible, overlap 1; groups of 64 elements; cudagraph-safe",
+  "bf16 / fp16 payload, 6 bits + bf16 scale per group on the wire, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT + 1,
+  ROW(cArWht6Lane), ROW(tArLane), nullptr,
+  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_wht6, nullptr, nullptr, nullptr,
+  r4d_shape_all_reduce },
+
 { "ar_gather_3rank", "all_gather", "ar",
   "all-gather, one-shot push over P2P IPC scratch, the wide family's per-block handshake",
   "exactly 3 ranks, all peer-accessible; y is [3 * numel] with rank r's input at r * numel, or "
@@ -4635,6 +5423,53 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGemmNtW4), ROW(tGemmSkinny), r4d_tune_valid_gemm,
   nullptr, nullptr, r4d_rad_gemm_w4a16_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
   nullptr, r4d_rad_unrelayout_w4 },
+
+{ "gemm_w5a16_nt_m64", "gemm_nt_q", "gemm",
+  "skinny GEMM with a 5-bit asymmetric weight (ParoQuant int5), 16x16x16 f16 WMMA, split-K reduced "
+  "in LDS; rows past 64 in chunks of 64, a partitioned weight (pb1/pb2) one launch a part",
+  "N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order, a nibble "
+  "plane then a fifth-bit plane",
+  "f16 A (parts side by side), 5-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 "
+  "accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
+  ROW(cGemmNtW5), ROW(tGemmSkinny), r4d_tune_valid_gemm,
+  nullptr, nullptr, r4d_rad_gemm_w5a16_m64, nullptr, r4d_rad_layout_w5, r4d_rad_relayout_w5,
+  nullptr, r4d_rad_unrelayout_w5 },
+
+{ "gemm_w4a16_asym_nt_m64", "gemm_nt_q", "gemm",
+  "skinny GEMM with a 4-bit ASYMMETRIC weight (z-lab's ParoQuant int4), the 5-bit row's kernel with "
+  "no fifth-bit plane; rows past 64 in chunks of 64, a partitioned weight (pb1/pb2) one launch a part",
+  "N a multiple of 16; K divisible by SK*128; weight pre-permuted into fragment order, unsigned nibbles",
+  "f16 A (parts side by side), 4-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 "
+  "accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
+  ROW(cGemmNtW4Asym), ROW(tGemmSkinny), r4d_tune_valid_gemm,
+  nullptr, nullptr, r4d_rad_gemm_w4a16asym_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4,
+  nullptr, r4d_rad_unrelayout_w4 },
+
+{ "gemm_w4a8i8_tiled", "gemm_nt_q", "gemm",
+  "the 4-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (z-lab's ParoQuant int4): "
+  "int8 WMMA over (code - zero), the weight and activation scales folded per 128 of K",
+  "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the "
+  "f16 kernel's fragment order; a partitioned weight (pb1/pb2) one launch a part",
+  "I8 A (parts side by side) with an f32 scale per (row, part, 128), 4-bit W with an f16 scale and "
+  "integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
+  ROW(cGemmNtW4A8I8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_w4a8i8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch,
+  r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4 },
+
+{ "gemm_w5a8i8_tiled", "gemm_nt_q", "gemm",
+  "the 5-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (ParoQuant int5): int8 "
+  "WMMA over (code - zero), the weight and activation scales folded per 128 of K",
+  "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the "
+  "int5 kernel's two planes (nibbles, then fifth bits); a partitioned weight (pb1/pb2) one launch a part",
+  "I8 A (parts side by side) with an f32 scale per (row, part, 128), 5-bit W with an f16 scale and "
+  "integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
+  ROW(cGemmNtW5A8I8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_w5a8i8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch,
+  r4d_rad_layout_w5, r4d_rad_relayout_w5, nullptr, r4d_rad_unrelayout_w5 },
 
 { "gemm_w8a16_nt_m64", "gemm_nt_q", "gemm",
   "skinny GEMM with an 8-bit weight, 16x16x16 WMMA, split-K reduced in LDS",
@@ -5115,6 +5950,29 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_had_quant_act_fp8, nullptr, nullptr, nullptr,
   r4d_shape_quant_act_fp8, nullptr, nullptr, r4d_rad_had_quant_act_fp8_describe },
 
+{ "givens_dense_quant", "givens_dense_quant", "quant",
+  "ParoQuant's rotation as a dense 128 x 128 f16 matrix a (part, group) on the matrix cores, then "
+  "per-(row, 128-column) symmetric quantisation to int8 or E4M3, once for each rotated part",
+  "n a multiple of 128 and group 128; the matrices are the weight, composed from the givens tables at "
+  "convert time",
+  "bf16 in, int8 or E4M3 out in PLAIN ROW-MAJOR order, parts side by side, with an f32 scale (amax/127 "
+  "or amax/448) per (row, part, 128 columns); f16 matrices and f32 channel scales",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGivensDense), NOTUNE,
+  nullptr, nullptr, r4d_rad_givens_dense_quant, nullptr, r4d_rad_layout_gdense, r4d_rad_relayout_gdense,
+  nullptr, nullptr, nullptr, r4d_rad_givens_dense_quant_describe },
+
+{ "givens_rotate", "givens_rotate", "quant",
+  "the channel scale and ParoQuant's Givens rotations, once for each rotated part, to f16",
+  "n a multiple of 128 and group 128: a rotation group cannot straddle the end of a row",
+  "bf16 in, f16 out, parts side by side; the tables are the weight's int32 pairs, f32 angles and "
+  "f32 channel scales",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHadQuantActFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_givens_rotate, nullptr, r4d_rad_layout_givens_pairs,
+  r4d_rad_relayout_givens_pairs, nullptr, r4d_rad_unrelayout_givens_pairs, nullptr,
+  r4d_rad_givens_rotate_describe },
+
 { "quant_act_i8g", "quant_act_i8g", "quant",
   "per-(row, 128-column) symmetric int8 quantisation of a bf16 activation",
   "quant_act_fp8's: n a multiple of 4, group 128, a ragged last group written zero-padded",
@@ -5337,6 +6195,51 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_quant_act_i8, nullptr, nullptr, nullptr,
   r4d_shape_quant_act_i8 , nullptr, nullptr, r4d_rad_quant_act_i8_describe },
 
+{ "rmsnorm_quant_i8", "rmsnorm_quant_i8", "quant",
+  "RMS norm and quant_act_i8's quantiser in one pass over the row; optionally the residual "
+  "junction in front of it -- a post-norm on x, the add into the residual and a scalar on the sum",
+  "n a multiple of 16 and n*2 bytes within LDS; one workgroup per row at rmsnorm_bf16's width; "
+  "the gains f32 or bf16, read off the operand; w_post and scalar need the residual",
+  "bf16 in, int8 out in the w4a8 GEMM's fragment order with an f32 per-row scale, optional bf16 "
+  "out; every stored intermediate rounded to bf16 as the unfused chain stores it",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cRmsNormQuantI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_rmsnorm_quant_i8, nullptr, nullptr, nullptr,
+  nullptr, nullptr, nullptr, r4d_rad_rmsnorm_quant_i8_describe },
+
+{ "qkv_norm_rope_bf16", "qkv_norm_rope", "attn",
+  "per-head RMS norms of separate q and k projections, the weightless norm of v (or of the raw k), "
+  "and the rotary of q and k, in place, in one dispatch",
+  "head_dim 256 or 512; neox, `rotary` or `head` ladder, one position component, no YaRN; one "
+  "workgroup a (token, head), a thread a channel",
+  "bf16 q/k/v and gains (or f32 gains), i32 positions; byte-identical to rmsnorm_p + rmsnorm x2 + "
+  "rope x2, each norm taken by its standalone kernel's partition",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cQkvNormRope), NOTUNE,
+  nullptr, nullptr, r4d_rad_qkv_norm_rope, nullptr, nullptr, nullptr,
+  nullptr, nullptr, nullptr, r4d_rad_qkv_norm_rope_describe },
+
+{ "gelu_mul_quant_i8", "gelu_mul_quant_i8", "quant",
+  "gelu(gate) * up, the tanh form, and quant_act_i8's quantiser in one pass over the row",
+  "n a multiple of 16 and n*2 bytes within LDS; one workgroup per row",
+  "bf16 gate_up in, int8 out in the w4a8 GEMM's fragment order with an f32 per-row scale, optional "
+  "bf16 out; the codes taken over the bf16-rounded product",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGeluMulQuantI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gelu_mul_quant_i8, nullptr, nullptr, nullptr,
+  nullptr, nullptr, nullptr, r4d_rad_gelu_mul_quant_i8_describe },
+
+{ "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8", "quant",
+  "the two-rank exact all-reduce and the junction after it -- post-norm of the reduced sum, residual "
+  "add, scalar, RMS norm and quant_act_i8's quantiser -- in one kernel",
+  "exactly 2 ranks; n a multiple of 16, x unpitched (it is the message); one block a row; exact wire",
+  "bf16 in, int8 out in the w4a8 GEMM's fragment order with an f32 per-row scale; the reduced sum "
+  "rounded to bf16 as the standalone exact all-reduce stores it",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArRmsNormQuantI8), ROW(tAr), nullptr,
+  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8, nullptr, nullptr, nullptr,
+  nullptr },
+
 { "had_quant_act_i8", "had_quant_act_i8", "quant",
   "block Hadamard along K then per-row symmetric int8 quantisation; the rotation is what makes "
   "int8 activations usable at all: unrotated, the per-row absmax is set by a few outlier channels "
@@ -5557,6 +6460,243 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_dflash_select, nullptr, nullptr, nullptr,
   r4d_shape_dflash_select },
 
+/* pair_argmax, the sandwich-norm joins and expert_scale. NO opd_shape on the joins and
+ * expert_scale: libref has no row for them (see their schemas), so there is no oracle to run them
+ * against; tests/r4d_emu runs these kernels' source on the host and holds them to the chain they
+ * replace, bit for bit. pair_argmax is described as libref describes it, so rad-kbench runs it
+ * against the oracle. */
+{ "pair_argmax_f32", "pair_argmax", "select",
+  "the top-1 of a row of (id, value) pairs, ties to the lower id, negative ids skipped",
+  "any M and n; one wave a row; the outputs one element a row at their own pitch",
+  "f32 pairs (int32 id bits, f32 value), i32 idx, f32 val",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cPairArgmax), NOTUNE,
+  nullptr, nullptr, r4d_rad_pair_argmax_f32, nullptr, nullptr, nullptr,
+  r4d_shape_pair_argmax },
+
+{ "norm_add_norm_bf16", "norm_add_norm", "norm",
+  "post-norm, residual add, next pre-norm: one block a row, rounding where the chain rounds",
+  "n <= 6144, any M, row pitches honoured",
+  "bf16 activations, f32 gains",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cNormJoin), NOTUNE,
+  nullptr, nullptr, r4d_rad_norm_add_norm_bf16, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "norm_add_norm_route_bf16", "norm_add_norm_route", "norm",
+  "norm_add_norm, and the routed arm's router input and fp8 expert input from the same norm",
+  "n <= 6144 in whole 128-column groups, any M, row pitches honoured",
+  "bf16 activations, f32 gains; E4M3 codes with an f32 scale a 128 columns",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cNormJoinRoute), NOTUNE,
+  nullptr, nullptr, r4d_rad_norm_add_norm_route_bf16, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "join_add_scale_bf16", "join_add_scale", "norm",
+  "two arms' post-norms, sum, norm, residual add, layer scalar: one block a row",
+  "n <= 6144, any M, row pitches honoured",
+  "bf16 activations, f32 gains, bf16 scalar",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cNormJoin), NOTUNE,
+  nullptr, nullptr, r4d_rad_join_add_scale_bf16, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "expert_scale_bf16", "expert_scale", "moe",
+  "routing weight times its expert's scale, in place: one thread an element",
+  "any M, top_k <= 64, row pitches honoured",
+  "i32 ids, bf16 table and weights",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cExpertScale), NOTUNE,
+  nullptr, nullptr, r4d_rad_expert_scale_bf16, nullptr, nullptr, nullptr,
+  nullptr },
+{ "attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
+  "attention over a paged prefix and the pass's own rows, causal over the own rows or not",
+  "head_dim 128, 1/2/4/8 query heads a KV head, a flat grid over the sequences' query blocks; "
+  "the int8 Q.K form (k_i8 / k_scale) at 1 only",
+  "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cAttnPrefixSelf), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefix_self, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_dense_h128_bf16", "attn_dense", "attn",
+  "dense varlen attention over cu_seqlens, causal or bidirectional",
+  "head_dim 128, 1/2/4/8 query heads a KV head",
+  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cAttnDenseH128), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_dense_h128, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_dense_h768_bf16", "attn_dense", "attn",
+  "one 768-wide head over every row of a segment: an image encoder's mid-block attention",
+  "head_dim 768 split across eight waves, 16 queries a workgroup",
+  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cAttnDenseH768), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_dense_wide, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_dense_h1152_bf16", "attn_dense", "attn",
+  "one 1152-wide head over every row of a segment: an image decoder's mid-block attention",
+  "head_dim 1152 split across eight waves, 16 queries a workgroup",
+  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cAttnDenseH1152), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_dense_wide, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "ln_mod_quant_fp8_bf16", "ln_mod_quant_fp8", "norm",
+  "gate_add, ln_mod and quant_act_fp8 in one pass: a workgroup a row",
+  "any M, n a multiple of 128 up to 8192, group 128",
+  "bf16 in, E4M3 codes with f32 scales out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLnModQ), NOTUNE,
+  nullptr, nullptr, r4d_rad_ln_mod_quant_fp8, nullptr, nullptr, nullptr,
+  nullptr },
+{ "ln_mod_bf16", "ln_mod", "norm",
+  "gainless layer norm times (1 + a sequence's scale row): a workgroup a row",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_ln_mod, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "gate_add_bf16", "gate_add", "elem",
+  "x += tanh(gate row) * y, the reference's three roundings",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gate_add, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "timestep_embed_bf16", "timestep_embed", "elem",
+  "sinusoidal timestep embedding, f32 angles",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenTimestep), NOTUNE,
+  nullptr, nullptr, r4d_rad_timestep_embed, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "gather_rows2_bf16", "gather_rows2", "elem",
+  "rows from two sources by a signed index",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gather_rows2, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "lane_gather_w32", "lane_gather", "elem",
+  "each entry's rows out of its lane",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenLanes), NOTUNE,
+  nullptr, nullptr, r4d_rad_lane_gather, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "lane_store_w32", "lane_store", "elem",
+  "one source's rows into several lanes",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenLanes), NOTUNE,
+  nullptr, nullptr, r4d_rad_lane_store, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "randn_lanes_bf16", "randn_lanes", "elem",
+  "a lane's rows from its seed's Philox normal stream",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_randn_lanes, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "flow_euler_bf16", "flow_euler", "elem",
+  "a flow-matching Euler step with guidance, preview and repaint",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_flow_euler, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "chan_affine_bf16", "chan_affine", "elem",
+  "a per-channel affine from parameter lists",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenAffine), NOTUNE,
+  nullptr, nullptr, r4d_rad_chan_affine, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "l2norm_chan_bf16", "l2norm_chan", "norm",
+  "unit-L2 channel norm, scaled, optional silu: a wave a pixel",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_l2norm_chan, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "d2s_add_bf16", "d2s_add", "elem",
+  "an upsampling shortcut added in",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_d2s_add, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "s2d_avg_add_bf16", "s2d_avg_add", "elem",
+  "a downsampling shortcut added in",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_s2d_avg_add, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "to_rgba8_bf16", "to_rgba8", "elem",
+  "decoded pixels to bytes",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_to_rgba8, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "gelu_tanh_bf16", "gelu_tanh", "elem",
+  "tanh gelu",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gelu_tanh, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "scatter_add_rows_bf16", "scatter_add_rows", "elem",
+  "x[idx[i]] += v[i]",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_scatter_add_rows, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
+  "an image convolution as an implicit GEMM over (tap, cin), the weight stored tap-major",
+  "128 pixels x 64 or 128 output channels a block, 64 K a stage; cin % 8 != 0 takes a direct kernel",
+  "bf16 image, weight and bias, fp32 accumulate, one rounding",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_conv2d_nhwc, nullptr, r4d_rad_layout_conv_tap, r4d_rad_relayout_conv_tap,
+  nullptr, r4d_rad_unrelayout_conv_tap },
 };
 
 /* ================================================================================== the exports */
@@ -5695,6 +6835,23 @@ extern "C" int rad_kernel_concurrent(int i) {
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
     return 1;
+}
+
+/* WHICH ROWS ARE COLLECTIVES (rad_abi.h): every row whose instance its init builds with the
+ * exchange buffers, peer flags and handshake of the all-reduce family -- the standalone all-reduces
+ * and gathers, and the norms and hc writes with one folded in -- and each one's `_host` twin, which
+ * exchanges through the pinned mailbox instead. Keyed on the init because that is what makes a row
+ * one: a kernel that reduces across ranks cannot run without the instance only these build. */
+extern "C" int rad_kernel_collective(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k || !k->init) return 0;
+    const bool coll = host_init_for(k->init) != nullptr || k->init == r4d_rad_ar_host_init ||
+                      k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init;
+    if (!coll) return 0;
+    /* The two-rank hc writes end the engine's link hold themselves, through `link_gate`, as soon as
+     * the peer's push has landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
+     * to the engine. */
+    return (k->launch == r4d_rad_ar_hc_write || k->launch == r4d_rad_ar_gather_hc_write) ? 2 : 1;
 }
 
 /* ------------------------------------------------------------------------ tuned config access
