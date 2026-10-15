@@ -1079,7 +1079,7 @@ states nothing for it. `hops` is a caller's request for one or the other (1 or 2
 and ignores it, and no libr4d row reads it. Every all-reduce kernel serves `y` absent, in place.
 `overlap` 1 says the caller issues the collective on its second lane, beside compute: libr4d then
 serves it with rows whose launch is narrow (8 blocks of 256 threads at two ranks, 4 of 1024 for
-the four-rank tiered-int8 two-shot), which compute
+the four-rank two-shots, exact and tiered-int8), which compute
 the same bits and leave the CUs to the kernels running beside them; libref ignores it.
 
 libr4d serves these at **2, 3, 4 and 8 ranks**. Two ranks have their own kernels (one flag word a
