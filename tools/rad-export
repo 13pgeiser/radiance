@@ -405,6 +405,7 @@ def main():
     stem = os.path.basename(src)
     if re.fullmatch(r"(adapter|merged|lora|model|final|checkpoint[-_].*)", stem, re.I):
         stem = os.path.basename(os.path.dirname(src)) + "-" + stem       # run-checkpoint-123, not checkpoint-123
+    stem = re.sub(r"[-_](adapter|merged|lora)(-16bit)?$", "", stem, flags=re.I) or stem   # what it was, not the .rad
     out = os.path.abspath(a.out) if a.out else os.path.join(
         os.path.expanduser(cfg["out_dir"]) if cfg.get("out_dir") else os.path.dirname(src), stem + ".rad")
     os.makedirs(os.path.dirname(out), exist_ok=True)
