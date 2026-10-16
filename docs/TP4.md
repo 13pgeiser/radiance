@@ -1,0 +1,129 @@
+# Four ranks on a PCIe fabric: what pays, what doesn't, and how to tell
+
+A measured map of every TP4 lever tried on 4×R9700 (PCIe P2P, no NVLink),
+with the receipt that decided each one — for anyone attacking the same
+terrain on a different card or fabric. The shipped combination here is
+span (#78) + the link-hold release (#94) + the four-rank harness (#93);
+everything else in the table is either reverted or still open.
+All numbers: paired within-session windows, bar ≥0.5% + sign test, geometry
+`--prefill-span 2 --tp-wire wht6 --placement all_vram` iq4r MoE unless stated.
+Every "dead" row is a *measured* dead — the mechanism, not a guess.
+
+## The table
+
+| # | Element | What we tried | Result (measured) | Status / PR |
+|---|---------|--------------|-------------------|-------------|
+| 1 | `--prefill-span 2` (upstream **#78**) | overlap the two half-chunk all-reduces with compute via ti8 lane rows; needed `I=2048` + `all_vram` (placement flips its sign!) | +5…11% pp span-on under `all_vram`; repro of upstream's numbers | **SHIPPED**; receipts posted on #78 |
+| 2 | **R2** = `ar_*_4rank` link-hold release (kernel gate `link_gate/early/gate_ctr`) | 4-rank rows answered "keep holding" → all yielding DMA (stager copies, expert prefetch) idled behind every collective; wire the self-release like the 2-rank rows do | **−3.66% c8 when removed** (W16, 2 rounds, per-req agrees) — the whole R-suite carrier | **SHIPPED**, PR **#94** with the number |
+| 3 | **R6** 4-rank selftest harness | shipped TP4 width had zero test coverage; wide-collective + fused-write cases at world 4 (+fixed gather oracle indexing, f6a7123) | test-only; it's what lets anything else be proven at TP4 | **SHIPPED**, PR **#93** (merge recommended) |
+| 4 | **R1** MoE FK four-class band (20→80) | widen expert-GEMM fast band for mixed-class tiles | **inert for W4=4 (iq4r)** — cap only bites 3-bit formats; TP2: provable no-op | REVERTED; PR **#95 closed** in favor of upstream #79 |
+| 5 | **R3** fused AR+hc_write prefill rows (`wire==1` band) | fuse residual write into exact-wire AR epilogue | **0 selections** in 121k-line debug-graph boot (wht6 → lossy band; fused row is exact-only); removing whole suite = noise | REVERTED; PR **#96 closed** w/ receipts |
+| 6 | **W15** MoE per-class grid split | give lossy/exact class tiles their own launch grids | **non-constructible**: "a run's class is not a property of `blockIdx.y`" — all y-siblings of a (tile,run) serve one run | DEAD; survives as `R4D_PERFMOE4` selftest arm + mixed-class cases |
+| 7 | **W17/#100** ti8 fused two-shot + hc_write (`ar_twoshot_hc_write_4rank_ti8`) | delete the standalone hc_write launches from the lossy decode/verify band (new `ti8 1` key, M=26..max_tok) | byte-for-bit ✅ on GPU; row selected ✅; **c8 −0.43%, c16 sign-split — no win**. Launches are cheap here (~4µs floor); epilogue serializes behind AR spin | PR **#100** open, honest-null description; MTP-head declare finding inside |
+| 8 | **W18** AR grid 16→32→64 blocks (`R4D_AR_NB_DESIGN`) | hypothesis: 16-block design starves the P2P link | **GB/s FALLS with blocks**: M=2048 34.5→33.7→31.4; M=128 18.4→12.4→7.4. Handshake-bound, not launch-starved | DEAD rungs (images kept); microbench killed it in 3 min |
+| 9 | exact wire (`--tp-wire exact`) vs wht6 | exact AR everywhere incl. fused rows | loses −7.6…−8.3% at span-off to wht6; 128 KiB wire floor proven; exact only lives at T≤25 decode | rejected; upstream informed |
+| 10 | F1 rank-load balancer | rebalance shard columns to equalize rank work | ~+1.3% at 64K only; **bit-changing output** | not shipped (bit-identity beats 1.3%) |
+| 11 | step-graph capture (launch overhead) | replay decode passes as HIP graphs (`isa/graphrate.hip` arms) | trunk submit = **backpressure** (device-bound; host hidden) → capture irrelevant for trunk; draft-pass gap real but hidden by other requests at c8+ | closed for trunk; draft-loop variant unmeasured (pays only at c1/c2) |
+| 12 | **W19** clean lane | revert R1+R3, keep R2+R6, re-gate | **parity** (c8 +0.45%, c16 −0.08%, noise band) → deletions cost nothing | **SHIPPED = prod** |
+| 13 | **W20** ti8 gather (`ar_gather_hc_write_4rank` + ti8 wire) | MoE gather is the last 2 B/elem collective (49 sites, `wire==0`); halve its bytes like the AR rows | **open**; expect 2–4% pp, decode untouched (under floor) | not yet built |
+| 14 | codec inner-loop (the "22%") | ti8 moves ½ the bytes of exact in ~0.65× the time — fold/push not free; `--perfar` proved 34.5 vs 37.9 GB/s | phase-split probes (encode / P2P-push / fold, +M=4096 band ceiling) in flight via `--perfarx` | **OPEN** — the biggest unexploited lever on this fabric |
+
+## Instruments (not lanes, but they decide lanes)
+
+`--debug-graph` boot (2 min): which row the config *actually selects* —
+killed R3, W15 premises, proved R2/W20 sites. `--perfar/--perfarx`:
+cross-rank row us/launch + GB/s, arms interleaved one loop (drift rule).
+`rad-kbench`: kernel-vs-reference replay. BetterBench `berris-standard`:
+promotion truth; quick concurrency ladders within windows.
+
+## Open levers, ranked
+
+1. **Codec 22%** (waiting on perfarx phase split) — amplified by W20.
+2. **W20 ti8 gather** — memo ready, then build → GPU byte-identity → pp window.
+3. **span_min sweep** — hard floor 16384 tokens under all_vram was priced for
+   expert_tiered's cost, which `all_vram` measured away; sub-16K prompts may
+   want to span (pp win at agent-typical lengths). One boot-flag arm + window.
+4. ti8 **one-shot band** for 128 KiB–512 KiB lossy messages (currently every
+   such message pays two-shot 1.5N + 2 syncs) — flagged upstream on #78.
+5. Draft-pass graph capture — only if low-concurrency latency ever matters.
+
+## Interaction diagram
+
+Where each element lives in one decode/prefill step (per layer, TP4):
+
+```
+                     ENGINE LAYER (per step)
+   span (PR78): prefill step = 2 chunks; chunk A's AR on lane-2
+   beside chunk B's compute.  stager DMA + expert prefetch run
+   CONCURRENTLY with kernels — unless the link gate is held:
+   ┌────────────────────────────────────────────────────────────┐
+   │ link gate (R2/#94): collective must release it itself,     │
+   │ else every yielding DMA waits out the whole collective.    │
+   │ W20 kernel MUST honor this — regression = re-lose the 3.7% │
+   └────────────────────────────────────────────────────────────┘
+                     KERNEL LAYER (per layer ×8 + MTP head ×2)
+  attn out ──► AR ──► hc_write ──► router ──► MoE gather ──► hc_write
+              │          │                       │
+              │          │                       └─ ar_gather_hc_write_4rank
+              │          │                          exact wire (2B/elem)  ◄─ W20:
+              │          │                          R3 fused it, 0 selects;   ti8 wire
+              │          │                          W17 fused ti8+write, no win
+              │          └─ tiny op, 4µs launch floor (perfops) — not attackable
+              │
+              ├─ ar_twoshot_4rank_ti8        (T≥26 & ≥128KiB: the shipped row)
+              │    └─ codec (r4d_ar_ti8.h): 4-lane groups, 38B records,
+              │       own-shard exact + int8 peers.  THE 22% LEVER (perfarx:
+              │       encode? P2P-push coalescing? fold ALU?)
+              │    └─ grid: nb_for rule, design=16 — W18: raising it LOWERS GB/s
+              ├─ exact rows (T≤25 / <128KiB): 1-sync oneshot — already cheapest
+              └─ one-shot gap: 128KiB–512KiB lossy has no 1-sync form (upstream)
+                     HOST LAYER
+  no step graph; trunk submit = backpressure (graphrate) → launch-count
+  fusion structurally unimportant (why W17 measured flat); draft passes
+  have real host gaps, invisible at c8+ concurrency.
+```
+
+Value stack, multiplicative where marked: PR78 overlaps the ARs · R2 unblocks
+DMA around them · W20 halves the gather bytes · codec-fix pays ALL ti8 rows
+(×2 surface once W20 lands).
+
+## Appendix A — cross-rank row microbench (`--perfar`, idle cards, 300 iters, arms interleaved one loop)
+
+```
+ti8 M=16   nb=rule   33.1 us  14.8 GB/s   (under the 131072 B floor: exact one-shot folds it)
+ti8 M=128  nb=16     63.4 us  18.4 GB/s
+ti8 M=128  nb=32     94.5 us  12.4 GB/s
+ti8 M=128  nb=64    156.9 us   7.4 GB/s   (64 = R4D_AR_WIDE_MAX_BLOCKS)
+ti8 M=2048 nb=16    540.8 us  34.5 GB/s   (shipped)
+ti8 M=2048 nb=32    554.7 us  33.7 GB/s
+ti8 M=2048 nb=64    594.9 us  31.4 GB/s
+exact M=2048 rule   830.4 us  37.9 GB/s   (control: 2x the bytes, 1.53x the time)
+```
+
+Reads: more blocks LOSE (handshake-bound, not launch-starved); the ti8 wire
+buys 2x bytes for ~1.53x time — the ~22% fold/push tax lives inside the codec.
+
+## Appendix B — host submit cost (`isa/graphrate.hip`, 45-dispatch pass)
+
+```
+individual      62.4 us   (1.39 us a dispatch, +GetLastError churn)
+graph            3.6 us   (0.08 a dispatch — the floor, unreachable: passes aren't static)
+graph+set       21.1 us   (~10 moved operand pointers/step)
+recap+update    89.5 us   (capture 0.48/node + ExecUpdate 63.7 — LOSES vs plain)
+full ring       52.9 us   == idle ring => trunk submit is BACKPRESSURE, host is hidden
+```
+
+Reads: step-graph capture is irrelevant for a trunk that runs ahead of the
+device; it can only matter where the host sits on the critical path (MTP
+draft passes), and there other requests hide the gap at ≥8 concurrency.
+
+## Appendix C — small-op launch floor (`--perfops 16 2560`, 500 launches, one sync per stretch)
+
+```
+rmsnorm_quant_fp8  4.43 us | rmsnorm_quant_fp8(res) 4.19 | gated_quant_fp8 3.70
+quant_act_fp8      4.64 us | rmsnorm_bf16 4.64       | add_bf16 4.03
+```
+
+Every elementwise op costs the same ~4-4.6 us regardless of payload: pure
+launch/teardown floor at 26-88 GB/s. Fusing two such ops saves the launch,
+and a launch saved here demonstrably moves nothing end-to-end (see W17).
