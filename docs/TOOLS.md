@@ -8,6 +8,7 @@ Six binaries are installed beside `radiance`, plus the shell harnesses in `scrip
 |---|---|
 | [`rad-info`](#rad-info) | print what a `.rad` container holds. Loads no plugins |
 | [`rad-convert`](#rad-convert) | safetensors or GGUF in, `.rad` out, quantised by a recipe |
+| [`rad-export`](#rad-export) | a finetune (merged checkpoint or LoRA adapter) to a `.rad`, with the base model's own recipe |
 | [`rad-kbench`](#rad-kbench) | correctness, completeness and speed of every kernel library |
 | [`rad-tune`](#rad-tune) | benchmark each kernel's tunable space at this model's shapes, on this machine |
 | [`rad-schemas`](#rad-schemas) | print and diff the op schemas plugins declare |
@@ -275,6 +276,78 @@ projection and most of a working day for a 27B dense model. `iters=50` is a quar
 **`--reuse` / `--in-place`** match a weight on its encoding, quantiser, options and shape. Whatever
 calibration made the old planes is carried with them: pass `--reuse` only when the source and the
 calibration are the same.
+
+---
+
+## rad-export
+
+```
+rad-export SRC [-o OUT.rad] [--recipe NAME|FILE|auto] [--base DIR] [--draft DIR|ORG/NAME]
+           [--set K=V ...] [--image IMAGE | --rad-convert PATH] [--memory 24g] [--dry-run]
+           [-- rad-convert options]
+rad-export --list-recipes [--json]
+
+  SRC                a merged 16-bit checkpoint (config.json + *.safetensors) or a PEFT LoRA
+                     adapter (adapter_config.json + adapter_model.safetensors)
+  -o, --out FILE     the container (default: SRC's folder name + .rad, beside SRC or in out_dir)
+      --recipe R     a recipe name, a recipe file, or auto (default): the one recipe whose header
+                     names the base model, takes a bf16 checkpoint and needs no calibration data
+      --base DIR     the base checkpoint a LoRA adapter merges into. Default: the adapter's
+                     base_model_name_or_path, from disk or the Hugging Face cache, else downloaded
+      --draft D      the drafter, when the recipe merges one. Default: the config, else the Hub
+                     repository the recipe's usage line names beside the base model's
+      --image IMAGE  run rad-convert in this Radiance image (docker, CPU only). Default
+                     $RADIANCE_IMAGE, then the config's image, then stilldeadcode/radiance
+      --rad-convert P  run this rad-convert instead of docker; recipes from its share/radiance
+      --memory M     docker memory limit for the convert
+      --dry-run      resolve recipe, drafter and paths, print the rad-convert line, write nothing
+      --keep-merged  keep the merged checkpoint of an adapter beside OUT
+```
+
+A trainer -- Unsloth, PEFT/TRL, Axolotl, a plain torch loop -- leaves a merged 16-bit checkpoint or
+a LoRA adapter. The container a finetune ships in should be encoded exactly like the stock model's,
+so rad-export converts it with the **stock model's recipe**, its `--set` keys and its drafter; the
+tuned `.rad` loads with the same serve line as the stock one.
+
+1. **An adapter is merged first**, `W + scale · B·A` in fp32 per weight (`scale` = alpha/r, alpha/√r
+   with rsLoRA, `rank_pattern` and `alpha_pattern` honoured), streamed tensor by tensor into 1 GiB
+   shards beside OUT, so a 27B merge needs a few GiB of RAM, not the model twice -- and the bf16
+   model's size free on OUT's disk until the convert ends. The result is bit-identical to PEFT's
+   `merge_and_unload` on a bf16 base. Plain linear LoRA
+   only: an adapter with embedding LoRA, trained biases, DoRA or saved modules is refused -- merge
+   those with PEFT's `merge_and_unload` and pass the merged folder.
+2. **The recipe** comes from the image (`/opt/radiance/share/radiance/recipes`, copied out once
+   per image) or from the installed `rad-convert`'s `share/radiance/recipes`. `auto` matches the
+   base model's name against each recipe's header; when several fit (a bf16 and an fp8 recipe of
+   the same model), it names them and asks. The recipe's own usage line supplies the `--set` keys
+   and says whether a drafter is merged.
+3. **rad-convert runs on the CPU.** It opens no GPU, so it is safe beside a running serve; the
+   container keeps the tuned checkpoint's tokenizer and chat template.
+
+```bash
+rad-export ~/outputs/my-run/checkpoint-400 --dry-run            # what it would run
+rad-export ~/outputs/my-run/checkpoint-400                      # adapter -> my-run-checkpoint-400.rad
+rad-export ~/exports/merged -o ~/models/mine.rad --recipe q38-27b-fp8block-df2 --draft ~/Qwen3.8-27B-DFlash2
+```
+
+`~/.config/rad-export/config.json` (or `--config`) pins what auto cannot know -- every key optional:
+
+```json
+{"image": "stilldeadcode/radiance", "out_dir": "~/models/rad",
+ "recipes": {"Qwen3.8-27B": "q38-27b-fp8block-df2"},
+ "drafts":  {"q38-27b-fp8block-df2": "~/models/Qwen3.8-27B-DFlash2"},
+ "bases":   {"Qwen/Qwen3.8-27B": "~/models/Qwen3.8-27B"}}
+```
+
+A recipe that needs calibration data (`calib=`, `--imatrix`) is listed but never picked by auto:
+a finetune's Hessians are not the stock model's, so those recipes need their calibration rerun on
+the tuned checkpoint first. rad-export itself is Python 3 with no dependencies; merging an adapter
+needs `torch` and `safetensors`, which every trainer's environment already has. The image carries
+no Python; take the script out of it with
+`docker run --rm --entrypoint cat stilldeadcode/radiance /opt/radiance/bin/rad-export > ~/.local/bin/rad-export`.
+
+When it runs as a post-export command (`UNSLOTH_POST_EXPORT` set in its environment), its last line
+is `UNSLOTH_HOOK_OUTPUT=<path of the .rad>`, which a trainer UI can list with the export.
 
 ---
 

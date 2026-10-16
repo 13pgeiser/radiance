@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""rad-export -- a finetune's output to a .rad, encoded by the model's own recipe.
+
+A LoRA trainer (Unsloth, PEFT/TRL, Axolotl, a plain torch loop) leaves either a merged 16-bit
+checkpoint or a LoRA adapter. rad-convert takes the first and a recipe; the tuned container should
+be encoded exactly like the stock one, so the recipe is the one the stock model is converted with.
+rad-export does the steps between:
+
+  1. a LoRA adapter is folded into its base, W' = W + scale * B @ A in fp32, written tensor by
+     tensor into ~1 GiB shards beside the output (peak RAM a few GiB, not the model twice);
+  2. the recipe is picked (by name, a file, or `auto` from the checkpoint's base model) and its
+     header's usage line supplies the --set keys and whether a drafter (--draft-model) is needed;
+  3. the drafter is found: --draft, the config file, the local Hub cache, or downloaded with
+     huggingface_hub when the recipe names a Hub repository;
+  4. rad-convert runs -- the installed one, or the one in the Radiance image under docker (CPU only:
+     a convert never opens a GPU, so it is safe beside a running serve).
+
+    rad-export SRC [-o OUT.rad] [--recipe NAME|FILE|auto] [--base DIR] [--draft DIR|ORG/NAME]
+               [--set K=V ...] [--image IMAGE | --rad-convert PATH] [--dry-run] [-- rad-convert args]
+    rad-export --list-recipes [--json] [--image IMAGE | --rad-convert PATH]
+
+SRC is a merged checkpoint (config.json + *.safetensors) or a PEFT adapter (adapter_config.json +
+adapter_model.safetensors). OUT defaults to SRC's folder name + .rad beside SRC (or in out_dir).
+Optional config ~/.config/rad-export/config.json (or --config):
+    {"image": "stilldeadcode/radiance", "out_dir": "/models/rad",
+     "recipes": {"Qwen3.8-27B": "q38-27b-fp8block-df2"},          # base-model substring -> recipe
+     "drafts":  {"q38-27b-fp8block-df2": "/models/Qwen3.8-27B-DFlash2"},   # recipe -> drafter
+     "bases":   {"Qwen/Qwen3.8-27B": "/models/Qwen3.8-27B"},             # adapter base id -> local copy
+     "hub_cache": ["~/.cache/huggingface/hub"]}
+Run from an Unsloth Studio post-export hook (UNSLOTH_POST_EXPORT set), the last line names the .rad
+as UNSLOTH_HOOK_OUTPUT=<path> so Studio lists it with the export.
+"""
+import argparse, glob, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+
+IMAGE_RECIPES = "/opt/radiance/share/radiance/recipes"
+DEFAULT_IMAGE = "stilldeadcode/radiance"
+SHARD = 1 << 30
+
+
+def die(msg, code=1):
+    print(f"rad-export: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def say(msg):
+    print(f"rad-export: {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- recipes
+
+class Backend:
+    """Where rad-convert runs and where its recipes are: the installed tool, or the image under docker."""
+
+    def __init__(self, a, cfg):
+        self.native = a.rad_convert or (None if a.image else shutil.which("rad-convert"))
+        self.image = a.image or os.environ.get("RADIANCE_IMAGE") or cfg.get("image") or DEFAULT_IMAGE
+        self.memory = a.memory
+        self._dir = a.recipes_dir
+
+    def recipes_dir(self):
+        if self._dir:
+            return self._dir
+        if self.native:
+            prefix = os.path.dirname(os.path.dirname(os.path.realpath(self.native)))
+            for d in (os.path.join(prefix, "share", "radiance", "recipes"),
+                      os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "data", "recipes")):
+                if os.path.isdir(d):
+                    self._dir = os.path.realpath(d)
+                    return self._dir
+            die(f"no recipes next to {self.native}; pass --recipes-dir")
+        # the image's own recipes, copied out once per image id
+        iid = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", self.image], capture_output=True, text=True)
+        if iid.returncode != 0:
+            die(f"docker image {self.image} not found (docker pull {self.image}, or --image / --rad-convert)")
+        cache = os.path.join(os.path.expanduser("~/.cache/rad-export"), "recipes-" + iid.stdout.strip().split(":")[-1][:16])
+        if not os.path.isdir(cache):
+            cid = subprocess.run(["docker", "create", self.image], capture_output=True, text=True, check=True).stdout.strip()
+            try:
+                tmp = cache + ".tmp"
+                shutil.rmtree(tmp, ignore_errors=True)
+                os.makedirs(os.path.dirname(cache), exist_ok=True)
+                subprocess.run(["docker", "cp", f"{cid}:{IMAGE_RECIPES}", tmp], check=True, capture_output=True)
+                os.replace(tmp, cache)
+            finally:
+                subprocess.run(["docker", "rm", cid], capture_output=True)
+        self._dir = cache
+        return cache
+
+    def recipe_path_for_convert(self, local_path):
+        """The path rad-convert sees: the same file inside the image when it is one of the image's recipes."""
+        if not self.native and os.path.dirname(local_path) == self.recipes_dir():
+            return os.path.join(IMAGE_RECIPES, os.path.basename(local_path))
+        return local_path
+
+    def run(self, args, mounts):
+        if self.native:
+            return subprocess.run([self.native] + args, capture_output=True, text=True)
+        cmd = ["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}"]
+        if self.memory:
+            cmd += ["--memory", self.memory]
+        roots = {}
+        for path, ro in mounts.items():
+            # a Hub cache snapshot is symlinks into ../../blobs: mount the whole repository folder
+            root = path.split("/snapshots/")[0] if "/snapshots/" in path else path
+            roots[root] = roots.get(root, True) and ro
+        for path, ro in sorted(roots.items()):
+            cmd += ["-v", f"{path}:{path}" + (":ro" if ro else "")]
+        cmd += ["--entrypoint", "/opt/radiance/bin/rad-convert", self.image] + args
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def read_recipe(path):
+    """Header facts: the summary line, whether calibration data is needed, and the usage line's flags."""
+    text = open(path, encoding="utf-8").read()
+    header = []
+    for line in text.splitlines():
+        if not line.startswith("#"):
+            break
+        header.append(line[1:].strip())
+    summary = header[0].split("--", 1)[-1].strip() if header else ""
+    usage, on = [], False
+    for h in header:
+        if h.startswith("rad-convert"):
+            on = True
+        if on:
+            usage.append(h.rstrip("\\").strip())
+            if not h.endswith("\\"):
+                break
+    flags = {"draft": None, "set": []}
+    toks = shlex.split(" ".join(usage)) if usage else []
+    for i, t in enumerate(toks):
+        if t == "--draft-model" and i + 1 < len(toks):
+            flags["draft"] = toks[i + 1].strip("<>")
+        if t == "--set" and i + 1 < len(toks):
+            flags["set"].append(toks[i + 1])
+    calib = bool(re.search(r"\$CALIB\b|calib=\$|--imatrix", text))
+    return {"name": os.path.basename(path)[:-7], "summary": " ".join(header[:3]), "first": summary, "calib": calib, **flags}
+
+
+def list_recipes(backend):
+    d = backend.recipes_dir()
+    return [read_recipe(p) for p in sorted(glob.glob(os.path.join(d, "*.recipe")))]
+
+
+# ---------------------------------------------------------------- checkpoint facts
+
+def read_json(path):
+    try:
+        return json.load(open(path, encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def base_model_of(src):
+    for name, key in (("export_metadata.json", "base_model"), ("adapter_config.json", "base_model_name_or_path"), ("config.json", "_name_or_path")):
+        v = read_json(os.path.join(src, name)).get(key)
+        if v:
+            return str(v)
+    return ""
+
+
+def model_names(src, base):
+    """Names to match recipes against: the base model id and its last path component, and the base's own."""
+    out = []
+    for v in (base_model_of(src), base and read_json(os.path.join(base, "config.json")).get("_name_or_path"), base):
+        if v:
+            out += [str(v), os.path.basename(str(v).rstrip("/"))]
+    return [n for n in dict.fromkeys(out) if n]
+
+
+def complete(d):
+    """A checkpoint folder with every weight file present (a Hub snapshot mid-download has config.json first)."""
+    if not os.path.exists(os.path.join(d, "config.json")):
+        return False
+    idx = read_json(os.path.join(d, "model.safetensors.index.json")).get("weight_map")
+    if idx:
+        return all(os.path.exists(os.path.join(d, f)) for f in set(idx.values()))
+    return any(os.path.exists(p) for p in glob.glob(os.path.join(d, "*.safetensors")))
+
+
+def hub_snapshot(repo, cache_dirs):
+    org, _, name = repo.partition("/")
+    snaps = [s for c in cache_dirs for s in glob.glob(os.path.join(os.path.expanduser(c), f"models--{org}--{name}", "snapshots", "*"))
+             if complete(s)]
+    return max(snaps, key=os.path.getmtime) if snaps else None
+
+
+def hub_fetch(repo, cache_dirs, dry):
+    path = hub_snapshot(repo, cache_dirs)
+    if path:
+        return path
+    if dry:
+        return f"<would download {repo}>"
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        return None
+    say(f"downloading {repo} from the Hugging Face Hub")
+    try:
+        return snapshot_download(repo)
+    except Exception as e:
+        say(f"{repo}: {e}")
+        return None
+
+
+def resolve_base(base_id, a, cfg):
+    if a.base:
+        return os.path.realpath(a.base)
+    pinned = cfg.get("bases", {}).get(base_id)
+    if pinned:
+        return os.path.realpath(os.path.expanduser(pinned))
+    if base_id and os.path.isdir(base_id):
+        return os.path.realpath(base_id)
+    if base_id and "/" in base_id:
+        return hub_fetch(base_id, cfg.get("hub_cache", ["~/.cache/huggingface/hub"]), a.dry_run)
+    return None
+
+
+def pick_recipe(a, cfg, recipes, names):
+    if a.recipe and a.recipe != "auto":
+        if os.path.isfile(a.recipe):
+            return read_recipe(os.path.realpath(a.recipe)), os.path.realpath(a.recipe)
+        byname = {r["name"]: r for r in recipes}
+        name = a.recipe[:-7] if a.recipe.endswith(".recipe") else a.recipe
+        if name not in byname:
+            die(f"no recipe '{name}' (--list-recipes shows them)")
+        return byname[name], None
+    for key, rname in cfg.get("recipes", {}).items():
+        if any(key.lower() in n.lower() for n in names):
+            return pick_recipe(argparse.Namespace(recipe=rname), {}, recipes, names)
+    # auto: recipes whose header names this model, take a bf16 checkpoint, and need no calibration data
+    cands = [r for r in recipes if not r["calib"] and any(n.lower() in r["summary"].lower() for n in names if len(n) > 3)]
+    bf16 = [r for r in cands if "bf16" in r["summary"].lower()]
+    cands = bf16 or cands
+    if len(cands) == 1:
+        return cands[0], None
+    if not cands:
+        die(f"no recipe names {names[:2]}; pick one with --recipe (rad-export --list-recipes)")
+    shown = next((n for n in names if not os.path.isdir(n)), os.path.basename(names[0]))
+    die("several recipes fit " + repr(shown) + ": " + ", ".join(r["name"] for r in cands) +
+        " -- pick one with --recipe, or pin it in the config's \"recipes\"")
+
+
+def resolve_draft(a, cfg, recipe, names, dry):
+    want = recipe.get("draft")
+    if a.draft:
+        if os.path.isdir(a.draft):
+            return os.path.realpath(a.draft)
+        return hub_fetch(a.draft, cfg.get("hub_cache", ["~/.cache/huggingface/hub"]), dry) or die(f"drafter {a.draft} not found")
+    if not want:
+        return None
+    pinned = cfg.get("drafts", {}).get(recipe["name"])
+    if pinned:
+        return os.path.realpath(pinned) if os.path.isdir(pinned) else hub_fetch(pinned, cfg.get("hub_cache", []), dry)
+    repo = want if re.fullmatch(r"[\w.-]+/[\w.-]+", want) else None
+    hub_ids = [n for n in names if re.fullmatch(r"[\w.-]+/[\w.-]+", n) and not os.path.isdir(n)]
+    if not repo and hub_ids:
+        # "<MiniCPM5-2B-DSpark checkpoint>" beside base "openbmb/MiniCPM5-2B" -> "openbmb/MiniCPM5-2B-DSpark"
+        repo = hub_ids[0].split("/")[0] + "/" + want.split()[0]
+    path = hub_fetch(repo, cfg.get("hub_cache", ["~/.cache/huggingface/hub"]), dry) if repo else None
+    if not path:
+        die(f"recipe {recipe['name']} merges a drafter ({want}); pass --draft DIR or ORG/NAME")
+    return path
+
+
+# ---------------------------------------------------------------- LoRA merge
+
+def merge_lora(adapter, base, out):
+    """Fold a PEFT LoRA adapter into a copy of the base checkpoint, streaming tensor by tensor."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    cfg = read_json(os.path.join(adapter, "adapter_config.json"))
+    if cfg.get("peft_type", "LORA") != "LORA" or cfg.get("use_dora"):
+        die("only plain LoRA adapters merge here (DoRA and other PEFT types: merge_and_unload in PEFT, then pass the merged folder)")
+    if cfg.get("modules_to_save"):
+        die("adapter has modules_to_save; merge with PEFT's merge_and_unload and pass the merged folder")
+    r, alpha = cfg["r"], cfg["lora_alpha"]
+    rank_pat, alpha_pat = cfg.get("rank_pattern") or {}, cfg.get("alpha_pattern") or {}
+
+    def scale_for(key):
+        rr = next((v for k, v in rank_pat.items() if re.search(k, key)), r)
+        aa = next((v for k, v in alpha_pat.items() if re.search(k, key)), alpha)
+        return aa / (rr ** 0.5) if cfg.get("use_rslora") else aa / rr
+
+    wpath = next((p for p in (os.path.join(adapter, "adapter_model.safetensors"),) if os.path.exists(p)), None)
+    if not wpath:
+        die(f"{adapter}: no adapter_model.safetensors")
+    ad = load_file(wpath)
+    odd = [k for k in ad if not re.search(r"\.lora_[AB]\.(weight|default\.weight)$", k)]
+    if odd:
+        die(f"adapter holds tensors other than linear LoRA A/B ({odd[0]}, ...): embedding LoRA, trained biases or "
+            "saved modules -- merge with PEFT's merge_and_unload and pass the merged folder")
+    pairs = {}
+    for k in ad:
+        if ".lora_A." in k:
+            mod = k.replace("base_model.model.", "", 1).split(".lora_A.")[0]
+            pairs[mod + ".weight"] = (ad[k], ad[k.replace(".lora_A.", ".lora_B.")], scale_for(mod))
+    fan_in_fan_out = bool(cfg.get("fan_in_fan_out"))
+    os.makedirs(out, exist_ok=True)
+    for f in os.listdir(base):
+        p = os.path.join(base, f)
+        if os.path.isfile(p) and not f.endswith(".safetensors") and f != "model.safetensors.index.json":
+            shutil.copy2(p, os.path.join(out, f))
+    files = sorted(x for x in os.listdir(base) if x.endswith(".safetensors"))
+    handles = {f: safe_open(os.path.join(base, f), "pt") for f in files}
+    keys = [(f, k) for f in files for k in handles[f].keys()]
+    present = {k for _, k in keys}
+    for k in list(pairs):          # VLM checkpoints keep the text model under model.language_model.
+        if k not in present:
+            alt = k.replace("model.", "model.language_model.", 1)
+            if alt not in present:
+                die(f"adapter targets {k}, which the base checkpoint does not have")
+            pairs[alt] = pairs.pop(k)
+    shards, cur, size, wm, total, done, maxrel = 0, {}, 0, {}, 0, 0, 0.0
+
+    def flush():
+        nonlocal shards, cur, size
+        if cur:
+            shards += 1
+            save_file(cur, os.path.join(out, f"part-{shards:05d}.safetensors"), metadata={"format": "pt"})
+        cur, size = {}, 0
+
+    for f, k in keys:
+        t = handles[f].get_tensor(k)
+        if k in pairs:
+            A, B, s = pairs.pop(k)
+            w = t.float()
+            d = (B.float() @ A.float()) * s
+            if fan_in_fan_out:          # GPT-2 style Conv1D weights are stored transposed
+                d = d.T
+            if d.shape != w.shape:
+                die(f"{k}: adapter delta {tuple(d.shape)} does not fit weight {tuple(w.shape)}")
+            maxrel = max(maxrel, (d.norm() / w.norm()).item())
+            t = (w + d).to(t.dtype)
+            done += 1
+        cur[k] = t.contiguous()
+        wm[k] = shards + 1
+        n = t.numel() * t.element_size()
+        size += n
+        total += n
+        if size >= SHARD:
+            flush()
+    flush()
+    for i in range(1, shards + 1):
+        os.rename(os.path.join(out, f"part-{i:05d}.safetensors"), os.path.join(out, f"model-{i:05d}-of-{shards:05d}.safetensors"))
+    json.dump({"metadata": {"total_size": total}, "weight_map": {k: f"model-{i:05d}-of-{shards:05d}.safetensors" for k, i in wm.items()}},
+              open(os.path.join(out, "model.safetensors.index.json"), "w"), indent=1)
+    say(f"merged {done} LoRA weights into {base} (largest |dW|/|W| {maxrel:.4f})")
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    argv = sys.argv[1:]
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="rad-export", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("src", nargs="?", help="merged checkpoint or LoRA adapter folder")
+    ap.add_argument("-o", "--out", help="the .rad to write")
+    ap.add_argument("--recipe", default="auto", help="recipe name, recipe file, or auto (default)")
+    ap.add_argument("--base", help="base checkpoint for a LoRA adapter (default: the adapter's base_model_name_or_path)")
+    ap.add_argument("--draft", help="drafter folder or Hub id, when the recipe merges one")
+    ap.add_argument("--set", action="append", default=[], help="extra rad-convert --set K=V (after the recipe's own)")
+    ap.add_argument("--image", help=f"Radiance image for docker (default $RADIANCE_IMAGE, the config, {DEFAULT_IMAGE})")
+    ap.add_argument("--rad-convert", help="use this rad-convert binary instead of docker")
+    ap.add_argument("--recipes-dir", help="recipes folder (default: the installed or image's own)")
+    ap.add_argument("--memory", help="docker memory limit for the convert, e.g. 24g")
+    ap.add_argument("--config", default=os.path.expanduser("~/.config/rad-export/config.json"))
+    ap.add_argument("--list-recipes", action="store_true")
+    ap.add_argument("--json", action="store_true", help="with --list-recipes: JSON (names first entry 'auto')")
+    ap.add_argument("--keep-merged", action="store_true", help="keep the merged checkpoint of a LoRA adapter beside OUT")
+    ap.add_argument("--dry-run", action="store_true", help="resolve everything, print the rad-convert command, convert nothing")
+    a = ap.parse_args(argv)
+    cfg = read_json(a.config) if os.path.exists(a.config) else {}
+    be = Backend(a, cfg)
+
+    if a.list_recipes:
+        rs = list_recipes(be)
+        if a.json:
+            print(json.dumps({"recipes": ["auto"] + [r["name"] for r in rs if not r["calib"]],
+                              "needs_calibration": [r["name"] for r in rs if r["calib"]]}))
+        else:
+            for r in rs:
+                print(f"{r['name']:34s} {'[calib] ' if r['calib'] else ''}{'[drafter] ' if r['draft'] else ''}{r['first'][:90]}")
+        return
+    if not a.src:
+        ap.error("SRC is required")
+    src = os.path.realpath(a.src)
+    adapter = os.path.exists(os.path.join(src, "adapter_config.json"))
+    if not adapter and not os.path.exists(os.path.join(src, "config.json")):
+        die(f"{src} is neither a merged checkpoint (config.json) nor a LoRA adapter (adapter_config.json)")
+    base_id = base_model_of(src)
+    base = resolve_base(base_id, a, cfg) if adapter else None
+    if adapter and not base and not a.dry_run:
+        die(f"the adapter's base {base_id!r} is not on this disk; pass --base")
+    names = model_names(src, base)
+    recipe, recipe_file = pick_recipe(a, cfg, list_recipes(be), names)
+    recipe_file = recipe_file or os.path.join(be.recipes_dir(), recipe["name"] + ".recipe")
+    draft = resolve_draft(a, cfg, recipe, names, a.dry_run)
+    stem = os.path.basename(src)
+    if re.fullmatch(r"(adapter|merged|lora|model|final|checkpoint[-_].*)", stem, re.I):
+        stem = os.path.basename(os.path.dirname(src)) + "-" + stem       # run-checkpoint-123, not checkpoint-123
+    out = os.path.abspath(a.out) if a.out else os.path.join(
+        os.path.expanduser(cfg["out_dir"]) if cfg.get("out_dir") else os.path.dirname(src), stem + ".rad")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    say(f"{'adapter' if adapter else 'merged checkpoint'} {src} -> {out}; recipe {recipe['name']}" + (f", drafter {draft}" if draft else ""))
+
+    work = tempfile.mkdtemp(prefix=".rad-export-", dir=os.path.dirname(out))
+    t0 = time.time()
+    try:
+        merged = os.path.join(work, "merged") if adapter else src
+        if adapter and not a.dry_run:
+            merge_lora(src, base, merged)
+        args = [merged, "-o", out, "--recipe", be.recipe_path_for_convert(recipe_file)]
+        tok = os.path.join(merged if not a.dry_run else (base or src), "tokenizer.json")
+        if os.path.exists(tok):
+            args += ["--tokenizer", tok]
+        if draft:
+            args += ["--draft-model", draft]
+        for kv in recipe["set"] + a.set:
+            args += ["--set", kv]
+        args += extra
+        mounts = {os.path.dirname(out): False, os.path.realpath(merged): True}
+        if draft:
+            mounts[os.path.realpath(draft)] = True
+        if not be.recipe_path_for_convert(recipe_file).startswith(IMAGE_RECIPES):
+            mounts[os.path.dirname(recipe_file)] = True
+        say("rad-convert " + " ".join(shlex.quote(x) for x in args))
+        if a.dry_run:
+            return
+        r = be.run(args, mounts)
+        log = out + ".log"
+        open(log, "w").write(r.stdout + r.stderr)
+        if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
+            die(f"rad-convert failed (exit {r.returncode}); log {log}\n" + (r.stderr or r.stdout)[-1500:])
+        say(f"wrote {out} ({os.path.getsize(out) / 2**30:.2f} GiB) in {time.time() - t0:.0f} s; log {log}")
+        if a.keep_merged and merged != src:
+            shutil.move(merged, out + ".merged")
+            say(f"merged checkpoint kept at {out}.merged")
+        if os.environ.get("UNSLOTH_POST_EXPORT"):
+            print(f"UNSLOTH_HOOK_OUTPUT={out}", flush=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

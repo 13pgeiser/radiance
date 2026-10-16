@@ -231,6 +231,12 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
 install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
         DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/radiance)
 
+# rad-export (a finetune to a .rad with the stock model's recipe) runs on the host, beside the
+# trainer: it is installed with the tools so `docker run --entrypoint cat <image> .../rad-export`
+# hands it out, even though the image itself carries no Python.
+install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/tools/rad-export
+        DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # rad_add_plugin() and rad_hipify() live in cmake/RadAddPlugin.cmake because the installed package
 # config includes that same file: a third party building a plugin from their own repository needs
 # the function, and a second copy of it in the package config would drift from this one. The file
