@@ -17,7 +17,7 @@ Every "dead" row is a *measured* dead — the mechanism, not a guess.
 | 2 | **R2** = `ar_*_4rank` link-hold release (kernel gate `link_gate/early/gate_ctr`) | 4-rank rows answered "keep holding" → all yielding DMA (stager copies, expert prefetch) idled behind every collective; wire the self-release like the 2-rank rows do | **−3.66% c8 when removed** (W16, 2 rounds, per-req agrees) — the whole R-suite carrier | **SHIPPED**, PR **#94** with the number |
 | 3 | **R6** 4-rank selftest harness | shipped TP4 width had zero test coverage; wide-collective + fused-write cases at world 4 (+fixed gather oracle indexing, f6a7123) | test-only; it's what lets anything else be proven at TP4 | **SHIPPED**, PR **#93** (merge recommended) |
 | 4 | **R1** MoE FK four-class band (20→80) | widen expert-GEMM fast band for mixed-class tiles | **inert for W4=4 (iq4r)** — cap only bites 3-bit formats; TP2: provable no-op | REVERTED; PR **#95 closed** in favor of upstream #79 |
-| 5 | **R3** fused AR+hc_write prefill rows (`wire==1` band) | fuse residual write into exact-wire AR epilogue | **0 selections** in 121k-line debug-graph boot (wht6 → lossy band; fused row is exact-only); removing whole suite = noise | REVERTED; PR **#96 closed** w/ receipts |
+| 5 | **R3** fused AR+hc_write prefill rows (`wire==1` band) | fuse residual write into exact-wire AR epilogue | **0 selections** in 121k-line debug-graph boot (wht6 → lossy band; fused row is exact-only); removing whole suite = noise | REVERTED; PR **#96 closed** w/ receipts — *never isolated: measured only inside the exact-wire bundle (row 9), its own territory un-timed* |
 | 6 | **W15** MoE per-class grid split | give lossy/exact class tiles their own launch grids | **non-constructible**: "a run's class is not a property of `blockIdx.y`" — all y-siblings of a (tile,run) serve one run | DEAD; survives as `R4D_PERFMOE4` selftest arm + mixed-class cases |
 | 7 | **W17/#100** ti8 fused two-shot + hc_write (`ar_twoshot_hc_write_4rank_ti8`) | delete the standalone hc_write launches from the lossy decode/verify band (new `ti8 1` key, M=26..max_tok) | byte-for-bit ✅ on GPU; row selected ✅; **c8 −0.43%, c16 sign-split — no win**. Launches are cheap here (~4µs floor); epilogue serializes behind AR spin | PR **#100** open, honest-null description; MTP-head declare finding inside |
 | 8 | **W18** AR grid 16→32→64 blocks (`R4D_AR_NB_DESIGN`) | hypothesis: 16-block design starves the P2P link | **GB/s FALLS with blocks**: M=2048 34.5→33.7→31.4; M=128 18.4→12.4→7.4. Handshake-bound, not launch-starved | DEAD rungs (images kept); microbench killed it in 3 min |
@@ -27,6 +27,26 @@ Every "dead" row is a *measured* dead — the mechanism, not a guess.
 | 12 | **W19** clean lane | revert R1+R3, keep R2+R6, re-gate | **parity** (c8 +0.45%, c16 −0.08%, noise band) → deletions cost nothing | **SHIPPED = prod** |
 | 13 | ti8 gather row (`ar_gather_hc_write_4rank_ti8`) | hypothesis: the MoE gather is the last exact-wire (2 B/elem) collective; move it to ti8 like the AR rows | **premise collapsed by code reading**: on the lossy band the MoE boundary runs the unfused triple `moe_gather + ar_twoshot_4rank_ti8 + hc_write` — the gather's all-reduce already rides ti8. The `wire==0` fused row serves exact territory only; what a ti8 gather row would buy there is launch fusion, measured null (row 7) | demoted: companion of #100, exact-wire configs only |
 | 14 | codec inner-loop (the "22%") | ti8 moves ½ the bytes of exact in ~0.65× the time — fold/push not free; `--perfar` proved 34.5 vs 37.9 GB/s | phase-split probes (encode / P2P-push / fold, +M=4096 band ceiling) in flight via `--perfarx` | **OPEN** — the biggest unexploited lever on this fabric |
+
+## Kill levels — which dead ends are actually closed
+
+A dead end is only closed if the code ran where it was meant to run, did the right
+thing, and still lost. Rows below say which level killed them; **L0/L1 kills are
+implementation gaps, not physics** — a differently-coded version of those is still
+fair game, and this is the list to re-attack from.
+
+| level | meaning | rows |
+|---|---|---|
+| **L3 mechanism dead** | ran, correct, lost to a measured mechanism | W18 grid (GB/s falls with blocks — handshake-bound), W17 fusion (ran + byte-exact + net-flat; the saved launches are at the 4 µs floor), step-graph capture (trunk submit = backpressure — *but this one is synthetic-evidence only, see below*) |
+| **L2 territory dead** | the config that would use it loses as a bundle | exact wire −7.6…−8.3% (row 9) — but it bundles rows 5/13, see L1 |
+| **L1 never activated** | declared, never observed serving; never benchmarked in its own territory | **R3 fused rows (row 5): 0 selections on the lossy lane; its exact-wire territory was only ever measured inside W11's bundle, never isolated** · **fused gather row: same story — on the lossy lane `gather_taken()` skips it by design; nobody has booted an exact-wire config and timed it** (see `ag_oneshot_4rank`'s reputation in the wild — the fast-gather claim is plausibly about exactly this row serving) |
+| **L0 never implemented** | the idea died before code | W15 per-class grid (single-launch version non-constructible: "class is not a property of `blockIdx.y`" — a **two-launch split version was never tried**; it only matters for mixed-class formats, not W4) · ti8 one-shot band for 128 KiB–512 KiB (flagged upstream, nobody built it) · draft-pass graph capture (real host gap, unmeasured, pays only at c1/c2) |
+
+Two caveats on the L3 list, since L3 is the only level that forbids re-trying:
+step-graph closure rests on the `graphrate` synthetic ring, not an engine capture —
+the engine has no capture path to test, so treat it as strong-suspect, not closed.
+And W17's net-flat is solid *at the geometry it ran*; it does not falsify fused
+epilogues for configs that sit host-bound (very low concurrency + slow host).
 
 ## Instruments (not lanes, but they decide lanes)
 
