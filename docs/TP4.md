@@ -25,7 +25,7 @@ Every "dead" row is a *measured* dead — the mechanism, not a guess.
 | 10 | F1 rank-load balancer | rebalance shard columns to equalize rank work | ~+1.3% at 64K only; **bit-changing output** | not shipped (bit-identity beats 1.3%) |
 | 11 | step-graph capture (launch overhead) | replay decode passes as HIP graphs (`isa/graphrate.hip` arms) | trunk submit = **backpressure** (device-bound; host hidden) → capture irrelevant for trunk; draft-pass gap real but hidden by other requests at c8+ | closed for trunk; draft-loop variant unmeasured (pays only at c1/c2) |
 | 12 | **W19** clean lane | revert R1+R3, keep R2+R6, re-gate | **parity** (c8 +0.45%, c16 −0.08%, noise band) → deletions cost nothing | **SHIPPED = prod** |
-| 13 | ti8 gather row (`ar_gather_hc_write_4rank_ti8`) | hypothesis: the MoE gather is the last exact-wire (2 B/elem) collective; move it to ti8 like the AR rows | **premise collapsed by code reading**: on the lossy band the MoE boundary runs the unfused triple `moe_gather + ar_twoshot_4rank_ti8 + hc_write` — the gather's all-reduce already rides ti8. The `wire==0` fused row serves exact territory only; what a ti8 gather row would buy there is launch fusion, measured null (row 7) | demoted: companion of #100, exact-wire configs only |
+| 13 | ti8 gather row (`ar_gather_hc_write_4rank_ti8`) | hypothesis: the MoE gather is the last exact-wire (2 B/elem) collective; move it to ti8 like the AR rows | **premise collapsed by code reading**: on the lossy band the MoE boundary runs the unfused triple `moe_gather + ar_twoshot_4rank_ti8 + hc_write` — the gather's all-reduce already rides ti8. The `wire==0` fused row serves exact territory only; what a ti8 gather row would buy there is launch fusion, measured null (row 7) | demoted: companion of the (closed) fused-epilogue line, exact-wire configs only |
 | 14 | codec inner-loop (the "22%") | decomposed the ti8 two-shot with `--perfarx` probe kernels: encode-only / encode+push / fold-only, vs the full row, M=2048/4096 | **dead, and the reframe is the prize**: encode = 4% of the row (36 µs of ~900); the P2P push runs at ~60 GB/s = **PCIe Gen5 x16 line rate** — the fabric is saturated, ti8 is already optimal per byte; fold ~200 µs is local-memory work pp doesn't wait on (row 12/13 showed pp isn't link-bound) | CLOSED — no codec win exists; “22% tax” was line-rate physics |
 
 ## Kill levels — which dead ends are actually closed
@@ -154,3 +154,32 @@ quant_act_fp8      4.64 us | rmsnorm_bf16 4.64       | add_bf16 4.03
 Every elementwise op costs the same ~4-4.6 us regardless of payload: pure
 launch/teardown floor at 26-88 GB/s. Fusing two such ops saves the launch,
 and a launch saved here demonstrably moves nothing end-to-end (see W17).
+
+## Appendix D — the config surface (`chunk = checkpoint_interval x span`, clamped BEFORE the budget)
+
+The step budget is not the chunk: a prefill chunk is `min(budget, interval x span)` (the engine
+prints the effective chunk at boot — read that line before sweeping anything). Measured, paired,
+lossy wire, chunk-4096 baseline = shipped:
+
+| arm | pp16K | pp64K | pp128K | c8 | c16 |
+|---|---|---|---|---|---|
+| chunk 8192 (`I 4096 x span 2`, budget 8192) | -1.7% | -3.7% | -3.0% | +2.0% | +1.0% |
+| step 8192 (budget up, chunk clamped unchanged) | -4.1% | -1.3% | -1.3% | +3.1% | +1.0% |
+
+Both directions agree: **bigger steps/chunks trade pp for decode** — on this box pp time hides
+behind compute, decode time hides behind stalls, so nothing on the link side moves pp. The step
+band is sized by the AR mailbox (`numel` instance bound = budget x width), so raising the budget
+extends the device band — but the arch sizes a QSA score plane `budget x max_ctx / 4` and refuses
+when it grows past its cap; the flags are coupled, the refusal is named and loud.
+
+## Appendix E — the ti8 codec decomposed (`--perfarx` probe kernels, M=2048 nb=16)
+
+One launch of the shipped row = 909 us. Phase probes: encode into local mailbox **36 us (4%)**;
+encode+P2P-push+flag 210 us — the push alone runs ~60 GB/s = **PCIe Gen5 x16 line rate**; fold
+(reduce + region-B + out + assemble) 196 us of local-memory work. At the band top (M=4096)
+nb=32 beats the rule's nb=16 by 2.3% — inside the don't-bother band.
+
+Reads: the "22% link-efficiency tax" of the lossy wire vs exact is **line-rate physics, not an
+implementation defect** — the wire is saturated and per-byte optimal. Encode is irrelevant; the
+fold is real but off the critical path (see D: pp isn't link-bound). There is no codec patch to
+write; proposals for codec-kernel link wins should be pointed at the push-rate line.
