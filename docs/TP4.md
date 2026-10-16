@@ -26,7 +26,7 @@ Every "dead" row is a *measured* dead — the mechanism, not a guess.
 | 11 | step-graph capture (launch overhead) | replay decode passes as HIP graphs (`isa/graphrate.hip` arms) | trunk submit = **backpressure** (device-bound; host hidden) → capture irrelevant for trunk; draft-pass gap real but hidden by other requests at c8+ | closed for trunk; draft-loop variant unmeasured (pays only at c1/c2) |
 | 12 | **W19** clean lane | revert R1+R3, keep R2+R6, re-gate | **parity** (c8 +0.45%, c16 −0.08%, noise band) → deletions cost nothing | **SHIPPED = prod** |
 | 13 | ti8 gather row (`ar_gather_hc_write_4rank_ti8`) | hypothesis: the MoE gather is the last exact-wire (2 B/elem) collective; move it to ti8 like the AR rows | **premise collapsed by code reading**: on the lossy band the MoE boundary runs the unfused triple `moe_gather + ar_twoshot_4rank_ti8 + hc_write` — the gather's all-reduce already rides ti8. The `wire==0` fused row serves exact territory only; what a ti8 gather row would buy there is launch fusion, measured null (row 7) | demoted: companion of #100, exact-wire configs only |
-| 14 | codec inner-loop (the "22%") | ti8 moves ½ the bytes of exact in ~0.65× the time — fold/push not free; `--perfar` proved 34.5 vs 37.9 GB/s | phase-split probes (encode / P2P-push / fold, +M=4096 band ceiling) in flight via `--perfarx` | **OPEN** — the biggest unexploited lever on this fabric |
+| 14 | codec inner-loop (the "22%") | decomposed the ti8 two-shot with `--perfarx` probe kernels: encode-only / encode+push / fold-only, vs the full row, M=2048/4096 | **dead, and the reframe is the prize**: encode = 4% of the row (36 µs of ~900); the P2P push runs at ~60 GB/s = **PCIe Gen5 x16 line rate** — the fabric is saturated, ti8 is already optimal per byte; fold ~200 µs is local-memory work pp doesn't wait on (row 12/13 showed pp isn't link-bound) | CLOSED — no codec win exists; “22% tax” was line-rate physics |
 
 ## Kill levels — which dead ends are actually closed
 
@@ -58,9 +58,9 @@ promotion truth; quick concurrency ladders within windows.
 
 ## Open levers, ranked
 
-1. **Codec 22%** — the per-byte efficiency of the fold/push path (phase-split
-   microbench pending). Now the only bytes-side lever left: every collective
-   on the lossy wire already shares this one codec.
+1. **Decode-side config**: big steps (interval 4096 / budget 8192) measured
+   +2…3% c8 and −2…4% pp — a two-flag promotion if the serving mix is
+   decode-heavy. No new code; already paired twice (rows 12 + W22).
 2. exact-wire configs only: the fused gather/write rows (row 13) still have
    territory there — on a lossy wire they are companions of #100, not wins.
 3. **span_min sweep** — hard floor 16384 tokens under all_vram was priced for
