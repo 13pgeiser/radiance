@@ -12867,6 +12867,193 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
     }
 }
 
+/* ------------------------------------------------------------------ the 4-rank all-reduce, timed
+ *
+ * WHAT A PRODUCTION CROSS-RANK ROW COSTS PER LAUNCH, and what the link actually moves. The
+ * question this decides: is 4-rank TP running its all-reduces efficiently, or is the grid under-
+ * provisioned -- the design block count (R4D_AR_NB_DESIGN, r4d_ar_wide.h) is 16 while the prefill
+ * shape gives a rank 40960 wire groups, so one block pushes 2560 of them. Hence the nblocks sweep
+ * {16, 32, 64}: 64 is R4D_AR_WIDE_MAX_BLOCKS, the capacity the flag array (64 x world words) and
+ * the seq counters (2 x 64 + 32 words) are sized for, so the sweep runs right up to the ceiling
+ * the entry clamps to and not past it.
+ *
+ * EVERY ARM RUNS ONCE PER ITERATION, IN ONE LOOP, and the host syncs ONCE at the end of the
+ * stretch -- the discipline libr4d/isa/graphrate.hip states: clock and scheduler state drift
+ * between runs by more than the differences being measured, so arms taken in sequence are not
+ * comparable to each other. Submits into a busy ring is the honest regime (graphrate again), so
+ * nothing synchronises per iteration; each launch sits between two events on its rank's stream and
+ * the pair's elapsed time is that launch's DEVICE cost, which for a collective includes waiting
+ * for the peers -- the four ranks run the identical arm sequence and the handshake keeps them in
+ * lockstep anyway. The median of `iters` per arm is the figure.
+ *
+ * THE SHAPES ARE PROD's: n=2560 bf16 at world 4. The M=16 row (81920 B) is UNDER the 131072 B
+ * floor the case table states, so the ti8 entry declines it and the exact one-shot folds it --
+ * timed as the fallback it is, with the one-shot's byte formula. M=128 (655360 B) is the smallest
+ * row here over the floor, so the ti8 wire actually rides. M=2048 is the shipped prefill chunk.
+ * The exact two-shot at M=2048 is the control: same grid law, bf16 shards instead of int8 wire.
+ *
+ * GB/s is WIRE BYTES A RANK MOVES PER LAUNCH, both directions, per the kernels' own push loops:
+ *   ti8 two-shot    12 * (numel/128) * 38  -- 2 hops x (3 peers written + 3 read) x one shard's
+ *                   wire, sg*38 B for sg = numel/(32*4) groups; the payload is 38 B per 32-
+ *                   element group (codes | record | scale), 1 B a element on top of the fold.
+ *   exact two-shot  6 * numel              -- 2 hops x 6 directions x numel/4 elements x 2 B.
+ *   exact one-shot  12 * numel             -- one hop, the WHOLE message each way to 3 peers.
+ * Every rank moves the same number, so one figure per launch says it. */
+struct ArPerfArm {
+    const RadKernelInfo* row;
+    const char* label;
+    int64_t numel;                 /* the message, in elements (M * 2560) */
+    int nblocks;                   /* 0 = the row's own scaling rule */
+    double bytes;                  /* wire bytes a rank moves per launch, read + write */
+    const char* note;
+};
+
+struct ArPerf {
+    int rank = 0, dev = 0, world = 4, iters = 300;
+    std::vector<ArPerfArm> arms;
+    std::vector<double> us;        /* median of iters per arm; empty if this rank did not run */
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+};
+
+static void ar_perf_worker(ArPerf* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const RadKernelInfo* r_ti8  = t->arms[0].row;
+    const int64_t most = t->arms.back().numel;   /* the arms are declared smallest-first */
+    /* Both inits take the SAME cache key {rank, 4, bf16, most} (r4d_ar_entry.hip's acquire), so
+     * the instance cache hands out ONE set of buffers -- exactly what the engine sees, and the
+     * shared seq/parity counters are documented safe for interleaved rows (ar_hc_worker). */
+    std::vector<RadParam> ip = { PI("world_size", t->world), PI("numel", most),
+                                 PS("dtype", "bf16"), PI("exact", 0), PI("min_bytes", 131072) };
+    void* inst = nullptr;
+    t->rc_init = r_ti8->init(ip.data(), (int)ip.size(), t->rank, t->world, &inst);
+    if (t->rc_init != RAD_OK) return;
+    ip[3] = PI("exact", 1);
+    void* inst_x = nullptr;
+    t->rc_init = t->arms.back().row->init(ip.data(), (int)ip.size(), t->rank, t->world, &inst_x);
+    if (t->rc_init != RAD_OK) { if (inst && r_ti8->fini) r_ti8->fini(inst); return; }
+
+    /* One buffer, initialized once, every arm in place over it (in place is safe for both rows:
+     * a thread owns its words in every phase and no peer reads this rank's input). Allocated with
+     * hipMalloc, not dalloc -- g_allocs is one host-side list and four rank threads race on it. */
+    void* buf = nullptr;
+    if (hipMalloc(&buf, (size_t)most * 2) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; }
+    else {
+        std::vector<uint16_t> h((size_t)most);
+        for (int64_t i = 0; i < most; ++i) h[(size_t)i] = h_to_bf16(ar_ti8_value(t->rank, i));
+        st_memcpy(buf, h.data(), h.size() * 2, hipMemcpyHostToDevice);
+        auto launch = [&](const ArPerfArm& ar) {
+            std::vector<RadParam> ps = { PI("world_size", t->world), PI("numel", ar.numel),
+                                         PS("dtype", "bf16"), PI("min_bytes", 131072),
+                                         PI("nblocks", ar.nblocks) };
+            RadTensor ts[1] = { T(buf, RAD_BF16, { ar.numel }) };
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts; a.n_t = 1;
+            a.p = ps.data(); a.n_p = (int)ps.size();
+            a.instance = ar.row == r_ti8 ? inst : inst_x;
+            a.rank = t->rank; a.world_size = t->world;
+            return ar.row->launch(&a, nullptr);
+        };
+        /* One warm launch per arm, and the check that the row SERVES it. A refused arm is NOT
+         * skipped locally: whether an entry serves a shape is a function of (numel, min_bytes,
+         * world) only, so it is the same answer on every rank -- but a launch that returned
+         * without dispatching would leave the PEERS spinning on its handshake, so one refusal
+         * anywhere ends the whole run rather than desynchronising it. */
+        for (const ArPerfArm& ar : t->arms) {
+            const int rc = launch(ar);
+            if (rc != RAD_OK && t->rc_launch == RAD_OK) t->rc_launch = rc;
+        }
+        st_stream_sync(nullptr);
+        if (t->rc_launch == RAD_OK) {
+            const int na = (int)t->arms.size();
+            std::vector<hipEvent_t> ev(2 * (size_t)na * (size_t)t->iters);
+            for (hipEvent_t& e : ev) st_ev_create(&e);
+            for (int i = 0; i < t->iters; ++i)
+                for (int k = 0; k < na; ++k) {
+                    st_ev_record(ev[2 * ((size_t)k * t->iters + i)], nullptr);
+                    launch(t->arms[(size_t)k]);
+                    st_ev_record(ev[2 * ((size_t)k * t->iters + i) + 1], nullptr);
+                }
+            st_stream_sync(nullptr);           /* ONE sync for the whole stretch */
+            t->us.resize(t->arms.size(), 0.0);
+            for (int k = 0; k < na; ++k) {
+                std::vector<float> tt;
+                for (int i = 0; i < t->iters; ++i) {
+                    float ms = 0.0f;
+                    st_ev_elapsed(&ms, ev[2 * ((size_t)k * t->iters + i)],
+                                  ev[2 * ((size_t)k * t->iters + i) + 1]);
+                    tt.push_back(ms);
+                }
+                std::sort(tt.begin(), tt.end());
+                t->us[(size_t)k] = (double)tt[tt.size() / 2] * 1000.0;
+            }
+            for (hipEvent_t& e : ev) st_ev_destroy(e);
+        }
+        st_free(buf);
+    }
+    if (inst_x && t->arms.back().row->fini) t->arms.back().row->fini(inst_x);
+    if (inst && r_ti8->fini) r_ti8->fini(inst);
+}
+
+static void ar_perf(const Plugin& pl, int iters) {
+    if (iters <= 0) iters = 300;
+    int nd = 0;
+    std::vector<int> devs;
+    if (hipGetDeviceCount(&nd) == hipSuccess)
+        for (int d = 0; d < nd; ++d) {
+            hipDeviceProp_t p;
+            if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
+            if (std::strncmp(p.gcnArchName, "gfx1201", 7) == 0) devs.push_back(d);
+        }
+    if ((int)devs.size() < 4) {
+        std::printf("--perfar: skipped -- needs 4 gfx1201 cards, this box has %zu\n", devs.size());
+        return;
+    }
+    const RadKernelInfo* ti8   = find(pl, "ar_twoshot_4rank_ti8");
+    const RadKernelInfo* exact = find(pl, "ar_twoshot_4rank_exact");
+    if (!ti8 || !exact) { std::printf("--perfar: row absent\n"); return; }
+    const int64_t n = 2560;
+    auto tb = [&](int64_t M) { return 12.0 * (double)(M * n / 128) * 38.0; };
+    std::vector<ArPerfArm> arms = {
+        { ti8,   "ti8 M=16   nb=rule", 16 * n,   0, 12.0 * (double)(16 * n),
+          "81920 B under the 131072 floor: the exact one-shot folds it (12*numel B)" },
+        { ti8,   "ti8 M=128  nb=16",   128 * n, 16,  tb(128), "the wire rides (655360 B over the floor)" },
+        { ti8,   "ti8 M=128  nb=32",   128 * n, 32,  tb(128), "" },
+        { ti8,   "ti8 M=128  nb=64",   128 * n, 64,  tb(128), "64 = R4D_AR_WIDE_MAX_BLOCKS, the flag/seq capacity" },
+        { ti8,   "ti8 M=2048 nb=16",   2048 * n, 16, tb(2048), "the shipped prefill chunk; nb=16 is R4D_AR_NB_DESIGN" },
+        { ti8,   "ti8 M=2048 nb=32",   2048 * n, 32, tb(2048), "" },
+        { ti8,   "ti8 M=2048 nb=64",   2048 * n, 64, tb(2048), "" },
+        { exact, "exact M=2048 nb=rule", 2048 * n, 0, 6.0 * (double)(2048 * n),
+          "control: bf16 shards, the row's own rule (capped at nb_cap 16)" },
+    };
+    std::printf("perfar: 4-rank all-reduce rows at n=%lld bf16 world 4, %d iterations, "
+                "arms interleaved per iteration, one host sync per stretch\n", (long long)n, iters);
+    std::vector<ArPerf> t(4);
+    std::vector<std::thread> th;
+    for (int r = 0; r < 4; ++r) {
+        t[(size_t)r] = ArPerf{ r, devs[(size_t)r], 4, iters, arms, {}, RAD_E_STATE, RAD_OK };
+        th.emplace_back(ar_perf_worker, &t[(size_t)r]);
+    }
+    for (std::thread& x : th) x.join();
+    std::string rcs;
+    bool up = true;
+    for (const ArPerf& x : t) {
+        up = up && x.rc_init == RAD_OK && x.rc_launch == RAD_OK && !x.us.empty();
+        rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+    }
+    if (!up) { std::printf("  --perfar: init/launch failed, rc %s\n", rcs.c_str()); return; }
+    /* The summary block, from rank 0 (the launch sequence is identical on every rank and the
+     * handshake keeps them in lockstep, so any rank's medians answer the question). */
+    std::printf("  wire B/rank/launch: ti8 12*(numel/128)*38 (2 hops x 6 x 38B/32elem group, "
+                "read+write); exact two-shot 6*numel; exact one-shot 12*numel\n");
+    std::printf("  perfar us/launch | GB/s  (median of %d)\n", iters);
+    for (size_t k = 0; k < arms.size(); ++k) {
+        const double us = t[0].us[k];
+        std::printf("  %-20s %9.1f us/launch | %7.1f GB/s   %s\n", arms[k].label, us,
+                    us > 0 ? arms[k].bytes / (us * 1e3) : 0.0, arms[k].note);
+    }
+}
+
 /* ------------------------------------------------------------------ the device sweep */
 
 /* NGRAM_IDS' `ahead_ids`: the prompt that follows the step, hashed in the same launch. Step one
@@ -14964,7 +15151,13 @@ static void usage(void) {
                 "             about a third of the step. M is 1 + n_spec.\n"
                 "             rad-tune's declared graph does not reach a gemm_nt_q row, so this\n"
                 "             is the only way to sweep it. Safe to chase hard: the head only\n"
-                "             proposes, so its output bits change acceptance, not text.\n");
+                "             proposes, so its output bits change acceptance, not text.\n"
+                "  --perfar [iters]:  the 4-rank all-reduce rows at prod's shape (n=2560 bf16),"
+                "             the ti8 two-shot at M=16 (under the wire's floor, so the exact"
+                "             one-shot folds it), M=128 and M=2048 over an nblocks sweep"
+                "             {16,32,64}, plus the exact two-shot control. Arms interleaved per"
+                "             iteration, one host sync per stretch; prints us/launch and wire"
+                "             GB/s a rank moves. Needs 4 gfx1201 cards, skips itself without.\n");
 }
 
 int main(int argc, char** argv) {
@@ -14984,6 +15177,7 @@ int main(int argc, char** argv) {
     int moe_it = 20;
     long long m16_m = 0, m16_e = 256, m16_k = 10, m16_d = 0;
     int m16_it = 20;
+    int perfar = 0, perfar_it = 300;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--real")) {
             if (i + 5 >= argc) { usage(); return 2; }
@@ -15062,6 +15256,10 @@ int main(int argc, char** argv) {
             sop_m = std::strtoll(argv[++i], nullptr, 0);
             sop_k = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != '-') sop_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfar")) {
+            /* The 4-rank all-reduce row costs, per launch, over an nblocks sweep. */
+            perfar = 1;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) perfar_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--case")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_case = argv[++i];
@@ -15111,6 +15309,17 @@ int main(int argc, char** argv) {
 #endif
         return 0;
     }
+    if (perfar) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ar_perf(pl, perfar_it);
+        dfree_all();
+#else
+        skip("4-rank all-reduce row timing", "built without HIP");
+#endif
+        return 0;
+    }
+
     if (qsa_ctx) {
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
