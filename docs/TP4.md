@@ -39,7 +39,8 @@ promotion truth; quick concurrency ladders within windows.
 ## Open levers, ranked
 
 1. **Codec 22%** (waiting on perfarx phase split) — amplified by W20.
-2. **W20 ti8 gather** — memo ready, then build → GPU byte-identity → pp window.
+2. exact-wire configs only: the fused gather/write rows (row 13) still have
+   territory there — on a lossy wire they are companions of #100, not wins.
 3. **span_min sweep** — hard floor 16384 tokens under all_vram was priced for
    expert_tiered's cost, which `all_vram` measured away; sub-16K prompts may
    want to span (pp win at agent-typical lengths). One boot-flag arm + window.
