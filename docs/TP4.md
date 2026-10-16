@@ -25,20 +25,22 @@ Every "dead" row is a *measured* dead — the mechanism, not a guess.
 | 10 | F1 rank-load balancer | rebalance shard columns to equalize rank work | ~+1.3% at 64K only; **bit-changing output** | not shipped (bit-identity beats 1.3%) |
 | 11 | step-graph capture (launch overhead) | replay decode passes as HIP graphs (`isa/graphrate.hip` arms) | trunk submit = **backpressure** (device-bound; host hidden) → capture irrelevant for trunk; draft-pass gap real but hidden by other requests at c8+ | closed for trunk; draft-loop variant unmeasured (pays only at c1/c2) |
 | 12 | **W19** clean lane | revert R1+R3, keep R2+R6, re-gate | **parity** (c8 +0.45%, c16 −0.08%, noise band) → deletions cost nothing | **SHIPPED = prod** |
-| 13 | **W20** ti8 gather (`ar_gather_hc_write_4rank` + ti8 wire) | MoE gather is the last 2 B/elem collective (49 sites, `wire==0`); halve its bytes like the AR rows | **open**; expect 2–4% pp, decode untouched (under floor) | not yet built |
+| 13 | ti8 gather row (`ar_gather_hc_write_4rank_ti8`) | hypothesis: the MoE gather is the last exact-wire (2 B/elem) collective; move it to ti8 like the AR rows | **premise collapsed by code reading**: on the lossy band the MoE boundary runs the unfused triple `moe_gather + ar_twoshot_4rank_ti8 + hc_write` — the gather's all-reduce already rides ti8. The `wire==0` fused row serves exact territory only; what a ti8 gather row would buy there is launch fusion, measured null (row 7) | demoted: companion of #100, exact-wire configs only |
 | 14 | codec inner-loop (the "22%") | ti8 moves ½ the bytes of exact in ~0.65× the time — fold/push not free; `--perfar` proved 34.5 vs 37.9 GB/s | phase-split probes (encode / P2P-push / fold, +M=4096 band ceiling) in flight via `--perfarx` | **OPEN** — the biggest unexploited lever on this fabric |
 
 ## Instruments (not lanes, but they decide lanes)
 
 `--debug-graph` boot (2 min): which row the config *actually selects* —
-killed R3, W15 premises, proved R2/W20 sites. `--perfar/--perfarx`:
+killed R3 and W15 premises, and pinned R2's sites — note it lists declared bands, so a row can match on paper while a different row serves the step; confirm against the running step. `--perfar/--perfarx`:
 cross-rank row us/launch + GB/s, arms interleaved one loop (drift rule).
 `rad-kbench`: kernel-vs-reference replay. BetterBench `berris-standard`:
 promotion truth; quick concurrency ladders within windows.
 
 ## Open levers, ranked
 
-1. **Codec 22%** (waiting on perfarx phase split) — amplified by W20.
+1. **Codec 22%** — the per-byte efficiency of the fold/push path (phase-split
+   microbench pending). Now the only bytes-side lever left: every collective
+   on the lossy wire already shares this one codec.
 2. exact-wire configs only: the fused gather/write rows (row 13) still have
    territory there — on a lossy wire they are companions of #100, not wins.
 3. **span_min sweep** — hard floor 16384 tokens under all_vram was priced for
@@ -60,14 +62,17 @@ Where each element lives in one decode/prefill step (per layer, TP4):
    ┌────────────────────────────────────────────────────────────┐
    │ link gate (R2/#94): collective must release it itself,     │
    │ else every yielding DMA waits out the whole collective.    │
-   │ W20 kernel MUST honor this — regression = re-lose the 3.7% │
+   │ any NEW collective row MUST honor it or re-lose the 3.7%        │
    └────────────────────────────────────────────────────────────┘
                      KERNEL LAYER (per layer ×8 + MTP head ×2)
   attn out ──► AR ──► hc_write ──► router ──► MoE gather ──► hc_write
               │          │                       │
-              │          │                       └─ ar_gather_hc_write_4rank
-              │          │                          exact wire (2B/elem)  ◄─ W20:
-              │          │                          R3 fused it, 0 selects;   ti8 wire
+              │          │                       └─ MoE boundary: on the lossy wire
+              │          │                          this is the UNFUSED triple (gather +
+              │          │                          ar_twoshot_4rank_ti8 + hc_write) — the
+              │          │                          gather's AR already rides ti8. The fused
+              │          │                          exact rows (R3: 0 selects; ti8 gather:
+              │          │                          launch fusion = row 7 null) serve exact
               │          │                          W17 fused ti8+write, no win
               │          └─ tiny op, 4µs launch floor (perfops) — not attackable
               │
@@ -85,8 +90,9 @@ Where each element lives in one decode/prefill step (per layer, TP4):
 ```
 
 Value stack, multiplicative where marked: PR78 overlaps the ARs · R2 unblocks
-DMA around them · W20 halves the gather bytes · codec-fix pays ALL ti8 rows
-(×2 surface once W20 lands).
+DMA around them · codec-fix pays every ti8 row, AR and gather alike — on the
+lossy wire both already share the one codec. The bytes lever is spent; the
+per-byte efficiency of the codec is what remains.
 
 ## Appendix A — cross-rank row microbench (`--perfar`, idle cards, 300 iters, arms interleaved one loop)
 
