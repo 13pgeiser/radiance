@@ -928,8 +928,9 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     ptr(b->out_ids);    ptr(b->q_lens);     ptr(b->ctx_lens);      ptr(b->num_accepted);
     ptr(b->spec_parent); ptr(b->checkpoint_tok); ptr(b->checkpoint_slot); ptr(b->draft_out_ids);
     /* The adapter ops' slot pointer. One address per rank for the engine's life, null without
-     * adapters; the slots themselves are read on the card, and the ops are issued whether or not a
-     * row has an adapter, so what a recorded pass launches never depends on their values. */
+     * adapters and on a step none of whose rows has one (then no adapter op is issued), so the pass
+     * with the ops and the pass without them are recorded apart. With the ops, the slots are read
+     * on the card, so what a recorded pass launches never depends on their values. */
     ptr(b->lora_slot);
     for (int g = 0; g < b->n_kv_groups; ++g) {
         const RadKVGroupBatch& k = b->kv[g];

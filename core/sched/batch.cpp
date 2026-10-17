@@ -814,6 +814,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
 
     Set& s = set_;
     const int64_t n_seq = (int64_t)plan.e.size();
+    bool any_lora = false;    /* does any row of this step run an adapter (RadBatch::lora_slot) */
 
     /* The context bound, rounded (see bound_bucket), before anything that derives from it. */
     int32_t max_ctx = 0, max_q = 0;
@@ -902,6 +903,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (lora_on_) {
             const int32_t ls = e.req ? e.req->lora_slot : -1;
             for (int32_t j = 0; j < e.n_tokens; ++j) s.h_lora[k + j] = ls;
+            if (ls >= 0 && e.n_tokens > 0) any_lora = true;
         }
         /* Rotary position of each row at its own position (draft-head rows rotate at the index
          * they write, not the token they embed). Three planes of n_tok. */
@@ -1108,7 +1110,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.n_mm_rows = n_mm;
         B.mm_rows = n_mm ? on_rank(base, b0, s.d_mmrow) : nullptr;
         B.mm_embd = n_mm ? mm_dev_[r] : nullptr;
-        B.lora_slot = lora_on_ ? on_rank(base, b0, s.d_lora) : nullptr;
+        /* Null on a step none of whose rows has an adapter: the core then issues no adapter op at
+         * all, so with adapters loaded a base-only step is the same pass as without them (and is
+         * recorded apart from an adapter step, pass_key reading the pointer). */
+        B.lora_slot = (lora_on_ && any_lora) ? on_rank(base, b0, s.d_lora) : nullptr;
         B.enc = 0;
         B.enc_n_patch = 0;
         B.enc_pixels = nullptr;

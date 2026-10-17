@@ -1148,6 +1148,33 @@ TEST(the_step_batch_carries_each_rows_adapter_slot) {
     for (int64_t i = 1; i < 65; ++i) CHECK_EQ(b->lora_slot[i], -1);   /* the base prefill */
 }
 
+/* With adapters served, a step none of whose rows has one carries a null slot pointer (the core
+ * then issues no adapter op), and the next step that has an adapter row carries the array again. */
+TEST(a_step_without_adapter_rows_has_no_slot_array) {
+    Fixture f;
+    f.build();
+    f.cfg.lora.max_loras = 2;
+    CHECK_OK(f.start());
+
+    f.submit(32, 8);
+    const RadBatch* b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, (int64_t)32);
+    CHECK(b->lora_slot == nullptr);
+    f.commit_plain();
+
+    auto r = f.request(16, 8);
+    r->lora_slot = 0;
+    r->lora_uid = 3;
+    CHECK(f.add(std::move(r)) != 0);
+    b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, (int64_t)17);
+    CHECK(b->lora_slot != nullptr);
+    CHECK_EQ(b->lora_slot[0], -1);                          /* the base request's decode row */
+    for (int64_t i = 1; i < 17; ++i) CHECK_EQ(b->lora_slot[i], 0);   /* the adapter prefill */
+}
+
 /* With no adapters served the field is null and the step slab is byte for byte what it was before
  * the field existed: the slot array is the only thing adapters add to it. */
 TEST(no_adapters_no_slot_array) {

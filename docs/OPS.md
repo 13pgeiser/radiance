@@ -634,7 +634,8 @@ an i32 per row naming its adapter's pool slot -- the step batch's `RadBatch::lor
 GEMM's first row on; **a row with `slot < 0 || slot >= S` is a base row and neither op touches
 it**: `lora_shrink` writes nothing into its `t` row, and `lora_expand` does not read or write its
 `y` row at all — so a base row stays bit for bit what the GEMM wrote, where `y + 0` would already
-have turned a -0 into +0.
+have turned a -0 into +0. On a step where no row has an adapter the slot pointer is null and the
+core issues neither op, so base-only traffic pays no launch for adapters that are loaded.
 
 - `lora_shrink`: `t[m, j] = Σ_k x(m, k) · lora_a[s, j, k]`, `s = slot[m]`, f32 accumulate.
   `a`/`a_scale` are the GEMM's own first two operands, and `x(m, k)` is the value `gemm_nt_q` uses

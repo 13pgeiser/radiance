@@ -424,10 +424,12 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
  * Here and only here: a row-parallel gemm's y is this rank's PARTIAL sum and the plugin reduces it
  * after this returns, so the delta rides the same reduction (B.A.x is linear in x's shards). Only
  * the trunk pass: a draft pass runs the drafter's weights, an encoder pass the tower's. A base row
- * (slot -1) is not touched by either kernel, so a step with no adapter rows computes exactly what
- * the same step without LoRA does. */
+ * (slot -1) is not touched by either kernel, and a step with no adapter row at all carries a null
+ * slot pointer and issues neither op: it is the pass the engine runs without LoRA, launch for
+ * launch, instead of two empty launches per targeted gemm. */
 int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (!batch_ || batch_->draft_pass != 0 || batch_->enc != 0 || batch_->gen != 0) return RAD_OK;
+    if (!batch_->lora_slot) return RAD_OK;      /* no row of this step has an adapter */
     const OpPlan& p = plans_[h];
     const LoraIssueSite& s = program_->lora_sites[(size_t)p.lora_site];
     if (n == RAD_N_BATCH) n = batch_->n_tok;
@@ -481,10 +483,6 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * every request's slot. It sits at one address per rank for the engine's life and is
      * rewritten in stream order before each step's kernels, so the pointer this launch records is
      * the one a replay of it reads. */
-    if (!batch_->lora_slot)
-        return abort_step_msg(h, RAD_E_STATE, "LoRA site: the step batch carries no per-row adapter "
-                                              "slot (RadBatch::lora_slot), so the engine was started "
-                                              "without adapters and should have declared no site");
     const LoraPool&    pool = program_->lora_pools[(size_t)s.pool];
     const rad_buf      t    = program_->lora_t[(size_t)s.t].lane[lane_ ? 1 : 0];
     RadOperand         slot = RAD_P_T(batch_->lora_slot + r0, RAD_I32);

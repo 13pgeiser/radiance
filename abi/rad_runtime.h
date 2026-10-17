@@ -55,9 +55,10 @@ typedef struct RadBatch {
      * row of a sequence carries its request's slot, fixed when the request was admitted, so a step
      * that mixes adapters and the base needs nothing else.
      *
-     * Null when the engine serves no adapters (no --lora and no --max-loras). The core issues the
-     * adapter ops itself and reads it there; a block with an adapter epilogue of its own reads it
-     * too. Like every array above it sits at one address per rank for the engine's life and is
+     * Null when the engine serves no adapters (no --lora and no --max-loras), and on a step where
+     * no row has an adapter: null means every row is a base row. The core issues the adapter ops
+     * itself and reads it there, issuing none on a null step; a block with an adapter epilogue of
+     * its own reads it too and must treat null the same way. Like every array above it sits at one address per rank for the engine's life and is
      * rewritten every step, so a recorded pass replays it. */
     const int32_t* lora_slot;
 
