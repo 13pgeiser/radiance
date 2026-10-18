@@ -16,68 +16,109 @@ namespace lq {
 
 namespace {
 
-/* H is damped, inverted and re-factorised into upper U with U^T U = H^-1, the form the sequential
- * loop wants: column i's error is divided by U[i][i] and spread over columns j > i with weight
- * U[i][j] (Frantar et al.'s formulation). Double throughout: a Cholesky is K^3/6 accumulations
- * deep, and f32 loses real conditioning on a matrix near-singular in the directions a rotation
- * flattened. */
+/* H is damped and factored into upper U with U^T U = H^-1, the form the sequential loop wants:
+ * column i's error is divided by U[i][i] and spread over columns j > i with weight U[i][j] (Frantar
+ * et al.'s formulation). With J the order reversal and L L^T = J H J, U = J L^-1 J: L^-1 is lower,
+ * so U is upper, and U^T U = J L^-T L^-1 J = J (J H J)^-1 J = H^-1. One Cholesky and one triangular
+ * inverse, each K^3/6 multiply-adds, blocked and over threads: a 17408-wide down projection's
+ * factor is a minute, where the unblocked Cholesky, full inverse and second Cholesky took hours.
+ * Double throughout: a Cholesky is K^3/6 accumulations deep, and f32 loses real conditioning on a
+ * matrix near-singular in the directions a rotation flattened. */
+
+/* sum_t a[t] b[t] in a fixed order, four running sums and then theirs, so the bytes do not depend
+ * on the thread count or on the width the compiler vectorises at. */
+double dot(const double* a, const double* b, int64_t n) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    int64_t t = 0;
+    for (; t + 4 <= n; t += 4) {
+        s0 += a[t] * b[t];
+        s1 += a[t + 1] * b[t + 1];
+        s2 += a[t + 2] * b[t + 2];
+        s3 += a[t + 3] * b[t + 3];
+    }
+    for (; t < n; ++t) s0 += a[t] * b[t];
+    return (s0 + s1) + (s2 + s3);
+}
+
+/* A = L L^T in place, L lower, right-looking over blocks of 96 columns: the block's own Cholesky,
+ * the rows below it solved against it, then the trailing matrix less the panel's outer product.
+ * That update is nearly all the work; its rows are independent, and it reads the panel copied out
+ * contiguous. The upper triangle is left as it was and not read again. */
 bool chol_lower(std::vector<double>& a, int64_t k) {
-    for (int64_t i = 0; i < k; ++i) {
-        for (int64_t j = 0; j <= i; ++j) {
-            double s = a[(size_t)(i * k + j)];
-            for (int64_t t = 0; t < j; ++t) s -= a[(size_t)(i * k + t)] * a[(size_t)(j * k + t)];
-            if (i == j) {
-                if (!(s > 0.0)) return false;
-                a[(size_t)(i * k + i)] = std::sqrt(s);
-            } else {
-                a[(size_t)(i * k + j)] = s / a[(size_t)(j * k + j)];
+    const int64_t nb = 96;
+    std::vector<double> p;
+    for (int64_t b0 = 0; b0 < k; b0 += nb) {
+        const int64_t b1 = std::min(k, b0 + nb), w = b1 - b0;
+        for (int64_t i = b0; i < b1; ++i)
+            for (int64_t j = b0; j <= i; ++j) {
+                const double s = a[(size_t)(i * k + j)] -
+                                 dot(&a[(size_t)(i * k + b0)], &a[(size_t)(j * k + b0)], j - b0);
+                if (i == j) {
+                    if (!(s > 0.0)) return false;
+                    a[(size_t)(i * k + i)] = std::sqrt(s);
+                } else {
+                    a[(size_t)(i * k + j)] = s / a[(size_t)(j * k + j)];
+                }
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t i = b1; i < k; ++i) {
+            double* x = &a[(size_t)(i * k + b0)];
+            for (int64_t j = 0; j < w; ++j) {
+                const double* l = &a[(size_t)((b0 + j) * k + b0)];
+                x[j] = (x[j] - dot(x, l, j)) / l[j];
             }
         }
-        for (int64_t j = i + 1; j < k; ++j) a[(size_t)(i * k + j)] = 0.0;
+        p.resize((size_t)((k - b1) * w));
+        for (int64_t i = b1; i < k; ++i)
+            std::memcpy(&p[(size_t)((i - b1) * w)], &a[(size_t)(i * k + b0)], (size_t)w * sizeof(double));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+        for (int64_t i = b1; i < k; ++i) {
+            const double* pi = &p[(size_t)((i - b1) * w)];
+            double* row = &a[(size_t)(i * k)];
+            for (int64_t j = b1; j <= i; ++j) row[j] -= dot(pi, &p[(size_t)((j - b1) * w)], w);
+        }
     }
     return true;
 }
 
-/* A = L L^T, factored in place -> A^-1, full and symmetric: L^-1 first, then L^-T L^-1. */
-void inv_from_chol(std::vector<double>& l, int64_t k) {
-    for (int64_t j = 0; j < k; ++j) {
-        l[(size_t)(j * k + j)] = 1.0 / l[(size_t)(j * k + j)];
-        for (int64_t i = j + 1; i < k; ++i) {
-            double s = 0.0;
-            for (int64_t t = j; t < i; ++t) s += l[(size_t)(i * k + t)] * l[(size_t)(t * k + j)];
-            l[(size_t)(i * k + j)] = -s / l[(size_t)(i * k + i)];
+/* L lower (chol_lower's) -> U = J L^-1 J, upper, into `u` (zeroed, k x k). Row r of L^-1 solves
+ * m L = e_r: backward over s, m[s] /= L[s][s], then m[t] -= m[s] L[s][t] for t < s, an update along
+ * L's row s. Four rows run together so each row of L is read once for the four; groups of rows are
+ * independent, the largest first since a row's cost grows as r^2. Row r of L^-1 is row k-1-r of U,
+ * reversed. */
+void upper_inverse(const std::vector<double>& l, int64_t k, float* u) {
+    const int64_t G = 4, ng = (k + G - 1) / G;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        std::vector<double> m((size_t)(G * k));
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (int64_t g = ng - 1; g >= 0; --g) {
+            const int64_t r0 = g * G, n = std::min(G, k - r0);
+            std::fill(m.begin(), m.begin() + n * k, 0.0);
+            for (int64_t q = 0; q < n; ++q) m[(size_t)(q * k + r0 + q)] = 1.0;
+            for (int64_t s = r0 + n - 1; s >= 0; --s) {
+                const double* ls = &l[(size_t)(s * k)];
+                for (int64_t q = std::max<int64_t>(0, s - r0); q < n; ++q) {
+                    double* mq = &m[(size_t)(q * k)];
+                    const double v = (mq[s] /= ls[s]);
+                    for (int64_t t = 0; t < s; ++t) mq[t] -= v * ls[t];
+                }
+            }
+            for (int64_t q = 0; q < n; ++q) {
+                const int64_t r = r0 + q;
+                float* ur = u + (size_t)((k - 1 - r) * k);
+                for (int64_t c = 0; c <= r; ++c) ur[k - 1 - c] = (float)m[(size_t)(q * k + c)];
+            }
         }
     }
-    std::vector<double> out((size_t)(k * k), 0.0);
-    for (int64_t i = 0; i < k; ++i)
-        for (int64_t j = 0; j <= i; ++j) {
-            double s = 0.0;
-            for (int64_t t = i; t < k; ++t) s += l[(size_t)(t * k + i)] * l[(size_t)(t * k + j)];
-            out[(size_t)(i * k + j)] = s;
-            out[(size_t)(j * k + i)] = s;
-        }
-    l.swap(out);
-}
-
-/* A -> U upper with A = U^T U. */
-bool chol_upper(std::vector<double>& a, int64_t k) {
-    for (int64_t i = 0; i < k; ++i) {
-        double d = a[(size_t)(i * k + i)];
-        for (int64_t t = 0; t < i; ++t) {
-            const double v = a[(size_t)(t * k + i)];
-            d -= v * v;
-        }
-        if (!(d > 0.0)) return false;
-        const double u = std::sqrt(d);
-        a[(size_t)(i * k + i)] = u;
-        for (int64_t j = i + 1; j < k; ++j) {
-            double s = a[(size_t)(i * k + j)];
-            for (int64_t t = 0; t < i; ++t) s -= a[(size_t)(t * k + i)] * a[(size_t)(t * k + j)];
-            a[(size_t)(i * k + j)] = s / u;
-        }
-        for (int64_t j = 0; j < i; ++j) a[(size_t)(i * k + j)] = 0.0;
-    }
-    return true;
 }
 
 struct Cache {
@@ -168,19 +209,15 @@ Gram gptq_factor(const char* dir, const char* name, int64_t K, int64_t domain, d
     if (dead)
         std::fprintf(stderr, "libquant: %lld of %lld columns of '%s' were never exercised by the "
                              "calibration corpus\n", (long long)dead, (long long)K, stem.c_str());
+    /* J H J is H's flat array reversed. */
+    std::reverse(acc.begin(), acc.end());
     if (!chol_lower(acc, K)) {
         std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
                              "damped; rounding it to nearest\n", stem.c_str());
         return keep(nullptr);
     }
-    inv_from_chol(acc, K);
-    if (!chol_upper(acc, K)) {
-        std::fprintf(stderr, "libquant: the inverse Hessian for '%s' would not factor; rounding "
-                             "it to nearest\n", stem.c_str());
-        return keep(nullptr);
-    }
-    auto u = std::make_shared<std::vector<float>>((size_t)(K * K));
-    for (size_t i = 0; i < u->size(); ++i) (*u)[i] = (float)acc[i];
+    auto u = std::make_shared<std::vector<float>>((size_t)(K * K), 0.0f);
+    upper_inverse(acc, K, u->data());
     /* Once per factor a layer's experts share, and once per dense weight, so a convert log says
      * which weights GPTQ took; an expert's own factor would be a line per expert. */
     if (layer || !calib_shared(name))
@@ -227,7 +264,7 @@ void gptq_quantise(const Grid& g, float* w, int32_t* codes, const Scales& scales
                 const float v = wr[i];
                 const float dq = one(n, i, v);
                 wr[i] = dq;
-                /* d is U[i][i], strictly positive: chol_upper refuses otherwise. */
+                /* d is U[i][i], the reciprocal of a Cholesky diagonal: positive. */
                 const float e = (v - dq) / d;
                 er[i - b0] = e;
                 for (int64_t j = i + 1; j < b1; ++j) wr[j] -= e * ur[j];
