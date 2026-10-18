@@ -113,8 +113,11 @@ int Ctx::prepare() {
     RAD_TRY(bind_routing());
     RAD_TRY(bind_profiling());
     /* Recorded passes need a recording backend, and are off whenever every issue must be seen:
-     * per-op profile, oracle. */
-    tape_on_ = record_passes_ && tape_supported() && !profiling_ && !oracle_;
+     * per-op profile, oracle, and a calibration run (RADIANCE_CALIB_DIR), whose taps count rows
+     * and write their Hessians from the step function (arch/common/rad_arch.h), which a played
+     * pass does not call. */
+    const char* calib = std::getenv("RADIANCE_CALIB_DIR");
+    tape_on_ = record_passes_ && tape_supported() && !profiling_ && !oracle_ && !(calib && *calib);
     return RAD_OK;
 }
 
