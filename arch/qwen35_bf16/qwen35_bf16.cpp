@@ -78,6 +78,8 @@ struct Model {
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    /* The lm_head's input, for calibration (rad_arch.h: CalibTap), with the last layer. */
+    CalibTap tap_out;
 
     /* ---- media (arch/common/rad_block_vit.h): the vision tower and the scatter of its rows,
      * declared only when the container carries a tower and the deployment asked for media. */
@@ -87,6 +89,18 @@ struct Model {
 
     std::vector<Layer> layers;
 };
+
+/* Every tap a rank sums reaches the target in the same step, so the last it writes, in step order,
+ * is the one that says the rank is done. */
+static void calib_announce_last(Model& m) {
+    CalibTap* last = nullptr;
+    for (Layer& l : m.layers)
+        for (CalibTap* t : { l.full ? &l.attn.tap_in : &l.gdn.tap_in,
+                             l.full ? &l.attn.tap_o : &l.gdn.tap_o, &l.mlp.tap_in, &l.mlp.tap_down })
+            if (t->op_gram) last = t;
+    if (m.tap_out.op_gram) last = &m.tap_out;
+    if (last) last->announce = true;
+}
 
 /* Declare runs once per rank, in one process, on the rank's own thread (spec §1, §9), so the
  * model state is indexed by rank and read back in step() with rad_rank(). */
@@ -328,14 +342,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     AttnGatedBF16::Wire aw{};
     aw.x = m.b_x; aw.h = m.b_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
     aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn;
+    /* This plugin's blocks tap their inputs for a qwen35 recipe's GPTQ (rad_arch.h: CalibTap); they
+     * declare nothing more unless RADIANCE_CALIB_DIR is set. */
+    aw.calib = true;
 
     GdnBF16::Wire gw{};
     gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go;
+    gw.calib = true;
 
     MlpBF16::Wire mw{};
     mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_gate_up; mw.ffn = m.b_ffn;
+    mw.calib = true;
 
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
@@ -384,6 +403,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_F64("eps", g.eps), RAD_F64("wadd", final_wadd), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(m.w_out_norm)),
                          {m.b_x}, {m.b_h});
+    RAD_ARCH_TRY(m.tap_out.declare(b, nm, g, m.n_main - 1, m.b_h, g.n_embd, false, { "output" }));
+    calib_announce_last(m);
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -455,6 +476,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     RAD_ISSUE(c, m.op_final_norm,
               brows(m.b_x, batch->n_tok), RAD_W(m.w_out_norm), brows(m.b_h, batch->n_tok));
+    m.tap_out.step(c, m.b_h, batch->n_tok);
 
     /* The lm_head runs only on the rows the sampler asked for; a mid-prompt prefill chunk has
      * n_out zero and skips it. */

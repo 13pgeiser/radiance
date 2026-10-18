@@ -235,6 +235,31 @@ and every difference is behind `#if QWEN35_MOE` in the shared source. It is a se
 unit rather than a branch on `n_expert` because the id is half the selection key, and one `.so`
 cannot claim both ids.
 
+## Calibration: the dense tap
+
+`qwen35_bf16` with `RADIANCE_CALIB_DIR` set declares a `gram_accum` on each distinct linear input
+and writes it under the stems the qwen35 recipes give the converted weights (as in
+`q38-27b-fp8block-df2.recipe`), not its own, for a recipe's `gptq calib=`: the attention norm's
+output as `attn_qg` / `attn_k` / `attn_v` or `ssm_inz` (plus the bf16 plugin's `ssm_in` / `ssm_z`),
+the FFN norm's as `ffn_gate_up`, the gated attention output as `attn_output`, the delta net's as
+`ssm_out`, silu(gate)·up as `ffn_down`, and the final norm's as `output`. One file, the rest hard
+links. Off, the plugin declares exactly what it did before. The taps are in the shared bf16 blocks
+but only a plugin that sets their `Wire::calib` declares them, so `lfm2_bf16` and `qwen3asr_bf16`,
+which share the MLP block, are unaffected.
+
+- **A row-split linear's input is gathered first.** At TP2 a rank holds half of `attn_output`'s,
+  `ssm_out`'s and `ffn_down`'s K, and a Hessian of the half misses the cross-rank products. The tap
+  `all_gather`s it, row-interleaved, so the gathered row is the weight's K order;
+  `engine_e2e_test` holds a TP2 run's Grams to a TP1 run's.
+- **Layer l's Grams are rank l % 2's**, so the cards share the memory and each file is written
+  once (libquant sums rank files, and two copies would count twice); `output` goes with the last
+  layer.
+- **They do not fit at once.** Qwen3.8-27B's are 94 GB, 1.2 GB a layer for the 17408-wide down
+  projection, so `RADIANCE_CALIB_LAYERS=a-b` taps a range and a calibration is several runs over
+  the same corpus.
+- **A calibration run records no passes** (`ctx.cpp`): the taps count rows and write their files
+  from the step function, which a played pass does not call.
+
 ---
 
 # `qwen4exp`: Qwen4-Exp / Qwen3.8-Flash-Next

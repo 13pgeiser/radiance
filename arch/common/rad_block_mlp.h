@@ -20,6 +20,10 @@ struct MlpBF16 {
         rad_buf h       = 0;   /* [max_tok, n_embd] normed input, then the down-projection output */
         rad_buf gate_up = 0;   /* [max_tok, 2 * n_ff] */
         rad_buf ffn     = 0;   /* [max_tok, n_ff] */
+        /* The plugin's opt-in to the calibration taps on this block's inputs (rad_arch.h:
+         * CalibTap), written under the qwen35 recipes' stems. Off, the block declares exactly what
+         * it did. */
+        bool    calib = false;
     };
 
     /* Checkpoint-side names for one layer. The plugin supplies them because only it knows both
@@ -38,6 +42,9 @@ struct MlpBF16 {
 
     rad_weight w_norm = 0, w_gate_up = 0, w_down = 0;
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
+    /* The calibration taps (rad_arch.h), on gate_up's input and on down's, gathered; only with
+     * Wire::calib. */
+    CalibTap tap_in, tap_down;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                  const Src& src);
@@ -64,6 +71,9 @@ inline int MlpBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
+    if (w.calib)
+        RAD_ARCH_TRY(tap_in.declare(b, nm, g, l, w.h, g.n_embd, false,
+                                    { nm.f("blk.%d.ffn_gate_up", l) }));
 
     op_gate_up = rw(b, RAD_OP(b, "gemm_nt",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", 2 * g.n_ff),
@@ -76,6 +86,9 @@ inline int MlpBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                                RAD_STR("dtype", g.dtype)),
                     RAD_NOWEIGHTS),
                 {w.gate_up}, {w.ffn});
+    if (w.calib)
+        RAD_ARCH_TRY(tap_down.declare(b, nm, g, l, w.ffn, g.n_ff, true,
+                                      { nm.f("blk.%d.ffn_down", l) }));
 
     op_down = rw(b, RAD_OP(b, "gemm_nt",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
@@ -108,8 +121,10 @@ inline void MlpBF16::step(RadCtx* c, const RadBatch* batch) const {
      * operands because a ranged parameter is collapsed to a band before issue (rad_arch.h). */
     const int64_t T = batch->n_tok;
     RAD_ISSUE(c, op_norm,    brows(w.x, T),       RAD_W(w_norm),    brows(w.h, T));
+    tap_in.step(c, w.h, T);
     RAD_ISSUE(c, op_gate_up, brows(w.h, T),       RAD_W(w_gate_up), brows(w.gate_up, T));
     RAD_ISSUE(c, op_act,     brows(w.gate_up, T), brows(w.ffn, T));
+    tap_down.step(c, w.ffn, T);
     RAD_ISSUE(c, op_down,    brows(w.ffn, T),     RAD_W(w_down),    brows(w.h, T));
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add,     brows(w.x, T),       brows(w.h, T),    brows(w.x, T));

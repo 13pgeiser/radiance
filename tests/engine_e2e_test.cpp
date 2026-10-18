@@ -997,6 +997,152 @@ TEST(runtime_lora_refuses_targets_it_cannot_serve_at_startup) {
     CHECK(has(s.log, "has the served model's own name"));
 }
 
+/* ================================================================== the calibration tap */
+
+/* One Hessian file of a calibration run (arch/common/rad_arch.h: calib_write_host), found under
+ * whichever rank wrote it. `ranks` counts the ranks that did: a layer's is written by one. */
+struct Gram {
+    int      ranks = 0;
+    uint32_t k = 0, rank = 0, domain = 0;
+    uint64_t rows = 0;
+    std::vector<float> h;
+    ino_t    ino = 0;
+    nlink_t  links = 0;
+};
+
+Gram read_gram(const std::string& dir, const std::string& stem) {
+    Gram g;
+    for (int r = 0; r < 2; ++r) {
+        const std::string p = dir + "/gram.r" + std::to_string(r) + "." + stem + ".bin";
+        struct stat st;
+        if (stat(p.c_str(), &st) != 0) continue;
+        ++g.ranks;
+        const std::string b = tiny::read_text(p);
+        if (b.size() < 32 || b.compare(0, 8, "RADGRAM2") != 0) return Gram{};
+        std::memcpy(&g.k, b.data() + 8, 4);
+        std::memcpy(&g.rank, b.data() + 12, 4);
+        std::memcpy(&g.rows, b.data() + 16, 8);
+        std::memcpy(&g.domain, b.data() + 24, 4);
+        if (b.size() != 32 + (size_t)g.k * g.k * 4) return Gram{};
+        g.h.resize((size_t)g.k * g.k);
+        std::memcpy(g.h.data(), b.data() + 32, g.h.size() * 4);
+        g.ino = st.st_ino;
+        g.links = st.st_nlink;
+    }
+    return g;
+}
+
+/* The tiny qwen35's files: layers 0 and 2 are delta nets, 1 and 3 full attention (interval 2). The
+ * first name of each group is the file, the rest hard links to it. */
+std::vector<std::vector<std::string>> qwen35_grams(int first, int last) {
+    std::vector<std::vector<std::string>> out;
+    for (int l = first; l <= last; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        if (l % 2) {
+            out.push_back({ p + "attn_qg", p + "attn_k", p + "attn_v" });
+            out.push_back({ p + "attn_output" });
+        } else {
+            out.push_back({ p + "ssm_in", p + "ssm_z", p + "ssm_inz" });
+            out.push_back({ p + "ssm_out" });
+        }
+        out.push_back({ p + "ffn_gate_up" });
+        out.push_back({ p + "ffn_down" });
+    }
+    if (last == 3) out.push_back({ "output" });
+    return out;
+}
+
+/* A calibration run of the tiny qwen35 over the corpus, the tap writing after 1000 tokens. */
+Ran calibrate(const std::string& dir, int ranks, const char* layers = nullptr) {
+    std::vector<std::string> a = { "--kld-record", dir + "/rec", "--kld-corpus", world().corpus,
+                                   "--max-num-batched-tokens", "512", "--max-num-seqs", "1" };
+    std::vector<std::string> e = { "RADIANCE_CALIB_DIR=" + dir, "RADIANCE_CALIB_TOKENS=1000" };
+    if (ranks > 1) {
+        a.insert(a.end(), { "--tp", std::to_string(ranks) });
+        e.push_back("RADIANCE_HOST_DEVICES=" + std::to_string(ranks));
+    }
+    if (layers) e.push_back(std::string("RADIANCE_CALIB_LAYERS=") + layers);
+    return radiance(world().qwen35, a, e);
+}
+
+/* The dense tap at two ranks gathers each row-split linear's input (the attention and delta-net
+ * output projections, the MLP's down) to its full width in the weight's own K order, and splits
+ * the layers between the ranks. Its Hessians must be one rank's within rounding: a gather placed
+ * by concatenation instead of by row, or a slice's Gram, is a different matrix, not a rounding of
+ * it. A layer range writes exactly that range's files, the same as the full run's. */
+TEST(qwen35_calibration_at_two_ranks_writes_one_ranks_hessians) {
+    REQUIRE(world().ok);
+    tiny::TempDir one("e2e_calib1"), two("e2e_calib2"), part("e2e_calib_part");
+    const Ran r1 = calibrate(one.path, 1);
+    REQUIRE_RAN(r1);
+    const Ran r2 = calibrate(two.path, 2);
+    REQUIRE_RAN(r2);
+    const Ran rp = calibrate(part.path, 2, "1-2");
+    REQUIRE_RAN(rp);
+    CHECK(r1.log.find("calibration wrote rank 0's Hessians") != std::string::npos);
+    for (const char* line : { "calibration wrote rank 0's Hessians",
+                              "calibration wrote rank 1's Hessians" }) {
+        CHECK(r2.log.find(line) != std::string::npos);
+        CHECK(rp.log.find(line) != std::string::npos);
+    }
+
+    for (const std::vector<std::string>& names : qwen35_grams(0, 3)) {
+        const Gram a = read_gram(one.path, names[0]), b = read_gram(two.path, names[0]);
+        CHECK_EQ(a.ranks, 1);
+        CHECK_EQ(b.ranks, 1);
+        if (a.ranks != 1 || b.ranks != 1) {
+            fprintf(stderr, "    %s: %d and %d files\n", names[0].c_str(), a.ranks, b.ranks);
+            continue;
+        }
+        CHECK_EQ(a.k, b.k);
+        CHECK_EQ(a.rows, b.rows);
+        CHECK(a.rows >= 1000);
+        CHECK_EQ(a.domain, 0u);
+        CHECK_EQ(b.domain, 0u);
+        /* Layer l is rank l % 2's; the lm_head's input goes with layer 3. */
+        const int l = names[0] == "output" ? 3 : std::atoi(names[0].c_str() + 4);
+        CHECK_EQ(b.rank, (uint32_t)(l % 2));
+        CHECK_EQ((uint32_t)a.links, (uint32_t)names.size());
+        for (size_t i = 1; i < names.size(); ++i) {
+            CHECK_EQ(read_gram(one.path, names[i]).ino, a.ino);
+            CHECK_EQ(read_gram(two.path, names[i]).ino, b.ino);
+        }
+        if (a.k != b.k) continue;
+        double d2 = 0, n2 = 0, dmax = 0, nmax = 0;
+        for (size_t i = 0; i < a.h.size(); ++i) {
+            const double d = (double)a.h[i] - b.h[i];
+            d2 += d * d;
+            n2 += (double)a.h[i] * a.h[i];
+            dmax = std::max(dmax, std::fabs(d));
+            nmax = std::max(nmax, std::fabs((double)a.h[i]));
+        }
+        const double rel = std::sqrt(d2 / std::max(n2, 1e-30));
+        if (rel > 1e-2 || dmax > 2e-2 * nmax)
+            fprintf(stderr, "    %s: k %u, relative difference %.3g, largest %.3g of %.3g\n",
+                    names[0].c_str(), a.k, rel, dmax, nmax);
+        CHECK(rel <= 1e-2);
+        CHECK(dmax <= 2e-2 * nmax);
+
+        const Gram p = read_gram(part.path, names[0]);
+        const bool in = l >= 1 && l <= 2 && names[0] != "output";
+        CHECK_EQ(p.ranks, in ? 1 : 0);
+        if (in && p.ranks == 1) CHECK(p.h == b.h);
+    }
+}
+
+/* A layer range that is not one, or reaches past the model's 4 layers, refuses to start: it would
+ * otherwise replay the whole corpus and write nothing, or another range's Hessians. */
+TEST(qwen35_calibration_refuses_a_bad_layer_range) {
+    REQUIRE(world().ok);
+    for (const char* bad : { "2-1", "1-x", "1-", "x", "-1", "0-4" }) {
+        tiny::TempDir d("e2e_calib_bad");
+        const Ran r = calibrate(d.path, 1, bad);
+        if (r.status == 0) fprintf(stderr, "    RADIANCE_CALIB_LAYERS=%s ran\n", bad);
+        CHECK(r.status != 0);
+        CHECK(r.log.find("is not a layer range") != std::string::npos);
+    }
+}
+
 /* ================================================================== against transformers */
 
 /* Each family's forward pass against transformers' own, run in float32 over the same weights

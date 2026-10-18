@@ -2610,6 +2610,7 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `RADIANCE_TUNE` | pin a kernel's tunable axes instead of reading the tune cache: `op:key=value[,key=value][;op:...]`. For comparing tunings, not for deployment |
 | `RADIANCE_CALIB_DIR` | where an engine run writes calibration data for a recipe's `gptq calib=DIR` |
 | `RADIANCE_CALIB_TOKENS` | with `RADIANCE_CALIB_DIR`, the tokens the calibration tap accumulates before it writes and switches itself off (default 65536) |
+| `RADIANCE_CALIB_LAYERS` | with `RADIANCE_CALIB_DIR`, the layers a dense model's tap records, `a-b` inclusive or one layer `a` (default every layer); anything else, or a layer past the model's, refuses to start: a dense trunk's Hessians can outgrow the cards, so a calibration is one run per range (ARCHITECTURES.md, "Calibration: the dense tap") |
 | `RADIANCE_PROFILE_EVERY` | with `--profile-ops`, dump the per-op table every N steps (default 32) |
 | `RADIANCE_LOG_STEPS` | log one line per step: its phase, sequences, and each one's token count and context (§4.5) |
 

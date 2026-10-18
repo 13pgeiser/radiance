@@ -42,6 +42,10 @@ struct AttnGatedBF16 {
         rad_buf q    = 0;   /* [max_tok, q_dim]   de-interleaved, normed, rotated */
         rad_buf gate = 0;   /* [max_tok, q_dim]   sigmoid of the de-interleaved gate */
         rad_buf attn = 0;   /* [max_tok, q_dim]   attention output, then gated in place */
+        /* The plugin's opt-in to the calibration taps on this block's inputs (rad_arch.h:
+         * CalibTap), written under the qwen35 recipes' stems. Off, the block declares exactly what
+         * it did. */
+        bool    calib = false;
     };
 
     /* Checkpoint-side names for one layer, supplied by the plugin, which owns the map (spec §2.4):
@@ -69,6 +73,9 @@ struct AttnGatedBF16 {
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op op_attn = 0, op_kv_store = 0, op_sigmoid = 0, op_gate = 0;
     rad_op op_o = 0, op_ar = 0, op_add = 0;
+    /* The calibration taps (rad_arch.h): q|gate, k and v share the normed input; the output
+     * projection's gated input is gathered. Only with Wire::calib. */
+    CalibTap tap_in, tap_o;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src);
@@ -139,6 +146,10 @@ inline int AttnGatedBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
+    if (w.calib)
+        RAD_ARCH_TRY(tap_in.declare(b, nm, g, l, w.h, g.n_embd, false,
+                                    { nm.f("blk.%d.attn_qg", l), nm.f("blk.%d.attn_k", l),
+                                      nm.f("blk.%d.attn_v", l) }));
 
     op_qg = rw(b, RAD_OP(b, "gemm_nt",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", qg_dim),
@@ -231,6 +242,9 @@ inline int AttnGatedBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                 RAD_STR("dtype", g.dtype)),
                      RAD_NOWEIGHTS),
                  {w.attn, w.gate}, {w.attn});
+    if (w.calib)
+        RAD_ARCH_TRY(tap_o.declare(b, nm, g, l, w.attn, q_dim, true,
+                                   { nm.f("blk.%d.attn_output", l) }));
 
     op_o = rw(b, RAD_OP(b, "gemm_nt",
                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
@@ -271,6 +285,7 @@ inline void AttnGatedBF16::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
 
     RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    tap_in.step(c, w.h, T);
     RAD_ISSUE(c, op_qg,   brows(w.h, T), RAD_W(w_qg),   brows(w.qg, T));
     RAD_ISSUE(c, op_kp,   brows(w.h, T), RAD_W(w_k),    brows(w.k, T));
     RAD_ISSUE(c, op_vp,   brows(w.h, T), RAD_W(w_v),    brows(w.v, T));
@@ -301,6 +316,7 @@ inline void AttnGatedBF16::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
                 bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
     RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
+    tap_o.step(c, w.attn, T);
 
     RAD_ISSUE(c, op_o, brows(w.attn, T), RAD_W(w_o), brows(w.h, T));
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);

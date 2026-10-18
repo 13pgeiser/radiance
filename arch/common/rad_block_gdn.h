@@ -75,6 +75,10 @@ struct GdnBF16 {
         rad_buf beta = 0;   /* [max_tok, n_head_v] */
         rad_buf kkt  = 0;   /* [max_tok, n_head_v, chunk]  the within-chunk inverse */
         rad_buf o    = 0;   /* [max_tok, n_head_v, head_v] */
+        /* The plugin's opt-in to the calibration taps on this block's inputs (rad_arch.h:
+         * CalibTap), written under the qwen35 recipes' stems. Off, the block declares exactly what
+         * it did. */
+        bool    calib = false;
     };
 
     /* Checkpoint-side names for one layer; the plugin owns the spelling (spec §2.4). */
@@ -105,6 +109,10 @@ struct GdnBF16 {
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     rad_op op_out = 0, op_ar = 0, op_add = 0;
+    /* The calibration taps (rad_arch.h): the input projections share the normed input (ssm_inz
+     * is the fused name the quantised qwen35 plugins pack qkv|z under); the output projection's
+     * gated input is gathered. Only with Wire::calib. */
+    CalibTap tap_in, tap_o;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
@@ -181,6 +189,10 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)), {w.x}, {w.h});
+    if (w.calib)
+        RAD_ARCH_TRY(tap_in.declare(b, nm, g, l, w.h, g.n_embd, false,
+                                    { nm.f("blk.%d.ssm_in", l), nm.f("blk.%d.ssm_z", l),
+                                      nm.f("blk.%d.ssm_inz", l) }));
     op_in = rw(b, RAD_OP(b, "gemm_nt",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", in_dim),
                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -242,6 +254,8 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                          g.max_spec > 0 ? "anchor" : "per_candidate")),
                       RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
                   {w.q, w.k, w.v, w.in, w.z}, {w.o});
+    if (w.calib)
+        RAD_ARCH_TRY(tap_o.declare(b, nm, g, l, w.o, v_dim, true, { nm.f("blk.%d.ssm_out", l) }));
 
     op_out = rw(b, RAD_OP(b, "gemm_nt",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
@@ -279,6 +293,7 @@ inline void GdnBF16::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t H        = cfg.n_head_v;
 
     RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    tap_in.step(c, w.h, T);
     RAD_ISSUE(c, op_in,   brows(w.h, T), RAD_W(w_in),   brows(w.in, T));
     RAD_ISSUE(c, op_z,    brows(w.h, T), RAD_W(w_z),    brows(w.z, T));
 
@@ -348,6 +363,7 @@ inline void GdnBF16::step(RadCtx* c, const RadBatch* batch) const {
                     brow_slice(w.o, DT, PT, v_dim), brow_slice(w.z, DT, PT, v_dim),
                     RAD_W(w_out_norm), brow_slice(w.o, DT, PT, v_dim));
     }
+    tap_o.step(c, w.o, T);
     RAD_ISSUE(c, op_out, brows(w.o, T), RAD_W(w_out), brows(w.h, T));
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));

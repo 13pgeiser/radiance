@@ -31,6 +31,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 namespace rad {
 namespace arch {
 
@@ -1282,6 +1284,115 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
     dg.kv_dtype = rad_dtype_name(d.dtype);
     return RAD_OK;
 }
+
+/* ================================================================== the dense calibration tap */
+/* The layers a dense block taps, [*first, *last]: RADIANCE_CALIB_LAYERS=a-b (inclusive) or =a,
+ * within [0, n_layer), or every layer when unset. A dense trunk's Hessians do not fit on the cards
+ * at once (Qwen3.8-27B's are ~100 GB, 1.2 GB a layer for the 17408-wide down projection), so a
+ * calibration is several runs over the same corpus, a range each. Anything else is refused, on
+ * stderr: a range that taps nothing would replay the whole corpus and write nothing, and a misread
+ * one would write another range's Hessians. */
+inline bool calib_layers(int64_t n_layer, long long* first, long long* last) {
+    const char* s = std::getenv("RADIANCE_CALIB_LAYERS");
+    *first = 0;
+    *last  = n_layer - 1;
+    if (!s || !*s) return true;
+    int n = 0;
+    if (std::sscanf(s, "%lld-%lld%n", first, last, &n) != 2) {
+        n = 0;
+        if (std::sscanf(s, "%lld%n", first, &n) == 1) *last = *first;
+    }
+    if (n > 0 && !s[n] && *first >= 0 && *first <= *last && *last < n_layer) return true;
+    std::fprintf(stderr, "radiance: RADIANCE_CALIB_LAYERS=%s is not a layer range a-b within "
+                         "0-%lld\n", s, (long long)n_layer - 1);
+    return false;
+}
+
+/* The tap on one dense linear's input: a gram_accum into an f32 [k, k] PERSIST accumulator, written
+ * to RADIANCE_CALIB_DIR once calib_target() rows have passed, under the names of the weights that
+ * read it (the first a file, the rest hard links to it: q, k and v share one input).
+ *
+ * A tensor-parallel rank holds a column slice of a row-split linear's input (the attention and
+ * delta-net output projections, the MLP's down), and a Hessian of the slice misses the products
+ * across ranks. That input is all_gathered to its full width first, row-interleaved, so the
+ * gathered row is the weight's own K order (rank r's columns at r * k_local). The gather is
+ * collective and runs on every rank; the Gram is summed and written by one, layer l's by rank
+ * l % world, so the ranks share the memory and each file is written once (libquant would count two
+ * identical rank files). Every input is the model's own bf16 activation: domain 0, which
+ * libquant rotates into a rotated recipe's domain itself. */
+struct CalibTap {
+    int64_t k = 0, k_local = 0;
+    rad_buf acc = 0, full = 0;
+    rad_op  op_gather = 0, op_gram = 0;
+    std::vector<std::string> names;
+    /* Set on a rank's last tap: its write is the rank's last, and says so on stderr. */
+    bool announce = false;
+    mutable long long rows = 0;
+    mutable bool      done = false;
+
+    /* `src` is [max_tok, k_local] bf16; `gathered` when it is a column slice of a row-split
+     * linear's input. Declares nothing unless calibrating and layer `l` is in range, and refuses
+     * a range that is not one (calib_layers). The dense blocks call it only for a plugin that
+     * opts in (their Wire::calib): the stems are the qwen35 recipes', and lfm2_bf16 and
+     * qwen3asr_bf16 share the MLP block. */
+    int declare(RadBuilder* b, Names& nm, const Geom& g, int64_t l, rad_buf src, int64_t width,
+                bool gathered, std::initializer_list<const char*> stems) {
+        if (!calib_dir()) return RAD_OK;
+        long long first = 0, last = 0;
+        if (!calib_layers(g.n_layer, &first, &last)) return RAD_E_INVAL;
+        if (l < first || l > last) return RAD_OK;
+        k_local = width;
+        const bool gather = gathered && g.world > 1;
+        k = gather ? width * g.world : width;
+        for (const char* s : stems) names.emplace_back(s);
+        if (k % 4) return RAD_E_SHAPE;
+        if (gather) {
+            full = decl_b(b, nm.f("%s.calib_full", names[0].c_str()), RAD_BF16, {g.max_tok, k});
+            op_gather = rw(b, RAD_OP(b, "all_gather",
+                               RAD_PARAMS(RAD_INT("world_size", g.world),
+                                          RAD_RANGE("numel", width, g.max_tok * width),
+                                          RAD_STR("dtype", "bf16"), RAD_INT("row", width)),
+                               RAD_NOWEIGHTS),
+                           {src}, {full});
+            if (!op_gather) return RAD_E_INVAL;
+        }
+        if (l % g.world != g.rank) return RAD_OK;
+        acc = decl_b(b, nm.f("%s.calib_gram", names[0].c_str()), RAD_F32, {k, k}, RAD_BUF_PERSIST);
+        op_gram = rw(b, RAD_OP(b, "gram_accum",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", k),
+                                    RAD_INT("group", 128), RAD_STR("dtype", "bf16")),
+                         RAD_NOWEIGHTS),
+                     {gather ? full : src, acc}, {acc});
+        return op_gram ? RAD_OK : RAD_E_INVAL;
+    }
+
+    /* After `src`'s producer, before its consumer: reads it and writes nothing the model reads. */
+    void step(RadCtx* c, rad_buf src, int64_t T) const {
+        if (done || (!op_gather && !op_gram)) return;
+        if (op_gram && rows == 0)
+            rad_memset_async(rad_buf_ptr(c, acc), 0, k * k * 4, rad_stream(c));
+        if (op_gather) RAD_ISSUE_N(c, op_gather, T * k_local, brows(src, T), brows(full, T));
+        if (op_gram)
+            RAD_ISSUE_N(c, op_gram, T, brows(op_gather ? full : src, T), RAD_NONE, brows(acc, k));
+        rows += T;
+        if (rows < calib_target()) return;
+        done = true;
+        if (!op_gram) return;
+        bool ok = calib_write(c, acc, k, rows, names[0].c_str(), 0);
+        const char* dir = calib_dir();
+        char from[512], to[512];
+        std::snprintf(from, sizeof from, "%s/gram.r%d.%s.bin", dir, rad_rank(c), names[0].c_str());
+        for (size_t i = 1; ok && i < names.size(); ++i) {
+            std::snprintf(to, sizeof to, "%s/gram.r%d.%s.bin", dir, rad_rank(c), names[i].c_str());
+            ::unlink(to);
+            ok = ::link(from, to) == 0;
+            if (!ok) std::fprintf(stderr, "radiance: calibration cannot link %s\n", to);
+        }
+        if (announce)
+            std::fprintf(stderr, "radiance: calibration wrote rank %d's Hessians after %lld tokens "
+                                 "to %s%s\n", rad_rank(c), rows, dir, ok ? "" : ", with errors");
+    }
+};
 
 /* ================================================================== the plugin exports */
 /* The C symbols spec §2.4 names, wired to a namespace. RAD_ARCH_NO_EXPORTS lets the unit test
