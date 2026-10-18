@@ -30,14 +30,38 @@ void fwht_row(double* v, int64_t k, int64_t n) {
 
 /* H -> F H F for the block-diagonal Hadamard F of width `n`: every row, then every column. F is
  * symmetric, so the column pass is the row pass over the transpose; the result stays bit-exactly
- * symmetric only because both passes run the same butterflies in the same order. */
+ * symmetric only because both passes run the same butterflies in the same order.
+ *
+ * The column pass runs each butterfly between two whole rows of an n-row block, a run of C columns
+ * at a time: every column still takes fwht_inplace's operations in its order, so the bytes are a
+ * column-at-a-time pass's, while the rows are read contiguously and the runs are independent. */
 void rotate_gram(std::vector<double>& h, int64_t k, int64_t n) {
-    for (int64_t r = 0; r < k; ++r) fwht_row(h.data() + r * k, k, n);
-    std::vector<double> col((size_t)k);
-    for (int64_t c = 0; c < k; ++c) {
-        for (int64_t r = 0; r < k; ++r) col[(size_t)r] = h[(size_t)(r * k + c)];
-        fwht_row(col.data(), k, n);
-        for (int64_t r = 0; r < k; ++r) h[(size_t)(r * k + c)] = col[(size_t)r];
+    double* p = h.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t r = 0; r < k; ++r) fwht_row(p + r * k, k, n);
+    const int64_t C = 512, nc = (k + C - 1) / C, nb = k / n;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t t = 0; t < nb * nc; ++t) {
+        double* blk = p + (t / nc) * n * k;
+        const int64_t c0 = (t % nc) * C, c1 = std::min(k, c0 + C);
+        for (int64_t s = 1; s < n; s <<= 1)
+            for (int64_t i = 0; i < n; i += s << 1)
+                for (int64_t j = i; j < i + s; ++j) {
+                    double* x = blk + j * k;
+                    double* y = blk + (j + s) * k;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                    for (int64_t c = c0; c < c1; ++c) {
+                        const double a = x[c], b = y[c];
+                        x[c] = a + b;
+                        y[c] = a - b;
+                    }
+                }
     }
 }
 
