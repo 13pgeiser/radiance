@@ -784,6 +784,13 @@ struct Config {
      * inside a span are not written; those at its end and at a prompt's tail are, where a span of
      * 1 writes them. */
     int64_t prefill_span = 1;
+    /* --prefill-ar-overlap: a two-rank deployment that spans runs a step wider than the shared
+     * budget in pieces of the budget, every all-reduce on the second lane beside the next piece's
+     * work. Off by default; the on/off is part of the configuration (it changes the GEMM tiling,
+     * so a spanned step differs from the wide chunk at the last bit) and the rollout gates it per
+     * deployment. Only architectures that declare the piece path (the gated-delta-net block's
+     * two-piece cut and the feed-forward's pass split) take it; the rest run the wide chunk. */
+    int     prefill_ar_overlap = 0;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap

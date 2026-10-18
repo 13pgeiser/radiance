@@ -123,6 +123,11 @@ static const Flag g_flags[] = {
     "                                    other step is planned at the budget less the extra\n"
     "                                    intervals, and the checkpoints inside a span are not\n"
     "                                    written" },
+    { "--prefill-ar-overlap",  nullptr,  "at two ranks with --prefill-span: a prefill wider than the\n"
+    "                                    shared budget runs in pieces of the budget, every\n"
+    "                                    all-reduce on a second lane beside the next piece's work\n"
+    "                                    (default off). The piece form tiles the GEMMs differently,\n"
+    "                                    so a spanned step differs from the wide chunk at tie level" },
     /* A total, not per sequence: the snapshot store is one pool of N slots
      * (KVManager::set_checkpoint_store). */
     { "--checkpoint-slots",   "N",      "linear-state or sliding-window snapshots the server holds in\n"
@@ -566,6 +571,7 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
         else if (S("--prefill-span"))          { if (!num(1, INT32_MAX, &c->prefill_span)) return RAD_E_INVAL; }
+        else if (S("--prefill-ar-overlap"))    c->prefill_ar_overlap = 1;
         else if (S("--checkpoint-slots")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!std::strcmp(v, "auto")) {
@@ -1023,6 +1029,7 @@ const ShowRow kShow[] = {
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },
+    { "--prefill-ar-overlap", [](const Config& c) { return onoff(c.prefill_ar_overlap); } },
     { "--checkpoint-slots",   [](const Config& c) {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
     { "--no-prefix-cache",    [](const Config& c) {

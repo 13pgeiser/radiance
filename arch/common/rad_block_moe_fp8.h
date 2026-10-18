@@ -404,12 +404,26 @@ struct MoeFP8 {
      * batch (the MTP head's history pass reads its output only at drafting rows). */
     void step_rows(RadCtx* c, int64_t T) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
-     * all-reduce itself (issue_ar), as GdnFP8::step describes. */
-    void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true) const;
+     * all-reduce itself (issue_ar), as GdnFP8::step describes. `add` false: the caller runs the
+     * trailing add itself (add_slice) after the all-reduce is joined -- a pipelined step defers
+     * it, since the add reads the delta the reduction has not yet made final. */
+    void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
+              bool add = true) const;
+    /* The pass's trailing add alone (op_add): the residual add, row-local. A caller that takes
+     * the all-reduce over (pass, own_ar false) runs it after the reduction is joined, since the
+     * add reads the delta the reduction finalises. */
+    void add_slice(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const;
+    /* The trailing add is declared (add_out), so a pipelined caller knows to defer it past the
+     * all-reduce. */
+    bool has_add() const { return op_add != 0; }
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
+    /* The `T` carries the fold (ar_pipe_rows) and the non-norm answers, because the consumer
+     * decides the fold on the step, not the pass -- a pass that asked with its own rows would
+     * disagree from a wider step's norm and leave the all-reduce unissued. `rows` carries the
+     * wire (a function of the pass's message) on the norm answer, as the norm's pick does. */
     bool issues_ar(int64_t T, int64_t rows) const {
-        return op_ar && !ar_taken(g, ar_out_take != kArOutNorm ? T : rows, ar_out, ar_out_take);
+        return op_ar && !ar_taken(g, T, ar_out, ar_out_take, ar_out_take == kArOutNorm ? rows : 0);
     }
     /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the
      * size-chosen block count and not the overlap cap, which only pays beside other work. */
@@ -1388,7 +1402,8 @@ inline void MoeFP8::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  *
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
-inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar) const {
+inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
+                          bool add) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -1570,6 +1585,12 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* A write that takes the all-reduce does it once for the whole step, deciding on T, so this
      * pass must ask with T, not its own rows. */
     if (own_ar && issues_ar(T, rows)) issue_ar(c_, r0, rows, false);
+    if (add) add_slice(c_, T, r0, rows);
+}
+
+/* The pass's trailing add alone; a no-op when the block has none. */
+inline void MoeFP8::add_slice(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
+    if (rows <= 0) rows = T - r0;
     if (op_add)
         RAD_ISSUE_N(c_, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),
                     brow_slice(w.h.x, r0, rows, g.n_embd),

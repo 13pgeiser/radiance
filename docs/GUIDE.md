@@ -1307,6 +1307,7 @@ still verified by the adapter, so output is exact and only the acceptance rate c
 | `--tp N` | 1 | tensor-parallel ranks |
 | `--tp-wire MODE` | exact | `exact` or `wht6`, the lossy wire (§4.7) |
 | `--tp-wire-min-kb N` | 128 | smallest all-reduce, in KiB, the lossy wire is used for |
+| `--prefill-ar-overlap` | off | at two ranks with `--prefill-span`: a prefill wider than the shared budget runs in pieces of the budget, every all-reduce on a second lane beside the next piece's work. The piece form tiles the GEMMs differently, so a spanned step differs from the wide chunk at tie level -- a per-deployment rollout gate |
 | `--p2p MODE` | auto | `auto` asks the driver, `on` requires peer access, `off` exchanges through host memory (§4.7) |
 
 **Speculation**

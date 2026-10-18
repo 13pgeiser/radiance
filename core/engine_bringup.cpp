@@ -886,6 +886,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* Under --prefill-span every step but a lone prefill is planned at the shared budget
      * (Scheduler::step), so a wider step is one sequence; 0 without a span. */
     bc.max_mixed_tok = cfg_.prefill_span > 1 ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
+    /* The checkpoint interval the piece form lines its state hand-off on, and the
+     * all-reduce-overlap gate (a plugin decides the piece path from these two and its world). */
+    bc.checkpoint_interval = cfg_.checkpoint_interval;
+    bc.prefill_ar_overlap = cfg_.prefill_ar_overlap;
     return bc;
 }
 

@@ -535,6 +535,15 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const bool    sparse = qsa_sel && qsa_sequ &&
                            (T == batch->n_seq || qsa_exact_to <= 0 || reach > qsa_exact_to);
     const bool gated = sparse && op_attn_gq;
+    /* The dense (non-sparse) piece: a step wider than a piece, not on the sparse path. The query
+     * projection, the prologue, the KV store and the attention run over the whole step, and the
+     * out projection finishes a piece at a time and hands the piece's reduction to the caller
+     * beside the next piece's work. The attention's own transfer is hidden the same way -- its
+     * all-reduce (per piece, the caller's) overlaps the out projection's GEMM (per piece), the
+     * block's dominant op; a per-piece attention GEMM would need the paged kernel to take a
+     * piece key length. Each piece's out projection is a row slice of the same GEMM, legal under
+     * the band rule. */
+    const bool dense_pieces = !sparse && !own_ar && pieces && pieces->cuts(T) && !op_add;
     /* A piece at a time where the caller takes the all-reduce that way (ArPieces). On the gated
      * sparse path every query row is its own (q_len 1) and the gate rides in the merge, so the
      * attention and out projection can finish a piece's rows and hand off its reduction while the
@@ -618,6 +627,14 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.attn.cq(), T), brows(w.attn.cs(), T), brows(w.attn.x, T));
     }
 
+    if (dense_pieces) {
+        for (int64_t p0 = 0; p0 < T; p0 += pieces->rows) {
+            const int64_t pn = T - p0 < pieces->rows ? T - p0 : pieces->rows;
+            o.step(c, w.attn, w.h.x, T, p0, pn);
+            if (p0 + pn < T) pieces->hand(p0, pn);
+        }
+        return;
+    }
     o.step(c, w.attn, w.h.x, T);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);

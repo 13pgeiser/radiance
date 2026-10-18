@@ -262,12 +262,19 @@ enum ArOut : int {
 };
 
 /* Whether a block skips its own all-reduce because its consumer takes it. The consumer asks the
- * same question of the same T, so exactly one of them issues it. */
-inline bool ar_taken(const Geom& g, int64_t T, bool out, int take) {
+ * same question of the same T, so exactly one of them issues it.
+ *
+ * The `kArOutNorm` answer (the norm) carries the fold bound (Geom::ar_pipe_rows): a step wider
+ * than the bound runs the norm unfused, so the block's all-reduce is standalone -- exactly once,
+ * by a caller that takes it over (ArPieces). `rows` is the rows the fused op would serve; the
+ * wire test is a function of the message's numel, so it asks with the slice, defaulting to `T`.
+ * `ar_pipe_rows` 0 leaves every answer as before. */
+inline bool ar_taken(const Geom& g, int64_t T, bool out, int take, int64_t rows = 0) {
     if (!out) return false;
     if (take == kArOutBoth)  return true;
     if (take == kArOutExact) return ar_exact_write_takes(g, T);
-    return ar_fused_ok(g, T);
+    const bool fold = g.ar_pipe_rows == 0 || T <= g.ar_pipe_rows;
+    return fold && ar_fused_ok(g, rows > 0 ? rows : T);
 }
 
 /* A caller that takes a block's all-reduce a piece at a time (qwen4exp_fp8's pipelined prefill).
@@ -375,14 +382,21 @@ struct NormQuantFP8 {
     int  declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf x, const ActFP8& act,
                  int64_t n, rad_buf residual = 0, int64_t max_rows = 0, int fuse_ar = kArNone);
     void step(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
-    /* The op this step runs: the fused form for the step's wire if declared, else the plain op. */
-    rad_op pick(int64_t T) const {
-        if (op_arn && ar_wire_is_exact(gm, T)) return op_arn;
-        if (op_arn6 && ar_fused_ok(gm, T)) return op_arn6;
+    /* The op this step runs: the fused form for the step's wire when the step is not wider than
+     * the fold bound (gm.ar_pipe_rows), else the plain op. `T` is the whole step -- the bound is
+     * a property of the step, not the slice, and ar_taken asks it of the same `T`, so producer
+     * and consumer agree on who issues the all-reduce; `rows` is the slice -- the wire is a
+     * function of the slice's numel, 0 defaulting to the step. In every non-pipelined step
+     * `rows == T`, so the wire test is the one the whole step picks. */
+    rad_op pick(int64_t T, int64_t rows = 0) const {
+        if (rows <= 0) rows = T;
+        const bool fold = gm.ar_pipe_rows == 0 || T <= gm.ar_pipe_rows;
+        if (fold && op_arn && ar_wire_is_exact(gm, rows)) return op_arn;
+        if (fold && op_arn6 && ar_fused_ok(gm, rows)) return op_arn6;
         return op;
     }
     /* Asked by the preceding block before issuing its own collective. */
-    bool takes_ar(int64_t T) const { return pick(T) != op; }
+    bool takes_ar(int64_t T) const { return pick(T, T) != op; }
 };
 
 inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf x,
@@ -462,7 +476,7 @@ inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, 
  * different summation order would run. */
 inline void NormQuantFP8::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
-    RAD_ISSUE_N(c, pick(rows), rows, brow_slice(src, r0, rows, n),
+    RAD_ISSUE_N(c, pick(T, rows), rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(a.q, r0, rows, n),
                 brow_slice(a.s, r0, rows, n / RAD_FP8_BLOCK),

@@ -140,6 +140,29 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  max_mixed_tok;
+
+    /* The linear-state checkpoint interval (--checkpoint-interval; 0 when the deployment writes
+     * no checkpoint). A plugin that serves a step in pieces of max_mixed_tok and carries the
+     * model's linear state through those pieces (a gated delta net's state, the conv window) must
+     * line the pieces on the checkpoint grid, and it can only verify that from here.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int64_t  checkpoint_interval;
+
+    /* --prefill-ar-overlap. Nonzero asks a two-rank plugin that spans (max_mixed_tok below max_tok)
+     * to serve a step wider than the shared budget in pieces of max_mixed_tok with every
+     * all-reduce on the second lane, beside the next piece's work: the piece the block's out
+     * projection just wrote is reduced while the block works on the next piece. Zero (the
+     * zero-initialised default) is today's behaviour: the step runs whole, the all-reduce fused
+     * into the next block's norm on the compute lane.
+     *
+     * The flag is a deployment gate, not a model property: the piece form tiles the GEMMs a
+     * differently, so a spanned step differs from the wide chunk at the last bit, and the rollout
+     * decides per deployment. A plugin that cannot honour it (world not two, no span, a piece size
+     * off the checkpoint grid) must leave every op as the flag-off path declares it and say so.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int      prefill_ar_overlap;
 } RadBuildCtx;
 
 /* ================================================================== weights */

@@ -386,18 +386,24 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t v_dim    = cfg.v_dim();
 
     /* One prefill sequence in two pieces (ArPieces::cu): the whole block a piece at a time, each
-     * piece the chunk a span of 1 makes (the projection over its rows; the convolution, solve and
-     * scan over its bounds, with the state handed on through the cache; the gated norm, quantiser
-     * and out projection), so the first piece's reduction runs beside all of the second piece's
-     * work. The second piece reads the history the first left in the convolution slot: a spanned
-     * step is past the prompt's first interval, so its context length is never zero. */
-    if (!own_ar && pieces && pieces->cu && pieces->cuts(T) && T <= 2 * pieces->rows && ext_in &&
+     * piece the chunk a span of 1 makes (the norm, where the block owns it, over its rows --
+     * the unfused form, since the step is wider than the fold bound the pipelined caller set
+     * (rad_fp8.h, ar_pipe_rows), its residual fold adding the predecessor's reduced delta into
+     * the stream piece by piece; the projection over its rows; the convolution, solve and scan
+     * over its bounds, with the state handed on through the cache; the gated norm, quantiser and
+     * out projection), so the first piece's reduction runs beside all of the second piece's work.
+     * The second piece reads the history the first left in the state slot: the convolution and
+     * the scan both read their state at the sequence's first chunk and rewrite it in place from
+     * their last tokens, and a spanned step is past the prompt's first interval, so its context
+     * length is never zero. */
+    if (!own_ar && pieces && pieces->cu && pieces->cuts(T) && T <= 2 * pieces->rows &&
         !op_add && S == 1 && batch->phase == RAD_PHASE_PREFILL) {
         const int64_t in_w = conv_dim + v_dim;
         for (int64_t p = 0; p < 2; ++p) {
             const int64_t r0 = p * pieces->rows;
             const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
             const int32_t* cu = pieces->cu + p;
+            if (!ext_in) nq_h.step(c, T, r0, n);
             in.step(c, w.h, w.in.x, T, r0, n);
             RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
                         brow_slice(w.ab, r0, n, 2 * H));

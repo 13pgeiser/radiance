@@ -156,8 +156,27 @@ struct Model {
     rad_op   op_tap = 0;
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
-    rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    rad_op op_embed = 0, op_embed_ar = 0, op_embed_ar_ov = 0, op_final_norm = 0;
+    rad_op op_gather = 0, op_logits = 0;
     rad_op op_rope_cs = 0;   /* rope_table, if the fused prologue is reachable */
+
+    /* ---- prefill AR overlap. `span_on`: the deployment spans
+     * (RadBuildCtx::max_mixed_tok below a max_tok wider than it), so a step wider than the
+     * budget is one prefill sequence. `pipe_on` adds: this rank serves such a step in pieces of
+     * `pipe_rows` (the budget), every all-reduce on the second lane beside the next piece's work
+     * (step_pipelined). Without both, none of the piece ops is declared and step() runs whole. */
+    bool      span_on = false;
+    bool      pipe_on = false;
+    /* Whether this rank has said that it pipelines a prefill step (step_pipelined), once. */
+    bool      pipe_noted = false;
+    /* The piece size (0 until the gate decides): the step's cut and every pipelined op's width. */
+    int64_t   pipe_rows = 0;
+    /* {0, piece, T} for a step wider than a piece (pipe_bounds): the delta net's pieces. A
+     * transient (declare), uploaded by every step that reads it -- the first two from the pinned
+     * host copy `pipe_cu_h`, made once; T from the step's cu_seqlens. */
+    rad_buf   b_pipe_cu = 0;
+    int32_t*  pipe_cu_h = nullptr;
+    bool      pipe_cu_tried = false;
 
     /* ---- media (arch/common/rad_block_vit.h): the vision tower and the scatter of its rows,
      * declared only when the container carries a tower and the deployment asked for media. */
@@ -661,6 +680,40 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "ffn", g.n_ff));
 #endif
 
+    /* ---- prefill AR overlap. `span_on`: the deployment spans
+     * (max_mixed_tok below max_tok), so a step wider than the budget is one prefill sequence.
+     * `pipe_on`: this rank serves such a step in pieces of the budget, every all-reduce on the
+     * second lane beside the next piece's work. The 2-rank `overlap` 1 all-reduce rows the piece
+     * form serves are two-rank-only, so the world is fixed at two; a budget off the checkpoint
+     * interval is refused, since the gated delta net's piece must line its state hand-off on the
+     * checkpoint grid (the state is carried through the one cache slot the pieces share). */
+    {
+        const int64_t R = ctx->max_mixed_tok;
+        m.span_on = R > 0 && R < g.max_tok;
+        m.pipe_on = m.span_on && ctx->prefill_ar_overlap && g.world == 2 &&
+                    (ctx->checkpoint_interval <= 0 || R == ctx->checkpoint_interval);
+        if (m.pipe_on) {
+            m.pipe_rows = R;
+            g.ar_pipe_rows = R;   /* a step wider than R runs the norms unfused (rad_fp8.h) */
+            /* The two buffers the second lane touches are named concurrent (Ctx::lane1_'s rule 3):
+             * the stream, which the embedding's all-reduce reduces, and the delta, which every
+             * block's all-reduce reduces in place. */
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_x));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_h.x));
+            /* A transient although only its last entry changes per step (pipe_bounds rewrites it
+             * there): a persistent buffer sits in the fixed region under every transient, and one
+             * more alignment unit there moves every activation. */
+            m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {3});
+        } else if (ctx->prefill_ar_overlap) {
+            rad_note(b, "--prefill-ar-overlap is off for this deployment: span %s, world %d (the "
+                        "piece form is two-rank), shared budget %lld vs checkpoint interval %lld "
+                        "(the piece must line the state hand-off on the checkpoint grid); the "
+                        "wide step runs whole",
+                     m.span_on ? "on" : "off", g.world, (long long)R,
+                     (long long)ctx->checkpoint_interval);
+        }
+    }
+
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
 
     /* The auxiliary taps, only when the container carries the drafter and the deployment
@@ -733,6 +786,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
                                RAD_NOWEIGHTS),
                            {m.b_x}, {m.b_x});
+    /* The same collective at `overlap` 1, for a pipelined step (it rides the second lane with
+     * the block's, every collective on the same lane): always exact, so the row is the exact
+     * lane's. */
+    if (g.world > 1 && m.pipe_on)
+        m.op_embed_ar_ov = rw(b, RAD_OP(b, "all_reduce",
+                                  RAD_PARAMS(RAD_INT("world_size", g.world),
+                                             RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
+                                             RAD_STR("dtype", g.dtype), RAD_INT("exact", 1),
+                                             RAD_INT("overlap", 1)),
+                                  RAD_NOWEIGHTS),
+                              {m.b_x}, {m.b_x});
     /* ---- the layers. */
     /* The rope table's fill, declared before the layers that read it. If it does not resolve,
      * `aw.cos_sin` is cleared and every attention block uses its unfused norm + rope pair. Its band
@@ -744,6 +808,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_STR("dtype", "f32")),
                          RAD_NOWEIGHTS),
                      {}, {m.b_rope_cs});
+    /* The all-reduce the pipelined step issues on the second lane (rad_block_*_fp8.h, op_ar_ov):
+     * set before the block declares, so the block declares the `overlap` 1 row. 0 without the
+     * piece form, so the row is not declared and the step's collectives run exactly as today. */
+    const int pipe_overlap = m.pipe_on ? 1 : 0;
 
     AttnGatedFP8::Wire aw{};
     aw.x = m.b_x; aw.h = m.a_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
@@ -769,11 +837,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- where the residual add happens (rad_fp8.h, layer_fold): each block folds its
      * predecessor's delta into its own norm, saving ~128 dispatches per step. The MTP head stays
      * unfolded: it is a separate chain over its own residual buffer and saves only two launches a
-     * step. */
+     * step. Under pipe_on the fold is inert for a spanned step: the step is wider than
+     * g.ar_pipe_rows, so the norm picks the unfused op and the block's all-reduce stands alone,
+     * issued on the second lane beside the next piece (step_pipelined).
+     *
+     * `ar_overlap` is set before the block declares, so the block declares its all-reduce at the
+     * `overlap` the pipelined step issues it at (rad_block_*_fp8.h, op_ar_ov). */
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = pipe_overlap;
 
         const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
 
@@ -1006,6 +1080,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     return RAD_OK;
 }
 
+/* A prefill step wider than the shared budget, in pieces, the all-reduces on the second lane
+ * (step_pipelined, below): the gate, the piece bounds and the two step forms. */
+static bool pipelined(const Model& m, int64_t T);
+static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m);
+static void step_serial(RadCtx* c, const RadBatch* batch, Model& m);
+static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu);
+
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_rank(c)];
 
@@ -1044,15 +1125,26 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
 
+    const int64_t T = batch->n_tok;
+    const int32_t* pcu = pipe_bounds(c, batch, m);
+    if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
+    else                 step_serial(c, batch, m);
+}
+
+/* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
+ * other where step_pipelined's conditions do not hold. */
+static void step_serial(RadCtx* c, const RadBatch* batch, Model& m) {
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
     m.mrows.step(c, batch, m.b_x, batch->n_tok);
-    /* The vocab shard's reduction, only where layer 0's norm does not fold it. At tp1 there is no
-     * op; at tp2 the fused norm normally takes it (every step for n_embd 5120). The standalone op
-     * stays declared because ar_fused_ok depends on T and the width, and an n_embd the compressed
-     * wire cannot tile falls back to it. */
-    if (m.op_embed_ar && !ar_wire_is_exact(m.g, batch->n_tok))
+    /* The vocab shard's reduction, only where layer 0's norm does not fold it: a step wider than
+     * the fold bound (rad_fp8.h, ar_pipe_rows) runs the norm unfused, and a message the wire
+     * does not serve exact (ar_wire_is_exact) leaves the norm's exact form out. At tp1 there is
+     * no op. The standalone op stays declared because ar_fused_ok depends on T and the width,
+     * and an n_embd the compressed wire cannot tile falls back to it. */
+    const bool fold_off = m.g.ar_pipe_rows > 0 && batch->n_tok > m.g.ar_pipe_rows;
+    if (m.op_embed_ar && (fold_off || !ar_wire_is_exact(m.g, batch->n_tok)))
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
 
@@ -1087,6 +1179,212 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
                     brows(m.a_h.x, batch->n_tok),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_hout, batch->n_out));
+        RAD_ISSUE_N(c, m.op_logits, batch->n_out,
+                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+                    brows(m.b_logits, batch->n_out));
+    }
+}
+
+/* ============================== a prefill step wider than the shared budget ====================
+ *
+ * At two ranks every all-reduce of the 27B fuses into the next block's norm on the compute lane
+ * (ar_fused_ok holds for every T at n_embd 5120), so the transfer is fully serialized: the fused
+ * kernel spins on the peer flag while the link runs, and nothing computes beside it. A lone
+ * prefill under --prefill-span is two (or at most two) pieces of the shared budget, and a piece
+ * of 2048 rows computes the bytes a span of 1 computes -- same GEMM class, same all-reduce shards
+ * -- so the step runs a piece at a time, and every all-reduce goes out on the second lane, beside
+ * the other piece's work on the first:
+ *
+ *   the mixer       the delta net runs a piece at a time over the piece bounds (the projection over
+ *                   its rows; the convolution, solve and scan over its bounds, the state handed on
+ *                   through the cache as between two chunks), or the attention its dense path a
+ *                   piece at a time (the projections, the prologue, the KV store and the attention
+ *                   over the whole step, the out projection a piece at a time); each hands its first
+ *                   piece's all-reduce off behind that piece's out projection (ArPieces), so it runs
+ *                   beside the second piece's mixer;
+ *   the feed-forward a pass a piece: the mixer's all-reduce of piece 1 runs beside piece 0's
+ *                   norm and projections, the feed-forward's of piece 0 beside piece 1's;
+ *   the embedding   a collective too, so it rides the second lane as well: behind the lookup,
+ *                   joined before layer 0 reads the stream (layer 0's norm is unfused for a step
+ *                   this wide, so it cannot absorb it).
+ *
+ * A piece's all-reduce reduces the delta in place; the consumer is the next block's norm for the
+ * same rows, so the driver joins the second lane only where the compute lane next reads a reduced
+ * row (the join is coarse: a piece may wait on a piece all-reduce it does not read, bounded by
+ * one piece's transfer). The runtime joins lane 1 into lane 0 at the step's end, so a missing join
+ * costs speed, not correctness.
+ *
+ * The second lane's requirements (Ctx::lane1_) hold: every collective of the step is on it, none
+ * carries a device-wide arrival counter, and the buffers it touches (the stream, the delta) are
+ * named concurrent (declare). The collectives there are declared at `overlap` 1, whose rows leave
+ * the CUs to the work beside them, and they follow `--tp-wire` (the exact lane's row, or the 6-bit
+ * one's). */
+static bool pipelined(const Model& m, int64_t T) {
+    const int64_t R = m.pipe_rows;
+    if (!m.pipe_on || R <= 0 || T <= R) return false;
+    if (T > 2 * R) return false;      /* at most two pieces (the delta net's two-piece bound) */
+    if (dbg_resid_on()) return false;
+    for (const Layer& l : m.layers) {
+        if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
+        if (!l.mlp.issues_ar(T, R)) return false;
+    }
+    return true;
+}
+
+/* The mixer's reduction of a piece the block has finished (ArPieces), on the second lane behind
+ * the out projection that wrote it. */
+struct MixAr {
+    RadCtx*      c = nullptr;
+    const Layer* l = nullptr;
+};
+static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
+    const MixAr& s = *(const MixAr*)u;
+    rad_lane(s.c, 1);
+    rad_lane_join(s.c, 0, 1);
+    if (s.l->full) s.l->attn.issue_ar(s.c, r0, n);
+    else           s.l->gdn.issue_ar(s.c, r0, n);
+    rad_lane(s.c, 0);
+}
+
+/* The bounds a step wider than a piece is cut by, on the card: {0, piece, T}. The first two are
+ * the delta net's piece bounds (ArPieces::cu), copied from the pinned host copy; T is copied on
+ * the card from the step's cu_seqlens (one prefill sequence). Both are issued on the step's stream
+ * ahead of every layer by each step of one sequence wider than a piece, since the buffer is a
+ * transient (declare). Null where no step can be wider than a piece (no b_pipe_cu) or the pinned
+ * copy could not be allocated. */
+static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
+    if (!m.b_pipe_cu) return nullptr;
+    if (!m.pipe_cu_tried) {
+        m.pipe_cu_tried = true;
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (m.pipe_cu_h) {
+            m.pipe_cu_h[0] = 0;
+            m.pipe_cu_h[1] = (int32_t)m.pipe_rows;
+        } else if (m.g.rank == 0) {
+            fprintf(stderr, "radiance: qwen35: no pinned host memory for the piece bounds; a "
+                            "step wider than the budget cannot pipeline its all-reduces\n");
+        }
+    }
+    if (!m.pipe_cu_h) return nullptr;
+    int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+    if (batch->n_tok > m.pipe_rows && batch->n_seq == 1) {
+        const RadStream s = rad_stream(c);
+        if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
+            rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+            return nullptr;
+    }
+    return d;
+}
+
+static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok, R = m.pipe_rows;
+    const int64_t K = (T + R - 1) / R;
+    auto r0 = [&](int64_t p) { return p * R; };
+    auto rn = [&](int64_t p) { return T - p * R < R ? T - p * R : R; };
+    /* A collective on the second lane, ordered behind lane 0 where it reads what lane 0 just
+     * wrote (a join to a lane not yet built is a no-op). */
+    auto on1 = [&](bool behind0, auto&& issue) {
+        rad_lane(c, 1);
+        if (behind0) rad_lane_join(c, 0, 1);
+        issue();
+        rad_lane(c, 0);
+    };
+    auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+    if (!m.pipe_noted) {
+        m.pipe_noted = true;
+        if (g.rank == 0)
+            fprintf(stderr, "radiance: qwen35: a prefill step of %lld rows is pipelined in %lld "
+                            "pieces of %lld, every all-reduce on the second lane\n",
+                    (long long)T, (long long)K, (long long)R);
+    }
+
+    RAD_ISSUE(c, m.op_embed,
+              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
+    m.mrows.step(c, batch, m.b_x, T);
+    /* The embedding's reduction is a collective, so it rides the second lane too (every collective
+     * on the same lane): behind the lookup, joined before layer 0 reads the stream. It is always
+     * standalone here, unlike step_serial's, since layer 0's norm is unfused for a step this
+     * wide (rad_fp8.h, ar_pipe_rows). */
+    on1(true, [&] {
+        RAD_ISSUE_N(c, m.op_embed_ar_ov ? m.op_embed_ar_ov : m.op_embed_ar,
+                    T * g.n_embd, brows(m.b_x, T), RAD_NONE);
+    });
+    wait1();
+    if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
+        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+
+    /* The delta net runs a piece at a time over the bounds (ArPieces::cu) in a step of one
+     * prefill sequence in two pieces; the pieces share the one state slot the bounds carry. */
+    const int32_t* gcu = pcu && K == 2 && batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL
+                       ? pcu : nullptr;
+
+    const int64_t n = (int64_t)m.layers.size();
+    for (int64_t li = 0; li < n; ++li) {
+        const Layer& l = m.layers[(size_t)li];
+        /* The previous layer's all-reduces are still running on the second lane; join them before
+         * this layer's norms read the delta the reduction finalises. Layer 0's stream is the
+         * embedding's, joined above. */
+        if (li > 0) wait1();
+        /* The mixer finishes its output a piece at a time and hands the first pieces' reductions
+         * to the second lane as it goes (ArPieces), so a piece's all-reduce runs beside the next
+         * piece's projections. */
+        MixAr ms{c, &l};
+        ArPieces pc{};
+        pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
+        if (l.full) l.attn.step(c, batch, false, &pc);
+        else        l.gdn.step(c, batch, false, &pc);
+        auto ar_mix = [&](int64_t p) {
+            if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
+            else        l.gdn.issue_ar(c, r0(p), rn(p));
+        };
+        /* A block that could not cut its output (the attention-zero fill) leaves the first piece's
+         * all-reduce to the caller; where it cut, the callback took it the moment the out
+         * projection wrote the piece. */
+        if (pc.handed == 0) on1(true, [&] { ar_mix(0); });
+        wait1();      /* before the feed-forward's norm reads the first piece's reduced delta */
+        /* The remaining pieces' mixer all-reduces (ArPieces: the last piece is the caller's),
+         * behind the mixer's out projections, beside the feed-forward. */
+        for (int64_t p = 1; p < K; ++p) on1(true, [&] { ar_mix(p); });
+        /* The feed-forward, a piece at a time: the piece's norm reads the mixer's reduced delta
+         * (joined for its turn), and the piece's all-reduce, issued behind its down projection on
+         * the second lane, runs beside the next piece. */
+        const bool defer_add = l.mlp.has_add();
+        for (int64_t p = 0; p < K; ++p) {
+            l.mlp.pass(c, T, r0(p), rn(p), false, !defer_add);
+            on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+            if (p + 1 < K) wait1();
+        }
+        /* The add reads the delta the reduction finalises, so a block that has one (a tapped
+         * layer, or the last) defers it past the last piece's all-reduce. */
+        if (defer_add) {
+            wait1();
+            for (int64_t p = 0; p < K; ++p) l.mlp.add_slice(c, T, r0(p), rn(p));
+        }
+#if QWEN35_MOE
+        /* The routing handoff, after the layer's last pass, as step_serial (MlpFP8 has none). */
+        l.mlp.route_report(c);
+#endif
+        /* The tap, after the layer: the drafter conditions on this layer's output, which the next
+         * layer overwrites, so the rows are copied into this tap's column slice now. The stream is
+         * whole here (the norms folded the deltas in, per row) and the deferred add is joined. */
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] != (int)li) continue;
+            RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
+                      bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+        }
+    }
+
+    /* The last layer's all-reduces, before the final norm overwrites the delta the in-flight
+     * reduction is still reading (the gather reads it too). */
+    wait1();
+    RAD_ISSUE(c, m.op_final_norm,
+              brows(m.b_x, T), RAD_W(m.w_out_norm), brows(m.a_h.x, T));
+
+    if (batch->n_out > 0) {
+        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                    brows(m.a_h.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.b_hout, batch->n_out));
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),

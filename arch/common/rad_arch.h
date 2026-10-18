@@ -607,6 +607,13 @@ struct Geom {
     /* Messages below this many bytes use the exact all-reduce even with a lossy wire. Passed as
      * `all_reduce`'s `min_bytes`; 0 leaves the default to the kernel plugin. */
     int64_t wire_min_bytes = 0;
+    /* The row bound on a norm's fold of the preceding all-reduce (rad_fp8.h: NormQuantFP8::pick
+     * and ar_taken agree on it): 0 folds every step (the behaviour of every architecture that
+     * does not set it); N folds only a step of at most N rows. Set by an architecture that serves
+     * a step wider than N in pieces of N with the all-reduce standalone on the second lane
+     * (qwen35_fp8, --prefill-ar-overlap): a wider step's norms run the unfused op and the block's
+     * all-reduce is issued exactly once, by the caller, beside the next piece. */
+    int64_t ar_pipe_rows = 0;
     float   eps        = 1e-6f;
     /* GemmaRMSNorm's `1 +`. Qwen3.5, Qwen3-Next and Gemma normalise with `x_hat * (1 + w)` and
      * store `w` near 0.1, so reading it as a plain gain shrinks every normed activation 5-10x. An
