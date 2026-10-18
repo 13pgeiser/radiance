@@ -245,6 +245,8 @@ int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domai
     return found;
 }
 
+bool calib_shared(const char* name) { return own_stem(name) != calib_stem(name); }
+
 std::string calib_resolve(const char* dir, const char* name, int64_t K) {
     const std::string pooled = calib_stem(name);
     const std::string own = own_stem(name);
@@ -275,7 +277,7 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
         for (size_t i = 0; i < acc.size(); ++i) (*h)[i] = (float)acc[i];
         return h;
     };
-    if (stem != calib_stem(name)) return read();
+    if (stem != calib_stem(name) || !calib_shared(name)) return read();
 
     const std::string key = std::string(dir) + "|" + stem + "|" + std::to_string(K) + "|" +
                             std::to_string(domain);

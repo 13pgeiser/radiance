@@ -25,8 +25,8 @@ namespace lq {
  * the weight is then rounded to nearest). Also null, with a message, when a file exists but is
  * unusable, so a mistyped directory is not a silent quality loss. With `perm` (gptq_act_order's)
  * it factors the permuted Hessian P H P^T. `domain` is the grid's transform width, 0 without one
- * (calib_sum). A layer's factor is cached for the process by (dir, stem, K, domain, damp, act
- * order); an expert's own is not. */
+ * (calib_sum). A layer's pooled factor, shared by its experts, is cached for the process by (dir,
+ * stem, K, domain, damp, act order); an expert's own and a dense weight's are not (calib_shared). */
 Gram gptq_factor(const char* dir, const char* name, int64_t K, int64_t domain, double damp,
                  const int32_t* perm = nullptr);
 

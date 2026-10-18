@@ -110,14 +110,16 @@ Gram gptq_factor(const char* dir, const char* name, int64_t K, int64_t domain, d
                  const int32_t* perm) {
     if (!dir || !*dir || !name || !*name || K <= 0) return nullptr;
     const std::string stem = calib_resolve(dir, name, K);
-    const bool layer = stem == calib_stem(name);
+    /* Only a layer's pooled factor, which its experts share, is kept (calib_shared). */
+    const bool layer = stem == calib_stem(name) && calib_shared(name);
     char dk[32];
     std::snprintf(dk, sizeof dk, "%.17g", damp);
     const std::string key = std::string(dir) + "|" + stem + "|" + std::to_string(K) + "|" +
                             std::to_string(domain) + "|" + dk + (perm ? "|act" : "");
 
     /* A layer's factor is shared by its experts, so it is built once under the lock and cached.
-     * An expert's own is built for its one call outside the lock, so experts factor in parallel. */
+     * An expert's own, or a dense weight's, is built for its one call outside the lock, so they
+     * factor in parallel. */
     Cache& c = cache();
     std::unique_lock<std::mutex> lk(c.mu, std::defer_lock);
     if (layer) {
@@ -179,7 +181,9 @@ Gram gptq_factor(const char* dir, const char* name, int64_t K, int64_t domain, d
     }
     auto u = std::make_shared<std::vector<float>>((size_t)(K * K));
     for (size_t i = 0; i < u->size(); ++i) (*u)[i] = (float)acc[i];
-    if (layer)
+    /* Once per factor a layer's experts share, and once per dense weight, so a convert log says
+     * which weights GPTQ took; an expert's own factor would be a line per expert. */
+    if (layer || !calib_shared(name))
         std::fprintf(stderr, "libquant: GPTQ quantises '%s' against %d calibration file(s), "
                              "K=%lld\n", stem.c_str(), found, (long long)K);
     return keep(u);

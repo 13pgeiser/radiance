@@ -272,6 +272,39 @@ TEST(an_expert_reads_its_own_hessian_before_its_layers) {
     CHECK(same_planes(run(both, e11), run(only_pool, e11)));
 }
 
+/* A layer's pooled Hessian is read once and kept, since its experts share it. A dense weight's is
+ * used by that weight alone and is not kept: Qwen3.8-27B's factors would be ~100 GB. Rewriting the
+ * file between two calls shows which: the dense weight follows the file, the expert does not. */
+TEST(only_a_hessian_experts_share_is_kept_for_the_process) {
+    NEED_LIBQUANT();
+    const std::vector<float>& pool = H();
+    std::vector<float> other((size_t)(kC * kC));
+    for (int64_t i = 0; i < kC; ++i)
+        for (int64_t j = 0; j < kC; ++j)
+            other[(size_t)(i * kC + j)] = pool[(size_t)((kC - 1 - i) * kC + (kC - 1 - j))];
+    const TempDir t("rad_quant_keep"), ref("rad_quant_keep_ref");
+    REQUIRE(!t.path.empty() && !ref.path.empty());
+    auto run = [&](const std::string& dir, const char* name) -> Quantised {
+        Opts o;
+        o.s("codes", "i4").i("group", 32).s("scale", "f16").s("calib", dir.c_str());
+        Quantised q = quantise(quantizer("gptq"), o, name, kR, kC, weight());
+        CHECK_EQ(q.status, RAD_OK);
+        return q;
+    };
+    const char* dense = "blk.4.ffn_down.weight";
+    const char* expert = "blk.5.ffn_down_exps.3.weight";
+    REQUIRE(write_gram(t.path + "/gram.r0.blk.4.ffn_down.bin", kC, kT, pool));
+    REQUIRE(write_gram(t.path + "/gram.r0.blk.5.ffn_down_exps.bin", kC, kT, pool));
+    REQUIRE(write_gram(ref.path + "/gram.r0.blk.4.ffn_down.bin", kC, kT, other));
+    const Quantised d1 = run(t.path, dense), e1 = run(t.path, expert);
+    REQUIRE(write_gram(t.path + "/gram.r0.blk.4.ffn_down.bin", kC, kT, other));
+    REQUIRE(write_gram(t.path + "/gram.r0.blk.5.ffn_down_exps.bin", kC, kT, other));
+    const Quantised d2 = run(t.path, dense), e2 = run(t.path, expert);
+    CHECK(!same_planes(d1, d2));
+    CHECK(same_planes(d2, run(ref.path, dense)));
+    CHECK(same_planes(e1, e2));
+}
+
 TEST(awq_scales_the_columns_the_input_says_matter) {
     NEED_LIBQUANT();
     Opts g, x;
