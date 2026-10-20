@@ -110,8 +110,10 @@ struct GdnFP8 {
     /* The input was normed and quantised by the caller; this block declares no norm. */
     bool       ext_in = false;
     /* Set by the architecture before declare: run the a|b projection on the second lane beside the
-     * in-projection at decode and verify sizes. Off for an architecture whose second lane carries
-     * collectives (rad_lane's rules) or that does not want the two buffers held live. */
+     * in-projection at decode and verify sizes. Off where the second lane carries collectives (the
+     * projection would queue behind them). It costs memory: naming buffers concurrent gives the
+     * arena a second scratch region and the bring-up a third queue (Qwen3.8-27B at TP2: arena 534 ->
+     * 604 MiB, queues 67 -> 100 MiB a card, KV 752k -> 746k tokens), for +1.1 % one stream. */
     bool       ab_lane = false;
     rad_weight w_a_log = 0, w_dt_bias = 0, w_out_norm = 0;
     LinearFP8  in{}, out{};
