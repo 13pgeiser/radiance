@@ -312,12 +312,20 @@ int Engine::run_block_drafter(int step) {
     int steps = drafter_.depth;
     /* The row count is the drafter's (defaulted and checked by declare_drafter). */
     int block = drafter_.block > 0 ? (int)drafter_.block : drafter_.depth + 1;
-    /* The proposal's row pitch, the drafter's own depth: a short block fills a row's front. */
-    const int pitch = drafter_.proposal_pitch > 0 ? (int)drafter_.proposal_pitch : steps;
-    /* Its short block once enough sequences decode (rad_drafter_short_block): the same anchor
-     * convention, so as many fewer proposals as rows. Chosen by the step just run, the one the
-     * proposals are for. */
-    if (drafter_short_ > 0 && sched_.decoded_seqs() >= cfg_.draft_short_from) {
+    /* The proposal's row pitch (at least depth, the builder's default): a short block fills only
+     * a row's front. */
+    const int pitch = (int)drafter_.proposal_pitch;
+    /* Its short block under load (rad_drafter_short_block): the same anchor convention, so as many
+     * fewer proposals as rows. The load is the step just run's, which the next step, the one these
+     * proposals are for, mostly repeats. On from --draft-short-from decoding sequences, off again
+     * only two below it, so a load wavering at the threshold does not switch the block (a new pass
+     * shape and the adaptive window's estimates) every step. */
+    if (drafter_short_ > 0) {
+        const int64_t n = sched_.decoded_seqs();
+        if (n >= cfg_.draft_short_from) short_on_ = true;
+        else if (n + 2 <= cfg_.draft_short_from) short_on_ = false;
+    }
+    if (drafter_short_ > 0 && short_on_) {
         steps -= block - (int)drafter_short_;
         block  = (int)drafter_short_;
     }

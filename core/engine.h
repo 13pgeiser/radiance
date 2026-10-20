@@ -342,6 +342,7 @@ private:
     /* The block drafter's shorter block (rad_drafter_short_block), 0 when it has none or
      * --draft-short-from is 0. */
     int64_t              drafter_short_ = 0;
+    bool                 short_on_ = false;     /* the short block runs now (run_block_drafter) */
 
     /* Serial driver (spec §10): `depth` dependent passes after the step commits, each embedding
      * the previous proposal. MTP, EAGLE and Medusa-serial have this shape. */
