@@ -1,4 +1,4 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 24 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 25 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
@@ -80,7 +80,7 @@
 { "RadBufDecl", "domain", 60, 4 },
 { "RadBufDecl", "derive", 64, 8 },
 { "RadBufDecl", "kv", 72, 4 },
-{ "RadBuildCtx", "", 0, 112 },
+{ "RadBuildCtx", "", 0, 120 },
 { "RadBuildCtx", "rank", 0, 4 },
 { "RadBuildCtx", "world_size", 4, 4 },
 { "RadBuildCtx", "max_tok", 8, 8 },
@@ -98,6 +98,7 @@
 { "RadBuildCtx", "max_audio_frames", 88, 8 },
 { "RadBuildCtx", "max_mixed_tok", 96, 8 },
 { "RadBuildCtx", "kv_quant", 104, 4 },
+{ "RadBuildCtx", "cvec", 112, 8 },
 { "RadAudioGenBatch", "", 0, 264 },
 { "RadAudioGenBatch", "n_lane", 0, 8 },
 { "RadAudioGenBatch", "lane", 8, 8 },
@@ -166,6 +167,11 @@
 { "RadAudioGenDecl", "first_frame", 204, 4 },
 { "RadAudioGenDecl", "voc_chunk", 208, 8 },
 { "RadAudioGenDecl", "voc_context", 216, 8 },
+{ "RadControlVector", "", 0, 32 },
+{ "RadControlVector", "dir", 0, 8 },
+{ "RadControlVector", "scales", 8, 8 },
+{ "RadControlVector", "n_embd", 16, 8 },
+{ "RadControlVector", "n_layers", 24, 8 },
 { "RadAudioFormat", "", 0, 72 },
 { "RadAudioFormat", "struct_size", 0, 4 },
 { "RadAudioFormat", "audio_open", 8, 8 },
