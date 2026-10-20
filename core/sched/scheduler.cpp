@@ -274,6 +274,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
     s.adapt.held  = 0;
+    s.draft_short = false;
     s.sched_tokens = 0;
     s.entry = -1;
     s.entry_next = -1;
@@ -346,6 +347,7 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n) {
     if (n > RAD_SCHED_MAX_SPEC) n = RAD_SCHED_MAX_SPEC;
     for (int i = 0; i < n; ++i) s.draft[i] = tokens[i];
     s.n_draft = n;
+    s.draft_short = block_short_;
     s.req->n_draft = n;
     s.req->draft = s.draft;
     return RAD_OK;
@@ -1932,7 +1934,11 @@ int Scheduler::commit(const StepResult& res) {
                 /* And this sequence's own estimate under the adaptive window, only when the head
                  * drafted: a prompt-lookup proposal is accepted on different text by a different
                  * rule. A move takes effect at the next draft; this step's drafter already ran. */
-                if (draft_.adaptive() && !e.ngram) {
+                /* Nor from the short block: a different block length proposes with different
+                 * acceptance by position, and the window it would learn is not one it runs. A
+                 * sequence that only ever ran the short block leaves the prior alone (it counts
+                 * only past kHalfLife verifies). */
+                if (draft_.adaptive() && !e.ngram && !s.draft_short) {
                     const int was = s.adapt.depth;
                     const int now = draft_.adapt_observe(s.adapt, e.n_spec, a);
                     if (now != was && was > 0 && (int)log_level() >= (int)Log::Debug) {
@@ -2055,7 +2061,8 @@ void Scheduler::step_finished() {
      * including the draft rounds after it, with a step issued ahead counted once. Decode steps
      * only. Keyed by the deepest window the step verified, which is the head depth it ran at
      * whenever D held from the step before. */
-    if (draft_.adaptive() && plan_.phase == RAD_PHASE_DECODE && plan_.n_spec > 0 && wall > 0) {
+    if (draft_.adaptive() && plan_.phase == RAD_PHASE_DECODE && plan_.n_spec > 0 && wall > 0 &&
+        !block_short_) {   /* the short block's drafter pass is not the depth's cost */
         int rows = 0;
         for (const StepEntry& e : plan_.e) rows += (e.produces_token && !e.is_prefill) ? 1 : 0;
         draft_.step_time((int)plan_.n_spec, rows, wall * 1e3);
@@ -2424,6 +2431,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         block_.push_back(d);
     }
     return n_draft_rows;
+}
+
+void Scheduler::set_block_short(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    block_short_ = on;
 }
 
 int Scheduler::decoded_seqs() const {

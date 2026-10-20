@@ -45,6 +45,9 @@ struct SchedReq {
      * moves rather than rolls back (§10). */
     int32_t  draft[RAD_SCHED_MAX_SPEC] = {};
     int32_t  n_draft = 0;
+    /* The standing proposal came from a block drafter's short block (rad_drafter_short_block): its
+     * verify is not fed to the adaptive window, which learns the drafter's own block. */
+    bool     draft_short = false;
     int32_t  conv_cursor = 0;
 
     /* A serial drafter's valid history: positions [0, draft_filled) of the head's own layer hold
@@ -356,6 +359,9 @@ public:
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
+    /* Whether the block drafter's proposals from now on come from its short block. Set by the
+     * engine before block_begin(); set_draft() marks each proposal with it. */
+    void set_block_short(bool on);
     const RadBatch* block_context(int step);
     const RadBatch* block_query(int step);
     void block_end();
@@ -596,6 +602,7 @@ private:
     std::vector<BlockSeq> block_;
     StepPlan           block_plan_;
     int32_t            block_len_ = 0;
+    bool               block_short_ = false;     /* set_block_short */
     int32_t            block_depth_ = 0;   /* tokens proposed; the head takes the last this many */
     /* `block` - 1 copies of the drafter's mask token, which a query entry's `draft` points at:
      * token_at() walks prompt ++ output ++ draft, so the mask positions come from the accessor

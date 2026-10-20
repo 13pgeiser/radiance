@@ -329,6 +329,7 @@ int Engine::run_block_drafter(int step) {
         steps -= block - (int)drafter_short_;
         block  = (int)drafter_short_;
     }
+    if (drafter_short_ > 0) sched_.set_block_short(short_on_);
     std::vector<Scheduler::BlockRow> rows((size_t)cfg_.max_seqs);
     const int n = sched_.block_begin(block, steps, (int)drafter_.window, drafter_.mask_token,
                                   rows.data(), (int)rows.size());
