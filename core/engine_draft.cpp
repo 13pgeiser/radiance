@@ -309,9 +309,18 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
 int Engine::run_block_drafter(int step) {
     if (drafter_.kind != RAD_DRAFT_BLOCK || drafter_.depth <= 0) return RAD_OK;
 
-    const int steps = drafter_.depth;
+    int steps = drafter_.depth;
     /* The row count is the drafter's (defaulted and checked by declare_drafter). */
-    const int block = drafter_.block > 0 ? (int)drafter_.block : drafter_.depth + 1;
+    int block = drafter_.block > 0 ? (int)drafter_.block : drafter_.depth + 1;
+    /* The proposal's row pitch, the drafter's own depth: a short block fills a row's front. */
+    const int pitch = drafter_.proposal_pitch > 0 ? (int)drafter_.proposal_pitch : steps;
+    /* Its short block once enough sequences decode (rad_drafter_short_block): the same anchor
+     * convention, so as many fewer proposals as rows. Chosen by the step just run, the one the
+     * proposals are for. */
+    if (drafter_short_ > 0 && sched_.decoded_seqs() >= cfg_.draft_short_from) {
+        steps -= block - (int)drafter_short_;
+        block  = (int)drafter_short_;
+    }
     std::vector<Scheduler::BlockRow> rows((size_t)cfg_.max_seqs);
     const int n = sched_.block_begin(block, steps, (int)drafter_.window, drafter_.mask_token,
                                   rows.data(), (int)rows.size());
@@ -334,7 +343,9 @@ int Engine::run_block_drafter(int step) {
     if (n > 0) {
         if (const RadBatch* qb = sched_.block_query(step)) {
             RAD_TRY(block_pass(qb, "query", step));
-            const int64_t n_raw = (int64_t)n * steps;
+            /* Row s of the proposal holds its tokens at s * pitch: the buffer was declared for the
+             * drafter's own block, and a short block fills only the front of each row. */
+            const int64_t n_raw = (int64_t)n * pitch;
             int32_t* const raw = readback_.reserve(n_raw);
             if (!raw) return RAD_E_NOMEM;
             RAD_TRY(rad_memcpy_async(raw, prop, n_raw * 4, r0.ctx.stream()));
@@ -348,7 +359,7 @@ int Engine::run_block_drafter(int step) {
     for (int i = 0; i < n; ++i) {
         /* A request the sampler will not speculate on gets no draft; see finish_serial_drafter. */
         if (!r0.sampler.allows_speculation(rows[(size_t)i].seq)) continue;
-        sched_.set_draft(rows[(size_t)i].seq, &draft_out_[(size_t)i * (size_t)steps], steps);
+        sched_.set_draft(rows[(size_t)i].seq, &draft_out_[(size_t)i * (size_t)pitch], steps);
     }
     return RAD_OK;
 }

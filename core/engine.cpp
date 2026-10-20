@@ -406,10 +406,13 @@ int Engine::step_loop() {
     std::vector<uint64_t> cancel;
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
      * pass issued ahead would overwrite them. A block drafter pipelines only on the card
-     * (engine_draft.cpp); the host's driver stages from the committed sequence. */
+     * (engine_draft.cpp); the host's driver stages from the committed sequence. The short block
+     * (--draft-short-from) is chosen per step by the host's driver, so a deployment that asks
+     * for it keeps that driver: the card's stages the drafter's own block. */
     block_card_ = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && !cfg_.kld() &&
-                  !embedding_ && [] { const char* v = std::getenv("RADIANCE_DRAFT_BLOCK_HOST");
-                                      return !(v && *v && *v != '0'); }();
+                  !embedding_ && !drafter_short_ &&
+                  [] { const char* v = std::getenv("RADIANCE_DRAFT_BLOCK_HOST");
+                       return !(v && *v && *v != '0'); }();
     pipelining_ = !cfg_.kld() && !embedding_ && (drafter_.kind != RAD_DRAFT_BLOCK || block_card_) &&
                   (serial_drafting() || block_card_ || cfg_.n_spec <= 0);
     const bool t_on = (int)log_level() >= (int)Log::Debug;

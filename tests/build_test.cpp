@@ -1021,6 +1021,39 @@ TEST(the_drafter_name_survives_the_program_leaving_the_builder) {
     CHECK_EQ(p.drafter.depth, 3);
 }
 
+/* rad_drafter_short_block applies only to a declared block drafter, and only to a block shorter
+ * than its own that still proposes a token; anything else is refused at declare, since the core
+ * would stage a block the plugin has no ops for. */
+TEST(a_block_drafters_short_block_is_shorter_and_still_proposes) {
+    Registry reg;
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        CHECK_EQ(rad_drafter_short_block(&b, 4), RAD_E_STATE);   /* nothing declared */
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadDrafterDecl d{};
+        d.kind = RAD_DRAFT_SERIAL; d.name = "mtp"; d.depth = 4;
+        CHECK_OK(rad_declare_drafter(&b, &d));
+        CHECK_EQ(rad_drafter_short_block(&b, 3), RAD_E_STATE);   /* a serial head */
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadBufDecl bd{};
+        bd.dtype = RAD_I32; bd.rank = 2; bd.shape[0] = 256; bd.shape[1] = 4;
+        const rad_buf prop = rad_decl_buffer(&b, "prop", &bd);
+        RadDrafterDecl d{};
+        d.kind = RAD_DRAFT_BLOCK; d.name = "df"; d.depth = 4; d.mask_token = 5;
+        d.proposal = prop; d.proposal_pitch = 4;               /* block 5: the anchor + 4 */
+        CHECK_OK(rad_declare_drafter(&b, &d));
+        CHECK_EQ(rad_drafter_short_block(&b, 5), RAD_E_INVAL);   /* not shorter */
+        CHECK_EQ(rad_drafter_short_block(&b, 1), RAD_E_INVAL);   /* proposes nothing */
+        CHECK_EQ(b.program().drafter_short_block, 0);
+        CHECK_OK(rad_drafter_short_block(&b, 3));
+        CHECK_EQ(b.program().drafter_short_block, 3);
+    }
+}
+
 /* rad_drafter_shared_kv applies only to a declared serial drafter. With none declared, a block
  * drafter, or a position no head occupies, it is refused at declare; a head staged the wrong way
  * silently costs acceptance. */
