@@ -2632,6 +2632,9 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_ckpt_retired = cc.retired;
                m.prefix_ckpt_lru = cc.lru;
                m.prefix_ckpt_refused = cc.refused;
+               m.prefix_ckpt_to_disk = cc.to_disk;
+               m.prefix_ckpt_from_disk = cc.from_disk;
+               m.prefix_ckpt_disk_drops = cc.disk_drops;
                m.prefix_expired = pc_->expired();
                m.prefix_ckpt_expired = pc_->ckpt_expired();
                m.prefix_restore_cuts = pc_->restore_cuts();

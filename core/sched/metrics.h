@@ -91,6 +91,8 @@ struct SchedMetrics {
     /* prefix_ckpt_evictions by reason (retention policy, least recently used of a full store),
      * and reservations that went without a snapshot. */
     int64_t prefix_ckpt_retired = 0, prefix_ckpt_lru = 0, prefix_ckpt_refused = 0;
+    /* Snapshots moved to and from the disk tier, and dropped from it (--prefix-cache-spill). */
+    int64_t prefix_ckpt_to_disk = 0, prefix_ckpt_from_disk = 0, prefix_ckpt_disk_drops = 0;
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;   /* --prefix-cache-ttl */
     /* Admissions whose attention hit was cut to nothing: no snapshot at or below it (recurrent
      * state or a window snapshot), a windowed trunk group no window snapshot covers, or blocks

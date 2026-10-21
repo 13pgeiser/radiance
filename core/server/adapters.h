@@ -99,6 +99,9 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.prefix_ckpt_retired = m.prefix_ckpt_retired;
     o.prefix_ckpt_lru = m.prefix_ckpt_lru;
     o.prefix_ckpt_refused = m.prefix_ckpt_refused;
+    o.prefix_ckpt_to_disk = m.prefix_ckpt_to_disk;
+    o.prefix_ckpt_from_disk = m.prefix_ckpt_from_disk;
+    o.prefix_ckpt_disk_drops = m.prefix_ckpt_disk_drops;
     o.hit_cut_no_snapshot = m.hit_cut_no_snapshot;
     o.hit_cut_window = m.hit_cut_window;
     o.hit_cut_adopt = m.hit_cut_adopt;

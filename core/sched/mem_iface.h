@@ -169,8 +169,9 @@ struct IPrefixCache {
     virtual int64_t evictions() const = 0;
     virtual int64_t ckpt_evictions() const = 0;
     /* ckpt_evictions by reason, and reservations that found nothing to give up
-     * (PrefixCache::Stats). */
-    struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
+     * (PrefixCache::Stats), and snapshots moved to and from the disk tier or dropped there. */
+    struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0;
+                        int64_t to_disk = 0, from_disk = 0, disk_drops = 0; };
     virtual CkptCounts ckpt_counts() const { return {}; }
     /* Entries expired by --prefix-cache-ttl; not counted as evictions. */
     virtual int64_t expired() const { return 0; }
@@ -432,7 +433,8 @@ struct PCBinding final : IPrefixCache {
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();
-        return { st.ckpt_retired, st.ckpt_lru, st.ckpt_refused };
+        return { st.ckpt_retired, st.ckpt_lru, st.ckpt_refused,
+                 st.ckpt_to_disk, st.ckpt_from_disk, st.ckpt_disk_drops };
     }
     int64_t expired() const override { return m->stats().expired; }
     int64_t restore_cuts() const override { return m->stats().restore_cuts; }

@@ -69,6 +69,8 @@ struct SchedMetrics {
     /* Snapshot evictions by reason (the retention policy; the least recently used of a store
      * retention left full) and reservations that went without a snapshot. */
     int64_t prefix_ckpt_retired = 0, prefix_ckpt_lru = 0, prefix_ckpt_refused = 0;
+    /* Snapshots moved to and from the disk tier, and dropped from it. */
+    int64_t prefix_ckpt_to_disk = 0, prefix_ckpt_from_disk = 0, prefix_ckpt_disk_drops = 0;
     /* Admissions whose prefix hit was cut to nothing, by reason, and the checkpoint shortfall:
      * attention-cached prompt tokens computed again (rad::SchedMetrics::hit_cut_tokens). */
     int64_t hit_cut_no_snapshot = 0, hit_cut_window = 0, hit_cut_adopt = 0;
