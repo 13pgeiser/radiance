@@ -187,7 +187,7 @@ output was compared byte for byte with the LDS-staged kernel's (312 cases, 17..1
 grids, forced splits): 17408 × 5120 at 96 rows 205 → 159 µs, at 128 245 → 214; 5120 × 8704 at 128
 169 → 139; 6144 × 5120 at 128 121 → 92. The split and slab rule past 64 rows was then re-tuned for
 this kernel: the 128-wide slab always, and a split only while every split keeps 16 slabs, towards a
-48-block grid or, at K ≥ 8192, regardless, up to ks·M = 512 split rows. At 80 / 96 / 128 rows:
+48-block grid or, at K ≥ 8192, regardless, up to ks·M = 1024 split rows. At 80 / 96 / 128 rows:
 17408 × 5120 161 / 187 / 215 → 161 / 175 / 197 µs, 5120 × 3072 71 / 79 / 67 → 55 / 60 / 69, 21504 ×
 5376 192 / 207 / 228 → 187 / 200 / 217. A different split sums a row in a different order, so at
 65..128 rows the re-tuned rule moves output bits within the selftest's bound: the one change in

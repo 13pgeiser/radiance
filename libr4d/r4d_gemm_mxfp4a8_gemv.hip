@@ -524,7 +524,10 @@ unsigned* mxgg_out_ctr(const void* out) {
   if (auto it = blocks.find(key); it != blocks.end()) return it->second;
   unsigned* p = nullptr;
   if (hipMalloc((void**)&p, R4D_MXGG_MAX_GROUPS * sizeof(unsigned)) != hipSuccess) return nullptr;
-  if (hipMemset(p, 0, R4D_MXGG_MAX_GROUPS * sizeof(unsigned)) != hipSuccess) {
+  // Zero before any launch reads it: the memset is on the null stream, which the engine's streams
+  // need not wait for, so wait here (as mxd_out_ctr and r4d_moe.hip's router counters do).
+  if (hipMemset(p, 0, R4D_MXGG_MAX_GROUPS * sizeof(unsigned)) != hipSuccess ||
+      hipDeviceSynchronize() != hipSuccess) {
     (void)hipFree(p);
     return nullptr;
   }

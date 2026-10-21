@@ -898,7 +898,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * leave the sharing pool (the drafter taps are copied on the first lane: pipe_taps)
      * (Ctx::lane1_); the bounds also because no declared op reads them, which would leave a
      * transient dead before the kernels that take them raw. */
-    {
+    /* Not on a trunk whose norms write rotated int8 codes (qwen35_w8a8 where libr4d serves the
+     * `_had_quant_i8g` forms, a_h.q8_fed): the boundary norms on the second lane
+     * (NormQuantFP8::step_plain) issue the E4M3 pair only, and that int8 path is unmeasured, so such a
+     * trunk prefills serially, as before this pipeline. */
+    if (m.a_h.q8_fed) {
+        if (g.world > 1 && g.max_tok >= kPipeMinRows && ctx->rank == 0)
+            fprintf(stderr, "radiance: qwen35: the pipelined prefill stays off on this trunk: its norms "
+                            "write rotated int8 codes, which the pipeline's boundary norms do not\n");
+    } else {
         m.pipe_on = g.max_tok >= kPipeMinRows && rad::arch::prefill_pipeline(b, (int)g.world, "qwen35");
     }
     if (m.pipe_on) {
