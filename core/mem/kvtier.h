@@ -418,6 +418,14 @@ private:
     DiskArena disk_;
     DiskArena ck_disk_;
     int64_t   demoting_ = 0;     /* ToDisk jobs out */
+    /* The last time a request asked for its conversation from disk (plan_fetch). That chain is
+     * marked used then, and the host entries a copy may move down although worth more than it
+     * are those used before: otherwise the read and the move down race over the same chain. */
+    uint64_t  fetch_ns_ = 0;
+    /* Whether a copy may move `v` down to make room although `v` is worth more (see fetch_ns_). */
+    bool may_move_down(const LruKey& v) const {
+        return disk_on() && (fetch_ns_ == 0 || v.used_ns < fetch_ns_);
+    }
     std::unordered_map<BlockHash, Rec, BlockHashHash> recs_;
     /* Host-only records by value, begin() least valuable (LruOrder). Keyed by the clock, not
      * arrival order: a record arrives when its VRAM copy goes, which says nothing about its last

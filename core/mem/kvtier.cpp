@@ -395,8 +395,13 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
      * whose victims are all still being written would hold back every copy of a conversation
      * VRAM is about to give up, and it would reach neither host memory nor disk. */
     int64_t landing = demoting_;
+    /* With a disk tier a host entry that makes room moves down rather than going, so a copy may
+     * displace one worth more than itself: host memory keeps what VRAM gave up last, and the
+     * disk keeps the rest (plan() still drops none worth more than the copy). A conversation a
+     * request is reading back is not displaced (may_move_down). */
     for (const auto& kv : by_value) {
-        if (victim != host_lru_.end() && less(victim->first, kv.first)) {
+        if (victim != host_lru_.end() &&
+            (less(victim->first, kv.first) || may_move_down(victim->first))) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
             ++victim;
@@ -479,16 +484,20 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     std::sort(room_.begin(), room_.end(), [&less](const LruKey& a, const LruKey& b) { return less(b, a); });
     const int64_t want = std::min<int64_t>((int64_t)room_.size() - demoting_, budget);
     for (int64_t k = 0; k < want && !host_lru_.empty();) {
-        if (!less(host_lru_.begin()->first, room_[(size_t)k])) break;
+        const bool worth_less = less(host_lru_.begin()->first, room_[(size_t)k]);
+        if (!worth_less && !may_move_down(host_lru_.begin()->first)) break;
         auto ri = recs_.find(host_lru_.begin()->second);
         if (ri == recs_.end()) { host_lru_.erase(host_lru_.begin()); continue; }
         Rec& r = ri->second;
+        /* Down to disk when it has a slot for an entry worth this much, else dropped, and only
+         * one worth less than the copy is dropped. */
+        const int32_t disk_slot = disk_on() ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
+        if (!worth_less && disk_slot < 0) break;
         TierJob j;
         j.key = ri->first;
         j.host_slot = r.host_slot;
         j.bytes = cfg_.entry_bytes;
-        /* Down to disk when it has a slot for an entry worth this much, else dropped. */
-        j.disk_slot = disk_on() ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
+        j.disk_slot = disk_slot;
         j.kind = j.disk_slot >= 0 ? TierJob::Kind::ToDisk : TierJob::Kind::DropHost;
         if (j.disk_slot >= 0) ++demoting_;
         unlist(r);
@@ -519,6 +528,7 @@ int64_t IdleTiers::plan_fetch(const BlockHash* keys, int64_t n, uint64_t now_ns,
                               std::vector<TierJob>* out) {
     if (!disk_on() || !keys || n <= 0) return 0;
     std::lock_guard lk(mu_);
+    fetch_ns_ = std::max(fetch_ns_, now_ns);
     int64_t left = 0;
     bool room_asked = false;
     for (int64_t i = 0; i < n; ++i) {
