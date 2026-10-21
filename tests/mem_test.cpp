@@ -4076,6 +4076,66 @@ TEST(a_conversation_read_back_from_disk_is_not_moved_down_to_make_its_own_room) 
     CHECK(t.tier_of(bh(1)) == KVTier::Host);
 }
 
+TEST(with_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_moves_down_for_a_copy) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    /* Host memory full of copies of entries VRAM still holds: no host-only entry to move. */
+    t.note_used(bh(1), {11}, 1 * SEC);
+    t.note_used(bh(2), {12}, 2 * SEC);
+    CHECK_EQ(copy_now(t).size(), 2u);
+    t.note_used(bh(3), {13}, 5 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    CHECK_EQ(t.stats().held_back, 0ll);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    CHECK(jobs[0].key == bh(1));
+    t.report(jobs[0], true);
+    /* Still in VRAM, its copy on disk only, and as free to leave VRAM as before. */
+    CHECK(t.tier_of(bh(1)) == KVTier::Device);
+    CHECK_EQ(t.disk_entries(), 1ll);
+    CHECK(t.droppable(bh(1)));
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(1)));
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    CHECK_EQ(t.stats().host_drops, 0ll);
+
+    /* It comes back as any disk entry does, once host memory has room. */
+    CHECK(drop_now(t, bh(2)));
+    const BlockHash want[] = { bh(1) };
+    std::vector<TierJob> fetch;
+    CHECK_EQ(t.plan_fetch(want, 1, 10 * SEC, &fetch), 1ll);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(2));
+    t.report(jobs[0], true);
+    CHECK_EQ(t.plan_fetch(want, 1, 10 * SEC, &fetch), 0ll);
+    REQUIRE_EQ(fetch.size(), 1u);
+    t.report(fetch[0], true, 10 * SEC);
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+    CHECK_EQ(t.disk_entries(), 1ll);            /* bh(2) */
+}
+
+TEST(without_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_is_no_victim) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(2048, 1024)));
+    t.note_used(bh(1), {11}, 1 * SEC);
+    t.note_used(bh(2), {12}, 2 * SEC);
+    CHECK_EQ(copy_now(t).size(), 2u);
+    t.note_used(bh(3), {13}, 5 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    CHECK_EQ(t.stats().held_back, 1ll);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    CHECK_EQ(jobs.size(), 0u);
+    CHECK(t.droppable(bh(1)));
+    CHECK(t.droppable(bh(2)));
+}
+
 TEST(an_entry_forgotten_while_it_moves_to_disk_frees_both_slots) {
     DiskDir d;
     REQUIRE(!d.path.empty());
