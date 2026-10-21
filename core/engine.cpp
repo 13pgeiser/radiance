@@ -1308,7 +1308,7 @@ void Engine::tier_tick() {
     /* ---- the disk tier ----------------------------------------------------------------------- */
     if (lead.tiers.disk_on() &&
         (P.io.in_flight() > 0 || !P.fetch.empty() ||
-         lead.kv.free_checkpoint_slots() < kCkptLowWater)) {
+         lead.kv.free_checkpoint_slots() < ckpt_low_water(lead.kv.checkpoint_slots()))) {
         const auto lk = sched_.hold();
         disk_tick(now);
     }
@@ -1363,7 +1363,7 @@ void Engine::disk_tick(uint64_t now_ns) {
     /* Keep a few snapshot slots free by moving the least recently used down, so a reservation
      * that finds the store full evicts less (PrefixCache::plan_ckpt_spill). */
     std::vector<PrefixCache::CkMove> moves;
-    lead.prefix.plan_ckpt_spill(kCkptLowWater, &moves);
+    lead.prefix.plan_ckpt_spill(ckpt_low_water(lead.kv.checkpoint_slots()), &moves);
     for (const PrefixCache::CkMove& m : moves) submit_disk(nullptr, &m, 0);
     /* A request cancelled while it waited is never asked about again. */
     for (auto it = P.fetch.begin(); it != P.fetch.end();) {
