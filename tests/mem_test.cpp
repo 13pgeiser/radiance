@@ -4005,6 +4005,77 @@ TEST(a_copy_refused_while_host_entries_move_to_disk_waits_for_their_slots) {
     CHECK_EQ(t.disk_entries(), 2ll);
 }
 
+TEST(with_a_disk_tier_a_copy_moves_a_more_valuable_host_entry_down_instead_of_waiting) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    t.note_used(bh(1), {11}, 5 * SEC);
+    t.note_used(bh(2), {12}, 6 * SEC);
+    CHECK_EQ(copy_now(t).size(), 2u);
+    CHECK(drop_now(t, bh(1)));
+    CHECK(drop_now(t, bh(2)));
+    /* Last used before both host entries: without a disk tier it would be held back and stay in
+     * VRAM only. Here the least valuable host entry moves down and the copy gets its slot. */
+    t.note_used(bh(3), {13}, 2 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    CHECK_EQ(t.stats().held_back, 0ll);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    CHECK(jobs[0].key == bh(1));
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    CHECK_EQ(t.stats().host_drops, 0ll);
+}
+
+TEST(a_conversation_read_back_from_disk_is_not_moved_down_to_make_its_own_room) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    /* A chain of three with its start in host memory and the rest on disk, beside one other
+     * conversation. */
+    t.note_used(bh(2), {12}, 1 * SEC, 1);
+    t.note_used(bh(3), {13}, 1 * SEC, 2);
+    copy_now(t);
+    CHECK(drop_now(t, bh(2)));
+    CHECK(drop_now(t, bh(3)));
+    std::vector<TierJob> jobs;
+    t.note_used(bh(1), {11}, 3 * SEC, 0);
+    copy_now(t);
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(1)));
+    t.note_used(bh(9), {19}, 5 * SEC);
+    copy_now(t);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(9)));                  /* host: bh(1), bh(9); disk: bh(2), bh(3) */
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+    CHECK(t.tier_of(bh(2)) == KVTier::Disk);
+    CHECK(t.tier_of(bh(3)) == KVTier::Disk);
+
+    /* The read wants two host slots. The other conversation makes room; the chain's own start,
+     * stamped as used by the read, does not, or the read would push down what it then reads. */
+    const BlockHash chain[] = { bh(1), bh(2), bh(3) };
+    t.note_hits(chain, 3, 10 * SEC);
+    std::vector<TierJob> fetch;
+    CHECK_EQ(t.plan_fetch(chain, 3, 10 * SEC, &fetch), 2ll);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(9));
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+}
+
 TEST(an_entry_forgotten_while_it_moves_to_disk_frees_both_slots) {
     DiskDir d;
     REQUIRE(!d.path.empty());
