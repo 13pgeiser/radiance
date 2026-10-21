@@ -1403,6 +1403,9 @@ const RadBatch* Scheduler::step() {
             /* Media first: a request whose items are not encoded keeps its place and the next is
              * asked; the engine encodes before the next step (encodes_pending). */
             if (s.req->media && !media_ready(s)) { ++at; continue; }
+            /* Likewise a conversation the disk tier is reading back: admitted now, it would prefill
+             * what a moment's wait restores (IPrefixCache::fetch). */
+            if (cfg_.prefix_cache && s.req->n_computed == 0 && !pc_->fetch(*s.req)) { ++at; continue; }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */

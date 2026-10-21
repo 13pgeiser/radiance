@@ -1,5 +1,5 @@
 /* kvtier.h -- where a finished conversation's KV is kept once VRAM has a better use for it
- * (spec §7.3): VRAM, then host memory.
+ * (spec §7.3): VRAM, then host memory, then optionally a file on disk.
  *
  * The prefix cache keeps a finished turn's blocks referenced for the next turn. They are valuable
  * while the session is live and dead weight once it stops; on a card whose experts do not fit,
@@ -16,14 +16,25 @@
  *                                        ^                                  |
  *                                        +------------(a hit restores)------+
  *
- * Host memory is the last tier. When a copy needs a slot and the arena is full, the least
- * valuable host-only entries are dropped, one per copy refused, and only ones less valuable than
- * that copy: older, or as old and deeper in their chain. A copy nothing can make room for is not
- * taken and its entry stays in VRAM only. A conversation larger than the tier so keeps its start
- * on the host, the part a lookup reaches first, instead of dropping its first block for its last
- * one. Nothing goes to disk: a disk tier would be written at the prefill rate to save re-prefills
- * only for what outgrows VRAM and host memory together. Every entry also expires after
- * --prefix-cache-ttl seconds unused, from whichever tier holds it (PrefixCache::expire).
+ * When a copy needs a slot and the arena is full, the least valuable host-only entries give
+ * theirs up, one per copy refused, and only ones less valuable than that copy: older, or as old
+ * and deeper in their chain. A copy nothing can make room for is not taken and its entry stays in
+ * VRAM only. A conversation larger than the tier so keeps its start on the host, the part a lookup
+ * reaches first, instead of dropping its first block for its last one. Every entry also expires
+ * after --prefix-cache-ttl seconds unused, from whichever tier holds it (PrefixCache::expire).
+ *
+ * The disk tier (--prefix-cache-spill) is a victim cache under host memory, not a third copy. An
+ * entry the full host tier gives up is written to disk instead of dropped, and its host slot is
+ * freed when the write lands; one read back for a returning conversation leaves the disk the
+ * moment it is in host memory again. So an entry is on disk only while it is in neither VRAM nor
+ * host memory, and nothing is written while host memory holds every idle conversation: the write
+ * rate is the host tier's eviction rate, not the prefill rate. A full disk tier drops its least
+ * valuable entries, by the same order as the host tier.
+ *
+ *     host --(host tier full)--> disk --(a returning conversation)--> host
+ *
+ * A read from disk runs on DiskIO's threads while the request waits in the queue (the scheduler's
+ * IPrefixCache::fetch); the restore that follows is the host tier's.
  *
  * There is no idle threshold for leaving VRAM: a clean entry costs nothing to keep until the
  * memory is wanted and nothing to release once it is. Restoring a 200K-token prefix over PCIe
@@ -48,6 +59,7 @@
  * be planned again or be erased until the engine reports the job.
  */
 #pragma once
+#include "mem/diskarena.h"
 #include "mem/hostarena.h"
 #include "mem/kv.h"
 #include "mem/prefix.h"
@@ -66,7 +78,7 @@
 
 namespace rad {
 
-enum class KVTier : uint8_t { Device = 0, Host = 1 };
+enum class KVTier : uint8_t { Device = 0, Host = 1, Disk = 2 };
 const char* kv_tier_name(KVTier t);
 
 /* One entry moving one step. Block ids travel in the job because the record is `pending` and
@@ -76,6 +88,8 @@ struct TierJob {
         WriteBack,      /* gather_rows out of the pool into a host slot; the entry stays in VRAM */
         ToDevice,       /* allocate blocks, scatter_rows in; the host copy is kept */
         DropHost,       /* the arena is full: this record's bytes go */
+        ToDisk,         /* the arena is full: the host copy moves to a disk slot, then its slot goes */
+        FromDisk,       /* a request wants it back: the disk copy moves to a host slot */
     };
     Kind      kind = Kind::WriteBack;
     BlockHash key;
@@ -83,6 +97,7 @@ struct TierJob {
      * write-back, or the blocks the engine allocated for a promotion. */
     std::vector<int32_t> blocks;
     int32_t   host_slot = -1;
+    int32_t   disk_slot = -1;   /* ToDisk, FromDisk */
     int64_t   bytes = 0;
 
     /* Whether a promotion's scatter may have run. A restore reserves every block first and cuts
@@ -106,11 +121,18 @@ public:
         /* Tokens one entry covers (the cache's block size), for the report and the warning when
          * the tier cannot hold a conversation. */
         int64_t block_tokens    = 0;
+        /* ---- the disk tier (--prefix-cache-spill), under the host tier only ----
+         * `disk_ckpt_slots` snapshots of `ckpt_bytes` go in a second file; PrefixCache moves
+         * them (ckpt_disk()). */
+        std::string disk_dir;
+        int64_t disk_cap_bytes  = 0;   /* 0 is off */
+        int64_t disk_ckpt_slots = 0;
     };
 
     int  configure(const Config& c);
     void close();
     bool host_on() const { return cfg_.host_cap_bytes > 0 && arena_.enabled(); }
+    bool disk_on() const { return host_on() && disk_.enabled(); }
     std::string report() const;
 
     /* PrefixCache published this entry with these blocks. A record without a host copy is queued
@@ -175,6 +197,19 @@ public:
      * has a job out. */
     bool plan_promote(const BlockHash& key, TierJob* out);
 
+    /* ---------------- the disk tier ----------------
+     *
+     * FromDisk jobs, with host slots allocated, for the keys of `keys` on disk with no job out, in
+     * order, until the arena runs out. Each one it could not take asks plan() for room as the
+     * most valuable copy would, so the next capacity pass moves older host entries down. Returns
+     * how many keys are still on disk and not moving (0: nothing left to fetch). */
+    int64_t plan_fetch(const BlockHash* keys, int64_t n, uint64_t now_ns, std::vector<TierJob>* out);
+    /* ToDisk jobs planned and not reported: plan() makes no more room for refused copies while
+     * these free host slots. */
+    int64_t demoting() const;
+    /* Entries on disk, moving or not. */
+    int64_t disk_entries() const;
+
     /* The engine finished or failed a job. A failure restores the record's previous state with
      * its storage intact, except a started ToDevice, which may have half-scattered and so drops
      * the entry. A successful ToDevice restarts the record's clock at `now_ns` when nonzero. */
@@ -217,7 +252,7 @@ public:
         int64_t     bytes = 0;
         uint64_t    first_seen_ns = 0;
         uint64_t    last_used_ns = 0;
-        int64_t     on_device = 0, on_host = 0;                /* blocks, by tier */
+        int64_t     on_device = 0, on_host = 0, on_disk = 0;   /* blocks, by tier */
         /* Linear state on a hybrid model, counted apart from blocks: a snapshot is thousands of
          * blocks' worth of bytes and there are only --checkpoint-slots of them. */
         int64_t     snapshots = 0;                             /* this session holds */
@@ -232,6 +267,8 @@ public:
     struct Occupancy {
         int64_t host_bytes = 0;
         int64_t host_cap_bytes = 0;
+        int64_t disk_bytes = 0;        /* blocks and snapshots on disk, against both files' size */
+        int64_t disk_cap_bytes = 0;
     };
     /* Record one request's published chain (from PrefixCache::insert). Kept even with every tier
      * off, since a VRAM-only server still stores conversations. A session is a leaf, so a chain a
@@ -251,6 +288,10 @@ public:
         /* `host_drops` is entries the full arena gave up; `held_back` copies it did not take,
          * because every host entry was worth as much (their entries stay in VRAM only). */
         int64_t host_drops = 0, failures = 0, held_back = 0;
+        /* The disk tier: entries written down, read back, and dropped by a full disk tier.
+         * `host_drops` then counts only entries the disk could not take. */
+        int64_t to_disk = 0, from_disk = 0, disk_drops = 0;
+        int64_t disk_bytes = 0;
         int64_t host_bytes = 0;
         int64_t host_hits = 0;
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
@@ -263,6 +304,9 @@ public:
     /* A copy taken under the lock; HTTP threads read it while the engine moves records. */
     Stats        stats() const;
     HostArena&   arena() { return arena_; }
+    DiskArena&   disk() { return disk_; }
+    /* The snapshots' file; PrefixCache allocates in it (set_ckpt_disk). */
+    DiskArena&   ckpt_disk() { return ck_disk_; }
     /* Bytes per slot; under tensor parallelism one slot holds every rank's shard. */
     int64_t      entry_bytes() const { return cfg_.entry_bytes; }
 
@@ -287,11 +331,13 @@ private:
         /* Host copy: on a device record it makes the record clean; on a host record it is the
          * only copy. */
         int32_t  host_slot = -1;
+        /* Disk copy: only on a disk record (or one moving to or from disk, held by the job). */
+        int32_t  disk_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
-        bool     listed  = false;   /* on host_lru_; `it` is valid */
+        bool     listed  = false;   /* on host_lru_ (disk_lru_ for a disk record); `it` is valid */
         std::vector<int32_t> blocks;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
@@ -300,6 +346,13 @@ private:
         int64_t  ck_pos = 0;
         HostLru::iterator it;
     };
+
+    /* A disk slot for an entry worth `v`, dropping a disk entry worth less when the tier is full;
+     * -1 when none is. */
+    int32_t disk_slot_for(const LruKey& v);
+    void free_disk(Rec& r);
+    /* The record leaves for good: its slots go, the cache and the session view are told. */
+    void lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it);
 
     /* Blocks in VRAM with no host copy yet. */
     bool wants_copy(const Rec& r) const;
@@ -360,11 +413,17 @@ private:
 
     Config   cfg_;
     HostArena arena_;
+    DiskArena disk_;
+    DiskArena ck_disk_;
+    int64_t   demoting_ = 0;     /* ToDisk jobs out */
     std::unordered_map<BlockHash, Rec, BlockHashHash> recs_;
     /* Host-only records by value, begin() least valuable (LruOrder). Keyed by the clock, not
      * arrival order: a record arrives when its VRAM copy goes, which says nothing about its last
      * use. */
     HostLru host_lru_;
+    /* Disk records, in the same order. */
+    HostLru disk_lru_;
+    HostLru& lru_of(const Rec& r) { return r.tier == KVTier::Disk ? disk_lru_ : host_lru_; }
     /* Work queues in arrival order. Each key appears at most once (the Rec's flag says so); a
      * key whose record changed is skipped when reached rather than searched for. */
     std::deque<BlockHash> wb_q_;       /* records wanting a host copy */

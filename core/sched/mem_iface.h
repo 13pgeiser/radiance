@@ -117,6 +117,10 @@ struct IPrefixCache {
      * performs it (it allocates blocks and runs a device scatter). A failure only leaves a
      * shorter prefix, which is always safe. */
     virtual void restore(const Request&) {}
+    /* Whether this request may be looked up now. False while the disk tier reads its conversation
+     * back into host memory: the request keeps its place and the next one is asked, as for media
+     * not yet encoded. Only asked before a request's first lookup. */
+    virtual bool fetch(const Request&) { return true; }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
@@ -347,6 +351,15 @@ struct PCBinding final : IPrefixCache {
     std::function<void(const Request&)> restore_fn;
     void restore(const Request& r) override {
         if (restore_fn) restore_fn(r);
+    }
+    /* Installed by the engine when the disk tier is on; empty otherwise. */
+    std::function<bool(const Request&)> fetch_fn;
+    bool fetch(const Request& r) override { return fetch_fn ? fetch_fn(r) : true; }
+    /* PrefixCache::disk_wants for this request's prompt, keyed as its lookup will be. */
+    bool disk_wants(const Request& r, uint64_t salt, std::vector<BlockHash>* blocks,
+                    BlockHash* ckpt, bool* want_ckpt) {
+        media_keys(r, &mm_, salt);
+        return m->disk_wants(r.prompt, mm_, blocks, ckpt, want_ckpt);
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
      * to hold it, otherwise cut (PrefixCache::restorable_from). Room is made as evict() makes it,

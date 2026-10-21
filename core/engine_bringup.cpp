@@ -3081,6 +3081,15 @@ int Engine::configure_kv() {
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
+            if (!cfg_.prefix_cache_spill.empty() && cfg_.prefix_cache_spill_mib > 0) {
+                tc.disk_dir        = cfg_.prefix_cache_spill;
+                tc.disk_cap_bytes  = cfg_.prefix_cache_spill_mib << 20;
+                tc.disk_ckpt_slots = cfg_.prefix_cache_spill_snapshots < 0
+                                         ? ck_store_.capacity() : cfg_.prefix_cache_spill_snapshots;
+            } else if (!cfg_.prefix_cache_spill.empty() || cfg_.prefix_cache_spill_mib > 0) {
+                RAD_WARN("kv tiers: the disk tier needs both --prefix-cache-spill and "
+                         "--prefix-cache-spill-mib; it is off");
+            }
 
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;
@@ -3153,6 +3162,12 @@ int Engine::configure_kv() {
                     pump_->max_copy = max_copy;
                     pump_->slow_budget = (int)std::min<int64_t>(
                         1 << 20, std::max<int64_t>(64, (512ll << 20) / std::max<int64_t>(1, slot_bytes)));
+                    if (T.disk_on()) {
+                        /* Two threads keep an NVMe busy at a few hundred KiB a transfer; a slot
+                         * is never moved by two at once (diskarena.h). */
+                        pump_->io.start(2);
+                        ranks_[0]->prefix.set_ckpt_disk(&T.ckpt_disk());
+                    }
                     RAD_INFO("%s", ranks_[0]->tierx.report().c_str());
                 }
             }

@@ -150,7 +150,7 @@ struct SessionStat {
     int64_t     bytes = 0;
     double      idle_s = 0;       /* since its last turn */
     double      age_s = 0;        /* since it was first seen */
-    int64_t     on_device = 0, on_host = 0;   /* blocks */
+    int64_t     on_device = 0, on_host = 0, on_disk = 0;   /* blocks */
     /* Linear-state snapshots on a hybrid model, counted apart from blocks: a session with its
      * blocks kept but no snapshot re-runs every recurrent layer over its transcript, though the
      * hit rate reports a hit. Zero on a model with no recurrent state. */
@@ -166,6 +166,8 @@ struct SessionStat {
 struct SessionOccupancy {
     int64_t host_bytes = 0;
     int64_t host_cap_bytes = 0;
+    int64_t disk_bytes = 0;        /* the disk tier, blocks and snapshots */
+    int64_t disk_cap_bytes = 0;
 };
 
 /* One in-flight request, for the live request table: shows which request is stuck, e.g. one
@@ -250,8 +252,11 @@ public:
         int64_t ck_bytes = 0;      /* one snapshot; 0 on a model with no recurrent state */
         int64_t ck_slots = 0;
         int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;   /* IdleTiers::Stats */
+        /* The disk tier: entries moved down, read back, and dropped by its own capacity. */
+        int64_t to_disk = 0, from_disk = 0, disk_drops = 0, disk_bytes = 0;
         /* Whether a host tier exists; an idle tier and an unconfigured one have equal counters. */
         bool host_on = false;
+        bool disk_on = false;
     };
     virtual TierCounters tier_counters() const { return TierCounters{}; }
 };

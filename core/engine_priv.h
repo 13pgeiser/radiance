@@ -97,11 +97,37 @@ struct Engine::Rank {
 /* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a
  * time. Each rank's result is kept until all ranks have one, so a landed rank is not polled again
  * and a failure is not lost. */
+/* The disk tier: snapshot slots the store keeps free by moving old ones down, and how long a
+ * request waits for its conversation to come back before it prefills instead. */
+constexpr int64_t  kCkptLowWater = 2;
+constexpr uint64_t kFetchWaitNs  = 30ull * 1000000000ull;
+
 struct TierPump {
     std::vector<TierJob> copy;
     std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
+
+    /* ---- the disk tier (--prefix-cache-spill) ----
+     * Every transfer to or from disk, by DiskOp tag, until its op is collected. A block's job or
+     * a snapshot's move, and the request a read back was for (0 for a move down). */
+    struct DiskWork {
+        bool     ckpt = false;
+        TierJob  job;
+        PrefixCache::CkMove move;
+        uint64_t req = 0;
+    };
+    DiskIO   io;
+    std::unordered_map<uint64_t, DiskWork> disk_work;
+    uint64_t next_tag = 1;
+    /* Requests waiting for their conversation to come back from disk (Engine::fetch_disk). */
+    struct Fetch {
+        int64_t  out = 0;           /* reads this request is waiting for */
+        int      idle_rounds = 0;   /* asks that found nothing to read and nothing moving */
+        uint64_t first_ns = 0, last_ns = 0;
+    };
+    std::unordered_map<uint64_t, Fetch> fetch;
+    std::vector<DiskOp> done;       /* scratch for DiskIO::take_done */
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step

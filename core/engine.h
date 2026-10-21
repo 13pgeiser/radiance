@@ -431,6 +431,14 @@ private:
     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
     void tier_tick();
+    /* The disk tier's part of tier_tick: report finished transfers, move snapshots down to keep
+     * the store's slots free. Called under the scheduler's lock. */
+    void disk_tick(uint64_t now_ns);
+    /* IPrefixCache::fetch: start reading `req`'s conversation back from disk; true once there is
+     * nothing (more) to wait for. Called by the scheduler under its lock. */
+    bool fetch_disk(const Request& req);
+    /* One DiskOp for a block job or a snapshot move. */
+    void submit_disk(const TierJob* job, const PrefixCache::CkMove* move, uint64_t req);
     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;

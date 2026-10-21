@@ -50,6 +50,7 @@
 namespace rad {
 
 class IdleTiers;
+class DiskArena;
 
 /* ------------------------------------------------------------------ block identity */
 /* 128 bits, chained: identical spans under different prefixes are different blocks. The width
@@ -290,8 +291,42 @@ public:
      * --checkpoint-slots in total for the server. Without a reachable snapshot a session reuses
      * nothing: the scheduler clamps reuse to the last reachable checkpoint because RadBatch has
      * one query length for all KV groups (Scheduler::admit_one). A snapshot is restored straight
-     * from its slot wherever the blocks are. There is no tier below the store; a retired snapshot
-     * is gone and the session replays from an older one. */
+     * from its slot wherever the blocks are. A retired snapshot is gone and the session replays
+     * from an older one.
+     *
+     * With a disk tier (set_ckpt_disk) the store keeps a few slots free by moving its least
+     * recently used snapshots to disk (plan_ckpt_spill), so a reservation that finds the store
+     * full has less to evict. A snapshot on disk holds no store slot and no lookup offers it; a
+     * request whose deepest snapshot is on disk waits while it is read back (plan_ckpt_fetch),
+     * and it leaves the disk then. Retention and expiry treat it like any other. */
+
+    /* One snapshot moving between the store and disk. `made` names the snapshot: a key retired
+     * and reserved again while the move was out is another snapshot. */
+    struct CkMove {
+        BlockHash key;
+        uint64_t  made = 0;
+        uint64_t  used = 0;       /* its last use when planned; a use since cancels a move out */
+        int32_t   slot = -1;      /* the store slot read from (out) or written (in) */
+        int32_t   disk_slot = -1;
+        bool      out = true;
+    };
+    void set_ckpt_disk(DiskArena* d) { ck_disk_ = d; }
+    bool ckpt_disk_on() const;
+    /* Moves out of the store until `low_water` slots are free or about to be, least recently used
+     * first, never one handed out or reserved this step. A full disk drops its least recently
+     * used snapshot for one used more recently. */
+    void plan_ckpt_spill(int64_t low_water, std::vector<CkMove>* out);
+    /* The disk copy of `key` back into a store slot. False when it is not on disk, already
+     * moving, or the store has no free slot (plan_ckpt_spill is then asked for one more). */
+    bool plan_ckpt_fetch(const BlockHash& key, CkMove* out);
+    /* A move finished. A move out that is no longer wanted (the snapshot was used, retired or
+     * reserved meanwhile) leaves it in the store. */
+    void ckpt_moved(const CkMove& m, bool ok);
+    /* What a returning `tokens` needs from disk before its lookup: the chain up to where the hit
+     * would resume (IdleTiers::plan_fetch picks the entries on disk), and the snapshot it would
+     * resume from when that one is on disk. False when nothing on the chain is on disk. */
+    bool disk_wants(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                    std::vector<BlockHash>* blocks, BlockHash* ckpt, bool* want_ckpt) const;
 
     /* Keep a waiting request's chain on the card. An admission that restored a chain and was then
      * refused gives its hit back with clean entries; without a hold, drop_clean would drop them
@@ -359,6 +394,8 @@ public:
         int64_t expired = 0, ckpt_expired = 0;
         /* Restores from the host tier cut short because the pool could not hold the chain. */
         int64_t restore_cuts = 0;
+        /* Snapshots moved to and read back from disk, and ones a full disk dropped. */
+        int64_t ckpt_to_disk = 0, ckpt_from_disk = 0, ckpt_disk_drops = 0;
     };
     const Stats& stats() const { return stats_; }
 
@@ -388,6 +425,10 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* On disk: `slot` is -1 and the state is in `disk_slot`. While `moving`, a CkMove owns
+         * `disk_slot` (and, on the way in, the store slot it reads into) and frees them itself. */
+        int32_t   disk_slot = -1;
+        bool      moving = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -426,6 +467,9 @@ private:
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;
+    DiskArena*  ck_disk_ = nullptr;
+    int64_t     spilling_ = 0;        /* moves out not yet reported */
+    int64_t     ck_room_wanted_ = 0;  /* fetches that found the store full since the last spill */
     bool        enabled_ = false;
     int64_t     block_size_ = 0;
     int64_t     interval_ = 0;

@@ -201,8 +201,8 @@ TEST(the_pool_size_flags_are_gone_and_say_what_replaced_them) {
 }
 
 TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
-    /* The prefix cache has no disk tier. A launch line naming the disk tier, or the host tier's
-     * old flag name, is refused. */
+    /* The old disk tier's flags and the host tier's old flag name are refused; the tier under host
+     * memory is --prefix-cache-spill. */
     for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-disk-mib", "--prefix-cache-dir" }) {
         Config c;
         CHECK_EQ(parse({ f, "4096" }, &c), RAD_E_INVAL);
@@ -431,6 +431,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--embedding-placement", { "vram" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-spill", { "/var/cache/r" } }, { "--prefix-cache-spill-mib", { "1024" } },
+        { "--prefix-cache-spill-snapshots", { "16" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },

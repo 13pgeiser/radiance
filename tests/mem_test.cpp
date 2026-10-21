@@ -3624,6 +3624,379 @@ TEST(a_full_host_tier_keeps_a_conversation_s_start_and_holds_back_its_end) {
     CHECK(t.resident_off_device(bh(1)));
 }
 
+/* ------------------------------------------------------------------ the disk tier */
+
+/* A directory for one test's disk tier files. They are unlinked at open, so only the directory
+ * is left to remove. */
+struct DiskDir {
+    std::string path;
+    DiskDir() {
+        std::string t = "/tmp/rad_disktier_XXXXXX";
+        path = mkdtemp(t.data()) ? t : "";
+    }
+    ~DiskDir() { if (!path.empty()) ::rmdir(path.c_str()); }
+};
+
+static IdleTiers::Config disk_config(int64_t host_bytes, int64_t disk_bytes, int64_t entry,
+                                     const std::string& dir) {
+    IdleTiers::Config c = tier_config(host_bytes, entry);
+    c.disk_dir = dir;
+    c.disk_cap_bytes = disk_bytes;
+    return c;
+}
+
+/* Two entries copied and given up by VRAM: both are host-only. */
+static void two_on_host(IdleTiers& t) {
+    t.note_used(bh(1), {11}, 1 * SEC);
+    t.note_used(bh(2), {12}, 2 * SEC);
+    CHECK_EQ(copy_now(t).size(), 2u);
+    CHECK(drop_now(t, bh(1)));
+    CHECK(drop_now(t, bh(2)));
+}
+
+TEST(disk_arena_moves_a_slot_and_back) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    DiskArena a;
+    CHECK_OK(a.open(d.path, "test", 8192, 3 * 8192));
+    CHECK_EQ(a.capacity(), 3ll);
+    const int32_t s = a.alloc();
+    REQUIRE(s >= 0);
+    CHECK(a.in_use(s));
+    std::vector<unsigned char> out(8192), in(8192, 0);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = (unsigned char)(i * 7 + 3);
+
+    DiskIO io;
+    io.start(2);
+    DiskOp w; w.tag = 1; w.write = true; w.arena = &a; w.slot = s; w.host = out.data();
+    io.submit(w);
+    std::vector<DiskOp> done;
+    while (done.empty()) io.take_done(&done);
+    CHECK_OK(done[0].st);
+    DiskOp r; r.tag = 2; r.arena = &a; r.slot = s; r.host = in.data();
+    io.submit(r);
+    done.clear();
+    while (done.empty()) io.take_done(&done);
+    CHECK_OK(done[0].st);
+    CHECK(in == out);
+    CHECK_EQ(io.in_flight(), 0ll);
+    io.stop();
+    a.free(s);
+    CHECK_EQ(a.used_slots(), 0ll);
+}
+
+TEST(a_full_host_tier_moves_its_least_valuable_entry_to_disk_not_a_copy) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));   /* two host, four disk slots */
+    REQUIRE(t.disk_on());
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
+    two_on_host(t);
+
+    /* A newer entry finds the arena full: the oldest host entry moves down instead of going. */
+    t.note_used(bh(3), {13}, 3 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    CHECK(t.starved());
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    CHECK(jobs[0].key == bh(1));
+    CHECK(jobs[0].disk_slot >= 0);
+    CHECK_EQ(t.demoting(), 1ll);
+    /* Until the write lands the host slot is still the entry's, and no lookup is offered it. */
+    CHECK_EQ(t.arena().used_slots(), 2ll);
+    CHECK(!t.resident_off_device(bh(1)));
+    /* No second move for the same refused copy while this one is out. */
+    CHECK_EQ(copy_now(t).size(), 0u);
+    std::vector<TierJob> more;
+    t.plan(16, &more);
+    CHECK_EQ(more.size(), 0u);
+
+    t.report(jobs[0], true);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    CHECK(t.resident_off_device(bh(1)));
+    CHECK_EQ(t.demoting(), 0ll);
+    CHECK_EQ(t.arena().used_slots(), 1ll);      /* on disk only */
+    CHECK_EQ(t.disk_entries(), 1ll);
+    CHECK_EQ(t.stats().to_disk, 1ll);
+    CHECK(lost.empty());
+    CHECK_EQ(copy_now(t).size(), 1u);           /* the slot went to the waiting copy */
+}
+
+TEST(an_entry_read_back_from_disk_leaves_the_disk) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
+    two_on_host(t);
+    t.note_used(bh(3), {13}, 3 * SEC);
+    copy_now(t);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(3)));                  /* host: bh(2), bh(3); disk: bh(1) */
+
+    /* The arena is full: the fetch asks for room as the newest copy would, and waits. */
+    const BlockHash want[] = { bh(1) };
+    std::vector<TierJob> fetch;
+    CHECK_EQ(t.plan_fetch(want, 1, 10 * SEC, &fetch), 1ll);
+    CHECK_EQ(fetch.size(), 0u);
+    CHECK(t.starved());
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    CHECK(jobs[0].key == bh(2));
+    t.report(jobs[0], true);
+
+    CHECK_EQ(t.plan_fetch(want, 1, 10 * SEC, &fetch), 0ll);
+    REQUIRE_EQ(fetch.size(), 1u);
+    CHECK(fetch[0].kind == TierJob::Kind::FromDisk);
+    CHECK(!t.resident_off_device(bh(1)));       /* moving */
+    t.report(fetch[0], true, 10 * SEC);
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+    CHECK(t.resident_off_device(bh(1)));
+    CHECK_EQ(t.disk_entries(), 1ll);            /* bh(2) only */
+    CHECK_EQ(t.stats().from_disk, 1ll);
+    CHECK(lost.empty());
+
+    /* Back in host memory, it is promoted like any host entry. */
+    TierJob up;
+    CHECK(t.plan_promote(bh(1), &up));
+    CHECK(up.kind == TierJob::Kind::ToDevice);
+}
+
+TEST(reading_a_conversation_back_does_not_move_its_own_start_down) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    /* A chain of two, then another conversation that pushes the chain's end to disk. */
+    t.note_used(bh(1), {11}, 1 * SEC, 0);
+    t.note_used(bh(2), {12}, 1 * SEC, 1);
+    copy_now(t);
+    CHECK(drop_now(t, bh(1)));
+    CHECK(drop_now(t, bh(2)));
+    t.note_used(bh(9), {19}, 5 * SEC);
+    copy_now(t);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(2));
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(9)));                  /* host: bh(1), bh(9); disk: bh(2) */
+
+    /* The chain returns: stamped as used, its start is worth more than the room its end needs. */
+    const BlockHash chain[] = { bh(1), bh(2) };
+    t.note_hits(chain, 2, 10 * SEC);
+    std::vector<TierJob> fetch;
+    CHECK_EQ(t.plan_fetch(chain, 2, 10 * SEC, &fetch), 1ll);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(9));
+    t.report(jobs[0], true);
+    CHECK_EQ(t.plan_fetch(chain, 2, 10 * SEC, &fetch), 0ll);
+    REQUIRE_EQ(fetch.size(), 1u);
+    CHECK(fetch[0].key == bh(2));
+    t.report(fetch[0], true, 10 * SEC);
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+    CHECK(t.tier_of(bh(2)) == KVTier::Host);
+}
+
+/* Snapshots on disk: the store keeps slots free by moving its least recently used ones down; a
+ * lookup is offered only one in the store, and one read back is in the store only. The moves are
+ * reported as the engine reports them; no bytes need to move for the bookkeeping. */
+TEST(a_snapshot_moved_to_disk_is_offered_again_only_once_read_back) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    f.pc.set_policy(std::make_unique<KeepAll>());
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    f.pc.set_tiers(&t);
+    DiskArena disk;
+    CHECK_OK(disk.open(d.path, "test-snapshots", f.kv.checkpoint_bytes(),
+                       4 * f.kv.checkpoint_bytes()));
+    f.pc.set_ckpt_disk(&disk);
+    REQUIRE(f.pc.ckpt_disk_on());
+
+    const auto prompt = tok_run(4100, 336);
+    const auto hs = chain_of(prompt);
+    publish(f, 1, prompt, 320);
+    f.pc.begin_step();
+    ckpt_at(f, 1, hs, 128);
+    f.pc.begin_step();
+    ckpt_at(f, 1, hs, 256);
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_linear_tokens, 256);
+    f.pc.begin_step();                               /* the hand-out is consumed */
+    const int64_t free0 = f.kv.free_checkpoint_slots();
+
+    /* One slot more wanted: the least recently used (128) moves down. */
+    std::vector<PrefixCache::CkMove> moves;
+    f.pc.plan_ckpt_spill(free0 + 1, &moves);
+    REQUIRE_EQ(moves.size(), 1u);
+    CHECK(moves[0].out);
+    CHECK(moves[0].key == hs[128 / 16 - 1]);
+    f.pc.ckpt_moved(moves[0], true);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), free0 + 1);
+    CHECK_EQ(disk.used_slots(), 1ll);
+    CHECK_EQ(f.pc.stats().ckpt_to_disk, 1ll);
+
+    /* Then 256: nothing in the store reaches the prompt any more. */
+    moves.clear();
+    f.pc.plan_ckpt_spill(free0 + 2, &moves);
+    REQUIRE_EQ(moves.size(), 1u);
+    CHECK(moves[0].key == hs[256 / 16 - 1]);
+    f.pc.ckpt_moved(moves[0], true);
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_linear_tokens, 0);
+    f.pc.begin_step();
+
+    /* The returning prompt asks for the deepest one, 256, and it leaves the disk when read back. */
+    std::vector<BlockHash> chain;
+    BlockHash ck;
+    bool want = false;
+    CHECK(f.pc.disk_wants(prompt, {}, &chain, &ck, &want));
+    CHECK(want);
+    CHECK(ck == hs[256 / 16 - 1]);
+    PrefixCache::CkMove in;
+    REQUIRE(f.pc.plan_ckpt_fetch(ck, &in));
+    CHECK(!in.out);
+    CHECK(!f.pc.plan_ckpt_fetch(ck, &in));          /* already moving */
+    f.pc.ckpt_moved(in, true);
+    CHECK_EQ(disk.used_slots(), 1ll);               /* 128 only */
+    CHECK_EQ(f.pc.stats().ckpt_from_disk, 1ll);
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_linear_tokens, 256);
+    f.pc.begin_step();
+
+    /* A move down the snapshot is used during is called off: it stays in the store. */
+    const int64_t free1 = f.kv.free_checkpoint_slots();
+    moves.clear();
+    f.pc.plan_ckpt_spill(free1 + 1, &moves);
+    REQUIRE_EQ(moves.size(), 1u);
+    CHECK(moves[0].key == hs[256 / 16 - 1]);
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_linear_tokens, 256);   /* used meanwhile */
+    f.pc.ckpt_moved(moves[0], true);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), free1);
+    CHECK_EQ(disk.used_slots(), 1ll);
+    CHECK_EQ(f.pc.stats().ckpt_to_disk, 2ll);
+    f.pc.begin_step();
+
+    /* Retiring one on disk gives its disk slot back. */
+    CHECK_EQ(f.pc.expire(rad_mono_ns() + 10 * SEC, 1), 20ll);  /* the 20 blocks go too */
+    CHECK_EQ(disk.used_slots(), 0ll);
+}
+
+TEST(a_full_disk_tier_drops_its_least_valuable_entry) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 1024, 1024, d.path)));   /* one disk slot */
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
+    two_on_host(t);
+    t.note_used(bh(3), {13}, 3 * SEC);
+    t.note_used(bh(4), {14}, 4 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 2u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    /* The disk had one slot for two: the second went without one. */
+    CHECK(jobs[1].kind == TierJob::Kind::DropHost);
+    for (TierJob& j : jobs) t.report(j, true);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    REQUIRE_EQ(lost.size(), 1u);
+    CHECK(lost[0] == bh(2));
+
+    /* Later, a newer entry takes the disk slot from the older one. */
+    copy_now(t);
+    CHECK(drop_now(t, bh(3)));
+    CHECK(drop_now(t, bh(4)));
+    t.note_used(bh(5), {15}, 5 * SEC);
+    copy_now(t);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    CHECK(jobs[0].key == bh(3));
+    REQUIRE_EQ(lost.size(), 2u);
+    CHECK(lost[1] == bh(1));
+    CHECK_EQ(t.stats().disk_drops, 1ll);
+    t.report(jobs[0], true);
+    CHECK_EQ(t.disk_entries(), 1ll);
+}
+
+TEST(a_failed_disk_transfer_drops_the_entry_and_its_slots) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
+    two_on_host(t);
+    t.note_used(bh(3), {13}, 3 * SEC);
+    copy_now(t);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    t.report(jobs[0], false);                   /* the write failed */
+    REQUIRE_EQ(lost.size(), 1u);
+    CHECK_EQ(t.disk_entries(), 0ll);
+    CHECK_EQ(t.arena().used_slots(), 1ll);
+
+    /* Down again, then a read that does not match. */
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(3)));
+    t.note_used(bh(4), {14}, 4 * SEC);
+    copy_now(t);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    const BlockHash moved = jobs[0].key;
+    t.report(jobs[0], true);
+    std::vector<TierJob> fetch;
+    const BlockHash want[] = { moved };
+    CHECK_EQ(t.plan_fetch(want, 1, 10 * SEC, &fetch), 0ll);
+    REQUIRE_EQ(fetch.size(), 1u);
+    const int64_t host_before = t.arena().used_slots();
+    t.report(fetch[0], false);
+    REQUIRE_EQ(lost.size(), 2u);
+    CHECK(lost[1] == moved);
+    CHECK_EQ(t.disk_entries(), 0ll);
+    CHECK_EQ(t.arena().used_slots(), host_before - 1);
+}
+
+TEST(an_entry_forgotten_while_it_moves_to_disk_frees_both_slots) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    two_on_host(t);
+    t.note_used(bh(3), {13}, 3 * SEC);
+    copy_now(t);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK_EQ(t.disk_entries(), 1ll);            /* the job's slot */
+    t.forget(jobs[0].key);
+    CHECK(t.doomed(jobs[0].key));
+    t.report(jobs[0], true);
+    CHECK_EQ(t.disk_entries(), 0ll);
+    CHECK_EQ(t.arena().used_slots(), 1ll);
+    CHECK_EQ(t.demoting(), 0ll);
+}
+
 TEST(a_full_arena_dropping_a_conversation_s_first_block_takes_its_row) {
     IdleTiers t;
     CHECK_OK(t.configure(tier_config(2048, 1024)));
