@@ -52,6 +52,9 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gemm_w8a16_nt_m64` | 8-bit weight, f16 activation, skinny |
 | `gemm_w2a8_nt` | 2-bit weight against int8 activation: the DFlash2 draft head |
 | `gemm_mxfp4a8_nt_m64` | OCP-MXFP4 weight, fp8 activation, skinny |
+| `gemm_mxfp4a8_gemv` | the same operands for one to eight rows: the weight streamed straight to registers, no LDS staging; WMMA when K is a multiple of 128, `v_dot4` otherwise, chosen from K alone so a row's bits do not depend on M |
+| `gemm_mxfp4a8_gemv_wide` | its WMMA form at 9..64 rows: up to four 16-row tiles a wave over each weight word, two 16-column tiles a block on wide, deep weights |
+| `gemm_mxfp4a8_gated_gemv` | `gemm_nt_q_gated_mx`: the gemv WMMA form over a gate_up weight with `gated_quant_fp8`'s pass (or GeGLU's `gelu_mul` and `quant_act_fp8`) in its epilogue, M ≤ 8; the [M, 2n] product is never written |
 | `gemm_mxfp4a8_decode` | the same operands for the decode band (M ≤ 128): split-K across workgroups with a last-arriver reduction, the partial in the op's scratch |
 | `gemm_mxfp4a8_decode_shortk` | the decode kernel at 33..64 rows of a wide, short weight (N ≥ 8192, K ≤ 2560), above `gemm_mxfp4a8_gemv_wide`, which loses there |
 | `gemm_mxfp4a8_tiled` | the prefill sibling: the activation re-tiled into fragment order in the op's scratch and read straight into registers, the weight unpacked once per K slab for a 256-row block |
@@ -69,6 +72,7 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gdn_gated_norm_had_quant_i8` | the GDN gated norm with the rotation and quantiser fused onto it |
 | `qk_norm_rope_gate` | q/k RMS norm, rope and the attention gate in one kernel |
 | `ar_oneshot_{3,4,8}rank_exact`, `ar_twoshot_{3,4,8}rank_exact`, `ar_twoshot_{3,4}rank_ti8`, `ar_gather_3rank` | the wider-world collectives (TP3/TP4/TP8), exact and int8-wire |
+| `ar_twoshot_{3,4,8}rank_exact_lane`, `ar_twoshot_{3,4}rank_ti8_lane` | the same two-shots at `overlap` 1, beside compute: the wide rows' entry points at a narrow launch (4 blocks of 1024 threads), the same bits; the three- and eight-rank ones untuned on such cards |
 | `p2p_copy2d`, `p2p_copy2d_kernel`, `p2p_fence` | strided peer device-to-device copy, through the copy engines or a kernel |
 
 ## Constraints as data
@@ -110,6 +114,125 @@ diverge by about 1 ULP.
    write its geometry as constraints as well as prose.
 6. Add a case to `libr4d/r4d_selftest.cpp` so the row is called at least once; a row without one
    reports `no smoke case`.
+
+## The OCP-MXFP4 GEMM by row count
+
+`gemm_nt_q` at `mxfp4a8` has six rows over one stored weight (the skinny kernel's fragment-order
+codes, `[K/32][N]` E8M0 exponents and a per-row reference exponent), so the selector moves between
+them by M with no second copy. Each needs N a multiple of 16 and K of 64; of those whose
+constraints hold, the highest priority serves:
+
+| row | band | priority |
+| --- | --- | --- |
+| `gemm_mxfp4a8_decode_shortk` | 33 ≤ M ≤ 64, 8192 ≤ N ≤ 36864, K ≤ 2560 | 59 |
+| `gemm_mxfp4a8_gemv` | M ≤ 8 | 58 |
+| `gemm_mxfp4a8_gemv_wide` | 9 ≤ M ≤ 64, K a multiple of 128 | 58 |
+| `gemm_mxfp4a8_decode` | M ≤ 128, N ≤ 36864 | 55 |
+| `gemm_mxfp4a8_nt_m64` | M ≤ 64 | 50 |
+| `gemm_mxfp4a8_tiled` | any M | 30 |
+
+One stream's decode (M = 1 + the draft depth) takes `gemv`; several streams with speculation land
+in `gemv_wide` (4 × (1 + 7) = 32 rows, 16 × (1 + 3) = 64); `decode` keeps 65..128 rows, and 9..64
+where K is not a multiple of 128; `tiled` takes the rest. Unless stated, times are one rank's
+weight of Qwen3.8-27B or TranslateGemma 27B at TP2 on an R9700, each row alone (`r4d_selftest
+--perfmxd`, warmed). Over 16 per-rank shapes of other models and card counts (Qwen3.8-27B at TP4
+and TP8, 1B-, 4B- and 8B-class dense at TP1 and TP2, a 31B-class at TP4), M 1..128, the selection
+below against the better of the decode and skinny rows before it: median -10.3%, mean -10.6% over
+192 cells. The tiled row over 20 shapes, M 129..2048: median -7.4% over 140 cells, none slower
+beyond run-to-run noise.
+
+**`gemm_mxfp4a8_gemv`** (M ≤ 8). One stream's decode is a pure weight stream, and staging the
+weight through LDS left narrow projections at a third to two thirds of DRAM bandwidth. This row
+loads each weight word straight into registers and folds it to e4m3 there: WMMA from register
+fragments when K is a multiple of 128, `v_dot4` otherwise. The form and the waves a block depend on
+K alone, so a row's bits do not depend on M, and a verify step's first row is the plain decode of
+it (`r4d_selftest` checks the first row's bits against M). The scale and reference planes must be
+4-byte aligned.
+
+**`gemm_mxfp4a8_gemv_wide`** (9..64 rows, K a multiple of 128). The WMMA form with up to four 16-row
+tiles a wave: each weight word of a chunk is loaded and folded once and multiplied with every
+tile's activation fragment, so the weight streams once whatever the row count. A row's sum is its
+tile's WMMA chain alone, so its bits are `gemv`'s at every M. From 25 rows, where N ≥ 4096, K ≥
+3072 and the tile count is even, a block carries two 16-column tiles: the activation is read per
+block, and with one tile a 64-row activation was read N/16 times (356 MB from L2 on a 17408-row
+gate_up, against a 47 MB weight). On narrower or shallower weights two tiles lost 4..37 % (fewer
+blocks than the part has units, a short K a wave), so they stay at one. Against the decode row
+that served 9..64 rows before, in µs: Qwen down 51-80 against 56-105, ssm_out 27-42 against 30-55,
+q|gate 40-63 against 44-74; TranslateGemma down 61-97 against 66-123, o 22-35 against 25-51;
+gate_up at 24-48 rows 110-141 against 145-170. With two tiles a block, 17408 × 5120 at 32 rows
+125 → 85 µs and at 64 157 → 122, 21504 × 5376 154 → 111 and 183 → 150.
+
+**`gemm_mxfp4a8_decode_shortk`** (33..64 rows, 8192 ≤ N ≤ 36864, K ≤ 2560). The decode row's
+kernel, scratch hook and tunables at priority 59, above `gemv_wide`. On a short K a `gemv_wide`
+block's three or four row tiles make its cross-wave reduction outweigh its WMMAs, and a wide N
+makes many such blocks. Over 24 per-rank shapes (Qwen3.8 and TranslateGemma at TP1, 2, 4 and 8,
+and 1B- to 8B-class dense) at 24..64 rows, `gemv_wide` matched or beat the previous decode kernel
+everywhere but this corner, where it lost by 7..30 %; there this row wins:
+
+| shape, 64 rows | `gemv_wide` | previous decode kernel | `decode_shortk` |
+| --- | --- | --- | --- |
+| 19456 × 2560 | 131.8 µs | 104.5 | 93.3 |
+| 16384 × 2048 | 92.8 | 76.1 | 68.6 |
+| 9728 × 2560 | 74.1 | 67.4 | 52.5 |
+
+Narrower N stays with `gemv_wide` (5120 × 2176 at 40 rows 39.2 µs against 52.8), as do Qwen3.8-27B's
+and TranslateGemma's two-rank shapes. It is a row rather than a rule inside the gemv entry so that
+the choice stays a lookup over constraints, and `--debug-selection` names it.
+
+**`gemm_mxfp4a8_decode`** (65..128 rows, and 9..64 where K is not a multiple of 128). Past 16 rows
+each wave loads its weight words straight into registers, as `gemv` does (a fragment-order word is
+the WMMA fragment's register), and only the shared activation is double-buffered in LDS, one
+barrier a slab. The fold, k-step, slab order, scale carry and epilogue are unchanged, and the whole
+output was compared byte for byte with the LDS-staged kernel's (312 cases, 17..128 rows, both scale
+grids, forced splits): 17408 × 5120 at 96 rows 205 → 159 µs, at 128 245 → 214; 5120 × 8704 at 128
+169 → 139; 6144 × 5120 at 128 121 → 92. The split and slab rule past 64 rows was then re-tuned for
+this kernel: the 128-wide slab always, and a split only while every split keeps 16 slabs, towards a
+48-block grid or, at K ≥ 8192, regardless, up to ks·M = 512 split rows. At 80 / 96 / 128 rows:
+17408 × 5120 161 / 187 / 215 → 161 / 175 / 197 µs, 5120 × 3072 71 / 79 / 67 → 55 / 60 / 69, 21504 ×
+5376 192 / 207 / 228 → 187 / 200 / 217. A different split sums a row in a different order, so at
+65..128 rows the re-tuned rule moves output bits within the selftest's bound: the one change in
+this family that is not bit for bit. Up to 64 rows the rule is as it was.
+
+**`gemm_mxfp4a8_tiled`** (from 129 rows). TN = 4 (256 × 128 blocks) from 1024 rows (it was 2048),
+unless its blocks would number under 128: at the crossover Qwen's gate_up -2 %, down -3 %,
+TranslateGemma's gate_up -9 %, its down +1 %, and at 1536 rows all four better; the pipelined
+prefill's 1024-row pieces and TranslateGemma's 1024-row chunks run there. The weight words a thread
+stages are loaded into registers a slab ahead, right after the staging barrier, so their DRAM round
+trip runs under the slab's WMMAs (+1 VGPR at TN = 4, no spills). At 1024 rows Qwen gate_up 804 →
+768 µs, down 443 → 417, ssm_in 396 → 384, ssm_out 249 → 231, q|gate 306 → 318; TranslateGemma
+gate_up 1063 → 1029, down 651 → 617; at 2048 rows 0..-4 %; a 41k-token Qwen3.8-27B prefill on two
+cards 8.57 → 8.28 s. A thin last row of blocks (1..160 rows, M under 1024) runs a second kernel
+whose blocks of that row skip the WMMAs of fragments past M, where the plain kernel computes them on
+clamped copies (half the only block's math at 129 rows); every other M runs the plain kernel, whose
+code is instruction for instruction what it was (a guard inside the one kernel cost full blocks
+1..15 %). Same-session A/B over 12 shapes: M 129..160 -8..-20 %, 320..384 -2..-16 % (Qwen gate_up
+at 320 rows 402 → 339 µs, TranslateGemma's 513 → 441). Each of the three keeps the fold, the WMMAs
+and their order per output byte.
+
+**`gemm_mxfp4a8_gated_gemv`** (`gemm_nt_q_gated_mx`, M ≤ 8, K a multiple of 128, N of 256, `act`
+`silu`, or `gelu_tanh` without `out_bf16`). The `gemv` WMMA form over a gate_up weight, a block per
+16-column tile pair of the gated output (eight K waves on the gate tile, eight on the up tile, in
+`gemv`'s K order), the bf16 product and row amaxes in the op's scratch; the last of a 128-column
+group's blocks to arrive (a counter keyed on the output) writes the group's codes and scales. Byte
+for byte `gemm_mxfp4a8_gemv` followed by `gated_quant_fp8`, or by `gelu_mul` and `quant_act_fp8`
+(`r4d_selftest`, M = 1..8, Qwen's and TranslateGemma's gate_up). A decode step of Qwen3.8-27B
+at TP2 issues 631 kernels a card, and a dependent kernel costs 3.5-6.4 µs in a replayed graph on
+gfx1201 however little it does, so the launch it saves is the point. TranslateGemma 27B alone,
+one stream at speculation 7: 144.5 / 144.9 → 151.5 / 150.5 tok/s, measured with the first form of
+this row (a block per 128-column group, the same bytes).
+
+**The fp8 and int8 heads** (`logits_gemm_fp8`, `logits_gemm_i8`) took passes of 64 rows and read the
+head again for each. With `MH` = 2 a workgroup's eight waves split into two M halves of four 16-row
+tiles over 64 weight rows that share one staged tile, so a pass takes 128 rows and reads the head
+once. Qwen3.8's per-rank head (124160 × 5120) at 128 rows 3059 → 1984 µs, TranslateGemma's (131072 ×
+5376) 3242 → 2036; 65..128 rows -33..-39 %, 160..256 -26..-37 %, 64 and fewer unchanged; about 1 ms a
+step at 16 streams with speculation. Same scale blocks, WMMAs and K order per output: the same
+bytes (the numeric cases at 65..150 rows for the fp8 head, 100 for the int8 head).
+
+**Tunables.** `gemv`, `gemv_wide` and `gated_gemv` have none, so a `RADIANCE_TUNE` pin on
+`gemm_nt_q` passes them by. `decode_shortk` shares the decode row's axes (`ks`, `bk`, `nt`; 0 the
+rule), so a pin of those reaches both. `tiled`'s `tn` (0 the rule, 2, 4) pins the TN choice. A pin
+applies to every row serving the op, and an axis a serving row lacks stops startup by name.
 
 ## Notes on the kernels
 

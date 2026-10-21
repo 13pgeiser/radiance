@@ -872,6 +872,24 @@ engine, against the bf16 model on 17 long log-analysis documents (60 368 scored 
 The decode spread is run to run; the three are the same speed there. Each layout's row and the
 kernels that read it are in [OPS.md](OPS.md#the-kv-cache-operand).
 
+**The delta-net state at f16** (`RADIANCE_GDN_STATE_F16=1`). The `qwen35` plugins (`qwen35_fp8`,
+and `qwen35moe_fp8` and `qwen35_w8a8`, built from it) declare the recurrent state cache f32. With the
+variable set to exactly `1` they declare it f16, and the declare log says so (`GDN state cache f16
+(RADIANCE_GDN_STATE_F16=1)`); any other value, `0` and `yes` included, keeps f32. It halves the
+state pool and its host checkpoints, and it is lossy: the state is rounded wherever it is stored,
+so the text changes. Measured on `qwen35_fp8` only, Qwen3.8-27B MXFP4 with `k6_v4` at `--tp 2`,
+against the bf16 model:
+
+| state | mean KL, 2048 chunk | mean KL, 64 chunk | top-1, 64 chunk |
+|---|---|---|---|
+| f32 | 0.040238 | 0.039607 | 94.07% |
+| f16 | 0.040005 | 0.040468 (+2.2%) | 94.00% |
+
+A 64-token chunk stores the state, and rounds it, every 64 tokens, so it is the worse case. On two
+R9700s (PCIe Gen5 x8, 265 W) at `--num-speculative-tokens 7` the decode speed did not move beyond
+the run-to-run spread at one stream; the state's traffic matters more as streams are added, which
+was not measured past two rounds.
+
 **Many sequences.** Every model here serves `--max-num-seqs` up to 32. A sequence holds only the
 blocks its tokens occupy, but two costs exist per sequence regardless:
 
@@ -1007,6 +1025,57 @@ A model without an interval grid (no linear state, or window snapshots at a prom
 Gemma 4) spans nothing; there the flag only plans every step but a lone prefill at the shared
 budget, and startup warns.
 
+**One prefill sequence in two pieces** (`RADIANCE_PREFILL_PIPELINE`). On `qwen35_fp8` (and
+`qwen35_w8a8`, built from it) and on `gemma3`'s MXFP4 trunk, a step of at least 1024 tokens that
+carries one prefill sequence and nothing else runs in two pieces of about half, the first rounded up
+to 64 rows so both sit in the whole step's kernel band. Every block runs a piece at a time; the work
+between two blocks (the block's all-reduce, the next norm, and after a feed-forward the add) runs a
+piece at a time on the second lane, beside the other piece's compute. The all-reduce there is the
+narrow `overlap` launch ([OPS.md](OPS.md#collectives)): the fused all-reduce and norm holds its
+blocks while it waits on the link and slowed the GEMM beside it by a third, and a wide launch slows
+it 1.45-2.1x; either ate the whole gain at two ranks. A piece computes what a narrower chunk
+computes, so a pipelined step is the serial step bit for bit: Qwen3.8-27B's KL recordings (`k6_v4`,
+`--tp-wire wht6`) and TranslateGemma's compare equal with it on and off.
+
+| `RADIANCE_PREFILL_PIPELINE` | |
+|---|---|
+| `auto`, or unset | pipelined at two ranks |
+| `on` (`1`, `true`) | also at three, four and eight ranks; startup notes that it is not measured there |
+| `off` (`0`, `false`) | never |
+
+Another value is noted at startup and taken as `auto`. On two R9700s (PCIe Gen5 x8, 265 W):
+
+| model, chunk | prompt | serial | pipelined |
+|---|---|---|---|
+| Qwen3.8-27B MXFP4, 2048 | 41k tokens | 9.00 s | 8.41 s |
+| TranslateGemma 27B MXFP4, 2048 | 6k | 1.27 s | 1.21 s |
+| | 12k | 2.48 s | 2.42 s |
+
+The Qwen figure includes the tiled GEMM's TN=4 crossover at 1024 rows, which the 1024-row pieces
+need. At a 1024-token chunk TranslateGemma's pieces are 512 rows and gain nothing, so serve it at
+2048 (against 1024: -9% at 6k, -7% at 12k). Decode steps are unchanged.
+
+- **Above two ranks it is not measured.** `on` lets it run at three, four and eight ranks, where
+  libr4d has a narrow two-shot all-reduce (the wide rows' entry points at a launch that leaves the
+  CUs to compute; [TP3.md](TP3.md) §4, [TP4.md](TP4.md)); compare a long prompt's prefill with `on`
+  and `off` at the chunk you serve before keeping it. On the exact wire only the two-shot band
+  above 524288 elements is narrow there: a smaller piece (512 rows of a model 1024 wide) keeps a
+  wide launch, the one-shot at three and four ranks, the one-shot or the wide two-shot at eight.
+  The tiered-int8 lane rows at three and four ranks have no such floor. Eight ranks have no
+  lossy wire, so `on` there pipelines on the exact wire only. Qwen3.8-27B (4 KV heads) and
+  TranslateGemma (16) do not serve at three ranks.
+- **Measured on MXFP4 containers.** `qwen35_w8a8` builds the same code and has not been checked
+  bit for bit on its int8 trunk.
+- **Which steps.** A prefill step with more than one sequence, decode rows beside it, or media rows
+  (an image's tokens) runs serially; the first wide step that does says why, once, on rank 0
+  (`radiance: qwen35: a 2048-row prefill step runs serially: more than one sequence`). `gemma3`
+  needs the fused fp8 junctions, a library that serves `sub_i32`, and no calibration tap
+  (`RADIANCE_CALIB_DIR`); without them a startup note says the pipeline is off.
+- **Memory.** The buffers the second lane touches leave the arena's sharing pool across the
+  architecture's second-lane window ([PLUGIN.md](PLUGIN.md) §11). On Qwen3.8-27B with its DFlash2
+  drafter at 64 sequences and speculation 7 the activation arena is 526.32 MiB a card, as without
+  a second lane; the second lane's third hardware queue (33 MiB, §4.3) remains.
+
 **Sharing a step** (`--busy-prefill-chunk`, default `auto`). When other work is pending, a prefill
 chunk leaves room for one row plus the draft window per decode row behind it, and a share of the
 budget (an eighth, at least one quantum) for each prefill behind it and for the next request waiting
@@ -1076,11 +1145,44 @@ being emitted is under one in ten. The depth moves only after eight steps and fo
 each new window is a new pass shape and a new recording. A new sequence starts from what earlier
 sequences finished on.
 
-The adaptive window needs a serial draft head; with a block drafter, prompt lookup alone, or
-speculation off, the window stays fixed and startup says so. Prompt-lookup proposals made when the
-head declines count in the acceptance metrics but do not move the window. At temperature 0 the text
-is that of a fixed depth wherever fixed depths agree; above 0 it is distribution-exact.
+A block drafter (DFlash2) proposes its block whole in one pass, so there the rounds are fixed and
+each sequence verifies the first min(depth, its stop) of the block; startup says so. With prompt
+lookup alone, or speculation off, the window stays fixed and startup says so. Prompt-lookup
+proposals made when the head declines count in the acceptance metrics but do not move the window,
+and neither do a block drafter's short-block proposals (below): a shorter block proposes with
+different acceptance by position, so the window learns from the drafter's own block only, and a
+step that ran the short block is not a sample of the depth's cost. At temperature 0 the text is that
+of a fixed depth wherever fixed depths agree; above 0 it is distribution-exact.
 `radiance:draft_depth_adaptive` and `radiance:draft_verify_depth_total` (§6.3) show the windows.
+
+**A shorter block under load: `--draft-short-from N`.** A block drafter's block is paid for by
+every drafting sequence, whatever each one verifies. At one sequence a long block pays; at many,
+its drafter rows and its weaker first positions cost more than the extra drafts bring, and the
+adaptive window cannot help, since it only shortens what each sequence verifies. Qwen3.8-27B with
+DFlash2 on two R9700s, `--draft-window adaptive`:
+
+| streams | block 8 | block 4 |
+|---|---|---|
+| 1 | 155-165 tok/s | 135 |
+| 16 | 750-790 | 900 |
+
+A drafter that also serves a shorter block declares it (PLUGIN.md §11); DFlash2 declares a block of
+4 (3 drafts) wherever its own is longer, on `qwen35_fp8` and `gemma3`. With `--draft-short-from N`
+the engine runs that short block once N sequences decoded in the step just run, and the drafter's
+own block again only once the count falls two below N, so a load wavering at N does not change the
+pass shape every step. `0`, the default, never switches. Startup names what it will run:
+
+```
+speculation: from 8 decoding sequences on, 'dflash2' runs its short block of 4 row(s), 3 token(s)
+```
+
+or warns that the drafter declares no shorter block, or is a serial head. The drafts are verified as
+any others; as with `--num-speculative-tokens`, a different block is a different verify shape, so
+greedy text can differ at a near-tie. On the same two cards, Qwen3.8-27B at
+`--num-speculative-tokens 7 --draft-window adaptive --draft-short-from 4` against
+`--num-speculative-tokens 3` fixed: one stream +9% to +20% (two prompts), four streams +3%, sixteen
+equal (915 against 906 tok/s). Where the crossing lies depends on the model and the card; measure
+your own load at two or three values.
 
 ### 4.7 Multiple cards
 
@@ -1171,6 +1273,14 @@ the shards even, eight comma-separated integers set them, unset or `auto` reads 
 `RADIANCE_AR8_PIECES` (1 to 16) fixes the piece count, and `RADIANCE_AR8_SHARD_WEIGHTS_MIN_ELEMS`
 and `RADIANCE_AR8_PIECES_MIN_ELEMS` move the two sizes they start at. Every rank must read the
 same values; where they differ, every rank stops at startup.
+
+An all-reduce issued beside compute (`overlap` 1: a pipelined prefill, §4.5) takes a narrow launch
+at three and eight ranks as at two and four: `ar_twoshot_3rank_exact_lane`,
+`ar_twoshot_3rank_ti8_lane` and `ar_twoshot_8rank_exact_lane` run the two-shot's entry point at 4
+blocks of 1024 threads, the same bits as the wide rows, one priority above them. At eight ranks the
+lane row starts above 524288 elements, so 8193..524288 stay on the wide two-shot. At two ranks a
+wide all-reduce beside a GEMM slowed it 1.45-2.1x; the narrow launch has not been tuned or measured
+on three or eight cards ([TP3.md](TP3.md) §4).
 
 ### 4.8 Host tier for finished conversations
 
@@ -1640,7 +1750,8 @@ The published vector, its JSON and the llama.cpp patches it was built against ar
 | flag | default | |
 |---|---|---|
 | `--num-speculative-tokens N` | auto | speculative window; 0 disables. The ceiling under `--draft-window adaptive` |
-| `--draft-window MODE` | fixed | `fixed` drafts N every step; `adaptive` follows each sequence's acceptance and the measured step cost, serial draft heads only (§4.6) |
+| `--draft-window MODE` | fixed | `fixed` drafts N every step; `adaptive` follows each sequence's acceptance and the measured step cost; a block drafter's block is proposed whole and each sequence verifies the front of it (§4.6) |
+| `--draft-short-from N` | 0 | a block drafter that declares a shorter block runs it from N decoding sequences on, its own block again two below; 0 never (§4.6) |
 | `--draft-model PATH` | | not implemented: merge the drafter at convert time |
 
 **Server**
@@ -3073,6 +3184,8 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `HF_TOKEN` | for `scripts/hfget.sh` and `--model <owner/name>` on a gated or private repo |
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
+| `RADIANCE_PREFILL_PIPELINE` | `auto` (or unset): `qwen35_fp8`, `qwen35_w8a8` and `gemma3` run a one-sequence prefill step of 1024 tokens or more in two pieces at two ranks; `on` (`1`, `true`) also at three, four and eight, not measured there; `off` (`0`, `false`) never. Bit for bit either way (§4.5) |
+| `RADIANCE_GDN_STATE_F16` | `1` exactly: the `qwen35` plugins declare the delta-net state cache f16 instead of f32. Lossy; halves the state pool (§4.4) |
 
 **Two engines on one set of cards.** Every block of a libr4d collective spins until its twin on the
 peer card has pushed, and a prefill-sized fused all-reduce launches more blocks than a card holds at

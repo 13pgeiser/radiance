@@ -18,7 +18,8 @@ live in `scripts/`:
 | [`scripts/`](#the-shell-harnesses) | bring a model up, measure it, assert on what comes back |
 
 [`rad-avx-check`](#rad-avx-check), which checks a host kernel library against libref without a GPU,
-is built beside libavx rather than installed.
+is built beside libavx rather than installed, and [`r4d_selftest`](#r4d_selftest), libr4d's own
+check and kernel timer, into the build's `bin/`.
 
 `rad-convert`, `rad-kbench` and `rad-tune` run the engine's startup with a different last step:
 the same plugins, in the same hierarchy, through the same declare phase, so they resolve kernels
@@ -724,6 +725,46 @@ geometry (constraints, then priority), and the ISA sweep and threaded rerun run 
 `avx_isa_force` and `avx_par_force`. A row that returns `RAD_E_UNSUPPORTED` for a geometry libref
 serves fails in either case: the selector would resolve to it and the step would fail at issue.
 `libavx/README.md` has the details. Device libraries are checked by `rad-kbench`.
+
+---
+
+## r4d_selftest
+
+```
+r4d_selftest <libr4d.so> [--case <row>]
+r4d_selftest <libr4d.so> --perf N K M [iters]      (and the other --perf* modes in its usage text)
+```
+
+With no mode it runs libr4d's catalogue and static checks, then each row's smoke and numeric cases
+in a child process of its own, the fusion claims compared byte for byte (ctest runs it as
+`r4d_selftest`, labels `slow`, `gpu`); `--case` runs one row in this process, as the reproducer.
+The `--perf*` modes time rows at one shape on a card. Two that cover the dense GEMMs:
+
+| | |
+|---|---|
+| `--perf N K M [iters]` | the fp8 decode GEMMs, and the fp8 head (`logits_gemm_fp8`) up to 256 rows |
+| `--perfmxd N K M [iters]` | the dense OCP-MXFP4 rows (`gemm_mxfp4a8_gemv`, `_decode`, `_nt_m64`, `_tiled`) at one shape, with the weight bandwidth each reaches; at a gate_up shape (N a multiple of 256, K of 128) also `gated_quant_fp8` and the fold that replaces the pair, `gemm_mxfp4a8_gated_gemv` |
+
+`--perfmx` is the MXFP4 expert GEMM (`M`, experts, `top_k`, skew), not the dense rows.
+
+Every timed pass is preceded by an untimed one. A fresh process otherwise times its first pass
+while the card's clock ramps up from idle: up to 1.5x slow, and two builds of the same machine code
+read 13% apart until both were warm. Small kernels (about 40 µs) still move between two clock
+levels from one process to the next, so compare such a cell over several runs. `--cold MIB` times
+each launch alone behind a cache flush instead.
+
+`R4D_PERF_ONLY=<row>` times that row alone and skips the others a mode would time (in `--perf`,
+`--perfmxd`, `--perfq`, `--perfbf16` and `--perfw2`), for a sweep over one row:
+
+```sh
+for m in 24 32 40 48 56 64; do
+  R4D_PERF_ONLY=gemm_mxfp4a8_decode build/bin/r4d_selftest build/radiance_home/kernels/libr4d.so \
+      --perfmxd 19456 2560 $m
+done
+```
+
+`R4D_PERF_POINTS` raises how many points of a row's tuning space an interactive sweep walks (64
+unless set). A row a mode times but the library does not declare is reported as absent.
 
 ---
 

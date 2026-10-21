@@ -137,6 +137,24 @@ fold in fp32 in ascending rank order, so the switch between them changes no bits
 at three ranks is the tiered-int8 wire over the same uneven two-shot for messages from
 `--tp-wire-min-kb` up, and the exact one-shot below.
 
+An all-reduce a plugin issues on its second lane beside compute (`overlap` 1, [OPS.md](OPS.md)
+Collectives) takes a narrow launch at three ranks as at four: `ar_twoshot_3rank_exact_lane` and
+`ar_twoshot_3rank_ti8_lane` are the exact and tiered-int8 two-shots' entry points with the
+four-rank lane rows' launch (4 blocks of 1024 threads, the defaults of `tArTs4Lane`), one priority
+above the wide rows, so every `overlap` 1 message of the two-shot band takes them. The arithmetic
+is the wide rows', bit for bit. At two ranks a wide all-reduce beside a GEMM slowed it 1.45-2.1x on
+R9700s; whether the narrow launch pays at three, and at what block count, has not been measured: no
+three-card machine was available, and the launch is untuned there. Before these rows an `overlap` 1
+message at three ranks took the wide two-shot, so every plugin that issues one now runs the narrow
+launch there: qwen4exp's pipelined prefill under `--prefill-span` ([GUIDE.md](GUIDE.md) §4.5),
+gemma4's prefill trunk overlap and the image and video plugins' second-lane collectives among
+them. The same holds at eight ranks for messages above 524288 elements.
+`RADIANCE_TUNE=all_reduce:nblocks=0` (a pin applies to every row serving the op) gives the lane rows
+the wide rows' block count, scaled with the message, for a comparison.
+`RADIANCE_PREFILL_PIPELINE=on` also allows `qwen35_fp8`'s and `gemma3`'s pipelined prefill at three
+ranks, but neither model this tree serves with them splits its KV heads three ways (Qwen3.8-27B has
+4, TranslateGemma 16), so it has nothing to run there yet.
+
 Startup logs the geometry:
 
 ```

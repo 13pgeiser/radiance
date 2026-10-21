@@ -199,6 +199,15 @@ out     = gemm(o, out_proj)
 `linear_num_value_heads` (48) is three times `linear_num_key_heads` (16), so each q/k head serves
 three value heads; libr4d's GDN kernels take `H` and `Hg` separately for this.
 
+At decode and verify sizes (up to 64 rows) the a|b projection (N = 48) is nearly all launch cost and
+reads only the norm's output, as the in-projection does, so `qwen35_fp8` (and the plugins built
+from it) issues it on the second lane beside the in-projection and joins it back before the
+convolution (`GdnFP8::ab_lane`; a prefill chunk keeps one lane, where the two would split the
+bandwidth). Qwen3.8-27B without speculation, three rounds each: one R9700 37.9 → 38.4 tok/s at one
+stream and 137.4 → 139.0 at four, two R9700s 59.4 → 60.9 at one stream. The same for k and v beside
+q|gate in the gated attention lost 0.7% (q|gate is a full-bandwidth GEMM) and is not done. A second
+lane costs a third hardware queue (33 MiB a card on an R9700, GUIDE §4.3).
+
 ## Traps
 
 - **`q`/`k` use L2 normalisation, not RMS.**
@@ -228,8 +237,10 @@ Three groups, which is why hybrid KV groups are first-class:
 across the 48 linear layers, and it is what the prefix-cache checkpoint of `spec.md` §7.3
 snapshots. Its reads and writes dominate the two GDN kernels. libr4d also compiles an f16 form
 (elements are O(0.1); the f16 round trip is about 5e-4 relative) that would halve that traffic,
-but the plugins declare f32 because f16 changes the generated text. How a speculative step keeps a
-state it can roll back is `docs/OPS.md`'s `state_form`.
+but the plugins declare f32 because f16 changes the generated text; `RADIANCE_GDN_STATE_F16=1`
+declares f16 for a deployment that accepts the loss (GUIDE §4.4: on Qwen3.8-27B MXFP4, mean KL
+0.039607 → 0.040468 at a 64-token chunk). How a speculative
+step keeps a state it can roll back is `docs/OPS.md`'s `state_form`.
 
 ## FP8
 
@@ -942,11 +953,26 @@ above), which matters little for translation prompts, whose shared prefix is a l
 A linear reading the same activation as the one before it (k and v after q, up after gate) reuses
 its codes. On every trunk the q and k norms and both rotaries are one `qkv_norm_rope` at `v_norm` 0.
 On an MXFP4 trunk each junction (the branch's post-norm, the residual add, the next norm and the
-next linear's E4M3 quantiser) is one `ar_rmsnorm_post_quant_fp8` at two ranks on the exact wire,
-the branch's all-reduce in the same launch, or a post-norm and `rmsnorm_quant_fp8` otherwise; a
-w4a8 / w8a8 trunk takes `gemma4_bf16`'s fused junctions; an i8a8 or asymmetric-int4 trunk runs the
-chain. Where a row is missing the plugin declares the chain, and the startup notes say which form
-each took. Under calibration no junction is fused (below).
+next linear's E4M3 quantiser) is one `ar_rmsnorm_post_quant_fp8` at two ranks, the branch's
+all-reduce in the same launch, or a post-norm and `rmsnorm_quant_fp8` otherwise; a w4a8 / w8a8
+trunk takes `gemma4_bf16`'s fused junctions; an i8a8 or asymmetric-int4 trunk runs the chain.
+Where a row is missing the plugin declares the chain, and the startup notes say which form each
+took. Under calibration no junction is fused (below).
+
+The two fused all-reduce junctions (`ar_rmsnorm_post_quant_fp8`, and `ar_rmsnorm_quant_i8` on a
+w4a8 / w8a8 trunk's int8 junction) send the exact wire only, and are byte-identical to
+`all_reduce` followed by the chain. Under `--tp-wire wht6` they are declared all the same and taken
+per step where the message goes out exact anyway (`ar_wire_is_exact`: a decode step of a few rows,
+under `--tp-wire-min-kb`); a wider step keeps the lossy all-reduce, unfused. Declared on the exact wire only, they left a
+lossy-wire deployment's decode at three launches a junction (all-reduce, post-norm, junction)
+though its messages went out exact. A fused step is the unfused exact step bit for bit.
+
+**Pipelined prefill.** At two ranks an MXFP4 trunk with the fused fp8 junctions prefills a prompt
+of 1024 tokens or more in two pieces, the junctions and all-reduces of one beside the other's
+compute (GUIDE §4.5, `RADIANCE_PREFILL_PIPELINE`). The window KV group's `seqused` counts from its
+rebased first block, so the first piece's bound is computed on the card (`sub_i32`: the group's
+`seqused` less the second piece's rows), not taken from its position. The gain needs 1024-row
+pieces: serve at `--max-num-batched-tokens 2048`.
 
 **Calibration.** Serve a calibration container (int8, `translategemma-27b-i8a8.recipe`: KL 0.003
 against bf16, and it fits two 32 GB cards) with `RADIANCE_CALIB_DIR` set, push a corpus of the
