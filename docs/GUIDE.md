@@ -1197,7 +1197,7 @@ VRAM copy. Its VRAM can then be given up at no cost, and is, as soon as somethin
 expert slab's loan, or a request the pool cannot otherwise serve). A conversation that returns
 before that resumes from VRAM; one that returns after is restored from host memory and keeps its host
 copy, so its next turn copies only what that turn added. A full host tier drops its least recently
-used conversations. Nothing is written to a drive.
+used conversations. Nothing is written to a drive unless a disk tier is set up (below).
 
 A restore is one of the requests VRAM is given up for. The cache keeps a quarter of the pool free
 after each turn, and a returning conversation larger than that takes the VRAM copies of other
@@ -1242,6 +1242,45 @@ once a slot`) and the tokens the tier holds either way. The claim is the plugin'
 compares, logging `kv tiers: the replicated groups of ... differ between rank 0 and rank N` when
 a rank holds other bytes. Sharded groups (a GQA model's K/V heads) are unaffected and still take a
 window per rank.
+
+**Disk tier.** With `--prefix-cache-spill DIR`, what the full host tier gives up moves to a file
+under DIR instead of being dropped, and comes back when its conversation returns. The disk is a
+victim cache, not a third copy: an entry is written only when host memory gives it up and leaves the
+disk the moment it is read back, so nothing is on disk and in host memory at once, and a server whose
+host tier never fills writes nothing.
+
+- **What moves down:** host-only entries, least recently used first, and the host copies of entries
+  still in VRAM. A host tier smaller than the cache in VRAM otherwise fills with such copies, which
+  nothing may drop, and then takes neither a new copy nor a read from disk. Such an entry is in VRAM
+  and on disk; VRAM giving it up leaves it on disk only.
+- **Snapshots too:** on a hybrid model the snapshot store keeps an eighth of its slots free by moving
+  its least recently used snapshots to a second file, so a conversation on disk can still resume
+  where its snapshot is.
+- **A returning conversation waits in the queue** while its blocks and snapshot are read back, on
+  threads of their own, at most 30 s; then it is admitted with what has arrived. Reads go ahead of
+  writes.
+- **The files** are created, sized with `fallocate` and unlinked at startup, so a full drive shows
+  then and not under load, and the contents die with the process. Each slot carries a checksum
+  checked on read; a mismatch drops the entry and it is computed again. Reads and writes use
+  `O_DIRECT` where the file system allows it.
+- **Cost:** when host memory is much smaller than VRAM, a new long prompt can wait for the disk
+  writes that free host slots, under the scheduler's lock (`/sessions` `stall.flushes`).
+
+```sh
+radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/radiance \
+  --prefix-cache-spill-mib 40960 --prefix-cache-spill-snapshots 256
+```
+
+- `--prefix-cache-spill DIR` turns the tier on; it needs `--prefix-cache-mib` and
+  `--prefix-cache-spill-mib`.
+- `--prefix-cache-spill-mib N`: the file's size for attention blocks.
+- `--prefix-cache-spill-snapshots N`: snapshots the second file holds (default: as many as
+  `--checkpoint-slots`; `0` keeps none on disk). Each conversation on disk needs its own, about
+  `log2(tokens / --checkpoint-interval) + 2` under geometric backoff, so size it for how many
+  conversations the file holds. A conversation whose snapshots were dropped reuses nothing.
+
+`/sessions` counts entries in `moved.to_disk`, `moved.from_disk` and `moved.disk_drops`, and
+snapshots in `linear.moved`.
 
 Restoring a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
@@ -1644,6 +1683,9 @@ The published vector, its JSON and the llama.cpp patches it was built against ar
 |---|---|---|
 | `--prefix-cache-mib N` | 0 (off) | copy finished conversations' KV to host memory, up to N MiB (§4.8) |
 | `--prefix-cache-ttl S` | 3600 | seconds an unused conversation is kept, in VRAM or host memory; `0` never expires |
+| `--prefix-cache-spill DIR` | off | move what the full host tier gives up to a file under DIR (§4.8) |
+| `--prefix-cache-spill-mib N` | 0 (off) | the disk tier's size for attention blocks |
+| `--prefix-cache-spill-snapshots N` | `--checkpoint-slots` | linear-state snapshots the disk tier holds; `0` none |
 
 **Placement and state**
 
