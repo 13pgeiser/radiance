@@ -1026,7 +1026,7 @@ Gemma 4) spans nothing; there the flag only plans every step but a lone prefill 
 budget, and startup warns.
 
 **One prefill sequence in two pieces** (`RADIANCE_PREFILL_PIPELINE`). On `qwen35_fp8` (and
-`qwen35_w8a8`, built from it) and on `gemma3`'s MXFP4 trunk, a step of at least 1024 tokens that
+`qwen35_w8a8`, built from it, where its norms do not write rotated int8 codes) and on `gemma3`'s MXFP4 trunk, a step of at least 1024 tokens that
 carries one prefill sequence and nothing else runs in two pieces of about half, the first rounded up
 to 64 rows so both sit in the whole step's kernel band. Every block runs a piece at a time; the work
 between two blocks (the block's all-reduce, the next norm, and after a feed-forward the add) runs a
@@ -1035,7 +1035,10 @@ narrow `overlap` launch ([OPS.md](OPS.md#collectives)): the fused all-reduce and
 blocks while it waits on the link and slowed the GEMM beside it by a third, and a wide launch slows
 it 1.45-2.1x; either ate the whole gain at two ranks. A piece computes what a narrower chunk
 computes, so a pipelined step is the serial step bit for bit: Qwen3.8-27B's KL recordings (`k6_v4`,
-`--tp-wire wht6`) and TranslateGemma's compare equal with it on and off.
+`--tp-wire wht6`) and TranslateGemma's compare equal with it on and off. Two settings make a piece
+differ from the whole step: `RADIANCE_GDN_STATE_F16=1` (the state is stored, and rounded, at the
+piece boundary too), and a lossy `--tp-wire` whose `--tp-wire-min-kb` a piece's message falls under
+while the whole step's does not (that piece goes out exact).
 
 | `RADIANCE_PREFILL_PIPELINE` | |
 |---|---|
@@ -1066,8 +1069,9 @@ need. At a 1024-token chunk TranslateGemma's pieces are 512 rows and gain nothin
   tiered-int8 lane rows at three and four ranks have no such floor. Eight ranks have no
   lossy wire, so `on` there pipelines on the exact wire only. Qwen3.8-27B (4 KV heads) and
   TranslateGemma (16) do not serve at three ranks.
-- **Measured on MXFP4 containers.** `qwen35_w8a8` builds the same code and has not been checked
-  bit for bit on its int8 trunk.
+- **Measured on MXFP4 containers.** `qwen35_w8a8` prefills serially where libr4d serves its
+  rotated int8 norms (the boundary norms would need the int8 codes on the second lane; startup says
+  so). Without them it builds the same code, not checked bit for bit on its int8 trunk.
 - **Which steps.** A prefill step with more than one sequence, decode rows beside it, or media rows
   (an image's tokens) runs serially; the first wide step that does says why, once, on rank 0
   (`radiance: qwen35: a 2048-row prefill step runs serially: more than one sequence`). `gemma3`
@@ -1172,10 +1176,15 @@ A drafter that also serves a shorter block declares it (PLUGIN.md §11); DFlash2
 4 (3 drafts) wherever its own is longer, on `qwen35_fp8` and `gemma3`. With `--draft-short-from N`
 the engine runs that short block once N sequences decoded in the step just run, and the drafter's
 own block again only once the count falls two below N, so a load wavering at N does not change the
-pass shape every step. `0`, the default, never switches. Startup names what it will run:
+pass shape every step. `0`, the default, never switches. The short block is chosen by the host's
+block driver, so with `--draft-short-from` set the engine keeps that driver at every load: the
+card-side driver (the default otherwise; `RADIANCE_DRAFT_BLOCK_HOST`, §8) stages the drafter's own
+block only. On two R9700s with Qwen3.8-27B the card driver is 2..3 % ahead at one to eight streams and
+the short block gains from about sixteen, so leave it unset for a mostly single-stream deployment.
+Startup names what it will run:
 
 ```
-speculation: from 8 decoding sequences on, 'dflash2' runs its short block of 4 row(s), 3 token(s)
+speculation: from 8 decoding sequences on, 'dflash2' runs its short block of 4 row(s), 3 token(s), on the host's block driver
 ```
 
 or warns that the drafter declares no shorter block, or is a serial head. The drafts are verified as
@@ -3202,7 +3211,7 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
 | `R4D_AR_LANE_3_8` | `1`: at three and eight ranks an all-reduce beside compute (`overlap` 1) takes the narrow four-rank launch instead of the wide one. Same bits; faster where the all-reduce is the shorter of the two, slower where it is the longer; not measured on such machines. Unset or `0`: the wide launch, as without the lane rows (§4.7) |
-| `RADIANCE_PREFILL_PIPELINE` | `auto` (or unset): `qwen35_fp8`, `qwen35_w8a8` and `gemma3` run a one-sequence prefill step of 1024 tokens or more in two pieces at two ranks; `on` (`1`, `true`) also at three, four and eight, not measured there; `off` (`0`, `false`) never. Bit for bit either way (§4.5) |
+| `RADIANCE_PREFILL_PIPELINE` | `auto` (or unset): `qwen35_fp8`, `qwen35_w8a8` and `gemma3` run a one-sequence prefill step of 1024 tokens or more in two pieces at two ranks; `on` (`1`, `true`) also at three, four and eight, not measured there; `off` (`0`, `false`) never. Bit for bit either way, but for the two settings §4.5 names |
 | `RADIANCE_GDN_STATE_F16` | `1` exactly: the `qwen35` plugins declare the delta-net state cache f16 instead of f32. Lossy; halves the state pool (§4.4) |
 
 **Two engines on one set of cards.** Every block of a libr4d collective spins until its twin on the

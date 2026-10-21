@@ -152,7 +152,8 @@ it (`r4d_selftest` checks the first row's bits against M). The scale and referen
 **`gemm_mxfp4a8_gemv_wide`** (9..64 rows, K a multiple of 128). The WMMA form with up to four 16-row
 tiles a wave: each weight word of a chunk is loaded and folded once and multiplied with every
 tile's activation fragment, so the weight streams once whatever the row count. A row's sum is its
-tile's WMMA chain alone, so its bits are `gemv`'s at every M. From 25 rows, where N ≥ 4096, K ≥
+tile's WMMA chain alone, so its bits are `gemv`'s at every M (except in the `decode_shortk` corner,
+where the decode kernel serves 33..64 rows). From 25 rows, where N ≥ 4096, K ≥
 3072 and the tile count is even, a block carries two 16-column tiles: the activation is read per
 block, and with one tile a 64-row activation was read N/16 times (356 MB from L2 on a 17408-row
 gate_up, against a 47 MB weight). On narrower or shallower weights two tiles lost 4..37 % (fewer
@@ -204,7 +205,8 @@ gate_up 1063 → 1029, down 651 → 617; at 2048 rows 0..-4 %; a 41k-token Qwen3
 cards 8.57 → 8.28 s. A thin last row of blocks (1..160 rows, M under 1024) runs a second kernel
 whose blocks of that row skip the WMMAs of fragments past M, where the plain kernel computes them on
 clamped copies (half the only block's math at 129 rows); every other M runs the plain kernel, whose
-code is instruction for instruction what it was (a guard inside the one kernel cost full blocks
+code is instruction for instruction the single kernel's from before the split (a guard inside the
+one kernel cost full blocks
 1..15 %). Same-session A/B over 12 shapes: M 129..160 -8..-20 %, 320..384 -2..-16 % (Qwen gate_up
 at 320 rows 402 → 339 µs, TranslateGemma's 513 → 441). Each of the three keeps the fold, the WMMAs
 and their order per output byte.

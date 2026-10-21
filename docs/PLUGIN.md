@@ -380,9 +380,11 @@ says so with `RAD_ARCH_SERVES_IMPORTS(0)` (`qwen35_w8a8` does), and imports keep
   and speculation 7, on two R9700s, the activation arena went from 633.99 to 526.32 MiB a card, as
   without a second lane, and with the second lane's own scratch region
   ([IMPLEMENTATION.md](IMPLEMENTATION.md)) the KV pool from 86 208 to 93 856 tokens.
-  `tests/arch_test.cpp`'s builder applies the window too, so its pinned steps check that a plugin
-  touches its concurrent buffers only inside it. Both calls are additive exports:
-  `RAD_ABI_VERSION` (24) does not move, and a plugin that does not call them is unaffected. A plugin that calls them needs an engine that exports them; an older engine fails
+  `tests/arch_test.cpp`'s builder applies the window to liveness as the core does, so the pinned
+  graphs and steps are the ones the core plans; the runtime (`Ctx::issue`) is what refuses a lane-1
+  op outside the window. The join is at the window's end only: an op declared before the window must
+  not be issued again while lane 1 has work pending. Both calls are additive exports:
+  `RAD_ABI_VERSION` (26) does not move, and a plugin that does not call them is unaffected. A plugin that calls them needs an engine that exports them; an older engine fails
   to load it (`dlopen` with `RTLD_NOW`: an undefined symbol).
 - **A block drafter may serve a shorter block.** `rad_drafter_short_block(b, block)`, called once
   after `rad_declare_drafter`, says the plugin declared its query pass at `block` rows a sequence as

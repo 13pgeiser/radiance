@@ -323,7 +323,8 @@ __device__ __forceinline__ void r4d_gemm_mxfp4a8_tiled_body(
   }
 }
 
-// The plain kernel: every block the unguarded body, over the body's own LDS (the kernel as it always was).
+// The plain kernel: every block the unguarded body, over the body's own LDS (the single kernel's code
+// from before the part kernel split off).
 template <int TN, int LBK, bool ABLK>
 __global__ __launch_bounds__(R4D_MXT_NTHR) void r4d_gemm_mxfp4a8_tiled_kernel(
     const unsigned char* __restrict__ AT, const float* __restrict__ As,

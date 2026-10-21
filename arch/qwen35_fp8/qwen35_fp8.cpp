@@ -615,9 +615,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * is commonly float16. f16 changes the generated text, so it is a deployment's choice, not the
      * default. Measured on Qwen3.8-27B (MXFP4, k6_v4, TP2), KL against the bf16 reference: at
      * chunk 2048 0.040238 -> 0.040005, at chunk 64 (the state rounded every 64 tokens) 0.039607 ->
-     * 0.040468, top-1 94.07 -> 94.00 %. Decode on two R9700s, speculation 7, two rounds: one
-     * stream 162 -> 177 t/s, sixteen 1072 -> 1105. It halves the state pool and its host
-     * checkpoints. */
+     * 0.040468, top-1 94.07 -> 94.00 %. Decode on two R9700s did not move beyond the run-to-run
+     * spread. It halves the state pool and its host checkpoints. */
     RadKVGroupDecl sd{};
     sd.kind         = RAD_KV_LINEAR;
     {
@@ -880,8 +879,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * min_bytes stays 0 for the same reason.
      *
      * The second lane's window opens here and closes after the final norm (rad_lane1_window_begin):
-     * the embedding's reduction, the pipelined prefill's boundaries, the GDN a|b lane and the MoE
-     * shared arm are all declared inside it, so the concurrent buffers stay live only there and the
+     * the embedding's reduction, the pipelined prefill's boundaries and the GDN a|b lane are all
+     * declared inside it, so the concurrent buffers stay live only there and the
      * drafter and the heads can share their bytes. */
     RAD_ARCH_TRY(rad_lane1_window_begin(b));
     if (g.world > 1)
@@ -1330,7 +1329,13 @@ static const int32_t* pipe_ready(RadCtx* c, const RadBatch* batch, Model& m, boo
     if (rope_mixed(batch) || batch->n_mm_rows > 0) return serial("media rows in the step");
     if (dbg_resid_on()) return serial("residual debugging is on");
     int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
-    if (!d) return nullptr;
+    if (!d) {
+        /* Not a rank-local fallback to the serial step: the other rank would pipeline, and the two
+         * would issue different collectives. Fail the step, as gemma3 does. */
+        rad_step_fail(c, "qwen35: the pipelined prefill's bounds have no storage");
+        *failed = true;
+        return nullptr;
+    }
     const int64_t R = pipe_rows(T);
     ArPieces pc{};
     pc.rows = R; pc.done = pipe_hand; pc.cu = d; pc.in_ready = true;
