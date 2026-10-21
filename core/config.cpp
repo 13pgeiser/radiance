@@ -23,6 +23,7 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace rad {
 
@@ -103,13 +104,20 @@ static const Flag g_flags[] = {
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
 
-    { "--lora",               "ADAPTER", "NAME=PATH: serve a PEFT LoRA adapter beside the base model,\n"
-    "                                    as model NAME (repeatable). The base stays as it is; each\n"
-    "                                    request picks its adapter by `model`"},
+    { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
+    "                                    (repeatable). A text model takes a PEFT directory and\n"
+    "                                    serves it as model NAME; an image or video generator takes\n"
+    "                                    a .safetensors file (kohya, ComfyUI, PEFT, LyCORIS) that\n"
+    "                                    a request names in `loras`. The base stays as it is"},
+    { "--lora-dir",           "DIR",    "image and video generators: a request may name any\n"
+    "                                    NAME.safetensors under DIR in `loras`, opened when first\n"
+    "                                    asked for"},
     { "--max-loras",          "N",      "adapter slots resident at once (default: the number of\n"
-    "                                    --lora). Each slot holds one adapter's A/B on the card"},
-    { "--max-lora-rank",      "R",      "the rank each slot is sized for (default 16); a smaller\n"
-    "                                    adapter is zero-padded, a larger one refused"},
+    "                                    --lora, 2 with --lora-dir alone). A text model's slot holds\n"
+    "                                    one adapter, a generator's one request's combination"},
+    { "--max-lora-rank",      "R",      "the rank each slot is sized for (default 16 for a text\n"
+    "                                    model, 64 for a generator); a text model's larger adapter is\n"
+    "                                    refused, a generator's larger combination truncated"},
     { "--lora-target-modules", "LIST",  "comma-separated HF module leaf names adapters may\n"
     "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
     "                                    adapters target. Needed with --max-loras and no --lora"},
@@ -525,6 +533,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->lora.adapters.emplace_back(std::string(v, eq), std::string(eq + 1));
         }
+        else if (S("--lora-dir"))              { if (!(v = need(i))) return RAD_E_INVAL; c->lora.dir = v; }
         else if (S("--max-loras"))             { if (!num(0, 64, &c->lora.max_loras)) return RAD_E_INVAL; }
         else if (S("--max-lora-rank"))         { if (!num(1, 512, &c->lora.max_rank)) return RAD_E_INVAL; }
         else if (S("--lora-target-modules")) {
@@ -894,21 +903,18 @@ int config_parse(int argc, char** argv, Config* c) {
                 RAD_ERR("--lora names the adapter '%s' twice", name.c_str());
                 return RAD_E_INVAL;
             }
-        if (L.max_loras > 0 && L.max_loras < (int)L.adapters.size()) {
-            RAD_ERR("--max-loras %d holds fewer adapters than the %zu that --lora names",
-                    L.max_loras, L.adapters.size());
-            return RAD_E_INVAL;
-        }
         const bool rank_given = c->given.count("--max-lora-rank") != 0;
         if (!L.enabled() && (rank_given || !L.targets.empty())) {
             RAD_ERR("%s sizes runtime LoRA slots, and there are none: give --lora or --max-loras",
                     rank_given ? "--max-lora-rank" : "--lora-target-modules");
             return RAD_E_INVAL;
         }
-        if (L.adapters.empty() && L.max_loras > 0 && L.targets.empty()) {
-            RAD_ERR("--max-loras with no --lora names no module an adapter may target; give "
-                    "--lora-target-modules (q_proj,k_proj,v_proj,o_proj,...)");
-            return RAD_E_INVAL;
+        if (!L.dir.empty()) {
+            struct stat sb{};
+            if (stat(L.dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+                RAD_ERR("--lora-dir '%s' is not a directory", L.dir.c_str());
+                return RAD_E_INVAL;
+            }
         }
         if (!c->kld_lora.empty() && !c->kld()) {
             RAD_ERR("--kld-lora scores through an adapter in KL mode; give --kld-record or "
@@ -1032,9 +1038,12 @@ const ShowRow kShow[] = {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;
           return o.empty() ? std::string("none") : o; } },
+    { "--lora-dir",           [](const Config& c) {
+          return c.lora.dir.empty() ? std::string("none") : c.lora.dir; } },
     { "--max-loras",          [](const Config& c) {
           return c.lora.enabled() ? num(c.lora.slots()) : std::string("0 (off)"); } },
-    { "--max-lora-rank",      [](const Config& c) { return num(c.lora.max_rank); } },
+    { "--max-lora-rank",      [](const Config& c) {
+          return c.lora.max_rank > 0 ? num(c.lora.max_rank) : std::string("auto (16 text, 64 generator)"); } },
     { "--lora-target-modules", [](const Config& c) {
           std::string o;
           for (const std::string& t : c.lora.targets) o += (o.empty() ? "" : ",") + t;
