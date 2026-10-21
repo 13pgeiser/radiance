@@ -1055,13 +1055,15 @@ The Qwen figure includes the tiled GEMM's TN=4 crossover at 1024 rows, which the
 need. At a 1024-token chunk TranslateGemma's pieces are 512 rows and gain nothing, so serve it at
 2048 (against 1024: -9% at 6k, -7% at 12k). Decode steps are unchanged.
 
-- **Above two ranks it is not measured.** `on` lets it run at three, four and eight ranks, where
-  libr4d has a narrow two-shot all-reduce (the wide rows' entry points at a launch that leaves the
-  CUs to compute; [TP3.md](TP3.md) §4, [TP4.md](TP4.md)); compare a long prompt's prefill with `on`
-  and `off` at the chunk you serve before keeping it. On the exact wire only the two-shot band
-  above 524288 elements is narrow there: a smaller piece (512 rows of a model 1024 wide) keeps a
-  wide launch, the one-shot at three and four ranks, the one-shot or the wide two-shot at eight.
-  The tiered-int8 lane rows at three and four ranks have no such floor. Eight ranks have no
+- **Above two ranks it is not measured.** `on` lets it run at three, four and eight ranks. At four
+  libr4d's `overlap` all-reduce rows take a narrow launch that leaves the CUs to compute
+  ([TP4.md](TP4.md)); at three and eight they launch wide unless `R4D_AR_LANE_3_8=1` (§4.7), and a
+  wide all-reduce beside the other piece's GEMM is what ate the whole gain at two ranks, so try the
+  pipeline there with the variable set too. Compare a long prompt's prefill with `on` and `off` at
+  the chunk you serve before keeping it. On the exact wire only the two-shot band above 524288
+  elements has a lane row: a smaller piece (512 rows of a model 1024 wide) keeps the wide launch,
+  the one-shot at three and four ranks, the one-shot or the wide two-shot at eight. The
+  tiered-int8 lane rows at three and four ranks have no such floor. Eight ranks have no
   lossy wire, so `on` there pipelines on the exact wire only. Qwen3.8-27B (4 KV heads) and
   TranslateGemma (16) do not serve at three ranks.
 - **Measured on MXFP4 containers.** `qwen35_w8a8` builds the same code and has not been checked
@@ -1274,13 +1276,28 @@ the shards even, eight comma-separated integers set them, unset or `auto` reads 
 and `RADIANCE_AR8_PIECES_MIN_ELEMS` move the two sizes they start at. Every rank must read the
 same values; where they differ, every rank stops at startup.
 
-An all-reduce issued beside compute (`overlap` 1: a pipelined prefill, §4.5) takes a narrow launch
-at three and eight ranks as at two and four: `ar_twoshot_3rank_exact_lane`,
-`ar_twoshot_3rank_ti8_lane` and `ar_twoshot_8rank_exact_lane` run the two-shot's entry point at 4
-blocks of 1024 threads, the same bits as the wide rows, one priority above them. At eight ranks the
-lane row starts above 524288 elements, so 8193..524288 stay on the wide two-shot. At two ranks a
-wide all-reduce beside a GEMM slowed it 1.45-2.1x; the narrow launch has not been tuned or measured
-on three or eight cards ([TP3.md](TP3.md) §4).
+**An all-reduce beside compute at three and eight ranks** (`R4D_AR_LANE_3_8`). An all-reduce a
+plugin issues on its second lane (`overlap` 1: a pipelined prefill, §4.5; qwen4exp's
+`--prefill-span`; gemma4's prefill trunk overlap; the image and video plugins' second-lane
+collectives) takes a narrow launch at two and four ranks, measured there: a wide all-reduce's
+blocks spin on peer flags on the CUs the GEMM beside it needs, and at two ranks slowed it
+1.45-2.1x. At three and eight ranks `ar_twoshot_3rank_exact_lane`, `ar_twoshot_3rank_ti8_lane` and
+`ar_twoshot_8rank_exact_lane` take those collectives, but by default they launch exactly as the
+wide rows do, so nothing changes against a build without them. With `R4D_AR_LANE_3_8=1` they take
+the four-rank launch, 4 blocks of 1024 threads. The bits are the same either way; only the time
+moves:
+
+- **It can help** where the all-reduce finishes before the compute beside it: the compute gets the
+  CUs back, and the step is as long as the compute.
+- **It can hurt** where the all-reduce is the longer of the two: large messages, slow, shared or
+  uneven links, and eight ranks, where four blocks may not keep seven peers' links busy. The step
+  then waits on a slower all-reduce.
+- **Neither is measured here**: no three- or eight-card machine. Set it in every rank (or in the
+  container's environment), serve a long prompt with it unset and with `1` at the chunk you serve,
+  and keep the faster. `0` or unset is the default; any other value is too.
+
+At eight ranks the lane row starts above 524288 elements, so 8193..524288 stay on the wide two-shot
+either way ([TP3.md](TP3.md) §4).
 
 ### 4.8 Host tier for finished conversations
 
@@ -3184,6 +3201,7 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `HF_TOKEN` | for `scripts/hfget.sh` and `--model <owner/name>` on a gated or private repo |
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
+| `R4D_AR_LANE_3_8` | `1`: at three and eight ranks an all-reduce beside compute (`overlap` 1) takes the narrow four-rank launch instead of the wide one. Same bits; faster where the all-reduce is the shorter of the two, slower where it is the longer; not measured on such machines. Unset or `0`: the wide launch, as without the lane rows (§4.7) |
 | `RADIANCE_PREFILL_PIPELINE` | `auto` (or unset): `qwen35_fp8`, `qwen35_w8a8` and `gemma3` run a one-sequence prefill step of 1024 tokens or more in two pieces at two ranks; `on` (`1`, `true`) also at three, four and eight, not measured there; `off` (`0`, `false`) never. Bit for bit either way (§4.5) |
 | `RADIANCE_GDN_STATE_F16` | `1` exactly: the `qwen35` plugins declare the delta-net state cache f16 instead of f32. Lossy; halves the state pool (§4.4) |
 
