@@ -3977,6 +3977,34 @@ TEST(a_failed_disk_transfer_drops_the_entry_and_its_slots) {
     CHECK_EQ(t.arena().used_slots(), host_before - 1);
 }
 
+TEST(a_copy_refused_while_host_entries_move_to_disk_waits_for_their_slots) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    two_on_host(t);
+    t.note_used(bh(3), {13}, 3 * SEC);
+    t.note_used(bh(4), {14}, 4 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 2u);                /* both host entries move down */
+    CHECK_EQ(t.demoting(), 2ll);
+
+    /* Asked again while both writes are out, no host entry is listed to make room, yet the
+     * copies wait for the slots the writes give back instead of staying in VRAM only. */
+    CHECK_EQ(copy_now(t).size(), 0u);
+    CHECK_EQ(t.stats().held_back, 0ll);
+    std::vector<TierJob> more;
+    t.plan(16, &more);
+    CHECK_EQ(more.size(), 0u);
+
+    for (TierJob& j : jobs) t.report(j, true);
+    CHECK_EQ(copy_now(t).size(), 2u);
+    CHECK_EQ(t.stats().held_back, 0ll);
+    CHECK_EQ(t.disk_entries(), 2ll);
+}
+
 TEST(an_entry_forgotten_while_it_moves_to_disk_frees_both_slots) {
     DiskDir d;
     REQUIRE(!d.path.empty());

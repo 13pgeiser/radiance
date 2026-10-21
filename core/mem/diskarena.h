@@ -82,6 +82,10 @@ struct DiskOp {
     int32_t    slot = -1;
     void*      host = nullptr;
     int        st = RAD_OK;    /* set when done */
+    /* Ahead of every op not marked so: a snapshot leaving a store the next step may fill, or a
+     * read a request waits on, must not queue behind a conversation's worth of entries moving
+     * down. */
+    bool       urgent = false;
 };
 
 /* A few threads draining a queue of DiskOps. The engine submits between steps and collects what

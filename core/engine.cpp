@@ -1319,6 +1319,9 @@ void Engine::submit_disk(const TierJob* job, const PrefixCache::CkMove* move, ui
     IdleTiers& T = ranks_[0]->tiers;
     DiskOp op;
     op.tag = P.next_tag++;
+    /* Everything but an entry moving down: a request waits on a read, and the store wants a
+     * spilled snapshot's slot back before the next step reserves one. */
+    op.urgent = req != 0 || move != nullptr;
     TierPump::DiskWork w;
     w.req = req;
     if (job) {

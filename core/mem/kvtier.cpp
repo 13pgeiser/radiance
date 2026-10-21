@@ -390,11 +390,20 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
     auto victim = host_lru_.begin();
+    /* Entries on their way to disk are off the list but give their slots back when the write
+     * lands. Each one is room a refused copy can wait for: without counting them, a host tier
+     * whose victims are all still being written would hold back every copy of a conversation
+     * VRAM is about to give up, and it would reach neither host memory nor disk. */
+    int64_t landing = demoting_;
     for (const auto& kv : by_value) {
         if (victim != host_lru_.end() && less(victim->first, kv.first)) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
             ++victim;
+        } else if (landing > 0) {
+            room_.push_back(kv.first);
+            keep.insert(kv.second);
+            --landing;
         } else {
             ++held;
         }
