@@ -787,6 +787,14 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
         return RAD_E_INVAL;
     }
     auto existing = ck_by_prefix_.find(prefix);
+    /* One on disk (or on its way back) holds no store slot to save into: it is replaced by a
+     * fresh reservation, since this step computes the same state again. */
+    if (existing != ck_by_prefix_.end() && existing->second.slot < 0) {
+        const uint64_t s = existing->second.session;
+        retire_ckpt(existing);
+        unindex_ckpt(s, prefix);
+        existing = ck_by_prefix_.end();
+    }
     if (existing != ck_by_prefix_.end()) {
         existing->second.used = ++clock_;
         existing->second.used_ns = rad_mono_ns();
@@ -816,6 +824,8 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
             const Ckpt* victim = nullptr;
             for (const auto& kvp : ck_by_prefix_) {
                 if (handed(kvp.first) || reserved(kvp.first)) continue;
+                /* One on disk frees no slot; one moving out is about to free its own. */
+                if (kvp.second.slot < 0 || kvp.second.moving) continue;
                 if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
             }
             if (!victim) {
@@ -873,7 +883,168 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     /* The tiers record the slot for the session view and must stop naming it before it is reused. */
     if (tiers_) tiers_->release_snapshot(it->first);
     if (it->second.slot >= 0) kv_->free_checkpoint(it->second.slot);
+    /* A move in flight owns the disk slot and frees it when it reports (ckpt_moved). */
+    if (it->second.disk_slot >= 0 && !it->second.moving && ck_disk_)
+        ck_disk_->free(it->second.disk_slot);
     ck_by_prefix_.erase(it);
+}
+
+/* ------------------------------------------------------------------ snapshots on disk */
+
+bool PrefixCache::ckpt_disk_on() const { return has_linear_ && ck_disk_ && ck_disk_->enabled(); }
+
+void PrefixCache::plan_ckpt_spill(int64_t low_water, std::vector<CkMove>* out) {
+    if (!ckpt_disk_on()) return;
+    const int64_t want = low_water + ck_room_wanted_;
+    ck_room_wanted_ = 0;
+    if (kv_->free_checkpoint_slots() + spilling_ >= want) return;
+    /* Retention first, as reserve_checkpoint runs it on a full store: a snapshot the policy
+     * gives up is not one to keep on disk. */
+    std::vector<uint64_t> sessions;
+    sessions.reserve(ck_by_session_.size());
+    for (const auto& s : ck_by_session_) sessions.push_back(s.first);
+    for (uint64_t s : sessions) retain(s);
+    while (kv_->free_checkpoint_slots() + spilling_ < want) {
+        /* The store's own eviction order (reserve_checkpoint): least recently used, never one
+         * handed out or reserved this step. */
+        auto victim = ck_by_prefix_.end();
+        for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ++it) {
+            const Ckpt& c = it->second;
+            if (!c.valid || c.slot < 0 || c.moving || handed(it->first) || reserved(it->first))
+                continue;
+            if (victim == ck_by_prefix_.end() || c.used < victim->second.used) victim = it;
+        }
+        if (victim == ck_by_prefix_.end()) return;
+        int32_t d = ck_disk_->alloc();
+        if (d < 0) {
+            /* Full: the least recently used snapshot on disk goes, if it is older. */
+            auto old = ck_by_prefix_.end();
+            for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ++it) {
+                const Ckpt& c = it->second;
+                if (c.slot >= 0 || c.disk_slot < 0 || c.moving) continue;
+                if (old == ck_by_prefix_.end() || c.used < old->second.used) old = it;
+            }
+            if (old == ck_by_prefix_.end() || old->second.used >= victim->second.used) return;
+            const uint64_t s = old->second.session;
+            const BlockHash h = old->first;
+            retire_ckpt(old);
+            unindex_ckpt(s, h);
+            ++stats_.ckpt_disk_drops;
+            ++stats_.ckpt_evictions;
+            if ((d = ck_disk_->alloc()) < 0) return;
+        }
+        Ckpt& c = victim->second;
+        c.moving = true;
+        c.disk_slot = d;
+        CkMove m;
+        m.key = victim->first; m.made = c.made; m.used = c.used;
+        m.slot = c.slot; m.disk_slot = d; m.out = true;
+        ++spilling_;
+        out->push_back(m);
+    }
+}
+
+bool PrefixCache::plan_ckpt_fetch(const BlockHash& key, CkMove* out) {
+    if (!ckpt_disk_on()) return false;
+    auto it = ck_by_prefix_.find(key);
+    if (it == ck_by_prefix_.end()) return false;
+    Ckpt& c = it->second;
+    if (c.slot >= 0 || c.disk_slot < 0 || c.moving) return false;
+    int32_t slot = -1;
+    if (kv_->alloc_checkpoint(&slot) < 0) {
+        ++ck_room_wanted_;
+        return false;
+    }
+    c.moving = true;
+    out->key = key; out->made = c.made; out->used = c.used;
+    out->slot = slot; out->disk_slot = c.disk_slot; out->out = false;
+    return true;
+}
+
+void PrefixCache::ckpt_moved(const CkMove& m, bool ok) {
+    if (m.out && spilling_ > 0) --spilling_;
+    auto it = ck_by_prefix_.find(m.key);
+    const bool same = it != ck_by_prefix_.end() && it->second.made == m.made && it->second.moving;
+    if (!same) {
+        /* Retired while moving: the move's slots are all that is left of it. A move out read a
+         * store slot retire_ckpt already freed. */
+        if (!m.out) kv_->free_checkpoint(m.slot);
+        if (ck_disk_) ck_disk_->free(m.disk_slot);
+        return;
+    }
+    Ckpt& c = it->second;
+    c.moving = false;
+    if (m.out) {
+        /* Used, handed out or about to be saved into since the plan: it stays in the store, worth
+         * more than whatever the next spill finds. */
+        if (!ok || c.used != m.used || handed(m.key) || reserved(m.key)) {
+            ck_disk_->free(c.disk_slot);
+            c.disk_slot = -1;
+            return;
+        }
+        if (tiers_) tiers_->release_snapshot(m.key);
+        kv_->free_checkpoint(c.slot);
+        c.slot = -1;
+        ++stats_.ckpt_to_disk;
+        return;
+    }
+    if (!ok) {
+        /* A failed or mismatched read: the snapshot is not trusted. */
+        kv_->free_checkpoint(m.slot);
+        const uint64_t s = c.session;
+        retire_ckpt(it);
+        unindex_ckpt(s, m.key);
+        return;
+    }
+    ck_disk_->free(c.disk_slot);
+    c.disk_slot = -1;
+    c.slot = m.slot;
+    /* A request is waiting to resume from it. */
+    c.used = ++clock_;
+    c.used_ns = rad_mono_ns();
+    ++stats_.ckpt_from_disk;
+    if (tiers_) tiers_->note_snapshot(m.key, c.slot, c.pos);
+}
+
+bool PrefixCache::disk_wants(const std::vector<int32_t>& tokens,
+                             const std::vector<MMContentKey>& mm, std::vector<BlockHash>* blocks,
+                             BlockHash* ckpt, bool* want_ckpt) const {
+    blocks->clear();
+    *want_ckpt = false;
+    if (!enabled_ || !tiers_ || tokens.empty()) return false;
+    /* As restorable_from: only blocks a hit can use, the whole chain. */
+    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    int64_t reach = 0;
+    for (; reach < n_full; ++reach) {
+        auto it = map_.find(hs[(size_t)reach]);
+        if (it == map_.end() || !same_tokens(it->second, tokens.data() + reach * block_size_)) break;
+    }
+    int64_t upto = reach;
+    if (has_linear_) {
+        /* The hit resumes at the deepest snapshot within reach, wherever it is held; blocks past
+         * it would come back for nothing. */
+        auto best = ck_by_prefix_.end();
+        for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ++it) {
+            const Ckpt& c = it->second;
+            if (!c.valid || (c.slot < 0 && c.disk_slot < 0) || c.pos <= 0 ||
+                c.pos % block_size_ != 0 || c.pos / block_size_ > reach)
+                continue;
+            if (best != ck_by_prefix_.end() && c.pos <= best->second.pos) continue;
+            if (hs[(size_t)(c.pos / block_size_ - 1)] != it->first) continue;
+            best = it;
+        }
+        if (best == ck_by_prefix_.end()) return false;
+        upto = best->second.pos / block_size_;
+        if (best->second.slot < 0) {
+            *ckpt = best->first;
+            *want_ckpt = true;
+        }
+    }
+    bool on_disk = false;
+    blocks->assign(hs.begin(), hs.begin() + upto);
+    for (const BlockHash& h : *blocks) on_disk = on_disk || tiers_->tier_of(h) == KVTier::Disk;
+    return on_disk || *want_ckpt;
 }
 
 bool PrefixCache::is_tip(const Ckpt& c) const {

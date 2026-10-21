@@ -58,6 +58,8 @@ Engine::Readback::~Readback() {
 }
 
 Engine::~Engine() {
+    /* Before any arena goes: a disk transfer names host slots by pointer. */
+    if (pump_) pump_->io.stop();
     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
      * nothing else frees them; each rank's copy is freed with that rank's device bound, since the
      * allocator is per device. */
@@ -1298,17 +1300,139 @@ void Engine::tier_tick() {
     }
 
     /* ---- capacity ---------------------------------------------------------------------------- */
-    /* When the host arena refused copies, drop host-only entries worth less than them to make
-     * room (IdleTiers::plan). Drops move no bytes, so the plan is reported at once. */
+    /* When the host arena refused copies, host-only entries worth less than them make room
+     * (IdleTiers::plan): down to disk when there is a disk tier, otherwise dropped. Drops move no
+     * bytes, so they are reported at once; a move down reports when its write lands. */
     if (lead.tiers.starved()) {
-        std::vector<TierJob> jobs;
+        std::vector<TierJob> jobs, drops;
         lead.tiers.plan(P.slow_budget, &jobs);
-        if (!jobs.empty()) {
-            const std::vector<char> ok(jobs.size(), 1);
+        for (TierJob& j : jobs) {
+            if (j.kind == TierJob::Kind::ToDisk) submit_disk(&j, nullptr, 0);
+            else drops.push_back(std::move(j));
+        }
+        if (!drops.empty()) {
+            const std::vector<char> ok(drops.size(), 1);
             const auto lk = sched_.hold();
-            lead.tierx.report_pass(jobs, ok, now);
+            lead.tierx.report_pass(drops, ok, now);
         }
     }
+
+    /* ---- the disk tier ----------------------------------------------------------------------- */
+    if (lead.tiers.disk_on() &&
+        (P.io.in_flight() > 0 || !P.fetch.empty() ||
+         lead.kv.free_checkpoint_slots() < kCkptLowWater)) {
+        const auto lk = sched_.hold();
+        disk_tick(now);
+    }
+}
+
+void Engine::submit_disk(const TierJob* job, const PrefixCache::CkMove* move, uint64_t req) {
+    TierPump& P = *pump_;
+    IdleTiers& T = ranks_[0]->tiers;
+    DiskOp op;
+    op.tag = P.next_tag++;
+    TierPump::DiskWork w;
+    w.req = req;
+    if (job) {
+        w.job = *job;
+        op.write = job->kind == TierJob::Kind::ToDisk;
+        op.arena = &T.disk();
+        op.slot  = job->disk_slot;
+        op.host  = T.arena().at(job->host_slot);
+    } else {
+        /* One store slot holds every rank's shard, so the whole slot moves. */
+        w.ckpt = true;
+        w.move = *move;
+        op.write = move->out;
+        op.arena = &T.ckpt_disk();
+        op.slot  = move->disk_slot;
+        op.host  = ck_store_.at(move->slot);
+    }
+    P.disk_work.emplace(op.tag, std::move(w));
+    P.io.submit(op);
+}
+
+void Engine::disk_tick(uint64_t now_ns) {
+    TierPump& P = *pump_;
+    Rank& lead = *ranks_[0];
+    P.io.take_done(&P.done);
+    for (const DiskOp& op : P.done) {
+        auto it = P.disk_work.find(op.tag);
+        if (it == P.disk_work.end()) continue;
+        TierPump::DiskWork& w = it->second;
+        const bool ok = op.st == RAD_OK;
+        if (w.ckpt) lead.prefix.ckpt_moved(w.move, ok);
+        else        lead.tiers.report(w.job, ok, now_ns);
+        if (w.req) {
+            auto f = P.fetch.find(w.req);
+            if (f != P.fetch.end() && f->second.out > 0) --f->second.out;
+        }
+        P.disk_work.erase(it);
+    }
+    /* Keep a few snapshot slots free by moving the least recently used down, so a reservation
+     * that finds the store full evicts less (PrefixCache::plan_ckpt_spill). */
+    std::vector<PrefixCache::CkMove> moves;
+    lead.prefix.plan_ckpt_spill(kCkptLowWater, &moves);
+    for (const PrefixCache::CkMove& m : moves) submit_disk(nullptr, &m, 0);
+    /* A request cancelled while it waited is never asked about again. */
+    for (auto it = P.fetch.begin(); it != P.fetch.end();) {
+        if (it->second.out == 0 && now_ns - it->second.last_ns > 60ull * 1000000000ull)
+            it = P.fetch.erase(it);
+        else
+            ++it;
+    }
+}
+
+bool Engine::fetch_disk(const Request& req) {
+    Rank& lead = *ranks_[0];
+    if (!pump_ || !lead.tiers.disk_on()) return true;
+    TierPump& P = *pump_;
+    if (lead.tiers.disk_entries() == 0 && lead.tiers.ckpt_disk().used_slots() == 0) {
+        P.fetch.erase(req.id);
+        return true;
+    }
+    const uint64_t now = rad_mono_ns();
+    auto [it, fresh] = P.fetch.try_emplace(req.id);
+    TierPump::Fetch& f = it->second;
+    if (fresh) f.first_ns = now;
+    f.last_ns = now;
+    if (f.out > 0) return false;
+    /* A drive that cannot keep up costs the request no more than this before it prefills. */
+    if (now - f.first_ns > kFetchWaitNs) {
+        RAD_WARN("kv tiers: request %llu waited %.0f s for its conversation from disk; it is "
+                 "admitted with what has come back", (unsigned long long)req.id,
+                 (double)(now - f.first_ns) / 1e9);
+        P.fetch.erase(it);
+        return true;
+    }
+    auto* b = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
+    std::vector<BlockHash> keys;
+    BlockHash ck;
+    bool want_ck = false;
+    if (!b->disk_wants(req, cvec_salt_for(req.sp.use_control_vector), &keys, &ck, &want_ck)) {
+        P.fetch.erase(it);
+        return true;
+    }
+    /* The whole chain counts as used now: the room a read needs is made by moving the least
+     * valuable host entries down, and the chain's own start in host memory must not be one. */
+    lead.tiers.note_hits(keys.data(), (int64_t)keys.size(), now);
+    std::vector<TierJob> jobs;
+    (void)lead.tiers.plan_fetch(keys.data(), (int64_t)keys.size(), now, &jobs);
+    for (const TierJob& j : jobs) submit_disk(&j, nullptr, req.id);
+    f.out += (int64_t)jobs.size();
+    PrefixCache::CkMove m;
+    if (want_ck && lead.prefix.plan_ckpt_fetch(ck, &m)) {
+        submit_disk(nullptr, &m, req.id);
+        ++f.out;
+    }
+    if (f.out > 0) { f.idle_rounds = 0; return false; }
+    /* Nothing could start. Room is being made (a move down, a snapshot spill, another request's
+     * read of the same entries), or none can be, and then the request goes ahead without. A
+     * tier_tick runs between two asks, so three asks give a capacity plan time to start. */
+    if (P.io.in_flight() > 0 || lead.tiers.demoting() > 0) return false;
+    if (++f.idle_rounds < 3) return false;
+    P.fetch.erase(it);
+    return true;
 }
 
 void Engine::expire_tick(uint64_t now_ns) {
@@ -1542,6 +1666,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
          * cache binding under the scheduler's lock when dropping already-copied entries did not
          * free enough: all waiting copies are landed now, so those entries can leave VRAM. */
         b->flush_fn = [this]() -> bool { return flush_copies(); };
+        /* A conversation on disk is read back while its request waits in the queue. */
+        if (ranks_[0]->tiers.disk_on())
+            b->fetch_fn = [this](const Request& req) -> bool { return fetch_disk(req); };
     }
     /* Per-rank card, stream and program. The batch is built once and shared by pointer on the
      * host (spec §1), but its device side is staged per rank: reading another card's staging is a

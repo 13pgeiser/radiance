@@ -1,0 +1,117 @@
+/* diskarena.h -- fixed-size slots in a file, the tier below host memory.
+ *
+ * Backs the disk tier of the prefix cache (core/mem/kvtier.h): one store for cache entries and one
+ * for linear-state snapshots, with the slot sizes of the host stores they take from (HostArena).
+ * The tier is a victim cache. An entry or snapshot gets a slot here only when host memory gives it
+ * up, and gives the slot back when it is read into host memory again, so nothing is held on disk
+ * and in host memory at once. A server whose host tier never fills writes nothing.
+ *
+ * The file is created, sized with fallocate and unlinked at open: a full drive shows at startup
+ * rather than mid-transfer, and the contents die with the process, crash included. Nothing is read
+ * back across a restart, so no on-disk index or model key is needed; within a process a slot is
+ * named only by the record that owns it.
+ *
+ * Each slot carries a checksum taken on write and checked on read. A wrong byte in a KV block
+ * reads as fluent, plausible, wrong text (kvtier.h), so a read that does not match fails and the
+ * owner drops the entry instead of serving it.
+ *
+ * Transfers run on DiskIO's threads, never on the step thread. The allocator is not thread-safe:
+ * its owner (IdleTiers under its mutex, PrefixCache on the engine thread) serialises every call.
+ * A slot is freed only once no transfer names it, so the threads never share one. */
+#pragma once
+#include "rad_core.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace rad {
+
+class DiskArena {
+public:
+    ~DiskArena();
+    /* A file of cap_bytes / slot_bytes slots under `dir`. `what` names it in messages and in the
+     * file name. RAD_E_IO when the directory cannot hold it. */
+    int  open(const std::string& dir, const char* what, int64_t slot_bytes, int64_t cap_bytes);
+    void close();
+    bool enabled() const { return fd_ >= 0; }
+
+    int64_t slot_bytes() const { return slot_bytes_; }
+    int64_t capacity()   const { return cap_slots_; }
+    int64_t used_slots() const { return used_; }
+    int64_t cap_bytes()  const { return slot_bytes_ * cap_slots_; }
+    bool    full()       const { return used_ >= cap_slots_; }
+    /* Whether reads and writes bypass the page cache (O_DIRECT). */
+    bool    direct()     const { return direct_fd_ >= 0; }
+
+    /* -1 when full. Victim policy is the owner's. */
+    int32_t alloc();
+    void    free(int32_t slot);
+    bool    in_use(int32_t slot) const { return slot >= 0 && slot < cap_slots_ && is_used(slot); }
+
+    /* One slot between the file and `host`, slot_bytes() long. Called from DiskIO's threads. */
+    int write_slot(int32_t slot, const void* host);
+    int read_slot(int32_t slot, void* host);
+
+private:
+    bool is_used(int64_t s) const { return (bits_[(size_t)(s >> 6)] >> (s & 63)) & 1ull; }
+    int  io(bool write, int32_t slot, void* host);
+
+    int     fd_ = -1;          /* buffered; also the fallback for unaligned buffers */
+    int     direct_fd_ = -1;   /* O_DIRECT on the same file, when the file system allows it */
+    std::string what_;
+    int64_t slot_bytes_ = 0;
+    int64_t cap_slots_ = 0;
+    int64_t used_ = 0;
+    int64_t cursor_ = 0;
+    std::vector<uint64_t> bits_;
+    /* Per slot, written and read only by the thread moving that slot. */
+    std::vector<uint64_t> sums_;
+};
+
+/* One transfer between host memory and a DiskArena slot. `tag` is the submitter's. */
+struct DiskOp {
+    uint64_t   tag = 0;
+    bool       write = false;
+    DiskArena* arena = nullptr;
+    int32_t    slot = -1;
+    void*      host = nullptr;
+    int        st = RAD_OK;    /* set when done */
+};
+
+/* A few threads draining a queue of DiskOps. The engine submits between steps and collects what
+ * finished on its next tick; nothing here takes the scheduler's lock. */
+class DiskIO {
+public:
+    ~DiskIO();
+    void start(int n_threads);
+    void stop();
+    bool running() const { return !threads_.empty(); }
+    void submit(const DiskOp& op);
+    /* Finished ops since the last call, in completion order. */
+    void take_done(std::vector<DiskOp>* out);
+    /* Submitted and not yet taken back. */
+    int64_t in_flight() const { return in_flight_.load(std::memory_order_acquire); }
+
+    struct Stats { int64_t bytes_out = 0, bytes_in = 0, failures = 0; };
+    Stats stats() const;
+
+private:
+    void run();
+
+    mutable std::mutex      mu_;
+    std::condition_variable cv_;
+    std::deque<DiskOp>      queue_;
+    std::vector<DiskOp>     done_;
+    std::vector<std::thread> threads_;
+    bool                    stop_ = false;
+    std::atomic<int64_t>    in_flight_{0};
+    Stats                   st_;
+};
+
+}  /* namespace rad */

@@ -103,6 +103,13 @@ static const Flag g_flags[] = {
     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
+    { "--prefix-cache-spill",  "DIR",    "move what the full host tier gives up to a file under DIR\n"
+    "                                    instead of dropping it, and read it back when its\n"
+    "                                    conversation returns; nothing is on disk and in host memory\n"
+    "                                    at once. Needs --prefix-cache-mib and --prefix-cache-spill-mib" },
+    { "--prefix-cache-spill-mib", "N",   "the disk tier's size for KV blocks. 0 is off" },
+    { "--prefix-cache-spill-snapshots", "N", "linear-state snapshots the disk tier holds (default: as\n"
+    "                                    many as --checkpoint-slots); 0 keeps none on disk" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -525,6 +532,9 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-spill"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_spill = v; }
+        else if (S("--prefix-cache-spill-mib")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_mib)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-spill-snapshots")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_snapshots)) return RAD_E_INVAL; }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -568,8 +578,9 @@ int config_parse(int argc, char** argv, Config* c) {
             return RAD_E_INVAL;
         }
         else if (S("--prefix-cache-dir") || S("--prefix-cache-disk-mib")) {
-            RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
-                    "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
+            RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory "
+                    "(--prefix-cache-mib), what host memory gives up optionally on disk "
+                    "(--prefix-cache-spill), and --prefix-cache-ttl says how long", a.c_str());
             return RAD_E_INVAL;
         }
         else if (S("--placement")) {
@@ -1035,6 +1046,13 @@ const ShowRow kShow[] = {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--prefix-cache-spill",  [](const Config& c) {
+          return c.prefix_cache_spill.empty() ? std::string("off") : c.prefix_cache_spill; } },
+    { "--prefix-cache-spill-mib", [](const Config& c) {
+          return c.prefix_cache_spill_mib ? num(c.prefix_cache_spill_mib) : std::string("0 (off)"); } },
+    { "--prefix-cache-spill-snapshots", [](const Config& c) {
+          return c.prefix_cache_spill_snapshots < 0 ? std::string("auto")
+                                                   : num(c.prefix_cache_spill_snapshots); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

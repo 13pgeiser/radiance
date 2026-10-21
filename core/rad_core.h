@@ -853,8 +853,8 @@ struct Config {
      * A finished turn's prefix holds KV blocks in the cache, making the next turn cheap. With a
      * host tier, a finished conversation is copied to host memory at once and its VRAM released
      * as soon as something needs it (the expert slab's loan, or a request), so no threshold
-     * decides eviction. A full host tier drops its least recently used entries. Nothing is
-     * written to disk. Restoring a 200K-token turn costs a PCIe copy; recomputing it takes
+     * decides eviction. A full host tier drops its least recently used entries, or with
+     * --prefix-cache-spill moves them to disk. Restoring a 200K-token turn costs a PCIe copy; recomputing it takes
      * minutes.
      *
      * The tier is off until it has a size. */
@@ -862,6 +862,12 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* The disk tier under the host tier (core/mem/kvtier.h): a directory for its two files, their
+     * size in MiB for blocks, and snapshot slots (-1: as many as the host store has). Entries and
+     * snapshots go there only when host memory gives them up, and leave when read back. */
+    std::string prefix_cache_spill;
+    int64_t prefix_cache_spill_mib = 0;
+    int64_t prefix_cache_spill_snapshots = -1;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

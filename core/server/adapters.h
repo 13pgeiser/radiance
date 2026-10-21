@@ -217,6 +217,9 @@ public:
         c.ck_bytes = tiers_->ckpt_bytes();
         c.ck_slots = tiers_->ckpt_slots();
         c.host_on = tiers_->host_on();
+        c.to_disk = s.to_disk; c.from_disk = s.from_disk; c.disk_drops = s.disk_drops;
+        c.disk_bytes = s.disk_bytes;
+        c.disk_on = tiers_->disk_on();
         return c;
     }
 
@@ -228,6 +231,8 @@ public:
         if (occ) {
             occ->host_bytes = held.host_bytes;
             occ->host_cap_bytes = held.host_cap_bytes;
+            occ->disk_bytes = held.disk_bytes;
+            occ->disk_cap_bytes = held.disk_cap_bytes;
         }
         const uint64_t now = rad_mono_ns();
         out->reserve(v.size());
@@ -242,6 +247,7 @@ public:
             o.age_s     = now > s.first_seen_ns ? (double)(now - s.first_seen_ns) / 1e9 : 0.0;
             o.on_device = s.on_device;
             o.on_host   = s.on_host;
+            o.on_disk   = s.on_disk;
             o.moving    = s.moving;
             o.snapshots   = s.snapshots;
             o.snap_bytes  = s.snap_bytes;
