@@ -4136,6 +4136,43 @@ TEST(without_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_is_no_victim) {
     CHECK(t.droppable(bh(2)));
 }
 
+TEST(with_a_disk_tier_the_host_tier_keeps_an_eighth_free_ahead_of_the_copies) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(16 * 1024, 16 * 1024, 1024, d.path)));   /* 16 slots */
+    for (uint64_t i = 1; i <= 14; ++i) t.note_used(bh(i), {(int32_t)(10 + i)}, i * SEC);
+    CHECK_EQ(copy_now(t).size(), 14u);
+    std::vector<TierJob> jobs;
+    t.plan_reserve(64, &jobs);
+    CHECK_EQ(jobs.size(), 0u);                   /* two of sixteen free */
+    t.note_used(bh(15), {25}, 15 * SEC);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    /* One left: the least recently used moves down, the copy of an entry still in VRAM too. */
+    t.plan_reserve(64, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    CHECK(jobs[0].key == bh(1));
+    /* Planned again before the write lands: the move out counts as free already. */
+    std::vector<TierJob> again;
+    t.plan_reserve(64, &again);
+    CHECK_EQ(again.size(), 0u);
+    t.report(jobs[0], true);
+    CHECK(t.tier_of(bh(1)) == KVTier::Device);
+    CHECK_EQ(t.disk_entries(), 1ll);
+    CHECK_EQ(t.stats().held_back, 0ll);
+}
+
+TEST(without_a_disk_tier_the_host_tier_keeps_no_reserve) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(4 * 1024, 1024)));
+    for (uint64_t i = 1; i <= 4; ++i) t.note_used(bh(i), {(int32_t)(10 + i)}, i * SEC);
+    CHECK_EQ(copy_now(t).size(), 4u);
+    std::vector<TierJob> jobs;
+    t.plan_reserve(64, &jobs);
+    CHECK_EQ(jobs.size(), 0u);
+}
+
 TEST(an_entry_forgotten_while_it_moves_to_disk_frees_both_slots) {
     DiskDir d;
     REQUIRE(!d.path.empty());

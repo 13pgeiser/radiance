@@ -27,9 +27,10 @@
  * entry the full host tier gives up is written to disk instead of dropped, and its host slot is
  * freed when the write lands; one read back for a returning conversation leaves the disk the
  * moment it is in host memory again. So an entry is never on disk and in host memory at once,
- * and nothing is written while host memory holds every idle conversation: the write rate is the
- * host tier's eviction rate, not the prefill rate. A full disk tier drops its least valuable
- * entries, by the same order as the host tier.
+ * and nothing is written while host memory is less than seven eighths full: the write rate is
+ * the host tier's eviction rate, not the prefill rate. The last eighth is kept free by moving the
+ * least valuable entries down ahead of need (plan_reserve), so a copy never waits for a write. A
+ * full disk tier drops its least valuable entries, by the same order as the host tier.
  *
  * The host copy of an entry still in VRAM (a clean entry) is a victim like a host-only entry: it
  * moves to disk, and the entry, given up by VRAM later, is on disk only. Without that a host tier
@@ -193,6 +194,13 @@ public:
      * least valuable host-only entries and only ones worth less than the copy they make room
      * for; `budget` bounds one plan. */
     void plan(int budget, std::vector<TierJob>* out);
+    /* With a disk tier, ToDisk jobs that keep an eighth of the host slots free (kReserveDiv),
+     * least valuable first, up to `budget`. A copy then finds a slot at once instead of waiting
+     * for a write to disk to free one; without the reserve, copies fall behind a long prefill and
+     * the next admission lands them under the scheduler's lock (Engine::flush_copies). A chain a
+     * request is reading back stays (may_move_down). */
+    void plan_reserve(int budget, std::vector<TierJob>* out);
+    static constexpr int64_t kReserveDiv = 8;
 
     /* ---------------- expiry ----------------
      *
@@ -449,6 +457,9 @@ private:
     /* The list whose head is the least valuable victim, host-only or clean; null when both are
      * empty. */
     HostLru* least_list();
+    /* Plans the host entry `ri` moving down to `disk_slot`, or dropped when it is -1. */
+    void plan_down(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator ri,
+                   int32_t disk_slot, std::vector<TierJob>* out);
     /* Work queues in arrival order. Each key appears at most once (the Rec's flag says so); a
      * key whose record changed is skipped when reached rather than searched for. */
     std::deque<BlockHash> wb_q_;       /* records wanting a host copy */

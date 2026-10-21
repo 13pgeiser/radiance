@@ -1216,7 +1216,7 @@ radiance --model m.rad --prefix-cache-mib 8192 --prefix-cache-ttl 3600
 under DIR instead of being dropped, and comes back when its conversation returns. The disk is a
 victim cache, not a third copy: an entry is written only when host memory gives it up and leaves the
 disk the moment it is read back, so nothing is on disk and in host memory at once, and a server whose
-host tier never fills writes nothing.
+host tier stays below seven eighths full writes nothing.
 
 - **What moves down:** host-only entries, least recently used first, and the host copies of entries
   still in VRAM. A host tier smaller than the cache in VRAM otherwise fills with such copies, which
@@ -1232,8 +1232,10 @@ host tier never fills writes nothing.
   then and not under load, and the contents die with the process. Each slot carries a checksum
   checked on read; a mismatch drops the entry and it is computed again. Reads and writes use
   `O_DIRECT` where the file system allows it.
-- **Cost:** when host memory is much smaller than VRAM, a new long prompt can wait for the disk
-  writes that free host slots, under the scheduler's lock (`/sessions` `stall.flushes`).
+- **An eighth of the host tier stays free:** its least valuable entries move down ahead of need, so
+  a copy out of VRAM finds a slot at once. Without that, copies fall behind a long prefill while
+  each waits for a write to disk, and the next admission lands them under the scheduler's lock
+  (`/sessions` `stall.flushes`).
 
 ```sh
 radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/radiance \

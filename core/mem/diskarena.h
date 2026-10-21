@@ -4,7 +4,8 @@
  * for linear-state snapshots, with the slot sizes of the host stores they take from (HostArena).
  * The tier is a victim cache. An entry or snapshot gets a slot here only when host memory gives it
  * up, and gives the slot back when it is read into host memory again, so nothing is held on disk
- * and in host memory at once. A server whose host tier never fills writes nothing.
+ * and in host memory at once. A server whose host tier stays below seven eighths full writes
+ * nothing.
  *
  * The file is created, sized with fallocate and unlinked at open: a full drive shows at startup
  * rather than mid-transfer, and the contents die with the process, crash included. Nothing is read

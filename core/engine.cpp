@@ -1306,6 +1306,12 @@ void Engine::tier_tick() {
     }
 
     /* ---- the disk tier ----------------------------------------------------------------------- */
+    /* Keep host slots free ahead of the copies (IdleTiers::plan_reserve). */
+    if (lead.tiers.disk_on()) {
+        std::vector<TierJob> jobs;
+        lead.tiers.plan_reserve(P.slow_budget, &jobs);
+        for (const TierJob& j : jobs) submit_disk(&j, nullptr, 0);
+    }
     if (lead.tiers.disk_on() &&
         (P.io.in_flight() > 0 || !P.fetch.empty() ||
          lead.kv.free_checkpoint_slots() < ckpt_low_water(lead.kv.checkpoint_slots()))) {

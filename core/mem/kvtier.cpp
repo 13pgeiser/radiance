@@ -509,19 +509,47 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
          * entry, still in VRAM, would only ask for another. */
         const int32_t disk_slot = disk_on() ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
         if (disk_slot < 0 && (!worth_less || r.tier == KVTier::Device)) break;
-        TierJob j;
-        j.key = ri->first;
-        j.host_slot = r.host_slot;
-        j.bytes = cfg_.entry_bytes;
-        j.disk_slot = disk_slot;
-        j.kind = j.disk_slot >= 0 ? TierJob::Kind::ToDisk : TierJob::Kind::DropHost;
-        if (j.disk_slot >= 0) ++demoting_;
-        unlist(r);
-        r.pending = true;
-        out->push_back(std::move(j));
+        plan_down(ri, disk_slot, out);
         ++k;
     }
     room_.clear();
+}
+
+void IdleTiers::plan_reserve(int budget, std::vector<TierJob>* out) {
+    if (!disk_on() || budget <= 0) return;
+    std::lock_guard lk(mu_);
+    const int64_t want = std::max<int64_t>(1, arena_.capacity() / kReserveDiv);
+    /* Moves still out free their slots when they land; counting them keeps a plan per tick from
+     * moving the same shortfall down again. */
+    int64_t free = arena_.capacity() - arena_.used_slots() + demoting_;
+    for (int k = 0; free < want && k < budget;) {
+        HostLru* l = least_list();
+        if (!l) break;
+        const LruKey v = l->begin()->first;
+        if (fetch_ns_ != 0 && v.used_ns >= fetch_ns_) break;
+        auto ri = recs_.find(l->begin()->second);
+        if (ri == recs_.end()) { l->erase(l->begin()); continue; }
+        const int32_t disk_slot = disk_slot_for(v);
+        if (disk_slot < 0) break;
+        plan_down(ri, disk_slot, out);
+        ++free;
+        ++k;
+    }
+}
+
+void IdleTiers::plan_down(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator ri,
+                          int32_t disk_slot, std::vector<TierJob>* out) {
+    Rec& r = ri->second;
+    TierJob j;
+    j.key = ri->first;
+    j.host_slot = r.host_slot;
+    j.bytes = cfg_.entry_bytes;
+    j.disk_slot = disk_slot;
+    j.kind = j.disk_slot >= 0 ? TierJob::Kind::ToDisk : TierJob::Kind::DropHost;
+    if (j.disk_slot >= 0) ++demoting_;
+    unlist(r);
+    r.pending = true;
+    out->push_back(std::move(j));
 }
 
 IdleTiers::HostLru* IdleTiers::least_list() {
