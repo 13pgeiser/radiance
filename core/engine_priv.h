@@ -98,8 +98,11 @@ struct Engine::Rank {
  * time. Each rank's result is kept until all ranks have one, so a landed rank is not polled again
  * and a failure is not lost. */
 /* The disk tier: snapshot slots the store keeps free by moving old ones down, and how long a
- * request waits for its conversation to come back before it prefills instead. */
-constexpr int64_t  kCkptLowWater = 2;
+ * request waits for its conversation to come back before it prefills instead. A prefill reserves
+ * one snapshot a step, and a spill frees its slot only once its write lands, a step or more later;
+ * an eighth of the store covers the steps a few writes take, where two slots let a reservation
+ * find the store full and evict the least recently used snapshot instead of moving it down. */
+inline int64_t ckpt_low_water(int64_t slots) { return std::max<int64_t>(2, slots / 8); }
 constexpr uint64_t kFetchWaitNs  = 30ull * 1000000000ull;
 
 struct TierPump {
