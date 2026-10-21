@@ -6,3 +6,4 @@ compile_commands.json
 /sync-jarvis.sh
 __pycache__/
 .cache/
+/paper/

@@ -1,0 +1,19 @@
+# q38-27b-m2xfp4.recipe -- Qwen3.8-27B trunk at M2XFP4, no drafter.
+# f32 norm casts: the qwen35_fp8 plugin declares these norms RAD_F32 and the
+# mapped tier cannot widen bf16 at load.
+blk.*.attn_norm.weight                cast dtype=f32
+blk.*.attn_q_norm.weight              cast dtype=f32
+blk.*.attn_k_norm.weight              cast dtype=f32
+blk.*.ffn_norm.weight                 cast dtype=f32
+blk.*.ssm_ab.weight                   cast dtype=bf16
+output.weight                         rtn  codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_qg.weight                  m2xfp4
+blk.*.attn_q.weight                   m2xfp4
+blk.*.attn_k.weight                   m2xfp4
+blk.*.attn_v.weight                   m2xfp4
+blk.*.attn_output.weight              m2xfp4
+blk.*.ssm_inz.weight                  m2xfp4
+blk.*.ssm_out.weight                  m2xfp4
+blk.*.ffn_gate_up.weight              m2xfp4
+blk.*.ffn_down.weight                 m2xfp4
+v.*                                   cast dtype=bf16
