@@ -178,7 +178,14 @@ void DiskIO::submit(const DiskOp& op) {
     in_flight_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard lk(mu_);
-        queue_.push_back(op);
+        if (op.urgent) {
+            /* Behind the urgent ops already queued, so they keep their order. */
+            auto at = queue_.begin();
+            while (at != queue_.end() && at->urgent) ++at;
+            queue_.insert(at, op);
+        } else {
+            queue_.push_back(op);
+        }
     }
     cv_.notify_one();
 }
