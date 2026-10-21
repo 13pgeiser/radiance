@@ -26,12 +26,18 @@
  * The disk tier (--prefix-cache-spill) is a victim cache under host memory, not a third copy. An
  * entry the full host tier gives up is written to disk instead of dropped, and its host slot is
  * freed when the write lands; one read back for a returning conversation leaves the disk the
- * moment it is in host memory again. So an entry is on disk only while it is in neither VRAM nor
- * host memory, and nothing is written while host memory holds every idle conversation: the write
- * rate is the host tier's eviction rate, not the prefill rate. A full disk tier drops its least
- * valuable entries, by the same order as the host tier.
+ * moment it is in host memory again. So an entry is never on disk and in host memory at once,
+ * and nothing is written while host memory holds every idle conversation: the write rate is the
+ * host tier's eviction rate, not the prefill rate. A full disk tier drops its least valuable
+ * entries, by the same order as the host tier.
+ *
+ * The host copy of an entry still in VRAM (a clean entry) is a victim like a host-only entry: it
+ * moves to disk, and the entry, given up by VRAM later, is on disk only. Without that a host tier
+ * smaller than the cache in VRAM fills with clean copies, which nothing may drop, and then takes
+ * neither a new copy nor a read from disk. Without a disk tier a clean copy is never a victim.
  *
  *     host --(host tier full)--> disk --(a returning conversation)--> host
+ *     clean on device --(host tier full)--> clean on device, copy on disk --(memory wanted)--> disk
  *
  * A read from disk runs on DiskIO's threads while the request waits in the queue (the scheduler's
  * IPrefixCache::fetch); the restore that follows is the host tier's.
@@ -54,9 +60,9 @@
  *
  * One record, one tier, one list. If an entry sat on two tiers' LRU lists, each tier's eviction
  * would invalidate the other's references. So a key has exactly one Rec, in exactly one tier, on
- * at most that tier's list. A clean device record is on no list (the lists hold entries no longer
- * in VRAM). A Rec with a transfer outstanding is `pending` and on no list: it cannot be a victim,
- * be planned again or be erased until the engine reports the job.
+ * at most that tier's list. A clean device record is on a list only with a disk tier, where its
+ * host copy is a victim (clean_lru_). A Rec with a transfer outstanding is `pending` and on no
+ * list: it cannot be a victim, be planned again or be erased until the engine reports the job.
  */
 #pragma once
 #include "mem/diskarena.h"
@@ -174,10 +180,11 @@ public:
      * actually goes (a block a running sequence holds would free nothing), reports drops through
      * drop_commit, and re-asks about the rest itself. */
     void take_clean(std::vector<BlockHash>* out);
-    /* Host copy landed and no job out: the blocks can leave VRAM at no cost. */
+    /* An off-card copy (host, or disk once a clean copy moved down) and no job out: the blocks
+     * can leave VRAM at no cost. */
     bool droppable(const BlockHash& key) const;
-    /* The cache released the blocks; the record becomes a host record on the host list. Its
-     * snapshot stays in its store slot. */
+    /* The cache released the blocks; the record becomes a host record on the host list, or a
+     * disk record when its copy moved down. Its snapshot stays in its store slot. */
     void drop_commit(const BlockHash& key);
 
     /* ---------------- capacity ----------------
@@ -288,8 +295,9 @@ public:
         /* `host_drops` is entries the full arena gave up; `held_back` copies it did not take,
          * because every host entry was worth as much (their entries stay in VRAM only). */
         int64_t host_drops = 0, failures = 0, held_back = 0;
-        /* The disk tier: entries written down, read back, and dropped by a full disk tier.
-         * `host_drops` then counts only entries the disk could not take. */
+        /* The disk tier: entries written down (host-only ones and clean ones' copies), read
+         * back, and dropped by a full disk tier. `host_drops` then counts only entries the disk
+         * could not take. */
         int64_t to_disk = 0, from_disk = 0, disk_drops = 0;
         int64_t disk_bytes = 0;
         int64_t host_bytes = 0;
@@ -331,13 +339,14 @@ private:
         /* Host copy: on a device record it makes the record clean; on a host record it is the
          * only copy. */
         int32_t  host_slot = -1;
-        /* Disk copy: only on a disk record (or one moving to or from disk, held by the job). */
+        /* Disk copy: on a disk record (or one moving to or from disk, held by the job), and on a
+         * clean device record whose host copy moved down; never beside a host copy. */
         int32_t  disk_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
-        bool     listed  = false;   /* on host_lru_ (disk_lru_ for a disk record); `it` is valid */
+        bool     listed  = false;   /* on lru_of(*this); `it` is valid */
         std::vector<int32_t> blocks;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
@@ -431,7 +440,15 @@ private:
     HostLru host_lru_;
     /* Disk records, in the same order. */
     HostLru disk_lru_;
-    HostLru& lru_of(const Rec& r) { return r.tier == KVTier::Disk ? disk_lru_ : host_lru_; }
+    /* With a disk tier, clean device records holding a host copy, in the same order: that copy can
+     * move down to make room as a host-only entry can, and is never dropped. */
+    HostLru clean_lru_;
+    HostLru& lru_of(const Rec& r) {
+        return r.tier == KVTier::Disk ? disk_lru_ : r.tier == KVTier::Host ? host_lru_ : clean_lru_;
+    }
+    /* The list whose head is the least valuable victim, host-only or clean; null when both are
+     * empty. */
+    HostLru* least_list();
     /* Work queues in arrival order. Each key appears at most once (the Rec's flag says so); a
      * key whose record changed is skipped when reached rather than searched for. */
     std::deque<BlockHash> wb_q_;       /* records wanting a host copy */

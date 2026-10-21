@@ -107,6 +107,7 @@ void IdleTiers::reset() {
     roots_.clear();
     host_lru_.clear();
     disk_lru_.clear();
+    clean_lru_.clear();
     demoting_ = 0;
     wb_q_.clear();
     clean_q_.clear();
@@ -127,9 +128,7 @@ void IdleTiers::unlist(Rec& r) {
     r.listed = false;
 }
 
-/* Host records only: device records, clean or not, are ordered by the prefix cache's LRU (see the
- * one-record rule in the header). */
-/* A use: stamps the record and moves a listed (host) one to the back of its list. */
+/* A use: stamps the record and moves a listed one to the back of its list. */
 void IdleTiers::touch(const BlockHash& key, Rec& r, uint64_t now_ns) {
     r.used_ns = now_ns;
     if (r.listed) {
@@ -138,8 +137,11 @@ void IdleTiers::touch(const BlockHash& key, Rec& r, uint64_t now_ns) {
     }
 }
 
+/* Off-device records, and clean device records whose host copy a disk tier could take. Other
+ * device records are ordered by the prefix cache's LRU (see the one-record rule in the header). */
 void IdleTiers::relist(const BlockHash& key, Rec& r) {
-    if (r.pending || r.tier == KVTier::Device || r.listed) return;
+    if (r.pending || r.listed) return;
+    if (r.tier == KVTier::Device && (r.host_slot < 0 || !disk_on())) return;
     HostLru& l = lru_of(r);
     r.it = l.emplace_hint(l.end(), LruKey{ r.used_ns, r.depth }, key);
     r.listed = true;
@@ -147,7 +149,8 @@ void IdleTiers::relist(const BlockHash& key, Rec& r) {
 
 bool IdleTiers::wants_copy(const Rec& r) const {
     if (r.pending || r.doomed) return false;
-    return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.blocks.empty();
+    return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && r.disk_slot < 0 &&
+           !r.blocks.empty();
 }
 
 void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
@@ -389,7 +392,13 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
               [&less](const auto& a, const auto& b) { return less(b.first, a.first); });
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
-    auto victim = host_lru_.begin();
+    /* Victims in value order across the host-only and clean lists: two cursors, the lesser
+     * head first. */
+    auto hv = host_lru_.begin();
+    auto cv = clean_lru_.begin();
+    const auto host_first = [&] {
+        return hv != host_lru_.end() && (cv == clean_lru_.end() || !less(cv->first, hv->first));
+    };
     /* Entries on their way to disk are off the list but give their slots back when the write
      * lands. Each one is room a refused copy can wait for: without counting them, a host tier
      * whose victims are all still being written would hold back every copy of a conversation
@@ -400,11 +409,12 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
      * disk keeps the rest (plan() still drops none worth more than the copy). A conversation a
      * request is reading back is not displaced (may_move_down). */
     for (const auto& kv : by_value) {
-        if (victim != host_lru_.end() &&
-            (less(victim->first, kv.first) || may_move_down(victim->first))) {
+        const LruKey* victim = host_first() ? &hv->first
+                             : cv != clean_lru_.end() ? &cv->first : nullptr;
+        if (victim && (less(*victim, kv.first) || may_move_down(*victim))) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
-            ++victim;
+            if (host_first()) ++hv; else ++cv;
         } else if (landing > 0) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
@@ -453,7 +463,8 @@ bool IdleTiers::droppable(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
-    return !r.pending && !r.doomed && r.tier == KVTier::Device && r.host_slot >= 0;
+    return !r.pending && !r.doomed && r.tier == KVTier::Device &&
+           (r.host_slot >= 0 || r.disk_slot >= 0);
 }
 
 void IdleTiers::drop_commit(const BlockHash& key) {
@@ -462,7 +473,9 @@ void IdleTiers::drop_commit(const BlockHash& key) {
     if (it == recs_.end()) return;
     Rec& r = it->second;
     if (r.tier != KVTier::Device) return;
-    r.tier = KVTier::Host;
+    /* Off the clean list before the tier changes, since the tier names the list. */
+    unlist(r);
+    r.tier = r.host_slot >= 0 ? KVTier::Host : KVTier::Disk;
     ++stats_.dropped;
     wb_stuck_ = false;       /* a host record is what a capacity drop takes */
     relist(key, r);
@@ -483,16 +496,19 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     const LruOrder less;
     std::sort(room_.begin(), room_.end(), [&less](const LruKey& a, const LruKey& b) { return less(b, a); });
     const int64_t want = std::min<int64_t>((int64_t)room_.size() - demoting_, budget);
-    for (int64_t k = 0; k < want && !host_lru_.empty();) {
-        const bool worth_less = less(host_lru_.begin()->first, room_[(size_t)k]);
-        if (!worth_less && !may_move_down(host_lru_.begin()->first)) break;
-        auto ri = recs_.find(host_lru_.begin()->second);
-        if (ri == recs_.end()) { host_lru_.erase(host_lru_.begin()); continue; }
+    for (int64_t k = 0; k < want;) {
+        HostLru* l = least_list();
+        if (!l) break;
+        const bool worth_less = less(l->begin()->first, room_[(size_t)k]);
+        if (!worth_less && !may_move_down(l->begin()->first)) break;
+        auto ri = recs_.find(l->begin()->second);
+        if (ri == recs_.end()) { l->erase(l->begin()); continue; }
         Rec& r = ri->second;
         /* Down to disk when it has a slot for an entry worth this much, else dropped, and only
-         * one worth less than the copy is dropped. */
+         * one worth less than the copy is dropped. A clean entry's copy is never dropped: its
+         * entry, still in VRAM, would only ask for another. */
         const int32_t disk_slot = disk_on() ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
-        if (!worth_less && disk_slot < 0) break;
+        if (disk_slot < 0 && (!worth_less || r.tier == KVTier::Device)) break;
         TierJob j;
         j.key = ri->first;
         j.host_slot = r.host_slot;
@@ -506,6 +522,13 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
         ++k;
     }
     room_.clear();
+}
+
+IdleTiers::HostLru* IdleTiers::least_list() {
+    const LruOrder less;
+    if (host_lru_.empty()) return clean_lru_.empty() ? nullptr : &clean_lru_;
+    if (clean_lru_.empty()) return &host_lru_;
+    return less(clean_lru_.begin()->first, host_lru_.begin()->first) ? &clean_lru_ : &host_lru_;
 }
 
 int32_t IdleTiers::disk_slot_for(const LruKey& v) {
@@ -651,6 +674,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 /* A request is about to hit it. */
                 if (now_ns) r.used_ns = now_ns;
                 ++stats_.promoted;
+                relist(job.key, r);
                 queue_clean(job.key, r);
                 return;
             }
@@ -676,16 +700,19 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
         case TierJob::Kind::ToDisk:
             if (ok) {
-                /* On disk only from here: the host slot goes back to the copies waiting for it. */
+                /* Off host memory from here: the host slot goes back to the copies waiting for
+                 * it. A clean entry stays in VRAM with its copy on disk. */
                 free_host(r);
-                r.tier = KVTier::Disk;
+                if (r.tier != KVTier::Device) r.tier = KVTier::Disk;
                 r.disk_slot = job.disk_slot;
                 ++stats_.to_disk;
                 relist(job.key, r);
                 return;
             }
-            /* The write failed: the entry was leaving host memory anyway, so it is dropped. */
             disk_.free(job.disk_slot);
+            /* A clean entry keeps its host copy. */
+            if (r.tier == KVTier::Device) { relist(job.key, r); return; }
+            /* The write failed: the entry was leaving host memory anyway, so it is dropped. */
             ++stats_.host_drops;
             lose(it);
             return;
