@@ -6371,6 +6371,117 @@ TEST(qwen35_fp8_dflash2_head_128_drafter_declares_no_prologue_fold) {
     CHECK_EQ(count_op(b, "add_rmsnorm"), 2 * 2);
 }
 
+/* ===================== qwen4exp: Flash-Next's DFlash2 drafter ===================== */
+
+namespace {
+
+/* The drafter's keys over the Flash-Next fixture, the incoai checkpoint's contract at the test
+ * geometry: two draft layers over the trunk's eight, three taps, block 8. */
+MetaKV with_qwen4exp_dflash2(MetaKV k) {
+    k.set("draft.architectures", "DFlash2DraftModel")
+     .set("draft.num_hidden_layers", "2")
+     .set("draft.head_dim", "128")
+     .set("draft.num_attention_heads", "32")
+     .set("draft.num_key_value_heads", "8")
+     .set("draft.intermediate_size", "2048")
+     .set("draft.rms_norm_eps", "1e-06")
+     .set("draft.rope_theta", "10000")
+     .set("draft.vocab_size", "248320")
+     .set("draft.use_sliding_window", "1")
+     .set("draft.sliding_window", "2048")
+     .set("draft.is_causal", "0")
+     .set("draft.dflash_config.target_layer_ids", "1 4 7")
+     .set("draft.dflash_config.block_size", "8")
+     .set("draft.dflash_config.mask_token_id", "248077")
+     .set("draft.dflash_config.selector_rank", "64")
+     .set("draft.dflash_config.selector_top_k", "8")
+     .set("draft.dflash_config.conv_kernel_size", "2")
+     .set("draft.dflash_config.conv_group_size", "16");
+    return k;
+}
+
+}  /* namespace */
+
+TEST(qwen4exp_fp8_dflash2_drafter_takes_a_power_of_two_block) {
+    MetaKV mk = with_qwen4exp_dflash2(MetaKV(qwen4exp_meta()));
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+        CHECK_EQ(b.drafter_name, std::string("dflash2"));
+        CHECK_EQ(b.drafter.depth, 7);
+        CHECK_EQ(b.drafter.block, 8);
+        CHECK_EQ(b.drafter.mask_token, 248077);
+        CHECK(find_b(b, "mtp_hin") == nullptr);      /* no MTP head beside it */
+        CHECK(noted(b, "the DFlash2 drafter replaces the 1-layer MTP head"));
+        /* The taps: three hc-mean ops into one concat buffer. */
+        CHECK_EQ(qwen4exp_fp8::g_model[0].n_taps, 3);
+        CHECK(qwen4exp_fp8::g_model[0].tap_layer[0] == 1 &&
+              qwen4exp_fp8::g_model[0].tap_layer[1] == 4 &&
+              qwen4exp_fp8::g_model[0].tap_layer[2] == 7);
+        const RecBuf* src = find_b(b, "dflash_src");
+        REQUIRE(src != nullptr);
+        CHECK_EQ(src->d.shape[1], 3 * 2560);
+        int mean_ops = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "mhc_contract") {
+                ++mean_ops;
+                CHECK_EQ(pint(&o, "hc"), 4);
+                CHECK_EQ(pint(&o, "n"), 2560);
+                CHECK(in(o.writes, (rad_buf)buf_named(b, "dflash_src")));
+            }
+        CHECK_EQ(mean_ops, 1);
+        /* The drafter's layers follow the trunk's in its own group. */
+        std::set<int> drafted;
+        for (const auto& [layer, g] : b.binds)
+            if (g == (rad_kvgroup)b.kv_groups.size()) drafted.insert(layer);
+        CHECK(drafted == (std::set<int>{ 8, 9 }));
+    }
+    {   /* Six drafts make a block of seven, which the convolution cannot mask. */
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 6);
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* Another power of two runs, with a note that it was trained at 8. */
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 15);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(b.drafter.block, 16);
+        CHECK(noted(b, "DFlash2 was trained at block_size 8"));
+    }
+    {   /* The probe fixes the depth at the trained block, so the engine asks for 7. */
+        RadArchProbe p{};
+        CHECK_OK(qwen4exp_fp8::probe(mk.meta(), &p));
+        CHECK_EQ(p.draft_depth, 7);
+        CHECK_EQ(p.draft_depth_fixed, 1);
+    }
+}
+
+/* The block drafter's engine step (verify, context pass, query pass) lints clean at one and two
+ * ranks -- the taps issued in both trunk paths, serial and pipelined, included. */
+TEST(qwen4exp_fp8_steps_lint_clean_with_a_dflash2_drafter) {
+    MetaKV mk = with_qwen4exp_dflash2(MetaKV(qwen4exp_meta()));
+    lint_qwen35_fp8_family(qwen4exp_fp8::declare, qwen4exp_fp8::step, mk.meta(), 7, true, 8);
+}
+
+/* Without the drafter's keys nothing changes: no taps, and the checkpoint's own MTP head exactly
+ * as before the port. */
+TEST(qwen4exp_fp8_without_draft_keys_declares_its_mtp_head_as_before) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK_EQ(qwen4exp_fp8::g_model[0].n_taps, 0);
+    CHECK_EQ(qwen4exp_fp8::g_model[0].have_df, false);
+    CHECK(find_b(b, "dflash_src") == nullptr);
+    CHECK_EQ(count_op(b, "mhc_contract"), 0);
+    CHECK(find_b(b, "mtp_hin") != nullptr);
+    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+    CHECK_EQ(b.drafter_name, std::string("mtp"));
+}
+
 /* =============================== gemma3: TranslateGemma 27B's trunk =========================== */
 
 namespace {

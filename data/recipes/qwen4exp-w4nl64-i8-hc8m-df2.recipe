@@ -1,0 +1,94 @@
+# qwen4exp-w4nl64-i8-hc8m-df2.recipe -- Qwen3.8-Flash-Next exactly as
+# qwen4exp-w4nl64-i8-hc8m.recipe serves it, with the DFlash2 drafter
+# (incoai/Qwen3.8-Flash-Next-DFlash2) merged in.
+#
+#   rad-convert <Qwen3.8-Flash-Next checkpoint> \
+#       --draft-model <Qwen3.8-Flash-Next-DFlash2 checkpoint> \
+#       --recipe data/recipes/qwen4exp-w4nl64-i8-hc8m-df2.recipe \
+#       --reuse w4nl64-i8lm.rad -o w4nl64-i8lm-df2.rad
+#
+# Every trunk rule below is that recipe's, unchanged, so a conversion with --reuse copies the
+# whole trunk from an existing w4nl64-i8lm.rad container and converts only the drafter's weights,
+# which arrive from --draft-model under the `draft.` prefix. What the recipe adds, the
+# q38-27b-fp8-df2.recipe's shape:
+#
+#   - the drafter's linears, OCP-MXFP4 from its bf16 release: the drafter is read whole on every
+#     decode step, and a draft is verified, so its precision can move acceptance and never an
+#     emitted token
+#   - the drafter's 2-bit copy of the target's head (u2 codes, an f16 scale and a u8 zero a group
+#     of 128, least-squares clip search), read by its draft pass only; the engine rescores its top
+#     32 against the target's int8 head
+#
+# The drafter's selector projection, codebooks and convolution weights stay bf16, as do its norms.
+
+# ---- everything below is qwen4exp-w4nl64-i8-hc8m.recipe, unchanged -------------------------
+
+# The protected experts, from a 1M-token recording of the bf16 model on the calibration corpus:
+# an expert whose share of its layer's down-input energy is at least 3% and at least three times its
+# share of the routing, and on each rank's half of the layer an even count -- the four-bit GEMM takes
+# the rest as two equal tables by parity -- by adding that half's next most energetic expert
+# (407/496, 350/292, 290/392 and 445,143/399,122 below). Layer 47's expert 445 alone carries 64% of
+# its layer's down-input energy from 0.4% of the routing.
+blk.34.ffn_*_exps.407.weight         cast dtype=bf16
+blk.34.ffn_*_exps.496.weight         cast dtype=bf16
+blk.44.ffn_*_exps.292.weight         cast dtype=bf16
+blk.44.ffn_*_exps.350.weight         cast dtype=bf16
+blk.46.ffn_*_exps.290.weight         cast dtype=bf16
+blk.46.ffn_*_exps.392.weight         cast dtype=bf16
+blk.47.ffn_*_exps.122.weight         cast dtype=bf16
+blk.47.ffn_*_exps.143.weight         cast dtype=bf16
+blk.47.ffn_*_exps.399.weight         cast dtype=bf16
+blk.47.ffn_*_exps.445.weight         cast dtype=bf16
+
+# Every other routed expert, trunk and MTP layer alike: u4 codes into the w4nl table, rotated by
+# the 128-wide Hadamard, an E4M3 scale a group of 64 under the fixed 2^-13 searched for least error
+# as stored, the codes chosen by GPTQ against $CALIB and then swept three times by coordinate
+# descent. The experts' scales sit between 2^-15 and 2^-10.6, inside E4M3's normal range under
+# 2^-13 with four binades either side; one past its top would be held there and said on stderr.
+# The MTP layer has no recording and is rounded to nearest, which libquant says on stderr.
+blk.*.ffn_*_exps.*.weight            gptq table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search cd=3 calib=$CALIB
+
+# Every connection's two mixing matrices -- the 96 trunk connections, the final mixer and the MTP
+# head's three -- as E4M3 rows with an f32 scale a group of each row. A 128x128 block cannot cover
+# them: lowrank is 320, 2.5 blocks. Down is [320, 10240] and takes a scale every 128 columns; up is
+# [10240, 320] and takes four scales a row, 80 columns each.
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=80 scale=f32
+
+# The MTP head's fc_hidden and fc_embedding, the same rows. They only ever change the drafts.
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+# The trunk's block linears as int8, a scale per 128 columns of a row searched for least error.
+# The QSA indexer's projection is not one of them: its top-k is a hard choice between blocks, and
+# keeping it as the checkpoint holds it costs 20 MB.
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The lm_head, int8 with a bf16 scale a row per 128 columns (logits_gemm_i8): at E4M3 it costs
+# ~0.6 points of top-1 on its own.
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The n-gram table at one fixed E4M3 scale; qwen4exp-w4.recipe says where the value comes from.
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=1.99317932128906e-4
+
+# The MTP head's 2-bit draft head.
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
+
+# ---- what this recipe adds: the DFlash2 drafter --------------------------------------------
+
+dflash.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+
+dflash.fc.weight                     rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_q.weight           rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_k.weight           rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_v.weight           rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_output.weight      rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_gate_up.weight      rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_down.weight         rtn  codes=fp4_e2m1 group=32 scale=e8m0
