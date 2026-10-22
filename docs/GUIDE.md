@@ -1251,18 +1251,26 @@ stays below seven eighths full writes nothing.
 > **Warning: the disk tier wears the drive.** A server whose conversations outgrow host memory
 > writes KV to the drive for as long as that lasts, about 25 KB a token for a 27B model at `fp8_v4`
 > (a 64K-token conversation is 1.6 GB). The write-through disk tier of radiance 1.0–1.1 wrote every
-> host copy and wore consumer drives out within weeks. This tier writes only what is used again and
-> never more than its daily budget, but every byte still counts against the drive's rated endurance.
-> Prefer a drive you can replace over the system drive, and watch its SMART `Percentage Used`.
+> host copy and wore consumer drives out within weeks. This tier is off by default, writes only
+> conversations that came back after a pause and never more than its daily budget, but every byte
+> still counts against the drive's rated endurance. At every start the log states the most the
+> configuration can write (a day, in any 24 hours, over five years) and what share of a consumer
+> drive's rated endurance that is. Prefer a drive you can replace over the system drive, and watch
+> its SMART `Percentage Used`.
 
-- **Only what is used again goes down:** an entry a later lookup hit, or one lost before and made
-  again (a ghost list of as many keys as the disk holds remembers what was lost), in a conversation
-  of at least `--prefix-cache-spill-min-tokens` tokens. Anything else the full host tier gives up is
-  dropped as with no disk tier (`moved.cold_drops`). An input-heavy
-  workload of one-off prompts, however fast it passes through host memory, then writes nothing: the
-  tier writes at the rate conversations come back, not at the prefill rate. A conversation's newest
-  turn, not yet hit, is dropped and computed again when it returns. Snapshots go down only if their
-  position was hit.
+- **Only conversations that resumed go down:** a use at least `--prefix-cache-spill-resume-secs`
+  (default 300) after the one before is a resume, the conversation stopped and came back. An entry
+  goes to disk once it has `--prefix-cache-spill-resumes` (default 1) of them, in host memory or
+  after it was lost and made again (a ghost list of as many keys as the disk holds remembers what
+  was lost, with its last use and resumes), in a conversation of at least
+  `--prefix-cache-spill-min-tokens` tokens. Anything else the full host tier gives up is dropped as
+  with no disk tier (`moved.cold_drops`).
+  - Being hit is not enough: an agent's session hits its chain on every turn, a few seconds apart,
+    and never resumes; once it ends, its KV is dropped without a write.
+  - One-off prompts write nothing either, however fast they pass through host memory: the tier
+    writes at the rate conversations come back after a pause, not at the prefill rate.
+  - A conversation's newest turn, not yet resumed, is dropped and computed again when it returns.
+    Snapshots go down only if their position resumed.
 - **Short conversations stay off the disk:** below `--prefix-cache-spill-min-tokens` (default 4096)
   computing a conversation again costs about as little as reading it back. As the write budget
   drains, the length it takes grows with the full budget over what is left: at half the budget twice
@@ -1333,6 +1341,10 @@ radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/
 - `--prefix-cache-spill-min-tokens N`: the shortest conversation written (default 4096; 0 to 65536,
   and at most a quarter of `--max-model-len`, above which every conversation saves far more than it
   costs). **Lowering it writes more short conversations for little saved compute.**
+- `--prefix-cache-spill-resume-secs S`: the pause after which a conversation's next use is a resume
+  (default 300; 60 to 86400). **Shortening it writes busy sessions that may never come back.**
+- `--prefix-cache-spill-resumes N`: resumes before a conversation's KV may go to disk (default 1;
+  1 to 16). Higher writes less, and only for conversations that keep coming back.
 
 `/sessions` counts entries in `moved.to_disk`, `moved.from_disk`, `moved.disk_drops`,
 `moved.cold_drops` and `moved.disk_kept`, the bytes
@@ -1742,10 +1754,12 @@ The published vector, its JSON and the llama.cpp patches it was built against ar
 |---|---|---|
 | `--prefix-cache-mib N` | 0 (off) | copy finished conversations' KV to host memory, up to N MiB (§4.8) |
 | `--prefix-cache-ttl S` | 3600 | seconds an unused conversation is kept, in VRAM or host memory; `0` never expires |
-| `--prefix-cache-spill DIR` | off | move what the full host tier gives up and was used again to a file under DIR (§4.8). **Wears the drive** |
+| `--prefix-cache-spill DIR` | off | move what the full host tier gives up, of conversations that resumed after a pause, to a file under DIR (§4.8). **Wears the drive** |
 | `--prefix-cache-spill-mib N` | 0 (off) | the disk tier's size for attention blocks |
 | `--prefix-cache-spill-snapshots N` | `--checkpoint-slots` | linear-state snapshots the disk tier holds; `0` none |
 | `--prefix-cache-spill-min-tokens N` | 4096 | shortest conversation the disk tier writes, 0 to 65536 and at most a quarter of `--max-model-len`. **Lower writes more for less** |
+| `--prefix-cache-spill-resume-secs S` | 300 | pause after which a conversation's next use is a resume; only resumed conversations go to disk, 60 to 86400. **Shorter writes busy sessions** |
+| `--prefix-cache-spill-resumes N` | 1 | resumes before a conversation's KV may go to disk, 1 to 16 |
 | `--prefix-cache-spill-max-gb-per-day N` | 0 (a tenth of the file system) | GB both disk tier files may write a day, at most three tenths of the file system; past it the full host tier drops. **Raising it spends the drive's life faster** |
 
 **Placement and state**
