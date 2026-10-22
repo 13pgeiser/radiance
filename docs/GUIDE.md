@@ -1245,9 +1245,8 @@ window per rank.
 
 **Disk tier.** With `--prefix-cache-spill DIR`, what the full host tier gives up moves to a file
 under DIR instead of being dropped, and comes back when its conversation returns. The disk is a
-victim cache, not a third copy: an entry is written only when host memory gives it up and leaves the
-disk the moment it is read back, so nothing is on disk and in host memory at once, and a server whose
-host tier stays below seven eighths full writes nothing.
+victim cache: an entry is written only when host memory gives it up, and a server whose host tier
+stays below seven eighths full writes nothing.
 
 > **Warning: the disk tier wears the drive.** A server whose conversations outgrow host memory
 > writes KV to the drive for as long as that lasts, about 25 KB a token for a 27B model at `fp8_v4`
@@ -1257,12 +1256,23 @@ host tier stays below seven eighths full writes nothing.
 > Prefer a drive you can replace over the system drive, and watch its SMART `Percentage Used`.
 
 - **Only what is used again goes down:** an entry a later lookup hit, or one lost before and made
-  again (a ghost list of as many keys as the disk holds remembers what was lost). Anything else the
-  full host tier gives up is dropped as with no disk tier (`moved.cold_drops`). An input-heavy
+  again (a ghost list of as many keys as the disk holds remembers what was lost), in a conversation
+  of at least `--prefix-cache-spill-min-tokens` tokens. Anything else the full host tier gives up is
+  dropped as with no disk tier (`moved.cold_drops`). An input-heavy
   workload of one-off prompts, however fast it passes through host memory, then writes nothing: the
   tier writes at the rate conversations come back, not at the prefill rate. A conversation's newest
-  turn, not yet hit, is dropped and computed again when it returns. Snapshots follow the same rule:
-  one goes down only if its position was hit.
+  turn, not yet hit, is dropped and computed again when it returns. Snapshots go down only if their
+  position was hit.
+- **Short conversations stay off the disk:** below `--prefix-cache-spill-min-tokens` (default 4096)
+  computing a conversation again costs about as little as reading it back. As the write budget
+  drains, the length it takes grows with the full budget over what is left: at half the budget twice
+  the minimum, at a quarter four times. The last of the budget goes to the longest conversations,
+  which save the most compute per byte written (on 2× R9700 with a 27B model about 8 s per GB at
+  25K tokens, 13 s at 200K).
+- **Written once, not once a turn:** a block never changes, so an entry read back keeps its disk
+  copy and leaves host memory again without a write (`moved.disk_kept`). A conversation that comes
+  back turn after turn is written once. Such a copy sits beside one in host memory and is reclaimed
+  only with its entry, so these copies take at most the host tier's size on disk.
 - **What moves down:** such host-only entries, least recently used first, and the host copies of
   such entries still in VRAM. A host tier smaller than the cache in VRAM otherwise fills with such copies, which
   nothing may drop, and then takes neither a new copy nor a read from disk. Such an entry is in VRAM
@@ -1298,9 +1308,11 @@ host tier stays below seven eighths full writes nothing.
     warranty (600 TBW for 1 TB over five years), QLC for less. The default spends at most a third of
     that rating, the ceiling all of it. The file system's size stands in for the drive's.
 - **The host tier must hold one whole conversation:** `--prefix-cache-mib` below one
-  `--max-model-len` conversation refuses to start with the disk tier. Every finished turn is copied
-  to host memory, so a smaller host tier would give up the start of a long turn while the rest is
-  still being copied, and every long turn would pass through to disk.
+  `--max-model-len` conversation refuses to start with the disk tier. A conversation read back from
+  disk passes through host memory, and its next turn's copies come back there; a smaller host tier
+  gives up its start while the rest still arrives, so a long conversation would be written again on
+  every turn. One full conversation, not `--max-model-len` over `--max-num-seqs`: a single sequence
+  may reach the full length.
 
 ```sh
 radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/radiance \
@@ -1318,9 +1330,12 @@ radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/
 - `--prefix-cache-spill-max-gb-per-day N`: GB (10⁹ bytes) both files may write a day; `0`
   (default) is a tenth of the file system, at most three tenths. **Raising it spends the drive's
   life faster:** check its TBW rating first.
+- `--prefix-cache-spill-min-tokens N`: the shortest conversation written (default 4096; 0 to 65536,
+  and at most a quarter of `--max-model-len`, above which every conversation saves far more than it
+  costs). **Lowering it writes more short conversations for little saved compute.**
 
-`/sessions` counts entries in `moved.to_disk`, `moved.from_disk`, `moved.disk_drops` and
-`moved.cold_drops`, the bytes
+`/sessions` counts entries in `moved.to_disk`, `moved.from_disk`, `moved.disk_drops`,
+`moved.cold_drops` and `moved.disk_kept`, the bytes
 both files were given to write in `moved.disk_written_bytes`, the budget and what is left of it in
 `occupancy.disk_write_per_day` and `occupancy.disk_write_left`, and snapshots in `linear.moved`.
 `/metrics` has `radiance:prefix_cache_spill_written_bytes_total` and
@@ -1730,6 +1745,7 @@ The published vector, its JSON and the llama.cpp patches it was built against ar
 | `--prefix-cache-spill DIR` | off | move what the full host tier gives up and was used again to a file under DIR (§4.8). **Wears the drive** |
 | `--prefix-cache-spill-mib N` | 0 (off) | the disk tier's size for attention blocks |
 | `--prefix-cache-spill-snapshots N` | `--checkpoint-slots` | linear-state snapshots the disk tier holds; `0` none |
+| `--prefix-cache-spill-min-tokens N` | 4096 | shortest conversation the disk tier writes, 0 to 65536 and at most a quarter of `--max-model-len`. **Lower writes more for less** |
 | `--prefix-cache-spill-max-gb-per-day N` | 0 (a tenth of the file system) | GB both disk tier files may write a day, at most three tenths of the file system; past it the full host tier drops. **Raising it spends the drive's life faster** |
 
 **Placement and state**
