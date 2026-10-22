@@ -3937,6 +3937,96 @@ TEST(a_full_disk_tier_drops_its_least_valuable_entry) {
     CHECK_EQ(t.disk_entries(), 1ll);
 }
 
+TEST(the_write_budget_pays_a_days_bytes_and_refills_over_the_day) {
+    WriteBudget b;
+    const uint64_t DAY = 86400ull * SEC;
+    b.set_per_day(1000, 0);
+    CHECK(b.take(600, 0));
+    CHECK(!b.can(600, 0));
+    CHECK(!b.take(600, 0));             /* refused, not charged */
+    CHECK_EQ(b.left(0), 400ll);
+    CHECK_EQ(b.written(), 600ll);
+    CHECK(b.take(600, DAY / 4));        /* a quarter day refilled 250 */
+    CHECK_EQ(b.left(DAY / 4), 50ll);
+    CHECK_EQ(b.left(10 * DAY), 1000ll); /* never more than a day's worth */
+
+    WriteBudget u;                      /* unlimited: counts only */
+    u.set_per_day(0, 0);
+    CHECK(u.take(1ll << 40, 0));
+    CHECK(u.can(1ll << 40, 0));
+    CHECK_EQ(u.left(0), 0ll);
+    CHECK_EQ(u.written(), 1ll << 40);
+}
+
+TEST(a_spent_write_budget_drops_on_host_and_keeps_what_is_on_disk) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
+    c.disk_write_per_day = 1024;                /* one slot's write; refills ~12 mB/s */
+    CHECK_OK(t.configure(c));
+    REQUIRE(t.disk_on());
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
+    two_on_host(t);
+    t.note_used(bh(3), {13}, 3 * SEC);
+    t.note_used(bh(4), {14}, 4 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 2u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    /* The disk has room, the budget paid for one write only. */
+    CHECK(jobs[1].kind == TierJob::Kind::DropHost);
+    for (TierJob& j : jobs) t.report(j, true);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    REQUIRE_EQ(lost.size(), 1u);
+    CHECK(lost[0] == bh(2));
+    IdleTiers::Stats s = t.stats();
+    CHECK_EQ(s.disk_written_bytes, 1024ll);
+    CHECK_EQ(s.disk_write_per_day, 1024ll);
+    CHECK(s.disk_write_left < 1024);
+
+    /* A newer entry later: the spent budget takes nothing off the disk for it. */
+    copy_now(t);
+    CHECK(drop_now(t, bh(3)));
+    CHECK(drop_now(t, bh(4)));
+    t.note_used(bh(5), {15}, 5 * SEC);
+    copy_now(t);
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    t.report(jobs[0], true);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    CHECK_EQ(t.stats().disk_drops, 0ll);
+    CHECK_EQ(t.stats().disk_written_bytes, 1024ll);
+}
+
+TEST(the_disk_tier_needs_a_host_tier_that_holds_one_conversation) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(4096, 4096, 1024, d.path);   /* four host entries */
+    c.block_tokens = 16;
+    c.min_host_tokens = 65;                                         /* five entries' worth */
+    CHECK_EQ(t.configure(c), RAD_E_INVAL);
+    CHECK(!t.host_on());
+    CHECK(!t.disk_on());
+
+    c.min_host_tokens = 64;
+    IdleTiers ok;
+    CHECK_OK(ok.configure(c));
+    CHECK(ok.disk_on());
+
+    /* Without a disk tier a small host tier is fine. */
+    IdleTiers small;
+    c.disk_cap_bytes = 0;
+    c.min_host_tokens = 1 << 20;
+    CHECK_OK(small.configure(c));
+    CHECK(small.host_on());
+}
+
 TEST(a_failed_disk_transfer_drops_the_entry_and_its_slots) {
     DiskDir d;
     REQUIRE(!d.path.empty());

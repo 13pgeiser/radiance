@@ -915,6 +915,9 @@ void PrefixCache::plan_ckpt_spill(int64_t low_water, std::vector<CkMove>* out) {
             if (victim == ck_by_prefix_.end() || c.used < victim->second.used) victim = it;
         }
         if (victim == ck_by_prefix_.end()) return;
+        /* A spent write budget: the store retires as with no disk, and nothing on disk goes
+         * for a write that cannot happen. */
+        if (!ck_disk_->can_write()) return;
         int32_t d = ck_disk_->alloc();
         if (d < 0) {
             /* Full: the least recently used snapshot on disk goes, if it is older. */

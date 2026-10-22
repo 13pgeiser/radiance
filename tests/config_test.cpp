@@ -433,6 +433,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-spill", { "/var/cache/r" } }, { "--prefix-cache-spill-mib", { "1024" } },
         { "--prefix-cache-spill-snapshots", { "16" } },
+        { "--prefix-cache-spill-max-gb-per-day", { "200" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },

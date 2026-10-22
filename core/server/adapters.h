@@ -222,6 +222,9 @@ public:
         c.host_on = tiers_->host_on();
         c.to_disk = s.to_disk; c.from_disk = s.from_disk; c.disk_drops = s.disk_drops;
         c.disk_bytes = s.disk_bytes;
+        c.disk_written_bytes = s.disk_written_bytes;
+        c.disk_write_per_day = s.disk_write_per_day;
+        c.disk_write_left = s.disk_write_left;
         c.disk_on = tiers_->disk_on();
         return c;
     }
@@ -300,7 +303,13 @@ public:
     /* Both read the copy the engine thread publishes (Scheduler::publish), never the
      * scheduler's live state: every caller is an observer. */
     SchedMetrics metrics() const override {
-        return bridge_metrics(s_->observed_metrics());
+        SchedMetrics o = bridge_metrics(s_->observed_metrics());
+        if (tiers_ && tiers_->disk_on()) {
+            const IdleTiers::Stats st = tiers_->stats();
+            o.prefix_disk_written_bytes = st.disk_written_bytes;
+            o.prefix_disk_write_left = st.disk_write_left;
+        }
+        return o;
     }
 
 private:

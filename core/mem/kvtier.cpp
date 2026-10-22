@@ -35,8 +35,27 @@ int IdleTiers::configure(const Config& c) {
         cfg_.host_cap_bytes = 0;
     }
 
-    /* The disk tier sits under the host tier and takes only what it gives up, so it needs one. */
+    /* The disk tier sits under the host tier and takes only what it gives up, so it needs one, and
+     * one that holds a whole conversation. A smaller host tier gives up the start of a
+     * conversation while its own turn is still being copied out, so every long turn would pass
+     * through it to disk: the write-through the victim cache exists to avoid. */
+    if (host_on() && cfg_.disk_cap_bytes > 0 && cfg_.min_host_tokens > 0 && cfg_.block_tokens > 0 &&
+        arena_.capacity() * cfg_.block_tokens < cfg_.min_host_tokens) {
+        const int64_t need = (cfg_.min_host_tokens + cfg_.block_tokens - 1) / cfg_.block_tokens *
+                             cfg_.entry_bytes;
+        RAD_ERR("kv tiers: --prefix-cache-spill needs a host tier that holds one --max-model-len "
+                "conversation (%lld tokens); --prefix-cache-mib holds %lld. Give it at least %lld "
+                "MiB, or leave the disk tier off",
+                (long long)cfg_.min_host_tokens, (long long)(arena_.capacity() * cfg_.block_tokens),
+                (long long)(need / (1 << 20) + 1));
+        arena_.close();
+        cfg_.host_cap_bytes = 0;
+        return RAD_E_INVAL;
+    }
     if (host_on() && cfg_.disk_cap_bytes > 0 && !cfg_.disk_dir.empty()) {
+        budget_.set_per_day(cfg_.disk_write_per_day, rad_mono_ns());
+        disk_.set_budget(&budget_);
+        ck_disk_.set_budget(&budget_);
         if (disk_.open(cfg_.disk_dir, "kv-blocks", cfg_.entry_bytes, cfg_.disk_cap_bytes) != RAD_OK) {
             RAD_WARN("kv tiers: the disk tier is off; an entry the full host tier gives up is "
                      "dropped");
@@ -83,6 +102,14 @@ int IdleTiers::configure(const Config& c) {
                           cfg_.disk_dir.c_str(), humanb(disk_.cap_bytes()).c_str(),
                           (long long)(disk_.capacity() * cfg_.block_tokens),
                           disk_.direct() ? "O_DIRECT" : "through the page cache");
+            report_ += buf;
+            std::snprintf(buf, sizeof buf,
+                          cfg_.disk_write_per_day > 0
+                              ? "\nkv tiers: the disk tier writes at most %s a day (both files); "
+                                "past that an entry the full host tier gives up is dropped"
+                              : "\nkv tiers: the disk tier's writes are not limited%s "
+                                "(--prefix-cache-spill-max-gb-per-day)",
+                          cfg_.disk_write_per_day > 0 ? humanb(cfg_.disk_write_per_day).c_str() : "");
             report_ += buf;
             if (ck_disk_.enabled()) {
                 std::snprintf(buf, sizeof buf,
@@ -268,6 +295,9 @@ IdleTiers::Stats IdleTiers::stats() const {
     /* Derived from the arena, clean copies included, so no separate counter can drift. */
     s.host_bytes = arena_.used_slots() * cfg_.entry_bytes;
     s.disk_bytes = disk_.used_slots() * cfg_.entry_bytes;
+    s.disk_written_bytes = budget_.written();
+    s.disk_write_per_day = budget_.per_day();
+    s.disk_write_left = budget_.left(rad_mono_ns());
     return s;
 }
 
@@ -560,6 +590,9 @@ IdleTiers::HostLru* IdleTiers::least_list() {
 }
 
 int32_t IdleTiers::disk_slot_for(const LruKey& v) {
+    /* A spent write budget makes no room: dropping a disk entry for a write that cannot happen
+     * would lose both. */
+    if (!disk_.can_write()) return -1;
     int32_t s = disk_.alloc();
     if (s >= 0) return s;
     /* Full: the least valuable disk entry makes room, if it is worth less than the newcomer. A

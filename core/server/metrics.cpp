@@ -198,6 +198,8 @@ void Metrics::sample(const SchedMetrics& m) {
     c_cut_adopt_.advance_to(m.hit_cut_adopt);
     c_cut_resumed_below_.advance_to(m.hit_cut_resumed_below);
     c_restore_cuts_.advance_to(m.prefix_restore_cuts);
+    c_disk_written_.advance_to(m.prefix_disk_written_bytes);
+    g_disk_write_left_.set((double)m.prefix_disk_write_left);
     c_cut_tokens_.advance_to(m.hit_cut_tokens);
     g_linear_hit_.set(m.linear_hit_rate);
 }
@@ -470,6 +472,12 @@ std::string Metrics::render() const {
                   "the hit resumed at a snapshot below it or reused nothing.", L,
                   c_cut_tokens_.get());
     }
+    w.counter("radiance:prefix_cache_spill_written_bytes_total",
+              "Bytes the disk tier wrote, blocks and snapshots (--prefix-cache-spill).", L,
+              c_disk_written_.get());
+    w.gauge("radiance:prefix_cache_spill_write_left_bytes",
+            "What is left of the disk tier's daily write budget; 0 with no budget "
+            "(--prefix-cache-spill-max-gb-per-day).", L, g_disk_write_left_.get());
     w.gauge("radiance:draft_acceptance_ratio",
             "Fraction of speculative draft tokens accepted.", L, g_draft_accept_.get());
     /* Conditional acceptance per draft position: of the verifies that reached position j (every

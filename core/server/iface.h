@@ -78,6 +78,9 @@ struct SchedMetrics {
     int64_t hit_cut_tokens = 0;
     /* Host-tier restores the pool could not hold whole (rad::SchedMetrics::prefix_restore_cuts). */
     int64_t prefix_restore_cuts = 0;
+    /* The disk tier's writes, both files, and what is left of its daily write budget (0 with
+     * none). From IdleTiers::Stats, not the scheduler. */
+    int64_t prefix_disk_written_bytes = 0, prefix_disk_write_left = 0;
     /* Removed by --prefix-cache-ttl, cumulative. Not evictions: nothing wanted the memory. */
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;
     /* Decoupled prefix caching (spec §7.3). `prefix_hit_rate` is the attention hit rate, as in
@@ -256,6 +259,9 @@ public:
         int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;   /* IdleTiers::Stats */
         /* The disk tier: entries moved down, read back, and dropped by its own capacity. */
         int64_t to_disk = 0, from_disk = 0, disk_drops = 0, disk_bytes = 0;
+        /* Bytes both disk files were written, the daily write budget (0 unlimited) and what is
+         * left of it (IdleTiers::Stats). */
+        int64_t disk_written_bytes = 0, disk_write_per_day = 0, disk_write_left = 0;
         /* Whether a host tier exists; an idle tier and an unconfigured one have equal counters. */
         bool host_on = false;
         bool disk_on = false;

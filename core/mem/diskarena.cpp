@@ -16,7 +16,50 @@ namespace rad {
 /* O_DIRECT needs the offset, length and buffer on this boundary (core/device/directio.h). */
 static constexpr int64_t kDioAlign = 4096;
 
+void WriteBudget::set_per_day(int64_t bytes, uint64_t now_ns) {
+    std::lock_guard lk(mu_);
+    per_day_ = std::max<int64_t>(0, bytes);
+    level_ = (double)per_day_;
+    last_ns_ = now_ns;
+}
+
+void WriteBudget::refill(uint64_t now_ns) {
+    if (now_ns > last_ns_) {
+        level_ = std::min((double)per_day_,
+                          level_ + (double)per_day_ * (double)(now_ns - last_ns_) / 86400e9);
+        last_ns_ = now_ns;
+    }
+}
+
+bool WriteBudget::can(int64_t bytes, uint64_t now_ns) {
+    std::lock_guard lk(mu_);
+    if (per_day_ == 0) return true;
+    refill(now_ns);
+    return level_ >= (double)bytes;
+}
+
+bool WriteBudget::take(int64_t bytes, uint64_t now_ns) {
+    std::lock_guard lk(mu_);
+    if (per_day_ > 0) {
+        refill(now_ns);
+        if (level_ < (double)bytes) return false;
+        level_ -= (double)bytes;
+    }
+    written_.fetch_add(bytes, std::memory_order_relaxed);
+    return true;
+}
+
+int64_t WriteBudget::left(uint64_t now_ns) {
+    std::lock_guard lk(mu_);
+    refill(now_ns);
+    return per_day_ == 0 ? 0 : (int64_t)level_;
+}
+
 DiskArena::~DiskArena() { close(); }
+
+bool DiskArena::can_write() {
+    return enabled() && (!budget_ || budget_->can(slot_bytes_, rad_mono_ns()));
+}
 
 int DiskArena::open(const std::string& dir, const char* what, int64_t slot_bytes,
                     int64_t cap_bytes) {
@@ -69,6 +112,8 @@ void DiskArena::close() {
 /* Next free slot at or after the cursor, wrapping once (HostArena::alloc_run, one slot). */
 int32_t DiskArena::alloc() {
     if (!enabled() || full()) return -1;
+    /* Not full, so the scan below finds a slot: the charge is never for nothing. */
+    if (budget_ && !budget_->take(slot_bytes_, rad_mono_ns())) return -1;
     for (int pass = 0; pass < 2; ++pass) {
         const int64_t lo = pass == 0 ? cursor_ : 0;
         const int64_t hi = pass == 0 ? cap_slots_ : cursor_;

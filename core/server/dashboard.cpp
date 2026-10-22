@@ -134,6 +134,7 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
                    { "held_back", c.held_back },
                    { "to_disk", c.to_disk }, { "from_disk", c.from_disk },
                    { "disk_drops", c.disk_drops },
+                   { "disk_written_bytes", c.disk_written_bytes },
                    { "restore_cuts", sm.prefix_restore_cuts },
                    { "failures", c.failures } };
     /* Snapshot store on a hybrid model: bytes per snapshot and slot count. `bytes_each` is 0
@@ -167,7 +168,9 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
     o["occupancy"] = { { "host_bytes", occ.host_bytes },
                        { "host_cap_bytes", occ.host_cap_bytes },
                        { "disk_bytes", occ.disk_bytes },
-                       { "disk_cap_bytes", occ.disk_cap_bytes } };
+                       { "disk_cap_bytes", occ.disk_cap_bytes },
+                       { "disk_write_per_day", c.disk_write_per_day },
+                       { "disk_write_left", c.disk_write_left } };
     /* The attention hit rate: the whole answer on a model with no recurrent state. On a hybrid
      * model, read `linear.hit_rate`. */
     o["prefix_hit_rate"] = sm.prefix_hit_rate;

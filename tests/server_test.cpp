@@ -2393,6 +2393,7 @@ TEST(snapshot_evictions_and_cut_hits_are_counted_by_reason) {
     s.hit_cut_no_snapshot = 2;  s.hit_cut_window = 0;  s.hit_cut_adopt = 4;
     s.hit_cut_resumed_below = 6;  s.prefix_restore_cuts = 7;
     s.hit_cut_tokens = 76092;
+    s.prefix_disk_written_bytes = 1 << 30;  s.prefix_disk_write_left = 123456789;
     m.sample(s);
     PromDoc d = parse_prom(m.render());
     CHECK_EQ((int)d.errors.size(), 0);
@@ -2415,6 +2416,9 @@ TEST(snapshot_evictions_and_cut_hits_are_counted_by_reason) {
     CHECK_NEAR(value(C + ",reason=\"resumed_below\"}"), 6.0, 1e-9);
     CHECK_NEAR(value("radiance:prefix_restore_cuts_total" + L + "}"), 7.0, 1e-9);
     CHECK_NEAR(value("radiance:prefix_hit_cut_tokens_total" + L + "}"), 76092.0, 1e-9);
+    CHECK_NEAR(value("radiance:prefix_cache_spill_written_bytes_total" + L + "}"),
+               (double)(1 << 30), 1e-9);
+    CHECK_NEAR(value("radiance:prefix_cache_spill_write_left_bytes" + L + "}"), 123456789.0, 1e-9);
 }
 
 /* The decode-only steps --prefill-interleave ran are a counter beside the step counts. */

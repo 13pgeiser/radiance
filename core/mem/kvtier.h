@@ -136,6 +136,11 @@ public:
         std::string disk_dir;
         int64_t disk_cap_bytes  = 0;   /* 0 is off */
         int64_t disk_ckpt_slots = 0;
+        /* Bytes both files may write per day (WriteBudget); 0 is unlimited. */
+        int64_t disk_write_per_day = 0;
+        /* The context of one conversation (--max-model-len). The disk tier needs a host tier
+         * that holds at least that many tokens; see configure(). 0 skips the check. */
+        int64_t min_host_tokens = 0;
     };
 
     int  configure(const Config& c);
@@ -310,6 +315,10 @@ public:
          * could not take. */
         int64_t to_disk = 0, from_disk = 0, disk_drops = 0;
         int64_t disk_bytes = 0;
+        /* Bytes both files were handed out for writing, the daily write budget
+         * (--prefix-cache-spill-max-gb-per-day, 0 unlimited) and what is left of it now. With
+         * nothing left an entry the full host tier gives up is dropped, as with no disk tier. */
+        int64_t disk_written_bytes = 0, disk_write_per_day = 0, disk_write_left = 0;
         int64_t host_bytes = 0;
         int64_t host_hits = 0;
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
@@ -434,6 +443,7 @@ private:
     HostArena arena_;
     DiskArena disk_;
     DiskArena ck_disk_;
+    mutable WriteBudget budget_;   /* stats() refills it to report what is left */
     int64_t   demoting_ = 0;     /* ToDisk jobs out */
     /* The last time a request asked for its conversation from disk (plan_fetch). That chain is
      * marked used then, and the host entries a copy may move down although worth more than it
