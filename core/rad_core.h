@@ -875,6 +875,11 @@ struct Config {
     /* Shortest chain, in tokens, worth a disk write (IdleTiers::Config::disk_min_tokens);
      * 0..65536, and at most a quarter of --max-model-len. */
     int64_t prefix_cache_spill_min_tokens = 4096;
+    /* Seconds between two uses of a conversation that make the second a resume, and resumes
+     * before its KV may go to disk (IdleTiers::Config::disk_resume_ns, disk_min_resumes);
+     * 60..86400 and 1..16. */
+    int64_t prefix_cache_spill_resume_secs = 300;
+    int64_t prefix_cache_spill_resumes = 1;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

@@ -4023,7 +4023,7 @@ TEST(an_entry_nothing_used_again_is_dropped_without_a_write_until_it_comes_back)
     CHECK_EQ(copy_now(t).size(), 2u);
     CHECK(drop_now(t, bh(1)));
     CHECK(drop_now(t, bh(2)));
-    CHECK(!t.reused(bh(1)));
+    CHECK(!t.resumed(bh(1)));
     t.note_used(bh(3), {13}, 3 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     std::vector<TierJob> jobs;
@@ -4039,8 +4039,8 @@ TEST(an_entry_nothing_used_again_is_dropped_without_a_write_until_it_comes_back)
 
     /* The lost entry is made again: its conversation came back, so it may go down now. */
     t.note_used(bh(1), {14}, 4 * SEC);
-    CHECK(t.reused(bh(1)));
-    CHECK(!t.reused(bh(3)));
+    CHECK(t.resumed(bh(1)));
+    CHECK(!t.resumed(bh(3)));
     CHECK_EQ(copy_now(t).size(), 1u);           /* bh(3) gets the freed slot; bh(1) waits */
     jobs.clear();
     t.plan(16, &jobs);
@@ -4059,6 +4059,78 @@ TEST(an_entry_nothing_used_again_is_dropped_without_a_write_until_it_comes_back)
     CHECK(t.tier_of(bh(1)) == KVTier::Disk);
     CHECK_EQ(t.stats().cold_drops, 2ll);
     CHECK_EQ(t.stats().to_disk, 1ll);
+}
+
+TEST(an_agent_s_chain_hit_every_few_seconds_never_resumes_and_goes_without_a_write) {
+    const BlockHash k1 = bh(1), k2 = bh(2);
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
+    c.disk_resume_ns = 300 * SEC;
+    CHECK_OK(t.configure(c));
+    /* bh(1): an agent's turns, a hit every five seconds for five minutes. */
+    t.note_used(bh(1), {11}, 1 * SEC);
+    for (uint64_t s = 6; s <= 301; s += 5) t.note_hits(&k1, 1, s * SEC);
+    CHECK(!t.resumed(bh(1)));
+    /* bh(2): a chat its user came back to after a pause. */
+    t.note_used(bh(2), {12}, 2 * SEC);
+    t.note_hits(&k2, 1, 302 * SEC);
+    CHECK(t.resumed(bh(2)));
+    CHECK_EQ(copy_now(t).size(), 2u);
+    CHECK(drop_now(t, bh(1)));
+    CHECK(drop_now(t, bh(2)));
+    t.note_used(bh(3), {13}, 400 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(1));
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    jobs.clear();
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(2));
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    t.report(jobs[0], true);
+    CHECK_EQ(t.stats().cold_drops, 1ll);
+    CHECK_EQ(t.stats().to_disk, 1ll);
+}
+
+TEST(a_conversation_lost_and_made_again_resumes_only_after_a_pause) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
+    c.disk_resume_ns = 300 * SEC;
+    CHECK_OK(t.configure(c));
+    t.note_used(bh(1), {11}, 1 * SEC);
+    t.forget(bh(1));
+    t.note_used(bh(1), {12}, 11 * SEC);         /* back ten seconds later: still the same run */
+    CHECK(!t.resumed(bh(1)));
+    t.forget(bh(1));
+    t.note_used(bh(1), {13}, 500 * SEC);        /* back after a pause */
+    CHECK(t.resumed(bh(1)));
+}
+
+TEST(more_resumes_asked_for_need_more_pauses) {
+    const BlockHash k1 = bh(1);
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
+    c.disk_resume_ns = 300 * SEC;
+    c.disk_min_resumes = 2;
+    CHECK_OK(t.configure(c));
+    t.note_used(bh(1), {11}, 1 * SEC);
+    t.note_hits(&k1, 1, 400 * SEC);
+    CHECK(!t.resumed(bh(1)));
+    t.note_hits(&k1, 1, 410 * SEC);          /* no pause: not a resume */
+    CHECK(!t.resumed(bh(1)));
+    t.note_hits(&k1, 1, 800 * SEC);
+    CHECK(t.resumed(bh(1)));
 }
 
 TEST(the_write_budget_defaults_to_a_tenth_of_the_file_system_and_stops_at_three_tenths) {

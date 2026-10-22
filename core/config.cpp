@@ -105,9 +105,10 @@ static const Flag g_flags[] = {
     "                                    is wanted" },
     { "--prefix-cache-spill",  "DIR",    "move what the full host tier gives up to a file under DIR\n"
     "                                    instead of dropping it, and read it back when its\n"
-    "                                    conversation returns. Only what was used again since it was\n"
-    "                                    made, in a conversation of --prefix-cache-spill-min-tokens,\n"
-    "                                    goes down, and an entry read back keeps its disk copy.\n"
+    "                                    conversation returns. Only a conversation that came back\n"
+    "                                    after a pause (--prefix-cache-spill-resume-secs), and is\n"
+    "                                    --prefix-cache-spill-min-tokens long, goes down, and an\n"
+    "                                    entry read back keeps its disk copy. Off by default.\n"
     "                                    Needs --prefix-cache-mib and --prefix-cache-spill-mib, and a\n"
     "                                    host tier that holds one --max-model-len conversation.\n"
     "                                    WARNING: wears the drive. A server whose conversations\n"
@@ -136,6 +137,15 @@ static const Flag g_flags[] = {
     "                                    left), so the last of it goes to the longest conversations.\n"
     "                                    WARNING: a lower value writes more short conversations and\n"
     "                                    spends the drive's life on little saved compute" },
+    { "--prefix-cache-spill-resume-secs", "S", "pause, in seconds, after which a conversation's next use\n"
+    "                                    counts as a resume (default 300, 60..86400). Only KV of a\n"
+    "                                    conversation that resumed goes to disk: an agent hitting\n"
+    "                                    its chain every few seconds never does, and its KV is\n"
+    "                                    dropped when it ends. WARNING: a shorter pause writes the\n"
+    "                                    KV of busy sessions that may never come back" },
+    { "--prefix-cache-spill-resumes", "N", "resumes before a conversation's KV may go to disk\n"
+    "                                    (default 1, 1..16). Higher writes less, and only for\n"
+    "                                    conversations that keep coming back" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -563,6 +573,8 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--prefix-cache-spill-snapshots")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_snapshots)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-spill-max-gb-per-day")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_max_gb_per_day)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-spill-min-tokens")) { if (!num(0, 65536, &c->prefix_cache_spill_min_tokens)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-spill-resume-secs")) { if (!num(60, 86400, &c->prefix_cache_spill_resume_secs)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-spill-resumes")) { if (!num(1, 16, &c->prefix_cache_spill_resumes)) return RAD_E_INVAL; }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -1086,6 +1098,10 @@ const ShowRow kShow[] = {
                                                      : std::string("0 (a tenth of the file system)"); } },
     { "--prefix-cache-spill-min-tokens", [](const Config& c) {
           return num(c.prefix_cache_spill_min_tokens); } },
+    { "--prefix-cache-spill-resume-secs", [](const Config& c) {
+          return num(c.prefix_cache_spill_resume_secs); } },
+    { "--prefix-cache-spill-resumes", [](const Config& c) {
+          return num(c.prefix_cache_spill_resumes); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

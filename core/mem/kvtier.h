@@ -24,11 +24,11 @@
  * after --prefix-cache-ttl seconds unused, from whichever tier holds it (PrefixCache::expire).
  *
  * The disk tier (--prefix-cache-spill) is a victim cache under host memory. An entry the full host
- * tier gives up is written to disk instead of dropped, if it was used again and its conversation
- * is long enough (disk_worthy), and its host slot is freed when the write lands. One read back for
+ * tier gives up is written to disk instead of dropped, if its conversation came back after a pause
+ * and is long enough (disk_worthy), and its host slot is freed when the write lands. One read back for
  * a returning conversation keeps its disk copy, so leaving host memory again costs no write. Nothing
  * is written while host memory is less than seven eighths full, and the write rate is the rate
- * conversations come back, capped by a daily budget, not the prefill rate. The last eighth is kept free by moving the
+ * conversations come back after a pause, capped by a daily budget, not the prefill rate. The last eighth is kept free by moving the
  * least valuable entries down ahead of need (plan_reserve), so a copy never waits for a write. A
  * full disk tier drops its least valuable entries, by the same order as the host tier.
  *
@@ -148,6 +148,13 @@ public:
          * costs about as little as reading it back (--prefix-cache-spill-min-tokens). Cut to a
          * quarter of `min_host_tokens`. */
         int64_t disk_min_tokens = 0;
+        /* A use at least this long after the one before is a resume: the conversation stopped
+         * and came back (--prefix-cache-spill-resume-secs). A chain an agent extends turn after
+         * turn is used every few seconds and never resumes, however often it is hit. 0 makes
+         * every use after the first a resume. */
+        uint64_t disk_resume_ns = 0;
+        /* Resumes before an entry may go to disk (--prefix-cache-spill-resumes). */
+        int64_t disk_min_resumes = 1;
     };
 
     int  configure(const Config& c);
@@ -164,10 +171,10 @@ public:
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
-    /* Whether the entry has been used again since it was made: a lookup hit it, or it was lost
-     * before and made again (the ghost list). Only such an entry, or the snapshot keyed by it,
-     * is written to disk; see Rec::reused. */
-    bool reused(const BlockHash& key) const;
+    /* Whether the entry's conversation has resumed often enough to be written to disk: used
+     * again after a pause, in host memory or after it was lost and made again (the ghost list).
+     * Only such an entry, or the snapshot keyed by it, is written; see Rec::resumes. */
+    bool resumed(const BlockHash& key) const;
     /* The entry left the cache for good; its tier storage is returned. A record with a job out is
      * marked `doomed` instead and erased when the job reports. */
     void forget(const BlockHash& key);
@@ -385,12 +392,16 @@ private:
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on lru_of(*this); `it` is valid */
-        /* Used again since it was made: a lookup hit it, or its key was on the ghost list when it
-         * was made. Only a reused entry goes to disk. A conversation that never comes back, the
-         * bulk of an input-heavy workload with many one-off prompts, then writes nothing however
-         * fast it passes through host memory, and the disk tier writes at the rate conversations
-         * return, not at the prefill rate. */
-        bool     reused  = false;
+        /* When a request last used the entry (note_used, note_hits); moving it between tiers
+         * does not count. */
+        uint64_t seen_ns = 0;
+        /* Uses at least Config::disk_resume_ns after the one before, kept across a loss through
+         * the ghost list. Only an entry with Config::disk_min_resumes of them goes to disk. A
+         * conversation that never comes back, the bulk of an input-heavy workload, and an agent's
+         * session, which hits its chain every few seconds until it ends, then write nothing
+         * however fast they pass through host memory: the disk tier writes at the rate
+         * conversations come back after a pause, not at the prefill rate. */
+        int32_t  resumes = 0;
         /* Blocks in the longest chain seen to hold this entry (note_used, note_hits): the
          * conversation's length, which a start block alone does not show. */
         int64_t  span    = 0;
@@ -410,14 +421,20 @@ private:
     /* The record leaves for good: its slots go, the cache and the session view are told. */
     void lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it);
     /* Keys of entries lost for good, the oldest forgotten first, as many as the disk tier holds:
-     * an entry made again under one of them is coming back, so counts as reused. */
-    void ghost(const BlockHash& key, int64_t span);
-    std::unordered_map<BlockHash, int64_t, BlockHashHash> ghosts_;   /* key -> span */
+     * an entry made again under one of them keeps its span, last use and resumes, so a
+     * conversation that comes back after its KV was dropped resumes as one still held. */
+    struct Ghost { int64_t span = 0; uint64_t seen_ns = 0; int32_t resumes = 0; };
+    void ghost(const BlockHash& key, const Rec& r);
+    std::unordered_map<BlockHash, Ghost, BlockHashHash> ghosts_;
+    /* A request used the entry at `now_ns`: counts a resume after a pause, and lists a clean
+     * copy that just became eligible. */
+    void seen(const BlockHash& key, Rec& r, uint64_t now_ns);
     std::deque<BlockHash> ghost_q_;
-    /* Whether `r` may ever go to disk: reused, and its chain at least --prefix-cache-spill-
-     * min-tokens long. Decides whether a clean copy is a victim at all. */
+    /* Whether `r` may ever go to disk: resumed often enough, and its chain at least
+     * --prefix-cache-spill-min-tokens long. Decides whether a clean copy is a victim at all. */
     bool disk_eligible(const Rec& r) const {
-        return disk_on() && r.reused && r.span * cfg_.block_tokens >= cfg_.disk_min_tokens;
+        return disk_on() && r.resumes >= cfg_.disk_min_resumes &&
+               r.span * cfg_.block_tokens >= cfg_.disk_min_tokens;
     }
     /* Whether `r` may go to disk now. As the write budget drains, the chain it takes grows: the
      * minimum times the full budget over what is left, so a short chain stops being written

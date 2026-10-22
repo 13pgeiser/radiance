@@ -262,7 +262,7 @@ public:
         /* Bytes both disk files were written, the daily write budget and what is
          * left of it (IdleTiers::Stats). */
         int64_t disk_written_bytes = 0, disk_write_per_day = 0, disk_write_left = 0;
-        int64_t cold_drops = 0;   /* given up without a disk write: not reused or too short */
+        int64_t cold_drops = 0;   /* given up without a disk write: not resumed or too short */
         int64_t disk_kept = 0;    /* left host memory for disk without a write */
         /* Whether a host tier exists; an idle tier and an unconfigured one have equal counters. */
         bool host_on = false;

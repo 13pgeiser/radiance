@@ -85,15 +85,36 @@ int IdleTiers::configure(const Config& c) {
                      (long long)cfg_.disk_min_tokens, (long long)(cfg_.min_host_tokens / 4));
             cfg_.disk_min_tokens = cfg_.min_host_tokens / 4;
         }
+        if (cfg_.disk_min_resumes < 1) cfg_.disk_min_resumes = 1;
         disk_.set_budget(&budget_);
         ck_disk_.set_budget(&budget_);
         if (disk_.open(cfg_.disk_dir, "kv-blocks", cfg_.entry_bytes, cfg_.disk_cap_bytes) != RAD_OK) {
             RAD_WARN("kv tiers: the disk tier is off; an entry the full host tier gives up is "
                      "dropped");
             cfg_.disk_cap_bytes = 0;
-        } else if (cfg_.ckpt_bytes > 0 && cfg_.disk_ckpt_slots > 0 &&
-                   ck_disk_.open(cfg_.disk_dir, "kv-snapshots", cfg_.ckpt_bytes,
-                                 cfg_.ckpt_bytes * cfg_.disk_ckpt_slots) != RAD_OK) {
+        } else {
+            /* Said at every start, whatever the settings: the most this configuration can write,
+             * and what that does to a drive. Over any 24 hours the bucket lets through 1.25 days'
+             * worth; over months, the daily rate. */
+            const int64_t day = cfg_.disk_write_per_day;
+            const double five_years = (double)day * 365.0 * 5.0;
+            char rating[160] = "";
+            if (fs_bytes > 0)
+                std::snprintf(rating, sizeof rating,
+                              ", %.0f%% of the endurance a consumer TLC drive of %s is rated for "
+                              "(0.3 of its size a day for five years; QLC less)",
+                              100.0 * (double)day / ((double)fs_bytes * 0.3), humanb(fs_bytes).c_str());
+            RAD_WARN("kv tiers: WARNING: the disk tier under %s writes up to %s a day (%s in any 24 "
+                     "hours), %.1f TB over five years%s. Every byte written wears the drive: a worn "
+                     "drive turns read-only or fails, and if it holds the system, the host goes "
+                     "with it. Lower --prefix-cache-spill-max-gb-per-day, put the spill on a drive "
+                     "you can replace, and watch its SMART 'Percentage Used'",
+                     cfg_.disk_dir.c_str(), humanb(day).c_str(),
+                     humanb(day + day / WriteBudget::kBurstDiv).c_str(), five_years / 1e12, rating);
+        }
+        if (disk_.enabled() && cfg_.ckpt_bytes > 0 && cfg_.disk_ckpt_slots > 0 &&
+            ck_disk_.open(cfg_.disk_dir, "kv-snapshots", cfg_.ckpt_bytes,
+                          cfg_.ckpt_bytes * cfg_.disk_ckpt_slots) != RAD_OK) {
             RAD_WARN("kv tiers: no snapshot file on disk; a snapshot the full store gives up is "
                      "dropped, and a conversation on disk resumes from one still in host memory");
         }
@@ -135,11 +156,15 @@ int IdleTiers::configure(const Config& c) {
                           disk_.direct() ? "O_DIRECT" : "through the page cache");
             report_ += buf;
             std::snprintf(buf, sizeof buf,
-                          "\nkv tiers: only an entry used again since it was made, in a chain of "
-                          "at least %lld tokens (--prefix-cache-spill-min-tokens), goes to disk; "
-                          "the disk tier writes at most %s a day (both files, "
-                          "--prefix-cache-spill-max-gb-per-day), and past that an entry the full "
-                          "host tier gives up is dropped. Mind the drive's rated endurance (TBW)",
+                          "\nkv tiers: only an entry whose conversation came back %lld time(s) "
+                          "after a pause of at least %llds (--prefix-cache-spill-resumes, "
+                          "--prefix-cache-spill-resume-secs), in a chain of at least %lld tokens "
+                          "(--prefix-cache-spill-min-tokens), goes to disk; the disk tier writes "
+                          "at most %s a day (both files, --prefix-cache-spill-max-gb-per-day), and "
+                          "past that an entry the full host tier gives up is dropped. Mind the "
+                          "drive's rated endurance (TBW)",
+                          (long long)cfg_.disk_min_resumes,
+                          (long long)(cfg_.disk_resume_ns / 1000000000ull),
                           (long long)cfg_.disk_min_tokens,
                           humanb(cfg_.disk_write_per_day).c_str());
             report_ += buf;
@@ -240,11 +265,13 @@ void IdleTiers::free_disk(Rec& r) {
     r.disk_slot = -1;
 }
 
-void IdleTiers::ghost(const BlockHash& key, int64_t span) {
+void IdleTiers::ghost(const BlockHash& key, const Rec& r) {
     if (!disk_on()) return;
-    auto [g, fresh] = ghosts_.emplace(key, span);
+    auto [g, fresh] = ghosts_.emplace(key, Ghost{ r.span, r.seen_ns, r.resumes });
     if (!fresh) {
-        g->second = std::max(g->second, span);
+        g->second.span = std::max(g->second.span, r.span);
+        g->second.seen_ns = std::max(g->second.seen_ns, r.seen_ns);
+        g->second.resumes = std::max(g->second.resumes, r.resumes);
         return;
     }
     ghost_q_.push_back(key);
@@ -256,7 +283,7 @@ void IdleTiers::ghost(const BlockHash& key, int64_t span) {
 
 void IdleTiers::lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it) {
     const BlockHash key = it->first;
-    ghost(key, it->second.span);
+    ghost(key, it->second);
     unlist(it->second);
     free_host(it->second);
     free_disk(it->second);
@@ -307,13 +334,15 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
     if (!ghosts_.empty()) {
         auto g = ghosts_.find(key);
         if (g != ghosts_.end()) {
-            r.reused = true;
-            r.span = std::max(r.span, g->second);
+            r.span = std::max(r.span, g->second.span);
+            r.seen_ns = std::max(r.seen_ns, g->second.seen_ns);
+            r.resumes = std::max(r.resumes, g->second.resumes);
             ghosts_.erase(g);
         }
     }
     /* Before touch, which files a host record under it. */
     r.depth = depth;
+    seen(key, r, now_ns);
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
      * path. */
     touch(key, r, now_ns);
@@ -329,17 +358,22 @@ void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
         Rec& r = it->second;
         touch(keys[i], r, now_ns);
         r.span = std::max(r.span, n);
-        if (!r.reused) {
-            r.reused = true;
-            relist(keys[i], r);      /* a clean copy may become a victim */
-        }
+        seen(keys[i], r, now_ns);
     }
 }
 
-bool IdleTiers::reused(const BlockHash& key) const {
+void IdleTiers::seen(const BlockHash& key, Rec& r, uint64_t now_ns) {
+    if (r.seen_ns && now_ns >= r.seen_ns + cfg_.disk_resume_ns && r.resumes < INT32_MAX) {
+        ++r.resumes;
+        if (r.resumes == cfg_.disk_min_resumes) relist(key, r);   /* a clean copy may become a victim */
+    }
+    r.seen_ns = std::max(r.seen_ns, now_ns);
+}
+
+bool IdleTiers::resumed(const BlockHash& key) const {
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
-    return it != recs_.end() && it->second.reused;
+    return it != recs_.end() && it->second.resumes >= cfg_.disk_min_resumes;
 }
 
 void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
@@ -398,10 +432,9 @@ void IdleTiers::forget(const BlockHash& key) {
     }
     unlist(r);
     free_host(r);
-    const int64_t span = r.span;
     free_disk(r);
+    ghost(key, r);
     recs_.erase(it);
-    ghost(key, span);
 }
 
 KVTier IdleTiers::tier_of(const BlockHash& key) const {

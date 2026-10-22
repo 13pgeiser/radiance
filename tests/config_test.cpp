@@ -435,6 +435,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-cache-spill-snapshots", { "16" } },
         { "--prefix-cache-spill-max-gb-per-day", { "200" } },
         { "--prefix-cache-spill-min-tokens", { "8192" } },
+        { "--prefix-cache-spill-resume-secs", { "600" } },
+        { "--prefix-cache-spill-resumes", { "2" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
