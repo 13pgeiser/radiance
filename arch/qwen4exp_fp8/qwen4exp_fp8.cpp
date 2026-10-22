@@ -1884,11 +1884,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * turns the rows it wants into a draft token or one more position of its own attention
      * history, by the sign of `draft_pass` (rad_block_mtp_hc.h). Zero is a trunk step. */
     if (batch->draft_pass != 0) {
-        if (!m.have_mtp) {
-            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
-                             "container carries no `mtp.` head, or declare ran at max_spec 0");
-            return;
-        }
         /* Fill the head's own cos/sin rows. A draft round runs past the committed end (round k
          * writes K and V at position head_i + k - 1), at rows the preceding trunk step never
          * wrote. Without this, later rounds would rotate by stale rows: only acceptance drops, and
@@ -1903,6 +1898,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.have_df) {
             if (batch->draft_pass > 0) m.df.step(c, batch);
             else                       m.df.context(c, batch);
+            return;
+        }
+        if (!m.have_mtp) {
+            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
+                             "container carries no `mtp.` head and no `draft.` one, or declare "
+                             "ran at max_spec 0");
             return;
         }
         m.mtp.qsa_win_cu = pipe_bounds(c, batch, m);
