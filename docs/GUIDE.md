@@ -1249,8 +1249,22 @@ victim cache, not a third copy: an entry is written only when host memory gives 
 disk the moment it is read back, so nothing is on disk and in host memory at once, and a server whose
 host tier stays below seven eighths full writes nothing.
 
-- **What moves down:** host-only entries, least recently used first, and the host copies of entries
-  still in VRAM. A host tier smaller than the cache in VRAM otherwise fills with such copies, which
+> **Warning: the disk tier wears the drive.** A server whose conversations outgrow host memory
+> writes KV to the drive for as long as that lasts, about 25 KB a token for a 27B model at `fp8_v4`
+> (a 64K-token conversation is 1.6 GB). The write-through disk tier of radiance 1.0–1.1 wrote every
+> host copy and wore consumer drives out within weeks. This tier writes only what is used again and
+> never more than its daily budget, but every byte still counts against the drive's rated endurance.
+> Prefer a drive you can replace over the system drive, and watch its SMART `Percentage Used`.
+
+- **Only what is used again goes down:** an entry a later lookup hit, or one lost before and made
+  again (a ghost list of as many keys as the disk holds remembers what was lost). Anything else the
+  full host tier gives up is dropped as with no disk tier (`moved.cold_drops`). An input-heavy
+  workload of one-off prompts, however fast it passes through host memory, then writes nothing: the
+  tier writes at the rate conversations come back, not at the prefill rate. A conversation's newest
+  turn, not yet hit, is dropped and computed again when it returns. Snapshots follow the same rule:
+  one goes down only if its position was hit.
+- **What moves down:** such host-only entries, least recently used first, and the host copies of
+  such entries still in VRAM. A host tier smaller than the cache in VRAM otherwise fills with such copies, which
   nothing may drop, and then takes neither a new copy nor a read from disk. Such an entry is in VRAM
   and on disk; VRAM giving it up leaves it on disk only.
 - **Snapshots too:** on a hybrid model the snapshot store keeps an eighth of its slots free by moving
@@ -1263,7 +1277,8 @@ host tier stays below seven eighths full writes nothing.
   then and not under load, and the contents die with the process. Each slot carries a checksum
   checked on read; a mismatch drops the entry and it is computed again. Reads and writes use
   `O_DIRECT` where the file system allows it.
-- **An eighth of the host tier stays free:** its least valuable entries move down ahead of need, so
+- **An eighth of the host tier stays free:** its least valuable entries move down (or, if never
+  used again, are dropped) ahead of need, so
   a copy out of VRAM finds a slot at once. Without that, copies fall behind a long prefill while
   each waits for a write to disk, and the next admission lands them under the scheduler's lock
   (`/sessions` `stall.flushes`).
@@ -1271,11 +1286,17 @@ host tier stays below seven eighths full writes nothing.
   (`moved.disk_drops`); otherwise the newcomer is dropped from host memory, as with no disk tier.
   Snapshots go the same way: the oldest on disk makes room for a newer one, or the store retires its
   own. Nothing waits for room.
-- **Writes can be capped:** `--prefix-cache-spill-max-gb-per-day N` gives both files a budget of N GB
-  a day, refilled continuously: a burst may spend a day's worth at once, a steady stream gets the
-  daily rate, and over any 24 hours the drive takes at most two days' worth. With the budget spent
-  the tier writes nothing and the full host tier drops as with no disk tier; what is on disk stays
-  and is still read back. Set it against the drive's rated endurance (TBW over its warranty days).
+- **Writes are always capped:** both files share a budget of N GB a day
+  (`--prefix-cache-spill-max-gb-per-day`), refilled continuously: a burst may spend six hours' worth
+  at once, a steady stream gets the daily rate, and over any 24 hours the drive takes at most 1.25
+  days' worth. With the budget spent the tier writes nothing and the full host tier drops as with no
+  disk tier; what is on disk stays and is still read back, and nothing on disk is evicted for a
+  write that cannot happen.
+  - The default is a tenth of the file system under DIR a day; a value above three tenths is cut to
+    that with a warning. There is no unlimited setting.
+  - Why these numbers: a consumer TLC drive is rated for about 0.3 of its size a day over its
+    warranty (600 TBW for 1 TB over five years), QLC for less. The default spends at most a third of
+    that rating, the ceiling all of it. The file system's size stands in for the drive's.
 - **The host tier must hold one whole conversation:** `--prefix-cache-mib` below one
   `--max-model-len` conversation refuses to start with the disk tier. Every finished turn is copied
   to host memory, so a smaller host tier would give up the start of a long turn while the rest is
@@ -1284,20 +1305,22 @@ host tier stays below seven eighths full writes nothing.
 ```sh
 radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/radiance \
   --prefix-cache-spill-mib 40960 --prefix-cache-spill-snapshots 256 \
-  --prefix-cache-spill-max-gb-per-day 200
+  --prefix-cache-spill-max-gb-per-day 100
 ```
 
 - `--prefix-cache-spill DIR` turns the tier on; it needs `--prefix-cache-mib` and
-  `--prefix-cache-spill-mib`.
+  `--prefix-cache-spill-mib`. **Wears the drive** (see the warning above).
 - `--prefix-cache-spill-mib N`: the file's size for attention blocks.
 - `--prefix-cache-spill-snapshots N`: snapshots the second file holds (default: as many as
   `--checkpoint-slots`; `0` keeps none on disk). Each conversation on disk needs its own, about
   `log2(tokens / --checkpoint-interval) + 2` under geometric backoff, so size it for how many
   conversations the file holds. A conversation whose snapshots were dropped reuses nothing.
 - `--prefix-cache-spill-max-gb-per-day N`: GB (10⁹ bytes) both files may write a day; `0`
-  (default) is unlimited.
+  (default) is a tenth of the file system, at most three tenths. **Raising it spends the drive's
+  life faster:** check its TBW rating first.
 
-`/sessions` counts entries in `moved.to_disk`, `moved.from_disk` and `moved.disk_drops`, the bytes
+`/sessions` counts entries in `moved.to_disk`, `moved.from_disk`, `moved.disk_drops` and
+`moved.cold_drops`, the bytes
 both files were given to write in `moved.disk_written_bytes`, the budget and what is left of it in
 `occupancy.disk_write_per_day` and `occupancy.disk_write_left`, and snapshots in `linear.moved`.
 `/metrics` has `radiance:prefix_cache_spill_written_bytes_total` and
@@ -1704,10 +1727,10 @@ The published vector, its JSON and the llama.cpp patches it was built against ar
 |---|---|---|
 | `--prefix-cache-mib N` | 0 (off) | copy finished conversations' KV to host memory, up to N MiB (§4.8) |
 | `--prefix-cache-ttl S` | 3600 | seconds an unused conversation is kept, in VRAM or host memory; `0` never expires |
-| `--prefix-cache-spill DIR` | off | move what the full host tier gives up to a file under DIR (§4.8) |
+| `--prefix-cache-spill DIR` | off | move what the full host tier gives up and was used again to a file under DIR (§4.8). **Wears the drive** |
 | `--prefix-cache-spill-mib N` | 0 (off) | the disk tier's size for attention blocks |
 | `--prefix-cache-spill-snapshots N` | `--checkpoint-slots` | linear-state snapshots the disk tier holds; `0` none |
-| `--prefix-cache-spill-max-gb-per-day N` | 0 (unlimited) | GB both disk tier files may write a day; past it the full host tier drops |
+| `--prefix-cache-spill-max-gb-per-day N` | 0 (a tenth of the file system) | GB both disk tier files may write a day, at most three tenths of the file system; past it the full host tier drops. **Raising it spends the drive's life faster** |
 
 **Placement and state**
 
