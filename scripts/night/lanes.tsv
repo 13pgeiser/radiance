@@ -1,0 +1,3 @@
+MAIN	4	/media/zee/ai/paro-out-ft-m2xfp4	Qwen3.8-27B-PARO-M2XFP4-FT	
+EXACT	1	/media/zee/ai/paro-out-ft-m2xfp4-exact	Qwen3.8-27B-PARO-M2XFP4-FT-EXACT	M2XFP4_FOLD=exact
+SEED1	0	/media/zee/ai/paro-out-ft-m2xfp4-seed1	Qwen3.8-27B-PARO-M2XFP4-FT-SEED1	PARO_SEED=1

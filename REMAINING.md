@@ -1,30 +1,45 @@
 # M2XFP ("MXFP4v2") on radiance — work record + resume runbook
 
-_Updated: 2026-10-21 12:46 — HOST SHUTDOWN at user request. Three fine-tunes were interrupted mid-run and resume automatically._
+_Updated: 2026-10-23 00:25 — ALL THREE FINE-TUNES COMPLETE (400/400). Eval chain in flight; safe to power off anytime — resume below._
 
-## WHERE THE FINE-TUNES STOPPED (12:45)
-| Run | Files | Meaning |
-|---|---|---|
-| MAIN (FOLD=kernel, seed 0) | **118/400** | layers 0–18 TRAINED (layer 18 landed 12:41 — the 13-hour blocker is solved) |
-| EXACT (FOLD=exact) | 31/400 | layers 0–4 trained |
-| SEED1 (seed 1) | 31/400 | layers 0–4 trained |
-Resume is automatic and lossless (per-layer .pt files); each restart re-pays ~10–15 min capture + replay of finished layers (~2 min/layer).
+## STATE (2026-10-23 00:25) — training DONE, evaluation in flight
+| Run | Train | Convert (HF ckpt at ~/models) | Pack+KL |
+|---|---|---|---|
+| MAIN | ✅ 400/400 | ✅ Qwen3.8-27B-PARO-M2XFP4-FT | in flight / redo if power lost |
+| EXACT (FOLD=exact) | ✅ 400/400 | ✅/finishing …-FT-EXACT | pending |
+| SEED1 | ✅ 400/400 | ✅/finishing …-FT-SEED1 | pending |
+Night scripts persisted at `scripts/night/` (chain2.sh, lanes.tsv, gsm8k1.py, conc.py, ft-live.sh). /tmp copies die on reboot — use the persisted ones.
 
-## RESUME AFTER BOOT (in order)
+## RESUME TOMORROW (after boot, in order)
 ```bash
-cd /home/zee/code/llm && task stop-llama-swap          # it cold-starts vLLM onto GPUs at boot
-docker rm -f paro_stage2 paro_s2_exact paro_s2_seed1 2>/dev/null   # stale names block relaunch
-cd /home/zee/code/vllm/ggz14/paroquant
-FORCE=1 PARO_HIP_VISIBLE=1 FT_EPOCHS=1 PARO_ROT_KERNEL=1 setsid nohup ./stage2-m2xfp4.sh finetune >> /tmp/ft-full.log 2>&1 &
-FORCE=1 PARO_HIP_VISIBLE=0 FT_EPOCHS=1 PARO_ROT_KERNEL=1 M2XFP4_FOLD=exact PARO_NAME=paro_s2_exact \
-  FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-exact OUT=Qwen3.8-27B-PARO-M2XFP4-FT-EXACT setsid nohup ./stage2-m2xfp4.sh finetune >> /tmp/ft-exact.log 2>&1 &
-FORCE=1 PARO_HIP_VISIBLE=3 FT_EPOCHS=1 PARO_ROT_KERNEL=1 PARO_SEED=1 PARO_NAME=paro_s2_seed1 \
-  FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-seed1 OUT=Qwen3.8-27B-PARO-M2XFP4-FT-SEED1 setsid nohup ./stage2-m2xfp4.sh finetune >> /tmp/ft-seed1.log 2>&1 &
-setsid nohup /tmp/ft-watch9.sh >/dev/null 2>&1 &      # watchdog (needs /tmp scripts — see below if wiped)
-setsid nohup /tmp/ft-pipeline.sh >/dev/null 2>&1 &     # auto convert→pack→serve→KL at 400 files
+cd /home/zee/code/llm && task stop-llama-swap
+# packs + KL for all three (idempotent; skips nothing, ~25 min/lane; one GPU each — hip2/4/0 are fine, hip3=W6600 never):
+R=/home/zee/orca/workspaces/radiance/m2xfp
+setsid nohup $R/scripts/night/chain2.sh MAIN 2 skip > /tmp/chain-M.log 2>&1 &      # convert already done -> skip
+setsid nohup $R/scripts/night/chain2.sh EXACT 4 skip > /tmp/chain-E.log 2>&1 &     # skip IF its convert finished, else drop 'skip'
+setsid nohup $R/scripts/night/chain2.sh SEED1 0 skip > /tmp/chain-S.log 2>&1 &
 ```
-Watch: `watch -n 10 -c /tmp/ft-live.sh` (all three runs, files %, ALIVE/STALLED).
-If /tmp scripts were wiped by the reboot, they are small: watchdog = poll files+loglines+logbytes+reads every 2 min, restart on 15 min frozen (45 min during the silent initial capture); pipeline = wait for /home/zee/models/Qwen3.8-27B-PARO-M2XFP4-FT/config.json → pack → serve :39475 GPU0 → KL vs kld-bf16.
+NOTE: chain2.sh's pack step needs `--draft /home/zee/models/hf/Qwen3.8-27B-DFlash2` added (edit the persisted copy first — the DF2 recipe's blk.64 = drafter needs it; discovered 00:20). Then read the three `/home/zee/models/rad/kld-{MAIN,EXACT,SEED1}-vs-bf16.json`, pick the lowest mean KL (baselines: RTN 0.0348, AWQ 0.0599), and for the winner run: df2 acceptance test, 30–60 min abort soak, GSM8K (scripts/night/gsm8k1.py against a serve of the winner container, port 39476, host binary pinned hip2). RTN GSM8K 200 = 92.5 %, conc 16× = 608 tok/s (the bars to beat/confirm).
+
+## RESUME AFTER BOOT (in order) — v2, crash-aware
+```bash
+cd /home/zee/code/llm && task stop-llama-swap                    # cold-starts vLLM onto GPUs at boot
+docker rm -f paro_s2_MAIN paro_s2_EXACT paro_s2_SEED1 2>/dev/null
+mkdir -p /tmp/night   # /tmp is tmpfs — tooling must be recreated after every boot
+cd /home/zee/code/vllm/ggz14/paroquant
+# launch STAGGERED (90s apart — simultaneous 52G mmaps storm amdgpu SVM):
+FORCE=1 PARO_HIP_VISIBLE=0 FT_EPOCHS=1 PARO_ROT_KERNEL=1 PARO_NAME=paro_s2_MAIN FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4 OUT=Qwen3.8-27B-PARO-M2XFP4-FT setsid nohup ./stage2-m2xfp4.sh finetune > /tmp/ft-MAIN.log 2>&1 &
+# (+90s)  same + PARO_HIP_VISIBLE=1 M2XFP4_FOLD=exact PARO_NAME=paro_s2_EXACT FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-exact OUT=Qwen3.8-27B-PARO-M2XFP4-FT-EXACT  > /tmp/ft-EXACT.log
+# (+180s) same + PARO_HIP_VISIBLE=2 PARO_SEED=1    PARO_NAME=paro_s2_SEED1 FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-seed1 OUT=Qwen3.8-27B-PARO-M2XFP4-FT-SEED1 > /tmp/ft-SEED1.log
+# watchdogs: recreate /tmp/night/watch-lane.sh (frozen-progress, phase-aware) + lanes.tsv; run one per lane
+```
+Watch: `watch -n 10 -c /tmp/ft-live.sh` (files %, bar, ETA, tripwire count, RAM).
+
+## CRASH 2026-10-22 14:24 — amdgpu SVM workqueue lockup
+Hard freeze, no OOM (0 hits), no GPU reset, no clean shutdown. Last kernel line: `workqueue: svm_range_restore_work [amdgpu] hogged CPU for >10000us 19 times`. Trigger: 3 concurrent torch FT processes (52 G mmap each) on the now-5-GPU box + a 4th radiance process probing devices. Mitigations in force: staggered lane starts; NO host radiance serve while lanes run (converts/serves go through docker with an explicit HIP pin); no 52 G pre-fault `cat`; kernel tripwire armed on `svm_range_restore_work|soft lockup`. If it recurs: drop to 2 lanes (SEED1 is the sacrificial one — MAIN + EXACT carry the quality story).
+
+## GPU PREFERENCE (user, 2026-10-22 20:55)
+**hip2 = 0000:2c:00.0 is the newest R9700 — prefer it for the heaviest training/compute lanes** on any future cold start or lane restart (current run keeps its placement mid-flight; a move re-pays ~1 h capture+replay). Order for new lanes: hip2 first, then hip4, hip1, hip0. hip3 = W6600, never.
 
 ## ROOT CAUSES FOUND TODAY (all evidence-backed — do not re-litigate)
 1. **GPU wedges → driver resets** = LACT **−100 mV undervolt** under sustained load. Fixed by user at 11:00 (all R9700s 0 offset / 0 clock offset / 250 W). Zero resets since, across 3 concurrent FTs. **Do not re-undervolt while training.**
