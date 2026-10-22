@@ -1267,10 +1267,24 @@ host tier stays below seven eighths full writes nothing.
   a copy out of VRAM finds a slot at once. Without that, copies fall behind a long prefill while
   each waits for a write to disk, and the next admission lands them under the scheduler's lock
   (`/sessions` `stall.flushes`).
+- **When the disk tier is full,** its least valuable entry makes room for a newcomer worth more
+  (`moved.disk_drops`); otherwise the newcomer is dropped from host memory, as with no disk tier.
+  Snapshots go the same way: the oldest on disk makes room for a newer one, or the store retires its
+  own. Nothing waits for room.
+- **Writes can be capped:** `--prefix-cache-spill-max-gb-per-day N` gives both files a budget of N GB
+  a day, refilled continuously: a burst may spend a day's worth at once, a steady stream gets the
+  daily rate, and over any 24 hours the drive takes at most two days' worth. With the budget spent
+  the tier writes nothing and the full host tier drops as with no disk tier; what is on disk stays
+  and is still read back. Set it against the drive's rated endurance (TBW over its warranty days).
+- **The host tier must hold one whole conversation:** `--prefix-cache-mib` below one
+  `--max-model-len` conversation refuses to start with the disk tier. Every finished turn is copied
+  to host memory, so a smaller host tier would give up the start of a long turn while the rest is
+  still being copied, and every long turn would pass through to disk.
 
 ```sh
 radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/radiance \
-  --prefix-cache-spill-mib 40960 --prefix-cache-spill-snapshots 256
+  --prefix-cache-spill-mib 40960 --prefix-cache-spill-snapshots 256 \
+  --prefix-cache-spill-max-gb-per-day 200
 ```
 
 - `--prefix-cache-spill DIR` turns the tier on; it needs `--prefix-cache-mib` and
@@ -1280,9 +1294,14 @@ radiance --model m.rad --prefix-cache-mib 30720 --prefix-cache-spill /var/cache/
   `--checkpoint-slots`; `0` keeps none on disk). Each conversation on disk needs its own, about
   `log2(tokens / --checkpoint-interval) + 2` under geometric backoff, so size it for how many
   conversations the file holds. A conversation whose snapshots were dropped reuses nothing.
+- `--prefix-cache-spill-max-gb-per-day N`: GB (10⁹ bytes) both files may write a day; `0`
+  (default) is unlimited.
 
-`/sessions` counts entries in `moved.to_disk`, `moved.from_disk` and `moved.disk_drops`, and
-snapshots in `linear.moved`.
+`/sessions` counts entries in `moved.to_disk`, `moved.from_disk` and `moved.disk_drops`, the bytes
+both files were given to write in `moved.disk_written_bytes`, the budget and what is left of it in
+`occupancy.disk_write_per_day` and `occupancy.disk_write_left`, and snapshots in `linear.moved`.
+`/metrics` has `radiance:prefix_cache_spill_written_bytes_total` and
+`radiance:prefix_cache_spill_write_left_bytes`.
 
 Restoring a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
@@ -1688,6 +1707,7 @@ The published vector, its JSON and the llama.cpp patches it was built against ar
 | `--prefix-cache-spill DIR` | off | move what the full host tier gives up to a file under DIR (§4.8) |
 | `--prefix-cache-spill-mib N` | 0 (off) | the disk tier's size for attention blocks |
 | `--prefix-cache-spill-snapshots N` | `--checkpoint-slots` | linear-state snapshots the disk tier holds; `0` none |
+| `--prefix-cache-spill-max-gb-per-day N` | 0 (unlimited) | GB both disk tier files may write a day; past it the full host tier drops |
 
 **Placement and state**
 
