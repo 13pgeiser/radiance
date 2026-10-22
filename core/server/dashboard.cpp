@@ -135,6 +135,7 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
                    { "to_disk", c.to_disk }, { "from_disk", c.from_disk },
                    { "disk_drops", c.disk_drops },
                    { "disk_written_bytes", c.disk_written_bytes },
+                   { "cold_drops", c.cold_drops },
                    { "restore_cuts", sm.prefix_restore_cuts },
                    { "failures", c.failures } };
     /* Snapshot store on a hybrid model: bytes per snapshot and slot count. `bytes_each` is 0

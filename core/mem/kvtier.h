@@ -81,6 +81,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rad {
@@ -136,7 +137,9 @@ public:
         std::string disk_dir;
         int64_t disk_cap_bytes  = 0;   /* 0 is off */
         int64_t disk_ckpt_slots = 0;
-        /* Bytes both files may write per day (WriteBudget); 0 is unlimited. */
+        /* Bytes both files may write per day (WriteBudget). 0 is a tenth of the file system
+         * under `disk_dir`; more than three tenths is cut to that. There is no unlimited
+         * setting. */
         int64_t disk_write_per_day = 0;
         /* The context of one conversation (--max-model-len). The disk tier needs a host tier
          * that holds at least that many tokens; see configure(). 0 skips the check. */
@@ -157,6 +160,10 @@ public:
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
+    /* Whether the entry has been used again since it was made: a lookup hit it, or it was lost
+     * before and made again (the ghost list). Only such an entry, or the snapshot keyed by it,
+     * is written to disk; see Rec::reused. */
+    bool reused(const BlockHash& key) const;
     /* The entry left the cache for good; its tier storage is returned. A record with a job out is
      * marked `doomed` instead and erased when the job reports. */
     void forget(const BlockHash& key);
@@ -316,9 +323,12 @@ public:
         int64_t to_disk = 0, from_disk = 0, disk_drops = 0;
         int64_t disk_bytes = 0;
         /* Bytes both files were handed out for writing, the daily write budget
-         * (--prefix-cache-spill-max-gb-per-day, 0 unlimited) and what is left of it now. With
-         * nothing left an entry the full host tier gives up is dropped, as with no disk tier. */
+         * (--prefix-cache-spill-max-gb-per-day) and what is left of it now. With nothing left an
+         * entry the full host tier gives up is dropped, as with no disk tier. */
         int64_t disk_written_bytes = 0, disk_write_per_day = 0, disk_write_left = 0;
+        /* Entries the full host tier gave up that went without a disk write because nothing had
+         * used them again (Rec::reused); also counted in `host_drops`. */
+        int64_t cold_drops = 0;
         int64_t host_bytes = 0;
         int64_t host_hits = 0;
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
@@ -366,6 +376,12 @@ private:
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on lru_of(*this); `it` is valid */
+        /* Used again since it was made: a lookup hit it, or its key was on the ghost list when it
+         * was made. Only a reused entry goes to disk. A conversation that never comes back, the
+         * bulk of an input-heavy workload with many one-off prompts, then writes nothing however
+         * fast it passes through host memory, and the disk tier writes at the rate conversations
+         * return, not at the prefill rate. */
+        bool     reused  = false;
         std::vector<int32_t> blocks;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
@@ -381,6 +397,13 @@ private:
     void free_disk(Rec& r);
     /* The record leaves for good: its slots go, the cache and the session view are told. */
     void lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it);
+    /* Keys of entries lost for good, the oldest forgotten first, as many as the disk tier holds:
+     * an entry made again under one of them is coming back, so counts as reused. */
+    void ghost(const BlockHash& key);
+    std::unordered_set<BlockHash, BlockHashHash> ghosts_;
+    std::deque<BlockHash> ghost_q_;
+    /* Whether `r` may take a disk slot. */
+    bool disk_worthy(const Rec& r) const { return disk_on() && r.reused; }
 
     /* Blocks in VRAM with no host copy yet. */
     bool wants_copy(const Rec& r) const;

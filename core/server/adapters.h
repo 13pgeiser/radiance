@@ -223,6 +223,7 @@ public:
         c.to_disk = s.to_disk; c.from_disk = s.from_disk; c.disk_drops = s.disk_drops;
         c.disk_bytes = s.disk_bytes;
         c.disk_written_bytes = s.disk_written_bytes;
+        c.cold_drops = s.cold_drops;
         c.disk_write_per_day = s.disk_write_per_day;
         c.disk_write_left = s.disk_write_left;
         c.disk_on = tiers_->disk_on();

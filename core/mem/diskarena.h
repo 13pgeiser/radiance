@@ -34,20 +34,22 @@
 namespace rad {
 
 /* A cap on what the disk tier writes, both files together (--prefix-cache-spill-max-gb-per-day):
- * a bucket that holds one day's bytes and refills at a day's bytes per 86400 s. A burst may spend
- * up to a day's worth at once, a steady stream gets the daily rate, and over any 24 hours the
- * drive takes at most two days' worth. A slot is charged when it is handed out for a write
+ * a bucket that holds a quarter of a day's bytes and refills at a day's bytes per 86400 s. A burst
+ * may spend six hours' worth at once, a steady stream gets the daily rate, and over any 24 hours
+ * the drive takes at most 1.25 days' worth. A slot is charged when it is handed out for a write
  * (DiskArena::alloc); one the budget cannot pay for is refused, and its owner drops the entry as
- * it would with no disk tier. Unlimited (0 per day) counts the bytes only. Thread-safe. */
+ * it would with no disk tier. There is no unlimited setting: a budget of 0 writes nothing.
+ * Thread-safe. */
 class WriteBudget {
 public:
+    static constexpr int64_t kBurstDiv = 4;
     void set_per_day(int64_t bytes, uint64_t now_ns);
     int64_t per_day() const { return per_day_; }
     /* Whether `bytes` can be written now; refills first. */
     bool can(int64_t bytes, uint64_t now_ns);
     /* Charges `bytes` if the bucket holds them. */
     bool take(int64_t bytes, uint64_t now_ns);
-    /* What the bucket holds now; 0 when unlimited. */
+    /* What the bucket holds now. */
     int64_t left(uint64_t now_ns);
     int64_t written() const { return written_.load(std::memory_order_relaxed); }
 
@@ -55,7 +57,8 @@ private:
     void refill(uint64_t now_ns);   /* under mu_ */
 
     std::mutex mu_;
-    int64_t per_day_ = 0;           /* 0 is unlimited */
+    int64_t per_day_ = 0;
+    int64_t cap_ = 0;               /* per_day_ / kBurstDiv */
     double  level_ = 0.0;           /* bytes the bucket holds */
     uint64_t last_ns_ = 0;
     std::atomic<int64_t> written_{0};
@@ -78,7 +81,7 @@ public:
     /* Whether reads and writes bypass the page cache (O_DIRECT). */
     bool    direct()     const { return direct_fd_ >= 0; }
 
-    /* The write budget both files share; none means unlimited. */
+    /* The write budget both files share; none means unlimited (the arena's own tests only). */
     void set_budget(WriteBudget* b) { budget_ = b; }
     /* Whether the budget can pay for one slot's write now. An owner asks before it makes room,
      * so a spent budget never drops what is already on disk for a write it cannot make. */

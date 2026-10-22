@@ -19,13 +19,14 @@ static constexpr int64_t kDioAlign = 4096;
 void WriteBudget::set_per_day(int64_t bytes, uint64_t now_ns) {
     std::lock_guard lk(mu_);
     per_day_ = std::max<int64_t>(0, bytes);
-    level_ = (double)per_day_;
+    cap_ = per_day_ / kBurstDiv;
+    level_ = (double)cap_;
     last_ns_ = now_ns;
 }
 
 void WriteBudget::refill(uint64_t now_ns) {
     if (now_ns > last_ns_) {
-        level_ = std::min((double)per_day_,
+        level_ = std::min((double)cap_,
                           level_ + (double)per_day_ * (double)(now_ns - last_ns_) / 86400e9);
         last_ns_ = now_ns;
     }
@@ -33,18 +34,15 @@ void WriteBudget::refill(uint64_t now_ns) {
 
 bool WriteBudget::can(int64_t bytes, uint64_t now_ns) {
     std::lock_guard lk(mu_);
-    if (per_day_ == 0) return true;
     refill(now_ns);
     return level_ >= (double)bytes;
 }
 
 bool WriteBudget::take(int64_t bytes, uint64_t now_ns) {
     std::lock_guard lk(mu_);
-    if (per_day_ > 0) {
-        refill(now_ns);
-        if (level_ < (double)bytes) return false;
-        level_ -= (double)bytes;
-    }
+    refill(now_ns);
+    if (level_ < (double)bytes) return false;
+    level_ -= (double)bytes;
     written_.fetch_add(bytes, std::memory_order_relaxed);
     return true;
 }
@@ -52,7 +50,7 @@ bool WriteBudget::take(int64_t bytes, uint64_t now_ns) {
 int64_t WriteBudget::left(uint64_t now_ns) {
     std::lock_guard lk(mu_);
     refill(now_ns);
-    return per_day_ == 0 ? 0 : (int64_t)level_;
+    return (int64_t)level_;
 }
 
 DiskArena::~DiskArena() { close(); }

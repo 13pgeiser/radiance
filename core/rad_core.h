@@ -868,8 +868,9 @@ struct Config {
     std::string prefix_cache_spill;
     int64_t prefix_cache_spill_mib = 0;
     int64_t prefix_cache_spill_snapshots = -1;
-    /* GB (10^9 bytes, as drives rate their endurance) both files may write per day; 0 is
-     * unlimited. Past it the full host tier drops as with no disk tier (WriteBudget). */
+    /* GB (10^9 bytes, as drives rate their endurance) both files may write per day; 0 is a
+     * tenth of the file system under the spill directory, and more than three tenths is cut to
+     * that. Past it the full host tier drops as with no disk tier (WriteBudget). */
     int64_t prefix_cache_spill_max_gb_per_day = 0;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer

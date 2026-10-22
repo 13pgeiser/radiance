@@ -22,6 +22,7 @@
 #include "sched_fakes.h"
 
 #include <algorithm>
+#include <sys/statvfs.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -3645,10 +3646,17 @@ static IdleTiers::Config disk_config(int64_t host_bytes, int64_t disk_bytes, int
     return c;
 }
 
+/* An entry published and hit by a later lookup: the disk tier takes only such entries. */
+static void used_again(IdleTiers& t, const BlockHash& k, const std::vector<int32_t>& blocks,
+                       uint64_t now_ns, int64_t depth = 0) {
+    t.note_used(k, blocks, now_ns, depth);
+    t.note_hits(&k, 1, now_ns);
+}
+
 /* Two entries copied and given up by VRAM: both are host-only. */
 static void two_on_host(IdleTiers& t) {
-    t.note_used(bh(1), {11}, 1 * SEC);
-    t.note_used(bh(2), {12}, 2 * SEC);
+    used_again(t, bh(1), {11}, 1 * SEC);
+    used_again(t, bh(2), {12}, 2 * SEC);
     CHECK_EQ(copy_now(t).size(), 2u);
     CHECK(drop_now(t, bh(1)));
     CHECK(drop_now(t, bh(2)));
@@ -3696,7 +3704,7 @@ TEST(a_full_host_tier_moves_its_least_valuable_entry_to_disk_not_a_copy) {
     two_on_host(t);
 
     /* A newer entry finds the arena full: the oldest host entry moves down instead of going. */
-    t.note_used(bh(3), {13}, 3 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     CHECK(t.starved());
     std::vector<TierJob> jobs;
@@ -3734,7 +3742,7 @@ TEST(an_entry_read_back_from_disk_leaves_the_disk) {
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
     two_on_host(t);
-    t.note_used(bh(3), {13}, 3 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
     copy_now(t);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);
@@ -3779,12 +3787,12 @@ TEST(reading_a_conversation_back_does_not_move_its_own_start_down) {
     IdleTiers t;
     CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
     /* A chain of two, then another conversation that pushes the chain's end to disk. */
-    t.note_used(bh(1), {11}, 1 * SEC, 0);
-    t.note_used(bh(2), {12}, 1 * SEC, 1);
+    used_again(t, bh(1), {11}, 1 * SEC, 0);
+    used_again(t, bh(2), {12}, 1 * SEC, 1);
     copy_now(t);
     CHECK(drop_now(t, bh(1)));
     CHECK(drop_now(t, bh(2)));
-    t.note_used(bh(9), {19}, 5 * SEC);
+    used_again(t, bh(9), {19}, 5 * SEC);
     copy_now(t);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);
@@ -3905,8 +3913,8 @@ TEST(a_full_disk_tier_drops_its_least_valuable_entry) {
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
     two_on_host(t);
-    t.note_used(bh(3), {13}, 3 * SEC);
-    t.note_used(bh(4), {14}, 4 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
+    used_again(t, bh(4), {14}, 4 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);
@@ -3923,7 +3931,7 @@ TEST(a_full_disk_tier_drops_its_least_valuable_entry) {
     copy_now(t);
     CHECK(drop_now(t, bh(3)));
     CHECK(drop_now(t, bh(4)));
-    t.note_used(bh(5), {15}, 5 * SEC);
+    used_again(t, bh(5), {15}, 5 * SEC);
     copy_now(t);
     jobs.clear();
     t.plan(16, &jobs);
@@ -3937,25 +3945,24 @@ TEST(a_full_disk_tier_drops_its_least_valuable_entry) {
     CHECK_EQ(t.disk_entries(), 1ll);
 }
 
-TEST(the_write_budget_pays_a_days_bytes_and_refills_over_the_day) {
+TEST(the_write_budget_pays_a_quarter_days_bytes_at_once_and_refills_over_the_day) {
     WriteBudget b;
     const uint64_t DAY = 86400ull * SEC;
-    b.set_per_day(1000, 0);
+    b.set_per_day(4000, 0);             /* a burst of 1000 */
     CHECK(b.take(600, 0));
     CHECK(!b.can(600, 0));
     CHECK(!b.take(600, 0));             /* refused, not charged */
     CHECK_EQ(b.left(0), 400ll);
     CHECK_EQ(b.written(), 600ll);
-    CHECK(b.take(600, DAY / 4));        /* a quarter day refilled 250 */
-    CHECK_EQ(b.left(DAY / 4), 50ll);
-    CHECK_EQ(b.left(10 * DAY), 1000ll); /* never more than a day's worth */
+    CHECK(b.take(600, DAY / 8));        /* an eighth of a day refilled 500, up to the burst */
+    CHECK_EQ(b.left(DAY / 8), 300ll);
+    CHECK_EQ(b.left(10 * DAY), 1000ll); /* never more than the burst */
 
-    WriteBudget u;                      /* unlimited: counts only */
-    u.set_per_day(0, 0);
-    CHECK(u.take(1ll << 40, 0));
-    CHECK(u.can(1ll << 40, 0));
-    CHECK_EQ(u.left(0), 0ll);
-    CHECK_EQ(u.written(), 1ll << 40);
+    WriteBudget none;                   /* no unlimited setting: 0 writes nothing */
+    none.set_per_day(0, 0);
+    CHECK(!none.can(1, 0));
+    CHECK(!none.take(1, DAY));
+    CHECK_EQ(none.written(), 0ll);
 }
 
 TEST(a_spent_write_budget_drops_on_host_and_keeps_what_is_on_disk) {
@@ -3963,14 +3970,14 @@ TEST(a_spent_write_budget_drops_on_host_and_keeps_what_is_on_disk) {
     REQUIRE(!d.path.empty());
     IdleTiers t;
     IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
-    c.disk_write_per_day = 1024;                /* one slot's write; refills ~12 mB/s */
+    c.disk_write_per_day = 4096;                /* a burst of one slot; refills ~47 mB/s */
     CHECK_OK(t.configure(c));
     REQUIRE(t.disk_on());
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
     two_on_host(t);
-    t.note_used(bh(3), {13}, 3 * SEC);
-    t.note_used(bh(4), {14}, 4 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
+    used_again(t, bh(4), {14}, 4 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);
@@ -3984,14 +3991,14 @@ TEST(a_spent_write_budget_drops_on_host_and_keeps_what_is_on_disk) {
     CHECK(lost[0] == bh(2));
     IdleTiers::Stats s = t.stats();
     CHECK_EQ(s.disk_written_bytes, 1024ll);
-    CHECK_EQ(s.disk_write_per_day, 1024ll);
+    CHECK_EQ(s.disk_write_per_day, 4096ll);
     CHECK(s.disk_write_left < 1024);
 
     /* A newer entry later: the spent budget takes nothing off the disk for it. */
     copy_now(t);
     CHECK(drop_now(t, bh(3)));
     CHECK(drop_now(t, bh(4)));
-    t.note_used(bh(5), {15}, 5 * SEC);
+    used_again(t, bh(5), {15}, 5 * SEC);
     copy_now(t);
     jobs.clear();
     t.plan(16, &jobs);
@@ -4001,6 +4008,73 @@ TEST(a_spent_write_budget_drops_on_host_and_keeps_what_is_on_disk) {
     CHECK(t.tier_of(bh(1)) == KVTier::Disk);
     CHECK_EQ(t.stats().disk_drops, 0ll);
     CHECK_EQ(t.stats().disk_written_bytes, 1024ll);
+}
+
+TEST(an_entry_nothing_used_again_is_dropped_without_a_write_until_it_comes_back) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
+    /* Two one-off entries: published, never hit. */
+    t.note_used(bh(1), {11}, 1 * SEC);
+    t.note_used(bh(2), {12}, 2 * SEC);
+    CHECK_EQ(copy_now(t).size(), 2u);
+    CHECK(drop_now(t, bh(1)));
+    CHECK(drop_now(t, bh(2)));
+    CHECK(!t.reused(bh(1)));
+    t.note_used(bh(3), {13}, 3 * SEC);
+    CHECK_EQ(copy_now(t).size(), 0u);
+    std::vector<TierJob> jobs;
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    CHECK(jobs[0].key == bh(1));
+    t.report(jobs[0], true);
+    REQUIRE_EQ(lost.size(), 1u);
+    CHECK_EQ(t.stats().cold_drops, 1ll);
+    CHECK_EQ(t.stats().to_disk, 0ll);
+    CHECK_EQ(t.stats().disk_written_bytes, 0ll);
+
+    /* The lost entry is made again: its conversation came back, so it may go down now. */
+    t.note_used(bh(1), {14}, 4 * SEC);
+    CHECK(t.reused(bh(1)));
+    CHECK(!t.reused(bh(3)));
+    CHECK_EQ(copy_now(t).size(), 1u);           /* bh(3) gets the freed slot; bh(1) waits */
+    jobs.clear();
+    t.plan(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    CHECK(jobs[0].key == bh(2));                /* the clean copy of one-off bh(3) is no victim */
+    t.report(jobs[0], true);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(1)));
+    jobs.clear();
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(1));
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    t.report(jobs[0], true);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    CHECK_EQ(t.stats().cold_drops, 2ll);
+    CHECK_EQ(t.stats().to_disk, 1ll);
+}
+
+TEST(the_write_budget_defaults_to_a_tenth_of_the_file_system_and_stops_at_three_tenths) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    struct statvfs fs{};
+    REQUIRE(statvfs(d.path.c_str(), &fs) == 0);
+    const int64_t fs_bytes = (int64_t)fs.f_blocks * (int64_t)fs.f_frsize;
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
+    CHECK_OK(t.configure(c));
+    CHECK_EQ(t.stats().disk_write_per_day, fs_bytes / 10);
+    c.disk_write_per_day = fs_bytes;                    /* a drive write a day */
+    IdleTiers big;
+    CHECK_OK(big.configure(c));
+    CHECK_EQ(big.stats().disk_write_per_day, fs_bytes * 3 / 10);
 }
 
 TEST(the_disk_tier_needs_a_host_tier_that_holds_one_conversation) {
@@ -4035,7 +4109,7 @@ TEST(a_failed_disk_transfer_drops_the_entry_and_its_slots) {
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
     two_on_host(t);
-    t.note_used(bh(3), {13}, 3 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
     copy_now(t);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);
@@ -4048,7 +4122,7 @@ TEST(a_failed_disk_transfer_drops_the_entry_and_its_slots) {
     /* Down again, then a read that does not match. */
     CHECK_EQ(copy_now(t).size(), 1u);
     CHECK(drop_now(t, bh(3)));
-    t.note_used(bh(4), {14}, 4 * SEC);
+    used_again(t, bh(4), {14}, 4 * SEC);
     copy_now(t);
     jobs.clear();
     t.plan(16, &jobs);
@@ -4073,8 +4147,8 @@ TEST(a_copy_refused_while_host_entries_move_to_disk_waits_for_their_slots) {
     IdleTiers t;
     CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
     two_on_host(t);
-    t.note_used(bh(3), {13}, 3 * SEC);
-    t.note_used(bh(4), {14}, 4 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
+    used_again(t, bh(4), {14}, 4 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);
@@ -4100,14 +4174,14 @@ TEST(with_a_disk_tier_a_copy_moves_a_more_valuable_host_entry_down_instead_of_wa
     REQUIRE(!d.path.empty());
     IdleTiers t;
     CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
-    t.note_used(bh(1), {11}, 5 * SEC);
-    t.note_used(bh(2), {12}, 6 * SEC);
+    used_again(t, bh(1), {11}, 5 * SEC);
+    used_again(t, bh(2), {12}, 6 * SEC);
     CHECK_EQ(copy_now(t).size(), 2u);
     CHECK(drop_now(t, bh(1)));
     CHECK(drop_now(t, bh(2)));
     /* Last used before both host entries: without a disk tier it would be held back and stay in
      * VRAM only. Here the least valuable host entry moves down and the copy gets its slot. */
-    t.note_used(bh(3), {13}, 2 * SEC);
+    used_again(t, bh(3), {13}, 2 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     CHECK_EQ(t.stats().held_back, 0ll);
     std::vector<TierJob> jobs;
@@ -4128,20 +4202,20 @@ TEST(a_conversation_read_back_from_disk_is_not_moved_down_to_make_its_own_room) 
     CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
     /* A chain of three with its start in host memory and the rest on disk, beside one other
      * conversation. */
-    t.note_used(bh(2), {12}, 1 * SEC, 1);
-    t.note_used(bh(3), {13}, 1 * SEC, 2);
+    used_again(t, bh(2), {12}, 1 * SEC, 1);
+    used_again(t, bh(3), {13}, 1 * SEC, 2);
     copy_now(t);
     CHECK(drop_now(t, bh(2)));
     CHECK(drop_now(t, bh(3)));
     std::vector<TierJob> jobs;
-    t.note_used(bh(1), {11}, 3 * SEC, 0);
+    used_again(t, bh(1), {11}, 3 * SEC, 0);
     copy_now(t);
     t.plan(16, &jobs);
     REQUIRE_EQ(jobs.size(), 1u);
     t.report(jobs[0], true);
     CHECK_EQ(copy_now(t).size(), 1u);
     CHECK(drop_now(t, bh(1)));
-    t.note_used(bh(9), {19}, 5 * SEC);
+    used_again(t, bh(9), {19}, 5 * SEC);
     copy_now(t);
     jobs.clear();
     t.plan(16, &jobs);
@@ -4172,10 +4246,10 @@ TEST(with_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_moves_down_for_a_c
     IdleTiers t;
     CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
     /* Host memory full of copies of entries VRAM still holds: no host-only entry to move. */
-    t.note_used(bh(1), {11}, 1 * SEC);
-    t.note_used(bh(2), {12}, 2 * SEC);
+    used_again(t, bh(1), {11}, 1 * SEC);
+    used_again(t, bh(2), {12}, 2 * SEC);
     CHECK_EQ(copy_now(t).size(), 2u);
-    t.note_used(bh(3), {13}, 5 * SEC);
+    used_again(t, bh(3), {13}, 5 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     CHECK_EQ(t.stats().held_back, 0ll);
     std::vector<TierJob> jobs;
@@ -4213,10 +4287,10 @@ TEST(with_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_moves_down_for_a_c
 TEST(without_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_is_no_victim) {
     IdleTiers t;
     CHECK_OK(t.configure(tier_config(2048, 1024)));
-    t.note_used(bh(1), {11}, 1 * SEC);
-    t.note_used(bh(2), {12}, 2 * SEC);
+    used_again(t, bh(1), {11}, 1 * SEC);
+    used_again(t, bh(2), {12}, 2 * SEC);
     CHECK_EQ(copy_now(t).size(), 2u);
-    t.note_used(bh(3), {13}, 5 * SEC);
+    used_again(t, bh(3), {13}, 5 * SEC);
     CHECK_EQ(copy_now(t).size(), 0u);
     CHECK_EQ(t.stats().held_back, 1ll);
     std::vector<TierJob> jobs;
@@ -4231,12 +4305,12 @@ TEST(with_a_disk_tier_the_host_tier_keeps_an_eighth_free_ahead_of_the_copies) {
     REQUIRE(!d.path.empty());
     IdleTiers t;
     CHECK_OK(t.configure(disk_config(16 * 1024, 16 * 1024, 1024, d.path)));   /* 16 slots */
-    for (uint64_t i = 1; i <= 14; ++i) t.note_used(bh(i), {(int32_t)(10 + i)}, i * SEC);
+    for (uint64_t i = 1; i <= 14; ++i) used_again(t, bh(i), {(int32_t)(10 + i)}, i * SEC);
     CHECK_EQ(copy_now(t).size(), 14u);
     std::vector<TierJob> jobs;
     t.plan_reserve(64, &jobs);
     CHECK_EQ(jobs.size(), 0u);                   /* two of sixteen free */
-    t.note_used(bh(15), {25}, 15 * SEC);
+    used_again(t, bh(15), {25}, 15 * SEC);
     CHECK_EQ(copy_now(t).size(), 1u);
     /* One left: the least recently used moves down, the copy of an entry still in VRAM too. */
     t.plan_reserve(64, &jobs);
@@ -4256,7 +4330,7 @@ TEST(with_a_disk_tier_the_host_tier_keeps_an_eighth_free_ahead_of_the_copies) {
 TEST(without_a_disk_tier_the_host_tier_keeps_no_reserve) {
     IdleTiers t;
     CHECK_OK(t.configure(tier_config(4 * 1024, 1024)));
-    for (uint64_t i = 1; i <= 4; ++i) t.note_used(bh(i), {(int32_t)(10 + i)}, i * SEC);
+    for (uint64_t i = 1; i <= 4; ++i) used_again(t, bh(i), {(int32_t)(10 + i)}, i * SEC);
     CHECK_EQ(copy_now(t).size(), 4u);
     std::vector<TierJob> jobs;
     t.plan_reserve(64, &jobs);
@@ -4269,7 +4343,7 @@ TEST(an_entry_forgotten_while_it_moves_to_disk_frees_both_slots) {
     IdleTiers t;
     CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
     two_on_host(t);
-    t.note_used(bh(3), {13}, 3 * SEC);
+    used_again(t, bh(3), {13}, 3 * SEC);
     copy_now(t);
     std::vector<TierJob> jobs;
     t.plan(16, &jobs);

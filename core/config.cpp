@@ -106,14 +106,27 @@ static const Flag g_flags[] = {
     { "--prefix-cache-spill",  "DIR",    "move what the full host tier gives up to a file under DIR\n"
     "                                    instead of dropping it, and read it back when its\n"
     "                                    conversation returns; nothing is on disk and in host memory\n"
-    "                                    at once. Needs --prefix-cache-mib and --prefix-cache-spill-mib,\n"
-    "                                    and a host tier that holds one --max-model-len conversation" },
+    "                                    at once, and only what was used again since it was made goes\n"
+    "                                    down. Needs --prefix-cache-mib and --prefix-cache-spill-mib,\n"
+    "                                    and a host tier that holds one --max-model-len conversation.\n"
+    "                                    WARNING: wears the drive. A server whose conversations\n"
+    "                                    outgrow host memory writes KV to it all day (about 25 KB a\n"
+    "                                    token for a 27B model at fp8_v4); an earlier write-through\n"
+    "                                    disk tier wore consumer drives out in weeks. Writes are\n"
+    "                                    capped by --prefix-cache-spill-max-gb-per-day. Prefer a\n"
+    "                                    drive you can replace over the system drive" },
     { "--prefix-cache-spill-mib", "N",   "the disk tier's size for KV blocks. 0 is off" },
     { "--prefix-cache-spill-snapshots", "N", "linear-state snapshots the disk tier holds (default: as\n"
     "                                    many as --checkpoint-slots); 0 keeps none on disk" },
-    { "--prefix-cache-spill-max-gb-per-day", "N", "GB both disk tier files may write per day; past it\n"
-    "                                    the full host tier drops as with no disk tier. 0 (default)\n"
-    "                                    is unlimited" },
+    { "--prefix-cache-spill-max-gb-per-day", "N", "GB both disk tier files may write a day (default 0: a\n"
+    "                                    tenth of the file system under --prefix-cache-spill a day);\n"
+    "                                    past it the full host tier drops as with no disk tier.\n"
+    "                                    More than three tenths is cut to that, and there is no\n"
+    "                                    unlimited setting. WARNING: a consumer TLC drive is rated\n"
+    "                                    for about 0.3 of its size a day over its warranty (600 TBW\n"
+    "                                    for 1 TB over five years), QLC for less; raising this spends\n"
+    "                                    the drive's life faster. Check its TBW and SMART\n"
+    "                                    'Percentage Used' before you do" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -1060,7 +1073,7 @@ const ShowRow kShow[] = {
                                                    : num(c.prefix_cache_spill_snapshots); } },
     { "--prefix-cache-spill-max-gb-per-day", [](const Config& c) {
           return c.prefix_cache_spill_max_gb_per_day ? num(c.prefix_cache_spill_max_gb_per_day)
-                                                     : std::string("0 (unlimited)"); } },
+                                                     : std::string("0 (a tenth of the file system)"); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

@@ -915,6 +915,10 @@ void PrefixCache::plan_ckpt_spill(int64_t low_water, std::vector<CkMove>* out) {
             if (victim == ck_by_prefix_.end() || c.used < victim->second.used) victim = it;
         }
         if (victim == ck_by_prefix_.end()) return;
+        /* Only a snapshot whose position was used again goes down (IdleTiers::reused): one of a
+         * conversation that never came back is retired as with no disk, so a stream of one-off
+         * prompts writes no snapshots. */
+        if (!tiers_ || !tiers_->reused(victim->first)) return;
         /* A spent write budget: the store retires as with no disk, and nothing on disk goes
          * for a write that cannot happen. */
         if (!ck_disk_->can_write()) return;

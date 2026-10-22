@@ -3,6 +3,7 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <sys/statvfs.h>
 #include <cstdio>
 #include <unordered_set>
 
@@ -53,6 +54,27 @@ int IdleTiers::configure(const Config& c) {
         return RAD_E_INVAL;
     }
     if (host_on() && cfg_.disk_cap_bytes > 0 && !cfg_.disk_dir.empty()) {
+        /* The write budget is never unlimited. A drive's rated endurance is about its size times
+         * 0.3 a day over its warranty for consumer TLC (600 TBW for 1 TB over five years), less
+         * for QLC; the file system's size stands in for the drive's. A tenth a day spends a third
+         * of that rating, three tenths all of it. */
+        struct statvfs fs{};
+        const int64_t fs_bytes = statvfs(cfg_.disk_dir.c_str(), &fs) == 0
+                                     ? (int64_t)fs.f_blocks * (int64_t)fs.f_frsize : 0;
+        const int64_t most = fs_bytes * 3 / 10;
+        if (cfg_.disk_write_per_day <= 0) {
+            cfg_.disk_write_per_day = fs_bytes / 10;
+            if (fs_bytes <= 0)
+                RAD_WARN("kv tiers: cannot size the file system under %s; the disk tier writes "
+                         "nothing unless --prefix-cache-spill-max-gb-per-day is given",
+                         cfg_.disk_dir.c_str());
+        } else if (fs_bytes > 0 && cfg_.disk_write_per_day > most) {
+            RAD_WARN("kv tiers: --prefix-cache-spill-max-gb-per-day is above three tenths of the "
+                     "file system under %s (%s) a day, which wears a consumer drive out within "
+                     "its warranty; cut to %s a day",
+                     cfg_.disk_dir.c_str(), humanb(fs_bytes).c_str(), humanb(most).c_str());
+            cfg_.disk_write_per_day = most;
+        }
         budget_.set_per_day(cfg_.disk_write_per_day, rad_mono_ns());
         disk_.set_budget(&budget_);
         ck_disk_.set_budget(&budget_);
@@ -104,12 +126,11 @@ int IdleTiers::configure(const Config& c) {
                           disk_.direct() ? "O_DIRECT" : "through the page cache");
             report_ += buf;
             std::snprintf(buf, sizeof buf,
-                          cfg_.disk_write_per_day > 0
-                              ? "\nkv tiers: the disk tier writes at most %s a day (both files); "
-                                "past that an entry the full host tier gives up is dropped"
-                              : "\nkv tiers: the disk tier's writes are not limited%s "
-                                "(--prefix-cache-spill-max-gb-per-day)",
-                          cfg_.disk_write_per_day > 0 ? humanb(cfg_.disk_write_per_day).c_str() : "");
+                          "\nkv tiers: only an entry used again since it was made goes to disk; "
+                          "the disk tier writes at most %s a day (both files, "
+                          "--prefix-cache-spill-max-gb-per-day), and past that an entry the full "
+                          "host tier gives up is dropped. Mind the drive's rated endurance (TBW)",
+                          humanb(cfg_.disk_write_per_day).c_str());
             report_ += buf;
             if (ck_disk_.enabled()) {
                 std::snprintf(buf, sizeof buf,
@@ -135,6 +156,8 @@ void IdleTiers::reset() {
     host_lru_.clear();
     disk_lru_.clear();
     clean_lru_.clear();
+    ghosts_.clear();
+    ghost_q_.clear();
     demoting_ = 0;
     wb_q_.clear();
     clean_q_.clear();
@@ -168,7 +191,9 @@ void IdleTiers::touch(const BlockHash& key, Rec& r, uint64_t now_ns) {
  * device records are ordered by the prefix cache's LRU (see the one-record rule in the header). */
 void IdleTiers::relist(const BlockHash& key, Rec& r) {
     if (r.pending || r.listed) return;
-    if (r.tier == KVTier::Device && (r.host_slot < 0 || !disk_on())) return;
+    /* A clean copy is a victim only when it may go to disk: dropping it would only ask for
+     * another copy, as with no disk tier. */
+    if (r.tier == KVTier::Device && (r.host_slot < 0 || !disk_worthy(r))) return;
     HostLru& l = lru_of(r);
     r.it = l.emplace_hint(l.end(), LruKey{ r.used_ns, r.depth }, key);
     r.listed = true;
@@ -202,8 +227,18 @@ void IdleTiers::free_disk(Rec& r) {
     r.disk_slot = -1;
 }
 
+void IdleTiers::ghost(const BlockHash& key) {
+    if (!disk_on() || !ghosts_.insert(key).second) return;
+    ghost_q_.push_back(key);
+    while ((int64_t)ghost_q_.size() > disk_.capacity()) {
+        ghosts_.erase(ghost_q_.front());
+        ghost_q_.pop_front();
+    }
+}
+
 void IdleTiers::lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it) {
     const BlockHash key = it->first;
+    ghost(key);
     unlist(it->second);
     free_host(it->second);
     free_disk(it->second);
@@ -250,6 +285,7 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
+    if (!r.reused && !ghosts_.empty() && ghosts_.erase(key)) r.reused = true;
     /* Before touch, which files a host record under it. */
     r.depth = depth;
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
@@ -263,8 +299,20 @@ void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
     std::lock_guard lk(mu_);
     for (int64_t i = 0; i < n; ++i) {
         auto it = recs_.find(keys[i]);
-        if (it != recs_.end()) touch(keys[i], it->second, now_ns);
+        if (it == recs_.end()) continue;
+        Rec& r = it->second;
+        touch(keys[i], r, now_ns);
+        if (!r.reused) {
+            r.reused = true;
+            relist(keys[i], r);      /* a clean copy becomes a victim */
+        }
     }
+}
+
+bool IdleTiers::reused(const BlockHash& key) const {
+    std::lock_guard lk(mu_);
+    auto it = recs_.find(key);
+    return it != recs_.end() && it->second.reused;
 }
 
 void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
@@ -325,6 +373,7 @@ void IdleTiers::forget(const BlockHash& key) {
     free_host(r);
     free_disk(r);
     recs_.erase(it);
+    ghost(key);
 }
 
 KVTier IdleTiers::tier_of(const BlockHash& key) const {
@@ -537,8 +586,10 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
         /* Down to disk when it has a slot for an entry worth this much, else dropped, and only
          * one worth less than the copy is dropped. A clean entry's copy is never dropped: its
          * entry, still in VRAM, would only ask for another. */
-        const int32_t disk_slot = disk_on() ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
+        const int32_t disk_slot =
+            disk_worthy(r) ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
         if (disk_slot < 0 && (!worth_less || r.tier == KVTier::Device)) break;
+        if (disk_on() && !r.reused) ++stats_.cold_drops;
         plan_down(ri, disk_slot, out);
         ++k;
     }
@@ -559,6 +610,15 @@ void IdleTiers::plan_reserve(int budget, std::vector<TierJob>* out) {
         if (fetch_ns_ != 0 && v.used_ns >= fetch_ns_) break;
         auto ri = recs_.find(l->begin()->second);
         if (ri == recs_.end()) { l->erase(l->begin()); continue; }
+        /* An entry nothing used again is dropped here as the next copy would drop it, without a
+         * write. (A clean copy is listed only when reused.) */
+        if (!ri->second.reused) {
+            ++stats_.cold_drops;
+            plan_down(ri, -1, out);
+            ++free;
+            ++k;
+            continue;
+        }
         const int32_t disk_slot = disk_slot_for(v);
         if (disk_slot < 0) break;
         plan_down(ri, disk_slot, out);

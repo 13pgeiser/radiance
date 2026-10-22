@@ -259,9 +259,10 @@ public:
         int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;   /* IdleTiers::Stats */
         /* The disk tier: entries moved down, read back, and dropped by its own capacity. */
         int64_t to_disk = 0, from_disk = 0, disk_drops = 0, disk_bytes = 0;
-        /* Bytes both disk files were written, the daily write budget (0 unlimited) and what is
+        /* Bytes both disk files were written, the daily write budget and what is
          * left of it (IdleTiers::Stats). */
         int64_t disk_written_bytes = 0, disk_write_per_day = 0, disk_write_left = 0;
+        int64_t cold_drops = 0;   /* given up without a disk write: never used again */
         /* Whether a host tier exists; an idle tier and an unconfigured one have equal counters. */
         bool host_on = false;
         bool disk_on = false;

@@ -476,7 +476,7 @@ std::string Metrics::render() const {
               "Bytes the disk tier wrote, blocks and snapshots (--prefix-cache-spill).", L,
               c_disk_written_.get());
     w.gauge("radiance:prefix_cache_spill_write_left_bytes",
-            "What is left of the disk tier's daily write budget; 0 with no budget "
+            "What is left of the disk tier's daily write budget; 0 with no disk tier "
             "(--prefix-cache-spill-max-gb-per-day).", L, g_disk_write_left_.get());
     w.gauge("radiance:draft_acceptance_ratio",
             "Fraction of speculative draft tokens accepted.", L, g_draft_accept_.get());
