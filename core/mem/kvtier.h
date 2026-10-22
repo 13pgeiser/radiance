@@ -23,12 +23,12 @@
  * reaches first, instead of dropping its first block for its last one. Every entry also expires
  * after --prefix-cache-ttl seconds unused, from whichever tier holds it (PrefixCache::expire).
  *
- * The disk tier (--prefix-cache-spill) is a victim cache under host memory, not a third copy. An
- * entry the full host tier gives up is written to disk instead of dropped, and its host slot is
- * freed when the write lands; one read back for a returning conversation leaves the disk the
- * moment it is in host memory again. So an entry is never on disk and in host memory at once,
- * and nothing is written while host memory is less than seven eighths full: the write rate is
- * the host tier's eviction rate, not the prefill rate. The last eighth is kept free by moving the
+ * The disk tier (--prefix-cache-spill) is a victim cache under host memory. An entry the full host
+ * tier gives up is written to disk instead of dropped, if it was used again and its conversation
+ * is long enough (disk_worthy), and its host slot is freed when the write lands. One read back for
+ * a returning conversation keeps its disk copy, so leaving host memory again costs no write. Nothing
+ * is written while host memory is less than seven eighths full, and the write rate is the rate
+ * conversations come back, capped by a daily budget, not the prefill rate. The last eighth is kept free by moving the
  * least valuable entries down ahead of need (plan_reserve), so a copy never waits for a write. A
  * full disk tier drops its least valuable entries, by the same order as the host tier.
  *
@@ -144,6 +144,10 @@ public:
         /* The context of one conversation (--max-model-len). The disk tier needs a host tier
          * that holds at least that many tokens; see configure(). 0 skips the check. */
         int64_t min_host_tokens = 0;
+        /* A chain shorter than this many tokens is not worth a disk write: computing it again
+         * costs about as little as reading it back (--prefix-cache-spill-min-tokens). Cut to a
+         * quarter of `min_host_tokens`. */
+        int64_t disk_min_tokens = 0;
     };
 
     int  configure(const Config& c);
@@ -156,7 +160,7 @@ public:
      * for one: once published, the request has stopped writing it. `depth` is the entry's block
      * index in its chain; among entries used at the same moment the deeper one is worth less. */
     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                   int64_t depth = 0);
+                   int64_t depth = 0, int64_t chain_blocks = 0);
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
@@ -326,9 +330,11 @@ public:
          * (--prefix-cache-spill-max-gb-per-day) and what is left of it now. With nothing left an
          * entry the full host tier gives up is dropped, as with no disk tier. */
         int64_t disk_written_bytes = 0, disk_write_per_day = 0, disk_write_left = 0;
-        /* Entries the full host tier gave up that went without a disk write because nothing had
-         * used them again (Rec::reused); also counted in `host_drops`. */
-        int64_t cold_drops = 0;
+        /* Entries the full host tier gave up without a disk write because nothing had used them
+         * again or their chain was too short (disk_eligible); also counted in `host_drops`.
+         * `disk_kept` counts entries that left host memory for disk without a write, their copy
+         * from an earlier trip still being there. */
+        int64_t cold_drops = 0, disk_kept = 0;
         int64_t host_bytes = 0;
         int64_t host_hits = 0;
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
@@ -368,8 +374,11 @@ private:
         /* Host copy: on a device record it makes the record clean; on a host record it is the
          * only copy. */
         int32_t  host_slot = -1;
-        /* Disk copy: on a disk record (or one moving to or from disk, held by the job), and on a
-         * clean device record whose host copy moved down; never beside a host copy. */
+        /* Disk copy: on a disk record (or one moving to or from disk, held by the job), on a
+         * clean device record whose host copy moved down, and beside the host copy of an entry
+         * read back from disk. A block never changes, so that copy stays valid and the entry
+         * leaves host memory again without a write: a conversation that comes back turn after
+         * turn is written once, not once a turn. Such a slot is reclaimed only with its entry. */
         int32_t  disk_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
@@ -382,6 +391,9 @@ private:
          * fast it passes through host memory, and the disk tier writes at the rate conversations
          * return, not at the prefill rate. */
         bool     reused  = false;
+        /* Blocks in the longest chain seen to hold this entry (note_used, note_hits): the
+         * conversation's length, which a start block alone does not show. */
+        int64_t  span    = 0;
         std::vector<int32_t> blocks;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
@@ -399,11 +411,19 @@ private:
     void lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it);
     /* Keys of entries lost for good, the oldest forgotten first, as many as the disk tier holds:
      * an entry made again under one of them is coming back, so counts as reused. */
-    void ghost(const BlockHash& key);
-    std::unordered_set<BlockHash, BlockHashHash> ghosts_;
+    void ghost(const BlockHash& key, int64_t span);
+    std::unordered_map<BlockHash, int64_t, BlockHashHash> ghosts_;   /* key -> span */
     std::deque<BlockHash> ghost_q_;
-    /* Whether `r` may take a disk slot. */
-    bool disk_worthy(const Rec& r) const { return disk_on() && r.reused; }
+    /* Whether `r` may ever go to disk: reused, and its chain at least --prefix-cache-spill-
+     * min-tokens long. Decides whether a clean copy is a victim at all. */
+    bool disk_eligible(const Rec& r) const {
+        return disk_on() && r.reused && r.span * cfg_.block_tokens >= cfg_.disk_min_tokens;
+    }
+    /* Whether `r` may go to disk now. As the write budget drains, the chain it takes grows: the
+     * minimum times the full budget over what is left, so a short chain stops being written
+     * first and the last of the budget goes to the conversations that cost most to compute
+     * again. */
+    bool disk_worthy(const Rec& r);
 
     /* Blocks in VRAM with no host copy yet. */
     bool wants_copy(const Rec& r) const;
@@ -495,6 +515,8 @@ private:
     /* Plans the host entry `ri` moving down to `disk_slot`, or dropped when it is -1. */
     void plan_down(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator ri,
                    int32_t disk_slot, std::vector<TierJob>* out);
+    /* The host entry `ri`, whose disk copy is still there, leaves host memory at once. */
+    void keep_down(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator ri);
     /* Work queues in arrival order. Each key appears at most once (the Rec's flag says so); a
      * key whose record changed is skipped when reached rather than searched for. */
     std::deque<BlockHash> wb_q_;       /* records wanting a host copy */

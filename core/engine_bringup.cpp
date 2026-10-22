@@ -3084,6 +3084,7 @@ int Engine::configure_kv() {
                                          ? ck_store_.capacity() : cfg_.prefix_cache_spill_snapshots;
                 tc.disk_write_per_day = cfg_.prefix_cache_spill_max_gb_per_day * 1000000000LL;
                 tc.min_host_tokens = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
+                tc.disk_min_tokens = cfg_.prefix_cache_spill_min_tokens;
             } else if (!cfg_.prefix_cache_spill.empty() || cfg_.prefix_cache_spill_mib > 0) {
                 RAD_WARN("kv tiers: the disk tier needs both --prefix-cache-spill and "
                          "--prefix-cache-spill-mib; it is off");

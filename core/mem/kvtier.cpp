@@ -37,9 +37,11 @@ int IdleTiers::configure(const Config& c) {
     }
 
     /* The disk tier sits under the host tier and takes only what it gives up, so it needs one, and
-     * one that holds a whole conversation. A smaller host tier gives up the start of a
-     * conversation while its own turn is still being copied out, so every long turn would pass
-     * through it to disk: the write-through the victim cache exists to avoid. */
+     * one that holds a whole conversation. A conversation read back from disk passes through host
+     * memory on its way to VRAM, and its next turn's copies come back there. A host tier smaller
+     * than the conversation gives up its start while the rest is still arriving, so a long
+     * conversation would be written again on every turn instead of once. One conversation, not
+     * --max-model-len over --max-num-seqs: a single sequence may reach the full length. */
     if (host_on() && cfg_.disk_cap_bytes > 0 && cfg_.min_host_tokens > 0 && cfg_.block_tokens > 0 &&
         arena_.capacity() * cfg_.block_tokens < cfg_.min_host_tokens) {
         const int64_t need = (cfg_.min_host_tokens + cfg_.block_tokens - 1) / cfg_.block_tokens *
@@ -76,6 +78,13 @@ int IdleTiers::configure(const Config& c) {
             cfg_.disk_write_per_day = most;
         }
         budget_.set_per_day(cfg_.disk_write_per_day, rad_mono_ns());
+        if (cfg_.min_host_tokens > 0 && cfg_.disk_min_tokens > cfg_.min_host_tokens / 4) {
+            RAD_WARN("kv tiers: --prefix-cache-spill-min-tokens %lld is above a quarter of "
+                     "--max-model-len; cut to %lld, since a conversation that long already costs "
+                     "far more to compute again than to read back",
+                     (long long)cfg_.disk_min_tokens, (long long)(cfg_.min_host_tokens / 4));
+            cfg_.disk_min_tokens = cfg_.min_host_tokens / 4;
+        }
         disk_.set_budget(&budget_);
         ck_disk_.set_budget(&budget_);
         if (disk_.open(cfg_.disk_dir, "kv-blocks", cfg_.entry_bytes, cfg_.disk_cap_bytes) != RAD_OK) {
@@ -119,17 +128,19 @@ int IdleTiers::configure(const Config& c) {
         if (disk_on()) {
             std::snprintf(buf, sizeof buf,
                           "\nkv tiers: an entry the full host tier gives up moves to disk under %s "
-                          "(%s, %lld tokens of context, %s) and leaves it when read back; a full "
+                          "(%s, %lld tokens of context, %s), and keeps its copy when read back; a full "
                           "disk tier drops its least recently used entries",
                           cfg_.disk_dir.c_str(), humanb(disk_.cap_bytes()).c_str(),
                           (long long)(disk_.capacity() * cfg_.block_tokens),
                           disk_.direct() ? "O_DIRECT" : "through the page cache");
             report_ += buf;
             std::snprintf(buf, sizeof buf,
-                          "\nkv tiers: only an entry used again since it was made goes to disk; "
+                          "\nkv tiers: only an entry used again since it was made, in a chain of "
+                          "at least %lld tokens (--prefix-cache-spill-min-tokens), goes to disk; "
                           "the disk tier writes at most %s a day (both files, "
                           "--prefix-cache-spill-max-gb-per-day), and past that an entry the full "
                           "host tier gives up is dropped. Mind the drive's rated endurance (TBW)",
+                          (long long)cfg_.disk_min_tokens,
                           humanb(cfg_.disk_write_per_day).c_str());
             report_ += buf;
             if (ck_disk_.enabled()) {
@@ -193,7 +204,9 @@ void IdleTiers::relist(const BlockHash& key, Rec& r) {
     if (r.pending || r.listed) return;
     /* A clean copy is a victim only when it may go to disk: dropping it would only ask for
      * another copy, as with no disk tier. */
-    if (r.tier == KVTier::Device && (r.host_slot < 0 || !disk_worthy(r))) return;
+    if (r.tier == KVTier::Device &&
+        (r.host_slot < 0 || (r.disk_slot < 0 && !disk_eligible(r))))
+        return;
     HostLru& l = lru_of(r);
     r.it = l.emplace_hint(l.end(), LruKey{ r.used_ns, r.depth }, key);
     r.listed = true;
@@ -227,8 +240,13 @@ void IdleTiers::free_disk(Rec& r) {
     r.disk_slot = -1;
 }
 
-void IdleTiers::ghost(const BlockHash& key) {
-    if (!disk_on() || !ghosts_.insert(key).second) return;
+void IdleTiers::ghost(const BlockHash& key, int64_t span) {
+    if (!disk_on()) return;
+    auto [g, fresh] = ghosts_.emplace(key, span);
+    if (!fresh) {
+        g->second = std::max(g->second, span);
+        return;
+    }
     ghost_q_.push_back(key);
     while ((int64_t)ghost_q_.size() > disk_.capacity()) {
         ghosts_.erase(ghost_q_.front());
@@ -238,7 +256,7 @@ void IdleTiers::ghost(const BlockHash& key) {
 
 void IdleTiers::lose(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator it) {
     const BlockHash key = it->first;
-    ghost(key);
+    ghost(key, it->second.span);
     unlist(it->second);
     free_host(it->second);
     free_disk(it->second);
@@ -280,12 +298,20 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
 /* ------------------------------------------------------------------ the cache's notices */
 
 void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                          int64_t depth) {
+                          int64_t depth, int64_t chain_blocks) {
     if (!host_on()) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
-    if (!r.reused && !ghosts_.empty() && ghosts_.erase(key)) r.reused = true;
+    r.span = std::max({ r.span, depth + 1, chain_blocks });
+    if (!ghosts_.empty()) {
+        auto g = ghosts_.find(key);
+        if (g != ghosts_.end()) {
+            r.reused = true;
+            r.span = std::max(r.span, g->second);
+            ghosts_.erase(g);
+        }
+    }
     /* Before touch, which files a host record under it. */
     r.depth = depth;
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
@@ -302,9 +328,10 @@ void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
         if (it == recs_.end()) continue;
         Rec& r = it->second;
         touch(keys[i], r, now_ns);
+        r.span = std::max(r.span, n);
         if (!r.reused) {
             r.reused = true;
-            relist(keys[i], r);      /* a clean copy becomes a victim */
+            relist(keys[i], r);      /* a clean copy may become a victim */
         }
     }
 }
@@ -371,9 +398,10 @@ void IdleTiers::forget(const BlockHash& key) {
     }
     unlist(r);
     free_host(r);
+    const int64_t span = r.span;
     free_disk(r);
     recs_.erase(it);
-    ghost(key);
+    ghost(key, span);
 }
 
 KVTier IdleTiers::tier_of(const BlockHash& key) const {
@@ -583,13 +611,19 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
         auto ri = recs_.find(l->begin()->second);
         if (ri == recs_.end()) { l->erase(l->begin()); continue; }
         Rec& r = ri->second;
+        /* Already on disk from an earlier trip: it leaves host memory without a write. */
+        if (r.disk_slot >= 0) {
+            keep_down(ri);
+            ++k;
+            continue;
+        }
         /* Down to disk when it has a slot for an entry worth this much, else dropped, and only
          * one worth less than the copy is dropped. A clean entry's copy is never dropped: its
          * entry, still in VRAM, would only ask for another. */
-        const int32_t disk_slot =
-            disk_worthy(r) ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
+        const bool worthy = disk_worthy(r);
+        const int32_t disk_slot = worthy ? disk_slot_for(LruKey{ r.used_ns, r.depth }) : -1;
         if (disk_slot < 0 && (!worth_less || r.tier == KVTier::Device)) break;
-        if (disk_on() && !r.reused) ++stats_.cold_drops;
+        if (disk_on() && !worthy) ++stats_.cold_drops;
         plan_down(ri, disk_slot, out);
         ++k;
     }
@@ -610,9 +644,17 @@ void IdleTiers::plan_reserve(int budget, std::vector<TierJob>* out) {
         if (fetch_ns_ != 0 && v.used_ns >= fetch_ns_) break;
         auto ri = recs_.find(l->begin()->second);
         if (ri == recs_.end()) { l->erase(l->begin()); continue; }
-        /* An entry nothing used again is dropped here as the next copy would drop it, without a
-         * write. (A clean copy is listed only when reused.) */
-        if (!ri->second.reused) {
+        Rec& r = ri->second;
+        if (r.disk_slot >= 0) {
+            keep_down(ri);
+            ++free;
+            ++k;
+            continue;
+        }
+        /* An entry not worth a write is dropped here as the next copy would drop it. A clean
+         * copy is not: dropping it would drop its VRAM entry too. */
+        if (!disk_worthy(r)) {
+            if (r.tier == KVTier::Device) break;
             ++stats_.cold_drops;
             plan_down(ri, -1, out);
             ++free;
@@ -625,6 +667,24 @@ void IdleTiers::plan_reserve(int budget, std::vector<TierJob>* out) {
         ++free;
         ++k;
     }
+}
+
+bool IdleTiers::disk_worthy(const Rec& r) {
+    if (!disk_eligible(r)) return false;
+    if (cfg_.disk_min_tokens <= 0 || cfg_.block_tokens <= 0) return true;
+    const int64_t left = budget_.left(rad_mono_ns());
+    if (left <= 0) return false;
+    const double need = (double)cfg_.disk_min_tokens * (double)budget_.burst() / (double)left;
+    return (double)(r.span * cfg_.block_tokens) >= need;
+}
+
+void IdleTiers::keep_down(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator ri) {
+    Rec& r = ri->second;
+    unlist(r);
+    free_host(r);
+    if (r.tier == KVTier::Host) r.tier = KVTier::Disk;
+    ++stats_.disk_kept;
+    relist(ri->first, r);
 }
 
 void IdleTiers::plan_down(std::unordered_map<BlockHash, Rec, BlockHashHash>::iterator ri,
@@ -809,6 +869,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
              * blocks. */
             if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
             free_host(r);
+            free_disk(r);
             recs_.erase(it);
             drop_rooted(job.key);
             if (on_drop_) on_drop_(job.key);
@@ -840,8 +901,8 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
         case TierJob::Kind::FromDisk:
             if (ok) {
-                /* In host memory only from here; the restore that follows keeps the host copy. */
-                free_disk(r);
+                /* The disk copy stays (Rec::disk_slot): leaving host memory again costs no
+                 * write. The restore that follows keeps the host copy. */
                 r.tier = KVTier::Host;
                 r.host_slot = job.host_slot;
                 if (now_ns) r.used_ns = now_ns;

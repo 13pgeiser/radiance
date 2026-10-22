@@ -430,7 +430,7 @@ int PrefixCache::insert(uint64_t session,
         for (int64_t b = 0; b < n_full; ++b) {
             auto it = map_.find(hs[(size_t)b]);
             if (it == map_.end()) continue;
-            tiers_->note_used(hs[(size_t)b], it->second.blocks, now, b);
+            tiers_->note_used(hs[(size_t)b], it->second.blocks, now, b, n_full);
         }
         tiers_->note_session(session, hs, n_tokens, now, label);
     }

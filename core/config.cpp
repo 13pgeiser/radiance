@@ -105,10 +105,11 @@ static const Flag g_flags[] = {
     "                                    is wanted" },
     { "--prefix-cache-spill",  "DIR",    "move what the full host tier gives up to a file under DIR\n"
     "                                    instead of dropping it, and read it back when its\n"
-    "                                    conversation returns; nothing is on disk and in host memory\n"
-    "                                    at once, and only what was used again since it was made goes\n"
-    "                                    down. Needs --prefix-cache-mib and --prefix-cache-spill-mib,\n"
-    "                                    and a host tier that holds one --max-model-len conversation.\n"
+    "                                    conversation returns. Only what was used again since it was\n"
+    "                                    made, in a conversation of --prefix-cache-spill-min-tokens,\n"
+    "                                    goes down, and an entry read back keeps its disk copy.\n"
+    "                                    Needs --prefix-cache-mib and --prefix-cache-spill-mib, and a\n"
+    "                                    host tier that holds one --max-model-len conversation.\n"
     "                                    WARNING: wears the drive. A server whose conversations\n"
     "                                    outgrow host memory writes KV to it all day (about 25 KB a\n"
     "                                    token for a 27B model at fp8_v4); an earlier write-through\n"
@@ -127,6 +128,14 @@ static const Flag g_flags[] = {
     "                                    for 1 TB over five years), QLC for less; raising this spends\n"
     "                                    the drive's life faster. Check its TBW and SMART\n"
     "                                    'Percentage Used' before you do" },
+    { "--prefix-cache-spill-min-tokens", "N", "shortest conversation, in tokens, the disk tier writes\n"
+    "                                    (default 4096, 0..65536, at most a quarter of\n"
+    "                                    --max-model-len); a shorter one is computed again about as\n"
+    "                                    fast as it is read back. As the write budget drains, the\n"
+    "                                    length it takes grows (N times the full budget over what is\n"
+    "                                    left), so the last of it goes to the longest conversations.\n"
+    "                                    WARNING: a lower value writes more short conversations and\n"
+    "                                    spends the drive's life on little saved compute" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -553,6 +562,7 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--prefix-cache-spill-mib")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-spill-snapshots")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_snapshots)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-spill-max-gb-per-day")) { if (!num(0, INT32_MAX, &c->prefix_cache_spill_max_gb_per_day)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-spill-min-tokens")) { if (!num(0, 65536, &c->prefix_cache_spill_min_tokens)) return RAD_E_INVAL; }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -1074,6 +1084,8 @@ const ShowRow kShow[] = {
     { "--prefix-cache-spill-max-gb-per-day", [](const Config& c) {
           return c.prefix_cache_spill_max_gb_per_day ? num(c.prefix_cache_spill_max_gb_per_day)
                                                      : std::string("0 (a tenth of the file system)"); } },
+    { "--prefix-cache-spill-min-tokens", [](const Config& c) {
+          return num(c.prefix_cache_spill_min_tokens); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

@@ -864,7 +864,7 @@ struct Config {
     int64_t prefix_cache_ttl = 3600;
     /* The disk tier under the host tier (core/mem/kvtier.h): a directory for its two files, their
      * size in MiB for blocks, and snapshot slots (-1: as many as the host store has). Entries and
-     * snapshots go there only when host memory gives them up, and leave when read back. */
+     * snapshots go there only when host memory gives them up. */
     std::string prefix_cache_spill;
     int64_t prefix_cache_spill_mib = 0;
     int64_t prefix_cache_spill_snapshots = -1;
@@ -872,6 +872,9 @@ struct Config {
      * tenth of the file system under the spill directory, and more than three tenths is cut to
      * that. Past it the full host tier drops as with no disk tier (WriteBudget). */
     int64_t prefix_cache_spill_max_gb_per_day = 0;
+    /* Shortest chain, in tokens, worth a disk write (IdleTiers::Config::disk_min_tokens);
+     * 0..65536, and at most a quarter of --max-model-len. */
+    int64_t prefix_cache_spill_min_tokens = 4096;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

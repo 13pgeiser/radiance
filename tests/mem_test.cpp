@@ -3734,7 +3734,7 @@ TEST(a_full_host_tier_moves_its_least_valuable_entry_to_disk_not_a_copy) {
     CHECK_EQ(copy_now(t).size(), 1u);           /* the slot went to the waiting copy */
 }
 
-TEST(an_entry_read_back_from_disk_leaves_the_disk) {
+TEST(an_entry_read_back_from_disk_is_in_host_memory_and_keeps_its_disk_copy) {
     DiskDir d;
     REQUIRE(!d.path.empty());
     IdleTiers t;
@@ -3771,7 +3771,7 @@ TEST(an_entry_read_back_from_disk_leaves_the_disk) {
     t.report(fetch[0], true, 10 * SEC);
     CHECK(t.tier_of(bh(1)) == KVTier::Host);
     CHECK(t.resident_off_device(bh(1)));
-    CHECK_EQ(t.disk_entries(), 1ll);            /* bh(2) only */
+    CHECK_EQ(t.disk_entries(), 2ll);            /* bh(2), and bh(1)'s copy kept */
     CHECK_EQ(t.stats().from_disk, 1ll);
     CHECK(lost.empty());
 
@@ -4077,6 +4077,134 @@ TEST(the_write_budget_defaults_to_a_tenth_of_the_file_system_and_stops_at_three_
     CHECK_EQ(big.stats().disk_write_per_day, fs_bytes * 3 / 10);
 }
 
+/* Host-only, reused, and part of a chain of `chain` blocks. */
+static void on_host(IdleTiers& t, uint64_t n, uint64_t at, int64_t chain = 1) {
+    t.note_used(bh(n), {(int32_t)n}, at * SEC, 0, chain);
+    const BlockHash k = bh(n);
+    t.note_hits(&k, 1, at * SEC);
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(drop_now(t, bh(n)));
+}
+
+TEST(an_entry_read_back_leaves_host_memory_again_without_a_write) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    CHECK_OK(t.configure(disk_config(2048, 4096, 1024, d.path)));
+    on_host(t, 1, 1);
+    on_host(t, 2, 2);
+    std::vector<TierJob> jobs;
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    t.report(jobs[0], true);
+    CHECK_EQ(t.stats().disk_written_bytes, 1024ll);
+
+    const BlockHash want[] = { bh(1) };
+    std::vector<TierJob> fetch;
+    CHECK_EQ(t.plan_fetch(want, 1, 10 * SEC, &fetch), 0ll);
+    REQUIRE_EQ(fetch.size(), 1u);
+    t.report(fetch[0], true, 10 * SEC);
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+    CHECK_EQ(t.disk_entries(), 1ll);            /* the copy stayed */
+
+    /* bh(2) is older and goes down with a write; then bh(1) leaves host memory without one. */
+    jobs.clear();
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(2));
+    t.report(jobs[0], true);
+    CHECK_EQ(t.stats().disk_written_bytes, 2048ll);
+    /* The chain just read is spared by the reserve (fetch_ns_); newer copies displace it. */
+    for (uint64_t n : { 3, 4 }) {
+        t.note_used(bh(n), {(int32_t)n}, (8 + n) * SEC, 0, 1);
+        const BlockHash k = bh(n);
+        t.note_hits(&k, 1, (8 + n) * SEC);
+    }
+    CHECK_EQ(copy_now(t).size(), 1u);           /* bh(3) takes the free slot, bh(4) waits */
+    jobs.clear();
+    t.plan(16, &jobs);
+    CHECK_EQ(jobs.size(), 0u);                  /* bh(1) leaves at once: no job, no write */
+    CHECK_EQ(copy_now(t).size(), 1u);
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    CHECK_EQ(t.stats().disk_kept, 1ll);
+    CHECK_EQ(t.stats().disk_written_bytes, 2048ll);
+    CHECK_EQ(t.arena().used_slots(), 2ll);      /* bh(3) and bh(4) */
+    CHECK(drop_now(t, bh(3)));                  /* VRAM gives it up; host memory has room */
+    CHECK(drop_now(t, bh(4)));
+    t.forget(bh(4));
+
+    /* And it reads back from the same copy. */
+    fetch.clear();
+    CHECK_EQ(t.plan_fetch(want, 1, 12 * SEC, &fetch), 0ll);
+    REQUIRE_EQ(fetch.size(), 1u);
+    t.report(fetch[0], true, 12 * SEC);
+    CHECK(t.tier_of(bh(1)) == KVTier::Host);
+    CHECK_EQ(t.stats().from_disk, 2ll);
+}
+
+TEST(a_chain_shorter_than_the_minimum_is_dropped_without_a_write) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(2048, 4096, 1024, d.path);
+    c.block_tokens = 16;
+    c.disk_min_tokens = 64;                     /* four blocks */
+    CHECK_OK(t.configure(c));
+    on_host(t, 1, 1, 3);                        /* a chain of 48 tokens */
+    on_host(t, 2, 2, 4);                        /* a chain of 64 tokens */
+    std::vector<TierJob> jobs;
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(1));
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    t.report(jobs[0], true);
+    CHECK_EQ(t.stats().cold_drops, 1ll);
+    on_host(t, 3, 3, 1);
+    jobs.clear();
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(2));
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+}
+
+TEST(as_the_write_budget_drains_only_longer_chains_go_to_disk) {
+    DiskDir d;
+    REQUIRE(!d.path.empty());
+    IdleTiers t;
+    IdleTiers::Config c = disk_config(4096, 8192, 1024, d.path);
+    c.block_tokens = 16;
+    c.disk_min_tokens = 64;
+    c.disk_write_per_day = 16384;               /* a burst of four slots */
+    CHECK_OK(t.configure(c));
+    on_host(t, 1, 1, 4);
+    on_host(t, 2, 2, 4);
+    on_host(t, 3, 3, 8);
+    on_host(t, 4, 4, 4);
+    std::vector<TierJob> jobs;
+    t.plan_reserve(16, &jobs);                  /* full budget: 64 tokens do */
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(1));
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    t.report(jobs[0], true);
+    on_host(t, 5, 5, 4);
+    jobs.clear();
+    t.plan_reserve(16, &jobs);                  /* three quarters left: 86 tokens needed */
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(2));
+    CHECK(jobs[0].kind == TierJob::Kind::DropHost);
+    t.report(jobs[0], true);
+    on_host(t, 6, 6, 4);
+    jobs.clear();
+    t.plan_reserve(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(3));                /* 128 tokens */
+    CHECK(jobs[0].kind == TierJob::Kind::ToDisk);
+    t.report(jobs[0], true);
+    CHECK_EQ(t.stats().cold_drops, 1ll);
+    CHECK_EQ(t.stats().to_disk, 2ll);
+}
+
 TEST(the_disk_tier_needs_a_host_tier_that_holds_one_conversation) {
     DiskDir d;
     REQUIRE(!d.path.empty());
@@ -4281,7 +4409,7 @@ TEST(with_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_moves_down_for_a_c
     REQUIRE_EQ(fetch.size(), 1u);
     t.report(fetch[0], true, 10 * SEC);
     CHECK(t.tier_of(bh(1)) == KVTier::Host);
-    CHECK_EQ(t.disk_entries(), 1ll);            /* bh(2) */
+    CHECK_EQ(t.disk_entries(), 2ll);            /* bh(2), and bh(1)'s copy kept */
 }
 
 TEST(without_a_disk_tier_the_host_copy_of_an_entry_still_in_vram_is_no_victim) {

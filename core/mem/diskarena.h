@@ -3,9 +3,9 @@
  * Backs the disk tier of the prefix cache (core/mem/kvtier.h): one store for cache entries and one
  * for linear-state snapshots, with the slot sizes of the host stores they take from (HostArena).
  * The tier is a victim cache. An entry or snapshot gets a slot here only when host memory gives it
- * up, and gives the slot back when it is read into host memory again, so nothing is held on disk
- * and in host memory at once. A server whose host tier stays below seven eighths full writes
- * nothing.
+ * up. A snapshot gives its slot back when read into host memory again; an entry keeps it, since a
+ * block never changes and leaving host memory again then costs no write. A server whose host tier
+ * stays below seven eighths full writes nothing.
  *
  * The file is created, sized with fallocate and unlinked at open: a full drive shows at startup
  * rather than mid-transfer, and the contents die with the process, crash included. Nothing is read
@@ -45,6 +45,8 @@ public:
     static constexpr int64_t kBurstDiv = 4;
     void set_per_day(int64_t bytes, uint64_t now_ns);
     int64_t per_day() const { return per_day_; }
+    /* What the bucket holds when full: a quarter of a day's bytes. */
+    int64_t burst() const { return cap_; }
     /* Whether `bytes` can be written now; refills first. */
     bool can(int64_t bytes, uint64_t now_ns);
     /* Charges `bytes` if the bucket holds them. */
