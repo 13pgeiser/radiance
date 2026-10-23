@@ -536,7 +536,7 @@ TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
     const RadEncoding plain = rad_enc_plain(RAD_BF16);
     const RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
     RadEncoding w4a = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
-    rad_enc_add_plane(&w4a, "zero", RAD_U4, 1, 128);
+    rad_enc_add_plane(&w4a, "zero", RAD_U8, 1, 128);
     for (int rank = 0; rank < 2; ++rank) {
         RadBuilder b;
         b.encs = {
