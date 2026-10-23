@@ -1,12 +1,21 @@
-# Hy-Memory-30B-A3B from Tencent's BF16 safetensors checkpoint. Keep attention, dense-first MLP,
-# shared expert, router, embeddings, norms and output head at the checkpoint dtype; quantize only the
-# 128 routed experts in each of the 47 sparse layers to native signed INT4 with BF16 group scales.
+# Hy-Memory-30B-A3B from Tencent's BF16 safetensors checkpoint. Quantize attention projections,
+# the dense first MLP and routed experts to native INT4. Keep shared MLPs, routers, norms, embeddings
+# and the output head at BF16. Routed experts use signed INT4 with BF16 group scales; other linears
+# use asymmetric U4 with F16 scales and zero points, the formats served by HYV3's W4A8 paths.
 #
 #   rad-convert <Hy-Memory-30B-A3B-BF16> \
 #       --recipe data/recipes/hy-memory-30b-a3b-bf16-w4.recipe -o hy-memory-30b-a3b-w4.rad
 #
-# The W4 expert GEMM consumes dynamic INT8 activations. The route weights, shared expert and FP32
-# routed/shared combine remain as in the BF16 graph. Use --tp 2 at serve time if one device cannot
-# hold the resulting .rad weights and KV cache.
+# The W4 GEMMs consume dynamic INT8 activations. Routed/shared outputs are reduced independently at
+# TP2 then combined in FP32. Use --tp 2 at serve time if one device cannot hold the .rad weights and
+# KV cache.
+
+blk.*.attn_q.weight                  rtn  codes=u4 zero=u4 group=128 scale=f16
+blk.*.attn_k.weight                  rtn  codes=u4 zero=u4 group=128 scale=f16
+blk.*.attn_v.weight                  rtn  codes=u4 zero=u4 group=128 scale=f16
+blk.*.attn_output.weight             rtn  codes=u4 zero=u4 group=128 scale=f16
+
+blk.0.ffn_gate_up.weight             rtn  codes=u4 zero=u4 group=128 scale=f16
+blk.0.ffn_down.weight                rtn  codes=u4 zero=u4 group=128 scale=f16
 
 blk.*.ffn_*_exps.*.weight            rtn  codes=i4 group=128 scale=bf16

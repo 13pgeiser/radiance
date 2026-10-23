@@ -535,12 +535,14 @@ TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
     meta.quant = "";
     const RadEncoding plain = rad_enc_plain(RAD_BF16);
     const RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    RadEncoding w4a = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_add_plane(&w4a, "zero", RAD_U4, 1, 128);
     for (int rank = 0; rank < 2; ++rank) {
         RadBuilder b;
         b.encs = {
-            { "attn_q.weight", plain }, { "attn_k.weight", plain },
-            { "attn_v.weight", plain }, { "attn_output.weight", plain },
-            { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
+            { "attn_q.weight", w4a }, { "attn_k.weight", w4a },
+            { "attn_v.weight", w4a }, { "attn_output.weight", w4a },
+            { "ffn_gate_up.weight", w4a }, { "ffn_down.weight", w4a },
             { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 },
             { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
             { "output.weight", plain },
@@ -554,6 +556,12 @@ TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
         CHECK_EQ(moe.c.expert_bf16, 0);
         CHECK_EQ(moe.c.n_ff_exp, 768);
         CHECK_EQ(moe.c.expert_base, rank * 64);
+        int asym_w4_gemms = 0;
+        for (const RecOp& op : b.ops) {
+            const RecParam* dtype = op.op == "gemm_nt_q" ? param(&op, "dtype") : nullptr;
+            if (dtype && dtype->sval == "w4a8i8_asym") ++asym_w4_gemms;
+        }
+        CHECK(asym_w4_gemms > 0);
         RadBatch batch = decode_batch();
         RadCtx run{}; run.b = &b; run.batch = &batch;
         hyv3_bf16::step(&run, &batch);
