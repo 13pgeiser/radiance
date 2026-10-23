@@ -51,6 +51,8 @@
 #undef QWEN35_NS
 #undef QWEN35_ARCH_ID
 #include "../arch/qwen35_w8a8/qwen35_w8a8.cpp"
+/* Tencent Hy-Memory: FP8 full attention with Q/K norm and sigmoid-correction MoE. */
+#include "../arch/hyv3_fp8/hyv3_fp8.cpp"
 /* The LLaMA family from a dense checkpoint: llama_fp8 under its other descriptor. */
 #undef LLAMA_DENSE_SRC
 #undef LLAMA_NS
@@ -427,6 +429,170 @@ TEST(fp8_qk_attention_normalizes_before_neox_rope) {
     CHECK(q_rope_issue < attn_issue); CHECK(k_rope_issue < attn_issue);
     const auto lint = lint_step(b, {&run});
     CHECK(lint.empty());
+}
+
+static RadModelMeta hyv3_fp8_test_meta() {
+    static const char* keys[] = {
+        "qk_norm", "moe_router_use_sigmoid", "moe_router_enable_expert_bias", "route_norm",
+        "enable_moe_fp32_combine", "attention_bias", "mlp_bias", "first_k_dense_replace",
+        "num_experts", "num_experts_per_tok", "num_shared_experts", "expert_hidden_dim",
+        "moe_intermediate_size", "router_scaling_factor", "mlp_layer_types",
+        "hyv3.kv_cache.0.k_scale", "hyv3.kv_cache.0.v_scale",
+        "hyv3.kv_cache.1.k_scale", "hyv3.kv_cache.1.v_scale",
+    };
+    static const char* vals[] = {
+        "1", "1", "1", "1", "1", "0", "0", "1", "128", "8", "1", "768", "1536",
+        "2.826", "dense sparse", "0.0376674123", "0.0004359654",
+        "0.0224609375", "0.0005318778",
+    };
+    RadModelMeta meta{};
+    meta.arch_id = "hyv3"; meta.name = "test-hyv3"; meta.quant = "fp8";
+    meta.n_layers = 2; meta.n_embd = 2048; meta.n_head = 32; meta.n_head_kv = 4;
+    meta.head_dim = 128; meta.n_ff = 6912; meta.n_vocab = 120832;
+    meta.n_ctx_train = 262144; meta.rms_eps = 1e-5f; meta.rope_theta = 11158840.0f;
+    meta.n_expert = 128; meta.n_expert_used = 8;
+    meta.n_kv = (int)(sizeof(keys) / sizeof(keys[0])); meta.kv_key = keys; meta.kv_val = vals;
+    return meta;
+}
+
+TEST(hyv3_fp8_declares_dense_then_sigmoid_moe_with_fp32_combine) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    RadBuildCtx ctx = build_ctx();
+    RadBuilder b;
+    RadArchProbe probe{};
+    CHECK_OK(hyv3_fp8::probe(&meta, &probe));
+    const int rc = hyv3_fp8::declare(&b, &meta, &ctx);
+    CHECK_EQ(rc, RAD_OK);
+    if (rc < 0) return;
+
+    const RecWeight* q_norm = find_w(b, "blk.0.attn_q_norm.weight");
+    const RecWeight* dense = find_w(b, "blk.0.ffn_gate_up.weight");
+    const RecWeight* expert = find_w(b, "blk.1.ffn_gate_up_exps.0.weight");
+    const RecMap* expert_map = find_map(b, "blk.1.ffn_gate_up_exps.0.weight");
+    const RecWeight* shared = find_w(b, "blk.1.ffn_gate_up_shexp.weight");
+    const RecWeight* router = find_w(b, "blk.1.glm_router.weight");
+    const RecWeight* bias = find_w(b, "blk.1.glm_router.correction");
+    CHECK(q_norm && dense && expert && expert_map && shared && router && bias);
+    CHECK_EQ(expert_map->src.size(), 2u);
+    CHECK_EQ(expert_map->src[0], std::string("model.layers.1.mlp.experts.0.gate_proj.weight"));
+    CHECK_EQ(expert_map->src[1], std::string("model.layers.1.mlp.experts.0.up_proj.weight"));
+    CHECK_EQ(q_norm->d.shape[0], 128);
+    CHECK_EQ(dense->d.shape[0], 13824); CHECK_EQ(dense->d.shape[1], 2048);
+    CHECK_EQ(expert->d.shape[0], 1536); CHECK_EQ(expert->d.shape[1], 2048);
+    CHECK_EQ(shared->d.shape[0], 3072); CHECK_EQ(shared->d.shape[1], 2048);
+    CHECK_EQ(router->d.shape[0], 128); CHECK_EQ(router->d.shape[1], 2048);
+    CHECK_EQ(bias->d.shape[0], 128); CHECK_EQ(bias->d.dtype, (uint32_t)RAD_F32);
+
+    auto& model = hyv3_fp8::models[0];
+    auto& moe = model.layers[1].moe;
+    CHECK_EQ(moe.c.n_ff_exp, 768); CHECK_EQ(moe.c.n_ff_shared, 1536);
+    CHECK_EQ(moe.c.expert_f32_scale, 1);
+    CHECK_EQ(moe.c.route_scale, 2.826); CHECK_EQ(moe.c.sigmoid_router, 1);
+    CHECK_EQ(moe.c.shared_fp32_combine, 1); CHECK_EQ(moe.gfold, false);
+    const RecOp* gather = b.op_of(moe.op_gather);
+    CHECK(gather != nullptr);
+    CHECK_EQ(gather->writes.size(), 1u);
+    CHECK_EQ(gather->writes[0], moe.w.moe);
+    CHECK(moe.op_moe_to_f32 && moe.op_shared_to_f32 && moe.op_combine_f32 &&
+          moe.op_combined_to_bf16);
+
+    RadBatch batch = decode_batch();
+    RadCtx run{}; run.b = &b; run.batch = &batch;
+    hyv3_fp8::step(&run, &batch);
+    auto issue_of = [&](rad_op h) {
+        for (size_t i = 0; i < run.issues.size(); ++i)
+            if (run.issues[i].op == h) return (int)i;
+        return -1;
+    };
+    const int gather_i = issue_of(moe.op_gather), routed_i = issue_of(moe.op_moe_to_f32);
+    const int shared_i = issue_of(moe.op_shared_to_f32), add_i = issue_of(moe.op_combine_f32);
+    const int cast_i = issue_of(moe.op_combined_to_bf16);
+    CHECK(gather_i >= 0 && routed_i >= 0 && shared_i >= 0 && add_i >= 0 && cast_i >= 0);
+    CHECK(gather_i < routed_i && routed_i < add_i && shared_i < add_i && add_i < cast_i);
+    const auto lint = lint_step(b, {&run});
+    CHECK(lint.empty());
+}
+
+TEST(hyv3_fp8_tensor_parallel_partitions_experts_and_shared_width) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.kv_dtype = RAD_F8E4M3;
+        RadBuilder b;
+        const int rc = hyv3_fp8::declare(&b, &meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        if (rc < 0) continue;
+        auto& model = hyv3_fp8::models[rank];
+        const auto& moe = model.layers[1].moe;
+        CHECK_EQ(moe.c.n_expert, 64);
+        CHECK_EQ(moe.c.expert_base, rank * 64);
+        CHECK_EQ(moe.c.n_ff_shared, 768);
+        CHECK_EQ(moe.c.shared_lo, rank * 768);
+        CHECK_EQ(moe.c.shared_hi, (rank + 1) * 768);
+        CHECK(moe.op_moe_ar && moe.op_shared_ar && !moe.op_ar);
+        CHECK(find_w(b, rank == 0 ? "blk.1.ffn_gate_up_exps.0.weight"
+                                   : "blk.1.ffn_gate_up_exps.64.weight") != nullptr);
+        CHECK_EQ(model.g.n_ff, 3456);
+        RadBatch batch = decode_batch();
+        RadCtx run{}; run.b = &b; run.batch = &batch; run.rank = rank;
+        hyv3_fp8::step(&run, &batch);
+        auto issue_of = [&](rad_op h) {
+            for (size_t i = 0; i < run.issues.size(); ++i)
+                if (run.issues[i].op == h) return (int)i;
+            return -1;
+        };
+        CHECK(issue_of(moe.op_gather) < issue_of(moe.op_moe_ar));
+        CHECK(issue_of(moe.op_moe_ar) < issue_of(moe.op_moe_to_f32));
+        CHECK(issue_of(moe.op_shared_ar) < issue_of(moe.op_shared_to_f32));
+        CHECK(issue_of(moe.op_combine_f32) < issue_of(moe.op_combined_to_bf16));
+        CHECK(lint_step(b, {&run}).empty());
+    }
+}
+
+TEST(hyv3_fp8_uses_static_layerwise_fp8_kv_descales) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    RadBuildCtx ctx = build_ctx();
+    ctx.kv_dtype = RAD_F8E4M3;
+    RadBuilder b;
+    const int rc = hyv3_fp8::declare(&b, &meta, &ctx);
+    CHECK_EQ(rc, RAD_OK);
+    if (rc < 0) return;
+    CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_F8E4M3);
+    auto& attn = hyv3_fp8::models[0].layers[0].attn;
+    CHECK(attn.op_k_descale && attn.op_v_descale);
+    CHECK(attn.k_descale && attn.v_descale);
+    const RecWeight* q = find_w(b, "blk.0.attn_q.weight");
+    CHECK(q != nullptr);
+    if (q) CHECK_EQ(q->d.shape[0], 4096);
+    const RecOp* k_fill = b.op_of(attn.op_k_descale);
+    const RecOp* v_fill = b.op_of(attn.op_v_descale);
+    CHECK(k_fill != nullptr && v_fill != nullptr);
+    if (k_fill) CHECK(std::fabs(pflt(k_fill, "value") - 0.0376674123) < 1e-9);
+    if (v_fill) CHECK(std::fabs(pflt(v_fill, "value") - 0.0004359654) < 1e-10);
+    const RecOp* store = b.op_of(attn.op_kv_store);
+    CHECK(store != nullptr);
+    if (store) {
+        CHECK(std::fabs(pflt(store, "k_scale") - 0.0376674123) < 1e-9);
+        CHECK(std::fabs(pflt(store, "v_scale") - 0.0004359654) < 1e-10);
+    }
+    const auto& attn1 = hyv3_fp8::models[0].layers[1].attn;
+    const RecOp* store1 = b.op_of(attn1.op_kv_store);
+    CHECK(store1 != nullptr);
+    if (store1) {
+        CHECK(std::fabs(pflt(store1, "k_scale") - 0.0224609375) < 1e-10);
+        CHECK(std::fabs(pflt(store1, "v_scale") - 0.0005318778) < 1e-10);
+    }
+    RadBatch batch = decode_batch();
+    RadCtx run{}; run.b = &b; run.batch = &batch;
+    hyv3_fp8::step(&run, &batch);
+    auto issue_of = [&](rad_op h) {
+        for (size_t i = 0; i < run.issues.size(); ++i)
+            if (run.issues[i].op == h) return (int)i;
+        return -1;
+    };
+    CHECK(issue_of(attn.op_k_descale) < issue_of(attn.op_attn));
+    CHECK(issue_of(attn.op_v_descale) < issue_of(attn.op_attn));
+    CHECK(lint_step(b, {&run}).empty());
 }
 
 TEST(the_alternation_puts_full_attention_at_3_and_7) {

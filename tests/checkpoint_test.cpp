@@ -88,6 +88,12 @@ T bf16(const std::string& name, std::vector<int64_t> shape, float tag) {
     return t;
 }
 
+T cache_scale_f32(const std::string& name, float value) {
+    T t{ name, "F32", {1}, std::vector<uint8_t>(4) };
+    std::memcpy(t.bytes.data(), &value, sizeof value);
+    return t;
+}
+
 T fp8(const std::string& name, std::vector<int64_t> shape) {
     T t{ name, "F8_E4M3", shape, {} };
     int64_t n = 1;
@@ -1683,6 +1689,25 @@ struct ConfigCase {
 };
 
 }  /* namespace */
+
+TEST(hyv3_static_kv_cache_scales_are_carried_into_model_metadata) {
+    const std::string dir = fresh_dir();
+    write_file(dir + "/config.json", R"({"model_type":"hy_v3","num_hidden_layers":1})");
+    write_shard(dir + "/kv_cache_scales.safetensors", {
+        cache_scale_f32("model.layers.0.self_attn.k_cache.scale", 0.0376674123f),
+        cache_scale_f32("model.layers.0.self_attn.v_cache.scale", 0.0004359654f),
+    });
+    write_file(dir + "/model.safetensors.index.json",
+               R"({"weight_map":{"model.layers.0.self_attn.k_cache.scale":"kv_cache_scales.safetensors","model.layers.0.self_attn.v_cache.scale":"kv_cache_scales.safetensors"}})");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const char* k = ck.meta().get("hyv3.kv_cache.0.k_scale");
+    const char* v = ck.meta().get("hyv3.kv_cache.0.v_scale");
+    REQUIRE(k && v);
+    CHECK(std::fabs(std::strtod(k, nullptr) - 0.0376674123) < 1e-9);
+    CHECK(std::fabs(std::strtod(v, nullptr) - 0.0004359654) < 1e-10);
+    std::filesystem::remove_all(dir);
+}
 
 TEST(config_json_fills_the_model_meta_as_each_family_spells_it) {
     const ConfigCase cases[] = {

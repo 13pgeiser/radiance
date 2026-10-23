@@ -856,6 +856,33 @@ int Checkpoint::open_safetensors(const std::string& path) {
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
     if (!is_file && !is_index) RAD_TRY(add_companions());
+    /* HYV3's FP8 release indexes its static per-layer K/V cache descales as scalar F32 tensors in
+     * kv_cache_scales.safetensors. They are runtime attention parameters, not model weights; carry
+     * them through metadata so the architecture can bake them into kv_store and descale operands. */
+    if (meta_.arch == "hyv3") {
+        for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+            for (const char* which : {"k", "v"}) {
+                const std::string source = "model.layers." + std::to_string(l) +
+                                           ".self_attn." + which + "_cache.scale";
+                const SrcTensor* t = find(source);
+                if (!t) continue;
+                if (t->rad_dtype != RAD_F32 || !t->data || t->bytes < 4 ||
+                    (!t->shape.empty() && t->numel() != 1)) {
+                    RAD_ERR("%s: HYV3 KV cache scale must be a scalar F32", source.c_str());
+                    return RAD_E_FORMAT;
+                }
+                float scale = 0.0f;
+                std::memcpy(&scale, t->data, sizeof scale);
+                if (!std::isfinite(scale) || scale <= 0.0f) {
+                    RAD_ERR("%s: HYV3 KV cache scale must be positive and finite", source.c_str());
+                    return RAD_E_FORMAT;
+                }
+                char value[32];
+                std::snprintf(value, sizeof value, "%.9g", (double)scale);
+                meta_.set("hyv3.kv_cache." + std::to_string(l) + "." + which + "_scale", value);
+            }
+        }
+    }
     /* FP8's block, where the checkpoint states one. */
     if (const char* bs = meta_.get("quantization_config.weight_block_size")) {
         long long r = 0, c = 0;

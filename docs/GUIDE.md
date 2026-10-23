@@ -273,6 +273,7 @@ and runs.
 | `qwen35_fp8` | the same, block-scaled fp8 |
 | `qwen35_w8a8` | the same, an int8 trunk rotated by a 128-wide Hadamard |
 | `qwen35moe_fp8` | Qwen3.5 / 3.6 MoE (35B-A3B), 256 experts, 8 a token |
+| `hyv3_fp8` | Tencent Hy-Memory-30B-A3B: imported FP8 weights, dense-first MoE, TP1/2, BF16 or static-scaled E4M3 KV |
 | `qwen4exp_fp8` | Qwen4-Exp / Qwen3.8-Flash-Next: hybrid Gated DeltaNet + gated attention, 512 experts |
 | `gemma4` | Gemma 4 text decoders (26B-A4B MoE and the dense members): bf16 trunk, routed experts bf16 or block fp8, and the DFlash drafter |
 | `gemma4_bf16` | Gemma 4 dense in bf16, with its vision tower |

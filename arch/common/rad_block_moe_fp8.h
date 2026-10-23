@@ -189,6 +189,9 @@ struct MoeFP8 {
         int     swiglu_quant = 0;
         /* A shared arm without its sigmoid gate: the gate plane is filled with 1. */
         int     shared_ungated = 0;
+        /* Add the routed and shared BF16 outputs in FP32, then round once to BF16, as HYV3's
+         * enable_moe_fp32_combine path does. This bypasses moe_gather's fused shared-arm add. */
+        int     shared_fp32_combine = 0;
         /* 4-bit experts (`i4*bf16[1x128]`) rather than E4M3 (`fp8_e4m3*bf16[128x128]`); for
          * Qwen3.8-Flash-Next this decides whether the model fits two cards (see the `moe_gemm_w4a8`
          * registry row). It is the stored encoding: probe() reads it from the first expert's
@@ -278,7 +281,10 @@ struct MoeFP8 {
         ActFP8  eff{};         /* [rows * top_k, n_ff_exp] */
         rad_buf edn     = 0;   /* [rows * top_k, n_embd]       bf16, in sorted order */
         /* back in token order, and the shared expert, one row per token */
-        rad_buf moe     = 0;   /* [max_tok, n_embd]           bf16 */
+        rad_buf moe     = 0;   /* [max_tok, n_embd]           bf16; separate routed output if needed */
+        rad_buf moe_f32 = 0;   /* [max_tok, n_embd]           f32; shared_fp32_combine only */
+        rad_buf shared_f32 = 0;/* [max_tok, n_embd]           f32; shared_fp32_combine only */
+        rad_buf combined_f32 = 0; /* [max_tok, n_embd]        f32; shared_fp32_combine only */
         rad_buf sgu     = 0;   /* [max_tok, 2 * n_ff_shared]  bf16 */
         ActFP8  sff{};         /* [max_tok, n_ff_shared] */
         rad_buf sout    = 0;   /* [max_tok, n_embd]           bf16 */
@@ -413,6 +419,8 @@ struct MoeFP8 {
     mutable bool         calib_dne_failed = false;
     void calib_experts_pass(RadCtx* c_, int64_t slots) const;
     rad_op op_sgate = 0;
+    rad_op op_moe_to_f32 = 0, op_shared_to_f32 = 0, op_combine_f32 = 0, op_combined_to_bf16 = 0;
+    rad_op op_moe_ar = 0, op_shared_ar = 0;
     rad_op op_ar = 0, op_add = 0;
     bool   ar_out = false;
     /* Which wires the consumer of this block's all-reduce takes. Set before declare; see
@@ -606,6 +614,12 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * all-reduce carries the others' share. */
     const bool shared = c.n_ff_shared > 0 && src.shared;
     if (shared && c.shared_ungated && src.shared_gate) return RAD_E_INVAL;
+    if (c.shared_fp32_combine && (!shared || !w.moe || !w.moe_f32 || !w.shared_f32 ||
+                                  !w.combined_f32)) {
+        fprintf(stderr, "radiance: layer %d requests an FP32 shared/routed combine without its "
+                        "shared arm and scratch buffers\n", l);
+        return RAD_E_INVAL;
+    }
     /* Whether `w.sgate` is excluded from buffer sharing; set with the shared arm and required by
      * the fused router's gate write (see there). */
     bool sgate_concurrent = false;
@@ -1287,12 +1301,14 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
     }
 
-    /* The gather folds the shared arm in, so `w.moe` is never written; `scale_rows` plus a
-     * separate gather would be two dispatches per layer and a 160 KiB round trip. */
-    gfold = shared;
+    /* Normally the gather folds the shared arm in, saving a dispatch and round trip. HYV3 asks
+     * for an FP32 addition of the two already-rounded BF16 outputs, so it gathers routed output
+     * separately and combines the two arms below. */
+    const bool separate_fp32_combine = shared && c.shared_fp32_combine;
+    gfold = shared && !separate_fp32_combine;
     for (int form = scatter_inv ? 0 : 1; form < 2 && !op_gather; ++form) {
         rad_buf grd[5] = { w.edn, w.ew, form ? w.sorted : w.inv, w.sout, w.sgate };
-        rad_buf gwr[1] = { w.h.x };
+        rad_buf gwr[1] = { separate_fp32_combine ? w.moe : w.h.x };
         op_gather = RAD_OP(b, form ? "moe_gather" : "moe_gather_inv",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                       RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
@@ -1371,6 +1387,25 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
+    if (separate_fp32_combine) {
+        const auto cast = [&](const char* from, const char* to) {
+            return RAD_OP(b, "cast",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                     RAD_STR("from", from), RAD_STR("to", to)),
+                          RAD_NOWEIGHTS);
+        };
+        op_moe_to_f32 = rw(b, cast("bf16", "f32"), {w.moe}, {w.moe_f32});
+        op_shared_to_f32 = rw(b, cast("bf16", "f32"), {w.sout}, {w.shared_f32});
+        op_combine_f32 = rw(b, RAD_OP(b, "add",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                           {w.moe_f32, w.shared_f32}, {w.combined_f32});
+        op_combined_to_bf16 = rw(b, cast("f32", "bf16"), {w.combined_f32}, {w.h.x});
+        if (!op_moe_to_f32 || !op_shared_to_f32 || !op_combine_f32 || !op_combined_to_bf16)
+            return RAD_E_INVAL;
+    }
+
     /* ---- The router GEMM and `router_topk_scatter` as one op, plus the shared gate when the
      * layer has one; up to the pair's row bound and the skinny GEMM's decode band. Unresolved, the
      * separate ops run. Declared here, after the gate weight, because it names both weights;
@@ -1426,7 +1461,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeSortRows
                                        ? c.rows : kMoeSortRows / c.top_k;
-            const bool gate = op_sgate != 0 && c.shared_ungated;
+            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine;
             if (gate && !sgate_concurrent) {
                 fprintf(stderr, "radiance: layer %d: the fused selection writes the shared gate "
                                 "ahead of its declared writer, which needs `sgate` out of the "
@@ -1456,14 +1491,25 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
-    if (g.world > 1)
-        op_ar = rw(b, RAD_OP(b, "all_reduce",
-                       RAD_PARAMS(RAD_INT("world_size", g.world),
-                                  RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
-                                  RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
-                                  RAD_INT("min_bytes", g.wire_min_bytes)),
-                       RAD_NOWEIGHTS),
-                   {w.h.x}, {w.h.x});
+    if (g.world > 1) {
+        const auto all_reduce = [&](const char* dtype, rad_buf buffer) {
+            return rw(b, RAD_OP(b, "all_reduce",
+                         RAD_PARAMS(RAD_INT("world_size", g.world),
+                                    RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
+                                    RAD_STR("dtype", dtype), RAD_INT("exact", g.wire_exact),
+                                    RAD_INT("min_bytes", g.wire_min_bytes)),
+                         RAD_NOWEIGHTS),
+                     {buffer}, {buffer});
+        };
+        if (separate_fp32_combine) {
+            /* Each arm is a tensor-parallel partial. Reduce the BF16 arm outputs independently,
+             * then perform HYV3's shared+routed addition in F32 before the final BF16 cast. */
+            op_moe_ar = all_reduce(g.dtype, w.moe);
+            op_shared_ar = all_reduce(g.dtype, w.sout);
+        } else {
+            op_ar = all_reduce(g.dtype, w.h.x);
+        }
+    }
     /* The same collective for a caller that runs it beside other work (issue_ar, a pipelined
      * prefill): at `overlap` 1 it gets the rows that hold fewer CUs while waiting on the link. */
     if (g.world > 1 && ar_overlap > 0)
@@ -1512,12 +1558,15 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
  * buffers are step-tall, so the pass offset applies as in an MlpFP8 slice. */
 inline void MoeFP8::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                               bool gate_done) const {
-    /* `gate_done`: the fused router already wrote this pass's gate. */
-    if (!gate_done && c.shared_ungated)
-        RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.sgate, r0, rows, 1));
-    else if (!gate_done)
+    /* `gate_done`: the fused router already wrote this pass's gate. An FP32 combine does not
+     * consume the ungated arm's ones plane, so skip its otherwise redundant fill. */
+    if (!gate_done && c.shared_ungated) {
+        if (!c.shared_fp32_combine)
+            RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.sgate, r0, rows, 1));
+    } else if (!gate_done) {
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
+    }
     sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
 
@@ -1717,12 +1766,33 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
-    if (!gather_taken(g, T, gather_out_rows, gather_out_rows6))
+    if (c.shared_fp32_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
         RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
                     brows(gather_inv ? w.inv : w.sorted, rows * k),
                     gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                    brow_slice(c.shared_fp32_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    if (op_moe_ar)
+        RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
+                    brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);
+    if (op_shared_ar)
+        RAD_ISSUE_N(c_, op_shared_ar, rows * g.n_embd,
+                    brow_slice(w.sout, r0, rows, g.n_embd), RAD_NONE);
+    if (c.shared_fp32_combine) {
+        RAD_ISSUE_N(c_, op_moe_to_f32, rows,
+                    brow_slice(w.moe, r0, rows, g.n_embd),
+                    brow_slice(w.moe_f32, r0, rows, g.n_embd));
+        RAD_ISSUE_N(c_, op_shared_to_f32, rows,
+                    brow_slice(w.sout, r0, rows, g.n_embd),
+                    brow_slice(w.shared_f32, r0, rows, g.n_embd));
+        RAD_ISSUE_N(c_, op_combine_f32, rows,
+                    brow_slice(w.moe_f32, r0, rows, g.n_embd),
+                    brow_slice(w.shared_f32, r0, rows, g.n_embd),
+                    brow_slice(w.combined_f32, r0, rows, g.n_embd));
+        RAD_ISSUE_N(c_, op_combined_to_bf16, rows,
+                    brow_slice(w.combined_f32, r0, rows, g.n_embd),
                     brow_slice(w.h.x, r0, rows, g.n_embd));
+    }
 
     /* A write that takes the all-reduce does it once for the whole step, deciding on T, so this
      * pass must ask with T, not its own rows. */
