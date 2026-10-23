@@ -28,7 +28,7 @@ docker rm -f paro_s2_MAIN paro_s2_EXACT paro_s2_SEED1 2>/dev/null
 mkdir -p /tmp/night   # /tmp is tmpfs — tooling must be recreated after every boot
 cd /home/zee/code/vllm/ggz14/paroquant
 # launch STAGGERED (90s apart — simultaneous 52G mmaps storm amdgpu SVM):
-FORCE=1 PARO_HIP_VISIBLE=0 FT_EPOCHS=1 PARO_ROT_KERNEL=1 PARO_NAME=paro_s2_MAIN FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4 OUT=Qwen3.8-27B-PARO-M2XFP4-FT setsid nohup ./stage2-m2xfp4.sh finetune > /tmp/ft-MAIN.log 2>&1 &
+**hip2 = 0000:2c:00.0 is the newest R9700 — prefer it for the heaviest training/compute lanes. AMENDED 2026-10-23 00:40 (user): 0000:03:00.0 (trx pcie 1, hip0) is the LAST to use.** Order: hip2 → hip4 → hip1 → hip0. hip3 = W6600, never.
 # (+90s)  same + PARO_HIP_VISIBLE=1 M2XFP4_FOLD=exact PARO_NAME=paro_s2_EXACT FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-exact OUT=Qwen3.8-27B-PARO-M2XFP4-FT-EXACT  > /tmp/ft-EXACT.log
 # (+180s) same + PARO_HIP_VISIBLE=2 PARO_SEED=1    PARO_NAME=paro_s2_SEED1 FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-seed1 OUT=Qwen3.8-27B-PARO-M2XFP4-FT-SEED1 > /tmp/ft-SEED1.log
 # watchdogs: recreate /tmp/night/watch-lane.sh (frozen-progress, phase-aware) + lanes.tsv; run one per lane
