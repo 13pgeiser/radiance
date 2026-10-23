@@ -11,7 +11,7 @@ plugin claims.
 | `arch/llama_dense_fp8` | `llama` | *(empty)* | the same graph from a bf16 checkpoint, linears made block fp8 by a recipe or kept bf16. MiniCPM5-2B |
 | `arch/qwen35_bf16` | `qwen35` | *(empty)* | the Qwen3.5/3.6/3.8 dense hybrid, served bf16 |
 | `arch/qwen35_fp8` | `qwen35` | `fp8_e4m3` | the same, block-scaled FP8 weights and activations |
-| `arch/hyv3_bf16` | `hyv3` | *(empty)* | Tencent Hy-Memory-30B-A3B BF16 safetensors; BF16 weights or 4-bit attention/dense/routed projections by recipe; TP1/2, BF16 KV |
+| `arch/hyv3_bf16` | `hyv3` | *(empty)* | Tencent Hy-Memory-30B-A3B BF16 safetensors; BF16, W4, W8A8, block-FP8 or MXFP4 weights by recipe; TP1/2, BF16 KV |
 | `arch/hyv3_fp8` | `hyv3` | `fp8` | Tencent Hy-Memory-30B-A3B-FP8; imported per-tensor E4M3 weights, one dense layer then sigmoid-routed MoE; TP1/2, BF16 or static-scaled E4M3 KV |
 | `arch/qwen35_w8a8` | `qwen35` | `w8a8_fwht128` | `qwen35_fp8` with an int8 trunk: i8 weights with a bf16 scale per 128 of K, rotated by a 128-wide Hadamard, against int8 activations under the same rotation (`data/recipes/q38-27b-w8a8-df2.recipe`) |
 | `arch/qwen35moe_fp8` | `qwen35moe` | `fp8_e4m3` | `qwen35_fp8` with the feed-forward routed |
@@ -308,9 +308,11 @@ higher-precision cache. The plugin refuses the unrelated `fp8_v4` and `k6_v4` ca
 The BF16 checkpoint can be converted without quantizing any weights, or with the starter
 `data/recipes/hy-memory-30b-a3b-bf16-w4.recipe`, which quantizes attention projections, the first
 dense MLP and routed experts to INT4. Shared MLPs, router, norms, embeddings and the output head stay
-BF16. The asymmetric linear W4A8 and signed expert W4A8 kernels use dynamic INT8 activations. Use
-TP2 at serve time if one device cannot hold the model and cache. GGUF input and numerical parity
-tests are not implemented yet.
+BF16. The asymmetric linear W4A8 and signed expert W4A8 kernels use dynamic INT8 activations.
+The BF16-source block-FP8 and MXFP4 recipes quantize experts and regular linears; the INT8 recipe
+quantizes regular linears and the output head while routed experts remain BF16. Use TP2 at serve time
+if one device cannot hold the model and cache. GGUF input and numerical parity tests are not
+implemented yet.
 
 The architecture tests cover geometry, name/weight shapes, dense-to-MoE scheduling, TP1/TP2 graph
 lint, and the FP32 combine order. They do not yet establish numerical parity or a completed

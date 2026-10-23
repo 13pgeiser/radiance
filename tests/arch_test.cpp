@@ -569,6 +569,74 @@ TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
     }
 }
 
+TEST(hyv3_bf16_supports_int8_linear_recipes_at_tp2) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs = {
+            { "attn_q.weight", w8 }, { "attn_k.weight", w8 },
+            { "attn_v.weight", w8 }, { "attn_output.weight", w8 },
+            { "ffn_gate_up.weight", w8 }, { "ffn_down.weight", w8 },
+            { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain },
+            { "ffn_gate_up_shexp.weight", w8 }, { "ffn_down_shexp.weight", w8 },
+            { "output.weight", w8 },
+        };
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        if (rc < 0) continue;
+        int i8_gemms = 0;
+        for (const RecOp& op : b.ops) {
+            const RecParam* dtype = op.op == "gemm_nt_q" ? param(&op, "dtype") : nullptr;
+            if (dtype && dtype->sval == "i8a8") ++i8_gemms;
+        }
+        CHECK(i8_gemms > 0);
+        CHECK_EQ(find_w(b, "output.weight")->d.dtype, (uint32_t)RAD_I8);
+        const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
+        CHECK_EQ(moe.c.expert_bf16, 1);
+        RadBatch batch = decode_batch();
+        RadCtx run{}; run.b = &b; run.batch = &batch;
+        hyv3_bf16::step(&run, &batch);
+        CHECK(lint_step(b, {&run}).empty());
+    }
+}
+
+TEST(hyv3_bf16_selects_block_fp8_and_mxfp4_expert_formats) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const RadEncoding fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int format = 0; format < 2; ++format) {
+        const RadEncoding encoded = format == 0 ? fp8 : mx;
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuilder b;
+            b.encs = {
+                { "attn_q.weight", encoded }, { "attn_k.weight", encoded },
+                { "attn_v.weight", encoded }, { "attn_output.weight", encoded },
+                { "ffn_gate_up.weight", encoded }, { "ffn_down.weight", encoded },
+                { "ffn_gate_up_exps", encoded }, { "ffn_down_exps", encoded },
+                { "ffn_gate_up_shexp.weight", encoded }, { "ffn_down_shexp.weight", encoded },
+                { "output.weight", plain },
+            };
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
+            CHECK_EQ(rc, RAD_OK);
+            if (rc < 0) continue;
+            const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
+            CHECK_EQ(moe.c.expert_f32_scale, format == 0 ? 1 : 0);
+            CHECK_EQ(moe.c.expert_mx, format == 0 ? 0 : 1);
+            RadBatch batch = decode_batch();
+            RadCtx run{}; run.b = &b; run.batch = &batch;
+            hyv3_bf16::step(&run, &batch);
+            CHECK(lint_step(b, {&run}).empty());
+        }
+    }
+}
+
 TEST(hyv3_fp8_declares_dense_then_sigmoid_moe_with_fp32_combine) {
     RadModelMeta meta = hyv3_fp8_test_meta();
     RadBuildCtx ctx = build_ctx();
