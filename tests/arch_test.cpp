@@ -11,6 +11,7 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include <arch/rad_block_attn_qk_fp8.h>
 
 #include <array>
 #include <dlfcn.h>
@@ -346,6 +347,86 @@ TEST(llama_reads_its_rotary_scaling_by_type) {
             CHECK(!param(&op, "yarn_factor"));
         }
     }
+}
+
+TEST(fp8_qk_attention_normalizes_before_neox_rope) {
+    using namespace rad::arch;
+    RadModelMeta meta{};
+    meta.arch_id = "hyv3"; meta.name = "test-hyv3"; meta.quant = "fp8";
+    meta.n_layers = 1; meta.n_embd = 2048; meta.n_head = 32; meta.n_head_kv = 4;
+    meta.head_dim = 128; meta.n_ff = 6912; meta.n_vocab = 120832;
+    meta.n_ctx_train = 262144; meta.rms_eps = 1e-5f; meta.rope_theta = 11158840.0f;
+    RadBuildCtx ctx = build_ctx();
+    Geom g{};
+    CHECK_OK(geom_from(g, &meta, &ctx, "bf16", RAD_BF16));
+
+    RadBuilder b;
+    Names nm("");
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL; kd.dtype = RAD_BF16; kd.n_head_kv = g.n_head_kv;
+    kd.head_dim = g.head_dim;
+    const rad_kvgroup kv = rad_decl_kv_group(&b, "kv_attn", &kd);
+    CHECK_OK(rad_bind_layer_kv(&b, 0, kv));
+
+    AttnQKFP8::Wire w{};
+    w.x = decl_b(&b, nm.f("x"), RAD_BF16, {g.max_tok, g.n_embd});
+    w.h.x = decl_b(&b, nm.f("h"), RAD_BF16, {g.max_tok, g.n_embd});
+    CHECK_OK(w.h.declare_qs(&b, nm, g, "h", g.n_embd));
+    w.q = decl_b(&b, nm.f("q"), RAD_BF16, {g.max_tok, g.q_dim()});
+    w.k = decl_b(&b, nm.f("k"), RAD_BF16, {g.max_tok, g.kv_dim()});
+    w.v = decl_b(&b, nm.f("v"), RAD_BF16, {g.max_tok, g.kv_dim()});
+    w.attn.x = decl_b(&b, nm.f("attn"), RAD_BF16, {g.max_tok, g.q_dim()});
+    CHECK_OK(w.attn.declare_qs(&b, nm, g, "attn", g.q_dim()));
+    const rad_op init = rw(&b, RAD_OP(&b, "fill",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                        RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
+                             RAD_NOWEIGHTS),
+                         {}, {w.x});
+
+    AttnQKFP8::Src src{};
+    src.norm = nm.ckpt("model.layers.0.input_layernorm.weight");
+    src.q = nm.ckpt("model.layers.0.self_attn.q_proj.weight");
+    src.k = nm.ckpt("model.layers.0.self_attn.k_proj.weight");
+    src.v = nm.ckpt("model.layers.0.self_attn.v_proj.weight");
+    src.q_norm = nm.ckpt("model.layers.0.self_attn.q_norm.weight");
+    src.k_norm = nm.ckpt("model.layers.0.self_attn.k_norm.weight");
+    src.o = nm.ckpt("model.layers.0.self_attn.o_proj.weight");
+    AttnQKFP8 attn;
+    CHECK_OK(attn.declare(&b, nm, g, 0, kv, w, src));
+
+    const RecWeight* qw = find_w(b, "blk.0.attn_q.weight");
+    const RecWeight* kw = find_w(b, "blk.0.attn_k.weight");
+    const RecWeight* qn = find_w(b, "blk.0.attn_q_norm.weight");
+    CHECK(qw && kw && qn);
+    CHECK_EQ(qw->d.shape[0], 4096); CHECK_EQ(qw->d.shape[1], 2048);
+    CHECK_EQ(kw->d.shape[0], 512); CHECK_EQ(kw->d.shape[1], 2048);
+    CHECK_EQ(qn->d.shape[0], 128); CHECK_EQ(qn->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(qn->d.shard, RAD_SHARD_NONE);
+    int q_norms = 0, k_norms = 0;
+    for (const auto& op : b.ops) if (op.op == "rmsnorm" && pint(&op, "n") == 128) {
+        if (op.w.size() == 1 && op.w[0] == attn.w_q_norm) ++q_norms;
+        if (op.w.size() == 1 && op.w[0] == attn.w_k_norm) ++k_norms;
+    }
+    CHECK_EQ(q_norms, 1); CHECK_EQ(k_norms, 1);
+
+    RadBatch batch = decode_batch();
+    RadCtx run{}; run.b = &b; run.batch = &batch;
+    RAD_ISSUE(&run, init, brows(w.x, batch.n_tok));
+    attn.step(&run, &batch);
+    auto issue_of = [&](rad_op h) {
+        for (size_t i = 0; i < run.issues.size(); ++i)
+            if (run.issues[i].op == h) return (int)i;
+        return -1;
+    };
+    const int q_norm_issue = issue_of(attn.op_q_norm), k_norm_issue = issue_of(attn.op_k_norm);
+    const int q_rope_issue = issue_of(attn.op_rope_q), k_rope_issue = issue_of(attn.op_rope_k);
+    const int attn_issue = issue_of(attn.op_attn);
+    CHECK(q_norm_issue >= 0); CHECK(k_norm_issue >= 0); CHECK(attn_issue >= 0);
+    CHECK(q_rope_issue >= 0); CHECK(k_rope_issue >= 0);
+    CHECK(q_norm_issue < q_rope_issue); CHECK(k_norm_issue < k_rope_issue);
+    CHECK(q_rope_issue < attn_issue); CHECK(k_rope_issue < attn_issue);
+    const auto lint = lint_step(b, {&run});
+    CHECK(lint.empty());
 }
 
 TEST(the_alternation_puts_full_attention_at_3_and_7) {
