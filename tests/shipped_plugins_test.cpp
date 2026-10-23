@@ -92,7 +92,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "flux3distilled", "" },
         { "gemma3", "" }, { "gemma4", "" },
         { "gemma4", "compressed-tensors" }, { "glm5next", "" },
-        { "hyv3", "" }, { "hyv3", "fp8" },
+        { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "lfm2", "" }, { "llama", "" },
         { "llama", "fp8_e4m3" }, { "qwen35", "" },
         { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" }, { "qwen35moe", "fp8_e4m3" },

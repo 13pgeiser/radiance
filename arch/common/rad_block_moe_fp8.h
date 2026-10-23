@@ -312,6 +312,13 @@ struct MoeFP8 {
          * already fused gate rows first, as this block wants. */
         const char* experts_gate_up = nullptr;
         const char* experts_down    = nullptr;
+        /* Some GGUF writers retain gate and up as separate stacked tensors. These three fields
+         * describe that layout; each expert's gate/up slices are fused at conversion. */
+        const char* experts_gate = nullptr;
+        const char* experts_up   = nullptr;
+        const char* shared_mlp_gate = nullptr;
+        const char* shared_mlp_up   = nullptr;
+        const char* shared_mlp_down = nullptr;
         const char* shared_gate = nullptr;   /* mlp.shared_expert_gate.weight, [1, n_embd] */
     };
 
@@ -538,21 +545,30 @@ inline int moe_expert_sources(RadBuilder* b, Names& nm, const char* tag, const c
 
 /* The gate_up and down name maps of one expert: a dim-0 slice of the stacked tensors, or the
  * checkpoint's per-expert gate and up joined along rows. `gate_up` false maps down alone. */
+inline int moe_map_gate_up(RadBuilder* b, Names& nm, const MoeFP8::Src& src, const char* guw,
+                           long long ge) {
+    if (src.experts_gate_up) return map_slice(b, guw, src.experts_gate_up, (int)ge);
+    if (src.experts_gate && src.experts_up)
+        return map_slice_concat(b, guw, {src.experts_gate, src.experts_up}, (int)ge);
+    return map_concat(b, guw, {nm.ckpt("%s.%lld.gate_proj.weight", src.experts, ge),
+                                nm.ckpt("%s.%lld.up_proj.weight", src.experts, ge)});
+}
+
 inline int moe_map_expert(RadBuilder* b, Names& nm, const MoeFP8::Src& src, const char* guw,
                           const char* dnw, long long ge, bool gate_up) {
-    if (src.experts_gate_up) {
-        /* The slice index is global: the checkpoint holds every expert. */
-        if (gate_up) RAD_ARCH_TRY(map_slice(b, guw, src.experts_gate_up, (int)ge));
+    if (gate_up) RAD_ARCH_TRY(moe_map_gate_up(b, nm, src, guw, ge));
+    if (src.experts_gate_up || src.experts_gate)
         return map_slice(b, dnw, src.experts_down, (int)ge);
-    }
-    const char* gate = nm.ckpt("%s.%lld.gate_proj.weight", src.experts, ge);
-    const char* up   = nm.ckpt("%s.%lld.up_proj.weight",   src.experts, ge);
-    if (gate_up) RAD_ARCH_TRY(map_concat(b, guw, { gate, up }));
     return map_copy(b, dnw, nm.ckpt("%s.%lld.down_proj.weight", src.experts, ge));
 }
 
 inline int MoeFP8::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* cfg) {
-    if (!cfg || (!src.experts && !src.experts_gate_up)) return RAD_E_INVAL;
+    if (!cfg || (!src.experts && !src.experts_gate_up && !src.experts_gate)) return RAD_E_INVAL;
+    const bool split_stack = src.experts_gate || src.experts_up;
+    if ((src.experts_gate_up && split_stack) ||
+        (split_stack && (!src.experts_gate || !src.experts_up || !src.experts_down ||
+                         src.experts)) ||
+        (src.experts_gate_up && (!src.experts_down || src.experts))) return RAD_E_INVAL;
     /* The caller names the expert in model numbering (the first this rank owns under expert
      * parallelism); declare() skips the ones mapped here.
      *
@@ -567,9 +583,7 @@ inline int MoeFP8::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config
     int f = 0;
     for (long long ge = g0; ge < gn && ge <= g0 + kMaxProtected; ++ge) {
         const char* guw = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
-        if (src.experts_gate_up) RAD_ARCH_TRY(map_slice(b, guw, src.experts_gate_up, (int)ge));
-        else RAD_ARCH_TRY(map_concat(b, guw, { nm.ckpt("%s.%lld.gate_proj.weight", src.experts, ge),
-                                               nm.ckpt("%s.%lld.up_proj.weight", src.experts, ge) }));
+        RAD_ARCH_TRY(moe_map_gate_up(b, nm, src, guw, ge));
         cfg->probed_count = ge - g0 + 1;
         RadEncoding e{};
         f = 0;
@@ -612,7 +626,10 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (c.rows <= 0) c.rows = g.max_tok;
     /* A rank whose slice of the shared arm is empty (see Config) declares no arm, and the
      * all-reduce carries the others' share. */
-    const bool shared = c.n_ff_shared > 0 && src.shared;
+    const bool split_shared = src.shared_mlp_gate || src.shared_mlp_up || src.shared_mlp_down;
+    if (split_shared && (!src.shared_mlp_gate || !src.shared_mlp_up || !src.shared_mlp_down ||
+                         src.shared)) return RAD_E_INVAL;
+    const bool shared = c.n_ff_shared > 0 && (src.shared || src.shared_mlp_gate);
     if (shared && c.shared_ungated && src.shared_gate) return RAD_E_INVAL;
     if (c.shared_fp32_combine && (!shared || !w.moe || !w.moe_f32 || !w.shared_f32 ||
                                   !w.combined_f32)) {
@@ -807,12 +824,16 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                              {w.logits}, {w.ids, w.ew, w.sorted, w.eoff, w.ecnt});
     }
 
-    /* Exactly one of a prefix or the two stacked tensors. */
-    const bool stacked = src.experts_gate_up != nullptr;
-    if (stacked != (src.experts_down != nullptr) || (stacked == (src.experts != nullptr))) {
-        fprintf(stderr, "radiance: a routed feed-forward takes EITHER an `experts` prefix or "
-                        "both stacked tensors; got prefix %s, gate_up %s, down %s\n",
+    /* Exactly one of a per-expert prefix, fused stacked gate_up, or separate stacked gate/up. */
+    const bool split_stack = src.experts_gate || src.experts_up;
+    const bool stacked = src.experts_gate_up || split_stack;
+    if ((src.experts_gate_up && split_stack) ||
+        (split_stack && (!src.experts_gate || !src.experts_up)) ||
+        stacked != (src.experts_down != nullptr) || (stacked == (src.experts != nullptr))) {
+        fprintf(stderr, "radiance: a routed feed-forward needs a per-expert prefix or complete "
+                        "stacked expert tensors; prefix %s, gate_up %s, gate %s, up %s, down %s\n",
                 src.experts ? "yes" : "no", src.experts_gate_up ? "yes" : "no",
+                src.experts_gate ? "yes" : "no", src.experts_up ? "yes" : "no",
                 src.experts_down ? "yes" : "no");
         return RAD_E_INVAL;
     }
@@ -1330,8 +1351,16 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* Probe the down projection first: what it reads (codes, or the bf16 plane for a plain
          * weight) decides what the gate writes. */
         const char* down_base = nm.f("blk.%d.ffn_down_shexp", l);
-        RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base,
-                                   { nm.ckpt("%s.down_proj.weight", src.shared) }));
+        const char* shared_down = src.shared_mlp_down
+                                      ? src.shared_mlp_down
+                                      : nm.ckpt("%s.down_proj.weight", src.shared);
+        const char* shared_gate = src.shared_mlp_gate
+                                      ? src.shared_mlp_gate
+                                      : nm.ckpt("%s.gate_proj.weight", src.shared);
+        const char* shared_up = src.shared_mlp_up
+                                    ? src.shared_mlp_up
+                                    : nm.ckpt("%s.up_proj.weight", src.shared);
+        RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base, { shared_down }));
         /* The code pair the gate writes, E4M3 or int8 (ActFP8::q8_fed); an int8 down projection
          * that quantises for itself also writes the int8 pair on this lane. */
         if (w.sff.cq()) {
@@ -1351,8 +1380,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * gate/up row parts stay, as a property of the stacked checkpoint tensor. */
         RAD_ARCH_TRY(sh_gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up_shexp", l),
                                         2 * c.n_ff_shared, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
-                                        { nm.ckpt("%s.gate_proj.weight", src.shared),
-                                          nm.ckpt("%s.up_proj.weight",   src.shared) },
+                                        { shared_gate, shared_up },
                                         w.h, w.sgu, c.rows,
                                         { c.n_ff_shared, c.n_ff_shared },
                                         c.shared_lo, c.shared_hi));
@@ -1363,7 +1391,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                    c.swiglu_limit));
         RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
                                      g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
-                                     { nm.ckpt("%s.down_proj.weight", src.shared) },
+                                     { shared_down },
                                      w.sff, w.sout, c.rows, {},
                                      c.shared_lo, c.shared_hi));
         /* The shared gate, replicated like the router so every rank computes the same gate. One

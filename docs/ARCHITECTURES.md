@@ -13,6 +13,7 @@ plugin claims.
 | `arch/qwen35_fp8` | `qwen35` | `fp8_e4m3` | the same, block-scaled FP8 weights and activations |
 | `arch/hyv3_bf16` | `hyv3` | *(empty)* | Tencent Hy-Memory-30B-A3B BF16 safetensors; BF16, W4, W8A8, block-FP8 or MXFP4 weights by recipe; TP1/2, BF16 KV |
 | `arch/hyv3_fp8` | `hyv3` | `fp8` | Tencent Hy-Memory-30B-A3B-FP8; imported per-tensor E4M3 weights, one dense layer then sigmoid-routed MoE; TP1/2, BF16 or static-scaled E4M3 KV |
+| `arch/hyv3_gguf` | `hyv3` | `gguf_ftype_15` | llama.cpp Hy-Memory Q4_K_M GGUF, dequantized and recipe-converted to native Radiance weights; TP1/2 |
 | `arch/qwen35_w8a8` | `qwen35` | `w8a8_fwht128` | `qwen35_fp8` with an int8 trunk: i8 weights with a bf16 scale per 128 of K, rotated by a 128-wide Hadamard, against int8 activations under the same rotation (`data/recipes/q38-27b-w8a8-df2.recipe`) |
 | `arch/qwen35moe_fp8` | `qwen35moe` | `fp8_e4m3` | `qwen35_fp8` with the feed-forward routed |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert |
@@ -305,18 +306,26 @@ is not established. The checkpoint index includes scalar per-layer K/V descales 
 attention. Use `--kv-cache-dtype fp8` for the checkpoint's static-scaled E4M3 cache, or `bf16` for a
 higher-precision cache. The plugin refuses the unrelated `fp8_v4` and `k6_v4` cache layouts.
 
-The BF16 checkpoint can be converted without quantizing any weights, or with the starter
+The BF16 checkpoint can be converted without quantizing any weights, or with
 `data/recipes/hy-memory-30b-a3b-bf16-w4.recipe`, which quantizes attention projections, the first
 dense MLP and routed experts to INT4. Shared MLPs, router, norms, embeddings and the output head stay
 BF16. The asymmetric linear W4A8 and signed expert W4A8 kernels use dynamic INT8 activations.
-The BF16-source block-FP8 and MXFP4 recipes quantize experts and regular linears; the INT8 recipe
-quantizes regular linears and the output head while routed experts remain BF16. Use TP2 at serve time
-if one device cannot hold the model and cache. GGUF input and numerical parity tests are not
-implemented yet.
+BF16-source block-FP8 and MXFP4 recipes quantize experts and regular linears; the W8 recipe quantizes
+regular linears and the output head while routed experts remain BF16. Use TP2 at serve time if one
+device cannot hold the model and cache.
 
-The architecture tests cover geometry, name/weight shapes, dense-to-MoE scheduling, TP1/TP2 graph
-lint, and the FP32 combine order. They do not yet establish numerical parity or a completed
-end-to-end conversion/serve run.
+The local llama.cpp Q4_K_M source is supported by `arch/hyv3_gguf` and
+`data/recipes/hy-memory-30b-a3b-gguf-q4k-to-w4.recipe`. It decodes Q4_K/Q6_K source tensors and
+re-quantizes them to native Radiance encodings; this adds loss to an already-quantized checkpoint.
+The GGUF's `hunyuan-dense` pre-tokenizer name is not in Radiance's tokenizer table, so pass the
+matching BF16 repository's `tokenizer.json` with `--tokenizer`. Prefer the BF16 source recipe when
+available. Both the BF16 W4 and GGUF-to-W4 artifacts passed a short TP2 generation smoke test; the
+BF16-source W8, block-FP8 and MXFP4 variants did too. These checks establish basic loading and
+inference only, not numerical parity or broad quality.
+
+Architecture tests cover geometry, GGUF tensor maps and Q4_K/Q6_K block decoding, dense-to-MoE
+scheduling, TP1/TP2 graph lint, and FP32 combine order. Numerical parity against Tencent/llama.cpp
+remains untested.
 
 ## `qwen35_w8a8`
 

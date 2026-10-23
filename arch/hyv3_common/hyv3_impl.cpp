@@ -11,6 +11,9 @@
 #ifndef HYV3_PLUGIN_NAME
 #define HYV3_PLUGIN_NAME "hyv3_fp8"
 #endif
+#ifndef HYV3_GGUF_SOURCE
+#define HYV3_GGUF_SOURCE 0
+#endif
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_qk_fp8.h>
 #include <arch/rad_block_mlp_fp8.h>
@@ -57,7 +60,13 @@ static Model models[MAX_RANKS];
 
 static int check_format(const RadModelMeta* meta) {
     const char* q = meta && meta->quant ? meta->quant : "";
-#if HYV3_FP8_SOURCE
+#if HYV3_GGUF_SOURCE
+    if (std::strcmp(q, "gguf_ftype_15") != 0) {
+        fprintf(stderr, "radiance: HYV3 GGUF adapter expects quant descriptor 'gguf_ftype_15'; "
+                        "got '%s'\n", *q ? q : "(none)");
+        return RAD_E_UNSUPPORTED;
+    }
+#elif HYV3_FP8_SOURCE
     if (std::strcmp(q, "fp8") != 0) {
         fprintf(stderr, "radiance: HYV3 FP8 expects quant descriptor 'fp8'; got '%s'\n",
                 *q ? q : "(none)");
@@ -262,11 +271,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.mw.sout = decl_b(b, nm.f("shared_out"), RAD_BF16, {T, g.n_embd});
     m.mw.sgate = decl_b(b, nm.f("shared_one"), RAD_BF16, {T, 1});
 
-    /* ---- Token embedding and head. The public FP8 release keeps both in BF16. */
+    /* ---- Token embedding and head. */
+#if HYV3_GGUF_SOURCE
+    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("token_embd.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("output_norm.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("output.weight"),
+                              nm.ckpt("token_embd.weight")));
+#else
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight")));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                               nm.ckpt("model.embed_tokens.weight")));
+#endif
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.final_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
@@ -297,8 +313,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.dense = (l == 0);
+#if HYV3_GGUF_SOURCE
+        const char* pre = nm.ckpt("blk.%lld", (long long)l);
+#else
         const char* pre = nm.ckpt("model.layers.%lld", (long long)l);
+#endif
         AttnQKFP8::Src as{};
+#if HYV3_GGUF_SOURCE
+        as.norm = nm.ckpt("%s.attn_norm.weight", pre);
+        as.q = nm.ckpt("%s.attn_q.weight", pre);
+        as.k = nm.ckpt("%s.attn_k.weight", pre);
+        as.v = nm.ckpt("%s.attn_v.weight", pre);
+        as.q_norm = nm.ckpt("%s.attn_q_norm.weight", pre);
+        as.k_norm = nm.ckpt("%s.attn_k_norm.weight", pre);
+        as.o = nm.ckpt("%s.attn_output.weight", pre);
+#else
         as.norm = nm.ckpt("%s.input_layernorm.weight", pre);
         as.q = nm.ckpt("%s.self_attn.q_proj.weight", pre);
         as.k = nm.ckpt("%s.self_attn.k_proj.weight", pre);
@@ -306,6 +335,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.q_norm = nm.ckpt("%s.self_attn.q_norm.weight", pre);
         as.k_norm = nm.ckpt("%s.self_attn.k_norm.weight", pre);
         as.o = nm.ckpt("%s.self_attn.o_proj.weight", pre);
+#endif
 #if HYV3_FP8_SOURCE
         if (kd.dtype == RAD_F8E4M3) {
             const std::string sk = "hyv3.kv_cache." + std::to_string(l) + ".k_scale";
@@ -325,23 +355,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         status = lay.attn.declare(b, nm, g, (int)l, m.kv_full, aw, as);
         if (status < 0) { fprintf(stderr, "radiance: hyv3: attention layer %lld declaration failed (%d)\n", (long long)l, status); return status; }
 
-        const char* mlp = nm.ckpt("%s.mlp", pre);
         if (lay.dense) {
             MlpFP8::Src ds{};
+#if HYV3_GGUF_SOURCE
+            ds.norm = nm.ckpt("%s.ffn_norm.weight", pre);
+            ds.gate = nm.ckpt("%s.ffn_gate.weight", pre);
+            ds.up = nm.ckpt("%s.ffn_up.weight", pre);
+            ds.down = nm.ckpt("%s.ffn_down.weight", pre);
+#else
+            const char* mlp = nm.ckpt("%s.mlp", pre);
             ds.norm = nm.ckpt("%s.post_attention_layernorm.weight", pre);
             ds.gate = nm.ckpt("%s.gate_proj.weight", mlp);
             ds.up = nm.ckpt("%s.up_proj.weight", mlp);
             ds.down = nm.ckpt("%s.down_proj.weight", mlp);
+#endif
             status = lay.dense_mlp.declare(b, nm, g, (int)l, dw, ds);
             if (status < 0) { fprintf(stderr, "radiance: hyv3: dense MLP declaration failed (%d)\n", status); return status; }
         } else {
             MoeFP8::Src ms{};
             ms.cfg = mc;
+#if HYV3_GGUF_SOURCE
+            ms.norm = nm.ckpt("%s.ffn_norm.weight", pre);
+            ms.router = nm.ckpt("%s.ffn_gate_inp.weight", pre);
+            ms.router_bias = nm.ckpt("%s.exp_probs_b", pre);
+            ms.experts_gate = nm.ckpt("%s.ffn_gate_exps.weight", pre);
+            ms.experts_up = nm.ckpt("%s.ffn_up_exps.weight", pre);
+            ms.experts_down = nm.ckpt("%s.ffn_down_exps.weight", pre);
+            ms.shared_mlp_gate = nm.ckpt("%s.ffn_gate_shexp.weight", pre);
+            ms.shared_mlp_up = nm.ckpt("%s.ffn_up_shexp.weight", pre);
+            ms.shared_mlp_down = nm.ckpt("%s.ffn_down_shexp.weight", pre);
+#else
+            const char* mlp = nm.ckpt("%s.mlp", pre);
             ms.norm = nm.ckpt("%s.post_attention_layernorm.weight", pre);
             ms.router = nm.ckpt("%s.router.gate.weight", mlp);
             ms.router_bias = nm.ckpt("%s.expert_bias", mlp);
             ms.experts = nm.ckpt("%s.experts", mlp);
             ms.shared = nm.ckpt("%s.shared_mlp", mlp);
+#endif
 #if !HYV3_FP8_SOURCE
             status = MoeFP8::probe(b, nm, (int)l, ms, &ms.cfg);
             if (status < 0) {
@@ -447,3 +497,4 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) {
 #undef HYV3_QUANT
 #undef HYV3_FP8_SOURCE
 #undef HYV3_PLUGIN_NAME
+#undef HYV3_GGUF_SOURCE

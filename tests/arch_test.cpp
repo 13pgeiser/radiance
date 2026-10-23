@@ -54,6 +54,7 @@
 /* Tencent Hy-Memory: FP8 full attention with Q/K norm and sigmoid-correction MoE. */
 #include "../arch/hyv3_fp8/hyv3_fp8.cpp"
 #include "../arch/hyv3_bf16/hyv3_bf16.cpp"
+#include "../arch/hyv3_gguf/hyv3_gguf.cpp"
 #include "hyv3_bf16_fixture.h"
 /* The LLaMA family from a dense checkpoint: llama_fp8 under its other descriptor. */
 #undef LLAMA_DENSE_SRC
@@ -528,6 +529,60 @@ TEST(hyv3_bf16_declares_checkpoint_geometry_and_plain_moe) {
     RadCtx run{}; run.b = &b; run.batch = &batch;
     hyv3_bf16::step(&run, &batch);
     CHECK(lint_step(b, {&run}).empty());
+}
+
+TEST(hyv3_gguf_maps_llamacpp_moe_tensors_and_lints_tp2) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "gguf_ftype_15";
+    RadArchProbe probe{};
+    CHECK_OK(hyv3_gguf::probe(&meta, &probe));
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs = {
+            { "attn_q.weight", plain }, { "attn_k.weight", plain },
+            { "attn_v.weight", plain }, { "attn_output.weight", plain },
+            { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
+            { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain },
+            { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
+            { "output.weight", plain },
+        };
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        const int rc = hyv3_gguf::declare(&b, &meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        if (rc < 0) continue;
+        auto mapped = [&](const char* target, const char* source) {
+            for (const RecMap& m : b.maps)
+                if (m.declared == target && m.src.size() == 1 && m.src[0] == source) return true;
+            return false;
+        };
+        CHECK(mapped("blk.0.attn_q.weight", "blk.0.attn_q.weight"));
+        CHECK(mapped("blk.1.glm_router.weight", "blk.1.ffn_gate_inp.weight"));
+        CHECK(mapped("blk.1.glm_router.correction", "blk.1.exp_probs_b"));
+        CHECK(mapped("token_embd.weight", "token_embd.weight"));
+        const std::string expert_name =
+            "blk.1.ffn_gate_up_exps." + std::to_string(rank * 64) + ".weight";
+        const std::string down_name =
+            "blk.1.ffn_down_exps." + std::to_string(rank * 64) + ".weight";
+        bool expert_gate_up = false, expert_down = false, shared_gate_up = false;
+        for (const RecMap& m : b.maps) {
+            if (m.declared == expert_name && m.src.size() == 2 &&
+                m.src[0] == "blk.1.ffn_gate_exps.weight" &&
+                m.src[1] == "blk.1.ffn_up_exps.weight") expert_gate_up = true;
+            if (m.declared == down_name && m.src.size() == 1 &&
+                m.src[0] == "blk.1.ffn_down_exps.weight") expert_down = true;
+            if (m.declared == "blk.1.ffn_gate_up_shexp.weight" && m.src.size() == 2 &&
+                m.src[0] == "blk.1.ffn_gate_shexp.weight" &&
+                m.src[1] == "blk.1.ffn_up_shexp.weight") shared_gate_up = true;
+        }
+        CHECK(expert_gate_up); CHECK(expert_down); CHECK(shared_gate_up);
+        const auto& moe = hyv3_gguf::models[rank].layers[1].moe;
+        CHECK_EQ(moe.c.expert_bf16, 1);
+        RadBatch batch = decode_batch();
+        RadCtx run{}; run.b = &b; run.batch = &batch;
+        hyv3_gguf::step(&run, &batch);
+        CHECK(lint_step(b, {&run}).empty());
+    }
 }
 
 TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
