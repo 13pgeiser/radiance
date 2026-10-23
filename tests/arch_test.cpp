@@ -53,6 +53,8 @@
 #include "../arch/qwen35_w8a8/qwen35_w8a8.cpp"
 /* Tencent Hy-Memory: FP8 full attention with Q/K norm and sigmoid-correction MoE. */
 #include "../arch/hyv3_fp8/hyv3_fp8.cpp"
+#include "../arch/hyv3_bf16/hyv3_bf16.cpp"
+#include "hyv3_bf16_fixture.h"
 /* The LLaMA family from a dense checkpoint: llama_fp8 under its other descriptor. */
 #undef LLAMA_DENSE_SRC
 #undef LLAMA_NS
@@ -455,6 +457,110 @@ static RadModelMeta hyv3_fp8_test_meta() {
     return meta;
 }
 
+TEST(hyv3_bf16_declares_checkpoint_geometry_and_plain_moe) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    RadArchProbe probe{};
+    CHECK_OK(hyv3_bf16::probe(&meta, &probe));
+    RadBuilder b;
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    b.encs = {
+        { "attn_q.weight", plain }, { "attn_k.weight", plain },
+        { "attn_v.weight", plain }, { "attn_output.weight", plain },
+        { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
+        { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain },
+        { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
+        { "output.weight", plain },
+    };
+    RadBuildCtx ctx = build_ctx();
+    const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
+    CHECK_EQ(rc, RAD_OK);
+    if (rc < 0) return;
+    const RecWeight* q_norm = find_w(b, "blk.0.attn_q_norm.weight");
+    const RecWeight* k_norm = find_w(b, "blk.0.attn_k_norm.weight");
+    const RecWeight* q = find_w(b, "blk.0.attn_q.weight");
+    const RecWeight* k = find_w(b, "blk.0.attn_k.weight");
+    const RecWeight* v = find_w(b, "blk.0.attn_v.weight");
+    const RecWeight* o = find_w(b, "blk.0.attn_output.weight");
+    const RecWeight* dense = find_w(b, "blk.0.ffn_gate_up.weight");
+    const RecWeight* dense_down = find_w(b, "blk.0.ffn_down.weight");
+    const RecWeight* expert = find_w(b, "blk.1.ffn_gate_up_exps.0.weight");
+    const RecWeight* expert_down = find_w(b, "blk.1.ffn_down_exps.0.weight");
+    const RecWeight* shared = find_w(b, "blk.1.ffn_gate_up_shexp.weight");
+    const RecWeight* shared_down = find_w(b, "blk.1.ffn_down_shexp.weight");
+    const RecWeight* router = find_w(b, "blk.1.glm_router.weight");
+    const RecWeight* correction = find_w(b, "blk.1.glm_router.correction");
+    REQUIRE(q_norm && k_norm && q && k && v && o && dense && dense_down && expert &&
+            expert_down && shared && shared_down && router && correction);
+    CHECK_EQ(q_norm->d.shape[0], hyv3_bf16_fixture::q_norm[0]);
+    CHECK_EQ(k_norm->d.shape[0], hyv3_bf16_fixture::k_norm[0]);
+    CHECK_EQ(router->d.shape[0], hyv3_bf16_fixture::router[0]);
+    CHECK_EQ(router->d.shape[1], hyv3_bf16_fixture::router[1]);
+    CHECK_EQ(correction->d.shape[0], hyv3_bf16_fixture::correction[0]);
+    CHECK_EQ(q->d.shape[0], hyv3_bf16_fixture::q_proj[0]);
+    CHECK_EQ(q->d.shape[1], hyv3_bf16_fixture::q_proj[1]);
+    CHECK_EQ(k->d.shape[0], hyv3_bf16_fixture::k_proj[0]);
+    CHECK_EQ(k->d.shape[1], hyv3_bf16_fixture::k_proj[1]);
+    CHECK_EQ(v->d.shape[0], hyv3_bf16_fixture::v_proj[0]);
+    CHECK_EQ(v->d.shape[1], hyv3_bf16_fixture::v_proj[1]);
+    CHECK_EQ(o->d.shape[0], hyv3_bf16_fixture::o_proj[0]);
+    CHECK_EQ(o->d.shape[1], hyv3_bf16_fixture::o_proj[1]);
+    CHECK_EQ(dense->d.shape[0], hyv3_bf16_fixture::dense_gate[0] +
+                                  hyv3_bf16_fixture::dense_up[0]);
+    CHECK_EQ(dense->d.shape[1], hyv3_bf16_fixture::dense_gate[1]);
+    CHECK_EQ(dense_down->d.shape[0], hyv3_bf16_fixture::dense_down[0]);
+    CHECK_EQ(dense_down->d.shape[1], hyv3_bf16_fixture::dense_down[1]);
+    CHECK_EQ(expert->d.shape[0], hyv3_bf16_fixture::expert_gate[0] +
+                                  hyv3_bf16_fixture::expert_up[0]);
+    CHECK_EQ(expert->d.shape[1], hyv3_bf16_fixture::expert_gate[1]);
+    CHECK_EQ(expert_down->d.shape[0], hyv3_bf16_fixture::expert_down[0]);
+    CHECK_EQ(expert_down->d.shape[1], hyv3_bf16_fixture::expert_down[1]);
+    CHECK_EQ(shared->d.shape[0], hyv3_bf16_fixture::shared_gate[0] +
+                                  hyv3_bf16_fixture::shared_up[0]);
+    CHECK_EQ(shared->d.shape[1], hyv3_bf16_fixture::shared_gate[1]);
+    CHECK_EQ(shared_down->d.shape[0], hyv3_bf16_fixture::shared_down[0]);
+    CHECK_EQ(shared_down->d.shape[1], hyv3_bf16_fixture::shared_down[1]);
+    const auto& moe = hyv3_bf16::models[0].layers[1].moe;
+    CHECK_EQ(moe.c.n_ff_exp, 768);
+    CHECK_EQ(moe.c.n_ff_shared, 768);
+    CHECK_EQ(moe.c.expert_bf16, 1);
+    RadBatch batch = decode_batch();
+    RadCtx run{}; run.b = &b; run.batch = &batch;
+    hyv3_bf16::step(&run, &batch);
+    CHECK(lint_step(b, {&run}).empty());
+}
+
+TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs = {
+            { "attn_q.weight", plain }, { "attn_k.weight", plain },
+            { "attn_v.weight", plain }, { "attn_output.weight", plain },
+            { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
+            { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 },
+            { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
+            { "output.weight", plain },
+        };
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        if (rc < 0) continue;
+        const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
+        CHECK_EQ(moe.c.expert_w4, 1);
+        CHECK_EQ(moe.c.expert_bf16, 0);
+        CHECK_EQ(moe.c.n_ff_exp, 768);
+        CHECK_EQ(moe.c.expert_base, rank * 64);
+        RadBatch batch = decode_batch();
+        RadCtx run{}; run.b = &b; run.batch = &batch;
+        hyv3_bf16::step(&run, &batch);
+        CHECK(lint_step(b, {&run}).empty());
+    }
+}
+
 TEST(hyv3_fp8_declares_dense_then_sigmoid_moe_with_fp32_combine) {
     RadModelMeta meta = hyv3_fp8_test_meta();
     RadBuildCtx ctx = build_ctx();
@@ -479,13 +585,13 @@ TEST(hyv3_fp8_declares_dense_then_sigmoid_moe_with_fp32_combine) {
     CHECK_EQ(q_norm->d.shape[0], 128);
     CHECK_EQ(dense->d.shape[0], 13824); CHECK_EQ(dense->d.shape[1], 2048);
     CHECK_EQ(expert->d.shape[0], 1536); CHECK_EQ(expert->d.shape[1], 2048);
-    CHECK_EQ(shared->d.shape[0], 3072); CHECK_EQ(shared->d.shape[1], 2048);
+    CHECK_EQ(shared->d.shape[0], 1536); CHECK_EQ(shared->d.shape[1], 2048);
     CHECK_EQ(router->d.shape[0], 128); CHECK_EQ(router->d.shape[1], 2048);
     CHECK_EQ(bias->d.shape[0], 128); CHECK_EQ(bias->d.dtype, (uint32_t)RAD_F32);
 
     auto& model = hyv3_fp8::models[0];
     auto& moe = model.layers[1].moe;
-    CHECK_EQ(moe.c.n_ff_exp, 768); CHECK_EQ(moe.c.n_ff_shared, 1536);
+    CHECK_EQ(moe.c.n_ff_exp, 768); CHECK_EQ(moe.c.n_ff_shared, 768);
     CHECK_EQ(moe.c.expert_f32_scale, 1);
     CHECK_EQ(moe.c.route_scale, 2.826); CHECK_EQ(moe.c.sigmoid_router, 1);
     CHECK_EQ(moe.c.shared_fp32_combine, 1); CHECK_EQ(moe.gfold, false);
@@ -526,9 +632,9 @@ TEST(hyv3_fp8_tensor_parallel_partitions_experts_and_shared_width) {
         const auto& moe = model.layers[1].moe;
         CHECK_EQ(moe.c.n_expert, 64);
         CHECK_EQ(moe.c.expert_base, rank * 64);
-        CHECK_EQ(moe.c.n_ff_shared, 768);
-        CHECK_EQ(moe.c.shared_lo, rank * 768);
-        CHECK_EQ(moe.c.shared_hi, (rank + 1) * 768);
+        CHECK_EQ(moe.c.n_ff_shared, 384);
+        CHECK_EQ(moe.c.shared_lo, rank * 384);
+        CHECK_EQ(moe.c.shared_hi, (rank + 1) * 384);
         CHECK(moe.op_moe_ar && moe.op_shared_ar && !moe.op_ar);
         CHECK(find_w(b, rank == 0 ? "blk.1.ffn_gate_up_exps.0.weight"
                                    : "blk.1.ffn_gate_up_exps.64.weight") != nullptr);

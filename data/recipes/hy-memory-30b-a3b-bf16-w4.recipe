@@ -1,0 +1,12 @@
+# Hy-Memory-30B-A3B from Tencent's BF16 safetensors checkpoint. Keep attention, dense-first MLP,
+# shared expert, router, embeddings, norms and output head at the checkpoint dtype; quantize only the
+# 128 routed experts in each of the 47 sparse layers to native signed INT4 with BF16 group scales.
+#
+#   rad-convert <Hy-Memory-30B-A3B-BF16> \
+#       --recipe data/recipes/hy-memory-30b-a3b-bf16-w4.recipe -o hy-memory-30b-a3b-w4.rad
+#
+# The W4 expert GEMM consumes dynamic INT8 activations. The route weights, shared expert and FP32
+# routed/shared combine remain as in the BF16 graph. Use --tp 2 at serve time if one device cannot
+# hold the resulting .rad weights and KV cache.
+
+blk.*.ffn_*_exps.*.weight            rtn  codes=i4 group=128 scale=bf16
