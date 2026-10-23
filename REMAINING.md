@@ -18,7 +18,7 @@ docker rm -f paro_s2_MAIN paro_s2_EXACT paro_s2_SEED1 2>/dev/null
 mkdir -p /tmp/night   # /tmp is tmpfs — tooling must be recreated after every boot
 cd /home/zee/code/vllm/ggz14/paroquant
 # launch STAGGERED (90s apart — simultaneous 52G mmaps storm amdgpu SVM):
-**hip2 = 0000:2c:00.0 is the newest R9700 — prefer it for the heaviest training/compute lanes. AMENDED 2026-10-23 00:40 (user): 0000:03:00.0 (trx pcie 1, hip0) is the LAST to use.** Order: hip2 → hip1 → hip0. hip3 = W6600, never; 50:00 off-limits (runtime-invisible).
+**hip2 = 0000:2c:00.0 is the newest R9700 — prefer it for the heaviest training/compute lanes. AMENDED 2026-10-23 00:40 (user): 0000:03:00.0 (trx pcie 1, hip0) is the LAST to use.** Order: hip2 (2c) → hip1 (27) → hip0 (03) → hip3 (50).
 # (+90s)  same + PARO_HIP_VISIBLE=1 M2XFP4_FOLD=exact PARO_NAME=paro_s2_EXACT FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-exact OUT=Qwen3.8-27B-PARO-M2XFP4-FT-EXACT  > /tmp/ft-EXACT.log
 # (+180s) same + PARO_HIP_VISIBLE=2 PARO_SEED=1    PARO_NAME=paro_s2_SEED1 FT_RESULTS=/media/zee/ai/paro-out-ft-m2xfp4-seed1 OUT=Qwen3.8-27B-PARO-M2XFP4-FT-SEED1 > /tmp/ft-SEED1.log
 # watchdogs: recreate /tmp/night/watch-lane.sh (frozen-progress, phase-aware) + lanes.tsv; run one per lane
@@ -37,7 +37,7 @@ Hard freeze, no OOM (0 hits), no GPU reset, no clean shutdown. Last kernel line:
 3. Fixed red herrings (real bugs, not the wedge): stale root-owned JIT cache (`docker run --rm -v /home/zee/.cache/paroquant:/c alpine rm -rf /c/torch_extensions`); `PARO_ROT_KERNEL`/`PARO_SEED` env now passed into docker (stage2.sh); container name parameterised (`PARO_NAME`); my leftover `attn_implementation: eager` in the staged config reverted to SDPA (it was a 2–5× brake); `rocm-smi` absent post-reboot → amd-smi fallback in gpu_guard.
 
 ## HARDWARE RULES
-HIP devices **0 = 0000:03:00.0, 1 = 0000:27:00.0, 2 = 0000:2c:00.0 are the three usable R9700s**; 3 = 0000:45:00.0 W6600 (gfx1032, desktop) — never use; **4 = 0000:50:00.0 (PCIe3 trx40 R9700) is OFF-LIMITS: the host HIP runtime cannot see it (needs a reboot), do not schedule there (user, 2026-10-23)**. lspci and KFD list 50:00; the runtime does not. LACT currently 0/0/250 W.
+**Device map AFTER the 2026-10-23 13:00 reboot** (hipGetDeviceCount lists FOUR gfx1201 cards; the W6600 is not enumerated by this runtime): **0 = 0000:03:00.0, 1 = 0000:27:00.0, 2 = 0000:2c:00.0, 3 = 0000:50:00.0** (the PCIe3 trx40 card — usable again, verified serving PARO-DFlash2 at 32.5 GiB). 0000:45:00.0 W6600 (gfx1032, desktop) is not exposed by HIP: never use. Before the reboot 50:00 was invisible to host processes and the map read 0/1/2/3 for 03/27/2c/45 — enumeration renumbered. LACT currently 0/0/250 W.
 
 ## COMPLETED AND VERIFIED (committed 12:46)
 - m2xfp4 end-to-end: libquant quantiser (adaptive Sg-EM; `wide` is a no-op on real weights), gfx1201 WMMA kernels + host rows, arch wiring (`rad_block_dflash2.h:560`), spec/docs.
