@@ -864,6 +864,9 @@ static const RadParamSpec pVtileStitch[] = { P_INT("M"), P_INT("tile"), P_INT("o
                                              P_INT("keep"), P_INT("blend"), P_INT("period"),
                                              P_STR("mean"), P_STR("std") };
 static const RadOperandSpec oVtileStitch[] = { OPD("x"), OPD("geom"), INOUT("prev"), OUT("y") };
+static const RadParamSpec pLtileBlend[] = { P_INT("M"), P_INT("n"), P_INT("tile"),
+                                            P_INT("overlap"), P_STR("dtype") };
+static const RadOperandSpec oLtileBlend[] = { OPD("x"), OUT("y") };
 /* `y` is [3, >= M], component-major at its own row pitch. */
 static const RadParamSpec pGridPos3[] = { P_INT("M"), P_INT("T"), P_INT("H"), P_INT("W"),
                                           P_INT("period"), P_F64("scale") };
@@ -1771,6 +1774,11 @@ static const RadOpSchema kSchemas[] = {
   "split into tile-wide tiles at least `overlap` apart (diffusers' _split_tiles), tile k at rows "
   "[k period, (k + 1) period) of y as its frames tile tile voxels, then n_reg rows of `reg`, then "
   "zeros." },
+{ "ltile_blend", ARR(pLtileBlend), ARR(oLtileBlend),
+  "an encoder's tiles blended into one latent image y [H, W n] f32 (its size the operand's): "
+  "each axis split as the decoder's tiles (split_tiles), a position blended with the tile above "
+  "and then the tile to the left over their overlaps, both as encoded; x the tiles' rows, "
+  "tile-major, at its row pitch." },
 { "vtile_stitch", ARR(pVtileStitch), ARR(oVtileStitch),
   "a decoded chunk's tiles stitched into frames (each tile's kept range, blended with the tile "
   "above and then the tile to the left, both as decoded), the first `blend` kept frames blended "
@@ -2439,6 +2447,8 @@ SIMPLE("ref_patch_unfold", "patch_unfold", "elem", "patch rows to denormalised v
        DT_FLOAT, ref_patch_unfold),
 SIMPLE("ref_vtile_gather", "vtile_gather", "elem", "a video decoder's tiles out of the latent",
        DT_FLOAT, ref_vtile_gather),
+SIMPLE("ref_ltile_blend", "ltile_blend", "elem", "encoder tiles blended into one latent image",
+       DT_FLOAT, ref_ltile_blend),
 SIMPLE("ref_vtile_stitch", "vtile_stitch", "elem",
        "decoded tiles blended into frames, the chunk overlap, bytes out", DT_FLOAT,
        ref_vtile_stitch),

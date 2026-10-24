@@ -916,6 +916,10 @@ std::vector<Case> build_cases() {
                           HI("pt", 2), HI("skip", 1), HI("keep", 2), HI("blend", 1),
                           HI("period", 13), HS("mean", "0.485 0.456 0.406"),
                           HS("std", "0.229 0.224 0.225") });
+    /* A 9 x 3 latent of 2-wide tiles at least 1 apart: 8 x 2 tiles, the overlaps uneven. */
+    for (const char* dt : { "f32", "bf16" })
+        add("ltile_blend", { HI("M", 27), HI("n", 5), HI("tile", 2), HI("overlap", 1),
+                             HS("dtype", dt) });
     add("grid_pos3", { HI("M", 40), HI("T", 2), HI("H", 3), HI("W", 4), HI("period", 27),
                        HF("scale", 6.283185307179586) });
 

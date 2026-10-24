@@ -224,6 +224,61 @@ int ref_vtile_gather(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ ltile_blend */
+/* An encoder's tiles blended into one latent image (MiniMax-H3's video VAE encoder over a
+ * keyframe, ComfyUI's MiniMaxH3VideoVAE.tiled_encode). y is the latent [H, W n] f32, its size the
+ * operand's; x the tiles' latents, tile k's row k tile^2 + ty tile + tx holding position (ty, tx),
+ * at its row pitch (a column slice of wider rows). Each axis is split by split_tiles (`tile`,
+ * `overlap`, the decoder's), tiles numbered row-major. Position (Y, X) belongs to the tile (i, j)
+ * whose kept range holds it, at (ly, lx) within it; with ev = ov_y[i - 1], eh = ov_x[j - 1] and
+ * T(i, j, ly, lx) the tile's value (neighbours as encoded, never blended):
+ *
+ *   V = T(i - 1, j, ly + tile - ev, lx) (1 - ly / ev) + T(i, j, ly, lx) ly / ev
+ *       when i > 0 and ly < ev, else T(i, j, ly, lx)
+ *   y = T(i, j - 1, ly, lx + tile - eh) (1 - lx / eh) + V lx / eh   when j > 0 and lx < eh, else V
+ *
+ * in f32. */
+int ref_ltile_blend(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0), tile = p_int(a, "tile", 0);
+    const int64_t overlap = p_int(a, "overlap", 0);
+    if (n <= 0 || y->rank != 2 || y->shape[1] % n) return RAD_E_SHAPE;
+    const int64_t H = y->shape[0], W = y->shape[1] / n;
+    std::vector<int64_t> sy, sx, oy, ox;
+    if (!split_tiles(H, tile, overlap, &sy, &oy) || !split_tiles(W, tile, overlap, &sx, &ox))
+        return RAD_E_SHAPE;
+    const int64_t nh = (int64_t)sy.size(), nw = (int64_t)sx.size();
+    if (rows_of(x, n) < nh * nw * tile * tile) return RAD_E_SHAPE;
+    auto T = [&](int64_t i, int64_t j, int64_t ly, int64_t lx, int64_t c) {
+        const int64_t row = (i * nw + j) * tile * tile + ly * tile + lx;
+        return ldt(x, rowoff(x, row, n) + c * laststride(x));
+    };
+    REF_PAR_FOR(H * W * n)
+    for (int64_t Y = 0; Y < H; ++Y)
+        for (int64_t X = 0; X < W; ++X) {
+            int64_t i = 0, j = 0;
+            while (i + 1 < nh && Y >= sy[(size_t)(i + 1)]) ++i;
+            while (j + 1 < nw && X >= sx[(size_t)(j + 1)]) ++j;
+            const int64_t ly = Y - sy[(size_t)i], lx = X - sx[(size_t)j];
+            for (int64_t c = 0; c < n; ++c) {
+                float v = T(i, j, ly, lx, c);
+                if (i > 0 && ly < oy[(size_t)(i - 1)]) {
+                    const int64_t ev = oy[(size_t)(i - 1)];
+                    const float w = (float)ly / (float)ev;
+                    v = T(i - 1, j, ly + tile - ev, lx, c) * (1.0f - w) + v * w;
+                }
+                if (j > 0 && lx < ox[(size_t)(j - 1)]) {
+                    const int64_t eh = ox[(size_t)(j - 1)];
+                    const float w = (float)lx / (float)eh;
+                    v = T(i, j - 1, ly, lx + tile - eh, c) * (1.0f - w) + v * w;
+                }
+                stt(y, Y * y->stride[0] + X * n + c, v);
+            }
+        }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ vtile_stitch */
 /* A decoded chunk's tiles stitched into frames, blended with the previous chunk's overlap, and
  * written as RGB bytes.

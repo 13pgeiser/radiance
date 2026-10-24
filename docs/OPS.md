@@ -1503,6 +1503,7 @@ bf16 tensor and keeps f32 where it computes in f32; the libref function says whi
 | `patch_unfold` | `M`(range) `C` `pt` `ph` `pw` `mul` `add` `dtype` | `x`, `geom` → `y` |
 | `vtile_gather` | `M`(range) `n` `tile` `overlap` `frames` `period` `n_reg` `dtype` | `x`, `reg`w, `geom` → `y` |
 | `vtile_stitch` | `M`(range) `tile` `overlap` `scale` `pt` `skip` `keep` `blend` `period` `mean` `std` | `x`, `geom`, `prev`:inout → `y` |
+| `ltile_blend` | `M`(range) `n` `tile` `overlap` `dtype` | `x` → `y` |
 | `grid_pos3` | `M`(range) `T` `H` `W` `period` `scale`:f64 | → `y` |
 
 **The transformer.** `cu_seqlens` partitions the rows into entries as for `ln_mod`, and each row
@@ -1741,6 +1742,12 @@ Every op honours its activation operands' row pitches. `rd` is a rounding into t
   and sum one rounding), rounded once into `y`. Any sizes, shrinking too. The upscaler's
   `F.interpolate(mode="trilinear")` at an unchanged frame count weighs each frame by exactly 1 and
   its neighbour by 0, so this is that resize. `x` never aliases `y`.
+- `ltile_blend` blends an encoder's tiles into one latent image `y [H, W n]` f32, its
+  size the operand's: each axis split as `vtile_gather`'s (`tile`, `overlap`), `x` the tiles'
+  rows tile-major (`(i nw + j) tile^2 + ly tile + lx`) at their row pitch. A position takes its
+  tile's value, blended over the overlap with the tile above (weight `ly / ev` on its own) and
+  then with the tile to the left (`lx / eh`), both neighbours as encoded, in f32 (ComfyUI's
+  MiniMaxH3VideoVAE.tiled_encode; MiniMax-H3's keyframes, `tile` 16, `overlap` 4).
 - `patch_fold` is `patch_unfold`'s inverse, normalising: voxel rows
   `x [(F pt) (Hp ph) (Wp pw), C]` to patch rows `y [F Hp Wp, C pt ph pw]`, `geom = (F, Hp, Wp)`,
   `y[(f,i,j), c pt ph pw + a ph pw + b pw + d] = f32(f32(x[(f pt + a, i ph + b, j pw + d), c]

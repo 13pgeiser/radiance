@@ -601,6 +601,91 @@ extern "C" int r4d_rad_vtile_gather(const RadArgs* a, RadStream s) {
     return st_of(hipGetLastError());
 }
 
+// ---------------------------------------------------------------------------- ltile_blend
+// An encoder's tiles blended into one latent image (libref's ref_ltile_blend): a thread a
+// (position, channel). The tile layout of each axis is computed on the host (split_tiles, the
+// decoder's) and passed by value; a position finds its tile by a scan of at most kMaxTiles starts.
+constexpr int kMaxTiles = 16;
+struct TileAxis { int n; int start[kMaxTiles]; int ov[kMaxTiles]; };
+
+static bool ltile_axis(long long len, long long tile, long long overlap, TileAxis* t) {
+    t->n = 0;
+    if (len <= 0 || tile <= 0 || overlap < 0 || overlap >= tile) return false;
+    if (tile >= len) {
+        t->n = 1;
+        t->start[0] = 0;
+        return len == tile;
+    }
+    long long nt = (len + tile - 1) / tile;
+    while (tile * nt - overlap * (nt - 1) - len < 0) ++nt;
+    if (nt > kMaxTiles) return false;
+    for (long long i = 0; i + 1 < nt; ++i) t->ov[i] = (int)overlap;
+    const long long rem = tile * nt - overlap * (nt - 1) - len;
+    for (long long i = 0; i < rem; ++i) t->ov[i % (nt - 1)] += 1;
+    t->start[0] = 0;
+    for (long long i = 0; i + 1 < nt; ++i) t->start[i + 1] = t->start[i] + (int)tile - t->ov[i];
+    t->n = (int)nt;
+    return true;
+}
+
+template <typename TX>
+__global__ __launch_bounds__(kT) void ltile_blend_kernel(const TX* __restrict__ x,
+                                                         float* __restrict__ y, TileAxis ty,
+                                                         TileAxis tx, int W, int n, int tile,
+                                                         int xl, int yl, int64_t total) {
+    const int64_t e = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (e >= total) return;
+    const int c = (int)(e % n);
+    const int64_t px = e / n;
+    const int Y = (int)(px / W), X = (int)(px % W);
+    int i = 0, j = 0;
+    while (i + 1 < ty.n && Y >= ty.start[i + 1]) ++i;
+    while (j + 1 < tx.n && X >= tx.start[j + 1]) ++j;
+    const int ly = Y - ty.start[i], lx = X - tx.start[j];
+    auto T = [&](int ti, int tj, int a, int b) {
+        const int64_t row = (int64_t)(ti * tx.n + tj) * tile * tile + (int64_t)a * tile + b;
+        return ldv(x, row * xl + c);
+    };
+    float v = T(i, j, ly, lx);
+    if (i > 0 && ly < ty.ov[i - 1]) {
+        const int ev = ty.ov[i - 1];
+        const float w = (float)ly / (float)ev;
+        v = T(i - 1, j, ly + tile - ev, lx) * (1.0f - w) + v * w;
+    }
+    if (j > 0 && lx < tx.ov[j - 1]) {
+        const int eh = tx.ov[j - 1];
+        const float w = (float)lx / (float)eh;
+        v = T(i, j - 1, ly, lx + tile - eh) * (1.0f - w) + v * w;
+    }
+    y[(int64_t)Y * yl + (int64_t)X * n + c] = v;
+}
+
+extern "C" int r4d_rad_ltile_blend(const RadArgs* a, RadStream s) {
+    const RadTensor *x = r4d_opt(a, 0), *y = r4d_opt(a, 1);
+    if (!x || !y) return R4D_NO(RAD_E_INVAL);
+    if ((!is_f32(x) && !is_bf16(x)) || !is_f32(y)) return R4D_NO(RAD_E_DTYPE);
+    const long long n = r4d_geti_or(a, "n", 0), tile = r4d_geti_or(a, "tile", 0);
+    const long long overlap = r4d_geti_or(a, "overlap", 0);
+    if (n <= 0 || y->rank != 2 || y->shape[1] % n || y->stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    const long long H = y->shape[0], W = y->shape[1] / n;
+    TileAxis ty{}, tx{};
+    if (!ltile_axis(H, tile, overlap, &ty) || !ltile_axis(W, tile, overlap, &tx))
+        return R4D_NO(RAD_E_SHAPE);
+    long long rx = 0;
+    const long long xl = r4d_rows_pitch(x, n, &rx);
+    if (xl < 0) return R4D_NO(RAD_E_STRIDE);
+    if (rx < (long long)ty.n * tx.n * tile * tile) return R4D_NO(RAD_E_SHAPE);
+    const int64_t total = (int64_t)H * W * n;
+#define R4D_LTB(TX)                                                                               \
+    hipLaunchKernelGGL(ltile_blend_kernel<TX>, dim3(blocks_for(total)), dim3(kT), 0,              \
+                       (hipStream_t)s, (const TX*)x->data, (float*)y->data, ty, tx, (int)W,       \
+                       (int)n, (int)tile, (int)xl, (int)y->stride[0], total)
+    if (is_f32(x)) R4D_LTB(float);
+    else           R4D_LTB(uint16_t);
+#undef R4D_LTB
+    return st_of(hipGetLastError());
+}
+
 extern "C" int r4d_rad_vtile_stitch(const RadArgs* a, RadStream s) {
     const RadTensor *x = r4d_opt(a, 0), *geom = r4d_opt(a, 1), *prev = r4d_opt(a, 2);
     const RadTensor* y = r4d_opt(a, 3);

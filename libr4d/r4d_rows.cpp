@@ -2733,6 +2733,9 @@ static const RadOperandSpec oVtileStitch[] = {
     { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "prev", RAD_OPD_INOUT, 0 },
     { "y", RAD_OPD_OUT, 0 },
 };
+static const RadParamSpec pLtileBlend[] = { P_INT("M"), P_INT("n"), P_INT("tile"),
+                                            P_INT("overlap"), P_STR("dtype") };
+static const RadOperandSpec oLtileBlend[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pGridPos3[] = { P_INT("M"), P_INT("T"), P_INT("H"), P_INT("W"),
                                           P_INT("period"), P_F64("scale") };
 static const RadOperandSpec oGridPos3[] = { { "y", RAD_OPD_OUT, 0 } };
@@ -3680,6 +3683,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("vtile_gather", pVtileGather, oVtileGather,
            "a video decoder's tiles out of voxel rows, each followed by its register tokens and "
            "zeros to the period."),
+    SCHEMA("ltile_blend", pLtileBlend, oLtileBlend,
+           "an encoder's tiles blended into one latent image y [H, W n] f32 over the decoder's "
+           "tile layout, each position with the tile above and then the tile to the left."),
     SCHEMA("vtile_stitch", pVtileStitch, oVtileStitch,
            "a decoded chunk's tiles stitched into RGB bytes, blended with the previous chunk's "
            "tail."),
@@ -9456,6 +9462,14 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGenAnyFloat), NOTUNE,
   nullptr, nullptr, r4d_rad_vtile_gather },
+
+{ "ltile_blend", "ltile_blend", "elem",
+  "encoder tiles blended into one latent image: a thread a (position, channel), the tile layout "
+  "computed on the host",
+  "x rows at their pitch; at most 16 tiles an axis", "bf16 or f32 tiles, f32 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r4d_rad_ltile_blend },
 
 { "vtile_stitch", "vtile_stitch", "elem",
   "decoded tiles blended into frames and the chunk overlap: a thread a (pixel, colour) over the "

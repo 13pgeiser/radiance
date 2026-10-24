@@ -304,6 +304,53 @@ AVX_KERNEL(vtile_gather) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ ltile_blend */
+/* An encoder's tiles blended into one latent image (libref's rule, f32): a task is a row of the
+ * latent. */
+AVX_KERNEL(ltile_blend) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0), tile = p_int(a, "tile", 0);
+    const int64_t overlap = p_int(a, "overlap", 0);
+    if (n <= 0 || Y->rank != 2 || Y->shape[1] % n) return RAD_E_SHAPE;
+    const int64_t H = Y->shape[0], W = Y->shape[1] / n;
+    std::vector<int64_t> sy, sx, oy, ox;
+    if (!split_tiles(H, tile, overlap, &sy, &oy) || !split_tiles(W, tile, overlap, &sx, &ox))
+        return RAD_E_SHAPE;
+    const int64_t nh = (int64_t)sy.size(), nw = (int64_t)sx.size();
+    if (rows_of(X, n) < nh * nw * tile * tile) return RAD_E_SHAPE;
+    auto T = [&](int64_t i, int64_t j, int64_t ly, int64_t lx, int64_t c) {
+        const int64_t row = (i * nw + j) * tile * tile + ly * tile + lx;
+        return ldt(X, rowoff(X, row, n) + c * laststride(X));
+    };
+    AVX_PARALLEL_FOR_IF(H * W * n >= AVX_PAR_MIN)
+    for (int64_t yy = 0; yy < H; ++yy) {
+        int64_t i = 0;
+        while (i + 1 < nh && yy >= sy[(size_t)(i + 1)]) ++i;
+        const int64_t ly = yy - sy[(size_t)i];
+        for (int64_t xx = 0; xx < W; ++xx) {
+            int64_t j = 0;
+            while (j + 1 < nw && xx >= sx[(size_t)(j + 1)]) ++j;
+            const int64_t lx = xx - sx[(size_t)j];
+            for (int64_t c = 0; c < n; ++c) {
+                float v = T(i, j, ly, lx, c);
+                if (i > 0 && ly < oy[(size_t)(i - 1)]) {
+                    const int64_t ev = oy[(size_t)(i - 1)];
+                    const float w = (float)ly / (float)ev;
+                    v = T(i - 1, j, ly + tile - ev, lx, c) * (1.0f - w) + v * w;
+                }
+                if (j > 0 && lx < ox[(size_t)(j - 1)]) {
+                    const int64_t eh = ox[(size_t)(j - 1)];
+                    const float w = (float)lx / (float)eh;
+                    v = T(i, j - 1, ly, lx + tile - eh, c) * (1.0f - w) + v * w;
+                }
+                stt(Y, yy * Y->stride[0] + xx * n + c, v);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ vtile_stitch */
 /* A decoded chunk's tiles stitched into frames, the chunk overlap blended and kept, RGB bytes out
  * (libref's rule and roundings). A task is one pixel row of one frame: each tile column's line of

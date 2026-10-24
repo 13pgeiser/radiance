@@ -3054,6 +3054,22 @@ int ref_vtile_gather_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     return o.finish("vtile_gather", operand, out);
 }
 
+/* Two tiles across, and M / that many rows down. */
+int ref_ltile_blend_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), tile = gi(p, n_p, "tile", 0);
+    const int64_t ov = gi(p, n_p, "overlap", 0);
+    if (n <= 0 || tile <= 0 || ov < 0 || ov >= tile) return RAD_E_UNSUPPORTED;
+    const int64_t c = 2 * tile - ov, H = M / c;
+    if (tile_count(c, tile, ov) != 2 || M < c * c || M % c) return RAD_E_UNSUPPORTED;
+    const int64_t nh = tile_count(H, tile, ov);
+    if (nh <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { nh * 2 * tile * tile, n });                      /* x: the tiles */
+    o.t((uint32_t)RAD_F32, { H, c * n });                     /* y */
+    return o.finish("ltile_blend", operand, out);
+}
+
 /* The smallest grid the chunk's frames and the tile fit. */
 int ref_vtile_stitch_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), tile = gi(p, n_p, "tile", 0);

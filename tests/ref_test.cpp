@@ -1025,6 +1025,8 @@ TEST(op_vocabulary) {
          * activation. */
         "rms_mod", "rms_mod_quant_fp8", "flow_x0_step", "patch_unfold", "vtile_gather",
         "vtile_stitch", "grid_pos3", "snake_aa",
+        /* Its keyframes: the encoder's tiles blended into one latent. */
+        "ltile_blend",
         /* Its step-distilled form's video sparse attention: the tile selection and the
          * block-sparse attention over it. */
         "vsa_select", "attn_vsa",
@@ -6719,6 +6721,37 @@ struct Stitch {
 
 }  /* namespace */
 
+/* ltile_blend: a 6 x 6 latent of 4-wide tiles at overlap 2 is two tiles an axis, starts 0 and 2;
+ * position (Y, X) of tile (i, j) holds 1000 k + 10 Y + X for tile k = 2 i + j, so a blend shows
+ * which tiles it mixed: rows 0-1 are tile row 0 alone, rows 2-3 blend tile row 0 into row 1
+ * (weight ly / 2), and likewise across with the left tile as encoded. */
+TEST(ltile_blend_blends_down_then_across) {
+    const int64_t tile = 4, n = 1, H = 6, W = 6;
+    std::vector<float> xv((size_t)(4 * tile * tile));
+    const int64_t s[2] = { 0, 2 };
+    for (int64_t i = 0; i < 2; ++i)
+        for (int64_t j = 0; j < 2; ++j)
+            for (int64_t ly = 0; ly < tile; ++ly)
+                for (int64_t lx = 0; lx < tile; ++lx)
+                    xv[(size_t)(((i * 2 + j) * tile + ly) * tile + lx)] =
+                        (float)(1000 * (2 * i + j) + 10 * (s[i] + ly) + (s[j] + lx));
+    T x(RAD_F32, {4 * tile * tile, n}); x.f(xv);
+    T y(RAD_F32, {H, W * n});
+    A a; a.t(x).t(y).i("M", H * W).i("n", n).i("tile", tile).i("overlap", 2).s("dtype", "f32");
+    CHECK_OK(run("ltile_blend", a));
+    auto at = [&](int64_t Y, int64_t X) { return y.at(Y * W + X); };
+    CHECK_EQ(at(0, 0), 0.0f);                       /* tile 0 */
+    CHECK_EQ(at(1, 1), 11.0f);
+    /* Y 2: ly 0 of tile row 1, all of the tile above; X 2: lx 0 of column 1, all of the left */
+    CHECK_EQ(at(2, 0), 20.0f);                      /* tile 0's (2, 0) */
+    CHECK_EQ(at(3, 0), 0.5f * 30.0f + 0.5f * 2030.0f);
+    CHECK_EQ(at(0, 3), 0.5f * 3.0f + 0.5f * 1003.0f);
+    /* (3, 3): down within column 1 (tiles 1 and 3), then across with tile 2 as encoded */
+    const float v = 0.5f * 1033.0f + 0.5f * 3033.0f;
+    CHECK_EQ(at(3, 3), 0.5f * 2033.0f + 0.5f * v);
+    CHECK_EQ(at(5, 5), 3055.0f);                    /* tile 3 alone */
+}
+
 /* vtile_stitch: each pixel belongs to the tile whose kept range holds it; its top `ev` rows are
  * blended with the tile above (as decoded), then its left `eh` columns with the tile to its left
  * (as decoded, not blended), wa = bf16(1 - p/e), wb = bf16(p/e). At clip frame 2 the tiles are
@@ -8712,6 +8745,8 @@ std::vector<Geo> geometries() {
                                     .i("pt", 2).i("skip", 1).i("keep", 2).i("blend", 1)
                                     .i("period", 13).s("mean", "0.485 0.456 0.406")
                                     .s("std", "0.229 0.224 0.225")),
+        G("ltile_blend", "M", 9, a.i("M", R).i("n", 2).i("tile", 2).i("overlap", 1)
+                                 .s("dtype", "f32")),
         G("grid_pos3", "M", 40, a.i("M", R).i("T", 2).i("H", 3).i("W", 4).i("period", 27)
                                 .d("scale", 1.0)),
         G("snake_aa", "M", 8, a.i("M", R).i("n", 8).i("ratio", 2).i("k", 12).s("dtype", "f32")),

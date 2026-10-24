@@ -653,6 +653,9 @@ static const RadParamSpec pVtileStitch[] = { P_INT("M"), P_INT("tile"), P_INT("o
                                              P_INT("keep"), P_INT("blend"), P_INT("period"),
                                              P_STR("mean"), P_STR("std") };
 static const RadOperandSpec oVtileStitch[] = { OPD("x"), OPD("geom"), INOUT("prev"), OUT("y") };
+static const RadParamSpec pLtileBlend[] = { P_INT("M"), P_INT("n"), P_INT("tile"),
+                                            P_INT("overlap"), P_STR("dtype") };
+static const RadOperandSpec oLtileBlend[] = { OPD("x"), OUT("y") };
 static const RadParamSpec pGridPos3[] = { P_INT("M"), P_INT("T"), P_INT("H"), P_INT("W"),
                                           P_INT("period"), P_F64("scale") };
 static const RadOperandSpec oGridPos3[] = { OUT("y") };
@@ -1203,6 +1206,8 @@ static const RadOpSchema kSchemas[] = {
   "patch rows to denormalised voxel rows, f32(f32(x * mul) + add), bit for bit libref's." },
 { "vtile_gather", ARR(pVtileGather), ARR(oVtileGather),
   "a video decoder's tiles out of the latent's voxel rows, then the register rows and zeros." },
+{ "ltile_blend", ARR(pLtileBlend), ARR(oLtileBlend),
+  "an encoder's tiles blended into one latent image, f32, libref's rule." },
 { "vtile_stitch", ARR(pVtileStitch), ARR(oVtileStitch),
   "decoded tiles blended into frames, the chunk overlap blended and kept, RGB bytes out; bit for "
   "bit libref's." },
@@ -1780,6 +1785,8 @@ SIMPLE("avx_patch_unfold", "patch_unfold", "elem", "patch rows to denormalised v
        DT_FLOAT, L(patch_unfold)),
 SIMPLE("avx_vtile_gather", "vtile_gather", "elem", "a video decoder's tiles out of the latent",
        DT_FLOAT, L(vtile_gather)),
+SIMPLE("avx_ltile_blend", "ltile_blend", "elem", "encoder tiles blended into one latent image",
+       DT_FLOAT, L(ltile_blend)),
 SIMPLE("avx_vtile_stitch", "vtile_stitch", "elem",
        "decoded tiles blended into frames, the chunk overlap, bytes out", DT_FLOAT,
        L(vtile_stitch)),

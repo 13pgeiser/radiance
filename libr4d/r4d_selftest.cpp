@@ -7590,6 +7590,66 @@ void vtile_stitch_cases(const Plugin& pl) {
     }
 }
 
+/* ltile_blend at MiniMax-H3's keyframe sizes (48 x 84 and 24 x 42 latents of 16-wide tiles, at
+ * least 4 apart): the 24 mean channels of the encoder's 48-wide moments, bf16, against a host
+ * port of libref's blend, f32 out and compared value by value (1e-6, the order of a fused
+ * multiply-add). */
+void ltile_blend_cases(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "ltile_blend");
+    if (!r) { ok("ltile_blend", false, "row absent"); return; }
+    const int64_t tile = 16, ov = 4, n = 24, pitch = 48;
+    struct Sz { int64_t H, W; };
+    for (const Sz z : { Sz{ 48, 84 }, Sz{ 24, 42 } }) {
+        const int64_t H = z.H, W = z.W;
+        std::vector<int64_t> sy, sx, oy, ox;
+        split(H, tile, ov, &sy, &oy);
+        split(W, tile, ov, &sx, &ox);
+        const int64_t nh = (int64_t)sy.size(), nw = (int64_t)sx.size();
+        std::vector<float> x = randv((size_t)(nh * nw * tile * tile * pitch), 2.0f);
+        for (float& e : x) e = bfr(e);
+        void* dx = up_bf16(x);
+        void* dy = dalloc((size_t)(H * W * n) * 4);
+        RadTensor tx = T(dx, RAD_BF16, { nh * nw * tile * tile, n });
+        tx.stride[0] = pitch;
+        const std::string nm = fmt("ltile_blend %lld x %lld, %lld x %lld tiles", (long long)H,
+                                   (long long)W, (long long)nh, (long long)nw);
+        const int rc = launch(r, { tx, T(dy, RAD_F32, { H, W * n }) },
+                              { PI("M", H * W), PI("n", n), PI("tile", tile), PI("overlap", ov),
+                                PS("dtype", "bf16") });
+        if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
+        auto Tv = [&](int64_t i, int64_t j, int64_t ly, int64_t lx, int64_t c) {
+            return x[(size_t)((((i * nw + j) * tile + ly) * tile + lx) * pitch + c)];
+        };
+        std::vector<float> want((size_t)(H * W * n));
+        for (int64_t Y = 0; Y < H; ++Y)
+            for (int64_t X = 0; X < W; ++X) {
+                int64_t i = 0, j = 0;
+                while (i + 1 < nh && Y >= sy[(size_t)(i + 1)]) ++i;
+                while (j + 1 < nw && X >= sx[(size_t)(j + 1)]) ++j;
+                const int64_t ly = Y - sy[(size_t)i], lx = X - sx[(size_t)j];
+                for (int64_t c = 0; c < n; ++c) {
+                    float v = Tv(i, j, ly, lx, c);
+                    if (i > 0 && ly < oy[(size_t)(i - 1)]) {
+                        const int64_t ev = oy[(size_t)(i - 1)];
+                        const float w = (float)ly / (float)ev;
+                        v = Tv(i - 1, j, ly + tile - ev, lx, c) * (1.0f - w) + v * w;
+                    }
+                    if (j > 0 && lx < ox[(size_t)(j - 1)]) {
+                        const int64_t eh = ox[(size_t)(j - 1)];
+                        const float w = (float)lx / (float)eh;
+                        v = Tv(i, j - 1, ly, lx + tile - eh, c) * (1.0f - w) + v * w;
+                    }
+                    want[(size_t)((Y * W + X) * n + c)] = v;
+                }
+            }
+        std::vector<float> got(want.size());
+        st_memcpy(got.data(), dy, got.size() * 4, hipMemcpyDeviceToHost);
+        int64_t bad = 0;
+        for (size_t e = 0; e < got.size(); ++e)
+            bad += std::fabs(got[e] - want[e]) > 1e-6f * (1.0f + std::fabs(want[e]));
+        ok(nm.c_str(), bad == 0, fmt("%lld values differ", (long long)bad));
+    }
+}
 
 /* rms_mod and rms_mod_quant_fp8 at the DiT's width over three segments, the table and the gate a
  * column slice of a wider row as the plugin reads them, gated and not. The residual is exact; the
@@ -27829,6 +27889,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("patch_unfold_f32")) vid::patch_unfold_cases(pl);
     if (sel("vtile_gather")) vid::vtile_gather_cases(pl);
     if (sel("vtile_stitch")) vid::vtile_stitch_cases(pl);
+    if (sel("ltile_blend")) vid::ltile_blend_cases(pl);
     if (sel("rms_mod_bf16")) vid::rms_mod_cases(pl, false);
     if (sel("rms_mod_quant_fp8_bf16")) vid::rms_mod_cases(pl, true);
     if (sel("flow_x0_step_f32")) vid::flow_x0_cases(pl);
