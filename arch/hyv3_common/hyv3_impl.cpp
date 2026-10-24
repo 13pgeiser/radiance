@@ -494,6 +494,28 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(HYV3_NS)
+static const char* const kHyv3ToolTriggers[] = { "<tool_calls>" };
+static const RadChatFormat kHyv3ChatFormat = {
+    .struct_size = sizeof(RadChatFormat),
+    .name = "hyv3",
+    .section_open = "<tool_calls>",
+    .section_close = "</tool_calls>",
+    .name_prefix = "<tool_call>",
+    .name_suffix = "<tool_sep>",
+    .call_end = "</tool_call>",
+    .arg_prefix = "<arg_key>",
+    .arg_name_suffix = "</arg_key>\n",
+    .arg_value_prefix = "<arg_value>",
+    .arg_value_suffix = "</arg_value>",
+    .string_value = RAD_CHAT_VALUE_RAW,
+    .other_value = RAD_CHAT_VALUE_JSON,
+    .triggers = kHyv3ToolTriggers,
+    .n_triggers = 1,
+    .args_form = RAD_CHAT_ARGS_TAGGED,
+};
+extern "C" const RadChatFormat* rad_arch_chat_format(const RadModelMeta*) {
+    return &kHyv3ChatFormat;
+}
 extern "C" const char* rad_arch_id(void) { return "hyv3"; }
 extern "C" const char* rad_arch_quant(void) { return HYV3_QUANT; }
 extern "C" int rad_arch_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {

@@ -108,6 +108,33 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
     CHECK(got == want);
 }
 
+TEST(hyv3_plugins_declare_the_checkpoint_native_tool_format) {
+    Registry r;
+    const int st = r.load_dir(dir_of("architectures"), {});
+    if (st == RAD_E_IO && r.plugins().empty())
+        ARTIFACT_MISSING("the architecture plugins under " + dir_of("architectures"));
+    CHECK_OK(st);
+    for (const char* name : { "hyv3_bf16", "hyv3_fp8", "hyv3_gguf" }) {
+        const Plugin* p = r.plugin(name);
+        REQUIRE(p != nullptr);
+        REQUIRE(p->arch_chat_format != nullptr);
+        const RadChatFormat* f = p->arch_chat_format(nullptr);
+        REQUIRE(f != nullptr);
+        CHECK_EQ(std::string(f->section_open), std::string("<tool_calls>"));
+        CHECK_EQ(std::string(f->section_close), std::string("</tool_calls>"));
+        CHECK_EQ(std::string(f->name_prefix), std::string("<tool_call>"));
+        CHECK_EQ(std::string(f->name_suffix), std::string("<tool_sep>"));
+        CHECK_EQ(std::string(f->arg_prefix), std::string("<arg_key>"));
+        CHECK_EQ(std::string(f->arg_name_suffix), std::string("</arg_key>\n"));
+        CHECK_EQ(std::string(f->arg_value_prefix), std::string("<arg_value>"));
+        CHECK_EQ(std::string(f->arg_value_suffix), std::string("</arg_value>"));
+        REQUIRE(f->n_triggers == 1 && f->triggers != nullptr);
+        CHECK_EQ(std::string(f->triggers[0]), std::string("<tool_calls>"));
+        CHECK_EQ(f->string_value, (uint32_t)RAD_CHAT_VALUE_RAW);
+        CHECK_EQ(f->other_value, (uint32_t)RAD_CHAT_VALUE_JSON);
+    }
+}
+
 /* A checkpoint whose quantisation was imported weight by weight (Quark, ParoQuant, GPTQ, NVFP4)
  * names a tool no plugin claims, so the family's one quantised plugin serves it, and two are
  * refused (startup.h). So each family has at most one quantised plugin that takes imports:
