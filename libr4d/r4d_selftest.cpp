@@ -4623,6 +4623,65 @@ static void givens_numeric(const Plugin& pl, int64_t M, int64_t K, int parts, in
  * meaning: u5 or u4 codes (a bit stream along K), an f16 scale and a zero point per 128 of K (of
  * dtype `zdt`), an f16 activation, the weight stored through the row's hooks. `pb1`/`pb2` give a
  * partitioned weight. M past 64 runs the dispatcher's 64-row chunks. */
+/* The decode graph no longer casts before this GEMM. A bf16 activation, narrowed on load, must
+ * match cast_bf16_f16 followed by the f16 kernel, including the one-row epilogue. */
+static void w4_bf16_activation_matches_cast(const Plugin& pl) {
+    const char* what = "gemm_w4a16_asym bf16 activation matches the cast then the f16 GEMM";
+    const RadKernelInfo* gemm = find(pl, "gemm_w4a16_asym_nt_m64");
+    const RadKernelInfo* cast = find(pl, "cast_bf16_f16");
+    if (!gemm || !cast) { ok(what, false, "row absent"); return; }
+    const int64_t N = 48, K = 256;
+    const Planes p = asym_planes(4, N, K, RAD_U8);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "w4a16_asym") };
+    std::vector<uint8_t> wq, ws;
+    if (stored(gemm, lp, 2, p, { "codes" }, &wq) != RAD_OK ||
+        stored(gemm, lp, 3, p, { "scale", "zero" }, &ws) != RAD_OK) {
+        ok(what, false, "relayout failed"); return;
+    }
+    std::vector<uint16_t> hb((size_t)(17 * K));
+    for (size_t i = 0; i < hb.size(); ++i)
+        hb[i] = (uint16_t)(st_mix32((uint32_t)i) & 0xffffu);
+    void* d_b = dalloc(hb.size() * 2);
+    void* d_f = dalloc(hb.size() * 2);
+    void* d_w = dalloc(wq.size());
+    void* d_s = dalloc(ws.size());
+    void* d_y0 = dalloc((size_t)(17 * N * 2));
+    void* d_y1 = dalloc((size_t)(17 * N * 2));
+    if (!d_b || !d_f || !d_w || !d_s || !d_y0 || !d_y1) { ok(what, false, "hipMalloc failed"); return; }
+    st_memcpy(d_b, hb.data(), hb.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, ws.data(), ws.size(), hipMemcpyHostToDevice);
+    for (const int64_t M : { (int64_t)1, (int64_t)17 }) {
+        std::vector<RadTensor> ct = { T(d_b, RAD_BF16, { M, K }), T(d_f, RAD_F16, { M, K }) };
+        std::vector<RadParam> cp = { PI("M", M), PI("n", K), PS("from", "bf16"), PS("to", "f16") };
+        RadArgs ca{};
+        ca.t = ct.data(); ca.n_t = 2; ca.p = cp.data(); ca.n_p = 4; ca.world_size = 1;
+        auto gemm_launch = [&](void* a, uint32_t dt, void* y) {
+            std::vector<RadTensor> ts = {
+                T(a, dt, { M, K }), T(nullptr, RAD_F32, { 1 }), T(d_w, RAD_U8, { (int64_t)wq.size() }),
+                T(d_s, RAD_U8, { (int64_t)ws.size() }), T(y, RAD_BF16, { M, N }),
+                T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_F32, { 1 }) };
+            absent(ts[1]); absent(ts[5]); absent(ts[6]);
+            std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                         PS("dtype", "w4a16_asym") };
+            RadArgs ga{};
+            ga.t = ts.data(); ga.n_t = (int)ts.size(); ga.p = ps.data(); ga.n_p = (int)ps.size();
+            ga.world_size = 1;
+            return gemm->launch(&ga, nullptr) == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+        };
+        const bool ran = cast->launch(&ca, nullptr) == RAD_OK && st_stream_sync(nullptr) == hipSuccess &&
+                         gemm_launch(d_f, RAD_F16, d_y0) && gemm_launch(d_b, RAD_BF16, d_y1);
+        std::vector<uint16_t> y0((size_t)(M * N)), y1(y0.size());
+        if (ran) {
+            st_memcpy(y0.data(), d_y0, y0.size() * 2, hipMemcpyDeviceToHost);
+            st_memcpy(y1.data(), d_y1, y1.size() * 2, hipMemcpyDeviceToHost);
+        }
+        ok((std::string(what) + " M=" + std::to_string(M)).c_str(), ran && y0 == y1,
+           ran ? "output bytes differ" : "launch failed");
+        if (!ran) return;
+    }
+}
+
 static void w5a16_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int64_t pb1 = 0,
                           int64_t pb2 = 0, int bits = 5, uint32_t zdt = RAD_U8,
                           bool one_row_exact = false) {
@@ -28293,6 +28352,7 @@ static void device_phase(const Plugin& pl) {
          * zero plane: five groups a row (a pad nibble ends each zero row), then decode and verify
          * rows at the 27B's shapes. */
         // HYV3 decode geometries, plus column tails and two/three partitioned activation copies.
+        w4_bf16_activation_matches_cast(pl);
         for (const auto& nk : { std::pair<int64_t, int64_t>{4096, 2048}, {512, 2048},
                                {2048, 4096}, {13824, 2048}, {2048, 6912}, {48, 640} })
             w5a16_numeric(pl, 1, nk.first, nk.second, 0, 0, 4, RAD_U8, true);
