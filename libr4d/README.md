@@ -122,6 +122,18 @@ rotate through more than 256 MiB, including at small shapes. This is a timing di
 correctness check or whole-model throughput result; validate candidate settings separately before
 changing deployment defaults. It does not measure the routed-expert `moe_gemm_q` kernel.
 
+`r4d_selftest <libr4d.so> --perfhyv3moe M [iters]` measures HYV3's actual TP1
+signed-I4 expert projections (gate/up 1536x2048, down 2048x768, top-8 of 128).
+It rotates the actively addressed expert codes **and** scales through more than 256 MiB,
+using identical copies behind pointer tables, and checks all output bytes against the
+original decode form. Missing rows, failed launches and mismatching outputs fail the command.
+This is a kernel timing/parity diagnostic, not a whole-model benchmark or an independent
+numerical oracle; the `moe_gemm_w4a8` selftest supplies host-decoded numerical checks.
+
+The older `--perfmoe` retains Flash-Next's asymmetric TP2 projection geometry even if a
+different expert count/top-k is given. It repeatedly addresses the same experts; a large
+allocation alone does not make its single-token measurements cold-weight measurements.
+
 ## The OCP-MXFP4 GEMM by row count
 
 `gemm_nt_q` at `mxfp4a8` has six rows over one stored weight (the skinny kernel's fragment-order
