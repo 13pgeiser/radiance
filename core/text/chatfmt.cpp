@@ -934,7 +934,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                             ? seq({ wrapped, rep(seq({ space(), wrapped }), 0, -1), space() })
                             : seq({ wrapped, space() });
             } else {
-                G next = seq({ space(), opt(wrap(leaf(until_pattern({ opener })))), choice });
+                /* Section-wrapped dialects contain only calls and whitespace. In particular,
+                 * inter-call prose must not consume a section close and admit later calls. */
+                G next = f.section_open.empty()
+                             ? seq({ space(), opt(wrap(leaf(until_pattern({ opener })))), choice })
+                             : seq({ space(), choice });
                 calls = req.parallel_tool_calls
                             ? seq({ choice, rep(next, 0, -1), space() })
                             : seq({ choice, space() });

@@ -1707,6 +1707,95 @@ TEST(hyv3_sectioned_tagged_calls_parse_stream_and_constrain) {
         ::radtest::fail(__FILE__, __LINE__, truncated_stream_error);
 }
 
+TEST(section_wrapped_calls_do_not_cross_section_boundaries) {
+    ChatFormat f;
+    std::string why;
+    RadChatFormat abi = hyv3_abi();
+    CHECK_OK(chat_format_from_abi(&abi, &f, &why));
+    ReplyOptions ro;
+    ro.tools = &agent_tools();
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+    const std::string call = "<tool_call>bash<tool_sep>"
+        "<arg_key>command</arg_key>\n<arg_value>ls</arg_value></tool_call>";
+
+    ChatGrammarRequest gq;
+    gq.tools = &agent_tools();
+    ChatGrammar g;
+    CHECK_OK(chat_format_grammar(f, gq, &g, &why));
+    CHECK_EQ(object_admits(g.text, "<tool_calls>" + call + call + "</tool_calls>"), 1);
+    /* The inter-call grammar must not swallow an earlier section close as prose. */
+    CHECK_EQ(object_admits(g.text, "<tool_calls>" + call + "</tool_calls>" +
+                                   call + "</tool_calls>"), 0);
+
+    /* A wrapped dialect whose call close duplicates call_end has no distinct close scanner.
+     * Its section close must still abandon a malformed call, not close it as executable. */
+    f.call_open = "<call>";
+    f.call_close = f.call_end;
+    const auto wrapped = parser_of(f, ro);
+    REQUIRE(wrapped != nullptr);
+    bool strict = true;
+    const std::string malformed = "<tool_calls><call><tool_call>bash<tool_sep>junk</tool_calls>";
+    const ReplyMessage m = reply_parse(*wrapped, malformed, &strict);
+    CHECK(!strict);
+    REQUIRE(m.calls.size() == 1);
+    CHECK(!m.calls[0].closed);
+    const std::string err = stream_all(*wrapped, malformed);
+    if (!err.empty()) ::radtest::fail(__FILE__, __LINE__, err);
+}
+
+TEST(section_wrapped_calls_stream_consistently_at_every_truncation) {
+    ChatFormat f;
+    std::string why;
+    RadChatFormat abi = hyv3_abi();
+    CHECK_OK(chat_format_from_abi(&abi, &f, &why));
+    ReplyOptions ro;
+    ro.tools = &agent_tools();
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+    const std::string call = "<tool_call>bash<tool_sep>"
+        "<arg_key>command</arg_key>\n<arg_value>ls</arg_value></tool_call>";
+    const std::string reply = "<tool_calls>" + call + call + "</tool_calls>";
+    for (size_t n = 0; n <= reply.size(); ++n) {
+        const std::string err = stream_all(*p, reply.substr(0, n), 0);
+        if (!err.empty()) {
+            ::radtest::fail(__FILE__, __LINE__, "truncated at " + std::to_string(n) + ": " + err);
+            break;
+        }
+    }
+    const ReplyMessage incomplete = reply_parse(*p, "<tool_calls>" + call);
+    REQUIRE(incomplete.calls.size() == 1);
+    CHECK(!incomplete.calls[0].closed);
+}
+
+TEST(section_wrapped_calls_cannot_bypass_the_wrapper_in_reasoning) {
+    ChatFormat f;
+    std::string why;
+    RadChatFormat abi = hyv3_abi();
+    CHECK_OK(chat_format_from_abi(&abi, &f, &why));
+    f.reasoning_open = "<think>";
+    f.reasoning_close = "</think>";
+    f.reasoning_breaks = { f.section_open, f.name_prefix };
+    ReplyOptions ro;
+    ro.tools = &agent_tools();
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+    const std::string call = "<tool_call>bash<tool_sep>"
+        "<arg_key>command</arg_key>\n<arg_value>ls</arg_value></tool_call>";
+    const std::string text = "<think>Example: " + call + "</think>Answer.";
+    const ReplyMessage quoted = reply_parse(*p, text);
+    CHECK(quoted.calls.empty());
+    CHECK_EQ(quoted.reasoning, "Example: " + call);
+    CHECK_EQ(quoted.content, std::string("Answer."));
+    const std::string err = stream_all(*p, text);
+    if (!err.empty()) ::radtest::fail(__FILE__, __LINE__, err);
+
+    const ReplyMessage actual = reply_parse(*p, "<think>Plan.<tool_calls>" + call +
+                                               "</tool_calls>");
+    REQUIRE(actual.calls.size() == 1);
+    CHECK(actual.calls[0].closed);
+}
+
 TEST(json_arguments_behind_a_name_tag_read_as_one_object) {
     std::shared_ptr<const ReplyParser> p = object_format(false);
     REQUIRE(p != nullptr);

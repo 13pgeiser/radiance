@@ -1161,6 +1161,9 @@ struct ReplyStream::Impl {
     bool post_call = false;             /* content after a call */
     bool section_active = false;
     size_t section_calls_at_open = 0;
+    /* The last completed inner call is not executable until another call starts or the outer
+     * section closes. Deferring CallEnd keeps truncation consistent with the one-shot parse. */
+    size_t pending_section_call = (size_t)-1;
 
     /* delimiter scan */
     uint16_t    ds = 0;
@@ -1435,8 +1438,15 @@ struct ReplyStream::Impl {
         return p + 1;
     }
 
+    void complete_section_call() {
+        if (pending_section_call == (size_t)-1) return;
+        msg.calls[pending_section_call].closed = true;
+        event(ReplyEvent::CallEnd, (uint32_t)pending_section_call, {});
+        pending_section_call = (size_t)-1;
+    }
+
     void open_section() {
-        if (section_active) lenient();
+        if (section_active) { lenient(); return; }
         section_active = true;
         section_calls_at_open = calls;
     }
@@ -1444,6 +1454,7 @@ struct ReplyStream::Impl {
     void close_section() {
         if (!section_active) { lenient(); return; }
         if (calls == section_calls_at_open) lenient();
+        complete_section_call();
         section_active = false;
     }
 
@@ -1520,6 +1531,7 @@ struct ReplyStream::Impl {
     }
 
     void begin_call(bool exact) {
+        complete_section_call();
         if (!exact || tool < 0) lenient();
         if (!P.opt.parallel_tool_calls && calls > 0) lenient();
         if (cur >= 0) publish(cur, false);
@@ -1858,8 +1870,12 @@ struct ReplyStream::Impl {
             args_out(close);
         }
         publish(2, true);
-        msg.calls.back().closed = true;
-        event(ReplyEvent::CallEnd, (uint32_t)msg.calls.size() - 1, {});
+        if (section_active) {
+            pending_section_call = msg.calls.size() - 1;
+        } else {
+            msg.calls.back().closed = true;
+            event(ReplyEvent::CallEnd, (uint32_t)msg.calls.size() - 1, {});
+        }
         cur = -1;
         lpos = 0;
         lhold.clear();
@@ -2036,6 +2052,10 @@ struct ReplyStream::Impl {
                 if (!F.section_open_core.empty() && marker == F.section_open_core) {
                     open_section();
                     st = St::Text;
+                } else if (!F.section_open_core.empty() && !section_active) {
+                    /* A call-looking tag cannot bypass the required outer section, including
+                     * when it appears in an unclosed reasoning block. */
+                    think_out(marker.data(), marker.size());
                 } else {
                     att = marker;
                     att_at = here(p) - att.size();
@@ -2329,9 +2349,9 @@ struct ReplyStream::Impl {
             p = scan(F.junk, p, e, &hit, [this](const char* q, size_t n) { text_out(q, n); });
             if (hit == 0) start_arg();
             else if (hit == 1) end_core_done();
-            else if (hit == 2 && wrapped) end_call_at_close();
             else if (hit >= 0 && (size_t)hit == F.body_section_close_hit)
                 abandon_call_at_section_close();
+            else if (hit == 2 && wrapped) end_call_at_close();
             else if (hit == 2) text_out(F.cc_core.data(), F.cc_core.size());
             return p;
 
@@ -2886,8 +2906,6 @@ struct ReplyStream::Impl {
         }
         if (section_active) {
             lenient();
-            if (calls > section_calls_at_open && !msg.calls.empty())
-                msg.calls.back().closed = false;
             section_active = false;
         }
         hold.clear();
