@@ -60,7 +60,8 @@ void write_shard(const std::string& path, const std::vector<T>& ts) {
     const uint64_t n = hdr.size();
     std::fwrite(&n, 8, 1, f);
     std::fwrite(hdr.data(), 1, hdr.size(), f);
-    for (const T& t : ts) std::fwrite(t.bytes.data(), 1, t.bytes.size(), f);
+    for (const T& t : ts)
+        if (!t.bytes.empty()) std::fwrite(t.bytes.data(), 1, t.bytes.size(), f);
     std::fclose(f);
 }
 
@@ -1707,6 +1708,34 @@ TEST(hyv3_static_kv_cache_scales_are_carried_into_model_metadata) {
     CHECK(std::fabs(std::strtod(k, nullptr) - 0.0376674123) < 1e-9);
     CHECK(std::fabs(std::strtod(v, nullptr) - 0.0004359654) < 1e-10);
     std::filesystem::remove_all(dir);
+}
+
+TEST(hyv3_static_kv_cache_scales_reject_invalid_values_and_shapes) {
+    const char* name = "model.layers.0.self_attn.k_cache.scale";
+    std::vector<T> invalid;
+    for (float value : {0.0f, -1.0f, NAN, INFINITY})
+        invalid.push_back(cache_scale_f32(name, value));
+    invalid.push_back(bf16(name, {1}, 1.0f));
+    T nonscalar = cache_scale_f32(name, 1.0f);
+    nonscalar.shape = {2};
+    nonscalar.bytes.resize(8);
+    invalid.push_back(std::move(nonscalar));
+    for (const T& t : invalid) {
+        const std::string dir = write_checkpoint({t},
+            R"({"model_type":"hy_v3","num_hidden_layers":1})");
+        Checkpoint ck;
+        CHECK_EQ(ck.open(dir), RAD_E_FORMAT);
+    }
+    /* A true rank-zero scalar and a one-element vector both satisfy the checkpoint contract. */
+    T scalar = cache_scale_f32(name, 0.5f);
+    scalar.shape.clear();
+    const std::string dir = write_checkpoint({scalar},
+        R"({"model_type":"hy_v3","num_hidden_layers":1})");
+    Checkpoint ck;
+    CHECK_OK(ck.open(dir));
+    const char* scale = ck.meta().get("hyv3.kv_cache.0.k_scale");
+    REQUIRE(scale != nullptr);
+    CHECK_EQ(std::strtod(scale, nullptr), 0.5);
 }
 
 TEST(config_json_fills_the_model_meta_as_each_family_spells_it) {
