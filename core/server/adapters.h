@@ -539,7 +539,7 @@ public:
 
     bool ready() const { return t_.ready() && fmt_ != nullptr; }
     bool supports_tools() const override { return t_.caps().tools; }
-    bool supports_reasoning() const override { return t_.caps().preserve_reasoning; }
+    bool supports_reasoning() const override { return fmt_ && fmt_->format().has_reasoning(); }
     std::string tool_refusal() const override { return tool_refusal_; }
     std::string source() const override { return t_.source(); }
     /* Under llama-server's names (its chat_template_caps), from the same probe. */

@@ -1481,6 +1481,7 @@ TEST(hyv3_plugin_format_runs_through_the_chat_template_bridge) {
     server::ChatTemplateBridge br;
     CHECK_OK(br.init(*v, &c, "hyv3_bf16"));
     CHECK(br.supports_tools());
+    CHECK(br.supports_reasoning());
     CHECK_EQ(br.tool_refusal(), std::string());
     const json tools = json::parse(R"([{"type":"function","function":{"name":"lookup_weather",
       "parameters":{"type":"object","properties":{"city":{"type":"string"}},
