@@ -2497,7 +2497,8 @@ static const RadOperandSpec oAttnPS[] = {
 /* ---- audio generation (r4d_audio.hip); the same specs as libref's (ref_registry.cpp). */
 static const RadParamSpec pConv1d[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"),
                                         P_INT("dil"), P_STRO("act"), P_STR("dtype"),
-                                        P_INTO("causal") };
+                                        P_INTO("causal"), P_INTO("stride"),
+                                        P_INTO("cu_div") };
 static const RadOperandSpec oConv1d[] = {
     { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
     { "res", RAD_OPD_IN, 1 }, { "y", RAD_OPD_OUT, 0 }, { "b", RAD_OPD_WEIGHT, 1 },
@@ -2516,7 +2517,8 @@ static const RadOperandSpec oSnake[] = {
 static const RadParamSpec pCfgTopk[] = { P_INT("M"), P_INT("n_vocab"), P_INT("k"), P_INT("rep"),
                                          P_INTO("cond_k"), P_F64("cfg"), P_F64O("temp"),
                                          P_INT("stream"), P_STR("dtype"), P_INTO("sup_lo"),
-                                         P_INTO("sup_hi"), P_F64O("penalty") };
+                                         P_INTO("sup_hi"), P_F64O("penalty"),
+                                         P_F64O("top_p") };
 static const RadOperandSpec oCfgTopk[] = {
     { "logits", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "frame", RAD_OPD_IN, 0 },
     { "ids", RAD_OPD_OUT, 0 }, { "cfg", RAD_OPD_IN, 1 }, { "lane", RAD_OPD_IN, 1 },
@@ -2524,10 +2526,17 @@ static const RadOperandSpec oCfgTopk[] = {
 };
 static const RadParamSpec pRvqEmbed[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_codes"),
                                           P_INT("vocab"), P_INT("off0"), P_F64("scale"),
-                                          P_STR("dtype"), P_INTO("round") };
+                                          P_STR("dtype"), P_INTO("round"), P_INTO("clamp") };
 static const RadOperandSpec oRvqEmbed[] = {
     { "codes", RAD_OPD_IN, 0 }, { "t0", RAD_OPD_WEIGHT, 0 }, { "t1", RAD_OPD_WEIGHT, 0 },
     { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pVqEncode[] = { P_INT("M"), P_INT("n"), P_INT("dim"), P_INT("bins"),
+                                          P_STR("dtype") };
+static const RadOperandSpec oVqEncode[] = {
+    { "x", RAD_OPD_INOUT, 0 }, { "in_w", RAD_OPD_WEIGHT, 0 }, { "in_b", RAD_OPD_WEIGHT, 0 },
+    { "cb", RAD_OPD_WEIGHT, 0 }, { "out_w", RAD_OPD_WEIGHT, 0 }, { "out_b", RAD_OPD_WEIGHT, 0 },
+    { "codes", RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pFrameMix[] = { P_INT("M"), P_INT("n_embd"), P_INT("L"), P_INT("stride"),
                                           P_INTO("rep"), P_STR("dtype") };
@@ -2539,6 +2548,12 @@ static const RadOperandSpec oFrameMix[] = {
 static const RadParamSpec pEndStatus[] = { P_INT("M"), P_INT("end"), P_INT("rep") };
 static const RadOperandSpec oEndStatus[] = {
     { "ids", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "status", RAD_OPD_INOUT, 0 },
+};
+static const RadParamSpec pRasPick[] = { P_INT("M"), P_INT("win"), P_INT("lo"), P_INT("hi"),
+                                         P_INTO("rep"), P_INTO("clear") };
+static const RadOperandSpec oRasPick[] = {
+    { "first", RAD_OPD_IN, 0 }, { "alt", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
+    { "hist", RAD_OPD_INOUT, 0 }, { "ids", RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pFrameStore[] = { P_INT("M"), P_INT("n_codes"), P_INT("stride"),
                                             P_INTO("rep"), P_INTO("skip") };
@@ -2580,6 +2595,10 @@ static const RadParamSpec pIota[] = { P_INT("M"), P_INT("start"), P_INT("step"),
                                       P_INTO("period") };
 static const RadOperandSpec oIota[] = { { "y", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pCuRepeat[] = { P_INT("M"), P_INT("mult") };
+static const RadParamSpec pSubI32[] = { P_INT("M") };
+static const RadOperandSpec oSubI32[] = {
+    { "x", RAD_OPD_IN, 0 }, { "s", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
 static const RadOperandSpec oCuRepeat[] = { { "len", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pIntAffine[] = { P_INT("M"), P_STR("src"), P_STR("mul"), P_STR("add") };
 static const RadOperandSpec oIntAffine[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
@@ -3503,10 +3522,16 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rvq_embed", pRvqEmbed, oRvqEmbed,
            "a frame's embedding from code-major residual codes, the first codebook's table and the "
            "others' stacked one, times `scale`; `round` 1 rounds the f32 sum once."),
+    SCHEMA("vq_encode", pVqEncode, oVqEncode,
+           "one residual vector quantiser step: the code of greatest cosine with in_w x + in_b "
+           "(the lower index on a tie), then x -= out_w cb[code] + out_b."),
     SCHEMA("frame_mix_store", pFrameMix, oFrameMix,
            "a frame's conditioning row (softmax-weighted planes times scale) into its lane."),
     SCHEMA("end_status", pEndStatus, oEndStatus,
            "status[lane[i]] = ids[rep i] == end ? -1 : ids[rep i]."),
+    SCHEMA("ras_pick", pRasPick, oRasPick,
+           "repetition-aware sampling: the alternative draw where the first is in [lo, hi) and in "
+           "the lane's window of its last picks, else the first; the pick enters the window."),
     SCHEMA("frame_store", pFrameStore, oFrameStore,
            "a frame's codes into its lane's history: dst[(lane n_codes + k) stride + frame - skip] "
            "= codes[k, rep i] when frame >= skip and status[lane] >= 0."),
@@ -3522,6 +3547,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("cu_repeat", pCuRepeat, oCuRepeat, "bounds of equal sequences, y[j] = j * len[0] * mult."),
     SCHEMA("int_affine", pIntAffine, oIntAffine,
            "y[j] = (src[j] < 0 ? 0 : x[src[j]]) * mul[j] + add[j] over three integer lists."),
+    SCHEMA("sub_i32", pSubI32, oSubI32,
+           "y[i] = x[i] - s[0], int32: a device length less a device offset (a pipelined prefill's "
+           "first piece sees its group's seqused less the second piece's rows)."),
     SCHEMA("snake_aa", pSnakeAa, oSnakeAa,
            "BigVGAN's alias-free SnakeBeta over each sequence, f32: replicate-padded, upsampled "
            "`ratio` times by `f_up`, SnakeBeta, filtered by `f_down` at stride `ratio`."),
@@ -4372,6 +4400,16 @@ static const RadConstraint cMlaMatrix[] = { C_GE("M", 1),
                                             C_GE("blocks", 1),
                                             C_EQ("block_size", 4),
                                             C_IN("dtype", "bf16") };
+/* GLM's prefill splits MLA by rows, a rank holding every head of its rows: the rows row loads a
+ * key chunk once for a workgroup of 64 heads and outranks the matrix row there. Measured on gfx1201
+ * (r4d_selftest --perfmla 512 513 64 20 topk:16:16000), a rank's run of 512 rows takes 3.9 ms
+ * against 12.3 ms on the matrix row, and the 4096 rows x 8 heads it replaces 14.0 ms on the paired
+ * matrix row. Under 32 rows its launcher runs the matrix row's kernel (r4d_mla.hip); a bound on M
+ * here would cut every mla_attn band at 32, the eight-head ones too. */
+static const RadConstraint cMlaRows[] = { C_GE("M", 1),         C_LE("M", 65535),
+                                          C_EQ("latent_dim", 512), C_EQ("heads", 64),
+                                          C_GE("blocks", 1),       C_EQ("block_size", 4),
+                                          C_IN("dtype", "bf16") };
 /* `n` is bounded by LDS: nh (hc*n) and ne (n) are both bf16 and live through the second phase;
  * 28672 elements is that budget at hc 4. */
 static const RadConstraint cMtpEnter[] = {
@@ -4802,9 +4840,33 @@ static const RadConstraint cGemmW4A8Tiled[] = {
 };
 /* r4d_gemm_mxfp4a8_decode. Entry point: M <= 128, N % 16, K % 64, and N up to its counter block's
  * 36864. Above the skinny row by priority, so it takes the decode band; the skinny row keeps the
- * wider N up to M = 64, the tiled row everything else. */
+ * wider N up to M = 64 (from M = 9: the gemv row below takes M <= 8 at any N, and gemv_wide
+ * M <= 64 where K % 128 == 0), the tiled row everything else. */
 static const RadConstraint cGemmMxfp4A8Decode[] = {
     C_LE("M", 128), C_LE("N", 36864), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
+};
+/* r4d_gemm_mxfp4a8_gemv. Entry point: M <= 8, N % 16, K % 64, no N bound (no counters). Above the
+ * decode row by priority, so one stream's decode (M = 1 + the draft depth) takes it, at any N; the
+ * decode row keeps M = 9..128. */
+static const RadConstraint cGemmMxfp4A8Gemv[] = {
+    C_LE("M", 8), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
+};
+/* gemm_mxfp4a8_gemv_wide: the same entry at 9..64 rows, where only the WMMA form serves (K % 128).
+ * The form's sum order for a row is its 16-row tile's chain alone, so a row's bits are the same in
+ * both rows at every M. Several streams with speculation (4 x 1 + 7 drafts = 32) land here, except
+ * in the decode kernel's short-K corner below, which sums 33..64 rows in the decode kernel's order (a
+ * row's bits there change at M = 33). */
+static const RadConstraint cGemmMxfp4A8GemvWide[] = {
+    C_GE("M", 9), C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
+};
+/* gemm_mxfp4a8_decode_shortk: the decode entry at 33..64 rows of a wide, short weight, above
+ * gemv_wide by priority. There gemv_wide's blocks hold three or four row tiles over a short K each,
+ * so the cross-wave reduction of a block weighs more than its WMMAs, and the decode kernel's split
+ * wins on gfx1201 (19456 x 2560 at 64 rows: 93.3 us against gemv_wide's 131.8). Narrower N and K
+ * past 2560 stay with gemv_wide. */
+static const RadConstraint cGemmMxfp4A8DecodeShortK[] = {
+    C_GE("M", 33), C_LE("M", 64), C_GE("N", 8192), C_LE("N", 36864), C_LE("K", 2560), C_DIV("K", 64),
+    C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
 };
 /* r4d_gemm_mxfp4a8_tiled. Entry point: N % 16 (the fragment-order weight), K % 64 (its narrowest
  * K slab), M >= 1. The decode and skinny rows outrank it in their bands by priority, so the band
@@ -5134,6 +5196,8 @@ static const RadConstraint cRmsMod[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C
 static const RadConstraint cRmsModQ[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
                                           C_EQ("group", 128) };
 static const RadConstraint cGenF32[] = { C_IN("dtype", "f32") };
+/* vq_encode: e's sums staged in LDS, a codebook dimension of 32 at most. */
+static const RadConstraint cVqEncode[] = { C_IN("dtype", "bf16 f32"), C_LE("dim", 32) };
 static const RadConstraint cPatchUnfold[] = { C_IN("dtype", "f32"), C_LE("C", 64) };
 static const RadConstraint cGenAnyFloat[] = { C_IN("dtype", "bf16 f32") };
 static const RadConstraint cSnakeAa[] = { C_IN("dtype", "f32"), C_LE("k", 32) };
@@ -5641,6 +5705,12 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, r4d_rad_scale, nullptr, nullptr, nullptr,
    r4d_shape_scale },
 
+{ "mla_attn_rows_bf16", "mla_attn", "attn", "row-tiled WMMA latent attention, one key load for 64 heads",
+  "latent_dim=512, heads=64, block_size=4",
+  "bf16 operands; FP32 probabilities via high/low BF16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 2, ROW(cMlaRows), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_attn_rows, r4d_rad_mla_attn_matrix_scratch, nullptr, nullptr,
+  r4d_shape_mla_attn },
 { "mla_attn_matrix_bf16", "mla_attn", "attn", "head-tiled WMMA latent attention with FP32 softmax",
   "latent_dim=512, heads a multiple of 8 (heads%16==8 pairs two requests a tile), block_size=4",
   "bf16 operands; FP32 probabilities via high/low BF16",
@@ -5799,7 +5869,8 @@ static const RadKernelInfo kKernels[] = {
   "the lm_head projection over an fp8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, "
   "one wave a vocabulary row, the row's own scales in its tail",
   "any M -- one pass to 32 rows, instantiated exactly to 8 and rounded up to a multiple of 4 above "
-  "it, then chunked; n_embd a multiple of 128, which is the group the scales are taken over. The "
+  "it, to 64 rows in four tiles a wave, to 128 in two M halves of four that share the staged head "
+  "tile, then chunked by 128; n_embd a multiple of 128, which is the group the scales are taken over. The "
   "stored row is padded to 16 bytes so the uint4 load stays aligned at any such n_embd",
   "bf16 x, E4M3 head with a bf16 scale per 128x128 tile stored PER ROW, F32 LOGITS OUT, fp32 "
   "accumulate",
@@ -7508,6 +7579,31 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   nullptr, nullptr, r4d_rad_gemm_mxfp4a8_m64, nullptr, r4d_rad_layout_mxfp4,
   r4d_rad_relayout_mxfp4 },
 
+{ "gemm_mxfp4a8_gemv", "gemm_nt_q", "gemm",
+  "the OCP-MXFP4 GEMM for ONE TO EIGHT rows: the weight streamed straight to registers and folded "
+  "to e4m3 there, no LDS staging; WMMA when K is a multiple of 128, v_dot4 otherwise, chosen from "
+  "K alone so a row's bits do not depend on M",
+  "M <= 8; N a multiple of 16; K a multiple of 64; the skinny kernel's fragment-order weight, "
+  "[K/32][N] E8M0 exponents and per-row reference exponent",
+  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
+  "into the element against a per-row reference, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXGEMV,
+  ROW(cGemmMxfp4A8Gemv), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_gemv, nullptr,
+  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
+
+{ "gemm_mxfp4a8_gemv_wide", "gemm_nt_q", "gemm",
+  "the gemv row's WMMA form at 9 to 64 rows: up to four 16-row tiles a wave over each weight word, "
+  "so the weight streams once from DRAM to registers whatever the row count; no LDS staging",
+  "9 <= M <= 64; K a multiple of 128; N a multiple of 16; the skinny kernel's fragment-order "
+  "weight, [K/32][N] E8M0 exponents and per-row reference exponent",
+  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
+  "into the element against a per-row reference, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXGEMV,
+  ROW(cGemmMxfp4A8GemvWide), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_gemv, nullptr,
+  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
+
 { "gemm_mxfp4a8_decode", "gemm_nt_q", "gemm",
   "the OCP-MXFP4 GEMM for the DECODE band: split-K across workgroups with a fused last-arriver "
   "reduction, the weight unpacked through LDS, streaming weight loads",
@@ -7517,6 +7613,20 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   "into the element against a per-row reference, bf16 C, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXDEC,
   ROW(cGemmMxfp4A8Decode), ROW(tGemmMxfp4Decode), nullptr,
+  nullptr, nullptr, r4d_rad_gemm_mxfp4a8_decode, r4d_rad_gemm_mxfp4a8_decode_scratch,
+  r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
+
+{ "gemm_mxfp4a8_decode_shortk", "gemm_nt_q", "gemm",
+  "the decode row's kernel at 33 to 64 rows of a wide, short weight (N >= 8192, K <= 2560), where "
+  "its split-K beats gemv_wide, whose blocks there spend more on the cross-wave reduction than on "
+  "the WMMAs",
+  "33 <= M <= 64; 8192 <= N <= 36864, a multiple of 16; K <= 2560, a multiple of 64; the skinny "
+  "kernel's fragment-order weight, [K/32][N] E8M0 exponents and per-row reference exponent; the "
+  "split partial in the op's scratch",
+  "e4m3 A with an f32 scale per row or per (row, 128), e2m1 W with an E8M0 scale per 32 K folded "
+  "into the element against a per-row reference, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_MXDEC_SHORTK,
+  ROW(cGemmMxfp4A8DecodeShortK), ROW(tGemmMxfp4Decode), nullptr,
   nullptr, nullptr, r4d_rad_gemm_mxfp4a8_decode, r4d_rad_gemm_mxfp4a8_decode_scratch,
   r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4 },
 
@@ -8954,6 +9064,13 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   ROW(cGenBf16), NOTUNE,
   nullptr, nullptr, r4d_rad_rvq_embed },
 
+{ "vq_encode", "vq_encode", "elem",
+  "a residual quantiser's step: the nearest code by cosine", "a workgroup a row, dim <= 32",
+  "bf16 or f32 rows and weights, f32 arithmetic, the row rounded once",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cVqEncode), NOTUNE,
+  nullptr, nullptr, r4d_rad_vq_encode },
+
 { "frame_mix_store_bf16", "frame_mix_store", "elem",
   "a frame's conditioning row into its lane", "a workgroup a lane, L <= 16",
   "bf16 planes and rows, f32 logits and scale",
@@ -8966,6 +9083,12 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   nullptr, 0, NOTUNE,
   nullptr, nullptr, r4d_rad_end_status },
+
+{ "ras_pick", "ras_pick", "elem",
+  "a repetition-aware choice between two draws a lane", "a thread a lane", "i32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r4d_rad_ras_pick },
 
 { "frame_store", "frame_store", "elem",
   "a frame's codes into its lane's history", "a thread a (lane, code); dst contiguous", "i32",
@@ -9021,6 +9144,12 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   nullptr, 0, NOTUNE,
   nullptr, nullptr, r4d_rad_iota },
+
+{ "sub_i32", "sub_i32", "elem",
+  "a device int32 vector less a device scalar", "contiguous i32", "i32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r4d_rad_sub_i32 },
 
 { "cu_repeat", "cu_repeat", "elem",
   "bounds of equal sequences from a device length", "contiguous i32", "i32",
@@ -9405,10 +9534,11 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
  *   every collective    the peer flags and exchange buffers the all-reduces own
  *
  * gemm_fp8a8_nt_m16's finisher counters are keyed on the stream and the output;
- * gemm_mxfp4a8_decode's split partial is the op's scratch and its arrival counters are keyed on the
- * output alone; router_gemm_topk_scatter_bf16's arrival counter belongs to its op instance (taken
- * at init, one per declared op and band). Concurrent launches never share these, so those three
- * rows are concurrent. A new row with stream-ordered state belongs in the list above.
+ * gemm_mxfp4a8_decode's (and gemm_mxfp4a8_decode_shortk's, the same entry) split partial is the
+ * op's scratch and its arrival counters are keyed on the output alone;
+ * router_gemm_topk_scatter_bf16's arrival counter belongs to its op instance (taken at init, one
+ * per declared op and band). Concurrent launches never share these, so those four rows are
+ * concurrent. A new row with stream-ordered state belongs in the list above.
  *
  *   lora_*              ordered on purpose: the core appends them behind the GEMM whose `y` they
  *                       update and refills the pools they read between steps with its own copies,

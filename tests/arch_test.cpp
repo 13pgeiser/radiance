@@ -571,6 +571,29 @@ TEST(hyv3_bf16_declares_attention_and_dense_gptq_grams_in_linears_scope) {
     const RecOp* gram = find_op(b, "gram_accum");
     REQUIRE(gram != nullptr);
     CHECK_EQ(pstr(gram, "dtype"), "bf16");
+
+    /* Upstream's pipelined MLP calls body() directly. Both calibration taps belong there,
+     * not in slice(), so each piece is recorded exactly once even when norm/tail run elsewhere. */
+    auto& mlp = hyv3_bf16::models[0].layers[0].dense_mlp;
+    RadBatch batch = prefill_batch();
+    RadCtx run{}; run.b = &b; run.batch = &batch;
+    const int64_t T = batch.n_tok, cut = T / 2;
+    setenv("RADIANCE_CALIB_DIR", "/tmp/hyv3-arch-test-calib", 1);
+    mlp.nq_h.step(&run, T);
+    mlp.body(&run, T, 0, cut);
+    mlp.body(&run, T, cut, T - cut);
+    unsetenv("RADIANCE_CALIB_DIR");
+    std::vector<rad_op> taps;
+    for (const auto& i : run.issues)
+        if (i.op == mlp.gram_gate_up.op || i.op == mlp.gate_up.op ||
+            i.op == mlp.gram_down.op || i.op == mlp.down.op)
+            taps.push_back(i.op);
+    CHECK(taps == (std::vector<rad_op>{ mlp.gram_gate_up.op, mlp.gate_up.op,
+                                      mlp.gram_down.op, mlp.down.op,
+                                      mlp.gram_gate_up.op, mlp.gate_up.op,
+                                      mlp.gram_down.op, mlp.down.op }));
+    CHECK_EQ(mlp.gram_gate_up.rows, T);
+    CHECK_EQ(mlp.gram_down.rows, T);
 }
 
 TEST(hyv3_gguf_maps_llamacpp_moe_tensors_and_lints_tp2) {
@@ -3870,6 +3893,88 @@ TEST(gemma4_declares_two_kv_groups_and_binds_the_schedule) {
     }
 }
 
+/* The E2B/E4B form on the same twelve layers: the last four share KV (no cache of their own),
+ * per-layer embeddings 64 wide, a global class with its own v (attention_k_eq_v 0) and no
+ * num_global_key_value_heads, so the global layers take num_key_value_heads. */
+const char* k_gem4e_keys[] = {
+    "sliding_window", "global_head_dim", "num_key_value_heads",
+    "rope_parameters.sliding_attention.rope_theta", "rope_parameters.full_attention.rope_theta",
+    "rope_parameters.full_attention.partial_rotary_factor", "num_kv_shared_layers",
+    "final_logit_softcapping", "full_attention_interval", "attention_k_eq_v",
+    "hidden_size_per_layer_input",
+};
+const char* k_gem4e_vals[] = { "1024", "512", "16", "10000", "1000000", "0.25", "4", "30", "6", "0",
+                               "64" };
+
+RadModelMeta gemma4_e4b_meta() {
+    RadModelMeta m = gemma4_meta();
+    m.name   = "test-gemma4-e4b-form";
+    m.n_kv   = (int)(sizeof(k_gem4e_keys) / sizeof(k_gem4e_keys[0]));
+    m.kv_key = k_gem4e_keys;
+    m.kv_val = k_gem4e_vals;
+    return m;
+}
+
+/* Layers 8..11 keep no cache: only 0..7 are bound, and each shared layer's attention reads the last
+ * earlier layer of its class that keeps one (sliding 8..10 -> 7, global 11 -> 5). Every layer runs
+ * the per-layer branch (gate, gelu times its slice, projection, norm, add), and the step lints
+ * clean in bf16 and in w4a8, where the junction closes the branch instead of the feed-forward. */
+TEST(a_gemma4_e4b_form_shares_kv_and_runs_the_per_layer_branch) {
+    for (bool w4 : { false, true }) {
+        RadBuilder b;
+        if (w4) {
+            const RadEncoding e = rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
+            b.encs = { { "attn_q.", e }, { "attn_k.", e }, { "attn_v.", e }, { "attn_o.", e },
+                       { "ffn_gate_up.", e }, { "ffn_down.", e } };
+        }
+        RadModelMeta meta = gemma4_e4b_meta();
+        RadBuildCtx  ctx  = build_ctx();
+        CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+
+        CHECK_EQ((int)b.binds.size(), 8);
+        for (const auto& bd : b.binds) CHECK((int)bd.first < 8);
+        CHECK_EQ(b.kv_groups[1].d.n_head_kv, 16);   /* num_key_value_heads, the global key absent */
+        CHECK_EQ(count_op(b, "attn_paged"), 12);
+        CHECK_EQ(count_op(b, "act_mul"), 12);
+        CHECK_EQ(count_op(b, "embed_lookup"), 2);   /* the token table and the per-layer table */
+
+        RadBatch batch = decode_batch();
+        RadCtx c{ .b = &b, .batch = &batch, .world = 1 };
+        gemma4_bf16::step(&c, &batch);
+        CHECK_LINT(b, &c);
+        std::vector<int64_t> src;
+        for (const auto& i : c.issues) {
+            const RecOp* o = b.op_of(i.op);
+            if (o && o->op == "attn_paged") {
+                CHECK_EQ(i.opd[1].kind, (uint8_t)RAD_OPK_KV);
+                src.push_back(i.opd[1].offset);
+            }
+        }
+        const std::vector<int64_t> want = { 0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 5 };
+        CHECK(src == want);
+    }
+}
+
+/* The per-layer branch is not split across ranks, and a model whose every layer shares KV has no
+ * cache to read. */
+TEST(the_gemma4_e4b_form_is_refused_where_it_cannot_run) {
+    {
+        RadBuilder b;
+        RadModelMeta meta = gemma4_e4b_meta();
+        RadBuildCtx  ctx  = build_ctx(0, 2);
+        CHECK_EQ(gemma4_bf16::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
+    }
+    {
+        const char* vals[] = { "1024", "512", "16", "10000", "1000000", "0.25", "12", "30", "6", "0",
+                               "64" };
+        RadBuilder b;
+        RadModelMeta meta = gemma4_e4b_meta();
+        meta.kv_val = vals;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(gemma4_bf16::declare(&b, &meta, &ctx), RAD_E_INVAL);
+    }
+}
+
 TEST(gemma4_attention_shapes_for_both_classes) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
@@ -6711,10 +6816,54 @@ void lint_qwen35_fp8_family(Fn declare, StepFn step, const RadModelMeta* meta, i
             const auto v = run_passes(b, step, all, rank, world);
             CHECK_PASSES(b, v);
             for (size_t i = 1; i < v.size(); ++i) CHECK(each_gemm_nt_once(b, *v[i]));
+            if (!block_drafter || block <= 4) continue;
+            /* The short block (rad_drafter_short_block): a query pass staged at 4 rows a sequence
+             * runs the short ops, its selector proposing 3; a block with no ops fails the step. */
+            CHECK_EQ(b.drafter_short, 4);
+            const auto ctx2 = context_pass(b, *ver);
+            const auto qs = query_pass(b, 4, b.drafter_short, b.drafter_short - 1);
+            const auto vs = run_passes(b, step, { ver.get(), ctx2.get(), qs.get() }, rank, world);
+            CHECK_PASSES(b, vs);
+            CHECK(vs[2]->step_fail.empty());
+            int64_t sel_steps = -1, sel_stride = -1;
+            for (const RecIssue& i : vs[2]->issues)
+                if (const RecOp* o = b.op_of(i.op); o && o->op == "dflash_select") {
+                    sel_steps = pint(o, "steps");
+                    sel_stride = pint(o, "anchor_stride");
+                }
+            CHECK_EQ(sel_steps, 3);
+            CHECK_EQ(sel_stride, 4);
+            const auto qbad = query_pass(b, 4, 6, 5);
+            const auto vb = run_passes(b, step, { qbad.get() }, rank, world);
+            CHECK(!vb[0]->step_fail.empty());
         }
 }
 
 }  /* namespace */
+
+/* The GDN state cache's width is a deployment's choice: f32 by default, f16 under
+ * RadBuildCtx::state_dtype (--state-cache-dtype f16), which the probe says the plugin serves. */
+TEST(qwen35_fp8_gdn_state_is_f32_unless_the_deployment_asks_f16) {
+    MetaKV mk = q35fp8_meta();
+    RadArchProbe pb{};
+    CHECK_OK(qwen35_fp8::probe(mk.meta(), &pb));
+    CHECK_EQ(pb.state_f16_ok, 1);
+    for (uint32_t want : { (uint32_t)0, (uint32_t)RAD_F16 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.state_dtype = want;
+        const int rc = stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); });
+        REQUIRE_EQ(rc, RAD_OK);
+        int n = 0;
+        for (const RecKV& g : b.kv_groups)
+            if (g.name == "kv_gdn_state") {
+                ++n;
+                CHECK_EQ(g.d.dtype, want == RAD_F16 ? RAD_F16 : RAD_F32);
+            }
+        CHECK_EQ(n, 1);
+        CHECK_EQ(noted(b, "GDN state cache f16"), want == RAD_F16);
+    }
+}
 
 /* The fp8 sibling of qwen35_bf16: the same layers with every large linear a block-fp8 gemm_nt_q
  * read at fp8a8, one quantiser per activation, and the attention's output gate, multiply and
@@ -7114,6 +7263,130 @@ TEST(gemma3_steps_lint_clean_at_one_and_two_ranks) {
             CHECK(c.step_fail.empty());
             CHECK_EQ(count_op(b, "all_reduce") + count_op(b, "ar_rmsnorm_quant_fp8") +
                      count_op(b, "ar_rmsnorm_post_quant_fp8") > 0, world == 2);
+        }
+}
+
+/* The pipelined prefill on the MXFP4 trunk at two ranks: a 2048-row step of one sequence runs in two
+ * pieces of 1024; every collective is on the second lane, the layers' all-reduces a piece at a time
+ * at `overlap` 1 (two blocks a layer, two pieces a block) and the embedding's whole; the attention and
+ * the DFlash2 taps run a piece at a time; q|k|v and gate|up read one shared input pair. A prompt's
+ * first chunk and a later one alike. */
+TEST(gemma3_a_wide_prefill_runs_in_two_pieces_with_its_boundaries_on_the_second_lane) {
+    MetaKV mk = gemma3_dflash2_meta();
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    for (int rank = 0; rank < 2; ++rank)
+        for (int32_t pctx : { 0, 4096 }) {
+            RadBuilder b;
+            b.encs = { { "blk.", mx } };
+            RadBuildCtx ctx = spec_ctx(rank, 2, 7);
+            ctx.max_tok = 2048;
+            const int rc = stderr_of_rc([&] { return gemma3::declare(&b, mk.meta(), &ctx); });
+            REQUIRE_EQ(rc, RAD_OK);
+            const gemma3::Model& m = gemma3::g_model[rank];
+            CHECK(m.fuse_mx);
+            CHECK(m.pipe_on);
+            CHECK(m.n_taps > 0);
+            const auto pf = kit(b, {}, { 2048 }, pctx);
+            const auto v = run_passes(b, gemma3::step, { pf.get() }, rank, 2);
+            CHECK_PASSES(b, v);
+            const RadCtx& c = *v[0];
+            CHECK(c.step_fail.empty());
+            const int64_t E = m.g.n_embd, L = (int64_t)m.layers.size();
+            int ar = 0, ar_lane0 = 0, ar_piece = 0, ar_overlap = 0;
+            int attn = 0, wide_attn = 0, taps = 0, wide_taps = 0;
+            for (const RecIssue& i : c.issues) {
+                const RecOp* o = b.op_of(i.op);
+                if (!o) continue;
+                if (o->op == "all_reduce") {
+                    ++ar;
+                    ar_lane0 += i.lane == 0;
+                    ar_piece += i.n == 1024 * E;
+                    ar_overlap += pint(o, "overlap") == 1;
+                }
+                if (o->op == "attn_paged") { ++attn; wide_attn += i.n > 1024; }
+                if (o->op == "cast") { ++taps; wide_taps += i.n > 1024; }
+            }
+            CHECK_EQ(ar_lane0, 0);
+            CHECK_EQ(ar, 4 * (int)L + 1);
+            CHECK_EQ(ar_piece, 4 * (int)L);
+            CHECK_EQ(ar_overlap, 4 * (int)L);
+            CHECK_EQ(attn, 2 * (int)L);
+            CHECK_EQ(wide_attn, 0);
+            CHECK_EQ(taps, 2 * m.n_taps);
+            CHECK_EQ(wide_taps, 0);
+            CHECK(!c.joins.empty());
+            for (const gemma3::Layer& l : m.layers) {
+                CHECK(l.attn.ln_q.q8 == m.pipe_in.q8 && !l.attn.ln_q.shared_in && l.attn.ln_q.op_q);
+                CHECK(l.mlp.ln_gu.q8 == m.pipe_in.q8 && !l.mlp.ln_gu.shared_in && l.mlp.ln_gu.op_q);
+            }
+        }
+}
+
+/* Where the fused fp8 junctions do not resolve, a pipelined deployment falls back to the unfused
+ * step with every linear quantising its own input -- into the shared pair, which it therefore still
+ * fills: each q|k|v and gate|up GEMM is issued behind a quantiser writing its pair. */
+TEST(gemma3_without_fused_junctions_every_linear_quantises_into_what_it_reads) {
+    MetaKV mk = gemma3_meta();
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    RadBuilder b;
+    b.encs = { { "blk.", mx } };
+    b.refuse = { "rmsnorm_quant_fp8" };
+    RadBuildCtx ctx = build_ctx(0, 2);
+    ctx.max_tok = 2048;
+    REQUIRE_EQ(stderr_of_rc([&] { return gemma3::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+    const gemma3::Model& m = gemma3::g_model[0];
+    CHECK(!m.fuse_mx);
+    CHECK(!m.pipe_on);
+    const auto pf = kit(b, {}, { 64 });
+    const auto v = run_passes(b, gemma3::step, { pf.get() }, 0, 2);
+    CHECK_PASSES(b, v);
+    for (const gemma3::Layer& l : m.layers) {
+        CHECK(l.attn.ln_q.q8 == m.pipe_in.q8 && l.attn.ln_q.op_q && !l.attn.ln_q.shared_in);
+        CHECK(l.mlp.ln_gu.q8 == m.pipe_in.q8 && l.mlp.ln_gu.op_q && !l.mlp.ln_gu.shared_in);
+    }
+    int quant = 0;
+    for (const RecIssue& i : v[0]->issues)
+        if (const RecOp* o = b.op_of(i.op); o && o->op == "quant_act_fp8") ++quant;
+    CHECK(quant >= 2 * (int)m.layers.size());
+}
+
+/* Under a lossy --tp-wire the fused all-reduce junctions, which send the exact wire only, still
+ * serve the steps whose message goes out exact anyway: a decode step's few rows fold every
+ * junction's all-reduce in, while a prefill chunk above --tp-wire-min-kb keeps the lossy
+ * all-reduce, unfused. Both families: the MXFP4 trunk's fp8 junction and a w4a8 trunk's int8 one. */
+TEST(gemma3_under_a_lossy_wire_small_steps_keep_the_fused_junction) {
+    MetaKV mk = gemma3_meta();
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    const RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
+    for (bool is_mx : { true, false })
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuilder b;
+            const RadEncoding& e = is_mx ? mx : w4;
+            b.encs = { { "attn_", e }, { "ffn_", e } };
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            ctx.tp_wire_lossy = 1;
+            ctx.tp_wire_min_bytes = 128 * 1024;
+            REQUIRE_EQ(gemma3::declare(&b, mk.meta(), &ctx), RAD_OK);
+            const gemma3::Model& m = gemma3::g_model[rank];
+            if (is_mx) CHECK(m.fuse_mx && m.fuse_mx_ar);
+            else       CHECK(!m.fuse_mx && m.fuse && m.fuse_ar);
+            auto issued = [&](const RadCtx& c, std::initializer_list<const char*> names) {
+                int n = 0;
+                for (const RecIssue& i : c.issues)
+                    if (const RecOp* o = b.op_of(i.op))
+                        for (const char* nm : names) n += o->op == nm;
+                return n;
+            };
+            const auto dec = kit(b, { 1 }, {});
+            const auto pre = kit(b, {}, { 64 });           /* 64 x 5376 x 2 bytes, above the floor */
+            const auto v = run_passes(b, gemma3::step, { dec.get(), pre.get() }, rank, 2);
+            CHECK_PASSES(b, v);
+            const int fused_dec = issued(*v[0], { "ar_rmsnorm_quant_i8", "ar_rmsnorm_post_quant_fp8" });
+            const int fused_pre = issued(*v[1], { "ar_rmsnorm_quant_i8", "ar_rmsnorm_post_quant_fp8" });
+            CHECK(fused_dec > 0);
+            CHECK_EQ(fused_pre, 0);
+            /* Every junction the decode step fused is an all-reduce the prefill step issues alone. */
+            CHECK_EQ(issued(*v[1], { "all_reduce" }), issued(*v[0], { "all_reduce" }) + fused_dec);
         }
 }
 
@@ -8944,13 +9217,13 @@ struct ArchCases {
             nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x1c28909125c12f52ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x76bc2f92b452df49ull);
+            qwen35_fp8::step, 7, {}, 0x5eaef1ee37575caeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0x5570932de623edcaull);
+            qwen35_w8a8::step, 7, {}, 0x5a4f256c6fda0e87ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xec1ca3ad670311bbull);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xb825b9d264795b8eull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x1bd3b53543cd06eeull);
@@ -9651,7 +9924,7 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
         { "qwen4exp_fp8", 4, 0, 0x1e97a26b759d29dfull, 0xfbe74f2b9d7020bfull },
         { "qwen4exp_fp8", 4, 3, 0x6669aa0573931943ull, 0x36df57cac613c6cfull },
         { "qwen35_fp8", 1, 0, 0xcfc82ca915ec549dull, 0x4d6fca823d1e97efull },
-        { "qwen35_fp8", 2, 1, 0x36da8d762194e24eull, 0xe4022daff02ec8bdull },
+        { "qwen35_fp8", 2, 1, 0x5085b8c443c59f7cull, 0xb297654cef04bf08ull },
         { "qwen35moe_fp8", 1, 0, 0x7fa7b015e1bc8873ull, 0x3fcf71676e558d79ull },
         { "qwen35moe_fp8", 2, 0, 0xf60c9508dd197370ull, 0x05e0778848bf416cull },
     };
@@ -9683,6 +9956,135 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
         CHECK_EQ(s, cs.steps);
     }
 }
+
+/* qwen35_w8a8 at two ranks where libr4d serves the `_had_quant_i8g` norms (a_h.q8_fed): the norms write
+ * rotated int8 codes, which the pipelined prefill's boundary norms (NormQuantFP8::step_plain) do not issue,
+ * so the prefill stays serial there: the step whole, nothing on the second lane, no step failure. Where
+ * the forms are not served each projection quantises its own input and the pipeline runs as on
+ * qwen35_fp8. A pipeline over the int8 codes would hand the int8 op the boundary norm's E4M3 codes,
+ * which libr4d refuses, failing every such step. */
+TEST(qwen35_w8a8_with_int8_codes_from_the_norms_prefills_serially) {
+    MetaKV mk = with_dflash2(q35w8a8_meta());
+    for (bool fused : { true, false })
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuilder b;
+            if (!fused)
+                for (const char* op : kW8a8Fused) b.undeclared.insert(op);
+            w8a8_encs(&b);
+            RadBuildCtx ctx = spec_ctx(rank, 2, 7);
+            ctx.max_tok = 2048;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen35_w8a8::declare(&b, mk.meta(), &ctx); }),
+                       RAD_OK);
+            const qwen35_w8a8::Model& m = qwen35_w8a8::g_model[rank];
+            CHECK_EQ(m.a_h.q8_fed, fused);
+            CHECK_EQ(m.pipe_on, !fused);
+            const auto pf = kit(b, {}, { 2048 }, 0);
+            const auto v = run_passes(b, qwen35_w8a8::step, { pf.get() }, rank, 2);
+            CHECK_PASSES(b, v);
+            const RadCtx& c = *v[0];
+            CHECK(c.step_fail.empty());
+            int lane1 = 0;
+            for (const RecIssue& i : c.issues) lane1 += i.lane == 1;
+            if (fused) CHECK_EQ(lane1, 0);
+            else CHECK(lane1 > 0);
+        }
+}
+
+/* A Qwen3.5/3.8 prefill step of one sequence at two ranks runs in two pieces of 1024 rows
+ * (step_pipelined): every collective is on the second lane, the layers' all-reduces a piece at a
+ * time at `overlap` 1, the embedding's whole (standalone, or folded into layer 0's norm where the
+ * wire is exact, as this geometry's is); no other fused all-reduce + norm is issued; the delta net
+ * and the attention run twice, each piece over its own bounds; the DFlash2 taps are copied a piece
+ * at a time. A prompt's first chunk and a later one alike. One rank runs serially. */
+TEST(qwen35_a_wide_prefill_runs_in_two_pieces_with_its_boundaries_on_the_second_lane) {
+    MetaKV mk = with_dflash2(q35fp8_meta());
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank)
+            for (int32_t pctx : { 0, 4096 }) {
+                RadBuilder b;
+                RadBuildCtx ctx = spec_ctx(rank, world, 7);
+                ctx.max_tok = 2048;
+                REQUIRE_EQ(stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); }),
+                           RAD_OK);
+                const qwen35_fp8::Model& m = qwen35_fp8::g_model[rank];
+                CHECK_EQ(m.pipe_on, world == 2);
+                CHECK(m.n_taps > 0);
+                const auto pf = kit(b, {}, { 2048 }, pctx);
+                const auto v = run_passes(b, qwen35_fp8::step, { pf.get() }, rank, world);
+                CHECK_PASSES(b, v);
+                const RadCtx& c = *v[0];
+                CHECK(c.step_fail.empty());
+                const int64_t E = m.g.n_embd, piece = 1024 * E;
+                int ar = 0, ar_lane0 = 0, ar_piece = 0, ar_overlap = 0, arn = 0, arn_lane0 = 0;
+                int conv = 0, attn = 0, wide_attn = 0, taps = 0, wide_taps = 0, gdn = 0;
+                for (const auto& l : m.layers) gdn += !l.full;
+                const int full = (int)m.layers.size() - gdn;
+                for (const RecIssue& i : c.issues) {
+                    const RecOp* o = b.op_of(i.op);
+                    if (!o) continue;
+                    if (o->op == "all_reduce") {
+                        ++ar;
+                        ar_lane0 += i.lane == 0;
+                        ar_piece += i.n == piece;
+                        ar_overlap += pint(o, "overlap") == 1;
+                    }
+                    if (o->op == "ar_rmsnorm_quant_fp8") { ++arn; arn_lane0 += i.lane == 0; }
+                    if (o->op == "gdn_conv_prep") ++conv;
+                    if (o->op == "attn_paged") { ++attn; wide_attn += i.n > 1024; }
+                    if (o->op == "cast") { ++taps; wide_taps += i.n > 1024; }
+                }
+                const int pieces = world == 2 ? 2 : 1;
+                CHECK(gdn > 0 && full > 0);
+                CHECK_EQ(conv, pieces * gdn);
+                CHECK_EQ(attn, pieces * full);
+                CHECK_EQ(taps, pieces * m.n_taps);
+                if (world == 1) {
+                    CHECK_EQ(ar + arn, 0);
+                    CHECK(c.joins.empty());
+                    CHECK_EQ(wide_attn, attn);
+                    continue;
+                }
+                CHECK_EQ(ar_lane0 + arn_lane0, 0);
+                /* Two blocks a layer, two pieces a block, and the embedding's whole. */
+                CHECK_EQ(ar + arn, 4 * (int)m.layers.size() + 1);
+                CHECK(arn <= 1);
+                CHECK_EQ(ar_piece, 4 * (int)m.layers.size());
+                CHECK_EQ(ar_overlap, 4 * (int)m.layers.size());
+                CHECK_EQ(wide_attn, 0);
+                CHECK_EQ(wide_taps, 0);
+                CHECK(!c.joins.empty());
+            }
+}
+
+/* Past two ranks the pipelined prefill is off: a 2048-row step of one sequence at four and eight
+ * ranks runs whole, with nothing on the second lane. */
+static void n_rank_serial_case(int world, bool gemma) {
+    for (int rank = 0; rank < world; ++rank) {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(rank, world, 7);
+        ctx.max_tok = 2048;
+        MetaKV mk = gemma ? gemma3_dflash2_meta() : with_dflash2(q35fp8_meta());
+        if (gemma) b.encs = { { "blk.", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP) } };
+        const int rc = stderr_of_rc([&] {
+            return gemma ? gemma3::declare(&b, mk.meta(), &ctx) : qwen35_fp8::declare(&b, mk.meta(), &ctx);
+        });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(!(gemma ? gemma3::g_model[rank].pipe_on : qwen35_fp8::g_model[rank].pipe_on));
+        const auto pf = kit(b, {}, { 2048 }, 0);
+        const auto v = run_passes(b, gemma ? gemma3::step : qwen35_fp8::step, { pf.get() }, rank, world);
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        CHECK(c.step_fail.empty());
+        CHECK(c.joins.empty());
+        int lane1 = 0;
+        for (const RecIssue& i : c.issues) lane1 += i.lane == 1;
+        CHECK_EQ(lane1, 0);
+    }
+}
+TEST(qwen35_four_ranks_prefill_serially) { n_rank_serial_case(4, false); }
+TEST(gemma3_four_ranks_prefill_serially) { n_rank_serial_case(4, true); }
+TEST(qwen35_eight_ranks_prefill_serially) { n_rank_serial_case(8, false); }
+TEST(gemma3_eight_ranks_prefill_serially) { n_rank_serial_case(8, true); }
 
 /* Under a span a Flash-Next prefill of two intervals runs a pass at a time. At every world its
  * connection reads take a pass each and the indexer scores its pass-tall plane in windows, the MTP

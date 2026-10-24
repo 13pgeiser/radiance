@@ -49,6 +49,11 @@ enum {
     R4D_PRIO_GEMM_SKINNY  = 50,
     /* The MXFP4 decode row outranks the MXFP4 skinny row, whose band it shares up to N = 36864. */
     R4D_PRIO_GEMM_MXDEC   = 55,
+    /* The MXFP4 gemv row (one to eight rows) outranks the decode row, whose band it shares there. */
+    R4D_PRIO_GEMM_MXGEMV  = 58,
+    /* The decode kernel's short-K row outranks gemv_wide in the one corner of its band where the
+     * decode kernel is faster (33..64 rows, N >= 8192, K <= 2560). */
+    R4D_PRIO_GEMM_MXDEC_SHORTK = 59,
     /* The skinny m64 row has no upper bound on M, so the tiled bf16 row (M > 64 only) must outrank
      * it, and stays below m16, whose band it never enters. */
     R4D_PRIO_GEMM_BF16_TILED = 55,
@@ -229,8 +234,10 @@ int     r4d_rad_conv_t1d_f32          (const RadArgs*, RadStream);
 int     r4d_rad_snake                 (const RadArgs*, RadStream);
 int     r4d_rad_cfg_topk_sample       (const RadArgs*, RadStream);
 int     r4d_rad_rvq_embed             (const RadArgs*, RadStream);
+int     r4d_rad_vq_encode             (const RadArgs*, RadStream);
 int     r4d_rad_frame_mix_store       (const RadArgs*, RadStream);
 int     r4d_rad_end_status            (const RadArgs*, RadStream);
+int     r4d_rad_ras_pick              (const RadArgs*, RadStream);
 int     r4d_rad_frame_store           (const RadArgs*, RadStream);
 int     r4d_rad_resample_nearest      (const RadArgs*, RadStream);
 int     r4d_rad_fourier_embed         (const RadArgs*, RadStream);
@@ -243,6 +250,7 @@ int     r4d_rad_attn_dense_small_h256 (const RadArgs*, RadStream);
 int     r4d_rad_iota                  (const RadArgs*, RadStream);
 int     r4d_rad_cu_repeat             (const RadArgs*, RadStream);
 int     r4d_rad_int_affine            (const RadArgs*, RadStream);
+int     r4d_rad_sub_i32               (const RadArgs*, RadStream);
 /* r4d_video.hip */
 int     r4d_rad_rms_mod               (const RadArgs*, RadStream);
 int     r4d_rad_rms_mod_quant_fp8     (const RadArgs*, RadStream);
@@ -450,6 +458,7 @@ int r4d_rad_gemm_mxfp4a8_tiled(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_mxfp4a8_tiled_scratch(const RadArgs*);
 int r4d_rad_gemm_mxfp4a8_decode(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_mxfp4a8_decode_scratch(const RadArgs*);
+int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs*, RadStream);
 int r4d_rad_dequant_w4      (const RadArgs*, RadStream);
 int r4d_rad_rowtopk         (const RadArgs*, RadStream);
 int64_t r4d_rad_rowtopk_scratch(const RadArgs*);
@@ -722,6 +731,7 @@ int r4d_rad_mla_attn(const RadArgs*, RadStream);
 int64_t r4d_rad_mla_attn_scratch(const RadArgs*);
 int r4d_rad_mla_attn_matrix(const RadArgs*, RadStream);
 int64_t r4d_rad_mla_attn_matrix_scratch(const RadArgs*);
+int r4d_rad_mla_attn_rows(const RadArgs*, RadStream);
 int r4d_shape_mla_attn(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
 int r4d_shape_router_sigmoid_topk(const RadParam*, int, int, RadOpdDesc*);

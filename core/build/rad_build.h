@@ -128,6 +128,7 @@ public:
     int         lora_root(const char* native, const char* spellings);
     int         lora_alias(const char* native, const char* from, const char* to, int64_t from_lo,
                            int64_t from_hi, int64_t to_lo);
+    int         drafter_short_block(int64_t block);
     int         declare_encoder(const RadEncoderDecl* d);
     int         declare_generator(const RadGeneratorDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
@@ -140,6 +141,7 @@ public:
     int op_reads (rad_op h, const rad_buf* b, int n);
     int op_writes(rad_op h, const rad_buf* b, int n);
     int buf_concurrent(rad_buf b);
+    int lane1_window(bool end);
     int weight_shard_span(rad_weight w, int64_t lo, int64_t hi);
     int weight_shard_span_parts(rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
@@ -220,6 +222,8 @@ private:
     /* Buffers touched from the second lane (rad_buf_concurrent). Their declared op range does not
      * bound when their bytes are in use, so they are live for the whole program. */
     std::set<rad_buf> concurrent_bufs_;
+    /* The second lane's window (rad_lane1_window_begin), first and last op handle; -1 when none. */
+    int32_t lane1_w0_ = -1, lane1_w1_ = -1;
 
     /* Parallel to prog_.kv_groups: where in the op list the group was declared, and the op found
      * to consume it. Declaration order is the only link between an op and a group; see
