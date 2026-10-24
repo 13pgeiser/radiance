@@ -1735,22 +1735,33 @@ HttpResponse Server::handle_embeddings(const HttpRequest& req) {
  * candidates at the prompt's last position (Request::token_scores) and sampling one discarded
  * token.
  *
- * Questions share the state they are asked over, and it is read once: the first question runs
+ * d1's questions share the state they are asked over, and it is read once: the first question runs
  * alone and leaves the shared head in the prefix cache (attention blocks plus a convolution
  * checkpoint, Request::checkpoint_at); the rest are then submitted together and compute only their
- * own tails. d1's runner shares the head the same way, as one batched tree. */
+ * own tails. d1's runner shares the head the same way, as one batched tree. A d3 question sets
+ * Request::no_prefix_cache, so its state is rendered into every question's prompt and computed
+ * again: nothing is read from or published to the prefix cache. */
 HttpResponse Server::handle_systemone(const HttpRequest& req) {
     if (!deps_.sched || !deps_.tok)
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
-    if (opt_.decision_type != "d1")
+    const bool d3 = opt_.decision_type == "d3";
+    if (!d3 && opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
-            "(convert d1 with --set decision.type=d1)"), req.peer);
+            "(d1 is converted with --set decision.type=d1, and a d3 package states it in "
+            "decision_config.json)"), req.peer);
 
     DecisionRequest r;
     ApiError err;
-    if (parse_decision_request(req.body, odeps_, lim_, opt_.model_id, &r, &err) < 0)
+    DecisionConfig cfg;
+    if (d3) {
+        if (load_decision_config(opt_.model_path, &cfg, &err) < 0)
+            return error_response(err, req.peer);
+        if (parse_decision_request_d3(req.body, odeps_, lim_, opt_.model_id, cfg, &r, &err) < 0)
+            return error_response(err, req.peer);
+    } else if (parse_decision_request(req.body, odeps_, lim_, opt_.model_id, &r, &err) < 0) {
         return error_response(err, req.peer);
+    }
 
     const int n = (int)r.questions.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
@@ -1770,6 +1781,8 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
         rq.prompt = r.questions[(size_t)i].tokens;
         rq.media = r.media;
         rq.token_scores = ts;
+        rq.no_prefix_cache = d3;
+        rq.d3 = d3;
         rq.max_tokens = 1;
         rq.sp.temp = 0.0f;
         rq.sink = g.sink.get();
@@ -1781,12 +1794,13 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
     /* Questions handed to the scheduler so far. An early exit retires those and drops the rest,
      * whose sinks would never finish. */
     size_t submitted = 0;
-    auto fail = [&](const std::string& why) {
+    auto fail_error = [&](const ApiError& e) {
         gens.resize(submitted);
         retire(gens);
         release(n);
-        return error_response(err_internal(why), req.peer);
+        return error_response(e, req.peer);
     };
+    auto fail = [&](const std::string& why) { return fail_error(err_internal(why)); };
 
     /* Submits questions [first, last) together and waits for them. Sets `early` to the call's
      * response when the scheduler refuses one, the client leaves or the server stops. */
@@ -1802,8 +1816,23 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
             g.id = ids[k];
             g.sink->id = ids[k];
             if (!ids[k]) {
+                const size_t qi = (size_t)first + k;
+                /* A d3 prompt longer than one prefill step is the request's error: the scheduler
+                 * refused it at submission (RAD_E_INVAL) and its sink carries the advice. Answer
+                 * 400 with the prompt length and the option to raise, not a generic 500. */
+                if (d3 && g.sink->status() == RAD_E_INVAL) {
+                    ApiError e = err_bad("questions." + r.questions[qi].name,
+                                         "the prompt is " +
+                                             std::to_string(r.questions[qi].tokens.size()) +
+                                             " tokens, longer than one prefill step; a d3 decision "
+                                             "must run whole, so raise --max-num-batched-tokens to "
+                                             "at least the prompt length");
+                    e.code = "context_length_exceeded";
+                    early = std::make_unique<HttpResponse>(fail_error(e));
+                    return;
+                }
                 early = std::make_unique<HttpResponse>(
-                    fail("the scheduler refused question " + r.questions[(size_t)first + k].name));
+                    fail("the scheduler refused question " + r.questions[qi].name));
                 return;
             }
         }
@@ -1845,7 +1874,10 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
                                                   : "the engine cancelled question " +
                                                         r.questions[i].name);
         json a;
-        if (decision_answer(r.questions[i], scores[i]->logits, &a, &err) < 0) {
+        const int answered = d3 ? decision_answer_d3(r.questions[i], scores[i]->logits,
+                                                     cfg.temperature, &a, &err)
+                                : decision_answer(r.questions[i], scores[i]->logits, &a, &err);
+        if (answered < 0) {
             retire(gens);
             release(n);
             return error_response(err, req.peer);
@@ -1855,9 +1887,12 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
     retire(gens);
     release(n);
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, json_dump(json{
-        { "answers", std::move(answers) },
-        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
+    json body = json::object();
+    /* d3's own server names the model it served; d1's reply has never carried the field. */
+    if (d3) body["model"] = opt_.model_id;
+    body["answers"] = std::move(answers);
+    body["usage"] = { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } };
+    return HttpResponse::json_body(200, json_dump(body));
 }
 
 HttpResponse Server::handle_models(const HttpRequest& req) {

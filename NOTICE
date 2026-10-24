@@ -120,6 +120,12 @@ fallback codebook and the answer spellings, unchanged, in code rewritten in C++.
 AI, Inc.'s, under the LFM Open License v1.0, whose terms -- including its limit on commercial use --
 apply to it; the license is in core/server/LICENSE.lfm.
 
+core/server/systemone.cpp also carries text from vLLM Semantic Router's d3 (d3_format.py in the
+vllm-sr/d3-edge model package): the system prompt, the state and question block, the numbered option
+lines, the closing line and the answer-code scheme, unchanged, in code rewritten in C++. That text is
+under the Apache License, Version 2.0, the license shipped with the model package as LICENSE. The
+model weights are not part of radiance.
+
 data/vectors/qwen4exp-control-vector.gguf and data/vectors/qwen4exp-control-vector.json are the
 published refusal-direction vector for Qwen3.8-Flash-Next, by Cudecnik
 (huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection), copied unchanged. The directions

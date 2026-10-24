@@ -42,6 +42,7 @@
 #include <arch/rad_block_mlp.h>
 #include <arch/rad_block_vit.h>
 
+#include <cstdio>
 #include <vector>
 
 namespace qwen35_bf16 {
@@ -63,6 +64,15 @@ struct Model {
     GdnBF16::Config gcfg{};
     int64_t         n_rot  = 0;
     int64_t         n_main = 0;    /* trunk layers, excluding the MTP block */
+
+    /* A d3 decision package (decision.type=d3): the full-attention layers read the whole prompt
+     * through attn_dense instead of the paged cache, and the output head is the readout.
+     * `decision_noncausal` is decision.attention_mode=noncausal_full_attention. */
+    bool            decision = false;
+    bool            decision_noncausal = false;
+    int64_t         decision_vocab = 0;   /* the backbone's embedding rows, not the readout's */
+    std::vector<int> layer_kind;          /* d3: layer_types, 1 for full attention */
+    rad_op          op_attn_dense = 0;
 
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
 
@@ -111,6 +121,37 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom&  g  = m.g;
     Names& nm = m.nm;
 
+    /* d3's decision metadata turns this backbone into one prefill over the whole prompt whose
+     * output head is the 255-row readout. Without `decision.type=d3` every declaration and every
+     * step below is the one it was. */
+    const char* decision_type = rad_meta_gets(meta, "decision.type", "");
+    m.decision = decision_type && !std::strcmp(decision_type, "d3");
+    if (m.decision) {
+        const char* mode = rad_meta_gets(meta, "decision.attention_mode", "causal");
+        m.decision_noncausal = mode && !std::strcmp(mode, "noncausal_full_attention");
+        m.decision_vocab = meta_int2(meta, "decision.vocab_size", "text_config.vocab_size", 0);
+        if (m.decision_vocab <= 0)
+            m.decision_vocab = meta_int2(meta, "qwen35.vocab_size", "vocab_size", g.n_vocab);
+        const int64_t rows = meta_int2(meta, "decision.readout_rows", "decision.readout_rows", 0);
+        if (rows <= 0 || rows != g.n_vocab_all || m.decision_vocab <= 0) {
+            fprintf(stderr, "radiance: qwen35: decision.type=d3 needs the readout's row count and "
+                            "the backbone's vocabulary in the header (readout rows %lld, served "
+                            "vocabulary %lld, backbone vocabulary %lld)\n",
+                    (long long)rows, (long long)g.n_vocab_all, (long long)m.decision_vocab);
+            return RAD_E_INVAL;
+        }
+        if (g.world != 1) {
+            fprintf(stderr, "radiance: qwen35: d3 decisions run on one rank; the readout and the "
+                            "backbone's vocabulary are not the same width, so the two cannot be "
+                            "row-sharded by one rule\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+
+    /* d3's package is a bare `language_model.*`; the conditional-generation releases nest it
+     * under `model.language_model.*`. */
+    const std::string ckpre = m.decision ? "language_model." : "model.language_model.";
+
     /* ---- geometry RadModelMeta does not name, from the container's free-form header. Both
      * spellings are accepted: HuggingFace keys (from safetensors) and llama.cpp's (from GGUF). */
     bool have_interval = false;
@@ -124,8 +165,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)interval, (long long)nextn, (long long)g.n_layer);
         return RAD_E_INVAL;
     }
-    RAD_ARCH_TRY(check_layer_schedule("qwen35", meta_text_gets(meta, "layer_types", nullptr),
-                                      g.n_layer, interval, {"full_attention"}));
+    if (m.decision) {
+        /* A d3 package's layer_types need not follow the interval rule (d3-edge's last four
+         * layers are all full attention). The file names every layer, so read it as written. */
+        const char* kinds = meta_text_gets(meta, "layer_types", nullptr);
+        if (kinds && *kinds) {
+            RAD_ARCH_TRY(parse_layer_kinds("qwen35", kinds, {"full_attention"},
+                                           "linear_attention", &m.layer_kind));
+            if ((int64_t)m.layer_kind.size() < g.n_layer) {
+                fprintf(stderr, "radiance: qwen35: layer_types names %zu layers and the model has "
+                                "%lld\n", m.layer_kind.size(), (long long)g.n_layer);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+    } else {
+        RAD_ARCH_TRY(check_layer_schedule("qwen35", meta_text_gets(meta, "layer_types", nullptr),
+                                          g.n_layer, interval, {"full_attention"}));
+    }
     /* Every declared layer is a trunk layer: `mtp_num_hidden_layers` is not part of
      * `num_hidden_layers` in this family (the MTP block ships separately under `mtp.`).
      * Subtracting it would drop full-attention layer 63 and silently run a trunk one layer short.
@@ -286,33 +342,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * `vocab_offset`: a rank gathers the ids in its slice and writes zero rows for the rest, and
      * the all_reduce below sums the ranks into x. */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
-                          nm.ckpt("model.language_model.embed_tokens.weight")));
+                          nm.ckpt("%sembed_tokens.weight", ckpre.c_str())));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
-                          nm.ckpt("model.language_model.norm.weight")));
+                          nm.ckpt("%snorm.weight", ckpre.c_str())));
     /* The 27B does not tie its lm_head (`tie_word_embeddings: false`); the second source serves
-     * the small family members that do. The first source present wins. */
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
-                              nm.ckpt("model.language_model.embed_tokens.weight")));
+     * the small family members that do. The first source present wins. A d3 package's output head
+     * is its readout instead, which the checkpoint carries under this name. */
+    if (m.decision)
+        RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("decision.readout.weight")));
+    else
+        RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
+                                  nm.ckpt("%sembed_tokens.weight", ckpre.c_str())));
 
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+    const int64_t embed_vocab = m.decision ? m.decision_vocab : g.n_vocab;
+    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {embed_vocab, g.n_embd},
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). Declared at
+    /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). A d3 readout is
+     * served as bf16 whatever the package holds: the device logits kernel reads bf16 codes, and the
+     * loader narrows the checkpoint's f32 tensor to bf16 once, at load. Otherwise it is declared at
      * its codes' dtype (bf16 as shipped, E4M3 where a recipe made it block fp8), which selects the
      * logits kernel. */
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                         weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                         m.decision ? RAD_BF16
+                                    : weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                          {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
 
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                   RAD_INT("n_vocab", embed_vocab),
+                                   RAD_STR("dtype", g.dtype),
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.w_tok)),
                     {}, {m.b_x});
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
-    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
+    /* A d3 package's vision and video towers are out of scope: the request is text only, and the
+     * package ships no `model.visual.*` weights for them. */
+    m.media = !m.decision && VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, g.n_embd, m.b_x));
     /* Always exact, not g.wire_exact: this sums disjoint rows (each token from one rank, zeros
      * from the others), so a lossy wire would only add error. */
@@ -329,6 +396,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.x = m.b_x; aw.h = m.b_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
     aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn;
 
+    /* A d3 program reads the full-attention layers' q, k and v with attn_dense over the prompt
+     * segments; there is no cache to store them in and no causal bound when the decision mode is
+     * noncausal. The block's own paged attention op stays declared but is never issued. */
+    if (m.decision)
+        m.op_attn_dense = rw(b, RAD_OP(b, "attn_dense",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                      RAD_INT("head_dim", g.head_dim),
+                                      RAD_INT("gqa", g.gqa()),
+                                      RAD_INT("causal", m.decision_noncausal ? 0 : 1),
+                                      RAD_STR("dtype", g.dtype),
+                                      RAD_INT("max_seqlen", g.max_tok)),
+                           RAD_NOWEIGHTS),
+                       {m.b_q, m.b_k, m.b_v}, {m.b_attn});
+
     GdnBF16::Wire gw{};
     gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
@@ -340,42 +421,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
-        lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.full = m.decision && (size_t)l < m.layer_kind.size()
+                       ? m.layer_kind[(size_t)l]
+                       : (is_full_attention(l, interval) ? 1 : 0);
 
-        const char* pre = "model.language_model.layers";
+        const std::string pre = ckpre + "layers";
         if (lay.full) {
             AttnGatedBF16::Src as{};
-            as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",     pre, (long long)l);
-            as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight",    pre, (long long)l);
-            as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight",    pre, (long long)l);
-            as.v      = nm.ckpt("%s.%lld.self_attn.v_proj.weight",    pre, (long long)l);
-            as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
-            as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
-            as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
+            as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",     pre.c_str(), (long long)l);
+            as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight",    pre.c_str(), (long long)l);
+            as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight",    pre.c_str(), (long long)l);
+            as.v      = nm.ckpt("%s.%lld.self_attn.v_proj.weight",    pre.c_str(), (long long)l);
+            as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre.c_str(), (long long)l);
+            as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre.c_str(), (long long)l);
+            as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre.c_str(), (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as));
         } else {
             GdnBF16::Src gs{};
-            gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
-            gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight",   pre, (long long)l);
-            gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",     pre, (long long)l);
-            gs.in_b     = nm.ckpt("%s.%lld.linear_attn.in_proj_b.weight",     pre, (long long)l);
-            gs.in_z     = nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight",     pre, (long long)l);
-            gs.conv1d   = nm.ckpt("%s.%lld.linear_attn.conv1d.weight",        pre, (long long)l);
-            gs.a_log    = nm.ckpt("%s.%lld.linear_attn.A_log",                pre, (long long)l);
-            gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",              pre, (long long)l);
-            gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",          pre, (long long)l);
-            gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",      pre, (long long)l);
+            gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre.c_str(), (long long)l);
+            gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight",   pre.c_str(), (long long)l);
+            gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",     pre.c_str(), (long long)l);
+            gs.in_b     = nm.ckpt("%s.%lld.linear_attn.in_proj_b.weight",     pre.c_str(), (long long)l);
+            gs.in_z     = nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight",     pre.c_str(), (long long)l);
+            gs.conv1d   = nm.ckpt("%s.%lld.linear_attn.conv1d.weight",        pre.c_str(), (long long)l);
+            gs.a_log    = nm.ckpt("%s.%lld.linear_attn.A_log",                pre.c_str(), (long long)l);
+            gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",              pre.c_str(), (long long)l);
+            gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",          pre.c_str(), (long long)l);
+            gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",      pre.c_str(), (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, gc, (int)l, m.kv_state, m.kv_conv, gw, gs));
         }
 
         MlpBF16::Src ms{};
-        ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
-        ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
-        ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
-        ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
+        ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre.c_str(), (long long)l);
+        ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre.c_str(), (long long)l);
+        ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre.c_str(), (long long)l);
+        ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre.c_str(), (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
     }
 
@@ -399,10 +482,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      {m.b_hout}, {m.b_logits});
 
     /* ---- notes for --debug-graph. */
+    int64_t n_full = m.n_main / interval;
+    if (m.decision && !m.layer_kind.empty())
+        n_full = std::count(m.layer_kind.begin(), m.layer_kind.begin() + m.n_main, 1);
     rad_note(b, "rank %d/%d: %lld trunk layers, %lld full attention + %lld gated delta net, "
                 "n_head=%lld n_head_kv=%lld head_dim=%lld n_ff=%lld vocab=[%lld,%lld)",
-             g.rank, g.world, (long long)m.n_main,
-             (long long)(m.n_main / interval), (long long)(m.n_main - m.n_main / interval),
+             g.rank, g.world, (long long)m.n_main, (long long)n_full,
+             (long long)(m.n_main - n_full),
              (long long)g.n_head, (long long)g.n_head_kv, (long long)g.head_dim,
              (long long)g.n_ff, (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
     rad_note(b, "gdn: %lld key heads x %lld, %lld value heads x %lld, conv width %lld, chunk %lld; "
@@ -438,6 +524,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
 
+    /* A d3 decision is one prefill of the whole prompt: a later chunk, or one resumed from a
+     * cached prefix, would give the full-attention layers only half the context they must see.
+     * A decode step after it carries the one token the request samples and discards; its dense
+     * attention has no prompt to read, and nothing scores it. */
+    if (m.decision && batch->phase == RAD_PHASE_PREFILL && batch->max_ctx_len > 0) {
+        char why[256];
+        std::snprintf(why, sizeof why,
+                      "a d3 decision needs its whole prompt in one prefill step; this step was a "
+                      "later chunk or a prefix-cache resume (phase %d, %lld tokens in %lld "
+                      "sequences, context bound %d, %lld output row(s))",
+                      batch->phase, (long long)batch->n_tok, (long long)batch->n_seq,
+                      batch->max_ctx_len, (long long)batch->n_out);
+        rad_step_fail(c, why);
+        return;
+    }
+
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
@@ -448,8 +550,34 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_x, batch->n_tok), RAD_NONE);
 
     for (const Layer& l : m.layers) {
-        if (l.full) l.attn.step(c, batch);
-        else        l.gdn.step(c, batch);
+        if (l.full && m.decision) {
+            const AttnGatedBF16& a = l.attn;
+            const int64_t T = batch->n_tok;
+            const Geom& g = m.g;
+            RAD_ISSUE(c, a.op_norm, brows(a.w.x, T), RAD_W(a.w_norm), brows(a.w.h, T));
+            RAD_ISSUE(c, a.op_qg, brows(a.w.h, T), RAD_W(a.w_qg), brows(a.w.qg, T));
+            RAD_ISSUE(c, a.op_kp, brows(a.w.h, T), RAD_W(a.w_k), brows(a.w.k, T));
+            RAD_ISSUE(c, a.op_vp, brows(a.w.h, T), RAD_W(a.w_v), brows(a.w.v, T));
+            RAD_ISSUE_N(c, a.op_q_norm, T * g.n_head,
+                        bcol(a.w.qg, 0, g.head_dim, T), RAD_W(a.w_q_norm), brows(a.w.q, T));
+            RAD_ISSUE_N(c, a.op_k_norm, T * g.n_head_kv,
+                        brows(a.w.k, T), RAD_W(a.w_k_norm), brows(a.w.k, T));
+            RAD_ISSUE(c, a.op_rope_q, brows(a.w.q, T), rope_posmc(g, batch, T));
+            RAD_ISSUE(c, a.op_rope_k, brows(a.w.k, T), rope_posmc(g, batch, T));
+            RAD_ISSUE_N(c, m.op_attn_dense, T, brows(a.w.q, T), brows(a.w.k, T),
+                        brows(a.w.v, T), praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(a.w.attn, T));
+            RAD_ISSUE_N(c, a.op_sigmoid, T * g.n_head,
+                        bcol(a.w.qg, g.head_dim, g.head_dim, T), brows(a.w.gate, T));
+            RAD_ISSUE(c, a.op_gate, brows(a.w.attn, T), brows(a.w.gate, T), brows(a.w.attn, T));
+            RAD_ISSUE(c, a.op_o, brows(a.w.attn, T), RAD_W(a.w_o), brows(a.w.h, T));
+            if (a.op_ar) RAD_ISSUE_N(c, a.op_ar, T * g.n_embd, brows(a.w.h, T), RAD_NONE);
+            RAD_ISSUE(c, a.op_add, brows(a.w.x, T), brows(a.w.h, T), brows(a.w.x, T));
+        } else if (l.full) {
+            l.attn.step(c, batch);
+        } else {
+            l.gdn.step(c, batch);
+        }
         l.mlp.step(c, batch);
     }
 

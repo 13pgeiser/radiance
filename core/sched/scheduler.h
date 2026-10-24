@@ -603,6 +603,10 @@ private:
     /* fail_prefilling()'s message; a sink keeps the pointer until the HTTP thread writes it. */
     std::string stream_why_;
 
+    /* The refusal a d3 prompt longer than one step gets, naming the option to raise. Built once in
+     * init because a sink keeps the pointer. See add_locked. */
+    std::string d3_refusal_;
+
     /* Scratch for a prefix-cache hit's block ids, one row per cached group. Reserved at init so
      * an admission does not reach the allocator. */
     std::vector<std::vector<int32_t>> hit_blocks_;

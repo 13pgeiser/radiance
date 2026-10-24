@@ -26,7 +26,15 @@ static int64_t mono_us() {
 static constexpr int kEvictRounds = 256;
 static constexpr int kEvictBlocks = 256;
 
+/* ------------------------------------------------------------------ atomic prompts */
+/* An atomic prompt is one input: the whole prompt enters a step or the request waits, and it is
+ * never split, chunked or resumed from a checkpoint. An embedding input cannot take half of
+ * itself, and a d3 decision is noncausal over the whole prompt. Shared by add_locked, admission
+ * and the prefix cache so the two kinds cannot drift apart. */
+static bool atomic_prompt(const Request& r) { return r.embed || r.d3; }
+
 /* ------------------------------------------------------------------ ordering */
+
 /* Priority first, then arrival. A preempted request keeps its original arrival number, so it
  * re-enters at the front of its priority class instead of the back. */
 bool Scheduler::ahead_of(int32_t a, int32_t b) const {
@@ -199,6 +207,12 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     n_deferred_ = 0;
     closed_ = false;
     closed_status_ = RAD_E_STATE;
+    /* A sink keeps the pointer, so the text is built once. The request's own length is added by
+     * the server, which is the only caller that knows it. */
+    d3_refusal_ = fmt("a d3 decision must compute its whole prompt in one prefill step, and a "
+                      "step holds at most --max-num-batched-tokens (%lld) tokens; raise "
+                      "--max-num-batched-tokens to at least the prompt length",
+                      (long long)cfg.max_tok);
 
     /* Everything the step path touches is reserved here, so a step never calls the allocator. */
     plan_.e.reserve((size_t)cfg.max_seqs);
@@ -248,9 +262,18 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     if (!r) return RAD_E_INVAL;
     if (r->prompt.empty()) return RAD_E_INVAL;
     if (by_id_.count(r->id)) return RAD_E_DUPLICATE;
-    /* An embedding input runs in one step or not at all (Request::embed); one longer than a step
-     * could never be admitted. */
-    if (r->embed && (int64_t)r->prompt.size() > cfg_.max_tok) return RAD_E_INVAL;
+    /* An atomic prompt runs in one step or not at all (atomic_prompt); one longer than a step
+     * could never be admitted. An embedding input is caught by the server before submission; a d3
+     * decision is refused here with advice, because only the engine knows the step budget. */
+    if (atomic_prompt(*r) && (int64_t)r->prompt.size() > cfg_.max_tok) {
+        if (r->d3) {
+            RAD_WARN("d3 request %llu refused: its %zu-token prompt is longer than one step "
+                     "(%lld tokens)", (unsigned long long)r->id, r->prompt.size(),
+                     (long long)cfg_.max_tok);
+            server::sink_fail(r->sink, RAD_E_INVAL, d3_refusal_.c_str());
+        }
+        return RAD_E_INVAL;
+    }
     /* Nor could a prompt the KV pool cannot hold even alone: admission takes only what the pool
      * holds, so it would wait at the head of the queue, and everything behind it, forever. The
      * prompt is the least a request needs: its first token comes from the prefill's last row.
@@ -488,8 +511,9 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
      * and failed requests are published too; their prompts were computed, and a client that hangs
      * up mid-answer is likely to ask for that prefix again. */
-    if (publish && cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
-        s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
+    if (publish && cfg_.prefix_cache && pc_ && !s.req->no_prefix_cache &&
+        !atomic_prompt(*s.req) && kv_->has_sequence(s.req->id) && s.req->n_computed > 0 &&
+        !kv_->has_runtime_window(s.req->id)) {
         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
          * table is a reference plus a ring rather than a prefix from position 0, and the window
          * length is runtime data that no cache key carries; a hit would adopt blocks for a window
@@ -1096,7 +1120,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
     if (budget < std::max<int64_t>(geo_.quantum, 1) && budget < s.seq_len() - r.n_computed)
         return RAD_E_FULL;
 
-    if (r.n_computed == 0 && cfg_.prefix_cache) {
+    if (r.n_computed == 0 && cfg_.prefix_cache && !r.no_prefix_cache && !atomic_prompt(r)) {
         /* Restore before the lookup, which stops at the first block the tiers hold. This is
          * where a cold session gets its context back for the cost of a copy instead of a
          * prefill.
@@ -1219,12 +1243,12 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
     int64_t want;
-    if (r.embed) {
-        /* The whole input or nothing this step (Request::embed): the next step starts with a
-         * whole budget, and add_locked refused an input no budget holds. Not through plan_chunk,
-         * whose checkpoint splits would cut every input longer than the interval short, and an
-         * input that can only run whole would then never be admitted, nor anything queued behind
-         * it. An embedding input is never resumed, so it takes no checkpoint. */
+    if (atomic_prompt(r)) {
+        /* The whole prompt or nothing this step: the next step starts with a whole budget, and
+         * add_locked refused a prompt no budget holds. Not through plan_chunk, whose checkpoint
+         * splits would cut every prompt longer than the interval short, and an input that can
+         * only run whole would then never be admitted, nor anything queued behind it. An atomic
+         * prompt is never resumed, so it takes no checkpoint. */
         const int64_t rest = target - (int64_t)r.n_computed;
         want = rest <= budget ? rest : 0;
     } else {
@@ -1367,9 +1391,19 @@ const RadBatch* Scheduler::step() {
              * its last intervals (set_span_min). */
             if (lone && span_min_ > 0)
                 lone = std::max<int64_t>((int64_t)s0.req->prompt.size(), s0.seq_len()) >= span_min_;
-        } else if (running_.empty() && waiting_.size() == 1) {
+        } else if (running_.empty() && !waiting_.empty()) {
             const SchedReq& w = *reqs_[(size_t)waiting_[0]];
-            lone = span_min_ == 0 || (w.req && (int64_t)w.req->prompt.size() >= span_min_);
+            const Request* wr = w.req.get();
+            /* An atomic prompt that a shared step is too small for takes a span step even when
+             * requests wait behind it. Otherwise the queue's head could never fit and the
+             * admission break below would hold every one of them back for good. */
+            const bool atomic_wide =
+                wr && atomic_prompt(*wr) && (int64_t)wr->prompt.size() > geo_.shared_tok;
+            if (atomic_wide) {
+                lone = true;
+            } else if (waiting_.size() == 1) {
+                lone = span_min_ == 0 || (wr && (int64_t)wr->prompt.size() >= span_min_);
+            }
         }
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
@@ -1583,10 +1617,10 @@ const RadBatch* Scheduler::step() {
              * asked; the engine encodes before the next step (encodes_pending). */
             if (s.req->media && !media_ready(s)) { ++at; continue; }
             /* Leave one share for the next queued request when there is one and a slot for it
-             * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
+             * (busy_cap). An atomic prompt is whole-or-nothing, so a share could only turn its
              * admission into a refusal. */
             const int64_t areserve =
-                share_step && !s.req->embed && at + 1 < waiting_.size() &&
+                share_step && !atomic_prompt(*s.req) && at + 1 < waiting_.size() &&
                 (int64_t)plan_.e.size() + 1 < cfg_.max_seqs && free_cards_.size() > 1
                     ? share_tok : 0;
             admit_full_ = 0;

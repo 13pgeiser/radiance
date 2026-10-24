@@ -402,6 +402,13 @@ int main(int argc, char** argv) {
      * and in the engine both read RadModelMeta from the container header, so the value holds for
      * both. */
     for (const auto& kv : set_kv) meta.set(kv.first, kv.second);
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "d3") &&
+                                                     !meta.has("decision.format_id")) {
+        RAD_ERR("%s: decision.type=d3 needs a d3 package: decision_config.json "
+                "(format_id `d3-code-readout-v1`) and readout.safetensors beside config.json",
+                in.c_str());
+        return 1;
+    }
     /* The quantisation descriptor (which selects the plugin pair) is derived from
      * quantization_config, so a --set of it re-derives the descriptor. E.g. a bf16 checkpoint
      * whose recipe writes Qwen's block fp8 targets qwen35_fp8 by setting what that release

@@ -744,11 +744,24 @@ struct Request {
      * The request still samples the one token max_tokens allows; the caller discards it. */
     std::shared_ptr<TokenScores> token_scores;
 
+    /* This request must compute its whole prompt itself, so the prefix cache neither answers it
+     * from a hit nor publishes what it computed. A d3 decision sets it: its full-attention layers
+     * are noncausal over the whole prompt, and a tail resumed from a cached prefix has not seen
+     * the tokens after it. */
+    bool                 no_prefix_cache = false;
+
     /* An embedding request: the whole prompt in one step, never split (a bidirectional encoder
      * cannot take half its input), finished at that step with its pooled vector in the sink
      * (Sink::embedding). Nothing is generated. Only an embedding program (rad_declare_pooled)
      * serves these, and it serves nothing else. */
     bool                 embed = false;
+
+    /* A d3 decision: its full-attention layers are noncausal over the whole prompt, so half a
+     * prompt is meaningless and the request is one atomic input. The scheduler admits it whole in
+     * one prefill step, like Request::embed, and never splits or resumes it; a prompt longer than
+     * --max-num-batched-tokens is refused when it arrives. The prefix cache is skipped as well
+     * (Request::no_prefix_cache says why). Only /v1/systemone sets it, for a d3 package. */
+    bool                 d3 = false;
 
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */

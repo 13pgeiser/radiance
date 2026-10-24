@@ -177,6 +177,52 @@ int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out) {
     return RAD_OK;
 }
 
+/* A d3 decision package: decision_config.json beside the backbone's config.json. The file is the
+ * model's own contract (format id `d3-code-readout-v1`): its prompt family, its answer codes and
+ * their token ids, its attention mode, pooling and temperature. It is flattened under `decision.`
+ * like the sampling defaults, and `decision.type=d3` is stated here so conversion and serving both
+ * read one metadata table. A directory without it is a plain backbone. */
+static int meta_merge_decision_config(const std::string& dir, MetaOwn* out) {
+    const std::string path = dir + "/decision_config.json";
+    std::ifstream in(path);
+    if (!in) return RAD_OK;              /* optional: a plain backbone */
+    nlohmann::json j;
+    try { in >> j; }
+    catch (const std::exception& e) {
+        RAD_WARN("%s: %s; it is not carried", path.c_str(), e.what());
+        return RAD_OK;
+    }
+    if (!j.is_object()) {
+        RAD_WARN("%s: not a JSON object; it is not carried", path.c_str());
+        return RAD_OK;
+    }
+    auto id = j.find("format_id");
+    if (id == j.end() || !id->is_string() || id->get<std::string>() != "d3-code-readout-v1") {
+        RAD_WARN("%s: format_id is not `d3-code-readout-v1`; it is not carried", path.c_str());
+        return RAD_OK;
+    }
+    /* A package's manifest names the model as its publisher does (`d3-edge`), which is more useful
+     * than the backbone's architecture id when /v1/models or a reply reports it. */
+    {
+        std::ifstream mf(dir + "/MODEL_MANIFEST.json");
+        if (mf) {
+            nlohmann::json man;
+            try { mf >> man; }
+            catch (const std::exception&) { man = nlohmann::json(); }
+            auto mn = man.is_object() ? man.find("model_name") : man.end();
+            if (man.is_object() && mn != man.end() && mn->is_string())
+                out->name = mn->get<std::string>();
+        }
+    }
+    /* The readout replaces the language-model head, so the served vocabulary width is the readout's
+     * row count. Keep the backbone's own vocabulary, which the token embedding still reads. */
+    if (!out->has("decision.vocab_size"))
+        out->set("decision.vocab_size", fmt("%lld", (long long)out->m.n_vocab));
+    flatten_json(j, "decision", out);
+    out->set("decision.type", "d3");
+    return RAD_OK;
+}
+
 int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     const std::string path = dir + "/config.json";
     std::ifstream f(path);
@@ -885,6 +931,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
     RAD_TRY(meta_from_config_json(md, &meta_));
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
+    RAD_TRY(meta_merge_decision_config(md, &meta_));
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
@@ -916,6 +963,28 @@ int Checkpoint::open_safetensors(const std::string& path) {
                 meta_.set("hyv3.kv_cache." + std::to_string(l) + "." + which + "_scale", value);
             }
         }
+    }
+
+    /* A d3 package's readout is a tensor of its own beside the backbone's shards. It becomes the
+     * output head (`decision.readout.weight`), so the decision program's vocabulary is exactly its
+     * rows and Request::token_scores ids are those rows. */
+    if (const char* dt = meta_.get("decision.type"); dt && !std::strcmp(dt, "d3")) {
+        const std::string readout = dir_ + "/readout.safetensors";
+        if (!path_exists(readout)) {
+            RAD_ERR("%s declares %s but has no readout.safetensors", dir_.c_str(),
+                    meta_.get("decision.format_id"));
+            return RAD_E_NOTFOUND;
+        }
+        RAD_TRY(add_shard(readout, "decision.readout."));
+        const SrcTensor* ro = find("decision.readout.weight");
+        if (!ro || ro->shape.size() != 2 || ro->shape[0] <= 0 ||
+            ro->shape[1] != meta_.m.n_embd) {
+            RAD_ERR("%s/readout.safetensors: `weight` is not [answer codes, %lld]", dir_.c_str(),
+                    (long long)meta_.m.n_embd);
+            return RAD_E_SHAPE;
+        }
+        meta_.set("decision.readout_rows", fmt("%lld", (long long)ro->shape[0]));
+        meta_.m.n_vocab = ro->shape[0];
     }
     /* FP8's block, where the checkpoint states one. */
     if (const char* bs = meta_.get("quantization_config.weight_block_size")) {

@@ -5064,6 +5064,134 @@ TEST(an_embedding_input_longer_than_the_checkpoint_interval_is_admitted_whole) {
     CHECK(whole);
 }
 
+/* ================================================================== d3 requests are atomic */
+/* Four 600-token d3 decisions under a 2048-token step budget. Three fit a step, the fourth waits
+ * for the next; none may be split, and each finishes at its one prefill step. Without the atomic
+ * rule the scheduler packed the queue into one step and cut the last prompt. */
+TEST(d3_decisions_are_admitted_whole_and_all_complete) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    CHECK_OK(f.start());
+    uint64_t ids[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        auto r = f.request(600, 1);
+        r->d3 = true;
+        ids[i] = f.add(std::move(r));
+        REQUIRE(ids[i] != 0);
+    }
+    int steps = 0, whole = 0;
+    for (; steps < 8; ++steps) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        CHECK(f.sch.plan().n_tok <= f.cfg.max_tok);
+        for (const StepEntry& e : f.sch.plan().e) {
+            bool atomic = false;
+            for (uint64_t id : ids) atomic = atomic || id == e.seq;
+            if (!atomic) continue;
+            ++whole;
+            CHECK_EQ(e.n_tokens, 600);
+            CHECK_EQ(e.ctx_len, 0);
+            CHECK_EQ(e.ckpt_slot, -1);
+            CHECK(e.produces_token);
+        }
+        f.commit_plain(7);
+    }
+    CHECK(steps >= 2);
+    CHECK_EQ(whole, 4);
+    for (uint64_t id : ids) {
+        REQUIRE(f.sch.find(id) != nullptr);
+        CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    }
+    /* An atomic prompt is neither published to nor resumed from the prefix cache. */
+    CHECK(f.pc.published.empty());
+    CHECK_EQ(f.pc.lookups, (int64_t)0);
+}
+
+/* A d3 prompt longer than one step can never be admitted whole, so it is refused at arrival with
+ * the option to raise named in the sink's message. */
+TEST(a_d3_prompt_longer_than_the_step_budget_is_refused) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512);
+    CHECK_OK(f.start());
+    auto r = f.request(600, 1);
+    r->d3 = true;
+    server::Sink sink;
+    r->sink = &sink;
+    CHECK_EQ(f.sch.add(std::move(r)), RAD_E_INVAL);
+    CHECK_EQ(sink.status(), RAD_E_INVAL);
+    REQUIRE(sink.why() != nullptr);
+    CHECK(std::string(sink.why()).find("--max-num-batched-tokens") != std::string::npos);
+    CHECK_EQ((int)f.sch.plan().e.size(), 0);
+}
+
+/* Mixed with an ordinary prompt, which the chunker may split: the d3 prompt still enters one step
+ * with all 600 tokens, from position zero and with no checkpoint. */
+TEST(d3_decisions_stay_whole_beside_chunked_requests) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    CHECK_OK(f.start());
+    const uint64_t ordinary = f.submit(2000, 1);
+    auto r = f.request(600, 1);
+    r->d3 = true;
+    const uint64_t atom = f.add(std::move(r));
+    REQUIRE(ordinary != 0);
+    REQUIRE(atom != 0);
+    bool ordinary_chunked = false;
+    int atomic_entries = 0;
+    for (int step = 0; step < 30; ++step) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.seq == atom) {
+                ++atomic_entries;
+                CHECK_EQ(e.n_tokens, 600);
+                CHECK_EQ(e.ctx_len, 0);
+                CHECK_EQ(e.ckpt_slot, -1);
+            } else if (e.seq == ordinary && e.n_tokens < 2000) {
+                ordinary_chunked = true;
+            }
+        }
+        f.commit_plain(7);
+    }
+    CHECK(ordinary_chunked);
+    CHECK_EQ(atomic_entries, 1);
+    REQUIRE(f.sch.find(atom) != nullptr);
+    REQUIRE(f.sch.find(ordinary) != nullptr);
+    CHECK_EQ((int)f.sch.find(atom)->state, (int)ReqState::Finished);
+    CHECK_EQ((int)f.sch.find(ordinary)->state, (int)ReqState::Finished);
+}
+
+/* --prefill-span plans every other step at shared_tok, below max_tok. An atomic prompt wider than
+ * that can only run in a span step; with a second request waiting behind it, a shared step would
+ * never fit it and the admission break would hold the whole queue back for good. */
+TEST(an_atomic_prompt_too_wide_for_a_shared_step_takes_a_span_step) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    f.cfg.prefill_span = 2;                        /* interval 256: shared_tok 1792 */
+    CHECK_OK(f.start());
+    auto r = f.request(1900, 1);
+    r->d3 = true;
+    const uint64_t atom = f.add(std::move(r));
+    const uint64_t small = f.submit(40, 1);
+    REQUIRE(atom != 0);
+    REQUIRE(small != 0);
+
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    bool whole = false;
+    for (const StepEntry& e : f.sch.plan().e)
+        if (e.seq == atom) whole = e.n_tokens == 1900 && e.ctx_len == 0 && e.ckpt_slot < 0;
+    CHECK(whole);
+    f.commit_plain(7);
+    CHECK_EQ((int)f.sch.find(atom)->state, (int)ReqState::Finished);
+
+    b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Running);
+    f.commit_plain(7);
+    CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Finished);
+}
+
 /* ================================================================== speculation gates */
 /* A request that may not speculate (a constraining grammar that cannot snapshot) gets no draft
  * from either drafter: set_draft takes nothing and prompt lookup proposes nothing, though its

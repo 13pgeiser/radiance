@@ -81,8 +81,8 @@ struct ServerOptions {
      * many finished videos are kept at most (the oldest go first). */
     int64_t     video_ttl_s = 3600;
     int64_t     max_videos = 32;
-    /* The decision protocol from the container's `decision.type`: "d1" serves /v1/systemone
-     * (systemone.h); empty answers it 501. Never inferred from a name. */
+    /* The decision protocol from the container's `decision.type`: "d1" or "d3" serves
+     * /v1/systemone (systemone.h); empty answers it 501. Never inferred from a name. */
     std::string decision_type;
     /* What --model named, reported as the model entry's `root` as vLLM reports its loaded path
      * (the served name says nothing about the file behind it). Empty omits the field. */

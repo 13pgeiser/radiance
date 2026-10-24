@@ -2032,6 +2032,7 @@ flags are refused on it, and so are the pixel bands.
 | `POST /v1/embeddings` | needs a model with an embedding head, else 501 |
 | `POST /v1/images/generations`, `POST /v1/images/edits` | OpenAI's images API; needs an image model (Qwen-Image 2.1), else 501 (§5.6) |
 | `POST /v1/systemone` | LiquidAI d1's decisions over a state: named yes/no, choice and score questions answered as probabilities, nothing generated; needs a container converted as d1, else 501 (§5.13) |
+| `POST /v1/systemone` | vLLM Semantic Router d3's decisions: numbered options under the checkpoint's answer codes and a 255-way readout; a d3 package (decision_config.json) serves it, else 501 (§5.18) |
 | `POST /v1/audio/transcriptions` | OpenAI's speech to text, for a model whose plugin transcribes (Qwen3-ASR), else 501 (§5.14) |
 | `GET /v1/realtime` (WebSocket) | OpenAI's realtime transcription session: audio streamed in, the words back as they are spoken (§5.14) |
 | `POST /v1/audio/speech` | OpenAI's speech API, whole or streamed: speech from a speech model (Breeze-TTS-2, `instructions` describing the voice; drama-3, speakers and direction in the input); songs from a music model (MiniMax-Music3), `input` the lyrics and `instructions` the song; else 501 (§5.15) |
@@ -3248,6 +3249,71 @@ mixed image+text traffic sees every encode pass as a decode stall.
 The reference's `infer` opens its prompt with the BOS the chat template omits, and the chat path
 supplies it; `/v1/completions` prompts are served exactly as sent (the reference has no
 completions entry point), so prompt parity with the reference is a chat-endpoint property.
+
+### 5.18 Decisions: vLLM Semantic Router d3
+
+vLLM Semantic Router publishes a family of d3 decision models (`d3-edge`, `d3-lite`, `d3-nano`,
+`d3-mini`, `d3-flash`) as a Qwen3.5 backbone plus a 255-way answer-code readout. They answer
+`POST /v1/systemone` exactly as d1 does, with a state, named `noul`, `choice` and `score` questions,
+and probabilities in the reply. A d3 model is a small local judge, not a generator: one forward pass
+per question and nothing sampled.
+
+A d3 package is a checkpoint directory with `config.json`, `model*.safetensors` and its tokenizer,
+plus `decision_config.json` (format id `d3-code-readout-v1`, the answer codes and their token ids,
+the attention mode, pooling and temperature) and `readout.safetensors` (`weight` is float32,
+`[255, hidden]`). radiance detects the package from `decision_config.json`, so it serves the
+directory as it stands:
+
+```sh
+radiance --model /data/d3-edge --port 8000
+
+curl -s localhost:8000/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "Write a Python function that merges two sorted lists.",
+  "questions": {
+    "kind": {"type": "choice", "instructions": "What kind of work is this?",
+             "criteria": {"code": "Writing or fixing code", "math": "Mathematics",
+                          "chat": "Anything else"}},
+    "reasoning": {"type": "noul",
+                  "instructions": "Does answering this need multi-step reasoning?"}}}'
+```
+
+The reply carries the model identifier and the same answer objects:
+
+```
+{"model": "d3-edge", "answers": {
+   "kind": {"type": "choice", "choice": "code",
+            "probabilities": {"code": ..., "math": ..., "chat": ...},
+            "confidence": ...},
+   "reasoning": {"type": "noul", "noul": P(true)}},
+ "usage": {"input_tokens": N, "output_tokens": 0}}
+```
+
+- **The prompt is d3_format.render's, byte for byte.** The system prompt, the state, the question,
+  one `code: option` line per option, the closing line, and the Qwen3.5 chat template with thinking
+  off. The answer codes are the ones `decision_config.json` records; a question's options use the
+  first N of them. Changing the text changes the model's input.
+- **One forward pass per question.** Every question is its own prompt (the state is repeated, as
+  the vendor's runtime does), so `usage.input_tokens` is the sum of the question prompts. Questions
+  do not share a cached prefix: a prefix hit would give a noncausal full-attention layer only the
+  tail of the prompt.
+- **The attention mode is the checkpoint's.** `noncausal_full_attention` lets every full-attention
+  layer see the whole prompt while the Gated DeltaNet layers stay causal. The full-attention layers
+  run cache-less `attn_dense` over the prompt segment.
+- **The answer is the readout's softmax.** The final-norm hidden at the last prompt position is
+  multiplied by the float32 readout, and the logits over the question's N code rows are softmaxed
+  at the checkpoint's temperature (1.0 for the published packages). `noul` is P(true); a `choice`
+  names its most probable option; a `score` is the expected level. `confidence` is one minus the
+  normalised entropy, as the vendor's runtime reports it.
+- **Text only.** A request with a nonempty `images` or `videos` array is refused with 501. The
+  vision and video towers are out of scope; their tensors are not declared.
+- **Containers work too.** `rad-convert /data/d3-edge -o d3-edge.rad --set decision.type=d3` writes
+  the backbone, the readout weight and the decision metadata into one `.rad`; the answers are the
+  same as from the directory. On the host reference backend (libref) d3-edge matches the vendor's
+  own CPU answers: every chosen option equal, worst probability difference 0.0042 over the four
+  golden requests.
+
+d3's prompt text is vLLM Semantic Router's, under Apache License 2.0 (NOTICE). The package's own
+LICENSE carries the model's terms; radiance ships none of the weights.
 
 ## 6. Operation
 
