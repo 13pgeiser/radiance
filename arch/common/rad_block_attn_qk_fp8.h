@@ -51,18 +51,19 @@ struct AttnQKFP8 {
     rad_buf k_descale = 0, v_descale = 0;
     NormQuantFP8 nq_h{};
     QuantFP8 q_attn{};
+    CalibGram gram_qkv{}, gram_o{};
     rad_op op_q_norm = 0, op_k_norm = 0;
     rad_op op_k_descale = 0, op_v_descale = 0;
     rad_op op_rope_q = 0, op_rope_k = 0, op_attn = 0, op_kv_store = 0;
     rad_op op_ar = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
-                const Wire& wire, const Src& src);
+                const Wire& wire, const Src& src, bool calib = false);
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
 inline int AttnQKFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
-                              rad_kvgroup group, const Wire& wire, const Src& src) {
+                              rad_kvgroup group, const Wire& wire, const Src& src, bool calib) {
     g = geom;
     w = wire;
     layer = l;
@@ -154,6 +155,14 @@ inline int AttnQKFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     RAD_ARCH_TRY(q_attn.declare(b, g, w.attn, q_dim));
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), {src.o}, w.attn, w.h.x));
+    if (calib) {
+        RAD_ARCH_TRY(gram_qkv.declare(b, g, nm.f("blk.%d.attn_qkv_gram", l), g.n_embd,
+                                      w.h.x,
+                                      { nm.f("blk.%d.attn_q", l), nm.f("blk.%d.attn_k", l),
+                                        nm.f("blk.%d.attn_v", l) }));
+        RAD_ARCH_TRY(gram_o.declare(b, g, nm.f("blk.%d.attn_output_gram", l), q_dim,
+                                    w.attn.x, { nm.f("blk.%d.attn_output", l) }));
+    }
     if (g.world > 1)
         op_ar = rw(b, RAD_OP(b, "all_reduce",
                        RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -180,6 +189,7 @@ inline void AttnQKFP8::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
 
     nq_h.step(c, T);
+    gram_qkv.step(c, w.h.x, T);
     q.step(c, w.h, w.q, T);
     k.step(c, w.h, w.k, T);
     v.step(c, w.h, w.v, T);
@@ -204,6 +214,7 @@ inline void AttnQKFP8::step(RadCtx* c, const RadBatch* batch) const {
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq), RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(w.attn.x, T));
+    gram_o.step(c, w.attn.x, T);
     q_attn.step(c, T);
     o.step(c, w.attn, w.h.x, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);

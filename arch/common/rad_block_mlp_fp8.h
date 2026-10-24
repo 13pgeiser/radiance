@@ -49,6 +49,7 @@ struct MlpFP8 {
     LinearFP8  gate_up{}, down{};
     NormQuantFP8 nq_h{};
     GateQuantFP8 gq_ffn{};
+    CalibGram  gram_gate_up{}, gram_down{};
     rad_op     op_ar = 0, op_add = 0;
     /* gate_up with the gate and quantiser in its epilogue, so the [M, 2*n_ff] bf16 product is
      * never written (unfused, the extra launch and second pass are a sizeable decode cost).
@@ -69,7 +70,8 @@ struct MlpFP8 {
      * rad_fp8.h. */
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                  const Src& src, bool fold = false, bool add_out = true,
-                 int ar_in = kArNone, bool ar_out_ = false, double swiglu_limit = 0);
+                 int ar_in = kArNone, bool ar_out_ = false, double swiglu_limit = 0,
+                 bool calib = false);
     void step(RadCtx* c, const RadBatch* batch) const;
     /* The block over the first `T` rows of its buffers (see MoeFP8::step_rows). */
     void step_rows(RadCtx* c, int64_t T) const { slice(c, T, 0, T); }
@@ -79,7 +81,7 @@ struct MlpFP8 {
 
 inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                            const Src& src, bool fold, bool add_out,
-                           int ar_in, bool ar_out_, double swiglu_limit) {
+                           int ar_in, bool ar_out_, double swiglu_limit, bool calib) {
     g = geom; w = wire; layer = l;
     ar_out = ar_out_;
 
@@ -102,7 +104,7 @@ inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src.down }));
     gq_ffn.fuse_clamped = swiglu_quant;
     RAD_ARCH_TRY(gq_ffn.declare(b, g, w.gate_up, w.ffn, g.n_ff, "silu", 0,
-                               down.reads_x && !(w.ffn.q8_fed && down.probed_i8), false,
+                               calib || (down.reads_x && !(w.ffn.q8_fed && down.probed_i8)), false,
                                swiglu_limit));
 
     /* The fold (decl_gated_fold), an fp8a8 tile, so bf16, f32-scaled, MXFP4, rotated 5-bit, 4-bit
@@ -120,6 +122,13 @@ inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     RAD_ARCH_TRY(down.declare(b, nm, g, down_base,
                               g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l),
                               { src.down }, w.ffn, w.h.x));
+    if (calib) {
+        RAD_ARCH_TRY(gram_gate_up.declare(b, g, nm.f("blk.%d.ffn_gate_up_gram", l),
+                                          g.n_embd, w.h.x,
+                                          { nm.f("blk.%d.ffn_gate_up", l) }));
+        RAD_ARCH_TRY(gram_down.declare(b, g, nm.f("blk.%d.ffn_down_gram", l), g.n_ff,
+                                       w.ffn.x, { nm.f("blk.%d.ffn_down", l) }));
+    }
 
     if (g.world > 1)
         op_ar = rw(b, RAD_OP(b, "all_reduce",
@@ -149,6 +158,7 @@ inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
 inline void MlpFP8::slice(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     nq_h.step(c, T, r0, rows);
+    gram_gate_up.step(c, w.h.x, T, r0, rows);
     if (op_gated && rows <= gated_rows) {
         RAD_ISSUE_N(c, op_gated, rows, brow_slice(w.h.q, r0, rows, g.n_embd),
                     brow_slice(w.h.s, r0, rows, g.n_embd / RAD_FP8_BLOCK), RAD_W(gate_up.w),
@@ -159,6 +169,7 @@ inline void MlpFP8::slice(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const 
         gate_up.step(c, w.h, w.gate_up, T, r0, rows);
         gq_ffn.step(c, w.gate_up, T, r0, rows);
     }
+    gram_down.step(c, w.ffn.x, T, r0, rows);
     down.step(c, w.ffn, w.h.x, T, r0, rows);
     if (op_ar && !(ar_out && ar_fused_ok(g, rows)))
         RAD_ISSUE_N(c, op_ar, rows * g.n_embd, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);

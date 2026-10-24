@@ -531,6 +531,47 @@ TEST(hyv3_bf16_declares_checkpoint_geometry_and_plain_moe) {
     CHECK(lint_step(b, {&run}).empty());
 }
 
+TEST(hyv3_bf16_declares_attention_and_dense_gptq_grams_in_linears_scope) {
+    setenv("RADIANCE_CALIB_DIR", "/tmp/hyv3-arch-test-calib", 1);
+    setenv("RADIANCE_CALIB_SCOPE", "linears", 1);
+    setenv("RADIANCE_CALIB_RANK", "1", 1);
+    CHECK_EQ(rad::arch::calib_file_rank(0), 1);
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    RadBuilder b;
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    b.encs = {
+        { "attn_q.weight", plain }, { "attn_k.weight", plain },
+        { "attn_v.weight", plain }, { "attn_output.weight", plain },
+        { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
+        { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain },
+        { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
+        { "output.weight", plain },
+    };
+    RadBuildCtx ctx = build_ctx();
+    const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
+    unsetenv("RADIANCE_CALIB_SCOPE");
+    unsetenv("RADIANCE_CALIB_DIR");
+    unsetenv("RADIANCE_CALIB_RANK");
+    CHECK_EQ(rc, RAD_OK);
+    if (rc < 0) return;
+
+    const RecBuf* qkv = find_b(b, "blk.0.attn_qkv_gram");
+    const RecBuf* attn_o = find_b(b, "blk.0.attn_output_gram");
+    const RecBuf* gate_up = find_b(b, "blk.0.ffn_gate_up_gram");
+    const RecBuf* down = find_b(b, "blk.0.ffn_down_gram");
+    REQUIRE(qkv && attn_o && gate_up && down);
+    CHECK_EQ(qkv->d.shape[0], 2048);
+    CHECK_EQ(attn_o->d.shape[0], 4096);
+    CHECK_EQ(gate_up->d.shape[0], 2048);
+    CHECK_EQ(down->d.shape[0], 6912);
+    CHECK_EQ(qkv->d.kind, RAD_BUF_PERSIST);
+    CHECK(find_b(b, "blk.1.gram_gu") == nullptr);
+    const RecOp* gram = find_op(b, "gram_accum");
+    REQUIRE(gram != nullptr);
+    CHECK_EQ(pstr(gram, "dtype"), "bf16");
+}
+
 TEST(hyv3_gguf_maps_llamacpp_moe_tensors_and_lints_tp2) {
     RadModelMeta meta = hyv3_fp8_test_meta();
     meta.quant = "gguf_ftype_15";

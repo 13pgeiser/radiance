@@ -237,13 +237,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.shared_fp32_combine = 1;
     mc.router_fuse = 0;
     mc.rows = T < 2048 ? T : 2048;
+    bool calib_linears = false;
 #if !HYV3_FP8_SOURCE && !HYV3_GGUF_SOURCE
-    /* Enable the routed-expert GPTQ tap only when a calibration output directory is requested.
-     * Its Hessians require complete expert widths, so this HYV3 calibration path is TP1-only. */
-    mc.calib = calib_dir() != nullptr ? 1 : 0;
-    if (mc.calib && g.world != 1) {
+    /* The 1M expert capture is reusable independently of attention/dense taps. `scope=linears`
+     * lets data-parallel TP1 replicas collect those large full-width Hessians without rewriting
+     * the expert files; the default remains the original expert-only calibration behavior. */
+    const bool have_calib_dir = calib_dir() != nullptr;
+    if (have_calib_dir && !calib_scope_valid()) {
+        fprintf(stderr, "radiance: hyv3: RADIANCE_CALIB_SCOPE must be experts, linears, or all\n");
+        return RAD_E_INVAL;
+    }
+    mc.calib = have_calib_dir && calib_scope_has("experts") ? 1 : 0;
+    calib_linears = have_calib_dir && calib_scope_has("linears");
+    if ((mc.calib || calib_linears) && g.world != 1) {
         fprintf(stderr,
-                "radiance: hyv3: GPTQ calibration (RADIANCE_CALIB_DIR) currently requires TP1\n");
+                "radiance: hyv3: GPTQ calibration taps (RADIANCE_CALIB_DIR) currently require TP1\n");
         return RAD_E_UNSUPPORTED;
     }
 #endif
@@ -362,7 +370,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 #endif
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
-        status = lay.attn.declare(b, nm, g, (int)l, m.kv_full, aw, as);
+        status = lay.attn.declare(b, nm, g, (int)l, m.kv_full, aw, as, calib_linears);
         if (status < 0) { fprintf(stderr, "radiance: hyv3: attention layer %lld declaration failed (%d)\n", (long long)l, status); return status; }
 
         if (lay.dense) {
@@ -379,7 +387,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ds.up = nm.ckpt("%s.up_proj.weight", mlp);
             ds.down = nm.ckpt("%s.down_proj.weight", mlp);
 #endif
-            status = lay.dense_mlp.declare(b, nm, g, (int)l, dw, ds);
+            status = lay.dense_mlp.declare(b, nm, g, (int)l, dw, ds, false, true,
+                                           kArNone, false, 0, calib_linears);
             if (status < 0) { fprintf(stderr, "radiance: hyv3: dense MLP declaration failed (%d)\n", status); return status; }
         } else {
             MoeFP8::Src ms{};

@@ -1,0 +1,19 @@
+# Hy-Memory-30B-A3B, fully calibrated W4 linears from the BF16 checkpoint.
+# RADIANCE_CALIB_DIR must contain attention/dense Grams from `RADIANCE_CALIB_SCOPE=linears`
+# and the routed-expert Grams from the expert calibration pass.
+#
+#   CALIB=<combined-grams> rad-convert <Hy-Memory-30B-A3B-BF16> \
+#       --recipe data/recipes/hy-memory-30b-a3b-bf16-gptq-w4.recipe -o hy-memory-30b-a3b-w4-gptq.rad
+#
+# Attention and dense linears use asymmetric U4/U8-zero/F16-scale; routed experts use signed I4
+# with BF16 group scales. The BF16 shared MLP, router, norms, embeddings and output head are kept.
+
+blk.*.attn_q.weight                  gptq  codes=u4 zero=u8 group=128 scale=f16 calib=$CALIB
+blk.*.attn_k.weight                  gptq  codes=u4 zero=u8 group=128 scale=f16 calib=$CALIB
+blk.*.attn_v.weight                  gptq  codes=u4 zero=u8 group=128 scale=f16 calib=$CALIB
+blk.*.attn_output.weight             gptq  codes=u4 zero=u8 group=128 scale=f16 calib=$CALIB
+
+blk.0.ffn_gate_up.weight             gptq  codes=u4 zero=u8 group=128 scale=f16 calib=$CALIB
+blk.0.ffn_down.weight                gptq  codes=u4 zero=u8 group=128 scale=f16 calib=$CALIB
+
+blk.*.ffn_*_exps.*.weight             gptq  codes=i4 group=128 scale=bf16 calib=$CALIB

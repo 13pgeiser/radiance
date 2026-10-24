@@ -310,9 +310,14 @@ The BF16 checkpoint can be converted without quantizing any weights, or with
 `data/recipes/hy-memory-30b-a3b-bf16-w4.recipe`, which quantizes attention projections, the first
 dense MLP and routed experts to INT4. Shared MLPs, router, norms, embeddings and the output head stay
 BF16. The asymmetric linear W4A8 and signed expert W4A8 kernels use dynamic INT8 activations.
-BF16-source block-FP8 and MXFP4 recipes quantize experts and regular linears; the W8 recipe quantizes
-regular linears and the output head while routed experts remain BF16. Use TP2 at serve time if one
-device cannot hold the model and cache.
+`data/recipes/hy-memory-30b-a3b-bf16-gptq-w4.recipe` applies GPTQ to those same W4 weights using
+captured activation Grams. Set `RADIANCE_CALIB_DIR`; the default calibration scope is `experts`,
+while `RADIANCE_CALIB_SCOPE=linears` enables attention Q/K/V/O and dense layer-0 taps. Those
+full-width calibration taps require TP1; independent TP1 captures can set `RADIANCE_CALIB_RANK`
+to distinct ranks and combine their Gram files before conversion. BF16-source block-FP8 and MXFP4
+recipes quantize experts and regular linears; the W8
+recipe quantizes regular linears and the output head while routed experts remain BF16. Use TP2 at
+serve time if one device cannot hold the model and cache.
 
 The local llama.cpp Q4_K_M source is supported by `arch/hyv3_gguf` and
 `data/recipes/hy-memory-30b-a3b-gguf-q4k-to-w4.recipe`. It decodes Q4_K/Q6_K source tensors and

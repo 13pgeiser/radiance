@@ -118,19 +118,40 @@ inline void dbg_resid(RadCtx* c, int layer, const char* site, int64_t n_embd,
  * the sum scales H by `world`; GPTQ is invariant to a positive scale (damping is a fraction of
  * the trace and the update uses ratios). */
 inline const char* calib_dir() {
-    static const char* d = std::getenv("RADIANCE_CALIB_DIR");
+    const char* d = std::getenv("RADIANCE_CALIB_DIR");
     return d && *d ? d : nullptr;
 }
 
-/* Token count at which the tap dumps and switches itself off (RADIANCE_CALIB_TOKENS, default
- * 65536). Whether the tap runs at all is calib_dir()'s decision. */
+/* `experts` preserves the original routed-expert-only behavior; `linears` enables dense and
+ * attention taps; `all` enables both. Read dynamically so an architecture test can scope a single
+ * declaration without contaminating later tests. */
+inline bool calib_scope_has(const char* part) {
+    const char* scope = std::getenv("RADIANCE_CALIB_SCOPE");
+    if (!scope || !*scope) return std::strcmp(part, "experts") == 0;
+    return std::strcmp(scope, "all") == 0 || std::strcmp(scope, part) == 0;
+}
+inline bool calib_scope_valid() {
+    const char* scope = std::getenv("RADIANCE_CALIB_SCOPE");
+    return !scope || !*scope || std::strcmp(scope, "experts") == 0 ||
+           std::strcmp(scope, "linears") == 0 || std::strcmp(scope, "all") == 0;
+}
+
+/* Independent TP1 calibration replicas can label their output as distinct logical ranks; normal
+ * tensor-parallel runs leave this unset and use the runtime rank. */
+inline int calib_file_rank(int local_rank) {
+    const char* s = std::getenv("RADIANCE_CALIB_RANK");
+    if (!s || !*s) return local_rank;
+    char* end = nullptr;
+    const long r = std::strtol(s, &end, 10);
+    return end != s && *end == '\0' && r >= 0 && r < MAX_RANKS ? (int)r : local_rank;
+}
+
+/* Token count at which a tap dumps and switches itself off (RADIANCE_CALIB_TOKENS, default
+ * 65536). The architecture enables taps only when RADIANCE_CALIB_DIR and its scope are set. */
 inline long long calib_target() {
-    static const long long n = [] {
-        const char* s = std::getenv("RADIANCE_CALIB_TOKENS");
-        const long long v = s ? std::atoll(s) : 0;
-        return v > 0 ? v : 65536LL;
-    }();
-    return n;
+    const char* s = std::getenv("RADIANCE_CALIB_TOKENS");
+    const long long v = s ? std::atoll(s) : 0;
+    return v > 0 ? v : 65536LL;
 }
 
 /* <dir>/gram.r<rank>.<what>.bin, as a 32-byte header and k*k f32 in row-major order:
@@ -1108,6 +1129,60 @@ inline RadOperand brow_slice(rad_buf h, int64_t first, int64_t n, int64_t pitch)
     o.rows   = n;
     return o;
 }
+
+/* GPTQ's Hessian for one dense/attention linear. The tap accumulates the plain bf16 input (before
+ * the serving kernel's transient activation quantisation), and aliases one Gram across projections
+ * that consume the same activation, e.g. attention Q/K/V. Buffers are persistent because each
+ * layer's full H is retained until the calibration corpus reaches its target. */
+struct CalibGram {
+    rad_buf h = 0;
+    rad_op op = 0;
+    int64_t k = 0;
+    std::vector<const char*> targets;
+    mutable long long rows = 0;
+    mutable bool done = false;
+
+    int declare(RadBuilder* b, const Geom& g, const char* buffer_name, int64_t width,
+                rad_buf input, std::initializer_list<const char*> output_stems) {
+        if (!input || width <= 0 || output_stems.size() == 0) return RAD_E_INVAL;
+        k = width;
+        targets.assign(output_stems.begin(), output_stems.end());
+        h = decl_b(b, buffer_name, RAD_F32, {k, k}, RAD_BUF_PERSIST);
+        if (!h) return RAD_E_INVAL;
+        op = rw(b, RAD_OP(b, "gram_accum",
+                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", k),
+                               RAD_INT("group", 128), RAD_STR("dtype", "bf16")),
+                    RAD_NOWEIGHTS),
+                { input, h }, { h });
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+
+    void step(RadCtx* c, rad_buf input, int64_t T, int64_t r0 = 0,
+              int64_t count = 0) const {
+        if (!op || done || !calib_dir()) return;
+        if (count <= 0) count = T - r0;
+        if (count <= 0) return;
+        if (rows == 0)
+            rad_memset_async(rad_buf_ptr(c, h), 0, k * k * 4, rad_stream(c));
+        RAD_ISSUE_N(c, op, count, brow_slice(input, r0, count, k), RAD_NONE, brows(h, k));
+        rows += count;
+        if (rows < calib_target()) return;
+
+        std::vector<float> host((size_t)(k * k));
+        void* device = rad_buf_ptr(c, h);
+        bool ok = device && rad_memcpy_async(host.data(), device, k * k * 4, rad_stream(c)) >= 0;
+        if (ok) {
+            rad_stream_sync(rad_stream(c));
+            for (const char* target : targets)
+                ok = calib_write_host(host.data(), k, rows, target, 0,
+                                      calib_file_rank(rad_rank(c))) && ok;
+        }
+        if (!ok)
+            std::fprintf(stderr, "radiance: linear calibration Gram write failed for %s\n",
+                         targets.empty() ? "(unnamed)" : targets.front());
+        done = true;
+    }
+};
 
 /* A dense two-dimensional batch field, [rows, cols] packed: the block table (RAD_P_T2 in
  * rad_runtime.h says why rank 1 is not enough). */
