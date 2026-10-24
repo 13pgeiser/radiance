@@ -373,6 +373,9 @@ inline std::shared_ptr<IReplyParser> qwen_reply_parser(const json& tools) {
 /* Hy-Memory's native outer call section, name prefix, and tagged argument wire format. */
 inline std::shared_ptr<IReplyParser> hyv3_reply_parser(const json& tools) {
     ChatFormat f;
+    f.reasoning_open = "<think>";
+    f.reasoning_close = "</think>";
+    f.reasoning_breaks = { "<tool_calls>" };
     f.section_open = "<tool_calls>";
     f.section_close = "</tool_calls>";
     f.name_prefix = "<tool_call>";

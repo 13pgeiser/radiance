@@ -305,6 +305,9 @@ is not established. The checkpoint index includes scalar per-layer K/V descales 
 `kv_cache_scales.safetensors`; conversion carries them into metadata for `kv_store` and paged
 attention. Use `--kv-cache-dtype fp8` for the checkpoint's static-scaled E4M3 cache, or `bf16` for a
 higher-precision cache. The plugin refuses the unrelated `fp8_v4` and `k6_v4` cache layouts.
+The vendor FP8-source import and static-scaled FP8 KV path have structural/unit coverage only;
+an end-to-end conversion and serving run of Tencent's FP8 checkpoint is not yet validated.
+This is distinct from the BF16-derived block-FP8 artifact tested below.
 
 The BF16 checkpoint can be converted without quantizing any weights, or with
 `data/recipes/hy-memory-30b-a3b-bf16-w4.recipe`, which quantizes attention projections, the first
@@ -328,8 +331,15 @@ available. Both the BF16 W4 and GGUF-to-W4 artifacts passed a short TP2 generati
 BF16-source W8, block-FP8 and MXFP4 variants did too. These checks establish basic loading and
 inference only, not numerical parity or broad quality.
 
-Architecture tests cover geometry, GGUF tensor maps and Q4_K/Q6_K block decoding, dense-to-MoE
-scheduling, TP1/TP2 graph lint, and FP32 combine order. Numerical parity against Tencent/llama.cpp
+The plugins declare the native OpenAI tool-call format: an outer `<tool_calls>` section,
+`<tool_call>NAME<tool_sep>` calls, and tagged `<arg_key>`/`<arg_value>` arguments. The parser and
+grammar preserve that section in non-streaming and streaming responses and accept replayed
+OpenAI tool results through the checkpoint's chat template. When `reasoning_effort` is `low` or
+`high`, the template opens `<think>` in the generation prompt and the parser returns that block
+as reasoning rather than answer text. The default template effort is `no_think`.
+
+Architecture tests cover geometry, GGUF tensor maps, dense-to-MoE scheduling, TP1/TP2 graph lint,
+and FP32 combine order; checkpoint tests cover Q4_K/Q6_K block decoding. Numerical parity against Tencent/llama.cpp
 remains untested.
 
 ## `qwen35_w8a8`

@@ -40,7 +40,6 @@ struct Model {
     Names nm{};
     Geom g{};
     int64_t n_ff_expert = 0, n_ff_shared = 0;
-    int64_t moe_rows = 0;
     rad_kvgroup kv_full = 0;
 
     rad_buf x = 0, h_out = 0, logits = 0;
@@ -93,7 +92,7 @@ static int check_model_config(const RadModelMeta* meta, const Geom& g, Model& mo
         meta_text_geti(meta, "enable_moe_fp32_combine", 0) != 1 ||
         meta_text_geti(meta, "attention_bias", 0) != 0 ||
         meta_text_geti(meta, "mlp_bias", 0) != 0) {
-        fprintf(stderr, "radiance: hyv3_fp8 requires QK norm, sigmoid routing with correction bias, "
+        fprintf(stderr, "radiance: hyv3 requires QK norm, sigmoid routing with correction bias, "
                         "route normalization, FP32 MoE combine, and bias-free projections\n");
         return RAD_E_UNSUPPORTED;
     }
@@ -115,7 +114,7 @@ static int check_model_config(const RadModelMeta* meta, const Geom& g, Model& mo
         n_ff_shared != 768 || moe_intermediate != 1536 || route_norm != 1 ||
         !std::isfinite(route_scale) || route_scale <= 0 ||
         std::fabs(route_scale - 2.826) > 1e-6 || model.n_ff_expert % RAD_FP8_BLOCK != 0) {
-        fprintf(stderr, "radiance: hyv3_fp8: unsupported MoE geometry/config; expected 128 experts, "
+        fprintf(stderr, "radiance: hyv3: unsupported MoE geometry/config; expected 128 experts, "
                         "top-8, 768-wide routed and shared experts, normalized "
                         "sigmoid routing scaled by 2.826, and one dense first layer\n");
         return RAD_E_UNSUPPORTED;
@@ -167,7 +166,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.n_layer < 2 || g.n_embd != 2048 || g.n_head_all != 32 || g.n_head_kv_all != 4 ||
         g.head_dim != 128 || g.n_vocab_all != 120832 ||
         (g.world != 1 && g.world != 2)) {
-        fprintf(stderr, "radiance: hyv3_fp8 supports Hy-Memory's 2048-wide, 32/4-head, "
+        fprintf(stderr, "radiance: hyv3 supports Hy-Memory's 2048-wide, 32/4-head, "
                         "head_dim=128 geometry at tensor-parallel world sizes 1 or 2\n");
         return RAD_E_UNSUPPORTED;
     }
@@ -371,7 +370,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
         status = lay.attn.declare(b, nm, g, (int)l, m.kv_full, aw, as, calib_linears);
-        if (status < 0) { fprintf(stderr, "radiance: hyv3: attention layer %lld declaration failed (%d)\n", (long long)l, status); return status; }
+        if (status < 0) {
+            fprintf(stderr, "radiance: hyv3: attention layer %lld declaration failed (%d)\n",
+                    (long long)l, status);
+            return status;
+        }
 
         if (lay.dense) {
             MlpFP8::Src ds{};
@@ -389,7 +392,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
             status = lay.dense_mlp.declare(b, nm, g, (int)l, dw, ds, false, true,
                                            kArNone, false, 0, calib_linears);
-            if (status < 0) { fprintf(stderr, "radiance: hyv3: dense MLP declaration failed (%d)\n", status); return status; }
+            if (status < 0) {
+                fprintf(stderr, "radiance: hyv3: dense MLP declaration failed (%d)\n", status);
+                return status;
+            }
         } else {
             MoeFP8::Src ms{};
             ms.cfg = mc;
@@ -420,7 +426,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
 #endif
             status = lay.moe.declare(b, nm, g, (int)l, m.mw, ms);
-            if (status < 0) { fprintf(stderr, "radiance: hyv3: MoE layer %lld declaration failed (%d)\n", (long long)l, status); return status; }
+            if (status < 0) {
+                fprintf(stderr, "radiance: hyv3: MoE layer %lld declaration failed (%d)\n",
+                        (long long)l, status);
+                return status;
+            }
         }
     }
 
@@ -450,6 +460,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if HYV3_FP8_SOURCE
     rad_note(b, "E4M3 per-tensor scales are imported to 128x128 F32 planes; Q/K RMSNorm precedes "
                 "NeoX RoPE and shared/routed outputs combine in FP32");
+#elif HYV3_GGUF_SOURCE
+    rad_note(b, "GGUF-source HYV3; Q4_K/Q6_K tensors are decoded and recipe-converted to native "
+                "Radiance weights, adding quantization loss to an already-lossy source");
 #else
     rad_note(b, "BF16-source HYV3; per-weight recipes may quantize linears or routed experts; "
                 "Q/K RMSNorm precedes NeoX RoPE and shared/routed outputs combine in FP32");
@@ -498,6 +511,11 @@ static const char* const kHyv3ToolTriggers[] = { "<tool_calls>" };
 static const RadChatFormat kHyv3ChatFormat = {
     .struct_size = sizeof(RadChatFormat),
     .name = "hyv3",
+    .reasoning_open = "<think>",
+    .reasoning_close = "</think>",
+    .reasoning_breaks = kHyv3ToolTriggers,
+    .n_reasoning_breaks = 1,
+    .reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT,
     .section_open = "<tool_calls>",
     .section_close = "</tool_calls>",
     .name_prefix = "<tool_call>",

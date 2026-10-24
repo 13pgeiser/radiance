@@ -120,6 +120,11 @@ TEST(hyv3_plugins_declare_the_checkpoint_native_tool_format) {
         REQUIRE(p->arch_chat_format != nullptr);
         const RadChatFormat* f = p->arch_chat_format(nullptr);
         REQUIRE(f != nullptr);
+        CHECK_EQ(std::string(f->reasoning_open), std::string("<think>"));
+        CHECK_EQ(std::string(f->reasoning_close), std::string("</think>"));
+        CHECK_EQ(f->reasoning_in_prompt, (uint32_t)RAD_CHAT_THINK_FROM_PROMPT);
+        REQUIRE(f->reasoning_breaks != nullptr && f->n_reasoning_breaks == 1);
+        CHECK_EQ(std::string(f->reasoning_breaks[0]), std::string("<tool_calls>"));
         CHECK_EQ(std::string(f->section_open), std::string("<tool_calls>"));
         CHECK_EQ(std::string(f->section_close), std::string("</tool_calls>"));
         CHECK_EQ(std::string(f->name_prefix), std::string("<tool_call>"));

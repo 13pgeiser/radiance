@@ -1058,6 +1058,11 @@ static RadChatFormat hyv3_abi() {
     std::memset(&c, 0, sizeof c);
     c.struct_size = sizeof c;
     c.name = "hyv3-native";
+    c.reasoning_open = "<think>";
+    c.reasoning_close = "</think>";
+    c.reasoning_breaks = triggers;
+    c.n_reasoning_breaks = 1;
+    c.reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT;
     c.section_open = "<tool_calls>";
     c.section_close = "</tool_calls>";
     c.name_prefix = "<tool_call>";
@@ -1468,11 +1473,7 @@ TEST(the_chat_bridge_derives_the_whole_request_from_one_format) {
     CHECK(why.find("a>b") != std::string::npos);
 }
 
-/* GLM-5.3-Flash's template reads list items as `m.content.0.type`, jinja2's dotted index, and
- * writes calls as `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`. The
- * capability probe renders with tools and tool calls, so a runtime that throws on the dotted index
- * reports no tool support; and a name the opener opens, with no tag of its own, must be a format
- * the derivation describes, or every request with tools is refused. */
+/* The declared format preserves HYV3's outer section and all of its argument markers. */
 TEST(hyv3_plugin_format_runs_through_the_chat_template_bridge) {
     std::shared_ptr<Vocab> v = vocab_with(fixture("hyv3"));
     REQUIRE(v != nullptr);
@@ -1490,7 +1491,8 @@ TEST(hyv3_plugin_format_runs_through_the_chat_template_bridge) {
     CHECK(r.grammar_lazy);
     REQUIRE(r.grammar_triggers.size() == 1);
     CHECK_EQ(r.grammar_triggers[0].value, std::string("<tool_calls>"));
-    for (const char* marker : { "<tool_calls>", "</tool_calls>", "<tool_call>", "<tool_sep>",
+    for (const char* marker : { "<think>", "</think>", "<tool_calls>", "</tool_calls>",
+                                "<tool_call>", "<tool_sep>",
                                 "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>" })
         CHECK(std::find(r.preserved_tokens.begin(), r.preserved_tokens.end(), marker) !=
               r.preserved_tokens.end());
@@ -1507,6 +1509,37 @@ TEST(hyv3_plugin_format_runs_through_the_chat_template_bridge) {
     CHECK_EQ(pm.tool_calls[0].arguments, std::string("{\"city\":\"Toronto\"}"));
 }
 
+TEST(hyv3_plugin_format_splits_requested_reasoning_before_native_tools) {
+    std::shared_ptr<Vocab> v = vocab_with(fixture("hyv3"));
+    REQUIRE(v != nullptr);
+    RadChatFormat c = hyv3_abi();
+    server::ChatTemplateBridge br;
+    CHECK_OK(br.init(*v, &c, "hyv3_bf16"));
+    const json msgs = json::array({ { {"role", "user"}, {"content", "List the files."} } });
+    server::ChatRenderOptions opt;
+    opt.template_kwargs["reasoning_effort"] = json("high").dump();
+    server::ChatRender out;
+    std::string why;
+    CHECK_OK(br.apply(msgs, agent_tools(), opt, &out, &why));
+    REQUIRE(out.parser != nullptr);
+    CHECK(out.generation_prompt.ends_with("<think>"));
+    auto rd = out.parser->open();
+    rd->feed("Plan.</think>Checking.<tool_calls><tool_call>bash<tool_sep>"
+             "<arg_key>command</arg_key>\n<arg_value>ls</arg_value>"
+             "</tool_call></tool_calls>", nullptr);
+    rd->finish(nullptr);
+    const server::ParsedMessage m = rd->message();
+    CHECK_EQ(m.reasoning, std::string("Plan."));
+    CHECK_EQ(m.content, std::string("Checking."));
+    REQUIRE(m.tool_calls.size() == 1);
+    CHECK_EQ(m.tool_calls[0].name, std::string("bash"));
+}
+
+/* GLM-5.3-Flash's template reads list items as `m.content.0.type`, jinja2's dotted index, and
+ * writes calls as `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`. The
+ * capability probe renders with tools and tool calls, so a runtime that throws on the dotted index
+ * reports no tool support; and a name the opener opens, with no tag of its own, must be a format
+ * the derivation describes, or every request with tools is refused. */
 TEST(glm53_serves_tools_from_its_template) {
     std::shared_ptr<Vocab> v = vocab_with(fixture("glm53"));
     REQUIRE(v != nullptr);

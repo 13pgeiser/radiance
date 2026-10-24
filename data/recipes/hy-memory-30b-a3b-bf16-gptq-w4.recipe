@@ -1,6 +1,7 @@
 # Hy-Memory-30B-A3B, fully calibrated W4 linears from the BF16 checkpoint.
-# RADIANCE_CALIB_DIR must contain attention/dense Grams from `RADIANCE_CALIB_SCOPE=linears`
-# and the routed-expert Grams from the expert calibration pass.
+# CALIB must point to a directory containing attention/dense Grams from
+# `RADIANCE_CALIB_SCOPE=linears` and routed-expert Grams from the expert capture pass.
+# RADIANCE_CALIB_DIR selects the output directory while capturing, not while converting.
 #
 #   CALIB=<combined-grams> rad-convert <Hy-Memory-30B-A3B-BF16> \
 #       --recipe data/recipes/hy-memory-30b-a3b-bf16-gptq-w4.recipe -o hy-memory-30b-a3b-w4-gptq.rad
