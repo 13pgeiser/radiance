@@ -826,7 +826,8 @@ std::vector<Case> build_cases() {
             { 64, 4, 52, 3, 1, 1, "same" },  { 64, 20, 52, 1, 1, 1, "same" },
             { 64, 20, 12, 1, 1, 1, "same" }, { 64, 20, 52, 3, 2, 1, "down" },
             { 64, 20, 52, 3, 1, 2, "same" }, { 64, 20, 4, 3, 1, 1, "same" },
-            { 256, 20, 52, 3, 1, 1, "same" },
+            { 256, 20, 52, 3, 1, 1, "same" },  { 64, 20, 52, 3, 1, 1, "reflect" },
+            { 64, 4, 52, 3, 1, 1, "reflect" }, { 64, 20, 52, 3, 2, 1, "down_reflect" },
         };
         for (const Conv& v : kConv)
             add("conv2d_nhwc", { HI("M", v.M), HI("cin", v.cin), HI("cout", v.cout), HI("k", v.k),

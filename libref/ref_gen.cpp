@@ -783,6 +783,10 @@ int ref_chan_affine(const RadArgs* a, RadStream) {
 }
 
 /* ------------------------------------------------------------------ conv2d_nhwc */
+/* `reflect` and `down_reflect` read a pixel past the edge as its mirror inside, edge excluded
+ * (PyTorch's F.pad(mode="reflect")): index -i is i, Hv - 1 + i is Hv - 1 - i. */
+inline int64_t reflect_at(int64_t i, int64_t n) { return i < 0 ? -i : i >= n ? 2 * (n - 1) - i : i; }
+
 /* An image convolution, channels innermost: x is [Hin, Win * cin], y [Hout, Wout * cout], both
  * dense, and the sizes are read off them. w is PyTorch's [cout, cin, k, k] and b [cout].
  *
@@ -793,6 +797,8 @@ int ref_chan_affine(const RadArgs* a, RadStream) {
  *             as a stride-2 downsample does
  *   pad causal  k - 1 zeros above, none below, k / 2 a side across: a convolution causal along
  *             the rows (LTX-2's audio VAE, whose rows are time)
+ *   pad reflect, down_reflect  `same` and `down` with the padding read as the mirrored pixels
+ *             instead of zeros (MiniMax-H3's video VAE encoder); `up` 1 only
  *
  * f32 accumulation over (kh, kw, cin), the bias added, one rounding. */
 int ref_conv2d_nhwc(const RadArgs* a, RadStream) {
@@ -801,9 +807,11 @@ int ref_conv2d_nhwc(const RadArgs* a, RadStream) {
     const int64_t cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0), k = p_int(a, "k", 0);
     const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
     const char* pad = p_str(a, "pad", "same");
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool refl = pad && (!std::strcmp(pad, "reflect") || !std::strcmp(pad, "down_reflect"));
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const bool causal = pad && !std::strcmp(pad, "causal");
     if (cin <= 0 || cout <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (refl && up != 1) return RAD_E_INVAL;
     if (x->rank != 2 || y->rank != 2 || x->shape[1] % cin || y->shape[1] % cout) return RAD_E_SHAPE;
     const int64_t Hin = x->shape[0], Win = x->shape[1] / cin;
     const int64_t Ho = y->shape[0], Wo = y->shape[1] / cout;
@@ -821,10 +829,12 @@ int ref_conv2d_nhwc(const RadArgs* a, RadStream) {
             for (int64_t co = 0; co < cout; ++co) {
                 float acc = 0.0f;
                 for (int64_t kh = 0; kh < k; ++kh) {
-                    const int64_t iy = oy * stride + kh - pt;
+                    int64_t iy = oy * stride + kh - pt;
+                    if (refl) iy = reflect_at(iy, Hv);
                     if (iy < 0 || iy >= Hv) continue;
                     for (int64_t kw = 0; kw < k; ++kw) {
-                        const int64_t ix = ox * stride + kw - pl;
+                        int64_t ix = ox * stride + kw - pl;
+                        if (refl) ix = reflect_at(ix, Wv);
                         if (ix < 0 || ix >= Wv) continue;
                         const int64_t xb = (iy / up) * xr + (ix / up) * cin;
                         for (int64_t ci = 0; ci < cin; ++ci)
@@ -849,9 +859,11 @@ int ref_im2col_nhwc(const RadArgs* a, RadStream) {
     const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0);
     const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
     const char* pad = p_str(a, "pad", "same");
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool refl = pad && (!std::strcmp(pad, "reflect") || !std::strcmp(pad, "down_reflect"));
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const bool causal = pad && !std::strcmp(pad, "causal");
     if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (refl && up != 1) return RAD_E_INVAL;
     if (x->rank != 2 || x->shape[1] % cin) return RAD_E_SHAPE;
     const int64_t Hin = x->shape[0], Win = x->shape[1] / cin, kk = cin * k * k;
     if (Hin <= 0 || Win <= 0) return RAD_E_SHAPE;
@@ -867,9 +879,11 @@ int ref_im2col_nhwc(const RadArgs* a, RadStream) {
             const int64_t yb = rowoff(y, oy * Wo + ox, kk);
             for (int64_t ci = 0; ci < cin; ++ci)
                 for (int64_t i = 0; i < k; ++i) {
-                    const int64_t iy = oy * stride + i - pt;
+                    int64_t iy = oy * stride + i - pt;
+                    if (refl) iy = reflect_at(iy, Hv);
                     for (int64_t j = 0; j < k; ++j) {
-                        const int64_t ix = ox * stride + j - pl;
+                        int64_t ix = ox * stride + j - pl;
+                        if (refl) ix = reflect_at(ix, Wv);
                         const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
                         const float v = in ? ldt(x, (iy / up) * xr + ((ix / up) * cin + ci) * xs)
                                            : 0.0f;

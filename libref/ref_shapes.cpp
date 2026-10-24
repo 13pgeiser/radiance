@@ -2840,7 +2840,7 @@ int ref_conv2d_nhwc_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const char* pad = gs(p, n_p, "pad");
     if (M <= 0 || cin <= 0 || cout <= 0 || k <= 0 || stride <= 0 || up <= 0)
         return RAD_E_UNSUPPORTED;
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const int64_t pads = down ? 1 : 2 * (k / 2);
     const int64_t Wo = cols_for(M, 1), Ho = Wo ? M / Wo : 0;
     if (!Wo) return RAD_E_UNSUPPORTED;
@@ -2864,7 +2864,7 @@ int ref_im2col_nhwc_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const int64_t stride = gi(p, n_p, "stride", 1), up = gi(p, n_p, "up", 1);
     const char* pad = gs(p, n_p, "pad");
     if (M <= 0 || cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_UNSUPPORTED;
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const int64_t pads = down ? 1 : 2 * (k / 2);
     const int64_t Wo = cols_for(M, 1), Ho = Wo ? M / Wo : 0;
     if (!Wo) return RAD_E_UNSUPPORTED;

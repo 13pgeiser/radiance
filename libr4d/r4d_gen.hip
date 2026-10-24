@@ -646,6 +646,11 @@ __global__ __launch_bounds__(kT) void gelu_tanh_kernel(
     }
 }
 
+// `reflect` / `down_reflect` padding: a pixel past the edge is its mirror inside, edge excluded
+// (F.pad's reflect). One fold holds while the padding is narrower than the side (k / 2 < side),
+// which F.pad requires too; past that the index stays outside and reads as a zero.
+__device__ __forceinline__ int reflect_at(int i, int n) { return i < 0 ? -i : i >= n ? 2 * (n - 1) - i : i; }
+
 // ---------------------------------------------------------------------------- conv2d_nhwc
 // An implicit GEMM: y[pixel][cout] = sum over (tap, cin) of x_virtual[pixel's tap][cin] *
 // w[cout][tap][cin]. The weight is stored tap-major (r4d_layout.cpp relayouts PyTorch's
@@ -670,7 +675,8 @@ template <int TP, int TC, int KS, int UP>
 __global__ __launch_bounds__(256) void conv_igemm_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ y, int Hv, int Wv, int cin, int Wo,
-    int cout, int k, int stride, int up, int pt, int pl, int x_ld, int y_ld, int Mpx, int K) {
+    int cout, int k, int stride, int up, int pt, int pl, int x_ld, int y_ld, int Mpx, int K,
+    int refl) {
     constexpr int BP = 2 * TP * 16, BC = 4 * TC * 16;
     constexpr int CPR = CV_BK / 8;
     constexpr int AL = BP * CPR / 256, WL = BC * CPR / 256;
@@ -715,7 +721,11 @@ __global__ __launch_bounds__(256) void conv_igemm_kernel(
     auto loadA = [&](int i) -> r4d_u32x4 {
         if (!a_ok[i] || a_t[i] >= kk2) return zero;
         const int kh = a_t[i] / kq, kw = a_t[i] - kh * kq;
-        const int iy = a_oy[i] * stride + kh - pt, ix = a_ox[i] * stride + kw - pl;
+        int iy = a_oy[i] * stride + kh - pt, ix = a_ox[i] * stride + kw - pl;
+        if (refl) {
+            iy = reflect_at(iy, Hv);
+            ix = reflect_at(ix, Wv);
+        }
         if (iy < 0 || iy >= Hv || ix < 0 || ix >= Wv) return zero;
         /* Both are non-negative here, so a halving is a shift. */
         const int sy = UP == 1 ? iy : UP == 2 ? (iy >> 1) : iy / up;
@@ -803,7 +813,8 @@ __global__ __launch_bounds__(256) void conv_igemm_kernel(
 __global__ __launch_bounds__(kT) void conv_direct_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ y, int Hv, int Wv, int cin, int Wo,
-    int cout, int k, int stride, int up, int pt, int pl, int x_ld, int y_ld, int64_t total) {
+    int cout, int k, int stride, int up, int pt, int pl, int x_ld, int y_ld, int64_t total,
+    int refl) {
     const int64_t t = (int64_t)blockIdx.x * kT + threadIdx.x;
     if (t >= total) return;
     const int co = (int)(t % cout);
@@ -812,10 +823,12 @@ __global__ __launch_bounds__(kT) void conv_direct_kernel(
     const int K = k * k * cin;
     float acc = 0.0f;
     for (int kh = 0; kh < k; ++kh) {
-        const int iy = oy * stride + kh - pt;
+        int iy = oy * stride + kh - pt;
+        if (refl) iy = reflect_at(iy, Hv);
         if (iy < 0 || iy >= Hv) continue;
         for (int kw = 0; kw < k; ++kw) {
-            const int ix = ox * stride + kw - pl;
+            int ix = ox * stride + kw - pl;
+            if (refl) ix = reflect_at(ix, Wv);
             if (ix < 0 || ix >= Wv) continue;
             const uint16_t* xp = x + (size_t)(iy / up) * x_ld + (size_t)(ix / up) * cin;
             const uint16_t* wp = w + (size_t)co * K + (size_t)(kh * k + kw) * cin;
@@ -839,7 +852,7 @@ constexpr int IC_CC = 64;
 template <int KS, int VW>
 __global__ __launch_bounds__(kT) void im2col_nhwc_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y, int Hv, int Wv, int cin, int Wo,
-    int k_rt, int stride, int up, int pt, int pl, int64_t x_ld, int64_t y_ld, int vec) {
+    int k_rt, int stride, int up, int pt, int pl, int64_t x_ld, int64_t y_ld, int vec, int refl) {
     extern __shared__ uint16_t ic_lds[];
     const int k = KS ? KS : k_rt, kk = k * k;
     const int ox0 = blockIdx.x * IC_TW, oy = blockIdx.y, c0 = blockIdx.z * IC_CC;
@@ -853,7 +866,11 @@ __global__ __launch_bounds__(kT) void im2col_nhwc_kernel(
         for (int u = tid; u < sites * groups; u += kT) {
             const int g = u % groups, site = u / groups;
             const int i = site / W, xw = site - i * W;
-            const int iy = iy0 + i, ix = ix0 + xw;
+            int iy = iy0 + i, ix = ix0 + xw;
+            if (refl) {
+                iy = reflect_at(iy, Hv);
+                ix = reflect_at(ix, Wv);
+            }
             uint4 v = make_uint4(0, 0, 0, 0);
             if (iy >= 0 && iy < Hv && ix >= 0 && ix < Wv)
                 v = *(const uint4*)(x + (size_t)(iy / up) * x_ld + (size_t)(ix / up) * cin + c0 +
@@ -868,7 +885,11 @@ __global__ __launch_bounds__(kT) void im2col_nhwc_kernel(
         for (int u = tid; u < sites * cc; u += kT) {
             const int cl = u % cc, site = u / cc;
             const int i = site / W, xw = site - i * W;
-            const int iy = iy0 + i, ix = ix0 + xw;
+            int iy = iy0 + i, ix = ix0 + xw;
+            if (refl) {
+                iy = reflect_at(iy, Hv);
+                ix = reflect_at(ix, Wv);
+            }
             uint16_t v = 0;
             if (iy >= 0 && iy < Hv && ix >= 0 && ix < Wv)
                 v = x[(size_t)(iy / up) * x_ld + (size_t)(ix / up) * cin + c0 + cl];
@@ -1392,9 +1413,11 @@ extern "C" int r4d_rad_conv2d_nhwc(const RadArgs* a, RadStream s) {
     const long long k = r4d_geti_or(a, "k", 0), stride = r4d_geti_or(a, "stride", 1);
     const long long up = r4d_geti_or(a, "up", 1);
     const char* pad = r4d_gets(a, "pad");
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool refl = pad && (!std::strcmp(pad, "reflect") || !std::strcmp(pad, "down_reflect"));
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const bool causal = pad && !std::strcmp(pad, "causal");
-    if (pad && !down && !causal && std::strcmp(pad, "same")) return R4D_NO(RAD_E_INVAL);
+    if (pad && !down && !causal && !refl && std::strcmp(pad, "same")) return R4D_NO(RAD_E_INVAL);
+    if (refl && up != 1) return R4D_NO(RAD_E_INVAL);
     if (cin <= 0 || cout <= 0 || k <= 0 || stride <= 0 || up <= 0) return R4D_NO(RAD_E_SHAPE);
     long long Hin = 0, Win = 0, Ho = 0, Wo = 0;
     /* y may be a column slice of wider rows (a channel written into its own columns): both kernels
@@ -1419,7 +1442,8 @@ extern "C" int r4d_rad_conv2d_nhwc(const RadArgs* a, RadStream s) {
                            (const uint16_t*)x->data, (const uint16_t*)w->data,
                            (const uint16_t*)b->data, (uint16_t*)y->data, (int)Hv, (int)Wv,
                            (int)cin, (int)Wo, (int)cout, (int)k, (int)stride, (int)up, (int)pt,
-                           (int)pl, (int)x->stride[0], (int)y->stride[0], (int64_t)total);
+                           (int)pl, (int)x->stride[0], (int)y->stride[0], (int64_t)total,
+                           (int)refl);
         return st_of(hipGetLastError());
     }
     // 128 pixels a block, and the widest channel tile (192, 128, then 64) that leaves under a third
@@ -1438,7 +1462,7 @@ extern "C" int r4d_rad_conv2d_nhwc(const RadArgs* a, RadStream s) {
                        dim3(256), 0, st, (const uint16_t*)x->data, (const uint16_t*)w->data,     \
                        (const uint16_t*)b->data, (uint16_t*)y->data, (int)Hv, (int)Wv, (int)cin, \
                        (int)Wo, (int)cout, (int)k, (int)stride, (int)up, (int)pt, (int)pl,       \
-                       (int)x->stride[0], (int)y->stride[0], (int)Mpx, (int)K)
+                       (int)x->stride[0], (int)y->stride[0], (int)Mpx, (int)K, (int)refl)
     /* The decoder's two kernel sizes at its two sampling rates, and the generic form for the rest. */
 #define R4D_CONV_K(TP, TC)                                                                       \
     if (k == 3 && up == 1)      R4D_CONV(TP, TC, 3, 1);                                          \
@@ -1460,9 +1484,11 @@ extern "C" int r4d_rad_im2col_nhwc(const RadArgs* a, RadStream s) {
     const long long cin = r4d_geti_or(a, "cin", 0), k = r4d_geti_or(a, "k", 0);
     const long long stride = r4d_geti_or(a, "stride", 1), up = r4d_geti_or(a, "up", 1);
     const char* pad = r4d_gets(a, "pad");
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool refl = pad && (!std::strcmp(pad, "reflect") || !std::strcmp(pad, "down_reflect"));
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const bool causal = pad && !std::strcmp(pad, "causal");
-    if (pad && !down && !causal && std::strcmp(pad, "same")) return R4D_NO(RAD_E_INVAL);
+    if (pad && !down && !causal && !refl && std::strcmp(pad, "same")) return R4D_NO(RAD_E_INVAL);
+    if (refl && up != 1) return R4D_NO(RAD_E_INVAL);
     if (cin <= 0 || k <= 0 || k > 7 || stride <= 0 || stride > 2 || up <= 0 || up > 2)
         return R4D_NO(RAD_E_SHAPE);
     long long Hin = 0, Win = 0;
@@ -1494,7 +1520,7 @@ extern "C" int r4d_rad_im2col_nhwc(const RadArgs* a, RadStream s) {
     hipLaunchKernelGGL((im2col_nhwc_kernel<KS, V>), grid, dim3(kT), lds, (hipStream_t)s,         \
                        (const uint16_t*)x->data, (uint16_t*)y->data, (int)Hv, (int)Wv, (int)cin, \
                        (int)Wo, (int)k, (int)stride, (int)up, (int)pt, (int)pl,                  \
-                       (int64_t)x->stride[0], (int64_t)y_ld, vec)
+                       (int64_t)x->stride[0], (int64_t)y_ld, vec, (int)refl)
 #define R4D_IC_K(V)                                                                              \
     if (k == 3)      R4D_IC(3, V);                                                               \
     else if (k == 1) R4D_IC(1, V);                                                               \

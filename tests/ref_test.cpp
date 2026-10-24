@@ -6208,6 +6208,36 @@ TEST(conv2d_nhwc_pads_and_upsamples) {
     for (int i = 0; i < 16; ++i) CHECK_EQ(y2.at(i), want[i]);
 }
 
+/* conv2d_nhwc: `reflect` reads the mirrored pixels where `same` reads zeros (row -1 is row 1),
+ * `down_reflect` the one below and right; neither reads an upsampled input. */
+TEST(conv2d_nhwc_reflects) {
+    T x(RAD_F32, {3, 3}); x.f({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    T w(RAD_F32, {1, 1, 3, 3}); w.f({1, 1, 1, 1, 1, 1, 1, 1, 1});
+    T b(RAD_F32, {1}); b.f({0.5f});
+    T y(RAD_F32, {3, 3});
+    A a; a.t(x).t(w).t(b).t(y).i("M", 9).i("cin", 1).i("cout", 1).i("k", 3).i("stride", 1)
+          .s("pad", "reflect").i("up", 1).s("dtype", "f32");
+    CHECK_OK(run("conv2d_nhwc", a));
+    CHECK_EQ(y.at(0), 33.5f);    /* rows 1 0 1, columns 1 0 1 */
+    CHECK_EQ(y.at(4), 45.5f);    /* all nine, no padding read */
+    CHECK_EQ(y.at(8), 57.5f);    /* rows 1 2 1, columns 1 2 1 */
+
+    T x4(RAD_F32, {4, 4});
+    std::vector<float> v(16);
+    for (int i = 0; i < 16; ++i) v[(size_t)i] = (float)(i + 1);
+    x4.f(v);
+    T y4(RAD_F32, {2, 2});
+    A c; c.t(x4).t(w).t(b).t(y4).i("M", 4).i("cin", 1).i("cout", 1).i("k", 3).i("stride", 2)
+          .s("pad", "down_reflect").i("up", 1).s("dtype", "f32");
+    CHECK_OK(run("conv2d_nhwc", c));
+    CHECK_EQ(y4.at(3), 114.5f);  /* rows 2 3 2, columns 2 3 2 */
+
+    T y2(RAD_F32, {6, 6});
+    A d; d.t(x).t(w).t(b).t(y2).i("M", 36).i("cin", 1).i("cout", 1).i("k", 3).i("stride", 1)
+          .s("pad", "reflect").i("up", 2).s("dtype", "f32");
+    CHECK_EQ(run("conv2d_nhwc", d), RAD_E_INVAL);
+}
+
 /* im2col_nhwc: its rows times the weight read as [cout, cin k k] are conv2d_nhwc, at both paddings
  * of a stride-2 conv, the upsample and a 1x1, with x at a row pitch. Small integers keep every sum
  * exact, so the two orders of accumulation agree to the bit. */
@@ -6215,8 +6245,10 @@ TEST(im2col_nhwc_times_the_weight_is_the_convolution) {
     struct Case { const char* pad; int64_t cin, cout, k, stride, up, H, W; };
     for (const Case& c : { Case{ "same", 3, 4, 3, 1, 1, 5, 6 }, Case{ "same", 2, 3, 3, 2, 1, 7, 5 },
                            Case{ "down", 3, 2, 3, 2, 1, 6, 8 }, Case{ "same", 2, 3, 3, 1, 2, 3, 4 },
-                           Case{ "same", 5, 2, 1, 1, 1, 4, 3 } }) {
-        const bool down = !std::strcmp(c.pad, "down");
+                           Case{ "same", 5, 2, 1, 1, 1, 4, 3 }, Case{ "reflect", 3, 4, 3, 1, 1, 5, 6 },
+                           Case{ "down_reflect", 3, 2, 3, 2, 1, 6, 8 } }) {
+        const bool down = !std::strcmp(c.pad, "down") || !std::strcmp(c.pad, "down_reflect");
+        const bool refl = !std::strcmp(c.pad, "reflect") || !std::strcmp(c.pad, "down_reflect");
         const int64_t Hv = c.H * c.up, Wv = c.W * c.up, pads = down ? 1 : 2 * (c.k / 2);
         const int64_t Ho = (Hv + pads - c.k) / c.stride + 1, Wo = (Wv + pads - c.k) / c.stride + 1;
         const int64_t KK = c.cin * c.k * c.k, ld = c.W * c.cin + 3;
@@ -6245,8 +6277,12 @@ TEST(im2col_nhwc_times_the_weight_is_the_convolution) {
         for (int64_t i = 0; i < Ho * Wo * c.cout; ++i) CHECK_EQ(g.at(i), y.at(i));
         /* Spot the column order: (ci, i, j), the weight's own. */
         const int64_t oy = Ho - 1, ox = 0, ci = c.cin - 1, i = c.k - 1, j = 0;
-        const int64_t iy = oy * c.stride + i - (down ? 0 : c.k / 2);
-        const int64_t ix = ox * c.stride + j - (down ? 0 : c.k / 2);
+        int64_t iy = oy * c.stride + i - (down ? 0 : c.k / 2);
+        int64_t ix = ox * c.stride + j - (down ? 0 : c.k / 2);
+        if (refl) {
+            iy = iy < 0 ? -iy : iy >= Hv ? 2 * (Hv - 1) - iy : iy;
+            ix = ix < 0 ? -ix : ix >= Wv ? 2 * (Wv - 1) - ix : ix;
+        }
         const float want = iy < 0 || iy >= Hv || ix < 0 || ix >= Wv
                                ? 0.0f : xv[(size_t)((iy / c.up) * ld + (ix / c.up) * c.cin + ci)];
         CHECK_EQ(u.at((oy * Wo + ox) * KK + (ci * c.k + i) * c.k + j), want);

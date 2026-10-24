@@ -8869,16 +8869,20 @@ void bwe_cases(const Plugin& pl) {
     check("bwe_up 3x over 2 channels, f32 out", down_f32(dy, want.size()), want, 4e-3);
 }
 
-/* conv2d_nhwc's three paddings (same, down, causal) on the implicit GEMM, and causal on the direct
- * kernel (the audio VAE's 2-channel input). */
+/* conv2d_nhwc's paddings (same, down, causal, reflect, down_reflect) on the implicit GEMM, and
+ * causal and reflect on the direct kernel (the audio VAE's 2-channel input, an RGB picture). */
 void conv2d_cases(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "conv2d_nhwc_bf16");
     if (!r) { ok("conv2d_nhwc_bf16", false, "row absent"); return; }
     struct Case { const char* pad; int64_t cin, cout, k, stride, H, W; };
     for (const Case c : { Case{ "same", 64, 96, 3, 1, 9, 13 }, Case{ "down", 32, 64, 3, 2, 10, 14 },
                           Case{ "causal", 64, 128, 3, 1, 11, 8 },
-                          Case{ "causal", 2, 32, 3, 1, 12, 16 } }) {
-        const bool down = !std::strcmp(c.pad, "down"), causal = !std::strcmp(c.pad, "causal");
+                          Case{ "causal", 2, 32, 3, 1, 12, 16 }, Case{ "reflect", 64, 96, 3, 1, 9, 13 },
+                          Case{ "down_reflect", 32, 64, 3, 2, 10, 14 },
+                          Case{ "reflect", 3, 32, 3, 1, 12, 16 } }) {
+        const bool down = !std::strcmp(c.pad, "down") || !std::strcmp(c.pad, "down_reflect");
+        const bool causal = !std::strcmp(c.pad, "causal");
+        const bool refl = !std::strcmp(c.pad, "reflect") || !std::strcmp(c.pad, "down_reflect");
         const int64_t pt = down ? 0 : causal ? c.k - 1 : c.k / 2, pb = down ? 1 : causal ? 0 : c.k / 2;
         const int64_t pl0 = down ? 0 : c.k / 2, pr = down ? 1 : c.k / 2;
         const int64_t Ho = (c.H + pt + pb - c.k) / c.stride + 1, Wo = (c.W + pl0 + pr - c.k) / c.stride + 1;
@@ -8907,7 +8911,11 @@ void conv2d_cases(const Plugin& pl) {
                     double acc = 0.0;
                     for (int64_t kh = 0; kh < c.k; ++kh)
                         for (int64_t kw = 0; kw < c.k; ++kw) {
-                            const int64_t iy = oy * c.stride + kh - pt, ix = ox * c.stride + kw - pl0;
+                            int64_t iy = oy * c.stride + kh - pt, ix = ox * c.stride + kw - pl0;
+                            if (refl) {
+                                iy = iy < 0 ? -iy : iy >= c.H ? 2 * (c.H - 1) - iy : iy;
+                                ix = ix < 0 ? -ix : ix >= c.W ? 2 * (c.W - 1) - ix : ix;
+                            }
                             if (iy < 0 || iy >= c.H || ix < 0 || ix >= c.W) continue;
                             for (int64_t ci = 0; ci < c.cin; ++ci)
                                 acc += (double)w[(size_t)(((o * c.cin + ci) * c.k + kh) * c.k + kw)] *
@@ -8974,8 +8982,12 @@ void im2col_cases(const Plugin& pl) {
                           Case{ "same", 640, 3, 2, 1, 22, 17, 0 }, Case{ "down", 64, 3, 2, 1, 10, 14, 0 },
                           Case{ "same", 4, 3, 1, 1, 33, 35, 0 }, Case{ "same", 6, 3, 1, 1, 7, 9, 2 },
                           Case{ "same", 96, 1, 1, 1, 11, 7, 8 }, Case{ "same", 72, 5, 1, 1, 12, 15, 0 },
-                          Case{ "causal", 24, 3, 1, 1, 8, 5, 0 } }) {
-        const bool down = !std::strcmp(c.pad, "down"), causal = !std::strcmp(c.pad, "causal");
+                          Case{ "causal", 24, 3, 1, 1, 8, 5, 0 }, Case{ "reflect", 64, 3, 1, 1, 9, 11, 0 },
+                          Case{ "reflect", 6, 3, 1, 1, 7, 9, 2 },
+                          Case{ "down_reflect", 128, 3, 2, 1, 10, 14, 0 } }) {
+        const bool down = !std::strcmp(c.pad, "down") || !std::strcmp(c.pad, "down_reflect");
+        const bool causal = !std::strcmp(c.pad, "causal");
+        const bool refl = !std::strcmp(c.pad, "reflect") || !std::strcmp(c.pad, "down_reflect");
         const int64_t Hv = c.H * c.up, Wv = c.W * c.up;
         const int64_t pt = down ? 0 : causal ? c.k - 1 : c.k / 2, pb = down ? 1 : causal ? 0 : c.k / 2;
         const int64_t pl0 = down ? 0 : c.k / 2, pr = down ? 1 : c.k / 2;
@@ -9003,7 +9015,11 @@ void im2col_cases(const Plugin& pl) {
                 for (int64_t ci = 0; ci < c.cin; ++ci)
                     for (int64_t i = 0; i < c.k; ++i)
                         for (int64_t j = 0; j < c.k; ++j) {
-                            const int64_t iy = oy * c.stride + i - pt, ix = ox * c.stride + j - pl0;
+                            int64_t iy = oy * c.stride + i - pt, ix = ox * c.stride + j - pl0;
+                            if (refl) {
+                                iy = iy < 0 ? -iy : iy >= Hv ? 2 * (Hv - 1) - iy : iy;
+                                ix = ix < 0 ? -ix : ix >= Wv ? 2 * (Wv - 1) - ix : ix;
+                            }
                             const float v = iy < 0 || iy >= Hv || ix < 0 || ix >= Wv
                                                 ? 0.0f
                                                 : x[(size_t)((iy / c.up) * ld + (ix / c.up) * c.cin + ci)];

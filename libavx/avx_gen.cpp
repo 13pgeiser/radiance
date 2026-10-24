@@ -965,6 +965,9 @@ AVX_KERNEL(chan_affine) {
     return RAD_OK;
 }
 
+/* `reflect` / `down_reflect` padding (libref's): a pixel past the edge is its mirror inside. */
+inline int64_t reflect_at(int64_t i, int64_t n) { return i < 0 ? -i : i >= n ? 2 * (n - 1) - i : i; }
+
 /* ------------------------------------------------------------------ im2col_nhwc */
 /* conv2d_nhwc's receptive fields as rows (libref's definition): y [Ho * Wo, cin * k * k], column
  * (ci k + i) k + j of row oy * Wo + ox the input at that tap, 0 in the padding. Each output row is
@@ -976,9 +979,11 @@ AVX_KERNEL(im2col_nhwc) {
     const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0);
     const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
     const char* pad = p_str(a, "pad", "same");
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool refl = pad && (!std::strcmp(pad, "reflect") || !std::strcmp(pad, "down_reflect"));
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     const bool causal = pad && !std::strcmp(pad, "causal");
     if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (refl && up != 1) return RAD_E_INVAL;
     if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
     const int64_t Hin = X->shape[0], Win = X->shape[1] / cin, kk = cin * k * k;
     if (Hin <= 0 || Win <= 0) return RAD_E_SHAPE;
@@ -994,9 +999,11 @@ AVX_KERNEL(im2col_nhwc) {
         for (int64_t ox = 0; ox < Wo; ++ox) {
             const int64_t yb = rowoff(Y, oy * Wo + ox, kk);
             for (int64_t i = 0; i < k; ++i) {
-                const int64_t iy = oy * stride + i - pt;
+                int64_t iy = oy * stride + i - pt;
+                if (refl) iy = reflect_at(iy, Hv);
                 for (int64_t j = 0; j < k; ++j) {
-                    const int64_t ix = ox * stride + j - pl;
+                    int64_t ix = ox * stride + j - pl;
+                    if (refl) ix = reflect_at(ix, Wv);
                     const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
                     const int64_t xb = in ? (iy / up) * xr + (ix / up) * cin * xs : 0;
                     const int64_t yt = yb + (i * k + j) * ys;
@@ -1038,8 +1045,10 @@ AVX_KERNEL(conv2d_nhwc) {
     const int64_t cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0), k = p_int(a, "k", 0);
     const int64_t stride = p_int(a, "stride", 1), up = p_int(a, "up", 1);
     const char* pad = p_str(a, "pad", "same");
-    const bool down = pad && !std::strcmp(pad, "down");
+    const bool refl = pad && (!std::strcmp(pad, "reflect") || !std::strcmp(pad, "down_reflect"));
+    const bool down = pad && (!std::strcmp(pad, "down") || !std::strcmp(pad, "down_reflect"));
     if (cin <= 0 || cout <= 0 || k <= 0 || stride <= 0 || up <= 0) return RAD_E_SHAPE;
+    if (refl && up != 1) return RAD_E_INVAL;
     if (X->rank != 2 || Y->rank != 2 || X->shape[1] % cin || Y->shape[1] % cout) return RAD_E_SHAPE;
     const int64_t Hin = X->shape[0], Win = X->shape[1] / cin;
     const int64_t Ho = Y->shape[0], Wo = Y->shape[1] / cout;
@@ -1125,9 +1134,11 @@ AVX_KERNEL(conv2d_nhwc) {
                 const int64_t oy = oy0 + p / Wo, ox = p % Wo;
                 char* dst = pp + (size_t)(p * KK) * ael;
                 for (int64_t kh = 0; kh < k; ++kh) {
-                    const int64_t iy = oy * stride + kh - pt;
+                    int64_t iy = oy * stride + kh - pt;
+                    if (refl) iy = reflect_at(iy, Hv);
                     for (int64_t kw = 0; kw < k; ++kw) {
-                        const int64_t ix = ox * stride + kw - pl;
+                        int64_t ix = ox * stride + kw - pl;
+                        if (refl) ix = reflect_at(ix, Wv);
                         char* d = dst + (size_t)((kh * k + kw) * cin) * ael;
                         if (iy < 0 || iy >= Hv || ix < 0 || ix >= Wv) {
                             std::memset(d, 0, (size_t)cin * ael);

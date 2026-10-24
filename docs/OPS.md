@@ -1280,7 +1280,9 @@ shapes: an image's size belongs to a request, and a parameter is fixed at declar
   layout hook), `b` `[cout]`; `up` 2 reads the input upsampled 2x nearest-neighbour; `pad` `same`
   is `k/2` zeros a side, `down` is none above and left and one below and right
   (`ZeroPad2d((0,1,0,1))` before a stride-2 conv), `causal` is `k - 1` rows above, none below and
-  `k/2` columns a side (causal along the rows: LTX-2's audio VAE). f32 accumulation, the bias added, one rounding.
+  `k/2` columns a side (causal along the rows: LTX-2's audio VAE). `reflect` and `down_reflect` are
+  `same` and `down` reading the mirrored pixels instead of zeros (F.pad's reflect: row -1 is row 1;
+  MiniMax-H3's video VAE encoder), with `up` 1 only. f32 accumulation, the bias added, one rounding.
 - `im2col_nhwc`: `conv2d_nhwc`'s receptive fields as rows, so a convolution is a GEMM against the
   checkpoint's own weight. `x` is the image `[Hin, Win * cin]` (rows at their own pitch), read
   through `up`, `pad` and `stride` as `conv2d_nhwc` reads it; `y` is `[Ho * Wo, cin * k * k]`, its
