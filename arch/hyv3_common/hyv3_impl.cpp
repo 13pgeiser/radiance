@@ -237,6 +237,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.shared_fp32_combine = 1;
     mc.router_fuse = 0;
     mc.rows = T < 2048 ? T : 2048;
+#if !HYV3_FP8_SOURCE && !HYV3_GGUF_SOURCE
+    /* Enable the routed-expert GPTQ tap only when a calibration output directory is requested.
+     * Its Hessians require complete expert widths, so this HYV3 calibration path is TP1-only. */
+    mc.calib = calib_dir() != nullptr ? 1 : 0;
+    if (mc.calib && g.world != 1) {
+        fprintf(stderr,
+                "radiance: hyv3: GPTQ calibration (RADIANCE_CALIB_DIR) currently requires TP1\n");
+        return RAD_E_UNSUPPORTED;
+    }
+#endif
     block_slice_128(m.n_ff_shared, g.world, g.rank, &mc.shared_lo, &mc.shared_hi);
     mc.n_ff_shared = mc.shared_hi - mc.shared_lo;
 
