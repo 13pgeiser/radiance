@@ -110,6 +110,15 @@ diverge by about 1 ULP.
 6. Add a case to `libr4d/r4d_selftest.cpp` so the row is called at least once; a row without one
    reports `no smoke case`.
 
+## Measuring asymmetric W4 GEMMs
+
+`r4d_selftest <libr4d.so> --perfw4 N K M [iters]` sweeps configurations of the asymmetric
+W4-weight/F16-activation kernel used by HYV3's attention and dense MLP at decode. For example,
+`--perfw4 4096 2048 1` measures its TP1 query projection. Activations are initialized and weights
+rotate through more than 256 MiB, including at small shapes. This is a timing diagnostic, not a
+correctness check or whole-model throughput result; validate candidate settings separately before
+changing deployment defaults. It does not measure the routed-expert `moe_gemm_q` kernel.
+
 ## Notes on the kernels
 
 Three properties of the architecture are assumed throughout and not restated per kernel:
