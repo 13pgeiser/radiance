@@ -3487,6 +3487,7 @@ The four slots are what the amdgpu kernel driver leaves to user queues. It keeps
 | `RADIANCE_G3_CALIB_LAYERS` | `lo:hi`: `arch/gemma3`'s calibration tap over layers lo to hi - 1 only, to take a large model's Grams in passes (docs/ARCHITECTURES.md) |
 | `RADIANCE_PROFILE_EVERY` | with `--profile-ops`, dump the per-op table every N steps (default 32) |
 | `RADIANCE_LOG_STEPS` | log one line per step: its phase, sequences, and each one's token count and context (§4.5) |
+| `RADIANCE_IDS_EARLY=0` | read a step's sampled tokens only once the drafter's passes behind it have run. By default they are read, committed and streamed while the card runs those passes. For an A/B |
 
 Engine development has its own instruments: `RADIANCE_DEBUG_*` (residual probes, routing and issue
 dumps), `RADIANCE_OP_ORACLE*` (named ops checked against `libref` on the operands the model issued;
