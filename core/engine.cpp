@@ -838,8 +838,10 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
     return RAD_OK;
 }
 
-/* Snapshot after the step that produced the state: the chunker ended this chunk at the checkpoint
- * position, so copy 0 holds exactly that state. The copy to the host slot is issued before
+/* Snapshot after the step that produced the state. Linear state is what the chunk's last token
+ * leaves, so the chunker ended the chunk at the checkpoint and copy 0 holds exactly that state; a
+ * window snapshot is the window's rows behind the checkpoint, which may lie inside the chunk
+ * (plan_chunk) and are still held when it ends. The copy to the host slot is issued before
  * collect_step's readback and before any step issued ahead, which orders the next write of the
  * state after it. Under the scheduler's lock, as the restore. A block drafter's window in the
  * snapshot (drafter_snap_) is saved behind the drafter's context pass (issue_block_drafter),
@@ -854,9 +856,9 @@ int Engine::save_checkpoints() {
             for (const StepEntry& e : plan.e) {
                 if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
                 if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
-                /* The window behind the checkpoint position. The chunk ending there still
-                 * holds it, so a miss is a broken invariant; skipping would commit a slot
-                 * holding another sequence's pages. */
+                /* The window behind the checkpoint position. This step's chunk reaches it, and
+                 * a window slides only from a step's first query, so a miss is a broken
+                 * invariant; skipping would commit a slot holding another sequence's pages. */
                 if (ranks_[0]->kv.has_window_snapshot() &&
                     !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
                                                &ckpt_win_)) {

@@ -1442,6 +1442,13 @@ hit. Snapshots never take VRAM: each is copied to host memory after the step tha
 back before the step that resumes from it. `/sessions` shows what is stored, where, and whether the
 linear half is served.
 
+On a model with sliding-window layers and no linear state (Gemma 3, and the Gemma 4 31B as gemma4_bf16
+declares it), the cache does not
+index the sliding layers, so a hit resumes only from a window snapshot. One is taken at the end of
+every prompt of 528 tokens or more, a block short of its end, where the next turn's rendering still
+agrees; with `--checkpoint-interval` under 512, from that interval plus a block. A shorter prompt is
+recomputed: its prefill is cheap, and its snapshot would take a slot from a longer conversation.
+
 **How many snapshots.** The snapshot store (`--checkpoint-slots`) is shared by every conversation,
 running or not, and a conversation without a snapshot under its next prompt reuses nothing. With
 `auto`, the default, each of `--max-num-seqs` gets what `--checkpoint-policy` keeps for one

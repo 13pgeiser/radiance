@@ -381,7 +381,9 @@ TEST(window_prefill_writes_interval_snapshots_before_the_tail) {
             REQUIRE(n > 0);
             pos += n;
             if (ckpt > 0) {
-                CHECK_EQ(ckpt, pos);
+                /* An interval snapshot ends its chunk; the tail's rides inside the last one. */
+                CHECK(ckpt == pos || pos == 1100);
+                CHECK(ckpt > pos - n);
                 snapshots.push_back(ckpt);
             }
         }
@@ -389,9 +391,10 @@ TEST(window_prefill_writes_interval_snapshots_before_the_tail) {
         CHECK(snapshots == expected);
 
         /* An aligned prompt must still snapshot before its last block: that block's
-         * generation marker changes when the client replays the assistant reply. */
+         * generation marker changes when the client replays the assistant reply. The snapshot
+         * is taken inside the chunk, which is not split for it. */
         int64_t ckpt = -1;
-        CHECK_EQ(f.sch.plan_chunk(768, 1024, 512, &ckpt), 240ll);
+        CHECK_EQ(f.sch.plan_chunk(768, 1024, 512, &ckpt), 256ll);
         CHECK_EQ(ckpt, 1008ll);
         /* A shared step may end before the boundary; the next chunk must reach it. */
         CHECK_EQ(f.sch.plan_chunk(0, 1100, 160, &ckpt), 160ll);
@@ -421,12 +424,12 @@ TEST(tip_only_window_prefill_writes_only_the_tail_snapshot) {
     CHECK_EQ(ckpt, -1ll);
     CHECK_EQ(f.sch.plan_chunk(512, 1100, 512, &ckpt), 512ll);
     CHECK_EQ(ckpt, -1ll);
-    CHECK_EQ(f.sch.plan_chunk(1024, 1100, 512, &ckpt), 48ll);
+    CHECK_EQ(f.sch.plan_chunk(1024, 1100, 512, &ckpt), 76ll);
     CHECK_EQ(ckpt, 1072ll);
     CHECK_EQ(f.sch.plan_chunk(1072, 1100, 512, &ckpt), 28ll);
     CHECK_EQ(ckpt, -1ll);
 
-    CHECK_EQ(f.sch.plan_chunk(768, 1024, 512, &ckpt), 240ll);
+    CHECK_EQ(f.sch.plan_chunk(768, 1024, 512, &ckpt), 256ll);
     CHECK_EQ(ckpt, 1008ll);
     CHECK_EQ(f.sch.plan_chunk(0, 256, 512, &ckpt), 256ll);
     CHECK_EQ(ckpt, -1ll);
@@ -758,6 +761,105 @@ TEST(a_span_needs_an_interval_grid) {
     f.submit(100, 3);
     CHECK(f.sch.step() != nullptr);
     CHECK_EQ((int64_t)f.sch.plan().e.size(), 2ll);
+}
+
+/* A Gemma-like model (a sliding window over a full-attention trunk, no linear state) resumes a
+ * prefix hit only from a window snapshot at an earlier prompt's tail. One is taken wherever that
+ * position, a block short of the prompt's end, is kWindowSnapshotMin or more, at the default
+ * 2048-token interval too, so a short conversation's next turn resumes: the shortest prompt takes
+ * its snapshot at the floor and one token less takes none, and a prompt past an interval takes the
+ * one it always did. An interval under the floor is the floor. A 1000-token prompt runs whole, its
+ * snapshot taken inside the chunk: the window's rows are still held when it ends, so unlike linear
+ * state nothing makes the prompt split there. */
+TEST(a_window_snapshot_is_taken_at_the_tail_of_a_short_prompt_too) {
+    Fixture f;
+    f.build(4096, 64, /*max_tok=*/2048, 4096, /*windowed=*/true, /*linear=*/false);
+    f.cfg.checkpoint_interval = 2048;
+    CHECK_OK(f.start());
+    CHECK(f.sch.geometry().window_ckpt);
+    const int64_t Q = f.sch.geometry().quantum, back = std::max<int64_t>(Q, 16);
+    const int64_t floor = Scheduler::kWindowSnapshotMin, shortest = floor + back;
+    CHECK_EQ(floor % Q, (int64_t)0);
+    CHECK_EQ(f.sch.tail_checkpoint(shortest), floor);
+    CHECK_EQ(f.sch.tail_checkpoint(shortest - 1), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(400), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(3000), (3000 - back) / Q * Q);
+    const int64_t t = (1000 - back) / Q * Q;
+    CHECK_EQ(f.sch.tail_checkpoint(1000), t);
+    f.submit(1000, 8);
+    const RadBatch* b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, 1000);
+    CHECK_EQ(b->n_checkpoints, 1);
+    CHECK_EQ(b->checkpoint_tok[0], t - 1);
+
+    Fixture g;
+    g.build(4096, 64, /*max_tok=*/2048, 4096, /*windowed=*/true, /*linear=*/false);
+    g.cfg.checkpoint_interval = 256;
+    CHECK_OK(g.start());
+    const int64_t I = g.sch.geometry().checkpoint_interval;
+    CHECK_EQ(I, (int64_t)256);
+    CHECK_EQ(g.sch.tail_checkpoint(I + back), I);
+    CHECK_EQ(g.sch.tail_checkpoint(I + back - 1), (int64_t)-1);
+}
+
+/* A prompt longer than the step budget takes its window snapshot inside its last chunk: the chunks
+ * before it are the budget's, and the last runs to the prompt's end with the snapshot at its tail
+ * row. */
+TEST(a_long_prompt_takes_its_window_snapshot_inside_its_last_chunk) {
+    Fixture f;
+    f.build(4096, 64, /*max_tok=*/512, 4096, /*windowed=*/true, /*linear=*/false);
+    f.cfg.checkpoint_interval = 2048;
+    CHECK_OK(f.start());
+    const int64_t Q = f.sch.geometry().quantum, back = std::max<int64_t>(Q, 16);
+    const int64_t t = (1000 - back) / Q * Q;
+    f.submit(1000, 8);
+    const RadBatch* b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, 512);
+    CHECK_EQ(b->n_checkpoints, 0);
+    f.commit_plain();
+    b = f.sch.step();
+    CHECK(b != nullptr);
+    CHECK_EQ(b->n_tok, 1000 - 512);
+    CHECK_EQ(b->n_checkpoints, 1);
+    CHECK_EQ(b->checkpoint_tok[0], t - 512 - 1);
+}
+
+/* Under load a prompt's chunks are held back for the speculating decode rows behind it. Every prompt
+ * takes its window snapshot once, at its tail row, in whichever chunk carries that row: the final
+ * one, or a held-back one cut short of the prompt's end on a quantum. */
+TEST(a_window_snapshot_under_load_lands_at_the_tail_whatever_chunk_carries_it) {
+    for (int64_t n = 600; n <= 1000; n += 24) {
+        Fixture f;
+        f.build(4096, 64, /*max_tok=*/256, 8192, /*windowed=*/true, /*linear=*/false);
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.n_spec = 7;
+        f.cfg.busy_prefill_chunk = -1;
+        CHECK_OK(f.start());
+        const int64_t Q = f.sch.geometry().quantum, back = std::max<int64_t>(Q, 16);
+        const int64_t t = (n - back) / Q * Q;
+        for (int d = 0; d < 4; ++d) f.submit(40, 4000);
+        for (int k = 0; k < 2; ++k) { CHECK(f.sch.step() != nullptr); f.commit_plain(11); }
+        const uint64_t p = f.submit(n, 8);
+        int snaps = 0;
+        for (int k = 0; k < 64 && f.sch.find(p) && f.sch.find(p)->n_computed < n; ++k) {
+            CHECK(f.sch.step() != nullptr);
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (e.seq != p || e.ckpt_slot < 0) continue;
+                ++snaps;
+                if (!(e.ctx_len < t && e.ctx_len + e.n_tokens >= t && e.ctx_len + e.ckpt_tok + 1 == t))
+                    fprintf(stderr, "    n %lld: chunk [%d, %d), snapshot at %d, tail %lld\n",
+                            (long long)n, (int)e.ctx_len, (int)(e.ctx_len + e.n_tokens),
+                            (int)(e.ctx_len + e.ckpt_tok + 1), (long long)t);
+                CHECK((int64_t)e.ctx_len < t && (int64_t)e.ctx_len + e.n_tokens >= t);
+                CHECK_EQ((int64_t)e.ctx_len + e.ckpt_tok + 1, t);
+            }
+            f.commit_plain(11);
+        }
+        if (snaps != 1) fprintf(stderr, "    n %lld: %d snapshots\n", (long long)n, snaps);
+        CHECK_EQ(snaps, 1);
+    }
 }
 
 TEST(a_chunk_ending_on_a_checkpoint_carries_it_into_the_batch) {

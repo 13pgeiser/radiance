@@ -413,6 +413,10 @@ public:
 
     /* plan_chunk's tail-checkpoint rule (see the definition). */
     int64_t tail_checkpoint(int64_t target) const;
+    /* The lowest position tail_checkpoint takes a window snapshot at (ChunkGeometry::window_ckpt),
+     * or the interval where that is lower. A prompt reaches it at kWindowSnapshotMin +
+     * max(quantum, 16) tokens: 528 at a quantum of 16. */
+    static constexpr int64_t kWindowSnapshotMin = 512;
     /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
      * token budget, and the checkpoint position it will land on (-1 for none). `keep_at` is the
      * request's own checkpoint (Request::checkpoint_at), 0 for none. */

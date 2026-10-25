@@ -210,6 +210,9 @@ struct World {
      * data/recipes/gemma4-31b-dense-bf16-w4a8-df2.recipe converts the 31B: served by gemma4_bf16,
      * the trunk w4a8 and the drafter block fp8. */
     std::string g31, g31_draft, g31_df2;
+    /* The same with a 1024-token window, the 31B's own: a snapshot at 512-1023 lies inside it and
+     * holds every row from position 0. */
+    std::string g31w, g31w_df2;
     std::string corpus;        /* six documents, two sharing a 300-token head; 1820 tokens */
     std::string corpus_short;  /* four documents, 760 tokens */
     std::string corpus_tiny;   /* two documents, 300 tokens, for libref's slow fp8 GEMMs */
@@ -238,8 +241,10 @@ struct World {
         g31 = dir / "g31";
         g31_draft = dir / "g31_draft";
         g31_df2 = dir / "g31_df2.rad";
+        g31w = dir / "g31w";
+        g31w_df2 = dir / "g31w_df2.rad";
         for (const std::string* d : { &qwen35, &lfm2, &gemma4, &llama, &qwen35_kv, &gemma4_kv,
-                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft })
+                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w })
             if (mkdir(d->c_str(), 0755) != 0) return;
         tiny::Qwen35 qkv;
         qkv.head_dim = 128;
@@ -259,6 +264,8 @@ struct World {
         g31s.head_dim = 128;
         g31s.global_head_dim = 256;
         g31s.window = 64;
+        tiny::Gemma4 g31ws = g31s;
+        g31ws.window = 1024;
         if (!tiny::write_qwen35(qwen35, {}) || !tiny::write_lfm2(lfm2, {}) ||
             !tiny::write_gemma4(gemma4, {}) || !tiny::write_llama(llama, {}) ||
             !tiny::write_qwen35(qwen35_kv, qkv) || !tiny::write_gemma4(gemma4_kv, gkv) ||
@@ -271,7 +278,8 @@ struct World {
             !tiny::write_llama_ct_int4(llama_int4, {}, true) ||
             !tiny::write_text(dir / "llama_int4.recipe", tiny::kInt4ImportRecipe) ||
             !tiny::write_text(dir / "llama_mxfp4.recipe", tiny::kLlamaMxfp4Recipe) ||
-            !tiny::write_gemma4(g31, g31s) || !tiny::write_dflash2(g31_draft, {}))
+            !tiny::write_gemma4(g31, g31s) || !tiny::write_gemma4(g31w, g31ws) ||
+            !tiny::write_dflash2(g31_draft, {}))
             return;
 
         tiny::Rng r(11);
@@ -308,14 +316,17 @@ struct World {
         recipes = recipes.substr(0, recipes.find_last_of('/')) + "/../data/recipes/";
         /* Checked against libref, which serves it here: a card's library serves none of these
          * toy shapes. */
-        const int st = tiny::run({ RAD_E2E_CONVERT, g31, "--draft-model", g31_draft, "-o", g31_df2,
-                                   "--recipe", recipes + "gemma4-31b-dense-bf16-w4a8-df2.recipe",
-                                   "--set", "quantization_config.quant_method=compressed-tensors",
-                                   "--kernels", "libref" },
-                                 engine_env(), &convert_log);
-        if (st != 0) {
-            fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
-            return;
+        for (const auto& [ckpt, out] : { std::pair<std::string, std::string>{ g31, g31_df2 },
+                                         std::pair<std::string, std::string>{ g31w, g31w_df2 } }) {
+            const int st = tiny::run({ RAD_E2E_CONVERT, ckpt, "--draft-model", g31_draft, "-o", out,
+                                       "--recipe", recipes + "gemma4-31b-dense-bf16-w4a8-df2.recipe",
+                                       "--set", "quantization_config.quant_method=compressed-tensors",
+                                       "--kernels", "libref" },
+                                     engine_env(), &convert_log);
+            if (st != 0) {
+                fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
+                return;
+            }
         }
         ok = true;
     }
@@ -1822,6 +1833,55 @@ TEST(a_block_drafter_after_a_prefix_hit_proposes_what_a_cold_run_does) {
         CHECK_EQ(d, dc);
         CHECK(wp == cp);
         CHECK(tokens_of(warm[i]) == tokens_of(cold[i]));
+    }
+}
+
+/* A prompt resumed from a window snapshot, on the tiny 31B: gemma4_bf16 declares the sliding layers
+ * windowed, and the cache does not index them (arch/gemma4's tiny model declares them full and takes
+ * no snapshot). A 600-token prompt takes a snapshot a block short of its end at the default
+ * 2048-token interval, and a longer prompt that shares it resumes there: the sliding layers from
+ * the snapshot, the global ones from the cached blocks, the rest of the prompt as a prefill from the
+ * snapshot. The reply, and every probability in it, equals a cold run's; so does a repeat of the
+ * longer prompt, which resumes from its own snapshot. Under a 64-token window the snapshot holds the
+ * window behind its position, and under a 1024-token one (the 31B's) every row from 0; with the
+ * drafter off and on. */
+TEST(a_prompt_resumed_from_a_window_snapshot_returns_what_a_cold_run_does) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> a = prompt_ids(51, 600);
+    std::vector<int32_t> b = a;
+    for (int32_t t : prompt_ids(52, 60)) b.push_back(t);
+    for (const std::string* model : { &world().g31_df2, &world().g31w_df2 }) {
+        for (const char* spec : { "0", "7" }) {
+            json cold;
+            {
+                Server s;
+                REQUIRE(s.start(*model, { "--num-speculative-tokens", spec, "--no-prefix-cache" }));
+                cold = post(s.port, "/completion", completion(b, 24, 0.0, 0, 3));
+                CHECK_EQ(s.stop(), 0);
+            }
+            Server s;
+            REQUIRE(s.start(*model, { "--num-speculative-tokens", spec }));
+            (void)post(s.port, "/completion", completion(a, 24, 0.0, 0, 3));
+            const json shared = post(s.port, "/completion", completion(b, 24, 0.0, 0, 3));
+            const json again = post(s.port, "/completion", completion(b, 24, 0.0, 0, 3));
+            const int64_t c1 = timing(shared, "cache_n"), c2 = timing(again, "cache_n");
+            /* The snapshot sits at Scheduler::kWindowSnapshotMin (512) or above. */
+            const bool same = tokens_of(shared) == tokens_of(cold) &&
+                              tokens_of(again) == tokens_of(cold) &&
+                              shared["completion_probabilities"] == cold["completion_probabilities"] &&
+                              again["completion_probabilities"] == cold["completion_probabilities"];
+            if (!(c1 >= 512 && c1 < 600 && c2 > c1 && same))
+                fprintf(stderr, "    %s, %s drafts: cached %lld then %lld, %s a cold run's\n",
+                        model->c_str(), spec, (long long)c1, (long long)c2,
+                        same ? "equal to" : "NOT equal to");
+            CHECK(c1 >= 512);
+            CHECK(c1 < 600);
+            CHECK(c2 > c1);
+            REQUIRE(cold.contains("completion_probabilities"));
+            CHECK_EQ(tokens_of(cold).size(), (size_t)24);
+            CHECK(same);
+            CHECK_EQ(s.stop(), 0);
+        }
     }
 }
 

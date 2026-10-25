@@ -818,14 +818,11 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             /* An explicit tail-only policy should not pay for intermediate
              * window copies or chunk splits just to retire those snapshots. */
             next = INT64_MAX;
-        } else if (geo_.window_ckpt) {
-            /* A tail-only window snapshot is unreachable after a prompt edit.
-             * Keep interval checkpoints too; the ordinary retention policy bounds
-             * their storage. Preserve the tail before the template's changed suffix,
-             * even when the prompt ends exactly on an interval boundary. */
-            const int64_t tail = tail_checkpoint(n_target);
-            if (tail > n_computed) next = std::min(next, tail);
         }
+        /* Otherwise a window keeps interval snapshots too (a tail-only one is unreachable after a
+         * prompt edit; the ordinary retention policy bounds their storage), each splitting the
+         * prefill at its boundary. The tail's is taken inside the chunk that carries it
+         * (wtail below), so it splits nothing. */
         /* A span (ChunkGeometry::span) starts only on an interval boundary past the first
          * interval, and its chunk is the span's intervals in a row, each the piece a span of 1
          * makes a chunk of its own. Not from a prompt's start: the first interval may be served on
@@ -839,16 +836,26 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
             want = (n_computed + want) / I * I - n_computed;
-        if ((geo_.window_ckpt && n_computed + want == next) ||
-            (!geo_.window_ckpt && (n_computed + want) % I == 0)) {
+        /* A window snapshot at the prompt's tail, a block short of its end (the next turn's
+         * rendering may differ there), even where the prompt ends on an interval boundary. The
+         * window's rows behind it are still held when the chunk ends (a window slides from a
+         * step's first query, KVManager::recycle_window), so it is taken inside whichever chunk
+         * carries that position, and the prompt is not split there: no extra step. It wins over
+         * an interval snapshot at the same chunk's end, which lies past it. */
+        const int64_t wtail = geo_.window_ckpt ? tail_checkpoint(n_target) : -1;
+        if (wtail > n_computed && wtail <= n_computed + want) {
+            if (checkpoint_pos) *checkpoint_pos = wtail;
+        } else if ((geo_.window_ckpt && n_computed + want == next) ||
+                   (!geo_.window_ckpt && (n_computed + want) % I == 0)) {
             if (checkpoint_pos) *checkpoint_pos = n_computed + want;
         } else if (n_computed + want == n_target) {
             /* Also one at the prompt's tail. The next turn resumes from the deepest snapshot
              * under its hit, which on the interval alone can be nearly an interval short of this
-             * prompt's end, re-prefilled every turn. The final chunk splits at the last quantum
-             * boundary, and the remainder (under a quantum) runs as the next step's chunk
-             * (tail_checkpoint decides when that is worth it). */
-            const int64_t tail = tail_checkpoint(n_target);
+             * prompt's end, re-prefilled every turn. Linear state is what the chunk's last token
+             * leaves, so the final chunk splits at the last quantum boundary and the remainder
+             * (under a quantum) runs as the next step's chunk (tail_checkpoint decides when that
+             * is worth it). A window's tail snapshot is taken above, inside its chunk. */
+            const int64_t tail = geo_.window_ckpt ? -1 : tail_checkpoint(n_target);
             if (tail > n_computed) {
                 want = tail - n_computed;
                 if (checkpoint_pos) *checkpoint_pos = tail;
@@ -883,7 +890,10 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         }
         if (aligned < end) {
             want = aligned - n_computed;
-            if (checkpoint_pos) *checkpoint_pos = -1;
+            /* A checkpoint at the old end goes with it (the chunk that reaches it takes it); a
+             * window's tail snapshot the trimmed chunk still carries stays, or the next chunk
+             * would start past it and the prompt take none. */
+            if (checkpoint_pos && *checkpoint_pos > aligned) *checkpoint_pos = -1;
         }
     }
     return want;
@@ -896,13 +906,17 @@ int64_t Scheduler::tail_checkpoint(int64_t target) const {
     const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
     if (I <= 0 || Q <= 0) return -1;
     const int64_t tail = target / Q * Q;
-    /* A window snapshot is taken at the tail of any prompt of an interval or more, a block short
-     * of the end: the next turn re-renders the last few tokens (the generation prompt is replaced
-     * by the reply), and a snapshot past where the two renderings diverge is unreachable. Prompts
-     * that left fewer than ~8 tokens in their last block always missed. */
+    /* A window snapshot is taken at the tail of a prompt, a block short of its end: the next turn
+     * re-renders the last few tokens (the generation prompt is replaced by the reply), and a
+     * snapshot past where the two renderings diverge is unreachable. Prompts that left fewer than
+     * ~8 tokens in their last block always missed. It is taken where that position is at least
+     * kWindowSnapshotMin, or an interval where that is lower: from a 528-token prompt at a quantum
+     * of 16. The snapshot is the only way a hit resumes on a model whose windowed layers the cache
+     * does not index, so the floor is low: copying the window out and back costs a few
+     * milliseconds, recomputing the prompt a prefill. */
     if (geo_.window_ckpt) {
         const int64_t t = (target - std::max<int64_t>(Q, 16)) / Q * Q;
-        return t >= I ? t : -1;
+        return t >= std::min<int64_t>(I, kWindowSnapshotMin) ? t : -1;
     }
     return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
 }
@@ -1503,9 +1517,9 @@ const RadBatch* Scheduler::step() {
          * sequence after this, and restoring it again on a later chunk would rewind it. */
         e.ckpt_restore = s.ckpt_src;
         s.ckpt_src = -1;
-        /* The checkpoint is the state after the chunk's last token, which the split put at the
-         * interval boundary. */
-        if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(want - 1));
+        /* The checkpoint is the state after the chunk's token at `ckpt`: its last, where the split
+         * put the interval boundary there, or inside it for a window snapshot (plan_chunk). */
+        if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
         s.entry = (int32_t)plan_.e.size();
         s.sched_tokens = (int32_t)want;
         plan_.e.push_back(e);
@@ -1583,7 +1597,8 @@ const RadBatch* Scheduler::step() {
              * restoring again on a later chunk would rewind the recurrence to the hit. */
             e.ckpt_restore = s.ckpt_src;
             s.ckpt_src = -1;
-            if (s.pending_ckpt > 0) reserve_ckpt(e, r, s.pending_ckpt, s.sched_tokens - 1);
+            if (s.pending_ckpt > 0)
+                reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
             s.entry = (int32_t)plan_.e.size();
             plan_.e.push_back(e);
             plan_.n_tok += s.sched_tokens;
@@ -1623,7 +1638,7 @@ const RadBatch* Scheduler::step() {
         if (grown > had && kv_->ensure_from(r.id, r.n_computed + grown, r.n_computed) >= 0) {
             e.n_tokens = (int32_t)grown;
             e.produces_token = (r.n_computed + grown >= s.seq_len());
-            if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(grown - 1));
+            if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
             s.sched_tokens = (int32_t)grown;
             plan_.n_tok += grown - had;
             budget -= grown - had;
