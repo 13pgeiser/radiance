@@ -24,6 +24,15 @@
 #   rad-convert <pipeline directory> --recipe data/recipes/minimax-h3-fp8.recipe \
 #       --reuse minimax-h3-fp8.rad --in-place
 #
+# A first and last frame (input_reference, last_reference; docs/GUIDE.md) need Qwen3-VL's vision
+# tower, which text_encoder/ holds beside the language model, and the video VAE's encoder from
+# vae/, both left out by default. `--set minimaxh3.keyframes=1` converts them too, the encoder's
+# convolutions in bf16 and the tower as the checkpoint stores it; reusing a container converted
+# without them copies everything else:
+#
+#   rad-convert <pipeline directory> --recipe data/recipes/minimax-h3-fp8.recipe \
+#       --reuse minimax-h3-fp8.rad --set minimaxh3.keyframes=1 -o minimax-h3-kf-fp8.rad
+#
 # Every linear of the text encoder's first 50 layers, of the token refiner and of the DiT's 50
 # blocks, and the per-modality modulation projections, become E4M3 codes with a bf16 scale a
 # 128 x 128 block, read by the fp8a8 GEMMs. What keeps the checkpoint's precision is read once a
@@ -55,3 +64,5 @@ vae.proj_out.*                       cast dtype=bf16
 aud.*.weight                         cast dtype=f32
 ups.embed.*                          cast dtype=f32
 ups.*.emb_layers.*                   cast dtype=f32
+vae.encoder.*                        cast dtype=bf16
+vae.quant_conv.*                     cast dtype=bf16

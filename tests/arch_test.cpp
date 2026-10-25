@@ -63,6 +63,8 @@
 #include "../arch/anima/anima.cpp"
 /* Krea 2: a generator conditioned on twelve tapped layers of Qwen3-VL. */
 #include "../arch/krea2/krea2.cpp"
+/* MiniMax-H3: a video generator; its keyframes' layout. */
+#include "../arch/minimaxh3/minimaxh3.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -9817,4 +9819,105 @@ TEST(krea2_rebalance_scales_each_tap_and_is_off_without_the_option) {
                 CHECK_EQ(tap, 12);
             }
         }
+}
+
+/* ==================================================================== MiniMax-H3 keyframes
+ * A step's rows with keyframes: the prompt's text rows (their own places on the time axis), each
+ * keyframe's latent frame at n_text + 5/3 x its anchor frame on the video's grid, the soundtrack,
+ * the prompt's pictures' rows (their own places), the video. Without keyframes the layout is the
+ * one before them, row for row. */
+TEST(minimaxh3_keyframes_lay_out_text_keyframes_soundtrack_pictures_video) {
+    (void)&minimaxh3::step;          /* included for its layout and probe */
+    (void)&minimaxh3::declare;
+    (void)&minimaxh3::decode_rows;
+    RadVideoGeom g{};
+    g.n_text = 40;
+    g.frames = 124;
+    g.lat_frames = 37;
+    g.lat_h = 48;
+    g.lat_w = 84;
+    g.n_audio = 207;
+    const int64_t ppf = 24 * 42, video = 37 * ppf, audio = 2 * 207;
+    /* Without keyframes: text 0..39, the soundtrack, the video. */
+    const int64_t r0 = minimaxh3::positions(&g, nullptr, 0);
+    CHECK_EQ(r0, (int64_t)40 + audio + video);
+    std::vector<float> p0((size_t)(3 * r0));
+    REQUIRE_EQ(minimaxh3::positions(&g, p0.data(), r0), r0);
+    for (int64_t i = 0; i < 40; ++i) CHECK_EQ(p0[(size_t)i], (float)i);
+    CHECK_EQ(p0[40], 40.0f);                               /* the soundtrack's first latent */
+    CHECK_EQ(p0[(size_t)(40 + audio)], 40.0f);             /* the video's first frame */
+
+    /* "<Picture 1>: " [5, 15) "<Picture 2>: " [20, 30) prompt: 20 text rows, 20 picture rows. */
+    g.n_keyframes = 2;
+    g.keyframe_frame[0] = 0;
+    g.keyframe_frame[1] = 123;
+    g.keyframe_tok[0] = 5;
+    g.keyframe_ntok[0] = 10;
+    g.keyframe_tok[1] = 20;
+    g.keyframe_ntok[1] = 10;
+    const int64_t R = minimaxh3::positions(&g, nullptr, 0);
+    CHECK_EQ(R, r0 + 2 * ppf);
+    std::vector<float> p((size_t)(3 * R));
+    REQUIRE_EQ(minimaxh3::positions(&g, p.data(), R), R);
+    const float* T = p.data();
+    const float* Hh = p.data() + R;
+    const float* Ww = p.data() + 2 * R;
+    const int text[20] = { 0, 1, 2, 3, 4, 15, 16, 17, 18, 19, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39 };
+    for (int i = 0; i < 20; ++i) CHECK_EQ(T[i], (float)text[i]);
+    /* the first keyframe at 40, the last at 40 + 5/3 * 123, both on the video's grid */
+    CHECK_EQ(T[20], 40.0f);
+    CHECK_EQ(T[20 + ppf], (float)(40.0 + 5.0 / 3.0 * 123.0));
+    const int64_t vrow = 20 + 2 * ppf + audio + 20;
+    for (int64_t q = 0; q < ppf; ++q) {
+        CHECK_EQ(Hh[20 + q], Hh[vrow + q]);
+        CHECK_EQ(Ww[20 + q], Ww[vrow + q]);
+        CHECK_EQ(Hh[20 + ppf + q], Hh[vrow + q]);
+    }
+    /* the soundtrack and the video start at n_text, as without keyframes */
+    CHECK_EQ(T[20 + 2 * ppf], 40.0f);
+    CHECK_EQ(Ww[20 + 2 * ppf], p0[(size_t)(r0 * 2 + 40)]);
+    for (int i = 0; i < 20; ++i)
+        CHECK_EQ(T[20 + 2 * ppf + audio + i], (float)(i < 10 ? 5 + i : 10 + i));
+    CHECK_EQ(T[vrow], 40.0f);
+    for (int64_t q = 0; q < video; ++q) {
+        CHECK_EQ(T[vrow + q], p0[(size_t)(40 + audio + q)]);
+        CHECK_EQ(Hh[vrow + q], p0[(size_t)(r0 + 40 + audio + q)]);
+    }
+
+    /* A picture run past the prompt, overlapping runs, or a prompt of nothing but pictures are
+     * refused. */
+    RadVideoGeom bad = g;
+    bad.keyframe_tok[1] = 35;
+    CHECK_EQ(minimaxh3::positions(&bad, nullptr, 0), (int64_t)RAD_E_INVAL);
+    bad = g;
+    bad.keyframe_tok[1] = 10;
+    CHECK_EQ(minimaxh3::positions(&bad, nullptr, 0), (int64_t)RAD_E_INVAL);
+    bad = g;
+    bad.n_text = 20;
+    bad.keyframe_tok[0] = 0;
+    bad.keyframe_tok[1] = 10;
+    CHECK_EQ(minimaxh3::positions(&bad, nullptr, 0), (int64_t)RAD_E_INVAL);
+}
+
+/* The probe asks for an encoder pass, the longer prompt and a frame of patches a keyframe only for
+ * a container converted with minimaxh3.keyframes=1 that carries a vision tower, and never for the
+ * step-distilled release. */
+TEST(minimaxh3_probe_sizes_keyframes_only_for_a_keyframe_container) {
+    RadModelMeta base{};
+    base.arch_id = "minimaxh3";
+    MetaKV mk(base);
+    RadArchProbe p{};
+    REQUIRE_EQ(minimaxh3::probe(mk.meta(), &p), RAD_OK);
+    CHECK_EQ(p.gen_patches, (int64_t)0);
+    const int64_t rows = p.gen_rows;
+    mk.set("minimaxh3.keyframes", "1").set("vision_config.depth", "27");
+    RadArchProbe q{};
+    REQUIRE_EQ(minimaxh3::probe(mk.meta(), &q), RAD_OK);
+    CHECK_EQ(q.gen_patches, (int64_t)2 * 1344 * 768 / 256);
+    CHECK_EQ(q.gen_rows, rows + (minimaxh3::kMaxKfText - minimaxh3::kMaxText) +
+                             2 * (1344 / 32) * (768 / 32));
+    mk.set("fastvideo_inference.attention_backend", "VIDEO_SPARSE_ATTN_H3");
+    RadArchProbe v{};
+    REQUIRE_EQ(minimaxh3::probe(mk.meta(), &v), RAD_OK);
+    CHECK_EQ(v.gen_patches, (int64_t)0);
 }

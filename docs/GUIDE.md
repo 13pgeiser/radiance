@@ -2952,7 +2952,8 @@ curl -s http://localhost:8000/v1/videos/video_.../content -o fox.mp4
 ```
 
 - **`prompt`** is read as written, with no template; MiniMax-H3 was trained on long structured
-  descriptions (a shot, its soundscape, its music), which follow it best. At most 2048 tokens.
+  descriptions (a shot, its soundscape, its music), which follow it best. At most 2048 tokens
+  (4096 on a keyframe container, whose pictures count in the prompt; below).
 - **`seconds`** is rounded up to the model's length steps (17 frames, 0.71 s, at 24 frames a
   second): 5.17 to 14.4 seconds, 5.17 by default. The video object's `seconds` is what is made.
 - **`size`** is the frame's `WIDTHxHEIGHT`: both sides multiples of 32 from 256, at most
@@ -2964,14 +2965,32 @@ curl -s http://localhost:8000/v1/videos/video_.../content -o fox.mp4
   evaluations, by default; at most 65). The model is guidance-distilled, so there is no guidance
   scale and no negative prompt. A step-distilled release (FastH3, below) runs only the schedule it
   was trained on: 9 grid points, and any other count is refused with a 400.
-- Only text is read: `input_reference` and non-empty `conditions` are refused, as is a `task`
-  other than `t2va`. Fields are JSON or a multipart form (OpenAI's clients send the form).
+- Only text is read, unless the container carries keyframes (below): `input_reference`,
+  `last_reference` and non-empty `conditions` are refused, as is a `task` other than `t2va`. Fields
+  are JSON or a multipart form (OpenAI's clients send the form).
 
 **FastH3.** FastVideo's FastH3 8-Step V2 (`FastVideo/FastVideo-FastH3-8-Step-V2`) is the same model
 distilled to eight steps with video sparse attention; it is converted with the same recipe, its text
 encoder and decoders taken from a MiniMax-H3 container (`data/recipes/minimax-h3-fp8.recipe` says
 how), served the same way and named `fastvideo-fasth3-8-step-v2`. Its card notes that difficult
 motion, fine detail and some audio may fall below the base model's; it serves text to video only.
+
+**First and last frame.** A container converted with `--set minimaxh3.keyframes=1` also carries
+Qwen3-VL's vision tower and the video VAE's encoder (the recipe says how, appending to an existing
+container), and anchors pictures as ComfyUI's MiniMaxH3ImageToVideo does: **`input_reference`** is
+the first frame, stretched onto `size`, and **`last_reference`** the last, cropped to cover it (both
+Lanczos; a file in the form, or a data: URL in JSON), either or both. Each is shown to the text
+encoder before the prompt as `<Picture 1>: ` and its picture, encoded by the VAE (256-pixel tiles,
+blended), lightly noised (0.999 : 0.001, from the request's seed) and laid on the video's grid at
+its frame's time, held fixed while the video is denoised. `task` is then `fl2va` (`i2va` is taken
+too). The server needs its encoder pass, which it sizes for both pictures by itself unless
+`--mm-max-patches 0` turns it off (then the pictures are refused). With `latent_upscale` each side
+of the small size must stay at least 256 pixels. FastH3 does not take keyframes.
+
+```sh
+curl -s http://localhost:8000/v1/videos -F 'prompt=the fox turns and runs into the trees' \
+  -F 'size=768x512' -F 'seconds=5' -F 'input_reference=@first.png' -F 'last_reference=@last.png'
+```
 
 **Latent upscaling.** A container that carries LBH-123-AI's latent upscaler
 (`LBH-123-AI/Minimax_h3_latent_Upscaler`, Apache-2.0; the recipe says how to add it to a container,
