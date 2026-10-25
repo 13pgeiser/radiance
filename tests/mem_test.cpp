@@ -1101,6 +1101,35 @@ TEST(kv_window_snapshot_only_where_a_hit_resumes_from_it) {
         CHECK_OK(kv.configure(g, cfg, p.kv()));
         CHECK(!kv.has_window_snapshot());
         CHECK_EQ(kv.checkpoint_bytes(), 0ll);
+        CHECK(!kv.drafter_window_snapshot());
+    }
+    {   /* the same, where the engine saves behind the drafter's context pass: the drafter's window
+         * rides in the snapshot, every page of it */
+        std::vector<KVGroupInfo> g = hybrid_groups(/*with_linear=*/false);
+        w.drafter = true;
+        g.push_back(w);
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg));
+        KVManager kv;
+        kv.set_drafter_window_snapshot(true);
+        CHECK_OK(kv.configure(g, cfg, p.kv()));
+        CHECK(kv.has_window_snapshot());
+        CHECK(kv.drafter_window_snapshot());
+        const KVGroupPlan* d = kv.plan((int32_t)g.size() - 1);
+        REQUIRE(d && d->win_snap && d->drafter);
+        CHECK_EQ(kv.checkpoint_bytes(), d->window_blocks * d->bytes_per_block);
+    }
+    {   /* beside linear state the flag changes nothing: a hit there re-prefills the window */
+        std::vector<KVGroupInfo> g = hybrid_groups();
+        w.drafter = true;
+        g.push_back(w);
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg));
+        KVManager kv;
+        kv.set_drafter_window_snapshot(true);
+        CHECK_OK(kv.configure(g, cfg, p.kv()));
+        CHECK(!kv.has_window_snapshot());
+        CHECK(!kv.drafter_window_snapshot());
     }
 }
 

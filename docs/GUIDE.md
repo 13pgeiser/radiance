@@ -1164,10 +1164,15 @@ head inside the target checkpoint, which needs no flag. `radiance --draft-model`
 says so. Measure speculation by step time, not tokens per second.
 
 A drafter with a sliding window over its own cache (DFlash2) keeps that cache outside the prefix
-cache, so after a prefix hit it cannot draft until its window has slid past the hit, which on a
-chat's follow-up turn is most of the reply. Such a hit is therefore ended one drafter window before
-the end of the prompt, at a checkpoint, and the window is recomputed; the reply is the same. A hit
-whose nearest checkpoint below that point would give back more than two windows is kept whole.
+cache. Where a hit resumes from a window snapshot (a model whose sliding layers the cache does not
+index and that keeps no linear state, as the Gemma 4 31B under gemma4_bf16; the 26B-A4B declares
+its sliding layers full and takes no snapshot), the snapshot carries the drafter's window with the
+trunk's, so the hit leaves it whole and it drafts from the first decoded token. Elsewhere (a
+model with linear state, as Qwen3.8), after a prefix hit it could not draft until its window had
+slid past the hit, which on a chat's follow-up turn is most of the reply. Such a hit is therefore
+ended one drafter window before the end of the prompt, at a checkpoint, and the window is
+recomputed; the reply is the same. A hit whose nearest checkpoint below that point would give back
+more than two windows is kept whole. The startup line `draft floor` says which applies;
 `radiance:draft_refills_total` counts the hits ended early and `radiance:draft_refill_tokens_total`
 the tokens recomputed.
 
@@ -1830,7 +1835,7 @@ by 0.002-0.003 nats.
 | `--deterministic` | off | pin placement to the loader's plan, so the resident set cannot change under the heat engine |
 | `--checkpoint-interval N` | 2048 | linear-attention state checkpoint interval, in tokens |
 | `--prefill-span N` | 1 | checkpoint intervals one step may carry of a prefill alone in its step, from the prompt's second interval on; needs `--max-num-batched-tokens` of N intervals. Every other step is planned at the budget less the extra intervals, and the checkpoints inside a span are not written (§4.5) |
-| `--checkpoint-slots N` | auto | linear-state (hybrid) or sliding-window snapshots the server may hold at once, in total, not per sequence. They live in pinned host memory, allocated at startup: one slot is a snapshot of every rank's shard (113 MB on Flash-Next at `--tp 2`, 144 MiB on Qwen3.8-27B; on Gemma 4 31B the 1024-token window of every sliding layer, 406 MiB at `--tp 2`). `auto` gives each of `--max-num-seqs` what `--checkpoint-policy` keeps for a `--max-model-len` session plus one (10 at 200K tokens under geometric backoff), within an eighth of host memory and what the host can pin; the startup line and the report say what it chose and why (§4.8). A full store retires its least recently used snapshot. A count is taken as given: a store the host memory cannot hold or pin stops the start, and a table placed in host memory leaves room for it; `0` serves with none, every prefix hit then prefilling from the start |
+| `--checkpoint-slots N` | auto | linear-state (hybrid) or sliding-window snapshots the server may hold at once, in total, not per sequence. They live in pinned host memory, allocated at startup: one slot is a snapshot of every rank's shard (113 MB on Flash-Next at `--tp 2`, 144 MiB on Qwen3.8-27B; on Gemma 4 31B the 1024-token window of every sliding layer, 406 MiB, and with its DFlash2 drafter that drafter's 2048-token window too, 487 MiB). `auto` gives each of `--max-num-seqs` what `--checkpoint-policy` keeps for a `--max-model-len` session plus one (10 at 200K tokens under geometric backoff), within an eighth of host memory and what the host can pin; the startup line and the report say what it chose and why (§4.8). A full store retires its least recently used snapshot. A count is taken as given: a store the host memory cannot hold or pin stops the start, and a table placed in host memory leaves room for it; `0` serves with none, every prefix hit then prefilling from the start |
 | `--checkpoint-policy NAME` | geometric-backoff | also `tip-only`, `keep-all` |
 | `--no-prefix-cache` | prefix cache on | disable prefix caching |
 

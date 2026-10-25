@@ -271,8 +271,9 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
     for (const auto& p : plans_) has_state = has_state || p.stateful();
     for (size_t i = 1; i < plans_.size(); ++i) {
         KVGroupPlan& p = plans_[i];
+        p.drafter = groups[i].drafter;
         p.win_snap = !has_state && p.kind == RAD_KV_WINDOW && p.window_blocks > 0 &&
-                     !p.runtime_win && !groups[i].drafter;
+                     !p.runtime_win && (!groups[i].drafter || snap_drafter_);
         if (p.win_snap && !p.zero && p.n_layers > 0)
             window_ck_bytes_ += p.window_blocks * p.bytes_per_block;
     }

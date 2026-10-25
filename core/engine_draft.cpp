@@ -500,6 +500,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
      * drafter will need, and skipping would leave a permanent hole in its cache. */
     if (const RadBatch* cb = sched_.block_context(step)) RAD_TRY(block_pass(cb, "context", step));
+    /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
+     * and before the query pass and the step issued ahead (save_checkpoints). */
+    if (drafter_snap_) RAD_TRY(save_checkpoints());
     if (n <= 0) return RAD_OK;
     const RadBatch* qb = sched_.block_query(step);
     if (!qb) return RAD_OK;
@@ -545,11 +548,22 @@ int Engine::finish_block_drafter(const StepOut& so) {
         for (int j = 0; j < steps; ++j)
             draft_out_[(size_t)i * (size_t)steps + (size_t)j] = S.tok[1 + j];
     }
+    /* -v: what each block pass proposed, a line a sequence, so two runs can be compared draft by
+     * draft where acceptance alone cannot tell them apart (a drafter whose context is wrong still
+     * drafts, and its rejected drafts change no token). */
+    const bool show = (int)log_level() >= (int)Log::Debug;
     for (int i = 0; i < block_rows_; ++i) {
+        const int32_t* d = &draft_out_[(size_t)i * (size_t)steps];
+        if (show) {
+            std::string t;
+            for (int j = 0; j < steps; ++j) t += fmt(" %d", (int)d[j]);
+            RAD_DEBUG("drafter '%s': sequence %llu proposes%s", drafter_.name,
+                      (unsigned long long)block_row_[(size_t)i].seq, t.c_str());
+        }
         /* As in finish_serial_drafter: the step issued ahead only carries a request whose answer
          * is fixed (Scheduler::step_next_locked), so this agrees with the count it verifies. */
         if (!r0.sampler.allows_speculation(block_row_[(size_t)i].seq)) continue;
-        sched_.set_draft(block_row_[(size_t)i].seq, &draft_out_[(size_t)i * (size_t)steps], steps);
+        sched_.set_draft(block_row_[(size_t)i].seq, d, steps);
     }
     return RAD_OK;
 }

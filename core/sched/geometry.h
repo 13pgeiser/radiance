@@ -69,6 +69,11 @@ struct ChunkGeometry {
  * (RadBuildCtx::max_mixed_tok) and the scheduler plans by it, so the two agree. */
 int64_t prefill_shared_tok(const Config& cfg);
 
+/* ChunkGeometry::window_ckpt from the program and the configuration alone, without resolving or
+ * reporting the geometry: a trunk's sliding window, no linear state, a prefix cache and an
+ * interval. Bring-up asks it before the geometry is resolved (Engine::drafter_window_snap). */
+bool window_snapshots(const Program& prog, const Config& cfg);
+
 /* Resolve the geometry from the declared program and the operator's budgets.
  *
  * Returns RAD_E_INVAL when cfg.max_tok is too small (the required number is in

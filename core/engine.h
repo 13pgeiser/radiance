@@ -438,6 +438,18 @@ private:
      * after the commit, so the step can be issued ahead. */
     bool block_drafting() const;
     int  block_pass(const RadBatch* db, const char* what, int step);
+    /* A program's block drafter rides its window in the window snapshot: it stores its context
+     * in the context pass right behind the trunk step, and the snapshot is saved after that. Only
+     * where the trunk's window is snapshotted at all (window_snapshots): a full-attention trunk
+     * takes no snapshot for a drafter's window alone. */
+    bool drafter_window_snap(const Program& p) const {
+        return cfg_.n_spec > 0 && p.drafter.kind == RAD_DRAFT_BLOCK && p.drafter.depth > 0 &&
+               window_snapshots(p, cfg_);
+    }
+    /* The drafter's window rides in the window snapshot (KVManager::drafter_window_snapshot), so
+     * the checkpoint save waits for its context pass (save_checkpoints). */
+    bool drafter_snap_ = false;
+    int  save_checkpoints();
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short

@@ -310,8 +310,8 @@ TEST(chunk_geometry_rounds_the_checkpoint_interval_up_to_a_legal_chunk) {
 }
 
 /* A model with no linear state checkpoints only for a trunk window: the snapshot of the window
- * behind a prompt's tail is what a prefix hit resumes from. A drafter's own window is recomputed
- * by draft refill, so it takes no checkpoint and leaves the hit at any block. */
+ * behind a prompt's tail is what a prefix hit resumes from. A drafter's own window alone takes no
+ * checkpoint and leaves the hit at any block: draft refill recomputes it. */
 TEST(chunk_geometry_snapshots_a_trunk_window_and_not_a_drafters) {
     for (int drafter = 0; drafter < 2; ++drafter) {
         Program prog;
@@ -339,6 +339,12 @@ TEST(chunk_geometry_snapshots_a_trunk_window_and_not_a_drafters) {
         CHECK_OK(chunk_geometry_resolve(prog, cfg, &g));
         CHECK_EQ(g.checkpoint_interval, drafter ? 0ll : 256ll);
         CHECK(g.window_ckpt == !drafter);
+        /* Bring-up asks the same before the geometry is resolved (window_snapshots), and puts a
+         * block drafter's window in the snapshot only where it answers yes: a full-attention
+         * trunk takes no snapshot for its drafter's window alone. */
+        CHECK(window_snapshots(prog, cfg) == g.window_ckpt);
+        cfg.prefix_cache = false;
+        CHECK(!window_snapshots(prog, cfg));
     }
 }
 
@@ -1579,6 +1585,51 @@ TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
     CHECK_EQ(r.m.draft_refills, (int64_t)0);
     CHECK_EQ(r.m.linear_cached_tokens, (int64_t)2048);
     CHECK_EQ(r.rows, 0);
+}
+
+/* A Gemma-like model: a full-attention trunk with a sliding window and no linear state, so a hit
+ * resumes from the window snapshot taken at an earlier prompt's tail (ChunkGeometry::window_ckpt),
+ * and a windowed block drafter. When that snapshot carries the trunk's window only, draft refill
+ * cannot cut the hit (no snapshot a window back), the whole hit stands and the drafter waits for
+ * its window; when it carries the drafter's window too (a block drafter on the card's driver,
+ * KVManager::set_drafter_window_snapshot), there is no hole, no refill, and the drafter drafts from
+ * the first decode. */
+TEST(a_prefix_hit_whose_window_snapshot_carries_the_drafters_window_drafts_at_once) {
+    for (int with_drafter = 0; with_drafter < 2; ++with_drafter) {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.n_spec = 7;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.window = 512;
+        KVGroupInfo w;
+        w.name = "draft";
+        w.decl.kind = RAD_KV_WINDOW;
+        w.decl.window = 512;
+        w.block_size = 16;
+        f.prog.kv_groups.push_back(w);
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+        const int32_t swa = 1, draft = 2;
+        f.kv.snap = with_drafter ? std::vector<int32_t>{ swa, draft } : std::vector<int32_t>{ swa };
+        f.pc.groups = { 0 };
+        f.pc.ckpt_lo = 2048;          /* the earlier prompt's tail snapshot, none below it */
+        CHECK_OK(f.start());
+        CHECK(f.sch.geometry().window_ckpt);
+        f.pc.seed(2048); f.pc.lin = 2048; f.pc.src = 3;
+        const uint64_t a = f.submit(2200, 64);
+        Scheduler::BlockRow rows[4];
+        int n_rows = -1;
+        for (int st = 0; st < 40; ++st) {
+            CHECK(f.sch.step() != nullptr);
+            if (st == 0) CHECK_EQ(f.sch.find(a)->n_computed, (int64_t)2048);
+            f.commit_plain(11);
+            const int n = f.sch.block_begin(8, 7, 512, 99, rows, 4);
+            f.sch.block_end();
+            if (!f.sch.find(a)->output.empty()) { n_rows = n; break; }
+        }
+        CHECK_EQ(f.sch.metrics().draft_refills, (int64_t)0);
+        CHECK_EQ(n_rows, with_drafter ? 1 : 0);
+    }
 }
 
 /* z-lab's DFlash on the Gemma 4 31B: a full-attention block drafter (no window), whose own group the

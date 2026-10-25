@@ -640,46 +640,11 @@ int Engine::step_loop() {
             return fail_loop(st);
         }
 
-        /* Snapshot after the step that produced the state: the chunker ended this chunk at the
-         * checkpoint position, so copy 0 holds exactly that state. The copy to the host slot is
-         * issued before collect_step's readback and before any step issued ahead, which orders the
-         * next write of the state after it. Under the scheduler's lock, as the restore. */
-        bool any_save = false;
-        for (const StepEntry& e : plan.e)
-            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) { any_save = true; break; }
-        if (any_save) {
-            const int ss = sched_.locked([&]() -> int {
-                for (const StepEntry& e : plan.e) {
-                    if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
-                    if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
-                    /* The window behind the checkpoint position. The chunk ending there still
-                     * holds it, so a miss is a broken invariant; skipping would commit a slot
-                     * holding another sequence's pages. */
-                    if (ranks_[0]->kv.has_window_snapshot() &&
-                        !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
-                                                   &ckpt_win_)) {
-                        RAD_ERR("sequence %llu: the window behind checkpoint %d is not held",
-                                (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1));
-                        return RAD_E_STATE;
-                    }
-                    for (auto& rk : ranks_) {
-                        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                        const int s = rk->kv.checkpoint_save(ckpt_slots_.data(),
-                                                             (int)ckpt_slots_.size(),
-                                                             e.ckpt_slot, rk->ctx.stream(),
-                                                             &ckpt_win_);
-                        if (s < 0) {
-                            RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
-                                    "%d: %s", rk->index, (unsigned long long)e.seq,
-                                    (int)e.ckpt_slot, rad_strerror(s));
-                            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-                            return s;
-                        }
-                    }
-                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-                }
-                return RAD_OK;
-            });
+        /* Snapshot after the step that produced the state (save_checkpoints). Where a block
+         * drafter's window rides in the snapshot, its context pass must store the step's rows
+         * first, so the card's driver saves right behind that pass instead. */
+        if (!(block_drafting() && drafter_snap_)) {
+            const int ss = save_checkpoints();
             if (ss < 0) return fail_loop(ss);
         }
 
@@ -869,6 +834,55 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
         }
         const float* row = pooled_host_ + (int64_t)i * pooled_dim_;
         server::sink_embedding(e.req->sink, row, pooled_dim_);
+    }
+    return RAD_OK;
+}
+
+/* Snapshot after the step that produced the state: the chunker ended this chunk at the checkpoint
+ * position, so copy 0 holds exactly that state. The copy to the host slot is issued before
+ * collect_step's readback and before any step issued ahead, which orders the next write of the
+ * state after it. Under the scheduler's lock, as the restore. A block drafter's window in the
+ * snapshot (drafter_snap_) is saved behind the drafter's context pass (issue_block_drafter),
+ * which writes only the drafter's groups. */
+int Engine::save_checkpoints() {
+    const StepPlan& plan = sched_.plan();
+    bool any_save = false;
+    for (const StepEntry& e : plan.e)
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) { any_save = true; break; }
+    if (any_save) {
+        const int ss = sched_.locked([&]() -> int {
+            for (const StepEntry& e : plan.e) {
+                if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
+                if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
+                /* The window behind the checkpoint position. The chunk ending there still
+                 * holds it, so a miss is a broken invariant; skipping would commit a slot
+                 * holding another sequence's pages. */
+                if (ranks_[0]->kv.has_window_snapshot() &&
+                    !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
+                                               &ckpt_win_)) {
+                    RAD_ERR("sequence %llu: the window behind checkpoint %d is not held",
+                            (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1));
+                    return RAD_E_STATE;
+                }
+                for (auto& rk : ranks_) {
+                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                    const int s = rk->kv.checkpoint_save(ckpt_slots_.data(),
+                                                         (int)ckpt_slots_.size(),
+                                                         e.ckpt_slot, rk->ctx.stream(),
+                                                         &ckpt_win_);
+                    if (s < 0) {
+                        RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
+                                "%d: %s", rk->index, (unsigned long long)e.seq,
+                                (int)e.ckpt_slot, rad_strerror(s));
+                        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                        return s;
+                    }
+                }
+                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            }
+            return RAD_OK;
+        });
+        if (ss < 0) return ss;
     }
     return RAD_OK;
 }

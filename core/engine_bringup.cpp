@@ -1586,6 +1586,7 @@ int Engine::plan() {
              * memory, and the real pool does not exist yet. */
             KVManager probe;
             host_arenas += arena_host_bytes(r->program);
+            probe.set_drafter_window_snapshot(drafter_window_snap(r->program));
             if (declare_ring_windows(probe, r->program) == RAD_OK &&
                 probe.plan_groups(r->program.kv_groups, cfg_) == RAD_OK) {
                 ck_slot += probe.checkpoint_bytes();
@@ -1723,6 +1724,7 @@ int Engine::plan() {
              * its carve). */
             for (size_t i = 0; i < ranks_.size(); ++i) {
                 probes[i] = std::make_unique<KVManager>();
+                probes[i]->set_drafter_window_snapshot(drafter_window_snap(ranks_[i]->program));
                 if (declare_ring_windows(*probes[i], ranks_[i]->program) != RAD_OK ||
                     probes[i]->plan_groups(ranks_[i]->program.kv_groups, cfg_) != RAD_OK) {
                     kept = fmt("rank %d's KV groups did not plan", ranks_[i]->index);
@@ -3063,7 +3065,9 @@ int Engine::configure_kv() {
         auto& r = ranks_[i];
         LogRank lr(r->index);
         RAD_TRY(declare_ring_windows(r->kv, r->program));
+        r->kv.set_drafter_window_snapshot(drafter_window_snap(r->program));
         RAD_TRY(r->kv.plan_groups(r->program.kv_groups, cfg_));
+        if (i == 0) drafter_snap_ = r->kv.drafter_window_snapshot();
         const int64_t t = r->kv.paged_tokens(r->pools.kv().avail());
         /* A rank plan() re-sized for the common token count must page at least that count (same
          * plan, same bytes); anything less is a broken invariant. */
@@ -3112,7 +3116,8 @@ int Engine::configure_kv() {
             shard_off[i] = slot;
             slot += ranks_[i]->kv.checkpoint_bytes();
         }
-        /* A slot holds linear state or a trunk's window, never both (KVGroupPlan::win_snap). */
+        /* A slot holds linear state or a trunk's window, with a block drafter's beside it, never
+         * both (KVGroupPlan::win_snap). */
         const char* what = ranks_[0]->kv.has_window_snapshot() ? "sliding-window" : "linear-state";
         const bool sized_auto = cfg_.checkpoint_slots < 0;
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what));
