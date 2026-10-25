@@ -344,10 +344,12 @@ private:
      * string because RadDrafterDecl::name points into the Program. */
     RadDrafterDecl       drafter_{};
     std::string          drafter_name_;
-    /* The block drafter's shorter block (rad_drafter_short_block), 0 when it has none or
-     * --draft-short-from is 0. */
+    /* The block drafter's shorter block (rad_drafter_short_block), 0 when it has none or will not
+     * run it (--draft-short-from 0, or auto for a chain). */
     int64_t              drafter_short_ = 0;
     bool                 short_on_ = false;     /* the short block runs now (block_shape) */
+    /* --draft-short-from resolved at bring-up (auto: 0 for a chain, 2 for a tree). */
+    int64_t              short_from_ = 0;
 
     /* Serial driver (spec §10): `depth` dependent passes after the step commits, each embedding
      * the previous proposal. MTP, EAGLE and Medusa-serial have this shape. */
@@ -455,7 +457,8 @@ private:
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short
-     * block once --draft-short-from sequences decode, back to its own only two below. */
+     * block once --draft-short-from sequences decode, back to its own two below or at one sequence
+     * (Scheduler::short_block_on). */
     void block_shape(int* block, int* steps);
     /* Handed from issue_block_drafter to finish_block_drafter and issue_ahead: the drafting rows,
      * in the query pass's order, and how many there are (0 when no query pass ran). */

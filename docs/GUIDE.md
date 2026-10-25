@@ -1204,10 +1204,17 @@ and on every other model; the startup report's `chained launches` row says which
 every drafting sequence, whatever each one verifies. At one sequence a long block pays; at many, its
 drafter rows and its weaker first positions cost more than the extra drafts bring. A drafter that also
 serves a shorter block declares it (PLUGIN.md §11); DFlash2 declares a block of 4 (3 drafts) wherever its
-own is longer, on `qwen35_fp8` and `gemma3`. With `--draft-short-from N` the engine runs that short block
-once N sequences decoded in the step just run, and the drafter's own block again only once the count
-falls two below N, so a load wavering at N does not change the pass shape every step. `0`, the default,
-never switches. Startup names what it will run:
+own is longer, on `qwen35_fp8` and `gemma3`, and the Gemma 4 31B's block-16 DFlash2 drafter, as a tree of
+15 nodes, a block of 8 (a 7-node tree over it). With `--draft-short-from N` the engine runs that short block
+once N sequences decoded in the step just run, and the drafter's own block again once the count
+falls two below N or to one sequence, where the long block pays. From N of 3 on, a load wavering at
+N does not change the pass shape every step; at 2, a load between one and two sequences does, which
+costs only the other shape's pass. `0` never
+switches. `auto`, the default, never switches a chain and switches a tree drafter (`RADIANCE_DRAFT_TREE`)
+from 2: a tree's nodes are verify rows every drafting sequence pays for, which a wide tree's extra nodes
+repay at one sequence and not at many; it switches back at one decoding sequence. At the short block the
+drafter grows a tree of its own over the shorter pass, at most `block - 1` nodes. Startup names what it
+will run:
 
 ```
 speculation: from 16 decoding sequences on, 'dflash2' runs its short block of 4 row(s), 3 token(s)
@@ -1850,7 +1857,7 @@ by 0.002-0.003 nats.
 |---|---|---|
 | `--num-speculative-tokens N` | auto | speculative window; 0 disables. The ceiling under `--draft-window adaptive` |
 | `--draft-window MODE` | fixed | `fixed` drafts N every step; `adaptive` follows each sequence's acceptance and the measured step cost, serial draft heads only (§4.6) |
-| `--draft-short-from N` | 0 | a block drafter that declares a shorter block runs it from N decoding sequences on, its own block again two below; 0 never (§4.6) |
+| `--draft-short-from N` | auto | a block drafter that declares a shorter block runs it from N decoding sequences on, its own block again two below or at one sequence; 0 never; auto never for a chain and 2 for a tree drafter, which then verifies the short block's nodes (§4.6) |
 | `--draft-coupling MODE` | off | `on`: a linear MTP drafter with a 2-bit candidate head (Qwen3.8-Flash-Next) samples each proposal from its reranked top-8 and the sampler maximally couples the target's draw to it. The output distribution is unchanged and a fixed seed yields other tokens than `off`. The head's law is taken at temperature 1, so it pays at high request temperatures and costs at low ones: on Flash-Next TP2 at 2x R9700, tokens per decode step +18% at temperature 1.0 and c1, +11% at 0.7 and c4, -4% at 0.3. Greedy rows are unchanged; any other drafter is refused at startup |
 | `--draft-model PATH` | | not implemented: merge the drafter at convert time |
 

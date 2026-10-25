@@ -523,9 +523,13 @@ void Engine::block_shape(int* block, int* steps) {
      * fewer proposals as rows. The load is the step just run's, which the next step, the one these
      * proposals are for, mostly repeats (Scheduler::short_block_on). */
     if (drafter_short_ <= 0) return;
-    short_on_ = Scheduler::short_block_on(short_on_, sched_.decoded_seqs(), cfg_.draft_short_from);
+    short_on_ = Scheduler::short_block_on(short_on_, sched_.decoded_seqs(), short_from_);
     if (short_on_) {
-        *steps -= *block - (int)drafter_short_;
+        /* A tree (rad_drafter_tree) grows a tree of its own over the shorter pass, at most its
+         * draft positions of nodes (DFlash2 attends across its block, so the short pass is not the
+         * full pass's prefix); the verify takes that many. */
+        if (tree_) *steps = std::min(*steps, (int)drafter_short_ - 1);
+        else       *steps -= *block - (int)drafter_short_;
         *block  = (int)drafter_short_;
     }
 }

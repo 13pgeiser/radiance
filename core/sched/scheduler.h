@@ -394,11 +394,14 @@ public:
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
     /* Whether a block drafter runs its short block (--draft-short-from `from`), given whether it
-     * ran it last step and this step's decoded_seqs(): on from `from`, off again only at two
-     * below, so a load wavering at the threshold does not switch the pass shape every step. */
+     * ran it last step and this step's decoded_seqs(): on from `from`, and off again two below or
+     * at one sequence below `from`, where the long block pays. Two below keeps a load wavering at
+     * a threshold of 3 or more from switching the pass shape every step. From 2 there is no such
+     * margin: a load between one and two sequences switches every step (block_shape reads it per
+     * step), and the one sequence left after an overlap runs the long block again. */
     static bool short_block_on(bool was_on, int64_t decoded, int64_t from) {
         if (decoded >= from) return true;
-        if (decoded + 2 <= from) return false;
+        if (decoded <= 1 || decoded + 2 <= from) return false;
         return was_on;
     }
     const RadBatch* block_context(int step);

@@ -2018,11 +2018,14 @@ int Builder::drafter_short_block(int64_t block) {
     }
     const int64_t full = prog_.drafter.block > 0 ? prog_.drafter.block : prog_.drafter.depth + 1;
     const int64_t lead = full - prog_.drafter.depth;     /* rows ahead of the proposing ones */
-    if (block >= full || block - lead < 1) {
+    /* A tree (rad_drafter_tree, declared first) grows a tree of its own over the shorter pass, up
+     * to block - 1 nodes whatever its own node count, so it needs only two rows. */
+    if (prog_.drafter_tree ? (block < 2 || block >= full) : (block >= full || block - lead < 1)) {
         err(RAD_E_INVAL, "drafter_short_block '%s': %lld rows. The short block must be shorter "
-                         "than the drafter's own (%lld) and still propose a token (more than %lld "
-                         "rows).", prog_.drafter_name.c_str(), (long long)block, (long long)full,
-            (long long)lead);
+                         "than the drafter's own (%lld) and still propose a token (%s %lld rows).",
+            prog_.drafter_name.c_str(), (long long)block, (long long)full,
+            prog_.drafter_tree ? "at least" : "more than",
+            (long long)(prog_.drafter_tree ? 2 : lead));
         return RAD_E_INVAL;
     }
     prog_.drafter_short_block = block;

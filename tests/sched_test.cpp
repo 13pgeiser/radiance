@@ -1575,6 +1575,23 @@ TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
     CHECK_EQ(r.rows, 0);
 }
 
+/* The short block's switch (--draft-short-from): on from the threshold, off again two below, and
+ * off at one decoding sequence whatever the threshold, where the long block pays. From 2 (a tree's
+ * auto) a load of 2, 1, 1 runs it, then not; from 8, 8 then 7 keeps it and 6 drops it. */
+TEST(the_short_block_switches_off_at_one_sequence) {
+    bool on = false;
+    on = Scheduler::short_block_on(on, 2, 2); CHECK(on);
+    on = Scheduler::short_block_on(on, 1, 2); CHECK(!on);
+    on = Scheduler::short_block_on(on, 1, 2); CHECK(!on);
+    on = Scheduler::short_block_on(on, 0, 2); CHECK(!on);
+    on = Scheduler::short_block_on(false, 8, 8); CHECK(on);
+    on = Scheduler::short_block_on(on, 7, 8); CHECK(on);
+    on = Scheduler::short_block_on(on, 6, 8); CHECK(!on);
+    on = Scheduler::short_block_on(on, 7, 8); CHECK(!on);
+    CHECK(Scheduler::short_block_on(false, 1, 1));   /* from 1: every sequence runs it */
+    CHECK(!Scheduler::short_block_on(true, 0, 1));
+}
+
 TEST(no_prefix_hit_gives_nothing_back) {
     const RefillRun r = refill_run(1100, 0);
     CHECK_EQ(r.m.draft_refills, (int64_t)0);

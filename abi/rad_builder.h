@@ -762,11 +762,14 @@ int rad_chain_on(void);
 /* A block drafter that also serves a shorter block: the plugin declared its query pass at `block`
  * rows a sequence as well as at RadDrafterDecl::block, with the same anchor convention, so the
  * core may stage a step's block at either. The short block proposes
- * `block - (RadDrafterDecl::block - depth)` tokens. Called once, after rad_declare_drafter.
+ * `block - (RadDrafterDecl::block - depth)` tokens; a tree drafter's (rad_drafter_tree, declared
+ * first) a tree of its own over the shorter pass, at most `block - 1` nodes, which needs only that
+ * the short block be 2 rows or more. Called once, after rad_declare_drafter.
  *
  * The block is proposed whole, so its length is paid for by every drafting sequence whatever each
  * verifies: at one sequence a long block's extra drafts pay, at many its rows and its weaker first
- * positions cost more than they bring. The core picks per step (--draft-short-from). */
+ * positions cost more than they bring. The core picks per step (--draft-short-from; by default
+ * a tree's from two decoding sequences on, a chain's never). */
 /* ---- appended in ABI 27 (a block drafter's short block) */
 int rad_drafter_short_block(RadBuilder* b, int64_t block);
 

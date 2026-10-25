@@ -2003,6 +2003,15 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             dc.tree_temp = std::strtod(e, nullptr);
         if (!(dc.tree_temp > 0.0)) dc.tree_temp = 1.25;
         dw.parents = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
+        /* A block of 16 (the DBloom drafter): its 15-node tree's verify rows pay at one sequence
+         * and not at many, so the query pass is declared at half the block too, over which the
+         * drafter grows a 7-node tree of its own: the drafter's short block
+         * (rad_drafter_short_block), which the core runs from two decoding sequences on
+         * (--draft-short-from auto). A shorter block's tree verifies as few rows as that already. */
+        if (dc.block >= 16 && (dc.block & (dc.block - 1)) == 0) {
+            dc.short_block = 1;
+            dc.short_rows  = dc.block / 2;
+        }
     }
 
     /* The head copy comes from the tied table, under the block's own name; the recipe makes it
@@ -2035,6 +2044,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
     if (m.tree) {
         RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
+        if (m.df2.block_lo > 0) {
+            RAD_ARCH_TRY(rad_drafter_short_block(b, m.df2.block_lo));
+            rad_note(b, "DFlash2 drafter: a short block of %lld rows, a tree of %lld nodes over it",
+                     (long long)m.df2.block_lo, (long long)m.df2.sel_lo_nodes);
+        }
         rad_note(b, "DFlash2 drafter: a tree of %lld nodes a step (softmax temperature %.3g) over "
                     "the lattice of its %lld-row block, verified in %lld rows", (long long)nodes,
                  dc.tree_temp, (long long)dc.block, (long long)nodes + 1);

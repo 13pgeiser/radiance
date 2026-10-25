@@ -166,8 +166,9 @@ static const Flag g_flags[] = {
     "                                    with no draft head is unaffected -- auto resolves to 0." },
     { "--draft-window",       "MODE",   g_draft_window_help.c_str() },
     { "--draft-short-from",   "N",      "a block drafter that also serves a shorter block runs it\n"
-                                        "from N decoding sequences on (0 never, the default): the\n"
-                                        "long block pays at one sequence, the short one at many" },
+                                        "from N decoding sequences on (0 never): the long block pays\n"
+                                        "at one sequence, the short one at many. auto (the default):\n"
+                                        "never for a chain, from 2 for a tree drafter" },
     { "--draft-coupling",     "MODE",   "off (default) | on -- a linear MTP drafter samples each proposal\n"
     "                                    from its own shortlist and the sampler couples the target's draw\n"
     "                                    to it: more accepted drafts on sampled requests, the same output\n"
@@ -680,7 +681,11 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
-        else if (S("--draft-short-from"))      { if (!num(0, INT32_MAX, &c->draft_short_from)) return RAD_E_INVAL; }
+        else if (S("--draft-short-from")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!std::strcmp(v, "auto")) c->draft_short_from = -1;
+            else if (!parse_int(a.c_str(), v, 0, INT32_MAX, &c->draft_short_from)) return RAD_E_INVAL;
+        }
         else if (S("--draft-coupling")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if      (!std::strcmp(v, "off")) c->draft_coupling = false;
@@ -1128,7 +1133,8 @@ const ShowRow kShow[] = {
     { "--num-speculative-tokens", [](const Config& c) { return c.n_spec < 0 ? std::string("auto") : num(c.n_spec); } },
     { "--draft-window",       [](const Config& c) { return std::string(draft_window_name(c.draft_window)); } },
     { "--draft-short-from",   [](const Config& c) {
-          return c.draft_short_from > 0 ? num(c.draft_short_from) : std::string("0 (never)"); } },
+          return c.draft_short_from < 0 ? std::string("auto")
+               : c.draft_short_from > 0 ? num(c.draft_short_from) : std::string("0 (never)"); } },
     { "--draft-coupling",     [](const Config& c) { return onoff(c.draft_coupling); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },

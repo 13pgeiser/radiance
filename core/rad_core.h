@@ -921,8 +921,10 @@ struct Config {
     int     n_spec = -1;                /* --num-speculative-tokens; -1 = auto, 0 = off */
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
     /* A block drafter's short block (rad_drafter_short_block) from this many decoding sequences in
-     * the step just run; 0 never. Ignored without a drafter that declares one. */
-    int64_t draft_short_from = 0;       /* --draft-short-from */
+     * the step just run; 0 never. -1, auto: never for a chain, and from two for a tree
+     * (rad_drafter_tree), whose nodes are verify rows every drafting sequence pays for. Ignored
+     * without a drafter that declares a short block. */
+    int64_t draft_short_from = -1;      /* --draft-short-from */
 
     /* --draft-coupling off|on: a linear serial drafter samples its proposals and the sampler
      * applies the maximal coupling at the verify (RadBuildCtx::draft_coupling, abi/rad_spechub.h).

@@ -1361,7 +1361,14 @@ int Engine::declare() {
     drafter_name_  = p0.drafter_name;
     drafter_.name  = drafter_name_.c_str();
     if (cfg_.n_spec <= 0) drafter_ = RadDrafterDecl{};
-    drafter_short_ = drafter_.kind == RAD_DRAFT_BLOCK && cfg_.draft_short_from > 0
+    /* A tree drafter (rad_drafter_tree): its parents plane rides with the proposal. */
+    tree_         = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && p0.drafter_tree;
+    tree_parents_ = tree_ ? p0.drafter_parents : 0;
+    /* --draft-short-from auto: a chain keeps its own block, a tree runs its short block from two
+     * decoding sequences on. Its nodes are verify rows every drafting sequence pays for, which a
+     * wide tree's extra nodes repay at one sequence and not at many. */
+    short_from_    = cfg_.draft_short_from >= 0 ? cfg_.draft_short_from : (tree_ ? 2 : 0);
+    drafter_short_ = drafter_.kind == RAD_DRAFT_BLOCK && short_from_ > 0
                    ? p0.drafter_short_block : 0;
     if (cfg_.draft_short_from > 0 && drafter_.kind == RAD_DRAFT_NONE)
         RAD_WARN("--draft-short-from %lld: this deployment runs no drafter, so there is no block "
@@ -1371,26 +1378,23 @@ int Engine::declare() {
                  drafter_name_.c_str(),
                  drafter_.kind == RAD_DRAFT_BLOCK ? "declares no shorter block, so it keeps its own"
                                                   : "is a serial head, which proposes no block");
-    if (drafter_short_)
+    if (drafter_short_ && tree_)
         RAD_INFO("speculation: from %lld decoding sequences on, '%s' runs its short block of %lld "
-                 "row(s), %lld token(s)", (long long)cfg_.draft_short_from,
+                 "row(s), a tree of %lld node(s) over it", (long long)short_from_,
+                 drafter_name_.c_str(), (long long)drafter_short_,
+                 (long long)std::min<int64_t>(drafter_.depth, drafter_short_ - 1));
+    else if (drafter_short_)
+        RAD_INFO("speculation: from %lld decoding sequences on, '%s' runs its short block of %lld "
+                 "row(s), %lld token(s)", (long long)short_from_,
                  drafter_name_.c_str(),
                  (long long)drafter_short_,
                  (long long)(drafter_short_ - ((drafter_.block > 0 ? drafter_.block
                                                                    : drafter_.depth + 1) -
                                                drafter_.depth)));
-    /* A tree drafter (rad_drafter_tree): its parents plane rides with the proposal. */
-    tree_         = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && p0.drafter_tree;
-    tree_parents_ = tree_ ? p0.drafter_parents : 0;
     if (tree_)
         RAD_INFO("speculation: '%s' proposes a tree of %d node(s); each verify follows the deepest "
                  "path the target agrees with, and that path's K and V move into place",
                  drafter_.name, drafter_.depth);
-    if (tree_ && drafter_short_) {
-        RAD_WARN("--draft-short-from %lld: '%s' proposes a tree, which runs at its own block only; "
-                 "it keeps its own block", (long long)cfg_.draft_short_from, drafter_name_.c_str());
-        drafter_short_ = 0;
-    }
     if (drafter_.kind != RAD_DRAFT_NONE) {
         /* A zero proposal handle means the sampler's token buffer: the head's logits go through
          * the ordinary sampler chain. */
