@@ -741,6 +741,11 @@ struct VideoGenInfo {
      * (RadVideoGenDecl::decoders); empty for a model with one. */
     std::vector<std::string> decoders;
     std::vector<int64_t>     decoder_max_area;
+    /* Keyframes (RadVideoGenDecl::max_keyframes): `input_reference` the first frame and
+     * `last_reference` the last, each presented before the prompt as `keyframe_tmpl`; 0 when the
+     * model or this deployment (no vision tower) takes none. */
+    int32_t     max_keyframes = 0;
+    std::string keyframe_tmpl;
 };
 
 class IVideoGen {
@@ -749,6 +754,13 @@ public:
     virtual const VideoGenInfo& info() const = 0;
     /* Queue a request; refused at once, with `why`, when it can never run. */
     virtual int submit(std::unique_ptr<gen::VideoRequest> r, std::string* why) = 0;
+    /* A keyframe for the conditioning network's vision tower, as IImageGen::picture. */
+    virtual int picture(const mm::Frame& f, std::shared_ptr<mm::Item>* out, std::string* why) {
+        (void)f;
+        (void)out;
+        if (why) *why = "this model reads no pictures";
+        return RAD_E_UNSUPPORTED;
+    }
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
 };

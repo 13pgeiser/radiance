@@ -181,11 +181,44 @@ namespace {
 
 constexpr int64_t kAlign = 256;
 
+/* A keyframe's encoder tiles over one axis of `len` pixels (RadVideoGenDecl::kf_tile): diffusers'
+ * _split_tiles, the overlaps at least `ov`, the slack added `unit` pixels at a time round-robin.
+ * An axis no longer than a tile is one tile of its own length. */
+std::vector<int32_t> kf_split(int32_t len, int32_t tile, int32_t ov, int32_t unit) {
+    if (tile >= len) return { 0 };
+    int32_t nt = (len + tile - 1) / tile;
+    while (tile * nt - ov * (nt - 1) - len < 0) ++nt;
+    std::vector<int32_t> o((size_t)(nt - 1), ov), st{ 0 };
+    const int32_t units = (tile * nt - ov * (nt - 1) - len) / unit;
+    for (int32_t i = 0; i < units; ++i) o[(size_t)(i % (nt - 1))] += unit;
+    for (int32_t i = 0; i + 1 < nt; ++i) st.push_back(st.back() + tile - o[(size_t)i]);
+    return st;
+}
+
+/* The most pixels a keyframe's tiles hold, over every size the declaration allows. */
+int64_t kf_tile_px(const RadVideoGenDecl& d) {
+    if (d.max_keyframes <= 0 || d.kf_tile <= 0) return 0;
+    int64_t best = 0;
+    for (int64_t w = d.min_side; w * d.min_side <= d.max_area; w += d.size_multiple)
+        for (int64_t h = d.min_side; h * w <= d.max_area; h += d.size_multiple) {
+            if (std::max(w, h) > d.max_aspect * std::min(w, h)) continue;
+            const int64_t tw = std::min<int64_t>(w, d.kf_tile), th = std::min<int64_t>(h, d.kf_tile);
+            const int64_t n = (int64_t)kf_split((int32_t)w, d.kf_tile, d.kf_tile_overlap,
+                                                (int32_t)d.latent_scale).size() *
+                              (int64_t)kf_split((int32_t)h, d.kf_tile, d.kf_tile_overlap,
+                                                (int32_t)d.latent_scale).size();
+            best = std::max(best, n * tw * th);
+        }
+    return best;
+}
+
 /* Region offsets and sizes, in the enum's order (video_driver.h), and the total; shared by the
  * allocation and the VRAM budget. */
-int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t (*bytes)[2], int n) {
+int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t max_enc, int64_t patch_dim,
+              int64_t (*bytes)[2], int n) {
     /* A guided model's VCOND carries the negative prompt after the positive. */
     const int64_t prompts = d.guidance ? 2 : 1;
+    const int64_t kf = d.max_keyframes;
     const int64_t want[] = {
         prompts * d.max_text * 4,   /* R_TOK */
         prompts * d.max_text * 4,   /* R_POS */
@@ -198,11 +231,17 @@ int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t (*bytes)[2], in
         4 * 4,                   /* R_SEED */
         4,                       /* R_LANE */
         4,                       /* R_FIRST */
-        4 * 4,                   /* R_SEG */
+        (RAD_VSEG_MAX + 1) * 4,  /* R_SEG */
         4 * 4,                   /* R_LAT */
         4,                       /* R_UP */
         d.image_cond ? d.max_area * 3 * 2 : 0,   /* R_IMG: a first frame, bf16 */
         8 * 4,                   /* R_GUIDE */
+        kf ? 3 * prompts * d.max_text * 4 : 0,   /* R_MROPE */
+        kf ? prompts * d.max_text * 4 : 0,       /* R_MMROW */
+        kf ? max_enc * patch_dim * 2 : 0,        /* R_ENCPIX */
+        kf ? 4 * max_enc * 4 : 0,                /* R_ENCCRD */
+        kf ? 64 * 4 : 0,                         /* R_ENCCU */
+        2 * kf * kf_tile_px(d) * 3 * 2,          /* R_KF: tiles at both sizes, bf16 */
     };
     int64_t off = 0;
     for (int r = 0; r < n; ++r) {
@@ -229,7 +268,9 @@ int64_t samples_of(const RadVideoGenDecl& d, int32_t frames) {
 int64_t VideoDriver::device_bytes(const Program& prog) {
     if (!prog.is_video_generator()) return 0;
     int64_t b[R_N][2];
-    return carve(prog.video_gen, prog.ctx.max_tok, b, R_N);
+    const bool enc = prog.encoder.modalities != 0;
+    return carve(prog.video_gen, prog.ctx.max_tok, enc ? prog.ctx.max_enc_patches : 0,
+                 enc ? prog.encoder.patch_dim : 0, b, R_N);
 }
 
 int VideoDriver::init(const Program& prog, PositionsFn positions,
@@ -261,8 +302,14 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
                 "a prompt", (long long)(prompts * decl_.max_text));
         return RAD_E_UNSUPPORTED;
     }
+    max_enc_ = prog.encoder.modalities ? prog.ctx.max_enc_patches : 0;
+    patch_dim_ = prog.encoder.modalities ? prog.encoder.patch_dim : 0;
+    if (decl_.max_keyframes > 0 && max_enc_ <= 0)
+        RAD_WARN("video generator '%s': keyframes need the vision tower, which this deployment "
+                 "serves without (--mm-max-patches 0): input_reference and last_reference are "
+                 "refused", name_.c_str());
     int64_t b[R_N][2];
-    bytes_ = carve(decl_, max_tok_, b, R_N);
+    bytes_ = carve(decl_, max_tok_, max_enc_, patch_dim_, b, R_N);
     for (int r = 0; r < R_N; ++r) { reg_[r].off = b[r][0]; reg_[r].bytes = b[r][1]; reg_[r].used = 0; }
 
     frames_bytes_ = frames_bytes_of(decl_);
@@ -367,7 +414,32 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
     j.geom.lat_h = s.lat_h;
     j.geom.lat_w = s.lat_w;
     j.geom.n_audio = s.n_audio;
-    j.rows = j.geom.n_text + s.audio_rows + s.video_rows;
+    /* Keyframes: a frame of patches each after the prompt, anchored at the first or last frame. */
+    const int64_t n_kf = (int64_t)r.keyframes.size();
+    if (n_kf > 0) {
+        if (n_kf > d.max_keyframes || max_enc_ <= 0)
+            return no(d.max_keyframes > 0 && max_enc_ > 0
+                          ? "this model takes " + std::to_string(d.max_keyframes) + " keyframes"
+                          : std::string("this server makes video from text only"));
+        if (r.kf_last.size() != (size_t)n_kf || !r.media)
+            return no("the keyframes are not placed in the prompt");
+        for (int64_t k = 0; k < n_kf; ++k)
+            if (r.keyframes[(size_t)k].size() != (size_t)r.width * r.height * 3)
+                return no("a keyframe is not " + std::to_string(r.width) + "x" +
+                          std::to_string(r.height) + " RGB");
+    }
+    j.geom.n_keyframes = (int32_t)n_kf;
+    for (int64_t k = 0; k < n_kf; ++k) {
+        const mm::Placed& p = r.media->items[(size_t)k];
+        j.geom.keyframe_frame[k] = r.kf_last[(size_t)k] ? s.frames - 1 : 0;
+        j.geom.keyframe_tok[k] = p.tok;
+        j.geom.keyframe_ntok[k] = (int32_t)p.item->expand.size();
+    }
+    if (n_kf > 0 && (int64_t)r.media->items.size() != n_kf)
+        return no("the prompt places " + std::to_string(r.media->items.size()) + " pictures for " +
+                  std::to_string(n_kf) + " keyframes");
+    const int64_t ppf = (int64_t)(s.lat_h / d.patch) * (s.lat_w / d.patch);
+    j.rows = j.geom.n_text + n_kf * ppf + s.audio_rows + s.video_rows;
     if (j.rows > max_tok_)
         return no("a step of this video is " + std::to_string(j.rows) + " rows and a pass "
                   "carries " + std::to_string(max_tok_) + "; ask for a shorter or smaller video");
@@ -428,7 +500,20 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
         j.geom_small = j.geom;
         j.geom_small.lat_h = ss.lat_h;
         j.geom_small.lat_w = ss.lat_w;
-        j.rows_small = j.geom.n_text + ss.audio_rows + ss.video_rows;
+        const int64_t ppf_small = (int64_t)(ss.lat_h / d.patch) * (ss.lat_w / d.patch);
+        j.rows_small = j.geom.n_text + n_kf * ppf_small + ss.audio_rows + ss.video_rows;
+        if (r.keyframes_small.size() != (size_t)n_kf)
+            return no("the keyframes have no small size for the latent upscale");
+        if (n_kf > 0 && (sw < d.kf_tile || sh < d.kf_tile))
+            return no("with a first or last frame, latent_upscale must leave each side at least " +
+                      std::to_string(d.kf_tile) + " pixels; " + std::to_string(sw) + "x" +
+                      std::to_string(sh) + " is smaller");
+        for (int64_t k = 0; k < n_kf; ++k)
+            if (r.keyframes_small[(size_t)k].size() != (size_t)sw * sh * 3)
+                return no("a keyframe at the small size is not " + std::to_string(sw) + "x" +
+                          std::to_string(sh) + " RGB");
+        if (segments(r, j.geom_small, j.rows_small, &j.seg_small, &j.seg_kind_small) < 0)
+            return no("the prompt is nothing but pictures");
         const int64_t ns = positions_(RAD_VPOS_STEP, &j.geom_small, nullptr, 0);
         if (ns != j.rows_small)
             return no("the model lays the small size " + std::to_string(sw) + "x" +
@@ -451,6 +536,8 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
             return no("the first frame is not " + std::to_string(first_w) + "x" +
                       std::to_string(first_h) + " RGB");
     }
+    if (segments(r, j.geom, j.rows, &j.seg, &j.seg_kind) < 0)
+        return no("the prompt is nothing but pictures");
     j.n_chunks = chunks;
     j.n_samples = (int64_t)s.n_audio * (d.sample_rate / d.audio_rate);
     VideoTicket& t = *r.ticket;
@@ -604,6 +691,32 @@ int VideoDriver::upload() {
     return RAD_OK;
 }
 
+/* The packed sequence's segments at geometry `g` of `rows` step rows (RadVideoGenBatch::n_seg):
+ * text, soundtrack, video; for a model with keyframes always four (RadVideoGenDecl): the prompt's
+ * text tokens, the keyframes' rows (empty without), the soundtrack, the prompt's picture tokens
+ * with the video. */
+int VideoDriver::segments(const VideoRequest& r, const RadVideoGeom& g, int64_t rows,
+                          std::vector<int32_t>* seg, std::vector<int32_t>* kind) const {
+    (void)r;
+    const int64_t audio_rows =
+        (decl_.audio_streams > 0 ? decl_.audio_streams : decl_.audio_channels) * (int64_t)g.n_audio;
+    if (decl_.max_keyframes == 0) {
+        *seg = { 0, g.n_text, (int32_t)(g.n_text + audio_rows), (int32_t)rows };
+        *kind = { RAD_VSEG_TEXT, RAD_VSEG_AUDIO, RAD_VSEG_VIDEO };
+        return RAD_OK;
+    }
+    int64_t pics = 0;
+    for (int32_t k = 0; k < g.n_keyframes; ++k) pics += g.keyframe_ntok[k];
+    const int64_t text = g.n_text - pics;
+    const int64_t ncond =
+        (int64_t)g.n_keyframes * (g.lat_h / decl_.patch) * (g.lat_w / decl_.patch);
+    if (text < 1) return RAD_E_INVAL;
+    *seg = { 0, (int32_t)text, (int32_t)(text + ncond), (int32_t)(text + ncond + audio_rows),
+             (int32_t)rows };
+    *kind = { RAD_VSEG_TEXT, RAD_VSEG_COND, RAD_VSEG_AUDIO, RAD_VSEG_VIDEO };
+    return RAD_OK;
+}
+
 /* The geometry a pass's ops read off the device (RAD_VGEOM_*) for a pass at geometry `g` of
  * `rows` step rows, with chunk `chunk`'s span when it is a decode's and both grids when the job
  * upscales. */
@@ -641,17 +754,25 @@ void VideoDriver::stage_geom(const Job& j, const RadVideoGeom& g0, int64_t rows,
     g[RAD_VGEOM_FIRST_CU] = 0;
     g[RAD_VGEOM_FIRST_CU + 1] = ppf;
     g[RAD_VGEOM_FIRST_CU + 2] = ppf * g0.lat_frames;
+    const int32_t p = (int32_t)decl_.patch;
+    g[RAD_VGEOM_KF] = 1;
+    g[RAD_VGEOM_KF + 1] = j.geom.lat_h / p;
+    g[RAD_VGEOM_KF + 2] = j.geom.lat_w / p;
+    if (j.split > 0) {
+        g[RAD_VGEOM_KF_SMALL] = 1;
+        g[RAD_VGEOM_KF_SMALL + 1] = j.geom_small.lat_h / p;
+        g[RAD_VGEOM_KF_SMALL + 2] = j.geom_small.lat_w / p;
+    }
     reg_[R_GEOM].used = RAD_VGEOM_N * 4;
     const int64_t audio_rows =
         (decl_.audio_streams > 0 ? decl_.audio_streams : decl_.audio_channels) * (int64_t)g0.n_audio;
-    const int64_t video_rows = rows - g0.n_text - audio_rows;
+    const int64_t ncond =
+        (int64_t)g0.n_keyframes * (g0.lat_h / decl_.patch) * (g0.lat_w / decl_.patch);
+    const int64_t video_rows = rows - g0.n_text - ncond - audio_rows;
     *hptr<int32_t>(R_LANE) = j.lane;
     *hptr<int32_t>(R_FIRST) = j.step == 0;
-    int32_t* seg = hptr<int32_t>(R_SEG);
-    seg[0] = 0;
-    seg[1] = g0.n_text;
-    seg[2] = (int32_t)(g0.n_text + audio_rows);
-    seg[3] = (int32_t)rows;
+    const std::vector<int32_t>& sv = &g0 == &j.geom_small ? j.seg_small : j.seg;
+    std::memcpy(hptr<int32_t>(R_SEG), sv.data(), sv.size() * 4);
     int32_t* lat = hptr<int32_t>(R_LAT);
     lat[0] = 0;
     lat[1] = (int32_t)video_rows;
@@ -661,11 +782,12 @@ void VideoDriver::stage_geom(const Job& j, const RadVideoGeom& g0, int64_t rows,
     reg_[R_GUIDE].used = sizeof j.guidance;
     reg_[R_LANE].used = 4;
     reg_[R_FIRST].used = 4;
-    reg_[R_SEG].used = 4 * 4;
+    reg_[R_SEG].used = (int64_t)sv.size() * 4;
     reg_[R_LAT].used = 4 * 4;
 }
 
 void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_tok, int step) {
+    host_seg_kind_ = &g == &j.geom_small ? j.seg_kind_small : j.seg_kind;
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RadBatch& B = out_[r];
         RadVideoGenBatch& V = vout_[r];
@@ -705,6 +827,8 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
         V.guidance = dptr<float>(ri, R_GUIDE);
         V.has_image = !j.req->image.empty();
         V.decoder = j.req->decoder;
+        V.n_seg = (int32_t)host_seg_kind_.size();
+        V.seg_kind_h = host_seg_kind_.data();
         B.vgen_b = &V;
     }
 }
@@ -781,12 +905,98 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
             px[i] = rad_f32_to_bf16(2.0f * ((float)img[i] / 255.0f) - 1.0f);
         reg_[R_IMG].used = (int64_t)img.size() * 2;
     }
+    /* Keyframes: the prompt's M-RoPE positions (each component the token's position where it is
+     * text), the vision tower's patches with their coordinates and segments, the prompt rows its
+     * output replaces, and the pictures again for the plugin's encoder at each size a step runs. */
+    const mm::PromptMedia* media = j.req->media.get();
+    int64_t n_patch = 0, n_eseg = 0, n_mm = 0;
+    int32_t max_eseg = 0;
+    const int64_t n_kf = (int64_t)j.req->keyframes.size();
+    if (decl_.max_keyframes > 0) {
+        int32_t* rope = hptr<int32_t>(R_MROPE);
+        const int64_t TN = T + N;
+        for (int64_t i = 0; i < TN; ++i) {
+            int32_t p3[3] = { pos[i], pos[i], pos[i] };
+            if (media && i < T) media->rope.at(i, p3);
+            rope[i] = p3[0];
+            rope[TN + i] = p3[1];
+            rope[2 * TN + i] = p3[2];
+        }
+        reg_[R_MROPE].used = 3 * TN * 4;
+    }
+    if (media) {
+        uint16_t* pix = hptr<uint16_t>(R_ENCPIX);
+        int32_t* crd = hptr<int32_t>(R_ENCCRD);
+        int32_t* ecu = hptr<int32_t>(R_ENCCU);
+        int64_t total = 0;
+        for (const mm::Placed& p : media->items) total += p.item->n_patch;
+        if (total > max_enc_) {
+            fail_locked(j, RAD_E_INVAL, "the keyframes are " + std::to_string(total) +
+                                            " patches; the vision tower takes " +
+                                            std::to_string(max_enc_) + " a pass");
+            return nullptr;
+        }
+        ecu[0] = 0;
+        std::vector<int32_t> tmp;
+        for (const mm::Placed& p : media->items) {
+            const mm::Item& it = *p.item;
+            std::memcpy(pix + n_patch * patch_dim_, it.pixels.data(),
+                        (size_t)(it.n_patch * patch_dim_) * 2);
+            tmp.resize((size_t)(4 * it.n_patch));
+            it.coords(0, it.n_patch, tmp.data());
+            for (int cc = 0; cc < 4; ++cc)
+                std::memcpy(crd + cc * total + n_patch, tmp.data() + cc * it.n_patch,
+                            (size_t)it.n_patch * 4);
+            for (int32_t s = 0; s < it.n_seg && n_eseg < 63; ++s) {
+                const int64_t a = it.patch_at(s), e = it.patch_at(s + 1);
+                ecu[n_eseg + 1] = (int32_t)(n_patch + e);
+                max_eseg = std::max<int32_t>(max_eseg, (int32_t)(e - a));
+                ++n_eseg;
+            }
+            n_patch += it.n_patch;
+        }
+        int32_t* mmr = hptr<int32_t>(R_MMROW);
+        for (const mm::RopeLayout::Run& run : media->rope.runs)
+            for (int32_t k = 0; k < run.n; ++k) mmr[n_mm++] = run.tok + k;
+        reg_[R_ENCPIX].used = n_patch * patch_dim_ * 2;
+        reg_[R_ENCCRD].used = 4 * total * 4;
+        reg_[R_ENCCU].used = (n_eseg + 1) * 4;
+        reg_[R_MMROW].used = n_mm * 4;
+    }
+    if (n_kf > 0) {
+        /* Each picture as its encoder's tiles, row-major over the tile grid, x / 255 * 2 - 1 in
+         * f32 then bf16. */
+        uint16_t* px = hptr<uint16_t>(R_KF);
+        int64_t at = 0;
+        auto put = [&](const std::vector<uint8_t>& v, int32_t w, int32_t h) {
+            const int32_t T = decl_.kf_tile, ov = decl_.kf_tile_overlap;
+            const int32_t unit = (int32_t)decl_.latent_scale;
+            const std::vector<int32_t> sy = kf_split(h, T, ov, unit), sx = kf_split(w, T, ov, unit);
+            const int32_t th = std::min(h, T), tw = std::min(w, T);
+            for (int32_t y0 : sy)
+                for (int32_t x0 : sx)
+                    for (int32_t y = 0; y < th; ++y)
+                        for (int32_t x = 0; x < tw; ++x)
+                            for (int c = 0; c < 3; ++c)
+                                px[at++] = rad_f32_to_bf16(
+                                    2.0f * ((float)v[((size_t)(y0 + y) * w + (x0 + x)) * 3 + c] /
+                                            255.0f) - 1.0f);
+        };
+        for (const auto& v : j.req->keyframes) put(v, j.req->width, j.req->height);
+        if (j.split > 0) {
+            int32_t sw = 0, sh = 0;
+            video_small_size(decl_, j.req->width, j.req->height, j.req->upscale, &sw, &sh);
+            for (const auto& v : j.req->keyframes_small) put(v, sw, sh);
+        }
+        reg_[R_KF].used = at * 2;
+    }
     float* tv = hptr<float>(R_TV);
     float* ta = hptr<float>(R_TA);
     for (int32_t i = 0; i < j.sched.steps; ++i) {
         tv[i] = 1.0f - j.sched.sig_v[(size_t)i];
         ta[i] = 1.0f - j.sched.sig_a[(size_t)i];
     }
+    if (n_kf > 0) stage_seed(j);
     reg_[R_TOK].used = (T + N) * 4;
     reg_[R_POS].used = (T + N) * 4;
     reg_[R_CU].used = (N > 0 ? 3 : 2) * 4;
@@ -803,6 +1013,26 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
         B.max_q_len = B.max_q_len_prefill = (int32_t)std::max(T, N);
         vout_[r].n_neg = (int32_t)N;
         if (!img.empty()) vout_[r].image = dptr<uint16_t>((int)r, R_IMG);
+        const int ri = (int)r;
+        if (decl_.max_keyframes > 0) {
+            B.rope_pos = dptr<int32_t>(ri, R_MROPE);
+            B.rope_mixed = media ? 1 : 0;
+        }
+        B.n_mm_rows = n_mm;
+        B.mm_rows = n_mm ? dptr<int32_t>(ri, R_MMROW) : nullptr;
+        B.enc_n_patch = n_patch;
+        B.enc_pixels = n_patch ? dptr<uint16_t>(ri, R_ENCPIX) : nullptr;
+        B.enc_coord = n_patch ? dptr<int32_t>(ri, R_ENCCRD) : nullptr;
+        B.enc_n_seg = n_eseg;
+        B.enc_cu = n_eseg ? dptr<int32_t>(ri, R_ENCCU) : nullptr;
+        B.enc_max_seg = max_eseg;
+        vout_[r].kf_image = n_kf ? dptr<uint16_t>(ri, R_KF) : nullptr;
+        vout_[r].kf_small = n_kf && j.split > 0 ? 1 : 0;
+        vout_[r].kf_w[0] = j.req->width;
+        vout_[r].kf_h[0] = j.req->height;
+        if (j.split > 0)
+            video_small_size(decl_, j.req->width, j.req->height, j.req->upscale, &vout_[r].kf_w[1],
+                             &vout_[r].kf_h[1]);
     }
     if (j.auto_len) rb_.assign(1, Readback{ decl_.duration_out, 4, duration_host_ });
     pass_.kind = RAD_GEN_PASS_VCOND;

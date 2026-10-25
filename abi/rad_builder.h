@@ -1210,6 +1210,10 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
 enum { RAD_GEN_PASS_VCOND = 8, RAD_GEN_PASS_VSTEP = 9, RAD_GEN_PASS_ADECODE = 10,
        RAD_GEN_PASS_VDECODE = 11, RAD_GEN_PASS_VUPSCALE = 12 };
 
+/* The most keyframes a video request anchors (RadVideoGenDecl::max_keyframes): a first and a last
+ * frame. RadVideoGeom's keyframe arrays have this many places. */
+enum { RAD_VIDEO_MAX_KEYFRAMES = 2 };
+
 typedef struct RadVideoGenDecl {
     const char* name;             /* "minimax-h3" -- the served model id and messages */
 
@@ -1326,6 +1330,27 @@ typedef struct RadVideoGenDecl {
      * Null: one decoder. */
     const char*    decoders;
     const int64_t* decoder_max_area;
+
+    /* ---- appended in ABI 31 (MiniMax-H3's first and last frame) */
+    /* Keyframes: up to `max_keyframes` (at most RAD_VIDEO_MAX_KEYFRAMES) pictures a request anchors at frames of its video --
+     * `input_reference` at the first frame, `last_reference` at the last -- the first stretched
+     * onto the request's size, the last cropped to cover it. The prompt presents each to the
+     * conditioning network's vision tower before the request's own text, as `keyframe_tmpl` with
+     * `{n}` its number from 1 and `{image}` the processor's run of the picture's tokens (so the
+     * plugin declares a vision tower); the VCOND pass hands the pictures themselves to the
+     * plugin's encoder (RadVideoGenBatch::kf_image). A step's packed sequence is then four
+     * segments (RadVideoGenBatch::n_seg, RAD_VSEG_*): the prompt's text tokens, the keyframes'
+     * latent rows (a frame of patches each at the step's size, possibly none), the soundtrack,
+     * and the prompt's picture tokens followed by the video -- picture tokens take the video's
+     * modulation, so they sit beside it. RadVideoGeom carries the keyframes and where their
+     * pictures are in the prompt. 0: no keyframes, and the three segments of before; `image_cond`
+     * is the other way a model starts from a picture. */
+    int32_t        max_keyframes;
+    const char*    keyframe_tmpl;
+    /* The encoder's tiles (RadVideoGenBatch::kf_image): squares of `kf_tile` pixels, each axis
+     * split as diffusers' _split_tiles at `kf_tile_overlap` pixels at least, in steps of
+     * latent_scale; an axis no longer than a tile is one tile of its own length. */
+    int32_t        kf_tile, kf_tile_overlap;
 } RadVideoGenDecl;
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
@@ -1643,6 +1668,12 @@ typedef struct RadVideoGeom {
     int32_t lat_frames;           /* its latent frames */
     int32_t lat_h, lat_w;         /* latents a frame, down and across */
     int32_t n_audio;              /* the soundtrack's latents a channel */
+    /* ---- appended in ABI 31: the keyframes (RadVideoGenDecl::max_keyframes), the frame
+     * each is anchored at (from 0), and its picture's run in the prompt -- the first token and the
+     * tokens, vision markers included -- in the order the VCOND pass encodes them. */
+    int32_t n_keyframes;
+    int32_t keyframe_frame[RAD_VIDEO_MAX_KEYFRAMES];
+    int32_t keyframe_tok[RAD_VIDEO_MAX_KEYFRAMES], keyframe_ntok[RAD_VIDEO_MAX_KEYFRAMES];
 } RadVideoGeom;
 enum { RAD_VPOS_STEP = 1, RAD_VPOS_DECODE = 2 };
 int64_t rad_arch_video_positions(int which, const RadVideoGeom* g, float* pos, int64_t cap);

@@ -432,6 +432,7 @@ public:
         /* RadVideoGenDecl::decoders, one name each, and their largest frames (0: max_area). */
         std::vector<std::string> decoders;
         std::vector<int64_t>     decoder_max_area;
+        std::string keyframe_tmpl;   /* RadVideoGenDecl::keyframe_tmpl, "" without keyframes */
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
     /* Driven by passes, not token steps: any generator. */

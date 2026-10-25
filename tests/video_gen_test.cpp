@@ -61,10 +61,11 @@ RadVideoGenDecl decl_small() {
  * two channels. */
 int g_audio_streams = 2;
 
-/* The packed layout's rows, each position the row's index; a decode pass, ten rows a frame. */
+/* The packed layout's rows, each position the row's index; a decode pass, ten rows a frame. A
+ * keyframe adds a frame of patches. */
 int64_t fake_positions(int which, const RadVideoGeom* g, float* pos, int64_t cap) {
     const int64_t rows = g->n_text + g_audio_streams * (int64_t)g->n_audio +
-                         (int64_t)g->lat_frames * (g->lat_h / 2) * (g->lat_w / 2);
+                         ((int64_t)g->lat_frames + g->n_keyframes) * (g->lat_h / 2) * (g->lat_w / 2);
     if (which == RAD_VPOS_DECODE) return 10 * (int64_t)g->frames;
     if (pos) {
         if (cap < rows) return RAD_E_INVAL;
@@ -777,6 +778,110 @@ TEST(a_first_frame_reaches_the_prompt_pass_at_the_first_steps_size) {
     why.clear();
     CHECK_EQ(g.drv.submit(std::move(q), &why), (int)RAD_E_INVAL);
     CHECK(has(why, "picture"));
+}
+
+/* Keyframes (RadVideoGenDecl::max_keyframes): a request's pictures, placed in its prompt, need the
+ * deployment's encoder pass and the request's size. The prompt pass carries them as the encoder's
+ * tiles (32-pixel squares at least 16 apart: a 64-pixel side is three tiles at 0, 16 and 32, a
+ * 32-pixel side one), row-major, x / 255 * 2 - 1 in bf16, picture after picture, and the geometry
+ * says where each is anchored and where its tokens are in the prompt. Every pass's sequence is four
+ * segments: the prompt's text, the keyframes' rows (a frame of patches each), the soundtrack, the
+ * pictures' tokens with the video. */
+TEST(keyframes_reach_the_prompt_pass_as_tiles_and_each_step_as_four_segments) {
+    auto build = [](VideoFixture& f, int64_t enc) {
+        f.build();
+        f.prog.video_gen.max_keyframes = 2;
+        f.prog.video_gen.kf_tile = 32;
+        f.prog.video_gen.kf_tile_overlap = 16;
+        f.prog.vgen_str.keyframe_tmpl = "{image}";
+        f.prog.encoder.modalities = enc > 0 ? RAD_MM_IMAGE : 0;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.ctx.max_enc_patches = enc;
+    };
+    auto pictures = [](gen::VideoRequest& r, int n) {
+        r.tokens = { 1, 50, 51, 2, 3, 60, 61 };
+        auto pm = std::make_shared<mm::PromptMedia>();
+        for (int k = 0; k < n; ++k) {
+            auto it = std::make_shared<mm::Item>();
+            it->expand = { 50 + 10 * k, 51 + 10 * k };
+            mm::Placed p;
+            p.item = it;
+            p.tok = 1 + 4 * k;
+            pm->items.push_back(p);
+            std::vector<uint8_t> px((size_t)r.width * r.height * 3);
+            for (size_t i = 0; i < px.size(); ++i) px[i] = (uint8_t)(i * 3 + 100 * k);
+            r.keyframes.push_back(std::move(px));
+            r.kf_last.push_back(k);
+        }
+        /* No segments in these items, so no rotary runs: layout() is not needed, and calling it
+         * would link the processor and with it the real device layer over sched_fakes' stubs. */
+        r.media = std::move(pm);
+    };
+    std::string why;
+    {
+        VideoFixture g;
+        build(g, 0);
+        CHECK_OK(g.start());
+        auto r = g.req(1, 3);
+        pictures(*r, 1);
+        CHECK_EQ(g.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
+        CHECK(has(why, "text only"));
+    }
+    VideoFixture f;
+    build(f, 8);
+    CHECK_OK(f.start());
+    auto bad = f.req(1, 3);
+    pictures(*bad, 2);
+    bad->keyframes[1].resize(10);
+    why.clear();
+    CHECK_EQ(f.drv.submit(std::move(bad), &why), (int)RAD_E_INVAL);
+    CHECK(has(why, "64x32"));
+
+    auto r = f.req(1, 3);
+    pictures(*r, 2);
+    const std::vector<uint8_t> pic0 = r->keyframes[0];
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+    const RadBatch* b = f.drv.next(0);
+    REQUIRE(b && b->gen == RAD_GEN_PASS_VCOND);
+    const RadVideoGenBatch* V = b->vgen_b;
+    REQUIRE(V->kf_image != nullptr);
+    CHECK_EQ(V->kf_small, 0);
+    CHECK_EQ(V->kf_w[0], 64);
+    CHECK_EQ(V->kf_h[0], 32);
+    CHECK_EQ(V->geom.n_keyframes, 2);
+    CHECK_EQ(V->geom.keyframe_frame[0], 0);
+    CHECK_EQ(V->geom.keyframe_frame[1], V->geom.frames - 1);
+    CHECK_EQ(V->geom.keyframe_tok[0], 1);
+    CHECK_EQ(V->geom.keyframe_tok[1], 5);
+    CHECK_EQ(V->geom.keyframe_ntok[0], 2);
+    CHECK_EQ(V->geom.keyframe_ntok[1], 2);
+    /* Tile t of picture 0 starts at column 16 t; within it, pixel (y, x) is row y, column 16 t + x. */
+    auto px = [&](int pic, int tile, int y, int x, int c) {
+        return V->kf_image[(((size_t)pic * 3 + tile) * 32 * 32 + (size_t)y * 32 + x) * 3 + c];
+    };
+    auto want = [&](int y, int x, int c) {
+        return rad_f32_to_bf16(2.0f * ((float)pic0[((size_t)y * 64 + x) * 3 + c] / 255.0f) - 1.0f);
+    };
+    for (int t = 0; t < 3; ++t)
+        for (int y : { 0, 31 })
+            for (int x : { 0, 31 })
+                for (int c = 0; c < 3; ++c) CHECK_EQ(px(0, t, y, x, c), want(y, 16 * t + x, c));
+    REQUIRE_EQ(V->n_seg, 4);
+    CHECK_EQ(V->seg_kind_h[0], (int32_t)RAD_VSEG_TEXT);
+    CHECK_EQ(V->seg_kind_h[1], (int32_t)RAD_VSEG_COND);
+    CHECK_EQ(V->seg_kind_h[2], (int32_t)RAD_VSEG_AUDIO);
+    CHECK_EQ(V->seg_kind_h[3], (int32_t)RAD_VSEG_VIDEO);
+    CHECK_OK(f.drv.done());
+    b = f.drv.next(1);
+    REQUIRE(b && b->gen == RAD_GEN_PASS_VSTEP);
+    V = b->vgen_b;
+    REQUIRE_EQ(V->n_seg, 4);
+    /* text 7 - 4 picture tokens, two keyframes of 1 x 2 patches, the soundtrack, then the rest */
+    CHECK_EQ(V->seg_cu[0], 0);
+    CHECK_EQ(V->seg_cu[1], 3);
+    CHECK_EQ(V->seg_cu[2], 7);
+    CHECK_EQ(V->seg_cu[3], 7 + g_audio_streams * V->geom.n_audio);
+    CHECK_EQ(V->seg_cu[4], (int32_t)b->n_tok);
 }
 
 /* A left-padded encoder's prompt ends at text_left_pad - 1, the negative prompt too; one stream of

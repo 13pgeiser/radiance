@@ -98,6 +98,16 @@ struct FakeVideoGen : IVideoGen {
         got.push_back(std::move(r));
         return RAD_OK;
     }
+    /* A keyframe for the vision tower: its size noted, its run of tokens `picture_expand`. */
+    std::vector<std::pair<int32_t, int32_t>> frames;
+    std::vector<int32_t> picture_expand = { 7, 7, 7 };
+    int picture(const mm::Frame& f, std::shared_ptr<mm::Item>* out, std::string*) override {
+        frames.emplace_back(f.w, f.h);
+        auto it = std::make_shared<mm::Item>();
+        it->expand = picture_expand;
+        *out = std::move(it);
+        return RAD_OK;
+    }
     int64_t queued() const override { return 0; }
     int64_t running() const override { return 0; }
     const gen::VideoRequest& last() const {
@@ -529,6 +539,93 @@ TEST(input_reference_becomes_the_first_frame_at_the_first_steps_size) {
     r = v.f->srv->router().dispatch(f);
     REQUIRE_EQ(r.status, 200);
     CHECK_EQ(v.gen.last().image.size(), (size_t)512 * 256 * 3);
+    v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
+}
+
+/* Keyframes (VideoGenInfo::max_keyframes): input_reference anchors the first frame and
+ * last_reference the last. A text-only model refuses both, one with a single keyframe refuses
+ * last_reference; each picture reaches the generator at the video's size (the first stretched, the
+ * last cropped to cover, an even colour staying that colour), at the small size too under latent
+ * upscaling, and is presented before the prompt as the keyframe template with the vision tower's
+ * run of tokens in place of {image}, in the order first, last. task fl2va goes with them, i2va is
+ * taken too, t2va is refused. */
+TEST(keyframes_anchor_a_first_and_a_last_frame) {
+    const std::string first = png_rgb(300, 170, 200, 40, 90), last = png_rgb(170, 300, 10, 220, 30);
+    {
+        Videos v;
+        CHECK_EQ(v.refused(Videos::body({ { "last_reference", png_url(last) } })),
+                 std::string("last_reference"));
+        v.gen.inf.max_keyframes = 1;
+        v.gen.inf.keyframe_tmpl = "<P{n}>: {image}";
+        CHECK_EQ(v.refused(Videos::body({ { "last_reference", png_url(last) } })),
+                 std::string("last_reference"));
+    }
+    Videos v;
+    v.gen.inf.max_text = 4096;
+    v.gen.inf.max_keyframes = 2;
+    v.gen.inf.keyframe_tmpl = "<P{n}>: {image}";
+    v.gen.inf.upscale_max = 2.0;
+    v.gen.inf.upscale_refine = 1;
+    CHECK_EQ(v.refused(Videos::body({ { "last_reference", "data:image/png;base64,AAAA" } })),
+             std::string("last_reference"));
+    CHECK_EQ(v.refused(Videos::body({ { "input_reference", png_url(first) }, { "task", "t2va" } })),
+             std::string("task"));
+
+    HttpResponse r = v.create(Videos::body({ { "input_reference", png_url(first) },
+                                             { "last_reference", { { "image_url", png_url(last) } } },
+                                             { "task", "fl2va" } }));
+    REQUIRE_EQ(r.status, 200);
+    {
+        const gen::VideoRequest& q = v.gen.last();
+        CHECK(q.image.empty());
+        REQUIRE_EQ(q.keyframes.size(), (size_t)2);
+        CHECK(q.keyframes_small.empty());
+        REQUIRE_EQ(q.kf_last.size(), (size_t)2);
+        CHECK_EQ(q.kf_last[0], 0);
+        CHECK_EQ(q.kf_last[1], 1);
+        const uint8_t want[2][3] = { { 200, 40, 90 }, { 10, 220, 30 } };
+        for (int k = 0; k < 2; ++k) {
+            REQUIRE_EQ(q.keyframes[(size_t)k].size(), (size_t)256 * 256 * 3);
+            for (size_t i = 0; i < q.keyframes[(size_t)k].size(); i += 1009)
+                CHECK(std::abs((int)q.keyframes[(size_t)k][i] - (int)want[k][i % 3]) <= 1);
+        }
+        REQUIRE(q.media);
+        REQUIRE_EQ(q.media->items.size(), (size_t)2);
+        const int32_t t0 = q.media->items[0].tok, t1 = q.media->items[1].tok;
+        CHECK(t0 > 0);
+        CHECK(t1 > t0 + 3);
+        for (int32_t t : { t0, t1 }) {
+            REQUIRE((size_t)t + 3 <= q.tokens.size());
+            for (int i = 0; i < 3; ++i) CHECK_EQ(q.tokens[(size_t)t + i], 7);
+        }
+        REQUIRE_EQ(v.gen.frames.size(), (size_t)2);
+        CHECK(v.gen.frames[0] == std::make_pair(256, 256));
+    }
+    v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
+
+    r = v.create(Videos::body({ { "input_reference", png_url(first) }, { "task", "i2va" },
+                                { "size", "512x512" }, { "latent_upscale", 2 } }));
+    REQUIRE_EQ(r.status, 200);
+    {
+        const gen::VideoRequest& q = v.gen.last();
+        REQUIRE_EQ(q.keyframes.size(), (size_t)1);
+        CHECK_EQ(q.keyframes[0].size(), (size_t)512 * 512 * 3);
+        REQUIRE_EQ(q.keyframes_small.size(), (size_t)1);
+        CHECK_EQ(q.keyframes_small[0].size(), (size_t)256 * 256 * 3);
+        CHECK_EQ(q.kf_last[0], 0);
+    }
+    v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
+
+    HttpRequest f;
+    f.method = "POST";
+    f.path = "/v1/videos";
+    f.form = { FormPart{ "prompt", "", "", "a boat" }, FormPart{ "size", "", "", "512x256" },
+               FormPart{ "last_reference", "end.png", "image/png", last } };
+    r = v.f->srv->router().dispatch(f);
+    REQUIRE_EQ(r.status, 200);
+    REQUIRE_EQ(v.gen.last().keyframes.size(), (size_t)1);
+    CHECK_EQ(v.gen.last().keyframes[0].size(), (size_t)512 * 256 * 3);
+    CHECK_EQ(v.gen.last().kf_last[0], 1);
     v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
 }
 

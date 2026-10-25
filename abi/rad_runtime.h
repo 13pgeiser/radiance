@@ -651,7 +651,29 @@ typedef struct RadVideoGenBatch {
     /* VDECODE: the decoder the request named (RadVideoGenDecl::decoders), its index; 0 the
      * default. */
     int32_t         decoder;
+
+    /* ---- appended in ABI 31 (keyframes: RadVideoGenDecl::max_keyframes) */
+    /* VCOND also carries `seed` (the keyframes' conditioning noise draws from it). VCOND:
+     * geom.n_keyframes pictures as the encoder's tiles (RadVideoGenDecl::kf_tile), each tile
+     * [tile height, tile width, 3] bf16 in [-1, 1], a picture's tiles row-major over its tile
+     * grid, the pictures one after another at the request's size, then -- when the request
+     * upscales -- the same at the small size (`kf_small` 1); null without keyframes. */
+    const uint16_t* kf_image;
+    int32_t         kf_small;
+    /* host: the pictures' size in pixels, at the request's size [0] and the small size [1]. */
+    int32_t         kf_w[2], kf_h[2];
+    /* VSTEP and VCOND: the packed sequence's segments, `n_seg` of them, `seg_cu` holding
+     * n_seg + 1 bounds, and each one's modulation on the host (RAD_VSEG_*). A model without
+     * keyframes has the three above: text, soundtrack, video. */
+    int32_t         n_seg;
+    const int32_t*  seg_kind_h;
 } RadVideoGenBatch;
+
+/* A packed-sequence segment's modulation (RadVideoGenBatch::seg_kind_h): the video's timestep
+ * with the video's modality (the video, and the prompt's picture tokens), the prompt's text, the
+ * soundtrack, and a keyframe's latent rows (modality video at their own, near-clean timestep). */
+enum { RAD_VSEG_VIDEO = 0, RAD_VSEG_TEXT = 1, RAD_VSEG_AUDIO = 2, RAD_VSEG_COND = 3,
+       RAD_VSEG_MAX = 16 };
 
 /* RadVideoGenBatch::geom_d. The request's latent geometry, then a VDECODE pass's chunk: the latent
  * frames it reads (from latent frame `chunk_lat0`), its latent grid again so that (frames, h, w,
@@ -670,7 +692,10 @@ enum {
      * rows cut at its first latent frame, {0, that frame's patches, every patch} (a first frame
      * a model conditions on at its own timestep). */
     RAD_VGEOM_AUDIO_VOL = 32, RAD_VGEOM_FIRST_CU = 35,
-    RAD_VGEOM_N = 40
+    /* ABI 31: a keyframe's latent frame as a volume, (1, h / patch, w / patch), at the
+     * request's size and at the small size (zeros without upscaling). */
+    RAD_VGEOM_KF = 40, RAD_VGEOM_KF_SMALL = 43,
+    RAD_VGEOM_N = 48
 };
 
 /* ================================================================== operands */

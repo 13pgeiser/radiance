@@ -66,6 +66,9 @@ private:
         std::unique_ptr<VideoRequest> req;
         RadVideoGeom  geom{};
         int64_t       rows = 0, dec_rows = 0;
+        /* The packed sequence's segments (RadVideoGenBatch::n_seg): bounds and modulation kinds,
+         * at the full size and at the small one. */
+        std::vector<int32_t> seg, seg_kind, seg_small, seg_kind_small;
         int32_t       n_chunks = 0;
         int64_t       n_samples = 0;     /* the soundtrack's samples a channel */
         VideoSchedule sched;
@@ -106,7 +109,10 @@ private:
     /* Staging regions: their offsets in the host span and every rank's slab. */
     struct Region { int64_t off = 0, bytes = 0, used = 0; };
     enum { R_TOK, R_POS, R_CU, R_ROPE, R_GEOM, R_SCHED, R_TV, R_TA, R_SEED, R_LANE, R_FIRST,
-           R_SEG, R_LAT, R_UP, R_IMG, R_GUIDE, R_N };
+           R_SEG, R_LAT, R_UP, R_IMG, R_GUIDE,
+           /* keyframes: the prompt's M-RoPE, the vision rows, the encoder's patches, coordinates
+            * and segments, and the pictures for the plugin's own encoder */
+           R_MROPE, R_MMROW, R_ENCPIX, R_ENCCRD, R_ENCCU, R_KF, R_N };
 
     template <class T> T* hptr(int r) const { return reinterpret_cast<T*>(host_ + reg_[r].off); }
     template <class T> T* dptr(int rank, int r) const {
@@ -119,6 +125,8 @@ private:
     int32_t predicted_chunks(double log_seconds, std::string* note) const;
     void base_batches(const Job& j, const RadVideoGeom& g, int64_t n_tok, int step);
     void stage_geom(const Job& j, const RadVideoGeom& g, int64_t rows, int32_t chunk);
+    int  segments(const VideoRequest& r, const RadVideoGeom& g, int64_t rows,
+                  std::vector<int32_t>* seg, std::vector<int32_t>* kind) const;
     void stage_sched(const Job& j, int32_t i, bool to_clean);
     void stage_seed(const Job& j);
 
@@ -142,6 +150,8 @@ private:
     std::string         name_;
     PositionsFn         positions_ = nullptr;
     int64_t             max_tok_ = 0;
+    int64_t             max_enc_ = 0, patch_dim_ = 0;   /* the vision tower's pass, keyframes */
+    std::vector<int32_t> host_seg_kind_;                 /* RadVideoGenBatch::seg_kind_h */
     std::vector<RankIO> ranks_;
 
     char*               host_ = nullptr;   /* pinned, same layout as each slab */

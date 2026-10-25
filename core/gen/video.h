@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "mm/processor.h"
 
 #include <atomic>
 #include <cmath>
@@ -93,6 +94,13 @@ struct VideoRequest {
      * first evaluations run at (video_small_size under upscaling, else the video's), already
      * prepared as the model's pipeline prepares it; empty for none. */
     std::vector<uint8_t> image;
+    /* Keyframes (RadVideoGenDecl::max_keyframes), in the order the prompt presents them: each
+     * [height, width, 3] u8 RGB at the video's size, and at the small size in `keyframes_small`
+     * when the request upscales; `kf_last` 1 for one anchored at the last frame, 0 the first.
+     * `media` places their pictures in `tokens` for the vision tower; null without keyframes. */
+    std::vector<std::vector<uint8_t>> keyframes, keyframes_small;
+    std::vector<int32_t> kf_last;
+    std::shared_ptr<mm::PromptMedia> media;
     /* The decoder (RadVideoGenDecl::decoders) by its index; 0 the model's default. */
     int32_t  decoder = 0;
     /* The runtime LoRA slot the request's conditioning and denoising passes run with

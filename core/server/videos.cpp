@@ -156,13 +156,18 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     /* JSON, or a form whose fields are strings (OpenAI's clients send the create call as a form,
      * since it may carry a file). */
     json body = json::object();
-    std::vector<uint8_t> ref_bytes;
-    bool has_ref = false;
+    std::vector<uint8_t> ref_bytes, last_bytes;
+    bool has_ref = false, has_last = false;
     if (!req.form.empty()) {
         for (const FormPart& p : req.form) {
             if (p.name == "input_reference" && !p.filename.empty()) {
                 ref_bytes.assign(p.data.begin(), p.data.end());
                 has_ref = true;
+                continue;
+            }
+            if (p.name == "last_reference" && !p.filename.empty()) {
+                last_bytes.assign(p.data.begin(), p.data.end());
+                has_last = true;
                 continue;
             }
             if (!p.filename.empty())
@@ -184,7 +189,8 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             return error_response(err, req.peer);
     }
     static const char* kKnown[] = {
-        "model", "prompt", "seconds", "size", "input_reference", "seed", "num_inference_steps",
+        "model", "prompt", "seconds", "size", "input_reference", "last_reference", "seed",
+        "num_inference_steps",
         "task", "target", "conditions", "user", "latent_upscale", "upscale_refine_steps",
         "negative_prompt", "decoder", "loras", "lora",
         /* RadVideoGenBatch::guidance_h's order */
@@ -224,9 +230,10 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                                                                  "adapters (--lora, --lora-dir)"),
                                   req.peer);
     }
-    if (has(body, "input_reference")) {
-        /* JSON: a data URL, as a string or an image_url object. */
-        const json& v = body["input_reference"];
+    /* JSON: a picture as a data URL, as a string or an image_url object. */
+    for (const char* key : { "input_reference", "last_reference" }) {
+        if (!has(body, key)) continue;
+        const json& v = body[key];
         std::string u;
         if (v.is_string()) u = v.get<std::string>();
         else if (v.is_object() && v.contains("image_url") && v["image_url"].is_string())
@@ -235,21 +242,29 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                  v["image_url"].contains("url") && v["image_url"]["url"].is_string())
             u = v["image_url"]["url"].get<std::string>();
         else
-            return bad("input_reference", "a picture is a file, a data: URL, or an object with an "
-                                          "image_url");
+            return bad(key, "a picture is a file, a data: URL, or an object with an image_url");
+        const bool last = !std::strcmp(key, "last_reference");
         ApiError err;
-        if (decode_media_url(u, "input_reference", &ref_bytes, &err) < 0)
+        if (decode_media_url(u, key, last ? &last_bytes : &ref_bytes, &err) < 0)
             return error_response(err, req.peer);
-        has_ref = true;
+        (last ? has_last : has_ref) = true;
     }
-    if (has_ref && !info.image_cond)
+    /* Keyframes (a model that anchors pictures at its first and last frame), or a first frame. */
+    const bool keyframes = info.max_keyframes > 0;
+    if (has_ref && !info.image_cond && !keyframes)
         return error_response(err_unsupported("input_reference", "this model makes video from "
                                               "text only"), req.peer);
-    const std::string task_want = has_ref ? "i2va" : "t2va";
+    if (has_last && info.max_keyframes < 2)
+        return error_response(err_unsupported("last_reference", "this model takes no last "
+                                              "frame"), req.peer);
+    const bool pictures = has_ref || has_last;
+    const std::string task_want = !pictures ? "t2va" : keyframes ? "fl2va" : "i2va";
     if (has(body, "task") && (!body["task"].is_string() ||
-                              body["task"].get<std::string>() != task_want)) {
-        ApiError e = err_unsupported("task", has_ref ? "a video from a picture is i2va"
-                                                     : "this request makes video from text: t2va");
+                              (body["task"].get<std::string>() != task_want &&
+                               !(keyframes && pictures && body["task"].get<std::string>() == "i2va")))) {
+        ApiError e = err_unsupported("task", !pictures ? "this request makes video from text: t2va"
+                                     : keyframes ? "a video from a first and/or last frame is fl2va"
+                                                 : "a video from a picture is i2va");
         e.supported = { task_want };
         return error_response(e, req.peer);
     }
@@ -458,6 +473,85 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             put(text, false);
             put(t.substr(p + kSlot.size()), true);
         };
+        /* Keyframes: each picture presented before the prompt (keyframe_tmpl), its tokens the
+         * processor's run for the vision tower; first stretched onto the video's size, last
+         * cropped to cover it, both Lanczos, then again at the small size when upscaling. */
+        if (keyframes && pictures) {
+            int32_t sw = 0, sh = 0;
+            if (r->upscale > 1.0) {
+                RadVideoGenDecl geo{};
+                geo.size_multiple = info.size_multiple;
+                gen::video_small_size(geo, r->width, r->height, r->upscale, &sw, &sh);
+            }
+            auto fit = [](const mm::FrameRGBA& a, int32_t w, int32_t h, bool cover) {
+                mm::FrameRGBA src = a, out;
+                if (cover) {
+                    /* comfy.utils.common_upscale's "center" crop */
+                    const double oa = (double)a.w / a.h, na = (double)w / h;
+                    int32_t x = 0, y = 0;
+                    if (oa > na) x = (int32_t)std::lround((a.w - a.w * (na / oa)) / 2.0);
+                    else if (oa < na) y = (int32_t)std::lround((a.h - a.h * (oa / na)) / 2.0);
+                    src.w = a.w - 2 * x;
+                    src.h = a.h - 2 * y;
+                    src.rgba.resize((size_t)src.w * src.h * 4);
+                    for (int32_t r0 = 0; r0 < src.h; ++r0)
+                        std::memcpy(&src.rgba[(size_t)r0 * src.w * 4],
+                                    &a.rgba[((size_t)(r0 + y) * a.w + x) * 4], (size_t)src.w * 4);
+                }
+                mm::resize_lanczos_rgba(src, w, h, &out);
+                std::vector<uint8_t> rgb((size_t)w * h * 3);
+                for (size_t i = 0, n = (size_t)w * h; i < n; ++i)
+                    std::memcpy(&rgb[3 * i], &out.rgba[4 * i], 3);
+                return rgb;
+            };
+            auto pm = std::make_shared<mm::PromptMedia>();
+            int n = 0;
+            for (int last = 0; last < 2; ++last) {
+                if (!(last ? has_last : has_ref)) continue;
+                const char* key = last ? "last_reference" : "input_reference";
+                const std::vector<uint8_t>& bytes = last ? last_bytes : ref_bytes;
+                mm::Frame f;
+                std::string why;
+                if (mm::decode_image(bytes.data(), bytes.size(), kMaxRefPixels, &f, &why) < 0)
+                    return bad(key, "the picture could not be read: " + why);
+                mm::FrameRGBA a;
+                a.w = f.w;
+                a.h = f.h;
+                a.rgba.resize((size_t)f.w * f.h * 4);
+                for (size_t i = 0, np = (size_t)f.w * f.h; i < np; ++i) {
+                    std::memcpy(&a.rgba[4 * i], &f.rgb[3 * i], 3);
+                    a.rgba[4 * i + 3] = 255;
+                }
+                mm::Frame kf;
+                kf.w = r->width;
+                kf.h = r->height;
+                kf.rgb = fit(a, r->width, r->height, last != 0);
+                std::shared_ptr<mm::Item> it;
+                if (deps_.videos->picture(kf, &it, &why) < 0 || !it)
+                    return bad(key, "the picture could not be used: " + why);
+                if (sw > 0) r->keyframes_small.push_back(fit(a, sw, sh, last != 0));
+                r->keyframes.push_back(std::move(kf.rgb));
+                r->kf_last.push_back(last);
+                std::string t = info.keyframe_tmpl;
+                const std::string num = std::to_string(++n);
+                for (size_t q; (q = t.find("{n}")) != std::string::npos;) t.replace(q, 3, num);
+                const size_t q = t.find("{image}");
+                auto put = [&](const std::string& s) {
+                    if (s.empty()) return;
+                    const auto ids = deps_.tok->encode(s, false, true);
+                    r->tokens.insert(r->tokens.end(), ids.begin(), ids.end());
+                };
+                put(t.substr(0, q));
+                mm::Placed pl;
+                pl.item = it;
+                pl.tok = (int32_t)r->tokens.size();
+                r->tokens.insert(r->tokens.end(), it->expand.begin(), it->expand.end());
+                pm->items.push_back(std::move(pl));
+                put(t.substr(q + 7));
+            }
+            pm->layout();
+            r->media = std::move(pm);
+        }
         render(prompt, &r->tokens);
         if ((int64_t)r->tokens.size() > info.max_text)
             return bad("prompt", "the prompt is " + std::to_string(r->tokens.size()) +
@@ -474,7 +568,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
 
     /* ---- the first frame, at the size the first steps run at */
-    if (has_ref) {
+    if (has_ref && !keyframes) {
         int32_t fw = r->width, fh = r->height;
         if (r->upscale > 1.0) {
             RadVideoGenDecl geo{};   /* video_small_size reads the size multiple only */
@@ -538,7 +632,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         j->guidance[i] = std::isnan(r->guidance[i]) ? info.guidance_default[i] : r->guidance[i];
     j->has_negative = info.guidance && (j->guidance[0] != 1.0 || j->guidance[4] != 1.0);
     if (j->has_negative) j->negative = negative;
-    j->from_image = !r->image.empty();
+    j->from_image = !r->image.empty() || !r->keyframes.empty();
     j->decoder = decoder;
     const double upscale = r->upscale;
     {

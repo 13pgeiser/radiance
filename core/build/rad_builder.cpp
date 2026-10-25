@@ -1794,8 +1794,20 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
             return RAD_E_INVAL;
         }
     }
+    if (d->max_keyframes < 0 || d->max_keyframes > RAD_VIDEO_MAX_KEYFRAMES ||
+        (d->max_keyframes > 0 &&
+         (!d->keyframe_tmpl || !std::strstr(d->keyframe_tmpl, "{image}") || d->kf_tile <= 0 ||
+          d->kf_tile % d->latent_scale || d->kf_tile_overlap < 0 ||
+          d->kf_tile_overlap >= d->kf_tile || d->kf_tile_overlap % d->latent_scale))) {
+        err(RAD_E_INVAL, "declare_video_generator '%s': %d keyframes; at most 2, each presented "
+                         "by a keyframe_tmpl that holds {image}, encoded in tiles of %d pixels at "
+                         "least %d apart, whole latents", nm, (int)d->max_keyframes,
+            (int)d->kf_tile, (int)d->kf_tile_overlap);
+        return RAD_E_INVAL;
+    }
     prog_.vgen_str.name = nm;
     prog_.vgen_str.tmpl = d->tmpl;
+    prog_.vgen_str.keyframe_tmpl = d->keyframe_tmpl ? d->keyframe_tmpl : "";
     prog_.vgen_str.rungs.assign(d->rungs, d->rungs + d->n_rungs);
     prog_.vgen_str.refine_rungs.assign(d->refine_rungs, d->refine_rungs + d->n_refine_rungs);
     prog_.vgen_str.default_negative = d->default_negative ? d->default_negative : "";
@@ -1828,6 +1840,7 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
     prog_.video_gen.default_negative = nullptr;
     prog_.video_gen.decoders = nullptr;
     prog_.video_gen.decoder_max_area = nullptr;
+    prog_.video_gen.keyframe_tmpl = nullptr;
     return RAD_OK;
 }
 

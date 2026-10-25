@@ -53,8 +53,17 @@ extern "C" {
  * header) with the per-row `rad_kernel_reference` override. Every upstream field is trailing and
  * zero-defaulted, and `RadKVStream` loses our never-read `scratch` (80 -> 72 bytes), so a plugin
  * built against 26-29 keeps the offsets it reads only if it is rebuilt; the loss of a middle
- * pointer in `RadKVStream` is why this is a bump even before upstream's additions. */
-#define RAD_ABI_VERSION 30u
+ * pointer in `RadKVStream` is why this is a bump even before upstream's additions.
+ *
+ * 31: a video generator's keyframes (MiniMax-H3's first and last frame). `RadVideoGenDecl` grows
+ * `max_keyframes`, `keyframe_tmpl`, `kf_tile` and `kf_tile_overlap`; `RadVideoGeom` grows
+ * `n_keyframes` and the per-keyframe `keyframe_frame`/`keyframe_tok`/`keyframe_ntok`
+ * (RAD_VIDEO_MAX_KEYFRAMES places each); `RadVideoGenBatch` grows `kf_image`, `kf_small`,
+ * `kf_w`/`kf_h`, `n_seg` and `seg_kind_h` (the packed sequence's segments, RAD_VSEG_*), and
+ * RAD_VGEOM_N goes from 40 to 48 for RAD_VGEOM_KF/RAD_VGEOM_KF_SMALL. All trailing and
+ * zero-defaulted: a generator without keyframes declares and reads what it did, but the structs and
+ * the geometry are larger, so a plugin must be rebuilt against 31. */
+#define RAD_ABI_VERSION 31u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:

@@ -2639,10 +2639,19 @@ int Engine::run_server() {
      * lengths. */
     struct VideoBridge final : server::IVideoGen {
         gen::VideoDriver*    drv = nullptr;
+        const mm::Processor* proc = nullptr;
         server::VideoGenInfo inf;
         const server::VideoGenInfo& info() const override { return inf; }
         int submit(std::unique_ptr<gen::VideoRequest> r, std::string* why) override {
             return drv->submit(std::move(r), why);
+        }
+        int picture(const mm::Frame& f, std::shared_ptr<mm::Item>* out,
+                    std::string* why) override {
+            if (!proc) {
+                if (why) *why = "this server reads no pictures (--mm-max-patches 0)";
+                return RAD_E_UNSUPPORTED;
+            }
+            return proc->image_from(f, out, why);
         }
         int64_t queued() const override { return drv->queued(); }
         int64_t running() const override { return drv->running(); }
@@ -2688,6 +2697,11 @@ int Engine::run_server() {
                      "needs libx264; this build's libavcodec has none, so input_reference is "
                      "refused", in.name.c_str(), (int)in.image_crf);
         in.max_lanes = vd.max_lanes;
+        if (vd.max_keyframes > 0 && mm_proc) {
+            in.max_keyframes = vd.max_keyframes;
+            in.keyframe_tmpl = pg.vgen_str.keyframe_tmpl;
+        }
+        video_bridge.proc = mm_proc.get();
         video_bridge.drv = vid_gen_;
         d.videos = &video_bridge;
         if (cfg_.served_model_name.empty() && !in.name.empty()) {
