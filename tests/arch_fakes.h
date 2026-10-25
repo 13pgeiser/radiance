@@ -118,6 +118,8 @@ struct RadBuilder {
     bool           drafter_shared = false;
     int            drafter_pos = -1;
     int64_t        drafter_short = 0;     /* rad_drafter_short_block */
+    /* A tree drafter's parents buffer (rad_drafter_tree), 0 for a chain. */
+    rad_buf        drafter_parents = 0;
 
     /* The buffers named to rad_buf_concurrent: the ones a second lane touches. */
     std::vector<rad_buf> concurrent;
@@ -367,6 +369,11 @@ extern "C" int rad_drafter_shared_kv(RadBuilder* b, int pos_offset) {
         return RAD_E_STATE;
     b->drafter_shared = true;
     b->drafter_pos = pos_offset;
+    return RAD_OK;
+}
+extern "C" int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
+    if (!b || b->drafter.kind != RAD_DRAFT_BLOCK || parents == 0) return RAD_E_STATE;
+    b->drafter_parents = parents;
     return RAD_OK;
 }
 /* The core's chaining decision as the recorder answers it (it has no chaining backend): 0 unless a

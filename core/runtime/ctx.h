@@ -230,6 +230,10 @@ public:
 
     void* weight_ptr(rad_weight w);
     void* buf_ptr(rad_buf b);
+    /* A KV group's pool on this rank, or null for a handle out of range. */
+    const KVPoolBinding* kv_binding(uint32_t g) const {
+        return g < kv_.size() ? &kv_[g] : nullptr;
+    }
 
     /* ---------------------------------------------------------- routing (spec §5.5) */
     int route_report(int layer, const RadRouting* r);

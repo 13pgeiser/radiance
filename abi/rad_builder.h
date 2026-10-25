@@ -240,6 +240,16 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int      draft_coupling;
+
+    /* ---- appended in ABI 27 (tree verification) */
+    /* Nonzero: grow the block drafter's proposals into a tree (rad_drafter_tree) where the plugin
+     * can. The engine sets it where the plugin's probe said trees pay (RadArchProbe::tree_pays)
+     * and the drafter decodes speculatively, or where RADIANCE_DRAFT_TREE=1 asks; =0 keeps the
+     * chain. A plugin that grows no trees ignores it. 64-bit so it starts past the older
+     * struct's tail padding, where a plugin built against it would read nothing.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int64_t  draft_tree;
 } RadBuildCtx;
 
 /* ================================================================== control vectors */
@@ -721,6 +731,25 @@ int rad_declare_drafter(RadBuilder* b, const RadDrafterDecl* d);
  * moves nothing else (the context ends at the committed position either way), and which one a
  * checkpoint was trained with is the plugin's to know. */
 int rad_drafter_shared_kv(RadBuilder* b, int pos_offset);
+
+/* A block drafter whose one pass proposes a tree rather than a chain. Called once, after
+ * rad_declare_drafter. `parents` is an i32 buffer at the proposal's pitch: row i's j-th entry is
+ * the parent of the proposal's j-th token as a node index, 0 for the token the verify starts from
+ * (the bonus token) and j' + 1 for the proposal's j'-th token, with every parent before its child.
+ * Additive export; RAD_ABI_VERSION does not move.
+ *
+ * Each verify then runs the proposal as a tree in the same rows: node j at row j, rotated at the
+ * committed end + its depth, its K and V stored at the committed end + j, and every trunk step
+ * carries RadBatch::spec_parent, which the plugin hands its attention so a row sees, inside its
+ * own block, only its ancestors. The acceptance follows the deepest root path the target agrees
+ * with; the core then moves that path's K and V into place in every paged group. A proposal from
+ * prompt lookup is verified as the chain-shaped tree.
+ *
+ * Requirements on the plugin: the trunk's attention honours spec_parent on every decode row; the
+ * drafter's context pass stores K and V through the slot mapping only (it is staged per node, the
+ * rejected ones at slot -1); and the step is issued ahead, behind which the block driver queues
+ * the drafter's passes (the KL mode drafts nothing, so trees do not apply there). */
+int rad_drafter_tree(RadBuilder* b, rad_buf parents);
 
 /* Whether this engine's launches chain (RadKernelChainFn, abi/rad_abi.h): the core's decision, on
  * the AQL backend only, which keeps a completion counter per queue, where the model's plugin
@@ -1443,6 +1472,14 @@ typedef struct RadArchProbe {
      * and its kernels read that width. --state-cache-dtype f16 is refused at startup with the
      * plugin named when this is 0. */
     int32_t state_f16_ok;
+
+    /* ---- appended in ABI 27 (tree verification) */
+    /* Nonzero when this plugin can grow its block drafter's proposals into a tree
+     * (rad_drafter_tree) and measured its speculative step faster with one. The core then asks for
+     * a tree (RadBuildCtx::draft_tree) wherever that drafter decodes speculatively;
+     * RADIANCE_DRAFT_TREE overrides either way. Zero keeps the chain: a plugin that never measured
+     * trees asks for none. */
+    int32_t tree_pays;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

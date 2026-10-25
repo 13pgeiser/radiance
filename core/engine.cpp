@@ -409,6 +409,14 @@ int Engine::step_loop() {
      * pass issued ahead would overwrite them. */
     pipelining_ = !cfg_.kld() && !embedding_ &&
                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
+    /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
+     * drafts nothing and an embedding model declares no drafter, so no server reaches this today;
+     * it keeps a tree from running unverified should another path turn pipelining off. */
+    if (tree_ && !pipelining_) {
+        RAD_ERR("speculation: drafter '%s' proposes trees, which are verified only on steps issued "
+                "ahead, and this server issues none; ask the plugin for a chain", drafter_.name);
+        return fail_loop(RAD_E_UNSUPPORTED);
+    }
     const bool t_on = (int)log_level() >= (int)Log::Debug;
     /* The next step's forward pass when already issued behind the previous step, before its
      * readback (Scheduler::step_next). */
@@ -751,6 +759,7 @@ int Engine::step_loop() {
             res.lp        = so.lp.data();
             res.first_row = so.first_row.data();
         }
+        res.path = so.path.empty() ? nullptr : so.path.data();
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -944,10 +953,11 @@ int Engine::collect_scored_rows() {
 /* One sampled row's logprobs into the step's table, sized on first use. A non-finite row
  * (RAD_E_INVAL) is left at token -1, and the scheduler fails only that request. A row outside the
  * step, or never staged for logprobs, is an engine error. */
-int Engine::row_logprobs(StepOut& so, int32_t row, int32_t token) {
+int Engine::row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at) {
     if (so.lp.empty()) so.lp.resize((size_t)so.n_rows);
-    if (row < 0 || row >= so.n_rows) return RAD_E_STATE;
-    TokenLogprobs& lp = so.lp[(size_t)row];
+    if (at < 0) at = row;
+    if (row < 0 || row >= so.n_rows || at >= so.n_rows) return RAD_E_STATE;
+    TokenLogprobs& lp = so.lp[(size_t)at];
     const int s = ranks_[0]->sampler.logprobs_for(row, token, &lp);
     if (s == RAD_E_INVAL) { lp = TokenLogprobs{}; return RAD_OK; }
     return s;
@@ -961,6 +971,7 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     so.accepted.assign(plan.e.size(), 0);
     so.eos.assign(plan.e.size(), 0);
     so.lp.clear();
+    so.path.clear();
     if (so.n_rows <= 0) return RAD_OK;
 
     so.rows.resize((size_t)so.n_rows);
@@ -1010,7 +1021,16 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             if (!e.req) continue;
             int32_t out[RAD_SCHED_MAX_SPEC + 1] = { 0 };
             int32_t acc = 0;
-            RAD_TRY(accept_greedy(e.draft, e.n_spec, &so.rows[(size_t)so.first_row[i]], out, &acc));
+            /* A tree step verifies every proposal as a tree (a chain one as the chain-shaped
+             * tree), as the card's acceptance does; `path` names the accepted nodes. */
+            int32_t path[RAD_SCHED_MAX_SPEC] = { 0 };
+            const bool tree = plan.spec_is_tree;
+            if (tree)
+                RAD_TRY(accept_tree(e.draft, e.draft_parent, e.n_spec,
+                                    &so.rows[(size_t)so.first_row[i]], out, path, &acc));
+            else
+                RAD_TRY(accept_greedy(e.draft, e.n_spec, &so.rows[(size_t)so.first_row[i]], out,
+                                      &acc));
 
             /* Truncated at the first end-of-generation token, so `accepted` and `token` (which
              * drive the KV rollback, the conv cursor and the emitted text) say how far the step
@@ -1021,11 +1041,19 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
             so.accepted[i] = acc;
             so.token[i]    = out[acc];
             so.eos[i]      = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+            if (tree) {
+                if (so.path.empty()) so.path.assign(plan.e.size() * RAD_SCHED_MAX_SPEC, 0);
+                for (int32_t t = 0; t < acc; ++t) so.path[i * RAD_SCHED_MAX_SPEC + t] = path[t];
+            }
             /* Each emitted token's logprobs come from its own row, the distribution it was drawn
-             * from. */
+             * from: on a tree, the row of the node it follows. They are filed as the entry's j-th
+             * emitted token (StepResult::lp), whichever row they came from. */
             if (e.req && e.req->sp.n_probs >= 0)
-                for (int32_t j = 0; j <= acc; ++j)
-                    RAD_TRY(row_logprobs(so, so.first_row[i] + j, out[j]));
+                for (int32_t j = 0; j <= acc; ++j) {
+                    const int32_t from = tree && j > 0 ? path[j - 1] : j;
+                    RAD_TRY(row_logprobs(so, so.first_row[i] + from, out[j],
+                                         so.first_row[i] + j));
+                }
             /* Advance the grammar over every emitted token, accepted drafts included, up to the
              * truncated `acc`, so it sees exactly what the client sees. */
             if (e.req)

@@ -122,6 +122,16 @@ struct Dflash2 {
         int64_t group    = 16;
         int64_t sel_rank = 256;   /* the codebooks' width */
         int64_t sel_topk = 16;    /* candidates kept per position */
+        /* Propose a tree of `steps()` nodes instead of the selector's one path (`dflash_tree`,
+         * rad_drafter_tree): best-first over the candidate lattice by path probability, each
+         * edge's probability the softmax of its scores over the K candidates divided by
+         * `tree_temp`. False: the greedy walk. */
+        bool    tree      = false;
+        double  tree_temp = 1.0;
+        /* A tree's draft nodes a step, 0 for `steps()`. More than the block drafts is a wider tree
+         * over the same lattice (its depth is still at most `steps()`); the proposal buffers, the
+         * drafter's declared depth and the verify are this wide. */
+        int64_t tree_nodes = 0;
         int64_t window   = 0;     /* sliding attention width, 0 for none */
         int     causal   = 0;
         /* The target's embedding scale, applied to the query block as the drafter was trained
@@ -136,6 +146,7 @@ struct Dflash2 {
          * it was. */
         int     short_block = 0;
         int64_t steps() const { return block - 1; }
+        int64_t nodes() const { return tree && tree_nodes > 0 ? tree_nodes : steps(); }
         int64_t ng(int64_t n_embd) const { return group ? n_embd / group : 0; }
         /* The kernel projection emits [2, taps, NG] per token (prepare's set, then finish's);
          * `dflash_conv` reads a slice of it at the full row pitch. */
@@ -190,6 +201,8 @@ struct Dflash2 {
         rad_buf dpair = 0;  /* [srows, sel_topk, 2]         f32 */
         rad_buf dgath = 0;  /* [srows, world * sel_topk, 2] f32 */
         rad_buf tokens = 0; /* [max_seqs, steps] i32  the draft; the engine reads it by name */
+        /* [max_seqs, steps] i32  a tree's parents (Config::tree, rad_drafter_tree); 0 otherwise */
+        rad_buf parents = 0;
     };
 
     /* Whether the 2-bit draft head is vocab-sharded (rad_arch.h: vocab_head_sharded), so whoever
@@ -932,8 +945,31 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                   RAD_WEIGHTS(w_selp)),
               {w.sel_h}, {w.hp});
     /* `anchor_stride` is `block`: the operand is the step's token_ids, `block` per sequence with
-     * the anchor first. */
-    op_sel = rw(b, RAD_OP(b, "dflash_select",
+     * the anchor first.
+     *
+     * A tree (Config::tree): `dflash_tree` grows `steps` nodes best-first over the same lattice
+     * and the same edge scores, writing each node's parent beside its token. Where no library
+     * serves it the block falls back to the chain and says so; the caller reads `cfg.tree` after
+     * declare to decide whether to tell the core (rad_drafter_tree). */
+    if (cfg.tree) {
+        op_sel = RAD_OP(b, "dflash_tree",
+                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", cfg.steps()),
+                              RAD_INT("top_k", cfg.sel_topk), RAD_INT("rank", cfg.sel_rank),
+                              RAD_INT("n_vocab", g.n_vocab_all),
+                              RAD_INT("anchor_stride", cfg.block),
+                              RAD_INT("nodes", cfg.nodes()), RAD_F64("temp", cfg.tree_temp),
+                              RAD_STR("dtype", g.dtype)),
+                   RAD_WEIGHTS(w_pred, w_succ));
+        if (op_sel && rad_op_resolved(b, op_sel)) {
+            rw(b, op_sel, {w.cand, w.unary, w.hp}, {w.tokens, w.parents});
+        } else {
+            rad_note(b, "DFlash2: no library serves dflash_tree here; the drafter proposes its "
+                        "selector's chain");
+            cfg.tree = false;
+            op_sel = 0;
+        }
+    }
+    if (!cfg.tree) op_sel = rw(b, RAD_OP(b, "dflash_select",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", cfg.steps()),
                               RAD_INT("top_k", cfg.sel_topk), RAD_INT("rank", cfg.sel_rank),
                               RAD_INT("n_vocab", g.n_vocab_all),
@@ -1157,10 +1193,16 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     }
 
     RAD_ISSUE_N(c, op_hp, S, brows(w.sel_h, S), RAD_W(w_selp), brows(w.hp, S));
-    RAD_ISSUE_N(c, lo ? op_sel_lo : op_sel, batch->n_seq, bcol(w.cand, 0, cfg.sel_topk, S),
-                bcol(w.unary, 0, cfg.sel_topk, S), brows(w.hp, S),
-                praw(batch->token_ids, RAD_I32, T), RAD_W(w_pred), RAD_W(w_succ),
-                brows(w.tokens, batch->n_seq));
+    if (cfg.tree)
+        RAD_ISSUE_N(c, op_sel, batch->n_seq, bcol(w.cand, 0, cfg.sel_topk, S),
+                    bcol(w.unary, 0, cfg.sel_topk, S), brows(w.hp, S),
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(w_pred), RAD_W(w_succ),
+                    brows(w.tokens, batch->n_seq), brows(w.parents, batch->n_seq));
+    else
+        RAD_ISSUE_N(c, lo ? op_sel_lo : op_sel, batch->n_seq, bcol(w.cand, 0, cfg.sel_topk, S),
+                    bcol(w.unary, 0, cfg.sel_topk, S), brows(w.hp, S),
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(w_pred), RAD_W(w_succ),
+                    brows(w.tokens, batch->n_seq));
 }
 
 }  /* namespace arch */

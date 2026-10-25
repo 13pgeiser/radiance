@@ -898,6 +898,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_seqs   = cfg_.max_seqs;
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
+    bc.draft_tree = draft_tree_ ? 1 : 0;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
@@ -1100,6 +1101,26 @@ int Engine::declare() {
                                    "speculatively";
         RAD_INFO("chained launches: %s -- %s", on ? "on" : "off", why);
         decide("chained launches", on ? "on" : "off", why);
+    }
+    /* Trees: a block drafter's proposals verified as a tree, where the model's plugin measured a
+     * gain with one (RadArchProbe::tree_pays; the Gemma 4 31B with DFlash2: +7% single-stream
+     * decode, +6-9% aggregate at 1-16 users on 4x R9700) and the drafter decodes speculatively.
+     * RADIANCE_DRAFT_TREE=0 keeps the chain, =1 asks for a tree wherever the plugin grows one. */
+    {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb);
+        const char* e = std::getenv("RADIANCE_DRAFT_TREE");
+        const bool said = e && *e && std::strcmp(e, "auto") != 0;
+        /* A tree is verified only behind a step issued ahead (step_loop). The KL mode, which issues
+         * none, drafts nothing either (n_spec is 0 there by now), so this never runs under it. */
+        const bool asked = said && std::strcmp(e, "0") != 0;
+        draft_tree_ = cfg_.n_spec > 0 && (said ? asked : pb.tree_pays != 0);
+        if (cfg_.n_spec > 0 && (said || pb.tree_pays)) {
+            const char* why = said ? "RADIANCE_DRAFT_TREE says so"
+                                   : "the model's plugin measured a gain with them";
+            RAD_INFO("draft trees: %s -- %s", draft_tree_ ? "asked" : "off", why);
+            decide("RADIANCE_DRAFT_TREE", draft_tree_ ? "1" : "0", why);
+        }
     }
     /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
      * encoder (`radiance.encoder` names one) and the deployment is not text-only. */
@@ -1358,6 +1379,18 @@ int Engine::declare() {
                  (long long)(drafter_short_ - ((drafter_.block > 0 ? drafter_.block
                                                                    : drafter_.depth + 1) -
                                                drafter_.depth)));
+    /* A tree drafter (rad_drafter_tree): its parents plane rides with the proposal. */
+    tree_         = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && p0.drafter_tree;
+    tree_parents_ = tree_ ? p0.drafter_parents : 0;
+    if (tree_)
+        RAD_INFO("speculation: '%s' proposes a tree of %d node(s); each verify follows the deepest "
+                 "path the target agrees with, and that path's K and V move into place",
+                 drafter_.name, drafter_.depth);
+    if (tree_ && drafter_short_) {
+        RAD_WARN("--draft-short-from %lld: '%s' proposes a tree, which runs at its own block only; "
+                 "it keeps its own block", (long long)cfg_.draft_short_from, drafter_name_.c_str());
+        drafter_short_ = 0;
+    }
     if (drafter_.kind != RAD_DRAFT_NONE) {
         /* A zero proposal handle means the sampler's token buffer: the head's logits go through
          * the ordinary sampler chain. */

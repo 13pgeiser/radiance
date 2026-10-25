@@ -82,6 +82,10 @@ struct R4DArgs {
     // The engine's chained launch (RadKernelChainFn, r4d_chain.h): the decode path launches its
     // chained forms. fill_paged sets it from the resolved `chain` parameter.
     int  chain;
+    // A tree verify (attn_paged_qrow_tree, docs/OPS.md): RadBatch::spec_parent, one int32 a query
+    // row, -2 for an ordinary causal row, else the row's parent's index within its sequence's rows
+    // (-1 for the block's first). Read only by the O_TREE instances; null elsewhere.
+    const int* spec_parent;
 };
 
 // Rows of q and out. The split-KV scratch is laid out by dense query row, so the host sizing hook
@@ -129,6 +133,9 @@ long r4d_attn_decode_h128_gqa2w_scratch_bytes(const R4DArgs* a);
 // ...with q at R4DArgs::q_ld (attn_paged_qrow).
 int  r4d_attn_decode_h256_gqa2_qld_fp8kv  (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_qld_bf16kv (const R4DArgs* a, hipStream_t stream);
+// ...and a tree verify's mask from R4DArgs::spec_parent (attn_paged_qrow_tree).
+int  r4d_attn_decode_h256_gqa2_qld_tree_fp8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_qld_tree_bf16kv (const R4DArgs* a, hipStream_t stream);
 // The geometry the attention kernels above are compiled for, so a caller can check a model
 // before the first launch.
 void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max_decode_rows);

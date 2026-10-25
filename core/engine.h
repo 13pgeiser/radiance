@@ -254,6 +254,9 @@ private:
         /* [n_rows] each sampled row's logprobs, for the rows of requests that asked for them;
          * empty on a step with none. */
         std::vector<TokenLogprobs> lp;
+        /* [n_seq][RAD_SCHED_MAX_SPEC] on a tree step (StepPlan::spec_is_tree): each entry's
+         * accepted nodes in commit order (accept_tree's path). Empty on a chain step. */
+        std::vector<int32_t> path;
     };
 
     /* The text frontend, loaded from the container. The sampler's grammars walk `vocab_view_`,
@@ -327,7 +330,9 @@ private:
      * them. */
     int  collect_issue(StepOut& so);
     int  collect_step(const RadBatch* b, StepOut& so);
-    int  row_logprobs(StepOut& so, int32_t row, int32_t token);
+    /* `row`'s logprobs for `token`, filed at `at` (default `row`): a tree verify emits a token from
+     * its parent node's row but files it as the entry's j-th emitted token. */
+    int  row_logprobs(StepOut& so, int32_t row, int32_t token, int32_t at = -1);
     /* The step's end on the card: after its last draft pass and the host readbacks, before the
      * step issued ahead. collect_step waits on this event, not the stream, so the card runs the
      * next step while the host commits this one. */
@@ -437,7 +442,16 @@ private:
      * both behind the step before its readback and finish_block_drafter publishes the proposals
      * after the commit, so the step can be issued ahead. */
     bool block_drafting() const;
+    /* RadBuildCtx::draft_tree for every declare: decided once in declare() from the plugin's probe
+     * (RadArchProbe::tree_pays) and RADIANCE_DRAFT_TREE. */
+    bool draft_tree_ = false;
     int  block_pass(const RadBatch* db, const char* what, int step);
+    /* A tree drafter (rad_drafter_tree), driven on the card only: ADV_BTAKE takes its parents,
+     * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
+     * the context pass by that path. */
+    bool    tree_ = false;
+    rad_buf tree_parents_ = 0;
+    int     tree_compact(int rows);
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short

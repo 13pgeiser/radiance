@@ -394,6 +394,10 @@ public:
     int32_t        drafter_pos_offset = 0;
     /* A block drafter's shorter block (rad_drafter_short_block), 0 when it serves only its own. */
     int64_t        drafter_short_block = 0;
+    /* A block drafter that proposes a tree (rad_drafter_tree): `drafter_parents` holds each
+     * proposal's parent node, at the proposal's pitch. False and 0 for a chain drafter. */
+    bool           drafter_tree = false;
+    rad_buf        drafter_parents = 0;
 
     /* The declared media encoder (rad_declare_encoder). `modalities == 0` when none: every
      * text-only program, and every deployment with RadBuildCtx::max_enc_patches 0.
@@ -697,6 +701,9 @@ struct Request {
      * (SchedReq owns this Request, so it outlives it) and is written alongside n_draft. Null when
      * n_draft is 0. */
     const int32_t*       draft = nullptr;
+    /* A tree drafter's parents for `draft` (StepEntry::draft_parent): draft[j]'s parent node,
+     * 0 the bonus token. Null for a chain. The sampler reads each row's ancestors from it. */
+    const int32_t*       draft_parent = nullptr;
     int32_t              n_accepted = 0;      /* from the previous verify */
 
     /* Whether this request may be speculated on. Written by the engine after every step, read by

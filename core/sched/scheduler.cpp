@@ -129,6 +129,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  "drafter's window is recomputed", (long long)draft_refill_);
     }
 
+    /* A tree drafter (rad_drafter_tree): every trunk step verifies its proposals as trees. */
+    tree_ = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter_tree;
     serial_shared_    = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_SERIAL &&
                         prog.drafter_shared_kv;
     serial_rot_shift_ = serial_shared_ ? prog.drafter_pos_offset : 0;
@@ -345,12 +347,18 @@ bool Scheduler::committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const {
     return false;
 }
 
-int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n) {
+int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return RAD_E_NOTFOUND;
     SchedReq& s = *reqs_[(size_t)it->second];
     if (n < 0) return RAD_E_INVAL;
+    /* A tree's parents travel with its tokens; a prefix of a tree is a tree (every parent
+     * precedes its child), so the caps below keep them valid. */
+    s.draft_tree = parents != nullptr;
+    if (parents)
+        for (int i = 0; i < n && i < RAD_SCHED_MAX_SPEC; ++i) s.draft_par[i] = parents[i];
+    s.req->draft_parent = parents ? s.draft_par : nullptr;
 
     /* The step issued ahead already verifies these: it was planned with the drafter's count and
      * the card has the tokens. The host copy is what its commit emits accepted tokens from, so it
@@ -1271,6 +1279,7 @@ const RadBatch* Scheduler::step() {
     if (pc_) pc_->begin_step();
 
     plan_.reset();
+    plan_.spec_is_tree = tree_;
     step_prefill_tok_ = 0;
     step_decode_tok_ = 0;
 
@@ -1487,6 +1496,9 @@ const RadBatch* Scheduler::step() {
         e.n_draft = s.n_draft;
         e.is_prefill = prefill;
         e.ngram = !prefill && s.draft_ngram && s.n_draft > 0;
+        /* A tree drafter's parents, unless prompt lookup replaced its proposal with a chain. */
+        e.draft_parent = (!prefill && s.draft_tree && !e.ngram) ? s.draft_par : nullptr;
+        r.draft_parent = e.n_spec ? e.draft_parent : nullptr;
         e.produces_token = (r.n_computed + want >= target);
         /* The snapshot a hit resumes from, consumed once: the state is in the slot for the whole
          * sequence after this, and restoring it again on a later chunk would rewind it. */
@@ -1562,6 +1574,7 @@ const RadBatch* Scheduler::step() {
              * preemption may still carry a drafter's proposal. */
             r.n_draft = 0;
             r.draft = nullptr;
+            r.draft_parent = nullptr;
             e.n_accepted = 1;               /* one-based; a prefill rolls nothing back */
             e.conv_cursor = s.conv_cursor;
             e.draft = s.draft;
@@ -1832,6 +1845,7 @@ const RadBatch* Scheduler::step_next_locked() {
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
 
     plan_next_.reset();
+    plan_next_.spec_is_tree = tree_;
     for (const StepEntry& e : plan_.e) {
         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
         SchedReq& s = *reqs_[(size_t)e.slot];
@@ -1863,6 +1877,8 @@ const RadBatch* Scheduler::step_next_locked() {
         n.n_accepted     = 1;          /* the card's: StepSlot::n_acc */
         n.conv_cursor    = s.conv_cursor;
         n.draft          = s.draft;    /* published before this step commits (set_draft) */
+        /* And the tree drafter's parents, which the card verifies by (ADV_BTAKE took them). */
+        n.draft_parent   = tree_ ? s.draft_par : nullptr;
         n.n_draft        = d;
         n.is_prefill     = false;
         n.produces_token = true;
@@ -1909,7 +1925,11 @@ void Scheduler::promote_next() {
         s.entry_next = -1;
         s.draft_next = 0;
         s.sched_tokens = plan_.e[i].n_tokens;
-        if (s.req) { s.req->n_draft = plan_.e[i].n_spec; s.req->draft = s.draft; }
+        if (s.req) {
+            s.req->n_draft = plan_.e[i].n_spec;
+            s.req->draft = s.draft;
+            s.req->draft_parent = tree_ && plan_.e[i].n_spec ? s.draft_par : nullptr;
+        }
     }
     ++m_.steps_decode;
     /* A step issued ahead during a hold is one of its decode-only steps. */
@@ -2059,7 +2079,12 @@ int Scheduler::commit(const StepResult& res) {
                 if (lp_failed || (lp && lp->token < 0)) { lp_failed = true; return; }
                 if (!server::sink_push(r.sink, t, lp)) overflowed = true;
             };
-            for (int32_t j = 0; j < a; ++j) emit(s.draft[j], j);
+            /* On a tree step the accepted drafts are the path's nodes, in path order. */
+            const int32_t* path = res.path ? res.path + (size_t)i * RAD_SCHED_MAX_SPEC : nullptr;
+            for (int32_t j = 0; j < a; ++j) {
+                const int32_t d = path ? path[j] - 1 : j;
+                emit(d >= 0 && d < e.n_spec ? s.draft[d] : s.draft[j], j);
+            }
             if (res.token) emit(res.token[i], a);
             r.n_computed = valid;
             step_decode_tok_ += 1 + a;
@@ -2490,6 +2515,7 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         d.card     = e.card;
         d.ctx_len  = e.ctx_len;
         d.n_tokens = e.n_tokens;
+        d.n_spec   = e.produces_token && !e.is_prefill ? e.n_spec : 0;
 
         /* Every entry of the trunk step gets a row, in order, running or not: the context pass's
          * row i must be the trunk's row i, so leaving out a sequence the commit just finished
@@ -2609,6 +2635,15 @@ const RadBatch* Scheduler::block_context(int step) {
         /* The context pass reads tapped hidden states, not token ids: nothing to shift and no
          * draft. */
         e.produces_token = false;
+        /* A tree verify's rows are restaged on the card from its accepted path (ADV_CTXTREE):
+         * only that path is context, each node at its committed position. Not a placeholder,
+         * whose blocks may already be free. */
+        if (tree_ && d.dev && !d.mirror && d.n_spec > 0 && d.n_tokens == 1 + d.n_spec) {
+            e.dev     = true;
+            e.dev_tok = (int32_t)block_plan_.n_tok;
+            e.dev_out = -1;
+            e.dev_aux = 0;
+        }
         block_plan_.e.push_back(e);
         block_plan_.n_tok += e.n_tokens;
     }

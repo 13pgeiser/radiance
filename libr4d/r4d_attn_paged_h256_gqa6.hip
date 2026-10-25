@@ -454,6 +454,32 @@ extern "C" int r4d_rad_attn_qrow_decode_h256_gqa2_bf16(const RadArgs* a, RadStre
     return r4d_attn_decode_h256_gqa2_qld_bf16kv(&r, (hipStream_t)s);
 }
 
+/* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent` (operand
+ * 8, one int32 a query row; docs/OPS.md). Causal only, as the op is. */
+static int tree_operand(const RadArgs* a, R4DArgs* r) {
+    const RadTensor* tp = a->n_t > 8 ? r4d_opt(a, 8) : nullptr;
+    if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(tp) < r4d_q_total(*r)) return R4D_NO(RAD_E_SHAPE);
+    if (r->causal != 1 || r->causal_seq) return R4D_NO(RAD_E_UNSUPPORTED);
+    r->spec_parent = (const int*)tp->data;
+    return RAD_OK;
+}
+extern "C" int r4d_rad_attn_qrow_tree_decode_h256_gqa2_fp8(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 256, 2, 0, 1, true);
+    if (rc == RAD_OK) rc = tree_operand(a, &r);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h256_gqa2_qld_tree_fp8kv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 256, 2, 0, 1, true);
+    if (rc == RAD_OK) rc = tree_operand(a, &r);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h256_gqa2_qld_tree_bf16kv(&r, (hipStream_t)s);
+}
+
 /* Head_dim 128 at 8 queries per kv head, any window, causal or not, q_len up to 16, under
  * attn_paged_qrow: the gqa-4 kernel with each kv head mapped onto two query groups
  * (R4DArgs::kv_rep = 2), the 31B's DFlash drafter's attention over a cache that holds each kv head
