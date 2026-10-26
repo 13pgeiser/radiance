@@ -2210,6 +2210,12 @@ int Engine::run_server() {
             s.link.h2d_bytes = s.link.d2h_bytes = s.link.ssd_reads = 0;
             s.link.ssd_bytes = s.link.prefetched = s.link.prefetch_bytes = 0;
             s.link.stream_bytes = s.link.staged_bytes = 0;
+            s.link.kv_stream_bytes = 0;
+            s.link.kv_streaming = cfg_.kv_resident > 0;   /* zeroed here if the arch refused it */
+            /* The ring's depth, not the flag: KVStreamStats::resident_blocks sums the device pool
+             * of every group that really runs a window under its context, so this is zero when
+             * --kv-resident was asked for and nothing streams anyway. */
+            s.link.kv_stream_active = ranks_[0]->kv.stream_stats().resident_blocks > 0;
             for (const auto& rk : ranks_) {
                 const MoverStats rms = rk->mover.stats();
                 s.link.h2d_bytes      += (int64_t)rms.h2d_bytes;
@@ -2221,6 +2227,13 @@ int Engine::run_server() {
                 s.link.staged_bytes   += (int64_t)rms.staged_bytes;
                 if (rk->heat.enabled()) s.link.stream_bytes += (int64_t)rk->heat.stats().stream_bytes;
             }
+            /* KV streaming: only rank 0's resolve counters are read -- every rank sees the same
+             * misses by design -- so the figure takes the world factor to reach all cards, the
+             * way the summed move rows sit there. The counters ride the step's ctl read; nothing
+             * here costs a step. */
+            if (s.link.kv_streaming)
+                s.link.kv_stream_bytes =
+                    (int64_t)ranks_[0]->kv.stream_stats().bytes_in * (int64_t)ranks_.size();
         }
     };
 
