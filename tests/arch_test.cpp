@@ -3548,6 +3548,85 @@ TEST(lfm2_issues_the_convolution_once_per_half_of_a_mixed_step) {
     CHECK_EQ(convs, 6);   /* three conv layers, two halves each */
 }
 
+TEST(lfm2_fp8_fuses_the_conv_gate_into_the_quantiser) {
+    /* A block-fp8 LFM2 whose linears are all whole 128-blocks: 128 hidden, 128 query/key/value,
+     * 256 ffn. The convolution gate's multiply and the quantiser the out projection reads become
+     * one op where gate_quant_fp8 is served; without it, the pair is unchanged. */
+    RadModelMeta meta = lfm2_meta();
+    meta.n_embd = 128; meta.n_head = 4; meta.n_head_kv = 4; meta.head_dim = 32;
+    meta.n_ff = 256;
+    const RadEncoding fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    auto encs = [&](RadBuilder& b) {
+        for (const char* s : { "conv_in.", "conv_out.", "attn_q.", "attn_k.", "attn_v.",
+                               "attn_output.", "ffn_gate_up.", "ffn_down." })
+            b.encs.push_back({ s, fp8 });
+    };
+
+    /* A bf16 model keeps the plain mul: the candidate is a block-fp8 producer only. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_OK(lfm2_bf16::declare(&b, &meta, &ctx));
+        CHECK_EQ(count_op(b, "gate_quant_fp8"), 0);
+    }
+
+    for (int how = 0; how < 2; ++how) {
+        RadBuilder b;
+        encs(b);
+        if (how == 0) b.undeclared.insert("gate_quant_fp8");
+        else          b.refuse.insert("gate_quant_fp8");
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(lfm2_bf16::declare(&b, &meta, &ctx), RAD_OK);
+        int resolved = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "gate_quant_fp8" && o.resolved) ++resolved;
+        CHECK_EQ(resolved, 0);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 4);   /* three conv mixers + the attention output */
+        CHECK_EQ(count_op(b, "mul"), 6);             /* gate_in and gate_out per conv layer */
+    }
+
+    RadBuilder b;
+    encs(b);
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(lfm2_bf16::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "gate_quant_fp8"), 3);       /* the three convolution layers */
+    CHECK_EQ(count_op(b, "quant_act_fp8"), 1);        /* only the attention output remains */
+    CHECK_EQ(count_op(b, "mul"), 3);                  /* gate_in alone */
+    const RecOp* gq = find_op(b, "gate_quant_fp8");
+    REQUIRE(gq != nullptr);
+    CHECK_EQ(pstr(gq, "act"), std::string("none"));
+    CHECK_EQ(pint(gq, "n"), 128);
+    CHECK_EQ((int)gq->reads.size(), 2);
+    CHECK_EQ((int)gq->writes.size(), 2);               /* codes and scales; no bf16 product */
+
+    /* Decode (one row) and a 32-row chunk: the fused op carries both, and its gate is the C
+     * third of the [B|C|x] row while the value it scales is the convolution output. */
+    auto buf_id = [&](const char* name) -> rad_buf {
+        for (size_t j = 0; j < b.bufs.size(); ++j)
+            if (b.bufs[j].name == name) return (rad_buf)(j + 1);
+        return 0;
+    };
+    for (const auto& k : { kit(b, { 1 }, {}), kit(b, {}, { 32 }) }) {
+        const auto v = run_passes(b, lfm2_bf16::step, { k.get() });
+        CHECK_PASSES(b, v);
+        const std::vector<std::string> ops = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(ops, "gate_quant_fp8"), 3);
+        CHECK_EQ(count_issued(ops, "quant_act_fp8"), 1);
+        int seen = 0;
+        for (const RecIssue& i : v[0]->issues) {
+            const RecOp* o = b.op_of(i.op);
+            if (!o || o->op != "gate_quant_fp8" || seen++) continue;
+            REQUIRE(i.opd.size() == 5);  /* Optional BF16 output still occupies its schema slot. */
+            CHECK_EQ(i.opd[0].offset, (int64_t)128);   /* C in [B|C|x] */
+            CHECK_EQ(i.opd[0].cols, (int64_t)128);
+            CHECK_EQ(i.opd[1].handle, buf_id("conv_out"));
+            CHECK_EQ(i.opd[2].handle, buf_id("conv_out.q"));
+            CHECK_EQ(i.opd[3].handle, buf_id("conv_out.s"));
+        }
+        CHECK_EQ(seen, 3);
+    }
+}
+
 /* ==================================================================== LFM2-VL's tower */
 namespace {
 
@@ -9674,13 +9753,13 @@ struct ArchCases {
             qwen35_bf16::step, 0, {}, 0xf82117051023e608ull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            qwen35_fp8::step, 3, {}, 0x74fd4495028c1525ull);
+            qwen35_fp8::step, 3, {}, 0xd3b3259c4c6ea8caull);
         add("qwen35_fp8 + MTP, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x7c11e3c8243c955full);
+            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0xbee45455b9df36c4ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x5eaef1ee37575caeull);
+            qwen35_fp8::step, 7, {}, 0x23e6e3e399515e1aull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
             qwen35_w8a8::step, 7, {}, 0x5a4f256c6fda0e87ull);
@@ -9702,10 +9781,10 @@ struct ArchCases {
             qwen4exp_fp8::step, 3, {}, 0x08d082fcbef37889ull);
         add("llama_fp8 + DSpark", [this](RadBuilder* b) {
                 auto c = dspark_ctx(0, 1); return llama_fp8::declare(b, lla.meta(), &c); },
-            llama_fp8::step, 7, {}, 0xdcf36a1d31aba73cull);
+            llama_fp8::step, 7, {}, 0x99a573e0db315c50ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
-            lfm2_bf16::step, 0, {}, 0x1775b188dc4a5120ull);
+            lfm2_bf16::step, 0, {}, 0x479c36a43f4b772aull);
         add("gemma4_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4_bf16::declare(b, &g4, &c); },
             gemma4_bf16::step, 0, {}, 0x2ba2f4943031468full);
@@ -10386,10 +10465,10 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
         { "qwen4exp_fp8", 2, 1, 0xa4268bda72739be8ull, 0x959ef6b7c6f57d8bull },
         { "qwen4exp_fp8", 4, 0, 0xaa5abead708b106full, 0xfbe74f2b9d7020bfull },
         { "qwen4exp_fp8", 4, 3, 0x9ffc4cf1b074a153ull, 0x36df57cac613c6cfull },
-        { "qwen35_fp8", 1, 0, 0xcfc82ca915ec549dull, 0x4d6fca823d1e97efull },
-        { "qwen35_fp8", 2, 1, 0xcaf28466af9e917dull, 0x0bcf5833fce11a86ull },
-        { "qwen35moe_fp8", 1, 0, 0x7fa7b015e1bc8873ull, 0x3fcf71676e558d79ull },
-        { "qwen35moe_fp8", 2, 0, 0xf60c9508dd197370ull, 0x05e0778848bf416cull },
+        { "qwen35_fp8", 1, 0, 0x28a9898bae543cedull, 0x2bd70f5549ea92c9ull },
+        { "qwen35_fp8", 2, 1, 0x04378d17f504ce8dull, 0xdf4abed607f7a97cull },
+        { "qwen35moe_fp8", 1, 0, 0x7fa7b015e1bc8873ull, 0xa388ee1acc6af417ull },
+        { "qwen35moe_fp8", 2, 0, 0xf60c9508dd197370ull, 0x48a510fd92d31a9eull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;

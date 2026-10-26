@@ -4620,11 +4620,13 @@ static const RadConstraint cGemmNt[] = {
 static const RadConstraint cGemmNt64[] = {
     C_LE("M", 65536), C_DIV("K", 16), C_IN("dtype", "bf16"),
 };
-/* M > 64 is the prefill band, where the skinny row's per-wave fragment loads re-read the
- * activation once per N tile. N >= 128 because a 64- or 128-wide tile over a narrower N computes
- * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
+/* M > 16 is the prefill band, where the skinny row's per-wave fragment loads re-read the
+ * activation once per N tile (at 17..64 rows its arms stream the weight at ~150 GB/s where the
+ * tiled row's 256-deep arm reaches ~285). N >= 128 because a 64- or 128-wide tile over a narrower
+ * N computes mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1)
+ * stay skinny. Decode (M <= 16) stays skinny too. */
 static const RadConstraint cGemmNtTiled[] = {
-    C_GE("M", 65), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+    C_GE("M", 17), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cGemmNtW4[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "w4a16"),
@@ -4823,7 +4825,7 @@ static const RadConstraint cGatedHadQuantFp8[] = {
  * N under 2048 (the K = 256 exception is a residual width no model has). Claiming that band would
  * fail at issue instead of being reported at declare. */
 static const RadConstraint cGemmNtQGatedFp8[] = {
-    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
+    C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
     C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "fp8a8"), C_IN("act", "silu"),
 };
 /* r4d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
@@ -4846,6 +4848,7 @@ static const RadConstraint cGemmNtQGatedMxWide[] = {
 static const RadConstraint cGateQuantFp8[] = {
     C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
+/* `act` none is the plain product (`mul`), for a producer that is not a gate activation. */
 /* libr4d's cSampleChain. The kernel has no geometry constraint (the radix passes run over a
  * float's 256 byte buckets), but a row with no predicate would match a query that named nothing. */
 static const RadConstraint cSampleChain[] = {
@@ -5061,10 +5064,12 @@ static const int64_t kGemmNt[]  = { 0, 1 };
 
 /* The tile (BM, BN) is one axis because each value is one compiled arm. 0 is the shape's own
  * choice; see r4d_rad_gemm_bf16_tiled. */
-static const int64_t kGemmBf16Tile[] = { 0, 1, 2 };
+static const int64_t kGemmBf16Tile[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 static const RadTunable tGemmBf16Tiled[] = {
   { "tile", kGemmBf16Tile, NELEM(kGemmBf16Tile), 0,
-    "block tile: 1 = 128x128, 2 = 64x64. 0 = by the grid it gives" },
+    "block tile: 1 = 128x128, 2 = 64x64, 3 = 256x128 and 4 = 128x256 (64x64 wave patches, "
+    "unsplit only), 5 = 128x128 transposed, 6 = 64x32 256 deep, 7 = 128x64 128 deep (short "
+    "prompts). 0 = by M, N and K" },
 };
 static const RadTunable tGemmSkinny[] = {
   { "wv",  kGemmWv,  NELEM(kGemmWv),  1, "waves per block; wv*sk*32 must stay inside the block bound" },
@@ -7679,8 +7684,10 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   "the narrow fp8 GEMM with the SwiGLU and the fp8 quantiser folded into its epilogue: the block's "
   "waves split in half over the gate rows and the up rows, so a block emits one whole 128-column "
   "scale group and the quantiser's amax closes inside it",
-  "M <= 64; K a multiple of 256 for the reason the ungated narrow row gives; N a multiple of 256, "
-  "which is the fused width being a multiple of the 128-column scale group; act silu only",
+  "any M: the narrow tile to 64 rows, past that the gated prefill tile (128 gate and 128 up rows "
+  "against 64 activation rows a block); K a multiple of 256 for the reason the ungated narrow row "
+  "gives; N a multiple of 256, which is the fused width being a multiple of the 128-column scale "
+  "group; act silu only",
   "E4M3 A with an f32 scale per (row, 128 K), E4M3 W with a bf16 scale per 128x128 tile, and the "
   "QUANTISER's outputs: E4M3 codes, an f32 scale per (row, 128 columns) and an optional bf16 "
   "product. Byte-identical to gemm_nt_q followed by gated_quant_fp8 -- the accumulator is rounded "
@@ -8445,16 +8452,16 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
 { "gate_quant_fp8", "gate_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass, with the gate in "
   "its own operand: a gated attention's gate is a column slice of the [q|gate] projection and "
-  "cannot be packed beside the attention output it scales",
+  "cannot be packed beside the attention output it scales; `act` none is `mul` + `quant_act_fp8`",
   "n a multiple of 4; gate and x are both [M][n] and may have different pitches; no reduction "
-  "across the row, so no barrier; group 128; strides in elements",
+  "across the row, so no barrier; group 128; strides in elements; `act` silu, sigmoid or none",
   "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes "
   "are taken over the BF16-ROUNDED product",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGateQuantFp8), NOTUNE,
   nullptr, nullptr, r4d_rad_gate_quant_fp8, nullptr, nullptr, nullptr,
   r4d_shape_gate_quant_fp8, nullptr,
-  /* `sigmoid` + `mul` + `quant_act_fp8`; the silu arm is declined (r4d_fuse.cpp). */
+  /* `sigmoid` + `mul` + `quant_act_fp8`, and `mul` + `quant_act_fp8` for act none (r4d_fuse.cpp). */
   r4d_fuse_gate_quant_fp8 },
 
 /* ---------------------------------------------------------------------------------- sampling

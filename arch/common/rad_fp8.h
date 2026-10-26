@@ -1846,7 +1846,9 @@ inline int DenseFP8::declare(RadBuilder* b, Names& nm, const char* base, int64_t
 inline rad_op decl_gated_fold(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
                               rad_weight ws, std::initializer_list<rad_buf> reads,
                               std::initializer_list<rad_buf> writes, int64_t* gated_rows) {
-    const int64_t hi = rows < 64 ? rows : 64;
+    /* Every row count: libr4d's row serves the narrow tile to 64 rows and the gated prefill tile
+     * past that, both byte-identical to the pair. */
+    const int64_t hi = rows;
     if (hi <= 0) return 0;
     const rad_op op = rw(b, RAD_OP(b, "gemm_nt_q_gated",
                              RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
