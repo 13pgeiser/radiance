@@ -19,6 +19,7 @@
 #include "format/rope_override.h"
 #include "format/share.h"
 #include "format/table_copy.h"
+#include "format/table_share.h"
 #include "rad_plugin.h"
 #include "mem/vram_budget.h"
 #include "runtime/arena.h"
@@ -401,15 +402,59 @@ static int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit)
 }
 
 /* The copy is table_copy_make's (core/format/table_copy.h), or for a card, table_copy_fill into
- * pinned memory every card maps (rad_dev_alloc RAD_MEM_HOST_MAPPED, locked in pieces). One copy
- * per container address, shared by every rank; freed in ~Engine. */
+ * pinned memory every card maps (rad_dev_alloc RAD_MEM_HOST_MAPPED, locked in pieces). With
+ * --ngram-placement ram=DIR the pinned memory is a file in DIR mapped shared (core/format/
+ * table_share.h): this engine fills it or, if another engine did, checks samples of it against the
+ * container, and pins it either way. Only a table of kTableShareMin or more is shared: the gather's
+ * scale is an n-gram weight too, since it moves with the table between gather sites, and as a file
+ * its two bytes would cost the 2 MiB header and a 2 MiB page. One copy per container address,
+ * shared by every rank; freed in ~Engine. */
 int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, void** out,
                        std::string* why) {
     for (const auto& c : table_copy_of_)
         if (c.first == src) { *out = c.second; return RAD_OK; }
     const auto t0 = std::chrono::steady_clock::now();
+    auto since = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
     void* base = nullptr;
-    if (card) {
+    if (card && !cfg_.ngram_share_dir.empty() && n >= kTableShareMin) {
+        const std::string id = table_share_id(file_->path(), foff, n);
+        if (id.empty()) {
+            *why = fmt("the container %s cannot be stat'ed, which names the shared table",
+                       file_->path());
+            return RAD_E_IO;
+        }
+        TableShare s;
+        int rc = table_share_open(cfg_.ngram_share_dir, id, n, &s, why);
+        if (rc != RAD_OK) return rc;
+        base = rad_dev_map_file(s.fd, kTableShareHeader, n);
+        if (!base) {
+            *why = fmt("pinning %s of %s: %s", humanb(n).c_str(), s.path.c_str(),
+                       rad_dev_last_error());
+            table_share_close(&s);
+            return RAD_E_NOMEM;
+        }
+        if (s.filler) {
+            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
+            if (rc == RAD_OK) rc = table_share_mark_ready(&s, n, id, why);
+        } else {
+            rc = table_copy_check(src, n, static_cast<const uint8_t*>(base), why);
+            if (rc != RAD_OK)
+                *why = fmt("the shared file %s does not match the container (%s)", s.path.c_str(),
+                           why->c_str());
+        }
+        if (rc != RAD_OK) {
+            rad_dev_free(base, RAD_MEM_HOST_MAPPED);
+            table_share_close(&s);
+            return rc;
+        }
+        card_copies_.push_back(base);
+        table_shares_.push_back(s);
+        RAD_INFO("placement: n-gram table in pinned memory the cards read, %s in shared file %s, "
+                 "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
+                 s.filler ? "filled" : "reused (probes match)", since());
+    } else if (card) {
         base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
         if (!base) {
             *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
@@ -421,16 +466,17 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             return rc;
         }
         card_copies_.push_back(base);
+        RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s",
+                 humanb(n).c_str(), since());
     } else {
         TableCopy tc;
         const int rc = table_copy_make(*file_, src, n, foff, &tc, why);
         if (rc != RAD_OK) return rc;
         table_copies_.push_back(tc);
         base = tc.base;
+        RAD_INFO("placement: n-gram table copied into locked memory, %s in %.1f s",
+                 humanb(n).c_str(), since());
     }
-    RAD_INFO("placement: n-gram table copied into %s, %s in %.1f s",
-             card ? "pinned memory the cards read" : "locked memory", humanb(n).c_str(),
-             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     table_copy_of_.push_back({ src, base });
     *out = base;
     return RAD_OK;
@@ -566,8 +612,43 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
      * then the container. */
     const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
                           cfg_.prefix_cache_mib * MiB + host_late;
-    const int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
+    int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
+    /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
+     * no host memory for the table; a weight under kTableShareMin beside it (the scale) is a
+     * private copy either way. */
+    std::string share_note;
+    if (!cfg_.ngram_share_dir.empty() && ngram_bytes > 0) {
+        if (!ngram_device) {
+            RAD_ERR("--ngram-placement ram=%s: only the pinned copy a card reads is shared, and no "
+                    "loaded kernel plugin reads an n-gram table on a card (embed_lookup_q has host "
+                    "kernels only), so the host gather would read a private locked copy. Use ram "
+                    "or disk.", cfg_.ngram_share_dir.c_str());
+            return RAD_E_INVAL;
+        }
+        share_note = fmt("a file in %s that other engines share", cfg_.ngram_share_dir.c_str());
+        if (file_ && !ranks_.empty()) {
+            const Program& prog = ranks_.front()->program;
+            for (size_t i = 1; i < prog.weights.size(); ++i) {
+                const WeightInfo& w = prog.weights[i];
+                if (!is_ngram_table(prog, (rad_weight)i) || w.n_sel < 1) continue;
+                const RadFileEntry* e = file_->find(w.source);
+                if (!e) continue;
+                const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
+                if ((int64_t)p0.bytes < kTableShareMin) continue;
+                const std::string id =
+                    table_share_id(file_->path(), (int64_t)p0.offset, (int64_t)p0.bytes);
+                if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes)) {
+                    need = align_up(std::max<int64_t>(ngram_bytes - (int64_t)p0.bytes, 0),
+                                    (int64_t)2 << 20);
+                    share_note = fmt("a complete shared file in %s already holds it, which "
+                                     "takes no memory of this engine's own for the table",
+                                     cfg_.ngram_share_dir.c_str());
+                }
+                break;
+            }
+        }
+    }
     auto card_holds = [&](std::string* why) {
         std::vector<VramFacts> with = facts;
         int64_t fixed = 0;
@@ -642,7 +723,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                         "%s: %s", humanb(ngram_bytes).c_str(), copy, ram_why.c_str());
                 return RAD_E_NOMEM;
             }
-            ng_why = "as asked";
+            ng_why = share_note.empty() ? std::string("as asked") : "as asked, as " + share_note;
         } else if (card) {
             ng = TablePlacement::Vram;
             ng_why = "the card holds it beside the other weights and a KV pool for one "

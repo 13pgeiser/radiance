@@ -758,6 +758,25 @@ TEST(the_embedding_is_ram_or_vram_and_the_ngram_table_takes_four) {
     CHECK_EQ(parse({ "--ngram-placement" }, &c), RAD_E_INVAL);
 }
 
+/* ram=DIR is ram whose pinned copy is a shared file in DIR; a later plain placement drops the
+ * directory, and no other tier takes one. */
+TEST(the_ngram_table_takes_a_directory_for_a_shared_ram_copy) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.ngram_share_dir.empty());
+    Config s;
+    CHECK_EQ(parse({ "--ngram-placement", "ram=/tmp/x" }, &s), RAD_OK);
+    CHECK(s.ngram_placement == TablePlacement::Ram);
+    CHECK_EQ(s.ngram_share_dir, std::string("/tmp/x"));
+    CHECK_EQ(parse({ "--ngram-placement", "ram=/tmp/x", "--ngram-placement", "ram" }, &s), RAD_OK);
+    CHECK(s.ngram_placement == TablePlacement::Ram);
+    CHECK(s.ngram_share_dir.empty());
+    Config c;
+    for (const char* bad : { "ram=", "vram=/tmp/x", "disk=/tmp/x", "auto=/tmp/x" })
+        CHECK_EQ(parse({ "--ngram-placement", bad }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--embedding-placement", "ram=/tmp/x" }, &c), RAD_E_INVAL);
+}
+
 /* --draft-window takes exactly two names; the default is kDraftWindowDefault, which the help text
  * also states. Whether the window can adapt (a serial drafter, depth above zero) is decided by the
  * scheduler with the program in hand, not the parser. */

@@ -808,6 +808,22 @@ for the gather (no libr4d) the table is read on the host: `vram` is refused, and
 locked huge pages, which also needs a memlock limit that large (`--ulimit memlock=-1` in Docker,
 `LimitMEMLOCK=infinity` under systemd).
 
+`--ngram-placement ram=DIR` makes the pinned copy a file, `DIR/ngram-<id>.tab`, in a tmpfs, mapped
+`MAP_SHARED` and pinned for the cards as `ram` pins it, so two engines on separate card sets
+(`ROCR_VISIBLE_DEVICES`) hold one table in host memory. The first engine to start fills the file
+from the container; a second finds it complete, checks samples of it against its own container and
+only pins it. The `<id>` is a hash of the container's path, size and mtime and the table's place in
+it, so a file never serves another model. A weight under 32 MiB the gather reads beside the table
+(its scale) keeps a private pinned copy, since its file would be mostly header. The engine that
+leaves last deletes the file, and one that leaves while another still holds it waits up to a second
+for it, so two engines stopped together still remove it; after a crash a complete file stays and is
+reused, or removed by hand. `DIR` must be a tmpfs (`/dev/shm`, or a tmpfs mounted for it, sized for
+the table); `ram=DIR` needs the card gather kernel and the driver's SVM API, and is refused
+otherwise. The driver counts a shared page against every process that pins it, so with two engines
+the pinned total is twice the table: set `amdgpu.no_system_mem_limit=1` (the cap is RAM less 1/64
+and 1.5 GiB) or the second pin can be refused. The kernel charges the tmpfs pages to the memory
+cgroup of the engine that filled them.
+
 **`--weights-disk-tier`** serves a model larger than the card and the host pool together, with every
 step paced by the drive. A routed expert that fits neither lives only in the container. Before each
 routed layer's first expert op, on every pass, the engine reads all that layer's on-disk experts into

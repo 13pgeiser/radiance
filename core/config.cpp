@@ -102,7 +102,10 @@ static const Flag g_flags[] = {
     "                                    host memory at load, pinned for the cards to read\n"
     "                                    (locked, where only a host kernel reads it); disk reads\n"
     "                                    its rows from the container on the host. auto takes the\n"
-    "                                    first of the three that holds it" },
+    "                                    first of the three that holds it. ram=DIR makes the\n"
+    "                                    pinned copy a file in DIR (a tmpfs) mapped shared, so\n"
+    "                                    two engines on separate cards hold one table: the\n"
+    "                                    first fills it, the last to exit deletes it" },
     { "--weights-disk-tier",  nullptr,  "read weights that fit neither VRAM nor the host pool from the\n"
     "                                    container on disk (O_DIRECT); a routed expert is read a layer\n"
     "                                    at a time, so a step is paced by the drive" },
@@ -547,10 +550,20 @@ int config_parse(int argc, char** argv, Config* c) {
                     RAD_ERR("--embedding-placement takes ram or vram, not '%s'", v);
                 return RAD_E_INVAL;
             }
-            if (!emb && !parse_table_placement(v, &p)) {
-                RAD_ERR("%s takes auto, vram, ram or disk, not '%s'", a.c_str(), v);
+            std::string share_dir;
+            if (!emb && !std::strncmp(v, "ram=", 4)) {
+                share_dir = v + 4;
+                if (share_dir.empty()) {
+                    RAD_ERR("--ngram-placement ram= needs a directory: ram=DIR, the tmpfs that "
+                            "holds the shared table");
+                    return RAD_E_INVAL;
+                }
+                p = TablePlacement::Ram;
+            } else if (!emb && !parse_table_placement(v, &p)) {
+                RAD_ERR("%s takes auto, vram, ram, ram=DIR or disk, not '%s'", a.c_str(), v);
                 return RAD_E_INVAL;
             }
+            if (!emb) c->ngram_share_dir = share_dir;
             (emb ? c->embedding_placement : c->ngram_placement) = p;
             if (emb) c->embedding_placement_given = true;
         }
@@ -1094,7 +1107,9 @@ const ShowRow kShow[] = {
     { "--host-pool-mib",      [](const Config& c) { return num(c.host_pool_mib); } },
     { "--host-headroom-mib",  [](const Config& c) { return num(c.host_headroom_mib); } },
     { "--embedding-placement", [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); } },
-    { "--ngram-placement",    [](const Config& c) { return std::string(table_placement_name(c.ngram_placement)); } },
+    { "--ngram-placement",    [](const Config& c) {
+          std::string v = table_placement_name(c.ngram_placement);
+          return c.ngram_share_dir.empty() ? v : v + "=" + c.ngram_share_dir; } },
     { "--vision-tower-placement", [](const Config& c) { return std::string(table_placement_name(c.tower_placement)); } },
     { "--weights-disk-tier",  [](const Config& c) { return onoff(c.weights_disk_tier); } },
     { "--prefix-cache-mib",   [](const Config& c) {

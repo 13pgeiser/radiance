@@ -102,6 +102,8 @@ Engine::~Engine() {
     table_copies_.clear();
     for (void* p : card_copies_) rad_dev_free(p, RAD_MEM_HOST_MAPPED);
     card_copies_.clear();
+    for (TableShare& t : table_shares_) table_share_close(&t);
+    table_shares_.clear();
     rad_tools_registry().close();
 }
 

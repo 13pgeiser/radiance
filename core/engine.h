@@ -33,6 +33,7 @@
 #include "text/tokenizer.h"
 #include "format/radfile.h"
 #include "format/table_copy.h"
+#include "format/table_share.h"
 #include "lora/adapter.h"
 #include "lora/slots.h"
 
@@ -222,7 +223,7 @@ private:
                                 int64_t host_late);
     /* --ngram-placement ram: one copy of the container's [src, src + n) at file offset `foff`,
      * shared by every rank. Locked for the host gather, or pinned for a device kernel to read
-     * over the link (`card`). */
+     * over the link (`card`); with ram=DIR the pinned copy is a file other engines map too. */
     int copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, void** out,
                    std::string* why);
     /* An auto-chosen pinned copy failed: move every rank's n-gram gather to the host. */
@@ -232,6 +233,9 @@ private:
      * the ranks that read them are gone. */
     std::vector<TableCopy> table_copies_;
     std::vector<void*> card_copies_;
+    /* The files behind the card copies made under --ngram-placement ram=DIR. Closed after the
+     * copies are freed, because the holder that leaves last deletes the file. */
+    std::vector<TableShare> table_shares_;
     std::vector<std::pair<const void*, void*>> table_copy_of_;
     int load_weights();
     int configure_kv();
