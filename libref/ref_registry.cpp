@@ -2115,15 +2115,16 @@ static int ref_check_gemm_q(const char* op, const RadArgs* a) {
       },                                                                                         \
       nullptr, lay, ref::ref_relayout_planes<lay>, fn##_shape, ref::ref_unrelayout_planes<lay> }
 
-/* gemm_nt_q's row: the hooks above with dtype m2xfp4 answered first (ref_m2xfp4.cpp). */
-int ref_gemm_nt_q_m2(const RadArgs*, RadStream);
-REF_SHAPE_FN(ref_gemm_nt_q_m2);
-int ref_layout_gemm_q_m2(const RadParam*, int, int, const RadEncoding*, const int*,
-                         const RadTensor*, int, RadLayout*);
-int ref_relayout_gemm_q_m2(const RadParam*, int, int, const RadEncoding*, const int*,
-                           const RadTensor*, int, void*, int64_t);
-int ref_unrelayout_gemm_q_m2(const RadParam*, int, int, const RadEncoding*, const int*,
-                             const void*, int64_t, const RadTensor*, int);
+/* gemm_nt_q's row: the hooks above with q8_0a16, q4_ka16 and q6_ka16 (ref_ggml.cpp) and dtype
+ * m2xfp4 (ref_m2xfp4.cpp) answered first, in that order. */
+int ref_gemm_nt_q_ggml(const RadArgs*, RadStream);
+REF_SHAPE_FN(ref_gemm_nt_q_ggml);
+int ref_layout_gemm_q_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                           const RadTensor*, int, RadLayout*);
+int ref_relayout_gemm_q_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                             const RadTensor*, int, void*, int64_t);
+int ref_unrelayout_gemm_q_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                               const void*, int64_t, const RadTensor*, int);
 #define ROWL_GQ(nm, opname, fam, what, dts, check, fn, lay, rel, unrel)                           \
     { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                 \
       nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr,                                         \
@@ -2312,9 +2313,10 @@ SIMPLE("ref_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT,
        ref_gemm_nt_bias),
 ROWL_GQ("ref_gemm_nt_q", "gemm_nt_q", "gemm", "C = A B^T with group-scaled quantised operands",
      "i8 / fp8 / float A; w4, w2, mxfp4, m2xfp4, i8 or float B; u2 / u4 / u5 codes with an f16 "
-     "scale and integer zero per group, joined; f32 accumulate",
-     ref_check_gemm_q, ref_gemm_nt_q_m2, ref_layout_gemm_q_m2, ref_relayout_gemm_q_m2,
-     ref_unrelayout_gemm_q_m2),
+     "scale and integer zero per group, joined; Q8_0, Q4_K and Q6_K planes against an f16 A; "
+     "f32 accumulate",
+     ref_check_gemm_q, ref_gemm_nt_q_ggml, ref_layout_gemm_q_ggml, ref_relayout_gemm_q_ggml,
+     ref_unrelayout_gemm_q_ggml),
 SIMPLE("ref_gemm_nt_q_bias", "gemm_nt_q_bias", "gemm", "quantised C = A B^T + bias",
        "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; f32 accumulate", ref_gemm_nt_q_bias),
 SIMPLE("ref_lora_shrink", "lora_shrink", "gemm", "t = x A[slot]^T per row, base rows untouched",

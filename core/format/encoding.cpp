@@ -391,46 +391,64 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
      * covering it, one element per first-level scale. Read by a kernel taking scales as their own
      * operand when the encoding has two levels (a w4nl64a8h expert: an E4M3 scale per (row, 64 of
      * K) under one f32). Each level must cover whole first-level blocks, or a product would be
-     * ambiguous. */
+     * ambiguous. A minimum chain may follow (the K-quants' `code . S - O`): then each block is two
+     * elements, its scale product, then its minimum product, the minimum's first level on the
+     * scale's blocks. */
     if (n_sel >= 2 && !std::strcmp(e.plane[sel[0]].role, "scale")) {
-        bool chain = true;
-        for (int k = 0; k < n_sel && chain; ++k) {
+        int split = 1;
+        while (split < n_sel && e.plane[sel[split]].kind == RAD_PLANE_TILED &&
+               rad_enc_role_in_chain(e.plane[sel[split]].role, "scale") &&
+               std::strcmp(e.plane[sel[split]].role, "scale") != 0)
+            ++split;
+        bool chain = e.plane[sel[0]].kind == RAD_PLANE_TILED;
+        for (int k = split; k < n_sel && chain; ++k) {
             const RadEncPlane& p = e.plane[sel[k]];
-            chain = p.kind == RAD_PLANE_TILED && rad_enc_role_in_chain(p.role, "scale") &&
-                    (k == 0 || std::strcmp(p.role, "scale") != 0);
+            chain = p.kind == RAD_PLANE_TILED && rad_enc_role_in_chain(p.role, "min") &&
+                    (k == split) == !std::strcmp(p.role, "min");
         }
         if (chain) {
-            const RadEncPlane& p0 = e.plane[sel[0]];
+            const int per = split < n_sel ? 2 : 1, lo[2] = { 0, split }, hi[2] = { split, n_sel };
             const int64_t r = rows[0], c = cols[0];
-            if (r * c != n)
-                return refuse("its scales hold " + std::to_string(r * c) + " elements and the "
-                              "reader wants " + std::to_string(n));
+            if (per == 2 && (e.plane[sel[split]].block[0] != e.plane[sel[0]].block[0] ||
+                             e.plane[sel[split]].block[1] != e.plane[sel[0]].block[1] ||
+                             rows[split] != r || cols[split] != c))
+                return refuse("its 'min' level does not share the blocks of its 'scale' level");
+            if (per * r * c != n)
+                return refuse(std::string(per == 2 ? "its scales and minimums" : "its scales") +
+                              " hold " + std::to_string(per * r * c) + " elements and the reader "
+                              "wants " + std::to_string(n));
             auto covers = [](int64_t b0, int64_t b) { return b <= 0 || (b0 > 0 && b % b0 == 0); };
-            for (int k = 1; k < n_sel; ++k) {
-                const RadEncPlane& p = e.plane[sel[k]];
-                if (!covers(p0.block[0], p.block[0]) || !covers(p0.block[1], p.block[1]))
-                    return refuse(std::string("its '") + p.role + "' level does not cover whole '" +
-                                  p0.role + "' blocks");
-            }
-            const int64_t rb0 = rad_enc_row_bytes(p0.dtype, c);
-            for (int64_t i = 0; i < r; ++i)
-                for (int64_t j = 0; j < c; ++j) {
-                    float v = rad_load_f32((const uint8_t*)data[0] + i * rb0, p0.dtype, j);
-                    for (int k = 1; k < n_sel; ++k) {
-                        const RadEncPlane& p = e.plane[sel[k]];
-                        const int64_t li = p.block[0] > 0 ? i * p0.block[0] / p.block[0] : 0;
-                        const int64_t lj = p.block[1] > 0 ? j * p0.block[1] / p.block[1] : 0;
-                        if (li >= rows[k] || lj >= cols[k])
-                            return refuse(std::string("its '") + p.role + "' level is " +
-                                          std::to_string(rows[k]) + "x" +
-                                          std::to_string(cols[k]) + " and does not reach scale " +
-                                          std::to_string(i) + "," + std::to_string(j));
-                        v *= rad_load_f32((const uint8_t*)data[k] +
-                                              li * rad_enc_row_bytes(p.dtype, cols[k]),
-                                          p.dtype, lj);
-                    }
-                    rad_store_f32(out, dt, i * c + j, v);
+            for (int ch = 0; ch < per; ++ch)
+                for (int k = lo[ch] + 1; k < hi[ch]; ++k) {
+                    const RadEncPlane& p0 = e.plane[sel[lo[ch]]];
+                    const RadEncPlane& p = e.plane[sel[k]];
+                    if (!covers(p0.block[0], p.block[0]) || !covers(p0.block[1], p.block[1]))
+                        return refuse(std::string("its '") + p.role +
+                                      "' level does not cover whole '" + p0.role + "' blocks");
                 }
+            for (int64_t i = 0; i < r; ++i)
+                for (int64_t j = 0; j < c; ++j)
+                    for (int ch = 0; ch < per; ++ch) {
+                        const RadEncPlane& p0 = e.plane[sel[lo[ch]]];
+                        float v = rad_load_f32((const uint8_t*)data[lo[ch]] +
+                                                   i * rad_enc_row_bytes(p0.dtype, c),
+                                               p0.dtype, j);
+                        for (int k = lo[ch] + 1; k < hi[ch]; ++k) {
+                            const RadEncPlane& p = e.plane[sel[k]];
+                            const int64_t li = p.block[0] > 0 ? i * p0.block[0] / p.block[0] : 0;
+                            const int64_t lj = p.block[1] > 0 ? j * p0.block[1] / p.block[1] : 0;
+                            if (li >= rows[k] || lj >= cols[k])
+                                return refuse(std::string("its '") + p.role + "' level is " +
+                                              std::to_string(rows[k]) + "x" +
+                                              std::to_string(cols[k]) +
+                                              " and does not reach scale " + std::to_string(i) +
+                                              "," + std::to_string(j));
+                            v *= rad_load_f32((const uint8_t*)data[k] +
+                                                  li * rad_enc_row_bytes(p.dtype, cols[k]),
+                                              p.dtype, lj);
+                        }
+                        rad_store_f32(out, dt, per * (i * c + j) + ch, v);
+                    }
             return RAD_OK;
         }
     }

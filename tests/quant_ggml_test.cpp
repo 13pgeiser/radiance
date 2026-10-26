@@ -11,7 +11,11 @@
  */
 #include "quant_fixture.h"
 #include "format/ggml_planes.h"
+#include "rad_planes.h"
 
+#include <dlfcn.h>
+
+#include <algorithm>
 #include <cstdint>
 
 using namespace rad;
@@ -375,6 +379,226 @@ TEST(quantize_refuses_rows_outside_the_weight) {
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 2, 3, pp), RAD_E_SHAPE);
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), -1, 1, pp), RAD_E_SHAPE);
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 0, 4, pp), RAD_OK);
+}
+
+namespace {
+
+/* The row `name` of a kernel plugin, null when it has none. */
+const RadKernelInfo* row_of(void* so, const char* name) {
+    const auto count = (int (*)(void))dlsym(so, "rad_kernel_count");
+    const auto at = (const RadKernelInfo* (*)(int))dlsym(so, "rad_kernel_at");
+    if (!count || !at) return nullptr;
+    for (int i = 0; i < count(); ++i)
+        if (std::strcmp(at(i)->name, name) == 0) return at(i);
+    return nullptr;
+}
+
+/* A dense row-major tensor over `d`. */
+RadTensor tensor(void* d, uint32_t dt, std::initializer_list<int64_t> s) {
+    RadTensor t{};
+    t.data = d;
+    t.dtype = dt;
+    for (int64_t e : s) t.shape[t.rank++] = e;
+    int64_t st = 1;
+    for (int i = (int)t.rank - 1; i >= 0; --i) {
+        t.stride[i] = st;
+        st *= t.shape[i];
+    }
+    return t;
+}
+
+/* Every plane of `w` over a [rows, cols] weight, in encoding order, as the loader hands them. */
+std::vector<RadTensor> planes_of(Quantised& w, int64_t rows, int64_t cols) {
+    std::vector<RadTensor> pl;
+    for (int i = 0; i < w.enc.n_planes; ++i) {
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&w.enc.plane[i], rows, cols, &pr, &pc);
+        pl.push_back(tensor(w.planes[(size_t)i].data(), w.enc.plane[i].dtype, { pr, pc }));
+    }
+    return pl;
+}
+
+}  /* namespace */
+
+/* libref's gemm_nt_q row at q8_0a16, q4_ka16 and q6_ka16 over the quantiser's own planes: the
+ * layout hooks store the codes in the reference form and b_scale as the engine hands it over, the
+ * planes joined where there are several, and the product over that is the product over the
+ * reference form the core's selection reader gives a tool, to the bit, and the core decoder's
+ * weight against an exact f16 activation, summed in double. N = 40 and M = 13 are not multiples of
+ * anything; K = 512 is two superblocks. */
+TEST(ggml_libref_gemm_reads_the_planes_as_the_decode_does) {
+    NEED_LIBQUANT();
+    const std::string lib = home() + "/kernels/libref.so";
+    void* so = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!so) ARTIFACT_MISSING(lib + " (does not load: " + dlerror() + ")");
+    const RadKernelInfo* k = row_of(so, "ref_gemm_nt_q");
+    REQUIRE(k && k->layout && k->relayout && k->unrelayout && k->opd_shape && k->launch);
+
+    struct Form {
+        const char* type;
+        const char* dtype;
+        int64_t     group;
+        uint32_t    codes;      /* the reference form's dtype for b */
+        std::vector<int> scales;      /* b_scale's planes */
+        std::vector<int> not_scales;  /* a selection b_scale refuses */
+    };
+    const Form forms[3] = {
+        { "q8_0", "q8_0a16", 32, RAD_I8, { 1 }, { 0, 1 } },
+        { "q4_K", "q4_ka16", 32, RAD_U8, { 1, 2, 3, 4 }, { 1, 2, 3 } },
+        { "q6_K", "q6_ka16", 16, RAD_I8, { 1, 2 }, { 2, 1 } },
+    };
+    const int64_t M = 13, N = 40, K = 512;
+    Quantised w[3];
+    std::vector<RadTensor> planes[3];
+    for (int f = 0; f < 3; ++f) {
+        w[f] = quantise_ggml(forms[f].type, N, K, draw(N * K, 71 + (uint64_t)f, 8.0f), nullptr);
+        REQUIRE_EQ(w[f].status, RAD_OK);
+        planes[f] = planes_of(w[f], N, K);
+    }
+    auto pick = [&](int f, const std::vector<int>& sel) {
+        std::vector<RadTensor> p;
+        for (int i : sel) p.push_back(planes[f][(size_t)i]);
+        return p;
+    };
+    auto logical = [&](int f, const std::vector<int>& sel, uint32_t dt, int64_t n, void* out) {
+        std::vector<int64_t> rows, cols;
+        std::vector<const void*> data;
+        for (int i : sel) {
+            const RadTensor& pl = planes[f][(size_t)i];
+            rows.push_back(pl.shape[0]);
+            cols.push_back(pl.shape[1]);
+            data.push_back(pl.data);
+        }
+        return enc_selection_logical(w[f].enc, sel.data(), (int)sel.size(), rows.data(),
+                                     cols.data(), data.data(), dt, n, out, nullptr);
+    };
+
+    for (int f = 0; f < 3; ++f) {
+        const Form& fm = forms[f];
+        const std::vector<float> wd = decode(w[f], N, K);
+        REQUIRE_EQ(wd.size(), (size_t)(N * K));
+        Opts g;
+        g.i("M", M).i("N", N).i("K", K).i("group", fm.group).s("dtype", fm.dtype);
+
+        const int csel[1] = { 0 };
+        const std::vector<RadTensor> cp = pick(f, { 0 }), sp = pick(f, fm.scales);
+        /* b_scale over several planes is stored joined, Q8_0's one plane as it is */
+        const bool joined = fm.scales.size() > 1;
+        RadLayout lc{}, ls{};
+        REQUIRE_EQ(k->layout(g.data(), g.n(), 2, &w[f].enc, csel, cp.data(), 1, &lc), (int)RAD_OK);
+        REQUIRE_EQ(k->layout(g.data(), g.n(), 3, &w[f].enc, fm.scales.data(), sp.data(),
+                             (int)sp.size(), &ls),
+                   joined ? (int)RAD_OK : (int)RAD_E_UNSUPPORTED);
+        REQUIRE_EQ(lc.bytes, N * K);
+        RadOpdDesc ds{};
+        REQUIRE_EQ(k->opd_shape(g.data(), g.n(), 3, &ds), (int)RAD_OK);
+        CHECK_EQ(ds.dtype, (uint32_t)RAD_F32);
+        const int64_t spr = ds.shape[1];
+        bool minimum = false;
+        for (int i : fm.scales)
+            minimum = minimum || std::strncmp(w[f].enc.plane[i].role, "min", 3) == 0;
+        CHECK_EQ(spr, K / fm.group * (minimum ? 2 : 1));
+        std::vector<uint8_t> b((size_t)lc.bytes);
+        std::vector<uint8_t> bs = joined ? std::vector<uint8_t>((size_t)ls.bytes) : w[f].planes[1];
+        REQUIRE_EQ(k->relayout(g.data(), g.n(), 2, &w[f].enc, csel, cp.data(), 1, b.data(),
+                               lc.bytes),
+                   (int)RAD_OK);
+        if (joined) {
+            CHECK(ls.tag && std::strcmp(ls.tag, RAD_PLANES_TAG) == 0);
+            REQUIRE_EQ(k->relayout(g.data(), g.n(), 3, &w[f].enc, fm.scales.data(), sp.data(),
+                                   (int)sp.size(), bs.data(), ls.bytes),
+                       (int)RAD_OK);
+        }
+
+        /* the core's selection reader hands a tool the codes as stored, and the products */
+        std::vector<uint8_t> lb(b.size());
+        std::vector<float> lbs((size_t)(N * spr));
+        CHECK_EQ(logical(f, { 0 }, fm.codes, N * K, lb.data()), (int)RAD_OK);
+        CHECK(lb == b);
+        CHECK_EQ(logical(f, fm.scales, RAD_F32, (int64_t)lbs.size(), lbs.data()), (int)RAD_OK);
+
+        /* the stored codes pack back to their plane, and the joined scales to theirs */
+        std::vector<uint8_t> back(w[f].planes[0].size());
+        const RadTensor bt = tensor(back.data(), w[f].enc.plane[0].dtype, { N, K });
+        REQUIRE_EQ(k->unrelayout(g.data(), g.n(), 2, &w[f].enc, csel, b.data(), lc.bytes, &bt, 1),
+                   (int)RAD_OK);
+        CHECK(back == w[f].planes[0]);
+        if (joined) {
+            std::vector<std::vector<uint8_t>> sback;
+            std::vector<RadTensor> st = sp;
+            for (int i : fm.scales) sback.emplace_back(w[f].planes[(size_t)i].size(), 0xA5);
+            for (size_t i = 0; i < st.size(); ++i) st[i].data = sback[i].data();
+            REQUIRE_EQ(k->unrelayout(g.data(), g.n(), 3, &w[f].enc, fm.scales.data(), bs.data(),
+                                     ls.bytes, st.data(), (int)st.size()),
+                       (int)RAD_OK);
+            for (size_t i = 0; i < st.size(); ++i)
+                CHECK(sback[i] == w[f].planes[(size_t)fm.scales[i]]);
+        }
+
+        /* the shape hook describes the codes as stored */
+        RadOpdDesc d{};
+        REQUIRE_EQ(k->opd_shape(g.data(), g.n(), 2, &d), (int)RAD_OK);
+        CHECK_EQ(d.dtype, lc.dtype);
+        CHECK_EQ(d.shape[1], lc.shape[1]);
+
+        /* a quarter-step activation f16 holds exactly; b_scale once as the engine hands it, at the
+         * view's declared extents ([N, K] over several planes, Q8_0's plane as it is), and once as
+         * a tool does, the products */
+        std::vector<uint16_t> a((size_t)(M * K));
+        for (int64_t i = 0; i < M * K; ++i)
+            a[(size_t)i] = rad_f32_to_f16(0.25f * (float)((i * 7) % 27 - 13));
+        auto launch = [&](const RadTensor& scales, std::vector<float>* y) {
+            y->assign((size_t)(M * N), NAN);
+            RadTensor t[7] = { tensor(a.data(), RAD_F16, { M, K }),
+                               RadTensor{},
+                               tensor(b.data(), fm.codes, { N, K }),
+                               scales,
+                               tensor(y->data(), RAD_F32, { M, N }),
+                               RadTensor{},
+                               RadTensor{} };
+            RadArgs args{};
+            args.t = t;
+            args.n_t = 7;
+            args.p = g.data();
+            args.n_p = g.n();
+            return k->launch(&args, nullptr);
+        };
+        std::vector<float> y, yl;
+        REQUIRE_EQ(launch(tensor(bs.data(), sp[0].dtype, { N, joined ? K : K / fm.group }), &y),
+                   (int)RAD_OK);
+        REQUIRE_EQ(launch(tensor(lbs.data(), RAD_F32, { N, spr }), &yl), (int)RAD_OK);
+        CHECK(std::memcmp(y.data(), yl.data(), y.size() * sizeof(float)) == 0);
+
+        double err = 0, mag = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t n = 0; n < N; ++n) {
+                double r = 0;
+                for (int64_t c = 0; c < K; ++c)
+                    r += (double)rad_f16_to_f32(a[(size_t)(m * K + c)]) *
+                         (double)wd[(size_t)(n * K + c)];
+                err = std::max(err, std::fabs((double)y[(size_t)(m * N + n)] - r));
+                mag = std::max(mag, std::fabs(r));
+            }
+        CHECK(mag > 0);
+        CHECK(err <= 1e-5 * mag);
+
+        /* a selection b_scale does not take, another form's encoding and another group (the dense
+         * rows' 128) are the row's refusals */
+        const std::vector<RadTensor> np = pick(f, fm.not_scales);
+        CHECK_EQ(k->layout(g.data(), g.n(), 3, &w[f].enc, fm.not_scales.data(), np.data(),
+                           (int)np.size(), &ls),
+                 (int)RAD_E_DTYPE);
+        const int other = (f + 1) % 3;
+        CHECK_EQ(k->layout(g.data(), g.n(), 2, &w[other].enc, csel, pick(other, { 0 }).data(), 1,
+                           &lc),
+                 (int)RAD_E_DTYPE);
+        Opts g128;
+        g128.i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", fm.dtype);
+        CHECK_EQ(k->layout(g128.data(), g128.n(), 2, &w[f].enc, csel, cp.data(), 1, &lc),
+                 (int)RAD_E_DTYPE);
+        CHECK_EQ(k->opd_shape(g128.data(), g128.n(), 3, &ds), (int)RAD_E_UNSUPPORTED);
+    }
+    dlclose(so);
 }
 
 RAD_TEST_MAIN()

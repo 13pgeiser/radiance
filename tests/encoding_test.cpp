@@ -332,6 +332,49 @@ TEST(multilevel_scales_and_minimums_decode_as_the_k_quants_do) {
     }
 }
 
+TEST(a_scale_chain_with_a_minimum_chain_reads_as_one_pair_per_block) {
+    /* The weight above read for a kernel that takes code . S - O: per [1 x 4] block, S = d * sc,
+     * then O = dmin * m. */
+    RadEncoding e = rad_enc_affine(RAD_U4, RAD_U6, 1, 4);
+    rad_enc_add_plane(&e, "scale.1", RAD_F16, 1, 0);
+    rad_enc_add_plane(&e, "min", RAD_U6, 1, 4);
+    rad_enc_add_plane(&e, "min.1", RAD_F16, 1, 0);
+    REQUIRE(rad_enc_valid(&e));
+    uint8_t sc[2] = {}, mn[2] = {};
+    rad_store_code(sc, RAD_U6, 0, 3);
+    rad_store_code(sc, RAD_U6, 1, 5);
+    rad_store_code(mn, RAD_U6, 0, 2);
+    rad_store_code(mn, RAD_U6, 1, 7);
+    const uint16_t d = rad_f32_to_f16(0.5f), dm = rad_f32_to_f16(0.25f);
+    const void* data[4] = { sc, &d, mn, &dm };
+    const int sel[4] = { 1, 2, 3, 4 };
+    const int64_t rows[4] = { 1, 1, 1, 1 }, cols[4] = { 2, 1, 2, 1 };
+    float out[4];
+    std::string why;
+    REQUIRE_EQ(enc_selection_logical(e, sel, 4, rows, cols, data, RAD_F32, 4, out, &why), RAD_OK);
+    CHECK_EQ(out[0], 0.5f * 3);
+    CHECK_EQ(out[1], 0.25f * 2);
+    CHECK_EQ(out[2], 0.5f * 5);
+    CHECK_EQ(out[3], 0.25f * 7);
+
+    /* the scale chain alone is still the chain's own reading */
+    REQUIRE_EQ(enc_selection_logical(e, sel, 2, rows, cols, data, RAD_F32, 2, out, &why), RAD_OK);
+    CHECK_EQ(out[0], 0.5f * 3);
+    CHECK_EQ(out[1], 0.5f * 5);
+
+    /* a minimum over wider blocks than the scale has no pair per block */
+    RadEncoding wide = rad_enc_affine(RAD_U4, RAD_U6, 1, 4);
+    rad_enc_add_plane(&wide, "scale.1", RAD_F16, 1, 0);
+    rad_enc_add_plane(&wide, "min", RAD_U6, 1, 8);
+    rad_enc_add_plane(&wide, "min.1", RAD_F16, 1, 0);
+    REQUIRE(rad_enc_valid(&wide));
+    const int64_t wide_cols[4] = { 2, 1, 1, 1 };
+    why.clear();
+    CHECK_EQ(enc_selection_logical(wide, sel, 4, rows, wide_cols, data, RAD_F32, 4, out, &why),
+             RAD_E_SHAPE);
+    CHECK(why.find("share the blocks") != std::string::npos);
+}
+
 TEST(nvfp4_multiplies_both_scale_levels) {
     RadEncoding e = rad_enc_affine(RAD_FP4E2M1, RAD_F8E4M3, 1, 16);
     rad_enc_add_plane(&e, "scale.1", RAD_F32, 0, 0);

@@ -131,6 +131,70 @@ static inline bool zero_dt(uint32_t dt) {
     return dt == RAD_U8 || dt == RAD_U2 || dt == RAD_U4 || dt == RAD_U5;
 }
 
+/* ================================================================== llama.cpp's planes
+ *
+ * Q8_0, Q4_K and Q6_K as libquant's ggml quantiser writes them (lq_ggml.cpp, encoding_of): the
+ * codes, then the scale chain and at Q4_K the minimum chain, named by gemm_nt_q's dtypes
+ * (ref_ggml.cpp). */
+
+/* A plane after the codes: its role, dtype and block width along K. */
+struct GgmlRole {
+    const char* role;
+    uint32_t    dtype;
+    int64_t     block;
+};
+
+struct GgmlForm {
+    const char* dtype;
+    uint32_t    codes;         /* the codes plane's dtype */
+    uint32_t    ref_codes;     /* the reference form's: I8, U8 where the codes are unsigned */
+    int         n_roles;
+    GgmlRole    roles[4];      /* the scale chain, then the minimum chain */
+    int         n_scale;       /* how many of them are the scale chain */
+    int64_t     group;         /* values one scale of the first level covers */
+    int64_t     super;         /* values one superblock covers; K is a multiple of it */
+
+    bool minimum() const { return n_roles > n_scale; }
+    int64_t scales_per_row(int64_t K) const { return K / group * (minimum() ? 2 : 1); }
+};
+
+inline constexpr GgmlForm kGgmlForms[] = {
+    { "q8_0a16", RAD_I8, RAD_I8, 1, { { "scale", RAD_F16, 32 } }, 1, 32, 32 },
+    { "q4_ka16", RAD_U4, RAD_U8, 4,
+      { { "scale", RAD_U6, 32 }, { "scale.1", RAD_F16, 256 },
+        { "min", RAD_U6, 32 }, { "min.1", RAD_F16, 256 } }, 2, 32, 256 },
+    { "q6_ka16", RAD_I6, RAD_I8, 2,
+      { { "scale", RAD_I8, 16 }, { "scale.1", RAD_F16, 256 } }, 2, 16, 256 },
+};
+
+/* The encoding lq_ggml.cpp's encoding_of writes for the form, no other spelling of it. */
+static inline bool ggml_enc(const RadEncoding* enc, const GgmlForm& f) {
+    if (!enc || !rad_enc_is(enc, "affine") || enc->transform[0] || enc->n_planes != 1 + f.n_roles)
+        return false;
+    const RadEncPlane& c = enc->plane[0];
+    if (std::strncmp(c.role, "codes", RAD_ENC_STR) != 0 || c.kind != RAD_PLANE_TILED ||
+        c.dtype != f.codes || c.block[0] != 1 || c.block[1] != 1)
+        return false;
+    for (int i = 0; i < f.n_roles; ++i) {
+        const RadEncPlane* s = rad_enc_plane(enc, f.roles[i].role);
+        if (!s || s->kind != RAD_PLANE_TILED || s->dtype != f.roles[i].dtype ||
+            s->block[0] != 1 || s->block[1] != f.roles[i].block)
+            return false;
+    }
+    return true;
+}
+
+/* Does `sel` name exactly these roles of `enc`, in this order? */
+static inline bool ggml_sel(const RadEncoding* enc, const int* sel, int n, const GgmlRole* roles,
+                            int n_roles) {
+    if (!sel || n != n_roles) return false;
+    for (int i = 0; i < n; ++i)
+        if (sel[i] < 0 || sel[i] >= enc->n_planes ||
+            std::strncmp(enc->plane[sel[i]].role, roles[i].role, RAD_ENC_STR) != 0)
+            return false;
+    return true;
+}
+
 /* ================================================================== the layout hooks */
 
 /* The encoding's planes `sel` names, in order: one role per name. */

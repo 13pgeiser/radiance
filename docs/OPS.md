@@ -41,9 +41,9 @@ here is such a choice.
 - Where an op takes `dtype`, it is a string naming the operand combination, so a weight format and
   an activation format share one key: `bf16`, `f16`/`fp16`, `f32`/`fp32`, `u8`, `fp8_e4m3`,
   `fp8a8`, `fp8a8f32`, `fp8a16`, `i8a8`, `i8a8h`, `w4`, `w4a8`, `w4a8_asym`, `w4a8h`, `w8a8`,
-  `w4a16`, `w8a16`, `w2a8`, `mxfp4a8`, `m2xfp4`, `w5a16`, `w4a16_asym`, `w5a8i8`, `w4a8i8_asym`,
-  and the codebook expert forms `w4nla8h`, `w4nl64a8h`, `w4nl32a8h`, `w5nl64a8h`
-  (`docs/MOE-W4.md`).
+  `w4a16`, `w8a16`, `w2a8`, `mxfp4a8`, `m2xfp4`, `q8_0a16`, `q4_ka16`, `q6_ka16`, `w5a16`,
+  `w4a16_asym`, `w5a8i8`, `w4a8i8_asym`, and the codebook expert forms `w4nla8h`, `w4nl64a8h`,
+  `w4nl32a8h`, `w5nl64a8h` (`docs/MOE-W4.md`).
   - `w4a8h` is `w4a8` with a `group`-wide Walsh–Hadamard along K baked into the stored weight
     (`docs/MOE-W4.md`).
   - `i8a8` is an i8 weight with a bf16 scale per (row, 128 of K) against an int8 activation on
@@ -55,6 +55,8 @@ here is such a choice.
   - `w5a16` and `w4a16_asym` are ParoQuant's int5 and z-lab's int4 (u5 / u4 codes, an f16 scale and
     a u8 zero point per 128 of K) against an f16 activation; `w5a8i8` and `w4a8i8_asym` are the same
     weights against an int8 activation with an f32 scale per (row, 128 of K).
+  - `q8_0a16`, `q4_ka16` and `q6_ka16` are llama.cpp's Q8_0, Q4_K and Q6_K as libquant's `ggml`
+    quantiser writes them, against an f16 activation.
   - `q_dtype` and `kv_dtype` are the same key split in two where attention reads two formats.
 - Every op returns `RAD_OK` or a negative `RAD_E_*`. There is no partial success.
 - **Zero rows is not a call.** An op issued over zero rows (zero along its ranged extent, or a
@@ -150,14 +152,15 @@ E4M3 mixing and fc rows (codes and f32 group scales), a zero-point grid's `b_sca
 zero). A device kernel arranges such a weight in its layout hook. A host kernel reads the joined
 form `abi/rad_planes.h` defines: a header naming each plane by role, then the planes as the
 container holds them. libref and libavx join the same selections on the same operands and refuse
-the others with `RAD_E_DTYPE`, so either may serve any band:
+the others with `RAD_E_DTYPE`, so either may serve any band. llama.cpp's K-quant `b_scale` at
+`gemm_nt_q` is the exception: libavx refuses it, which leaves every band of such a weight to libref.
 
 | op | operand | joined planes |
 |---|---|---|
 | logits_gemm, logit_rerank | `lm_head` / `head` | codes (E4M3 or i8, one a value) and one scale plane (bf16, f16 or f32, any block) |
 | hc_read | `mix_down`, `mix_up` | the same (`mix` e4m3) |
 | mtp_enter | `fc_h`, `fc_e` | the same (`fc` e4m3) |
-| gemm_nt_q | `b_scale` | `scale` (f16) and `zero` (u8, u4 or u5), one each per (row, `group` of K), at the zero-point grids below |
+| gemm_nt_q | `b_scale` | `scale` (f16) and `zero` (u8, u4 or u5), one each per (row, `group` of K), at the zero-point grids below; at `q4_ka16` and `q6_ka16`, libref only, every `b_scale` plane in the order of their table below |
 
 The kernel finds the joined form by its header and its extents from the planes' entries, not the
 operand's declared shape. A joined head or matrix is read element by element as the core's affine
@@ -735,6 +738,24 @@ core's selection reader hands out, core/format/encoding.cpp) and `b_scale` the E
 `mxfp4a8`. The exact element is `e2m1(code) . 2^(e-127) . (1 + k_s/4)`, `k_s` the meta byte's
 two-bit field over subgroups of eight columns (libquant's `lq_m2xfp.cpp`). `b_ref` is the same
 reference exponent plane as at `mxfp4a8`.
+
+At `q8_0a16`, `q4_ka16` and `q6_ka16` -- the planes of libquant's `ggml` quantiser (`lq_ggml.cpp`),
+`a` an f16 activation, `a_scale`, `a_sum` and `b_ref` absent -- weight element (n, k) is
+`code . S - O` over its group of K, `O` being 0 except at Q4_K. `b` is the codes plane alone and
+`b_scale` the scale planes in the order below, `group` is the one below, and `y` is bf16. `S` is
+the group's scale planes multiplied out and `O` the minimum planes' product.
+
+| dtype | `b` codes | `b_scale` planes | group of K | K |
+|---|---|---|---|---|
+| q8_0a16 | i8 | `scale` f16 [1x32] | 32 | multiple of 32 |
+| q4_ka16 | u4 | `scale` u6 [1x32], `scale.1` f16 [1x256], `min` u6 [1x32], `min.1` f16 [1x256] | 32 | multiple of 256 |
+| q6_ka16 | i6 | `scale` i8 [1x16], `scale.1` f16 [1x256] | 16 | multiple of 256 |
+
+libref describes `b` as one code a byte over [N, K] (i8, u8 at Q4_K) and `b_scale` as the f32
+products over [N, K / group], at Q4_K [N, 2 K / 32] with each group's `S` then its `O`; the core's
+selection reader hands a tool the same form (core/format/encoding.cpp). On the host the engine
+stores Q8_0's one scale plane as it is and Q4_K's and Q6_K's joined (Weights of several planes),
+and libref forms the same products from them. A device kernel stores its own.
 
 `a_sum` removes an asymmetric grid's zero point and `b_ref` is the per-row reference exponent an
 MXFP4 kernel folds its block exponents against. `b_ref` is derived from `b_scale` and does not

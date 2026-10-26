@@ -163,10 +163,15 @@ static inline int avx_layout_mtp(const RadParam*, int, int operand, const RadEnc
 static inline int avx_layout_gemm_q(const RadParam* p, int n_p, int operand,
                                     const RadEncoding* enc, const int* sel,
                                     const RadTensor* planes, int n, RadLayout* out) {
-    /* libref serves M2XFP4 (ref_m2xfp4.cpp); refusing it here passes the op on to it. */
+    /* libref serves M2XFP4 (ref_m2xfp4.cpp) and llama.cpp's Q8_0, Q4_K and Q6_K against an f16
+     * activation (ref_ggml.cpp); refusing them here passes the op on to it. */
+    const char* dtype = rad_param_gets(p, n_p, "dtype", nullptr);
     if (enc && rad_enc_is(enc, "m2xfp4")) return RAD_E_DTYPE;
+    if (dtype && (std::strcmp(dtype, "q8_0a16") == 0 || std::strcmp(dtype, "q4_ka16") == 0 ||
+                  std::strcmp(dtype, "q6_ka16") == 0))
+        return RAD_E_DTYPE;
     if (n < 2 || operand != 3) return RAD_E_UNSUPPORTED;
-    const ZpGrid* zg = zp_grid(rad_param_gets(p, n_p, "dtype", nullptr));
+    const ZpGrid* zg = zp_grid(dtype);
     const long long group = rad_param_geti(p, n_p, "group", 0);
     if (!zg || group <= 0 || !rad_enc_is(enc, "affine")) return RAD_E_DTYPE;
     if (enc->transform[0] && std::strncmp(enc->transform, "givens", RAD_ENC_STR) != 0)
