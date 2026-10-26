@@ -256,7 +256,14 @@ __device__ __forceinline__ void gemm_fp8a8_body(
     // 16 apart). A per-B-row scale must be looked up for each, not just the first.
     const uint32_t brow0 = n0 + wn + frag_c(lane);
 
-    const uint8_t* bsrc = Bp + (size_t)(n0 + sn) * b_ld + sk;
+    /* B rows past the tokens (`nb`) re-read the last token's row rather than loading zeros under a
+     * per-row guard: every load is issued, as on the prefill tile, and a token column's products
+     * never mix with another's, so the padded columns change nothing that is stored (the epilogue
+     * keeps its `tok < nb` guards). Measured on gfx1200 at M = 51 (NT = 4): k/v 53.5 -> 37 us. */
+    auto bsrc_at = [&](uint32_t p) {
+        const uint32_t r = n0 + sn + p * kRPP;
+        return Bp + (size_t)(Full ? r : min(r, nb - 1u)) * b_ld + sk;
+    };
     // A as fragments: a wave owns one 16-row weight tile, so its A operand for 64 k is this lane's
     // 32 bytes. `ksuper` is the plane's tile stride; `arow` is out of range only when N is not a
     // multiple of FM.
@@ -277,8 +284,7 @@ __device__ __forceinline__ void gemm_fp8a8_body(
 #pragma unroll
     for (uint32_t p = 0; p < kBP; ++p) {
         const uint32_t r = sn + p * kRPP;
-        pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + kbeg,
-                            k_live && r < FN && (Full || (n0 + r) < nb));
+        pb[p] = stage8_load(bsrc_at(p) + kbeg, k_live && r < FN);
     }
 #pragma unroll
     for (uint32_t p = 0; p < kAF; ++p) {
@@ -301,8 +307,7 @@ __device__ __forceinline__ void gemm_fp8a8_body(
             for (uint32_t p = 0; p < kBP; ++p) {
                 const uint32_t r = sn + p * kRPP;
                 if (r < FN)
-                    pb[p] = stage8_load(bsrc + (size_t)p * kRPP * b_ld + c1,
-                                        live && (Full || (n0 + r) < nb));
+                    pb[p] = stage8_load(bsrc_at(p) + c1, live);
             }
 #pragma unroll
             for (uint32_t p = 0; p < kAF; ++p) {
@@ -838,6 +843,185 @@ void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restr
         }
 }
 
+// ---- the prefill tile, gated -------------------------------------------------------------------
+//
+// gemm_nt_q_gated at prefill row counts: the gate|up GEMM with SwiGLU and the E4M3 quantiser in the
+// epilogue, so the [M, 2n] bf16 product is never written and gated_quant_fp8 never re-reads it
+// (7% of a 400-token prefill step of d1-3B on gfx1200: 74 us a layer).
+//
+// The 8-accumulator cap (above) holds by halving the activation side: a block owns 128 output
+// columns, i.e. 128 gate rows and the same 128 up rows of the weight, against 64 activation rows.
+// The eight waves are kPWW over the weight and kPWA over the activation as on the prefill tile; a
+// wave owns kPTW gate tiles and the kPTW up tiles of the same columns, against kGPTA activation
+// tiles. Since the accumulator mapping does not depend on the weight rows, a lane holds the gate
+// and the up value of the same (token, column) and the gate needs no exchange; the per-token amax
+// over the block's 128 columns closes across the four weight waves through LDS.
+//
+// Byte-identical to gemm_8a8_prefill_kernel followed by gated_quant_fp8: the K loop, the fold
+// (ws * as, one fma) and so every accumulator are the prefill tile's; the accumulator is rounded to
+// bf16 as that kernel's store rounds it, and from there the arithmetic is the narrow gated
+// epilogue's, which is gated_quant_fp8's.
+constexpr uint32_t kGPTA = 2;                       // activation tiles a wave
+constexpr uint32_t kGBM  = kPWA * kGPTA * 16;       // 64 activation rows a block
+constexpr uint32_t kGTW  = 2 * kPTW;                // the gate tiles, then the up tiles
+static_assert(kGBM * 2u <= kPWaves * kWave, "two threads stage an activation row");
+
+__global__ __launch_bounds__(kPWaves * kWave)
+void gemm_8a8_gated_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
+                                   const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
+                                   uint8_t* __restrict__ Q, float* __restrict__ Sc,
+                                   uint16_t* __restrict__ Yb, uint32_t M, uint32_t K,
+                                   uint32_t nout, uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld,
+                                   uint32_t q_ld, uint32_t s_ld, uint32_t y_ld) {
+    constexpr uint32_t P = lds_pitch<kPFK>();
+    __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kGBM * P];
+    __shared__ float s_as[2][kGBM];
+    __shared__ float s_amx[kPWW][kGBM];
+
+    const uint32_t tid = threadIdx.x, lane = tid % kWave;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const uint32_t ww = wave % kPWW, wa = wave / kPWW;
+
+    // The prefill tile's raster groups over activation bands.
+    uint32_t bm = blockIdx.x, bn = blockIdx.y;
+    if (gridDim.x > kGroupM) {
+        const uint32_t per = kGroupM * gridDim.y;
+        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        bm = first + r % gm;
+        bn = r / gm;
+    }
+    const uint32_t m0 = bm * kGBM, c0 = bn * kBlock;   // output columns [c0, c0 + 128)
+    const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
+
+    // Staging: two threads a row over the block's 64 rows (the first 128 threads), rows past M
+    // re-reading row M-1, every load issued as on the prefill tile.
+    const bool stager = tid < kGBM * 2u;
+    const uint32_t sr = (tid / 2u) % kGBM, sc = (tid % 2u) * 32u;
+    const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_ld + sc;
+    const float* const ssrc = Sa + (size_t)min(m0 + tid % kGBM, M - 1u) * sa_ld;
+    // Weight tiles: the gate rows [c0, c0+128) and the up rows [nout + c0, ...), kPTW each a wave.
+    const uint32_t wtg = c0 / 16u + ww * kPTW, wtu = (nout + c0) / 16u + ww * kPTW;
+    const uint8_t* const wsg = W + (size_t)wtg * ksuper * kTileBytes + lane * kLaneBytes;
+    const uint8_t* const wsu = W + (size_t)wtu * ksuper * kTileBytes + lane * kLaneBytes;
+    auto wsrc = [&](uint32_t i) {
+        return i < kPTW ? wsg + (size_t)i * ksuper * kTileBytes
+                        : wsu + (size_t)(i - kPTW) * ksuper * kTileBytes;
+    };
+    const uint32_t arow = wa * kGPTA * 16u;
+
+    f8v raw[kGTW][kGPTA], out[kGTW][kGPTA];
+#pragma unroll
+    for (uint32_t i = 0; i < kGTW; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < kGPTA; ++j) out[i][j] = acc_zero();
+
+    Stage8 pa = stage8_load(asrc, stager);
+    Stage8 w0[kGTW], w1[kGTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kGTW; ++i) w0[i] = stage8_load(wsrc(i), true);
+    s_as[0][tid % kGBM] = ssrc[0];
+    float scn = ssrc[min(1u, nkb - 1u)];
+
+    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kGTW], Stage8 (&nxt)[kGTW]) {
+        if (stager) stage8_store<kPFK>(s_a[half], sr, sc, pa);
+        if (half == 1u) s_as[(kb + 1u) % 2u][tid % kGBM] = scn;
+        lds_barrier();
+        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, K - kPFK);
+        pa = stage8_load(asrc + c1, stager);
+#pragma unroll
+        for (uint32_t i = 0; i < kGTW; ++i)
+            nxt[i] = stage8_load(wsrc(i) + (size_t)(c1 / kSuperK) * kTileBytes, true);
+        if (half == 1u) scn = ssrc[min(kb + 2u, nkb - 1u)];
+#pragma unroll
+        for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
+            i2v bf[kGPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kGPTA; ++j) bf[j] = frag<kPFK>(s_a[half], arow + j * 16u, ks * kK, lane);
+#pragma unroll
+            for (uint32_t i = 0; i < kGTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kGPTA; ++j)
+                    raw[i][j] = mma8<false>(af, bf[j], (half == 0u && ks == 0u) ? acc_zero() : raw[i][j]);
+            }
+        }
+    };
+
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        const float wg = bscale(Sw[(size_t)(c0 / kBlock) * sw_ld + kb]);
+        const float wu = bscale(Sw[(size_t)((nout + c0) / kBlock) * sw_ld + kb]);
+        tile(kb, 0u, w0, w1);
+        tile(kb, 1u, w1, w0);
+#pragma unroll
+        for (uint32_t j = 0; j < kGPTA; ++j) {
+            const float as = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
+#pragma unroll
+            for (uint32_t i = 0; i < kGTW; ++i) {
+                const float s8 = (i < kPTW ? wg : wu) * as;
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t)
+                    out[i][j][t] = __builtin_fmaf(acc_val<false>(raw[i][j][t]), s8, out[i][j][t]);
+            }
+        }
+    }
+
+    // gate and up rounded to bf16 as the prefill tile stores them, silu in f32, the product
+    // rounded to bf16, then the per-(token, 128 columns) E4M3 quantiser.
+    float v[kPTW][kGPTA][8];
+#pragma unroll
+    for (uint32_t j = 0; j < kGPTA; ++j) {
+        float m = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) {
+                const float g = bf16_to_f32(f32_to_bf16(out[i][j][t]));
+                const float a = g / (1.0f + expf(-g));
+                const uint16_t h = f32_to_bf16(a * bf16_to_f32(f32_to_bf16(out[i + kPTW][j][t])));
+                v[i][j][t] = bf16_to_f32(h);
+                m = fmaxf(m, fabsf(v[i][j][t]));
+            }
+        // A token's 16 columns of a tile are in lanes c and c ^ 16; the other wave columns are in
+        // the other three weight waves. fmaxf is exact and order-free.
+        m = fmaxf(m, r4d_xor_lane<16>(m));
+        if (lane < 16u) s_amx[ww][arow + j * 16u + lane] = m;
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t j = 0; j < kGPTA; ++j) {
+        const uint32_t r = arow + j * 16u + frag_c(lane), tok = m0 + r;
+        if (tok >= M) continue;
+        float mm = 0.0f;
+#pragma unroll
+        for (uint32_t u = 0; u < kPWW; ++u) mm = fmaxf(mm, s_amx[u][r]);
+        const float sc8 = mm > 0.0f ? mm * (1.0f / 448.0f) : 1.0f;
+        if (ww == 0u && (lane >> 4) == 0u) Sc[(size_t)tok * s_ld + bn] = sc8;
+        const float inv = 1.0f / sc8;
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i) {
+            const uint32_t col0 = c0 + (ww * kPTW + i) * 16u + (lane >> 4) * 8u;
+            // The clamp is required (see r4d_q8.h): the builtin returns NaN out of range.
+            float qc[8];
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) qc[t] = fminf(fmaxf(v[i][j][t] * inv, -448.0f), 448.0f);
+            int pk[2] = { 0, 0 };
+#pragma unroll
+            for (uint32_t d = 0; d < 2; ++d) {
+                pk[d] = __builtin_amdgcn_cvt_pk_fp8_f32(qc[d * 4 + 0], qc[d * 4 + 1], pk[d], false);
+                pk[d] = __builtin_amdgcn_cvt_pk_fp8_f32(qc[d * 4 + 2], qc[d * 4 + 3], pk[d], true);
+            }
+            *(uint2*)(Q + (size_t)tok * q_ld + col0) = make_uint2((uint32_t)pk[0], (uint32_t)pk[1]);
+            if (Yb) {
+                uint16_t* const yr = Yb + (size_t)tok * y_ld + col0;
+                *(uint4*)yr = make_uint4(bf16x2_rne(v[i][j][0], v[i][j][1]), bf16x2_rne(v[i][j][2], v[i][j][3]),
+                                         bf16x2_rne(v[i][j][4], v[i][j][5]), bf16x2_rne(v[i][j][6], v[i][j][7]));
+            }
+        }
+    }
+}
+
 // The narrow tile's K width is kFKNarrow (256 B); 128 B loses at every wave count (see `kTPR`), and
 // is used only via narrow_fk for a K that 256 does not divide.
 
@@ -946,6 +1130,12 @@ uint32_t narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck_out) {
     const uint32_t fm = mw * 16u;   // the narrow tile is one M tile a wave
     const uint32_t gx = (N + fm - 1) / fm;              // the M grid runs over the weight rows
     if (K < 512u || gx * mw >= kSplitTarget) return 1;
+    /* A narrow weight (N <= 512, the attention k/v projections) at more than 40 tokens: the split
+     * runs into a cliff there (gfx1200, cold weights: N = 512, K = 2048, M = 44..64 split 51-54 us,
+     * unsplit 23-26; K = 5120, M = 41..64 58-63 against 40-48), while at K >= 8192 the split still
+     * wins. Unsplit changes the order these outputs are summed in, so a k/v row at 41..64 tokens
+     * differs from the split result in its last bits; the rows are as exact either way. */
+    if (N <= 512u && M > 40u && K <= 5120u) return 1;
     const uint32_t want = (kSplitTarget + gx * mw - 1) / (gx * mw);
     uint32_t ckw = ((K / want) + kBlock - 1u) / kBlock * kBlock;
     if (ckw < kBlock) ckw = kBlock;
@@ -1218,7 +1408,6 @@ static int gemm_fp8a8_gated_launch(long a, long ascale, long wq, long ws, long q
                                    bool chain) {
     if (!a || !ascale || !wq || !ws || !q || !s) return -1;
     if (M <= 0 || K <= 0 || nout <= 0) return -2;
-    if (M > r4d_gemm_fp8a8_gated_nt_m16_max_m()) return -3;
     if (K % (int)kFKNarrow) return -4;
     // A block emits 128 fused columns, one scale group, so nout must be a multiple of 128.
     if (nout % 128) return -5;
@@ -1234,6 +1423,19 @@ static int gemm_fp8a8_gated_launch(long a, long ascale, long wq, long ws, long q
     if (!s_ld)  s_ld  = nout / 128;
     if (!y_ld)  y_ld  = nout;
 
+    /* Past the narrow tile's rows, the gated prefill tile (gemm_8a8_gated_prefill_kernel), whose
+     * accumulators are the unfused prefill GEMM's. */
+    if (M > r4d_gemm_fp8a8_gated_nt_m16_max_m()) {
+        if ((q_ld | y_ld) % 8 || (q & 7) || (y && (y & 15))) return -7;
+        const dim3 grid(((uint32_t)M + kGBM - 1) / kGBM, (uint32_t)(nout / 128), 1);
+        hipLaunchKernelGGL(gemm_8a8_gated_prefill_kernel, grid, dim3(kPWaves * kWave), 0,
+                           (hipStream_t)stream, (const uint8_t*)a, (const float*)ascale,
+                           (const uint8_t*)wq, (const uint16_t*)ws, (uint8_t*)q, (float*)s,
+                           (uint16_t*)y, (uint32_t)M, (uint32_t)K, (uint32_t)nout, (uint32_t)a_ld,
+                           (uint32_t)sa_ld, (uint32_t)sw_ld, (uint32_t)q_ld, (uint32_t)s_ld,
+                           (uint32_t)y_ld);
+        return hipGetLastError() == hipSuccess ? 0 : -6;
+    }
     // The fold cannot split K, so a shape the split rule would split is refused (gate_up's shape,
     // N/16 = 1088, never splits).
     uint32_t ck = 0;
@@ -1417,7 +1619,6 @@ extern "C" int r4d_rad_gemm_fp8a8_gated_m16(const RadArgs* a, RadStream s) {
      * it. */
     const long long M = q->shape[0], nout = q->shape[1], K = w->shape[1];
     if (M < 1 || nout < 1 || K < 1) return R4D_NO(RAD_E_SHAPE);
-    if (M > r4d_gemm_fp8a8_gated_nt_m16_max_m()) return R4D_NO(RAD_E_SHAPE);
     if (w->shape[0] != 2 * nout) return R4D_NO(RAD_E_SHAPE);
     const long long nkb = (K + blk - 1) / blk;
     if (wsc->shape[0] != (2 * nout + blk - 1) / blk || wsc->shape[1] != nkb)

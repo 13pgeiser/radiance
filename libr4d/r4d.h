@@ -488,11 +488,13 @@ void r4d_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, i
 int  r4d_gemm_bf16_nt_m64_max_m(void);
 // The same GEMM at prefill row counts: LDS-staged tiles, eight waves a block, output bytes
 // identical to r4d_gemm_bf16_nt_m64 at the same split count SK. `tile` picks the block: 1 = 128 x
-// 128, 2 = 64 x 64; r4d_gemm_bf16_nt_tiled_arm is the automatic choice. K a multiple of 64.
+// 128, 2 = 64 x 64, and the wide arms 3 = 256 x 128, 4 = 128 x 256 (SK = 1 only), 5 = 128 x 128
+// transposed, 6 = 64 x 32 256 deep, 7 = 128 x 64 128 deep (short prompts);
+// r4d_gemm_bf16_nt_tiled_arm is the automatic choice. K a multiple of 64.
 // Returns 0, negative on a shape it does not serve, or the launch's HIP error.
 int  r4d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
                             long stream);
-int  r4d_gemm_bf16_nt_tiled_arm(int M, int N);
+int  r4d_gemm_bf16_nt_tiled_arm(int M, int N, int K, int SK);
 
 // Skinny GEMM with a 4-bit weight: C[M,N] = A[M,K] @ dequant(Wq)[N,K]^T, f16 A, bf16 C. The weight
 // is asymmetric per output channel per group of `group()` contiguous K -- w ~= scale * (q - zero),
@@ -777,7 +779,7 @@ int  r4d_rmsnorm_had_quant_i8g(long x, long res, long w, long y, long q, long s,
 int  r4d_gated_had_quant_i8g(long gu, long y, long q, long s, int M, int n, int mode,
                              int gu_ld, int y_ld, int q_ld, int s_ld, long stream);
 // The activation is rounded to bf16 before the product, matching the unfused `sigmoid` then `mul`
-// pair with a bf16 buffer between them.
+// pair with a bf16 buffer between them; `mode` 2 is the plain product (`mul` + quantiser).
 // The same epilogue with the gate in a different buffer from what it scales, as in gated
 // attention: `x` is the attention output and the gate a column slice of the [q|gate] projection.
 // A row is then a (token, head) pair; both sources are a fixed stride apart and the scale plane

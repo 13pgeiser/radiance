@@ -1924,6 +1924,11 @@ const RadBatch* Scheduler::step_next_locked() {
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
         if (!e.produces_token || !r.speculation_fixed) return nullptr;
+        /* A row the step in flight brings to max_tokens finishes at its commit, and a step issued
+         * ahead would run a whole forward pass for it that nothing reads (a max_tokens=1 request,
+         * /v1/systemone's every question, would pay a decode step after its prefill). Not issuing
+         * ahead costs the other rows one step of overlap. */
+        if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 >= r.max_tokens) return nullptr;
 
         /* The furthest context the row can reach: every position this step verifies committed,
          * counted from the last commit rather than this step's own bound (which would add a
