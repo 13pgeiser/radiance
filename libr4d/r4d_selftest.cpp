@@ -27964,9 +27964,10 @@ static void device_phase(const Plugin& pl) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
         if (!g_case) std::printf("  device %d: %s\n", d, p.gcnArchName);
-        if (std::strncmp(p.gcnArchName, "gfx1201", 7) == 0) devs.push_back(d);
+        if (std::strncmp(p.gcnArchName, "gfx1201", 7) == 0 ||
+            std::strncmp(p.gcnArchName, "gfx1200", 7) == 0) devs.push_back(d);
     }
-    if (devs.empty()) { skip("device phase", "no gfx1201 device"); return; }
+    if (devs.empty()) { skip("device phase", "no gfx1200/gfx1201 device"); return; }
     st_set_device(devs[0]);
 
     if (!g_case) std::printf("\ndevice smoke tests (device %d)\n", devs[0]);
