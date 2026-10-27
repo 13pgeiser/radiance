@@ -2,11 +2,11 @@
  * (abi/rad_planes.h), and the layout hooks that ask for that form.
  *
  * A weight declared over several planes of one stored tensor reaches a kernel as one operand: an
- * fp8 or int8 lm head's codes and scale, Flash-Next's E4M3 mixing rows with their f32 group
- * scales, a zero-point grid's scale and zero. On the host it is stored joined: a header naming each
- * plane, then the planes as the container holds them. A launch recognises the form by its header
- * and reads the planes by role, so the bytes are the canonical ones and nothing is decoded at
- * load.
+ * fp8 or int8 lm head's codes and scale, a llama.cpp table's codes and scale chains (a head or an
+ * embedding), Flash-Next's E4M3 mixing rows with their f32 group scales, a zero-point grid's scale
+ * and zero. On the host it is stored joined: a header naming each plane, then the planes as the
+ * container holds them. A launch recognises the form by its header and reads the planes by role, so
+ * the bytes are the canonical ones and nothing is decoded at load.
  *
  * The hooks join only a selection of several planes; one plane is stored as it is (rad_planes.h
  * declines it), so a row with these hooks still reads the plain forms a tool describes (the
@@ -14,10 +14,14 @@
  * selection the op does not compute, which keeps the row from being selected for it.
  *
  * libavx/avx_planes.h states the same rules for libavx; the two must accept the same encodings,
- * since a selector may resolve either library for a band.
+ * since a selector may resolve either library for a band and both then read one stored weight.
+ * llama.cpp's K-quant heads and its tables at embed_lookup are the exception: libavx refuses them
+ * with RAD_E_DTYPE, which takes it out of every band of such a weight, so libref reads it alone.
  */
 #ifndef REF_PLANES_H
 #define REF_PLANES_H
+
+#include <cstdio>
 
 #include "ref_common.h"
 #include "rad_planes.h"
@@ -67,30 +71,65 @@ static inline bool float_scale_dt(uint32_t dt) {
     return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32;
 }
 
-/* Codes with one scale over [rows, cols], read element by element as the core's affine decoder
- * gives it: the code times the scale covering it, one f32 rounding. An E4M3 lm head with a bf16
- * scale per 128x128 block, an int8 one per (row, 128 of K), E4M3 rows with an f32 scale per group
- * of their own. */
+/* An integer plane: a code, or an integer level of a scale or minimum chain (llama.cpp's u6 and i8
+ * sub-block scales). */
+static inline bool int_plane_dt(uint32_t dt) {
+    int sgn = 0;
+    return dt == RAD_I8 || dt == RAD_U8 || rad_dtype_packed_int(dt, &sgn) > 0;
+}
+
+/* Codes under a chain of scales over [rows, cols], and maybe a chain of minimums, read element by
+ * element as the core's affine decoder gives it: the code times each scale level covering it in
+ * level order, less the product of the minimum levels, each step one f32 rounding. One scale and
+ * no minimum is one rounding: an E4M3 lm head with a bf16 scale per 128x128 block, an int8 one per
+ * (row, 128 of K), E4M3 rows with an f32 scale per group of their own. llama.cpp's Q4_K and Q6_K
+ * heads are a u6 or i8 scale per 32 or 16 of K times an f16 per 256, and at Q4_K the same chain
+ * of minimums. */
 struct ScaledRows {
-    JPlane codes, scale;
-    float at(int64_t r, int64_t c) const { return codes.at(r, c) * scale.cover(r, c); }
+    JPlane codes;
+    JPlane scale[RAD_ENC_MAX_PLANES], min[RAD_ENC_MAX_PLANES];
+    int    n_scale = 0, n_min = 0;
+    float at(int64_t r, int64_t c) const {
+        float q = codes.at(r, c);
+        for (int i = 0; i < n_scale; ++i) q *= scale[i].cover(r, c);
+        if (n_min) {
+            float m = 1.0f;
+            for (int i = 0; i < n_min; ++i) m *= min[i].cover(r, c);
+            q -= m;
+        }
+        return q;
+    }
 };
 
-/* RAD_OK and the view, RAD_E_DTYPE for a joined form other than codes and a scale, RAD_E_SHAPE
+/* Level `lv` of the chain `base` ("scale", "scale.1", ...) in `t`'s joined form. */
+static inline JPlane jlevel(const RadTensor* t, const char* base, int lv) {
+    if (lv == 0) return jplane(t, base);
+    char role[RAD_ENC_STR];
+    std::snprintf(role, sizeof role, "%s.%d", base, lv);
+    return jplane(t, role);
+}
+
+/* RAD_OK and the view, RAD_E_DTYPE for a joined form other than codes and its chains, RAD_E_SHAPE
  * for planes that do not cover [rows, cols]. */
 static inline int scaled_rows(const RadTensor* t, int64_t rows, int64_t cols, ScaledRows* v) {
     const RadPlanesHeader* h = t && t->data ? rad_planes_header(t->data) : nullptr;
     if (!h) return RAD_E_INVAL;
+    *v = ScaledRows{};
     v->codes = jplane(t, "codes");
-    v->scale = jplane(t, "scale");
-    if (h->n_planes != 2 || !v->codes || !v->scale) return RAD_E_DTYPE;
-    if ((v->codes.dt != RAD_F8E4M3 && v->codes.dt != RAD_I8) || !float_scale_dt(v->scale.dt) ||
-        v->codes.br != 1 || v->codes.bc != 1)
+    for (JPlane p; v->n_scale < RAD_ENC_MAX_PLANES && (p = jlevel(t, "scale", v->n_scale));)
+        v->scale[v->n_scale++] = p;
+    for (JPlane p; v->n_min < RAD_ENC_MAX_PLANES && (p = jlevel(t, "min", v->n_min));)
+        v->min[v->n_min++] = p;
+    if (!v->codes || !v->n_scale || h->n_planes != 1 + v->n_scale + v->n_min) return RAD_E_DTYPE;
+    if ((v->codes.dt != RAD_F8E4M3 && !int_plane_dt(v->codes.dt)) || v->codes.br != 1 ||
+        v->codes.bc != 1)
         return RAD_E_DTYPE;
-    if (v->codes.rows != rows || v->codes.cols != cols ||
-        v->scale.rows != cdiv_or_1(rows, v->scale.br) ||
-        v->scale.cols != cdiv_or_1(cols, v->scale.bc))
-        return RAD_E_SHAPE;
+    if (v->codes.rows != rows || v->codes.cols != cols) return RAD_E_SHAPE;
+    for (int i = 0; i < v->n_scale + v->n_min; ++i) {
+        const JPlane& p = i < v->n_scale ? v->scale[i] : v->min[i - v->n_scale];
+        if (!float_scale_dt(p.dt) && !int_plane_dt(p.dt)) return RAD_E_DTYPE;
+        if (p.rows != cdiv_or_1(rows, p.br) || p.cols != cdiv_or_1(cols, p.bc)) return RAD_E_SHAPE;
+    }
     return RAD_OK;
 }
 
@@ -207,7 +246,8 @@ static inline bool sel_roles(const RadEncoding* enc, const int* sel, int n, cons
            std::strncmp(enc->plane[sel[1]].role, r1, RAD_ENC_STR) == 0;
 }
 
-/* Whether `enc` and its selection are codes and one scale, untransformed: what ScaledRows reads. */
+/* Whether `enc` and its selection are codes and one float scale, untransformed; llama.cpp's tables
+ * go through enc_ggml_table. */
 static inline bool enc_scaled_rows(const RadEncoding* enc, const int* sel, int n) {
     if (!rad_enc_is(enc, "affine") || enc->transform[0] || enc->n_planes != 2) return false;
     if (!sel_roles(enc, sel, n, "codes", "scale")) return false;
@@ -228,10 +268,37 @@ static inline int layout_scaled(int operand, int rows_opd, int rows_opd2, const 
     return rad_planes_layout(enc, sel, planes, n, out);
 }
 
-/* logits_gemm and logit_rerank: the head is operand 1 of both. */
+/* A llama.cpp vocabulary table as libquant's ggml quantiser writes it: every plane of one of
+ * kGgmlForms, selected in encoding order. libavx refuses the K-quant heads and every such table
+ * (avx_planes.h), which leaves those to libref in every band. */
+static inline bool enc_ggml_table(const RadEncoding* enc, const int* sel, int n) {
+    for (const GgmlForm& f : kGgmlForms) {
+        const GgmlRole codes = { "codes", f.codes, 1 };
+        if (ggml_enc(enc, f) && n == 1 + f.n_roles && ggml_sel(enc, sel, 1, &codes, 1) &&
+            ggml_sel(enc, sel + 1, n - 1, f.roles, f.n_roles))
+            return true;
+    }
+    return false;
+}
+
+/* logits_gemm and logit_rerank: the head is operand 1 of both, codes and one scale or a llama.cpp
+ * table, both read through ScaledRows. */
 static inline int ref_layout_head(const RadParam*, int, int operand, const RadEncoding* enc,
                                   const int* sel, const RadTensor* planes, int n, RadLayout* out) {
+    if (operand == 1 && enc_ggml_table(enc, sel, n))
+        return rad_planes_layout(enc, sel, planes, n, out);
     return layout_scaled(operand, 1, -1, enc, sel, planes, n, out);
+}
+
+/* embed_lookup: the table is operand 1. A llama.cpp table is joined as the head is, so one tied to
+ * its head is one stored weight; any other table of several planes is refused, and a single plane
+ * is stored as it is. */
+static inline int ref_layout_table(const RadParam*, int, int operand, const RadEncoding* enc,
+                                   const int* sel, const RadTensor* planes, int n,
+                                   RadLayout* out) {
+    if (operand != 1 || n < 2) return RAD_E_UNSUPPORTED;
+    if (!enc_ggml_table(enc, sel, n)) return RAD_E_DTYPE;
+    return rad_planes_layout(enc, sel, planes, n, out);
 }
 
 /* hc_read: mix_down and mix_up (operands 2 and 3). */

@@ -147,6 +147,14 @@ static inline int avx_layout_head(const RadParam*, int, int operand, const RadEn
     return layout_scaled(operand, 1, -1, enc, sel, planes, n, out);
 }
 
+/* embed_lookup: the table is operand 1, gathered from one plane as stored. A table of several
+ * planes, llama.cpp's Q8_0, Q4_K or Q6_K, is refused, which leaves every band of it to libref
+ * (libref/ref_planes.h: ref_layout_table). */
+static inline int avx_layout_table(const RadParam*, int, int operand, const RadEncoding*,
+                                   const int*, const RadTensor*, int n, RadLayout*) {
+    return operand == 1 && n > 1 ? RAD_E_DTYPE : RAD_E_UNSUPPORTED;
+}
+
 /* hc_read: mix_down and mix_up (operands 2 and 3). */
 static inline int avx_layout_hc(const RadParam*, int, int operand, const RadEncoding* enc,
                                 const int* sel, const RadTensor* planes, int n, RadLayout* out) {

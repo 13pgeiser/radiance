@@ -1920,7 +1920,12 @@ SIMPLE("avx_int_affine", "int_affine", "elem", "integers derived from device geo
 SIMPLE("avx_sub_i32", "sub_i32", "elem", "a device int32 vector less a device scalar", DT_ANY,
        L(sub_i32)),
 
-SIMPLE("avx_embed_lookup", "embed_lookup", "vocab", "embedding gather", DT_FLOAT, L(embed_lookup)),
+/* Its layout hook only refuses: a table of several planes is libref's (avx_planes.h). */
+{ "avx_embed_lookup", "embed_lookup", "vocab", "embedding gather", SHAPE_ANY, DT_FLOAT,
+  RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+  /* init, fini, launch, scratch, layout, relayout, opd_shape, unrelayout, replaces */
+  nullptr, nullptr, L(embed_lookup), nullptr, avxp::avx_layout_table, nullptr, nullptr, nullptr,
+  nullptr },
 /* Its layout hook only validates: the table is read as stored and other encodings are refused
  * (avx_ngram.cpp). An E4M3 table into bf16 goes through the row cache; other dtype pairs take
  * the general gather. The init hook refuses, at declare, a process that cannot create the

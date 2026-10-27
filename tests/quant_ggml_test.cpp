@@ -601,4 +601,184 @@ TEST(ggml_libref_gemm_reads_the_planes_as_the_decode_does) {
     dlclose(so);
 }
 
+/* libref's logits_gemm and embed_lookup over a Q8_0, Q4_K and Q6_K table as the quantiser writes
+ * it, every plane selected in encoding order. Both rows' layout hooks join it to the same bytes, so
+ * a table tied to its head is one stored weight, and the joined form inverts to the planes. Over
+ * the joined table the head's product is its product over the core decoder's f32 head to the bit,
+ * the reference rad-kbench's oracle builds when a device row stores the head
+ * (core/runtime/oracle.cpp), and the gather is the plain row's gather over the decode stored as a
+ * bf16 table, to the bit, at mult 1 and at another mult; ids of -1 and outside this rank's slice
+ * (vocab_offset 7) give zero rows. libavx refuses every such table at embed_lookup and the two
+ * K-quant heads, so it serves no band of them, and its Q8_0 head reads the joined table within
+ * logits_gemm's bf16 tolerance of the decode's product; libref refuses a K-quant it does not join
+ * and a scale chain out of order. V = 40 rows of E = 512 (two superblocks), M = 13 head rows. */
+TEST(ggml_libref_head_and_gather_read_the_joined_table_as_the_decode_does) {
+    NEED_LIBQUANT();
+    const std::string ref_lib = home() + "/kernels/libref.so";
+    const std::string avx_lib = home() + "/kernels/libavx.so";
+    void* rso = dlopen(ref_lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!rso) ARTIFACT_MISSING(ref_lib + " (does not load: " + dlerror() + ")");
+    void* aso = dlopen(avx_lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!aso) {
+        const std::string why = dlerror();
+        dlclose(rso);
+        ARTIFACT_MISSING(avx_lib + " (does not load: " + why + ")");
+    }
+    const RadKernelInfo* head = row_of(rso, "ref_logits_gemm");
+    const RadKernelInfo* gather = row_of(rso, "ref_embed_lookup");
+    const RadKernelInfo* avx_head = row_of(aso, "avx_logits_gemm");
+    const RadKernelInfo* avx_gather = row_of(aso, "avx_embed_lookup");
+    REQUIRE(head && head->layout && head->relayout && head->unrelayout && head->launch);
+    REQUIRE(gather && gather->layout && gather->relayout && gather->launch);
+    REQUIRE(avx_head && avx_head->layout && avx_head->launch && avx_gather && avx_gather->layout);
+
+    const int64_t V = 40, E = 512, M = 13, voff = 7;
+    Opts g;
+    g.i("M", M).i("n_vocab", V).i("n_embd", E).s("dtype", "bf16");
+
+    /* a bf16 activation of either sign over several octaves, exact as stored */
+    const std::vector<float> xd = draw(M * E, 5, 8.0f);
+    std::vector<uint16_t> x((size_t)(M * E));
+    for (int64_t i = 0; i < M * E; ++i) rad_store_f32(x.data(), RAD_BF16, i, xd[(size_t)i]);
+    auto logits = [&](const RadKernelInfo* row, const RadTensor& t, std::vector<float>* y) {
+        y->assign((size_t)(M * V), NAN);
+        RadTensor ts[3] = { tensor(x.data(), RAD_BF16, { M, E }), t,
+                            tensor(y->data(), RAD_F32, { M, V }) };
+        RadArgs args{};
+        args.t = ts;
+        args.n_t = 3;
+        args.p = g.data();
+        args.n_p = g.n();
+        return row->launch(&args, nullptr);
+    };
+    /* global ids: padding, the slice's first and last row, rows inside it, and ids below and past
+     * the slice */
+    std::vector<int32_t> ids = { -1, 7, 46, 20, 33, 3, 47, 12, 7, 29 };
+    const int64_t I = (int64_t)ids.size();
+    auto gathered = [&](const RadTensor& wte, double mult, std::vector<uint16_t>* out) {
+        Opts gp;
+        gp.i("M", I).i("n_vocab", V).i("n_embd", E).i("vocab_offset", voff).s("dtype", "bf16");
+        if (mult != 1.0) gp.f("mult", mult);
+        out->assign((size_t)(I * E), 0xFFFF);
+        RadTensor ts[3] = { tensor(ids.data(), RAD_I32, { I }), wte,
+                            tensor(out->data(), RAD_BF16, { I, E }) };
+        RadArgs args{};
+        args.t = ts;
+        args.n_t = 3;
+        args.p = gp.data();
+        args.n_p = gp.n();
+        return gather->launch(&args, nullptr);
+    };
+
+    for (const char* type : { "q8_0", "q4_K", "q6_K" }) {
+        const bool kquant = std::strcmp(type, "q8_0") != 0;
+        Quantised w = quantise_ggml(type, V, E, draw(V * E, 91, 8.0f), nullptr);
+        REQUIRE_EQ(w.status, RAD_OK);
+        const int n = w.enc.n_planes;
+        std::vector<int> sel;
+        for (int i = 0; i < n; ++i) sel.push_back(i);
+        const std::vector<RadTensor> planes = planes_of(w, V, E);
+
+        RadLayout lay{}, lt{};
+        REQUIRE_EQ(head->layout(g.data(), g.n(), 1, &w.enc, sel.data(), planes.data(), n, &lay),
+                   (int)RAD_OK);
+        REQUIRE_EQ(gather->layout(g.data(), g.n(), 1, &w.enc, sel.data(), planes.data(), n, &lt),
+                   (int)RAD_OK);
+        CHECK(lay.tag && std::strcmp(lay.tag, RAD_PLANES_TAG) == 0);
+        REQUIRE_EQ(lt.bytes, lay.bytes);
+        std::vector<uint8_t> joined((size_t)lay.bytes), tied((size_t)lt.bytes);
+        REQUIRE_EQ(head->relayout(g.data(), g.n(), 1, &w.enc, sel.data(), planes.data(), n,
+                                  joined.data(), lay.bytes),
+                   (int)RAD_OK);
+        REQUIRE_EQ(gather->relayout(g.data(), g.n(), 1, &w.enc, sel.data(), planes.data(), n,
+                                    tied.data(), lt.bytes),
+                   (int)RAD_OK);
+        CHECK(tied == joined);
+        std::vector<std::vector<uint8_t>> back;
+        std::vector<RadTensor> bt = planes;
+        for (int i = 0; i < n; ++i) back.emplace_back(w.planes[(size_t)i].size(), 0xA5);
+        for (int i = 0; i < n; ++i) bt[(size_t)i].data = back[(size_t)i].data();
+        REQUIRE_EQ(head->unrelayout(g.data(), g.n(), 1, &w.enc, sel.data(), joined.data(),
+                                    lay.bytes, bt.data(), n),
+                   (int)RAD_OK);
+        for (int i = 0; i < n; ++i) CHECK(back[(size_t)i] == w.planes[(size_t)i]);
+
+        /* the joined table as the engine hands it, at its declared shape, and its decode */
+        const RadTensor jt = tensor(joined.data(), lay.dtype, { V, E });
+        std::vector<float> wd = decode(w, V, E), yj, yd;
+        REQUIRE_EQ(wd.size(), (size_t)(V * E));
+        REQUIRE_EQ(logits(head, jt, &yj), (int)RAD_OK);
+        REQUIRE_EQ(logits(head, tensor(wd.data(), RAD_F32, { V, E }), &yd), (int)RAD_OK);
+        CHECK(std::memcmp(yj.data(), yd.data(), yj.size() * sizeof(float)) == 0);
+        double mag = 0;
+        for (float v : yj) mag = std::max(mag, (double)std::fabs(v));
+        CHECK(std::isfinite(mag) && mag > 0);
+
+        std::vector<uint16_t> wb((size_t)(V * E));
+        for (int64_t i = 0; i < V * E; ++i) rad_store_f32(wb.data(), RAD_BF16, i, wd[(size_t)i]);
+        for (const double mult : { 1.0, 1.7 }) {
+            std::vector<uint16_t> xj, xb;
+            REQUIRE_EQ(gathered(jt, mult, &xj), (int)RAD_OK);
+            REQUIRE_EQ(gathered(tensor(wb.data(), RAD_BF16, { V, E }), mult, &xb), (int)RAD_OK);
+            CHECK(xj == xb);
+            int64_t zero_rows = 0, live = 0;
+            for (int64_t m = 0; m < I; ++m) {
+                bool zero = true;
+                for (int64_t i = 0; i < E; ++i)
+                    zero = zero && (xj[(size_t)(m * E + i)] & 0x7FFF) == 0;
+                const int64_t id = ids[(size_t)m] - voff;
+                if (id < 0 || id >= V) zero_rows += zero;
+                else live += !zero;
+            }
+            CHECK_EQ(zero_rows, (int64_t)3);
+            CHECK_EQ(live, (int64_t)7);
+        }
+
+        RadLayout al{};
+        CHECK_EQ(avx_head->layout(g.data(), g.n(), 1, &w.enc, sel.data(), planes.data(), n, &al),
+                 kquant ? (int)RAD_E_DTYPE : (int)RAD_OK);
+        if (!kquant) {
+            /* rad-kbench's logits_gemm tolerance at bf16, rel_l2 8e-3 */
+            std::vector<float> ya;
+            REQUIRE_EQ(logits(avx_head, jt, &ya), (int)RAD_OK);
+            double num = 0, den = 0;
+            for (size_t i = 0; i < ya.size(); ++i) {
+                const double d = (double)ya[i] - (double)yd[i];
+                num += d * d;
+                den += (double)yd[i] * (double)yd[i];
+            }
+            CHECK(den > 0 && std::sqrt(num / den) <= 8e-3);
+        }
+        CHECK_EQ(avx_gather->layout(g.data(), g.n(), 1, &w.enc, sel.data(), planes.data(), n, &al),
+                 (int)RAD_E_DTYPE);
+        if (kquant) {
+            /* the scale chain's two levels swapped */
+            std::vector<int> swapped = sel;
+            std::swap(swapped[1], swapped[2]);
+            std::vector<RadTensor> sp;
+            for (int i : swapped) sp.push_back(planes[(size_t)i]);
+            CHECK_EQ(head->layout(g.data(), g.n(), 1, &w.enc, swapped.data(), sp.data(), n, &al),
+                     (int)RAD_E_DTYPE);
+            CHECK_EQ(gather->layout(g.data(), g.n(), 1, &w.enc, swapped.data(), sp.data(), n, &al),
+                     (int)RAD_E_DTYPE);
+        }
+    }
+
+    /* a K-quant libref does not join */
+    Quantised q5 = quantise_ggml("q5_K", V, E, draw(V * E, 92, 8.0f), nullptr);
+    REQUIRE_EQ(q5.status, RAD_OK);
+    std::vector<int> sel5;
+    for (int i = 0; i < q5.enc.n_planes; ++i) sel5.push_back(i);
+    const std::vector<RadTensor> p5 = planes_of(q5, V, E);
+    RadLayout l5{};
+    CHECK_EQ(head->layout(g.data(), g.n(), 1, &q5.enc, sel5.data(), p5.data(), q5.enc.n_planes,
+                          &l5),
+             (int)RAD_E_DTYPE);
+    CHECK_EQ(gather->layout(g.data(), g.n(), 1, &q5.enc, sel5.data(), p5.data(), q5.enc.n_planes,
+                            &l5),
+             (int)RAD_E_DTYPE);
+    dlclose(aso);
+    dlclose(rso);
+}
+
 RAD_TEST_MAIN()

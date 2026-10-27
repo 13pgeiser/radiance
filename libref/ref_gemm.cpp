@@ -161,7 +161,7 @@ static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int
 }
 
 /* ------------------------------------------------------------------ a joined head */
-/* Y = A B^T for a B of codes and one scale (ref_planes.h: ScaledRows), decoded a block of rows at
+/* Y = A B^T for a B of codes and its scales (ref_planes.h: ScaledRows), decoded a block of rows at
  * a time into f32 and multiplied by the plain core. Each decoded element is the f32 the core's
  * affine decoder gives, so the result is bit-identical to the same product over that decoder's
  * f32 head, which is what a tool hands this plugin as the logical form. */
@@ -250,7 +250,7 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     if (K <= 0 || N <= 0) return RAD_E_SHAPE;
     const int64_t M = numel(Y) / N;
     if (M <= 0) return RAD_E_SHAPE;
-    /* A head of codes and scale, joined (ref_planes.h); its extents are its planes'. */
+    /* A head of codes and its scales, joined (ref_planes.h); its extents are its planes'. */
     const bool joined = is_joined(B);
     if (numel(A) < M * K || (!joined && numel(B) < N * K)) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
@@ -538,7 +538,11 @@ int ref_logits_gemm(const RadArgs* a, RadStream) {
  * and a plausible embedding is the worst answer. Under a split the kernel cannot know the global
  * vocabulary, so the check is the caller's (the sampler and tokeniser are bounded by it).
  *
- * Every row read is multiplied by `factor`: embed_lookup's `mult`, embed_lookup_q's table scale. */
+ * Every row read is multiplied by `factor`: embed_lookup's `mult`, embed_lookup_q's table scale.
+ *
+ * A joined table (a llama.cpp Q8_0, Q4_K or Q6_K one, ref_planes.h) is read through ScaledRows, the
+ * core's decode, and each value is rounded to x's dtype before `factor`: what the plain row
+ * computes over that decode stored at x's dtype. */
 static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor* wte,
                         const RadTensor* x, float factor) {
     const int64_t n_embd = p_int(a, "n_embd", wte->rank >= 2 ? wte->shape[wte->rank - 1] : 0);
@@ -546,7 +550,13 @@ static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor*
     const int64_t voff = p_int(a, "vocab_offset", 0);
     if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
     const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    const bool joined = is_joined(wte);
+    if (M <= 0 || numel(tok) < M || (!joined && numel(wte) < n_vocab * n_embd)) return RAD_E_SHAPE;
+    ScaledRows rows;
+    if (joined) {
+        const int st = scaled_rows(wte, n_vocab, n_embd, &rows);
+        if (st != RAD_OK) return st;
+    }
 
     /* Validated before the loop, since an OpenMP body cannot return. The guard keys on holding the
      * whole vocabulary, not on a zero offset: rank 0 of a vocab-parallel split has offset 0, and
@@ -563,8 +573,13 @@ static int embed_gather(const RadArgs* a, const RadTensor* tok, const RadTensor*
         const int64_t id = ld_int(tok->dtype, tok->data, offlin(tok, m)) - voff;
         const int64_t xb = rowoff(x, m, n_embd), xs = laststride(x);
         const bool have_row = id >= 0 && id < n_vocab;
-        for (int64_t i = 0; i < n_embd; ++i)
-            stt(x, xb + i * xs, have_row ? ldt(wte, id * ws + i * wc) * factor : 0.0f);
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float v = 0.0f;
+            if (have_row)
+                v = (joined ? round_dt(x->dtype, rows.at(id, i)) : ldt(wte, id * ws + i * wc)) *
+                    factor;
+            stt(x, xb + i * xs, v);
+        }
     }
     return RAD_OK;
 }

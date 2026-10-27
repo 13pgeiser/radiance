@@ -147,28 +147,32 @@ shape, or an issue naming a run other than the declared one, are refused at issu
 ### Weights of several planes
 
 A weight may be declared over several planes of one stored tensor (`RadWeightDecl::planes`,
-`spec.md` §4.3) and still be one operand: an fp8 or int8 lm head (codes and scale), Flash-Next's
-E4M3 mixing and fc rows (codes and f32 group scales), a zero-point grid's `b_scale` (scale and
-zero). A device kernel arranges such a weight in its layout hook. A host kernel reads the joined
-form `abi/rad_planes.h` defines: a header naming each plane by role, then the planes as the
-container holds them. libref and libavx join the same selections on the same operands and refuse
-the others with `RAD_E_DTYPE`, so either may serve any band. llama.cpp's K-quant `b_scale` at
-`gemm_nt_q` is the exception: libavx refuses it, which leaves every band of such a weight to libref.
+`spec.md` §4.3) and still be one operand: an fp8 or int8 lm head (codes and scale), a llama.cpp
+vocabulary table (codes and their scale and minimum chains), Flash-Next's E4M3 mixing and fc rows
+(codes and f32 group scales), a zero-point grid's `b_scale` (scale and zero). A device kernel
+arranges such a weight in its layout hook. A host kernel reads the joined form `abi/rad_planes.h`
+defines: a header naming each plane by role, then the planes as the container holds them. libref
+and libavx join the same selections on the same operands and refuse the others with
+`RAD_E_DTYPE`, so either may serve any band. llama.cpp's Q4_K and Q6_K heads, its tables at
+`embed_lookup` and its K-quant `b_scale` at `gemm_nt_q` are the exception: libavx refuses them,
+which leaves every band of such a weight to libref.
 
 | op | operand | joined planes |
 |---|---|---|
-| logits_gemm, logit_rerank | `lm_head` / `head` | codes (E4M3 or i8, one a value) and one scale plane (bf16, f16 or f32, any block) |
+| logits_gemm, logit_rerank | `lm_head` / `head` | codes (E4M3 or i8, one a value) and one scale plane (bf16, f16 or f32, any block); libref also llama.cpp's Q4_K and Q6_K heads, every plane of `q4_ka16` and `q6_ka16` below in that order |
 | hc_read | `mix_down`, `mix_up` | the same (`mix` e4m3) |
 | mtp_enter | `fc_h`, `fc_e` | the same (`fc` e4m3) |
+| embed_lookup | `wte` | libref only: llama.cpp's Q8_0, Q4_K and Q6_K tables, every plane of `q8_0a16`, `q4_ka16` and `q6_ka16` below in that order |
 | gemm_nt_q | `b_scale` | `scale` (f16) and `zero` (u8, u4 or u5), one each per (row, `group` of K), at the zero-point grids below; at `q4_ka16` and `q6_ka16`, libref only, every `b_scale` plane in the order of their table below |
 
 The kernel finds the joined form by its header and its extents from the planes' entries, not the
-operand's declared shape. A joined head or matrix is read element by element as the core's affine
-decoder gives it (`core/format/encoding.h`): the code times the scale covering it, one f32
-rounding, so libref's product over a joined head is bit-identical to its product over that
-decoder's f32 head. A single plane is never joined, and the plain forms (a bf16 head, the logical
-f32 head a tool describes) reach the same ops unchanged. Where a joined `hc_read` or `mtp_enter`
-matrix rounds a gate, it rounds to `h`'s dtype, as a plain matrix rounds to its own.
+operand's declared shape. A joined head, table or matrix is read element by element as the core's
+affine decoder gives it (`core/format/encoding.h`): the code times each scale level covering it,
+less the product of the minimum levels where there are any, each step one f32 rounding (one in all
+for codes and a single scale), so libref's product over a joined head is bit-identical to its
+product over that decoder's f32 head. A single plane is never joined, and the plain forms (a bf16
+head, the logical f32 head a tool describes) reach the same ops unchanged. Where a joined `hc_read`
+or `mtp_enter` matrix rounds a gate, it rounds to `h`'s dtype, as a plain matrix rounds to its own.
 
 ## Loader checks
 
@@ -2453,6 +2457,16 @@ whole form elsewhere (the host mailbox included), which keeps every promise `sp`
 never materialises a full logits row (`spec.md` §9, §13). `M` is one row per sampled position,
 `gather_rows` having run first. A quantised head (block fp8, int8 per row and 128 of K) reaches a
 host kernel joined (Weights of several planes, above).
+
+A llama.cpp vocabulary table -- Q8_0, Q4_K or Q6_K, the planes of libquant's `ggml` quantiser that
+`gemm_nt_q`'s `q8_0a16`, `q4_ka16` and `q6_ka16` list -- reaches `embed_lookup` as `wte` and
+`logits_gemm` as `lm_head`, one operand over every plane: the codes, then the scale chain and at
+Q4_K the minimum chain, in that order. `dtype` stays the activation's (`bf16`). An element `v` is
+the core's decode, `code . S - O`, whose products are exact in f32 so that only Q4_K's subtraction
+rounds. The gather writes bf16(v), and for a `mult` other than 1 bf16(bf16(v) . mult): the
+reference's bits. The head is an f32 dot product with f32 logits and is held to a tolerance. libref
+joins such a table for both ops (above) and gathers from it through the core's decode, each value
+rounded to x's dtype before `mult`.
 
 ### `gather_rows`
 

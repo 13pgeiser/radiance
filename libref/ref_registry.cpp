@@ -2402,7 +2402,8 @@ SIMPLE("ref_row_topk_merge", "row_topk_merge", "moe", "the global top-R of the g
 SIMPLE("ref_pair_argmax", "pair_argmax", "moe", "the global top-1 of a row of gathered (id, value) pairs, one id a row", DT_FLOAT, ref_pair_argmax),
 ROWL("ref_logit_rerank", "logit_rerank", "moe",
      "R candidates a row rescored exactly against the full-precision head",
-     DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined",
+     DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane or llama.cpp's Q4_K / Q6_K "
+     "planes, joined",
      ref_check_dtypes, ref_logit_rerank, ref::ref_layout_head),
 
 SIMPLE("ref_gdn_conv_prep", "gdn_conv_prep", "gdn",
@@ -2428,12 +2429,14 @@ ROW("ref_all_reduce", "all_reduce", "ar", "sum across ranks, f32, ascending rank
 ROW("ref_all_gather", "all_gather", "ar", "gather every rank's shard", DT_FLOAT,
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_gather, nullptr),
 
-SIMPLE("ref_embed_lookup", "embed_lookup", "vocab", "embedding gather", DT_FLOAT,
-       ref_embed_lookup),
+ROWL("ref_embed_lookup", "embed_lookup", "vocab", "embedding gather",
+     DT_FLOAT ", or llama.cpp's Q8_0 / Q4_K / Q6_K table, joined", ref_check_dtypes,
+     ref_embed_lookup, ref::ref_layout_table),
 SIMPLE("ref_embed_lookup_q", "embed_lookup_q", "vocab", "embedding gather, one scale for the table",
        DT_ANY, ref_embed_lookup_q),
 ROWL("ref_logits_gemm", "logits_gemm", "vocab", "the lm_head projection",
-     DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined",
+     DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane or llama.cpp's Q4_K / Q6_K "
+     "planes, joined",
      ref_check_dtypes, ref_logits_gemm, ref::ref_layout_head),
 
 SIMPLE("ref_sample_penalties", "sample_penalties", "sample",
