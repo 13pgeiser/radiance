@@ -191,6 +191,8 @@ const Hooks nW8a16     { r4d_rad_layout_w8a16, r4d_rad_relayout_w8a16, nullptr }
 const Hooks nW8a8      { r4d_rad_layout_w8a8, r4d_rad_relayout_w8a8, nullptr };
 const Hooks nW2        { r4d_rad_layout_w2a8, r4d_rad_relayout_w2a8, r4d_rad_unrelayout_w2a8 };
 const Hooks nGgml      { r4d_rad_layout_ggml, r4d_rad_relayout_ggml, r4d_rad_unrelayout_ggml };
+const Hooks nGgmlRows  { r4d_rad_layout_ggml_rows, r4d_rad_relayout_ggml_rows,
+                       r4d_rad_unrelayout_ggml_rows };
 const Hooks nMx        { r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4, nullptr };
 const Hooks nMoeW4     { r4d_rad_layout_moe_w4, r4d_rad_relayout_moe_w4,
                        r4d_rad_unrelayout_moe_w4 };
@@ -199,6 +201,7 @@ const Hooks nMoeW4Mod4 { r4d_rad_layout_moe_w4_mod4, r4d_rad_relayout_moe_w4_mod
 
 /* gemm_nt_q's operands and the other ops' weight slots, as the kernels number them */
 enum { B = 2, BSCALE = 3, BREF = 6, LM_W = 1, HC_DOWN = 2, HC_UP = 3, MTP_FCH = 4, MTP_FCE = 5 };
+enum { WTE = 1 };
 
 Opts fp8_grid() {
     Opts o;
@@ -633,6 +636,135 @@ TEST(ggml_types_read_alike_by_the_core_libref_and_libr4d) {
     /* and no libr4d form is left without its type */
     CHECK_EQ(by_r4d_all.size(), (size_t)r4d_ggml::kNumForms);
     dlclose(so);
+}
+
+/* A vocabulary table of llama.cpp's planes (the embedding, read the same way by the output head) is
+ * stored by rows: each table row's plane rows in encoding order, padded to 16 bytes, the stored
+ * table as large as the rows it holds. The golden pins the form, and the table is also rebuilt here
+ * from the planes row by row, which a wrong offset that inverts would not show to the round trip.
+ * The hook takes the form from the encoding alone -- the parameter `dtype` is the reader's
+ * activation -- and refuses what it does not read by name. */
+TEST(ggml_vocabulary_tables_store_their_plane_rows_in_order) {
+    NEED_LIBQUANT();
+    using r4d_ggml::kNumForms;
+    const int64_t V = 37, K = 512;                        /* a row count off every tile */
+    /* libquant's type, the stored row and the golden, form by form of r4d_ggml_form.h */
+    const struct Form {
+        const char* type;
+        int64_t     row_bytes;                  /* K + K/16, 9K/16 or 105K/128, padded to 16 */
+        uint64_t    hash;
+    } forms[] = {
+        { "q8_0", 544, 0x8c13113aa0ad1845ull },
+        { "q4_K", 288, 0xf18314614adc919full },
+        { "q6_K", 432, 0x1915c78d49f6d68full },
+    };
+    static_assert(sizeof forms / sizeof forms[0] == kNumForms, "a golden for every form");
+    Opts kp;
+    kp.i("M", 1).i("n_embd", K).i("n_vocab", V).s("dtype", "bf16");
+    Quantised q[kNumForms];
+    std::vector<const char*> roles[kNumForms];
+    for (int i = 0; i < kNumForms; ++i) {
+        const Form& f = forms[i];
+        const r4d_ggml::Form& g = r4d_ggml::kForms[i];
+        roles[i].assign(g.role, g.role + g.n_planes);
+        Opts qo;
+        qo.s("type", f.type);
+        golden(f.type, stored(f.type, nGgmlRows, kp, "ggml", qo, "token_embd.weight", V, K,
+                              weight(V, K, 61 + (uint64_t)i, 1, 32), { { WTE, roles[i] } }, &q[i]),
+               f.hash);
+        REQUIRE(q[i].enc.n_planes > 0);
+
+        RadLayout L{};
+        CHECK_EQ(layout_of(nGgmlRows, kp, q[i], V, K, WTE, roles[i], &L), RAD_OK);
+        CHECK_EQ(L.bytes, V * f.row_bytes);
+        CHECK(std::string(L.tag) == "r4d.ggml.rows");
+        CHECK_EQ(L.shape[0], V);
+        CHECK_EQ(L.shape[1], K);
+
+        const std::vector<uint8_t> got = relaid(nGgmlRows, kp, q[i], V, K, WTE, roles[i]);
+        REQUIRE_EQ((int64_t)got.size(), V * f.row_bytes);
+        bool rows = true;
+        for (int64_t n = 0; n < V; ++n) {
+            int64_t off = n * f.row_bytes;
+            for (int p = 0; p < q[i].enc.n_planes; ++p) {
+                int64_t pr = 0, pc = 0;
+                rad_enc_plane_dims(&q[i].enc.plane[p], V, K, &pr, &pc);
+                const int64_t rb = rad_enc_row_bytes(q[i].enc.plane[p].dtype, pc);
+                rows = rows && std::memcmp(got.data() + off,
+                                           q[i].planes[(size_t)p].data() + n * rb, (size_t)rb) == 0;
+                off += rb;
+            }
+            for (; off < (n + 1) * f.row_bytes; ++off) rows = rows && got[(size_t)off] == 0;
+        }
+        CHECK(rows);
+
+        /* a destination of another size is refused */
+        Selection s = select(q[i], V, K, roles[i]);
+        std::vector<uint8_t> dst((size_t)L.bytes + 16);
+        CHECK_EQ(nGgmlRows.relayout(kp.data(), kp.n(), WTE, &q[i].enc, s.sel.data(), s.t.data(),
+                                    (int)s.t.size(), dst.data(), L.bytes - 16), RAD_E_SHAPE);
+    }
+
+    /* the form is the encoding's: a table of any width of its block, whatever the activation */
+    {
+        Opts k96;
+        k96.i("n_embd", 96).i("n_vocab", V);
+        Opts qo;
+        qo.s("type", "q8_0");
+        const Quantised small = quantise(quantizer("ggml"), qo, "token_embd.weight", V, 96,
+                                         weight(V, 96, 71, 1, 32));
+        REQUIRE_EQ(small.status, RAD_OK);
+        RadLayout L{};
+        CHECK_EQ(layout_of(nGgmlRows, k96, small, V, 96, WTE, roles[0], &L), RAD_OK);
+        CHECK_EQ(L.bytes, V * 112);                       /* 96 + 6 padded to 16 */
+    }
+
+    /* an encoding it does not read: DTYPE, a refusal the selection takes the row out on */
+    {
+        for (const char* dt : { "bf16", "fp8_e4m3" }) {
+            Opts co;
+            co.s("dtype", dt);
+            const Quantised plain = quantise(quantizer("cast"), co, "token_embd.weight", V, K,
+                                             weight(V, K, 81, 1, 1));
+            REQUIRE_EQ(plain.status, RAD_OK);
+            CHECK_EQ(layout_of(nGgmlRows, kp, plain, V, K, WTE, { "codes" }), RAD_E_DTYPE);
+        }
+        Opts g = fp8_grid();
+        const Quantised blk = quantise(quantizer("rtn"), g, "token_embd.weight", V, K,
+                                       weight(V, K, 82, 128, 128));
+        REQUIRE_EQ(blk.status, RAD_OK);
+        CHECK_EQ(layout_of(nGgmlRows, kp, blk, V, K, WTE, { "codes", "scale" }), RAD_E_DTYPE);
+        Opts g4;
+        g4.s("codes", "u4").s("zero", "u8").i("group", 128).s("scale", "f16");
+        const Quantised w4 = quantise(quantizer("rtn"), g4, "token_embd.weight", V, K,
+                                      weight(V, K, 83, 1, 128));
+        REQUIRE_EQ(w4.status, RAD_OK);
+        CHECK_EQ(layout_of(nGgmlRows, kp, w4, V, K, WTE, { "codes", "scale", "zero" }),
+                 RAD_E_DTYPE);
+    }
+
+    /* every plane of the form, in order, and nothing else */
+    CHECK_EQ(layout_of(nGgmlRows, kp, q[1], V, K, WTE, { "codes", "scale", "scale.1", "min" }),
+             RAD_E_SHAPE);
+    CHECK_EQ(layout_of(nGgmlRows, kp, q[1], V, K, WTE,
+                       { "codes", "scale", "scale.1", "min.1", "min" }), RAD_E_SHAPE);
+    CHECK_EQ(layout_of(nGgmlRows, kp, q[1], V, K, WTE, { "scale", "scale.1", "min", "min.1" }),
+             RAD_E_SHAPE);
+
+    /* a width that is not whole blocks (a superblock at the K-quants, 32 at Q8_0) and planes that
+     * are not the table's extents; the table's operand alone, with its extents */
+    for (int i = 0; i < kNumForms; ++i) {
+        Opts wide, rows;
+        wide.i("n_embd", i ? 320 : 48).i("n_vocab", V);
+        rows.i("n_embd", K).i("n_vocab", V + 1);
+        CHECK_EQ(layout_of(nGgmlRows, wide, q[i], V, K, WTE, roles[i]), RAD_E_SHAPE);
+        CHECK_EQ(layout_of(nGgmlRows, rows, q[i], V, K, WTE, roles[i]), RAD_E_SHAPE);
+    }
+    Opts none;
+    none.i("n_embd", K);
+    CHECK_EQ(layout_of(nGgmlRows, none, q[1], V, K, WTE, roles[1]), RAD_E_INVAL);
+    CHECK_EQ(layout_of(nGgmlRows, kp, q[1], V, K, B, roles[1]), RAD_E_UNSUPPORTED);
+    CHECK_EQ(layout_of(nGgmlRows, kp, q[1], V, K, 0, roles[1]), RAD_E_UNSUPPORTED);
 }
 
 /* tools/opshapes.cpp sizes a packed weight from the kernel's stored form, because no schema states

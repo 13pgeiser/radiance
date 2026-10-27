@@ -60,6 +60,7 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gemm_mxfp4a8_decode_shortk` | the decode kernel at 33..64 rows of a wide, short weight (N ≥ 8192, K ≤ 2560), above `gemm_mxfp4a8_gemv_wide`, which loses there |
 | `gemm_mxfp4a8_tiled` | the prefill sibling: the activation re-tiled into fragment order in the op's scratch and read straight into registers, the weight unpacked once per K slab for a 256-row block |
 | `gemm_{q8_0,q4_k,q6_k}a16_nt_m64` / `..._nt_tiled` | llama.cpp's Q8_0, Q4_K and Q6_K planes against an f16 activation, f16 WMMA with the scales on the f32 accumulator; the decode band (M ≤ 64, split-K) and the prefill band (M ≥ 65, activation through LDS) |
+| `embed_lookup_ggml_bf16` | the same planes as a vocabulary table, stored by rows: the token embedding's gather, to libref's bits; SIMT |
 | `attn_decode_h128_gqa4_fp8kv` / `..._bf16kv` | head_dim 128, 4 queries per KV head, sliding window: a block-diffusion drafter's geometry. Decode only; there is no prefill row at this geometry |
 | `rowtopk_bf16` / `rowtopk_bf16_chunks` | exact per-row top-K over a bf16 matrix, two-stage |
 | `dflash_conv_t2_g16_bf16` | the drafter's causal conv, two taps, 16 groups |
@@ -318,6 +319,12 @@ f32, where they are exact.
 only roundings are the f32 sums and the bf16 store. Each group of K (32, 16 at Q6_K) runs its own
 WMMA chain from zero and is folded into the f32 accumulator with `d * sc`, and Q4_K's minimum is
 `dmin * m * sum(a)`, with `sum(a)` from a second WMMA of the same activation fragment against ones.
+
+**Vocabulary tables.** A table of the same three forms is stored by rows (`r4d_ggml_rows.h`), each
+vocabulary row's plane rows one after the other rather than the GEMM's tiles, under one hook trio
+(`r4d_rad_{layout,relayout,unrelayout}_ggml_rows`) and one tag; the stored dtype names the form,
+since a reader's `dtype` is its activation, and n_embd is whole blocks (32 at Q8_0, 256 at the
+K-quants). The token embedding's gather, `embed_lookup_ggml_bf16`, is libref's to the bit.
 
 ## Notes on the kernels
 

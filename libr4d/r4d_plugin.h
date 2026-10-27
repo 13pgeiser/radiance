@@ -715,6 +715,14 @@ int r4d_rad_relayout_ggml(const RadParam*, int, int, const RadEncoding*, const i
                           const RadTensor*, int, void*, int64_t);
 int r4d_rad_unrelayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
                             const void*, int64_t, const RadTensor*, int);
+/* The same planes as a vocabulary table's stored rows (r4d_ggml_rows.h): its operand 1, every
+ * plane selected, the form read off the encoding. */
+int r4d_rad_layout_ggml_rows(const RadParam*, int, int, const RadEncoding*, const int*,
+                             const RadTensor*, int, RadLayout*);
+int r4d_rad_relayout_ggml_rows(const RadParam*, int, int, const RadEncoding*, const int*,
+                               const RadTensor*, int, void*, int64_t);
+int r4d_rad_unrelayout_ggml_rows(const RadParam*, int, int, const RadEncoding*, const int*,
+                                 const void*, int64_t, const RadTensor*, int);
 int r4d_rad_layout_givens_pairs(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_givens_pairs(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -727,6 +735,9 @@ int r4d_rad_unrelayout_givens_pairs(const RadParam*, int, int, const RadEncoding
  * The embedding gather, norm, adds, rotary and KV scatter. Required because the buffers are in
  * VRAM and an op with no device launch is a fatal issue. `logits_gemm` is declared with them. */
 int r4d_rad_embed_lookup    (const RadArgs*, RadStream);
+/* The same gather from a Q8_0, Q4_K or Q6_K table in its stored rows (r4d_ggml_vocab_bf16.hip); the
+ * table's dtype names the form. */
+int r4d_rad_embed_lookup_ggml(const RadArgs*, RadStream);
 /* The quantised gather (embed_lookup_q) for the n-gram table, read from VRAM or from pinned host
  * memory over the link. */
 int r4d_rad_embed_lookup_q  (const RadArgs*, RadStream);

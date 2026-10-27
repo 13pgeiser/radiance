@@ -266,7 +266,12 @@ enum {
     R4D_DT_KQ_SB      = RAD_DT_PLUGIN_BASE + 10,
     /* q6_ka16's weight: R4D_DT_W4_FRAG's nibbles of the low four bits, then bits 4 and 5 as two
      * w5-style dwords per (n-tile, 64 of K, lane) (r4d_layout.cpp, ggml). */
-    R4D_DT_Q6_K_FRAG  = RAD_DT_PLUGIN_BASE + 11
+    R4D_DT_Q6_K_FRAG  = RAD_DT_PLUGIN_BASE + 11,
+    /* A llama.cpp vocabulary table's stored rows, one dtype a form, which a reader's `dtype` (its
+     * activation's) cannot name (r4d_ggml_rows.h). */
+    R4D_DT_Q8_0_ROW   = RAD_DT_PLUGIN_BASE + 12,
+    R4D_DT_Q4_K_ROW   = RAD_DT_PLUGIN_BASE + 13,
+    R4D_DT_Q6_K_ROW   = RAD_DT_PLUGIN_BASE + 14
 };
 
 /* The grouped MoE GEMM's code tables, as the four dwords w4_e4m3's byte permutes read

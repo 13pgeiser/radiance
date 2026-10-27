@@ -5057,8 +5057,8 @@ static std::vector<const char*> ggml_roles(int form, int first) {
 /* Row `r`'s stored `operand` from the planes `roles` names, which its unrelayout must give back. */
 static bool ggml_store(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
                        const Planes& p, const std::vector<const char*>& roles,
-                       std::vector<uint8_t>* out, std::string* why) {
-    const int rc = stored(r, lp, operand, p, roles, out);
+                       std::vector<uint8_t>* out, std::string* why, RadLayout* lay = nullptr) {
+    const int rc = stored(r, lp, operand, p, roles, out, lay);
     if (rc != RAD_OK) {
         *why = "relayout rc " + std::to_string(rc);
         return false;
@@ -27719,6 +27719,82 @@ static void embed_lookup_q_case(const Plugin& pl) {
     ok(what, bad.empty(), bad);
 }
 
+/* embed_lookup over llama.cpp's Q8_0, Q4_K and Q6_K tables (r4d_ggml_vocab_bf16.hip) against a host
+ * decode of ggml_planes', to the bit: the core's chain in f32 (ggml_value), rounded to nearest
+ * even, and for a `mult` other than one multiplied and rounded again, which libref's gather
+ * produces and kbench holds embed_lookup to. The table comes from the row's hooks, which must give
+ * the planes back. Every row once, then the edges: a negative id, one past the end, the last row,
+ * and under a vocab_offset the id just below the slice. The output starts as 0xFF bytes (a bf16
+ * NaN), so a zero row the kernel did not write shows. */
+static void ggml_embed_case(const Plugin& pl, const char* dtype, int64_t NV, int64_t K,
+                            int64_t voff, double mult) {
+    const char* row = "embed_lookup_ggml_bf16";
+    if (!sel(row)) return;
+    char nm[192];
+    std::snprintf(nm, sizeof nm, "%s %s vs a host decode, to the bit: n_vocab=%lld n_embd=%lld "
+                  "vocab_offset=%lld mult=%g", row, dtype, (long long)NV, (long long)K,
+                  (long long)voff, mult);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout || !r->unrelayout) {
+        ok(nm, false, "row or hooks absent");
+        return;
+    }
+    const int form = r4d_ggml::form_of(dtype);
+    const Planes p = ggml_planes(form, NV, K);
+
+    std::vector<RadParam> lp = { PI("M", 1), PI("n_embd", K), PI("n_vocab", NV),
+                                 PS("dtype", "bf16") };
+    std::vector<uint8_t> table;
+    RadLayout lay;
+    std::memset(&lay, 0, sizeof(lay));
+    std::string why;
+    if (!ggml_store(r, lp, 1, p, ggml_roles(form, 0), &table, &why, &lay)) {
+        ok(nm, false, why);
+        return;
+    }
+
+    std::vector<int32_t> ids;
+    for (int64_t m = 0; m < NV; ++m) ids.push_back((int32_t)(voff + (m * 37 + 11) % NV));
+    for (const int64_t e : { (int64_t)-1, voff - 1 - (voff == 0 ? 4 : 0), voff + NV,
+                             voff + NV - 1, voff })
+        ids.push_back((int32_t)e);
+    const int64_t M = (int64_t)ids.size();
+
+    void* d_tab = dalloc(table.size());
+    void* d_tok = dalloc(ids.size() * 4);
+    void* d_x = dalloc((size_t)(M * K) * 2);
+    if (!d_tab || !d_tok || !d_x) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_tab, table.data(), table.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_tok, ids.data(), ids.size() * 4, hipMemcpyHostToDevice);
+    st_memset(d_x, 0xFF, (size_t)(M * K) * 2);
+    const int rc = launch_row(r, { T(d_tok, RAD_I32, { M }), T(d_tab, lay.dtype, { NV, K }),
+                                   T(d_x, RAD_BF16, { M, K }) },
+                              { PI("M", M), PI("n_embd", K), PI("n_vocab", NV),
+                                PS("dtype", "bf16"), PI("vocab_offset", voff),
+                                PF("mult", mult) });
+    if (rc != RAD_OK) {
+        ok(nm, false, "rc=" + std::to_string(rc));
+        return;
+    }
+    std::vector<uint16_t> got((size_t)(M * K));
+    st_memcpy(got.data(), d_x, got.size() * 2, hipMemcpyDeviceToHost);
+
+    const float fm = (float)mult;
+    int64_t wrong = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t n = (int64_t)ids[(size_t)m] - voff;
+        for (int64_t k = 0; k < K; ++k) {
+            uint16_t want = 0;
+            if (n >= 0 && n < NV) {
+                want = h_to_bf16(ggml_value<float>(p, form, n, k));
+                if (fm != 1.0f) want = h_to_bf16(h_bf16(want) * fm);
+            }
+            if (got[(size_t)(m * K + k)] != want) ++wrong;
+        }
+    }
+    ok(nm, wrong == 0, fmt("%lld of %lld entries differ", (long long)wrong, (long long)(M * K)));
+}
+
 /* ngram_ids' `ahead_ids`: the prompt following the step, hashed in the same launch. Step one runs
  * [5, 6] and [11, 42], with three more tokens of the last sequence, [7, 8, 9], in `tok` behind
  * them. Their ids must equal what step two computes for [7, 8, 9] against the window step one
@@ -28365,6 +28441,13 @@ static void device_phase(const Plugin& pl) {
 
     ngram_ahead_case(pl);
     embed_lookup_q_case(pl);
+    /* llama.cpp's tables: the narrowest width of each form, a 27B's width over a vocabulary of the
+     * Qwen3.5 family's size, and a vocab shard scaled by sqrt(512) rounded. */
+    for (const char* dt : { "q8_0a16", "q4_ka16", "q6_ka16" }) {
+        ggml_embed_case(pl, dt, 40, !std::strcmp(dt, "q8_0a16") ? 32 : 256, 0, 1.0);
+        ggml_embed_case(pl, dt, 1031, 5120, 0, 1.0);
+        ggml_embed_case(pl, dt, 272, 1280, 9, 22.625);
+    }
     lora_case(pl);
 
     /* --- a weight read into the cache (prefetch): it runs, and takes any stored form --- */

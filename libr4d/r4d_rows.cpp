@@ -5362,6 +5362,9 @@ static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
 static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
+/* The readers of a llama.cpp table: eight values a thread, and a block of 32 at Q8_0 at the least.
+ * The K-quants' superblock of 256 is the layout hook's to refuse, as it knows the form. */
+static const RadConstraint cVocabGgml[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 32) };
 /* Opaque byte rows, four at a time: the vectorised copy's alignment, stated so the selector
  * refuses an unservable row at resolve rather than at launch. */
 static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) };
@@ -5529,6 +5532,21 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r4d_rad_embed_lookup, nullptr, nullptr, nullptr,
   r4d_shape_embed_lookup },
+
+/* The same op over a table of llama.cpp's Q8_0, Q4_K or Q6_K planes (r4d_ggml_vocab_bf16.hip). The
+ * hook stores every plane's row after the codes' and refuses any other encoding with RAD_E_DTYPE,
+ * so a plain table stays with the row above, which refuses a table of several planes in turn.
+ * MTP's and DFlash2's reads of the same table resolve here too. Declared after the plain row: on a
+ * tie, as for a query that names no weight, the first declared wins. */
+{ "embed_lookup_ggml_bf16", "embed_lookup", "vocab",
+  "embedding gather from a llama.cpp table, one workgroup a token, eight values a thread",
+  "n_embd a multiple of 32, and of 256 at Q4_K and Q6_K; a negative or out-of-range id writes a "
+  "zero row",
+  "i32 tokens, a Q8_0, Q4_K or Q6_K table as its planes' stored rows, bf16 output",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cVocabGgml), NOTUNE,
+  nullptr, nullptr, r4d_rad_embed_lookup_ggml, nullptr, r4d_rad_layout_ggml_rows,
+  r4d_rad_relayout_ggml_rows, r4d_shape_embed_lookup, r4d_rad_unrelayout_ggml_rows },
 
 { "embed_lookup_q_bf16", "embed_lookup_q", "vocab",
   "quantised embedding gather, four entries a thread",
@@ -10145,6 +10163,8 @@ extern "C" int rad_kernel_chain(int i) {
          * matvec below three rows stays plain) and the soft-cap */
         "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_fp8", "logits_gemm_i8",
         "logit_softcap_bf16", "logit_softcap_f32",
+        /* the same tail over a llama.cpp vocabulary table */
+        "embed_lookup_ggml_bf16",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
          * selector */

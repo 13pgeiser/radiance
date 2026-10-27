@@ -22,6 +22,7 @@
 #include "r4d_plugin.h"
 #include "r4d_enc.h"
 #include "r4d_ggml_form.h"
+#include "r4d_ggml_rows.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -1121,6 +1122,9 @@ extern "C" int r4d_rad_relayout_m2xfp4(const RadParam* p, int n_p, int operand,
  *                  the f16 d of every record follows as one stream in the records' order
  *
  * The hooks read all of this off kForms (r4d_ggml_form.h): the codes' width, the record, the tags.
+ * A vocabulary table is stored by rows instead, whatever its reader's `dtype`: every plane's row of
+ * one table row after the other (r4d_ggml_rows.h).
+ *
  * Anything else is refused: a weight in another encoding would decode to other numbers. */
 namespace {
 using r4d_ggml::kForms;
@@ -1263,6 +1267,52 @@ void gg_scale_spans(const r4d_ggml::Form& f, const WGeom& g, const RadTensor* pl
         }
     }
 }
+
+/* A vocabulary table's operand at every op that reads one. */
+enum { VOCAB_W = 1 };
+
+/* The form whose planes the encoding is, or -1: a reader's `dtype` is its activation. */
+int gg_form_of_planes(const RadEncoding* enc) {
+    for (int f = 0; f < r4d_ggml::kNumForms; ++f)
+        if (gg_planes(enc, kForms[f])) return f;
+    return -1;
+}
+
+/* The table is n_vocab rows of n_embd. A selection is every plane in the form's order, so the
+ * stored row has all it decodes from. */
+int gg_rows_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                   const RadTensor* pl, int n, RadLayout* out, WGeom* gout, int* fout) {
+    namespace rows = r4d_ggml_rows;
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != VOCAB_W) return RAD_E_UNSUPPORTED;
+    const int form = gg_form_of_planes(enc);
+    if (form < 0) return RAD_E_DTYPE;
+    const r4d_ggml::Form& f = kForms[form];
+    WGeom g{ r4d_pgeti_or(p, n_p, "n_vocab", 0), r4d_pgeti_or(p, n_p, "n_embd", 0), f.group };
+    if (g.N <= 0 || g.K <= 0) return RAD_E_INVAL;
+    if (g.K % rows::block(form)) return RAD_E_SHAPE;
+    if (!r4d_enc::selects_roles(enc, sel, n, f.role, f.n_planes)) return RAD_E_SHAPE;
+    for (int s = 0; s < n; ++s)
+        if (!dims(pl[s], g.N, g.K / f.block[s]) ||
+            rad_enc_row_bytes(pl[s].dtype, pl[s].shape[1]) != rows::seg_bytes(form, s, g.K))
+            return RAD_E_SHAPE;
+    fill(out, "r4d.ggml.rows", rows::dtype_of(form), g.N, g.K, g.N * rows::row_bytes(form, g.K));
+    if (gout) *gout = g;
+    if (fout) *fout = form;
+    return RAD_OK;
+}
+
+/* Every plane row and where it lies in the stored table, as gg_scale_spans does for the GEMM's
+ * scales: the relayout copies one way and the unrelayout the other. */
+template <class Span>
+void gg_row_spans(int form, const WGeom& g, const RadTensor* pl, Span&& span) {
+    namespace rows = r4d_ggml_rows;
+    const long long stride = rows::row_bytes(form, g.K);
+    for (long long n = 0; n < g.N; ++n)
+        for (int s = 0; s < kForms[form].n_planes; ++s)
+            span(gg_row(pl[s], n), n * stride + rows::seg_off(form, s, g.K),
+                 (size_t)rows::seg_bytes(form, s, g.K));
+}
 }  /* namespace */
 
 extern "C" int r4d_rad_layout_ggml(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -1306,6 +1356,47 @@ extern "C" int r4d_rad_unrelayout_ggml(const RadParam* p, int n_p, int operand,
         });
     else
         gg_codes_read(kForms[f], g, d, pl[0]);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_layout_ggml_rows(const RadParam* p, int n_p, int operand,
+                                        const RadEncoding* enc, const int* sel,
+                                        const RadTensor* pl, int n, RadLayout* out) {
+    return gg_rows_layout(p, n_p, operand, enc, sel, pl, n, out, nullptr, nullptr);
+}
+
+extern "C" int r4d_rad_relayout_ggml_rows(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, void* dst,
+                                          int64_t dst_bytes) {
+    RadLayout L;
+    WGeom g;
+    int f;
+    const int rc = gg_rows_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, &f);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    std::memset(dst, 0, (size_t)dst_bytes);
+    uint8_t* d = (uint8_t*)dst;
+    gg_row_spans(f, g, pl, [d](uint8_t* plane, long long at, size_t len) {
+        std::memcpy(d + at, plane, len);
+    });
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_unrelayout_ggml_rows(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const void* src, int64_t src_bytes,
+                                            const RadTensor* pl, int n) {
+    RadLayout L;
+    WGeom g;
+    int f;
+    const int rc = gg_rows_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, &f);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes) return RAD_E_SHAPE;
+    const uint8_t* d = (const uint8_t*)src;
+    gg_row_spans(f, g, pl, [d](uint8_t* plane, long long at, size_t len) {
+        std::memcpy(plane, d + at, len);
+    });
     return RAD_OK;
 }
 

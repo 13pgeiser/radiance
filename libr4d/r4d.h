@@ -526,6 +526,14 @@ int  r4d_gemm_ggml_a16_nt_m64(long a, long wq, long ws, long c, int M, int K, in
 // Returns 0, or a negative RAD_E_* code for a shape or form it does not serve.
 int  r4d_gemm_ggml_a16_tiled(long a, long wq, long ws, long c, int M, int K, int N, int form,
                              long stream);
+// The embedding gather from a Q8_0, Q4_K or Q6_K table (the embed_lookup row
+// embed_lookup_ggml_bf16): x[m] = bf16(bf16(row) * mult) of table row tok[m] - vocab_off, a row
+// outside [0, n_vocab) written as zeros. `table` is the planes as r4d_rad_relayout_ggml_rows stores
+// them, `form` as above and n_embd a multiple of the form's block (32 at Q8_0, 256 at the
+// K-quants). Pitches are in elements and 0 means tight. Returns 0, or a negative RAD_E_* code for a
+// shape or form it does not serve.
+int  r4d_embed_lookup_ggml_bf16(long tok, long table, long x, int M, int n_embd, int n_vocab,
+                                int vocab_off, int x_ld, float mult, int form, long stream);
 
 
 // Exact per-row top-R of a wide bf16 matrix (the row_topk op, r4d_rowtopk_bf16.hip): the number

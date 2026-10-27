@@ -1,7 +1,7 @@
 /* ggml_cases.h -- weights drawn as integers in llama.cpp's Q8_0, Q4_K and Q6_K, packed into the
  * planes libquant's ggml quantiser writes (r4d_ggml_form.h) and stored by the real layout hooks,
- * shared by tests/r4d_emu/test_ggml.cpp (the GEMMs). Every reference value is the drawn integers'
- * in double, never the planes'.
+ * shared by tests/r4d_emu/test_ggml.cpp (the GEMMs) and test_ggml_rows.cpp (the vocabulary
+ * tables). Every reference value is the drawn integers' in double, never the planes'.
  */
 #pragma once
 
@@ -45,16 +45,23 @@ static inline RadParam pstr(const char* k, const char* v) {
     p.sval = v;
     return p;
 }
+static inline RadParam pf64(const char* k, double v) {
+    RadParam p{};
+    p.key = k;
+    p.kind = RAD_P_F64;
+    p.dval = v;
+    return p;
+}
 
-/* [r0], or [r0, r1] tight. */
-static inline RadTensor tensor(void* p, uint32_t dt, int64_t r0, int64_t r1) {
+/* [r0], or [r0, r1] with row pitch `ld` (0: tight). */
+static inline RadTensor tensor(void* p, uint32_t dt, int64_t r0, int64_t r1, int64_t ld = 0) {
     RadTensor t{};
     t.data = p;
     t.dtype = dt;
     t.rank = r1 ? 2 : 1;
     t.shape[0] = r0;
     t.shape[1] = r1;
-    t.stride[0] = r1 ? r1 : 1;
+    t.stride[0] = r1 ? (ld ? ld : r1) : 1;
     t.stride[1] = 1;
     return t;
 }
@@ -105,8 +112,11 @@ struct Drawn {
 };
 
 /* Codes, first-level scales and minimums over their full ranges; f16 super-scales of either sign,
- * about one in thirteen zero and one subnormal, the rest normal over [2^-9, 2^-3). */
-static inline Drawn draw(int form, int N, int K, std::mt19937& rng) {
+ * about one in thirteen zero and one subnormal, the rest normal at biased exponents
+ * [exp0, exp0 + nexp): a GEMM weight's over [2^-9, 2^-3), a table's over all of f16. With `cycle`
+ * the first rows hold every code value at every position, row n column k the (n + k)-th. */
+static inline Drawn draw(int form, int N, int K, std::mt19937& rng, int exp0 = 6, int nexp = 6,
+                         bool cycle = false) {
     const r4d_ggml::Form& f = r4d_ggml::kForms[form];
     Drawn w;
     w.form = form;
@@ -115,7 +125,10 @@ static inline Drawn draw(int form, int N, int K, std::mt19937& rng) {
     int lo;
     const int range = ints_of(f.dt[0], &lo);
     w.code.resize((size_t)N * K);
-    for (int& c : w.code) c = lo + (int)(rng() % range);
+    for (int n = 0; n < N; ++n)
+        for (int k = 0; k < K; ++k)
+            w.code[(size_t)n * K + k] =
+                lo + (cycle && n < range ? (n + k) % range : (int)(rng() % range));
     const auto level = [&](int i, std::vector<int>& v) {
         int l;
         const int r = ints_of(f.dt[i], &l);
@@ -129,7 +142,7 @@ static inline Drawn draw(int form, int N, int K, std::mt19937& rng) {
         const uint16_t sign = (uint16_t)(h & 0x8000u);
         if (h % 13 == 5) return sign;
         if (h % 13 == 7) return (uint16_t)(sign | (1 + (h >> 4) % 1023));
-        return (uint16_t)(sign | (((h >> 4) % 6 + 6) << 10) | ((h >> 16) & 1023));
+        return (uint16_t)(sign | (((h >> 4) % nexp + exp0) << 10) | ((h >> 16) & 1023));
     };
     w.d.resize((size_t)N * (K / w.dblock()));
     for (uint16_t& x : w.d) x = super();
@@ -175,9 +188,10 @@ struct Hooks {
 };
 
 /* `operand` as the hooks store it from planes [first, first + n) of `w`, whose unrelayout must
- * give those planes back byte for byte. 0, or 1 with `why`. */
+ * give those planes back byte for byte, and the layout. 0, or 1 with `why`. */
 static inline int store(const Hooks& h, const RadParam* lp, int n_lp, int operand, const Drawn& w,
-                        int first, int n, std::vector<uint8_t>* out, const char** why) {
+                        int first, int n, std::vector<uint8_t>* out, const char** why,
+                        RadLayout* layout = nullptr) {
     int sel[RAD_ENC_MAX_PLANES];
     RadTensor pt[RAD_ENC_MAX_PLANES];
     for (int i = 0; i < n; ++i) {
@@ -189,6 +203,7 @@ static inline int store(const Hooks& h, const RadParam* lp, int n_lp, int operan
         *why = "layout refused";
         return 1;
     }
+    if (layout) *layout = L;
     out->assign((size_t)L.bytes, 0xA5);
     if (h.relayout(lp, n_lp, operand, &w.enc, sel, pt, n, out->data(), L.bytes) != RAD_OK) {
         *why = "relayout refused";

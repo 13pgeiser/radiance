@@ -158,6 +158,8 @@ set(R4D_UNITS
   # prefill band with the activation staged in LDS.
   "r4d_gemm_ggml_a16_nt_m64|"
   "r4d_gemm_ggml_a16_tiled|"
+  # The same dtypes' vocabulary tables over the stored rows of r4d_ggml_rows.h, SIMT.
+  "r4d_ggml_vocab_bf16|"
   # Block-scaled FP8 (the format Qwen3.8-27B-FP8 ships in). The 128x128 block is fixed by the
   # checkpoint, and the entry points reject a mismatch.
   "r4d_gemm_fp8a16_nt_m1|"
