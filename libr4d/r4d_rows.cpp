@@ -6198,6 +6198,21 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits,
   nullptr, r4d_rad_unrelayout_i8_logits },
 
+/* The head over a llama.cpp table (r4d_ggml_vocab_bf16.hip): the gather's stored rows under the
+ * same hooks and tag, so an embedding tied to its head is one stored weight. The hook refuses every
+ * other encoding with RAD_E_DTYPE and every row above refuses these (the fp8 and int8 hooks by
+ * encoding, the hookless bf16 rows as a weight of several planes), so the head's encoding picks
+ * the row. Declared after the bf16 row, which wins the tie a query naming no weight leaves. */
+{ "logits_gemm_ggml", "logits_gemm", "vocab",
+  "the lm_head projection over a llama.cpp head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, "
+  "one wave a vocabulary row, eight activation rows a pass",
+  "any M and any vocabulary; n_embd a multiple of 32, and of 256 at Q4_K and Q6_K",
+  "bf16 x, a Q8_0, Q4_K or Q6_K head as its planes' stored rows, F32 LOGITS OUT, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cVocabGgml), NOTUNE,
+  nullptr, nullptr, r4d_rad_logits_gemm_ggml, nullptr, r4d_rad_layout_ggml_rows,
+  r4d_rad_relayout_ggml_rows, r4d_shape_logits_gemm, r4d_rad_unrelayout_ggml_rows },
+
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *
  * Distinct from sample_chain, which fuses temperature, softmax, top_k, top_p, min_p and the draw
@@ -10164,7 +10179,7 @@ extern "C" int rad_kernel_chain(int i) {
         "embed_lookup_bf16", "gather_rows_bf16", "logits_gemm_fp8", "logits_gemm_i8",
         "logit_softcap_bf16", "logit_softcap_f32",
         /* the same tail over a llama.cpp vocabulary table */
-        "embed_lookup_ggml_bf16",
+        "embed_lookup_ggml_bf16", "logits_gemm_ggml",
         /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
          * selector */

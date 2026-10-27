@@ -738,6 +738,8 @@ int r4d_rad_embed_lookup    (const RadArgs*, RadStream);
 /* The same gather from a Q8_0, Q4_K or Q6_K table in its stored rows (r4d_ggml_vocab_bf16.hip); the
  * table's dtype names the form. */
 int r4d_rad_embed_lookup_ggml(const RadArgs*, RadStream);
+/* logits_gemm over the same table's stored rows as the output head, f32 logits. */
+int r4d_rad_logits_gemm_ggml(const RadArgs*, RadStream);
 /* The quantised gather (embed_lookup_q) for the n-gram table, read from VRAM or from pinned host
  * memory over the link. */
 int r4d_rad_embed_lookup_q  (const RadArgs*, RadStream);

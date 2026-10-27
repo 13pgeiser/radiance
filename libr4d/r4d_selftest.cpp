@@ -13957,6 +13957,86 @@ static void fp8_logits_numeric(const Plugin& pl, int64_t N, int64_t K, int64_t M
     ok(rn.c_str(), bad == 0, std::to_string(bad) + " wrong ids, values or orderings");
 }
 
+/* logits_gemm over llama.cpp's Q8_0, Q4_K and Q6_K heads (r4d_ggml_vocab_bf16.hip) against an f64
+ * decode of ggml_planes', which reach the kernel through the row's own hooks; the activation is
+ * bf16 of either sign over ten octaves with zeros among it. Both sides read the same exact values,
+ * so only the f32 sums differ. The logits start as 0x5a bytes, so a store the kernel skips, or
+ * writes as bf16, shows. */
+static void ggml_logits_numeric(const Plugin& pl, const char* dtype, int64_t N, int64_t K,
+                                int64_t M) {
+    const char* row = "logits_gemm_ggml";
+    if (!sel(row)) return;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s %s vs f64 over its planes: N=%lld K=%lld M=%lld", row, dtype,
+                  (long long)N, (long long)K, (long long)M);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout || !r->unrelayout) {
+        ok(nm, false, "row or hooks absent");
+        return;
+    }
+    const int form = r4d_ggml::form_of(dtype);
+    const Planes p = ggml_planes(form, N, K);
+
+    std::vector<RadParam> lp = { PI("M", M), PI("n_vocab", N), PI("n_embd", K),
+                                 PS("dtype", "bf16") };
+    std::vector<uint8_t> head;
+    RadLayout lay;
+    std::memset(&lay, 0, sizeof(lay));
+    std::string why;
+    if (!ggml_store(r, lp, 1, p, ggml_roles(form, 0), &head, &why, &lay)) {
+        ok(nm, false, why);
+        return;
+    }
+
+    std::vector<uint16_t> xb((size_t)(M * K));
+    for (int64_t i = 0; i < M * K; ++i) {
+        const uint32_t h = st_mix32((uint32_t)i ^ 0x3c6ef372u);
+        xb[(size_t)i] = h % 17 == 3 ? (uint16_t)(h & 0x8000u)
+                                    : (uint16_t)((h & 0x8000u) | ((121 + (h >> 4) % 10) << 7) |
+                                                 ((h >> 8) & 127u));
+    }
+    std::vector<double> ref((size_t)(M * N)), w((size_t)K);
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t k = 0; k < K; ++k) w[(size_t)k] = ggml_value<double>(p, form, n, k);
+        for (int64_t m = 0; m < M; ++m) {
+            double acc = 0;
+            for (int64_t k = 0; k < K; ++k)
+                acc += (double)h_bf16(xb[(size_t)(m * K + k)]) * w[(size_t)k];
+            ref[(size_t)(m * N + n)] = acc;
+        }
+    }
+
+    void* d_w = dalloc(head.size());
+    void* d_x = dalloc(xb.size() * 2);
+    void* d_y = dalloc((size_t)(M * N) * 4);
+    if (!d_w || !d_x || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_w, head.data(), head.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_x, xb.data(), xb.size() * 2, hipMemcpyHostToDevice);
+    st_memset(d_y, 0x5a, (size_t)(M * N) * 4);
+    /* The declared shape [N][K] with the layout's dtype, as core/runtime/ctx.cpp builds it. */
+    const int rc = launch_row(r, { T(d_x, RAD_BF16, { M, K }), T(d_w, lay.dtype, { N, K }),
+                                   T(d_y, RAD_F32, { M, N }) },
+                              { PI("M", M), PI("n_vocab", N), PI("n_embd", K),
+                                PS("dtype", "bf16") });
+    if (rc != RAD_OK) { ok(nm, false, "rc=" + std::to_string(rc)); return; }
+    std::vector<float> got((size_t)(M * N));
+    st_memcpy(got.data(), d_y, got.size() * 4, hipMemcpyDeviceToHost);
+    double num = 0, den = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double d = (double)got[i] - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+    }
+    const double e = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[64];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e", e);
+    /* A logit passes at most K/256 + 16 f32 roundings (r4d_emu's head bound), each within 2^-24
+     * of the magnitudes summed: about 2e-6 of sum |x . w| at K = 5120. Its rounding errors do not
+     * line up, so rel_l2 stays well below that (near 1e-7 on the emulator). The bound is ten times
+     * it; one product lost from one logit lands an order above. */
+    ok(nm, e < 2e-5, d);
+}
+
 /* The fp8 GEMM against a host reference on the same bytes (spec §17). A weight's two block-fp8
  * planes are arranged by the plugin's own layout hooks, the planes are dequantised on the host,
  * and the results compared. This catches a wrong arrangement, wrong scale indexing (an off-by-one
@@ -31197,6 +31277,17 @@ static void device_phase(const Plugin& pl) {
             fp8_logits_numeric(pl, 5120, 5120, M, true);
         for (const int64_t M : { (int64_t)1, (int64_t)8 })
             fp8_logits_numeric(pl, 2560, 2560, M, true);
+    }
+    /* llama.cpp's heads: one row over a 27B's width and a vocabulary of a thousand odd rows, then
+     * at an odd vocabulary whose last block has idle waves one pass of eight rows and one row past
+     * it, the decode heights' top and the row above, and twenty-five passes. */
+    if (sel("logits_gemm_ggml")) {
+        for (const char* dt : { "q8_0a16", "q4_ka16", "q6_ka16" }) {
+            ggml_logits_numeric(pl, dt, 1031, 5120, 1);
+            for (const int64_t M : { (int64_t)8, (int64_t)9, (int64_t)64, (int64_t)65,
+                                     (int64_t)200 })
+                ggml_logits_numeric(pl, dt, 37, !std::strcmp(dt, "q8_0a16") ? 288 : 768, M);
+        }
     }
 
     /* The fused quantisers are checked against the kernels they replace, gated on their own

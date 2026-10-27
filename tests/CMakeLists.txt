@@ -450,7 +450,8 @@ set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 # Q4_K and Q6_K planes are checked against an f64 decode of the weight, the last two on planes
 # stored by the real layout hooks (r4d_layout.cpp, which needs r4d_fp8_layout.cpp beside it; both
 # are host C++ and linked into every r4d_emu binary). The embedding gather over the same tables'
-# stored rows is held bit for bit to a host decode of their planes.
+# stored rows is held bit for bit to a host decode of their planes, the output head over them to an
+# f64 sum.
 #
 # Requires clang (ext_vector_type) and x86-64 (SysV fiber switch in inline assembly). With a clang
 # C++ compiler the .hip files build here as C++ (`-x c++`; the property is per directory, so

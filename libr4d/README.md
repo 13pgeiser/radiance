@@ -61,6 +61,7 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gemm_mxfp4a8_tiled` | the prefill sibling: the activation re-tiled into fragment order in the op's scratch and read straight into registers, the weight unpacked once per K slab for a 256-row block |
 | `gemm_{q8_0,q4_k,q6_k}a16_nt_m64` / `..._nt_tiled` | llama.cpp's Q8_0, Q4_K and Q6_K planes against an f16 activation, f16 WMMA with the scales on the f32 accumulator; the decode band (M ≤ 64, split-K) and the prefill band (M ≥ 65, activation through LDS) |
 | `embed_lookup_ggml_bf16` | the same planes as a vocabulary table, stored by rows: the token embedding's gather, to libref's bits; SIMT |
+| `logits_gemm_ggml` | the output head over the same rows, one wave a vocabulary row with f32 logits; SIMT |
 | `attn_decode_h128_gqa4_fp8kv` / `..._bf16kv` | head_dim 128, 4 queries per KV head, sliding window: a block-diffusion drafter's geometry. Decode only; there is no prefill row at this geometry |
 | `rowtopk_bf16` / `rowtopk_bf16_chunks` | exact per-row top-K over a bf16 matrix, two-stage |
 | `dflash_conv_t2_g16_bf16` | the drafter's causal conv, two taps, 16 groups |
@@ -324,7 +325,10 @@ WMMA chain from zero and is folded into the f32 accumulator with `d * sc`, and Q
 vocabulary row's plane rows one after the other rather than the GEMM's tiles, under one hook trio
 (`r4d_rad_{layout,relayout,unrelayout}_ggml_rows`) and one tag; the stored dtype names the form,
 since a reader's `dtype` is its activation, and n_embd is whole blocks (32 at Q8_0, 256 at the
-K-quants). The token embedding's gather, `embed_lookup_ggml_bf16`, is libref's to the bit.
+K-quants). The token embedding's gather, `embed_lookup_ggml_bf16`, is libref's to the bit. The
+output head, `logits_gemm_ggml`, reads the same rows, so a tied embedding and head are one stored
+weight; it is SIMT rather than the GEMM's f16 WMMA, as bf16 widens to f32 exactly and no activation
+has to fit f16.
 
 ## Notes on the kernels
 

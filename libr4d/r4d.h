@@ -534,6 +534,12 @@ int  r4d_gemm_ggml_a16_tiled(long a, long wq, long ws, long c, int M, int K, int
 // shape or form it does not serve.
 int  r4d_embed_lookup_ggml_bf16(long tok, long table, long x, int M, int n_embd, int n_vocab,
                                 int vocab_off, int x_ld, float mult, int form, long stream);
+// The output head over the same table (the logits_gemm row logits_gemm_ggml): y[M, n_vocab] f32 =
+// x[M, n_embd] bf16 @ decode(head)^T, one wave a vocabulary row, f32 accumulation, any M. `head`,
+// `form` and n_embd as for the gather. Pitches are in elements and 0 means tight. Returns 0, or a
+// negative RAD_E_* code for a shape or form it does not serve.
+int  r4d_logits_gemm_ggml(long x, long head, long y, int M, int n_embd, int n_vocab, int x_ld,
+                          int y_ld, int form, long stream);
 
 
 // Exact per-row top-R of a wide bf16 matrix (the row_topk op, r4d_rowtopk_bf16.hip): the number

@@ -12,6 +12,9 @@
  * double, so its f32 rounding is the f32 subtraction's -- narrowed to bf16, and for a `mult` other
  * than one multiplied and narrowed again.
  *
+ * The head is held to a sum in double within the worst case of its f32 roundings, and a row's
+ * logits alone to their bits in the batch.
+ *
  * Last, the refusals through the shims. None may launch.
  */
 #include "rad_abi.h"
@@ -87,6 +90,18 @@ static Launch gather(int32_t* tok, int M, void* table, uint32_t dt, int V, int K
     for (const RadParam& q : { pint("M", M), pint("n_embd", K), pint("n_vocab", V),
                                pstr("dtype", "bf16"), pint("vocab_offset", voff),
                                pf64("mult", mult), pint("chain", chain) })
+        l.p[l.n_p++] = q;
+    return l;
+}
+
+static Launch head(void* x, int M, int64_t x_ld, void* w, uint32_t dt, int N, int K, void* y,
+                   int64_t y_ld, bool chain) {
+    Launch l;
+    l.t[0] = tensor(x, RAD_BF16, M, K, x_ld);
+    l.t[1] = tensor(w, dt, N, K);
+    l.t[2] = tensor(y, RAD_F32, M, N, y_ld);
+    for (const RadParam& q : { pint("M", M), pint("n_vocab", N), pint("n_embd", K),
+                               pstr("dtype", "bf16"), pint("chain", chain) })
         l.p[l.n_p++] = q;
     return l;
 }
@@ -204,6 +219,129 @@ static int run_cases() {
     return fails;
 }
 
+/* ------------------------------------------------------------------ the head */
+
+/* A bf16 activation: either sign, 2^-6 up to 2^4, about one in seventeen a zero. */
+static uint16_t act_bf16(std::mt19937& rng) {
+    const uint32_t h = rng();
+    if (h % 17 == 3) return (uint16_t)(h & 0x8000u);
+    const uint32_t e = 121 + (h >> 4) % 10;
+    return (uint16_t)((h & 0x8000u) | (e << 7) | ((h >> 8) & 127u));
+}
+
+struct HeadCase {
+    int form, K, N, M;
+    int x_pad, y_pad;     /* elements past a row of the activation and of the logits */
+    bool chain;
+};
+
+static const uint32_t kNanBits = 0x7fc00000u;
+
+static int run_head_case(const HeadCase& c, int seed) {
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s head K=%d N=%d M=%d x_pad=%d y_pad=%d%s",
+                  ggml_cases::kFormName[c.form], c.K, c.N, c.M, c.x_pad, c.y_pad,
+                  c.chain ? " chain" : "");
+    Stored s;
+    const char* why = "";
+    if (store(c.form, c.N, c.K, (uint32_t)(7000 + seed), &s, &why)) {
+        std::printf("FAIL %s: %s\n", nm, why);
+        return 1;
+    }
+    std::mt19937 rng((uint32_t)(9000 + seed));
+    const int x_ld = c.K + c.x_pad, y_ld = c.N + c.y_pad;
+    std::vector<uint16_t> x((size_t)c.M * x_ld);
+    for (uint16_t& v : x) v = act_bf16(rng);
+    std::vector<uint32_t> y((size_t)(c.M + 1) * y_ld, kNanBits);    /* and a row past M */
+    emu_last_kernel = "";
+    emu_last_block = 0;
+    Launch l = head(x.data(), c.M, x_ld, s.bytes.data(), s.dtype, c.N, c.K, y.data(), y_ld,
+                    c.chain);
+    const int rc = r4d_rad_logits_gemm_ggml(l.args(), nullptr);
+    if (rc != RAD_OK) {
+        std::printf("FAIL %s: rc %d\n", nm, rc);
+        return 1;
+    }
+    if (!ran("r4d_ggml_vocab_logits_kernel", "r4dchain_ggml_vocab_logits", c.form, c.chain, c.M,
+             nm))
+        return 1;
+
+    /* the f32 chain an output passes: Q4_K's subtraction, the product, eight adds a step of a
+     * lane, one a step into its accumulator and five of the butterfly; each rounds at most 2^-24
+     * of the magnitudes summed so far */
+    const double ops = c.K / 256 + 16.0;
+    int fails = 0;
+    double worst = 0;
+    std::vector<double> wrow((size_t)c.K), wmag((size_t)c.K);
+    for (int n = 0; n < c.N; ++n) {
+        for (int k = 0; k < c.K; ++k) {
+            wrow[(size_t)k] = s.w.w(n, k);
+            wmag[(size_t)k] = s.w.mag(n, k);
+        }
+        for (int m = 0; m < c.M; ++m) {
+            double ref = 0, mag = 0;
+            for (int k = 0; k < c.K; ++k) {
+                const double xv = rad_bf16_to_f32(x[(size_t)m * x_ld + k]);
+                ref += xv * wrow[(size_t)k];
+                mag += std::fabs(xv) * wmag[(size_t)k];
+            }
+            float got;
+            std::memcpy(&got, &y[(size_t)m * y_ld + n], 4);
+            const double err = std::fabs((double)got - ref);
+            const double tol = 2.0 * ops * std::ldexp(mag, -24) + std::ldexp(1.0, -133);
+            if (!(err <= tol)) {
+                if (fails < 4)
+                    std::printf("FAIL %s: y[%d][%d] = %.9g, want %.9g (tolerance %.3g)\n", nm, m,
+                                n, (double)got, ref, tol);
+                ++fails;
+            }
+            worst = std::max(worst, err / tol);
+        }
+    }
+    bool pad = true, past = true;
+    for (int m = 0; m < c.M; ++m)
+        for (int n = c.N; n < y_ld; ++n) pad = pad && y[(size_t)m * y_ld + n] == kNanBits;
+    for (int n = 0; n < y_ld; ++n) past = past && y[(size_t)c.M * y_ld + n] == kNanBits;
+    if (!pad) std::printf("FAIL %s: the pitch's pad was written\n", nm);
+    if (!past) std::printf("FAIL %s: the row past M was written\n", nm);
+    fails += !pad + !past;
+    if (c.M > 1) {
+        /* the last row alone: its logits must not depend on the rows beside it */
+        const int last = c.M - 1;
+        std::vector<uint32_t> y1((size_t)c.N, kNanBits);
+        Launch l1 = head(x.data() + (size_t)last * x_ld, 1, x_ld, s.bytes.data(), s.dtype, c.N,
+                         c.K, y1.data(), c.N, false);
+        const int r1 = r4d_rad_logits_gemm_ggml(l1.args(), nullptr);
+        if (r1 != RAD_OK || std::memcmp(y1.data(), &y[(size_t)last * y_ld], (size_t)c.N * 4)) {
+            std::printf("FAIL %s: row %d alone gives other bits (rc %d)\n", nm, last, r1);
+            ++fails;
+        }
+    }
+    std::printf("%s %s: worst error %.3f of its bound\n", fails ? "FAIL" : "ok  ", nm, worst);
+    return fails ? 1 : 0;
+}
+
+static int run_head_cases() {
+    static const HeadCase all[] = {
+        /* one row; three blocks of Q8_0, so lanes 12 and up hold nothing */
+        { kQ8_0, 96, 37, 1, 0, 0, false },
+        /* one pass exactly, and one row past it, in wider pitches */
+        { kQ4_K, 256, 37, 8, 0, 3, false },
+        { kQ6_K, 256, 37, 9, 8, 0, false },
+        /* `chain` at the top of the decode heights, and just above them */
+        { kQ4_K, 512, 21, 64, 0, 0, true },
+        { kQ6_K, 768, 21, 65, 0, 5, true },
+        /* twenty-five passes; Q8_0's 288 is a whole step and a block of the next */
+        { kQ8_0, 288, 11, 200, 16, 1, false },
+        /* a 27B's width */
+        { kQ4_K, 5120, 9, 9, 0, 0, false },
+    };
+    int fails = 0, n = 0;
+    for (const HeadCase& c : all) fails += run_head_case(c, n++);
+    std::printf("%d head case(s), %d failure(s)\n", n, fails);
+    return fails;
+}
+
 /* ------------------------------------------------------------------ refusals */
 
 static int run_refusals() {
@@ -228,7 +366,10 @@ static int run_refusals() {
     auto g = [&](int Kn, uint32_t dt, uint8_t* tab = nullptr) {
         return gather(ids.data(), V, tab ? tab : t, dt, V, Kn, b16.data(), Kn, 0, 1.0, false);
     };
-    const auto G = r4d_rad_embed_lookup_ggml;
+    auto h = [&](int Kn, uint32_t dt, uint8_t* tab = nullptr) {
+        return head(b16.data(), M, Kn, tab ? tab : t, dt, V, Kn, f32.data(), V, false);
+    };
+    const auto G = r4d_rad_embed_lookup_ggml, H = r4d_rad_logits_gemm_ggml;
     std::vector<R> all;
     all.push_back({ "gather: a bf16 table", RAD_E_DTYPE, G, g(K, RAD_BF16) });
     all.push_back({ "gather: f32 tokens", RAD_E_DTYPE, G, g(K, s.dtype) });
@@ -246,6 +387,21 @@ static int run_refusals() {
     all.back().l.t[1].stride[0] = 2 * K;
     all.push_back({ "gather: a table off 16 bytes", RAD_E_ALIGN, G,
                     g(K, s.dtype, misaligned.data() + 4) });
+    all.push_back({ "head: the GEMM's stored dtype", RAD_E_DTYPE, H, h(K, R4D_DT_Q6_K_FRAG) });
+    all.push_back({ "head: an f16 activation", RAD_E_DTYPE, H, h(K, s.dtype) });
+    all.back().l.t[0].dtype = RAD_F16;
+    all.push_back({ "head: bf16 logits", RAD_E_DTYPE, H, h(K, s.dtype) });
+    all.back().l.t[2].dtype = RAD_BF16;
+    all.push_back({ "head: a width off the superblock", RAD_E_SHAPE, H, h(288, s.dtype) });
+    all.push_back({ "head: a head shorter than n_vocab", RAD_E_SHAPE, H, h(K, s.dtype) });
+    all.back().l.t[1].shape[0] = V / 2;
+    all.push_back({ "head: logits fewer than the activation's rows", RAD_E_SHAPE, H,
+                    h(K, s.dtype) });
+    all.back().l.t[2].shape[0] = M / 2;
+    all.push_back({ "head: a strided activation row", RAD_E_STRIDE, H, h(K, s.dtype) });
+    all.back().l.t[0].stride[1] = 2;
+    all.push_back({ "head: a head off 16 bytes", RAD_E_ALIGN, H,
+                    h(K, s.dtype, misaligned.data() + 4) });
     int fails = 0;
     for (R& r : all) {
         emu_last_kernel = "";
@@ -263,6 +419,8 @@ static int run_refusals() {
     auto unknown = [&](int rc) { ++raw; bad += rc != RAD_E_DTYPE; };
     emu_last_kernel = "";
     unknown(r4d_embed_lookup_ggml_bf16(tp, wp, xp, M, K, V, 0, K, 1.0f, r4d_ggml::kNumForms, 0));
+    unknown(r4d_logits_gemm_ggml(xp, wp, (long)(uintptr_t)f32.data(), M, K, V, K, V,
+                                 r4d_ggml::kNumForms, 0));
     if (bad || emu_last_kernel[0]) {
         std::printf("FAIL raw refusal of an unknown form\n");
         ++fails;
@@ -273,6 +431,7 @@ static int run_refusals() {
 
 int main() {
     int fails = run_cases();
+    fails += run_head_cases();
     fails += run_refusals();
     if (fails) std::printf("FAIL ggml_rows (%d)\n", fails);
     return fails ? 1 : 0;
