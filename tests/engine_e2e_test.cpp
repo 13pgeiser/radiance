@@ -1150,6 +1150,80 @@ TEST(each_family_computes_what_transformers_computes) {
     }
 }
 
+/* ================================================================== KL mode, a GGUF */
+
+namespace {
+
+/* The tiny qwen35 as llama.cpp's GGUF and as the checkpoint it holds the values of (tiny_model.h,
+ * qwen35_gguf), each through rad-convert, and a corpus of two documents. Apart from World, so the
+ * cases that do not read them do not pay for them. */
+struct GgufTwins {
+    tiny::TempDir dir{ "e2e_gguf" };
+    std::string gguf_rad, ckpt_rad, corpus;
+    bool ok = false;
+
+    GgufTwins() {
+        if (!dir.ok()) return;
+        const tiny::Qwen35 s = tiny::qwen35_gguf_shape();
+        const tiny::Qwen35Gguf m = tiny::qwen35_gguf(s);
+        const std::string gguf = dir / "tiny-qwen35.gguf", ckpt = dir / "tiny-qwen35";
+        gguf_rad = dir / "gguf.rad";
+        ckpt_rad = dir / "ckpt.rad";
+        corpus = dir / "corpus.jsonl";
+        if (mkdir(ckpt.c_str(), 0755) != 0 || !tiny::write_qwen35_gguf(gguf, m) ||
+            !tiny::write_qwen35_checkpoint(ckpt, s, m)) {
+            fprintf(stderr, "    the GGUF and its checkpoint were not written: %s\n",
+                    m.why.c_str());
+            return;
+        }
+        for (const auto& [src, out] : { std::pair{ gguf, gguf_rad }, std::pair{ ckpt, ckpt_rad } }) {
+            std::string log;
+            const int st = tiny::run({ RAD_E2E_CONVERT, src, "-o", out }, engine_env(), &log);
+            if (st != 0) {
+                fprintf(stderr, "    rad-convert %s exited %d:\n%s\n", src.c_str(), st,
+                        tail(log).c_str());
+                return;
+            }
+        }
+        tiny::Rng r(23);
+        ok = World::write_corpus(corpus, { words(r, 150), words(r, 170) });
+    }
+};
+
+GgufTwins& gguf_twins() {
+    static GgufTwins t;
+    return t;
+}
+
+}  /* namespace */
+
+/* The tiny qwen35 from llama.cpp's GGUF scores the corpus as the checkpoint it holds the values of.
+ * The GGUF goes through qwen35_gguf (llama.cpp's names, the untiling, norms without their 1,
+ * M-RoPE from llama.cpp's key, the ggml GEMMs over an f16 copy of each input, the embedding and
+ * head from their planes), the checkpoint through qwen35_bf16. Every weight holds the same value on
+ * both sides, so what is left is summation order and the f16 cast; a value head untiled into
+ * another moves log p by nats. */
+TEST(a_qwen35_from_its_gguf_scores_as_its_checkpoint_does) {
+    GgufTwins& t = gguf_twins();
+    REQUIRE(t.ok);
+    tiny::TempDir d("e2e_gguf_kld");
+    const std::vector<std::string> one = { "--max-num-batched-tokens", "512", "--max-num-seqs", "1" };
+    std::vector<std::string> rec = { "--kld-record", d / "ckpt", "--kld-corpus", t.corpus };
+    rec.insert(rec.end(), one.begin(), one.end());
+    const Ran ckpt = radiance(t.ckpt_rad, rec);
+    REQUIRE_RAN(ckpt);
+    std::vector<std::string> sc = { "--kld-ref", d / "ckpt", "--kld-out", d / "kld.json" };
+    sc.insert(sc.end(), one.begin(), one.end());
+    const Ran gguf = radiance(t.gguf_rad, sc);
+    REQUIRE_RAN(gguf);
+    const json rep = json::parse(tiny::read_text(d / "kld.json"), nullptr, false);
+    check_within_rounding("qwen35 from its GGUF against its checkpoint", rep);
+    const double max = rep["all"]["kld"]["max"].get<double>();
+    fprintf(stderr, "    the largest KL at a row: %.2g\n", max);
+    /* About half again the largest KL libavx puts at a row of the checkpoint against libref. */
+    CHECK(max < 0.0015);
+}
+
 /* ================================================================== KL mode, other families */
 
 /* LFM2's short convolutions keep a rolling window of conv_L_cache - 1 inputs per sequence: a

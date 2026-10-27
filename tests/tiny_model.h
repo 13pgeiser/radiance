@@ -260,13 +260,13 @@ struct Qwen35 {
     int64_t layers = 4, hidden = 64, heads = 4, kv_heads = 4, head_dim = 32, ffn = 128;
     int64_t vocab = 320, ctx = 4096, interval = 2;
     double  rotary = 0.5;                       /* partial_rotary_factor */
+    std::vector<int64_t> mrope;                 /* interleaved M-RoPE's sections; none: NeoX */
     int64_t lin_k_heads = 2, lin_v_heads = 4, lin_k_dim = 16, lin_v_dim = 16, conv = 4;
     float    branch = 0.5f, head = 2.0f;        /* see Gains */
     uint64_t seed = 1;
 };
 
-inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
-    Rng r(s.seed);
+inline nlohmann::ordered_json qwen35_config(const Qwen35& s) {
     nlohmann::ordered_json types = nlohmann::ordered_json::array();
     for (int64_t l = 0; l < s.layers; ++l)
         types.push_back((l + 1) % s.interval == 0 ? "full_attention" : "linear_attention");
@@ -284,6 +284,10 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     c["rms_norm_eps"] = 1e-6;
     c["rope_parameters"] = { { "rope_type", "default" }, { "rope_theta", 10000.0 },
                              { "partial_rotary_factor", s.rotary } };
+    if (!s.mrope.empty()) {
+        c["rope_parameters"]["mrope_section"] = s.mrope;
+        c["rope_parameters"]["mrope_interleaved"] = true;
+    }
     c["full_attention_interval"] = s.interval;
     c["layer_types"] = types;
     c["linear_num_key_heads"] = s.lin_k_heads;
@@ -293,7 +297,11 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     c["linear_conv_kernel_dim"] = s.conv;
     c["tie_word_embeddings"] = false;
     c["eos_token_id"] = (int)kEndOfText;
+    return c;
+}
 
+inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
+    Rng r(s.seed);
     const int64_t H = s.hidden, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
     const int64_t kdim = s.lin_k_heads * s.lin_k_dim, vdim = s.lin_v_heads * s.lin_v_dim;
     const int64_t conv_dim = 2 * kdim + vdim;
@@ -332,16 +340,16 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     }
     ts.push_back(noise(m + "norm.weight", { H }, r, 0.1f));
     ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
-    return write_checkpoint(dir, c, ts);
+    return write_checkpoint(dir, qwen35_config(s), ts);
 }
 
 /* ------------------------------------------------------------------ qwen35 as llama.cpp's GGUF */
 
 /* The shapes a GGUF case runs at: one rank's linears as the plugin's ggml GEMMs take them (every N
- * a multiple of 16, every K of 256, which the K-quants need), and full attention at layer 3 of 4.
- * Two key heads under sixteen value heads: at four under sixteen llama.cpp's tiling would
- * transpose a square, its own inverse, and a map that untiles the wrong way round would read the
- * same. */
+ * a multiple of 16, every K of 256, which the K-quants need), full attention at layer 3 of 4, and
+ * M-RoPE over 32 of 128 head dims. Two key heads under sixteen value heads: at four under sixteen
+ * llama.cpp's tiling would transpose a square, its own inverse, and a map that untiles the wrong
+ * way round would read the same. */
 inline Qwen35 qwen35_gguf_shape() {
     Qwen35 s;
     s.hidden = 256;
@@ -351,6 +359,7 @@ inline Qwen35 qwen35_gguf_shape() {
     s.ffn = 512;
     s.interval = 4;
     s.rotary = 0.25;
+    s.mrope = { 6, 5, 5 };
     s.lin_k_heads = 2;
     s.lin_v_heads = 16;
     s.lin_k_dim = 32;
@@ -382,6 +391,7 @@ inline float gguf_ssm_a(float a_log) { return -std::exp(a_log); }
 struct Qwen35Gguf {
     std::vector<ggufw::GKv>     kvs;
     std::vector<ggufw::GTensor> gguf;
+    std::vector<Tensor>         hf;
     std::map<std::string, std::vector<float>> values;   /* each checkpoint tensor's, by name */
     std::string why;                                    /* why it could not be built */
 };
@@ -437,6 +447,14 @@ inline Qwen35Gguf qwen35_gguf(const Qwen35& s, uint32_t ssm_out_type = ggufw::kT
     /* A checkpoint tensor holding `v` exactly. */
     auto ckpt = [&](const std::string& name, const std::vector<int64_t>& shape,
                     const std::vector<float>& v, const char* dtype = "BF16") {
+        const uint32_t dt = std::string(dtype) == "F32" ? RAD_F32 : RAD_BF16;
+        Tensor t{ name, dtype, shape, std::vector<uint8_t>(v.size() * (dt == RAD_F32 ? 4 : 2)) };
+        for (size_t i = 0; i < v.size(); ++i) {
+            rad_store_f32(t.bytes.data(), dt, (int64_t)i, v[i]);
+            if (rad_load_f32(t.bytes.data(), dt, (int64_t)i) != v[i])
+                fail(name + ": value " + std::to_string(i) + " is no " + dtype);
+        }
+        out.hf.push_back(std::move(t));
         out.values[name] = v;
     };
     /* The checkpoint's order of `v` ([n, width], the GGUF's): rows [0, head0) as they are, then
@@ -586,6 +604,12 @@ inline Qwen35Gguf qwen35_gguf(const Qwen35& s, uint32_t ssm_out_type = ggufw::kT
         kv_u32("tokenizer.ggml.eos_token_id", (uint32_t)kEndOfText),
         kv_bool("tokenizer.ggml.add_bos_token", false),
     };
+    /* llama.cpp pads M-RoPE's sections to four with zeros. */
+    if (!s.mrope.empty()) {
+        std::vector<int64_t> sections(s.mrope);
+        sections.resize(4, 0);
+        out.kvs.push_back(kv_ints(a + "rope.dimension_sections", kI32, sections));
+    }
     return out;
 }
 
@@ -593,6 +617,10 @@ inline bool write_qwen35_gguf(const std::string& path, const Qwen35Gguf& m) {
     return m.why.empty() && ggufw::write_gguf(path, m.kvs, m.gguf);
 }
 
+inline bool write_qwen35_checkpoint(const std::string& dir, const Qwen35& s,
+                                    const Qwen35Gguf& m) {
+    return m.why.empty() && write_checkpoint(dir, qwen35_config(s), m.hf);
+}
 
 /* ------------------------------------------------------------------ lfm2: attention + conv */
 
