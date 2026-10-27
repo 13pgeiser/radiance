@@ -982,6 +982,77 @@ TEST(a_concat_name_map_may_be_declared_in_pieces) {
     }
 }
 
+/* NEGEXP and COLRUNS pieces extend one name as ROWS pieces do, in call order and keeping each
+ * piece's start and width. A weight is of one mode throughout, and the runs of one weight are of
+ * one tensor. */
+TEST(negexp_and_colruns_name_maps_extend_but_do_not_mix) {
+    RadBuildCtx ctx = make_ctx();
+    Registry reg;
+
+    auto piece = [](const char* declared, int mode, std::initializer_list<const char*> src,
+                    std::initializer_list<int> index, int64_t width) {
+        RadNameMap m{};
+        m.declared = declared;
+        m.mode = mode;
+        m.n_src = (int)src.size();
+        for (int i = 0; i < 8; ++i) m.src_index[i] = -1;
+        int i = 0;
+        for (const char* s : src) m.src[i++] = s;
+        i = 0;
+        for (int x : index) { m.src_index[i] = x; m.src_rows[i] = width; ++i; }
+        return m;
+    };
+
+    for (const int mode : { (int)RAD_MAP_NEGEXP, (int)RAD_MAP_COLRUNS }) {
+        Builder b(reg, make_meta(), ctx);
+        RadNameMap a = piece("w", mode, { "t", "t" }, { 6, 0 }, 3);
+        RadNameMap c = piece("w", mode, { "t" }, { 3 }, 3);
+        CHECK_OK(b.decl_name_map(&a));
+        CHECK_OK(b.decl_name_map(&c));
+        REQUIRE_EQ((int)b.program().name_map.size(), 2);
+        CHECK_EQ(b.program().name_map[0].mode, mode);
+        CHECK_EQ(b.program().name_map[0].src_index[0], 6);
+        CHECK_EQ(b.program().name_map[0].src_index[1], 0);
+        CHECK_EQ(b.program().name_map[0].src_rows[1], (int64_t)3);
+        CHECK_EQ(b.program().name_map[1].src_index[0], 3);
+        CHECK_EQ(b.program().name_map[1].src_rows[0], (int64_t)3);
+        CHECK_EQ(b.program().name_map[1].src_rows[1], (int64_t)0);
+
+        /* A piece with no width or a negative start is refused, as a ROWS piece is. */
+        RadNameMap empty = piece("e", mode, { "t" }, { 0 }, 0);
+        CHECK_EQ(b.decl_name_map(&empty), (int)RAD_E_INVAL);
+        RadNameMap before = piece("e", mode, { "t" }, { -1 }, 4);
+        CHECK_EQ(b.decl_name_map(&before), (int)RAD_E_INVAL);
+    }
+
+    {   /* The runs of one weight are of one tensor, within a map and across maps. */
+        Builder b(reg, make_meta(), ctx);
+        RadNameMap two = piece("w", RAD_MAP_COLRUNS, { "t", "u" }, { 0, 0 }, 4);
+        CHECK_EQ(b.decl_name_map(&two), (int)RAD_E_INVAL);
+        CHECK(has(b.errors().back(), "all of one tensor"));
+        RadNameMap a = piece("w", RAD_MAP_COLRUNS, { "t" }, { 0 }, 4);
+        RadNameMap c = piece("w", RAD_MAP_COLRUNS, { "u" }, { 4 }, 4);
+        CHECK_OK(b.decl_name_map(&a));
+        CHECK_EQ(b.decl_name_map(&c), (int)RAD_E_INVAL);
+        CHECK(has(b.errors().back(), "all of one tensor"));
+        CHECK_EQ((int)b.program().name_map.size(), 1);
+    }
+
+    {   /* A name keeps the mode it was declared in: no other mode extends it. */
+        const int modes[] = { RAD_MAP_ROWS, RAD_MAP_NEGEXP, RAD_MAP_COLRUNS, RAD_MAP_COPY };
+        for (const int first : modes)
+            for (const int next : modes) {
+                if (first == next) continue;
+                Builder b(reg, make_meta(), ctx);
+                RadNameMap a = piece("w", first, { "t" }, { 0 }, 4);
+                RadNameMap c = piece("w", next, { "t" }, { 4 }, 4);
+                CHECK_OK(b.decl_name_map(&a));
+                CHECK_EQ(b.decl_name_map(&c), (int)RAD_E_INVAL);
+                CHECK_EQ((int)b.program().name_map.size(), 1);
+            }
+    }
+}
+
 TEST(name_map_and_notes_survive_the_plugin) {
     NEED_PLUGIN(reg)
     RadBuildCtx ctx = make_ctx();

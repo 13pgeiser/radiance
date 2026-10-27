@@ -208,7 +208,8 @@ three value heads; libr4d's GDN kernels take `H` and `Hg` separately for this.
 - **`q`/`k` use L2 normalisation, not RMS.**
 - **`A_log` is a log.** In the GGUF conversion `ssm_a` is already `-exp(A_log)`; in this safetensors
   checkpoint the tensor is `A_log` with the exponent not taken. The converter decides which
-  convention reaches the kernel, and must say so.
+  convention reaches the kernel, and must say so: a GGUF source undoes it with `RAD_MAP_NEGEXP`.
+  llama.cpp's conversion also tiles the V heads, which `RAD_MAP_ROWS` and `RAD_MAP_COLRUNS` undo.
 - **The GDN output gate is `silu` here and `sigmoid` on Qwen4-Exp.** `RMSNormGated` defaults to silu
   and every Qwen3.5/3.6 release keeps it; Qwen4-Exp sets `output_gate_type: "sigmoid"`. The wrong
   gate rescales every value head's output. `arch/common/rad_block_gdn_fp8.h` refuses any other

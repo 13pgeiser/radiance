@@ -162,8 +162,9 @@ public:
     /* Sub-tensor `index` along dim 0 of a stacked (rank >= 2) tensor, as a view owned here and
      * valid for the checkpoint's life. Null, with the reason logged, if there is no such slice. */
     const SrcTensor* slice(const SrcTensor& st, int index, const char* declared);
-    /* Rows [r0, r0 + n) along dim 0 of a plainly stored tensor, as a view owned here (a
-     * RAD_MAP_ROWS piece). Null, with the reason logged, when the rows are not there. */
+    /* Rows [r0, r0 + n) along dim 0 of a plainly stored tensor or a GGUF block tensor (a row is
+     * whole blocks), as a view owned here (a RAD_MAP_ROWS piece). Null, with the reason logged,
+     * when the rows are not there. */
     const SrcTensor* rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared);
 
     /* FP8's block, from quantization_config.weight_block_size; 128x128 when it says nothing. */
@@ -254,6 +255,11 @@ struct ImportForm {
     int64_t  block[2] = { 0, 0 };
 };
 
+/* Columns [src_col, src_col + n) of a source row: one run of a RAD_MAP_COLRUNS weight. */
+struct CkptColRun {
+    int64_t src_col = 0, n = 0;
+};
+
 /* A declared weight's source, as the name map resolves it: pieces joined along `concat_dim`, and
  * for block-scaled FP8 each piece's scale plane beside it. */
 struct CkptWeight {
@@ -285,6 +291,10 @@ struct CkptWeight {
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
      * into the planes of `enc` (ggml_planes.h), and ckpt_rows_f32 dequantises them. */
     bool        ggml_blocks = false;
+    /* RAD_MAP_COLRUNS (also `imported`): `pieces` is the one source tensor, and each row of the
+     * weight is these runs of the source row, in order; ckpt_plane_rows and ckpt_rows_f32 read
+     * through them. */
+    std::vector<CkptColRun> col_runs;
     /* A weight-normalised tensor (RAD_MAP_WNORM): `pieces` is its direction v alone, and every
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial
      * (the values change), so a recipe rule stores it. */
@@ -292,7 +302,8 @@ struct CkptWeight {
     std::vector<float> wnorm_scale;
     /* A weight computed from its sources at resolve (RAD_MAP_TRANSPOSE, EMA, TAP, COLS): its f32
      * values in the logical shape, which ckpt_rows_f32 serves. Not trivial, so a recipe rule
-     * stores it. */
+     * stores it. RAD_MAP_NEGEXP is computed the same way and also `imported`, as plain f32:
+     * ckpt_plane_rows writes `derived` as it is, so rad-convert needs no rule for it. */
     std::vector<float> derived;
     /* An `import` rule's form, applied by ckpt_plane_rows (the weight is then `imported`).
      * `rounded` counts the shipped scales `form.scale` does not hold exactly and `max_rel` is their

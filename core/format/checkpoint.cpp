@@ -1967,8 +1967,8 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
 }
 
 const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared) {
-    if (st.shape.empty() || st.rad_dtype == RAD_DT_INVALID || st.gptq_bits || st.ct_group ||
-        st.pbits) {
+    if (st.shape.empty() || (st.rad_dtype == RAD_DT_INVALID && kind_ != Gguf) || st.gptq_bits ||
+        st.ct_group || st.pbits) {
         RAD_ERR("'%s' asks for rows of '%s', which is not a plainly stored tensor of rows",
                 declared, st.name.c_str());
         return nullptr;
@@ -2332,6 +2332,151 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     return RAD_OK;
 }
 
+/* The block types ggml_plane_encoding splits, as llama.cpp names them: "Q8_0, Q4_K and Q6_K". */
+static std::string ggml_plane_type_names() {
+    const size_t n = std::size(ggml_planes::kTypes);
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+        if (i) s += i + 1 == n ? " and " : ", ";
+        for (const char* c = gguf_dtype(ggml_planes::kTypes[i].ggml)->name; *c; ++c)
+            s += (char)std::toupper((unsigned char)*c);
+    }
+    return s;
+}
+
+/* RAD_MAP_COLRUNS: the one tensor every map names, each row rebuilt from column runs in the order
+ * the maps give them. A GGUF block tensor stays its blocks, so a run is whole blocks from a block
+ * boundary; an f32, f16, bf16 or integer tensor moves any columns. Whatever carries a scale plane
+ * or packed codes would need its grid re-cut, and is refused. */
+static int resolve_col_runs(Checkpoint& ck, const std::vector<const RadNameMap*>& maps,
+                            bool optional, CkptWeight* out, std::string* why) {
+    auto refuse = [&](int rc, std::string msg) {
+        if (why) *why = std::move(msg);
+        return rc;
+    };
+    const std::string tname = maps.front()->src[0];
+    const SrcTensor* st = ck.find(tname);
+    if (!st) {
+        if (optional) return refuse(RAD_E_NOTFOUND, "none of its tensors is in the checkpoint");
+        return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor '" + tname +
+                                      "', which is not in " + ck.path());
+    }
+    const std::string where = "it takes column runs of '" + tname + "', which ";
+    {
+        const SrcTensor *ic = nullptr, *is = nullptr;
+        std::string iw;
+        const int ir = ck.import_piece(tname, &ic, &is, &iw);
+        if (ir == RAD_OK)
+            return refuse(RAD_E_UNSUPPORTED, where + "the checkpoint ships quantised; an imported "
+                                                     "tensor is read whole");
+        if (ir != RAD_E_NOTFOUND) return refuse(ir, iw);
+    }
+    if (st->gptq_bits || st->ct_group || st->pbits)
+        return refuse(RAD_E_UNSUPPORTED, where + "is stored packed");
+    const size_t rank = st->shape.size();
+    if (rank < 2 || rank > RAD_MAX_RANK)
+        return refuse(RAD_E_SHAPE, "'" + tname + "' has rank " + std::to_string(rank) +
+                                   "; column runs need a matrix");
+    const int64_t scols = st->shape.back();
+
+    out->col_runs.clear();
+    int64_t total = 0;
+    for (const RadNameMap* pm : maps)
+        for (int k = 0; k < pm->n_src; ++k) {
+            const int64_t c0 = pm->src_index[k], n = pm->src_rows[k];
+            if (c0 < 0 || n <= 0 || c0 + n > scols)
+                return refuse(RAD_E_SHAPE, "columns [" + std::to_string(c0) + ", " +
+                                           std::to_string(c0 + n) + ") of '" + tname +
+                                           "', which has " + std::to_string(scols));
+            out->col_runs.push_back({ c0, n });
+            total += n;
+        }
+
+    if (st->rad_dtype == RAD_DT_INVALID) {
+        const GgufDtype* gd = ck.is_gguf() ? gguf_dtype(st->ggml) : nullptr;
+        RadEncoding enc;
+        if (!gd || !ggml_plane_encoding(st->ggml, &enc))
+            return refuse(RAD_E_UNSUPPORTED, where + "is a " + (gd ? gd->name : "block") +
+                                             " tensor; only " + ggml_plane_type_names() +
+                                             " lay out by runs");
+        for (const CkptColRun& run : out->col_runs)
+            if (run.src_col % gd->blck || run.n % gd->blck)
+                return refuse(RAD_E_UNSUPPORTED,
+                              "its column runs cut through " + std::string(gd->name) + " blocks: "
+                              "the run of columns [" + std::to_string(run.src_col) + ", " +
+                              std::to_string(run.src_col + run.n) + ") of '" + tname +
+                              "' does not keep to its blocks of " + std::to_string(gd->blck) +
+                              " columns, and a block's scales cover the columns on both sides of "
+                              "a cut");
+        out->ggml_blocks = true;
+        out->enc = enc;
+        out->why = std::string("it is a GGUF ") + gd->name + " tensor with its blocks laid out by "
+                   "column runs, which rad-convert imports as its planes -- serve the container it "
+                   "writes";
+    } else {
+        const uint32_t dt = st->rad_dtype;
+        if (rad_dtype_bits(dt) < 8 || dt == RAD_F8E4M3 || dt == RAD_F8E5M2)
+            return refuse(RAD_E_UNSUPPORTED, where + "is " + rad_dtype_name(dt) + "; only an f32, "
+                                             "f16, bf16 or integer tensor of 8 bits or more "
+                                             "lays out by runs");
+        out->enc = rad_enc_plain(dt);
+        out->why = "its columns are laid out by runs at convert -- serve the container rad-convert "
+                   "writes";
+    }
+
+    out->pieces.assign(1, st);
+    out->scales.assign(1, nullptr);
+    out->concat_dim = 0;
+    out->rank = (uint32_t)rank;
+    for (size_t i = 0; i < rank; ++i) out->shape[i] = st->shape[i];
+    out->shape[rank - 1] = total;
+    rad_enc_view(out->rank, out->shape, &out->rows, &out->cols);
+    out->imported = true;
+    out->trivial = false;
+    return RAD_OK;
+}
+
+/* RAD_MAP_NEGEXP, after ckpt_resolve joined the row pieces: each element x of the float pieces is
+ * log(-x), in double, rounded to f32 into `derived`. */
+static int resolve_negexp(CkptWeight* out, std::string* why) {
+    auto refuse = [&](int rc, std::string msg) {
+        if (why) *why = std::move(msg);
+        return rc;
+    };
+    int64_t n = 0;
+    for (const SrcTensor* p : out->pieces) {
+        if (p->rad_dtype != RAD_F32 && p->rad_dtype != RAD_F16 && p->rad_dtype != RAD_BF16)
+            return refuse(RAD_E_UNSUPPORTED, "'" + p->name + "' is not an f32, f16 or bf16 tensor, "
+                                             "and log(-x) is taken of those");
+        n += p->numel();
+    }
+    out->derived.resize((size_t)n);
+    int64_t at = 0;
+    for (const SrcTensor* p : out->pieces) {
+        const int64_t pn = p->numel();
+        float* d = out->derived.data() + at;
+        if (piece_f32(*p, 0, pn, d) < 0)
+            return refuse(RAD_E_FORMAT, "'" + p->name + "' cannot be read as f32");
+        for (int64_t i = 0; i < pn; ++i) {
+            if (!(d[i] < 0.0f) || !std::isfinite(d[i])) {
+                char x[32];
+                std::snprintf(x, sizeof x, "%g", (double)d[i]);
+                return refuse(RAD_E_FORMAT, "'" + p->name + "' holds " + x + " at element " +
+                                            std::to_string(i) + ", and log(-x) needs a finite "
+                                            "negative value");
+            }
+            d[i] = (float)std::log(-(double)d[i]);
+        }
+        at += pn;
+    }
+    out->enc = rad_enc_plain(RAD_F32);
+    out->imported = true;
+    out->trivial = false;
+    out->why = "it is log(-x) of '" + out->pieces[0]->name + "' (A_log from a stored A), computed "
+               "at convert and written as f32 -- serve the container rad-convert writes";
+    return RAD_OK;
+}
+
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
                  CkptWeight* out, std::string* why) {
     auto refuse = [&](int rc, std::string m) {
@@ -2352,9 +2497,12 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     if (maps.front()->mode == RAD_MAP_TRANSPOSE || maps.front()->mode == RAD_MAP_EMA ||
         maps.front()->mode == RAD_MAP_TAP || maps.front()->mode == RAD_MAP_COLS)
         return resolve_derived(ck, maps, optional, out, why);
+    if (maps.front()->mode == RAD_MAP_COLRUNS)
+        return resolve_col_runs(ck, maps, optional, out, why);
     struct Src1 { const char* name; int index; int64_t rows; };
     std::vector<Src1> srcs;
-    const bool row_pieces = maps.front()->mode == RAD_MAP_ROWS;
+    const bool row_pieces = maps.front()->mode == RAD_MAP_ROWS ||
+                            maps.front()->mode == RAD_MAP_NEGEXP;
     for (const RadNameMap* pm : maps)
         for (int k = 0; k < pm->n_src; ++k)
             srcs.push_back({ pm->src[k], pm->src_index[k], row_pieces ? pm->src_rows[k] : 0 });
@@ -2450,6 +2598,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         out->shape[d] += sk[(size_t)d];
     }
     rad_enc_view(out->rank, out->shape, &out->rows, &out->cols);
+    if (maps.front()->mode == RAD_MAP_NEGEXP) return resolve_negexp(out, why);
 
     /* The pieces' encoding, when trivial (spec §4.3), or imported. */
     const uint32_t dt = p0.rad_dtype;
@@ -2935,6 +3084,21 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
         std::memcpy(out, w.derived.data() + r0 * w.cols, (size_t)(nr * w.cols) * sizeof(float));
         return RAD_OK;
     }
+    if (!w.col_runs.empty()) {
+        const SrcTensor& t = *w.pieces[0];
+        const int64_t scols = t.shape.back();
+        std::vector<float> row((size_t)scols);
+        for (int64_t r = 0; r < nr; ++r) {
+            if (piece_f32(t, (r0 + r) * scols, scols, row.data()) < 0)
+                return refuse(RAD_E_FORMAT, "'" + t.name + "' cannot be read as f32");
+            float* o = out + r * w.cols;
+            for (const CkptColRun& run : w.col_runs) {
+                std::memcpy(o, row.data() + run.src_col, (size_t)run.n * sizeof(float));
+                o += run.n;
+            }
+        }
+        return RAD_OK;
+    }
     if (w.wnorm) {
         const SrcTensor& v = *w.pieces[0];
         if (piece_f32(v, r0 * w.cols, nr * w.cols, out) < 0)
@@ -3056,7 +3220,7 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
     };
     char en[160];
     rad_enc_format(&w->enc, en, sizeof en);
-    if (w->pieces.empty() || w->paro || w->wnorm || !w->derived.empty())
+    if (w->pieces.empty() || w->paro || w->wnorm || (!w->derived.empty() && !w->imported))
         return refuse(RAD_E_FORMAT, "'" + w->name + "' is " + en + ", which the import rule does "
                                     "not re-express");
     if (rad_enc_is(&w->enc, "plain"))
@@ -3377,9 +3541,16 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         }
         return RAD_OK;
     }
+    if (w.imported && !w.derived.empty()) {
+        /* RAD_MAP_NEGEXP: the one plain f32 plane is the values computed at resolve. */
+        std::memcpy(o, w.derived.data() + r0 * w.cols, (size_t)(nr * w.cols) * sizeof(float));
+        return RAD_OK;
+    }
     if (w.ggml_blocks) {
         /* GGUF blocks, split one row at a time into every plane's row: a call pays the whole row
-         * for the one plane it keeps, and rad-convert asks plane by plane. */
+         * for the one plane it keeps, and rad-convert asks plane by plane. Column runs
+         * (RAD_MAP_COLRUNS) first lay a source row's blocks into the weight's row; ckpt_resolve
+         * made every run whole blocks. */
         int64_t at[RAD_ENC_MAX_PLANES + 1] = { 0 };
         for (int i = 0; i < w.enc.n_planes; ++i) {
             int64_t qr = 0, qc = 0;
@@ -3389,17 +3560,45 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         std::vector<uint8_t> split((size_t)at[w.enc.n_planes]);
         uint8_t* row[RAD_ENC_MAX_PLANES] = { nullptr };
         for (int i = 0; i < w.enc.n_planes; ++i) row[i] = split.data() + at[i];
+        std::vector<uint8_t> laid;
+        const GgufDtype* gd = gguf_dtype(w.pieces[0]->ggml);
+        if (!w.col_runs.empty()) laid.resize((size_t)(w.cols / gd->blck) * gd->block_bytes);
         int64_t base = 0;
         for (const SrcTensor* piece : w.pieces) {
-            const int64_t prows = piece->numel() / w.cols, rb = piece->bytes / prows;
+            const int64_t scols = w.col_runs.empty() ? w.cols : piece->shape.back();
+            const int64_t prows = piece->numel() / scols, rb = piece->bytes / prows;
             for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + prows); ++r) {
-                ggml_plane_row(piece->ggml, (const uint8_t*)piece->data + (r - base) * rb, w.cols,
-                               row);
+                const uint8_t* blocks = (const uint8_t*)piece->data + (r - base) * rb;
+                if (!w.col_runs.empty()) {
+                    uint8_t* at_blk = laid.data();
+                    for (const CkptColRun& run : w.col_runs) {
+                        const uint8_t* from =
+                            blocks + (size_t)(run.src_col / gd->blck) * gd->block_bytes;
+                        const size_t bytes = (size_t)(run.n / gd->blck) * gd->block_bytes;
+                        std::memcpy(at_blk, from, bytes);
+                        at_blk += bytes;
+                    }
+                    blocks = laid.data();
+                }
+                ggml_plane_row(piece->ggml, blocks, w.cols, row);
                 std::memcpy(o, row[k], (size_t)(at[k + 1] - at[k]));
                 o += at[k + 1] - at[k];
             }
             base += prows;
         }
+        return RAD_OK;
+    }
+    if (!w.col_runs.empty()) {
+        /* A plain dtype laid out by column runs: its one plane, each run a memcpy of source
+         * elements, a byte or more wide. */
+        const SrcTensor& t = *w.pieces[0];
+        const int64_t scols = t.shape.back();
+        for (int64_t r = r0; r < r0 + nr; ++r)
+            for (const CkptColRun& run : w.col_runs) {
+                std::memcpy(o, (const uint8_t*)t.data + (r * scols + run.src_col) * eb,
+                            (size_t)(run.n * eb));
+                o += run.n * eb;
+            }
         return RAD_OK;
     }
     if (k == 0) {

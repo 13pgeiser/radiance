@@ -1039,7 +1039,8 @@ int Builder::decl_name_map(const RadNameMap* m) {
     }
     if (m->mode != RAD_MAP_COPY && m->mode != RAD_MAP_CONCAT && m->mode != RAD_MAP_WNORM &&
         m->mode != RAD_MAP_ROWS && m->mode != RAD_MAP_TRANSPOSE && m->mode != RAD_MAP_EMA &&
-        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS) {
+        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_NEGEXP &&
+        m->mode != RAD_MAP_COLRUNS) {
         err(RAD_E_INVAL, "name map for '%s': unknown mode %d", m->declared, m->mode);
         return RAD_E_INVAL;
     }
@@ -1076,11 +1077,19 @@ int Builder::decl_name_map(const RadNameMap* m) {
     for (int i = 0; i < m->n_src; ++i) c.src_index[i] = m->src_index[i];
     for (int i = m->n_src; i < 8; ++i) c.src_index[i] = -1;
     for (int i = 0; i < 8; ++i) c.src_rows[i] = i < m->n_src ? m->src_rows[i] : 0;
-    if (m->mode == RAD_MAP_ROWS)
+    if (m->mode == RAD_MAP_ROWS || m->mode == RAD_MAP_NEGEXP)
         for (int i = 0; i < m->n_src; ++i)
             if (m->src_index[i] < 0 || m->src_rows[i] <= 0) {
                 err(RAD_E_INVAL, "name map for '%s': row piece %d starts at %d and holds %lld rows",
                     m->declared, i, m->src_index[i], (long long)m->src_rows[i]);
+                return RAD_E_INVAL;
+            }
+    if (m->mode == RAD_MAP_COLRUNS)
+        for (int i = 0; i < m->n_src; ++i)
+            if (m->src_index[i] < 0 || m->src_rows[i] <= 0) {
+                err(RAD_E_INVAL, "name map for '%s': column run %d starts at %d and holds %lld "
+                                 "columns", m->declared, i, m->src_index[i],
+                    (long long)m->src_rows[i]);
                 return RAD_E_INVAL;
             }
     if (m->mode == RAD_MAP_COLS && (m->src_index[0] < 0 || m->src_rows[0] <= 0)) {
@@ -1089,7 +1098,8 @@ int Builder::decl_name_map(const RadNameMap* m) {
         return RAD_E_INVAL;
     }
 
-    /* A CONCAT, ROWS or EMA map may be declared in pieces; any other repeat is an error.
+    /* A CONCAT, ROWS, EMA, NEGEXP or COLRUNS map may be declared in pieces, each of the mode the
+     * first was; any other repeat is an error.
      *
      * `src[8]` is the ABI's cap, and a sharded checkpoint exceeds it: Qwen3.8-Flash-Next stores
      * its n-gram embedding as 128 tensors `...ngram_embedding.shard_K.weight`. Growing the array
@@ -1101,15 +1111,26 @@ int Builder::decl_name_map(const RadNameMap* m) {
      * Other repeats are refused: a lookup built with std::map::emplace would silently keep the
      * first, so a copy-paste mistake would convert weights from the wrong tensors. */
     auto seen = name_map_first_.find(c.declared);
+    if (c.mode == RAD_MAP_COLRUNS) {
+        const char* t = seen != name_map_first_.end() ? prog_.name_map[seen->second].src[0]
+                                                      : c.src[0];
+        for (int i = 0; i < c.n_src; ++i)
+            if (std::strcmp(c.src[i], t) != 0) {
+                err(RAD_E_INVAL, "name map for '%s': column runs of '%s' and '%s'; the runs of one "
+                                 "weight are all of one tensor", c.declared, t, c.src[i]);
+                return RAD_E_INVAL;
+            }
+    }
     if (seen != name_map_first_.end()) {
         const RadNameMap& first = prog_.name_map[seen->second];
-        const bool joins = (c.mode == RAD_MAP_CONCAT && first.mode == RAD_MAP_CONCAT) ||
-                           (c.mode == RAD_MAP_EMA && first.mode == RAD_MAP_EMA) ||
-                           (c.mode == RAD_MAP_ROWS && first.mode == RAD_MAP_ROWS);
-        if (!joins) {
-            err(RAD_E_INVAL, "name map for '%s': declared twice, and only a CONCAT, ROWS or EMA "
-                             "map may be extended -- a repeated COPY map means two sources for one "
-                             "weight, and which one wins is not something a declaration can express",
+        const bool extendable = c.mode == RAD_MAP_CONCAT || c.mode == RAD_MAP_EMA ||
+                                c.mode == RAD_MAP_ROWS || c.mode == RAD_MAP_NEGEXP ||
+                                c.mode == RAD_MAP_COLRUNS;
+        if (!extendable || c.mode != first.mode) {
+            err(RAD_E_INVAL, "name map for '%s': declared twice, and only a CONCAT, ROWS, EMA, "
+                             "NEGEXP or COLRUNS map may be extended, by one of its own mode -- a "
+                             "repeated COPY map means two sources for one weight, and which one "
+                             "wins is not something a declaration can express",
                 c.declared);
             return RAD_E_INVAL;
         }

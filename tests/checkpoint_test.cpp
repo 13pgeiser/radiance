@@ -2187,8 +2187,8 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
 
 namespace {
 
-/* `rows` x `cols` blocks of Q4_K (type 12) or Q6_K (type 14) with arbitrary quants and scales and
- * finite f16 super-scales: random bits there would make NaNs, which equal nothing. */
+/* `rows` x `cols` blocks of Q8_0 (type 8), Q4_K (12) or Q6_K (14) with arbitrary quants and scales
+ * and finite f16 super-scales: random bits there would make NaNs, which equal nothing. */
 GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, uint32_t seed) {
     GTensor t{ name, type, { (uint64_t)cols, (uint64_t)rows }, {} };
     uint32_t x = seed;
@@ -2203,9 +2203,12 @@ GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, ui
         t.bytes.push_back((uint8_t)h);
         t.bytes.push_back((uint8_t)(h >> 8));
     };
-    for (int64_t b = 0; b < rows * cols / 256; ++b) {
+    for (int64_t b = 0; b < rows * cols / (type == 8 ? 32 : 256); ++b) {
         const float d = 0.0625f * (float)(1 + (b + seed) % 7);
-        if (type == 12) {
+        if (type == 8) {
+            push16(d);
+            fill(32);
+        } else if (type == 12) {
             push16(d);
             push16(d / 2);
             fill(12 + 128);
@@ -3210,7 +3213,7 @@ TEST(a_companion_folder_is_read_under_its_name) {
 
 namespace {
 
-/* A RAD_MAP_ROWS or RAD_MAP_COLS map: source k starts at index[k] and spans rows[k]. */
+/* A RAD_MAP_ROWS, COLS, NEGEXP or COLRUNS map: source k starts at index[k] and spans rows[k]. */
 RadNameMap ranged(const char* declared, int mode, std::vector<const char*> src,
                   std::vector<int> index, std::vector<int64_t> rows) {
     RadNameMap m = map(declared, mode, std::move(src), std::move(index));
@@ -3262,6 +3265,393 @@ TEST(row_pieces_over_several_maps_join_in_order) {
     const int order[3] = { 2, 0, 3 };
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c) CHECK_EQ(f[(size_t)(r * 3 + c)], (float)(order[r] * 3 + c));
+}
+
+namespace {
+
+/* A one-dimensional f32 GGUF tensor. */
+GTensor f32_vector(const char* name, const std::vector<float>& v) {
+    GTensor t{ name, 0, { (uint64_t)v.size() }, std::vector<uint8_t>(v.size() * sizeof(float)) };
+    std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+    return t;
+}
+
+/* Every plane of a weight as ckpt_plane_rows writes it, one row after another. */
+struct PlaneRows {
+    std::vector<std::vector<uint8_t>> plane;
+    std::vector<int64_t> row_bytes;
+};
+
+PlaneRows plane_rows_of(const CkptWeight& w) {
+    PlaneRows p;
+    std::vector<float> values;
+    read_planes(w, &p.plane, &values);
+    for (int k = 0; k < w.enc.n_planes; ++k) {
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&w.enc.plane[k], w.rows, w.cols, &pr, &pc);
+        p.row_bytes.push_back(rad_enc_row_bytes(w.enc.plane[k].dtype, pc));
+    }
+    return p;
+}
+
+using Runs = std::vector<std::pair<int64_t, int64_t>>;   /* {first column, columns} */
+
+/* Plane k of the weight `whole` laid out by `runs`, made by hand: each row of the plane cut at the
+ * same columns. Every run is a whole number of plane elements and starts on one, and for the
+ * block types a run is whole blocks, so each cut is on a byte. */
+std::vector<uint8_t> cut_plane(const CkptWeight& whole, const PlaneRows& pr, int k,
+                               const Runs& runs) {
+    const RadEncPlane& pl = whole.enc.plane[k];
+    const int64_t per = pl.block[1] > 0 ? pl.block[1] : 1;
+    const int64_t bits = rad_dtype_bits(pl.dtype);
+    std::vector<uint8_t> out;
+    for (int64_t r = 0; r < whole.rows; ++r) {
+        const uint8_t* row = pr.plane[(size_t)k].data() + r * pr.row_bytes[(size_t)k];
+        for (const auto& [c0, n] : runs)
+            out.insert(out.end(), row + (c0 / per) * bits / 8, row + ((c0 + n) / per) * bits / 8);
+    }
+    return out;
+}
+
+/* The f32 rows of `whole` laid out by `runs`. */
+std::vector<float> cut_values(const CkptWeight& whole, const Runs& runs) {
+    std::vector<float> all((size_t)(whole.rows * whole.cols)), out;
+    std::string why;
+    CHECK_EQ(ckpt_rows_f32(whole, 0, whole.rows, all.data(), &why), (int)RAD_OK);
+    for (int64_t r = 0; r < whole.rows; ++r)
+        for (const auto& [c0, n] : runs)
+            out.insert(out.end(), all.begin() + (r * whole.cols + c0),
+                       all.begin() + (r * whole.cols + c0 + n));
+    return out;
+}
+
+}  /* namespace */
+
+/* A range of rows of a Q8_0, Q4_K or Q6_K tensor is whole blocks, and a permutation of rows (the
+ * V heads a GGUF tiled) moves the planes of the rows without touching their bytes: row r of the
+ * permuted weight is plane row order[r] of the whole one, in every plane. */
+TEST(rows_of_a_gguf_block_tensor_permute_its_planes_bit_for_bit) {
+    const GTensor q8 = k_blocks("q8", 8, 6, 128, 11), k4 = k_blocks("k4", 12, 6, 512, 12),
+                  k6 = k_blocks("k6", 14, 6, 512, 13);
+    const GTensor q5{ "q5", 13, { 256, 3 }, std::vector<uint8_t>(3 * 176, 0) };
+    const std::string path = fresh_dir() + "/m.gguf";
+    write_gguf(path, llama_kvs(15), { q8, k4, k6, q5 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+
+    const int order[6] = { 4, 0, 5, 2, 1, 3 };
+    const struct { const char* src; const char* perm; } cases[] = {
+        { "q8", "q8.perm" }, { "k4", "k4.perm" }, { "k6", "k6.perm" } };
+    Program prog;
+    for (const auto& c : cases) {
+        prog.name_map.push_back(map(c.src, RAD_MAP_COPY, { c.src }));
+        for (int r = 0; r < 6; ++r)
+            prog.name_map.push_back(ranged(c.perm, RAD_MAP_ROWS, { c.src }, { order[r] }, { 1 }));
+    }
+    /* A piece of several rows, and the pieces in another order than the tensor's. */
+    prog.name_map.push_back(ranged("q8.pieces", RAD_MAP_ROWS, { "q8", "q8" }, { 3, 0 }, { 2, 1 }));
+    prog.name_map.push_back(ranged("q8.far", RAD_MAP_ROWS, { "q8" }, { 5 }, { 2 }));
+    prog.name_map.push_back(ranged("q5.rows", RAD_MAP_ROWS, { "q5" }, { 1 }, { 2 }));
+    std::string why;
+
+    for (const auto& c : cases) {
+        CkptWeight whole, perm;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, c.src, false, &whole, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, c.perm, false, &perm, &why), RAD_OK);
+        CHECK(perm.imported && perm.ggml_blocks && !perm.trivial);
+        REQUIRE_EQ(perm.rows, (int64_t)6);
+        REQUIRE_EQ(perm.cols, whole.cols);
+        REQUIRE(rad_enc_equal(&perm.enc, &whole.enc));
+        const PlaneRows wp = plane_rows_of(whole), pp = plane_rows_of(perm);
+        int bad = 0;
+        for (int k = 0; k < whole.enc.n_planes; ++k)
+            for (int r = 0; r < 6; ++r)
+                bad += std::memcmp(pp.plane[(size_t)k].data() + r * pp.row_bytes[(size_t)k],
+                                   wp.plane[(size_t)k].data() + order[r] * wp.row_bytes[(size_t)k],
+                                   (size_t)wp.row_bytes[(size_t)k]) != 0;
+        CHECK_EQ(bad, 0);
+
+        /* The f32 view follows the rows, and the planes decode to it. */
+        std::vector<float> wf((size_t)(6 * whole.cols)), pf((size_t)(6 * whole.cols));
+        REQUIRE_EQ(ckpt_rows_f32(whole, 0, 6, wf.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_rows_f32(perm, 0, 6, pf.data(), &why), RAD_OK);
+        int moved = 0;
+        for (int r = 0; r < 6; ++r)
+            moved += std::memcmp(&pf[(size_t)(r * whole.cols)], &wf[(size_t)(order[r] * whole.cols)],
+                                 (size_t)whole.cols * sizeof(float)) != 0;
+        CHECK_EQ(moved, 0);
+        check_planes_decode_by_definition(perm);
+
+        /* A range of rows that starts inside the weight is the same bytes as in the whole read. */
+        for (int k = 0; k < perm.enc.n_planes; ++k) {
+            std::vector<uint8_t> part((size_t)(3 * pp.row_bytes[(size_t)k]));
+            REQUIRE_EQ(ckpt_plane_rows(perm, k, 2, 3, part.data(), &why), RAD_OK);
+            CHECK_EQ(std::memcmp(part.data(), pp.plane[(size_t)k].data() + 2 * pp.row_bytes[(size_t)k],
+                                 part.size()), 0);
+        }
+    }
+
+    {   /* Rows [3, 5) then row 0. */
+        CkptWeight whole, w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "q8", false, &whole, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "q8.pieces", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        REQUIRE_EQ(w.rows, (int64_t)3);
+        const PlaneRows wp = plane_rows_of(whole), pp = plane_rows_of(w);
+        const int want[3] = { 3, 4, 0 };
+        int bad = 0;
+        for (int k = 0; k < w.enc.n_planes; ++k)
+            for (int r = 0; r < 3; ++r)
+                bad += std::memcmp(pp.plane[(size_t)k].data() + r * pp.row_bytes[(size_t)k],
+                                   wp.plane[(size_t)k].data() + want[r] * wp.row_bytes[(size_t)k],
+                                   (size_t)wp.row_bytes[(size_t)k]) != 0;
+        CHECK_EQ(bad, 0);
+    }
+
+    /* Rows the tensor does not have are refused, and a block type no planes exist for resolves to
+     * its GGUF reason as it does whole. */
+    {
+        CkptWeight w;
+        CHECK_EQ(ckpt_resolve(ck, prog, "q8.far", false, &w, &why), (int)RAD_E_SHAPE);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "q5.rows", false, &w, &why), RAD_OK);
+        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
+        CHECK(has(w.why, "GGUF"));
+    }
+}
+
+/* Column runs of a GGUF block tensor lay its blocks out in another order: every plane of the
+ * weight is the whole one's plane row cut at the same columns, bit for bit, and the f32 view is the
+ * whole one's values cut the same way. The runs may be of unequal width and need not cover the
+ * row. */
+TEST(column_runs_lay_out_a_gguf_block_tensor_bit_for_bit) {
+    const GTensor q8 = k_blocks("q8", 8, 4, 512, 21), k4 = k_blocks("k4", 12, 4, 512, 22),
+                  k6 = k_blocks("k6", 14, 4, 512, 23);
+    const std::string path = fresh_dir() + "/m.gguf";
+    write_gguf(path, llama_kvs(15), { q8, k4, k6 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+
+    const struct { const char* src; const char* laid; Runs runs; } cases[] = {
+        { "q8", "q8.runs", { { 384, 128 }, { 0, 128 }, { 256, 128 }, { 128, 128 } } },
+        { "q8", "q8.mixed", { { 448, 64 }, { 0, 32 }, { 96, 160 } } },
+        { "k4", "k4.runs", { { 256, 256 }, { 0, 256 } } },
+        { "k6", "k6.runs", { { 256, 256 }, { 0, 256 } } },
+    };
+    Program prog;
+    for (const char* n : { "q8", "k4", "k6" })
+        prog.name_map.push_back(map(n, RAD_MAP_COPY, { n }));
+    for (const auto& c : cases)
+        for (const auto& [c0, n] : c.runs)
+            prog.name_map.push_back(ranged(c.laid, RAD_MAP_COLRUNS, { c.src }, { (int)c0 }, { n }));
+    std::string why;
+
+    for (const auto& c : cases) {
+        CkptWeight whole, w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, c.src, false, &whole, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, c.laid, false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks && !w.trivial);
+        int64_t cols = 0;
+        for (const auto& run : c.runs) cols += run.second;
+        REQUIRE_EQ(w.rows, whole.rows);
+        REQUIRE_EQ(w.cols, cols);
+        REQUIRE_EQ(w.col_runs.size(), c.runs.size());
+        REQUIRE_EQ(w.enc.n_planes, whole.enc.n_planes);
+
+        const PlaneRows wp = plane_rows_of(whole), lp = plane_rows_of(w);
+        int bad = 0;
+        for (int k = 0; k < w.enc.n_planes; ++k) {
+            const std::vector<uint8_t> want = cut_plane(whole, wp, k, c.runs);
+            REQUIRE_EQ(lp.plane[(size_t)k].size(), want.size());
+            bad += std::memcmp(lp.plane[(size_t)k].data(), want.data(), want.size()) != 0;
+        }
+        CHECK_EQ(bad, 0);
+
+        const std::vector<float> want = cut_values(whole, c.runs);
+        std::vector<float> got((size_t)(w.rows * w.cols));
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, w.rows, got.data(), &why), RAD_OK);
+        REQUIRE_EQ(got.size(), want.size());
+        CHECK_EQ(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)), 0);
+        check_planes_decode_by_definition(w);
+
+        for (int k = 0; k < w.enc.n_planes; ++k) {
+            std::vector<uint8_t> part((size_t)(2 * lp.row_bytes[(size_t)k]));
+            REQUIRE_EQ(ckpt_plane_rows(w, k, 1, 2, part.data(), &why), RAD_OK);
+            CHECK_EQ(std::memcmp(part.data(), lp.plane[(size_t)k].data() + lp.row_bytes[(size_t)k],
+                                 part.size()), 0);
+        }
+    }
+}
+
+/* A run that starts or ends inside a block is refused with the reason: a Q4_K block's super-scale
+ * covers 256 columns, so no cut at 128 keeps the two halves' scales. */
+TEST(column_runs_that_cut_a_gguf_block_are_refused) {
+    const GTensor q8 = k_blocks("q8", 8, 2, 512, 31), k4 = k_blocks("k4", 12, 2, 512, 32),
+                  k6 = k_blocks("k6", 14, 2, 512, 33);
+    const GTensor q5{ "q5", 13, { 512, 2 }, std::vector<uint8_t>(2 * 2 * 176, 0) };
+    const std::string path = fresh_dir() + "/m.gguf";
+    write_gguf(path, llama_kvs(15), { q8, k4, k6, q5 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+
+    Program prog;
+    auto runs = [&](const char* name, const char* src, const Runs& r) {
+        for (const auto& [c0, n] : r)
+            prog.name_map.push_back(ranged(name, RAD_MAP_COLRUNS, { src }, { (int)c0 }, { n }));
+    };
+    runs("k4.128", "k4", { { 256, 128 }, { 384, 128 }, { 0, 256 } });
+    runs("k6.128", "k6", { { 128, 128 }, { 0, 128 }, { 256, 256 } });
+    runs("q8.start", "q8", { { 16, 32 }, { 0, 16 } });
+    runs("q8.width", "q8", { { 0, 48 }, { 64, 448 } });
+    runs("q8.whole", "q8", { { 32, 32 }, { 0, 32 } });
+    runs("q5.runs", "q5", { { 256, 256 }, { 0, 256 } });
+    runs("q8.past", "q8", { { 480, 64 } });
+    std::string why;
+    CkptWeight w;
+
+    CHECK_EQ(ckpt_resolve(ck, prog, "k4.128", false, &w, &why), (int)RAD_E_UNSUPPORTED);
+    CHECK(has(why, "cut through q4_K blocks"));
+    CHECK_EQ(ckpt_resolve(ck, prog, "k6.128", false, &w, &why), (int)RAD_E_UNSUPPORTED);
+    CHECK(has(why, "cut through q6_K blocks"));
+    CHECK_EQ(ckpt_resolve(ck, prog, "q8.start", false, &w, &why), (int)RAD_E_UNSUPPORTED);
+    CHECK(has(why, "cut through q8_0 blocks"));
+    CHECK_EQ(ckpt_resolve(ck, prog, "q8.width", false, &w, &why), (int)RAD_E_UNSUPPORTED);
+    CHECK(has(why, "cut through q8_0 blocks"));
+    /* A Q8_0 block is 32 columns: runs of one block each are fine. */
+    CHECK_EQ(ckpt_resolve(ck, prog, "q8.whole", false, &w, &why), (int)RAD_OK);
+    CHECK_EQ(ckpt_resolve(ck, prog, "q5.runs", false, &w, &why), (int)RAD_E_UNSUPPORTED);
+    CHECK(has(why, "is a q5_K tensor; only Q8_0, Q4_K and Q6_K lay out by runs"));
+    CHECK_EQ(ckpt_resolve(ck, prog, "q8.past", false, &w, &why), (int)RAD_E_SHAPE);
+}
+
+/* A plain tensor needs no scales kept beside it: any columns of a bf16 move bit for bit. A scaled
+ * dtype and a run past the row are refused. */
+TEST(column_runs_lay_out_a_plain_tensor_bit_for_bit) {
+    const T w = bf16("w", { 3, 8 }, 0.0f);
+    const std::string dir = write_checkpoint({ w, fp8("f", { 2, 8 }) }, kConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+
+    Program prog;
+    prog.name_map.push_back(ranged("w.runs", RAD_MAP_COLRUNS, { "w", "w" }, { 4, 0 }, { 4, 4 }));
+    prog.name_map.push_back(ranged("w.sub", RAD_MAP_COLRUNS, { "w" }, { 2 }, { 3 }));
+    prog.name_map.push_back(ranged("w.past", RAD_MAP_COLRUNS, { "w" }, { 6 }, { 3 }));
+    prog.name_map.push_back(ranged("f.runs", RAD_MAP_COLRUNS, { "f" }, { 0 }, { 4 }));
+    std::string why;
+
+    CkptWeight lw;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "w.runs", false, &lw, &why), RAD_OK);
+    CHECK(lw.imported && !lw.trivial && !lw.ggml_blocks);
+    REQUIRE_EQ(lw.rows, (int64_t)3);
+    REQUIRE_EQ(lw.cols, (int64_t)8);
+    REQUIRE(rad_enc_is(&lw.enc, "plain"));
+    CHECK_EQ(lw.enc.plane[0].dtype, (uint32_t)RAD_BF16);
+    std::vector<uint8_t> bytes(3 * 8 * 2);
+    REQUIRE_EQ(ckpt_plane_rows(lw, 0, 0, 3, bytes.data(), &why), RAD_OK);
+    int bad = 0;
+    for (int r = 0; r < 3; ++r) {
+        bad += std::memcmp(&bytes[(size_t)(r * 16)], &w.bytes[(size_t)(r * 16 + 8)], 8) != 0;
+        bad += std::memcmp(&bytes[(size_t)(r * 16 + 8)], &w.bytes[(size_t)(r * 16)], 8) != 0;
+    }
+    CHECK_EQ(bad, 0);
+    std::vector<float> f(24);
+    REQUIRE_EQ(ckpt_rows_f32(lw, 0, 3, f.data(), &why), RAD_OK);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 8; ++c)
+            CHECK_EQ(f[(size_t)(r * 8 + c)], (float)((r * 8 + (c + 4) % 8) % 64));
+    std::vector<uint8_t> tail(16);
+    REQUIRE_EQ(ckpt_plane_rows(lw, 0, 2, 1, tail.data(), &why), RAD_OK);
+    CHECK_EQ(std::memcmp(tail.data(), &bytes[32], 16), 0);
+
+    /* Runs that cover part of the row. */
+    CkptWeight sub;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "w.sub", false, &sub, &why), RAD_OK);
+    REQUIRE_EQ(sub.cols, (int64_t)3);
+    std::vector<uint8_t> sb(3 * 3 * 2);
+    REQUIRE_EQ(ckpt_plane_rows(sub, 0, 0, 3, sb.data(), &why), RAD_OK);
+    for (int r = 0; r < 3; ++r)
+        CHECK_EQ(std::memcmp(&sb[(size_t)(r * 6)], &w.bytes[(size_t)(r * 16 + 4)], 6), 0);
+
+    CkptWeight refused;
+    CHECK_EQ(ckpt_resolve(ck, prog, "w.past", false, &refused, &why), (int)RAD_E_SHAPE);
+    CHECK_EQ(ckpt_resolve(ck, prog, "f.runs", false, &refused, &why), (int)RAD_E_UNSUPPORTED);
+    CHECK(has(why, "lays out by runs"));
+}
+
+/* A GGUF stores A = -exp(A_log), and RAD_MAP_NEGEXP gives the A_log back: log(-x) taken in double
+ * and rounded to f32, over the rows the pieces name, as plain f32 that rad-convert writes without a
+ * rule. */
+TEST(negexp_gives_the_log_of_the_negated_values) {
+    /* The first five are values whose f32 logf is an ulp off the double log rounded to f32, so a
+     * log taken in float cannot pass for the double one. */
+    std::vector<float> x = { -0.000124323939f, -0.000214998392f, -0.000385711843f,
+                             -0.000622218009f, -0.00153463916f };
+    for (size_t i = x.size(); i < 16; ++i) x.push_back(-(float)std::exp(-5.0 + 0.61 * (double)i));
+    const std::string path = fresh_dir() + "/m.gguf";
+    write_gguf(path, llama_kvs(15), { f32_vector("ssm_a", x) });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+
+    const int order[16] = { 3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12 };
+    Program prog;
+    for (int half = 0; half < 2; ++half) {
+        std::vector<int> idx;
+        for (int i = 0; i < 8; ++i) idx.push_back(order[half * 8 + i]);
+        prog.name_map.push_back(ranged("a_log", RAD_MAP_NEGEXP, std::vector<const char*>(8, "ssm_a"),
+                                       idx, std::vector<int64_t>(8, 1)));
+    }
+    std::string why;
+    CkptWeight w;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "a_log", false, &w, &why), RAD_OK);
+    CHECK(w.imported && !w.trivial && !w.ggml_blocks);
+    REQUIRE_EQ(w.rank, (uint32_t)1);
+    REQUIRE_EQ(w.shape[0], (int64_t)16);
+    REQUIRE_EQ(w.derived.size(), (size_t)16);
+    int off = 0;
+    for (int r = 0; r < 16; ++r) {
+        const float want = (float)std::log(-(double)x[(size_t)order[r]]);
+        off += std::memcmp(&w.derived[(size_t)r], &want, 4) != 0;
+    }
+    CHECK_EQ(off, 0);
+
+    REQUIRE(rad_enc_is(&w.enc, "plain"));
+    REQUIRE_EQ(w.enc.n_planes, 1);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F32);
+    std::vector<float> plane(16), f(16);
+    REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 1, plane.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_OK);
+    CHECK_EQ(std::memcmp(plane.data(), w.derived.data(), 16 * sizeof(float)), 0);
+    CHECK_EQ(std::memcmp(f.data(), w.derived.data(), 16 * sizeof(float)), 0);
+
+    /* An import rule has nothing to re-express in a plain weight and declines it. */
+    CHECK_EQ(ckpt_import_form(&w, ImportForm{}, &why), (int)RAD_E_UNSUPPORTED);
+}
+
+/* A value with no logarithm of its negation is refused with the element named: zero, a positive,
+ * NaN and minus infinity. So is a source that is not a float tensor. */
+TEST(negexp_refuses_a_value_that_is_not_finite_and_negative) {
+    const float nan = std::nanf(""), inf = INFINITY;
+    const std::string path = fresh_dir() + "/m.gguf";
+    write_gguf(path, llama_kvs(15), {
+        f32_vector("zero", { -1.0f, -0.0f, -2.0f }), f32_vector("pos", { -1.0f, -2.0f, 0.5f }),
+        f32_vector("nan", { -1.0f, nan, -2.0f }), f32_vector("ninf", { -inf, -1.0f, -2.0f }),
+        k_blocks("q8", 8, 2, 64, 41) });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    for (const char* n : { "zero", "pos", "nan", "ninf" })
+        prog.name_map.push_back(ranged(n, RAD_MAP_NEGEXP, { n }, { 0 }, { 3 }));
+    prog.name_map.push_back(ranged("q8.neg", RAD_MAP_NEGEXP, { "q8" }, { 0 }, { 2 }));
+    std::string why;
+    CkptWeight w;
+    const struct { const char* name; const char* at; } bad[] = {
+        { "zero", "element 1" }, { "pos", "element 2" }, { "nan", "element 1" },
+        { "ninf", "element 0" } };
+    for (const auto& b : bad) {
+        CHECK_EQ(ckpt_resolve(ck, prog, b.name, false, &w, &why), (int)RAD_E_FORMAT);
+        CHECK(has(why, b.at));
+        CHECK(has(why, "log(-x)"));
+    }
+    CHECK_EQ(ckpt_resolve(ck, prog, "q8.neg", false, &w, &why), (int)RAD_E_UNSUPPORTED);
 }
 
 /* A release split into single files merges them under their own names; a name two files share

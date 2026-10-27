@@ -1032,6 +1032,33 @@ TEST(a_transformed_or_rotated_weight_is_not_a_site) {
     CHECK(has(lora::explain_module(b.program(), t, "model.layers.0.self_attn.q_proj"), "perm"));
 }
 
+/* A weight a GGUF's column runs lay out or a name map derives is not the checkpoint tensor the
+ * adapter's matrices were trained against: a target on it is refused for its own reason, not as a
+ * stacked tensor. */
+TEST(a_weight_laid_out_by_runs_or_derived_takes_no_adapter) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    for (const int mode : { (int)RAD_MAP_COLRUNS, (int)RAD_MAP_NEGEXP }) {
+        Builder b(empty_registry(), meta, ctx);
+        RadNameMap m = AR::map_base("blk.0.attn_o.weight", mode);
+        m.n_src = 1;
+        m.src[0] = "model.layers.0.self_attn.o_proj.weight";
+        m.src_index[0] = 0;
+        m.src_rows[0] = 256;
+        REQUIRE_EQ(rad_decl_name_map(&b, &m), RAD_OK);
+        RadWeightDecl d{};
+        d.dtype = RAD_BF16; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        const rad_weight w = rad_decl_weight(&b, "blk.0.attn_o.weight", &d);
+        REQUIRE(w != 0);
+        push_op(b, gemm_op("gemm_nt", 128, 256, "bf16", 1, 64, { w }, { 1 }, false));
+        std::vector<lora::Site> s;
+        std::string err;
+        CHECK_EQ(lora::build_sites(b.program(), { "o_proj" }, 16, &s, &err), (int)RAD_E_UNSUPPORTED);
+        CHECK(has(err, "which a LoRA adapter cannot target"));
+    }
+}
+
 /* Adapters serve the token steps of a model that writes logits, or a generator that names its
  * adapter keys: declare refuses a generator that names none, an embedding model and a program with
  * no logits by name, and lets a text model through. */

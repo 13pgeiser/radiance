@@ -489,7 +489,13 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
     std::vector<std::string> piece;
     const bool alternatives = maps->size() == 1 && (*maps)[0]->mode == RAD_MAP_COPY &&
                               (*maps)[0]->n_src > 1;
-    for (const RadNameMap* m : *maps)
+    for (const RadNameMap* m : *maps) {
+        if (m->mode == RAD_MAP_COLRUNS || m->mode == RAD_MAP_NEGEXP)
+            return fail(err, RAD_E_UNSUPPORTED,
+                        fmt("weight '%s' is %s '%s' at convert, which a LoRA adapter cannot "
+                            "target", W.name.c_str(),
+                            m->mode == RAD_MAP_COLRUNS ? "column runs of" : "log(-x) of",
+                            m->src[0] ? m->src[0] : ""));
         for (int k = 0; k < m->n_src && k < 8; ++k) {
             const bool rows = m->mode == RAD_MAP_ROWS;
             if (!rows && m->src_index[k] >= 0)
@@ -500,6 +506,7 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
             srcs.push_back(m->src[k] ? m->src[k] : "");
             piece.push_back(rows ? fmt("@%d+%lld", m->src_index[k], (long long)m->src_rows[k]) : "");
         }
+    }
     if (alternatives) {
         /* COPY with alternatives: the first one the container holds is the weight, and which one
          * that is is not recorded. Usable only when exactly one alternative is targeted. */

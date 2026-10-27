@@ -580,7 +580,8 @@ int rad_op_declared(RadBuilder* b, const char* op);
  * convert-time fusions (q/k/v into one qkv, gate and up into gate_up). It is the only component
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
-       RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7 };
+       RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
+       RAD_MAP_NEGEXP = 8, RAD_MAP_COLRUNS = 9 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -595,9 +596,11 @@ typedef struct RadNameMap {
      * out of the declared name. */
     int         src_index[8];
 
-    /* RAD_MAP_ROWS only: piece i is rows [src_index[i], src_index[i] + src_rows[i]) of the 2-D (or
-     * higher, rows along dim 0) tensor src[i]; the pieces join along dim 0. RAD_MAP_COLS: columns
-     * [src_index[0], src_index[0] + src_rows[0]) of src[0]'s last dimension. */
+    /* RAD_MAP_ROWS and RAD_MAP_NEGEXP: piece i is rows [src_index[i], src_index[i] + src_rows[i])
+     * of the tensor src[i], rows along dim 0 (elements of a vector); the pieces join along dim 0.
+     * RAD_MAP_COLS: columns [src_index[0], src_index[0] + src_rows[0]) of src[0]'s last dimension.
+     * RAD_MAP_COLRUNS: piece i is columns [src_index[i], src_index[i] + src_rows[i]) of the one
+     * tensor every src[i] names; the pieces join along the last dimension. */
     int64_t     src_rows[8];
 } RadNameMap;
 
@@ -622,6 +625,21 @@ typedef struct RadNameMap {
  * RAD_MAP_COLS keeps one column range of src[0] (see src_rows): a linear whose input carries
  * channels the runtime never feeds (Cosmos's padding-mask channel, always zero) is read over the
  * columns it is fed.
+ *
+ * RAD_MAP_NEGEXP is ROWS with each element x replaced by log(-x), computed in double and rounded
+ * to f32: the A_log of a state-space layer, which a GGUF stores as A = -exp(A_log). Every element
+ * must be finite and negative, or convert is refused. Successive NEGEXP maps for one name extend
+ * it, as ROWS maps do. The result is a plain f32 weight, written as computed; it can differ from
+ * the original A_log by an ulp or two.
+ *
+ * RAD_MAP_COLRUNS lays out column runs of one tensor in the order the maps give them: the
+ * columns of an output projection whose input heads a GGUF keeps in another order. Nothing is
+ * rounded. An f32, f16, bf16 or integer weight moves any columns; a GGUF Q8_0, Q4_K or Q6_K tensor
+ * moves whole blocks, so a run that cuts one (a 128-column run of a Q4_K tensor, whose block is
+ * 256) is refused, since the block's super-scale covers both sides of the cut. FP8 is refused, its
+ * scale plane being cut too. Successive COLRUNS maps for one name extend it, as ROWS maps do.
+ *
+ * A LoRA adapter cannot target a weight laid out by NEGEXP or COLRUNS.
  *
  * RAD_MAP_TRANSPOSE swaps the last two dimensions of src[0] in each leading slice, [.., a, b] to
  * [.., b, a]: a linear a checkpoint keeps as (in, out), where the GEMMs read (out, in).
