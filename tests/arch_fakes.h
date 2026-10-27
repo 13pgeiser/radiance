@@ -70,6 +70,10 @@ struct RecMap {
     int                      mode = 0;
     std::vector<std::string> src;
     int                      concat_dim = 0;
+    /* Each source's RadNameMap::src_index and src_rows: a piece's first row (or column) and
+     * width. Kept out of graph_hash, so its pinned fingerprints stay as they are. */
+    std::vector<int>         src_index;
+    std::vector<int64_t>     src_rows;
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
                   bool dense = false; };
@@ -268,7 +272,11 @@ extern "C" int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
     r.declared   = m->declared;
     r.mode       = m->mode;
     r.concat_dim = m->concat_dim;
-    for (int i = 0; i < m->n_src; ++i) r.src.push_back(m->src[i]);
+    for (int i = 0; i < m->n_src; ++i) {
+        r.src.push_back(m->src[i]);
+        r.src_index.push_back(m->src_index[i]);
+        r.src_rows.push_back(m->src_rows[i]);
+    }
     b->maps.push_back(r);
     return RAD_OK;
 }

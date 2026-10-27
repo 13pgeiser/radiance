@@ -573,6 +573,40 @@ inline int map_concat_shards(RadBuilder* b, const char* declared, const char* pr
     return RAD_OK;
 }
 
+/* Pieces laid out under one name in the order given: row ranges joined along dim 0
+ * (RAD_MAP_ROWS, RAD_MAP_NEGEXP), or column runs of one tensor joined along its last dimension
+ * (RAD_MAP_COLRUNS), where a piece's `first` and `rows` are its first column and width. As
+ * map_concat_shards does for sources, it emits ceil(n/8) maps, which the core extends in call
+ * order, so a permutation of 48 heads is one name. */
+inline int map_pieces(RadBuilder* b, const char* declared, int mode,
+                      const std::vector<RowPiece>& pieces) {
+    if (pieces.empty() ||
+        (mode != RAD_MAP_ROWS && mode != RAD_MAP_NEGEXP && mode != RAD_MAP_COLRUNS))
+        return RAD_E_INVAL;
+    for (size_t i = 0; i < pieces.size(); i += 8) {
+        RadNameMap m = map_base(declared, mode);
+        for (size_t k = i; k < pieces.size() && k < i + 8; ++k) {
+            m.src[m.n_src]       = pieces[k].src;
+            m.src_index[m.n_src] = pieces[k].first;
+            m.src_rows[m.n_src]  = pieces[k].rows;
+            ++m.n_src;
+        }
+        const int rc = rad_decl_name_map(b, &m);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
+/* Where llama.cpp's GGUF conversion puts value head `j` of a delta net with `hk` key heads and
+ * `hv` value heads. The checkpoint groups each key head's r = hv / hk value heads; the conversion
+ * tiles them, so ggml can broadcast the key heads by repetition: head j goes to
+ * (j % r) * hk + j / r. With hk == hv it stays at j. No GGUF key records this; it is the
+ * converter's convention, undone at conversion by the maps built with this. */
+inline int64_t gguf_v_head(int64_t j, int64_t hk, int64_t hv) {
+    const int64_t r = hv / hk;
+    return (j % r) * hk + j / r;
+}
+
 /* ================================================================== buffer liveness */
 /* States an op's buffer read and write sets. Weight operands are named at declare but buffer
  * operands are not, and a transient with no declared use must be assumed live for the whole
@@ -1038,6 +1072,41 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.n_vocab   = shard_extent(g.n_vocab_all, g.world, g.rank);
     g.vocab_off = shard_begin (g.n_vocab_all, g.world, g.rank);
     if (g.n_vocab <= 0) return RAD_E_INVAL;
+    return RAD_OK;
+}
+
+/* M-RoPE from a GGUF header, after geom_from: llama.cpp writes the sections under `key`
+ * (`qwen35.rope.dimension_sections`) padded with zeros to four, which rad-convert spells
+ * "11,11,10,0", and the architecture rather than a key fixes the `mode`. The rope ops take the
+ * sections as a checkpoint config gives them, "11 11 10", and refuse a zero, so the trailing zeros
+ * are dropped; a zero before a section is refused, since dropping it would hand the later
+ * sections to other position components. A container that states M-RoPE as a checkpoint config
+ * does (g.rope_mc) keeps it, and one without the key keeps one-component NeoX. */
+inline int mrope_from_gguf(Geom& g, const RadModelMeta* m, const char* key, const char* mode) {
+    if (g.rope_mc) return RAD_OK;
+    const char* v = rad_meta_gets(m, key, nullptr);
+    if (!v || !*v) return RAD_OK;
+    std::string sec;
+    bool zero = false, bad = !mode || std::strlen(mode) >= sizeof g.rope_mode;
+    for (const char* p = v; *p && !bad;) {
+        char* end = nullptr;
+        const long long x = std::strtoll(p, &end, 10);
+        if (end == p || x < 0 || (x > 0 && zero) || (*end && *end != ',')) {
+            bad = true;
+            break;
+        }
+        if (x == 0) zero = true;
+        else sec += (sec.empty() ? "" : " ") + std::to_string(x);
+        p = *end ? end + 1 : end;
+    }
+    if (bad || sec.empty() || sec.size() >= sizeof g.rope_sections) {
+        fprintf(stderr, "radiance: '%s' is \"%s\"; M-RoPE takes positive sections, followed only "
+                        "by the zeros GGUF pads them with\n", key, v);
+        return RAD_E_INVAL;
+    }
+    g.rope_mc = true;
+    std::snprintf(g.rope_mode, sizeof g.rope_mode, "%s", mode);
+    std::snprintf(g.rope_sections, sizeof g.rope_sections, "%s", sec.c_str());
     return RAD_OK;
 }
 

@@ -7793,6 +7793,339 @@ TEST(qwen35_fp8_int4_steps_lint_clean_with_its_mtp_head) {
     lint_qwen35_fp8_family(qwen35_fp8_int4_declare, qwen35_fp8::step, mk.meta(), 3, false, 0);
 }
 
+namespace {
+
+/* The planes rad-convert imports a GGUF's Q8_0, Q4_K and Q6_K tensors as, written out as
+ * libquant's encoding_of gives them (lq_ggml.cpp). */
+RadEncoding ggml_q8_0() { return rad_enc_affine(RAD_I8, RAD_F16, 1, 32); }
+RadEncoding ggml_q4_k() {
+    RadEncoding e = rad_enc_affine(RAD_U4, RAD_U6, 1, 32);
+    rad_enc_add_plane(&e, "scale.1", RAD_F16, 1, 256);
+    rad_enc_add_plane(&e, "min", RAD_U6, 1, 32);
+    rad_enc_add_plane(&e, "min.1", RAD_F16, 1, 256);
+    return e;
+}
+RadEncoding ggml_q6_k() {
+    RadEncoding e = rad_enc_affine(RAD_I6, RAD_I8, 1, 16);
+    rad_enc_add_plane(&e, "scale.1", RAD_F16, 1, 256);
+    return e;
+}
+
+/* Every trunk linear of a qwen35 container converted from a GGUF, in the mix llama.cpp's Qwen3.5
+ * GGUFs carry: Q8_0 for the attention and delta-net projections, Q6_K for the attention output,
+ * Q4_K for the feed-forward. */
+void gguf_trunk_encs(RadBuilder* b) {
+    b->encs.clear();
+    for (const char* k : { "attn_qg.weight", "attn_k.weight", "attn_v.weight", "ssm_inz.weight",
+                           "ssm_out.weight" })
+        b->encs.emplace_back(k, ggml_q8_0());
+    b->encs.emplace_back("attn_output.weight", ggml_q6_k());
+    b->encs.emplace_back("ffn_gate_up.weight", ggml_q4_k());
+    b->encs.emplace_back("ffn_down.weight", ggml_q4_k());
+}
+
+int qwen35_fp8_gguf_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {
+    gguf_trunk_encs(b);
+    return qwen35_fp8::declare(b, m, c);
+}
+
+/* A name's map pieces in call order, (source, first row or column, width), each map in `mode`. */
+struct MapPiece {
+    std::string src;
+    int64_t     first = 0, width = 0;
+    bool operator==(const MapPiece& o) const {
+        return src == o.src && first == o.first && width == o.width;
+    }
+};
+std::vector<MapPiece> pieces_of(const RadBuilder& b, const std::string& declared, int mode) {
+    std::vector<MapPiece> v;
+    for (const RecMap& m : b.maps) {
+        if (m.declared != declared) continue;
+        CHECK_EQ(m.mode, mode);
+        for (size_t i = 0; i < m.src.size(); ++i)
+            v.push_back({ m.src[i], m.src_index[i], m.src_rows[i] });
+    }
+    return v;
+}
+bool same_pieces(const std::vector<MapPiece>& got, const std::vector<MapPiece>& want,
+                 const char* what) {
+    if (got == want) return true;
+    fprintf(stderr, "    %s: %zu pieces, want %zu\n", what, got.size(), want.size());
+    for (size_t i = 0; i < got.size() && i < want.size(); ++i)
+        if (!(got[i] == want[i])) {
+            fprintf(stderr, "    piece %zu: %s @%lld+%lld, want %s @%lld+%lld\n", i,
+                    got[i].src.c_str(), (long long)got[i].first, (long long)got[i].width,
+                    want[i].src.c_str(), (long long)want[i].first, (long long)want[i].width);
+            break;
+        }
+    return false;
+}
+
+}  /* namespace */
+
+/* A GGUF container's linears are read by the ggml GEMMs (the libref arm of gemm_nt_q, docs/OPS.md)
+ * over an f16 copy of their input's bf16 plane, cast at every row the GEMM takes: `b` is the codes,
+ * `b_scale` the scale planes in the operand's order, the group the first scale level's. No linear
+ * keeps an fp8 GEMM, the gated fold (an fp8a8 tile) is not declared over a Q4_K gate_up, the silu
+ * product's bf16 plane is written for the down projection that reads it, and a step past the
+ * 4-bit weight's int8 band still casts. One rank only: two are refused. */
+TEST(qwen35_fp8_reads_a_gguf_container_with_the_ggml_gemms) {
+    MetaKV mk = q35fp8_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(qwen35_fp8_gguf_declare(&b, mk.meta(), &ctx), RAD_OK);
+    std::map<std::string, int> gemms;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "gemm_nt_q") continue;
+        const std::string dt = pstr(&o, "dtype");
+        ++gemms[dt];
+        const RecParam* m = param(&o, "M");
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->ival, 1LL);
+        CHECK_EQ(m->ihi, 256LL);
+        const int64_t N = pint(&o, "N"), K = pint(&o, "K");
+        REQUIRE_EQ(o.w.size(), (size_t)2);
+        const RadWeightDecl& codes = b.weights[o.w[0] - 1].d;
+        const RadWeightDecl& sc = b.weights[o.w[1] - 1].d;
+        CHECK_EQ(std::string(codes.planes), std::string("codes"));
+        CHECK_EQ(codes.shape[0], N);
+        CHECK_EQ(codes.shape[1], K);
+        CHECK_EQ(sc.shape[0], N);
+        if (dt == "q8_0a16") {
+            CHECK_EQ(pint(&o, "group"), 32);
+            CHECK_EQ(codes.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(std::string(sc.planes), std::string("scale"));
+            CHECK_EQ(sc.dtype, (uint32_t)RAD_F16);
+            CHECK_EQ(sc.shape[1], K / 32);
+        } else if (dt == "q4_ka16") {
+            CHECK_EQ(pint(&o, "group"), 32);
+            CHECK_EQ(codes.dtype, (uint32_t)RAD_U4);
+            CHECK_EQ(std::string(sc.planes), std::string("scale,scale.1,min,min.1"));
+            CHECK_EQ(sc.dtype, (uint32_t)RAD_U6);
+            CHECK_EQ(sc.shape[1], K);
+        } else if (dt == "q6_ka16") {
+            CHECK_EQ(pint(&o, "group"), 16);
+            CHECK_EQ(codes.dtype, (uint32_t)RAD_I6);
+            CHECK_EQ(std::string(sc.planes), std::string("scale,scale.1"));
+            CHECK_EQ(sc.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(sc.shape[1], K);
+        }
+        /* It reads its own f16 copy only, which one cast writes over all of its rows. */
+        REQUIRE_EQ(o.reads.size(), (size_t)1);
+        const RecBuf& a16 = b.bufs[o.reads[0] - 1];
+        CHECK_EQ(a16.d.dtype, (uint32_t)RAD_F16);
+        CHECK_EQ(a16.d.shape[0], 256);
+        CHECK_EQ(a16.d.shape[1], K);
+        int casts = 0;
+        for (const RecOp& c : b.ops)
+            if (c.op == "cast" && in(c.writes, o.reads[0])) {
+                ++casts;
+                CHECK_EQ(pstr(&c, "from"), std::string("bf16"));
+                CHECK_EQ(pstr(&c, "to"), std::string("f16"));
+                CHECK_EQ(param(&c, "M")->ihi, 256LL);
+                CHECK_EQ(pint(&c, "n"), K);
+            }
+        CHECK_EQ(casts, 1);
+    }
+    /* q|gate, k, v for 2 attention layers and qkv|z, out for 6 delta-net layers at Q8_0; gate_up
+     * and down for 8 feed-forwards at Q4_K; the 2 attention outputs at Q6_K. */
+    CHECK_EQ(gemms["q8_0a16"], 18);
+    CHECK_EQ(gemms["q4_ka16"], 16);
+    CHECK_EQ(gemms["q6_ka16"], 2);
+    CHECK_EQ(gemms.size(), (size_t)3);
+    CHECK_EQ(count_op(b, "gemm_nt_q_gated"), 0);
+    const rad_buf ffn = (rad_buf)buf_named(b, "ffn");
+    REQUIRE(ffn != 0);
+    CHECK_EQ(count_op(b, "gated_quant_fp8"), 8);
+    for (const RecOp& o : b.ops)
+        if (o.op == "gated_quant_fp8") CHECK(in(o.writes, ffn));
+
+    for (const auto& k :
+         { kit(b, { 1, 1, 1, 1 }, {}), kit(b, {}, { 100 }), kit(b, { 1, 1 }, { 6 }) }) {
+        const auto v = run_passes(b, qwen35_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 36);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8g"), 0);
+    }
+
+    RadBuilder b2;
+    RadBuildCtx two = build_ctx(0, 2);
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = qwen35_fp8_gguf_declare(&b2, mk.meta(), &two); });
+    CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+    CHECK(err.find("GGUF weight, which is served at one rank") != std::string::npos);
+}
+
+/* A delta net from a GGUF (Src::gguf_k, gguf_v) at Qwen3.8-27B's 16 key and 48 value heads of 128.
+ * llama.cpp tiled the value heads, head j at (j % 3) * 16 + j / 3; the name maps put them back in
+ * the checkpoint's order: row pieces of [q|k|v]|z, a|b, the convolution and dt_bias, column runs
+ * of the out projection, NEGEXP pieces of A_log. No linear maps its weight a second time. a|b is
+ * a Q8_0 linear writing the same bf16 `ab`, the convolution is declared at the container's f32,
+ * and the block's steps lint clean. */
+TEST(a_gguf_delta_net_puts_the_value_heads_back_in_the_checkpoints_order) {
+    using namespace rad::arch;
+    MetaKV mk = q35fp8_meta();
+    RadBuildCtx ctx = build_ctx();
+    Geom g{};
+    CHECK_OK(geom_from(g, mk.meta(), &ctx, "bf16", RAD_BF16));
+    GdnFP8::Config gc{};
+    gc.n_head_k = 16; gc.head_k = 128; gc.n_head_v = 48; gc.head_v = 128; gc.conv_width = 4;
+    const int64_t T = g.max_tok, E = g.n_embd, conv = gc.conv_dim(), vd = gc.v_dim();
+
+    RadBuilder b;
+    b.encs = { { "ssm_inz.weight", ggml_q8_0() }, { "ssm_ab.weight", ggml_q8_0() },
+               { "ssm_out.weight", ggml_q8_0() }, { "ssm_conv1d.weight", rad_enc_plain(RAD_F32) } };
+    Names nm("");
+    RadKVGroupDecl sd{};
+    sd.kind = RAD_KV_LINEAR; sd.dtype = RAD_F32; sd.n_head_kv = gc.n_head_v;
+    sd.state_dim[0] = gc.head_v; sd.state_dim[1] = gc.head_k;
+    const rad_kvgroup st = rad_decl_kv_group(&b, "kv_gdn_state", &sd);
+    RadKVGroupDecl cd{};
+    cd.kind = RAD_KV_CONV; cd.dtype = RAD_BF16; cd.n_head_kv = 2 * gc.n_head_k + gc.n_head_v;
+    cd.head_dim = gc.head_k; cd.conv_width = gc.conv_width;
+    const rad_kvgroup cv = rad_decl_kv_group(&b, "kv_gdn_conv", &cd);
+    CHECK_OK(rad_bind_layer_kv(&b, 0, st));
+    CHECK_OK(rad_bind_layer_kv(&b, 0, cv));
+
+    GdnFP8::Wire w{};
+    w.x = decl_b(&b, "x", RAD_BF16, {T, E});
+    w.h.x = decl_b(&b, "h", RAD_BF16, {T, E});
+    CHECK_OK(w.h.declare_qs(&b, nm, g, "h", E));
+    w.in.x = decl_b(&b, "gdn_in", RAD_BF16, {T, conv + vd});
+    CHECK_OK(w.in.declare_qs(&b, nm, g, "gdn_in", conv + vd));
+    w.ab = decl_b(&b, "gdn_ab", RAD_BF16, {T, gc.ab_dim()});
+    w.q = decl_b(&b, "gdn_q", RAD_BF16, {T, gc.n_head_k, gc.head_k});
+    w.k = decl_b(&b, "gdn_k", RAD_BF16, {T, gc.n_head_k, gc.head_k});
+    w.v = decl_b(&b, "gdn_v", RAD_BF16, {T, gc.n_head_v, gc.head_v});
+    w.gdec = decl_b(&b, "gdn_g", RAD_F32, {T, gc.n_head_v});
+    w.beta = decl_b(&b, "gdn_beta", RAD_F32, {T, gc.n_head_v});
+    w.kkt = decl_b(&b, "gdn_kkt", RAD_BF16, {T, gc.n_head_v, gc.chunk});
+    w.o.x = decl_b(&b, "gdn_o", RAD_BF16, {T, gc.n_head_v, gc.head_v});
+    CHECK_OK(w.o.declare_qs(&b, nm, g, "gdn_o", vd));
+    const rad_op init = rw(&b, RAD_OP(&b, "fill",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                        RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
+                             RAD_NOWEIGHTS),
+                         {}, {w.x});
+
+    const std::string qkv = "blk.0.attn_qkv.weight", gate = "blk.0.attn_gate.weight",
+                      alpha = "blk.0.ssm_alpha.weight", beta = "blk.0.ssm_beta.weight",
+                      cw = "blk.0.ssm_conv1d.weight", a = "blk.0.ssm_a",
+                      dtb = "blk.0.ssm_dt.bias", out = "blk.0.ssm_out.weight";
+    GdnFP8::Src s{};
+    s.norm = "blk.0.attn_norm.weight";
+    s.in_qkv = qkv.c_str(); s.in_z = gate.c_str(); s.in_a = alpha.c_str(); s.in_b = beta.c_str();
+    s.conv1d = cw.c_str(); s.a_log = a.c_str(); s.dt_bias = dtb.c_str();
+    s.out_norm = "blk.0.ssm_norm.weight"; s.out = out.c_str();
+    s.gguf_k = 16;
+    s.gguf_v = 48;
+    GdnFP8 gdn;
+    REQUIRE_EQ(gdn.declare(&b, nm, g, gc, 0, st, cv, w, s), RAD_OK);
+
+    auto tiled = [](int64_t j) { return (j % 3) * 16 + j / 3; };
+    std::set<int64_t> heads;
+    for (int64_t j = 0; j < 48; ++j) heads.insert(tiled(j));
+    REQUIRE(heads.size() == 48 && *heads.rbegin() == 47);
+    std::vector<MapPiece> inz = { { qkv, 0, 4096 } }, ab, cvp = { { cw, 0, 4096 } }, alog, dt, cols;
+    for (int64_t j = 0; j < 48; ++j) {
+        inz.push_back({ qkv, 4096 + 128 * tiled(j), 128 });
+        cvp.push_back({ cw, 4096 + 128 * tiled(j), 128 });
+        alog.push_back({ a, tiled(j), 1 });
+        dt.push_back({ dtb, tiled(j), 1 });
+        cols.push_back({ out, 128 * tiled(j), 128 });
+    }
+    for (int64_t j = 0; j < 48; ++j) inz.push_back({ gate, 128 * tiled(j), 128 });
+    for (const std::string* t : { &alpha, &beta })
+        for (int64_t j = 0; j < 48; ++j) ab.push_back({ *t, tiled(j), 1 });
+    const auto got_inz = pieces_of(b, "blk.0.ssm_inz.weight", RAD_MAP_ROWS);
+    CHECK(same_pieces(got_inz, inz, "ssm_inz"));
+    CHECK(same_pieces(pieces_of(b, "blk.0.ssm_ab.weight", RAD_MAP_ROWS), ab, "ssm_ab"));
+    CHECK(same_pieces(pieces_of(b, "blk.0.ssm_conv1d.weight", RAD_MAP_ROWS), cvp, "ssm_conv1d"));
+    CHECK(same_pieces(pieces_of(b, "blk.0.ssm_a_log", RAD_MAP_NEGEXP), alog, "ssm_a_log"));
+    CHECK(same_pieces(pieces_of(b, "blk.0.ssm_dt.bias", RAD_MAP_ROWS), dt, "ssm_dt.bias"));
+    const auto got_cols = pieces_of(b, "blk.0.ssm_out.weight", RAD_MAP_COLRUNS);
+    CHECK(same_pieces(got_cols, cols, "ssm_out"));
+    /* Value head 1 of the checkpoint is head 16 of the GGUF: row 4096 + 16 * 128 of attn_qkv and
+     * column 16 * 128 of ssm_out. */
+    REQUIRE(got_inz.size() == 97 && got_cols.size() == 48);
+    CHECK_EQ(got_inz[2].first, (int64_t)6144);
+    CHECK_EQ(got_cols[1].first, (int64_t)2048);
+    const RecMap* norm = find_map(b, "blk.0.ssm_norm.weight");
+    REQUIRE(norm != nullptr);
+    CHECK_EQ(norm->mode, (int)RAD_MAP_COPY);
+
+    CHECK(gdn.gguf);
+    CHECK(gdn.w_ab == 0 && gdn.op_ab == 0);
+    CHECK_EQ(count_op(b, "gemm_nt"), 0);
+    REQUIRE(gdn.ab.ggml != nullptr && gdn.in.ggml != nullptr && gdn.out.ggml != nullptr);
+    const RecOp* abm = b.op_of(gdn.ab.op);
+    REQUIRE(abm != nullptr);
+    CHECK_EQ(pstr(abm, "dtype"), std::string("q8_0a16"));
+    CHECK_EQ(pint(abm, "N"), 96);
+    CHECK_EQ(pint(abm, "K"), E);
+    CHECK(in(abm->writes, w.ab));
+    const RecWeight* abw = find_w(b, "blk.0.ssm_ab.weight");
+    REQUIRE(abw != nullptr);
+    CHECK_EQ(abw->d.dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(abw->d.n_row_parts, 2);
+    CHECK_EQ(abw->d.row_parts[0], 48);
+    const RecWeight* cvw = find_w(b, "blk.0.ssm_conv1d.weight");
+    REQUIRE(cvw != nullptr);
+    CHECK_EQ(cvw->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(cvw->d.shape[0], conv);
+
+    for (const auto& k : { kit(b, { 1, 1 }, {}), kit(b, {}, { 100 }), kit(b, { 1, 1 }, { 6 }) }) {
+        RadCtx run{};
+        run.b = &b;
+        run.batch = &k->b;
+        RAD_ISSUE(&run, init, brows(w.x, k->b.n_tok));
+        gdn.step(&run, &k->b);
+        CHECK(run.step_fail.empty());
+        CHECK_LINT(b, &run);
+        int cast = -1, gemm = -1;
+        for (size_t i = 0; i < run.issues.size(); ++i) {
+            if (run.issues[i].op == gdn.ab.op_ggml_cast) cast = (int)i;
+            if (run.issues[i].op == gdn.ab.op) gemm = (int)i;
+        }
+        CHECK(cast >= 0 && gemm > cast);
+        CHECK_EQ(run.issues[(size_t)gemm].n, k->b.n_tok);
+    }
+}
+
+/* llama.cpp's M-RoPE sections, "11,11,10,0" as rad-convert spells a small GGUF array, become the
+ * rope ops' "11 11 10" at the mode the caller names; a zero before a section is refused, and a
+ * container that states M-RoPE as a checkpoint config does keeps it. */
+TEST(mrope_from_gguf_reads_llama_cpps_sections_as_the_rope_ops_do) {
+    using namespace rad::arch;
+    MetaKV mk(qwen35_meta());
+    mk.set("qwen35.rope.dimension_sections", "11,11,10,0");
+    Geom g{};
+    CHECK_OK(mrope_from_gguf(g, mk.meta(), "qwen35.rope.dimension_sections", "imrope"));
+    CHECK(g.rope_mc);
+    CHECK_EQ(std::string(g.rope_mode), std::string("imrope"));
+    CHECK_EQ(std::string(g.rope_sections), std::string("11 11 10"));
+
+    Geom none{};
+    CHECK_OK(mrope_from_gguf(none, mk.meta(), "qwen35.rope.no_such_key", "imrope"));
+    CHECK(!none.rope_mc);
+
+    Geom hf{};
+    hf.rope_mc = true;
+    std::snprintf(hf.rope_sections, sizeof hf.rope_sections, "%s", "16 24 24");
+    CHECK_OK(mrope_from_gguf(hf, mk.meta(), "qwen35.rope.dimension_sections", "imrope"));
+    CHECK_EQ(std::string(hf.rope_sections), std::string("16 24 24"));
+
+    for (const char* bad : { "11,0,10,0", "11,x,10", "[12 values]" }) {
+        mk.set("qwen35.rope.dimension_sections", bad);
+        Geom r{};
+        int rc = RAD_OK;
+        stderr_of([&] { rc = mrope_from_gguf(r, mk.meta(), "qwen35.rope.dimension_sections",
+                                             "imrope"); });
+        CHECK_EQ(rc, (int)RAD_E_INVAL);
+        CHECK(!r.rope_mc);
+    }
+}
+
 /* The head is a serial drafter at the deployment's depth, declared after the trunk's lm_head:
  * the planner reads declaration order as liveness, and the head's passes run after the trunk. */
 TEST(qwen35_fp8_declares_its_mtp_head_after_the_trunk) {

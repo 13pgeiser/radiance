@@ -706,6 +706,8 @@ struct RowParts {
     }
 };
 
+struct GgmlForm;   /* linear_ggml_form */
+
 /* ================================================================== one block-scaled linear */
 struct LinearFP8 {
     rad_weight w = 0, ws = 0;
@@ -754,6 +756,12 @@ struct LinearFP8 {
     bool       w4 = false;
     int64_t    w4_split = 0;
     rad_buf    a8q = 0, a8s = 0;
+    /* A GGUF weight (linear_ggml_form): llama.cpp's Q8_0, Q4_K or Q6_K planes, read by `gemm_nt_q`
+     * at the form's dtype over `ggml_a16`, this linear's f16 copy of the input's bf16 plane, which
+     * `op_ggml_cast` makes at every M. Read from the weight's encoding. */
+    const GgmlForm* ggml = nullptr;
+    rad_buf    ggml_a16 = 0;
+    rad_op     op_ggml_cast = 0;
     /* Prefill band for z-lab's int4 and the int5: above `rot_split` rows the f16 skinny kernel is
      * bound by the slow f16 matrix instruction, so a second chain runs: the same rotation to int8
      * with a scale per (row, 128) into `rot_q2`/`rot_s2`, then the int8 tiled GEMM (`w4a8i8_asym` /
@@ -975,22 +983,74 @@ inline bool linear_is_paro_w5(const RadEncoding& e) {
            zp->dtype == RAD_U8 && zp->block[0] == 1 && zp->block[1] == RAD_FP8_BLOCK;
 }
 
+/* llama.cpp's Q8_0, Q4_K and Q6_K as libquant's `ggml` quantiser writes their planes and
+ * rad-convert imports a GGUF's (lq_ggml.cpp, encoding_of), read by gemm_nt_q at q8_0a16, q4_ka16
+ * and q6_ka16 against an f16 activation that carries no scale. `b` is the codes plane, `b_scale`
+ * the scale chain then the minimum chain in the order `scales` names them (docs/OPS.md). `group`
+ * is the K one first-level scale covers, the GEMM's parameter; K is whole `unit`s, the K step of
+ * libr4d's kernels. */
+struct GgmlForm {
+    const char* dtype;
+    uint32_t    codes;
+    int         n_scales;
+    const char* scale_role[4];
+    uint32_t    scale_dtype[4];
+    int64_t     scale_block[4];
+    const char* scales;
+    int64_t     group, unit;
+};
+
+inline constexpr GgmlForm kGgmlForms[] = {
+    { "q8_0a16", RAD_I8, 1, { "scale" }, { RAD_F16 }, { 32 }, "scale", 32, 64 },
+    { "q4_ka16", RAD_U4, 4, { "scale", "scale.1", "min", "min.1" },
+      { RAD_U6, RAD_F16, RAD_U6, RAD_F16 }, { 32, 256, 32, 256 }, "scale,scale.1,min,min.1",
+      32, 256 },
+    { "q6_ka16", RAD_I6, 2, { "scale", "scale.1" }, { RAD_I8, RAD_F16 }, { 16, 256 },
+      "scale,scale.1", 16, 256 },
+};
+
+/* The form an encoding is in, compared plane for plane with what encoding_of writes, or null.
+ * Another spelling of the same numbers (another block, a transform, a dropped minimum) would be
+ * read by these kernels as other numbers, so it is not the form. */
+inline const GgmlForm* linear_ggml_form(const RadEncoding& e) {
+    const RadEncPlane& c = e.plane[0];
+    if (!rad_enc_is(&e, "affine") || e.transform[0] || e.n_planes < 1 ||
+        std::strncmp(c.role, "codes", RAD_ENC_STR) != 0 || c.kind != RAD_PLANE_TILED ||
+        c.block[0] != 1 || c.block[1] != 1)
+        return nullptr;
+    for (const GgmlForm& f : kGgmlForms) {
+        if (c.dtype != f.codes || e.n_planes != 1 + f.n_scales) continue;
+        bool same = true;
+        for (int i = 0; i < f.n_scales && same; ++i) {
+            const RadEncPlane* s = rad_enc_plane(&e, f.scale_role[i]);
+            same = s && s->kind == RAD_PLANE_TILED && s->dtype == f.scale_dtype[i] &&
+                   s->block[0] == 1 && s->block[1] == f.scale_block[i];
+        }
+        if (same) return &f;
+    }
+    return nullptr;
+}
+
 inline int LinearFP8::probe(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
     const char* wn = nm.f("%s.weight", base);
-    RAD_ARCH_TRY(map_linear(b, wn, src));
-    mapped = true;
+    /* A block that laid the weight out itself (a GGUF delta net's untiled rows) set `mapped`. */
+    if (!mapped) {
+        RAD_ARCH_TRY(map_linear(b, wn, src));
+        mapped = true;
+    }
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                        enc.plane[0].dtype == RAD_BF16;
     probed_i8 = known && (linear_is_w8(enc) || linear_is_w8h(enc));
-    /* A rotated weight rotates and quantises the bf16 plane itself; a 4-bit one casts or
+    /* A rotated weight rotates and quantises the bf16 plane itself; a 4-bit or GGUF one casts or
      * quantises it. */
     const bool rotated = known && (linear_is_paro_mxfp4(enc) || linear_is_paro_w5(enc) ||
                                    linear_is_paro_m2xfp4(enc));
-    reads_x = g.w_bf16 || plain || probed_i8 || rotated || (known && linear_is_w4(enc));
+    reads_x = g.w_bf16 || plain || probed_i8 || rotated ||
+              (known && (linear_is_w4(enc) || linear_ggml_form(enc)));
     return RAD_OK;
 }
 
@@ -1349,6 +1409,57 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
         return RAD_OK;
     }
 
+    /* ---- GGUF weight (linear_ggml_form): llama.cpp's planes as rad-convert imports them, read by
+     * one gemm_nt_q at the form's dtype over this linear's own f16 copy of the input's bf16 plane.
+     * These kernels take an f16 `a` at every M and do not narrow a bf16 one on load as the 4-bit
+     * weight's do, so `op_ggml_cast` casts over all of the GEMM's rows, and there is no int8 band;
+     * an activation past f16's range casts to infinity. Two views: the codes as `b`, the scale
+     * planes as `b_scale` in the operand's order (one plane is declared at its own extents, several
+     * at the logical ones). One rank only: no span or shard here is checked against the planes'
+     * blocks. */
+    ggml = known ? linear_ggml_form(enc) : nullptr;
+    if (ggml) {
+        if (stored) {
+            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
+                            "may\n", wn, stored);
+            return RAD_E_INVAL;
+        }
+        if (!a.x) {
+            fprintf(stderr, "radiance: '%s' is a GGUF weight, read at %s from its input's bf16 "
+                            "plane, and its input has none\n", wn, ggml->dtype);
+            return RAD_E_DTYPE;
+        }
+        if (g.world > 1 || span_hi > 0) {
+            fprintf(stderr, "radiance: '%s' is a GGUF weight, which is served at one rank, not "
+                            "sliced for tensor parallelism (world %d)\n", wn, g.world);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (N % 16 || K % ggml->unit) {
+            fprintf(stderr, "radiance: '%s' is %lldx%lld; a GGUF weight at %s takes rows in 16s "
+                            "and K in whole %lld-column steps\n", base, (long long)N, (long long)K,
+                    ggml->dtype, (long long)ggml->unit);
+            return RAD_E_INVAL;
+        }
+        RowParts rp;
+        RAD_ARCH_TRY(rp.set(row_parts, 16, 1, base, "GEMM tiles"));
+        const int64_t sk = ggml->n_scales == 1 ? K / ggml->scale_block[0] : K;
+        w  = decl_view(b, wn, nullptr, "codes", ggml->codes, { N, K }, access, shard, grp, rp.w,
+                       rp.n);
+        ws = decl_view(b, nm.f("%s.scale", base), wn, ggml->scales, ggml->scale_dtype[0],
+                       { N, sk }, access, shard, grp, rp.w, rp.n);
+        if (!w || !ws) return RAD_E_INVAL;
+        const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
+        ggml_a16 = decl_b(b, nm.f("%s.a16", base), RAD_F16, { hi, K });
+        if (!ggml_a16) return RAD_E_INVAL;
+        op_ggml_cast = rw(b, RAD_OP(b, "cast",
+                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", K),
+                                        RAD_STR("from", g.dtype), RAD_STR("to", "f16")),
+                             RAD_NOWEIGHTS),
+                          { a.x }, { ggml_a16 });
+        op = decl_gemm_q(b, 1, hi, ggml->group, ggml->dtype, 0, 0, { w, ws }, { ggml_a16 }, y);
+        return op_ggml_cast && op ? RAD_OK : RAD_E_INVAL;
+    }
+
     /* The remaining formats read the E4M3 pair, which an int8-fed input lacks (a trunk mixing
      * formats that the model's probe did not detect). */
     if (a.q8_fed) {
@@ -1457,8 +1568,9 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
             rad_enc_format(&enc, en, sizeof en);
             fprintf(stderr, "radiance: '%s' is %s, which this model's linears do not read; they "
                             "read bf16, fp8_e4m3*bf16[128x128] or *f32[128x128], i8*bf16[1x128], "
-                            "fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a u8 zero) and the "
-                            "ParoQuant forms. A recipe rule stores the weight in one of them "
+                            "fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a u8 zero), a GGUF "
+                            "Q8_0, Q4_K or Q6_K as its planes, and the ParoQuant forms. A recipe "
+                            "rule stores the weight in one of them "
                             "(docs/TOOLS.md, the import rule for a shipped int4 grid)\n", wn, en);
             return RAD_E_DTYPE;
         }
@@ -1537,8 +1649,8 @@ inline void LinearFP8::step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, in
                     RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
         return;
     }
-    /* The 4-bit weight's copies of the input start at their buffers' first row: they live only
-     * between the two ops issued here. */
+    /* The 4-bit and GGUF weights' copies of the input start at their buffers' first row: they live
+     * only between the two ops issued here. */
     if (w4 && w4_split && rows > w4_split) {
         RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a8q, 0, rows, K),
                     brow_slice(a8s, 0, rows, K / RAD_FP8_BLOCK));
@@ -1549,6 +1661,13 @@ inline void LinearFP8::step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, in
     }
     if (w4) {
         RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, K), RAD_NONE, RAD_W(w), RAD_W(ws),
+                    brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
+        return;
+    }
+    if (ggml) {
+        RAD_ISSUE_N(c, op_ggml_cast, rows, brow_slice(a.x, r0, rows, K),
+                    brow_slice(ggml_a16, 0, rows, K));
+        RAD_ISSUE_N(c, op, rows, brow_slice(ggml_a16, 0, rows, K), RAD_NONE, RAD_W(w), RAD_W(ws),
                     brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
         return;
     }

@@ -10,8 +10,13 @@
 #include "gguf_writer.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/ggml_planes.h"
 #include "rad_plugin.h"
 
+#include <arch/rad_fp8.h>
+
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2393,6 +2398,33 @@ TEST(a_slice_of_a_stacked_gguf_block_tensor_is_imported_as_its_planes) {
     read_planes(w, &got, &fg);
     read_planes(o, &want, &fo);
     for (int k = 0; k < w.enc.n_planes; ++k) CHECK(got[(size_t)k] == want[(size_t)k]);
+}
+
+/* The core's GGUF reader and arch/common's LinearFP8 hold one set of ggml block types. Each type
+ * ggml_plane_encoding imports as planes is the form linear_ggml_form names after it, at the K its
+ * first-level scale covers, and each form is one such type's. A type in one table alone is a GGUF
+ * that converts and does not serve, or a form no GGUF reaches. */
+TEST(the_gguf_block_types_the_core_imports_are_the_forms_linear_fp8_reads) {
+    std::vector<const arch::GgmlForm*> reached;
+    for (const ggml_planes::Type& t : ggml_planes::kTypes) {
+        std::string dtype = gguf_dtype(t.ggml)->name;
+        for (char& c : dtype) c = (char)std::tolower((unsigned char)c);
+        dtype += "a16";
+        RadEncoding enc;
+        REQUIRE(ggml_plane_encoding(t.ggml, &enc));
+        const arch::GgmlForm* f = arch::linear_ggml_form(enc);
+        if (!f) std::fprintf(stderr, "    no form reads %s\n", gguf_dtype(t.ggml)->name);
+        CHECK(f);
+        if (!f) continue;
+        CHECK_EQ(std::string(f->dtype), dtype);
+        CHECK_EQ(f->group, rad_enc_plane(&enc, "scale")->block[1]);
+        reached.push_back(f);
+    }
+    for (const arch::GgmlForm& f : arch::kGgmlForms) {
+        const long n = (long)std::count(reached.begin(), reached.end(), &f);
+        if (n != 1) std::fprintf(stderr, "    %ld type(s) reach %s\n", n, f.dtype);
+        CHECK_EQ(n, 1L);
+    }
 }
 
 TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {

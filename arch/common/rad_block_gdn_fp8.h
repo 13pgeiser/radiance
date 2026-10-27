@@ -30,6 +30,16 @@
  * `o` is [tokens, value heads, head width] because libr4d's chunk-scan and recurrent kernels need
  * rank 3. The quantiser reads dim 0 as rows and the rest as the row (as r4d_row_pitch does and
  * the GEMM's K requires); one row per head would put scales on a grid the GEMM does not read.
+ *
+ * ============================== A GGUF SOURCE ==============================
+ *
+ * llama.cpp's conversion tiles the value heads (gguf_v_head in rad_arch.h) and stores A_log as
+ * -exp(A_log). With Src::gguf_k and gguf_v set, the name maps undo both at conversion: row pieces
+ * put the value heads of [q|k|v]|z, a|b, the convolution and dt_bias back in the checkpoint's
+ * order, column runs those of out_proj's input, and NEGEXP takes the log back. The container then
+ * holds what a checkpoint gives, so the kernels and the declarations below read it unchanged.
+ * There a|b is quantised like the other projections, so it is a LinearFP8 (`ab`) in place of the
+ * bf16 `gemm_nt`, and the convolution is declared at the container's dtype, f32.
  */
 #ifndef RAD_BLOCK_GDN_FP8_H
 #define RAD_BLOCK_GDN_FP8_H
@@ -98,6 +108,9 @@ struct GdnFP8 {
         const char* dt_bias  = nullptr;
         const char* out_norm = nullptr;
         const char* out      = nullptr;   /* fp8 */
+        /* A GGUF source: the container's key and value head counts, over which llama.cpp tiled
+         * the value heads (see the header). 0 is a checkpoint in its own order. */
+        int64_t gguf_k = 0, gguf_v = 0;
     };
 
     Geom        g{};
@@ -116,6 +129,9 @@ struct GdnFP8 {
     bool       ab_lane = false;
     rad_weight w_a_log = 0, w_dt_bias = 0, w_out_norm = 0;
     LinearFP8  in{}, out{};
+    /* A GGUF source (Src::gguf_k): its maps, and a|b as `ab` in place of `w_ab` and `op_ab`. */
+    bool       gguf = false;
+    LinearFP8  ab{};
     NormQuantFP8 nq_h{};
     QuantFP8   q_o{};
 
@@ -161,7 +177,51 @@ struct GdnFP8 {
     /* Set before declare: the `overlap` issue_ar's collective is declared at, 0 for none. */
     int    ar_overlap = 0;
     rad_op op_ar_ov = 0;
+
+private:
+    /* A GGUF source's name maps, as the header describes; `in`, `ab` and `out` are then mapped. */
+    int map_gguf(RadBuilder* b, Names& nm, const Src& s);
 };
+
+inline int GdnFP8::map_gguf(RadBuilder* b, Names& nm, const Src& s) {
+    /* llama.cpp tiled the container's heads, so counts that differ from the delta net's would
+     * untile them into other heads without a sign. */
+    const int64_t hk = cfg.uneven() ? cfg.n_head_k_all : cfg.n_head_k * g.world;
+    const int64_t hv = cfg.uneven() ? cfg.n_head_v_all : cfg.n_head_v * g.world;
+    if (s.gguf_k != hk || s.gguf_v != hv) {
+        fprintf(stderr, "radiance: layer %d: a GGUF source of %lld key and %lld value heads for a "
+                        "delta net of %lld and %lld; its value heads would be untiled wrongly\n",
+                layer, (long long)s.gguf_k, (long long)s.gguf_v, (long long)hk, (long long)hv);
+        return RAD_E_INVAL;
+    }
+    const int     l  = layer;
+    const int64_t dv = cfg.head_v;
+    const int64_t qk = 2 * hk * cfg.head_k;       /* [q|k]: one piece, by key head as stored */
+    std::vector<RowPiece> inz, ab_rows, conv1d, a_log, dt, cols;
+    inz.push_back({ s.in_qkv, 0, qk });
+    conv1d.push_back({ s.conv1d, 0, qk });
+    for (int64_t j = 0; j < hv; ++j) {
+        const int64_t p = gguf_v_head(j, hk, hv);
+        inz.push_back({ s.in_qkv, (int)(qk + dv * p), dv });
+        conv1d.push_back({ s.conv1d, (int)(qk + dv * p), dv });
+        a_log.push_back({ s.a_log, (int)p, 1 });
+        dt.push_back({ s.dt_bias, (int)p, 1 });
+        cols.push_back({ s.out, (int)(dv * p), dv });
+    }
+    for (int64_t j = 0; j < hv; ++j)
+        inz.push_back({ s.in_z, (int)(dv * gguf_v_head(j, hk, hv)), dv });
+    for (const char* t : { s.in_a, s.in_b })
+        for (int64_t j = 0; j < hv; ++j) ab_rows.push_back({ t, (int)gguf_v_head(j, hk, hv), 1 });
+    RAD_ARCH_TRY(map_pieces(b, nm.f("blk.%d.ssm_inz.weight", l),    RAD_MAP_ROWS,    inz));
+    RAD_ARCH_TRY(map_pieces(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_MAP_ROWS,    ab_rows));
+    RAD_ARCH_TRY(map_pieces(b, nm.f("blk.%d.ssm_conv1d.weight", l), RAD_MAP_ROWS,    conv1d));
+    RAD_ARCH_TRY(map_pieces(b, nm.f("blk.%d.ssm_a_log", l),         RAD_MAP_NEGEXP,  a_log));
+    RAD_ARCH_TRY(map_pieces(b, nm.f("blk.%d.ssm_dt.bias", l),       RAD_MAP_ROWS,    dt));
+    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm.weight", l),   s.out_norm));
+    RAD_ARCH_TRY(map_pieces(b, nm.f("blk.%d.ssm_out.weight", l),    RAD_MAP_COLRUNS, cols));
+    in.mapped = ab.mapped = out.mapped = true;
+    return RAD_OK;
+}
 
 inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                            rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s,
@@ -204,19 +264,28 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     }
     /* Maps before weights: weight encodings are looked up through the map. */
-    RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab.weight", l),     { s.in_a, s.in_b }, 0));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d.weight", l), s.conv1d));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log", l),         s.a_log));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt.bias", l),       s.dt_bias));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm.weight", l),   s.out_norm));
-    /* The decay and beta projections, bf16 as in the checkpoint. Row-sharded with their value
-     * heads: the two-part split gives rank r rows [r*n_head_v, (r+1)*n_head_v) of each of a and
-     * b, which a contiguous slice of the concatenation would not. */
-    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
+    gguf = s.gguf_k > 0 || s.gguf_v > 0;
+    if (gguf) {
+        RAD_ARCH_TRY(map_gguf(b, nm, s));
+    } else {
+        RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab.weight", l),     { s.in_a, s.in_b }, 0));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d.weight", l), s.conv1d));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log", l),         s.a_log));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt.bias", l),       s.dt_bias));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm.weight", l),   s.out_norm));
+    }
+    /* The decay and beta projections, bf16 as in the checkpoint (a GGUF source's are quantised:
+     * `ab` below). Row-sharded with their value heads: the two-part split gives rank r rows
+     * [r*n_head_v, (r+1)*n_head_v) of each of a and b, which a contiguous slice of the
+     * concatenation would not. */
+    if (!gguf)
+        w_ab   = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
                         {cfg.n_head_v, cfg.n_head_v});
-    /* The depthwise convolution shards with its channels, [q|k|v] (three parts). */
-    w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l), RAD_BF16,
+    /* The depthwise convolution shards with its channels, [q|k|v] (three parts). Declared at the
+     * container's dtype: bf16 from a checkpoint, f32 from a GGUF. */
+    const char* conv_w = nm.f("blk.%d.ssm_conv1d.weight", l);
+    w_conv     = decl_w(b, conv_w, weight_codes_dtype(b, conv_w, RAD_BF16),
                         {conv_dim, cfg.conv_width},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
                         {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()});
@@ -272,13 +341,20 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
      * router, the shared expert's gate on rank 0 only, and this a|b). Merging them would need
      * contiguous weights (a re-convert) or a grouped gemm_nt over a weight-pointer table, as
      * moe_gemm_q does. */
-    op_ab = rw(b, RAD_OP(b, "gemm_nt",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
-                              RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                   RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
+    if (gguf)
+        RAD_ARCH_TRY(ab.declare(b, nm, g, nm.f("blk.%d.ssm_ab", l), ab_dim, g.n_embd,
+                                RAD_SHARD_ROW, grp_layer(l), { s.in_a, s.in_b }, w.h, w.ab, 0,
+                                { cfg.n_head_v, cfg.n_head_v }));
+    else
+        op_ab = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
     if (ab_lane) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.ab));
+        /* The GGUF linear's f16 copy of the input is written and read on the lane too. */
+        if (gguf) RAD_ARCH_TRY(rad_buf_concurrent(b, ab.ggml_a16));
     }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
@@ -415,8 +491,11 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
             const int32_t* cu = pieces->cu + p;
             in.step(c, w.h, w.in.x, T, r0, n);
-            RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                        brow_slice(w.ab, r0, n, 2 * H));
+            if (gguf)
+                ab.step(c, w.h, w.ab, T, r0, n);
+            else
+                RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                            brow_slice(w.ab, r0, n, 2 * H));
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
@@ -448,15 +527,19 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     /* At decode and verify sizes the a|b projection is nearly all launch cost and reads only the
      * norm's output, as the in-projection does, so it runs beside it on lane 1 and is joined before
      * the convolution reads `ab`. A prefill chunk keeps one lane, where the two would share
-     * bandwidth. */
+     * bandwidth. A GGUF source's a|b is the linear `ab`; a checkpoint's the bf16 gemm_nt. */
+    const auto issue_ab = [&] {
+        if (gguf) ab.step(c, w.h, w.ab, T);
+        else RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+    };
     if (ab_lane && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
-        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+        issue_ab();
         rad_lane(c, 0);
         in.step(c, w.h, w.in.x, T);
         rad_lane_join(c, 1, 0);
     } else {
         in.step(c, w.h, w.in.x, T);
-        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+        issue_ab();
     }
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows
