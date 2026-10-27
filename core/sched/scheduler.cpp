@@ -137,6 +137,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         RAD_INFO("draft refill: a prefix hit ends %lld tokens before the prompt's end, so the "
                  "drafter's window is recomputed", (long long)draft_refill_);
     }
+    if (pc) pc->set_drafter_floor(draft_refill_);
 
     serial_shared_    = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_SERIAL &&
                         prog.drafter_shared_kv;

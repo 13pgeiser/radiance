@@ -76,7 +76,13 @@ void GeometricBackoff::select(const std::vector<int64_t>& pos, std::vector<int64
 
 void KeepTipOnly::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
     keep->clear();
-    if (!pos.empty()) keep->push_back(pos.back());
+    if (pos.empty()) return;
+    const int64_t tip = pos.back();
+    if (floor_ > 0) {
+        const auto it = std::upper_bound(pos.begin(), pos.end(), tip - floor_);
+        if (it != pos.begin()) keep->push_back(*(it - 1));
+    }
+    keep->push_back(tip);
 }
 
 void KeepAll::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
@@ -148,6 +154,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     ck_by_prefix_.clear(); ck_by_session_.clear();
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
+    policy_->set_floor(drafter_floor_);
     report_.clear();
 
     if (!kv) return RAD_E_INVAL;
@@ -222,6 +229,12 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
 
 void PrefixCache::set_policy(std::unique_ptr<CheckpointPolicy> p) {
     if (p) policy_ = std::move(p);
+    if (policy_) policy_->set_floor(drafter_floor_);
+}
+
+void PrefixCache::set_drafter_floor(int64_t tokens) {
+    drafter_floor_ = tokens > 0 ? tokens : 0;
+    if (policy_) policy_->set_floor(drafter_floor_);
 }
 
 std::string PrefixCache::report() const { return report_; }

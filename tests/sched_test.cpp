@@ -1554,6 +1554,28 @@ RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
 }
 }  /* namespace */
 
+TEST(the_refill_window_is_the_retention_policys_drafter_floor) {
+    /* tip-only keeps a snapshot this deep below the tip, or a refill-capped hit has nothing to end
+     * on and the request decodes without drafts (KeepTipOnly). Without a refill the floor is 0. */
+    for (int spec : { 7, 0 }) {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+        f.cfg.n_spec = spec;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.window = 512;
+        KVGroupInfo w;
+        w.name = "draft";
+        w.decl.kind = RAD_KV_WINDOW;
+        w.decl.window = 512;
+        w.block_size = 16;
+        f.prog.kv_groups.push_back(w);
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+        f.pc.groups = { 0 };
+        CHECK_OK(f.start());
+        CHECK_EQ(f.pc.drafter_floor, spec ? (int64_t)512 : (int64_t)0);
+    }
+}
+
 TEST(a_prefix_hit_ends_a_drafter_window_before_the_prompt_and_the_drafter_drafts_at_once) {
     const RefillRun r = refill_run(/*prompt=*/1100, /*seeded=*/1024);
     /* The cap is 1100 - 512 = 588: attention 576, and the checkpoint under it 512. */
