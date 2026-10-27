@@ -83,6 +83,15 @@ inline bool selects(const RadEncoding* e, const int* sel, int n, const char* a,
     return !b || std::strncmp(role(e, sel, 1), b, RAD_ENC_STR) == 0;
 }
 
+/* The same for any number of roles. */
+inline bool selects_roles(const RadEncoding* e, const int* sel, int n, const char* const* roles,
+                          int n_roles) {
+    if (n != n_roles) return false;
+    for (int i = 0; i < n; ++i)
+        if (std::strncmp(role(e, sel, i), roles[i], RAD_ENC_STR) != 0) return false;
+    return true;
+}
+
 /* A selected plane's bytes, row r. */
 inline const uint8_t* row(const RadTensor& t, int64_t r) {
     return (const uint8_t*)t.data + r * rad_dtype_bytes(t.dtype, t.shape[1]);

@@ -59,6 +59,7 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gemm_mxfp4a8_decode` | the same operands for the decode band (M ≤ 128): split-K across workgroups with a last-arriver reduction, the partial in the op's scratch |
 | `gemm_mxfp4a8_decode_shortk` | the decode kernel at 33..64 rows of a wide, short weight (N ≥ 8192, K ≤ 2560), above `gemm_mxfp4a8_gemv_wide`, which loses there |
 | `gemm_mxfp4a8_tiled` | the prefill sibling: the activation re-tiled into fragment order in the op's scratch and read straight into registers, the weight unpacked once per K slab for a 256-row block |
+| `gemm_{q8_0,q4_k,q6_k}a16_nt_m64` / `..._nt_tiled` | llama.cpp's Q8_0, Q4_K and Q6_K planes against an f16 activation, f16 WMMA with the scales on the f32 accumulator; the decode band (M ≤ 64, split-K) and the prefill band (M ≥ 65, activation through LDS) |
 | `attn_decode_h128_gqa4_fp8kv` / `..._bf16kv` | head_dim 128, 4 queries per KV head, sliding window: a block-diffusion drafter's geometry. Decode only; there is no prefill row at this geometry |
 | `rowtopk_bf16` / `rowtopk_bf16_chunks` | exact per-row top-K over a bf16 matrix, two-stage |
 | `dflash_conv_t2_g16_bf16` | the drafter's causal conv, two taps, 16 groups |
@@ -291,6 +292,32 @@ per-rank head (124160 × 5120) at 128 rows 3059 → 1984 µs, TranslateGemma's (
 2036; 65..128 rows -33..-39 %, 160..256 -26..-37 %, 64 and fewer unchanged; about 1 ms a step at 16
 streams with speculation. Same scale blocks, WMMAs and K order per output: the same bytes (the
 numeric cases at 65..150 rows for the fp8 head, 100 for the int8 head).
+
+## llama.cpp's Q8_0, Q4_K and Q6_K
+
+`gemm_nt_q` at `q8_0a16`, `q4_ka16` and `q6_ka16` reads llama.cpp's Q8_0, Q4_K and Q6_K as libquant's
+`ggml` quantiser writes them (the planes and their order are in [`docs/OPS.md`](../docs/OPS.md)),
+against an f16 activation, bf16 out: six rows, three forms in two bands (M ≤ 64 split-K, M ≥ 65 with
+the activation staged in LDS), over one hook trio (`r4d_rad_{layout,relayout,unrelayout}_ggml`). K
+is a whole number of the form's unit, a superblock of 256 or 64 at Q8_0, so a Q8_0 weight whose K is
+an odd multiple of 32 has no device row.
+
+**Stored form.** Nothing is derived: every operand is the bits of its planes, ordered as a lane
+reads them (`r4d_layout.cpp`, section "ggml"). A tensor takes the bytes it has in a GGUF file, and
+the unrelayout gives the planes back bit for bit, which the oracle needs. The products `d * sc` and
+`dmin * m` are not stored, because they do not invert (`sc` = 0 loses `d`); the kernel forms them in
+f32, where they are exact.
+
+| dtype | `b` | `b_scale` | bytes per row and 256 K |
+| --- | --- | --- | --- |
+| `q8_0a16` | the i8 codes at w8's slot | one f16 scale per (row, 32 K), tile-major as w8a8's | 256 + 16 |
+| `q4_ka16` | the u4 codes at w4's slot | one 16-byte record per (16-row tile, superblock, row): the eight u6 scales, `d`, the eight u6 minimums, `dmin`. The u6 planes pack lowest bits first, so a record is a copy | 128 + 16 |
+| `q6_ka16` | the low four bits of the i6 codes at w4's slot, then bits 4 and 5 as two dwords per (tile, 64 K, lane) in w5's bit order | one 16-byte record of the sixteen i8 scales per (tile, superblock, row), then the f16 `d` of every record as one stream | 192 + 18 |
+
+**Arithmetic** (`r4d_ggml.h`). Every code is exact in f16, so the WMMA products are exact and the
+only roundings are the f32 sums and the bf16 store. Each group of K (32, 16 at Q6_K) runs its own
+WMMA chain from zero and is folded into the f32 accumulator with `d * sc`, and Q4_K's minimum is
+`dmin * m * sum(a)`, with `sum(a)` from a second WMMA of the same activation fragment against ones.
 
 ## Notes on the kernels
 

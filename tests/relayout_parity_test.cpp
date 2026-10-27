@@ -15,10 +15,15 @@
  */
 #include "quant_fixture.h"
 #include "r4d_plugin.h"
+#include "r4d_ggml_form.h"
 #include "opshapes.h"
+#include "format/ggml_planes.h"
 
 #include <dlfcn.h>
 #include <unistd.h>
+
+#include <cctype>
+#include <set>
 
 using namespace qfix;
 
@@ -185,6 +190,7 @@ const Hooks nW5        { r4d_rad_layout_w5, r4d_rad_relayout_w5, r4d_rad_unrelay
 const Hooks nW8a16     { r4d_rad_layout_w8a16, r4d_rad_relayout_w8a16, nullptr };
 const Hooks nW8a8      { r4d_rad_layout_w8a8, r4d_rad_relayout_w8a8, nullptr };
 const Hooks nW2        { r4d_rad_layout_w2a8, r4d_rad_relayout_w2a8, r4d_rad_unrelayout_w2a8 };
+const Hooks nGgml      { r4d_rad_layout_ggml, r4d_rad_relayout_ggml, r4d_rad_unrelayout_ggml };
 const Hooks nMx        { r4d_rad_layout_mxfp4, r4d_rad_relayout_mxfp4, nullptr };
 const Hooks nMoeW4     { r4d_rad_layout_moe_w4, r4d_rad_relayout_moe_w4,
                        r4d_rad_unrelayout_moe_w4 };
@@ -365,6 +371,268 @@ TEST(mxfp4_codes_exponents_and_the_row_reference) {
     golden("mxfp4", stored("mxfp4", nMx, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                            { { B, { "codes" } }, { BSCALE, { "scale" } }, { BREF, { "scale" } } }),
            0xc35d26b146836d77ull);
+}
+
+namespace {
+
+/* What a kernel's layout hook answers for one operand of a weight quantised as `q`, and the layout
+ * it describes. */
+int layout_of(const Hooks& hk, Opts kp, const Quantised& q, int64_t R, int64_t C, int operand,
+              const std::vector<const char*>& roles, RadLayout* L = nullptr) {
+    Selection s = select(q, R, C, roles);
+    RadLayout scratch{};
+    return hk.layout(kp.data(), kp.n(), operand, &q.enc, s.sel.data(), s.t.data(),
+                     (int)s.t.size(), L ? L : &scratch);
+}
+
+/* The bytes the kernel's relayout stores for one operand. */
+std::vector<uint8_t> relaid(const Hooks& hk, Opts kp, const Quantised& q, int64_t R, int64_t C,
+                            int operand, const std::vector<const char*>& roles) {
+    Selection s = select(q, R, C, roles);
+    RadLayout L{};
+    std::vector<uint8_t> out;
+    if (hk.layout(kp.data(), kp.n(), operand, &q.enc, s.sel.data(), s.t.data(), (int)s.t.size(),
+                  &L) != RAD_OK) {
+        CHECK(false);
+        return out;
+    }
+    out.assign((size_t)L.bytes, 0xA5);
+    CHECK_EQ(hk.relayout(kp.data(), kp.n(), operand, &q.enc, s.sel.data(), s.t.data(),
+                         (int)s.t.size(), out.data(), L.bytes), RAD_OK);
+    return out;
+}
+
+/* The [R, C] plane of `bits`-wide codes that `fn` makes of a plane of `in_bits`-wide ones. */
+template <class Fn>
+std::vector<uint8_t> recoded(const std::vector<uint8_t>& src, int in_bits, int out_bits, int64_t R,
+                             int64_t C, Fn fn) {
+    const int64_t irb = (C * in_bits + 7) / 8, orb = (C * out_bits + 7) / 8;
+    std::vector<uint8_t> out((size_t)(R * orb), 0);
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t c = 0; c < C; ++c)
+            rad_store_bits(out.data() + r * orb, out_bits, c,
+                           fn(rad_load_bits(src.data() + r * irb, in_bits, c)));
+    return out;
+}
+
+}  /* namespace */
+
+/* llama.cpp's Q8_0, Q4_K and Q6_K as libquant's `ggml` quantiser writes them, stored as the planes'
+ * own bits in fragment order. `stored` relays each operand out and back and demands the planes; the
+ * golden pins the form. A wrong map that inverts is something the round trip cannot see, so the
+ * codes are also held to the forms other kernels already read: Q4_K's nibbles are w4's, and Q6_K's
+ * low bits w4's with its other two bits w5's fifth-bit dwords side by side. */
+TEST(ggml_planes_store_and_read_back) {
+    NEED_LIBQUANT();
+    using r4d_ggml::kForms;
+    using r4d_ggml::kNumForms;
+    const int64_t N = 48, K = 512, nsb = K / 256;
+    /* libquant's type and the golden, form by form of r4d_ggml_form.h */
+    const struct { const char* type; uint64_t hash; } forms[] = {
+        { "q8_0", 0xee35968f78290c5cull },
+        { "q4_K", 0xd82bce0261a4088bull },
+        { "q6_K", 0x4b8ad7464e02ea69ull },
+    };
+    static_assert(sizeof forms / sizeof forms[0] == kNumForms, "a golden for every form");
+    Quantised q[kNumForms];
+    Opts kp[kNumForms];
+    std::vector<const char*> scales[kNumForms];
+    for (int i = 0; i < kNumForms; ++i) {
+        const r4d_ggml::Form& f = kForms[i];
+        Opts qo;
+        qo.s("type", forms[i].type);
+        scales[i].assign(f.role + 1, f.role + f.n_planes);
+        kp[i].i("N", N).i("K", K).i("group", f.group).s("dtype", f.dtype);
+        golden(f.dtype, stored(f.dtype, nGgml, kp[i], "ggml", qo, "blk.0.ffn_down.weight", N, K,
+                               weight(N, K, 31 + (uint64_t)i, 1, f.group),
+                               { { B, { "codes" } }, { BSCALE, scales[i] } }, &q[i]),
+               forms[i].hash);
+        REQUIRE(q[i].enc.n_planes > 0);
+    }
+
+    /* the nibbles of Q4_K, and the low four bits of Q6_K, are w4's; the fifth and sixth bit of
+     * Q6_K are what w5 stores as the fifth bit of a code made of the low four bits and that bit */
+    Opts g4, g5;
+    g4.s("codes", "u4").s("zero", "u8").i("group", 128).s("scale", "f16");
+    g5.s("codes", "u5").s("zero", "u8").i("group", 128).s("scale", "f16");
+    const std::vector<float> filler = weight(N, K, 41, 1, 128);
+    Quantised w4 = quantise(quantizer("rtn"), g4, "x", N, K, filler);
+    Quantised w5 = quantise(quantizer("rtn"), g5, "x", N, K, filler);
+    REQUIRE_EQ(w4.status, RAD_OK);
+    REQUIRE_EQ(w5.status, RAD_OK);
+    Opts k4, k5;
+    k4.i("N", N).i("K", K).s("dtype", "w4a8_asym");
+    k5.i("N", N).i("K", K).s("dtype", "w5a16");
+    {
+        w4.planes[0] = q[1].planes[0];
+        CHECK(relaid(nGgml, kp[1], q[1], N, K, B, { "codes" }) ==
+              relaid(nW4, k4, w4, N, K, B, { "codes" }));
+    }
+    {
+        const std::vector<uint8_t> got = relaid(nGgml, kp[2], q[2], N, K, B, { "codes" });
+        w4.planes[0] = recoded(q[2].planes[0], 6, 4, N, K, [](uint32_t c) { return c & 15u; });
+        w5.planes[0] = recoded(q[2].planes[0], 6, 5, N, K,
+                               [](uint32_t c) { return (c & 15u) | (((c >> 4) & 1u) << 4); });
+        const std::vector<uint8_t> a = relaid(nW5, k5, w5, N, K, B, { "codes" });
+        w5.planes[0] = recoded(q[2].planes[0], 6, 5, N, K,
+                               [](uint32_t c) { return (c & 15u) | (((c >> 5) & 1u) << 4); });
+        const std::vector<uint8_t> b = relaid(nW5, k5, w5, N, K, B, { "codes" });
+        const size_t nib = (size_t)(N * K / 2), dwords = (size_t)(N * K / 32);
+        REQUIRE_EQ(got.size(), nib + 8 * dwords);
+        CHECK(std::memcmp(got.data(), relaid(nW4, k4, w4, N, K, B, { "codes" }).data(), nib) == 0);
+        bool sides = true;
+        for (size_t d = 0; d < dwords; ++d)
+            sides = sides && std::memcmp(got.data() + nib + 8 * d, a.data() + nib + 4 * d, 4) == 0 &&
+                    std::memcmp(got.data() + nib + 8 * d + 4, b.data() + nib + 4 * d, 4) == 0;
+        CHECK(sides);
+    }
+
+    /* a superblock's record is the bytes of its planes: row 5 of n-tile 1, superblock 1 */
+    {
+        const int64_t n = 16 + 5, sb = 1, rec = (1 * nsb + sb) * 16 + 5;
+        const auto plane = [&](const Quantised& x, int p) { return x.planes[(size_t)p].data(); };
+        const std::vector<uint8_t> r4 =
+            relaid(nGgml, kp[1], q[1], N, K, BSCALE, scales[1]);
+        const uint8_t* r = r4.data() + 16 * rec;
+        CHECK(std::memcmp(r, plane(q[1], 1) + n * 6 * nsb + 6 * sb, 6) == 0);
+        CHECK(std::memcmp(r + 6, plane(q[1], 2) + n * 2 * nsb + 2 * sb, 2) == 0);
+        CHECK(std::memcmp(r + 8, plane(q[1], 3) + n * 6 * nsb + 6 * sb, 6) == 0);
+        CHECK(std::memcmp(r + 14, plane(q[1], 4) + n * 2 * nsb + 2 * sb, 2) == 0);
+
+        const std::vector<uint8_t> r6 =
+            relaid(nGgml, kp[2], q[2], N, K, BSCALE, scales[2]);
+        CHECK(std::memcmp(r6.data() + 16 * rec, plane(q[2], 1) + n * (K / 16) + 16 * sb, 16) == 0);
+        CHECK(std::memcmp(r6.data() + N * K / 16 + 2 * rec, plane(q[2], 2) + n * 2 * nsb + 2 * sb,
+                          2) == 0);
+    }
+
+    /* a form reads only its own encoding, group and geometry */
+    for (int i = 0; i < kNumForms; ++i)
+        for (int j = 0; j < kNumForms; ++j)
+            if (i != j)
+                CHECK_EQ(layout_of(nGgml, kp[j], q[i], N, K, B, { "codes" }), RAD_E_DTYPE);
+    for (int i = 0; i < kNumForms; ++i) {
+        Opts g64;
+        g64.i("N", N).i("K", K).i("group", 64).s("dtype", kForms[i].dtype);
+        CHECK_EQ(layout_of(nGgml, g64, q[i], N, K, B, { "codes" }), RAD_E_DTYPE);
+    }
+    Opts nodtype;
+    nodtype.i("N", N).i("K", K).i("group", 32);
+    CHECK_EQ(layout_of(nGgml, nodtype, q[1], N, K, B, { "codes" }), RAD_E_DTYPE);
+    CHECK_EQ(layout_of(nGgml, kp[1], q[1], N, K, 6, { "scale" }), RAD_E_UNSUPPORTED);
+    /* b_scale takes every one of its roles, in order, and b the codes alone */
+    CHECK_EQ(layout_of(nGgml, kp[1], q[1], N, K, BSCALE, { "scale", "scale.1", "min" }),
+             RAD_E_SHAPE);
+    CHECK_EQ(layout_of(nGgml, kp[1], q[1], N, K, BSCALE, { "scale", "scale.1", "min.1", "min" }),
+             RAD_E_SHAPE);
+    CHECK_EQ(layout_of(nGgml, kp[2], q[2], N, K, BSCALE, { "scale.1", "scale" }), RAD_E_SHAPE);
+    CHECK_EQ(layout_of(nGgml, kp[0], q[0], N, K, BSCALE, { "scale", "codes" }), RAD_E_SHAPE);
+    CHECK_EQ(layout_of(nGgml, kp[0], q[0], N, K, B, { "scale" }), RAD_E_SHAPE);
+    {
+        /* K a whole unit (a superblock, 64 at Q8_0); N a whole n-tile */
+        Opts k320;
+        k320.i("N", N).i("K", 320).i("group", 32).s("dtype", "q4_ka16");
+        CHECK_EQ(layout_of(nGgml, k320, q[1], N, K, B, { "codes" }), RAD_E_SHAPE);
+        Opts n40;
+        n40.i("N", 40).i("K", K).i("group", 32).s("dtype", "q4_ka16");
+        CHECK_EQ(layout_of(nGgml, n40, q[1], N, K, B, { "codes" }), RAD_E_SHAPE);
+        for (const int64_t k : { 96, 128 }) {
+            Opts qo, k8;
+            qo.s("type", "q8_0");
+            k8.i("N", N).i("K", k).i("group", 32).s("dtype", "q8_0a16");
+            const Quantised small = quantise(quantizer("ggml"), qo, "blk.0.ffn_down.weight", N, k,
+                                             weight(N, k, 51, 1, 32));
+            REQUIRE_EQ(small.status, RAD_OK);
+            CHECK_EQ(layout_of(nGgml, k8, small, N, k, B, { "codes" }),
+                     k % 64 ? RAD_E_SHAPE : RAD_OK);
+        }
+    }
+}
+
+/* llama.cpp's block types have a table in each of three places that never see each other: the
+ * core's GGUF reader (core/format/ggml_planes.h), libref's gemm_nt_q (ref_planes.h) and libr4d's
+ * (r4d_ggml_form.h). Over every ggml type number, the core reads a type as libquant writes it, and
+ * libref's and libr4d's layout hooks take libquant's planes of it under the same one dtype exactly
+ * when the core reads it. A table that gains a type the others lack, or spells its planes
+ * otherwise, fails here. The dtypes tried are every type's name with "a16" and every one libr4d
+ * lists. */
+TEST(ggml_types_read_alike_by_the_core_libref_and_libr4d) {
+    NEED_LIBQUANT();
+    const std::string lib = home() + "/kernels/libref.so";
+    void* so = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!so) ARTIFACT_MISSING(lib + " (does not load: " + dlerror() + ")");
+    const auto count = (int (*)(void))dlsym(so, "rad_kernel_count");
+    const auto at = (const RadKernelInfo* (*)(int))dlsym(so, "rad_kernel_at");
+    REQUIRE(count && at);
+    RadLayoutFn ref = nullptr;
+    for (int i = 0; i < count(); ++i)
+        if (!std::strcmp(at(i)->name, "ref_gemm_nt_q")) ref = at(i)->layout;
+    REQUIRE(ref != nullptr);
+    const RadQuantizerInfo* ggml = quantizer("ggml");
+    REQUIRE(ggml != nullptr);
+
+    const uint32_t kTypes = 256;     /* past every ggml type number */
+    std::set<std::string> dtypes;
+    for (uint32_t t = 0; t < kTypes; ++t)
+        if (const rad::GgufDtype* gd = rad::gguf_dtype(t)) {
+            std::string dt = gd->name;
+            for (char& c : dt) c = (char)std::tolower((unsigned char)c);
+            dtypes.insert(dt + "a16");
+        }
+    for (const r4d_ggml::Form& f : r4d_ggml::kForms) dtypes.insert(f.dtype);
+
+    const int64_t N = 16, K = 512;
+    std::set<std::string> by_r4d_all;
+    for (uint32_t t = 0; t < kTypes; ++t) {
+        const rad::GgufDtype* gd = rad::gguf_dtype(t);
+        RadEncoding core, written;
+        const bool read = rad::ggml_plane_encoding(t, &core);
+        bool writes = false;
+        if (gd) {
+            Opts o;
+            o.s("type", gd->name);
+            const RadQuantWeight qw = weight_of("w", N, K, nullptr);
+            /* libquant says so on stderr for every type it does not write */
+            stderr_of([&] { writes = ggml->encoding(o.data(), o.n(), &qw, &written) == RAD_OK; });
+        }
+        if (read && !(writes && rad_enc_equal(&core, &written))) {
+            std::fprintf(stderr, "  type %u: the core reads planes libquant does not write\n", t);
+            CHECK(false);
+        }
+        if (!writes) continue;
+        /* the codes plane as the loader hands it over; a layout hook reads only its shape */
+        const int sel[1] = { 0 };
+        int64_t rows = 0, cols = 0;
+        rad_enc_plane_dims(&written.plane[0], N, K, &rows, &cols);
+        RadTensor codes{};
+        codes.dtype = written.plane[0].dtype;
+        codes.rank = 2;
+        codes.shape[0] = rows;
+        codes.shape[1] = cols;
+        codes.stride[0] = cols;
+        codes.stride[1] = 1;
+        std::string by_ref, by_r4d;
+        for (const std::string& dt : dtypes) {
+            Opts kp;
+            kp.i("N", N).i("K", K).s("dtype", dt.c_str());
+            RadLayout L{};
+            if (ref(kp.data(), kp.n(), B, &written, sel, &codes, 1, &L) == RAD_OK)
+                by_ref += dt + " ";
+            if (r4d_rad_layout_ggml(kp.data(), kp.n(), B, &written, sel, &codes, 1, &L) == RAD_OK) {
+                by_r4d += dt + " ";
+                by_r4d_all.insert(dt);
+            }
+        }
+        if (by_ref != by_r4d || by_ref.empty() == read ||
+            std::count(by_ref.begin(), by_ref.end(), ' ') > 1) {
+            std::fprintf(stderr, "  %s: the core %s it, libref takes [%s], libr4d [%s]\n", gd->name,
+                         read ? "reads" : "does not read", by_ref.c_str(), by_r4d.c_str());
+            CHECK(false);
+        }
+    }
+    /* and no libr4d form is left without its type */
+    CHECK_EQ(by_r4d_all.size(), (size_t)r4d_ggml::kNumForms);
+    dlclose(so);
 }
 
 /* tools/opshapes.cpp sizes a packed weight from the kernel's stored form, because no schema states

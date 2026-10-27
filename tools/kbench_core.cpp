@@ -69,6 +69,11 @@ const std::vector<TolRow> g_tol = {
     { "gemm_nt",      "f32",      2e-5 },
     /* Both sides read the same E4M3 codes and scales; only the summation order differs. */
     { "gemm_nt",      "fp8a8",    5e-3 },
+    /* llama.cpp's planes against an f16 activation: both sides decode them exactly, so only the
+     * summation order and the bf16 store of the sum differ, a bf16 GEMM's tolerance. */
+    { "gemm_nt_q",    "q8_0a16",  8e-3 },
+    { "gemm_nt_q",    "q4_ka16",  8e-3 },
+    { "gemm_nt_q",    "q6_ka16",  8e-3 },
     { "gemm_nt",      "*",        3e-2 },   /* w4a8, w4a16, mxfp4a8: the quant dominates */
     { "logits_gemm",  "bf16",     8e-3 },
     { "logits_gemm",  "f32",      2e-5 },

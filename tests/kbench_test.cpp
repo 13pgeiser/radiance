@@ -121,6 +121,8 @@ TEST(the_tolerance_reads_the_attention_and_cache_dtypes) {
     CHECK_EQ(kb::tolerance_for("gemm_nt", geom({ { "dtype", "bf16" } }), "y").rel_l2, 8e-3);
     CHECK_EQ(kb::tolerance_for("gemm_nt_q", geom({ { "dtype", "fp8a8" } }), "y").rel_l2, 5e-3);
     CHECK_EQ(kb::tolerance_for("gemm_nt_q", geom({ { "dtype", "w4a8" } }), "y").rel_l2, 3e-2);
+    for (const char* dt : { "q8_0a16", "q4_ka16", "q6_ka16" })
+        CHECK_EQ(kb::tolerance_for("gemm_nt_q", geom({ { "dtype", dt } }), "y").rel_l2, 8e-3);
     CHECK_EQ(kb::tolerance_for("gemm_nt_q_gated", geom({ { "dtype", "fp8a8" } }), "q").rel_l2,
              3e-2);
     CHECK_EQ(kb::tolerance_for("rope_table", geom({ { "dtype", "f32" } }), "cos").rel_l2, 1e-5);

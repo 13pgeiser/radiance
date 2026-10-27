@@ -260,7 +260,13 @@ enum {
     R4D_DT_MOEW5      = RAD_DT_PLUGIN_BASE + 8,
     /* The M2XFP4 GEMMs' stored weight: R4D_DT_MXFP4_FRAG's fragment-order e2m1 codes, then the
      * [K/32][N] meta plane the kernel reads beside the E8M0 exponents (r4d_layout.cpp, m2xfp4). */
-    R4D_DT_M2XFP4_FRAG = RAD_DT_PLUGIN_BASE + 9
+    R4D_DT_M2XFP4_FRAG = RAD_DT_PLUGIN_BASE + 9,
+    /* The K-quants' b_scale: per (n-tile, superblock, row) a 16-byte record of the superblock's
+     * scales, Q6_K's f16 d after them as one stream (r4d_layout.cpp, ggml). */
+    R4D_DT_KQ_SB      = RAD_DT_PLUGIN_BASE + 10,
+    /* q6_ka16's weight: R4D_DT_W4_FRAG's nibbles of the low four bits, then bits 4 and 5 as two
+     * w5-style dwords per (n-tile, 64 of K, lane) (r4d_layout.cpp, ggml). */
+    R4D_DT_Q6_K_FRAG  = RAD_DT_PLUGIN_BASE + 11
 };
 
 /* The grouped MoE GEMM's code tables, as the four dwords w4_e4m3's byte permutes read

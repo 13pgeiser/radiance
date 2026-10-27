@@ -153,6 +153,11 @@ set(R4D_UNITS
   # plane more. Same bands and fold as the OCP rows; the meta multipliers ride r4d_m2xfp4.h's table.
   "r4d_gemm_m2xfp4a8_tiled|"
   "r4d_gemm_m2xfp4a8_decode|"
+  # llama.cpp's Q8_0, Q4_K and Q6_K against an f16 activation: one f16-WMMA body over the three
+  # forms (r4d_ggml.h), reading the planes as r4d_layout.cpp stores them; the decode band, then the
+  # prefill band with the activation staged in LDS.
+  "r4d_gemm_ggml_a16_nt_m64|"
+  "r4d_gemm_ggml_a16_tiled|"
   # Block-scaled FP8 (the format Qwen3.8-27B-FP8 ships in). The 128x128 block is fixed by the
   # checkpoint, and the entry points reject a mismatch.
   "r4d_gemm_fp8a16_nt_m1|"

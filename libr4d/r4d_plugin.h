@@ -487,6 +487,10 @@ int r4d_rad_gemm_m2xfp4a8_tiled(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_m2xfp4a8_tiled_scratch(const RadArgs*);
 int r4d_rad_gemm_m2xfp4a8_decode(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_m2xfp4a8_decode_scratch(const RadArgs*);
+/* llama.cpp's Q8_0, Q4_K and Q6_K, one shim a band for its three rows, `dtype` picks the form:
+ * M <= 64 (r4d_gemm_ggml_a16_nt_m64.hip) and M >= 65 (r4d_gemm_ggml_a16_tiled.hip). */
+int r4d_rad_gemm_ggml_a16_m64(const RadArgs*, RadStream);
+int r4d_rad_gemm_ggml_a16_tiled(const RadArgs*, RadStream);
 int r4d_rad_gemm_mxfp4a8_gated_wide(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_mxfp4a8_gated_wide_scratch(const RadArgs*);
 int r4d_rad_dequant_w4      (const RadArgs*, RadStream);
@@ -703,6 +707,14 @@ int r4d_rad_layout_m2xfp4(const RadParam*, int, int, const RadEncoding*, const i
                           const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_m2xfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                             const RadTensor*, int, void*, int64_t);
+/* llama.cpp's GEMMs (r4d_layout.cpp, ggml): q8_0a16, q4_ka16 and q6_ka16, its planes in
+ * fragment order. One trio answers all three; the `dtype` parameter picks the form. */
+int r4d_rad_layout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                        const RadTensor*, int, RadLayout*);
+int r4d_rad_relayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, void*, int64_t);
+int r4d_rad_unrelayout_ggml(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const void*, int64_t, const RadTensor*, int);
 int r4d_rad_layout_givens_pairs(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_givens_pairs(const RadParam*, int, int, const RadEncoding*, const int*,

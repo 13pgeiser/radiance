@@ -513,6 +513,20 @@ void r4d_gemm_w8a16_nt_m64(long a, long wq, long wsz, long c, int M, int K, int 
 int  r4d_gemm_w8a16_nt_m64_max_m(void);
 int  r4d_gemm_w8a16_nt_m64_group(void);
 
+// llama.cpp's Q8_0, Q4_K and Q6_K against an f16 activation, M up to 64: the gemm_nt_q rows at
+// q8_0a16, q4_ka16 and q6_ka16. `form` is 0 Q8_0, 1 Q4_K, 2 Q6_K (r4d_ggml_form.h); `wq` and
+// `ws` are b and b_scale as r4d_rad_relayout_ggml stores them. SK waves split K, each a whole
+// number of the form's units (64 K at Q8_0, 256 at the K-quants), SK * 32 <= 1024. bf16 C. Returns
+// 0, or a negative RAD_E_* code for a shape or form it does not serve.
+int  r4d_gemm_ggml_a16_nt_m64(long a, long wq, long ws, long c, int M, int K, int N, int form,
+                              int SK, long stream);
+// The same GEMM at prefill row counts (the rows take M from 65): 64 x 64 of C a block of eight
+// waves, the activation staged through LDS 64 K at a time, the weight read as the decode kernel
+// reads it, the same operands. K a multiple of the form's unit, N of 16, 1 <= M <= 65536. bf16 C.
+// Returns 0, or a negative RAD_E_* code for a shape or form it does not serve.
+int  r4d_gemm_ggml_a16_tiled(long a, long wq, long ws, long c, int M, int K, int N, int form,
+                             long stream);
+
 
 // Exact per-row top-R of a wide bf16 matrix (the row_topk op, r4d_rowtopk_bf16.hip): the number
 // of chunks a launch over N columns uses for a requested chunk count NCH. The chunk width is

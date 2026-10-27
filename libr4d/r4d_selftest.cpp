@@ -40,6 +40,7 @@
 #include "r4d_hc_fp8.h"
 #include "r4d_fp8_frag.h"
 #include "r4d_fp8_lm.h"
+#include "r4d_ggml_form.h"
 #include "rad_encoding.h"
 #include "rad_philox.h"
 #include "rad_sample.h"
@@ -2173,7 +2174,7 @@ static Planes share(const Planes& p, int64_t r0, int64_t r1, int64_t c0, int64_t
  * `out` (relayout), or RAD_E_UNSUPPORTED with the one selected plane unchanged (a hook's "stored as
  * is", or a row with no hook). Anything else is the hook's refusal. */
 static int stored(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
-                  const Planes& p, std::initializer_list<const char*> roles,
+                  const Planes& p, const std::vector<const char*>& roles,
                   std::vector<uint8_t>* out, RadLayout* lay = nullptr) {
     int sel[RAD_ENC_MAX_PLANES];
     RadTensor pt[RAD_ENC_MAX_PLANES];
@@ -2205,7 +2206,7 @@ static int stored(const RadKernelInfo* r, const std::vector<RadParam>& lp, int o
 /* The row's inverse of `stored`, which must give back exactly the planes it was handed. `why`
  * says what differed, or that the row has no inverse. */
 static bool restores(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
-                     const Planes& p, std::initializer_list<const char*> roles,
+                     const Planes& p, const std::vector<const char*>& roles,
                      const std::vector<uint8_t>& bytes, std::string* why) {
     if (!r->unrelayout) { *why = "the row publishes no inverse"; return false; }
     int sel[RAD_ENC_MAX_PLANES];
@@ -5011,6 +5012,168 @@ static void m2xfp4a8_numeric(const Plugin& pl, const char* row, int64_t M, int64
     char d[96];
     std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
     ok(nm, rel < 4e-2, d);
+}
+
+/* An f16 super-scale (d, dmin) from a hash: about one in thirteen zero, one in thirteen subnormal,
+ * the rest normal over 2^-9 .. 2^-3. */
+static uint16_t ggml_draw_d(uint32_t h) {
+    if (h % 13 == 5) return 0;
+    if (h % 13 == 7) return (uint16_t)(1 + (h >> 8) % 1023);
+    return (uint16_t)((((h >> 8) % 6 + 6) << 10) | ((h >> 16) & 1023));
+}
+
+/* llama.cpp's planes for an [n, K] weight in the encoding libquant's ggml quantiser writes
+ * (r4d_ggml_form.h): every integer plane over its full range from a hash, the f16 ones by
+ * ggml_draw_d. */
+static Planes ggml_planes(int form, int64_t n_rows, int64_t K) {
+    const r4d_ggml::Form& f = r4d_ggml::kForms[form];
+    Planes p;
+    rad_enc_clear(&p.enc);
+    rad_enc_copy_str(p.enc.scheme, "affine");
+    for (int i = 0; i < f.n_planes; ++i)
+        rad_enc_add_plane(&p.enc, f.role[i], f.dt[i], 1, f.block[i]);
+    p.size(n_rows, K);
+    for (int i = 0; i < p.enc.n_planes; ++i) {
+        const uint32_t dt = p.enc.plane[i].dtype;
+        const int64_t cols = p.cols[(size_t)i];
+        for (int64_t n = 0; n < n_rows; ++n) {
+            uint8_t* rp = p.data[(size_t)i].data() + n * p.row_bytes(i);
+            for (int64_t c = 0; c < cols; ++c) {
+                const uint32_t h = st_mix32((uint32_t)((n * cols + c) * 8 + i) ^ 0x6a09e667u);
+                if (dt == RAD_F16) ((uint16_t*)rp)[c] = ggml_draw_d(h);
+                else rad_store_bits(rp, rad_dtype_bits(dt), c, h);
+            }
+        }
+    }
+    return p;
+}
+
+/* The form's roles from plane `first` on: 0 for every plane, 1 for b_scale's. */
+static std::vector<const char*> ggml_roles(int form, int first) {
+    const r4d_ggml::Form& f = r4d_ggml::kForms[form];
+    return std::vector<const char*>(f.role + first, f.role + f.n_planes);
+}
+
+/* Row `r`'s stored `operand` from the planes `roles` names, which its unrelayout must give back. */
+static bool ggml_store(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
+                       const Planes& p, const std::vector<const char*>& roles,
+                       std::vector<uint8_t>* out, std::string* why) {
+    const int rc = stored(r, lp, operand, p, roles, out);
+    if (rc != RAD_OK) {
+        *why = "relayout rc " + std::to_string(rc);
+        return false;
+    }
+    if (restores(r, lp, operand, p, roles, *out, why)) return true;
+    *why = "unrelayout: " + *why;
+    return false;
+}
+
+/* Element (n, k) of ggml_planes': the code times the scale chain, less the minimum chain's
+ * product, one rounding a step in T. In double every product is exact. */
+template <class T>
+static T ggml_value(const Planes& p, int form, int64_t n, int64_t k) {
+    const r4d_ggml::Form& f = r4d_ggml::kForms[form];
+    auto at = [&](int i) {
+        return (T)rad_load_f32(p.data[(size_t)i].data() + n * p.row_bytes(i), f.dt[i],
+                               k / f.block[i]);
+    };
+    T v = at(0);
+    for (int i = 1; i <= f.n_scale; ++i) v *= at(i);
+    if (f.n_scale + 1 < f.n_planes) {
+        T m = 1;
+        for (int i = f.n_scale + 1; i < f.n_planes; ++i) m *= at(i);
+        v -= m;
+    }
+    return v;
+}
+
+/* llama.cpp's GEMMs (r4d_gemm_ggml_a16_nt_m64.hip, r4d_gemm_ggml_a16_tiled.hip) against the
+ * planes' meaning, over ggml_planes'. The kernel's bytes come from the row's own hooks, which must
+ * also give the planes back; the reference decodes the planes in double. Both sides read the same
+ * exact codes and scales, so only the f32 sums and the bf16 store differ. y starts as NaN, so an
+ * output the kernel never writes shows. */
+static void ggml_numeric(const Plugin& pl, const char* row, const char* dtype, int64_t M,
+                         int64_t N, int64_t K) {
+    if (!sel(row)) return;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld", row, (long long)M,
+                  (long long)N, (long long)K);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout || !r->unrelayout) {
+        ok(nm, false, "row or hooks absent");
+        return;
+    }
+    const int form = r4d_ggml::form_of(dtype);
+    const int64_t group = r4d_ggml::kForms[form].group;
+    const Planes p = ggml_planes(form, N, K);
+
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", group), PS("dtype", dtype) };
+    std::vector<uint8_t> wq, ws;
+    std::string why;
+    if (!ggml_store(r, lp, 2, p, { "codes" }, &wq, &why) ||
+        !ggml_store(r, lp, 3, p, ggml_roles(form, 1), &ws, &why)) {
+        ok(nm, false, why);
+        return;
+    }
+
+    std::vector<uint16_t> ha((size_t)(M * K)), hy((size_t)(M * N), 0x7fc0);    /* y: bf16 NaN */
+    std::vector<double> av((size_t)(M * K));
+    for (int64_t i = 0; i < M * K; ++i) {
+        const uint32_t h = st_mix32((uint32_t)i ^ 0x3c6ef372u);
+        ha[(size_t)i] = rad_f32_to_f16((float)((int)(h % 4097) - 2048) / 1024.0f);   /* exact */
+        av[(size_t)i] = (double)rad_f16_to_f32(ha[(size_t)i]);
+    }
+    void* d_a = dalloc(ha.size() * 2);
+    void* d_w = dalloc(wq.size());
+    void* d_s = dalloc(ws.size());
+    void* d_y = dalloc(hy.size() * 2);
+    if (!d_a || !d_w || !d_s || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_a, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, ws.data(), ws.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_y, hy.data(), hy.size() * 2, hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts = {
+        T(d_a, RAD_F16, { M, K }), T(nullptr, RAD_F32, { M }),
+        T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
+        T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 }),
+    };
+    absent(ts[1]);
+    absent(ts[5]);
+    absent(ts[6]);
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", group),
+                                 PS("dtype", dtype) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm, false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(hy.data(), d_y, hy.size() * 2, hipMemcpyDeviceToHost);
+
+    int64_t unwritten = 0;
+    for (const uint16_t v : hy) unwritten += !std::isfinite(h_bf16(v));
+    /* Every column for small N, an odd stride otherwise, always including the last column. */
+    const int64_t nstep = N > 96 ? (N / 96) | 1 : 1;
+    std::vector<double> w((size_t)K);
+    double num = 0, den = 0;
+    for (int64_t n = 0; n < N; n = (n + 1 == N) ? N : std::min(n + nstep, N - 1)) {
+        for (int64_t k = 0; k < K; ++k) w[(size_t)k] = ggml_value<double>(p, form, n, k);
+        for (int64_t i = 0; i < M; ++i) {
+            double acc = 0;
+            for (int64_t k = 0; k < K; ++k) acc += av[(size_t)(i * K + k)] * w[(size_t)k];
+            const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
+            num += d * d;
+            den += acc * acc;
+        }
+    }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[96];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e, %lld non-finite", rel, (long long)unwritten);
+    ok(nm, unwritten == 0 && rel < 4e-3, d);
 }
 
 /* What givens_numeric runs: the sequential rotation to f16, or the dense rotation with either
@@ -29884,6 +30047,29 @@ static void device_phase(const Plugin& pl) {
         m2xfp4a8_numeric(pl, "gemm_m2xfp4a8_tiled", 300, 272, 576, 2, true);
         m2xfp4a8_numeric(pl, "gemm_m2xfp4a8_tiled", 300, 400, 640, 2, true, {}, 192);
         m2xfp4a8_numeric(pl, "gemm_m2xfp4a8_tiled", 300, 34816, 5120, 0, true, {}, 17408);
+        /* llama.cpp's GEMMs, two rows a form. The decode band's edges (1, 5..13, 64 rows), one
+         * n-tile to 160, one unit to twenty superblocks (Q8_0's 64-K unit at the short end), the
+         * widest split at the narrowest N, and Q4_K at a 27B's ffn_down depth (K = 17408). The
+         * prefill band's edge at one block column, 300 rows (the last band partial, N past whole
+         * blocks) and a 2100-row chunk. */
+        static const struct {
+            const char* row; const char* tiled; const char* dtype; int64_t kshort;
+        } kGgRows[] = {
+            { "gemm_q8_0a16_nt_m64", "gemm_q8_0a16_nt_tiled", "q8_0a16", 64 },
+            { "gemm_q4_ka16_nt_m64", "gemm_q4_ka16_nt_tiled", "q4_ka16", 256 },
+            { "gemm_q6_ka16_nt_m64", "gemm_q6_ka16_nt_tiled", "q6_ka16", 256 },
+        };
+        for (const auto& g : kGgRows) {
+            ggml_numeric(pl, g.row, g.dtype, 1, 16, g.kshort);
+            ggml_numeric(pl, g.row, g.dtype, 5, 272, 1280);
+            ggml_numeric(pl, g.row, g.dtype, 13, 272, 1536);
+            ggml_numeric(pl, g.row, g.dtype, 64, 2560, 5120);
+            ggml_numeric(pl, g.row, g.dtype, 64, 16, 5120);
+            ggml_numeric(pl, g.tiled, g.dtype, 65, 64, 256);
+            ggml_numeric(pl, g.tiled, g.dtype, 300, 272, 1280);
+            ggml_numeric(pl, g.tiled, g.dtype, 2100, 512, 5120);
+        }
+        ggml_numeric(pl, "gemm_q4_ka16_nt_m64", "q4_ka16", 8, 272, 17408);
         gemm_case(pl, "gemm_w4a8_tiled",     "w4a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
         gemm_case(pl, "gemm_w8a8_tiled",     "w8a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K,   256*(K/128)*2);
         gemm_case(pl, "gemm_w4a8_prefill",   "w4a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);

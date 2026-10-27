@@ -759,7 +759,8 @@ libref describes `b` as one code a byte over [N, K] (i8, u8 at Q4_K) and `b_scal
 products over [N, K / group], at Q4_K [N, 2 K / 32] with each group's `S` then its `O`; the core's
 selection reader hands a tool the same form (core/format/encoding.cpp). On the host the engine
 stores Q8_0's one scale plane as it is and Q4_K's and Q6_K's joined (Weights of several planes),
-and libref forms the same products from them. A device kernel stores its own.
+and libref forms the same products from them. A device kernel stores its own, and libr4d's rows take
+K in whole units of their split: a superblock, but 64 at Q8_0.
 
 `a_sum` removes an asymmetric grid's zero point and `b_ref` is the per-row reference exponent an
 MXFP4 kernel folds its block exponents against. `b_ref` is derived from `b_scale` and does not

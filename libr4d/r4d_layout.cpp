@@ -21,6 +21,7 @@
 
 #include "r4d_plugin.h"
 #include "r4d_enc.h"
+#include "r4d_ggml_form.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -1093,6 +1094,218 @@ extern "C" int r4d_rad_relayout_m2xfp4(const RadParam* p, int n_p, int operand,
         }
         for (long long b = 0; b < nblk; ++b) md[b * g.N + nn] = meta[nn * nblk + b];
     }
+    return RAD_OK;
+}
+
+/* ---- ggml: llama.cpp's Q8_0, Q4_K and Q6_K as the planes libquant's `ggml` quantiser writes
+ * (lq_ggml.cpp, r4d_ggml_form.h), against an f16 activation; `dtype` is q8_0a16, q4_ka16 or
+ * q6_ka16.
+ *
+ * Each operand is exactly its planes' bytes, in the order a kernel reads them. rad-tune sizes its
+ * buffers after the reference form (libref, ref_ggml.cpp), no smaller than any of these, so a
+ * kernel never reads past an allocation; and the oracle needs the unrelayout to give the planes
+ * back bit for bit. The products d * sc and dmin * m would be exact in f32 but do not invert
+ * (sc == 0 loses d), so they are the kernel's to form and the superblock's scales are stored raw.
+ *
+ *   Q8_0  b        i8 codes unchanged at w8's slot: the kernel's sign flip is not the layout's
+ *         b_scale  the f16 plane, tile-major [N/16][K/32 * 16] as w8a8's
+ *   Q4_K  b        u4 codes at w4's slot
+ *         b_scale  one 16-byte record per (n-tile, superblock, row): bytes [6b, 6b+6) of the u6
+ *                  `scale` row (its eight scales, lowest bits first), `scale.1`[b], the same of
+ *                  `min` and `min.1`. The u6 packing makes a superblock's eight values whole bytes,
+ *                  so the record is a copy
+ *   Q6_K  b        the low four bits of the i6 codes (two's complement) at w4's slot, then for each
+ *                  (n-tile, 64 of K, lane) two dwords, bit 4 and bit 5 of the lane's 32 codes, each
+ *                  in w5's bit order. The two sit side by side: one 8-byte load
+ *         b_scale  one record per (n-tile, superblock, row): the superblock's sixteen i8 scales;
+ *                  the f16 d of every record follows as one stream in the records' order
+ *
+ * The hooks read all of this off kForms (r4d_ggml_form.h): the codes' width, the record, the tags.
+ * Anything else is refused: a weight in another encoding would decode to other numbers. */
+namespace {
+using r4d_ggml::kForms;
+
+/* The encoding lq_ggml.cpp's encoding_of writes for the form, no other spelling of it. */
+bool gg_planes(const RadEncoding* enc, const r4d_ggml::Form& f) {
+    if (!enc || !rad_enc_is(enc, "affine") || enc->transform[0] || enc->n_planes != f.n_planes)
+        return false;
+    for (int i = 0; i < f.n_planes; ++i) {
+        const int j = rad_enc_find(enc, f.role[i]);
+        if (j < 0 || (i == 0 && j != 0)) return false;
+        const RadEncPlane& s = enc->plane[j];
+        if (s.kind != RAD_PLANE_TILED || s.dtype != f.dt[i] || s.block[0] != 1 ||
+            s.block[1] != f.block[i])
+            return false;
+    }
+    return true;
+}
+
+int gg_geom(const r4d_ggml::Form& f, const RadParam* p, int n_p, WGeom* g) {
+    if (r4d_pgeti_or(p, n_p, "group", f.group) != f.group) return RAD_E_DTYPE;
+    const int rc = wgeom(p, n_p, f.group, g);
+    if (rc != RAD_OK) return rc;
+    return g->K % f.unit ? RAD_E_SHAPE : RAD_OK;
+}
+
+int gg_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                  const RadTensor* pl, int n, RadLayout* out, WGeom* gout, int* fout) {
+    if (!out || !pl) return RAD_E_INVAL;
+    const int form = r4d_ggml::form_of(r4d_pgets(p, n_p, "dtype"));
+    if (form < 0) return RAD_E_DTYPE;
+    const r4d_ggml::Form& f = kForms[form];
+    WGeom g;
+    const int rc = gg_geom(f, p, n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (!gg_planes(enc, f)) return RAD_E_DTYPE;
+    if (gout) *gout = g;
+    if (fout) *fout = form;
+    if (operand == Q_BSCALE) {
+        if (!r4d_enc::selects_roles(enc, sel, n, f.role + 1, f.n_planes - 1)) return RAD_E_SHAPE;
+        long long bytes = 0;
+        for (int i = 0; i < n; ++i) {
+            if (!dims(pl[i], g.N, g.K / f.block[i + 1])) return RAD_E_SHAPE;
+            bytes += g.N * rad_enc_row_bytes(f.dt[i + 1], g.K / f.block[i + 1]);
+        }
+        fill(out, f.bs_tag, f.bs_dt, g.N / R4D_NTILE, g.K / f.rec_k * R4D_NTILE, bytes);
+        return RAD_OK;
+    }
+    if (operand != Q_B) return RAD_E_UNSUPPORTED;
+    if (!selects(enc, sel, n, "codes") || !dims(pl[0], g.N, g.K)) return RAD_E_SHAPE;
+    fill(out, f.b_tag, f.b_dt, g.N, g.K, g.N * g.K * rad_dtype_bits(f.dt[0]) / 8);
+    return RAD_OK;
+}
+
+/* A row of a selected plane, writable: the unrelayout fills the caller's planes. */
+uint8_t* gg_row(const RadTensor& t, long long r) {
+    return (uint8_t*)t.data + r * rad_enc_row_bytes(t.dtype, t.shape[1]);
+}
+
+/* Where code (n, k) lands: w4's dword and nibble for its low four bits, and for each of the n_hi
+ * bits above them a dword of its own per (n-tile, 64 of K, lane), side by side, at the bit w5's
+ * fifth-bit dword gives the nibble position. */
+struct GgSlot { long long word, hi; int nib, bit; };
+
+GgSlot gg_slot(const WGeom& g, long long n, long long k, int n_hi) {
+    GgSlot s;
+    w4_slot(g, n, k, &s.word, &s.nib);
+    const int e = s.nib % 2 == 0 ? s.nib / 2 : 4 + s.nib / 2;
+    s.hi = s.word / 4 * n_hi;
+    s.bit = (int)(s.word % 4) * 8 + e;
+    return s;
+}
+
+void gg_codes_write(const r4d_ggml::Form& f, const WGeom& g, const RadTensor& codes, uint8_t* d) {
+    const int bits = rad_dtype_bits(f.dt[0]), n_hi = bits - 4;
+    uint32_t* wq = (uint32_t*)d;
+    uint32_t* hi = wq + g.N * g.K / 8;                    /* after the N*K/2 bytes of nibbles */
+    for (long long n = 0; n < g.N; ++n) {
+        const uint8_t* row = gg_row(codes, n);
+        for (long long k = 0; k < g.K; ++k) {
+            const uint32_t q = rad_load_bits(row, bits, k);
+            if (bits == 8) {
+                d[w8_slot(g, n, k)] = (uint8_t)q;
+                continue;
+            }
+            const GgSlot s = gg_slot(g, n, k, n_hi);
+            wq[s.word] |= (q & 15u) << (4 * s.nib);
+            for (int j = 0; j < n_hi; ++j) hi[s.hi + j] |= ((q >> (4 + j)) & 1u) << s.bit;
+        }
+    }
+}
+
+void gg_codes_read(const r4d_ggml::Form& f, const WGeom& g, const uint8_t* d,
+                   const RadTensor& codes) {
+    const int bits = rad_dtype_bits(f.dt[0]), n_hi = bits - 4;
+    const uint32_t* wq = (const uint32_t*)d;
+    const uint32_t* hi = wq + g.N * g.K / 8;
+    std::memset(codes.data, 0, (size_t)(g.N * rad_enc_row_bytes(codes.dtype, g.K)));
+    for (long long n = 0; n < g.N; ++n) {
+        uint8_t* row = gg_row(codes, n);
+        for (long long k = 0; k < g.K; ++k) {
+            uint32_t q;
+            if (bits == 8) {
+                q = d[w8_slot(g, n, k)];
+            } else {
+                const GgSlot s = gg_slot(g, n, k, n_hi);
+                q = (wq[s.word] >> (4 * s.nib)) & 15u;
+                for (int j = 0; j < n_hi; ++j) q |= ((hi[s.hi + j] >> s.bit) & 1u) << (4 + j);
+            }
+            rad_store_bits(row, bits, k, q);
+        }
+    }
+}
+
+/* Every byte span of the scale planes and where it lies in the stored form: `span(plane, offset,
+ * len)` for the plane's bytes and the stored offset. The relayout copies one way and the unrelayout
+ * the other, so the inverse is the same map and moves every byte of every plane. */
+template <class Span>
+void gg_scale_spans(const r4d_ggml::Form& f, const WGeom& g, const RadTensor* pl, Span&& span) {
+    const int np = f.n_planes - 1;
+    const long long nrec = g.K / f.rec_k, recs = g.N * nrec;
+    long long len[4], at[4], rec_bytes = 0;
+    for (int i = 0; i < np; ++i) len[i] = rad_enc_row_bytes(f.dt[i + 1], f.rec_k / f.block[i + 1]);
+    for (int i = 0; i < f.n_rec; ++i) {
+        at[i] = rec_bytes;
+        rec_bytes += len[i];
+    }
+    long long stream = recs * rec_bytes;
+    for (int i = f.n_rec; i < np; ++i) {
+        at[i] = stream;
+        stream += recs * len[i];
+    }
+    for (long long n = 0; n < g.N; ++n) {
+        const long long t = n / R4D_NTILE, r = n % R4D_NTILE;
+        for (long long b = 0; b < nrec; ++b) {
+            const long long rec = (t * nrec + b) * R4D_NTILE + r;
+            for (int i = 0; i < np; ++i)
+                span(gg_row(pl[i], n) + len[i] * b,
+                     i < f.n_rec ? rec_bytes * rec + at[i] : at[i] + len[i] * rec, (size_t)len[i]);
+        }
+    }
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_ggml(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                   const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    return gg_enc_layout(p, n_p, operand, enc, sel, pl, n, out, nullptr, nullptr);
+}
+
+extern "C" int r4d_rad_relayout_ggml(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                     int n, void* dst, int64_t dst_bytes) {
+    RadLayout L;
+    WGeom g;
+    int f;
+    const int rc = gg_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, &f);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes) return RAD_E_SHAPE;
+    std::memset(dst, 0, (size_t)dst_bytes);
+    uint8_t* d = (uint8_t*)dst;
+    if (operand == Q_BSCALE)
+        gg_scale_spans(kForms[f], g, pl, [d](uint8_t* plane, long long at, size_t len) {
+            std::memcpy(d + at, plane, len);
+        });
+    else
+        gg_codes_write(kForms[f], g, pl[0], d);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_unrelayout_ggml(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel, const void* src,
+                                       int64_t src_bytes, const RadTensor* pl, int n) {
+    RadLayout L;
+    WGeom g;
+    int f;
+    const int rc = gg_enc_layout(p, n_p, operand, enc, sel, pl, n, &L, &g, &f);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes) return RAD_E_SHAPE;
+    const uint8_t* d = (const uint8_t*)src;
+    if (operand == Q_BSCALE)
+        gg_scale_spans(kForms[f], g, pl, [d](uint8_t* plane, long long at, size_t len) {
+            std::memcpy(plane, d + at, len);
+        });
+    else
+        gg_codes_read(kForms[f], g, d, pl[0]);
     return RAD_OK;
 }
 

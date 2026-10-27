@@ -5092,6 +5092,32 @@ static const RadConstraint cGemmM2xfp4A8Decode[] = {
 static const RadConstraint cGemmM2xfp4A8Tiled[] = {
     C_GE("M", 1), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "m2xfp4"),
 };
+/* llama.cpp's GEMMs (r4d_gemm_ggml_a16_nt_m64.hip), one row a form. K is whole superblocks at the
+ * K-quants and whole 64-K units at Q8_0 (the split's unit); the group is the form's first-level
+ * scale block, so a weight declared at another group gets no kernel rather than this one's. */
+static const RadConstraint cGemmNtQ8_0A16[] = {
+    C_LE("M", 64), C_DIV("K", 64), C_DIV("N", 16), C_EQ("group", 32), C_IN("dtype", "q8_0a16"),
+};
+static const RadConstraint cGemmNtQ4KA16[] = {
+    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", 32), C_IN("dtype", "q4_ka16"),
+};
+static const RadConstraint cGemmNtQ6KA16[] = {
+    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", 16), C_IN("dtype", "q6_ka16"),
+};
+/* Their prefill band (r4d_gemm_ggml_a16_tiled.hip), cGemmNtTiled's M range. No N floor as there:
+ * past 64 rows no other row serves these dtypes. K % 64 at Q8_0 is also the staged slab's depth. */
+static const RadConstraint cGemmNtQ8_0A16Tiled[] = {
+    C_GE("M", 65), C_LE("M", 65536), C_DIV("K", 64), C_DIV("N", 16), C_EQ("group", 32),
+    C_IN("dtype", "q8_0a16"),
+};
+static const RadConstraint cGemmNtQ4KA16Tiled[] = {
+    C_GE("M", 65), C_LE("M", 65536), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", 32),
+    C_IN("dtype", "q4_ka16"),
+};
+static const RadConstraint cGemmNtQ6KA16Tiled[] = {
+    C_GE("M", 65), C_LE("M", 65536), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", 16),
+    C_IN("dtype", "q6_ka16"),
+};
 /* r4d_gemm_w8a8_tiled: the same kernel at radix 8. Its asym arm is not declared in r4d.h, so
  * `w8a8_asym` is absent from the dtype set. */
 static const RadConstraint cGemmW8A8Tiled[] = {
@@ -8007,6 +8033,86 @@ R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512,
   ROW(cGemmM2xfp4A8Tiled), ROW(tGemmMxfp4Tiled), nullptr,
   nullptr, nullptr, r4d_rad_gemm_m2xfp4a8_tiled, r4d_rad_gemm_m2xfp4a8_tiled_scratch,
   r4d_rad_layout_m2xfp4, r4d_rad_relayout_m2xfp4 },
+
+/* llama.cpp's Q8_0, Q4_K and Q6_K against an f16 activation (r4d_gemm_ggml_a16_nt_m64.hip): one
+ * f16-WMMA body and one shim over the three forms, the planes stored byte for byte by one hook trio
+ * (r4d_layout.cpp, ggml). With the prefill rows below, the only rows at these dtypes, their bands
+ * disjoint, so R4D_PRIO_ONLY; the split is pick_sk's, nothing to tune. */
+{ "gemm_q8_0a16_nt_m64", "gemm_nt_q", "gemm",
+  "llama.cpp's Q8_0 GEMM for M <= 64: f16 WMMA over the codes, the scale applied to the f32 "
+  "accumulator per 32 K, split-K reduced in LDS",
+  "M <= 64; N a multiple of 16; K a multiple of 64; the codes at w8's fragment order, the f16 "
+  "scales tile-major",
+  "f16 A, i8 W with an f16 scale per 32 K, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQ8_0A16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_ggml_a16_m64, nullptr, r4d_rad_layout_ggml, r4d_rad_relayout_ggml,
+  nullptr, r4d_rad_unrelayout_ggml },
+
+{ "gemm_q4_ka16_nt_m64", "gemm_nt_q", "gemm",
+  "llama.cpp's Q4_K GEMM for M <= 64: f16 WMMA over the codes, d * sc and dmin * m formed per 32 K "
+  "and applied to the f32 accumulator, the minimum against the activation's sum from a WMMA "
+  "against ones, split-K reduced in LDS",
+  "M <= 64; N a multiple of 16; K a multiple of 256; the codes at w4's fragment order, one 16-byte "
+  "scale record per (n-tile, superblock, row)",
+  "f16 A, u4 W with a u6 scale and minimum per 32 K under an f16 d and dmin per 256 K, bf16 C, "
+  "fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQ4KA16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_ggml_a16_m64, nullptr, r4d_rad_layout_ggml, r4d_rad_relayout_ggml,
+  nullptr, r4d_rad_unrelayout_ggml },
+
+{ "gemm_q6_ka16_nt_m64", "gemm_nt_q", "gemm",
+  "llama.cpp's Q6_K GEMM for M <= 64: f16 WMMA over the codes, d * sc formed per 16 K and applied "
+  "to the f32 accumulator, split-K reduced in LDS",
+  "M <= 64; N a multiple of 16; K a multiple of 256; the codes' low four bits at w4's fragment "
+  "order and bits 4 and 5 beside them, one 16-byte record of i8 scales per (n-tile, superblock, "
+  "row) and an f16 d stream",
+  "f16 A, i6 W with an i8 scale per 16 K under an f16 d per 256 K, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQ6KA16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_ggml_a16_m64, nullptr, r4d_rad_layout_ggml, r4d_rad_relayout_ggml,
+  nullptr, r4d_rad_unrelayout_ggml },
+
+/* The same GEMMs at prefill row counts (r4d_gemm_ggml_a16_tiled.hip) over the same stored weight
+ * and hooks: a 64 x 64 tile, the activation staged through LDS, the weight read through the decode
+ * kernel's policies. One shim for the three, no split, nothing to tune. */
+{ "gemm_q8_0a16_nt_tiled", "gemm_nt_q", "gemm",
+  "llama.cpp's Q8_0 GEMM at prefill row counts: eight waves a 64 x 64 tile over an LDS-staged "
+  "64-deep activation slab, the codes read in fragment order from global memory, the scale applied "
+  "to the f32 accumulator per 32 K",
+  "65 <= M <= 65536; N a multiple of 16; K a multiple of 64; gemm_q8_0a16_nt_m64's stored weight; "
+  "rows past M and n-tiles past N clamped, never stored",
+  "f16 A, i8 W with an f16 scale per 32 K, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQ8_0A16Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_ggml_a16_tiled, nullptr, r4d_rad_layout_ggml,
+  r4d_rad_relayout_ggml, nullptr, r4d_rad_unrelayout_ggml },
+
+{ "gemm_q4_ka16_nt_tiled", "gemm_nt_q", "gemm",
+  "llama.cpp's Q4_K GEMM at prefill row counts: eight waves a 64 x 64 tile over an LDS-staged "
+  "64-deep activation slab, the codes read in fragment order from global memory, d * sc and "
+  "dmin * m applied to the f32 accumulator per 32 K, the minimum against a WMMA against ones",
+  "65 <= M <= 65536; N a multiple of 16; K a multiple of 256; gemm_q4_ka16_nt_m64's stored weight; "
+  "rows past M and n-tiles past N clamped, never stored",
+  "f16 A, u4 W with a u6 scale and minimum per 32 K under an f16 d and dmin per 256 K, bf16 C, "
+  "fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQ4KA16Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_ggml_a16_tiled, nullptr, r4d_rad_layout_ggml,
+  r4d_rad_relayout_ggml, nullptr, r4d_rad_unrelayout_ggml },
+
+{ "gemm_q6_ka16_nt_tiled", "gemm_nt_q", "gemm",
+  "llama.cpp's Q6_K GEMM at prefill row counts: eight waves a 64 x 64 tile over an LDS-staged "
+  "64-deep activation slab, the codes read in fragment order from global memory, d * sc applied "
+  "to the f32 accumulator per 16 K",
+  "65 <= M <= 65536; N a multiple of 16; K a multiple of 256; gemm_q6_ka16_nt_m64's stored weight; "
+  "rows past M and n-tiles past N clamped, never stored",
+  "f16 A, i6 W with an i8 scale per 16 K under an f16 d per 256 K, bf16 C, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQ6KA16Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_ggml_a16_tiled, nullptr, r4d_rad_layout_ggml,
+  r4d_rad_relayout_ggml, nullptr, r4d_rad_unrelayout_ggml },
 
 /* Band read off the entry point's own rejection tests. */
 { "gemm_w4a8_prefill", "gemm_nt_q", "gemm",
