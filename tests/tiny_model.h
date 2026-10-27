@@ -18,9 +18,12 @@
  * pad theirs.
  *
  * Each writer takes a shape struct whose defaults are the smallest shape the plugin serves on the
- * host backend; the tensor names are the ones the Hugging Face release uses.
+ * host backend; the tensor names are the ones the Hugging Face release uses. One model also comes
+ * as llama.cpp's GGUF of it (qwen35_gguf), its blocks built from the values rather than quantised
+ * (gguf_writer.h).
  */
 #pragma once
+#include "gguf_writer.h"
 #include "rad_plugin.h"
 #include "rad_test.h"
 
@@ -36,6 +39,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -329,6 +334,265 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
     return write_checkpoint(dir, c, ts);
 }
+
+/* ------------------------------------------------------------------ qwen35 as llama.cpp's GGUF */
+
+/* The shapes a GGUF case runs at: one rank's linears as the plugin's ggml GEMMs take them (every N
+ * a multiple of 16, every K of 256, which the K-quants need), and full attention at layer 3 of 4.
+ * Two key heads under sixteen value heads: at four under sixteen llama.cpp's tiling would
+ * transpose a square, its own inverse, and a map that untiles the wrong way round would read the
+ * same. */
+inline Qwen35 qwen35_gguf_shape() {
+    Qwen35 s;
+    s.hidden = 256;
+    s.heads = 2;
+    s.kv_heads = 1;
+    s.head_dim = 128;
+    s.ffn = 512;
+    s.interval = 4;
+    s.rotary = 0.25;
+    s.lin_k_heads = 2;
+    s.lin_v_heads = 16;
+    s.lin_k_dim = 32;
+    s.lin_v_dim = 32;
+    return s;
+}
+
+/* Where llama.cpp's conversion stores the checkpoint's value head j of a delta net with hk key and
+ * hv value heads: (j % r) * hk + j / r, r = hv / hk (conversion/qwen.py). Written out here rather
+ * than taken from the plugin, which undoes it. */
+inline int64_t gguf_tiled(int64_t j, int64_t hk, int64_t hv) {
+    const int64_t r = hv / hk;
+    return (j % r) * hk + j / r;
+}
+
+/* A as llama.cpp stores it: -exp(A_log), in f32. */
+inline float gguf_ssm_a(float a_log) { return -std::exp(a_log); }
+
+/* The tiny qwen35 twice: as llama.cpp's Q4_K_M GGUF of it (general.file_type 15), and as the
+ * checkpoint that GGUF holds the values of.
+ *
+ * The GGUF comes first, in llama.cpp's mix: Q8_0 for the attention and delta-net projections, Q6_K
+ * for the attention output and the lm_head, Q4_K for the feed-forward and the embedding, f32 for
+ * the norms, the convolution, A and dt_bias. Its value heads are tiled, A is -exp(A_log), and the
+ * norms carry GemmaRMSNorm's 1 (the delta net's plain gated norm has none). Every block has scales
+ * of its own, f16 powers of two and small integers, and codes small enough that each value is a
+ * bf16, so the checkpoint holds the same values in bf16: the GGUF's untiled, the norms without
+ * their 1, A_log as drawn. Amplitudes follow write_qwen35 (see Gains). */
+struct Qwen35Gguf {
+    std::vector<ggufw::GKv>     kvs;
+    std::vector<ggufw::GTensor> gguf;
+    std::map<std::string, std::vector<float>> values;   /* each checkpoint tensor's, by name */
+    std::string why;                                    /* why it could not be built */
+};
+
+/* `ssm_out_type` makes out_proj another block type than Q8_0, for a GGUF the plugin refuses. */
+inline Qwen35Gguf qwen35_gguf(const Qwen35& s, uint32_t ssm_out_type = ggufw::kTypeQ8_0) {
+    using namespace ggufw;
+    Qwen35Gguf out;
+    Rng r(s.seed);
+    const int64_t H = s.hidden, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
+    const int64_t hk = s.lin_k_heads, hv = s.lin_v_heads, dv = s.lin_v_dim;
+    const int64_t kdim = hk * s.lin_k_dim, vdim = hv * dv, conv_dim = 2 * kdim + vdim;
+    auto fail = [&](const std::string& why) { if (out.why.empty()) out.why = why; };
+
+    /* Block b's scales: d0 or d0 / 2 by the block, Q4_K's sub-block scales 4..8 with minima that
+     * centre them, Q6_K's 1..7 of either sign, each rotated with the block, so a scale read from
+     * another block or sub-block gives other values. */
+    auto scales_of = [](uint32_t type, float d0) {
+        return [type, d0](int64_t b) {
+            BlockScales k;
+            k.d = d0 * (b % 2 ? 0.5f : 1.0f);
+            if (type == kTypeQ4_K) {
+                k.dmin = 2.0f * k.d;
+                for (int j = 0; j < 8; ++j) {
+                    k.sc[j] = 4 + (int)((j + b) % 5);
+                    k.m[j] = (15 * k.sc[j] + 2) / 4;
+                }
+            } else if (type == kTypeQ6_K) {
+                for (int j = 0; j < 16; ++j)
+                    k.sc[j] = (1 + (int)((j + b) % 7)) * ((j + b) % 3 == 0 ? -1 : 1);
+            }
+            return k;
+        };
+    };
+    /* A [rows, cols] block tensor of the GGUF with values of about `amp`, drawn code by code; its
+     * values in the GGUF's order. */
+    auto quant = [&](const std::string& name, uint32_t type, int64_t rows, int64_t cols,
+                     float amp) {
+        const double span = type == kTypeQ8_0 ? 127 : type == kTypeQ4_K ? 45 : 128;
+        const std::function<BlockScales(int64_t)> sc =
+            scales_of(type, std::ldexp(1.0f, (int)std::lround(std::log2(amp / span))));
+        const int64_t per = block_values(type);
+        const int lo = type == kTypeQ8_0 ? -127 : code_min(type), n = code_max(type) - lo + 1;
+        std::vector<float> v((size_t)(rows * cols));
+        for (int64_t i = 0; i < rows * cols; ++i)
+            v[(size_t)i] = block_value(type, sc(i / per), i % per,
+                                       lo + (int)(r.next() % (uint64_t)n));
+        std::string why;
+        out.gguf.push_back(block_tensor(name, type, rows, cols, v, sc, &why));
+        if (out.gguf.back().bytes.empty()) fail(why);
+        return v;
+    };
+    /* A checkpoint tensor holding `v` exactly. */
+    auto ckpt = [&](const std::string& name, const std::vector<int64_t>& shape,
+                    const std::vector<float>& v, const char* dtype = "BF16") {
+        out.values[name] = v;
+    };
+    /* The checkpoint's order of `v` ([n, width], the GGUF's): rows [0, head0) as they are, then
+     * value head j's `per` rows from where the conversion tiled it. */
+    auto untile_rows = [&](const std::vector<float>& v, int64_t width, int64_t head0,
+                           int64_t per) {
+        std::vector<float> u(v);
+        for (int64_t j = 0; j < hv; ++j)
+            std::copy_n(v.begin() + (head0 + gguf_tiled(j, hk, hv) * per) * width, per * width,
+                        u.begin() + (head0 + j * per) * width);
+        return u;
+    };
+    /* out_proj's columns: value head j's `dv` of every row from where the conversion tiled it. */
+    auto untile_cols = [&](const std::vector<float>& v, int64_t rows) {
+        std::vector<float> u(v);
+        for (int64_t i = 0; i < rows; ++i)
+            for (int64_t j = 0; j < hv; ++j)
+                std::copy_n(v.begin() + i * vdim + gguf_tiled(j, hk, hv) * dv, dv,
+                            u.begin() + i * vdim + j * dv);
+        return u;
+    };
+    auto tile = [&](const std::vector<float>& u) {
+        std::vector<float> v(u.size());
+        for (int64_t j = 0; j < hv; ++j) v[(size_t)gguf_tiled(j, hk, hv)] = u[(size_t)j];
+        return v;
+    };
+    /* A GemmaRMSNorm weight w, a multiple of 2^-11 under 0.1 so that w is a bf16 and 1 + w an
+     * f32; the GGUF stores 1 + w. */
+    auto gemma_norm = [&](const std::string& name, const std::string& gname, int64_t n) {
+        std::vector<float> w((size_t)n), stored((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            w[(size_t)i] = std::ldexp((float)((int)(r.next() % 401) - 200), -11);
+            stored[(size_t)i] = 1.0f + w[(size_t)i];
+        }
+        ckpt(name, { n }, w);
+        out.gguf.push_back(f32_tensor(gname, stored));
+    };
+    auto amp = [](int64_t k, float gain = 1.0f) { return gain * std::sqrt(3.0f / (float)k); };
+
+    const std::string m = "model.language_model.";
+    ckpt(m + "embed_tokens.weight", { s.vocab, H },
+         quant("token_embd.weight", kTypeQ4_K, s.vocab, H, 1.0f));
+    for (int64_t l = 0; l < s.layers; ++l) {
+        const std::string p = m + "layers." + std::to_string(l) + ".";
+        const std::string g = "blk." + std::to_string(l) + ".";
+        gemma_norm(p + "input_layernorm.weight", g + "attn_norm.weight", H);
+        if ((l + 1) % s.interval == 0) {
+            ckpt(p + "self_attn.q_proj.weight", { 2 * q, H },
+                 quant(g + "attn_q.weight", kTypeQ8_0, 2 * q, H, amp(H)));
+            ckpt(p + "self_attn.k_proj.weight", { kv, H },
+                 quant(g + "attn_k.weight", kTypeQ8_0, kv, H, amp(H)));
+            ckpt(p + "self_attn.v_proj.weight", { kv, H },
+                 quant(g + "attn_v.weight", kTypeQ8_0, kv, H, amp(H)));
+            ckpt(p + "self_attn.o_proj.weight", { H, q },
+                 quant(g + "attn_output.weight", kTypeQ6_K, H, q, amp(q, s.branch)));
+            gemma_norm(p + "self_attn.q_norm.weight", g + "attn_q_norm.weight", s.head_dim);
+            gemma_norm(p + "self_attn.k_norm.weight", g + "attn_k_norm.weight", s.head_dim);
+        } else {
+            const std::string a = p + "linear_attn.";
+            ckpt(a + "in_proj_qkv.weight", { conv_dim, H },
+                 untile_rows(quant(g + "attn_qkv.weight", kTypeQ8_0, conv_dim, H, amp(H)), H,
+                             2 * kdim, dv));
+            ckpt(a + "in_proj_z.weight", { vdim, H },
+                 untile_rows(quant(g + "attn_gate.weight", kTypeQ8_0, vdim, H, amp(H)), H, 0,
+                             dv));
+            ckpt(a + "in_proj_a.weight", { hv, H },
+                 untile_rows(quant(g + "ssm_alpha.weight", kTypeQ8_0, hv, H, amp(H)), H, 0, 1));
+            ckpt(a + "in_proj_b.weight", { hv, H },
+                 untile_rows(quant(g + "ssm_beta.weight", kTypeQ8_0, hv, H, amp(H)), H, 0, 1));
+            std::vector<float> conv((size_t)(conv_dim * s.conv));
+            for (float& x : conv) x = std::ldexp((float)((int)(r.next() % 257) - 128), -8);
+            out.gguf.push_back(f32_tensor(g + "ssm_conv1d.weight", conv, conv_dim));
+            ckpt(a + "conv1d.weight", { conv_dim, 1, s.conv },
+                 untile_rows(conv, s.conv, 2 * kdim, dv));
+            /* A_log in [0, 2) and dt_bias about 1, as write_qwen35 draws them. */
+            std::vector<float> a_log((size_t)hv), dt((size_t)hv), neg_a((size_t)hv);
+            for (int64_t j = 0; j < hv; ++j) {
+                a_log[(size_t)j] = 1.0f + r.uniform();
+                dt[(size_t)j] = 1.0f + 0.5f * r.uniform();
+                neg_a[(size_t)j] = gguf_ssm_a(a_log[(size_t)j]);
+            }
+            ckpt(a + "A_log", { hv }, a_log, "F32");
+            ckpt(a + "dt_bias", { hv }, dt, "F32");
+            out.gguf.push_back(f32_tensor(g + "ssm_a", tile(neg_a)));
+            out.gguf.push_back(f32_tensor(g + "ssm_dt.bias", tile(dt)));
+            std::vector<float> gain((size_t)dv);
+            for (float& x : gain) x = 1.0f + std::ldexp((float)((int)(r.next() % 25) - 12), -7);
+            ckpt(a + "norm.weight", { dv }, gain);
+            out.gguf.push_back(f32_tensor(g + "ssm_norm.weight", gain));
+            ckpt(a + "out_proj.weight", { H, vdim },
+                 untile_cols(quant(g + "ssm_out.weight", ssm_out_type, H, vdim,
+                                   amp(vdim, s.branch)), H));
+        }
+        gemma_norm(p + "post_attention_layernorm.weight", g + "post_attention_norm.weight", H);
+        ckpt(p + "mlp.gate_proj.weight", { s.ffn, H },
+             quant(g + "ffn_gate.weight", kTypeQ4_K, s.ffn, H, amp(H)));
+        ckpt(p + "mlp.up_proj.weight", { s.ffn, H },
+             quant(g + "ffn_up.weight", kTypeQ4_K, s.ffn, H, amp(H)));
+        ckpt(p + "mlp.down_proj.weight", { H, s.ffn },
+             quant(g + "ffn_down.weight", kTypeQ4_K, H, s.ffn, amp(s.ffn, s.branch)));
+    }
+    gemma_norm(m + "norm.weight", "output_norm.weight", H);
+    ckpt("lm_head.weight", { s.vocab, H },
+         quant("output.weight", kTypeQ6_K, s.vocab, H, amp(H, s.head)));
+
+    /* The tokenizer's bytes and specials, then llama.cpp's padding to the model's vocabulary. */
+    std::vector<std::string> tokens;
+    std::vector<int64_t> types;
+    for (int b = 0; b < 256; ++b) {
+        tokens.push_back(byte_symbol(b));
+        types.push_back(1);
+    }
+    for (const char* special : { "<|endoftext|>", "<|im_start|>", "<|im_end|>" }) {
+        tokens.push_back(special);
+        types.push_back(3);
+    }
+    while ((int64_t)tokens.size() < s.vocab) {
+        tokens.push_back("[PAD" + std::to_string(tokens.size()) + "]");
+        types.push_back(5);
+    }
+    const std::string a = "qwen35.";
+    out.kvs = {
+        kv_str("general.architecture", "qwen35"),
+        kv_str("general.name", "tiny-qwen35"),
+        kv_u32("general.file_type", 15),
+        kv_u32(a + "block_count", (uint32_t)s.layers),
+        kv_u32(a + "context_length", (uint32_t)s.ctx),
+        kv_u32(a + "embedding_length", (uint32_t)H),
+        kv_u32(a + "feed_forward_length", (uint32_t)s.ffn),
+        kv_u32(a + "attention.head_count", (uint32_t)s.heads),
+        kv_u32(a + "attention.head_count_kv", (uint32_t)s.kv_heads),
+        kv_u32(a + "attention.key_length", (uint32_t)s.head_dim),
+        kv_u32(a + "attention.value_length", (uint32_t)s.head_dim),
+        kv_f32(a + "attention.layer_norm_rms_epsilon", 1e-6f),
+        kv_f32(a + "rope.freq_base", 10000.0f),
+        kv_u32(a + "rope.dimension_count", (uint32_t)((double)s.head_dim * s.rotary)),
+        kv_u32(a + "full_attention_interval", (uint32_t)s.interval),
+        kv_u32(a + "ssm.conv_kernel", (uint32_t)s.conv),
+        kv_u32(a + "ssm.state_size", (uint32_t)s.lin_k_dim),
+        kv_u32(a + "ssm.group_count", (uint32_t)hk),
+        kv_u32(a + "ssm.time_step_rank", (uint32_t)hv),
+        kv_u32(a + "ssm.inner_size", (uint32_t)vdim),
+        kv_str("tokenizer.ggml.model", "gpt2"),
+        kv_str("tokenizer.ggml.pre", "qwen35"),
+        kv_strs("tokenizer.ggml.tokens", tokens),
+        kv_ints("tokenizer.ggml.token_type", kI32, types),
+        kv_u32("tokenizer.ggml.eos_token_id", (uint32_t)kEndOfText),
+        kv_bool("tokenizer.ggml.add_bos_token", false),
+    };
+    return out;
+}
+
+inline bool write_qwen35_gguf(const std::string& path, const Qwen35Gguf& m) {
+    return m.why.empty() && ggufw::write_gguf(path, m.kvs, m.gguf);
+}
+
 
 /* ------------------------------------------------------------------ lfm2: attention + conv */
 

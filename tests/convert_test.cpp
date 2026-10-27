@@ -4,6 +4,8 @@
  * core's reader and decoder. The checkpoint is a two-layer LLaMA served by llama_dense_fp8, whose
  * recipe makes every linear block fp8 and keeps the norms, the embedding and the head as the
  * checkpoint holds them, so one conversion writes a quantised and a copied weight of every kind.
+ * The last cases convert llama.cpp's GGUF of a tiny qwen35 (tiny_model.h, qwen35_gguf), which
+ * needs no recipe.
  */
 #include "rad_test.h"
 #include "gguf_writer.h"
@@ -965,6 +967,137 @@ TEST(an_fp8_kv_cache_declares) {
     CHECK_EQ(convert(w.ckpt, { "-o", d / "k.rad", "--recipe", w.recipe, "--kv-cache-dtype", "fp8" },
                      nullptr), 0);
     CHECK(exists(d / "k.rad"));
+}
+
+/* ================================================================== llama.cpp's GGUF */
+
+namespace {
+
+/* What each weight of the container decodes to, by its name: the checkpoint's values in the
+ * checkpoint's order, joined as the plugin joins them; the norms with the 1 llama.cpp added; and
+ * A_log as NEGEXP takes it back from the GGUF's A, float(log(-(double)A)). */
+std::map<std::string, std::vector<float>> gguf_weights(const tiny::Qwen35& s,
+                                                       const tiny::Qwen35Gguf& m) {
+    auto v = [&](const std::string& n) { return m.values.at(n); };
+    auto join = [](std::vector<float> a, const std::vector<float>& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    auto plus1 = [](std::vector<float> a) {
+        for (float& x : a) x += 1.0f;
+        return a;
+    };
+    const std::string hf = "model.language_model.";
+    std::map<std::string, std::vector<float>> w;
+    w["token_embd.weight"] = v(hf + "embed_tokens.weight");
+    w["output.weight"] = v("lm_head.weight");
+    w["output_norm.weight"] = plus1(v(hf + "norm.weight"));
+    for (int64_t l = 0; l < s.layers; ++l) {
+        const std::string p = hf + "layers." + std::to_string(l) + ".";
+        const std::string c = "blk." + std::to_string(l) + ".";
+        w[c + "attn_norm.weight"] = plus1(v(p + "input_layernorm.weight"));
+        w[c + "ffn_norm.weight"] = plus1(v(p + "post_attention_layernorm.weight"));
+        w[c + "ffn_gate_up.weight"] = join(v(p + "mlp.gate_proj.weight"),
+                                           v(p + "mlp.up_proj.weight"));
+        w[c + "ffn_down.weight"] = v(p + "mlp.down_proj.weight");
+        if ((l + 1) % s.interval == 0) {
+            w[c + "attn_qg.weight"] = v(p + "self_attn.q_proj.weight");
+            w[c + "attn_k.weight"] = v(p + "self_attn.k_proj.weight");
+            w[c + "attn_v.weight"] = v(p + "self_attn.v_proj.weight");
+            w[c + "attn_output.weight"] = v(p + "self_attn.o_proj.weight");
+            w[c + "attn_q_norm.weight"] = plus1(v(p + "self_attn.q_norm.weight"));
+            w[c + "attn_k_norm.weight"] = plus1(v(p + "self_attn.k_norm.weight"));
+            continue;
+        }
+        const std::string a = p + "linear_attn.";
+        w[c + "ssm_inz.weight"] = join(v(a + "in_proj_qkv.weight"), v(a + "in_proj_z.weight"));
+        w[c + "ssm_ab.weight"] = join(v(a + "in_proj_a.weight"), v(a + "in_proj_b.weight"));
+        w[c + "ssm_conv1d.weight"] = v(a + "conv1d.weight");
+        w[c + "ssm_dt.bias"] = v(a + "dt_bias");
+        w[c + "ssm_norm.weight"] = v(a + "norm.weight");
+        w[c + "ssm_out.weight"] = v(a + "out_proj.weight");
+        std::vector<float> a_log;
+        for (float x : v(a + "A_log"))
+            a_log.push_back((float)std::log(-(double)tiny::gguf_ssm_a(x)));
+        w[c + "ssm_a_log"] = a_log;
+    }
+    return w;
+}
+
+}  /* namespace */
+
+/* A tiled qwen35 GGUF in llama.cpp's Q4_K_M mix converts without a recipe: every Q8_0, Q4_K and
+ * Q6_K tensor imported as its planes, the container named by the file type (gguf_ftype_15). Every
+ * weight then decodes to the checkpoint the GGUF was made from, to the bit and in the checkpoint's
+ * order: the value heads of [q|k|v]|z, a|b, the convolution, dt_bias and out_proj's input untiled,
+ * the norms with llama.cpp's 1, the embedding and the head from their planes, and A_log as
+ * float(log(-A)) of the stored -exp(A_log). The fixture's tiling is not its own inverse, so a map
+ * that untiles the wrong way round fails here too. */
+TEST(a_tiled_qwen35_gguf_converts_without_a_recipe_to_its_checkpoints_values) {
+    tiny::TempDir d("convert_gguf");
+    REQUIRE(d.ok());
+    const tiny::Qwen35 shape = tiny::qwen35_gguf_shape();
+    const tiny::Qwen35Gguf m = tiny::qwen35_gguf(shape);
+    const std::string gguf = d / "tiny-qwen35.gguf", out = d / "tiny-qwen35.rad";
+    if (!m.why.empty()) fprintf(stderr, "    %s\n", m.why.c_str());
+    REQUIRE(tiny::write_qwen35_gguf(gguf, m));
+    std::string log;
+    const int st = convert(gguf, { "-o", out }, &log);
+    if (st != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, log.c_str());
+    REQUIRE_EQ(st, 0);
+    CHECK(has(log, "imported from its packed codes"));
+    RadFile f;
+    REQUIRE_EQ(f.open(out.c_str()), RAD_OK);
+    CHECK_EQ(std::string(f.str(f.header().arch_id)), std::string("qwen35"));
+    CHECK_EQ(std::string(f.str(f.header().quant)), std::string("gguf_ftype_15"));
+
+    const auto want = gguf_weights(shape, m);
+    CHECK_EQ(f.entry_count(), (int64_t)want.size());
+    for (int64_t i = 0; i < f.entry_count(); ++i) {
+        const RadFileEntry& e = f.entry(i);
+        const std::string name = f.str(e.name);
+        const auto it = want.find(name);
+        if (it == want.end()) {
+            fprintf(stderr, "    %s is no weight of the checkpoint\n", name.c_str());
+            CHECK(it != want.end());
+            continue;
+        }
+        const std::vector<float> got = decode(f, e);
+        REQUIRE_EQ(got.size(), it->second.size());
+        int64_t bad = 0, first = -1;
+        for (size_t k = 0; k < got.size(); ++k)
+            if (got[k] != it->second[k] && bad++ == 0) first = (int64_t)k;
+        if (bad)
+            fprintf(stderr, "    %s: %lld of %zu values differ, the first at %lld (%g, want %g)\n",
+                    name.c_str(), (long long)bad, got.size(), (long long)first,
+                    (double)got[(size_t)first], (double)it->second[(size_t)first]);
+        CHECK_EQ(bad, (int64_t)0);
+    }
+
+    /* As stored: the codes of each ggml type, not a recipe's re-quantisation. */
+    const std::pair<const char*, uint32_t> kCodes[] = {
+        { "blk.0.ssm_inz.weight", RAD_I8 },     { "blk.0.ssm_out.weight", RAD_I8 },
+        { "blk.3.attn_qg.weight", RAD_I8 },     { "blk.3.attn_output.weight", RAD_I6 },
+        { "blk.1.ffn_gate_up.weight", RAD_U4 }, { "token_embd.weight", RAD_U4 },
+        { "output.weight", RAD_I6 } };
+    for (const auto& [name, codes] : kCodes) {
+        const RadFileEntry* e = f.find(name);
+        REQUIRE(e != nullptr);
+        CHECK_EQ(f.encoding(*e).plane[0].dtype, codes);
+    }
+}
+
+/* A Q4_K out_proj cannot be untiled: a value head's 32 columns cut through Q4_K's blocks of 256,
+ * whose scales cover the columns on both sides. The run stops before writing and says so. */
+TEST(a_qwen35_gguf_with_a_q4_k_ssm_out_is_refused) {
+    tiny::TempDir d("convert_gguf_k4");
+    REQUIRE(d.ok());
+    const tiny::Qwen35Gguf m = tiny::qwen35_gguf(tiny::qwen35_gguf_shape(), ggufw::kTypeQ4_K);
+    REQUIRE(tiny::write_qwen35_gguf(d / "k4.gguf", m));
+    std::string log;
+    CHECK(convert(d / "k4.gguf", { "-o", d / "k4.rad" }, &log) != 0);
+    CHECK(has(log, "column runs cut through q4_K blocks"));
+    CHECK(!exists(d / "k4.rad"));
 }
 
 RAD_TEST_MAIN()

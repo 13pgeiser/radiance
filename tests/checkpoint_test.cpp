@@ -1989,6 +1989,7 @@ namespace {
 
 using ggufw::GKv;
 using ggufw::GTensor;
+using ggufw::f32_tensor;
 using ggufw::write_gguf;
 
 uint16_t h16(float v) { return rad_f32_to_f16(v); }
@@ -3301,13 +3302,6 @@ TEST(row_pieces_over_several_maps_join_in_order) {
 
 namespace {
 
-/* A one-dimensional f32 GGUF tensor. */
-GTensor f32_vector(const char* name, const std::vector<float>& v) {
-    GTensor t{ name, 0, { (uint64_t)v.size() }, std::vector<uint8_t>(v.size() * sizeof(float)) };
-    std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
-    return t;
-}
-
 /* Every plane of a weight as ckpt_plane_rows writes it, one row after another. */
 struct PlaneRows {
     std::vector<std::vector<uint8_t>> plane;
@@ -3619,7 +3613,7 @@ TEST(negexp_gives_the_log_of_the_negated_values) {
                              -0.000622218009f, -0.00153463916f };
     for (size_t i = x.size(); i < 16; ++i) x.push_back(-(float)std::exp(-5.0 + 0.61 * (double)i));
     const std::string path = fresh_dir() + "/m.gguf";
-    write_gguf(path, llama_kvs(15), { f32_vector("ssm_a", x) });
+    write_gguf(path, llama_kvs(15), { f32_tensor("ssm_a", x) });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
 
@@ -3664,8 +3658,8 @@ TEST(negexp_refuses_a_value_that_is_not_finite_and_negative) {
     const float nan = std::nanf(""), inf = INFINITY;
     const std::string path = fresh_dir() + "/m.gguf";
     write_gguf(path, llama_kvs(15), {
-        f32_vector("zero", { -1.0f, -0.0f, -2.0f }), f32_vector("pos", { -1.0f, -2.0f, 0.5f }),
-        f32_vector("nan", { -1.0f, nan, -2.0f }), f32_vector("ninf", { -inf, -1.0f, -2.0f }),
+        f32_tensor("zero", { -1.0f, -0.0f, -2.0f }), f32_tensor("pos", { -1.0f, -2.0f, 0.5f }),
+        f32_tensor("nan", { -1.0f, nan, -2.0f }), f32_tensor("ninf", { -inf, -1.0f, -2.0f }),
         k_blocks("q8", 8, 2, 64, 41) });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
