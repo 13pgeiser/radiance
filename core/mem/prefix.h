@@ -88,6 +88,11 @@ struct CacheHit {
     int32_t n_linear_tokens = 0;   /* linear state reused; <= n_attn_tokens, a checkpoint multiple */
     int32_t checkpoint_slot = -1;  /* the snapshot holding that state, -1 if none */
     int32_t given_back      = 0;   /* reusable tokens a HitCap took off the whole hit */
+    /* Where the prompt leaves a head at least two cached prompts already left differently (the
+     * same instructions in front of different texts), or 0. One cached prompt past it is not
+     * enough: the next could be the same conversation going on. A snapshot there serves every
+     * request that starts with that head (Scheduler::admit_one). Uncapped by a HitCap. */
+    int32_t branch_at       = 0;
 };
 
 /* Ends a hit early on purpose: at or below `tokens`, on a block and (with recurrent state) on the
@@ -401,6 +406,9 @@ private:
          * off-device entry owns no block, so eviction must not reach it. */
         bool in_lru = false;
         bool drop_wait = false;         /* in drop_wait_: clean, but a sequence still reads it */
+        /* Blocks ever published right after this one, saturating: the ways prompts went on from
+         * this head (CacheHit::branch_at). An evicted child still counts. */
+        uint8_t n_children = 0;
         /* Last hit or publish, monotonic clock. Every path that moves an entry to the LRU's back
          * stamps it, so the list is in this order and expiry stops at the first entry it keeps. */
         uint64_t used_ns = 0;
