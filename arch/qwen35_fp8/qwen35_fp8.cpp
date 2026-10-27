@@ -57,14 +57,33 @@
  * Its differences are behind `#if QWEN35_W8A8`: check_format's method, the probe that learns the
  * trunk is int8 before the activations are declared (and refuses one that is not), and the plugin
  * identity. The int8 activation pairs follow from the probe. */
+/* ============================== AND A FOURTH: qwen35_gguf ==============================
+ *
+ * `qwen35_gguf` is the dense build from llama.cpp's GGUF (`general.file_type` 15, Q4_K_M), which
+ * rad-convert imports without a recipe: every Q8_0, Q4_K and Q6_K tensor as its planes, the
+ * linears served as stored by LinearFP8's ggml branch, the embedding and lm_head by their own
+ * rows. The descriptor is `gguf_ftype_15`, as rad-convert names that file type.
+ *
+ * Its differences are behind `#if QWEN35_GGUF`: check_format's descriptor, the one rank the
+ * ggml GEMMs serve, llama.cpp's tensor names, the M-RoPE sections under llama.cpp's key, norms
+ * without GemmaRMSNorm's `1 +` (the conversion added it to the weights), the delta net's head
+ * counts that undo the conversion's value-head tiling (GdnFP8::Src::gguf_k), the refusal of a
+ * GGUF that counts an MTP layer in its blocks or folds a Hadamard rotation into its weights, and
+ * the plugin identity. */
 #ifndef QWEN35_MOE
 #define QWEN35_MOE 0
 #endif
 #ifndef QWEN35_W8A8
 #define QWEN35_W8A8 0
 #endif
+#ifndef QWEN35_GGUF
+#define QWEN35_GGUF 0
+#endif
 #if QWEN35_MOE && QWEN35_W8A8
 #error "qwen35_w8a8 is the dense build; a routed int8 trunk is not a format this file serves"
+#endif
+#if QWEN35_GGUF && (QWEN35_MOE || QWEN35_W8A8)
+#error "qwen35_gguf is the dense build; a routed or int8 trunk is not a format it serves"
 #endif
 /* The plugin's name for a message, expanded once more so it is QWEN35_NS's value. */
 #define QWEN35_STR_X(x) #x
@@ -234,6 +253,16 @@ static int64_t pipe_rows(int64_t T) { return ((T + 1) / 2 + 63) / 64 * 64; }
  * nothing (a .rad converted from a GGUF) is accepted; weight shapes and scale planes are checked
  * where they are read. */
 static int check_format(const RadModelMeta* meta) {
+#if QWEN35_GGUF
+    /* A GGUF states its format as a file type, which rad-convert spells as the descriptor. */
+    const char* q = meta->quant ? meta->quant : "";
+    if (std::strcmp(q, "gguf_ftype_15") != 0) {
+        fprintf(stderr, "radiance: qwen35_gguf serves llama.cpp's Q4_K_M GGUF (descriptor "
+                        "'gguf_ftype_15'); this container says '%s'\n", *q ? q : "(none)");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+#else
     const char* method = rad_meta_gets(meta, "quantization_config.quant_method", nullptr);
     const char* fmt    = rad_meta_gets(meta, "quantization_config.fmt", nullptr);
 #if QWEN35_W8A8
@@ -274,6 +303,7 @@ static int check_format(const RadModelMeta* meta) {
         }
     }
     return RAD_OK;
+#endif
 #endif
 }
 
@@ -511,6 +541,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * attention, delta-net kernels and collectives run on bf16, and E4M3 activations exist only
      * between quant_act_fp8 and the GEMM that reads them. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+#if QWEN35_GGUF
+    /* One rank, because the ggml GEMMs are not sliced for tensor parallelism (LinearFP8's GGUF
+     * branch); said here, before a weight is mapped, rather than by the first delta net's
+     * in-projection. */
+    if (ctx->world_size > 1) {
+        fprintf(stderr, "radiance: qwen35_gguf serves one rank: its Q8_0, Q4_K and Q6_K weights "
+                        "are not sliced for tensor parallelism (asked for %d)\n", ctx->world_size);
+        return RAD_E_UNSUPPORTED;
+    }
+    /* llama.cpp's converter can fold a Hadamard rotation into the weights it lists under
+     * `prism.hadamard.*`; its runtime then rotates each GEMM's activation to match. A folded
+     * out_proj also keeps the delta net's grouped value-head order, the runtime permuting the
+     * activation instead, and says so in `gdn_v_grouped`. */
+    if (rad_meta_geti(meta, "prism.hadamard.gdn_v_grouped", 0)) {
+        fprintf(stderr, "radiance: qwen35_gguf refuses a GGUF whose ssm_out keeps the grouped "
+                        "value-head order under a folded Hadamard rotation "
+                        "(prism.hadamard.gdn_v_grouped): untiling its columns would scramble "
+                        "them\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (const long long v = rad_meta_geti(meta, "prism.hadamard.version", 0)) {
+        fprintf(stderr, "radiance: qwen35_gguf refuses a GGUF with a folded Hadamard rotation "
+                        "(prism.hadamard.version %lld): its weights expect a rotated activation, "
+                        "which this build does not make\n", v);
+        return RAD_E_UNSUPPORTED;
+    }
+    /* llama.cpp keeps M-RoPE's sections under its own key, and no key gives the mode: llama.cpp
+     * fixes imrope for this architecture, as the checkpoint's `mrope_interleaved` says. */
+    RAD_ARCH_TRY(mrope_from_gguf(m.g, meta, "qwen35.rope.dimension_sections", "imrope"));
+#endif
 
 #if QWEN35_MOE
     if (meta->n_expert <= 0) {
@@ -540,6 +600,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)interval, (long long)nextn, (long long)g.n_layer);
         return RAD_E_INVAL;
     }
+#if QWEN35_GGUF
+    /* llama.cpp counts an MTP layer into block_count and writes it as blk.<n>.nextn.*, so the
+     * trunk below would take it for one more layer. */
+    if (nextn > 0) {
+        fprintf(stderr, "radiance: qwen35_gguf maps the trunk only, and this GGUF carries %lld MTP "
+                        "layer(s) inside its %lld blocks; convert one without them\n",
+                (long long)nextn, (long long)g.n_layer);
+        return RAD_E_UNSUPPORTED;
+    }
+#endif
     RAD_ARCH_TRY(check_layer_schedule("qwen35", meta_text_gets(meta, "layer_types", nullptr),
                                       g.n_layer, interval, {"full_attention"}));
     /* Every declared layer is a trunk layer: `mtp_num_hidden_layers` is not part of
@@ -554,9 +624,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * The checkpoint confirms it: layer norm weights of 0.07..0.29 and partly negative q/k norm
      * weights only make sense as `1 + w`. The final norm (0.68..0.96) is ambiguous and follows the
      * reference implementation. */
+#if QWEN35_GGUF
+    /* llama.cpp's conversion has added the 1 to these weights in f32, so the norms take them as
+     * stored; ssm_norm, which never had one, it left alone. */
+    g.wadd    = 0.0f;
+    g.wadd_qk = 0.0f;
+    const float final_wadd = 0.0f;
+#else
     g.wadd    = 1.0f;
     g.wadd_qk = 1.0f;
     const float final_wadd = 1.0f;
+#endif
 
     m.n_rot = meta_int2(meta, "qwen35.rope.dimension_count", "rope_dimension_count", 0);
     if (m.n_rot <= 0) {
@@ -890,9 +968,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
-    /* ---- vocabulary edges. The embedding is bf16. The lm_head is declared at its codes' dtype
-     * (bf16 as shipped, or block fp8 where the recipe made it so; the widest GEMM at half the
-     * bytes), selecting the logits kernel for that encoding.
+    /* ---- vocabulary edges. Both are declared at their codes' dtype, selecting the kernel for
+     * that encoding: the embedding bf16 from a checkpoint, llama.cpp's block type from a GGUF
+     * (Q4_K in a Q4_K_M); the lm_head bf16 as shipped, block fp8 where the recipe made it so (the
+     * widest GEMM at half the bytes), or the GGUF's block type (Q6_K).
      *
      * Both are row-sharded with the vocabulary; replicating one would put 248320 x 5120 bf16
      * (2.43 GiB) on every rank, at the expense of KV cache. `embed_lookup` takes a `vocab_offset`:
@@ -900,15 +979,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * below sums the ranks into x.
      *
      * The name maps come first, since they are how the checkpoint is queried for each weight. */
+#if QWEN35_GGUF
+    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("token_embd.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("output_norm.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("output.weight"),
+                              nm.ckpt("token_embd.weight")));
+#else
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
                           nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
                           nm.ckpt("model.language_model.norm.weight")));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                               nm.ckpt("model.language_model.embed_tokens.weight")));
+#endif
 
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    m.w_tok = decl_w(b, nm.f("token_embd.weight"),
+                     weight_codes_dtype(b, nm.f("token_embd.weight"), RAD_BF16),
+                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). */
@@ -1023,9 +1110,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
 
+#if QWEN35_GGUF
+        const char* pre = nm.ckpt("blk.%lld", (long long)l);
+#else
         const char* pre = "model.language_model.layers";
+#endif
         if (lay.full) {
             AttnGatedFP8::Src as{};
+#if QWEN35_GGUF
+            /* attn_q keeps the checkpoint's per-head query|gate interleave. */
+            as.norm   = nm.ckpt("%s.attn_norm.weight",   pre);
+            as.qg     = nm.ckpt("%s.attn_q.weight",      pre);
+            as.k      = nm.ckpt("%s.attn_k.weight",      pre);
+            as.v      = nm.ckpt("%s.attn_v.weight",      pre);
+            as.q_norm = nm.ckpt("%s.attn_q_norm.weight", pre);
+            as.k_norm = nm.ckpt("%s.attn_k_norm.weight", pre);
+            as.o      = nm.ckpt("%s.attn_output.weight", pre);
+#else
             as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",     pre, (long long)l);
             as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight",    pre, (long long)l);
             as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight",    pre, (long long)l);
@@ -1033,11 +1134,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
+#endif
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
         } else {
             GdnFP8::Src gs{};
+#if QWEN35_GGUF
+            gs.norm     = nm.ckpt("%s.attn_norm.weight",  pre);
+            gs.in_qkv   = nm.ckpt("%s.attn_qkv.weight",   pre);
+            gs.in_a     = nm.ckpt("%s.ssm_alpha.weight",  pre);
+            gs.in_b     = nm.ckpt("%s.ssm_beta.weight",   pre);
+            gs.in_z     = nm.ckpt("%s.attn_gate.weight",  pre);
+            gs.conv1d   = nm.ckpt("%s.ssm_conv1d.weight", pre);
+            gs.a_log    = nm.ckpt("%s.ssm_a",             pre);
+            gs.dt_bias  = nm.ckpt("%s.ssm_dt.bias",       pre);
+            gs.out_norm = nm.ckpt("%s.ssm_norm.weight",   pre);
+            gs.out      = nm.ckpt("%s.ssm_out.weight",    pre);
+            /* The container's head counts, over which GdnFP8 untiles the value heads. */
+            gs.gguf_k   = n_head_k_all;
+            gs.gguf_v   = n_head_v_all;
+#else
             gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
             gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight",   pre, (long long)l);
             gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",     pre, (long long)l);
@@ -1048,6 +1165,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",              pre, (long long)l);
             gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",          pre, (long long)l);
             gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",      pre, (long long)l);
+#endif
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             /* Lane 1 carries no collectives here (rad_block_gdn_fp8.h, ab_lane). */
@@ -1067,6 +1185,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert",              pre, (long long)l);
             ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight",  pre, (long long)l);
         }
+#elif QWEN35_GGUF
+        ms.norm = nm.ckpt("%s.post_attention_norm.weight", pre);
+        ms.gate = nm.ckpt("%s.ffn_gate.weight",            pre);
+        ms.up   = nm.ckpt("%s.ffn_up.weight",              pre);
+        ms.down = nm.ckpt("%s.ffn_down.weight",            pre);
 #else
         ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
         ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
@@ -1239,6 +1362,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (long long)(m.n_main / interval), (long long)(m.n_main - m.n_main / interval),
              (long long)g.n_head, (long long)g.n_head_kv, (long long)g.head_dim,
              (long long)g.n_ff, (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
+#if QWEN35_GGUF
+    rad_note(b, "weights are llama.cpp's GGUF blocks as stored: every linear (the delta net's a|b "
+                "too) at Q8_0, Q4_K or Q6_K, read by gemm_nt_q over an f16 copy of its input; the "
+                "embedding and lm_head by their rows; norms, A_log, dt_bias and conv1d f32, the "
+                "norms already holding GemmaRMSNorm's 1");
+#else
     rad_note(b, "weights are block-scaled fp8: E4M3 [N,K] with a bf16 [N/%d,K/%d] scale plane, "
                 "read by gemm_nt_q at fp8a8 as stored",
              RAD_FP8_BLOCK, RAD_FP8_BLOCK);
@@ -1249,6 +1378,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 "lm_head (unless a recipe quantised it) and the delta net's in_proj_a / in_proj_b, "
                 "whose 48 rows are not a whole %d-row scale block and run as a separate gemm_nt",
              RAD_FP8_BLOCK);
+#endif
     rad_note(b, "gdn: %lld key heads x %lld, %lld value heads x %lld, conv width %lld, chunk %lld; "
                 "conv row %lld channels, a|b row %lld",
              (long long)gc.n_head_k, (long long)gc.head_k, (long long)gc.n_head_v,
@@ -1669,6 +1799,14 @@ QWEN35_PLUGIN_X(QWEN35_NS, QWEN35_ARCH_ID, "w8a8_fwht128", "0.1.0",
                 "same rotation quantises; gated attention over paged KV every fourth layer and "
                 "gated delta net between")
 /* An imported checkpoint is never a rotated int8 trunk: qwen35_fp8 serves those. */
+RAD_ARCH_SERVES_IMPORTS(0)
+#elif QWEN35_GGUF
+QWEN35_PLUGIN_X(QWEN35_NS, QWEN35_ARCH_ID, "gguf_ftype_15", "0.1.0",
+                "Qwen3.5 / 3.6 / 3.8 dense (0.8B..27B) from llama.cpp's Q4_K_M GGUF, converted "
+                "without a recipe: Q8_0, Q4_K and Q6_K weights served as stored against an f16 "
+                "activation, one rank; gated attention over paged KV every fourth layer and gated "
+                "delta net between")
+/* A GGUF is not an imported checkpoint: qwen35_fp8 serves those. */
 RAD_ARCH_SERVES_IMPORTS(0)
 #else
 QWEN35_PLUGIN_X(QWEN35_NS, QWEN35_ARCH_ID, "fp8_e4m3", "0.1.0",

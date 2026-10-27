@@ -272,6 +272,7 @@ and runs.
 | `qwen35_bf16` | Qwen3.5 / 3.6 / 3.8 dense (0.8B–27B), bf16 |
 | `qwen35_fp8` | the same, block-scaled fp8 |
 | `qwen35_w8a8` | the same, an int8 trunk rotated by a 128-wide Hadamard |
+| `qwen35_gguf` | the same from llama.cpp's Q4_K_M GGUF, converted without a recipe and served at its Q8_0, Q4_K and Q6_K weights, one rank |
 | `qwen35moe_fp8` | Qwen3.5 / 3.6 MoE (35B-A3B), 256 experts, 8 a token |
 | `hyv3_bf16` | Tencent Hy-Memory-30B-A3B BF16 checkpoint; BF16, W4, W8A8, block-FP8 and MXFP4 recipes, TP1/2 |
 | `hyv3_fp8` | Tencent Hy-Memory-30B-A3B FP8 checkpoint: imported FP8 weights, dense-first MoE, TP1/2, BF16 or static-scaled E4M3 KV |
@@ -342,6 +343,22 @@ Input is a `.gguf`, a `.safetensors`, an index or a checkpoint directory. The ar
 declares the graph and maps checkpoint tensors to weights, every op is resolved and each kernel is
 asked whether it reads its weight's encoding, then each weight is written once as its encoding's
 planes, with the tokeniser and chat template.
+
+llama.cpp's GGUF of a Qwen3.5 / 3.6 / 3.8 dense model whose tensors are Q8_0, Q4_K or Q6_K, with a
+Q8_0 `ssm_out`, as ggml-org's Q4_K_M of Qwen3.8-27B is, converts the same way, without a recipe:
+
+```sh
+rad-convert /srv/models/ggml-org/Qwen3.8-27B-Q4_K_M.gguf -o /srv/models/rad/q38-27b-q4km.rad \
+    --home $RADIANCE_HOME
+```
+
+Its Q8_0, Q4_K and Q6_K tensors are written as their planes bit for bit, and `qwen35_gguf` serves
+them as stored at one rank. What llama.cpp's conversion changed is undone on the way: the delta
+net's value heads it tiled go back to the checkpoint's order, and its `ssm_a = -exp(A_log)` back to
+`A_log`. The file must hold the trunk alone; an MTP layer counted into its blocks is refused, and so
+are a Q5_K `attn_qkv` (what `llama-quantize`'s own Q4_K_M rules write; rad-convert has no planes for
+Q5_K), a K-quant `ssm_out`, whose value heads cut through its blocks, and weights with a Hadamard
+rotation folded in (`prism.hadamard.*`).
 
 **A recipe decides what is quantised**, in rules from weight names to quantisers. Without one,
 every weight keeps the checkpoint's encoding, which suits a bf16 or block-fp8 checkpoint served at
@@ -639,7 +656,8 @@ What a container has that a checkpoint does not:
 | a placement profile | worth about a point of expert hit rate |
 
 A GGUF is read when its architecture plugin maps llama.cpp's tensor names; the shipped plugins map
-Hugging Face's, so a model of a shipped architecture is converted from its safetensors release.
+Hugging Face's except `hyv3_gguf` and `qwen35_gguf`, whose GGUFs go through `rad-convert` (§3.2),
+so a model of another shipped architecture is converted from its safetensors release.
 
 ---
 

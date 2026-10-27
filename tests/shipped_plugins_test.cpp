@@ -97,7 +97,8 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "lfm2", "" }, { "llama", "" },
         { "llama", "fp8_e4m3" }, { "qwen35", "" },
-        { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" }, { "qwen35moe", "fp8_e4m3" },
+        { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" }, { "qwen35", "gguf_ftype_15" },
+        { "qwen35moe", "fp8_e4m3" },
         { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
         { "minimaxmusic3", "" }, { "qwen4exp", "" }, { "qwenimage21", "" }, { "sdxl", "" },
         { "unlimitedocr", "" } };
@@ -145,7 +146,8 @@ TEST(hyv3_plugins_declare_the_checkpoint_native_tool_format) {
 /* A checkpoint whose quantisation was imported weight by weight (Quark, ParoQuant, GPTQ, NVFP4)
  * names a tool no plugin claims, so the family's one quantised plugin serves it, and two are
  * refused (startup.h). So each family has at most one quantised plugin that takes imports:
- * qwen35_w8a8 declines them (rad_arch_serves_imports), leaving Qwen3.8 imports to qwen35_fp8. */
+ * qwen35_w8a8 and qwen35_gguf decline them (rad_arch_serves_imports), leaving Qwen3.8 imports to
+ * qwen35_fp8. */
 TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
     Registry r;
     const int st = r.load_dir(dir_of("architectures"), {});
@@ -165,9 +167,11 @@ TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
     }
     REQUIRE(takers.count("qwen35"));
     CHECK_EQ(takers["qwen35"][0], std::string("qwen35_fp8"));
-    const Plugin* w8 = r.plugin("qwen35_w8a8");
-    REQUIRE(w8 != nullptr);
-    CHECK(!w8->arch_serves_imports);
+    for (const char* name : { "qwen35_w8a8", "qwen35_gguf" }) {
+        const Plugin* p = r.plugin(name);
+        REQUIRE(p != nullptr);
+        CHECK(!p->arch_serves_imports);
+    }
 }
 
 /* drama-3's input as fish-speech's server writes it (chunking.py, generate.py): each speaker's turn

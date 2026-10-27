@@ -15,6 +15,7 @@ plugin claims.
 | `arch/hyv3_fp8` | `hyv3` | `fp8` | Tencent Hy-Memory-30B-A3B-FP8; imported per-tensor E4M3 weights, one dense layer then sigmoid-routed MoE; TP1/2, BF16 or static-scaled E4M3 KV |
 | `arch/hyv3_gguf` | `hyv3` | `gguf_ftype_15` | llama.cpp Hy-Memory Q4_K_M GGUF, dequantized and recipe-converted to native Radiance weights; TP1/2 |
 | `arch/qwen35_w8a8` | `qwen35` | `w8a8_fwht128` | `qwen35_fp8` with an int8 trunk: i8 weights with a bf16 scale per 128 of K, rotated by a 128-wide Hadamard, against int8 activations under the same rotation (`data/recipes/q38-27b-w8a8-df2.recipe`) |
+| `arch/qwen35_gguf` | `qwen35` | `gguf_ftype_15` | `qwen35_fp8` from llama.cpp's Q4_K_M GGUF, converted without a recipe: the Q8_0, Q4_K and Q6_K weights served as stored against an f16 activation, the value heads untiled and `A_log` taken back at conversion, the norms holding GemmaRMSNorm's 1; one rank |
 | `arch/qwen35moe_fp8` | `qwen35moe` | `fp8_e4m3` | `qwen35_fp8` with the feed-forward routed |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert |
 | `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash from AMD's Quark MXFP4 export: four mHC residual streams over 34 KDA and 11 sparse latent-attention (MLA) layers with a DSA indexer, 288 MXFP4 experts at top-8 under sigmoid routing, block-FP8 attention and dense layers at f32 scales, each weight served as stored; its MTP layer is a serial drafter. Pictures through its vision tower (`arch/common/rad_block_glm_vision.h`); bf16 KV |
@@ -210,6 +211,16 @@ three value heads; libr4d's GDN kernels take `H` and `Hg` separately for this.
   checkpoint the tensor is `A_log` with the exponent not taken. The converter decides which
   convention reaches the kernel, and must say so: a GGUF source undoes it with `RAD_MAP_NEGEXP`.
   llama.cpp's conversion also tiles the V heads, which `RAD_MAP_ROWS` and `RAD_MAP_COLRUNS` undo.
+- **The V-head tiling is a convention of llama.cpp's converter, and the GGUF does not record it.**
+  Where a delta net has fewer key heads than value heads, the conversion moves the checkpoint's
+  value head `j` to `(j % r) * Hk + j / r` (`r = Hv / Hk`), so ggml can repeat the key heads; with
+  `Hk == Hv` it moves nothing. No header key says this happened. `qwen35_gguf` undoes it for every
+  GGUF it serves (`gguf_v_head` in `arch/common/rad_arch.h`), so a GGUF from a converter that kept
+  the checkpoint's order converts and serves without an error, with every value head reading
+  another's weights. A model with `Hk == Hv` (Qwen3.5-0.8B and 2B) cannot show a wrong untiling.
+  The one weight llama.cpp leaves grouped, an `out_proj` with a Hadamard rotation folded in, is
+  marked `prism.hadamard.gdn_v_grouped`; `qwen35_gguf` refuses it, and any GGUF with folded weights
+  (`prism.hadamard.version`), whose activations would need the same rotation.
 - **The GDN output gate is `silu` here and `sigmoid` on Qwen4-Exp.** `RMSNormGated` defaults to silu
   and every Qwen3.5/3.6 release keeps it; Qwen4-Exp sets `output_gate_type: "sigmoid"`. The wrong
   gate rescales every value head's output. `arch/common/rad_block_gdn_fp8.h` refuses any other

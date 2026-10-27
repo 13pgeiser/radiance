@@ -50,6 +50,13 @@
 #undef QWEN35_NS
 #undef QWEN35_ARCH_ID
 #include "../arch/qwen35_w8a8/qwen35_w8a8.cpp"
+/* And a fourth, as qwen35_gguf: llama.cpp's GGUF. */
+#undef QWEN35_MOE
+#undef QWEN35_W8A8
+#undef QWEN35_GGUF
+#undef QWEN35_NS
+#undef QWEN35_ARCH_ID
+#include "../arch/qwen35_gguf/qwen35_gguf.cpp"
 /* Tencent Hy-Memory: FP8 full attention with Q/K norm and sigmoid-correction MoE. */
 #include "../arch/hyv3_fp8/hyv3_fp8.cpp"
 #include "../arch/hyv3_bf16/hyv3_bf16.cpp"
@@ -9223,6 +9230,242 @@ TEST(qwen35_w8a8_steps_lint_clean_with_its_mtp_head_and_a_dflash2_drafter) {
     CHECK_EQ(p.draft_depth, 7);
 }
 
+/* ==================================================================== qwen35_gguf */
+
+namespace {
+
+/* llama.cpp's Q4_K_M of Qwen3.8-27B (ggml-org) as rad-convert reads its header, cut to the
+ * eight-layer fixture: file type 15's descriptor, M-RoPE's sections under llama.cpp's key padded
+ * to four as rad-convert spells a small array, and no MTP layer (it ships in a file of its own). */
+MetaKV q35gguf_meta() {
+    MetaKV k(qwen35_meta());
+    k.m.quant = "gguf_ftype_15";
+    k.m.name  = "test-qwen35-27b-q4_k_m";
+    k.set("qwen35.rope.dimension_sections", "11,11,10,0");
+    return k;
+}
+
+/* The encodings rad-convert imports that file's tensors as, by declared name: the trunk's, a|b at
+ * Q8_0 like the other delta-net projections, the convolution at f32, the embedding at Q4_K and the
+ * lm_head at Q6_K. `attn_output.weight` comes before `output.weight`, which it contains. */
+void gguf_encs(RadBuilder* b) {
+    gguf_trunk_encs(b);
+    b->encs.emplace_back("ssm_ab.weight", ggml_q8_0());
+    b->encs.emplace_back("ssm_conv1d.weight", rad_enc_plain(RAD_F32));
+    b->encs.emplace_back("token_embd.weight", ggml_q4_k());
+    b->encs.emplace_back("output.weight", ggml_q6_k());
+}
+
+int qwen35_gguf_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {
+    gguf_encs(b);
+    return qwen35_gguf::declare(b, m, c);
+}
+
+/* The tensors of llama.cpp's qwen35 GGUF with `n_layer` blocks, full attention every fourth (its
+ * gguf-py tensor_mapping names), each with the declared weight that reads it. */
+std::map<std::string, std::string> gguf_tensors(int n_layer) {
+    std::map<std::string, std::string> t = { { "token_embd.weight", "token_embd.weight" },
+                                             { "output_norm.weight", "output_norm.weight" },
+                                             { "output.weight", "output.weight" } };
+    using Row = std::pair<const char*, const char*>;
+    const std::vector<Row> attn = {
+        { "attn_norm.weight", "attn_norm.weight" },     { "attn_q.weight", "attn_qg.weight" },
+        { "attn_k.weight", "attn_k.weight" },           { "attn_v.weight", "attn_v.weight" },
+        { "attn_q_norm.weight", "attn_q_norm.weight" }, { "attn_k_norm.weight", "attn_k_norm.weight" },
+        { "attn_output.weight", "attn_output.weight" } };
+    const std::vector<Row> gdn = {
+        { "attn_norm.weight", "attn_norm.weight" },   { "attn_qkv.weight", "ssm_inz.weight" },
+        { "attn_gate.weight", "ssm_inz.weight" },     { "ssm_alpha.weight", "ssm_ab.weight" },
+        { "ssm_beta.weight", "ssm_ab.weight" },       { "ssm_conv1d.weight", "ssm_conv1d.weight" },
+        { "ssm_a", "ssm_a_log" },                     { "ssm_dt.bias", "ssm_dt.bias" },
+        { "ssm_norm.weight", "ssm_norm.weight" },     { "ssm_out.weight", "ssm_out.weight" } };
+    const std::vector<Row> ffn = {
+        { "post_attention_norm.weight", "ffn_norm.weight" }, { "ffn_gate.weight", "ffn_gate_up.weight" },
+        { "ffn_up.weight", "ffn_gate_up.weight" },           { "ffn_down.weight", "ffn_down.weight" } };
+    for (int l = 0; l < n_layer; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const auto* rows : { l % 4 == 3 ? &attn : &gdn, &ffn })
+            for (const Row& r : *rows) t[p + r.first] = p + r.second;
+    }
+    return t;
+}
+
+}  /* namespace */
+
+/* Every tensor of llama.cpp's GGUF is read by one declared weight, through the maps of the
+ * delta net's GGUF source (rows of [q|k|v]|z, a|b, the convolution and dt_bias; column runs of
+ * out_proj; NEGEXP of ssm_a) and otherwise copied, gate|up joined in that order and the lm_head
+ * falling back to the embedding. No source is a checkpoint's name, and every declared weight
+ * that is not a view of another has a map. */
+TEST(qwen35_gguf_reads_every_tensor_of_llama_cpps_gguf_once) {
+    MetaKV mk = q35gguf_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(qwen35_gguf_declare(&b, mk.meta(), &ctx), RAD_OK);
+    std::map<std::string, std::set<std::string>> readers;
+    for (const RecMap& m : b.maps) {
+        const bool alt = m.mode == RAD_MAP_COPY && m.src.size() == 2;
+        for (size_t i = 0; i < (alt ? 1 : m.src.size()); ++i) readers[m.src[i]].insert(m.declared);
+    }
+    const auto want = gguf_tensors(8);
+    CHECK_EQ(want.size(), (size_t)(3 + 2 * 7 + 6 * 10 + 8 * 4));
+    for (const auto& [t, decl] : want) {
+        const auto it = readers.find(t);
+        const bool once = it != readers.end() && it->second == std::set<std::string>{ decl };
+        if (!once) fprintf(stderr, "    %s: want it read by %s alone\n", t.c_str(), decl.c_str());
+        CHECK(once);
+    }
+    for (const auto& [src, decls] : readers)
+        if (!want.count(src)) {
+            fprintf(stderr, "    %s is no tensor of the GGUF\n", src.c_str());
+            CHECK(want.count(src));
+        }
+
+    const struct { const char* decl; int mode; } modes[] = {
+        { "blk.0.ssm_inz.weight", RAD_MAP_ROWS },     { "blk.0.ssm_ab.weight", RAD_MAP_ROWS },
+        { "blk.0.ssm_conv1d.weight", RAD_MAP_ROWS },  { "blk.0.ssm_a_log", RAD_MAP_NEGEXP },
+        { "blk.0.ssm_dt.bias", RAD_MAP_ROWS },        { "blk.0.ssm_norm.weight", RAD_MAP_COPY },
+        { "blk.0.ssm_out.weight", RAD_MAP_COLRUNS },  { "blk.0.ffn_gate_up.weight", RAD_MAP_CONCAT },
+        { "blk.3.attn_qg.weight", RAD_MAP_COPY },     { "token_embd.weight", RAD_MAP_COPY } };
+    for (const auto& md : modes) {
+        REQUIRE(find_map(b, md.decl) != nullptr);
+        for (const RecMap& r : b.maps)
+            if (r.declared == md.decl) CHECK_EQ(r.mode, md.mode);
+    }
+    const RecMap* gu = find_map(b, "blk.0.ffn_gate_up.weight");
+    CHECK(gu->src == std::vector<std::string>({ "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" }));
+    const RecMap* head = find_map(b, "output.weight");
+    REQUIRE(head != nullptr);
+    CHECK(head->src == std::vector<std::string>({ "output.weight", "token_embd.weight" }));
+
+
+    for (const auto& w : b.weights)
+        if (!w.d.source) CHECK(find_map(b, w.name) != nullptr);
+}
+
+/* What else the descriptor changes: no GemmaRMSNorm `1 +` at any norm (llama.cpp added it to the
+ * weights), M-RoPE at imrope over "11 11 10" from llama.cpp's key, every linear a ggml GEMM (a|b
+ * among them, so no bf16 gemm_nt and no fp8 one), the embedding declared at its Q4_K codes and
+ * the lm_head at its Q6_K codes, and the convolution at f32. */
+TEST(qwen35_gguf_declares_llama_cpps_norms_rope_and_dtypes) {
+    MetaKV mk = q35gguf_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(qwen35_gguf_declare(&b, mk.meta(), &ctx), RAD_OK);
+    int wadd = 0, rope = 0;
+    std::map<std::string, int> gemms;
+    for (const RecOp& o : b.ops) {
+        if (const RecParam* p = param(&o, "wadd")) {
+            ++wadd;
+            CHECK_EQ(p->dval, 0.0);
+        }
+        if (o.op == "rope") {
+            ++rope;
+            CHECK_EQ(pstr(&o, "mode"), std::string("imrope"));
+            CHECK_EQ(pstr(&o, "sections"), std::string("11 11 10"));
+        }
+        if (o.op == "gemm_nt_q") ++gemms[pstr(&o, "dtype")];
+    }
+    /* At least a norm before each mixer and feed-forward, the final norm and the q and k norms. */
+    CHECK(wadd >= 2 * 8 + 1 + 2 * 2);
+    CHECK_EQ(rope, 2 * 2);
+    CHECK_EQ(std::string(qwen35_gguf::g_model[0].g.rope_mode), std::string("imrope"));
+    /* q|gate, k, v for 2 attention layers and qkv|z, a|b, out for 6 delta-net layers at Q8_0;
+     * gate_up and down for 8 feed-forwards at Q4_K; the 2 attention outputs at Q6_K. */
+    CHECK_EQ(gemms["q8_0a16"], 2 * 3 + 6 * 3);
+    CHECK_EQ(gemms["q4_ka16"], 8 * 2);
+    CHECK_EQ(gemms["q6_ka16"], 2);
+    CHECK_EQ(gemms.size(), (size_t)3);
+    CHECK_EQ(count_op(b, "gemm_nt"), 0);
+    CHECK_EQ(count_op(b, "gemm_nt_q_gated"), 0);
+
+    const RecWeight* tok = find_w(b, "token_embd.weight");
+    const RecWeight* out = find_w(b, "output.weight");
+    const RecWeight* conv = find_w(b, "blk.0.ssm_conv1d.weight");
+    REQUIRE(tok && out && conv);
+    CHECK_EQ(tok->d.dtype, (uint32_t)RAD_U4);
+    CHECK_EQ(out->d.dtype, (uint32_t)RAD_I6);
+    CHECK_EQ(conv->d.dtype, (uint32_t)RAD_F32);
+    for (const RecOp& o : b.ops) {
+        if (o.op != "embed_lookup" && o.op != "logits_gemm") continue;
+        REQUIRE_EQ(o.w.size(), (size_t)1);
+        CHECK_EQ(b.weights[o.w[0] - 1].name,
+                 std::string(o.op == "embed_lookup" ? "token_embd.weight" : "output.weight"));
+    }
+}
+
+/* Every engine step lints clean at the one rank it serves: decode, a prefill chunk and a mixed
+ * step, every one of the 42 linears issued. The probe offers no drafter: the GGUF holds none. */
+TEST(qwen35_gguf_steps_lint_clean) {
+    MetaKV mk = q35gguf_meta();
+    RadArchProbe p{};
+    CHECK_OK(qwen35_gguf::probe(mk.meta(), &p));
+    CHECK_EQ(p.draft_depth, 0);
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(qwen35_gguf_declare(&b, mk.meta(), &ctx), RAD_OK);
+    for (const auto& k : { kit(b, { 1, 1, 1, 1 }, {}), kit(b, {}, { 32, 32 }),
+                           kit(b, { 1, 1 }, { 6 }) }) {
+        const auto v = run_passes(b, qwen35_gguf::step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 42);
+    }
+}
+
+/* What the GGUF build refuses: another descriptor (block fp8, or another GGUF file type), two
+ * ranks (before a weight is mapped, not at the first in-projection), and a GGUF whose blocks
+ * include an MTP layer, which it would otherwise take for one more trunk layer. */
+TEST(qwen35_gguf_refuses_another_descriptor_two_ranks_and_an_mtp_layer) {
+    for (const char* q : { "fp8_e4m3", "gguf_ftype_7" }) {
+        MetaKV mk = q35gguf_meta();
+        mk.m.quant = q;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return qwen35_gguf_declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk = q35gguf_meta();
+        RadBuilder b;
+        RadBuildCtx two = build_ctx(0, 2);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = qwen35_gguf_declare(&b, mk.meta(), &two); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(err.find("qwen35_gguf serves one rank") != std::string::npos);
+        CHECK(b.maps.empty() && b.weights.empty());
+    }
+    {
+        MetaKV mk = q35gguf_meta();
+        mk.m.n_layers = 9;
+        mk.set("qwen35.nextn_predict_layers", "1");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = qwen35_gguf_declare(&b, mk.meta(), &ctx); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(err.find("MTP") != std::string::npos);
+    }
+}
+
+/* A GGUF whose weights llama.cpp's converter folded a Hadamard rotation into is refused before a
+ * weight is mapped: with `gdn_v_grouped` for its ssm_out, whose value heads the column runs would
+ * scramble, and without it for weights that expect a rotated activation. */
+TEST(qwen35_gguf_refuses_a_gguf_with_a_folded_hadamard_rotation) {
+    for (const bool grouped : { true, false }) {
+        MetaKV mk = q35gguf_meta();
+        mk.set("prism.hadamard.version", "1");
+        if (grouped) mk.set("prism.hadamard.gdn_v_grouped", "1");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = qwen35_gguf_declare(&b, mk.meta(), &ctx); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(err.find(grouped ? "ssm_out keeps the grouped value-head order"
+                               : "expect a rotated activation") != std::string::npos);
+        CHECK(b.maps.empty() && b.weights.empty());
+    }
+}
+
 /* ==================================================================== llama_fp8 and DSpark */
 
 namespace {
@@ -10474,6 +10717,7 @@ struct ArchCase {
 struct ArchCases {
     MetaKV q35 = q35fp8_meta(), q35df = with_dflash2(q35fp8_meta()), q35moe = q35moe_meta();
     MetaKV q35w8df = with_dflash2(q35w8a8_meta());
+    MetaKV q35gg = q35gguf_meta();
     MetaKV lla = with_dspark(llama_meta()), eg2 = eg2_meta(), qimg = qimg_meta();
     MetaKV q4s = q4_small();
     RadModelMeta q35b = qwen35_meta(), q4 = *q4s.meta(), lfm = lfm2_meta();
@@ -10523,6 +10767,10 @@ struct ArchCases {
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
             nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x7b7a1b301de20c1eull);
+        add("qwen35_gguf", [this, sc](RadBuilder* b) {
+                gguf_encs(b);
+                auto c = sc(1, 0); return qwen35_gguf::declare(b, q35gg.meta(), &c); },
+            qwen35_gguf::step, 0, {}, 0x0e1846f881508424ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x4c7e42e71f167042ull);
