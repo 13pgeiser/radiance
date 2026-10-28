@@ -64,9 +64,12 @@ tables and the silu gate_up product left out: one projection.
 - `suh`: WEIGHT, `f16 [1,K]` (or rank 1 `[K]`), the input scales.
 - `svh`: WEIGHT, `f16 [N,1]` (or rank 1 `[N]`), the output scales.
 - `suh1`: WEIGHT optional, `f16 [1,K]`; the up half of a stacked gate_up. Rows `[N/2,N)` read it,
-  rows `[0,N/2)` read `suh`. The current importer has no stacked EXL3 linear, so callers normally
-  pass it absent.
-- `y`: OUT, `bf16 [N,K]` row-major contiguous.
+  rows `[0,N/2)` read `suh`. The `exl3quant` importer serves the stacked gate_up (the checkpoint's
+  gate and up, the gate half on `suh`, the up half on `suh.1`), and so does `qwen35_exl3`'s
+  `ffn_gate_up` GEMM.
+- `y`: OUT, `f16` / `bf16` / `f32`, 2-D `[M,N]` or 3-D `[tok, ..., ...]` with flat rows
+  (row pitch = the trailing product). `f32` is a logits buffer (stored unrounded); `bf16` and
+  `f16` round once (IEEE RNE), the model's wire dtype.
 
 Semantics, exactly `exl3_decode_rows`' order:
 
