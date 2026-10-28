@@ -55,8 +55,8 @@ tables and the silu gate_up product left out: one projection.
 
 - `N`, `K`: this rank's `[rows = out features, cols = in features]` slice; both multiples of 128
   (complete h128 blocks on both axes). `suh1` present requires `N % 256 == 0`.
-- `dtype`: `exl3k2` … `exl3k8`, the codes' K in bits. It must agree with the `codes` operand's
-  `uK` dtype; `exl3k1` has no string and is refused.
+- `dtype`: `exl3k1` … `exl3k8`, the codes' K in bits. It must agree with the `codes` operand's
+  `uK` dtype.
 - `codebook`: `mul1`, `mcg` or `3inst`. The encoding's transform names it (`mul1/h128` etc.);
   `mul1` is the `0x83DCD12D` codebook marker, not a multiplicative scalar. An unknown name is
   refused (`RAD_E_INVAL`), never defaulted.
@@ -147,7 +147,7 @@ The plugin is gated to plugin ABI 27 and records `RADIANCE_VERSION` (1.12.0 `5a9
   band's accuracy is covered by the two checks above: device == host reference bit for bit, and the
   host reference within 1e-3 of the f32-weight oracle.
 
-- `exl3dense_synthetic`: every `K=2..8` × `{3inst,mcg,mul1}` and stacked `suh1` cases, compared bit
+- `exl3dense_synthetic`: every `K=1..8` × `{3inst,mcg,mul1}` and stacked `suh1` cases, compared bit
   for bit with `exl3_decode_rows` + one RNE bf16; malformed args refuse.
 - `exl3dense_vectors`: WS-A's four real 128x128 blocks (`night-ws-A/tests/night/vectors/k3..k6`),
   compared bit for bit with `oracle_bf16.bin`.

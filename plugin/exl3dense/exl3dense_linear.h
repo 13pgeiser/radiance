@@ -70,6 +70,7 @@ typedef struct Exl3LinearCall {
     const uint16_t* svh;
     const uint16_t* suh1;           /* [K] or null: the stacked gate_up's up-half input scales */
     uint16_t*       y;
+    uint32_t        y_dtype;        /* RAD_F16, RAD_BF16 or RAD_F32 (a logits buffer) */
     int64_t         M, N, K;
     int             bits;
     int             codebook;

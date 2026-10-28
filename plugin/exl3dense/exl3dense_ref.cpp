@@ -12,7 +12,7 @@
 int exl3dense_decode_host(const Exl3DenseCall* c, float* blk) {
     if (!c || !c->codes || !c->suh || !c->svh || !c->y || !blk) return RAD_E_INVAL;
     if (c->N <= 0 || c->K <= 0 || c->N % 128 || c->K % 128) return RAD_E_SHAPE;
-    if (c->bits < 2 || c->bits > 8 || !exl3_codebook_name(c->codebook)) return RAD_E_INVAL;
+    if (c->bits < 1 || c->bits > 8 || !exl3_codebook_name(c->codebook)) return RAD_E_INVAL;
     if (c->suh1 && c->N % 256) return RAD_E_SHAPE;
 
     Exl3View v{};
