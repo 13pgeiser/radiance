@@ -33,6 +33,7 @@ def main(gdir, odir, max_rows):
         n = d["tokens"] - 1 - d.get("score_from", 0)
         if picked and total + n > max_rows:
             break
+        n = min(n, max_rows)          # prefix cut: a long doc contributes its first n rows
         picked.append((d, n))
         total += n
 
@@ -47,11 +48,11 @@ def main(gdir, odir, max_rows):
         out_rows.append(rows.read(n * row3))
         gen.seek(d["row0"])
         out_gen.append(gen.read(n))
-        out_tok = toks[tok_off * 4:(tok_off + d["tokens"]) * 4]
-        tok_off += d["tokens"]
+        out_tok = toks[tok_off * 4:(tok_off + d.get("score_from", 0) + n + 1) * 4]
+        tok_off += d["tokens"]                    # the source file holds the whole doc
         new_docs.append({
             "source": d["source"],
-            "tokens": d["tokens"],
+            "tokens": d.get("score_from", 0) + n + 1,
             "score_from": d.get("score_from", 0),
             "row0": row_cursor,
         })

@@ -1,6 +1,6 @@
 # exl3dense -- the canonical-EXL3 dense dequant kernel library.
 #
-# Standalone against an installed radiance 1.12.0 (plugin ABI 27):
+# Standalone against an installed radiance 1.13.0 (plugin ABI 31):
 #   cmake -S plugin/exl3dense -B build-exl3dense -G Ninja \
 #         -DCMAKE_PREFIX_PATH=/path/to/radiance-1.12.0
 #   cmake --build build-exl3dense -j4
@@ -14,10 +14,10 @@ if(NOT COMMAND rad_add_plugin)
   set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_BINARY_DIR}/home" CACHE PATH "the \$RADIANCE_HOME this build installs under")
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
-  set(EXL3DENSE_ABI 27)
+  set(EXL3DENSE_ABI 31)
   if(NOT RADIANCE_ABI_VERSION EQUAL EXL3DENSE_ABI)
     message(FATAL_ERROR "exl3dense is written against radiance plugin ABI ${EXL3DENSE_ABI} "
-                        "(radiance 1.12.0); the radiance found has ABI ${RADIANCE_ABI_VERSION}. "
+                        "(radiance 1.13.0); the radiance found has ABI ${RADIANCE_ABI_VERSION}. "
                         "Point CMAKE_PREFIX_PATH at a matching install (RADIANCE_VERSION).")
   endif()
 endif()
