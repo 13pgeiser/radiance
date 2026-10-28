@@ -176,18 +176,19 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
 /* Helper to issue projection at step time */
 inline void issue_exl3_proj(RadCtx* c, rad_op op, int64_t T,
                             const Exl3DenseWeight& wt, rad_buf in_act, rad_buf out_act) {
+    /* RAD_ISSUE_N: the band is T's (the logits run at n_out rows, not the step's n_tok) */
     if (wt.is_exl3) {
         if (wt.w_suh1) {
-            RAD_ISSUE(c, op, rad::arch::brows(in_act, T),
+            RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
                       RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1),
                       rad::arch::brows(out_act, T));
         } else {
-            RAD_ISSUE(c, op, rad::arch::brows(in_act, T),
+            RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
                       RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_NONE,
                       rad::arch::brows(out_act, T));
         }
     } else {
-        RAD_ISSUE(c, op, rad::arch::brows(in_act, T), RAD_W(wt.w_bf16), rad::arch::brows(out_act, T));
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T), RAD_W(wt.w_bf16), rad::arch::brows(out_act, T));
     }
 }
 
