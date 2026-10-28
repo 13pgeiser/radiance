@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
     }
 
     unsigned seed = 900;
-    for (int bits = 2; bits <= 8; ++bits)
+    for (int bits = 1; bits <= 8; ++bits)
         for (int cb = EXL3_CB_3INST; cb <= EXL3_CB_MUL1; ++cb) {
             char name[64];
             std::snprintf(name, sizeof name, "synth k%d %s M=16", bits, exl3_codebook_name(cb));

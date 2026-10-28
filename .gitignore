@@ -6,3 +6,7 @@ compile_commands.json
 /sync-jarvis.sh
 __pycache__/
 .cache/
+
+plugin/build-*/
+install-*/
+radiance_home/

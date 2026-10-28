@@ -41,8 +41,8 @@ __global__ __launch_bounds__(128) void exl3_linear_kernel(
     const unsigned char* __restrict__ codes, long long codes_rb,
     const unsigned short* __restrict__ suh, const unsigned short* __restrict__ suh1,
     const unsigned short* __restrict__ svh, const unsigned short* __restrict__ a, int a_bf16,
-    long long a_pitch, unsigned short* __restrict__ y, long long M, long long N, long long K,
-    int bits, int codebook) {
+    long long a_pitch, unsigned short* __restrict__ y, int y_bf16, int y_f32, long long M,
+    long long N, long long K, int bits, int codebook) {
     __shared__ unsigned short what[128 * 128];
     __shared__ unsigned char  sym[EXL3_TILE_POS];
     __shared__ unsigned short xr[MT * 128];
@@ -86,12 +86,14 @@ __global__ __launch_bounds__(128) void exl3_linear_kernel(
         /* The next block's sym fill is the barrier that protects `what` and `xr` from this pass. */
     }
 
-    /* step 3: one n-Hadamard, x svh, one f16 rounding */
+    /* step 3: one n-Hadamard, x svh, one rounding (f16 or bf16 per the y buffer's dtype) */
     for (int m = 0; m < mr; ++m) {
         col[tid] = acc[m];
         __syncthreads();
         had128_shared(col, tid);
-        y[(m0 + m) * N + n0 + tid] = f32_to_f16(col[tid] * half_to_float(svh[n0 + tid]));
+        float v = col[tid] * half_to_float(svh[n0 + tid]);
+        if (y_f32) ((float*)y)[(m0 + m) * N + n0 + tid] = v;
+        else y[(m0 + m) * N + n0 + tid] = y_bf16 ? f32_to_bf16(v) : f32_to_f16(v);
     }
 }
 

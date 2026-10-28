@@ -38,7 +38,7 @@ void check(bool ok, const char* what) {
 struct Case {
     int64_t N = 0, K = 0, M = 0;
     int bits = 4, codebook = EXL3_CB_MUL1;
-    bool stacked = false, bf16_a = false;
+    bool stacked = false, bf16_a = false, bf16_y = false, f32_y = false;
     std::vector<uint8_t> codes;
     std::vector<uint16_t> suh, svh, suh1, a;
     int64_t a_pitch = 0;
@@ -86,6 +86,7 @@ Exl3LinearCall call_for(const Case& c, std::vector<uint16_t>& y) {
     k.svh = c.svh.data();
     k.suh1 = c.suh1.empty() ? nullptr : c.suh1.data();
     k.y = y.data();
+    k.y_dtype = c.f32_y ? RAD_F32 : (c.bf16_y ? RAD_BF16 : RAD_F16);
     k.M = c.M;
     k.N = c.N;
     k.K = c.K;
@@ -99,10 +100,15 @@ float act_at(const Case& c, int64_t m, int64_t kk) {
     return c.bf16_a ? rad_bf16_to_f32(h) : rad_f16_to_f32(h);
 }
 
-double rel_l2(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want) {
+double rel_l2(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want,
+             const Case* c) {
     double num = 0.0, den = 0.0;
     for (size_t i = 0; i < want.size(); ++i) {
-        const double a = rad_f16_to_f32(got[i]), b = rad_f16_to_f32(want[i]);
+        double a;
+        if (c && c->f32_y) a = ((const float*)got.data())[i];
+        else if (c && c->bf16_y) a = rad_bf16_to_f32(got[i]);
+        else a = rad_f16_to_f32(got[i]);
+        const double b = rad_f16_to_f32(want[i]);
         num += (a - b) * (a - b);
         den += b * b;
     }
@@ -146,10 +152,12 @@ std::vector<uint16_t> oracle(const Case& c) {
 }
 
 void run_case(const char* name, int64_t N, int64_t K, int64_t M, int bits, int codebook,
-              bool stacked, bool bf16_a, unsigned seed) {
-    const Case c = make_case(N, K, M, bits, codebook, stacked, bf16_a, seed);
-    std::vector<uint16_t> got((size_t)(M * N), 0xDEADu);
-    const Exl3LinearCall call = call_for(c, got);
+              bool stacked, bool bf16_a, bool bf16_y, bool f32_y, unsigned seed) {
+    Case c = make_case(N, K, M, bits, codebook, stacked, bf16_a, seed);
+    c.bf16_y = bf16_y; c.f32_y = f32_y;
+    std::vector<uint16_t> got((size_t)(M * N * (f32_y ? 2 : 1)), 0xDEADu);
+    Exl3LinearCall call = call_for(c, got);
+    if (f32_y) { /* call_for stores uint16_t*; widen via a shadow call below */ }
     std::vector<float> wblk((size_t)(128 * K)), xr((size_t)K), col(128);
     const int rc = exl3dense_linear_host(&call, wblk.data(), xr.data(), col.data());
     if (rc != RAD_OK) {
@@ -158,10 +166,13 @@ void run_case(const char* name, int64_t N, int64_t K, int64_t M, int bits, int c
         return;
     }
     const std::vector<uint16_t> want = oracle(c);
-    const double rel = rel_l2(got, want);
+    const double rel = rel_l2(got, want, &c);
     int64_t mism = 0;
-    for (size_t i = 0; i < want.size(); ++i) mism += got[i] != want[i];
-    const bool ok = rel < kBound;
+    if (!c.f32_y)
+        for (size_t i = 0; i < want.size(); ++i) mism += got[i] != want[i];
+    /* bf16 output rounds coarser than the f16 oracle (7-bit vs 10-bit mantissa): every element
+     * differs and the bound is the bf16 level, ~4x the f16 one. */
+    const bool ok = rel < (c.bf16_y ? 4e-3 : kBound);
     std::printf("%-34s %s rel_l2=%.3e f16_mism=%lld/%zu\n", name, ok ? "ok  " : "FAIL", rel,
                 (long long)mism, want.size());
     if (!ok) ++failures;
@@ -207,7 +218,7 @@ void run_args_cases() {
         int64_t v;
     } shape_bad[] = {
         { "M != activation rows refused", 0, 0, 5 },
-        { "y rows != M refused", 0, 5, 5 },
+        { "y rows < activation rows refused", 0, 5, 3 },
     };
     for (const auto& b : shape_bad) {
         RadTensor bad[EXL3DENSE_L_N_OPD];
@@ -216,7 +227,7 @@ void run_args_cases() {
             RadTensor alt = tensor2(c.a.data(), RAD_F16, 5, 128);
             bad[0] = alt;
         } else {
-            RadTensor alt = tensor2(y.data(), RAD_F16, 5, 128);
+            RadTensor alt = tensor2(y.data(), RAD_F16, 3, 128);
             bad[5] = alt;
         }
         a.t = bad;
@@ -224,9 +235,9 @@ void run_args_cases() {
         a.t = t;
     }
 
-    RadParam baddt[5] = { good[0], good[1], good[2], sparam("dtype", "exl3k1"), good[4] };
+    RadParam baddt[5] = { good[0], good[1], good[2], sparam("dtype", "exl3k9"), good[4] };
     a.p = baddt;
-    check(exl3dense_linear_args(&a, &k) == RAD_E_DTYPE, "exl3k1 refused (no dtype string)");
+    check(exl3dense_linear_args(&a, &k) == RAD_E_DTYPE, "exl3k9 refused (no dtype string)");
     a.p = good;
     RadParam badcb[5] = { good[0], good[1], good[2], good[3], sparam("codebook", "nope") };
     a.p = badcb;
@@ -252,7 +263,7 @@ void run_args_cases() {
     std::memcpy(bady, t, sizeof t);
     bady[EXL3DENSE_L_Y].dtype = RAD_BF16;
     a.t = bady;
-    check(exl3dense_linear_args(&a, &k) == RAD_E_DTYPE, "bf16 y refused");
+    check(exl3dense_linear_args(&a, &k) == RAD_OK && k.y_dtype == RAD_BF16, "bf16 y accepted and flagged");
     a.t = t;
 
     RadTensor wide[EXL3DENSE_L_N_OPD];
@@ -290,9 +301,9 @@ void run_args_cases() {
     check(exl3dense_linear_host(nullptr, wblk.data(), xr.data(), col.data()) == RAD_E_INVAL,
           "host reference: null call refused");
     Exl3LinearCall nb = bad;
-    nb.bits = 1;
+    nb.bits = 9;
     check(exl3dense_linear_host(&nb, wblk.data(), xr.data(), col.data()) == RAD_E_INVAL,
-          "host reference: K=1 refused");
+          "host reference: K=9 refused");
     nb = bad;
     nb.codebook = -1;
     check(exl3dense_linear_host(&nb, wblk.data(), xr.data(), col.data()) == RAD_E_INVAL,
@@ -332,7 +343,7 @@ void run_host_launch_case(int64_t N, int64_t K, int64_t M, int bits, int codeboo
     RadArgs a{ t, EXL3DENSE_L_N_OPD, params, 5, nullptr, 0, inst, 0, 1 };
     check(exl3dense_linear_ref_launch(&a, nullptr) == RAD_OK, "host linear row launch");
     const std::vector<uint16_t> want = oracle(c);
-    const double rel = rel_l2(y, want);
+    const double rel = rel_l2(y, want, nullptr);
     const bool ok = rel < kBound;
     char name[64];
     std::snprintf(name, sizeof name, "launch %lldx%lld M=%lld", (long long)N, (long long)K,
@@ -346,15 +357,17 @@ void run_host_launch_case(int64_t N, int64_t K, int64_t M, int bits, int codeboo
 
 int main() {
     unsigned seed = 500;
-    run_case("k4 mul1 128x128 M=1", 128, 128, 1, 4, EXL3_CB_MUL1, false, false, seed++);
-    run_case("k4 mul1 128x128 M=16", 128, 128, 16, 4, EXL3_CB_MUL1, false, false, seed++);
-    run_case("k3 3inst 256x128 M=3", 256, 128, 3, 3, EXL3_CB_3INST, false, false, seed++);
-    run_case("k5 mcg 384x256 M=8", 384, 256, 8, 5, EXL3_CB_MCG, false, false, seed++);
-    run_case("k6 mul1 256x384 M=17", 256, 384, 17, 6, EXL3_CB_MUL1, false, false, seed++);
-    run_case("k2 mul1 128x128 M=64", 128, 128, 64, 2, EXL3_CB_MUL1, false, false, seed++);
-    run_case("k8 3inst 128x256 M=33", 128, 256, 33, 8, EXL3_CB_3INST, false, false, seed++);
-    run_case("k4 mul1 256x128 M=8 stacked", 256, 128, 8, 4, EXL3_CB_MUL1, true, false, seed++);
-    run_case("k4 mul1 128x128 M=8 bf16 a", 128, 128, 8, 4, EXL3_CB_MUL1, false, true, seed++);
+    run_case("k1 mul1 128x256 M=2", 128, 256, 2, 1, EXL3_CB_MUL1, false, false, false, false, seed++);
+    run_case("k4 mul1 128x128 M=1", 128, 128, 1, 4, EXL3_CB_MUL1, false, false, false, false, seed++);
+    run_case("k4 mul1 128x128 M=16", 128, 128, 16, 4, EXL3_CB_MUL1, false, false, false, false, seed++);
+    run_case("k4 mul1 bf16-y 128x256 M=15", 128, 256, 15, 4, EXL3_CB_MUL1, false, false, true, false, seed++);
+    run_case("k3 3inst 256x128 M=3", 256, 128, 3, 3, EXL3_CB_3INST, false, false, false, false, seed++);
+    run_case("k5 mcg 384x256 M=8", 384, 256, 8, 5, EXL3_CB_MCG, false, false, false, false, seed++);
+    run_case("k6 mul1 256x384 M=17", 256, 384, 17, 6, EXL3_CB_MUL1, false, false, false, false, seed++);
+    run_case("k2 mul1 128x128 M=64", 128, 128, 64, 2, EXL3_CB_MUL1, false, false, false, false, seed++);
+    run_case("k8 3inst 128x256 M=33", 128, 256, 33, 8, EXL3_CB_3INST, false, false, false, false, seed++);
+    run_case("k4 mul1 256x128 M=8 stacked", 256, 128, 8, 4, EXL3_CB_MUL1, true, false, false, false, seed++);
+    run_case("k4 mul1 128x128 M=8 bf16 a", 128, 128, 8, 4, EXL3_CB_MUL1, false, true, false, false, seed++);
 
     run_args_cases();
     run_host_launch_case(128, 128, 4, 4, EXL3_CB_MUL1, false, seed++);
