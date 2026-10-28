@@ -45,15 +45,16 @@ struct Model {
     /* Full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0, b_attn = 0;
     /* GDN */
-    rad_buf b_in = 0, b_z = 0, b_gq = 0, b_gk = 0, b_gv = 0;
+    rad_buf b_in = 0, b_z = 0, b_gq = 0, b_gk = 0, b_gv = 0, b_ab_a = 0, b_ab_b = 0;
     rad_buf b_gdec = 0, b_beta = 0, b_kkt = 0, b_go = 0;
     /* MLP */
-    rad_buf b_mlp_gate = 0, b_mlp_up = 0, b_ffn = 0;
+    rad_buf b_mlp_gate = 0, b_mlp_up = 0, b_ffn = 0, b_gate_up = 0;
 
     /* Vocabulary edges */
     rad_weight      w_tok = 0, w_out_norm = 0;
     Exl3DenseWeight wt_head{};
     rad_op          op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    rad_op          op_dump0 = 0, op_dump1 = 0, op_dump2 = 0, op_dump3 = 0, op_dump4 = 0, op_dump5 = 0, op_dump6 = 0, op_dump7 = 0, op_dump8 = 0;
 
     std::vector<Layer> layers;
 };
@@ -179,6 +180,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_attn    = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, q_dim});
 
     m.b_in      = decl_b(b, nm.f("gdn_in"),   g.act_dtype, {g.max_tok, gc.in_dim()});
+    m.b_ab_a    = decl_b(b, nm.f("gdn_ab_a"), g.act_dtype, {g.max_tok, gc.n_head_v});
+    m.b_ab_b    = decl_b(b, nm.f("gdn_ab_b"), g.act_dtype, {g.max_tok, gc.n_head_v});
     m.b_z       = decl_b(b, nm.f("gdn_z"),    g.act_dtype, {g.max_tok, v_dim});
     m.b_gq      = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {g.max_tok, gc.n_head_k, gc.head_k});
     m.b_gk      = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {g.max_tok, gc.n_head_k, gc.head_k});
@@ -191,6 +194,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_mlp_gate = decl_b(b, nm.f("mlp_gate"), g.act_dtype, {g.max_tok, g.n_ff});
     m.b_mlp_up   = decl_b(b, nm.f("mlp_up"),   g.act_dtype, {g.max_tok, g.n_ff});
     m.b_ffn      = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
+    m.b_gate_up  = decl_b(b, nm.f("ffn_gate_up"), g.act_dtype, {g.max_tok, 2 * g.n_ff});
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
     m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, g.n_vocab});
@@ -204,15 +208,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                               nm.ckpt("model.language_model.embed_tokens.weight")));
 
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+    m.w_tok = decl_w(b, nm.ckpt("model.language_model.embed_tokens.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
+    m.w_out_norm = decl_w(b, nm.ckpt("model.language_model.norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
 
     /* LM Head projection */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
-                                  RAD_SHARD_ROW, grp_model(), nm.f("output.weight"),
-                                  0, nullptr, &m.wt_head));
+                                  RAD_SHARD_ROW, grp_model(), nm.ckpt("lm_head.weight"),
+                                  0, nullptr, g.world, &m.wt_head));
+
+    {
+        auto decl_dump = [&](int tag) {
+            RadParam dp[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_INT("tag", tag) };
+            rad_op o = rad_decl_op(b, "exl3dense_dump", dp, 3, nullptr, 0);
+            return rad::arch::rw(b, o, { m.b_x }, {});
+        };
+        m.op_dump0 = decl_dump(0);
+        m.op_dump1 = decl_dump(1);
+        m.op_dump2 = decl_dump(2);
+        RadParam dp4[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_INT("tag", 4) };
+        m.op_dump4 = rad::arch::rw(b, rad_decl_op(b, "exl3dense_dump", dp4, 3, nullptr, 0),
+                                   { m.b_h }, {});
+        RadParam dp8[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", gc.n_head_v), RAD_INT("tag", 8) };
+        m.op_dump8 = rad::arch::rw(b, rad_decl_op(b, "exl3dense_dump", dp8, 3, nullptr, 0),
+                                   { m.b_ab_a }, {});
+        RadParam dp7[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", gc.in_dim()), RAD_INT("tag", 7) };
+        m.op_dump7 = rad::arch::rw(b, rad_decl_op(b, "exl3dense_dump", dp7, 3, nullptr, 0),
+                                   { m.b_in }, {});
+        RadParam dp6[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_INT("tag", 6) };
+        m.op_dump6 = rad::arch::rw(b, rad_decl_op(b, "exl3dense_dump", dp6, 3, nullptr, 0),
+                                   { m.b_h }, {});
+        RadParam dp5[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff), RAD_INT("tag", 5) };
+        m.op_dump5 = rad::arch::rw(b, rad_decl_op(b, "exl3dense_dump", dp5, 3, nullptr, 0),
+                                   { m.b_ffn }, {});
+        /* the gate_up tap reads that buffer, so it is its own op declaration */
+        RadParam dp3[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", 2 * g.n_ff), RAD_INT("tag", 3) };
+        m.op_dump3 = rad::arch::rw(b, rad_decl_op(b, "exl3dense_dump", dp3, 3, nullptr, 0),
+                                   { m.b_gate_up }, {});
+    }
 
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
@@ -239,9 +273,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go;
+    gw.a_ab = m.b_ab_a; gw.b_ab = m.b_ab_b; gw.dump_norm = m.op_dump4; gw.dump_in = m.op_dump7; gw.dump_ab = m.op_dump8;
 
     MlpEXL3::Wire mw{};
     mw.x = m.b_x; mw.h = m.b_h; mw.gate = m.b_mlp_gate; mw.up = m.b_mlp_up; mw.ffn = m.b_ffn;
+    mw.gate_up = m.b_gate_up; mw.dump_gu = m.op_dump3;
+    mw.dump_ffn = m.op_dump5; mw.dump_in = m.op_dump6;
 
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
@@ -314,15 +351,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
 
+    RAD_ISSUE(c, m.op_dump0, brows(m.b_x, batch->n_tok));
+
     if (m.op_embed_ar) {
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
     }
 
+    int layer_i = 0;
     for (const Layer& l : m.layers) {
         if (l.full) l.attn.step(c, batch);
         else        l.gdn.step(c, batch);
+        if (layer_i == 0) RAD_ISSUE(c, m.op_dump2, brows(m.b_x, batch->n_tok));
         l.mlp.step(c, batch);
+        if (layer_i == 0) RAD_ISSUE(c, m.op_dump1, brows(m.b_x, batch->n_tok));
+        ++layer_i;
     }
 
     RAD_ISSUE(c, m.op_final_norm,

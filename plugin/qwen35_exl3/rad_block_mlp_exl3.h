@@ -22,6 +22,10 @@ struct MlpEXL3 {
         rad_buf gate = 0;   /* [max_tok, n_ff] */
         rad_buf up   = 0;   /* [max_tok, n_ff] */
         rad_buf ffn  = 0;   /* [max_tok, n_ff] */
+        rad_buf gate_up = 0; /* [max_tok, 2*n_ff] the fused activation input silu_mul expects */
+        rad_op  dump_gu = 0; /* debugging tap on the fused buffer (inert unless armed) */
+        rad_op  dump_ffn = 0; /* debugging tap on the activation output */
+        rad_op  dump_in = 0;  /* debugging tap on the normed input */
     };
 
     struct Src {
@@ -54,23 +58,23 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_up.weight", l),   src.up));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_down.weight", l), src.down));
 
-    w_norm = decl_w(b, nm.f("blk.%d.ffn_norm.weight", l), RAD_F32, {g.n_embd},
+    w_norm = decl_w(b, src.norm, RAD_F32, {g.n_embd},
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* gate projection: row-sharded, N = g.n_ff */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_gate.weight", l), g.n_ff, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.gate,
-                                  0, nullptr, &wt_gate));
+                                  0, nullptr, g.world, &wt_gate));
 
     /* up projection: row-sharded, N = g.n_ff */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_up.weight", l), g.n_ff, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.up,
-                                  0, nullptr, &wt_up));
+                                  0, nullptr, g.world, &wt_up));
 
     /* down projection: col-sharded, N = g.n_embd, K = g.n_ff */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_down.weight", l), g.n_embd, g.n_ff,
                                   RAD_SHARD_COL, grp_layer(l), src.down,
-                                  0, nullptr, &wt_down));
+                                  0, nullptr, g.world, &wt_down));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -78,14 +82,14 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
 
-    op_gate = decl_exl3_proj(b, g.max_tok, g.n_ff, g.n_embd, g.dtype, wt_gate, w.h, w.gate);
+    op_gate = decl_exl3_proj(b, g.max_tok, g.n_ff, g.n_embd, g.dtype, wt_gate, w.h, w.gate_up);
     op_up   = decl_exl3_proj(b, g.max_tok, g.n_ff, g.n_embd, g.dtype, wt_up,   w.h, w.up);
 
     op_act = rw(b, RAD_OP(b, "silu_mul",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
                                RAD_STR("dtype", g.dtype)),
                     RAD_NOWEIGHTS),
-                {w.gate, w.up}, {w.ffn});
+                {w.gate_up}, {w.ffn});
 
     op_down = decl_exl3_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn, w.h);
 
@@ -110,9 +114,14 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
 inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    issue_exl3_proj(c, op_gate, T, wt_gate, w.h, w.gate);
-    issue_exl3_proj(c, op_up,   T, wt_up,   w.h, w.up);
-    RAD_ISSUE(c, op_act, brows(w.gate, T), brows(w.up, T), brows(w.ffn, T));
+    if (w.dump_in) RAD_ISSUE(c, w.dump_in, brows(w.h, T));
+    RAD_ISSUE(c, op_gate, brows(w.h, T), RAD_W(wt_gate.w_codes), RAD_W(wt_gate.w_suh),
+              RAD_W(wt_gate.w_svh), rad::arch::bcol(w.gate_up, 0, g.n_ff, T));
+    RAD_ISSUE(c, op_up, brows(w.h, T), RAD_W(wt_up.w_codes), RAD_W(wt_up.w_suh),
+              RAD_W(wt_up.w_svh), rad::arch::bcol(w.gate_up, g.n_ff, g.n_ff, T));
+    if (w.dump_gu) RAD_ISSUE(c, w.dump_gu, brows(w.gate_up, T));
+    RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
+    if (w.dump_ffn) RAD_ISSUE(c, w.dump_ffn, brows(w.ffn, T));
     issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));

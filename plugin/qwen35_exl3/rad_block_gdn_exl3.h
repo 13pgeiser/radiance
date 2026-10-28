@@ -43,6 +43,14 @@ struct GdnEXL3 {
         rad_buf beta = 0;   /* [max_tok, n_head_v] */
         rad_buf kkt  = 0;   /* [max_tok, n_head_v, chunk]  the within-chunk inverse */
         rad_buf o    = 0;   /* [max_tok, n_head_v, head_v] */
+        rad_op  dump_norm = 0; /* debugging tap on this block's normed input */
+        rad_op  dump_in = 0;   /* debugging tap on the fused [q|k|v|a|b] input */
+        rad_op  dump_ab = 0;   /* debugging tap on the a|b projection output */
+        /* The plain in_proj_a / in_proj_b projections write their own contiguous buffers: gemm_nt
+         * refuses a strided destination, and the fused [q|k|v|a|b] buffer's tail is one. A copy op
+         * moves them in afterwards. */
+        rad_buf a_ab = 0;   /* [max_tok, n_head_v] */
+        rad_buf b_ab = 0;   /* [max_tok, n_head_v] */
     };
 
     struct Src {
@@ -69,10 +77,15 @@ struct GdnEXL3 {
     rad_weight w_a_log = 0, w_dt_bias = 0, w_out_norm = 0;
     Exl3DenseWeight wt_in{}, wt_z{}, wt_out{};
 
-    rad_op op_norm = 0, op_in = 0, op_z = 0;
+    rad_op op_norm = 0, op_in = 0, op_z = 0, op_a = 0, op_b = 0;
+    rad_op op_copy_a = 0, op_copy_b = 0;
+    /* in_proj_a / in_proj_b stay plain (F16 in the container) and are projected
+     * separately into the tail of the fused [q|k|v|a|b] buffer. */
+    rad_weight w_a = 0, w_b = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     rad_op op_out = 0, op_ar = 0, op_add = 0;
+    rad_op dump_norm = 0;  /* debugging tap on the normed input (inert unless armed) */
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
@@ -108,43 +121,65 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm.weight", l),   src.out_norm));
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_out.weight", l),    src.out));
 
-    w_norm     = decl_w(b, nm.f("blk.%d.attn_norm.weight", l),      RAD_F32,  {g.n_embd},
+    w_norm     = decl_w(b, src.norm, RAD_F32,  {g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* ssm_in EXL3 / BF16 weight */
-    int64_t in_parts[5] = {cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.n_head_v, cfg.n_head_v};
-    RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_in.weight", l), in_dim, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), nm.f("blk.%d.ssm_in.weight", l),
-                                  5, in_parts, &wt_in));
+    int64_t in_parts[3] = {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()};
+    RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_in.weight", l), cfg.conv_dim(), g.n_embd,
+                                  RAD_SHARD_ROW, grp_layer(l), src.in_qkv,
+                                  3, in_parts, g.world, &wt_in));
+    w_a = decl_w(b, src.in_a, RAD_F16, {cfg.n_head_v, g.n_embd},
+                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
+    w_b = decl_w(b, src.in_b, RAD_F16, {cfg.n_head_v, g.n_embd},
+                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
 
     /* ssm_z EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_z.weight", l), v_dim, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.in_z,
-                                  0, nullptr, &wt_z));
+                                  0, nullptr, g.world, &wt_z));
 
-    w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l),     RAD_BF16,
+    w_conv     = decl_w(b, src.conv1d, RAD_BF16,
                         {conv_dim, cfg.conv_width},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,  grp_layer(l), 0,
                         {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()});
-    w_a_log    = decl_w(b, nm.f("blk.%d.ssm_a_log", l),             RAD_F32,  {cfg.n_head_v},
+    w_a_log    = decl_w(b, src.a_log, RAD_F32,  {cfg.n_head_v},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,  grp_layer(l));
-    w_dt_bias  = decl_w(b, nm.f("blk.%d.ssm_dt.bias", l),           RAD_F32,  {cfg.n_head_v},
+    w_dt_bias  = decl_w(b, src.dt_bias, RAD_F32,  {cfg.n_head_v},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,  grp_layer(l));
-    w_out_norm = decl_w(b, nm.f("blk.%d.ssm_norm.weight", l),       RAD_F32,  {cfg.head_v},
+    w_out_norm = decl_w(b, src.out_norm, RAD_F32,  {cfg.head_v},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* ssm_out EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_out.weight", l), g.n_embd, v_dim,
                                   RAD_SHARD_COL, grp_layer(l), src.out,
-                                  0, nullptr, &wt_out));
+                                  0, nullptr, g.world, &wt_out));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)), {w.x}, {w.h});
 
-    op_in = decl_exl3_proj(b, g.max_tok, in_dim, g.n_embd, g.dtype, wt_in, w.h, w.in);
+    op_in = decl_exl3_proj(b, g.max_tok, cfg.conv_dim(), g.n_embd, g.dtype, wt_in, w.h, w.in);
+    op_a = rw(b, RAD_OP(b, "exl3dense_gemm_f16",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.n_head_v),
+                                RAD_INT("K", g.n_embd)), RAD_WEIGHTS(w_a)),
+                 {w.h}, {w.a_ab});
+    op_b = rw(b, RAD_OP(b, "exl3dense_gemm_f16",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.n_head_v),
+                                RAD_INT("K", g.n_embd)), RAD_WEIGHTS(w_b)),
+                 {w.h}, {w.b_ab});
     op_z  = decl_exl3_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z);
+
+    /* in_proj_a / in_proj_b land in their own buffers, then these move them into the fused tail. */
+    auto decl_copy = [&](int64_t dst_col, rad_buf src) {
+        RadParam cp[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.n_head_v),
+                          RAD_INT("dst_pitch", cfg.in_dim()), RAD_INT("dst_col", dst_col) };
+        rad_op o = rad_decl_op(b, "exl3dense_copy_cols", cp, 4, nullptr, 0);
+        return rad::arch::rw(b, o, { src }, { w.in });
+    };
+    op_copy_a = decl_copy(conv_dim, w.a_ab);
+    op_copy_b = decl_copy(conv_dim + cfg.n_head_v, w.b_ab);
 
     /* ---- chunked path (prefill) */
     op_conv_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
@@ -220,7 +255,20 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t H        = cfg.n_head_v;
 
     RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    issue_exl3_proj(c, op_in, T, wt_in, w.h, w.in);
+    if (w.dump_norm) RAD_ISSUE(c, w.dump_norm, brows(w.h, T));
+    RAD_ISSUE(c, op_in, brows(w.h, T),
+              RAD_W(wt_in.w_codes), RAD_W(wt_in.w_suh), RAD_W(wt_in.w_svh),
+              rad::arch::bcol(w.in, 0, cfg.conv_dim(), T));
+    /* The two plain projections write their own contiguous buffers (gemm_nt refuses a strided
+     * destination); the copies then fill the fused buffer's tail. */
+    RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a_ab, T));
+    RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b_ab, T));
+    if (w.dump_ab) RAD_ISSUE(c, w.dump_ab, brows(w.a_ab, T));
+    /* The destination is the whole fused buffer, not a column view: the copy op places the window
+     * itself (dst_col), and a view's last dimension would not cover it. */
+    RAD_ISSUE(c, op_copy_a, brows(w.a_ab, T), brows(w.in, T));
+    RAD_ISSUE(c, op_copy_b, brows(w.b_ab, T), brows(w.in, T));
+    if (w.dump_in) RAD_ISSUE(c, w.dump_in, brows(w.in, T));
     issue_exl3_proj(c, op_z,  T, wt_z,  w.h, w.z);
 
     int64_t D = 0, DT = 0;
@@ -269,7 +317,12 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_out_norm), brow_slice(w.o, DT, PT, v_dim));
     }
 
-    issue_exl3_proj(c, op_out, T, wt_out, w.o, w.h);
+    /* The whole rank-3 buffer, not a column view: a `cols` wider than the declared last axis fails
+     * the engine's operand_fits check. Our reader takes rows = shape[0] and pitch = stride[0], so
+     * [T, head_v, n_head_v] reads as T rows of K = head_v*n_head_v. */
+    RAD_ISSUE(c, op_out, brows(w.o, T),
+              RAD_W(wt_out.w_codes), RAD_W(wt_out.w_suh), RAD_W(wt_out.w_svh),
+              brows(w.h, T));
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
