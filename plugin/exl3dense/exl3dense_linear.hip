@@ -21,7 +21,8 @@ int launch_tile(const Exl3LinearCall& c, hipStream_t stream) {
                        dim3(gx, (unsigned)tiles), dim3(128), 0, stream,
                        c.codes, (long long)c.codes_row_bytes, c.suh, c.suh1, c.svh,
                        (const unsigned short*)c.a, c.a_dtype == RAD_BF16, (long long)c.a_pitch,
-                       c.y, (long long)c.M, (long long)c.N, (long long)c.K, c.bits, c.codebook);
+                       c.y, c.y_dtype == RAD_BF16, c.y_dtype == RAD_F32, (long long)c.M,
+                       (long long)c.N, (long long)c.K, c.bits, c.codebook);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

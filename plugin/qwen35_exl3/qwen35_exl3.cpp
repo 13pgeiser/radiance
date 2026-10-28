@@ -46,9 +46,10 @@ struct Model {
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0, b_attn = 0;
     /* GDN */
     rad_buf b_in = 0, b_z = 0, b_gq = 0, b_gk = 0, b_gv = 0;
+    rad_buf b_ga = 0, b_gb = 0;   /* the GDN gate and beta projections, plain bf16 */
     rad_buf b_gdec = 0, b_beta = 0, b_kkt = 0, b_go = 0;
     /* MLP */
-    rad_buf b_mlp_gate = 0, b_mlp_up = 0, b_ffn = 0;
+    rad_buf b_mlp_gate_up = 0, b_ffn = 0;
 
     /* Vocabulary edges */
     rad_weight      w_tok = 0, w_out_norm = 0;
@@ -167,6 +168,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     cd.conv_width = gc.conv_width;
     m.kv_conv = rad_decl_kv_group(b, nm.f("kv_gdn_conv"), &cd);
 
+    /* The GDN's a/b (gate and beta) projections are plain bf16 in the checkpoint and in the
+     * published EXL3 exports, and the fused ssm_in (q|k|v|a|b) is not in 128s at this model, so
+     * the block serves ssm_qkv exl3 beside plain a/b. Their row counts are not in the geometry
+     * (48 and 128 at 27B): map every GDN layer's a/b (the buffer plan needs them before the
+     * layer loop) and read the source extents. */
+    for (int l = 0; l < (int)g.n_layer; ++l) {
+        if (is_full_attention(l, interval)) continue;
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_a.weight", l),
+                              nm.ckpt("model.language_model.layers.%d.linear_attn.in_proj_a.weight", l)));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_b.weight", l),
+                              nm.ckpt("model.language_model.layers.%d.linear_attn.in_proj_b.weight", l)));
+    }
+    {
+        RadEncoding enc{};
+        int64_t sh[RAD_MAX_RANK] = {0};
+        uint32_t rk = 0;
+        RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.0.ssm_a.weight"), &enc, sh, &rk));
+        if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
+            fprintf(stderr, "qwen35_exl3: in_proj_a is not [rows, n_embd] in the checkpoint\n");
+            return RAD_E_FORMAT;
+        }
+        gc.a_rows = sh[0];
+        RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.0.ssm_b.weight"), &enc, sh, &rk));
+        if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
+            fprintf(stderr, "qwen35_exl3: in_proj_b is not [rows, n_embd] in the checkpoint\n");
+            return RAD_E_FORMAT;
+        }
+        gc.b_rows = sh[0];
+    }
+
     /* Activation buffers */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
@@ -178,7 +209,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_gate    = decl_b(b, nm.f("attn_gate"),g.act_dtype, {g.max_tok, q_dim});
     m.b_attn    = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, q_dim});
 
-    m.b_in      = decl_b(b, nm.f("gdn_in"),   g.act_dtype, {g.max_tok, gc.in_dim()});
+    m.b_in      = decl_b(b, nm.f("gdn_in"),   g.act_dtype, {g.max_tok, gc.conv_dim()});
+    m.b_ga      = decl_b(b, nm.f("gdn_a"),    g.act_dtype, {g.max_tok, gc.a_rows});
+    m.b_gb      = decl_b(b, nm.f("gdn_b"),    g.act_dtype, {g.max_tok, gc.b_rows});
     m.b_z       = decl_b(b, nm.f("gdn_z"),    g.act_dtype, {g.max_tok, v_dim});
     m.b_gq      = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {g.max_tok, gc.n_head_k, gc.head_k});
     m.b_gk      = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {g.max_tok, gc.n_head_k, gc.head_k});
@@ -188,8 +221,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_kkt     = decl_b(b, nm.f("gdn_kkt"),  RAD_BF16,    {g.max_tok, gc.n_head_v, gc.chunk});
     m.b_go      = decl_b(b, nm.f("gdn_o"),    g.act_dtype, {g.max_tok, gc.n_head_v, gc.head_v});
 
-    m.b_mlp_gate = decl_b(b, nm.f("mlp_gate"), g.act_dtype, {g.max_tok, g.n_ff});
-    m.b_mlp_up   = decl_b(b, nm.f("mlp_up"),   g.act_dtype, {g.max_tok, g.n_ff});
+    m.b_mlp_gate_up = decl_b(b, nm.f("mlp_gate_up"), g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn      = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
@@ -236,12 +268,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn;
 
     GdnEXL3::Wire gw{};
-    gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.z = m.b_z;
+    gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.a = m.b_ga; gw.b = m.b_gb; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go;
 
     MlpEXL3::Wire mw{};
-    mw.x = m.b_x; mw.h = m.b_h; mw.gate = m.b_mlp_gate; mw.up = m.b_mlp_up; mw.ffn = m.b_ffn;
+    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn;
 
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
