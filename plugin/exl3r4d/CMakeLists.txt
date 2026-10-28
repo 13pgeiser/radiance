@@ -64,6 +64,10 @@ if(EXL3R4D_HIP)
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ../exl3import/include ../exl3import/common
     GPU_TARGETS ${EXL3R4D_TARGETS})
   set_target_properties(exl3r4d PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  # The file is exl3_r4d.so (the plugin's name stays exl3r4d): an unconfigured load orders kernel libraries by file
+  # name and the first with a matching row serves the op, so this one must come before exl3dense.so to serve
+  # exl3_dense by default. exl3dense keeps what this row refuses (K = 1, the mcg / 3inst codebooks).
+  set_target_properties(exl3r4d PROPERTIES OUTPUT_NAME exl3_r4d)
   # -ffp-contract=off on the host code too (rad_hipify sets it for the device code): the layout code does no
   # arithmetic that could contract, and the flag keeps it that way.
   target_compile_options(exl3r4d PRIVATE $<$<COMPILE_LANGUAGE:C>:${EXL3R4D_C_FLAGS}>)
