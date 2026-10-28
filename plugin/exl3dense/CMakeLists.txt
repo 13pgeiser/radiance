@@ -30,6 +30,9 @@ set(EXL3DENSE_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_ref.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exports.cpp
     ${EXL3IMPORT}/common/exl3_decode.c)
 set(EXL3DENSE_INCLUDES
@@ -48,7 +51,11 @@ else()
   rad_add_plugin(exl3dense kernels
                   SOURCES ${EXL3DENSE_COMMON} INCLUDES ${EXL3DENSE_INCLUDES}
                   HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense.hip
-                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip)
+                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_q.hip)
   target_compile_definitions(exl3dense PRIVATE EXL3DENSE_WITH_DEVICE=1)
 endif()
 
@@ -116,6 +123,39 @@ endif()
 add_test(NAME exl3dense_linear_host COMMAND exl3dense_linear_host_test)
 set_tests_properties(exl3dense_linear_host PROPERTIES LABELS host)
 
+# The column-window copy: a bf16 block into a wider buffer's window, and nothing else. Host row,
+# refusals, and the untouched columns.
+add_executable(exl3dense_copy_host_test
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/copy_host_test.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.cpp)
+target_include_directories(exl3dense_copy_host_test PRIVATE ${EXL3DENSE_INCLUDES})
+target_link_libraries(exl3dense_copy_host_test PRIVATE radiance::abi)
+target_compile_options(exl3dense_copy_host_test PRIVATE -ffp-contract=off)
+add_test(NAME exl3dense_copy_host COMMAND exl3dense_copy_host_test)
+set_tests_properties(exl3dense_copy_host PROPERTIES LABELS host)
+
+# The plain f16 weight the engine's gemm_nt cannot take: the host reference against an independent
+# f64 oracle, and the refusals (a wrong dtype, a strided weight, a row narrower than K, rows past M).
+add_executable(exl3dense_gemm_f16_host_test
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemm_f16_host_test.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.cpp)
+target_include_directories(exl3dense_gemm_f16_host_test PRIVATE ${EXL3DENSE_INCLUDES})
+target_link_libraries(exl3dense_gemm_f16_host_test PRIVATE radiance::abi)
+target_compile_options(exl3dense_gemm_f16_host_test PRIVATE -ffp-contract=off)
+add_test(NAME exl3dense_gemm_f16_host COMMAND exl3dense_gemm_f16_host_test)
+set_tests_properties(exl3dense_gemm_f16_host PROPERTIES LABELS host)
+
+# The debugging dump: two dumps concatenate with their headers, the values are the operand's f32, and
+# nothing at all happens when EXL3DENSE_DUMP is unset.
+add_executable(exl3dense_dump_host_test
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/dump_host_test.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.cpp)
+target_include_directories(exl3dense_dump_host_test PRIVATE ${EXL3DENSE_INCLUDES})
+target_link_libraries(exl3dense_dump_host_test PRIVATE radiance::abi)
+target_compile_options(exl3dense_dump_host_test PRIVATE -ffp-contract=off)
+add_test(NAME exl3dense_dump_host COMMAND exl3dense_dump_host_test)
+set_tests_properties(exl3dense_dump_host PROPERTIES LABELS host)
+
 # The device-vs-oracle test. Built whenever HIP is available, but registered with ctest only
 # through -DEXL3DENSE_GPU_TESTS=ON: a GPU run needs the orchestrator's permit and the gpu0 flock.
 option(EXL3DENSE_GPU_TESTS "register the device-vs-oracle test (needs a permitted GPU run)" OFF)
@@ -149,4 +189,42 @@ if(RAD_HIP_FOUND)
     add_test(NAME exl3dense_linear_gpu COMMAND exl3dense_linear_gpu_test ${EXL3DENSE_VECTOR_DIR})
     set_tests_properties(exl3dense_linear_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   endif()
+
+  # The dump's device row against its host row: byte-identical, and inert without the variable.
+  add_executable(exl3dense_dump_gpu_test
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/dump_gpu_test.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.cpp)
+  target_include_directories(exl3dense_dump_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
+  target_link_libraries(exl3dense_dump_gpu_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME})
+  target_compile_options(exl3dense_dump_gpu_test PRIVATE -ffp-contract=off)
+  set_target_properties(exl3dense_dump_gpu_test PROPERTIES HIP_ARCHITECTURES "${RAD_GPU_TARGETS}")
+  add_test(NAME exl3dense_dump_gpu COMMAND exl3dense_dump_gpu_test)
+  set_tests_properties(exl3dense_dump_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+
+  # The column-window copy on the card: the same bytes as the host row, with the destination window
+  # strided and every column around it untouched.
+  add_executable(exl3dense_copy_gpu_test
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/copy_gpu_test.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.cpp)
+  target_include_directories(exl3dense_copy_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
+  target_link_libraries(exl3dense_copy_gpu_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME})
+  target_compile_options(exl3dense_copy_gpu_test PRIVATE -ffp-contract=off)
+  set_target_properties(exl3dense_copy_gpu_test PROPERTIES HIP_ARCHITECTURES "${RAD_GPU_TARGETS}")
+  add_test(NAME exl3dense_copy_gpu COMMAND exl3dense_copy_gpu_test)
+  set_tests_properties(exl3dense_copy_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+
+  # The f16-weight GEMM on the card: bit-identical to the host reference at the real projection's
+  # geometry, for both destination dtypes, and the launch row's refusals.
+  add_executable(exl3dense_gemm_f16_gpu_test
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemm_f16_gpu_test.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.cpp)
+  target_include_directories(exl3dense_gemm_f16_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
+  target_link_libraries(exl3dense_gemm_f16_gpu_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME})
+  target_compile_options(exl3dense_gemm_f16_gpu_test PRIVATE -ffp-contract=off)
+  set_target_properties(exl3dense_gemm_f16_gpu_test PROPERTIES HIP_ARCHITECTURES "${RAD_GPU_TARGETS}")
+  add_test(NAME exl3dense_gemm_f16_gpu COMMAND exl3dense_gemm_f16_gpu_test)
+  set_tests_properties(exl3dense_gemm_f16_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
 endif()

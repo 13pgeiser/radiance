@@ -1,6 +1,6 @@
 /* exl3dense.h -- the exl3_dequant_bf16 contract of the exl3dense kernel library.
  *
- * The library's serving op is exl3_linear.h's `exl3_dense` (the trellis decoded inside the GEMM);
+ * The library's serving op is exl3dense_linear.h's `exl3_dense` (the trellis decoded inside the GEMM);
  * this header is the weight-as-bf16 op it grew out of, kept unchanged.
  *
  * The op is the dense counterpart of the EXL3 routed-expert kernels: one canonical EXL3 linear
@@ -54,6 +54,19 @@ static inline uint32_t exl3dense_codes_dtype(int bits) {
     static const uint32_t dt[9] = { RAD_DT_INVALID, RAD_DT_INVALID, RAD_U2, RAD_U3, RAD_U4,
                                     RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
     return bits >= 2 && bits <= 8 ? dt[bits] : (uint32_t)RAD_DT_INVALID;
+}
+
+/* The K bits a `dtype` parameter names: its own strings ("exl3k2".."exl3k8") or the core dtype
+ * the codes plane is stored as ("u2".."u8"); -1 for anything else. The architecture may pass
+ * either, and the joined weight's codes plane decides: the launch reads its dtype there. */
+static inline int exl3dense_bits_from_param(const char* dtype) {
+    const int k = exl3dense_bits_from_dtype(dtype);
+    if (k >= 0) return k;
+    const uint32_t dt = rad_dtype_parse(dtype);
+    if (dt == RAD_DT_INVALID) return -1;
+    for (int b = 2; b <= 8; ++b)
+        if (exl3dense_codes_dtype(b) == dt) return b;
+    return -1;
 }
 
 /* One launch's operands, packed once for the host reference and the device launch. All pointers

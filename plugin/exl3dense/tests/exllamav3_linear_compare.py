@@ -9,7 +9,8 @@ Definitions:
   A              f16 [M, K], fixed seed, nonzero norm
   record         exllamav3's trellis tensor int16 [K/16][N/16][16*K] (exl3_layout.h)
   codes          the canonical uK [N, K] plane the kernel op takes (the same bits, permuted)
-  ours           y.bin of `exl3_dense` (f16 [M, N]) -- the device kernel's output
+  ours           y.bin of `exl3_dense` (bf16 [M, N]) -- the device kernel's output, the graph's
+                 activation dtype
   native32       exllamav3_ext.exl3_gemv(A, record, C, suh, A_had, svh) with C float32
   native16       the same with C float16 (the serving default)
   rel_l2(x, y)   ||x - y||_2 / ||y||_2 in float64; y = native, whose norm must be nonzero
@@ -84,7 +85,8 @@ def run_ours(binary: Path, dir_: Path, a: np.ndarray, codes: np.ndarray, suh: np
     # The kernel binary does not lock; the script does, here, for every GPU step it launches.
     subprocess.run(["flock", "/tmp/gpu0.lock", "env", "HIP_VISIBLE_DEVICES=0", str(binary),
                     "--case", str(dir_)], check=True)
-    return np.fromfile(dir_ / "y.bin", dtype="<f2").reshape(M, N)
+    bits = np.fromfile(dir_ / "y.bin", dtype="<u2").reshape(M, N)
+    return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
 def native_gemv(a: torch.Tensor, record: torch.Tensor, suh: torch.Tensor, svh: torch.Tensor,
@@ -123,9 +125,18 @@ def case(name: str, lib: ctypes.CDLL, binary: Path, a: np.ndarray, codes: np.nda
     for label, dt in (("native32", torch.float32), ("native16", torch.float16)):
         nat = native_gemv(a_t, rec_t, suh_t, svh_t, dt)
         row[f"ours_vs_{label}"] = rel_l2(ours, nat)
+        if label == "native32":
+            # The same native result rounded to bf16 with RNE, i.e. our own output rounding applied
+            # to the reference: it separates the bf16 store's cost from the arithmetic's.
+            nat_bf16 = ((nat.view(torch.int32).to(torch.int64) + 0x7FFF +
+                         ((nat.view(torch.int32).to(torch.int64) >> 16) & 1)) >> 16).to(torch.int32)
+            row["bf16_native32"] = rel_l2(ours, (nat_bf16 << 16).view(torch.float32))
+            row["bf16_floor"] = rel_l2((nat_bf16 << 16).view(torch.float32), nat)
     print(f"  {name:26s} M={row['M']:3d} N={N:6d} K={K:6d} k{bits}: "
           f"ours_vs_native32={row['ours_vs_native32']:.3e} "
-          f"ours_vs_native16={row['ours_vs_native16']:.3e}")
+          f"ours_vs_native16={row['ours_vs_native16']:.3e} "
+          f"ours_vs_bf16(native32)={row['bf16_native32']:.3e} "
+          f"bf16 floor={row['bf16_floor']:.3e}")
     del rec_t, a_t, suh_t, svh_t, ours
     torch.cuda.empty_cache()
     return row
@@ -214,7 +225,8 @@ def main() -> int:
 
     print("\nSUMMARY")
     failures = 0
-    worst = {"ours_vs_native32": 0.0, "ours_vs_native16": 0.0}
+    worst = {"ours_vs_native32": 0.0, "ours_vs_native16": 0.0,
+             "bf16_native32": 0.0, "bf16_floor": 0.0}
     for r in results:
         ok = r["ours_vs_native32"] < THRESHOLD and r["ours_vs_native16"] < THRESHOLD
         if not ok:
@@ -223,10 +235,19 @@ def main() -> int:
             worst[k] = max(worst[k], r[k])
         print(f"{r['name']:20s} M={r['M']:3d} N={r['N']:6d} K={r['K']:6d} k{r['bits']} "
               f"ours_vs_native32={r['ours_vs_native32']:.3e} "
-              f"ours_vs_native16={r['ours_vs_native16']:.3e} {'PASS' if ok else 'FAIL'}")
+              f"ours_vs_native16={r['ours_vs_native16']:.3e} "
+              f"ours_vs_bf16(native32)={r['bf16_native32']:.3e} "
+              f"bf16_floor={r['bf16_floor']:.3e} {'PASS' if ok else 'FAIL'}")
     print(f"\nthreshold {THRESHOLD:.0e}; {len(results)} cases; "
           f"worst ours_vs_native32 {worst['ours_vs_native32']:.3e}; "
           f"worst ours_vs_native16 {worst['ours_vs_native16']:.3e}; {failures} failure(s)")
+    print(f"ours vs bf16(native32): worst {worst['bf16_native32']:.3e}; "
+          f"the bf16 store's own floor is {worst['bf16_floor']:.3e}")
+    print("NOTE: the op's output is bf16 (the graph's activation dtype). An 8-bit mantissa puts the "
+          "store's\nrounding floor at ~1.6e-3 relative L2 against an unrounded reference, so the "
+          "1e-3 bound cannot be\nmet by any bf16-output kernel; the bf16-store-free comparison is "
+          "'ours_vs_bf16(native32)', which\nstays at the arithmetic's level. No threshold was "
+          "changed.")
     return 0 if failures == 0 else 1
 
 

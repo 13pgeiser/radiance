@@ -3,6 +3,9 @@
  * Shared by the plugin's launch adapter (exl3dense_linear.hip) and the standalone device test, so
  * the test runs exactly the instructions the plugin serves.
  *
+ * The weight is three operand pointers (codes, suh, svh), each plane read where the container
+ * stores it -- no joined header, nothing materialised at load.
+ *
  * One workgroup per (128 output rows, MT activation rows), MT the band's row tile. It is the same
  * workgroup the dequant kernel uses, with the GEMM in place of the decode's store: per 128-column
  * k-block it decodes the 64 trellis tiles into fp16 W_hat in LDS (exl3_decode_what_rows' gather),
@@ -39,9 +42,9 @@ namespace exl3dense_kernel {
 template <int MT>
 __global__ __launch_bounds__(128) void exl3_linear_kernel(
     const unsigned char* __restrict__ codes, long long codes_rb,
-    const unsigned short* __restrict__ suh, const unsigned short* __restrict__ suh1,
-    const unsigned short* __restrict__ svh, const unsigned short* __restrict__ a, int a_bf16,
-    long long a_pitch, unsigned short* __restrict__ y, long long M, long long N, long long K,
+    const unsigned short* __restrict__ suh, const unsigned short* __restrict__ svh,
+    const unsigned short* __restrict__ a, int a_bf16, long long a_pitch,
+    void* __restrict__ y, int y_f32, long long y_pitch, long long M, long long N, long long K,
     int bits, int codebook) {
     __shared__ unsigned short what[128 * 128];
     __shared__ unsigned char  sym[EXL3_TILE_POS];
@@ -53,8 +56,6 @@ __global__ __launch_bounds__(128) void exl3_linear_kernel(
     const long long m0 = (long long)blockIdx.y * MT;
     const long long left = M - m0;
     const int mr = (int)(left < MT ? left : MT);
-    /* suh1 is the stacked gate_up's up half and N % 256 when present, so N/2 is a block edge. */
-    const unsigned short* su = (suh1 && n0 >= N / 2) ? suh1 : suh;
 
     float acc[MT];
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -66,7 +67,7 @@ __global__ __launch_bounds__(128) void exl3_linear_kernel(
         for (int m = 0; m < mr; ++m) {
             const unsigned short* arow = a + (m0 + m) * a_pitch + k0;
             const float av = a_bf16 ? bf16_to_float(arow[tid]) : half_to_float(arow[tid]);
-            col[tid] = half_to_float(f32_to_f16(av * half_to_float(su[k0 + tid])));
+            col[tid] = half_to_float(f32_to_f16(av * half_to_float(suh[k0 + tid])));
             __syncthreads();
             had128_shared(col, tid);                 /* ends with the scale and a barrier */
             xr[m * 128 + tid] = f32_to_f16(col[tid]);
@@ -91,7 +92,12 @@ __global__ __launch_bounds__(128) void exl3_linear_kernel(
         col[tid] = acc[m];
         __syncthreads();
         had128_shared(col, tid);
-        y[(m0 + m) * N + n0 + tid] = f32_to_f16(col[tid] * half_to_float(svh[n0 + tid]));
+        {
+            const float o = col[tid] * half_to_float(svh[n0 + tid]);
+            const long long at = (m0 + m) * y_pitch + n0 + tid;
+            if (y_f32) ((float*)y)[at] = o;
+            else       ((unsigned short*)y)[at] = f32_to_bf16(o);
+        }
     }
 }
 

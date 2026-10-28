@@ -1,8 +1,9 @@
-/* exl3dense_linear.hip -- the plugin-side launch adapters for exl3_linear.
+/* exl3dense_linear.hip -- the plugin-side launch adapters for exl3_dense.
  *
  * Two rows, two bands, one kernel: the decode band picks the smallest MT in {1,2,4,8,16} that holds
  * the pass's row count with one 128-row tile, the prefill band tiles the rows in 32s. Both validate
- * RadArgs through the same exl3dense_linear_args, so they refuse the same things.
+ * RadArgs through the same exl3dense_linear_args, so they refuse the same things. The weight is one
+ * pointer per plane (codes, suh, svh), each read where the container stores it.
  */
 #include <hip/hip_runtime.h>
 
@@ -19,9 +20,10 @@ int launch_tile(const Exl3LinearCall& c, hipStream_t stream) {
     if (gx == 0 || gx > 65535 || tiles <= 0 || tiles > 65535) return RAD_E_SHAPE;
     hipLaunchKernelGGL(exl3dense_kernel::exl3_linear_kernel<MT>,
                        dim3(gx, (unsigned)tiles), dim3(128), 0, stream,
-                       c.codes, (long long)c.codes_row_bytes, c.suh, c.suh1, c.svh,
+                       c.codes, (long long)c.codes_row_bytes, c.suh, c.svh,
                        (const unsigned short*)c.a, c.a_dtype == RAD_BF16, (long long)c.a_pitch,
-                       c.y, (long long)c.M, (long long)c.N, (long long)c.K, c.bits, c.codebook);
+                       (void*)c.y, c.y_f32, (long long)c.y_pitch, (long long)c.M, (long long)c.N,
+                       (long long)c.K, c.bits, c.codebook);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

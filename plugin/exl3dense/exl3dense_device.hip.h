@@ -131,6 +131,14 @@ __device__ __forceinline__ void decode_what_block(const unsigned char* codes, lo
     }
 }
 
+/* The core dtype of a K-bit canonical codes plane (exl3dense.h's exl3dense_codes_dtype is host
+ * code; the device checks the joined entry the same way). */
+__device__ __forceinline__ unsigned codes_dtype_of(int bits) {
+    const unsigned dt[9] = { RAD_DT_INVALID, RAD_DT_INVALID, RAD_U2, RAD_U3, RAD_U4,
+                             RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
+    return bits >= 2 && bits <= 8 ? dt[bits] : (unsigned)RAD_DT_INVALID;
+}
+
 /* rad_f32_to_bf16's IEEE RNE rule, bit for bit. */
 __device__ __forceinline__ unsigned short f32_to_bf16(float f) {
     const unsigned u = __float_as_uint(f);
