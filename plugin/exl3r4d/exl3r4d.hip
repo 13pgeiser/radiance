@@ -3605,7 +3605,7 @@ extern "C" int exl3r4d_debug_capacity(int* regs, int* shared, int* nwgp) {
 // ============================================================================= gemm_exl3_nt (interface v8): the dense linear
 //
 // One weight [N, K], no routing: moe_exl3_down's arithmetic over token-ordered rows in P1c's GSCR form (each
-// workgroup rotates its rows into the rotated-rows region, the K loop reads buffer loads from it), K 2..8, mul1,
+// workgroup rotates its rows into the rotated-rows region, the K loop reads buffer loads from it), K 1..8, mul1,
 // any M (one 16-row tile a workgroup at M <= 16, EXL3R4D_NT_MT tiles past it -- below), split-K 1 (the down's
 // fit logic, launch.c L7, is the tuning arm).
 //
@@ -3975,13 +3975,13 @@ static const void* nt_fn(int npw, int mt) {
   }
 }
 
-// The dense linear over one weight, any M (MT 16-row tiles a workgroup past 16), K 2..8, mul1. `a` carries the GSCR region
+// The dense linear over one weight, any M (MT 16-row tiles a workgroup past 16), K 1..8, mul1. `a` carries the GSCR region
 // (the row's scratch: [T][2 * K] f16) and a->sk the split (1, first pass); a->sorted / a->off / a->n_expert
 // / a->top_k are not read (no routing), a->cls[1] not either (one weight). RAD_OK, or a negative RAD_E_*
 // naming what is refused; launch errors come back as RAD_E_DEVICE. Must not allocate and must not
 // synchronise.
 extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* stream) {
-  if (bits < 2 || bits > 8) return RAD_E_DTYPE;
+  if (bits < 1 || bits > 8) return RAD_E_DTYPE;
   if (npw != 1 && npw != 2 && npw != 4) return RAD_E_SHAPE;
   const int sk = a->sk > 0 && a->sk <= 8 ? a->sk : 1;
   if (sk != 1) return RAD_E_UNSUPPORTED;   // first pass: the split-K 1 form (the fit logic is the tuning arm)
@@ -4000,7 +4000,7 @@ extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* 
   Exl3r4dGemm p = *a;
   p.sk = sk;
   void* args[] = {&p};
-  const void* fn = bits == 2 ? nt_fn<2>(npw, mt) : bits == 3 ? nt_fn<3>(npw, mt) : bits == 4 ? nt_fn<4>(npw, mt)
+  const void* fn = bits == 1 ? nt_fn<1>(npw, mt) : bits == 2 ? nt_fn<2>(npw, mt) : bits == 3 ? nt_fn<3>(npw, mt) : bits == 4 ? nt_fn<4>(npw, mt)
                   : bits == 5 ? nt_fn<5>(npw, mt) : bits == 6 ? nt_fn<6>(npw, mt) : bits == 7 ? nt_fn<7>(npw, mt)
                   : nt_fn<8>(npw, mt);
   if (!fn) return RAD_E_SHAPE;
