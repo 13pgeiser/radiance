@@ -3626,7 +3626,7 @@ extern "C" int exl3r4d_debug_capacity(int* regs, int* shared, int* nwgp) {
 // The levers (first pass): the adopted down's configuration (EXL3_PF 2, buffer loads, KX_BUF; EPIC on,
 // EPIB off, no SGB).
 #ifndef EXL3R4D_NT_PF
-#define EXL3R4D_NT_PF 2
+#define EXL3R4D_NT_PF 4
 #endif
 #ifndef EXL3R4D_NT_KX_BUF
 #define EXL3R4D_NT_KX_BUF 1
@@ -3652,9 +3652,18 @@ extern "C" int exl3r4d_debug_capacity(int* regs, int* shared, int* nwgp) {
 #ifndef EXL3R4D_NT_MT
 #define EXL3R4D_NT_MT 4
 #endif
+// ALDS (prefill form): the activation slab [16 MT rows][64 features] staged once a workgroup in LDS (coalesced 16-B
+// loads, double-buffered, one barrier a slab) instead of each wave loading the same fragments from global -- the 4
+// waves of a workgroup read identical A, and a 16-row fragment load uses a quarter of each line. Same values, same
+// sums in the same order.
+#ifndef EXL3R4D_NT_ALDS
+#define EXL3R4D_NT_ALDS 1
+#endif
+#define EXL3R4D_NT_KC 4                       // k steps a slab (64 features)
+#define EXL3R4D_NT_AP (16 * EXL3R4D_NT_KC + 8)  // the slab's LDS row pitch, halfs (+16 B against bank conflicts)
 
-template <int BITS, int NPW, int MT>
-static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Planes& w, int rc, int r1, float* lds) {
+template <int BITS, int NPW, int MT, bool PREP>
+static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds) {
   using P = Plan<BITS>;
   constexpr int NW = P::NW, WORDS = P::WORDS;
   constexpr int PF = EXL3R4D_NT_PF;
@@ -3666,7 +3675,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   const int width = w.rows;              // [N, K]: one matrix, no gate/up split
   const int ntiles = width / 16, ksteps = w.cols / 16;
   // The seam (above): this workgroup's half of the region, and its scale vector.
-  const int mat_a = (w.suh1 != w.suh && (int)blockIdx.x * 128 >= width / 2) ? 1 : 0;
+  const int mat_a = (w.suh1 != w.suh && cb * 128 >= width / 2) ? 1 : 0;
   const P plan(lane);
   unsigned wvo[2][NW];
 #pragma unroll
@@ -3680,7 +3689,6 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   const unsigned* wexp = w.codes;
   const size_t kps = ksteps / SK;
   const size_t ks0 = (size_t)ksplit * kps;
-  const int cb = (int)blockIdx.x;
   const int vl = col_local * NPW;
   const int nt0 = cb * 8 + vl % 8;
   const size_t tile0 = ks0 * ntiles + nt0;
@@ -3690,7 +3698,9 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 
   // GSCR: rotate this workgroup's rows into the shared region [T][2K], this workgroup's half, a batch of 4 with
   // every load of the batch first (the down's P1c loop, the sorted indirection gone -- dense row m is token m).
-  {
+  // PREP: exl3r4d_nt_prep_kernel rotated every row once before this dispatch (the same function, the same bits);
+  // in-workgroup, every column block would rotate the same rows again (272 times over at gate_up).
+  if constexpr (!PREP) {
     const int nrows = min(EXL3_BLOCK * MT, r1 - rc);
     const int blocks = w.cols / 128;
     const int tasks = nrows * blocks;
@@ -3802,6 +3812,81 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     }                                                                                \
   } while (0)
 
+  if constexpr (PREP && EXL3R4D_NT_ALDS) {
+    constexpr int KC = EXL3R4D_NT_KC, AP = EXL3R4D_NT_AP, SLAB = 16 * MT * AP;
+    static_assert(KC % PF == 0, "the weight stages index by the slab's step");
+    _Float16* const abuf = (_Float16*)lds;          // [2][16 MT][AP] (the epilogue reuses it after the loop)
+    const int nth = (int)EXL3R4D_BDIM;
+    constexpr int NLD = (16 * MT * KC * 16 / 8 + 127) / 128;   // 16-B loads a thread (128 threads)
+    const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols;
+    v4u stg[NLD];
+    auto slab_load = [&](int c) {
+#pragma unroll
+      for (int i = 0; i < NLD; i++) {
+        const int idx = tid + nth * i, r = idx / (2 * KC), q = idx % (2 * KC);
+        const int rr = rc + r < r1 ? rc + r : rc;   // a row past the run reads the run's first (not stored)
+        stg[i] = idx < 16 * MT * 2 * KC ? *(const v4u*)(xrow + (size_t)rr * p.xr_pitch + c * KC * 16 + q * 8) : (v4u)(0u);
+      }
+    };
+    auto slab_store = [&](int b) {
+#pragma unroll
+      for (int i = 0; i < NLD; i++) {
+        const int idx = tid + nth * i, r = idx / (2 * KC), q = idx % (2 * KC);
+        if (idx < 16 * MT * 2 * KC) *(v4u*)(abuf + b * SLAB + r * AP + q * 8) = stg[i];
+      }
+    };
+#define NT_LOADW(ks, W_)                                                           \
+    do {                                                                             \
+      const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                  \
+      _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
+        if constexpr (kBuf && BITS == 4) {                                           \
+          unsigned m_, z_, q_;                                                       \
+          m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * 128, so_, kAux);  \
+          z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * 128, so_, kAux);  \
+          q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * 128, so_, kAux);  \
+          W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;   \
+        } else if constexpr (kBuf) {                                                 \
+          _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
+          _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
+            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * WORDS * 4, so_, kAux); \
+        } else {                                                                     \
+          const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                               \
+          _Pragma("unroll") for (int r = 0; r < 2; r++)                              \
+          _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
+            W_[j][r][x] = *(gu32)(tb_ + wvo[r][x]);                                  \
+        }                                                                            \
+      }                                                                              \
+    } while (0)
+    unsigned wb[PF][NPW][2][NW];
+#pragma unroll
+    for (int u = 0; u < PF - 1; u++) NT_LOADW(u < kps ? u : kps - 1, wb[u]);
+    const int nchunks = (int)kps / KC;
+    slab_load(0);
+    slab_store(0);
+    __syncthreads();
+    for (int c = 0; c < nchunks; c++) {
+      if (c + 1 < nchunks) slab_load(c + 1);
+      const _Float16* const ab_ = abuf + (c & 1) * SLAB;
+#pragma unroll
+      for (int u = 0; u < KC; u++) {
+        const int ks = c * KC + u;
+        const int ls = ks + PF - 1 < (int)kps ? ks + PF - 1 : (int)kps - 1;
+        NT_LOADW(ls, wb[(u + PF - 1) % PF]);
+        v8h af[MT];
+#pragma unroll
+        for (int t = 0; t < MT; t++) af[t] = frag_lds(ab_ + (16 * t + nl) * AP + u * 16 + 4 * h);
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          const v8h wf = decode_frag<BITS, NW>(wb[u % PF][j], plan.shift);
+#pragma unroll
+          for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, af[t], acc[t][j]);
+        }
+      }
+      if (c + 1 < nchunks) slab_store((c + 1) & 1);
+      __syncthreads();
+    }
+#undef NT_LOADW
+  } else {
   // The loads are unconditional (the step index clamps to the last one) -- a branch around the prefetch
   // serialised it with the math (exl3_moe_wmma.hip:714-716; FACTS-exl3 trap 11).
   unsigned wb[PF][NPW][2][NW];
@@ -3821,6 +3906,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #pragma unroll
   for (int u = 0; u < PF - 1; u++)
     if (ks + u < kps) NT_COMPUTE(wb[u], ab[u]);
+  }
 #undef NT_LOAD
 #undef NT_COMPUTE
 
@@ -3833,25 +3919,46 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 }
 
 // One workgroup = (128-column block blockIdx.x, MT 16-row tiles from blockIdx.y * 16 MT): one pass, its own rows.
-template <int BITS, int NPW, int MT>
+// Column blocks fastest: the resident workgroups share one row block's activations. REFUTED, the swap (row blocks
+// fastest, to share a column block's weights): 2k prefill exl3_dense 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
+// activation) 4.4 -> 8.1 ms a call.
+template <int BITS, int NPW, int MT, bool PREP>
 __global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_NT_WPE_ATTR exl3r4d_gemm_nt_kernel(Exl3r4dGemm p) {
   EXL3R4D_KARG_PREFETCH();
   inject_delay<EXL3R4D_DLY_DN>(EXL3R4D_WG0);
   extern __shared__ float lds[];
   const Planes w = planes_of(p, 0);   // the one weight
   const int rc = (int)blockIdx.y * EXL3_BLOCK * MT;
-  if (rc < p.T) nt_pass<BITS, NPW, MT>(p, w, rc, min(rc + EXL3_BLOCK * MT, (int)p.T), lds);
+  if (rc < p.T) nt_pass<BITS, NPW, MT, PREP>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT, (int)p.T), lds);
+}
+
+// The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
+// (rotate128_math's DPP stages need every lane), the region [T][2K] as the GEMM reads it (half 1 only with suh.1).
+__global__ void __launch_bounds__(256) exl3r4d_nt_prep_kernel(Exl3r4dGemm p) {
+  const Planes w = planes_of(p, 0);
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int task = (int)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
+  const int blocks = w.cols / 128, mats = w.suh1 != w.suh ? 2 : 1;
+  if (task >= p.T * blocks * mats) return;
+  const int mat = task % mats, rest = task / mats, bk = rest % blocks, row = rest / blocks;
+  typedef const __attribute__((address_space(1))) v2u* gv2;
+  const gu8 xb = (gu8)(const unsigned char*)p.x;
+  const gu8 sx = (gu8)(const unsigned char*)(mat ? w.suh1 : w.suh);
+  const v2u bx = *(gv2)(xb + ((size_t)row * p.x_pitch + bk * 128 + 4 * lane) * 2);
+  const v2u bs = *(gv2)(sx + (size_t)(bk * 128 + 4 * lane) * 2);
+  *(v2u*)((_Float16*)p.xr + (size_t)row * p.xr_pitch + (size_t)mat * w.cols + bk * 128 + 4 * lane) =
+      rotate128_math(bx, bs, p.x_bf16 == 0, lane);
 }
 
 template <int B>
 static const void* nt_fn(int npw, int mt) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
-    return npw == 2 ? (const void*)exl3r4d_gemm_nt_kernel<B, 2, EXL3R4D_NT_MT> : nullptr;
+    return npw == 2 ? (const void*)exl3r4d_gemm_nt_kernel<B, 2, EXL3R4D_NT_MT, true> : nullptr;
   if (mt != 1) return nullptr;
   switch (npw) {
-    case 1: return (const void*)exl3r4d_gemm_nt_kernel<B, 1, 1>;
-    case 2: return (const void*)exl3r4d_gemm_nt_kernel<B, 2, 1>;
-    case 4: return (const void*)exl3r4d_gemm_nt_kernel<B, 4, 1>;
+    case 1: return (const void*)exl3r4d_gemm_nt_kernel<B, 1, 1, false>;
+    case 2: return (const void*)exl3r4d_gemm_nt_kernel<B, 2, 1, false>;
+    case 4: return (const void*)exl3r4d_gemm_nt_kernel<B, 4, 1, false>;
     default: return nullptr;
   }
 }
@@ -3884,6 +3991,17 @@ extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* 
                   : bits == 5 ? nt_fn<5>(npw, mt) : bits == 6 ? nt_fn<6>(npw, mt) : bits == 7 ? nt_fn<7>(npw, mt)
                   : nt_fn<8>(npw, mt);
   if (!fn) return RAD_E_SHAPE;
+  if (mt > 1 && EXL3R4D_NT_ALDS) {   // the slab's two buffers (the epilogue's tiles reuse them)
+    const int64_t slab = 2LL * 16 * mt * EXL3R4D_NT_AP * 2;
+    if (smem < slab) smem = slab;
+  }
+  if (mt > 1) {   // the prefill form: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
+    const int mats = a->cls[0].suh1 ? 2 : 1;
+    const long long tasks = (long long)a->T * (K / 128) * mats;
+    if (hipLaunchKernel((const void*)exl3r4d_nt_prep_kernel, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,
+                        (hipStream_t)stream) != hipSuccess)
+      return RAD_E_DEVICE;
+  }
   dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg));
   dim3 block((unsigned)(wv * sk * WAVE32));
   if (hipLaunchKernel(fn, grid, block, args, (size_t)smem, (hipStream_t)stream) != hipSuccess)
