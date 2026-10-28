@@ -3626,7 +3626,7 @@ extern "C" int exl3r4d_debug_capacity(int* regs, int* shared, int* nwgp) {
 // The levers (first pass): the adopted down's configuration (EXL3_PF 2, buffer loads, KX_BUF; EPIC on,
 // EPIB off, no SGB).
 #ifndef EXL3R4D_NT_PF
-#define EXL3R4D_NT_PF 4
+#define EXL3R4D_NT_PF 2
 #endif
 #ifndef EXL3R4D_NT_KX_BUF
 #define EXL3R4D_NT_KX_BUF 1
@@ -3656,13 +3656,22 @@ extern "C" int exl3r4d_debug_capacity(int* regs, int* shared, int* nwgp) {
 // loads, double-buffered, one barrier a slab) instead of each wave loading the same fragments from global -- the 4
 // waves of a workgroup read identical A, and a 16-row fragment load uses a quarter of each line. Same values, same
 // sums in the same order.
+// The row's own launch bound: it launches at most 8 waves (EXL3R4D_LB's 1024 caps every wave's registers).
+#ifndef EXL3R4D_NT_LB
+#define EXL3R4D_NT_LB 256
+#endif
+// RG (prefill form, ALDS): row groups a workgroup -- RG sets of 8 / NPW waves over the same 128 columns, each its own
+// 16 MT rows: one staged slab and one column block's weight stream serve RG x the rows, each wave's registers as at RG 1.
+#ifndef EXL3R4D_NT_RG
+#define EXL3R4D_NT_RG 1
+#endif
 #ifndef EXL3R4D_NT_ALDS
 #define EXL3R4D_NT_ALDS 1
 #endif
 #define EXL3R4D_NT_KC 4                       // k steps a slab (64 features)
 #define EXL3R4D_NT_AP (16 * EXL3R4D_NT_KC + 8)  // the slab's LDS row pitch, halfs (+16 B against bank conflicts)
 
-template <int BITS, int NPW, int MT, bool PREP>
+template <int BITS, int NPW, int MT, bool PREP, int RG>
 static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds) {
   using P = Plan<BITS>;
   constexpr int NW = P::NW, WORDS = P::WORDS;
@@ -3670,7 +3679,10 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   const int SK = p.sk;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
-  const int col_local = wave / SK, ksplit = wave % SK;
+  static_assert(RG == 1 || (PREP && EXL3R4D_NT_ALDS), "row groups are the staged-slab form's");
+  constexpr int WVC = 8 / NPW;           // waves a row group (the 128 columns)
+  const int rg = RG > 1 ? wave / WVC : 0, wc = RG > 1 ? wave % WVC : wave;
+  const int col_local = wc / SK, ksplit = wc % SK;
   const int h = lane >> 4, nl = lane & 15;
   const int width = w.rows;              // [N, K]: one matrix, no gate/up split
   const int ntiles = width / 16, ksteps = w.cols / 16;
@@ -3739,8 +3751,8 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   unsigned avo[MT];
 #pragma unroll
   for (int t = 0; t < MT; t++) {
-    row[t] = rc + EXL3_BLOCK * t + nl;
-    in_run[t] = EXL3_BLOCK * t + nl < r1 - rc;
+    row[t] = rc + EXL3_BLOCK * (MT * rg + t) + nl;
+    in_run[t] = EXL3_BLOCK * (MT * rg + t) + nl < r1 - rc;
     avo[t] = (unsigned)((size_t)(in_run[t] ? row[t] : rc) * p.xr_pitch + 4 * h) * 2;
   }
   gu8 abase = (gu8)(const unsigned char*)((const _Float16*)p.xr + (size_t)mat_a * w.cols + (size_t)ks0 * 16);
@@ -3813,11 +3825,11 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   } while (0)
 
   if constexpr (PREP && EXL3R4D_NT_ALDS) {
-    constexpr int KC = EXL3R4D_NT_KC, AP = EXL3R4D_NT_AP, SLAB = 16 * MT * AP;
+    constexpr int KC = EXL3R4D_NT_KC, AP = EXL3R4D_NT_AP, ROWS = 16 * MT * RG, SLAB = ROWS * AP;
     static_assert(KC % PF == 0, "the weight stages index by the slab's step");
     _Float16* const abuf = (_Float16*)lds;          // [2][16 MT][AP] (the epilogue reuses it after the loop)
-    const int nth = (int)EXL3R4D_BDIM;
-    constexpr int NLD = (16 * MT * KC * 16 / 8 + 127) / 128;   // 16-B loads a thread (128 threads)
+    constexpr int nth = WVC * RG * WAVE32;
+    constexpr int NLD = (ROWS * KC * 2 + nth - 1) / nth;   // 16-B loads a thread
     const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols;
     v4u stg[NLD];
     auto slab_load = [&](int c) {
@@ -3825,14 +3837,14 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
       for (int i = 0; i < NLD; i++) {
         const int idx = tid + nth * i, r = idx / (2 * KC), q = idx % (2 * KC);
         const int rr = rc + r < r1 ? rc + r : rc;   // a row past the run reads the run's first (not stored)
-        stg[i] = idx < 16 * MT * 2 * KC ? *(const v4u*)(xrow + (size_t)rr * p.xr_pitch + c * KC * 16 + q * 8) : (v4u)(0u);
+        stg[i] = idx < ROWS * 2 * KC ? *(const v4u*)(xrow + (size_t)rr * p.xr_pitch + c * KC * 16 + q * 8) : (v4u)(0u);
       }
     };
     auto slab_store = [&](int b) {
 #pragma unroll
       for (int i = 0; i < NLD; i++) {
         const int idx = tid + nth * i, r = idx / (2 * KC), q = idx % (2 * KC);
-        if (idx < 16 * MT * 2 * KC) *(v4u*)(abuf + b * SLAB + r * AP + q * 8) = stg[i];
+        if (idx < ROWS * 2 * KC) *(v4u*)(abuf + b * SLAB + r * AP + q * 8) = stg[i];
       }
     };
 #define NT_LOADW(ks, W_)                                                           \
@@ -3863,7 +3875,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     const int nchunks = (int)kps / KC;
     slab_load(0);
     slab_store(0);
-    __syncthreads();
+    lds_barrier();   // LDS only: the rows came from an earlier dispatch
     for (int c = 0; c < nchunks; c++) {
       if (c + 1 < nchunks) slab_load(c + 1);
       const _Float16* const ab_ = abuf + (c & 1) * SLAB;
@@ -3874,7 +3886,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
         NT_LOADW(ls, wb[(u + PF - 1) % PF]);
         v8h af[MT];
 #pragma unroll
-        for (int t = 0; t < MT; t++) af[t] = frag_lds(ab_ + (16 * t + nl) * AP + u * 16 + 4 * h);
+        for (int t = 0; t < MT; t++) af[t] = frag_lds(ab_ + (16 * (MT * rg + t) + nl) * AP + u * 16 + 4 * h);
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
           const v8h wf = decode_frag<BITS, NW>(wb[u % PF][j], plan.shift);
@@ -3883,7 +3895,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
         }
       }
       if (c + 1 < nchunks) slab_store((c + 1) & 1);
-      __syncthreads();
+      lds_barrier();   // LDS only: the rows came from an earlier dispatch
     }
 #undef NT_LOADW
   } else {
@@ -3914,7 +3926,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
     epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
-                                                        in_run[t], true, lds, svp);
+                                                        in_run[t], true, lds + rg * 4096, svp);   // 16 KB a group
   }
 }
 
@@ -3922,14 +3934,14 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 // Column blocks fastest: the resident workgroups share one row block's activations. REFUTED, the swap (row blocks
 // fastest, to share a column block's weights): 2k prefill exl3_dense 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
-template <int BITS, int NPW, int MT, bool PREP>
-__global__ void __launch_bounds__(EXL3R4D_LB) EXL3R4D_NT_WPE_ATTR exl3r4d_gemm_nt_kernel(Exl3r4dGemm p) {
+template <int BITS, int NPW, int MT, bool PREP, int RG>
+__global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3r4d_gemm_nt_kernel(Exl3r4dGemm p) {
   EXL3R4D_KARG_PREFETCH();
   inject_delay<EXL3R4D_DLY_DN>(EXL3R4D_WG0);
   extern __shared__ float lds[];
   const Planes w = planes_of(p, 0);   // the one weight
-  const int rc = (int)blockIdx.y * EXL3_BLOCK * MT;
-  if (rc < p.T) nt_pass<BITS, NPW, MT, PREP>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT, (int)p.T), lds);
+  const int rc = (int)blockIdx.y * EXL3_BLOCK * MT * RG;
+  if (rc < p.T) nt_pass<BITS, NPW, MT, PREP, RG>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds);
 }
 
 // The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
@@ -3953,12 +3965,12 @@ __global__ void __launch_bounds__(256) exl3r4d_nt_prep_kernel(Exl3r4dGemm p) {
 template <int B>
 static const void* nt_fn(int npw, int mt) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
-    return npw == 2 ? (const void*)exl3r4d_gemm_nt_kernel<B, 2, EXL3R4D_NT_MT, true> : nullptr;
+    return npw == 2 ? (const void*)exl3r4d_gemm_nt_kernel<B, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG> : nullptr;
   if (mt != 1) return nullptr;
   switch (npw) {
-    case 1: return (const void*)exl3r4d_gemm_nt_kernel<B, 1, 1, false>;
-    case 2: return (const void*)exl3r4d_gemm_nt_kernel<B, 2, 1, false>;
-    case 4: return (const void*)exl3r4d_gemm_nt_kernel<B, 4, 1, false>;
+    case 1: return (const void*)exl3r4d_gemm_nt_kernel<B, 1, 1, false, 1>;
+    case 2: return (const void*)exl3r4d_gemm_nt_kernel<B, 2, 1, false, 1>;
+    case 4: return (const void*)exl3r4d_gemm_nt_kernel<B, 4, 1, false, 1>;
     default: return nullptr;
   }
 }
@@ -3979,10 +3991,11 @@ extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* 
   if (smem < 0) return (int)smem;
   // MT: one 16-row tile a workgroup at decode, EXL3R4D_NT_MT of them past 16 rows (NPW 2, the shipped arm)
   const int mt = a->T > 16 && npw == 2 ? EXL3R4D_NT_MT : 1;
-  const int rows_wg = 16 * mt;
+  const int rg = mt > 1 ? EXL3R4D_NT_RG : 1;
+  const int rows_wg = 16 * mt * rg;
   if (a->T < 1 || (a->T + rows_wg - 1) / rows_wg > 65535) return RAD_E_UNSUPPORTED;
   if (K % 128 || a->y_cols % 128) return RAD_E_SHAPE;
-  if (wv * sk * WAVE32 > (int)EXL3R4D_LB) return RAD_E_SHAPE;
+  if (wv * sk * WAVE32 * (mt > 1 ? EXL3R4D_NT_RG : 1) > (int)EXL3R4D_NT_LB) return RAD_E_SHAPE;
   if (!a->xr) return RAD_E_INVAL;   // the GSCR region (the row's scratch hook)
   Exl3r4dGemm p = *a;
   p.sk = sk;
@@ -3992,8 +4005,9 @@ extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* 
                   : nt_fn<8>(npw, mt);
   if (!fn) return RAD_E_SHAPE;
   if (mt > 1 && EXL3R4D_NT_ALDS) {   // the slab's two buffers (the epilogue's tiles reuse them)
-    const int64_t slab = 2LL * 16 * mt * EXL3R4D_NT_AP * 2;
+    const int64_t slab = 2LL * 16 * mt * rg * EXL3R4D_NT_AP * 2;
     if (smem < slab) smem = slab;
+    if (smem < 16384LL * rg) smem = 16384LL * rg;   // each row group's epilogue tiles
   }
   if (mt > 1) {   // the prefill form: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
@@ -4003,7 +4017,7 @@ extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* 
       return RAD_E_DEVICE;
   }
   dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg));
-  dim3 block((unsigned)(wv * sk * WAVE32));
+  dim3 block((unsigned)(wv * sk * WAVE32 * rg));
   if (hipLaunchKernel(fn, grid, block, args, (size_t)smem, (hipStream_t)stream) != hipSuccess)
     return RAD_E_DEVICE;
   return RAD_OK;
