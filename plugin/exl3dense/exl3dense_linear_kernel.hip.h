@@ -41,7 +41,7 @@ namespace exl3dense_kernel {
 /* One (128 output rows x MT activation rows) tile, over the whole K. */
 template <int MT>
 __global__ __launch_bounds__(128) void exl3_linear_kernel(
-    const unsigned char* __restrict__ codes, long long codes_rb,
+    const unsigned char* __restrict__ codes, long long nt,
     const unsigned short* __restrict__ suh, const unsigned short* __restrict__ svh,
     const unsigned short* __restrict__ a, int a_bf16, long long a_pitch,
     void* __restrict__ y, int y_f32, long long y_pitch, long long M, long long N, long long K,
@@ -61,7 +61,7 @@ __global__ __launch_bounds__(128) void exl3_linear_kernel(
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
     for (long long k0 = 0; k0 < K; k0 += 128) {
-        decode_what_block(codes, codes_rb, bits, codebook, n0, k0, sym, what);
+        decode_what_block_rec((const unsigned*)codes, nt, bits, codebook, n0, k0, sym, what);
 
         /* step 1: x[m][k] = f16(had128(f16(a[m][k] * s[k]))) for this block's rows */
         for (int m = 0; m < mr; ++m) {

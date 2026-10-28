@@ -30,6 +30,7 @@ set(EXL3DENSE_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_ref.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_rec.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.cpp
@@ -55,7 +56,8 @@ else()
                               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_copy.hip
                               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_dump.hip
                               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_gemm_f16.hip
-                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_q.hip)
+                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_q.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_wmma.hip)
   target_compile_definitions(exl3dense PRIVATE EXL3DENSE_WITH_DEVICE=1)
 endif()
 
@@ -113,6 +115,7 @@ add_executable(exl3dense_linear_host_test
                ${CMAKE_CURRENT_SOURCE_DIR}/tests/linear_host_test.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_rec.cpp
                ${EXL3IMPORT}/common/exl3_decode.c)
 target_include_directories(exl3dense_linear_host_test PRIVATE ${EXL3DENSE_INCLUDES})
 target_link_libraries(exl3dense_linear_host_test PRIVATE radiance::abi)
@@ -122,6 +125,19 @@ if(EXL3DENSE_LIBM)
 endif()
 add_test(NAME exl3dense_linear_host COMMAND exl3dense_linear_host_test)
 set_tests_properties(exl3dense_linear_host PROPERTIES LABELS host)
+
+# The record conversion against exl3_decode.c's independent tile reader, every served K.
+add_executable(exl3dense_rec_host_test
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/rec_host_test.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_rec.cpp
+               ${EXL3IMPORT}/common/exl3_decode.c)
+target_include_directories(exl3dense_rec_host_test PRIVATE ${EXL3DENSE_INCLUDES})
+target_compile_options(exl3dense_rec_host_test PRIVATE -ffp-contract=off)
+if(EXL3DENSE_LIBM)
+  target_link_libraries(exl3dense_rec_host_test PRIVATE ${EXL3DENSE_LIBM})
+endif()
+add_test(NAME exl3dense_rec_host COMMAND exl3dense_rec_host_test)
+set_tests_properties(exl3dense_rec_host PROPERTIES LABELS host)
 
 # The column-window copy: a bf16 block into a wider buffer's window, and nothing else. Host row,
 # refusals, and the untouched columns.
@@ -178,8 +194,10 @@ if(RAD_HIP_FOUND)
   add_executable(exl3dense_linear_gpu_test
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_linear_test.hip
                  ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_wmma.hip
                  ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
+                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_rec.cpp
                  ${EXL3IMPORT}/common/exl3_decode.c)
   target_include_directories(exl3dense_linear_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
   target_link_libraries(exl3dense_linear_gpu_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${EXL3DENSE_LIBM})

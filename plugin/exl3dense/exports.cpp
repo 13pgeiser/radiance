@@ -23,6 +23,8 @@
 #include "exl3dense_gemm_f16.h"
 #include "exl3dense_linear.h"
 #include "embed_q.h"
+extern "C" int exl3dense_wmma_launch(const RadArgs* a, RadStream stream);
+extern "C" int64_t exl3dense_wmma_scratch(const RadArgs* a);
 
 namespace {
 
@@ -48,6 +50,14 @@ const RadConstraint kLinearPrefillConstraints[] = {
     RAD_CDIV("K", 128),
     RAD_CIN("dtype", "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8 u2 u3 u4 u5 u6 u7 u8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
+};
+
+const RadConstraint kLinearWmmaConstraints[] = {
+    RAD_CGE("M", EXL3DENSE_LINEAR_DECODE_M + 1),
+    RAD_CDIV("N", 128),
+    RAD_CDIV("K", 128),
+    RAD_CIN("dtype", "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7"),
+    RAD_CIN("codebook", "mul1"),
 };
 
 const RadConstraint kConstraints[] = {
@@ -266,6 +276,22 @@ const RadKernelInfo kRef = {
     nullptr, nullptr,
 };
 
+const RadKernelInfo kLinearWmma = {
+    "exl3_dense_wmma", EXL3DENSE_LINEAR_OP, "gemm",
+    "the prefill band on the matrix cores: the activation rotated once into scratch, a weight tile "
+    "decoded once into a WMMA fragment and multiplied with 4 activation row blocks, the n-Hadamard, "
+    "svh and the bf16 store in the epilogue; f32 sums, the WMMA's own order within a 16-step",
+    "M > 16; N%128==0, K%128==0, K_bits 2..7, mul1",
+    "f16 or bf16 a, exl3k2..exl3k7, mul1, bf16 or f32 y",
+    RAD_DOMAIN_DEVICE, 50,
+    kLinearWmmaConstraints, (int)(sizeof kLinearWmmaConstraints / sizeof kLinearWmmaConstraints[0]),
+    nullptr, 0, nullptr,
+    nullptr, nullptr,
+    exl3dense_wmma_launch,
+    exl3dense_wmma_scratch, exl3dense_linear_layout, exl3dense_linear_relayout,
+    exl3dense_linear_shape, exl3dense_linear_unrelayout, nullptr,
+};
+
 const RadKernelInfo kEmbedQ = {
     "embed_lookup_q_e4m3", EXL3DENSE_EMBED_Q_OP, "vocab",
     "x[m] = bf16(f32(e4m3[wte[id]]) * scale): the gather from a plain fp8_e4m3 plane with the "
@@ -317,7 +343,7 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
 
 extern "C" int rad_kernel_count(void) {
 #ifdef EXL3DENSE_WITH_DEVICE
-    return 12;
+    return 13;
 #else
     return 5;
 #endif
@@ -338,6 +364,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     case 9: return &kGemmF16Device;
     case 10: return &kGemmF16Ref;
     case 11: return &kEmbedQ;
+    case 12: return &kLinearWmma;
     default: return nullptr;
     }
 #else

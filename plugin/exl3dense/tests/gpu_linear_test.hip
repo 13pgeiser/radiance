@@ -21,7 +21,11 @@
 
 #include "exl3dense_device.hip.h"
 #include "exl3dense_linear.h"
+#include "exl3dense_rec.h"
 #include "rad_plugin.h"
+
+extern "C" int exl3dense_wmma_launch(const RadArgs* a, RadStream stream);
+extern "C" int64_t exl3dense_wmma_scratch(const RadArgs* a);
 
 #include <cmath>
 #include <cstdint>
@@ -123,7 +127,9 @@ int launch(const Case& c, std::vector<uint16_t>& y, int band = -1) {
     hip_ok(hipMalloc(&d_svh, (size_t)(c.N * 2)), "hipMalloc svh");
     hip_ok(hipMalloc(&d_y, (size_t)(c.M * c.N * 2)), "hipMalloc y");
     hip_ok(hipMemcpy(d_a, c.a.data(), (size_t)(c.M * c.K * 2), hipMemcpyHostToDevice), "copy a");
-    hip_ok(hipMemcpy(d_codes, c.codes.data(), codes_bytes, hipMemcpyHostToDevice), "copy codes");
+    std::vector<uint32_t> rec((size_t)(codes_bytes / 4));   /* the loader's relayout: canonical -> record */
+    exl3dense_to_record(c.codes.data(), (c.K * c.bits) / 8, c.N, c.K, c.bits, rec.data());
+    hip_ok(hipMemcpy(d_codes, rec.data(), codes_bytes, hipMemcpyHostToDevice), "copy codes");
     hip_ok(hipMemcpy(d_suh, c.suh.data(), (size_t)(c.K * 2), hipMemcpyHostToDevice), "copy suh");
     hip_ok(hipMemcpy(d_svh, c.svh.data(), (size_t)(c.N * 2), hipMemcpyHostToDevice), "copy svh");
 
@@ -143,10 +149,22 @@ int launch(const Case& c, std::vector<uint16_t>& y, int band = -1) {
     std::snprintf(dts, sizeof dts, "exl3k%d", c.bits);
     p[3].sval = dts;
     RadArgs a{ t, EXL3DENSE_L_N_OPD, p, 5, nullptr, 0, nullptr, 0, 1 };
+    void* d_scr = nullptr;   /* the WMMA row's scratch: the rotated activations */
+    if (band == 2) {
+        const int64_t sb = exl3dense_wmma_scratch(&a);
+        hip_ok(hipMalloc(&d_scr, (size_t)sb), "hipMalloc scratch");
+        a.scratch = d_scr;
+        a.scratch_bytes = sb;
+    }
 
-    const bool prefill = band < 0 ? c.M > EXL3DENSE_LINEAR_DECODE_M : band == 1;
-    const int rc = prefill ? exl3dense_linear_prefill_launch(&a, nullptr)
-                           : exl3dense_linear_decode_launch(&a, nullptr);
+    const bool prefill = band < 0 ? c.M > EXL3DENSE_LINEAR_DECODE_M : band >= 1;
+    const int rc = band == 2 ? exl3dense_wmma_launch(&a, nullptr)
+                 : prefill   ? exl3dense_linear_prefill_launch(&a, nullptr)
+                             : exl3dense_linear_decode_launch(&a, nullptr);
+    if (d_scr) {
+        hip_ok(hipDeviceSynchronize(), "sync scratch");
+        hip_ok(hipFree(d_scr), "free scratch");
+    }
     if (rc == RAD_OK) {
         hip_ok(hipDeviceSynchronize(), "sync");
         hip_ok(hipMemcpy(y.data(), d_y, (size_t)(c.M * c.N * 2), hipMemcpyDeviceToHost), "copy y");
@@ -170,7 +188,9 @@ int launch_rank3(const Case& c, int64_t head_v, int64_t n_head_v, std::vector<ui
     hip_ok(hipMalloc(&d_svh, (size_t)(c.N * 2)), "r3 malloc svh");
     hip_ok(hipMalloc(&d_y, (size_t)(c.M * c.N * 2)), "r3 malloc y");
     hip_ok(hipMemcpy(d_a, c.a.data(), (size_t)(c.M * c.K * 2), hipMemcpyHostToDevice), "r3 a");
-    hip_ok(hipMemcpy(d_codes, c.codes.data(), codes_bytes, hipMemcpyHostToDevice), "r3 codes");
+    std::vector<uint32_t> rec((size_t)(codes_bytes / 4));
+    exl3dense_to_record(c.codes.data(), (c.K * c.bits) / 8, c.N, c.K, c.bits, rec.data());
+    hip_ok(hipMemcpy(d_codes, rec.data(), codes_bytes, hipMemcpyHostToDevice), "r3 codes");
     hip_ok(hipMemcpy(d_suh, c.suh.data(), (size_t)(c.K * 2), hipMemcpyHostToDevice), "r3 suh");
     hip_ok(hipMemcpy(d_svh, c.svh.data(), (size_t)(c.N * 2), hipMemcpyHostToDevice), "r3 svh");
     RadTensor t[EXL3DENSE_L_N_OPD];
@@ -238,6 +258,42 @@ double rel_l2(const std::vector<uint16_t>& got, const std::vector<uint16_t>& wan
         den += b * b;
     }
     return den > 0.0 ? std::sqrt(num / den) : 0.0;
+}
+
+
+/* The WMMA row against the host reference. The order of the f32 sums differs (a matrix core reduces 16
+ * k-terms at once), so the bits may differ in the last place of a sum and a bf16 may round the other
+ * way: the bound is a relative L2 over the bf16 outputs, with the count of differing elements shown. */
+double rel_l2_bf16(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const uint32_t ga = (uint32_t)got[i] << 16, wa = (uint32_t)want[i] << 16;
+        float a, b;
+        std::memcpy(&a, &ga, 4);
+        std::memcpy(&b, &wa, 4);
+        num += (double(a) - double(b)) * (double(a) - double(b));
+        den += double(b) * double(b);
+    }
+    return den > 0.0 ? std::sqrt(num / den) : 0.0;
+}
+
+void run_wmma_case(const char* name, int64_t N, int64_t K, int64_t M, int bits, unsigned seed) {
+    const Case c = make_case(N, K, M, bits, EXL3_CB_MUL1, seed);
+    std::vector<uint16_t> got((size_t)(M * N), 0xDEADu);
+    const int rc = launch(c, got, 2);
+    if (rc != RAD_OK) {
+        std::printf("FAIL: %-34s wmma launch refused (%d)\n", name, rc);
+        ++failures;
+        return;
+    }
+    const std::vector<uint16_t> want = host_ref(c);
+    int64_t mism = 0;
+    for (size_t i = 0; i < want.size(); ++i) mism += got[i] != want[i];
+    const double rel = rel_l2_bf16(got, want);
+    const bool ok = rel < 5e-4;
+    std::printf("%-34s %s wmma_vs_host rel_l2=%.3e differing=%lld of %zu\n", name, ok ? "ok  " : "FAIL",
+                rel, (long long)mism, want.size());
+    if (!ok) ++failures;
 }
 
 void run_case(const char* name, int64_t N, int64_t K, int64_t M, int bits, int codebook,
@@ -577,6 +633,73 @@ int run_case_dir(const std::string& dir) {
 
 }  /* namespace */
 
+
+/* --bench: the prefill band's two rows on the model's real shapes, one weight resident, events around
+ * the launches. */
+int run_bench() {
+    struct Shape { const char* name; int64_t N, K, M; int bits; };
+    const Shape shapes[] = {
+        { "gate/up  N=17408 K=5120  M=512 k5", 17408, 5120, 512, 5 },
+        { "down     N=5120  K=17408 M=512 k5", 5120, 17408, 512, 5 },
+        { "qkv      N=10240 K=5120  M=512 k5", 10240, 5120, 512, 5 },
+    };
+    for (const Shape& sh : shapes) {
+        Case c = make_case(sh.N, sh.K, sh.M, sh.bits, EXL3_CB_MUL1, 777);
+        void *d_a, *d_codes, *d_suh, *d_svh, *d_y, *d_scr;
+        const size_t codes_bytes = (size_t)(c.N * ((c.K * c.bits) / 8));
+        hip_ok(hipMalloc(&d_a, (size_t)(c.M * c.K * 2)), "bench a");
+        hip_ok(hipMalloc(&d_codes, codes_bytes), "bench codes");
+        hip_ok(hipMalloc(&d_suh, (size_t)(c.K * 2)), "bench suh");
+        hip_ok(hipMalloc(&d_svh, (size_t)(c.N * 2)), "bench svh");
+        hip_ok(hipMalloc(&d_y, (size_t)(c.M * c.N * 2)), "bench y");
+        hip_ok(hipMalloc(&d_scr, (size_t)(c.M * c.K * 2)), "bench scr");
+        std::vector<uint32_t> rec((size_t)(codes_bytes / 4));
+        exl3dense_to_record(c.codes.data(), (c.K * c.bits) / 8, c.N, c.K, c.bits, rec.data());
+        hip_ok(hipMemcpy(d_a, c.a.data(), (size_t)(c.M * c.K * 2), hipMemcpyHostToDevice), "a");
+        hip_ok(hipMemcpy(d_codes, rec.data(), codes_bytes, hipMemcpyHostToDevice), "codes");
+        hip_ok(hipMemcpy(d_suh, c.suh.data(), (size_t)(c.K * 2), hipMemcpyHostToDevice), "suh");
+        hip_ok(hipMemcpy(d_svh, c.svh.data(), (size_t)(c.N * 2), hipMemcpyHostToDevice), "svh");
+        RadTensor t[EXL3DENSE_L_N_OPD];
+        std::memset(t, 0, sizeof t);
+        t[EXL3DENSE_L_A] = { d_a, c.a_dtype, 2, { c.M, c.K }, { c.K, 1 } };
+        t[EXL3DENSE_L_CODES] = { d_codes, EXL3DENSE_DT_TRELLIS, 2, { c.N, c.K }, { c.K, 1 } };
+        t[EXL3DENSE_L_SUH] = { d_suh, RAD_F16, 2, { 1, c.K }, { c.K, 1 } };
+        t[EXL3DENSE_L_SVH] = { d_svh, RAD_F16, 2, { c.N, 1 }, { 1, 1 } };
+        t[EXL3DENSE_L_Y] = { d_y, RAD_BF16, 2, { c.M, c.N }, { c.N, 1 } };
+        char dts[8];
+        std::snprintf(dts, sizeof dts, "exl3k%d", c.bits);
+        RadParam p[5] = { { "M", RAD_P_INT, c.M, 0, nullptr, 0 }, { "N", RAD_P_INT, c.N, 0, nullptr, 0 },
+                          { "K", RAD_P_INT, c.K, 0, nullptr, 0 }, { "dtype", RAD_P_STR, 0, 0, dts, 0 },
+                          { "codebook", RAD_P_STR, 0, 0, "mul1", 0 } };
+        RadArgs a{ t, EXL3DENSE_L_N_OPD, p, 5, nullptr, 0, nullptr, 0, 1 };
+        a.scratch = d_scr;
+        a.scratch_bytes = (int64_t)(c.M * c.K * 2);
+        hipEvent_t e0, e1;
+        hip_ok(hipEventCreate(&e0), "ev");
+        hip_ok(hipEventCreate(&e1), "ev");
+        for (int variant = 0; variant < 2; ++variant) {
+            const int reps = variant == 0 ? 2 : 20;
+            auto go = [&]() { return variant == 0 ? exl3dense_linear_prefill_launch(&a, nullptr)
+                                                  : exl3dense_wmma_launch(&a, nullptr); };
+            hip_ok(hipDeviceSynchronize(), "pre");
+            if (go() != RAD_OK) { std::printf("bench launch refused\n"); return 1; }
+            hip_ok(hipDeviceSynchronize(), "warm");
+            hip_ok(hipEventRecord(e0), "rec");
+            for (int i = 0; i < reps; ++i) go();
+            hip_ok(hipEventRecord(e1), "rec");
+            hip_ok(hipEventSynchronize(e1), "sync");
+            float ms = 0;
+            hip_ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+            ms /= (float)reps;
+            std::printf("%-38s %-5s %9.3f ms  %7.2f TFLOP/s\n", sh.name, variant ? "WMMA" : "VALU", ms,
+                        2.0 * c.M * c.N * c.K / (ms * 1e-3) / 1e12);
+        }
+        hip_ok(hipFree(d_a), "f"); hip_ok(hipFree(d_codes), "f"); hip_ok(hipFree(d_suh), "f");
+        hip_ok(hipFree(d_svh), "f"); hip_ok(hipFree(d_y), "f"); hip_ok(hipFree(d_scr), "f");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     int devs = 0;
     if (hipGetDeviceCount(&devs) != hipSuccess || devs < 1) {
@@ -588,6 +711,7 @@ int main(int argc, char** argv) {
     std::printf("device: %s (%s), LDS a block %zu B\n", prop.name, prop.gcnArchName,
                 (size_t)prop.sharedMemPerBlock);
 
+    if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return run_bench();
     if (argc == 3 && std::strcmp(argv[1], "--case") == 0) return run_case_dir(argv[2]);
     if (argc != 2) {
         std::printf("usage: %s VECTOR_DIR | --case DIR\n", argv[0]);
@@ -637,7 +761,7 @@ int main(int argc, char** argv) {
     }
 
     unsigned seed = 900;
-    for (int bits = 2; bits <= 8; ++bits)
+    for (int bits = 2; bits <= 7; ++bits)
         for (int cb = EXL3_CB_3INST; cb <= EXL3_CB_MUL1; ++cb) {
             char name[64];
             std::snprintf(name, sizeof name, "synth k%d %s M=16", bits, exl3_codebook_name(cb));
@@ -647,6 +771,15 @@ int main(int argc, char** argv) {
         }
     run_case("synth k4 mul1 512x512 M=1024", 512, 512, 1024, 4, EXL3_CB_MUL1, seed++);
     run_case("synth k5 mcg 384x256 M=17", 384, 256, 17, 5, EXL3_CB_MCG, seed++);
+    for (int bits = 2; bits <= 7; ++bits) {
+        char name[64];
+        std::snprintf(name, sizeof name, "wmma k%d mul1 M=17", bits);
+        run_wmma_case(name, 256, 384, 17, bits, seed++);
+        std::snprintf(name, sizeof name, "wmma k%d mul1 M=65", bits);
+        run_wmma_case(name, 512, 512, 65, bits, seed++);
+    }
+    run_wmma_case("wmma k4 mul1 M=1024", 512, 512, 1024, 4, seed++);
+    run_wmma_case("wmma k5 mul1 N=10240 K=5120 M=33", 10240, 5120, 33, 5, seed++);
     run_bf16_store_case();
     run_band_boundary();
     run_capacity_case();

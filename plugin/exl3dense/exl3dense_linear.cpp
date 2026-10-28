@@ -18,6 +18,7 @@
 #include "exl3dense_planes.h"
 #include "exl3_encoding.h"
 #include "rad_plugin.h"
+#include "exl3dense_rec.h"
 
 #include <new>
 #include <stdio.h>
@@ -66,7 +67,7 @@ const RadOpSchema kSchema = {
 const char kSliceTag[] = "exl3dense.slice";
 /* The codes operand's stored form: the same rows under a plugin-private dtype (exl3dense_linear.h),
  * so the core cannot read the weight where it lies and has to materialise it. */
-const char kTrellisTag[] = "exl3dense.trellis";
+const char kTrellisTag[] = "exl3dense.record";   /* exllamav3's tile-stream record (exl3dense_rec.h) */
 
 /* The dense bytes of a plane's rows: rows * ceil(cols * bits / 8). */
 int64_t plane_row_bytes(const RadTensor& t) { return rad_dtype_bytes(t.dtype, t.shape[1]); }
@@ -200,7 +201,7 @@ int exl3dense_linear_layout(const RadParam* p, int n_p, int operand, const RadEn
     /* Nothing was cut for this rank: answer "as it lies", which is the only form the file and
      * mapped tiers accept. (A non-identity answer here makes the model unloadable: the image's
      * planner maps these units regardless - see logs/night/REPORT.md, open item.) */
-    if (operand == EXL3DENSE_L_CODES || operand == EXL3DENSE_L_SVH) {
+    if (operand == EXL3DENSE_L_SVH) {
         const long long N = rad_param_getdim(p, n_p, "N", 0);
         const long long K = rad_param_getdim(p, n_p, "K", 0);
         if (t.shape[0] == N && t.shape[1] == K) return RAD_E_UNSUPPORTED;
@@ -209,16 +210,16 @@ int exl3dense_linear_layout(const RadParam* p, int n_p, int operand, const RadEn
      * what tells the loader the weight cannot be read where it lies, so every linear is materialised
      * and stays resident (see exl3dense_linear.h). The bytes are this rank's rows, unchanged. */
     if (operand == EXL3DENSE_L_CODES) {
-        const int64_t row_bytes = plane_row_bytes(t);
-        if (row_bytes <= 0) return RAD_E_DTYPE;
+        if (plane_row_bytes(t) <= 0) return RAD_E_DTYPE;
+        if (t.shape[0] % 16 || t.shape[1] % 16) return RAD_E_SHAPE;
         if (!out) return RAD_E_INVAL;
         out->tag = kTrellisTag;
         out->dtype = EXL3DENSE_DT_TRELLIS;
         out->rank = 2;
         out->shape[0] = t.shape[0];
         out->shape[1] = t.shape[1];
-        out->align = 64;
-        out->bytes = t.shape[0] * row_bytes;
+        out->align = 256;   /* a tile (8*K words) starts on 16 B */
+        out->bytes = exl3dense_record_bytes(t.shape[0], t.shape[1], bits);
         return RAD_OK;
     }
     /* Nothing was cut for this rank: the plane IS the container's bytes, and only that form may be
@@ -268,6 +269,13 @@ int exl3dense_linear_relayout(const RadParam* p, int n_p, int operand, const Rad
     const int64_t row_bytes = plane_row_bytes(planes[0]);
     if (planes[0].stride[0] != planes[0].shape[1]) return RAD_E_STRIDE;   /* dense rows only */
     const int64_t rows = planes[0].shape[0];
+    if (operand == EXL3DENSE_L_CODES) {   /* canonical rows -> the tile-stream record */
+        const int bits = exl3dense_bits_from_param(rad_param_gets(p, n_p, "dtype", nullptr));
+        if (bits < 2 || bits > 7) return RAD_E_DTYPE;
+        exl3dense_to_record((const uint8_t*)planes[0].data, row_bytes, rows, planes[0].shape[1],
+                            bits, (uint32_t*)dst);
+        return RAD_OK;
+    }
     for (int64_t r = 0; r < rows; ++r)
         memcpy((uint8_t*)dst + r * row_bytes,
                (const uint8_t*)planes[0].data + r * row_bytes, (size_t)row_bytes);
@@ -286,6 +294,13 @@ int exl3dense_linear_unrelayout(const RadParam* p, int n_p, int operand, const R
     const int64_t row_bytes = plane_row_bytes(planes[0]);
     if (planes[0].stride[0] != planes[0].shape[1]) return RAD_E_STRIDE;
     const int64_t rows = planes[0].shape[0];
+    if (operand == EXL3DENSE_L_CODES) {   /* the record -> canonical rows */
+        const int bits = exl3dense_bits_from_param(rad_param_gets(p, n_p, "dtype", nullptr));
+        if (bits < 2 || bits > 7) return RAD_E_DTYPE;
+        exl3dense_from_record((const uint32_t*)src, rows, planes[0].shape[1], bits,
+                              (uint8_t*)planes[0].data, row_bytes);
+        return RAD_OK;
+    }
     for (int64_t r = 0; r < rows; ++r)
         memcpy((uint8_t*)planes[0].data + r * row_bytes,
                (const uint8_t*)src + r * row_bytes, (size_t)row_bytes);
@@ -304,7 +319,7 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
     const char* dts = rad_args_gets_or(a, "dtype", nullptr);
     const int bits = exl3dense_bits_from_param(dts);
     const int cb = exl3_codebook_from_name(rad_args_gets_or(a, "codebook", nullptr));
-    if (bits < 0) { fprintf(stderr, "DBGT hit line 12\n", 12); return RAD_E_DTYPE; }
+    if (bits < 0) return RAD_E_DTYPE;
     if (cb < 0) return RAD_E_INVAL;
     if (M_cap <= 0 || N <= 0 || K <= 0 || N % 128 || K % 128) return RAD_E_SHAPE;
     /* Fail closed before any extent product or byte count can wrap: the parameters are caller
@@ -323,8 +338,8 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
 
     /* The stored form's dtype is the plugin-private one; a caller holding the canonical core uK
      * plane passes that instead (same bytes). Anything else is a wrong weight. */
-    if (codes->dtype != EXL3DENSE_DT_TRELLIS && codes->dtype != exl3dense_codes_dtype(bits))
-        { fprintf(stderr, "DBGT hit line 32\n", 32); return RAD_E_DTYPE; }
+    if (codes->dtype != EXL3DENSE_DT_TRELLIS) return RAD_E_DTYPE;
+    if (bits < 2 || bits > 7) return RAD_E_DTYPE;   /* K = 8 has no tile-stream decode here */
     if (codes->rank != 2 || codes->shape[0] != N || codes->shape[1] != K) return RAD_E_SHAPE;
     if (codes->stride[1] != 1 || codes->stride[0] != K) return RAD_E_STRIDE;
 
@@ -342,7 +357,7 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
      * with `RadOperand::rows` on the first axis (and `cols` narrowing the LAST axis), so the two
      * facts this launch needs are the first axis (the rows) and `stride[0]` (the row pitch) -- the
      * trailing axes are the buffer's business, not this op's. A rank-2 view is the same rule. */
-    if (at->dtype != RAD_F16 && at->dtype != RAD_BF16) { fprintf(stderr, "DBGT hit line 50\n", 50); return RAD_E_DTYPE; }
+    if (at->dtype != RAD_F16 && at->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (at->rank < 2) return RAD_E_SHAPE;
     const int64_t M = (int64_t)at->shape[0];       /* this step's rows, not the capacity */
     const int64_t a_pitch = at->stride[0];         /* one row of the activation */
@@ -426,5 +441,16 @@ int exl3dense_linear_ref_launch(const RadArgs* a, RadStream) {
     LinearScratch* s = (LinearScratch*)(a ? a->instance : nullptr);
     if (!s || s->blk.size() < (size_t)(128 * c.K) || s->xr.size() < (size_t)c.K)
         return RAD_E_SCRATCH;
+    /* The stored codes are the tile-stream record; the oracle decodes the canonical plane. The host
+     * row is the reference, not a serving path, so the conversion's allocation is the price of a
+     * single definition of the arithmetic. */
+    std::vector<uint8_t> canon;
+    try {
+        canon.resize((size_t)(c.N * c.codes_row_bytes));
+    } catch (...) {
+        return RAD_E_NOMEM;
+    }
+    exl3dense_from_record((const uint32_t*)c.codes, c.N, c.K, c.bits, canon.data(), c.codes_row_bytes);
+    c.codes = canon.data();
     return exl3dense_linear_host(&c, s->blk.data(), s->xr.data(), s->col.data());
 }

@@ -20,7 +20,7 @@ int launch_tile(const Exl3LinearCall& c, hipStream_t stream) {
     if (gx == 0 || gx > 65535 || tiles <= 0 || tiles > 65535) return RAD_E_SHAPE;
     hipLaunchKernelGGL(exl3dense_kernel::exl3_linear_kernel<MT>,
                        dim3(gx, (unsigned)tiles), dim3(128), 0, stream,
-                       c.codes, (long long)c.codes_row_bytes, c.suh, c.svh,
+                       c.codes, (long long)(c.N / 16), c.suh, c.svh,
                        (const unsigned short*)c.a, c.a_dtype == RAD_BF16, (long long)c.a_pitch,
                        (void*)c.y, c.y_f32, (long long)c.y_pitch, (long long)c.M, (long long)c.N,
                        (long long)c.K, c.bits, c.codebook);

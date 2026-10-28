@@ -16,6 +16,7 @@
  * unknown codebook, a null or mismatched plane, and parameters whose products overflow.
  */
 #include "exl3dense_linear.h"
+#include "exl3dense_rec.h"
 #include "exl3_encoding.h"
 #include "rad_plugin.h"
 
@@ -263,7 +264,8 @@ void run_args_cases() {
     std::memcpy(t2, t, sizeof t);
     t2[EXL3DENSE_L_CODES].dtype = exl3dense_codes_dtype(4);      /* the canonical plane, same bytes */
     a.t = t2;
-    check(exl3dense_linear_args(&a, &k) == RAD_OK, "a canonical u4 codes plane is accepted too");
+    check(exl3dense_linear_args(&a, &k) == RAD_E_DTYPE,
+          "a canonical u4 codes plane is refused: the stored form is the tile-stream record");
     std::memcpy(t2, t, sizeof t);
     t2[EXL3DENSE_L_CODES].dtype = EXL3DENSE_DT_TRELLIS + 1;      /* another plugin's private form */
     a.t = t2;
@@ -392,15 +394,20 @@ void run_layout_cases() {
              * plane IS the container's bytes: every operand answers "as it lies" (the private
              * trellis form is for a plane that was cut, below). */
             const int rc = exl3dense_linear_layout(q, 5, op, &cont, one, pl + one[0], 1, &lay);
-            check(rc == RAD_E_UNSUPPORTED, "an uncut plane is stored as it lies");
+            if (op == EXL3DENSE_L_CODES) {
+                check(rc == RAD_OK && lay.dtype == EXL3DENSE_DT_TRELLIS &&
+                          lay.bytes == exl3dense_record_bytes(256, 128, bits),
+                      "codes are always stored as the tile-stream record");
+            } else {
+                check(rc == RAD_E_UNSUPPORTED, "an uncut scale plane is stored as it lies");
+            }
             std::printf("%-34s ok   %s plane of u%d: as it lies\n",
                         (std::string("container encoding u") + std::to_string(bits)).c_str(),
                         what[one[0]], bits);
         }
         RadParam qu[5] = { p[0], p[1], p[2], sparam("dtype", nb), sparam("codebook", "mul1") };
         const int one[1] = { 0 };
-        check(exl3dense_linear_layout(qu, 5, EXL3DENSE_L_CODES, &cont, one, pl, 1, &lay) ==
-                  RAD_E_UNSUPPORTED,
+        check(exl3dense_linear_layout(qu, 5, EXL3DENSE_L_CODES, &cont, one, pl, 1, &lay) == RAD_OK,
               "the 'u4' spelling of dtype agrees too");
 
         /* A loader may leave bytes outside the fields this op reads set; that must not refuse a
@@ -412,7 +419,7 @@ void run_layout_cases() {
         for (int op = EXL3DENSE_L_CODES; op <= EXL3DENSE_L_SVH; ++op) {
             const int one2[1] = { op - EXL3DENSE_L_CODES };
             check(exl3dense_linear_layout(q, 5, op, &noisy, one2, pl + one2[0], 1, &lay) ==
-                      RAD_E_UNSUPPORTED,
+                      (op == EXL3DENSE_L_CODES ? RAD_OK : RAD_E_UNSUPPORTED),
                   "a byte outside the fields this op reads does not refuse the plane");
         }
         check(exl3_encoding_read(&noisy, nullptr, nullptr, nullptr) != RAD_OK,
@@ -541,15 +548,19 @@ void run_slice_cases() {
                                                &lay);
         check(rc == RAD_OK, "slice: codes layout is RAD_OK");
         check(lay.bytes == share_rows * row_bytes && lay.shape[0] == share_rows &&
-                  lay.shape[1] == K && lay.dtype == EXL3DENSE_DT_TRELLIS && lay.align == 64 &&
-                  lay.tag && std::strcmp(lay.tag, "exl3dense.trellis") == 0,
+                  lay.shape[1] == K && lay.dtype == EXL3DENSE_DT_TRELLIS && lay.align == 256 &&
+                  lay.tag && std::strcmp(lay.tag, "exl3dense.record") == 0,
               "slice: the layout is this rank's share, in the plugin-private trellis form");
 
         std::vector<uint8_t> dst((size_t)lay.bytes, 0xAA);
         check(exl3dense_linear_relayout(p, 5, EXL3DENSE_L_CODES, &enc, sel_codes, &plane, 1,
                                         dst.data(), lay.bytes) == RAD_OK,
               "slice: relayout writes the stored form");
-        check(dst == share, "slice: the stored form is this rank's rows, byte for byte");
+        {
+            std::vector<uint8_t> want((size_t)lay.bytes, 0);
+            exl3dense_to_record(share.data(), row_bytes, share_rows, K, bits, (uint32_t*)want.data());
+            check(dst == want, "slice: the stored form is this rank's rows as the tile-stream record");
+        }
 
         std::vector<uint8_t> back((size_t)(share_rows * row_bytes), 0);
         RadTensor rt = tensor2(back.data(), exl3dense_codes_dtype(bits), share_rows, K);
@@ -613,9 +624,11 @@ void run_band_capacity_case() {
     const int64_t N = 10240, K = 5120, rows = 4, cap = 16;
     Case c = make_case(N, K, rows, 5, EXL3_CB_MUL1, false, 4242);
     std::vector<uint16_t> y((size_t)(rows * N));
+    std::vector<uint32_t> rec((size_t)(exl3dense_record_bytes(N, K, 5) / 4));
+    exl3dense_to_record(c.codes.data(), (K * 5) / 8, N, K, 5, rec.data());
     RadTensor t[EXL3DENSE_L_N_OPD] = {
         tensor2(c.a.data(), RAD_F16, rows, K),
-        tensor2(c.codes.data(), exl3dense_codes_dtype(5), N, K),
+        tensor2(rec.data(), EXL3DENSE_DT_TRELLIS, N, K),
         tensor2(c.suh.data(), RAD_F16, 1, K),
         tensor2(c.svh.data(), RAD_F16, N, 1),
         tensor2(y.data(), RAD_BF16, rows, N),
@@ -758,9 +771,11 @@ void run_rank3_case() {
 void run_host_launch_case(int64_t N, int64_t K, int64_t M, int bits, int codebook, unsigned seed) {
     Case c = make_case(N, K, M, bits, codebook, false, seed);
     std::vector<uint16_t> y((size_t)(M * N));
+    std::vector<uint32_t> rec((size_t)(exl3dense_record_bytes(N, K, bits) / 4));
+    exl3dense_to_record(c.codes.data(), (K * bits) / 8, N, K, bits, rec.data());
     RadTensor t[EXL3DENSE_L_N_OPD] = {
         tensor2(c.a.data(), RAD_F16, M, K),
-        tensor2(c.codes.data(), EXL3DENSE_DT_TRELLIS, N, K),
+        tensor2(rec.data(), EXL3DENSE_DT_TRELLIS, N, K),
         tensor2(c.suh.data(), RAD_F16, 1, K),
         tensor2(c.svh.data(), RAD_F16, N, 1),
         tensor2(y.data(), RAD_BF16, M, N),

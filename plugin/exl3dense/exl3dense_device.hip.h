@@ -131,6 +131,36 @@ __device__ __forceinline__ void decode_what_block(const unsigned char* codes, lo
     }
 }
 
+/* The same block from the TILE-STREAM RECORD (exl3dense_rec.h): tile (tk, tn) is 8*bits MSB-first
+ * u32 words at rec + (tk * nt + tn) * 8 * bits, tiles k-major, `nt` = N / 16. Symbol p of a tile is
+ * stream bits [p * bits, (p + 1) * bits), so the fill is a bit-field read, not codes_get's gather
+ * across 16 rows. `what` comes out exactly as decode_what_block's. */
+__device__ __forceinline__ void decode_what_block_rec(const unsigned* rec, long long nt, int bits,
+                                                      int codebook, long long n0, long long k0,
+                                                      unsigned char* sym, unsigned short* what) {
+    const int tid = (int)threadIdx.x;
+    const unsigned mask = (1u << bits) - 1u;
+    const int words = 8 * bits;
+    for (int t = 0; t < 64; ++t) {
+        const int tk = t & 7, tn = t >> 3;
+        const unsigned* tw = rec + ((k0 / 16 + tk) * nt + (n0 / 16 + tn)) * words;
+        for (int p = tid; p < EXL3_TILE_POS; p += 128) {
+            const int b = p * bits, wi = b >> 5, sh = b & 31;
+            const unsigned long long v =
+                ((unsigned long long)tw[wi] << 32) | (wi + 1 < words ? tw[wi + 1] : 0u);
+            sym[p] = (unsigned char)((unsigned)(v >> (64 - sh - bits)) & mask);
+        }
+        __syncthreads();
+        for (int p = tid; p < EXL3_TILE_POS; p += 128) {
+            int r, c;
+            pos_to_tile(p, &r, &c);
+            what[(tn * 16 + c) * 128 + tk * 16 + r] =
+                codebook_value(tile_state(sym, bits, p), codebook);
+        }
+        __syncthreads();
+    }
+}
+
 /* The core dtype of a K-bit canonical codes plane (exl3dense.h's exl3dense_codes_dtype is host
  * code; the device checks the joined entry the same way). */
 __device__ __forceinline__ unsigned codes_dtype_of(int bits) {
