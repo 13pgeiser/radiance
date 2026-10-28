@@ -43,7 +43,7 @@ const RadOpSchema kSchema = {
     "for one canonical EXL3 linear, the trellis decoded inside the GEMM: exllamav3's rounding "
     "order (radiance's moe_exl3_gate_up step 1 and down step 1-3), fp32 accumulation over k "
     "ascending, no fused multiply-add. s is suh, or suh1 for a stacked gate_up's rows [N/2, N). "
-    "`dtype` is exl3k2..k8 and must agree with the codes plane's uK dtype. N,K are this rank's "
+    "`dtype` is exl3k1..k8 and must agree with the codes plane's uK dtype. N,K are this rank's "
     "slice and multiples of 128.",
 };
 
@@ -166,28 +166,52 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
         if (rc != RAD_OK) return rc;
     }
 
-    /* The activation: M rows of at least K f16 or bf16 elements, last axis contiguous. */
+    /* The activation: token rows of at least K f16 or bf16 elements, last axis contiguous.
+     * The engine keeps the buffer's own rank (a GDN output is [tok, n_head_v, head_v] with flat
+     * rows), so the row count is shape[0] and the width the product of the trailing dims --
+     * rad_tensor_rows' all-but-last product is wrong for a 3-D operand. */
     if (at->dtype != RAD_F16 && at->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (at->rank < 2) return RAD_E_SHAPE;
-    if (rad_tensor_rows(at) != M || rad_tensor_lastdim(at) < K) return RAD_E_SHAPE;
+    if (at->rank < 2 || at->rank > 3) return RAD_E_SHAPE;
+    const int64_t Mrows = at->shape[0];
+    int64_t width = 1;
+    for (int i = 1; i < at->rank; ++i) {
+        if (at->shape[i] <= 0) return RAD_E_SHAPE;
+        if (width > INT64_MAX / at->shape[i]) return RAD_E_SHAPE;
+        width *= at->shape[i];
+    }
+    /* The host reference is resolved at the band's upper bound (its worst case), so the `M`
+     * parameter is the bound, not the step's row count: compute the rows the activation holds,
+     * refusing only a buffer that cannot cover the band (the device rows get the per-step M,
+     * where this is the equality the card path relies on). */
+    if (Mrows <= 0 || Mrows > M || width < K) return RAD_E_SHAPE;
     if (at->stride[at->rank - 1] != 1) return RAD_E_STRIDE;
+    if (at->rank == 3 && at->stride[1] != at->shape[2]) return RAD_E_STRIDE;
+    if (at->stride[0] != width) return RAD_E_STRIDE;
     if (!rad_ptr_aligned(at->data, 2)) return RAD_E_ALIGN;
 
-    if (y->rank != 2 || y->dtype != RAD_F16) return RAD_E_DTYPE;
-    if (y->shape[0] != M || y->shape[1] != N) return RAD_E_SHAPE;
-    if (y->stride[1] != 1 || y->stride[0] != N) return RAD_E_STRIDE;
-    if (!rad_ptr_aligned(y->data, 2)) return RAD_E_ALIGN;
+    /* The y buffer: the op's rows, N wide. The engine keeps the buffer's own rank (a qg output
+     * is [tok, n_head, 2*head_dim] with flat rows), so the row count is shape[0] and the width
+     * the product of the trailing dims. */
+    if (y->rank < 2 || y->rank > 3) return RAD_E_SHAPE;
+    if (y->dtype != RAD_F16 && y->dtype != RAD_BF16 && y->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t yw = (y->rank == 3) ? y->shape[1] * y->shape[2] : y->shape[1];
+    if (y->shape[0] < Mrows || yw != N) return RAD_E_SHAPE;
+    if (y->stride[y->rank - 1] != 1) return RAD_E_STRIDE;
+    if (y->rank == 3 && y->stride[1] != y->shape[2]) return RAD_E_STRIDE;
+    if (y->stride[0] != yw) return RAD_E_STRIDE;
+    if (!rad_ptr_aligned(y->data, y->dtype == RAD_F32 ? 4 : 2)) return RAD_E_ALIGN;
 
     out->a = at->data;
     out->a_dtype = at->dtype;
-    out->a_pitch = rad_tensor_row_pitch(at);
+    out->a_pitch = at->stride[0];
     out->codes = (const uint8_t*)codes->data;
     out->codes_row_bytes = (K * bits) / 8;
     out->suh = (const uint16_t*)suh->data;
     out->svh = (const uint16_t*)svh->data;
     out->suh1 = suh1 ? (const uint16_t*)suh1->data : nullptr;
     out->y = (uint16_t*)y->data;
-    out->M = M;
+    out->y_dtype = y->dtype;
+    out->M = Mrows;
     out->N = N;
     out->K = K;
     out->bits = bits;

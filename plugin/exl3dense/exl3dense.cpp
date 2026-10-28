@@ -40,7 +40,7 @@ const RadOpSchema kSchema = {
     EXL3DENSE_OP, kParams, 4, kOperands, EXL3DENSE_N_OPD,
     "y[n,k] = bf16(W[n,k]) for one canonical EXL3 linear: trellis codes decoded (codebook named "
     "by `codebook`, mul1's marker not a scalar), normalised 128-block Hadamard over k, x suh, "
-    "normalised 128-block Hadamard over n, x svh, one RNE bf16 conversion. `dtype` is exl3k2..k8 "
+    "normalised 128-block Hadamard over n, x svh, one RNE bf16 conversion. `dtype` is exl3k1..k8 "
     "and must agree with the codes plane's uK dtype. N,K are this rank's slice and multiples of "
     "128; suh1, when passed, is the up half of a stacked gate_up and requires N % 256 == 0.",
 };

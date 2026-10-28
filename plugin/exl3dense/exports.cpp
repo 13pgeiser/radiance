@@ -19,7 +19,7 @@ namespace {
 const RadConstraint kLinearConstraints[] = {
     RAD_CDIV("N", 128),
     RAD_CDIV("K", 128),
-    RAD_CIN("dtype", "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
+    RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
 };
 
@@ -27,7 +27,7 @@ const RadConstraint kLinearDecodeConstraints[] = {
     RAD_CLE("M", EXL3DENSE_LINEAR_DECODE_M),
     RAD_CDIV("N", 128),
     RAD_CDIV("K", 128),
-    RAD_CIN("dtype", "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
+    RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
 };
 
@@ -35,14 +35,14 @@ const RadConstraint kLinearPrefillConstraints[] = {
     RAD_CGE("M", EXL3DENSE_LINEAR_DECODE_M + 1),
     RAD_CDIV("N", 128),
     RAD_CDIV("K", 128),
-    RAD_CIN("dtype", "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
+    RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
 };
 
 const RadConstraint kConstraints[] = {
     RAD_CDIV("N", 128),
     RAD_CDIV("K", 128),
-    RAD_CIN("dtype", "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
+    RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
 };
 
@@ -61,8 +61,8 @@ const RadKernelInfo kLinearDecode = {
     "exl3_dense_gemv", EXL3DENSE_LINEAR_OP, "gemm",
     "y[m,n] = f16(had128(sum_k f16(had128(f16(a[m,k] * s[k]))) * What[n,k])[n%128] * svh[n]); the "
     "trellis decoded in LDS per 128-column block, fp32 sums over k ascending",
-    "M <= 16; N%128==0, K%128==0, K_bits 2..8",
-    "f16 or bf16 a, exl3k2..exl3k8, mul1|mcg|3inst, f16 y",
+    "M <= 16; N%128==0, K%128==0, K_bits 1..8",
+    "f16 or bf16 a, exl3k1..exl3k8, mul1|mcg|3inst, f16 y",
     RAD_DOMAIN_DEVICE, 50,
     kLinearDecodeConstraints,
     (int)(sizeof kLinearDecodeConstraints / sizeof kLinearDecodeConstraints[0]),
@@ -78,8 +78,8 @@ const RadKernelInfo kLinearPrefill = {
     "exl3_dense_tiled", EXL3DENSE_LINEAR_OP, "gemm",
     "the same bits at prefill row counts: a 32-row activation tile a workgroup, the trellis decoded "
     "in LDS once per (row tile, N tile, 128-column block)",
-    "M > 16; N%128==0, K%128==0, K_bits 2..8",
-    "f16 or bf16 a, exl3k2..exl3k8, mul1|mcg|3inst, f16 y",
+    "M > 16; N%128==0, K%128==0, K_bits 1..8",
+    "f16 or bf16 a, exl3k1..exl3k8, mul1|mcg|3inst, f16 y",
     RAD_DOMAIN_DEVICE, 40,
     kLinearPrefillConstraints,
     (int)(sizeof kLinearPrefillConstraints / sizeof kLinearPrefillConstraints[0]),
@@ -95,8 +95,8 @@ const RadKernelInfo kLinearRef = {
     "ref_exl3_dense", EXL3DENSE_LINEAR_OP, "gemm",
     "the host reference: the same prologue, fp32 sums over k ascending, output rotation and svh, "
     "one RNE f16 store",
-    "N%128==0, K%128==0, K_bits 2..8, any M the grid reaches",
-    "f16 or bf16 a, exl3k2..exl3k8, mul1|mcg|3inst, f16 y",
+    "N%128==0, K%128==0, K_bits 1..8, any M the grid reaches",
+    "f16 or bf16 a, exl3k1..exl3k8, mul1|mcg|3inst, f16 y",
     RAD_DOMAIN_HOST, 0,
     kLinearConstraints,
     (int)(sizeof kLinearConstraints / sizeof kLinearConstraints[0]),
@@ -111,8 +111,8 @@ const RadKernelInfo kLinearRef = {
 const RadKernelInfo kDevice = {
     "exl3_dequant_bf16", EXL3DENSE_OP, "quant",
     "y[n,k] = bf16(full EXL3 decode) in exl3_decode_rows' operation order",
-    "N%128==0, K%128==0, K_bits 2..8",
-    "exl3k2..exl3k8, mul1|mcg|3inst",
+    "N%128==0, K%128==0, K_bits 1..8",
+    "exl3k1..exl3k8, mul1|mcg|3inst",
     RAD_DOMAIN_DEVICE, 50,
     kConstraints, (int)(sizeof kConstraints / sizeof kConstraints[0]),
     nullptr, 0, nullptr,
@@ -126,8 +126,8 @@ const RadKernelInfo kDevice = {
 const RadKernelInfo kRef = {
     "ref_exl3_dequant_bf16", EXL3DENSE_OP, "quant",
     "the host oracle: exl3_decode.c's decode, both h128 transforms, one RNE bf16 conversion",
-    "N%128==0, K%128==0, K_bits 2..8",
-    "exl3k2..exl3k8, mul1|mcg|3inst",
+    "N%128==0, K%128==0, K_bits 1..8",
+    "exl3k1..exl3k8, mul1|mcg|3inst",
     RAD_DOMAIN_HOST, 0,
     kConstraints, (int)(sizeof kConstraints / sizeof kConstraints[0]),
     nullptr, 0, nullptr,

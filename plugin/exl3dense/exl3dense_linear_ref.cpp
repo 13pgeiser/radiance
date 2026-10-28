@@ -26,7 +26,7 @@ int exl3dense_linear_host(const Exl3LinearCall* c, float* wblk, float* xr, float
     if (!c || !c->a || !c->codes || !c->suh || !c->svh || !c->y || !wblk || !xr || !col)
         return RAD_E_INVAL;
     if (c->M <= 0 || c->N <= 0 || c->K <= 0 || c->N % 128 || c->K % 128) return RAD_E_SHAPE;
-    if (c->bits < 2 || c->bits > 8 || !exl3_codebook_name(c->codebook)) return RAD_E_INVAL;
+    if (c->bits < 1 || c->bits > 8 || !exl3_codebook_name(c->codebook)) return RAD_E_INVAL;
     if (c->a_dtype != RAD_F16 && c->a_dtype != RAD_BF16) return RAD_E_DTYPE;
     if (c->suh1 && c->N % 256) return RAD_E_SHAPE;
 
@@ -61,11 +61,20 @@ int exl3dense_linear_host(const Exl3LinearCall* c, float* wblk, float* xr, float
                 col[n] = s_acc;
             }
 
-            /* step 3: output rotation, svh, one f16 rounding */
+            /* step 3: output rotation, svh, one rounding (f16/bf16 per the y buffer's dtype; f32
+             * stores unrounded -- a logits buffer) */
             if (exl3_had128(col, EXL3_HAD) != EXL3_OK) return RAD_E_SHAPE;
-            uint16_t* out = c->y + m * c->N + b0;
-            for (int64_t n = 0; n < EXL3_HAD; ++n)
-                out[n] = rad_f32_to_f16(col[n] * rad_f16_to_f32(c->svh[b0 + n]));
+            if (c->y_dtype == RAD_F32) {
+                float* out = (float*)c->y + m * c->N + b0;
+                for (int64_t n = 0; n < EXL3_HAD; ++n)
+                    out[n] = col[n] * rad_f16_to_f32(c->svh[b0 + n]);
+            } else {
+                uint16_t* out = c->y + m * c->N + b0;
+                for (int64_t n = 0; n < EXL3_HAD; ++n) {
+                    float v = col[n] * rad_f16_to_f32(c->svh[b0 + n]);
+                    out[n] = (c->y_dtype == RAD_BF16) ? rad_f32_to_bf16(v) : rad_f32_to_f16(v);
+                }
+            }
         }
     }
     return RAD_OK;
