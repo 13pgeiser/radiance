@@ -1,5 +1,5 @@
 /* nt.c -- the gemm_exl3_nt (interface v8) host side, served as radiance's `exl3_dense` op: the row's operand
- * checks, argument block, the GSCR region's scratch, and the weight's layout hooks at K 2..8 (mul1). The device
+ * checks, argument block, the GSCR region's scratch, and the weight's layout hooks at K 1..8 (mul1). The device
  * side is exl3r4d.hip's v8 section (the GSCR form, split-K 1; MT 16-row tiles a workgroup past M = 16).
  *
  * EVERY M: a weight is stored once, in the layout its kernel asked for, so the op's bands cannot split between
@@ -55,7 +55,7 @@ static int nt_geom(const RadArgs* a, Exl3Geom* g, const RadTensor** x, const Rad
 
     const int rc = exl3_geom_parse(a->p, a->n_p, EXL3_NT, 0, g);
     if (rc != RAD_OK) return rc;
-    if (g->bits < 2 || g->bits > 8) return RAD_E_DTYPE;       /* the row's dtypes: exl3k2 .. exl3k8 */
+    if (g->bits < 1 || g->bits > 8) return RAD_E_DTYPE;       /* the row's dtypes: exl3k1 .. exl3k8 */
     if (g->codebook != EXL3_CB_MUL1) return RAD_E_DTYPE;    /* the device decode is mul1 (no LUT) */
     if (g->rows[0] % 128 || g->cols[0] % 128) return RAD_E_SHAPE;
     if (*ts1 && g->rows[0] % 256) return RAD_E_SHAPE;       /* the seam at a block boundary */
@@ -187,14 +187,14 @@ int64_t exl3r4d_nt_scratch(const RadArgs* a)
     return (g.M * 2 * g.cols[0] * 2 + 255) / 256 * 256;
 }
 
-/* ------------------------------------------------------------------ the weight's layout hooks (K 2..8, mul1)
+/* ------------------------------------------------------------------ the weight's layout hooks (K 1..8, mul1)
  *
  * The decode band's hooks (layout.c) refuse what the MoE ops' shipped configuration does not decode (K 2..6,
  * the stacked form on the wrong op); the dense op takes every K the Plan's decode instantiates (2..8) and a
  * weight is stacked only when its encoding says so (plane 3) -- the seam, not the op, carries the halves.
  * The conversions are the same (k4's byte shuffle, kx's symbol-at-a-time form), one record over [N, K]
  * (the down's mats 1 form), the tags k2 .. k8. */
-static const char* const nt_tag[9] = { 0, 0, "exl3r4d.trellis.k2", "exl3r4d.trellis.k3",
+static const char* const nt_tag[9] = { 0, "exl3r4d.trellis.k1", "exl3r4d.trellis.k2", "exl3r4d.trellis.k3",
                                       "exl3r4d.trellis.k4", "exl3r4d.trellis.k5",
                                       "exl3r4d.trellis.k6", "exl3r4d.trellis.k7",
                                       "exl3r4d.trellis.k8" };
@@ -214,7 +214,7 @@ static int nt_check(int operand, const RadParam* p, int n_p, const RadEncoding* 
     int b, cb, stacked;
     (void)stacked;
     if (exl3_encoding_read(enc, &b, &cb, &stacked) != RAD_OK) return RAD_E_DTYPE;
-    if (b < 2 || b > 8) return RAD_E_DTYPE;
+    if (b < 1 || b > 8) return RAD_E_DTYPE;
     if (cb != EXL3_CB_MUL1) return RAD_E_DTYPE;
     Exl3Geom g;
     if (exl3_geom_parse(p, n_p, EXL3_NT, 0, &g) != RAD_OK) return RAD_E_SHAPE;

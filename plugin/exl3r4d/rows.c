@@ -6,7 +6,7 @@
  *
  * WHAT IS REFUSED, AND WHERE (R12, nothing unimplemented returns success):
  *   at selection, by constraint (--debug-selection names it): the MoE rows' dtype other than exl3k2 .. exl3k6, the
- *     dense row's (v8) other than exl3k2 .. exl3k8, codebook other than mul1, M > 16 (decode rows) or <= 16 (the
+ *     dense row's (v8) other than exl3k1 .. exl3k8, codebook other than mul1, M > 16 (decode rows) or <= 16 (the
  *     M > 16 rows), K or N not a multiple of 128, n_expert > 4096;
  *   at declare, by the layout hook: an encoding the row does not decode (RAD_E_DTYPE), a selection or extent that is
  *     not the class's plane (RAD_E_SHAPE);
@@ -139,7 +139,7 @@ static int gd4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     Exl3Geom g;
     if (exl3_geom_parse(p, n_p, EXL3_NT, 0, &g) != RAD_OK) return RAD_E_UNSUPPORTED;
-    if (g.bits < 2 || g.bits > 8 || g.codebook != EXL3_CB_MUL1) return RAD_E_UNSUPPORTED;
+    if (g.bits < 1 || g.bits > 8 || g.codebook != EXL3_CB_MUL1) return RAD_E_UNSUPPORTED;
     if (g.rows[0] % 128 || g.cols[0] % 128) return RAD_E_UNSUPPORTED;
     const Exl3Positions* at = exl3_positions(EXL3_NT);
     if (operand < 0 || operand >= at->n_opd || !out) return RAD_E_SHAPE;
@@ -420,7 +420,7 @@ static int64_t dn_pf_scratch(const RadArgs* a) { return exl3r4d_pf_scratch(a, 0)
  * K 2..6 is the MoE ops' shipped configuration; the dense op instantiates every K the Plan's decode takes).
  * The first pass's band is the decode band's (M <= 16, split-K 1); N % 256 with the optional suh.1 is the
  * adapter's check (the seam at a 128-column block boundary), the constraints carry the op's own keys. */
-#define EXL3R4D_NT_DTYPES "exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"
+#define EXL3R4D_NT_DTYPES "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"
 /* Every M: a weight is stored once, in this row's relayout, so no band of the op can go to a row that reads it
  * as stored (exl3dense) -- the row covers the whole range, a 16-row chunk a grid.y workgroup. */
 static const RadConstraint c_nt[] = {
@@ -594,7 +594,7 @@ static const RadKernelInfo k_rows[] = {
                     "WMMA, the output rotation, x svh, bf16 / f16 / f32 y (the GSCR form, the P1c rotation in "
                     "the workgroup; one 16-row tile a workgroup at M <= 16, EXL3R4D_NT_MT past it)",
         .shape = "any M (16 MT-row tiles over grid.y); K % 128, N % 128 (N % 256 with suh.1); split-K 1",
-        .dtypes = "exl3k2 .. exl3k8, mul1; a f16 or bf16; y bf16, f16 or f32",
+        .dtypes = "exl3k1 .. exl3k8, mul1; a f16 or bf16; y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = nt_launch, .scratch = nt_scratch,
