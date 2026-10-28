@@ -10,7 +10,7 @@
  *
  * The schema is frozen with the serving architecture (WS-C):
  *
- *   params   N, K, dtype ("exl3k2".."exl3k8"), codebook ("mul1"|"mcg"|"3inst")
+ *   params   N, K, dtype ("exl3k1".."exl3k8"), codebook ("mul1"|"mcg"|"3inst")
  *   operands codes(w uK[N,K]), suh(w f16[1,K]), svh(w f16[N,1]), suh1(w f16[1,K] optional),
  *            y(out bf16[N,K])
  *
@@ -40,20 +40,20 @@ extern "C" {
 enum { EXL3DENSE_P_CODES = 0, EXL3DENSE_P_SUH, EXL3DENSE_P_SVH, EXL3DENSE_P_SUH1,
        EXL3DENSE_P_Y, EXL3DENSE_N_OPD };
 
-/* K a dtype string names, or -1. "exl3k2".."exl3k8" are the encoding's (exl3_encoding.h) GEMM
- * dtype strings; K=1 has no string and no kernel. */
+/* K a dtype string names, or -1. "exl3k1".."exl3k8" are the encoding's (exl3_encoding.h) GEMM
+ * dtype strings. */
 static inline int exl3dense_bits_from_dtype(const char* dtype) {
     const char* s;
     if (!dtype || strncmp(dtype, "exl3k", 5) != 0) return -1;
     s = dtype + 5;
-    return s[0] >= '2' && s[0] <= '8' && s[1] == 0 ? s[0] - '0' : -1;
+    return s[0] >= '1' && s[0] <= '8' && s[1] == 0 ? s[0] - '0' : -1;
 }
 
-/* The dtype of a K-bit canonical codes plane: RAD_U2..RAD_U8, RAD_DT_INVALID outside 2..8. */
+/* The dtype of a K-bit canonical codes plane: RAD_U1..RAD_U8, RAD_DT_INVALID outside 1..8. */
 static inline uint32_t exl3dense_codes_dtype(int bits) {
-    static const uint32_t dt[9] = { RAD_DT_INVALID, RAD_DT_INVALID, RAD_U2, RAD_U3, RAD_U4,
+    static const uint32_t dt[9] = { RAD_DT_INVALID, RAD_U1, RAD_U2, RAD_U3, RAD_U4,
                                     RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
-    return bits >= 2 && bits <= 8 ? dt[bits] : (uint32_t)RAD_DT_INVALID;
+    return bits >= 1 && bits <= 8 ? dt[bits] : (uint32_t)RAD_DT_INVALID;
 }
 
 /* One launch's operands, packed once for the host reference and the device launch. All pointers
@@ -66,7 +66,7 @@ typedef struct Exl3DenseCall {
     const uint16_t* suh1;     /* [K] or null */
     uint16_t*       y;        /* [N][K] bf16 */
     int64_t         N, K;
-    int             bits;     /* 2..8 */
+    int             bits;     /* 1..8 */
     int             codebook; /* EXL3_CB_* */
 } Exl3DenseCall;
 

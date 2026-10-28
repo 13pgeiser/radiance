@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     }
     real_vectors(argv[1]);
     unsigned seed = 11;
-    for (int bits = 2; bits <= 8; ++bits)
+    for (int bits = 1; bits <= 8; ++bits)
         for (int cb = EXL3_CB_3INST; cb <= EXL3_CB_MUL1; ++cb)
             synthetic_case(128, 128, bits, cb, false, seed++);
     synthetic_case(256, 128, 4, EXL3_CB_MUL1, true, seed++);

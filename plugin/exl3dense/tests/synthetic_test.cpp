@@ -166,10 +166,12 @@ void run_args_cases() {
     check(exl3dense_args(&a, &c) == RAD_E_INVAL, "unknown codebook refused");
     a.p = good;
 
-    RadParam baddt[4] = { good[0], good[1], sparam("dtype", "exl3k1"), good[3] };
-    a.p = baddt;
-    check(exl3dense_args(&a, &c) == RAD_E_DTYPE, "exl3k1 refused (no dtype string)");
-    a.p = good;
+    RadTensor k1t[EXL3DENSE_N_OPD];
+    std::memcpy(k1t, t, sizeof k1t);
+    k1t[EXL3DENSE_P_CODES] = tensor2(p.codes.data(), exl3dense_codes_dtype(1), 128, 128);
+    RadParam k1dt[4] = { good[0], good[1], sparam("dtype", "exl3k1"), good[3] };
+    RadArgs a1{ k1t, EXL3DENSE_N_OPD, k1dt, 4, nullptr, 0, nullptr, 0, 1 };
+    check(exl3dense_args(&a1, &c) == RAD_OK, "exl3k1 is a GEMM dtype (K=1)");
 
     RadTensor mismatched[EXL3DENSE_N_OPD];
     std::memcpy(mismatched, t, sizeof t);
@@ -255,12 +257,12 @@ void run_host_launch_case(int bits, int cb, int64_t N, int64_t K, bool stacked, 
 int main() {
     check(exl3dense_bits_from_dtype("exl3k2") == 2, "exl3k2 -> 2");
     check(exl3dense_bits_from_dtype("exl3k8") == 8, "exl3k8 -> 8");
-    check(exl3dense_bits_from_dtype("exl3k1") == -1, "exl3k1 has no K");
+    check(exl3dense_bits_from_dtype("exl3k1") == 1, "exl3k1 names K=1");
     check(exl3dense_bits_from_dtype("exl3k9") == -1, "exl3k9 has no K");
     check(exl3dense_bits_from_dtype("") == -1, "empty dtype refused");
 
     unsigned seed = 1;
-    for (int bits = 2; bits <= 8; ++bits)
+    for (int bits = 1; bits <= 8; ++bits)
         for (int cb = EXL3_CB_3INST; cb <= EXL3_CB_MUL1; ++cb)
             run_case(128, 128, bits, cb, false, seed++);
     run_case(256, 128, 4, EXL3_CB_MUL1, true, seed++);
@@ -275,8 +277,8 @@ int main() {
     c.N = 129;
     check(exl3dense_decode_host(&c, blk.data()) == RAD_E_SHAPE, "decode_host N%128 refusal");
     c.N = 128;
-    c.bits = 1;
-    check(exl3dense_decode_host(&c, blk.data()) == RAD_E_INVAL, "decode_host K=1 refusal");
+    c.bits = 9;
+    check(exl3dense_decode_host(&c, blk.data()) == RAD_E_INVAL, "decode_host K=9 refusal");
     c.bits = 4;
     c.codebook = -1;
     check(exl3dense_decode_host(&c, blk.data()) == RAD_E_INVAL, "decode_host codebook refusal");

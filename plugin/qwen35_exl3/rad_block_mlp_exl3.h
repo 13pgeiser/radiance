@@ -1,9 +1,10 @@
-/* rad_block_mlp_exl3.h -- SwiGLU feed-forward block with separate EXL3 dense projections.
+/* rad_block_mlp_exl3.h -- SwiGLU feed-forward block, one stacked EXL3 gate_up GEMM.
  *
- * Derived from Radiance's arch/common/rad_block_mlp.h:
- * Replaces projection gemm_nt declarations with separate EXL3 dense ops:
- * op_gate (w_gate, N=n_ff) and op_up (w_up, N=n_ff) feeding silu_mul, and op_down (w_down).
- * Keeps RMSNorm, silu_mul, and all-reduce / residual add.
+ * Derived from Radiance's arch/common/rad_block_mlp.h: the checkpoint's gate and up
+ * projections are stacked at import (the exl3quant quantiser's ffn_gate_up rule: the gate
+ * half in rows [0, n_ff) on the suh plane, the up half in rows [n_ff, 2n_ff) on the suh1
+ * plane), served by one dense EXL3 op (N = 2*n_ff, the kernel's stacked path) feeding
+ * silu_mul, plus op_down. Keeps RMSNorm, silu_mul, and all-reduce / residual add.
  */
 #ifndef RAD_BLOCK_MLP_EXL3_H
 #define RAD_BLOCK_MLP_EXL3_H
@@ -19,15 +20,14 @@ struct MlpEXL3 {
     struct Wire {
         rad_buf x    = 0;   /* [max_tok, n_embd] the residual stream */
         rad_buf h    = 0;   /* [max_tok, n_embd] normed input, then down output */
-        rad_buf gate = 0;   /* [max_tok, n_ff] */
-        rad_buf up   = 0;   /* [max_tok, n_ff] */
+        rad_buf gate_up = 0; /* [max_tok, 2*n_ff] the stacked gate | up */
         rad_buf ffn  = 0;   /* [max_tok, n_ff] */
     };
 
     struct Src {
         const char* norm = nullptr;   /* post_attention_layernorm.weight */
-        const char* gate = nullptr;
-        const char* up   = nullptr;
+        const char* gate = nullptr;   /* mlp.gate_proj -- map_concat with up into the stacked weight */
+        const char* up   = nullptr;   /* mlp.up_proj */
         const char* down = nullptr;
     };
 
@@ -36,9 +36,9 @@ struct MlpEXL3 {
     int  layer = 0;
 
     rad_weight w_norm = 0;
-    Exl3DenseWeight wt_gate{}, wt_up{}, wt_down{};
+    Exl3DenseWeight wt_gate_up{}, wt_down{};
 
-    rad_op op_norm = 0, op_gate = 0, op_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
+    rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                  const Src& src);
@@ -50,22 +50,19 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
     g = geom; w = wire; layer = l;
 
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_norm.weight", l), src.norm));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_gate.weight", l), src.gate));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_up.weight", l),   src.up));
+    /* The stacked entry is sized by map_concat (spec §2.4: the checkpoint's gate and up
+     * concatenated along dim 0); its data is the exl3 import's stacked gate|up. */
+    RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ffn_gate_up.weight", l), { src.gate, src.up }, 0));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_down.weight", l), src.down));
 
     w_norm = decl_w(b, nm.f("blk.%d.ffn_norm.weight", l), RAD_F32, {g.n_embd},
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
-    /* gate projection: row-sharded, N = g.n_ff */
-    RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_gate.weight", l), g.n_ff, g.n_embd,
+    /* stacked gate | up: row-sharded, N = 2 * g.n_ff (the kernel's stacked path; the up half
+     * reads the suh.1 plane) */
+    RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_gate_up.weight", l), 2 * g.n_ff, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.gate,
-                                  0, nullptr, &wt_gate));
-
-    /* up projection: row-sharded, N = g.n_ff */
-    RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_up.weight", l), g.n_ff, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.up,
-                                  0, nullptr, &wt_up));
+                                  0, nullptr, &wt_gate_up));
 
     /* down projection: col-sharded, N = g.n_embd, K = g.n_ff */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_down.weight", l), g.n_embd, g.n_ff,
@@ -78,14 +75,13 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
 
-    op_gate = decl_exl3_proj(b, g.max_tok, g.n_ff, g.n_embd, g.dtype, wt_gate, w.h, w.gate);
-    op_up   = decl_exl3_proj(b, g.max_tok, g.n_ff, g.n_embd, g.dtype, wt_up,   w.h, w.up);
+    op_gate_up = decl_exl3_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.gate_up, w.h);
 
     op_act = rw(b, RAD_OP(b, "silu_mul",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
                                RAD_STR("dtype", g.dtype)),
                     RAD_NOWEIGHTS),
-                {w.gate, w.up}, {w.ffn});
+                {w.gate_up}, {w.ffn});
 
     op_down = decl_exl3_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn, w.h);
 
@@ -110,9 +106,8 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
 inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    issue_exl3_proj(c, op_gate, T, wt_gate, w.h, w.gate);
-    issue_exl3_proj(c, op_up,   T, wt_up,   w.h, w.up);
-    RAD_ISSUE(c, op_act, brows(w.gate, T), brows(w.up, T), brows(w.ffn, T));
+    issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up);
+    RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
     issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));

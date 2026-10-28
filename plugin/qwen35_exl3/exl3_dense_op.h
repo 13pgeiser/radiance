@@ -46,7 +46,10 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
     int codebook = EXL3_CB_MUL1;
     int stacked = 0;
 
-    int status = rad_weight_encoding(b, source, &enc, logical_shape, &rank);
+    /* The encoding is the container entry's: at convert time the recipe decides it, at load time
+     * it is the entry itself. Querying the checkpoint's source name would answer bf16 (the
+     * checkpoint's own) and fall every weight back to a gemm_nt. */
+    int status = rad_weight_encoding(b, name, &enc, logical_shape, &rank);
     if (status == RAD_OK && rad_enc_is(&enc, EXL3_SCHEME)) {
         out->is_exl3 = true;
         if (exl3_encoding_read(&enc, &bits, &codebook, &stacked) != RAD_OK) {
@@ -62,9 +65,13 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
             return RAD_E_SHAPE;
         }
 
-        /* 1. codes */
+        /* The plane views: `source` names the logical weight these planes are a view OF -- the
+         * builder answers the weight's encoding from it (a null source would look up the
+         * 'name.codes' view itself, find nothing, and hand the hook a plain single-plane
+         * encoding it cannot read). The 6th parameter (the checkpoint's source name) is for the
+         * name map only; the encoding is the container entry's. */
         RadWeightDecl dc{};
-        dc.source = source;
+        dc.source = name;
         dc.planes = "codes";
         dc.dtype = exl3_codes_dtype(bits);
         dc.rank = 2;
@@ -83,7 +90,7 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
 
         /* 2. suh [1, K] */
         RadWeightDecl dsuh{};
-        dsuh.source = source;
+        dsuh.source = name;
         dsuh.planes = "suh";
         dsuh.dtype = RAD_F16;
         dsuh.rank = 2;
@@ -97,7 +104,7 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
 
         /* 3. svh [N, 1] */
         RadWeightDecl dsvh{};
-        dsvh.source = source;
+        dsvh.source = name;
         dsvh.planes = "svh";
         dsvh.dtype = RAD_F16;
         dsvh.rank = 2;
@@ -112,7 +119,7 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
         /* 4. optional suh1 [1, K] if stacked */
         if (stacked) {
             RadWeightDecl dsuh1{};
-            dsuh1.source = source;
+            dsuh1.source = name;
             dsuh1.planes = "suh.1";
             dsuh1.dtype = RAD_F16;
             dsuh1.rank = 2;
