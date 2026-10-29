@@ -1,6 +1,7 @@
 /* embed_tq.hip -- the device row of embed_tq (embed_tq.h): one workgroup of 128 threads a token, one thread a
  * column of each 128-column block. The decode and the butterfly are the host row's, step for step (the same
  * f32 products and sums in the same order), so the two give the same bits. */
+#include <cstring>
 #include <hip/hip_runtime.h>
 
 #include "embed_tq.h"
@@ -52,6 +53,7 @@ __global__ __launch_bounds__(128) void embed_tq_kernel(EmbedTqCall c) {
 
 extern "C" int embed_tq_device_launch(const RadArgs* a, RadStream stream) {
     EmbedTqCall c;
+    memset(&c, 0, sizeof c);   /* no stack garbage in the padding: a recorded launch replays byte for byte */
     const int rc = embed_tq_args(a, &c);
     if (rc != RAD_OK) return rc;
     if (c.M <= 0) return RAD_OK;
