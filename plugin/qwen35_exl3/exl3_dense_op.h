@@ -97,7 +97,8 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
         dsuh.shape[0] = 1;
         dsuh.shape[1] = cols;
         dsuh.access = RAD_ACCESS_PER_TOKEN;
-        dsuh.shard = RAD_SHARD_NONE;
+        /* suh runs along K: a column-sharded weight's rank owns its K slice of it, a row-sharded one reads it whole */
+        dsuh.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
         dsuh.group = grp;
         snprintf(wname, sizeof wname, "%s.suh", name);
         out->w_suh = rad_decl_weight(b, wname, &dsuh);
@@ -111,8 +112,13 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
         dsvh.shape[0] = rows;
         dsvh.shape[1] = 1;
         dsvh.access = RAD_ACCESS_PER_TOKEN;
-        dsvh.shard = shard;
+        /* svh runs along N: split with the rows, whole when the weight is split by columns */
+        dsvh.shard = shard == RAD_SHARD_ROW ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         dsvh.group = grp;
+        if (n_parts > 0 && parts && dsvh.shard == RAD_SHARD_ROW) {   /* svh's rows follow the codes' parts */
+            dsvh.n_row_parts = n_parts;
+            for (int i = 0; i < n_parts; ++i) dsvh.row_parts[i] = parts[i];
+        }
         snprintf(wname, sizeof wname, "%s.svh", name);
         out->w_svh = rad_decl_weight(b, wname, &dsvh);
 
@@ -126,7 +132,7 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
             dsuh1.shape[0] = 1;
             dsuh1.shape[1] = cols;
             dsuh1.access = RAD_ACCESS_PER_TOKEN;
-            dsuh1.shard = RAD_SHARD_NONE;
+            dsuh1.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
             dsuh1.group = grp;
             snprintf(wname, sizeof wname, "%s.suh1", name);
             out->w_suh1 = rad_decl_weight(b, wname, &dsuh1);
