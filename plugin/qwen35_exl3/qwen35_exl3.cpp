@@ -190,13 +190,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             fprintf(stderr, "qwen35_exl3: in_proj_a is not [rows, n_embd] in the checkpoint\n");
             return RAD_E_FORMAT;
         }
-        gc.a_rows = sh[0];
+        if (sh[0] % g.world != 0) {
+            fprintf(stderr, "qwen35_exl3: in_proj_a's %lld rows do not split over %d ranks\n", (long long)sh[0], g.world);
+            return RAD_E_UNSUPPORTED;
+        }
+        gc.a_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
         RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.0.ssm_b.weight"), &enc, sh, &rk));
         if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
             fprintf(stderr, "qwen35_exl3: in_proj_b is not [rows, n_embd] in the checkpoint\n");
             return RAD_E_FORMAT;
         }
-        gc.b_rows = sh[0];
+        if (sh[0] % g.world != 0) {
+            fprintf(stderr, "qwen35_exl3: in_proj_b's %lld rows do not split over %d ranks\n", (long long)sh[0], g.world);
+            return RAD_E_UNSUPPORTED;
+        }
+        gc.b_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
     }
 
     /* Activation buffers */
@@ -239,7 +247,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The token table as the container holds it: the checkpoint's bf16 (embed_lookup, sharded by
      * vocabulary rows), or codebook-quantised under fwht128 (recipe: `token_embd.weight rtn table=<2^B
-     * values> group=128 scale=bf16 transform=fwht128 rule=search`) for embed_tq, which every rank reads whole. */
+     * values> group=128 scale=bf16 transform=fwht128 rule=search`) for embed_tq, which every rank reads whole
+     * (so it is declared at the full n_vocab_all, not the rank's vocab shard). */
     {
         RadEncoding te{};
         if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, "affine") &&
@@ -254,9 +263,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         char cdt[4];
         std::snprintf(cdt, sizeof cdt, "u%d", m.tok_bits);
         m.w_tok = decl_view(b, nm.f("token_embd.codes"), src, "codes", rad_dtype_parse(cdt),
-                            {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+                            {g.n_vocab_all, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         m.w_tok_scale = decl_view(b, nm.f("token_embd.scale"), src, "scale", RAD_BF16,
-                                  {g.n_vocab, g.n_embd / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+                                  {g.n_vocab_all, g.n_embd / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         m.w_tok_table = decl_view(b, nm.f("token_embd.table"), src, "table", RAD_F32,
                                   {1, (int64_t)1 << m.tok_bits}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     } else {
@@ -275,7 +284,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const rad_weight wt[3] = { m.w_tok, m.w_tok_scale, m.w_tok_table };
         m.op_embed = rw(b, RAD_OP(b, "embed_tq",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                       RAD_INT("n_vocab", g.n_vocab), RAD_INT("bits", m.tok_bits)),
+                                       RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("bits", m.tok_bits)),
                             wt, 3),
                         {}, {m.b_x});
     } else {
