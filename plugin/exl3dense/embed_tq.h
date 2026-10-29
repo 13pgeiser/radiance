@@ -44,6 +44,7 @@ typedef struct EmbedTqCall {
     int64_t         x_pitch;
     int64_t         M, n_embd, n_vocab;
     int             bits;
+    int             pad;               /* explicit, zeroed: replay compares the launch's argument bytes */
 } EmbedTqCall;
 
 const RadOpSchema* embed_tq_schema(void);
