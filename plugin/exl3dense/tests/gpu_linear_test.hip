@@ -495,7 +495,7 @@ void run_negative_cases() {
         Case c17 = make_case(128, 128, 17, 4, EXL3_CB_MUL1, 92);
         c17.cap = 17;
         std::vector<uint16_t> y17((size_t)(c17.M * c17.N));
-        check(launch(c17, y17, 0) == RAD_E_SHAPE, "decode band refuses a 17-row step");
+        check(launch(c17, y17, 0) == RAD_OK, "decode band serves a 17-row step (M is a capacity)");
     }
 
     RadTensor bad = t[EXL3DENSE_L_Y];
@@ -545,8 +545,8 @@ void run_negative_cases() {
 
     RadParam m3[5] = { { "M", RAD_P_INT, 3, 0, nullptr, 0 }, p[1], p[2], p[3], p[4] };
     a.p = m3;
-    check(exl3dense_linear_decode_launch(&a, nullptr) == RAD_E_SHAPE,
-          "a step with more rows than the band allows refused");
+    check(exl3dense_linear_decode_launch(&a, nullptr) == RAD_OK,
+          "a step with more rows than the band's capacity is served");
     a.p = p;
 
     RadParam n129[5] = { p[0], { "N", RAD_P_INT, 129, 0, nullptr, 0 }, p[2], p[3], p[4] };
@@ -711,6 +711,14 @@ int main(int argc, char** argv) {
     std::printf("device: %s (%s), LDS a block %zu B\n", prop.name, prop.gcnArchName,
                 (size_t)prop.sharedMemPerBlock);
 
+    if (argc == 2 && std::strcmp(argv[1], "--head16") == 0) {
+        /* the lm_head at a decode-sized step: N=248320 K=5120, 6 bit, 16 rows */
+        const Case c = make_case(248320, 5120, 16, 6, EXL3_CB_MUL1, 4711);
+        std::vector<uint16_t> y((size_t)(16 * 248320), 0xDEADu);
+        const int rc = launch(c, y);
+        std::printf("head N=248320 K=5120 k6 M=16: rc=%d\n", rc);
+        return rc == RAD_OK ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return run_bench();
     if (argc == 3 && std::strcmp(argv[1], "--case") == 0) return run_case_dir(argv[2]);
     if (argc != 2) {

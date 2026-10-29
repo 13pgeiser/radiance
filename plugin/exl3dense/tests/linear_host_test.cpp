@@ -654,8 +654,10 @@ void run_band_capacity_case() {
     }
     exl3dense_linear_ref_fini(inst);
 
-    /* A step with more rows than the band allows, or an output of another height, is still
-     * refused rather than written past. */
+    /* A step with more rows than the band's bound is SERVED: `M` is a capacity the core hands, not
+     * the row count, so a step above it is tiled by the grid (the KL mode's lm_head issues 17 rows
+     * in the M<=16 band, which is the serving run this case is named for). What is still refused is
+     * an output of another height: that is the write past the end. */
     std::vector<uint16_t> y_short((size_t)(rows * N));
     RadTensor bad[EXL3DENSE_L_N_OPD];
     std::memcpy(bad, t, sizeof t);
@@ -666,7 +668,8 @@ void run_band_capacity_case() {
     a.t = t;
     RadParam small[5] = { iparam("M", rows - 1), params[1], params[2], params[3], params[4] };
     a.p = small;
-    check(exl3dense_linear_args(&a, &call) == RAD_E_SHAPE, "capacity: rows > M refused");
+    check(exl3dense_linear_args(&a, &call) == RAD_OK && call.M == rows,
+          "capacity: rows above M served (M is a bound, the rows are the operands')");
     a.p = params;
 
     /* The prefill band's bound is larger; the same operands serve it. */
@@ -760,10 +763,11 @@ void run_rank3_case() {
     check(exl3dense_linear_args(&a, &call) == RAD_E_SHAPE, "a row narrower than K refused");
     a.t = big;
     std::memcpy(bad, big, sizeof big);
-    bad[EXL3DENSE_L_A].shape[0] = 4096;                  /* rows beyond the band's capacity */
+    bad[EXL3DENSE_L_A].shape[0] = 4096;    /* rows above the band's capacity: served, tiled */
     bad[EXL3DENSE_L_Y] = tensor2(y152.data(), RAD_BF16, 4096, N);
     a.t = bad;
-    check(exl3dense_linear_args(&a, &call) == RAD_E_SHAPE, "rows beyond the capacity refused");
+    check(exl3dense_linear_args(&a, &call) == RAD_OK && call.M == 4096,
+          "rows above the capacity served: the rows are the operands', the grid tiles them");
     a.t = big;
 }
 

@@ -1,9 +1,11 @@
 /* exl3dense_linear.hip -- the plugin-side launch adapters for exl3_dense.
  *
  * Two rows, two bands, one kernel: the decode band picks the smallest MT in {1,2,4,8,16} that holds
- * the pass's row count with one 128-row tile, the prefill band tiles the rows in 32s. Both validate
- * RadArgs through the same exl3dense_linear_args, so they refuse the same things. The weight is one
- * pointer per plane (codes, suh, svh), each read where the container stores it.
+ * the pass's row count, the prefill band tiles the rows in 32s. Both validate RadArgs through the
+ * same exl3dense_linear_args, so they refuse the same things. A row count above the decode band's
+ * tile is tiled too (grid.y), because the band's `M` is a capacity and not the row count: a step
+ * can issue more rows than the band's bound. The weight is one pointer per plane (codes, suh,
+ * svh), each read where the container stores it.
  */
 #include <hip/hip_runtime.h>
 
@@ -33,7 +35,9 @@ int exl3dense_linear_decode_launch(const RadArgs* a, RadStream stream) {
     Exl3LinearCall c{};
     const int rc = exl3dense_linear_args(a, &c);
     if (rc != RAD_OK) return rc;
-    if (c.M > EXL3DENSE_LINEAR_DECODE_M) return RAD_E_SHAPE;
+    /* No bound on the rows here: `M` is the band's capacity, the rows are the operands', and a
+     * step may carry more of them than the band's bound (see exl3dense_linear_args). The ladder's
+     * last step tiles them, so nothing above MT rows is refused. */
     hipStream_t s = (hipStream_t)stream;
     if (c.M <= 1)  return launch_tile<1>(c, s);
     if (c.M <= 2)  return launch_tile<2>(c, s);

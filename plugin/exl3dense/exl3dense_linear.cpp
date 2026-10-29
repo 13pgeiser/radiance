@@ -312,8 +312,12 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
 
     /* M is the band's upper bound (a capacity): the launch loops and writes by the operands'
      * extents, which is what a banded op is handed at issue (core/runtime/issue.cpp: the geometry
-     * is the frozen band geometry, the row count lives in the tensors). */
-    const int64_t M_cap = rad_args_geti_or(a, "M", 0);
+     * is the frozen band geometry, the row count lives in the tensors). It is NOT an upper bound
+     * on the rows: a step may carry more of them than the band's bound, because the band is chosen
+     * at the op's issued count and the operands are narrowed on their own (the KL mode's lm_head
+     * scores a row a prompt position plus a row a sequence, so a 16-token step issues 17 rows in
+     * the M<=16 band). The extents are the truth (rad_abi.h RAD_PROLE_CAPACITY), so `M` is read
+     * and not compared against. */
     const int64_t N = rad_args_geti_or(a, "N", 0);
     const int64_t K = rad_args_geti_or(a, "K", 0);
     const char* dts = rad_args_gets_or(a, "dtype", nullptr);
@@ -321,13 +325,11 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
     const int cb = exl3_codebook_from_name(rad_args_gets_or(a, "codebook", nullptr));
     if (bits < 0) return RAD_E_DTYPE;
     if (cb < 0) return RAD_E_INVAL;
-    if (M_cap <= 0 || N <= 0 || K <= 0 || N % 128 || K % 128) return RAD_E_SHAPE;
+    if (N <= 0 || K <= 0 || N % 128 || K % 128) return RAD_E_SHAPE;
     /* Fail closed before any extent product or byte count can wrap: the parameters are caller
      * metadata, and a bogus maximum must not become a short row or a small grid. */
     if (N > INT64_MAX / K || K > INT64_MAX / bits) return RAD_E_SHAPE;
-    if (M_cap > (int64_t)65535 * EXL3DENSE_LINEAR_PREFILL_M || N / 128 > 65535 ||
-        K / 128 > 0x7FFFFFFF)
-        return RAD_E_SHAPE;
+    if (N / 128 > 65535 || K / 128 > 0x7FFFFFFF) return RAD_E_SHAPE;
 
     const RadTensor* at    = rad_arg_in(a, EXL3DENSE_L_A);
     const RadTensor* codes = rad_arg_in(a, EXL3DENSE_L_CODES);
@@ -361,7 +363,9 @@ int exl3dense_linear_args(const RadArgs* a, Exl3LinearCall* out) {
     if (at->rank < 2) return RAD_E_SHAPE;
     const int64_t M = (int64_t)at->shape[0];       /* this step's rows, not the capacity */
     const int64_t a_pitch = at->stride[0];         /* one row of the activation */
-    if (M <= 0 || M > M_cap) return RAD_E_SHAPE;
+    /* The rows are the operands' (above), so this is the grid's bound, not the band's: the finest
+     * tile a row launches is one row, and launch_tile refuses the tiles past 65535 itself. */
+    if (M <= 0 || M > (int64_t)65535 * EXL3DENSE_LINEAR_PREFILL_M) return RAD_E_SHAPE;
     if (at->stride[at->rank - 1] != 1) return RAD_E_STRIDE;
     if (a_pitch < K) return RAD_E_SHAPE;
     if (!rad_ptr_aligned(at->data, 2)) return RAD_E_ALIGN;

@@ -316,24 +316,38 @@ extern "C" int exl3dense_wmma_launch(const RadArgs* a, RadStream stream) {
     const int rc = exl3dense_linear_args(a, &c);
     if (rc != RAD_OK) return rc;
     if (c.bits < 2 || c.bits > 7 || c.codebook != EXL3_CB_MUL1) return RAD_E_DTYPE;
-    const int64_t need = c.M * c.K * 2;
-    if (!a->scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
+    /* `M` is the band's CAPACITY (RAD_PROLE_CAPACITY), which the scratch was sized for; the rows are
+     * the operands' and may exceed it (the KL mode's lm_head issues a row a prompt position plus a
+     * row a sequence). The rotated activations of one pass fit the scratch, so a larger step is
+     * served in passes of as many rows as it holds. */
+    const int64_t pass_rows = a->scratch ? a->scratch_bytes / (c.K * 2) : 0;
+    if (pass_rows < 1) return RAD_E_SCRATCH;
     hipStream_t s = (hipStream_t)stream;
     unsigned short* xr = (unsigned short*)a->scratch;
-
-    hipLaunchKernelGGL(wmma_prep_kernel, dim3((unsigned)(c.K / 128), (unsigned)c.M), dim3(128), 0, s,
-                       (const unsigned short*)c.a, c.a_dtype == RAD_BF16 ? 1 : 0, (long long)c.a_pitch,
-                       c.suh, xr, (long long)c.K);
-    if (hipPeekAtLastError() != hipSuccess) return RAD_E_DEVICE;
-
     constexpr int MTX = EXL3DENSE_WMMA_MTX;
-    switch (c.bits) {
-    case 2: return launch_gemm<2, MTX>(c, xr, s);
-    case 3: return launch_gemm<3, MTX>(c, xr, s);
-    case 4: return launch_gemm<4, MTX>(c, xr, s);
-    case 5: return launch_gemm<5, MTX>(c, xr, s);
-    case 6: return launch_gemm<6, MTX>(c, xr, s);
-    case 7: return launch_gemm<7, MTX>(c, xr, s);
-    default: return RAD_E_DTYPE;
+
+    for (int64_t m0 = 0; m0 < c.M; m0 += pass_rows) {
+        Exl3LinearCall p = c;
+        p.M = c.M - m0 < pass_rows ? c.M - m0 : pass_rows;
+        p.a = (const unsigned short*)c.a + m0 * c.a_pitch;
+        p.y = c.y_f32 ? (uint16_t*)((float*)c.y + m0 * c.y_pitch) : c.y + m0 * c.y_pitch;
+
+        hipLaunchKernelGGL(wmma_prep_kernel, dim3((unsigned)(p.K / 128), (unsigned)p.M), dim3(128), 0, s,
+                           (const unsigned short*)p.a, p.a_dtype == RAD_BF16 ? 1 : 0, (long long)p.a_pitch,
+                           p.suh, xr, (long long)p.K);
+        if (hipPeekAtLastError() != hipSuccess) return RAD_E_DEVICE;
+
+        int r = RAD_E_DTYPE;
+        switch (p.bits) {
+        case 2: r = launch_gemm<2, MTX>(p, xr, s); break;
+        case 3: r = launch_gemm<3, MTX>(p, xr, s); break;
+        case 4: r = launch_gemm<4, MTX>(p, xr, s); break;
+        case 5: r = launch_gemm<5, MTX>(p, xr, s); break;
+        case 6: r = launch_gemm<6, MTX>(p, xr, s); break;
+        case 7: r = launch_gemm<7, MTX>(p, xr, s); break;
+        default: break;
+        }
+        if (r != RAD_OK) return r;
     }
+    return RAD_OK;
 }
