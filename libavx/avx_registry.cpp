@@ -140,8 +140,9 @@ static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
 static const RadParamSpec pMlaAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("heads"),
     P_INT("blocks"), P_INT("block_size"), P_F64("scale"), P_STR("dtype") };
 static const RadParamSpec pMlaProject[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
-    P_INT("latent_dim"), P_STR("mode"), P_STR("dtype") };
+    P_INT("latent_dim"), P_STR("mode"), P_STR("dtype"), P_INTO("pitch"), P_INTO("split") };
 static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"), OUT("out") };
+static const RadOperandSpec oMlaProject[] = { OPD("a"), WGT("b"), OUT("y"), WGT_O("b2") };
 static const RadParamSpec pDsaScore[] = { P_INT("M"), P_INT("n"), P_INT("heads"),
     P_INT("blocks"), P_INT("seqs"), P_STR("dtype"), P_INTO("row_part") };
 static const RadOperandSpec oDsaScore[] = { OPD("q"), OPD("q_scale"), OPD("gate"), OPD("k"),
@@ -149,7 +150,7 @@ static const RadOperandSpec oDsaScore[] = { OPD("q"), OPD("q_scale"), OPD("gate"
 static const RadOperandSpec oDsaPool[] = { OPD("kg"), WGT("ape"), OUT("q"), OUT("scale"),
     OPD_O("page"), INOUT_O("cache") };
 static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-    P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
+    P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadOperandSpec oRouterSigmoid[] = { OPD("logits"), WGT("bias"), OUT("ids"), OUT("weights") };
 static const RadParamSpec pMnD[]      = { P_INT("M"), P_INT("n"), P_STR("dtype") };
 /* `add`'s `div` divides the rounded sum (libref's pAdd). */
@@ -994,8 +995,9 @@ static const RadOpSchema kSchemas[] = {
   "again." },
 { "mla_attn", ARR(pMlaAttn), ARR(oMlaAttn),
   "Softmax over selected latent vectors used as both key and value; per-query page tables and visible lengths." },
-{ "mla_project", ARR(pMlaProject), ARR(oGemm),
-  "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
+{ "mla_project", ARR(pMlaProject), ARR(oMlaProject),
+  "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 "
+  "matrix; with `split` the K and V halves arrive as two [head*dim, latent] weights." },
 { "dsa_score", ARR(pDsaScore), ARR(oDsaScore),
   "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid history is -inf." },
 { "gemm_nt_f32", ARR(pGemm), ARR(oGemm),

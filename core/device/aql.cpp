@@ -163,8 +163,8 @@ struct KernelRec {
     uint32_t    private_size = 0;
     uint16_t    n_explicit = 0;
     std::vector<uint32_t> ex_off, ex_size;
-    int32_t     hid[16];                      /* offset of each Hidden kind, or -1 */
-    uint8_t     hid_size[16];
+    int32_t     hid[20];                      /* offset of each Hidden kind, or -1 */
+    uint8_t     hid_size[20];
     std::string name;
     /* A chained form (RadKernelChainFn): its name carries "r4dchain". Only such a kernel gets a
      * chain record and may lose its barrier bit; a row's other kernels keep the bit. */
@@ -538,7 +538,7 @@ KernelRec* resolve(Func* fn, int ord) {
         fn->err[ord] = "it uses a dynamic stack, which the AQL backend does not size";
         return nullptr;
     }
-    for (int h = 0; h < 16; ++h) { k->hid[h] = -1; k->hid_size[h] = 0; }
+    for (int h = 0; h < 20; ++h) { k->hid[h] = -1; k->hid_size[h] = 0; }
     for (const KernelArg& a : meta->args) {
         if (a.hidden == Hidden::None) {
             k->ex_off.push_back(a.offset);

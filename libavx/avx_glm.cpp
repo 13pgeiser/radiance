@@ -85,8 +85,10 @@ AVX_KERNEL(router_sigmoid_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
+    const int64_t ng = p_int(a, "n_group", 0), tkg = p_int(a, "topk_group", 0);
     const float factor = p_f32(a, "route_scale", 0);
     if (ne < 1 || ne > 512 || k < 1 || k > ne || !std::isfinite(factor) || factor <= 0 ||
+        (ng < 0 || (ng > 0 && (ng >= ne || ne % ng != 0 || ne / ng > 32 || tkg < 1 || tkg > ng))) ||
         lg.rank != 2 || lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 ||
         bias.shape[0] != ne || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 ||
         !matrix(ids, lg.shape[0], k) || !matrix(w, lg.shape[0], k) || !lg.data || !bias.data)
@@ -97,6 +99,28 @@ AVX_KERNEL(router_sigmoid_topk) {
         for (int64_t e = 0; e < ne; ++e) {
             prob[e] = 1.0f / (1.0f + std::exp(-ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg))));
             ranked[e] = prob[e] + ldt(&bias, e * laststride(&bias));
+        }
+        /* The noaux_tc group limit: the top `topk_group` groups by the sum of their two best
+         * corrected scores stay, the rest are masked out before the top-k. */
+        if (ng > 0) {
+            const int64_t per = ne / ng;
+            float gsc[32];
+            for (int64_t g = 0; g < ng; ++g) {
+                float b1 = -INFINITY, b2 = -INFINITY;
+                for (int64_t e = g * per; e < (g + 1) * per; ++e) {
+                    if (ranked[e] > b1) { b2 = b1; b1 = ranked[e]; }
+                    else if (ranked[e] > b2) b2 = ranked[e];
+                }
+                gsc[g] = b1 + b2;
+            }
+            for (int64_t j = 0; j < tkg; ++j) {
+                int best = -1;
+                for (int64_t g = 0; g < ng; ++g)
+                    if (gsc[g] > -INFINITY && (best < 0 || gsc[g] > gsc[best])) best = (int)g;
+                gsc[best] = -INFINITY;
+            }
+            for (int64_t e = 0; e < ne; ++e)
+                if (gsc[e / per] != -INFINITY) ranked[e] = -INFINITY;
         }
         float total = 0;
         for (int64_t j = 0; j < k; ++j) {

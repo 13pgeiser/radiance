@@ -70,14 +70,101 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
     if (lane < R && r0 + lane < m.rows)
         y[(long)(r0 + lane) * m.yr + head * m.yh + col] = f32_to_bf16(mine);
 }
+/* The split stacks: the released k_b / v_b as two head-major [h*d, l] matrices (the 3-D
+ * checkpoint form's 2-D release), one operand each.
+ *
+ *   absorb: y[r, head, c] = sum_{j<d} x[r, head, j] * w[head*d + j, c]     c < l
+ *   expand: y[r, head, c] = sum_{j<l} x[r, head, j] * wv[head*d + c, j]    c < d
+ *
+ * x's head pitch comes from its strides (the pitched query read at the nope half), y's from its
+ * own. One block per (row, head); the x slice lives in LDS. */
+struct SplitMeta {
+    long xs, xh, ys, yh;
+    int rows, heads;
+};
+__global__ __launch_bounds__(128) void mla_split_absorb(const uint16_t* __restrict__ x,
+                                                        const uint16_t* __restrict__ w,
+                                                        uint16_t* __restrict__ y, SplitMeta m) {
+    const int head = blockIdx.x % m.heads, r = blockIdx.x / m.heads, t = threadIdx.x;
+    __shared__ float xs[128];
+    const uint16_t* xp = x + (long)r * m.xs + (long)head * m.xh;
+    xs[t] = bf16_to_f32(xp[t]);
+    __syncthreads();
+    const uint16_t* wp = w + (long)head * 128 * 512;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int c = t + q * 128;
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 128; ++j) s += xs[j] * bf16_to_f32(wp[(long)j * 512 + c]);
+        y[(long)r * m.ys + (long)head * m.yh + c] = f32_to_bf16(s);
+    }
+}
+__global__ __launch_bounds__(128) void mla_split_expand(const uint16_t* __restrict__ x,
+                                                        const uint16_t* __restrict__ wv,
+                                                        uint16_t* __restrict__ y, SplitMeta m) {
+    const int head = blockIdx.x % m.heads, r = blockIdx.x / m.heads, t = threadIdx.x;
+    __shared__ float xs[512];
+    const uint16_t* xp = x + (long)r * m.xs + (long)head * m.xh;
+#pragma unroll
+    for (int j = t; j < 512; j += 128) xs[j] = bf16_to_f32(xp[j]);
+    __syncthreads();
+    const uint16_t* wp = wv + (long)head * 128 * 512;
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < 512; ++j) s += xs[j] * bf16_to_f32(wp[(long)t * 512 + j]);
+    y[(long)r * m.ys + (long)head * m.yh + t] = f32_to_bf16(s);
+}
 int project_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     RadTensor x = a->t[0], y = a->t[2];
     const auto& w = a->t[1];
+    static const RadTensor kEmpty{};
+    const RadTensor& wv = a->n_t > 3 ? a->t[3] : kEmpty;
     const char* mode = r4d_gets(a, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
     const long h = r4d_geti_or(a, "heads", 0);
+    const int split = r4d_geti_or(a, "split", 0);
+    /* The split form: a present fourth operand (the V stack). The shared-matrix form has none. */
+    if (wv.data && wv.rank > 0) {
+        if (!split || h < 1 || h > 64 || r4d_geti_or(a, "head_dim", 0) != 128 ||
+            r4d_geti_or(a, "latent_dim", 0) != 512)
+            return RAD_E_UNSUPPORTED;
+        const long pitch = r4d_geti_or(a, "pitch", 0);
+        auto split_view = [&](RadTensor& t, long width, long stride) {
+            if (t.rank == 2 && t.shape[1] == h * stride) {
+                t.rank = 3;
+                t.shape[1] = h;
+                t.shape[2] = width;
+                t.stride[2] = 1;
+                t.stride[1] = stride;
+            }
+        };
+        split_view(x, absorb ? 128 : 512, absorb ? (pitch > 0 ? pitch : 128) : 512);
+        split_view(y, absorb ? 512 : 128, absorb ? 512 : 128);
+        if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || wv.dtype != RAD_BF16 ||
+            y.dtype != RAD_BF16)
+            return RAD_E_DTYPE;
+        if (!x.data || !w.data || !wv.data || !y.data) return RAD_E_INVAL;
+        if ((!absorb && !expand) || x.rank != 3 || y.rank != 3 || w.rank != 2 || wv.rank != 2 ||
+            x.shape[0] < 1 || x.shape[0] > 65535 || x.shape[1] != h ||
+            x.shape[2] != (absorb ? 128 : 512) || y.shape[0] != x.shape[0] || y.shape[1] != h ||
+            y.shape[2] != (absorb ? 512 : 128) || w.shape[0] != h * 128 || w.shape[1] != 512 ||
+            wv.shape[0] != h * 128 || wv.shape[1] != 512 || x.stride[2] != 1 || w.stride[1] != 1 ||
+            wv.stride[1] != 1 || y.stride[2] != 1 || x.stride[1] < 128 || y.stride[1] < 128 ||
+            w.stride[0] < 512 || wv.stride[0] < 512)
+            return RAD_E_SHAPE;
+        const SplitMeta m{ x.stride[0], x.stride[1], y.stride[0], y.stride[1],
+                           (int)x.shape[0], (int)h };
+        const dim3 grid((unsigned)x.shape[0] * (unsigned)h);
+        return absorb ? R4D_EMIT(stream, mla_split_absorb, grid, dim3(128), 0,
+                                 (const uint16_t*)x.data, (const uint16_t*)w.data,
+                                 (uint16_t*)y.data, m)
+                      : R4D_EMIT(stream, mla_split_expand, grid, dim3(128), 0,
+                                 (const uint16_t*)x.data, (const uint16_t*)wv.data,
+                                 (uint16_t*)y.data, m);
+    }
     auto heads_view = [&](RadTensor& t, long width) {
         if (h > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
@@ -907,4 +994,96 @@ extern "C" void r4d_mla_matrix_stats(unsigned long long* out) {
     (void)hipDeviceSynchronize();
     read_stats(v, true);
     if (out) std::memcpy(out, v, sizeof v);
+}
+
+/* ==================================================================== mla_full_attn
+ * The unselected paged latent attention: the row attends its own visible history in order,
+ * the score the latent dot plus the rotated-key dot. One block per row and head, 256 threads;
+ * each thread owns two latent columns (and one rope lane for the first 64), the score a block
+ * reduce. The first pass, so no history tiling: a long context is as slow as it reads. */
+struct MetaFull {
+    long qlr, qlh, qrr, qrh, kp, kt, tpr, tpc, cup, ctp, opr, oph;
+    int rows, heads, seqs, bs;
+    float scale;
+};
+__global__ void __launch_bounds__(256) mla_full_rows(const uint16_t* ql, const uint16_t* qr,
+                                                     const uint16_t* kv, const int* table,
+                                                     const int* cu, const int* ctx, uint16_t* out,
+                                                     MetaFull m) {
+    const int r = blockIdx.x, head = blockIdx.y, tid = threadIdx.x;
+    int s = 0;
+    while (s + 1 < m.seqs && r >= cu[(s + 1) * m.cup]) ++s;
+    const int visible = min(ctx[s * m.ctp] + (r - cu[s * m.cup]) + 1, INT_MAX);
+    const long qb = (long)r * m.qlr + (long)head * m.qlh,
+               rb = (long)r * m.qrr + (long)head * m.qrh;
+    const float qa = bf16_to_f32(ql[qb + 2 * tid]), qb2 = bf16_to_f32(ql[qb + 2 * tid + 1]),
+                rq = tid < 64 ? bf16_to_f32(qr[rb + tid]) : 0.f;
+    float mx = -INFINITY, den = 0.f, va = 0.f, vb = 0.f;
+    __shared__ float red[8];
+    for (int j = 0; j < visible; ++j) {
+        const int page = table[(long)s * m.tpr + (j / m.bs) * m.tpc];
+        const uint16_t* k = kv + (long)page * m.kp + (j % m.bs) * m.kt;
+        const float ca = bf16_to_f32(k[2 * tid]), cb = bf16_to_f32(k[2 * tid + 1]),
+                    rc = tid < 64 ? bf16_to_f32(k[512 + tid]) : 0.f;
+        float sc = qa * ca + qb2 * cb + rq * rc;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sc += __shfl_down_sync(0xffffffffull, sc, o);
+        if ((tid & 31) == 0) red[tid >> 5] = sc;
+        __syncthreads();
+        /* All lanes shuffle, eight-lane wide, so the exchange is uniform; only lane 0 publishes. */
+        float t = red[tid & 7];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffull, t, o, 8);
+        if (tid == 0) red[0] = t * m.scale;
+        __syncthreads();
+        const float scb = red[0];
+        const float nm = fmaxf(mx, scb);
+        const float alpha = expf(mx - nm), beta = expf(scb - nm);
+        va = va * alpha + beta * ca;
+        vb = vb * alpha + beta * cb;
+        den = den * alpha + beta;
+        mx = nm;
+        __syncthreads();
+    }
+    if (den > 0.f) {
+        const long ob = (long)r * m.opr + (long)head * m.oph;
+        out[ob + 2 * tid] = f32_to_bf16(va / den);
+        out[ob + 2 * tid + 1] = f32_to_bf16(vb / den);
+    }
+}
+extern "C" int r4d_rad_mla_full_attn(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    const auto &ql = a->t[0], &qr = a->t[1], &kv = a->t[2], &table = a->t[3], &cu = a->t[4],
+              &ctx = a->t[5], &o = a->t[6];
+    if (ql.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != RAD_BF16 ||
+        o.dtype != RAD_BF16 || table.dtype != RAD_I32 || cu.dtype != RAD_I32 ||
+        ctx.dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    for (int i = 0; i < 7; ++i)
+        if (!a->t[i].data) return RAD_E_INVAL;
+    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
+    const float scale = (float)r4d_getf(a, "scale", 0);
+    if (r4d_geti_or(a, "latent_dim", 0) != 512 || r4d_geti_or(a, "rope_dim", 0) != 64 ||
+        heads < 1 || heads > 64 || bs != 4 || !std::isfinite(scale) || scale <= 0 ||
+        ql.rank != 3 || ql.shape[0] < 1 || ql.shape[0] > 65535 || ql.shape[1] != heads ||
+        ql.shape[2] != 512 || ql.stride[2] != 1 || qr.rank != 3 || qr.shape[0] != ql.shape[0] ||
+        qr.shape[1] != heads || qr.shape[2] != 64 || qr.stride[2] != 1 || kv.rank != 4 ||
+        kv.shape[0] < 1 || kv.shape[0] > INT_MAX || kv.shape[1] != 1 || kv.shape[2] != bs ||
+        /* The token row is the 576 latent, either as its own pool row or as the k half of a
+         * standard 2 x 576 GQA row the store wrote both halves into (the v half stays dead). */
+        (kv.shape[3] != 576 && kv.shape[3] != 2 * 576) || kv.stride[3] != 1 || kv.stride[2] < 576 ||
+        kv.stride[0] < bs * kv.stride[2] || table.rank != 2 || table.shape[0] < 1 ||
+        table.stride[1] < 1 || cu.rank != 1 || cu.shape[0] < 2 || ctx.rank != 1 ||
+        ctx.shape[0] != cu.shape[0] - 1 || o.rank != 3 || o.shape[0] != ql.shape[0] ||
+        o.shape[1] != heads || o.shape[2] != 512 || o.stride[2] != 1 ||
+        o.stride[1] < 512 || o.stride[0] < heads * o.stride[1])
+        return RAD_E_SHAPE;
+    MetaFull m{ ql.stride[0],  ql.stride[1],  qr.stride[0],  qr.stride[1],
+                kv.stride[0],  kv.stride[2],  table.stride[0], table.stride[1],
+                cu.stride[0],  ctx.stride[0], o.stride[0],  o.stride[1],
+                (int)ql.shape[0], (int)heads, (int)ctx.shape[0], (int)bs, scale };
+    return R4D_EMIT(stream, mla_full_rows, dim3(m.rows, (unsigned)m.heads), dim3(256), 0,
+                    (const uint16_t*)ql.data, (const uint16_t*)qr.data,
+                    (const uint16_t*)kv.data, (const int*)table.data, (const int*)cu.data,
+                    (const int*)ctx.data, (uint16_t*)o.data, m);
 }

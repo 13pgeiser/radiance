@@ -28,6 +28,9 @@ enum class Hidden : uint8_t {
     GlobalOffsetX, GlobalOffsetY, GlobalOffsetZ,
     GridDims,
     DynamicLds,
+    HostCallBuffer, /* hidden_hostcall_buffer: the LLVM 24 code objects' hostcall slot. A kernel
+                     * that does not call the hostcall builtin never reads it, so the backend
+                     * leaves it zeroed; it must be recognised or the whole kernel is refused. */
     Unsupported,    /* anything else: a kernel that wants it is refused by name */
 };
 

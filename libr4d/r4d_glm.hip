@@ -140,12 +140,17 @@ __device__ __forceinline__ unsigned long long router_wave_max(unsigned long long
     return b;
 }
 // One row in one wave, from any grid: the standalone select and the fused one below run this. A
-// lane below `k` returns its slot's expert as written to `ids`.
+// lane below `k` returns its slot's expert as written to `ids`. With `ng` set, the selection is
+// group-limited: the `tkg` of `ng` groups whose two highest corrected ranks sum largest keep
+// their experts; a window merge of the lanes' first-slot ranks leaves each group's pair in lane
+// g * per, and every lane then makes the identical group decision and drops the keys of the
+// losing groups before the rounds below.
 template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
                                                   float* weights, long lp, long bp, long ip,
                                                   long wp, int r, int ne, int k, int norm,
-                                                  float factor, int lane) {
+                                                  float factor, int lane, int ng, int per,
+                                                  int tkg) {
     float p[OWN];
     unsigned long long key[OWN];
 #pragma unroll
@@ -153,6 +158,57 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         p[i] = 1.0f / (1.0f + expf(-logits[(long)r * lp + s]));
         key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
+    }
+    if (ng) {
+        /* A group's experts are the lanes' chunk per / 32 apart: per 32, group g is every lane's
+         * chunk g; per 16, group g is the half-wave g & 1's chunk g >> 1. A window merge of the
+         * lanes' corrected ranks therefore leaves each group's two highest in every lane of its
+         * window, and the other window's sums come over by shuffle. Every lane then makes the
+         * same group decision and drops the keys of the losing groups. */
+        const int q = per == 16 ? (lane >> 4) : 0;
+        float mb1[OWN], mb2[OWN];
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const int e = lane + 32 * i;
+            mb1[i] = e < ne ? p[i] + bias[(long)e * bp] : -INFINITY;
+            mb2[i] = -INFINITY;
+        }
+        for (int off = per / 2; off >= 1; off >>= 1) {
+#pragma unroll
+            for (int i = 0; i < OWN; ++i) {
+                const float o1 = __shfl_xor(mb1[i], off, 32), o2 = __shfl_xor(mb2[i], off, 32);
+                const float n1 = fmaxf(mb1[i], o1);
+                mb2[i] = fmaxf(fminf(mb1[i], o1), fmaxf(mb2[i], o2));
+                mb1[i] = n1;
+            }
+        }
+        float gsc[32];
+#pragma unroll
+        for (int g = 0; g < 32; ++g) {
+            if (g >= ng)
+                gsc[g] = -INFINITY;
+            else if (per == 32)
+                gsc[g] = mb1[g] + mb2[g];
+            else if ((g & 1) == q)
+                gsc[g] = mb1[g >> 1] + mb2[g >> 1];
+            else
+                gsc[g] = __shfl(mb1[g >> 1], (1 - q) * 16, 32) +
+                         __shfl(mb2[g >> 1], (1 - q) * 16, 32);
+        }
+        unsigned mask = 0;
+        for (int j = 0; j < tkg; ++j) {
+            int best = 0;
+#pragma unroll
+            for (int g = 1; g < 32; ++g)
+                if (g < ng && gsc[g] > gsc[best]) best = g;
+            mask |= 1u << best;
+            gsc[best] = -INFINITY;
+        }
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const int e = lane + 32 * i;
+            if (e < ne && !(mask & (1u << (e / per)))) key[i] = 0ull;
+        }
     }
     unsigned long long below = ~0ull, mine = 0;
     for (int j = 0; j < k; ++j) {
@@ -187,11 +243,11 @@ template <int OWN>
 __global__ void __launch_bounds__(128)
     router_sigmoid_wave_kernel(const float* logits, const float* bias, int* ids, float* weights,
                                long lp, long bp, long ip, long wp, int m, int ne, int k, int norm,
-                               float factor) {
+                               float factor, int ng, int per, int tkg) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= m) return;
     (void)router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k, norm,
-                                  factor, lane);
+                                  factor, lane, ng, per, tkg);
 }
 // router_sigmoid_topk, then moe_scatter over its ids, then the `fill` of an ungated shared arm's
 // gate with 1, in one workgroup. Rows wrap over the NW waves; each leaves its slots in the sort's
@@ -204,13 +260,13 @@ __global__ void __launch_bounds__(NW * 32)
                                   int32_t* sorted, int32_t* off, int32_t* cnt, uint16_t* gate,
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp, int m,
                                   int ne, int n_local, int k, int norm, float factor, int base,
-                                  r4d_moesort::Protect prot) {
+                                  int ng, int per, int tkg, r4d_moesort::Protect prot) {
     __shared__ r4d_moesort::ScatterLds<NW> sl;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
     for (int r = wave; r < m; r += (int)NW) {
         const int e = router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k,
-                                              norm, factor, lane) -
+                                              norm, factor, lane, ng, per, tkg) -
                       base;
         if (lane < k)
             sl.e[r * k + lane] =
@@ -237,16 +293,21 @@ int router_body(const RadArgs* a, RadStream stream) {
         bias.stride[0] < 1)
         return RAD_E_SHAPE;
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const int ng = (int)r4d_geti_or(a, "n_group", 0), tkg = (int)r4d_geti_or(a, "topk_group", 0);
+    const int per = ng ? (int)(ne / ng) : 0;
+    /* The window merge is a power-of-two lane span; the group-limited form serves the standard
+     * groupings (8 or 4 groups of the common expert counts) and refuses the rest. */
+    if (ng && (per != 16 && per != 32) || (ng && (tkg < 1 || tkg > ng))) return RAD_E_UNSUPPORTED;
     const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
     if (ne <= 9 * 32)
         return R4D_EMIT(stream, router_sigmoid_wave_kernel<9>, grid, dim3(128), 0,
                         (const float*)lg.data, (const float*)bias.data, (int*)ids.data,
                         (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0],
-                        (int)lg.shape[0], (int)ne, (int)k, norm, factor);
+                        (int)lg.shape[0], (int)ne, (int)k, norm, factor, ng, per, tkg);
     return R4D_EMIT(stream, router_sigmoid_wave_kernel<16>, grid, dim3(128), 0,
                     (const float*)lg.data, (const float*)bias.data, (int*)ids.data, (float*)w.data,
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
-                    (int)ne, (int)k, norm, factor);
+                    (int)ne, (int)k, norm, factor, ng, per, tkg);
 }
 /* Operands: router_sigmoid_topk's four, moe_scatter's three outputs, then the optional gate and the
  * optional inverse. The sort is the single-workgroup form, so M * top_k must fit it; a larger pass
@@ -286,6 +347,9 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
     const int prc = r4d_moesort::protect_of(a, nl, &prot);
     if (prc != RAD_OK) return prc;
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const int ng = (int)r4d_geti_or(a, "n_group", 0), tkg = (int)r4d_geti_or(a, "topk_group", 0);
+    const int per = ng ? (int)(ne / ng) : 0;
+    if (ng && (per != 16 && per != 32) || (ng && (tkg < 1 || tkg > ng))) return RAD_E_UNSUPPORTED;
     // A wave a row up to 32 rows, as router_topk_scatter: the rows a wave serves run back to back.
     const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
 #define R4D_RSS_I(OWN, NW, INV)                                                                    \
@@ -295,7 +359,7 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
                     (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,        \
                     inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
                     ids.stride[0], w.stride[0], (long)gp, (int)m, (int)ne, (int)nl, (int)k, norm,  \
-                    factor, (int)base, prot)
+                    factor, (int)base, ng, per, tkg, prot)
 #define R4D_RSS(OWN, NW)                                                                           \
     do {                                                                                           \
         if (inv) R4D_RSS_I(OWN, NW, true);                                                         \

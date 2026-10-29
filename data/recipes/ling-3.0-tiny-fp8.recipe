@@ -1,0 +1,31 @@
+# Ling-3.0-tiny from the HuggingFace bf16 safetensors: every large linear in block-scaled FP8
+# (fp8_e4m3 codes with a bf16 scale per 128x128 tile, the DeepSeek-style form the engine serves
+# at fp8a8, ~4.6 GiB over 24 layers). The quantised set mirrors inclusionAI/Ling-3.0-tiny-fp8:
+# the KDA projections (q|k|v fused, f, g, o), the MLA output dense, the layer-0 dense FFN, all
+# 8832 routed experts and the shared experts. The names are the container's declared names: the
+# plugin fuses each expert's gate and up at conversion.
+# Kept bf16, as in the release: the KDA beta projection (16 rows), the MLA's q_a / q_b / kv_a /
+# kv_b / g_proj, the conv1d weights, the embedding, the lm_head and the router.
+blk.*.kda_qkv.weight            rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.kda_f.weight              rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.kda_g.weight              rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.kda_o.weight              rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.mla_dense.weight          rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_gate_up.weight        rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_down.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_gate_up_exps.*.weight rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_down_exps.*.weight    rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_gate_up_shexp.weight  rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_down_shexp.weight     rtn codes=fp8_e4m3 block=128x128 scale=bf16
+# The shared blocks declare their gains and router correction as f32 (A_log and dt_bias ship
+# f32; the checkpoint's bf16 norms would widen at load, and a widened plane cannot sit in a
+# group the planner keeps in the container's mapping). A few kilobytes, cast to the form the
+# engine reads.
+blk.*.attn_norm.weight          cast dtype=f32
+blk.*.mla_qa_norm.weight        cast dtype=f32
+blk.*.mla_kva_norm.weight       cast dtype=f32
+blk.*.ffn_norm.weight           cast dtype=f32
+blk.*.ssm_norm.weight           cast dtype=f32
+blk.*.glm_router.weight         cast dtype=f32
+blk.*.glm_router.correction     cast dtype=f32
+output_norm.weight              cast dtype=f32

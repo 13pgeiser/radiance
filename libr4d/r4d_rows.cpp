@@ -800,6 +800,13 @@ static const RadOperandSpec oGemmNt[] = {
     { "b", RAD_OPD_WEIGHT, 0 },
     { "y", RAD_OPD_OUT,    0 },
 };
+/* The split form's V stack, absent in the shared-matrix form. */
+static const RadOperandSpec oMlaProject[] = {
+    { "a",  RAD_OPD_IN,     0 },
+    { "b",  RAD_OPD_WEIGHT, 0 },
+    { "y",  RAD_OPD_OUT,    0 },
+    { "b2", RAD_OPD_WEIGHT, 1 },
+};
 
 /* `add_rmsnorm` is `add` (x += a) followed by `rmsnorm` of the x it wrote (docs/OPS.md). */
 static const RadParamSpec pAddRmsNorm[] = {
@@ -1858,12 +1865,32 @@ static const RadParamSpec pMlaAttn[] = { P_INT("M"),      P_INT("latent_dim"), P
                                          P_INT("blocks"), P_INT("block_size"), P_F64("scale"),
                                          P_STR("dtype") };
 static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
-                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype") };
+                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+                                             P_INTO("pitch"), P_INTO("split") };
+static const RadParamSpec pHeadSlice[] = { P_INT("M"), P_INT("heads"), P_INT("pitch"),
+                                           P_INT("offset"), P_INT("width"), P_STR("dtype") };
+static const RadParamSpec pAttnGate[] = { P_INT("M"), P_INT("heads"), P_INT("width"), P_STR("dtype") };
 static const RadOperandSpec oMlaAttn[] = { { "q", RAD_OPD_IN, 0 },
                                            { "kv", RAD_OPD_IN, 0 },
                                            { "bt", RAD_OPD_IN, 0 },
                                            { "length", RAD_OPD_IN, 0 },
                                            { "out", RAD_OPD_OUT, 0 } };
+static const RadOperandSpec oHeadSlice[] = {
+    { "x", RAD_OPD_IN,  0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oAttnGate[] = {
+    { "x", RAD_OPD_IN,  0 },
+    { "g", RAD_OPD_IN,  0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pMlaFullAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("rope_dim"),
+                                             P_INT("heads"), P_INT("block_size"), P_INT("seqs"),
+                                             P_F64("scale"), P_STR("dtype") };
+static const RadOperandSpec oMlaFullAttn[] = { { "ql", RAD_OPD_IN, 0 },  { "qrot", RAD_OPD_IN, 0 },
+                                               { "kv", RAD_OPD_IN, 0 },  { "table", RAD_OPD_IN, 0 },
+                                               { "cu", RAD_OPD_IN, 0 },  { "ctx", RAD_OPD_IN, 0 },
+                                               { "out", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pDsaScore[] = { P_INT("M"),      P_INT("n"),    P_INT("heads"),
                                           P_INT("blocks"), P_INT("seqs"), P_STR("dtype"),
                                           P_INTO("row_part") };
@@ -1878,7 +1905,7 @@ static const RadOperandSpec oDsaPool[] = {
     { "scale", RAD_OPD_OUT, 0 }, { "page", RAD_OPD_IN, 1 },    { "cache", RAD_OPD_INOUT, 1 }
 };
 static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-    P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
+    P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadOperandSpec oRouterSigmoid[] = {
     { "logits", RAD_OPD_IN, 0 }, { "bias", RAD_OPD_WEIGHT, 0 },
     { "ids", RAD_OPD_OUT, 0 }, { "weights", RAD_OPD_OUT, 0 }
@@ -1886,8 +1913,8 @@ static const RadOperandSpec oRouterSigmoid[] = {
 /* router_sigmoid_topk and moe_scatter as one op, with `ids` named once, and the `fill` of an
  * ungated shared arm's gate with 1 as an optional output. */
 static const RadParamSpec pRouterSigmoidScatter[] = { P_INT("M"), P_INT("n_expert"),
-    P_INTO("n_local"), P_INT("top_k"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype"),
-    P_INTO("expert_base"), P_STRO("protect") };
+    P_INTO("n_local"), P_INT("top_k"), P_INT("n_group"), P_INT("topk_group"), P_INT("norm"),
+    P_F64("route_scale"), P_STR("dtype"), P_INTO("expert_base"), P_STRO("protect") };
 static const RadOperandSpec oRouterSigmoidScatter[] = {
     { "logits", RAD_OPD_IN, 0 },        { "bias", RAD_OPD_WEIGHT, 0 },
     { "ids", RAD_OPD_OUT, 0 },          { "weights", RAD_OPD_OUT, 0 },
@@ -2983,8 +3010,17 @@ static const RadOpSchema kSchemas[] = {
            "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once."),
     SCHEMA("mla_attn", pMlaAttn, oMlaAttn,
            "Softmax over selected latent vectors used as both key and value; per-query page tables and visible lengths."),
-    SCHEMA("mla_project", pMlaProject, oGemmNt,
-           "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix."),
+    SCHEMA("mla_full_attn", pMlaFullAttn, oMlaFullAttn,
+           "Softmax over the row's own visible history: the latent dot plus the rotated-key dot, "
+           "page table per sequence with the context lengths."),
+    SCHEMA("mla_project", pMlaProject, oMlaProject,
+           "Per-head query absorption or value expansion; the shared [head,(K|V),latent] BF16 matrix "
+           "or the split K and V stacks, `pitch` the head stride of a fused query."),
+    SCHEMA("head_slice", pHeadSlice, oHeadSlice,
+           "One run of columns out of each head of a pitched row: x [M, heads*pitch] compacted to "
+           "y [M, heads*width], head h's columns [offset, offset+width)."),
+    SCHEMA("attn_gate", pAttnGate, oAttnGate,
+           "y = x * sigmoid(g), g one scalar per head broadcast across the head's width columns."),
     SCHEMA("dsa_score", pDsaScore, oDsaScore,
            "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid history is -inf."),
     SCHEMA("dsa_pool", pDsaPool, oDsaPool,
@@ -3376,7 +3412,11 @@ static const RadOpSchema kSchemas[] = {
            "before the sum, which is what makes the fused form bit-identical to the two ops it "
            "stands in for rather than merely close to them."),
     SCHEMA("router_sigmoid_topk", pRouterSigmoid, oRouterSigmoid,
-           "Single-group sigmoid routing; correction bias selects experts, original scores weight them."),
+           "Single-group sigmoid routing; correction bias selects experts, original scores weight "
+           "them. With `n_group` set, group-limited selection: the `topk_group` groups with the "
+           "largest sum of their two highest corrected scores keep their experts, the rest are "
+           "masked, and the top-k runs over the survivors (groups are contiguous expert runs of "
+           "16 or 32)."),
     SCHEMA("router_sigmoid_topk_scatter", pRouterSigmoidScatter, oRouterSigmoidScatter,
            "`router_sigmoid_topk` then `moe_scatter` over its ids, in one launch, and with `gate` "
            "present the ungated shared arm's `fill` of its gate with 1; with `inverse` the sort is "
@@ -4686,11 +4726,16 @@ static const RadConstraint cMlaAttn[] = {
     C_GE("M", 1),      C_LE("M", 65535),  C_EQ("latent_dim", 512), C_GE("heads", 1),
     C_LE("heads", 64), C_GE("blocks", 1), C_EQ("block_size", 4),   C_IN("dtype", "bf16")
 };
+static const RadConstraint cMlaFullAttn[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("latent_dim", 512), C_EQ("rope_dim", 64), C_GE("heads", 1),
+    C_LE("heads", 64), C_EQ("block_size", 4), C_IN("dtype", "bf16")
+};
 static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("M", 65535),
                                              C_GE("heads", 1),
                                              C_LE("heads", 64),
-                                             C_EQ("head_dim", 256),
+                                             /* 256 the shared-matrix form, 128 the split stacks. */
+                                             C_IN("head_dim", "128 256"),
                                              C_EQ("latent_dim", 512),
                                              C_IN("mode", "absorb expand"),
                                              C_IN("dtype", "bf16") };
@@ -6156,6 +6201,24 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_fill, nullptr, nullptr, nullptr,
   r4d_shape_fill },
 
+{ "head_slice_bf16", "head_slice", "attn",
+  "a run of columns out of each head of a pitched row, the nope and rope halves of an MLA query",
+  "any M, heads, pitch, offset and width; the input is contiguous at heads*pitch",
+  "bf16 in and out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_head_slice, nullptr, nullptr, nullptr,
+  r4d_shape_head_slice },
+
+{ "attn_gate_bf16", "attn_gate", "attn",
+  "a head-wise sigmoid gate over a [M, heads*width] row",
+  "any M, heads, width; the gate is one bf16 scalar per head",
+  "bf16 in and out, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_gate, nullptr, nullptr, nullptr,
+  r4d_shape_attn_gate },
+
 { "sigmoid_bf16", "sigmoid", "elem",
   "logistic sigmoid, grid-strided over the whole extent",
   "any extent; contiguous in and out",
@@ -6209,6 +6272,12 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttn), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_attn, r4d_rad_mla_attn_scratch, nullptr, nullptr,
   r4d_shape_mla_attn },
+{ "mla_full_attn_bf16", "mla_full_attn", "attn",
+  "unselected paged latent attention with the rotated-key term, one block per row and head",
+  "latent_dim=512, rope_dim=64, block_size=4", "bf16 operands, f32 online softmax",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaFullAttn), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_full_attn, nullptr, nullptr, nullptr,
+  r4d_shape_mla_full_attn },
 { "gemm_fp8a8_f32scale", "gemm_nt_q", "gemm", "FP8 WMMA with canonical F32 block scales",
   "N and K multiples of 128; pitched activations and row-major weights", "E4M3 codes, F32 scales, BF16 output",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cFp8F32Scale), NOTUNE,

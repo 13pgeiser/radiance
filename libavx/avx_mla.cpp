@@ -8,28 +8,38 @@ AVX_KERNEL(mla_project) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     RadTensor x = a->t[0], y = a->t[2];
     const auto& w = a->t[1];
+    /* With `split` the K and V halves arrive as two [head*dim, latent] weights, the V half in the
+     * optional fourth operand; the packed form keeps one [head*2*dim, latent] matrix. */
+    const bool split = p_int(a, "split", 0) != 0;
+    const auto* wv = split ? &a->t[3] : &w;
     const int64_t h = p_int(a, "heads", 0), d = p_int(a, "head_dim", 0),
                   l = p_int(a, "latent_dim", 0);
     const char* mode = p_str(a, "mode", "");
     const bool absorb = !std::strcmp(mode, "absorb"), expand = !std::strcmp(mode, "expand");
-    auto heads_view = [&](RadTensor& t, int64_t width) {
-        if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
+    const int64_t pitch = p_int(a, "pitch", 0);
+    auto heads_view = [&](RadTensor& t, int64_t width, int64_t stride) {
+        if (h > 0 && width > 0 && stride > 0 && t.rank == 2 && t.shape[1] == h * stride) {
             t.rank = 3;
             t.shape[1] = h;
             t.shape[2] = width;
-            t.stride[2] = t.stride[1];
-            t.stride[1] *= width;
+            t.stride[2] = 1;
+            t.stride[1] = stride;
         }
     };
-    heads_view(x, absorb ? d : l);
-    heads_view(y, absorb ? l : d);
+    heads_view(x, absorb ? d : l, absorb ? (pitch > 0 ? pitch : d) : l);
+    heads_view(y, absorb ? l : d, absorb ? l : d);
+    const int64_t wrows = split ? h * d : h * 2 * d;
     if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || x.rank != 3 || w.rank != 2 ||
         y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h || x.shape[2] != (absorb ? d : l) ||
-        w.shape[0] != h * 2 * d || w.shape[1] != l || y.shape[0] != x.shape[0] || y.shape[1] != h ||
+        w.shape[0] != wrows || w.shape[1] != l ||
+        (split && (wv->rank != 2 || wv->shape[0] != wrows || wv->shape[1] != l)) ||
+        y.shape[0] != x.shape[0] || y.shape[1] != h ||
         y.shape[2] != (absorb ? l : d))
         return RAD_E_SHAPE;
-    if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
+    if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16 ||
+        (split && wv->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if (!x.data || !w.data || !y.data || (split && !wv->data)) return RAD_E_INVAL;
     AVX_PARALLEL_FOR_IF(x.shape[0] * h * d * l >= AVX_PAR_MIN)
     for (int64_t job = 0; job < x.shape[0] * h; ++job) {
         const int64_t r = job / h, head = job % h;
@@ -40,8 +50,14 @@ AVX_KERNEL(mla_project) {
         for (int64_t col = 0; col < (absorb ? l : d); ++col) {
             const int64_t nk = absorb ? d : l;
             for (int64_t j = 0; j < nk; ++j) {
-                const int64_t wr = head * 2 * d + (absorb ? j : d + col), wc = absorb ? col : j;
-                weights[j] = ldt(&w, wr * w.stride[0] + wc * w.stride[1]);
+                /* Packed: the K rows sit at head*2d+j, the V at head*2d+d+col. Split: each half is
+                 * head-major [head*dim, latent] on its own, the K half read in absorb, the V half
+                 * in expand. */
+                const RadTensor& wh = split && !absorb ? *wv : w;
+                const int64_t wr = split ? head * d + (absorb ? j : col)
+                                         : head * 2 * d + (absorb ? j : d + col);
+                const int64_t wc = absorb ? col : j;
+                weights[j] = ldt(&wh, wr * wh.stride[0] + wc * wh.stride[1]);
             }
             vf acc = vf_zero();
             int64_t j = 0;

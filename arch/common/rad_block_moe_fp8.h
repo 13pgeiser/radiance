@@ -175,6 +175,10 @@ struct MoeFP8 {
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
         int     sigmoid_router = 0;
+        /* Group-limited selection through the sigmoid router: the `topk_group` of `n_group`
+         * groups with the largest sum of their two highest corrected scores keep their experts;
+         * 0 leaves the plain top-k. */
+        int64_t n_group = 0, topk_group = 0;
         /* With `sigmoid_router`: the selection, the scatter and an ungated shared arm's gate fill in
          * one launch (`router_sigmoid_topk_scatter`) wherever the pass fits the sort's one
          * workgroup; the separate ops otherwise. Byte-identical either way. */
@@ -764,6 +768,8 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rc.rows = c.rows;
         rc.norm = c.norm_topk;
         rc.route_scale = c.route_scale;
+        rc.n_group = c.n_group;
+        rc.topk_group = c.topk_group;
         const GlmRouter::Wire wire{ w.h.x, w.logits, w.ids, w.ew };
         const GlmRouter::Src rs{ src.router, src.router_bias };
         RAD_ARCH_TRY(glm_router.declare(b, nm, g, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
@@ -1495,6 +1501,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const RadParam sp[] = {
                 RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
                 RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
+                RAD_INT("n_group", c.n_group), RAD_INT("topk_group", c.topk_group),
                 RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
                 RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
                 RAD_STR("protect", prot_list),

@@ -268,6 +268,13 @@ inline int __shfl_down(int v, unsigned delta, int width = 32) {
 inline unsigned __shfl_down(unsigned v, unsigned delta, int width = 32) {
     return (unsigned)__shfl_down((int)v, delta, width);
 }
+/* The _sync forms take a 64-bit active mask; the emulator runs a whole warp, so it is a no-op. */
+inline float __shfl_down_sync(unsigned long long, float v, unsigned delta, int width = 32) {
+    return __shfl_down(v, delta, width);
+}
+inline float __shfl_xor_sync(unsigned long long, float v, unsigned mask, int width = 32) {
+    return __shfl_xor(v, (int)mask, width);
+}
 /* HIP declares the classification functions in the global namespace */
 using std::isfinite;
 inline int min(int a, int b) { return a < b ? a : b; }

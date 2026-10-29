@@ -177,6 +177,57 @@ int ref_router_topk_scatter(const RadArgs* a, RadStream s) {
     return ref_moe_scatter(&sa, s);
 }
 
+/* ------------------------------------------------------------------ router_sigmoid_topk_scatter */
+/* The GLM noaux_tc pair as one op, the reference the pair: `router_sigmoid_topk` then
+ * `moe_scatter`, in that order, over the operands they share, plus the ungated shared arm's
+ * one-column gate filled with 1. The fused device kernel is byte-identical to these launches. */
+int ref_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s) {
+    if (!have(a, 7)) return RAD_E_INVAL;
+    const int64_t ne = p_int(a, "n_expert", 0);
+    const int64_t nl = p_int(a, "n_local", ne);
+    const int64_t k  = p_int(a, "top_k", 1);
+    if (ne <= 0 || k <= 0 || k > ne || nl <= 0 || nl > ne) return RAD_E_SHAPE;
+
+    const RadParam rp[] = { RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+                            RAD_INT("n_group", p_int(a, "n_group", 0)),
+                            RAD_INT("topk_group", p_int(a, "topk_group", 0)),
+                            RAD_INT("norm", p_int(a, "norm", 0)),
+                            RAD_F64("route_scale", (double)p_f32(a, "route_scale", 0.0f)),
+                            RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+    const RadArgs ra{ a->t, 4, rp, 7, nullptr, 0, nullptr, a->rank, a->world_size };
+    const int rc = ref_router_sigmoid_topk(&ra, s);
+    if (rc != RAD_OK) return rc;
+
+    /* The sort's input is the selection's output, named once in slot 2 and read in slot 0. */
+    const RadTensor t2[] = { a->t[2], a->t[4], a->t[5], a->t[6] };
+    const RadParam sp[]   = { RAD_INT("n_expert", nl), RAD_INT("top_k", k),
+                              RAD_INT("expert_base", p_int(a, "expert_base", 0)),
+                              RAD_STR("protect", p_str(a, "protect", nullptr)) };
+    const RadArgs sa{ t2, 4, sp, 4, nullptr, 0, nullptr, a->rank, a->world_size };
+    const int sc = ref_moe_scatter(&sa, s);
+    if (sc != RAD_OK) return sc;
+
+    /* The ungated shared arm's gate: one column of 1s, a row per token. */
+    if (a->n_t > 7 && a->t[7].data) {
+        const RadTensor& gate = a->t[7];
+        const int64_t m = a->t[2].shape[0];
+        if (gate.shape[0] < m) return RAD_E_SHAPE;
+        for (int64_t r = 0; r < m; ++r) stt(&gate, rowoff(&gate, r, 1), 1.0f);
+    }
+    /* The inverse: each slot's row in the sort, -1 for a dropped slot -- the table moe_gather
+     * would otherwise build from `sorted`. */
+    if (a->n_t > 8 && a->t[8].data) {
+        const RadTensor& inv = a->t[8];
+        const int64_t m = a->t[2].shape[0], T = m * k;
+        for (int64_t i = 0; i < T; ++i) st_int(inv.dtype, inv.data, offlin(&inv, i), -1);
+        for (int64_t r = 0; r < T; ++r) {
+            const int64_t slot = ld_int(a->t[4].dtype, a->t[4].data, offlin(&a->t[4], r));
+            if (slot >= 0) st_int(inv.dtype, inv.data, offlin(&inv, slot), r);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ router_gemm_topk_scatter */
 /* The router GEMM in front of the pair, and with `gate_b`/`gate` present the shared expert's
  * one-column gate over the same input. The reference is the launches it stands in for, and the

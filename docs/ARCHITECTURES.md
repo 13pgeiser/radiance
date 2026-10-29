@@ -17,6 +17,12 @@ plugin claims.
 | `arch/qwen35_w8a8` | `qwen35` | `w8a8_fwht128` | `qwen35_fp8` with an int8 trunk: i8 weights with a bf16 scale per 128 of K, rotated by a 128-wide Hadamard, against int8 activations under the same rotation (`data/recipes/q38-27b-w8a8-df2.recipe`) |
 | `arch/qwen35moe_fp8` | `qwen35moe` | `fp8_e4m3` | `qwen35_fp8` with the feed-forward routed |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert, or Qwen's FP8 release as it ships |
+| `arch/bailingmoe_v3` | `bailinghybrid` | *(empty)* | Ling 3.0 tiny (BailingMoeV3ForCausalLM) from the GGUF release: 24 layers of hidden 1536, one every fourth an absorbed multi-latent attention (a 512-wide latent with a 64-wide rotated key, no selection) and the rest a Kimi-delta attention with a width-4 convolution, layers 1-23 a 128-expert top-8 mixture with group-limited routing (8 groups, top-4, route scale 2.5) and a shared expert added at weight one, layer 0 dense; the KDA recurrence and the routed FFN run the `glm5next` blocks, the MLA its absorbed projections with the paged latent attention on the `mla_full_attn` op; bf16, one rank |
+| `arch/bailingmoe3_gguf` | `bailinghybrid` | `gguf_ftype_25` | the same declaration and step as `bailingmoe_v3`, claiming one GGUF `general.file_type` descriptor so a quantised release converts and serves (a thin include, as `hyv3_gguf`); the `*_q4km`/`*_q5km`/`*_q6k`/`*_q80` siblings claim the other quants InclusionAI ships. The bf16 GGUF (file_type 32) reads as unquantised and is served by `bailingmoe_v3` itself |
+| `arch/bailingmoe3_gguf_q80` | `bailinghybrid` | `gguf_ftype_7` | the same thin include, ftype-7 (Q8_0) |
+| `arch/bailingmoe3_gguf_q4km` | `bailinghybrid` | `gguf_ftype_15` | the same thin include, ftype-15 (Q4_K_M) |
+| `arch/bailingmoe3_gguf_q5km` | `bailinghybrid` | `gguf_ftype_17` | the same thin include, ftype-17 (Q5_K_M) |
+| `arch/bailingmoe3_gguf_q6k` | `bailinghybrid` | `gguf_ftype_18` | the same thin include, ftype-18 (Q6_K) |
 | `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash from AMD's Quark MXFP4 export: four mHC residual streams over 34 KDA and 11 sparse latent-attention (MLA) layers with a DSA indexer, 288 MXFP4 experts at top-8 under sigmoid routing, block-FP8 attention and dense layers at f32 scales, each weight served as stored; its MTP layer is a serial drafter. Pictures through its vision tower (`arch/common/rad_block_glm_vision.h`); bf16 KV |
 | `arch/lfm2_bf16` | `lfm2` | *(empty)* | LiquidAI's LFM2 and LFM2-VL, bf16, one rank |
 | `arch/embgemma2` | `embeddinggemma2` | *(empty)* | EmbeddingGemma 2: a bidirectional encoder with Gemma 4's vision tower and audio conformer, pooled to one vector |
@@ -511,6 +517,43 @@ that equality. `docs/QSA.md` is the decomposition.
 
 The vision tower is declared when the container carries one and `--mm-max-patches` is not 0
 (`arch/common/rad_block_vit.h`, `spec.md` §11).
+
+---
+
+# `bailingmoe_v3`: Ling 3.0 tiny
+
+`arch/bailingmoe_v3` serves Ling 3.0 tiny (`model_type: bailing_hybrid`, GGUF arch `bailingmoe3`)
+from the GGUF release. 24 layers of hidden 1536 over a 157184 vocabulary: one layer every fourth
+is a multi-latent attention, the other eighteen a Kimi-delta attention, and layers 1 through 23 a
+128-expert top-8 mixture with layer 0 dense. The reference is the release's
+`modeling_ling_30_tiny.py`; the geometry is the `Ling-3.0-tiny` config (context 131072, RoPE
+theta 6000000, rms eps 1e-6).
+
+The KDA layers run the `glm5next` recurrence (`arch/common/rad_block_glm_kda.h`) as is: 16 heads
+of 128, a width-4 SiLU convolution over the fused q|k|v, the forget and output gates as plain
+projections (no low-rank form), the beta through a sigmoid, the gated 128-wide norm after the
+recurrence. The routed FFN runs the `glm5next` mixture (`arch/common/rad_block_moe_fp8.h`) with
+the group-limited sigmoid routing: the group score is the sum of the top two *biased* sigmoid
+scores, four of the eight groups are kept, the rest masked, then the top eight of the unbiased
+sigmoid, renormalised and scaled by 2.5. The shared expert is a gated SwiGLU MLP whose output is
+added at weight one (the release has no learned gate for it), which the block's `shared_ungated`
+flag carries: it fills the arm's mixture gate with one instead of running a gate projection.
+
+The MLA is the absorbed form: the query is `q_b(q_a_norm(q_a(x)))` at 192 per head (128
+non-rotated, 64 rotated), the key-value `kv_a(x)` at 576 (the 512 latent, then the 64 rotated
+key). The rotated halves take the release's **interleaved** (gptj) RoPE; the score is the latent
+dot plus the rotated dot, and the value is the latent expanded through the per-head v block.
+`mla_project` runs the absorption and the expansion in the split K/V-stack form (the checkpoint
+ships the two blocks as separate [k, latent, head] tensors, gathered per head by tap and
+concatenated in halves of eight, a name map's source limit), the query's non-rotated run read at
+its pitch out of the fused `q_b` output, and `mla_full_attn` the paged attention over the
+unselected latent cache (block size 4, the causal visible set per row, the rotated term over the
+cache's last 64). The per-head sigmoid gate multiplies the expanded output before the dense.
+Nothing here selects: every stored latent is attended, which is what `mla_full_attn` (not the
+DSA-coupled `mla_attn`) is for.
+
+One rank, bf16, bf16 KV. The KDA state is the 16 x [128, 128] f32 matrix per layer, the
+convolution its 6144 x 4 ring, the MLA cache the 576-wide latent row.
 
 ---
 

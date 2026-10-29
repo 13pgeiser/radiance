@@ -410,6 +410,15 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         out->kv("attention_bias", "0");
         out->kv("mlp_bias", "0");
     }
+    if (a == "bailingmoe3") {
+        /* The Ling-3.0-tiny keys the plugin reads as config.json names (arch/bailingmoe_v3): the
+         * GGUF spells them bailingmoe3.expert_*, so one reader handles both formats. */
+        out->kv("n_routed_experts", fmt("%lld", (long long)m.n_expert));
+        out->kv("moe_intermediate_size", fmt("%lld", (long long)gi("expert_feed_forward_length", 0)));
+        out->kv("first_k_dense_replace", fmt("%lld", (long long)gi("leading_dense_block_count", 0)));
+        out->kv("moe_topk_group", fmt("%lld", (long long)gi("expert_group_used_count", 0)));
+        out->kv("n_group", fmt("%lld", (long long)gi("expert_group_count", 0)));
+    }
 
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
@@ -2777,9 +2786,16 @@ namespace {
 /* ---------------------------------------------------------------- GGUF block types
  *
  * ggml block types decodable to f32. Their geometry lives in core/text; decoding lives here, where
- * weights are read. Q4_K and Q6_K are the K-quants this HYV3 GGUF adapter needs. */
+ * weights are read. Q4_K, Q5_K and Q6_K are the K-quants the GGUF releases ship, IQ4_NL the
+ * non-linear 4-bit. */
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7,
-       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_BF16 = 30 };
+       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14, GGML_BF16 = 30,
+       GGML_IQ4_NL = 20 };
+
+/* IQ4_NL's non-linear levels (llama.cpp's kvalues_iq4nl), one per 4-bit code. */
+static const int8_t kIq4NlLevels[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
 
 int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
     auto half = [&](const uint8_t* q) { uint16_t h; std::memcpy(&h, q, 2); return rad_f16_to_f32(h); };
@@ -2856,6 +2872,33 @@ int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
                 }
             }
             return RAD_OK;
+        case GGML_Q5_K:
+            for (int64_t b = 0; b < n / 256; ++b, p += 176) {
+                const float d = half(p), dmin = half(p + 2);
+                const uint8_t* scales = p + 4;
+                const uint8_t* qhb = p + 16;
+                const uint8_t* qs = p + 20;
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t sc, mn;
+                    if (j < 4) {
+                        sc = scales[j] & 63u;
+                        mn = scales[j + 4] & 63u;
+                    } else {
+                        sc = (scales[j + 4] & 15u) | ((uint32_t)(scales[j - 4] >> 6) << 4);
+                        mn = (scales[j + 4] >> 4) | ((uint32_t)(scales[j] >> 6) << 4);
+                    }
+                    const float ds = d * (float)sc, ms = dmin * (float)mn;
+                    for (int l = 0; l < 32; ++l) {
+                        const int v = j * 32 + l;
+                        const uint8_t q = qs[32 * (v / 64) + v % 32];
+                        const int c4 = (v % 64) < 32 ? q & 15 : q >> 4;
+                        /* The fifth bit of value v is bit v/32 of qh's byte v%32. */
+                        const int code = c4 | ((((qhb[v % 32] >> (v / 32)) & 1u) << 4));
+                        dst[b * 256 + v] = ds * (float)code - ms;
+                    }
+                }
+            }
+            return RAD_OK;
         case GGML_Q6_K:
             for (int64_t b = 0; b < n / 256; ++b, p += 210) {
                 const uint8_t* ql = p;
@@ -2868,6 +2911,16 @@ int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
                     const int code = (int)((t < 2 ? lo & 15 : lo >> 4) |
                                            (((qh[32 * n128 + l] >> (2 * t)) & 3) << 4));
                     dst[b * 256 + k] = d * (float)scales[k / 16] * (float)(code - 32);
+                }
+            }
+            return RAD_OK;
+        case GGML_IQ4_NL:
+            for (int64_t b = 0; b < n / 32; ++b, p += 18) {
+                const float d = half(p);
+                const uint8_t* qs = p + 2;
+                for (int j = 0; j < 16; ++j) {
+                    dst[b * 32 + j]      = d * (float)kIq4NlLevels[qs[j] & 0x0F];
+                    dst[b * 32 + j + 16] = d * (float)kIq4NlLevels[qs[j] >> 4];
                 }
             }
             return RAD_OK;

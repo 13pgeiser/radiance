@@ -27,14 +27,19 @@ int ref_gemm_nt_f32(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
-/* Single-group noaux_tc routing: correction changes selection, never the mixture weights. */
+/* Single-group noaux_tc routing: correction changes selection, never the mixture weights.
+ * With `n_group` set, the selection is group-limited first: the `topk_group` groups with the
+ * largest sum of their two highest corrected scores stay, the rest are masked out, and the top-k
+ * runs over the survivors. The mixture weights stay the uncorrected sigmoid scores. */
 int ref_router_sigmoid_topk(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &weights = a->t[3];
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
+    const int64_t ng = p_int(a, "n_group", 0), tkg = p_int(a, "topk_group", 0);
     const float scale = p_f32(a, "route_scale", 0);
     const bool norm = p_int(a, "norm", 0) != 0;
     if (ne < 1 || ne > 512 || k < 1 || k > ne || !std::isfinite(scale) || scale <= 0 ||
+        (ng < 0 || (ng > 0 && (ng >= ne || ne % ng != 0 || ne / ng > 32 || tkg < 1 || tkg > ng))) ||
         lg.rank != 2 || lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 ||
         bias.shape[0] != ne || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 || ids.rank != 2 ||
         weights.rank != 2 || ids.shape[0] != lg.shape[0] || weights.shape[0] != lg.shape[0] ||
@@ -47,6 +52,27 @@ int ref_router_sigmoid_topk(const RadArgs* a, RadStream) {
         for (int64_t e = 0; e < ne; ++e) {
             scores[e] = act_sigmoid(ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg)));
             select[e] = scores[e] + ldt(&bias, e * laststride(&bias));
+        }
+        if (ng > 0) {
+            const int64_t per = ne / ng;
+            float gsc[32];
+            for (int64_t g = 0; g < ng; ++g) {
+                float b1 = -INFINITY, b2 = -INFINITY;
+                for (int64_t e = g * per; e < (g + 1) * per; ++e) {
+                    if (select[e] > b1) { b2 = b1; b1 = select[e]; }
+                    else if (select[e] > b2) b2 = select[e];
+                }
+                gsc[g] = b1 + b2;
+            }
+            /* -inf marks the kept groups; the survivors' experts stay, the rest are masked. */
+            for (int64_t j = 0; j < tkg; ++j) {
+                int best = -1;
+                for (int64_t g = 0; g < ng; ++g)
+                    if (gsc[g] > -INFINITY && (best < 0 || gsc[g] > gsc[best])) best = (int)g;
+                gsc[best] = -INFINITY;
+            }
+            for (int64_t e = 0; e < ne; ++e)
+                if (gsc[e / per] != -INFINITY) select[e] = -INFINITY;
         }
         float sum = 0;
         for (int64_t j = 0; j < k; ++j) {

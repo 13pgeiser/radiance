@@ -598,7 +598,6 @@ __global__ __launch_bounds__(kThreads) void rope_kernel(
     const float div = rscale != 0.0f ? rscale : 1.0f;
     const float p0 = (float)pos[m] / div;
     const int sec[3] = { s0, s1, s2 };
-
     for (uint32_t t = threadIdx.x + blockIdx.y * kThreads; t < n_rope_heads * half;
          t += kThreads * gridDim.y) {
         const uint32_t h = t / half, i = t % half;
@@ -1163,6 +1162,60 @@ extern "C" int r4d_sigmoid_bf16(long x, long y, int M, int n, int x_ld, int y_ld
     hipLaunchKernelGGL(sigmoid_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,
                        (const uint16_t*)x, (uint16_t*)y, (uint32_t)n,
                        (uint32_t)x_ld, (uint32_t)y_ld);
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+// ---------------------------------------------------------------------------- head_slice / attn_gate
+// One run of columns out of each head of a pitched row: x [M, heads*pitch] -> y [M, heads*width],
+// head h's columns [off, off+width). The nope and rope halves of an MLA query are two such slices
+// of one projection.
+__global__ __launch_bounds__(kThreads) void head_slice_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+    uint32_t heads, uint32_t pitch, uint32_t off, uint32_t width, uint32_t y_ld) {
+    const uint32_t m = blockIdx.x;
+    const uint16_t* __restrict__ xr = x + (size_t)m * heads * pitch;
+    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    for (uint32_t i = threadIdx.x; i < heads * width; i += kThreads) {
+        const uint32_t head = i / width, c = i - head * width;
+        yr[i] = xr[head * pitch + off + c];
+    }
+}
+
+extern "C" int r4d_head_slice_bf16(long x, long y, int M, int heads, int pitch, int off,
+                                   int width, long stream) {
+    if (!x || !y) return -1;
+    if (M <= 0 || heads <= 0 || pitch <= 0 || off < 0 || width <= 0 || off + width > pitch)
+        return -2;
+    hipLaunchKernelGGL(head_slice_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,
+                       (const uint16_t*)x, (uint16_t*)y, (uint32_t)heads, (uint32_t)pitch,
+                       (uint32_t)off, (uint32_t)width, (uint32_t)(heads * width));
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+// The head-wise attention gate: y = x * sigmoid(g), g one scalar per head across the head's
+// width columns.
+__global__ __launch_bounds__(kThreads) void attn_gate_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ g, uint16_t* __restrict__ y,
+    uint32_t heads, uint32_t width, uint32_t g_ld, uint32_t y_ld) {
+    const uint32_t m = blockIdx.x;
+    const uint16_t* __restrict__ xr = x + (size_t)m * heads * width;
+    const uint16_t* __restrict__ gr = g + (size_t)m * g_ld;
+    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    for (uint32_t i = threadIdx.x; i < heads * width; i += kThreads) {
+        const uint32_t head = i / width;
+        const float s = 1.0f / (1.0f + expf(-bf16_to_f32(gr[head])));
+        yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * s);
+    }
+}
+
+extern "C" int r4d_attn_gate_bf16(long x, long g, long y, int M, int heads, int width,
+                                  int g_ld, long stream) {
+    if (!x || !g || !y) return -1;
+    if (M <= 0 || heads <= 0 || width <= 0) return -2;
+    if (!g_ld) g_ld = heads;
+    hipLaunchKernelGGL(attn_gate_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,
+                       (const uint16_t*)x, (const uint16_t*)g, (uint16_t*)y, (uint32_t)heads,
+                       (uint32_t)width, (uint32_t)g_ld, (uint32_t)(heads * width));
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -2132,6 +2185,58 @@ extern "C" int r4d_rad_fill(const RadArgs* a, RadStream s) {
     const int e = (y->dtype == RAD_F32 ? r4d_fill_f32 : r4d_fill_bf16)(
         r4d_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s);
     return e == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ------------------------------------------------------------------ head_slice / attn_gate */
+
+extern "C" int r4d_rad_head_slice(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r4d_opt(a, 0);
+    const RadTensor* y = r4d_opt(a, 1);
+    if (!x || !y) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_bf16(x));
+    R4D_NEED(dt_bf16(y));
+    long long heads = 0, pitch = 0, off = 0, width = 0;
+    /* r4d_geti() reports presence (1), not a status: an absent key is the error, and R4D_NEED()
+     * would treat a *present* key as a failure and return its 1, which the engine reads as
+     * success with nothing launched. */
+    if (!r4d_geti(a, "heads", &heads)) return R4D_NO(RAD_E_INVAL);
+    if (!r4d_geti(a, "pitch", &pitch)) return R4D_NO(RAD_E_INVAL);
+    if (!r4d_geti(a, "offset", &off)) return R4D_NO(RAD_E_INVAL);
+    if (!r4d_geti(a, "width", &width)) return R4D_NO(RAD_E_INVAL);
+    if (heads <= 0 || pitch <= 0 || off < 0 || width <= 0 || off + width > pitch)
+        return R4D_NO(RAD_E_INVAL);
+    long long M = 0;
+    if (r4d_rows_pitch(x, heads * pitch, &M) < 0) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(y, heads * width, &M) < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    return r4d_head_slice_bf16(r4d_addr(x), r4d_addr(y), (int)M, (int)heads, (int)pitch,
+                               (int)off, (int)width, (long)(uintptr_t)s) == 0 ? RAD_OK
+                                                                               : RAD_E_DEVICE;
+}
+
+extern "C" int r4d_rad_attn_gate(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r4d_opt(a, 0);
+    const RadTensor* g = r4d_opt(a, 1);
+    const RadTensor* y = r4d_opt(a, 2);
+    if (!x || !g || !y) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_bf16(x));
+    R4D_NEED(dt_bf16(g));
+    R4D_NEED(dt_bf16(y));
+    long long heads = 0, width = 0;
+    if (!r4d_geti(a, "heads", &heads)) return R4D_NO(RAD_E_INVAL);
+    if (!r4d_geti(a, "width", &width)) return R4D_NO(RAD_E_INVAL);
+    if (heads <= 0 || width <= 0) return R4D_NO(RAD_E_INVAL);
+    long long M = 0;
+    if (r4d_rows_pitch(x, heads * width, &M) < 0) return R4D_NO(RAD_E_STRIDE);
+    long long My = 0;
+    if (r4d_rows_pitch(y, heads * width, &My) < 0) return R4D_NO(RAD_E_STRIDE);
+    long long Mg = 0;
+    const long long g_ld = r4d_rows_pitch(g, heads, &Mg);
+    if (g_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || My < M || Mg < M) return R4D_NO(RAD_E_SHAPE);
+    return r4d_attn_gate_bf16(r4d_addr(x), r4d_addr(g), r4d_addr(y), (int)M, (int)heads,
+                              (int)width, (int)g_ld, (long)(uintptr_t)s) == 0 ? RAD_OK
+                                                                               : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ logit_softcap */

@@ -168,8 +168,18 @@ static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
 static const RadParamSpec pMlaAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("heads"),
     P_INT("blocks"), P_INT("block_size"), P_F64("scale"), P_STR("dtype") };
 static const RadParamSpec pMlaProject[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
-    P_INT("latent_dim"), P_STR("mode"), P_STR("dtype") };
+    P_INT("latent_dim"), P_STR("mode"), P_STR("dtype"), P_INTO("pitch"), P_INTO("split") };
+static const RadOperandSpec oMlaProject[] = { OPD("a"), WGT("b"), OUT("y"), WGT_O("b2") };
+static const RadParamSpec pHeadSlice[] = { P_INT("M"), P_INT("heads"), P_INT("pitch"),
+    P_INT("offset"), P_INT("width"), P_STR("dtype") };
+static const RadOperandSpec oHeadSlice[] = { OPD("x"), OUT("y") };
+static const RadParamSpec pAttnGate[] = { P_INT("M"), P_INT("heads"), P_INT("width"), P_STR("dtype") };
+static const RadOperandSpec oAttnGate[] = { OPD("x"), OPD("gate"), OUT("y") };
 static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"), OUT("out") };
+static const RadParamSpec pMlaFullAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("rope_dim"),
+    P_INT("heads"), P_INT("block_size"), P_INT("seqs"), P_F64("scale"), P_STR("dtype") };
+static const RadOperandSpec oMlaFullAttn[] = { OPD("ql"), OPD("qrot"), OPD("kv"), OPD("table"),
+    OPD("cu"), OPD("ctx"), OUT("out") };
 static const RadParamSpec pDsaScore[] = { P_INT("M"), P_INT("n"), P_INT("heads"),
     P_INT("blocks"), P_INT("seqs"), P_STR("dtype"), P_INTO("row_part") };
 static const RadOperandSpec oDsaScore[] = { OPD("q"), OPD("q_scale"), OPD("gate"), OPD("k"),
@@ -177,7 +187,7 @@ static const RadOperandSpec oDsaScore[] = { OPD("q"), OPD("q_scale"), OPD("gate"
 static const RadOperandSpec oDsaPool[] = { OPD("kg"), WGT("ape"), OUT("q"), OUT("scale"),
     OPD_O("page"), INOUT_O("cache") };
 static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-    P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
+    P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadOperandSpec oRouterSigmoid[] = { OPD("logits"), WGT("bias"), OUT("ids"), OUT("weights") };
 static const RadParamSpec pMnD[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
 /* `div` divides the rounded sum, rounded again (default 1, the plain sum): a mean of branches
@@ -542,6 +552,21 @@ static const RadParamSpec pScatter[] = { P_INT("M"), P_INT("n_expert"), P_INT("t
                                          P_STRO("protect") };
 static const RadOperandSpec oScatter[] = { OPD("expert_ids"), OUT("sorted_tok"),
                                            OUT("expert_offset"), OUT("expert_count") };
+
+/* The GLM noaux_tc pair as one op: the union of `router_sigmoid_topk`'s and `moe_scatter`'s
+ * parameter lists, their operands with the selection's output named once, and the ungated shared
+ * arm's gate fill. Same schema as libr4d's fused row. */
+static const RadParamSpec pRouterSigmoidScatter[] = { P_INT("M"), P_INT("n_expert"),
+                                                      P_INTO("n_local"), P_INT("top_k"),
+                                                      P_INT("n_group"), P_INT("topk_group"),
+                                                      P_INT("norm"), P_F64("route_scale"),
+                                                      P_STR("dtype"), P_INTO("expert_base"),
+                                                      P_STRO("protect") };
+static const RadOperandSpec oRouterSigmoidScatter[] = { OPD("logits"), WGT("bias"),
+                                                        OUT("ids"), OUT("weights"),
+                                                        OUT("sorted_tok"), OUT("expert_offset"),
+                                                        OUT("expert_count"), OUT_O("gate"),
+                                                        OUT_O("inverse") };
 
 /* The pair as one op: the union of the two parameter lists, and their operands with the shared
  * `expert_ids` named once, as an output. Same schema as libr4d's fused row. */
@@ -1233,8 +1258,16 @@ static const RadOpSchema kSchemas[] = {
   "rounding." },
 { "mla_attn", ARR(pMlaAttn), ARR(oMlaAttn),
   "Softmax over selected latent vectors used as both key and value; per-query page tables and visible lengths." },
-{ "mla_project", ARR(pMlaProject), ARR(oGemm),
-  "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
+{ "mla_full_attn", ARR(pMlaFullAttn), ARR(oMlaFullAttn),
+  "Softmax over the row's own visible history: the latent dot plus the rotated-key dot, page table "
+  "per sequence with the context lengths; every token before the row is attended, nothing selected." },
+{ "mla_project", ARR(pMlaProject), ARR(oMlaProject),
+  "Per-head query absorption or value expansion; the shared [head,(K|V),latent] BF16 matrix or the "
+  "split K and V stacks, `pitch` the head stride of a fused query." },
+{ "head_slice", ARR(pHeadSlice), ARR(oHeadSlice),
+  "One run of columns out of each head of a pitched projection, compacted." },
+{ "attn_gate", ARR(pAttnGate), ARR(oAttnGate),
+  "y = x * sigmoid(gate), one scalar per head across the head's columns; in place as well as out." },
 { "dsa_score", ARR(pDsaScore), ARR(oDsaScore),
   "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid history is -inf." },
 { "dsa_query", ARR(pMnD), ARR(oQuantFp8),
@@ -1570,6 +1603,13 @@ static const RadOpSchema kSchemas[] = {
   "sorts only its own slice, and the slots that went elsewhere simply contribute nothing to this "
   "rank's partial -- which the block's end-of-block all-reduce then sums. `expert_base` absent "
   "or 0 with n_expert the model's count is the whole-model case." },
+{ "router_sigmoid_topk_scatter", ARR(pRouterSigmoidScatter), ARR(oRouterSigmoidScatter),
+  "`router_sigmoid_topk` then `moe_scatter`, in one launch: exactly those two and in that order, "
+  "over the operands they share, and with `gate` present the ungated shared arm's one-column gate "
+  "filled with 1. The reference IS the pair -- the fused device kernel is byte-identical to these "
+  "launches. The sort's outputs are sized by `n_local`, this rank's slice; absent it is the "
+  "router's count. `inverse` is the expert-parallel form's second sort and stays a device-only "
+  "output: the whole-model slice carries none." },
 { "router_topk_scatter", ARR(pRouterTopkScatter), ARR(oRouterTopkScatter),
   "`router_topk` then `moe_scatter`, in one launch: exactly those two and in that order, over "
   "the operands they share. The reference IS the pair -- the fused device kernel claims to be "
@@ -2255,6 +2295,9 @@ SIMPLE("ref_add", "add", "elem", "elementwise sum", DT_FLOAT, ref_add),
 SIMPLE("ref_mul", "mul", "elem", "elementwise product", DT_FLOAT, ref_mul),
 SIMPLE("ref_mla_attn", "mla_attn", "attn", "absorbed latent MQA attention", DT_FLOAT,
        ref_mla_attn),
+SIMPLE("ref_mla_full_attn", "mla_full_attn", "attn", "unselected paged latent attention with the "
+       "rotated-key term",
+       DT_FLOAT, ref_mla_full_attn),
 SIMPLE("ref_dsa_score", "dsa_score", "attn", "weighted FP8 index scoring", DT_FLOAT,
        ref_dsa_score),
 SIMPLE("ref_dsa_pool", "dsa_pool", "attn", "learned compressed FP8 index keys", DT_FLOAT,
@@ -2265,6 +2308,9 @@ SIMPLE("ref_gemm_nt_f32", "gemm_nt_f32", "gemm", "F32 routing projection", DT_FL
        ref_gemm_nt_f32),
 SIMPLE("ref_mla_project", "mla_project", "attn", "absorbed MLA projections", DT_FLOAT,
        ref_mla_project),
+SIMPLE("ref_head_slice", "head_slice", "attn", "per-head column run, compacted", DT_FLOAT,
+       ref_head_slice),
+SIMPLE("ref_attn_gate", "attn_gate", "attn", "head-wise sigmoid gate", DT_FLOAT, ref_attn_gate),
 SIMPLE("ref_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped SwiGLU", DT_FLOAT,
        ref_swiglu_clamped),
 SIMPLE("ref_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
@@ -2451,6 +2497,9 @@ SIMPLE("ref_router_topk", "router_topk", "moe", "softmax then exact top-k routin
        ref_router_topk),
 SIMPLE("ref_moe_scatter", "moe_scatter", "moe", "stable counting sort of routing slots by expert",
        "i32 indices", ref_moe_scatter),
+SIMPLE("ref_router_sigmoid_topk_scatter", "router_sigmoid_topk_scatter", "moe",
+       "the noaux_tc selection and the sort in one op, run as exactly the pair", DT_FLOAT,
+       ref_router_sigmoid_topk_scatter),
 SIMPLE("ref_router_topk_scatter", "router_topk_scatter", "moe",
        "the selection and the sort in one op, run as exactly the pair", DT_FLOAT,
        ref_router_topk_scatter),

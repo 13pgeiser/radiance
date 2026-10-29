@@ -658,10 +658,29 @@ extern "C" int r4d_shape_mla_project(const RadParam* p, int n_p, int operand, Ra
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
     if (!absorb && !expand) return RAD_E_UNSUPPORTED;
+    const int64_t split = pi(p, n_p, "split");
     const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, absorb ? d : l),
-                                opd((uint32_t)RAD_BF16, h * 2 * d, l),
-                                opd((uint32_t)RAD_BF16, M, h, absorb ? l : d) };
+                                opd((uint32_t)RAD_BF16, h * (split ? d : 2 * d), l),
+                                opd((uint32_t)RAD_BF16, M, h, absorb ? l : d),
+                                split ? opd((uint32_t)RAD_BF16, h * d, l) : opd_none() };
     R4D_PICK(list);
+}
+extern "C" int r4d_shape_head_slice(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), pitch = pi(p, n_p, "pitch"),
+                  off = pi(p, n_p, "offset"), width = pi(p, n_p, "width");
+    if (M < 1 || h < 1 || pitch < 1 || off < 0 || width < 1 || off + width > pitch)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, h * pitch),
+                             opd((uint32_t)RAD_BF16, M, h * width) };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_attn_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), width = pi(p, n_p, "width");
+    if (M < 1 || h < 1 || width < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, h * width),
+                             opd((uint32_t)RAD_BF16, M, h),
+                             opd((uint32_t)RAD_BF16, M, h * width) };
+    R4D_PICK(l);
 }
 extern "C" int r4d_shape_dsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), H = pi(p, n_p, "heads");
@@ -685,6 +704,16 @@ extern "C" int r4d_shape_mla_attn(const RadParam* p, int n_p, int operand, RadOp
     const uint32_t dt = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(dt, M, H, D), opd(dt, pages, 1, bs, D), opd_idx(M, B, pages),
                              opd_idx(M, 0, 0, B * bs), opd(dt, M, H, D) };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_mla_full_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), D = pi(p, n_p, "latent_dim"), R = pi(p, n_p, "rope_dim"),
+                  H = pi(p, n_p, "heads"), bs = pi(p, n_p, "block_size"),
+                  S = pi(p, n_p, "seqs"), pages = std::max((int64_t)2, S * 8);
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(dt, M, H, D), opd(dt, M, H, R), opd(dt, pages, 1, bs, D + R),
+                             opd_idx(S, 8, pages), opd_idx(S + 1, 0, M, -1, RAD_OPD_F_IDX_CU),
+                             opd_idx(S, 0, 0, 8), opd(dt, M, H, D) };
     R4D_PICK(l);
 }
 

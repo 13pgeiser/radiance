@@ -1,0 +1,20 @@
+# Ling-3.0-tiny from the HuggingFace safetensors release: the 128 experts of each MoE layer in
+# OCP MXFP4 (fp4_e2m1 codes with an e8m0 shared exponent per 32 of K, ~4.25 bits an element,
+# ~3.5 GiB over 23 layers), everything else as the checkpoint ships it (bf16 projections and
+# shared expert). The engine's libr4d serves the experts with its moe_gemm_mxfp4a8 family
+# (E2M1 weights, E4M3 activations). The names are the container's declared names: the plugin
+# fuses each expert's gate and up at conversion.
+blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0
+blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0
+# The shared blocks declare their gains and router correction as f32 (A_log and dt_bias ship
+# f32; the checkpoint's bf16 norms would widen at load, and a widened plane cannot sit in a
+# group the planner keeps in the container's mapping). A few kilobytes, cast to the form the
+# engine reads.
+blk.*.attn_norm.weight          cast dtype=f32
+blk.*.mla_qa_norm.weight        cast dtype=f32
+blk.*.mla_kva_norm.weight       cast dtype=f32
+blk.*.ffn_norm.weight           cast dtype=f32
+blk.*.ssm_norm.weight           cast dtype=f32
+blk.*.glm_router.weight         cast dtype=f32
+blk.*.glm_router.correction     cast dtype=f32
+output_norm.weight              cast dtype=f32

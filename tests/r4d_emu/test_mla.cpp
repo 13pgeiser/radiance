@@ -716,6 +716,105 @@ int periodic_report() {
 
 }   // namespace
 
+/* The unselected paged latent attention (mla_full_rows): the row attends its own visible history
+ * in order, the score the latent dot plus the rotated-key dot, the value the latent. Against the
+ * f64 softmax, one sequence and a ragged two-sequence step (the cu scan), short and long history. */
+int run_full(const char* name, int rows, int seqs, int context, std::mt19937& rng) {
+    const int H = 16, R = 64, W = D + R;
+    const double scale = 1.0 / std::sqrt(128.0);
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    /* The row runs: the first seqs - 1 sequences take one row apiece, the last the rest. */
+    std::vector<int> cu(seqs + 1, 0);
+    for (int s = 0; s + 1 < seqs; ++s) cu[s + 1] = s + 1;
+    cu[seqs] = rows;
+    std::vector<int> ctx(seqs);
+    for (int s = 0; s < seqs; ++s) ctx[s] = context;
+    const int max_vis = context + rows, pages = (max_vis + BS - 1) / BS;
+    std::vector<int> table((size_t)seqs * pages);
+    for (int s = 0; s < seqs; ++s)
+        for (int pg = 0; pg < pages; ++pg) table[s * pages + pg] = s * pages + pg;
+    std::vector<uint16_t> ql((size_t)rows * H * D), qr((size_t)rows * H * R),
+        kv((size_t)pages * seqs * BS * W), out((size_t)rows * H * D, 0xffff);
+    for (auto& v : ql) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : qr) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : kv) v = rad_f32_to_bf16(nrm(rng));
+    std::vector<double> want(out.size(), 0.0);
+    for (int r = 0; r < rows; ++r) {
+        int s = 0;
+        while (s + 1 < seqs && r >= cu[s + 1]) ++s;
+        const int vis = ctx[s] + (r - cu[s]) + 1;
+        for (int h = 0; h < H; ++h) {
+            double mx = -1e300, den = 0;
+            std::vector<double> w(vis);
+            for (int t = 0; t < vis; ++t) {
+                const uint16_t* c = &kv[((size_t)(s * pages + t / BS) * BS + t % BS) * W];
+                double sc = 0;
+                for (int j = 0; j < D; ++j)
+                    sc += rad_bf16_to_f32(ql[(size_t)(r * H + h) * D + j]) *
+                          rad_bf16_to_f32(c[j]);
+                for (int j = 0; j < R; ++j)
+                    sc += rad_bf16_to_f32(qr[(size_t)(r * H + h) * R + j]) *
+                          rad_bf16_to_f32(c[D + j]);
+                sc *= scale;
+                w[t] = std::exp(sc);
+                mx = std::max(mx, sc);
+            }
+            (void)mx;
+            den = 0;
+            for (int t = 0; t < vis; ++t) den += w[t];
+            for (int t = 0; t < vis; ++t) {
+                const uint16_t* c = &kv[((size_t)(s * pages + t / BS) * BS + t % BS) * W];
+                for (int j = 0; j < D; ++j)
+                    want[(size_t)(r * H + h) * D + j] += (w[t] / den) * rad_bf16_to_f32(c[j]);
+            }
+        }
+    }
+    RadTensor t[7] = { tens(ql.data(), RAD_BF16, { rows, H, D }),
+                       tens(qr.data(), RAD_BF16, { rows, H, R }),
+                       tens(kv.data(), RAD_BF16, { (int64_t)pages * seqs, 1, BS, W }),
+                       tens(table.data(), RAD_I32, { seqs, pages }),
+                       tens(cu.data(), RAD_I32, { seqs + 1 }),
+                       tens(ctx.data(), RAD_I32, { seqs }),
+                       tens(out.data(), RAD_BF16, { rows, H, D }) };
+    RadParam p[8]{};
+    const char* keys[7] = { "M", "latent_dim", "rope_dim", "heads", "block_size", "seqs",
+                            nullptr };
+    const long long vals[7] = { rows, D, R, H, BS, seqs, 0 };
+    for (int i = 0; i < 6; ++i) {
+        p[i].key = keys[i];
+        p[i].kind = RAD_P_INT;
+        p[i].ival = vals[i];
+    }
+    p[6].key = "scale";
+    p[6].kind = RAD_P_F64;
+    p[6].dval = scale;
+    p[7].key = "dtype";
+    p[7].kind = RAD_P_STR;
+    p[7].sval = "bf16";
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 7;
+    a.p = p;
+    a.n_p = 8;
+    const int rc = r4d_rad_mla_full_attn(&a, nullptr);
+    if (rc != RAD_OK) {
+        std::printf("%-36s launch returned %d  FAIL\n", name, rc);
+        return 1;
+    }
+    double max_err = 0;
+    long bad = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        const float got = rad_bf16_to_f32(out[i]);
+        const double e = std::fabs(got - want[i]);
+        if (!std::isfinite(got) || e > 1e-5 + 0.008 * std::fabs(want[i])) ++bad;
+        if (std::isfinite(got)) max_err = std::max(max_err, e);
+    }
+    const bool ok = bad == 0;
+    std::printf("%-36s rows %3d seqs %d ctx %4d  max_abs %.2e  bad %ld  %s\n", name, rows, seqs,
+                context, max_err, bad, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     setenv("RADIANCE_MLA_CONFLICT_STATS", "1", 1);
     /* name, rows, heads, blocks, fill, swaps, context, scratch, form, expect_second, bitwise_a,
@@ -765,6 +864,19 @@ int main(int argc, char** argv) {
         if (filter && rows_cases[i].name.find(filter) == std::string::npos) continue;
         std::mt19937 rng(20261020u + (unsigned)i);
         fails += run_rows(rows_cases[i], rng);
+    }
+    const struct {
+        const char* name;
+        int rows, seqs, ctx;
+    } full_cases[] = { { "full: one sequence, long history", 8, 1, 100 },
+                       { "full: one sequence, short history", 3, 1, 4 },
+                       { "full: two sequences, ragged", 7, 2, 30 },
+                       { "full: decode row past the context", 1, 1, 200 } };
+    for (size_t i = 0; i < sizeof full_cases / sizeof full_cases[0]; ++i) {
+        if (filter && !std::strstr(full_cases[i].name, filter)) continue;
+        std::mt19937 rng(20261024u + (unsigned)i);
+        fails += run_full(full_cases[i].name, full_cases[i].rows, full_cases[i].seqs,
+                          full_cases[i].ctx, rng);
     }
     if (!filter || std::strstr("rowwise", filter)) {
         std::mt19937 rng(20261022u);

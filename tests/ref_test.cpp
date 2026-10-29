@@ -451,6 +451,41 @@ TEST(mla_attention_reads_one_latent_and_masks_the_last_selected_page) {
     CHECK_EQ(out.at(1), 0);
 }
 
+TEST(mla_full_attn_attends_the_rows_own_visible_history_with_the_rope_term) {
+    /* One sequence, two prefill rows on top of one context token: row 0 sees two tokens, row 1
+     * three. The score is the latent dot plus the rope dot. */
+    T ql(RAD_F32, { 2, 1, 2 }), qr(RAD_F32, { 2, 1, 1 }), kv(RAD_F32, { 2, 1, 2, 3 });
+    T table(RAD_I32, { 1, 2 }), cu(RAD_I32, { 2 }), ctx(RAD_I32, { 1 }), out(RAD_F32, { 2, 1, 2 });
+    ql.f({ 1, 1, 1, 1 });
+    qr.f({ 1, 1 });
+    kv.f({ 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0 });
+    table.n({ 0, 1 });
+    cu.n({ 0, 2 });
+    ctx.n({ 1 });
+    A a;
+    a.t(ql)
+        .t(qr)
+        .t(kv)
+        .t(table)
+        .t(cu)
+        .t(ctx)
+        .t(out)
+        .i("M", 2)
+        .i("latent_dim", 2)
+        .i("rope_dim", 1)
+        .i("heads", 1)
+        .i("block_size", 2)
+        .i("seqs", 1)
+        .d("scale", 1)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("mla_full_attn", a), RAD_OK);
+    CHECK_NEAR(out.at(0), 0.5f, 1e-6);
+    CHECK_NEAR(out.at(1), 0.5f, 1e-6);
+    const float e = std::exp(1.0f), e3 = std::exp(3.0f);
+    CHECK_NEAR(out.at(2), (e + e3) / (2 * e + e3), 1e-5);
+    CHECK_NEAR(out.at(3), (e + e3) / (2 * e + e3), 1e-5);
+}
+
 TEST(dsa_score_relu_is_per_head_before_signed_weights_and_masks_invalid_history) {
     T q(RAD_F8E4M3, { 2, 2, 2 }), qs(RAD_F32, { 2, 2 }), gate(RAD_F32, { 2, 2 });
     T k(RAD_F8E4M3, { 3, 2 }), ks(RAD_F32, { 3 }), bt(RAD_I32, { 2, 3 });
@@ -678,6 +713,160 @@ TEST(mla_projects_the_key_and_value_halves_with_opposite_orientations) {
     CHECK_EQ(out.at(3), 2);
 }
 
+/* The split 3-D form: the released per-head stacks, the K blocks [head_dim,latent,head] and the
+ * V blocks [latent,head_dim,head] (Ling-3.0's k_b and v_b), read in opposite orientations. */
+TEST(mla_projects_the_split_cubic_stacks_as_released) {
+    const int64_t h = 2, d = 2, l = 3;
+    T q(RAD_BF16, { 1, h, d }), wk(RAD_BF16, { d, l, h }), wv(RAD_BF16, { l, d, h }),
+        latent(RAD_BF16, { 1, h, l }), out(RAD_BF16, { 1, h, d });
+    q.f({ 2, -1, 3, 1 });
+    wk.f({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+    wv.f({ 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 });
+    A a;
+    a.t(q)
+        .t(wk)
+        .t(latent)
+        .t(wv)
+        .i("M", 7)
+        .i("heads", h)
+        .i("head_dim", d)
+        .i("latent_dim", l)
+        .s("mode", "absorb")
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_project", a), RAD_OK);
+    CHECK_EQ(latent.at(0), -5);
+    CHECK_EQ(latent.at(1), -3);
+    CHECK_EQ(latent.at(2), -1);
+    CHECK_EQ(latent.at(3), 14);
+    CHECK_EQ(latent.at(4), 22);
+    CHECK_EQ(latent.at(5), 30);
+    A b;
+    b.t(latent)
+        .t(wk)
+        .t(out)
+        .t(wv)
+        .i("M", 7)
+        .i("heads", h)
+        .i("head_dim", d)
+        .i("latent_dim", l)
+        .s("mode", "expand")
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_project", b), RAD_OK);
+    CHECK_EQ(out.at(0), -137);
+    CHECK_EQ(out.at(1), -155);
+    /* 1252 rounds to 1248 in BF16 (a 10-bit mantissa over the 8-bit field). */
+    CHECK_EQ(out.at(2), 1248);
+    CHECK_EQ(out.at(3), 1384);
+}
+
+/* The split 2-D form: the checkpoint's kv_b_proj halves, head-major rows [head * head_dim +
+ * head_dim, latent] per stack (Ling-3.0-tiny from the safetensors release). The K block of head
+ * h is the same matrix as the cubic form's Wk[., ., h] transposed into its rows. */
+TEST(mla_projects_the_split_2d_stacks_head_major) {
+    const int64_t h = 2, d = 2, l = 3;
+    T q(RAD_BF16, { 1, h, d }), wk(RAD_BF16, { h * d, l }), wv(RAD_BF16, { h * d, l }),
+        latent(RAD_BF16, { 1, h, l }), out(RAD_BF16, { 1, h, d });
+    q.f({ 2, -1, 3, 1 });
+    /* wk[h * d + i, j] = the cubic Wk[i, j, h] of the test above, rows in head-major order. */
+    wk.f({ 1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12 });
+    /* wv[h * d + i, j] = the cubic Wv[j, i, h]. */
+    wv.f({ 13, 17, 21, 15, 19, 23, 14, 18, 22, 16, 20, 24 });
+    A a;
+    a.t(q)
+        .t(wk)
+        .t(latent)
+        .t(wv)
+        .i("M", 7)
+        .i("heads", h)
+        .i("head_dim", d)
+        .i("latent_dim", l)
+        .i("split", 1)
+        .s("mode", "absorb")
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_project", a), RAD_OK);
+    CHECK_EQ(latent.at(0), -5);
+    CHECK_EQ(latent.at(1), -3);
+    CHECK_EQ(latent.at(2), -1);
+    CHECK_EQ(latent.at(3), 14);
+    CHECK_EQ(latent.at(4), 22);
+    CHECK_EQ(latent.at(5), 30);
+    A b;
+    b.t(latent)
+        .t(wk)
+        .t(out)
+        .t(wv)
+        .i("M", 7)
+        .i("heads", h)
+        .i("head_dim", d)
+        .i("latent_dim", l)
+        .i("split", 1)
+        .s("mode", "expand")
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_project", b), RAD_OK);
+    CHECK_EQ(out.at(0), -137);
+    CHECK_EQ(out.at(1), -155);
+    CHECK_EQ(out.at(2), 1248);
+    CHECK_EQ(out.at(3), 1384);
+}
+
+/* The MLA query's halves, compacted out of the pitched q_b output: head h keeps columns
+ * [offset, offset + width) of its pitch-6 run. */
+TEST(head_slice_compacts_one_column_run_from_each_head) {
+    T x(RAD_F32, { 2, 12 }), y(RAD_F32, { 2, 8 });
+    x.f({ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 });
+    A a;
+    a.t(x)
+        .t(y)
+        .i("M", 3)
+        .i("heads", 2)
+        .i("pitch", 6)
+        .i("offset", 2)
+        .i("width", 4)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("head_slice", a), RAD_OK);
+    CHECK_EQ(y.at(0), 2);
+    CHECK_EQ(y.at(1), 3);
+    CHECK_EQ(y.at(2), 4);
+    CHECK_EQ(y.at(3), 5);
+    CHECK_EQ(y.at(4), 8);
+    CHECK_EQ(y.at(5), 9);
+    CHECK_EQ(y.at(6), 10);
+    CHECK_EQ(y.at(7), 11);
+    CHECK_EQ(y.at(8), 14);
+    CHECK_EQ(y.at(9), 15);
+    CHECK_EQ(y.at(10), 16);
+    CHECK_EQ(y.at(11), 17);
+    CHECK_EQ(y.at(12), 20);
+    CHECK_EQ(y.at(13), 21);
+    CHECK_EQ(y.at(14), 22);
+    CHECK_EQ(y.at(15), 23);
+}
+
+/* The head-wise attention gate: y = x * sigmoid(g), one scalar per head across its columns.
+ * g = 0 gates at exactly half; g = 20 saturates to exactly 1 in f32. */
+TEST(attn_gate_scales_each_head_by_its_sigmoid) {
+    T x(RAD_F32, { 2, 4 }), g(RAD_F32, { 2, 2 });
+    x.f({ 1, 2, 3, 4, 5, 6, 7, 8 });
+    g.f({ 0, 20, 0, 20 });
+    A a;
+    a.t(x)
+        .t(g)
+        .t(x)
+        .i("M", 3)
+        .i("heads", 2)
+        .i("width", 2)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("attn_gate", a), RAD_OK);
+    CHECK_EQ(x.at(0), 0.5);
+    CHECK_EQ(x.at(1), 1);
+    CHECK_EQ(x.at(2), 3);
+    CHECK_EQ(x.at(3), 4);
+    CHECK_EQ(x.at(4), 2.5);
+    CHECK_EQ(x.at(5), 3);
+    CHECK_EQ(x.at(6), 7);
+    CHECK_EQ(x.at(7), 8);
+}
+
 TEST(moe_gather_preserves_f32_mixture_weights_between_bf16_expert_outputs) {
     T experts(RAD_BF16, { 2, 1 }), weights(RAD_F32, { 1, 2 }), sorted(RAD_I32, { 2 }),
         out(RAD_BF16, { 1, 1 });
@@ -874,6 +1063,139 @@ TEST(sigmoid_router_uses_correction_only_for_selection_and_stable_ties) {
     CHECK_EQ(w.at(1), 1.25f);
 }
 
+TEST(sigmoid_router_group_limited_selects_within_the_kept_groups) {
+    /* Two groups of four: group 1's two highest corrected scores sum above group 0's, so the
+     * group-limited top-2 is {4, 5} while the plain top-2 is {0, 4}. */
+    T lg(RAD_F32, { 1, 8 }), bias(RAD_F32, { 8 }), ids(RAD_I32, { 1, 2 }), w(RAD_F32, { 1, 2 });
+    lg.f({ std::log(9.0f), std::log(0.25f), std::log(1.0f / 19.0f), std::log(1.0f / 19.0f),
+           std::log(4.0f), std::log(7.0f / 3.0f), std::log(1.0f / 19.0f), std::log(1.0f / 19.0f) });
+    bias.f({ 0, 0, 0, 0, 0, 0, 0, 0 });
+    A a;
+    a.t(lg)
+        .t(bias)
+        .t(ids)
+        .t(w)
+        .i("M", 1)
+        .i("n_expert", 8)
+        .i("top_k", 2)
+        .i("n_group", 2)
+        .i("topk_group", 1)
+        .i("norm", 1)
+        .d("route_scale", 2.5)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("router_sigmoid_topk", a), RAD_OK);
+    CHECK_EQ(ids.at(0), 4);
+    CHECK_EQ(ids.at(1), 5);
+    CHECK_NEAR(w.at(0), 0.8f * 2.5f / 1.5f, 1e-5);
+    CHECK_NEAR(w.at(1), 0.7f * 2.5f / 1.5f, 1e-5);
+    A plain;
+    plain.t(lg)
+        .t(bias)
+        .t(ids)
+        .t(w)
+        .i("M", 1)
+        .i("n_expert", 8)
+        .i("top_k", 2)
+        .i("norm", 1)
+        .d("route_scale", 2.5)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("router_sigmoid_topk", plain), RAD_OK);
+    CHECK_EQ(ids.at(0), 0);
+    CHECK_EQ(ids.at(1), 4);
+    CHECK_NEAR(w.at(0), 0.9f * 2.5f / 1.7f, 1e-5);
+    CHECK_NEAR(w.at(1), 0.8f * 2.5f / 1.7f, 1e-5);
+    A bad;
+    bad.t(lg)
+        .t(bias)
+        .t(ids)
+        .t(w)
+        .i("M", 1)
+        .i("n_expert", 8)
+        .i("top_k", 2)
+        .i("n_group", 2)
+        .i("topk_group", 3)
+        .i("norm", 1)
+        .d("route_scale", 2.5)
+        .s("dtype", "f32");
+    CHECK_EQ(run("router_sigmoid_topk", bad), RAD_E_SHAPE);
+}
+
+/* The fused noaux_tc selection + scatter: the pair's outputs, and the shared arm's gate fill.
+ * The ids and weights are the `router_sigmoid_topk` outputs of the test above (same logits and
+ * bias), so the checked values are that test's; the sort is checked by its invariants. */
+TEST(router_sigmoid_topk_scatter_is_the_pair_and_fills_the_shared_gate) {
+    const int64_t M = 2, ne = 4, k = 2;
+    T lg(RAD_F32, { M, ne }), bias(RAD_F32, { ne }), ids(RAD_I32, { M, k }), w(RAD_F32, { M, k });
+    T sorted(RAD_I32, { M * k }), off(RAD_I32, { ne + 1 }), cnt(RAD_I32, { ne }),
+        gate(RAD_BF16, { M, 1 });
+    /* The group-limited case of the test above: the kept groups' experts win. */
+    lg.f({ 0.5f, 0.0f, 2.0f, -1.0f, 1.0f, -0.5f, 0.0f, 0.25f });
+    bias.f({ 0.1f, 0.0f, 0.0f, -0.3f });
+    A a;
+    a.t(lg)
+        .t(bias)
+        .t(ids)
+        .t(w)
+        .t(sorted)
+        .t(off)
+        .t(cnt)
+        .t(gate)
+        .i("M", 9)
+        .i("n_expert", ne)
+        .i("n_local", ne)
+        .i("top_k", k)
+        .i("n_group", 2)
+        .i("topk_group", 1)
+        .i("norm", 1)
+        .d("route_scale", 2.5)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("router_sigmoid_topk_scatter", a), RAD_OK);
+    /* The selection: on both rows group 0's top-2 sum beats group 1's, so both slots come from
+     * experts 0 and 1, in corrected-score order, renormalised by the uncorrected sigmoids. */
+    const float s0[2] = { 1.0f / (1.0f + std::exp(-0.5f)), 0.5f };
+    const float s1[2] = { 1.0f / (1.0f + std::exp(-1.0f)), 1.0f / (1.0f + std::exp(0.5f)) };
+    CHECK_EQ(ids.at(0), 0);
+    CHECK_EQ(ids.at(1), 1);
+    CHECK_EQ(ids.at(2), 0);
+    CHECK_EQ(ids.at(3), 1);
+    CHECK_NEAR(w.at(0), s0[0] * 2.5f / (s0[0] + s0[1]), 1e-5);
+    CHECK_NEAR(w.at(1), s0[1] * 2.5f / (s0[0] + s0[1]), 1e-5);
+    CHECK_NEAR(w.at(2), s1[0] * 2.5f / (s1[0] + s1[1]), 1e-5);
+    CHECK_NEAR(w.at(3), s1[1] * 2.5f / (s1[0] + s1[1]), 1e-5);
+    /* The sort: every slot placed once, the offsets a partition of [0, M*k], counts consistent. */
+    int64_t total = 0;
+    for (int64_t e = 0; e < ne; ++e) {
+        CHECK_EQ(off.at(e), total);
+        total += cnt.at(e);
+    }
+    CHECK_EQ(off.at(ne), total);
+    CHECK_EQ(total, M * k);
+    std::vector<int> seen(M * k, -1);
+    for (int64_t i = 0; i < M * k; ++i) seen[sorted.at(i)] = 1;
+    for (int64_t i = 0; i < M * k; ++i) CHECK_EQ(seen[i], 1);
+    for (int64_t r = 0; r < M; ++r) CHECK_EQ(gate.at(r), 1);
+    /* The gate-absent form: the same selection and sort, no fill. */
+    A b;
+    b.t(lg)
+        .t(bias)
+        .t(ids)
+        .t(w)
+        .t(sorted)
+        .t(off)
+        .t(cnt)
+        .i("M", 9)
+        .i("n_expert", ne)
+        .i("n_local", ne)
+        .i("top_k", k)
+        .i("n_group", 2)
+        .i("topk_group", 1)
+        .i("norm", 1)
+        .d("route_scale", 2.5)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("router_sigmoid_topk_scatter", b), RAD_OK);
+    CHECK_EQ(off.at(ne), M * k);
+}
+
 TEST(grouped_mxfp4_preserves_e2m1_codes_and_e8m0_scales) {
     T input(RAD_F8E4M3, { 2, 64 });
     std::vector<float> values(128, 1.0f);
@@ -965,7 +1287,7 @@ TEST(op_vocabulary) {
     static const char* kOps[] = {
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
         "mtp_enter",
-        "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
+        "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "router_sigmoid_topk_scatter", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_full_attn", "mla_project", "head_slice", "attn_gate", "gemm_nt_f32",
         "kda_update",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
         "seg_softmax_pool",
@@ -9868,6 +10190,11 @@ std::vector<Geo> geometries() {
                               .i("block_size", 4).d("scale", 0.125).s("dtype", "f32")),
         G("mla_project", "M", 3, a.i("M", R).i("heads", 2).i("head_dim", 4).i("latent_dim", 6)
                                  .s("mode", "absorb").s("dtype", "bf16")),
+        G("mla_full_attn", "M", 3, a.i("M", R).i("latent_dim", 8).i("rope_dim", 2).i("heads", 2)
+                                  .i("block_size", 4).i("seqs", 2).d("scale", 0.125).s("dtype", "f32")),
+        G("head_slice", "M", 3, a.i("M", R).i("heads", 2).i("pitch", 6).i("offset", 2)
+                               .i("width", 4).s("dtype", "f32")),
+        G("attn_gate", "M", 3, a.i("M", R).i("heads", 2).i("width", 4).s("dtype", "f32")),
         G("dsa_score", "M", 4, a.i("M", R).i("n", 8).i("heads", 2).i("blocks", 3).i("seqs", 2)
                                .s("dtype", "fp8_e4m3")),
         G("dsa_pool", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).s("dtype", "bf16")),
@@ -9876,6 +10203,9 @@ std::vector<Geo> geometries() {
         G("swiglu_clamped", "M", 3, a.i("M", R).i("n", 8).d("limit", 0.5).s("dtype", "f32")),
         G("router_sigmoid_topk", "M", 3, a.i("M", R).i("n_expert", 6).i("top_k", 2).i("norm", 1)
                                          .d("route_scale", 2.5).s("dtype", "f32")),
+        G("router_sigmoid_topk_scatter", "M", 3, a.i("M", R).i("n_expert", 6).i("n_local", 6)
+                                              .i("top_k", 2).i("n_group", 2).i("topk_group", 1)
+                                              .i("norm", 1).d("route_scale", 2.5).s("dtype", "f32")),
         G("conv1d", "M", 8, a.i("M", R).i("cin", 2).i("cout", 3).i("k", 3).i("dil", 1)
                             .s("dtype", "f32")),
         G("conv_t1d", "M", 8, a.i("M", R).i("cin", 2).i("cout", 3).i("stride", 2).s("dtype", "f32")),

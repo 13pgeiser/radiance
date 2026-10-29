@@ -12,6 +12,9 @@ struct GlmRouter {
         int64_t experts = 288, top_k = 8, rows = 32;
         int norm = 1;
         double route_scale = 2.5;
+        /* Group-limited selection: the `topk_group` of `n_group` groups with the largest sum of
+         * their two highest corrected scores keep their experts; 0 leaves the plain top-k. */
+        int64_t n_group = 0, topk_group = 0;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -33,8 +36,11 @@ struct GlmRouter {
         w = wire;
         if (!b || !name || !src.weight || !src.correction || g.n_embd < 1 || c.experts < 1 ||
             c.experts > 512 || c.top_k < 1 || c.top_k > c.experts || c.rows < 1 ||
-            c.rows > g.max_tok || !std::isfinite(c.route_scale) || c.route_scale <= 0 || !w.input ||
-            !w.logits || !w.ids || !w.weights || w.logits == w.weights)
+            c.rows > g.max_tok || !std::isfinite(c.route_scale) || c.route_scale <= 0 ||
+            (c.n_group < 0 || (c.n_group > 0 && (c.n_group >= c.experts ||
+                                                 c.experts % c.n_group != 0 ||
+                                                 c.topk_group < 1 || c.topk_group > c.n_group))) ||
+            !w.input || !w.logits || !w.ids || !w.weights || w.logits == w.weights)
             return RAD_E_INVAL;
         const char *pn = nm.f("%s.weight", name), *cn = nm.f("%s.correction", name);
         RAD_ARCH_TRY(map_copy(b, pn, src.weight));
@@ -56,7 +62,8 @@ struct GlmRouter {
             rw(b,
                RAD_OP(b, "router_sigmoid_topk",
                       RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.experts),
-                                 RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm),
+                                 RAD_INT("top_k", c.top_k), RAD_INT("n_group", c.n_group),
+                                 RAD_INT("topk_group", c.topk_group), RAD_INT("norm", c.norm),
                                  RAD_F64("route_scale", c.route_scale), RAD_STR("dtype", "f32")),
                       RAD_WEIGHTS(correction)),
                { w.logits }, { w.ids, w.weights });

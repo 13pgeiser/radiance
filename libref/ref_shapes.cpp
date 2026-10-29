@@ -766,14 +766,21 @@ int ref_router_sigmoid_topk_shape(const RadParam* p, int n_p, int operand, RadOp
 int ref_mla_project_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0), d = gi(p, n_p, "head_dim", 0),
                   l = gi(p, n_p, "latent_dim", 0);
+    const int split = gi(p, n_p, "split", 0);
     const char* mode = gs(p, n_p, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
     if (M < 1 || h < 1 || d < 1 || l < 1 || (!absorb && !expand)) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(RAD_BF16, { M, h, absorb ? d : l });
-    o.t(RAD_BF16, { h * 2 * d, l });
+    /* The shared matrix form is one [2d, l] block a head; the split form is one [d, l] block a
+     * head per stack, head-major rows. */
+    o.t(RAD_BF16, { h * (split ? d : 2 * d), l });
     o.t(RAD_BF16, { M, h, absorb ? l : d });
+    if (split)
+        o.t(RAD_BF16, { h * d, l });
+    else
+        o.skip();   /* the shared form's second slot */
     return o.finish("mla_project", operand, out);
 }
 int ref_dsa_query_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -829,6 +836,47 @@ int ref_mla_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     o.t_idx({ M }, 0, B * bs, 0);
     o.t(dtype, { M, H, D });
     return o.finish("mla_attn", operand, out);
+}
+int ref_mla_full_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), D = gi(p, n_p, "latent_dim", 0),
+                  R = gi(p, n_p, "rope_dim", 0), H = gi(p, n_p, "heads", 0);
+    const int64_t bs = gi(p, n_p, "block_size", 0), S = gi(p, n_p, "seqs", 0),
+                  pages = std::max((int64_t)2, S * bs * 4);
+    if (M < 1 || D < 1 || D > 2048 || R < 0 || R > 256 || H < 1 || bs < 1 || S < 1 || S > M)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t dtype = act_dt(p, n_p);
+    Opd o;
+    o.t(dtype, { M, H, D });
+    o.t(dtype, { M, H, R });
+    o.t(dtype, { pages, 1, bs, D + R });
+    o.t_idx({ S, 4 * bs }, pages, -1, 0);
+    o.t_idx({ S + 1 }, M, -1, RAD_OPD_F_IDX_CU);
+    o.t_idx({ S }, 0, 1 << 24, 0);
+    o.t(dtype, { M, H, D });
+    return o.finish("mla_full_attn", operand, out);
+}
+int ref_head_slice_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0),
+                  pitch = gi(p, n_p, "pitch", 0), off = gi(p, n_p, "offset", 0),
+                  width = gi(p, n_p, "width", 0);
+    if (M < 1 || h < 1 || pitch < 1 || off < 0 || width < 1 || off + width > pitch)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, h * pitch });
+    o.t(D, { M, h * width });
+    return o.finish("head_slice", operand, out);
+}
+int ref_attn_gate_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0),
+                  width = gi(p, n_p, "width", 0);
+    if (M < 1 || h < 1 || width < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, h * width });
+    o.t(D, { M, h });
+    o.t(D, { M, h * width });
+    return o.finish("attn_gate", operand, out);
 }
 int ref_silu_mul_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
@@ -1839,6 +1887,27 @@ int ref_moe_scatter_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
 /* The two shape lists concatenated, with `expert_ids` named ONCE as an output -- it is what the
  * selection writes and what the sort reads. The sort's three outputs are sized by THIS RANK'S
  * SLICE (`n_local`, absent means the slice is the router), exactly as in libr4d's shape. */
+int ref_router_sigmoid_topk_scatter_shape(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0);
+    const int64_t k  = gi(p, n_p, "top_k", 0);
+    const int64_t nl = gi(p, n_p, "n_local", ne);
+    if (M <= 0 || ne <= 0 || k <= 0 || k > ne || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne });                                /* logits */
+    o.t((uint32_t)RAD_F32, { ne });                   /* bias */
+    o.t((uint32_t)RAD_I32, { M, k });                 /* ids */
+    o.t(D, { M, k });                                 /* weights */
+    o.t((uint32_t)RAD_I32, { M * k });                /* sorted_tok */
+    o.t((uint32_t)RAD_I32, { nl + 1 });               /* expert_offset */
+    o.t((uint32_t)RAD_I32, { nl });                   /* expert_count */
+    o.t((uint32_t)RAD_BF16, { M, 1 });                /* the ungated shared arm's gate */
+    o.t((uint32_t)RAD_I32, { M * k });                /* the expert-parallel inverse sort */
+    return o.finish("router_sigmoid_topk_scatter", operand, out);
+}
+
 int ref_router_topk_scatter_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M  = gi(p, n_p, "M", 0);
     const int64_t ne = gi(p, n_p, "n_expert", 0);
