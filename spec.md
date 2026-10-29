@@ -925,7 +925,7 @@ utilisation fraction:
 |---|---|
 | `--gpu-headroom-mib` | VRAM left unclaimed on every card (default 96) |
 | `--host-pool-mib` | the pinned host tier |
-| `--host-headroom-mib` | host RAM left free for the system at startup (default 4096) |
+| `--host-headroom-mib` | host RAM left free for the system at startup (default 4096); a snapshot store's floor takes back the shortfall from it, down to 1 GiB |
 | `--weights-disk-tier` | the file tier for weights, read from the container; needs `O_DIRECT` |
 | `--max-model-len`, `--max-num-seqs` | the KV cache's bound |
 | `--kv-resident` | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card; off by default. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing; ignored with a warning on an architecture that cannot stream (docs/KV-STREAMING.md) |
