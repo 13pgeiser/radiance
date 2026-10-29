@@ -13,6 +13,7 @@
  */
 #include "exl3dense.h"
 #include "exl3dense_linear.h"
+#include "embed_tq.h"
 
 namespace {
 
@@ -138,6 +139,41 @@ const RadKernelInfo kRef = {
     nullptr, nullptr,
 };
 
+/* embed_tq (embed_tq.h): the token table quantised by rtn with a codebook under fwht128. */
+const RadConstraint kEmbedTqConstraints[] = {
+    RAD_CDIV("n_embd", 128),
+};
+
+const RadKernelInfo kEmbedTqDevice = {
+    "embed_tq_gather", EMBED_TQ_OP, "vocab",
+    "x[m] = bf16(H128(table[code] * scale)) of row tokens[m], one workgroup a token, the core's decode order",
+    "n_embd % 128 == 0, bits 1..8; an id outside [0, n_vocab) writes a zero row",
+    "i32 tokens, uB codes, bf16 scale per 128, f32 table, bf16 x",
+    RAD_DOMAIN_DEVICE, 50,
+    kEmbedTqConstraints, (int)(sizeof kEmbedTqConstraints / sizeof kEmbedTqConstraints[0]),
+    nullptr, 0, nullptr,
+    nullptr, nullptr,
+    embed_tq_device_launch,
+    nullptr, embed_tq_layout, nullptr,
+    embed_tq_shape,
+    nullptr, nullptr,
+};
+
+const RadKernelInfo kEmbedTqHost = {
+    "ref_embed_tq", EMBED_TQ_OP, "vocab",
+    "the host row: the same decode, products and butterfly in the same order",
+    "n_embd % 128 == 0, bits 1..8",
+    "i32 tokens, uB codes, bf16 scale per 128, f32 table, bf16 x",
+    RAD_DOMAIN_HOST, 0,
+    kEmbedTqConstraints, (int)(sizeof kEmbedTqConstraints / sizeof kEmbedTqConstraints[0]),
+    nullptr, 0, nullptr,
+    nullptr, nullptr,
+    embed_tq_host_launch,
+    nullptr, embed_tq_layout, nullptr,
+    embed_tq_shape,
+    nullptr, nullptr,
+};
+
 }  /* namespace */
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
@@ -146,7 +182,7 @@ extern "C" int rad_plugin_reference(void) { return 0; }
 
 extern "C" int rad_kernel_reference(int i) {
 #ifdef EXL3DENSE_WITH_DEVICE
-    return i == 2 || i == 4;
+    return i == 2 || i == 4 || i == 6;
 #else
     (void)i;
     return 1;
@@ -154,19 +190,22 @@ extern "C" int rad_kernel_reference(int i) {
 }
 
 extern "C" int rad_kernel_schema_count(void) {
-    return exl3dense_linear_schema_count() + exl3dense_schema_count();
+    return exl3dense_linear_schema_count() + exl3dense_schema_count() + 1;
 }
 
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const int nl = exl3dense_linear_schema_count();
-    return i < nl ? exl3dense_linear_schema_at(i) : exl3dense_schema_at(i - nl);
+    const int nd = exl3dense_schema_count();
+    if (i < nl) return exl3dense_linear_schema_at(i);
+    if (i < nl + nd) return exl3dense_schema_at(i - nl);
+    return i == nl + nd ? embed_tq_schema() : nullptr;
 }
 
 extern "C" int rad_kernel_count(void) {
 #ifdef EXL3DENSE_WITH_DEVICE
-    return 5;
+    return 7;
 #else
-    return 2;
+    return 3;
 #endif
 }
 
@@ -178,12 +217,15 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     case 2: return &kLinearRef;
     case 3: return &kDevice;
     case 4: return &kRef;
+    case 5: return &kEmbedTqDevice;
+    case 6: return &kEmbedTqHost;
     default: return nullptr;
     }
 #else
     switch (i) {
     case 0: return &kLinearRef;
     case 1: return &kRef;
+    case 2: return &kEmbedTqHost;
     default: return nullptr;
     }
 #endif
