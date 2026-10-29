@@ -31,6 +31,7 @@ set(EXL3DENSE_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exports.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.cpp
     ${EXL3IMPORT}/common/exl3_decode.c)
 set(EXL3DENSE_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -48,7 +49,8 @@ else()
   rad_add_plugin(exl3dense kernels
                   SOURCES ${EXL3DENSE_COMMON} INCLUDES ${EXL3DENSE_INCLUDES}
                   HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense.hip
-                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip)
+                              ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.hip)
   target_compile_definitions(exl3dense PRIVATE EXL3DENSE_WITH_DEVICE=1)
 endif()
 
