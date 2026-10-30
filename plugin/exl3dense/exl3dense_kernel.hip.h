@@ -1,7 +1,7 @@
 /* exl3dense_kernel.hip.h -- the device implementation of exl3_dequant_bf16.
  *
- * Shared by the plugin's launch adapter (exl3dense.hip) and the standalone device test
- * (tests/gpu_vector_test.hip), so the test runs exactly the instructions the plugin serves.
+ * Included by the plugin's launch adapter (exl3dense.hip); a device test can include it to run exactly
+ * the instructions the plugin serves.
  *
  * One workgroup per 128x128 output tile. That tile is exactly the unit the arithmetic decomposes
  * into: the k-Hadamard is block-diagonal over 128 columns, and the n-Hadamard is block-diagonal
