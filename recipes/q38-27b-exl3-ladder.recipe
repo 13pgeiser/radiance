@@ -10,7 +10,7 @@
 # branch SC_<SIZE>bpw_<HASH>), RELATIVE to where rad-convert runs, so the container records a
 # name and not a machine path:
 #
-#   EXL3_SRC=turboderp/Qwen3.8-27B-exl3/SC_2.20bpw_...   # per point; see tools/make_exl3_ladder.sh
+#   EXL3_SRC=turboderp/Qwen3.8-27B-exl3/SC_2.20bpw_...   # per point (SC_* or plain branch)
 #
 # `bits=` is deliberately ABSENT: the exl3 quantiser is import-only (the trellis is exllamav3's,
 # read from $EXL3_SRC), and with no bits= it reads K from each weight's own trellis in the source

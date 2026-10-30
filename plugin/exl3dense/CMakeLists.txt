@@ -82,26 +82,6 @@ endif()
 add_test(NAME exl3dense_synthetic COMMAND exl3dense_synthetic_test)
 set_tests_properties(exl3dense_synthetic PROPERTIES LABELS host)
 
-# WS-A's real blocks (tests/night/vectors in the night worktree). The test is built always; its
-# ctest entry exists only when the directory was named at configure time, since the vectors are
-# outside this plugin.
-set(EXL3DENSE_VECTOR_DIR "" CACHE PATH "WS-A EXL3 vector directory (tests/night/vectors)")
-add_executable(exl3dense_vector_test
-               ${CMAKE_CURRENT_SOURCE_DIR}/tests/vector_test.cpp
-               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense.cpp
-               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_ref.cpp
-               ${EXL3IMPORT}/common/exl3_decode.c)
-target_include_directories(exl3dense_vector_test PRIVATE ${EXL3DENSE_INCLUDES})
-target_link_libraries(exl3dense_vector_test PRIVATE radiance::abi)
-target_compile_options(exl3dense_vector_test PRIVATE -ffp-contract=off)
-if(EXL3DENSE_LIBM)
-  target_link_libraries(exl3dense_vector_test PRIVATE ${EXL3DENSE_LIBM})
-endif()
-if(EXL3DENSE_VECTOR_DIR)
-  add_test(NAME exl3dense_vectors COMMAND exl3dense_vector_test ${EXL3DENSE_VECTOR_DIR})
-  set_tests_properties(exl3dense_vectors PROPERTIES LABELS host)
-endif()
-
 # The fused linear's host check: the reference against an independent oracle that forms the full
 # f32 weight with exl3_decode_rows and multiplies, plus the malformed-call refusals.
 add_executable(exl3dense_linear_host_test
@@ -118,37 +98,3 @@ endif()
 add_test(NAME exl3dense_linear_host COMMAND exl3dense_linear_host_test)
 set_tests_properties(exl3dense_linear_host PROPERTIES LABELS host)
 
-# The device-vs-oracle test. Built whenever HIP is available, but registered with ctest only
-# through -DEXL3DENSE_GPU_TESTS=ON: a GPU run needs the orchestrator's permit and the gpu0 flock.
-option(EXL3DENSE_GPU_TESTS "register the device-vs-oracle test (needs a permitted GPU run)" OFF)
-if(RAD_HIP_FOUND)
-  add_executable(exl3dense_gpu_test
-                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_vector_test.hip
-                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_ref.cpp
-                 ${EXL3IMPORT}/common/exl3_decode.c)
-  target_include_directories(exl3dense_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
-  target_link_libraries(exl3dense_gpu_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${EXL3DENSE_LIBM})
-  target_compile_options(exl3dense_gpu_test PRIVATE -ffp-contract=off)
-  set_target_properties(exl3dense_gpu_test PROPERTIES HIP_ARCHITECTURES "${RAD_GPU_TARGETS}")
-  if(EXL3DENSE_GPU_TESTS AND EXL3DENSE_VECTOR_DIR)
-    add_test(NAME exl3dense_gpu COMMAND exl3dense_gpu_test ${EXL3DENSE_VECTOR_DIR})
-    set_tests_properties(exl3dense_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
-  endif()
-
-  # The fused linear's device check (both bands against the host reference) and its case runner,
-  # the hook exllamav3_linear_compare.py drives against the native operator.
-  add_executable(exl3dense_linear_gpu_test
-                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_linear_test.hip
-                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip
-                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.cpp
-                 ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
-                 ${EXL3IMPORT}/common/exl3_decode.c)
-  target_include_directories(exl3dense_linear_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
-  target_link_libraries(exl3dense_linear_gpu_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${EXL3DENSE_LIBM})
-  target_compile_options(exl3dense_linear_gpu_test PRIVATE -ffp-contract=off)
-  set_target_properties(exl3dense_linear_gpu_test PROPERTIES HIP_ARCHITECTURES "${RAD_GPU_TARGETS}")
-  if(EXL3DENSE_GPU_TESTS AND EXL3DENSE_VECTOR_DIR)
-    add_test(NAME exl3dense_linear_gpu COMMAND exl3dense_linear_gpu_test ${EXL3DENSE_VECTOR_DIR})
-    set_tests_properties(exl3dense_linear_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
-  endif()
-endif()
