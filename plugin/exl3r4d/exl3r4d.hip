@@ -3962,6 +3962,147 @@ __global__ void __launch_bounds__(256) exl3r4d_nt_prep_kernel(Exl3r4dGemm p) {
       rotate128_math(bx, bs, p.x_bf16 == 0, lane);
 }
 
+// ============================================================================= T2: the two-pass prefill form (2026-10-30)
+// Pass 1 (wdec): every 16 x 16 tile of a column chunk of the weight decoded ONCE into its WMMA fragment order,
+// [ksteps][chunk tiles][32 lanes] v8h (decode_frag's bits), in the op's scratch. Pass 2 (t2 GEMM): a workgroup is
+// 128 rows x 256 columns, 8 waves (2 along M x 4 along N), each 64 rows x 64 columns (MT 4 x NPW 4 WMMA tiles):
+// the rotated activation rows (the prep kernel's region) staged through LDS in fragment order (one 16-B read a
+// fragment), the decoded weight fragments read straight from global a chunk (KC steps) ahead into registers, one
+// barrier a chunk; row blocks grouped (GROUP) so the workgroups in flight share a column block's weight in L2.
+// Per output: one WMMA a 16 k in ascending order from zero, the same fragments as nt_pass; the epilogue is
+// epilogue_block with nt_pass's EPIC sum order, so the output is BYTE-IDENTICAL to nt_pass (checked: ntbench
+// out-hash at 600..2048 rows, every K, gate_up/down/GDN/head shapes; calib-A KLD scores byte-identical at TP1 and TP2,
+// and on a 64k-token document). Below EXL3R4D_T2_MIN rows nt_pass is faster (the whole weight's decode is a fixed
+// cost; crossover ~450-512 rows). EXL3R4D_T2_OFF=1 (env) forces nt_pass.
+// gfx1201: gate_up 2048x34816x5120 k4 8.08 -> 6.74 ms, down 4.33 -> 3.65, head 248320 rows 65.9 -> 48.1; the GEMM core
+// alone ~130-137 TFLOPS (85% of the card's sustained f16 WMMA peak, 158). Standalone core: kldtool/bench/tlgemm.hip.
+#ifndef EXL3R4D_T2
+#define EXL3R4D_T2 1
+#endif
+#define T2_MT 4
+#define T2_NPW 4
+#define T2_WM 2
+#define T2_WN 4
+#define T2_KC 2
+#define T2_GROUP 8
+#define T2_BM (16 * T2_MT * T2_WM)
+#define T2_BN (16 * T2_NPW * T2_WN)
+#define T2_CHUNK_BYTES EXL3R4D_T2_CHUNK_BYTES   // the decoded weight's scratch: a column chunk of at most this
+#if EXL3R4D_NCLS == 2 && !EXL3R4D_GD4
+// p.raw: the decoded chunk; p.n_expert (unused by the dense op): the chunk's first column; p.top_k: its columns.
+template <int BITS>
+__global__ void __launch_bounds__(256) exl3r4d_wdec_kernel(Exl3r4dGemm p) {
+  const Planes w = planes_of(p, 0);
+  using P = Plan<BITS>;
+  constexpr int NW = P::NW, WORDS = P::WORDS;
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int n0 = p.n_expert, ntc = p.top_k / 16, ntiles = w.rows / 16;
+  const size_t tile = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
+  if (tile >= (size_t)ntc * (w.cols / 16)) return;
+  const size_t ks = tile / ntc, nt = tile % ntc;
+  const P plan(lane);
+  const gu8 tb = (gu8)(const unsigned char*)w.codes + (ks * ntiles + n0 / 16 + nt) * WORDS * 4;
+  unsigned wd[2][NW];
+#pragma unroll
+  for (int r = 0; r < 2; r++)
+#pragma unroll
+    for (int x = 0; x < NW; x++) wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
+  ((v8h*)p.raw)[tile * WAVE32 + lane] = decode_frag<BITS, NW>(wd, plan.shift);
+}
+
+__global__ void __launch_bounds__(256) exl3r4d_gemm_t2_kernel(Exl3r4dGemm p) {
+  extern __shared__ float lds[];
+  const Planes w = planes_of(p, 0);
+  constexpr int MT = T2_MT, NPW = T2_NPW, WN = T2_WN, KC = T2_KC, BM = T2_BM, BN = T2_BN, NTH = 256;
+  constexpr int RT = BM / 16, ASLAB = RT * KC * WAVE32 * 8;   // halfs, [RT][KC][32] v8h
+  constexpr int NLA = BM * KC * 2 / NTH;
+  static_assert(BM * KC * 2 % NTH == 0, "every thread loads the same number of activation chunks");
+  const int tid = (int)threadIdx.x, lane = tid % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  const int wm = wave / WN, wn = wave % WN;
+  const int M = p.T, n0 = p.n_expert, NC = p.top_k, ntc = NC / 16;
+  const int nmb = (M + BM - 1) / BM, nnb = NC / BN, lin = (int)blockIdx.x;
+  const int per = T2_GROUP * nnb, first = lin / per * T2_GROUP, r0 = lin % per;
+  const int gm = min(nmb - first, T2_GROUP);
+  const int mb = first + r0 % gm, nb = r0 / gm;
+  const int m0 = mb * BM, ntile0 = nb * (BN / 16), ksteps = w.cols / 16;
+  const int width = w.rows;
+  const int col0 = n0 + nb * BN;                       // this workgroup's first output column
+  const int mat_a = (w.suh1 != w.suh && col0 >= width / 2) ? 1 : 0;
+  const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols;
+  const v8h* const wdec = (const v8h*)p.raw;
+  _Float16* const abuf = (_Float16*)lds;
+  v4u sa[NLA];
+  auto load = [&](int c) {
+#pragma unroll
+    for (int i = 0; i < NLA; i++) {
+      const int idx = tid + NTH * i, r = idx / (2 * KC), q = idx % (2 * KC);
+      const int gr = m0 + r < M ? m0 + r : M - 1;
+      sa[i] = *(const v4u*)(xrow + (size_t)gr * p.xr_pitch + c * KC * 16 + q * 8);
+    }
+  };
+  auto store = [&](int b) {
+#pragma unroll
+    for (int i = 0; i < NLA; i++) {
+      const int idx = tid + NTH * i, r = idx / (2 * KC), q = idx % (2 * KC);
+      {
+        const int rt = r / 16, n = r % 16, u = q / 2, qh = q % 2;
+        _Float16* const t0 = abuf + b * ASLAB + (rt * KC + u) * WAVE32 * 8 + qh * 4;
+        *(v2u*)(t0 + n * 8) = (v2u){sa[i][0], sa[i][1]};
+        *(v2u*)(t0 + (n + 16) * 8) = (v2u){sa[i][2], sa[i][3]};
+      }
+    }
+  };
+  v8h wq[KC][NPW];
+  auto wfetch = [&](int ks, v8h (&o)[NPW]) {
+#pragma unroll
+    for (int j = 0; j < NPW; j++) o[j] = wdec[((size_t)ks * ntc + ntile0 + wn * NPW + j) * WAVE32 + lane];
+  };
+  v8f acc[MT][NPW];
+#pragma unroll
+  for (int t = 0; t < MT; t++)
+#pragma unroll
+    for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
+#pragma unroll
+  for (int u = 0; u < KC; u++) wfetch(u, wq[u]);
+  const int nch = ksteps / KC;
+  // chunk c + 2's rows are loaded at the end of iteration c and stored at the end of c + 1: every wait in the loop
+  // targets loads a whole iteration old (gfx12's load counter retires in order). tlgemm.hip: 137 vs 125 TFLOPS.
+  load(0);
+  store(0);
+  load(min(1, nch - 1));
+  lds_barrier();
+  for (int c = 0; c < nch; c++) {
+    const v8h* const ab = (const v8h*)(abuf + (c & 1) * ASLAB);
+#pragma unroll
+    for (int u = 0; u < KC; u++) {
+      v8h af[MT];
+#pragma unroll
+      for (int t = 0; t < MT; t++) af[t] = ab[((wm * MT + t) * KC + u) * WAVE32 + lane];
+#pragma unroll
+      for (int j = 0; j < NPW; j++)
+#pragma unroll
+        for (int t = 0; t < MT; t++) acc[t][j] = mma(wq[u][j], af[t], acc[t][j]);
+      wfetch(min((c + 1) * KC + u, ksteps - 1), wq[u]);
+    }
+    __builtin_amdgcn_sched_barrier(0);   // the store stays after the WMMAs (the compiler hoisted it: a full stall)
+    store((c + 1) & 1);
+    load(min(c + 2, nch - 1));
+    lds_barrier();
+  }
+  // The epilogue: each 128-column block of the workgroup (waves wn 0..1 and 2..3) rotated as nt_pass's, per row group
+  const int nl = lane & 15;
+#pragma unroll
+  for (int t = 0; t < MT; t++) {
+    const int row = m0 + 16 * (wm * MT + t) + nl;
+    epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
+                                                lds + (wm * 2 + wn / 2) * 4096);
+  }
+}
+template <int B>
+static const void* wdec_fn() { return (const void*)exl3r4d_wdec_kernel<B>; }
+#endif
+
 template <int B>
 static const void* nt_fn(int npw, int mt) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
@@ -4004,6 +4145,34 @@ extern "C" int exl3r4d_launch_nt(const Exl3r4dGemm* a, int bits, int npw, void* 
                   : bits == 5 ? nt_fn<5>(npw, mt) : bits == 6 ? nt_fn<6>(npw, mt) : bits == 7 ? nt_fn<7>(npw, mt)
                   : nt_fn<8>(npw, mt);
   if (!fn) return RAD_E_SHAPE;
+#if EXL3R4D_T2
+  // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3r4d_nt_scratch sizes both).
+  if (a->T >= EXL3R4D_T2_MIN && a->raw && !getenv("EXL3R4D_T2_OFF") && a->y_cols % T2_BN == 0 && K % (16 * T2_KC) == 0) {
+    const int mats = a->cls[0].suh1 ? 2 : 1;
+    const long long tasks = (long long)a->T * (K / 128) * mats;
+    if (hipLaunchKernel((const void*)exl3r4d_nt_prep_kernel, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,
+                        (hipStream_t)stream) != hipSuccess)
+      return RAD_E_DEVICE;
+    const void* df = bits == 1 ? wdec_fn<1>() : bits == 2 ? wdec_fn<2>() : bits == 3 ? wdec_fn<3>() : bits == 4 ? wdec_fn<4>()
+                   : bits == 5 ? wdec_fn<5>() : bits == 6 ? wdec_fn<6>() : bits == 7 ? wdec_fn<7>() : wdec_fn<8>();
+    int nc = (int)(T2_CHUNK_BYTES / ((long long)K * 2)) / T2_BN * T2_BN;
+    if (nc < T2_BN) nc = T2_BN;
+    p.raw = a->raw;
+    for (int c0 = 0; c0 < a->y_cols; c0 += nc) {
+      const int ncols = min(nc, a->y_cols - c0);
+      p.n_expert = c0;
+      p.top_k = ncols;
+      const size_t tiles = (size_t)(ncols / 16) * (K / 16);
+      if (hipLaunchKernel(df, dim3((unsigned)((tiles + 7) / 8)), dim3(256), args, 0, (hipStream_t)stream) != hipSuccess)
+        return RAD_E_DEVICE;
+      const unsigned grid = (unsigned)(((a->T + T2_BM - 1) / T2_BM) * (ncols / T2_BN));
+      if (hipLaunchKernel((const void*)exl3r4d_gemm_t2_kernel, dim3(grid), dim3(256), args, (size_t)65536,
+                          (hipStream_t)stream) != hipSuccess)
+        return RAD_E_DEVICE;
+    }
+    return RAD_OK;
+  }
+#endif
   if (mt > 1 && EXL3R4D_NT_ALDS) {   // the slab's two buffers (the epilogue's tiles reuse them)
     const int64_t slab = 2LL * 16 * mt * rg * EXL3R4D_NT_AP * 2;
     if (smem < slab) smem = slab;

@@ -147,6 +147,11 @@ static int nt_fill(const RadArgs* a, Exl3r4dGemm* d)
     d->sorted = 0;
     d->off = 0;
     d->xr = a->scratch;     /* the GSCR region, [T][2 * K] f16 (the row's scratch) */
+    {   /* T2: the decoded weight chunk past the region, when the scratch holds it (exl3r4d_nt_scratch) */
+        const int64_t xr_bytes = ((int64_t)x->shape[0] * 2 * g.cols[0] * 2 + 255) / 256 * 256;
+        d->raw = x->shape[0] >= EXL3R4D_T2_MIN && a->scratch_bytes >= xr_bytes + EXL3R4D_T2_CHUNK_BYTES
+                     ? (float*)((char*)a->scratch + xr_bytes) : 0;
+    }
     d->xr_pitch = 2 * g.cols[0];
     d->x_pitch = x->stride[0];
     d->y_pitch = y->stride[0];
@@ -184,7 +189,7 @@ int64_t exl3r4d_nt_scratch(const RadArgs* a)
      * geometry): sized off the band's M and K alone. */
     Exl3Geom g;
     if (exl3_geom_parse(a->p, a->n_p, EXL3_NT, 0, &g) != RAD_OK) return -1;
-    return (g.M * 2 * g.cols[0] * 2 + 255) / 256 * 256;
+    return (g.M * 2 * g.cols[0] * 2 + 255) / 256 * 256 + (g.M >= EXL3R4D_T2_MIN ? EXL3R4D_T2_CHUNK_BYTES : 0);
 }
 
 /* ------------------------------------------------------------------ the weight's layout hooks (K 1..8, mul1)

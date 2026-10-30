@@ -10,6 +10,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* T2 (the two-pass prefill form, exl3r4d.hip): the dense op takes it from EXL3R4D_T2_MIN rows when its scratch holds
+ * the decoded weight chunk past the GSCR region (nt.c sizes it; the chunk pointer travels in the argument block's
+ * `raw`, which the dense op does not otherwise use). */
+#ifndef EXL3R4D_T2_MIN
+#define EXL3R4D_T2_MIN 512
+#endif
+#define EXL3R4D_T2_CHUNK_BYTES (192LL << 20)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
