@@ -1129,8 +1129,8 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
 #if EXL3R4D_ABLATE_EPI
         for (int e = 0; e < 8; e++) r[e] = xs[t * 256 + lane * 8 + e];
 #else
-        if constexpr (EPIC && OPW == 2) {  // both of the wave's tiles from one pass (o = 0 computes, o = 1 reuses)
-          if (o == 0) {
+        if constexpr (EPIC && OPW % 2 == 0) {  // each pair of the wave's tiles from one pass (even o computes, odd o reuses)
+          if (o % 2 == 0) {
 #pragma unroll
             for (int e = 0; e < 8; e++) { epc_e[e] = 0.f; epc_o[e] = 0.f; }
 #pragma unroll
@@ -1147,7 +1147,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
             }
           }
 #pragma unroll
-          for (int e = 0; e < 8; e++) r[e] = o == 0 ? epc_e[e] + epc_o[e] : epc_e[e] - epc_o[e];
+          for (int e = 0; e < 8; e++) r[e] = o % 2 == 0 ? epc_e[e] + epc_o[e] : epc_e[e] - epc_o[e];
         } else {
           had_tiles(xs, t, lane, r);
         }
