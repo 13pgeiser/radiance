@@ -119,10 +119,9 @@ mixed (the same pattern as `spechub`).
 
 ```sh
 cmake -S plugin/exl3dense -B build-exl3dense -G Ninja \
-      -DCMAKE_PREFIX_PATH=/home/orca/Projects/Quant/vendor/radiance-1.12.0 \
+      -DCMAKE_PREFIX_PATH=<radiance install prefix> \
       -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/amdclang++ \
-      -DRAD_GPU_TARGETS=gfx1201 \
-      -DEXL3DENSE_VECTOR_DIR=/home/orca/Projects/Quant/night-ws-A/tests/night/vectors
+      -DRAD_GPU_TARGETS=gfx1201
 cmake --build build-exl3dense -j4
 ctest --test-dir build-exl3dense -L host --output-on-failure
 ```
@@ -136,30 +135,12 @@ The plugin is gated to plugin ABI 27 and records `RADIANCE_VERSION` (1.12.0 `5a9
   every codebook, stacked `suh1`, a bf16 activation, M = 1..64. Bound 1e-3 relative L2
   (measured 3.6e-4 … 4.2e-4). Every malformed call is refused: null pointers, wrong
   dtypes/ranks/extents/strides, an unknown codebook, `suh1` on a non-256 N, overflowing products.
-- `exl3dense_linear_gpu_test` (GPU): the plugin's own two launch rows against the host reference,
-  bit for bit — WS-A's real 128x128 blocks at M = 1/8/16/17, every K × codebook at M = 16 and 33,
-  a 512x512 M=1024 prefill, the bands against each other at M = 16, and the launch-row refusals.
-  `--case DIR` runs one pass's operands through the band its M selects and writes `y.bin`; that is
-  the hook `exllamav3_linear_compare.py` drives.
-- `tests/exllamav3_linear_compare.py`: the strict gate. It runs the real device kernel and
-  exllamav3's own `exl3_gemv` on the same operands — WS-A's real blocks, non-square and TP-sliced
-  shapes, and the model's real shapes (lm_head 248320x5120 k3, an MLP down 5120x17408 k4,
-  12288x6144) — and reports `||ours - native||_2 / ||native||_2`. Bound 1e-3, 38 cases, worst
-  2.303e-4 against the native f32 output and 4.552e-4 against its f16 output
-  (`logs/night/ws-K-exllamav3-linear-gemm.log`). exllamav3's GEMV refuses M > 16, so the prefill
-  band's accuracy is covered by the two checks above: device == host reference bit for bit, and the
-  host reference within 1e-3 of the f32-weight oracle.
+- Device rows: checked against these host references bit for bit during development (the GPU tests and
+  the exllamav3 comparisons were development harnesses, not part of the plugin); the served path is
+  exl3r4d's, which is checked end to end (calib KLD byte-identical across its kernel forms).
 
 - `exl3dense_synthetic`: every `K=1..8` × `{3inst,mcg,mul1}` and stacked `suh1` cases, compared bit
   for bit with `exl3_decode_rows` + one RNE bf16; malformed args refuse.
-- `exl3dense_vectors`: WS-A's four real 128x128 blocks (`night-ws-A/tests/night/vectors/k3..k6`),
-  compared bit for bit with `oracle_bf16.bin`.
-- `exl3dense_gpu_test` (`-DEXL3DENSE_GPU_TESTS=ON`, label `gpu`): the same real blocks plus all
-  synthetic cases on the card; every output must be ≤1 bf16 ulp from the f32 oracle. GPU runs need
-  the orchestrator's permit and the `gpu0` flock; no model runs.
-- `tests/exllamav3_gemm_compare.py`: the WS-B check of `exl3_dequant_bf16`'s BF16 weight against
-  the same native operator. It measures the weight-round-trip cost (worst 1.842e-3) that
-  `exl3_dense` removes; kept as the record of why the second op exists.
 
 ## What is not implemented, and why
 
