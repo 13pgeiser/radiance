@@ -7,6 +7,7 @@
 #include "format/rope_override.h"
 #include "sample/host_ref.h"
 #include "server/oai.h"
+#include "server/http.h"
 #include "diag/diag.h"
 #include "util/kernel_list.h"
 #include "place/planner.h"
@@ -228,6 +229,9 @@ static const Flag g_flags[] = {
     { "--allow-host",         "NAME",   "a Host name the keyless loopback-only routes (/diagnostics,\n"
     "                                    /admin/control-vector, the LoRA and session admin) accept besides\n"
     "                                    localhost; repeatable" },
+    { "--trusted-proxy",      "CIDR",   "a network whose sockets may name the client behind them via\n"
+    "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"
+    "                                    never access; repeatable" },
     { "--served-model-name",  "NAME",   "the model id /v1/models lists and responses carry; default the container's name" },
     { "--mm-max-patches",     "N",      "patches one encoder pass carries, and so the largest image (a patch is 16x16\n"
                                         "pixels). Default `auto`: 16384 when the container carries a vision tower. 0\n"
@@ -860,6 +864,15 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!*v) { RAD_ERR("--allow-host takes a non-empty name"); return RAD_E_INVAL; }
             c->allow_hosts.emplace_back(v);
         }
+        else if (S("--trusted-proxy")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!server::cidr_valid(v)) {
+                RAD_ERR("--trusted-proxy takes a numeric network with a prefix length, like "
+                        "127.0.0.0/8 or ::1/128 (no brackets, no bare address), got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->trusted_proxies.emplace_back(v);
+        }
         else if (S("--served-model-name")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!*v) { RAD_ERR("--served-model-name takes a non-empty name"); return RAD_E_INVAL; }
@@ -1351,6 +1364,10 @@ const ShowRow kShow[] = {
           std::string o;
           for (const std::string& h : c.allow_hosts) o += (o.empty() ? "" : ",") + h;
           return o.empty() ? std::string("the loopback names only") : o; } },
+    { "--trusted-proxy",      [](const Config& c) {
+          std::string o;
+          for (const std::string& p : c.trusted_proxies) o += (o.empty() ? "" : ",") + p;
+          return o.empty() ? std::string("no socket vouches for a caller") : o; } },
     { "--served-model-name",  [](const Config& c) { return or_none(c.served_model_name, "the container's name"); } },
     { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
