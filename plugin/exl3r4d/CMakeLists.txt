@@ -1,12 +1,11 @@
-# exl3r4d -- the gfx1201 kernel library for the EXL3 routed-expert ops (moe_exl3_gate_up, moe_exl3_down), decode
-# band. Built from the repository's top level, or on its own against an installed radiance (R9):
+# exl3r4d -- the gfx1201 kernel library for the dense EXL3 linear (gemm_exl3_nt / exl3_dense). Built from the
+# repository's top level, or on its own against an installed radiance:
 #
 #   cmake -S kernels/exl3r4d -B build-exl3r4d -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #
 # DEVICE ONLY. The library exists when the radiance found has a device build (RAD_HIP_FOUND), -DRAD_WITH_HIP is
 # not OFF, and the build targets include gfx1201 (rad_plugin_gpu_targets); otherwise it is left out and said so --
-# a host-only build has nothing for it to serve (its host twin is kernels/exl3ref). The layout conversions are host
-# code and are tested in every build (tests/gpu/layout_test.c, label host).
+# a host-only build has nothing for it to serve (exl3dense's scalar rows are its host twin).
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(exl3r4d LANGUAGES C CXX)
@@ -56,11 +55,8 @@ if(EXL3R4D_HIP)
     enable_language(HIP)
   endif()
   rad_add_plugin(exl3r4d kernels
-    SOURCES rows.c launch.c layout.c nt.c ../exl3import/common/exl3_decode.c ../exl3import/common/exl3_layout.c
-            prefill.c                    # P5: the M > 16 band's hooks
-    HIP_SOURCES exl3r4d.hip exl3r4d_prefill.hip
-                exl3r4d_mod4.hip exl3r4d_prefill_mod4.hip   # v6: the same kernels at four classes
-                exl3r4d_gd_mod4.hip                         # v7: the fused gate_up_down at four classes
+    SOURCES rows.c layout.c nt.c ../exl3import/common/exl3_decode.c ../exl3import/common/exl3_layout.c
+    HIP_SOURCES exl3r4d_nt.hip
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ../exl3import/include ../exl3import/common
     GPU_TARGETS ${EXL3R4D_TARGETS})
   set_target_properties(exl3r4d PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -89,7 +85,4 @@ if(EXL3R4D_HIP)
   endif()
 endif()
 
-if(EXISTS ${EXL3_ROOT}/tests/gpu/CMakeLists.txt)
-  add_subdirectory(${EXL3_ROOT}/tests/gpu ${CMAKE_CURRENT_BINARY_DIR}/tests-gpu)
-  add_subdirectory(${EXL3_ROOT}/tests/gpu/prefill ${CMAKE_CURRENT_BINARY_DIR}/tests-gpu-prefill)   # P5
-endif()
+

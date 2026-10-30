@@ -15,54 +15,17 @@
 
 #include "rad_types.h"
 #include "exl3r4d_dev.h"
-#include "exl3r4d_prefill.h"
 
 // THE CLASS COUNT THIS TRANSLATION UNIT IS BUILT FOR (interface v6). 2: the parity ops' kernels, this source as it
 // always was. 4: the _mod4 ops' -- exl3r4d_mod4.hip and exl3r4d_prefill_mod4.hip compile the two kernel files again
 // with EXL3R4D_NCLS 4, and the names below make the same code take the four-class argument blocks (exl3r4d_dev.h,
 // Exl3r4dGemm4) and export its launches under their own names. Every place the code reads a class goes through
 // EXL3R4D_CLS_F / EXL3R4D_CLS_MAX, which at 2 are the field-by-field expressions the parity code always used.
-#ifndef EXL3R4D_NCLS
+// One weight, two class records in the argument block (the dense op uses class 0), plain blockDim.
 #define EXL3R4D_NCLS 2
-#endif
-#if EXL3R4D_NCLS == 4
-#define Exl3r4dCls Exl3r4dCls4
-#define Exl3r4dGemm Exl3r4dGemm4
-#define Exl3r4dPrefill Exl3r4dPrefill4
-#define exl3r4d_launch_gemm exl3r4d_launch_gemm4
-#define exl3r4d_launch_prep exl3r4d_launch_prep4
-#define exl3r4d_launch_prep_form exl3r4d_launch_prep_form4
-#define exl3r4d_launch_prefill exl3r4d_launch_prefill4
-// Class c's record, read straight from the kernel-argument segment (see planes_of): host code and constant indices
-// read the block as they always did.
-#define EXL3R4D_CLS_F(p, c, f) exl3r4d_karg_cls(c).f
-static __host__ __device__ __forceinline__ int32_t exl3r4d_max4(int32_t a, int32_t b, int32_t c, int32_t d) {
-  const int32_t ab = a > b ? a : b, cd = c > d ? c : d;
-  return ab > cd ? ab : cd;
-}
-#define EXL3R4D_CLS_MAX(p, f) exl3r4d_max4((p).cls[0].f, (p).cls[1].f, (p).cls[2].f, (p).cls[3].f)
-#elif EXL3R4D_NCLS == 2
-#define EXL3R4D_CLS_F(p, c, f) ((c) ? (p).cls[1].f : (p).cls[0].f)
-#define EXL3R4D_CLS_MAX(p, f) ((p).cls[0].f > (p).cls[1].f ? (p).cls[0].f : (p).cls[1].f)
-#else
-#error "EXL3R4D_NCLS is 2 (the parity ops) or 4 (the _mod4 ops)"
-#endif
-// EXL3R4D_GD4 (v7): the translation unit is exl3r4d_gd_mod4.hip -- the fused gate_up_down kernel at four classes and
-// nothing else, launched with 256 threads. Its block size is that constant, not blockDim: a kernel that reads no
-// implicit argument gets no hidden block (the argument segment is then all the 768-byte slot's).
-#ifndef EXL3R4D_GD4
 #define EXL3R4D_GD4 0
-#endif
-#if EXL3R4D_GD4
-#define EXL3R4D_BDIM 256u
-#define Exl3r4dFused Exl3r4dFused4       // its own types, so its kernel's and launch's symbols are its own
-#define Exl3r4dDnDelta Exl3r4dDnDelta4
-#define Exl3r4dDnCls Exl3r4dDnCls4
-#else
 #define EXL3R4D_BDIM blockDim.x
-#endif
 
-// Deletion-ablation switches of the shared helpers (readings only, never shipped; tests/gpu/build_variant.sh).
 #ifndef EXL3R4D_ABLATE_EPI     // 1: skip the output rotation (had16_lane + had_tiles), store raw sums
 #define EXL3R4D_ABLATE_EPI 0
 #endif
@@ -494,203 +457,13 @@ static __device__ __forceinline__ void load_h8(const _Float16* p, float (&v)[8])
   for (int e = 0; e < 8; e++) v[e] = (float)x[e];
 }
 
-// ----------------------------------------------------------------------------- radiance's routing
+// ----------------------------------------------------------------------------- a weight's planes
 
-// An entry of a weight-table operand (libr4d's wtab_at): the pointer array when s0 is 0, a stacked plane otherwise.
-// The table lives in device memory and the index is workgroup-uniform, so this is one scalar load.
 static __device__ __forceinline__ const unsigned char* entry_at(const void* tab, long long s0, int j) {
   if (s0 == 0) return (const unsigned char*)((const void* const*)tab)[j];
   return (const unsigned char*)tab + (size_t)j * (size_t)s0;
 }
 
-struct Run {
-  int e;      // the expert, or -1: a spare workgroup
-  int r0, r1; // its rows [r0, r1), clamped to [0, T)
-  int nlive;  // experts with a non-empty run
-};
-
-// The y-th expert (in id order) whose run [off[e], off[e+1]) holds at least one row of [0, T). Every thread
-// counts the live experts of a contiguous id range, a wave prefix and a cross-wave prefix in LDS number them,
-// and the thread whose range holds number `slot` names the expert. Two barriers, one load of expert_offset a
-// thread; the same answer in every workgroup of the column (it is arithmetic on the same table).
-static __device__ __forceinline__ int clamp_row(int v, int T) { return v < 0 ? 0 : (v > T ? T : v); }
-
-// EXL3R4D_FR_LDSB (radiance 1.4.0's lever 2; the default since engine v14): the run search's two barriers exchange LDS
-// only, so they need not be __syncthreads() (on gfx12 also a wait for every load and a vector-cache invalidate at
-// kernel start). 0: __syncthreads().
-#ifndef EXL3R4D_FR_LDSB
-#define EXL3R4D_FR_LDSB 1
-#endif
-#define FR_BAR() do { if (EXL3R4D_FR_LDSB) lds_barrier(); else __syncthreads(); } while (0)
-static __device__ Run find_run(const Exl3r4dGemm& p, int slot, int* sh) {
-  const int tid = threadIdx.x, nt = EXL3R4D_BDIM, lane = tid % WAVE32, wave = tid / WAVE32, nw = nt / WAVE32;
-  const int per = (p.n_expert + nt - 1) / nt, e0 = tid * per;
-  int cnt = 0;
-  for (int e = e0; e < e0 + per && e < p.n_expert; e++)
-    cnt += clamp_row(p.off[e + 1], p.T) > clamp_row(p.off[e], p.T);
-  int incl = cnt;
-#pragma unroll
-  for (int o = 1; o < WAVE32; o <<= 1) {
-    const int v = __shfl_up(incl, o, WAVE32);
-    if (lane >= o) incl += v;
-  }
-  if (tid == 0) sh[32] = -1;
-  if (lane == WAVE32 - 1) sh[wave] = incl;
-  FR_BAR();
-  int base = 0, total = 0;
-  for (int w = 0; w < nw; w++) {
-    const int c = sh[w];
-    base += w < wave ? c : 0;
-    total += c;
-  }
-  const int excl = base + incl - cnt;
-  if (cnt && slot >= excl && slot < excl + cnt) {
-    int k = slot - excl;
-    for (int e = e0; e < e0 + per && e < p.n_expert; e++)
-      if (clamp_row(p.off[e + 1], p.T) > clamp_row(p.off[e], p.T) && k-- == 0) {
-        sh[32] = e;
-        break;
-      }
-  }
-  FR_BAR();
-  Run r;
-  r.e = sh[32];
-  r.nlive = total;
-  r.r0 = r.e >= 0 ? clamp_row(p.off[r.e], p.T) : 0;
-  r.r1 = r.e >= 0 ? clamp_row(p.off[r.e + 1], p.T) : 0;
-  return r;
-}
-
-// FRW: the same answer as find_run with no LDS and no barrier, for n_expert <= 512 -- every wave on its own: lane l
-// loads expert_offset[16 l .. 16 l + 16] (one round trip), counts its live experts, a wave prefix numbers them, the
-// lane whose range holds `slot` (a ballot) picks the expert from its registers, readlane hands it to the wave. The
-// old chain is two global round trips and two barriers before the first weight load can issue. Callers opt in
-// (find_run_any); P5's prefill keeps find_run.
-static __device__ __forceinline__ Run find_run_wave(const Exl3r4dGemm& p, int slot) {
-  const int lane = (int)(threadIdx.x % WAVE32), n = p.n_expert, e0 = lane * 16;
-  int o[17];
-#pragma unroll
-  for (int i = 0; i < 17; i++) o[i] = clamp_row(p.off[min(e0 + i, n)], p.T);
-  int cnt = 0;
-#pragma unroll
-  for (int i = 0; i < 16; i++) cnt += (e0 + i < n && o[i + 1] > o[i]) ? 1 : 0;
-  int incl = cnt;
-#pragma unroll
-  for (int d = 1; d < WAVE32; d <<= 1) {
-    const int v = __shfl_up(incl, d, WAVE32);
-    if (lane >= d) incl += v;
-  }
-  const int total = __builtin_amdgcn_readlane(incl, WAVE32 - 1), excl = incl - cnt;
-  const unsigned hit = (unsigned)__builtin_amdgcn_ballot_w32(slot >= excl && slot < incl);
-  Run r;
-  r.nlive = total;
-  r.e = -1;
-  r.r0 = r.r1 = 0;
-  if (hit) {
-    const int L = __builtin_ctz(hit);
-    int e = -1, a = 0, b = 0, k = slot - excl;
-#pragma unroll
-    for (int i = 0; i < 16; i++) {
-      const bool lv = e0 + i < n && o[i + 1] > o[i];
-      if (lv && k == 0 && e < 0) { e = e0 + i; a = o[i]; b = o[i + 1]; }
-      k -= lv ? 1 : 0;
-    }
-    r.e = __builtin_amdgcn_readlane(e, L);
-    r.r0 = __builtin_amdgcn_readlane(a, L);
-    r.r1 = __builtin_amdgcn_readlane(b, L);
-  }
-  return r;
-}
-
-#ifndef EXL3R4D_FRW  // REFUTED (runs/frw): gate_up +1.5..+2.4 us, down +0.4..+3.9 at tp2 M=1..16
-#define EXL3R4D_FRW 0
-#endif
-
-// FRS: find_run's block algorithm (the same two barriers, the same answer) without its serial memory chain: a
-// thread's per + 1 offsets loaded once, unconditionally (clamped index) and all before any use, the count and the
-// k-th live expert taken from registers, and the chosen expert's [r0, r1) handed through LDS with its id -- not
-// re-loaded by every thread after the barrier. find_run walks its range with a load and a wait a step (per = 2 at
-// 256 threads, 4 at 128), re-scans it from memory in the matching thread, and loads off[e], off[e + 1] after the
-// second barrier: about six dependent round trips before the first weight load, against one here.
-static __device__ __forceinline__ Run find_run_regs(const Exl3r4dGemm& p, int slot, int* sh) {
-  constexpr int MAXP = 8;
-  const int tid = threadIdx.x, nt = EXL3R4D_BDIM, lane = tid % WAVE32, wave = tid / WAVE32, nw = nt / WAVE32;
-  const int n = p.n_expert, per = (n + nt - 1) / nt, e0 = tid * per;
-  int o[MAXP + 1];
-#pragma unroll
-  for (int i = 0; i <= MAXP; i++) o[i] = clamp_row(p.off[min(e0 + min(i, per), n)], p.T);
-  int cnt = 0;
-#pragma unroll
-  for (int i = 0; i < MAXP; i++) cnt += (i < per && e0 + i < n && o[i + 1] > o[i]) ? 1 : 0;
-  int incl = cnt;
-#pragma unroll
-  for (int d = 1; d < WAVE32; d <<= 1) {
-    const int v = __shfl_up(incl, d, WAVE32);
-    if (lane >= d) incl += v;
-  }
-  if (tid == 0) sh[32] = -1;
-  if (lane == WAVE32 - 1) sh[wave] = incl;
-  __syncthreads();
-  int base = 0, total = 0;
-  for (int w = 0; w < nw; w++) {
-    const int c = sh[w];
-    base += w < wave ? c : 0;
-    total += c;
-  }
-  const int excl = base + incl - cnt;
-  if (cnt && slot >= excl && slot < excl + cnt) {
-    int k = slot - excl, e = -1, a = 0, b = 0;
-#pragma unroll
-    for (int i = 0; i < MAXP; i++) {
-      const bool lv = i < per && e0 + i < n && o[i + 1] > o[i];
-      if (lv && k == 0 && e < 0) { e = e0 + i; a = o[i]; b = o[i + 1]; }
-      k -= lv ? 1 : 0;
-    }
-    sh[32] = e;
-    sh[33] = a;
-    sh[34] = b;
-  }
-  __syncthreads();
-  Run r;
-  r.e = sh[32];
-  r.nlive = total;
-  r.r0 = r.e >= 0 ? sh[33] : 0;
-  r.r1 = r.e >= 0 ? sh[34] : 0;
-  return r;
-}
-#ifndef EXL3R4D_FRS  // REFUTED (runs/frs): gate_up -0.02..-0.41 us, down -0.3..-0.7 / +0.8 at M=16: the search is
-#define EXL3R4D_FRS 0   // already off the critical path
-#endif
-
-static __device__ __forceinline__ Run find_run_any(const Exl3r4dGemm& p, int slot, int* sh) {
-  if (EXL3R4D_FRW && p.n_expert <= 16 * WAVE32) return find_run_wave(p, slot);   // uniform
-  if (EXL3R4D_FRS && p.n_expert <= 8 * (int)EXL3R4D_BDIM) return find_run_regs(p, slot, sh);   // uniform
-  return find_run(p, slot, sh);
-}
-
-// Zero rows [a, b) of the output in column block cb (128 columns), 16 bytes a thread a step.
-static __device__ __forceinline__ void zero_rows(const Exl3r4dGemm& p, int a, int b, int cb) {
-  const int units = (b - a) * 16;  // 128 columns x 2 bytes = 16 units of 16 bytes
-  for (int u = threadIdx.x; u < units; u += EXL3R4D_BDIM) {
-    const int r = a + u / 16, c = cb * 128 + (u % 16) * 8;
-    *(v4u*)((unsigned short*)p.y + (size_t)r * p.y_pitch + c) = (v4u){0u, 0u, 0u, 0u};
-  }
-}
-
-// A spare workgroup (no expert): its share of the rows no run covers -- [0, off[0]) and [off[n_expert], T) --
-// zeroed in its column block. Spares split them round-robin by row.
-static __device__ void zero_dead_rows(const Exl3r4dGemm& p, int spare, int nspare, int cb) {
-  const int lo = clamp_row(p.off[0], p.T), hi = clamp_row(p.off[p.n_expert], p.T);
-  const int dead = lo + (p.T - hi);
-  for (int u = threadIdx.x; u < dead * 16; u += EXL3R4D_BDIM) {
-    const int d = u / 16;
-    if (d % nspare != spare) continue;
-    const int r = d < lo ? d : hi + (d - lo), c = cb * 128 + (u % 16) * 8;
-    *(v4u*)((unsigned short*)p.y + (size_t)r * p.y_pitch + c) = (v4u){0u, 0u, 0u, 0u};
-  }
-}
-
-// One expert's planes, resolved once per workgroup (uniform: scalar registers).
 struct Planes {
   const unsigned* codes;
   const _Float16 *suh, *suh1, *svh;
@@ -698,88 +471,11 @@ struct Planes {
   int rows, cols;
 };
 
-// P10 L1 (EXL3R4D_KARG_PF, four-class build only): the class records into the scalar cache at every kernel's entry.
-// planes_of reads record c only after the expert search names the expert, so without it that read is a dependent
-// memory round trip on each kernel's critical path -- measured on the same work against the two-class twins (P10 R1,
-// 0000:13:00.0, M=1, rocprofv3): +0.96 / +1.00 / +0.92 us in prep / gate_up / down, +2.8..+4.3 us a chain at M=1..4.
-// The prefetch issues at entry and the search hides it. Bit-identical: it moves no data.
-// REFUTED, OFF (P10 R2, 0000:13:00.0, ABAB x3 against the RC library): the four-class chain 2.5x SLOWER -- tp4 rank 0
-// M=1 38.25 -> 99.35 us, M=4 G4 62.12 -> 172.33, M=16 176.16 -> 391.88; the two-class control unchanged (35.15 / 35.07).
-// The prefetch takes the kernarg pointer as an operand, after which the class fields' loads are no longer invariant
-// scalar loads (+8 VGPRs a GEMM kernel, twin_check 54 costlier): the divergent-pointer waterfall d02fd56 removed. Reopen
-// only with a prefetch the compiler does not treat as an escape of the kernarg pointer.
-#ifndef EXL3R4D_KARG_PF
-#define EXL3R4D_KARG_PF 0
-#endif
-// P10 L2 (EXL3R4D_KARG_TOUCH, four-class build only) -- ADOPTED: one plain scalar load a 64-byte line of the four class
-// records at every kernel's entry, so the lines planes_of reads after the search are in the scalar cache by then. A
-// dispatch's argument block is fresh memory: without it the four-class planes_of meets each line as a cold miss, one
-// after another behind the field-by-field loads (the two-class kernels load their records' fields in one clause) --
-// the four-class kernels' ~1 us each (P10 R1, H1). Not the indexed read (class 0 at a constant index, EXL3R4D_ABL_CLS0:
-// -0.1..-0.4 us of it), not where HIP keeps kernargs (HIP_FORCE_DEV_KERNARG=1: no change), not the data's placement
-// (perfmoe --alias2: the same +2.7 us on the two-class run's very buffers). Measured (P10 R6, 0000:13:00.0, ABAB x3,
-// tp4 rank 0 split chain, us): equal-width twin M=1/2/4 37.67/42.57/63.82 -> 35.75/39.79/61.68 against the two-class
-// 34.9/38.5/60.5; real widths M=1 38.02 -> 35.95, M=4 G4 61.81 -> 59.82, M=16 174.02 -> 172.59. Bit-identical: it moves
-// no data. The values' sink must not be a volatile asm: that is a memory write to LLVM, after which no global load
-// keeps its no-clobber mark -- the pointer-table loads go vector (+6..+13 VGPRs, twin_check 54 costlier; L1's failure
-// too). So they meet in a non-volatile asm whose output is its tied zero input -- 0 at run time, unknown to the
-// compiler -- and the kernel returns on it: one clause of five loads and one wait at entry, beside the entry's own
-// argument loads. (P10 L3, the record itself read in one clause as four 16-byte loads, REFUTED statically: twin_check
-// 103 costlier, uniform fields moved to VGPRs.)
-#ifndef EXL3R4D_KARG_TOUCH
-#define EXL3R4D_KARG_TOUCH 1
-#endif
-#if EXL3R4D_NCLS == 4 && EXL3R4D_KARG_PF
-#define EXL3R4D_KARG_PREFETCH()                                                                                          \
-  __builtin_amdgcn_s_prefetch_data((const __attribute__((address_space(4))) void*)__builtin_amdgcn_kernarg_segment_ptr(), \
-                                   offsetof(Exl3r4dGemm4, cls) + sizeof(((Exl3r4dGemm4*)0)->cls))
-#elif EXL3R4D_NCLS == 4 && EXL3R4D_KARG_TOUCH
-#define EXL3R4D_KARG_PREFETCH()                                                                                          \
-  do {                                                                                                                   \
-    typedef const __attribute__((address_space(4))) char KargByte_;                                                      \
-    KargByte_* k_ = (KargByte_*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(Exl3r4dGemm4, cls);                    \
-    unsigned v_ = 0, z_;                                                                                                 \
-    _Pragma("unroll") for (int i_ = 0; i_ < (int)sizeof(((Exl3r4dGemm4*)0)->cls); i_ += 64)                              \
-      v_ ^= *(const __attribute__((address_space(4))) unsigned*)(k_ + i_);                                              \
-    asm("; karg touch %1" : "=s"(z_) : "s"(v_), "0"(0u));                                                                \
-    if (z_) return;                                                                                                      \
-  } while (0)
-#else
 #define EXL3R4D_KARG_PREFETCH() ((void)0)
-#endif
-#if EXL3R4D_NCLS == 4
-typedef const __attribute__((address_space(4))) Exl3r4dCls4 KargCls4;
-// Record c of the argument block at the start of the kernel-argument segment (planes_of says why).
-static __device__ __forceinline__ KargCls4& exl3r4d_karg_cls(int c) {
-  typedef const __attribute__((address_space(4))) char KargByte;
-  return ((KargCls4*)((KargByte*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(Exl3r4dGemm4, cls)))[c];
-}
-#endif
+
 static __device__ __forceinline__ Planes planes_of(const Exl3r4dGemm& p, int e) {
   // A class picked field by field: indexing the argument block by a runtime index would copy it to the stack.
   Planes q;
-#if EXL3R4D_NCLS == 4
-  // AT FOUR CLASSES THE RECORD IS READ FROM THE KERNEL-ARGUMENT SEGMENT ITSELF, at a uniform index: a scalar load
-  // from constant memory, nothing copied. Selecting among the four records' fields instead (a select chain, or
-  // readfirstlane'd values) cost 2-3x the parity kernels' time, measured: LLVM folds a four-way select of loads into
-  // a load at a selected address, which keeps the whole argument block in scratch (464 B), and readfirstlane'd
-  // fields came back as divergent pointers with every buffer load in a waterfall loop. `p` is the kernel's own
-  // argument block, which every four-class kernel takes first (the decode kernels' Exl3r4dGemm4, the prefill
-  // kernels' Exl3r4dPrefill4 whose first member it is), so its records start where the segment does.
-  (void)p;
-  const int c = e & 3, j = e >> 2;   // the four-class blocks always carry four classes (launch.c)
-#ifndef EXL3R4D_ABL_CLS0   // P10 reading only (TIMING, WRONG OUTPUT): class 0's record at a constant index, every
-#define EXL3R4D_ABL_CLS0 0   // expert -- the four-class kernels' extra time not the indexed read (P10 R3, see KARG_TOUCH)
-#endif
-  const KargCls4& C = exl3r4d_karg_cls(EXL3R4D_ABL_CLS0 ? 0 : c);
-  q.codes = (const unsigned*)entry_at(C.codes, C.codes_s0, j);
-  q.suh = (const _Float16*)entry_at(C.suh, C.suh_s0, j);
-  q.suh1 = C.suh1 ? (const _Float16*)entry_at(C.suh1, C.suh1_s0, j) : q.suh;
-  q.svh = (const _Float16*)entry_at(C.svh, C.svh_s0, j);
-  q.dn_suh = p.h_rot && C.dn_suh ? (const _Float16*)entry_at(C.dn_suh, C.dn_suh_s0, j) : nullptr;
-  q.rows = C.rows;
-  q.cols = C.cols;
-#else
   const int c = e % p.n_class, j = e / p.n_class;
   const Exl3r4dCls& C0 = p.cls[0];
   const Exl3r4dCls& C1 = p.cls[1];
@@ -792,139 +488,7 @@ static __device__ __forceinline__ Planes planes_of(const Exl3r4dGemm& p, int e) 
   q.dn_suh = p.h_rot && dn ? (const _Float16*)entry_at(dn, c ? C1.dn_suh_s0 : C0.dn_suh_s0, j) : nullptr;
   q.rows = c ? C1.rows : C0.rows;
   q.cols = c ? C1.cols : C0.cols;
-#endif
   return q;
-}
-
-// L7-2 (EXL3R4D_FRP): find_run_regs's search -- every offset of a thread's range loaded once, before any use -- with the
-// chosen expert's PLANE POINTERS requested during it: each thread with a live expert loads that range's first live
-// expert's table entries (planes_of) before the first barrier, the thread whose range holds the slot hands them through
-// LDS with the id and [r0, r1) (loading them then only when the slot is not its range's first live expert), and the
-// workgroup reads them back as uniform values. find_run then planes_of is the search's round trips and, after them, one
-// more dependent round trip for the table entries before the first weight load can issue (P9-L7 H6, sH-1: ex2 - ex1 =
-// 0.7-1.1 us a down dispatch, paid by every unit of both rounds). The same expert, rows and pointers: bit-identical.
-// REFUTED (P9-L7 sJ-1, 0000:03:00.0, frp vs the same tree without it, ABAB x3; y byte-identical at tp1/tp2 M=1..4):
-// SLOWER everywhere -- gate_up +0.2..+0.8 us, down +0.2..+0.6, split chain tp2 M=1/2/3 +1.1/+1.2/+1.0, tp1 M=1/2
-// +1.1/+2.2. The round trip it removes is not on the dispatch's critical path (as FRS found: the search overlaps the
-// other workgroups' streams); every live expert's thread now issues five table loads and the kernel grows ~1150
-// instructions. Off. Reopen only with a reading that shows units waiting on their first weight load.
-#ifndef EXL3R4D_FRP
-#define EXL3R4D_FRP 0
-#endif
-static __device__ __forceinline__ const void* ptr_uniform(const void* v) {   // both halves unsigned (WGB's fault)
-  const unsigned long long x = (unsigned long long)v;
-  const unsigned lo = (unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)x);
-  const unsigned hi = (unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)(x >> 32));
-  return (const void*)(((unsigned long long)hi << 32) | lo);
-}
-static __device__ __forceinline__ Run find_run_planes(const Exl3r4dGemm& p, int slot, int* sh, Planes& w) {
-  constexpr int MAXP = 8;
-  __shared__ const void* s_pl[5];
-  const int tid = threadIdx.x, nt = EXL3R4D_BDIM, lane = tid % WAVE32, wave = tid / WAVE32, nw = nt / WAVE32;
-  const int n = p.n_expert, per = (n + nt - 1) / nt, e0 = tid * per;
-  int o[MAXP + 1];
-#pragma unroll
-  for (int i = 0; i <= MAXP; i++) o[i] = clamp_row(p.off[min(e0 + min(i, per), n)], p.T);
-  int cnt = 0, ef = -1;
-#pragma unroll
-  for (int i = 0; i < MAXP; i++) {
-    const bool lv = i < per && e0 + i < n && o[i + 1] > o[i];
-    cnt += lv ? 1 : 0;
-    if (lv && ef < 0) ef = e0 + i;
-  }
-  Planes q = {};
-  if (ef >= 0) q = planes_of(p, ef);  // in flight across the prefix sum and the barrier
-  int incl = cnt;
-#pragma unroll
-  for (int d = 1; d < WAVE32; d <<= 1) {
-    const int v = __shfl_up(incl, d, WAVE32);
-    if (lane >= d) incl += v;
-  }
-  if (tid == 0) sh[32] = -1;
-  if (lane == WAVE32 - 1) sh[wave] = incl;
-  FR_BAR();
-  int base = 0, total = 0;
-  for (int v = 0; v < nw; v++) {
-    const int c = sh[v];
-    base += v < wave ? c : 0;
-    total += c;
-  }
-  const int excl = base + incl - cnt;
-  if (cnt && slot >= excl && slot < excl + cnt) {
-    int k = slot - excl, e = -1, a = 0, b = 0;
-#pragma unroll
-    for (int i = 0; i < MAXP; i++) {
-      const bool lv = i < per && e0 + i < n && o[i + 1] > o[i];
-      if (lv && k == 0 && e < 0) { e = e0 + i; a = o[i]; b = o[i + 1]; }
-      k -= lv ? 1 : 0;
-    }
-    if (e != ef) q = planes_of(p, e);  // the slot is a later live expert of this range (rare at decode M)
-    sh[32] = e;
-    sh[33] = a;
-    sh[34] = b;
-    s_pl[0] = q.codes;
-    s_pl[1] = q.suh;
-    s_pl[2] = q.suh1;
-    s_pl[3] = q.svh;
-    s_pl[4] = q.dn_suh;
-  }
-  FR_BAR();
-  Run r;
-  r.e = sh[32];
-  r.nlive = total;
-  r.r0 = r.e >= 0 ? sh[33] : 0;
-  r.r1 = r.e >= 0 ? sh[34] : 0;
-  if (r.e >= 0) {
-    const int c = r.e % p.n_class;
-    w.codes = (const unsigned*)ptr_uniform(s_pl[0]);
-    w.suh = (const _Float16*)ptr_uniform(s_pl[1]);
-    w.suh1 = (const _Float16*)ptr_uniform(s_pl[2]);
-    w.svh = (const _Float16*)ptr_uniform(s_pl[3]);
-    w.dn_suh = (const _Float16*)ptr_uniform(s_pl[4]);
-    w.rows = c ? p.cls[1].rows : p.cls[0].rows;
-    w.cols = c ? p.cls[1].cols : p.cls[0].cols;
-  }
-  return r;
-}
-
-static __device__ __forceinline__ void had128_f32(float (&v)[4], int lane) {
-  { const float a = v[0], b = v[1], c = v[2], d = v[3];
-    v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
-    const float e0 = v[0], e1 = v[1];
-    v[0] = e0 + v[2]; v[1] = e1 + v[3]; v[2] = e0 - v[2]; v[3] = e1 - v[3]; }
-  fwht_lane_stage<0x161>(v, (lane & 1) ? -1.f : 1.f);
-  fwht_lane_stage<0x162>(v, (lane & 2) ? -1.f : 1.f);
-  fwht_lane_stage<0x164>(v, (lane & 4) ? -1.f : 1.f);
-  fwht_lane_stage<0x168>(v, (lane & 8) ? -1.f : 1.f);
-  const float sgn = (lane & 16) ? -1.f : 1.f;
-#pragma unroll
-  for (int q = 0; q < 4; q++) v[q] = fmaf(v[q], sgn, x16_f(v[q]));
-}
-
-// ----------------------------------------------------------------------------- shared pieces of a kernel body
-
-// One prep task: row r's input rotation for matrix m (gate 0 with suh, up 1 with suh.1), 128-feature block blk, by
-// one wave: f16(had128(f16(x * suh))), zeros for a dropped row (sorted_tok < 0). gate_up reads its token's row
-// (a_order token), down the sorted row itself (a_order sorted); the token row is clamped, so a bad table never reads
-// past `a`. The lane's 4 fp16 values packed in two dwords (rotate128's).
-template <int MATS>
-#ifndef EXL3R4D_XROW0
-#define EXL3R4D_XROW0 0
-#endif
-static __device__ __forceinline__ v2u prep_rotate(const Exl3r4dGemm& p, const Planes& w, int r, int m, int blk,
-                                                  int lane) {
-  const int t = p.sorted[r];
-  v2u o = {0u, 0u};
-  if (t >= 0) {
-#if EXL3R4D_XROW0  // reading only (wrong output): the token -> row arithmetic deleted, to test its effect on the schedule
-    const int xrow = 0;
-#else
-    const int xrow = MATS == 2 ? min(t / p.top_k, p.n_tok - 1) : r;
-#endif
-    o = rotate128((const unsigned short*)p.x + (size_t)xrow * p.x_pitch + blk * 128, p.x_bf16 == 0,
-                  (m ? w.suh1 : w.suh) + blk * 128, lane);
-  }
-  return o;
 }
 
 // libr4d's LDS split-K: the partials of waves ksplit > 0 through LDS into the ksplit-0 waves, summed in wave order
@@ -952,18 +516,6 @@ static __device__ __forceinline__ void splitk_reduce(v8f (&acc)[NPW], float* lds
       }
   }
   lds_barrier();
-}
-
-// The split epilogue's raw store (lever L8): this lane's NPW tiles of sums, row-major at raw[row][col0 + 16 j ..],
-// col0 = the first tile's column + 8 h within the row's [MATS * width] sums.
-template <int NPW>
-static __device__ __forceinline__ void raw_store(const Exl3r4dGemm& p, const v8f (&acc)[NPW], int row, int col0) {
-#pragma unroll
-  for (int j = 0; j < NPW; j++) {
-    float* dst = p.raw + (size_t)row * p.raw_pitch + col0 + j * 16;
-    *(v4f*)dst = (v4f){acc[j][0], acc[j][1], acc[j][2], acc[j][3]};
-    *(v4f*)(dst + 4) = (v4f){acc[j][4], acc[j][5], acc[j][6], acc[j][7]};
-  }
 }
 
 // The epilogue of one 16-row block (after the split-K reduction), the workgroup owning 128 output columns cb of every
