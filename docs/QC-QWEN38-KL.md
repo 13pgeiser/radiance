@@ -25,6 +25,10 @@ the finished entry.
 5. **Finer int8 activations.** Activation scales a 64 or 32 values instead of a 128, with a model plugin
    and GEMM variant to serve them: activations stay int8.
 6. **Two-sided rounding.** Rounding against the output side's Gram as well as the input's.
+7. **Error-propagating calibration.** Fitting each group of layers on the inputs the quantized model
+   really feeds it (the earlier layers and the embedding already quantized, the activations through the
+   engine's int8 quantiser) rather than on the bf16 model's, so a layer's rounding can cancel what the
+   layers before it introduced and absorb the systematic part of the activation rounding.
 
 ## What the entry will contain
 
