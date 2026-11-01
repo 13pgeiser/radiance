@@ -374,7 +374,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      {m.b_h}, {m.b_hout});
 
     /* LM Head projection */
-    m.op_logits = decl_exl3_proj(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype, m.wt_head, m.b_hout, m.b_logits);
+    /* An unquantized head writes the f32 logits buffer: logits_gemm, as in the bf16 arch (gemm_nt's output is the
+     * activation dtype, which would leave bf16 bytes in an f32 buffer). The issue call is the same for both. */
+    if (m.wt_head.is_exl3)
+        m.op_logits = decl_exl3_proj(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype, m.wt_head, m.b_hout, m.b_logits);
+    else
+        m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                        RAD_INT("n_vocab", g.n_vocab),
+                                        RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(m.wt_head.w_bf16)),
+                         {m.b_hout}, {m.b_logits});
 
     return RAD_OK;
 }
