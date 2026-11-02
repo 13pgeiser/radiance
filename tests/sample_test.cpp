@@ -4052,4 +4052,255 @@ TEST(only_rank_zero_keeps_the_logprobs_rows_every_rank_summarises) {
     CHECK(!s.staged_any_logprobs());
 }
 
+/* A server request carries its program (gbnf_compile, SamplingParams::grammar_program); the
+ * sampler positions the grammar in it only when it was compiled for the sampler's vocabulary and
+ * root, so a program from another vocabulary is never served, and the masks are the text's. */
+TEST(a_compiled_program_is_used_only_for_its_own_vocabulary) {
+    SimpleVocab v({ "a", "b", "c" }), other({ "a", "b", "c" });
+    const std::string g = "root ::= \"a\" \"b\"";
+    std::shared_ptr<const GbnfProgram> mine, theirs;
+    std::string err;
+    REQUIRE(gbnf_compile(g, "root", &v, &mine, &err) >= 0);
+    REQUIRE(gbnf_compile(g, "root", &other, &theirs, &err) >= 0);
+    CHECK(gbnf_program_serves(*mine, &v, "root"));
+    CHECK(!gbnf_program_serves(*mine, &v, "other"));
+    CHECK(!gbnf_program_serves(*theirs, &v, "root"));
+    std::unique_ptr<GbnfGrammar> gr;
+    CHECK_EQ(GbnfGrammar::create(theirs, "root", &v, false, {}, {}, &gr, &err), RAD_E_INVAL);
+    CHECK_OK(GbnfGrammar::create(mine, "root", &v, false, {}, {}, &gr, &err));
+    uint32_t m = 0;
+    CHECK_OK(gr->fill_mask(&m, 1));
+    CHECK_EQ(m, 1u);
+
+    /* Through the sampler: the request's program, or the text when it serves another vocabulary;
+     * the same mask either way. */
+    for (const auto* prog : { &mine, &theirs }) {
+        Sampler s;
+        s.attach_vocab(&v);
+        SamplingParams sp;
+        sp.grammar = g;
+        sp.grammar_program = *prog;
+        CHECK_OK(s.begin_request(1, sp, &err));
+        CHECK_OK(s.accept_token(1, 0));
+        CHECK_EQ(s.accept_token(1, 2), RAD_E_STATE);
+    }
+}
+
+namespace {
+
+/* One rank's sampler over the 80-token vocabulary "t00".."t79", at `world` ranks split at `off`
+ * with `local` columns (the whole vocabulary on every rank for a replicated head). */
+struct TpRank {
+    Registry reg;
+    std::unique_ptr<Builder> b;
+    Sampler s;
+    int st = RAD_OK;
+    TpRank(const VocabView& v, int rank, int world, int64_t off, int64_t local, int64_t max_seqs,
+           int max_spec) {
+        (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+        RadModelMeta meta{};
+        meta.arch_id = "sampler_tp";
+        meta.name = "sampler_tp";
+        RadBuildCtx bc{};
+        bc.rank = rank;
+        bc.world_size = world;
+        bc.max_seqs = max_seqs;
+        bc.max_tok = max_seqs * (max_spec + 1);
+        bc.max_ctx = 64;
+        bc.max_spec = max_spec;
+        bc.scope = "";
+        b = std::make_unique<Builder>(reg, meta, bc);
+        SamplerConfig cfg;
+        cfg.n_vocab = v.n_tokens();
+        cfg.n_vocab_local = local;
+        cfg.max_seqs = max_seqs;
+        cfg.max_spec = max_spec;
+        cfg.world_size = world;
+        cfg.rank = rank;
+        cfg.vocab_off = off;
+        cfg.max_hist = 32;
+        cfg.max_candidates = 8;
+        st = s.declare(b.get(), cfg);
+        s.attach_vocab(&v);
+    }
+};
+
+void tp_vocab(SimpleVocab* v) {
+    for (int i = 0; i < 80; ++i) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "t%02d", i);
+        v->add(buf);
+    }
+}
+
+/* Everything `run` uploads, compared between two samplers' last builds: the rows byte for byte
+ * (mask_row included, since both pack masks by the same rule), each row's mask, its history, its
+ * DRY marks over the window the kernel reads, the ban's pair and the whitelist of a banning row,
+ * and the gates. */
+void same_staging(const Sampler& a, const Sampler& b, const char* what) {
+    int64_t na = 0, nb = 0;
+    const DeviceSampleParams* pa = a.staged_params(&na);
+    const DeviceSampleParams* pb = b.staged_params(&nb);
+    CHECK_EQ(na, nb);
+    if (na != nb || !pa || !pb) return;
+    CHECK_EQ(a.staged_mask_rows(), b.staged_mask_rows());
+    CHECK_EQ(a.staged_hist_width(), b.staged_hist_width());
+    CHECK_EQ(a.staged_any_breakers(), b.staged_any_breakers());
+    CHECK_EQ(a.staged_any_whitelist(), b.staged_any_whitelist());
+    CHECK_EQ(a.staged_any_late(), b.staged_any_late());
+    CHECK_EQ(a.staged_any_logprobs(), b.staged_any_logprobs());
+    for (int64_t m = 0; m < na; ++m) {
+        const char* bad = nullptr;
+        if (std::memcmp(&pa[m], &pb[m], sizeof pa[m]) != 0) bad = "params";
+        const uint32_t* ma = a.staged_mask(m);
+        const uint32_t* mb = b.staged_mask(m);
+        if (!bad && (ma == nullptr) != (mb == nullptr)) bad = "mask presence";
+        if (!bad && ma && mb && std::memcmp(ma, mb, (size_t)a.mask_words() * 4) != 0)
+            bad = "mask";
+        const int64_t hl = pa[m].hist_len;
+        if (!bad && std::memcmp(a.staged_hist(m), b.staged_hist(m), (size_t)hl * 4) != 0)
+            bad = "history";
+        if (!bad && (pa[m].flags & RAD_SP_DRY)) {
+            const int64_t last = pa[m].dry_penalty_last_n;
+            const int64_t win = last > 0 ? std::min<int64_t>(hl, last) : hl;
+            if (std::memcmp(a.staged_breakers(m) + hl - win, b.staged_breakers(m) + hl - win,
+                            (size_t)win) != 0)
+                bad = "breakers";
+        }
+        if (!bad && (a.staged_ngram(m)[0] != b.staged_ngram(m)[0] ||
+                     a.staged_ngram(m)[1] != b.staged_ngram(m)[1]))
+            bad = "ngram pair";
+        if (!bad && a.staged_ngram(m)[0] > 0 &&
+            std::memcmp(a.staged_whitelist(m), b.staged_whitelist(m),
+                        (size_t)a.mask_words() * 4) != 0)
+            bad = "whitelist";
+        if (bad) {
+            CHECK(bad == nullptr);
+            std::fprintf(stderr, "    %s: row %lld differs in its %s (mask_row %d vs %d)\n", what,
+                         (long long)m, bad, pa[m].mask_row, pb[m].mask_row);
+        }
+    }
+}
+
+}  /* namespace */
+
+/* Rank 0's sampler stages every rank (Sampler::lead): the same rows, history, DRY marks, masks
+ * and whitelists, each rank's shard of them, as every rank building its own from its own grammar
+ * automaton, while only rank 0 begins, walks and advances the requests. Over a word-aligned
+ * split, an unaligned one and a replicated head, with a grammar under a draft window (whose
+ * masks repeat), a lazy grammar, a forced reasoning close on a shared mask, penalties, DRY with a
+ * breaker, logprobs, temperature last and an n-gram ban whose whitelist spans both shards; two
+ * steps, so the automata advance between them. */
+TEST(rank_zero_stages_every_rank_as_each_would_stage_itself) {
+    SimpleVocab v;
+    tp_vocab(&v);
+    const int64_t splits[][2] = { { 32, 48 }, { 37, 43 }, { 0, 80 } };
+    for (const auto& sp2 : splits) {
+        const bool replicated = sp2[0] == 0;
+        const int64_t off = replicated ? 0 : sp2[0], l0 = replicated ? 80 : sp2[0];
+        const int64_t l1 = sp2[1];
+        TpRank a0(v, 0, 2, 0, l0, 6, 3), a1(v, 1, 2, off, l1, 6, 3);
+        TpRank b0(v, 0, 2, 0, l0, 6, 3), b1(v, 1, 2, off, l1, 6, 3);
+        REQUIRE(a0.st >= 0 && a1.st >= 0 && b0.st >= 0 && b1.st >= 0);
+        CHECK_OK(b0.s.lead({ &b1.s }));
+
+        std::vector<SamplingParams> sps(6);
+        sps[0] = greedy_params();
+        sps[0].grammar = "root ::= ( \"t3\" [0-9] )* \"t50\"";
+        sps[1].pres_penalty = 1.5f;
+        sps[1].penalty_last_n = 4;
+        sps[1].dry_multiplier = 0.8f;
+        sps[1].dry_penalty_last_n = 8;
+        sps[1].dry_seq_breakers = { "t25" };
+        sps[1].n_probs = 2;
+        sps[2].ngram_ban_n = 2;
+        sps[2].ngram_window = 6;
+        sps[2].ngram_whitelist = { 5, 50, 79 };
+        sps[3] = greedy_params();
+        sps[3].grammar = "root ::= ( \"t3\" [0-9] )* \"t50\"";
+        sps[3].reasoning.close = 50;
+        sps[3].reasoning.starts_open = true;
+        sps[3].thinking_budget = 1;
+        sps[4].temp = 0.7f;
+        sps[4].temp_last = true;
+        sps[4].top_p = 0.9f;
+        sps[5] = greedy_params();
+        sps[5].grammar = "root ::= \"t60\" \"t61\"";
+        sps[5].grammar_lazy = true;
+        sps[5].grammar_triggers = { { 1, "t60" } };
+
+        std::vector<Request> qa, qb;
+        const std::vector<int32_t> prompt = { 10, 11, 12, 10, 11, 12, 10, 11, 12, 13, 14, 10, 11 };
+        /* Request 2's DRY window holds its breaker, but not as the last token (which would rule
+         * DRY out for the row), so its marks are staged. */
+        const std::vector<int32_t> dry_prompt = { 13, 14, 25, 10, 11, 12, 10, 11, 12, 10 };
+        for (size_t i = 0; i < sps.size(); ++i) {
+            qa.push_back(make_req(1 + i, i == 1 ? dry_prompt : prompt, sps[i]));
+            qb.push_back(make_req(1 + i, i == 1 ? dry_prompt : prompt, sps[i]));
+        }
+        const int32_t d0[3] = { 31, 32, 33 };      /* inside the repetition: one mask */
+        const int32_t d1[2] = { 10, 11 };
+        const int32_t d3[2] = { 31, 34 };          /* the budget is spent from row 1 */
+        const int32_t d5[2] = { 60, 61 };          /* the trigger, mid-window */
+        for (auto* q : { &qa, &qb }) {
+            (*q)[0].n_draft = 3; (*q)[0].draft = d0;
+            (*q)[1].n_draft = 2; (*q)[1].draft = d1;
+            (*q)[3].n_draft = 2; (*q)[3].draft = d3;
+            (*q)[5].n_draft = 2; (*q)[5].draft = d5;
+        }
+        std::vector<Request*> pa, pb;
+        for (size_t i = 0; i < sps.size(); ++i) { pa.push_back(&qa[i]); pb.push_back(&qb[i]); }
+
+        std::string err;
+        for (size_t i = 0; i < sps.size(); ++i) {
+            REQUIRE(a0.s.begin_request(qa[i].id, sps[i], &err) >= 0);
+            REQUIRE(a1.s.begin_request(qa[i].id, sps[i], &err) >= 0);
+            REQUIRE(b0.s.begin_request(qb[i].id, sps[i], &err) >= 0);
+        }
+        CHECK_EQ(b0.s.lead({ &b1.s }), RAD_E_STATE);   /* a request has begun */
+
+        for (int step = 0; step < 2; ++step) {
+            REQUIRE(a0.s.build_step(pa, step) >= 0);
+            REQUIRE(a1.s.build_step(pa, step) >= 0);
+            REQUIRE(b0.s.build_step(pb, step) >= 0);
+            same_staging(a0.s, b0.s, replicated ? "replicated rank 0" : "rank 0");
+            same_staging(a1.s, b1.s, replicated ? "replicated rank 1" : "rank 1");
+            CHECK(a0.s.take_failed() == b0.s.take_failed());
+            a1.s.take_failed();
+            if (step == 0) {
+                /* The window inside the repetition shares one plane row; DRY marks its breaker;
+                 * every rank issues the logprobs summary. */
+                int64_t n = 0;
+                const DeviceSampleParams* p = b0.s.staged_params(&n);
+                CHECK_EQ(p[0].mask_row, p[1].mask_row);
+                CHECK_EQ(p[1].mask_row, p[2].mask_row);
+                CHECK(b0.s.staged_mask_rows() < n);
+                CHECK((p[4].flags & RAD_SP_DRY) != 0);
+                CHECK_EQ(b1.s.staged_breakers(4)[0], 1);
+                CHECK(b1.s.staged_any_breakers());
+                CHECK(b1.s.staged_any_logprobs());
+            }
+            /* Commit a token per request: the leader's automata alone advance. Request 4's
+             * close completes its grammar, so the second step fails it on every build alike. */
+            if (step > 0) break;
+            const int32_t emit[6] = { 31, 13, 20, 50, 21, 22 };
+            for (size_t i = 0; i < sps.size(); ++i) {
+                for (Sampler* s : { &a0.s, &a1.s, &b0.s }) CHECK_OK(s->accept_token(qa[i].id, emit[i]));
+                qa[i].output.push_back(emit[i]);
+                qb[i].output.push_back(emit[i]);
+                qa[i].n_draft = qb[i].n_draft = 0;
+                qa[i].draft = qb[i].draft = nullptr;
+            }
+        }
+    }
+
+    /* A follower must be declared for the same chain. */
+    SimpleVocab w;
+    tp_vocab(&w);
+    TpRank x0(w, 0, 2, 0, 32, 6, 3), x1(w, 1, 2, 32, 48, 4, 3);
+    REQUIRE(x0.st >= 0 && x1.st >= 0);
+    CHECK_EQ(x0.s.lead({ &x1.s }), RAD_E_INVAL);
+    CHECK_EQ(x0.s.lead({ &x0.s }), RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

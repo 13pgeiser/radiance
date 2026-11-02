@@ -182,6 +182,16 @@ public:
                       const std::vector<int32_t>& trigger_tokens,
                       std::unique_ptr<GbnfGrammar>* out, std::string* err);
 
+    /* As above, in a program the caller already holds (gbnf_compile): no copy of the text and no
+     * lookup by it, which for a schema's generated grammar is a copy and a compare of up to
+     * megabytes per request on the scheduler thread. RAD_E_INVAL unless gbnf_program_serves the
+     * program for this vocabulary and `root`. */
+    static int create(std::shared_ptr<const GbnfProgram> prog, const std::string& root,
+                      const VocabView* vocab, bool lazy,
+                      const std::vector<std::string>& trigger_words,
+                      const std::vector<int32_t>& trigger_tokens,
+                      std::unique_ptr<GbnfGrammar>* out, std::string* err);
+
     /* Advance over one accepted token. RAD_E_STATE means the token left no stack alive: the
      * sampler emitted a forbidden token, a mask bug rather than a bad request. RAD_E_FULL or
      * RAD_E_NOMEM means the parse outgrew the bounds in gbnf_internal.h; the grammar is left dead
@@ -292,6 +302,11 @@ int gbnf_compile(const std::string& text, const std::string& root, const VocabVi
                  std::shared_ptr<const GbnfProgram>* out, std::string* err);
 
 GbnfProgramInfo gbnf_program_info(const GbnfProgram& p);
+
+/* Whether `p` was compiled against `vocab`, while `vocab` lives, for the start symbol `root`. A
+ * program from another vocabulary would admit that vocabulary's token set, so a caller handed a
+ * program checks this before positioning a grammar in it (GbnfGrammar::create). */
+bool gbnf_program_serves(const GbnfProgram& p, const VocabView* vocab, const std::string& root);
 
 /* Build the vocabulary index every grammar's plan is compiled against, if not built yet. Call
  * once at startup, or the first grammar to arrive pays for it. */

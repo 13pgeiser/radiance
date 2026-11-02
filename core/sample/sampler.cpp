@@ -477,6 +477,25 @@ void Sampler::stage_free() {
 
 Sampler::~Sampler() { stage_free(); }
 
+int Sampler::lead(const std::vector<Sampler*>& followers) {
+    if (!declared_ || !seqs_.empty()) return RAD_E_STATE;
+    for (const Sampler* f : followers) {
+        /* Everything but the shard must match: the follower uploads rows laid out by this build,
+         * at this build's plane widths, and issues the same chain. */
+        if (!f || f == this || !f->declared_ || rows_for(f->cfg_) != rows_for(cfg_) ||
+            f->cfg_.max_hist != cfg_.max_hist || f->cfg_.n_vocab != cfg_.n_vocab ||
+            f->cfg_.world_size != cfg_.world_size || f->cfg_.max_candidates != cfg_.max_candidates ||
+            f->couple_ != couple_ || f->vocab_parallel() != vocab_parallel() ||
+            (!vocab_parallel() && f->mask_words_ != mask_words_)) {
+            RAD_ERR("sampler: rank %d cannot stage for a sampler declared with another chain",
+                    cfg_.rank);
+            return RAD_E_INVAL;
+        }
+    }
+    followers_ = followers;
+    return RAD_OK;
+}
+
 /* ================================================================== admission */
 
 /* Whether the history stages run, shared by admission, request setup and step staging so they
@@ -616,8 +635,13 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         }
         GrammarSpec spec;
         spec.kind = GrammarKind::Gbnf;
-        spec.text = sp.grammar;
         spec.root = "root";
+        /* The program the admitting thread compiled, when it serves this vocabulary: positioning
+         * a grammar in it then neither copies the text nor looks the program up by it. */
+        if (sp.grammar_program && gbnf_program_serves(*sp.grammar_program, vocab_, spec.root))
+            spec.program = sp.grammar_program;
+        else
+            spec.text = sp.grammar;
         spec.lazy = sp.grammar_lazy;
         /* Only an eager grammar replays the generation prompt prefix: its root describes the
          * whole assistant turn, which opens with text already in the prompt. A lazy grammar's
@@ -646,12 +670,34 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         }
     }
 
-    /* The ban's whitelist, cut to this rank's shard once. Rebuilding it from the id list on every
-     * row of every step cost up to milliseconds a row (2^20 ids are accepted). */
+    /* The ban's whitelist, cut once per rank. Rebuilding it from the id list on every row of
+     * every step cost up to milliseconds a row (2^20 ids are accepted). One shard serves every
+     * rank of a replicated head. */
     if (ngram_ban_on(sp) && !sp.ngram_whitelist.empty()) {
-        st.wl.assign((size_t)mask_words_, 0u);
-        st.wl_any = cut_ids(sp.ngram_whitelist, cfg_.vocab_off, cfg_.n_vocab_local, st.wl.data(),
-                            mask_words_);
+        const size_t nr = vocab_parallel() ? 1 + followers_.size() : 1;
+        st.wl_off.resize(nr);
+        st.wl_any.assign(nr, 0);
+        int64_t words = 0;
+        for (size_t ri = 0; ri < nr; ++ri) {
+            st.wl_off[ri] = words;
+            words += (ri ? followers_[ri - 1] : this)->mask_words_;
+        }
+        st.wl.assign((size_t)words, 0u);
+        if (nr == 1) {
+            st.wl_any[0] = cut_ids(sp.ngram_whitelist, cfg_.vocab_off, cfg_.n_vocab_local,
+                                   st.wl.data(), mask_words_) ? 1 : 0;
+        } else {
+            /* One pass over the ids into the whole vocabulary, then each rank's window of it. */
+            std::vector<uint32_t> full((size_t)grammar_mask_words(cfg_.n_vocab), 0u);
+            cut_ids(sp.ngram_whitelist, 0, cfg_.n_vocab, full.data(), (int64_t)full.size());
+            for (size_t ri = 0; ri < nr; ++ri) {
+                const Sampler& R = ri ? *followers_[ri - 1] : *this;
+                uint32_t* w = st.wl.data() + st.wl_off[ri];
+                R.shard_into(full.data(), (int64_t)full.size(), w);
+                for (int64_t i = 0; i < R.mask_words_ && !st.wl_any[ri]; ++i)
+                    st.wl_any[ri] = w[i] != 0;
+            }
+        }
     }
 
     st.think.start(sp.reasoning);
@@ -672,8 +718,9 @@ int Sampler::accept_token(uint64_t req_id, int32_t token) {
     auto it = seqs_.find(req_id);
     if (it == seqs_.end()) return RAD_OK;      /* no grammar, nothing to advance */
     if (!it->second.grammar) return RAD_OK;
-    /* Timed at Debug, like build_step: runs once per accepted token per rank on the step thread,
-     * so it is wall time on every constrained token. */
+    /* Timed at Debug, like build_step: runs once per accepted token on the step thread (on rank
+     * 0's sampler, which advances for every rank), so it is wall time on every constrained
+     * token. */
     if ((int)log_level() < (int)Log::Debug) return it->second.grammar->accept_token(token);
     const auto t0 = std::chrono::steady_clock::now();
     const int s = it->second.grammar->accept_token(token);
@@ -732,6 +779,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_ngram_wl_ = false;
     any_couple_ = false;
     any_lp_ = false;
+    for (Sampler* f : followers_) f->any_ngram_wl_ = false;
     cur_stage_ = params_stage_;
     n_lp_ = 0;
     lp_k_ = 0;
@@ -771,21 +819,28 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         return true;
     };
 
-    /* The ban's whitelist words for row `row`. Every row that runs the ban gets its words freshly
-     * written -- the plane is uploaded whole with the ban, so a row must never read another
-     * request's stale exemptions. A request begun here carries its shard (begin_request); one
-     * staged without it is cut from its id list, as every row was. */
+    /* The ban's whitelist words for row `row`, on this rank and every follower. Every row that
+     * runs the ban gets its words freshly written -- the plane is uploaded whole with the ban, so
+     * a row must never read another request's stale exemptions. A request begun here carries its
+     * shards (begin_request); one staged without it is cut from its id list, as every row was. */
     auto stage_whitelist = [&](int64_t row, const SeqState* st, const SamplingParams& sp) {
-        uint32_t* w = ngram_wl_stage_ + row * mask_words_;
-        bool any;
-        if (st && !st->wl.empty()) {
-            any = st->wl_any;
-            if (any) std::memcpy(w, st->wl.data(), (size_t)mask_words_ * 4);
-            else     std::memset(w, 0, (size_t)mask_words_ * 4);
-        } else {
-            any = cut_ids(sp.ngram_whitelist, cfg_.vocab_off, cfg_.n_vocab_local, w, mask_words_);
+        for (size_t ri = 0; ri <= followers_.size(); ++ri) {
+            Sampler& R = ri ? *followers_[ri - 1] : *this;
+            uint32_t* w = R.ngram_wl_stage_ + row * R.mask_words_;
+            bool any;
+            if (st && !st->wl_off.empty()) {
+                const size_t si = st->wl_off.size() == 1 ? 0 : ri;
+                any = st->wl_any[si] != 0;
+                if (any)
+                    std::memcpy(w, st->wl.data() + st->wl_off[si], (size_t)R.mask_words_ * 4);
+                else
+                    std::memset(w, 0, (size_t)R.mask_words_ * 4);
+            } else {
+                any = cut_ids(sp.ngram_whitelist, R.cfg_.vocab_off, R.cfg_.n_vocab_local, w,
+                              R.mask_words_);
+            }
+            if (any) R.any_ngram_wl_ = true;
         }
-        if (any) any_ngram_wl_ = true;
     };
 
     for (Request* r : reqs) {
@@ -889,10 +944,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * leaves the pick's token alone. */
             if (couple_) {
                 couple_stage_[row] = RadMtpCoupleState{};
-                const auto sit = seqs_.find(r->id);
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && k + 1 < n_pos &&
-                    k < sit->second.couple_n) {
-                    const RadMtpCoupleState& c = sit->second.couple[k];
+                if (st && !sp.greedy() && r->draft && k + 1 < n_pos && k < st->couple_n) {
+                    const RadMtpCoupleState& c = st->couple[k];
                     /* Same request and seed, this row's round, position and proposed token
                      * (rad_mtp_couple_binds); anything else is a stale state from another step. */
                     if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
@@ -995,7 +1048,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             bool own_slot = false;
             if (gr && !dead && !row_dead && gr->constrains()) {
                 /* Filled straight into the next free plane row on a whole vocabulary; under a
-                 * split one into mask_full_, which this rank's shard is cut from. */
+                 * split one into mask_full_, which every rank's shard is cut from. */
                 uint32_t* const next = mask_stage_ + n_masked_ * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the
@@ -1059,6 +1112,9 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                             slot = n_masked_++;
                             shard_into(mask_full_.data(), full_words,
                                        mask_stage_ + slot * mask_words_);
+                            for (Sampler* f : followers_)
+                                f->shard_into(mask_full_.data(), full_words,
+                                              f->mask_stage_ + slot * f->mask_words_);
                             mask_full_.swap(mask_prev_);
                             prev_full = true;
                         } else {
@@ -1120,19 +1176,53 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
      * copy in whole 16-byte words. */
     if (hist_w_ > 0) hist_w_ = std::min<int64_t>((hist_w_ + 15) & ~(int64_t)15, cfg_.max_hist);
 
+    for (Sampler* f : followers_) f->mirror(*this);
+
     /* Whole build time, which is what the rank threads wait for at the barrier. */
     if ((int)log_level() >= (int)Log::Debug) {
         build_us_ += std::chrono::duration<double, std::micro>(
                          std::chrono::steady_clock::now() - t_build).count();
         if (++build_n_ == 256) {
             RAD_DEBUG("sampler: build_step %.3f ms mean over 256 (%lld rows, %lld mask rows, "
-                      "%lld history columns)",
+                      "%lld history columns, %zu ranks)",
                       build_us_ / 256000.0, (long long)n_seq_, (long long)n_masked_,
-                      (long long)hist_w_);
+                      (long long)hist_w_, followers_.size() + 1);
             build_us_ = 0; build_n_ = 0;
         }
     }
     return RAD_OK;
+}
+
+void Sampler::mirror(const Sampler& L) {
+    n_seq_      = L.n_seq_;
+    n_masked_   = L.n_masked_;
+    hist_w_     = L.hist_w_;
+    any_brk_    = L.any_brk_;
+    any_late_   = L.any_late_;
+    any_ngram_  = L.any_ngram_;
+    any_couple_ = L.any_couple_;
+    any_lp_     = L.any_lp_;
+    cur_stage_  = params_stage_;
+    n_lp_       = 0;
+    lp_k_       = 0;
+    /* any_ngram_wl_, the masks under a split vocabulary and every whitelist row are this rank's
+     * own and were written by the leader's build. */
+    const size_t prow = sizeof(DeviceSampleParams);
+    std::memcpy(params_stage_, L.params_stage_, (size_t)n_seq_ * prow);
+    if (any_late_) std::memcpy(late_stage_, L.late_stage_, (size_t)n_seq_ * prow);
+    std::memcpy(ngram_stage_, L.ngram_stage_, (size_t)n_seq_ * 2 * sizeof(int32_t));
+    for (int64_t m = 0; m < n_seq_; ++m) {
+        const DeviceSampleParams& p = params_stage_[m];
+        if (p.hist_len <= 0) continue;
+        const int64_t o = m * cfg_.max_hist;
+        std::memcpy(hist_stage_ + o, L.hist_stage_ + o, (size_t)p.hist_len * 4);
+        if (any_brk_ && (p.flags & RAD_SP_DRY))
+            std::memcpy(brk_stage_ + o, L.brk_stage_ + o, (size_t)p.hist_len);
+    }
+    if (couple_ && any_couple_)
+        std::memcpy(couple_stage_, L.couple_stage_, (size_t)n_seq_ * sizeof(RadMtpCoupleState));
+    if (!vocab_parallel() && n_masked_ > 0)
+        std::memcpy(mask_stage_, L.mask_stage_, (size_t)(n_masked_ * mask_words_) * 4);
 }
 
 bool Sampler::force_close(DeviceSampleParams& p, int32_t close, const uint32_t* full,
@@ -1154,9 +1244,15 @@ bool Sampler::force_close(DeviceSampleParams& p, int32_t close, const uint32_t* 
      * which the candidate merge reads as no candidates from them. The row's own plane row is
      * rewritten; one it shares with earlier rows is theirs too, so it takes a new one. */
     const int64_t slot = masked && own_slot ? p.mask_row : n_masked_++;
-    uint32_t* dst = mask_stage_ + slot * mask_words_;
-    std::memset(dst, 0, (size_t)mask_words_ * 4);
-    if (local) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
+    for (size_t ri = 0; ri <= followers_.size(); ++ri) {
+        Sampler& R = ri ? *followers_[ri - 1] : *this;
+        /* A replicated head's followers copy this rank's plane rows instead (mirror). */
+        if (ri && !vocab_parallel()) break;
+        uint32_t* dst = R.mask_stage_ + slot * R.mask_words_;
+        std::memset(dst, 0, (size_t)R.mask_words_ * 4);
+        const int64_t a = (int64_t)close - R.cfg_.vocab_off;
+        if (a >= 0 && a < R.cfg_.n_vocab_local) dst[a >> 5] |= 1u << (uint32_t)(a & 31);
+    }
     p.mask_row = (int32_t)slot;
     p.flags |= RAD_SP_MASK;
     return true;

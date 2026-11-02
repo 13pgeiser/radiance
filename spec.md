@@ -1507,11 +1507,12 @@ Two deviations from upstream are deliberate:
 
 Structured output is GBNF, with JSON schema compiled to a grammar. The grammar state machine runs on
 the host, and a token bitmask per constrained position (19 KiB at 151K tokens) is uploaded every
-step, one per distinct mask: positions whose masks are equal share a row of the plane. The backend
-is an interface (`GrammarBackend`); GBNF is the shipped one. Masks are assembled from a plan
-precomputed when the grammar is compiled at admission (`core/sample/gbnf_mask.cpp`; XGrammar's
-adaptive token-mask cache, keyed on stack suffixes), so a mask costs the same for new and seen
-states.
+step, one per distinct mask: positions whose masks are equal share a row of the plane. Under tensor
+parallel one automaton per request, rank 0's, masks for every rank, and each rank uploads its shard
+of the whole-vocabulary mask. The backend is an interface (`GrammarBackend`); GBNF is the shipped
+one. Masks are assembled from a plan precomputed when the grammar is compiled at admission
+(`core/sample/gbnf_mask.cpp`; XGrammar's adaptive token-mask cache, keyed on stack suffixes), so a
+mask costs the same for new and seen states.
 
 ---
 

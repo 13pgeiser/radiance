@@ -148,6 +148,25 @@ public:
      * request. */
     void attach_vocab(const VocabView* v) { vocab_ = v; }
 
+    /* Tensor parallel: this sampler (rank 0's) builds every rank's staging, `followers` being the
+     * other ranks' samplers. Every rank samples the same rows, each from its own vocabulary shard,
+     * so all the per-request state (grammar automaton, DRY breakers, reasoning count) and nearly
+     * all the staging (rows, history, DRY marks, coupled states) are the same on every rank; only
+     * a mask's or a whitelist's shard differs. build_step therefore walks the grammar and stages
+     * the rows once and copies them into each follower, cutting each rank's shard of the
+     * whole-vocabulary mask it already holds; before, every rank repeated the walk, the mask
+     * (a memo copy at best) and the history over its own automaton, serially on the scheduler
+     * thread.
+     *
+     * A follower then holds no request state: begin_request, accept_token and set_mtp_couple are
+     * the leader's (a follower's end_request finds nothing to drop, and its set_mtp_couple answers
+     * RAD_E_NOTFOUND, which the engine takes), its build is what the leader stages for it, and
+     * its build_greedy and run() are its own. RAD_E_STATE once a request has begun here (its
+     * whitelist shards were cut for no followers); RAD_E_INVAL for a follower declared with
+     * another chain (rows, history bound, candidates, coupling, world or vocabulary), or for
+     * itself. Called once, at bring-up. */
+    int lead(const std::vector<Sampler*>& followers);
+
     /* ---------------------------------------------------------- admission */
 
     /* Admission check. RAD_OK, RAD_E_NOKERNEL naming the sampler that did not resolve, or
@@ -158,7 +177,7 @@ public:
      * should not compile: a server request carries its grammar compiled
      * (SamplingParams::grammar_program) and this only positions a grammar in it. A request
      * without one is compiled here, at the cost of its mask plan. An n-gram whitelist is cut into
-     * this rank's shard here, once, rather than rebuilt from the id list for every row of every
+     * each rank's shard here, once, rather than rebuilt from the id list for every row of every
      * step. DRY's breakers come from the vocabulary's memo (dry_breakers_for), filled by the
      * admitting thread for a server request (SamplingParams::dry_breaker_set), so a breaker list is
      * scanned once per process, not once per request and rank. */
@@ -190,10 +209,11 @@ public:
 
     /* ---------------------------------------------------------- step path */
 
-    /* Stage this step's parameter rows, penalty history and grammar bitmasks into pinned memory.
-     * Scheduler thread, before the rank threads are released at the barrier. Allocates nothing;
-     * every buffer was sized at declare against max_seqs (spec §3.1). `step` is the engine's step
-     * the build stages for, carried into the coupling snapshot.
+    /* Stage this step's parameter rows, penalty history and grammar bitmasks into pinned memory,
+     * and into every follower's (lead). Scheduler thread, before the rank threads issue the
+     * chain. Allocates nothing in steady state; every buffer was sized at declare against
+     * max_seqs (spec §3.1). `step` is the engine's step the build stages for, carried into the
+     * coupling snapshot.
      *
      * Only what some stage reads is staged: a row's history is the tail its widest enabled window
      * reads (penalty_last_n 64 by default, not the 2048 bound), and the masks are packed, one
@@ -220,6 +240,8 @@ public:
     int logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const;
     /* Candidate columns the last logprobs readback copied per row (rank 0). */
     int64_t logprobs_columns() const { return lp_cols_; }
+    /* Whether declare ran: an embedding program or a generator declares no sampler. */
+    bool declared() const { return declared_; }
     /* Whether `sample_logprobs` resolved; what the server advertises as logprobs support. */
     bool has_logprobs() const { return op_logprobs_ != RAD_NULL_HANDLE; }
     const SamplerConfig& config() const { return cfg_; }
@@ -258,7 +280,9 @@ public:
         return ngram_wl_stage_ + row * mask_words_;
     }
     /* What `run` issues and uploads beside the rows, for checking a build without a device. */
+    bool staged_any_breakers() const { return any_brk_; }
     bool staged_any_whitelist() const { return any_ngram_wl_; }
+    bool staged_any_late() const { return any_late_; }
     bool staged_any_logprobs() const { return any_lp_; }
     /* Staged row `row`'s bound coupled state, as `run` uploads it: all-zero where the row carries
      * none (bonus row, greedy row, uncoupled step). Lets a build be checked without a device. */
@@ -293,13 +317,16 @@ private:
      * same list (dry_breakers_for); null or empty when the request sent none. Empty does not mean
      * DRY is off; DRY runs whenever its multiplier is set.
      *
-     * `wl` is the n-gram ban's whitelist cut to this rank's shard, mask_words_ words, and
-     * `wl_any` whether that shard exempts anything. Empty when the request whitelists nothing. */
+     * `wl` is the n-gram ban's whitelist cut per rank: rank r's shard, its mask_words_ words, from
+     * `wl_off[r]`, this sampler's first and then each follower's in lead() order (one shard, for
+     * every rank, under a replicated head); `wl_any[r]` whether that shard exempts anything.
+     * Empty when the request whitelists nothing. */
     struct SeqState {
         std::unique_ptr<GrammarBackend> grammar;
         std::shared_ptr<const DryBreakers> dry;
         std::vector<uint32_t>           wl;
-        bool                            wl_any = false;
+        std::vector<int64_t>            wl_off;
+        std::vector<char>               wl_any;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
@@ -316,15 +343,21 @@ private:
      * it, otherwise at a later position. `full` is the row's whole-vocabulary grammar mask under
      * a split vocabulary (null otherwise), and `own_slot` whether the row's grammar mask has a
      * plane row of its own, which the close may then overwrite: a shared one belongs to earlier
-     * rows too, so the close takes a new plane row. Returns whether it masked the row (false
-     * where the grammar does not admit the close). */
+     * rows too, so the close takes a new plane row. Writes every follower's shard. Returns
+     * whether it masked the row (false where the grammar does not admit the close). */
     bool force_close(DeviceSampleParams& p, int32_t close, const uint32_t* full, bool own_slot);
     /* This rank's window of a whole-vocabulary bitmask, into `dst`, `mask_words_` words. */
     void shard_into(const uint32_t* full, int64_t full_words, uint32_t* dst) const;
+    /* Copy the rank-independent planes of `L`'s last build_step into this sampler's staging,
+     * which L has already given its shards of the masks and whitelists. */
+    void mirror(const Sampler& L);
 
     SamplerConfig    cfg_{};
     const VocabView* vocab_ = nullptr;
     bool             declared_ = false;
+    /* The other ranks' samplers, whose staging build_step fills (lead); empty on a follower and
+     * on a single rank. */
+    std::vector<Sampler*> followers_;
 
     /* Declared op handles; RAD_NULL_HANDLE means unresolved, which admission refuses by name. */
     rad_op op_penalties_ = RAD_NULL_HANDLE;
@@ -418,7 +451,7 @@ private:
      * build_greedy. */
     bool    any_lp_     = false;
 
-    /* The whole-vocabulary mask the grammar fills, from which this rank's shard is cut, and the
+    /* The whole-vocabulary mask the grammar fills, from which each rank's shard is cut, and the
      * last one staged, which a new mask is compared with before it takes a plane row. Used only
      * when the head is sharded; see declare(). */
     std::vector<uint32_t> mask_full_;

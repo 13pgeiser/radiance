@@ -19,6 +19,8 @@
 
 namespace rad {
 
+struct GbnfProgram;
+
 enum class GrammarKind {
     Gbnf       = 0,   /* the text is GBNF */
     JsonSchema = 1    /* the text is a JSON Schema, compiled to GBNF at create time */
@@ -28,6 +30,10 @@ struct GrammarSpec {
     GrammarKind kind = GrammarKind::Gbnf;
     std::string text;
     std::string root = "root";
+    /* GBNF only: the program `text` compiled to (gbnf_compile), when the caller holds it. The
+     * grammar is then positioned in it directly, and `text` may be empty; it must have been
+     * compiled for this vocabulary and `root` (gbnf_program_serves), or create refuses it. */
+    std::shared_ptr<const GbnfProgram> program;
 
     /* A lazy grammar constrains nothing until a trigger fires, so a tool-calling template stays
      * free-form until the model starts a call. A trigger is a token id or a literal word in the

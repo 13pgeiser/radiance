@@ -93,20 +93,23 @@ private:
 
 int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
               std::unique_ptr<GrammarBackend>* out, std::string* err) {
-    std::string text = spec.text;
-
-    /* A JSON Schema is compiled to GBNF and run on the same machine, not a second backend. */
+    /* A JSON Schema is compiled to GBNF and run on the same machine, not a second backend. GBNF
+     * is read where it lies: a generated grammar can be megabytes, and this runs on the scheduler
+     * thread. */
+    std::string from_schema;
     if (spec.kind == GrammarKind::JsonSchema) {
-        std::string gbnf;
-        const int st = grammar_from_json_schema(spec.text, spec.root, &gbnf, err);
+        const int st = grammar_from_json_schema(spec.text, spec.root, &from_schema, err);
         if (st < 0) return st;
-        text = std::move(gbnf);
     }
+    const std::string& text = spec.kind == GrammarKind::JsonSchema ? from_schema : spec.text;
 
     std::unique_ptr<GbnfGrammar> g;
-    const int st = GbnfGrammar::create(text, spec.root.empty() ? "root" : spec.root, &vocab,
-                                       spec.lazy, spec.trigger_words, spec.trigger_tokens,
-                                       &g, err);
+    const std::string& root = spec.root.empty() ? std::string("root") : spec.root;
+    const int st = spec.program && spec.kind == GrammarKind::Gbnf
+                       ? GbnfGrammar::create(spec.program, root, &vocab, spec.lazy,
+                                             spec.trigger_words, spec.trigger_tokens, &g, err)
+                       : GbnfGrammar::create(text, root, &vocab, spec.lazy, spec.trigger_words,
+                                             spec.trigger_tokens, &g, err);
     if (st < 0) return st;
 
     if (!spec.prefix.empty()) {
@@ -129,7 +132,7 @@ int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
 int grammar_create(const GrammarSpec& spec, const VocabView& vocab,
                    std::unique_ptr<GrammarBackend>* out, std::string* err) {
     if (!out) return RAD_E_INVAL;
-    if (spec.text.empty()) {
+    if (spec.text.empty() && !(spec.program && spec.kind == GrammarKind::Gbnf)) {
         if (err) *err = "empty grammar";
         return RAD_E_INVAL;
     }

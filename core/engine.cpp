@@ -698,38 +698,32 @@ int Engine::step_loop() {
             /* Per-request sampler state is built on first sight: the grammar (compiled at
              * admission) is positioned and DRY sequence breakers are found in the vocabulary's
              * memo (resolved at admission). Without this, `grammar` and `dry_sequence_breakers`
-             * would silently do nothing. Every rank does it, since each masks its own vocabulary
-             * shard.
+             * would silently do nothing. Only rank 0's sampler holds it: it builds every rank's
+             * staging and cuts each rank's shard of the masks (Sampler::lead), so the grammar is
+             * walked once, not once per rank.
              *
              * A failure (e.g. a left-recursive grammar) cancels the request, not the engine. The
              * server compiles at admission, so this should be unreachable. */
+            Sampler& lead = ranks_[0]->sampler;
             for (Request* rq : so.reqs) {
                 if (!rq) continue;
-                bool failed = false;
-                for (auto& rk : ranks_) {
-                    if (rk->sampler.has_request(rq->id)) continue;
+                if (!lead.has_request(rq->id)) {
                     std::string err;
-                    if (rk->sampler.begin_request(rq->id, rq->sp, &err) < 0) {
+                    if (lead.begin_request(rq->id, rq->sp, &err) < 0) {
                         RAD_ERR("sampler: request %llu could not be started: %s; cancelling it",
                                 (unsigned long long)rq->id, err.c_str());
-                        failed = true;
-                        break;
+                        lead.end_request(rq->id);
+                        cancel.push_back(rq->id);
+                        continue;
                     }
                 }
-                if (failed) {
-                    for (auto& rk : ranks_) rk->sampler.end_request(rq->id);
-                    cancel.push_back(rq->id);
-                    continue;
-                }
-                rq->speculation_fixed = ranks_[0]->sampler.speculation_fixed(rq->id);
+                rq->speculation_fixed = lead.speculation_fixed(rq->id);
             }
             if (t_on) phase_mark(PH_BEGIN);
-            for (auto& rk : ranks_) {
-                const int s = rk->sampler.build_step(so.reqs, b->step);
-                if (s < 0) { RAD_ERR("sampler build_step: %s", rad_strerror(s)); return s; }
-                /* A request the sampler could not serve is cancelled; the step goes on. */
-                for (uint64_t id : rk->sampler.take_failed()) cancel.push_back(id);
-            }
+            const int s = lead.build_step(so.reqs, b->step);
+            if (s < 0) { RAD_ERR("sampler build_step: %s", rad_strerror(s)); return s; }
+            /* A request the sampler could not serve is cancelled; the step goes on. */
+            for (uint64_t id : lead.take_failed()) cancel.push_back(id);
             if (t_on) phase_mark(PH_BUILD);
         }
         return RAD_OK;
@@ -1515,35 +1509,33 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
                                          so.first_row[i] + j));
                 }
             /* Advance the grammar over every emitted token, accepted drafts included, up to the
-             * truncated `acc`, so it sees exactly what the client sees. */
+             * truncated `acc`, so it sees exactly what the client sees. Rank 0's sampler holds
+             * every request's grammar (Sampler::lead). */
             if (e.req)
-                for (auto& rk : ranks_)
-                    for (int32_t j = 0; j <= acc; ++j) {
-                        const int as = rk->sampler.accept_token(e.req->id, out[j]);
-                        /* A parse that outgrew the grammar's bounds fails the request at its next
-                         * mask; not an engine defect. */
-                        if (as == RAD_E_FULL || as == RAD_E_NOMEM)
-                            RAD_WARN("engine: req %llu: its grammar's parse outgrew the bounds a "
-                                     "grammar may use at token %d; the request fails at its next "
-                                     "step", (unsigned long long)e.req->id, out[j]);
-                        else if (as < 0)
-                            RAD_ERR("engine: req %llu emitted token %d (position %d of %d "
-                                    "accepted, n_spec %d) that its grammar forbids -- the mask and "
-                                    "the pick disagree. The same condition on the speculative WALK "
-                                    "is expected and is a debug line in gbnf.cpp; only this one, "
-                                    "on an ACCEPTED token, is a defect.",
-                                    (unsigned long long)e.req->id, out[j], j, acc, e.n_spec);
-                    }
+                for (int32_t j = 0; j <= acc; ++j) {
+                    const int as = ranks_[0]->sampler.accept_token(e.req->id, out[j]);
+                    /* A parse that outgrew the grammar's bounds fails the request at its next
+                     * mask; not an engine defect. */
+                    if (as == RAD_E_FULL || as == RAD_E_NOMEM)
+                        RAD_WARN("engine: req %llu: its grammar's parse outgrew the bounds a "
+                                 "grammar may use at token %d; the request fails at its next "
+                                 "step", (unsigned long long)e.req->id, out[j]);
+                    else if (as < 0)
+                        RAD_ERR("engine: req %llu emitted token %d (position %d of %d "
+                                "accepted, n_spec %d) that its grammar forbids -- the mask and "
+                                "the pick disagree. The same condition on the speculative WALK "
+                                "is expected and is a debug line in gbnf.cpp; only this one, "
+                                "on an ACCEPTED token, is a defect.",
+                                (unsigned long long)e.req->id, out[j], j, acc, e.n_spec);
+                }
             continue;
         }
         so.token[i] = so.rows[(size_t)so.first_row[i]];
         so.eos[i]   = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
         if (e.req && e.req->sp.n_probs >= 0)
             RAD_TRY(row_logprobs(so, so.first_row[i], so.token[i]));
-        /* Advance the grammar on every rank: each builds the mask for its own vocabulary shard from
-         * its own automaton. */
-        if (e.req)
-            for (auto& rk : ranks_) rk->sampler.accept_token(e.req->id, so.token[i]);
+        /* Advance the grammar, once: rank 0's automaton masks for every rank (Sampler::lead). */
+        if (e.req) ranks_[0]->sampler.accept_token(e.req->id, so.token[i]);
     }
 
     /* Update may_speculate here, because a lazy grammar becomes constraining inside accept_token
@@ -2123,6 +2115,13 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
 
     for (auto& r : ranks_) r->sampler.attach_vocab(vocab_view_.get());
+    /* Rank 0's sampler stages every rank's rows and shards (Sampler::lead), before any request
+     * reaches it. An embedding program or a generator declares no sampler. */
+    if (ranks_.size() > 1 && ranks_[0]->sampler.declared()) {
+        std::vector<Sampler*> followers;
+        for (size_t i = 1; i < ranks_.size(); ++i) followers.push_back(&ranks_[i]->sampler);
+        if (const int ls = ranks_[0]->sampler.lead(followers); ls < 0) return ls;
+    }
 
     if (const int xs = xstats_open(); xs < 0) return xs;
 

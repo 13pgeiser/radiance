@@ -913,6 +913,11 @@ struct GbnfProgram {
     GbnfStacks         start;                /* the root's alternates, advanced once */
     gbnf::MaskPlanPtr  plan;                 /* see gbnf_mask.cpp */
     GbnfProgramInfo    info;
+    /* The vocabulary's cache it was compiled into (VocabView::gbnf_cache) and the start symbol,
+     * what gbnf_program_serves checks. Weak: the program must not keep a dead vocabulary's cache
+     * alive, and an expired owner serves no view. */
+    std::weak_ptr<void> owner;
+    std::string         root;
 
     /* Masks computed rather than served from the memo below (the sampler's instrument). Atomic
      * because it is used outside the lock; relaxed because nothing is ordered against it. */
@@ -1061,6 +1066,9 @@ static int program_for_impl(const std::string& text, const std::string& root,
     /* `rules` is final from here: stacks point into it, so a later reallocation would dangle
      * them. */
     auto p = std::make_shared<GbnfProgram>();
+    /* Set once, by gbnf_cache_for above on this thread, and never reassigned. */
+    p->owner = vocab->gbnf_cache;
+    p->root  = root;
     for (const GbnfRule& r : parser.rules()) {
         p->rules.start.push_back((uint32_t)p->rules.elems.size());
         p->rules.elems.insert(p->rules.elems.end(), r.begin(), r.end());
@@ -1157,6 +1165,31 @@ int GbnfGrammar::create(const std::string& text, const std::string& root, const 
     std::shared_ptr<const GbnfProgram> prog;
     const int st = program_for(text, root, vocab, &prog, err);
     if (st < 0) return st;
+    return create(std::move(prog), root, vocab, lazy, trigger_words, trigger_tokens, out, err);
+}
+
+bool gbnf_program_serves(const GbnfProgram& p, const VocabView* vocab, const std::string& root) {
+    if (!vocab || p.root != root) return false;
+    /* The owner is alive, so no other live cache can sit at its address. */
+    const std::shared_ptr<void> owner = p.owner.lock();
+    return owner && owner.get() == static_cast<void*>(&gbnf_cache_for(vocab));
+}
+
+int GbnfGrammar::create(std::shared_ptr<const GbnfProgram> prog, const std::string& root,
+                        const VocabView* vocab, bool lazy,
+                        const std::vector<std::string>& trigger_words,
+                        const std::vector<int32_t>& trigger_tokens,
+                        std::unique_ptr<GbnfGrammar>* out, std::string* err) {
+    if (!out || !prog) return RAD_E_INVAL;
+    if (lazy && trigger_words.empty() && trigger_tokens.empty()) {
+        if (err) *err = "a lazy grammar needs at least one word or token trigger; without one it "
+                        "never constrains";
+        return RAD_E_INVAL;
+    }
+    if (!gbnf_program_serves(*prog, vocab, root)) {
+        if (err) *err = "the grammar was compiled for another vocabulary or start symbol";
+        return RAD_E_INVAL;
+    }
 
     try {
         auto g = std::unique_ptr<GbnfGrammar>(new GbnfGrammar());
