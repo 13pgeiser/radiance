@@ -192,7 +192,10 @@ public:
     /* Stage this step's parameter rows, penalty history and grammar bitmasks into pinned memory.
      * Scheduler thread, before the rank threads are released at the barrier. Allocates nothing;
      * every buffer was sized at declare against max_seqs (spec §3.1). `step` is the engine's step
-     * the build stages for, carried into the coupling snapshot. */
+     * the build stages for, carried into the coupling snapshot.
+     *
+     * Only what some stage reads is staged: a row's history is the tail its widest enabled window
+     * reads (penalty_last_n 64 by default, not the 2048 bound). */
     int build_step(const std::vector<Request*>& reqs, int64_t step = -1);
 
     /* Stage `n` greedy rows for a drafter: no penalties, mask or history, and no RNG use, so
@@ -230,6 +233,13 @@ public:
     /* Staged row `row`'s n-gram ban pair {n, window}, as the last build_step staged it: a greedy
      * build leaves it, since that step's upload may not have read it yet. */
     const int32_t*  staged_ngram(int64_t row) const { return ngram_stage_ + 2 * row; }
+    /* The history columns `run` uploads per row: the widest row's tail, rounded up to 16 tokens
+     * (a 16-byte multiple for both the id and the breaker plane), at most max_hist. */
+    int64_t         staged_hist_width() const { return hist_w_; }
+    /* Staged row `row`'s history, `staged_params()[row].hist_len` ids, oldest first. */
+    const int32_t*  staged_hist(int64_t row) const { return hist_stage_ + row * cfg_.max_hist; }
+    /* Staged row `row`'s DRY breaker marks beside its history, the same length. */
+    const uint8_t*  staged_breakers(int64_t row) const { return brk_stage_ + row * cfg_.max_hist; }
     /* Staged row `row`'s bound coupled state, as `run` uploads it: all-zero where the row carries
      * none (bonus row, greedy row, uncoupled step). Lets a build be checked without a device. */
     const RadMtpCoupleState& staged_couple(int64_t row) const { return couple_stage_[row]; }
@@ -351,6 +361,10 @@ private:
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;
+    /* History columns uploaded per row: the widest staged tail, rounded up to 16 tokens. Every
+     * stage reads only its row's [hist_off, hist_off + hist_len), so the columns past a row's own
+     * tail are never read. */
+    int64_t hist_w_     = 0;
     /* Whether any DRY row this step has breakers; only then is the breaker plane uploaded and
      * passed to sample_dry. */
     bool    any_brk_    = false;

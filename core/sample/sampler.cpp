@@ -93,6 +93,40 @@ void Sampler::shard_mask(uint32_t* dst) const {
     }
 }
 
+/* How much of a row's history its stages can read. Each windows the tail of the staged span:
+ * the penalties and DRY their last `*_last_n` tokens, the n-gram ban the last `ngram_window`
+ * (its search starts there and its prefix is the last n-1, inside it unless the window is
+ * shorter than the n-gram, when it bans nothing however much is staged). So the tail of the
+ * widest enabled window gives every stage what the whole span would, bit for bit, and a window
+ * of the whole span (a negative last_n, window 0) needs the whole bound. The shipped profiles'
+ * server-wide presence penalty reads 64 tokens of a span staged at up to 2048. */
+static int64_t hist_need(const SamplingParams& sp, bool pen, bool dry, bool ngram,
+                         int64_t max_hist) {
+    int64_t need = 0;
+    auto widen = [&](int64_t w) { need = std::max(need, w > 0 ? std::min(w, max_hist) : max_hist); };
+    if (pen) widen(sp.penalty_last_n);
+    if (dry) widen(sp.dry_penalty_last_n);
+    if (ngram) widen(sp.ngram_window);
+    return need;
+}
+
+/* The last `take` tokens of the sequence a row continues -- its prompt, its output so far and the
+ * `dk` drafts before the row -- oldest first, as at most three copies. */
+static void stage_tail(int32_t* h, int64_t take, const Request& r, const int32_t* anc,
+                       int64_t dk) {
+    const int64_t n_prompt = (int64_t)r.prompt.size();
+    const int64_t n_total  = n_prompt + (int64_t)r.output.size();
+    const int64_t len      = n_total + dk;
+    const int64_t at       = len - take;
+    auto seg = [&](const int32_t* base, int64_t lo, int64_t hi) {
+        const int64_t a = std::max(at, lo);
+        if (a < hi) std::memcpy(h + (a - at), base + (a - lo), (size_t)(hi - a) * 4);
+    };
+    seg(r.prompt.data(), 0, n_prompt);
+    seg(r.output.data(), n_prompt, n_total);
+    seg(anc, n_total, len);
+}
+
 /* rad_runtime.h's RAD_B / RAD_W macros are C compound literals, legal C++ only as an extension,
  * and core code builds -Wall -Wextra clean, so operands are built the ordinary way. */
 /* Operands are always narrowed to this step's rows. `M` is only the band's upper bound, so
@@ -660,6 +694,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     const auto t_build = std::chrono::steady_clock::now();
     const int64_t cap = rows_for(cfg_);
     n_seq_ = 0;
+    hist_w_ = 0;
     any_brk_ = false;
     any_late_ = false;
     any_ngram_ = false;
@@ -724,6 +759,9 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const bool    pen      = penalties_on(sp);
         const bool    dry      = dry_on(sp);
         const bool    ngram    = ngram_ban_on(sp);
+        /* The tail every history row of this request stages: what its widest window reads. */
+        const int64_t need     = pen || dry || ngram ? hist_need(sp, pen, dry, ngram,
+                                                                 cfg_.max_hist) : 0;
 
         auto it = seqs_.find(r->id);
         SeqState* st = it == seqs_.end() ? nullptr : &it->second;
@@ -893,22 +931,17 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
             /* History for the penalties, DRY and the n-gram ban, staged only for rows that run one
              * of them: prompt, output so far and, at draft position k, the k drafts before it (they
-             * are emitted only if accepted, as one token at a time). Oldest first, truncated to
-             * max_hist; penalty_last_n still decides how much counts. Each row owns its row of the
-             * plane, so hist_off stays 0. The n-gram ban's own window is `ngram_window`, applied to
-             * this span, so the reference's update order holds at a verify: position k sees the
-             * drafts before it, as the processor would after emitting them. */
+             * are emitted only if accepted, as one token at a time). Oldest first, the tail the
+             * row's widest window reads (hist_need), so at most max_hist. Each row owns its row of
+             * the plane, so hist_off stays 0. The n-gram ban's own window is `ngram_window`,
+             * applied to this span, so the reference's update order holds at a verify: position k
+             * sees the drafts before it, as the processor would after emitting them. */
             if (pen || dry || ngram) {
-                const int64_t len  = n_total + dk;
-                const int64_t take = std::min<int64_t>(len, cfg_.max_hist);
+                const int64_t take = std::min<int64_t>(n_total + dk, need);
                 int32_t* h = hist_stage_ + row * cfg_.max_hist;
-                for (int64_t i = 0; i < take; ++i) {
-                    const int64_t src = len - take + i;
-                    h[i] = src < n_prompt ? r->prompt[(size_t)src]
-                         : src < n_total  ? r->output[(size_t)(src - n_prompt)]
-                                          : anc[src - n_total];
-                }
+                stage_tail(h, take, *r, anc, dk);
                 p.hist_len = (int32_t)take;
+                hist_w_ = std::max(hist_w_, take);
                 if (pen) p.flags |= RAD_SP_PENALTY;
                 if (dry && stage_dry(p, h, take, brk, row)) p.flags |= RAD_SP_DRY;
                 /* A row whose history is shorter than its n-gram has nothing to ban (the reference
@@ -1009,13 +1042,17 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         if (walk) RAD_TRY(gr->rollback());
     }
 
+    /* Columns per history row, rounded up to 16 tokens so both the id plane and the breaker plane
+     * copy in whole 16-byte words. */
+    if (hist_w_ > 0) hist_w_ = std::min<int64_t>((hist_w_ + 15) & ~(int64_t)15, cfg_.max_hist);
+
     /* Whole build time, which is what the rank threads wait for at the barrier. */
     if ((int)log_level() >= (int)Log::Debug) {
         build_us_ += std::chrono::duration<double, std::micro>(
                          std::chrono::steady_clock::now() - t_build).count();
         if (++build_n_ == 256) {
-            RAD_DEBUG("sampler: build_step %.3f ms mean over 256 (%lld rows)",
-                      build_us_ / 256000.0, (long long)n_seq_);
+            RAD_DEBUG("sampler: build_step %.3f ms mean over 256 (%lld rows, %lld history "
+                      "columns)", build_us_ / 256000.0, (long long)n_seq_, (long long)hist_w_);
             build_us_ = 0; build_n_ = 0;
         }
     }
@@ -1054,6 +1091,7 @@ int Sampler::build_greedy(int64_t n) {
         return RAD_E_FULL;
     }
     n_seq_ = n;
+    hist_w_ = 0;
     any_brk_ = false;
     any_late_ = false;
     any_ngram_ = false;
@@ -1131,13 +1169,21 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (late)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_late_), late_stage_,
                                  n_seq_ * (int64_t)sizeof(DeviceSampleParams), s));
-    if (any_penalty || any_dry || any_ngram)
-        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_hist_), hist_stage_,
-                                 n_seq_ * cfg_.max_hist * 4, s));
+    /* The history planes at the widest staged tail (hist_w_ columns of each row) rather than the
+     * 2048-token bound: 256 B a row instead of 8 KiB at the default penalty window. A row's stages
+     * read only its own [hist_off, hist_off + hist_len), so the columns past its tail, stale from
+     * an earlier step, are never read. At the bound it is the whole plane, one plain copy. */
+    auto upload_hist = [&](rad_buf dst, const void* src, int64_t elem) -> int {
+        const int64_t pitch = cfg_.max_hist * elem;
+        if (hist_w_ >= cfg_.max_hist)
+            return rad_memcpy_async(rad_buf_ptr(c, dst), src, n_seq_ * pitch, s);
+        return rad_memcpy_2d_async(rad_buf_ptr(c, dst), pitch, src, pitch, hist_w_ * elem, n_seq_,
+                                   s);
+    };
+    if ((any_penalty || any_dry || any_ngram) && hist_w_ > 0)
+        RAD_TRY(upload_hist(buf_hist_, hist_stage_, 4));
     const bool pass_brk = any_dry && any_brk_;
-    if (pass_brk)
-        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_brk_), brk_stage_,
-                                 n_seq_ * cfg_.max_hist, s));
+    if (pass_brk && hist_w_ > 0) RAD_TRY(upload_hist(buf_brk_, brk_stage_, 1));
     /* The ban's whitelist rides with the ban, and only a row that runs the ban reads it. */
     const bool pass_wl = any_ngram && any_ngram_wl_;
     if (any_ngram)

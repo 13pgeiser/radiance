@@ -1890,7 +1890,9 @@ TEST(a_negative_penalised_logit_has_its_raw_logprob) {
 
 /* Only the penalty window is counted back. Token 21 opens the history three times, but the last 42
  * tokens (penalty_last_n) are 0..20 twice, so the stage never penalised it: 0..20 drop to 2 and 21
- * stays at 5. Counting the whole staged history would add 3 back and multiply by 1.25. */
+ * stays at 5. Counting the whole staged history would add 3 back and multiply by 1.25. The window
+ * is all a penalties-only row stages (hist_need); a wider stage beside it, here an n-gram ban over
+ * all 45 tokens that finds nothing to ban, stages the rest, which the undo must not count. */
 TEST(a_logprob_counts_only_the_penalty_window_back) {
     HostChain ch(32, 1, 0);
     NEED_CHAIN(ch)
@@ -1907,9 +1909,19 @@ TEST(a_logprob_counts_only_the_penalty_window_back) {
     CHECK_OK(ch.step({ &a }, lg, &tok));
     CHECK_EQ(tok[0], 21);
     int64_t n = 0;
-    CHECK_EQ(ch.s.staged_params(&n)[0].hist_len, 45);
+    CHECK_EQ(ch.s.staged_params(&n)[0].hist_len, 42);
 
     TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
+
+    SamplingParams wide = sp;
+    wide.ngram_ban_n = 30;
+    wide.ngram_window = 45;
+    Request b = make_req(2, outside_prompt({ 21, 21, 21 }, {}), wide);
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    CHECK_EQ(tok[0], 21);
+    CHECK_EQ(ch.s.staged_params(&n)[0].hist_len, 45);
     CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
     CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
 }
@@ -3762,6 +3774,95 @@ TEST(a_drafters_greedy_build_leaves_the_steps_ngram_pairs_to_its_upload) {
     Request b = make_req(2, { 3, 4, 3 }, sp);
     CHECK_OK(ch.step({ &b }, lg, &tok));
     CHECK_EQ(tok[0], 5);
+}
+
+/* A row's history is the tail its widest enabled window reads: penalty_last_n for the penalties,
+ * dry_penalty_last_n for DRY, the ban's window, the whole bound for a window of the whole span.
+ * run() uploads that many columns of each row, rounded up to 16 tokens; the chain-versus-reference
+ * sweeps hold the result to the whole span's. */
+TEST(a_rows_history_is_the_tail_its_widest_window_reads) {
+    HostChain ch(64, 4, 0, nullptr, 8);
+    NEED_CHAIN(ch)
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 50; ++i) prompt.push_back(i);
+    SamplingParams pen;
+    pen.pres_penalty = 1.5f;
+    pen.penalty_last_n = 4;
+    SamplingParams dry = pen;
+    dry.dry_multiplier = 0.8f;
+    dry.dry_penalty_last_n = 6;
+    SamplingParams ban;
+    ban.ngram_ban_n = 3;
+    ban.ngram_window = 2;
+    SamplingParams all = pen;
+    all.penalty_last_n = -1;
+    Request a = make_req(1, prompt, pen), b = make_req(2, prompt, dry), c = make_req(3, prompt, ban),
+            d = make_req(4, prompt, all);
+    a.output = { 60, 61 };
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a, &b, &c }, std::vector<float>(3 * 64, 0.0f), &tok));
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(p[0].hist_len, 4);
+    CHECK_EQ(p[1].hist_len, 6);
+    CHECK_EQ(p[2].hist_len, 2);
+    const int32_t want_a[4] = { 48, 49, 60, 61 };
+    CHECK(std::memcmp(ch.s.staged_hist(0), want_a, sizeof want_a) == 0);
+    CHECK_EQ(ch.s.staged_hist(1)[0], 44);
+    CHECK_EQ(ch.s.staged_hist_width(), (int64_t)16);
+    /* A window of the whole span stages the bound (64 here). */
+    CHECK_OK(ch.step({ &d }, std::vector<float>(64, 0.0f), &tok));
+    p = ch.s.staged_params(&n);
+    CHECK_EQ(p[0].hist_len, 50);
+    CHECK_EQ(ch.s.staged_hist_width(), (int64_t)64);
+}
+
+/* The n-gram ban sees in its window's tail what it saw in the whole span: windows shorter and
+ * longer than the n-gram, a whole-span window, over random histories, against the host reference
+ * given the whole span. */
+TEST(the_ngram_ban_over_its_tail_bans_what_it_bans_over_the_span) {
+    constexpr int kVocab = 16, kSeqs = 8;
+    HostChain ch(kVocab, kSeqs, 0, nullptr, 8);
+    NEED_CHAIN(ch)
+    Mix r(0xba11);
+    int banned = 0;
+    for (int step = 0; step < 12; ++step) {
+        std::vector<Request> rq(kSeqs);
+        std::vector<Request*> ptr;
+        std::vector<float> lg((size_t)kSeqs * kVocab);
+        for (int i = 0; i < kSeqs; ++i) {
+            SamplingParams sp = greedy_params();
+            sp.ngram_ban_n = 1 + r.below(4);
+            static const int wins[] = { 0, 1, 2, 3, 5, 9, 40 };
+            sp.ngram_window = wins[r.below(7)];
+            rq[(size_t)i] = make_req(100 * step + i + 1, random_history(r, 4, 20 + r.below(60)), sp);
+            ptr.push_back(&rq[(size_t)i]);
+            /* The history's own tokens lead, so a missed or a wrong ban moves the argmax. */
+            for (int t = 0; t < kVocab; ++t)
+                lg[(size_t)i * kVocab + t] = t < 4 ? r.in(2.0, 3.0) : r.in(-1.0, 1.0);
+        }
+        std::vector<int32_t> tok;
+        REQUIRE(ch.step(ptr, lg, &tok) >= 0);
+        for (int i = 0; i < kSeqs; ++i) {
+            const Request& q = rq[(size_t)i];
+            std::vector<int32_t> hist = q.prompt;
+            if (hist.size() > 64) hist.erase(hist.begin(), hist.end() - 64);
+            std::vector<float> row(lg.begin() + (ptrdiff_t)i * kVocab,
+                                   lg.begin() + (ptrdiff_t)(i + 1) * kVocab);
+            CandidateSet s = set_of(row);
+            host_ngram_ban(s, hist.data(), (int64_t)hist.size(), q.sp.ngram_ban_n,
+                           q.sp.ngram_window);
+            int32_t want = -1;
+            float best = -INFINITY;
+            for (const Candidate& c : s.c) {
+                if (c.logit > best) { best = c.logit; want = c.id; }
+                if (c.logit == -INFINITY) ++banned;
+            }
+            CHECK_EQ(tok[(size_t)i], want);
+        }
+        for (const Request& q : rq) ch.s.end_request(q.id);
+    }
+    CHECK(banned > 50);
 }
 
 RAD_TEST_MAIN()
