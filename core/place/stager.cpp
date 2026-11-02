@@ -33,6 +33,32 @@ std::vector<StagedLayer> routed_layers(const Plan& plan, Take take, size_t* clas
 
 }  /* namespace */
 
+/* A prompt step below the full plan used to read every routed layer's pooled experts in place,
+ * inside its GEMMs, even when the region at the arena's top was free: within two seconds of a
+ * full-plan step (Engine::arena_tick) the arena lends nothing, and no smaller level's buffers
+ * reach the region. That is the last chunk of a long prompt whenever it fits the largest level
+ * (1024 tokens at a 2048 or 4096 budget), a prompt next to another long one, and a chunk
+ * --busy-prefill-chunk held back to its floor, which rounds the stager's step down to a quantum.
+ * Unstaged, such a step pays the layer's whole pooled part across the link on the critical path:
+ * on Qwen3.8-Flash-Next at --tp 2 about 4-4.5 ms a layer against about 3 ms of copies overlapped
+ * with earlier layers. Copying all of a layer's pooled experts loses only where a step routes to
+ * few of them, hence the floor (RADIANCE_STAGE_ROWS: off unless set, 512 is suggested). Decode
+ * steps never arm here: their rows touch a few experts each. The copies hold the pool's bytes, so
+ * output is unchanged, and the step keeps its own level, so its buffers are where they always
+ * were. */
+int stage_ring_at(int level, bool span_level, bool arena_idle, const RadBatch& b,
+                  int64_t sub_rows, int64_t* rows) {
+    *rows = 0;
+    if (level == 0) return kRingFull;
+    if (span_level) return kRingLow;
+    if (arena_idle && sub_rows > 0 && b.draft_pass == 0 && !b.enc &&
+        b.phase != RAD_PHASE_DECODE && b.n_tok >= sub_rows) {
+        *rows = sub_rows;
+        return kRingFull;
+    }
+    return kRingNone;
+}
+
 PrefillStager::~PrefillStager() {
     for (Place& p : place_) {
         if (p.done) rad_event_destroy(p.done);
@@ -115,12 +141,13 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     return rad_memcpy_list_async(nullptr, 0, 0, mover_->transfer_stream());
 }
 
-/* Arms only for a trunk pass whose level has a ring and with at least min_rows tokens (see
- * stager.h). Layers the previous pass staged early are kept if it arms with the ring where they
- * are, and withdrawn if not. */
+/* Arms only for a trunk pass whose level has a ring and with at least min_rows tokens, or the
+ * step's own floor set_ring gave (see stager.h). Layers the previous pass staged early are kept
+ * if it arms with the ring where they are, and withdrawn if not. */
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
-    armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
+    const int64_t floor = want_rows_ > 0 ? want_rows_ : min_rows_;
+    armed_ = want_ != nullptr && enabled() && b->n_tok >= floor;
     staged_ = armed_;
     if (!armed_) {
         withdraw_early();
@@ -129,6 +156,10 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     if (want_ != base_) {
         withdraw_early();
         rebase_ = true;
+    } else if (n_early_ > 0 && mover_->lent_writes(Mover::kLendArena) != early_writes_) {
+        /* The arena lent its top since the early layers went out, and the slab copied into it:
+         * their places may hold another expert's bytes now (see stager.h). */
+        withdraw_early();
     }
     first_op_ = true;
     next_ = 0;
@@ -353,6 +384,7 @@ int PrefillStager::end_pass(RadStream s) {
         retire(p);
     }
     if (rc < 0 || !next_prefill_) return rc;
+    early_writes_ = mover_->lent_writes(Mover::kLendArena);
     const int32_t n = (int32_t)layers_.size();
     for (int32_t k = 0; k < kLead && k < n; ++k) {
         const int32_t g = n - kLead + k;

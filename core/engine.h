@@ -599,6 +599,10 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    /* The smallest prompt step the prefill stager arms for at a level below the full plan, while
+     * no rank's arena lends anything (Engine::arena_step); RADIANCE_STAGE_ROWS, 0 (the default) for
+     * never. */
+    int64_t  stage_sub_rows_ = 0;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is

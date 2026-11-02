@@ -594,6 +594,7 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
 
     RAD_TRY(wait_gate());
     RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
+    note_lent_write(cp, slab_slot);
     RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
 
     Move& m = moves_[(size_t)rec];
@@ -1537,6 +1538,7 @@ int Mover::promote_to(int32_t unit, int64_t slot, bool fill) {
     Move& m = moves_[(size_t)rec];
     RAD_TRY(wait_gate());
     queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
+    note_lent_write(cp, slot);
     m.kind = Move::Kind::Promote;
     m.slab_slot = slot;
     /* Into a lent slot the host copy stays: the loan can be recalled at any time, and a unit
@@ -1550,6 +1552,17 @@ int Mover::promote_to(int32_t unit, int64_t slot, bool fill) {
     ++copying_[(size_t)unit];
     stats_.h2d_bytes += (uint64_t)us.bytes;
     return RAD_OK;
+}
+
+/* Only promotions and the exact prefetch's stages copy into a slot that may be lent: a migration,
+ * a recall's relocation and a hot-cache admission all take a budgeted one. */
+void Mover::note_lent_write(const ClassPools& cp, int64_t slot) {
+    if (!cp.is_flex(slot)) return;
+    for (const ClassPools::Lent& l : cp.lent)
+        if (slot >= l.first && slot < l.first + (int64_t)l.need.size()) {
+            ++lent_writes_[l.lender];
+            return;
+        }
 }
 
 int64_t Mover::fill_inflight() const {

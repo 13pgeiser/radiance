@@ -3533,6 +3533,302 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     rad_stream_destroy(compute);
 }
 
+/* The next step's first layers sit in the arena's top, which the arena may lend before that step
+ * comes: after a smaller level's pass that staged them, its loan rises two seconds past the last
+ * full-plan step, and an idle tick fills it. The full-plan step that then takes the loan back
+ * would adopt places that now hold other experts' bytes. A pass adopts them only while the mover
+ * has copied nothing into the arena's slots since, and otherwise withdraws them and stages its
+ * first layers afresh; a loan made and taken back with nothing copied leaves them adopted. */
+TEST(the_next_steps_first_layers_are_withdrawn_once_the_slab_copied_into_the_arenas_top) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    constexpr int kL = 6, kE = 8;
+    std::vector<std::vector<rad_weight>> lw(kL);
+    for (int l = 0; l < kL; ++l)
+        for (int e = 0; e < kE; ++e)
+            lw[(size_t)l].push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                             std::to_string(e) + ".weight", 1 * MiB,
+                                             RAD_ACCESS_CONDITIONAL, l, e));
+    for (int l = 0; l < kL; ++l) {
+        f.op("attn" + std::to_string(l), {}, false);
+        f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 16;
+    cfg.host_pool_mib = 128;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 0;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    std::vector<std::vector<rad_weight>> pw(kL);
+    int64_t most = 0;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    for (int l = 0; l < kL; ++l) {
+        for (rad_weight w : lw[(size_t)l])
+            if (plan.weight[w].tier == Tier::HostPinned) pw[(size_t)l].push_back(w);
+        most = std::max(most, each * (int64_t)pw[(size_t)l].size());
+    }
+    REQUIRE(most > 0);
+    for (int l = 0; l < kL; ++l) REQUIRE(!pw[(size_t)l].empty());
+    /* Every pooled expert's bytes its own, so a copy of another one in its place shows. */
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        home[w] = m.residency()->lookup(w)->ptr;
+        if (plan.weight[w].tier == Tier::HostPinned)
+            std::memset(home[w], (int)(w * 37 + 11) & 0xff, (size_t)f.prog.weights[w].logical_bytes);
+    }
+
+    /* The stager's ring is the arena's top, and the arena lends it all, in bytes. */
+    const int64_t ring = most * 6 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    char* region = (char*)rad_dev_alloc(ring, RAD_MEM_DEVICE);
+    REQUIRE(region != nullptr);
+    LoanStrip top;
+    top.top = region + ring;
+    top.bytes = ring;
+    top.unit_bytes = 1;
+    top.unit_tokens = 1;
+    CHECK_OK(m.lend_from(Mover::kLendArena, { top }));
+    REQUIRE(m.loan_ceiling(Mover::kLendArena) > 0);
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region, nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    const int lead = (int)PrefillStager::lead();
+    REQUIRE(lead >= 1 && lead < kL);
+
+    auto in_ring = [&](int l) {
+        for (rad_weight w : pw[(size_t)l]) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < region || p >= region + ring) return false;
+        }
+        return true;
+    };
+    auto at_home = [&](int l) {
+        for (rad_weight w : pw[(size_t)l]) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+    auto copies_hold_the_pool = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : pw[(size_t)l])
+            if (std::memcmp(m.residency()->lookup(w)->ptr, home[w],
+                            (size_t)f.prog.weights[w].logical_bytes) != 0) return false;
+        return true;
+    };
+    /* A trunk pass that continues into the next step, checking at each layer's MoE that it reads
+     * copies of its own experts. */
+    const int n_ops = 1 + 2 * kL;
+    auto run_pass = [&]() {
+        for (int h = 0; h < n_ops; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h >= 2 && h % 2 == 0) {
+                const int l = (h - 2) / 2;
+                CHECK(in_ring(l));
+                CHECK(copies_hold_the_pool(l));
+            }
+            CHECK_OK(st.after_op(h, compute));
+        }
+        CHECK_OK(st.end_pass(compute));
+        for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
+        for (int l = 0; l < lead; ++l) CHECK(copies_hold_the_pool(l));
+    };
+
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+
+    /* A loan made and taken back before anything was copied into it: the next pass adopts the
+     * copies, as it would after a step that left the loan alone. */
+    const uint64_t w0 = m.lent_writes(Mover::kLendArena);
+    CHECK_OK(m.set_loan(Mover::kLendArena, ring));
+    CHECK_OK(m.reclaim(Mover::kLendArena, 0, nullptr));
+    CHECK_EQ(m.lent_writes(Mover::kLendArena), w0);
+    uint64_t layers = m.stats().stage_layers;
+    CHECK(st.begin_pass(&b));
+    for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
+    {
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK_EQ(m.stats().stage_layers, layers);
+        CHECK_OK(st.after_op(0, compute));
+    }
+    for (int h = 1; h < n_ops; ++h) {
+        bool resync = false;
+        CHECK_OK(st.before_op(h, compute, &resync));
+        if (h >= 2 && h % 2 == 0) {
+            const int l = (h - 2) / 2;
+            CHECK(in_ring(l));
+            CHECK(copies_hold_the_pool(l));
+        }
+        CHECK_OK(st.after_op(h, compute));
+    }
+    CHECK_OK(st.end_pass(compute));
+    for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
+
+    /* Now the arena lends a little of its top and an idle tick fills it before the next step: a
+     * place or two takes other experts' bytes, and most early experts stay where the stager put
+     * them. The full-plan step takes the loan back first. */
+    CHECK_OK(m.set_loan(Mover::kLendArena, 3 * each));
+    CHECK_OK(m.idle_tick(nullptr));
+    CHECK(m.lent_writes(Mover::kLendArena) > w0);
+    CHECK(m.loan_held(Mover::kLendArena) > 0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(m.idle_tick(nullptr));
+    CHECK_OK(m.reclaim(Mover::kLendArena, 0, nullptr));
+    CHECK_EQ(m.loan_held(Mover::kLendArena), (int64_t)0);
+
+    /* The next pass withdraws them before the weight tables are updated, and its first op stages
+     * its first layers again: every layer reads its own experts' bytes. */
+    layers = m.stats().stage_layers;
+    CHECK(st.begin_pass(&b));
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    {
+        bool resync = false;
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK(resync);
+        CHECK(m.stats().stage_layers > layers);
+        CHECK_OK(st.after_op(0, compute));
+    }
+    for (int h = 1; h < n_ops; ++h) {
+        bool resync = false;
+        CHECK_OK(st.before_op(h, compute, &resync));
+        if (h >= 2 && h % 2 == 0) {
+            const int l = (h - 2) / 2;
+            CHECK(in_ring(l));
+            CHECK(copies_hold_the_pool(l));
+        }
+        CHECK_OK(st.after_op(h, compute));
+    }
+    st.set_next_prefill(false);
+    CHECK_OK(st.end_pass(compute));
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    rad_stream_destroy(compute);
+    rad_dev_free(region, RAD_MEM_DEVICE);
+}
+
+/* Where a step stages (stage_ring_at): the full plan in the region at the top, the span's shared
+ * level in its own place, and any other level nowhere, unless no rank's arena lends anything at
+ * all. Then the region is free whatever the level, and a prompt step of RADIANCE_STAGE_ROWS or
+ * more stages through it, though it is smaller than the stager's own floor: the last chunk of a
+ * long prompt, which used to read every routed layer's pooled experts in place. */
+TEST(a_prompt_step_below_the_full_plan_stages_while_the_arena_lends_nothing) {
+    RadBatch b{};
+    b.phase = RAD_PHASE_PREFILL;
+    b.n_tok = 600;
+    int64_t rows = -1;
+    CHECK_EQ(stage_ring_at(0, false, false, b, 512, &rows), (int)kRingFull);
+    CHECK_EQ(rows, (int64_t)0);
+    CHECK_EQ(stage_ring_at(2, true, true, b, 512, &rows), (int)kRingLow);
+    CHECK_EQ(rows, (int64_t)0);
+    CHECK_EQ(stage_ring_at(1, false, false, b, 512, &rows), (int)kRingNone);
+    CHECK_EQ(stage_ring_at(1, false, true, b, 512, &rows), (int)kRingFull);
+    CHECK_EQ(rows, (int64_t)512);
+    CHECK_EQ(stage_ring_at(1, false, true, b, 0, &rows), (int)kRingNone);     /* switched off */
+    RadBatch small = b;
+    small.n_tok = 511;
+    CHECK_EQ(stage_ring_at(1, false, true, small, 512, &rows), (int)kRingNone);
+    RadBatch mixed = b;
+    mixed.phase = RAD_PHASE_MIXED;
+    CHECK_EQ(stage_ring_at(1, false, true, mixed, 512, &rows), (int)kRingFull);
+    RadBatch decode = b;
+    decode.phase = RAD_PHASE_DECODE;
+    CHECK_EQ(stage_ring_at(1, false, true, decode, 512, &rows), (int)kRingNone);
+    RadBatch draft = b;
+    draft.draft_pass = 1;
+    CHECK_EQ(stage_ring_at(1, false, true, draft, 512, &rows), (int)kRingNone);
+    RadBatch enc = b;
+    enc.enc = 1;
+    CHECK_EQ(stage_ring_at(1, false, true, enc, 512, &rows), (int)kRingNone);
+
+    /* The stager arms for such a pass at the floor it was given, and stages and returns its
+     * layers as it would at the full plan. */
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0;
+    for (int e = 0; e < 8; ++e)
+        l0.push_back(f.weight("blk.0.ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                              RAD_ACCESS_CONDITIONAL, 0, e));
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 8;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    std::vector<rad_weight> pooled;
+    for (rad_weight w : l0)
+        if (plan.weight[w].tier == Tier::HostPinned) pooled.push_back(w);
+    REQUIRE(!pooled.empty());
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+    const int64_t ring = 2 * 8 * align_up(1 * MiB, RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)ring);
+    auto staged = [&]() {
+        for (rad_weight w : pooled) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < region.data() || p >= region.data() + ring) return false;
+        }
+        return true;
+    };
+    auto at_home = [&]() {
+        for (rad_weight w : pooled) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, ring, 1025));
+    REQUIRE(st.enabled());
+    CHECK_EQ(st.min_rows(), (int64_t)1025);
+
+    st.set_ring(st.ring_full());
+    CHECK(!st.begin_pass(&b));                     /* 600 rows: under the stager's own floor */
+    CHECK_EQ(stage_ring_at(1, false, true, b, 512, &rows), (int)kRingFull);
+    st.set_ring(st.ring_full(), rows);
+    CHECK(st.begin_pass(&b));
+    CHECK(st.staged());
+    bool resync = false;
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK(resync);
+    CHECK(staged());
+    CHECK_OK(st.before_op(2, compute, &resync));
+    CHECK_OK(st.after_op(2, compute));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home());
+    /* The next step's level lends the region again: the floor is the stager's own. */
+    st.set_ring(nullptr);
+    CHECK(!st.begin_pass(&b));
+    CHECK(!st.staged());
+    CHECK(at_home());
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    rad_stream_destroy(compute);
+}
+
 TEST(mover_reserves_from_the_weight_pool_rather_than_beside_it) {
     /* The production path. Pools has already allocated the weights pool as one block; allocating
      * beside it would spend the budget twice and surface later as an unrelated out-of-memory.

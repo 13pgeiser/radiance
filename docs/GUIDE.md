@@ -1323,10 +1323,14 @@ budget (an eighth, at least one quantum) for each prefill behind it and for the 
 to start, so a long prompt (a minute or more at 256K) does not starve decode rows or admission. The
 chunk never drops under the smallest step the prefill stager overlaps (one more than the largest
 arena level, named on the startup line `prefill staging: ...`); below that every routed layer reads
-its pooled experts synchronously and the prefill slows far more than sharing saves. Where holding a
-chunk back would leave a short remainder before the checkpoint boundary, the interval is split into
-two staged halves instead. Decode rows alone take only their few tokens: the chunk ends a quantum
-short of the boundary and the next step finishes it. A prompt with nothing beside it is unaffected.
+its pooled experts synchronously and the prefill slows far more than sharing saves. A smaller prompt
+step of `RADIANCE_STAGE_ROWS` tokens or more (off unless set; 512 is the suggested value) is staged
+too while the arena lends nothing at all, as for two seconds after a full-size step: the last chunk of a long prompt, a chunk held back
+to the floor (rounded down to a quantum, so one under the stager's step), a prompt beside another
+long one. Where holding a chunk back would leave a short remainder before the checkpoint boundary,
+the interval is split into two staged halves instead. Decode rows alone take only their few tokens:
+the chunk ends a quantum short of the boundary and the next step finishes it. A prompt with nothing
+beside it is unaffected.
 `off` lets a chunk take the whole step; `N` holds a shared chunk to N tokens (startup warns when N is
 under the stager's step). `radiance:engine_prefill_chunks_capped_total` counts the chunks held back.
 
@@ -4234,12 +4238,13 @@ stream 180.6-180.9 tok/s and Qwen beside a busy TranslateGemma 42.9 ms a step, a
 and 41.0-42.8 ms with the default slots and `--weight-prefetch off`; Qwen beside an idle
 TranslateGemma 18.3 ms a step, against 19.8-20.5.
 
-**Expert placement.** Switches for comparing the expert mover's trades on a deployment; unset,
+**Expert placement.** Switches for comparing the expert mover's and the prefill stager's trades on a deployment; unset,
 nothing changes. None changes what a step computes.
 
 | | |
 |---|---|
 | `RADIANCE_FILL_INFLIGHT_MIB` | `N`: a busy step's fill of lent slots (§4.3) keeps at most N MiB of copies out, so a loan that frees a gigabyte at once (the arena lent again after a long prompt) fills over several steps instead of as one DMA list that decode's reads of pooled experts, a recall and the prefill stager queue behind. The loan fills that much later; an idle engine's fill is never held. The startup log says so (`mover: RADIANCE_FILL_INFLIGHT_MIB`) |
+| `RADIANCE_STAGE_ROWS` | `N` (default 0, never; 512 is the suggested value): the smallest prompt step below the full-size step for which the prefill stager copies each routed layer's pooled experts onto the card, while the arena lends nothing (§4.5). Copying all of a layer's pooled experts loses to reading them in place only where a step routes to few of them |
 
 **Tooling**
 

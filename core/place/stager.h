@@ -19,9 +19,10 @@
  *
  * One region, two layers' share of the experts the budget leaves off the card, at the top of the
  * activation arena (Program::arena_stage_off, sized by vram_budget_resolve). A step smaller than
- * the arena's full plan lends that top to the expert slab, so the region belongs to the stager
- * only in full-plan steps (the ones worth staging for). The scheduler says which, per pass
- * (set_ring).
+ * the arena's full plan lends that top to the expert slab, so the region belongs to the stager in
+ * full-plan steps (the ones worth staging for), and in a smaller prompt step while the arena lends
+ * nothing at all: within two seconds of a full-plan step the slab holds none of it, and no level's
+ * buffers reach it (stage_ring_at). The engine says which, per pass (set_ring).
  *
  * Under --prefill-span the ring has a second place. The full plan is sized for a spanned step,
  * and a step of one interval (a chunk that shares its step, a short prompt) runs at the level of
@@ -74,6 +75,12 @@
  * begin_pass, which the run phase calls before updating the weight tables. A draft pass in
  * between reads none of the trunk's layers and leaves them.
  *
+ * The copies sit in memory the arena lends, and nothing keeps the arena from lending it between
+ * the two passes: after a smaller step's pass, two seconds past the last full-plan step, the loan
+ * rises, and an idle tick fills it before the next step arrives (whose full plan then takes it
+ * back). So the next pass adopts them only if the mover has copied nothing into the arena's lent
+ * slots since they went out (Mover::lent_writes), and withdraws them otherwise.
+ *
  * ---- trunk only --------------------------------------------------------------------------------
  *
  * A draft head's routed layer is not staged. The head runs in its own passes; over a prefill chunk
@@ -99,6 +106,21 @@ struct StagedLayer {
     int32_t              first_op = -1, last_op = -1;
 };
 
+/* Where a step's pass may stage, as Engine::arena_step decides it for every rank alike:
+ *
+ *   kRingFull  the region at the arena's top. At the full plan (level 0), which lends nothing.
+ *              Also at a smaller level for a trunk prompt step of at least `sub_rows` tokens,
+ *              when `arena_idle` (no rank's arena lends anything, nor still holds a lent slot):
+ *              the region sits above every level's buffers, so then nothing at all is in it.
+ *   kRingLow   the ring's place above the span's shared level, at that level (`span_level`).
+ *   kRingNone  the level lends the region to the expert slab.
+ *
+ * `*rows` is the smallest pass that arms there: `sub_rows` for a smaller level's step, else 0
+ * (the stager's own min_rows). */
+enum StageRingAt { kRingNone = 0, kRingFull = 1, kRingLow = 2 };
+int stage_ring_at(int level, bool span_level, bool arena_idle, const RadBatch& b,
+                  int64_t sub_rows, int64_t* rows);
+
 class PrefillStager final : public OpStager {
 public:
     ~PrefillStager() override;
@@ -111,8 +133,11 @@ public:
              int64_t bytes, int64_t min_rows);
 
     /* Per pass, before release: where the ring is for the step -- the region at the full plan,
-     * `low` at the span's shared level -- or null when the step's level lends both. */
-    void set_ring(char* base) { want_ = base; }
+     * `low` at the span's shared level -- or null when the step's level lends both. `rows`, when
+     * set, is the smallest pass that arms there this step instead of min_rows(): a step below the
+     * full plan finds the region unlent while the arena lends nothing at all (Engine::arena_step),
+     * and smaller passes than the levels' are worth staging then. */
+    void set_ring(char* base, int64_t rows = 0) { want_ = base; want_rows_ = rows; }
     /* The ring's two places: at the full plan, and at the span's shared level (the same one when
      * there is no such level). */
     char*   ring_full() const { return region_; }
@@ -123,9 +148,9 @@ public:
 
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
-    /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in
-     * place. The scheduler keeps a held-back prefill chunk at or above it
-     * (Scheduler::set_stage_rows). */
+    /* The smallest pass, in tokens, the stager arms for wherever the step's level has a ring;
+     * smaller steps read pooled experts in place unless set_ring gives a step a floor of its own.
+     * The scheduler keeps a held-back prefill chunk at or above it (Scheduler::set_stage_rows). */
     int64_t min_rows() const { return min_rows_; }
     size_t  n_layers() const { return layers_.size(); }
     /* Whether the last trunk pass armed (copied its pooled experts through the ring). A draft
@@ -172,6 +197,7 @@ private:
     char*    low_ = nullptr;           /* the ring's place at the span's shared level, or null */
     char*    base_ = nullptr;          /* where the places in the ring are */
     char*    want_ = nullptr;          /* where this pass wants it (set_ring) */
+    int64_t  want_rows_ = 0;           /* the smallest pass that arms there, 0 for min_rows_ */
     bool     rebase_ = false;          /* the pass moves the ring before its first copy */
     RadEvent moved_t_ = nullptr;       /* the move's two waits: behind the mover's stream, */
     RadEvent moved_c_ = nullptr;       /* and behind the compute stream */
@@ -197,6 +223,9 @@ private:
     int32_t  next_ = 0;                /* the next layer to stage this pass */
     /* The next trunk pass's first layers, staged at this pass's end: layers [0, n_early_). */
     int32_t  n_early_ = 0;
+    /* Mover::lent_writes(kLendArena) when they were staged: a later reading that differs means
+     * the slab copied into the arena's top since, where they are. */
+    uint64_t early_writes_ = 0;
 
     enum { kStaged, kNone, kLater };
     int  stage_ahead(int32_t cur, bool* resync);

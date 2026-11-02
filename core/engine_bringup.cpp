@@ -3865,6 +3865,12 @@ int Engine::start() {
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
 
+    /* RADIANCE_STAGE_ROWS: the smallest prompt step the prefill stager arms for below the full
+     * plan while the arena lends nothing (stage_ring_at); 0 (never) unless set, 512 is the suggested
+     * value. */
+    if (const char* v = std::getenv("RADIANCE_STAGE_ROWS"); v && *v)
+        stage_sub_rows_ = std::max<int64_t>((int64_t)std::strtoll(v, nullptr, 10), 0);
+
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
@@ -3887,7 +3893,9 @@ int Engine::start() {
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
-         * arena level finds the region unlent, so that is the smallest pass it arms for. */
+         * arena level is sure to find the region unlent, so that is the smallest pass it arms
+         * for; a smaller prompt step of RADIANCE_STAGE_ROWS or more arms while the arena lends
+         * nothing at all (stage_ring_at). */
         if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && !r->arena_levels.empty()) {
             /* The smallest pass is one past every level that lends the ring. The span's shared
              * level does not: it keeps its own place for it, right above its buffers and the
@@ -3908,9 +3916,14 @@ int Engine::start() {
             if (r->stager.enabled() && r->index == 0)
                 RAD_INFO("prefill staging: a %s ring at the top of the arena; a step of more "
                          "than %lld tokens copies the pooled experts of %zu routed layers onto "
-                         "the card up to %d layers ahead of the layers that read them",
+                         "the card up to %d layers ahead of the layers that read them%s",
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
-                         r->stager.n_layers(), (int)PrefillStager::lead());
+                         r->stager.n_layers(), (int)PrefillStager::lead(),
+                         stage_sub_rows_ > 0 && stage_sub_rows_ <= top_level
+                             ? fmt(", and a prompt step of %lld tokens or more while the arena "
+                                   "lends nothing (RADIANCE_STAGE_ROWS)",
+                                   (long long)stage_sub_rows_).c_str()
+                             : "");
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;
          * such a unit has no other address). Routing-aware reads take this

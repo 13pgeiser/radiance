@@ -1638,6 +1638,14 @@ int Engine::arena_step(const RadBatch* b) {
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
+    /* Whether the region at the arena's top is free whatever the level: no rank's arena lends
+     * anything or still holds a lent slot (stage_ring_at). Asked before the recall below, which a
+     * level that lends anything at all does not make while this holds. One answer for every rank,
+     * so the ranks stage the same passes. */
+    bool idle = true;
+    for (auto& r : ranks_)
+        if (r->mover.loan(Mover::kLendArena) > 0 || r->mover.loan_held(Mover::kLendArena) > 0)
+            idle = false;
     for (auto& r : ranks_) {
         const int64_t allow = r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow ||
@@ -1653,16 +1661,21 @@ int Engine::arena_step(const RadBatch* b) {
         RAD_TRY(r->ctx.set_level(level));
         /* The full plan lends nothing, so its top (the staging region) is the step's ring; the
          * span's shared level keeps a place of its own for it (stager.h); every other level
-         * lends both. */
-        char* const ring = level == 0 ? r->stager.ring_full()
-                         : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0
-                               ? r->stager.ring_low() : nullptr;
-        r->stager.set_ring(ring);
-        /* The next step's first layers go ahead only from the full plan, into the region at the
-         * top that no level's buffers use. At the shared level the ring is memory the full plan
-         * computes in, and a copy still going there when such a step starts would race it; a
-         * pass's own copies are behind its own ops, which wait for them. */
-        r->stager.set_next_prefill(more && level == 0);
+         * lends both, unless the arena lends nothing at all right now (stage_ring_at). */
+        int64_t rows = 0;
+        const bool span = arena_last_ == arena_span_rows_ && r->arena_low_off >= 0;
+        const int at = stage_ring_at(level, span, idle, *b, stage_sub_rows_, &rows);
+        r->stager.set_ring(at == kRingFull ? r->stager.ring_full()
+                           : at == kRingLow ? r->stager.ring_low() : nullptr, rows);
+        /* The next step's first layers go ahead only from a pass whose ring is the region at the
+         * top, which no level's buffers use: the full plan's, or a smaller level's while the arena
+         * lends nothing. The loan can rise in arena_tick after a smaller level's step, and an idle
+         * tick can then fill the region before the next step arrives; that step's pass withdraws
+         * the copies rather than adopt them when the slab wrote there since (stager.h). At the
+         * shared level the ring is memory the full plan computes in, and a copy still going there
+         * when such a step starts would race it; a pass's own copies are behind its own ops, which
+         * wait for them. */
+        r->stager.set_next_prefill(more && at == kRingFull);
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;

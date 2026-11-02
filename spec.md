@@ -915,9 +915,10 @@ declined promotion returns as a miss over the same link, so a higher threshold l
 without saving bytes.
 
 **Prefill stager** (`core/place/stager.h`). A prefill chunk routes to nearly every expert, so
-pinned-pool experts would cross the link inside each layer's GEMMs. For large steps the stager
-copies them, for the layers ahead, into a VRAM ring at the top of the activation arena while
-earlier layers run, and points each layer's ops at the copies. Output is bit-identical.
+pinned-pool experts would cross the link inside each layer's GEMMs. For large steps, and for
+mid-size prompt steps while the arena lends none of its top, the stager copies them, for the
+layers ahead, into a VRAM ring at the top of the activation arena while earlier layers run, and
+points each layer's ops at the copies. Output is bit-identical.
 
 **Decode prefetch** (`core/runtime/xprefetch.h`). Under expert-tiered placement, each routed layer
 applies the next layer's router to its own router input, copies the likeliest pinned-pool experts

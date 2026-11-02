@@ -527,6 +527,14 @@ public:
     int     set_loan(int lender, int64_t amount);
     int64_t loan_held(int lender) const;
     int64_t loan(int lender) const { return loan_[lender]; }
+    /* Copies the mover has put into slots carved from a lender's memory since init (promotions,
+     * and the exact prefetch's stages). A lender's memory the slab does not hold is written by the
+     * slab only through such a copy, so a caller that leaves bytes of its own there while nothing
+     * is lent (the prefill stager's early layers, at the arena's top) compares two readings to
+     * learn whether they are still its own. */
+    uint64_t lent_writes(int lender) const {
+        return lender >= 0 && lender < kLenders ? lent_writes_[lender] : 0;
+    }
 
     /* set_loan(), completed before returning: units past `amount` are dropped to their host
      * copies and both streams drained. A host wait, for when the lender needs more than it kept
@@ -896,6 +904,7 @@ private:
 
     /* Each lender's loan in its own measure, and the totals the dashboard reads. */
     int64_t              loan_[kLenders] = {};
+    uint64_t             lent_writes_[kLenders] = {};   /* lent_writes() */
     std::atomic<int64_t> flex_used_{0};
     std::atomic<int64_t> flex_offered_{0};
     /* Where the last free record was found. Records free up roughly in the order they were
@@ -934,6 +943,8 @@ private:
     int  fill(size_t klass, int64_t room, HeatEngine* heat, int64_t* issued = nullptr);
     /* Bytes of fill copies queued or in flight (Move::fill records still copying). */
     int64_t fill_inflight() const;
+    /* A copy into `slot` of `cp` counted against the lender whose memory the slot is, if lent. */
+    void note_lent_write(const ClassPools& cp, int64_t slot);
     void count_flex();
 };
 
