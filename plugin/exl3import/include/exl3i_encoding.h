@@ -58,7 +58,7 @@ static inline int exl3i_encoding_make(int m, int cb, int stacked, int64_t rows, 
     if (!out || !cbn || !exl3i_rate_ok(m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
     rad_enc_clear(out);
     rad_enc_copy_str(out->scheme, EXL3I_SCHEME);
-    snprintf(t, sizeof t, "%s/h128/k%s", cbn, exl3i_rate_str(m, r));
+    snprintf(t, sizeof t, "%s/h128/k%.5s", cbn, exl3i_rate_str(m, r));   /* rates are at most 5 characters */
     rad_enc_copy_str(out->transform, t);
     rad_enc_add_plane(out, "codes", RAD_U1, 1, cols);
     rad_enc_add_table(out, "record", RAD_U32, rows / 16, exl3i_row_words(cols, m));
