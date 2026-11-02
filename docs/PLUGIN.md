@@ -396,6 +396,36 @@ says so with `RAD_ARCH_SERVES_IMPORTS(0)` (`qwen35_w8a8` does), and imports keep
   graphs and steps are the ones the core plans; the runtime (`Ctx::issue`) is what refuses a lane-1
   op outside the window. Both calls are ABI 27 exports; a plugin that does not call them is
   unaffected.
+- **Scope a per-role buffer.** A transient lives from the first op that names it to the last, so a
+  buffer wired into every layer for one role spans the trunk, and the roles' sets stack in the arena
+  though each is dead outside its own blocks. Cut the op list at every block
+  (`rad_buf_scope_cut(b)`, at declare, before the block's first op) and name such a buffer to
+  `rad_buf_scoped(b, buf)`: it is then live only over the scopes in which some op names it, each
+  intermediate scope whole (the order a step issues its ops in does not matter there; the first
+  scope starts at the buffer's first declared use and the last ends at its last, and inside those
+  two the declared order still matters), and between them its
+  bytes hold other transients. What the plugin promises: while a scoped buffer holds a value a later
+  op reads, the step issues no op that writes a transient whose life shares no op with the scoped
+  buffer's, since the plan may have put it in those bytes. Ops of the scopes that name the buffer
+  keep that, as a block's temporaries written and read inside the block are; so does an op of
+  another scope that writes only buffers live there too, as a junction declared after the last layer
+  that writes the next block's input pair right before the block. What the runtime does
+  (`Ctx::issue`): an op that names a scoped buffer in a scope where it is dead fails the step, as
+  one outside a buffer's life does, and a scoped buffer no op names (a plane declared for a kernel
+  the graph did not take) lives nowhere and has no bytes of its own (it is bound at the bottom of the transient region over
+  other transients, and its size still bounds the arena), so a buffer the step reads or writes through `rad_buf_ptr`, a copy or a raw operand is not one to scope. What carries a
+  value from block to block (the residual stream, a normed input the next block folds, the drafter
+  taps) stays a single life, and a buffer the second lane touches keeps its window
+  (`rad_buf_concurrent` wins).
+  `qwen35_fp8` (with the plugins built from it, and the MTP head's two blocks) scopes its attention,
+  delta-net and dense feed-forward sets; `gemma4_bf16` its two attention classes, its feed-forward
+  and every linear's int8 pair, which its junctions write. Planned for the declared graphs at two
+  ranks and 2048-row steps, the arena's transients fall from 321 to 136 MiB a card on Qwen3.8-27B
+  (421 to 275 MiB with a five-tap DFlash2 drafter at 32 sequences; 449 to 398 MiB at 64, where the
+  drafter's pass is the peak), and from 1.6 GiB to 202 MiB on Gemma 4 31B w5 (5.7 to 0.5 GiB at four
+  ranks and 8192-row steps); `tests/arch_test.cpp` prints them. Its builder applies the scopes as the
+  core does, so the lint checks every pinned step against them; `RADIANCE_BUF_SCOPES=0` plans
+  without them. Additive exports; a plugin that does not call them is unaffected.
 - **A block drafter may serve a shorter block.** `rad_drafter_short_block(b, block)`, called once
   after `rad_declare_drafter`, says the plugin declared its query pass at `block` rows a sequence as
   well as at `RadDrafterDecl::block`, with the same anchor convention, so the core may stage a step

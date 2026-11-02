@@ -130,6 +130,10 @@ struct RadBuilder {
     std::vector<rad_buf> concurrent;
     /* The second lane's window (rad_lane1_window_begin), first and last op index; -1 when none. */
     int32_t lane1_w0 = -1, lane1_w1 = -1;
+    /* The buffers named to rad_buf_scoped, and the scope cuts (rad_buf_scope_cut): the index of
+     * the first op of every scope after the first, ascending. */
+    std::vector<rad_buf> scoped;
+    std::vector<int32_t> scope_cuts;
 
     /* The vision and audio encoder declarations (rad_declare_encoder), if any. */
     RadEncoderDecl encoder{};
@@ -353,6 +357,21 @@ extern "C" int rad_lane1_window_end(RadBuilder* b) {
     if (!b || b->lane1_w0 < 0 || b->lane1_w1 >= 0 || (int32_t)b->ops.size() < b->lane1_w0)
         return RAD_E_STATE;
     b->lane1_w1 = (int32_t)b->ops.size();
+    return RAD_OK;
+}
+/* Recorded: scoped transients and the scope cuts (qwen35_fp8, gemma4_bf16), applied by liveness()
+ * as the real builder applies them. A cut before the first op, or a second with no op since the
+ * last, opens no scope. */
+extern "C" int rad_buf_scoped(RadBuilder* b, rad_buf buf) {
+    if (!b || !buf || buf > b->bufs.size()) return RAD_E_INVAL;
+    b->scoped.push_back(buf);
+    return RAD_OK;
+}
+extern "C" int rad_buf_scope_cut(RadBuilder* b) {
+    if (!b) return RAD_E_INVAL;
+    const int32_t next = (int32_t)b->ops.size() + 1;
+    if (next > 1 && (b->scope_cuts.empty() || b->scope_cuts.back() < next))
+        b->scope_cuts.push_back(next);
     return RAD_OK;
 }
 extern "C" int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi) {
@@ -788,21 +807,23 @@ int count_issued(const std::vector<std::string>& v, const std::string& name) {
  *
  * The buffer plan takes liveness from declaration order: a transient lives over the [first, last]
  * op indices of its declared reads and writes, and two transients of one arena whose ranges are
- * disjoint may share bytes (core/build/rad_bufplan.cpp). A step that issues ops in another order,
- * or across passes of one engine step (trunk, drafter history, draft rounds), can write one buffer
- * while another that shares its bytes still holds rows a later issue reads. The runtime refuses
- * only an op outside a buffer's range, and only on the branch a real model runs, so the class is
- * checked here for every recorded step.
+ * disjoint may share bytes (core/build/rad_bufplan.cpp). A scoped buffer (rad_buf_scoped) lives
+ * only over the scopes that name it, so its range has gaps another buffer may fill. A step that
+ * issues ops in another order, or across passes of one engine step (trunk, drafter history, draft
+ * rounds), can write one buffer while another that shares its bytes still holds rows a later
+ * issue reads. The runtime refuses only an op outside a buffer's range, and only on the branch a
+ * real model runs, so the class is checked here for every recorded step.
  *
  * lint_step walks the issues of one engine step's passes in order and reports:
  *   alias       a transient read whose last writer is followed, before the read, by a write of a
- *               transient of the same arena whose range is disjoint from its own;
+ *               transient of the same arena whose life shares no op with its own;
  *   undeclared  an op issued outside the declared range of a buffer operand
  *               (core/runtime/issue.cpp refuses this);
  *   span        an operand that reaches past its buffer or weight, rows and columns applied as
  *               issue.cpp applies them;
  *   null op     an issue of RAD_NULL_HANDLE (a fused op that did not resolve, with no chain);
  *   unwritten   a transient read before any issue, or device copy into it, of the step wrote it;
+ *   copy        a device copy into a scoped buffer no op names, which sits over other transients;
  *   kv          a cache operand naming a group or layer no rad_bind_layer_kv bound, or a group
  *               this rank declared zero;
  *   strided     a GEMM whose input is a column slice narrower than its buffer (libr4d's GEMMs
@@ -811,12 +832,38 @@ namespace rad_fake {
 
 /* One buffer's planned lifetime. `planned` is false for a buffer live over the whole program
  * (PERSIST, DERIVED, rad_buf_concurrent without a second-lane window, or no declared use), which
- * shares bytes with nothing. */
+ * shares bytes with nothing. A scoped buffer's (rad_buf_scoped) `live` holds its stretches inside
+ * [lo, hi] when there is more than one; a scoped buffer no op names is planned over [0, -1],
+ * live nowhere. */
 struct Live {
     int32_t lo = 0, hi = 0;
     bool    planned = false;
     bool    transient = false;
     int     domain = RAD_DOMAIN_DEVICE;
+    std::vector<std::pair<int32_t, int32_t>> live;
+
+    bool at(int32_t t) const {
+        if (t < lo || t > hi) return false;
+        if (live.empty()) return true;
+        for (const auto& [a, z] : live)
+            if (a <= t && t <= z) return true;
+        return false;
+    }
+    /* Some op lies in both lives: the stretches walked in step, as the planner's overlap test. */
+    bool meets(const Live& o) const {
+        if (hi < lo || o.hi < o.lo || hi < o.lo || o.hi < lo) return false;
+        const std::pair<int32_t, int32_t> wa{ lo, hi }, wb{ o.lo, o.hi };
+        const auto* p  = live.empty() ? &wa : live.data();
+        const auto* pe = p + (live.empty() ? 1 : live.size());
+        const auto* q  = o.live.empty() ? &wb : o.live.data();
+        const auto* qe = q + (o.live.empty() ? 1 : o.live.size());
+        while (p != pe && q != qe) {
+            if (p->first <= q->second && q->first <= p->second) return true;
+            if (p->second < q->second) ++p;
+            else ++q;
+        }
+        return false;
+    }
 };
 
 /* Liveness by the rule of Builder::finish_buffer_liveness (core/build/rad_builder.cpp). Op handle
@@ -825,14 +872,22 @@ struct Live {
 std::vector<Live> liveness(const RadBuilder& b) {
     const size_t  nb = b.bufs.size();
     const int32_t last_op = (int32_t)b.ops.size();
+    std::set<rad_buf> scoped(b.scoped.begin(), b.scoped.end());
     std::vector<int32_t> first(nb + 1, -1), last(nb + 1, -1);
-    for (size_t i = 0; i < b.ops.size(); ++i)
+    /* A scoped buffer's scopes, in order: the cuts at or below each op that names it. */
+    std::vector<std::vector<int32_t>> scopes(nb + 1);
+    size_t sc = 0;
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        while (sc < b.scope_cuts.size() && b.scope_cuts[sc] <= (int32_t)(i + 1)) ++sc;
         for (const std::vector<rad_buf>* v : { &b.ops[i].reads, &b.ops[i].writes })
             for (rad_buf h : *v) {
                 if (h == 0 || h > nb) continue;
                 if (first[h] < 0) first[h] = (int32_t)(i + 1);
                 last[h] = (int32_t)(i + 1);
+                if (scoped.count(h) && (scopes[h].empty() || scopes[h].back() != (int32_t)sc))
+                    scopes[h].push_back((int32_t)sc);
             }
+    }
     std::set<rad_buf> conc(b.concurrent.begin(), b.concurrent.end());
     std::vector<Live> L(nb + 1);
     for (size_t h = 1; h <= nb; ++h) {
@@ -840,6 +895,13 @@ std::vector<Live> liveness(const RadBuilder& b) {
         Live& l = L[h];
         l.transient = d.kind == RAD_BUF_TRANSIENT;
         l.domain    = d.domain;
+        if (l.transient && first[h] < 0 && scoped.count((rad_buf)h) && !conc.count((rad_buf)h) &&
+            (rad_buf)h != b.logits && (rad_buf)h != b.pooled) {
+            l.planned = true;   /* named by no op: live nowhere */
+            l.lo = 0;
+            l.hi = -1;
+            continue;
+        }
         if (!l.transient || first[h] < 0 || (conc.count((rad_buf)h) && b.lane1_w1 < 0)) {
             l.lo = 0;
             l.hi = last_op;
@@ -854,7 +916,23 @@ std::vector<Live> liveness(const RadBuilder& b) {
         l.planned = true;
         l.lo = first[h];
         l.hi = last[h];
-        if ((rad_buf)h == b.logits || (rad_buf)h == b.pooled) l.hi = last_op;
+        if ((rad_buf)h == b.logits || (rad_buf)h == b.pooled) {
+            l.hi = last_op;
+            continue;
+        }
+        /* Each scope that names it, whole, clipped to its first and last use. */
+        for (int32_t s : scopes[h]) {
+            const int32_t a = s == 0 ? 1 : b.scope_cuts[(size_t)s - 1];
+            const int32_t z =
+                (size_t)s < b.scope_cuts.size() ? b.scope_cuts[(size_t)s] - 1 : last_op;
+            if (!l.live.empty() && l.live.back().second + 1 >= a) l.live.back().second = z;
+            else l.live.emplace_back(a, z);
+        }
+        if (!l.live.empty()) {
+            l.live.front().first = std::max(l.live.front().first, l.lo);
+            l.live.back().second = std::min(l.live.back().second, l.hi);
+        }
+        if (l.live.size() < 2) l.live.clear();
     }
     return L;
 }
@@ -890,7 +968,7 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
     auto shares = [&](rad_buf x, rad_buf y) {
         const Live& p = L[x];
         const Live& q = L[y];
-        return p.planned && q.planned && p.domain == q.domain && (p.hi < q.lo || q.hi < p.lo);
+        return p.planned && q.planned && p.domain == q.domain && !p.meets(q);
     };
     std::set<std::pair<int, rad_kvgroup>> bound(b.binds.begin(), b.binds.end());
     std::vector<int64_t> last_write(nb + 1, -1);
@@ -900,8 +978,15 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
         const RadCtx& c = *passes[pi];
         size_t next_copy = 0;
         for (size_t ii = 0; ii < c.issues.size(); ++ii, ++pos) {
-            for (; next_copy < c.copies.size() && c.copies[next_copy].first <= ii; ++next_copy)
-                last_write[c.copies[next_copy].second] = pos;
+            for (; next_copy < c.copies.size() && c.copies[next_copy].first <= ii; ++next_copy) {
+                const rad_buf h = c.copies[next_copy].second;
+                last_write[h] = pos;
+                /* The plan sees no copy, and a scoped buffer no op names lives nowhere. */
+                if (L[h].planned && L[h].hi < L[h].lo)
+                    bad.push_back("pass " + std::to_string(pi) + ": a device copy into '" +
+                                  name(h) + "', which is scoped and named by no op, so it holds "
+                                  "no bytes of its own");
+            }
             const RecIssue& is = c.issues[ii];
             const RecOp* o = b.op_of(is.op);
             std::snprintf(where, sizeof where, "pass %zu issue %zu (%s, op %u)", pi, ii,
@@ -924,9 +1009,12 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                                       std::to_string(od.rows) + ", cols " +
                                       std::to_string(od.cols) + ")");
                     const Live& l = L[h];
-                    if (l.planned && ((int32_t)is.op < l.lo || (int32_t)is.op > l.hi))
+                    if (l.planned && !l.at((int32_t)is.op))
                         bad.push_back(at + ": undeclared use of '" + name(h) + "' (planned ops " +
-                                      std::to_string(l.lo) + ".." + std::to_string(l.hi) + ")");
+                                      std::to_string(l.lo) + ".." + std::to_string(l.hi) +
+                                      (l.live.empty() ? std::string()
+                                                      : " in " + std::to_string(l.live.size()) +
+                                                        " scoped stretches") + ")");
                     const bool r = in(o->reads, h), w = in(o->writes, h);
                     if (r || !w) rd.push_back(h);
                     if (w || !r) wr.push_back(h);
@@ -970,7 +1058,7 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                      * classified by the op's declared sets like a buffer operand. */
                     if (const rad_buf h = fake_buf_of(od.raw, nb)) {
                         const Live& l = L[h];
-                        if (l.planned && ((int32_t)is.op < l.lo || (int32_t)is.op > l.hi))
+                        if (l.planned && !l.at((int32_t)is.op))
                             bad.push_back(at + ": undeclared use of '" + name(h) +
                                           "' through a raw pointer");
                         const bool r = in(o->reads, h), w = in(o->writes, h);
@@ -987,13 +1075,16 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                                   "' before any issue of this step wrote it");
                     continue;
                 }
+                auto life = [&](const Live& l) {
+                    return "ops " + std::to_string(l.lo) + ".." + std::to_string(l.hi) +
+                           (l.live.empty() ? std::string()
+                                           : " in " + std::to_string(l.live.size()) + " stretches");
+                };
                 for (size_t x = 1; x <= nb; ++x)
                     if (x != h && last_write[x] > w && shares(h, (rad_buf)x))
-                        bad.push_back(std::string(where) + ": reads '" + name(h) + "' (ops " +
-                                      std::to_string(L[h].lo) + ".." + std::to_string(L[h].hi) +
-                                      ") after a write of '" + name((rad_buf)x) + "' (ops " +
-                                      std::to_string(L[x].lo) + ".." + std::to_string(L[x].hi) +
-                                      "), which may share its bytes");
+                        bad.push_back(std::string(where) + ": reads '" + name(h) + "' (" +
+                                      life(L[h]) + ") after a write of '" + name((rad_buf)x) +
+                                      "' (" + life(L[x]) + "), which may share its bytes");
             }
             for (rad_buf h : wr) last_write[h] = pos;
         }

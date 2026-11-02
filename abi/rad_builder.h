@@ -548,6 +548,46 @@ int rad_buf_concurrent(RadBuilder* b, rad_buf buf);
 int rad_lane1_window_begin(RadBuilder* b);
 int rad_lane1_window_end(RadBuilder* b);
 
+/* Scoped transients: an activation live a block at a time.
+ *
+ * The planner gives a transient one life, from the first op that names it to the last. A buffer
+ * an architecture wires into every layer for one role (the attention's projections, the delta
+ * net's, the feed-forward's) therefore lives from the first layer that uses it to the last, and
+ * the roles' buffers stack in the arena although each is dead outside its own blocks.
+ *
+ * rad_buf_scope_cut cuts the declared op list into scopes: the ops declared between two cuts, the
+ * program's start and end counting as cuts. A buffer named to rad_buf_scoped is live only over
+ * the scopes in which some op names it (rad_op_reads / rad_op_writes), each such scope whole
+ * whatever order its ops are issued in. Only the intermediate scopes are whole: the first starts at
+ * the buffer's first declared use and the last ends at its last, and inside those two the declared
+ * order still matters.
+ * Across every other scope its bytes may hold another transient. Consecutive scopes that both name
+ * it make one stretch.
+ *
+ * What the architecture promises for a scoped buffer: while it holds a value a later op reads,
+ * the step issues no op that writes a transient whose life shares no op with the scoped buffer's,
+ * since the plan may have put that transient in its bytes. Issuing only ops of scopes that name it
+ * keeps the promise; so does an op of another scope that writes only buffers live where the scoped
+ * one is too (the residual stream, or the next block's input pair, written by a junction declared
+ * after the last layer and issued just before the block). A layer's temporaries, written and read
+ * inside its block, with a cut at every block boundary, are the case it is for. The runtime
+ * refuses an op that names the buffer in a scope where it is dead (the undeclared-use guard,
+ * core/runtime/issue.cpp), which is what a missing rad_op_reads or rad_op_writes looks like; the
+ * order of a step's issues is the architecture's to keep, and tests/arch_fakes.h's lint checks it
+ * for every step the tests record.
+ *
+ * A scoped buffer no op names is live in no scope, so nowhere: a plane declared for a kernel the
+ * graph did not take is bound at the bottom of the transient region over other transients (its
+ * size still bounds the arena), and an op that names it is refused. So scope only
+ * a buffer every use of which is an op's operand: the plan sees no read or write through
+ * rad_buf_ptr, a copy or a raw operand. Ignored, so the buffer keeps its one life, for a PERSIST
+ * or DERIVED buffer, one named to rad_buf_concurrent, and the logits and pooled buffers.
+ * RADIANCE_BUF_SCOPES=0 ignores every rad_buf_scoped of the process: the plan of a build without
+ * scopes, to rule them out when a step reads wrong bytes. Both are optional; call them at
+ * declare. Additive exports. */
+int rad_buf_scoped(RadBuilder* b, rad_buf buf);
+int rad_buf_scope_cut(RadBuilder* b);
+
 /* An uneven shard: this rank's slice of a RAD_SHARD_ROW or RAD_SHARD_COL weight's split dimension
  * is [lo, hi) rather than an even 1/tp. Rows of each stacked row part for ROW, columns for COL, in
  * the container's unsharded units. The declared extent must already be `hi - lo` (per row part,

@@ -306,8 +306,8 @@ fused op only an optional library defines. There is no pattern matcher; the plug
 A kernel may also declare the chain it replaces (`RadFuseFn`, §2.1). That lets a fused kernel be
 checked against the same plugin's unfused rows, byte for byte, and feeds `--debug-graph`'s fusion
 advisory. Nothing uses it to rewrite the graph, and declare keeps nothing a rewriter could use: the
-buffer planner reduces each buffer's uses to a `first_def`/`last_use` pair, so "op A's output is op
-B's only input" is not recoverable.
+buffer planner reduces each buffer's uses to a `first_def`/`last_use` pair (and, for a scoped
+buffer, the scopes that name it; §3.1), so "op A's output is op B's only input" is not recoverable.
 
 ### 2.4 Architecture plugins
 
@@ -413,6 +413,15 @@ a transient with no declared use is assumed live for the whole program.
 rad_op_reads (b, o, RAD_BUFS(tmp));
 rad_op_writes(b, o, RAD_BUFS(out));
 ```
+
+A transient lives from the first op that names it to the last. One wired into every layer for one
+role (the attention's projections, the feed-forward's) would then span the trunk, and the roles'
+buffers would stack although each is dead outside its own blocks. So an architecture may cut its op
+list into scopes (`rad_buf_scope_cut`, one a block) and scope such a buffer (`rad_buf_scoped`): it
+lives only over the scopes that name it, each whole, and its bytes hold other transients across the
+rest. The plugin promises that while a scoped buffer holds a value a later op reads, nothing that
+the plan may have put in its bytes is written; the runtime refuses an op that names it where it
+is dead. A scoped buffer no op names lives nowhere.
 
 `abi/rad_builder.h` is the authority for these names; `arch/common/rad_arch.h` wraps them in the
 `decl_w` / `decl_b` / `rw` helpers the in-tree plugins use. `rank` is a separate field, not derived

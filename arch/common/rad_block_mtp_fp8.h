@@ -251,7 +251,13 @@ inline int MtpBlockFP8<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom,
                    RAD_WEIGHTS(w_fc)),
                {w.c}, {w.x});
 
+    /* The attention and the feed-forward are a scope each (rad_buf_scope_cut): a plugin that scopes
+     * the trunk's role buffers (qwen35_fp8), which these blocks reuse, keeps the two sets apart
+     * here as in a trunk layer, so they can still share bytes. step() issues the attention before
+     * the feed-forward. Without scoped buffers a cut changes nothing. */
+    RAD_ARCH_TRY(rad_buf_scope_cut(b));
     RAD_ARCH_TRY(attn.declare(b, nm, g, l, kv, rotary_dim, w.attn, src.attn));
+    RAD_ARCH_TRY(rad_buf_scope_cut(b));
 
     /* Moves round 1's rows of a history pass (RadBatch::draft_out_ids, one per drafting sequence)
      * to the front of `x` before the feed-forward, which then runs on those rows only. Goes through
@@ -269,7 +275,9 @@ inline int MtpBlockFP8<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom,
                  {w.hout}, {w.x});
     if (!op_dsel || !op_dback) return RAD_E_INVAL;
 
+    RAD_ARCH_TRY(rad_buf_scope_cut(b));
     RAD_ARCH_TRY(mlp.declare(b, nm, g, l, w.mlp, src.mlp));
+    RAD_ARCH_TRY(rad_buf_scope_cut(b));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),

@@ -1731,6 +1731,33 @@ TEST(an_operand_outside_its_buffers_planned_lifetime_is_refused) {
     next_step_clean(f, 2, first, { RAD_B(x) });
 }
 
+/* A scoped buffer (rad_buf_scoped) is live only over its stretches: an op between two of them is
+ * refused as one outside the hull would be, though it lies inside [first_def, last_use], since
+ * the plan may have given those bytes to a buffer of the scope in between. A scoped buffer no op
+ * names is live nowhere, and any op naming it is refused. */
+TEST(an_operand_between_a_scoped_buffers_stretches_is_refused) {
+    Fixture f;
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf u = f.add_buffer("unused", RAD_BF16, 64, 4, 0);
+    rad_op a = loose_op(f, "rope");
+    rad_op gap = loose_op(f, "rope");
+    rad_op c = loose_op(f, "rope");
+    f.P.buffers[x].first_def = (int32_t)a;
+    f.P.buffers[x].last_use  = (int32_t)c;
+    f.P.buffers[x].live = { { (int32_t)a, (int32_t)a }, { (int32_t)c, (int32_t)c } };
+    f.P.buffers[u].first_def = 0;
+    f.P.buffers[u].last_use  = -1;
+    CHECK_OK(f.start());
+    next_step_clean(f, 0, a, { RAD_B(x) });
+    refused(f, issue_once(f, 1, gap, { RAD_B(x) }), RAD_E_STATE,
+            "names buffer 'x', which this op never declared");
+    CHECK(std::strstr(f.ctx.step_error(), "in 2 stretches") != nullptr);
+    next_step_clean(f, 2, c, { RAD_B(x) });
+    refused(f, issue_once(f, 3, a, { RAD_B(u) }), RAD_E_STATE,
+            "names buffer 'unused', which no op declared");
+    next_step_clean(f, 4, a, { RAD_B(x) });
+}
+
 /* An element offset into packed 4-bit data that is not a whole byte cannot be expressed as a
  * pointer; it is refused for a buffer and a weight alike, and a whole-byte one is taken. */
 TEST(a_sub_byte_offset_into_packed_data_is_refused) {

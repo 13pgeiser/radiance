@@ -409,6 +409,104 @@ TEST(buffer_uses_drive_liveness) {
     CHECK_EQ(b.program().arena_bytes, 4096);
 }
 
+/* Scoped transients (rad_buf_scoped, rad_buf_scope_cut): two layers of an attention block and a
+ * feed-forward block, each set wired into both layers. As single lives the sets cross (ops 1..6
+ * and 3..8) and stack; scoped, each lives over its own blocks only, whole scopes, so the two take
+ * one slot. The residual stream stays a single life. A scoped plane no op names is live nowhere
+ * and adds nothing; a scoped buffer that is also concurrent, or the logits, keeps its one life.
+ * RADIANCE_BUF_SCOPES=0 plans as without scopes. */
+TEST(scoped_buffers_live_only_over_the_scopes_that_name_them) {
+    NEED_PLUGIN(reg)
+    for (const bool off : { false, true }) {
+        if (off) setenv("RADIANCE_BUF_SCOPES", "0", 1);
+        Builder b(reg, make_meta(), make_ctx());
+        RadBufDecl bd{};
+        bd.dtype = RAD_I8;
+        bd.rank = 1;
+        bd.shape[0] = 4096;
+        bd.kind = RAD_BUF_TRANSIENT;
+        bd.domain = RAD_DOMAIN_DEVICE;
+        const rad_buf a = b.decl_buffer("attn", &bd);
+        const rad_buf f = b.decl_buffer("ffn", &bd);
+        const rad_buf x = b.decl_buffer("x", &bd);
+        const rad_buf u = b.decl_buffer("unused", &bd);
+        const rad_buf c = b.decl_buffer("lane1", &bd);
+        bd.shape[0] = 512;
+        const rad_buf l = b.decl_buffer("logits", &bd);
+        for (rad_buf s : { a, f, u, c, l }) CHECK_OK(b.buf_scoped(s));
+        CHECK_OK(b.buf_concurrent(c));
+        CHECK_OK(b.declare_logits(l));
+
+        const rad_weight w = decl_w(b, "w0");
+        rad_op o[9] = {};
+        for (int layer = 0; layer < 2; ++layer) {
+            CHECK_OK(b.buf_scope_cut());
+            o[4 * layer + 1] = decl_gemm(b, w);   /* writes the attention set */
+            o[4 * layer + 2] = decl_gemm(b, w);   /* reads it, writes x */
+            CHECK_OK(b.buf_scope_cut());
+            CHECK_OK(b.buf_scope_cut());          /* an empty scope opens nothing */
+            o[4 * layer + 3] = decl_gemm(b, w);   /* the feed-forward's */
+            o[4 * layer + 4] = decl_gemm(b, w);
+        }
+        for (int layer = 0; layer < 2; ++layer) {
+            CHECK_OK(b.op_writes(o[4 * layer + 1], &a, 1));
+            CHECK_OK(b.op_reads (o[4 * layer + 2], &a, 1));
+            CHECK_OK(b.op_writes(o[4 * layer + 2], &x, 1));
+            CHECK_OK(b.op_writes(o[4 * layer + 3], &f, 1));
+            CHECK_OK(b.op_reads (o[4 * layer + 3], &x, 1));
+            CHECK_OK(b.op_reads (o[4 * layer + 4], &f, 1));
+            CHECK_OK(b.op_reads (o[4 * layer + 4], &c, 1));
+        }
+        CHECK_OK(b.op_writes(o[8], &l, 1));
+        CHECK_OK(b.finish());
+        if (off) unsetenv("RADIANCE_BUF_SCOPES");
+
+        Program& p = b.program();
+        const BufferInfo& A = *p.buffer(a);
+        const BufferInfo& F = *p.buffer(f);
+        const BufferInfo& U = *p.buffer(u);
+        CHECK_EQ(A.first_def, 1);
+        CHECK_EQ(A.last_use, 6);
+        CHECK_EQ(F.first_def, 3);
+        CHECK_EQ(F.last_use, 8);
+        /* The two single lives every unscoped rule gives, whatever the scopes. */
+        CHECK(p.buffer(x)->live.empty());
+        CHECK_EQ(p.buffer(c)->first_def, 0);
+        CHECK(p.buffer(c)->live.empty());
+        CHECK_EQ(p.buffer(l)->last_use, 8);
+        CHECK(p.buffer(l)->live.empty());
+        if (off) {
+            CHECK(A.live.empty() && F.live.empty());
+            CHECK_EQ(U.first_def, 0);
+            CHECK_EQ(U.last_use, 8);                     /* no declared use: the whole program */
+            CHECK(A.arena_offset != F.arena_offset);
+            CHECK_EQ(b.buf_report().n_scoped, 0);
+            continue;
+        }
+        REQUIRE_EQ(A.live.size(), (size_t)2);
+        CHECK(A.live[0] == std::make_pair(1, 2));
+        CHECK(A.live[1] == std::make_pair(5, 6));
+        REQUIRE_EQ(F.live.size(), (size_t)2);
+        CHECK(F.live[0] == std::make_pair(3, 4));
+        CHECK(F.live[1] == std::make_pair(7, 8));
+        CHECK(buf_live_at(A, 2) && !buf_live_at(A, 3) && !buf_live_at(A, 4) && buf_live_at(A, 5));
+        CHECK_EQ(U.first_def, 0);
+        CHECK_EQ(U.last_use, -1);
+        CHECK(!buf_live_at(U, 0) && !buf_live_at(U, 4));
+        /* The sets take one slot; x and the concurrent buffer their own. */
+        CHECK_EQ(A.arena_offset, F.arena_offset);
+        CHECK(p.buffer(x)->arena_offset != A.arena_offset);
+        CHECK_EQ(b.buf_report().n_scoped, 3);
+        CHECK_EQ(b.buf_report().peak_live, 3 * 4096);
+        CHECK_EQ(p.arena_bytes, 3 * 4096);
+        /* --debug-graph counts them and recounts the peak over the stretches. */
+        const std::string s = dump_graph_str(p);
+        CHECK(has(s, "(peak live 12.00 KiB, waste 0 B)"));
+        CHECK(has(s, "3 transient buffer(s) are live only over the scopes that name them"));
+        CHECK(has(s, "live [1,6] in 2 stretches"));
+    }
+}
+
 /* ================================================================== declare errors */
 /* The parameter schema check belongs to Registry::validate. These tests assert that declare
  * refuses and that the registry's reason reaches the caller intact. */
@@ -2131,7 +2229,10 @@ TEST(a_second_lane_window_must_be_closed) {
  * two live activations with no crash. Over random programs: same-domain buffers live at once never
  * share bytes, the fixed region holds every persistent buffer below every transient, offsets keep
  * the sub-block alignment, the arena covers the live peak, and planning is deterministic. A
- * smaller step's level keeps the same guarantees inside the full arena. */
+ * smaller step's level keeps the same guarantees inside the full arena. A fifth of the transients
+ * are scoped (BufferInfo::live: stretches inside the hull, which an op between them does not
+ * reach) and a few are scoped and named by no op ([0, -1], live nowhere), so "live at once" is
+ * some op in both lives, not hulls that cross. */
 TEST(the_buffer_plan_never_aliases_two_live_buffers) {
     const uint64_t seed = 0x243f6a8885a308d3ull;
     uint64_t x = seed;
@@ -2157,9 +2258,24 @@ TEST(the_buffer_plan_never_aliases_two_live_buffers) {
             b.decl.shape[1] = 1 + (int64_t)rnd(rnd(4) == 0 ? 1024 : 16);
             b.decl.domain = rnd(5) == 0 ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
             b.decl.kind = kind < 7 ? RAD_BUF_TRANSIENT : RAD_BUF_PERSIST;
-            if (b.decl.kind == RAD_BUF_TRANSIENT && rnd(10) != 0) {
+            if (b.decl.kind == RAD_BUF_TRANSIENT && rnd(40) == 0) {
+                b.first_def = 0;                    /* scoped, named by no op */
+                b.last_use = -1;
+            } else if (b.decl.kind == RAD_BUF_TRANSIENT && rnd(10) != 0) {
                 b.first_def = 1 + (int32_t)rnd((uint64_t)n_ops);
                 b.last_use = b.first_def + (int32_t)rnd((uint64_t)(n_ops - b.first_def + 1));
+                /* Scoped: stretches from the hull's start to its end with gaps between them, as
+                 * Builder::finish_buffer_liveness leaves them (more than one, or none). */
+                if (rnd(5) == 0 && b.last_use - b.first_def >= 4) {
+                    int32_t t = b.first_def;
+                    while (t <= b.last_use) {
+                        const int32_t hi = std::min<int32_t>(b.last_use, t + (int32_t)rnd(6));
+                        b.live.emplace_back(t, hi);
+                        t = hi + 2 + (int32_t)rnd(8);
+                    }
+                    b.live.back().second = b.last_use;
+                    if (b.live.size() < 2) b.live.clear();
+                }
             } else if (b.decl.kind == RAD_BUF_PERSIST) {
                 b.first_def = 0;                    /* as the builder sets every persistent buffer */
                 b.last_use = n_ops;
@@ -2169,7 +2285,16 @@ TEST(the_buffer_plan_never_aliases_two_live_buffers) {
         BufPlanReport rep;
         if (plan_buffers(p, &rep) != RAD_OK) { bad(it, "plan_buffers refused"); continue; }
 
-        struct Span { int32_t lo, hi; int64_t off, end; int dom; bool persist; };
+        struct Span {
+            int32_t lo, hi; int64_t off, end; int dom; bool persist;
+            const BufferInfo* b;
+            /* Live at op t, by the plan's rule, recounted here op by op. */
+            bool at(int32_t t) const {
+                if (persist) return true;
+                if (b->first_def < 0) return true;
+                return buf_live_at(*b, t);
+            }
+        };
         auto spans = [&](const Program& q, const std::vector<int64_t>* offs,
                          const std::vector<RadBufDecl>* decl) {
             std::vector<Span> v;
@@ -2183,18 +2308,21 @@ TEST(the_buffer_plan_never_aliases_two_live_buffers) {
                 s.end = s.off + align_up(buffer_bytes(d), (int64_t)RAD_ALIGN_SUB);
                 s.dom = d.domain;
                 s.persist = d.kind != RAD_BUF_TRANSIENT;
+                s.b = &b;
                 v.push_back(s);
             }
             return v;
         };
-        auto aliased = [](const std::vector<Span>& v) {
+        auto aliased = [&](const std::vector<Span>& v) {
             for (size_t i = 0; i < v.size(); ++i)
                 for (size_t j = i + 1; j < v.size(); ++j) {
                     const Span& a = v[i];
                     const Span& b = v[j];
-                    if (a.dom != b.dom) continue;
-                    const bool live = a.persist || b.persist || (a.lo <= b.hi && b.lo <= a.hi);
-                    if (live && a.off < b.end && b.off < a.end) return true;
+                    if (a.dom != b.dom || !(a.off < b.end && b.off < a.end)) continue;
+                    bool live = a.persist || b.persist;
+                    for (int32_t t = std::max(a.lo, b.lo); !live && t <= std::min(a.hi, b.hi); ++t)
+                        live = a.at(t) && b.at(t);
+                    if (live) return true;
                 }
             return false;
         };
@@ -2214,7 +2342,7 @@ TEST(the_buffer_plan_never_aliases_two_live_buffers) {
         for (int32_t t = 0; t <= n_ops; ++t) {
             int64_t live = 0;
             for (const Span& a : s)
-                if (a.dom == RAD_DOMAIN_DEVICE && !a.persist && a.lo <= t && t <= a.hi) live += a.end - a.off;
+                if (a.dom == RAD_DOMAIN_DEVICE && !a.persist && a.at(t)) live += a.end - a.off;
             peak = std::max(peak, live);
         }
         if (p.arena_bytes < p.arena_fixed_bytes + peak) bad(it, "the arena is below the live peak");

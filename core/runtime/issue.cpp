@@ -696,22 +696,37 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
              * opt-in rad_op_reads/rad_op_writes; a buffer nothing declared lives for the whole
              * program. An op touching a declared buffer outside [first_def, last_use] may see
              * bytes the arena reused for another buffer, typically because the op gained a read
-             * its declaration never mentioned. Refused, not warned: the failure is silent and
-             * depends on the plan's packing. */
+             * its declaration never mentioned. A scoped buffer (rad_buf_scoped) is live only over
+             * the scopes that name it, so an op in another scope between its stretches is refused
+             * the same way. Refused, not warned: the failure is silent and depends on the plan's
+             * packing. */
             {
                 const BufferInfo& bi = program_->buffers[bh];
                 /* A core-appended op (runtime LoRA) is judged at the op it rides on: it touches
                  * that op's activation and output inside that op's issue, never after it. */
                 const int32_t at = p.info && p.info->anchor >= 0 ? p.info->anchor : (int32_t)h;
-                if (bi.first_def >= 0 && (at < bi.first_def || at > bi.last_use))
+                if (bi.first_def >= 0 && !buf_live_at(bi, at))
                     return abort_step_msg(h, RAD_E_STATE,
-                                          fmt("operand %d names buffer '%s', which this op never "
-                                              "declared: the plan gives it ops %d..%d and this is "
-                                              "op %u, so the arena may have reused those bytes. "
-                                              "Call rad_op_reads/rad_op_writes for it at declare",
-                                              i,
-                                              bi.name.c_str(), (int)bi.first_def,
-                                              (int)bi.last_use, (unsigned)h));
+                                          bi.last_use < bi.first_def
+                                              ? fmt("operand %d names buffer '%s', which no op "
+                                                    "declared: it is scoped (rad_buf_scoped), so "
+                                                    "it is live nowhere and owns no bytes (it sits "
+                                                    "over other transients). Call rad_op_reads/rad_op_writes for it "
+                                                    "at declare", i, bi.name.c_str())
+                                              : fmt("operand %d names buffer '%s', which this op "
+                                                    "never declared: the plan gives it ops "
+                                                    "%d..%d%s and this is op %u, so the arena may "
+                                                    "have reused those bytes. Call "
+                                                    "rad_op_reads/rad_op_writes for it at declare",
+                                                    i, bi.name.c_str(), (int)bi.first_def,
+                                                    (int)bi.last_use,
+                                                    bi.live.empty()
+                                                        ? ""
+                                                        : fmt(" in %zu stretches, one a run of "
+                                                              "the scopes that name it "
+                                                              "(rad_buf_scoped)",
+                                                              bi.live.size()).c_str(),
+                                                    (unsigned)h));
             }
             break;
         }

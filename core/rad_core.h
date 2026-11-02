@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -256,12 +257,36 @@ struct BufferInfo {
     int64_t     bytes = 0;
 
     /* From the buffer plan: liveness over the declared op list, and the assigned arena offset.
-     * Two transients whose lives do not overlap share storage (spec §3.1). */
+     * Two transients whose lives do not overlap share storage (spec §3.1). first_def -1 is no
+     * declared use (live for the whole program); first_def 0 with last_use -1 is a scoped buffer
+     * no op names (rad_buf_scoped), live nowhere. */
     int32_t     first_def = -1;
     int32_t     last_use  = -1;
+    /* A scoped buffer's life (rad_buf_scoped) when it is not all of [first_def, last_use]: the
+     * stretches it is live over, inclusive op ranges, ascending and disjoint, the first starting
+     * at first_def and the last ending at last_use. Between two stretches it holds nothing a later
+     * op reads, so another transient may hold its bytes there. Empty: live over the whole of
+     * [first_def, last_use], as every unscoped buffer is. */
+    std::vector<std::pair<int32_t, int32_t>> live;
     int64_t     arena_offset = -1;
     void*       ptr = nullptr;
 };
+
+/* Whether op index `t` lies in a planned life: [first_def, last_use], narrowed to `live`'s
+ * stretches for a scoped buffer. The issue path's undeclared-use guard asks it for every buffer
+ * operand, so an unscoped buffer costs one range test; a scoped one adds a binary search over its
+ * stretches (one per scope that names it, 64 for a 64-layer model's feed-forward set). */
+inline bool buf_live_at(const BufferInfo& b, int32_t t) {
+    if (t < b.first_def || t > b.last_use) return false;
+    if (b.live.empty()) return true;
+    size_t lo = 0, hi = b.live.size();   /* the first stretch starting past t is at hi */
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (b.live[mid].first <= t) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 && t <= b.live[lo - 1].second;
+}
 
 struct OpInfo {
     std::string           op;

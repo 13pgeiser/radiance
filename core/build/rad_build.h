@@ -56,10 +56,13 @@ struct BufPlanReport {
     int64_t peak_live       = 0;   /* max over op index of the bytes live at it */
     int64_t sum_bytes       = 0;   /* every transient, unshared */
     int     n_unknown_live  = 0;   /* transients whose liveness nothing declared */
+    int     n_scoped        = 0;   /* scoped transients the plan narrowed: live over stretches
+                                    * (BufferInfo::live) or, named by no op, nowhere */
 };
 
-/* Liveness must already be in BufferInfo::first_def / last_use; a transient with first_def < 0 is
- * treated as live for the whole program, which is sound.
+/* Liveness must already be in BufferInfo::first_def / last_use, narrowed to BufferInfo::live's
+ * stretches for a scoped buffer; a transient with first_def < 0 is treated as live for the whole
+ * program, which is sound. Two transients may share bytes only if no op lies in both lives.
  *
  * Assigns BufferInfo::arena_offset for every buffer and sets Program::arena_bytes. Returns RAD_OK,
  * or RAD_E_INVAL if a buffer could not be sized (a plugin-private dtype the core cannot measure). */
@@ -147,6 +150,9 @@ public:
     int op_writes(rad_op h, const rad_buf* b, int n);
     int buf_concurrent(rad_buf b);
     int lane1_window(bool end);
+    /* rad_buf_scoped and rad_buf_scope_cut: recorded here, applied by finish_buffer_liveness. */
+    int buf_scoped(rad_buf b);
+    int buf_scope_cut();
     int weight_shard_span(rad_weight w, int64_t lo, int64_t hi);
     int weight_shard_span_parts(rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
@@ -231,6 +237,11 @@ private:
     std::set<rad_buf> concurrent_bufs_;
     /* The second lane's window (rad_lane1_window_begin), first and last op handle; -1 when none. */
     int32_t lane1_w0_ = -1, lane1_w1_ = -1;
+
+    /* Scoped transients (rad_buf_scoped), and the scope cuts (rad_buf_scope_cut): the handle of the
+     * first op of each scope after the first, ascending. */
+    std::set<rad_buf> scoped_bufs_;
+    std::vector<int32_t> scope_cuts_;
 
     /* Parallel to prog_.kv_groups: where in the op list the group was declared, and the op found
      * to consume it. Declaration order is the only link between an op and a group; see

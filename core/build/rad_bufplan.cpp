@@ -11,6 +11,11 @@
  * offset that collides with no placed buffer whose lifetime overlaps. O(n^2) in the buffer count,
  * microseconds for a few hundred activations, and within a few percent of optimal on real shapes
  * (the one big activation goes first). Optimal packing is NP-hard and not worth a solver.
+ *
+ * A lifetime is one interval, except a scoped buffer's (rad_buf_scoped): a set of stretches, one
+ * per run of scopes that name it. It still gets one offset for all of them, so a step's kernels
+ * and a recorded pass see every buffer where the plan put it; only the overlap test changes, and
+ * a per-role buffer of a layered model shares bytes with the other roles' instead of stacking.
  */
 #include "rad_build.h"
 #include "rad_internal.h"
@@ -27,14 +32,69 @@ static constexpr int64_t kBufAlign = (int64_t)RAD_ALIGN_SUB;
 
 namespace {
 
+using Stretches = std::vector<std::pair<int32_t, int32_t>>;
+
 struct Item {
     size_t  idx;      /* index into Program::buffers */
     int64_t bytes;    /* already rounded up to kBufAlign */
     int32_t lo, hi;   /* inclusive op-index lifetime */
     int64_t off = -1;
+    /* A scoped buffer's stretches inside [lo, hi] (BufferInfo::live); null for the whole of it. */
+    const Stretches* live = nullptr;
+    /* A scoped buffer no op names ([0, -1]): live nowhere, so it overlaps no transient and lands at
+     * the bottom of its region, on bytes other transients use. */
+    bool never = false;
+    /* PERSIST or DERIVED, packed beside the transients in the host arena: live at every op and
+     * across steps, so it shares bytes with nothing, a buffer live nowhere included, whose bytes
+     * a stray write would otherwise land in state that outlives the step. */
+    bool persist = false;
 };
 
-bool overlaps(const Item& a, const Item& b) { return a.lo <= b.hi && b.lo <= a.hi; }
+/* Whether some op lies in both lives. The hull test decides every pair but two scoped buffers
+ * whose hulls cross, and those walk their stretches in step: the role sets of a layered model
+ * interleave block by block, so their hulls all cross and the walk is what lets them share. */
+bool overlaps(const Item& a, const Item& b) {
+    if (a.persist || b.persist) return true;
+    if (a.never || b.never) return false;
+    if (a.lo > b.hi || b.lo > a.hi) return false;
+    if (!a.live && !b.live) return true;
+    const std::pair<int32_t, int32_t> whole_a{ a.lo, a.hi }, whole_b{ b.lo, b.hi };
+    const std::pair<int32_t, int32_t>* p = a.live ? a.live->data() : &whole_a;
+    const std::pair<int32_t, int32_t>* q = b.live ? b.live->data() : &whole_b;
+    const std::pair<int32_t, int32_t>* pe = p + (a.live ? a.live->size() : 1);
+    const std::pair<int32_t, int32_t>* qe = q + (b.live ? b.live->size() : 1);
+    while (p != pe && q != qe) {
+        if (p->first <= q->second && q->first <= p->second) return true;
+        if (p->second < q->second) ++p;
+        else ++q;
+    }
+    return false;
+}
+
+/* The bytes live at the busiest op: each life added over its stretches by a difference sweep, so
+ * a scoped buffer counts only where it is live. */
+int64_t peak_bytes(const std::vector<Item>& items, int32_t last_op) {
+    const size_t n = (size_t)std::max<int32_t>(last_op, 0) + 2;
+    std::vector<int64_t> delta(n, 0);
+    auto add = [&](int32_t lo, int32_t hi, int64_t bytes) {
+        lo = std::max<int32_t>(lo, 0);
+        hi = std::min<int32_t>(hi, (int32_t)n - 2);
+        if (lo > hi) return;
+        delta[(size_t)lo] += bytes;
+        delta[(size_t)hi + 1] -= bytes;
+    };
+    for (const Item& it : items) {
+        if (it.never) continue;
+        if (!it.live) { add(it.lo, it.hi, it.bytes); continue; }
+        for (const auto& [lo, hi] : *it.live) add(lo, hi, it.bytes);
+    }
+    int64_t live = 0, peak = 0;
+    for (size_t t = 0; t + 1 < n; ++t) {
+        live += delta[t];
+        peak = std::max(peak, live);
+    }
+    return peak;
+}
 
 /* Lowest aligned offset that fits `want` without colliding with anything already placed
  * (off >= 0) that is alive at the same time. */
@@ -89,12 +149,22 @@ int plan_buffers(Program& p, BufPlanReport* rep) {
         }
 
         Item it{ i, align_up(b.bytes, kBufAlign), b.first_def, b.last_use };
-        if (it.lo < 0 || it.hi < it.lo) {
+        if (it.lo < 0) {
             /* No declared use: live for the whole program. */
             it.lo = 0;
             it.hi = last_op > 0 ? last_op : 0;
             if (b.decl.kind == RAD_BUF_TRANSIENT) ++r.n_unknown_live;
+        } else if (b.decl.kind == RAD_BUF_TRANSIENT && it.hi < it.lo) {
+            it.never = true;
+            ++r.n_scoped;
+        } else if (it.hi < it.lo) {
+            it.lo = 0;
+            it.hi = last_op > 0 ? last_op : 0;
+        } else if (!b.live.empty() && b.decl.kind == RAD_BUF_TRANSIENT) {
+            it.live = &b.live;
+            ++r.n_scoped;
         }
+        it.persist = b.decl.kind != RAD_BUF_TRANSIENT;
 
         /* Each domain is coloured separately, with offsets relative to its own arena. One shared
          * offset space would leave both arenas sparse and spend VRAM on host activations.
@@ -107,11 +177,7 @@ int plan_buffers(Program& p, BufPlanReport* rep) {
     for (const Item& t : transient) r.sum_bytes += t.bytes;
 
     /* peak_live: what a perfect packer would reach (see BufPlanReport). */
-    for (int32_t t = 0; t <= std::max<int32_t>(last_op, 0); ++t) {
-        int64_t live = 0;
-        for (const Item& it : transient) if (it.lo <= t && t <= it.hi) live += it.bytes;
-        r.peak_live = std::max(r.peak_live, live);
-    }
+    r.peak_live = peak_bytes(transient, last_op);
 
     /* PERSIST survives across steps and DERIVED is written by the core before any op runs, so
      * both are live for every op and share with nothing.
@@ -192,12 +258,17 @@ int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLev
             lv.offset[i] = fb.arena_offset;
             continue;
         }
-        /* The real declare's liveness: the op list is the same one the kernels were issued
-         * against. */
+        /* The real declare's liveness, a scoped buffer's stretches included: the op list is the
+         * same one the kernels were issued against, and the issue path's guard holds every level
+         * to it. */
         Item it{ i, align_up(buffer_bytes(q), kBufAlign), fb.first_def, fb.last_use };
-        if (it.lo < 0 || it.hi < it.lo) {
+        if (it.lo < 0) {
             it.lo = 0;
             it.hi = std::max<int32_t>((int32_t)full.ops.size() - 1, 0);
+        } else if (it.hi < it.lo) {
+            it.never = true;
+        } else if (!fb.live.empty()) {
+            it.live = &fb.live;
         }
         transient.push_back(it);
     }

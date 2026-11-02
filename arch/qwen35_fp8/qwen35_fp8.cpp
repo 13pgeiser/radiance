@@ -293,6 +293,15 @@ static int check_format(const RadModelMeta* meta) {
 #endif
 }
 
+/* An activation and every code plane it declared, scoped (rad_buf_scoped): see "scoped
+ * transients" in declare. A plane no op names (the bf16 `ffn` beside the fused gate's codes, the
+ * E4M3 pair of `gdn_in`, which the convolution reads as bf16) is then live nowhere. */
+static int scope_act(RadBuilder* b, const ActFP8& a) {
+    for (rad_buf x : { a.x, a.q, a.s, a.q8, a.s8 })
+        if (x) RAD_ARCH_TRY(rad_buf_scoped(b, x));
+    return RAD_OK;
+}
+
 /* The DFlash2 drafter: its geometry, KV group, buffers and block.
  *
  * A second model, not a head: it has its own layer count, head count, feed-forward width, rope
@@ -1021,6 +1030,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
 #endif
 
+    /* ---- scoped transients (rad_buf_scoped). Each role's buffers above are wired into every layer
+     * of their kind, so as single lives they span the trunk and the planner stacks the attention,
+     * delta-net and feed-forward sets although a layer uses each only inside its own block: on
+     * Qwen3.8-27B at two ranks and 2048-row steps 58, 77 and 86 MiB a card, beside 50 MiB of planes
+     * no op names (`ffn` and `gdn_in`'s codes) held for the whole program. Scoped, with a cut at
+     * every block (the layer loop, MtpBlockFP8::declare), each set lives only over its own blocks
+     * and the three overlay one another, and the planes nothing names take no bytes: the arena's
+     * transients go from 321 to 136 MiB, and with a five-tap DFlash2 drafter at 32 sequences from
+     * 421 to 275 (at 64 the drafter's own pass is the peak, 449 to 398).
+     *
+     * What scoping asks (rad_builder.h): while one of these holds a value a later op reads, no op
+     * writes a buffer the plan may have put in its bytes. Every step path here keeps that: a
+     * block's values are read inside the block; the serial step issues each block whole,
+     * step_pipelined each a piece at a time, both pieces of a block before the next, with only the
+     * taps and the second lane's boundary work (single lives all) between them; the MTP head
+     * issues its attention before its feed-forward. The residual stream, the normed input and the
+     * taps carry values from block to block and stay single lives, as do the a|b buffer and every
+     * buffer the second lane touches (rad_buf_concurrent); the routed feed-forward's buffers too,
+     * whose routing the core reads through raw pointers after the layer (MoeFP8::route_report). */
+    RAD_ARCH_TRY(scope_act(b, m.a_attn));
+    RAD_ARCH_TRY(scope_act(b, m.a_in));
+    RAD_ARCH_TRY(scope_act(b, m.a_go));
+    for (rad_buf x : { m.b_qg, m.b_k, m.b_v, m.b_q, m.b_gq, m.b_gk, m.b_gv, m.b_gdec, m.b_beta,
+                       m.b_kkt })
+        RAD_ARCH_TRY(rad_buf_scoped(b, x));
+#if !QWEN35_MOE
+    RAD_ARCH_TRY(scope_act(b, m.a_ffn));
+    RAD_ARCH_TRY(rad_buf_scoped(b, m.b_gate_up));
+#endif
+
     /* ---- where the residual add happens (rad_fp8.h, layer_fold): each block folds its
      * predecessor's delta into its own norm, saving ~128 dispatches per step. The MTP head stays
      * unfolded: it is a separate chain over its own residual buffer and saves only two launches a
@@ -1039,6 +1078,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
 
+        /* A scope a block (see "scoped transients" above): the mixer, then the feed-forward. */
+        RAD_ARCH_TRY(rad_buf_scope_cut(b));
         const char* pre = "model.language_model.layers";
         if (lay.full) {
             AttnGatedFP8::Src as{};
@@ -1072,6 +1113,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
         }
 
+        RAD_ARCH_TRY(rad_buf_scope_cut(b));
         Ffn::Src ms{};
 #if QWEN35_MOE
         ms.cfg         = m.moecfg;
@@ -1092,6 +1134,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
     }
+    RAD_ARCH_TRY(rad_buf_scope_cut(b));
 #if QWEN35_MOE
     /* Each routed layer predicts the next one's experts at its router input (MoeFP8::xp_next). */
     for (int64_t l = 0; l + 1 < m.n_main; ++l) m.layers[(size_t)l].mlp.xp_next = &m.layers[(size_t)l + 1].mlp;

@@ -100,6 +100,27 @@ int64_t pool_tokens(const std::string& log) {
     return at == std::string::npos ? -1 : std::atoll(log.c_str() + at + kTag.size());
 }
 
+/* The device arena a startup states ("arena: 1.50 MiB device + ..."), in bytes to humanb's
+ * rounding, or -1. */
+double arena_device_bytes(const std::string& log) {
+    static const std::string kTag = "arena: ", kDev = " device + ";
+    for (size_t at = log.find(kTag); at != std::string::npos; at = log.find(kTag, at + 1)) {
+        const size_t dev = log.find(kDev, at), eol = log.find('\n', at);
+        if (dev == std::string::npos || dev > eol) continue;
+        char* end = nullptr;
+        const double v = std::strtod(log.c_str() + at + kTag.size(), &end);
+        const std::string unit = log.substr((size_t)(end - log.c_str()) + 1,
+                                            dev - (size_t)(end - log.c_str()) - 1);
+        double scale = 1.0;
+        for (const char* u : { "B", "KiB", "MiB", "GiB" }) {
+            if (unit == u) return v * scale;
+            scale *= 1024.0;
+        }
+        return -1;
+    }
+    return -1;
+}
+
 /* A device size, in MiB, whose KV pool lies in [lo, hi): at least the longest request, fewer
  * tokens than the requests reach together. `probe(mib)` starts the engine on a device of that size
  * and returns its pool, or -1 when it does not start; bisection finds the smallest size with a
@@ -2048,6 +2069,38 @@ TEST(a_prompt_resumed_from_a_window_snapshot_returns_what_a_cold_run_does) {
             CHECK_EQ(s.stop(), 0);
         }
     }
+}
+
+/* Scoped buffers (rad_buf_scoped) move where activations live and nothing else. The tiny 31B, whose
+ * attention and feed-forward sets live a block at a time and whose junctions write every layer's
+ * int8 pair from past the last layer, scores a corpus to the same numbers without its scopes
+ * (RADIANCE_BUF_SCOPES=0) as the reference run with them, at the reference's own settings; and
+ * replies the same, every probability included, with its DFlash2 drafter proposing beside the
+ * trunk, from an arena the scopes make smaller (so the two runs did plan apart). */
+TEST(gemma4_bf16_scoped_buffers_change_no_logit) {
+    REQUIRE(world().ok);
+    check_recording_matches(world().g31_df2, world().corpus_short,
+                            { "--max-num-batched-tokens", "512", "--max-num-seqs", "1" },
+                            { "RADIANCE_BUF_SCOPES=0" });
+    const std::vector<int32_t> p = prompt_ids(61, 200);
+    json reply[2];
+    double arena[2] = { -1, -1 };
+    for (int off = 0; off < 2; ++off) {
+        Server s;
+        REQUIRE(s.start(world().g31_df2, { "--num-speculative-tokens", "7", "--max-num-seqs", "4" },
+                        off ? std::vector<std::string>{ "RADIANCE_BUF_SCOPES=0" }
+                            : std::vector<std::string>{}));
+        arena[off] = arena_device_bytes(s.output());
+        reply[off] = post(s.port, "/completion", completion(p, 24, 0.0, 0, 3));
+        CHECK_EQ(s.stop(), 0);
+    }
+    fprintf(stderr, "    arena %.0f KiB scoped, %.0f KiB without the scopes\n", arena[0] / 1024,
+            arena[1] / 1024);
+    CHECK(arena[0] > 0 && arena[0] < arena[1]);
+    REQUIRE(reply[0].contains("completion_probabilities"));
+    CHECK_EQ(tokens_of(reply[0]).size(), (size_t)24);
+    CHECK(tokens_of(reply[0]) == tokens_of(reply[1]));
+    CHECK(reply[0]["completion_probabilities"] == reply[1]["completion_probabilities"]);
 }
 
 /* The row a running server's /diagnostics reports for `option`, or null. */

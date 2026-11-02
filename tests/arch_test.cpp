@@ -7962,6 +7962,54 @@ TEST(the_step_lint_reports_each_rule_it_checks) {
         const RadOperand o = RAD_P_T((char*)rad_buf_ptr(&c, p.A) + 32, RAD_BF16);
         CHECK(any_has(p.lint({ { p.wX, o } }), "undeclared use of 'A' through a raw pointer"));
     }
+    {   /* Scoped buffers (rad_buf_scoped), a scope a block: A's two blocks and X's alternate, so
+         * their stretches never meet and the plan may overlay them. Issued block by block: clean.
+         * An X block inside an A block, between A's write and its read, is reported, which the
+         * same order is not without the scopes (A's and X's single lives cross). An op of X's
+         * block naming A lies between A's stretches, and U, scoped and named by no op, is live
+         * nowhere: an issue naming it and a device copy into it are reported. */
+        RadBuilder b;
+        RadBufDecl d{};
+        d.dtype = RAD_BF16; d.rank = 2; d.shape[0] = 8; d.shape[1] = 16;
+        const rad_buf A = rad_decl_buffer(&b, "A", &d), X = rad_decl_buffer(&b, "X", &d),
+                      U = rad_decl_buffer(&b, "U", &d);
+        rad_op w[4] = {}, r[4] = {};
+        for (int k = 0; k < 4; ++k) {
+            rad_buf_scope_cut(&b);
+            const rad_buf y = k % 2 ? X : A;
+            w[k] = LintProgram::rw(b, "fill", {}, { y });
+            r[k] = LintProgram::rw(b, "copy", { y }, {});
+        }
+        for (rad_buf y : { A, X, U }) rad_buf_scoped(&b, y);
+        auto lint = [&](RadBuilder& bb,
+                        std::initializer_list<std::pair<rad_op, RadOperand>> issues) {
+            RadCtx c{ .b = &bb };
+            for (const auto& [op, o] : issues) rad_issue(&c, op, &o, 1, RAD_N_BATCH);
+            return lint_step(bb, { &c });
+        };
+        CHECK_EQ(report_lint(lint(b, { { w[0], RAD_B(A) }, { r[0], RAD_B(A) },
+                                       { w[1], RAD_B(X) }, { r[1], RAD_B(X) },
+                                       { w[2], RAD_B(A) }, { r[2], RAD_B(A) },
+                                       { w[3], RAD_B(X) }, { r[3], RAD_B(X) } })),
+                 (size_t)0);
+        const auto f = lint(b, { { w[0], RAD_B(A) }, { w[1], RAD_B(X) }, { r[0], RAD_B(A) } });
+        CHECK(any_has(f, "reads 'A' (ops 1..6 in 2 stretches) after a write of 'X' (ops 3..8 in "
+                         "2 stretches), which may share its bytes"));
+        RadBuilder u = b;
+        u.scoped.clear();
+        CHECK_EQ(report_lint(lint(u, { { w[0], RAD_B(A) }, { w[1], RAD_B(X) },
+                                       { r[0], RAD_B(A) } })),
+                 (size_t)0);
+        CHECK(any_has(lint(b, { { w[0], RAD_B(A) }, { r[1], RAD_B(A) } }),
+                      "undeclared use of 'A' (planned ops 1..6 in 2 scoped stretches)"));
+        CHECK(any_has(lint(b, { { w[0], RAD_B(U) } }), "undeclared use of 'U'"));
+        RadCtx c{ .b = &b };
+        const RadOperand o = RAD_B(A);
+        rad_memcpy_async(rad_buf_ptr(&c, U), nullptr, 16, rad_stream(&c));
+        rad_issue(&c, w[0], &o, 1, RAD_N_BATCH);
+        CHECK(any_has(lint_step(b, { &c }), "a device copy into 'U', which is scoped and named by "
+                                            "no op"));
+    }
 }
 
 /* ====================================================== qwen35_fp8 and qwen35moe_fp8 */
@@ -12269,4 +12317,225 @@ TEST(krea2_rebalance_scales_each_tap_and_is_off_without_the_option) {
                 CHECK_EQ(tap, 12);
             }
         }
+}
+
+/* ==================================================================== scoped transients
+ *
+ * qwen35_fp8 and gemma4_bf16 scope their per-role activations (rad_buf_scoped) with a cut at every
+ * block (rad_buf_scope_cut), so each role's set lives only over its own blocks and the planner may
+ * overlay the sets. Whether that is sound for every step is the lint's question, asked of every
+ * recorded step above (its liveness() applies the scopes as the real builder does). These check
+ * that the scopes are there: the sets of different roles share no op, which is what lets them
+ * share bytes, where as single lives they cross. */
+namespace {
+
+/* The bytes the busiest op holds live, over device transients, by the fake's liveness (or without
+ * any scope): what a perfect packer reaches, and what the planner's first fit, largest first
+ * (core/build/rad_bufplan.cpp), reached on both models at the sizes below. */
+int64_t peak_live_bytes(const RadBuilder& b, bool scopes) {
+    RadBuilder c = b;
+    if (!scopes) c.scoped.clear();
+    const std::vector<Live> L = liveness(c);
+    std::vector<int64_t> delta(c.ops.size() + 3, 0);
+    for (size_t h = 1; h <= c.bufs.size(); ++h) {
+        const RadBufDecl& d = c.bufs[h - 1].d;
+        if (d.kind != RAD_BUF_TRANSIENT || d.domain == RAD_DOMAIN_HOST) continue;
+        int64_t n = 1;
+        for (uint32_t i = 0; i < d.rank; ++i) n *= d.shape[i];
+        const int64_t bytes = rad_dtype_bytes(d.dtype, n);
+        auto add = [&](int32_t lo, int32_t hi) {
+            if (lo > hi) return;
+            delta[(size_t)lo] += bytes;
+            delta[(size_t)hi + 1] -= bytes;
+        };
+        const Live& l = L[h];
+        if (l.live.empty()) add(l.lo, l.hi);
+        else for (const auto& [lo, hi] : l.live) add(lo, hi);
+    }
+    int64_t live = 0, peak = 0;
+    for (int64_t v : delta) { live += v; peak = std::max(peak, live); }
+    return peak;
+}
+
+int64_t bytes_of(const RadBuilder& b, rad_buf h) {
+    const RadBufDecl& d = b.bufs[h - 1].d;
+    int64_t n = 1;
+    for (uint32_t i = 0; i < d.rank; ++i) n *= d.shape[i];
+    return rad_dtype_bytes(d.dtype, n);
+}
+
+/* No buffer of one set shares an op with a buffer of another. */
+bool apart(const std::vector<Live>& L, const std::vector<rad_buf>& p,
+           const std::vector<rad_buf>& q) {
+    for (rad_buf x : p)
+        for (rad_buf y : q)
+            if (x && y && L[x].meets(L[y])) return false;
+    return true;
+}
+
+}  /* namespace */
+
+/* The trunk's attention, delta-net and feed-forward sets live a block at a time and share no op,
+ * the planes no op names live nowhere, and what carries a value from block to block (the
+ * residual stream, the normed input, the taps) stays one life. At 2048 rows and two ranks the
+ * busiest op then holds less than it did by more than the two smaller sets: the three overlay. */
+TEST(qwen35_scopes_its_role_sets_a_block_at_a_time) {
+    for (const bool df2 : { false, true })
+        for (int world : { 1, 2 }) {
+            MetaKV mk = df2 ? with_dflash2(q35fp8_meta()) : q35fp8_meta();
+            RadBuilder b;
+            RadBuildCtx ctx = spec_ctx(0, world, df2 ? 7 : 0);
+            ctx.max_tok = 2048;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); }),
+                       RAD_OK);
+            const qwen35_fp8::Model& m = qwen35_fp8::g_model[0];
+            const std::vector<Live> L = liveness(b);
+            const std::vector<rad_buf> att = { m.b_qg, m.b_k, m.b_v, m.b_q, m.a_attn.x, m.a_attn.q,
+                                               m.a_attn.s };
+            const std::vector<rad_buf> gdn = { m.a_in.x, m.b_gq, m.b_gk, m.b_gv, m.b_gdec,
+                                               m.b_beta, m.b_kkt, m.a_go.x, m.a_go.q, m.a_go.s };
+            const std::vector<rad_buf> ffn = { m.b_gate_up, m.a_ffn.q, m.a_ffn.s };
+            CHECK(apart(L, att, gdn));
+            CHECK(apart(L, att, ffn));
+            CHECK(apart(L, gdn, ffn));
+            for (rad_buf x : att) CHECK(L[x].live.size() == 2);   /* layers 3 and 7 */
+            for (rad_buf x : ffn) CHECK(L[x].live.size() == 8);
+            /* The fused gate writes `ffn`'s codes only; the convolution reads `gdn_in` as bf16. */
+            for (rad_buf x : { m.a_ffn.x, m.a_in.q, m.a_in.s }) {
+                CHECK(L[x].planned);
+                CHECK(L[x].hi < L[x].lo);
+            }
+            for (rad_buf x : { m.b_x, m.a_h.x, m.a_h.q, m.b_dfsrc })
+                if (x) CHECK(L[x].live.empty() && L[x].hi >= L[x].lo);
+            /* Without the scopes every pair of sets crosses. */
+            RadBuilder u = b;
+            u.scoped.clear();
+            const std::vector<Live> U = liveness(u);
+            CHECK(U[m.b_qg].meets(U[m.b_gate_up]) && U[m.b_kkt].meets(U[m.b_gate_up]) &&
+                  U[m.b_qg].meets(U[m.b_kkt]));
+            int64_t a = 0, g = 0;
+            for (rad_buf x : att) a += bytes_of(b, x);
+            for (rad_buf x : gdn) g += bytes_of(b, x);
+            const int64_t with = peak_live_bytes(b, true), without = peak_live_bytes(b, false);
+            fprintf(stderr, "    qwen35 %s at %d rank(s): peak live %.1f MiB scoped, %.1f MiB as "
+                            "single lives\n", df2 ? "with DFlash2" : "alone", world,
+                    with / 1048576.0, without / 1048576.0);
+            CHECK(without - with >= a + g);
+        }
+
+    /* At the 27B's own depth, two ranks and 2048-row steps: alone, and with a five-layer DFlash2
+     * drafter on five taps at the compose files' 32 sequences and at 64, where the drafter's own
+     * pass holds the busiest op and the trunk's scopes save the least. docs/PLUGIN.md quotes these.
+     */
+    for (const int seqs : { 0, 32, 64 }) {
+        MetaKV mk = q35fp8_meta();
+        mk.m.n_layers = 64;
+        if (seqs)
+            mk = with_dflash2(mk)
+                     .set("draft.num_hidden_layers", "5")
+                     .set("draft.dflash_config.target_layer_ids", "1 16 31 46 61");
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 2, seqs ? 7 : 0);
+        ctx.max_tok = 2048;
+        ctx.max_seqs = seqs ? seqs : 32;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        const int64_t with = peak_live_bytes(b, true), without = peak_live_bytes(b, false);
+        fprintf(stderr, "    Qwen3.8-27B at two ranks, %s: peak live %.1f MiB scoped, %.1f MiB as "
+                        "single lives\n",
+                seqs == 0 ? "alone" : seqs == 32 ? "DFlash2 at 32 sequences"
+                                                 : "DFlash2 at 64 sequences",
+                with / 1048576.0, without / 1048576.0);
+        CHECK(with < without);
+        if (!seqs) CHECK(2 * with < without);
+    }
+}
+
+/* The 31B's role sets live a block at a time as on qwen35, and every layer's int8 pairs, which
+ * the junctions declared after the last layer write, over their own block and that junction
+ * only: two layers' pairs share no op, where as single lives each reached the junctions and all
+ * of them crossed. The busiest op holds a fraction of what it did. */
+TEST(gemma4_scopes_its_role_sets_and_its_junction_pairs) {
+    RadEncoding e = rad_enc_affine(RAD_U5, RAD_F16, 1, 128);
+    rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+    const decltype(RadBuilder::encs) w5 = { { "attn_qkv.", e }, { "attn_o.", e },
+                                            { "ffn_gate_up.", e }, { "ffn_down.", e } };
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        b.encs = w5;
+        RadModelMeta meta = gemma4_meta();
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 2048;
+        CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+        const gemma4_bf16::Model& m = gemma4_bf16::g_model[0];
+        REQUIRE(m.fuse);
+        const std::vector<Live> L = liveness(b);
+        const std::vector<rad_buf> sliding = { m.b_qs, m.b_ks, m.b_vs, m.b_attns, m.b_qkvs };
+        const std::vector<rad_buf> global = { m.b_qg, m.b_kg, m.b_vg, m.b_atting, m.b_qkvg };
+        const std::vector<rad_buf> ffn = { m.b_gu, m.b_ffn };
+        CHECK(apart(L, sliding, global));
+        CHECK(apart(L, sliding, ffn));
+        CHECK(apart(L, global, ffn));
+        std::vector<std::vector<rad_buf>> pairs;
+        for (const gemma4_bf16::Layer& lay : m.layers) {
+            const auto& in = lay.attn.ln_in();
+            pairs.push_back({ in.q8, in.s8, lay.mlp.ln_gu.q8, lay.mlp.ln_gu.s8 });
+            /* the block and the junction that writes the pair */
+            for (rad_buf x : pairs.back()) CHECK_EQ(L[x].live.size(), (size_t)2);
+        }
+        for (size_t i = 0; i < pairs.size(); ++i)
+            for (size_t j = i + 1; j < pairs.size(); ++j) CHECK(apart(L, pairs[i], pairs[j]));
+        for (rad_buf x : { m.b_x, m.b_h }) CHECK(L[x].live.empty());
+        RadBuilder u = b;
+        u.scoped.clear();
+        const std::vector<Live> U = liveness(u);
+        CHECK(U[pairs[0][0]].meets(U[pairs.back()[0]]));
+        const int64_t with = peak_live_bytes(b, true), without = peak_live_bytes(b, false);
+        fprintf(stderr, "    gemma4 31B w5 at %d rank(s): peak live %.1f MiB scoped, %.1f MiB as "
+                        "single lives\n", world, with / 1048576.0, without / 1048576.0);
+        CHECK(2 * with < without);
+
+        /* trunk_overlap issues a junction between two slices of the block whose pair it writes, out
+         * of declared order: linted with the attention a slice at a time and without it (no
+         * kv_len_trim), the two orders that path has. */
+        if (world != 2) continue;
+        for (const bool trim : { true, false }) {
+            RadBuilder s;
+            s.encs = b.encs;
+            if (!trim) s.undeclared.insert("kv_len_trim");
+            RadModelMeta mm = gemma4_meta();
+            RadBuildCtx sc = build_ctx(0, world);
+            sc.max_tok = 2048;
+            CHECK_OK(gemma4_bf16::declare(&s, &mm, &sc));
+            const gemma4_bf16::Model& sm = gemma4_bf16::g_model[0];
+            CHECK(sm.overlap);
+            CHECK_EQ(sm.slice_attn, trim);
+            const int32_t out[1] = { 2047 };
+            RadBatch batch = one_prompt(2048, out);
+            RadCtx c;
+            c.b = &s; c.rank = 0; c.world = world; c.batch = &batch;
+            gemma4_bf16::step(&c, &batch);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(s, &c);
+        }
+    }
+
+    /* At the 31B's own sixty layers: two ranks and 2048-row steps, and four ranks and 8192, where
+     * every layer's two junction pairs stacked as single lives and take one layer's bytes scoped.
+     * docs/PLUGIN.md quotes these. */
+    for (const auto& [world, rows] : { std::pair<int, int64_t>{ 2, 2048 }, { 4, 8192 } }) {
+        RadBuilder b;
+        b.encs = w5;
+        RadModelMeta meta = gemma4_meta();
+        meta.n_layers = 60;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = rows;
+        ctx.max_seqs = 32;
+        CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+        REQUIRE(gemma4_bf16::g_model[0].fuse);
+        const int64_t with = peak_live_bytes(b, true), without = peak_live_bytes(b, false);
+        fprintf(stderr, "    Gemma 4 31B w5 at %d ranks, %lld-row steps: peak live %.1f MiB "
+                        "scoped, %.1f MiB as single lives\n", world, (long long)rows,
+                with / 1048576.0, without / 1048576.0);
+        CHECK(4 * with < without);
+    }
 }

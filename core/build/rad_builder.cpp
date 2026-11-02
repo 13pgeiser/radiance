@@ -895,6 +895,30 @@ int Builder::lane1_window(bool end) {
     return RAD_OK;
 }
 
+/* See rad_buf_scoped. Recorded here; finish_buffer_liveness decides whether the buffer qualifies
+ * (a transient that is not concurrent, the logits or the pooled output) and cuts its life. */
+int Builder::buf_scoped(rad_buf b) {
+    if (finished_) {
+        err(RAD_E_STATE, "rad_buf_scoped after declare finished");
+        return RAD_E_STATE;
+    }
+    if (b == 0 || b >= prog_.buffers.size()) return RAD_E_INVAL;
+    scoped_bufs_.insert(b);
+    return RAD_OK;
+}
+
+/* See rad_buf_scope_cut: the next op opens a scope. A cut before the first op, or with no op since
+ * the last one, opens nothing new, so it is not recorded. */
+int Builder::buf_scope_cut() {
+    if (finished_) {
+        err(RAD_E_STATE, "rad_buf_scope_cut after declare finished");
+        return RAD_E_STATE;
+    }
+    const int32_t next = (int32_t)prog_.ops.size();   /* the next op's handle */
+    if (next > 1 && (scope_cuts_.empty() || scope_cuts_.back() < next)) scope_cuts_.push_back(next);
+    return RAD_OK;
+}
+
 /* See rad_weight_shard_span. Checked against the declaration here, where the plugin can be named;
  * the loader checks it against the container. */
 int Builder::weight_shard_span(rad_weight h, int64_t lo, int64_t hi) {
@@ -2540,18 +2564,44 @@ void Builder::finish_buffer_liveness() {
     prog_.lane1_w0 = lane1_w1_ >= 0 ? lane1_w0_ : -1;
     prog_.lane1_w1 = lane1_w1_;
 
-    /* Each buffer's first and last declaring op, in one pass over the op lists. */
+    /* Each buffer's first and last declaring op, in one pass over the op lists, and for a scoped
+     * buffer the scopes that name it (indices into the stretches the cuts make, ascending). */
     const size_t nb = prog_.buffers.size();
     std::vector<int32_t> first(nb, -1), last(nb, -1);
-    for (size_t o = 1; o < op_bufs_.size(); ++o)
+    /* RADIANCE_BUF_SCOPES=0 plans as a build without scopes would: every buffer one life. Read at
+     * every declare, so the sizing declares and the real one agree. */
+    const char* scopes_env = std::getenv("RADIANCE_BUF_SCOPES");
+    const bool scopes_on = !scoped_bufs_.empty() && !(scopes_env && scopes_env[0] == '0');
+    std::vector<char> scoped(nb, 0);
+    if (scopes_on)
+        for (rad_buf h : scoped_bufs_) scoped[h] = 1;
+    std::vector<std::vector<int32_t>> scopes_of(scopes_on ? nb : 0);
+    size_t sc = 0;   /* the scope op `o` lies in: the number of cuts at or below it */
+    for (size_t o = 1; o < op_bufs_.size(); ++o) {
+        while (sc < scope_cuts_.size() && scope_cuts_[sc] <= (int32_t)o) ++sc;
         for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
             for (rad_buf h : *v) {
                 if (first[h] < 0) first[h] = (int32_t)o;
                 last[h] = (int32_t)o;
+                if (scoped[h] && (scopes_of[h].empty() || scopes_of[h].back() != (int32_t)sc))
+                    scopes_of[h].push_back((int32_t)sc);
             }
+    }
 
     for (size_t i = 1; i < nb; ++i) {
         BufferInfo& b = prog_.buffers[i];
+        const bool plain = b.decl.kind == RAD_BUF_TRANSIENT &&
+                           !concurrent_bufs_.count((rad_buf)i) &&
+                           (rad_buf)i != prog_.logits_buf && (rad_buf)i != prog_.pooled_buf;
+        /* A scoped buffer no op names is live in no scope, so nowhere: a plane declared for a
+         * kernel the graph did not take (qwen35_fp8's bf16 `ffn` beside the fused gate's codes).
+         * [0, -1] says so to the plan, which binds it over other transients, and to the guard, which
+         * refuses any op that names it. */
+        if (scopes_on && scoped[i] && plain && first[i] < 0) {
+            b.first_def = 0;
+            b.last_use  = -1;
+            continue;
+        }
         /* Live at every op: PERSIST and DERIVED (set explicitly so the plan and the dump read one
          * rule); a buffer on the second lane, whose declared range does not bound when its bytes
          * are in use; and one with no declared use, since an op may issue any handle in any
@@ -2577,7 +2627,33 @@ void Builder::finish_buffer_liveness() {
          * life to the last op. The lm_head is at the end of the graph, so this costs almost no
          * sharing; the undeclared-use guard in core/runtime/issue.cpp enforces it. The pooled
          * output likewise: the engine reads it after the last op. */
-        if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf) b.last_use = last_op;
+        if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf) {
+            b.last_use = last_op;
+            continue;
+        }
+
+        /* A scoped buffer (rad_buf_scoped) is live over the scopes that name it, each whole, so the
+         * order a step issues one scope's ops in among themselves does not matter. Only its two
+         * ends stop at its first and last use, as the one life does, so the stretches never reach
+         * past the one life. A scope's ops are [cuts[s-1], cuts[s] - 1], with the program's start
+         * and last op as the outer cuts. */
+        if (scopes_on && scoped[i]) {
+            const std::vector<int32_t>& ss = scopes_of[i];
+            std::vector<std::pair<int32_t, int32_t>> live;
+            for (int32_t s : ss) {
+                const int32_t lo = s == 0 ? 1 : scope_cuts_[(size_t)s - 1];
+                const int32_t hi = (size_t)s < scope_cuts_.size() ? scope_cuts_[(size_t)s] - 1
+                                                                  : last_op;
+                if (!live.empty() && live.back().second + 1 >= lo) live.back().second = hi;
+                else live.emplace_back(lo, hi);
+            }
+            if (!live.empty()) {
+                live.front().first = std::max(live.front().first, b.first_def);
+                live.back().second = std::min(live.back().second, b.last_use);
+            }
+            /* One stretch is the one life: nothing to narrow, and the guard keeps its fast path. */
+            if (live.size() > 1) b.live = std::move(live);
+        }
     }
 
     /* Region 1 holds what an op the second lane may issue asks for (Program::scratch_bytes_lane1):
@@ -2754,6 +2830,16 @@ int rad_lane1_window_begin(RadBuilder* b) {
 int rad_lane1_window_end(RadBuilder* b) {
     if (!b) return RAD_E_INVAL;
     return B(b)->lane1_window(true);
+}
+
+int rad_buf_scoped(RadBuilder* b, rad_buf buf) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->buf_scoped(buf);
+}
+
+int rad_buf_scope_cut(RadBuilder* b) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->buf_scope_cut();
 }
 
 int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi) {

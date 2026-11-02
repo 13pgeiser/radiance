@@ -2518,6 +2518,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* A KV-shared layer is not bound: the group's pages hold only the layers that write. */
         if (kv_src[(size_t)l] < 0) RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
         lay.attn.tree = tree_want;
+        /* A scope a block: the attention, the feed-forward, then the layer's tail (see "scoped
+         * transients" below). */
+        RAD_ARCH_TRY(rad_buf_scope_cut(b));
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, pre,
                                       lay.global ? &m.b_qkvg : &m.b_qkvs, kv_src[(size_t)l]));
         if (tree_want && !lay.attn.op_attn_tree) tree_all = false;
@@ -2525,7 +2528,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         Gemma4Mlp::Wire lw = mw;
         const bool wide = wide_mlp && l >= first_shared;
         if (wide) { lw.gu = m.b_gu_w; lw.ffn = m.b_ffn_w; }
+        RAD_ARCH_TRY(rad_buf_scope_cut(b));
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, lw, pre, wide ? 2 * g.n_ff : g.n_ff));
+        RAD_ARCH_TRY(rad_buf_scope_cut(b));
 
         /* The per-layer scalar: `cur = cur * scalar`, a [1] bf16 over the residual stream. */
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.layer_scalar", (int)l),
@@ -2599,6 +2604,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (const Layer& lay : m.layers)
             ok = ok && lay.attn.reads_pair() && lay.mlp.ln_gu.pair();
         if (ok) {
+            RAD_ARCH_TRY(rad_buf_scope_cut(b));
             RAD_ARCH_TRY(m.j0.declare(b, g, m.b_x, 0, m.layers[0].attn.w_norm, 0, 0,
                                          m.layers[0].attn.ln_in()));
             ok = m.j0.op != 0;
@@ -2611,6 +2617,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 for (int t = 0; t < m.n_taps; ++t) tapped = tapped || m.tap_layer[t] == (int)l;
                 /* every row also where the per-layer branch follows: the feed-forward then closes
                  * with its own all-reduce, post-norm and add */
+                RAD_ARCH_TRY(rad_buf_scope_cut(b));
                 RAD_ARCH_TRY(lay.j_am.declare(b, g, m.b_h, m.b_x, lay.mlp.w_norm, lay.attn.w_post, 0,
                                               lay.mlp.ln_gu, l + 1 == m.n_main || m.n_ple > 0));
                 ok = lay.j_am.op != 0;
@@ -2619,6 +2626,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     /* With per-layer embeddings the junction closes the PLE branch instead of the
                      * feed-forward (whose post-norm and add then run apart): the branch's norm,
                      * its add, the scalar, the next norm and quantiser, in the reference's order. */
+                    RAD_ARCH_TRY(rad_buf_scope_cut(b));
                     RAD_ARCH_TRY(lay.j_ma.declare(b, g, m.b_h, m.b_x, nx.attn.w_norm,
                                                   m.n_ple > 0 ? lay.w_ple_post : lay.mlp.w_post,
                                                   lay.w_scalar, nx.attn.ln_in(), tapped));
@@ -2626,6 +2634,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 }
             }
         }
+        RAD_ARCH_TRY(rad_buf_scope_cut(b));
         m.fuse = ok;
         bool ar = ok && (g.world == 2 || g.world == 4);
         int64_t rows = g.max_tok;
@@ -2638,6 +2647,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.fuse_ar = ar;
         m.ar_rows = ar ? rows : 0;
     }
+
+    /* ---- scoped transients (rad_buf_scoped). Each class's attention buffers and the
+     * feed-forward's are wired into every layer that runs them, and every linear's int8 pair is
+     * written by a junction declared after the last layer, so as single lives the role buffers span
+     * the trunk and every layer's pairs live from their layer to the junctions: on the 31B w5 at
+     * two ranks and 2048-row steps the planner stacked 120 pairs of 10.8 MiB and the role sets
+     * beside them, transients of 1.6 GiB a card (5.7 GiB at four ranks and 8192 rows). Scoped, with
+     * a cut at every block and around every junction, a role set lives only over its own blocks
+     * and a pair over its block and the junction that writes it, so the sets overlay one another
+     * and every layer's pairs take the bytes of the last layer's: 202 MiB (0.5 GiB).
+     *
+     * What scoping asks (rad_builder.h): while one of these holds a value a later op reads, no op
+     * writes a buffer the plan may have put in its bytes. The blocks keep their temporaries
+     * inside, and a junction writes only the stream, `h` and the pair of the block it is issued
+     * right before, all live in that block's scope too, so trunk_overlap may issue one between two
+     * slices of that block. The residual stream, `h`, the taps and the per-layer embeddings carry
+     * values across blocks and stay single lives. */
+    for (rad_buf x : { m.b_qs, m.b_ks, m.b_vs, m.b_attns, m.b_qg, m.b_kg, m.b_vg, m.b_atting,
+                       m.b_gu, m.b_ffn, m.b_gu_w, m.b_ffn_w, m.b_qkvs, m.b_qkvg, m.b_pg })
+        if (x) RAD_ARCH_TRY(rad_buf_scoped(b, x));
+    for (const Layer& lay : m.layers)
+        for (const G4Linear* ln : { &lay.attn.ln_q, &lay.attn.ln_k, &lay.attn.ln_v,
+                                    &lay.attn.ln_o, &lay.attn.ln_qkv, &lay.mlp.ln_gu,
+                                    &lay.mlp.ln_down, &lay.ln_pg, &lay.ln_pp })
+            for (rad_buf x : { ln->q8, ln->s8, ln->a16 })
+                if (x) RAD_ARCH_TRY(rad_buf_scoped(b, x));
 
     /* ---- prefetch beside the reductions (see prefetch_beside): gate_up's first 20 MB beside the
      * attention block's all-reduce and the next layer's q|k|v's (q alone, unfused; after the last

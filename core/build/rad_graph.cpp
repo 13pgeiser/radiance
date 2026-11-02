@@ -192,7 +192,7 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
     s += "\n";
 
     /* ---------------------------------------------------------------- the buffer plan */
-    int64_t sum = 0, peak = 0, unknown = 0, persist = 0;
+    int64_t sum = 0, peak = 0, unknown = 0, persist = 0, scoped = 0;
     const int32_t last_op = (int32_t)p.ops.size() - 1;
     for (size_t i = 1; i < p.buffers.size(); ++i) {
         const BufferInfo& b = p.buffers[i];
@@ -200,16 +200,19 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
         if (b.decl.kind == RAD_BUF_TRANSIENT) {
             sum += b.bytes;
             if (b.first_def <= 0 && b.last_use >= last_op) ++unknown;
+            /* stretches, or [0, -1]: named by no op, live nowhere */
+            scoped += !b.live.empty() || (b.first_def >= 0 && b.last_use < b.first_def);
         } else {
             persist += b.bytes;
         }
     }
+    /* A scoped buffer counts only over its stretches, as the plan packs it. */
     for (int32_t t = 1; t <= std::max<int32_t>(last_op, 1); ++t) {
         int64_t live = 0;
         for (size_t i = 1; i < p.buffers.size(); ++i) {
             const BufferInfo& b = p.buffers[i];
             if (b.decl.kind != RAD_BUF_TRANSIENT || b.decl.domain == RAD_DOMAIN_HOST) continue;
-            if (b.first_def <= t && t <= b.last_use) live += b.bytes;
+            if (buf_live_at(b, t)) live += b.bytes;
         }
         peak = std::max(peak, live);
     }
@@ -228,15 +231,20 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
         s += fmt("  %lld transient buffer(s) had no declared use and are assumed live for the "
                  "whole program -- that is the arena's waste, and it goes away when ops name "
                  "their buffer operands\n", (long long)unknown);
+    if (scoped)
+        s += fmt("  %lld transient buffer(s) are live only over the scopes that name them "
+                 "(rad_buf_scoped)\n", (long long)scoped);
 
     std::vector<const BufferInfo*> big;
     for (size_t i = 1; i < p.buffers.size(); ++i) big.push_back(&p.buffers[i]);
     std::sort(big.begin(), big.end(),
               [](const BufferInfo* a, const BufferInfo* b) { return a->bytes > b->bytes; });
     for (size_t i = 0; i < big.size() && i < 5; ++i)
-        s += fmt("    %-32s %12s  %-9s live [%d,%d] @ %lld\n", big[i]->name.c_str(),
+        s += fmt("    %-32s %12s  %-9s live [%d,%d]%s @ %lld\n", big[i]->name.c_str(),
                  humanb(big[i]->bytes).c_str(), bld_buf_kind_name(big[i]->decl.kind),
-                 big[i]->first_def, big[i]->last_use, (long long)big[i]->arena_offset);
+                 big[i]->first_def, big[i]->last_use,
+                 big[i]->live.empty() ? "" : fmt(" in %zu stretches", big[i]->live.size()).c_str(),
+                 (long long)big[i]->arena_offset);
     s += "\n";
 
     /* ---------------------------------------------------------------- KV groups */
@@ -674,6 +682,7 @@ std::string dump_graph_json(const Program& p) {
             jb["bytes"]  = bf.bytes;
             jb["domain"] = bld_domain_name(bf.decl.domain);
             jb["live"]   = fmt("[%d, %d]", bf.first_def, bf.last_use);
+            if (!bf.live.empty()) jb["stretches"] = bf.live.size();
             if (bf.first_def == (int32_t)i) writes.push_back(std::move(jb));
             else                            frees.push_back(std::move(jb));
         }

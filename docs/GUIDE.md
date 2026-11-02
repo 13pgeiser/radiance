@@ -4196,8 +4196,10 @@ TranslateGemma 18.3 ms a step, against 19.8-20.5.
 
 Engine development has its own instruments: `RADIANCE_DEBUG_*` (residual probes, routing and issue
 dumps), `RADIANCE_OP_ORACLE*` (named ops checked against `libref` on the operands the model issued;
-`scripts/oracle.sh` drives it) and `RADIANCE_OP_REPEAT` (named ops run a second time on the same
-inputs, to check that a kernel is a function of them). They are not features; to use one, find its
+`scripts/oracle.sh` drives it), `RADIANCE_OP_REPEAT` (named ops run a second time on the same
+inputs, to check that a kernel is a function of them) and `RADIANCE_BUF_SCOPES=0` (every activation
+planned with one life, as before scoped buffers, `rad_buf_scoped`: a larger arena, to rule the
+scopes out when a step reads wrong bytes). They are not features; to use one, find its
 name in the source and read the comment beside it.
 
 ---
