@@ -194,8 +194,8 @@ extern "C" {
 int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 9) return R3D_NO(RAD_E_INVAL);
-    const RadTensor* at = r3d_opt(a, 0), *asc = r3d_opt(a, 1), *st = r3d_opt(a, 2),
-                    *ot = r3d_opt(a, 3), *wt = r3d_opt(a, 4), *wsc = r3d_opt(a, 5),
+    const RadTensor* at = r3d_opt(a, 0), *asc = r3d_opt(a, 1), *wt = r3d_opt(a, 2),
+                    *wsc = r3d_opt(a, 3), *st = r3d_opt(a, 4), *ot = r3d_opt(a, 5),
                     *wot = r3d_opt(a, 6), *wosc = r3d_opt(a, 7), *yt = r3d_opt(a, 8);
     if (!r3d_p(at) || !r3d_p(asc) || !r3d_p(st) || !r3d_p(ot) || !r3d_p(wt) || !r3d_p(wsc) ||
         !r3d_wp(yt))
@@ -207,7 +207,8 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     if (M <= 0 || T <= 0 || N <= 0 || K <= 0 || K % 128) return R3D_NO(RAD_E_SHAPE);   // N tail clamps
     const int n_expert = (int)r3d_geti_or(a, "n_expert", 1);
     const int top_k = (int)r3d_geti_or(a, "top_k", 1);
-    const int grid_rows = (int)r3d_geti_or(a, "grid_rows", 128);
+    if (wsc->rank < 2 || wsc->shape[1] <= 0 || N % wsc->shape[1]) return R3D_NO(RAD_E_SHAPE);
+    const int grid_rows = (int)(N / wsc->shape[1]);  // the scale grid, read from the w_scale plane
     const int a_ld = (int)at->stride[0];
     const int w_ld_b = (int)wt->shape[2];            // the weight's K in bytes (K/2 for E2M1)
     const int y_ld = (int)yt->stride[0];

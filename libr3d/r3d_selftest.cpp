@@ -1780,10 +1780,14 @@ static int build_moe_gemm_q(Case& c, const RadOpSchema* s) {
     if (s->n_operands != 9) { fail("moe_gemm_q: the schema has %d operands, not 9",
                                     s->n_operands); return 1; }
     c.n_p = 0;
-    const RadParam pp[] = { { "n_expert", RAD_P_INT, NE, 0, nullptr, 0.0 },
+    const RadParam pp[] = { { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+                            { "N", RAD_P_INT, N, 0, nullptr, 0.0 },
+                            { "K", RAD_P_INT, K, 0, nullptr, 0.0 },
+                            { "n_expert", RAD_P_INT, NE, 0, nullptr, 0.0 },
                             { "top_k", RAD_P_INT, TK, 0, nullptr, 0.0 },
-                            { "grid_rows", RAD_P_INT, GR, 0, nullptr, 0.0 },
-                            { "dtype", RAD_P_STR, 0, 0, (const char*)"w4a8", 0.0 } };
+                            { "group", RAD_P_INT, 128, 0, nullptr, 0.0 },
+                            { "a_order", RAD_P_STR, 0, 0, (const char*)"token", 0.0 },
+                            { "dtype", RAD_P_STR, 0, 0, (const char*)"fp8a8f32", 0.0 } };
     for (const RadParam& q : pp) c.p[c.n_p++] = q;
 
     uint32_t st = 0x0E0E5A1Cu;
@@ -1808,15 +1812,15 @@ static int build_moe_gemm_q(Case& c, const RadOpSchema* s) {
     struct { uint32_t dt; int rank; long long sh[3]; long long nel; } qd[9] = {
         { RAD_F8E4M3, 2, { M, K, 1 }, M * K },
         { RAD_F32, 2, { M, K / 128, 1 }, M * (K / 128) },
-        { RAD_I32, 1, { T, 1, 1 }, T },
-        { RAD_I32, 1, { NE + 1, 1, 1 }, NE + 1 },
         { RAD_F8E4M3, 3, { NE0, N, K }, NE0 * N * K },
         { RAD_F32, 3, { NE0, N / GR, K / 128 }, NE0 * (N / GR) * (K / 128) },
+        { RAD_I32, 1, { T, 1, 1 }, T },
+        { RAD_I32, 1, { NE + 1, 1, 1 }, NE + 1 },
         { RAD_F8E4M3, 3, { NE1, N, K }, NE1 * N * K },
         { RAD_F32, 3, { NE1, N / GR, K / 128 }, NE1 * (N / GR) * (K / 128) },
         { RAD_F32, 2, { T, N, 1 }, T * N } };
-    const uint32_t bytes_of[] = { 1, 4, 4, 4, 1, 4, 1, 4, 4 };
-    const void* src[] = { ha.data(), hA.data(), hs.data(), ho.data(), hw0.data(), hW0.data(),
+    const uint32_t bytes_of[] = { 1, 4, 1, 4, 4, 4, 1, 4, 4 };
+    const void* src[] = { ha.data(), hA.data(), hw0.data(), hW0.data(), hs.data(), ho.data(),
                           hw1.data(), hW1.data(), nullptr };
     for (int o = 0; o < 9; ++o) {
         const size_t bytes = (size_t)qd[o].nel * bytes_of[o];
@@ -1885,9 +1889,13 @@ static int build_moe_gemm_mxfp4a8(Case& c, const RadOpSchema* s) {
     if (s->n_operands != 9) { fail("moe_gemm_mxfp4a8: the schema has %d operands, not 9",
                                     s->n_operands); return 1; }
     c.n_p = 0;
-    const RadParam pp[] = { { "n_expert", RAD_P_INT, NE, 0, nullptr, 0.0 },
+    const RadParam pp[] = { { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+                            { "N", RAD_P_INT, N, 0, nullptr, 0.0 },
+                            { "K", RAD_P_INT, K, 0, nullptr, 0.0 },
+                            { "n_expert", RAD_P_INT, NE, 0, nullptr, 0.0 },
                             { "top_k", RAD_P_INT, TK, 0, nullptr, 0.0 },
-                            { "grid_rows", RAD_P_INT, GR, 0, nullptr, 0.0 },
+                            { "group", RAD_P_INT, 128, 0, nullptr, 0.0 },
+                            { "a_order", RAD_P_STR, 0, 0, (const char*)"token", 0.0 },
                             { "dtype", RAD_P_STR, 0, 0, (const char*)"mxfp4a8", 0.0 } };
     for (const RadParam& q : pp) c.p[c.n_p++] = q;
 
@@ -1915,15 +1923,15 @@ static int build_moe_gemm_mxfp4a8(Case& c, const RadOpSchema* s) {
     struct { uint32_t dt; int rank; long long sh[3]; long long nel; } qd[9] = {
         { RAD_F8E4M3, 2, { M, K, 1 }, M * K },
         { RAD_F32, 2, { M, K / 128, 1 }, M * (K / 128) },
-        { RAD_I32, 1, { T, 1, 1 }, T },
-        { RAD_I32, 1, { NE + 1, 1, 1 }, NE + 1 },
         { RAD_FP4E2M1, 3, { NE0, N, K / 2 }, NE0 * N * (K / 2) },
         { RAD_U8, 3, { NE0, N / GR, K / 32 }, NE0 * (N / GR) * (K / 32) },
+        { RAD_I32, 1, { T, 1, 1 }, T },
+        { RAD_I32, 1, { NE + 1, 1, 1 }, NE + 1 },
         { RAD_FP4E2M1, 3, { NE1, N, K / 2 }, NE1 * N * (K / 2) },
         { RAD_U8, 3, { NE1, N / GR, K / 32 }, NE1 * (N / GR) * (K / 32) },
         { RAD_BF16, 2, { T, N, 1 }, T * N } };
-    const uint32_t bytes_of[] = { 1, 4, 4, 4, 1, 1, 1, 1, 2 };
-    const void* src[] = { ha.data(), hA.data(), hs.data(), ho.data(), hw0.data(), hW0.data(),
+    const uint32_t bytes_of[] = { 1, 4, 1, 1, 4, 4, 1, 1, 2 };
+    const void* src[] = { ha.data(), hA.data(), hw0.data(), hW0.data(), hs.data(), ho.data(),
                           hw1.data(), hW1.data(), nullptr };
     for (int o = 0; o < 9; ++o) {
         const size_t bytes = (size_t)qd[o].nel * bytes_of[o];

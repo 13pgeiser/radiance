@@ -58,6 +58,7 @@
 #define P_INT(k)   { (k), RAD_P_INT, RAD_REQUIRED }
 #define P_INTO(k)  { (k), RAD_P_INT, RAD_OPTIONAL }
 #define P_INTD(k)  { (k), RAD_P_INT, RAD_DERIVED }
+#define P_CHUNK(k) { (k), RAD_P_INT, RAD_DERIVED, RAD_PROLE_SEQ_CHUNK }
 #define P_STR(k)   { (k), RAD_P_STR, RAD_REQUIRED }
 #define P_STRO(k)  { (k), RAD_P_STR, RAD_OPTIONAL }
 #define P_F64(k)   { (k), RAD_P_F64, RAD_REQUIRED }
@@ -164,18 +165,18 @@ static const RadOperandSpec oRouterTopkScatter[] = { { "logits", RAD_OPD_IN, 0 }
                                                      { "sorted_tok", RAD_OPD_OUT, 0 },
                                                      { "expert_offset", RAD_OPD_OUT, 0 },
                                                      { "expert_count", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pRouterTopkScatter[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-                                                   P_INT("n_local"), P_INT("norm"), P_STRO("dtype"),
-                                                   P_INT("expert_base"), P_STRO("protect") };
+static const RadParamSpec pRouterTopkScatter[] = { P_INT("M"), P_INT("n_expert"), P_INTO("n_local"),
+                                                    P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
+                                                    P_INTO("expert_base"), P_STRO("protect") };
 
  /* router_sigmoid_topk: the GLM-style router -- logits, the per-expert correction bias, and the
   * selection (expert_ids, expert_w). */
 static const RadOperandSpec oRouterSigmoid[] = { { "logits", RAD_OPD_IN, 0 },
-                                                 { "bias", RAD_OPD_IN, 0 },
-                                                 { "expert_ids", RAD_OPD_OUT, 0 },
-                                                 { "expert_w", RAD_OPD_OUT, 0 } };
+                                                 { "bias", RAD_OPD_WEIGHT, 0 },
+                                                 { "ids", RAD_OPD_OUT, 0 },
+                                                 { "weights", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-                                               P_F64("route_scale"), P_INTO("norm"), P_STRO("dtype") };
+                                               P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadOperandSpec oGatedQuant[] = { { "gate_up", RAD_OPD_IN, 0 },
                                               { "q", RAD_OPD_OUT, 0 },
                                               { "scale", RAD_OPD_OUT, 0 },
@@ -212,7 +213,7 @@ static const RadOperandSpec oRmsQuantI8[] = { { "x", RAD_OPD_IN, 0 },
                                               { "scale", RAD_OPD_OUT, 0 },
                                               { "out_bf16", RAD_OPD_OUT, 1 },
                                               { "w_post", RAD_OPD_WEIGHT, 1 },
-                                              { "scalar", RAD_OPD_IN, 1 } };
+                                              { "scalar", RAD_OPD_WEIGHT, 1 } };
 
 static const RadOperandSpec oDequant[] = { { "q", RAD_OPD_IN, 0 }, { "scale", RAD_OPD_IN, 0 },
                                            { "y", RAD_OPD_OUT, 0 } };
@@ -224,7 +225,8 @@ static const RadOperandSpec oGemm[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_W
 
 static const RadParamSpec pGemmQ[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
                                        P_STR("dtype"), P_INTO("pb1"), P_INTO("pb2"),
-                                       P_INTO("split_n") };
+                                       P_INTO("split_n"),
+                                       P_INTO("w_rb") };
 static const RadOperandSpec oGemmQ[] = { { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 1 },
                                          { "b", RAD_OPD_WEIGHT, 0 },
                                          { "b_scale", RAD_OPD_WEIGHT, 0 },
@@ -232,7 +234,7 @@ static const RadOperandSpec oGemmQ[] = { { "a", RAD_OPD_IN, 0 }, { "a_scale", RA
                                          { "b_ref", RAD_OPD_WEIGHT, 1 } };
 
 /* --- gated-delta-net --- */
-static const RadParamSpec pGdnKktSolve[] = { P_INT("M"), P_INT("head_k"), P_INT("chunk") };
+static const RadParamSpec pGdnKktSolve[] = { P_INT("M"), P_INT("head_k"), P_CHUNK("chunk") };
 static const RadOperandSpec oGdnKktSolve[] = { { "k", RAD_OPD_IN, 0 },
                                                { "beta", RAD_OPD_IN, 0 },
                                                { "g", RAD_OPD_IN, 0 },
@@ -240,7 +242,7 @@ static const RadOperandSpec oGdnKktSolve[] = { { "k", RAD_OPD_IN, 0 },
                                                { "A", RAD_OPD_OUT, 0 } };
 
 static const RadParamSpec pGdnChunkScan[] = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
-                                              P_INTD("chunk"), P_F64O("scale"), P_INTO("state_fp16") };
+                                              P_CHUNK("chunk"), P_F64O("scale"), P_INTO("state_fp16") };
 static const RadOperandSpec oGdnChunkScan[] = { { "q", RAD_OPD_IN, 0 },
                                                 { "k", RAD_OPD_IN, 0 },
                                                 { "v", RAD_OPD_IN, 0 },
@@ -257,7 +259,7 @@ static const RadParamSpec pGdnGatedRmsnorm[] = { P_INT("M"), P_INT("channels"),
                                                 P_F64("eps"), P_STR("act") };
 static const RadOperandSpec oGdnGatedRmsnorm[] = { { "x", RAD_OPD_IN, 0 },
                                                   { "z", RAD_OPD_IN, 0 },
-                                                  { "w", RAD_OPD_IN, 0 },
+                                                  { "w", RAD_OPD_WEIGHT, 0 },
                                                   { "o", RAD_OPD_OUT, 0 } };
 
 static const RadParamSpec pGdnGatedNormHq[] = { P_INT("M"), P_INT("n"), P_INT("head_dim"),
@@ -265,18 +267,18 @@ static const RadParamSpec pGdnGatedNormHq[] = { P_INT("M"), P_INT("n"), P_INT("h
                                                P_INTO("zgrp"), P_INTO("zblk") };
 static const RadOperandSpec oGdnGatedNormHq[] = { { "x", RAD_OPD_IN, 0 },
                                                  { "z", RAD_OPD_IN, 0 },
-                                                 { "w", RAD_OPD_IN, 0 },
+                                                 { "w", RAD_OPD_WEIGHT, 0 },
                                                  { "q", RAD_OPD_OUT, 0 },
                                                  { "scale", RAD_OPD_OUT, 0 } };
 
 static const RadParamSpec pGdnConvPrep[] = { P_INT("M"), P_INT("head_k"), P_INT("head_v"),
-                                            P_INTD("chunk"), P_INT("conv_width"),
+                                            P_CHUNK("chunk"), P_INT("conv_width"),
                                             P_F64O("l2_eps"), P_F64O("softplus_thr") };
 static const RadOperandSpec oGdnConvPrep[] = { { "x", RAD_OPD_IN, 0 },
-                                              { "w", RAD_OPD_IN, 0 },
-                                              { "b", RAD_OPD_IN, 1 },
-                                              { "A_log", RAD_OPD_IN, 0 },
-                                              { "dt_bias", RAD_OPD_IN, 0 },
+                                               { "w", RAD_OPD_WEIGHT, 0 },
+                                               { "b", RAD_OPD_WEIGHT, 1 },
+                                               { "A_log", RAD_OPD_WEIGHT, 0 },
+                                               { "dt_bias", RAD_OPD_WEIGHT, 0 },
                                               { "conv_state", RAD_OPD_INOUT, 0 },
                                               { "cu", RAD_OPD_IN, 0 },
                                               { "a", RAD_OPD_IN, 1 },
@@ -290,13 +292,13 @@ static const RadOperandSpec oGdnConvPrep[] = { { "x", RAD_OPD_IN, 0 },
                                               { "beta", RAD_OPD_OUT, 0 } };
 
 static const RadParamSpec pGdnConvUpdate[] = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
-                                              P_INT("conv_width"), P_F64O("max_query_len") };
+                                              P_INT("conv_width"), P_INTO("max_query_len") };
 static const RadOperandSpec oGdnConvUpdate[] = { { "x", RAD_OPD_IN, 0 },
-                                                { "w", RAD_OPD_IN, 0 },
-                                                { "b", RAD_OPD_IN, 1 },
+                                                 { "w", RAD_OPD_WEIGHT, 0 },
+                                                 { "b", RAD_OPD_WEIGHT, 1 },
                                                 { "conv_state", RAD_OPD_INOUT, 0 },
                                                 { "state_idx", RAD_OPD_IN, 0 },
-                                                { "num_accepted", RAD_OPD_IN, 1 },
+                                                { "num_accepted", RAD_OPD_IN, 0 },
                                                 { "cu", RAD_OPD_IN, 0 },
                                                 { "q", RAD_OPD_OUT, 0 },
                                                 { "k", RAD_OPD_OUT, 0 },
@@ -305,7 +307,7 @@ static const RadOperandSpec oGdnConvUpdate[] = { { "x", RAD_OPD_IN, 0 },
 static const RadParamSpec pExpertScale[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
                                              P_STR("dtype") };
 static const RadOperandSpec oExpertScale[] = { { "ids", RAD_OPD_IN, 0 },
-                                               { "w_e", RAD_OPD_IN, 0 },
+                                               { "w_e", RAD_OPD_WEIGHT, 0 },
                                                { "ew", RAD_OPD_INOUT, 0 } };
 
 static const RadParamSpec pMoeRouterTopk[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
@@ -325,33 +327,36 @@ static const RadOperandSpec oMoeScatter[] = { { "expert_ids", RAD_OPD_IN, 0 },
 static const RadOperandSpec oMoeGather[] = { { "y_expert", RAD_OPD_IN, 0 },
                                               { "expert_w", RAD_OPD_IN, 0 },
                                               { "sorted_tok", RAD_OPD_IN, 0 },
-                                              { "shared", RAD_OPD_IN, 0 },
-                                              { "shared_gate", RAD_OPD_IN, 0 },
+                                              { "shared", RAD_OPD_IN, 1 },
+                                              { "shared_gate", RAD_OPD_IN, 1 },
                                               { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pMoeGather[] = { P_INT("M"), P_INT("n"), P_INT("top_k"), P_STRO("dtype"),
+static const RadParamSpec pMoeGather[] = { P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
                                            P_STRO("act") };
 
 /* moe_gemm_q: the grouped quantised GEMM. a and the weight tables are E4M3 with an f32 scale per
  * (row, grid of K); the even experts are `w` / `w_scale`, the odd `w_odd` / `w_odd_scale`. */
 static const RadOperandSpec oMoeGemmQ[] = { { "a", RAD_OPD_IN, 0 },
-                                            { "a_scale", RAD_OPD_IN, 0 },
+                                            { "a_scale", RAD_OPD_IN, 1 },
+                                            { "w", RAD_OPD_WTAB, 0 },
+                                            { "w_scale", RAD_OPD_WTAB, 0 },
                                             { "sorted_tok", RAD_OPD_IN, 0 },
                                             { "expert_offset", RAD_OPD_IN, 0 },
-                                            { "w", RAD_OPD_WEIGHT, 0 },
-                                            { "w_scale", RAD_OPD_WEIGHT, 0 },
-                                            { "w_odd", RAD_OPD_WEIGHT, 0 },
-                                            { "w_odd_scale", RAD_OPD_WEIGHT, 0 },
+                                            { "w_odd", RAD_OPD_WTAB, 0 },
+                                            { "w_odd_scale", RAD_OPD_WTAB, 0 },
                                             { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pMoeGemmQ[] = { P_INT("n_expert"), P_INT("top_k"), P_INTO("grid_rows"),
-                                          P_STRO("dtype") };
+static const RadParamSpec pMoeGemmQ[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                          P_INT("top_k"), P_INT("group"), P_STR("a_order"),
+                                          P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"),
+                                          P_INTO("parts") };
 
  /* moe_gemm: the grouped GEMM with unquantised bf16 experts. a and w are bf16, no scales. */
 static const RadOperandSpec oMoeGemm[] = { { "a", RAD_OPD_IN, 0 },
-                                          { "w", RAD_OPD_WEIGHT, 0 },
+                                          { "w", RAD_OPD_WTAB, 0 },
                                           { "sorted_tok", RAD_OPD_IN, 0 },
                                           { "expert_offset", RAD_OPD_IN, 0 },
                                           { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pMoeGemm[] = { P_INT("n_expert"), P_INT("top_k") };
+static const RadParamSpec pMoeGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                         P_INT("top_k"), P_STR("a_order"), P_STR("dtype") };
 
 static const RadParamSpec pGdnRecurrent[] = { P_INT("q_len"), P_INT("head_k"), P_INT("head_v"),
                                              P_INTO("n_head_v"), P_F64O("scale"), P_F64O("eps"),
@@ -362,14 +367,14 @@ static const RadOperandSpec oGdnRecurrent[] = { { "q", RAD_OPD_IN, 0 },
                                                { "v", RAD_OPD_IN, 0 },
                                                { "a", RAD_OPD_IN, 0 },
                                                { "b", RAD_OPD_IN, 0 },
-                                               { "A_log", RAD_OPD_IN, 0 },
-                                               { "dt_bias", RAD_OPD_IN, 0 },
+                                               { "A_log", RAD_OPD_WEIGHT, 0 },
+                                               { "dt_bias", RAD_OPD_WEIGHT, 0 },
                                                { "state", RAD_OPD_INOUT, 0 },
                                                { "state_idx", RAD_OPD_IN, 0 },
-                                               { "num_accepted", RAD_OPD_IN, 1 },
+                                               { "num_accepted", RAD_OPD_IN, 0 },
                                                { "cu", RAD_OPD_IN, 0 },
                                                { "z", RAD_OPD_IN, 1 },
-                                               { "norm_w", RAD_OPD_IN, 1 },
+                                               { "norm_w", RAD_OPD_WEIGHT, 1 },
                                                { "o", RAD_OPD_OUT, 0 },
                                                { "o_q", RAD_OPD_OUT, 1 },
                                                { "o_scale", RAD_OPD_OUT, 1 } };
@@ -1177,10 +1182,12 @@ static const RadConstraint cMoeScatter[] = { C_GE("n_expert", 1), C_LE("n_expert
 /* The grouped E4M3 GEMM: the model's `fp8a8f32` experts (E4M3 codes, f32 scales per 128 of K,
  * the kServed table in arch/common/rad_block_moe_fp8.h). The `mxfp4a8` experts (E2M1 weights,
  * E8M0 scales) are a different dtype and a different row. */
-static const RadConstraint cMoeGemmQ[] = { C_IN("dtype", "fp8a8f32"), C_GE("n_expert", 1),
+static const RadConstraint cMoeGemmQ[] = { C_IN("dtype", "fp8a8f32"), C_IN("a_order", "token"),
+                                           C_EQ("group", 128), C_GE("n_expert", 1),
                                            C_GE("top_k", 1) };
-static const RadConstraint cMoeGemmMxfp4[] = { C_IN("dtype", "mxfp4a8"), C_GE("n_expert", 1),
-                                               C_GE("top_k", 1) };
+static const RadConstraint cMoeGemmMxfp4[] = { C_IN("dtype", "mxfp4a8"), C_IN("a_order", "token"),
+                                                C_EQ("group", 128), C_GE("n_expert", 1),
+                                                C_GE("top_k", 1) };
 static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1),
                                              C_IN("dtype", "bf16") };
 static const RadConstraint cRouterTopkScatter[] = { C_GE("M", 1), C_GE("n_expert", 1),
@@ -1189,7 +1196,8 @@ static const RadConstraint cRouterTopkScatter[] = { C_GE("M", 1), C_GE("n_expert
 static const RadConstraint cRouterSigmoid[] = { C_GE("M", 1), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1), C_LE("n_expert", 512),
                                                 C_IN("dtype", "bf16") };
-static const RadConstraint cMoeGemmBf16[] = { C_GE("n_expert", 1), C_GE("top_k", 1) };
+static const RadConstraint cMoeGemmBf16[] = { C_IN("a_order", "token"), C_IN("dtype", "bf16"),
+                                             C_GE("n_expert", 1), C_GE("top_k", 1) };
 /* The vocabulary projection has no `dtype` constraint because its band carries no `dtype` key: the
  * head's dtype is a property of the weight (libref checks it with a `check_dtypes` hook). A
  * constraint on a key the band lacks does not hold, which would leave only the host kernel and the

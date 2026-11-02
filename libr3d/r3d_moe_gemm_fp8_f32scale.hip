@@ -302,14 +302,15 @@ extern "C" int r3d_moe_gemm_fp8_f32scale(long a, long as, long sorted, long off,
                                        w_ld, y_ld, n_expert, top_k, grid_rows, 128, 0, stream);
 }
 
-/* The RadArgs dispatch: the row's entry. The tensors are a, a_scale, sorted_tok, expert_offset,
- * w, w_scale, w_odd, w_odd_scale, y (the moe_gemm_q contract: even experts in w / w_scale, odd in
- * w_odd / w_odd_scale, at index e/2; y is f32). The params are n_expert, top_k, grid_rows. */
+/* The RadArgs dispatch: the row's entry. The tensors are a, a_scale, w, w_scale, sorted_tok,
+ * expert_offset, w_odd, w_odd_scale, y (the moe_gemm_q contract: even experts in w / w_scale,
+ * odd in w_odd / w_odd_scale, at index e/2; y is f32). The scale grid is read from the w_scale
+ * plane: one scale per (w_scale's rows) columns, so one per 128x128 tile when it spans N/128. */
 extern "C" int r3d_moe_gemm_fp8_f32scale_run(const RadArgs* a, RadStream s, int vgpr, int acc)
 {
     if (!a || a->n_t < 9) return R3D_NO(RAD_E_INVAL);
-    const RadTensor* at = &a->t[0], *ast = &a->t[1], *st = &a->t[2], *ot = &a->t[3];
-    const RadTensor* wt = &a->t[4], *wst = &a->t[5], *wot = &a->t[6], *wost = &a->t[7];
+    const RadTensor* at = &a->t[0], *ast = &a->t[1], *wt = &a->t[2], *wst = &a->t[3];
+    const RadTensor* st = &a->t[4], *ot = &a->t[5], *wot = &a->t[6], *wost = &a->t[7];
     const RadTensor* yt = &a->t[8];
     if (!r3d_p(at) || !r3d_p(ast) || !r3d_p(st) || !r3d_p(ot) ||
         !r3d_p(wt) || !r3d_p(wst) || !r3d_p(wot) || !r3d_p(wost) || !r3d_wp(yt))
@@ -320,7 +321,8 @@ extern "C" int r3d_moe_gemm_fp8_f32scale_run(const RadArgs* a, RadStream s, int 
     const long long N = (wt->rank >= 3) ? wt->shape[1] : 0;   // the plane is [n_expert/2, N, K]
     const int n_expert = (int)r3d_geti_or(a, "n_expert", 1);
     const int top_k = (int)r3d_geti_or(a, "top_k", 1);
-    const int grid_rows = (int)r3d_geti_or(a, "grid_rows", 1);  // 1 (per col) or 128 (per 128)
+    if (wst->rank < 2 || wst->shape[1] <= 0 || N % wst->shape[1]) return R3D_NO(RAD_E_SHAPE);
+    const int grid_rows = (int)(N / wst->shape[1]);  // the scale grid, read from the w_scale plane
     if (M <= 0 || T <= 0 || N <= 0 || K <= 0 || K % 128 || n_expert <= 0 || top_k <= 0)
         return R3D_NO(RAD_E_SHAPE);
     const int a_ld = (int)at->stride[0];
