@@ -2213,6 +2213,13 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
 
     if (const int xs = xstats_open(); xs < 0) return xs;
+    /* Every reader of the routing histograms is known now, before the first pass: the heat engine
+     * and --expert-stats read them on the host (the file stager reads the router's own counts,
+     * the expert prefetch the card-side rows, which the Ctx knows itself). Without one, a routed
+     * layer's report copies nothing (Ctx::set_route_readers). */
+    for (auto& r : ranks_)
+        if (const int rr = r->ctx.set_route_readers(r->heat.enabled() || xstats_ != nullptr); rr < 0)
+            return rr;
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     if (const std::string h = hostthreads::describe(); !h.empty())

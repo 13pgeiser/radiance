@@ -820,6 +820,53 @@ TEST(a_bank_is_credited_once_for_every_pass_of_its_step) {
     CHECK_EQ(f.ctx.route_dropped(), (uint64_t)1);
 }
 
+/* With nothing reading the histograms (no heat engine, no --expert-stats, no expert prefetch), a
+ * report is the handoff alone: no copy into the layer's card-side row, no bank, no end-of-pass
+ * copy to the host. The router's own buffer is still handed on, which is what the file stager
+ * reads. Readers named before the first pass is recorded turn the copies back on. */
+TEST(a_report_copies_nothing_when_nothing_reads_the_histograms) {
+    Fixture f;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    CHECK_OK(f.start());
+    CHECK(f.ctx.route_readers());
+    CHECK_OK(f.ctx.set_route_readers(false));
+    CHECK(!f.ctx.route_readers());
+
+    int32_t* const row = f.ctx.route_counts(0, 4);
+    REQUIRE(row != nullptr);
+    const int32_t mark[4] = {-1, -1, -1, -1};
+    CHECK_OK(rad_memcpy_async(row, mark, sizeof mark, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    auto row_now = [&](int i) {
+        int32_t got[4] = {};
+        CHECK_OK(rad_memcpy_async(got, row, sizeof got, f.ctx.stream()));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        return got[i];
+    };
+
+    int32_t counts[4] = { 7, 0, 3, 1 };
+    RadRouting r{};
+    r.n_expert = 4;
+    r.top_k = 2;
+    r.expert_count = counts;
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) { CHECK_OK(c.route_report(0, &r)); }));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    for (int i = 0; i < 4; ++i) CHECK_EQ(row_now(i), -1);
+    CHECK_EQ(f.ctx.next_histogram(0, -1, 1), -1);
+    int64_t n = 0;
+    CHECK(f.ctx.route_counts_device(0, &n) == counts);
+    CHECK_EQ(n, (int64_t)4);
+    CHECK(f.ctx.last_routing(0) != nullptr);
+
+    CHECK_OK(f.ctx.set_route_readers(true));
+    CHECK_OK(f.step(4, 1, [&](Ctx& c) { CHECK_OK(c.route_report(0, &r)); }));
+    int b = -1;
+    while ((b = f.ctx.next_histogram(0, -1, 2)) < 0) std::this_thread::yield();
+    CHECK_EQ(f.ctx.last_histogram_step(0, b), 1);
+    CHECK_EQ(f.ctx.last_histogram(0, b)[2], 3);
+    CHECK_EQ(row_now(0), 7);
+}
+
 /* Every event the context creates at bind is one Ctx::shutdown destroys: the routing ring holds
  * one per bank, not two. */
 TEST(shutdown_destroys_every_event_the_context_created) {
@@ -829,6 +876,8 @@ TEST(shutdown_destroys_every_event_the_context_created) {
         f.add_buffer("x", RAD_BF16, 64, 4, 0);
         CHECK_OK(f.start());
         CHECK(rad::rad_dev_live_events() >= before + rad::kRouteBanks);
+        /* And the routing marker, made when no reader is named (Ctx::set_route_readers). */
+        CHECK_OK(f.ctx.set_route_readers(false));
     }
     CHECK_EQ(rad::rad_dev_live_events(), before);
 }

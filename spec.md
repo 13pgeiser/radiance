@@ -928,7 +928,8 @@ late copy goes unused; nothing waits for it. The prefetch pauses when too few co
 
 Routing is computed on device and never blocks the compute stream. Dispatch is resolved on device
 against the current residency table; the routing histogram is copied back asynchronously and the
-heat engine consumes it on the next step.
+heat engine consumes it on the next step. Where nothing reads it (a static plan without
+`--expert-stats` and without the decode prefetch) nothing is copied.
 
 Placement decisions are one step stale, which does not hurt ranking: a hot expert stays hot across
 many steps. A non-resident expert is not fetched on demand, which would have to fit between the

@@ -345,6 +345,14 @@ public:
      * whole). The router rewrites it every pass before the layer's first expert op, so a copy on
      * the compute stream at the stager's trigger sees the counts of the rows about to run. */
     const int32_t*    route_counts_device(int layer, int64_t* n_expert) const;
+    /* Whether anything reads the routing histograms on the host: the heat engine or
+     * --expert-stats. Without such a reader, and without the expert prefetch (which reads the
+     * card-side rows), a report copies nothing: no per-layer row copy, no end-of-pass copy to a
+     * bank, no bank bookkeeping. On by default; the engine sets it once its readers are known,
+     * before the first pass. RAD_E_STATE once a pass has been recorded, since a played pass
+     * keeps the copies it was recorded with. RADIANCE_DEBUG_ROUTING keeps it on. */
+    int               set_route_readers(bool host);
+    bool              route_readers() const { return route_host_; }
 
     /* ---------------------------------------------------------- the placement seam */
     /* Change an op's execution site. Refuses with RAD_E_NOKERNEL, naming op and band, if the
@@ -845,6 +853,10 @@ private:
     /* The layers this pass reported into `route_bank_`, as [lo, hi]; lo > hi when none. */
     int                    route_bank_ = -1, route_lo_ = 1, route_hi_ = 0;
     int                    route_flush();
+    /* set_route_readers. `route_mark_`: recorded where a recorded pass would have copied a row
+     * and does not, so its replay keeps that copy's ordering point (route_report_impl). */
+    bool                   route_host_ = true;
+    RadEvent               route_mark_ = nullptr;
 
     /* Profiling. Off by default; when on it adds synchronisations that change the mover's slot
      * supply, so profiled and unprofiled runs are not comparable (spec §16). */

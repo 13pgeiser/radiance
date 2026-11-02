@@ -73,6 +73,7 @@ void Ctx::shutdown() {
 
     for (RadEvent& e : route_done_)
         if (e) { rad_event_destroy(e); e = nullptr; }
+    if (route_mark_) { rad_event_destroy(route_mark_); route_mark_ = nullptr; }
     route_.clear();
 
     if (route_pool_) { rad_dev_free(route_pool_, RAD_MEM_HOST_PINNED); route_pool_ = nullptr; }
@@ -663,6 +664,34 @@ int Ctx::route_report(int layer, const RadRouting* r) {
     return route_report_impl(layer, r, true);
 }
 
+/* RADIANCE_DEBUG_ROUTING=<layer>, or null. */
+static const char* debug_routing() {
+    static const char* dbg = std::getenv("RADIANCE_DEBUG_ROUTING");
+    return dbg;
+}
+
+/* Called once by the engine before the first pass, when it knows who reads the histograms. The
+ * gate saves, per pass of an all-VRAM or --deterministic MoE model, a copy dispatch per routed
+ * layer (40-48 ordered dispatches of a few microseconds) and the end-of-pass copy to the host
+ * with its event; nothing in the core read either. The marker event is made here, off the step
+ * path. */
+int Ctx::set_route_readers(bool host) {
+    /* RADIANCE_ROUTE_COPY=1 keeps today's copies (the row copy per report, the end-of-pass copy
+     * to the host) whoever reads. */
+    static const bool keep = [] { const char* v = std::getenv("RADIANCE_ROUTE_COPY");
+                                  return v && v[0] == '1'; }();
+    if (debug_routing() || keep) host = true;
+    if (host == route_host_) return RAD_OK;
+    if (!tapes_.empty()) {
+        RAD_ERR("routing: the histogram readers can only be set before the first pass is "
+                "recorded; a played pass keeps the copies it was recorded with");
+        return RAD_E_STATE;
+    }
+    if (!host && !route_mark_ && !route_.empty()) RAD_TRY(rad_event_create_local(&route_mark_));
+    route_host_ = host;
+    return RAD_OK;
+}
+
 int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
     if (!r) return RAD_E_INVAL;
     if (layer < 0 || (size_t)layer >= route_.size()) {
@@ -675,8 +704,8 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
     const int step = batch_ ? batch_->step : 0;
     const int bank = ((step % kRouteBanks) + kRouteBanks) % kRouteBanks;
 
-    /* A handoff only: records the plugin's device buffers for the mover; nothing here reads
-     * them. */
+    /* A handoff only: records the plugin's device buffers for the mover and the file stager;
+     * nothing here reads them. */
     s.routing  = *r;
     s.reported = step;
 
@@ -687,6 +716,10 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
                      "the histogram is truncated", layer, (long long)n, (long long)route_n_expert_);
             n = route_n_expert_;
         }
+        /* Who reads what (set_route_readers): the banks are the host readers', the card-side rows
+         * theirs and the expert prefetch's. */
+        const bool banks = route_host_;
+        const bool rows = banks || xp_ != nullptr;
         if (n > 0) {
             /* Async on the compute stream; the host never waits. The heat engine reads it a step
              * later, which is fine since hot experts stay hot (spec §5.5).
@@ -700,29 +733,46 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
             /* Recycling an uncredited bank means the ring is shallower than the host's run-ahead;
              * it is the only way evidence is lost, so it is counted here. A second report of the
              * same step is not a recycle (`reports` counts it). */
-            const bool again = s.step[bank] == step;
-            if (s.step[bank] >= 0 && !again && !s.credited[bank]) ++route_dropped_;
-            s.credited[bank] = false;
-            if (route_bank_ != bank) {
-                /* Normally a no-op, since every pass flushes at its end; kept out of the tape. */
-                if (rec_) tape_pause(true);
-                const int rf = route_flush();
-                if (rec_) tape_pause(false);
-                RAD_TRY(rf);
-                route_bank_ = bank;
+            const bool again = banks && s.step[bank] == step;
+            if (banks) {
+                if (s.step[bank] >= 0 && !again && !s.credited[bank]) ++route_dropped_;
+                s.credited[bank] = false;
+                if (route_bank_ != bank) {
+                    /* Normally a no-op, since every pass flushes at its end; kept out of the
+                     * tape. */
+                    if (rec_) tape_pause(true);
+                    const int rf = route_flush();
+                    if (rec_) tape_pause(false);
+                    RAD_TRY(rf);
+                    route_bank_ = bank;
+                }
             }
             int32_t* const row = route_dev_ + (int64_t)layer * route_n_expert_;
-            if (copy && r->expert_count != row)
-                RAD_TRY(rad_memcpy_async(row, r->expert_count, n * (int64_t)sizeof(int32_t),
-                                         stream_));
-            if (route_lo_ > route_hi_) {
-                route_lo_ = route_hi_ = layer;
-            } else {
-                if (layer < route_lo_) route_lo_ = layer;
-                if (layer > route_hi_) route_hi_ = layer;
+            if (copy && r->expert_count != row) {
+                if (rows) {
+                    RAD_TRY(rad_memcpy_async(row, r->expert_count, n * (int64_t)sizeof(int32_t),
+                                             stream_));
+                } else if (rec_ && route_mark_) {
+                    /* No copy, but a recorded pass keeps the ordering point the copy made. The
+                     * copy was a dispatch no op owns, so a played pass ran it behind everything
+                     * before it and the dispatch after it behind the copy (Ctx::haz_mark); an
+                     * event record is a barrier packet in the same place, and haz_mark orders the
+                     * dispatch after it the same way. What goes is the copy's kernel. An
+                     * unrecorded pass gives every dispatch its barrier bit (or a chain wait, which
+                     * covers the same work), so dropping the copy there reorders nothing. */
+                    RAD_TRY(rad_event_record(route_mark_, stream_));
+                }
             }
-            s.reports[bank] = again ? s.reports[bank] + 1 : 1;
-            s.step[bank] = step;
+            if (banks) {
+                if (route_lo_ > route_hi_) {
+                    route_lo_ = route_hi_ = layer;
+                } else {
+                    if (layer < route_lo_) route_lo_ = layer;
+                    if (layer > route_hi_) route_hi_ = layer;
+                }
+                s.reports[bank] = again ? s.reports[bank] + 1 : 1;
+                s.step[bank] = step;
+            }
 
             /* RADIANCE_DEBUG_ROUTING=<layer>: prints that layer's histogram for the first steps.
              * It synchronises the stream, so it is off by default.
@@ -731,8 +781,8 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
              * mean something outside this path overwrote the buffer, e.g. an expert plane declared
              * at max_tok rows but written rows * top_k deep (refused by the operand guard in
              * issue.cpp). */
-            static const char* dbg = std::getenv("RADIANCE_DEBUG_ROUTING");
-            if (copy && dbg && layer == (int)std::strtol(dbg, nullptr, 10) && step < 3) {
+            const char* dbg = debug_routing();
+            if (copy && banks && dbg && layer == (int)std::strtol(dbg, nullptr, 10) && step < 3) {
                 RAD_TRY(route_flush());
                 rad_stream_sync(stream_);
                 /* Also read the device buffer directly: a mismatch with the staged copy means the
