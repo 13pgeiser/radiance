@@ -1417,9 +1417,11 @@ A serial draft head runs as many rounds as the deepest window in the step, so th
 step: the one that maximises the tokens its sequences are expected to emit over the measured cost of
 such a step (every decode step's time by depth and sequence count; an unmeasured depth is priced from
 the nearest measured one). Under that depth each sequence stops at the first draft whose chance of
-being emitted is under one in ten. The depth moves only after eight steps and for a 2% gain, since
-each new window is a new pass shape and a new recording. A new sequence starts from what earlier
-sequences finished on.
+being emitted is under one in ten. The depth moves only after eight steps and for a 2% gain, and a
+stop after eight verifies of its sequence, since each new window is a new pass shape and a new
+recording; both move together, on every eighth step, so the step's shape changes at most once in
+eight steps however many sequences draft. A new sequence starts from what earlier sequences
+finished on.
 
 A block drafter proposes its whole block in one pass and each sequence verifies the first min(D,
 its stop) of it; prompt lookup as the only drafter is measured the same way, its drafts feeding each

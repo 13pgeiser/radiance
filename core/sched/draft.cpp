@@ -57,6 +57,7 @@ int DraftController::configure(const Params& p) {
     step_d_ = 0;
     step_w_ = 0;
     step_held_ = 0;
+    cycle_ = 0;
     prior_n_ = 0;
     for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j) prior_[j] = 0.0f;
     for (int d = 0; d <= RAD_SCHED_MAX_SPEC; ++d) {
@@ -65,7 +66,8 @@ int DraftController::configure(const Params& p) {
     }
     if (adapt_)
         RAD_INFO("draft depth: adaptive, %d..%d; a sequence stops at the first draft emitted less "
-                 "than %.0f%% of the time, and the depth moves at +%.0f%% at most every %d steps",
+                 "than %.0f%% of the time, and the depth moves at +%.0f%%; stops and depth move "
+                 "together, at most every %d steps",
                  kMinDepth, p_.max_depth, 100.0 * kDraftMinChance, 100.0 * kHyst, kHold);
     return RAD_OK;
 }
@@ -162,6 +164,7 @@ void DraftController::start(DraftAdapt& s) const {
     }
     s.depth = stop_of(s.a);
     s.held  = 0;
+    s.pend  = 0;
 }
 
 void DraftController::adapt_retire(const DraftAdapt& s) {
@@ -219,10 +222,17 @@ int DraftController::adapt_observe(DraftAdapt& s, int drafted, int accepted) con
     for (int j = drafted; j < D; ++j)
         s.a[j] = (float)((double)s.a[j] + alpha_ * (edge - (double)s.a[j]));
 
-    /* The stop moves only past the hold: it is this sequence's share of the step's shape. */
+    /* The stop moves only past the hold: it is this sequence's share of the step's shape. Once
+     * steps are planned in cycles it waits for the next re-evaluation (plan_step), so the shapes
+     * of every sequence and D change on one step; each later verify refreshes the stop it
+     * waits with. */
     if (s.held < INT32_MAX) ++s.held;
     if (s.held < kHold) return s.depth;
     const int d = stop_of(s.a);
+    if (cycle_ > 0) {
+        s.pend = d;
+        return s.depth;
+    }
     if (d != s.depth) {
         s.depth = d;
         s.held  = 0;
@@ -235,14 +245,27 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
     if (!adapt_ || n_seq <= 0) return step_d_;
     if (n_rows < n_seq) n_rows = n_seq;
     const int M = p_.max_depth;
+    ++cycle_;
+    const bool reeval = reevaluated();
 
     /* Expected tokens at each head depth: sum_i E_i(min(D, stop_i)), plus one per non-drafting
-     * row. Candidates end at the deepest stop, since a deeper D changes nothing. */
+     * row. Candidates end at the deepest stop, since a deeper D changes nothing. A re-evaluation
+     * first moves every stop that waits for one (adapt_observe); a sequence not drafting now keeps
+     * its pending stop until a re-evaluation it drafts in. */
     double tok[RAD_SCHED_MAX_SPEC + 1] = {};
     int top = kMinDepth;
+    int moved = 0;
     for (int i = 0; i < n_seq; ++i) {
         DraftAdapt& s = *seq[i];
         if (s.depth <= 0) start(s);
+        if (reeval && s.pend > 0) {
+            if (s.pend != s.depth) {
+                s.depth = s.pend;
+                s.held  = 0;
+                ++moved;
+            }
+            s.pend = 0;
+        }
         if (s.depth > top) top = s.depth;
         double e = 1.0, run = 1.0;
         for (int d = 1; d <= M; ++d) {
@@ -260,8 +283,12 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         if (g > best_g) { best_g = g; best = d; }
     }
 
-    /* Move only after kHold steps and only for kHyst more yield than the current depth. The
-     * first drafting step takes the best outright. */
+    if (moved > 0)
+        RAD_DEBUG("draft window: %d of %d drafting sequences moved their stop at cycle %lld", moved,
+                  n_seq, (long long)cycle_);
+
+    /* Move only on a re-evaluation after kHold steps, and only for kHyst more yield than the
+     * current depth. The first drafting step takes the best outright. */
     if (step_d_ <= 0) {
         step_d_ = best;
         step_held_ = 0;
@@ -269,12 +296,18 @@ int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
         if (step_held_ < INT32_MAX) ++step_held_;
         const int cur = step_d_ < top ? step_d_ : top;
         const double cur_g = (tok[cur] + plain) / step_cost(cur, n_rows);
-        if (best != cur && step_held_ >= kHold && best_g > cur_g * (1.0 + kHyst)) {
+        if (best != cur && reeval && step_held_ >= kHold && best_g > cur_g * (1.0 + kHyst)) {
             RAD_DEBUG("draft window: head depth %d -> %d over %d drafting of %d rows (%.3f -> "
                       "%.3f tokens per unit of step cost)", step_d_, best, n_seq, n_rows, cur_g,
                       best_g);
             step_d_ = best;
             step_held_ = 0;
+        } else if (reeval && step_d_ > top) {
+            /* Deeper than every stop, D drafts the same windows as `top` (each is min(D, stop)),
+             * so it comes down to it without a move: no shape changes. Left above, a deeper
+             * sequence joining between re-evaluations would take a window no re-evaluation
+             * chose. */
+            step_d_ = top;
         }
     }
     step_w_ = step_d_ < top ? step_d_ : top;

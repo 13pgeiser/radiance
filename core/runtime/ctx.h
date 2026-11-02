@@ -564,7 +564,14 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 24;     /* recorded passes kept, least recently used out */
+    /* Recorded passes kept, least recently used out. A drafting step plays a trunk, a history or
+     * context pass and a round or more, each at every live composition, and an adaptive window
+     * moves the composition (core/sched/draft.h); at 24 those kinds evicted each other's tapes,
+     * and an evicted key pays two live passes (record, audit) when it returns. A tape is one
+     * argument block of ~0.1-0.4 MB on the card plus its host vectors: 48 cost at most ~20 MB a
+     * rank, under exactly the churn they absorb, and nothing more on a fixed-window deployment,
+     * which keeps a handful of keys. */
+    static constexpr size_t  kTapes      = 48;
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;

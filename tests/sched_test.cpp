@@ -5131,6 +5131,44 @@ TEST(the_adaptive_window_moves_only_past_its_hold_and_never_below_one_draft) {
     CHECK(!zero.adaptive());
 }
 
+/* Once steps are planned in cycles, every stop and D move on one re-evaluation cycle (the first,
+ * then every kHold-th), not whenever one sequence's own hold ends: each move is a new pass shape
+ * for the whole step, so sequences whose holds end on different steps would otherwise change the
+ * step's shape once per sequence. The stops still follow their own estimates. */
+TEST(the_adaptive_window_moves_every_stop_on_a_common_cycle) {
+    DraftController c = adaptive_controller(6);
+    DraftAdapt x, y;
+    DraftAdapt* both[2] = { &x, &y };
+    int wx = c.window_for(x), wy = c.window_for(y);
+    CHECK_EQ(wx, 6);
+    CHECK_EQ(wy, 6);
+    int moves = 0;
+    std::vector<int64_t> moved_at;
+    for (int cyc = 1; cyc <= 6 * DraftController::kHold; ++cyc) {
+        CHECK(c.plan_step(both, 2, 2) > 0);
+        CHECK_EQ(c.cycles(), (int64_t)cyc);
+        CHECK_EQ(c.reevaluated(), (cyc - 1) % DraftController::kHold == 0);
+        const int nx = c.window_of(x), ny = c.window_of(y);
+        if (nx != wx || ny != wy) {
+            /* A window may move only on a re-evaluation. */
+            CHECK(c.reevaluated());
+            moved_at.push_back(cyc);
+            ++moves;
+        }
+        wx = nx;
+        wy = ny;
+        /* Each verify every cycle, all drafts rejected; y starts three cycles after x, so their
+         * holds end three verifies apart. */
+        c.adapt_observe(x, wx, 0);
+        if (cyc > 3) c.adapt_observe(y, wy, 0);
+    }
+    CHECK(moves > 0);
+    for (int64_t at : moved_at) CHECK_EQ((at - 1) % DraftController::kHold, (int64_t)0);
+    /* Both followed their own rejections all the way down, cadence or not. */
+    CHECK_EQ(c.window_of(x), DraftController::kMinDepth);
+    CHECK_EQ(c.window_of(y), DraftController::kMinDepth);
+}
+
 /* The step cost is measured. A key (the step's deepest window, its class of running sequences)
  * with samples is its own mean; one without borrows the nearest measured key's, scaled by the
  * prior's shape; with nothing measured it is the prior. Same times, same choice. */

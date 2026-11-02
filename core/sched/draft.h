@@ -22,8 +22,14 @@
  *   drafts min(D, stop_i).
  *
  * Both move only past a hold, and D also past a hysteresis, because a new window is a new pass
- * shape that must be recorded before it plays (runtime/ctx.h). `max_depth` stays the ceiling and
- * everything is sized for it.
+ * shape that must be recorded before it plays (runtime/ctx.h). And both move on one cadence: a
+ * stop whose hold is over waits for the next re-evaluation, every kHold drafting cycles, where
+ * every pending stop and D move together. A sequence's hold alone bounds its own moves, not the
+ * step's: with C drafting sequences whose holds end on different steps the step's verify shape
+ * (Σ 1 + min(D, stop_i)) and the MTP history pass's would change every 8 / C steps, each change two
+ * live passes. On the cadence they change at most once per kHold steps, joins and leaves aside;
+ * a move waits at most kHold - 1 cycles longer, while the estimates keep learning every verify.
+ * `max_depth` stays the ceiling and everything is sized for it.
  *
  * The policy is for serial drafters only (Scheduler::init): a block drafter proposes its block in
  * one pass and prompt lookup runs none, so neither pays per-round cost.
@@ -50,6 +56,9 @@ enum { RAD_SCHED_MAX_SPEC = 64 };
 struct DraftAdapt {
     int32_t  depth = 0;                       /* the sequence's stop; 0 = not started */
     int32_t  held  = 0;                       /* verifies since `depth` last moved */
+    /* The stop the estimate asks for once the hold is over, waiting for the next re-evaluation
+     * (DraftController::plan_step); 0 = none. Only while steps are planned in cycles. */
+    int32_t  pend  = 0;
     float    a[RAD_SCHED_MAX_SPEC] = {};      /* conditional acceptance at each draft position */
     uint16_t n[RAD_SCHED_MAX_SPEC] = {};      /* verifies that evaluated each one, saturating */
 };
@@ -71,10 +80,11 @@ public:
      * while a smoothed estimate wobbles about 1% per verify; a lower threshold would flip D
      * between near-equal neighbours and pay a recording each time. */
     static constexpr double kHyst = 0.02;
-    /* And not within 8 verifies (steps, for D) of the last move. A pass shape is recorded on its
-     * second sighting and played from the third (runtime/ctx.h), so a shape held 8 steps mostly
-     * plays from the recording; 8 verifies at kHalfLife move an estimate about a third of the way
-     * to a new rate, a trend rather than one rejection. */
+    /* And not within 8 verifies (steps, for D) of the last move, and only on a re-evaluation
+     * cycle, which comes every 8 drafting cycles from the first. A pass shape is recorded on its
+     * first or second sighting and played from the third (runtime/ctx.h), so a shape held 8 steps
+     * mostly plays from the recording; 8 verifies at kHalfLife move an estimate about a third of
+     * the way to a new rate, a trend rather than one rejection. */
     static constexpr int kHold = 8;
     /* Each position's estimate has a half-life of 16 verifies that evaluate it (about 50 tokens of
      * text): short enough to follow a reply from prose into code and back, long enough that one
@@ -121,7 +131,9 @@ public:
     /* As window_for() but never starts an estimate; 0 if not started. For reporting. */
     int  window_of(const DraftAdapt& s) const;
     /* One verify of this sequence: `drafted` proposed, a prefix of `accepted` taken. Updates the
-     * estimate, and the stop once past the hold. Returns the stop. */
+     * estimate and, once past the hold, the stop: at the next re-evaluation (plan_step) once steps
+     * are planned in cycles, at once before the first cycle (a caller driving sequences alone).
+     * Returns the stop in force. */
     int  adapt_observe(DraftAdapt& s, int drafted, int accepted) const;
     /* A finished sequence: its estimate joins the prior that new sequences start from.
      *
@@ -134,12 +146,19 @@ public:
     /* The prior a sequence starting now is given at position `j`. For tests and logs. */
     double prior_at(int j) const;
 
-    /* D for the step being opened. `seq` holds the estimates of the `n_seq` drafting sequences
-     * (started here if needed), `n_rows` all decode rows (the rest emit one token and draft
-     * nothing). Moves D past the hold and hysteresis; with nothing to draft, D stays. Returns D. */
+    /* D for the step being opened, one drafting cycle; returns it. `seq` holds the estimates of
+     * the `n_seq` drafting sequences (started here if needed), `n_rows` all decode rows (the rest
+     * emit one token and draft nothing). On a re-evaluation cycle (reevaluated()) every pending
+     * stop among `seq` moves first, and D may move past its hold and hysteresis, or comes down to
+     * the deepest stop, which changes no window; with nothing to draft no cycle opens and D
+     * stays. */
     int  plan_step(DraftAdapt* const* seq, int n_seq, int n_rows);
     /* The step depth in force: 0 before the first step chose one. */
     int  step_depth() const { return step_d_; }
+    /* Drafting cycles plan_step has opened, and whether the last one was a re-evaluation: the
+     * first, then every kHold-th. For tests and logs. */
+    int64_t cycles() const { return cycle_; }
+    bool    reevaluated() const { return cycle_ > 0 && (cycle_ - 1) % kHold == 0; }
     /* The deepest window a step at depth D carries: D capped at the deepest stop it was chosen
      * over; the ceiling before the first choice or with the policy off. Proposals from outside
      * the head (prompt lookup) are held to it, so they add no deeper pass shape. */
@@ -202,6 +221,7 @@ private:
     int32_t step_d_ = 0;                          /* D; 0 until a step chose one */
     int32_t step_w_ = 0;                          /* min(D, the deepest stop it saw) */
     int32_t step_held_ = 0;                       /* steps since D last moved */
+    int64_t cycle_ = 0;                           /* drafting cycles opened (plan_step) */
     /* The prior from finished sequences (adapt_retire), and how many are behind it. */
     float   prior_[RAD_SCHED_MAX_SPEC] = {};
     int64_t prior_n_ = 0;
