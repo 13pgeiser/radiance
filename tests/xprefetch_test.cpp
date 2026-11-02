@@ -1,6 +1,7 @@
 /* xprefetch_test.cpp -- the expert prefetch's host pieces that run without a card: the host
- * thread's wait for a plan to write its mailbox (xp_wait_seq). The device half needs a card's
- * spare DMA engine (rad_xp_supported), which the host backend does not have. */
+ * thread's wait for a plan to write its mailbox (xp_wait_seq) and the switches that choose how the
+ * prefetch runs (xp_mode_of). The device half needs a card's spare DMA engine
+ * (rad_xp_supported), which the host backend does not have. */
 #include "rad_test.h"
 
 #include "runtime/xprefetch.h"
@@ -78,6 +79,22 @@ TEST(the_prefetch_thread_sleeps_while_it_waits_for_a_plan) {
     });
     CHECK(xp_wait_seq(&word, 0x11u, &stop, 5000000000ll, true));
     late.join();
+}
+
+/* RADIANCE_XP=0 turns the prefetch off, RADIANCE_XP_LANE1 moves its kernels onto the second lane,
+ * and anything else (or nothing) leaves it on its own queue. */
+TEST(the_prefetch_switches_choose_off_its_own_queue_or_the_second_lane) {
+    CHECK(xp_mode_of(nullptr, nullptr) == XpMode::Queue);
+    CHECK(xp_mode_of("", "") == XpMode::Queue);
+    CHECK(xp_mode_of("1", nullptr) == XpMode::Queue);
+    CHECK(xp_mode_of("0", nullptr) == XpMode::Off);
+    CHECK(xp_mode_of("off", "1") == XpMode::Off);
+    CHECK(xp_mode_of(nullptr, "1") == XpMode::Lane1);
+    CHECK(xp_mode_of("1", "1") == XpMode::Lane1);
+    CHECK(xp_mode_of(nullptr, "0") == XpMode::Queue);
+    CHECK(xp_mode_of(nullptr, "off") == XpMode::Queue);
+    CHECK(xp_mode_of(nullptr, "false") == XpMode::Queue);
+    CHECK(xp_mode_of(nullptr, "no") == XpMode::Queue);
 }
 
 RAD_TEST_MAIN()

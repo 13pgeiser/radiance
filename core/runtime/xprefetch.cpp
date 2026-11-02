@@ -66,6 +66,19 @@ constexpr int64_t kXpPollNs = 25000;
 
 }  // namespace
 
+XpMode xp_mode_of(const char* xp, const char* lane1) {
+    auto is = [](const char* v, const char* w) { return v && std::strcmp(v, w) == 0; };
+    if (is(xp, "0") || is(xp, "off")) return XpMode::Off;
+    /* Like the other switches (strtol, non-zero is on), so "false" or "no" do not turn on the move. */
+    if (lane1 && *lane1 && !is(lane1, "off") && std::strtol(lane1, nullptr, 10) != 0) return XpMode::Lane1;
+    return XpMode::Queue;
+}
+
+XpMode xp_mode() {
+    static const XpMode m = xp_mode_of(std::getenv("RADIANCE_XP"), std::getenv("RADIANCE_XP_LANE1"));
+    return m;
+}
+
 bool xp_wait_seq(const volatile uint32_t* w, uint32_t want, const std::atomic<bool>* stop,
                  int64_t limit_ns, bool spin) {
     auto reached = [&] { return (int32_t)(*w - want) >= 0; };
@@ -93,13 +106,18 @@ void Ctx::xp_free(XpState& x) {
         if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (x.tail) rad_event_destroy(x.tail);
     if (x.sync) rad_event_destroy(x.sync);
-    if (x.stream) rad_stream_destroy(x.stream);
+    if (x.stream && x.own_stream) rad_stream_destroy(x.stream);   /* the second lane is the Ctx's */
 }
 
 /* At bringup, after placement has made its pinned pools: allocates everything, or nothing and logs
  * why the prefetch is off. */
 void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
     if (xp_ || device_is_host() || route_.empty()) return;
+    const XpMode mode = xp_mode();
+    if (mode == XpMode::Off) {
+        RAD_INFO("rank %d: expert prefetch off: RADIANCE_XP=0", rank_);
+        return;
+    }
     if (!rad_xp_supported(device_)) {
         RAD_INFO("rank %d: expert prefetch off: the device backend has no DMA engine to spare for it",
                  rank_);
@@ -131,11 +149,21 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->box    = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox) * kXpGroups, RAD_MEM_HOST_PINNED);
     x->done   = (uint32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_HOST_PINNED);
     x->stats_h = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_HOST_PINNED);
-    const bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
-                    x->done && x->stats_h && rad_xp_stream_create(&x->stream) >= 0 &&
-                    rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0 &&
-                    rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0 &&
-                    rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0 && rad_stream_sync(stream_) >= 0;
+    /* On the second lane (XpMode::Lane1) the Ctx keeps the stream; lane_init builds it now if the
+     * plugin has not, behind everything lane 0 has issued. */
+    bool have = false;
+    if (mode == XpMode::Lane1) x->own_stream = false;
+    else have = rad_xp_stream_create(&x->stream) >= 0;
+    bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
+              x->done && x->stats_h && (have || mode == XpMode::Lane1) &&
+              rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0 &&
+              rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0 &&
+              rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0 && rad_stream_sync(stream_) >= 0;
+    /* The lane is built last, so a failed allocation above leaves no lane 1 (and its joins) behind. */
+    if (ok && mode == XpMode::Lane1) {
+        ok = lane_init() >= 0;
+        x->stream = ok ? lane1_ : nullptr;
+    }
     if (!ok) {
         const char* why = rad_dev_last_error();
         RAD_WARN("rank %d: expert prefetch off: %s", rank_, why && *why ? why : "no memory for it");
@@ -147,8 +175,9 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->layers.resize((size_t)nl);
     XpState* xs = x.get();
     x->thr = std::thread([this, xs] { xp_serve(*xs); });
-    RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s%s", rank_, kXpSlots,
-             humanb(ring).c_str(), x->spin ? "; its host thread spins" : "");
+    RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s%s%s", rank_, kXpSlots,
+             humanb(ring).c_str(), mode == XpMode::Lane1 ? "; its kernels on the second lane" : "",
+             x->spin ? "; its host thread spins" : "");
     xp_ = std::move(x);
 }
 
@@ -372,7 +401,11 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     /* The router input is read in place, riding behind the next compute dispatch (the router, which
      * reads it) rather than via a barrier packet between two kernels. */
     void* rt = nullptr;
-    if (rad_ride(cs, &rt) == RAD_OK) {
+    /* On the second lane the ride is not used: it parks lane 1 behind the completion of lane 0's
+     * next dispatch, which deadlocks if lane 0 waits on lane 1 before the router (a lane join), or
+     * if this runs on lane 1 itself. An event depends on nothing issued later. */
+    if (!x.own_stream && cs == x.stream) return RAD_OK;
+    if (x.own_stream && rad_ride(cs, &rt) == RAD_OK) {
         RAD_TRY(rad_ride_wait(x.stream, rt));
     } else {
         RAD_TRY(rad_event_record(x.sync, cs));

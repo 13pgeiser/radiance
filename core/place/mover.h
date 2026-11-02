@@ -459,8 +459,9 @@ public:
     /* The mover's stream, to be shared by any subsystem moving bytes off the critical path. Each
      * HIP stream costs a hardware queue, and on RDNA4 a fourth one is expensive: on two R9700s
      * serving Flash-Next, an idle fourth stream takes the decode step from 20.5 to 33.9 ms
-     * (GPU_MAX_HW_QUEUES 1-3 are fine, 4 and 8 are not). The engine already uses three (compute,
-     * the second compute lane, this one).
+     * (GPU_MAX_HW_QUEUES 1-3 are fine, 4 and 8 are not; measured under HIP, not since the AQL
+     * backend). The engine already uses up to three (compute, the second compute lane, this one),
+     * and the expert prefetch a fourth unless RADIANCE_XP_LANE1 puts it on the second lane.
      *
      * Null before init() and on a rank with nothing to move; the caller then uses its own stream.
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream

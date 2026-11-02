@@ -29,6 +29,21 @@
 
 namespace rad {
 
+/* How the prefetch runs. Off (RADIANCE_XP=0) opens nothing: no queue, no ring, no host thread. Its
+ * own queue is the default. Lane1 (RADIANCE_XP_LANE1=1) issues xp_logits and xp_plan on the
+ * second compute lane instead, built at bring-up if the plugin has not, so the engine holds three
+ * compute queues a card (the step's, the second lane's, the mover's) where it held four. A card
+ * leaves user queues a few hardware slots (four by default, docs/GUIDE.md §8) and time-slices
+ * queues past them, and a qwen35moe model under expert_tiered builds the second lane for its
+ * delta-net projections. On the lane the prefetch's kernels queue between the step's own, behind
+ * an event on the router's input (not the ride, which could deadlock against a lane join).
+ * Neither switch has been measured against the default, which stays. */
+enum class XpMode { Off, Queue, Lane1 };
+/* From the two variables' values (null when unset). */
+XpMode xp_mode_of(const char* xp, const char* lane1);
+/* From the environment, read once. */
+XpMode xp_mode();
+
 /* The host thread's wait for the plan to write a mailbox: until the word at `w` reaches `want` in
  * serial-number order, `*stop` is set, or `limit_ns` passes; true when it reached. With `spin`
  * the thread polls without pause (RADIANCE_XP_SPIN=1, as it always did); otherwise it polls for

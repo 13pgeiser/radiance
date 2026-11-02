@@ -1756,15 +1756,21 @@ int Engine::plan() {
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
                              device_is_host(), file_ != nullptr);
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
-             * pool, not --deterministic, and a spare DMA engine (asked before the free reading
-             * below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic &&
+             * pool, not --deterministic, not RADIANCE_XP=0, and a spare DMA engine (asked before
+             * the free reading below, so its queue is already counted there). Under
+             * RADIANCE_XP_LANE1 it has no queue of its own and builds the second lane at bring-up
+             * instead, which is then counted whether or not the plugin declared one, and is not a
+             * later allocation. */
+            bool xp_lane1 = false;
+            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && xp_mode() != XpMode::Off &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
                 for (const WeightInfo& w : r->program.weights)
                     if (w.decl.group.expert >= 0) nl = std::max(nl, (int64_t)w.decl.group.layer + 1);
-                f.n_queues += 1;
+                xp_lane1 = xp_mode() == XpMode::Lane1;
+                if (!xp_lane1) f.n_queues += 1;
+                else if (r->program.scratch_regions <= 1) f.n_queues += 1;
                 f.prefetch = xp_device_bytes(wf.expert_unit_max, nl);
             }
             RadDeviceProps props{};
@@ -1849,7 +1855,7 @@ int Engine::plan() {
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
-            int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;
+            int64_t lazy = r->program.scratch_regions > 1 && !xp_lane1 ? f.queue_bytes : 0;
             /* The KV tiers' copy staging, built by TierExec::device_init on the first copy out.
              * The cached groups are settled later, so every paged group is counted (an upper
              * bound), each with the blocks an entry at the lcm of their block sizes holds
