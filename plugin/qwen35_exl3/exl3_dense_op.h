@@ -2,6 +2,8 @@
 #define EXL3_DENSE_OP_H
 
 #include "exl3_encoding.h"
+#include "exl3_act.h"
+#include <cstdio>
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <vector>
@@ -30,7 +32,36 @@ struct Exl3DenseWeight {
     int codebook = EXL3_CB_MUL1;
     const char* cb_name = "mul1";
     const char* dtype_str = "exl3k4";
+    char act[EXL3_ACT_STR] = "f16";   /* the activation mode (exl3_act.h), from the container's metadata */
 };
+
+/* The container metadata the weights' activation modes are read from (exl3_act.h keys), set for the length of one
+ * declare by Exl3ActScope: the block helpers declare weights without the model metadata in hand. */
+inline const RadModelMeta*& exl3_act_meta() { static thread_local const RadModelMeta* m = nullptr; return m; }
+struct Exl3ActScope {
+    explicit Exl3ActScope(const RadModelMeta* m) { exl3_act_meta() = m; }
+    ~Exl3ActScope() { exl3_act_meta() = nullptr; }
+    Exl3ActScope(const Exl3ActScope&) = delete;
+    Exl3ActScope& operator=(const Exl3ActScope&) = delete;
+};
+
+/* The mode of weight `name`: its key's value, "f16" when absent. RAD_E_FORMAT for a value exl3_act.h does not parse
+ * (never read as f16: the weight was chosen for some mode). */
+inline int exl3_act_of(const char* name, char* out) {
+    char key[320];
+    Exl3Act a{};
+    std::snprintf(out, EXL3_ACT_STR, "f16");
+    const RadModelMeta* m = exl3_act_meta();
+    if (!m || exl3_act_key(name, key, sizeof key) != 0) return RAD_OK;
+    const char* v = rad_meta_gets(m, key, nullptr);
+    if (!v) return RAD_OK;
+    if (exl3_act_parse(v, &a) != 0) {
+        std::fprintf(stderr, "radiance: qwen35_exl3: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>)\n", key, v);
+        return RAD_E_FORMAT;
+    }
+    exl3_act_str(&a, out);
+    return RAD_OK;
+}
 
 /* Helper to declare weight planes for EXL3 or fallback to BF16 */
 inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64_t cols,
@@ -59,6 +90,7 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
         out->codebook = codebook;
         out->cb_name = exl3_codebook_name(codebook);
         out->dtype_str = exl3_gemm_dtype(bits);
+        if (exl3_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
 
         /* Enforce 128-alignment */
         if ((rows % 128 != 0) || (cols % 128 != 0)) {
@@ -163,9 +195,10 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
             RAD_INT("N", N),
             RAD_INT("K", K),
             RAD_STR("dtype", wt.dtype_str),
-            RAD_STR("codebook", wt.cb_name)
+            RAD_STR("codebook", wt.cb_name),
+            RAD_STR("act", wt.act)          /* exl3_abi.h v9: every declaration, f16 included */
         };
-        rad_op op = rad_decl_op(b, kExl3DenseOp, params, 5, wts.data(), (int)wts.size());
+        rad_op op = rad_decl_op(b, kExl3DenseOp, params, 6, wts.data(), (int)wts.size());
         return rad::arch::rw(b, op, { in_act }, { out_act });
     } else {
         RadParam params[] = {

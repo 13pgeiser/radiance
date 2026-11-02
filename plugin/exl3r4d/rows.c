@@ -78,6 +78,7 @@ static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
     RAD_CIN("dtype", EXL3R4D_NT_DTYPES),
     RAD_CIN("codebook", "mul1"),
+    RAD_CIN("act", "f16"),      /* v9: the f16 WMMA row; int8 activation modes are other rows' */
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
 };
