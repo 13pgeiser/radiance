@@ -12,7 +12,9 @@
  * no plane 3), so a 3-weight declaration (codes, suh, svh) and a 4-weight one (codes, suh, svh, suh.1) both serve.
  *
  * Both sides check EXL3_IFACE_VERSION; bump it on any change below. Versions 1-7 were the routed-expert (MoE) ops
- * of the library this was cut from; 8 added this dense op, which is all that remains.
+ * of the library this was cut from; 8 added this dense op, which is all that remains; 9 added the parameter "act",
+ * the weight's activation mode (include/exl3_act.h: "f16", "a8t", "a8g<N>"), which the architecture passes on every
+ * declaration and a kernel row constrains to the modes it computes.
  */
 #ifndef EXL3_ABI_H
 #define EXL3_ABI_H
@@ -20,6 +22,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "exl3_encoding.h"
+#include "exl3_act.h"
 
 #include <string.h>
 
@@ -28,7 +31,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3_IFACE_VERSION
-#define EXL3_IFACE_VERSION 8
+#define EXL3_IFACE_VERSION 9
 #endif
 
 enum { EXL3_NT = 8 };   /* the op id exl3_positions() / exl3_geom_parse() take (8: its number in the old list) */
@@ -66,6 +69,7 @@ static inline const RadOpSchema* exl3_schema_at(int i) {
         { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "dtype",    RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "codebook", RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "act",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },   /* v9: exl3_act.h; absent = "f16" */
     };
     static const RadOperandSpec nt_opd[6] = {
         { "a",     RAD_OPD_IN,     0 },
