@@ -72,6 +72,9 @@ struct VramFacts {
     int64_t statics    = 0;   /* non-expert weights -- the floor, not a share of anything */
     int64_t experts    = 0;   /* the expert plane: what trades against the KV cache */
     int64_t expert_layer_max = 0;   /* the most expert bytes one routed layer holds */
+    /* The staging region is the stager's at every step, never lent back: the plugin declares no
+     * smaller arena levels and RADIANCE_STAGE_KEEP asked for one anyway (Engine::plan). */
+    bool    stage_kept = false;
     /* Experts the pinned host pool cannot hold, plus the slab's spare slots: the expert slab's
      * floor when the cache lends (expert_vram_floor, core/place/planner.h). */
     int64_t expert_floor = 0;
@@ -120,6 +123,7 @@ struct VramBudget {
      * top of the activation arena (core/place/stager.h). Zero when every expert is resident or the
      * placement cannot move any. */
     int64_t stage = 0;
+    bool    stage_kept = false;       /* VramFacts::stage_kept on any rank */
     int64_t weights = 0;              /* statics + experts: what vram_weights is set to */
     bool    unified = false;          /* a unified-memory device: one RAM ledger */
     int64_t host_pinned = 0;          /* pinned host pools charged to that ledger */

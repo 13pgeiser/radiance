@@ -22,7 +22,9 @@
  * the arena's full plan lends that top to the expert slab, so the region belongs to the stager in
  * full-plan steps (the ones worth staging for), and in a smaller prompt step while the arena lends
  * nothing at all: within two seconds of a full-plan step the slab holds none of it, and no level's
- * buffers reach it (stage_ring_at). The engine says which, per pass (set_ring).
+ * buffers reach it (stage_ring_at). The engine says which, per pass (set_ring). Where the plugin
+ * declares no smaller levels there is no region unless RADIANCE_STAGE_KEEP asks for one; nothing
+ * lends it then, and every pass of min_rows tokens or more stages through it.
  *
  * Under --prefill-span the ring has a second place. The full plan is sized for a spanned step,
  * and a step of one interval (a chunk that shares its step, a short prompt) runs at the level of

@@ -9347,6 +9347,21 @@ TEST(the_prefill_stage_is_two_layers_of_what_the_card_leaves_off) {
         CHECK_EQ(c.vram_weights_mib, 9096ll);
         CHECK_EQ(c.vram_kv_mib, 5250ll);
     }
+    /* RADIANCE_STAGE_KEEP sizes the same region where the plugin declares no smaller arena
+     * levels; nothing lends it back, and the receipt says so. */
+    for (bool kept : { false, true }) {
+        Config c = derive_config();
+        VramBudget b;
+        VramFacts f = hand_facts(false);
+        f.stage_kept = kept;
+        int rc = 0;
+        stderr_of([&] { rc = vram_budget_resolve(c, { f }, &b); });
+        CHECK_OK(rc);
+        CHECK_EQ(b.stage, 500 * MiB);
+        CHECK_EQ(b.stage_kept, kept);
+        CHECK_EQ(has(b.report, "kept for prompt steps (RADIANCE_STAGE_KEEP)"), kept);
+        CHECK_EQ(has(b.report, "lent back to the slab while steps are small"), !kept);
+    }
     /* A placement that moves no unit has nothing to stage. */
     for (const char* pl : { "all_vram", "layer_offload" }) {
         Config c = derive_config();

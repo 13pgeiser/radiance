@@ -1625,7 +1625,22 @@ void Engine::loan_tick(bool idle) {
  * that can read a slot are drained. A prefill pays this on its first chunk only, since the loan
  * does not regrow until steps have been small for a while (arena_tick). */
 int Engine::arena_step(const RadBatch* b) {
-    if (arena_rows_.size() <= 1 || !b) return RAD_OK;
+    if (!b) return RAD_OK;
+    if (arena_rows_.size() <= 1) {
+        /* No level lends anything: every step runs at the full plan. A region RADIANCE_STAGE_KEEP
+         * kept is the stager's at every step, its own floor (min_rows) choosing the passes, and
+         * the next step's first layers may go ahead into it as at any full plan. */
+        if (stage_keep_) {
+            const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
+            /* Prompt steps only, as stage_ring_at: not a decode step with many rows, not an encoder pass. */
+            const bool prompt = b->phase != RAD_PHASE_DECODE && !b->enc;
+            for (auto& r : ranks_) {
+                r->stager.set_ring(prompt && r->stager.enabled() ? r->stager.ring_full() : nullptr);
+                r->stager.set_next_prefill(more);
+            }
+        }
+        return RAD_OK;
+    }
     /* An encoder pass needs the full plan: its activations are sized by the pass, and a plugin
      * declares them small under shape_probe. */
     const int64_t need = b->enc ? INT64_MAX : std::max<int64_t>(

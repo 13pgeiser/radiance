@@ -790,7 +790,11 @@ to a power of two, at least 256, then each level 4x the one below, up to the ste
 into the bottom of the arena. While recent steps fit a smaller size, the top of the arena holds expert
 weights; the first larger step takes it back before it runs (an address change, not a copy). Startup
 prints what each size lends (`activation arena: lends ...`). A plugin opts in with
-`RadArchProbe::shape_probe_ok`; one that does not keeps its whole arena.
+`RadArchProbe::shape_probe_ok`; one that does not keeps its whole arena, and has no prefill
+staging region either (the qwen35moe models), so each prompt step reads a routed layer's pooled
+experts across the link inside its GEMMs. `RADIANCE_STAGE_KEEP=1` with
+`RADIANCE_STAGE_ROWS=512` (say) gives such a model the region anyway, kept for prompt steps of that
+many tokens or more and never lent back: decode holds that much less of the experts (§8).
 
 Related flags:
 
@@ -4245,6 +4249,7 @@ nothing changes. None changes what a step computes.
 |---|---|
 | `RADIANCE_FILL_INFLIGHT_MIB` | `N`: a busy step's fill of lent slots (§4.3) keeps at most N MiB of copies out, so a loan that frees a gigabyte at once (the arena lent again after a long prompt) fills over several steps instead of as one DMA list that decode's reads of pooled experts, a recall and the prefill stager queue behind. The loan fills that much later; an idle engine's fill is never held. The startup log says so (`mover: RADIANCE_FILL_INFLIGHT_MIB`) |
 | `RADIANCE_STAGE_ROWS` | `N` (default 0, never; 512 is the suggested value): the smallest prompt step below the full-size step for which the prefill stager copies each routed layer's pooled experts onto the card, while the arena lends nothing (§4.5). Copying all of a layer's pooled experts loses to reading them in place only where a step routes to few of them |
+| `RADIANCE_STAGE_KEEP` | `1`, together with `RADIANCE_STAGE_ROWS=N` (N > 0; the switch is inert without it): where the architecture plugin declares no smaller arena levels, size the prefill staging region anyway (two layers' share of the experts the card leaves off, out of the experts or the cache) and keep it for the stager: every prompt step of `RADIANCE_STAGE_ROWS` tokens or more (set it; 512 is suggested) copies a routed layer's pooled experts onto the card ahead of the layer instead of reading them across the link. Decode holds that much less of the experts; the receipt's `prefill staging` line says `kept for prompt steps` |
 
 **Tooling**
 

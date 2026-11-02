@@ -603,6 +603,9 @@ private:
      * no rank's arena lends anything (Engine::arena_step); RADIANCE_STAGE_ROWS, 0 (the default) for
      * never. */
     int64_t  stage_sub_rows_ = 0;
+    /* RADIANCE_STAGE_KEEP: where the plugin declares no smaller arena levels, the budget still
+     * sizes the stager's region, kept for it at every step (Engine::plan, arena_step). */
+    bool     stage_keep_ = false;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is

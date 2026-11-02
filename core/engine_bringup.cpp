@@ -1709,6 +1709,16 @@ int Engine::plan() {
      *
      * All inputs exist by now: declare() has run (buffer plan, KV groups), and every kernel init
      * has run, so code objects are resident and free VRAM is the steady-state reading. */
+
+    /* The prefill stager's switches, read before the budget sizes its region.
+     * RADIANCE_STAGE_ROWS: the smallest prompt step it arms for below the full plan while the
+     * arena lends nothing (stage_ring_at); 0 (never) unless set, 512 is the suggested value; also
+     * its floor in a region RADIANCE_STAGE_KEEP keeps where the plugin declares no smaller arena
+     * levels. */
+    if (const char* v = std::getenv("RADIANCE_STAGE_ROWS"); v && *v)
+        stage_sub_rows_ = std::max<int64_t>((int64_t)std::strtoll(v, nullptr, 10), 0);
+    if (const char* v = std::getenv("RADIANCE_STAGE_KEEP"); v && *v)
+        stage_keep_ = std::strtol(v, nullptr, 10) != 0 && stage_sub_rows_ > 0;
     {
         std::vector<VramFacts> facts;
         facts.reserve(ranks_.size());
@@ -1785,8 +1795,14 @@ int Engine::plan() {
             ngram_host = ngram_host || wf.ngram_host;
             /* The staging region is sized only where the arena lends its top: without smaller
              * levels nothing returns it to the slab at decode, and a deterministic plan moves
-             * nothing. */
-            if (!r->arena_levels.empty() && !cfg_.deterministic) f.expert_layer_max = wf.expert_layer_max;
+             * nothing. RADIANCE_STAGE_KEEP sizes it without levels too, kept for the stager at
+             * every step: prompt steps stage their pooled experts (qwen35moe's tiered profiles
+             * have no stager otherwise), and decode holds that much less of the experts. */
+            const bool keep = r->arena_levels.empty() && stage_keep_;
+            if ((!r->arena_levels.empty() || keep) && !cfg_.deterministic) {
+                f.expert_layer_max = wf.expert_layer_max;
+                f.stage_kept = keep;
+            }
             /* A throwaway manager: plan_groups is configure()'s pure-arithmetic half and touches no
              * memory, and the real pool does not exist yet. */
             KVManager probe;
@@ -3865,12 +3881,6 @@ int Engine::start() {
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
 
-    /* RADIANCE_STAGE_ROWS: the smallest prompt step the prefill stager arms for below the full
-     * plan while the arena lends nothing (stage_ring_at); 0 (never) unless set, 512 is the suggested
-     * value. */
-    if (const char* v = std::getenv("RADIANCE_STAGE_ROWS"); v && *v)
-        stage_sub_rows_ = std::max<int64_t>((int64_t)std::strtoll(v, nullptr, 10), 0);
-
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
@@ -3924,6 +3934,21 @@ int Engine::start() {
                                    "lends nothing (RADIANCE_STAGE_ROWS)",
                                    (long long)stage_sub_rows_).c_str()
                              : "");
+        } else if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && stage_keep_) {
+            /* RADIANCE_STAGE_KEEP: no level ever lends the region, so it is the stager's at
+             * every step, and a pass arms from RADIANCE_STAGE_ROWS tokens (Engine::arena_step). */
+            char* const base = (char*)r->ctx.arena_base();
+            RAD_TRY(r->stager.init(r->program, r->plan, &r->mover,
+                                   base + r->program.arena_stage_off, nullptr,
+                                   r->program.arena_stage_bytes, stage_sub_rows_));
+            if (r->stager.enabled() && r->index == 0)
+                RAD_INFO("prefill staging: RADIANCE_STAGE_KEEP keeps a %s ring at the top of the "
+                         "arena for it, never lent to the expert slab ('%s' declares no smaller "
+                         "arena levels); a step of %lld tokens or more copies the pooled experts "
+                         "of %zu routed layers onto the card up to %d layers ahead of the layers "
+                         "that read them", humanb(r->stager.ring_bytes()).c_str(),
+                         plugins_.arch_plugin.c_str(), (long long)stage_sub_rows_,
+                         r->stager.n_layers(), (int)PrefillStager::lead());
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;
          * such a unit has no other address). Routing-aware reads take this

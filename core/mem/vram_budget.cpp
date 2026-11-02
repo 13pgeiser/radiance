@@ -61,6 +61,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.statics    = std::max(b.statics, f.statics);
         b.expert_ceiling = std::max(b.expert_ceiling, f.experts);
         layer_max        = std::max(layer_max, f.expert_layer_max);
+        b.stage_kept     = b.stage_kept || f.stage_kept;
         /* The rank that needs most on the card sets the floor. */
         b.expert_floor = std::max(b.expert_floor, f.expert_floor);
         kv_one = std::max(kv_one, f.kv_one);
@@ -212,7 +213,8 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * (core/place/stager.h). It exists only for experts that do not fit, so it comes out of the
      * expert share (or, when the cache lends, the cache's). It sits at the top of the activation
      * arena, which steps smaller than the full plan lend back to the expert slab, so decode keeps
-     * the residency.
+     * the residency. Where the plugin declares no smaller levels, RADIANCE_STAGE_KEEP asks for it
+     * anyway (`stage_kept`), and then decode pays the residency for faster prompts.
      *
      * The share is what the slab alone leaves off, the most a step can see: KV and arena loans only
      * add residency. A layer larger than its share stages what fits and streams the rest. */
@@ -350,9 +352,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.stage > 0
             ? fmt("    prefill staging  %10s   out of the %s: two buffers of one layer's "
                   "non-resident experts,\n"
-                  "                                  at the arena's top and lent back to the "
-                  "slab while steps are small\n", humanb(b.stage).c_str(),
-                  stage_from_experts ? "experts" : "cache").c_str()
+                  "                                  at the arena's top and %s\n",
+                  humanb(b.stage).c_str(), stage_from_experts ? "experts" : "cache",
+                  b.stage_kept ? "kept for prompt steps (RADIANCE_STAGE_KEEP)"
+                               : "lent back to the slab while steps are small").c_str()
             : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
