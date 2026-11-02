@@ -7,6 +7,7 @@
 #undef NDEBUG   /* the checks below are assert()s: keep them in a Release build (CMAKE_BUILD_TYPE=Release sets NDEBUG) */
 
 #include "arch_fakes.h"
+#include "exl3i_encoding.h"
 
 /* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
@@ -270,7 +271,7 @@ void test_exl3i() {
                 assert(rec.d.dtype == RAD_U32 && rec.d.rank == 2 && rec.d.shape[0] == v3[i].rows / 16 &&
                        rec.d.shape[1] == exl3i_row_words(v3[i].cols, v3[i].m));
                 assert(rec.d.planes && !std::strcmp(rec.d.planes, "record"));
-                for (uint32_t j = 0; j < rec.d.n_row_parts; ++j) assert(rec.d.row_parts[j] * 16 == m.n_ff);
+                for (int j = 0; j < (int)rec.d.n_row_parts; ++j) assert(rec.d.row_parts[j] * 16 == m.n_ff);
                 assert(op.w.size() == (size_t)(v3[i].stacked ? 4 : 3));
             }
         }
