@@ -750,6 +750,8 @@ void KVManager::add_ref(size_t g, int32_t b) {
     auto& rc = refcount_[g][(size_t)b];
     if (rc == 1 && cached_[g][(size_t)b]) --cache_only_[g];
     ++rc;
+    /* An adoption or a cache insert: a hit can now reach further (admit_epoch). */
+    ++admit_epoch_;
 }
 
 /* Maintains held_hist_ (see kv.h). */
@@ -1294,6 +1296,7 @@ void KVManager::cache_reserved_block(int32_t g, int32_t b) {
     if (refcount_[(size_t)g][(size_t)b] <= 0) return;
     uint8_t& mark = cached_[(size_t)g][(size_t)b];
     if (!mark) { mark = 1; if (refcount_[(size_t)g][(size_t)b] == 1) ++cache_only_[(size_t)g]; }
+    ++admit_epoch_;   /* a restored entry: a hit can reach further */
 }
 
 /* Releasing a marked block releases the cache's reference, so the mark goes with it; other
@@ -1303,6 +1306,9 @@ void KVManager::release_block(int32_t g, int32_t b) {
     if (b < 0 || b >= (int32_t)refcount_[(size_t)g].size()) return;
     uint8_t& mark = cached_[(size_t)g][(size_t)b];
     if (mark && refcount_[(size_t)g][(size_t)b] > 1) mark = 0;
+    /* A hit that adopted this block now stops short of it, and the blocks past it are no longer
+     * adopted: a refused admission may fit with the shorter hit (admit_epoch). */
+    ++admit_epoch_;
     drop_block(g, b);
 }
 
@@ -1566,6 +1572,7 @@ int KVManager::alloc_checkpoint(int32_t* slot_out) {
 
 void KVManager::free_checkpoint(int32_t slot) {
     if (ck_store_) ck_store_->free(slot);
+    ++admit_epoch_;   /* a snapshot a hit resumed from is gone: it resumes lower, or nowhere */
 }
 
 bool KVManager::checkpoint_held(int32_t slot) const {

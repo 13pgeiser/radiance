@@ -112,10 +112,13 @@ struct FakeKV : IKVManager {
         total.assign(gs.size(), 0);
         state_free.assign(gs.size(), {});
         n_state_slots.assign(gs.size(), 0);
+        cached.assign(gs.size(), {});
+        epoch = 0;
         for (size_t i = 0; i < gs.size(); ++i) {
             if (geom.g[i].paged) {
                 total[i] = blocks_per_paged_group;
                 refcnt[i].assign((size_t)blocks_per_paged_group, 0);
+                cached[i].assign((size_t)blocks_per_paged_group, 0);
                 for (int64_t b = blocks_per_paged_group - 1; b >= 0; --b)
                     freelist[i].push_back((int32_t)b);
             } else {
@@ -125,9 +128,39 @@ struct FakeKV : IKVManager {
         }
     }
 
-    void retain(int32_t g, int32_t b) { ++refcnt[(size_t)g][(size_t)b]; }
+    void retain(int32_t g, int32_t b) { ++refcnt[(size_t)g][(size_t)b]; ++epoch; }
     void release(int32_t g, int32_t b) {
-        if (--refcnt[(size_t)g][(size_t)b] == 0) freelist[(size_t)g].push_back(b);
+        if (--refcnt[(size_t)g][(size_t)b] == 0) {
+            freelist[(size_t)g].push_back(b);
+            if (!cached.empty()) cached[(size_t)g][(size_t)b] = 0;
+        }
+    }
+
+    /* KVManager::admit_epoch and the counts it is read beside (IKVManager): a block the cache
+     * holds is marked (FakePC::seed), and an adoption, a cache insert or a cache release moves the
+     * epoch. `epoch_on` false reports none, which asks a refused request again every step: the
+     * reference the refusal record is checked against. */
+    bool epoch_on = true;
+    uint64_t epoch = 0;
+    std::vector<std::vector<uint8_t>> cached;     /* per group, per block: the cache holds it */
+    uint64_t admit_epoch() const override { return epoch_on ? epoch : kNoEpoch; }
+    int64_t cache_only_blocks(int32_t g) const override {
+        if (g < 0 || (size_t)g >= cached.size()) return 0;
+        int64_t n = 0;
+        for (size_t b = 0; b < cached[(size_t)g].size(); ++b)
+            n += cached[(size_t)g][b] && refcnt[(size_t)g][b] == 1;
+        return n;
+    }
+    int64_t free_states(int32_t g) const override {
+        return g >= 0 && (size_t)g < state_free.size() ? (int64_t)state_free[(size_t)g].size() : 0;
+    }
+    /* The cache takes a block (FakePC::seed) or gives its reference up (FakePC::evict). */
+    void cache_take(int32_t g, int32_t b) { cached[(size_t)g][(size_t)b] = 1; ++epoch; }
+    void cache_drop(int32_t g, int32_t b) {
+        /* As KVManager::release_block: a block a sequence still holds stops being the cache's. */
+        if (refcnt[(size_t)g][(size_t)b] > 1) cached[(size_t)g][(size_t)b] = 0;
+        ++epoch;
+        release(g, b);
     }
     int32_t grab(int32_t g) {
         int32_t b = freelist[(size_t)g].back();
@@ -427,7 +460,10 @@ struct FakePC : IPrefixCache {
         for (size_t i = 0; i < groups.size(); ++i) {
             int32_t g = groups[i];
             int64_t nb = n_tokens / kv->geom.g[(size_t)g].block_size;
-            for (int64_t b = 0; b < nb; ++b) seeded[i].push_back(kv->grab(g));
+            for (int64_t b = 0; b < nb; ++b) {
+                seeded[i].push_back(kv->grab(g));
+                kv->cache_take(g, seeded[i].back());
+            }
         }
     }
 
@@ -500,9 +536,16 @@ struct FakePC : IPrefixCache {
             took = std::min(took, have);
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
                 for (int64_t k = 0; k < took; ++k) {
-                    kv->release(groups[i], seeded[i].back());
+                    kv->cache_drop(groups[i], seeded[i].back());
                     seeded[i].pop_back();
                 }
+            /* A hit reaches no further than the blocks left, as the real cache's chain does. */
+            if (!seeded.empty() && !groups.empty()) {
+                const int64_t left =
+                    (int64_t)seeded[0].size() * kv->geom.g[(size_t)groups[0]].block_size;
+                if (attn > left) attn = (int32_t)left;
+                if (lin > attn) lin = 0;            /* the snapshot sat past the chain's end */
+            }
         }
         evict_grant -= took;
         evicted += took;

@@ -156,6 +156,18 @@ struct IKVManager {
     /* Whether the snapshot store still holds `slot`. The scheduler checks before building a
      * restore step, since a released slot may hold another session's state. */
     virtual bool checkpoint_held(int32_t slot) const = 0;
+
+    /* ---- what lets a refused admission stand (Scheduler::admit_one) ----
+     * Room for a waiting request is the free and lent blocks of every paged group, the blocks only
+     * the prefix cache holds (an eviction frees them), and every stateful group's free slots. A
+     * refusal holds while none of those grew and admit_epoch() has not moved: the epoch counts the
+     * events that change what a hit reaches without changing the counts (KVManager::admit_epoch).
+     * A manager that reports kNoEpoch keeps no epoch, and every refused request is asked again
+     * each step; one that reports an epoch must report the three counts truthfully. */
+    static constexpr uint64_t kNoEpoch = ~0ull;
+    virtual uint64_t admit_epoch() const { return kNoEpoch; }
+    virtual int64_t  cache_only_blocks(int32_t group) const { (void)group; return 0; }
+    virtual int64_t  free_states(int32_t group) const { (void)group; return 0; }
 };
 
 /* ------------------------------------------------------------------ the prefix cache */
@@ -388,6 +400,9 @@ struct KVBinding final : IKVManager {
         return m->take_table_changes(s, g);
     }
     bool checkpoint_held(int32_t slot) const override { return m->checkpoint_held(slot); }
+    uint64_t admit_epoch() const override { return m->admit_epoch(); }
+    int64_t  cache_only_blocks(int32_t g) const override { return m->cache_only_blocks(g); }
+    int64_t  free_states(int32_t g) const override { return m->free_states(g); }
 };
 
 /* Content keys for a request's media runs. Placeholder ids are identical for every picture, so

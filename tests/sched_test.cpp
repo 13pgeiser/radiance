@@ -205,7 +205,12 @@ struct Fixture {
     int start() {
         std::vector<BatchBuilder::RankIO> rio;
         rio.push_back({ 0, nullptr, &prog });
-        return sch.init(prog, cfg, &kv, &pc, rio);
+        const int st = sch.init(prog, cfg, &kv, &pc, rio);
+        /* A kept KV refusal expires after kRefusalRetryUs of wall time. The cases that count how
+         * often a refused request is asked take it never to expire, so a loaded machine that
+         * stalls one for a quarter second cannot fail it; the case about the bound sets its own. */
+        sch.set_refusal_retry_us(INT64_C(1) << 40);
+        return st;
     }
 
     const int32_t* derived(const char* name) const {
@@ -1191,6 +1196,188 @@ TEST(admission_refuses_when_the_kv_pool_is_short) {
     CHECK_EQ(m.admitted, 2);
 }
 
+/* A request the pool refused is not asked again while nothing could change the answer: its
+ * restore, its lookup over the prompt and the eviction walk ran once (Scheduler::KVRefusal). It is
+ * asked again when the cache gains an entry (the epoch), and admitted the step the room it needs
+ * comes back, the same step as a scheduler asking every step admits it. */
+namespace {
+struct RefusedRun { int64_t lookups_waiting = 0, lookups_after_seed = 0; int admitted_at = -1; };
+RefusedRun refused_head(bool epoch_on) {
+    RefusedRun out;
+    Fixture f;
+    f.build(/*blocks=*/24, /*states=*/64);
+    f.kv.epoch_on = epoch_on;
+    CHECK_OK(f.start());
+    (void)f.submit(160, 30);                        /* 10 blocks; ends after 30 tokens */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t b = f.submit(240, 8);            /* 15 blocks, of the 13 beside the first */
+    for (int k = 1; k < 64 && out.admitted_at < 0; ++k) {
+        const int64_t before = f.pc.lookups;
+        if (k == 12) f.pc.seed(16);                 /* the cache takes an entry */
+        const bool stepped = f.sch.step() != nullptr;
+        CHECK(stepped);
+        if (!stepped) break;
+        const int64_t asked = f.pc.lookups - before;
+        if (k >= 2 && k < 12) out.lookups_waiting += asked;
+        if (k == 12) out.lookups_after_seed = asked;
+        if (f.sch.find(b)->state == ReqState::Running) out.admitted_at = k;
+        f.commit_plain();
+    }
+    return out;
+}
+}  /* namespace */
+
+TEST(a_refused_head_is_asked_again_only_once_its_answer_could_change) {
+    const RefusedRun kept = refused_head(true), asked = refused_head(false);
+    CHECK_EQ(kept.lookups_waiting, 0);              /* ten steps of the first decoding beside it */
+    CHECK_EQ(asked.lookups_waiting, 10);
+    CHECK_EQ(kept.lookups_after_seed, 1);           /* a cache insert could lengthen its hit */
+    CHECK(kept.admitted_at > 12);                   /* the first request's end gives the room */
+    CHECK_EQ(kept.admitted_at, asked.admitted_at);
+}
+
+/* The record is a cache, so it expires: a refused request is asked again after kRefusalRetryUs
+ * even when nothing moved, which keeps what an attempt refreshes (its chain's place in the LRU, the
+ * idle clock retention and the TTL read) no staler than that. The bound is set short here, so the
+ * case does not sleep a quarter second; the others never let it pass (Fixture::start). */
+TEST(a_kept_refusal_is_asked_again_after_its_retry_bound) {
+    Fixture f;
+    f.build(/*blocks=*/24, /*states=*/64);
+    CHECK_OK(f.start());
+    (void)f.submit(160, 30);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    (void)f.submit(240, 8);
+    REQUIRE(f.sch.step() != nullptr);               /* refused, asked once */
+    f.commit_plain();
+    const int64_t before = f.pc.lookups;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.pc.lookups, before);                 /* standing */
+    f.sch.set_refusal_retry_us(20000);
+    usleep(30000);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.pc.lookups, before + 1);             /* the bound passed */
+    CHECK(Scheduler::kRefusalRetryUs <= 250000);    /* the real one: a quarter of the shortest TTL */
+}
+
+/* Room can come back with nothing the scheduler does: an elastic pool's live mark rising, the
+ * expert slab returning blocks it was lent. The record counts room before it answers
+ * (refusal_room), so the refused request is asked at the next step and admitted then, as a
+ * scheduler asking every step admits it. Here twelve blocks out on loan come back while the
+ * request waits. */
+namespace {
+int admitted_after_a_loan(bool epoch_on) {
+    Fixture f;
+    f.build(/*blocks=*/32, /*states=*/64);
+    f.kv.epoch_on = epoch_on;
+    CHECK_OK(f.start());
+    std::vector<int32_t> lent;
+    for (int i = 0; i < 12; ++i) lent.push_back(f.kv.grab(0));
+    (void)f.submit(160, 30);                        /* 11 blocks once it decodes */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t b = f.submit(240, 8);            /* 15 blocks, of the 9 left */
+    for (int k = 1; k < 32; ++k) {
+        if (k == 6)
+            for (int32_t blk : lent) f.kv.release(0, blk);
+        const bool stepped = f.sch.step() != nullptr;
+        CHECK(stepped);
+        if (!stepped) return -1;
+        if (f.sch.find(b)->state == ReqState::Running) return k;
+        f.commit_plain();
+    }
+    return -1;
+}
+}  /* namespace */
+
+TEST(a_kept_refusal_is_asked_again_when_room_comes_back_unasked) {
+    CHECK_EQ(admitted_after_a_loan(false), 6);
+    CHECK_EQ(admitted_after_a_loan(true), 6);
+}
+
+/* A prefill commits a snapshot every interval, and a snapshot can give a waiting request a deeper
+ * hit only where it lies on that request's own chain (Scheduler::on_refused_chain). So a refused
+ * request is not asked again for another conversation's snapshots while that one prefills, and is
+ * asked again for each one inside its own prompt that a conversation sharing its tokens commits.
+ * Either way it is admitted the step a scheduler asking every step admits it. Here the waiting
+ * request is an embedding input (whole or not at all), so it waits beside a prompt prefilled one
+ * 64-token interval a step. */
+namespace {
+struct ChainRun { int64_t lookups = 0; int windows = 0, admitted_at = -1; };
+ChainRun refused_beside_a_prefill(bool epoch_on, bool shared) {
+    ChainRun out;
+    Fixture f;
+    f.build(/*blocks=*/90, /*states=*/64, /*max_tok=*/2048);
+    f.cfg.checkpoint_interval = 64;
+    f.kv.epoch_on = epoch_on;
+    CHECK_OK(f.start());
+    (void)f.submit(1400, 2);                        /* 88 blocks, 64 tokens a step */
+    uint64_t b = 0;
+    for (int k = 0; k < 64 && out.admitted_at < 0; ++k) {
+        if (k == 8) {
+            /* 64 blocks, more than the 54 left beside the first's next chunk. */
+            auto r = f.request(1024, 1);
+            r->embed = true;
+            if (!shared)
+                for (int32_t& t : r->prompt) t += 5000;
+            b = f.add(std::move(r));
+            CHECK(b != 0);
+            if (!b) return out;
+        }
+        const int64_t before = f.pc.lookups;
+        const bool stepped = f.sch.step() != nullptr;
+        CHECK(stepped);
+        if (!stepped) break;
+        /* From the first refusal until the first request's prompt is placed: its room only falls
+         * and its chunks commit a snapshot each, seven of them (576 to 960) below 1024. */
+        if (k > 8 && k < 22) {
+            out.lookups += f.pc.lookups - before;
+            ++out.windows;
+        }
+        if (b && f.sch.find(b) && f.sch.find(b)->state != ReqState::Waiting) out.admitted_at = k;
+        f.commit_plain();
+    }
+    return out;
+}
+}  /* namespace */
+
+TEST(a_kept_refusal_stands_through_another_conversations_snapshots) {
+    const ChainRun other = refused_beside_a_prefill(true, false);
+    const ChainRun same = refused_beside_a_prefill(true, true);
+    CHECK_EQ(other.windows, 13);
+    CHECK_EQ(other.lookups, 0);                     /* another chain: never asked again */
+    CHECK_EQ(same.lookups, 7);                      /* each snapshot inside its own prompt */
+    CHECK(other.admitted_at > 21);
+    CHECK_EQ(other.admitted_at, refused_beside_a_prefill(false, false).admitted_at);
+    CHECK_EQ(same.admitted_at, refused_beside_a_prefill(false, true).admitted_at);
+    const ChainRun asked = refused_beside_a_prefill(false, false);
+    CHECK_EQ(asked.lookups, asked.windows);         /* asking every step: once a step */
+}
+
+/* With two prefix-cached groups a block only the cache holds need not be one an eviction frees
+ * (an entry is evictable only once its blocks in every group are), so no refusal is kept and the
+ * refused request is asked every step, as before the record. */
+TEST(no_refusal_is_kept_over_two_cached_groups) {
+    Fixture f;
+    f.build(/*blocks=*/24, /*states=*/64, 512, 4096, /*windowed=*/true);
+    CHECK_OK(f.start());
+    REQUIRE_EQ(f.pc.groups.size(), 2u);
+    (void)f.submit(160, 30);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    (void)f.submit(240, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const int64_t before = f.pc.lookups;
+    for (int k = 0; k < 4; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    CHECK_EQ(f.pc.lookups, before + 4);
+}
+
 /* An observer reads the copy the engine thread published, never the live state, so what it sees
  * changes only at a publication, and a publication carries exactly what the live readers say. */
 TEST(observers_read_what_the_engine_thread_published) {
@@ -1403,10 +1590,13 @@ TEST(a_hit_resuming_far_below_its_blocks_is_counted_as_cut) {
 }
 
 /* A restore that came back cut is counted once, by the admission it served: a request refused
- * and asked again restores again, and only the attempt that admits it counts. */
+ * and asked again restores again, and only the attempt that admits it counts. A manager with no
+ * epoch, so the refused request is asked every step (Scheduler::KVRefusal keeps the refusal while
+ * nothing changes, as here). */
 TEST(a_cut_restore_is_counted_once_per_admission) {
     Fixture f;
     f.build(/*blocks=*/12, /*states=*/64);
+    f.kv.epoch_on = false;
     CHECK_OK(f.start());
     f.pc.restore_result = RestoreResult::Cut;
 
@@ -7372,4 +7562,93 @@ TEST(without_a_span_the_scheduler_plans_and_stages_the_pinned_steps) {
         CHECK(n > 20);
         CHECK_EQ(h, c.want);
     }
+}
+
+/* ================================================================== a kept refusal, end to end */
+namespace {
+/* A workload whose pool is far too small: requests queue behind refused heads, decoders verify
+ * drafts and roll rejected ones back, sequences are preempted and re-admitted, one is cancelled
+ * while it waits, and (with `hit`) every prompt hits a seeded cache entry the pool can evict,
+ * resuming from a snapshot on a hybrid trunk. Every step fingerprinted (StepFp). */
+struct RefusalTrace {
+    uint64_t fp = 0;
+    int64_t  lookups = 0;
+    int      steps = 0;
+    std::vector<int> states;
+    std::vector<size_t> outputs;
+};
+RefusalTrace refusal_trace(bool epoch_on, bool linear, bool hit) {
+    RefusalTrace t;
+    Fixture f;
+    f.build(/*blocks=*/40, /*states=*/64, /*max_tok=*/256, /*max_ctx=*/4096, false, linear);
+    f.cfg.n_spec = 4;
+    f.cfg.max_seqs = 8;
+    f.kv.epoch_on = epoch_on;
+    CHECK_OK(f.start());
+    if (hit) {
+        f.pc.seed(64);
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 1 << 20;
+        if (linear) { f.pc.lin = 64; f.pc.src = 0; }
+    }
+    struct Arrival { int at, n_prompt, max_tokens, priority; };
+    const Arrival arrivals[] = { { 0, 200, 40, 0 }, { 0, 150, 60, 0 }, { 2, 300, 20, 0 },
+                                 { 3, 120, 80, 1 }, { 5, 260, 30, 0 }, { 8, 90, 50, 0 },
+                                 { 13, 310, 25, 2 }, { 21, 180, 45, 0 }, { 34, 220, 15, 0 } };
+    std::vector<uint64_t> ids;
+    uint32_t rng = 777;
+    StepFp fp;
+    for (int k = 0; k < 600; ++k) {
+        for (const Arrival& a : arrivals)
+            if (a.at == k) ids.push_back(f.submit(a.n_prompt, a.max_tokens, a.priority));
+        if (k == 40 && ids.size() > 7 && f.sch.find(ids[7]) &&
+            f.sch.find(ids[7])->state != ReqState::Running)
+            (void)f.sch.cancel(ids[7]);
+        for (uint64_t id : ids) {
+            const int32_t d[4] = { 31, 32, 33, 34 };
+            (void)f.sch.set_draft(id, d, 4);
+        }
+        const RadBatch* b = f.sch.step();
+        if (!b) {
+            if (k > 60) break;
+            continue;
+        }
+        fp.step(f.sch.plan(), *b);
+        ++t.steps;
+        CHECK_OK(f.commit(5, 0, [&](const StepEntry& e) { return random_accept(rng, e); }));
+    }
+    t.fp = fp.h;
+    t.lookups = f.pc.lookups;
+    for (uint64_t id : ids) {
+        const Request* r = f.sch.find(id);
+        t.states.push_back(r ? (int)r->state : -1);
+        t.outputs.push_back(r ? r->output.size() : 0);
+    }
+    return t;
+}
+}  /* namespace */
+
+/* The kept refusal decides admission exactly as asking every step does (Scheduler::KVRefusal):
+ * every step of a workload that keeps refused heads waiting, on a full-attention and a hybrid
+ * trunk, cold and with hits, plans and stages the same batch with the record as without it, and
+ * every request ends the same. The record did its work: fewer lookups. */
+TEST(a_kept_refusal_admits_exactly_as_asking_every_step_does) {
+    for (const bool linear : { false, true })
+        for (const bool hit : { false, true }) {
+            const RefusalTrace kept = refusal_trace(true, linear, hit);
+            const RefusalTrace asked = refusal_trace(false, linear, hit);
+            const bool same = kept.fp == asked.fp && kept.steps == asked.steps &&
+                              kept.states == asked.states && kept.outputs == asked.outputs;
+            if (!same || !(kept.lookups < asked.lookups))
+                fprintf(stderr, "    linear %d hit %d: %d steps %016llx, %lld lookups kept; "
+                        "%d steps %016llx, %lld lookups asked\n", (int)linear, (int)hit, kept.steps,
+                        (unsigned long long)kept.fp, (long long)kept.lookups, asked.steps,
+                        (unsigned long long)asked.fp, (long long)asked.lookups);
+            CHECK(same);
+            CHECK(kept.steps > 40);
+            CHECK(kept.lookups < asked.lookups);
+            int finished = 0;
+            for (int s : kept.states) finished += s == (int)ReqState::Finished;
+            CHECK(finished >= 6);
+        }
 }

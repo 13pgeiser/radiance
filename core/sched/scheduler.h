@@ -459,6 +459,14 @@ public:
      * or the interval where that is lower. A prompt reaches it at kWindowSnapshotMin +
      * max(quantum, 16) tokens: 528 at a quantum of 16. */
     static constexpr int64_t kWindowSnapshotMin = 512;
+    /* The longest a refused request goes unasked while nothing changes (KVRefusal): far below
+     * the shortest --prefix-cache-ttl (a second), and a few times a second is noise beside the
+     * steps. */
+    static constexpr int64_t kRefusalRetryUs = 250000;
+    /* Visible for tests: the bound a scheduler holds a refusal to (kRefusalRetryUs unless set). A
+     * test that counts how often a refused request is asked must not depend on how long a loaded
+     * machine stalls it, and one that wants the bound to pass need not sleep a quarter second. */
+    void    set_refusal_retry_us(int64_t us) { refusal_retry_us_ = us; }
     /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
      * token budget, and the checkpoint position it will land on (-1 for none). `keep_at` is the
      * request's own checkpoint (Request::checkpoint_at), 0 for none. */
@@ -811,6 +819,50 @@ private:
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
     int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0);
+
+    /* ---- a KV refusal that still stands
+     *
+     * A request the pool refuses waits at the queue's head, and admit_one would ask it again every
+     * step: its restore, its lookup over the whole prompt (two hashes a token) and an eviction walk
+     * over the cache, each time to the same answer, on a step path whose host time is card idle.
+     * So the refusal is kept, for the one request the walk stopped at, while nothing that could
+     * change the answer has happened: no paged group gained room (free, lent or only the cache's)
+     * and no stateful group a free slot (refusal_room), IKVManager::admit_epoch did not move (an
+     * adoption, a cache insert or release, a snapshot slot given back), pc_epoch_ did not (every
+     * call this scheduler makes that changes what a hit finds: an insert, a lookup, a snapshot
+     * committed on the refused request's chain, on_refused_chain), and the chunk the step would
+     * ask for reaches as far as the refused one (the budget can shrink it). The answer is then the
+     * refusal admit_one would compute, so admission is decided exactly as without the record. It
+     * is also asked again after kRefusalRetryUs: an attempt refreshes its chain's LRU place and
+     * idle clock as a side effect, which retention, eviction order and the TTL read, and the
+     * bound keeps them at most that stale.
+     *
+     * Kept only where the counts describe room exactly: a manager with an epoch, and at most one
+     * prefix-cached group, where a block only the cache holds is a block an eviction frees (with
+     * several, an entry is evictable only once its blocks in every group are). */
+    struct KVRefusal {
+        uint64_t id = 0;              /* the refused request; 0 for none */
+        int32_t  slot = -1;
+        uint64_t kv_epoch = 0;        /* IKVManager::admit_epoch, after the attempt */
+        uint64_t pc_epoch = 0;        /* pc_epoch_, after the attempt */
+        int64_t  resume = 0;          /* where the refused chunk began: the hit the attempt found */
+        int64_t  upto = 0;            /* where it ended */
+        int64_t  at_us = 0;
+        std::vector<int64_t> room;    /* refusal_room(g) after the attempt, by KV group */
+    };
+    KVRefusal refusal_;
+    int64_t   refusal_retry_us_ = kRefusalRetryUs;
+    bool      refusal_kept_ = false;  /* the conditions above hold for this deployment */
+    uint64_t  pc_epoch_ = 0;
+    /* A paged group's free, lent and cache-only blocks; a stateful group's free slots. */
+    int64_t refusal_room(int32_t g) const;
+    /* The refusal admit_one would return for `s` at this budget, reserve and sharing, when the
+     * record says it stands; 0 when the request must be asked. */
+    int     kv_refusal(const SchedReq& s, int64_t budget, int64_t reserve, bool shared) const;
+    /* Every call that changes the prefix cache's contents moves the epoch. */
+    void    pc_moved() { ++pc_epoch_; }
+    /* Whether a snapshot of `r` at `pos` can be on the refused request's chain (commit()). */
+    bool    on_refused_chain(const Request& r, int64_t pos) const;
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;

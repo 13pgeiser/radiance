@@ -299,6 +299,16 @@ public:
      * refcount drops the prefix cache cannot see, so a change tells it a block it saw shared may
      * no longer be. */
     uint64_t seq_frees() const { return seq_frees_; }
+    /* Bumped by every event after which an admission the pool refused could succeed while the
+     * counts that describe room stay where they were: a block gaining a reference (an adoption,
+     * a cache insert, a fork), the prefix cache taking a restored block or giving one up (an
+     * eviction, a trim, an expiry), and a checkpoint slot given back (a snapshot a hit resumed
+     * from, retired). A block or state slot going back to its free list needs no bump, since
+     * free_blocks(), cache_only_blocks() and free_states() show it, and a grab only takes room; a
+     * slot allocated holds nothing a lookup can find until the prefix cache commits it, which the
+     * scheduler counts itself. Scheduler::admit_one keeps a refusal while this and those counts
+     * stand (IKVManager). */
+    uint64_t admit_epoch() const { return admit_epoch_; }
 
     /* Grow the sequence's mapping to cover `n_tokens` in every group. Unshares a shared partial
      * block first (copy-on-write) and appends the copy request to the pending list.
@@ -726,6 +736,7 @@ private:
     Pool*    pool_ = nullptr;
     int64_t  loan_ = 0;                     /* tokens lent from the top of every lendable group */
     uint64_t seq_frees_ = 0;
+    uint64_t admit_epoch_ = 0;              /* admit_epoch() */
     std::function<int(int64_t)> reclaim_;
     std::vector<int64_t>  live_;            /* per group: blocks the cache may hand out */
     std::vector<int64_t>  free_usable_;     /* per group: free ids below live_ */

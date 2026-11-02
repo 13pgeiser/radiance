@@ -5301,6 +5301,43 @@ TEST(the_cache_only_count_follows_a_drop_and_a_restore) {
     CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
 }
 
+/* The admission epoch moves exactly where a refused admission could now succeed although the room
+ * counts (free and lent blocks, blocks only the cache holds, free state slots) did not grow: a
+ * block gaining a reference (a cache insert, an adoption), the cache giving one up, a snapshot slot
+ * given back. A grab, a free, a rollback, a preemption and a slot allocated leave it: the counts
+ * show what they did, or nothing can find it yet. Scheduler::admit_one keeps a refusal on exactly
+ * this (KVRefusal). */
+TEST(the_admission_epoch_moves_where_the_room_counts_cannot_show_it) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true));
+    auto moved = [&](const std::function<void()>& fn) {
+        const uint64_t e = f.kv.admit_epoch();
+        fn();
+        return f.kv.admit_epoch() != e;
+    };
+    const auto prompt = tok_run(4400, 64);
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK(!moved([&] { CHECK_OK(f.kv.ensure(1, 64)); }));
+    std::vector<std::vector<int32_t>> bt{ f.kv.block_table(1, G_FULL) };
+    CHECK(moved([&] { CHECK_OK(f.pc.insert(1, prompt, {}, bt, 64)); }));
+    CHECK(!moved([&] { f.kv.free_sequence(1); }));
+    std::vector<std::vector<int32_t>> found;
+    const CacheHit h = f.pc.lookup(prompt, {}, &found);
+    REQUIRE(h.n_attn_tokens == 48);                  /* one token is left to compute */
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK(moved([&] { CHECK_OK(f.kv.adopt(2, G_FULL, found[0], h.n_attn_tokens)); }));
+    CHECK(!moved([&] { CHECK_OK(f.kv.ensure(2, 80)); }));
+    CHECK(!moved([&] { CHECK_OK(f.kv.rollback(2, 50)); }));
+    CHECK(!moved([&] { CHECK_OK(f.kv.preempt(2)); }));
+    CHECK(moved([&] { CHECK(f.pc.evict_lru(1) == 1); }));
+    /* A slot allocated is found by no lookup until the cache commits it; one given back may have
+     * been the snapshot a hit resumed from. */
+    int32_t slot = -1;
+    CHECK(!moved([&] { CHECK_OK(f.kv.alloc_checkpoint(&slot)); }));
+    CHECK(moved([&] { f.kv.free_checkpoint(slot); }));
+    f.kv.free_sequence(2);
+}
+
 /* ================================================================== the tier names
  *
  * People and scrapers read these on the sessions view, so names are stable and distinct. "?"
@@ -7405,6 +7442,14 @@ static bool kv_agree(IKVManager& real, IKVManager& fake, const std::vector<uint6
         differ("held_blocks", real.held_blocks(G_FULL), fake.held_blocks(0));
     if (real.total_blocks(G_FULL) != fake.total_blocks(0))
         differ("total_blocks", real.total_blocks(G_FULL), fake.total_blocks(0));
+    /* What a kept admission refusal compares (Scheduler::KVRefusal). */
+    if (real.available_blocks(G_FULL) != fake.available_blocks(0))
+        differ("available_blocks", real.available_blocks(G_FULL), fake.available_blocks(0));
+    if (real.cache_only_blocks(G_FULL) != fake.cache_only_blocks(0))
+        differ("cache_only_blocks", real.cache_only_blocks(G_FULL), fake.cache_only_blocks(0));
+    for (int32_t g : { (int32_t)G_GDN, (int32_t)G_CV })
+        if (real.free_states(g) != fake.free_states(g - 1))
+            differ("free_states", real.free_states(g), fake.free_states(g - 1));
     for (uint64_t id : ids) {
         if (real.has_sequence(id) != fake.has_sequence(id))
             differ("has_sequence", real.has_sequence(id), fake.has_sequence(id));
@@ -7435,10 +7480,17 @@ TEST(the_schedulers_fake_kv_manager_answers_as_the_real_one) {
     std::vector<uint64_t> ids;
     bool ok = true;
     auto both = [&](const char* step, const std::function<int(IKVManager&, int32_t)>& call) {
+        const uint64_t ea = real.admit_epoch(), eb = fake.admit_epoch();
         const int a = call(real, 0), b = call(fake, -1);
         if (a != b) {
             fprintf(stderr, "    %s: KVManager returned %s and FakeKV %s\n", step, rad_strerror(a),
                     rad_strerror(b));
+            ok = false;
+        }
+        /* The epoch moves on the same calls in both (an adoption, here). */
+        if ((real.admit_epoch() != ea) != (fake.admit_epoch() != eb)) {
+            fprintf(stderr, "    %s: the admission epoch moved in %s only\n", step,
+                    real.admit_epoch() != ea ? "KVManager" : "FakeKV");
             ok = false;
         }
         ok = kv_agree(real, fake, ids, step) && ok;
@@ -7482,6 +7534,226 @@ TEST(the_schedulers_fake_kv_manager_answers_as_the_real_one) {
         both("free", [&](IKVManager& m, int32_t) { m.free_sequence(id); return 0; });
     CHECK(ok);
     CHECK_EQ(real.free_blocks(G_FULL), total);
+}
+
+/* ================================================================== the refusal on the real cache
+ *
+ * Scheduler::KVRefusal answers a request the pool refused again without asking the cache while
+ * the KV manager's admission epoch, the scheduler's own cache epoch and the room counts stand. Its
+ * argument leans on what KVManager and PrefixCache do: which events move the epoch, what an
+ * eviction can free, which snapshots a lookup finds. So it is held to them here: a run of
+ * conversations under KV pressure -- turns that hit the turn before, a hybrid trunk resuming from
+ * snapshots in a store too small to keep them all, drafts rejected and rolled back, requests
+ * refused at the queue's head, preemption -- plans the same steps over the same block tables with
+ * the record as with a manager that keeps no epoch, under which every refused request is asked
+ * again each step as before the record. */
+namespace {
+/* KVBinding calls admit_epoch by name, so hiding it is enough. */
+struct EpochlessKV : KVManager {
+    uint64_t admit_epoch() const { return IKVManager::kNoEpoch; }
+};
+
+struct CacheTrace {
+    bool     ok = false;
+    uint64_t fp = 1469598103934665603ull;
+    int      steps = 0, refused = 0;
+    int64_t  lookups = 0, ckpt_hits = 0, block_hits = 0, preemptions = 0;
+    std::vector<int>    states;
+    std::vector<size_t> outputs;
+    void mix(int64_t v) {
+        for (int k = 0; k < 8; ++k) {
+            fp ^= (uint64_t)((v >> (8 * k)) & 0xff);
+            fp *= 1099511628211ull;
+        }
+    }
+};
+
+template <class KV>
+CacheTrace kept_refusal_trace() {
+    CacheTrace t;
+    Config cfg = small_config();
+    cfg.max_tok = 256;
+    cfg.max_ctx = 4096;
+    cfg.max_seqs = 8;
+    cfg.n_spec = 4;
+    cfg.prefix_exact = false;            /* a hit resumes at any snapshot or block */
+    cfg.checkpoint_slots = 6;            /* fewer than the sessions want: retention and LRU run */
+    std::vector<KVGroupInfo> groups = hybrid_conv_groups();
+    groups[G_FULL].decl.head_dim = 64;   /* 16 KiB a block: a pool of a few dozen */
+
+    Program prog;
+    prog.kv_groups = groups;
+    prog.meta.n_vocab = 65536;
+    prog.meta.n_ctx_train = 4096;
+    prog.meta.n_layers = 7;
+    ChunkGeometry geo;
+    Pools pools;
+    HostArena ck;
+    KV kv;
+    PrefixCache pc;
+    if (chunk_geometry_resolve(prog, cfg, &geo) < 0 || configure_pools(pools, cfg) < 0 ||
+        kv.configure(groups, cfg, pools.kv()) < 0 || kv.checkpoint_bytes() <= 0 ||
+        ck.open(kv.checkpoint_bytes(), kv.checkpoint_bytes() * cfg.checkpoint_slots) < 0)
+        return t;
+    kv.set_checkpoint_store(&ck, 0);
+    if (pc.configure(cfg, &kv, geo.checkpoint_interval) < 0) return t;
+    KVBinding<KV> kvb(&kv);
+    PCBinding<PrefixCache> pcb(&pc);
+    RadStream st = nullptr;
+    if (rad_stream_create(&st, 0) < 0) return t;
+    Scheduler sch;
+    {
+        std::vector<BatchBuilder::RankIO> rio(1);
+        rio[0].device = 0;
+        rio[0].stream = st;
+        rio[0].prog = &prog;
+        if (sch.init(prog, cfg, &kvb, &pcb, rio, &geo) < 0) { rad_stream_destroy(st); return t; }
+    }
+
+    /* Three conversations' heads, each request one of them and its own text; a finished request
+     * comes back as its conversation's next turn (prompt ++ reply ++ a new message) two steps
+     * later, three turns deep. */
+    struct Due { int at; std::vector<int32_t> prompt; int max_tokens, turn; };
+    std::vector<Due> due;
+    static const int kAt[12] = { 0, 0, 1, 2, 4, 6, 9, 12, 15, 20, 26, 33 };
+    for (int n = 0; n < 12; ++n) {
+        Due d;
+        d.at = kAt[n];
+        for (int i = 0; i < 96; ++i) d.prompt.push_back(1000 + 300 * (n % 3) + i);
+        for (int i = 0; i < 40 + 37 * (n % 4); ++i) d.prompt.push_back(5000 + 97 * n + i);
+        d.max_tokens = 12 + 9 * (n % 4);
+        d.turn = 0;
+        due.push_back(std::move(d));
+    }
+    std::vector<uint64_t> ids;
+    std::vector<int> turn_of;
+    std::set<uint64_t> followed;
+    uint64_t next_id = 1;
+    uint32_t rng = 4242;
+    std::vector<int32_t> acc, tok;
+    std::vector<uint8_t> eos;
+    for (int k = 0; k < 900; ++k) {
+        for (size_t i = 0; i < due.size(); ++i) {
+            if (due[i].at != k) continue;
+            auto r = std::make_unique<Request>();
+            r->id = next_id++;
+            r->prompt = due[i].prompt;
+            r->max_tokens = due[i].max_tokens;
+            ids.push_back(r->id);
+            turn_of.push_back(due[i].turn);
+            if (sch.add(std::move(r)) < 0) { rad_stream_destroy(st); return t; }
+        }
+        if (k == 30) {                   /* the newest waiting request hangs up */
+            uint64_t q[64];
+            const int n = sch.queue_snapshot(q, 64);
+            if (n > 0) (void)sch.cancel(q[n - 1]);
+        }
+        for (uint64_t id : ids) {
+            const int32_t d[4] = { 31, 32, 33, 34 };
+            (void)sch.set_draft(id, d, 4);
+        }
+        const RadBatch* b = sch.step();
+        if (!b) {
+            bool live = false;
+            for (const Due& d : due) live = live || d.at > k;
+            for (uint64_t id : ids) {
+                const Request* r = sch.find(id);
+                live = live || (r && (r->state == ReqState::Running ||
+                                      r->state == ReqState::Waiting ||
+                                      r->state == ReqState::Preempted));
+            }
+            if (!live) break;
+            continue;
+        }
+        ++t.steps;
+        /* The step: each entry's shape, its snapshot traffic and its block table, and the queue
+         * the admission walk left. */
+        const StepPlan& p = sch.plan();
+        t.mix((int64_t)p.e.size());
+        for (const StepEntry& e : p.e) {
+            t.mix((int64_t)e.seq); t.mix(e.n_tokens); t.mix(e.ctx_len); t.mix(e.n_spec);
+            t.mix(e.is_prefill); t.mix(e.produces_token); t.mix(e.ckpt_tok); t.mix(e.ckpt_slot);
+            t.mix(e.ckpt_restore);
+            for (int32_t blk : kv.block_table(e.seq, G_FULL)) t.mix(blk);
+            t.mix(kv.state_slot(e.seq, G_GDN));
+        }
+        {
+            uint64_t q[64];
+            const int n = sch.queue_snapshot(q, 64);
+            t.mix(n);
+            for (int i = 0; i < n; ++i) t.mix((int64_t)q[i]);
+        }
+        acc.assign(p.e.size(), 0);
+        tok.assign(p.e.size(), 7);
+        eos.assign(p.e.size(), 0);
+        for (size_t i = 0; i < p.e.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const StepEntry& e = p.e[i];
+            acc[i] = e.n_spec > 0 ? (int32_t)((rng >> 16) % (uint32_t)(e.n_spec + 1)) : 0;
+            tok[i] = 7 + (int32_t)(e.seq % 5);
+        }
+        Scheduler::StepResult res;
+        res.n_seq = (int)p.e.size();
+        res.n_accepted = acc.data();
+        res.token = tok.data();
+        res.eos = eos.data();
+        if (sch.commit(res) < 0) { rad_stream_destroy(st); return t; }
+        (void)rad_stream_sync(st);
+        /* A finished turn comes back as the next. */
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const Request* r = sch.find(ids[i]);
+            if (!r || r->state != ReqState::Finished || followed.count(ids[i]) || turn_of[i] >= 2)
+                continue;
+            followed.insert(ids[i]);
+            Due d;
+            d.at = k + 2;
+            d.prompt = r->prompt;
+            d.prompt.insert(d.prompt.end(), r->output.begin(), r->output.end());
+            for (int j = 0; j < 30; ++j) d.prompt.push_back(20000 + 31 * (int32_t)ids[i] + j);
+            d.max_tokens = 10 + (int)(ids[i] % 3) * 7;
+            d.turn = turn_of[i] + 1;
+            due.push_back(std::move(d));
+        }
+    }
+    const SchedMetrics m = sch.metrics();
+    t.preemptions = m.preemptions;
+    t.lookups = pc.stats().lookups;
+    t.ckpt_hits = pc.stats().ckpt_hits;
+    t.block_hits = pc.stats().block_hits;
+    for (uint64_t id : ids) {
+        const Request* r = sch.find(id);
+        t.states.push_back(r ? (int)r->state : -1);
+        t.outputs.push_back(r ? r->output.size() : 0);
+    }
+    sch.fini();
+    rad_stream_destroy(st);
+    t.ok = true;
+    return t;
+}
+}  /* namespace */
+
+TEST(the_kept_refusal_plans_as_asking_every_step_does_on_the_real_cache) {
+    const CacheTrace kept = kept_refusal_trace<KVManager>();
+    const CacheTrace asked = kept_refusal_trace<EpochlessKV>();
+    REQUIRE(kept.ok && asked.ok);
+    const bool same = kept.fp == asked.fp && kept.steps == asked.steps &&
+                      kept.states == asked.states && kept.outputs == asked.outputs;
+    if (!same || !(kept.lookups < asked.lookups))
+        fprintf(stderr, "    kept: %d steps %016llx, %lld lookups; asked: %d steps %016llx, %lld "
+                "lookups\n", kept.steps, (unsigned long long)kept.fp, (long long)kept.lookups,
+                asked.steps, (unsigned long long)asked.fp, (long long)asked.lookups);
+    CHECK(same);
+    CHECK(kept.lookups < asked.lookups);
+    /* The run did what it is for: hits on earlier turns, snapshots resumed from, preemption. */
+    fprintf(stderr, "    %d steps, %zu requests, %lld block hits, %lld snapshot hits, %lld "
+            "preemptions, %lld lookups kept against %lld asked\n", kept.steps, kept.states.size(),
+            (long long)kept.block_hits, (long long)kept.ckpt_hits, (long long)kept.preemptions,
+            (long long)kept.lookups, (long long)asked.lookups);
+    CHECK(kept.block_hits > 0);
+    CHECK(kept.ckpt_hits > 0);
+    int finished = 0;
+    for (int s : kept.states) finished += s == (int)ReqState::Finished;
+    CHECK(finished >= 20);
 }
 
 /* ================================================================== the tiers, at random

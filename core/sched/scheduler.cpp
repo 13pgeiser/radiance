@@ -272,6 +272,11 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     by_id_.reserve((size_t)cfg.max_seqs * 2);
     hit_blocks_.resize(prog.kv_groups.size());
     for (auto& v : hit_blocks_) v.reserve(64);
+    /* The kept refusal (scheduler.h, KVRefusal): its room is one number a KV group, sized here. */
+    refusal_ = KVRefusal{};
+    refusal_.room.assign(kvgeom_.g.size(), 0);
+    refusal_kept_ = kv->admit_epoch() != IKVManager::kNoEpoch && pc->cached_groups().size() <= 1;
+    pc_epoch_ = 0;
     return RAD_OK;
 }
 
@@ -519,6 +524,7 @@ int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->reset();
+    pc_moved();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
 }
@@ -538,6 +544,7 @@ int Scheduler::release_session(const std::string& label, uint64_t id, int64_t ke
             return RAD_E_STATE;
     }
     const int rc = pc_->release_session(label, id, keep_tokens, out);
+    pc_moved();
     if (rc == RAD_OK && out) {
         if (label.empty())
             RAD_INFO("prefix cache: session %llu released: %lld entries (%lld tokens), %lld "
@@ -581,7 +588,7 @@ void Scheduler::trim_prefix_cache() {
         const int64_t per = std::max<int64_t>(entry / bs, 1);
         if (blocks > 0) short_by = std::max(short_by, (blocks + per - 1) / per);
     }
-    if (short_by > 0) (void)pc_->trim(short_by);
+    if (short_by > 0) { (void)pc_->trim(short_by); pc_moved(); }
 }
 
 void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free,
@@ -616,7 +623,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
         }
     }
 
-    if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+    if (cfg_.prefix_cache && pc_) { pc_->release(*s.req); pc_moved(); }
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
     if (lookup_gate_on_ && s.look.started && s.look.proposed > 0)
@@ -671,6 +678,9 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
      * the ring is not the [lo, pos) block list a restore seeds. The prefix cache can never reuse
      * it either, so the copy would be dead weight. */
     if (kv_->has_runtime_window(r.id)) return;
+    /* No pc_moved(): a reservation is found by no lookup until committed (commit()), and one that
+     * retires another session's snapshot gives its slot back, which moves the KV manager's
+     * epoch (KVManager::admit_epoch). */
     if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return;
     e.ckpt_tok = tok;
     e.ckpt_slot = cs;
@@ -1260,8 +1270,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
         if (preempt_wait_overdue(s)) {
             int rounds = 0;
             while (!preempted_can_prefill(s) && rounds < kEvictRounds &&
-                   cfg_.prefix_cache && pc_ && pc_->evict(kEvictBlocks) > 0)
+                   cfg_.prefix_cache && pc_ && pc_->evict(kEvictBlocks) > 0) {
                 ++rounds;
+                pc_moved();
+            }
             /* Nothing else is running, so a missing state slot will not come back by waiting.
              * Put leaked slots back, then admit. A recompute the empty pool cannot hold is
              * failed below (spec §17) rather than left in kAdmitWait, which parks the engine. */
@@ -1305,6 +1317,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
     if (s.card < 0 && free_cards_.empty()) return RAD_E_FULL;
     if (budget < std::max<int64_t>(geo_.quantum, 1) && budget < s.seq_len() - r.n_computed)
         return RAD_E_FULL;
+    /* A refusal from an earlier attempt that still stands (scheduler.h, KVRefusal): the same
+     * answer, without the restore, the lookup and the eviction walk. */
+    if (const int kept = kv_refusal(s, budget, reserve, !plan_.e.empty()); kept < 0) return kept;
 
     if (r.n_computed == 0 && cfg_.prefix_cache) {
         /* Restore before the lookup, which stops at the first block the tiers hold. This is
@@ -1318,6 +1333,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
         const RestoreResult rr = pc_->restore(r, whole_only);
         if (rr == RestoreResult::Declined) {
+            pc_moved();   /* the room it made stays */
             s.restore_waited = true;
             RAD_DEBUG("admit %llu: the restore waits a step for %d deferred release(s)",
                       (unsigned long long)r.id, n_deferred_);
@@ -1476,19 +1492,34 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
             admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at);
     }
     int rc = RAD_OK;
+    /* The pool refused with nothing left to evict: an answer the refusal record can keep. Not
+     * when the eviction rounds ran out first, since more rounds could still make room, nor for an
+     * error other than a full pool (a recall of the loan that failed may not fail again). */
+    bool kv_refused = false;
+    const int64_t resume = r.n_computed;
+    /* A hit that resumed at a window snapshot seeded the window's blocks, which the next attempt
+     * may not get with less room; it would then start the prompt over, a different chunk, so the
+     * refusal is not kept. */
+    const bool seeded = kv_->has_window_snapshot() && s.ckpt_src >= 0;
     if (want <= 0)                                          rc = RAD_E_FULL;
     else if (s.card < 0 && free_cards_.empty())             rc = RAD_E_FULL;
     else {
         /* The cache gives way to a new request as it does to a running one; with nothing
          * running, no other path would reclaim from it and the request would wait forever. */
         int rounds = 0;
-        while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
-            if (++rounds > kEvictRounds || !cfg_.prefix_cache || pc_->evict(kEvictBlocks) <= 0) {
+        for (;;) {
+            const int es = kv_->ensure_from(r.id, r.n_computed + want, r.n_computed);
+            if (es >= 0) break;
+            const bool spent = ++rounds > kEvictRounds;
+            if (spent || !cfg_.prefix_cache || pc_->evict(kEvictBlocks) <= 0) {
                 rc = RAD_E_NOMEM;
+                kv_refused = !spent && es == RAD_E_FULL;
                 break;
             }
         }
     }
+    /* The attempt's restore, lookup and evictions changed the cache (pc_epoch_). */
+    if (cfg_.prefix_cache) pc_moved();
     if (rc < 0) {
         /* A hit that resumes from a snapshot is not kept across a failed attempt. The slot is
          * named by id only, and until the first step restores from it the cache may retire it
@@ -1498,8 +1529,21 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
         if (s.ckpt_src >= 0) undo_hit(s);
         /* What the restore brought back stays for the next attempt (IPrefixCache::hold). */
         if (cfg_.prefix_cache) pc_->hold(r);
+        /* Kept from the state the next attempt starts from: the hit given back, the chain held. */
+        if (kv_refused && refusal_kept_ && !seeded) {
+            refusal_.id = r.id;
+            refusal_.slot = s.slot;
+            refusal_.kv_epoch = kv_->admit_epoch();
+            refusal_.pc_epoch = pc_epoch_;
+            refusal_.resume = resume;
+            refusal_.upto = resume + want;
+            refusal_.at_us = mono_us();
+            for (size_t g = 0; g < refusal_.room.size(); ++g)
+                refusal_.room[g] = refusal_room((int32_t)g);
+        }
         return rc;
     }
+    if (refusal_.id == r.id) refusal_.id = 0;
 
     /* Counted once per admission, here, where it is known to have happened. */
     if (s.hit_owed) {
@@ -1541,6 +1585,69 @@ void Scheduler::undo_hit(SchedReq& s) {
     r.n_cached = 0;
     s.ckpt_src = -1;
     s.hit_attn = 0;
+}
+
+/* ------------------------------------------------------------------ a refusal that stands */
+int64_t Scheduler::refusal_room(int32_t g) const {
+    if (kv_->block_tokens(g) > 0) return kv_->available_blocks(g) + kv_->cache_only_blocks(g);
+    return kv_->free_states(g);
+}
+
+/* Why the answer is admit_one's (scheduler.h, KVRefusal). The refused attempt ended with its hit
+ * given back or held, so its room was measured where the next attempt starts: the free and lent
+ * blocks it could take, plus those only the cache holds, its own chain among them. With the epochs
+ * unchanged the next attempt finds the same hit and adopts the same chain, and no other entry has
+ * turned evictable without raising some group's count, so in every group the most it can obtain
+ * is at most what the refused attempt had. It asks for at least as much when its chunk reaches as
+ * far (ensure is monotone in the end), and fails in the group the refused one failed in. */
+int Scheduler::kv_refusal(const SchedReq& s, int64_t budget, int64_t reserve, bool shared) const {
+    if (!refusal_kept_ || refusal_.id == 0 || !s.req || refusal_.id != s.req->id ||
+        refusal_.slot != s.slot)
+        return 0;
+    /* A restore asked for the whole chain only can be declined instead (admit_one). */
+    if (cfg_.prefix_cache && n_deferred_ > 0 && !s.restore_waited) return 0;
+    if (kv_->admit_epoch() != refusal_.kv_epoch || pc_epoch_ != refusal_.pc_epoch) return 0;
+    if (mono_us() - refusal_.at_us >= refusal_retry_us_) return 0;
+    for (size_t g = 0; g < refusal_.room.size(); ++g)
+        if (refusal_room((int32_t)g) > refusal_.room[g]) return 0;
+    /* The chunk the attempt would plan now, from the same hit, as admit_one plans it. */
+    const Request& r = *s.req;
+    const int64_t target = s.seq_len();
+    int64_t want;
+    if (r.embed) {
+        const int64_t rest = target - refusal_.resume;
+        want = rest <= budget ? rest : 0;
+    } else {
+        const int64_t cap = busy_cap(refusal_.resume, target, budget, reserve, shared);
+        want = plan_chunk(refusal_.resume, chunk_end(r, target), cap, nullptr, r.checkpoint_at);
+    }
+    if (want <= 0) return RAD_E_FULL;
+    return refusal_.resume + want >= refusal_.upto ? RAD_E_NOMEM : 0;
+}
+
+/* A snapshot is keyed by the chain over its own sequence's prompt ++ output up to its position,
+ * and a lookup walks only its prompt's chain, so the refused request finds a snapshot of `r` at
+ * `pos` only where pos is short of the end of its prompt (one token is left to compute) and the
+ * two agree on every token before pos. Equal tokens are not enough to be on the chain (media keys
+ * and a control vector key it too), so a match is answered by asking again; a mismatch is not on
+ * it whatever the rest says. Any position below the prompt's end counts, not only one past where
+ * the refused attempt resumed: a draft-refill cap (HitCap) weighs the snapshot under the cap
+ * against the one above it, so a shallower snapshot can move where the hit resumes. A prefill
+ * commits a snapshot every interval, so while another conversation prefills, asking on every
+ * commit would ask the refused request again every step. Its own conversation's continuation
+ * shares its tokens and is asked again, as it must be. Comparing costs the shared prefix at most,
+ * a fraction of the chain's hashing it saves. */
+bool Scheduler::on_refused_chain(const Request& r, int64_t pos) const {
+    if (refusal_.id == 0 || refusal_.slot < 0 || (size_t)refusal_.slot >= reqs_.size())
+        return false;
+    const SchedReq& h = *reqs_[(size_t)refusal_.slot];
+    if (!h.req || h.req->id != refusal_.id) return false;
+    const std::vector<int32_t>& hp = h.req->prompt;
+    if (pos <= 0 || pos >= (int64_t)hp.size()) return false;
+    if (pos > (int64_t)(r.prompt.size() + r.output.size())) return true;   /* not ours to judge */
+    const int64_t np = std::min<int64_t>(pos, (int64_t)r.prompt.size());
+    if (!std::equal(hp.begin(), hp.begin() + np, r.prompt.begin())) return false;
+    return std::equal(hp.begin() + np, hp.begin() + pos, r.output.begin());
 }
 
 /* Whether a preempted request can be admitted without becoming the next victim. The first
@@ -1651,6 +1758,7 @@ const RadBatch* Scheduler::step() {
             if (evict_rounds < kEvictRounds && pc_ && cfg_.prefix_cache &&
                 pc_->evict(kEvictBlocks) > 0) {
                 ++evict_rounds;
+                pc_moved();
                 continue;
             }
             if (running_.empty()) {
@@ -1891,8 +1999,10 @@ const RadBatch* Scheduler::step() {
              * work done once, a running request is work in flight. Nothing else releases the
              * cache's references, so this also keeps publishing from leaking. */
             if (++evict_rounds <= kEvictRounds && pc_ && cfg_.prefix_cache &&
-                pc_->evict(kEvictBlocks) > 0)
+                pc_->evict(kEvictBlocks) > 0) {
+                pc_moved();
                 continue;
+            }
             const bool last = running_.size() - 1 <= i;
             if (!kv_->can_ever_fit(r.n_computed + want) || (last && i == 0)) {
                 /* §17: either no pool could serve this length, or the request runs alone and
@@ -2508,8 +2618,12 @@ int Scheduler::commit(StepResult& res) {
          * (which happens at planning), so a lookup in between cannot adopt a slot still holding
          * the previous tenant's state. A later restore is enqueued on the same stream behind this
          * save, so issuing the copy is enough. */
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_)
-            pc_->commit_checkpoint(r, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_) {
+            const int64_t at = (int64_t)e.ctx_len + e.ckpt_tok + 1;
+            pc_->commit_checkpoint(r, at);
+            /* A snapshot the kept refusal's hit may now resume from (KVRefusal). */
+            if (on_refused_chain(r, at)) pc_moved();
+        }
 
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
