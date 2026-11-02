@@ -1,0 +1,107 @@
+/* exl3i_encoding.h -- EXL3-V3's weight encoding, "exl3i": the EXL3 trellis at any rate K = m / 16 (m even, 2..128: the
+ * fractional rates, 1/8 steps, sub-1 K), in the plain mul1 codebook or its int8-rounded form. Header-only; owner Q.
+ *
+ * Why not the canonical "exl3" encoding (exl3_encoding.h): that one keeps one K-bit symbol a weight in a uK plane, which
+ * needs a whole number of bits a weight. At a fractional rate, position i of a tile takes D(i) = KA or KA + 1 bits,
+ * and under the 1/8-step patterns the 16 positions a weight row owns in a tile do not even sum to the same count on
+ * every row, so no core dtype and block makes a TILED plane of it. The record does: exllamav3's own tile stream.
+ *
+ *   scheme     "exl3i"
+ *   transform  "<codebook>/h128/k<rate>"      "mul1/h128/k2.25", "mul1i8/h128/k0.5", "mul1i8/h128/k4": the codebook
+ *                                              (mul1, or mul1i8: each value rounded to the int8 grid, what V3's int8
+ *                                              GEMM multiplies and what our quantizer searched with), the rotation
+ *                                              (Hadamard block 128, both sides), the rate in canonical %g form
+ *   plane 0    codes   u1  TILED [1 x cols]   one bit a row, zero: the core's encoding rule wants a "codes" plane
+ *                                              first; this scheme's data is the record (plane 1)
+ *   plane 1    record  u32 TABLE [rows/16 x (cols/16) m/2]
+ *                                              the trellis: table row t = weight rows [16 t, 16 t + 16), its cols/16
+ *                                              tiles in k order, each 8 K = m/2 little-endian u32 words, one
+ *                                              MSB-first ring (common/exl3i_decode.h); a stacked gate_up's up rows
+ *                                              follow its gate rows
+ *   plane 2    suh     f16 TILED [0 x 1]      input scales
+ *   plane 3    svh     f16 TILED [1 x 0]      output scales
+ *   plane 4    suh.1   f16 TILED [0 x 1]      STACKED gate_up only: the up half's input scales
+ *
+ * The step pattern is not stored: rate m / 16 has one, the even spread exl3i_mask(m % 16) (exllamav3's frac_mask),
+ * and a rate below 1 reads its 0-bit steps salted (exl3i_decode.h). The file is the format; a reader that does not
+ * know a rate refuses the encoding.
+ *
+ * Note: a TABLE plane goes whole to every slice of the weight, so a tensor-parallel split would hand each rank the
+ * whole record; the kernel's layout hook must cut its rank's rows (not done: V3 serves at TP1). */
+#ifndef EXL3I_ENCODING_H
+#define EXL3I_ENCODING_H
+
+#include "rad_encoding.h"
+#include "../common/exl3i_decode.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define EXL3I_ENCODING_VERSION 1
+#define EXL3I_SCHEME "exl3i"
+
+enum { EXL3I_PLANE_CODES = 0, EXL3I_PLANE_RECORD = 1, EXL3I_PLANE_SUH = 2, EXL3I_PLANE_SVH = 3,
+       EXL3I_PLANE_SUH1 = 4 };
+
+/* Words of the record a 16-row table row holds for `cols` input features at rate m / 16. */
+static inline int64_t exl3i_row_words(int64_t cols, int m) { return cols / 16 * (m / 2); }
+
+/* The encoding of a [rows, cols] weight at rate m / 16 in codebook cb (EXL3I_CB_*); `stacked` adds suh.1.
+ * RAD_OK, or RAD_E_INVAL for a rate exl3i_rate_ok refuses, an unknown codebook or a shape not in 16s. */
+static inline int exl3i_encoding_make(int m, int cb, int stacked, int64_t rows, int64_t cols, RadEncoding* out) {
+    char t[RAD_ENC_STR], r[16];
+    const char* cbn = exl3i_codebook_name(cb);
+    if (!out || !cbn || !exl3i_rate_ok(m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
+    rad_enc_clear(out);
+    rad_enc_copy_str(out->scheme, EXL3I_SCHEME);
+    snprintf(t, sizeof t, "%s/h128/k%s", cbn, exl3i_rate_str(m, r));
+    rad_enc_copy_str(out->transform, t);
+    rad_enc_add_plane(out, "codes", RAD_U1, 1, cols);
+    rad_enc_add_table(out, "record", RAD_U32, rows / 16, exl3i_row_words(cols, m));
+    rad_enc_add_plane(out, "suh", RAD_F16, 0, 1);
+    rad_enc_add_plane(out, "svh", RAD_F16, 1, 0);
+    if (stacked) rad_enc_add_plane(out, "suh.1", RAD_F16, 0, 1);
+    return RAD_OK;
+}
+
+/* Read one back: RAD_E_UNSUPPORTED when the scheme is not exl3i (a decoder answers that and the core asks the next);
+ * RAD_E_FORMAT when it says exl3i but is not exactly what exl3i_encoding_make writes for some rate, codebook,
+ * stacking and shape; RAD_OK with the fields filled (any pointer may be null). */
+static inline int exl3i_encoding_read(const RadEncoding* e, int* m, int* cb, int* stacked, int64_t* rows,
+                                      int64_t* cols) {
+    RadEncoding want;
+    char buf[RAD_ENC_STR];
+    char* k;
+    int mm, c, s;
+    int64_t r, cl;
+    if (!e || !rad_enc_is(e, EXL3I_SCHEME)) return RAD_E_UNSUPPORTED;
+    if (e->n_planes < 4 || e->n_planes > 5) return RAD_E_FORMAT;
+    memcpy(buf, e->transform, RAD_ENC_STR);
+    buf[RAD_ENC_STR - 1] = 0;
+    k = strstr(buf, "/h128/k");
+    if (!k) return RAD_E_FORMAT;
+    *k = 0;
+    c = exl3i_codebook_from_name(buf);
+    mm = exl3i_rate_parse(k + 7);
+    s = e->n_planes == 5;
+    cl = e->plane[EXL3I_PLANE_CODES].block[1];
+    r = e->plane[EXL3I_PLANE_RECORD].extent[0] * 16;
+    if (c < 0 || mm < 0 || exl3i_encoding_make(mm, c, s, r, cl, &want) != RAD_OK || !rad_enc_equal(e, &want))
+        return RAD_E_FORMAT;
+    if (m) *m = mm;
+    if (cb) *cb = c;
+    if (stacked) *stacked = s;
+    if (rows) *rows = r;
+    if (cols) *cols = cl;
+    return RAD_OK;
+}
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif
+
+#endif  /* EXL3I_ENCODING_H */
