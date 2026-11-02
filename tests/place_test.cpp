@@ -1460,6 +1460,141 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     std::remove(path.c_str());
 }
 
+/* A read whose only copy is a pool deposit is waited on before the layer's ops like any other,
+ * and its layer's first op does not read it again. Three routed layers of four experts under a
+ * dynamic plan: layer 0's fill the pool, the others are on the file tier. In a first pass a read
+ * of layer 1 finds the pool full and gives a pooled unit back to the drive; its slot comes back
+ * after the quarantine, and in the second pass layer 1's one routed expert is read into it and
+ * nothing into the buffer. Unheld, such a read was not waited on: the layer's first op read it
+ * again, found nothing left on the file tier and recorded nothing, and the GEMM was free to read
+ * the slot before the copy landed. */
+TEST(a_read_whose_only_copy_is_a_pool_deposit_is_waited_on) {
+    Fixture f;
+    const int L = 3;
+    const int64_t gu = MiB + 1000, dn = MiB / 2 + 24;
+    build_moe_layers(f, L, 4, gu, dn);
+    f.prog.meta.n_expert = 4;
+    int64_t off = 4 * (int64_t)RAD_ALIGN_UNIT;
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        WeightInfo& wi = f.prog.weights[w];
+        wi.stored_bytes = wi.logical_bytes;
+        wi.file_offset = (uint64_t)off;
+        off = align_up(off + wi.stored_bytes, RAD_ALIGN_UNIT);
+    }
+    std::vector<uint8_t> img((size_t)off);
+    for (int64_t i = 0; i < off; ++i) img[(size_t)i] = container_byte(i);
+    const std::string path = "place_test_deposit.rad";
+    {
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        CHECK(fp != nullptr);
+        if (!fp) return;
+        CHECK_EQ(std::fwrite(img.data(), 1, img.size(), fp), img.size());
+        std::fclose(fp);
+    }
+    {
+        DirectFile probe;
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
+            std::printf("  SKIP the working directory has no O_DIRECT\n");
+            std::remove(path.c_str());
+            return;
+        }
+    }
+    /* Rank order: layer 0's experts, then layer 1's, then layer 2's. Layer 0's four fill the
+     * pool; the card holds the embedding and the two file buffers. */
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < L; ++l)
+        for (int e = 0; e < 4; ++e)
+            prof.push_back(RadFileProfile{l, e, 0.9f - 0.3f * (float)l - 0.05f * (float)e, 0.0f});
+    const int64_t stride = align_up(align_up(gu, RAD_ALIGN_UNIT) + dn, RAD_ALIGN_UNIT);
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.vram_weights_mib = 15;
+    const int64_t reserve = RAD_PLACE_FILE_STAGE_SLOTS * stride +
+                            RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    c.host_pool_mib = (reserve + 4 * stride) / MiB + 1;
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    REQUIRE(p.dynamic);
+    auto unit = [&](int l, int e) {
+        for (int32_t i = 0; i < (int32_t)p.units.size(); ++i)
+            if (p.units[(size_t)i].layer == l && p.units[(size_t)i].expert == e) return i;
+        return (int32_t)-1;
+    };
+    for (int e = 0; e < 4; ++e) {
+        REQUIRE(p.units[(size_t)unit(0, e)].tier == Tier::HostPinned);
+        REQUIRE(p.units[(size_t)unit(1, e)].tier == Tier::SSD);
+    }
+
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    CHECK_OK(m.init(f.prog, p, mc));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s));
+    HeatEngine h;
+    CHECK_OK(h.init(p, HeatParams{}));
+    REQUIRE(h.enabled());
+    /* One counts buffer every router writes, here written by hand: the rows about to run route
+     * expert `e` alone, or nothing. */
+    int32_t* const counts = (int32_t*)rad_dev_alloc(4 * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
+    REQUIRE(counts != nullptr);
+    auto route = [&](int e) { for (int i = 0; i < 4; ++i) counts[i] = i == e ? 1 : 0; };
+    FileStager fs;
+    CHECK_OK(fs.init(f.prog, p, &m,
+                     [](void* ud, int32_t, int64_t* n) -> const int32_t* {
+                         *n = 4;
+                         return (const int32_t*)ud;
+                     },
+                     counts));
+    CHECK_OK(m.begin_dispatch(1, &h));
+
+    /* Op 0 is the embedding and layer l's expert ops are 2l+1 and 2l+2. */
+    RadBatch b{};
+    bool resync = false;
+    CHECK(fs.begin_pass(&b));
+    route(0);
+    CHECK_OK(fs.before_op(0, s, &resync));            /* layer 1 read, expert 0 into the buffer */
+    CHECK_EQ(m.stats().pool_evictions, (uint64_t)1);
+    CHECK_EQ(m.stats().ssd_deposits, (uint64_t)0);
+    route(-1);
+    for (rad_op op = 1; op <= 6; ++op) CHECK_OK(fs.before_op(op, s, &resync));
+    CHECK_OK(fs.end_pass(s));
+
+    /* The slot given up comes back after its quarantine. */
+    for (int d = 2; d < 5; ++d) {
+        CHECK_OK(rad_stream_sync(s));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+
+    CHECK(fs.begin_pass(&b));
+    route(0);
+    CHECK_OK(fs.before_op(0, s, &resync));            /* layer 1's expert 0 into the free slot */
+    CHECK_EQ(m.stats().ssd_deposits, (uint64_t)1);
+    CHECK_EQ(m.stats().pool_evictions, (uint64_t)1);
+    route(-1);
+    CHECK_OK(fs.before_op(1, s, &resync));
+    CHECK_OK(fs.before_op(2, s, &resync));
+    const int64_t waits = fs.waits();
+    CHECK_OK(fs.before_op(3, s, &resync));            /* layer 1 starts: its one copy waited on */
+    CHECK_EQ(fs.waits(), waits + 1);
+    for (rad_weight w : p.units[(size_t)unit(1, 0)].weights)
+        CHECK(published_matches(m, f.prog, w, img, s));
+    for (rad_op op = 4; op <= 6; ++op) CHECK_OK(fs.before_op(op, s, &resync));
+    CHECK_OK(fs.end_pass(s));
+    /* The deposit outlives the pass: the unit stays in its pool slot. */
+    for (rad_weight w : p.units[(size_t)unit(1, 0)].weights)
+        CHECK(published_matches(m, f.prog, w, img, s));
+
+    rad_stream_sync(m.transfer_stream());
+    rad_stream_sync(s);
+    rad_dev_free(counts, RAD_MEM_DEVICE);
+    rad_stream_destroy(s);
+    std::remove(path.c_str());
+}
+
 TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
     HeatFixture hf;
     HeatEngine h;

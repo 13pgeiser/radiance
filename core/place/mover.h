@@ -608,8 +608,11 @@ public:
      *                   in the order given, through the pinned read windows: container-order
      *                   runs, each window draining to `dst` on the mover's stream while the next
      *                   fills, behind `after` (if set), with `done` recorded last. Published
-     *                   settled. RAD_E_SCRATCH if the units exceed `cap`. The reads block this
-     *                   thread.
+     *                   settled, so the compute stream must wait on `done` before an op reads any
+     *                   of them; `*copied` (if given) says whether there is anything to wait for:
+     *                   a hot-cache admission or a pool deposit is a copy like a staged unit's,
+     *                   and its slot holds its previous bytes until the copy lands.
+     *                   RAD_E_SCRATCH if the units exceed `cap`. The reads block this thread.
      *
      * Routing-aware reads: with `ecnt` (host, `n_expert` entries, the layer's per-expert
      * routing counts for the current pass), a unit whose expert is counted zero is not read:
@@ -621,7 +624,7 @@ public:
                            RadEvent after, RadEvent done, std::vector<int32_t>* staged,
                            std::vector<int32_t>* skipped = nullptr,
                            const int32_t* ecnt = nullptr, int32_t n_expert = 0,
-                           std::vector<int32_t>* promoted = nullptr);
+                           std::vector<int32_t>* promoted = nullptr, bool* copied = nullptr);
     char* file_buffer(int i) const {
         return (file_vram_ && (i == 0 || i == 1)) ? file_vram_ + i * file_buf_bytes_ : nullptr;
     }

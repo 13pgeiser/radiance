@@ -468,16 +468,33 @@ int FileStager::start(int32_t li, RadStream s) {
             n_expert = (int32_t)n;
         }
     }
+    bool copied = false;
     const int rc = mover_->stage_file_units(layers_[(size_t)li].units, buf_[b], cap_,
                                             free_rec_[b] ? free_[b] : nullptr, done_[b],
                                             &staged_[b], &skipped_[b], ecnt, n_expert,
-                                            &promoted_[b]);
+                                            &promoted_[b], &copied);
     if (rc < 0) return rc;
-    if (!staged_[b].empty() || !promoted_[b].empty()) holds_[b] = li;
+    /* Held whenever the read copied anything, deposits included: a read whose only copies were
+     * pool deposits stages nothing, and unheld it was neither waited on nor kept from being read
+     * again, which found nothing left on the file tier and returned before recording `done`. */
+    if (copied || !staged_[b].empty() || !promoted_[b].empty()) holds_[b] = li;
+    pending_[b] = copied;
+    return RAD_OK;
+}
+
+int FileStager::wait(int32_t b, RadStream s) {
+    if (!pending_[b]) return RAD_OK;
+    RAD_TRY(rad_event_wait(s, done_[b]));
+    pending_[b] = false;
+    ++waits_;
     return RAD_OK;
 }
 
 int FileStager::finish(int32_t b, RadStream s) {
+    /* A read the pass never reached (a read-ahead past where it ended) may still have deposited
+     * into the pool or admitted into the hot cache, whose publications outlive it: order the
+     * stream behind those copies before anything later can read them. */
+    RAD_TRY(wait(b, s));
     RAD_TRY(rad_event_record(free_[b], s));
     free_rec_[b] = true;
     mover_->unstage_units(staged_[b]);
@@ -524,7 +541,7 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
         RAD_TRY(start(li, s));
         *resync = true;
     }
-    if (holds_[li & 1] == li) RAD_TRY(rad_event_wait(s, done_[li & 1]));
+    if (holds_[li & 1] == li) RAD_TRY(wait(li & 1, s));
     cur_ = li;
 
     const int32_t next = li + 1;

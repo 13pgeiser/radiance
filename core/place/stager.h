@@ -228,6 +228,12 @@ private:
  * the last op would leave the next slice reading null. Repeats of the current layer's first op do
  * nothing.
  *
+ * Every read that copied anything is waited on before the layer's ops, a hot-cache admission's or a
+ * pool deposit's as much as a staged unit's: all are published settled, so the wait is the only
+ * thing between the GEMM and the slot's previous bytes. A read whose only copies were deposits
+ * holds its buffer like any other, so the layer's first op neither reads it again nor skips the
+ * wait, and a read the pass never reached is waited on at its release.
+ *
  * The read blocks the issuing thread while the card runs what was issued before it. A layer's
  * file-tier part is gigabytes against milliseconds of compute, so the step is drive-bound either
  * way; a reader thread would gain little and add a second writer of the residency table.
@@ -255,6 +261,8 @@ public:
     bool    enabled() const { return !layers_.empty(); }
     size_t  n_layers() const { return layers_.size(); }
     int64_t buffer_bytes() const { return cap_; }
+    /* Stream waits on the stager's copies so far, one per read that copied any. Tests read it. */
+    int64_t waits() const { return waits_; }
 
     bool begin_pass(const RadBatch* b) override;
     int  before_op(rad_op h, RadStream s, bool* resync) override;
@@ -280,6 +288,8 @@ private:
     RadEvent done_[2] = { nullptr, nullptr };   /* behind a buffer's copies, on the mover stream */
     RadEvent free_[2] = { nullptr, nullptr };   /* behind the ops that read a buffer's layer */
     bool     free_rec_[2] = { false, false };
+    bool     pending_[2] = { false, false };     /* copies no stream has waited on yet */
+    int64_t  waits_ = 0;
     std::vector<int32_t> staged_[2];
     int  start(int32_t li, RadStream s);
     int32_t  holds_[2] = { -1, -1 };             /* the layer a buffer holds, or -1 */
@@ -293,6 +303,7 @@ private:
 
     bool will_issue(int32_t li) const;
     int  start(int32_t li);
+    int  wait(int32_t b, RadStream s);
     int  finish(int32_t b, RadStream s);
 };
 

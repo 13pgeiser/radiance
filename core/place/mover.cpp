@@ -688,16 +688,18 @@ constexpr int64_t kReadThrough = (int64_t)256 << 10;
 int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
                             RadEvent after, RadEvent done, std::vector<int32_t>* staged,
                             std::vector<int32_t>* skipped, const int32_t* ecnt,
-                            int32_t n_expert, std::vector<int32_t>* promoted) {
+                            int32_t n_expert, std::vector<int32_t>* promoted, bool* copied) {
     if (!plan_ || !dst || !staged || !done) return RAD_E_INVAL;
     staged->clear();
     if (skipped) skipped->clear();
     if (promoted) promoted->clear();
+    if (copied) *copied = false;
     if (!file_.ok() || !windows_ || n_windows_ <= 0) return RAD_E_STATE;
 
     /* The layout in `dst`, unit by unit in the order given, and every weight's extent. */
     std::vector<FileExt> ext;
     std::vector<int64_t> at;
+    std::vector<int32_t> recs;                /* the admissions' and deposits' move records */
     std::vector<char*>   pbases;              /* hot-cache units' slot bases, in promoted order */
     int64_t off = 0, hot_bytes = 0;
     for (int32_t u : units) {
@@ -751,6 +753,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 }
                 promoted->push_back(u);
                 pbases.push_back(base);
+                recs.push_back((int32_t)rec);
                 hot_bytes += us.bytes;
                 continue;
             }
@@ -838,6 +841,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     res_.publish(mu.weights[k],
                                  (char*)cp.pool_dev + g * cp.stride + mu.offset[k]);
+                recs.push_back((int32_t)rec);
                 continue;
             }
         }
@@ -958,6 +962,11 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         win_rec_[(size_t)w] = 1;
     }
     RAD_TRY(rad_event_record(done, mover_));
+    /* The hot-cache admissions and deposits are copies like the staged units': their records
+     * land behind them, so retire() finishes a move when its bytes are in its slot rather than at
+     * the next dispatch, whatever the record's event last stood for. */
+    for (int32_t r : recs) RAD_TRY(rad_event_record(moves_[(size_t)r].ev, mover_));
+    if (copied) *copied = true;
 
     for (size_t k = 0; k < staged->size(); ++k) {
         const int32_t u = (*staged)[k];
