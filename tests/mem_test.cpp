@@ -6457,12 +6457,16 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    /* RADIANCE_TIER_DMA: the host side of each batch as one copy list instead of 2-D copies. */
+    bool dma = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
     const bool fragment = tc.fragment, zero_last = tc.zero_last;
     if (tc.verify) setenv("RADIANCE_DEBUG_TIER_VERIFY", "1", 1);
     else unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+    if (tc.dma) setenv("RADIANCE_TIER_DMA", "1", 1);
+    else unsetenv("RADIANCE_TIER_DMA");
     /* Host backend only: the stand-in kernels copy rows on the CPU, where host-backend "device"
      * memory lives; on a card the staging buffer is VRAM and production kernels apply. */
     if (!device_is_host()) {
@@ -6620,11 +6624,23 @@ static void run_transfer(const TransferCase& tc) {
     /* The host copy stays, so the entries are clean on landing. */
     CHECK_EQ(t.arena().used_slots(), held_before + 20);
     for (const BlockHash& k : keys) CHECK(t.droppable(k));
+    /* Under RADIANCE_TIER_DMA every batch went as a list, seven out and seven back, on every
+     * rank with bytes to move that way: out, the leader's windows and a follower's own (or the
+     * replicated scratch it verifies); back, everything a slot holds for the rank. Otherwise
+     * none did. */
+    for (int r = 0; r < world; ++r) {
+        const int64_t mine = L.own_bytes[(size_t)r];
+        const bool out = r == 0 ? L.rep_bytes + mine > 0
+                                : mine > 0 || (tc.verify && L.rep_bytes > 0);
+        const bool in = L.rep_bytes + mine > 0;
+        CHECK_EQ(x[(size_t)r]->stats().dma_lists, tc.dma ? 7ll * (out + in) : 0ll);
+    }
 
     for (auto& xp : x) xp->close();
     for (RadStream s : compute) rad_stream_destroy(s);
     f.pc.set_tiers(nullptr);
     unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+    unsetenv("RADIANCE_TIER_DMA");
 }
 
 TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
@@ -6820,6 +6836,34 @@ TEST(tier_verify_catches_a_follower_whose_replicated_group_differs) {
     run_transfer({ 8, /*fragment=*/true, false, /*replicated=*/true, /*alike=*/true, /*verify=*/true });
     run_transfer({ 2, /*fragment=*/true, false, /*replicated=*/true, /*alike=*/false, /*verify=*/true });
 }
+/* RADIANCE_TIER_DMA moves the host side of a batch as one copy list: a segment a row where a
+ * window is pitched (a rank's own window of a shared slot, the replicated window, a verifying
+ * follower's scratch) and one a run where it is dense (one rank, no replicated group). Every byte
+ * comes back as with the 2-D copies, in every layout the copies cover. */
+TEST(the_dma_lane_moves_the_same_bytes_as_the_copy_kernels) {
+    for (int world : { 1, 2 })
+        for (bool fragment : { false, true }) {
+            TransferCase tc;
+            tc.world = world;
+            tc.fragment = fragment;
+            tc.dma = true;
+            run_transfer(tc);
+            tc.mixed = true;
+            run_transfer(tc);
+        }
+    TransferCase tc;
+    tc.dma = true;
+    tc.world = 3;
+    tc.zero_last = true;
+    tc.replicated = true;
+    run_transfer(tc);
+    tc.world = 2;
+    tc.zero_last = false;
+    tc.alike = true;
+    tc.verify = true;
+    run_transfer(tc);
+}
+
 /* The flag must agree across the ranks: one rank's replicated group that another rank declared
  * zero or did not declare replicated has no one window every rank can read, so bringup stops. */
 TEST(a_group_replicated_on_one_rank_only_is_refused_by_the_slot_layout) {

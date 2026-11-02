@@ -1,5 +1,6 @@
 #include "runtime/tierexec.h"
 
+#include "device/device.h"
 #include "rad_internal.h"
 
 #include <algorithm>
@@ -9,6 +10,12 @@
 namespace rad {
 
 TierExec::~TierExec() { close(); }
+
+/* Whether an opt-in variable is set to anything but empty or "0". */
+static bool env_on(const char* name) {
+    const char* v = name ? std::getenv(name) : nullptr;
+    return v && *v && std::strcmp(v, "0") != 0;
+}
 
 /* gather_rows and scatter_rows are resolved once here, at the width they are called at (`n` is the
  * per-group fragment in bytes). Nothing re-resolves on the maintenance path, so the kernel serving
@@ -86,6 +93,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     /* Nothing is built on the device here; see device_init(). */
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
+    dma_ = env_on("RADIANCE_TIER_DMA");
 
     /* A group whose blocks are shorter than an entry is listed once per block it holds there. */
     size_t n_groups = 0;
@@ -106,6 +114,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
                   rep_bytes_ > 0 ? " of it replicated on every rank and held once a slot)" : "",
                   max_batch_);
     report_ = buf;
+    if (dma_) report_ += ", host side as copy lists on the DMA engine (RADIANCE_TIER_DMA)";
     enabled_ = true;
     return RAD_OK;
 }
@@ -199,6 +208,8 @@ void TierExec::close() {
     entry_bytes_ = 0;
     rep_bytes_ = own_bytes_ = 0;
     verify_ = verify_rep_ = false;
+    dma_ = false;
+    std::vector<RadCopySeg>().swap(segs_);
     out_sum_.clear();
     rep_sum_.clear();
     enabled_ = false;
@@ -255,6 +266,9 @@ int TierExec::device_init() {
         release_device();
         return RAD_E_NOMEM;
     }
+    /* A batch's list holds at most a segment per entry per window (the replicated one, a
+     * verifying follower's scratch, its own), so the transfers never grow it. */
+    if (dma_) segs_.reserve((size_t)max_batch_ * 3);
     /* Borrow the mover's maintenance stream if there is one; both move bytes nobody waits for,
      * and a fourth hardware queue costs about 13 ms per decode step. Never the step's own
      * stream, or a copy out would become a dependency of the next token. */
@@ -399,7 +413,21 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
     return true;
 }
 
+/* `rows` rows of `width` bytes, as list segments: one for the whole run where both sides are
+ * dense (one rank's slot with no replicated window, staged back to back), else one a row. */
+void TierExec::add_rows(char* dst, int64_t dpitch, const char* src, int64_t spitch, int64_t width,
+                        int64_t rows) {
+    if (width <= 0 || rows <= 0) return;
+    if (dpitch == width && spitch == width) {
+        segs_.push_back(RadCopySeg{ src, dst, width * rows });
+        return;
+    }
+    for (int64_t i = 0; i < rows; ++i)
+        segs_.push_back(RadCopySeg{ src + i * spitch, dst + i * dpitch, width });
+}
+
 int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out) {
+    if (dma_) segs_.clear();
     int64_t k = 0;
     while (k < n) {
         const int32_t s0 = order[first + (size_t)k]->host_slot;
@@ -409,7 +437,22 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
         if (!host) return RAD_E_STATE;
         char* dev = (char*)stage_ + k * entry_bytes_;
         int st = RAD_OK;
-        if (out) {
+        if (dma_) {
+            /* The same windows as the kernels below, gathered into one list for the batch. */
+            if (out) {
+                if (rep_bytes_ > 0 && leader_)
+                    add_rows(host, slot_bytes_, dev, entry_bytes_, rep_bytes_, run);
+                if (verify_rep_ && vrep_)
+                    add_rows(vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_, rep_bytes_, dev,
+                             entry_bytes_, rep_bytes_, run);
+                add_rows(host + slot_off_, slot_bytes_, dev + rep_bytes_, entry_bytes_,
+                         own_bytes_, run);
+            } else {
+                add_rows(dev, entry_bytes_, host, slot_bytes_, rep_bytes_, run);
+                add_rows(dev + rep_bytes_, entry_bytes_, host + slot_off_, slot_bytes_,
+                         own_bytes_, run);
+            }
+        } else if (out) {
             /* The replicated window is the leader's to write; a verifying follower keeps its own
              * gather beside the copy, indexed by the job's place in the pass. */
             if (rep_bytes_ > 0 && leader_)
@@ -432,7 +475,16 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
         if (st != RAD_OK) return st;
         k += run;
     }
-    return RAD_OK;
+    if (!dma_ || segs_.empty()) return RAD_OK;
+    /* One list for the batch, ordered on the stream like the kernels it replaces: the gathers
+     * before it and the scatters after it are kernels on the same stream, and the list's two
+     * barriers keep the order (rad_memcpy_list_async). It yields to the card's collectives, as
+     * the mover's swaps on this stream do. The one stream that waits on a tier copy is the
+     * compute stream ahead of the step reading a restore, and a step holds the link only inside
+     * its collectives, never across that wait, so the yield cannot deadlock it (rad_link_hold). */
+    const int st = rad_memcpy_list_async(segs_.data(), (int)segs_.size(), RAD_COPY_YIELD, stream_);
+    if (st == RAD_OK) ++st_.dma_lists;
+    return st;
 }
 
 /* ------------------------------------------------------------------ copy on idle */

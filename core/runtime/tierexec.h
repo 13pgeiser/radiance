@@ -31,6 +31,7 @@
  * one window per rank. slot_layout() is the one place the arithmetic lives.
  */
 #pragma once
+#include "device/device.h"
 #include "mem/kv.h"
 #include "mem/kvtier.h"
 #include "plugin/registry.h"
@@ -138,6 +139,7 @@ public:
     struct Stats {
         int64_t passes = 0, jobs = 0, bytes_out = 0, bytes_in = 0;
         int64_t rep_checked = 0, rep_mismatch = 0;   /* verify_replicated's tallies */
+        int64_t dma_lists = 0;                       /* batches moved as copy lists */
     };
     const Stats& stats() const { return st_; }
 
@@ -174,8 +176,10 @@ private:
                   void* stage_base, const int32_t* d_idx, int64_t n_jobs);
     /* One strided copy per window per run of consecutive arena slots, `n` entries starting at job
      * `first` of `order`. To host when `out` (the replicated window from the leader only), from
-     * host otherwise. */
+     * host otherwise. Under RADIANCE_TIER_DMA the batch is one copy list instead. */
     int  copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out);
+    void add_rows(char* dst, int64_t dpitch, const char* src, int64_t spitch, int64_t width,
+                  int64_t rows);
     /* Whether this rank gathers group `gi` for a copy out: its own groups always, a replicated
      * one as the leader or to verify. */
     bool gathers(const GroupInfo& gi) const {
@@ -235,6 +239,19 @@ private:
     RadStream shared_ = nullptr;
     bool      own_stream_ = false;
     std::vector<TierJob*> order_;
+    /* ---- RADIANCE_TIER_DMA ----
+     *
+     * The host side of a batch as one copy list on the card's DMA engine (rad_memcpy_list_async)
+     * instead of a 2-D copy kernel per window. The kernel's grid is a workgroup per 4 KiB of a
+     * row, so a 16 MiB batch holds thousands of workgroups' worth of CU slots for the link's
+     * duration, beside the decode steps a copy out runs next to; the engine moves 28.7 GB/s there
+     * at no cost to the kernels, where copy kernels got 2.3 GB/s (aql.cpp, "the DMA lane"). The
+     * gathers and scatters stay kernels: they are VRAM to VRAM. Opt in: the queue change has not
+     * been measured on a card yet, and the DMA engine is shared with the mover's and the prefill
+     * stager's lists. `segs_` is reserved at device_init, so building a batch's list allocates
+     * nothing here; the backend copies it once into its own list (a_memcpy_list_async). */
+    bool      dma_ = false;
+    std::vector<RadCopySeg> segs_;
     /* ---- RADIANCE_DEBUG_TIER_VERIFY ----
      *
      * Round-trip check: hashes each entry going out and coming back and names the entry when they

@@ -1727,6 +1727,12 @@ compares, logging `kv tiers: the replicated groups of ... differ between rank 0 
 a rank holds other bytes. Sharded groups (a GQA model's K/V heads) are unaffected and still take a
 window per rank.
 
+The host side of the tier's copies (a restore's, and a finished conversation's copy to host memory)
+is a copy kernel, which holds compute units for the link's duration beside the decode steps a copy
+to host memory runs next to. `RADIANCE_TIER_DMA=1` (§8; opt-in, not yet measured on a card) moves
+it to the card's DMA engine as a copy list instead, like the expert mover's swaps. The gathers and
+scatters within VRAM stay kernels.
+
 Restoring a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
 On a hybrid model the recurrent state matters as much as the attention blocks: restoring the blocks
@@ -4136,6 +4142,7 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `RADIANCE_HOME` | where `kernels/`, `architectures/` and `quantizers/` live; a `:`-separated search path, the first home winning. Same as `--radiance-home`; set but empty is unset |
 | `RADIANCE_KERNELS` | default kernel libraries, separated by `,` or `:`. Same as `--kernels`, read by the engine and every tool by one rule, so a plugin validated with `rad-kbench` serves the same way without editing launchers; set but empty is unset |
 | `RADIANCE_LOG` | `error` \| `warn` \| `info` \| `debug` \| `trace` (default `info`) |
+| `RADIANCE_TIER_DMA` | opt-in, not yet measured on a card: the host tier's copies go to the card's DMA engine as copy lists instead of copy kernels (§4.8). On for any value but empty or `0`; the log says so. It changes which queue the copies use, not what a step computes |
 | `ROCM_PATH` | where ROCm lives, if not `/opt/rocm` (build time) |
 | `HF_TOKEN` | for `scripts/hfget.sh` and `--model <owner/name>` on a gated or private repo |
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
