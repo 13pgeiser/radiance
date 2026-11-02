@@ -294,19 +294,55 @@ void Scheduler::fini() {
 
 /* ------------------------------------------------------------------ arrival */
 int Scheduler::add(std::unique_ptr<Request> r) {
+    NgramIndex pre;                        /* destroyed after the lock is released */
+    if (r) prebuild_ngram(*r, 0, &pre);
     std::lock_guard<std::mutex> lk(mu_);
-    return add_locked(std::move(r));
+    return add_locked(std::move(r), &pre);
 }
 
 /* One lock for all of them, so the step that admits the first finds them all waiting. Otherwise a
  * step could start between two adds and admit a timing-dependent subset, and the batch (and its
  * tie-level rounding) would vary between identical runs. */
 void Scheduler::add_all(std::unique_ptr<Request>* rs, size_t n, int* rc) {
+    std::vector<NgramIndex> pre;           /* the arrival thread's, freed after the lock */
+    if (lookup_gate_on_ && n > 0) {
+        pre.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            if (rs[i]) prebuild_ngram(*rs[i], i, &pre[i]);
+    }
     std::lock_guard<std::mutex> lk(mu_);
-    for (size_t i = 0; i < n; ++i) rc[i] = add_locked(std::move(rs[i]));
+    for (size_t i = 0; i < n; ++i)
+        rc[i] = add_locked(std::move(rs[i]), pre.empty() ? nullptr : &pre[i]);
 }
 
-int Scheduler::add_locked(std::unique_ptr<Request> r) {
+/* Read-only after init, so no lock but the one the room check takes. */
+bool Scheduler::prebuild_ngram(const Request& r, size_t room_for, NgramIndex* out) {
+    if (!lookup_gate_on_ || !debug_oracle_.empty() || !out) return false;
+    /* No decode to propose for: an embedding's one step, a scored request (add_locked turns its
+     * speculation off), a prompt too short to hold a pattern. */
+    if (r.embed || r.token_scores || !r.may_speculate || r.prompt.size() < 2) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (waiting_.size() + room_for >= free_cards_.size()) return false;
+    }
+    TokenSeq seq;
+    seq.a = r.prompt.data();
+    seq.na = (int64_t)r.prompt.size();
+    /* Every n-gram with a token after it in the prompt; the first lookup adds the prompt's last
+     * and the output's, as it would have added these. */
+    out->prepare(r.id, seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max, seq.na - 1);
+    return true;
+}
+
+int64_t Scheduler::ngram_indexed(uint64_t id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return -1;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    return s.ngram_ix.owner() == id ? s.ngram_ix.indexed() : 0;
+}
+
+int Scheduler::add_locked(std::unique_ptr<Request> r, NgramIndex* pre) {
     if (!r) return RAD_E_INVAL;
     if (r->prompt.empty()) return RAD_E_INVAL;
     if (by_id_.count(r->id)) return RAD_E_DUPLICATE;
@@ -388,6 +424,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.adapt.depth = 0;
     s.adapt.held  = 0;
     s.look.started = false;
+    /* The prompt's lookup index, built on the arrival thread (prebuild_ngram). The slot's own is
+     * empty (close_request freed it), and goes back to the caller in its place. */
+    if (pre && pre->owner() == s.req->id) std::swap(s.ngram_ix, *pre);
     s.sched_tokens = 0;
     s.entry = -1;
     s.entry_next = -1;

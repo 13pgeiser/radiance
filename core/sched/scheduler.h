@@ -86,8 +86,9 @@ struct SchedReq {
     /* The proposal the step being planned carries came from prompt lookup (StepEntry::ngram). */
     bool       draft_ngram = false;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
-     * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
-     * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
+     * and extended by each later one, or over the prompt on its arrival thread (Scheduler::add).
+     * It depends on the tokens alone, so preemption keeps it; it is keyed by request id, so a
+     * recycled slot starts over, and a closed request frees it. */
     NgramIndex ngram_ix;
     /* Prompt lookup's record on this text for the verify gate (lookup.h): it describes the text,
      * so preemption keeps it; a new request starts it over. */
@@ -256,6 +257,9 @@ public:
     /* The waiting queue's request ids in service order, for the live view and for tests (a
      * preempted request re-enters at the front). Returns how many were written. */
     int      queue_snapshot(uint64_t* out, int max) const;
+    /* Visible for tests: how many of a request's tokens prompt lookup has indexed (NgramIndex::
+     * indexed), -1 for an unknown request. */
+    int64_t  ngram_indexed(uint64_t id) const;
 
     /* ---------------------------------------------------------- who is in flight
      *
@@ -614,6 +618,14 @@ private:
     /* Prompt lookup is the deployment's only drafter and --draft-window adaptive is on: its
      * proposals feed each sequence's estimate and are capped by its window, as a head's are. */
     bool lookup_adapt_ = false;
+    /* Prompt lookup as the only drafter indexes each prompt on the thread that adds it, before the
+     * queue lock, into `out` (ngram.h, prepare): every decoding sequence proposes, so the index is
+     * wanted, and built at the first lookup it is the whole context's at once, under the step lock
+     * on the step thread (4-12 ms at 128K tokens, 15-40 ms at 400K, every running sequence
+     * waiting). Only while the request will be admitted at once (fewer requests wait than slots
+     * are free), so a deep queue holds no tables; a request queued behind others builds its index
+     * at its first lookup as before. `room_for` is how many requests the caller adds before it. */
+    bool prebuild_ngram(const Request& r, size_t room_for, NgramIndex* out);
     /* Prompt lookup is the deployment's only drafter: each proposal is verified only when its
      * sequence's record says it pays for its verify rows at the measured step cost (lookup.h).
      * Beside a draft head the lookup only fills in for a sequence the head declines, and is
@@ -787,8 +799,9 @@ private:
     /* The single-sequence decode floor (rad::DecodeFloor), fed by step_finished. */
     DecodeFloor decode_floor_;
 
-    /* arrival; mu_ held */
-    int  add_locked(std::unique_ptr<Request> r);
+    /* arrival; mu_ held. `pre`, when it holds this request's index (prebuild_ngram), is swapped
+     * into its slot, so the table is freed with the caller's, outside the lock. */
+    int  add_locked(std::unique_ptr<Request> r, NgramIndex* pre = nullptr);
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;

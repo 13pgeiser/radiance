@@ -60,12 +60,21 @@ public:
     int propose(const TokenSeq& seq, int nmin, int nmax, int depth, int32_t* out,
                 int* match = nullptr, int match_cap = 0);
 
+    /* Starts the index over for `owner` and indexes every n-gram of `seq` that ends before `upto`
+     * with the pattern lengths propose() will be asked for, which then continues from there. For a
+     * prompt indexed before its sequence first proposes (Scheduler::add): the same entries, in the
+     * same order, as that first proposal would insert. */
+    void prepare(uint64_t owner, const TokenSeq& seq, int nmin, int nmax, int64_t upto);
+
     /* The latest end position e < seq.size() - 1 of an earlier occurrence of the sequence's last
      * `n` tokens, or -1. Visible for tests; propose() calls it after indexing. */
     int64_t find_suffix(const TokenSeq& seq, int n) const;
 
     int64_t indexed() const { return filled_; }   /* n-grams ending before this are in */
     int64_t entries() const { return entries_; }
+    /* Positions indexed times pattern lengths over the object's life, rebuilds included (reset()
+     * keeps it): what indexing cost, for tests. */
+    int64_t inserts() const { return inserts_; }
     size_t  bytes() const { return tab_.capacity() * sizeof(uint32_t); }
 
 private:
@@ -73,9 +82,12 @@ private:
     uint64_t mask_ = 0;
     int64_t  filled_ = 0;         /* every n-gram ending at e < filled_ is indexed */
     int64_t  entries_ = 0;
+    int64_t  inserts_ = 0;
     uint64_t owner_ = 0;
     int      nmin_ = 0, nmax_ = 0;
 
+    /* propose()'s clamp of the pattern lengths, shared with prepare(). */
+    static void lengths(int* nmin, int* nmax);
     static uint64_t hash(const TokenSeq& s, int64_t end, int n);
     static bool same(const TokenSeq& s, int64_t e1, int64_t e2, int n);
     void insert(const TokenSeq& s, int64_t end, int n);

@@ -4609,6 +4609,95 @@ TEST(prompt_lookup_index_answers_what_a_scan_answers) {
     CHECK_EQ(out[2], 6);
 }
 
+/* A prompt indexed ahead of its first lookup (NgramIndex::prepare) is the index that lookup would
+ * have built: every later proposal is the same, and the first one adds only what the sequence
+ * grew by since, not the prompt again. */
+TEST(prompt_lookup_continues_an_index_prepared_from_the_prompt) {
+    uint32_t rng = 777;
+    auto next = [&](uint32_t mod) { rng = rng * 1664525u + 1013904223u; return (rng >> 8) % mod; };
+    for (const uint32_t alphabet : { 3u, 30u, 3000u }) {
+        std::vector<int32_t> seq;
+        for (int i = 0; i < 2000; ++i) {
+            if (i > 40 && next(5) == 0) {
+                const size_t from = next((uint32_t)seq.size() - 12);
+                for (int c = 0; c < 8; ++c) seq.push_back(seq[from + (size_t)c]);
+            } else {
+                seq.push_back((int32_t)next(alphabet));
+            }
+        }
+        const int64_t np = 1200;
+        NgramIndex lazy, ready;
+        lazy.reset(9);
+        TokenSeq prompt{ seq.data(), np, nullptr, 0 };
+        ready.prepare(9, prompt, 2, 4, np - 1);
+        CHECK_EQ(ready.indexed(), np - 1);
+        const int64_t prepared = ready.inserts();
+        for (int64_t len = np + 1; len <= (int64_t)seq.size(); len += 1 + (int64_t)next(4)) {
+            TokenSeq ts{ seq.data(), np, seq.data() + np, len - np };
+            int32_t a[8] = {}, b[8] = {};
+            int ma = -1, mb = -1;
+            const int na = lazy.propose(ts, 2, 4, 8, a, &ma, 8);
+            const int nb = ready.propose(ts, 2, 4, 8, b, &mb, 8);
+            CHECK_EQ(na, nb);
+            CHECK_EQ(ma, mb);
+            if (na == nb) CHECK(std::memcmp(a, b, sizeof(int32_t) * (size_t)na) == 0);
+            /* One position's three n-grams, not the prompt's. */
+            if (len == np + 1) CHECK_EQ(ready.inserts() - prepared, 3);
+        }
+        CHECK_EQ(ready.indexed(), lazy.indexed());
+        CHECK_EQ(ready.inserts(), lazy.inserts());
+    }
+}
+
+/* With prompt lookup as the only drafter a prompt is indexed on the thread that adds it, so the
+ * first decode step's lookup does not index the whole context under the step lock: only while the
+ * request will be admitted at once, so a deep queue holds no tables. With a draft head, which
+ * leaves lookup to the sequences it declines, nothing is built ahead. */
+TEST(prompt_lookup_indexes_a_prompt_on_the_thread_that_adds_it) {
+    {
+        Fixture f;
+        f.build();
+        f.cfg.n_spec = 4;
+        f.cfg.max_seqs = 2;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(600, 8), b = f.submit(400, 8), c = f.submit(300, 8);
+        CHECK_EQ(f.sch.ngram_indexed(a), 599ll);
+        CHECK_EQ(f.sch.ngram_indexed(b), 399ll);
+        CHECK_EQ(f.sch.ngram_indexed(c), 0ll);      /* two wait for the two slots: not ahead */
+        /* Through its prefill to its first decode step, whose lookup adds the rest. */
+        for (int k = 0; k < 8 && f.sch.find(a)->output.size() < 2; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain();
+        }
+        CHECK_EQ(f.sch.ngram_indexed(a), (int64_t)f.sch.find(a)->prompt.size() +
+                                         (int64_t)f.sch.find(a)->output.size() - 2);
+    }
+    {
+        Fixture f;
+        f.build();
+        f.cfg.n_spec = 0;                           /* no speculation at all */
+        CHECK_OK(f.start());
+        CHECK_EQ(f.sch.ngram_indexed(f.submit(600, 8)), 0ll);
+    }
+    {
+        /* add_all, as the server adds: each request in turn against the slots left. */
+        Fixture f;
+        f.build();
+        f.cfg.n_spec = 4;
+        f.cfg.max_seqs = 2;
+        CHECK_OK(f.start());
+        std::unique_ptr<Request> rs[3] = { f.request(200, 8), f.request(200, 8),
+                                           f.request(200, 8) };
+        const uint64_t ids[3] = { rs[0]->id, rs[1]->id, rs[2]->id };
+        int rc[3] = {};
+        f.sch.add_all(rs, 3, rc);
+        for (int i = 0; i < 3; ++i) CHECK_OK(rc[i]);
+        CHECK_EQ(f.sch.ngram_indexed(ids[0]), 199ll);
+        CHECK_EQ(f.sch.ngram_indexed(ids[1]), 199ll);
+        CHECK_EQ(f.sch.ngram_indexed(ids[2]), 0ll);
+    }
+}
+
 /* A lookup costs the n-grams the last commit added, not a pass over the context: over a 400k-token
  * prompt that never repeats a 2-gram, the first lookup indexes it once and the next thousand
  * lookups, a token apart, together take a small fraction of that. */

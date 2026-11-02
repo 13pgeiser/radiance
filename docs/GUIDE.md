@@ -1364,7 +1364,11 @@ within the window. There is no draft pass, and no proposal when nothing recurs, 
 ordinary decode. It pays where the reply copies its context -- code edits, rewrites, diffs, JSON,
 quoting -- and costs a verify row per wrong draft elsewhere. Each sequence keeps an index of where
 its n-grams last occurred (about 8 bytes a token per pattern length, 16 MiB at 400k tokens and the
-default range), extended by each commit, so a lookup does not scan the context.
+default range), extended by each commit, so a lookup does not scan the context. With prompt lookup
+as the only drafter the prompt's part is built by the connection's thread as the request arrives,
+when it can be admitted at once, so the first decode step does not index the whole context while
+every running sequence waits (4-12 ms at 128k tokens, 15-40 ms at 400k); a request queued behind
+others builds it at its first lookup.
 
 A verify row is not free: on a MoE each row reads its own routed experts, and five drafts can cost
 a couple of plain steps. So when prompt lookup is the only drafter, a proposal is verified only when

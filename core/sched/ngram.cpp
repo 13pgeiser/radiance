@@ -70,6 +70,7 @@ void NgramIndex::index_to(const TokenSeq& s, int64_t upto) {
     grow(s, entries_ + (upto - filled_) * nn);
     for (int64_t e = filled_; e < upto; ++e)
         for (int n = nmin_; n <= nmax_ && n <= e + 1; ++n) insert(s, e, n);
+    inserts_ += (upto - filled_) * nn;
     filled_ = upto;
 }
 
@@ -84,12 +85,24 @@ int64_t NgramIndex::find_suffix(const TokenSeq& s, int n) const {
     }
 }
 
+void NgramIndex::lengths(int* nmin, int* nmax) {
+    *nmin = std::max(1, std::min(*nmin, (int)kMaxN));
+    *nmax = std::max(*nmin, std::min(*nmax, (int)kMaxN));
+}
+
+void NgramIndex::prepare(uint64_t owner, const TokenSeq& seq, int nmin, int nmax, int64_t upto) {
+    reset(owner);
+    lengths(&nmin, &nmax);
+    nmin_ = nmin;
+    nmax_ = nmax;
+    index_to(seq, std::min(std::min(upto, seq.size()), kMaxLen));
+}
+
 int NgramIndex::propose(const TokenSeq& seq, int nmin, int nmax, int depth, int32_t* out,
                         int* match, int match_cap) {
     const int64_t len = seq.size();
     if (depth <= 0 || len < 2) return 0;
-    nmin = std::max(1, std::min(nmin, (int)kMaxN));
-    nmax = std::max(nmin, std::min(nmax, (int)kMaxN));
+    lengths(&nmin, &nmax);
     /* Only n-grams with a token after them are indexed: the last one is the pattern sought. */
     const int64_t upto = std::min(len - 1, kMaxLen);
     if (nmin != nmin_ || nmax != nmax_ || filled_ > upto) {
