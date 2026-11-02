@@ -945,8 +945,9 @@ int Scheduler::requests_locked(ReqStat* out, int max) const {
  *
  * The occurrence comes from the sequence's own index (ngram.h): O(pattern) a lookup, plus the
  * n-grams the last commit added, rather than a scan of the context. */
-int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
+int Scheduler::draft_ngram(SchedReq& s, int depth, int* match, int32_t* out) const {
     if (match) *match = -1;
+    if (!out) out = s.draft;
     if (depth <= 0 || !s.req) return 0;
     const Request& r = *s.req;
     TokenSeq seq;
@@ -968,12 +969,12 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
             h ^= h >> 29;
             const bool miss = (double)(h >> 11) * 0x1.0p-53 < kDebugMiss;
             const int32_t t = debug_oracle_[(size_t)(n + d)];
-            s.draft[d] = miss ? (int32_t)((t + 1) % (int32_t)prog_->meta.n_vocab) : t;
+            out[d] = miss ? (int32_t)((t + 1) % (int32_t)prog_->meta.n_vocab) : t;
         }
         return d;
     }
     if (s.ngram_ix.owner() != r.id) s.ngram_ix.reset(r.id);
-    return s.ngram_ix.propose(seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max, depth, s.draft, match,
+    return s.ngram_ix.propose(seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max, depth, out, match,
                               LookupGate::kLongMatch);
 }
 
@@ -2655,6 +2656,16 @@ const RadBatch* Scheduler::step_next_locked() {
     /* An admission is a decision about the pool and the queue that the full step makes; under
      * --issue-ahead eager, only where it could make one (queue_blocked). */
     if (!waiting_.empty() && !(eager && queue_blocked())) return nullptr;
+    /* Prompt lookup alone drafts from the committed text, so only a step built after the commit
+     * can verify a proposal, and the engine issues nothing ahead of it but under eager
+     * (Engine::step_loop). There a plain step goes ahead while the last commit's lookup found
+     * nothing that pays, and none behind a step verifying lookup drafts: the host checks no
+     * card's acceptance of them, and the next proposal is the commit's anyway. */
+    if (lookup_gate_on_ && eager) {
+        if (lookup_wants_) return nullptr;
+        for (const StepEntry& e : plan_.e)
+            if (e.n_spec > 0) return nullptr;
+    }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
@@ -3018,6 +3029,9 @@ int Scheduler::commit(StepResult& res) {
     m_.prefill_tokens += step_prefill_tok_;
     m_.decode_tokens += step_decode_tok_;
     ++m_.steps;
+    /* --issue-ahead eager with prompt lookup alone: whether the step after the one in flight has a
+     * proposal to verify (step_next_locked). */
+    lookup_wants_ = lookup_gate_on_ && cfg_.issue_ahead_eager && lookup_after_commit();
 
     /* Every entry is retired, so anything deferred on this step, or on a drafter snapshot that
      * block_end() / serial_end() has since cleared, can be released: every pass naming them was
@@ -3027,6 +3041,49 @@ int Scheduler::commit(StepResult& res) {
     res.n_prefill_done = (int)last_prefill_ids_.size();
     res.n_finished     = step_finished_;
     return RAD_OK;
+}
+
+/* --issue-ahead eager with prompt lookup alone: the lookup step() would run for each sequence the
+ * commit left decoding, on the text the commit left. A sequence the step issued ahead carries is
+ * past this position by the time a full step could verify anything, and that step is plain, so the
+ * proposal is offered to the gate and held, as step() holds one that does not pay: it is scored
+ * against what that step emits, and the gate goes on learning while steps run ahead. A sequence
+ * the next full step carries is left to that step, which proposes the same tokens from the same
+ * text and offers them itself, so a run of full steps offers exactly what it did before. Returns
+ * whether some proposal passes the gate; the step after the one in flight is then a full step,
+ * which verifies the proposal the commit before it finds (the first of a copy streak a step late).
+ * The rows the gate prices are the decoding sequences, each with its token only. */
+bool Scheduler::lookup_after_commit() {
+    int64_t rows = 0;
+    for (int32_t slot : running_) {
+        const SchedReq& g = *reqs_[(size_t)slot];
+        if (g.req && g.req->n_computed >= (int64_t)g.req->prompt.size() &&
+            g.req->n_computed + 1 >= g.seq_len())
+            ++rows;
+    }
+    bool wants = false;
+    for (int32_t slot : running_) {
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running || s.req->state != ReqState::Running) continue;
+        const Request& r = *s.req;
+        if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
+        if (!r.may_speculate) continue;
+        int32_t prop[RAD_SCHED_MAX_SPEC];
+        int match = -1;
+        const int n = draft_ngram(s, lookup_adapt_ ? draft_cap(s) : draft_.step_window(), &match,
+                                  prop);
+        if (n <= 0) continue;
+        /* The --debug-draft-oracle harness verifies every proposal (step()). */
+        if (match < 0) { wants = true; continue; }
+        if (next_open_ && s.entry_next >= 0) {
+            lookup_.offer(s.look, (int64_t)r.prompt.size() + (int64_t)r.output.size(), prop, n,
+                          match);
+            lookup_.held(s.look, n);
+        }
+        const double gain = lookup_.expect(s.look, LookupGate::class_of(match), n);
+        if (lookup_.pays(gain, n, rows, (double)rows)) wants = true;
+    }
+    return wants;
 }
 
 /* ------------------------------------------------------------------ the end of a step */

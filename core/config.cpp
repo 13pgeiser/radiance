@@ -84,10 +84,11 @@ static const Flag g_flags[] = {
                                         "(default 5000) falls back on the next step" },
     { "--issue-ahead",        "MODE",   "auto (default) | eager -- when the next decode step is\n"
                                         "issued before this one is read back: auto not while a\n"
-                                        "request waits or after a request ends; eager also then,\n"
-                                        "wherever the step after the commit could not change the\n"
-                                        "batch, so a request admissible only after an end it did\n"
-                                        "not predict starts a step later" },
+                                        "request waits, after a request ends, or with prompt\n"
+                                        "lookup alone; eager also then, wherever the step after\n"
+                                        "the commit could not change the batch, so a request\n"
+                                        "admissible only after an end it did not predict starts\n"
+                                        "a step later, as does a copy streak's first verify" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"

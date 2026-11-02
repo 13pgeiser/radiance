@@ -2113,14 +2113,35 @@ TEST(decoding_without_a_drafter_issues_steps_ahead) {
     CHECK_EQ(spec.stop(), 0);
 }
 
+/* Under --issue-ahead eager prompt lookup alone issues its plain steps ahead of the commit
+ * (Scheduler::step_next_locked) and verifies its proposals on steps built after one, so the reply
+ * is the plain run's and some steps ran ahead. */
+TEST(prompt_lookup_issues_its_plain_steps_ahead_under_eager) {
+    REQUIRE(world().ok);
+    Server plain, spec;
+    REQUIRE(plain.start(world().lfm2, kPlain));
+    std::vector<std::string> args = kSpec;
+    args.insert(args.end(), { "--issue-ahead", "eager" });
+    REQUIRE(spec.start(world().lfm2, args));
+    const std::vector<int32_t> p = prompt_ids(5, 80);
+    CHECK(tokens_of(post(plain.port, "/completion", completion(p, 32))) ==
+          tokens_of(post(spec.port, "/completion", completion(p, 32))));
+    const double ahead = metric(spec.port, "radiance:engine_steps_ahead_total");
+    if (!(ahead > 0)) fprintf(stderr, "    steps ahead %g\n", ahead);
+    CHECK(ahead > 0);
+    CHECK_EQ(plain.stop(), 0);
+    CHECK_EQ(spec.stop(), 0);
+}
+
 /* Six requests through two sequence slots under --issue-ahead eager: steps run ahead while the
- * others queue and behind a request that ended, and each reply is what it is alone. */
+ * others queue and behind a request that ended, with no drafter and with prompt lookup alone, and
+ * each reply is what it is alone. */
 TEST(eager_issue_ahead_under_a_queue_returns_what_each_request_returns_alone) {
     REQUIRE(world().ok);
     std::vector<std::vector<int32_t>> prompts;
     for (uint64_t i = 0; i < 6; ++i) prompts.push_back(prompt_ids(300 + i, 50 + 23 * i));
     const struct { const char* name; std::string World::*model; const char* n_spec; } kRuns[] = {
-        { "lfm2", &World::lfm2, "0" } };
+        { "lfm2", &World::lfm2, "0" }, { "qwen35", &World::qwen35_spec, "4" } };
     for (const auto& run : kRuns) {
         std::vector<std::vector<int32_t>> alone;
         {

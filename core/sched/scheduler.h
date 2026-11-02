@@ -337,8 +337,9 @@ public:
      *               instead) when only committed state can decide: a request awaiting admission,
      *               a prefill chunk to continue, a grammar, the context's end, or a pool that
      *               cannot grow. Under --issue-ahead eager a waiting request decides only where
-     *               the full step could admit it (queue_blocked), and a finished row is left out
-     *               rather than stopping the step.
+     *               the full step could admit it (queue_blocked), a finished row is left out
+     *               rather than stopping the step, and prompt lookup alone lets a plain step
+     *               ahead while its last lookup found nothing that pays (lookup_wants_).
      *   promote_next   once this step has committed: the next step becomes the open one.
      *
      * While the next step is open, commit() leaves continuing requests' blocks in place, and a
@@ -608,7 +609,8 @@ private:
      * --spec-ngram-max down to --spec-ngram-min tokens, longest first. `match`, if given, gets how
      * far the match behind the proposal runs back (NgramIndex::propose), -1 when the proposal did
      * not come from the index (--debug-draft-oracle). */
-    int draft_ngram(SchedReq& s, int depth, int* match = nullptr) const;
+    /* `out`, when given, receives the proposal instead of s.draft (lookup_after_commit). */
+    int draft_ngram(SchedReq& s, int depth, int* match = nullptr, int32_t* out = nullptr) const;
     /* Prompt lookup is the deployment's only drafter and --draft-window adaptive is on: its
      * proposals feed each sequence's estimate and are capped by its window, as a head's are. */
     bool lookup_adapt_ = false;
@@ -622,6 +624,11 @@ private:
      * counts once up front, and each verified proposal adds its drafts and expected yield. */
     int64_t    gate_rows_ = 0;
     double     gate_tokens_ = 0.0;
+    /* --issue-ahead eager with prompt lookup alone: a proposal on the text the last commit left
+     * passed the gate, so the step after the one in flight is built after its commit, where the
+     * lookup can verify (step_next_locked). Set by every commit (lookup_after_commit). */
+    bool       lookup_wants_ = false;
+    bool       lookup_after_commit();
     /* --debug-draft-oracle (draft_ngram): a fixed continuation the lookup proposes from instead,
      * with kDebugMiss of the drafts corrupted, so a verify accepts and rejects at every depth on
      * any model. A test harness; empty when not given. */

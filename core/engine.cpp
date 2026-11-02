@@ -555,9 +555,13 @@ int Engine::step_loop() {
     int idle = 0;
     std::vector<uint64_t> cancel;
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
-     * pass issued ahead would overwrite them. */
+     * pass issued ahead would overwrite them. Prompt lookup as the only drafter proposes from the
+     * committed text, so only under --issue-ahead eager, where the scheduler issues a plain step
+     * ahead while its last lookup found nothing that pays (Scheduler::step_next_locked); the
+     * card's acceptance then runs after every step, as without a drafter (issue_serial_drafter). */
     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
-                  (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
+                  (serial_drafting() || block_drafting() || cfg_.n_spec <= 0 ||
+                   cfg_.issue_ahead_eager);
     early_ids_ = !cfg_.kld() && !embedding_;
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
      * drafts nothing and an embedding model declares no drafter, so no server reaches this today;

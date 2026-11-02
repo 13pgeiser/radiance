@@ -6710,6 +6710,112 @@ TEST(eager_issues_ahead_while_the_heads_kv_refusal_stands) {
     }
 }
 
+/* With prompt lookup as the only drafter, eager issues plain steps ahead while the last commit's
+ * lookup finds nothing that pays, and builds the step after one that does after the commit, where
+ * the lookup verifies. Never behind a step that verifies lookup drafts. The text is the model's
+ * either way; auto issues nothing ahead. */
+namespace {
+struct LookupRun {
+    std::vector<int32_t> out;
+    int steps = 0, ahead = 0, verify_steps = 0, ahead_behind_verify = 0, misplaced = 0;
+};
+/* A reply of novel tokens, then a copy of a stretch of its prompt, then novel tokens again. */
+int32_t lookup_tok(const std::vector<int32_t>& prompt, int64_t q) {
+    if (q >= 20 && q < 80) return prompt[(size_t)(q - 20 + 16)];
+    return 50000 + (int32_t)q;
+}
+LookupRun lookup_run(bool eager) {
+    LookupRun run;
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 4;
+    f.cfg.issue_ahead_eager = eager;
+    CHECK_OK(f.start());
+    auto req = f.request(160, 110);
+    for (int i = 0; i < 160; ++i) req->prompt[(size_t)i] = 40000 + (int32_t)((i * 37) % 160);
+    req->speculation_fixed = true;
+    const std::vector<int32_t> prompt = req->prompt;
+    const uint64_t id = f.add(std::move(req));
+    std::vector<StepSlot> slots((size_t)f.cfg.max_seqs);
+    const RadBatch* b = f.sch.step();
+    for (int k = 0; b && k < 400; ++k) {
+        ++run.steps;
+        const StepPlan& p = f.sch.plan();
+        const size_t rows = p.e.size();
+        std::vector<int32_t> y((size_t)b->n_out + 1, -1), tok(rows, 0), acc(rows, 0);
+        std::vector<uint8_t> eos(rows, 0);
+        bool verifies = false;
+        for (size_t i = 0; i < rows; ++i) {
+            const StepEntry& e = p.e[i];
+            if (e.dev_out < 0) continue;
+            const int64_t q0 = (int64_t)f.sch.find(e.seq)->output.size();
+            int32_t a = 0;
+            while (a < e.n_spec && e.draft && e.draft[a] == lookup_tok(prompt, q0 + a)) ++a;
+            for (int j = 0; j <= e.n_spec; ++j)
+                y[(size_t)(e.dev_out + j)] = lookup_tok(prompt, q0 + j);
+            acc[i] = a;
+            tok[i] = lookup_tok(prompt, q0 + a);
+            verifies = verifies || e.n_spec > 0;
+        }
+        if (verifies) ++run.verify_steps;
+        AdvanceArgs ac = f.sch.advance_args(0);
+        ac.mode = ADV_ACCEPT;
+        ac.st = slots.data();
+        ac.src = y.data();
+        for (int i = 0; i < ac.n_seq; ++i) adv_row(ac, i);
+        /* The engine asks for a step ahead with prompt lookup alone only under eager
+         * (Engine::step_loop, pipelining_). */
+        const RadBatch* nb = eager ? f.sch.step_next() : nullptr;
+        if (nb) {
+            AdvanceArgs tr = f.sch.advance_args(0);
+            tr.mode = ADV_TRUNK;
+            tr.st = slots.data();
+            for (int i = 0; i < tr.n_seq; ++i) adv_row(tr, i);
+            ++run.ahead;
+            if (verifies) ++run.ahead_behind_verify;
+        }
+        Scheduler::StepResult res;
+        res.n_seq = (int)rows;
+        res.n_accepted = acc.data();
+        res.token = tok.data();
+        res.eos = eos.data();
+        CHECK_OK(f.sch.commit(res));
+        if (nb) {
+            f.sch.promote_next();
+            b = nb;
+        } else {
+            b = f.sch.step();
+        }
+        if (!b) break;
+        const StepPlan& q = f.sch.plan();
+        for (size_t i = 0; i < q.e.size(); ++i) {
+            const Request* r = f.sch.find(q.e[i].seq);
+            const int32_t at = b->cu_seqlens[i];
+            if (!r || r->output.empty() || b->token_ids[at] != r->output.back() ||
+                b->positions[at] != (int32_t)r->n_computed)
+                ++run.misplaced;
+        }
+    }
+    run.out = f.sch.find(id)->output;
+    return run;
+}
+}  /* namespace */
+
+TEST(eager_pipelines_prompt_lookup_alone_between_its_verifies) {
+    const LookupRun a = lookup_run(false), e = lookup_run(true);
+    CHECK_EQ(a.out.size(), (size_t)110);
+    CHECK(a.out == e.out);
+    CHECK(e.ahead > 10);                             /* the novel stretches run ahead */
+    CHECK(e.verify_steps > 0);                       /* the copied stretch is verified */
+    CHECK_EQ(e.ahead_behind_verify, 0);
+    CHECK_EQ(a.misplaced, 0);
+    CHECK_EQ(e.misplaced, 0);
+    CHECK(e.steps < a.steps + 4);                    /* a verify a step late, no more */
+    if (!(e.ahead > 10 && e.verify_steps > 0))
+        fprintf(stderr, "    auto %d steps (%d verify); eager %d steps (%d verify, %d ahead)\n",
+                a.steps, a.verify_steps, e.steps, e.verify_steps, e.ahead);
+}
+
 /* ================================================================== a block drafter on the card */
 namespace {
 /* Every pass of a block drafter's run: each step's trunk batch, then its context and query

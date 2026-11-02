@@ -842,12 +842,14 @@ struct Config {
     int64_t preempt_wait_ms = 5000;
     /* --issue-ahead auto|eager: when a decode step's successor is issued before the step is read
      * back (Scheduler::step_next). auto (the default) leaves the next step to the full step after
-     * the commit whenever a request waits or a carried request has just ended. eager issues ahead
-     * in those cases too, wherever that full step could not change the batch: no waiting request
-     * it could admit (no free sequence slot, or the head's KV refusal standing) and no running one
-     * predicted to end, with a finished row left out. The cost: a request that the commit in
+     * the commit whenever a request waits, a carried request has just ended, or prompt lookup is
+     * the only drafter. eager issues ahead in those cases too, wherever that full step could not
+     * change the batch: no waiting request it could admit (no free sequence slot, or the head's KV
+     * refusal standing) and no running one predicted to end, with a finished row left out, and
+     * prompt lookup's plain steps while no proposal pays. The cost: a request that the commit in
      * flight makes room for without the scheduler foreseeing it (an end it did not predict,
-     * rejected drafts' blocks) starts a step later. */
+     * rejected drafts' blocks) starts a step later, and so does the first verify of a copy
+     * streak. */
     bool    issue_ahead_eager = false;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
