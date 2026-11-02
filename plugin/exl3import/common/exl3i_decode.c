@@ -7,24 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-const char* exl3i_rate_str(int m, char* buf) {
-    snprintf(buf, 16, "%g", m / 16.0);
-    return buf;
-}
-
-int exl3i_rate_parse(const char* s) {
-    char want[16];
-    char* end = 0;
-    double x;
-    int m;
-    if (!s || !*s) return -1;
-    x = strtod(s, &end);
-    if (*end || !(x > 0) || x > 8) return -1;
-    m = (int)lround(x * 16.0);
-    if (!exl3i_rate_ok(m) || strcmp(exl3i_rate_str(m, want), s) != 0) return -1;   /* one spelling a rate */
-    return m;
-}
-
 int exl3i_mask(int n) {
     int m = 0, i;
     for (i = 0; i < 16; ++i) if (((i + 1) * n) / 16 - (i * n) / 16) m |= 1 << i;

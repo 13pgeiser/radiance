@@ -1,0 +1,550 @@
+// exl3i_gpu_test.hip -- the exl3i row's device selftest: the row through its plugin ABI (layout / relayout hooks,
+// scratch hook, launch) against the C oracle (common/exl3i_decode.c), plus the decode policies alone. Usage:
+//   exl3i_gpu_test EXL3I.so [EXL3_R4D.so]
+// Sections (each prints its own line; the last line is PASS or FAIL with the count):
+//   A  decode: every rate m = 2..128 (even) x both codebooks, the policy the launcher picks (RateInt / RateFrac),
+//      every lane's fragment of 128 random tiles, bit for bit against exl3i_decode_tile
+//   B  GEMM at every rate x codebook, [256, 256], M = 1 (the decode band) and M = 17 (MT tiles): y against x . W^T
+//      in double (W the oracle's decode); row 0 of both runs byte-identical (MT 1 and MT 4 forms)
+//   C  shapes and dtypes on a rate sample: M in {1, 15, 16, 17, 511, 512, 513, 952} (the T2 threshold's
+//      neighbours), y bf16 / f16 / f32, a f16 / bf16 (a padded row pitch), the stacked seam (suh.1), the GDN
+//      ssm_out input [T, 48, 128] read as [T, 6144]
+//   D  T2 (two-pass prefill) and nt_pass byte-identical at M = 600 (EXL3I_T2_OFF)
+//   E  integer K, mul1: byte-identical to exl3r4d's row (V2's kernel) on the same weight, when EXL3_R4D.so is given
+//   F  refusals: bad rate / codebook / act strings, a rate that disagrees with the encoding, suh.1 with N % 256,
+//      operands of the wrong dtype or shape
+// The plugin's build id (rad_plugin_info) is printed first: a result belongs to that build.
+#include <hip/hip_runtime.h>
+#include "exl3i_rate.hip.h"
+#include "exl3i.h"
+#include "exl3i_dev.h"
+#include "exl3_encoding.h"
+#include "exl3_layout.h"
+#include "exl3i_decode.h"
+#include "exl3_decode.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <vector>
+
+#define HIPCHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::fprintf(stderr, "%s: %s\n", #x, hipGetErrorString(e_)); std::exit(2); } } while (0)
+
+static void dfree(void* p) { if (p) (void)hipFree(p); }
+
+static int FAILS = 0;
+static void fail(const std::string& what) { ++FAILS; std::fprintf(stderr, "FAIL: %s\n", what.c_str()); }
+
+static uint64_t RNG = 0x9E3779B97F4A7C15ull;
+static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
+static float rndn() {   // ~N(0, 1)
+    float s = 0; for (int i = 0; i < 4; ++i) s += (rnd() & 0xFFFF) / 65536.0f; return (s - 2.0f) * 1.7320508f;
+}
+
+static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t u; std::memcpy(&u, &h, 2); return u; }
+static float h2f(uint16_t u) { _Float16 h; std::memcpy(&h, &u, 2); return (float)h; }
+static uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (uint16_t)(u >> 16); }
+static float bf2f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; }
+
+// ============================================================================= A: the decode policies alone
+template <class R>
+__global__ void k_dec(const unsigned* words, int m, unsigned short* out) {
+    const int lane = threadIdx.x, tile = blockIdx.x;
+    const R P(lane, m);
+    const unsigned* tw = words + (size_t)tile * R::words(m);
+    unsigned w[2][R::NW];
+    for (int r = 0; r < 2; r++)
+        for (int x = 0; x < R::NW; x++) w[r][x] = tw[P.woff[r][x]];
+    union { v8h f; unsigned short h[8]; } u;
+    u.f = P.decode(w);
+    const int n = lane & 15, hh = lane >> 4, base = 32 * (n & 7) + 4 * (n >> 3) + 16 * hh;
+    for (int e = 0; e < 8; e++) out[(size_t)tile * 256 + base + 8 * ((e >> 1) & 1) + (e & 1) + 2 * (e >> 2)] = u.h[e];
+}
+
+template <int CB>
+static const void* dec_fn(int m) {   // the launcher's choice (exl3i_nt.hip.h exl3i_launch_cb)
+    if (m % 16 == 0) switch (m / 16) {
+        case 1: return (const void*)k_dec<RateInt<1, CB>>;
+        case 2: return (const void*)k_dec<RateInt<2, CB>>;
+        case 3: return (const void*)k_dec<RateInt<3, CB>>;
+        case 4: return (const void*)k_dec<RateInt<4, CB>>;
+        case 5: return (const void*)k_dec<RateInt<5, CB>>;
+        case 6: return (const void*)k_dec<RateInt<6, CB>>;
+        case 7: return (const void*)k_dec<RateInt<7, CB>>;
+        default: return (const void*)k_dec<RateInt<8, CB>>;
+    }
+    if (m < 16) return (const void*)k_dec<RateFrac<CB, 1>>;
+    if (m < 80) return (const void*)k_dec<RateFrac<CB, 0>>;
+    return (const void*)k_dec<RateFrac<CB, 2>>;
+}
+
+static void test_decode() {
+    const int T = 128;
+    unsigned* dw; unsigned short* dout;
+    HIPCHECK(hipMalloc(&dw, (size_t)T * 64 * 4));
+    HIPCHECK(hipMalloc(&dout, (size_t)T * 256 * 2));
+    long bad = 0, n = 0;
+    for (int cb = 0; cb < 2; ++cb)
+        for (int m = 2; m <= 128; m += 2) {
+            const int W = m / 2;
+            std::vector<uint32_t> h((size_t)T * W);
+            for (auto& x : h) x = rnd() ^ (rnd() << 16);
+            HIPCHECK(hipMemcpy(dw, h.data(), h.size() * 4, hipMemcpyHostToDevice));
+            void* args[] = { &dw, (void*)&m, &dout };
+            const void* fn = cb ? dec_fn<1>(m) : dec_fn<0>(m);
+            HIPCHECK(hipLaunchKernel(fn, dim3(T), dim3(32), args, 0, 0));
+            std::vector<uint16_t> o((size_t)T * 256);
+            HIPCHECK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
+            long b = 0;
+            for (int t = 0; t < T; ++t) {
+                uint16_t va[256];
+                exl3i_decode_tile(&h[(size_t)t * W], m, cb, va, nullptr);
+                for (int p = 0; p < 256; ++p) b += o[(size_t)t * 256 + p] != va[p];
+            }
+            if (b) { char s[96]; std::snprintf(s, sizeof s, "A decode m %d cb %d: %ld values differ", m, cb, b); fail(s); }
+            bad += b; n += (long)T * 256;
+        }
+    dfree(dw); dfree(dout);
+    std::printf("A decode: %ld values over 64 rates x 2 codebooks, %ld differ\n", n, bad);
+}
+
+// ============================================================================= the row through its ABI
+struct Plugin {
+    void* h = nullptr;
+    const RadKernelInfo* row = nullptr;
+    const RadPluginInfo* info = nullptr;
+};
+
+static Plugin open_plugin(const char* path, const char* op) {
+    Plugin P;
+    P.h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!P.h) { std::fprintf(stderr, "dlopen %s: %s\n", path, dlerror()); std::exit(2); }
+    auto ver = (uint32_t (*)())dlsym(P.h, "rad_plugin_abi_version");
+    auto inf = (const RadPluginInfo* (*)())dlsym(P.h, "rad_plugin_info");
+    auto cnt = (int (*)())dlsym(P.h, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(P.h, "rad_kernel_at");
+    if (!ver || !inf || !cnt || !at || ver() != RAD_ABI_VERSION) { std::fprintf(stderr, "%s: not an ABI %d plugin\n", path, RAD_ABI_VERSION); std::exit(2); }
+    P.info = inf();
+    for (int i = 0; i < cnt(); ++i)
+        if (!std::strcmp(at(i)->op, op)) P.row = at(i);
+    if (!P.row) { std::fprintf(stderr, "%s: no row for %s\n", path, op); std::exit(2); }
+    return P;
+}
+
+static Plugin PI, PR;   // exl3i, exl3r4d (optional)
+
+struct Weight {   // host copies
+    int m, cb, N, K;
+    bool stacked;
+    std::vector<uint32_t> rec;   // the container's record plane: [N/16][(K/16) m/2]
+    std::vector<uint16_t> suh, suh1, svh;
+    std::vector<float> W;        // the oracle's decode, [N][K]
+};
+
+static Weight make_weight(int m, int cb, int N, int K, bool stacked, bool decode = true) {
+    Weight w{m, cb, N, K, stacked, {}, {}, {}, {}, {}};
+    w.rec.resize((size_t)(N / 16) * exl3i_row_words(K, m));
+    for (auto& x : w.rec) x = rnd() ^ (rnd() << 16);
+    auto scales = [](std::vector<uint16_t>& v, int n) {   // signs x a scale near 1 (as the quantizer's)
+        v.resize(n);
+        for (auto& x : v) x = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+    };
+    scales(w.suh, K); scales(w.svh, N);
+    if (stacked) scales(w.suh1, K);
+    if (!decode) return w;   // a weight only the refusals see (the oracle wants a stacked weight's rows in 256s)
+    w.W.resize((size_t)N * K);
+    Exl3iView v{};
+    v.rows = N; v.cols = K; v.m = m; v.cb = cb; v.record = w.rec.data(); v.suh = w.suh.data();
+    v.suh1 = stacked ? w.suh1.data() : nullptr; v.svh = w.svh.data();
+    if (exl3i_decode_rows(&v, 0, N, w.W.data()) != 0) { std::fprintf(stderr, "oracle decode failed\n"); std::exit(2); }
+    return w;
+}
+
+struct Params {
+    char rate[16], codebook[16], act[16];
+    std::vector<RadParam> p;
+    Params(int M, int N, int K, const char* rt, const char* cb, const char* ac) {
+        std::snprintf(rate, sizeof rate, "%s", rt); std::snprintf(codebook, sizeof codebook, "%s", cb);
+        std::snprintf(act, sizeof act, "%s", ac);
+        p = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K), RAD_STR("rate", rate), RAD_STR("codebook", codebook),
+              RAD_STR("act", act) };
+    }
+};
+
+static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1, int64_t pitch = -1) {
+    RadTensor t{};
+    t.data = d; t.dtype = dt; t.rank = 2; t.shape[0] = r0; t.shape[1] = r1; t.stride[0] = pitch < 0 ? r1 : pitch; t.stride[1] = 1;
+    return t;
+}
+
+struct Dev {   // the weight's operands on the device, as the row stores them
+    void *rec = nullptr, *suh = nullptr, *suh1 = nullptr, *svh = nullptr;
+    ~Dev() { dfree(rec); dfree(suh); dfree(suh1); dfree(svh); }
+};
+
+static void* upload(const void* h, size_t n) { void* d; HIPCHECK(hipMalloc(&d, n)); HIPCHECK(hipMemcpy(d, h, n, hipMemcpyHostToDevice)); return d; }
+
+// The weight through exl3i's layout and relayout hooks (operand by operand, as the engine's loader does).
+static int store_weight(const Weight& w, const Params& pa, Dev* d) {
+    RadEncoding e;
+    if (exl3i_encoding_make(w.m, w.cb, w.stacked, w.N, w.K, &e) != RAD_OK) return RAD_E_INVAL;
+    struct { int opd, plane; const void* data; uint32_t dt; int64_t r, c; void** out; } ops[4] = {
+        { EXL3I_OPD_RECORD, EXL3I_PLANE_RECORD, w.rec.data(), RAD_U32, w.N / 16, exl3i_row_words(w.K, w.m), &d->rec },
+        { EXL3I_OPD_SUH, EXL3I_PLANE_SUH, w.suh.data(), RAD_F16, 1, w.K, &d->suh },
+        { EXL3I_OPD_SVH, EXL3I_PLANE_SVH, w.svh.data(), RAD_F16, w.N, 1, &d->svh },
+        { EXL3I_OPD_SUH1, EXL3I_PLANE_SUH1, w.suh1.data(), RAD_F16, 1, w.K, &d->suh1 },
+    };
+    for (int i = 0; i < (w.stacked ? 4 : 3); ++i) {
+        RadTensor pl = tensor((void*)ops[i].data, ops[i].dt, ops[i].r, ops[i].c);
+        RadLayout L;
+        int sel = ops[i].plane;
+        int rc = PI.row->layout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, &pl, 1, &L);
+        if (rc != RAD_OK) return rc;
+        std::vector<char> buf((size_t)L.bytes);
+        rc = PI.row->relayout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, &pl, 1, buf.data(), L.bytes);
+        if (rc != RAD_OK) return rc;
+        // unrelayout gives the plane back exactly
+        std::vector<char> back((size_t)rad_enc_row_bytes(ops[i].dt, ops[i].c) * ops[i].r);
+        RadTensor pb = pl; pb.data = back.data();
+        rc = PI.row->unrelayout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, buf.data(), L.bytes, &pb, 1);
+        if (rc != RAD_OK || std::memcmp(back.data(), ops[i].data, back.size())) fail("unrelayout does not give the plane back");
+        *ops[i].out = upload(buf.data(), buf.size());
+    }
+    return RAD_OK;
+}
+
+struct Run {
+    int M; uint32_t xdt, ydt; int xpad; bool x3d;
+};
+
+// One launch through the row. y comes back as raw bytes [M][N] of ydt. Returns the launch's status.
+static int launch(const Plugin& P, const Params& pa, const Weight& w, void* rec, void* suh, void* suh1, void* svh,
+                  const Run& r, const void* dx, std::vector<char>* y, uint32_t rec_dt, int64_t rec_r, int64_t rec_c) {
+    const int64_t xp = w.K + r.xpad;
+    RadTensor t[6]{};
+    t[0] = tensor((void*)dx, r.xdt, r.M, w.K, xp);
+    if (r.x3d) { t[0].rank = 3; t[0].shape[1] = w.K / 128; t[0].shape[2] = 128; t[0].stride[0] = xp; t[0].stride[1] = 128; t[0].stride[2] = 1; }
+    t[1] = tensor(rec, rec_dt, rec_r, rec_c);
+    t[2] = tensor(suh, RAD_F16, 1, w.K);
+    t[3] = tensor(svh, RAD_F16, w.N, 1);
+    t[4] = tensor(suh1, RAD_F16, 1, w.K);
+    if (!suh1) t[4].data = nullptr;
+    const size_t yb = (size_t)r.M * w.N * rad_dtype_bytes(r.ydt, 1);
+    void* dy; HIPCHECK(hipMalloc(&dy, yb)); HIPCHECK(hipMemset(dy, 0xCD, yb));
+    t[5] = tensor(dy, r.ydt, r.M, w.N);
+    RadArgs a{};
+    a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
+    const int64_t sb = P.row->scratch ? P.row->scratch(&a) : 0;
+    void* sc = nullptr;
+    if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+    a.scratch = sc; a.scratch_bytes = sb;
+    const int rc = P.row->launch(&a, nullptr);
+    HIPCHECK(hipDeviceSynchronize());
+    y->resize(yb);
+    HIPCHECK(hipMemcpy(y->data(), dy, yb, hipMemcpyDeviceToHost));
+    dfree(dy); dfree(sc);
+    return rc;
+}
+
+static float out_val(const std::vector<char>& y, uint32_t dt, size_t i) {
+    if (dt == RAD_F32) { float f; std::memcpy(&f, y.data() + 4 * i, 4); return f; }
+    uint16_t u; std::memcpy(&u, y.data() + 2 * i, 2);
+    return dt == RAD_F16 ? h2f(u) : bf2f(u);
+}
+
+static double ulp_of(uint32_t dt, double v) {
+    v = std::fabs(v);
+    if (dt == RAD_F32) return 0.0;
+    const int e = v > 0 ? (int)std::floor(std::log2(v)) : -14;
+    return std::ldexp(1.0, (e < -14 ? -14 : e) - (dt == RAD_F16 ? 10 : 7));
+}
+
+static const char* dtn(uint32_t dt) { return dt == RAD_F32 ? "f32" : dt == RAD_F16 ? "f16" : dt == RAD_BF16 ? "bf16" : "?"; }
+
+// x on the host (as floats the device sees) and the device copy
+static std::vector<float> make_x(const Run& r, int K, void** dx) {
+    const int64_t xp = K + r.xpad;
+    std::vector<uint16_t> raw((size_t)r.M * xp, 0);
+    std::vector<float> xf((size_t)r.M * K);
+    for (int i = 0; i < r.M; ++i)
+        for (int k = 0; k < K; ++k) {
+            const float v = rndn();
+            const uint16_t u = r.xdt == RAD_F16 ? f2h(v) : f2bf(v);
+            raw[(size_t)i * xp + k] = u;
+            xf[(size_t)i * K + k] = r.xdt == RAD_F16 ? h2f(u) : bf2f(u);
+        }
+    *dx = upload(raw.data(), raw.size() * 2);
+    return xf;
+}
+
+// y against x . W^T in double: rms of the error over rms of y, and the worst element over its tolerance
+// (one ulp of the output type at |y| + 4e-3 rms(y): the device rounds the rotated rows to f16)
+static bool check_y(const Weight& w, const std::vector<float>& xf, const Run& r, const std::vector<char>& y,
+                    const std::string& tag, double* rel_out = nullptr) {
+    double se = 0, sr = 0;
+    std::vector<double> ref((size_t)r.M * w.N);
+    for (int i = 0; i < r.M; ++i)
+        for (int n = 0; n < w.N; ++n) {
+            double s = 0;
+            const float* xr = &xf[(size_t)i * w.K];
+            const float* wr = &w.W[(size_t)n * w.K];
+            for (int k = 0; k < w.K; ++k) s += (double)xr[k] * wr[k];
+            ref[(size_t)i * w.N + n] = s;
+            sr += s * s;
+        }
+    const double rms = std::sqrt(sr / ref.size());
+    double worst = 0;
+    bool finite = true;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double v = out_val(y, r.ydt, i), d = v - ref[i];
+        if (!std::isfinite(v)) finite = false;
+        se += d * d;
+        const double q = std::fabs(d) / (ulp_of(r.ydt, ref[i]) + 4e-3 * rms);
+        if (q > worst) worst = q;
+    }
+    const double rel = std::sqrt(se / ref.size()) / rms;
+    const double lim = r.ydt == RAD_BF16 ? 4e-3 : 1.5e-3;
+    const bool ok = finite && rel < lim && worst <= 1.0;
+    if (rel_out) *rel_out = rel;
+    if (!ok) {
+        char s[256];
+        std::snprintf(s, sizeof s, "%s: rel rms err %.3g (limit %.3g), worst element %.3g x its tolerance%s", tag.c_str(),
+                      rel, lim, worst, finite ? "" : ", NOT FINITE");
+        fail(s);
+    }
+    return ok;
+}
+
+// the container's row-major tile table -> exllamav3's k-major tile order (nt.c's relayout, written out again here)
+static void rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out) {
+    const int64_t nt = rows / 16, kt = cols / 16, W = m / 2;
+    for (int64_t tn = 0; tn < nt; ++tn)
+        for (int64_t tk = 0; tk < kt; ++tk) std::memcpy(out + (tk * nt + tn) * W, rec + (tn * kt + tk) * W, (size_t)W * 4);
+}
+
+static std::string rate_s(int m) { char b[16]; return exl3i_rate_str(m, b); }
+
+// One case end to end: weight -> hooks -> launch -> check. y returned for byte comparisons.
+static bool gemm_case(int m, int cb, int N, int K, bool stacked, const Run& r, std::vector<char>* yout = nullptr,
+                      Weight* wkeep = nullptr, std::vector<float>* xkeep = nullptr, void** dxkeep = nullptr, double* rel = nullptr) {
+    Weight w = make_weight(m, cb, N, K, stacked);
+    Params pa(r.M, N, K, rate_s(m).c_str(), exl3i_codebook_name(cb), "f16");
+    Dev d;
+    int rc = store_weight(w, pa, &d);
+    char tag[160];
+    std::snprintf(tag, sizeof tag, "m %d (K%s) %s [%d, %d]%s M %d a %s y %s%s%s", m, rate_s(m).c_str(), exl3i_codebook_name(cb),
+                  N, K, stacked ? " stacked" : "", r.M, dtn(r.xdt), dtn(r.ydt), r.xpad ? " padded" : "", r.x3d ? " 3-D" : "");
+    if (rc != RAD_OK) { fail(std::string(tag) + ": the layout hooks refused (" + std::to_string(rc) + ")"); return false; }
+    void* dx = nullptr;
+    std::vector<float> xf = make_x(r, K, &dx);
+    std::vector<char> y;
+    rc = launch(PI, pa, w, d.rec, d.suh, stacked ? d.suh1 : nullptr, d.svh, r, dx, &y, EXL3I_DT_TILES, N / 16,
+                exl3i_row_words(K, m));
+    bool ok = rc == RAD_OK;
+    if (!ok) fail(std::string(tag) + ": launch returned " + std::to_string(rc));
+    else ok = check_y(w, xf, r, y, tag, rel);
+    if (yout) *yout = y;
+    if (wkeep) *wkeep = w;
+    if (xkeep) *xkeep = xf;
+    if (dxkeep) *dxkeep = dx; else dfree(dx);
+    return ok;
+}
+
+// ============================================================================= B: every rate x codebook
+static void test_rates() {
+    int n = 0, bad = 0;
+    double worst = 0;
+    for (int cb = 0; cb < 2; ++cb)
+        for (int m = 2; m <= 128; m += 2) {
+            const uint64_t seed = RNG;
+            std::vector<char> y1, y17;
+            double r1 = 0, r17 = 0;
+            const bool a = gemm_case(m, cb, 256, 256, false, Run{1, RAD_F16, RAD_F16, 0, false}, &y1, nullptr, nullptr, nullptr, &r1);
+            RNG = seed;   // the same weight and the same first row of x
+            const bool b = gemm_case(m, cb, 256, 256, false, Run{17, RAD_F16, RAD_F16, 0, false}, &y17, nullptr, nullptr, nullptr, &r17);
+            const bool same = y1.size() && y17.size() >= y1.size() && !std::memcmp(y1.data(), y17.data(), y1.size());
+            if (!same) fail("B m " + std::to_string(m) + " cb " + std::to_string(cb) + ": row 0 differs between M = 1 and M = 17");
+            n += 2; bad += !a + !b + !same;
+            worst = std::max(worst, std::max(r1, r17));
+        }
+    std::printf("B every rate: %d GEMMs (64 rates x 2 codebooks x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes\n",
+                n, bad, worst);
+}
+
+// ============================================================================= C: shapes and dtypes
+static void test_shapes() {
+    const int rates[] = { 2, 8, 14, 20, 36, 40, 48, 62, 64, 84, 100, 112, 126, 128 };
+    const int Ms[] = { 1, 15, 16, 17, 511, 512, 513, 952 };
+    const uint32_t ydts[] = { RAD_BF16, RAD_F16, RAD_F32 };
+    int n = 0, bad = 0, i = 0;
+    for (int m : rates)
+        for (int j = 0; j < 3; ++j, ++i) {
+            const int M = Ms[i % 8];
+            const Run r{M, (i % 2) ? RAD_BF16 : RAD_F16, ydts[i % 3], (i % 4 == 1) ? 64 : 0, false};
+            const bool stacked = j == 1;
+            const int N = j == 2 ? 384 : 512, K = j == 0 ? 1024 : 256;
+            bad += !gemm_case(m, i % 2, N, K, stacked, r);
+            ++n;
+        }
+    // GDN ssm_out: [T, 48, 128] read as [T, 6144]; and a padded 3-D pitch
+    for (int m : { 40, 64, 100 }) {
+        bad += !gemm_case(m, 1, 256, 6144, false, Run{33, RAD_BF16, RAD_BF16, 0, true});
+        bad += !gemm_case(m, 1, 256, 6144, false, Run{600, RAD_BF16, RAD_BF16, 0, true});
+        n += 2;
+    }
+    std::printf("C shapes and dtypes: %d GEMMs (M 1..952 across the T2 threshold, y bf16 / f16 / f32, a f16 / bf16, "
+                "padded pitch, stacked, GDN 3-D), %d failed\n", n, bad);
+}
+
+// ============================================================================= D: T2 and nt_pass byte-identical
+static void test_t2() {
+    int n = 0, bad = 0;
+    for (int m : { 8, 36, 40, 64, 100, 128 })
+        for (int cb = 0; cb < 2; ++cb) {
+            const uint64_t seed = RNG;
+            std::vector<char> ya, yb;
+            unsetenv("EXL3I_T2_OFF");
+            const bool a = gemm_case(m, cb, 512, 512, cb == 1, Run{600, RAD_F16, RAD_BF16, 0, false}, &ya);
+            RNG = seed;
+            setenv("EXL3I_T2_OFF", "1", 1);
+            const bool b = gemm_case(m, cb, 512, 512, cb == 1, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
+            unsetenv("EXL3I_T2_OFF");
+            const bool same = a && b && ya == yb;
+            if (!same) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass differ");
+            bad += !same; ++n;
+        }
+    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d not byte-identical\n", n, bad);
+}
+
+// ============================================================================= E: integer K = exl3r4d (V2's kernel)
+static void test_vs_r4d() {
+    if (!PR.row) { std::printf("E vs exl3r4d: skipped (no EXL3_R4D.so given)\n"); return; }
+    int n = 0, bad = 0;
+    for (int bits = 1; bits <= 8; ++bits)
+        for (int M : { 1, 17, 600 }) {
+            const bool stacked = M == 17;
+            const int N = 512, K = 512;
+            std::vector<char> yi;
+            Weight w;
+            std::vector<float> xf;
+            void* dx = nullptr;
+            const Run r{M, RAD_F16, RAD_BF16, 0, false};
+            gemm_case(16 * bits, 0, N, K, stacked, r, &yi, &w, &xf, &dx);
+            // the same weight as canonical exl3 codes, through exl3r4d's hooks and launch
+            std::vector<uint32_t> tiles(w.rec.size());
+            rows_to_tiles(w.rec.data(), N, K, 16 * bits, tiles.data());
+            const int64_t rb = exl3_codes_row_bytes(K, bits);
+            std::vector<uint8_t> codes((size_t)N * rb, 0);
+            exl3_record_to_codes((const uint16_t*)tiles.data(), N, K, bits, codes.data(), rb);
+            RadEncoding e;
+            exl3_encoding_make(bits, EXL3_CB_MUL1, stacked, &e);
+            char dt[16];
+            std::snprintf(dt, sizeof dt, "exl3k%d", bits);
+            std::vector<RadParam> p = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K), RAD_STR("dtype", dt),
+                                        RAD_STR("codebook", "mul1"), RAD_STR("act", "f16") };
+            RadTensor pl = tensor(codes.data(), exl3_codes_dtype(bits), N, K);
+            pl.stride[0] = rb;
+            RadLayout L;
+            int sel = 0;
+            int rc = PR.row->layout(p.data(), (int)p.size(), 1, &e, &sel, &pl, 1, &L);
+            std::vector<char> buf(rc == RAD_OK ? (size_t)L.bytes : 0);
+            if (rc == RAD_OK) rc = PR.row->relayout(p.data(), (int)p.size(), 1, &e, &sel, &pl, 1, buf.data(), L.bytes);
+            if (rc != RAD_OK) { fail("E exl3r4d's hooks refused K" + std::to_string(bits)); ++bad; ++n; dfree(dx); continue; }
+            void* drec = upload(buf.data(), buf.size());
+            void* dsuh = upload(w.suh.data(), w.suh.size() * 2);
+            void* dsvh = upload(w.svh.data(), w.svh.size() * 2);
+            void* dsuh1 = stacked ? upload(w.suh1.data(), w.suh1.size() * 2) : nullptr;
+            Params dummy(M, N, K, "1", "mul1", "f16");
+            dummy.p = p;
+            std::vector<char> yr;
+            rc = launch(PR, dummy, w, drec, dsuh, dsuh1, dsvh, r, dx, &yr, L.dtype, N, K);
+            const bool same = rc == RAD_OK && yr == yi;
+            if (!same) fail("E K" + std::to_string(bits) + " M " + std::to_string(M) + ": exl3i and exl3r4d differ (rc " + std::to_string(rc) + ")");
+            bad += !same; ++n;
+            dfree(drec); dfree(dsuh); dfree(dsvh); dfree(dsuh1); dfree(dx);
+        }
+    std::printf("E vs exl3r4d (integer K1-8, mul1, M 1 / 17 stacked / 600): %d, %d not byte-identical\n", n, bad);
+}
+
+// ============================================================================= F: refusals
+static void test_refusals() {
+    int n = 0, bad = 0;
+    auto expect = [&](int got, int want, const char* what) {
+        ++n;
+        if (got != want) { ++bad; fail(std::string("F ") + what + ": got " + std::to_string(got) + ", want " + std::to_string(want)); }
+    };
+    Exl3iGeom g;
+    { Params p(1, 256, 256, "2.3", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "rate 2.3"); }
+    { Params p(1, 256, 256, "2.50", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "rate 2.50 (not canonical)"); }
+    { Params p(1, 256, 256, "8.125", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "rate 8.125"); }
+    { Params p(1, 256, 256, "2.5", "mcg", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "codebook mcg"); }
+    { Params p(1, 256, 256, "2.5", "mul1", "a8g100"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g100"); }
+    { Params p(1, 256, 200, "2.5", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_SHAPE, "K 200"); }
+    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 4, &g), RAD_E_SCHEMA, "no codebook"); }
+    // the layout hook: the op's rate or codebook against the encoding's
+    Weight w = make_weight(40, 1, 256, 256, false);
+    RadEncoding e;
+    exl3i_encoding_make(40, 1, 0, 256, 256, &e);
+    RadTensor pl = tensor(w.rec.data(), RAD_U32, 16, exl3i_row_words(256, 40));
+    RadLayout L;
+    int sel = EXL3I_PLANE_RECORD;
+    { Params p(1, 256, 256, "2.25", "mul1i8", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_DTYPE, "layout: op rate 2.25, encoding 2.5"); }
+    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_DTYPE, "layout: op mul1, encoding mul1i8"); }
+    { Params p(1, 512, 256, "2.5", "mul1i8", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_SHAPE, "layout: N 512 on a [256, 256] weight"); }
+    { Params p(1, 256, 256, "2.5", "mul1i8", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_A, &e, &sel, &pl, 1, &L), RAD_E_UNSUPPORTED, "layout: operand a"); }
+    { Params p(1, 256, 256, "2.5", "mul1i8", "f16"); RadTensor b = pl; b.dtype = RAD_I32;
+      expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &b, 1, &L), RAD_E_DTYPE, "layout: record as i32"); }
+    { Params p(1, 256, 256, "2.5", "mul1i8", "f16"); int s2 = EXL3I_PLANE_SUH;
+      expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &s2, &pl, 1, &L), RAD_E_SHAPE, "layout: record operand given the suh plane"); }
+    { Params p(1, 256, 256, "2.5", "mul1i8", "f16"); int s2 = EXL3I_PLANE_SUH;
+      RadTensor b = tensor(w.suh.data(), RAD_F16, 1, 256);
+      expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_SUH1, &e, &s2, &b, 1, &L), RAD_E_SHAPE, "layout: suh.1 of an unstacked weight"); }
+    // launches the row must refuse
+    {
+        Params pa(1, 256, 256, "2.5", "mul1i8", "f16");
+        Dev d;
+        store_weight(w, pa, &d);
+        void* dx = nullptr;
+        make_x(Run{1, RAD_F16, RAD_F16, 0, false}, 256, &dx);
+        std::vector<char> y;
+        Params pa8(1, 256, 256, "2.5", "mul1i8", "a8t");
+        expect(launch(PI, pa8, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, EXL3I_DT_TILES, 16,
+                      exl3i_row_words(256, 40)), RAD_E_UNSUPPORTED, "launch: act a8t");
+        expect(launch(PI, pa, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, RAD_U32, 16,
+                      exl3i_row_words(256, 40)), RAD_E_SHAPE, "launch: the record not in the stored form");
+        expect(launch(PI, pa, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_I32, 0, false}, dx, &y, EXL3I_DT_TILES, 16,
+                      exl3i_row_words(256, 40)), RAD_E_DTYPE, "launch: y i32");
+        Weight w3 = make_weight(40, 1, 384, 256, true, false);
+        Params p3(1, 384, 256, "2.5", "mul1i8", "f16");
+        Dev d3;
+        expect(store_weight(w3, p3, &d3), RAD_OK, "store a [384, 256] stacked weight");
+        expect(launch(PI, p3, w3, d3.rec, d3.suh, d3.suh1, d3.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, EXL3I_DT_TILES, 24,
+                      exl3i_row_words(256, 40)), RAD_E_SHAPE, "launch: suh.1 with N % 256");
+        dfree(dx);
+    }
+    std::printf("F refusals: %d, %d wrong\n", n, bad);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: exl3i_gpu_test EXL3I.so [EXL3_R4D.so]\n"); return 2; }
+    PI = open_plugin(argv[1], EXL3I_OP_NT);
+    if (argc > 2) PR = open_plugin(argv[2], "exl3_dense");
+    hipDeviceProp_t prop;
+    HIPCHECK(hipGetDeviceProperties(&prop, 0));
+    std::printf("exl3i %s -- %s (%s); device %s %s\n", PI.info->version, PI.info->description, PI.info->build_target, prop.name,
+                prop.gcnArchName);
+    if (PR.row) std::printf("exl3r4d %s -- %s\n", PR.info->version, PR.info->description);
+    test_decode();
+    test_rates();
+    test_shapes();
+    test_t2();
+    test_vs_r4d();
+    test_refusals();
+    std::printf("EXL3I GPU TEST %s", FAILS ? "FAIL" : "PASS");
+    if (FAILS) std::printf(" (%d)", FAILS);
+    std::printf("\n");
+    return FAILS != 0;
+}

@@ -1,0 +1,231 @@
+/* nt.c -- exl3i_dense's host side: the operand checks, the argument block (exl3r4d's, filled as exl3r4d's nt.c fills
+ * it, plus the rate), the GSCR region's scratch, and the weight's layout hooks.
+ *
+ * THE STORED RECORD. The container's record plane (include/exl3i_encoding.h) is a table of 16-row groups, each its
+ * cols/16 tiles in k order: tile (tk, tn) at word (tn kt + tk) W, W = m / 2 (row-sliceable). The kernel reads
+ * exl3r4d's order, k-major: tile (tk, tn) at (tk nt + tn) W. The relayout moves whole tiles (W words each), nothing
+ * inside a tile changes; unrelayout moves them back. */
+#include "exl3i.h"
+#include "exl3i_dev.h"
+#include "rad_types.h"
+#include <string.h>
+
+#ifndef EXL3I_NPW
+#define EXL3I_NPW 2   /* column tiles a wave (exl3r4d's shipped arm) */
+#endif
+
+static int64_t flat_width(const RadTensor* t) {
+    if (t->rank < 2 || t->rank > 3) return -1;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    if (t->rank == 3 && t->stride[1] != t->shape[2]) return -1;
+    const int64_t w = t->rank == 3 ? t->shape[1] * t->shape[2] : t->shape[1];
+    return t->stride[0] >= w ? w : -1;
+}
+
+/* The geometry and the operands: exl3r4d's checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
+ * y, the alignments) plus the rate, the codebook and act = f16 (this row's: the int8 rows are others'). */
+static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
+                const RadTensor** ts, const RadTensor** ts1, const RadTensor** tv) {
+    if (a->n_t < EXL3I_N_OPD) return RAD_E_INVAL;
+    *x = rad_arg_in(a, EXL3I_OPD_A);
+    *y = rad_arg_in(a, EXL3I_OPD_Y);
+    *tr = rad_arg_in(a, EXL3I_OPD_RECORD);
+    *ts = rad_arg_in(a, EXL3I_OPD_SUH);
+    *ts1 = rad_arg_in(a, EXL3I_OPD_SUH1);
+    *tv = rad_arg_in(a, EXL3I_OPD_SVH);
+    if (!*x || !*y || !*tr || !*ts || !*tv) return RAD_E_INVAL;
+    const int rc = exl3i_geom_parse(a->p, a->n_p, g);
+    if (rc != RAD_OK) return rc;
+    if (g->act.kind != EXL3_ACT_F16) return RAD_E_UNSUPPORTED;
+    if (*ts1 && g->N % 256) return RAD_E_SHAPE;
+    if ((*x)->dtype != RAD_BF16 && (*x)->dtype != RAD_F16) return RAD_E_DTYPE;
+    if ((*y)->dtype != RAD_BF16 && (*y)->dtype != RAD_F32 && (*y)->dtype != RAD_F16) return RAD_E_DTYPE;
+    const int64_t xw = flat_width(*x), yw = flat_width(*y);
+    if (xw < 0 || yw < 0) return RAD_E_STRIDE;
+    const int64_t M = (*x)->shape[0];
+    if (M < 1 || (*y)->shape[0] < M) return RAD_E_SHAPE;
+    if (yw != g->N || xw < g->K) return RAD_E_SHAPE;
+    if (!rad_ptr_aligned((*x)->data, 8) || ((*x)->stride[0] * 2) % 8) return RAD_E_ALIGN;
+    if (!rad_ptr_aligned((*y)->data, 16) || rad_dtype_bytes((*y)->dtype, (*y)->stride[0]) % 16) return RAD_E_ALIGN;
+    /* the record, as the layout hook stored it */
+    if ((*tr)->dtype != EXL3I_DT_TILES || (*tr)->rank != 2 || (*tr)->shape[0] != g->N / 16 ||
+        (*tr)->shape[1] != exl3i_row_words(g->K, g->m))
+        return RAD_E_SHAPE;
+    if (!rad_ptr_aligned((*tr)->data, 256)) return RAD_E_ALIGN;
+    const RadTensor* v[3] = { *ts, *ts1, *tv };
+    for (int i = 0; i < 3; ++i) {
+        if (!v[i]) continue;
+        const int64_t want = i == 2 ? g->N : g->K;
+        if (v[i]->dtype != RAD_F16) return RAD_E_DTYPE;
+        if (rad_tensor_numel(v[i]) != want) return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(v[i]->data, 2)) return RAD_E_ALIGN;
+    }
+    return RAD_OK;
+}
+
+static int fill(const RadArgs* a, Exl3iGemm* q, int* cb) {
+    const RadTensor *x, *y, *tr, *ts, *ts1, *tv;
+    Exl3iGeom g;
+    const int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
+    if (rc != RAD_OK) return rc;
+    memset(q, 0, sizeof *q);
+    Exl3r4dGemm* d = &q->g;
+    d->cls[0].codes = tr->data;
+    d->cls[0].suh = ts->data;
+    d->cls[0].suh1 = ts1 ? ts1->data : 0;
+    d->cls[0].svh = tv->data;
+    d->cls[0].codes_s0 = 1;
+    d->cls[0].suh_s0 = 1;
+    d->cls[0].suh1_s0 = ts1 ? 1 : 0;
+    d->cls[0].svh_s0 = 1;
+    d->cls[0].rows = (int32_t)g.N;
+    d->cls[0].cols = (int32_t)g.K;
+    d->cls[1] = d->cls[0];
+    d->x = x->data;
+    d->y = y->data;
+    d->xr = a->scratch;
+    {
+        const int64_t xr_bytes = ((int64_t)x->shape[0] * 2 * g.K * 2 + 255) / 256 * 256;
+        d->raw = x->shape[0] >= EXL3R4D_T2_MIN && a->scratch_bytes >= xr_bytes + EXL3R4D_T2_CHUNK_BYTES
+                     ? (float*)((char*)a->scratch + xr_bytes) : 0;
+    }
+    d->xr_pitch = 2 * g.K;
+    d->x_pitch = x->stride[0];
+    d->y_pitch = y->stride[0];
+    d->T = (int32_t)x->shape[0];
+    d->n_tok = d->T;
+    d->n_expert = 1;
+    d->top_k = 1;
+    d->n_class = 2;
+    d->y_cols = (int32_t)g.N;
+    d->x_bf16 = x->dtype == RAD_BF16;
+    d->y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    d->sk = 1;
+    d->chunk = 16;
+    d->nslot = 1;
+    q->m = g.m;
+    q->cb = g.cb;
+    *cb = g.cb;
+    return RAD_OK;
+}
+
+int exl3i_nt_launch(const RadArgs* a, RadStream s) {
+    Exl3iGemm q;
+    int cb = 0;
+    const int rc = fill(a, &q, &cb);
+    if (rc != RAD_OK) return rc;
+    if (!q.g.xr) return RAD_E_INVAL;
+    return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : exl3i_launch_nt_mul1(&q, EXL3I_NPW, s);
+}
+
+/* exl3r4d's: the region [T][2K] f16, 256-B aligned, and T2's decoded chunk from EXL3R4D_T2_MIN rows */
+int64_t exl3i_nt_scratch(const RadArgs* a) {
+    Exl3iGeom g;
+    if (exl3i_geom_parse(a->p, a->n_p, &g) != RAD_OK) return -1;
+    return (g.M * 2 * g.K * 2 + 255) / 256 * 256 + (g.M >= EXL3R4D_T2_MIN ? EXL3R4D_T2_CHUNK_BYTES : 0);
+}
+
+/* ------------------------------------------------------------------ the layout hooks */
+
+void exl3i_rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out) {
+    const int64_t nt = rows / 16, kt = cols / 16, W = m / 2;
+    for (int64_t tn = 0; tn < nt; ++tn)
+        for (int64_t tk = 0; tk < kt; ++tk)
+            memcpy(out + (tk * nt + tn) * W, rec + (tn * kt + tk) * W, (size_t)W * 4);
+}
+
+void exl3i_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out) {
+    const int64_t nt = rows / 16, kt = cols / 16, W = m / 2;
+    for (int64_t tn = 0; tn < nt; ++tn)
+        for (int64_t tk = 0; tk < kt; ++tk)
+            memcpy(out + (tn * kt + tk) * W, tiles + (tk * nt + tn) * W, (size_t)W * 4);
+}
+
+/* Operand -> its plane, checked against the encoding and the geometry: *q the operand, rows / cols / m the weight's. */
+static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
+                 const RadTensor* planes, int n_planes, int64_t* rows, int64_t* cols, int* m) {
+    static const char* const role[EXL3I_N_OPD] = { 0, "record", "suh", "svh", "suh.1", 0 };
+    if (operand < 0 || operand >= EXL3I_N_OPD || !role[operand]) return RAD_E_UNSUPPORTED;
+    int em, ecb, stacked;
+    int64_t er, ec;
+    if (exl3i_encoding_read(enc, &em, &ecb, &stacked, &er, &ec) != RAD_OK) return RAD_E_DTYPE;
+    Exl3iGeom g;
+    if (exl3i_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
+    if (g.m != em || g.cb != ecb) return RAD_E_DTYPE;
+    if (g.N != er || g.K != ec) return RAD_E_SHAPE;
+    if (operand == EXL3I_OPD_SUH1 && !stacked) return RAD_E_SHAPE;
+    if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
+    if (strcmp(enc->plane[sel[0]].role, role[operand]) != 0) return RAD_E_SHAPE;
+    if (planes[0].rank != 2) return RAD_E_SHAPE;
+    if (operand == EXL3I_OPD_RECORD) {
+        if (planes[0].dtype != RAD_U32) return RAD_E_DTYPE;
+        if (planes[0].shape[0] != er / 16 || planes[0].shape[1] != exl3i_row_words(ec, em)) return RAD_E_SHAPE;
+    } else {
+        if (planes[0].dtype != RAD_F16) return RAD_E_DTYPE;
+        if (planes[0].shape[0] * planes[0].shape[1] != (operand == EXL3I_OPD_SVH ? er : ec)) return RAD_E_SHAPE;
+    }
+    *rows = er;
+    *cols = ec;
+    *m = em;
+    return RAD_OK;
+}
+
+static int64_t record_bytes(int64_t rows, int64_t cols, int m) { return rows / 16 * exl3i_row_words(cols, m) * 4; }
+
+int exl3i_nt_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                    const RadTensor* planes, int n_planes, RadLayout* out) {
+    int64_t rows, cols;
+    int m;
+    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m);
+    if (rc != RAD_OK) return rc;
+    if (!out) return RAD_E_INVAL;
+    memset(out, 0, sizeof *out);
+    out->rank = 2;
+    out->shape[0] = planes[0].shape[0];
+    out->shape[1] = planes[0].shape[1];
+    out->align = 256;
+    if (operand != EXL3I_OPD_RECORD) {
+        out->tag = "exl3i.f16.vec";
+        out->dtype = RAD_F16;
+        out->bytes = planes[0].shape[0] * planes[0].shape[1] * 2;
+        return RAD_OK;
+    }
+    out->tag = "exl3i.tiles.kmajor";
+    out->dtype = EXL3I_DT_TILES;
+    out->bytes = record_bytes(rows, cols, m);
+    return RAD_OK;
+}
+
+int exl3i_nt_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                      const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
+    int64_t rows, cols;
+    int m;
+    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m);
+    if (rc != RAD_OK) return rc;
+    if (operand != EXL3I_OPD_RECORD) {
+        const int64_t b = planes[0].shape[0] * planes[0].shape[1] * 2;
+        if (!dst || !planes[0].data || dst_bytes < b) return RAD_E_INVAL;
+        memcpy(dst, planes[0].data, (size_t)b);
+        return RAD_OK;
+    }
+    if (!dst || !planes[0].data || dst_bytes < record_bytes(rows, cols, m)) return RAD_E_INVAL;
+    exl3i_rows_to_tiles((const uint32_t*)planes[0].data, rows, cols, m, (uint32_t*)dst);
+    return RAD_OK;
+}
+
+int exl3i_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                        const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes) {
+    int64_t rows, cols;
+    int m;
+    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m);
+    if (rc != RAD_OK) return rc;
+    if (operand != EXL3I_OPD_RECORD) {
+        const int64_t b = planes[0].shape[0] * planes[0].shape[1] * 2;
+        if (!src || !planes[0].data || src_bytes < b) return RAD_E_INVAL;
+        memcpy(planes[0].data, src, (size_t)b);
+        return RAD_OK;
+    }
+    if (!src || !planes[0].data || src_bytes < record_bytes(rows, cols, m)) return RAD_E_INVAL;
+    exl3i_tiles_to_rows((const uint32_t*)src, rows, cols, m, (uint32_t*)planes[0].data);
+    return RAD_OK;
+}
