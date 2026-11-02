@@ -243,6 +243,9 @@ static const Flag g_flags[] = {
     { "--mm-encode-passes",   "N",      "encoder passes run between two steps, so a burst of pictures stalls running\n"
                                         "streams for at most N passes; each further N passes cost the picture's request\n"
                                         "one decode step of TTFT. Default 0: every pass waiting requests need" },
+    { "--mm-cache-mib",       "N",      "keep up to N MiB of encoder rows (and what made them) after their requests end,\n"
+                                        "so a picture sent again runs neither the processor nor the tower. Default 0:\n"
+                                        "rows are shared only while requests holding them run" },
     { "--image-gen-max-pixels", "N",    "an image generator's largest image, in pixels (1048576: 1024 x 1024).\n"
       "                              Default: the model's. Its per-image buffers, and the activation\n"
       "                              arena with them, are sized for it; larger requests are refused" },
@@ -912,6 +915,7 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!parse_int(a.c_str(), v, 0, INT64_MAX, &c->mm_max_patches)) return RAD_E_INVAL;
         }
         else if (S("--mm-encode-passes"))      { if (!num(0, INT32_MAX, &c->mm_encode_passes)) return RAD_E_INVAL; }
+        else if (S("--mm-cache-mib"))          { if (!num(0, INT32_MAX, &c->mm_cache_mib)) return RAD_E_INVAL; }
         else if (S("--reasoning-effort"))      { if (!(v = need(i))) return RAD_E_INVAL;
                                                  c->reasoning_effort = v; }
         else if (S("--reasoning-effort-map"))  {
@@ -1436,6 +1440,8 @@ const ShowRow kShow[] = {
     { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
     { "--mm-encode-passes",   [](const Config& c) {
           return c.mm_encode_passes > 0 ? num(c.mm_encode_passes) : std::string("0 (every pass before the next step)"); } },
+    { "--mm-cache-mib",       [](const Config& c) {
+          return c.mm_cache_mib > 0 ? num(c.mm_cache_mib) : std::string("0 (off)"); } },
     { "--image-gen-max-pixels", [](const Config& c) { return c.image_gen_max_pixels > 0 ? num(c.image_gen_max_pixels) : std::string("the model's"); } },
     { "--image-gen-max-refs", [](const Config& c) { return c.image_gen_max_refs > 0 ? num(c.image_gen_max_refs) : std::string("the model's"); } },
     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },

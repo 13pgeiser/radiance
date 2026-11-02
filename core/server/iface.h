@@ -573,6 +573,11 @@ struct MediaOpts {
     /* The request carries more than one picture (mm::ImageMode::several): a processor with a
      * multi-page mode uses it for a picture whose mode the request did not name. */
     bool several_pictures = false;
+    /* The item goes to the scheduler, which needs its rows once encoded and never its patches, so
+     * a picture prepared before may come back already encoded and without patches (the
+     * --mm-cache-mib memo, MultimodalBridge). A caller that stages the patches itself (a
+     * generator's conditioning) leaves it false. */
+    bool encoded_ok = false;
 };
 
 class IMultimodal {

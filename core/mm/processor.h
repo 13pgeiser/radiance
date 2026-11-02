@@ -225,14 +225,17 @@ struct AudioConfig {
 };
 
 /* An encoder's output for one item: [n_rows, n_embd] bf16. Written once, by the engine, before the
- * item is marked encoded, and never written again, so a copy shares the buffer. Allocated without
- * the zero-fill a std::vector would do: the readback writes every element, and zeroing 40 MiB of
- * rows costs a few milliseconds a pass. */
+ * item is marked encoded, and never written again, so a copy shares the buffer: the items of one
+ * content (in one request or several) and the encoder-output cache (mm/cache.h) hold one buffer
+ * between them. Allocated without the zero-fill a std::vector would do: the readback writes every
+ * element, and zeroing 40 MiB of rows costs a few milliseconds a pass. */
 struct Rows {
     std::shared_ptr<uint16_t[]> buf;
     int64_t n = 0;                                /* elements */
 
-    /* new[] leaves a scalar array uninitialised. */
+    /* new[] leaves a scalar array uninitialised. Not make_shared_for_overwrite: that puts the rows
+     * in the control block's allocation, which lives on while any weak reference does, and the
+     * cache's index of rows items hold is weak (mm/cache.h). */
     static Rows alloc(int64_t elems) {
         Rows r;
         if (elems > 0) {
@@ -314,9 +317,12 @@ struct Item {
      * language embedding. Empty preserves the existing contiguous per-segment representation. */
     std::vector<int32_t> row_tokens;
 
-    /* Content key over the patches and the grid, taken before the encoder runs, so a prefix-cache
-     * hit over this item skips the encoder as well as the prefill. The patches already reflect
-     * every preprocessing choice, and the encoder is a function of them alone. */
+    /* Content key over the patches and the grid, taken before the encoder runs. The prefix cache
+     * keys the item's runs by it, so a hit over the whole item skips its prefill, and admission
+     * then skips its encoder pass too: nothing reads the rows of an item wholly below the prefix a
+     * request resumes from (Scheduler::media_ready). The patches already reflect every
+     * preprocessing choice, and the encoder is a function of them alone, which is also what lets
+     * items of one content share their rows (mm::rows_key, mm/cache.h). */
     uint64_t key_hi = 0, key_lo = 0;
 
     /* [n_rows, n_embd] bf16, written by the engine after the encoder pass. */

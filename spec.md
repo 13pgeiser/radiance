@@ -1364,7 +1364,7 @@ weights are `RAD_ACCESS_PER_REQUEST` in groups past every text layer, declared w
 declares at most two encoders: one for images and video, one for audio.
 
 **Encoding happens between steps, never inside one** (`core/engine_mm.cpp`). The scheduler holds a
-request back until its items are encoded (`Scheduler::media_ready`). The engine packs whole
+request back until the items it reads are encoded (`Scheduler::media_ready`). The engine packs whole
 segments (a picture, or a video's temporal group) into passes, every rank running the whole tower,
 and reads rank 0's rows back into host memory through the pinned staging a step's rows go out by.
 The batch builder copies them in with the chunk that reaches them (`RadBatch::mm_rows` /
@@ -1387,9 +1387,14 @@ plus the prompt's final shift. QSA block keys rotate at their first token's thre
 (`qsa_work`'s `rope` operand, a `[work, 3]` `bpos`).
 
 **The prefix cache keys a media run by its content** (a hash of the item's patches and the run's
-row offset), never by its placeholder ids, which are the same for every picture. A hit that covers
-a whole item still encodes it before admission, and the same picture in two requests is encoded
-twice; a cache of the tower's output would avoid both.
+row offset), never by its placeholder ids, which are the same for every picture. Admission encodes
+only the items that reach past the prefix a request resumes from: the builder reads rows from the
+first computed position on, so an item wholly inside a hit is never read and never encoded
+(`Scheduler::admit_one` decides once every clamp on the hit is applied). Items of one content share
+one buffer of rows (`core/mm/cache.h`): the same picture in two running requests is encoded once.
+With `--mm-cache-mib` the rows, and what the processor made from a picture's bytes, outlive their
+requests, so a picture sent again (a history whose KV is gone, one screenshot in several
+conversations) runs neither the processor nor the tower.
 
 **Containers gain the tower in place.** `rad-convert --reuse C --in-place` writes only the new
 weights past the end of `C` with fresh tables and rewrites the header last (`<C>.pre-append` keeps

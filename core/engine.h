@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/hostarena.h"
+#include "mm/cache.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -549,6 +550,10 @@ private:
      * every rank. Builds, runs and reads back; the rows land in each part's item. */
     int  encode_round(const std::vector<std::vector<BatchBuilder::EncoderPart>>& passes,
                       bool audio);
+    /* The encoder-output cache (core/mm/cache.h), made with the scheduler when the program declares
+     * an encoder, and handed to it and to the server's media bridge. */
+    int  media_init();
+    std::unique_ptr<mm::MediaCache> media_cache_;
     int32_t enc_step_ = 0;
     void drain_completed();
     /* Terminal ids drain_completed() took, reused so steady state allocates nothing. */

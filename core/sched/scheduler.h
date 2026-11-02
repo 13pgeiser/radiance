@@ -26,6 +26,8 @@
 
 namespace rad {
 
+namespace mm { class MediaCache; }
+
 /* The scheduler's own per-request state. Request (rad_core.h) is shared across components and
  * frozen; state only the scheduler needs lives here. */
 struct SchedReq {
@@ -140,6 +142,13 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* What an attempt's hit left the request to compute while the media past it waits on the
+     * encoder (admit_one queued it): the prefix the hit resumed from, or -1 when the lookup found
+     * nothing to reuse, else 0. Until that media is encoded the admission walk passes the request
+     * over without looking the hit up again: a snapshot hit was given back with the attempt, and a
+     * lookup every step of a long encode would redo the restore and the adopt (or, for a hit that
+     * found nothing, hash the whole prompt again). */
+    int64_t  media_floor = 0;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -309,8 +318,11 @@ public:
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
 
     /* ---------------------------------------------------------- media the encoder owes
-     * A request carrying media is admitted only once every item is encoded; until then it keeps
-     * its queue position and later requests are admitted around it. The engine takes the items
+     * A request carrying media is admitted only once every item it reads rows of is encoded; until
+     * then it keeps its queue position and later requests are admitted around it. An item wholly
+     * below the prefix the request resumes from is never read (the batch builder stages rows from
+     * the first computed position on), so its encode waits for admission to know the hit, and a
+     * hit that covers it skips its pass (admit_one, media_ready). The engine takes the items
      * (take_encodes) and encodes them between steps, which keeps the encoder off the step path.
      *
      * encodes_pending() is what makes the step loop encode, which it does only with no step in
@@ -323,6 +335,9 @@ public:
      * queue in their order, ahead of anything queued since. encodes_pending() stays true while
      * any are left, and their requests stay in the wait queue. */
     void     return_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
+    /* Rows the encoder computed before, by content (mm/cache.h); null without an encoder. Not
+     * owned; set before the first step. */
+    void     set_media_cache(mm::MediaCache* c) { media_ = c; }
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc) {
@@ -772,8 +787,22 @@ private:
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
-    /* Are all of this request's items encoded? The ones that are not are queued for the encoder. */
-    bool media_ready(SchedReq& s);
+    /* Is every item of this request that reaches position `from` or past it encoded? An item that
+     * ends at or before a `from` past 0 is never read, the prefix it lies in being reused. An item
+     * whose rows another item already has gets them (media_). With `queue`, the rest are queued
+     * for the encoder (one that is missing from the queue is queued again), and an item queued
+     * earlier that `from` now covers leaves the queue unless another request holds the same media;
+     * `from` is then the prefix the request resumes from. */
+    bool media_ready(SchedReq& s, int64_t from, bool queue);
+    /* Does another request in the scheduler hold this one's PromptMedia? The n choices of a
+     * request and the questions of a /v1/systemone share one, items included, so what one
+     * request's hit does not read another's may. */
+    bool media_shared(const SchedReq& s) const;
+    mm::MediaCache* media_ = nullptr;
+    /* Set by admit_one once it has settled the hit and checked the media it leaves to compute
+     * (waiting with kAdmitWait when some is not encoded, which it queued); read by the admission
+     * walk, which treats a refusal before that point as one that has not looked at the media. */
+    bool media_checked_ = false;
 
     /* Set by shutdown(); add() refuses from then on. */
     bool     closed_ = false;
@@ -1010,7 +1039,8 @@ private:
     /* ends_every_request's test for one row of the step just issued. */
     bool    row_ends(const StepEntry& e, const Request& r) const;
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
-     * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
+     * disk, a preempted prefill has no room yet, or the media its hit leaves it to compute is
+     * queued for the encoder) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;

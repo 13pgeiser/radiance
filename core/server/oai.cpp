@@ -1602,6 +1602,8 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
     auto opts_for = [&](MediaKind k) {
         MediaOpts mo = opts;
         if (k == MediaKind::Image) mo.several_pictures = n_images > 1;
+        /* The prompt's items go to the scheduler, which reads only their rows. */
+        mo.encoded_ok = true;
         return mo;
     };
     size_t pos = 0, mi = 0;
@@ -2440,6 +2442,7 @@ static int nemotron35_embedding_input(const json& messages, const OaiDeps& d, co
         MediaOpts opts;
         opts.image_tokens = image_tokens;
         opts.several_pictures = n_images > 1;
+        opts.encoded_ok = true;   /* the scheduler encodes it; only its rows are read */
         std::shared_ptr<mm::Item> item;
         const int status = d.mm->prepare(kind, bytes, opts, &item, &why);
         if (status < 0 || !item) {

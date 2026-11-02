@@ -2859,6 +2859,25 @@ std::vector<std::pair<long long, long long>> encoder_calls(const std::string& lo
     return out;
 }
 
+size_t count_of(const std::string& log, const char* needle) {
+    size_t n = 0;
+    for (size_t at = log.find(needle); at != std::string::npos; at = log.find(needle, at + 1)) ++n;
+    return n;
+}
+
+/* The items the step loop's encoder calls reported as taking rows encoded before ("N took rows
+ * encoded before" on each call's -v line), summed over the calls. */
+long long took_rows(const std::string& log) {
+    long long n = 0;
+    for (size_t at = log.find(" took rows encoded before"); at != std::string::npos;
+         at = log.find(" took rows encoded before", at + 1)) {
+        size_t from = at;
+        while (from > 0 && std::isdigit((unsigned char)log[from - 1])) --from;
+        n += std::atoll(log.c_str() + from);
+    }
+    return n;
+}
+
 /* The multimodal oracle's three requests, in the fixture's order. */
 std::vector<json> nemotron_media_requests(const json& vision, const json& mm,
                                           std::vector<std::vector<float>>* want) {
@@ -3023,6 +3042,98 @@ TEST(nemotron35_images_match_the_oracle_one_encoder_pass_a_step) {
                 fprintf(stderr, "    %s\n", log.substr(at, log.find('\n', at) - at).c_str());
         CHECK(one);
         CHECK(split);
+    }
+}
+
+/* The oracle's requests twice with --mm-cache-mib: the second time every picture comes from the
+ * memo, already encoded, so it runs neither the processor nor the tower, and each embedding is the
+ * first answer's bit for bit. The first round runs the processor once a picture part: the image on
+ * its own and with another (several_pictures is another processing option), the second, the
+ * third. */
+TEST(nemotron35_images_sent_again_come_from_the_media_cache) {
+    if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
+    tiny::TempDir d("e2e_nemotron_mm_cache");
+    REQUIRE(d.ok());
+    REQUIRE(write_nemotron(d.path));
+    std::vector<std::vector<float>> want;
+    const std::vector<json> reqs = nemotron_media_requests(
+        nemotron_fixture("nemotron35_vision.json"), nemotron_fixture("nemotron35_multimodal.json"),
+        &want);
+    REQUIRE_EQ(reqs.size(), (size_t)3);
+    for (const char* kernels : nemotron_kernels()) {
+#if !defined(__x86_64__)
+        if (std::string(kernels) == "libavx") continue;
+#endif
+        Server s;
+        auto args = nemotron_args;
+        args.insert(args.end(), {"--kernels", kernels, "--mm-cache-mib", "64", "-v"});
+        if (!s.start(d.path, args, nemotron_env())) {
+            fprintf(stderr, "    complete Nemotron startup log:\n%s\n", s.output().c_str());
+            REQUIRE(false);
+        }
+        std::vector<std::vector<float>> first;
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            first.push_back(embedding_reply(s.port, reqs[i]));
+            check_embedding(first.back(), want[i]);
+        }
+        for (size_t i = 0; i < reqs.size(); ++i)
+            CHECK(embedding_reply(s.port, reqs[i]) == first[i]);
+        REQUIRE_EQ(s.stop(), 0);
+        CHECK_EQ(count_of(s.output(), "mm: host processor"), (size_t)4);
+        /* What the cache saved is told at shutdown, for sizing --mm-cache-mib: the four pictures
+         * of the second round came from the memo, and rows are kept. */
+        CHECK(has(s.output(), "4 picture(s) came from the processing memo"));
+        CHECK(has(s.output(), "of rows kept in"));
+    }
+}
+
+/* Two prompts of one request carry the same 24-patch picture, and a pass of 32 patches holds one
+ * of them: twins that each ran a pass would make two. They queue together, one leads and the other
+ * takes its rows, so the call runs one pass and one item took rows encoded before. Both embeddings
+ * are the oracle's for that prompt, and bit for bit each other's. */
+TEST(nemotron35_prompts_with_one_picture_share_one_encoder_pass) {
+    if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
+    tiny::TempDir d("e2e_nemotron_mm_twins");
+    REQUIRE(d.ok());
+    REQUIRE(write_nemotron(d.path));
+    std::vector<std::vector<float>> want;
+    const std::vector<json> reqs = nemotron_media_requests(
+        nemotron_fixture("nemotron35_vision.json"), nemotron_fixture("nemotron35_multimodal.json"),
+        &want);
+    REQUIRE_EQ(reqs.size(), (size_t)3);
+    const json& prompt = reqs[1]["input"];            /* CDF and the 24-patch picture */
+    const json twice = {{"input", json::array({prompt, prompt})}};
+    for (const char* kernels : nemotron_kernels()) {
+#if !defined(__x86_64__)
+        if (std::string(kernels) == "libavx") continue;
+#endif
+        Server s;
+        auto args = nemotron_args;
+        for (size_t i = 0; i + 1 < args.size(); ++i)
+            if (args[i] == "--mm-max-patches") args[i + 1] = "32";
+        args.insert(args.end(), {"--kernels", kernels, "-v"});
+        if (!s.start(d.path, args, nemotron_env())) {
+            fprintf(stderr, "    complete Nemotron startup log:\n%s\n", s.output().c_str());
+            REQUIRE(false);
+        }
+        int status = 0;
+        const json reply = post(s.port, "/v1/embeddings", twice, &status);
+        REQUIRE_EQ(status, 200);
+        REQUIRE_EQ(reply["data"].size(), (size_t)2);
+        const auto row0 = reply["data"][0]["embedding"].get<std::vector<float>>();
+        const auto row1 = reply["data"][1]["embedding"].get<std::vector<float>>();
+        check_embedding(row0, want[1]);
+        CHECK(row0 == row1);
+        REQUIRE_EQ(s.stop(), 0);
+        const std::string log = s.output();
+        long long passes = 0;
+        for (const auto& [n, left] : encoder_calls(log)) passes += n;
+        if (passes != 1 || took_rows(log) != 1)
+            for (size_t at = log.find("encoder: "); at != std::string::npos;
+                 at = log.find("encoder: ", at + 1))
+                fprintf(stderr, "    %s\n", log.substr(at, log.find('\n', at) - at).c_str());
+        CHECK_EQ(passes, 1ll);
+        CHECK_EQ(took_rows(log), 1ll);
     }
 }
 

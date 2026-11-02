@@ -1526,8 +1526,8 @@ int BatchBuilder::stage_encoder(const std::vector<EncoderPart>& parts, const Rad
                     (long long)(n_seg + p.n_seg), (long long)enc.max_patches, (long long)enc_dim);
             return RAD_E_STATE;
         }
-        /* An item's patches are dropped once it is encoded: one that reaches a pass without them
-         * is a bug upstream, and the copy below would read past what it holds. */
+        /* An item's patches are dropped once it is encoded, and one that came encoded (shared or
+         * kept rows, mm/cache.h) never had any: such an item reaching a pass is a bug upstream. */
         if ((int64_t)it.pixels.size() < it.patch_at(p.seg0 + p.n_seg) * enc_dim) {
             RAD_ERR("encoder pass: an item holds %zu patch values, fewer than its segments "
                     "[%d, %d) need", it.pixels.size(), p.seg0, p.seg0 + p.n_seg);

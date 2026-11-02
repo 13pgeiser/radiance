@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "mm/cache.h"
 #include "mm/processor.h"
 
 #include "server/sink.h"
@@ -477,6 +478,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r, NgramIndex* pre) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_cut = false;
+    /* Nor a media floor: it would pass the new request over without ever queueing its media. */
+    s.media_floor = 0;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -1657,6 +1660,20 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
         s.hit_attn = h.n_attn_tokens;
     }
 
+    /* The media this admission computes. n_computed is final here, every clamp on the hit
+     * applied, and an item wholly below it is never read (stage_mm_rows stages rows from the
+     * first computed position on, the drafter's shift being forward), so only the items reaching
+     * past it need a pass. Those not encoded yet are queued, and the request waits for them as a
+     * refused attempt below does: a hit resuming from a snapshot is given back, a restore held. */
+    media_checked_ = true;
+    if (r.media && !media_ready(s, r.n_computed, /*queue=*/true)) {
+        s.media_floor = r.n_computed > 0 ? r.n_computed : -1;
+        if (s.ckpt_src >= 0) undo_hit(s);
+        if (cfg_.prefix_cache) pc_->hold(r);
+        return kAdmitWait;
+    }
+    s.media_floor = 0;
+
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
     int64_t want;
@@ -2320,9 +2337,30 @@ const RadBatch* Scheduler::step() {
                               RAD_E_FULL, "it leaves no room in the context");
                 continue;
             }
-            /* Media first: a request whose items are not encoded keeps its place and the next is
-             * asked; the engine encodes before the next step (encodes_pending). */
-            if (s.req->media && !media_ready(s)) { ++at; continue; }
+            /* Media first: a request whose media is not encoded keeps its place and the next is
+             * asked; the engine encodes before the next step (encodes_pending). Which items it
+             * needs depends on the prefix a hit lets it skip, which only admission learns, so a
+             * request that may still find one goes on to admit_one with items unencoded and waits
+             * there (kAdmitWait) on those the hit leaves it to compute: a resent conversation
+             * encodes its new pictures, not the ones its cached prefix already holds. */
+            bool media_open = false;
+            int64_t media_from = 0;
+            if (s.req->media) {
+                const int64_t known = s.req->n_computed;
+                if (!cfg_.prefix_cache || !pc_ || known > 0) {
+                    if (!media_ready(s, known, /*queue=*/true)) { ++at; continue; }
+                } else {
+                    /* What the last attempt's hit left to compute (media_floor; -1: all of it) was
+                     * queued then and is not encoded yet. It is asked for again with `queue`, so
+                     * an item another request's hit covered and took out of the queue comes back,
+                     * rather than leaving this request waiting on a pass nobody will run. */
+                    if (s.media_floor != 0) {
+                        media_from = std::max<int64_t>(s.media_floor, 0);
+                        if (!media_ready(s, media_from, /*queue=*/true)) { ++at; continue; }
+                    }
+                    media_open = !media_ready(s, 0, /*queue=*/false);
+                }
+            }
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
@@ -2331,7 +2369,18 @@ const RadBatch* Scheduler::step() {
                 (int64_t)plan_.e.size() + 1 < cfg_.max_seqs && free_cards_.size() > 1
                     ? share_tok : 0;
             admit_full_ = 0;
+            media_checked_ = false;
             const int as = admit_one(s, budget, areserve);
+            /* Refused before its hit was known (no card, no budget, a preempted request's wait
+             * for room): it may need any of its items, so they are encoded now, while it waits,
+             * and it keeps its place instead of holding the queue behind it, as a request whose
+             * media is not encoded always has. Refused after (kAdmitWait on its media, or no
+             * room for its chunk), it is a request whose media the hit has settled. */
+            if (media_open && as != RAD_OK && !media_checked_) {
+                (void)media_ready(s, media_from, /*queue=*/true);
+                ++at;
+                continue;
+            }
             if (as == kAdmitWait) { ++at; continue; }
             /* An overdue preempted prefill on an idle engine that still cannot be admitted will
              * not become admissible by waiting: nothing is running to finish and free the pool.
@@ -2557,18 +2606,48 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
-bool Scheduler::media_ready(SchedReq& s) {
+bool Scheduler::media_ready(SchedReq& s, int64_t from, bool queue) {
     bool ready = true;
+    int shared = -1;                      /* media_shared(s), asked once, when an item needs it */
     for (mm::Placed& p : s.req->media->items) {
         mm::Item& it = *p.item;
         if (it.encoded) continue;
+        /* Wholly inside the prefix the request resumes from: stage_mm_rows reads rows from the
+         * first computed position on, so none of this item's is read. A pass for it would stop
+         * every running stream for nothing. One queued before the hit was known (the request was
+         * refused before its lookup) leaves the queue, and what a pass budget encoded of it is
+         * dropped; should the request come back to a shorter prefix (preempted, its cache entry
+         * evicted), the item is queued again from its first segment. Not while another request
+         * holds the same media: its hit may end inside the item, and it would wait on a pass that
+         * no longer exists. */
+        if (from > 0 && (int64_t)p.tok + (int64_t)it.expand.size() <= from) {
+            if (queue && it.queued) {
+                if (shared < 0) shared = media_shared(s) ? 1 : 0;
+                if (!shared) {
+                    const auto q = std::find(enc_want_.begin(), enc_want_.end(), p.item);
+                    if (q != enc_want_.end()) enc_want_.erase(q);
+                    it.queued = false;
+                    it.enc_next = 0;
+                    it.embd = mm::Rows{};
+                }
+            }
+            continue;
+        }
+        /* The same content was encoded for another item still held, or kept (mm/cache.h). */
+        if (media_ && media_->attach(it)) continue;
         ready = false;
-        if (!it.queued) {
+        if (queue && !it.queued) {
             it.queued = true;
             enc_want_.push_back(p.item);
         }
     }
     return ready;
+}
+
+bool Scheduler::media_shared(const SchedReq& s) const {
+    for (const std::unique_ptr<SchedReq>& o : reqs_)
+        if (o && o.get() != &s && o->req && o->req->media == s.req->media) return true;
+    return false;
 }
 
 bool Scheduler::encodes_pending() const {

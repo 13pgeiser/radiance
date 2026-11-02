@@ -18,7 +18,10 @@
  * which card computes a picture's rows, and no rank's tower output but rank 0's had been read
  * before.
  *
- * A call leaves out an item no request holds any more: its request ended while it was queued.
+ * A call leaves out an item no request holds any more (its request ended while it was queued) and
+ * one whose rows exist: the same content encoded for another item still held, or kept by
+ * --mm-cache-mib (mm/cache.h). Items of one content queued together run one pass between them and
+ * share its rows.
  *
  * --mm-encode-passes N bounds a call to N passes. What it leaves goes back to the front of the
  * queue, each item remembering its next segment (Item::enc_next); the step loop runs a step and the
@@ -35,6 +38,7 @@
  */
 #include "engine_priv.h"
 
+#include "mm/cache.h"
 #include "mm/processor.h"
 
 #include <chrono>
@@ -44,6 +48,23 @@
 #include <string>
 
 namespace rad {
+
+int Engine::media_init() {
+    /* A generator's driver stages its own media and has no scheduler to admit by. */
+    if (gen_) return RAD_OK;
+    const Program& prog = ranks_[0]->program;
+    const int64_t wi = prog.encoder.modalities ? prog.encoder.n_embd : 0;
+    const int64_t wa = prog.audio_encoder.modalities ? prog.audio_encoder.n_embd : 0;
+    if (wi <= 0 && wa <= 0) return RAD_OK;
+    const int64_t keep = cfg_.mm_cache_mib * ((int64_t)1 << 20);
+    media_cache_ = std::make_unique<mm::MediaCache>(wi, wa, keep);
+    sched_.set_media_cache(media_cache_.get());
+    if (keep > 0)
+        RAD_INFO("media: up to %s of encoder rows kept after their requests end "
+                 "(--mm-cache-mib); a picture sent again runs neither the processor nor the tower",
+                 humanb(keep).c_str());
+    return RAD_OK;
+}
 
 /* Diagnostic: RADIANCE_DEBUG_MM_DUMP=<dir> writes each item's patches (`.pix.bf16`, processor
  * output in merge-block order) and rows (`.bf16`) as raw bf16, named by content key, for
@@ -166,19 +187,13 @@ int Engine::run_encodes() {
     const auto t0 = std::chrono::steady_clock::now();
     const Program& prog = ranks_[0]->program;
 
-    /* What this call encodes, in queue order. */
-    std::vector<std::shared_ptr<mm::Item>> lead;
-    int64_t dropped = 0;
-    for (std::shared_ptr<mm::Item>& ip : items) {
-        mm::Item& it = *ip;
-        if (it.encoded) continue;
-        /* Only the queue holds it: its request ended (cancelled, failed) while it waited. */
-        if (ip.use_count() == 1) { ++dropped; continue; }
-        if (mm_dump_dir() && it.enc_next == 0)
-            mm_dump(it, ".pix.bf16", it.pixels.data(), it.pixels.size());
-        lead.push_back(std::move(ip));
-    }
-    items.clear();
+    /* What this call encodes (`lead`, in queue order) and what takes a leader's rows (`follow`). */
+    mm::EncodeGroups groups;
+    mm::group_encodes(&items, media_cache_.get(), &groups);
+    std::vector<std::shared_ptr<mm::Item>>& lead = groups.lead;
+    if (mm_dump_dir())
+        for (const std::shared_ptr<mm::Item>& ip : lead)
+            if (ip->enc_next == 0) mm_dump(*ip, ".pix.bf16", ip->pixels.data(), ip->pixels.size());
 
     /* Passes per encoder: audio through the audio encoder, pictures and video through the vision
      * encoder, each with its own pass size and output buffer. A round is one pass a rank with
@@ -196,23 +211,21 @@ int Engine::run_encodes() {
         passes += (int64_t)r.passes.size();
     }
 
-    /* Done items are marked encoded; the rest wait for the next call, at the front of the queue. */
+    /* Done items give their rows to their followers and the cache; the rest wait for the next
+     * call, at the front of the queue. */
+    if (mm_dump_dir())
+        for (const std::shared_ptr<mm::Item>& ip : lead)
+            if (ip->enc_next >= ip->n_seg) mm_dump(*ip, ".bf16", ip->embd.data(), ip->embd.size());
     std::vector<std::shared_ptr<mm::Item>> left;
-    for (const std::shared_ptr<mm::Item>& ip : lead) {
-        mm::Item& it = *ip;
-        if (it.enc_next < it.n_seg) { left.push_back(ip); continue; }
-        it.encoded = true;
-        it.pixels.clear();
-        it.pixels.shrink_to_fit();
-        if (mm_dump_dir()) mm_dump(it, ".bf16", it.embd.data(), it.embd.size());
-    }
+    const int64_t shared = groups.shared + mm::settle_encodes(&groups, media_cache_.get(), &left);
     const size_t n_left = left.size();
     sched_.return_encodes(&left);
 
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
     RAD_DEBUG("encoder: %lld pass(es) in %.1f ms; %zu item(s) left for the next call; %lld no "
-              "longer wanted", (long long)passes, ms, n_left, (long long)dropped);
+              "longer wanted, %lld took rows encoded before", (long long)passes, ms, n_left,
+              (long long)groups.dropped, (long long)shared);
     return RAD_OK;
 }
 

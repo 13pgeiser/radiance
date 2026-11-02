@@ -1065,6 +1065,11 @@ struct Config {
      * burst of media puts on every running stream to N passes, at a step of the media request's
      * TTFT for every N passes past the first (engine_mm.cpp). */
     int64_t mm_encode_passes = 0;
+    /* --mm-cache-mib: host memory for encoder rows (and what prepared them) kept after the
+     * requests holding them end, so a resent picture runs neither the processor nor the tower
+     * again (core/mm/cache.h). 0 keeps nothing past its requests (the default); rows are still
+     * shared while two live requests hold one picture. */
+    int64_t mm_cache_mib = 0;
     /* An image generator's bounds (RadBuildCtx::gen_max_pixels, gen_max_refs): the largest image it
      * makes, in pixels, and the reference pictures a request. 0: the model's own. A smaller image
      * shrinks the buffers the generator sizes for it, the activation arena with them. */

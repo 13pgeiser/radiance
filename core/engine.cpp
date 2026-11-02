@@ -96,6 +96,22 @@ Engine::~Engine() {
                  (unsigned long long)r->ctx.route_dropped());
         RAD_INFO("%s", r->mover.report().c_str());
     }
+    /* What sharing encoder rows saved, for sizing --mm-cache-mib: items given rows that existed
+     * (another request's live item, or kept ones), items that took a twin's rows from one pass,
+     * and processing calls the memo answered. */
+    if (media_cache_) {
+        const mm::MediaCache::Stats ms = media_cache_->stats();
+        if (ms.attached > 0 || ms.followed > 0 || ms.prepared > 0 || media_cache_->retains())
+            RAD_INFO("media: %lld item(s) took rows encoded earlier and %lld took a twin's rows "
+                     "from the same call, instead of running a pass; %lld picture(s) came from "
+                     "the processing memo; %s of rows kept in %lld buffer(s)%s",
+                     (long long)ms.attached, (long long)ms.followed, (long long)ms.prepared,
+                     humanb(ms.kept_bytes).c_str(), (long long)ms.kept_rows,
+                     media_cache_->retains()
+                         ? fmt(" (of %s, --mm-cache-mib)",
+                               humanb(media_cache_->max_bytes()).c_str()).c_str()
+                         : "");
+    }
     /* Drain the transfer streams before the contexts. Ctx::shutdown drains the compute streams
      * and frees the arena, but the mover's stream also copies into the arena (the prefill
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill
@@ -2076,6 +2092,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_TRY(rad_dev_set(ranks_[0]->device));
     } else
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    RAD_TRY(media_init());
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
@@ -3030,7 +3047,7 @@ int Engine::run_server() {
     }
     if (mm_proc) {
         mm_bridge = std::make_unique<server::MultimodalBridge>(
-            mm_proc.get(), encd.modalities | aend.modalities);
+            mm_proc.get(), encd.modalities | aend.modalities, media_cache_.get());
         d.mm = mm_bridge.get();
         if (speech_fmt.transcribes() && o.allow_audio) {
             d.speech = &speech_fmt;

@@ -29,6 +29,7 @@
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 #include "text/tokenizer.h"
+#include "mm/cache.h"
 #include "mm/processor.h"
 
 #include <nlohmann/json.hpp>
@@ -720,10 +721,16 @@ private:
 
 /* Media, through the container's processor (core/mm). Present only when the program declares an
  * encoder; `accepts` follows the modalities that encoder serves, so e.g. video against an
- * image-only tower is refused with a reason instead of processed into unencodable patches. */
+ * image-only tower is refused with a reason instead of processed into unencodable patches.
+ *
+ * With --mm-cache-mib, a call whose caller takes encoded items (MediaOpts::encoded_ok) is looked up
+ * by its bytes and every option the processor reads (`memo_key`) before the processor runs: a
+ * picture resent with the conversation comes back as a fresh item that already has its rows
+ * (mm::MediaCache::prepared), and skips both the processing here and its encoder pass. */
 class MultimodalBridge final : public IMultimodal {
 public:
-    MultimodalBridge(const mm::Processor* p, uint32_t modalities) : p_(p), mod_(modalities) {}
+    MultimodalBridge(const mm::Processor* p, uint32_t modalities, mm::MediaCache* cache = nullptr)
+        : p_(p), mod_(modalities), cache_(cache) {}
 
     bool accepts(MediaKind k) const override {
         if (!p_ || !mm::decoder_available()) return false;
@@ -733,24 +740,37 @@ public:
         return false;
     }
 
+    /* The memo's key: the bytes, the kind, and for a picture every MediaOpts field the processor
+     * reads (several_pictures among them: it picks Unlimited-OCR's page mode). Video and audio
+     * read no option. The processor's own configuration is the deployment's and fixed. */
+    static mm::Hash128 memo_key(MediaKind k, const std::vector<uint8_t>& bytes,
+                                const MediaOpts& o) {
+        uint64_t seed = mm::mix64(0x6d656d6fu + (uint64_t)k);
+        if (k == MediaKind::Image) {
+            seed = mm::mix64(seed ^ (uint64_t)(uint32_t)o.image_tokens);
+            seed = mm::mix64(seed ^ (uint64_t)o.max_pixels);
+            seed = mm::mix64(seed ^ ((uint64_t)(uint32_t)o.image_mode << 32 |
+                                     (uint32_t)(o.several_pictures ? 1 : 0)));
+            seed = mm::mix64(seed ^ ((uint64_t)(uint32_t)o.image_base_size << 32 |
+                                     (uint32_t)o.image_size));
+        }
+        return mm::hash128(bytes.data(), bytes.size(), seed);
+    }
+
     int prepare(MediaKind k, const std::vector<uint8_t>& bytes, const MediaOpts& opts,
                 std::shared_ptr<mm::Item>* out, std::string* why) override {
         if (!accepts(k)) { if (why) *why = "this kind of media is not served"; return RAD_E_UNSUPPORTED; }
-        if (k == MediaKind::Audio) return p_->audio(bytes.data(), bytes.size(), out, why);
-        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why);
-        mm::ImageMode mode;
-        mode.kind = (int32_t)opts.image_mode;
-        mode.base_size = opts.image_base_size;
-        mode.image_size = opts.image_size;
-        mode.several = opts.several_pictures;
-        /* The host share of a picture (decode, resample, patch staging), apart from the tower
-         * pass engine_mm.cpp times. */
-        const auto t0 = std::chrono::steady_clock::now();
-        const int rc = p_->image(bytes.data(), bytes.size(), opts.image_tokens, out, why,
-                                 opts.max_pixels, mode);
-        RAD_DEBUG("mm: host processor %lld bytes -> %.1f ms (rc %d)", (long long)bytes.size(),
-                  std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - t0).count(), rc);
+        const bool memo = cache_ && cache_->retains() && opts.encoded_ok;
+        mm::Hash128 key;
+        if (memo) {
+            key = memo_key(k, bytes, opts);
+            if (std::shared_ptr<mm::Item> hit = cache_->prepared(key)) {
+                *out = std::move(hit);
+                return RAD_OK;
+            }
+        }
+        const int rc = process(k, bytes, opts, out, why);
+        if (memo && rc >= 0 && *out) cache_->remember(key, **out);
         return rc;
     }
 
@@ -826,8 +846,29 @@ public:
     }
 
 private:
+    int process(MediaKind k, const std::vector<uint8_t>& bytes, const MediaOpts& opts,
+                std::shared_ptr<mm::Item>* out, std::string* why) const {
+        if (k == MediaKind::Audio) return p_->audio(bytes.data(), bytes.size(), out, why);
+        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why);
+        mm::ImageMode mode;
+        mode.kind = (int32_t)opts.image_mode;
+        mode.base_size = opts.image_base_size;
+        mode.image_size = opts.image_size;
+        mode.several = opts.several_pictures;
+        /* The host share of a picture (decode, resample, patch staging), apart from the tower
+         * pass engine_mm.cpp times. */
+        const auto t0 = std::chrono::steady_clock::now();
+        const int rc = p_->image(bytes.data(), bytes.size(), opts.image_tokens, out, why,
+                                 opts.max_pixels, mode);
+        RAD_DEBUG("mm: host processor %lld bytes -> %.1f ms (rc %d)", (long long)bytes.size(),
+                  std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0).count(), rc);
+        return rc;
+    }
+
     const mm::Processor* p_;
     uint32_t             mod_;
+    mm::MediaCache*      cache_;
 };
 
 }  /* namespace server */

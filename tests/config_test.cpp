@@ -555,7 +555,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--allow-host", { "box" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
-        { "--mm-encode-passes", { "2" } },
+        { "--mm-encode-passes", { "2" } }, { "--mm-cache-mib", { "256" } },
         { "--control-vector", { "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
