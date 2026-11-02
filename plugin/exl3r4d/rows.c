@@ -5,6 +5,7 @@
  * multiple of 128; at declare, by the layout hook: an encoding the row does not decode or a plane of the wrong
  * extent; at launch (nt.c): the same again plus N % 256 with suh.1 and the alignment. */
 #include "exl3r4d.h"
+#include "rad_abi_layout.h"
 
 #include <string.h>
 
@@ -111,6 +112,7 @@ static const RadPluginInfo k_info = {
 };
 
 uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
 int                rad_kernel_schema_count(void) { return exl3_schema_count(); }
