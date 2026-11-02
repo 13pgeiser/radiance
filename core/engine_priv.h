@@ -15,6 +15,7 @@
 #include "mem/kv.h"
 #include "mem/prefix.h"
 #include "mem/kvtier.h"
+#include "runtime/copypass.h"
 #include "runtime/tierexec.h"
 #include "build/rad_build.h"
 #include "lora/declare.h"
@@ -98,10 +99,7 @@ struct Engine::Rank {
 /* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a
  * time. Each rank's result is kept until all ranks have one, so a landed rank is not polled again
  * and a failure is not lost. */
-struct TierPump {
-    std::vector<TierJob> copy;
-    std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
-    int64_t              max_copy = 0;
+struct TierPump : CopyPass {
     int                  slow_budget = 0;   /* capacity drops one plan may make */
 };
 

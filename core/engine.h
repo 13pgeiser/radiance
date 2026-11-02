@@ -564,9 +564,11 @@ private:
     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;
-    /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
-     * eviction that would otherwise erase what the copies cover. True when any landed. */
-    bool flush_copies();
+    /* Land waiting host copies now, whole batches (the one in flight first), until at least
+     * `want` entries have landed or none is waiting. Called under the scheduler's lock by an
+     * eviction that would otherwise erase what the copies cover (PCBinding::evict). Returns the
+     * entries that landed. */
+    int64_t flush_copies(int64_t want);
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover

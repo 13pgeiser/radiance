@@ -1653,6 +1653,15 @@ for its recompute. A pool that lends its free blocks to the expert slab (`--plac
 `expert_tiered` on a model whose experts do not fit) keeps the quarter either way, since there it
 is expert residency. Startup says which applies.
 
+Making room waits only for the copies the room needs: after the entries that already have a host
+copy have gone, the copies still on their way land in whole batches (about 64 MiB a rank, a few
+milliseconds of link each) until they cover what is still missing, and the room is counted once
+more. The rest of the backlog is left to the background copies, unless some of what landed could
+not leave VRAM (a running sequence still reads it): then the rest lands too, and the room is
+counted a last time, before any entry is erased. A request the pool cannot otherwise serve makes
+room the same way. A batch that fails does not end the wait (its entries are queued behind the
+others and the next batch holds other entries), but two failures in a row do.
+
 Every stored conversation expires: one unused for `--prefix-cache-ttl` seconds is removed from
 whichever tier holds it (VRAM blocks to the pool, host slot to the arena, snapshots to the store). A
 hit or a new turn counts as a use, and a system prompt shared by several conversations stays while

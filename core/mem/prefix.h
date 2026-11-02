@@ -432,7 +432,8 @@ public:
     /* Room for a restore of this prompt's chain: trim(), sparing the chain itself (its blocks
      * would only have to come back too) and every chain a waiting request holds (hold()), whose
      * next attempt would restore it again. Only entries whose host copy has landed leave VRAM,
-     * so nothing is lost; with no host tier it takes nothing. In entries, as trim(). */
+     * so nothing is lost; with no host tier it takes nothing. In entries, as trim().
+     */
     int64_t trim_for(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
                      int64_t n_entries);
     /* The same over a sequence and its chain. The chain is spared by a mark on its entries, not a

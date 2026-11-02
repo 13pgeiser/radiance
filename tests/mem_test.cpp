@@ -17,6 +17,7 @@
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
+#include "runtime/copypass.h"
 #include "sched/mem_iface.h"
 #include "rad_internal.h"
 
@@ -5273,7 +5274,7 @@ TEST(pressure_lands_a_waiting_copy_instead_of_erasing_the_entry) {
     x.f.kv.free_sequence(1);                        /* finished; its copy has not landed */
     PCBinding<PrefixCache> b(&x.f.pc);
     int flushes = 0;
-    b.flush_fn = [&]() { ++flushes; return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { ++flushes; return (int64_t)copy_now(x.t).size(); };
     CHECK_EQ(b.evict(20), 20);
     CHECK_EQ(flushes, 1);
     CHECK_EQ(x.f.pc.stats().evictions, 0ll);
@@ -5298,7 +5299,7 @@ TEST(pressure_with_every_entry_shared_waits_for_no_copy) {
     publish(x.f, 1, tok_run(7600, 336), 320);       /* still running: every block shared */
     PCBinding<PrefixCache> b(&x.f.pc);
     int flushes = 0;
-    b.flush_fn = [&]() { ++flushes; return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { ++flushes; return (int64_t)copy_now(x.t).size(); };
     CHECK(!x.f.pc.evictable());
     const std::vector<BlockHash> order = x.f.pc.lru_order();
     CHECK_EQ(b.evict(20), 0);
@@ -5327,7 +5328,7 @@ TEST(a_trim_short_of_its_target_waits_only_for_copies_it_passed_over) {
     copy_now(x.t);                                  /* every copy has landed */
     PCBinding<PrefixCache> b(&x.f.pc);
     int flushes = 0;
-    b.flush_fn = [&]() { ++flushes; return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { ++flushes; return (int64_t)copy_now(x.t).size(); };
     CHECK_EQ(b.evict(64), 20);
     CHECK_EQ(flushes, 0);
     CHECK_EQ(x.f.pc.trim_waited(), 0);
@@ -5521,6 +5522,333 @@ TEST(the_loan_finds_a_restored_entry_at_its_new_blocks) {
     CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 20);
     CHECK_EQ(x.f.kv.held_blocks(G_FULL), 4ll);           /* sequence 2's, below */
     x.f.kv.free_sequence(2);
+}
+
+/* The engine's flush (Engine::flush_copies) lands whole batches, oldest first, until `want` entries
+ * have landed: here a batch is `batch` entries (a conversation's twenty), `batches` counts the
+ * ones landed and `calls` the flushes the binding asked for. */
+static std::function<int64_t(int64_t)> batches_until_wanted(IdleTiers& t, int* batches,
+                                                            int* calls = nullptr,
+                                                            int64_t batch = 20) {
+    return [&t, batches, calls, batch](int64_t want) -> int64_t {
+        if (calls) ++*calls;
+        int64_t landed = 0;
+        while (landed < want) {
+            std::vector<TierJob> jobs;
+            t.plan_writeback(batch, &jobs);
+            if (jobs.empty()) break;
+            ++*batches;
+            for (TierJob& j : jobs) t.report(j, true);
+            landed += (int64_t)jobs.size();
+        }
+        return landed;
+    };
+}
+
+/* Pressure waits for the batches its shortfall needs, not the whole backlog. Three finished
+ * conversations wait for their copies, a batch each; a shortfall of one and a half conversations
+ * is one flush that lands two batches and loses nothing, where a flush of one batch erases the
+ * rest of the shortfall. The third conversation's copy is left to the tick. */
+TEST(pressure_lands_only_the_batches_its_shortfall_needs) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto a = tok_run(7600, 336), b = tok_run(9600, 336), c = tok_run(11600, 336);
+    publish(x.f, 1, a, 320);
+    x.f.kv.free_sequence(1);
+    publish(x.f, 2, b, 320);
+    x.f.kv.free_sequence(2);
+    publish(x.f, 3, c, 320);
+    x.f.kv.free_sequence(3);
+    PCBinding<PrefixCache> bind(&x.f.pc);
+    int batches = 0;
+    bind.flush_fn = batches_until_wanted(x.t, &batches);
+
+    CHECK_EQ(bind.evict(30), 30);
+    CHECK_EQ(batches, 2);
+    CHECK_EQ(x.f.pc.stats().evictions, 0ll);
+    CHECK_EQ(x.f.pc.stats().drops, 30ll);
+    CHECK(x.t.writeback_waiting());                 /* c's copy waits for the tick */
+    CHECK_EQ(x.f.pc.restorable_from(a, {}).size(), 20u);
+    CHECK_EQ(x.f.pc.lookup(c, {}).n_attn_tokens, 320);
+
+    /* Past every batch: the backlog lands whole first, then only what has no copy at all is
+     * erased (nothing here). */
+    CHECK_EQ(bind.evict(1000), 30);
+    CHECK_EQ(batches, 3);
+    CHECK(!x.t.writeback_waiting());
+    CHECK_EQ(x.f.pc.stats().evictions, 0ll);
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+    /* Nothing left to land: no further batch is asked for. */
+    CHECK_EQ(bind.evict(5), 0);
+    CHECK_EQ(batches, 3);
+}
+
+/* A restore makes room the same way: a batch at a time, until the chain fits. The pool is filled
+ * with finished conversations whose copies wait; a returning conversation of three batches' worth
+ * lands only as many of their batches as its shortfall needs, comes back whole rather than cut
+ * after the first, and loses nobody. */
+TEST(a_restore_lands_only_the_batches_its_room_needs) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto back = tok_run(5600, 976);           /* sixty entries */
+    publish(x.f, 1, back, 960);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 60);              /* the returning conversation is on the host */
+
+    /* Fill the pool with conversations whose copies have not landed: each holds twenty blocks
+     * once its sequence ends and needs twenty-one while it runs, so the last leaves a room of one
+     * to twenty entries. */
+    const int64_t total = x.f.kv.total_blocks(G_FULL);
+    for (int64_t i = 0; total - x.f.kv.held_blocks(G_FULL) >= 21; ++i) {
+        publish(x.f, (uint64_t)(10 + i), tok_run((int32_t)(20000 + 1000 * i), 336), 320);
+        x.f.kv.free_sequence((uint64_t)(10 + i));
+    }
+    const int64_t room = x.f.pc.restore_room();
+    REQUIRE(room >= 1 && room <= 20);
+    const int64_t need = 60 - room;                 /* two or three batches */
+
+    PCBinding<PrefixCache> bind(&x.f.pc);
+    int batches = 0;
+    bind.flush_fn = batches_until_wanted(x.t, &batches);
+    Request r;
+    r.id = 77;
+    r.prompt = back;
+    RestoreResult res = RestoreResult::Cut;
+    const std::vector<BlockHash> want = bind.restore_plan(r, 0, /*whole_only=*/false, &res);
+    CHECK(res == RestoreResult::Whole);
+    CHECK_EQ(want.size(), 60u);
+    CHECK_EQ(batches, (int)((need + 19) / 20));
+    CHECK(x.f.pc.restore_room() >= 60);
+    CHECK_EQ(x.f.pc.stats().evictions, 0ll);
+    CHECK(x.t.writeback_waiting());                 /* the others' copies wait for the tick */
+}
+
+/* The room a shortfall asks for costs at most three trims however long it is. Every trim walks the
+ * cache's LRU, and a restore's also hashes the chain it spares, so a trim after each of the
+ * ~2.5 ms batches a long restore lands (twelve for a 100K-token conversation) cost more than the
+ * link: a model of a backlog and a shortfall, with the trims and flushes counted. */
+namespace {
+struct RoomModel {
+    int64_t dirty = 0;            /* entries waiting for a copy */
+    int64_t clean = 0;            /* landed and free to go */
+    int64_t blocked = 0;          /* of the next to land, how many a running sequence reads */
+    int64_t batch = 2260;         /* entries a batch lands */
+    int trims = 0, flushes = 0, landings = 0;
+    bool lands = true;
+    int64_t trim(int64_t n) {
+        ++trims;
+        const int64_t k = std::min(n, clean);
+        clean -= k;
+        return k;
+    }
+    int64_t flush(int64_t want) {
+        ++flushes;
+        int64_t landed = 0;
+        while (lands && landed < want && dirty > 0) {
+            const int64_t b = std::min(batch, dirty);
+            dirty -= b;
+            landed += b;
+            ++landings;
+            const int64_t held = std::min(b, blocked);
+            blocked -= held;
+            clean += b - held;
+        }
+        return landed;
+    }
+    int64_t room(int64_t need, bool with_flush = true) {
+        std::function<int64_t(int64_t)> f;
+        if (with_flush) f = [this](int64_t w) { return flush(w); };
+        return make_room(need, [this](int64_t n) { return trim(n); }, f);
+    }
+};
+}  /* namespace */
+
+TEST(making_room_trims_at_most_three_times_however_long_the_shortfall) {
+    /* A hundred-thousand-token restore (25K entries) into a pool full of finished conversations
+     * whose copies wait: twelve batches, one flush, two trims. */
+    RoomModel m;
+    m.dirty = 70000;
+    CHECK_EQ(m.room(25000), 25000);
+    CHECK_EQ(m.flushes, 1);
+    CHECK_EQ(m.landings, 12);                       /* ceil(25000 / 2260): no more than it needs */
+    CHECK_EQ(m.trims, 2);
+    CHECK_EQ(m.dirty, 70000 - 12 * 2260);           /* the rest is left to the tick */
+
+    /* What was already clean is taken first and may be all it needs. */
+    m = RoomModel{};
+    m.dirty = 5000;
+    m.clean = 800;
+    CHECK_EQ(m.room(500), 500);
+    CHECK_EQ(m.flushes, 0);
+    CHECK_EQ(m.trims, 1);
+
+    /* The first landings are all read by running sequences and cannot leave: the shortfall's
+     * batches land, the second trim finds nothing, and then the rest of the backlog lands, for a
+     * third trim -- not a trim per batch. */
+    m = RoomModel{};
+    m.dirty = 70000;
+    m.blocked = 30000;
+    CHECK_EQ(m.room(25000), 25000);
+    CHECK_EQ(m.flushes, 2);
+    CHECK_EQ(m.trims, 3);
+
+    /* Less backlog than the shortfall: all of it lands in the first flush, nothing is left for a
+     * second. */
+    m = RoomModel{};
+    m.dirty = 1000;
+    CHECK_EQ(m.room(5000), 1000);
+    CHECK_EQ(m.flushes, 2);
+    CHECK_EQ(m.trims, 2);
+    CHECK_EQ(m.landings, 1);
+
+    /* A flush that lands nothing (the copies failed) is not trimmed after, and not asked twice. */
+    m = RoomModel{};
+    m.dirty = 5000;
+    m.lands = false;
+    CHECK_EQ(m.room(500), 0);
+    CHECK_EQ(m.flushes, 1);
+    CHECK_EQ(m.trims, 1);
+
+    /* No way to land copies: one trim. */
+    m = RoomModel{};
+    m.dirty = 5000;
+    CHECK_EQ(m.room(500, /*with_flush=*/false), 0);
+    CHECK_EQ(m.trims, 1);
+}
+
+namespace {
+/* A cache that counts the work a shortfall makes it do: LRU walks (trims) and planned chains
+ * (restore plans). PCBinding takes the cache by type, so these shadow the cache's
+ * own members for it. */
+struct CountingPC : PrefixCache {
+    int trims = 0;
+    mutable int plans = 0;
+    int64_t trim(int64_t n) { ++trims; return PrefixCache::trim(n); }
+    int64_t trim_for(const ChainedSeq& s, int64_t n) { ++trims; return PrefixCache::trim_for(s, n); }
+    std::vector<BlockHash> restorable_from(const ChainedSeq& s, int64_t fit = INT64_MAX,
+                                           bool* cut = nullptr) const {
+        ++plans;
+        return PrefixCache::restorable_from(s, fit, cut);
+    }
+};
+
+/* A pool of eight thousand blocks with a host tier of sixty thousand slots, and the conversations
+ * that fill it. */
+struct BigTier {
+    Pools pools;
+    KVManager kv;
+    CountingPC pc;
+    IdleTiers t;
+    Config cfg = small_config();
+    int build() {
+        cfg.checkpoint_slots = 0;
+        cfg.vram_kv_mib = 16;
+        int s = configure_pools(pools, cfg);
+        if (s < 0) return s;
+        s = kv.configure(hybrid_groups(/*with_linear=*/false), cfg, pools.kv());
+        if (s < 0) return s;
+        s = pc.configure(cfg, &kv, cfg.checkpoint_interval);
+        if (s < 0) return s;
+        s = t.configure(tier_config(60000ll * 1024, 1024));
+        if (s < 0) return s;
+        pc.set_tiers(&t);
+        return RAD_OK;
+    }
+    /* A finished conversation of `entries` whole blocks; its copy waits. */
+    void finished(uint64_t id, int32_t base, int entries) {
+        const std::vector<int32_t> toks = tok_run(base, entries * 16 + 16);
+        CHECK_OK(kv.add_sequence(id));
+        CHECK_OK(kv.ensure(id, (int64_t)toks.size()));
+        CHECK_OK(pc.insert(id, toks, {}, { kv.block_table(id, G_FULL) }, entries * 16));
+        kv.free_sequence(id);
+    }
+};
+}  /* namespace */
+
+/* The same bound on the real cache with a large LRU: three thousand entries, copies waiting in
+ * batches of four hundred. A shortfall of fifteen hundred is one flush of four batches and two
+ * LRU walks, where a trim after each batch was five; when the batches that land first are read by
+ * a running sequence and cannot leave, it is two flushes and three walks, and nothing is erased
+ * either way. */
+TEST(an_eviction_walks_a_large_lru_twice_not_once_a_batch) {
+    {
+        BigTier x;
+        REQUIRE_EQ(x.build(), RAD_OK);
+        for (int i = 0; i < 150; ++i) x.finished((uint64_t)(1 + i), 1000 + 400 * i, 20);
+        PCBinding<CountingPC> bind(&x.pc);
+        int batches = 0, calls = 0;
+        bind.flush_fn = batches_until_wanted(x.t, &batches, &calls, 400);
+        CHECK_EQ(x.pc.size(), 3000ll);
+
+        CHECK_EQ(bind.evict(1500), 1500);
+        CHECK_EQ(calls, 1);
+        CHECK_EQ(batches, 4);
+        CHECK_EQ(x.pc.trims, 2);
+        CHECK_EQ(x.pc.stats().evictions, 0ll);
+        CHECK_EQ(x.pc.stats().drops, 1500ll);
+    }
+    {
+        BigTier x;
+        REQUIRE_EQ(x.build(), RAD_OK);
+        for (int i = 0; i < 150; ++i) x.finished((uint64_t)(1 + i), 1000 + 400 * i, 20);
+        /* A running sequence reads the oldest hundred conversations' blocks: they land first and
+         * stay. */
+        std::vector<int32_t> read;
+        for (int i = 0; i < 100; ++i) {
+            const std::vector<int32_t> toks = tok_run(1000 + 400 * i, 20 * 16 + 16);
+            std::vector<std::vector<int32_t>> found;
+            REQUIRE_EQ(x.pc.lookup(toks, {}, &found).n_attn_tokens, 320);
+            read.insert(read.end(), found[0].begin(), found[0].end());
+        }
+        CHECK_OK(x.kv.add_sequence(9000));
+        CHECK_OK(x.kv.adopt(9000, G_FULL, read, (int64_t)read.size() * 16));
+        PCBinding<CountingPC> bind(&x.pc);
+        int batches = 0, calls = 0;
+        bind.flush_fn = batches_until_wanted(x.t, &batches, &calls, 400);
+
+        CHECK_EQ(bind.evict(900), 900);
+        CHECK_EQ(calls, 2);                          /* the shortfall's batches, then the rest */
+        CHECK_EQ(x.pc.trims, 3);
+        CHECK_EQ(x.pc.stats().evictions, 0ll);
+        CHECK_EQ(x.pc.stats().drops, 900ll);
+        CHECK(!x.t.writeback_waiting());
+        x.kv.free_sequence(9000);
+    }
+}
+
+/* A restore of a long chain into a pool full of finished conversations whose copies wait: 600
+ * entries (~10K tokens) back with a room of a hundred, batches of 120. The chain is hashed for the
+ * spared chain once (marked on its entries by each trim, hashed once by prompt_seq), the walks are two, and the one flush lands the five batches the shortfall
+ * needs. */
+TEST(a_restore_hashes_its_chain_for_the_spare_set_once_however_many_batches_it_waits_for) {
+    BigTier x;
+    REQUIRE_EQ(x.build(), RAD_OK);
+    const std::vector<int32_t> back = tok_run(5000000, 600 * 16 + 16);
+    x.finished(1, 5000000, 600);
+    CHECK_EQ(copy_now(x.t).size(), 600u);
+    CHECK_EQ(x.pc.drop_clean(), 600);                /* the conversation is on the host */
+    for (int id = 100; x.pc.restore_room() > 120; ++id)
+        x.finished((uint64_t)id, 100000 + 400 * id, 20);
+    const int64_t room = x.pc.restore_room();
+    REQUIRE(room > 0 && room <= 120);
+
+    PCBinding<CountingPC> bind(&x.pc);
+    int batches = 0, calls = 0;
+    bind.flush_fn = batches_until_wanted(x.t, &batches, &calls, 120);
+    Request r;
+    r.id = 77;
+    r.prompt = back;
+    RestoreResult res = RestoreResult::Cut;
+    const int plans0 = x.pc.plans;
+    const std::vector<BlockHash> want = bind.restore_plan(r, 0, /*whole_only=*/false, &res);
+    CHECK(res == RestoreResult::Whole);
+    CHECK_EQ(want.size(), 600u);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(batches, (int)((600 - room + 119) / 120));
+    CHECK_EQ(x.pc.trims, 2);
+    CHECK_EQ(x.pc.plans - plans0, 2);                /* the chain, and again once the room is made */
+    CHECK_EQ(x.pc.stats().evictions, 0ll);
 }
 
 /* A waiting request's chain stays on the card. An admission refused after its restore gives the
@@ -6307,6 +6635,145 @@ TEST(each_rank_restores_its_own_window_of_a_shared_slot) {
     run_transfer({ 2, /*fragment=*/false });
     run_transfer({ 2, /*fragment=*/true });
 }
+/* CopyPass::land, the copies a pool under pressure waits for, against the real tier executors on
+ * the host backend's streams. Whole batches land, the one the tick left in flight first, until
+ * the entries asked for have; a bound on the batches stops it; and a batch that cannot go (one
+ * entry's blocks are past the rank's live mark, which refuses the whole batch) fails without
+ * ending the call, since the entries behind it are other batches' and land, while two failures in
+ * a row end it, since a card that fails everything would otherwise cost a host wait a batch. */
+static void run_copy_pass(int world) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the tier transfer needs the host backend (%s here)\n",
+                    device_backend_name());
+        return;
+    }
+    unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+    unsetenv("RADIANCE_TIER_DMA");
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+
+    std::vector<std::unique_ptr<Fixture>> fx;
+    for (int r = 0; r < world; ++r) {
+        fx.push_back(std::make_unique<Fixture>());
+        fx.back()->cfg.checkpoint_slots = 0;
+        REQUIRE_EQ(fx.back()->build_groups(two_paged_groups()), RAD_OK);
+    }
+    Fixture& f = *fx[0];
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    std::vector<const KVManager*> kvs;
+    for (auto& fp : fx) kvs.push_back(&fp->kv);
+    TierExec::SlotLayout L;
+    REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(200 * L.slot_bytes, L.slot_bytes)));
+    f.pc.set_tiers(&t);
+
+    std::vector<RadStream> compute((size_t)world, nullptr);
+    std::vector<std::unique_ptr<TierExec>> x;
+    CopyPass pass;
+    pass.max_copy = 8;
+    std::vector<CopyPass::Rank> ranks;
+    for (int r = 0; r < world; ++r) {
+        REQUIRE_EQ(rad_stream_create(&compute[(size_t)r], 0), RAD_OK);
+        x.push_back(std::make_unique<TierExec>());
+        REQUIRE_EQ(x.back()->configure(&reg, &fx[(size_t)r]->kv, &t, cg, /*max_batch=*/3,
+                                       /*max_copy=*/64, /*max_chain=*/64, /*leader=*/r == 0,
+                                       /*device=*/0, /*slot_off=*/L.own_off[(size_t)r],
+                                       /*shared=*/nullptr), RAD_OK);
+        ranks.push_back({ x.back().get(), compute[(size_t)r], 0 });
+    }
+    for (int i = 0; i < 5; ++i) {                    /* a hundred entries, none copied */
+        publish(f, (uint64_t)(1 + i), tok_run(1000 * (i + 1), 336), 320);
+        f.kv.free_sequence((uint64_t)(1 + i));
+    }
+    for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r);
+    REQUIRE(t.writeback_waiting());
+
+    /* Whole batches until the entries asked for have landed: twenty entries is three of eight. */
+    CopyPass::Landed got = pass.land(ranks, t, 20, 64);
+    CHECK_EQ(got.entries, 24ll);
+    CHECK_EQ(got.batches, 3);
+    CHECK_EQ(got.failed, 0);
+    CHECK_EQ(t.stats().to_host, 24ll);
+    CHECK(pass.copy.empty());
+    CHECK(t.writeback_waiting());
+
+    /* The batch the tick left in flight lands first, and alone when that covers the request. */
+    t.plan_writeback(pass.max_copy, &pass.copy);
+    REQUIRE_EQ(pass.copy.size(), 8u);
+    pass.copy_st.assign((size_t)world, 0);
+    for (int r = 0; r < world; ++r) CHECK_OK(x[(size_t)r]->issue_copy(pass.copy, compute[(size_t)r]));
+    got = pass.land(ranks, t, 1, 64);
+    CHECK_EQ(got.entries, 8ll);
+    CHECK_EQ(got.batches, 1);
+    CHECK_EQ(t.stats().to_host, 32ll);
+    CHECK(pass.copy.empty());
+
+    /* A rank the tick has already seen land is not waited for again. */
+    t.plan_writeback(pass.max_copy, &pass.copy);
+    pass.copy_st.assign((size_t)world, 0);
+    for (int r = 0; r < world; ++r) CHECK_OK(x[(size_t)r]->issue_copy(pass.copy, compute[(size_t)r]));
+    for (int r = 0; r < world; ++r)
+        for (int spin = 0; spin < 20000 && pass.copy_st[(size_t)r] == 0; ++spin) {
+            pass.copy_st[(size_t)r] = x[(size_t)r]->copy_state();
+            if (pass.copy_st[(size_t)r] == 0) usleep(100);
+        }
+    got = pass.land(ranks, t, 1, 64);
+    CHECK_EQ(got.entries, 8ll);
+    CHECK_EQ(t.stats().to_host, 40ll);
+
+    /* A bound on the batches is a bound, whatever was asked for. */
+    got = pass.land(ranks, t, INT64_MAX, 2);
+    CHECK_EQ(got.entries, 16ll);
+    CHECK_EQ(got.batches, 2);
+    CHECK_EQ(t.stats().to_host, 56ll);
+
+    /* Asked for nothing it does nothing; asked for more than there is, it lands what there is. */
+    got = pass.land(ranks, t, 0, 64);
+    CHECK_EQ(got.batches, 0);
+    got = pass.land(ranks, t, INT64_MAX, 64);
+    CHECK_EQ(got.entries, 44ll);
+    CHECK_EQ(got.batches, 6);
+    CHECK_EQ(t.stats().to_host, 100ll);
+    CHECK(!t.writeback_waiting());
+    got = pass.land(ranks, t, INT64_MAX, 64);
+    CHECK_EQ(got.batches, 0);
+    CHECK_EQ(got.entries, 0ll);
+
+    /* An entry no rank can gather (its blocks are past the live mark) refuses the batch it is in.
+     * The call goes on to the entries behind it, which land, and ends when a second batch in a
+     * row fails, with the entry still queued behind them. */
+    const BlockHash poison = bh(0xdead);
+    const int32_t past = (int32_t)f.kv.plan(cg[0])->n_blocks + 5;
+    t.note_used(poison, std::vector<int32_t>((size_t)cg.size(), past), 1, 0);
+    for (int i = 0; i < 2; ++i) {                    /* forty more entries behind it */
+        publish(f, (uint64_t)(10 + i), tok_run(100000 + 1000 * i, 336), 320);
+        f.kv.free_sequence((uint64_t)(10 + i));
+    }
+    got = pass.land(ranks, t, INT64_MAX, 64);
+    CHECK(got.failed >= 2);
+    CHECK(got.entries >= 8);
+    CHECK(got.batches <= 8);                         /* not the sixty-four it was allowed */
+    CHECK(pass.copy.empty());
+    CHECK(!t.droppable(poison));
+    CHECK(t.writeback_waiting());                    /* it and its neighbours stay queued */
+    CHECK_EQ(t.stats().to_host, 100 + got.entries);
+
+    /* Nothing to run it on: nothing lands. */
+    got = pass.land({}, t, INT64_MAX, 64);
+    CHECK_EQ(got.batches, 0);
+
+    for (auto& xp : x) xp->close();
+    for (RadStream s : compute) rad_stream_destroy(s);
+    f.pc.set_tiers(nullptr);
+}
+
+TEST(a_pass_under_pressure_lands_whole_batches_until_the_entries_asked_for_have) {
+    run_copy_pass(1);
+    run_copy_pass(2);
+}
+
 /* An entry over groups at different block sizes moves as its blocks: one attention block and two
  * key-cache blocks a slot, each through its own staging window, and every byte comes back. With a
  * replicated attention group beside a zero rank the windows still stay apart. */
@@ -8858,7 +9325,7 @@ TEST(a_restore_gives_up_other_clean_copies_to_bring_the_whole_chain_back) {
 
     PCBinding<PrefixCache> b(&x.f.pc);
     int flushes = 0;
-    b.flush_fn = [&]() { ++flushes; return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { ++flushes; return (int64_t)copy_now(x.t).size(); };
     RestoreResult res = RestoreResult::Cut;
     CHECK_EQ(engine_restore(x, b, turn(3, s.a, {}), &res), off);
     CHECK(res == RestoreResult::Whole);
@@ -8880,7 +9347,7 @@ TEST(a_restored_hybrid_conversation_resumes_at_its_tip_snapshot) {
     REQUIRE_EQ(x.f.pc.checkpoints(1).back(), s.n * 16);
 
     PCBinding<PrefixCache> b(&x.f.pc);
-    b.flush_fn = [&]() { return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { return (int64_t)copy_now(x.t).size(); };
     RestoreResult res = RestoreResult::Cut;
     (void)engine_restore(x, b, turn(3, s.a, {}), &res);
     CHECK(res == RestoreResult::Whole);
@@ -8911,7 +9378,7 @@ TEST(a_restore_the_pool_cannot_hold_stops_at_a_snapshot_and_spares_its_own_chain
     const int64_t drops = x.f.pc.stats().drops;
 
     PCBinding<PrefixCache> b(&x.f.pc);
-    b.flush_fn = [&]() { return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { return (int64_t)copy_now(x.t).size(); };
     RestoreResult res = RestoreResult::Whole;
     const int64_t back = engine_restore(x, b, turn(3, s.a, {}), &res);
     CHECK(res == RestoreResult::Cut);
@@ -8957,7 +9424,7 @@ TEST(a_whole_only_restore_comes_back_whole_or_not_at_all) {
     const TwoSessions s = two_sessions(x, /*b_live=*/true, /*a_snapshots=*/true);
     const int64_t off = (int64_t)x.f.pc.restorable_from(s.a, {}).size();
     PCBinding<PrefixCache> b(&x.f.pc);
-    b.flush_fn = [&]() { return !copy_now(x.t).empty(); };
+    b.flush_fn = [&](int64_t) { return (int64_t)copy_now(x.t).size(); };
     RestoreResult res = RestoreResult::Whole;
     CHECK(b.restore_plan(turn(3, s.a, {}), 0, /*whole_only=*/true, &res).empty());
     CHECK(res == RestoreResult::Declined);

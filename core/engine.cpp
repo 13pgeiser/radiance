@@ -1791,44 +1791,24 @@ void Engine::expire_tick(uint64_t now_ns) {
     (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
 }
 
-bool Engine::flush_copies() {
-    if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
+/* The copies a pool under pressure waits for (PCBinding::evict, restore_plan): whole batches, the
+ * one in flight first, until `want` entries have landed. The caller trims after, so the step
+ * waits for the batches its shortfall needs and not the whole backlog. At most 64 batches a call,
+ * the bound a flush of the whole backlog had, a backstop against a queue that never empties; an
+ * eviction makes two calls at most (make_room: the shortfall's, then the rest of the backlog if
+ * what landed could not all leave). */
+int64_t Engine::flush_copies(int64_t want) {
+    if (!pump_ || !ranks_[0]->tierx.enabled()) return 0;
+    static constexpr int kFlushBatches = 64;
     TierPump& P = *pump_;
     Rank& lead = *ranks_[0];
-    bool landed = false;
+    if (P.ranks.empty())
+        for (auto& r : ranks_) P.ranks.push_back({ &r->tierx, r->ctx.stream(), r->device });
     const uint64_t t0 = rad_mono_ns();
-    /* Counted only when something was in flight or waiting. */
-    struct Note {
-        IdleTiers& t; uint64_t t0; bool worked = false;
-        ~Note() { if (worked) t.note_flush((int64_t)(rad_mono_ns() - t0)); }
-    } note{lead.tiers, t0};
-    /* Bounded: each round lands one batch of P.max_copy entries; a larger shortfall cannot be
-     * relieved in one step. */
-    for (int round = 0; round < 64; ++round) {
-        if (!P.copy.empty()) {
-            note.worked = true;
-            bool good = true;
-            for (size_t i = 0; i < ranks_.size(); ++i) {
-                if (P.copy_st[i] == 0) P.copy_st[i] = ranks_[i]->tierx.wait_copy();
-                if (P.copy_st[i] < 0) good = false;
-            }
-            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-            const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
-            lead.tierx.report_pass(P.copy, ok, rad_mono_ns());
-            P.copy.clear();
-            landed = landed || good;
-        }
-        if (!lead.tiers.writeback_waiting()) break;
-        lead.tiers.plan_writeback(P.max_copy, &P.copy);
-        if (P.copy.empty()) break;
-        P.copy_st.assign(ranks_.size(), 0);
-        for (size_t i = 0; i < ranks_.size(); ++i) {
-            const int st = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
-            if (st < 0) P.copy_st[i] = st;
-        }
-        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-    }
-    return landed;
+    const CopyPass::Landed got = P.land(P.ranks, lead.tiers, want, kFlushBatches);
+    /* Counted per call that waited for a batch, in the step thread's time. */
+    if (got.batches > 0) lead.tiers.note_flush((int64_t)(rad_mono_ns() - t0));
+    return got.entries;
 }
 
 /* Drop the sampler's per-request state for requests that reached a terminal state. The server
@@ -2040,8 +2020,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix
          * cache binding under the scheduler's lock when dropping already-copied entries did not
-         * free enough: all waiting copies are landed now, so those entries can leave VRAM. */
-        b->flush_fn = [this]() -> bool { return flush_copies(); };
+         * free enough: the waiting copies land, whole batches, until `want` entries have. */
+        b->flush_fn = [this](int64_t want) -> int64_t { return flush_copies(want); };
     }
     /* Per-rank card, stream and program. The batch is built once and shared by pointer on the
      * host (spec §1), but its device side is staged per rank: reading another card's staging is a

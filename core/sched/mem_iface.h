@@ -448,6 +448,30 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
     }
 }
 
+/* Room for `need` cache entries, as an eviction or a restore asks for it. `trim(n)` drops up to n
+ * entries whose host copy has landed and returns how many; `flush(want)` lands waiting host copies
+ * on this thread until `want` entries have landed or none is waiting, and returns how many landed
+ * (Engine::flush_copies). An entry is erased only after this, so the copies a pool under pressure
+ * needs are the ones it waits for, and nothing is lost that could have gone to the host.
+ *
+ * Every trim walks the cache's LRU and, for a restore, spares the chain it is bringing back, so
+ * they are few and each follows a landing of whole batches rather than of one: the first trim
+ * takes what already has a copy; if that is short, the copies the shortfall needs land and a
+ * second trim takes them; and only if some of what landed could not leave (a running sequence
+ * still reads it) does the rest of the backlog land, for a third. At most three trims, however
+ * long the shortfall: landing a batch at a time with a trim after each made the trims, not the
+ * ~2.5 ms of link a batch takes, the cost of a long restore. */
+template <class Trim>
+int64_t make_room(int64_t need, Trim&& trim, const std::function<int64_t(int64_t)>& flush) {
+    int64_t k = trim(need);
+    if (k >= need || !flush) return k;
+    if (flush(need - k) <= 0) return k;
+    k += trim(need - k);
+    if (k >= need) return k;
+    if (flush(INT64_MAX) > 0) k += trim(need - k);
+    return k;
+}
+
 template <class PC>
 struct PCBinding final : IPrefixCache {
     PC* m;
@@ -515,10 +539,8 @@ struct PCBinding final : IPrefixCache {
         std::vector<BlockHash> want = m->restorable_from(s);
         const int64_t need = (int64_t)want.size() - m->restore_room();
         if (need <= 0) return want;
-        const int64_t k = m->trim_for(s, need);
-        /* Landing copies helps only if the trim passed over entries waiting for one. */
-        if (k < need && m->trim_waited() > 0 && flush_fn && flush_fn())
-            (void)m->trim_for(s, need - k);
+        /* The chain is hashed once (prompt_seq) and marked on its entries by each trim below. */
+        (void)make_room(need, [&](int64_t n) { return m->trim_for(s, n); }, landing());
         /* Landing copies may have moved records; take the chain again against the room made. */
         if (whole_only) {
             want = m->restorable_from(s);
@@ -557,21 +579,36 @@ struct PCBinding final : IPrefixCache {
         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by. */
         return m->insert(r.id, s, blocks, n_tokens, r.session_label);
     }
-    /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
-     * returns whether any landed. Runs on the step thread under the scheduler's lock. */
-    std::function<bool()> flush_fn;
-    /* Under pressure, first drop entries whose host copy has landed (trim), then land pending
-     * copies and trim again. Only the rest is erased; with tiers on, an erase is warned about,
-     * since a later turn will prefill that conversation again.
+    /* The flush make_room calls: only when the last trim passed over an entry still waiting for
+     * its host copy, since otherwise landing copies could not free a block. */
+    std::function<int64_t(int64_t)> landing() const {
+        if (!flush_fn) return {};
+        return [this](int64_t want) -> int64_t {
+            return m->trim_waited() > 0 ? flush_fn(want) : 0;
+        };
+    }
+    /* Installed by the engine when the idle tiers are on: lands pending host copies on the step
+     * thread, whole batches in the order they were queued (the batch in flight first), until at
+     * least `want` entries have landed or none is waiting, and returns how many landed. Runs
+     * under the scheduler's lock and waits for those batches alone (Engine::flush_copies). */
+    std::function<int64_t(int64_t want)> flush_fn;
+    /* Under pressure, first drop entries whose host copy has landed (trim), then land the copies
+     * the shortfall needs and trim again (make_room). Only the rest is erased; with tiers on, an
+     * erase is warned about, since a later turn will prefill that conversation again.
+     *
+     * The step waits for the batches the shortfall needs, usually one of ~64 MiB a rank (~2.5 ms
+     * of link), where landing the whole backlog first held it for all of it, up to ~75 ms after a
+     * long first turn. The rest is left to the background copies, unless what landed could not
+     * all leave: then it lands too, before anything is erased, so what is erased is what a flush
+     * of everything would have left too.
      *
      * When every entry is shared with a live sequence nothing here can free a block, and each
      * step would otherwise walk the LRU two or three times and wait for the copies in flight to
      * find that out (PrefixCache::evictable). The flush waits on the transfer stream, so it runs
-     * only when the trim passed over an entry that a landed copy would let go. */
+     * only when the trim passed over an entry that a landed copy would let go (landing()). */
     int64_t evict(int64_t n) override {
         if (!m->evictable()) return 0;
-        int64_t k = m->trim(n);
-        if (k < n && m->trim_waited() > 0 && flush_fn && flush_fn()) k += m->trim(n - k);
+        int64_t k = make_room(n, [&](int64_t want) { return m->trim(want); }, landing());
         if (k >= n) return k;
         const int64_t before = m->stats().evictions;
         k += m->evict_lru(n - k);
