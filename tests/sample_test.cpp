@@ -3730,4 +3730,38 @@ TEST(the_sampler_rows_are_bounded_by_the_steps_tokens) {
     CHECK_EQ(t.build_greedy(5), RAD_E_FULL);
 }
 
+/* A DRAFT PASS'S BUILD LEAVES THE STEP'S STAGING TO ITS UPLOAD.
+ *
+ * issue_serial_drafter and block_pass build their greedy passes right after the step's chain was
+ * issued, and on a card that chain's uploads read the pinned staging only when the stream reaches
+ * them, behind the step's forward pass. build_greedy zeroed the n-gram pairs there, so on a server
+ * with a drafter a banning request uploaded n = 0 and was never banned on the card. Host-site ops
+ * join their stream before they run, so the race itself cannot show on the host backend; the
+ * pairs are checked instead, and the ban still runs in the step after the greedy build. */
+TEST(a_drafters_greedy_build_leaves_the_steps_ngram_pairs_to_its_upload) {
+    HostChain ch(16, 2, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.ngram_ban_n = 2;
+    sp.ngram_window = 8;
+    /* 4 followed 3 once, so after the last 3 the ban removes 4 and 5 is the argmax. */
+    std::vector<float> lg(16, 0.0f);
+    lg[4] = 2.0f;
+    lg[5] = 1.0f;
+    Request a = make_req(1, { 3, 4, 3 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+    CHECK_EQ(ch.s.staged_ngram(0)[0], 2);
+    CHECK_EQ(ch.s.staged_ngram(0)[1], 8);
+
+    CHECK_OK(ch.s.build_greedy(2));
+    CHECK_EQ(ch.s.staged_ngram(0)[0], 2);
+    CHECK_EQ(ch.s.staged_ngram(0)[1], 8);
+
+    Request b = make_req(2, { 3, 4, 3 }, sp);
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+}
+
 RAD_TEST_MAIN()

@@ -227,6 +227,9 @@ public:
      * meaningful only where the row carries RAD_SP_MASK. */
     const uint32_t* staged_mask(int64_t row) const { return mask_stage_ + row * mask_words_; }
     int64_t         mask_words() const { return mask_words_; }
+    /* Staged row `row`'s n-gram ban pair {n, window}, as the last build_step staged it: a greedy
+     * build leaves it, since that step's upload may not have read it yet. */
+    const int32_t*  staged_ngram(int64_t row) const { return ngram_stage_ + 2 * row; }
     /* Staged row `row`'s bound coupled state, as `run` uploads it: all-zero where the row carries
      * none (bonus row, greedy row, uncoupled step). Lets a build be checked without a device. */
     const RadMtpCoupleState& staged_couple(int64_t row) const { return couple_stage_[row]; }
@@ -351,8 +354,9 @@ private:
     /* Whether any DRY row this step has breakers; only then is the breaker plane uploaded and
      * passed to sample_dry. */
     bool    any_brk_    = false;
-    /* Whether any row this step runs the n-gram ban. Its history is the plane the penalties use,
-     * so this only decides whether that plane is uploaded and the op issued. */
+    /* Whether any row this step runs the n-gram ban over a history at least its n-gram long; a
+     * shorter one bans nothing. Its history is the plane the penalties use, so this only decides
+     * whether that plane is uploaded and the op issued. Cleared by build_greedy. */
     bool    any_ngram_  = false;
     /* Whether any banned row this step whitelists a column of this rank's shard; only then is
      * the exemption plane uploaded and passed to sample_ngram_ban. */

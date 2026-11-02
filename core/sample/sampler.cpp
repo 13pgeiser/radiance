@@ -1060,13 +1060,11 @@ int Sampler::build_greedy(int64_t n) {
     any_ngram_wl_ = false;
     any_couple_ = false;
     cur_stage_ = greedy_stage_;
-    /* A drafter's rows run the argmax only, so the n-gram plane is cleared: `run` reads it from
-     * the staging, and a stale pair from an earlier request's build must not issue the ban over
-     * history that was not staged this step. The exemption plane needs no clear: `run` uploads
-     * it only beside an issued ban, every row that runs the ban has its words rewritten in full
-     * by the build that staged the pair (build_step), and rows below a zeroed pair are skipped
-     * by the op before they read a word. */
-    std::memset(ngram_stage_, 0, (size_t)cap * 2 * sizeof(int32_t));
+    /* Nothing a step's build staged is written here: a drafter's pass is built right after the
+     * step's chain was issued, whose uploads read the pinned staging only when the stream reaches
+     * them, behind the step's forward. So the n-gram pairs stay as the step staged them and the
+     * ban is gated on any_ngram_, which this clears; before, the pairs were zeroed here and a
+     * banning step with drafter passes uploaded the zeros, so the ban never ran on the card. */
     if (greedy_ready_) return RAD_OK;
     for (int64_t i = 0; i < cap; ++i) {
         DeviceSampleParams& p = greedy_stage_[i];
@@ -1089,7 +1087,7 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     const RadStream s = rad_stream(c);
 
     bool any_mask = false, any_greedy = false, any_chain = false;
-    bool any_penalty = false, any_dry = false, any_xtc = false, any_ngram = false;
+    bool any_penalty = false, any_dry = false, any_xtc = false;
     bool any_topp = false, any_minp = false, any_typ = false, any_temp = false;
     for (int64_t i = 0; i < n_seq_; ++i) {
         const DeviceSampleParams& p = cur_stage_[i];
@@ -1097,11 +1095,6 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         any_penalty |= (p.flags & RAD_SP_PENALTY) != 0;
         any_dry     |= (p.flags & RAD_SP_DRY)     != 0;
         any_xtc     |= (p.flags & RAD_SP_XTC)     != 0;
-        /* The pair plane is read directly, not through cur_stage_: it is per-step staging the
-         * LAST builder filled (build_step writes a row's pair, build_greedy zeroes every pair),
-         * so it agrees with cur_stage_ by builder contract. A new builder must keep that
-         * contract: stage the pair with the params, zero it with the greedy ones. */
-        any_ngram   |= ngram_stage_[2 * i] > 0;
         if (p.flags & RAD_SP_GREEDY) any_greedy = true;
         else {
             any_chain = true;
@@ -1120,6 +1113,13 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
                 "returns a column of this rank's shard rather than a token id");
         return RAD_E_STATE;
     }
+
+    /* The ban runs only for a build_step build in which some row's staged history holds a whole
+     * n-gram (any_ngram_; build_greedy clears it). A shorter one bans nothing, however the op is
+     * implemented, so neither the op nor its planes are issued for it. The pair plane is not
+     * scanned for a row with a positive n: a drafter's greedy build leaves it as the step staged
+     * it (see build_greedy). */
+    const bool any_ngram = any_ngram_;
 
     /* Async copies on the compute stream, only of what some row reads. The mask is 19 KiB per
      * constrained sequence at a 151K vocab, which keeps a host-side grammar affordable
