@@ -6,8 +6,8 @@
 #include "exl3_decode.h"
 #include "exl3_layout.h"
 
-#if EXL3_IFACE_VERSION != 8
-#error "exl3r4d is written against EXL3_IFACE_VERSION 8 (include/exl3_abi.h: the dense op gemm_exl3_nt)"
+#if EXL3_IFACE_VERSION != 9
+#error "exl3r4d is written against EXL3_IFACE_VERSION 9 (include/exl3_abi.h: the dense op gemm_exl3_nt, act)"
 #endif
 #if EXL3_DECODE_API_VERSION != 1 || EXL3_LAYOUT_API_VERSION != 1
 #error "exl3r4d is written against EXL3_DECODE_API_VERSION 1 and EXL3_LAYOUT_API_VERSION 1 (common/)"

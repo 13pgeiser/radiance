@@ -23,6 +23,7 @@ const RadConstraint kLinearConstraints[] = {
     RAD_CDIV("K", 128),
     RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
+    RAD_CIN("act", "f16"),
 };
 
 const RadConstraint kLinearDecodeConstraints[] = {
@@ -31,6 +32,7 @@ const RadConstraint kLinearDecodeConstraints[] = {
     RAD_CDIV("K", 128),
     RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
+    RAD_CIN("act", "f16"),
 };
 
 const RadConstraint kLinearPrefillConstraints[] = {
@@ -39,6 +41,7 @@ const RadConstraint kLinearPrefillConstraints[] = {
     RAD_CDIV("K", 128),
     RAD_CIN("dtype", "exl3k1 exl3k2 exl3k3 exl3k4 exl3k5 exl3k6 exl3k7 exl3k8"),
     RAD_CIN("codebook", "mul1 mcg 3inst"),
+    RAD_CIN("act", "f16"),
 };
 
 const RadConstraint kConstraints[] = {
