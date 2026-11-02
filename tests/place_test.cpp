@@ -2293,6 +2293,8 @@ struct LoanRig {
     /* None by default: on a slab this small the production count would leave most of the loan
      * empty. Tests of turnover set their own. */
     int         turnover = 0;
+    /* MoverConfig::fill_inflight_bytes; unbounded unless a test sets it. */
+    int64_t     pace = 0;
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
@@ -2301,6 +2303,7 @@ struct LoanRig {
         RAD_TRY(h.init(hf.plan, hp));
         MoverConfig mc;
         mc.turnover_slots = turnover;
+        mc.fill_inflight_bytes = pace;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
         RAD_TRY(m.bind_compute_stream(compute));
@@ -2458,6 +2461,58 @@ TEST(a_dispatch_waits_on_its_gate_once_for_all_its_moves) {
     CHECK_EQ(r.m.gate_waits() - w0, (int64_t)2);
     for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
     CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned + (int32_t)issued);
+}
+
+/* RADIANCE_FILL_INFLIGHT_MIB (MoverConfig::fill_inflight_bytes): a busy dispatch's fill keeps at
+ * most the bound of copies out, so a loan that frees many slots at once fills over several
+ * dispatches instead of as one list the steps beside it share the link with. An idle tick is not
+ * held to it, and no bound (the default) fills every slot in one dispatch (above). */
+TEST(a_paced_fill_keeps_its_bound_of_copies_out_and_an_idle_tick_is_not_held_to_it) {
+    const int64_t unit = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    LoanRig r(24);
+    r.pace = 2 * unit;
+    CHECK_OK(r.build());
+    REQUIRE_EQ(r.hf.plan.classes[0].stride, unit);
+    const int64_t slots = r.m.flex_capacity() / unit;
+    const int64_t expect = std::min<int64_t>(slots - r.m.turnover_slots(), r.pooled());
+    REQUIRE(expect > 4);
+    const int32_t full = r.planned + (int32_t)expect;
+    auto paced = [&]() -> int {
+        RAD_TRY(r.m.begin_dispatch(r.d++, &r.h));
+        r.work.run(r.compute);
+        return r.m.balance(&r.h, true, /*paced=*/true);
+    };
+
+    /* The copies land before each dispatch, so each puts out its whole bound and no more. */
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    int64_t dispatches = 0;
+    for (Deadline dl; resident_count(r.h, r.hf.plan) < full && !dl.passed(); ++dispatches) {
+        CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+        const uint64_t h0 = r.m.stats().h2d_bytes;
+        CHECK_OK(paced());
+        CHECK(r.m.stats().h2d_bytes - h0 <= (uint64_t)(2 * unit));
+    }
+    CHECK_EQ(resident_count(r.h, r.hf.plan), full);
+    CHECK(dispatches > expect / 2);
+
+    /* Copies not yet retired count against the bound: a second call puts out none. */
+    CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned);
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    const uint64_t h1 = r.m.stats().h2d_bytes;
+    CHECK_OK(paced());
+    CHECK_OK(r.m.balance(&r.h, true, /*paced=*/true));
+    CHECK_EQ(r.m.stats().h2d_bytes - h1, (uint64_t)(2 * unit));
+
+    /* An idle tick is not held to it: it fills every slot left at once. */
+    CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+    const uint64_t h2 = r.m.stats().h2d_bytes;
+    CHECK_OK(r.m.idle_tick(&r.h));
+    CHECK_EQ(r.m.stats().h2d_bytes - h2, (uint64_t)((expect - 2) * unit));
+    for (Deadline dl; (resident_count(r.h, r.hf.plan) < full || any_busy(r.h, r.hf.plan)) &&
+                      !dl.passed();)
+        CHECK_OK(r.m.idle_tick(&r.h));
+    CHECK_EQ(resident_count(r.h, r.hf.plan), full);
 }
 
 /* The turnover slots stay free, and a shrinking loan does not take them for good. The fill stops
@@ -4607,6 +4662,86 @@ TEST(a_cold_fill_spreads_the_loan_over_the_layers) {
     CHECK(spread(after) <= 1);
     CHECK_OK(rad_stream_sync(compute));
     rad_stream_destroy(compute);
+}
+
+/* A fill with less room than candidates sorts only the places it can fill, so a tie at the edge
+ * of the room must still be broken over every candidate of that heat, not the ones the partial
+ * sort happened to leave inside it. Here one hot unit and three tied ones meet a room of three:
+ * the tie goes to the two layers with the fewest residents (counting the hot unit's layer's new
+ * one), not to the two lowest units. */
+TEST(a_short_fill_breaks_a_tie_at_its_edge_over_every_candidate_of_that_heat) {
+    Fixture f;
+    build_moe_grid(f, 3, 8, 1 * MiB);
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.vram_weights_mib = 16;
+    c.host_pool_mib = 64;
+    Plan plan;
+    { PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0}; REQUIRE_EQ(Planner(in).plan(&plan), RAD_OK); }
+    REQUIRE(plan.dynamic);
+    HeatEngine h;
+    REQUIRE_EQ(h.init(plan, HeatParams{}), RAD_OK);
+    auto unit = [&](int layer, int expert) {
+        for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u)
+            if (plan.units[(size_t)u].layer == layer && plan.units[(size_t)u].expert == expert)
+                return u;
+        return (int32_t)-1;
+    };
+    const int32_t hot = unit(0, 6), t0 = unit(0, 7), t1 = unit(1, 7), t2 = unit(2, 7);
+    for (int32_t u : { hot, t0, t1, t2 }) REQUIRE(u >= 0 && plan.units[(size_t)u].tier == Tier::HostPinned);
+    const int32_t r0 = h.layer_residents(unit(0, 0)), r1 = h.layer_residents(unit(1, 0)),
+                  r2 = h.layer_residents(unit(2, 0));
+    REQUIRE(r0 >= r1 && r0 >= r2);      /* the hot unit's layer would hold the most */
+    auto credit = [&](int layer, int expert, float v) {
+        int32_t cnt[8] = {};
+        cnt[expert] = 1;
+        h.observe(layer, cnt, 8, v);
+    };
+    credit(0, 6, 8.0f);
+    for (int l = 0; l < 3; ++l) credit(l, 7, 4.0f);
+    REQUIRE(h.heat(t0) == h.heat(t1) && h.heat(t1) == h.heat(t2) && h.heat(hot) > h.heat(t0));
+
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 0;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    CHECK_OK(m.bind_compute_stream(compute));
+    /* One stretch three units deep (its top alignment unit stays empty), all of it lent. */
+    const int64_t stride = plan.classes[(size_t)plan.units[(size_t)hot].slab_class].stride;
+    char* mem = (char*)rad_dev_alloc(4 * MiB, RAD_MEM_DEVICE);
+    REQUIRE(mem != nullptr);
+    LoanStrip st;
+    st.top = mem + 4 * MiB;
+    st.bytes = 4 * MiB;
+    st.unit_bytes = 64 * KiB;
+    st.unit_tokens = 16;
+    CHECK_OK(m.lend_from(Mover::kLendKV, { st }));
+    REQUIRE_EQ(m.flex_capacity(), 3 * stride);
+    CHECK_OK(m.set_loan(Mover::kLendKV, 1 << 20));
+
+    ComputeWork work;
+    CHECK_OK(m.begin_dispatch(0, &h));
+    work.run(compute);
+    CHECK_OK(m.balance(&h));
+    CHECK(h.busy(hot));
+    CHECK(h.busy(t1));
+    CHECK(h.busy(t2));
+    CHECK(!h.busy(t0));
+    int64_t issued = 0;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) issued += h.busy(u);
+    CHECK_EQ(issued, (int64_t)3);
+    for (int d = 1; any_busy(h, plan) && d < 100000; ++d) {
+        CHECK_OK(m.begin_dispatch(d, &h));
+        work.run(compute);
+    }
+    CHECK_OK(rad_stream_sync(compute));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+    rad_dev_free(mem, RAD_MEM_DEVICE);
+    (void)r1;
+    (void)r2;
 }
 
 /* ================================================================== teardown */

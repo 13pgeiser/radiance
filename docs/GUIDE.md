@@ -4234,6 +4234,13 @@ stream 180.6-180.9 tok/s and Qwen beside a busy TranslateGemma 42.9 ms a step, a
 and 41.0-42.8 ms with the default slots and `--weight-prefetch off`; Qwen beside an idle
 TranslateGemma 18.3 ms a step, against 19.8-20.5.
 
+**Expert placement.** Switches for comparing the expert mover's trades on a deployment; unset,
+nothing changes. None changes what a step computes.
+
+| | |
+|---|---|
+| `RADIANCE_FILL_INFLIGHT_MIB` | `N`: a busy step's fill of lent slots (§4.3) keeps at most N MiB of copies out, so a loan that frees a gigabyte at once (the arena lent again after a long prompt) fills over several steps instead of as one DMA list that decode's reads of pooled experts, a recall and the prefill stager queue behind. The loan fills that much later; an idle engine's fill is never held. The startup log says so (`mover: RADIANCE_FILL_INFLIGHT_MIB`) |
+
 **Tooling**
 
 | | |

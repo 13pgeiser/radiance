@@ -2908,6 +2908,16 @@ int Engine::load_weights() {
          * aligned (rad_format.h), DirectFile's alignment, so stages take the no-bounce path. */
         MoverConfig mc{};
         mc.container_path = file_ ? cfg_.model : std::string();
+        /* RADIANCE_FILL_INFLIGHT_MIB: bound a busy dispatch's fill of lent slots (MoverConfig::
+         * fill_inflight_bytes). Off unless set: it trades how soon a grown loan holds experts for
+         * less of the link taken from the steps beside the fill. */
+        if (const char* v = std::getenv("RADIANCE_FILL_INFLIGHT_MIB"); v && *v) {
+            const long long mib = std::strtoll(v, nullptr, 10);
+            if (mib > 0) mc.fill_inflight_bytes = (int64_t)mib << 20;
+            if (mib > 0 && r->index == 0)
+                RAD_INFO("mover: RADIANCE_FILL_INFLIGHT_MIB: a step's fill of lent slots keeps at "
+                         "most %lld MiB of copies out", mib);
+        }
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not

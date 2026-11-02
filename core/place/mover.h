@@ -313,6 +313,15 @@ struct MoverConfig {
     /* Pinned staging buffers for file-tier reads, one class stride each; the count the planner
      * charged to --host-pool-mib. */
     int stage_slots = RAD_PLACE_FILE_STAGE_SLOTS;
+
+    /* The most bytes of fill copies (Mover::balance's promotions into free lent slots) a busy
+     * dispatch keeps queued or in flight; 0 for no bound, the default. A loan that grows by a
+     * gigabyte (the arena lent again after a long prompt) otherwise goes out as one DMA list:
+     * 10-30 ms of the link that decode's reads of pooled experts share, and that a recall, a KV
+     * tier restore or the prefill stager queued behind it on the same stream waits out. Bounded,
+     * the fill takes a few more dispatches to complete, and the slab reaches the loan that much
+     * later; idle ticks are never bounded. Set by RADIANCE_FILL_INFLIGHT_MIB. */
+    int64_t fill_inflight_bytes = 0;
 };
 
 /* ------------------------------------------------------------------ the loan */
@@ -543,14 +552,17 @@ public:
 
     /* Fills free lent slots and empties slots the loan no longer covers: the half-swaps the heat
      * engine never proposes, since its decisions need a victim. Every free slot past the turnover
-     * slots is filled in one call, hottest units first, since an empty slot wastes VRAM every
-     * step. The turnover slots stay free for the engine's swaps; filled, they would cap the move
-     * rate at the shadow slots. When fewer than the working plus turnover slots are free, the
-     * coldest lent units are dropped (an address change, never a copy).
+     * slots is filled in one call (unless `paced`, below), hottest units first, since an empty
+     * slot wastes VRAM every step. The turnover slots stay free for the engine's swaps; filled,
+     * they would cap the move rate at the shadow slots. When fewer than the working plus turnover
+     * slots are free, the coldest lent units are dropped (an address change, never a copy).
      *
      * `turnover` false fills the turnover slots too, for steps bound by their own staging copies
-     * (Engine::tiering_dispatch); the next call with true drops them back out. */
-    int balance(HeatEngine* heat, bool turnover = true);
+     * (Engine::tiering_dispatch); the next call with true drops them back out.
+     *
+     * `paced` holds the fill to MoverConfig::fill_inflight_bytes of copies in flight, when that
+     * is set: the engine's dispatches pass it, an idle tick does not. */
+    int balance(HeatEngine* heat, bool turnover = true, bool paced = false);
 
     /* retire() then balance() for an idle rank, so a loan made while idle is filled before the
      * next request. Call only while the rank thread is parked. */
@@ -693,12 +705,14 @@ private:
         int64_t  to_slot = -1;
         RadEvent ev = nullptr;         /* behind the move's copy, on the mover stream */
         int16_t  q = -1;               /* its quarantine barrier in Mover::qev_, while quarantined */
+        bool     fill = false;         /* a promotion balance()'s fill issued (fill_inflight_bytes) */
 
         void clear() {
             state = State::Free;
             unit = -1;
             slab_slot = pool_slot = to_slot = -1;
             q = -1;
+            fill = false;
         }
         /* Whether the move hands `slab_slot` back once its quarantine clears. An Admit keeps
          * its slot: the unit becomes the slot's resident. */
@@ -801,6 +815,12 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
+    /* fill()'s candidates, its per-layer counts and its heap of layers, kept for the same reason. */
+    struct FillCand { float h; int32_t layer; int32_t unit; };
+    struct FillRun  { int32_t key, layer; size_t at, end; };
+    std::vector<FillCand>   fill_cand_;
+    std::vector<int32_t>    fill_added_;
+    std::vector<FillRun>    fill_heap_;
     bool hold_turnover_ = false;
     /* donor_slot()'s candidates per class, by layer, each layer sorted coldest first (hottest at
      * the back). Ranked once per dispatch; `at` is that dispatch. */
@@ -906,10 +926,14 @@ private:
     int64_t donor_slot(size_t klass, int32_t layer, HeatEngine* heat);
     /* A donor out of a lent slot into a free budgeted one, if one is free: false when none is. */
     bool migrate(int32_t unit, HeatEngine* heat);
-    /* One promotion out of the unit's pool slot into `slot`, which the caller has taken. */
-    int  promote_to(int32_t unit, int64_t slot);
-    /* Promote the hottest pooled units of one class into up to `room` free slots. */
-    int  fill(size_t klass, int64_t room, HeatEngine* heat);
+    /* One promotion out of the unit's pool slot into `slot`, which the caller has taken. `fill`
+     * marks the record as a fill's (Move::fill). */
+    int  promote_to(int32_t unit, int64_t slot, bool fill = false);
+    /* Promote the hottest pooled units of one class into up to `room` free slots; `*issued`, if
+     * set, gets how many went out. */
+    int  fill(size_t klass, int64_t room, HeatEngine* heat, int64_t* issued = nullptr);
+    /* Bytes of fill copies queued or in flight (Move::fill records still copying). */
+    int64_t fill_inflight() const;
     void count_flex();
 };
 

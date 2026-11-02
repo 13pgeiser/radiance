@@ -349,7 +349,8 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     r.unstaged_steps = r.stager.staged() ? 0 : r.unstaged_steps + 1;
     const bool hold = r.unstaged_steps < kTurnoverAfter;
     r.mover.hold_turnover(hold);
-    (void)r.mover.balance(&r.heat, !hold);
+    /* Paced: the fill keeps at most RADIANCE_FILL_INFLIGHT_MIB of copies out (MoverConfig). */
+    (void)r.mover.balance(&r.heat, !hold, /*paced=*/true);
 }
 
 /* ------------------------------------------------------------------ --expert-stats

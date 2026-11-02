@@ -235,6 +235,11 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * file tier, copyless. */
     }
 
+    /* A bound on the fill under its largest unit would never let one out. */
+    if (cfg_.fill_inflight_bytes > 0)
+        for (const ClassPools& cp : pools_)
+            cfg_.fill_inflight_bytes = std::max(cfg_.fill_inflight_bytes, cp.stride);
+
     if (static_need > 0) {
         static_vram_ = reserve("static weights", static_need, RAD_MEM_DEVICE);
         if (!static_vram_) {
@@ -1521,7 +1526,7 @@ bool Mover::migrate(int32_t unit, HeatEngine* heat) {
     return true;
 }
 
-int Mover::promote_to(int32_t unit, int64_t slot) {
+int Mover::promote_to(int32_t unit, int64_t slot, bool fill) {
     UnitState& us = unit_[(size_t)unit];
     ClassPools& cp = pools_[(size_t)us.klass];
     const int rec = free_move_record();
@@ -1541,69 +1546,127 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     m.pool_slot = cp.is_flex(slot) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
+    m.fill = fill;
     ++copying_[(size_t)unit];
     stats_.h2d_bytes += (uint64_t)us.bytes;
     return RAD_OK;
 }
 
-int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
+int64_t Mover::fill_inflight() const {
+    int64_t b = 0;
+    for (const Move& m : moves_)
+        if (m.fill && m.state == Move::State::Copying && m.unit >= 0)
+            b += unit_[(size_t)m.unit].bytes;
+    return b;
+}
+
+int Mover::fill(size_t klass, int64_t room, HeatEngine* heat, int64_t* issued_out) {
+    if (issued_out) *issued_out = 0;
     if (room <= 0) return RAD_OK;
-    struct Cand { float h; int32_t layer; int32_t unit; };
-    std::vector<Cand> cand;
+    std::vector<FillCand>& cand = fill_cand_;
+    cand.clear();
     for (int32_t u = 0; u < (int32_t)unit_.size(); ++u) {
         const UnitState& us = unit_[(size_t)u];
         if (us.klass != (int32_t)klass || us.tier != Tier::HostPinned || us.pool_slot < 0) continue;
         if (!plan_->units[(size_t)u].movable) continue;
         if (heat && heat->busy(u)) continue;
-        cand.push_back(Cand{ heat ? heat->heat(u) : 0.0f, plan_->units[(size_t)u].layer, u });
+        float h = heat ? heat->heat(u) : 0.0f;
+        if (h != h) h = 0.0f;                    /* the sorts below need an order on every heat */
+        cand.push_back(FillCand{ h, plan_->units[(size_t)u].layer, u });
     }
-    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.h > b.h; });
+    if (cand.empty()) return RAD_OK;
 
-    /* Hottest first; on an exact tie, the layer with the fewest resident units. Every promotion
-     * here is issued before any retires, so the heat engine's resident count does not move during
-     * the batch and `added` tracks it instead; otherwise a fill of a cold slab (all heats zero)
-     * would put the whole batch into whichever layer was thinnest at the start. */
-    std::unordered_map<int32_t, int32_t> added;
+    /* Hottest first, equal heats in unit order (the order of the scan, which a stable sort on heat
+     * alone would keep). At most `room` go out, so only that many places are sorted, plus the
+     * rest of the heat the last of them shares: a tie is broken by layer below, over every
+     * candidate of that heat. On a decode step the room is a few slots against thousands of
+     * pooled units, and a full sort of them all ran on every such dispatch. */
+    auto hotter = [](const FillCand& a, const FillCand& b) {
+        return a.h != b.h ? a.h > b.h : a.unit < b.unit;
+    };
+    const size_t k = (size_t)std::min<int64_t>(room, (int64_t)cand.size());
+    std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t)k, cand.end(), hotter);
+    size_t end = k;
+    if (k < cand.size()) {
+        const float edge = cand[k - 1].h;
+        const auto tie = std::partition(cand.begin() + (ptrdiff_t)k, cand.end(),
+                                        [edge](const FillCand& c) { return c.h == edge; });
+        std::sort(cand.begin() + (ptrdiff_t)k, tie, hotter);
+        end = (size_t)(tie - cand.begin());
+    }
+
+    /* Hottest first; on an exact tie, the layer with the fewest resident units, then the lower
+     * layer, and within a layer the lower unit. Every promotion here is issued before any
+     * retires, so the heat engine's resident count does not move during the batch and `added`
+     * tracks it instead; otherwise a fill of a cold slab (all heats zero) would put the whole
+     * batch into whichever layer was thinnest at the start. */
+    std::vector<int32_t>& added = fill_added_;          /* by layer + 1: a unit may have none */
+    added.assign((size_t)std::max(n_layers_, 0) + 1, 0);
+    std::vector<FillRun>& q = fill_heap_;
+    auto later = [](const FillRun& a, const FillRun& b) {      /* a min-heap on (key, layer) */
+        return a.key != b.key ? a.key > b.key : a.layer > b.layer;
+    };
+    auto slot_of = [&](int32_t layer) -> int32_t& {
+        const size_t i = (size_t)(layer + 1);
+        if (i >= added.size()) added.resize(i + 1, 0);
+        return added[i];
+    };
     int64_t issued = 0;
-    for (size_t i = 0; i < cand.size() && issued < room;) {
+    bool short_of = false;       /* out of free slots or records: the rest waits for a later call */
+    for (size_t i = 0; i < end && issued < room && !short_of;) {
         size_t j = i;
-        while (j < cand.size() && cand[j].h == cand[i].h) ++j;
-        std::map<int32_t, std::vector<int32_t>> by_layer;            /* one heat, per layer */
-        for (size_t k = j; k-- > i;) by_layer[cand[k].layer].push_back(cand[k].unit);
-        using Key = std::pair<int32_t, int32_t>;                      /* (residents, layer) */
-        std::priority_queue<Key, std::vector<Key>, std::greater<Key>> q;
-        for (auto& kv : by_layer) {
-            const int32_t rc = heat ? heat->layer_residents(kv.second.back()) : 0;
-            q.push({ rc + added[kv.first], kv.first });
+        while (j < end && cand[j].h == cand[i].h) ++j;
+        /* One heat: each layer's candidates a run, lowest unit first. */
+        std::sort(cand.begin() + (ptrdiff_t)i, cand.begin() + (ptrdiff_t)j,
+                  [](const FillCand& a, const FillCand& b) {
+                      return a.layer != b.layer ? a.layer < b.layer : a.unit < b.unit;
+                  });
+        q.clear();
+        for (size_t s = i; s < j;) {
+            size_t e = s;
+            while (e < j && cand[e].layer == cand[s].layer) ++e;
+            const int32_t rc = heat ? heat->layer_residents(cand[s].unit) : 0;
+            q.push_back(FillRun{ rc + slot_of(cand[s].layer), cand[s].layer, s, e });
+            s = e;
         }
+        std::make_heap(q.begin(), q.end(), later);
         while (!q.empty() && issued < room) {
-            const Key k = q.top();
-            q.pop();
-            std::vector<int32_t>& us = by_layer[k.second];
-            const int32_t u = us.back();
-            us.pop_back();
+            std::pop_heap(q.begin(), q.end(), later);
+            FillRun r = q.back();
+            q.pop_back();
+            const int32_t u = cand[r.at].unit;
             /* A lent slot, never a working one. Shadow and staging slots are what let a swap
              * happen, and a unit filled into one sits in the budgeted range where no loan shrink
              * returns it, so the reserve would be lost. */
             const int64_t slot = pools_[klass].slab.take_at_least(pools_[klass].n_fixed);
-            if (slot < 0) return RAD_OK;
+            if (slot < 0) { short_of = true; break; }
             if (heat) heat->set_busy(u, true);
-            if (promote_to(u, slot) < 0) {                   /* no record left: next time */
+            if (promote_to(u, slot, /*fill=*/true) < 0) {      /* no record left: next time */
                 pools_[klass].slab.add_free(slot);
                 if (heat) heat->set_busy(u, false);
-                return RAD_OK;
+                short_of = true;
+                break;
             }
             ++issued;
-            ++added[k.second];
-            if (!us.empty()) q.push({ k.first + 1, k.second });
+            ++slot_of(r.layer);
+            if (++r.at < r.end) {
+                ++r.key;
+                q.push_back(r);
+                std::push_heap(q.begin(), q.end(), later);
+            }
         }
         i = j;
     }
+    if (issued_out) *issued_out = issued;
     return RAD_OK;
 }
 
-int Mover::balance(HeatEngine* heat, bool turnover) {
+int Mover::balance(HeatEngine* heat, bool turnover, bool paced) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
+    /* The fill's budget this call: what the bound leaves after the fill copies still out. */
+    int64_t budget = INT64_MAX;
+    if (paced && cfg_.fill_inflight_bytes > 0)
+        budget = std::max<int64_t>(cfg_.fill_inflight_bytes - fill_inflight(), 0);
 
     for (size_t c = 0; c < pools_.size(); ++c) {
         ClassPools& cp = pools_[c];
@@ -1711,8 +1774,13 @@ int Mover::balance(HeatEngine* heat, bool turnover) {
          * trying to hand back. */
         if (drained) continue;
 
-        /* ---- Then fill every free slot past the working reserve and the turnover slots. */
-        RAD_TRY(fill(c, cp.slab.n_free() - cp.n_work - turn, heat));
+        /* ---- Then fill every free slot past the working reserve and the turnover slots, as far
+         * as the budget goes. A unit's copy counts whole, so the bound is never overrun. */
+        int64_t room = cp.slab.n_free() - cp.n_work - turn;
+        if (budget != INT64_MAX && cp.stride > 0) room = std::min(room, budget / cp.stride);
+        int64_t issued = 0;
+        RAD_TRY(fill(c, room, heat, &issued));
+        if (budget != INT64_MAX) budget -= issued * cp.stride;
     }
     count_flex();
     return flush_moves();
@@ -1721,7 +1789,8 @@ int Mover::balance(HeatEngine* heat, bool turnover) {
 int Mover::idle_tick(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
     RAD_TRY(retire(heat));
-    return balance(heat, !hold_turnover_);
+    /* Unpaced: nothing runs beside an idle fill, and the next request finds the loan used. */
+    return balance(heat, !hold_turnover_, /*paced=*/false);
 }
 
 int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
