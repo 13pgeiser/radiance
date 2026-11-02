@@ -719,6 +719,114 @@ int64_t PrefixCache::trim_for(const ChainedSeq& s, int64_t n_entries) {
     return trim_sparing(n_entries, mark_epoch_);
 }
 
+int64_t PrefixCache::plan_compaction(int64_t max_entries, std::vector<BlockMove>* out) {
+    out->clear();
+    if (!enabled_ || !kv_ || max_entries <= 0 || entry_groups_.empty()) return 0;
+    if (tiers_ && tiers_->host_on()) return 0;
+    /* Per group, the lowest block worth moving. Below the highest block something else holds (a
+     * running sequence's, most often), the loan stops at that block wherever a cache-only one
+     * goes, so moving it would spend copies on nothing until that sequence is gone. */
+    const size_t ng = (size_t)kv_->n_groups();
+    std::vector<int64_t> above(ng, 0);
+    for (int32_t g : entry_groups_)
+        if (g >= 0 && (size_t)g < ng) above[(size_t)g] = kv_->live_top_blocks(g);
+    const auto movable = [&](size_t k, int32_t b) {
+        const int32_t g = entry_groups_[k];
+        return g >= 0 && (size_t)g < ng && b >= 0 && b >= above[(size_t)g];
+    };
+    std::vector<std::pair<int32_t, BlockHash>> cand;
+    for (const auto& kvp : map_) {
+        const Entry& e = kvp.second;
+        if (!e.in_lru || e.blocks.empty() || shared_with_live(e)) continue;
+        int32_t top = -1;
+        for (size_t k = 0; k < entry_groups_.size() && k < e.blocks.size(); ++k)
+            if (movable(k, e.blocks[k])) top = std::max(top, e.blocks[k]);
+        if (top >= 0) cand.push_back({ top, kvp.first });
+    }
+    /* Highest first. A pass moves at most `max_entries`, a few of which may find nothing lower,
+     * so only a margin past that is ordered: the walk above is the pass's linear cost, and a
+     * whole sort of a large cache would be its largest. */
+    const auto higher = [](const auto& a, const auto& b) { return a.first > b.first; };
+    const size_t keep = (size_t)std::min<int64_t>((int64_t)cand.size(), 4 * max_entries + 64);
+    if (keep < cand.size()) {
+        std::nth_element(cand.begin(), cand.begin() + (long)keep, cand.end(), higher);
+        cand.resize(keep);
+    }
+    std::sort(cand.begin(), cand.end(), higher);
+    /* Per group, the lowest free block once a reservation found it no lower than the block it
+     * would replace (INT64_MAX when none is free). A pass only takes blocks, so the lowest free
+     * block only rises, and no block at or below it can move this pass; one above it still can,
+     * since candidates are ordered by their highest block, not by their block in each group. */
+    std::vector<int64_t> floor(ng, -1);
+    int64_t n = 0;
+    for (const auto& c : cand) {
+        if (n >= max_entries) break;
+        /* No block of this or any later candidate is above every group's floor. */
+        int64_t stop = INT64_MAX;
+        for (int32_t g : entry_groups_) stop = std::min(stop, floor[(size_t)g]);
+        if ((int64_t)c.first <= stop) break;
+        const Entry& e = map_.find(c.second)->second;
+        bool moved = false;
+        for (size_t k = 0; k < entry_groups_.size() && k < e.blocks.size(); ++k) {
+            const int32_t g = entry_groups_[k], from = e.blocks[k];
+            if (!movable(k, from) || (int64_t)from <= floor[(size_t)g]) continue;
+            int32_t to = -1;
+            if (kv_->reserve_block(g, &to) != RAD_OK || to < 0) {
+                floor[(size_t)g] = INT64_MAX;
+                continue;
+            }
+            if (to >= from) {
+                kv_->release_block(g, to);
+                floor[(size_t)g] = to;
+                continue;
+            }
+            out->push_back(BlockMove{ c.second, (int32_t)k, g, from, to });
+            moved = true;
+        }
+        n += moved;
+    }
+    return n;
+}
+
+void PrefixCache::commit_compaction(const std::vector<BlockMove>& moves) {
+    for (const BlockMove& m : moves) {
+        auto it = map_.find(m.key);
+        if (it == map_.end() || m.slot < 0 || (size_t)m.slot >= it->second.blocks.size() ||
+            it->second.blocks[(size_t)m.slot] != m.from) {
+            /* Nothing runs between plan and commit that could change an entry; a backstop. */
+            kv_->release_block(m.group, m.to);
+            continue;
+        }
+        /* The reservation's reference becomes the cache's, as in rebind(); the old block's
+         * becomes a reservation the caller releases after the copies. */
+        it->second.blocks[(size_t)m.slot] = m.to;
+        kv_->cache_reserved_block(m.group, m.to);
+        kv_->uncache_block(m.group, m.from);
+    }
+}
+
+void PrefixCache::abort_compaction(const std::vector<BlockMove>& moves) {
+    for (const BlockMove& m : moves) kv_->release_block(m.group, m.to);
+}
+
+void PrefixCache::revert_compaction(const std::vector<BlockMove>& moves, bool free_new) {
+    for (const BlockMove& m : moves) {
+        auto it = map_.find(m.key);
+        if (it == map_.end() || m.slot < 0 || (size_t)m.slot >= it->second.blocks.size() ||
+            it->second.blocks[(size_t)m.slot] != m.to) {
+            kv_->release_block(m.group, m.from);
+            continue;
+        }
+        /* The parked reservation becomes the cache's again; the new block, marked as the cache's,
+         * is released with that reference, or kept as a plain reservation. A sequence that
+         * adopted it meanwhile keeps its own reference either way. */
+        it->second.blocks[(size_t)m.slot] = m.from;
+        kv_->cache_reserved_block(m.group, m.from);
+        if (free_new) kv_->release_block(m.group, m.to);
+        else kv_->uncache_block(m.group, m.to);
+    }
+}
+
 void PrefixCache::drop_offdevice(const BlockHash& key) {
     auto it = map_.find(key);
     if (it == map_.end()) return;

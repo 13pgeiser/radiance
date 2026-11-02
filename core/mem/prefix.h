@@ -440,6 +440,39 @@ public:
      * set built from its keys. */
     int64_t trim_for(const ChainedSeq& s, int64_t n_entries);
 
+    /* ---------------- compaction (RADIANCE_KV_COMPACT) ----------------
+     *
+     * The KV loan stops at the highest block anything holds (KVManager::spare_tokens) and the
+     * allocator hands out the lowest free block, so an entry published at a load peak keeps its
+     * high blocks long after the peak; without a host tier only pressure or the TTL takes it out
+     * of VRAM, and the expert slab stays short below it meanwhile. These move such entries down.
+     *
+     * plan_compaction picks up to `max_entries` cache-only entries (no sequence holds any of their
+     * blocks, so no step names them), highest block first, and reserves for each block the lowest
+     * free block of its group where that is lower; nothing else changes. Only blocks at or above
+     * the highest block anything else holds in their group move (KVManager::live_top_blocks):
+     * below a running sequence's block the loan stops there whatever moves. The caller copies every
+     * planned block's bytes, in every layer, on every rank's compute stream, then commits, which
+     * hands each entry its new blocks and leaves the old ones reserved (KVManager::uncache_block)
+     * for the caller to release once the copies have read them, or aborts, which frees the new.
+     * Both before the next step is planned, so nothing can allocate between plan and commit. Only
+     * without a host tier: a tier record names its entry's blocks for copies on another stream. */
+    struct BlockMove {
+        BlockHash key;
+        int32_t   slot = -1;      /* in the entry's blocks (entry_groups() order) */
+        int32_t   group = -1;
+        int32_t   from = -1, to = -1;
+    };
+    int64_t plan_compaction(int64_t max_entries, std::vector<BlockMove>* out);
+    void    commit_compaction(const std::vector<BlockMove>& moves);
+    void    abort_compaction(const std::vector<BlockMove>& moves);
+    /* A committed pass whose copies are not trusted (an error from a rank's event): each entry
+     * that still names its new block goes back to the old one, which only the copy read and the
+     * caller still holds reserved, and the new block is released if `free_new`, kept reserved if
+     * a late copy could still write it. An entry gone since (evicted: its new block went with it)
+     * has nothing to go back to, and its old block goes back to the pool. */
+    void    revert_compaction(const std::vector<BlockMove>& moves, bool free_new);
+
     /* The tiers lost the bytes. Erases the entry without releasing blocks: an off-device entry
      * owns none, and its recorded ids now belong to other sequences. Installed as
      * IdleTiers::set_drop_sink. */

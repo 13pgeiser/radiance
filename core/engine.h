@@ -54,6 +54,7 @@ class StallWatch;
 namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
 namespace server { class Sink; }
 struct TierPump;
+struct KvCompact;
 struct TierJob;
 struct StepSlot;
 class ExpertStats;   /* place/xstats.h */
@@ -132,6 +133,8 @@ private:
     std::vector<std::vector<KVStageRun>> stage_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
+    /* RADIANCE_KV_COMPACT's state (Engine::compact_tick); null when it is off. */
+    std::unique_ptr<KvCompact> compact_;
     /* serve()'s startup stall watch, released when the server listens (run_server) or the KL
      * mode starts (run_kld). */
     std::unique_ptr<StallWatch> startup_watch_;
@@ -561,6 +564,10 @@ private:
     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
     void tier_tick();
+    /* RADIANCE_KV_COMPACT: move cache-only entries off the high blocks that hold the KV loan
+     * down, at most every 100 ms (PrefixCache::plan_compaction). Run from tier_tick. */
+    void compact_tick();
+    int  compact_init();
     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;

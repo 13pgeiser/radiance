@@ -408,6 +408,11 @@ public:
     int  retain_block(int32_t group, int32_t block);
     /* A reserved block's reference handed to the cache as it stands: marked, not counted again. */
     void cache_reserved_block(int32_t group, int32_t block);
+    /* The reverse: the cache's reference on a block it alone holds becomes a plain reservation,
+     * unmarked, which release_block then frees. Compaction (PrefixCache::commit_compaction) parks
+     * a moved entry's old blocks so, until its copies have read them, since a free block can be
+     * lent to the expert slab and filled on another stream. */
+    void uncache_block(int32_t group, int32_t block);
     /* Releases the cache's reference on a marked block, or a reservation's on any other. */
     void release_block(int32_t group, int32_t block);
     int32_t block_refcount(int32_t group, int32_t block) const;
@@ -443,6 +448,12 @@ public:
      * to for a step whose own tables it cannot read (kvstream/stage.h, "Volume"). It counts blocks
      * the prefix cache and other sequences hold too. */
     int64_t held_top_blocks(int32_t group) const;
+    /* One past the highest block held by anything but the prefix cache alone: a sequence, a
+     * sequence and the cache together, or a reservation (0 when nothing else holds a block).
+     * Exact, a walk down from held_top_blocks(), so it costs the blocks between the two. Above it
+     * every held block is cache-only, and only those can lower the mark a loan stops at by
+     * moving (PrefixCache::plan_compaction). */
+    int64_t live_top_blocks(int32_t group) const;
     int64_t free_states(int32_t group) const;
 
     /* Pool size in bytes, the only unit in which groups can be summed: paged and stateful groups

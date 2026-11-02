@@ -731,6 +731,16 @@ The cache never gets less than one `--max-model-len` sequence, and when both sid
 whole. With a lending cache, a larger `--host-pool-mib` takes experts off the card and gives the
 cache more.
 
+A lending cache's loan ends below the highest block anything holds, and a conversation stored at a
+load peak keeps its high blocks after it. With a host tier (§4.8) such a conversation leaves VRAM
+once its copy has landed; without one only pressure or `--prefix-cache-ttl` moves it.
+`RADIANCE_KV_COMPACT` (§8; opt-in, not yet measured on a card) moves it into the lowest free
+blocks instead, copying its bytes between steps (up to 64 MiB on the rank with the largest entries
+every 100 ms while the gap stays), so the loan can grow past where it was. What lies below a
+running request's highest block stays put: the loan cannot pass that block wherever it goes. The
+old blocks go back to the pool only after every rank's copies have run; if a rank's copies report
+an error, the entries return to the blocks they came from and compaction stops.
+
 **Next-layer expert prefetch.** Experts held only in the pinned host pool are read across the link by
 the routed GEMMs that need them. At each routed layer of a decode pass of up to 16 rows, the engine
 applies the next routed layer's router to this layer's router input, which predicts that layer's
@@ -4163,6 +4173,7 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
 | `RADIANCE_MM_DATA_PARALLEL` | `1` (or `on`, `true`, `yes`): with `--tp` above 1, the ranks run different encoder passes side by side, one a rank, each read back from its own card, instead of every rank running each pass: a burst of pictures or a long video encodes up to `--tp` times faster, a single pass no faster. It takes `--tp` - 1 more pinned copies of a pass's input staging. `--mm-encode-passes` still counts passes, so a round under it runs at most that many: give it `--tp` or more. Off by default: it changes which card computes a picture's rows, and is not yet validated on cards. Unset, `0`, `off`, `false` or `no`, nothing changes; any other value is warned about and ignored |
 | `RADIANCE_MM_PAGEABLE_READBACK` | `1`: an encoder pass's rows are copied from the card straight into the picture's memory, as they were before they came back through the pinned staging a step's encoder rows go out by (two halves read in turn, the host copying one out while the card fills the other). A way back should the staging misbehave on a card. Unset or `0`, the staging is used |
+| `RADIANCE_KV_COMPACT` | opt-in, not yet measured on a card: without a host tier, a lending cache moves stored conversations out of the high blocks that hold its loan to the expert slab down, so the loan can grow (§4.3). On for any value but empty or `0`. It spends compute-stream time, a fraction of a millisecond a pass, for slab room; inert without lending, so also under `--deterministic` |
 
 **Host threads.** How the step loop and the rank threads wait and are scheduled
 (`core/util/hostthreads.h`). Each trades CPU time, power or another thread's latency for the

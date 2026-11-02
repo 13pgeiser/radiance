@@ -25,6 +25,7 @@
 #include "place/stager.h"
 #include "place/xstats.h"
 #include "runtime/ctx.h"
+#include "runtime/kvcompact.h"
 #include "sample/sampler.h"
 #include "sched/advance.h"
 

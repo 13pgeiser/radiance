@@ -16,6 +16,7 @@
 #include "mem/kvtier.h"
 #include "device/device.h"
 #include "plugin/registry.h"
+#include "runtime/kvcompact.h"
 #include "runtime/tierexec.h"
 #include "runtime/copypass.h"
 #include "sched/mem_iface.h"
@@ -7378,6 +7379,344 @@ struct Xorshift {
 };
 
 /* ================================================================== the host arena */
+
+/* RADIANCE_KV_COMPACT. A conversation published above a sequence that has since ended holds the
+ * top of the pool, and the loan cannot pass its highest block. Compaction plans its entries into
+ * the lowest free blocks, every rank copies each block's bytes in every layer of both groups, and
+ * the cache takes the new ids, the old ones reserved until the copies have run: the conversation
+ * still hits, every byte is where its new ids say, and once the old blocks go the highest held
+ * block falls, the loan could grow by what it freed, and nothing is held more or less than
+ * before. */
+TEST(compaction_moves_a_cache_only_conversation_off_the_top_with_its_bytes) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the compaction copies need the host backend\n");
+        return;
+    }
+    for (int world : { 1, 2 }) {
+        std::vector<std::unique_ptr<Fixture>> fx;
+        for (int r = 0; r < world; ++r) {
+            fx.push_back(std::make_unique<Fixture>());
+            fx.back()->cfg.checkpoint_slots = 0;
+            REQUIRE_EQ(fx.back()->build_groups(two_paged_groups()), RAD_OK);
+        }
+        Fixture& f = *fx[0];
+        const std::vector<int32_t>& cg = f.pc.cached_groups();
+        const int32_t attn = cg[0];
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 160 * 16));             /* the low blocks */
+        const auto prompt = tok_run(4100, 336);
+        publish(f, 2, prompt, 320);                     /* twenty entries above them */
+        f.kv.free_sequence(2);
+        f.kv.free_sequence(1);
+        std::vector<std::vector<int32_t>> hit;
+        REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+        const std::vector<std::vector<int32_t>> was = hit;
+        for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r);
+        const int64_t top = f.kv.held_top_blocks(attn), held = f.kv.held_blocks(attn);
+        const int64_t only = f.kv.cache_only_blocks(attn), spare = f.kv.spare_tokens();
+        REQUIRE(top > 160);
+
+        /* An abort changes nothing. */
+        std::vector<PrefixCache::BlockMove> moves;
+        CHECK_EQ(f.pc.plan_compaction(1000, &moves), 20);
+        CHECK_EQ(moves.size(), 40u);                    /* a block a group per entry */
+        f.pc.abort_compaction(moves);
+        CHECK_EQ(f.kv.held_blocks(attn), held);
+        CHECK_EQ(f.kv.held_top_blocks(attn), top);
+
+        CHECK_EQ(f.pc.plan_compaction(1000, &moves), 20);
+        for (const PrefixCache::BlockMove& m : moves) CHECK(m.to < m.from);
+        for (int r = 0; r < world; ++r) {
+            RadStream s = nullptr;
+            REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
+            const int64_t cap = kv_compact_ranges(fx[(size_t)r]->kv, f.pc.entry_groups(), 20);
+            REQUIRE(cap > 0);
+            std::vector<RadCopyRange> ranges((size_t)cap);
+            CHECK_OK(kv_compact_copy(fx[(size_t)r]->kv, moves, ranges.data(), cap, s));
+            CHECK_OK(rad_stream_sync(s));
+            rad_stream_destroy(s);
+            /* A list too short for the pass is refused rather than overrun. */
+            CHECK_EQ(kv_compact_copy(fx[(size_t)r]->kv, moves, ranges.data(), cap - 1, nullptr),
+                     RAD_E_FULL);
+        }
+        f.pc.commit_compaction(moves);
+        /* The old blocks stay reserved until the copies have read them, so the slab cannot be
+         * lent them meanwhile; the caller frees them then. */
+        CHECK_EQ(f.kv.held_blocks(attn), held + 20);
+        CHECK_EQ(f.kv.cache_only_blocks(attn), only);
+        CHECK_EQ(f.kv.held_top_blocks(attn), top);
+        for (const PrefixCache::BlockMove& m : moves) f.kv.release_block(m.group, m.from);
+
+        REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+        const std::vector<std::vector<int32_t>> now = hit;
+        for (size_t g = 0; g < now.size(); ++g)
+            for (size_t k = 0; k < now[g].size(); ++k) CHECK(now[g][k] < was[g][k]);
+        for (int r = 0; r < world; ++r) CHECK_EQ(same_bytes(*fx[(size_t)r], r, was, now), 20);
+        CHECK(f.kv.held_top_blocks(attn) < top);
+        CHECK(f.kv.spare_tokens() > spare);
+        CHECK_EQ(f.kv.held_blocks(attn), held);
+        CHECK_EQ(f.kv.cache_only_blocks(attn), only);
+        /* Already at the bottom: nothing lower to move to. */
+        CHECK_EQ(f.pc.plan_compaction(1000, &moves), 0);
+        CHECK(moves.empty());
+    }
+}
+
+/* Only cache-only entries move: one a running sequence also reads is named by its block table,
+ * and with a host tier the tier's record names the blocks for its copies, so nothing is planned
+ * there (drop_clean takes such entries off the card instead). */
+TEST(compaction_leaves_what_a_sequence_reads_and_anything_a_host_tier_tracks) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false));
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 160 * 16));
+    const auto prompt = tok_run(4100, 336);
+    publish(f, 2, prompt, 320);                         /* sequence 2 still runs */
+    f.kv.free_sequence(1);
+    std::vector<PrefixCache::BlockMove> moves;
+    CHECK_EQ(f.pc.plan_compaction(1000, &moves), 0);
+    CHECK(moves.empty());
+    f.kv.free_sequence(2);
+
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    f.pc.set_tiers(&t);
+    CHECK_EQ(f.pc.plan_compaction(1000, &moves), 0);
+    f.pc.set_tiers(nullptr);
+    CHECK_EQ(f.pc.plan_compaction(1000, &moves), 20);
+    f.pc.abort_compaction(moves);
+}
+
+/* Below a block a running sequence holds, the loan stops at that block wherever a cache-only entry
+ * goes, so a pass moves nothing there even with every lower block free; once the sequence is gone
+ * the same entries are the top, and move. */
+TEST(compaction_moves_nothing_below_a_running_sequence) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false));
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 160 * 16));                 /* blocks 0-159, freed below */
+    const auto prompt = tok_run(4100, 336);
+    publish(f, 2, prompt, 320);                         /* twenty entries at 160-179 */
+    f.kv.free_sequence(2);
+    CHECK_OK(f.kv.add_sequence(3));
+    CHECK_OK(f.kv.ensure(3, 20 * 16));                  /* running, at 180-199 */
+    f.kv.free_sequence(1);
+    CHECK_EQ(f.kv.live_top_blocks(G_FULL), 200);
+    CHECK(f.kv.held_top_blocks(G_FULL) >= 200);
+
+    std::vector<PrefixCache::BlockMove> moves;
+    CHECK_EQ(f.pc.plan_compaction(1000, &moves), 0);
+    CHECK(moves.empty());
+    CHECK_EQ(f.kv.held_blocks(G_FULL), 40);             /* nothing reserved for nothing */
+
+    f.kv.free_sequence(3);
+    CHECK_EQ(f.kv.live_top_blocks(G_FULL), 0);          /* cache-only and free blocks only */
+    CHECK_EQ(f.pc.plan_compaction(1000, &moves), 20);
+    for (const PrefixCache::BlockMove& m : moves) CHECK(m.to < 20 && m.from >= 160);
+    f.pc.abort_compaction(moves);
+    CHECK_EQ(f.kv.held_blocks(G_FULL), 20);
+}
+
+/* KvCompact, the pass RADIANCE_KV_COMPACT runs between steps (Engine::compact_tick drives it), on
+ * two ranks of the host backend. Its rules are the ones the copies depend on:
+ *
+ *   - The old blocks go back to the pool only after every rank's copies have run: a free block can
+ *     be lent to the expert slab and filled on the mover's stream, which nothing orders after the
+ *     copies on a compute stream. Rank 1's stream is held behind a gate here, so rank 0's copies
+ *     have run and rank 1's have not.
+ *   - A pass whose copies are reported failed puts the entries back on the blocks they were copied
+ *     from, whose bytes the copies only read, and gives the new blocks back; a cache that kept the
+ *     new ids would serve whatever the copies left there as the conversation's context.
+ *   - A pass moves at most the bytes asked for on the rank whose entry is largest: a rank that
+ *     keeps no shard of a group (rad_kv_group_zero) has a smaller entry than one that does. */
+namespace {
+struct CompactRig {
+    std::vector<std::unique_ptr<Fixture>> fx;
+    std::vector<RadStream> compute;
+    std::vector<KvCompact::Rank> ranks;
+    std::vector<std::vector<int32_t>> was;
+    std::vector<int32_t> prompt = tok_run(4100, 336);
+    int64_t top = 0, held = 0, only = 0;
+    int32_t attn = -1;
+    Fixture& f() { return *fx[0]; }
+    ~CompactRig() {
+        for (RadStream s : compute)
+            if (s) {
+                (void)rad_stream_sync(s);
+                rad_stream_destroy(s);
+            }
+    }
+    /* Twenty entries above the blocks a finished sequence held, as in the first compaction test. */
+    void build(int world, bool zero_first = false) {
+        for (int r = 0; r < world; ++r) {
+            fx.push_back(std::make_unique<Fixture>());
+            fx.back()->cfg.checkpoint_slots = 0;
+            std::vector<KVGroupInfo> groups = two_paged_groups();
+            if (zero_first && r == 0) groups[1].zero = true;
+            REQUIRE_EQ(fx.back()->build_groups(groups), RAD_OK);
+            compute.push_back(nullptr);
+            REQUIRE_EQ(rad_stream_create(&compute.back(), 0), RAD_OK);
+            ranks.push_back({ &fx.back()->kv, compute.back(), 0 });
+        }
+    }
+    void publish_above() {
+        attn = f().pc.cached_groups()[0];
+        CHECK_OK(f().kv.add_sequence(1));
+        CHECK_OK(f().kv.ensure(1, 160 * 16));
+        publish(f(), 2, prompt, 320);
+        f().kv.free_sequence(2);
+        f().kv.free_sequence(1);
+        std::vector<std::vector<int32_t>> hit;
+        REQUIRE_EQ(f().pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+        was = hit;
+        for (size_t r = 0; r < fx.size(); ++r) fill(*fx[r], (int)r);
+        top = f().kv.held_top_blocks(attn);
+        held = f().kv.held_blocks(attn);
+        only = f().kv.cache_only_blocks(attn);
+        REQUIRE(top > 160);
+    }
+    std::vector<std::vector<int32_t>> hit_now() {
+        std::vector<std::vector<int32_t>> hit;
+        CHECK_EQ(f().pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+        return hit;
+    }
+};
+}  /* namespace */
+
+TEST(a_compaction_pass_gives_the_old_blocks_back_only_after_every_ranks_copies_have_run) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the compaction copies need the host backend\n");
+        return;
+    }
+    CompactRig x;
+    x.build(2);
+    KvCompact c;
+    std::string why;
+    REQUIRE_EQ(c.init(x.ranks, x.f().pc.entry_groups(), 64ll << 20, &why), RAD_OK);
+    CHECK(why.empty());
+    x.publish_above();
+    CHECK(!c.out);
+
+    /* Rank 1's stream is held: its copies queue behind the gate. */
+    void* gate = nullptr;
+    REQUIRE_EQ(rad_stream_gate(x.compute[1], &gate), RAD_OK);
+    int64_t moved = 0;
+    CHECK_OK(c.pass(x.f().pc, &moved));
+    CHECK_EQ(moved, 40);                                  /* a block a group per entry */
+    CHECK(c.out);
+    CHECK_EQ(c.pass(x.f().pc, &moved), RAD_E_STATE);      /* one pass out at a time */
+    CHECK_EQ(moved, 0);
+
+    CHECK_OK(rad_stream_sync(x.compute[0]));              /* rank 0's copies have run */
+    CHECK(c.poll() == KvCompact::Settled::Running);       /* rank 1's have not */
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held + 20);  /* the old blocks are still parked */
+    CHECK_EQ(x.f().kv.held_top_blocks(x.attn), x.top);
+
+    CHECK_OK(rad_gate_open(gate));
+    CHECK_OK(rad_stream_sync(x.compute[1]));
+    CHECK(c.poll() == KvCompact::Settled::Done);
+    c.release();
+    CHECK(!c.out);
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held);       /* given back */
+    CHECK(x.f().kv.held_top_blocks(x.attn) < x.top);
+    CHECK_EQ(x.f().kv.cache_only_blocks(x.attn), x.only);
+    const std::vector<std::vector<int32_t>> now = x.hit_now();
+    for (size_t g = 0; g < now.size(); ++g)
+        for (size_t k = 0; k < now[g].size(); ++k) CHECK(now[g][k] < x.was[g][k]);
+    for (size_t r = 0; r < x.fx.size(); ++r) CHECK_EQ(same_bytes(*x.fx[r], (int)r, x.was, now), 20);
+    CHECK_EQ(c.passes, 1);
+    CHECK_EQ(c.blocks, 40);
+    /* Already at the bottom: nothing lower to move to, and nothing queued for it. */
+    CHECK_OK(c.pass(x.f().pc, &moved));
+    CHECK_EQ(moved, 0);
+    CHECK(!c.out);
+
+    /* What a pass is told of its ranks' events: running anywhere is running, an error with nothing
+     * running is a failure, and a failure is not a reason to give anything back. */
+    using S = KvCompact::Settled;
+    CHECK(KvCompact::settle({ 1, 1 }) == S::Done);
+    CHECK(KvCompact::settle({ 1, 0 }) == S::Running);
+    CHECK(KvCompact::settle({ 0, 1 }) == S::Running);
+    CHECK(KvCompact::settle({ -5, 0 }) == S::Running);
+    CHECK(KvCompact::settle({ 1, -5 }) == S::Failed);
+    CHECK(KvCompact::settle({ -5, -5 }) == S::Failed);
+}
+
+TEST(a_compaction_pass_that_fails_puts_its_entries_back_on_the_blocks_they_came_from) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the compaction copies need the host backend\n");
+        return;
+    }
+    CompactRig x;
+    x.build(2);
+    KvCompact c;
+    std::string why;
+    REQUIRE_EQ(c.init(x.ranks, x.f().pc.entry_groups(), 64ll << 20, &why), RAD_OK);
+    x.publish_above();
+    int64_t moved = 0;
+    CHECK_OK(c.pass(x.f().pc, &moved));
+    CHECK_EQ(moved, 40);
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held + 20);
+
+    /* Its copies are reported failed: the host waits for every stream, the entries are where they
+     * were, and both the parked blocks and the ones copied into are the pool's or the cache's
+     * again. */
+    c.fail(x.f().pc);
+    CHECK(!c.out);
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held);
+    CHECK_EQ(x.f().kv.held_top_blocks(x.attn), x.top);
+    CHECK_EQ(x.f().kv.cache_only_blocks(x.attn), x.only);
+    const std::vector<std::vector<int32_t>> now = x.hit_now();
+    CHECK(now == x.was);
+    for (size_t r = 0; r < x.fx.size(); ++r) CHECK_EQ(same_bytes(*x.fx[r], (int)r, x.was, now), 20);
+
+    /* The cache's side alone, with the ways a failure can find it. Unsure the copies have run, the
+     * blocks copied into stay reserved (a late copy could still write them) and the entries still
+     * go back. */
+    std::vector<PrefixCache::BlockMove> moves;
+    CHECK_EQ(x.f().pc.plan_compaction(1000, &moves), 20);
+    x.f().pc.commit_compaction(moves);
+    x.f().pc.revert_compaction(moves, /*free_new=*/false);
+    CHECK(x.hit_now() == x.was);
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held + 20);          /* the new blocks, reserved */
+    CHECK_EQ(x.f().kv.cache_only_blocks(x.attn), x.only);
+    for (const PrefixCache::BlockMove& m : moves) x.f().kv.release_block(m.group, m.to);
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held);
+
+    /* An entry that went meanwhile (evicted under pressure) has nothing to go back to: its new
+     * block went with it, and the parked old one is the pool's. */
+    CHECK_EQ(x.f().pc.plan_compaction(1000, &moves), 20);
+    x.f().pc.commit_compaction(moves);
+    CHECK_EQ(x.f().pc.trim(1000), 20);
+    x.f().pc.revert_compaction(moves, true);
+    CHECK_EQ(x.f().kv.held_blocks(x.attn), x.held - 20);
+    CHECK_EQ(x.f().pc.size(), 0ll);
+}
+
+TEST(a_compaction_pass_is_sized_by_the_largest_ranks_entry) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the compaction copies need the host backend\n");
+        return;
+    }
+    /* Rank 0 keeps no shard of the attention group: its entry is the key cache's alone, a
+     * fraction of rank 1's. */
+    CompactRig x;
+    x.build(2, /*zero_first=*/true);
+    const std::vector<int32_t>& eg = x.f().pc.entry_groups();
+    int64_t e0 = 0, e1 = 0;
+    for (int32_t g : eg) {
+        e0 += x.fx[0]->kv.plan(g)->bytes_per_block;
+        e1 += x.fx[1]->kv.plan(g)->bytes_per_block;
+    }
+    REQUIRE(e0 > 0 && e1 > e0);
+    const int64_t pass_bytes = 100 << 10;
+    KvCompact c;
+    std::string why;
+    REQUIRE_EQ(c.init(x.ranks, eg, pass_bytes, &why), RAD_OK);
+    CHECK(why.empty());
+    CHECK_EQ(c.max_entries, std::clamp<int64_t>(pass_bytes / e1, 16, 4096));
+    CHECK(c.max_entries < std::clamp<int64_t>(pass_bytes / e0, 16, 4096));
+}
 
 /* The arena backs the snapshot store and the KV host tier, so a slot handed out twice puts two
  * sessions' state in one slot. It is checked against its documented rule played on a plain

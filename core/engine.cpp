@@ -17,6 +17,7 @@
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "kvstream/stage.h"
+#include "runtime/kvcompact.h"
 #include "sample/accept.h"
 #include "sched/scheduler.h"
 #include "server/adapters.h"
@@ -1698,6 +1699,8 @@ void Engine::arena_tick(uint64_t now_ns) {
  * manager, the prefix cache and the index an HTTP cancel changes). Issuing and polling touch none
  * of that, and a transfer's records stay pending while it is out. */
 void Engine::tier_tick() {
+    /* Compaction is the no-host-tier answer to what drop_clean does below, so it runs first. */
+    compact_tick();
     Rank& lead = *ranks_[0];
     if (!pump_ || !lead.tierx.enabled()) return;
     TierPump& P = *pump_;
@@ -1789,6 +1792,121 @@ void Engine::tier_tick() {
             lead.tierx.report_pass(jobs, ok, now);
         }
     }
+}
+
+/* ------------------------------------------------------------------ RADIANCE_KV_COMPACT */
+/* The loan stops at the cache's highest held block (KVManager::spare_tokens), and the allocator
+ * hands out the lowest free one, so a conversation published at a load peak sits in the top blocks
+ * after the peak. With a host tier drop_clean takes it out of VRAM as soon as its copy lands;
+ * without one only pressure or --prefix-cache-ttl does, an hour by default, and every free block
+ * below it stays out of the expert slab meanwhile. Compaction moves such entries down instead,
+ * losing nothing: their bytes are copied to the lowest free blocks on each rank's compute stream
+ * between steps (kv_compact_copy), the cache takes the new ids, and the old blocks go back once
+ * every rank's copies have run.
+ *
+ * Off unless asked for: it spends compute-stream time (a pass is at most ~64 MiB of VRAM-to-VRAM
+ * copy a rank, a fraction of a millisecond, every 100 ms while a gap stays) for slab room, a
+ * trade that has not been measured on a card. Only where the cache lends, no host tier takes
+ * entries off the card, and no cached group streams (its host mirror is kept at the block ids). */
+int Engine::compact_init() {
+    const char* off = nullptr;
+    if (!lending_) off = "the cache lends nothing to an expert slab";
+    else if (ranks_[0]->tiers.host_on()) off = "the host tier takes entries off the card instead";
+    else if (!ranks_[0]->prefix.enabled()) off = "there is no prefix cache";
+    const std::vector<int32_t>& eg = ranks_[0]->prefix.entry_groups();
+    for (auto& r : ranks_)
+        for (int32_t g : eg)
+            if (!off && r->kv.plan(g) && r->kv.plan(g)->streamed())
+                off = "a cached group streams, and its host mirror is kept at the block ids";
+    auto c = std::make_unique<KvCompact>();
+    std::string why;
+    if (!off) {
+        std::vector<KvCompact::Rank> ranks;
+        for (auto& r : ranks_) ranks.push_back({ &r->kv, r->ctx.stream(), r->device });
+        /* ~64 MiB of copy a rank a pass, by the rank whose entry is largest. */
+        RAD_TRY(c->init(std::move(ranks), eg, 64ll << 20, &why));
+        if (!why.empty()) off = why.c_str();
+    }
+    if (off) {
+        RAD_WARN("RADIANCE_KV_COMPACT is set, but nothing is compacted: %s", off);
+        return RAD_OK;
+    }
+    RAD_INFO("kv: entries holding the loan down move to the lowest free blocks, up to %lld "
+             "every 100 ms (RADIANCE_KV_COMPACT)", (long long)c->max_entries);
+    compact_ = std::move(c);
+    return RAD_OK;
+}
+
+void Engine::compact_tick() {
+    KvCompact* c = compact_.get();
+    if (!c) return;
+    Rank& lead = *ranks_[0];
+
+    /* The last pass's old blocks are parked until every rank's copies have run. Only then do they
+     * go back: a free block can be lent to the expert slab at the next loan tick and filled on the
+     * mover's stream, which nothing orders after the copies on the compute stream. Polled every
+     * tick, so the blocks go back at once. */
+    if (c->out) {
+        switch (c->poll()) {
+        case KvCompact::Settled::Running:
+            return;
+        case KvCompact::Settled::Done: {
+            const auto lk = sched_.hold();
+            c->release();
+            break;
+        }
+        case KvCompact::Settled::Failed: {
+            /* A rank's event reports an error: nothing says the copies ran, so the entries go
+             * back to the blocks they were copied from, and compaction stops. */
+            const auto lk = sched_.hold();
+            c->fail(lead.prefix);
+            RAD_WARN("RADIANCE_KV_COMPACT: a pass's copies reported an error; its entries are back "
+                     "on the blocks they came from and compaction stops");
+            c->next_ns = UINT64_MAX;
+            return;
+        }
+        }
+    }
+
+    const uint64_t now = rad_mono_ns();
+    if (!lending_ || now < c->next_ns) return;
+    c->next_ns = now + 100000000ull;                       /* 100 ms */
+
+    /* Only while the slab could take more than it has, and a lendable group has a gap below its
+     * highest held block worth a pass, a thirty-second of its carve, with as much above the
+     * highest block anything but the cache holds: below that block the mark cannot fall. */
+    int64_t ceiling = 0;
+    for (auto& r : ranks_) ceiling = std::max(ceiling, r->mover.loan_ceiling(Mover::kLendKV));
+    const auto lk = sched_.hold();
+    if (lead.kv.loan_tokens() >= ceiling) return;
+    bool gap = false;
+    for (int32_t g = 0; g < lead.kv.n_groups() && !gap; ++g) {
+        if (!lead.kv.lendable(g)) continue;
+        const int64_t worth = std::max<int64_t>(1, lead.kv.total_blocks(g) / 32);
+        const int64_t top = lead.kv.held_top_blocks(g);
+        gap = top - lead.kv.held_blocks(g) >= worth && top - lead.kv.live_top_blocks(g) >= worth;
+    }
+    if (!gap) return;
+
+    /* The rank threads are parked here, between steps, so this thread may queue on their streams. */
+    int64_t moved = 0;
+    const int st = c->pass(lead.prefix, &moved);
+    if (st != RAD_OK) {
+        RAD_WARN("RADIANCE_KV_COMPACT: queueing a pass failed (%s); compaction stops",
+                 rad_strerror(st));
+        c->next_ns = UINT64_MAX;
+        return;
+    }
+    if (moved == 0) {
+        /* What holds the top is live, or nothing lower is free: look again in a while. */
+        c->next_ns = now + 10ull * 1000000000ull;
+        return;
+    }
+    if (c->passes == 1)
+        RAD_INFO("kv: the first compaction moved %lld blocks down; the loan can grow past them",
+                 (long long)moved);
+    RAD_DEBUG("kv: compaction pass %lld moved %lld blocks (%lld so far)", (long long)c->passes,
+              (long long)moved, (long long)c->blocks);
 }
 
 void Engine::expire_tick(uint64_t now_ns) {
@@ -2003,6 +2121,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
          * free enough: the waiting copies land, whole batches, until `want` entries have. */
         b->flush_fn = [this](int64_t want) -> int64_t { return flush_copies(want); };
     }
+    /* Set to anything but empty or "0". */
+    if (const char* kc = std::getenv("RADIANCE_KV_COMPACT"); kc && *kc && std::strcmp(kc, "0") != 0)
+        RAD_TRY(compact_init());
     /* Per-rank card, stream and program. The batch is built once and shared by pointer on the
      * host (spec §1), but its device side is staged per rank: reading another card's staging is a
      * PCIe read and unordered against the copies that fill it (see Set in batch.h). */

@@ -799,6 +799,14 @@ int64_t KVManager::live_blocks(int32_t g) const {
 int64_t KVManager::held_top_blocks(int32_t g) const {
     return (g >= 0 && g < (int32_t)plans_.size()) ? held_top((size_t)g) : 0;
 }
+int64_t KVManager::live_top_blocks(int32_t g) const {
+    if (g < 0 || g >= (int32_t)plans_.size() || (size_t)g >= refcount_.size()) return 0;
+    const std::vector<int32_t>& rc = refcount_[(size_t)g];
+    const std::vector<uint8_t>& mark = cached_[(size_t)g];
+    for (int64_t b = std::min<int64_t>(held_top((size_t)g), (int64_t)rc.size()); b-- > 0;)
+        if (rc[(size_t)b] > 1 || (rc[(size_t)b] == 1 && !mark[(size_t)b])) return b + 1;
+    return 0;
+}
 
 /* The larger of one prefill chunk and the recent shortfall peak (see buffer_bytes in kv.h). */
 int64_t KVManager::buf_blocks(size_t i) const {
@@ -1306,6 +1314,15 @@ void KVManager::cache_reserved_block(int32_t g, int32_t b) {
     uint8_t& mark = cached_[(size_t)g][(size_t)b];
     if (!mark) { mark = 1; if (refcount_[(size_t)g][(size_t)b] == 1) ++cache_only_[(size_t)g]; }
     ++admit_epoch_;   /* a restored entry: a hit can reach further */
+}
+
+void KVManager::uncache_block(int32_t g, int32_t b) {
+    if (g < 0 || g >= (int32_t)refcount_.size()) return;
+    if (b < 0 || b >= (int32_t)refcount_[(size_t)g].size()) return;
+    uint8_t& mark = cached_[(size_t)g][(size_t)b];
+    if (!mark) return;
+    if (refcount_[(size_t)g][(size_t)b] == 1) --cache_only_[(size_t)g];
+    mark = 0;
 }
 
 /* Releasing a marked block releases the cache's reference, so the mark goes with it; other
