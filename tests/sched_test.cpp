@@ -1911,6 +1911,168 @@ TEST(preemption_takes_the_lowest_priority_victim_and_requeues_it_to_the_front) {
     CHECK_EQ(f.sch.metrics().preempted_waiting, 1);
 }
 
+/* A preemption victim's computed prompt goes to the prefix cache, not the free list: the row that
+ * needed room takes exactly its shortfall from it, and the victim, re-admitted the same step as
+ * when its blocks were freed (they count as its room while only the cache holds them), resumes
+ * from what stayed cached instead of from zero. Full attention, so a hit resumes at any block.
+ * The fake cache keeps only what the preemption published (keep_published around it): what a
+ * later close publishes, and the quarter trim, are the real cache's business. */
+namespace {
+struct PublishRun {
+    int preempted_at = -1, readmitted_at = -1;
+    int32_t resumed_at = -1;        /* the victim's n_cached at re-admission */
+    int64_t published = -1;         /* the tokens its publication covered */
+    int64_t evicted_at_preemption = -1;
+    size_t  chain_left = 0;         /* blocks of its prompt still cached after that step */
+    int64_t preemptions = 0;
+    std::vector<int32_t> out_a, out_b;
+};
+PublishRun publish_run(bool keep, int32_t prompt_b) {
+    PublishRun run;
+    Fixture f;
+    f.build(/*blocks=*/44, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096, false,
+            /*linear=*/false);
+    f.pc.keep_published = keep;
+    CHECK_OK(f.start());
+    /* b is the later arrival, so the victim. */
+    const uint64_t a = f.submit(320, 40), b = f.submit(prompt_b, 40);
+    for (int k = 0; k < 300; ++k) {
+        if (!f.sch.step()) break;
+        const Request* rb = f.sch.find(b);
+        if (run.preempted_at < 0 && rb->state == ReqState::Preempted) {
+            run.preempted_at = k;
+            run.evicted_at_preemption = f.pc.evicted;
+            run.chain_left = f.pc.chains.empty() ? 0 : f.pc.chains.back().blocks.size();
+            for (const FakePC::Published& p : f.pc.published)
+                if (p.seq == b) run.published = p.n_tokens;
+            f.pc.keep_published = false;
+        }
+        if (run.preempted_at >= 0 && run.readmitted_at < 0 && rb->state == ReqState::Running) {
+            run.readmitted_at = k;
+            run.resumed_at = (int32_t)rb->n_cached;
+        }
+        f.commit_plain();
+        if (f.sch.find(a)->state == ReqState::Finished &&
+            f.sch.find(b)->state == ReqState::Finished)
+            break;
+    }
+    run.preemptions = f.sch.metrics().preemptions;
+    run.out_a = f.sch.find(a)->output;
+    run.out_b = f.sch.find(b)->output;
+    return run;
+}
+}  /* namespace */
+
+TEST(a_preemption_publishes_the_victims_prompt_and_evicts_only_the_shortfall) {
+    for (const int32_t pb : { 320, 384 }) {
+        const PublishRun r = publish_run(true, pb);
+        CHECK_EQ(r.preemptions, 1ll);
+        REQUIRE(r.preempted_at >= 0);
+        /* Decoding (320), the prompt and not its output; mid-prompt (384, preempted on its
+         * second chunk), the part computed. */
+        CHECK_EQ(r.published, pb == 320 ? 320ll : 192ll);
+        /* What the row that needed room was short of, a block or two, not a round of 256. */
+        CHECK(r.evicted_at_preemption <= 2);
+        CHECK_EQ(r.chain_left + (size_t)r.evicted_at_preemption, (size_t)(r.published / 16));
+    }
+}
+
+/* A prefill chunk that preempts a decoder needs more than the decoder's output blocks: it takes
+ * its shortfall from the decoder's published prompt, deepest blocks first, and the rest stays. */
+TEST(a_prefill_that_preempts_takes_only_its_shortfall_from_the_victims_prompt) {
+    Fixture f;
+    f.build(/*blocks=*/44, /*states=*/64, /*max_tok=*/256, /*max_ctx=*/4096, false,
+            /*linear=*/false);
+    f.pc.keep_published = true;
+    CHECK_OK(f.start());
+    const uint64_t b = f.submit(320, 64, /*priority=*/0);
+    for (int k = 0; k < 4 && f.sch.find(b)->output.empty(); ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    REQUIRE(!f.sch.find(b)->output.empty());
+    const uint64_t a = f.submit(640, 8, /*priority=*/1);     /* ahead of b in the running set */
+    int64_t evicted = -1;
+    size_t left = 0;
+    for (int k = 0; k < 6 && evicted < 0; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        if (f.sch.find(b)->state == ReqState::Preempted) {
+            evicted = f.pc.evicted;
+            left = f.pc.chains.empty() ? 0 : f.pc.chains.back().blocks.size();
+            bool chunk = false;
+            for (const StepEntry& e : f.sch.plan().e) chunk = chunk || (e.seq == a && e.is_prefill);
+            CHECK(chunk);                                     /* the chunk ran */
+        }
+        f.commit_plain();
+    }
+    /* A's second chunk wants 15 blocks with 8 free and b's one output block freed: 6 short. */
+    CHECK_EQ(evicted, 6ll);
+    CHECK_EQ(left, (size_t)14);
+}
+
+/* The room a victim's published prompt is to its gate: with the pool held by the cache (the
+ * victim's own chain, and the conversation of a request cancelled since), a victim whose blocks
+ * went to the cache is re-admitted exactly when one whose blocks were freed would be, and resumes
+ * from its chain. The gate's state-slot check (can_grow) does not undo the room it counted. */
+TEST(a_victims_published_prompt_is_its_room_in_a_full_pool) {
+    auto run = [](bool keep_victim, int32_t* resumed) {
+        Fixture f;
+        f.build(/*blocks=*/44, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096, false,
+                /*linear=*/false);
+        f.pc.keep_published = keep_victim;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(320, 400);
+        auto rb = f.request(320, 40);
+        for (int32_t& t : rb->prompt) t += 20000;        /* a text of its own */
+        const uint64_t b = f.add(std::move(rb));
+        for (int k = 0; k < 300 && f.sch.find(b)->state != ReqState::Preempted; ++k) {
+            if (!f.sch.step()) return -1;
+            f.commit_plain();
+        }
+        if (f.sch.find(b)->state != ReqState::Preempted) return -1;
+        f.pc.keep_published = true;                      /* a's conversation stays cached */
+        if (f.sch.cancel(a) < 0 || f.sch.reap(a) < 0) return -1;
+        for (int k = 0; k < 4; ++k) {
+            if (f.sch.step() && f.sch.find(b)->state == ReqState::Running) {
+                *resumed = (int32_t)f.sch.find(b)->n_cached;
+                return k;
+            }
+            if (f.sch.plan().e.size()) f.commit_plain();
+        }
+        return -2;
+    };
+    int32_t kept_at = -1, freed_at = -1;
+    const int kept = run(true, &kept_at), freed = run(false, &freed_at);
+    CHECK_EQ(freed, 0);
+    CHECK_EQ(kept, freed);
+    CHECK_EQ(freed_at, 0);
+    CHECK(kept_at > 0);
+}
+
+TEST(a_preempted_request_resumes_from_the_prompt_it_published) {
+    for (const int32_t pb : { 320, 384 }) {
+        const PublishRun kept = publish_run(true, pb), freed = publish_run(false, pb);
+        CHECK_EQ(freed.preemptions, 1ll);
+        CHECK_EQ(kept.preempted_at, freed.preempted_at);
+        CHECK_EQ(kept.readmitted_at, freed.readmitted_at);   /* its blocks counted as room */
+        CHECK(kept.readmitted_at > kept.preempted_at);
+        CHECK_EQ(freed.resumed_at, 0);
+        /* Its whole kept chain, less the block holding the prompt's last token when the chain
+         * covers the prompt (one token is left to compute). */
+        const int32_t chain = (int32_t)kept.chain_left * 16;
+        CHECK_EQ(kept.resumed_at, chain >= pb ? chain - 16 : chain);
+        CHECK(kept.resumed_at > 0);
+        CHECK(kept.out_a == freed.out_a);
+        CHECK(kept.out_b == freed.out_b);
+        CHECK_EQ(kept.out_b.size(), (size_t)40);
+        if (!(kept.resumed_at > 0 && kept.readmitted_at == freed.readmitted_at))
+            fprintf(stderr, "    prompt %d: kept preempted %d readmitted %d at %d (%lld evicted, "
+                    "%zu left); freed %d / %d\n", pb, kept.preempted_at, kept.readmitted_at,
+                    kept.resumed_at, (long long)kept.evicted_at_preemption, kept.chain_left,
+                    freed.preempted_at, freed.readmitted_at);
+    }
+}
+
 /* ================================================================== the step batch */
 /* A PREEMPTED PREFILL WAITS FOR ROOM FOR THE WHOLE RECOMPUTE plus one block per running
  * sequence. Admitting it on a shortfall is what makes the prefill loop: the next decode takes

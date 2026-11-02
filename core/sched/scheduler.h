@@ -117,6 +117,12 @@ struct SchedReq {
      * again. */
     int32_t  ckpt_src = -1;
 
+    /* Tokens of its prompt this request published to the prefix cache when it was last preempted
+     * (Scheduler::preempt_back), 0 once admitted again. Its blocks went to the cache rather than
+     * the free list, so the preempted-prefill gate counts them as room while the cache alone holds
+     * them (preempted_can_prefill). */
+    int64_t  pub_tokens = 0;
+
     /* The prefix hit this admission attempt found, in tokens, and whether its accounting is still
      * owed. Counted once, when admission succeeds; counting each retry of a request that does not
      * fit would inflate the prompt and hit totals. */
@@ -804,13 +810,21 @@ private:
     const Request* serial_req(const SerialSeq& m) const;
     /* Both snapshots resolve the same way; the two wrappers exist because the row types differ. */
     const Request* live_req(int32_t slot, uint64_t id) const;
-    void preempt_back();
+    /* Preempts running_.back() and returns how many tokens of its prompt it published first. */
+    int64_t preempt_back();
+    /* The computed part of a preemption victim's prompt into the prefix cache, as close_request
+     * publishes a finished sequence: tokens published, 0 for none. */
+    int64_t publish_preempted(SchedReq& s);
+    /* Evict exactly what `id` is short of to grow to `upto` in the prefix-cached groups: after a
+     * preemption that published, so the rest of the victim's prefix stays cached. */
+    void    evict_shortfall(uint64_t id, int64_t upto);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only
      * the next token steals the blocks a running prefill still needs and preempt_back() resets
      * that prefill to zero — the loop. `preempt_wait_overdue` bounds the wait for every overdue
      * preempted request: after --preempt-wait-ms the scheduler reclaims cache blocks and preempts
-     * a decoding runner until one of them can prefill. A runner still prefilling is not a victim. */
+     * a decoding runner until one of them can prefill. A runner still prefilling is not a victim.
+     * The prompt it published when preempted counts as room while only the cache holds it. */
     bool preempted_can_prefill(const SchedReq& s) const;
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */

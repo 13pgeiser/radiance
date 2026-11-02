@@ -1586,6 +1586,13 @@ before that resumes from VRAM; one that returns after is restored from host memo
 copy, so its next turn copies only what that turn added. A full host tier drops its least recently
 used conversations. Nothing is written to a drive.
 
+A request preempted for room (the pool cannot hold every running sequence's next step) publishes
+the part of its prompt it computed as it is preempted, like a finished turn; the request that
+needed the room takes only the blocks it is short of from it, and on re-admission the victim
+resumes from what of its prompt is still cached rather than from its first token. With a host tier
+those blocks are copied to host memory like any conversation's, so a victim that waits long comes
+back by a restore; without one, the next turn's trim (below) or an eviction may take them first.
+
 A restore is one of the requests VRAM is given up for. The cache keeps a quarter of the pool free
 after each turn, and a returning conversation larger than that takes the VRAM copies of other
 stored conversations too, the way an admission under pressure does: those with a host copy first,

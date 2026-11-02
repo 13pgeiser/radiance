@@ -2151,8 +2151,9 @@ TEST(a_decoded_token_has_the_probabilities_prefilling_it_gives) {
  * recompute: the victim is prefilled again from prompt ++ its output so far and continues. Its
  * stream must neither repeat nor skip a token, and no request may fail while the pool could hold
  * it alone. Gemma 4, because there the prefill that replays decoded tokens computes them exactly
- * as decoding did (see a_decoded_token_has_the_probabilities_prefilling_it_gives). */
-TEST(preemption_by_recompute_continues_each_stream_exactly) {
+ * as decoding did (see a_decoded_token_has_the_probabilities_prefilling_it_gives). `extra` are the
+ * serving flags beside the small pool's. */
+static void preemption_continues_each_stream(const std::vector<std::string>& extra) {
     REQUIRE(world().ok);
     std::vector<std::vector<int32_t>> prompts;
     for (uint64_t i = 0; i < 4; ++i) prompts.push_back(prompt_ids(200 + i, 220 + 20 * i));
@@ -2164,7 +2165,7 @@ TEST(preemption_by_recompute_continues_each_stream_exactly) {
             alone.push_back(tokens_of(post(s.port, "/completion", completion(p, 48))));
         CHECK_EQ(s.stop(), 0);
     }
-    std::vector<std::string> args = kPlain;
+    std::vector<std::string> args = extra;
     for (const std::string& a : small_pool_args()) args.push_back(a);
     auto pool_at = [&](int mib) -> int64_t {
         Server probe;
@@ -2202,6 +2203,17 @@ TEST(preemption_by_recompute_continues_each_stream_exactly) {
                 (long long)pool, n);
     CHECK(n > 0);
     CHECK_EQ(s.stop(), 0);
+}
+
+TEST(preemption_by_recompute_continues_each_stream_exactly) {
+    preemption_continues_each_stream(kPlain);
+}
+
+/* The same with the prefix cache on: a victim's computed prompt is published as it is preempted
+ * (Scheduler::preempt_back), and its re-admission resumes from what of it stays cached, so its
+ * stream continues from blocks it computed itself, exactly. */
+TEST(preemption_with_the_prefix_cache_continues_each_stream_exactly) {
+    preemption_continues_each_stream({ "--num-speculative-tokens", "0" });
 }
 
 /* ================================================================== image generation */

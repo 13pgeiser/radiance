@@ -396,6 +396,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
+    s.pub_tokens = 0;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
@@ -1226,13 +1227,75 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
 }
 
 /* ------------------------------------------------------------------ preemption */
-void Scheduler::preempt_back() {
+/* The victim's computed prompt is the only copy of work that took one prefill step per chunk, and
+ * its re-admission looks that prompt up like any request. Freeing it made the re-admission
+ * recompute it whole: up to the 18-50 s of a long prompt on a large model, for a victim that may
+ * be mid-prefill. Published, the blocks stay cached (only the cache holds them once the sequence
+ * lets go), the row that needed room evicts exactly its shortfall from them (evict_shortfall),
+ * and what is left hits on re-admission, at the snapshot or block the hit rules give it.
+ *
+ * As close_request publishes, with the same guards: no runtime window, a table from position 0.
+ * The prompt's part only, since the lookup reads the prompt: the output's KV could never be hit
+ * by it, and is recomputed at re-admission whatever happens here. No step is in flight (step()
+ * preempts), so nothing still writes these blocks. */
+int64_t Scheduler::publish_preempted(SchedReq& s) {
+    Request& r = *s.req;
+    if (!cfg_.prefix_cache || !pc_ || !kv_->has_sequence(r.id) || kv_->has_runtime_window(r.id))
+        return 0;
+    const std::vector<int32_t>& cg = pc_->cached_groups();
+    int64_t entry = 0;
+    for (int32_t g : cg) {
+        const int64_t bs = kvgeom_.g[(size_t)g].block_size;
+        if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
+    }
+    const int64_t n = std::min<int64_t>(r.n_computed, (int64_t)r.prompt.size());
+    if (entry <= 0 || n < entry) return 0;
+    pub_blocks_.assign(cg.size(), {});
+    for (size_t i = 0; i < cg.size(); ++i) {
+        if (kv_->first_block_pos(r.id, cg[i]) != 0) return 0;
+        pub_blocks_[i] = kv_->block_table(r.id, cg[i]);
+    }
+    const int rc = pc_->insert(r, pub_blocks_, n);
+    pc_moved();
+    if (rc < 0) {
+        RAD_DEBUG("prefix cache: preempted request %llu not published: %s",
+                  (unsigned long long)r.id, rad_strerror(rc));
+        return 0;
+    }
+    return n / entry * entry;
+}
+
+/* The shortfall in entries, as trim_prefix_cache counts them: an entry covers the lcm of the cached
+ * groups' block sizes. Only the cached groups, which an eviction can serve. */
+void Scheduler::evict_shortfall(uint64_t id, int64_t upto) {
+    if (!cfg_.prefix_cache || !pc_) return;
+    const std::vector<int32_t>& cg = pc_->cached_groups();
+    int64_t entry = 0;
+    for (int32_t g : cg) {
+        const int64_t bs = kvgeom_.g[(size_t)g].block_size;
+        if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
+    }
+    int64_t short_by = 0;
+    for (int32_t g : cg) {
+        const int64_t bs = kvgeom_.g[(size_t)g].block_size;
+        if (bs <= 0) continue;
+        const int64_t need = (upto + bs - 1) / bs - (int64_t)kv_->block_table(id, g).size();
+        const int64_t gap = need - kv_->available_blocks(g);
+        const int64_t per = std::max<int64_t>(entry / bs, 1);
+        if (gap > 0) short_by = std::max(short_by, (gap + per - 1) / per);
+    }
+    if (short_by > 0 && pc_->evict(short_by) > 0) pc_moved();
+}
+
+int64_t Scheduler::preempt_back() {
     int32_t slot = running_.back();
     SchedReq& s = *reqs_[(size_t)slot];
     Request& r = *s.req;
 
-    /* Preemption by recompute: the blocks go back and the request restarts from zero. Its output
-     * is the tail of its token sequence, so it simply re-prefills prompt ++ output. */
+    /* Preemption by recompute: the blocks go back and the request restarts from zero, prompt ++
+     * output prefilled again. Its computed prompt goes to the prefix cache first
+     * (publish_preempted), so the restart resumes from what of it stays cached. */
+    s.pub_tokens = publish_preempted(s);
     kv_->preempt(r.id);
     drop_card(s);
     r.n_computed = 0;
@@ -1252,6 +1315,7 @@ void Scheduler::preempt_back() {
     running_.pop_back();
     queue_insert(waiting_, slot);   /* original arrival -> the front of its priority class */
     ++m_.preemptions;
+    return s.pub_tokens;
 }
 
 /* ------------------------------------------------------------------ admission */
@@ -1544,6 +1608,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
         return rc;
     }
     if (refusal_.id == r.id) refusal_.id = 0;
+    s.pub_tokens = 0;
 
     /* Counted once per admission, here, where it is known to have happened. */
     if (s.hit_owed) {
@@ -1659,6 +1724,7 @@ bool Scheduler::on_refused_chain(const Request& r, int64_t pos) const {
 bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
     const Request& r = *s.req;
     const int64_t target = s.seq_len();
+    bool credited = false;             /* the room below leaned on blocks only the cache holds */
 
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];
@@ -1680,7 +1746,30 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
             if (rows > held) need += rows - held;
             need += 1;                       /* one block past that, so the next step is not the victim */
         }
-        if (need > kv_->available_blocks((int32_t)g)) return false;
+        /* The prompt it published when preempted, while only the cache holds it: the room its
+         * blocks would have been on the free list (preempt_back). */
+        int64_t credit = 0;
+        if (s.pub_tokens > 0 &&
+            std::find(pc_->cached_groups().begin(), pc_->cached_groups().end(), (int32_t)g) !=
+                pc_->cached_groups().end())
+            credit = std::min(kv_->cache_only_blocks((int32_t)g), s.pub_tokens / gg.block_size);
+        const int64_t avail = kv_->available_blocks((int32_t)g);
+        if (need > avail + credit) return false;
+        if (need > avail) credited = true;
+    }
+
+    /* can_grow below asks every paged group again for the whole recompute, and each runner for a
+     * token, from blocks free now. Where the room above counted blocks only the cache holds, that
+     * answer stands for the paged groups (admission and growth evict those blocks), and what is
+     * left to ask is the recompute's state slots: every runner already holds its own. */
+    if (credited) {
+        for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+            const int kind = kvgeom_.g[g].kind;
+            if (kind != RAD_KV_LINEAR && kind != RAD_KV_CONV) continue;
+            if (kv_->state_slot(r.id, (int32_t)g) < 0 && kv_->free_states((int32_t)g) <= 0)
+                return false;
+        }
+        return true;
     }
 
     /* Stateful groups: the recompute needs its state slots back, and every running sequence must
@@ -2020,9 +2109,12 @@ const RadBatch* Scheduler::step() {
             /* The back of the running set gives its blocks up. When that is this request, the
              * requests ahead of it hold the pool: it is preempted by recompute and waits for
              * them, rather than failed. */
-            preempt_back();
+            const int64_t published = preempt_back();
             preempted_here = true;
             if (last) { yielded = true; break; }
+            /* The victim's prompt went to the cache, not the free list: this row takes exactly
+             * what it is short of from it, before a round of kEvictBlocks would take more. */
+            if (published > 0) evict_shortfall(r.id, r.n_computed + want);
         }
         /* close_request or preempt_back removed it from running_; i now indexes the next. */
         if (failed || yielded) continue;

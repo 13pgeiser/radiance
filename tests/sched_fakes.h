@@ -156,6 +156,8 @@ struct FakeKV : IKVManager {
     }
     /* The cache takes a block (FakePC::seed) or gives its reference up (FakePC::evict). */
     void cache_take(int32_t g, int32_t b) { cached[(size_t)g][(size_t)b] = 1; ++epoch; }
+    /* The cache's reference on a block a sequence holds (KVManager::retain_block). */
+    void cache_retain(int32_t g, int32_t b) { retain(g, b); cached[(size_t)g][(size_t)b] = 1; }
     void cache_drop(int32_t g, int32_t b) {
         /* As KVManager::release_block: a block a sequence still holds stops being the cache's. */
         if (refcnt[(size_t)g][(size_t)b] > 1) cached[(size_t)g][(size_t)b] = 0;
@@ -482,9 +484,40 @@ struct FakePC : IPrefixCache {
      * linear state at the deepest checkpoint under that (checkpoints at multiples of `interval`,
      * none below `ckpt_lo`), and the whole hit stands if that gives back too much. */
     int64_t ckpt_lo = 0;
-    CacheHit lookup(const Request&, std::vector<std::vector<int32_t>>* out,
+    /* `keep_published`: what insert() is given is kept, as the real cache keeps it, in the first
+     * cached group: the cache takes a reference on each whole block. Once any chain is kept, a
+     * lookup hits the longest kept chain the prompt starts with (a full-attention hit: no
+     * snapshot, one token left over) and evict() gives blocks back from the oldest chain's end;
+     * trim() still only records. The tests of what a preempted request publishes turn it on
+     * around the preemption; everything else records publications only. */
+    bool keep_published = false;
+    struct Chain { std::vector<int32_t> toks, blocks; };
+    std::vector<Chain> chains;                       /* oldest first */
+    CacheHit kept_lookup(const Request& r, std::vector<std::vector<int32_t>>* out) const {
+        CacheHit h{};
+        const int64_t bs = kv->geom.g[(size_t)groups[0]].block_size;
+        const Chain* best = nullptr;
+        int64_t most = 0;
+        for (const Chain& c : chains) {
+            int64_t m = 0;
+            while (m < (int64_t)c.blocks.size() && (m + 1) * bs <= (int64_t)r.prompt.size() &&
+                   std::equal(c.toks.begin() + m * bs, c.toks.begin() + (m + 1) * bs,
+                              r.prompt.begin() + m * bs))
+                ++m;
+            if (m * bs >= (int64_t)r.prompt.size()) --m;
+            if (m > most) { most = m; best = &c; }
+        }
+        if (out) {
+            out->assign(groups.size(), {});
+            if (best) (*out)[0].assign(best->blocks.begin(), best->blocks.begin() + most);
+        }
+        h.n_attn_tokens = h.n_linear_tokens = (int32_t)(most * bs);
+        return h;
+    }
+    CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
         ++lookups;
+        if (!chains.empty()) return kept_lookup(r, out);
         if (out) {
             out->resize(groups.size());
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
@@ -522,12 +555,41 @@ struct FakePC : IPrefixCache {
     int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens) override {
         published.push_back({ r.id, n_tokens, blocks.size() });
+        if (keep_published && !blocks.empty()) {
+            const int32_t g = groups[0];
+            const int64_t bs = kv->geom.g[(size_t)g].block_size, n = n_tokens / bs;
+            Chain c;
+            for (int64_t b = 0; b < n && b < (int64_t)blocks[0].size(); ++b) {
+                const int32_t id = blocks[0][(size_t)b];
+                if (!kv->cached[(size_t)g][(size_t)id]) kv->cache_retain(g, id);
+                c.blocks.push_back(id);
+            }
+            const int64_t np = (int64_t)r.prompt.size();
+            for (int64_t t = 0; t < (int64_t)c.blocks.size() * bs; ++t)
+                c.toks.push_back(t < np ? r.prompt[(size_t)t] : r.output[(size_t)(t - np)]);
+            chains.push_back(std::move(c));
+        }
         return RAD_OK;
     }
     /* Grants only what a test asked for, so "the cache had nothing to give" is reachable and the
      * preemption path below it still runs. */
     int64_t evict(int64_t n) override {
         ++evict_calls;
+        if (!chains.empty()) {
+            /* Oldest chain first, from its end; a block a sequence also holds ends that chain's
+             * turn, as an entry shared with a live sequence is skipped. */
+            const int32_t g = groups[0];
+            int64_t took = 0;
+            for (Chain& c : chains)
+                while (took < n && !c.blocks.empty() &&
+                       kv->refcnt[(size_t)g][(size_t)c.blocks.back()] == 1) {
+                    kv->cache_drop(g, c.blocks.back());
+                    c.blocks.pop_back();
+                    ++took;
+                }
+            evicted += took;
+            return took;
+        }
         if (evict_grant <= 0) return 0;
         int64_t took = n < evict_grant ? n : evict_grant;
         if (evict_frees) {

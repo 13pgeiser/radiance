@@ -1017,7 +1017,8 @@ The scheduling model follows vLLM's.
 ### 7.1 Batching
 
 Continuous batching, chunked prefill, priority queue, preemption by recompute. One scheduler
-decision per step, producing one `RadBatch` (§8).
+decision per step, producing one `RadBatch` (§8). A victim's computed prompt is published to the
+prefix cache before its blocks go back, so its recompute starts from what of it stays cached.
 
 The scheduler owns chunk boundaries. Chunks split at linear-state checkpoint intervals (§7.3), and
 the chunk quantum is the least common multiple of the attention block size and the linear-state
