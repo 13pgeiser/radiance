@@ -119,8 +119,13 @@ static RadOperand opd_none() {
 
 static int64_t rows_for(const SamplerConfig& c) {
     /* One row per sampled position: a verify samples n_spec+1 positions per sequence, each with
-     * its own RNG coordinate. Sized for the worst step, as the arena is (spec §3.1). */
-    return c.max_seqs * (int64_t)(c.max_spec + 1);
+     * its own RNG coordinate. Sized for the worst step, as the arena is (spec §3.1). A step
+     * carries at most max_tok tokens and samples at most one row per token, so a deep drafter
+     * at the default 256 sequences no longer sizes every plane for 256 * (depth + 1) rows; a
+     * drafter's greedy pass stages one row per drafting sequence, so never below max_seqs. */
+    const int64_t want = c.max_seqs * (int64_t)(c.max_spec + 1);
+    if (c.max_tok <= 0) return want;
+    return std::min(want, std::max(c.max_tok, c.max_seqs));
 }
 
 /* ================================================================== declare */
@@ -331,8 +336,9 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     RAD_TRY(stage_alloc());
     declared_ = true;
 
-    RAD_INFO("sampler: %lld-token vocabulary (%lld this rank), %lld rows, %lld mask words "
+    RAD_INFO("sampler: %lld-token vocabulary (%lld this rank), %lld rows%s, %lld mask words "
              "(%s per row)", (long long)cfg_.n_vocab, (long long)nv, (long long)rows,
+             rows < cfg_.max_seqs * (int64_t)(cfg_.max_spec + 1) ? " (the step's token bound)" : "",
              (long long)mask_words_, humanb(mask_words_ * 4).c_str());
     return RAD_OK;
 }

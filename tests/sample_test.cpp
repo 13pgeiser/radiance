@@ -3687,4 +3687,47 @@ TEST(dry_breakers_are_resolved_once_for_every_rank_and_request) {
     CHECK_EQ(u.reads, (int64_t)0);
 }
 
+/* The planes are sized for the rows a step can sample: one per token the step carries, so never
+ * more than max_tok, and never fewer than max_seqs (a drafter's greedy pass). */
+TEST(the_sampler_rows_are_bounded_by_the_steps_tokens) {
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+    RadModelMeta meta{};
+    meta.arch_id = "sampler_rows";
+    meta.name = "sampler_rows";
+    RadBuildCtx bc{};
+    bc.max_seqs = 4;
+    bc.max_tok = 8;
+    bc.max_ctx = 64;
+    bc.max_spec = 7;
+    bc.scope = "";
+    Builder b(reg, meta, bc);
+    Sampler s;
+    SamplerConfig cfg;
+    cfg.n_vocab = 16;
+    cfg.n_vocab_local = 16;
+    cfg.max_seqs = 4;
+    cfg.max_spec = 7;
+    cfg.max_tok = 8;
+    cfg.max_hist = 16;
+    cfg.max_candidates = 8;
+    CHECK_OK(s.declare(&b, cfg));
+    const int32_t d[7] = { 1, 2, 3, 4, 5, 6, 7 };
+    Request r = make_req(1, { 1 }, greedy_params());
+    r.n_draft = 7;
+    r.draft = d;
+    CHECK_OK(s.build_step({ &r }));
+    Request q = make_req(2, { 1 }, greedy_params());
+    CHECK_EQ(s.build_step({ &r, &q }), RAD_E_FULL);
+    CHECK_OK(s.build_greedy(4));
+
+    /* A token bound below the sequences: a greedy pass still fits every sequence. */
+    Builder b2(reg, meta, bc);
+    Sampler t;
+    cfg.max_tok = 2;
+    CHECK_OK(t.declare(&b2, cfg));
+    CHECK_OK(t.build_greedy(4));
+    CHECK_EQ(t.build_greedy(5), RAD_E_FULL);
+}
+
 RAD_TEST_MAIN()

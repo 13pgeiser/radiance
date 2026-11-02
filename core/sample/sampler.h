@@ -106,6 +106,12 @@ struct SamplerConfig {
     int64_t max_seqs      = 0;    /* the largest number of sequences one step may carry */
     int64_t max_hist      = 2048; /* the penalty window bound; a longer request is truncated */
     int     max_spec      = 0;
+    /* The step's token bound (--max-num-batched-tokens), 0 for none. A step samples one row per
+     * token it verifies or completes, and the model's logits rows are capped here too
+     * (rad_arch.h, max_logit_rows), so rows past it could never be staged; the planes are sized
+     * for min(max_seqs * (max_spec + 1), max(max_tok, max_seqs)). Never below max_seqs: a drafter
+     * pass stages one greedy row per sequence it drafts for (build_greedy). */
+    int64_t max_tok       = 0;
     int     rank          = 0;
     int     world_size    = 1;
     /* This rank's first vocabulary row. sample_topk adds it to the candidate ids it packs into

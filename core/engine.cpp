@@ -182,6 +182,10 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     }
     sc.max_seqs      = cfg_.max_seqs;
     sc.max_spec      = cfg_.n_spec;
+    /* The real step bound, not the sizing declare's level: the sampler's planes must be the same
+     * buffers in every declare of the program (plan_level compares them), and a step can sample
+     * no more rows than the real bound lets it carry tokens. */
+    sc.max_tok       = cfg_.max_tok;
     sc.rank          = rank;
     sc.world_size    = cfg_.tp;
     sc.draft_coupling = cfg_.draft_coupling;
@@ -189,11 +193,14 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
 
     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
      * same chain against its own buffer. PERSIST, since the step loop copies it back after the
-     * step, when a transient's storage may belong to another buffer. */
+     * step, when a transient's storage may belong to another buffer. One id per sampler row,
+     * capped as the rows are (SamplerConfig::max_tok). */
     RadBufDecl d{};
     d.dtype    = RAD_I32;
     d.rank     = 1;
     d.shape[0] = cfg_.max_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
+    if (cfg_.max_tok > 0)
+        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     return tok ? RAD_OK : RAD_E_STATE;
