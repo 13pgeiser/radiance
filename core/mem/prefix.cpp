@@ -530,9 +530,11 @@ int PrefixCache::insert(uint64_t session, const ChainedSeq& s,
     /* Every block's entry, existing or new, for the touch and the tiers below: one probe a block,
      * and the parent of a new entry is the previous slot, not another lookup. */
     walk_.assign((size_t)n_full, nullptr);
+    bool tip_new = false;           /* the chain's last block was not stored (note_session) */
     for (int64_t b = 0; b < n_full; ++b) {
         const BlockHash& h = hs[(size_t)b];
         auto it = map_.find(h);
+        if (b == n_full - 1) tip_new = it == map_.end();
         if (it != map_.end()) walk_[(size_t)b] = &it->second;
         /* With snapshots (recurrent state or a sliding window) an existing entry keeps the bytes
          * it was published with, wherever it is held: a snapshot deeper in the chain was computed
@@ -586,7 +588,7 @@ int PrefixCache::insert(uint64_t session, const ChainedSeq& s,
         tiers_->note_used(hs, used_.data(), n_full, now);
     }
     /* The session index names no blocks, so it is kept with or without a host copy. */
-    if (tiers_) tiers_->note_session(session, hs, n_full, n_tokens, now, label);
+    if (tiers_) tiers_->note_session(session, hs, n_full, n_tokens, now, label, tip_new);
 
     take_over(session, hs, n_full, n_full * block_size_);
     return RAD_OK;

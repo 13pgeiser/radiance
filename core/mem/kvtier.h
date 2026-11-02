@@ -247,11 +247,33 @@ public:
     };
     /* Record one request's published chain (from PrefixCache::insert). Kept even with every tier
      * off, since a VRAM-only server still stores conversations. A session is a leaf, so a chain a
-     * later turn extends is absorbed into it: one row per conversation, not per turn. */
+     * later turn extends is absorbed into it: one row per conversation, not per turn.
+     *
+     * The table describes what is stored. A row whose last block leaves the cache for good is cut
+     * back to the block before it (a conversation goes from its end inwards, so the cut follows
+     * it), and goes with its first block; a later turn that extends what is left absorbs it,
+     * keeping its label and start only if it goes on where the cut was (Session::cut_next). So a
+     * row never outlives every block it names, and a thinking model, whose next turn drops the
+     * reasoning and so never extends the row it published, leaves rows only while their tails
+     * are stored. A root keeps at most kSessionRowsPerRoot rows, the least recently used going
+     * first, a bound for chains whose blocks were forgotten out of order.
+     *
+     * Chains are chained hashes: two agree at a block only if everything before it agrees too.
+     * So "row r is a prefix of this chain" is one compare, chain[len(r) - 1] against r's last
+     * block, and each publish costs a compare a row under its first block, not a walk of shared
+     * prefixes that grow with every turn. Both rest on the 128-bit chain, as the snapshot keys
+     * do.
+     *
+     * `tip_new`: the chain's last block was not stored before this publish (PrefixCache::insert
+     * made its entry), so no stored chain extends it and the rows are not searched for one. That
+     * search reads every longer row under the first block, which is most of them when a new
+     * conversation opens behind a system prompt thousands of stored ones share. */
     void note_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
                       uint64_t now_ns, const std::string& label = std::string());
     void note_session(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
-                      uint64_t now_ns, const std::string& label = std::string());
+                      uint64_t now_ns, const std::string& label = std::string(),
+                      bool tip_new = false);
+    static constexpr size_t kSessionRowsPerRoot = 4096;
     void set_model(const std::string& m) { model_ = m; }
     /* Newest activity first, tier histograms recomputed from the records. The walk takes the lock
      * in slices and yields between them (YieldingMutex), so rows may describe moments a few
@@ -361,12 +383,47 @@ private:
         uint64_t last_used_ns = 0;
         std::vector<BlockHash> chain;
         std::string label;
+        size_t   root_ix = 0;       /* this row's place in roots_[chain[0]] */
+        size_t   tip_ix = 0;        /* and in tips_[chain.back()] */
+        /* The block that followed the last one before eviction cut the row back (gone()), zero
+         * for a row as published or as a release left it. A cut row is only what is left of a
+         * conversation, often just the system prompt it shares with others: a turn that extends
+         * it is that conversation only if it goes on with this block, re-publishing what was
+         * evicted. Any other takes nothing of the row (its label, its start) when it absorbs it. */
+        BlockHash cut_next;
     };
+    /* A row as note_session tests it: its length, last block and last use, kept beside its id so
+     * a publish scanning the rows under its first block, and the root's bound choosing a row to
+     * let go, read none of them unless it absorbs or extends one. Kept in step with the row by
+     * add_row, cut_row, erase_row and the touch of a row a shorter chain republished. */
+    struct RootRow {
+        uint64_t  id = 0;
+        int64_t   len = 0;
+        BlockHash tip;
+        uint64_t  last_used_ns = 0;
+    };
+    using SessionMap = std::unordered_map<uint64_t, Session>;
+    using RootMap = std::unordered_map<BlockHash, std::vector<RootRow>, BlockHashHash>;
 
-    /* Erase one row and its root index entry together. */
-    void drop_session(uint64_t id);
-    /* Every row whose chain starts at `key`, which has gone for good. */
+    /* Every row whose chain starts at `key`, which has gone for good. One pass over the root's
+     * list, then the list. */
     void drop_rooted(const BlockHash& key);
+    /* `key` left the cache for good (forget, or a tier drop the cache is told of): rows rooted at
+     * it go, rows ending at it are cut back by one block. */
+    void gone(const BlockHash& key);
+    /* The row index's bookkeeping, every caller holding the lock. */
+    void add_row(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
+                 uint64_t first_seen_ns, uint64_t last_used_ns, std::string label);
+    void erase_row(SessionMap::iterator it);
+    /* `evicted`: the cut follows the cache (gone()) rather than a client's release. */
+    void cut_row(SessionMap::iterator it, int64_t keep_blocks, int64_t keep_tokens, bool evicted);
+    /* Takes entry `ix` out of a root's list (the last one moves into its place). Erases the root
+     * when its list empties, so `ri` is invalid after. */
+    void unroot(RootMap::iterator ri, size_t ix);
+    /* Files the row under its last block, or takes it out (the last id moves into its place). */
+    void tip_add(uint64_t id, Session& s);
+    void untip(uint64_t id, const Session& s);
+    RootRow* root_row(const Session& s, uint64_t id);
     /* The body of close(), for a caller that already holds the lock. */
     void reset();
 
@@ -418,11 +475,16 @@ private:
     /* A write-back found the arena full with nothing to drop; no copy is planned until a slot is
      * freed, so ticks do not spin on the queue. */
     bool     wb_stuck_ = false;
-    std::unordered_map<uint64_t, Session> sessions_;
+    SessionMap sessions_;
     /* Sessions by first block. A chain is reachable only from position zero, so once its first
-     * block goes (forget(), or a drop here via drop_rooted) its rows go too; this keeps the table
-     * bounded. Sessions sharing a system prompt share a root, hence a list. */
-    std::unordered_map<BlockHash, std::vector<uint64_t>, BlockHashHash> roots_;
+     * block goes (forget(), or a drop here via drop_rooted) its rows go too. Sessions sharing a
+     * system prompt share a root, hence a list. */
+    RootMap roots_;
+    /* Sessions by last block, for the cut when that block goes (gone()). Rows share a last block
+     * only when cuts left them the same chain (conversations evicted down to the system prompt
+     * they share), hence a list, each row knowing its place in it. */
+    std::unordered_map<BlockHash, std::vector<uint64_t>, BlockHashHash> tips_;
+    std::vector<uint64_t> gone_ids_;     /* gone()'s scratch */
     std::string model_;
     std::function<void(const BlockHash&)> on_drop_;
     Stats    stats_;

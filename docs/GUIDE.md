@@ -1674,7 +1674,12 @@ takes `--api-key` when the server has one. The answer says what went and what st
  "kept":{"tokens":0,"shared":64,"live":0}}
 ```
 
-An unknown label or id is 404; an engine without a prefix cache answers 501. `/sessions` and
+An unknown label or id is 404. A row on `/sessions` is cut back as its end is evicted from the
+cache, and goes with the conversation's first block or when a later turn extends it; a row cut down
+to the blocks it shares with other conversations stays as a stub, and releasing it answers 200.
+Each first block keeps at most 4096 rows, the least recently used going first: beyond that, the
+oldest conversations leave `/sessions` and answer 404 while their blocks are still stored. An
+engine without a prefix cache answers 501. `/sessions` and
 `/stats` count what was released under `released`, `/metrics` as
 `prefix_cache_released_total{what}`.
 
@@ -3846,7 +3851,8 @@ positions on average and accepts 0.56 + 0.42 + 0.32 = 1.30 tokens: 66% accepted 
 
 **Sessions**: one row per stored conversation: how many tokens, which tier it is in, and whether its
 linear half is still reachable. Sizes overlap and cannot be added: two sessions sharing a system
-prompt share its blocks.
+prompt share its blocks. A row shows what is still stored: as the cache gives up a conversation's
+end, the row is cut back with it, and it goes with the conversation's first block.
 
 On a hybrid model, a session with blocks but no reachable snapshot reuses zero tokens, because the
 scheduler clamps reuse to the last linear checkpoint. That verdict is the tab's headline.

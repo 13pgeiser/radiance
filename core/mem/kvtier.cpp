@@ -70,6 +70,7 @@ void IdleTiers::reset() {
     recs_.clear();
     sessions_.clear();
     roots_.clear();
+    tips_.clear();
     host_lru_.clear();
     wb_q_.clear();
     clean_q_.clear();
@@ -222,13 +223,40 @@ IdleTiers::Stats IdleTiers::stats() const {
     return s;
 }
 
-/* A chain whose first block has gone can never be hit (see roots_). Called wherever an entry goes
- * for good: forget(), and the sites here that drop an off-device entry and tell the cache. */
+/* A chain whose first block has gone can never be hit (see roots_). Every row on the list goes, so
+ * each is erased with its tip and the list goes once, rather than one id at a time out of a list
+ * that held thousands of conversations behind one system prompt. */
 void IdleTiers::drop_rooted(const BlockHash& key) {
     auto ro = roots_.find(key);
     if (ro == roots_.end()) return;
-    const std::vector<uint64_t> ids = ro->second;       /* drop_session rewrites the list */
-    for (uint64_t id : ids) drop_session(id);
+    for (const RootRow& rr : ro->second) {
+        auto it = sessions_.find(rr.id);
+        if (it == sessions_.end()) continue;
+        untip(rr.id, it->second);
+        sessions_.erase(it);
+    }
+    roots_.erase(ro);
+}
+
+/* Called wherever an entry goes for good: forget(), and the sites here that drop an off-device
+ * entry and tell the cache. */
+void IdleTiers::gone(const BlockHash& key) {
+    drop_rooted(key);
+    auto ti = tips_.find(key);
+    if (ti == tips_.end()) return;
+    gone_ids_ = ti->second;             /* the cuts below refile the rows */
+    for (uint64_t id : gone_ids_) {
+        auto it = sessions_.find(id);
+        if (it == sessions_.end()) continue;
+        const Session& s = it->second;
+        const int64_t len = (int64_t)s.chain.size();
+        if (len == 0 || s.chain.back() != key) continue;
+        const int64_t keep = len - 1;
+        /* Whole blocks; without the block size (a bare tier in a test) the share of the tokens. */
+        const int64_t toks = cfg_.block_tokens > 0 ? keep * cfg_.block_tokens
+                                                   : s.n_tokens * keep / len;
+        cut_row(it, keep, toks, /*evicted=*/true);
+    }
 }
 
 bool IdleTiers::any_off_device() const {
@@ -249,7 +277,7 @@ void IdleTiers::off_device(const BlockHash* keys, int64_t n, std::vector<char>* 
 
 void IdleTiers::forget(const BlockHash& key) {
     std::lock_guard lk(mu_);
-    drop_rooted(key);
+    gone(key);
     auto it = recs_.find(key);
     if (it == recs_.end()) return;
     Rec& r = it->second;
@@ -542,7 +570,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
             free_host(r);
             recs_.erase(it);
-            drop_rooted(job.key);
+            gone(job.key);
             if (on_drop_) on_drop_(job.key);
             return;
 
@@ -550,7 +578,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             free_host(r);
             ++stats_.host_drops;
             recs_.erase(it);
-            drop_rooted(job.key);
+            gone(job.key);
             if (on_drop_) on_drop_(job.key);
             return;
     }
@@ -559,100 +587,219 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
 /* ------------------------------------------------------------------ the session view */
 
-/* Two chains are the same conversation when one is a prefix of the other: blocks are content
- * addressed, so turn N's chain is turn N-1's plus more. */
-static bool chain_extends(const std::vector<BlockHash>& shorter,
-                          const std::vector<BlockHash>& longer) {
-    if (shorter.size() > longer.size()) return false;
-    for (size_t i = 0; i < shorter.size(); ++i) if (shorter[i] != longer[i]) return false;
-    return true;
+/* The row index. A row is in sessions_, on its root's list at root_ix (its RootRow repeating its
+ * length and last block) and in tips_ under its last block; these keep the three in step. */
+
+void IdleTiers::add_row(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
+                        uint64_t first_seen_ns, uint64_t last_used_ns, std::string label) {
+    Session& s = sessions_[id];
+    s.n_tokens = n_tokens;
+    s.first_seen_ns = first_seen_ns;
+    s.last_used_ns = last_used_ns;
+    s.chain.assign(chain, chain + n);
+    s.label = std::move(label);
+    std::vector<RootRow>& v = roots_[chain[0]];
+    s.root_ix = v.size();
+    v.push_back(RootRow{ id, n, chain[n - 1], last_used_ns });
+    tip_add(id, s);
+}
+
+void IdleTiers::tip_add(uint64_t id, Session& s) {
+    std::vector<uint64_t>& v = tips_[s.chain.back()];
+    s.tip_ix = v.size();
+    v.push_back(id);
+}
+
+IdleTiers::RootRow* IdleTiers::root_row(const Session& s, uint64_t id) {
+    if (s.chain.empty()) return nullptr;
+    auto ri = roots_.find(s.chain[0]);
+    if (ri == roots_.end()) return nullptr;
+    std::vector<RootRow>& v = ri->second;
+    if (s.root_ix < v.size() && v[s.root_ix].id == id) return &v[s.root_ix];
+    for (RootRow& rr : v) if (rr.id == id) return &rr;
+    return nullptr;
+}
+
+void IdleTiers::unroot(RootMap::iterator ri, size_t ix) {
+    std::vector<RootRow>& v = ri->second;
+    if (ix + 1 < v.size()) {
+        v[ix] = v.back();
+        auto moved = sessions_.find(v[ix].id);
+        if (moved != sessions_.end()) moved->second.root_ix = ix;
+    }
+    v.pop_back();
+    if (v.empty()) roots_.erase(ri);
+}
+
+void IdleTiers::untip(uint64_t id, const Session& s) {
+    if (s.chain.empty()) return;
+    auto ti = tips_.find(s.chain.back());
+    if (ti == tips_.end()) return;
+    std::vector<uint64_t>& v = ti->second;
+    size_t ix = s.tip_ix;
+    if (ix >= v.size() || v[ix] != id)
+        for (ix = 0; ix < v.size() && v[ix] != id; ++ix) {}
+    if (ix >= v.size()) return;
+    if (ix + 1 < v.size()) {
+        v[ix] = v.back();
+        auto moved = sessions_.find(v[ix]);
+        if (moved != sessions_.end()) moved->second.tip_ix = ix;
+    }
+    v.pop_back();
+    if (v.empty()) tips_.erase(ti);
+}
+
+void IdleTiers::erase_row(SessionMap::iterator it) {
+    const Session& s = it->second;
+    if (!s.chain.empty()) {
+        auto ri = roots_.find(s.chain[0]);
+        if (ri != roots_.end()) {
+            const std::vector<RootRow>& v = ri->second;
+            size_t ix = s.root_ix;
+            if (ix >= v.size() || v[ix].id != it->first)
+                for (ix = 0; ix < v.size() && v[ix].id != it->first; ++ix) {}
+            if (ix < v.size()) unroot(ri, ix);
+        }
+        untip(it->first, s);
+    }
+    sessions_.erase(it);
+}
+
+void IdleTiers::cut_row(SessionMap::iterator it, int64_t keep_blocks, int64_t keep_tokens,
+                        bool evicted) {
+    if (keep_blocks <= 0) { erase_row(it); return; }
+    Session& s = it->second;
+    if ((int64_t)s.chain.size() <= keep_blocks) return;
+    RootRow* rr = root_row(s, it->first);
+    untip(it->first, s);
+    /* An eviction's cut remembers where the conversation went on; a release's leaves a stub the
+     * next turn may extend however it likes (a compaction keeps the prefix and replaces the
+     * rest). */
+    s.cut_next = evicted ? s.chain[(size_t)keep_blocks] : BlockHash{};
+    s.chain.resize((size_t)keep_blocks);
+    s.n_tokens = keep_tokens;
+    tip_add(it->first, s);
+    if (rr) {
+        rr->len = keep_blocks;
+        rr->tip = s.chain.back();
+    }
 }
 
 void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
                              uint64_t now_ns, const std::string& label) {
-    if (chain.empty()) return;
+    note_session(id, chain.data(), (int64_t)chain.size(), n_tokens, now_ns, label);
+}
+
+void IdleTiers::note_session(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
+                             uint64_t now_ns, const std::string& label, bool tip_new) {
+    if (!chain || n <= 0) return;
     std::lock_guard lk(mu_);
 
     /* A session is a leaf of the prefix trie. Each turn arrives under a new request id, so the
-     * candidates are the sessions sharing this root (a handful at most):
+     * candidates are the sessions sharing this root:
      *
      *   - a chain this one extends is no longer a leaf and is absorbed;
      *   - a chain that extends this one means this is not a leaf either (a preempted request
      *     republishing shorter). Several conversations may extend it, so the most recent one is
-     *     touched and no row is added. */
+     *     touched and no row is added.
+     *
+     * Either test is one compare of chained hashes (see the declaration), read off the root's
+     * list for the first. */
     uint64_t first_seen = 0;
     /* A label persists across later turns that send none. */
     std::string kept_label = label;
     bool absorbed = false;
-    std::vector<uint64_t>& at_root = roots_[chain[0]];
-    for (size_t i = 0; i < at_root.size();) {
-        auto it = sessions_.find(at_root[i]);
-        if (it == sessions_.end()) { at_root.erase(at_root.begin() + (long)i); continue; }
-        if (!chain_extends(it->second.chain, chain)) { ++i; continue; }
-        if (first_seen == 0 || it->second.first_seen_ns < first_seen)
-            first_seen = it->second.first_seen_ns;
-        if (kept_label.empty()) kept_label = it->second.label;
-        sessions_.erase(it);
-        at_root.erase(at_root.begin() + (long)i);
-        absorbed = true;
+    auto take = [&](const Session& s) {
+        if (first_seen == 0 || s.first_seen_ns < first_seen) first_seen = s.first_seen_ns;
+        if (kept_label.empty()) kept_label = s.label;
+    };
+    auto ri = roots_.find(chain[0]);
+    for (size_t i = 0; ri != roots_.end() && i < ri->second.size();) {
+        const RootRow rr = ri->second[i];
+        if (rr.len <= 0 || rr.len > n || chain[rr.len - 1] != rr.tip) { ++i; continue; }
+        auto it = sessions_.find(rr.id);
+        if (it == sessions_.end()) {
+            unroot(ri, i);                 /* a stale entry; cannot happen, costs nothing */
+        } else {
+            /* A row eviction cut back is this conversation only if the chain goes on where the
+             * cut was; otherwise it is another conversation over the prefix they share. */
+            const Session& r = it->second;
+            if (!r.cut_next.valid() || (rr.len < n && chain[rr.len] == r.cut_next)) take(r);
+            erase_row(it);                 /* entry i now holds what was the last */
+            absorbed = true;
+        }
+        ri = roots_.find(chain[0]);        /* the list may have gone with its last row */
     }
 
-    if (!absorbed) {
+    if (!absorbed && !tip_new && ri != roots_.end()) {
         Session* newest = nullptr;
-        for (uint64_t sid : at_root) {
-            auto it = sessions_.find(sid);
-            if (it == sessions_.end() || !chain_extends(chain, it->second.chain)) continue;
-            if (!newest || it->second.last_used_ns > newest->last_used_ns) newest = &it->second;
+        RootRow* newest_rr = nullptr;
+        for (RootRow& rr : ri->second) {
+            /* A row as long as this chain extends it only by being it, and was absorbed above. */
+            if (rr.len <= n) continue;
+            auto it = sessions_.find(rr.id);
+            if (it == sessions_.end() || (int64_t)it->second.chain.size() < n ||
+                it->second.chain[(size_t)n - 1] != chain[n - 1])
+                continue;
+            if (!newest || it->second.last_used_ns > newest->last_used_ns) {
+                newest = &it->second;
+                newest_rr = &rr;
+            }
         }
         if (newest) {
             newest->last_used_ns = now_ns;
+            newest_rr->last_used_ns = now_ns;
             if (!label.empty()) newest->label = label;
             return;
         }
     }
 
-    Session& s = sessions_[id];
-    s.last_used_ns = now_ns;
-    s.n_tokens = n_tokens;
-    s.first_seen_ns = first_seen ? first_seen : now_ns;
-    s.chain = chain;
-    s.label = std::move(kept_label);
-    at_root.push_back(id);
-}
+    /* A row this request published before (a request publishes once; a test may twice) is this
+     * one's earlier self: replaced, keeping its start and label. Left beside the new one, its
+     * root's list would name the id twice, and a drop of its old root would take the new row. */
+    auto mine = sessions_.find(id);
+    if (mine != sessions_.end()) {
+        take(mine->second);
+        erase_row(mine);
+    }
+    add_row(id, chain, n, n_tokens, first_seen ? first_seen : now_ns, now_ns,
+            std::move(kept_label));
 
-void IdleTiers::note_session(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
-                             uint64_t now_ns, const std::string& label) {
-    if (!chain || n <= 0) return;
-    note_session(id, std::vector<BlockHash>(chain, chain + n), n_tokens, now_ns, label);
-}
-
-void IdleTiers::drop_session(uint64_t id) {
-    auto it = sessions_.find(id);
-    if (it == sessions_.end()) return;
-    if (!it->second.chain.empty()) {
-        auto ri = roots_.find(it->second.chain[0]);
-        if (ri != roots_.end()) {
-            std::vector<uint64_t>& v = ri->second;
-            v.erase(std::remove(v.begin(), v.end(), id), v.end());
-            if (v.empty()) roots_.erase(ri);
+    /* The root's bound: the least recently used other row goes, chosen off the root's list. */
+    ri = roots_.find(chain[0]);
+    if (ri != roots_.end() && ri->second.size() > kSessionRowsPerRoot) {
+        const RootRow* victim = nullptr;
+        for (const RootRow& rr : ri->second) {
+            if (rr.id == id) continue;
+            if (!victim || rr.last_used_ns < victim->last_used_ns) victim = &rr;
+        }
+        if (victim) {
+            auto it = sessions_.find(victim->id);
+            if (it != sessions_.end()) erase_row(it);
+            else unroot(ri, (size_t)(victim - ri->second.data()));   /* stale, as above */
         }
     }
-    sessions_.erase(it);
 }
 
 void IdleTiers::find_sessions(const std::string& label, uint64_t id,
                               std::vector<SessionChain>* out) const {
     out->clear();
     std::lock_guard lk(mu_);
-    for (const auto& kv : sessions_) {
-        const bool hit = id != 0 ? kv.first == id : (!label.empty() && kv.second.label == label);
-        if (!hit) continue;
+    auto put = [&](uint64_t sid, const Session& s) {
         SessionChain c;
-        c.id = kv.first;
-        c.label = kv.second.label;
-        c.chain = kv.second.chain;
+        c.id = sid;
+        c.label = s.label;
+        c.chain = s.chain;
         out->push_back(std::move(c));
+    };
+    if (id != 0) {
+        auto it = sessions_.find(id);
+        if (it != sessions_.end()) put(it->first, it->second);
+        return;
     }
+    if (label.empty()) return;
+    for (const auto& kv : sessions_)
+        if (kv.second.label == label) put(kv.first, kv.second);
 }
 
 int64_t IdleTiers::shared_prefix_blocks(const std::vector<BlockHash>& chain,
@@ -662,27 +809,33 @@ int64_t IdleTiers::shared_prefix_blocks(const std::vector<BlockHash>& chain,
     auto ro = roots_.find(chain[0]);
     if (ro == roots_.end()) return 0;
     int64_t most = 0;
-    for (uint64_t sid : ro->second) {
-        if (std::find(except.begin(), except.end(), sid) != except.end()) continue;
-        auto it = sessions_.find(sid);
+    for (const RootRow& rr : ro->second) {
+        if (std::find(except.begin(), except.end(), rr.id) != except.end()) continue;
+        auto it = sessions_.find(rr.id);
         if (it == sessions_.end()) continue;
         const std::vector<BlockHash>& other = it->second.chain;
-        size_t n = 0;
-        while (n < chain.size() && n < other.size() && chain[n] == other[n]) ++n;
-        if ((int64_t)n > most) most = (int64_t)n;
+        /* The common prefix by bisection: chained hashes agree at a block exactly when the
+         * prefixes up to it do, so agreement is monotone along the chain. `lo` blocks agree. */
+        size_t lo = 0, hi = std::min(chain.size(), other.size());
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo + 1) / 2;
+            if (chain[mid - 1] == other[mid - 1]) lo = mid;
+            else hi = mid - 1;
+        }
+        if ((int64_t)lo > most) most = (int64_t)lo;
     }
     return most;
 }
 
 void IdleTiers::cut_session(uint64_t id, int64_t keep_blocks, int64_t keep_tokens) {
     std::lock_guard lk(mu_);
-    if (keep_blocks <= 0) { drop_session(id); return; }
     auto it = sessions_.find(id);
     if (it == sessions_.end()) return;
-    Session& s = it->second;
-    if ((int64_t)s.chain.size() <= keep_blocks) return;
-    s.chain.resize((size_t)keep_blocks);
-    s.n_tokens = keep_tokens;
+    if (keep_blocks <= 0) { erase_row(it); return; }
+    cut_row(it, keep_blocks, keep_tokens, /*evicted=*/false);
+    /* What the release left is a stub, whatever cut it on the way (the release's own forgets cut
+     * it as eviction would): the client chose it, and the next turn may extend it as it likes. */
+    it->second.cut_next = BlockHash{};
 }
 
 std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
@@ -695,36 +848,51 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
     /* Records per slice: a few microseconds of hash lookups, the longest an engine thread waits. */
     constexpr size_t kSliceRecords = 64;
 
-    std::vector<SessionInfo> out;
-    {
+    /* The rows' ids first, a slice of buckets at a time, so a table of thousands of rows never
+     * holds the lock for its whole length. A row erased after its bucket was read is left out
+     * below; one added behind the walk is missed, as it would be had it come a moment later. A
+     * rehash between slices moves rows between buckets, so the walk then starts over: a growing
+     * table rehashes a logarithmic number of times. */
+    std::vector<uint64_t> ids;
+    std::string model;
+    for (size_t nb = 0, b = 0;;) {
         Slice lk(mu_);
-        out.reserve(sessions_.size());
-        for (const auto& kv : sessions_) {
-            SessionInfo si;
-            si.id = kv.first;
-            si.model = model_;
-            si.n_tokens = kv.second.n_tokens;
-            si.first_seen_ns = kv.second.first_seen_ns;
-            si.label = kv.second.label;
-            si.last_used_ns = kv.second.last_used_ns;
-            si.bytes = (int64_t)kv.second.chain.size() * cfg_.entry_bytes;
-            out.push_back(std::move(si));
+        if (nb != sessions_.bucket_count()) {
+            nb = sessions_.bucket_count();
+            b = 0;
+            ids.clear();
+            ids.reserve(sessions_.size());
+            model = model_;
         }
+        for (size_t visited = 0; b < nb && visited < kSliceRecords; ++b, ++visited)
+            for (auto it = sessions_.begin(b); it != sessions_.end(b); ++it, ++visited)
+                ids.push_back(it->first);
+        if (b >= nb) break;
     }
+    std::vector<SessionInfo> out(ids.size());
+    for (size_t k = 0; k < ids.size(); ++k) out[k].id = ids[k];
     /* Distinct snapshots reached by the walk, for Occupancy. The store itself is the engine's and
      * is not read from this thread. One per checkpoint interval, so the set stays small. */
     std::unordered_set<BlockHash, BlockHashHash> host_snaps;
     size_t kept = 0;
     for (size_t k = 0; k < out.size(); ++k) {
         SessionInfo& si = out[k];
+        si.model = model;
         /* The histogram is computed, never stored, since blocks move a few at a time. The session
-         * is looked up again each slice: in between it may have been absorbed or dropped, and a
-         * row that is gone is left out. */
-        bool gone = false;
+         * is looked up again each slice: in between it may have been absorbed, cut or dropped,
+         * and a row that is gone is left out. Its own fields are read in its first slice. */
+        bool vanished = false;
         for (size_t at = 0;;) {
             Slice lk(mu_);
             const auto it = sessions_.find(si.id);
-            if (it == sessions_.end()) { gone = true; break; }
+            if (it == sessions_.end()) { vanished = true; break; }
+            if (at == 0) {
+                si.n_tokens = it->second.n_tokens;
+                si.first_seen_ns = it->second.first_seen_ns;
+                si.label = it->second.label;
+                si.last_used_ns = it->second.last_used_ns;
+                si.bytes = (int64_t)it->second.chain.size() * cfg_.entry_bytes;
+            }
             const std::vector<BlockHash>& chain = it->second.chain;
             const size_t end = std::min(chain.size(), at + kSliceRecords);
             for (; at < end; ++at) {
@@ -746,7 +914,7 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
             }
             if (at >= chain.size()) break;
         }
-        if (gone) continue;
+        if (vanished) continue;
         si.snap_bytes = si.snapshots * cfg_.ckpt_bytes;
         if (kept != k) out[kept] = std::move(si);
         ++kept;

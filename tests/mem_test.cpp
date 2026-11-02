@@ -3978,6 +3978,18 @@ static IdleTiers::Config tier_config(int64_t host_bytes, int64_t entry) {
     return c;
 }
 static BlockHash bh(uint64_t n) { return BlockHash{n, n * 0x9e3779b97f4a7c15ull + 1}; }
+/* A key spread as a real chain's is. bh's two words differ in a few low bits, so BlockHashHash
+ * puts its keys in a handful of buckets: fine for a few, but a table of thousands becomes a list.
+ * The cases that fill the session table use these. */
+static BlockHash rh(uint64_t n) {
+    auto mix = [](uint64_t x) {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    };
+    return BlockHash{ mix(n), mix(n ^ 0x5bd1e995ull) };
+}
 static const uint64_t SEC = 1000000000ull;
 
 /* Plans every waiting copy and reports each as landed, as the engine does. */
@@ -4361,6 +4373,337 @@ TEST(the_session_view_says_what_a_return_reuses_and_what_is_off_the_card) {
         if (r.id == 2) CHECK_EQ(r.resume_tokens, 48);
         if (r.id == 1) CHECK_EQ(r.resume_tokens, 16);
     }
+}
+
+/* The session table describes what is stored. A row whose last block leaves the cache for good is
+ * cut back to the block before it, as eviction takes a conversation from its end inwards, and goes
+ * with its first block. Before, a row kept every block it ever named until its first block went,
+ * which a shared system prompt never does while traffic continues. */
+TEST(a_session_row_is_cut_back_as_its_end_leaves_the_cache) {
+    IdleTiers t;
+    IdleTiers::Config c = tier_config(0, 1024);
+    c.block_tokens = 16;
+    CHECK_OK(t.configure(c));
+    t.note_session(1, {bh(1), bh(2), bh(3)}, 48, 0, "chat-1");
+    t.forget(bh(3));
+    std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].n_tokens, 32);
+    CHECK_EQ(s[0].bytes, 2 * 1024);
+    CHECK(s[0].label == "chat-1");
+    t.forget(bh(2));
+    s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].n_tokens, 16);
+    t.forget(bh(1));
+    CHECK_EQ(t.sessions().size(), 0u);
+}
+
+/* What is left of a cut row is a prefix the conversation's next turn extends: the client sends
+ * the history back, so that turn re-publishes the evicted block under its old hash, absorbs the
+ * row and keeps its start and label. A conversation stays one row. */
+TEST(a_cut_row_is_absorbed_by_the_turn_that_extends_what_is_left) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    t.note_session(1, {bh(1), bh(2), bh(3)}, 48, 1 * SEC, "chat-1");
+    t.forget(bh(3));
+    t.note_session(2, {bh(1), bh(2), bh(3), bh(9)}, 64, 5 * SEC);   /* the next turn, unlabelled */
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 2u);
+    CHECK(s[0].label == "chat-1");
+    CHECK_EQ(s[0].first_seen_ns, 1 * SEC);
+    CHECK_EQ(s[0].n_tokens, 64);
+}
+
+/* A row cut back to what it shares with others (here the system prompt, two blocks) is often
+ * absorbed by another conversation over that prefix. That one takes nothing of it: a label taken
+ * along would let the first client's DELETE /sessions/<label> release the second one's turns. */
+TEST(a_row_cut_to_a_shared_prefix_gives_another_conversation_nothing) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    t.note_session(1, {bh(1), bh(2), bh(10), bh(11)}, 64, 1 * SEC, "alice");
+    t.forget(bh(11));
+    t.forget(bh(10));                                    /* alice's own blocks are gone */
+    t.note_session(2, {bh(1), bh(2), bh(20)}, 48, 5 * SEC);         /* bob's, unlabelled */
+    std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 2u);
+    CHECK(s[0].label.empty());
+    CHECK_EQ(s[0].first_seen_ns, 5 * SEC);
+    std::vector<IdleTiers::SessionChain> rows;
+    t.find_sessions("alice", 0, &rows);
+    CHECK(rows.empty());
+}
+
+/* A release that keeps a prefix (a client that compacted the rest) leaves a stub the client's next
+ * turn extends with whatever replaced the rest: that turn keeps the label, eviction or not. */
+TEST(a_released_stub_is_extended_by_the_clients_next_turn_with_its_label) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    t.note_session(1, {bh(1), bh(2), bh(3), bh(4)}, 64, 1 * SEC, "alice");
+    t.forget(bh(4));                       /* the release's own forgets, tip inwards */
+    t.forget(bh(3));
+    t.cut_session(1, 2, 32);
+    t.note_session(2, {bh(1), bh(2), bh(30)}, 48, 5 * SEC);
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 2u);
+    CHECK(s[0].label == "alice");
+    CHECK_EQ(s[0].first_seen_ns, 1 * SEC);
+}
+
+/* Conversations evicted down to the system prompt they share leave rows with one chain; the next
+ * publish over that prompt absorbs them all, each taken off the index in constant time. */
+TEST(rows_cut_to_one_shared_prefix_are_absorbed_together) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    for (uint64_t i = 0; i < 500; ++i)
+        t.note_session(1 + i, {rh(1), rh(2), rh(1000 + i)}, 48, 1 + i);
+    for (uint64_t i = 0; i < 500; ++i) t.forget(rh(1000 + i));
+    CHECK_EQ(t.sessions().size(), 500u);
+    t.note_session(9000, {rh(1), rh(2), rh(7)}, 48, 9000 * SEC);
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 9000u);
+    t.forget(rh(7));
+    t.forget(rh(2));
+    REQUIRE_EQ(t.sessions().size(), 1u);
+    CHECK_EQ(t.sessions()[0].n_tokens, 16);
+}
+
+/* A thinking model's next turn drops the reasoning, so it never extends the row the last turn
+ * published and every turn left a row behind, each naming the whole conversation so far. Now a
+ * row lasts while its tail is stored: once the tails age out, what is left of each is a prefix of
+ * the conversation, and its next turn absorbs them all. It went on with the answer, not with the
+ * reasoning that was cut, so it takes nothing of them, as before it never absorbed them. */
+TEST(turns_that_drop_their_reasoning_leave_rows_only_while_it_is_stored) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    std::vector<BlockHash> prompt = {rh(1)};
+    for (uint64_t k = 0; k < 50; ++k) {
+        std::vector<BlockHash> chain = prompt;
+        chain.push_back(rh(1000 + k));                 /* this turn's reasoning */
+        t.note_session(100 + k, chain, (int64_t)chain.size() * 16, (k + 1) * SEC);
+        prompt.push_back(rh(2 + k));                   /* the next prompt: the answer alone */
+    }
+    CHECK_EQ(t.sessions().size(), 50u);                /* every tail still stored */
+    for (uint64_t k = 0; k < 50; ++k) t.forget(rh(1000 + k));
+    std::vector<BlockHash> next = prompt;
+    next.push_back(rh(5000));
+    t.note_session(200, next, (int64_t)next.size() * 16, 60 * SEC);
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 200u);
+    CHECK_EQ(s[0].first_seen_ns, 60 * SEC);
+}
+
+/* Rows a forgotten-out-of-order chain leaves behind are bounded per first block: past
+ * kSessionRowsPerRoot the least recently used goes. */
+TEST(a_first_block_keeps_at_most_its_bound_of_rows) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    const uint64_t n = IdleTiers::kSessionRowsPerRoot + 8;
+    for (uint64_t i = 1; i <= n; ++i) t.note_session(i, {rh(1), rh(10000 + i)}, 32, i * SEC);
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    CHECK_EQ(s.size(), IdleTiers::kSessionRowsPerRoot);
+    std::set<uint64_t> ids;
+    for (const IdleTiers::SessionInfo& r : s) ids.insert(r.id);
+    for (uint64_t i = 1; i <= 8; ++i) CHECK(!ids.count(i));
+    CHECK(ids.count(9));
+    CHECK(ids.count(n));
+}
+
+/* A request that publishes again under another first block keeps one row, filed under the root
+ * it has now; the old root's drop no longer takes it. */
+TEST(a_request_published_twice_keeps_one_row_under_its_last_root) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    t.note_session(1, {bh(1), bh(2)}, 32, 1 * SEC, "chat-1");
+    t.note_session(1, {bh(7), bh(8)}, 32, 2 * SEC);
+    REQUIRE_EQ(t.sessions().size(), 1u);
+    t.forget(bh(1));
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 1u);
+    CHECK(s[0].label == "chat-1");
+    t.forget(bh(7));
+    CHECK_EQ(t.sessions().size(), 0u);
+}
+
+/* A system prompt's first block going takes every row under it in one pass, with each row's index
+ * entries: the same chains published again are new rows and are cut as usual. */
+TEST(a_first_block_going_takes_every_row_under_it) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    for (uint64_t i = 0; i < 1000; ++i)
+        t.note_session(1 + i, {rh(1), rh(100 + i), rh(5000 + i)}, 48, i * SEC);
+    t.note_session(5000, {rh(2), rh(3)}, 32, 0);         /* another root, untouched */
+    CHECK_EQ(t.sessions().size(), 1001u);
+    t.forget(rh(1));
+    std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 5000u);
+    t.note_session(9000, {rh(1), rh(100), rh(5000)}, 48, 2000 * SEC);
+    t.forget(rh(5000));
+    s = t.sessions();
+    REQUIRE_EQ(s.size(), 2u);
+    for (const IdleTiers::SessionInfo& r : s)
+        if (r.id == 9000) CHECK_EQ(r.n_tokens, 32);
+}
+
+/* A publish tests each row under its first block in one compare, of the row's last block against
+ * the chain at the row's length, where it walked the prefix the rows share, block by block up to
+ * where each parts, twice. So 100 publishes onto 3500 rows cost about the same behind a 500-block
+ * shared prefix as behind a 50-block one, where they cost about ten times as much. What still
+ * grows with the prefix is the new row's own copy of its chain, small beside the scan of 3500
+ * rows. The prefixes are timed alternately, best of five. */
+TEST(perf_a_publish_costs_no_more_behind_a_longer_shared_prefix) {
+    const uint64_t rows = 3500;          /* with the publishes, under kSessionRowsPerRoot */
+    auto timed = [&](int64_t shared) {
+        std::vector<BlockHash> head;
+        for (int64_t i = 0; i < shared; ++i) head.push_back(rh(1 + (uint64_t)i));
+        auto chain = [&](uint64_t tip) {
+            std::vector<BlockHash> c = head;
+            c.push_back(rh(tip));
+            return c;
+        };
+        std::vector<std::vector<BlockHash>> pubs;
+        for (uint64_t k = 0; k < 100; ++k) pubs.push_back(chain(5000000 + k));
+        IdleTiers t;
+        CHECK_OK(t.configure(tier_config(0, 1024)));
+        for (uint64_t i = 0; i < rows; ++i)
+            t.note_session(1 + i, chain(1000000 + i), (shared + 1) * 16, 1 + i);
+        const uint64_t t0 = rad_mono_ns();
+        for (size_t k = 0; k < pubs.size(); ++k)
+            t.note_session(100000 + k, pubs[k], (shared + 1) * 16, 100000 + k);
+        const double dt = (double)(rad_mono_ns() - t0);
+        CHECK_EQ(t.sessions().size(), rows + pubs.size());
+        return dt;
+    };
+    double short_head = 1e30, long_head = 1e30;
+    for (int rep = 0; rep < 5; ++rep) {
+        short_head = std::min(short_head, timed(50));
+        long_head = std::min(long_head, timed(500));
+    }
+    const double ratio = long_head / short_head;
+    fprintf(stderr, "    100 publishes onto %llu rows behind 50 / 500 shared blocks: %.3f / %.3f "
+            "ms (x%.2f)\n", (unsigned long long)rows, short_head * 1e-6, long_head * 1e-6, ratio);
+    CHECK(ratio < 4.0);
+}
+
+/* A first block's drop takes its rows and their list in one pass: eight times the rows cost about
+ * eight times the time (a little more as they outgrow a cache level), where erasing each id from
+ * the root's list in turn cost sixty-four. Timed alternately, best of five. */
+TEST(perf_a_first_block_going_costs_its_rows_not_their_square) {
+    auto timed = [&](uint64_t rows) {
+        IdleTiers t;
+        CHECK_OK(t.configure(tier_config(0, 1024)));
+        for (uint64_t i = 0; i < rows; ++i) t.note_session(1 + i, {rh(1), rh(100 + i)}, 32, i);
+        const uint64_t t0 = rad_mono_ns();
+        t.forget(rh(1));
+        const double dt = (double)(rad_mono_ns() - t0);
+        CHECK_EQ(t.sessions().size(), 0u);
+        return dt;
+    };
+    double a = 1e30, c = 1e30;
+    for (int rep = 0; rep < 5; ++rep) {
+        a = std::min(a, timed(400));
+        c = std::min(c, timed(3200));
+    }
+    const double ratio = c / a;
+    fprintf(stderr, "    a first block over 400 / 3200 rows goes in %.3f / %.3f ms (x%.2f)\n",
+            a * 1e-6, c * 1e-6, ratio);
+    CHECK(ratio < 25.0);
+}
+
+/* The view reads the rows' ids a slice of buckets at a time; a table far larger than one slice
+ * still comes back whole. */
+TEST(the_session_view_lists_every_row_of_a_large_table) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    for (uint64_t i = 0; i < 3000; ++i)
+        t.note_session(1 + i, {rh(1 + i % 7), rh(100000 + i)}, 32, i * SEC);
+    const std::vector<IdleTiers::SessionInfo> s = t.sessions();
+    CHECK_EQ(s.size(), 3000u);
+    std::set<uint64_t> ids;
+    for (const IdleTiers::SessionInfo& r : s) ids.insert(r.id);
+    CHECK_EQ(ids.size(), 3000u);
+    CHECK_EQ(s.front().last_used_ns, 2999 * SEC);        /* newest first */
+}
+
+/* The blocks two rows share are their common prefix, found by bisection over the chained hashes. */
+TEST(the_blocks_a_row_shares_are_its_common_prefix_with_another) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    const std::vector<BlockHash> mine = {bh(1), bh(2), bh(3), bh(4), bh(5)};
+    t.note_session(1, mine, 80, 0);
+    t.note_session(2, {bh(1), bh(2), bh(3), bh(40), bh(50)}, 80, 0);
+    t.note_session(3, {bh(1), bh(60)}, 32, 0);
+    CHECK_EQ(t.shared_prefix_blocks(mine, {1}), 3);
+    CHECK_EQ(t.shared_prefix_blocks(mine, {1, 2}), 1);
+    CHECK_EQ(t.shared_prefix_blocks(mine, {1, 2, 3}), 0);
+    CHECK_EQ(t.shared_prefix_blocks({bh(1), bh(2)}, {}), 2);
+    CHECK_EQ(t.shared_prefix_blocks(mine, {}), 5);
+}
+
+/* A chain republished shorter (a preempted request) touches the row that extends it instead of
+ * adding one, and that row is then the most recently used: the root's bound lets the next oldest
+ * go. The bound reads each row's last use off the root's list, so the touch has to reach it. */
+TEST(a_row_a_shorter_republish_touched_outlasts_older_ones_at_the_roots_bound) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(0, 1024)));
+    const uint64_t n = IdleTiers::kSessionRowsPerRoot;
+    for (uint64_t i = 1; i <= n; ++i)
+        t.note_session(i, {rh(1), rh(10000 + i), rh(20000 + i)}, 48, i * SEC);
+    t.note_session(9000, {rh(1), rh(10001)}, 32, (n + 1) * SEC);     /* row 1's prefix */
+    REQUIRE_EQ(t.sessions().size(), n);
+    t.note_session(n + 1, {rh(1), rh(10000 + n + 1)}, 32, (n + 2) * SEC);
+    std::set<uint64_t> ids;
+    for (const IdleTiers::SessionInfo& r : t.sessions()) ids.insert(r.id);
+    CHECK_EQ(ids.size(), n);
+    CHECK(ids.count(1));
+    CHECK(!ids.count(2));
+    CHECK(ids.count(n + 1));
+}
+
+/* A new conversation behind a system prompt thousands of stored ones share reads none of their
+ * rows: its last block is new, so none can extend it. Timed against the same publishes onto as
+ * many rows shorter than the new chains, which a search for an extending row passes by length
+ * alone; the search read every longer row's chain (printed beside, not asserted). Alternately,
+ * best of five. */
+TEST(perf_a_new_conversations_publish_reads_no_stored_row) {
+    const uint64_t rows = 3900;          /* with the publishes, under kSessionRowsPerRoot */
+    auto timed = [&](bool longer, bool tip_new) {
+        IdleTiers t;
+        CHECK_OK(t.configure(tier_config(0, 1024)));
+        for (uint64_t i = 0; i < rows; ++i) {
+            std::vector<BlockHash> c = {rh(1), rh(2), rh(1000000 + i)};
+            if (longer) { c.push_back(rh(2000000 + i)); c.push_back(rh(3000000 + i)); }
+            t.note_session(1 + i, c, (int64_t)c.size() * 16, 1 + i);
+        }
+        std::vector<std::vector<BlockHash>> pubs;
+        for (uint64_t k = 0; k < 100; ++k)
+            pubs.push_back({rh(1), rh(2), rh(5000000 + k), rh(6000000 + k)});
+        const uint64_t t0 = rad_mono_ns();
+        for (size_t k = 0; k < pubs.size(); ++k)
+            t.note_session(100000 + k, pubs[k].data(), (int64_t)pubs[k].size(), 64, 100000 + k,
+                           std::string(), tip_new);
+        const double dt = (double)(rad_mono_ns() - t0);
+        CHECK_EQ(t.sessions().size(), rows + pubs.size());
+        return dt;
+    };
+    double shorter = 1e30, longer = 1e30, searched = 1e30;
+    for (int rep = 0; rep < 5; ++rep) {
+        shorter = std::min(shorter, timed(false, true));
+        longer = std::min(longer, timed(true, true));
+        searched = std::min(searched, timed(true, false));
+    }
+    const double ratio = longer / shorter;
+    fprintf(stderr, "    100 new conversations onto %llu shorter / longer rows: %.3f / %.3f ms "
+            "(x%.2f); searching the longer ones: %.3f ms (x%.1f)\n", (unsigned long long)rows,
+            shorter * 1e-6, longer * 1e-6, ratio, searched * 1e-6, searched / shorter);
+    CHECK(ratio < 2.0);
 }
 
 /* restorable_from answers "nothing off the card" without walking a prompt's chain when the host
@@ -4757,6 +5100,27 @@ TEST(dropping_a_clean_entry_gives_its_vram_back_and_keeps_it_restorable) {
     CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 0);
     CHECK_EQ(x.f.pc.restorable_from(prompt, {}).size(), 20u);
     CHECK_EQ(x.f.pc.drop_clean(), 0);               /* nothing left to drop */
+}
+
+/* A publish whose last block the cache did not hold before is a new leaf: nothing stored can
+ * extend it. One that ends on a block already stored is a prefix of what extends it, and the
+ * table still finds that row instead of adding a second. */
+TEST(a_publish_ending_on_a_stored_block_still_finds_the_row_that_extends_it) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto a = tok_run(7600, 336);
+    publish_turn(x.f, 1, a, "chat-1");
+    publish_turn(x.f, 2, std::vector<int32_t>(a.begin(), a.begin() + 192), "");
+    std::vector<IdleTiers::SessionInfo> s = x.t.sessions();
+    REQUIRE_EQ(s.size(), 1u);
+    CHECK_EQ(s[0].id, 1u);
+    CHECK_EQ(s[0].n_tokens, 336);
+    std::vector<int32_t> c(a.begin(), a.begin() + 64);
+    const auto own = tok_run(30000, 64);
+    c.insert(c.end(), own.begin(), own.end());
+    publish_turn(x.f, 3, c, "");                     /* parts from a after four blocks */
+    s = x.t.sessions();
+    CHECK_EQ(s.size(), 2u);
 }
 
 TEST(a_recomputed_shared_prefix_keeps_its_original_host_copy_and_snapshot) {
