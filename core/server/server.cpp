@@ -203,7 +203,7 @@ void Server::register_routes() {
     router_.post("/v1/messages",         [this](const HttpRequest& q) { return handle_messages(q); });
     router_.post("/v1/messages/count_tokens", [this](const HttpRequest& q) {
         return count_tokens(q,
-                            [](const std::string& b, const OaiLimits& l, std::string* c,
+                            [](const std::string& b, const OaiLimits& l, json* c,
                                std::string* lb, ApiError* e) {
                                 return anthropic_to_chat(b, l, c, lb, e);
                             },
@@ -214,7 +214,7 @@ void Server::register_routes() {
     router_.post("/responses",           [this](const HttpRequest& q) { return handle_responses(q); });
     auto responses_tokens = [this](const HttpRequest& q) {
         return count_tokens(q,
-                            [](const std::string& b, const OaiLimits& l, std::string* c,
+                            [](const std::string& b, const OaiLimits& l, json* c,
                                std::string* ec, ApiError* e) {
                                 return responses_to_chat(b, l, c, ec, e);
                             },
@@ -1518,12 +1518,17 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
         return error_response(err_not_implemented("rendering a chat requires a chat template; "
                                                   "this model was loaded without one"),
                               req.peer, shape);
-    std::string chat;
     ApiError err;
     OaiRequest r;
-    if ((to_chat && to_chat(req.body, lim_, &chat, nullptr, &err) < 0) ||
-        parse_chat_request(to_chat ? chat : req.body, odeps_, lim_, &r, &err) < 0)
-        return error_response(err, req.peer, shape);
+    int st;
+    if (to_chat) {
+        json chat;
+        st = to_chat(req.body, lim_, &chat, nullptr, &err);
+        if (st >= 0) st = parse_chat_object(std::move(chat), odeps_, lim_, &r, &err);
+    } else {
+        st = parse_chat_request(req.body, odeps_, lim_, &r, &err);
+    }
+    if (st < 0) return error_response(err, req.peer, shape);
     json o;
     if (object) o["object"] = object;
     o["input_tokens"] = r.prompts.empty() ? 0 : (int64_t)r.prompts[0].tokens.size();
@@ -1537,13 +1542,16 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
 HttpResponse Server::handle_messages(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer, ApiShape::Anthropic)) return *no;
     if (auto no = refuse_full(req.peer, ApiShape::Anthropic)) return *no;
-    std::string chat, label;
+    json chat;
+    std::string label;
     bool cm = false;
     ApiError err;
     OaiRequest r;
     burst::ParseSlot slot(req.body.size());
+    /* The translated request goes to the chat parser as the object it is: serialised and parsed
+     * again it cost an agent's turn milliseconds of the time to its first token. */
     if (anthropic_to_chat(req.body, lim_, &chat, &label, &err, &cm) < 0 ||
-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
+        parse_chat_object(std::move(chat), odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer, ApiShape::Anthropic);
     slot.release();
     r.shape = ApiShape::Anthropic;
@@ -1728,13 +1736,14 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
 HttpResponse Server::handle_responses(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
     if (auto no = refuse_full(req.peer)) return *no;
-    std::string chat, echo;
+    json chat;
+    std::string echo;
     ApiError err;
     OaiRequest r;
     std::map<std::string, std::pair<std::string, std::string>> ns;
     burst::ParseSlot slot(req.body.size());
     if (responses_to_chat(req.body, lim_, &chat, &echo, &err, &ns) < 0 ||
-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
+        parse_chat_object(std::move(chat), odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
     slot.release();
     r.shape = ApiShape::Responses;

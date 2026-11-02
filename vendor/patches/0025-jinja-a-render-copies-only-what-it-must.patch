@@ -1,0 +1,173 @@
+diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
+index 5a089d3..4e0d490 100644
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -82,7 +82,9 @@ value statement::execute(context & ctx) {
+ 
+ value identifier::execute_impl(context & ctx) {
+     auto it = ctx.get_val(val);
+-    auto builtins = global_builtins();
++    // RADIANCE: bound, not copied: `auto` copied the whole table of global functions on every
++    // variable the template read (patches/0025).
++    const auto & builtins = global_builtins();
+     if (!it->is_undefined()) {
+         if (ctx.is_get_stats) {
+             value_t::stats_t::mark_used(it);
+@@ -299,7 +301,9 @@ static value try_builtin_func(context & ctx, const std::string & name, value & i
+         value_t::stats_t::mark_used(input);
+         input->stats.ops.insert(name);
+     }
+-    auto builtins = input->get_builtins();
++    // RADIANCE: bound, not copied: every attribute and filter looked up copied the type's table
++    // (patches/0025).
++    const auto & builtins = input->get_builtins();
+     auto it = builtins.find(name);
+     if (it != builtins.end()) {
+         JJ_DEBUG("Binding built-in '%s'", name.c_str());
+@@ -521,8 +525,6 @@ value for_statement::execute_impl(context & ctx) {
+ 
+     std::vector<value> filtered_items;
+     for (size_t i = 0; i < items.size(); ++i) {
+-        context loop_scope(scope);
+-
+         value current = items[i];
+ 
+         std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
+@@ -568,6 +570,9 @@ value for_statement::execute_impl(context & ctx) {
+         }
+ 
+         if (select_expr && test_expr) {
++            // RADIANCE: the scope the filter is tested in is made only for a loop that has a
++            // filter; it was made for every item of every loop (patches/0025).
++            context loop_scope(scope);
+             scope_update_fn(loop_scope);
+             value test_val = test_expr->execute(loop_scope);
+             if (!test_val->as_bool()) {
+diff --git a/common/jinja/runtime.h b/common/jinja/runtime.h
+index af84c91..562f310 100644
+--- a/common/jinja/runtime.h
++++ b/common/jinja/runtime.h
+@@ -67,15 +67,15 @@ struct context {
+     }
+     ~context() = default;
+ 
+-    context(const context & parent) : context() {
+-        // inherit variables (for example, when entering a new scope)
+-        auto & pvar = parent.env->as_ordered_object();
+-        for (const auto & pair : pvar) {
+-            set_val(pair.first, pair.second);
+-        }
+-        current_time = parent.current_time;
+-        is_get_stats = parent.is_get_stats;
+-        src = parent.src;
++    // RADIANCE: a new scope starts as a copy of its parent's variables, made in one piece. Upstream
++    // made a fresh scope (its own source string, the clock, six constants) and inserted the
++    // parent's variables one by one, each two hash lookups; every loop and every macro call makes
++    // a scope. The result is the same: the parent's variables in the parent's order, its six
++    // constants first, and fresh statistics (patches/0025).
++    context(const context & parent)
++        : src(parent.src), current_time(parent.current_time), is_get_stats(parent.is_get_stats),
++          env(std::make_shared<value_object_t>(*parent.env)) {
++        env->stats = value_t::stats_t();
+     }
+ 
+     value get_val(const std::string & name) {
+diff --git a/common/jinja/string.cpp b/common/jinja/string.cpp
+index 8087e15..b7bb06b 100644
+--- a/common/jinja/string.cpp
++++ b/common/jinja/string.cpp
+@@ -53,6 +53,13 @@ std::string string::str() const {
+     return oss.str();
+ }
+ 
++bool string::equals(const string & other) const {
++    if (parts.size() == 1 && other.parts.size() == 1) {
++        return parts[0].val == other.parts[0].val;
++    }
++    return str() == other.str();
++}
++
+ size_t string::length() const {
+     size_t len = 0;
+     for (const auto & part : parts) {
+diff --git a/common/jinja/string.h b/common/jinja/string.h
+index c496300..beab4cb 100644
+--- a/common/jinja/string.h
++++ b/common/jinja/string.h
+@@ -38,6 +38,9 @@ struct string {
+     void mark_input();
+ 
+     std::string str() const;
++    // RADIANCE: str() == other.str() without building either string when both are one part
++    // (patches/0025)
++    bool equals(const string & other) const;
+     size_t length() const;
+     void hash_update(hasher & hash) const noexcept;
+     bool all_parts_are_input() const;
+diff --git a/common/jinja/value.h b/common/jinja/value.h
+index 5cf85e4..fe6f7bb 100644
+--- a/common/jinja/value.h
++++ b/common/jinja/value.h
+@@ -317,7 +317,8 @@ struct value_string_t : public value_t {
+     }
+ protected:
+     virtual bool equivalent(const value_t & other) const override {
+-        return typeid(*this) == typeid(other) && val_str.str() == other.val_str.str();
++        // RADIANCE: without copying both strings out first (patches/0025)
++        return typeid(*this) == typeid(other) && val_str.equals(other.val_str);
+     }
+ };
+ using value_string = std::shared_ptr<value_string_t>;
+@@ -531,7 +532,13 @@ struct value_object_t : public value_t {
+         if (is_immutable()) {
+             throw std::runtime_error("Attempting to modify immutable type");
+         }
+-        if (has_key(key)) {
++        // RADIANCE: one lookup where has_key() and operator[] made two, with has_key()'s check
++        // (patches/0025)
++        if (!key->is_immutable() || !key->is_hashable()) {
++            throw std::runtime_error("Object key of unhashable type: " + key->type());
++        }
++        auto it = unordered.find(key);
++        if (it != unordered.end()) {
+             // if key exists, replace value in ordered list instead of appending
+             for (auto & pair : val_obj) {
+                 if (*(pair.first) == *key) {
+@@ -540,23 +547,31 @@ struct value_object_t : public value_t {
+                     break;
+                 }
+             }
++            it->second = val;
++        } else {
++            unordered.emplace(key, val);
+         }
+-        unordered[key] = val;
+         if (!replaced) {
+             val_obj.push_back({key, val});
+         }
+     }
++    // RADIANCE: one lookup each, as insert() (patches/0025)
+     virtual value & at(const value & key, value & default_val) override {
+-        if (!has_key(key)) {
+-            return default_val;
++        if (!key->is_immutable() || !key->is_hashable()) {
++            throw std::runtime_error("Object key of unhashable type: " + key->type());
+         }
+-        return unordered.at(key);
++        auto it = unordered.find(key);
++        return it == unordered.end() ? default_val : it->second;
+     }
+     virtual value & at(const value & key) override {
+-        if (!has_key(key)) {
++        if (!key->is_immutable() || !key->is_hashable()) {
++            throw std::runtime_error("Object key of unhashable type: " + key->type());
++        }
++        auto it = unordered.find(key);
++        if (it == unordered.end()) {
+             throw std::runtime_error("Key '" + key->as_string().str() + "' not found in value of type " + type());
+         }
+-        return unordered.at(key);
++        return it->second;
+     }
+     virtual value & at(const std::string & key, value & default_val) override {
+         value key_val = mk_val<value_string>(key);

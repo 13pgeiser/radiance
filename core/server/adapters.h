@@ -600,6 +600,34 @@ public:
         o.template_kwargs       = opt.template_kwargs;
         o.quiet                 = opt.quiet;
 
+        const ChatFormat& f = fmt_->format();
+        /* Calls are parsed only when the request offered tools to call. With none, or with
+         * `tool_choice: "none"` (which arrives here with the tools already cleared), call syntax
+         * in the reply is prose to this request. */
+        const bool calls = opt.tool_choice != "none" && tools.is_array() && !tools.empty();
+        const bool doc = !opt.json_schema.empty();
+        const nlohmann::ordered_json schema =
+            doc ? nlohmann::ordered_json::parse(opt.json_schema, nullptr, false)
+                : nlohmann::ordered_json();
+        ChatGrammarRequest gq;
+        gq.tools               = calls ? &tools : nullptr;
+        gq.json_schema         = doc && schema.is_object() ? &schema : nullptr;
+        gq.parallel_tool_calls = opt.parallel_tool_calls;
+        gq.extract_reasoning   = opt.reasoning_format != "none";
+        gq.require_call        = calls && opt.tool_choice == "required";
+        gq.only_tool           = opt.tool_name;
+
+        /* The template's own reply parser is never read here, so it is not built. Nor is its
+         * grammar where the reply format makes one below (calls or a response format), except
+         * that building it is also how a schema the converter cannot take is refused: it is still
+         * built for a request whose schemas the grammar below does not convert itself
+         * (chat_format_grammar_covers), which are those of a format that reads no argument
+         * schema, a call that names one tool, and a required call with no trigger. Without calls
+         * or a response format there is no grammar to build, and what the template returns is
+         * used as it is. */
+        o.want_parser  = false;
+        o.want_grammar = !(calls || doc) || !chat_format_grammar_covers(f, gq);
+
         ChatPrompt p;
         const int st = t_.apply(messages, tools, o, &p);
         if (st < 0) {
@@ -615,13 +643,6 @@ public:
             return st;
         }
 
-        const ChatFormat& f = fmt_->format();
-        /* Calls are parsed only when the request offered tools to call. With none, or with
-         * `tool_choice: "none"` (which arrives here with the tools already cleared), call syntax
-         * in the reply is prose to this request. */
-        const bool calls = opt.tool_choice != "none" && tools.is_array() && !tools.empty();
-        const bool doc = !opt.json_schema.empty();
-
         out->prompt            = std::move(p.prompt);
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
@@ -631,17 +652,7 @@ public:
         if (calls || doc) {
             /* The grammar, and the words that trigger it, come from the reply format: the same
              * description the parser reads the reply back with. */
-            const nlohmann::ordered_json schema =
-                doc ? nlohmann::ordered_json::parse(opt.json_schema, nullptr, false)
-                    : nlohmann::ordered_json();
-            ChatGrammarRequest gq;
-            gq.tools               = calls ? &tools : nullptr;
-            gq.json_schema         = doc && schema.is_object() ? &schema : nullptr;
-            gq.generation_prompt   = p.generation_prompt;
-            gq.parallel_tool_calls = opt.parallel_tool_calls;
-            gq.extract_reasoning   = opt.reasoning_format != "none";
-            gq.require_call        = calls && opt.tool_choice == "required";
-            gq.only_tool           = opt.tool_name;
+            gq.generation_prompt = p.generation_prompt;
             ChatGrammar g;
             std::string gerr;
             if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
@@ -653,6 +664,8 @@ public:
             for (const std::string& w : g.trigger_words)
                 out->grammar_triggers.push_back({ kTriggerWord, w });
         } else {
+            /* Neither calls nor a response format: the template's grammar is empty. Taken as it
+             * comes, for a template that has one regardless. */
             out->grammar      = std::move(p.grammar);
             out->grammar_lazy = p.grammar_lazy;
             for (const auto& t : p.grammar_triggers)

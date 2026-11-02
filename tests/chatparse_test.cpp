@@ -33,6 +33,7 @@
 #include "text/chatparse.h"
 
 #include <arch/rad_deepseek41_chat.h>
+#include <arch/rad_gemma4_chat.h>
 
 #include <nlohmann/json.hpp>
 
@@ -49,6 +50,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "log.h"   /* vendor/shim: rad_vendor_log::verbose(), the lifted render's debug switch */
 
 using namespace rad;
 using namespace rad::chatdiff;
@@ -1473,6 +1476,454 @@ TEST(the_chat_bridge_derives_the_whole_request_from_one_format) {
         derived, json::parse(R"([{"type":"function","function":{"name":"a>b"}}])"), &why);
     CHECK(bad.prompt.empty());
     CHECK(why.find("a>b") != std::string::npos);
+}
+
+/* A response format whose schema the converter cannot enforce is refused at admission, by the
+ * grammar the bridge builds from the reply format, which converts it as the template's own grammar
+ * did: that one is not built where this covers it (vendor/patches/0024,
+ * chat_format_grammar_covers). One the converter can enforce is served under that grammar, which is
+ * the vendored one byte for byte (the_generated_grammar_is_the_vendored_grammar). What else the
+ * template's grammar refused, it still does: see the_chat_bridge_refuses_what_the_full_render_did. */
+TEST(the_chat_bridge_refuses_a_schema_its_grammar_cannot_enforce) {
+    const Model& m = models()[0];
+    std::shared_ptr<Vocab> v = vocab_with(fixture(m.dir));
+    REQUIRE(v != nullptr);
+    server::ChatTemplateBridge br;
+    CHECK_OK(br.init(*v));
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Answer in JSON." } } });
+    server::ChatRenderOptions opt;
+    opt.json_schema =
+        R"({"type":"object","properties":{"x":{"not":{"type":"string"}}},"required":["x"]})";
+    server::ChatRender out;
+    std::string why;
+    CHECK(br.apply(msgs, json::array(), opt, &out, &why) < 0);
+    CHECK(why.find("the grammar for this request could not be built") != std::string::npos);
+
+    opt.json_schema = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]})";
+    server::ChatRender ok;
+    CHECK_OK(br.apply(msgs, json::array(), opt, &ok, &why));
+    CHECK(!ok.prompt.empty());
+    CHECK(!ok.grammar.empty());
+    CHECK(!ok.grammar_lazy);
+}
+
+/* ------------------------------------------------------------------ what the bridge builds and refuses
+ *
+ * The bridge asks the template's render for neither its reply parser nor, where its own grammar
+ * converts the same schemas, the template's grammar (vendor/patches/0024). Building that grammar
+ * was also how a schema the converter cannot take was refused at admission (docs/GUIDE.md 5.4), so
+ * what the render built and refused has to be held to what the bridge refuses: whatever the
+ * template refused with everything built, the bridge refuses, in every format family and on every
+ * path of the render (the template analyser's, and a hand-written handler's). */
+
+/* A render of `br` as the debug log shows it. The lifted render prints its parser only when
+ * rad_vendor_log::verbose(), which the template sets when it loads, so a bridge under trace is
+ * initialised at the debug level. */
+namespace {
+
+struct TracedBridge {
+    server::ChatTemplateBridge br;
+    Log was;
+    explicit TracedBridge(const std::string& tmpl, const RadChatFormat* declared = nullptr)
+        : was(log_level()) {
+        log_set_level(Log::Debug);
+        std::shared_ptr<Vocab> v = vocab_with(tmpl);
+        if (!v) {
+            ::radtest::fail(__FILE__, __LINE__, "the vocabulary did not load");
+            return;
+        }
+        int st = 0;
+        stderr_of([&] { st = br.init(*v, declared, "radtest"); });
+        log_set_level(was);
+        CHECK_OK(st);
+    }
+    ~TracedBridge() { rad_vendor_log::verbose() = false; }
+
+    struct Trace {
+        int status = 0;
+        bool parser = false;   /* the template's reply parser was built (and printed) */
+        long grammar = -1;     /* the bytes of the template's own grammar, -1 for no line */
+    };
+    Trace render(const json& tools, const server::ChatRenderOptions& opt) const {
+        Trace t;
+        const json msgs = json::array({ { { "role", "user" }, { "content", "Do the thing." } } });
+        log_set_level(Log::Debug);
+        const std::string log = stderr_of([&] {
+            server::ChatRender out;
+            std::string why;
+            t.status = br.apply(msgs, tools, opt, &out, &why);
+        });
+        log_set_level(was);
+        t.parser = log.find("generated parser:") != std::string::npos;
+        const size_t at = log.find(", grammar ");
+        if (at != std::string::npos) t.grammar = std::strtol(log.c_str() + at + 10, nullptr, 10);
+        return t;
+    }
+};
+
+}  /* namespace */
+
+/* What a request makes the render build: never the template's reply parser, and its grammar only
+ * where the bridge's own would not convert every schema the template's did. */
+TEST(the_chat_bridge_builds_only_what_it_reads) {
+    const Model& m = models()[0];
+    const json schema_doc = json::parse(R"({"type":"object","properties":{"n":{"type":"integer"}}})");
+    server::ChatRenderOptions opt;
+    {
+        /* Qwen: a tagged format with a call trigger and JSON values, derived from the template,
+         * which the template analyser reads. */
+        TracedBridge t(fixture(m.dir));
+        REQUIRE(t.br.supports_tools());
+        TracedBridge::Trace r = t.render(json::array(), opt);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);                      /* no tools, no format: none to build */
+        r = t.render(agent_tools(), opt);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);                      /* its own grammar converts every schema */
+        opt.json_schema = schema_doc.dump();
+        r = t.render(json::array(), opt);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);                      /* ... and the response format */
+        opt.json_schema.clear();
+        opt.tool_choice = "required";
+        r = t.render(agent_tools(), opt);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);
+        /* A call that names one tool: its own grammar converts that tool's schemas, the
+         * template's converts every tool's, and refuses the one it cannot take. */
+        opt.tool_name = "read";
+        r = t.render(agent_tools(), opt);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK(r.grammar > 0);
+    }
+    {
+        /* GLM-5.3 and HYV3's declared format are tagged with a trigger too. */
+        TracedBridge glm(fixture("glm53"));
+        REQUIRE(glm.br.supports_tools());
+        TracedBridge::Trace r = glm.render(agent_tools(), server::ChatRenderOptions());
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);
+        RadChatFormat declared = hyv3_abi();
+        TracedBridge hy(fixture("hyv3"), &declared);
+        REQUIRE(hy.br.supports_tools());
+        r = hy.render(agent_tools(), server::ChatRenderOptions());
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);
+    }
+    {
+        /* MiniCPM5: a tagged format with no call trigger. Its own grammar is built for neither
+         * call (nothing triggers it), so a required call has the template's alone. */
+        const Model& mc = models()[2];
+        TracedBridge t(fixture(mc.dir));
+        REQUIRE(t.br.supports_tools());
+        server::ChatRenderOptions o;
+        TracedBridge::Trace r = t.render(agent_tools(), o);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK_EQ(r.grammar, 0L);                      /* auto: the template builds none either */
+        o.tool_choice = "required";
+        r = t.render(agent_tools(), o);
+        CHECK_OK(r.status);
+        CHECK(!r.parser);
+        CHECK(r.grammar > 0);
+    }
+    {
+        /* Gemma 4: a hand-written handler, whose grammar is built whatever the caller asked and
+         * whose arguments are one object the bridge's grammar reads no schema of. */
+        TracedBridge t(fixture("gemma4"), rad::arch::gemma4_chat_format());
+        REQUIRE(t.br.supports_tools());
+        server::ChatRenderOptions o;
+        TracedBridge::Trace r = t.render(agent_tools(), o);
+        CHECK_OK(r.status);
+        CHECK(r.grammar > 0);
+    }
+}
+
+namespace {
+
+/* One request of the corpus the bridge's refusals are held to. */
+struct Probe {
+    std::string what;
+    json tools = json::array();
+    std::string tool_choice = "auto";
+    std::string tool_name;
+    std::string schema;
+};
+
+static json function_tool(const std::string& name, const json& parameters, bool declare = true) {
+    json fn = { { "name", name }, { "description", "d" } };
+    if (declare) fn["parameters"] = parameters;
+    return { { "type", "function" }, { "function", fn } };
+}
+
+/* Tool sets that break the converter in each place the render reads them, beside the one it takes.
+ * "never" is a property no value satisfies, which is skipped when optional. */
+static std::vector<Probe> probes() {
+    const json object = { { "type", "object" } };
+    auto with = [&](const json& props, const json& required = json::array()) {
+        json p = object;
+        p["properties"] = props;
+        if (!required.empty()) p["required"] = required;
+        return p;
+    };
+    const json not_string = { { "not", { { "type", "string" } } } };
+    const json bad_doc =
+        json::parse(R"({"type":"object","properties":{"x":{"not":{"type":"string"}}},"required":["x"]})");
+    std::vector<Probe> v;
+    auto add = [&](const std::string& what, const json& tools, const std::string& choice = "auto",
+                   const std::string& name = std::string(), const std::string& schema = std::string()) {
+        Probe p;
+        p.what = what;
+        p.tools = tools;
+        p.tool_choice = choice;
+        p.tool_name = name;
+        p.schema = schema;
+        v.push_back(p);
+    };
+    const json fine = agent_tools();
+    const json not_required = json::array({ function_tool("bad", with({ { "x", not_string } }, json::array({ "x" }))) });
+    const json not_optional = json::array({ function_tool("bad", with({ { "x", not_string } })) });
+    const json never_optional =
+        json::array({ function_tool("never", with({ { "x", { { "not", json::object() } } } })) });
+    const json nested = json::array({ function_tool(
+        "nest", with({ { "xs", { { "type", "array" }, { "items", not_string } } } }, json::array({ "xs" }))) });
+    const json no_parameters = json::array({ function_tool("ping", json(), false) });
+    const json required_text = json::array({ function_tool(
+        "req", [&] { json p = with({ { "p", { { "type", "string" } } } }); p["required"] = "p"; return p; }()) });
+    const json dangling = json::array({ function_tool(
+        "ref", with({ { "p", { { "$ref", "#/$defs/missing" } } } })) });
+    json mixed = fine;
+    mixed.push_back(not_required[0]);
+    for (const char* choice : { "auto", "required" }) {
+        add("fine", fine, choice);
+        add("a not of a type, required", not_required, choice);
+        add("a not of a type, optional", not_optional, choice);
+        add("a never, optional", never_optional, choice);
+        add("a not inside an array", nested, choice);
+        add("no parameters", no_parameters, choice);
+        add("required is text", required_text, choice);
+        add("a dangling reference", dangling, choice);
+        add("one tool good, one bad", mixed, choice);
+    }
+    /* A call that names one tool, the others unread by the bridge's grammar. */
+    add("named, the others fine", fine, "required", "read");
+    add("named good, another bad", mixed, "required", "read");
+    add("named bad", mixed, "required", "bad");
+    add("named, no parameters", no_parameters, "required", "ping");
+    /* A response format, alone and beside tools that would not convert. */
+    add("response format", json::array(), "auto", "", R"({"type":"object","properties":{"n":{"type":"integer"}}})");
+    add("response format, a not of a type", json::array(), "auto", "", bad_doc.dump());
+    add("response format beside fine tools", fine, "auto", "", R"({"type":"object"})");
+    add("response format beside a not", not_required, "auto", "", R"({"type":"object"})");
+    add("bad response format beside fine tools", fine, "auto", "", bad_doc.dump());
+    return v;
+}
+
+struct Flavor {
+    const char* name;
+    std::string tmpl;
+    const RadChatFormat* declared;   /* null: the format is derived from the template */
+};
+
+/* A template that renders plainly and carries, in a comment, the text llama.cpp's router looks for
+ * to send a template to one of its hand-written handlers, whose shipped templates the suite does
+ * not have (see chat_test.cpp, each_hand_written_handler_makes_its_generation_prompt_from_its_prompt). */
+std::string route_template(const char* text) {
+    return std::string("{#- ") + text + " -#}"
+        "{%- if tools -%}{{- '<|tools|>' ~ (tools | tojson) ~ '\\n' -}}{%- endif -%}"
+        "{%- for m in messages -%}{{- '<|' ~ m.role ~ '|>' -}}"
+        "{%- if m.content is string -%}{{- m.content -}}"
+        "{%- elif m.content -%}{%- for c in m.content -%}{{- c.text -}}{%- endfor -%}{%- endif -%}"
+        "{{- '\\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|assistant|>\\n' -}}{%- endif -%}";
+}
+
+}  /* namespace */
+
+/* What the full render refused, the bridge refuses, with the same status: the template read with
+ * its parser and grammar built, as it was before the bridge stopped asking for them, against the
+ * bridge. Every shipped template and a declared format of each family: derived tagged formats
+ * (Qwen's two, MiniCPM5's, with no call trigger, GLM's), declared ones over the template analyser
+ * (tagged, one object, values that are not JSON, no trigger), and Gemma 4's hand-written handler.
+ * A grammar left unbuilt would be a request served that was refused. */
+TEST(the_chat_bridge_refuses_what_the_full_render_did) {
+    RadChatFormat tagged = qwen_abi(), object = qwen_abi(), raw = qwen_abi(), untriggered = qwen_abi(),
+                  hyv3 = hyv3_abi();
+    object.args_form = RAD_CHAT_ARGS_OBJECT;
+    object.arg_prefix = object.arg_name_suffix = object.arg_value_prefix = object.arg_value_suffix = "";
+    raw.string_value = RAD_CHAT_VALUE_RAW;
+    raw.other_value = RAD_CHAT_VALUE_RAW;
+    untriggered.triggers = nullptr;
+    untriggered.n_triggers = 0;
+    /* A one-object format after a name tag (Mistral's `[TOOL_CALLS]NAME[ARGS]{...}`), declared for
+     * Ministral 3's handler, whose grammar converts the tools' schemas where the bridge's reads
+     * none of them. */
+    static const char* const kNameTagTriggers[] = { "[TOOL_CALLS]" };
+    RadChatFormat name_tag{};
+    name_tag.struct_size = sizeof(RadChatFormat);
+    name_tag.name = "test:name-tag";
+    name_tag.args_form = RAD_CHAT_ARGS_OBJECT;
+    name_tag.name_prefix = "[TOOL_CALLS]";
+    name_tag.name_suffix = "[ARGS]";
+    name_tag.triggers = kNameTagTriggers;
+    name_tag.n_triggers = 1;
+    const std::string qwen = fixture("qwen3.8");
+    const std::vector<Flavor> flavors = {
+        { "qwen3.8", qwen, nullptr },
+        { "qwen3.6", fixture("qwen3.6"), nullptr },
+        { "minicpm5", fixture("minicpm5"), nullptr },
+        { "glm53", fixture("glm53"), nullptr },
+        { "qwen3.8, declared tagged", qwen, &tagged },
+        { "qwen3.8, declared object", qwen, &object },
+        { "qwen3.8, declared raw values", qwen, &raw },
+        { "qwen3.8, declared without a trigger", qwen, &untriggered },
+        { "hyv3, declared", fixture("hyv3"), &hyv3 },
+        { "gemma4, declared object (handler)", fixture("gemma4"), rad::arch::gemma4_chat_format() },
+        { "ministral 3's handler, declared object after a name tag",
+          route_template("[SYSTEM_PROMPT] [TOOL_CALLS] [ARGS]"), &name_tag },
+    };
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Do the thing." } } });
+    size_t compared = 0, refused_by_the_full_render = 0, refused_by_the_bridge = 0;
+    for (const Flavor& fl : flavors) {
+        std::shared_ptr<Vocab> v = vocab_with(fl.tmpl);
+        REQUIRE(v != nullptr);
+        server::ChatTemplateBridge br;
+        if (br.init(*v, fl.declared, "radtest") < 0) {
+            ::radtest::fail(__FILE__, __LINE__, std::string(fl.name) + ": the format did not load");
+            continue;
+        }
+        ChatTemplate full;
+        REQUIRE(full.load(fl.tmpl, "", "<|im_end|>") >= 0);
+        for (const Probe& pr : probes()) {
+            if (!pr.tools.empty() && (!br.supports_tools() || !br.tool_refusal().empty())) continue;
+            ChatOptions o;
+            o.tool_choice = pr.tool_choice;
+            o.json_schema = pr.schema;
+            o.quiet = true;
+            ChatPrompt p;
+            const int before = full.apply(msgs, pr.tools, o, &p);
+
+            server::ChatRenderOptions opt;
+            opt.tool_choice = pr.tool_choice;
+            opt.tool_name = pr.tool_name;
+            opt.json_schema = pr.schema;
+            opt.quiet = true;
+            server::ChatRender out;
+            std::string why;
+            const int after = br.apply(msgs, pr.tools, opt, &out, &why);
+            ++compared;
+            refused_by_the_full_render += before < 0;
+            refused_by_the_bridge += after < 0;
+            if (before < 0 && after != before)
+                ::radtest::fail(__FILE__, __LINE__,
+                                std::string(fl.name) + " / " + pr.what + " (" + pr.tool_choice +
+                                "): the full render refused (" + std::to_string(before) + " \"" +
+                                p.error + "\"); the bridge returned " + std::to_string(after) +
+                                " \"" + why + "\"");
+        }
+    }
+    std::fprintf(stderr, "    %zu requests, %zu refused by the full render, %zu by the bridge\n",
+                 compared, refused_by_the_full_render, refused_by_the_bridge);
+    /* The corpus bites: the full render refuses a good part of it, in every family. */
+    CHECK(compared > 150);
+    CHECK(refused_by_the_full_render > 30);
+    CHECK(refused_by_the_bridge >= refused_by_the_full_render);
+}
+
+/* The refusals the corpus above rests on, one by one, so that a corpus that stopped biting would
+ * not pass for a bridge that kept them. */
+TEST(the_chat_bridge_still_refuses_what_only_the_templates_grammar_converts) {
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Do the thing." } } });
+    const json not_required = json::array({ function_tool(
+        "bad", json::parse(R"({"type":"object","properties":{"x":{"not":{"type":"string"}}},"required":["x"]})")) });
+    auto refused = [&](const std::string& tmpl, const RadChatFormat* declared, const json& tools,
+                       const char* choice, const char* name = "", const char* schema = "") {
+        std::shared_ptr<Vocab> v = vocab_with(tmpl);
+        server::ChatTemplateBridge br;
+        if (!v || br.init(*v, declared, "radtest") < 0) {
+            ::radtest::fail(__FILE__, __LINE__, "the bridge did not start");
+            return false;
+        }
+        server::ChatRenderOptions opt;
+        opt.tool_choice = choice;
+        opt.tool_name = name;
+        opt.json_schema = schema;
+        opt.quiet = true;
+        server::ChatRender out;
+        std::string why;
+        return br.apply(msgs, tools, opt, &out, &why) < 0;
+    };
+    /* The converter's refusal of a `not` of a type, by the bridge's own grammar and, where that
+     * reads no schema, by the template's: a tagged format with a trigger, a required call under
+     * a format with none (MiniCPM5), an object format, values that are not JSON, a named tool. */
+    CHECK(refused(fixture("qwen3.8"), nullptr, not_required, "auto"));
+    CHECK(refused(fixture("minicpm5"), nullptr, not_required, "required"));
+    RadChatFormat object = qwen_abi(), raw = qwen_abi();
+    object.args_form = RAD_CHAT_ARGS_OBJECT;
+    object.arg_prefix = object.arg_name_suffix = object.arg_value_prefix = object.arg_value_suffix = "";
+    raw.string_value = RAD_CHAT_VALUE_RAW;
+    raw.other_value = RAD_CHAT_VALUE_RAW;
+    CHECK(refused(fixture("qwen3.8"), &object, not_required, "auto"));
+    CHECK(refused(fixture("qwen3.8"), &raw, not_required, "auto"));
+    json both = agent_tools();
+    both.push_back(not_required[0]);
+    CHECK(refused(fixture("qwen3.8"), nullptr, both, "required", "read"));
+    /* A hand-written handler builds its grammar whatever the render is asked for: Gemma 4's
+     * refuses a response format the converter cannot take as the bridge's does. A tool without
+     * `parameters` is served by both paths, since the parse of the tools gives it `{}`. */
+    const char* const bad_doc =
+        R"({"type":"object","properties":{"x":{"not":{"type":"string"}}},"required":["x"]})";
+    CHECK(refused(fixture("gemma4"), rad::arch::gemma4_chat_format(), json::array(), "auto", "", bad_doc));
+    const json no_parameters = json::array({ function_tool("ping", json(), false) });
+    CHECK(!refused(fixture("gemma4"), rad::arch::gemma4_chat_format(), no_parameters, "auto"));
+    CHECK(!refused(fixture("qwen3.8"), nullptr, no_parameters, "auto"));
+}
+
+/* chat_format_grammar_covers says no exactly where the bridge asks the template for its grammar. */
+TEST(the_bridge_asks_for_the_templates_grammar_where_its_own_leaves_schemas_unread) {
+    ChatFormat tagged, object, raw, untriggered;
+    {
+        RadChatFormat c = qwen_abi();
+        std::string why;
+        CHECK_OK(chat_format_from_abi(&c, &tagged, &why));
+    }
+    object = tagged;
+    object.args_form = ChatArgs::Object;
+    raw = tagged;
+    raw.other_value = ChatValue::Raw;
+    untriggered = tagged;
+    untriggered.triggers.clear();
+    const json tools = agent_tools();
+    const json schema = json::parse(R"({"type":"object"})");
+    ChatGrammarRequest none, calls, doc, both, named;
+    calls.tools = &tools;
+    doc.json_schema = &schema;
+    both.tools = &tools;
+    both.json_schema = &schema;
+    named = calls;
+    named.require_call = true;
+    named.only_tool = "read";
+    for (const ChatFormat* f : { &tagged, &object, &raw, &untriggered }) {
+        CHECK(chat_format_grammar_covers(*f, none));    /* nothing to convert */
+        CHECK(chat_format_grammar_covers(*f, doc));     /* the response format, whatever the format */
+        CHECK(chat_format_grammar_covers(*f, both));
+    }
+    CHECK(chat_format_grammar_covers(tagged, calls));
+    CHECK(!chat_format_grammar_covers(tagged, named));
+    CHECK(!chat_format_grammar_covers(object, calls));
+    CHECK(!chat_format_grammar_covers(raw, calls));
+    CHECK(!chat_format_grammar_covers(untriggered, calls));
+    ChatGrammarRequest required = calls;
+    required.require_call = true;
+    CHECK(chat_format_grammar_covers(tagged, required));
+    CHECK(!chat_format_grammar_covers(untriggered, required));
 }
 
 /* The declared format preserves HYV3's outer section and all of its argument markers. */

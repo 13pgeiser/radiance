@@ -73,6 +73,8 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
 
     LOCAL CHANGES: patches/0015-jinja-print-a-list-or-a-dict-as-its-repr.patch
                    patches/0021-jinja-a-dotted-integer-is-an-index.patch
+                   patches/0025-jinja-a-render-copies-only-what-it-must.patch
+                   patches/0026-jinja-a-render-gathers-its-text-in-one-pass.patch
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
@@ -114,6 +116,9 @@ vendor/llama/common/regex-partial.{h,cpp}    <- llama.cpp common/*
                    patches/0018-json-schema-shorthand-classes-are-written-out.patch
                    patches/0019-json-schema-identity-escapes-of-punctuation.patch
                    patches/0020-json-schema-control-escapes-and-unloadable-class-escapes.patch
+                   patches/0023-chat-render-a-request-twice-not-three-times.patch
+                   patches/0024-chat-what-the-caller-discards-is-not-built.patch
+                   patches/0026-jinja-a-render-gathers-its-text-in-one-pass.patch
 
     On 0003: a `pattern` in a `response_format` reaches _visit_pattern() as client data, and three
     of its paths do not survive that. `front()`/`back()` run on an empty string; `seq.back()` runs
@@ -613,3 +618,136 @@ PATCH SERIES
       connection closes with the unread bytes still on it. Tests: transport_test
       (a_stalled_drain_dies_on_its_deadline, a_refusal_closes_the_connection,
       the_inflight_body_budget).
+
+  0023 to 0026 make a chat request's render cheaper and leave every byte it returns alone. The
+  times below are one thread's CPU time per request (the least of twenty, a loaded machine) for
+  an agent turn of 122 messages, 60 tool calls with their results and the 11 tools of
+  tests/data/chat/oh-my-pi-18.6.0-tools.json, a 448 KB request, rendered through four of the
+  shipped templates with the server's bridge's options (no parser; the grammar from the reply
+  format). Gemma 4's goes through a hand-written handler, the others through the auto-parser:
+
+                                Qwen3.8   Gemma 4   GLM-5.3   MiniCPM5
+      lifted                     58 ms    379 ms    215 ms     80 ms
+      0023 to 0025               17 ms     74 ms     35 ms     24 ms
+      0023 to 0026              9.5 ms     50 ms     26 ms     13 ms
+
+  0024 accounts for 4 ms each of Qwen3.8's 13.5 and GLM-5.3's 30 (the parser and grammar asked
+  for, through 0026), 3 ms of MiniCPM5's 17, and nothing measurable of Gemma 4's, whose handler
+  builds its parser and its grammar (it did not convert a tool's schema even then). The prompt,
+  generation prompt, grammar, PEG parser, preserved tokens and stops of that turn are byte for
+  byte the lifted ones through each of the four, and those of every golden conversation through
+  every shipped template the suite carries.
+
+  patches/0023-chat-render-a-request-twice-not-three-times.patch
+
+      Every request rendered its template three times: once for the prompt, and twice in
+      common_chat_template_generation_prompt_impl, without and with add_generation_prompt, whose
+      diff is the generation prompt. Both of those were rendered from a copy of the inputs with
+      the flag set and continue_final_message cleared, and the render reads the flag but never
+      continue_final_message, so the one whose flag matches the request's is byte for byte the
+      prompt render the caller has just made. Every caller on the engine's path -- the
+      auto-parser's generator and each hand-written handler -- now passes that render in, and only
+      the other half is rendered. GPT-OSS's handler passes it before its <|return|> rewrite of
+      the prompt. The other half is rendered every time and never cached on the flags, because a
+      template may open the assistant turn differently after a tool result. Neither half copies
+      the inputs any more, which copied the whole conversation twice to flip one flag. What
+      nothing in radiance calls or sets keeps rendering both halves, as upstream does: the
+      two-argument common_chat_template_generation_prompt, and the force_pure_content branch of
+      common_chat_templates_apply_jinja. tests/chat_test.cpp: a_request_renders_its_template_twice
+      counts the renders through the engine's own trace;
+      the_generation_prompt_is_what_the_assistant_opener_adds_to_the_conversation holds every
+      shipped template's generation prompt, on every golden conversation, to the diff of the two
+      renders; each_hand_written_handler_makes_its_generation_prompt_from_its_prompt does the same
+      for the eight handlers no shipped template reaches, each through a template that carries the
+      text its router looks for.
+
+  patches/0024-chat-what-the-caller-discards-is-not-built.patch
+
+      Beside the prompt every render built the PEG reply parser and serialised it
+      (to_json().dump(), 140 KB for the turn above), the auto-parser path parsed it back only to
+      print it at debug level, the message spans were found by a PEG pass over the whole prompt,
+      and with tools or a response format every schema was converted into a GBNF grammar.
+      radiance reads replies with core/text/chatparse.cpp, builds its grammar from the reply
+      format (core/text/chatfmt.cpp) and never reads the spans, so all of it was thrown away.
+      common_chat_templates_inputs gains want_parser, want_grammar and want_spans, all true by
+      default, which is upstream's behaviour.
+
+      What a flag does depends on the path. The differential analyser's generator
+      (peg_generator::generate_parser, the path of most templates) honours all three: without
+      want_parser the parser is neither serialised nor loaded back, and is not built at all unless
+      a grammar is made from it; without want_grammar no grammar is converted; without want_spans
+      no spans are found. The nine hand-written handlers (Ministral 3, GPT-OSS, Functionary v3.2,
+      Kimi K2, LFM2, LFM2.5, GigaChat v3, DeepSeek V3.2 and Gemma 4) honour want_parser, which
+      only skips serialising a parser they build, and want_spans (GPT-OSS's and Gemma 4's), and do
+      not honour want_grammar: they build their grammar whatever it says, as upstream does. They
+      gain nothing measurable from skipping it (Gemma 4's never converted a tool's schema), and
+      building it refuses what it cannot take, so a request that was a 400 stays one.
+
+      Building the grammar is also how a schema the converter cannot take (a `not` that is a
+      real complement, say) is refused at admission (docs/GUIDE.md 5.4), so a caller that clears
+      want_grammar gives that refusal up for the analyser's path. The server's bridge
+      (core/server/adapters.h) clears want_parser always and want_grammar only when its own
+      grammar, made from the reply format with the same converter, converts every schema the
+      template's would (chat_format_grammar_covers in core/text/chatfmt.cpp): a response format,
+      and the typed arguments of a tagged format with a call trigger and JSON values. Where it
+      does not -- an object-argument format, a format with no trigger under tool_choice
+      "required" (MiniCPM5's), values that are not JSON, a call that names one tool -- the
+      template's grammar is built and refuses as it did. core/text/chat.cpp never asks for the
+      spans. The differential tests ask for everything.
+
+      tests/chat_test.cpp: what_the_caller_does_not_read_is_not_built (what is and is not built on
+      each path, and that everything else is a full render's),
+      the_handlers_refuse_what_their_grammar_refuses. tests/chatparse_test.cpp:
+      the_chat_bridge_builds_only_what_it_reads (from the render's own debug output),
+      the_chat_bridge_refuses_what_the_full_render_did (the bridge against the full render, over
+      tool sets, tool choices and response formats that break the converter in each place it
+      reads, for every shipped template, a declared format of each family and Gemma 4's handler),
+      the_chat_bridge_still_refuses_what_only_the_templates_grammar_converts,
+      the_bridge_asks_for_the_templates_grammar_where_its_own_leaves_schemas_unread.
+
+  patches/0025-jinja-a-render-copies-only-what-it-must.patch
+
+      Most of a long render went to copying. Reading a variable copied the whole table of global
+      functions, and every attribute or filter lookup copied its type's table, with each entry's
+      std::function, where a reference serves. A loop made a scope for every item to test a
+      filter, also in the loops that have none. A new scope inserted its parent's variables one
+      by one, two hash lookups each, where copying the parent's table is the same table. Every
+      string key compared copied both strings out first, and an object insert or lookup looked
+      the key up twice. Each change is local and keeps every observable: a scope still starts
+      with its parent's variables in its parent's order and fresh statistics, a key keeps its
+      first place and its last value, an unhashable key is refused with the same words, and the
+      unordered index the copies rebuild is never iterated. tests/chat_test.cpp
+      (scopes_loops_macros_and_dictionaries_render_as_jinja2_does) pins loop, namespace and macro
+      scoping, filtered and empty loops and dictionary keys to what Python's jinja2 renders;
+      every_shipped_template_renders_as_reference_jinja_does holds the shipped templates to it.
+
+  patches/0026-jinja-a-render-gathers-its-text-in-one-pass.patch
+
+      Gathering a block's output was quadratic in its parts. jinja::string::append returned a
+      copy of the string it had just appended to, so every append the gatherer made -- one per
+      piece of text a loop, an if or a macro wrote, discarding the result -- copied the whole
+      text gathered so far. The top-level join of neighbouring parts erased each joined part
+      from the middle of the list, moving every part after it. append now returns the string
+      itself. Of the three callers that use the result, two copy it into a value of their own,
+      as they did, and the third assigns it back to the string it came from, a no-op where it
+      was a copy. The join is one pass that moves each part at most once, into the place it ends
+      in. The gatherer reads a block's list in place where it copied it, string::str() builds
+      the text at its final length where a stream grew and copied its buffer out, and the
+      render reads the gathered text in place where as_string() copied it first.
+
+      Assigning a name was the rest. A string built from a std::string made its one part aside
+      and copied it in; every key set or looked up by name is one. Replacing a variable compared
+      its name, a virtual call and a string compare, with every variable in its scope to find
+      the entry, where the entry is the one holding the very key object the index found: both
+      are written only by insert() and the constructors, always with one object. A string's
+      hash hashed its type's name every time, where the type's hash is the same number taken
+      once. And every loop item's `loop` object grew its list and index as its nine entries
+      went in.
+
+      Each change keeps every byte a render returns: the same parts, joined the same way, the
+      same entry replaced, the same hash. tests/chat_test.cpp
+      (a_long_render_costs_what_it_writes) holds a loop of four times the items to under six
+      times the instructions (eight in CPU time where there is no counter): the quadratic
+      gathering took fourteen, and thirty times today's instructions at 4000 items;
+      scopes_loops_macros_and_dictionaries_render_as_jinja2_does and the golden renders hold
+      the text.

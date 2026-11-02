@@ -855,12 +855,16 @@ static void foreach_parameter(const json &                                      
     }
 }
 
-static std::string common_chat_template_direct_apply_impl(
+/* RADIANCE: the render, with add_generation_prompt passed in rather than read off `inputs`, so
+ * common_chat_template_generation_prompt_impl can make the other half of its diff without
+ * copying the inputs -- the whole conversation with them -- to flip one flag. */
+static std::string common_chat_template_render(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
-    const std::optional<json> & messages_override = std::nullopt,
-    const std::optional<json> & tools_override = std::nullopt,
-    const std::optional<json> & additional_context = std::nullopt) {
+    bool add_generation_prompt,
+    const std::optional<json> & messages_override,
+    const std::optional<json> & tools_override,
+    const std::optional<json> & additional_context) {
     jinja::context ctx(tmpl.source());
 
     nlohmann::ordered_json inp = nlohmann::ordered_json{
@@ -884,7 +888,7 @@ static std::string common_chat_template_direct_apply_impl(
             inp[k] = v;
         }
     }
-    if (inputs.add_generation_prompt) {
+    if (add_generation_prompt) {
         inp["add_generation_prompt"] = true;
     }
 
@@ -895,7 +899,8 @@ static std::string common_chat_template_direct_apply_impl(
     const jinja::value results = runtime.execute(tmpl.prog);
     auto parts = jinja::runtime::gather_string_parts(results);
 
-    std::string result = parts->as_string().str();
+    // RADIANCE: read in place; as_string() copied the whole render first (patches/0026)
+    std::string result = parts->val_str.str();
 
     // TODO: improve this later
     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
@@ -907,40 +912,86 @@ static std::string common_chat_template_direct_apply_impl(
     return result;
 }
 
+static std::string common_chat_template_direct_apply_impl(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::optional<json> & messages_override = std::nullopt,
+    const std::optional<json> & tools_override = std::nullopt,
+    const std::optional<json> & additional_context = std::nullopt) {
+    return common_chat_template_render(tmpl, inputs, inputs.add_generation_prompt, messages_override, tools_override,
+                                       additional_context);
+}
+
 std::string common_chat_template_direct_apply(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {
     return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
 }
 
+/* RADIANCE: THE PROMPT IS ONE OF THE TWO RENDERS THIS DIFF NEEDS, SO IT IS NOT MADE AGAIN.
+ *
+ * The generation prompt is what rendering with add_generation_prompt adds to rendering without
+ * it. Upstream rendered both halves from a copy of `inputs` with the flag set and
+ * continue_final_message cleared, and the render reads the flag but never
+ * continue_final_message. So the half whose flag matches `inputs` is byte for byte the render
+ * every caller has just made of these same inputs and overrides for the prompt. `rendered`,
+ * when given, is that render and stands in for its half, and only the other half is rendered
+ * here: two renders a request where there were three. Without it both halves are rendered, the
+ * one without the flag first, as upstream does.
+ *
+ * Only the matching half is reused. The other one depends on the conversation (a template may
+ * open the assistant turn differently after a tool result), so it is rendered every time and
+ * never cached. Neither half copies the inputs any more: upstream copied them, and the messages
+ * once more, to flip the flag, which is the whole conversation twice. */
 static std::string common_chat_template_generation_prompt_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
-    const std::optional<json> & additional_context = std::nullopt) {
+    const std::optional<json> & additional_context = std::nullopt,
+    const std::string * rendered = nullptr) {
 
-    auto adjusted_messages = messages_override ? *messages_override : inputs.messages;
-
-    autoparser::generation_params params = inputs;
-    params.add_generation_prompt = false;
-    params.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
-    std::string no_gen_prompt    = common_chat_template_direct_apply_impl(tmpl, params, adjusted_messages, tools_override, additional_context);
-    params.add_generation_prompt = true;
-    std::string gen_prompt       = common_chat_template_direct_apply_impl(tmpl, params, adjusted_messages, tools_override, additional_context);
+    std::string made[2];
+    const std::string * no_gen_prompt = !inputs.add_generation_prompt ? rendered : nullptr;
+    const std::string * gen_prompt    = inputs.add_generation_prompt ? rendered : nullptr;
+    if (!no_gen_prompt) {
+        made[0]       = common_chat_template_render(tmpl, inputs, false, messages_override, tools_override, additional_context);
+        no_gen_prompt = &made[0];
+    }
+    if (!gen_prompt) {
+        made[1]    = common_chat_template_render(tmpl, inputs, true, messages_override, tools_override, additional_context);
+        gen_prompt = &made[1];
+    }
 
     size_t prefix_len = 0;
-    size_t min_size = std::min(no_gen_prompt.size(), gen_prompt.size());
-    while (prefix_len < min_size && no_gen_prompt[prefix_len] == gen_prompt[prefix_len]) {
+    size_t min_size = std::min(no_gen_prompt->size(), gen_prompt->size());
+    while (prefix_len < min_size && (*no_gen_prompt)[prefix_len] == (*gen_prompt)[prefix_len]) {
         prefix_len++;
     }
-    return gen_prompt.substr(prefix_len);
+    return gen_prompt->substr(prefix_len);
+}
+
+/* RADIANCE: the generation prompt of `rendered`, the caller's own render of these inputs (see
+ * common_chat_template_generation_prompt_impl). */
+static std::string common_chat_template_generation_prompt_of(
+    const std::string & rendered,
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::optional<json> & messages_override = std::nullopt) {
+    return common_chat_template_generation_prompt_impl(tmpl, inputs, messages_override, std::nullopt, std::nullopt, &rendered);
 }
 
 std::string common_chat_template_generation_prompt(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {
     return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+}
+
+std::string common_chat_template_generation_prompt(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::string & rendered) {
+    return common_chat_template_generation_prompt_of(rendered, tmpl, inputs);
 }
 
 static common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
@@ -995,7 +1046,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tag   = "[/THINK]";
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs, /* messages_override = */ adjusted_messages);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
         "[THINK]",
@@ -1051,7 +1102,9 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
         return generation_prompt + (reasoning << p.content(p.rest()));
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -1094,6 +1147,8 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     }
 
     auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
+    // RADIANCE: taken from the render as made, before the rewrite below changes it.
+    data.generation_prompt = common_chat_template_generation_prompt_of(prompt, tmpl, inputs, /* messages_override= */ adjusted_messages);
 
     // Check if we need to replace the return token with end token during
     // inference and without generation prompt. For more details see:
@@ -1107,14 +1162,15 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     }
 
     data.prompt            = prompt;
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
-    data.message_spans = common_chat_split_by_role(prompt, {
-        { "assistant", "<|start|>assistant" },
-        { "user",      "<|start|>user"      },
-        { "system",    "<|start|>developer" },
-        { "system",    "<|start|>system"    },
-        { "tool",      "<|start|>functions" },
-    });
+    if (inputs.want_spans) {  // RADIANCE: patches/0024
+        data.message_spans = common_chat_split_by_role(prompt, {
+            { "assistant", "<|start|>assistant" },
+            { "user",      "<|start|>user"      },
+            { "system",    "<|start|>developer" },
+            { "system",    "<|start|>system"    },
+            { "tool",      "<|start|>functions" },
+        });
+    }
 
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -1212,7 +1268,9 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
         return p.zero_or_more(start + any) + start + (final_msg | unsolicited);
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
@@ -1245,7 +1303,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
 
     if (inputs.add_generation_prompt && string_ends_with(data.prompt, "<turn|>\n")) {
         // This may happen if the model generates content + tool_call, the
@@ -1255,10 +1313,12 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
         data.prompt += data.generation_prompt;
     }
 
-    data.message_spans = common_chat_split_by_role(data.prompt, {
-        { "user",      "<|turn>user\n"  },
-        { "assistant", "<|turn>model\n" },
-    });
+    if (inputs.want_spans) {  // RADIANCE: patches/0024
+        data.message_spans = common_chat_split_by_role(data.prompt, {
+            { "user",      "<|turn>user\n"  },
+            { "assistant", "<|turn>model\n" },
+        });
+    }
 
     data.format            = COMMON_CHAT_FORMAT_PEG_GEMMA4;
     data.supports_thinking  = true;
@@ -1378,7 +1438,9 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
         return start + p.one_or_more(message);
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
@@ -1409,7 +1471,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
         ">>>all",
@@ -1479,7 +1541,9 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
         return generation_prompt + ret;
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -1510,7 +1574,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.preserved_tokens  = {
@@ -1614,7 +1678,9 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -1646,7 +1712,7 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.preserved_tokens  = {
@@ -1707,7 +1773,9 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
         return generation_prompt + reasoning + content + tool_calls + end;
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -1738,7 +1806,7 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.preserved_tokens  = {
@@ -1794,7 +1862,9 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
         return generation_prompt + reasoning + content + maybe_start + tool_calls + end;
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -1822,7 +1892,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = false;
     data.preserved_tokens  = {
@@ -1874,7 +1944,9 @@ static common_chat_params common_chat_params_init_gigachat_v3(
         return p.literal("assistant<|role_sep|>\n") + ret;
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
@@ -1900,7 +1972,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     common_chat_params data;
 
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
-    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
+    data.generation_prompt  = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking  = true;
     data.thinking_start_tag = "<think>";
@@ -2055,7 +2127,9 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
 
-    data.parser = parser.save();
+    if (inputs.want_parser) {  // RADIANCE: patches/0024
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
@@ -2458,6 +2532,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
 
     params.parallel_tool_calls = inputs.parallel_tool_calls;
+    params.want_parser         = inputs.want_parser;   // RADIANCE: patches/0024
+    params.want_grammar        = inputs.want_grammar;
+    params.want_spans          = inputs.want_spans;
 
     if (params.tools.is_array()) {
         if (params.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !params.grammar.empty()) {
@@ -2504,7 +2581,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             delimiters.push_back({ "user", autoparser.user_start });
         }
 
-        if (!delimiters.empty()) {
+        if (!delimiters.empty() && inputs.want_spans) {  // RADIANCE: patches/0024
             auto_params.message_spans = common_chat_split_by_role(auto_params.prompt, delimiters);
         }
 
@@ -2513,9 +2590,13 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             auto_params.thinking_start_tag = trim_whitespace(autoparser.reasoning.start);
             auto_params.thinking_end_tag   = trim_whitespace(autoparser.reasoning.end);
         }
-        common_peg_arena arena;
-        arena.load(auto_params.parser);
-        LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
+        // RADIANCE: loaded back only to be printed, and there is nothing to load when the caller
+        // asked for no parser (patches/0024).
+        if (!auto_params.parser.empty()) {
+            common_peg_arena arena;
+            arena.load(auto_params.parser);
+            LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
+        }
         return auto_params;
     } catch (const std::exception & e) {
         throw std::invalid_argument(std::string("Unable to generate parser for this template. Automatic parser generation failed: ") + e.what());

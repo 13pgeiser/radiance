@@ -44,7 +44,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     // Create the result structure
     common_chat_params data;
     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
-    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs, data.prompt);  // RADIANCE
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = autoparser.preserved_tokens;
 
@@ -69,9 +69,6 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
         data.prompt += data.generation_prompt;
     }
 
-    auto parser = autoparser.build_parser(inputs, parser_generation_prompt);
-    data.parser = parser.save();
-
     // Build grammar if tools are present
     bool has_tools =
         autoparser.tools.format.mode != tool_format::NONE && inputs.tools.is_array() && !inputs.tools.empty();
@@ -79,9 +76,21 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
                                                                                   autoparser.tools.format.per_call_start;
 
     bool has_response_format = !inputs.json_schema.empty() && inputs.json_schema.is_object();
-    bool include_grammar = has_response_format || (has_tools &&
+    // RADIANCE: a grammar the caller does not read is not built, and the parser is built only for
+    // a caller that reads it or for the grammar made from it (patches/0024). Building the grammar
+    // also refuses a schema the converter cannot take; a caller that skips it has to refuse that
+    // itself.
+    bool include_grammar = inputs.want_grammar && (has_response_format || (has_tools &&
             ((inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO && !trigger_marker.empty()) ||
-              inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
+              inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)));
+    if (!inputs.want_parser && !include_grammar) {
+        return data;
+    }
+
+    auto parser = autoparser.build_parser(inputs, parser_generation_prompt);
+    if (inputs.want_parser) {
+        data.parser = parser.save();
+    }
 
     if (include_grammar) {
         data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;

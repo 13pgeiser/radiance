@@ -56,6 +56,21 @@ struct ChatOptions {
     bool        add_eos = false;
     std::map<std::string, std::string> template_kwargs;
     bool        quiet = false;                  /* a refusal is not logged: a startup probe */
+    /* What the caller reads back besides the prompt. The lifted render also builds a PEG reply
+     * parser (ChatPrompt::parser) and, for tools or a response format, a GBNF grammar (grammar,
+     * grammar_lazy, grammar_triggers): serialising the parser and converting every tool schema
+     * cost milliseconds a request. The server reads replies with chatparse.h and builds its
+     * grammar from the reply format (chatfmt.h), so its bridge asks for neither where it can
+     * (vendor/patches/0024). The differential tests keep both.
+     *
+     * Not every path honours both. The template analyser's, the usual one, builds neither what is
+     * not wanted nor the parser at all unless the parser or the grammar is; the nine hand-written
+     * handlers (Gemma 4's and the others) always build their grammar and only skip serialising
+     * the parser. Building a grammar is also how a schema the converter cannot take is refused,
+     * so a caller that clears want_grammar gives that refusal up for the analyser's path and has
+     * to make it itself: the server's bridge asks chat_format_grammar_covers. */
+    bool        want_parser = true;
+    bool        want_grammar = true;
 };
 
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */
@@ -77,8 +92,9 @@ struct ChatPrompt {
     std::string thinking_start_tag, thinking_end_tag;
 
     /* The auto-parser's verdict on this render: `format` is an opaque common_chat_format value,
-     * `parser` the PEG grammar it derived. The engine parses replies with chatparse.h; these are
-     * kept for the differential tests that compare the two. */
+     * `parser` the PEG grammar it derived (empty unless ChatOptions::want_parser). The engine
+     * parses replies with chatparse.h; these are kept for the differential tests that compare the
+     * two. */
     int         format = 0;
     std::string parser;
 

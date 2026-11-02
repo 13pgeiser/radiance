@@ -17,18 +17,30 @@
  * calls in production.
  */
 #include "rad_test.h"
+#include "work_counter.h"
 
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
+/* For jinja::enable_debug, the engine's trace, which counts a request's renders, and the lifted
+ * render itself, which renders a template with no analysis around it. */
+#include "llama/common/chat.h"
+#include "llama/common/chat-auto-parser.h"
+#include "llama/common/jinja/runtime.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
+
+#include <unistd.h>
 
 using namespace rad;
 using json = nlohmann::ordered_json;
@@ -348,6 +360,489 @@ TEST(every_shipped_template_renders_as_reference_jinja_does) {
     }
     /* Five templates, every case each one renders. */
     CHECK(compared >= 74);
+}
+
+/* ------------------------------------------------------------------ what a request builds */
+
+/* Everything written to stdout while `fn` runs, where the jinja engine's trace goes. */
+static std::string stdout_of(const std::function<void()>& fn) {
+    std::string out;
+    FILE* tmp = std::tmpfile();
+    CHECK(tmp != nullptr);
+    std::fflush(stdout);
+    const int saved = tmp ? dup(1) : -1;
+    CHECK(saved >= 0);
+    if (saved < 0) {
+        if (tmp) std::fclose(tmp);
+        fn();
+        return out;
+    }
+    dup2(fileno(tmp), 1);
+    fn();
+    std::fflush(stdout);
+    dup2(saved, 1);
+    close(saved);
+    std::rewind(tmp);
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, tmp)) > 0) out.append(buf, n);
+    std::fclose(tmp);
+    return out;
+}
+
+/* How many times one request runs the template. The engine's trace (jinja::enable_debug) names
+ * every variable a render sets, `messages` once a render. The first apply of a template also
+ * analyses it, which renders it many times and is kept for the template, so the count is taken
+ * on a second one. */
+static size_t renders_per_request(const ChatTemplate& t, const json& msgs, const json& tools,
+                                  const ChatOptions& opt) {
+    ChatPrompt warm;
+    if (t.apply(msgs, tools, opt, &warm) < 0) return 0;
+    const std::string trace = stdout_of([&] {
+        jinja::enable_debug(true);
+        ChatPrompt p;
+        t.apply(msgs, tools, opt, &p);
+        jinja::enable_debug(false);
+    });
+    size_t n = 0;
+    for (size_t at = 0; (at = trace.find("setting key 'messages'", at)) != std::string::npos; ++at)
+        ++n;
+    return n;
+}
+
+/* A request renders its template twice: once for the prompt, and once with add_generation_prompt
+ * flipped for the other half of the diff that finds the generation prompt. The prompt is the
+ * half rendered with the request's own flag, so it is not rendered again (vendor/patches/0023);
+ * it was three renders, the longest part of a long agent turn's CPU time before its prefill.
+ * Through the auto-parser (ChatML, Qwen with tools) and a specialised path (Gemma 4's). */
+TEST(a_request_renders_its_template_twice) {
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Read /work/a.py." } } });
+    ChatOptions opt;
+    opt.quiet = true;
+
+    ChatTemplate chatml;
+    CHECK_OK(chatml.load(ChatTemplate::chatml_source(), "", ""));
+    CHECK_EQ(renders_per_request(chatml, msgs, json(), opt), (size_t)2);
+    ChatOptions bare = opt;
+    bare.add_generation_prompt = false;
+    CHECK_EQ(renders_per_request(chatml, msgs, json(), bare), (size_t)2);
+
+    if (qwen().need()) CHECK_EQ(renders_per_request(*qwen().t, msgs, tools_json(), opt), (size_t)2);
+
+    ChatTemplate gemma;
+    CHECK_OK(gemma.load(read_file(std::string(RAD_CHAT_FIXTURES) + "/gemma4/chat_template.jinja"),
+                        "<bos>", "<eos>"));
+    CHECK_EQ(renders_per_request(gemma, msgs, tools_json(), opt), (size_t)2);
+}
+
+/* Scopes as jinja2 has them, through the paths vendor/patches/0025 made cheaper: a loop's
+ * assignments stay in the loop and a namespace's do not, a macro reads the variables of the scope
+ * it was defined in, a filtered loop counts only what passed, an empty one runs its else, and a
+ * dictionary keeps a key's first place and its last value. The text is what the engine rendered
+ * before the patch, and what Python's jinja2 renders. */
+TEST(scopes_loops_macros_and_dictionaries_render_as_jinja2_does) {
+    const std::string src =
+        "{%- set ns = namespace(count=0, last='') -%}"
+        "{%- set outer = 'top' -%}"
+        "{%- macro tag(name, suffix='!') -%}<{{ name | upper }}{{ suffix }}{{ outer }}>"
+        "{%- endmacro -%}"
+        "{%- for m in messages if m.role != 'system' -%}"
+        "{%- set outer = 'loop' -%}"
+        "{%- set ns.count = ns.count + 1 -%}"
+        "{%- set ns.last = m.role -%}"
+        "{{ loop.index }}/{{ loop.length }}{{ '^' if loop.first }}{{ '$' if loop.last }}"
+        "{{ tag(m.role) }}{{ tag(m.role, '?') }}{{ m.content | trim | replace('a', 'A') }}"
+        "{%- if m.content is string -%}#{{ m.content | length }}{%- endif -%}"
+        "{%- for w in m.content.split(' ') if w -%}[{{ w }}{{ outer }}{{ loop.index }}]"
+        "{%- endfor -%};"
+        "{%- endfor -%}"
+        "|{{ outer }}|{{ ns.count }}|{{ ns.last }}|"
+        "{%- set d = {'b': 1, 'a': 2, 'b': 5} -%}"
+        "{%- for k, v in d.items() -%}{{ k }}={{ v }},{%- endfor -%}"
+        "{{- 'a' in d -}}{{- 'z' in d -}}"
+        "{%- for k in d -%}({{ k }}){%- endfor -%}"
+        "{%- for x in [3, 1, 2] if x > 1 -%}{{ x }}{{ loop.length }}{%- else -%}none{%- endfor -%}"
+        "{%- for x in [] -%}{{ x }}{%- else -%}<empty>{%- endfor -%}"
+        "{{- messages | selectattr('role', 'equalto', 'user') | map(attribute='content') | "
+        "join('+') -}}"
+        "{%- if add_generation_prompt -%}<gen>{%- endif -%}";
+    common_chat_template tmpl(src, "", "");
+    autoparser::generation_params in;
+    in.messages = json::parse(R"([{"role":"system","content":"sys"},
+                                  {"role":"user","content":" a banana  split "},
+                                  {"role":"assistant","content":"ok"},
+                                  {"role":"user","content":"last one"}])");
+    in.add_generation_prompt = true;
+    std::string got;
+    try {
+        got = common_chat_template_direct_apply(tmpl, in);
+    } catch (const std::exception& e) {
+        got = std::string("threw: ") + e.what();
+    }
+    CHECK_EQ(got, std::string("1/3^<USER!top><USER?top>A bAnAnA  split#17[aloop1][bananaloop2]"
+                              "[splitloop3];2/3<ASSISTANT!top><ASSISTANT?top>ok#2[okloop1];"
+                              "3/3$<USER!top><USER?top>lAst one#8[lastloop1][oneloop2];"
+                              "|top|3|user|b=5,a=2,TrueFalse(b)(a)3222<empty>"
+                              " a banana  split +last one<gen>"));
+}
+
+/* The generation prompt is what rendering with add_generation_prompt adds to rendering without it,
+ * on every shipped template and golden conversation, tool results included, where a template may
+ * open the assistant turn differently: making the prompt one of the two renders changed none. */
+TEST(the_generation_prompt_is_what_the_assistant_opener_adds_to_the_conversation) {
+    const std::string root = RAD_CHAT_FIXTURES;
+    const json spec = json::parse(read_file(root + "/golden/cases.json"), nullptr, false);
+    REQUIRE(spec.is_object());
+    size_t compared = 0;
+    for (const auto& [model, info] : spec["models"].items()) {
+        ChatTemplate t;
+        CHECK_OK(t.load(read_file(root + "/" + model + "/chat_template.jinja"),
+                        info["bos"].get<std::string>(), info["eos"].get<std::string>()));
+        if (!t.ready()) continue;
+        for (const json& c : spec["cases"]) {
+            ChatOptions opt;
+            opt.enable_thinking = c.value("enable_thinking", true);
+            opt.quiet = true;
+            if (c.contains("kwargs"))
+                for (const auto& [k, v] : c["kwargs"].items()) opt.template_kwargs[k] = v.dump();
+            const json tools = c.value("tools", false) ? spec["tools"] : json();
+            ChatPrompt with, without;
+            opt.add_generation_prompt = true;
+            if (t.apply(c["messages"], tools, opt, &with) < 0) continue;
+            opt.add_generation_prompt = false;
+            if (t.apply(c["messages"], tools, opt, &without) < 0) continue;
+            size_t k = 0;
+            while (k < with.prompt.size() && k < without.prompt.size() &&
+                   with.prompt[k] == without.prompt[k])
+                ++k;
+            ++compared;
+            if (with.generation_prompt != with.prompt.substr(k))
+                ::radtest::fail(__FILE__, __LINE__, model + "/" + c["name"].get<std::string>() +
+                                ": generation prompt \"" + with.generation_prompt +
+                                "\", the renders differ by \"" + with.prompt.substr(k) + "\"");
+        }
+    }
+    CHECK(compared >= 60);
+}
+
+/* A caller that reads neither the template's reply parser nor its grammar gets neither built where
+ * the render can do without (vendor/patches/0024), and everything it does read is what a full
+ * render returns: the prompt, the generation prompt, the tokens to preserve, the stops and the
+ * reasoning markers. A grammar asked for without the parser is still built from it, the same.
+ *
+ * Through the template analyser (Qwen) neither is built. Through a hand-written handler (Gemma 4's)
+ * the parser is not serialised, and the grammar is built whatever the caller asked: building it
+ * also refuses a tool it cannot take, which a caller that skipped it would have to refuse itself
+ * (the_handlers_refuse_what_their_grammar_refuses). */
+TEST(what_the_caller_does_not_read_is_not_built) {
+    ChatTemplate gemma;
+    CHECK_OK(gemma.load(read_file(std::string(RAD_CHAT_FIXTURES) + "/gemma4/chat_template.jinja"),
+                        "<bos>", "<eos>"));
+    if (!qwen().need() || !gemma.ready()) return;
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Read /work/a.py." } } });
+    struct Path {
+        const ChatTemplate* t;
+        bool handler;   /* builds its grammar whatever is asked */
+    };
+    for (const Path& path : { Path{ qwen().t, false }, Path{ &gemma, true } }) {
+        const ChatTemplate* t = path.t;
+        for (const char* schema :
+             { "", R"({"type":"object","properties":{"n":{"type":"integer"}}})" }) {
+            ChatOptions full;
+            full.quiet = true;
+            full.json_schema = schema;
+            const json tools = *schema ? json() : tools_json();
+            ChatPrompt a;
+            REQUIRE_EQ(t->apply(msgs, tools, full, &a), RAD_OK);
+            REQUIRE(!a.parser.empty());
+            REQUIRE(!a.grammar.empty());
+
+            ChatOptions lean = full;
+            lean.want_parser = false;
+            lean.want_grammar = false;
+            ChatPrompt b;
+            REQUIRE_EQ(t->apply(msgs, tools, lean, &b), RAD_OK);
+            CHECK(b.parser.empty());
+            if (path.handler) {
+                CHECK_EQ(b.grammar, a.grammar);
+                CHECK_EQ(b.grammar_lazy, a.grammar_lazy);
+                CHECK_EQ(b.grammar_triggers.size(), a.grammar_triggers.size());
+            } else {
+                CHECK(b.grammar.empty());
+                CHECK(!b.grammar_lazy);
+                CHECK(b.grammar_triggers.empty());
+            }
+            CHECK_EQ(b.prompt, a.prompt);
+            CHECK_EQ(b.generation_prompt, a.generation_prompt);
+            CHECK(b.preserved_tokens == a.preserved_tokens);
+            CHECK(b.additional_stops == a.additional_stops);
+            CHECK_EQ(b.supports_thinking, a.supports_thinking);
+            CHECK_EQ(b.thinking_start_tag, a.thinking_start_tag);
+            CHECK_EQ(b.thinking_end_tag, a.thinking_end_tag);
+            CHECK_EQ(b.format, a.format);
+
+            ChatOptions grammar_only = full;
+            grammar_only.want_parser = false;
+            ChatPrompt g;
+            REQUIRE_EQ(t->apply(msgs, tools, grammar_only, &g), RAD_OK);
+            CHECK(g.parser.empty());
+            CHECK_EQ(g.grammar, a.grammar);
+            CHECK_EQ(g.grammar_lazy, a.grammar_lazy);
+            CHECK_EQ(g.grammar_triggers.size(), a.grammar_triggers.size());
+            for (size_t i = 0; i < g.grammar_triggers.size() && i < a.grammar_triggers.size(); ++i)
+                CHECK_EQ(g.grammar_triggers[i].value, a.grammar_triggers[i].value);
+        }
+    }
+}
+
+/* Building the grammar is how a schema it cannot take is refused, and the hand-written handlers
+ * build it whatever the caller asked (the converter refuses a `not` that is a real complement), where
+ * the template analyser's generator builds it only when asked. A caller that switches the grammar
+ * off for the analyser's path has to refuse that itself, and the server's bridge does
+ * (chat_format_grammar_covers); the handlers need nothing from it. */
+TEST(the_handlers_refuse_what_their_grammar_refuses) {
+    ChatTemplate gemma;
+    CHECK_OK(gemma.load(read_file(std::string(RAD_CHAT_FIXTURES) + "/gemma4/chat_template.jinja"),
+                        "<bos>", "<eos>"));
+    if (!qwen().need() || !gemma.ready()) return;
+    const json msgs = json::array({ { { "role", "user" }, { "content", "Answer in JSON." } } });
+    const std::string bad =
+        R"({"type":"object","properties":{"x":{"not":{"type":"string"}}},"required":["x"]})";
+    const std::string good = R"({"type":"object","properties":{"n":{"type":"integer"}}})";
+    for (const bool lean : { false, true }) {
+        ChatOptions o;
+        o.quiet = true;
+        o.want_parser = !lean;
+        o.want_grammar = !lean;
+        ChatPrompt p;
+        o.json_schema = bad;
+        CHECK(gemma.apply(msgs, json(), o, &p) < 0);
+        CHECK(p.error.find("refused") != std::string::npos);
+        /* The analyser's path refuses it only if it built the grammar. */
+        CHECK_EQ(qwen().t->apply(msgs, json(), o, &p) < 0, !lean);
+        o.json_schema = good;
+        CHECK_OK(gemma.apply(msgs, json(), o, &p));
+        CHECK_OK(qwen().t->apply(msgs, json(), o, &p));
+    }
+}
+
+/* The handlers' routes, each carried by a template of its own. llama.cpp routes a template to one
+ * of its nine hand-written handlers by text it looks for in the source, so a template that carries
+ * that text in a comment and renders plainly runs the handler. Gemma 4's is a shipped fixture;
+ * the other eight are not, and run here, each through the changes of patches 0023 and 0024: the
+ * generation prompt is the other half of the render, taken from the prompt the handler just made,
+ * and the parser the caller did not read is not serialised. */
+TEST(each_hand_written_handler_makes_its_generation_prompt_from_its_prompt) {
+    struct Route {
+        const char* name;
+        const char* text;   /* what the router looks for */
+    };
+    const Route routes[] = {
+        { "Ministral 3", "[SYSTEM_PROMPT] [TOOL_CALLS] [ARGS]" },
+        { "GPT-OSS", "<|channel|>" },
+        { "Functionary v3.2", ">>>all >>>${recipient}" },
+        { "Kimi K2", "<|tool_calls_section_begin|> <|tool_call_begin|>" },
+        { "LFM2", "<|tool_list_start|> <|tool_list_end|>" },
+        { "LFM2.5", "List of tools: [" },
+        { "GigaChat v3", "<|role_sep|> <|message_sep|>" },
+        { "DeepSeek V3.2", "dsml_token function_calls DSML" },
+    };
+    const json tool_turn = json::parse(R"([
+        {"role":"user","content":"Read a."},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+         "function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"contents"}])");
+    const json chat_turn = json::parse(R"([
+        {"role":"user","content":"Hi."},{"role":"assistant","content":"Hello."},
+        {"role":"user","content":"Read a."}])");
+    size_t compared = 0;
+    for (const Route& r : routes) {
+        const std::string src = std::string("{#- ") + r.text + " -#}"
+            "{%- if tools -%}{{- '<|tools|>' ~ (tools | tojson) ~ '\\n' -}}{%- endif -%}"
+            "{%- for m in messages -%}{{- '<|' ~ m.role ~ '|>' -}}"
+            "{%- if m.content is string -%}{{- m.content -}}"
+            "{%- elif m.content -%}{%- for c in m.content -%}{{- c.text -}}{%- endfor -%}{%- endif -%}"
+            "{%- if m.tool_calls -%}{{- '[' ~ (m.tool_calls | length) ~ ' calls]' -}}{%- endif -%}"
+            "{{- '\\n' -}}{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{- '<|assistant|>\\n' -}}{%- endif -%}";
+        ChatTemplate t;
+        if (t.load(src, "", "") < 0 || !t.ready()) {
+            ::radtest::fail(__FILE__, __LINE__, std::string(r.name) + ": the template did not load");
+            continue;
+        }
+        for (const json* turn : { &tool_turn, &chat_turn }) {
+            for (const json& tools : { json(), tools_json() }) {
+                ChatOptions o;
+                o.quiet = true;
+                ChatPrompt with, without, lean;
+                o.add_generation_prompt = true;
+                const int a = t.apply(*turn, tools, o, &with);
+                o.add_generation_prompt = false;
+                const int b = t.apply(*turn, tools, o, &without);
+                o.add_generation_prompt = true;
+                o.want_parser = false;
+                const int c = t.apply(*turn, tools, o, &lean);
+                if (a < 0 || b < 0 || c < 0) {
+                    ::radtest::fail(__FILE__, __LINE__,
+                                    std::string(r.name) + ": the handler refused the conversation: " +
+                                    with.error + without.error + lean.error);
+                    continue;
+                }
+                ++compared;
+                size_t k = 0;
+                while (k < with.prompt.size() && k < without.prompt.size() &&
+                       with.prompt[k] == without.prompt[k])
+                    ++k;
+                const std::string why = std::string(r.name) + (tools.empty() ? ", no tools" : ", tools");
+                CHECK_EQ(with.generation_prompt, with.prompt.substr(k));
+                /* It is what the flag adds, whether or not the request set it. */
+                CHECK_EQ(without.generation_prompt, with.generation_prompt);
+                CHECK_EQ(lean.prompt, with.prompt);
+                CHECK_EQ(lean.generation_prompt, with.generation_prompt);
+                CHECK(lean.parser.empty());
+                CHECK(!with.parser.empty());
+                if (with.generation_prompt != with.prompt.substr(k))
+                    std::fprintf(stderr, "    %s\n", why.c_str());
+                if (!tools.empty()) {
+                    CHECK(!with.grammar.empty());          /* built by the handler... */
+                    CHECK_EQ(lean.grammar, with.grammar);  /* ...whatever the caller read */
+                }
+            }
+        }
+    }
+    CHECK(compared >= 32);
+
+    /* A tool whose schema the converter cannot take is refused by a handler that converts it in
+     * its grammar, as with the parser and grammar asked for, so the grammar switched off changes
+     * no verdict. */
+    const json bad = json::parse(R"([{"type":"function","function":{"name":"bad","parameters":
+        {"type":"object","properties":{"x":{"not":{"type":"string"}}},"required":["x"]}}}])");
+    size_t refused = 0;
+    for (const Route& r : routes) {
+        const std::string src = std::string("{#- ") + r.text + " -#}"
+            "{%- if tools -%}{{- tools | tojson -}}{%- endif -%}"
+            "{%- for m in messages -%}{{- m.content -}}{%- endfor -%}";
+        ChatTemplate t;
+        if (t.load(src, "", "") < 0 || !t.ready()) continue;
+        ChatOptions o;
+        o.quiet = true;
+        ChatPrompt p;
+        const int full = t.apply(chat_turn, bad, o, &p);
+        o.want_parser = false;
+        o.want_grammar = false;
+        const int lean = t.apply(chat_turn, bad, o, &p);
+        if (full != lean)
+            ::radtest::fail(__FILE__, __LINE__, std::string(r.name) + ": refused " +
+                            (full < 0 ? "with" : "without") + " the grammar asked for, not " +
+                            (full < 0 ? "without" : "with"));
+        refused += full < 0;
+    }
+    CHECK(refused >= 3);
+}
+
+/* An object keeps one entry for a key however it came to be, which patches/0026's replace relies
+ * on: the entry to overwrite is the one holding the key object the index holds, both written only
+ * by insert() and the constructors, always with the same object. A key set twice, in a copy that
+ * a sort has reordered (dictsort's), and in a scope copied from its parent (every loop and macro
+ * call) keeps its place and takes its last value; a copy does not write through to its source. A
+ * vendor refresh that writes either container elsewhere would grow a second entry for a key, and
+ * every iteration over the object would see it. */
+TEST(an_object_keeps_one_entry_per_key_however_it_was_built) {
+    auto num = [](int64_t n) -> jinja::value { return jinja::mk_val<jinja::value_int>(n); };
+    auto entries = [](const std::vector<std::pair<jinja::value, jinja::value>>& o) {
+        std::string s;
+        for (const auto& kv : o) s += kv.first->as_string().str() + "=" + kv.second->as_string().str() + ",";
+        return s;
+    };
+    auto o = jinja::mk_val<jinja::value_object>();
+    o->insert("b", num(1));
+    o->insert("a", num(2));
+    o->insert("b", num(5));
+    CHECK_EQ(entries(o->val_obj), std::string("b=5,a=2,"));
+
+    /* A copy, as dictsort makes one, sorted and then written. */
+    jinja::value src = o;
+    auto sorted = jinja::mk_val<jinja::value_object>(src);
+    std::sort(sorted->val_obj.begin(), sorted->val_obj.end(), [](const auto& x, const auto& y) {
+        return x.first->as_string().str() < y.first->as_string().str();
+    });
+    CHECK_EQ(entries(sorted->val_obj), std::string("a=2,b=5,"));
+    sorted->insert("b", num(9));
+    sorted->insert("c", num(3));
+    sorted->insert("a", num(7));
+    CHECK_EQ(entries(sorted->val_obj), std::string("a=7,b=9,c=3,"));
+    CHECK_EQ(entries(o->val_obj), std::string("b=5,a=2,"));
+    CHECK_EQ(sorted->unordered.size(), (size_t)3);
+
+    /* An object copied whole, as a scope is from its parent (every loop and macro call), and
+     * then written. */
+    auto scope = std::make_shared<jinja::value_object_t>(*o);
+    scope->insert("a", num(8));
+    scope->insert("c", num(4));
+    scope->insert("b", num(6));
+    CHECK_EQ(entries(scope->val_obj), std::string("b=6,a=8,c=4,"));
+    CHECK_EQ(scope->unordered.size(), (size_t)3);
+    CHECK_EQ(entries(o->val_obj), std::string("b=5,a=2,"));
+
+    /* A scope itself: a variable set in the child shadows the parent's and does not reach it. */
+    jinja::context parent("");
+    parent.set_val("x", num(1));
+    parent.set_val("y", num(2));
+    jinja::context child(parent);
+    child.set_val("x", num(10));
+    child.set_val("z", num(3));
+    child.set_val("x", num(11));
+    auto lookup = [&](jinja::context& c, const char* k) { return c.get_val(k)->as_string().str(); };
+    CHECK_EQ(lookup(child, "x"), std::string("11"));
+    CHECK_EQ(lookup(child, "y"), std::string("2"));
+    CHECK_EQ(lookup(child, "z"), std::string("3"));
+    CHECK_EQ(lookup(parent, "x"), std::string("1"));
+    CHECK(parent.get_val("z")->is_undefined());
+
+    /* Through a template: a dictionary sorted by key and written to as a namespace attribute is. */
+    common_chat_template tmpl(
+        "{%- set d = {'b': 1, 'a': 2} -%}{%- set e = d | dictsort -%}"
+        "{%- set ns = namespace(k=0) -%}{%- set ns.k = 1 -%}{%- set ns.k = ns.k + 1 -%}"
+        "{%- for k, v in e.items() -%}{{ k }}{{ v }},{%- endfor -%}{{ ns.k }}{{ e | length }}", "", "");
+    autoparser::generation_params in;
+    CHECK_EQ(common_chat_template_direct_apply(tmpl, in), std::string("a2,b1,22"));
+}
+
+/* The work of rendering a loop of `n` items, two parts of text each, in radtest::Work's unit, and
+ * the text. Without an instruction counter the unit is CPU time, so a first, untimed render faults
+ * in the pages and the least of three is taken, as tokenizer_perf_test.cpp does. */
+static uint64_t loop_render_work(int n, std::string* out) {
+    common_chat_template tmpl("{%- for i in range(" + std::to_string(n) +
+                              ") -%}{{ i }},{%- endfor -%}", "", "");
+    autoparser::generation_params in;
+    const bool exact = radtest::work().exact();
+    if (!exact) *out = common_chat_template_direct_apply(tmpl, in);
+    uint64_t best = UINT64_MAX;
+    for (int r = 0; r < (exact ? 1 : 3); ++r)
+        best = std::min(best, radtest::work().of(
+                                  [&] { *out = common_chat_template_direct_apply(tmpl, in); }));
+    return best;
+}
+
+/* A render's work is linear in what it writes: four times a loop's items, four times the parts to
+ * gather and join, about four times the work. Gathering a block's text copied all it had gathered
+ * once per part it added, and joining neighbouring parts moved every later part once per part it
+ * joined, so four times the items cost fourteen times the instructions, and 4000 items thirty
+ * times what they cost now (vendor/patches/0026). The text is the same either way. */
+TEST(a_long_render_costs_what_it_writes) {
+    std::string one, four;
+    const uint64_t a = loop_render_work(1000, &one), b = loop_render_work(4000, &four);
+    std::string want;
+    for (int i = 0; i < 4000; ++i) {
+        want += std::to_string(i) + ",";
+        if (i == 999) CHECK_EQ(one, want);
+    }
+    CHECK_EQ(four, want);
+    std::fprintf(stderr, "    1000 items %llu, 4000 items %llu %s, ratio %.2f\n",
+                 (unsigned long long)a, (unsigned long long)b, radtest::work().unit(),
+                 (double)b / (double)a);
+    CHECK((double)b / (double)a > 2.6);
+    CHECK((double)b / (double)a < (radtest::work().exact() ? 6.0 : 8.0));
 }
 
 /* ------------------------------------------------------------------ reading the reply back */

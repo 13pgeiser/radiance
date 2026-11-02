@@ -242,6 +242,11 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     in.add_bos               = opt.add_bos || impl_->add_bos;
     in.add_eos               = opt.add_eos || impl_->add_eos;
     in.reasoning_format      = common_reasoning_format_from_name(opt.reasoning_format);
+    in.want_parser           = opt.want_parser;
+    in.want_grammar          = opt.want_grammar;
+    /* ChatPrompt carries no message spans, so the PEG pass over the whole prompt that finds them
+     * (a few milliseconds a long conversation) is never made. */
+    in.want_spans            = false;
     in.continue_final_message =
         opt.continue_final.empty()          ? COMMON_CHAT_CONTINUATION_NONE
         : opt.continue_final == "content"   ? COMMON_CHAT_CONTINUATION_CONTENT

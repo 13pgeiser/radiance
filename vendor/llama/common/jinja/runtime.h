@@ -67,15 +67,15 @@ struct context {
     }
     ~context() = default;
 
-    context(const context & parent) : context() {
-        // inherit variables (for example, when entering a new scope)
-        auto & pvar = parent.env->as_ordered_object();
-        for (const auto & pair : pvar) {
-            set_val(pair.first, pair.second);
-        }
-        current_time = parent.current_time;
-        is_get_stats = parent.is_get_stats;
-        src = parent.src;
+    // RADIANCE: a new scope starts as a copy of its parent's variables, made in one piece. Upstream
+    // made a fresh scope (its own source string, the clock, six constants) and inserted the
+    // parent's variables one by one, each two hash lookups; every loop and every macro call makes
+    // a scope. The result is the same: the parent's variables in the parent's order, its six
+    // constants first, and fresh statistics (patches/0025).
+    context(const context & parent)
+        : src(parent.src), current_time(parent.current_time), is_get_stats(parent.is_get_stats),
+          env(std::make_shared<value_object_t>(*parent.env)) {
+        env->stats = value_t::stats_t();
     }
 
     value get_val(const std::string & name) {
@@ -604,7 +604,8 @@ static void gather_string_parts_recursive(const value & val, value_string & part
         std::string str_val = val->as_string().str();
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
-        auto items = cast_val<value_array>(val)->as_array();
+        // RADIANCE: read in place; `auto` copied the list, a reference count each (patches/0026)
+        const auto & items = cast_val<value_array>(val)->as_array();
         for (const auto & item : items) {
             /* RADIANCE: `val` is a block's statement results, and every block statement returns
              * a string, so a list or a dict among them is the value of an expression the template
@@ -644,14 +645,20 @@ struct runtime {
         value_string parts = mk_val<value_string>();
         gather_string_parts_recursive(val, parts);
         // join consecutive parts with the same type
+        // RADIANCE: in one pass. Erasing each joined part moved every part after it, quadratic in
+        // a long render's parts; each part is now moved at most once, into the place it ends in,
+        // and the joined text is the same (patches/0026).
         auto & p = parts->val_str.parts;
-        for (size_t i = 1; i < p.size(); ) {
-            if (p[i].is_input == p[i - 1].is_input) {
-                p[i - 1].val += p[i].val;
-                p.erase(p.begin() + i);
-            } else {
-                i++;
+        size_t kept = 0;
+        for (size_t i = 1; i < p.size(); ++i) {
+            if (p[i].is_input == p[kept].is_input) {
+                p[kept].val += p[i].val;
+            } else if (++kept != i) {
+                p[kept] = std::move(p[i]);
             }
+        }
+        if (!p.empty()) {
+            p.erase(p.begin() + (long)kept + 1, p.end());
         }
         return parts;
     }

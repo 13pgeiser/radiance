@@ -71,6 +71,11 @@ struct generation_params {
     bool                                  is_inference  = true;
     bool                                  add_inference = false;
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
+    // RADIANCE: common_chat_templates_inputs::want_parser, want_grammar and want_spans, read by
+    // peg_generator::generate_parser (patches/0024; see there for what the handlers read).
+    bool                                  want_parser   = true;
+    bool                                  want_grammar  = true;
+    bool                                  want_spans    = true;
 
     bool has_continuation() const {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();

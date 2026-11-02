@@ -289,7 +289,9 @@ using value_float = std::shared_ptr<value_float_t>;
 
 struct value_string_t : public value_t {
     value_string_t() { val_str = string(); }
-    value_string_t(const std::string & v) { val_str = string(v); }
+    // RADIANCE: the one part in place, not built aside and copied in; every key a template sets
+    // or looks up by name is one of these (patches/0026)
+    value_string_t(const std::string & v) { val_str.parts.push_back({false, v}); }
     value_string_t(const string & v) { val_str = v; }
     virtual std::string type() const override { return "String"; }
     virtual string as_string() const override { return val_str; }
@@ -306,7 +308,11 @@ struct value_string_t : public value_t {
     virtual const func_builtins & get_builtins() const override;
     virtual bool is_hashable() const override { return true; }
     virtual hasher unique_hash() const noexcept override {
-        const auto type_hash = typeid(*this).hash_code();
+        // RADIANCE: the type's hash taken once; hash_code() hashed the type's name again for
+        // every key looked up. The same value, so every key hashes as before (patches/0026).
+        static const size_t string_type_hash = typeid(value_string_t).hash_code();
+        const auto type_hash = typeid(*this) == typeid(value_string_t) ? string_type_hash
+                                                                        : typeid(*this).hash_code();
         auto hash = hasher();
         hash.update(&type_hash, sizeof(type_hash));
         val_str.hash_update(hash);
@@ -317,7 +323,8 @@ struct value_string_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {
-        return typeid(*this) == typeid(other) && val_str.str() == other.val_str.str();
+        // RADIANCE: without copying both strings out first (patches/0025)
+        return typeid(*this) == typeid(other) && val_str.equals(other.val_str);
     }
 };
 using value_string = std::shared_ptr<value_string_t>;
@@ -531,32 +538,50 @@ struct value_object_t : public value_t {
         if (is_immutable()) {
             throw std::runtime_error("Attempting to modify immutable type");
         }
-        if (has_key(key)) {
+        // RADIANCE: one lookup where has_key() and operator[] made two, with has_key()'s check
+        // (patches/0025)
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto it = unordered.find(key);
+        if (it != unordered.end()) {
             // if key exists, replace value in ordered list instead of appending
+            // RADIANCE: the entry is the one holding the key object the index holds: both are
+            // written only here and in the constructors, always with the same object. Comparing
+            // every name by value, a virtual call and a string compare each, made assigning a
+            // variable pay that for every variable in its scope (patches/0026).
             for (auto & pair : val_obj) {
-                if (*(pair.first) == *key) {
+                if (pair.first == it->first) {
                     pair.second = val;
                     replaced = true;
                     break;
                 }
             }
+            it->second = val;
+        } else {
+            unordered.emplace(key, val);
         }
-        unordered[key] = val;
         if (!replaced) {
             val_obj.push_back({key, val});
         }
     }
+    // RADIANCE: one lookup each, as insert() (patches/0025)
     virtual value & at(const value & key, value & default_val) override {
-        if (!has_key(key)) {
-            return default_val;
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
         }
-        return unordered.at(key);
+        auto it = unordered.find(key);
+        return it == unordered.end() ? default_val : it->second;
     }
     virtual value & at(const value & key) override {
-        if (!has_key(key)) {
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto it = unordered.find(key);
+        if (it == unordered.end()) {
             throw std::runtime_error("Key '" + key->as_string().str() + "' not found in value of type " + type());
         }
-        return unordered.at(key);
+        return it->second;
     }
     virtual value & at(const std::string & key, value & default_val) override {
         value key_val = mk_val<value_string>(key);

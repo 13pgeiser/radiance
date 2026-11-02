@@ -296,6 +296,12 @@ KeyPolicy request_key_policy();
 /* Parse. `body` is the raw request body; a malformed body is a 400 that says where. */
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                        OaiRequest* out, ApiError* err);
+/* The same for a body already parsed: the chat request another API's body was translated into
+ * (anthropic_to_chat, responses_to_chat), which is not serialised only to be parsed again. It is
+ * held to the bounds a body arriving as text is (check_request_object), so both forms of one
+ * request are refused or served alike. */
+int parse_chat_object(json body, const OaiDeps& d, const OaiLimits& lim, OaiRequest* out,
+                      ApiError* err);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -515,6 +521,11 @@ protected:
  * one (OaiRequest::context_management). Claude Code's per-request billing stamp in the system
  * prompt is held constant, as llama-server does, so consecutive turns can reuse the prefix
  * cache. */
+int anthropic_to_chat(const std::string& body, const OaiLimits& lim, json* chat,
+                      std::string* label, ApiError* err, bool* context_management = nullptr);
+/* The same, serialised: the chat body as a client would have sent it. The server hands the object
+ * to parse_chat_object instead; serialising it only to parse it again cost milliseconds per long
+ * conversation. */
 int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
                       std::string* label, ApiError* err, bool* context_management = nullptr);
 /* The non-streaming answer, and an error, in Anthropic's shapes. */
@@ -525,6 +536,10 @@ std::string anthropic_error_body(const ApiError& e);
  * storage and is refused; non-function tool types have no chat equivalent and are dropped, as
  * llama-server does. A namespace's function tools are flattened to "<namespace>__<name>", and
  * `*ns` (when given) maps each flattened name back for the reply's function_call items. */
+int responses_to_chat(const std::string& body, const OaiLimits& lim, json* chat,
+                      std::string* echo, ApiError* err,
+                      std::map<std::string, std::pair<std::string, std::string>>* ns = nullptr);
+/* The same, serialised, as anthropic_to_chat's. */
 int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
                       std::string* echo, ApiError* err,
                       std::map<std::string, std::pair<std::string, std::string>>* ns = nullptr);
@@ -659,6 +674,9 @@ json        parse_json_bounded(const std::string& body, int64_t max_ctx, bool* o
  * saying it is not one JSON object. */
 int         parse_request_object(const std::string& body, const OaiLimits& lim, json* b,
                                  ApiError* err);
+/* parse_request_object's bounds and refusals for a body built in memory rather than parsed: the
+ * same value count (a scalar or a container is one value, keys are not) and the same depth. */
+int         check_request_object(const json& b, const OaiLimits& lim, ApiError* err);
 int64_t     json_value_budget(int64_t max_ctx);
 constexpr int kJsonMaxDepth = 1024;
 

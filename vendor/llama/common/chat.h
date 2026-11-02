@@ -204,6 +204,18 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    // RADIANCE: whether the caller reads the result's `parser`, its `grammar` with
+    // `grammar_lazy` and `grammar_triggers`, and its `message_spans` (patches/0024).
+    //
+    // The differential analyser's generator builds none of what is not read, and not the parser
+    // at all unless it or the grammar is. The hand-written handlers (common_chat_params_init_*)
+    // honour want_parser (the parser is built, not serialised) and want_spans only: they build
+    // their grammar whatever want_grammar says, because building it also refuses what it cannot
+    // take (a schema the converter refuses). A caller that clears want_grammar gives up that
+    // refusal for the generator's path and must make it itself.
+    bool                                  want_parser  = true;
+    bool                                  want_grammar = true;
+    bool                                  want_spans   = true;
 };
 
 struct common_chat_params {
@@ -310,6 +322,13 @@ std::string common_chat_template_direct_apply(
 std::string common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,
     const autoparser::generation_params & inputs);
+
+// RADIANCE: the same, given `rendered`, common_chat_template_direct_apply(tmpl, inputs), which is
+// one of the two renders it diffs and so is not made again.
+std::string common_chat_template_generation_prompt(
+    const common_chat_template &          tmpl,
+    const autoparser::generation_params & inputs,
+    const std::string &                   rendered);
 
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,

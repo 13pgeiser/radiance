@@ -443,6 +443,15 @@ std::string str_or(const json& o, const char* k, const std::string& def = std::s
     auto it = o.find(k);
     return it != o.end() && it->is_string() ? it->get<std::string>() : def;
 }
+/* A member as it is, by reference, or `def` when absent. A message's or a tool result's content
+ * is most of an agent's request, and json::value() or a ternary with a temporary copies it. */
+const json& member_or(const json& o, const char* k, const json& def) {
+    auto it = o.find(k);
+    return it != o.end() ? *it : def;
+}
+const json kNullJson;
+const json kEmptyStringJson = "";
+const json kEmptyObjectJson = json::object();
 
 /* A conversation's label for /sessions: at most 128 bytes, cut at a UTF-8 character boundary
  * because the label is serialised into JSON. Control bytes are dropped at the door: the label
@@ -499,10 +508,9 @@ KeyPolicy request_key_policy() {
     return p;
 }
 
-/* The body of every generation endpoint: one JSON object, parsed into a bounded tree. */
-int parse_request_object(const std::string& body, const OaiLimits& lim, json* b, ApiError* err) {
-    bool over = false, deep = false;
-    *b = parse_json_bounded(body, lim.max_ctx, &over, &deep);
+/* The refusal of a body past a bound, or not one JSON object; RAD_OK for one that is fine. */
+static int request_object_refusal(bool deep, bool over, bool object, const OaiLimits& lim,
+                                  ApiError* err) {
     if (deep) {
         *err = err_bad("", "the request body nests more than " + std::to_string(kJsonMaxDepth) +
                                " levels deep");
@@ -516,11 +524,39 @@ int parse_request_object(const std::string& body, const OaiLimits& lim, json* b,
         *err = err_bad("", msg);
         return RAD_E_INVAL;
     }
-    if (b->is_discarded() || !b->is_object()) {
+    if (!object) {
         *err = err_bad("", "request body is not a JSON object");
         return RAD_E_INVAL;
     }
     return RAD_OK;
+}
+
+/* The body of every generation endpoint: one JSON object, parsed into a bounded tree. */
+int parse_request_object(const std::string& body, const OaiLimits& lim, json* b, ApiError* err) {
+    bool over = false, deep = false;
+    *b = parse_json_bounded(body, lim.max_ctx, &over, &deep);
+    return request_object_refusal(deep, over, !b->is_discarded() && b->is_object(), lim, err);
+}
+
+/* Counted as parse_json_bounded counts: every value once, scalars and containers alike, keys not
+ * at all; a value's depth is the number of containers around it. Iterative, because the tree may
+ * be as deep as the bound. The parser stops counting at the first bound broken, where this walk
+ * names depth first, as parse_request_object does: the two can disagree on which refusal a body
+ * breaking both bounds gets, never on whether it is refused. */
+int check_request_object(const json& b, const OaiLimits& lim, ApiError* err) {
+    const int64_t budget = json_value_budget(lim.max_ctx);
+    int64_t n = 0;
+    bool deep = false;
+    std::vector<std::pair<const json*, int>> todo{ { &b, 0 } };
+    while (!todo.empty() && !deep) {
+        const auto [j, depth] = todo.back();
+        todo.pop_back();
+        ++n;
+        if (depth > kJsonMaxDepth) deep = true;
+        else if (j->is_structured())
+            for (const json& c : *j) todo.push_back({ &c, depth + 1 });
+    }
+    return request_object_refusal(deep, n > budget, b.is_object(), lim, err);
 }
 
 /* ================================================================== sampling params */
@@ -1861,10 +1897,10 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
     return RAD_OK;
 }
 
-int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
-                       OaiRequest* out, ApiError* err) {
-    json b;
-    RAD_TRY(parse_request_object(body, lim, &b, err));
+/* The chat request in a body already parsed and bounded, which it consumes: the messages and the
+ * tools are moved out of it rather than copied. */
+static int chat_request(json& b, const OaiDeps& d, const OaiLimits& lim, OaiRequest* out,
+                        ApiError* err) {
     RAD_TRY(vet_keys(b, Endpoint::Chat, err));
 
     out->endpoint = Endpoint::Chat;
@@ -1890,7 +1926,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     auto mit = b.find("messages");
     if (mit == b.end()) { *err = err_bad("messages", "is required"); return RAD_E_INVAL; }
-    json messages = *mit;
+    /* Moved, not copied: nothing reads the body's messages again, and an agent's conversation
+     * is hundreds of kilobytes. */
+    json messages = std::move(*mit);
     /* Deprecated functions-API turns in current form: an assistant `function_call` becomes one
      * tool call and a `function` message its result, paired by synthesised call ids. */
     if (messages.is_array()) {
@@ -1989,7 +2027,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                 return RAD_E_INVAL;
             }
         }
-        tools = *tit;
+        tools = std::move(*tit);
         out->n_tools = (int)tools.size();
     }
 
@@ -2234,6 +2272,19 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
     out->prompts.push_back(std::move(p));
     return RAD_OK;
+}
+
+int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                       OaiRequest* out, ApiError* err) {
+    json b;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    return chat_request(b, d, lim, out, err);
+}
+
+int parse_chat_object(json body, const OaiDeps& d, const OaiLimits& lim, OaiRequest* out,
+                      ApiError* err) {
+    RAD_TRY(check_request_object(body, lim, err));
+    return chat_request(body, d, lim, out, err);
 }
 
 /* ================================================================== completions */
@@ -3683,7 +3734,7 @@ json fold_lowered_system(json msgs) {
 
 }  /* namespace */
 
-int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
+int anthropic_to_chat(const std::string& body, const OaiLimits& lim, json* chat,
                       std::string* label, ApiError* err, bool* context_management) {
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
@@ -3761,7 +3812,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                            "must be \"user\", \"assistant\" or \"system\", got \"" + role + "\"");
             return RAD_E_INVAL;
         }
-        const json content = m.contains("content") ? m.at("content") : json();
+        const json& content = member_or(m, "content", kNullJson);
         if (content.is_string()) {
             msgs.push_back(json{ { "role", role }, { "content", content } });
             continue;
@@ -3802,7 +3853,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 if (!member_str(blk, "id", "messages[].content[].id", &id, err) ||
                     !member_str(blk, "name", "messages[].content[].name", &name, err))
                     return RAD_E_INVAL;
-                const json input = blk.value("input", json::object());
+                const json& input = member_or(blk, "input", kEmptyObjectJson);
                 if (!input.is_object()) {
                     *err = err_bad("messages[].content[].input", "expected an object");
                     return RAD_E_INVAL;
@@ -3815,7 +3866,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 std::string use_id;
                 if (!member_str(blk, "tool_use_id", "messages[].content[].tool_use_id", &use_id, err))
                     return RAD_E_INVAL;
-                json rc = blk.contains("content") ? blk.at("content") : json("");
+                const json& rc = member_or(blk, "content", kEmptyStringJson);
                 json tc;
                 if (rc.is_string()) {
                     tc = rc;
@@ -3987,6 +4038,14 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
         if (label && !uid.empty()) *label = session_label_of(uid);
     }
 
+    *chat = std::move(o);
+    return RAD_OK;
+}
+
+int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
+                      std::string* label, ApiError* err, bool* context_management) {
+    json o;
+    RAD_TRY(anthropic_to_chat(body, lim, &o, label, err, context_management));
     *chat = o.dump();
     return RAD_OK;
 }
@@ -4289,7 +4348,7 @@ json response_object(const OaiRequest& r, const char* status, const json& output
 
 }  /* namespace */
 
-int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
+int responses_to_chat(const std::string& body, const OaiLimits& lim, json* chat,
                       std::string* echo, ApiError* err,
                       std::map<std::string, std::pair<std::string, std::string>>* ns) {
     json b;
@@ -4330,13 +4389,16 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
      * llama-server (e.g. chat_template_kwargs, top_k). Its own fields are translated below. The
      * chat stream's usage and progress chunks have no Responses frame and are dropped;
      * response.completed carries the usage. */
-    json o = b;
-    for (const char* k : { "input", "instructions", "tools", "tool_choice", "max_output_tokens",
-                           "reasoning", "text", "previous_response_id", "store", "metadata",
-                           "include", "truncation", "background", "conversation", "prompt",
-                           "stream_options", "return_progress", "logprobs", "top_logprobs",
-                           "n_probs" })
-        o.erase(k);
+    static const std::set<std::string> kOwn = {
+        "input", "instructions", "tools", "tool_choice", "max_output_tokens", "reasoning", "text",
+        "previous_response_id", "store", "metadata", "include", "truncation", "background",
+        "conversation", "prompt", "stream_options", "return_progress", "logprobs",
+        "top_logprobs", "n_probs" };
+    /* Only what passes through is copied: copying the whole body and erasing its own fields
+     * copied the conversation in `input` once for nothing. Order is kept, as erase kept it. */
+    json o = json::object();
+    for (auto it = b.begin(); it != b.end(); ++it)
+        if (!kOwn.count(it.key())) o[it.key()] = it.value();
     json msgs = json::array();
     if (b.contains("instructions") && b.at("instructions").is_string())
         msgs.push_back(json{ { "role", "system" }, { "content", b.at("instructions") } });
@@ -4356,7 +4418,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
             if (type == "message") {
                 std::string role;
                 if (!member_str(item, "role", "input[].role", &role, err)) return RAD_E_INVAL;
-                const json content = item.contains("content") ? item.at("content") : json("");
+                const json& content = member_or(item, "content", kEmptyStringJson);
                 if (role == "assistant") {
                     /* An earlier model turn: its text joins any preceding reasoning item or call
                      * of the same turn. */
@@ -4411,7 +4473,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 }
                 (*prev)["tool_calls"].push_back(std::move(call));
             } else if (type == "function_call_output") {
-                const json out = item.contains("output") ? item.at("output") : json("");
+                const json& out = member_or(item, "output", kEmptyStringJson);
                 json content;
                 if (out.is_string()) {
                     content = out;
@@ -4550,7 +4612,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
         else if (type == "json_object")
             o["response_format"] = json{ { "type", "json_object" } };
     }
-    *chat = o.dump();
+    *chat = std::move(o);
 
     json e;
     e["instructions"] = b.contains("instructions") ? b.at("instructions") : json(nullptr);
@@ -4568,6 +4630,15 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     e["store"] = false;
     e["truncation"] = "disabled";
     if (echo) *echo = e.dump();
+    return RAD_OK;
+}
+
+int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
+                      std::string* echo, ApiError* err,
+                      std::map<std::string, std::pair<std::string, std::string>>* ns) {
+    json o;
+    RAD_TRY(responses_to_chat(body, lim, &o, echo, err, ns));
+    *chat = o.dump();
     return RAD_OK;
 }
 

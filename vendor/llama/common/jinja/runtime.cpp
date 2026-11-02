@@ -82,7 +82,9 @@ value statement::execute(context & ctx) {
 
 value identifier::execute_impl(context & ctx) {
     auto it = ctx.get_val(val);
-    auto builtins = global_builtins();
+    // RADIANCE: bound, not copied: `auto` copied the whole table of global functions on every
+    // variable the template read (patches/0025).
+    const auto & builtins = global_builtins();
     if (!it->is_undefined()) {
         if (ctx.is_get_stats) {
             value_t::stats_t::mark_used(it);
@@ -299,7 +301,9 @@ static value try_builtin_func(context & ctx, const std::string & name, value & i
         value_t::stats_t::mark_used(input);
         input->stats.ops.insert(name);
     }
-    auto builtins = input->get_builtins();
+    // RADIANCE: bound, not copied: every attribute and filter looked up copied the type's table
+    // (patches/0025).
+    const auto & builtins = input->get_builtins();
     auto it = builtins.find(name);
     if (it != builtins.end()) {
         JJ_DEBUG("Binding built-in '%s'", name.c_str());
@@ -521,8 +525,6 @@ value for_statement::execute_impl(context & ctx) {
 
     std::vector<value> filtered_items;
     for (size_t i = 0; i < items.size(); ++i) {
-        context loop_scope(scope);
-
         value current = items[i];
 
         std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
@@ -568,6 +570,9 @@ value for_statement::execute_impl(context & ctx) {
         }
 
         if (select_expr && test_expr) {
+            // RADIANCE: the scope the filter is tested in is made only for a loop that has a
+            // filter; it was made for every item of every loop (patches/0025).
+            context loop_scope(scope);
             scope_update_fn(loop_scope);
             value test_val = test_expr->execute(loop_scope);
             if (!test_val->as_bool()) {
@@ -587,6 +592,10 @@ value for_statement::execute_impl(context & ctx) {
         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
         value_object loop_obj = mk_val<value_object>();
         loop_obj->has_builtins = false; // loop object has no builtins
+        // RADIANCE: room for its nine entries at once, where the list and the index grew and were
+        // copied as they filled, once per item of every loop (patches/0026)
+        loop_obj->val_obj.reserve(9);
+        loop_obj->unordered.reserve(9);
         loop_obj->insert("index", mk_val<value_int>(i + 1));
         loop_obj->insert("index0", mk_val<value_int>(i));
         loop_obj->insert("revindex", mk_val<value_int>(filtered_items.size() - i));

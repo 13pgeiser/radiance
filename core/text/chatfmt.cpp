@@ -797,6 +797,18 @@ bool chat_function_tool(const ojson& tool) {
            tool.contains("function");
 }
 
+bool chat_format_grammar_covers(const ChatFormat& f, const ChatGrammarRequest& req) {
+    /* chat_format_grammar's own cases, in its order: a response format is converted whatever the
+     * tools are, and with neither tools nor a format there is nothing to convert. */
+    if (req.json_schema && req.json_schema->is_object() && !req.json_schema->empty()) return true;
+    if (!req.tools || !req.tools->is_array() || req.tools->empty()) return true;
+    /* Then the branch that converts the typed arguments (the f.object_args() branch does not, a
+     * non-JSON value is not typed, and without a trigger the grammar is not built), and only for
+     * the tools it is built from. */
+    return f.has_tools() && !f.triggers.empty() && !f.object_args() &&
+           f.other_value == ChatValue::Json && req.only_tool.empty();
+}
+
 int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, ChatGrammar* out,
                         std::string* why) {
     *out = ChatGrammar{};

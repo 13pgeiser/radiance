@@ -38,6 +38,9 @@ struct string {
     void mark_input();
 
     std::string str() const;
+    // RADIANCE: str() == other.str() without building either string when both are one part
+    // (patches/0025)
+    bool equals(const string & other) const;
     size_t length() const;
     void hash_update(hasher & hash) const noexcept;
     bool all_parts_are_input() const;
@@ -47,7 +50,8 @@ struct string {
     // mark this string as input if other has ALL parts as input
     void mark_input_based_on(const string & other);
 
-    string append(const string & other);
+    // RADIANCE: this string, appended to, rather than a copy of it (patches/0026)
+    string & append(const string & other);
 
     // in-place transformations
 

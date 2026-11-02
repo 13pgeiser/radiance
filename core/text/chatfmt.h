@@ -210,6 +210,21 @@ bool chat_function_tool(const nlohmann::ordered_json& tool);
 int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, ChatGrammar* out,
                         std::string* why);
 
+/* Whether chat_format_grammar converts, for this request, every schema that the template's own
+ * grammar (the vendored one, which converts them too) would, so that a request one refuses the
+ * other refuses as well. Building that grammar is also how a schema the converter cannot take
+ * (a `not` that is a real complement, say) is refused at admission; a caller that
+ * does not build it asks this first, and builds it where the answer is no.
+ *
+ * Yes for a response format, which both convert and resolve the tools' references beside, and for
+ * a request without tools. For tools, only for a tagged format with a call trigger and JSON
+ * values, whose typed arguments are converted here as the vendored grammar converts them, and for
+ * a call that is not restricted to one tool (the vendored grammar converts every tool's schemas,
+ * this one the named tool's). No for an object-argument format, which reads no schema, a format
+ * whose values are not JSON, and a format with no trigger, for which a required call has no
+ * grammar here at all. */
+bool chat_format_grammar_covers(const ChatFormat& f, const ChatGrammarRequest& req);
+
 /* The markers the decoder must render as text so the parser sees them; the decoder otherwise
  * suppresses control tokens, and a format built from them would lose its structure. Every
  * non-empty delimiter, whitespace-trimmed and deduplicated, in the vendored analyser's order. A

@@ -1,0 +1,161 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 2ccfb39..529c817 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -899,7 +899,8 @@ static std::string common_chat_template_render(
+     const jinja::value results = runtime.execute(tmpl.prog);
+     auto parts = jinja::runtime::gather_string_parts(results);
+ 
+-    std::string result = parts->as_string().str();
++    // RADIANCE: read in place; as_string() copied the whole render first (patches/0026)
++    std::string result = parts->val_str.str();
+ 
+     // TODO: improve this later
+     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
+diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
+index 4e0d490..b8fc689 100644
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -592,6 +592,10 @@ value for_statement::execute_impl(context & ctx) {
+         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
+         value_object loop_obj = mk_val<value_object>();
+         loop_obj->has_builtins = false; // loop object has no builtins
++        // RADIANCE: room for its nine entries at once, where the list and the index grew and were
++        // copied as they filled, once per item of every loop (patches/0026)
++        loop_obj->val_obj.reserve(9);
++        loop_obj->unordered.reserve(9);
+         loop_obj->insert("index", mk_val<value_int>(i + 1));
+         loop_obj->insert("index0", mk_val<value_int>(i));
+         loop_obj->insert("revindex", mk_val<value_int>(filtered_items.size() - i));
+diff --git a/common/jinja/runtime.h b/common/jinja/runtime.h
+index 562f310..59d2313 100644
+--- a/common/jinja/runtime.h
++++ b/common/jinja/runtime.h
+@@ -604,7 +604,8 @@ static void gather_string_parts_recursive(const value & val, value_string & part
+         std::string str_val = val->as_string().str();
+         parts->val_str.append(str_val);
+     } else if (is_val<value_array>(val)) {
+-        auto items = cast_val<value_array>(val)->as_array();
++        // RADIANCE: read in place; `auto` copied the list, a reference count each (patches/0026)
++        const auto & items = cast_val<value_array>(val)->as_array();
+         for (const auto & item : items) {
+             /* RADIANCE: `val` is a block's statement results, and every block statement returns
+              * a string, so a list or a dict among them is the value of an expression the template
+@@ -644,15 +645,21 @@ struct runtime {
+         value_string parts = mk_val<value_string>();
+         gather_string_parts_recursive(val, parts);
+         // join consecutive parts with the same type
++        // RADIANCE: in one pass. Erasing each joined part moved every part after it, quadratic in
++        // a long render's parts; each part is now moved at most once, into the place it ends in,
++        // and the joined text is the same (patches/0026).
+         auto & p = parts->val_str.parts;
+-        for (size_t i = 1; i < p.size(); ) {
+-            if (p[i].is_input == p[i - 1].is_input) {
+-                p[i - 1].val += p[i].val;
+-                p.erase(p.begin() + i);
+-            } else {
+-                i++;
++        size_t kept = 0;
++        for (size_t i = 1; i < p.size(); ++i) {
++            if (p[i].is_input == p[kept].is_input) {
++                p[kept].val += p[i].val;
++            } else if (++kept != i) {
++                p[kept] = std::move(p[i]);
+             }
+         }
++        if (!p.empty()) {
++            p.erase(p.begin() + (long)kept + 1, p.end());
++        }
+         return parts;
+     }
+ };
+diff --git a/common/jinja/string.cpp b/common/jinja/string.cpp
+index b7bb06b..84f82d4 100644
+--- a/common/jinja/string.cpp
++++ b/common/jinja/string.cpp
+@@ -46,11 +46,14 @@ std::string string::str() const {
+     if (parts.size() == 1) {
+         return parts[0].val;
+     }
+-    std::ostringstream oss;
++    // RADIANCE: one allocation of the final length, where a stream grew and then copied its
++    // buffer out (patches/0026)
++    std::string out;
++    out.reserve(length());
+     for (const auto & part : parts) {
+-        oss << part.val;
++        out += part.val;
+     }
+-    return oss.str();
++    return out;
+ }
+ 
+ bool string::equals(const string & other) const {
+@@ -110,7 +113,10 @@ void string::mark_input_based_on(const string & other) {
+     }
+ }
+ 
+-string string::append(const string & other) {
++// RADIANCE: returns this string, not a copy of it: every caller that discarded the result paid
++// for a copy of the whole text so far, which made gathering a render's text quadratic in its
++// parts (patches/0026)
++string & string::append(const string & other) {
+     for (const auto & part : other.parts) {
+         parts.push_back(part);
+     }
+diff --git a/common/jinja/string.h b/common/jinja/string.h
+index beab4cb..a726cfa 100644
+--- a/common/jinja/string.h
++++ b/common/jinja/string.h
+@@ -50,7 +50,8 @@ struct string {
+     // mark this string as input if other has ALL parts as input
+     void mark_input_based_on(const string & other);
+ 
+-    string append(const string & other);
++    // RADIANCE: this string, appended to, rather than a copy of it (patches/0026)
++    string & append(const string & other);
+ 
+     // in-place transformations
+ 
+diff --git a/common/jinja/value.h b/common/jinja/value.h
+index fe6f7bb..ed035d2 100644
+--- a/common/jinja/value.h
++++ b/common/jinja/value.h
+@@ -289,7 +289,9 @@ using value_float = std::shared_ptr<value_float_t>;
+ 
+ struct value_string_t : public value_t {
+     value_string_t() { val_str = string(); }
+-    value_string_t(const std::string & v) { val_str = string(v); }
++    // RADIANCE: the one part in place, not built aside and copied in; every key a template sets
++    // or looks up by name is one of these (patches/0026)
++    value_string_t(const std::string & v) { val_str.parts.push_back({false, v}); }
+     value_string_t(const string & v) { val_str = v; }
+     virtual std::string type() const override { return "String"; }
+     virtual string as_string() const override { return val_str; }
+@@ -306,7 +308,11 @@ struct value_string_t : public value_t {
+     virtual const func_builtins & get_builtins() const override;
+     virtual bool is_hashable() const override { return true; }
+     virtual hasher unique_hash() const noexcept override {
+-        const auto type_hash = typeid(*this).hash_code();
++        // RADIANCE: the type's hash taken once; hash_code() hashed the type's name again for
++        // every key looked up. The same value, so every key hashes as before (patches/0026).
++        static const size_t string_type_hash = typeid(value_string_t).hash_code();
++        const auto type_hash = typeid(*this) == typeid(value_string_t) ? string_type_hash
++                                                                        : typeid(*this).hash_code();
+         auto hash = hasher();
+         hash.update(&type_hash, sizeof(type_hash));
+         val_str.hash_update(hash);
+@@ -540,8 +546,12 @@ struct value_object_t : public value_t {
+         auto it = unordered.find(key);
+         if (it != unordered.end()) {
+             // if key exists, replace value in ordered list instead of appending
++            // RADIANCE: the entry is the one holding the key object the index holds: both are
++            // written only here and in the constructors, always with the same object. Comparing
++            // every name by value, a virtual call and a string compare each, made assigning a
++            // variable pay that for every variable in its scope (patches/0026).
+             for (auto & pair : val_obj) {
+-                if (*(pair.first) == *key) {
++                if (pair.first == it->first) {
+                     pair.second = val;
+                     replaced = true;
+                     break;

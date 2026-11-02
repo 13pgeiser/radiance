@@ -46,11 +46,21 @@ std::string string::str() const {
     if (parts.size() == 1) {
         return parts[0].val;
     }
-    std::ostringstream oss;
+    // RADIANCE: one allocation of the final length, where a stream grew and then copied its
+    // buffer out (patches/0026)
+    std::string out;
+    out.reserve(length());
     for (const auto & part : parts) {
-        oss << part.val;
+        out += part.val;
     }
-    return oss.str();
+    return out;
+}
+
+bool string::equals(const string & other) const {
+    if (parts.size() == 1 && other.parts.size() == 1) {
+        return parts[0].val == other.parts[0].val;
+    }
+    return str() == other.str();
 }
 
 size_t string::length() const {
@@ -103,7 +113,10 @@ void string::mark_input_based_on(const string & other) {
     }
 }
 
-string string::append(const string & other) {
+// RADIANCE: returns this string, not a copy of it: every caller that discarded the result paid
+// for a copy of the whole text so far, which made gathering a render's text quadratic in its
+// parts (patches/0026)
+string & string::append(const string & other) {
     for (const auto & part : other.parts) {
         parts.push_back(part);
     }

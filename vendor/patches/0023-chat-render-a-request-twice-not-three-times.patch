@@ -1,0 +1,254 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 90172e9..4f7d73b 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -855,12 +855,16 @@ static void foreach_parameter(const json &
+     }
+ }
+ 
+-static std::string common_chat_template_direct_apply_impl(
++/* RADIANCE: the render, with add_generation_prompt passed in rather than read off `inputs`, so
++ * common_chat_template_generation_prompt_impl can make the other half of its diff without
++ * copying the inputs -- the whole conversation with them -- to flip one flag. */
++static std::string common_chat_template_render(
+     const common_chat_template & tmpl,
+     const autoparser::generation_params & inputs,
+-    const std::optional<json> & messages_override = std::nullopt,
+-    const std::optional<json> & tools_override = std::nullopt,
+-    const std::optional<json> & additional_context = std::nullopt) {
++    bool add_generation_prompt,
++    const std::optional<json> & messages_override,
++    const std::optional<json> & tools_override,
++    const std::optional<json> & additional_context) {
+     jinja::context ctx(tmpl.source());
+ 
+     nlohmann::ordered_json inp = nlohmann::ordered_json{
+@@ -884,7 +888,7 @@ static std::string common_chat_template_direct_apply_impl(
+             inp[k] = v;
+         }
+     }
+-    if (inputs.add_generation_prompt) {
++    if (add_generation_prompt) {
+         inp["add_generation_prompt"] = true;
+     }
+ 
+@@ -907,34 +911,73 @@ static std::string common_chat_template_direct_apply_impl(
+     return result;
+ }
+ 
++static std::string common_chat_template_direct_apply_impl(
++    const common_chat_template & tmpl,
++    const autoparser::generation_params & inputs,
++    const std::optional<json> & messages_override = std::nullopt,
++    const std::optional<json> & tools_override = std::nullopt,
++    const std::optional<json> & additional_context = std::nullopt) {
++    return common_chat_template_render(tmpl, inputs, inputs.add_generation_prompt, messages_override, tools_override,
++                                       additional_context);
++}
++
+ std::string common_chat_template_direct_apply(
+     const common_chat_template & tmpl,
+     const autoparser::generation_params & inputs) {
+     return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+ }
+ 
++/* RADIANCE: THE PROMPT IS ONE OF THE TWO RENDERS THIS DIFF NEEDS, SO IT IS NOT MADE AGAIN.
++ *
++ * The generation prompt is what rendering with add_generation_prompt adds to rendering without
++ * it. Upstream rendered both halves from a copy of `inputs` with the flag set and
++ * continue_final_message cleared, and the render reads the flag but never
++ * continue_final_message. So the half whose flag matches `inputs` is byte for byte the render
++ * every caller has just made of these same inputs and overrides for the prompt. `rendered`,
++ * when given, is that render and stands in for its half, and only the other half is rendered
++ * here: two renders a request where there were three. Without it both halves are rendered, the
++ * one without the flag first, as upstream does.
++ *
++ * Only the matching half is reused. The other one depends on the conversation (a template may
++ * open the assistant turn differently after a tool result), so it is rendered every time and
++ * never cached. Neither half copies the inputs any more: upstream copied them, and the messages
++ * once more, to flip the flag, which is the whole conversation twice. */
+ static std::string common_chat_template_generation_prompt_impl(
+     const common_chat_template & tmpl,
+     const autoparser::generation_params & inputs,
+     const std::optional<json> & messages_override = std::nullopt,
+     const std::optional<json> & tools_override = std::nullopt,
+-    const std::optional<json> & additional_context = std::nullopt) {
++    const std::optional<json> & additional_context = std::nullopt,
++    const std::string * rendered = nullptr) {
+ 
+-    auto adjusted_messages = messages_override ? *messages_override : inputs.messages;
+-
+-    autoparser::generation_params params = inputs;
+-    params.add_generation_prompt = false;
+-    params.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+-    std::string no_gen_prompt    = common_chat_template_direct_apply_impl(tmpl, params, adjusted_messages, tools_override, additional_context);
+-    params.add_generation_prompt = true;
+-    std::string gen_prompt       = common_chat_template_direct_apply_impl(tmpl, params, adjusted_messages, tools_override, additional_context);
++    std::string made[2];
++    const std::string * no_gen_prompt = !inputs.add_generation_prompt ? rendered : nullptr;
++    const std::string * gen_prompt    = inputs.add_generation_prompt ? rendered : nullptr;
++    if (!no_gen_prompt) {
++        made[0]       = common_chat_template_render(tmpl, inputs, false, messages_override, tools_override, additional_context);
++        no_gen_prompt = &made[0];
++    }
++    if (!gen_prompt) {
++        made[1]    = common_chat_template_render(tmpl, inputs, true, messages_override, tools_override, additional_context);
++        gen_prompt = &made[1];
++    }
+ 
+     size_t prefix_len = 0;
+-    size_t min_size = std::min(no_gen_prompt.size(), gen_prompt.size());
+-    while (prefix_len < min_size && no_gen_prompt[prefix_len] == gen_prompt[prefix_len]) {
++    size_t min_size = std::min(no_gen_prompt->size(), gen_prompt->size());
++    while (prefix_len < min_size && (*no_gen_prompt)[prefix_len] == (*gen_prompt)[prefix_len]) {
+         prefix_len++;
+     }
+-    return gen_prompt.substr(prefix_len);
++    return gen_prompt->substr(prefix_len);
++}
++
++/* RADIANCE: the generation prompt of `rendered`, the caller's own render of these inputs (see
++ * common_chat_template_generation_prompt_impl). */
++static std::string common_chat_template_generation_prompt_of(
++    const std::string & rendered,
++    const common_chat_template & tmpl,
++    const autoparser::generation_params & inputs,
++    const std::optional<json> & messages_override = std::nullopt) {
++    return common_chat_template_generation_prompt_impl(tmpl, inputs, messages_override, std::nullopt, std::nullopt, &rendered);
+ }
+ 
+ std::string common_chat_template_generation_prompt(
+@@ -943,6 +986,13 @@ std::string common_chat_template_generation_prompt(
+     return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+ }
+ 
++std::string common_chat_template_generation_prompt(
++    const common_chat_template & tmpl,
++    const autoparser::generation_params & inputs,
++    const std::string & rendered) {
++    return common_chat_template_generation_prompt_of(rendered, tmpl, inputs);
++}
++
+ static common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
+                                                               const autoparser::generation_params & inputs) {
+     common_chat_params data;
+@@ -995,7 +1045,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
+     data.thinking_start_tag = "[THINK]";
+     data.thinking_end_tag   = "[/THINK]";
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs, /* messages_override = */ adjusted_messages);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.preserved_tokens  = {
+         "[THINK]",
+@@ -1094,6 +1144,8 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
+     }
+ 
+     auto prompt = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
++    // RADIANCE: taken from the render as made, before the rewrite below changes it.
++    data.generation_prompt = common_chat_template_generation_prompt_of(prompt, tmpl, inputs, /* messages_override= */ adjusted_messages);
+ 
+     // Check if we need to replace the return token with end token during
+     // inference and without generation prompt. For more details see:
+@@ -1107,7 +1159,6 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
+     }
+ 
+     data.prompt            = prompt;
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override= */ adjusted_messages);
+     data.message_spans = common_chat_split_by_role(prompt, {
+         { "assistant", "<|start|>assistant" },
+         { "user",      "<|start|>user"      },
+@@ -1245,7 +1296,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+ 
+     if (inputs.add_generation_prompt && string_ends_with(data.prompt, "<turn|>\n")) {
+         // This may happen if the model generates content + tool_call, the
+@@ -1409,7 +1460,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.preserved_tokens  = {
+         ">>>all",
+@@ -1510,7 +1561,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.supports_thinking = true;
+     data.preserved_tokens  = {
+@@ -1646,7 +1697,7 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.supports_thinking = true;
+     data.preserved_tokens  = {
+@@ -1738,7 +1789,7 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.supports_thinking = true;
+     data.preserved_tokens  = {
+@@ -1822,7 +1873,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
+     common_chat_params data;
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.supports_thinking = false;
+     data.preserved_tokens  = {
+@@ -1900,7 +1951,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
+     common_chat_params data;
+ 
+     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt  = common_chat_template_generation_prompt_of(data.prompt, tmpl, inputs);
+     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.supports_thinking  = true;
+     data.thinking_start_tag = "<think>";
+diff --git a/common/chat.h b/common/chat.h
+index 5659cd4..4d4f665 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -311,6 +311,13 @@ std::string common_chat_template_generation_prompt(
+     const common_chat_template &          tmpl,
+     const autoparser::generation_params & inputs);
+ 
++// RADIANCE: the same, given `rendered`, common_chat_template_direct_apply(tmpl, inputs), which is
++// one of the two renders it diffs and so is not made again.
++std::string common_chat_template_generation_prompt(
++    const common_chat_template &          tmpl,
++    const autoparser::generation_params & inputs,
++    const std::string &                   rendered);
++
+ std::optional<common_chat_params> common_chat_try_specialized_template(
+         const common_chat_template &          tmpl,
+         const std::string &                   src,
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+index 71520db..fa94ce5 100644
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -44,7 +44,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     // Create the result structure
+     common_chat_params data;
+     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs, data.prompt);  // RADIANCE
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.preserved_tokens  = autoparser.preserved_tokens;
+ 

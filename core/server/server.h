@@ -302,7 +302,7 @@ private:
         int32_t trunk, const std::shared_ptr<mm::PromptMedia>& media, int64_t input_tokens,
         std::vector<std::vector<float>>* logits);
     HttpResponse handle_apply_template(const HttpRequest& req);
-    using ToChat = int (*)(const std::string& body, const OaiLimits& lim, std::string* chat,
+    using ToChat = int (*)(const std::string& body, const OaiLimits& lim, json* chat,
                            std::string* extra, ApiError* err);
     HttpResponse count_tokens(const HttpRequest& req, ToChat to_chat, ApiShape shape,
                               const char* object);
