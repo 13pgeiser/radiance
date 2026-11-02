@@ -751,7 +751,9 @@ holds the pool slot's bytes, so outputs do not change, and a late copy is not us
 It is on wherever the pool holds experts (`--placement expert_tiered` or `auto`), and off under
 `--deterministic` or without a second DMA engine; the log says which (`expert prefetch on` / `off`).
 It costs one hardware queue and a ring of six expert units on the card (receipt lines `hardware
-queues` and `expert prefetch`). Every 2048 predictions it checks the share of its copies the steps
+queues` and `expert prefetch`). A host thread per card hands each prediction's copies to the DMA
+engine; it sleeps between looks at the prediction's mailbox (`RADIANCE_XP_SPIN=1` polls without
+pause, as it did). Every 2048 predictions the prefetch checks the share of its copies the steps
 routed; under 30% it rests (no prediction, no copy) for 8192 passes and logs `expert prefetch
 resting` once. On Qwen3.8-Flash-Next at `--tp 1` with the `flashnext-tp1` flags about half the
 copies are used, and the decode step goes from 29.0 to 28.0 ms at one sequence and from 101.3 to
@@ -4242,7 +4244,7 @@ stream 180.6-180.9 tok/s and Qwen beside a busy TranslateGemma 42.9 ms a step, a
 and 41.0-42.8 ms with the default slots and `--weight-prefetch off`; Qwen beside an idle
 TranslateGemma 18.3 ms a step, against 19.8-20.5.
 
-**Expert placement.** Switches for comparing the expert mover's and the prefill stager's trades on a deployment; unset,
+**Expert placement.** Switches for comparing the expert mover's, the prefill stager's and the expert prefetch's trades on a deployment; unset,
 nothing changes. None changes what a step computes.
 
 | | |
@@ -4250,6 +4252,7 @@ nothing changes. None changes what a step computes.
 | `RADIANCE_FILL_INFLIGHT_MIB` | `N`: a busy step's fill of lent slots (§4.3) keeps at most N MiB of copies out, so a loan that frees a gigabyte at once (the arena lent again after a long prompt) fills over several steps instead of as one DMA list that decode's reads of pooled experts, a recall and the prefill stager queue behind. The loan fills that much later; an idle engine's fill is never held. The startup log says so (`mover: RADIANCE_FILL_INFLIGHT_MIB`) |
 | `RADIANCE_STAGE_ROWS` | `N` (default 0, never; 512 is the suggested value): the smallest prompt step below the full-size step for which the prefill stager copies each routed layer's pooled experts onto the card, while the arena lends nothing (§4.5). Copying all of a layer's pooled experts loses to reading them in place only where a step routes to few of them |
 | `RADIANCE_STAGE_KEEP` | `1`, together with `RADIANCE_STAGE_ROWS=N` (N > 0; the switch is inert without it): where the architecture plugin declares no smaller arena levels, size the prefill staging region anyway (two layers' share of the experts the card leaves off, out of the experts or the cache) and keep it for the stager: every prompt step of `RADIANCE_STAGE_ROWS` tokens or more (set it; 512 is suggested) copies a routed layer's pooled experts onto the card ahead of the layer instead of reading them across the link. Decode holds that much less of the experts; the receipt's `prefill staging` line says `kept for prompt steps` |
+| `RADIANCE_XP_SPIN` | `1`: the prefetch's host thread polls each mailbox without pause, taking a core per card while a pass runs, instead of sleeping between looks |
 
 **Tooling**
 

@@ -5,8 +5,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <thread>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 /* A build without HIP has no kernels to launch: rad_xp_supported is 0 there, so nothing calls these. */
@@ -47,7 +52,36 @@ constexpr double   kXpMinUse    = 0.30;
 constexpr uint32_t kXpMinJudged = 512;
 constexpr int64_t  kXpRest      = 8192;
 
+/* How long the host thread polls a mailbox before it sleeps between polls, and how long each sleep
+ * asks for (the thread's timer slack is 1 us, so it gets about that).
+ *
+ * The thread used to poll without pause from the moment it took a request until the plan wrote the
+ * mailbox, and a decode pass is issued a step ahead of the card, so its queue always held the next
+ * layers and it took a core per rank for the whole pass. A plan lands about one routed layer after
+ * the one before it (a few hundred microseconds at decode), and its copies wait for a mark at the
+ * end of that layer's routed GEMMs anyway (xp_mark_run): the list has from the plan to the mark to
+ * reach the DMA queue, hundreds of microseconds, of which a poll every 25 us gives up a few tens. */
+constexpr int64_t kXpSpinNs = 10000;
+constexpr int64_t kXpPollNs = 25000;
+
 }  // namespace
+
+bool xp_wait_seq(const volatile uint32_t* w, uint32_t want, const std::atomic<bool>* stop,
+                 int64_t limit_ns, bool spin) {
+    auto reached = [&] { return (int32_t)(*w - want) >= 0; };
+    if (reached()) return true;
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    const auto limit = std::chrono::nanoseconds(limit_ns);
+    const auto poll_from = t0 + std::chrono::nanoseconds(spin ? limit_ns : kXpSpinNs);
+    for (;;) {
+        if (reached()) return true;
+        const auto now = clock::now();
+        if ((stop && stop->load(std::memory_order_relaxed)) || now - t0 > limit) return reached();
+        if (now < poll_from) _mm_pause();
+        else std::this_thread::sleep_for(std::chrono::nanoseconds(kXpPollNs));
+    }
+}
 
 void Ctx::xp_free(XpState& x) {
     if (x.stream) rad_stream_sync(x.stream);
@@ -73,6 +107,8 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     }
     auto x = std::make_unique<XpState>();
     x->device = device_;
+    const char* sp = std::getenv("RADIANCE_XP_SPIN");
+    x->spin = sp && *sp && std::strtol(sp, nullptr, 10) != 0;
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
         if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] <= lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
@@ -111,8 +147,8 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->layers.resize((size_t)nl);
     XpState* xs = x.get();
     x->thr = std::thread([this, xs] { xp_serve(*xs); });
-    RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s", rank_, kXpSlots,
-             humanb(ring).c_str());
+    RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s%s", rank_, kXpSlots,
+             humanb(ring).c_str(), x->spin ? "; its host thread spins" : "");
     xp_ = std::move(x);
 }
 
@@ -151,6 +187,11 @@ void Ctx::xp_close() {
 
 /* Host thread: hands each request's mailbox to the DMA queue once the plan has written it. */
 void Ctx::xp_serve(XpState& x) {
+#if defined(__linux__)
+    /* Its sleeps between polls (xp_wait_seq) are a few tens of microseconds; the default slack of
+     * 50 us would triple them. Per thread. */
+    (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
+#endif
     for (;;) {
         XpReq r;
         {
@@ -169,15 +210,7 @@ void Ctx::xp_serve(XpState& x) {
         /* The mailbox reaches the request number once the plan has run; a higher number means a
          * later request overwrote it and this one is stale. */
         volatile XpBox* b = x.box + r.g;
-        const auto t0 = std::chrono::steady_clock::now();
-        bool got = true;
-        while ((int32_t)(b->seq - r.seq) < 0) {
-            _mm_pause();
-            if (x.stop || std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
-                got = false;
-                break;
-            }
-        }
+        bool got = xp_wait_seq(&b->seq, r.seq, &x.stop, 5000000000ll, x.spin);
         if (got && b->seq != r.seq) got = false;
         std::atomic_thread_fence(std::memory_order_acquire);
         uint64_t src[kXpSlots], dst[kXpSlots], bytes[kXpSlots];

@@ -41,6 +41,7 @@ struct XpReq {
 struct XpState {
     int          device = 0;
     RadStream    stream = nullptr;     /* logits and plan, behind rides on the compute stream */
+    bool         spin = false;         /* RADIANCE_XP_SPIN: the host thread polls without sleeping */
     RadEvent     tail   = nullptr;     /* the pass start waits for the stream's work of the last */
     RadEvent     sync   = nullptr;     /* the router input's readiness, where a ride is refused */
     bool         tail_live = false;

@@ -24,9 +24,17 @@
  * The ring holds kXpGroups layers of kXpSlots copies; a group is reused three layers later, after
  * the step that restored its entries. */
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace rad {
+
+/* The host thread's wait for the plan to write a mailbox: until the word at `w` reaches `want` in
+ * serial-number order, `*stop` is set, or `limit_ns` passes; true when it reached. With `spin`
+ * the thread polls without pause (RADIANCE_XP_SPIN=1, as it always did); otherwise it polls for
+ * a few microseconds, then sleeps between polls (see the definition). */
+bool xp_wait_seq(const volatile uint32_t* w, uint32_t want, const std::atomic<bool>* stop,
+                 int64_t limit_ns, bool spin);
 
 constexpr int kXpSlots    = 2;    /* copies a layer: the link fits about two units between the marks */
 constexpr int kXpGroups   = 3;
