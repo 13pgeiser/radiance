@@ -132,6 +132,15 @@ void machine(const Root& r) {
     r.put("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave\n");
     r.put("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_performance\n");
     r.put("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", "amd-pstate-epp\n");
+    /* The 7950X3D's: POLL, then C1 and C2 at their ACPI exit latencies. */
+    r.put("/sys/devices/system/cpu/cpuidle/current_driver", "acpi_idle\n");
+    const char* idle[][2] = { { "POLL", "0" }, { "C1", "1" }, { "C2", "18" } };
+    for (int i = 0; i < 3; ++i) {
+        const std::string d = "/sys/devices/system/cpu/cpu0/cpuidle/state" + std::to_string(i);
+        r.put(d + "/name", std::string(idle[i][0]) + "\n");
+        r.put(d + "/latency", std::string(idle[i][1]) + "\n");
+        r.put(d + "/disable", "0\n");
+    }
     r.mkdir("/sys/class/iommu/ivhd0");
     r.mkdir("/sys/kernel/iommu_groups/0");
     r9700(r, "01.1", "0000:01:00.0", "0000:02:00.0", "0000:03:00.0", "32.0 GT/s PCIe", 3,
@@ -200,6 +209,39 @@ TEST(host_facts_reach_their_fields) {
     CHECK_EQ(h.io_uring, std::string("available"));
     CHECK_EQ(h.cpu_governor, std::string("powersave"));
     CHECK_EQ(h.cpu_epp, std::string("balance_performance"));
+    CHECK_EQ(h.cpu_idle_driver, std::string("acpi_idle"));
+    CHECK_EQ(h.cpu_idle_states, std::string("C1 1 us, C2 18 us"));
+    CHECK_EQ(h.cpu_idle_exit_us, (int64_t)18);
+}
+
+/* The idle states run shallow to deep by number (state10 after state9, not after state1), a
+ * disabled one does not count, and a deepest state of 50 us or more is a note: the step loop and
+ * the rank threads are woken out of it on every step the card waits for. A Zen desktop's 18 us
+ * C2 is not. */
+TEST(a_deep_cpu_idle_state_is_a_note_and_a_disabled_one_is_not_counted) {
+    Root r;
+    machine(r);
+    CHECK(!has(diag::check(served_machine(r), diag::RunFacts{}), "cpu-idle-latency"));
+
+    const std::string base = "/sys/devices/system/cpu/cpu0/cpuidle/state";
+    for (int i = 3; i <= 10; ++i) {
+        r.put(base + std::to_string(i) + "/name", "C" + std::to_string(i) + "\n");
+        r.put(base + std::to_string(i) + "/latency", std::to_string(20 * i) + "\n");
+        r.put(base + std::to_string(i) + "/disable", "0\n");
+    }
+    diag::Facts f = served_machine(r);
+    CHECK_EQ(f.host.cpu_idle_exit_us, (int64_t)200);
+    CHECK(f.host.cpu_idle_states.find("C9 180 us, C10 200 us") != std::string::npos);
+    const auto found = diag::check(f, diag::RunFacts{});
+    CHECK(has(found, "cpu-idle-latency", diag::Finding::Note));
+    for (const diag::Finding& x : found)
+        if (x.id == "cpu-idle-latency") CHECK(x.what.find("200 us") != std::string::npos);
+
+    /* Disabled down to C2 (cpupower idle-set -D 20): no note. */
+    for (int i = 3; i <= 10; ++i) r.put(base + std::to_string(i) + "/disable", "1\n");
+    f = served_machine(r);
+    CHECK_EQ(f.host.cpu_idle_exit_us, (int64_t)18);
+    CHECK(!has(diag::check(f, diag::RunFacts{}), "cpu-idle-latency"));
 }
 
 TEST(every_display_device_is_listed_with_its_kfd_target) {

@@ -67,6 +67,8 @@
 #include "directio.h"
 #include "rad_format.h"
 #include "../rad_internal.h"
+#include "../runtime/park.h"
+#include "../util/hostthreads.h"
 
 #include <hip/hip_runtime.h>
 #include <hsa/hsa.h>
@@ -1367,7 +1369,31 @@ hsa_signal_t thread_signal() {
  * age costs one early return.
  *
  * A fault ends every wait. A faulted queue never completes its signals, so every wait also names
- * the fault signal's event, which the queue-error callback fires. */
+ * the fault signal's event, which the queue-error callback fires.
+ *
+ * RADIANCE_WAIT_SPIN_US polls first, on the step loop's and the ranks' threads only
+ * (hostthreads::engine_thread), at the start of every wait they make: a wait that ends within the
+ * window costs no interrupt and no wake-up. That pays off on a wait behind little work, such as
+ * the draft passes still running after a commit, or a host-site op's join. A step's own readback
+ * waits milliseconds: the poll spends the whole window there and the wait goes to the driver as
+ * before. Off by default: what it saves on a card is unmeasured here, and its cost, a core
+ * spinning for the window at every such wait, is certain. A poll aimed at the end of a long wait
+ * instead would have to predict the step's device time, and an early guess wakes late by the
+ * error; that is not done. */
+
+/* Polls `sig` for up to `ns`: true once it has completed, false at the window's end or on a fault
+ * (the driver wait that follows then reports it). */
+static bool poll_signal(hsa_signal_t sig, int64_t ns) {
+    const int64_t until = park_now_ns() + ns;
+    do {
+        for (int i = 0; i < 16; ++i) {
+            if (hsa_signal_load_scacquire(sig) == 0) return true;
+            cpu_relax();
+        }
+        if (G().faulted.load(std::memory_order_acquire)) return false;
+    } while (park_now_ns() < until);
+    return hsa_signal_load_scacquire(sig) == 0;
+}
 
 /* The age an event last woke this thread at; 1 is the driver's "never fired". */
 uint64_t& seen_age(uint32_t ev) {
@@ -1381,6 +1407,10 @@ int host_wait(hsa_signal_t sig) {
         if (!interrupts(sig)) {
             device_set_error("a host wait on a signal that raises no interrupt");
             return RAD_E_DEVICE;
+        }
+        if (const int64_t spin = hostthreads::wait_spin_ns(); spin > 0 && poll_signal(sig, spin)) {
+            G().host_epoch.fetch_add(1, std::memory_order_acq_rel);
+            return RAD_OK;
         }
         Stall st("a synchronisation");
         kfd_event_data ev[2] = {};

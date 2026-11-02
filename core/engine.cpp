@@ -24,6 +24,7 @@
 #include "server/sink.h"
 #include "server/liveview.h"
 #include "text/tokenizer.h"
+#include "util/hostthreads.h"
 #include "util/stallwatch.h"
 
 #include <atomic>
@@ -416,6 +417,7 @@ void Engine::xstats_close() {
 /* ------------------------------------------------------------------ the rank thread */
 void Engine::rank_loop(int index) {
     Rank& r = *ranks_[(size_t)index];
+    hostthreads::engine_thread();
     if (r.ctx.bind_thread() < 0) {
         RAD_ERR("rank %d: could not bind its device", index);
         step_status_.store(RAD_E_DEVICE, std::memory_order_release);
@@ -547,10 +549,14 @@ int Engine::fail_loop(int st) {
 }
 
 int Engine::step_loop() {
+    hostthreads::engine_thread();
     /* The batch is built on rank 0's stream into rank 0's memory, so this thread binds rank 0's
      * device; the backend's current device is thread-local and starts at device 0. */
     if (rad_dev_set(ranks_[0]->device) < 0)
         RAD_ERR("step loop: could not bind rank 0's device");
+    /* RADIANCE_RANK_PREWAKE_US: after a step nothing was issued behind, the parked ranks are
+     * woken as the card goes idle, so their wake-up overlaps the commit and the next plan. */
+    const int64_t prewake_ns = hostthreads::rank_prewake_ns();
     StepOut so;
     int idle = 0;
     std::vector<uint64_t> cancel;
@@ -837,6 +843,11 @@ int Engine::step_loop() {
         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
+        /* Nothing issued behind this step: the card is idle from here to the next release, except
+         * that with the ids read ahead of a drafter's passes (so.early) those are still running;
+         * the card is idle once the wait for them below returns. */
+        const bool prewake = !ahead && prewake_ns > 0;
+        if (prewake && !so.early) barrier_->prewake(prewake_ns);
         /* The step's sampler chain, verify op included, has returned: one line at the first
          * coupled verify that actually completed. */
         couple_verify_evidence(b->step);
@@ -908,6 +919,7 @@ int Engine::step_loop() {
             if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
+            if (prewake) barrier_->prewake(prewake_ns);
         }
 
         /* The drafter for the next step already ran on the card; what remains is to check its
@@ -2072,6 +2084,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     if (const int xs = xstats_open(); xs < 0) return xs;
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
+    if (const std::string h = hostthreads::describe(); !h.empty())
+        RAD_INFO("host threads: %s", h.c_str());
+    hostthreads::hold_cpu_latency();
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);

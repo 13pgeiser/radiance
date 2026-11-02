@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <thread>
+#include "util/hostthreads.h"
 
 namespace rad {
 
@@ -40,9 +41,13 @@ static const char* pass_name(int gen) {
 }
 
 int Engine::gen_loop() {
+    hostthreads::engine_thread();
     if (rad_dev_set(ranks_[0]->device) < 0)
         RAD_ERR("generator loop: could not bind rank 0's device");
     int step = 0, idle = 0;
+    /* RADIANCE_RANK_PREWAKE_US: every pass is drained before the next is staged, so the card is
+     * idle from the drain to the next release; the parked ranks are woken at the drain. */
+    const int64_t prewake_ns = hostthreads::rank_prewake_ns();
     /* An error ends the driver's requests, then the loop. */
     auto stop = [&](int st) {
         gen_->shutdown("the engine stopped on an error and is not serving", st);
@@ -91,6 +96,7 @@ int Engine::gen_loop() {
             RAD_ERR("generator pass %d: the device failed: %s", step, rad_strerror(st));
             return stop(st);
         }
+        if (prewake_ns > 0) barrier_->prewake(prewake_ns);
         dump_buffers(ranks_[0]->ctx, step, pass_name(b->gen));
         gen_->done();
         ++step;

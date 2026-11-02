@@ -108,6 +108,10 @@ struct HostFacts {
     int         cwsr_enable = -1;
     std::string io_uring;            /* available | refused (why) | unknown */
     std::string cpu_governor, cpu_epp, cpu_driver;
+    /* cpu0's idle states that are not disabled, shallow to deep ("C1 1 us, C2 18 us"), the cpuidle
+     * driver, and the deepest one's exit latency in us (-1 unknown). */
+    std::string cpu_idle_states, cpu_idle_driver;
+    int64_t     cpu_idle_exit_us = -1;
     std::string runtime;             /* the device runtime's version, "" for none */
     std::string media;               /* "libavformat <v>" / "absent (built without libav*)" */
 };

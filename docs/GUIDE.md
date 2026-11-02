@@ -4072,6 +4072,19 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
 
+**Host threads.** How the step loop and the rank threads wait and are scheduled
+(`core/util/hostthreads.h`). Each trades CPU time, power or another thread's latency for the
+step's and is off until set; what they gain on a card is not
+measured yet, so measure before keeping one. The startup log names the ones set.
+
+| | |
+|---|---|
+| `RADIANCE_BARRIER_SPIN_US` | how long a thread at the rank barrier spins before it sleeps in the kernel (default 0, off: it sleeps at once; about 20 is what a sleep and its wake-up cost on a Zen host). A wait the spin meets costs no wake-up; a longer one costs the window in CPU, and the card runs a decode step for milliseconds, so every crossing that waits for one pays the whole window: at `--tp 1` 20 raised server CPU per step by 19-100 % with no gain in throughput |
+| `RADIANCE_RANK_PREWAKE_US` | once the card has gone idle behind a step with nothing issued after it (the readback has returned and, with a drafter behind the step, its draft passes are done), wake the parked rank threads and let them spin up to this long, so their wake-up overlaps the commit and the next plan instead of following the release. Also between generator passes |
+| `RADIANCE_WAIT_SPIN_US` | the step loop's and the rank threads' waits on the card poll its signal this long at their start, before sleeping in the driver: a wait that ends within the window costs no interrupt (a commit's wait for the draft passes behind it, a host-site op's join). A longer wait, a step's own readback among them, only spends the window, so keep it short. AQL only |
+| `RADIANCE_ENGINE_NICE` | the step loop and rank threads move N nice levels; a negative N raises them and needs `CAP_SYS_NICE` (`docker run --cap-add SYS_NICE`), refused with a warning without it |
+| `RADIANCE_CPU_DMA_LATENCY_US` | hold a CPU latency request of N us on `/dev/cpu_dma_latency` while the engine runs, keeping cores out of idle states slower to leave (`cpu-idle-latency` in the startup report). Needs write access to the device, root by default; [`PREPARING_YOUR_RIG.md`](PREPARING_YOUR_RIG.md) disables the states once instead |
+
 **Two engines on one set of cards.** Every block of a libr4d collective spins until its twin on the
 peer card has pushed, and a prefill-sized fused all-reduce launches more blocks than a card holds at
 once. One engine is safe: both cards dispatch its blocks in the same order. Two tensor-parallel

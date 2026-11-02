@@ -82,9 +82,10 @@ std::string host_lines(const HostFacts& h, const RunFacts& r) {
     o += fmt("  amdgpu    cwsr_enable %s | boot parameters: %s\n",
              h.cwsr_enable < 0 ? "unknown" : std::to_string(h.cwsr_enable).c_str(),
              h.cmdline.empty() ? "none that bear on a card" : h.cmdline.c_str());
-    o += fmt("  cpu       governor %s%s%s | io_uring %s\n", or_unknown(h.cpu_governor).c_str(),
+    o += fmt("  cpu       governor %s%s%s%s | io_uring %s\n", or_unknown(h.cpu_governor).c_str(),
              h.cpu_epp.empty() ? "" : (", energy preference " + h.cpu_epp).c_str(),
              h.cpu_driver.empty() ? "" : (" (" + h.cpu_driver + ")").c_str(),
+             h.cpu_idle_states.empty() ? "" : (" | idle " + h.cpu_idle_states).c_str(),
              or_unknown(h.io_uring).c_str());
     o += fmt("  runtime   %s | backend %s\n",
              h.runtime.empty() ? "no device runtime" : h.runtime.c_str(),
@@ -246,6 +247,8 @@ std::string to_json(const std::vector<ConfigRow>& config, const std::vector<Deci
     host["cpu_governor"]     = h.cpu_governor;
     host["cpu_epp"]          = h.cpu_epp;
     host["cpu_driver"]       = h.cpu_driver;
+    host["cpu_idle"]         = { { "driver", h.cpu_idle_driver }, { "states", h.cpu_idle_states },
+                                 { "deepest_exit_us", h.cpu_idle_exit_us } };
     host["runtime"]          = h.runtime;
     host["media"]            = h.media;
     J cards = J::array();

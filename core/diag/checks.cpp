@@ -321,16 +321,30 @@ void check_memlock(const Facts& f, const RunFacts& r, std::vector<Finding>* out)
 
 void check_cpu(const Facts& f, std::vector<Finding>* out) {
     const HostFacts& h = f.host;
-    if (h.cpu_governor.empty() || h.cpu_governor == "performance") return;
-    if (h.cpu_governor == "powersave" && h.cpu_epp == "performance") return;
-    if (h.cpu_governor == "schedutil") return;
-    add(out, Finding::Note, "cpu-governor",
-        fmt("the CPU governor is %s%s", h.cpu_governor.c_str(),
-            h.cpu_epp.empty() ? "" : (" with energy preference " + h.cpu_epp).c_str()),
-        "the host side of a step -- scheduling, sampling, the n-gram gather, launch bookkeeping -- "
-        "is single-threaded per rank, and a core that ramps slowly shows as host gap between steps",
-        "cpupower frequency-set -g performance, or echo performance | sudo tee "
-        "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference");
+    const bool governor_ok = h.cpu_governor.empty() || h.cpu_governor == "performance" ||
+                             (h.cpu_governor == "powersave" && h.cpu_epp == "performance") ||
+                             h.cpu_governor == "schedutil";
+    if (!governor_ok)
+        add(out, Finding::Note, "cpu-governor",
+            fmt("the CPU governor is %s%s", h.cpu_governor.c_str(),
+                h.cpu_epp.empty() ? "" : (" with energy preference " + h.cpu_epp).c_str()),
+            "the host side of a step -- scheduling, sampling, the n-gram gather, launch bookkeeping -- "
+            "is single-threaded per rank, and a core that ramps slowly shows as host gap between steps",
+            "cpupower frequency-set -g performance, or echo performance | sudo tee "
+            "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference");
+    /* 50 us: a Zen desktop's deepest state (C2, 18 us) stays under it; an Intel C6 and deeper,
+     * and a Zen server's, do not. */
+    if (h.cpu_idle_exit_us >= 50)
+        add(out, Finding::Note, "cpu-idle-latency",
+            fmt("the CPU's deepest idle state takes %lld us to leave (%s)",
+                (long long)h.cpu_idle_exit_us, h.cpu_idle_states.c_str()),
+            "the step loop and the rank threads sleep between a step's hand-offs and are woken out "
+            "of that state; a step the card waits for (every step not issued ahead: prefill "
+            "chunks, steps while requests queue for admission, every generator pass) pays the "
+            "wake-ups while the card idles",
+            "disable the deep states, keeping the shallow ones (cpupower idle-set -D 20, persisted by "
+            "a boot-time unit), or let the engine hold RADIANCE_CPU_DMA_LATENCY_US=20 while it "
+            "runs (docs/PREPARING_YOUR_RIG.md)");
 }
 
 /* ---- the engine ----------------------------------------------------------------------------- */

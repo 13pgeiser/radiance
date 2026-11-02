@@ -382,6 +382,25 @@ void read_host(const std::string& root, HostFacts* h) {
     h->cpu_governor = line(cpu + "/scaling_governor");
     h->cpu_epp      = line(cpu + "/energy_performance_preference");
     h->cpu_driver   = line(cpu + "/scaling_driver");
+    {
+        /* In the driver's numbering, which runs shallow to deep; by number, since state10 sorts
+         * before state2 by name. POLL is the kernel spinning, not a state a core leaves. */
+        h->cpu_idle_driver = line(root + "/sys/devices/system/cpu/cpuidle/current_driver");
+        const std::string dir = root + "/sys/devices/system/cpu/cpu0/cpuidle";
+        std::vector<std::pair<long, std::string>> states;
+        for (const std::string& e : list(dir))
+            if (e.rfind("state", 0) == 0) states.push_back({std::strtol(e.c_str() + 5, nullptr, 10), e});
+        std::sort(states.begin(), states.end());
+        for (const auto& st : states) {
+            const std::string d = dir + "/" + st.second;
+            const std::string name = line(d + "/name");
+            const int64_t lat = num(d + "/latency", -1);
+            if (name.empty() || name == "POLL" || lat < 0 || num(d + "/disable", 0) != 0) continue;
+            h->cpu_idle_states += (h->cpu_idle_states.empty() ? "" : ", ") + name + " " +
+                                  std::to_string(lat) + " us";
+            h->cpu_idle_exit_us = std::max(h->cpu_idle_exit_us, lat);
+        }
+    }
 }
 
 }  /* namespace */

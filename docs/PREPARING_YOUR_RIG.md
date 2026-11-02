@@ -159,6 +159,32 @@ sudo systemctl enable --now gpu-tune.service
 journalctl -u gpu-tune -b --no-pager | tail -2       # -70mV, cap 210 W on both cards
 ```
 
+### CPU idle states (optional)
+
+The engine's host threads sleep between a step's hand-offs, and a sleeping core drops into an idle
+state it must leave before the thread runs again. On a step issued behind the previous one the card
+has work queued and the wake-up costs nothing. On a step that is not (prefill chunks, steps while
+requests queue for admission, generator passes) the card idles while the threads wake. The startup
+report's `cpu` line lists the idle states and their exit latencies, and it adds a
+`cpu-idle-latency` note when the deepest takes 50 us or more (Intel C6 and deeper, a Zen server's).
+The reference rig's Ryzen has C1 (1 us) and C2 (18 us) and gets no note. Two levels, each at the
+price of idle power:
+
+```sh
+cpupower idle-info | grep -E 'Latency|Name'   # each state's exit latency
+sudo cpupower idle-set -D 20                  # disable every state of 20 us or more (the note's advice)
+sudo cpupower idle-set -D 10                  # also C2 on Zen (18 us): leaves C1 only
+```
+
+`-D 20` removes the deep states and keeps C1 and C2; a Zen desktop has no deep state, so there it
+changes nothing. `-D 10` goes further and removes Zen's C2, so a wake-up that would have come out
+of it takes 1 us instead of 18. `idle-set` lasts until reboot; a oneshot unit like
+`gpu-tune.service` above with `ExecStart=/usr/bin/cpupower idle-set -D 20` (or `-D 10`) keeps it.
+Alternatively the engine holds the same limit while it runs with `RADIANCE_CPU_DMA_LATENCY_US=20`
+(or `=10`), which needs write access to `/dev/cpu_dma_latency` (root by default, so not the stock
+container). What either gains on a given workload is not measured here; check the step times with
+`-v` before and after.
+
 ## 7. Serve Qwen3.8-Flash-Next
 
 ```sh

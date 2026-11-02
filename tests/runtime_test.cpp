@@ -1252,8 +1252,8 @@ TEST(profiling_is_opt_in_and_costs_a_synchronisation) {
     f.ctx.dump_profile();
 }
 
-/* The barrier is a condvar over threads in one process, not IPC: ranks share an address space and
- * the batch is shared by pointer (spec §1). It only has to order the release. */
+/* The barrier is a futex word over threads in one process, not IPC: ranks share an address space
+ * and the batch is shared by pointer (spec §1). It only has to order the release. */
 TEST(rank_barrier_releases_all_ranks) {
     const int n = 4;
     rad::RankBarrier b(n);
@@ -2119,27 +2119,129 @@ TEST(an_aborted_rank_barrier_releases_its_waiters_and_every_later_arrival) {
 }
 
 /* No rank leaves round r before every rank has arrived at it, and none reaches round r + 2 while
- * another is still in r: a fast rank re-entering at once waits on the next generation. */
+ * another is still in r: a fast rank re-entering at once waits on the next generation. Once with a
+ * 20 us spin, where most waits end spinning, and once with none (the default), where every one
+ * parks in the kernel and is woken by the last arrival. */
 TEST(no_rank_passes_a_barrier_round_before_every_rank_reached_it) {
-    const int n = 4, rounds = 2000;
-    rad::RankBarrier b(n);
-    std::atomic<int> arrived[4];
-    for (auto& a : arrived) a.store(0);
-    std::atomic<int> bad{0};
-    std::vector<std::thread> th;
-    for (int t = 0; t < n; ++t)
-        th.emplace_back([&, t] {
-            for (int r = 0; r < rounds; ++r) {
-                arrived[t].store(r + 1, std::memory_order_release);
-                b.arrive_and_wait();
-                for (int j = 0; j < n; ++j) {
-                    const int a = arrived[j].load(std::memory_order_acquire);
-                    if (a < r + 1 || a > r + 2) bad.fetch_add(1);
+    for (const int spin_us : { 20, 0 }) {
+        const int n = 4, rounds = 2000;
+        rad::RankBarrier b(n, spin_us);
+        std::atomic<int> arrived[4];
+        for (auto& a : arrived) a.store(0);
+        std::atomic<int> bad{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < n; ++t)
+            th.emplace_back([&, t] {
+                for (int r = 0; r < rounds; ++r) {
+                    arrived[t].store(r + 1, std::memory_order_release);
+                    b.arrive_and_wait();
+                    for (int j = 0; j < n; ++j) {
+                        const int a = arrived[j].load(std::memory_order_acquire);
+                        if (a < r + 1 || a > r + 2) bad.fetch_add(1);
+                    }
                 }
-            }
-        });
+            });
+        for (auto& t : th) t.join();
+        CHECK_EQ(bad.load(), 0);
+        if (spin_us == 0) CHECK(b.parks() > 0);
+    }
+}
+
+namespace {
+/* Waits up to 10 s for `pred`, which another thread makes true; false if it never does. */
+template <class Pred> bool eventually(Pred pred) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() > until) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return true;
+}
+}  /* namespace */
+
+/* Without a spin window every waiter sleeps in the kernel, and the last arrival's one wake-up
+ * releases all of them. */
+TEST(a_barrier_that_does_not_spin_parks_its_waiters_and_releases_them_all) {
+    rad::RankBarrier b(4, /*spin_us=*/0);
+    CHECK_EQ(b.spin_ns(), (int64_t)0);
+    std::atomic<int> left{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < 3; ++i) th.emplace_back([&] { b.arrive_and_wait(); left.fetch_add(1); });
+    CHECK(eventually([&] { return b.parks() == 3; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_EQ(left.load(), 0);
+    b.arrive_and_wait();                       /* the last one: returns at once */
     for (auto& t : th) t.join();
-    CHECK_EQ(bad.load(), 0);
+    CHECK_EQ(left.load(), 3);
+}
+
+/* A release inside the window is met by the spin: the waiter never sleeps, so neither side pays a
+ * futex call or a wake-up. The window here is far longer than the test's gaps. */
+TEST(a_release_within_the_spin_window_is_met_without_parking) {
+    rad::RankBarrier b(2, /*spin_us=*/2000000);
+    CHECK_EQ(b.spin_ns(), (int64_t)2000000000);
+    for (int round = 0; round < 20; ++round) {
+        std::thread waiter([&] { b.arrive_and_wait(); });
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        b.arrive_and_wait();
+        waiter.join();
+    }
+    CHECK_EQ(b.parks(), (uint64_t)0);
+}
+
+/* The default is no spin: RADIANCE_BARRIER_SPIN_US is an opt-in, and unset the barrier parks at
+ * once (a spin raised server CPU per step with no gain). */
+TEST(the_barrier_does_not_spin_by_default) {
+    if (std::getenv("RADIANCE_BARRIER_SPIN_US")) SKIP("RADIANCE_BARRIER_SPIN_US is set");
+    rad::RankBarrier b(3);
+    CHECK_EQ(b.spin_ns(), (int64_t)0);
+}
+
+/* A prewake wakes the parked waiters and has them spin until the release, so the release finds
+ * them awake. A short window lets them park again once it closes; a long one keeps them spinning
+ * until the release, which closes it: the next round's waiters park at once. */
+TEST(a_prewake_turns_parked_waiters_into_spinners_until_the_release) {
+    rad::RankBarrier b(3, /*spin_us=*/0);
+    std::atomic<int> rounds_done{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < 2; ++i)
+        th.emplace_back([&] {
+            for (int r = 0; r < 3; ++r) b.arrive_and_wait();
+            rounds_done.fetch_add(1);
+        });
+    /* Round 1: both park; a 10 ms prewake wakes them, they spin it out and park again. */
+    CHECK(eventually([&] { return b.parks() == 2; }));
+    b.prewake(10000000);
+    CHECK(eventually([&] { return b.parks() == 4; }));
+    b.arrive_and_wait();
+    /* Round 2: both park; a 10 s prewake has them spin, not park, until the release. */
+    CHECK(eventually([&] { return b.parks() == 6; }));
+    b.prewake(10000000000LL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(b.parks(), (uint64_t)6);
+    b.arrive_and_wait();
+    /* Round 3: that release closed the window, so the waiters park at once, well inside the 10 s
+     * the window would otherwise have run. */
+    CHECK(eventually([&] { return b.parks() == 8; }));
+    b.arrive_and_wait();
+    for (auto& t : th) t.join();
+    CHECK_EQ(rounds_done.load(), 2);
+}
+
+/* abort() reaches a waiter whatever it is doing: parked, or spinning in a prewake's window. */
+TEST(an_aborted_barrier_releases_parked_and_spinning_waiters) {
+    for (int spinning = 0; spinning < 2; ++spinning) {
+        rad::RankBarrier b(3, /*spin_us=*/0);
+        std::atomic<int> left{0};
+        std::vector<std::thread> th;
+        for (int i = 0; i < 2; ++i) th.emplace_back([&] { b.arrive_and_wait(); left.fetch_add(1); });
+        CHECK(eventually([&] { return b.parks() == 2; }));
+        if (spinning) b.prewake(10000000000LL);
+        b.abort();
+        for (auto& t : th) t.join();
+        CHECK_EQ(left.load(), 2);
+        b.arrive_and_wait();                   /* after an abort: returns at once */
+    }
 }
 
 /* ================================================================== host-site ops and new lanes
