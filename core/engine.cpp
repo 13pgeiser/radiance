@@ -584,6 +584,12 @@ int Engine::step_loop() {
     /* A step that runs for 20 s reports where the step loop waits: its syscall and its stack.
      * Every iteration, idle or not, marks progress, so only a stuck step is reported. */
     rad::StallWatch step_watch("step", 20000);
+    /* RADIANCE_SINK_WAKE_LATE leaves a commit's wake-ups for this loop to deliver after the next
+     * release; every way out of the loop delivers what is left, or a sink would wait for it. */
+    struct DeliverOnExit {
+        Scheduler& s;
+        ~DeliverOnExit() { s.deliver_wakes(); }
+    } deliver_on_exit{sched_};
     while (!stopping_.load(std::memory_order_acquire)) {
         step_watch.progress();
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -594,6 +600,8 @@ int Engine::step_loop() {
          * step ahead while a request waits for its encode, under --issue-ahead eager neither
          * (Scheduler::queue_blocked). */
         if (!ahead && sched_.encodes_pending()) {
+            /* A pass, and a wait on it: no client waits behind that. */
+            sched_.deliver_wakes();
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         const bool issued = ahead != nullptr;
@@ -610,6 +618,8 @@ int Engine::step_loop() {
             sched_.publish(/*idle=*/true);
             /* Work is waiting only on the encoder: loop immediately. */
             if (sched_.encodes_pending()) { idle = 0; continue; }
+            /* Nothing is coming behind the last commit's wake-ups. */
+            sched_.deliver_wakes();
             /* Release deferred by the last step. A request cancelled while a drafter pass was being
              * built keeps its blocks until the passes naming them run (Scheduler::cancel), and
              * commit() normally releases them; an idle engine makes no commit, and those blocks
@@ -775,6 +785,8 @@ int Engine::step_loop() {
             issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();      /* release the ranks */
+            /* RADIANCE_SINK_WAKE_LATE: the last commit's wake-ups, behind this release. */
+            sched_.deliver_wakes();
             {
                 /* Stage the sampler while the ranks enqueue and the device runs the pass. */
                 bst = stage_sampler();

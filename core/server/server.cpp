@@ -540,6 +540,9 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             g.index = idx;
             g.prompt_index = (int)p;
             g.sink = std::make_shared<Sink>();
+            /* Only the stream loop reads progress; a blocking consumer that wanted it would find
+             * wait() ready for an advance it never marks seen, and spin. */
+            if (r.stream && r.return_progress) g.sink->want_progress();
             if (r.want_logprobs) g.sink->enable_logprobs(r.n_logprobs);
             g.think.start(r.sp.reasoning);
             g.detok = deps_.tok->detokenizer(r.stop, r.preserved_tokens);

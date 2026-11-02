@@ -2375,6 +2375,16 @@ is generated, as vLLM and llama-server send it, so a client that times its first
 (llama-benchy's `ttfr`) measures the time to the first token. `return_progress` adds
 llama-server's `prompt_progress` chunks during the prompt (§5.7).
 
+A step's tokens reach the client's thread as one read: the scheduler hands them over without
+waking anyone, then wakes each client's thread once, after it has released its lock, so a verify
+step's several tokens are one wake-up and the woken thread does not run against a lock the step
+thread still holds. A request that ends in a step and publishes a long context (16384 tokens or
+more) to the prefix cache first wakes the clients the step has already served, since that
+publication holds the lock for a millisecond or so per 100K tokens. `RADIANCE_SINK_WAKE_LATE=1`
+(off by default) moves the wake-ups of a step nothing was issued behind (the card idles until the
+next release) behind that release: the card starts the next step that much sooner, and every
+client sees its tokens one host turn later.
+
 ### 5.4 Tool calls
 
 ```sh
@@ -3828,6 +3838,12 @@ sampler field, `max_tokens`, `reasoning_effort`, `reasoning_effort_map`, `thinki
 `capabilities.reasoning_efforts` lists the efforts the chat template takes, or is `null` when it takes
 any. `server.default_max_tokens` is `null` for `auto`, and `server.max_tokens_cap` is `null` when
 there is none.
+
+`/stats`, `/load`, `/metrics` and the dashboard read a copy of the scheduler's request table and
+counters that the engine thread publishes, never the scheduler's state itself, so reading them
+cannot slow a step. A step that changed what the copy lists or counts (a request added, admitted,
+preempted, ended or reaped, a prefill chunk) publishes it at once; a step that only decoded
+refreshes it at most every 20 ms, so the tokens and rates in it can be that old.
 
 ### 6.3 Metrics
 

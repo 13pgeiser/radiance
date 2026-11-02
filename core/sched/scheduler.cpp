@@ -22,11 +22,28 @@ static int64_t mono_us() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+/* RADIANCE_SINK_WAKE_LATE: "1" keeps a commit's wake-ups for the engine to deliver behind the next
+ * release (Scheduler::set_late_wakes). Unset, empty or "0" leave it off; anything else is refused
+ * with a warning, so a typo does not silently change when clients are woken. */
+static bool env_late_wakes() {
+    const char* v = std::getenv("RADIANCE_SINK_WAKE_LATE");
+    if (!v || !*v) return false;
+    const std::string x = v;
+    if (x == "0") return false;
+    if (x == "1") return true;
+    RAD_WARN("RADIANCE_SINK_WAKE_LATE=%s ignored: expected 0 or 1", v);
+    return false;
+}
+
 /* Reclaiming KV from the prefix cache for a request: at most kEvictRounds rounds of
  * kEvictBlocks blocks each. Bounded, because an unbounded loop on the scheduler thread stalls the
  * server silently; batched, so a large shortfall does not walk the LRU list block by block. */
 static constexpr int kEvictRounds = 256;
 static constexpr int kEvictBlocks = 256;
+
+/* A request that ends in a commit and publishes at least this many tokens to the prefix cache
+ * wakes the clients the commit has served so far before it does (close_request). */
+static constexpr int64_t kWakeBeforeInsertTokens = 16384;
 
 /* ------------------------------------------------------------------ ordering */
 /* Priority first, then arrival. A preempted request keeps its original arrival number, so it
@@ -269,7 +286,12 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     reqs_.reserve((size_t)cfg.max_seqs);
     completed_.reserve((size_t)cfg.max_seqs);
     committed_.reserve((size_t)cfg.max_seqs);
+    held_wakes_.reserve((size_t)cfg.max_seqs);
     by_id_.reserve((size_t)cfg.max_seqs * 2);
+    late_wakes_ = env_late_wakes();
+    if (late_wakes_)
+        RAD_INFO("RADIANCE_SINK_WAKE_LATE=1: after a step with nothing issued behind it, the "
+                 "clients' wake-ups follow the next step's release");
     hit_blocks_.resize(prog.kv_groups.size());
     for (auto& v : hit_blocks_) v.reserve(64);
     /* The kept refusal (scheduler.h, KVRefusal): its room is one number a KV group, sized here. */
@@ -281,6 +303,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 }
 
 void Scheduler::fini() {
+    /* No sink may be left owing a wake-up: its destructor would wait for it. */
+    deliver_wakes();
     for (auto& s : reqs_)
         if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
     builder_.fini();
@@ -679,6 +703,12 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
             pub_blocks_[i] = kv_->block_table(s.req->id, cg[i]);
         }
         if (ok) {
+            /* The insert hashes the whole context (~0.5-1.5 ms per 100K tokens) under the lock. In
+             * a commit, the clients served so far have their tokens in already; wake them before
+             * this rather than after it, as the lock-held wake-ups they replace would have. A
+             * late-wake setting asks for the opposite and keeps them. */
+            if (quiet_sinks_ && !late_wakes_ && s.req->n_computed >= kWakeBeforeInsertTokens)
+                deliver_wakes();
             const int rc = pc_->insert(*s.req, pub_blocks_, s.req->n_computed);
             if (rc < 0)
                 RAD_DEBUG("prefix cache: request %llu not published: %s",
@@ -723,9 +753,13 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     s.n_draft = 0;
 
     /* Terminal. The sink keeps the first finish, so a cancel racing a natural stop yields one
-     * reason. This is the producer's last touch of the sink, which the HTTP thread waits on. */
-    if (st == ReqState::Failed && status < 0) server::sink_fail(s.req->sink, status, why);
-    else server::sink_finish(s.req->sink, finish_of(st, s.req->finish_reason));
+     * reason. This is the producer's last touch of the sink, which the HTTP thread waits on;
+     * inside a commit the wake-up is held, before the sink can read as done, and delivered after
+     * the lock (deliver_wakes). */
+    if (quiet_sinks_) hold_wake(s.req->sink);
+    if (st == ReqState::Failed && status < 0)
+        server::sink_fail(s.req->sink, status, why, quiet_sinks_);
+    else server::sink_finish(s.req->sink, finish_of(st, s.req->finish_reason), quiet_sinks_);
 
     if (st == ReqState::Failed)         ++m_.failed;
     else if (st == ReqState::Cancelled) ++m_.cancelled;
@@ -2844,7 +2878,37 @@ void Scheduler::promote_next() {
  * StepSlot cards, prefix-cache publications) may still be read by those passes, and is reused only
  * by work the engine issues after waiting for step_end_. */
 int Scheduler::commit(StepResult& res) {
-    std::lock_guard<std::mutex> lk(mu_);
+    /* A late delivery the engine did not make (it always does, before the next release). */
+    deliver_wakes();
+    int st;
+    bool hold_back = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        st = commit_locked(res);
+        /* set_late_wakes: nothing is issued behind this step, so the card idles until the next
+         * release, and the wake-ups' syscalls go behind it. Every client then sees the step's
+         * tokens one host turn later. */
+        hold_back = late_wakes_ && !next_open_;
+    }
+    if (!hold_back) deliver_wakes();
+    return st;
+}
+
+void Scheduler::deliver_wakes() {
+    for (void* s : held_wakes_) server::sink_wake_held(s);
+    held_wakes_.clear();
+}
+
+/* A commit visits each request once and holds while it visits, so the last sink held is this
+ * request's, and the test keeps a token and the end from holding twice. Two requests sharing a
+ * sink would hold one each and be woken twice, which is no less correct. */
+void Scheduler::hold_wake(void* sink) {
+    if (!sink || (!held_wakes_.empty() && held_wakes_.back() == sink)) return;
+    server::sink_hold(sink);
+    held_wakes_.push_back(sink);
+}
+
+int Scheduler::commit_locked(StepResult& res) {
     if (!step_open_) return RAD_E_STATE;
     /* StepResult's counts describe this step only. */
     step_finished_ = 0;
@@ -2865,6 +2929,7 @@ int Scheduler::commit(StepResult& res) {
      * over [0, n_seq_decode), chunked over the rest), so their scratch is not invalidated; the
      * next verify needs it for rollback. This relies on step() sorting decode rows first: one
      * sorted into the prefill half would take the chunked path and leave stale factors. */
+    quiet_sinks_ = true;
     for (int i = 0; i < res.n_seq; ++i) {
         const StepEntry& e = plan_.e[(size_t)i];
         SchedReq& s = *reqs_[(size_t)e.slot];
@@ -2884,6 +2949,12 @@ int Scheduler::commit(StepResult& res) {
             committed_.push_back({e.seq, (uint64_t)r.output.size(), false});
             continue;
         }
+
+        /* Everything below tells the sink quietly, and its one wake-up goes out after the lock.
+         * A token or the end holds that wake-up first (hold_wake), while the request is live. A
+         * chunk that only moved the prompt's progress wakes nobody: progress ends no client's
+         * wait (Sink::wait), so its wake-up would be a syscall here and a wake-up there for
+         * nothing. */
 
         /* `ignore_eos` drops the token's termination and nothing else: max_tokens and the stop
          * strings below still end the request. See Request::ignore_eos. */
@@ -2931,8 +3002,12 @@ int Scheduler::commit(StepResult& res) {
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i]] : nullptr;
-                if (lp && lp->token < 0) lp_failed = true;
-                else overflowed = !server::sink_push(r.sink, res.token[i], lp);
+                if (lp && lp->token < 0) {
+                    lp_failed = true;
+                } else {
+                    hold_wake(r.sink);
+                    overflowed = !server::sink_push(r.sink, res.token[i], lp, /*quiet=*/true);
+                }
                 /* The conv window absorbed this chunk; the cursor advances one committed
                  * position, as in decode. */
                 s.conv_cursor = (int32_t)((s.conv_cursor + 1) % (W ? W : 1));
@@ -2984,7 +3059,8 @@ int Scheduler::commit(StepResult& res) {
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;
                 if (lp_failed || (lp && lp->token < 0)) { lp_failed = true; return; }
-                if (!server::sink_push(r.sink, t, lp)) overflowed = true;
+                hold_wake(r.sink);
+                if (!server::sink_push(r.sink, t, lp, /*quiet=*/true)) overflowed = true;
             };
             /* On a tree step the accepted drafts are the path's nodes, in path order. */
             const int32_t* path = res.path ? res.path + (size_t)i * RAD_SCHED_MAX_SPEC : nullptr;
@@ -3076,6 +3152,7 @@ int Scheduler::commit(StepResult& res) {
         }
         committed_.push_back({e.seq, (uint64_t)r.output.size(), r.state == ReqState::Running});
     }
+    quiet_sinks_ = false;
 
     m_.prefill_tokens += step_prefill_tok_;
     m_.decode_tokens += step_decode_tok_;
@@ -3731,11 +3808,33 @@ SchedMetrics Scheduler::metrics() const {
     return metrics_locked();
 }
 
+/* Everything an observer lists or counts that a decode step alone leaves alone: queue lengths,
+ * the request table's size, the lifecycle counters, and the prefill counter (a chunk moves a
+ * prompt's progress, and the last one its state from prefill to decode). */
+Scheduler::PubSig Scheduler::pub_sig_locked() const {
+    PubSig g;
+    g.v[0] = (int64_t)running_.size();
+    g.v[1] = (int64_t)waiting_.size();
+    g.v[2] = (int64_t)by_id_.size();
+    g.v[3] = m_.admitted;
+    g.v[4] = m_.finished;
+    g.v[5] = m_.failed;
+    g.v[6] = m_.cancelled;
+    g.v[7] = m_.preemptions;
+    g.v[8] = m_.prefill_tokens;
+    return g;
+}
+
 void Scheduler::publish(bool idle) {
     const int64_t now = mono_us();
-    if (idle && now - pub_at_us_ < 20000) return;
+    const bool due = !pub_any_ || now - pub_at_us_ >= kPublishUs;
+    if (idle && !due) return;
+    PubSig sig;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        sig = pub_sig_locked();
+        /* A step that moved only decode progress waits for the interval (see scheduler.h). */
+        if (!due && sig == pub_sig_) return;
         scratch_m_ = metrics_locked();
         scratch_reqs_.resize(reqs_.size());
         scratch_reqs_.resize((size_t)requests_locked(scratch_reqs_.data(), (int)scratch_reqs_.size()));
@@ -3745,6 +3844,8 @@ void Scheduler::publish(bool idle) {
     pub_reqs_.swap(scratch_reqs_);
     pub_mu_.unlock();
     pub_at_us_ = now;
+    pub_sig_ = sig;
+    pub_any_ = true;
 }
 
 SchedMetrics Scheduler::observed_metrics() const {

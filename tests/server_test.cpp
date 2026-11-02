@@ -5709,6 +5709,123 @@ TEST(the_sink_hands_every_token_across_threads_in_order) {
     CHECK(!s.overflowed());
 }
 
+/* A sleeping reader is woken by every push: 2000 rounds of push, wake, read, each wait with a
+ * 10 s timeout, so a lost wake-up shows as a 10 s case rather than as a token late by the poll. */
+TEST(a_sleeping_sink_reader_is_woken_by_every_push) {
+    Sink s(16);
+    const int32_t N = 2000;
+    std::atomic<int32_t> consumed{0};
+    std::atomic<int> slow{0};
+    std::thread reader([&] {
+        SinkToken buf[16];
+        int32_t got = 0;
+        while (got < N) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s.wait(10000);
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) slow.fetch_add(1);
+            got += (int32_t)s.read(buf, 16);
+            consumed.store(got, std::memory_order_release);
+        }
+    });
+    for (int32_t i = 0; i < N; ++i) {
+        /* One token at a time, each after the reader has taken the last: every push meets a
+         * reader that is about to sleep or asleep. */
+        while (consumed.load(std::memory_order_acquire) < i) std::this_thread::yield();
+        s.push(i);
+    }
+    reader.join();
+    CHECK_EQ(slow.load(), 0);
+    CHECK_EQ(consumed.load(), N);
+}
+
+/* What a commit does to a sink: quiet calls under a hold wake nobody, and the held wake-up is one,
+ * whatever they were. */
+TEST(quiet_sink_calls_wake_nobody_and_a_held_wake_up_is_one) {
+    Sink s(16);
+    const uint64_t w = s.wakes();
+    s.hold();
+    s.set_prompt_progress(8, 8, 0);                      /* never wakes anyone */
+    CHECK(s.push(1, nullptr, /*quiet=*/true));
+    CHECK(s.push(2, nullptr, /*quiet=*/true));
+    s.finish(Finish::Stop, /*quiet=*/true);
+    CHECK_EQ(s.wakes(), w);
+    CHECK(s.done());
+    s.wake_held();
+    CHECK_EQ(s.wakes(), w + 1);
+    SinkToken buf[4];
+    CHECK_EQ(s.read(buf, 4), (size_t)2);
+    /* An ordinary push wakes its reader at once, as before. */
+    Sink t(16);
+    CHECK(t.push(3));
+    CHECK_EQ(t.wakes(), (uint64_t)1);
+}
+
+/* Progress wakes only a sink whose request streams it, and wait() returns for it once. */
+TEST(prompt_progress_wakes_only_a_sink_that_wants_it) {
+    Sink quiet(16);
+    const uint64_t w = quiet.wakes();
+    quiet.set_prompt_progress(4, 8, 0);
+    CHECK_EQ(quiet.wakes(), w);
+    CHECK(!quiet.wait(1));
+
+    Sink s(16);
+    s.want_progress();
+    const uint64_t w2 = s.wakes();
+    std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        s.set_prompt_progress(4, 8, 0); });
+    CHECK(s.wait(10000));                    /* woken by the advance, not by the timeout */
+    t.join();
+    CHECK_EQ(s.wakes(), w2 + 1);
+    CHECK_EQ(s.progress_processed(), 4);
+    CHECK(!s.wait(1));                       /* read once: not ready again */
+    s.set_prompt_progress(8, 8, 0);
+    CHECK(s.wait(1));
+}
+
+/* A request that does not stream has no use for prompt progress: with return_progress set, the
+ * blocking wait still sleeps through an advance and wakes on the next token, instead of finding
+ * an unread progress ready on every call and spinning. */
+TEST(a_blocking_request_with_return_progress_sleeps_through_a_progress_advance) {
+    Fixture f(true, 0, "", true);
+    f.sched.manual = true;
+    HttpResponse r;
+    std::thread client([&] {
+        r = f.post("/v1/completions", R"({"prompt":"hi","return_progress":true})");
+    });
+    CHECK(eventually([&] { return f.sched.sink(0) != nullptr; }));
+    Sink* s = f.sched.sink(0);
+    REQUIRE(s != nullptr);
+    const uint64_t w = s->wakes();
+    s->set_prompt_progress(4, 8, 0);
+    CHECK_EQ(s->wakes(), w);                 /* the advance wakes nobody */
+    CHECK(!s->wait(1));                      /* and ends no wait */
+    s->push('o');
+    s->push('k');
+    s->finish(Finish::Stop);
+    client.join();
+    CHECK_EQ(r.status, 200);
+    f.sched.join_all();
+}
+
+/* A done sink may be freed by its reader, but not while its producer still owes a held wake-up:
+ * the destructor waits for wake_held(), the producer's last touch. */
+TEST(a_sink_outlives_the_wake_up_its_producer_holds) {
+    auto s = std::make_unique<Sink>(16);
+    std::atomic<bool> delivered{false};
+    s->hold();
+    CHECK(s->push(7, nullptr, /*quiet=*/true));
+    s->finish(Finish::Stop, /*quiet=*/true);
+    std::thread producer([&delivered, p = s.get()] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        delivered.store(true);
+        p->wake_held();
+    });
+    CHECK(s->done());
+    s.reset();
+    CHECK(delivered.load());
+    producer.join();
+}
+
 /* ================================================================== error bodies and ids */
 
 /* An error body is valid JSON whatever bytes the request's path held: the 404 names the decoded

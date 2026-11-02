@@ -373,8 +373,26 @@ public:
     void            promote_next();
     /* Fold the step's outcome back in: append tokens, roll back rejected speculation, retire
      * finished requests, feed the draft controller, and fill `r`'s report counts
-     * (n_prefill_done, n_finished). */
+     * (n_prefill_done, n_finished).
+     *
+     * The clients are woken after the lock is released, each once (Sink::hold): what a commit
+     * pushes, finishes or reports to a sink is quiet under the lock. A woken HTTP thread then
+     * runs without the step thread holding the lock it may take (reap, cancel), and a verify
+     * step's tokens reach the client as one read. A request that ends in the commit and publishes
+     * a long context to the prefix cache (the insert hashes it all under the lock) first wakes the
+     * clients the commit has served so far, so none waits for that. Called by one thread at a
+     * time. */
     int             commit(StepResult& r);
+    /* RADIANCE_SINK_WAKE_LATE (read by init()): a commit after which nothing is issued ahead (the
+     * card idles until the next release) keeps its wake-ups for the engine to deliver behind that
+     * release. Trades every client's token latency, one host turn, for the card's time, so off
+     * unless asked for. Tests set it here. */
+    void            set_late_wakes(bool on) { late_wakes_ = on; }
+    /* Wakes the clients a commit held back, if any. Without the lock; by the thread that
+     * commits. Idempotent. */
+    void            deliver_wakes();
+    /* Whether a commit holds wake-ups back for deliver_wakes. */
+    bool            wakes_held() const { return !held_wakes_.empty(); }
     /* Ends the step for timing; call once per loop iteration that ran a step, after the drafter,
      * so the draft rounds are charged to the step (see the definition). Without it the counters
      * stay correct but there is no timing. */
@@ -472,9 +490,18 @@ public:
 
     /* The observers' copy. Dashboards, scrapers and admin calls read what the engine thread last
      * published, never the scheduler's state behind the step lock, so an observer cannot slow
-     * the step. publish() runs on the engine thread once a step (at most every 20 ms while idle),
-     * builds the copy under mu_ and swaps it in only if no reader holds the copy's lock; a
-     * skipped swap happens at the next call. */
+     * the step. publish() runs on the engine thread once a step and while idle, builds the copy
+     * under mu_ and swaps it in only if no reader holds the copy's lock; a skipped swap happens
+     * at the next call.
+     *
+     * At most every kPublishUs, except that a step's call publishes at once whatever changed
+     * what an observer counts or lists: a request added, admitted, preempted, ended or reaped,
+     * or a prefill chunk committed. What a decode step alone moves (tokens, rates, step counts)
+     * is then at most kPublishUs old, the copy being a few steps behind on a model whose steps
+     * are shorter than that and never on one whose steps are longer. Building the copy walks
+     * every live request under mu_ (~0.1-0.15 us each), up to a few percent of such a step at
+     * hundreds of streams. */
+    static constexpr int64_t kPublishUs = 20000;
     void                 publish(bool idle);
     SchedMetrics         observed_metrics() const;
     int                  observed_requests(ReqStat* out, int max) const;
@@ -675,6 +702,32 @@ private:
     SchedMetrics         scratch_m_;
     std::vector<ReqStat> scratch_reqs_;
     int64_t              pub_at_us_ = 0;
+    /* What publish() compares to decide whether a step changed anything an observer lists or
+     * counts beyond decode progress (pub_sig_locked, under mu_), and the published copy's, kept
+     * by the engine thread like pub_at_us_. */
+    struct PubSig {
+        int64_t v[9] = {};
+        bool operator==(const PubSig& o) const {
+            for (int i = 0; i < 9; ++i) if (v[i] != o.v[i]) return false;
+            return true;
+        }
+    };
+    PubSig               pub_sig_;
+    bool                 pub_any_ = false;   /* a copy has been published */
+    PubSig               pub_sig_locked() const;
+
+    /* The sinks the commit in progress holds a wake-up for (Sink::hold), each once; delivered
+     * once mu_ is released (deliver_wakes). Reserved at init, so the step path allocates nothing.
+     * Only the committing thread touches it. */
+    std::vector<void*>   held_wakes_;
+    /* Holds `sink`'s wake-up for this commit, once: before the first quiet call that can end its
+     * client's wait (a token, the end), while the request is still live. */
+    void                 hold_wake(void* sink);
+    /* Inside commit's walk over the step: close_request finishes a sink quietly, its wake-up
+     * being held. */
+    bool                 quiet_sinks_ = false;
+    bool                 late_wakes_ = false;   /* set_late_wakes */
+    int                  commit_locked(StepResult& res);
 
     std::vector<std::unique_ptr<SchedReq>> reqs_;   /* by slot */
     std::vector<int32_t> free_slots_;

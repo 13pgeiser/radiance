@@ -5,11 +5,17 @@
  * the head, store into a slot, release store of the head. The producer never allocates or
  * blocks, so a slow HTTP client cannot delay a step for the whole batch.
  *
- * Only the consumer takes the mutex. The producer calls notify_one() without it, which can lose
- * a wake-up between the consumer's predicate test and its sleep, so the consumer waits at most
- * RAD_SINK_POLL_MS. A lost wake-up costs at most that much latency on one token; in exchange the
- * scheduler never waits on a lock an HTTP thread holds. The same timeout is the streaming path's
- * client-liveness poll interval.
+ * No lock at all. The wake-up is a futex word (sink.cpp): the producer bumps it and wakes the
+ * consumer only when the consumer has said it is going to sleep, and the consumer re-tests the
+ * ring after saying so, so no wake-up is lost and the scheduler never waits on anything an HTTP
+ * thread holds. (A condition variable notified without its mutex, as this was, could lose one
+ * between the consumer's test and its sleep, and that token waited out the poll.) The consumer
+ * still wakes every RAD_SINK_POLL_MS, the streaming path's client-liveness poll.
+ *
+ * A wake-up can be held (hold(), wake_held()): Scheduler::commit pushes every token of a step with
+ * the sinks quiet and wakes each consumer once, after it has released the scheduler's lock. A
+ * consumer woken mid-commit would run while the step thread still holds that lock, and one woken
+ * by the first of a verify step's tokens would race the rest of them.
  *
  * Tokens, not text: detokenisation is stateful and per-request (spec §12) and belongs on the HTTP
  * thread, and the producer's write stays a fixed-size SinkToken.
@@ -18,9 +24,7 @@
 #include "rad_core.h"
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
 #include <vector>
 
 namespace rad {
@@ -65,22 +69,35 @@ public:
     /* Waits until the producer has stopped touching this object.
      *
      * Observing `done()` is not enough: the producer publishes the terminal state and only then
-     * calls notify_one(), and destroying the condition_variable in between is a use-after-free in
-     * pthread_cond_signal. The producer's last act is to set a quiesced flag, which this waits
-     * for. The window is a few instructions wide. */
+     * wakes the consumer, and freeing the sink in between is a use-after-free in the wake. The
+     * producer's last act is to set a quiesced flag, and a held wake-up (hold()) is released only
+     * after it was delivered; this waits for both. The windows are a few instructions, or for a
+     * held wake-up the rest of a commit (or, with RADIANCE_SINK_WAKE_LATE, a host turn). */
     ~Sink();
 
-    /* ------------------------------------------------------------------ producer: scheduler */
+    /* ------------------------------------------------------------------ producer: scheduler
+     *
+     * `quiet`: change the state without waking the consumer, for a caller that holds a wake-up
+     * (hold()) and delivers it later. */
 
     /* Returns false only on overflow, which also marks the request failed. `lp` is the token's
      * logprobs when the request asked for them (enable_logprobs), and null otherwise. */
-    bool push(int32_t token, const TokenLogprobs* lp = nullptr);
+    bool push(int32_t token, const TokenLogprobs* lp = nullptr, bool quiet = false);
 
     /* Terminal and idempotent: the first call wins, so a cancel racing a natural stop does not
      * produce two finish reasons. */
-    void finish(Finish f);
+    void finish(Finish f, bool quiet = false);
     /* `why` is a client-readable sentence that outlives the sink (a literal), or null. */
-    void fail(int rad_status, const char* why = nullptr);
+    void fail(int rad_status, const char* why = nullptr, bool quiet = false);
+
+    /* A wake-up owed: the producer will call wake_held() once for this hold, and the sink is not
+     * freed until it has. Taken while the request is live (its sink cannot be freed before it
+     * is terminal), before any quiet call it covers. */
+    void hold() { held_.fetch_add(1, std::memory_order_relaxed); }
+    /* Delivers the wake-up and lets go; the producer's last touch for this hold. */
+    void wake_held();
+    /* Wake-ups sent, quiet calls excepted. Cumulative; for tests. */
+    uint64_t wakes() const { return n_wakes_.load(std::memory_order_relaxed); }
 
     /* The scheduler polls this to learn the client hung up, then frees the blocks (spec §14).
      * IScheduler::cancel() also tells it; this is the cheap path with no lookup. */
@@ -97,9 +114,20 @@ public:
     void add_drafts(int32_t n, int32_t accepted);
     /* Prompt tokens processed of `total`, `cached` of them from the prefix cache. Set at
      * admission and after every prefill step; streamed as llama-server's `prompt_progress` when
-     * a request asks for it. Wakes the consumer. */
+     * a request asks for it. A sink wakes its consumer for an advance only if want_progress() was
+     * called (the request has return_progress, and its stream loop sends one chunk per advance);
+     * any other sink stays silent, since for it progress ends no wait and a wake-up would cost
+     * the scheduler a syscall and the consumer a wake-up that goes back to sleep. */
     void set_prompt_progress(int32_t processed, int32_t total, int32_t cached);
-    int32_t progress_processed() const { return prog_done_.load(std::memory_order_acquire); }
+    /* Consumer, before the request is submitted: this sink's progress is streamed, so an advance
+     * wakes it and wait() counts a progress the consumer has not yet read as ready. */
+    void want_progress() { wants_progress_.store(true, std::memory_order_relaxed); }
+    /* Reading the progress marks it as seen, so wait() does not return for it again. */
+    int32_t progress_processed() const {
+        const int32_t d = prog_done_.load(std::memory_order_acquire);
+        prog_seen_.store(d, std::memory_order_relaxed);
+        return d;
+    }
     int32_t progress_total() const    { return prog_total_.load(std::memory_order_acquire); }
     int32_t progress_cached() const   { return prog_cached_.load(std::memory_order_acquire); }
 
@@ -182,25 +210,37 @@ private:
     std::atomic<int32_t>  prog_done_{-1};
     std::atomic<int32_t>  prog_total_{0};
     std::atomic<int32_t>  prog_cached_{0};
+    std::atomic<bool>     wants_progress_{false};
+    mutable std::atomic<int32_t> prog_seen_{-1};   /* consumer: last progress read */
     std::vector<SinkAlt>  alts_;                 /* [capacity * alt_w_], parallel to ring_ */
     std::vector<int32_t>  alt_n_;                /* [capacity] */
     int                   alt_w_ = 0;
     std::vector<float>    embd_;
 
-    std::mutex              m_;
-    std::condition_variable cv_;
+    /* The wake-up (see the top of this file): bumped by every notify; the consumer sleeps on it. */
+    std::atomic<uint32_t> wake_{0};
+    std::atomic<uint32_t> sleepers_{0};          /* consumers asleep on wake_, or about to be */
+    std::atomic<uint32_t> held_{0};              /* hold()s not yet matched by wake_held() */
+    std::atomic<uint64_t> n_wakes_{0};
 };
 
 /* The scheduler's call sites, so core/sched needs no casts. A null sink means nobody is
  * listening (an offline or benchmark request). */
-inline bool sink_push(void* s, int32_t token, const TokenLogprobs* lp = nullptr) {
-    return s ? static_cast<Sink*>(s)->push(token, lp) : true;
+inline bool sink_push(void* s, int32_t token, const TokenLogprobs* lp = nullptr,
+                      bool quiet = false) {
+    return s ? static_cast<Sink*>(s)->push(token, lp, quiet) : true;
 }
-inline void sink_finish(void* s, Finish f) {
-    if (s) static_cast<Sink*>(s)->finish(f);
+inline void sink_finish(void* s, Finish f, bool quiet = false) {
+    if (s) static_cast<Sink*>(s)->finish(f, quiet);
 }
-inline void sink_fail(void* s, int rad_status, const char* why = nullptr) {
-    if (s) static_cast<Sink*>(s)->fail(rad_status, why);
+inline void sink_fail(void* s, int rad_status, const char* why = nullptr, bool quiet = false) {
+    if (s) static_cast<Sink*>(s)->fail(rad_status, why, quiet);
+}
+inline void sink_hold(void* s) {
+    if (s) static_cast<Sink*>(s)->hold();
+}
+inline void sink_wake_held(void* s) {
+    if (s) static_cast<Sink*>(s)->wake_held();
 }
 inline bool sink_cancelled(const void* s) {
     return s && static_cast<const Sink*>(s)->cancel_requested();

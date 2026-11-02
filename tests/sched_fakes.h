@@ -552,8 +552,11 @@ struct FakePC : IPrefixCache {
     std::vector<Published> published;
     int64_t evict_calls = 0, evict_grant = 0;
 
+    /* Called as insert() starts, for a test of what the scheduler did before it. */
+    std::function<void(const Request&, int64_t)> on_insert;
     int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens) override {
+        if (on_insert) on_insert(r, n_tokens);
         published.push_back({ r.id, n_tokens, blocks.size() });
         if (keep_published && !blocks.empty()) {
             const int32_t g = groups[0];

@@ -1410,13 +1410,260 @@ TEST(observers_read_what_the_engine_thread_published) {
         CHECK_EQ(seen[(size_t)i].prompt_tokens, live[(size_t)i].prompt_tokens);
     }
 
-    /* An idle publication inside 20 ms of the last one is skipped; a step's never is. */
+    /* An idle publication inside 20 ms of the last one is skipped; a step's is not when it
+     * changed what an observer counts, here the queue. */
     f.submit(160, 8);
     f.sch.publish(/*idle=*/true);
     CHECK_EQ(f.sch.observed_metrics().queue_depth, 1);
     f.sch.publish(/*idle=*/false);
     CHECK_EQ(f.sch.observed_metrics().queue_depth, 2);
     CHECK_EQ(f.sch.observed_requests(seen.data(), 8), 4);
+}
+
+/* A step that only moved decode progress (tokens, rates) is published once kPublishUs has passed
+ * since the last publication, not at once: building the copy walks every live request under the
+ * step lock. One that added, admitted, ended or reaped a request, or committed a prefill chunk, is
+ * published at once, so the queue and the request table an observer reads are a step old at
+ * most. */
+TEST(a_step_that_only_moved_decode_progress_is_published_after_the_interval) {
+    Fixture f;
+    f.build(/*blocks=*/64, /*states=*/64);
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(40, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(5);                                  /* the prefill: the first token */
+    std::vector<Scheduler::ReqStat> seen(8);
+    const auto t0 = std::chrono::steady_clock::now();
+    f.sch.publish(/*idle=*/false);
+    REQUIRE_EQ(f.sch.observed_requests(seen.data(), 8), 1);
+    CHECK_EQ(seen[0].output_tokens, (int64_t)1);
+
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(6);                                  /* a decode step: progress only */
+    f.sch.publish(/*idle=*/false);
+    const bool inside = std::chrono::steady_clock::now() - t0 <
+                        std::chrono::microseconds(Scheduler::kPublishUs - 2000);
+    REQUIRE_EQ(f.sch.observed_requests(seen.data(), 8), 1);
+    /* On a host so loaded that the interval passed anyway, the copy is simply current. */
+    CHECK_EQ(seen[0].output_tokens, (int64_t)(inside ? 1 : 2));
+
+    usleep((useconds_t)(Scheduler::kPublishUs + 5000));
+    f.sch.publish(/*idle=*/false);
+    REQUIRE_EQ(f.sch.observed_requests(seen.data(), 8), 1);
+    CHECK_EQ(seen[0].output_tokens, (int64_t)2);
+
+    /* A new request changes the queue: published at once. */
+    const uint64_t b = f.submit(40, 64);
+    f.sch.publish(/*idle=*/false);
+    CHECK_EQ(f.sch.observed_metrics().queue_depth, 1);
+    /* Its admission and prefill chunk: at once. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(7);
+    f.sch.publish(/*idle=*/false);
+    CHECK_EQ(f.sch.observed_metrics().queue_depth, 0);
+    CHECK_EQ(f.sch.observed_metrics().running, 2);
+    /* An end: at once. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(8, /*eos=*/1));
+    f.sch.publish(/*idle=*/false);
+    CHECK_EQ(f.sch.observed_metrics().finished, 2);
+    CHECK_EQ(f.sch.observed_metrics().running, 0);
+    (void)a;
+    (void)b;
+}
+
+/* ================================================================== a commit's wake-ups */
+/* A commit tells each sink quietly and wakes its client once, after the step lock is released: a
+ * verify step's five tokens are one wake-up, not five, and its end is that same wake-up. Nothing
+ * is left held afterwards, so the sink may be freed at once. */
+TEST(a_commit_wakes_each_client_once_for_all_it_pushed) {
+    auto sink = std::make_unique<server::Sink>();
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 4;
+    CHECK_OK(f.start());
+    const uint64_t id = f.submit_to(sink.get(), 40, /*max_tokens=*/64);
+    REQUIRE(f.sch.step() != nullptr);
+    uint64_t w = sink->wakes();
+    f.commit_plain(5);                                  /* progress and the first token */
+    CHECK_EQ(sink->wakes(), w + 1);
+    CHECK(!f.sch.wakes_held());
+
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(id, draft, 4));
+    REQUIRE(f.sch.step() != nullptr);
+    w = sink->wakes();
+    CHECK_OK(f.commit(9, 0, [](const StepEntry& e) { return e.n_spec; }));   /* all accepted */
+    CHECK_EQ(sink->n_produced(), (int64_t)6);
+    CHECK_EQ(sink->wakes(), w + 1);
+
+    REQUIRE(f.sch.step() != nullptr);
+    w = sink->wakes();
+    CHECK_OK(f.commit(10, /*eos=*/1));
+    CHECK(sink->done());
+    CHECK_EQ(sink->wakes(), w + 1);
+    CHECK(!f.sch.wakes_held());
+    server::SinkToken got[16];
+    CHECK_EQ(sink->read(got, 16), (size_t)7);
+    sink.reset();                                       /* returns: no wake-up is owed */
+    CHECK_OK(f.sch.reap(id));
+}
+
+/* A chunk that only moves the prompt's progress wakes nobody, and neither does the admission:
+ * progress ends no client's wait (Sink::wait), so the scheduler makes no syscall for it. The
+ * chunk that places the rest of the prompt and samples the first token wakes the client once. */
+TEST(a_prefill_chunk_that_samples_nothing_wakes_nobody) {
+    auto sink = std::make_unique<server::Sink>();
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    /* Past the step's 512-token budget, so the prompt takes more than one chunk. */
+    const uint64_t id = f.submit_to(sink.get(), 600, /*max_tokens=*/8);
+    int chunks = 0;
+    while (sink->n_produced() == 0 && chunks < 8) {
+        /* Before the step: the first one admits the request, which reports progress too. */
+        const uint64_t w = sink->wakes();
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+        ++chunks;
+        CHECK(!f.sch.wakes_held());
+        if (sink->n_produced() == 0) {
+            CHECK(sink->progress_processed() > 0);
+            CHECK(sink->progress_processed() < 600);
+            CHECK_EQ(sink->wakes(), w);
+        } else {
+            CHECK_EQ(sink->progress_processed(), 600);
+            CHECK_EQ(sink->wakes(), w + 1);
+        }
+    }
+    CHECK(chunks >= 2);
+    CHECK_EQ(sink->n_produced(), (int64_t)1);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(6, /*eos=*/1));
+    CHECK(sink->done());
+    sink.reset();                                       /* returns: no wake-up is owed */
+    CHECK_OK(f.sch.reap(id));
+}
+
+/* RADIANCE_SINK_WAKE_LATE: a commit with nothing issued behind it keeps its wake-ups for the
+ * engine to deliver after the next release; the tokens are in the sink already. One that has a
+ * step issued ahead delivers at once, since the card is busy anyway. */
+TEST(late_wake_ups_wait_for_deliver_wakes_only_when_nothing_is_issued_ahead) {
+    auto sink = std::make_unique<server::Sink>();
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    f.sch.set_late_wakes(true);
+    const uint64_t id = f.submit_to(sink.get(), 40, /*max_tokens=*/64);
+    REQUIRE(f.sch.step() != nullptr);
+    const uint64_t w = sink->wakes();
+    f.commit_plain(5);
+    CHECK_EQ(sink->n_produced(), (int64_t)1);
+    CHECK_EQ(sink->wakes(), w);
+    CHECK(f.sch.wakes_held());
+    f.sch.deliver_wakes();
+    CHECK_EQ(sink->wakes(), w + 1);
+    CHECK(!f.sch.wakes_held());
+    f.sch.deliver_wakes();                              /* idempotent */
+    CHECK_EQ(sink->wakes(), w + 1);
+
+    /* A step issued ahead of this one's commit: delivered at once. That step's own commit has
+     * nothing behind it and holds them again. */
+    f.sch.find(id)->speculation_fixed = true;
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_next() != nullptr);
+    const uint64_t w2 = sink->wakes();
+    f.commit_plain(6);
+    CHECK_EQ(sink->wakes(), w2 + 1);
+    CHECK(!f.sch.wakes_held());
+    f.sch.promote_next();
+    f.commit_plain(7);
+    CHECK_EQ(sink->n_produced(), (int64_t)3);
+    CHECK_EQ(sink->wakes(), w2 + 1);
+    CHECK(f.sch.wakes_held());
+    f.sch.deliver_wakes();
+    CHECK_EQ(sink->wakes(), w2 + 2);
+}
+
+/* RADIANCE_SINK_WAKE_LATE is read when the scheduler starts: "1" holds the wake-ups, and unset,
+ * "0" and a value that is not 0 or 1 (refused) do not. */
+TEST(the_late_wake_setting_comes_from_the_environment) {
+    struct { const char* value; bool late; } cases[] = {
+        { nullptr, false }, { "", false }, { "0", false }, { "1", true }, { "yes", false },
+    };
+    for (const auto& c : cases) {
+        if (c.value) setenv("RADIANCE_SINK_WAKE_LATE", c.value, 1);
+        else         unsetenv("RADIANCE_SINK_WAKE_LATE");
+        auto sink = std::make_unique<server::Sink>();
+        Fixture f;
+        f.build();
+        CHECK_OK(f.start());
+        const uint64_t id = f.submit_to(sink.get(), 40, /*max_tokens=*/64);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+        CHECK_EQ(f.sch.wakes_held(), c.late);
+        f.sch.deliver_wakes();
+        CHECK_EQ(sink->n_produced(), (int64_t)1);
+        (void)id;
+    }
+    unsetenv("RADIANCE_SINK_WAKE_LATE");
+}
+
+/* A request that ends in a commit and publishes a long context to the prefix cache first wakes the
+ * clients the commit has served so far: the insert hashes the whole context under the lock, and
+ * their tokens are already in. A short context does not delay anyone enough to matter, and a
+ * late-wake setting keeps the wake-ups for after the next release either way. */
+TEST(a_long_insert_at_the_end_of_a_request_is_preceded_by_the_wake_ups_held_so_far) {
+    for (const int mode : { 0, 1, 2 }) {        /* long, short, long with late wake-ups */
+        auto a = std::make_unique<server::Sink>();
+        auto b = std::make_unique<server::Sink>();
+        Fixture f;
+        /* No linear state, so no checkpoint interval caps a chunk: the long prompt is one chunk. */
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/20000, /*max_ctx=*/20480,
+                /*windowed=*/false, /*linear=*/false);
+        CHECK_OK(f.start());
+        f.sch.set_late_wakes(mode == 2);
+        const uint64_t ia = f.submit_to(a.get(), 40, /*max_tokens=*/64);
+        const uint64_t ib = f.submit_to(b.get(), mode == 1 ? 400 : 17000, /*max_tokens=*/2);
+        for (int i = 0; i < 8 && (a->n_produced() == 0 || b->n_produced() == 0); ++i) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(5);
+            f.sch.deliver_wakes();              /* what the engine does behind the next release */
+        }
+        REQUIRE_EQ(a->n_produced(), (int64_t)1);
+        REQUIRE_EQ(b->n_produced(), (int64_t)1);
+
+        uint64_t seen = ~0ull;
+        int64_t tokens = 0;
+        f.pc.on_insert = [&](const Request& r, int64_t n) {
+            if (r.id != ib) return;
+            seen = a->wakes();
+            tokens = n;
+        };
+        REQUIRE(f.sch.step() != nullptr);
+        const uint64_t before = a->wakes();
+        f.commit_plain(6);                      /* A's second token; B ends by length */
+        CHECK(b->done());
+        CHECK(!a->done());
+        REQUIRE(seen != ~0ull);
+        CHECK(tokens >= (mode == 1 ? 400 : 17000));
+        /* Delivered ahead of the insert when it is long and wake-ups are not late; otherwise
+         * after the commit, or at the next release. */
+        CHECK_EQ(seen, mode == 0 ? before + 1 : before);
+        if (mode == 2) {
+            CHECK(f.sch.wakes_held());
+            CHECK_EQ(a->wakes(), before);
+            f.sch.deliver_wakes();
+        }
+        CHECK(!f.sch.wakes_held());
+        CHECK_EQ(a->wakes(), before + 1);        /* once for its token, however it was reached */
+        CHECK_EQ(a->n_produced(), (int64_t)2);
+        server::SinkToken got[4];
+        CHECK_EQ(b->read(got, 4), (size_t)2);
+        b.reset();
+        CHECK_OK(f.sch.reap(ib));
+        (void)ia;
+    }
 }
 
 /* The sequences of one API request are added under one lock hold, each accepted or refused on its
