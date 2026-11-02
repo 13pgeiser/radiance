@@ -1041,7 +1041,12 @@ struct Tape {
     uint64_t             magic = kTapeMagic;
     std::vector<TapeRec> rec;
     std::vector<unsigned char> karg_host;   /* the argument blocks, kept to compare tapes by */
-    char*                karg = nullptr;    /* placed at the end of the capture */
+    /* The card's copy of karg_host, placed at the first play (tape_place) from a block of the
+     * device's pool (KargPool): an audit's tape, compared and dropped, never takes one. */
+    char*                karg = nullptr;
+    size_t               karg_cap = 0;      /* the block's size, for the pool */
+    bool                 placed = false;
+    int                  ord = -1;          /* the device every record submits to */
     std::string          bad;               /* why this tape cannot be played, if it cannot */
     /* Last packet the latest play wrote on each queue; the argument block is freed only after
      * all of them are consumed. */
@@ -1222,8 +1227,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
  * doorbell once per kPlayRing packets: the doorbell is an uncached write across the link and a
  * pass is over a thousand dispatches. Each body is copied as recorded; the header is decided now
  * as in dispatch(), since its acquire scope depends on host writes since recording. Argument
- * blocks were placed when the tape was made, so no fence precedes the header. Ring
- * before a reserve that would wait: the packet processor only takes announced packets. */
+ * blocks were placed before the first packet (a_tape_play places a tape that is not yet), so no
+ * fence precedes the header. Ring before a reserve that would wait: the packet processor only
+ * takes announced packets. */
 constexpr int kPlayRing = 64;
 
 /* Where this thread's plays last left each queue. If a queue has moved since, it holds packets
@@ -1989,9 +1995,90 @@ bool tape_idle(const Tape* t) {
     return true;
 }
 
+/* ---- argument blocks: a pool per card
+ *
+ * Every recording used to allocate its block (hsa_amd_memory_pool_allocate plus
+ * hsa_amd_agents_allow_access, the runtime's allocation lock, which every rank thread of a TP8 step
+ * contends for when a key changes) and free it when the tape went. Blocks of tapes that have gone
+ * idle now wait here for the next recording of about their size, so the passes of a churning
+ * composition (core/sched/draft.h) take no allocation (an audit's recording never takes a block
+ * at all: placement waits for the first play). A block's size is rounded up to 32 KiB or an eighth
+ * of its power of two, whichever is larger, and is taken for a tape that needs at least four
+ * fifths of it.
+ *
+ * A pooled block was read by the kernels of the tape that held it, so the card's caches may hold
+ * its old lines; a new tape's arguments are made visible as every host write is, by the system
+ * acquire the next dispatch on every queue takes after host_epoch moves (tape_place).
+ *
+ * RADIANCE_TAPE_POOL=0 keeps no pool: every tape allocates its block at its first play and frees
+ * it when the tape goes, as every recording did before the pool. It tells a card run that shows
+ * wrong arguments whether the reuse is the cause. */
+/* Idle blocks kept per card, and at most this much of them: tapes come out of --gpu-headroom-mib
+ * (no budget names them), so the pool holds about a composition's worth of passes, no more. */
+constexpr size_t kKargPoolKeep  = 4;
+constexpr size_t kKargPoolBytes = (size_t)4 << 20;
+
+struct KargBlock { char* p = nullptr; size_t cap = 0; };
+struct KargPool  { std::vector<KargBlock> idle; size_t bytes = 0; };
+std::mutex g_karg_mu;
+KargPool   g_karg_pool[kMaxDevices];
+
+bool karg_pool_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_TAPE_POOL");
+        return !(v && !std::strcmp(v, "0"));
+    }();
+    return on;
+}
+
+size_t karg_round(size_t need) {
+    size_t pow2 = 1;
+    while (pow2 <= need / 2) pow2 <<= 1;
+    const size_t step = std::max<size_t>(pow2 / 8, (size_t)32 << 10);
+    return (need + step - 1) / step * step;
+}
+
+void karg_release(int ord, char* p, size_t cap) {
+    if (!p) return;
+    if (karg_pool_on() && ord >= 0 && ord < kMaxDevices) {
+        std::lock_guard<std::mutex> lk(g_karg_mu);
+        KargPool& kp = g_karg_pool[ord];
+        if (kp.idle.size() < kKargPoolKeep && kp.bytes + cap <= kKargPoolBytes) {
+            kp.idle.push_back(KargBlock{ p, cap });
+            kp.bytes += cap;
+            return;
+        }
+    }
+    note_free(p);
+    hsa_amd_memory_pool_free(p);
+}
+
+/* An idle block of `ord`'s pool for `need` bytes, or null. */
+KargBlock karg_take(int ord, size_t need) {
+    KargBlock got;
+    if (!karg_pool_on() || ord < 0 || ord >= kMaxDevices) return got;
+    std::lock_guard<std::mutex> lk(g_karg_mu);
+    KargPool& kp = g_karg_pool[ord];
+    size_t best = kp.idle.size();
+    for (size_t i = 0; i < kp.idle.size(); ++i) {
+        const KargBlock& b = kp.idle[i];
+        if (b.cap < need || b.cap / 5 * 4 > need) continue;
+        if (best == kp.idle.size() || b.cap < kp.idle[best].cap) best = i;
+    }
+    if (best == kp.idle.size()) return got;
+    got = kp.idle[best];
+    kp.idle[best] = kp.idle.back();
+    kp.idle.pop_back();
+    kp.bytes -= got.cap;
+    return got;
+}
+
+/* aql::fail_tape_place: placements still to refuse. */
+std::atomic<int> g_fail_place{0};
+
 void tape_free(Tape* t) {
-    note_free(t->karg);
-    if (t->karg) hsa_amd_memory_pool_free(t->karg);
+    karg_release(t->ord, t->karg, t->karg_cap);
+    t->karg = nullptr;
     t->magic = 0;
     delete t;
 }
@@ -2023,9 +2110,9 @@ void a_tape_pause(int on) {
     else if (t_tape_pause > 0) --t_tape_pause;
 }
 
-/* Moves the argument blocks to the tape's card, into the memory the stream ring uses there: VRAM
- * the host writes through the BAR, or pinned host memory without one. The packets are then final
- * except for the header. */
+/* Closes the capture. The argument blocks stay in host memory (karg_host) until the tape is
+ * first played (tape_place): a tape recorded for an audit is compared and dropped, and needs none
+ * on the card. */
 RadTape a_tape_end(int keep) {
     Tape* t = t_tape;
     t_tape = nullptr;
@@ -2048,31 +2135,65 @@ RadTape a_tape_end(int keep) {
             return nullptr;
         }
     }
-    if (!t->karg_host.empty()) {
-        const Dev& d = G().dev[(size_t)ord];
-        void* ka = nullptr;
-        /* Padded by a slot: a chained kernel played from here reads its record's place
-         * (RAD_CHAIN_KARG_OFF) past its own arguments. */
+    t->ord = ord;
+    return t;
+}
+
+/* Puts the tape's argument blocks on its card, into the memory the stream ring uses there (VRAM
+ * the host writes through the BAR, or pinned host memory without one), in a block from the
+ * device's pool when it holds one of about the size, and points every dispatch record at them;
+ * the packets are then final except for the header. Padded by a slot: a chained kernel played
+ * from here reads its record's place (RAD_CHAIN_KARG_OFF) past its own arguments. */
+int tape_place(Tape* t) {
+    if (t->placed) return RAD_OK;
+    if (t->karg_host.empty() || t->ord < 0) { t->placed = true; return RAD_OK; }
+    int left = g_fail_place.load(std::memory_order_relaxed);
+    while (left > 0 && !g_fail_place.compare_exchange_weak(left, left - 1, std::memory_order_relaxed)) {}
+    if (left > 0) {
+        device_set_error("a recorded pass could not be placed: %zu bytes of kernel arguments found "
+                         "no room (refused by aql::fail_tape_place)", t->karg_host.size());
+        return RAD_E_NOMEM;
+    }
+    const Dev& d = G().dev[(size_t)t->ord];
+    const size_t n = t->karg_host.size();
+    const size_t need = n + kKargSlot;
+    KargBlock b = karg_take(t->ord, need);
+    if (!b.p) {
+        const size_t cap = karg_round(need);
         hsa_amd_memory_pool_t pool = d.host_kargs ? G().host_fine : d.vram;
         hsa_agent_t peer = d.host_kargs ? d.agent : G().cpu;
-        if (hsa_amd_memory_pool_allocate(pool, t->karg_host.size() + kKargSlot, 0, &ka) !=
-                HSA_STATUS_SUCCESS ||
+        void* ka = nullptr;
+        if (hsa_amd_memory_pool_allocate(pool, cap, 0, &ka) != HSA_STATUS_SUCCESS ||
             hsa_amd_agents_allow_access(1, &peer, nullptr, ka) != HSA_STATUS_SUCCESS) {
             if (ka) hsa_amd_memory_pool_free(ka);
-            device_set_error("the pass cannot be recorded: %zu bytes of kernel arguments could "
-                             "not be placed in %s", t->karg_host.size(),
+            device_set_error("a recorded pass could not be placed: %zu bytes of kernel arguments "
+                             "found no room in %s", n,
                              d.host_kargs ? "pinned host memory" : "VRAM");
-            tape_free(t);
-            return nullptr;
+            return RAD_E_NOMEM;
         }
-        std::memcpy(ka, t->karg_host.data(), t->karg_host.size());
-        _mm_sfence();
-        t->karg = static_cast<char*>(ka);
-        note_alloc(ka, (int64_t)t->karg_host.size(), -1);
-        for (TapeRec& r : t->rec)
-            if (r.kind == kTapeDispatch) r.pkt.kernarg_address = t->karg + r.karg_off;
+        note_alloc(ka, (int64_t)cap, -1);
+        b = KargBlock{ static_cast<char*>(ka), cap };
     }
-    return t;
+    std::memcpy(b.p, t->karg_host.data(), n);
+    _mm_sfence();
+    t->karg = b.p;
+    t->karg_cap = b.cap;
+    for (TapeRec& r : t->rec)
+        if (r.kind == kTapeDispatch) r.pkt.kernarg_address = t->karg + r.karg_off;
+    t->placed = true;
+    /* Every queue's next dispatch acquires at system scope (acquire_scope), so no cache serves
+     * a line of what the block held before: a pooled block was read by another tape's kernels. */
+    G().host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    return RAD_OK;
+}
+
+int a_tape_place(RadTape rt) {
+    Tape* t = tape_of(rt);
+    if (!t) {
+        device_set_error("rad tape: placement of a null tape");
+        return RAD_E_INVAL;
+    }
+    return tape_place(t);
 }
 
 int a_tape_len(RadTape rt) {
@@ -2325,6 +2446,7 @@ int a_tape_play(RadTape rt, int from, int to) {
         device_set_error("rad tape: play of a null tape or of records [%d, %d)", from, to);
         return RAD_E_INVAL;
     }
+    if (!t->placed) RAD_TRY(tape_place(t));
     ++t_tape_pause;
     int rc = RAD_OK;
     PlayRun run;
@@ -4119,6 +4241,7 @@ bool ride_reusable(void* token) {
     std::lock_guard<std::mutex> lk(pool().mu);
     return reusable(g);
 }
+void fail_tape_place(int n) { g_fail_place.store(n, std::memory_order_relaxed); }
 }  // namespace aql
 
 size_t aql_code_registered(void) { return a_code_mark(); }
@@ -4201,6 +4324,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.memcpy_ranges_record = a_memcpy_ranges_record;
+        g_aql.tape_place = a_tape_place;
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;
@@ -4412,8 +4536,9 @@ hipError_t hipPeekAtLastError(void) {
 
 namespace rad {
 namespace aql {
-/* A build without the AQL backend hands out no ride. */
+/* A build without the AQL backend hands out no ride and places no tape. */
 bool ride_reusable(void*) { return false; }
+void fail_tape_place(int) {}
 }  // namespace aql
 }  // namespace rad
 

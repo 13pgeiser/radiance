@@ -12,6 +12,7 @@
 #include "rad_test.h"
 #include "host_kargs_main.h"
 
+#include "device/aql.h"
 #include "device/device.h"
 #include "runtime/arena.h"
 #include "plugin/registry.h"
@@ -2646,6 +2647,114 @@ TEST(the_pass_key_changes_with_the_arena_level) {
     CHECK(f.ctx.pass_key(&b) != k0);
     CHECK_OK(f.ctx.set_level(0));
     CHECK_EQ(f.ctx.pass_key(&b), k0);
+}
+
+/* A decode pass recurs every step, so it is recorded the first time its key is seen; anything else
+ * waits for a second sighting. A drafter pass is labelled decode whatever its trunk step was, so
+ * its rows decide: a verify block a sequence (at most 1 + the deployment's window) after a decode
+ * step, more after a prefill or mixed one, whose chunk shape seldom recurs. */
+TEST(a_drafter_pass_over_a_chunk_waits_for_a_second_sighting) {
+    Fixture f;
+    f.P.ctx.max_spec = 3;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    loose_op(f);
+    CHECK_OK(f.start());
+
+    RadBatch b{};
+    b.phase = RAD_PHASE_DECODE;
+    b.n_tok = 8; b.n_seq = 2; b.max_q_len = 4;
+    CHECK(f.ctx.records_at_first_sight(&b));             /* the trunk's verify step */
+    b.phase = RAD_PHASE_MIXED;
+    CHECK(!f.ctx.records_at_first_sight(&b));            /* its mixed step */
+    b.phase = RAD_PHASE_PREFILL;
+    CHECK(!f.ctx.records_at_first_sight(&b));
+
+    /* An MTP history pass after a decode step: 1 + n_spec rows a sequence, n_spec the window. */
+    b.phase = RAD_PHASE_DECODE;
+    b.draft_pass = -1;
+    b.n_spec = 3;
+    b.max_q_len = 4;
+    CHECK(f.ctx.records_at_first_sight(&b));
+    /* The same pass with a prefill chunk's lead rows before the verified ones. */
+    b.max_q_len = 4 + 40;
+    CHECK(!f.ctx.records_at_first_sight(&b));
+    /* A DFlash2 context pass carries no n_spec, but its rows still mirror a verify block. */
+    b.n_spec = 0;
+    b.max_q_len = 4;
+    CHECK(f.ctx.records_at_first_sight(&b));
+    b.max_q_len = 300;                                   /* it mirrors a prefill chunk */
+    CHECK(!f.ctx.records_at_first_sight(&b));
+    /* A draft round is one row a sequence. */
+    b.draft_pass = 2;
+    b.max_q_len = 1;
+    CHECK(f.ctx.records_at_first_sight(&b));
+}
+
+/* A recorded key is audited before its first play and then once every kAuditPlays plays, at a
+ * phase its key gives it: passes recorded on the same step reach the same play counts together,
+ * and one common phase would issue all of them live on the same step. */
+TEST(each_recorded_key_is_audited_once_a_period_at_its_own_phase) {
+    const int64_t P = 1024;
+    const uint64_t keys[4] = { 0x123456789abcdef1ull, 0x9e3779b97f4a7c15ull | 1,
+                               0x0000000100000001ull, 0xfedcba9876543211ull };
+    std::vector<int64_t> first(4, -1);
+    for (int k = 0; k < 4; ++k) {
+        CHECK(Ctx::tape_audit_due(keys[k], 0));          /* the verification, before any play */
+        int64_t audits = 0;
+        for (int64_t p = 1; p <= 4 * P; ++p) {
+            if (!Ctx::tape_audit_due(keys[k], p)) continue;
+            ++audits;
+            if (first[(size_t)k] < 0) first[(size_t)k] = p;
+            else CHECK_EQ((p - first[(size_t)k]) % P, (int64_t)0);
+        }
+        CHECK_EQ(audits, (int64_t)4);
+    }
+    /* Not all on the same play: at least two of the four keys audit at different counts. */
+    bool spread = false;
+    for (int k = 1; k < 4; ++k) spread |= first[(size_t)k] != first[0];
+    CHECK(spread);
+}
+
+/* A tape's argument blocks are put on the card at its first play. One that cannot be placed (no
+ * room for its arguments) is dropped and its key issued live from then on, as a pass that could not
+ * be recorded is, and the step runs: failing inside the play would fail the step after host work
+ * of the pass had already run. aql::fail_tape_place refuses a placement on the card; the host
+ * backend records no tape. */
+TEST(a_tape_that_cannot_be_placed_is_dropped_and_its_pass_issued_live) {
+    Fixture f;
+    rad_buf x = f.add_buffer("x", RAD_I32, 4, 1, 0);
+    rad_buf y = f.add_buffer("y", RAD_I32, 4, 1, 256);
+    rad_op cp = f.add_op("rope", "M", { 8192 }, { k_copy }, { "copy" }, nullptr, {});
+    f.P.ops[cp].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = 0;
+    CHECK_OK(f.start(nullptr, false, /*record=*/true));
+    if (!f.ctx.records_passes()) SKIP("the %s backend records no tape", rad::device_backend_name());
+
+    const auto body = [&](Ctx& c) {
+        const RadOperand o[2] = { RAD_B(x), RAD_B(y) };
+        CHECK_OK(c.issue(cp, o, 2, RAD_N_BATCH));
+    };
+    int step = 0;
+    /* A recording, then the audit every recording gets before its first play. */
+    while (f.ctx.pass_counts().audited == 0 && step < 8) CHECK_OK(f.step(1, step++, body));
+    REQUIRE(f.ctx.pass_counts().audited > 0);
+    const Ctx::PassCounts before = f.ctx.pass_counts();
+    CHECK_EQ(before.played, (int64_t)0);
+
+    rad::aql::fail_tape_place(1);
+    /* The next sighting plays, which places the tape first: refused, so issued live instead (a
+     * periodic audit may come first, and issues live as well). */
+    for (int i = 0; i < 3 && f.ctx.pass_counts().issued_refused == before.issued_refused; ++i)
+        CHECK_OK(f.step(1, step++, body));
+    Ctx::PassCounts after = f.ctx.pass_counts();
+    CHECK_EQ(after.issued_refused, before.issued_refused + 1);
+    CHECK_EQ(after.played, (int64_t)0);
+    /* From then on the key is refused: every sighting issues live, none records or plays it. */
+    for (int i = 0; i < 3; ++i) CHECK_OK(f.step(1, step++, body));
+    const Ctx::PassCounts end = f.ctx.pass_counts();
+    CHECK_EQ(end.issued_refused, after.issued_refused + 3);
+    CHECK_EQ(end.played, (int64_t)0);
+    CHECK_EQ(end.recorded, after.recorded);
+    rad::aql::fail_tape_place(0);
 }
 
 /* A streamed pass's key names the memory its view reads, not the address of the struct that

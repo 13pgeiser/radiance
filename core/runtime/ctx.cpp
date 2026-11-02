@@ -1039,6 +1039,32 @@ bool Ctx::tape_seen(uint64_t key) {
     return false;
 }
 
+/* A drafter pass mirrors the trunk step it follows: its rows are a verify block a sequence
+ * (1 + that sequence's drafts) after a decode step, and a whole chunk, or a history pass's lead
+ * rows before the verified ones, after a prefill or a mixed step. The batch's n_spec says nothing
+ * here -- a DFlash2 context pass carries 0 whatever its trunk verified -- so the bound is the
+ * deployment's window, which every verify block is at most. A short last chunk can fit inside it
+ * and is then recorded on first sight, as every drafter pass was before; nothing is lost but the
+ * recording the rule saves. */
+bool Ctx::records_at_first_sight(const RadBatch* b) const {
+    if (b->phase != RAD_PHASE_DECODE) return false;
+    if (b->draft_pass == 0) return true;
+    const int64_t window = std::max<int64_t>(std::max<int64_t>(b->n_spec, 0),
+                                             program_ ? (int64_t)program_->ctx.max_spec : 0);
+    return (int64_t)b->max_q_len <= 1 + window;
+}
+
+/* The phase comes from the key's high half (the low bit is always set, pass_key). Kinds of pass
+ * recorded on one step are played the same number of times, so with one phase for every key all
+ * of a step's passes would be issued live on the same step every kAuditPlays steps, an inter-token
+ * blip of a whole step's issue work; spread by key, an audit step re-issues one pass. The first
+ * audit, before any play, is the verification itself and is never moved. */
+bool Ctx::tape_audit_due(uint64_t key, int64_t plays) {
+    if (plays <= 0) return true;
+    const int64_t phase = (int64_t)((key >> 32) % (uint64_t)kAuditPlays);
+    return (plays + phase) % kAuditPlays == 0;
+}
+
 void Ctx::tape_cut() {
     const int m = tape_mark();
     if (m > rec_mark_) {
@@ -1335,7 +1361,24 @@ int Ctx::run_pass(const RadBatch* b) {
     PassTape* t = nullptr;
     for (PassTape& x : tapes_) if (x.key == key) { t = &x; break; }
 
-    if (t && t->plays > 0 && t->plays % kAuditPlays != 0) {
+    if (t && !tape_audit_due(key, t->plays)) {
+        /* The first play puts the tape's argument blocks on the card. A tape that cannot be
+         * placed is dropped and its key issued live from then on, as one that could not be
+         * recorded is: failing inside play_pass would fail the step, after host work of the pass
+         * had already run. */
+        if (!t->placed) {
+            if (tape_place(t->dev) < 0) {
+                RAD_WARN("rank %d: draft pass %d at %lld tokens is issued in full every step: %s",
+                         rank_, b->draft_pass, (long long)b->n_tok, rad_dev_last_error());
+                tape_refused_.push_back(key);
+                tape_drop(*t);
+                tapes_.erase(tapes_.begin() + (t - tapes_.data()));
+                bump(pc_refused_);
+                arch_step_(this, b);
+                return RAD_OK;
+            }
+            t->placed = true;
+        }
         bump(pc_played_);
         pc_dispatched_.fetch_add(t->dispatches, std::memory_order_relaxed);
         pc_unordered_.fetch_add(t->unordered, std::memory_order_relaxed);
@@ -1345,7 +1388,7 @@ int Ctx::run_pass(const RadBatch* b) {
     if (t) {
         bump(pc_audited_);
         /* Audit: issue the pass live, recording it, and compare. Runs before the first play and
-         * then every kAuditPlays plays. */
+         * then once every kAuditPlays plays (tape_audit_due). */
         PassTape fresh;
         if (!record_pass(b, key, &fresh)) return RAD_OK;
         std::string why;
@@ -1367,10 +1410,11 @@ int Ctx::run_pass(const RadBatch* b) {
         return RAD_OK;
     }
 
-    /* Non-decode keys are recorded on their second sighting, so one-off passes (prefill chunks)
-     * cost no recording and do not evict useful tapes. Decode passes recur every step until a
-     * bound crosses its bucket, so they are recorded on first sight. */
-    if (b->phase != RAD_PHASE_DECODE && !tape_seen(key)) {
+    /* Non-decode keys are recorded on their second sighting, so one-off passes (prefill chunks,
+     * and drafter passes over them) cost no recording and do not evict useful tapes. Decode passes
+     * recur every step until a bound crosses its bucket, so they are recorded on first sight
+     * (records_at_first_sight). */
+    if (!records_at_first_sight(b) && !tape_seen(key)) {
         bump(pc_first_);
         arch_step_(this, b);
         return RAD_OK;

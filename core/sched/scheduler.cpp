@@ -3520,6 +3520,8 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
     if (round == 1) return nullptr;
 
     serial_plan_.reset();
+    /* Decode for the plugin, after a prefill chunk too: a pass over lead rows longer than a
+     * verify block is told apart by its rows (Ctx::records_at_first_sight). */
     serial_plan_.phase      = RAD_PHASE_DECODE;
     /* The deployment's window, though no draft-pass entry verifies: the pass's KV view is chosen
      * from its row shape against 1 + n_spec (kv_pass_view). */
@@ -3767,6 +3769,7 @@ const RadBatch* Scheduler::block_context(int step) {
     if (block_.empty()) return nullptr;
 
     block_plan_.reset();
+    /* Decode for the plugin, mirroring a mixed or prefill trunk step too; see serial_batch. */
     block_plan_.phase      = RAD_PHASE_DECODE;
     block_plan_.draft_pass = -1;           /* the sign is what the plugin reads (rad_runtime.h) */
     block_plan_.e.reserve(block_.size());

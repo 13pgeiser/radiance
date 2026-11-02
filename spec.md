@@ -462,9 +462,10 @@ and writes each kernel launch as an AQL packet: about 6 ns of host time against 
 instead of 1-2 ms. A decode pass repeats step after step, so the runtime records its packets once
 and replays them (recorded passes, `core/runtime/ctx.h`). The key covers every batch field and
 runtime state the pass's shape or arguments depend on. A key is recorded on its second sighting
-(first, for decode), recorded again and compared, and only then played; every 1024th play is
-checked against a fresh issue, and a difference fails the step naming the first differing
-dispatch. Per-op profiling and the in-engine
+(first, for a decode pass whose rows are verify blocks, which recurs every step), recorded again
+and compared, and only then played; one play in 1024 of each key, at a phase of its own so that a
+step's passes are not all re-issued together, is checked against a fresh issue, and a difference
+fails the step naming the first differing dispatch. Per-op profiling and the in-engine
 oracle (§16, §17) turn recording off, since they must see every issue.
 
 **Handles, not pointers.** `rad_issue` takes weight handles. The core resolves each to a pointer at

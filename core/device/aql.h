@@ -72,6 +72,12 @@ void set_next_fence(uint8_t f);
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
 
+/* Makes the next `n` placements of a recorded pass's argument blocks (DeviceBackend::tape_place)
+ * fail as if the card had no room for them, so a test sees such a pass dropped and its key issued
+ * live (tests/runtime_test.cpp). A tape with no arguments is not placed at all and takes none.
+ * Without the AQL backend, nothing. */
+void fail_tape_place(int n);
+
 }  // namespace aql
 }  // namespace rad
 

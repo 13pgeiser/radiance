@@ -367,6 +367,12 @@ struct DeviceBackend {
     /* ---- rad_memcpy_ranges_record. Null: a ranged copy and an ordinary record after it. */
     int     (*memcpy_ranges_record)(void* dst, const void* src, int64_t prefix,
                                     const RadCopyRange* ranges, int n, RadEvent done, RadStream s);
+
+    /* ---- recorded passes, continued: put a closed tape's argument blocks on its card, which
+     * tape_play otherwise does at the first play. Called before the first play so that a tape
+     * that cannot be placed is dropped and its pass issued live, rather than a play failing part
+     * way through a pass. Null: nothing to place. */
+    int     (*tape_place)(RadTape t);
 };
 
 
@@ -384,6 +390,7 @@ int     tape_diff(RadTape a, RadTape b, std::string* why);
 void    tape_destroy(RadTape t);
 int     tape_record(RadTape t, int i, int* kind, uint32_t* queue);
 int     tape_set_overlap(RadTape t, int i, bool on);
+int     tape_place(RadTape t);
 
 /* The current backend's DeviceBackend::peer_access. */
 int     dev_peer_access(int self, int peer);

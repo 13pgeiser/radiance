@@ -413,6 +413,17 @@ public:
     /* The key a pass over `b` is recorded and played under (see "recorded passes" below); 0 for a
      * pass that is never recorded. Public so tests can check that it reads every dependency. */
     uint64_t    pass_key(const RadBatch* b) const;
+    /* Whether a pass over `b` is recorded the first time its key is seen rather than the second:
+     * a decode pass that recurs every step until a bound crosses its bucket. Not a pass whose rows
+     * go past a verify block (1 + the speculative window): a drafter pass over a prefill chunk's
+     * lead rows, or one mirroring a mixed trunk step, is labelled decode for the plugin
+     * (scheduler.cpp, serial_batch and block_context) but recurs only as often as its chunk's
+     * shape does. Public for the tests. */
+    bool        records_at_first_sight(const RadBatch* b) const;
+    /* Whether the next sighting of a recorded key that has been played (or audited) `plays` times
+     * is an audit rather than a play: the first, before any play, and then one in kAuditPlays at a
+     * phase taken from the key. Public for the tests. */
+    static bool tape_audit_due(uint64_t key, int64_t plays);
 
 private:
     int  prepare();
@@ -501,10 +512,12 @@ private:
      * recorded operands), routed-layer reports (host bookkeeping; the copy is in the tape) and
      * weight-table refreshes (table_refresh). An untouched table costs a flag test.
      *
-     * Verification: a key is recorded on its second sighting (first, for decode), recorded again
-     * and compared on the next, and only then played. Every kAuditPlays plays the tape is compared against a fresh
-     * issue. A difference means the key misses a dependency; the step fails, naming the first
-     * differing dispatch. */
+     * Verification: a key is recorded on its second sighting (first, for a decode pass that
+     * recurs: records_at_first_sight), recorded again and compared on the next, and only then
+     * played. Every kAuditPlays plays the tape is compared against a fresh issue, at a phase of
+     * its own key (tape_audit_due), so the kinds of pass one step runs, recorded together and
+     * played as often, are not all re-issued on the same step. A difference means the key misses
+     * a dependency; the step fails, naming the first differing dispatch. */
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
                               kTapeKvStage = 7, kTapeKvStageAfter = 8 };
@@ -542,6 +555,7 @@ private:
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
+        bool     placed = false;   /* its argument blocks are on the card (tape_place) */
     };
     /* The byte ranges each device op of a recorded pass reads and writes, so haz_mark can leave
      * dispatches that depend on nothing still running without the barrier bit. Otherwise the
@@ -576,8 +590,9 @@ private:
 
     std::vector<PassTape> tapes_;
     uint64_t              tape_clock_ = 0;
-    /* Keys seen once, and keys recorded once and not yet verified. */
-    uint64_t              tape_seen_[32] = {};
+    /* Keys seen once, and keys recorded once and not yet verified. Also every one-off drafter
+     * pass's key (records_at_first_sight), hence two prefill steps' worth of kinds. */
+    uint64_t              tape_seen_[64] = {};
     size_t                tape_seen_at_ = 0;
     std::vector<uint64_t> tape_refused_;       /* keys whose pass could not be recorded */
     uint64_t              tape_told_ = 0;      /* draft passes whose first recording was logged */
