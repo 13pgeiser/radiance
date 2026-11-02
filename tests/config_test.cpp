@@ -475,6 +475,20 @@ TEST(prefix_cache_reserve_is_a_quarter_unless_step_is_asked_for) {
     CHECK_EQ(parse({ "--prefix-cache-reserve", "half" }, &c), RAD_E_INVAL);
 }
 
+/* --issue-ahead is auto by default and takes auto or eager, nothing else. */
+TEST(issue_ahead_is_auto_unless_eager_is_asked_for) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK(!d.issue_ahead_eager);
+    Config c;
+    CHECK_EQ(parse({ "--issue-ahead", "eager" }, &c), RAD_OK);
+    CHECK(c.issue_ahead_eager);
+    CHECK_EQ(parse({ "--issue-ahead", "auto" }, &c), RAD_OK);
+    CHECK(!c.issue_ahead_eager);
+    CHECK_EQ(parse({ "--issue-ahead", "on" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--issue-ahead" }, &c), RAD_E_INVAL);
+}
+
 /* ================================================================== the table, the parser and the help agree
  *
  * One table (g_flags) drives the help text and the startup report, and a separate chain of ifs
@@ -517,7 +531,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
-        { "--preempt-wait-ms", { "5000" } },
+        { "--preempt-wait-ms", { "5000" } }, { "--issue-ahead", { "eager" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
         { "--gpu-headroom-mib", { "128" } }, { "--kv-cache-dtype", { "fp8" } },

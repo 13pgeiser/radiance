@@ -336,7 +336,9 @@ public:
      *               the furthest context it can reach. Null (step() runs after the commit
      *               instead) when only committed state can decide: a request awaiting admission,
      *               a prefill chunk to continue, a grammar, the context's end, or a pool that
-     *               cannot grow.
+     *               cannot grow. Under --issue-ahead eager a waiting request decides only where
+     *               the full step could admit it (queue_blocked), and a finished row is left out
+     *               rather than stopping the step.
      *   promote_next   once this step has committed: the next step becomes the open one.
      *
      * While the next step is open, commit() leaves continuing requests' blocks in place, and a
@@ -345,8 +347,11 @@ public:
     const RadBatch* step_next();
     const RadBatch* step_next_locked();
     /* Whether the step just issued likely ends every request it carries; step_next_locked then
-     * issues nothing behind it. */
+     * issues nothing behind it. A row whose request already ended does not count. */
     bool            ends_every_request() const;
+    /* Whether it likely ends any of them: room the full step after the commit could hand to a
+     * waiting request at once (queue_blocked). */
+    bool            ends_any_request() const;
     void            promote_next();
     /* Fold the step's outcome back in: append tokens, roll back rejected speculation, retire
      * finished requests, feed the draft controller, and fill `r`'s report counts
@@ -889,6 +894,11 @@ private:
     void    pc_moved() { ++pc_epoch_; }
     /* Whether a snapshot of `r` at `pos` can be on the refused request's chain (commit()). */
     bool    on_refused_chain(const Request& r, int64_t pos) const;
+    /* --issue-ahead eager: whether the full step after the commit in flight could admit no waiting
+     * request nor has to act on one, as far as the state before that commit tells. */
+    bool    queue_blocked();
+    /* ends_every_request's test for one row of the step just issued. */
+    bool    row_ends(const StepEntry& e, const Request& r) const;
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;

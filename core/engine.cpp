@@ -579,7 +579,8 @@ int Engine::step_loop() {
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
         phase_t_ = std::chrono::steady_clock::now();
         /* Encode media for waiting requests while nothing is in flight. The scheduler issues no
-         * step ahead while a request waits, and a request with unencoded media waits. */
+         * step ahead while a request waits for its encode, under --issue-ahead eager neither
+         * (Scheduler::queue_blocked). */
         if (!ahead && sched_.encodes_pending()) {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }

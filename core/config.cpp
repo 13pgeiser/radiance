@@ -82,6 +82,12 @@ static const Flag g_flags[] = {
                                         "recompute gate before reclaiming cache blocks and\n"
                                         "preempting the lowest-priority running request; 0\n"
                                         "(default 5000) falls back on the next step" },
+    { "--issue-ahead",        "MODE",   "auto (default) | eager -- when the next decode step is\n"
+                                        "issued before this one is read back: auto not while a\n"
+                                        "request waits or after a request ends; eager also then,\n"
+                                        "wherever the step after the commit could not change the\n"
+                                        "batch, so a request admissible only after an end it did\n"
+                                        "not predict starts a step later" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
@@ -575,6 +581,12 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--prefill-interleave"))    { if (!num(0, 64, &c->prefill_interleave)) return RAD_E_INVAL; }
         else if (S("--preempt-wait-ms"))       { if (!num(0, INT64_MAX, &c->preempt_wait_ms)) return RAD_E_INVAL; }
+        else if (S("--issue-ahead")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "auto"))  c->issue_ahead_eager = false;
+            else if (!std::strcmp(v, "eager")) c->issue_ahead_eager = true;
+            else { RAD_ERR("--issue-ahead takes auto or eager, not '%s'", v); return RAD_E_INVAL; }
+        }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
         else if (S("--max-model-len"))         { if (!num(0, INT64_MAX, &c->max_ctx)) return RAD_E_INVAL; }
         else if (S("--rope-scaling")) {
@@ -1338,6 +1350,8 @@ const ShowRow kShow[] = {
     { "--prefill-interleave", [](const Config& c) {
           return c.prefill_interleave > 0 ? num(c.prefill_interleave) : std::string("off"); } },
     { "--preempt-wait-ms",    [](const Config& c) { return num(c.preempt_wait_ms); } },
+    { "--issue-ahead",        [](const Config& c) {
+          return std::string(c.issue_ahead_eager ? "eager" : "auto"); } },
     { "--max-num-seqs",       [](const Config& c) { return num(c.max_seqs); } },
     { "--max-model-len",      [](const Config& c) {
           return c.max_ctx ? num(c.max_ctx) : std::string("0 (the model's training context)"); } },

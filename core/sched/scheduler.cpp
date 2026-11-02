@@ -2551,32 +2551,110 @@ bool Scheduler::is_eog(int32_t id) const {
     return std::binary_search(eog_.begin(), eog_.end(), id);
 }
 
-/* Whether the step just issued likely ends every request it carries: its token and accepted drafts
- * can reach each request's max_tokens, or its drafts hold an end-of-generation id (unless
- * ignore_eos). A step issued ahead behind it would verify nothing, yet the card would run its
- * forward pass and drafter passes, and a request arriving as the reply ends (a client's next turn)
- * would wait behind them, about a decode step of TTFT. A wrong guess costs one step built after
- * the commit instead of before it. */
+/* Whether the step just issued likely ends a row's request: its token and accepted drafts can
+ * reach the request's max_tokens, or its drafts hold an end-of-generation id (unless ignore_eos).
+ *
+ * When that holds for every request the step carries, a step issued ahead behind it would verify
+ * nothing, yet the card would run its forward pass and drafter passes, and a request arriving as
+ * the reply ends (a client's next turn) would wait behind them, about a decode step of TTFT. A
+ * wrong guess costs one step built after the commit instead of before it. */
+bool Scheduler::row_ends(const StepEntry& e, const Request& r) const {
+    const int32_t n_drafts = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
+    if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 + n_drafts >= r.max_tokens) return true;
+    if (r.ignore_eos || n_drafts == 0) return false;
+    for (int32_t k = 0; k < n_drafts; ++k)
+        if (is_eog(e.draft[k])) return true;
+    return false;
+}
+
+/* A row whose request the commit before this step already ended is no reason to issue the next
+ * step and none against it: step_next_locked leaves it out, or issues nothing. */
 bool Scheduler::ends_every_request() const {
+    bool live = false;
     for (const StepEntry& e : plan_.e) {
         if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) return false;
         const SchedReq& s = *reqs_[(size_t)e.slot];
-        if (!s.req || s.req->state != ReqState::Running) return false;
-        const Request& r = *s.req;
-        const int32_t n_drafts = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
-        if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 + n_drafts >= r.max_tokens) continue;
-        if (r.ignore_eos || n_drafts == 0) return false;
-        bool end = false;
-        for (int32_t k = 0; k < n_drafts && !end; ++k) end = is_eog(e.draft[k]);
-        if (!end) return false;
+        if (!s.req || s.req->state != ReqState::Running) continue;
+        if (!row_ends(e, *s.req)) return false;
+        live = true;
     }
-    return !plan_.e.empty();
+    return live;
+}
+
+bool Scheduler::ends_any_request() const {
+    for (const StepEntry& e : plan_.e) {
+        if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+        const SchedReq& s = *reqs_[(size_t)e.slot];
+        if (s.req && s.req->state == ReqState::Running && row_ends(e, *s.req)) return true;
+    }
+    return false;
+}
+
+/* What the full step after the commit in flight would do for the queue, read before that commit
+ * (--issue-ahead eager). The step's admission walk asks the waiting requests in order and stops at
+ * the first it refuses; a preempted one with no room for its recompute yet is passed over. So the
+ * queue is blocked when that first request is refused at admit_one's first check (no free card)
+ * or by a KV refusal still standing (kv_refusal), and nothing else in it needs the full step: a
+ * preempted request past --preempt-wait-ms (step() reclaims and preempts for it), a request whose
+ * media is not encoded (the engine encodes only between steps not issued ahead), or one with no
+ * room in the context (the walk fails it). An end the commit is likely to bring frees a card and
+ * blocks, which the full step would hand on at once, so a predicted end unblocks too, as does a row
+ * whose request already ended. An end it does not predict is admitted into one step later than
+ * with the queue's rule.
+ *
+ * The budget the KV refusal is checked at is the least the full step could give the head: its
+ * decode rows each verifying the deepest window, and the share a request behind takes. A chunk
+ * planned on less reaches no further, so a refusal standing at it stands at the real one. */
+bool Scheduler::queue_blocked() {
+    if (waiting_.empty()) return true;
+    /* The full step carries this step's decode rows, so it spans nothing (step(), span_now_), and
+     * the head's chunk is planned as that step would plan it. */
+    struct SpanOff { bool& f; bool was; ~SpanOff() { f = was; } } span_off{ span_now_, span_now_ };
+    span_now_ = false;
+    /* Encodes an earlier walk queued run only between steps not issued ahead
+     * (Engine::step_loop). */
+    if (!enc_want_.empty()) return false;
+    if (ends_any_request()) return false;
+    /* A row whose request ended before this step (a cancel, or the commit before it) gives its
+     * card and blocks back at this step's commit, as surely as a predicted end. */
+    for (const StepEntry& e : plan_.e) {
+        const SchedReq* s = e.slot >= 0 && (size_t)e.slot < reqs_.size()
+                                ? reqs_[(size_t)e.slot].get() : nullptr;
+        if (!s || !s->req || s->req->state != ReqState::Running) return false;
+    }
+    const int64_t budget0 = geo_.shared_tok > 0 ? geo_.shared_tok : cfg_.max_tok;
+    int64_t budget = budget0;
+    for (size_t i = 0; i < plan_.e.size(); ++i) budget -= 1 + std::max(cfg_.n_spec, 0);
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    const int64_t reserve =
+        cfg_.busy_prefill_chunk != 0 ? std::max<int64_t>(Q, budget0 / 8 / Q * Q) : 0;
+    bool asked = false;                    /* the walk has reached the request it stops at */
+    for (int32_t slot : waiting_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req) return false;
+        const Request& r = *s.req;
+        if (r.state == ReqState::Preempted && preempt_wait_overdue(s)) return false;
+        if (asked) continue;
+        if (ctx_limit_ > 0 &&
+            (s.seq_len() > ctx_limit_ || (!r.embed && s.seq_len() == ctx_limit_)))
+            return false;
+        if (r.media)
+            for (const mm::Placed& p : r.media->items)
+                if (!p.item->encoded) return false;
+        if (r.state == ReqState::Preempted && !preempted_can_prefill(s)) continue;
+        asked = true;
+        if (s.card < 0 && free_cards_.empty()) continue;
+        if (budget <= 0 || kv_refusal(s, budget, reserve, /*shared=*/true) >= 0) return false;
+    }
+    return true;
 }
 
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
-    /* An admission is a decision about the pool and the queue that the full step makes. */
-    if (!waiting_.empty()) return nullptr;
+    const bool eager = cfg_.issue_ahead_eager;
+    /* An admission is a decision about the pool and the queue that the full step makes; under
+     * --issue-ahead eager, only where it could make one (queue_blocked). */
+    if (!waiting_.empty() && !(eager && queue_blocked())) return nullptr;
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
@@ -2588,7 +2666,13 @@ const RadBatch* Scheduler::step_next_locked() {
     for (const StepEntry& e : plan_.e) {
         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
         SchedReq& s = *reqs_[(size_t)e.slot];
-        if (!s.req || s.req->state != ReqState::Running || !s.running) return nullptr;
+        if (!s.req || s.req->state != ReqState::Running || !s.running) {
+            /* Ended by the commit before this step, which carries it to its own commit (its blocks
+             * and card stay held until then). The full step after that commit would leave it out;
+             * under eager this one does, and no row reads its card's StepSlot. */
+            if (eager) continue;
+            return nullptr;
+        }
         Request& r = *s.req;
         /* A mid-prompt chunk continues as a prefill from where the host knows it is. A grammar
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
@@ -2632,6 +2716,7 @@ const RadBatch* Scheduler::step_next_locked() {
         plan_next_.n_tok += want;
         if (d > plan_next_.n_spec) plan_next_.n_spec = d;
     }
+    if (plan_next_.e.empty()) return nullptr;      /* every row's request ended */
     plan_next_.phase        = RAD_PHASE_DECODE;
     plan_next_.n_seq_decode = (int64_t)plan_next_.e.size();
     plan_next_.n_tok_decode = plan_next_.n_tok;

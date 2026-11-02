@@ -840,6 +840,15 @@ struct Config {
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
+    /* --issue-ahead auto|eager: when a decode step's successor is issued before the step is read
+     * back (Scheduler::step_next). auto (the default) leaves the next step to the full step after
+     * the commit whenever a request waits or a carried request has just ended. eager issues ahead
+     * in those cases too, wherever that full step could not change the batch: no waiting request
+     * it could admit (no free sequence slot, or the head's KV refusal standing) and no running one
+     * predicted to end, with a finished row left out. The cost: a request that the commit in
+     * flight makes room for without the scheduler foreseeing it (an end it did not predict,
+     * rejected drafts' blocks) starts a step later. */
+    bool    issue_ahead_eager = false;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the

@@ -6471,6 +6471,245 @@ TEST(a_step_issued_ahead_equals_the_step_built_after_the_commit) {
     }
 }
 
+/* ================================================================== --issue-ahead eager */
+namespace {
+/* A model whose text depends on the position alone: sequence `seq`'s output token q is
+ * eager_tok(seq, q), and it ends with an end of text where eager_eos(seq, q) says, an end the
+ * scheduler cannot predict. Every request's text and end are then the same however the scheduler
+ * batches, so two schedules can be compared by their text. */
+int32_t eager_tok(uint64_t seq, int64_t q) { return 30000 + (int32_t)seq * 500 + (int32_t)q; }
+bool    eager_eos(uint64_t seq, int64_t q) {
+    return q >= 6 && ahead_mix(seq, (uint64_t)q) % 7 == 0;
+}
+
+struct EagerRun {
+    std::vector<std::vector<int32_t>> out;
+    int steps = 0, ahead = 0, ahead_queued = 0, left_out = 0;
+    int misplaced = 0, bad_slots = 0, unfinished = 0;
+};
+
+/* The engine's order (Engine::step_loop) with every step the scheduler allows issued ahead: the
+ * step's sampler, the card's acceptance, step_next and the trunk advance on its build, the commit,
+ * then promote_next, or step() when nothing was issued. Ten requests through four sequence slots,
+ * each ending at max_tokens (which the scheduler predicts) or at an end of text (which it does
+ * not). */
+EagerRun eager_run(bool eager) {
+    EagerRun run;
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 4;
+    f.cfg.issue_ahead_eager = eager;
+    CHECK_OK(f.start());
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < 10; ++i) {
+        auto r = f.request(40 + 8 * i, 8 + 3 * i);
+        r->speculation_fixed = true;
+        ids.push_back(f.add(std::move(r)));
+    }
+    std::vector<StepSlot> slots((size_t)f.cfg.max_seqs);
+    const RadBatch* b = f.sch.step();
+    for (int k = 0; b && k < 600; ++k) {
+        ++run.steps;
+        const StepPlan& p = f.sch.plan();
+        const size_t rows = p.e.size();
+        std::vector<int32_t> y((size_t)b->n_out + 1, -1), tok(rows, 0), acc(rows, 0);
+        std::vector<uint8_t> eos(rows, 0);
+        for (size_t i = 0; i < rows; ++i) {
+            const StepEntry& e = p.e[i];
+            if (e.dev_out < 0) continue;
+            const Request* r = f.sch.find(e.seq);
+            const int64_t q = r ? (int64_t)r->output.size() : 0;
+            tok[i] = y[(size_t)e.dev_out] = eager_tok(e.seq, q);
+            eos[i] = eager_eos(e.seq, q);
+        }
+        AdvanceArgs ac = f.sch.advance_args(0);
+        ac.mode = ADV_ACCEPT;
+        ac.st = slots.data();
+        ac.src = y.data();
+        for (int i = 0; i < ac.n_seq; ++i) adv_row(ac, i);
+        const bool queued = f.sch.metrics().queue_depth > 0;
+        const RadBatch* nb = f.sch.step_next();
+        if (nb) {
+            AdvanceArgs tr = f.sch.advance_args(0);
+            tr.mode = ADV_TRUNK;
+            tr.st = slots.data();
+            for (int i = 0; i < tr.n_seq; ++i) adv_row(tr, i);
+            ++run.ahead;
+            if (queued) ++run.ahead_queued;
+            if ((size_t)nb->n_seq < rows) ++run.left_out;
+        }
+        Scheduler::StepResult res;
+        res.n_seq = (int)rows;
+        res.n_accepted = acc.data();
+        res.token = tok.data();
+        res.eos = eos.data();
+        CHECK_OK(f.sch.commit(res));
+        if (nb) {
+            f.sch.promote_next();
+            b = nb;
+        } else {
+            b = f.sch.step();
+        }
+        if (!b) break;
+        /* Every decode row of the step now open continues its committed text: the last token
+         * committed, at the position after it, whoever placed it (the builder, or the card's
+         * advance behind a step issued ahead). */
+        const StepPlan& q = f.sch.plan();
+        for (size_t i = 0; i < q.e.size(); ++i) {
+            const StepEntry& e = q.e[i];
+            if (e.is_prefill) continue;
+            const Request* r = f.sch.find(e.seq);
+            const int32_t at = b->cu_seqlens[i];
+            if (!r || r->output.empty() || b->token_ids[at] != r->output.back() ||
+                b->positions[at] != (int32_t)r->n_computed)
+                ++run.misplaced;
+        }
+        run.bad_slots += read_rows(b, q, f.kv).bad_slots;
+    }
+    for (uint64_t id : ids) {
+        const Request* r = f.sch.find(id);
+        run.out.push_back(r ? r->output : std::vector<int32_t>{});
+        if (!r || r->state != ReqState::Finished) ++run.unfinished;
+    }
+    return run;
+}
+}  /* namespace */
+
+/* --issue-ahead eager issues the next step ahead while requests wait that the full step could not
+ * admit (every sequence slot taken), and behind a request that just ended, leaving its row out;
+ * auto issues neither. Every row is still where the committed text puts it, every slot where its
+ * table puts it, and every request's text and end are the same, since a step issued ahead verifies
+ * what the full step would have. */
+TEST(eager_issues_ahead_where_the_full_step_could_not_change_the_batch) {
+    const EagerRun a = eager_run(false), e = eager_run(true);
+    CHECK_EQ(a.ahead_queued, 0);
+    CHECK_EQ(a.left_out, 0);
+    CHECK(e.ahead_queued > 0);
+    CHECK(e.left_out > 0);
+    CHECK(e.ahead > a.ahead);
+    for (const EagerRun* r : { &a, &e }) {
+        CHECK_EQ(r->misplaced, 0);
+        CHECK_EQ(r->bad_slots, 0);
+        CHECK_EQ(r->unfinished, 0);
+    }
+    CHECK(a.out == e.out);
+    if (!(e.ahead_queued > 0 && e.left_out > 0))
+        fprintf(stderr, "    auto %d steps, %d ahead; eager %d steps, %d ahead, %d queued, %d "
+                "left out\n", a.steps, a.ahead, e.steps, e.ahead, e.ahead_queued, e.left_out);
+}
+
+/* What eager refuses while requests wait: a free sequence slot with a request the step could
+ * admit, a running request predicted to end at the commit in flight (its next token is its
+ * last), a row whose request already ended, a preempted request past --preempt-wait-ms, and one
+ * whose media is not encoded. */
+TEST(eager_leaves_the_next_step_to_the_full_step_where_it_could_admit) {
+    auto two_running = [](Fixture& f, int max_tokens, int64_t max_seqs = 2) {
+        f.build();
+        f.cfg.max_seqs = max_seqs;
+        f.cfg.issue_ahead_eager = true;
+        CHECK_OK(f.start());
+        for (int mt : { max_tokens, 64 }) {
+            auto r = f.request(40, mt);
+            r->speculation_fixed = true;
+            f.add(std::move(r));
+        }
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK(f.sch.step() != nullptr);              /* both decoding, every slot taken */
+    };
+    {
+        Fixture f;
+        two_running(f, 64);
+        CHECK(f.submit(40, 8) != 0);
+        CHECK(f.sch.step_next() != nullptr);         /* no slot for it: blocked */
+    }
+    {
+        Fixture f;
+        two_running(f, 64, /*max_seqs=*/3);
+        CHECK(f.submit(40, 8) != 0);
+        CHECK(f.sch.step_next() == nullptr);         /* a free slot and room: the step admits */
+    }
+    {
+        Fixture f;
+        two_running(f, 2);                           /* the step in flight brings its last token */
+        CHECK(f.submit(40, 8) != 0);
+        CHECK(f.sch.step_next() == nullptr);         /* an end is predicted: a slot comes free */
+    }
+    {
+        Fixture f;
+        two_running(f, 64);
+        /* Cancelled while the step in flight carries it: its slot comes back at that commit. */
+        CHECK_OK(f.sch.cancel(f.sch.plan().e[0].seq));
+        CHECK(f.submit(40, 8) != 0);
+        CHECK(f.sch.step_next() == nullptr);
+    }
+    {
+        Fixture f;
+        two_running(f, 64);
+        CHECK_OK(f.sch.cancel(f.sch.plan().e[0].seq));
+        CHECK(f.sch.step_next() != nullptr);         /* no queue: its row is left out */
+        CHECK_EQ((int)f.sch.plan().e.size(), 2);
+    }
+    {
+        Fixture f;
+        two_running(f, 64);
+        std::shared_ptr<mm::Item> item;
+        CHECK(f.submit_unencoded(40, 8, &item) != 0);
+        CHECK(f.sch.step_next() == nullptr);         /* the encoder runs between full steps */
+    }
+    /* A request preempted for room that cannot prefill yet waits beside a step issued ahead,
+     * until --preempt-wait-ms (here 0: at once) makes the full step reclaim for it. */
+    for (const int64_t wait_ms : { (int64_t)5000, (int64_t)0 }) {
+        Fixture f;
+        f.build(/*blocks=*/26, /*states=*/64);
+        f.cfg.preempt_wait_ms = wait_ms;
+        f.cfg.issue_ahead_eager = true;
+        CHECK_OK(f.start());
+        auto ra = f.request(287, 64);
+        ra->priority = 5;
+        ra->speculation_fixed = true;
+        f.add(std::move(ra));
+        auto rb = f.request(128, 64);
+        rb->speculation_fixed = true;
+        const uint64_t b = f.add(std::move(rb));
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK(f.sch.step() != nullptr);              /* b's next token preempts it */
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        CHECK_EQ(f.sch.step_next() != nullptr, wait_ms != 0);
+    }
+}
+
+/* A queue head the pool refused blocks the step ahead only until its refusal could change:
+ * while the kept refusal stands (Scheduler::KVRefusal) eager issues ahead, and once room comes
+ * back the full step asks the head again. */
+TEST(eager_issues_ahead_while_the_heads_kv_refusal_stands) {
+    for (const bool eager : { false, true }) {
+        Fixture f;
+        f.build(/*blocks=*/24, /*states=*/64);
+        f.cfg.issue_ahead_eager = eager;
+        CHECK_OK(f.start());
+        auto ra = f.request(160, 30);
+        ra->speculation_fixed = true;
+        const uint64_t a = f.add(std::move(ra));
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        const uint64_t b = f.submit(240, 8);           /* 15 blocks of the 13 beside a */
+        REQUIRE(f.sch.step() != nullptr);              /* a decodes; b is asked and refused */
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+        const RadBatch* nb = f.sch.step_next();
+        CHECK_EQ(nb != nullptr, eager);
+        if (!nb) continue;
+        CHECK_EQ(nb->n_seq, 1);
+        f.commit_plain();
+        f.sch.promote_next();
+        /* Room comes back (a cancelled while the step ahead carries it): the next full step is
+         * left to ask b. */
+        CHECK_OK(f.sch.cancel(a));
+        CHECK(f.sch.step_next() == nullptr);
+    }
+}
+
 /* ================================================================== a block drafter on the card */
 namespace {
 /* Every pass of a block drafter's run: each step's trunk batch, then its context and query

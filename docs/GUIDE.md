@@ -1131,6 +1131,25 @@ decoders keep their cadence. A lone prefill is not held, nor is the step after a
 chunk. `0` (the default) schedules as before. `/stats` counts the decode-only steps the hold
 inserted as `steps_held`, `/metrics` as `radiance:engine_steps_held_total`.
 
+**Issuing ahead while requests wait: `--issue-ahead eager`.** A decode step's successor is issued
+before the step is read back: its rows continue on the card from the step's own acceptance, so the
+card runs on while the host commits. By default (`auto`) that stops wherever only the step built
+after the commit can decide: while a request waits in the queue, and behind a step that carried a
+request the commit before it ended. Under an overload those full steps mostly change nothing --
+every sequence slot is taken, or the pool refuses the queue's head, so the step admits no one and
+rebuilds the decode batch a step issued ahead would have carried -- and the card idles through the
+host's turn, about 0.1-0.3 ms a step (1-8% of decode). With `--issue-ahead eager` the step goes
+ahead in those cases too: while no waiting request could be admitted (no free sequence slot, or the
+head's KV refusal still standing) and no running sequence is predicted to end at the commit in
+flight (its token and drafts reach `max_tokens`, or a draft is an end-of-generation id), never past
+a preempted request waiting longer than `--preempt-wait-ms`, a request whose media needs encoding
+or one with no room in the context; and behind a finished request, leaving its row out. Every
+token is still the model's own verified draw, but which steps sequences share moves, so greedy text
+can differ at a near-tie, as with any batching change. The cost is latency at the edges: a request
+the commit in flight makes room for without the scheduler foreseeing it (an end it did not
+predict, the blocks of rejected drafts) starts a step later. `radiance:engine_steps_ahead_total`
+counts the steps issued ahead.
+
 **A prefill alone in its step can carry several intervals** (`--prefill-span N`, default 1). A
 chunk ends on every checkpoint interval, so a prompt is otherwise prefilled one interval a step.
 With
@@ -2068,6 +2087,7 @@ by 0.002-0.003 nats.
 |---|---|---|
 | `--max-num-batched-tokens N` | 2048 | largest token count one step may carry |
 | `--prefill-interleave N` | 0 (off) | decode-only steps after each prefill chunk while other sequences decode (§4.5), at most 64 |
+| `--issue-ahead MODE` | auto | when a decode step's successor is issued before the step is read back: `auto` not while a request waits or behind a request that just ended; `eager` also then, wherever the step after the commit could not change the batch, so a request admissible only after an end the scheduler did not predict starts a step later (§4.5) |
 | `--preempt-wait-ms N` | 5000 | how long a preempted prefill may wait for its whole-recompute gate before reclaiming cache blocks and preempting lowest-priority running requests until one overdue request can prefill; `0` falls back on the next step |
 | `--busy-prefill-chunk MODE` | auto | a prefill chunk's share of a step that has other work: `auto` leaves decode rows and waiting requests their room (§4.5), `off` takes the whole step, `N` holds it to N tokens |
 | `--max-num-seqs N` | 256 | largest number of sequences one step may carry |

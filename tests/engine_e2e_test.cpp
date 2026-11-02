@@ -2113,6 +2113,49 @@ TEST(decoding_without_a_drafter_issues_steps_ahead) {
     CHECK_EQ(spec.stop(), 0);
 }
 
+/* Six requests through two sequence slots under --issue-ahead eager: steps run ahead while the
+ * others queue and behind a request that ended, and each reply is what it is alone. */
+TEST(eager_issue_ahead_under_a_queue_returns_what_each_request_returns_alone) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint64_t i = 0; i < 6; ++i) prompts.push_back(prompt_ids(300 + i, 50 + 23 * i));
+    const struct { const char* name; std::string World::*model; const char* n_spec; } kRuns[] = {
+        { "lfm2", &World::lfm2, "0" } };
+    for (const auto& run : kRuns) {
+        std::vector<std::vector<int32_t>> alone;
+        {
+            Server s;
+            REQUIRE(s.start(world().*run.model, { "--num-speculative-tokens", run.n_spec,
+                                                  "--no-prefix-cache" }));
+            for (size_t i = 0; i < prompts.size(); ++i)
+                alone.push_back(tokens_of(post(s.port, "/completion",
+                                               completion(prompts[i], 20 + 4 * (int)i))));
+            CHECK_EQ(s.stop(), 0);
+        }
+        Server s;
+        REQUIRE(s.start(world().*run.model, { "--num-speculative-tokens", run.n_spec,
+                                              "--no-prefix-cache", "--max-num-seqs", "2",
+                                              "--issue-ahead", "eager" }));
+        Call calls[6];
+        for (size_t i = 0; i < prompts.size(); ++i)
+            REQUIRE(calls[i].send(s.port, "POST", "/completion",
+                                  completion(prompts[i], 20 + 4 * (int)i).dump()));
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            std::string body;
+            CHECK_EQ(calls[i].read(&body), 200);
+            const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+            if (t != alone[i])
+                fprintf(stderr, "    %s prompt %zu\n    alone  %s\n    queued %s\n", run.name, i,
+                        show(alone[i]).c_str(), show(t).c_str());
+            CHECK(t == alone[i]);
+        }
+        const double ahead = metric(s.port, "radiance:engine_steps_ahead_total");
+        if (!(ahead > 0)) fprintf(stderr, "    %s: steps ahead %g\n", run.name, ahead);
+        CHECK(ahead > 0);
+        CHECK_EQ(s.stop(), 0);
+    }
+}
+
 /* The step that emits a request's last token issues nothing behind it: a step issued ahead for a
  * request the commit then finishes verifies nothing, and the next request would wait out its
  * forward pass. A reply of 32 tokens is the prefill's token and 31 decode steps, each
