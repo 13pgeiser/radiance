@@ -17,6 +17,7 @@
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
+#include "runtime/wake_signal.h"
 
 #include <chrono>
 #include <memory>
@@ -198,10 +199,22 @@ public:
     void fini();
 
     /* ---------------------------------------------------------- off the step path */
+    /* Both ring the arrival signal once the lock is released, so an idle step loop asleep on it
+     * starts the request at once instead of at the end of its back-off. */
     int      add(std::unique_ptr<Request> r);
     /* `n` requests under one hold of the queue lock, each accepted or refused as add() would, with
      * its result in rc[i]. For the sequences of one API request, which must reach the same step. */
     void     add_all(std::unique_ptr<Request>* rs, size_t n, int* rc);
+
+    /* The arrival signal (runtime/wake_signal.h). The step loop reads arrival_epoch() before step()
+     * and, when step() had nothing, sleeps in wait_arrival() for its back-off; an add() after the
+     * read ends the sleep at once, so none is missed. wake() rings it without an arrival, for a
+     * stopping engine. */
+    uint32_t arrival_epoch() const { return arrivals_.epoch(); }
+    bool     wait_arrival(uint32_t seen, int64_t timeout_ns) {
+        return arrivals_.wait(seen, timeout_ns);
+    }
+    void     wake() { arrivals_.notify(); }
     /* Frees blocks immediately rather than at completion (spec §14); otherwise the pool shrinks
      * under exactly the load that cancels. */
     int      cancel(uint64_t id);
@@ -648,6 +661,8 @@ private:
     static constexpr double kDebugMiss = 0.3;
 
     mutable std::mutex mu_;
+    /* The arrival signal; see arrival_epoch(). */
+    WakeSignal         arrivals_;
 
     SchedMetrics metrics_locked() const;
     int          requests_locked(ReqStat* out, int max) const;

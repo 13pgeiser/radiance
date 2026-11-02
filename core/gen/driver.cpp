@@ -279,6 +279,9 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
     j->w_lat = (int32_t)(r->width / d.latent_scale);
     j->req = std::move(r);
     jobs_.push_back(std::move(j));
+    /* Under mu_, which the woken pass loop takes in next(): it waits a few instructions for it,
+     * against the tens of microseconds its wake-up takes. */
+    arrivals.notify();
     return RAD_OK;
 }
 

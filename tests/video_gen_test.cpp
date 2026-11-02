@@ -372,6 +372,19 @@ TEST(a_second_request_is_conditioned_early_and_denoised_after_the_first) {
     CHECK_EQ(kinds, std::string("CCSADSAD"));
 }
 
+/* submit() rings the driver's arrival signal once the request is queued (Engine::gen_loop sleeps
+ * on it while idle). */
+TEST(a_video_request_rings_the_drivers_arrival_signal) {
+    VideoFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    const uint32_t e = f.drv.arrivals.epoch();
+    CHECK_OK(f.drv.submit(f.req(1, 2), &why));
+    CHECK(f.drv.arrivals.epoch() != e);
+    CHECK(f.drv.arrivals.wait(e, 10000000000LL));
+}
+
 /* Latent upscaling's small size: each side over the factor, rounded half up to the size multiple,
  * at least one multiple and at most the side. */
 TEST(the_small_size_is_each_side_over_the_factor_at_the_multiple) {

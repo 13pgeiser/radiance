@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "runtime/wake_signal.h"
 
 #include <vector>
 
@@ -41,6 +42,11 @@ struct IPassDriver {
     /* For /health, /stats and the dashboard. */
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
+
+    /* Rung by submit() once a request is queued. The engine's pass loop reads it before next()
+     * and, finding nothing to run, sleeps on it for its back-off, so a request into an idle
+     * generator starts at once (Engine::gen_loop). */
+    WakeSignal arrivals;
 };
 
 }  /* namespace gen */

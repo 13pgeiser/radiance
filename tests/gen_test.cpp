@@ -8,6 +8,7 @@ using namespace sched_fake;
 #include "gen/driver.h"
 #include "gen/gen.h"
 
+#include <chrono>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -488,6 +489,24 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     }
     CHECK_EQ(f.drv.submit(f.req(64, 64), &why), (int)RAD_E_UNSUPPORTED);
     CHECK(f.drv.next(1) == nullptr);
+}
+
+/* submit() rings the driver's arrival signal once the request is queued, which the engine's pass
+ * loop sleeps on while idle, so the request starts at once instead of at the end of the loop's
+ * back-off (up to 10 ms). A refused request rings nothing. */
+TEST(an_image_request_rings_the_drivers_arrival_signal) {
+    GenFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    const uint32_t e = f.drv.arrivals.epoch();
+    CHECK(f.drv.submit(f.req(64, 64, 0), &why) < 0);          /* n must be 1..4 */
+    CHECK_EQ(f.drv.arrivals.epoch(), e);
+    CHECK(!f.drv.arrivals.wait(e, 1000000));
+    CHECK_OK(f.drv.submit(f.req(64, 64), &why));
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(f.drv.arrivals.wait(e, 10000000000LL));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
 }
 
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to

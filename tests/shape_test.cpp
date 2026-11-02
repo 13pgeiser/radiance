@@ -434,6 +434,23 @@ TEST(a_request_out_of_range_is_refused_at_submit) {
     CHECK(f.drv.submit(std::move(r), &why) < 0);
 }
 
+/* submit() rings the driver's arrival signal once the request is queued, which the engine's pass
+ * loop sleeps on while idle, so the picture starts at once instead of at the end of the loop's
+ * back-off (up to 10 ms). A refused request rings nothing. */
+TEST(a_shape_request_rings_the_drivers_arrival_signal) {
+    ShapeFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    const uint32_t e = f.drv.arrivals.epoch();
+    CHECK(f.drv.submit(f.req(9), &why) < 0);                   /* steps out of range */
+    CHECK_EQ(f.drv.arrivals.epoch(), e);
+    CHECK(!f.drv.arrivals.wait(e, 1000000));
+    CHECK_OK(f.drv.submit(f.req(4), &why));
+    CHECK(f.drv.arrivals.epoch() != e);
+    CHECK(f.drv.arrivals.wait(e, 10000000000LL));
+}
+
 /* A field that crosses the level nowhere finishes after the coarsest level. */
 TEST(a_field_without_a_surface_ends_after_its_first_level) {
     ShapeFixture f;

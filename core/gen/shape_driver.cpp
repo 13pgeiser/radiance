@@ -142,6 +142,9 @@ int ShapeDriver::submit(std::unique_ptr<ShapeRequest> r, std::string* why) {
     j->id = next_id_++;
     j->req = std::move(r);
     jobs_.push_back(std::move(j));
+    /* Under mu_, which the woken pass loop takes in next(): it waits a few instructions for it,
+     * against the tens of microseconds its wake-up takes. */
+    arrivals.notify();
     return RAD_OK;
 }
 

@@ -296,13 +296,19 @@ void Scheduler::fini() {
 int Scheduler::add(std::unique_ptr<Request> r) {
     NgramIndex pre;                        /* destroyed after the lock is released */
     if (r) prebuild_ngram(*r, 0, &pre);
-    std::lock_guard<std::mutex> lk(mu_);
-    return add_locked(std::move(r), &pre);
+    int rc;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        rc = add_locked(std::move(r), &pre);
+    }
+    /* After the lock, since the step loop it wakes takes mu_ first thing. */
+    if (rc >= 0) arrivals_.notify();
+    return rc;
 }
 
 /* One lock for all of them, so the step that admits the first finds them all waiting. Otherwise a
  * step could start between two adds and admit a timing-dependent subset, and the batch (and its
- * tie-level rounding) would vary between identical runs. */
+ * tie-level rounding) would vary between identical runs. One wake-up, after the whole set is in. */
 void Scheduler::add_all(std::unique_ptr<Request>* rs, size_t n, int* rc) {
     std::vector<NgramIndex> pre;           /* the arrival thread's, freed after the lock */
     if (lookup_gate_on_ && n > 0) {
@@ -310,9 +316,15 @@ void Scheduler::add_all(std::unique_ptr<Request>* rs, size_t n, int* rc) {
         for (size_t i = 0; i < n; ++i)
             if (rs[i]) prebuild_ngram(*rs[i], i, &pre[i]);
     }
-    std::lock_guard<std::mutex> lk(mu_);
-    for (size_t i = 0; i < n; ++i)
-        rc[i] = add_locked(std::move(rs[i]), pre.empty() ? nullptr : &pre[i]);
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < n; ++i) {
+            rc[i] = add_locked(std::move(rs[i]), pre.empty() ? nullptr : &pre[i]);
+            any = any || rc[i] >= 0;
+        }
+    }
+    if (any) arrivals_.notify();
 }
 
 /* Read-only after init, so no lock but the one the room check takes. */

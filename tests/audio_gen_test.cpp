@@ -209,6 +209,19 @@ TEST(the_unconditional_branch_is_the_conditional_prompt_at_guidance_one) {
     }
 }
 
+/* submit() rings the driver's arrival signal once the request is queued (Engine::gen_loop sleeps
+ * on it while idle): the first sentence of a speech stream starts at once. */
+TEST(an_audio_request_rings_the_drivers_arrival_signal) {
+    AudioFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    const uint32_t e = f.drv.arrivals.epoch();
+    CHECK_OK(f.drv.submit(f.req(1.0f), &why));
+    CHECK(f.drv.arrivals.epoch() != e);
+    CHECK(f.drv.arrivals.wait(e, 10000000000LL));
+}
+
 /* A hybrid language model (paged attention beside a linear-attention state and a convolution
  * group, as Qwen3.5's delta-net layers keep) of one branch: every pass stages one sequence a
  * request, the state groups' rows are the sequence's slots, and each entry carries its context

@@ -56,11 +56,15 @@ int Engine::gen_loop() {
     while (!stopping_.load(std::memory_order_acquire)) {
         /* A round of the loop, idle or not: what lets a freed adapter slot cool (lora/slots.h). */
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        /* Before next(): a submit() after this read ends the idle wait below at once, so a request
+         * into an idle generator starts now rather than at the end of the back-off (up to 10 ms).
+         * The back-off still paces the idle rounds, and with them lora_epoch_. */
+        const uint32_t arrivals = gen_->arrivals.epoch();
         const RadBatch* b = gen_->next(step);
         if (!b) {
             step_batch_.store(nullptr, std::memory_order_release);
             if (idle < 200) ++idle;
-            std::this_thread::sleep_for(std::chrono::microseconds(idle * 50));
+            gen_->arrivals.wait(arrivals, (int64_t)idle * 50000);
             continue;
         }
         idle = 0;

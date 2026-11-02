@@ -588,6 +588,8 @@ int Engine::step_loop() {
         step_watch.progress();
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
         phase_t_ = std::chrono::steady_clock::now();
+        /* Before step(): an arrival after this read ends the idle wait below at once. */
+        const uint32_t arrivals = sched_.arrival_epoch();
         /* Encode media for waiting requests while nothing is in flight. The scheduler issues no
          * step ahead while a request waits for its encode, under --issue-ahead eager neither
          * (Scheduler::queue_blocked). */
@@ -600,8 +602,9 @@ int Engine::step_loop() {
         if (issued) sched_.promote_next();
         else        b = sched_.step();
         if (!b) {
-            /* Idle: back off in small steps instead of spinning; the first wait is short so a new
-             * request into an empty engine is not delayed. */
+            /* Idle: back off in small steps instead of spinning. The wait is on the arrival
+             * signal, so a new request into an empty engine starts at once whatever the back-off
+             * has reached; the back-off only paces the ticks below. */
             step_batch_.store(nullptr, std::memory_order_release);
             drain_completed();
             sched_.publish(/*idle=*/true);
@@ -620,7 +623,7 @@ int Engine::step_loop() {
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
             if (idle < 200) ++idle;
-            std::this_thread::sleep_for(std::chrono::microseconds(idle * 5));
+            sched_.wait_arrival(arrivals, (int64_t)idle * 5000);
             continue;
         }
         idle = 0;
@@ -2107,6 +2110,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * and an unfinished request still writes there (server.h). */
     stopping_.store(true, std::memory_order_release);
     barrier_->abort();
+    /* An idle loop sleeps on its arrival signal; ring it so it sees `stopping_` now. */
+    sched_.wake();
+    if (gen_) gen_->arrivals.notify();
     if (stepper.joinable()) stepper.join();
     for (auto& t : rank_threads_) if (t.joinable()) t.join();
     rank_threads_.clear();

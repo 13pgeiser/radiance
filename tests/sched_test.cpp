@@ -11,12 +11,14 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
+#include <thread>
 
 #include <unistd.h>
 
@@ -1442,6 +1444,52 @@ TEST(add_all_queues_a_set_under_one_lock_and_refuses_members_singly) {
     CHECK(b != nullptr);
     CHECK_EQ(b->n_seq, 2);
     CHECK_EQ(f.sch.metrics().admitted, 2);
+}
+
+/* ================================================================== the arrival signal */
+/* add() and add_all() ring it once the request is queued, so a step loop asleep on it starts the
+ * request at once; a refused request rings nothing, and a set rings once. */
+TEST(adding_a_request_rings_the_arrival_signal_and_a_refused_one_does_not) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    uint32_t e = f.sch.arrival_epoch();
+    CHECK(!f.sch.wait_arrival(e, 1000000));            /* nothing arrived: the 1 ms runs out */
+    CHECK(f.sch.add(f.request(0, 4)) < 0);              /* an empty prompt is refused */
+    CHECK_EQ(f.sch.arrival_epoch(), e);
+    CHECK(f.submit(40, 4) != 0);
+    CHECK(f.sch.arrival_epoch() != e);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(f.sch.wait_arrival(e, 10000000000LL));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1));
+
+    e = f.sch.arrival_epoch();
+    std::unique_ptr<Request> rs[3] = { f.request(40, 4), f.request(40, 4), f.request(40, 4) };
+    int rc[3] = { 1, 1, 1 };
+    f.sch.add_all(rs, 3, rc);
+    for (int x : rc) CHECK_OK(x);
+    CHECK_EQ(f.sch.arrival_epoch(), e + 1);
+}
+
+/* The step loop's idle wait: asleep with a long timeout, it is woken by a request from another
+ * thread and finds the request in the next step. */
+TEST(an_idle_wait_on_the_arrival_signal_ends_when_a_request_arrives) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    CHECK(f.sch.step() == nullptr);
+    const uint32_t e = f.sch.arrival_epoch();
+    std::atomic<bool> woke{false};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread idle([&] { woke = f.sch.wait_arrival(e, 10000000000LL); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const uint64_t id = f.submit(40, 4);
+    idle.join();
+    CHECK(woke.load());
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].req->id, id);
 }
 
 /* A scored prompt (Request::token_scores) names real vocabulary rows, and drafts nothing. */
