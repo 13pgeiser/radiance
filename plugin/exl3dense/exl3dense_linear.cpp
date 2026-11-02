@@ -23,6 +23,7 @@ const RadParamSpec kParams[] = {
     PI("K"),
     { "dtype",    RAD_P_STR, RAD_REQUIRED, 0 },
     { "codebook", RAD_P_STR, RAD_REQUIRED, 0 },
+    { "act",      RAD_P_STR, RAD_OPTIONAL, 0 },   /* include/exl3_abi.h v9: these rows serve "f16" */
 };
 
 #undef PI
@@ -38,7 +39,7 @@ const RadOperandSpec kOperands[] = {
 };
 
 const RadOpSchema kSchema = {
-    EXL3DENSE_LINEAR_OP, kParams, 5, kOperands, EXL3DENSE_L_N_OPD,
+    EXL3DENSE_LINEAR_OP, kParams, 6, kOperands, EXL3DENSE_L_N_OPD,
     "y[m,n] = f16(had128(sum_k f16(had128(f16(a[m,k] * s[k]))) * What[n,k])[n % 128] * svh[n]) "
     "for one canonical EXL3 linear, the trellis decoded inside the GEMM: exllamav3's rounding "
     "order (radiance's moe_exl3_gate_up step 1 and down step 1-3), fp32 accumulation over k "

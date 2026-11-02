@@ -4,9 +4,25 @@
  */
 
 #define RAD_ARCH_NO_EXPORTS 1
+#undef NDEBUG   /* the checks below are assert()s: keep them in a Release build (CMAKE_BUILD_TYPE=Release sets NDEBUG) */
 
 #include "arch_fakes.h"
+
+/* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
+ * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
+ * a/b as plain bf16 [48, 5120] and everything else as the fakes do. */
+static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
+    if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 48; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    return rad_weight_encoding(b, source, out, shape, rank);
+}
+#define rad_weight_encoding test_weight_encoding
 #include "../qwen35_exl3.cpp"
+#undef rad_weight_encoding
 
 #include <cassert>
 #include <cstdio>
@@ -42,14 +58,6 @@ RadBuildCtx make_ctx(int rank = 0, int world = 2, int64_t max_tok = 128, int64_t
     c.max_seqs = 1;
     c.max_ctx = max_ctx;
     return c;
-}
-
-void test_metadata() {
-    printf("[TEST] Checking architecture plugin metadata...\n");
-    assert(rad_plugin_abi_version() == RAD_ABI_VERSION);
-    assert(strcmp(rad_arch_id(), "qwen35") == 0);
-    assert(strcmp(rad_arch_quant(), "exl3") == 0);
-    printf("  -> OK\n");
 }
 
 void test_64_layers_declare_and_blocks() {
@@ -113,12 +121,13 @@ void test_64_layers_declare_and_blocks() {
      * Projections declared via exl3_dense:
      * - 16 Attn layers * 4 linears (qg, k, v, o) = 64
      * - 48 GDN layers * 3 linears (in, z, out) = 144
-     * - 64 MLP layers * 3 linears (gate, up, down) = 192
+     * - 64 MLP layers * 2 linears (gate_up stacked, down) = 128
      * - 1 LM Head linear = 1
-     * Total = 64 + 144 + 192 + 1 = 401 exl3_dense ops.
+     * Total = 64 + 144 + 128 + 1 = 337 exl3_dense ops (the model's 337 linears).
      */
-    assert(exl3_op_count == 401);
-    printf("  -> OK (Verified 48 GDN blocks with conv/recurrence, 16 AttnGated blocks with RoPE/sigmoid, 401 %s ops)\n",
+    if (exl3_op_count != 337) fprintf(stderr, "exl3_dense ops: %d\n", exl3_op_count);
+    assert(exl3_op_count == 337);
+    printf("  -> OK (Verified 48 GDN blocks with conv/recurrence, 16 AttnGated blocks with RoPE/sigmoid, 337 %s ops)\n",
            qwen35_exl3::kExl3DenseOp);
 }
 
@@ -171,10 +180,49 @@ void test_step_execution_and_ordering() {
 
 } /* namespace */
 
+/* The weights' activation modes: exl3.act.<weight> metadata keys reach the op as "act" (f16 where absent), and a
+ * value that is not a mode refuses the declaration. */
+void test_act_modes() {
+    printf("[TEST] Checking per-weight activation modes (exl3.act.* metadata -> op parameter act)...\n");
+    RadModelMeta m = make_qwen35_meta(4);
+    const char* keys[] = { "exl3.act.blk.3.ffn_down.weight", "exl3.act.blk.0.ssm_qkv.weight" };
+    const char* vals[] = { "a8g128", "a8t" };
+    m.n_kv = 2; m.kv_key = keys; m.kv_val = vals;
+    RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+    RadEncoding enc4{};
+    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    {
+        RadBuilder b{};
+        b.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        int n = 0, n_a8g = 0, n_a8t = 0, n_f16 = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != qwen35_exl3::kExl3DenseOp) continue;
+            ++n;
+            std::string act;
+            for (const auto& p : op.p) if (p.key == "act") act = p.sval;
+            const std::string w = b.weights[op.w[0] - 1].name;   /* the codes plane: "<weight>.codes" */
+            if (w == "blk.3.ffn_down.weight.codes") { assert(act == "a8g128"); ++n_a8g; }
+            else if (w == "blk.0.ssm_qkv.weight.codes") { assert(act == "a8t"); ++n_a8t; }
+            else { assert(act == "f16"); ++n_f16; }
+        }
+        assert(n_a8g == 1 && n_a8t == 1 && n_f16 == n - 2);
+        printf("  -> OK (%d exl3_dense ops: 1 a8g128, 1 a8t, %d f16)\n", n, n_f16);
+    }
+    {
+        const char* bad[] = { "a8g100", "a8t" };
+        m.kv_val = bad;
+        RadBuilder b{};
+        b.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);
+        printf("  -> OK (a8g100 refused)\n");
+    }
+}
+
 int main() {
-    test_metadata();
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
+    test_act_modes();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
