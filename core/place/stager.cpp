@@ -461,7 +461,11 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
             layers_.clear();
             return RAD_E_DEVICE;
         }
-    return RAD_OK;
+    /* With RADIANCE_FILE_SDMA=1 a read drains each window by a copy list (Mover::stage_file_units);
+     * an empty one opens the card's DMA queue now, at bring-up, rather than in the first pass's first
+     * read. Without it nothing here uses the queue, so it stays unopened. */
+    if (!mover_->file_sdma()) return RAD_OK;
+    return rad_memcpy_list_async(nullptr, 0, 0, mover_->transfer_stream());
 }
 
 /* Arms for every pass: a file-tier unit has no other address, so an unarmed pass would reach its

@@ -1330,7 +1330,7 @@ bool published_matches(Mover& m, const Program& prog, rad_weight w,
 }
 }  /* namespace */
 
-TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
+static void file_stager_reads_each_layer(bool sdma) {
     /* Three routed layers of four 20 MiB experts; 0 and 2 are popular and stay resident, so 1
      * and 3 of each layer are read from the container. This places resident bytes between
      * file-tier ones (skipped, not read through), makes a layer's file-tier part (40 MiB) wider
@@ -1365,9 +1365,8 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     {
         DirectFile probe;
         if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
-            std::printf("  SKIP the working directory has no O_DIRECT\n");
             std::remove(path.c_str());
-            return;
+            SKIP("the working directory has no O_DIRECT");
         }
     }
 
@@ -1393,6 +1392,7 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     }
 
     Mover m;
+    m.set_file_sdma(sdma);
     MoverConfig mc;
     mc.container_path = path;
     CHECK_OK(m.init(f.prog, p, mc));
@@ -1449,15 +1449,29 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
             CHECK(slot && slot->ptr);
         }
     /* Three layers per pass, every unit read once, and each contiguous run of a window one read:
-     * a layer's 40 MiB takes two 32 MiB windows, the first holding expert 1 and the start of
-     * expert 3 (two runs, the resident expert 2 between them skipped, not read), the second the
-     * rest of expert 3. */
+     * a layer's 40 MiB fill one 32 MiB window, holding expert 1 and the start of expert 3 (two
+     * runs, the resident expert 2 between them skipped, not read). The 8 MiB of expert 3 left
+     * fit one window, so they go as the tail (kTailMin): three quarters, then three quarters of
+     * the rest, then the last half megabyte, each window's pread covering the copies of the one
+     * before. Each window drains by one copy list. Without the switch the 8 MiB go as one more
+     * window and a copy per extent. */
     CHECK_EQ(m.stats().ssd_layers, (uint64_t)(2 * L));
     CHECK_EQ(m.stats().ssd_units, (uint64_t)(2 * L * 2));
-    CHECK_EQ(m.stats().ssd_preads, (uint64_t)(2 * L * 3));
+    CHECK_EQ(m.stats().ssd_preads, (uint64_t)(2 * L * (sdma ? 5 : 3)));
+    CHECK_EQ(m.stats().ssd_lists, (uint64_t)(sdma ? 2 * L * 4 : 0));
     rad_stream_sync(m.transfer_stream());
     rad_stream_destroy(s);
     std::remove(path.c_str());
+}
+
+/* One copy per extent on the mover stream, as always: the default. */
+TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
+    file_stager_reads_each_layer(false);
+}
+
+/* RADIANCE_FILE_SDMA=1: each window drains by one copy list and a read's tail is cut. */
+TEST(the_file_stager_drains_its_windows_by_copy_lists_when_asked) {
+    file_stager_reads_each_layer(true);
 }
 
 namespace {
@@ -1559,8 +1573,7 @@ TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
     const std::string path = "place_test_counts.rad";
     const std::vector<uint8_t> img = write_container(f, path);
     if (img.empty()) {
-        std::printf("  SKIP the working directory has no O_DIRECT\n");
-        return;
+        SKIP("the working directory has no O_DIRECT");
     }
     std::vector<RadFileProfile> prof;
     for (int l = 0; l < L; ++l)
@@ -1753,8 +1766,7 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
     const std::string path = "place_test_cache.rad";
     const std::vector<uint8_t> img = write_container(f, path);
     if (img.empty()) {
-        std::printf("  SKIP the working directory has no O_DIRECT\n");
-        return;
+        SKIP("the working directory has no O_DIRECT");
     }
     /* Rank order: layer 0's experts, then layer 1's, then layer 2's. Layer 0's four fill the
      * pool and the rest go to the file tier, so layer 0 has nothing there. The card holds the

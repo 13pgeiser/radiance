@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <queue>
@@ -71,6 +72,15 @@ void Residency::begin_transfer(rad_weight w, void* ptr, RadEvent ready) {
 }
 
 /* ------------------------------------------------------------------ the mover */
+namespace {
+bool env_file_sdma() {
+    const char* v = std::getenv("RADIANCE_FILE_SDMA");
+    return v && v[0] == '1';
+}
+}  /* namespace */
+
+Mover::Mover() : file_sdma_(env_file_sdma()) {}
+
 Mover::~Mover() {
     /* Drain the stream first: its queued gate waits, event records and copies refer to the
      * events and memory freed below. */
@@ -687,6 +697,17 @@ namespace {
  * engine serves. */
 constexpr int64_t kReadThrough = (int64_t)256 << 10;
 
+/* The last window's copies are the only ones no later pread hides, and the layer's first expert
+ * op waits for them. So once what is left of a read fits one window it is cut into shrinking
+ * windows, each leaving a quarter of the rest to the next, whose pread then covers the copies of
+ * the one before: a window drains over the link at ~28.7 GB/s, so its copies take no longer
+ * than the next pread wherever the drive reads below ~9.5 GB/s. A 26 MiB read (two GLM experts)
+ * is drained by windows of 19.5, 4.9 and 1.6 MiB instead of one, and the copy it leaves exposed
+ * drops from ~0.95 ms to ~0.06 ms, for two more preads (tens of microseconds each). Below
+ * kTailMin the rest is not cut again: its copies take ~70 us. Same bytes, same order. Only with
+ * RADIANCE_FILE_SDMA=1: the copies are known to hide behind the next pread only on the DMA engine. */
+constexpr int64_t kTailMin = (int64_t)2 << 20;
+
 }  /* namespace */
 
 bool Mover::on_file_tier(const std::vector<int32_t>& units) const {
@@ -969,15 +990,18 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     }
     if (fext_.empty()) return RAD_OK;
     /* Container order, so a window is one long run of the drive rather than a seek per weight. */
-    std::stable_sort(fext_.begin(), fext_.end(),
-                     [](const FileExt& a, const FileExt& b) { return a.foff < b.foff; });
+    std::sort(fext_.begin(), fext_.end(), [](const FileExt& a, const FileExt& b) {
+        return a.foff != b.foff ? a.foff < b.foff : a.dst < b.dst;   /* in place: no heap buffer */
+    });
 
     /* The dashboard's SSD panel and /stats ssd_reads read these: the file tier's container
      * reads are the expert SSD traffic the metric names. The scheduled prefetch path counted
      * its own link reads here; the file stager's were invisible, so the panels showed zero
      * however much the drive streamed. */
     stats_.ssd_reads += (uint64_t)fext_.size();
+    int64_t rest = 0;                                   /* bytes still to place, for the tail */
     for (const FileExt& e : fext_) {
+        rest += e.bytes;
         stats_.ssd_bytes += (uint64_t)e.bytes;
         /* The copies below move the same bytes from the windows to their destination, which
          * crosses the link either way: into the layer buffer when the unit is discarded at the
@@ -992,10 +1016,6 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
 
     const int64_t A = DirectFile::alignment();
     const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
-    struct Seg { int64_t fs = 0, fe = 0, ws = 0; };     /* file [fs, fe) read to window offset ws */
-    struct Cp  { int64_t wo = 0, bytes = 0; char* dst = nullptr; };
-    std::vector<Seg> segs;
-    std::vector<Cp>  cps;
     size_t  i = 0;
     int64_t piece = 0;                                  /* bytes of fext_[i] already placed */
     while (i < fext_.size()) {
@@ -1010,45 +1030,62 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                                        std::chrono::steady_clock::now() - t0).count();
             win_rec_[(size_t)w] = 0;
         }
+        /* The whole window, or, once the rest fits one, three quarters of the rest (kTailMin). */
+        const int64_t room = file_sdma_ && rest <= W && rest > kTailMin
+                                 ? std::min(W, align_up(rest - rest / 4, A)) : W;
 
         /* Pack the window: extend the current run while the next weight starts within the
          * read-through gap of its end, start another run otherwise, and split a weight the window
          * cannot finish across this window and the next. */
-        segs.clear();
-        cps.clear();
+        fsegs_.clear();
+        fcopy_.clear();
         while (i < fext_.size()) {
             const FileExt& e = fext_[i];
             const int64_t fo = e.foff + piece, left = e.bytes - piece;
             int64_t wo;
-            if (!segs.empty() && fo >= segs.back().fs && fo <= segs.back().fe + kReadThrough) {
-                wo = segs.back().ws + (fo - segs.back().fs);
+            if (!fsegs_.empty() && fo >= fsegs_.back().fs && fo <= fsegs_.back().fe + kReadThrough) {
+                wo = fsegs_.back().ws + (fo - fsegs_.back().fs);
             } else {
-                const int64_t ws = segs.empty()
-                    ? 0 : segs.back().ws + align_up(segs.back().fe - segs.back().fs, A);
+                const int64_t ws = fsegs_.empty()
+                    ? 0 : fsegs_.back().ws + align_up(fsegs_.back().fe - fsegs_.back().fs, A);
                 const int64_t fs = fo / A * A;
                 wo = ws + (fo - fs);
-                if (wo >= W) break;
-                segs.push_back(Seg{ fs, fs, ws });
+                if (wo >= room) break;
+                fsegs_.push_back(FileSeg{ fs, fs, ws });
             }
-            const int64_t take = std::min(left, W - wo);
+            const int64_t take = std::min(left, room - wo);
             if (take <= 0) break;
-            Seg& s = segs.back();
+            FileSeg& s = fsegs_.back();
             s.fe = std::max(s.fe, fo + take);
-            cps.push_back(Cp{ wo, take, e.dst + piece });
+            fcopy_.push_back(RadCopySeg{ win + wo, e.dst + piece, take });
             piece += take;
+            rest -= take;
             if (piece == e.bytes) { ++i; piece = 0; }
             if (take < left) break;                     /* the window is full */
         }
-        if (cps.empty()) return RAD_E_STATE;            /* a window that takes nothing cannot end */
+        if (fcopy_.empty()) return RAD_E_STATE;         /* a window that takes nothing cannot end */
 
         const auto t0 = std::chrono::steady_clock::now();
-        for (const Seg& s : segs) {
+        for (const FileSeg& s : fsegs_) {
             RAD_TRY(file_.read((uint64_t)s.fs, s.fe - s.fs, win + s.ws, W - s.ws));
             ++stats_.ssd_preads;
         }
         stats_.ssd_read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - t0).count();
-        for (const Cp& c : cps) RAD_TRY(rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_));
+        /* RADIANCE_FILE_SDMA=1: one list a window, on the card's DMA engine where it has one, in
+         * stream order between the wait above and the records below, like the swaps' and the
+         * prefill stager's lists (a copy kernel per weight holds a CU and a launch apiece). It
+         * yields to a collective's link hold like those. Otherwise one copy per extent on the
+         * mover stream, as it always was: moving the copies to the DMA queue changes the device
+         * ordering and is not validated on a card. */
+        if (file_sdma_) {
+            RAD_TRY(rad_memcpy_list_async(fcopy_.data(), (int)fcopy_.size(), RAD_COPY_YIELD,
+                                          mover_));
+            ++stats_.ssd_lists;
+        } else {
+            for (const RadCopySeg& c : fcopy_)
+                RAD_TRY(rad_memcpy_async(c.dst, c.src, (size_t)c.bytes, mover_));
+        }
         RAD_TRY(rad_event_record(win_ev_[(size_t)w], mover_));
         win_rec_[(size_t)w] = 1;
     }
@@ -1977,10 +2014,11 @@ std::string Mover::report() const {
      * window whose copies had not drained when it came round again. */
     if (stats_.ssd_layers) {
         const double rs = (double)stats_.ssd_read_ns * 1e-9;
-        s += fmt("  file stager: %llu routed layers read, %llu units, %.2f GiB in %llu preads; "
-                 "%.2f s reading (%.2f GB/s), %.2f s waiting on windows\n",
+        s += fmt("  file stager: %llu routed layers read, %llu units, %.2f GiB in %llu preads "
+                 "and %llu copy lists; %.2f s reading (%.2f GB/s), %.2f s waiting on windows\n",
                  (unsigned long long)stats_.ssd_layers, (unsigned long long)stats_.ssd_units,
-                 (double)stats_.ssd_read_bytes * gib, (unsigned long long)stats_.ssd_preads, rs,
+                 (double)stats_.ssd_read_bytes * gib, (unsigned long long)stats_.ssd_preads,
+                 (unsigned long long)stats_.ssd_lists, rs,
                  rs > 0 ? (double)stats_.ssd_read_bytes / rs * 1e-9 : 0.0,
                  (double)stats_.ssd_wait_ns * 1e-9);
         if (stats_.ssd_skipped_units)

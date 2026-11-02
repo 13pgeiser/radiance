@@ -362,9 +362,10 @@ struct MoverStats {
     uint64_t stage_layers = 0, staged_units = 0, staged_bytes = 0, stage_overflow = 0;
     uint64_t stage_copies = 0;
     /* The file stager (stage_file_units), including the host time spent in preads and waiting
-     * for a window's copies to drain. */
+     * for a window's copies to drain. `ssd_lists`: the copy lists the windows were drained with,
+     * one a window. */
     uint64_t ssd_layers = 0, ssd_units = 0, ssd_read_bytes = 0, ssd_preads = 0;
-    uint64_t ssd_read_ns = 0, ssd_wait_ns = 0;
+    uint64_t ssd_read_ns = 0, ssd_wait_ns = 0, ssd_lists = 0;
     /* Routing-aware reads: units of experts whose routing count was zero at the layer's
      * trigger, not read (their weights are published at the zero region for the pass, and
      * nulled again with the staged units). Counted per read: a later slice of the layer's rows
@@ -381,7 +382,7 @@ struct MoverCounters {
                       staged_units, staged_bytes, stage_overflow, stage_copies, ssd_staging_bytes,
                       ssd_promotions, ssd_promoted_bytes, ssd_deposits, ssd_deposit_bytes,
                       pool_evictions, ssd_layers, ssd_units, ssd_read_bytes, ssd_preads,
-                      ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes;
+                      ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes, ssd_lists;
 
     MoverStats snapshot() const {
         MoverStats s;
@@ -421,6 +422,7 @@ struct MoverCounters {
         s.ssd_wait_ns        = ssd_wait_ns;
         s.ssd_skipped_units  = ssd_skipped_units;
         s.ssd_skipped_bytes  = ssd_skipped_bytes;
+        s.ssd_lists          = ssd_lists;
         return s;
     }
 };
@@ -429,7 +431,7 @@ struct MoverCounters {
 class Mover {
 public:
     ~Mover();
-    Mover() = default;
+    Mover();
     Mover(const Mover&) = delete;
     Mover& operator=(const Mover&) = delete;
 
@@ -657,6 +659,8 @@ public:
      * may be relabelled back to the file tier to make room for a deposit, since nothing else
      * would ever read it again. Called once, at the stager's bring-up. */
     void  cover_file_units(const std::vector<int32_t>& more);
+    void  set_file_sdma(bool on) { file_sdma_ = on; }
+    bool  file_sdma() const { return file_sdma_; }
 
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }
@@ -820,10 +824,16 @@ private:
         bool    hot = false;
         bool    deposit = false;
     };
+    struct FileSeg { int64_t fs = 0, fe = 0, ws = 0; };   /* file [fs, fe) to window offset ws */
     std::vector<FileExt>    fext_;
     std::vector<int64_t>    fat_;          /* the staged units' buffer offsets */
     std::vector<char*>      fbase_;        /* the hot-cache units' slot bases */
     std::vector<int32_t>    frec_;         /* move records whose copies this read issues */
+    /* Drain a read's windows by copy lists on the card's DMA engine, and cut its tail
+     * (RADIANCE_FILE_SDMA=1, default off: one copy kernel per extent on the mover stream). */
+    bool                    file_sdma_;
+    std::vector<FileSeg>    fsegs_;
+    std::vector<RadCopySeg> fcopy_;
     /* The file tier's cache cycle. `file_ok_`: by unit, the file stager reads it back when it is
      * on the file tier (cover_file_units). `layer_file_`: by plan layer, the bytes of its units
      * that are on the file tier or in the hot VRAM cache (which hands them back to the file tier
