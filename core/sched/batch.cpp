@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 
 namespace rad {
 
@@ -51,6 +53,20 @@ static inline int64_t bound_bucket(int64_t v, int64_t min_q) {
         if (((int64_t)1 << (lg - 5)) > q) q = (int64_t)1 << (lg - 5);
     }
     return (v + q - 1) / q * q;
+}
+
+/* A RADIANCE_* on/off switch: "1", "on", "true" or "yes" turn it on; unset, empty, "0", "off",
+ * "false" and "no" leave it off. Any other value leaves it off too, with a warning: a switch for a
+ * path no card has validated does not guess what an operator meant by it. */
+static bool env_switch(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return false;
+    std::string s(v);
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    RAD_WARN("%s=%s is neither on (1) nor off (0): it stays off", name, v);
+    return false;
 }
 
 /* A negative device status inside build() aborts the step: there is no fallback, and a partially
@@ -535,10 +551,47 @@ int BatchBuilder::alloc_media() {
                 humanb(mm_bytes + pix_bytes + crd_bytes + cu_bytes).c_str());
         return RAD_E_NOMEM;
     }
+    mm_bytes_ = mm_bytes;
     if (rad_event_create_as(&mm_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT) < 0) return RAD_E_DEVICE;
+    for (RadEvent& e : rb_ev_)
+        if (rad_event_create_as(&e, RAD_EVENT_HOST_WAIT) < 0) return RAD_E_DEVICE;
+    enc_seg_h_host_.reserve((size_t)enc_segs_);
+    enc_seg_w_host_.reserve((size_t)enc_segs_);
+
+    /* Data-parallel encoding is opt-in: it changes which card computes a picture's rows, and a
+     * tower's output on a rank past the first has never been read before. */
+    dp_ = env_switch("RADIANCE_MM_DATA_PARALLEL") && ranks_.size() > 1;
+    /* The encoder's rows come back through the pinned staging; this copies them as before, into
+     * pageable memory. A way back should the staging misbehave on a card. */
+    rb_pageable_ = env_switch("RADIANCE_MM_PAGEABLE_READBACK");
+    if (dp_) {
+        dp_pix_host_.assign(ranks_.size(), nullptr);
+        dp_coord_host_.assign(ranks_.size(), nullptr);
+        dp_cu_host_.assign(ranks_.size(), nullptr);
+        dp_seg_h_.assign(ranks_.size(), {});
+        dp_seg_w_.assign(ranks_.size(), {});
+        for (size_t r = 1; r < ranks_.size(); ++r) {
+            auto pinned = [](int64_t n) { return rad_dev_alloc(n, RAD_MEM_HOST_PINNED); };
+            dp_pix_host_[r]   = static_cast<uint16_t*>(pinned(pix_bytes));
+            dp_coord_host_[r] = static_cast<int32_t*>(pinned(crd_bytes));
+            dp_cu_host_[r]    = static_cast<int32_t*>(pinned(cu_bytes));
+            if (!dp_pix_host_[r] || !dp_coord_host_[r] || !dp_cu_host_[r]) {
+                RAD_ERR("media staging: RADIANCE_MM_DATA_PARALLEL could not reserve %s of pinned "
+                        "host staging for rank %zu's encoder passes",
+                        humanb(pix_bytes + crd_bytes + cu_bytes).c_str(), r);
+                return RAD_E_NOMEM;
+            }
+            dp_seg_h_[r].reserve((size_t)enc_segs_);
+            dp_seg_w_[r].reserve((size_t)enc_segs_);
+        }
+    }
     RAD_INFO("media staging: %s a rank for a step's encoder rows and %s for an encoder pass of "
-             "up to %lld patches", humanb(mm_bytes).c_str(),
-             humanb(pix_bytes + crd_bytes + cu_bytes).c_str(), (long long)enc_patches_);
+             "up to %lld patches%s", humanb(mm_bytes).c_str(),
+             humanb(pix_bytes + crd_bytes + cu_bytes).c_str(), (long long)enc_patches_,
+             dp_ ? fmt("; data-parallel: one pass a rank, %s more pinned staging",
+                       humanb((int64_t)(ranks_.size() - 1) * (pix_bytes + crd_bytes + cu_bytes))
+                           .c_str()).c_str()
+                 : "");
     return RAD_OK;
 }
 
@@ -557,8 +610,19 @@ void BatchBuilder::free_media() {
     if (enc_coord_host_) rad_dev_free(enc_coord_host_, RAD_MEM_HOST_PINNED);
     if (enc_cu_host_)    rad_dev_free(enc_cu_host_, RAD_MEM_HOST_PINNED);
     mm_host_ = nullptr; enc_pix_host_ = nullptr; enc_coord_host_ = nullptr; enc_cu_host_ = nullptr;
+    for (size_t r = 1; r < dp_pix_host_.size(); ++r) {
+        if (dp_pix_host_[r])   rad_dev_free(dp_pix_host_[r], RAD_MEM_HOST_PINNED);
+        if (dp_coord_host_[r]) rad_dev_free(dp_coord_host_[r], RAD_MEM_HOST_PINNED);
+        if (dp_cu_host_[r])    rad_dev_free(dp_cu_host_[r], RAD_MEM_HOST_PINNED);
+    }
+    dp_pix_host_.clear(); dp_coord_host_.clear(); dp_cu_host_.clear();
+    dp_seg_h_.clear(); dp_seg_w_.clear();
+    dp_ = false;
     if (mm_ev_) { rad_event_destroy(mm_ev_); mm_ev_ = nullptr; }
+    for (RadEvent& e : rb_ev_)
+        if (e) { rad_event_destroy(e); e = nullptr; }
     mm_ev_live_ = false;
+    mm_bytes_ = 0;
 }
 
 /* Row j reads its embedding at token `ctx_len + j + shift` (the draft head's history pass shifts
@@ -1330,21 +1394,129 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
 }
 
 /* ------------------------------------------------------------------ the encoder pass */
-const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& parts, int step,
-                                            const RadEncoderDecl& enc) {
-    if (!mm_on_ || parts.empty() || enc.modalities == 0) return nullptr;
+int BatchBuilder::plan_encoder_pass(const std::vector<mm::Item*>& items, size_t* at,
+                                    int32_t* grid, const RadEncoderDecl& enc,
+                                    std::vector<EncoderPart>* out) {
+    out->clear();
+    const int64_t max_p = enc.max_patches;
+    /* The pass's grid, when the encoder declares that a pass is one geometry
+     * (RadEncoderDecl::one_grid). Carried from pass to pass: a pass that opens with a view
+     * separator compares its next view with the grid before it. */
+    const bool one_grid = enc.one_grid != 0;
+    int32_t& seg_grid = *grid;
+    int64_t np = 0;
+    while (*at < items.size()) {
+        mm::Item& it = *items[*at];
+        /* An item with nothing (left) to encode takes no part in any pass. A degenerate
+         * zero-segment item would otherwise end the packing for every item behind it. */
+        if (it.enc_next >= it.n_seg) { ++*at; continue; }
+        const int32_t first = it.enc_next;
+        int32_t seg = first;
+        for (; seg < it.n_seg; ++seg) {
+            const int32_t g = it.seg_h(seg);
+            /* The one-output-row view separator (core/mm marks it explicitly) belongs to the pass
+             * of the view before it, so it neither breaks at a "grid change" nor sets the pass's
+             * grid. A square segment that is a real view (a chunked line of one tile) keeps the
+             * ordinary geometry rule below. */
+            const bool sep = it.seg_is_sep(seg);
+            const int64_t seg_p = it.patch_at(seg + 1) - it.patch_at(seg);
+            if (seg_p > max_p) {
+                RAD_ERR("encoder: a segment of %lld patches does not fit a pass of %lld",
+                        (long long)seg_p, (long long)max_p);
+                return RAD_E_STATE;
+            }
+            if (one_grid && !sep && np > 0 && seg_grid != 0 && g != seg_grid) break;
+            if (np + seg_p > max_p) break;
+            np += seg_p;
+            if (!sep) seg_grid = g;
+        }
+        if (seg == first) {
+            /* Nothing more of this item packed into the pass: its next segment did not fit a
+             * pass that already has content (a segment larger than the whole pass was refused
+             * above). `seg` is a real segment here, since enc_next < n_seg. */
+            if (seg_grid == 0) seg_grid = it.seg_h(seg);
+            break;
+        }
+        out->push_back({ &it, first, seg - first });
+        it.enc_next = seg;
+        if (seg == it.n_seg) ++*at;
+    }
+    return RAD_OK;
+}
+
+int BatchBuilder::plan_encoder_call(const std::vector<mm::Item*>& items,
+                                    const RadEncoderDecl& vision, const RadEncoderDecl& audio,
+                                    int64_t budget, int64_t width, EncoderCall* carry,
+                                    std::vector<EncoderRound>* out) {
+    out->clear();
+    if (width < 1) width = 1;
+    int64_t passes = 0;
+    for (int k = 0; k < 2 && (budget <= 0 || passes < budget); ++k) {
+        const int lane = (carry->first + k) & 1;
+        const bool is_audio = lane == 1;
+        const RadEncoderDecl& enc = is_audio ? audio : vision;
+        std::vector<mm::Item*> mine;
+        for (mm::Item* it : items)
+            if ((it->kind == mm::Kind::Audio) == is_audio && it->enc_next < it->n_seg)
+                mine.push_back(it);
+        if (mine.empty()) continue;
+        if (enc.modalities == 0) {
+            RAD_ERR("encoder: a %s item reached the encoder and this program declares no %s "
+                    "encoder", is_audio ? "audio" : "picture", is_audio ? "audio" : "image");
+            return RAD_E_STATE;
+        }
+        size_t at = 0;
+        while (budget <= 0 || passes < budget) {
+            const int64_t room = budget > 0 ? std::min(width, budget - passes) : width;
+            EncoderRound round;
+            round.audio = is_audio;
+            while ((int64_t)round.passes.size() < room) {
+                std::vector<EncoderPart> parts;
+                RAD_TRY(plan_encoder_pass(mine, &at, &carry->grid[lane], enc, &parts));
+                if (parts.empty()) break;
+                round.passes.push_back(std::move(parts));
+            }
+            if (round.passes.empty()) break;
+            passes += (int64_t)round.passes.size();
+            out->push_back(std::move(round));
+        }
+    }
+    bool left = false;
+    for (const mm::Item* it : items) left = left || it->enc_next < it->n_seg;
+    if (left) carry->first ^= 1;
+    else      *carry = EncoderCall{};
+    return RAD_OK;
+}
+
+void BatchBuilder::row_spans(const std::vector<EncoderPart>& parts, int64_t n_embd,
+                             std::vector<RowSpan>* out) {
+    out->clear();
+    for (const EncoderPart& p : parts) {
+        /* The engine writes an item's rows once, before it marks the item encoded; nothing reads
+         * them until then. */
+        mm::Item& it = *const_cast<mm::Item*>(p.item);
+        if (it.embd.empty()) it.embd = mm::Rows::alloc(it.n_rows() * n_embd);
+        const int64_t first = it.row_at(p.seg0);
+        const int64_t rows = it.row_at(p.seg0 + p.n_seg) - first;
+        out->push_back({ it.embd.data() + first * n_embd,
+                         rows * n_embd * (int64_t)sizeof(uint16_t) });
+    }
+}
+
+int BatchBuilder::stage_encoder(const std::vector<EncoderPart>& parts, const RadEncoderDecl& enc,
+                                EncStage* st) {
     const int64_t enc_dim = enc.patch_dim;
     const int64_t max_segs = enc.max_patches / (enc.merge > 0 ? enc.merge : 1) + 1;
     int64_t n_patch = 0, n_seg = 0, max_seg = 0;
-    enc_cu_host_[0] = 0;
-    enc_seg_h_host_.clear();
-    enc_seg_w_host_.clear();
+    st->cu[0] = 0;
+    st->seg_h->clear();
+    st->seg_w->clear();
     for (const EncoderPart& p : parts) {
         const mm::Item& it = *p.item;
         if (p.seg0 < 0 || p.n_seg <= 0 || p.seg0 + p.n_seg > it.n_seg) {
             RAD_ERR("encoder pass: segments [%d, %d) of an item of %d", p.seg0, p.seg0 + p.n_seg,
                     it.n_seg);
-            return nullptr;
+            return RAD_E_STATE;
         }
         const int64_t np = it.patch_at(p.seg0 + p.n_seg) - it.patch_at(p.seg0);
         if (it.patch_dim != enc_dim || n_patch + np > enc.max_patches ||
@@ -1352,72 +1524,189 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             RAD_ERR("encoder pass: %lld patches in %lld segments do not fit the declared pass of "
                     "%lld patches of %lld elements", (long long)(n_patch + np),
                     (long long)(n_seg + p.n_seg), (long long)enc.max_patches, (long long)enc_dim);
-            return nullptr;
+            return RAD_E_STATE;
         }
-        std::memcpy(enc_pix_host_ + n_patch * enc_dim,
+        /* An item's patches are dropped once it is encoded: one that reaches a pass without them
+         * is a bug upstream, and the copy below would read past what it holds. */
+        if ((int64_t)it.pixels.size() < it.patch_at(p.seg0 + p.n_seg) * enc_dim) {
+            RAD_ERR("encoder pass: an item holds %zu patch values, fewer than its segments "
+                    "[%d, %d) need", it.pixels.size(), p.seg0, p.seg0 + p.n_seg);
+            return RAD_E_STATE;
+        }
+        std::memcpy(st->pix + n_patch * enc_dim,
                     it.pixels.data() + it.patch_at(p.seg0) * enc_dim,
                     (size_t)(np * enc_dim) * sizeof(uint16_t));
         n_patch += np;
         for (int32_t q = p.seg0; q < p.seg0 + p.n_seg; ++q) {
             const int64_t seg_p = it.patch_at(q + 1) - it.patch_at(q);
-            enc_cu_host_[n_seg + 1] = enc_cu_host_[n_seg] + (int32_t)seg_p;
-            enc_seg_h_host_.push_back(it.seg_h(q));
-            enc_seg_w_host_.push_back(it.seg_w(q));
+            st->cu[n_seg + 1] = st->cu[n_seg] + (int32_t)seg_p;
+            st->seg_h->push_back(it.seg_h(q));
+            st->seg_w->push_back(it.seg_w(q));
             ++n_seg;
             if (seg_p > max_seg) max_seg = seg_p;
         }
     }
     /* Coordinates in planes of n_patch, so planes 0 and 1 form a dense [2, n_patch]. */
-    {
-        std::vector<int32_t>& tmp = enc_coord_tmp_;
-        int64_t at = 0;
-        for (const EncoderPart& p : parts) {
-            const mm::Item& it = *p.item;
-            const int64_t np = it.patch_at(p.seg0 + p.n_seg) - it.patch_at(p.seg0);
-            tmp.resize((size_t)(4 * np));
-            it.coords(it.patch_at(p.seg0), np, tmp.data());
-            for (int c = 0; c < 4; ++c)
-                std::memcpy(enc_coord_host_ + c * n_patch + at, tmp.data() + c * np,
-                            (size_t)np * sizeof(int32_t));
-            at += np;
-        }
+    std::vector<int32_t>& tmp = enc_coord_tmp_;
+    int64_t at = 0;
+    for (const EncoderPart& p : parts) {
+        const mm::Item& it = *p.item;
+        const int64_t np = it.patch_at(p.seg0 + p.n_seg) - it.patch_at(p.seg0);
+        tmp.resize((size_t)(4 * np));
+        it.coords(it.patch_at(p.seg0), np, tmp.data());
+        for (int c = 0; c < 4; ++c)
+            std::memcpy(st->coord + c * n_patch + at, tmp.data() + c * np,
+                        (size_t)np * sizeof(int32_t));
+        at += np;
     }
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RadStream st = ranks_[r].stream;
-        if (rad_memcpy_async(enc_pix_dev_[r], enc_pix_host_,
-                             n_patch * enc_dim * (int64_t)sizeof(uint16_t), st) < 0 ||
-            rad_memcpy_async(enc_coord_dev_[r], enc_coord_host_,
-                             4 * n_patch * (int64_t)sizeof(int32_t), st) < 0 ||
-            rad_memcpy_async(enc_cu_dev_[r], enc_cu_host_,
-                             (n_seg + 1) * (int64_t)sizeof(int32_t), st) < 0) {
-            RAD_ERR("encoder pass: rank %zu's upload failed", r);
-            return nullptr;
-        }
+    st->n_patch = n_patch;
+    st->n_seg = n_seg;
+    st->max_seg = max_seg;
+    return RAD_OK;
+}
+
+int BatchBuilder::upload_encoder(const EncStage& st, size_t r, const RadEncoderDecl& enc) {
+    RadStream s = ranks_[r].stream;
+    if (rad_memcpy_async(enc_pix_dev_[r], st.pix,
+                         st.n_patch * enc.patch_dim * (int64_t)sizeof(uint16_t), s) < 0 ||
+        rad_memcpy_async(enc_coord_dev_[r], st.coord,
+                         4 * st.n_patch * (int64_t)sizeof(int32_t), s) < 0 ||
+        rad_memcpy_async(enc_cu_dev_[r], st.cu, (st.n_seg + 1) * (int64_t)sizeof(int32_t), s) < 0) {
+        RAD_ERR("encoder pass: rank %zu's upload failed", r);
+        return RAD_E_DEVICE;
     }
+    return RAD_OK;
+}
+
+void BatchBuilder::encoder_batch(Out& o, size_t r, int step, const RadEncoderDecl& enc,
+                                 const EncStage* st) {
+    RadBatch& B = o.batch[r];
+    B = RadBatch{};
+    B.phase = RAD_PHASE_PREFILL;
+    B.step = step;
+    B.n_kv_groups = (int)o.kv[r].size();
+    B.kv = o.kv[r].data();
+    B.enc = (int32_t)enc.modalities;
+    if (!st) return;
+    B.enc_n_patch = st->n_patch;
+    B.enc_pixels = enc_pix_dev_[r];
+    B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);
+    B.enc_n_seg = st->n_seg;
+    B.enc_cu = static_cast<const int32_t*>(enc_cu_dev_[r]);
+    B.enc_max_seg = (int32_t)st->max_seg;
+    B.enc_seg_h = st->seg_h->data();
+    B.enc_seg_w = st->seg_w->data();
+}
+
+const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& parts, int step,
+                                            const RadEncoderDecl& enc) {
+    if (!mm_on_ || parts.empty() || enc.modalities == 0) return nullptr;
+    EncStage st;
+    st.pix = enc_pix_host_;
+    st.coord = enc_coord_host_;
+    st.cu = enc_cu_host_;
+    st.seg_h = &enc_seg_h_host_;
+    st.seg_w = &enc_seg_w_host_;
+    if (stage_encoder(parts, enc, &st) < 0) return nullptr;
+    for (size_t r = 0; r < ranks_.size(); ++r)
+        if (upload_encoder(st, r, enc) < 0) return nullptr;
     Out& o = out_[out_next_];
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;
     o.seqs.clear();
+    for (size_t r = 0; r < ranks_.size(); ++r) encoder_batch(o, r, step, enc, &st);
+    out_last_ = out_next_;
+    out_next_ = (out_next_ + 1) % kOut;
+    return &o.batch[0];
+}
+
+const RadBatch* BatchBuilder::build_encoder_dp(const std::vector<std::vector<EncoderPart>>& passes,
+                                               int step, const RadEncoderDecl& enc) {
+    if (!mm_on_ || enc.modalities == 0 || passes.empty() || passes[0].empty() ||
+        passes.size() > (size_t)encoder_ranks())
+        return nullptr;
+    Out& o = out_[out_next_];
+    o.has_seqs = false;
+    o.seqs.clear();
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        RadBatch& B = o.batch[r];
-        B = RadBatch{};
-        B.phase = RAD_PHASE_PREFILL;
-        B.step = step;
-        B.n_kv_groups = (int)o.kv[r].size();
-        B.kv = o.kv[r].data();
-        B.enc = (int32_t)enc.modalities;
-        B.enc_n_patch = n_patch;
-        B.enc_pixels = enc_pix_dev_[r];
-        B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);
-        B.enc_n_seg = n_seg;
-        B.enc_cu = static_cast<const int32_t*>(enc_cu_dev_[r]);
-        B.enc_max_seg = (int32_t)max_seg;
-        B.enc_seg_h = enc_seg_h_host_.data();
-        B.enc_seg_w = enc_seg_w_host_.data();
+        if (r >= passes.size() || passes[r].empty()) {
+            encoder_batch(o, r, step + (int)r, enc, nullptr);
+            continue;
+        }
+        /* Each rank stages from buffers of its own: the uploads run on the ranks' own streams, and
+         * a buffer two ranks read would be rewritten under the slower one's copy. */
+        EncStage st;
+        st.pix   = r == 0 ? enc_pix_host_ : dp_pix_host_[r];
+        st.coord = r == 0 ? enc_coord_host_ : dp_coord_host_[r];
+        st.cu    = r == 0 ? enc_cu_host_ : dp_cu_host_[r];
+        st.seg_h = r == 0 ? &enc_seg_h_host_ : &dp_seg_h_[r];
+        st.seg_w = r == 0 ? &enc_seg_w_host_ : &dp_seg_w_[r];
+        if (stage_encoder(passes[r], enc, &st) < 0 || upload_encoder(st, r, enc) < 0)
+            return nullptr;
+        encoder_batch(o, r, step + (int)r, enc, &st);
     }
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;
     return &o.batch[0];
+}
+
+int BatchBuilder::read_encoder_rows(int rank, const void* src, const RowSpan* dst, int n_dst) {
+    int64_t total = 0;
+    for (int i = 0; i < n_dst; ++i) total += dst[i].bytes;
+    if (total <= 0) return RAD_OK;
+    if (!mm_host_ || !rb_ev_[0] || !rb_ev_[1] || rank < 0 || (size_t)rank >= ranks_.size() ||
+        mm_bytes_ < 2)
+        return RAD_E_STATE;
+    if (rb_pageable_) {
+        const RadStream st = ranks_[(size_t)rank].stream;
+        int64_t off = 0;
+        for (int i = 0; i < n_dst; ++i) {
+            if (dst[i].bytes <= 0) continue;
+            RAD_TRY(rad_memcpy_async(dst[i].ptr, static_cast<const char*>(src) + off,
+                                     dst[i].bytes, st));
+            off += dst[i].bytes;
+        }
+        RAD_TRY(rad_event_record(rb_ev_[0], st));
+        return rad_event_sync(rb_ev_[0]);
+    }
+    /* The staging is a step's: its last upload must have run before it is written. */
+    if (mm_ev_live_) {
+        RAD_TRY(rad_event_sync(mm_ev_));
+        mm_ev_live_ = false;
+    }
+    /* 4 MiB a chunk: small enough that the host's copy of one overlaps the card's of the next for
+     * most of a pass's rows, large enough that the event round trip (tens of microseconds) is
+     * noise. */
+    constexpr int64_t kChunk = (int64_t)4 << 20;
+    int64_t chunk = std::min<int64_t>(kChunk, mm_bytes_ / 2);
+    if (chunk >= 256) chunk -= chunk % 256;
+    const int64_t n_chunks = (total + chunk - 1) / chunk;
+    const RadStream st = ranks_[(size_t)rank].stream;
+    char* const stage = reinterpret_cast<char*>(mm_host_);
+    auto issue = [&](int64_t c) -> int {
+        const int64_t off = c * chunk, len = std::min(chunk, total - off);
+        RAD_TRY(rad_memcpy_async(stage + (c & 1) * chunk, static_cast<const char*>(src) + off, len,
+                                 st));
+        return rad_event_record(rb_ev_[c & 1], st);
+    };
+    for (int64_t c = 0; c < std::min<int64_t>(2, n_chunks); ++c) RAD_TRY(issue(c));
+    int di = 0;
+    int64_t dpos = 0;
+    for (int64_t c = 0; c < n_chunks; ++c) {
+        RAD_TRY(rad_event_sync(rb_ev_[c & 1]));
+        const char* from = stage + (c & 1) * chunk;
+        const int64_t len = std::min(chunk, total - c * chunk);
+        for (int64_t got = 0; got < len; ) {
+            while (dst[di].bytes - dpos <= 0) { ++di; dpos = 0; }
+            const int64_t take = std::min(len - got, dst[di].bytes - dpos);
+            std::memcpy(static_cast<char*>(dst[di].ptr) + dpos, from + got, (size_t)take);
+            got += take;
+            dpos += take;
+        }
+        /* The half just read out takes the chunk after next. */
+        if (c + 2 < n_chunks) RAD_TRY(issue(c + 2));
+    }
+    return RAD_OK;
 }
 
 }  /* namespace rad */

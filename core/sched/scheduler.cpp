@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <numeric>
 #include <string>
 
@@ -2579,6 +2580,15 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
     std::lock_guard<std::mutex> lk(mu_);
     out->clear();
     out->swap(enc_want_);
+}
+
+void Scheduler::return_encodes(std::vector<std::shared_ptr<mm::Item>>* items) {
+    if (items->empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    items->insert(items->end(), std::make_move_iterator(enc_want_.begin()),
+                  std::make_move_iterator(enc_want_.end()));
+    enc_want_.swap(*items);
+    items->clear();
 }
 
 /* ------------------------------------------------------------------ the step's head depth */

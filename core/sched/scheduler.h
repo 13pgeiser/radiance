@@ -311,14 +311,36 @@ public:
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
      * its queue position and later requests are admitted around it. The engine takes the items
-     * (take_encodes) and encodes them between steps, which keeps the encoder off the step path. */
+     * (take_encodes) and encodes them between steps, which keeps the encoder off the step path.
+     *
+     * encodes_pending() is what makes the step loop encode, which it does only with no step in
+     * flight. A request whose media is queued is in the wait queue, which keeps the next step from
+     * being issued ahead (step_next_locked), so its encode runs before that step. Items still
+     * queued for a request that has ended are dropped by the next encode. */
     bool     encodes_pending() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
+    /* Items a pass budget (--mm-encode-passes) left part or not encoded, back at the front of the
+     * queue in their order, ahead of anything queued since. encodes_pending() stays true while
+     * any are left, and their requests stay in the wait queue. */
+    void     return_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc) {
         std::lock_guard<std::mutex> lk(mu_);
         return builder_.build_encoder(parts, step, enc);
+    }
+    /* One pass a rank; see BatchBuilder::build_encoder_dp and encoder_ranks. */
+    const RadBatch* build_encoder_dp(const std::vector<std::vector<BatchBuilder::EncoderPart>>& p,
+                                     int step, const RadEncoderDecl& enc) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return builder_.build_encoder_dp(p, step, enc);
+    }
+    int encoder_ranks() const { return builder_.encoder_ranks(); }
+    /* A pass's rows into host memory; see BatchBuilder::read_encoder_rows. The step thread's alone
+     * between steps, like the staging it goes through, so it does not take the lock other threads
+     * wait on for the few milliseconds it copies. */
+    int read_encoder_rows(int rank, const void* src, const BatchBuilder::RowSpan* dst, int n) {
+        return builder_.read_encoder_rows(rank, src, dst, n);
     }
 
     /* Drop every prefix-cache entry; returns how many, or RAD_E_UNSUPPORTED without a prefix

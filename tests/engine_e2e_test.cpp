@@ -1331,12 +1331,14 @@ TEST(libavx_alone_serves_every_family_within_rounding_of_libref) {
 }
 
 /* A 16 kHz mono 16-bit WAV of `n` samples: two tones, so every mel band the tower reads carries
- * something. */
-std::string wav16(int64_t n) {
+ * something. With a `sweep` (Hz a second) the low tone rises, so that no two stretches of the
+ * recording are alike: clips cut from it have contents of their own. */
+std::string wav16(int64_t n, double sweep = 0.0) {
     std::string d;
     for (int64_t i = 0; i < n; ++i) {
         const double t = (double)i / 16000.0;
-        const double v = 0.4 * std::sin(2.0 * M_PI * 440.0 * t) + 0.2 * std::sin(2.0 * M_PI * 2500.0 * t);
+        const double v = 0.4 * std::sin(2.0 * M_PI * (440.0 * t + 0.5 * sweep * t * t)) +
+                         0.2 * std::sin(2.0 * M_PI * 2500.0 * t);
         const int16_t x = (int16_t)std::lround(v * 32767.0);
         d.push_back((char)(x & 0xff));
         d.push_back((char)((x >> 8) & 0xff));
@@ -2836,6 +2838,191 @@ TEST(nemotron35_endpoint_decodes_images_and_matches_the_multimodal_oracle) {
         const json mixed = {{"input", json::array({"ABC", json::array({im1})})}};
         check_embedding(embedding_reply(s.port, mixed, 1), alone);
         REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
+/* What the step loop's encoder calls reported at -v ("encoder: N pass(es) in T ms; L item(s) left
+ * for the next call; ..."): one (passes, left) pair a call that had items to look at. */
+std::vector<std::pair<long long, long long>> encoder_calls(const std::string& log) {
+    std::vector<std::pair<long long, long long>> out;
+    for (size_t at = log.find("encoder: "); at != std::string::npos;
+         at = log.find("encoder: ", at + 1)) {
+        const size_t eol = log.find('\n', at);
+        const std::string line = log.substr(at, eol == std::string::npos ? std::string::npos
+                                                                          : eol - at);
+        const size_t p = line.find(" pass(es) in "), l = line.find(" item(s) left");
+        if (p == std::string::npos || l == std::string::npos) continue;
+        const size_t semi = line.rfind("; ", l);
+        if (semi == std::string::npos) continue;
+        out.emplace_back(std::atoll(line.c_str() + 9), std::atoll(line.c_str() + semi + 2));
+    }
+    return out;
+}
+
+/* The multimodal oracle's three requests, in the fixture's order. */
+std::vector<json> nemotron_media_requests(const json& vision, const json& mm,
+                                          std::vector<std::vector<float>>* want) {
+    const json im1 = nemotron_image(vision["images"][1]);
+    const json im2 = nemotron_image(vision["images"][2]);
+    const json im3 = nemotron_image(vision["images"][3]);
+    const json messages = {
+        {{"role", "system"}, {"content", "AB"}},
+        {{"role", "user"},
+         {"content", json::array({{{"type", "text"}, {"text", "CE"}}, im1, im3})}}};
+    std::vector<json> out;
+    for (const auto& c : mm["cases"]) {
+        if (c["name"] == "image_only")
+            out.push_back(json{{"input", json::array({im1})}});
+        else if (c["name"] == "http_image_text")
+            out.push_back(json{{"input", json::array({{{"type", "text"}, {"text", "CDF"}}, im2})}});
+        else if (c["name"] == "http_two_images")
+            out.push_back(json{{"messages", messages}});
+        else
+            continue;
+        want->push_back(c["pooled"][0].get<std::vector<float>>());
+    }
+    return out;
+}
+
+/* RADIANCE_MM_DATA_PARALLEL at two ranks on the host backend. A 66-second recording is cut into
+ * three clips of up to 30 s, one encoder pass each (the audio tower's pass is thirty seconds). The
+ * ranks run them as a round of two passes, rank 0's and rank 1's side by side from their own
+ * staging and arenas, and a round of one that gives rank 1 nothing to run. Every clip's rows are
+ * read back from the rank that ran its pass, and are bit for bit those of a server whose ranks both
+ * run every pass, as are the transcripts; with --mm-encode-passes 2 the second call takes the third
+ * clip. No tower here has a segment to split: a clip is one, and the one other tower on the host
+ * (Nemotron's) is single-rank, so an item split over the passes of a round is checked at the
+ * batch builder instead (an_item_split_over_a_data_parallel_round_gets_its_rows_in_place). */
+TEST(qwen3asr_data_parallel_encoding_reads_the_rows_the_replicated_tower_gives) {
+    if (!rad::mm::decoder_available()) SKIP("no media decoder in this build");
+    REQUIRE(world().ok);
+    const std::string wav = wav16(66 * 16000, /*sweep=*/7.0);
+    const struct { const char* name; bool dp; const char* budget; } modes[] = {
+        { "replicated", false, nullptr }, { "data parallel", true, nullptr },
+        { "data parallel, two passes a call", true, "2" } };
+    std::map<std::string, std::string> rows[3];
+    std::string text[3], log[3];
+    int64_t tokens_in[3] = {}, tokens_out[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        tiny::TempDir dump("e2e_asr_dp");
+        Server srv;
+        std::vector<std::string> env = { "RADIANCE_HOST_DEVICES=2",
+                                         "RADIANCE_DEBUG_MM_DUMP=" + dump.path };
+        if (modes[k].dp) env.push_back("RADIANCE_MM_DATA_PARALLEL=1");
+        std::vector<std::string> args = { "--tp", "2", "--max-num-seqs", "4", "-v" };
+        if (modes[k].budget) args.insert(args.end(), { "--mm-encode-passes", modes[k].budget });
+        REQUIRE(srv.start(world().qwen3asr, args, env));
+        int status = 0;
+        const json j = transcribe(srv.port, wav, &status);
+        CHECK_EQ(status, 200);
+        if (status != 200)
+            fprintf(stderr, "    %s: %s\n", modes[k].name, tail(srv.output()).c_str());
+        REQUIRE(j.is_object());
+        text[k] = j.value("text", "");
+        tokens_in[k] = j["usage"]["input_tokens"].get<int64_t>();
+        tokens_out[k] = j["usage"]["output_tokens"].get<int64_t>();
+        CHECK(tokens_in[k] > 0 && tokens_out[k] > 0);
+        CHECK_EQ(srv.stop(), 0);
+        log[k] = srv.output();
+        CHECK_EQ(has(log[k], "data-parallel: one pass a rank"), modes[k].dp);
+        for (const auto& e : std::filesystem::directory_iterator(dump.path)) {
+            const std::string name = e.path().filename().string();
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, ".bf16") == 0 &&
+                name.find(".pix.") == std::string::npos)
+                rows[k][name] = tiny::read_text(e.path().string());
+        }
+    }
+    auto rounds = [&](int k, const char* needle) {
+        size_t n = 0;
+        for (size_t at = log[k].find(needle); at != std::string::npos;
+             at = log[k].find(needle, at + 1)) ++n;
+        return n;
+    };
+    /* Three clips of different contents, three sets of rows. The rows are the tower's alone; the
+     * transcripts follow them where the requests are scheduled alike. With a budget the third
+     * clip's request is admitted a call later than the others, another batch composition, which
+     * need not round alike in the last bit. */
+    REQUIRE_EQ(rows[0].size(), (size_t)3);
+    CHECK(rows[1] == rows[0]);
+    CHECK(rows[2] == rows[0]);
+    CHECK_EQ(text[1], text[0]);
+    CHECK_EQ(tokens_out[1], tokens_out[0]);
+    CHECK_EQ(tokens_in[1], tokens_in[0]);
+    CHECK_EQ(tokens_in[2], tokens_in[0]);
+    CHECK_EQ(rounds(0, "encoder round: 1 pass(es), run by every rank"), (size_t)3);
+    CHECK_EQ(rounds(1, "encoder round: 2 pass(es), one a rank"), (size_t)1);
+    CHECK_EQ(rounds(1, "encoder round: 1 pass(es), one a rank"), (size_t)1);
+    CHECK_EQ(rounds(2, "encoder round: 2 pass(es), one a rank"), (size_t)1);
+    CHECK_EQ(rounds(2, "encoder round: 1 pass(es), one a rank"), (size_t)1);
+    const auto calls = encoder_calls(log[2]);
+    REQUIRE_EQ(calls.size(), (size_t)2);
+    CHECK(calls[0] == std::make_pair(2ll, 1ll));          /* two passes, a clip left over */
+    CHECK(calls[1] == std::make_pair(1ll, 0ll));
+}
+
+/* The oracle through a pass budget: one encoder pass between two steps (--mm-encode-passes 1), with
+ * passes of 32 patches. Two pictures of 24 and 16 patches take two passes, so the request's second
+ * item waits for the next call while a step runs; its embedding must be bit for bit what a server
+ * without the budget gives, every call must have run one pass, and one must have left an item for
+ * the next. The oracle's own requests must still give the oracle's embeddings. */
+TEST(nemotron35_images_match_the_oracle_one_encoder_pass_a_step) {
+    if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
+    tiny::TempDir d("e2e_nemotron_mm_budget");
+    REQUIRE(d.ok());
+    REQUIRE(write_nemotron(d.path));
+    const json vision = nemotron_fixture("nemotron35_vision.json");
+    std::vector<std::vector<float>> want;
+    const std::vector<json> reqs =
+        nemotron_media_requests(vision, nemotron_fixture("nemotron35_multimodal.json"), &want);
+    REQUIRE_EQ(reqs.size(), (size_t)3);
+    const json im2 = nemotron_image(vision["images"][2]), im4 = nemotron_image(vision["images"][4]);
+    REQUIRE(im2.is_object() && im4.is_object());
+    const json two = {{"messages", json::array({{{"role", "system"}, {"content", "AB"}},
+                                                {{"role", "user"},
+                                                 {"content", json::array({im2, im4})}}})}};
+    auto args_with = [](const char* kernels, std::vector<std::string> more) {
+        auto args = nemotron_args;
+        for (size_t i = 0; i + 1 < args.size(); ++i)
+            if (args[i] == "--mm-max-patches") args[i + 1] = "32";
+        args.insert(args.end(), {"--kernels", kernels});
+        args.insert(args.end(), more.begin(), more.end());
+        return args;
+    };
+    for (const char* kernels : nemotron_kernels()) {
+#if !defined(__x86_64__)
+        if (std::string(kernels) == "libavx") continue;
+#endif
+        std::vector<float> whole;
+        {
+            Server s;
+            REQUIRE(s.start(d.path, args_with(kernels, {}), nemotron_env()));
+            whole = embedding_reply(s.port, two);
+            REQUIRE_EQ(s.stop(), 0);
+        }
+        Server s;
+        if (!s.start(d.path, args_with(kernels, {"--mm-encode-passes", "1", "-v"}),
+                     nemotron_env())) {
+            fprintf(stderr, "    complete Nemotron startup log:\n%s\n", s.output().c_str());
+            REQUIRE(false);
+        }
+        for (size_t i = 0; i < reqs.size(); ++i)
+            check_embedding(embedding_reply(s.port, reqs[i]), want[i]);
+        CHECK(!whole.empty());
+        CHECK(embedding_reply(s.port, two) == whole);
+        REQUIRE_EQ(s.stop(), 0);
+        const std::string log = s.output();
+        const auto calls = encoder_calls(log);
+        bool one = !calls.empty(), split = false;
+        for (const auto& [passes, left] : calls) {
+            one = one && passes <= 1;
+            split = split || left > 0;
+        }
+        if (!one || !split)
+            for (size_t at = log.find("encoder: "); at != std::string::npos;
+                 at = log.find("encoder: ", at + 1))
+                fprintf(stderr, "    %s\n", log.substr(at, log.find('\n', at) - at).c_str());
+        CHECK(one);
+        CHECK(split);
     }
 }
 

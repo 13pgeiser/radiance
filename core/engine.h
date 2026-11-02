@@ -540,8 +540,15 @@ private:
     int  block_steps_ = 0;
     /* Encoder driver (spec §11, core/engine_mm.cpp): encodes every media item the scheduler waits
      * on, in passes of whole segments, and reads it back into the item. Runs between steps, never
-     * inside one. */
+     * inside one; --mm-encode-passes bounds how many passes one call runs. */
     int  run_encodes();
+    /* What one call hands the next while --mm-encode-passes leaves items behind
+     * (BatchBuilder::plan_encoder_call). Step thread only. */
+    BatchBuilder::EncoderCall enc_call_;
+    /* One round of passes: `passes[r]` on rank r with data-parallel encoding, else `passes[0]` on
+     * every rank. Builds, runs and reads back; the rows land in each part's item. */
+    int  encode_round(const std::vector<std::vector<BatchBuilder::EncoderPart>>& passes,
+                      bool audio);
     int32_t enc_step_ = 0;
     void drain_completed();
     /* Terminal ids drain_completed() took, reused so steady state allocates nothing. */

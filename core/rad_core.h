@@ -1060,6 +1060,11 @@ struct Config {
      * when the container carries a vision tower and 0 when it does not. 0 serves text only and
      * keeps a tower the container carries off the card. */
     int64_t mm_max_patches = -1;
+    /* --mm-encode-passes: the most encoder passes the engine runs between two steps. 0 runs every
+     * pass the waiting requests need before the next step (the default); N bounds the stall a
+     * burst of media puts on every running stream to N passes, at a step of the media request's
+     * TTFT for every N passes past the first (engine_mm.cpp). */
+    int64_t mm_encode_passes = 0;
     /* An image generator's bounds (RadBuildCtx::gen_max_pixels, gen_max_refs): the largest image it
      * makes, in pixels, and the reference pictures a request. 0: the model's own. A smaller image
      * shrinks the buffers the generator sizes for it, the activation arena with them. */

@@ -1366,11 +1366,18 @@ declares at most two encoders: one for images and video, one for audio.
 **Encoding happens between steps, never inside one** (`core/engine_mm.cpp`). The scheduler holds a
 request back until its items are encoded (`Scheduler::media_ready`). The engine packs whole
 segments (a picture, or a video's temporal group) into passes, every rank running the whole tower,
-and reads the rows back into host memory. The batch builder copies them in with the chunk that
-reaches them (`RadBatch::mm_rows` / `mm_embd`). Rank 0 gets the rows and every other rank zeros,
-and the plugin writes them over the token embeddings before the vocab-sharded embedding's
-reduction, so the sum counts each once. The placeholders stay the model's own pad ids, which a
-hashed n-gram embedding (Flash-Next's PLE) reads like any other token.
+and reads rank 0's rows back into host memory through the pinned staging a step's rows go out by.
+The batch builder copies them in with the chunk that reaches them (`RadBatch::mm_rows` /
+`mm_embd`). Rank 0 gets the rows and every other rank zeros, and the plugin writes them over the
+token embeddings before the vocab-sharded embedding's reduction, so the sum counts each once. The
+placeholders stay the model's own pad ids, which a hashed n-gram embedding (Flash-Next's PLE) reads
+like any other token. By default every queued pass runs before the next step; `--mm-encode-passes N`
+runs a step after every N, trading a step of the media request's TTFT for every N passes against a
+stall of N passes, not the whole burst, on every running stream; under a budget the audio and
+vision encoders take turns at going first, so one kind cannot hold the other back for as long as it
+lasts. `RADIANCE_MM_DATA_PARALLEL=1` gives each rank a pass of its own instead of the same one
+(opt-in: no rank's tower output but rank 0's had been read before), and
+`RADIANCE_MM_PAGEABLE_READBACK=1` reads a pass's rows without the pinned staging, as before it.
 
 **Positions are M-RoPE** on the Qwen family. `RadBatch::rope_pos` carries a pass's [3, T]
 (t, h, w) planes: the image grid at the run's base, the next text at base + max(rows), each video

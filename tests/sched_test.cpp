@@ -2166,6 +2166,453 @@ TEST(a_request_waiting_on_its_encoder_lets_the_queue_past_it) {
     CHECK_EQ(f.sch.metrics().admitted, 3);
 }
 
+/* ================================================================== encoder passes */
+namespace {
+
+/* A request of `n` prompt tokens whose media items sit at [tok, tok + len) of it, none encoded:
+ * each item's expansion is that long (what tells admission whether a prefix hit covers it). The
+ * items carry no rotary runs, so the builder reads none of their rows. */
+uint64_t submit_media(Fixture& f, int n, const std::vector<std::pair<int32_t, int32_t>>& at,
+                      std::vector<std::shared_ptr<mm::Item>>* items) {
+    auto r = f.request(n, 8);
+    r->media = std::make_shared<mm::PromptMedia>();
+    items->clear();
+    for (size_t i = 0; i < at.size(); ++i) {
+        auto it = std::make_shared<mm::Item>();
+        it->expand.assign((size_t)at[i].second, 7);
+        it->key_hi = 0x1000 + i;
+        r->media->items.push_back(mm::Placed{ it, at[i].first });
+        items->push_back(it);
+    }
+    return f.add(std::move(r));
+}
+
+/* An item of `n` segments of `p` patches each (a 1 x p grid), patch_dim 4. */
+std::shared_ptr<mm::Item> segmented(int32_t n, int32_t p) {
+    auto it = std::make_shared<mm::Item>();
+    it->n_seg = n;
+    it->grid_h = 1;
+    it->grid_w = p;
+    it->rows_h = 1;
+    it->rows_w = p;
+    it->seg_rows = p;
+    it->n_patch = (int64_t)n * p;
+    it->patch_dim = 4;
+    it->pixels.assign((size_t)(it->n_patch * 4), 1);
+    return it;
+}
+
+RadEncoderDecl pass_decl(int64_t max_patches, bool one_grid = false) {
+    RadEncoderDecl e{};
+    e.modalities = RAD_MM_IMAGE;
+    e.patch_dim = 4;
+    e.merge = 1;
+    e.n_embd = 4;
+    e.max_patches = max_patches;
+    e.one_grid = one_grid ? 1 : 0;
+    return e;
+}
+
+/* The passes planned over `items`, at most `max_passes` (0: all), each part as `i:seg0+n_seg` with
+ * `i` its item's index in `names` (default `items`). */
+std::string passes_of(std::vector<mm::Item*> items, const RadEncoderDecl& e, int max_passes = 0,
+                      const std::vector<mm::Item*>* names = nullptr) {
+    if (!names) names = &items;
+    std::string out;
+    size_t at = 0;
+    int32_t grid = 0;
+    std::vector<BatchBuilder::EncoderPart> parts;
+    for (int n = 0; max_passes <= 0 || n < max_passes; ++n) {
+        if (BatchBuilder::plan_encoder_pass(items, &at, &grid, e, &parts) < 0) return "error";
+        if (parts.empty()) break;
+        out += "[";
+        for (const auto& p : parts)
+            for (size_t i = 0; i < names->size(); ++i)
+                if (p.item == (*names)[i])
+                    out += fmt("%zu:%d+%d ", i, (int)p.seg0, (int)p.n_seg);
+        out += "]";
+    }
+    return out;
+}
+
+/* A call's rounds as text: each round is its encoder's letter (V picture, A audio) and its passes
+ * "[i:seg0+n_seg ...]", `i` the item's index in `names`; rounds are told apart by "|". */
+std::string call_of(const std::vector<BatchBuilder::EncoderRound>& rounds,
+                    const std::vector<mm::Item*>& names) {
+    std::string out;
+    for (size_t r = 0; r < rounds.size(); ++r) {
+        out += (r ? "|" : "");
+        out += rounds[r].audio ? "A" : "V";
+        for (const auto& parts : rounds[r].passes) {
+            out += "[";
+            for (const auto& p : parts)
+                for (size_t i = 0; i < names.size(); ++i)
+                    if (p.item == names[i]) out += fmt("%zu:%d+%d ", i, (int)p.seg0, (int)p.n_seg);
+            out += "]";
+        }
+    }
+    return out;
+}
+
+/* A scheduler over two host ranks with an image encoder of passes of up to 128 patches declared:
+ * what data-parallel encoding needs (the switch is read at init). */
+int init_two_ranks(Fixture& f) {
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/64);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 128;
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog });
+    rio.push_back({ 1, nullptr, &f.prog });
+    return f.sch.init(f.prog, f.cfg, &f.kv, &f.pc, rio);
+}
+
+}  /* namespace */
+
+/* What a pass budget leaves goes back ahead of what was queued since, in its own order. */
+TEST(items_given_back_to_the_encoder_queue_go_ahead_of_later_ones) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::vector<std::shared_ptr<mm::Item>> i1, i2, i3;
+    REQUIRE(submit_media(f, 160, { { 0, 32 } }, &i1) != 0);
+    REQUIRE(submit_media(f, 160, { { 0, 32 } }, &i2) != 0);
+    CHECK(f.sch.step() == nullptr);
+    std::vector<std::shared_ptr<mm::Item>> q;
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), (size_t)2);
+    CHECK(q[0] == i1[0]);
+    CHECK(q[1] == i2[0]);
+    REQUIRE(submit_media(f, 160, { { 0, 32 } }, &i3) != 0);
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    std::vector<std::shared_ptr<mm::Item>> back = { q[1] };
+    f.sch.return_encodes(&back);
+    CHECK(back.empty());
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), (size_t)2);
+    CHECK(q[0] == i2[0]);
+    CHECK(q[1] == i3[0]);
+    /* Queued once each: the steps above asked for i2 and i3 again and queued neither twice. */
+    CHECK(!f.sch.encodes_pending());
+}
+
+/* Whole segments in queue order, as many as a pass holds; an item split by a full pass goes on
+ * where it stopped, and a pass budget that plans one pass a call gets the same passes from the
+ * items' cursors. A zero-segment item takes no part and does not end the packing behind it. */
+TEST(encoder_passes_pack_whole_segments_in_queue_order) {
+    auto a = segmented(3, 40), z = segmented(0, 40), b = segmented(2, 40), c = segmented(1, 100);
+    const RadEncoderDecl e = pass_decl(100);
+    const std::vector<mm::Item*> all = { a.get(), z.get(), b.get(), c.get() };
+    const std::string whole = passes_of(all, e);
+    CHECK_EQ(whole, std::string("[0:0+2 ][0:2+1 2:0+1 ][2:1+1 ][3:0+1 ]"));
+    /* One pass a call, each call over what the last left (run_encodes under --mm-encode-passes
+     * 1): the same passes. */
+    for (auto* it : all) it->enc_next = 0;
+    std::string one_at_a_time;
+    for (int k = 0; k < 8; ++k) {
+        std::vector<mm::Item*> left;
+        for (auto* it : all)
+            if (it->enc_next < it->n_seg) left.push_back(it);
+        if (left.empty()) break;
+        one_at_a_time += passes_of(left, e, 1, &all);
+    }
+    CHECK_EQ(one_at_a_time, whole);
+    CHECK_EQ(a->enc_next, 3);
+    CHECK_EQ(b->enc_next, 2);
+    CHECK_EQ(c->enc_next, 1);
+    /* A segment no pass can hold is refused by name, not split. */
+    auto big = segmented(1, 120);
+    CHECK_EQ(passes_of({ big.get() }, e), std::string("error"));
+}
+
+/* RadEncoderDecl::one_grid: a pass is one geometry, and a view separator joins the pass of the
+ * view before it. A pass that opens with a separator (the pass before it was full) compares the
+ * next view with the grid before the separator, so a view of another grid starts a pass of its
+ * own and leaves the separator alone in its pass, as the packing always did. */
+TEST(a_one_grid_pass_keeps_its_geometry_across_a_separator) {
+    auto it = std::make_shared<mm::Item>();
+    it->patch_dim = 4;
+    it->grid_h = 4;
+    it->rows_h = 4;
+    it->segments = { { 4, 10, 0, false }, { 4, 10, 40, false }, { 1, 2, 80, true },
+                     { 8, 5, 82, false } };
+    it->n_seg = 4;
+    it->n_patch = 122;
+    it->pixels.assign((size_t)(it->n_patch * 4), 1);
+    const RadEncoderDecl e = pass_decl(80, /*one_grid=*/true);
+    CHECK_EQ(passes_of({ it.get() }, e), std::string("[0:0+2 ][0:2+1 ][0:3+1 ]"));
+    it->enc_next = 0;
+    const RadEncoderDecl roomy = pass_decl(200, /*one_grid=*/true);
+    CHECK_EQ(passes_of({ it.get() }, roomy), std::string("[0:0+3 ][0:3+1 ]"));
+}
+
+/* Under a pass budget the two encoders take turns at going first, so a steady stream of pictures
+ * cannot hold back the audio clip queued behind them for as long as it lasts, which the
+ * vision-first order did. Without a budget it is vision first and every pass is planned, as it
+ * always was; each encoder's passes are in queue order either way. */
+TEST(a_budgeted_encoder_call_starts_with_the_encoder_that_went_second_last_time) {
+    auto v = segmented(3, 100), a = segmented(1, 100);
+    a->kind = mm::Kind::Audio;
+    const RadEncoderDecl vis = pass_decl(100);
+    RadEncoderDecl aud = pass_decl(100);
+    aud.modalities = RAD_MM_AUDIO;
+    const std::vector<mm::Item*> all = { v.get(), a.get() };
+    std::vector<BatchBuilder::EncoderRound> rounds;
+
+    BatchBuilder::EncoderCall carry;
+    CHECK_OK(BatchBuilder::plan_encoder_call(all, vis, aud, 0, 1, &carry, &rounds));
+    CHECK_EQ(call_of(rounds, all), std::string("V[0:0+1 ]|V[0:1+1 ]|V[0:2+1 ]|A[1:0+1 ]"));
+    CHECK_EQ(carry.first, 0);
+
+    v->enc_next = a->enc_next = 0;
+    std::string calls;
+    for (int k = 0; k < 6; ++k) {
+        std::vector<mm::Item*> left;
+        for (auto* it : all)
+            if (it->enc_next < it->n_seg) left.push_back(it);
+        if (left.empty()) break;
+        CHECK_OK(BatchBuilder::plan_encoder_call(left, vis, aud, 1, 1, &carry, &rounds));
+        calls += call_of(rounds, all) + " ";
+    }
+    CHECK_EQ(calls, std::string("V[0:0+1 ] A[1:0+1 ] V[0:1+1 ] V[0:2+1 ] "));
+    CHECK_EQ(carry.first, 0);                     /* a call that leaves nothing starts over */
+
+    /* Rounds are up to `width` passes of one encoder, and the budget counts passes. */
+    v->enc_next = a->enc_next = 0;
+    CHECK_OK(BatchBuilder::plan_encoder_call(all, vis, aud, 3, 2, &carry, &rounds));
+    CHECK_EQ(call_of(rounds, all), std::string("V[0:0+1 ][0:1+1 ]|V[0:2+1 ]"));
+    CHECK_OK(BatchBuilder::plan_encoder_call({ a.get() }, vis, aud, 3, 2, &carry, &rounds));
+    CHECK_EQ(call_of(rounds, all), std::string("A[1:0+1 ]"));
+
+    /* An item for an encoder the program lacks is refused by name. */
+    RadEncoderDecl none{};
+    v->enc_next = a->enc_next = 0;
+    CHECK_EQ(BatchBuilder::plan_encoder_call({ a.get() }, vis, none, 0, 1, &carry, &rounds),
+             (int)RAD_E_STATE);
+}
+
+/* A call cut short by the budget picks the pass geometry up where the last left it, so the passes
+ * a budgeted run cuts are the unbudgeted run's: the item below has a view separator spilled out of
+ * a full pass, and the view after it, of another grid, starts a pass of its own. A call that began
+ * with no geometry would put the separator and that view in one pass. */
+TEST(a_one_grid_pass_split_by_the_budget_is_cut_as_a_whole_call_cuts_it) {
+    auto it = std::make_shared<mm::Item>();
+    it->patch_dim = 4;
+    it->grid_h = 4;
+    it->rows_h = 4;
+    it->segments = { { 4, 10, 0, false }, { 4, 10, 40, false }, { 1, 2, 80, true },
+                     { 8, 5, 82, false } };
+    it->n_seg = 4;
+    it->n_patch = 122;
+    it->pixels.assign((size_t)(it->n_patch * 4), 1);
+    const RadEncoderDecl e = pass_decl(80, /*one_grid=*/true);
+    const RadEncoderDecl none{};
+    const std::vector<mm::Item*> all = { it.get() };
+    std::vector<BatchBuilder::EncoderRound> rounds;
+
+    BatchBuilder::EncoderCall carry;
+    CHECK_OK(BatchBuilder::plan_encoder_call(all, e, none, 0, 1, &carry, &rounds));
+    CHECK_EQ(call_of(rounds, all), std::string("V[0:0+2 ]|V[0:2+1 ]|V[0:3+1 ]"));
+
+    it->enc_next = 0;
+    carry = BatchBuilder::EncoderCall{};
+    std::string calls;
+    for (int k = 0; k < 4 && it->enc_next < it->n_seg; ++k) {
+        CHECK_OK(BatchBuilder::plan_encoder_call(all, e, none, 1, 1, &carry, &rounds));
+        calls += call_of(rounds, all) + " ";
+    }
+    CHECK_EQ(calls, std::string("V[0:0+2 ] V[0:2+1 ] V[0:3+1 ] "));
+
+    /* What the carried geometry prevents: the second call alone, with none. */
+    it->enc_next = 2;
+    BatchBuilder::EncoderCall fresh;
+    CHECK_OK(BatchBuilder::plan_encoder_call(all, e, none, 1, 1, &fresh, &rounds));
+    CHECK_EQ(call_of(rounds, all), std::string("V[0:2+2 ]"));
+}
+
+/* An encoder pass's rows come back through a step's pinned staging, two halves of it in turn,
+ * scattered over the items' rows in order whatever the chunk and span boundaries. With 64 tokens
+ * of 4-element rows the staging is 512 bytes: 256-byte chunks against spans of 300, 0 and 500. */
+TEST(encoder_rows_are_read_back_through_the_staging_in_chunks) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/64);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 128;
+    CHECK_OK(f.start());
+    std::vector<uint8_t> src(800);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)(i * 7 + 3);
+    std::vector<uint8_t> x(300, 0), y(1, 0xee), z(500, 0);
+    const BatchBuilder::RowSpan spans[] = { { x.data(), 300 }, { y.data(), 0 }, { z.data(), 500 } };
+    CHECK_OK(f.sch.read_encoder_rows(0, src.data(), spans, 3));
+    CHECK(std::equal(x.begin(), x.end(), src.begin()));
+    CHECK(std::equal(z.begin(), z.end(), src.begin() + 300));
+    CHECK_EQ((int)y[0], 0xee);
+    CHECK_EQ(f.sch.read_encoder_rows(1, src.data(), spans, 3), (int)RAD_E_STATE);
+}
+
+/* RADIANCE_MM_DATA_PARALLEL turns data-parallel encoding on for a clear yes only. It is a switch
+ * for a path no card has validated: "off", "false" or "no" must not read as on (a bare "is it set
+ * and not 0" does), and a value that is neither is left off with a warning that names it. */
+TEST(the_data_parallel_switch_is_on_for_a_clear_yes_only) {
+    const struct { const char* value; int ranks; } cases[] = {
+        { "1", 2 }, { "on", 2 }, { "true", 2 }, { "YES", 2 },
+        { "0", 1 }, { "off", 1 }, { "False", 1 }, { "no", 1 }, { "", 1 }, { "banana", 1 } };
+    for (const auto& c : cases) {
+        setenv("RADIANCE_MM_DATA_PARALLEL", c.value, 1);
+        Fixture f;
+        int st = RAD_E_STATE;
+        const Log level = log_level();
+        log_set_level(Log::Warn);
+        const std::string err = stderr_of([&] { st = init_two_ranks(f); });
+        log_set_level(level);
+        unsetenv("RADIANCE_MM_DATA_PARALLEL");
+        REQUIRE_EQ(st, (int)RAD_OK);
+        if (f.sch.encoder_ranks() != c.ranks) fprintf(stderr, "    value '%s'\n", c.value);
+        CHECK_EQ(f.sch.encoder_ranks(), c.ranks);
+        CHECK_EQ(has(err, "RADIANCE_MM_DATA_PARALLEL=banana"), std::string(c.value) == "banana");
+    }
+    Fixture f;
+    REQUIRE_EQ(init_two_ranks(f), (int)RAD_OK);
+    CHECK_EQ(f.sch.encoder_ranks(), 1);
+}
+
+/* An item split over the passes of one round: each rank stages its own segments from its own
+ * buffers, and the rows each rank's pass makes (read from that rank's arena) land in place in the
+ * item's one buffer, whichever rank made them. Three segments of 40 patches at 80 a pass are the
+ * first two on rank 0 and the third on rank 1. */
+TEST(an_item_split_over_a_data_parallel_round_gets_its_rows_in_place) {
+    setenv("RADIANCE_MM_DATA_PARALLEL", "1", 1);
+    Fixture f;
+    const int st = init_two_ranks(f);
+    unsetenv("RADIANCE_MM_DATA_PARALLEL");
+    REQUIRE_EQ(st, (int)RAD_OK);
+    REQUIRE_EQ(f.sch.encoder_ranks(), 2);
+    auto a = segmented(3, 40);
+    for (size_t i = 0; i < a->pixels.size(); ++i) a->pixels[i] = (uint16_t)(100 + i);
+    RadEncoderDecl e = f.prog.encoder;
+    e.max_patches = 80;
+    std::vector<BatchBuilder::EncoderRound> rounds;
+    const std::vector<mm::Item*> all = { a.get() };
+    BatchBuilder::EncoderCall carry;
+    CHECK_OK(BatchBuilder::plan_encoder_call(all, e, RadEncoderDecl{}, 0, 2, &carry, &rounds));
+    REQUIRE_EQ(rounds.size(), (size_t)1);
+    REQUIRE_EQ(rounds[0].passes.size(), (size_t)2);
+    CHECK_EQ(call_of(rounds, all), std::string("V[0:0+2 ][0:2+1 ]"));
+
+    const RadBatch* r0 = f.sch.build_encoder_dp(rounds[0].passes, 3, e);
+    REQUIRE(r0 != nullptr);
+    const RadBatch* r1 = f.sch.batch_for(1);
+    REQUIRE(r1 != nullptr);
+    CHECK_EQ(r0->enc_n_patch, (int64_t)80);
+    CHECK_EQ(r1->enc_n_patch, (int64_t)40);
+    CHECK_EQ(r1->enc_n_seg, (int64_t)1);
+    const uint16_t* p0 = static_cast<const uint16_t*>(r0->enc_pixels);
+    const uint16_t* p1 = static_cast<const uint16_t*>(r1->enc_pixels);
+    CHECK_EQ((int)p0[0], 100);
+    CHECK_EQ((int)p1[0], 100 + 80 * 4);                  /* the third segment's first patch */
+    CHECK_EQ((int)p1[40 * 4 - 1], 100 + 120 * 4 - 1);
+
+    /* Each pass's output, as its rank's arena holds it, and where the rows go. */
+    std::vector<uint8_t> out0(640), out1(320);
+    for (size_t i = 0; i < out0.size(); ++i) out0[i] = (uint8_t)(i * 3 + 1);
+    for (size_t i = 0; i < out1.size(); ++i) out1[i] = (uint8_t)(i * 5 + 2);
+    std::vector<BatchBuilder::RowSpan> sp0, sp1;
+    BatchBuilder::row_spans(rounds[0].passes[0], 4, &sp0);
+    BatchBuilder::row_spans(rounds[0].passes[1], 4, &sp1);
+    REQUIRE(sp0.size() == 1u && sp1.size() == 1u);
+    REQUIRE(!a->embd.empty());
+    CHECK_EQ((int64_t)a->embd.size(), (int64_t)(120 * 4));
+    CHECK(sp0[0].ptr == a->embd.data());
+    CHECK_EQ(sp0[0].bytes, (int64_t)640);
+    CHECK(sp1[0].ptr == a->embd.data() + 80 * 4);
+    CHECK_EQ(sp1[0].bytes, (int64_t)320);
+    CHECK_OK(f.sch.read_encoder_rows(0, out0.data(), sp0.data(), 1));
+    CHECK_OK(f.sch.read_encoder_rows(1, out1.data(), sp1.data(), 1));
+    const uint8_t* rows = reinterpret_cast<const uint8_t*>(a->embd.data());
+    CHECK(std::equal(out0.begin(), out0.end(), rows));
+    CHECK(std::equal(out1.begin(), out1.end(), rows + 640));
+}
+
+/* RADIANCE_MM_PAGEABLE_READBACK copies a pass's rows straight into the destination, as before the
+ * pinned staging: the same rows, whatever the spans. */
+TEST(the_pageable_readback_gives_the_rows_the_staging_gives) {
+    setenv("RADIANCE_MM_PAGEABLE_READBACK", "1", 1);
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/64);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 128;
+    const int st = f.start();
+    unsetenv("RADIANCE_MM_PAGEABLE_READBACK");
+    REQUIRE_EQ(st, (int)RAD_OK);
+    std::vector<uint8_t> src(800);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)(i * 7 + 3);
+    std::vector<uint8_t> x(300, 0), y(1, 0xee), z(500, 0);
+    const BatchBuilder::RowSpan spans[] = { { x.data(), 300 }, { y.data(), 0 }, { z.data(), 500 } };
+    CHECK_OK(f.sch.read_encoder_rows(0, src.data(), spans, 3));
+    CHECK(std::equal(x.begin(), x.end(), src.begin()));
+    CHECK(std::equal(z.begin(), z.end(), src.begin() + 300));
+    CHECK_EQ((int)y[0], 0xee);
+    CHECK_EQ(f.sch.read_encoder_rows(1, src.data(), spans, 3), (int)RAD_E_STATE);
+}
+
+/* RADIANCE_MM_DATA_PARALLEL: pass r of a round runs on rank r alone, from that rank's own
+ * staging, and a rank past the round's passes gets an encoder batch with no patches, which the
+ * rank loop runs nothing for. Each rank's batch names its own pass's patches and segments. */
+TEST(data_parallel_encoder_passes_give_each_rank_its_own) {
+    setenv("RADIANCE_MM_DATA_PARALLEL", "1", 1);
+    Fixture f;
+    const int st = init_two_ranks(f);
+    unsetenv("RADIANCE_MM_DATA_PARALLEL");
+    REQUIRE_EQ(st, (int)RAD_OK);
+    REQUIRE_EQ(f.sch.encoder_ranks(), 2);
+
+    auto a = segmented(2, 40), b = segmented(1, 30);
+    for (size_t i = 0; i < a->pixels.size(); ++i) a->pixels[i] = (uint16_t)(1000 + i);
+    for (size_t i = 0; i < b->pixels.size(); ++i) b->pixels[i] = (uint16_t)(5000 + i);
+    const RadEncoderDecl e = f.prog.encoder;
+    std::vector<std::vector<BatchBuilder::EncoderPart>> round = {
+        { { a.get(), 0, 2 } }, { { b.get(), 0, 1 } } };
+    const RadBatch* r0 = f.sch.build_encoder_dp(round, 7, e);
+    REQUIRE(r0 != nullptr);
+    const RadBatch* r1 = f.sch.batch_for(1);
+    REQUIRE(r1 != nullptr);
+    CHECK_EQ(r0->enc_n_patch, (int64_t)80);
+    CHECK_EQ(r0->enc_n_seg, (int64_t)2);
+    CHECK_EQ(r0->step, 7);
+    CHECK_EQ(r1->enc_n_patch, (int64_t)30);
+    CHECK_EQ(r1->enc_n_seg, (int64_t)1);
+    CHECK_EQ(r1->step, 8);
+    CHECK(r0->enc_pixels != r1->enc_pixels);
+    const uint16_t* p0 = static_cast<const uint16_t*>(r0->enc_pixels);
+    const uint16_t* p1 = static_cast<const uint16_t*>(r1->enc_pixels);
+    CHECK_EQ((int)p0[0], 1000);
+    CHECK_EQ((int)p0[80 * 4 - 1], 1000 + 80 * 4 - 1);
+    CHECK_EQ((int)p1[0], 5000);
+    CHECK_EQ((int)p1[30 * 4 - 1], 5000 + 30 * 4 - 1);
+    CHECK_EQ(r1->enc_cu[1], 30);
+    CHECK_EQ(r1->enc_seg_w[0], 30);
+
+    /* One pass: rank 1 is told to run nothing. */
+    round.resize(1);
+    REQUIRE(f.sch.build_encoder_dp(round, 9, e) != nullptr);
+    r1 = f.sch.batch_for(1);
+    REQUIRE(r1 != nullptr);
+    CHECK_EQ(r1->enc, (int32_t)RAD_MM_IMAGE);
+    CHECK_EQ(r1->enc_n_patch, (int64_t)0);
+    /* More passes than ranks is refused rather than dropped. */
+    round = { { { a.get(), 0, 1 } }, { { a.get(), 1, 1 } }, { { b.get(), 0, 1 } } };
+    CHECK(f.sch.build_encoder_dp(round, 10, e) == nullptr);
+}
+
 /* ================================================================== preemption */
 TEST(preemption_takes_the_lowest_priority_victim_and_requeues_it_to_the_front) {
     Fixture f;
@@ -8159,7 +8606,7 @@ TEST(media_rows_are_staged_by_chunk_at_the_tokens_that_take_them) {
     item->n_seg = 1;
     item->seg_rows = 100;
     item->encoded = true;
-    item->embd.resize(100 * 4);
+    item->embd = mm::Rows::alloc(100 * 4);
     for (int r = 0; r < 100; ++r)
         for (int c = 0; c < 4; ++c) item->embd[(size_t)(r * 4 + c)] = (uint16_t)(r * 4 + c);
     auto req = f.request(200, 4);

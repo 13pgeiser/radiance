@@ -444,7 +444,10 @@ void Engine::rank_loop(int index) {
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
-            int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
+            /* An encoder round that gave this rank no pass (data-parallel encoding,
+             * BatchBuilder::build_encoder_dp) runs nothing on it. */
+            const bool no_pass = b->enc != 0 && b->enc_n_patch == 0;
+            int s = what == kIssueSampler || no_pass ? RAD_OK : r.ctx.run_step(b);
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);

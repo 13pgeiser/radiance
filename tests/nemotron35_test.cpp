@@ -462,7 +462,7 @@ std::vector<float> execute_multimodal(const Kernels& kernels, const json& test,
             auto item = processed(processor, vision["images"][p["image"].get<size_t>()]);
             const int32_t at = p["tok"];
             CHECK(std::equal(item->expand.begin(), item->expand.end(), tokens.begin() + at));
-            item->embd.resize((size_t)item->n_rows() * 16);
+            item->embd = rad::mm::Rows::alloc((int64_t)item->n_rows() * 16);
             item->encoded = true;
             for (auto& x : item->embd)
                 x = rad_f32_to_bf16(encoded.at(encoded_at++));

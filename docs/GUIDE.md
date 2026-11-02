@@ -2184,6 +2184,7 @@ by 0.002-0.003 nats.
 | `--trusted-proxy CIDR` | — | a network whose sockets may name the client behind them, via `X-Forwarded-For`, for the log; vouching changes attribution, never access; repeatable (§6.6) |
 | `--served-model-name NAME` | container's name | the model id `/v1/models` lists, the metrics carry and a response names when its request named none. A request may name any model; the loaded one serves it |
 | `--mm-max-patches N` | auto | patches one vision-encoder pass carries, and so the largest image (a patch is 16x16 pixels, 14x14 on GLM-5.3). `auto` is 16384 when the container carries a vision tower; 0 serves text only and keeps the tower off the card. A pass is not one tower invocation: inside it the tower batches at most 8 tiles per weight read, and the pass size may reduce that (4 tiles at the 64-pixel grid with the default 16384 patches); a picture contributes a separate pass per grid. See the concurrency notes for Unlimited-OCR (§5.18) |
+| `--mm-encode-passes N` | 0 | encoder passes run between two steps. 0 runs every pass the waiting requests need before the next step; N runs a step after every N, so a burst of pictures stalls running streams for N passes at a time instead of all of them, and costs a picture's request a decode step of TTFT for each further N passes (§5.18) |
 | `--override-chat-template PATH` | container's | a Jinja chat template file served in place of the container's. The reply format (reasoning markers, tool calls) is derived from it too, unless the architecture plugin declares one. An unreadable or empty file stops startup |
 | `--max-queued-requests N` | 8 × `--max-num-seqs` | requests admitted and unfinished at once; past it, 429 (the settings under a burst are below the table) |
 | `--http-threads N` | one per hardware thread, at least 4 | HTTP workers kept while idle |
@@ -3703,7 +3704,11 @@ an fp8 KV cache.
 **Concurrency and tuning.** Encoding is a stop-the-world step: while one encode pass runs no
 request decodes, and a picture's TTFT is the passes queued ahead of it plus its own. On the mixed
 697/1517-token ladder the measured TTFT p50 is 355 / 717 / 1449 / 2786 ms at 1 / 2 / 4 / 8
-concurrent pages — linear in the queued **pass count**, not in tokens.
+concurrent pages — linear in the queued **pass count**, not in tokens. By default every pass the
+waiting pages need runs before the next step, so a running stream waits out the whole burst;
+`--mm-encode-passes 1` runs a step after each pass instead, which bounds that wait to one pass and
+admits a page once its own passes are done, at a decode step of TTFT for each pass after a page's
+first. Total encoder work is the same.
 
 A picture contributes one pass per encoder geometry: its 40-pixel line segments first, then its
 64-pixel global view and separator. A pass carries at most `--mm-max-patches` patches, ends at a
@@ -4106,6 +4111,8 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `HF_TOKEN` | for `scripts/hfget.sh` and `--model <owner/name>` on a gated or private repo |
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
+| `RADIANCE_MM_DATA_PARALLEL` | `1` (or `on`, `true`, `yes`): with `--tp` above 1, the ranks run different encoder passes side by side, one a rank, each read back from its own card, instead of every rank running each pass: a burst of pictures or a long video encodes up to `--tp` times faster, a single pass no faster. It takes `--tp` - 1 more pinned copies of a pass's input staging. `--mm-encode-passes` still counts passes, so a round under it runs at most that many: give it `--tp` or more. Off by default: it changes which card computes a picture's rows, and is not yet validated on cards. Unset, `0`, `off`, `false` or `no`, nothing changes; any other value is warned about and ignored |
+| `RADIANCE_MM_PAGEABLE_READBACK` | `1`: an encoder pass's rows are copied from the card straight into the picture's memory, as they were before they came back through the pinned staging a step's encoder rows go out by (two halves read in turn, the host copying one out while the card fills the other). A way back should the staging misbehave on a card. Unset or `0`, the staging is used |
 
 **Host threads.** How the step loop and the rank threads wait and are scheduled
 (`core/util/hostthreads.h`). Each trades CPU time, power or another thread's latency for the

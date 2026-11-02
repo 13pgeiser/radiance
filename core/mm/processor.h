@@ -224,6 +224,35 @@ struct AudioConfig {
     static int64_t chunk_rows(int64_t frames);
 };
 
+/* An encoder's output for one item: [n_rows, n_embd] bf16. Written once, by the engine, before the
+ * item is marked encoded, and never written again, so a copy shares the buffer. Allocated without
+ * the zero-fill a std::vector would do: the readback writes every element, and zeroing 40 MiB of
+ * rows costs a few milliseconds a pass. */
+struct Rows {
+    std::shared_ptr<uint16_t[]> buf;
+    int64_t n = 0;                                /* elements */
+
+    /* new[] leaves a scalar array uninitialised. */
+    static Rows alloc(int64_t elems) {
+        Rows r;
+        if (elems > 0) {
+            r.buf = std::shared_ptr<uint16_t[]>(new uint16_t[(size_t)elems]);
+            r.n = elems;
+        }
+        return r;
+    }
+    uint16_t*       data()       { return buf.get(); }
+    const uint16_t* data() const { return buf.get(); }
+    size_t          size() const { return (size_t)n; }
+    bool            empty() const { return n == 0; }
+    uint16_t*       begin()       { return buf.get(); }
+    uint16_t*       end()         { return buf.get() + n; }
+    const uint16_t* begin() const { return buf.get(); }
+    const uint16_t* end() const   { return buf.get() + n; }
+    uint16_t&       operator[](size_t i)       { return buf[i]; }
+    const uint16_t& operator[](size_t i) const { return buf[i]; }
+};
+
 /* One media part after processing: its patches, its place in the prompt's token stream and, once
  * the encoder has run, its rows. Shared between the owning request and the engine thread that
  * encodes it; the engine writes `embd` once and nothing reads it before then. */
@@ -291,10 +320,13 @@ struct Item {
     uint64_t key_hi = 0, key_lo = 0;
 
     /* [n_rows, n_embd] bf16, written by the engine after the encoder pass. */
-    std::vector<uint16_t> embd;
+    Rows embd;
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;
+    /* The first segment no pass has encoded yet. Past 0 only while a pass budget
+     * (--mm-encode-passes) leaves the item part encoded between two steps. Step thread only. */
+    int32_t enc_next = 0;
 
     /* The (row, col, rows, cols) of each patch in its segment, for the encoder: component-major,
      * four planes of `count` entries, patches [first, first + count). */

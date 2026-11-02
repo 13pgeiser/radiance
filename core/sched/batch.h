@@ -162,6 +162,70 @@ public:
     const RadBatch* build_encoder(const std::vector<EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc);
 
+    /* Data-parallel encoding (RADIANCE_MM_DATA_PARALLEL=1 under tensor parallelism; off by
+     * default): pass r of `passes` runs on rank r alone, staged from that rank's own pinned
+     * buffers, and each rank's output rows are its own pass's. A rank past the last pass gets an
+     * encoder batch with no patches (RadBatch::enc set, enc_n_patch 0), for which it runs nothing.
+     * At most encoder_ranks() passes a round; step `step + r` names rank r's. */
+    const RadBatch* build_encoder_dp(const std::vector<std::vector<EncoderPart>>& passes, int step,
+                                     const RadEncoderDecl& enc);
+    /* How many passes one encoder round runs side by side: every rank's with data-parallel
+     * encoding, else one (every rank runs the same pass). */
+    int encoder_ranks() const { return dp_ ? (int)ranks_.size() : 1; }
+
+    /* The next encoder pass over `items`, in queue order: whole segments from each item's
+     * Item::enc_next on, as many as `enc.max_patches` holds, the pass ending where the segment
+     * geometry changes when the encoder declares one (RadEncoderDecl::one_grid). `*at` is the first
+     * item not wholly packed; it and the enc_next of every item the pass takes from advance past
+     * what the pass takes. `*grid` carries the geometry from one pass to the next; start it at 0.
+     * Empty when nothing is left. RAD_E_STATE names a segment no pass holds. */
+    static int plan_encoder_pass(const std::vector<mm::Item*>& items, size_t* at, int32_t* grid,
+                                 const RadEncoderDecl& enc, std::vector<EncoderPart>* out);
+
+    /* One encoder call's passes (Engine::run_encodes), in the order it runs them. A round is the
+     * passes that run at once: up to `width` (encoder_ranks()), one a rank. */
+    struct EncoderRound {
+        bool audio = false;                           /* the audio encoder's, else the vision's */
+        std::vector<std::vector<EncoderPart>> passes;
+    };
+    /* What a call hands the next while a pass budget leaves items behind, so that budgeted calls
+     * cut the passes one unbudgeted call would from the same queue: the geometry each encoder's
+     * last pass ended on (plan_encoder_pass), and which encoder's passes come first. Cleared by
+     * the call that leaves nothing. */
+    struct EncoderCall {
+        int32_t grid[2] = { 0, 0 };                   /* [0] vision, [1] audio */
+        int     first = 0;
+    };
+    /* Plans a call over `items` (queue order, both encoders): each encoder's items are packed with
+     * plan_encoder_pass into rounds of up to `width` passes, the vision encoder's first, then the
+     * audio's, until `budget` passes are planned (0: all of them). Under a budget the encoder that
+     * went second last time goes first, so a steady stream of one kind cannot hold the other's
+     * items back for as long as it lasts; the passes of each encoder stay in queue order. The
+     * enc_next of every item advances past what is planned. RAD_E_STATE names a segment no pass
+     * holds, or an item for an encoder the program lacks. */
+    static int plan_encoder_call(const std::vector<mm::Item*>& items, const RadEncoderDecl& vision,
+                                 const RadEncoderDecl& audio, int64_t budget, int64_t width,
+                                 EncoderCall* carry, std::vector<EncoderRound>* out);
+
+    /* Host memory for an encoder pass's rows: the pass's output is read into these in order. */
+    struct RowSpan {
+        void*   ptr = nullptr;
+        int64_t bytes = 0;
+    };
+    /* Where a pass's output rows go: one span a part, in pass order, in its item's buffer (made
+     * here, `n_embd` wide, if the item has none yet). A part's segments are consecutive rows of its
+     * item, so an item split over passes, or over the ranks of a round, fills in place. */
+    static void row_spans(const std::vector<EncoderPart>& parts, int64_t n_embd,
+                          std::vector<RowSpan>* out);
+    /* Read an encoder pass's output (`src`, in `rank`'s arena) into `dst`, behind the pass on that
+     * rank's stream. Through the pinned staging a step's encoder rows go out by (mm_host_), which
+     * is idle between steps, in chunks over its two halves: the host copies one half out while the
+     * card fills the other. A pageable copy would bounce through the stream's 8 MiB buffer with a
+     * stream drain a bounce and no overlap; RADIANCE_MM_PAGEABLE_READBACK=1 copies that way
+     * again, straight into `dst`, should the staging ever be in doubt on a card. Between steps
+     * only; returns with the rows in `dst`. */
+    int read_encoder_rows(int rank, const void* src, const RowSpan* dst, int n_dst);
+
 private:
     struct Group {
         rad_kvgroup g = 0;
@@ -354,7 +418,8 @@ private:
     RadEvent               mm_ev_ = nullptr;
     bool                   mm_ev_live_ = false;
     /* Encoder inputs: patches, their coordinates and segment boundaries, sized for the largest
-     * declared pass (encoder passes run one at a time and share it). One copy per rank. */
+     * declared pass (encoder passes run one at a time and share it). One device copy per rank;
+     * the pinned host side is one, which every rank's upload reads. */
     int64_t                enc_patches_ = 0, enc_pix_elems_ = 0, enc_segs_ = 0;
     std::vector<void*>     enc_pix_dev_, enc_coord_dev_, enc_cu_dev_;
     uint16_t*              enc_pix_host_ = nullptr;
@@ -364,11 +429,39 @@ private:
     /* The pass's per-segment grid, host side (RadBatch::enc_seg_h/w). Filled by build_encoder and
      * valid until the next build, like the staged coordinates. */
     std::vector<int32_t>   enc_seg_h_host_, enc_seg_w_host_;
+    /* Data-parallel encoding (build_encoder_dp): ranks 1.. stage their own passes, so each has
+     * pinned inputs and a segment table of its own; rank 0 uses the ones above. Allocated only
+     * when it is on, at (pix + crd + cu) of pinned memory a rank. */
+    bool                   dp_ = false;
+    std::vector<uint16_t*> dp_pix_host_;
+    std::vector<int32_t*>  dp_coord_host_, dp_cu_host_;
+    std::vector<std::vector<int32_t>> dp_seg_h_, dp_seg_w_;
+    /* read_encoder_rows: one event a half of mm_host_. System scope, since the host reads what
+     * the card wrote on their strength. */
+    RadEvent               rb_ev_[2] = { nullptr, nullptr };
+    int64_t                mm_bytes_ = 0;     /* mm_host_'s size */
+    bool                   rb_pageable_ = false;   /* RADIANCE_MM_PAGEABLE_READBACK */
     int64_t                last_n_tok_ = 0;
     struct MediaBytes { int64_t mm = 0, pix = 0, crd = 0, cu = 0; };
     MediaBytes media_bytes();   /* the four per-rank device regions alloc_media reserves */
     int  alloc_media();
     void free_media();
+    /* One encoder pass's staging: patches, coordinates and segment boundaries into the host
+     * buffers named here, and the pass's sizes. */
+    struct EncStage {
+        uint16_t*             pix = nullptr;
+        int32_t*              coord = nullptr;
+        int32_t*              cu = nullptr;
+        std::vector<int32_t>* seg_h = nullptr;
+        std::vector<int32_t>* seg_w = nullptr;
+        int64_t               n_patch = 0, n_seg = 0, max_seg = 0;
+    };
+    int  stage_encoder(const std::vector<EncoderPart>& parts, const RadEncoderDecl& enc,
+                       EncStage* st);
+    int  upload_encoder(const EncStage& st, size_t rank, const RadEncoderDecl& enc);
+    /* Rank `rank`'s encoder batch, for `st`'s pass or, with `st` null, for none. */
+    void encoder_batch(Out& o, size_t rank, int step, const RadEncoderDecl& enc,
+                       const EncStage* st);
     /* Stage the encoder rows of one entry's media tokens, starting at row `n_rows`. Returns how
      * many it added, or negative on error. */
     int64_t stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift, int64_t n_rows,
