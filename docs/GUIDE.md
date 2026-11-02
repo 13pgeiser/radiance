@@ -1611,11 +1611,14 @@ By default a finished conversation's KV blocks stay in VRAM, held by the prefix 
 under pressure; an evicted prefix is re-prefilled next turn.
 
 With a host tier, a conversation is copied to host memory when its request finishes and keeps its
-VRAM copy. Its VRAM can then be given up at no cost, and is, as soon as something wants it (the
-expert slab's loan, or a request the pool cannot otherwise serve). A conversation that returns
-before that resumes from VRAM; one that returns after is restored from host memory and keeps its host
-copy, so its next turn copies only what that turn added. A full host tier drops its least recently
-used conversations. Nothing is written to a drive.
+VRAM copy. Its VRAM can then be given up at no cost, and is, as soon as something can use it: the
+expert slab's loan, or a request the pool cannot otherwise serve. The loan reaches down from the top
+of the pool only to the highest block still in use, so it takes the conversations above every block
+a running request holds, and only when they move it by at least a prefill chunk (the step it grows
+by); the rest stay in VRAM, where giving them up would lend the slab nothing. A conversation that
+returns before that resumes from VRAM; one that returns after is restored from host memory and
+keeps its host copy, so its next turn copies only what that turn added. A full host tier drops its
+least recently used conversations. Nothing is written to a drive.
 
 A request preempted for room (the pool cannot hold every running sequence's next step) publishes
 the part of its prompt it computed as it is preempted, like a finished turn; the request that

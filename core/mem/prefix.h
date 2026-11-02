@@ -380,9 +380,17 @@ public:
      * free nothing, so it is skipped. */
     int64_t trim_waited() const { return trim_waited_; }
     /* Give up every VRAM copy that costs nothing to drop: host copy landed and no running sequence
-     * reading it. Used when the memory has a better use (the expert slab's loan). Entries still
-     * shared are retried after a sequence frees blocks. Returns how many entries left VRAM. */
+     * reading it, wherever its blocks lie. Entries still shared are retried after a sequence
+     * frees blocks. Returns how many entries left VRAM. */
     int64_t drop_clean();
+    /* The same, but only what lets the expert slab's loan grow (Engine::tier_tick). A loan
+     * reaches down from the top of the carve to the highest held block plus the buffer, so an
+     * entry below a block that stays held frees nothing it can lend, and dropping it only costs
+     * its conversation a restore. So: the costless entries above every block that stays held,
+     * top down, until the loan could reach `ceiling` tokens (the slab's own ceiling), and none
+     * unless they would raise what the cache can lend to at least the loan plus `step` (the
+     * least the loan moves by). Returns how many entries left VRAM. */
+    int64_t drop_for_loan(int64_t ceiling, int64_t step);
     int64_t size() const { return (int64_t)map_.size(); }
     /* Entries holding blocks in the pool, as opposed to only a copy off the card. */
     int64_t resident() const { return (int64_t)lru_.size(); }
@@ -589,6 +597,10 @@ private:
     bool same_tokens(const Entry& e, const int32_t* src) const;
     /* Gives the entry's blocks in every group back to the KV manager. */
     void release_blocks(const Entry& e);
+    /* The owner index (owner_): the entry's blocks name it, or no longer do. Every path that gives
+     * an entry blocks (insert, rebind) or takes them (release_blocks) keeps it. */
+    void own(Entry& e);
+    void disown(const Entry& e);
     /* Takes the cache's reference on the blocks of entry `b` of a sequence's tables `bt` (one per
      * cached group) into `out`, entry_groups_ order; on a refusal releases exactly what it took
      * and returns false. */
@@ -637,6 +649,24 @@ private:
     mutable std::vector<char> off_;
     uint32_t    mark_epoch_ = 0;          /* Entry::mark */
     int64_t     trim_waited_ = 0;         /* trim_waited() */
+    /* The entry holding each block of cached group i (owner_[i][block]), null for a block the
+     * cache does not hold: drop_for_loan walks the pool from its top and needs whose each held
+     * block is. A pointer survives a rehash of map_; release_blocks clears it before an entry
+     * goes or leaves VRAM. */
+    std::vector<std::vector<Entry*>> owner_;
+    std::vector<Entry*> loan_drop_;       /* drop_for_loan's entries to drop, kept for capacity */
+    /* What drop_for_loan's last walk saw: a walk is a function of these and of the entries'
+     * states, which change only with a newly clean entry or one of these. `spares` folds each
+     * lendable group's spare_tokens_at its held top, which moves with the top and the buffer. */
+    struct LoanSeen {
+        uint64_t frees = 0, gone = 0, releases = 0;
+        int64_t  cur = -1, ceiling = -1, step = -1;
+        uint64_t spares = 0;
+        bool operator==(const LoanSeen&) const = default;
+    };
+    LoanSeen    loan_seen_;
+    uint64_t    departures_ = 0;          /* release_blocks calls: entries leaving VRAM */
+    uint64_t    releases_ = 0;            /* release() calls that let a hold go */
     /* Clean entries a sequence was still reading at drop_clean's last pass, and the pool's
      * sequence-free count then. They are rechecked only once that count moves. */
     std::vector<BlockHash> drop_wait_;

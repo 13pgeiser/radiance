@@ -1580,10 +1580,10 @@ void Engine::loan_tick(bool idle) {
     const auto lk = sched_.hold();
     Rank& lead = *ranks_[0];
 
-    /* tier_tick has already released every entry whose host copy landed, so `spare` counts
-     * finished conversations. The loan grows only in steps of at least a prefill chunk, so small
-     * fluctuations do not move the boundary; it shrinks at once, the cache regaining blocks as the
-     * slabs vacate them. */
+    /* tier_tick has already released the entries whose host copy landed and whose blocks the
+     * loan can reach, so `spare` counts finished conversations. The loan grows only in steps of
+     * at least a prefill chunk, so small fluctuations do not move the boundary; it shrinks at
+     * once, the cache regaining blocks as the slabs vacate them. */
     const int64_t cur   = lead.kv.loan_tokens();
     const int64_t spare = lead.kv.spare_tokens();
     const int64_t chunk = std::max<int64_t>(cfg_.max_tok, 1);
@@ -1754,14 +1754,18 @@ void Engine::tier_tick() {
 
     /* ---- what is not live leaves VRAM -------------------------------------------------------- */
     /* Release an entry once its host copy has landed, if the expert slab can use the blocks; a
-     * later turn restores it with a copy. Otherwise (no lending, or the loan already covers every
-     * slab slot) it stays in VRAM, and a request needing room takes it through trim. Snapshots
-     * are already in host memory. */
+     * later turn restores it with a copy. The slab can use them only while the loan is short of
+     * every slab slot, and then only the entries above every block that stays held, enough to
+     * move the loan by at least the step loan_tick moves it by (PrefixCache::drop_for_loan). An
+     * entry below a block a sequence holds stays in VRAM: dropping it would lend nothing and cost
+     * its conversation a restore. What stays, a request needing room takes through trim.
+     * Snapshots are already in host memory. */
     if (lending_) {
         int64_t ceiling = 0;
         for (auto& r : ranks_) ceiling = std::max(ceiling, r->mover.loan_ceiling(Mover::kLendKV));
         const auto lk = sched_.hold();
-        if (lead.kv.loan_tokens() < ceiling) (void)lead.prefix.drop_clean();
+        if (lead.kv.loan_tokens() < ceiling)
+            (void)lead.prefix.drop_for_loan(ceiling, std::max<int64_t>(cfg_.max_tok, 1));
     }
 
     /* ---- capacity ---------------------------------------------------------------------------- */

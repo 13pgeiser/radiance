@@ -5356,6 +5356,173 @@ TEST(an_eviction_that_can_free_nothing_leaves_the_cache_as_it_was) {
     CHECK_EQ(f.pc.expire(between + ttl, ttl), 40);
 }
 
+/* ================================================================== drops for the loan
+ *
+ * The expert slab borrows the pool from its top down to the highest block anything holds plus
+ * the cache's buffer (KVManager::spare_tokens). A clean entry is worth giving up for the loan only
+ * when it sits above every block that stays held: anywhere else its drop lends nothing and costs
+ * its conversation a restore. These build on a 256-token step, so the buffer is sixteen blocks of
+ * a pool of a few hundred, and blocks go out lowest first, so each publish lands above the last.
+ */
+static int build_lender(TierFixture& x) {
+    x.f.cfg.max_tok = 256;
+    return x.build();
+}
+static int64_t all_tokens(const TierFixture& x) { return x.f.kv.total_blocks(G_FULL) * 16; }
+
+/* A conversation below a running sequence's blocks keeps its VRAM: drop_clean gave it up, though
+ * the loan stops at the sequence's top block either way. Once the sequence lets go it is the top
+ * itself, and goes. */
+TEST(a_clean_entry_below_a_running_sequence_keeps_its_vram_from_the_loan) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    const auto a = tok_run(7600, 336);
+    publish(x.f, 1, a, 320);                        /* entries on blocks 0..19 */
+    x.f.kv.free_sequence(1);
+    CHECK_OK(x.f.kv.add_sequence(2));
+    CHECK_OK(x.f.kv.ensure(2, 320));                /* running, on the twenty blocks above */
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 0);
+    CHECK_EQ(x.f.pc.resident(), 20ll);
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 320);
+    x.f.kv.free_sequence(2);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 20);
+    CHECK_EQ(x.f.pc.resident(), 0ll);
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 0ll);
+    CHECK_EQ(x.f.pc.restorable_from(a, {}).size(), 20u);
+    CHECK_EQ(x.f.pc.stats().evictions, 0ll);
+}
+
+/* With every held block a clean entry's, the loan takes them from the top down and stops once
+ * what it passed lets it reach its ceiling: the newer conversation goes, the older one stays. */
+TEST(the_loan_takes_clean_entries_from_the_top_down_to_its_ceiling) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    const auto a = tok_run(7600, 336), b = tok_run(9600, 336);
+    publish(x.f, 1, a, 320);                        /* blocks 0..19 */
+    x.f.kv.free_sequence(1);
+    publish(x.f, 2, b, 320);                        /* blocks 20..39 */
+    x.f.kv.free_sequence(2);
+    copy_now(x.t);
+    /* The slab's ceiling is what the cache can lend with b's blocks free and a's held. */
+    const int64_t ceiling = x.f.kv.spare_tokens_at(G_FULL, 20);
+    CHECK(ceiling > x.f.kv.spare_tokens_at(G_FULL, 40));
+    CHECK_EQ(x.f.pc.drop_for_loan(ceiling, 16), 20);
+    CHECK_EQ(x.f.kv.held_top_blocks(G_FULL), 20ll);
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 320);
+    CHECK_EQ(x.f.pc.restorable_from(b, {}).size(), 20u);
+    CHECK_EQ(x.f.pc.drop_for_loan(ceiling, 16), 0);     /* the ceiling is in reach */
+    CHECK_EQ(x.f.pc.resident(), 20ll);
+}
+
+/* The loan moves in steps (Engine::loan_tick), so entries whose drop would raise what the cache
+ * can lend to less than the loan plus a step stay: the slab would get nothing for their
+ * restores. */
+TEST(the_loan_drops_no_entry_that_would_not_move_it_by_a_step) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    publish(x.f, 1, tok_run(7600, 336), 320);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    const int64_t now = x.f.kv.spare_tokens_at(G_FULL, x.f.kv.held_top_blocks(G_FULL));
+    CHECK_OK(x.f.kv.set_loan(now));                 /* the loan where loan_tick left it */
+    CHECK_EQ(x.f.kv.spare_tokens_at(G_FULL, 0), now + 320);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 321), 0);
+    CHECK_EQ(x.f.pc.resident(), 20ll);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 320), 20);
+    CHECK_EQ(x.f.pc.resident(), 0ll);
+}
+
+/* An entry whose copy is still on its way holds the top as a sequence would, and the clean one
+ * below waits with it; its landing is the cue to look again. */
+TEST(the_loan_waits_for_a_copy_on_the_way_above_a_clean_entry) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    publish(x.f, 1, tok_run(7600, 336), 320);       /* clean, below */
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    publish(x.f, 2, tok_run(9600, 336), 320);       /* above it, its copy not yet made */
+    x.f.kv.free_sequence(2);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 0);
+    CHECK_EQ(x.f.pc.resident(), 40ll);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 40);
+}
+
+/* A chain a waiting request holds (restored for an admission that was then refused) and one a
+ * running sequence reads are in use: the walk stops at them, and goes on once they are let go. */
+TEST(the_loan_leaves_a_held_or_shared_chain_where_it_is) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    const auto a = tok_run(7600, 336);
+    publish(x.f, 1, a, 320);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    x.f.pc.hold(9, a, {});
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 0);
+    x.f.pc.release(9);
+    std::vector<std::vector<int32_t>> found;
+    REQUIRE(x.f.pc.lookup(a, {}, &found).n_attn_tokens == 320);
+    CHECK_OK(x.f.kv.add_sequence(3));
+    CHECK_OK(x.f.kv.adopt(3, G_FULL, found[0], 320));
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 0);
+    x.f.kv.free_sequence(3);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 20);
+}
+
+/* The blocks the cache keeps in hand over its top (the buffer) grow with a large admission's
+ * shortfall and shrink again at each loan tick. A walk that found too little under the large
+ * buffer to move the loan looks again as it shrinks, though nothing else moved. */
+TEST(the_loan_looks_again_as_its_buffer_shrinks) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    publish(x.f, 1, tok_run(7600, 336), 320);       /* entries on blocks 0..19 */
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_OK(x.f.kv.set_loan(x.f.kv.spare_tokens_at(G_FULL, 20)));
+    /* Sixty-four blocks against sixteen below the mark: the loan comes back and the buffer is
+     * the 48-block shortfall, not the 16-block step, until it decays. */
+    CHECK_OK(x.f.kv.add_sequence(2));
+    CHECK_OK(x.f.kv.ensure(2, 64 * 16));
+    x.f.kv.free_sequence(2);
+    const int64_t step = 100 * 16;
+    CHECK(x.f.kv.spare_tokens_at(G_FULL, 0) < x.f.kv.loan_tokens() + step);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), step), 0);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), step), 0);
+    for (int tick = 0; tick < 16; ++tick) (void)x.f.kv.spare_tokens();
+    CHECK(x.f.kv.spare_tokens_at(G_FULL, 0) >= x.f.kv.loan_tokens() + step);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), step), 20);
+}
+
+/* A conversation restored from the host is the cache's again at whatever blocks the restore took,
+ * and the walk finds it there: the owner index follows rebind as it follows a publish. */
+TEST(the_loan_finds_a_restored_entry_at_its_new_blocks) {
+    TierFixture x;
+    CHECK_OK(build_lender(x));
+    const auto a = tok_run(7600, 336);
+    publish(x.f, 1, a, 320);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 20);
+    /* Something else takes the bottom of the pool meanwhile, so the restore lands above it. */
+    CHECK_OK(x.f.kv.add_sequence(2));
+    CHECK_OK(x.f.kv.ensure(2, 64));
+    for (const BlockHash& k : x.f.pc.restorable_from(a, {})) {
+        TierJob j;
+        REQUIRE(x.t.plan_promote(k, &j));
+        int32_t blk = -1;
+        CHECK_OK(x.f.kv.reserve_block(G_FULL, &blk));
+        j.blocks = { blk };
+        j.started = true;
+        x.t.report(j, true, 2 * SEC);
+        CHECK_OK(x.f.pc.rebind(k, j.blocks));
+    }
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 320);
+    CHECK_EQ(x.f.pc.drop_for_loan(all_tokens(x), 16), 20);
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 4ll);           /* sequence 2's, below */
+    x.f.kv.free_sequence(2);
+}
+
 /* A waiting request's chain stays on the card. An admission refused after its restore gives the
  * hit back with clean entries; while held, the eager drop skips them until the request is gone, so
  * the next attempt finds them in place. */

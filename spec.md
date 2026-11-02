@@ -1131,8 +1131,9 @@ used every turn.
 A finished turn's prefix stays in the cache, which makes the next turn cheap; its blocks are dead
 weight once the session stops (`core/mem/kvtier.h`). A finished entry is copied to host memory at
 once and keeps its VRAM copy. Once the copy has landed, the VRAM is given up as soon as something
-wants it (the expert slab's loan, or a request the pool cannot otherwise serve). A restore keeps
-the host copy, so the next turn copies only what it added:
+can use it: the expert slab's loan, which reaches down from the pool's top only to the highest
+block still in use and so takes only the entries above it, or a request the pool cannot otherwise
+serve. A restore keeps the host copy, so the next turn copies only what it added:
 
     published --(copy)--> clean in VRAM --(memory wanted)--> host
 

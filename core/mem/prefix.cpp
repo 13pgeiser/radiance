@@ -212,6 +212,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     entry_groups_.clear();
     map_.clear(); lru_.clear();
     walk_.clear(); used_.clear(); tok_scratch_.clear(); off_.clear();
+    owner_.clear(); loan_drop_.clear(); loan_seen_ = LoanSeen{};
     trim_waited_ = 0;
     ck_by_prefix_.clear(); ck_by_session_.clear();
     /* set_policy() may override this afterwards. */
@@ -297,6 +298,8 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     }
 
     tok_scratch_.assign((size_t)block_size_, 0);
+    /* Sized by the first entry each group gets (own): a rank that only follows publishes none. */
+    owner_.assign(groups_.size(), {});
     enabled_ = true;
     report_ = fmt("prefix cache: %zu paged group(s) in %lld-token entries; checkpoints "
                   "every %lld tokens (%lld slots of %s a rank, pinned host memory), retention "
@@ -551,6 +554,7 @@ int PrefixCache::insert(uint64_t session, const ChainedSeq& s,
             if (!retain_entry(blocks, b, &mine)) return RAD_E_STATE;
             Entry& e = it->second;
             e.blocks = std::move(mine);
+            own(e);
             e.used_ns = now;
             lru_.push_back(h);
             e.lru = std::prev(lru_.end());
@@ -568,6 +572,7 @@ int PrefixCache::insert(uint64_t session, const ChainedSeq& s,
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
         walk_[(size_t)b] = &map_.emplace(h, std::move(e)).first->second;
+        own(*walk_[(size_t)b]);
         if (b > 0) {
             Entry& p = *walk_[(size_t)b - 1];
             if (p.n_children < 255) ++p.n_children;
@@ -717,8 +722,12 @@ int64_t PrefixCache::trim_for(const ChainedSeq& s, int64_t n_entries) {
 void PrefixCache::drop_offdevice(const BlockHash& key) {
     auto it = map_.find(key);
     if (it == map_.end()) return;
-    /* No release_block: the ids name blocks the pool has reassigned (see the declaration). */
-    if (it->second.in_lru) lru_.erase(it->second.lru);
+    /* No release_block: the ids name blocks the pool has reassigned (see the declaration). An
+     * entry still on the LRU would have them as its own, so the owner index lets go of them. */
+    if (it->second.in_lru) {
+        lru_.erase(it->second.lru);
+        disown(it->second);
+    }
     map_.erase(it);
     ++stats_.evictions;
     /* A snapshot under the same key stays: no lookup reaches it past the missing block, and
@@ -735,9 +744,11 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
      * refcount one with no sequence attached, and the cache's release path frees it from now on.
      * No extra retain. */
     Entry& e = it->second;
+    disown(e);
     e.blocks = blocks;
     for (size_t k = 0; k < entry_groups_.size(); ++k)
         kv_->cache_reserved_block(entry_groups_[k], blocks[k]);
+    own(e);
     if (!e.in_lru) {
         /* A restore is a use: a request is about to hit it. */
         e.used_ns = rad_mono_ns();
@@ -762,8 +773,32 @@ bool PrefixCache::same_tokens(const Entry& e, const int32_t* src) const {
 }
 
 void PrefixCache::release_blocks(const Entry& e) {
+    disown(e);
     for (size_t k = 0; k < entry_groups_.size() && k < e.blocks.size(); ++k)
         kv_->release_block(entry_groups_[k], e.blocks[k]);
+    ++departures_;
+}
+
+/* Entry::blocks runs over the cached groups in groups_ order, blocks_per_entry(i) of each. */
+void PrefixCache::own(Entry& e) {
+    for (size_t k = 0, i = 0; i < groups_.size() && i < owner_.size(); ++i) {
+        std::vector<Entry*>& own = owner_[i];
+        if (own.empty()) own.assign((size_t)std::max<int64_t>(kv_->total_blocks(groups_[i]), 0),
+                                    nullptr);
+        for (int32_t j = 0; j < per_[i]; ++j, ++k) {
+            const int32_t b = k < e.blocks.size() ? e.blocks[k] : -1;
+            if (b >= 0 && (size_t)b < own.size()) own[(size_t)b] = &e;
+        }
+    }
+}
+
+void PrefixCache::disown(const Entry& e) {
+    for (size_t k = 0, i = 0; i < groups_.size() && i < owner_.size(); ++i)
+        for (int32_t j = 0; j < per_[i]; ++j, ++k) {
+            const int32_t b = k < e.blocks.size() ? e.blocks[k] : -1;
+            if (b >= 0 && (size_t)b < owner_[i].size() && owner_[i][(size_t)b] == &e)
+                owner_[i][(size_t)b] = nullptr;
+        }
 }
 
 /* The KV manager counts, per group, the blocks the cache alone holds. Every resident entry holds
@@ -900,6 +935,96 @@ int64_t PrefixCache::drop_clean() {
     return n;
 }
 
+/* The loan reaches down from the top of the carve to the highest held block plus the buffer
+ * (KVManager::spare_tokens), so only entries above every block that stays held can widen it. The
+ * walk goes down from that block, one lendable group at a time: past free blocks, and past an
+ * entry's block when the entry can go at no cost; it stops at a block anything else holds (a
+ * sequence, a restore's reservation, an entry without a landed copy, held or shared), or once
+ * what it has passed would let the loan reach `ceiling`. It costs the blocks it passes, not the
+ * cache: a top held by a running sequence ends it at the first block.
+ *
+ * The loan grows only in steps of `step` (Engine::loan_tick), so entries that would raise what
+ * the cache can lend to less than loan + step stay: dropping them would give the slab nothing
+ * and their conversations a restore. Nothing is walked again until something that could move
+ * the answer has moved (LoanSeen). */
+int64_t PrefixCache::drop_for_loan(int64_t ceiling, int64_t step) {
+    if (!enabled_ || !tiers_ || !kv_) return 0;
+    /* Newly clean entries are a cue, not the candidates: where their blocks sit decides. */
+    drop_scratch_.clear();
+    tiers_->take_clean(&drop_scratch_);
+    /* No entry ever gets a host copy: none can go at no cost. */
+    if (!demotable_ || !tiers_->host_on()) return 0;
+    const int64_t cur = kv_->loan_tokens();
+    if (step < 1) step = 1;
+    /* Each lendable group's spare as it stands: its top moves with whatever holds blocks there,
+     * and its buffer with the shortfall that decays at every loan tick. */
+    auto now_seen = [&]() {
+        LoanSeen s{ kv_->seq_frees(), departures_, releases_, cur, ceiling, step, 0 };
+        for (size_t gi = 0; gi < kv_->plans().size(); ++gi) {
+            const int32_t g = (int32_t)gi;
+            if (kv_->lendable(g))
+                s.spares = s.spares * 0x9e3779b97f4a7c15ull +
+                           (uint64_t)kv_->spare_tokens_at(g, kv_->held_top_blocks(g));
+        }
+        return s;
+    };
+    const LoanSeen seen = now_seen();
+    if (drop_scratch_.empty() && seen == loan_seen_) return 0;
+    loan_seen_ = seen;
+
+    /* The spare the slab could use (the ceiling) and the least that moves the loan at all. */
+    const int64_t want = std::max(ceiling, cur + step);
+    const int64_t least = cur + step;
+    if (++mark_epoch_ == 0) {
+        for (auto& kv : map_) kv.second.mark = 0;
+        mark_epoch_ = 1;
+    }
+    const uint32_t mark = mark_epoch_;
+    loan_drop_.clear();
+    int64_t spare = INT64_MAX;
+    for (size_t gi = 0; gi < kv_->plans().size(); ++gi) {
+        const int32_t g = (int32_t)gi;
+        if (!kv_->lendable(g)) continue;
+        int64_t top = kv_->held_top_blocks(g);
+        const auto ci = std::find(groups_.begin(), groups_.end(), g);
+        if (ci != groups_.end()) {
+            const std::vector<Entry*>& own = owner_[(size_t)(ci - groups_.begin())];
+            for (int64_t b = top - 1;; --b) {
+                while (b >= 0 && kv_->block_refcount(g, (int32_t)b) == 0) --b;
+                if (b < 0) { top = 0; break; }
+                top = b + 1;
+                if (kv_->spare_tokens_at(g, top) >= want) break;
+                Entry* e = (size_t)b < own.size() ? own[(size_t)b] : nullptr;
+                if (!e || !e->in_lru) break;
+                if (e->mark == mark) continue;
+                const BlockHash& h = *e->lru;
+                if (held_.count(h) > 0 || shared_with_live(*e) || !tiers_->droppable(h)) break;
+                e->mark = mark;
+                loan_drop_.push_back(e);
+            }
+        }
+        spare = std::min(spare, kv_->spare_tokens_at(g, top));
+    }
+    if (loan_drop_.empty() || spare < least) {
+        loan_drop_.clear();
+        return 0;
+    }
+    for (Entry* e : loan_drop_) {
+        const BlockHash h = *e->lru;
+        release_blocks(*e);
+        lru_.erase(e->lru);
+        e->in_lru = false;
+        ++stats_.drops;
+        tiers_->drop_commit(h);
+    }
+    const int64_t n = (int64_t)loan_drop_.size();
+    loan_drop_.clear();
+    /* What was just let go is not a reason to walk again: from the top it left, a walk stops
+     * where this one did. */
+    loan_seen_ = now_seen();
+    return n;
+}
+
 /* The KV manager tracks how many cache-held blocks are at refcount one. One group only: the paged
  * groups share a token axis and an entry is blocks_per_entry() blocks in each, so summing groups
  * would multiply the answer. Off-device entries hold no blocks and count for nothing. */
@@ -917,6 +1042,7 @@ void PrefixCache::clear() {
     map_.clear();
     lru_.clear();
     drop_wait_.clear();
+    loan_drop_.clear();
 }
 
 std::vector<BlockHash> PrefixCache::lru_order() const {
@@ -1151,6 +1277,7 @@ void PrefixCache::release(uint64_t req) {
     }
     holds_.erase(it);
     released_ = true;
+    ++releases_;
 }
 
 /* ------------------------------------------------------------------ expiry */

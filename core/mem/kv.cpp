@@ -888,13 +888,22 @@ int64_t KVManager::spare_tokens() {
          * large admission does not pin its size of buffer for the life of the process. */
         if (i < short_peak_.size()) short_peak_[i] -= short_peak_[i] / 8;
         if (!lendable(plans_[i].index)) continue;
-        const KVGroupPlan& p = plans_[i];
-        int64_t keep = held_top(i) + buf_blocks(i);
-        if (keep > p.n_blocks) keep = p.n_blocks;
-        const int64_t t = (p.n_blocks - keep) * p.block_size;
+        const int64_t t = spare_tokens_at(plans_[i].index, held_top(i));
         if (spare < 0 || t < spare) spare = t;
     }
     return spare > 0 ? spare : 0;
+}
+
+int64_t KVManager::spare_tokens_at(int32_t g, int64_t top) const {
+    if (!lendable(g)) return 0;
+    const size_t i = (size_t)g;
+    const KVGroupPlan& p = plans_[i];
+    /* held_top()'s rounding: a loan stops at a bucket's edge. */
+    const int64_t bb = i < bucket_blocks_.size() ? bucket_blocks_[i] : 1;
+    int64_t keep = top <= 0 ? 0 : std::min<int64_t>((top + bb - 1) / bb * bb, p.n_blocks);
+    keep += buf_blocks(i);
+    if (keep > p.n_blocks) keep = p.n_blocks;
+    return (p.n_blocks - keep) * p.block_size;
 }
 
 int KVManager::set_loan(int64_t tokens) {

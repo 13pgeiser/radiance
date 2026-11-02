@@ -7,10 +7,12 @@
  *
  * Copy on idle, free on demand. An entry is copied to host memory as soon as the request that
  * published it finishes, and its VRAM copy is kept. The entry is then clean: giving up the VRAM
- * copy costs only the cache's reference, and that happens as soon as something wants the memory
- * (the expert slab's loan, or an allocation the free list cannot serve). A conversation that
- * returns earlier resumes from VRAM; one that returns later is restored from host and keeps the
- * host copy, so its next turn copies only the tokens that turn added.
+ * copy costs only the cache's reference, and that happens as soon as something can use the memory
+ * (the expert slab's loan, which reaches down only to the highest block still in use and so takes
+ * only the entries above it, PrefixCache::drop_for_loan; or an allocation the free list cannot
+ * serve). A conversation that returns earlier resumes from VRAM; one that returns later is
+ * restored from host and keeps the host copy, so its next turn copies only the tokens that turn
+ * added.
  *
  *     published --(copy, at once)--> clean on device --(memory wanted)--> host
  *                                        ^                                  |

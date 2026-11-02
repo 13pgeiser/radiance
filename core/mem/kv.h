@@ -499,6 +499,12 @@ public:
      * the carve down to the highest held block plus the buffer. Rank 0 only (a follower tracks no
      * held blocks). Also decays the buffer's shortfall term, so call it once per arbiter tick. */
     int64_t spare_tokens();
+    /* spare_tokens()'s term for group `g` alone, were the blocks it holds to end below block
+     * `top` (rounded up to its held_hist_ bucket, as held_top_blocks() is): the tokens of the
+     * carve above that top and the buffer kept over it. No decay. 0 for a group that does not
+     * lend. For a caller weighing a release by where its blocks sit
+     * (PrefixCache::drop_for_loan). */
+    int64_t spare_tokens_at(int32_t g, int64_t top) const;
 
     /* Lends `tokens` from the top, or takes back what a smaller number no longer covers. Lending
      * past a held block is refused (RAD_E_STATE). Taking back always succeeds here; the caller
