@@ -19,6 +19,9 @@
 #ifndef EXL3I_DECODE_H
 #define EXL3I_DECODE_H
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,9 +46,23 @@ static inline int exl3i_codebook_from_name(const char* s) {
 static inline int exl3i_rate_ok(int m) { return m >= EXL3I_M_MIN && m <= EXL3I_M_MAX && m % 2 == 0; }
 
 /* The canonical text of rate m / 16 ("%g": 0.125, 2.25, 4) into buf (>= 16 bytes); the parse of one, -1 unless it
- * is exactly a canonical spelling of a rate that exists. */
-const char* exl3i_rate_str(int m, char* buf);
-int         exl3i_rate_parse(const char* s);
+ * is exactly a canonical spelling of a rate that exists. Inline: include/exl3i_encoding.h is header-only. */
+static inline const char* exl3i_rate_str(int m, char* buf) {
+    snprintf(buf, 16, "%g", m / 16.0);
+    return buf;
+}
+static inline int exl3i_rate_parse(const char* s) {
+    char want[16];
+    char* end = 0;
+    double x;
+    int m;
+    if (!s || !*s) return -1;
+    x = strtod(s, &end);
+    if (*end || !(x > 0) || x > 8) return -1;
+    m = (int)(x * 16.0 + 0.5);
+    if (!exl3i_rate_ok(m) || strcmp(exl3i_rate_str(m, want), s) != 0) return -1;   /* one spelling a rate */
+    return m;
+}
 
 /* The even step pattern with n extra bits a 16 positions (exllamav3's frac_mask): bit i set iff
  * floor((i + 1) n / 16) - floor(i n / 16) = 1. n = 0: integer K. */
