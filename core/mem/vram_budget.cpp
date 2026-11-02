@@ -150,9 +150,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                           humanb(b.statics).c_str(), humanb(b.claimable).c_str());
     }
     /* An explicit --placement layer_offload keeps one --max-model-len sequence's cache ahead of the
-     * static weights: the planner spills the layers that no longer fit to the pinned host pool and
-     * stages them in each pass (assign_layer_offload). Otherwise a dense model whose weights
-     * nearly fill the card could never hold one full-length sequence. */
+     * static weights: the planner spills the layers that no longer fit to the host, where the CPU
+     * computes them or the card reads them over the link in each pass (assign_layer_offload).
+     * Otherwise a dense model whose weights nearly fill the card could never hold one
+     * full-length sequence. */
     if (cfg.placement == "layer_offload" && kv_one > 0 && b.claimable - b.statics < kv_one) {
         const int64_t spilled = b.statics - std::max<int64_t>(b.claimable - kv_one, 0);
         b.statics -= spilled;

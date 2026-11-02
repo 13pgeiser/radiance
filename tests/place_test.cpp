@@ -260,7 +260,8 @@ TEST(planner_host_runs_are_contiguous) {
 
 TEST(planner_stages_when_no_host_kernel_resolved) {
     /* As above but with no RAD_DOMAIN_HOST kernel resolved, so the host site is unavailable and
-     * the spilled bytes get a different site: tier and site are independent. */
+     * the spilled bytes get a different site: tier and site are independent. The exact prefetch
+     * is asked for, as the mover's prefetch test does; without it there is no ring (below). */
     Fixture f;
     build_dense(f, 8, 1 * MiB, /*host_kernel=*/false);
 
@@ -270,6 +271,7 @@ TEST(planner_stages_when_no_host_kernel_resolved) {
     c.host_pool_mib = 64;
 
     PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    in.exact_prefetch = true;
     Plan p;
     CHECK_OK(Planner(in).plan(&p));
 
@@ -291,6 +293,177 @@ TEST(planner_stages_when_no_host_kernel_resolved) {
     for (size_t i = 1; i < p.prefetch.size(); ++i)
         CHECK(p.prefetch[i - 1].at_op <= p.prefetch[i].at_op);
     CHECK(p.prefetch[0].at_op > 0);
+}
+
+/* Nothing in production runs the exact prefetch, so a spilled layer without a host kernel is read
+ * by the device over the link from the pinned pool, and no staging ring is reserved or sized for
+ * it: the two layers' worth the ring took stay on the card and no longer cross the link each
+ * pass. The same kernels read the same bytes either way. */
+TEST(without_the_exact_prefetch_a_layer_offload_plan_reserves_no_ring) {
+    Fixture f;
+    build_dense(f, 8, 1 * MiB, /*host_kernel=*/false);
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.vram_weights_mib = 5;
+    c.host_pool_mib = 64;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    CHECK_EQ(p.slab_overhead, (int64_t)0);
+    for (const SlabClass& sc : p.classes) CHECK_EQ(sc.n_stage, (int64_t)0);
+    /* Four layers leave, as with host kernels, not seven. */
+    CHECK_EQ(p.totals.bytes[(int)Tier::VRAM], 5 * MiB);
+    CHECK_EQ(p.totals.bytes[(int)Tier::HostPinned], 4 * MiB);
+    for (const MoveUnit& mu : p.units)
+        if (mu.layer >= 0) CHECK(mu.site == (mu.layer >= 4 ? Site::DeviceStaged : Site::Device));
+
+    /* The mover sizes no ring and publishes a spilled unit at its pool slot, where the device
+     * reads it. */
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, p, mc));
+    for (int32_t u = 0; u < (int32_t)p.units.size(); ++u) {
+        const MoveUnit& mu = p.units[(size_t)u];
+        if (mu.layer < 4) continue;
+        const WeightSlot* s = m.residency()->lookup(mu.weights.front());
+        CHECK(s && s->ptr != nullptr && s->ptr == m.unit_base(u));
+    }
+}
+
+/* Where dropping the ring would bring back onto the card a layer the host computes, the cut stays
+ * where the ring put it: host and device kernels round differently, so the plan may not change
+ * which layers the CPU runs. The ring itself is still not sized. */
+TEST(the_ring_stays_reserved_where_dropping_it_would_move_a_host_layer) {
+    Fixture f;
+    const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {m}, false);
+    for (int l = 0; l < 8; ++l) {
+        const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_down.weight", 1 * MiB,
+                                      RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm", {w}, /*host_kernel=*/l == 2);
+    }
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.vram_weights_mib = 5;
+    c.host_pool_mib = 64;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    /* Layers 1 to 7 leave, as with the ring; layer 2 runs on the host. */
+    for (const MoveUnit& mu : p.units) {
+        if (mu.layer < 0) continue;
+        if (mu.layer == 0) CHECK(mu.site == Site::Device);
+        else if (mu.layer == 2) CHECK(mu.site == Site::Host);
+        else CHECK(mu.site == Site::DeviceStaged);
+    }
+    CHECK_EQ(p.slab_overhead, (int64_t)0);
+    for (const SlabClass& sc : p.classes) CHECK_EQ(sc.n_stage, (int64_t)0);
+}
+
+/* A static plan with routed experts keeps the cut the ring gave its dense spill: the cut sets the
+ * room left for resident experts, and a --deterministic run compared across builds must keep its
+ * residency. The plan is the one the exact prefetch would get, but for the ring. */
+TEST(a_static_expert_plan_keeps_its_residency_without_the_ring) {
+    Fixture f;
+    const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {m}, false);
+    for (int l = 0; l < 4; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        const rad_weight w = f.weight(b + "attn.weight", 1 * MiB, RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm", {w}, false);
+        std::vector<rad_weight> ex;
+        for (int e = 0; e < 4; ++e)
+            ex.push_back(f.weight(b + "ffn_gate_up_exps." + std::to_string(e) + ".weight",
+                                  MiB / 2, RAD_ACCESS_CONDITIONAL, l, e));
+        f.op("moe_gemm", ex, false);
+    }
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.deterministic = true;
+    c.vram_weights_mib = 4;
+    c.host_pool_mib = 64;
+    auto plan = [&](bool exact, Plan* p) {
+        PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+        in.exact_prefetch = exact;
+        return Planner(in).plan(p);
+    };
+    Plan a, b;
+    CHECK_OK(plan(true, &a));
+    CHECK_OK(plan(false, &b));
+    REQUIRE(!b.dynamic);
+    CHECK_EQ(digest(f.prog, a), digest(f.prog, b));
+    int staged = 0;
+    for (const MoveUnit& mu : b.units) staged += mu.site == Site::DeviceStaged && mu.expert < 0;
+    CHECK(staged > 0);
+    for (const SlabClass& sc : b.classes) CHECK_EQ(sc.n_stage, (int64_t)0);
+}
+
+/* Only a routed expert has a reader on the file tier, the file stager; only the exact prefetch
+ * stages anything else from it. So a plan that would put a weight every pass reads there is
+ * refused at startup, naming why, rather than failing its first step -- and so is one that would
+ * put a weight there that a request reads, an encoder tower's, rather than failing the first
+ * request that reads it. */
+TEST(the_file_tier_takes_no_weight_but_a_routed_expert) {
+    Fixture f;
+    build_dense(f, 8, 1 * MiB, /*host_kernel=*/false);
+    for (WeightInfo& w : f.prog.weights) w.stored_bytes = w.logical_bytes;
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.vram_weights_mib = 5;
+    /* The file tier's staging (four slots of the widest layer unit), and room for one layer. */
+    c.host_pool_mib = 4 + 1;
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    CHECK_EQ(Planner(in).plan(&p), RAD_E_NOMEM);
+    CHECK_EQ(count_tier(f.prog, p, Tier::SSD), 0);
+    auto named = [](const Plan& q) {
+        for (const Plan::Unfit& u : q.unfit)
+            if (u.why.find("serves only routed experts") != std::string::npos) return true;
+        return false;
+    };
+    CHECK(named(p));
+
+    /* Under the exact prefetch, which stages such a unit out of the file tier, it goes there. */
+    in.exact_prefetch = true;
+    Plan q;
+    CHECK_OK(Planner(in).plan(&q));
+    CHECK(count_tier(f.prog, q, Tier::SSD) > 0);
+
+    /* The last four layers are a tower's, read once a request. It goes to the file tier as it
+     * always did: a text-only deployment never needs its address, and a request that does fails
+     * as it did before. The per-token layers before it stay refused. */
+    Fixture g;
+    const rad_weight e = g.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("embed", {e}, false);
+    for (int l = 0; l < 8; ++l) {
+        const rad_weight w = g.weight("blk." + std::to_string(l) + ".attn.weight", 1 * MiB,
+                                      l < 4 ? RAD_ACCESS_PER_TOKEN : RAD_ACCESS_PER_REQUEST, l,
+                                      -1);
+        g.op("gemm", {w}, false);
+    }
+    for (WeightInfo& w : g.prog.weights) w.stored_bytes = w.logical_bytes;
+    PlannerInput gi{&g.prog, &c, 0, 1, nullptr, 0};
+    Plan r;
+    const int grc = Planner(gi).plan(&r);
+    CHECK_OK(grc);                  /* the tower is what leaves the pool; per-token layers stay */
+    for (const MoveUnit& mu : r.units)
+        if (mu.tier == Tier::SSD) CHECK(mu.access == RAD_ACCESS_PER_REQUEST);
+    CHECK(count_tier(g.prog, r, Tier::SSD) > 0);
+    /* With only the tower beyond the card's room it plans, the tower on the file tier. */
+    Fixture t;
+    const rad_weight te = t.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    t.op("embed", {te}, false);
+    for (int l = 0; l < 8; ++l) {
+        const rad_weight w = t.weight("blk." + std::to_string(l) + ".attn.weight", 1 * MiB,
+                                      RAD_ACCESS_PER_REQUEST, l, -1);
+        t.op("gemm", {w}, false);
+    }
+    for (WeightInfo& w : t.prog.weights) w.stored_bytes = w.logical_bytes;
+    PlannerInput ti{&t.prog, &c, 0, 1, nullptr, 0};
+    Plan u;
+    CHECK_OK(Planner(ti).plan(&u));
+    CHECK(count_tier(t.prog, u, Tier::SSD) > 0);
 }
 
 TEST(planner_shards_under_world_size_2) {
@@ -2660,6 +2833,7 @@ TEST(mover_prefetches_staged_units_against_the_declared_order) {
     c.vram_weights_mib = 5;
     c.host_pool_mib = 64;
     PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    in.exact_prefetch = true;
     Plan p;
     CHECK_OK(Planner(in).plan(&p));
     CHECK_EQ((int)p.prefetch.size(), 7);
@@ -3763,6 +3937,31 @@ TEST(a_tower_lookup_table_the_embedding_pins_leaves_the_card_once) {
     CHECK_EQ(plan3.host_budget, 0ll);
 }
 
+/* A spill frees only what it moves: a unit pinned in RAM (a tower, --vision-tower-placement ram)
+ * is in no VRAM total and stays where it is. The cut must not count it as room made, or it sits
+ * in the pinned layers and leaves the plan over its budget with every text layer on the card. */
+TEST(a_layer_offload_cut_does_not_count_a_pinned_tower_as_freed) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+    Config cfg = base_config();
+    cfg.placement = "layer_offload";
+    cfg.vram_weights_mib = 8;           /* the text model is 10: one 4 MiB layer must leave */
+    cfg.host_pool_mib = 8;
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = 8;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    int spilled = 0;
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.preplaced()) { CHECK(mu.tier != Tier::VRAM); continue; }
+        if (mu.layer == 1) { CHECK(mu.tier != Tier::VRAM); ++spilled; }
+        if (mu.layer == 0) CHECK(mu.tier == Tier::VRAM);
+    }
+    CHECK_EQ(spilled, 1);
+}
+
 /* --vision-tower-placement ram: every tower unit goes to the pinned pool, read in place, before
  * any strategy runs, so a weights budget sized for the text model alone still plans and keeps the
  * text model on the card. Vram keeps the tower with the other weights. */
@@ -4416,6 +4615,7 @@ TEST(a_mover_gives_back_every_event_and_device_byte) {
             c.vram_weights_mib = 5;
             c.host_pool_mib = 64;
             PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+            in.exact_prefetch = true;
             Plan p;
             REQUIRE_EQ(Planner(in).plan(&p), RAD_OK);
             Mover m;

@@ -483,7 +483,8 @@ public:
      * In production, begin_dispatch and issue run once a step from Engine::tiering_dispatch,
      * since the mover relocates only between steps (Ctx::run_step syncs the residency table at
      * its top). prefetch_to_op is called only by tests/place_test.cpp; the
-     * exact-schedule path is kept built and tested deliberately.
+     * exact-schedule path is kept built and tested deliberately, and its staging ring is sized
+     * only where the plan was asked for it (PlannerInput::exact_prefetch).
      */
     int begin_dispatch(int dispatch, HeatEngine* heat);
     int prefetch_to_op(int32_t op_index);

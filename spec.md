@@ -811,6 +811,9 @@ granularities. They differ in whether access is predictable:
 
 - **Layer offload is a scheduling problem.** Declare enumerated every op and its weight operands
   in order, so the core knows the whole access sequence statically: exact prefetch, no predictor.
+  The schedule is built (`Plan::prefetch`) but nothing in production runs it yet: a spilled layer
+  is computed on the host, or read by the device over the link where it lies, and the plan
+  reserves no staging ring for it where that changes nothing a pass computes.
 - **Expert offload is a prediction problem.** Routing is data-dependent, so there is no schedule,
   only a policy: the heat engine (§5.4).
 - **All-in-VRAM is the degenerate case**: every weight on tier 0 and the mover never runs.
@@ -822,7 +825,7 @@ granularities. They differ in whether access is predictable:
 | tier | site | what it is |
 |---|---|---|
 | `VRAM` | device | resident |
-| `HostPinned` / `SSD` | device, staged into a slab slot | the offload path: exact or predicted |
+| `HostPinned` / `SSD` | device, zero-copy from the pinned pool (a slab slot only under the exact prefetch) | the offload path. An `SSD` unit is a routed expert, which the file stager reads when its layer's rows route it (`core/place/stager.h`); no other weight is placed there, since nothing in production would read it |
 | `HostPinned` | device, zero-copy over the link | a routed expert streamed by its GEMM, or a table read in place; no slab slot |
 | `HostPageable` | host | llama.cpp `-ngl`: bytes and arithmetic both off the card |
 | `Mapped` | host, or device zero-copy | the container's own mapping, no pool |
@@ -1772,8 +1775,8 @@ points to its answer.
    which retention curve is right.
 2. Closed: `lm_head` and the embeddings have their own access class, `RAD_ACCESS_VOCAB` (§5.2).
 3. **Zero-copy site selection.** The planner chooses the site by declared access class:
-   `CONDITIONAL` streams over the link from the pinned pool, `PER_TOKEN` with no host kernel is
-   staged into a slab slot. The principle is "zero-copy for what is read once per step", but the
+   `CONDITIONAL` streams over the link from the pinned pool, and so does `PER_TOKEN` with no host
+   kernel (a slab slot stages it only under the exact prefetch, which nothing in production runs). The principle is "zero-copy for what is read once per step", but the
    cutover against staging has not been measured, and it will differ between prefill and decode,
    which the single plan (§5.3) does not distinguish.
 4. Closed: a drafter is part of the model's source and the planner places its weights like any

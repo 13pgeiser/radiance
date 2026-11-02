@@ -495,6 +495,9 @@ struct HostFall {
     int64_t host_used = 0;
     int64_t host_budget = 0;
     bool    ssd = false;
+    /* The file tier may take a unit that is not a routed expert, which the exact prefetch stages
+     * from there (PlannerInput::exact_prefetch). */
+    bool    staged_file = false;
 
     /* Returns true and sets tier/site, or false when nothing below VRAM will take it.
      *
@@ -522,22 +525,33 @@ struct HostFall {
                 mu.site = Site::DeviceZeroCopy;
                 *reason = "pooled expert; streamed over the link";
             } else {
-                /* Staged rather than zero-copy: zero-copy would re-stream the same bytes every
-                 * step, while the exact prefetch schedule hides a staged copy. */
+                /* Staged: a slab slot is its address only while the exact prefetch copies it
+                 * there (Plan::prefetch), which no production path runs (Mover::prefetch_to_op).
+                 * Otherwise the device reads it zero-copy from the pinned pool every pass, which
+                 * moves the bytes a copy would per pass at decode, and re-reads tiles at prefill. */
                 mu.site = Site::DeviceStaged;
-                *reason = "no host kernel; staged into a slab slot";
+                *reason = "no host kernel; read over the link from the pinned pool";
             }
             return true;
         }
         /* The file tier, for a unit stored in the container as its kernel reads it. A Tier::SSD
-         * unit has no address until staged. A scheduled unit is staged by Plan::prefetch. A routed
-         * one cannot be scheduled, since a grouped MoE GEMM needs every expert's pointer at issue,
-         * so the file stager reads all of a routed layer's file-tier experts into a VRAM buffer
-         * before the layer's first expert op, every pass (place/stager.h, Plan::file_stage_vram).
-         * Prefill reads nearly all of them anyway; decode runs at drive speed, which is the trade
+         * unit has no address until staged. A routed one is read by the file stager: a grouped MoE
+         * GEMM needs every expert's pointer at issue, so the experts a routed layer's rows route
+         * are read into a VRAM buffer before the layer's first expert op, every pass
+         * (place/stager.h, Plan::file_stage_vram). Decode runs at drive speed, which is the trade
          * --weights-disk-tier asks for. File-tier units are never movable: heat promotes out of
-         * the pinned pool, and they have no pool slot. */
-        if (ssd && mu.file_direct) {
+         * the pinned pool, and they have no pool slot.
+         *
+         * Any other unit is refused here: only the exact prefetch stages one from the file tier,
+         * and nothing in production runs it (Mover::prefetch_to_op), so its weights would have no
+         * address when an op reads them. A dense or vocabulary unit would fail the first step;
+         * the plan is refused at startup instead, naming the unit. A per-request unit (an encoder
+         * tower, a generator's conditioning encoder) is let through as it always was: it is read
+         * only by a request that uses it, so a text-only deployment never needs its address, and
+         * a request that does fails as it did before. */
+        const bool routed = mu.access == RAD_ACCESS_CONDITIONAL;
+        if (ssd && mu.file_direct &&
+            (routed || staged_file || mu.access == RAD_ACCESS_PER_REQUEST)) {
             mu.tier = Tier::SSD;
             mu.site = Site::DeviceStaged;
             *reason = mu.access == RAD_ACCESS_CONDITIONAL
@@ -571,10 +585,11 @@ int Planner::assign_all_vram(Plan* p) {
     return RAD_OK;
 }
 
-/* Picks which layers leave VRAM; schedule_prefetch then stages them exactly.
+/* Picks which layers leave VRAM. A spilled layer is computed on the host where every op of it has
+ * a host kernel, and otherwise read over the link from the pinned pool by the device.
  *
  * It spills a suffix of the execution order, which is one contiguous host run (spec §5.3; see
- * Plan::host_runs), and a suffix also gives the mover the longest lead: a staged prefix would have
+ * Plan::host_runs), and a suffix also gives a stager the longest lead: a staged prefix would have
  * to land before the step starts, a staged suffix has the whole step to arrive.
  */
 int Planner::assign_layer_offload(Plan* p) {
@@ -587,14 +602,17 @@ int Planner::assign_layer_offload(Plan* p) {
     for (const MoveUnit& mu : p->units) if (!mu.preplaced()) total += mu.slot_bytes;
     if (p->vram_budget <= 0 || total <= p->vram_budget) return RAD_OK;
 
-    /* Layers in execution order (first use), which a plugin's layer numbering need not follow. */
+    /* Layers in execution order (first use), which a plugin's layer numbering need not follow. A
+     * spill frees only what it moves: a preplaced unit (a tower or an embedding pinned in RAM,
+     * a mapped one) is not in `total` and stays where it is, so it frees nothing. Counting it let
+     * a cut at a pinned tower look like it made room it did not. */
     std::vector<int32_t> layers;
     std::map<int32_t, int64_t> bytes_of;
     std::map<int32_t, int32_t> first_of;
     for (const MoveUnit& mu : p->units) {
         if (mu.layer < 0) continue;
         if (!bytes_of.count(mu.layer)) { layers.push_back(mu.layer); first_of[mu.layer] = -1; }
-        bytes_of[mu.layer] += mu.slot_bytes;
+        if (!mu.preplaced()) bytes_of[mu.layer] += mu.slot_bytes;
         int32_t& first = first_of[mu.layer];
         if (mu.first_use_op >= 0 && (first < 0 || mu.first_use_op < first)) first = mu.first_use_op;
     }
@@ -603,16 +621,26 @@ int Planner::assign_layer_offload(Plan* p) {
         return a < b;
     });
 
-    /* Reserve the staging ring before choosing the cut: a spilled layer without a host kernel is
-     * staged and needs ring slots. Whether any layer lacks a host kernel is asked before the cut,
-     * which may over-reserve; over-reserving spills one layer too many, under-reserving gives a
-     * plan that does not load.
+    /* The staging ring is reserved before choosing the cut where the exact prefetch will stage
+     * the spilled layers (PlannerInput::exact_prefetch): a spilled layer without a host kernel
+     * needs ring slots. Whether any layer lacks a host kernel is asked before the cut, which may
+     * over-reserve; over-reserving spills one layer too many, under-reserving gives a plan that
+     * does not load. One ring plus tail pad per layer slab class, matching what Mover::init
+     * allocates and finish() charges. A hybrid model has several layer strides (attention vs
+     * linear layers).
      *
-     * One ring plus tail pad per layer slab class, matching what Mover::init allocates and
-     * finish() charges. A hybrid model has several layer strides (attention vs linear layers). */
+     * Without the prefetch nothing copies into a ring, so it is neither sized (finish) nor
+     * reserved, and the layers it would have spilled stay on the card: about two layers' worth
+     * that no longer cross the link each pass. Unless that changes what a pass computes: a layer
+     * the host would have computed now runs on the card, whose kernels round differently, and
+     * under a static plan with routed experts the cut sets the room left for resident experts,
+     * which a run compared across builds (--deterministic) must keep. There the old cut stands
+     * and the reserved VRAM sits unused. */
     bool any_stage = ssd_;
     std::map<int32_t, int64_t> stride_of;
+    bool routed = false;
     for (const MoveUnit& mu : p->units) {
+        if (mu.access == RAD_ACCESS_CONDITIONAL && mu.expert >= 0 && !mu.preplaced()) routed = true;
         if (mu.layer < 0 || mu.slab_class < 0) continue;
         stride_of[mu.slab_class] = p->classes[(size_t)mu.slab_class].stride;
         if (!host_kernel(mu)) any_stage = true;
@@ -622,26 +650,52 @@ int Planner::assign_layer_offload(Plan* p) {
         for (const auto& kv : stride_of)
             reserve += (int64_t)RAD_PLACE_STAGE_RING * kv.second + RAD_ALIGN_UNIT;
 
-    int64_t need = total + reserve - p->vram_budget;
     /* `cut` is the first layer, in execution order, to leave VRAM; the spilled set is a suffix. */
-    size_t cut = layers.size();
+    auto cut_for = [&](int64_t need, int64_t* freed) {
+        size_t cut = layers.size();
+        *freed = 0;
+        while (cut > 0 && *freed < need) { --cut; *freed += bytes_of[layers[cut]]; }
+        return cut;
+    };
+    int64_t need = total + reserve - p->vram_budget;
     int64_t freed = 0;
-    while (cut > 0 && freed < need) { --cut; freed += bytes_of[layers[cut]]; }
+    size_t cut = cut_for(need, &freed);
+    if (reserve > 0 && !in_.exact_prefetch && (p->dynamic || !routed)) {
+        int64_t freed0 = 0;
+        const int64_t need0 = total - p->vram_budget;
+        const size_t cut0 = cut_for(need0, &freed0);
+        bool host_site = false;
+        for (size_t i = cut; i < cut0 && !host_site; ++i)
+            for (const MoveUnit& mu : p->units)
+                if (mu.layer == layers[i] && !mu.preplaced() &&
+                    mu.access == RAD_ACCESS_PER_TOKEN && host_kernel(mu)) {
+                    host_site = true;
+                    break;
+                }
+        if (!host_site) {
+            cut = cut0;
+            freed = freed0;
+            need = need0;
+        }
+    }
     if (freed < need) {
         p->notes.push_back(fmt("layer_offload cannot fit: every layer spilled frees %s against "
                                   "%s needed; the model-level weights alone exceed the budget",
                                   humanb(freed).c_str(), humanb(need).c_str()));
     }
 
-    HostFall fall{0, p->host_budget, ssd_};
+    HostFall fall{0, p->host_budget, ssd_, in_.exact_prefetch};
     int rc = RAD_OK;
     for (size_t i = cut; i < layers.size(); ++i) {
         for (MoveUnit& mu : p->units) {
             if (mu.layer != layers[i] || mu.preplaced()) continue;
             if (!fall.place(mu, host_kernel(mu), &mu.reason)) {
                 mu.reason = "fits in no tier";
-                note_unfit(p, mu, ssd_ ? "neither VRAM nor the host pool has room"
-                                       : "the host pool is full and no --weights-disk-tier was given");
+                note_unfit(p, mu, !ssd_ ? "the host pool is full and no --weights-disk-tier was given"
+                                  : mu.access != RAD_ACCESS_CONDITIONAL
+                                      ? "neither VRAM nor the host pool has room, and the file "
+                                        "tier serves only routed experts"
+                                      : "neither VRAM nor the host pool has room");
                 rc = RAD_E_NOMEM;
             }
         }
@@ -687,7 +741,7 @@ int Planner::assign_expert_tiered(Plan* p) {
     /* The spare slots come out of the same weights pool as the residents, or the mover's
      * allocation would overrun it. Two passes suffice: the first pass had more room, so its
      * spare count is an upper bound for the second. */
-    HostFall fall{host_spent, p->host_budget, ssd_};
+    HostFall fall{host_spent, p->host_budget, ssd_, in_.exact_prefetch};
     int rc = RAD_OK;
 
     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
@@ -709,7 +763,7 @@ int Planner::assign_expert_tiered(Plan* p) {
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit.clear();
-        fall = HostFall{host_spent, p->host_budget, ssd_};
+        fall = HostFall{host_spent, p->host_budget, ssd_, in_.exact_prefetch};
         rc = RAD_OK;
 
         for (int32_t ui : order) {
@@ -767,7 +821,10 @@ int Planner::assign_expert_tiered(Plan* p) {
          * with fewer residents reserves fewer — and charged to the weights budget through
          * k.spare like any shadow slot. */
         for (size_t c = 0; c < p->classes.size(); ++c) {
-            const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
+            /* The staging ring is charged where finish() sizes one, or where a static plan's
+             * residency must not move (assign_layer_offload). */
+            const int64_t ring = in_.exact_prefetch || !p->dynamic
+                                     ? std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]) : 0;
             const int64_t shadow = (p->dynamic && resident[c] > 0)
                 ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, resident[c] / 4))
                 : 0;
@@ -911,9 +968,9 @@ void Planner::finish(const Program& prog, Plan* p) {
         } else {
             mu.slab_slot = -1;
         }
-        /* The ring serves the exact prefetch; routed file-tier units use the file stager's
-         * buffers (Plan::file_stage_vram). */
-        if (mu.site == Site::DeviceStaged && mu.slab_class >= 0 &&
+        /* The ring serves the exact prefetch, and nothing else copies into it; routed file-tier
+         * units use the file stager's buffers (Plan::file_stage_vram). */
+        if (in_.exact_prefetch && mu.site == Site::DeviceStaged && mu.slab_class >= 0 &&
             mu.access != RAD_ACCESS_CONDITIONAL)
             ++staged[(size_t)mu.slab_class];
     }
@@ -1407,9 +1464,16 @@ std::string Plan::report(const Program& prog) const {
                      humanb(r.bytes).c_str());
     }
 
+    /* The schedule is run only where the plan sized a ring for it (PlannerInput::exact_prefetch);
+     * otherwise the device reads a staged unit over the link where it lies. */
+    bool ring = false;
+    for (const SlabClass& c : classes) ring = ring || c.n_stage > 0;
     if (!prefetch.empty())
-        s += fmt("\n  %d staged unit%s with an exact prefetch deadline; the first is op %d\n",
-                 (int)prefetch.size(), prefetch.size() == 1 ? "" : "s", (int)prefetch[0].at_op);
+        s += ring ? fmt("\n  %d staged unit%s with an exact prefetch deadline; the first is op %d\n",
+                        (int)prefetch.size(), prefetch.size() == 1 ? "" : "s",
+                        (int)prefetch[0].at_op)
+                  : fmt("\n  %d staged unit%s, read over the link from the pinned pool every "
+                        "pass\n", (int)prefetch.size(), prefetch.size() == 1 ? "" : "s");
 
     if (!notes.empty() || !unfit.empty()) {
         s += "\n  DID NOT FIT\n";

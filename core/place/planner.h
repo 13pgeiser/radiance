@@ -5,7 +5,9 @@
  * the same tiers. They differ in whether the access is predictable:
  *
  *   Layer offload is a scheduling problem. WeightInfo::first_use_op is the full access sequence,
- *   known statically from declare, so Plan::prefetch is an exact schedule with no predictor.
+ *   known statically from declare, so Plan::prefetch is an exact schedule with no predictor. Only
+ *   the mover's tests run it (PlannerInput::exact_prefetch); in production a spilled layer is
+ *   computed on the host or read by the device over the link where it lies.
  *
  *   Expert offload is a prediction problem. Routing is data-dependent, so the planner only ranks
  *   an initial residency and heat.h re-ranks from real routing.
@@ -132,10 +134,11 @@ struct SlabClass {
     bool        movable = false;
 };
 
-/* Staging ring: slab slots that belong to no unit, which a DeviceStaged unit is copied into
- * before its op runs. Two is double buffering (one slot read by the running op, one landing for
- * the next), the minimum that overlaps anything. Deeper hides more at more VRAM; if it needs
- * tuning it should become an explicit budget flag (spec §6), not a heuristic from free VRAM. */
+/* Staging ring: slab slots that belong to no unit, which the exact prefetch copies a DeviceStaged
+ * unit into before its op runs. Two is double buffering (one slot read by the running op, one
+ * landing for the next), the minimum that overlaps anything. Deeper hides more at more VRAM; if it
+ * needs tuning it should become an explicit budget flag (spec §6), not a heuristic from free
+ * VRAM. Sized only under PlannerInput::exact_prefetch, since nothing else copies into it. */
 #define RAD_PLACE_STAGE_RING 2
 
 /* The file tier's staging pool, in pinned host slots: a unit read from the container lands in a
@@ -294,6 +297,14 @@ struct PlannerInput {
     /* No card is visible and the device backend is host memory (device_is_host()), so a host
      * kernel can read the weights pool as well as the mapping. See mapped_unit(). */
     bool                  host_backend = false;
+    /* The caller stages offloaded units through the exact prefetch (Mover::prefetch_to_op),
+     * which needs the staging ring and can read a unit the file tier holds. No production path
+     * does: a staged unit is read zero-copy from the pinned pool on every pass, and on the file
+     * tier only a routed expert has a reader (the file stager). So by default the plan reserves
+     * no ring where that changes nothing a pass computes, sizes none, and refuses to put any
+     * other unit on the file tier. tests/place_test.cpp sets it for the cases that drive the
+     * prefetch. */
+    bool                  exact_prefetch = false;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel
