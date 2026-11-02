@@ -509,15 +509,24 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
     return server::Finish::Stop;
 }
 
-/* The cache may not own the whole pool: it holds a reference on every block it indexes, and an
- * unbounded cache keeps the pool full, so admission pays eviction on every chunk and a run of
- * distinct large prompts wedges. A fraction of the pool is kept free (what it protects is the
- * ability to admit any sequence), trimmed after a publish rather than during admission.
+/* The cache holds a reference on every block it indexes, so it may not own the whole pool: some
+ * of it is kept free after every publish, so a request finds room without paying an eviction.
+ * Admission and growth evict on demand inside their ensure loops all the same, so the reserve is
+ * a latency choice, not what keeps the engine moving.
+ *
+ * By default a quarter of each cached group's pool (--prefix-cache-reserve quarter): with live
+ * sequences and idle conversations together above three quarters of the pool, every finished turn
+ * trims the least recently used idle conversation, which a returning client then prefills again.
+ * Under --prefix-cache-reserve step the reserve is what one step can take (step_room_blocks), so
+ * the growth a step issued ahead reserves, which never evicts (step_next_locked), still finds room,
+ * and idle conversations stay until a request needs their blocks. A pool that lends its free
+ * blocks to the expert slab keeps the quarter: there they are expert residency.
  *
  * Live sequences count against the reserve too and can put it out of reach; evicting in LRU
  * order until it is met would drop shared entries (freeing nothing) and the conversation just
  * published. So the trim asks only for the blocks it is short, and the cache gives only what
- * frees a block without losing a conversation (PrefixCache::trim). */
+ * frees a block (PrefixCache::trim). With a host tier that means VRAM copies whose host copy has
+ * landed, so no conversation is lost; without one, idle conversations are erased. */
 
 /* Drop every entry, in VRAM or not (IPrefixCache::reset): an eviction does not forget an entry
  * the idle tiers hold a copy of. */
@@ -581,7 +590,10 @@ void Scheduler::trim_prefix_cache() {
     for (int32_t g : cg) {
         const int64_t total = kv_->total_blocks(g), bs = kvgeom_.g[(size_t)g].block_size;
         if (total <= 0 || bs <= 0) continue;
-        const int64_t reserve = total / 4;          /* a quarter of the pool stays free */
+        /* A quarter of the pool stays free, or under --prefix-cache-reserve step one step's
+         * room (see above). */
+        const int64_t reserve =
+            reserve_step() ? std::min(total / 4, step_room_blocks(bs)) : total / 4;
         /* Free against the carve, not free_blocks(): on an elastic pool free_blocks() is bounded
          * by the live mark, so a pool that returned its unused top would read as nearly full and
          * the trim would drain the cache for room the pool can grow back into. */
@@ -1140,6 +1152,30 @@ int64_t Scheduler::tail_checkpoint(int64_t target) const {
         return t >= std::min<int64_t>(I, kWindowSnapshotMin) ? t : -1;
     }
     return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
+}
+
+/* ------------------------------------------------------------------ the cache's reserve */
+int64_t Scheduler::step_room_blocks(int64_t bs) const {
+    if (bs <= 0) return 0;
+    const int64_t verify = 1 + std::max(cfg_.n_spec, 0);
+    return (cfg_.max_tok + bs - 1) / bs + cfg_.max_seqs * ((verify + bs - 1) / bs + 1);
+}
+
+void Scheduler::set_pool_lends(bool lends) {
+    pool_lends_ = lends;
+    if (!cfg_.prefix_cache || !cfg_.prefix_reserve_step) return;
+    if (pool_lends_)
+        RAD_INFO("prefix cache: --prefix-cache-reserve step: the pool lends its free blocks to the "
+                 "expert slab, so a quarter of it stays free after a finished turn as before");
+    else if (!pc_->cached_groups().empty()) {
+        const int32_t g = pc_->cached_groups()[0];
+        const int64_t bs = kvgeom_.g[(size_t)g].block_size;
+        RAD_INFO("prefix cache: --prefix-cache-reserve step: a finished turn leaves one step's "
+                 "room free (%lld blocks of %lld tokens in '%s') rather than a quarter of the "
+                 "pool; idle conversations stay cached until a request needs their room",
+                 (long long)step_room_blocks(bs), (long long)bs,
+                 prog_->kv_groups[(size_t)g].name.c_str());
+    }
 }
 
 /* ------------------------------------------------------------------ a prefill sharing a step */
@@ -1747,11 +1783,16 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
             need += 1;                       /* one block past that, so the next step is not the victim */
         }
         /* The prompt it published when preempted, while only the cache holds it: the room its
-         * blocks would have been on the free list (preempt_back). */
+         * blocks would have been on the free list (preempt_back). Under --prefix-cache-reserve step
+         * every block only the cache holds, which admission evicts for it: that mode keeps no free
+         * quarter for the gate to wait for. */
         int64_t credit = 0;
-        if (s.pub_tokens > 0 &&
+        const bool cached =
             std::find(pc_->cached_groups().begin(), pc_->cached_groups().end(), (int32_t)g) !=
-                pc_->cached_groups().end())
+            pc_->cached_groups().end();
+        if (cached && cfg_.prefix_cache && reserve_step())
+            credit = kv_->cache_only_blocks((int32_t)g);
+        else if (cached && s.pub_tokens > 0)
             credit = std::min(kv_->cache_only_blocks((int32_t)g), s.pub_tokens / gg.block_size);
         const int64_t avail = kv_->available_blocks((int32_t)g);
         if (need > avail + credit) return false;

@@ -483,6 +483,10 @@ public:
      * engine after init. --busy-prefill-chunk keeps a held-back chunk at or above it (busy_cap).
      * Also logs the resolved policy at startup. */
     void    set_stage_rows(int64_t rows);
+    /* Whether the KV pool lends its free blocks to the expert slab (KVManager's loan), set once by
+     * the engine after init. Under --prefix-cache-reserve step such a pool keeps the quarter: its
+     * free blocks are expert residency (trim_prefix_cache). Logs the reserve at startup. */
+    void    set_pool_lends(bool lends);
     /* The shortest prefill that spans, in tokens (0: every one alone in its step), set once by
      * the engine after init. Where routed experts are read from host memory, the arena a spanned
      * step takes is room the experts lose for it, which on a short prompt costs more than the span
@@ -829,6 +833,14 @@ private:
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();
+    /* set_pool_lends; and whether --prefix-cache-reserve step applies (it does not to a lending
+     * pool), so the trim keeps one step's room and a preempted request counts the cache's blocks
+     * as its room. */
+    bool pool_lends_ = false;
+    bool reserve_step() const { return cfg_.prefix_reserve_step && !pool_lends_; }
+    /* The most one step can take of a group with `bs`-token blocks: a prefill chunk, and every
+     * sequence's verify rows across a block boundary. */
+    int64_t step_room_blocks(int64_t bs) const;
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */

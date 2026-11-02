@@ -185,6 +185,11 @@ static const Flag g_flags[] = {
     "                                    chunk, so the hit answers bit-identically to a cold run;\n"
     "                                    nearest at the deepest snapshot, up to a chunk less to\n"
     "                                    re-prefill" },
+    { "--prefix-cache-reserve", "MODE", "quarter (default) | step -- what the prefix cache keeps\n"
+                                        "free after a finished turn: a quarter of the pool, or\n"
+                                        "only what one step can take, keeping idle conversations\n"
+                                        "until a request needs their room. A pool that lends to\n"
+                                        "the expert slab keeps the quarter" },
     { "--checkpoint-policy",  "NAME",   "which snapshots a session retains: geometric-backoff "
                                         "(default), tip-only, keep-all" },
 
@@ -759,6 +764,15 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!std::strcmp(v, "nearest")) c->prefix_exact = false;
             else {
                 RAD_ERR("--prefix-resume '%s' is not one of exact, nearest", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--prefix-cache-reserve")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "quarter")) c->prefix_reserve_step = false;
+            else if (!std::strcmp(v, "step"))    c->prefix_reserve_step = true;
+            else {
+                RAD_ERR("--prefix-cache-reserve takes quarter or step, not '%s'", v);
                 return RAD_E_INVAL;
             }
         }
@@ -1372,6 +1386,8 @@ const ShowRow kShow[] = {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--prefix-resume",      [](const Config& c) {
           return std::string(c.prefix_exact ? "exact" : "nearest"); } },
+    { "--prefix-cache-reserve", [](const Config& c) {
+          return std::string(c.prefix_reserve_step ? "step" : "quarter"); } },
     { "--checkpoint-policy",  [](const Config& c) { return c.checkpoint_policy; } },
     { "--num-speculative-tokens", [](const Config& c) { return c.n_spec < 0 ? std::string("auto") : num(c.n_spec); } },
     { "--spec-ngram",         [](const Config& c) {

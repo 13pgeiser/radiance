@@ -6068,6 +6068,65 @@ TEST(the_cache_trim_asks_for_the_shortfall_and_not_for_the_whole_cache) {
     CHECK_EQ(f.pc.evict_calls, 0);
 }
 
+/* --prefix-cache-reserve step: a finished turn leaves only one step's room free, so idle
+ * conversations stay cached where the quarter would trim them; a pool that lends its free blocks
+ * to the expert slab keeps the quarter. A 400-block pool with 300 blocks cached and a turn of 10
+ * finishing: the quarter (100) is 10 short, one step's room (four blocks for a 64-token chunk and
+ * two for each of four sequences, 12) is not. */
+TEST(the_step_reserve_keeps_idle_conversations_the_quarter_would_trim) {
+    auto trims = [](bool step, bool lends) {
+        Fixture f;
+        f.build(/*blocks=*/400, /*states=*/64, /*max_tok=*/64);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_reserve_step = step;
+        CHECK_OK(f.start());
+        f.sch.set_pool_lends(lends);
+        f.pc.seed(4800);                              /* 300 blocks of idle conversations */
+        f.submit(160, /*max_tokens=*/1);              /* 10 blocks, finishes on its first token */
+        for (int k = 0; k < 4 && f.pc.published.empty(); ++k) {
+            if (!f.sch.step()) break;
+            f.commit_plain();
+        }
+        CHECK_EQ((int)f.pc.published.size(), 1);
+        return f.pc.trims;
+    };
+    const std::vector<int64_t> quarter = trims(false, false), step = trims(true, false),
+                               lending = trims(true, true);
+    REQUIRE_EQ(quarter.size(), 1u);
+    CHECK_EQ(quarter[0], 10ll);
+    CHECK(step.empty());
+    CHECK(lending == quarter);
+}
+
+/* Under --prefix-cache-reserve step a preempted request counts the blocks only the cache holds as
+ * room for its recompute, as admission evicts them for it: that mode keeps no free quarter for it
+ * to wait for. Under the quarter it waits for free blocks (or --preempt-wait-ms). Its own
+ * published prompt counts either way, but this one's output is most of what it recomputes. */
+TEST(the_step_reserve_lets_a_preempted_request_count_the_caches_blocks) {
+    auto readmitted = [](bool step) {
+        Fixture f;
+        f.build(/*blocks=*/24, /*states=*/64, 512, 4096, false, /*linear=*/false);
+        f.cfg.prefix_reserve_step = step;
+        CHECK_OK(f.start());
+        const uint64_t b = f.submit(32, 400, /*priority=*/0);   /* decodes long, then the victim */
+        const uint64_t a = f.submit(160, 400, /*priority=*/5);
+        for (int k = 0; k < 400 && f.sch.find(b)->state != ReqState::Preempted; ++k) {
+            if (!f.sch.step()) return -1;
+            f.commit_plain();
+        }
+        if (f.sch.find(b)->state != ReqState::Preempted) return -1;
+        if (f.sch.cancel(a) < 0 || f.sch.reap(a) < 0) return -1;
+        /* The pool's free blocks into the cache, so b's recompute fits only with them. */
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 1 << 20;
+        f.pc.seed((int32_t)(f.kv.free_blocks(0) - 4) * 16);
+        const RadBatch* s1 = f.sch.step();
+        return s1 && f.sch.find(b)->state == ReqState::Running ? 1 : 0;
+    };
+    CHECK_EQ(readmitted(false), 0);
+    CHECK_EQ(readmitted(true), 1);
+}
+
 /* The cache gives way to a new request as it does to a running one. With nothing running no other
  * path takes blocks back from the cache, so a pool full of finished conversations would keep the
  * request waiting forever. */

@@ -2050,6 +2050,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         for (auto& rk : ranks_)
             if (rk->stager.enabled()) stage_rows = std::max(stage_rows, rk->stager.min_rows());
         sched_.set_stage_rows(stage_rows);
+        /* --prefix-cache-reserve step keeps the quarter on a pool that lends (start() decided). */
+        sched_.set_pool_lends(lending_);
         /* The shortest prompt a span pays for where routed experts are read from host memory: a
          * spanned step runs at the full plan, which lends the expert slab nothing, while every
          * other step runs at the span's shared level and lends it the span's extra rows. On

@@ -1594,16 +1594,30 @@ those blocks are copied to host memory like any conversation's, so a victim that
 back by a restore; without one, the next turn's trim (below) or an eviction may take them first.
 
 A restore is one of the requests VRAM is given up for. The cache keeps a quarter of the pool free
-after each turn, and a returning conversation larger than that takes the VRAM copies of other
-stored conversations too, the way an admission under pressure does: those with a host copy first,
-then those whose copy was still on its way, once it lands. Nothing is lost by it, since each keeps
-its host copy, and it never takes the returning conversation's own blocks, a conversation a
-running request reads, or one a waiting request has just brought back. A turn that has just
-finished holds its blocks until the next step, so a conversation returning right behind it waits
-that one step before it settles for less. Only when the pool cannot hold the whole conversation
-even then does it come back in part, and on a hybrid model it then ends at the deepest snapshot it
-reaches, where its next turn resumes; `radiance:prefix_restore_cuts_total` counts these (`/sessions`
-`moved.restore_cuts`).
+after each turn (`--prefix-cache-reserve`, below), and a returning conversation larger than that
+takes the VRAM copies of other stored conversations too, the way an admission under pressure does:
+those with a host copy first, then those whose copy was still on its way, once it lands. Nothing
+is lost by it, since each keeps its host copy, and it never takes the returning conversation's own
+blocks, a conversation a running request reads, or one a waiting request has just brought back. A
+turn that has just finished holds its blocks until the next step, so a conversation returning
+right behind it waits that one step before it settles for less. Only when the pool cannot hold the
+whole conversation even then does it come back in part, and on a hybrid model it then ends at the
+deepest snapshot it reaches, where its next turn resumes; `radiance:prefix_restore_cuts_total`
+counts these (`/sessions` `moved.restore_cuts`).
+
+**What a finished turn leaves free: `--prefix-cache-reserve`.** After every finished turn the cache
+gives back blocks until a quarter of the pool is free (`quarter`, the default), so the next request
+finds room without paying an eviction. Without a host tier that erases idle conversations: with
+live sequences and idle ones together above three quarters of the pool, each finished turn drops
+the least recently used, and its next turn prefills again (on Qwen3.8-27B FP8 a quarter of the
+pool is about 140K tokens, three 45K-token agent sessions; a miss on a 184K session cost 173 s
+against 3 s on a hit). `step` keeps free only what one step can take -- a prefill chunk, and a
+block a sequence for its verify rows -- so idle conversations stay cached up to the whole pool and
+each request evicts the least recently used ones as it needs their room (one round of the cache's
+LRU walk under the step lock, 50-150 us a chunk); a preempted request counts those blocks as room
+for its recompute. A pool that lends its free blocks to the expert slab (`--placement auto` or
+`expert_tiered` on a model whose experts do not fit) keeps the quarter either way, since there it
+is expert residency. Startup says which applies.
 
 Every stored conversation expires: one unused for `--prefix-cache-ttl` seconds is removed from
 whichever tier holds it (VRAM blocks to the pool, host slot to the arena, snapshots to the store). A
@@ -2105,6 +2119,7 @@ by 0.002-0.003 nats.
 | `--checkpoint-policy NAME` | geometric-backoff | also `tip-only`, `keep-all` |
 | `--prefix-resume MODE` | exact | `exact`: a prefix hit resumes only where an idle server's cold prefill of the prompt starts a chunk, and a prompt's tail snapshot is taken where its last chunk starts, so a hit answers bit-identically to a cold run; an interval past the chunk is rounded up to a multiple of it. `nearest`: the deepest snapshot or block, up to a chunk less re-prefilled a turn |
 | `--no-prefix-cache` | prefix cache on | disable prefix caching |
+| `--prefix-cache-reserve MODE` | quarter | what the prefix cache leaves free after a finished turn: `quarter` of the pool, or `step`, one step's room, keeping idle conversations until a request needs their room; a lending pool keeps the quarter (§4.8) |
 
 **Parallel**
 

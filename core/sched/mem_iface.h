@@ -216,11 +216,12 @@ struct IPrefixCache {
     /* Release the least recently used entries and their KV references. The scheduler tries this
      * before preempting a running request. */
     virtual int64_t evict(int64_t n_entries) = 0;
-    /* Free up to `n_entries` for the reserve without losing anything a later turn needs. Unlike
-     * evict(), it skips entries a live sequence still holds (no block would be freed) and entries
-     * whose only copy is in VRAM. An entry is one block in each cached group, or more in a group
-     * whose blocks are shorter than the entry (PrefixCache::blocks_per_entry). Returns the number
-     * of entries freed. */
+    /* Free up to `n_entries` for the reserve (Scheduler::trim_prefix_cache). It skips entries a
+     * live sequence still holds (no block would be freed). With a host tier it frees only VRAM
+     * copies whose host copy has landed, so nothing a later turn needs is lost; without one (or
+     * with one attached but off) an entry's only copy is in VRAM and is erased, as evict() would.
+     * An entry is one block in each cached group, or more in a group whose blocks are shorter than
+     * the entry (PrefixCache::blocks_per_entry). Returns the number of entries freed. */
     virtual int64_t trim(int64_t n_entries) = 0;
 
     /* Drop every entry in every tier. Implementations with idle tiers must override this: there,
@@ -236,8 +237,8 @@ struct IPrefixCache {
     }
 
     /* Entries evicted, cumulative. Once the pool fills past the scheduler's reserve (a quarter of
-     * it), the cache evicts prefixes about to be reused; this count rises before the hit rate
-     * falls. */
+     * it, or one step's room under --prefix-cache-reserve step), the cache evicts prefixes about
+     * to be reused; this count rises before the hit rate falls. */
     virtual int64_t evictions() const = 0;
     virtual int64_t ckpt_evictions() const = 0;
     /* ckpt_evictions by reason, and reservations that found nothing to give up

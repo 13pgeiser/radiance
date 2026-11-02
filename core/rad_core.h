@@ -948,6 +948,15 @@ struct Config {
      *   at its last quantum boundary. Up to a chunk less is re-prefilled a turn, and a hit can
      *   differ from a cold run in the last bits (a near-tie in greedy text). */
     bool    prefix_exact = true;
+    /* --prefix-cache-reserve quarter|step: what a publish leaves free
+     * (Scheduler::trim_prefix_cache). quarter (the default) trims the cache after every finished
+     * turn until a quarter of each cached group's pool is free, erasing idle conversations
+     * without a host tier to copy them to. step keeps only what one step can take free (a prefill
+     * chunk and a block a sequence, with its drafts), so idle conversations stay cached up to the
+     * whole pool, and every request that needs their room evicts it then; a preempted request
+     * counts the cache's blocks as room. A pool that lends its free blocks to the expert slab
+     * keeps the quarter either way: there the free blocks are expert residency. */
+    bool    prefix_reserve_step = false;
     /* geometric-backoff | tip-only | keep-all. §19.1 records the default as unmeasured;
      * core/mem/prefix.h ships the two extremes so they can be compared. */
     std::string checkpoint_policy = "geometric-backoff";

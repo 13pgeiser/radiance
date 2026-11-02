@@ -462,6 +462,19 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "-1" }, &c), RAD_E_INVAL);
 }
 
+/* --prefix-cache-reserve is quarter by default and takes quarter or step, nothing else. */
+TEST(prefix_cache_reserve_is_a_quarter_unless_step_is_asked_for) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK(!d.prefix_reserve_step);
+    Config c;
+    CHECK_EQ(parse({ "--prefix-cache-reserve", "step" }, &c), RAD_OK);
+    CHECK(c.prefix_reserve_step);
+    CHECK_EQ(parse({ "--prefix-cache-reserve", "quarter" }, &c), RAD_OK);
+    CHECK(!c.prefix_reserve_step);
+    CHECK_EQ(parse({ "--prefix-cache-reserve", "half" }, &c), RAD_E_INVAL);
+}
+
 /* ================================================================== the table, the parser and the help agree
  *
  * One table (g_flags) drives the help text and the startup report, and a separate chain of ifs
@@ -518,7 +531,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
-        { "--prefix-resume", { "nearest" } },
+        { "--prefix-resume", { "nearest" } }, { "--prefix-cache-reserve", { "step" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },

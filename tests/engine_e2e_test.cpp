@@ -1842,6 +1842,35 @@ TEST(a_prompt_resumed_from_the_prefix_cache_returns_what_a_cold_run_does) {
     CHECK_EQ(s.stop(), 0);
 }
 
+/* --prefix-cache-reserve step reaches the scheduler: the engine tells it after start() whether the
+ * pool lends (Scheduler::set_pool_lends), whose startup line says which reserve applies. A second
+ * request still resumes from the first's conversation, and the reply is the quarter's. */
+TEST(the_step_prefix_cache_reserve_reaches_the_scheduler) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> head = prompt_ids(7, 200);
+    std::vector<int32_t> b = head;
+    for (int32_t t : prompt_ids(9, 90)) b.push_back(t);
+    json reply[2];
+    std::string log[2];
+    for (int step = 0; step < 2; ++step) {
+        std::vector<std::string> args = { "--num-speculative-tokens", "0", "--checkpoint-interval",
+                                          "64" };
+        if (step) args.insert(args.end(), { "--prefix-cache-reserve", "step" });
+        Server s;
+        REQUIRE(s.start(world().qwen35, args));
+        (void)post(s.port, "/completion", completion(head, 8, 0.0, 0, 3));
+        reply[step] = post(s.port, "/completion", completion(b, 24, 0.0, 0, 3));
+        CHECK_EQ(s.stop(), 0);
+        log[step] = s.output();
+    }
+    CHECK(tokens_of(reply[0]) == tokens_of(reply[1]));
+    CHECK_EQ(tokens_of(reply[1]).size(), (size_t)24);
+    CHECK(timing(reply[1], "cache_n") > 0);
+    CHECK(log[1].find("--prefix-cache-reserve step: a finished turn leaves one step's room free") !=
+          std::string::npos);
+    CHECK(log[0].find("--prefix-cache-reserve step") == std::string::npos);
+}
+
 /* What a -v server's block drafter proposed ("drafter 'dflash2': sequence N proposes t1 .. tk"),
  * by request in the order they were sent: the server numbers requests consecutively, and the
  * first one proposes in every case below. Read after stop(), so every line is in. */
