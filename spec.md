@@ -1506,8 +1506,9 @@ Two deviations from upstream are deliberate:
   happened before, which changes with batch composition.
 
 Structured output is GBNF, with JSON schema compiled to a grammar. The grammar state machine runs on
-the host, and a token bitmask per sequence (19 KiB at 151K tokens) is uploaded every step. The
-backend is an interface (`GrammarBackend`); GBNF is the shipped one. Masks are assembled from a plan
+the host, and a token bitmask per constrained position (19 KiB at 151K tokens) is uploaded every
+step, one per distinct mask: positions whose masks are equal share a row of the plane. The backend
+is an interface (`GrammarBackend`); GBNF is the shipped one. Masks are assembled from a plan
 precomputed when the grammar is compiled at admission (`core/sample/gbnf_mask.cpp`; XGrammar's
 adaptive token-mask cache, keyed on stack suffixes), so a mask costs the same for new and seen
 states.

@@ -2860,7 +2860,10 @@ temperature does not issue the stage.
 
 `sample_mask` is where a GBNF grammar lands: the state machine stays on the host, and what crosses
 is a token bitmask per sequence (~19 KB at a 151K vocab), cheap enough to upload every step. A set
-bit means allowed.
+bit means allowed. A row reads the plane row its `mask_row` names, not its own: the engine packs the
+plane, one row per distinct mask (rows with the same mask share one), uploads only the rows it
+wrote, and passes the plane as tall as the logits, since libr3d refuses a shorter one. A row whose
+`mask_row` is -1 or outside the plane is not masked.
 
 `sample_penalties` and `sample_dry` read global token ids from `history` and write this rank's
 logits, so under a split vocabulary they take `vocab_off`, as `sample_topk` does, and a token outside

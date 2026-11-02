@@ -157,10 +157,11 @@ public:
     /* Build the request's grammar state, if it has a grammar. Runs on the scheduler thread, so it
      * should not compile: a server request carries its grammar compiled
      * (SamplingParams::grammar_program) and this only positions a grammar in it. A request
-     * without one is compiled here, at the cost of its mask plan. DRY's breakers come from the
-     * vocabulary's memo (dry_breakers_for), filled by the admitting thread for a server request
-     * (SamplingParams::dry_breaker_set), so a breaker list is scanned once per process, not once
-     * per request and rank. */
+     * without one is compiled here, at the cost of its mask plan. An n-gram whitelist is cut into
+     * this rank's shard here, once, rather than rebuilt from the id list for every row of every
+     * step. DRY's breakers come from the vocabulary's memo (dry_breakers_for), filled by the
+     * admitting thread for a server request (SamplingParams::dry_breaker_set), so a breaker list is
+     * scanned once per process, not once per request and rank. */
     int begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err);
     void end_request(uint64_t req_id);
     /* begin_request is not idempotent: a second call rebuilds the automaton and discards what it
@@ -195,7 +196,8 @@ public:
      * the build stages for, carried into the coupling snapshot.
      *
      * Only what some stage reads is staged: a row's history is the tail its widest enabled window
-     * reads (penalty_last_n 64 by default, not the 2048 bound). */
+     * reads (penalty_last_n 64 by default, not the 2048 bound), and the masks are packed, one
+     * plane row per distinct mask rather than one per sampled row. */
     int build_step(const std::vector<Request*>& reqs, int64_t step = -1);
 
     /* Stage `n` greedy rows for a drafter: no penalties, mask or history, and no RNG use, so
@@ -227,12 +229,20 @@ public:
         return cur_stage_;
     }
     /* Staged row `row`'s bitmask as `run` uploads it: this rank's shard, `mask_words()` words,
-     * meaningful only where the row carries RAD_SP_MASK. */
-    const uint32_t* staged_mask(int64_t row) const { return mask_stage_ + row * mask_words_; }
+     * at the plane row the row's mask_row names; null where the row carries no RAD_SP_MASK.
+     * Plane rows are packed (staged_mask_rows), so two rows with one mask share one. */
+    const uint32_t* staged_mask(int64_t row) const {
+        if (!cur_stage_ || row < 0 || row >= n_seq_) return nullptr;
+        const DeviceSampleParams& p = cur_stage_[row];
+        if (!(p.flags & RAD_SP_MASK) || p.mask_row < 0 || p.mask_row >= n_masked_) return nullptr;
+        return mask_stage_ + (int64_t)p.mask_row * mask_words_;
+    }
     int64_t         mask_words() const { return mask_words_; }
     /* Staged row `row`'s n-gram ban pair {n, window}, as the last build_step staged it: a greedy
      * build leaves it, since that step's upload may not have read it yet. */
     const int32_t*  staged_ngram(int64_t row) const { return ngram_stage_ + 2 * row; }
+    /* The mask plane's rows the last build wrote, all `run` uploads of it. */
+    int64_t         staged_mask_rows() const { return n_masked_; }
     /* The history columns `run` uploads per row: the widest row's tail, rounded up to 16 tokens
      * (a 16-byte multiple for both the id and the breaker plane), at most max_hist. */
     int64_t         staged_hist_width() const { return hist_w_; }
@@ -240,6 +250,13 @@ public:
     const int32_t*  staged_hist(int64_t row) const { return hist_stage_ + row * cfg_.max_hist; }
     /* Staged row `row`'s DRY breaker marks beside its history, the same length. */
     const uint8_t*  staged_breakers(int64_t row) const { return brk_stage_ + row * cfg_.max_hist; }
+    /* Staged row `row`'s n-gram whitelist words (this rank's shard), meaningful only where the
+     * row's ban pair has a positive n. */
+    const uint32_t* staged_whitelist(int64_t row) const {
+        return ngram_wl_stage_ + row * mask_words_;
+    }
+    /* What `run` issues and uploads beside the rows, for checking a build without a device. */
+    bool staged_any_whitelist() const { return any_ngram_wl_; }
     /* Staged row `row`'s bound coupled state, as `run` uploads it: all-zero where the row carries
      * none (bonus row, greedy row, uncoupled step). Lets a build be checked without a device. */
     const RadMtpCoupleState& staged_couple(int64_t row) const { return couple_stage_[row]; }
@@ -271,10 +288,15 @@ private:
 
     /* `dry` holds the resolved sequence breakers, shared with every request and rank naming the
      * same list (dry_breakers_for); null or empty when the request sent none. Empty does not mean
-     * DRY is off; DRY runs whenever its multiplier is set. */
+     * DRY is off; DRY runs whenever its multiplier is set.
+     *
+     * `wl` is the n-gram ban's whitelist cut to this rank's shard, mask_words_ words, and
+     * `wl_any` whether that shard exempts anything. Empty when the request whitelists nothing. */
     struct SeqState {
         std::unique_ptr<GrammarBackend> grammar;
         std::shared_ptr<const DryBreakers> dry;
+        std::vector<uint32_t>           wl;
+        bool                            wl_any = false;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
@@ -286,10 +308,16 @@ private:
         int               couple_n = 0;
     };
 
-    /* Mask staged row `row` to the reasoning block's close token, once the budget is spent
-     * inside the block. A grammar mask on the row wins: the close is forced only where the
-     * grammar admits it, otherwise at a later position. */
-    void force_close(DeviceSampleParams& p, int64_t row, int32_t close);
+    /* Mask a staged row to the reasoning block's close token, once the budget is spent inside the
+     * block. A grammar mask on the row wins: the close is forced only where the grammar admits
+     * it, otherwise at a later position. `full` is the row's whole-vocabulary grammar mask under
+     * a split vocabulary (null otherwise), and `own_slot` whether the row's grammar mask has a
+     * plane row of its own, which the close may then overwrite: a shared one belongs to earlier
+     * rows too, so the close takes a new plane row. Returns whether it masked the row (false
+     * where the grammar does not admit the close). */
+    bool force_close(DeviceSampleParams& p, int32_t close, const uint32_t* full, bool own_slot);
+    /* This rank's window of a whole-vocabulary bitmask, into `dst`, `mask_words_` words. */
+    void shard_into(const uint32_t* full, int64_t full_words, uint32_t* dst) const;
 
     SamplerConfig    cfg_{};
     const VocabView* vocab_ = nullptr;
@@ -361,6 +389,13 @@ private:
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;
+    /* Mask plane rows the last build wrote. A masked row's mask_row indexes them, so the plane is
+     * packed: `run` uploads these rows only, not one per sampled row, and a row whose mask equals
+     * the previous masked row's (a draft window inside a JSON string, a lazy grammar's free
+     * stretch) shares that row. The operand stays n_seq_ rows tall, because libr3d's mask kernel
+     * refuses a plane shorter than the logits; the rows past n_masked_ are stale and no row names
+     * them. */
+    int64_t n_masked_   = 0;
     /* History columns uploaded per row: the widest staged tail, rounded up to 16 tokens. Every
      * stage reads only its row's [hist_off, hist_off + hist_len), so the columns past a row's own
      * tail are never read. */
@@ -376,9 +411,11 @@ private:
      * the exemption plane uploaded and passed to sample_ngram_ban. */
     bool    any_ngram_wl_ = false;
 
-    /* The whole-vocabulary mask the grammar fills, from which this rank's shard is cut. Used
-     * only when the head is sharded; see declare(). */
+    /* The whole-vocabulary mask the grammar fills, from which this rank's shard is cut, and the
+     * last one staged, which a new mask is compared with before it takes a plane row. Used only
+     * when the head is sharded; see declare(). */
     std::vector<uint32_t> mask_full_;
+    std::vector<uint32_t> mask_prev_;
 
     /* Debug-level timing of the grammar mask, build_step and accept_token. The mask walk is
        scheduler-thread work that can set the step time of a constrained request. */
@@ -392,7 +429,6 @@ private:
     int64_t build_n_       = 0;
     double  accept_us_     = 0.0;
     int64_t accept_n_      = 0;
-    void shard_mask(uint32_t* dst) const;
 
     /* Requests whose grammar died this step. The engine drains and cancels them, so one bad
      * request does not stop the step loop. */

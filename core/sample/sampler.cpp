@@ -76,21 +76,39 @@ static const char* const kLazyNoTrigger =
 /* Copy this rank's window out of a whole-vocabulary bitmask. The engine splits the head on a
  * multiple of 32, so `vocab_off` is normally word-aligned; the bitwise path covers any other
  * shard boundary, where a misaligned copy would admit the wrong tokens. */
-void Sampler::shard_mask(uint32_t* dst) const {
-    const int64_t full = (int64_t)mask_full_.size();
+void Sampler::shard_into(const uint32_t* full, int64_t full_words, uint32_t* dst) const {
     std::memset(dst, 0, (size_t)mask_words_ * 4);
     if ((cfg_.vocab_off & 31) == 0) {
         const int64_t w0 = cfg_.vocab_off >> 5;
-        const int64_t n  = std::min(mask_words_, full - w0);
-        if (n > 0) std::memcpy(dst, mask_full_.data() + w0, (size_t)n * 4);
+        const int64_t n  = std::min(mask_words_, full_words - w0);
+        if (n > 0) std::memcpy(dst, full + w0, (size_t)n * 4);
+        /* The last word's bits past this shard are the next rank's tokens. No stage reads them,
+         * but a shard cut from an id list has them clear, and so does this one. */
+        if (n == mask_words_ && (cfg_.n_vocab_local & 31))
+            dst[mask_words_ - 1] &= (1u << (uint32_t)(cfg_.n_vocab_local & 31)) - 1u;
         return;
     }
     for (int64_t i = 0; i < cfg_.n_vocab_local; ++i) {
         const int64_t g = cfg_.vocab_off + i;
-        if (g >= cfg_.n_vocab) break;
-        if (mask_full_[(size_t)(g >> 5)] & (1u << (uint32_t)(g & 31)))
+        if (g >= cfg_.n_vocab || (g >> 5) >= full_words) break;
+        if (full[(size_t)(g >> 5)] & (1u << (uint32_t)(g & 31)))
             dst[i >> 5] |= 1u << (uint32_t)(i & 31);
     }
+}
+
+/* The ids of `ids` inside [off, off + local), as a bitmask of `words` words; whether any is. The
+ * n-gram ban's whitelist, cut to one rank's shard: global ids outside it exempt nothing there. */
+static bool cut_ids(const std::vector<int32_t>& ids, int64_t off, int64_t local, uint32_t* w,
+                    int64_t words) {
+    std::memset(w, 0, (size_t)words * 4);
+    bool any = false;
+    for (int32_t id : ids) {
+        const int64_t at = (int64_t)id - off;
+        if (at < 0 || at >= local) continue;
+        w[at >> 5] |= 1u << (uint32_t)(at & 31);
+        any = true;
+    }
+    return any;
 }
 
 /* How much of a row's history its stages can read. Each windows the tail of the staged span:
@@ -183,6 +201,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
      * window is staged. */
     mask_words_ = grammar_mask_words(cfg_.n_vocab_local);
     mask_full_.assign((size_t)grammar_mask_words(cfg_.n_vocab), 0u);
+    if (vocab_parallel()) mask_prev_.assign(mask_full_.size(), 0u);
 
     const int64_t rows = rows_for(cfg_);
     const int64_t nv   = cfg_.n_vocab_local;
@@ -626,6 +645,14 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         }
     }
 
+    /* The ban's whitelist, cut to this rank's shard once. Rebuilding it from the id list on every
+     * row of every step cost up to milliseconds a row (2^20 ids are accepted). */
+    if (ngram_ban_on(sp) && !sp.ngram_whitelist.empty()) {
+        st.wl.assign((size_t)mask_words_, 0u);
+        st.wl_any = cut_ids(sp.ngram_whitelist, cfg_.vocab_off, cfg_.n_vocab_local, st.wl.data(),
+                            mask_words_);
+    }
+
     st.think.start(sp.reasoning);
     seqs_[req_id] = std::move(st);
     return RAD_OK;
@@ -693,7 +720,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
     const auto t_build = std::chrono::steady_clock::now();
     const int64_t cap = rows_for(cfg_);
+    const bool split = vocab_parallel();
+    const int64_t full_words = (int64_t)mask_full_.size();
     n_seq_ = 0;
+    n_masked_ = 0;
     hist_w_ = 0;
     any_brk_ = false;
     any_late_ = false;
@@ -706,6 +736,9 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     couple_build_.step = step;
     couple_build_.rows = 0;
     couple_build_.seqs.clear();
+    /* Under a split vocabulary, whether mask_prev_ holds the whole-vocabulary mask plane row
+     * n_masked_ - 1 was cut from; a forced close rewrites that row and clears it. */
+    bool prev_full = false;
 
     /* DRY's host half for one row whose history `h[0, take)` is staged. Over the window the
      * kernel uses (the tail of the row, `dry_penalty_last_n` long when positive) it computes the
@@ -733,6 +766,23 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         for (int64_t i = 0; i < win; ++i) f[i] = brk->is_single(h[w0 + i]) ? 1 : 0;
         any_brk_ = true;
         return true;
+    };
+
+    /* The ban's whitelist words for row `row`. Every row that runs the ban gets its words freshly
+     * written -- the plane is uploaded whole with the ban, so a row must never read another
+     * request's stale exemptions. A request begun here carries its shard (begin_request); one
+     * staged without it is cut from its id list, as every row was. */
+    auto stage_whitelist = [&](int64_t row, const SeqState* st, const SamplingParams& sp) {
+        uint32_t* w = ngram_wl_stage_ + row * mask_words_;
+        bool any;
+        if (st && !st->wl.empty()) {
+            any = st->wl_any;
+            if (any) std::memcpy(w, st->wl.data(), (size_t)mask_words_ * 4);
+            else     std::memset(w, 0, (size_t)mask_words_ * 4);
+        } else {
+            any = cut_ids(sp.ngram_whitelist, cfg_.vocab_off, cfg_.n_vocab_local, w, mask_words_);
+        }
+        if (any) any_ngram_wl_ = true;
     };
 
     for (Request* r : reqs) {
@@ -885,21 +935,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * its predecessor's values. */
             ngram_stage_[2 * row]     = (int32_t)sp.ngram_ban_n;
             ngram_stage_[2 * row + 1] = (int32_t)sp.ngram_window;
-
-            /* The ban's whitelist, cut to this rank's shard like the grammar mask (shard_mask):
-             * global ids outside it exempt nothing here. Every row that runs the ban gets its
-             * words freshly written -- the plane is uploaded whole with the ban, so a row must
-             * never read another request's stale exemptions. */
-            if (ngram) {
-                uint32_t* w = ngram_wl_stage_ + row * mask_words_;
-                std::memset(w, 0, (size_t)mask_words_ * 4);
-                for (int32_t id : sp.ngram_whitelist) {
-                    const int64_t at = (int64_t)id - cfg_.vocab_off;
-                    if (at < 0 || at >= cfg_.n_vocab_local) continue;
-                    w[at >> 5] |= 1u << (uint32_t)(at & 31);
-                    any_ngram_wl_ = true;
-                }
-            }
+            if (ngram) stage_whitelist(row, st, sp);
 
             /* Greedy over a split vocabulary is a top-1 chain row, not an argmax: sample_argmax
              * writes a column of this rank's shard, not a token id. Top-k plus the merge produce
@@ -912,8 +948,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
             if (sp.greedy()) {
-                if (vocab_parallel() || want_lp) p.top_k = 1;
-                else                             p.flags |= RAD_SP_GREEDY;
+                if (split || want_lp) p.top_k = 1;
+                else                  p.flags |= RAD_SP_GREEDY;
             }
             if (want_lp) p.flags |= RAD_SP_LOGPROBS;
             if (sp.xtc_probability > 0.0f) p.flags |= RAD_SP_XTC;
@@ -949,8 +985,14 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 if (ngram && take >= sp.ngram_ban_n) any_ngram_ = true;
             }
 
+            /* The row's whole-vocabulary grammar mask under a split vocabulary, for the forced
+             * close; whether its plane row is its own (not shared with an earlier row). */
+            const uint32_t* row_full = nullptr;
+            bool own_slot = false;
             if (gr && !dead && !row_dead && gr->constrains()) {
-                uint32_t* dst = mask_stage_ + row * mask_words_;
+                /* Filled straight into the next free plane row on a whole vocabulary; under a
+                 * split one into mask_full_, which this rank's shard is cut from. */
+                uint32_t* const next = mask_stage_ + n_masked_ * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the
                  * scheduler thread while the rank threads wait at the barrier. */
@@ -960,12 +1002,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                  * by duration: a computed mask can be as fast as a memo hit on a large
                  * vocabulary. */
                 const uint64_t w0 = inst ? st->grammar->masks_walked() : 0;
-                if (!vocab_parallel()) {
-                    s = st->grammar->fill_mask(dst, mask_words_);
-                } else {
-                    s = st->grammar->fill_mask(mask_full_.data(), (int64_t)mask_full_.size());
-                    if (s >= 0) shard_mask(dst);
-                }
+                if (!split) s = st->grammar->fill_mask(next, mask_words_);
+                else        s = st->grammar->fill_mask(mask_full_.data(), full_words);
                 if (inst) {
                     const double us = std::chrono::duration<double, std::micro>(
                                           std::chrono::steady_clock::now() - t0).count();
@@ -1000,25 +1038,52 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                              "failing that request", (unsigned long long)r->id);
                     failed_.push_back(r->id);
                 } else {
-                    p.mask_row = (int32_t)row;
+                    /* The plane row: the previous masked row's when the mask is the same (a draft
+                     * window inside a JSON string repeats one mask), else the next one. Masks are
+                     * compared whole, so a shared row admits exactly what a fresh one would. */
+                    int64_t slot;
+                    if (!split) {
+                        own_slot = !(n_masked_ > 0 &&
+                                     std::memcmp(next - mask_words_, next,
+                                                 (size_t)mask_words_ * 4) == 0);
+                        slot = own_slot ? n_masked_++ : n_masked_ - 1;
+                    } else {
+                        own_slot = !(prev_full &&
+                                     std::memcmp(mask_prev_.data(), mask_full_.data(),
+                                                 (size_t)full_words * 4) == 0);
+                        if (own_slot) {
+                            slot = n_masked_++;
+                            shard_into(mask_full_.data(), full_words,
+                                       mask_stage_ + slot * mask_words_);
+                            mask_full_.swap(mask_prev_);
+                            prev_full = true;
+                        } else {
+                            slot = n_masked_ - 1;
+                        }
+                        row_full = mask_prev_.data();
+                    }
+                    p.mask_row = (int32_t)slot;
                     p.flags |= RAD_SP_MASK;
                     if ((int)log_level() >= (int)Log::Trace) {
                         /* Tokens the grammar allows on this rank. Zero is legal under sharding,
                          * when the admissible set lives on another rank. */
+                        const uint32_t* m = mask_stage_ + slot * mask_words_;
                         int64_t bits = 0;
-                        for (int64_t w = 0; w < mask_words_; ++w)
-                            bits += __builtin_popcount(dst[w]);
+                        for (int64_t w = 0; w < mask_words_; ++w) bits += __builtin_popcount(m[w]);
                         RAD_TRACE("sampler: req %llu row %lld mask allows %lld of %lld local "
-                                  "tokens (vocab_off %lld)", (unsigned long long)r->id,
-                                  (long long)row, (long long)bits,
-                                  (long long)cfg_.n_vocab_local, (long long)cfg_.vocab_off);
+                                  "tokens (vocab_off %lld, plane row %lld)",
+                                  (unsigned long long)r->id, (long long)row, (long long)bits,
+                                  (long long)cfg_.n_vocab_local, (long long)cfg_.vocab_off,
+                                  (long long)slot);
                     }
                 }
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
-                force_close(p, row, sp.reasoning.close);
+            /* A close that rewrote or added the last plane row leaves mask_prev_ matching none. */
+            if (budget && think.inside() && think.body >= sp.thinking_budget &&
+                force_close(p, sp.reasoning.close, row_full, own_slot))
+                prev_full = false;
 
             if (want_lp) {
                 /* Temperature the candidate value carries: early and late, each counted only
@@ -1051,34 +1116,41 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         build_us_ += std::chrono::duration<double, std::micro>(
                          std::chrono::steady_clock::now() - t_build).count();
         if (++build_n_ == 256) {
-            RAD_DEBUG("sampler: build_step %.3f ms mean over 256 (%lld rows, %lld history "
-                      "columns)", build_us_ / 256000.0, (long long)n_seq_, (long long)hist_w_);
+            RAD_DEBUG("sampler: build_step %.3f ms mean over 256 (%lld rows, %lld mask rows, "
+                      "%lld history columns)",
+                      build_us_ / 256000.0, (long long)n_seq_, (long long)n_masked_,
+                      (long long)hist_w_);
             build_us_ = 0; build_n_ = 0;
         }
     }
     return RAD_OK;
 }
 
-void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
-    uint32_t* dst = mask_stage_ + row * mask_words_;
+bool Sampler::force_close(DeviceSampleParams& p, int32_t close, const uint32_t* full,
+                          bool own_slot) {
     const int64_t at = (int64_t)close - cfg_.vocab_off;
     const bool local = at >= 0 && at < cfg_.n_vocab_local;
-    if (p.flags & RAD_SP_MASK) {
-        /* Check the grammar's mask. Under a split vocabulary use mask_full_, since the close may
-         * be another rank's column. */
+    const bool masked = (p.flags & RAD_SP_MASK) != 0;
+    if (masked) {
+        /* Check the grammar's mask. Under a split vocabulary use the whole-vocabulary one, since
+         * the close may be another rank's column. */
+        const uint32_t* own = mask_stage_ + (int64_t)p.mask_row * mask_words_;
         const bool admitted =
-            vocab_parallel()
-                ? close < (int64_t)mask_full_.size() * 32 &&
-                      (mask_full_[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u
-                : local && (dst[at >> 5] >> (uint32_t)(at & 31)) & 1u;
-        if (!admitted) return;
+            full ? close >= 0 && close < (int64_t)mask_full_.size() * 32 &&
+                       ((full[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u)
+                 : local && ((own[at >> 5] >> (uint32_t)(at & 31)) & 1u);
+        if (!admitted) return false;
     }
     /* One admissible token, on the rank that holds its column. Other ranks mask the whole row,
-     * which the candidate merge reads as no candidates from them. */
+     * which the candidate merge reads as no candidates from them. The row's own plane row is
+     * rewritten; one it shares with earlier rows is theirs too, so it takes a new one. */
+    const int64_t slot = masked && own_slot ? p.mask_row : n_masked_++;
+    uint32_t* dst = mask_stage_ + slot * mask_words_;
     std::memset(dst, 0, (size_t)mask_words_ * 4);
     if (local) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
-    p.mask_row = (int32_t)row;
+    p.mask_row = (int32_t)slot;
     p.flags |= RAD_SP_MASK;
+    return true;
 }
 
 int Sampler::build_greedy(int64_t n) {
@@ -1091,6 +1163,7 @@ int Sampler::build_greedy(int64_t n) {
         return RAD_E_FULL;
     }
     n_seq_ = n;
+    n_masked_ = 0;
     hist_w_ = 0;
     any_brk_ = false;
     any_late_ = false;
@@ -1160,8 +1233,7 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     const bool any_ngram = any_ngram_;
 
     /* Async copies on the compute stream, only of what some row reads. The mask is 19 KiB per
-     * constrained sequence at a 151K vocab, which keeps a host-side grammar affordable
-     * (spec §13). */
+     * distinct mask at a 151K vocab, which keeps a host-side grammar affordable (spec §13). */
     RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_), cur_stage_,
                              n_seq_ * (int64_t)sizeof(DeviceSampleParams), s));
     /* Late rows only for a build_step build; build_greedy clears any_late_. */
@@ -1192,9 +1264,10 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (pass_wl)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_ngram_wl_), ngram_wl_stage_,
                                  n_seq_ * mask_words_ * 4, s));
+    /* The packed plane: one row per distinct mask (n_masked_), not one per sampled row. */
     if (any_mask)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_mask_), mask_stage_,
-                                 n_seq_ * mask_words_ * 4, s));
+                                 n_masked_ * mask_words_ * 4, s));
     if (any_couple_)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_couple_), couple_stage_,
                                  n_seq_ * (int64_t)sizeof(RadMtpCoupleState), s));
@@ -1205,14 +1278,18 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     const RadOperand o_brk = opd_rows(buf_brk_, n_seq_);
     const RadOperand o_ngram = opd_rows(buf_ngram_, n_seq_);
     const RadOperand o_ngram_wl = opd_rows(buf_ngram_wl_, n_seq_);
+    /* n_seq_ rows, not n_masked_: libr3d's sample_mask refuses a plane shorter than the logits
+     * (r3d_rad_sample_mask), and every implementation skips a mask_row outside the plane, so the
+     * taller operand reads only the rows the build wrote. */
     const RadOperand o_mask = opd_rows(buf_mask_, n_seq_);
     const RadOperand o_ci = opd_rows(buf_cand_i_, n_seq_);
     const RadOperand o_cv = opd_rows(buf_cand_v_, n_seq_);
     const RadOperand o_tok = opd_rows(out_tokens, n_seq_);
 
+    /* The list's own array is the operand array rad_issue reads; a vector copy here allocated once
+     * per issued op per step on every rank. */
     auto issue = [&](rad_op op, std::initializer_list<RadOperand> ops) -> int {
-        std::vector<RadOperand> v(ops);
-        return rad_issue(c, op, v.data(), (int)v.size(), n_seq_);
+        return rad_issue(c, op, ops.begin(), (int)ops.size(), n_seq_);
     };
 
     /* The logprobs summary reads the raw logits, before any stage writes them in place. Only for

@@ -3176,6 +3176,7 @@ struct SplitRank {
     std::vector<int32_t> staged(int64_t off, int64_t local) const {
         std::vector<int32_t> ids;
         const uint32_t* m = s.staged_mask(0);
+        if (!m) return ids;
         for (int64_t i = 0; i < local; ++i)
             if ((m[i >> 5] >> (i & 31)) & 1u) ids.push_back((int32_t)(off + i));
         return ids;
@@ -3863,6 +3864,118 @@ TEST(the_ngram_ban_over_its_tail_bans_what_it_bans_over_the_span) {
         for (const Request& q : rq) ch.s.end_request(q.id);
     }
     CHECK(banned > 50);
+}
+
+/* The grammar's masks are packed: rows with the same mask share one plane row and only the rows
+ * the build wrote are uploaded. A draft window inside a repetition repeats its mask; the tokens
+ * are those an unpacked plane gives. A forced close on a row whose mask is shared takes its own
+ * plane row and leaves the earlier row's mask alone. */
+TEST(rows_with_one_mask_share_a_plane_row) {
+    SimpleVocab v({ "a", "b", "c", "x", "z" });
+    HostChain ch(5, 2, 3, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"a\"* \"b\"";
+    Request a = make_req(1, { 4 }, sp);
+    const int32_t da[3] = { 0, 0, 1 };
+    a.n_draft = 3;
+    a.draft = da;
+    std::vector<float> lg;
+    for (int k = 0; k < 4; ++k) {
+        std::vector<float> row = { 1.0f, 0.0f, 3.0f, 2.0f, 4.0f };
+        lg.insert(lg.end(), row.begin(), row.end());
+    }
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    /* a or b at the first three positions (a wins), nothing after b: no row is masked there. */
+    CHECK(tok == (std::vector<int32_t>{ 0, 0, 0, 4 }));
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(n, (int64_t)4);
+    for (int k = 0; k < 3; ++k) CHECK_EQ(p[k].mask_row, 0);
+    CHECK_EQ(ch.s.staged_mask_rows(), (int64_t)1);
+    CHECK_EQ(ch.s.staged_mask(0)[0], 0x3u);
+
+    /* The budget spent after the first draft: row 0 keeps the shared mask, rows 1-2 are forced to
+     * the close (b) on a plane row of their own. */
+    SamplingParams th = sp;
+    th.reasoning.close = 1;
+    th.reasoning.starts_open = true;
+    th.thinking_budget = 1;
+    Request b = make_req(2, { 4 }, th);
+    b.n_draft = 3;
+    b.draft = da;
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    p = ch.s.staged_params(&n);
+    CHECK_EQ(ch.s.staged_mask(0)[0], 0x3u);
+    CHECK_EQ(ch.s.staged_mask(1)[0], 0x2u);
+    CHECK(p[1].mask_row != p[0].mask_row);
+    CHECK_EQ(tok[0], 0);
+    CHECK_EQ(tok[1], 1);
+}
+
+/* The ban's whitelist is cut to the rank's shard once, when the request begins, and every banning
+ * row of it stages that shard: the bits its ids set inside the shard and nothing else, an id outside
+ * the shard or past the vocabulary exempting nothing here. A request staged without begin_request
+ * is cut from its ids per row, as every row was, to the same words. Over a word-aligned and an
+ * unaligned shard; a list that names nothing in the shard leaves the exemption plane unissued. */
+TEST(the_ngram_whitelist_is_cut_once_to_the_shard_its_ids_name) {
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+    for (const int64_t off : { (int64_t)32, (int64_t)37 }) {
+        RadModelMeta meta{};
+        meta.arch_id = "sampler_split";
+        meta.name = "sampler_split";
+        RadBuildCtx bc{};
+        bc.world_size = 2;
+        bc.max_seqs = 2;
+        bc.max_tok = 4;
+        bc.max_ctx = 64;
+        bc.max_spec = 1;
+        bc.scope = "";
+        Builder b(reg, meta, bc);
+        Sampler s;
+        SamplerConfig cfg;
+        cfg.n_vocab = 80;
+        cfg.n_vocab_local = 80 - off;
+        cfg.max_seqs = 2;
+        cfg.max_spec = 1;
+        cfg.world_size = 2;
+        cfg.rank = 1;
+        cfg.vocab_off = off;
+        cfg.max_hist = 16;
+        cfg.max_candidates = 8;
+        REQUIRE(s.declare(&b, cfg) >= 0);
+
+        SamplingParams sp;
+        sp.ngram_ban_n = 2;
+        sp.ngram_window = 8;
+        sp.ngram_whitelist = { 5, (int32_t)off, 50, 79, 200 };
+        Request a = make_req(1, { 1, 2, 1 }, sp), c = make_req(2, { 1, 2, 1 }, sp);
+        const int32_t d[1] = { 3 };
+        a.n_draft = 1;
+        a.draft = d;
+        std::string err;
+        REQUIRE(s.begin_request(a.id, sp, &err) >= 0);
+        CHECK_OK(s.build_step({ &a, &c }));
+        std::vector<uint32_t> want((size_t)s.mask_words(), 0u);
+        for (int32_t id : sp.ngram_whitelist) {
+            const int64_t at = (int64_t)id - off;
+            if (at >= 0 && at < 80 - off) want[(size_t)(at >> 5)] |= 1u << (uint32_t)(at & 31);
+        }
+        for (int64_t row = 0; row < 3; ++row)
+            CHECK(std::memcmp(s.staged_whitelist(row), want.data(),
+                              (size_t)s.mask_words() * 4) == 0);
+        CHECK(s.staged_any_whitelist());
+
+        SamplingParams other = sp;
+        other.ngram_whitelist = { 5, 200 };
+        Request q = make_req(3, { 1, 2, 1 }, other);
+        REQUIRE(s.begin_request(q.id, other, &err) >= 0);
+        CHECK_OK(s.build_step({ &q }));
+        CHECK(!s.staged_any_whitelist());
+        for (int64_t w = 0; w < s.mask_words(); ++w) CHECK_EQ(s.staged_whitelist(0)[w], 0u);
+    }
 }
 
 RAD_TEST_MAIN()
