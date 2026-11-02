@@ -16,8 +16,8 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 enable_language(C)
 
-if(NOT RADIANCE_ABI_VERSION EQUAL 31)
-  message(FATAL_ERROR "exl3r4d is written against radiance ABI 31; the radiance found is ABI "
+if(NOT RADIANCE_ABI_VERSION EQUAL 32)
+  message(FATAL_ERROR "exl3r4d is written against radiance ABI 32; the radiance found is ABI "
                       "${RADIANCE_ABI_VERSION}")
 endif()
 
