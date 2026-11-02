@@ -154,6 +154,7 @@ struct PassStat {
     int64_t played = 0, recorded = 0, audited = 0;
     int64_t issued_unkeyed = 0, issued_refused = 0, issued_first = 0;
     int64_t dispatched = 0, unordered = 0;
+    int64_t live_unordered = 0;   /* dispatches issued live without the barrier bit (RADIANCE_LIVE_OVERLAP) */
 };
 
 struct LiveSnapshot {

@@ -2715,6 +2715,132 @@ TEST(each_recorded_key_is_audited_once_a_period_at_its_own_phase) {
     CHECK(spread);
 }
 
+/* The live overlap's window (live.h), the recorded passes' rule while a pass is issued: an op may
+ * start beside the ops in flight on its queue only when it reads nothing they write and writes
+ * nothing they read or write, nothing opaque is among them, and the run stays under
+ * kTapeOverlapRun. A packet written between two ops, or an op ending in an event, ends the set. */
+namespace {
+using rad::LiveOp;
+using rad::LiveWindow;
+using rad::kTapeOverlapRun;
+
+LiveOp live_op(std::initializer_list<std::pair<uintptr_t, uintptr_t>> rd,
+               std::initializer_list<std::pair<uintptr_t, uintptr_t>> wr, bool opaque = false) {
+    LiveOp o;
+    for (const auto& r : rd) o.rd[o.n_rd++] = r;
+    for (const auto& w : wr) o.wr[o.n_wr++] = w;
+    o.opaque = opaque;
+    return o;
+}
+}  // namespace
+
+TEST(the_live_window_leaves_only_independent_ops_unordered) {
+    LiveWindow w;
+    const unsigned D = rad::RAD_PKT_DISPATCH | rad::RAD_PKT_MINE;
+    const unsigned U = rad::RAD_PKT_DISPATCH | rad::RAD_PKT_UNORDERED | rad::RAD_PKT_MINE;
+    const LiveOp a = live_op({ { 0, 100 } }, { { 1000, 1100 } });
+    const LiveOp b = live_op({ { 0, 100 } }, { { 2000, 2100 } });      /* reads a's input only */
+    const LiveOp c = live_op({ { 1050, 1060 } }, { { 3000, 3100 } });  /* reads a's output */
+    const LiveOp d = live_op({ { 5000, 5100 } }, { { 0, 10 } });       /* writes a's input */
+    const LiveOp e = live_op({ { 2000, 2010 } }, { { 4000, 4100 } });  /* reads b's output */
+
+    /* Nothing known about the queue: the first op is ordered and starts the set. */
+    CHECK(!w.admit(a, 10));
+    CHECK(!w.after(a, 10, 11, D));
+    CHECK_EQ(w.in_flight(), 1);
+    /* Independent: it may start beside `a`, and joins the set. */
+    CHECK(w.admit(b, 11));
+    CHECK(w.after(b, 11, 12, U));
+    CHECK_EQ(w.in_flight(), 2);
+    CHECK_EQ(w.run(), 1);
+    /* A read after a write, and a write after a read, are ordered. */
+    CHECK(!w.admit(c, 12));
+    CHECK(!w.admit(d, 12));
+    /* Ordered, it waits for everything in flight and starts a new set of its own. */
+    CHECK(!w.after(c, 12, 13, D));
+    CHECK_EQ(w.in_flight(), 1);
+    CHECK_EQ(w.run(), 0);
+    /* `b` has finished behind `c`, so its output is no hazard any more. */
+    CHECK(w.admit(e, 13));
+
+    /* Another packet on the queue since the last op (a table patch, a mover wait): ordered. */
+    CHECK(!w.admit(e, 14));
+    CHECK(!w.after(e, 14, 15, D));
+    /* An op whose launch ended in an event packet leaves nothing known in flight. */
+    const LiveOp g = live_op({ { 6000, 6100 } }, { { 7000, 7100 } });
+    CHECK(w.admit(g, 15));
+    CHECK(!w.after(g, 15, 17, rad::RAD_PKT_MINE));
+    CHECK(!w.admit(a, 17));
+    CHECK(!w.after(a, 17, 18, D));
+    /* Several dispatches: the op's last one is ordered behind its first, and the set is it. */
+    CHECK(w.admit(b, 18));
+    CHECK(!w.after(b, 18, 20, D));
+    CHECK_EQ(w.in_flight(), 1);
+    /* An offer the launch did not take (a completion signal rode on the dispatch) is ordered. */
+    CHECK(w.admit(e, 20) == false);                          /* e reads b's output */
+    CHECK(w.admit(a, 20));
+    CHECK(!w.after(a, 20, 21, D));
+    CHECK_EQ(w.in_flight(), 1);
+    /* Opaque on either side: never unordered, and nothing after an opaque op is. */
+    const LiveOp x = live_op({}, {}, /*opaque=*/true);
+    CHECK(!w.admit(x, 21));
+    CHECK(!w.after(x, 21, 22, D));
+    CHECK(!w.admit(b, 22));
+    CHECK(!w.after(b, 22, 23, D));
+
+    /* The run is cut at kTapeOverlapRun, the bound argument slots are reclaimed on. */
+    uint64_t m = 23;
+    int unordered = 0;
+    for (int i = 0; i < 2 * kTapeOverlapRun; ++i) {
+        const uintptr_t base = 100000 + (uintptr_t)i * 1000;
+        const LiveOp y = live_op({ { base, base + 10 } }, { { base + 500, base + 510 } });
+        const bool ok = w.admit(y, m);
+        unordered += w.after(y, m, m + 1, ok ? U : D);
+        ++m;
+        CHECK(w.run() <= kTapeOverlapRun);
+    }
+    CHECK(unordered > 0);
+    CHECK(unordered < 2 * kTapeOverlapRun);
+
+    /* Another thread's packet as the latest, even an ordered kernel behind the op: what it touches
+     * is unknown, so nothing is known in flight and the next op is ordered. */
+    const LiveOp h = live_op({ { 8000, 8100 } }, { { 8200, 8300 } });
+    const LiveOp k = live_op({ { 8400, 8500 } }, { { 8600, 8700 } });
+    CHECK(!w.after(a, m, m + 1, D));
+    ++m;
+    CHECK(w.admit(h, m));
+    CHECK(!w.after(h, m, m + 2, rad::RAD_PKT_DISPATCH));
+    m += 2;
+    CHECK_EQ(w.in_flight(), 0);
+    CHECK(!w.admit(k, m));
+    CHECK(!w.after(k, m, m + 1, D));
+    ++m;
+    /* Nor does a foreign packet in the place of the op's own count as the op's, unordered or
+     * not. */
+    CHECK(w.admit(h, m));
+    CHECK(!w.after(h, m, m + 1, rad::RAD_PKT_DISPATCH | rad::RAD_PKT_UNORDERED));
+    ++m;
+    CHECK_EQ(w.in_flight(), 0);
+    CHECK(!w.admit(k, m));
+
+    /* A reset (a new pass, a lane switch, a host op) orders the next op. */
+    CHECK(!w.after(k, m, m + 1, D));
+    ++m;
+    CHECK(w.admit(h, m));
+    w.reset();
+    CHECK(!w.admit(live_op({ { 9, 10 } }, { { 11, 12 } }), m));
+}
+
+/* Off by default and off where it cannot apply: the host backend writes no packets. */
+TEST(the_live_overlap_is_off_unless_asked_for_and_the_backend_has_packets) {
+    Fixture f;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    loose_op(f);
+    CHECK_OK(f.start());
+    if (!rad::live_overlap_supported()) CHECK(!f.ctx.live_overlap());
+    if (!std::getenv("RADIANCE_LIVE_OVERLAP")) CHECK(!f.ctx.live_overlap());
+}
+
 /* A tape's argument blocks are put on the card at its first play. One that cannot be placed (no
  * room for its arguments) is dropped and its key issued live from then on, as a pass that could not
  * be recorded is, and the step runs: failing inside the play would fail the step after host work

@@ -513,6 +513,15 @@ int     tape_set_overlap(RadTape t, int i, bool on) {
     return dev()->tape_set_overlap ? dev()->tape_set_overlap(t, i, on ? 1 : 0) : RAD_E_UNSUPPORTED;
 }
 int     tape_place(RadTape t) { return dev()->tape_place ? dev()->tape_place(t) : RAD_OK; }
+bool    live_overlap_supported() {
+    return dev()->stream_mark != nullptr && dev()->stream_overlap_next != nullptr;
+}
+int     stream_mark(RadStream s, uint64_t* packets, unsigned* last) {
+    return dev()->stream_mark ? dev()->stream_mark(s, packets, last) : RAD_E_UNSUPPORTED;
+}
+void    stream_overlap_next(RadStream s, uint64_t at) {
+    if (dev()->stream_overlap_next) dev()->stream_overlap_next(s, at);
+}
 bool    dev_integrated(int device) { return dev()->integrated && dev()->integrated(device) > 0; }
 /* These getters answer "" on failure and restore the error slot, so the next
  * rad_dev_last_error reader does not see an unrelated error. `get` fills a buffer of `n` bytes. */

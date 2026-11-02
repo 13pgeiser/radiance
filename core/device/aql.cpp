@@ -617,6 +617,15 @@ struct Stream {
      * launched since the last packet whose barrier bit held it behind everything before. A chained
      * kernel's wait covers only chained blocks, so while this is set the next one keeps its bit. */
     bool            plain_inflight = false;
+    /* For the live overlap (stream_mark, stream_overlap_next): what the latest packet was
+     * (RAD_PKT_DISPATCH, with RAD_PKT_UNORDERED when an offer took its barrier bit; 0 for a
+     * barrier packet), the thread that wrote it (writer_tag), and how many packets at the queue's
+     * tail went out without the barrier bit, for any reason: an offer, a chained kernel behind
+     * another, a played tape's overlap. An offer never makes that run longer than
+     * kTapeOverlapRun. */
+    uint8_t         last_kind = 0;
+    const void*     last_by = nullptr;
+    uint32_t        nobit_run = 0;
 
     void lock() {
         while (busy.exchange(true, std::memory_order_acquire))
@@ -967,7 +976,9 @@ int64_t stuck_ms() {
 /* Reserves packet `idx` once the packet processor has consumed far enough that its slot is free.
  * A launched barrier-bit packet means every packet before it has completed, which a kernel
  * argument slot (read for the kernel's whole run) needs. A played tape clears the bit on at most
- * kTapeOverlapRun consecutive packets (TapeRec::overlap), so the margin is that run plus one. */
+ * kTapeOverlapRun consecutive packets (TapeRec::overlap), and so does a pass issued live under
+ * RADIANCE_LIVE_OVERLAP (Stream::nobit_run counts every packet that went out without it, chained
+ * kernels and other threads' packets included), so the margin is that run plus one. */
 constexpr uint64_t kReserveMargin = (uint64_t)kTapeOverlapRun + 2;
 
 inline int reserve(Stream* s, uint64_t* out) {
@@ -1118,6 +1129,13 @@ inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,
               "the chain record sits in an argument slot's tail, past every kernel's arguments");
 
+/* The live overlap's offer (stream_overlap_next): the stream this thread's next packet may go out
+ * on without the barrier bit, and the packet index it is for. Whatever this thread writes next on
+ * that stream takes it; only a kernel dispatch without a completion signal, written at `at` (no
+ * packet from any thread came between the caller's mark and it), uses it. */
+struct Offer { Stream* s = nullptr; uint64_t at = 0; };
+thread_local Offer t_overlap;
+
 /* rad_memcpy_ranges_record's record: the completion signal this thread's next dispatch on `s`
  * carries, unless a ride is pending there (rad_ride, which it then carries instead), and whether
  * it did. Per thread rather than a stream's ride: another thread's dispatch on the queue in
@@ -1125,12 +1143,23 @@ static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_R
 struct NextDone { Stream* s = nullptr; hsa_signal_t sig{}; bool taken = false; };
 thread_local NextDone t_done;
 
+/* The calling thread, as Stream::last_by names it: the address of a byte each thread has its own
+ * of. */
+inline const void* writer_tag() {
+    thread_local char tag;
+    return &tag;
+}
+
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
             uint64_t* out_idx = nullptr) {
     s->lock();
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
+    if (t_overlap.s == s) t_overlap.s = nullptr;
+    s->last_kind = 0;
+    s->last_by = writer_tag();
+    s->nobit_run = 0;
     s->prev_chained = false;
     s->plain_inflight = false;
     if (out_idx) *out_idx = idx;
@@ -1213,8 +1242,21 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0);
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. */
-    const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle);
+     * the bit, since its completion must cover everything before it. An offer from the live
+     * overlap (stream_overlap_next) is taken by this packet whatever it decides, and used only by
+     * a plain kernel at the packet index it was made for: a chained one has its own rule, and a
+     * packet another thread wrote since the caller's mark is one the window never judged. Nor
+     * past a run of kTapeOverlapRun packets without the bit, chained ones counted, the bound
+     * argument slots are reclaimed on. */
+    bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle);
+    const bool offered = t_overlap.s == s && t_overlap.at == idx;
+    if (t_overlap.s == s) t_overlap.s = nullptr;
+    const bool unordered = offered && keep && !chain && !p->completion_signal.handle &&
+                           s->nobit_run < (uint32_t)kTapeOverlapRun;
+    if (unordered) keep = false;
+    s->last_kind = (uint8_t)(RAD_PKT_DISPATCH | (unordered ? RAD_PKT_UNORDERED : 0u));
+    s->last_by = writer_tag();
+    s->nobit_run = keep ? 0 : s->nobit_run + 1;
     publish(s, idx, header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, keep), setup);
     if (chain) s->chain_issued += blocks_of(p);
     s->prev_chained = chain;
@@ -1346,6 +1388,11 @@ struct PlayRun {
         const uint16_t h = header(HSA_PACKET_TYPE_KERNEL_DISPATCH, acq, rel, ordered);
         __atomic_store_n(reinterpret_cast<uint32_t*>(p), (uint32_t)h | ((uint32_t)r.pkt.setup << 16),
                          __ATOMIC_RELEASE);
+        /* A play takes no live-overlap offer; it withdraws one, as any other packet would. */
+        if (t_overlap.s == s) t_overlap.s = nullptr;
+        s->last_kind = RAD_PKT_DISPATCH;
+        s->last_by = writer_tag();
+        s->nobit_run = ordered ? 0 : s->nobit_run + 1;
         foreign = false;
         if (chain) s->chain_issued += blocks_of(p);
         s->prev_chained = chain;
@@ -1718,6 +1765,22 @@ int a_stream_sync(RadStream rs) {
     const int rc = stream_drain(s);
     if (rc < 0) device_set_error("rad_stream_sync: the queue on device %d faulted", s->ord);
     return rc;
+}
+
+/* ---- the live overlap (DeviceBackend::stream_mark, stream_overlap_next). The count is the
+ * queue's write index, which every packet writer advances under the queue lock. */
+int a_stream_mark(RadStream rs, uint64_t* packets, unsigned* last) {
+    Stream* s = ours(rs);
+    if (!s || !packets || !last) return RAD_E_INVAL;
+    s->lock();
+    *packets = s->wr;
+    *last = s->last_kind | (s->last_by == writer_tag() ? RAD_PKT_MINE : 0u);
+    s->unlock();
+    return RAD_OK;
+}
+
+void a_stream_overlap_next(RadStream rs, uint64_t at) {
+    t_overlap = Offer{ rs ? ours(rs) : nullptr, at };
 }
 
 /* ---- events.
@@ -4325,6 +4388,8 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.memcpy_ranges_record = a_memcpy_ranges_record;
         g_aql.tape_place = a_tape_place;
+        g_aql.stream_mark = a_stream_mark;
+        g_aql.stream_overlap_next = a_stream_overlap_next;
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;

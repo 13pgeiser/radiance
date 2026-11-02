@@ -116,6 +116,7 @@ void populated(LiveSnapshot& s) {
     s.link.kv_streaming = true; s.link.kv_stream_active = true; s.link.kv_stream_bytes = 600;
     s.passes.present = true;
     s.passes.played = 10; s.passes.recorded = 2;
+    s.passes.unordered = 7; s.passes.live_unordered = 5;
 }
 
 struct Dash {
@@ -233,6 +234,8 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK(s["link"].value("kv_streaming", false));
     CHECK(s["link"].value("kv_stream_active", false));
     CHECK_EQ(s["passes"].value("played", (int64_t)0), (int64_t)10);
+    CHECK_EQ(s["passes"].value("unordered", (int64_t)0), (int64_t)7);
+    CHECK_EQ(s["passes"].value("live_unordered", (int64_t)0), (int64_t)5);   /* RADIANCE_LIVE_OVERLAP */
     CHECK_EQ(s["ckpt_evictions"].value("store_full", (int64_t)0), (int64_t)3);
     CHECK_EQ(s["hit_cuts"].value("no_snapshot", (int64_t)0), (int64_t)2);
     CHECK_EQ(s["hit_cuts"].value("resumed_below", (int64_t)0), (int64_t)4);

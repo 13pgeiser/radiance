@@ -4190,6 +4190,7 @@ TranslateGemma 18.3 ms a step, against 19.8-20.5.
 | `RADIANCE_LOG_STEPS` | log one line per step: its phase, sequences, and each one's token count and context (§4.5) |
 | `RADIANCE_LORA_SKIP_IDLE_POOLS` | `1`: a step issues no runtime LoRA ops at a targeted GEMM whose pool none of the adapters its rows name targets (§4.9.1), and the pools in use are part of a recorded pass's key. Off by default, since it changes bytes: an exact -0 in such a GEMM's output stays -0 instead of becoming +0 through the zeroed pool, for the rows of the steps whose adapters leave the pool idle |
 | `RADIANCE_TAPE_POOL` | `0`: allocate each recorded pass's kernel-argument block when the pass is first played and free it when the pass goes, instead of handing the blocks of idle passes on to the next recordings (a card keeps at most 4 blocks and 4 MiB of them). For telling a card run that shows wrong arguments whether the reuse is the cause. AQL backend only |
+| `RADIANCE_LIVE_OVERLAP` | `1`: a pass issued live (a mixed step, a first sighting, a recording or an audit, a generator pass) leaves a dispatch without the barrier bit where it touches nothing the dispatches in flight on its queue write, the rule a played pass follows (`core/runtime/live.h`). `/stats` counts the dispatches it left unordered as `passes.live_unordered`. Off by default; AQL backend only |
 
 Engine development has its own instruments: `RADIANCE_DEBUG_*` (residual probes, routing and issue
 dumps), `RADIANCE_OP_ORACLE*` (named ops checked against `libref` on the operands the model issued;

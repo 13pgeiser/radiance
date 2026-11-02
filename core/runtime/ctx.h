@@ -18,6 +18,7 @@
 #pragma once
 #include "../rad_core.h"
 #include "arena.h"
+#include "live.h"
 #include "rank_barrier.h"
 #include "residency.h"
 #include "stager.h"
@@ -39,6 +40,9 @@ namespace rad {
 class Registry;
 struct XpState;
 struct XpLayer;
+
+static_assert(LiveOp::kMax >= MAX_OPERANDS + 1,
+              "a live op's ranges: every operand and the scratch");
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
 
@@ -374,11 +378,13 @@ public:
     /* How each pass was run. A play writes recorded packets; every other outcome walks the issue
      * path. `issued_*` split unplayed passes by cause: no key, key refused, key seen first time.
      * `audited` counts plays re-issued to check the tape. `dispatched` is the kernels plays wrote,
-     * `unordered` those without the barrier bit (haz_mark). Same threading as ar_calls. */
+     * `unordered` those without the barrier bit (haz_mark), `live_unordered` the ones issued live
+     * without it (RADIANCE_LIVE_OVERLAP, live.h). Same threading as ar_calls. */
     struct PassCounts {
         int64_t played = 0, recorded = 0, audited = 0;
         int64_t issued_unkeyed = 0, issued_refused = 0, issued_first = 0;
         int64_t dispatched = 0, unordered = 0;
+        int64_t live_unordered = 0;
     };
     PassCounts  pass_counts() const {
         PassCounts c;
@@ -390,8 +396,11 @@ public:
         c.issued_first   = pc_first_.load(std::memory_order_relaxed);
         c.dispatched     = pc_dispatched_.load(std::memory_order_relaxed);
         c.unordered      = pc_unordered_.load(std::memory_order_relaxed);
+        c.live_unordered = pc_live_unordered_.load(std::memory_order_relaxed);
         return c;
     }
+    /* Whether passes issued live are issued under the hazard window (live.h). */
+    bool        live_overlap() const { return live_on_; }
     void*       arena_base()   const { return arena_.base(); }
     void*       scratch()      const { return arena_.scratch(); }
 
@@ -575,8 +584,21 @@ private:
     std::vector<HazOp> haz_ops_;
     std::vector<std::pair<uintptr_t, uintptr_t>> haz_rng_;
     void haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
-                  int rec1);
+                  int rec1, const LiveOp* known = nullptr);
     int  haz_mark(PassTape& t);
+    /* One issued op's ranges, haz_note's rule: weights are left out, a weight table's pointer
+     * array is read, scratch is read and written. */
+    void haz_ranges(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd,
+                    LiveOp* out) const;
+
+    /* ---- the live overlap (live.h): one window per lane's queue, the op being issued, and
+     * whether the step path runs it at all (RADIANCE_LIVE_OVERLAP=1 on a backend with packets, and
+     * nothing that must see every packet ordered: per-op profiling, the oracle). A staged pass is
+     * never under it: the stager writes weights mid-pass, which the ranges leave out. */
+    bool       live_on_ = false;
+    LiveWindow live_[2];
+    LiveOp     live_op_;
+    void       live_reset() { live_[0].reset(); live_[1].reset(); }
 
     /* Recorded passes kept, least recently used out. A drafting step plays a trunk, a history or
      * context pass and a round or more, each at every live composition, and an adaptive window
@@ -851,6 +873,7 @@ private:
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};
     std::atomic<int64_t> pc_dispatched_{0}, pc_unordered_{0};
+    std::atomic<int64_t> pc_live_unordered_{0};
 };
 
 }  /* namespace rad */

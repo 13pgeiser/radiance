@@ -891,6 +891,8 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * The device caches host-arena memory, so rad_dev_host_wrote after the launch makes the
      * host's writes visible to later kernels. */
     if (dom == RAD_DOMAIN_HOST) {
+        /* The live overlap knows nothing of what the host op writes for the ops after it. */
+        if (live_on_) live_reset();
         /* Timed apart from the op: it is the cost of stopping the pipeline. */
         if (profiling_) {
             const auto j0 = std::chrono::steady_clock::now();
@@ -989,6 +991,25 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         }
     }
 
+    /* The live overlap (live.h): read the queue's packet count after everything this op's
+     * operands put on it (table patches, mover waits, a scratch join), and offer the backend this
+     * op's first dispatch unordered if it is independent of what is in flight. The offer names the
+     * packet it is for, so a packet any thread writes on the queue in between voids it. */
+    bool live = live_on_ && !staging_ && dom == RAD_DOMAIN_DEVICE;
+    bool live_offer = false;
+    uint64_t live_m0 = 0;
+    if (live) {
+        unsigned lk = 0;
+        live = stream_mark(cur_stream(), &live_m0, &lk) >= 0;
+        if (live) {
+            haz_ranges(p, ip, t, n_opd, &live_op_);
+            live_offer = live_[lane_].admit(live_op_, live_m0);
+            if (live_offer) stream_overlap_next(cur_stream(), live_m0);
+        } else {
+            live_[lane_].reset();
+        }
+    }
+
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
 
@@ -1074,9 +1095,22 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         if (hr < 0 && s >= 0) s = hr;
     }
     if (host_paused) tape_pause(false);
+    if (live) {
+        /* An offer the launch did not take must not reach a later packet. */
+        if (live_offer) stream_overlap_next(nullptr, 0);
+        uint64_t m1 = 0;
+        unsigned last = 0;
+        if (stream_mark(cur_stream(), &m1, &last) >= 0) {
+            if (live_[lane_].after(live_op_, live_m0, m1, last))
+                pc_live_unordered_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            live_[lane_].reset();
+        }
+    }
 
     if (s < 0) return abort_step(h, b, dom, ip, n, s);
-    if (rec_ && !host_paused) haz_note(p, ip, t, n_opd, rec0, tape_mark());
+    if (rec_ && !host_paused)
+        haz_note(p, ip, t, n_opd, rec0, tape_mark(), live ? &live_op_ : nullptr);
 
     if (dom == RAD_DOMAIN_HOST) {
         rad_dev_host_wrote();
@@ -1104,18 +1138,14 @@ void* Ctx::scratch_take(int region, int64_t bytes) {
     return (char*)arena_.scratch(region) + off;
 }
 
-/* What one device op of a pass being recorded reads and writes; see HazOp in ctx.h. */
-void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
-                   int rec1) {
-    if (rec1 <= rec0) return;
-    HazOp o;
-    o.rec0 = rec0;
-    o.rec1 = rec1;
-    o.op = (uint32_t)(&p - plans_.data());
+/* What one device op reads and writes; see HazOp in ctx.h. Shared by the recording (haz_note) and
+ * the live overlap (live.h), so the two judge an op alike. */
+void Ctx::haz_ranges(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd,
+                     LiveOp* out) const {
+    LiveOp& o = *out;
+    o.n_rd = o.n_wr = 0;
     const RadOpSchema* sc = p.info ? p.info->schema : nullptr;
     o.opaque = p.collective || !sc || sc->n_operands != n_opd || !ip.row || !ip.row->concurrent;
-    std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];
-    int n_rd = 0, n_wr = 0;
     for (int i = 0; i < n_opd && !o.opaque; ++i) {
         const RadTensor& tt = t[i];
         if (!tt.data) continue;
@@ -1125,7 +1155,7 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
         if (role == RAD_OPD_WTAB) {
             /* The pointer array itself; the experts it names are weights. */
             if (tt.rank < 1 || tt.shape[0] <= 0) { o.opaque = true; break; }
-            rd[n_rd++] = { lo, lo + (uintptr_t)tt.shape[0] * sizeof(void*) };
+            o.rd[o.n_rd++] = { lo, lo + (uintptr_t)tt.shape[0] * sizeof(void*) };
             continue;
         }
         const int bits = rad_dtype_bits(tt.dtype);
@@ -1140,19 +1170,37 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
         if (o.opaque) break;
         if (empty) continue;
         const std::pair<uintptr_t, uintptr_t> r{ lo, lo + (uintptr_t)((span * bits + 7) / 8) };
-        if (role == RAD_OPD_IN || role == RAD_OPD_INOUT) rd[n_rd++] = r;
-        if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) wr[n_wr++] = r;
+        if (role == RAD_OPD_IN || role == RAD_OPD_INOUT) o.rd[o.n_rd++] = r;
+        if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) o.wr[o.n_wr++] = r;
     }
     if (!o.opaque && ip.args.scratch_bytes > 0 && ip.args.scratch) {
         const uintptr_t lo = (uintptr_t)ip.args.scratch;
-        rd[n_rd++] = wr[n_wr++] = { lo, lo + (uintptr_t)ip.args.scratch_bytes };
+        o.rd[o.n_rd++] = o.wr[o.n_wr++] = { lo, lo + (uintptr_t)ip.args.scratch_bytes };
     }
+}
+
+/* What one device op of a pass being recorded reads and writes; see HazOp in ctx.h. `known` is
+ * the op's ranges when the live overlap took them already. */
+void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int n_opd, int rec0,
+                   int rec1, const LiveOp* known) {
+    if (rec1 <= rec0) return;
+    LiveOp mine;
+    const LiveOp* r = known;
+    if (!r) {
+        haz_ranges(p, ip, t, n_opd, &mine);
+        r = &mine;
+    }
+    HazOp o;
+    o.rec0 = rec0;
+    o.rec1 = rec1;
+    o.op = (uint32_t)(&p - plans_.data());
+    o.opaque = r->opaque;
     o.rd = (uint32_t)haz_rng_.size();
-    o.n_rd = (uint32_t)n_rd;
-    for (int i = 0; i < n_rd; ++i) haz_rng_.push_back(rd[i]);
+    o.n_rd = (uint32_t)r->n_rd;
+    for (int i = 0; i < r->n_rd; ++i) haz_rng_.push_back(r->rd[i]);
     o.wr = (uint32_t)haz_rng_.size();
-    o.n_wr = (uint32_t)n_wr;
-    for (int i = 0; i < n_wr; ++i) haz_rng_.push_back(wr[i]);
+    o.n_wr = (uint32_t)r->n_wr;
+    for (int i = 0; i < r->n_wr; ++i) haz_rng_.push_back(r->wr[i]);
     haz_ops_.push_back(o);
 }
 

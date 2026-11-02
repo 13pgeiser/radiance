@@ -373,6 +373,22 @@ struct DeviceBackend {
      * that cannot be placed is dropped and its pass issued live, rather than a play failing part
      * way through a pass. Null: nothing to place. */
     int     (*tape_place)(RadTape t);
+
+    /* ---- the live overlap: the recorded passes' rule (Ctx::haz_mark) applied to a pass while it
+     * is issued (Ctx::live_, RADIANCE_LIVE_OVERLAP=1). Null on a backend without packets.
+     *
+     * `stream_mark`: the packets written to `s` so far, and in `*last` what the latest one was:
+     * RAD_PKT_DISPATCH for a kernel dispatch, with RAD_PKT_UNORDERED when it went out without the
+     * barrier bit on an offer, and RAD_PKT_MINE when the calling thread wrote it.
+     * `stream_overlap_next`: the next packet this thread writes on `s` may go out without the
+     * barrier bit, when it is a plain (not chained) kernel dispatch carrying no completion signal,
+     * it is packet `at` of the queue (nothing, from any thread, came between the caller's mark and
+     * it), and fewer than kTapeOverlapRun packets before it went out without the bit, for whatever
+     * reason. Any other packet this thread writes on `s` withdraws the offer, as does a call with
+     * `s` null. The caller offers it only for a dispatch that touches nothing the packets in
+     * flight on `s` write. */
+    int     (*stream_mark)(RadStream s, uint64_t* packets, unsigned* last);
+    void    (*stream_overlap_next)(RadStream s, uint64_t at);
 };
 
 
@@ -418,11 +434,18 @@ std::string dev_dma_lane(int device);
  * tell. */
 int64_t dev_stuck_ms();
 
-/* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
- * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
- * that everything more than that many packets earlier has completed. Argument slots and tape
- * lifetimes are reclaimed on that guarantee. */
+/* Longest run of dispatches a played tape, or a live pass under RADIANCE_LIVE_OVERLAP, leaves
+ * unordered. Of any kTapeOverlapRun + 1 consecutive packets on a queue one carries the barrier
+ * bit, so a launched packet still proves that everything more than that many packets earlier has
+ * completed. Argument slots and tape lifetimes are reclaimed on that guarantee. */
 constexpr int kTapeOverlapRun = 6;
+
+/* The current backend's DeviceBackend::stream_mark and stream_overlap_next; unsupported (and no
+ * overlap) on a backend without them. */
+enum : unsigned { RAD_PKT_DISPATCH = 1u, RAD_PKT_UNORDERED = 2u, RAD_PKT_MINE = 4u };
+bool    live_overlap_supported();
+int     stream_mark(RadStream s, uint64_t* packets, unsigned* last);
+void    stream_overlap_next(RadStream s, uint64_t at);
 
 /* ------------------------------------------------------------------ the allocation ledger
  * By RAD_MEM_* kind: the bytes rad_dev_alloc has handed out and rad_dev_free has not taken back,

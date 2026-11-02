@@ -156,6 +156,19 @@ int Ctx::prepare() {
             RAD_INFO("lora: a step's adapter ops skip the pools none of its adapters targets "
                      "(RADIANCE_LORA_SKIP_IDLE_POOLS)");
     }
+    /* The live overlap (live.h), opt-in: per-op timing and the oracle put events or a drain around
+     * every op, so there would be nothing to overlap, and a backend without packets has no bit. */
+    static const bool live_asked = [] {
+        const char* v = std::getenv("RADIANCE_LIVE_OVERLAP");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    live_on_ = live_asked && live_overlap_supported() && !profiling_ && !oracle_;
+    if (live_asked && rank_ == 0)
+        RAD_INFO("live overlap: %s", live_on_
+                     ? "on (RADIANCE_LIVE_OVERLAP): a pass issued live leaves an independent "
+                       "dispatch unordered behind the ones in flight, as a played pass does"
+                     : "asked for (RADIANCE_LIVE_OVERLAP) and off: the backend writes no packets, "
+                       "or per-op timing or the oracle needs every op ordered");
     return RAD_OK;
 }
 
@@ -949,6 +962,9 @@ int Ctx::lane_init() {
 
 int Ctx::set_lane(int lane) {
     if (lane != 0 && lane != 1) return RAD_E_INVAL;
+    /* Each window is its own queue's, but a lane switch is where cross-lane work is joined;
+     * starting both afresh keeps the overlap to runs on one lane. */
+    if (live_on_ && lane != lane_) live_reset();
     if (lane == 0 && !lane1_) { lane_ = 0; return RAD_OK; }   /* lane 0 needs nothing built */
     RAD_TRY(lane_init());
     lane_ = lane;
@@ -1349,6 +1365,8 @@ int Ctx::play_pass(PassTape& t) {
 int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
+    /* A pass's first op is ordered behind whatever came before it (the batch upload at least). */
+    if (live_on_) live_reset();
     /* A pass the stager armed for is issued live: see runtime/stager.h. */
     if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     const uint64_t key = pass_key(b);
