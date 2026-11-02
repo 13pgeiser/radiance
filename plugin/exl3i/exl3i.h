@@ -1,0 +1,38 @@
+/* exl3i.h -- what exl3i's host files share. The exl3i kernel library serves `exl3i_dense` (include/exl3i_abi.h):
+ * EXL3-V3's weights at any rate in 1/8 steps, mul1 or mul1i8, on gfx1201 (exl3r4d's kernel with the decode a rate
+ * policy, exl3i_nt.hip.h). V1 / V2 containers never reach it: their weights are `exl3` and their op exl3_dense. */
+#ifndef EXL3I_H
+#define EXL3I_H
+
+#include "exl3i_abi.h"
+
+#if EXL3I_IFACE_VERSION != 1
+#error "exl3i is written against EXL3I_IFACE_VERSION 1 (include/exl3i_abi.h)"
+#endif
+#if EXL3I_DECODE_API_VERSION != 1 || EXL3I_ENCODING_VERSION != 1
+#error "exl3i is written against EXL3I_DECODE_API_VERSION 1 and EXL3I_ENCODING_VERSION 1"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The stored record: tiles k-major (nt.c), [rows/16, row words] as the container's plane. Plugin-private dtype. */
+enum { EXL3I_DT_TILES = RAD_DT_PLUGIN_BASE + 0 };
+
+int     exl3i_nt_launch(const RadArgs* a, RadStream s);
+int64_t exl3i_nt_scratch(const RadArgs* a);
+int     exl3i_nt_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                        const RadTensor* planes, int n_planes, RadLayout* out);
+int     exl3i_nt_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                          const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes);
+int     exl3i_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                            const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
+void    exl3i_rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out);
+void    exl3i_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out);
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif
+
+#endif /* EXL3I_H */
