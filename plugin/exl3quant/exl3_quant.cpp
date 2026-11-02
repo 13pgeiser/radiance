@@ -32,6 +32,7 @@
 #include "exl3_encoding.h"
 #include "exl3_layout.h"
 #include "exl3_src.h"
+#include "exl3i_encoding.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -469,6 +470,224 @@ int decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* pla
     }
 }
 
+/* ================================================================== exl3i: EXL3-V3's weights (any rate m / 16)
+ *
+ *   blk.*.ffn_down.weight    exl3i src=$LEVEL_DIR codebook=mul1i8
+ *
+ * IMPORTS a trellis written by our quantizer (rad-exl3-mix quantize/ourq.py: exllamav3's layout, one level a directory,
+ * fractional K included) or by exllamav3 into the exl3i encoding (include/exl3i_encoding.h). Nothing is quantised.
+ * The rate comes from the trellis' last dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree;
+ * rate= checks it when given). The codebook cannot be read off the trellis -- the int8-rounded one leaves the same
+ * mul1 marker -- so codebook= is required, and checked against the level's stamp.json (ourq's settings: codebook
+ * i8 = mul1i8) when the directory has one. Same weight names as `exl3`. */
+
+struct OptsI {
+    std::string src;
+    int m = -1;    /* rate=: m / 16, or -1 (the source's) */
+    int cb = -1;   /* codebook=, required */
+};
+
+const char kNameI[] = "exl3i";
+const RadQuantOption kOptionsI[] = {
+    {"src", RAD_P_STR, nullptr,
+     "the level directory the planes are imported from: ourq.py's output (or any exllamav3 layout): config.json, "
+     "model.safetensors.index.json and safetensors shards"},
+    {"codebook", RAD_P_STR, nullptr,
+     "mul1 | mul1i8 (required: the trellis does not say which; checked against src/stamp.json when present)"},
+    {"rate", RAD_P_STR, nullptr, "K as text (2.25, 0.5, 4): every imported trellis must be at this rate"},
+};
+
+bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
+    for (int i = 0; i < n; ++i) {
+        const char* k = o[i].key;
+        if (!std::strcmp(k, "src") && o[i].kind == RAD_P_STR && o[i].sval) out->src = o[i].sval;
+        else if (!std::strcmp(k, "codebook") && o[i].kind == RAD_P_STR && o[i].sval) {
+            out->cb = exl3i_codebook_from_name(o[i].sval);
+            if (out->cb < 0) { *why = std::string("codebook=") + o[i].sval + " is not mul1 or mul1i8"; return false; }
+        } else if (!std::strcmp(k, "rate") && o[i].kind == RAD_P_STR && o[i].sval) {
+            out->m = exl3i_rate_parse(o[i].sval);
+            if (out->m < 0) { *why = std::string("rate=") + o[i].sval + " is not a rate (1/8 steps, 0.125 .. 8)"; return false; }
+        } else {
+            *why = std::string("option '") + k + "' is not one this quantiser takes (src, codebook, rate)";
+            return false;
+        }
+    }
+    if (out->src.empty()) { *why = "src=DIR (the level) is required"; return false; }
+    if (out->cb < 0) { *why = "codebook= is required (mul1 or mul1i8: the trellis does not say)"; return false; }
+    return true;
+}
+
+/* The level's own record of its codebook (ourq.py's stamp.json: a list of runs, the last one's args.codebook):
+ * true when it agrees with cb or the directory has no stamp; false with `why` otherwise. */
+bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
+    std::string text, err;
+    if (!exl3::read_file(dir + "/stamp.json", &text, &err)) return true;   /* exllamav3 / turboderp: no stamp */
+    exl3::Json j;
+    if (!exl3::parse_json(text.data(), text.data() + text.size(), &j, &err) || j.kind != exl3::Json::Arr || j.arr.empty()) {
+        *why = dir + "/stamp.json: not ourq's stamp list" + (err.empty() ? "" : " (" + err + ")");
+        return false;
+    }
+    const exl3::Json* args = j.arr.back().get("args");
+    const exl3::Json* c = args ? args->get("codebook") : nullptr;
+    const std::string have = c && c->kind == exl3::Json::Str ? c->str : "mul1";   /* ourq's default */
+    const int hc = have == "i8" ? EXL3I_CB_MUL1I8 : have == "mul1" ? EXL3I_CB_MUL1 : -1;
+    if (hc != cb) {
+        *why = dir + " was quantized with codebook " + have + " (stamp.json); the recipe says codebook=" +
+               exl3i_codebook_name(cb);
+        return false;
+    }
+    return true;
+}
+
+/* m of one projection's trellis (I16 [k/16, n/16, m]) and its marker (mul1: both codebooks write it). */
+int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, exl3::Tensor* t, std::string* why) {
+    const int f = s->find(base + ".trellis", t, why);
+    if (f < 0) return RAD_E_IO;
+    if (f == 0) { *why = base + ".trellis is not in the source"; return RAD_E_NOTFOUND; }
+    if (t->dtype != "I16" || t->shape.size() != 3) {
+        *why = base + ".trellis is " + t->dtype + " of rank " + std::to_string(t->shape.size()) + "; want I16 [k/16, n/16, 16 K]";
+        return RAD_E_FORMAT;
+    }
+    const int64_t m = t->shape[2];
+    if (m > 1000 || !exl3i_rate_ok((int)m)) {
+        *why = base + ".trellis has a last dimension of " + std::to_string(m) + ": not 16 K for a rate in 1/8 steps up to 8";
+        return RAD_E_FORMAT;
+    }
+    if (t->shape[0] * 16 != k || t->shape[1] * 16 != n) {
+        *why = base + ".trellis is [" + std::to_string(t->shape[0]) + ", " + std::to_string(t->shape[1]) + ", " +
+               std::to_string(m) + "]: tiles of a [" + std::to_string(t->shape[0] * 16) + ", " + std::to_string(t->shape[1] * 16) +
+               "] weight; this part is k=" + std::to_string(k) + " in, n=" + std::to_string(n) + " out";
+        return RAD_E_SHAPE;
+    }
+    exl3::Tensor mt;
+    uint32_t v = 0;
+    const int mf = s->find(base + ".mul1", &mt, why);
+    if (mf < 0) return RAD_E_IO;
+    if (mf == 0 || mt.dtype != "I32" || mt.bytes() != 4 || !s->read(mt, &v, why) || v != EXL3_MUL1_MARKER) {
+        *why = base + " has no mul1 marker (exl3i reads the mul1 trellis and its int8-rounded form only)";
+        return RAD_E_DTYPE;
+    }
+    return (int)m;
+}
+
+int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::Source* s, const char* prefix, int* m,
+              std::string* why) {
+    const int n_part = nm.part[1] ? 2 : 1;
+    *m = -1;
+    for (int i = 0; i < n_part; ++i) {
+        const std::string base = prefix[0] ? std::string(prefix) + "." + nm.part[i] : nm.part[i];
+        exl3::Tensor t;
+        const int mm = trellis_m(s, base, w->cols, n_part == 2 ? w->rows / 2 : w->rows, &t, why);
+        if (mm < 0) return mm;
+        if (*m >= 0 && *m != mm) {
+            char a[16], b[16];
+            *why = "a stacked weight's parts are K=" + std::string(exl3i_rate_str(*m, a)) + " and K=" + exl3i_rate_str(mm, b);
+            return RAD_E_DTYPE;
+        }
+        *m = mm;
+    }
+    if (op.m > 0 && op.m != *m) {
+        char a[16], b[16];
+        *why = std::string("is K=") + exl3i_rate_str(*m, a) + " in the source; the recipe says rate=" + exl3i_rate_str(op.m, b);
+        return RAD_E_DTYPE;
+    }
+    return RAD_OK;
+}
+
+/* the shared front of encoding / quantize: name, options, source, stamp, prefix, rate */
+int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI* op, exl3::Source** s, char* prefix,
+            size_t np, int* m) {
+    std::string why;
+    if (!parse_name(w->name, nm) || nm->kind == Name::kMoE) return RAD_E_UNSUPPORTED;
+    if (nm->fused) { say(w->name, "ssm_in is served as ssm_qkv beside plain a/b"); return RAD_E_UNSUPPORTED; }
+    if (!read_opts_i(o, n_o, op, &why)) { say(w->name, why); return RAD_E_INVAL; }
+    if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % EXL3_HAD || w->cols % EXL3_HAD ||
+        (nm->stacked && w->rows % (2 * EXL3_HAD))) {
+        say(w->name, "a [" + std::to_string(w->rows) + ", " + std::to_string(w->cols) + "] weight: EXL3 needs rows and "
+                     "columns in 128s (both rotations), a stacked gate_up's halves too");
+        return RAD_E_SHAPE;
+    }
+    *s = exl3::Source::open(op->src, &why);
+    if (!*s) { say(w->name, why); return RAD_E_FORMAT; }
+    if (!stamp_agrees(op->src, op->cb, &why)) { say(w->name, why); return RAD_E_DTYPE; }
+    int st = prefix_for(*nm, *s, prefix, np);
+    if (st != RAD_OK) return st;
+    if ((st = resolve_i(w, *nm, *op, *s, prefix, m, &why)) != RAD_OK) { say(w->name, why); return st; }
+    return RAD_OK;
+}
+
+int encoding_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
+    Name nm;
+    OptsI op;
+    exl3::Source* s = nullptr;
+    char prefix[160];
+    int m = -1;
+    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
+    if (st != RAD_OK) return st;
+    return exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
+}
+
+int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int64_t row0, int64_t rows,
+               void* const* planes) {
+    Name nm;
+    OptsI op;
+    exl3::Source* s = nullptr;
+    char prefix[160];
+    int m = -1;
+    std::string why;
+    if (row0 != 0 || rows != w->rows) {
+        say(w->name, "this quantiser takes a weight whole (row_block 0)");
+        return RAD_E_STATE;
+    }
+    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
+    if (st != RAD_OK) return st;
+    const int n_part = nm.part[1] ? 2 : 1;
+    const int64_t k = w->cols, n = w->rows / n_part, rw = exl3i_row_words(k, m), tw = m / 2;
+    uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
+    uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);
+    for (int i = 0; i < n_part; ++i) {
+        const std::string base = prefix[0] ? std::string(prefix) + "." + nm.part[i] : nm.part[i];
+        exl3::Tensor t;
+        if (trellis_m(s, base, k, n, &t, &why) != m) { say(w->name, why); return RAD_E_FORMAT; }
+        exl3::Tensor b;
+        const int bf = s->find(base + ".bias", &b, &why);
+        if (bf != 0) { say(w->name, bf < 0 ? why : base + " has a .bias; the EXL3 linears have none"); return RAD_E_UNSUPPORTED; }
+        void* suh = planes[i == 0 ? EXL3I_PLANE_SUH : EXL3I_PLANE_SUH1];
+        if (fetch(s, base + ".suh", "F16", {k}, suh, &why) != RAD_OK ||
+            fetch(s, base + ".svh", "F16", {n}, svh + i * n, &why) != RAD_OK) { say(w->name, why); return RAD_E_SHAPE; }
+        /* exllamav3's [k/16][n/16][m] int16 = tile (tk, tn) at (tk nt + tn) m / 2 words -> table row tn, k order */
+        std::vector<uint32_t> tr((size_t)(t.bytes() / 4));
+        if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
+        const int64_t kt = k / 16, nt = n / 16;
+        for (int64_t tn = 0; tn < nt; ++tn)
+            for (int64_t tk = 0; tk < kt; ++tk)
+                std::memcpy(rec + (i * nt + tn) * rw + tk * tw, tr.data() + (tk * nt + tn) * tw, (size_t)tw * 4);
+    }
+    return RAD_OK;   /* codes: one zero bit a row, already zeroed */
+}
+
+int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes, int64_t row0, int64_t rows,
+             float* out) {
+    int m = 0, cb = 0, stacked = 0;
+    int64_t r = 0, c = 0;
+    const int st = exl3i_encoding_read(e, &m, &cb, &stacked, &r, &c);
+    if (st != RAD_OK) return st;
+    if (w && (w->rows != r || w->cols != c)) return RAD_E_SHAPE;
+    Exl3iView v;
+    std::memset(&v, 0, sizeof v);
+    v.rows = r; v.cols = c; v.m = m; v.cb = cb;
+    v.record = static_cast<const uint32_t*>(planes[EXL3I_PLANE_RECORD]);
+    v.suh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH]);
+    v.svh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SVH]);
+    v.suh1 = stacked ? static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH1]) : nullptr;
+    switch (exl3i_decode_rows(&v, row0, rows, out)) {
+        case 0: return RAD_OK;
+        case -2: return RAD_E_SHAPE;
+        case -3: return RAD_E_NOMEM;
+        default: return RAD_E_INVAL;
+    }
+}
+
 const RadQuantizerInfo kQuant[] = {{
     kName,
     "imports EXL3 (exllamav3 trellis) dense and expert weights from src=DIR into the canonical "
@@ -476,11 +695,18 @@ const RadQuantizerInfo kQuant[] = {{
     "decodes for the oracle",
     kOptions, (int)(sizeof kOptions / sizeof kOptions[0]),
     encoding, row_block, quantize, decode,
+}, {
+    kNameI,
+    "imports EXL3-V3 trellises (any rate in 1/8 steps, mul1 or the int8-rounded mul1i8) from src=DIR (our quantizer's "
+    "level, exllamav3's layout) into the exl3i encoding; decodes for the oracle",
+    kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
+    encoding_i, row_block, quantize_i, decode_i,
 }};
 
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_QUANT, "exl3_quant", "0.2.0",
-    "the exl3 quantiser: EXL3 weights imported from an exllamav3 checkpoint (K 1..8)", "host",
+    "the exl3 and exl3i quantisers: EXL3 weights imported from an exllamav3-layout checkpoint (exl3: K 1..8; exl3i: "
+    "any rate in 1/8 steps, mul1 / mul1i8)", "host",
 };
 
 }  // namespace
@@ -488,5 +714,5 @@ const RadPluginInfo kInfo = {
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
-extern "C" int rad_quant_count(void) { return 1; }
-extern "C" const RadQuantizerInfo* rad_quant_at(int i) { return i == 0 ? &kQuant[0] : nullptr; }
+extern "C" int rad_quant_count(void) { return 2; }
+extern "C" const RadQuantizerInfo* rad_quant_at(int i) { return i >= 0 && i < 2 ? &kQuant[i] : nullptr; }
