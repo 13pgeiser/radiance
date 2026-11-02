@@ -78,6 +78,11 @@ bool ride_reusable(void* token);
  * Without the AQL backend, nothing. */
 void fail_tape_place(int n);
 
+/* Whether the host can read a placed tape's argument block, as the memory-fault report does to
+ * decode a dispatch's arguments: false for a block RADIANCE_TAPE_KARGS=vram filled by DMA in VRAM
+ * no CPU mapping reaches. True for a tape not placed, or a null one (tests/device_test.cpp). */
+bool tape_args_host_readable(void* tape);
+
 }  // namespace aql
 }  // namespace rad
 

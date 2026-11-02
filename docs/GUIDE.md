@@ -50,7 +50,7 @@ driver. [`DOCKER.md`](DOCKER.md) covers it, with compose files per model.
 |---|---|
 | Required | Linux, a C++20 compiler, CMake 3.21+, Ninja, pthreads |
 | Optional | ROCm with `hipcc`, for AMD device kernels; without it you get the host backend. Set `ROCM_PATH` if ROCm is not at `/opt/rocm` |
-| With a card | Resizable BAR on (Above 4G Decoding and Resizable BAR in the firmware setup). The host writes every dispatch's arguments into VRAM there. On a card whose BAR is smaller than its VRAM they stay in pinned host memory and every dispatch reads them over the link: on R9700s, Qwen3.8-27B fp8 decode steps take 0.4-1.8% longer at `--tp 1` and 2 than with the arguments in VRAM. Peer access needs the large BAR too, so at `--tp 2` and above such a card takes the collectives through host memory (§4.7) |
+| With a card | Resizable BAR on (Above 4G Decoding and Resizable BAR in the firmware setup). The host writes every dispatch's arguments into VRAM there. On a card whose BAR is smaller than its VRAM they stay in pinned host memory and every dispatch reads them over the link: on R9700s, Qwen3.8-27B fp8 decode steps take 0.4-1.8% longer at `--tp 1` and 2 than with the arguments in VRAM. `RADIANCE_TAPE_KARGS=vram` (opt-in, not yet run on such a card) copies a recorded pass's arguments, most of a decode step's dispatches, into VRAM once, so that only passes issued live pay. Peer access needs the large BAR too, so at `--tp 2` and above such a card takes the collectives through host memory (§4.7) |
 | With a card | `amdgpu.cwsr_enable=1` (the default). With compute wave save/restore off the driver cannot preempt a queue it must evict, and the card hangs and resets. Startup refuses to serve on cards with it off and says what to change; `--proceed-with-incompatible-configuration` starts anyway, **unsupported**, with a banner at the top of the log and of the startup report and `unsupported_configuration: true` in `/diagnostics` |
 | Optional | OpenMP, used by the host kernel libraries if present |
 | Optional | `libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev` (ffmpeg 6+), for image, video and audio input. CMake option `RAD_WITH_FFMPEG`: `AUTO` (default) uses them when found, `ON` fails the configure without them, `OFF` builds without. A build without them starts and serves text, and refuses every image, video and audio part with HTTP 500; the only warning is the configure log line `radiance: no libavformat ...`. The diagnostics report says which (`media decoders`; `host.media` in `GET /diagnostics`) |
@@ -138,7 +138,7 @@ Times are wall clock on a 16-core (32-thread) host build with other work running
 | `e2e` | `engine_e2e_test`: the `radiance` binary serving tiny synthetic checkpoints on the host backend |
 | `kbench` | `kbench`, `kbench_moe` and `kbench_ref`, the kernel replays (below) |
 | `slow` | `kbench_ref`, `r4d_selftest` and `r4d_emu_attn_sweep` |
-| `gpu` | `device_test_card`, `mem_test_card`, `place_test_card`, `runtime_test_card`, `device_test_nosvm`, `device_test_hostkargs`, `runtime_test_hostkargs`, `r4d_selftest`, and `kbench`/`kbench_moe` when libr4d is built; one at a time, and a server must not hold the card |
+| `gpu` | `device_test_card`, `mem_test_card`, `place_test_card`, `runtime_test_card`, `device_test_nosvm`, `device_test_hostkargs`, `runtime_test_hostkargs`, `device_test_hostkargs_vram`, `runtime_test_hostkargs_vram`, `r4d_selftest`, and `kbench`/`kbench_moe` when libr4d is built; one at a time, and a server must not hold the card |
 | `oot` | `oot_plugins`: every bundled plugin rebuilt out of tree against an install |
 | `r4d_emu` | libr4d kernel sources run on the host by a SIMT emulator; registered where a clang++ is found |
 
@@ -153,7 +153,8 @@ RAD_TEST_LEVEL=2 build/tests/gbnf_test         # the exhaustive sizes, where a t
 ```
 
 `device_test` and `runtime_test` also take `--host-kargs`: the AQL backend keeps kernel arguments
-in pinned host memory on every card, as it does on a card without a large BAR (§1.1).
+in pinned host memory on every card, as it does on a card without a large BAR (§1.1). The
+`_hostkargs_vram` entries run them again with `RADIANCE_TAPE_KARGS=vram`.
 
 A case taking 0.1 s or more prints its time, and a binary ends with its wall and CPU time and its
 three slowest cases. A binary that checked nothing exits 77, which ctest reports as skipped, not
@@ -4191,6 +4192,7 @@ TranslateGemma 18.3 ms a step, against 19.8-20.5.
 | `RADIANCE_LORA_SKIP_IDLE_POOLS` | `1`: a step issues no runtime LoRA ops at a targeted GEMM whose pool none of the adapters its rows name targets (§4.9.1), and the pools in use are part of a recorded pass's key. Off by default, since it changes bytes: an exact -0 in such a GEMM's output stays -0 instead of becoming +0 through the zeroed pool, for the rows of the steps whose adapters leave the pool idle |
 | `RADIANCE_TAPE_POOL` | `0`: allocate each recorded pass's kernel-argument block when the pass is first played and free it when the pass goes, instead of handing the blocks of idle passes on to the next recordings (a card keeps at most 4 blocks and 4 MiB of them). For telling a card run that shows wrong arguments whether the reuse is the cause. AQL backend only |
 | `RADIANCE_LIVE_OVERLAP` | `1`: a pass issued live (a mixed step, a first sighting, a recording or an audit, a generator pass) leaves a dispatch without the barrier bit where it touches nothing the dispatches in flight on its queue write, the rule a played pass follows (`core/runtime/live.h`). `/stats` counts the dispatches it left unordered as `passes.live_unordered`. Off by default; AQL backend only |
+| `RADIANCE_TAPE_KARGS` | `vram`: on a card with a small BAR, copy each recorded pass's kernel arguments into VRAM once, at the pass's first play, by the runtime's DMA from pinned staging (the pass waits for that copy on the host, behind whatever the card's DMA engine holds), instead of reading them from pinned host memory across the link on every play (§1.1). Off by default; refused with `HSA_ENABLE_SDMA=0`, since the runtime would then make the copy with a kernel on a queue of its own; a failed copy warns once and keeps host memory. AQL backend only |
 
 Engine development has its own instruments: `RADIANCE_DEBUG_*` (residual probes, routing and issue
 dumps), `RADIANCE_OP_ORACLE*` (named ops checked against `libref` on the operands the model issued;

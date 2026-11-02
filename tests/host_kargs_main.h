@@ -2,9 +2,10 @@
  * pinned host memory.
  *
  * `--host-kargs` asks the AQL backend (rad::aql_force_host_kargs) to keep every card's kernel
- * argument rings and recorded-pass argument blocks in pinned host memory, the placement a card whose
- * PCI BAR is smaller than its VRAM gets, so that path is tested on a card with a large BAR. The rest
- * of the command line goes to the harness (rad_test.h).
+ * argument rings and recorded-pass argument blocks in pinned host memory, the placement a card
+ * whose PCI BAR is smaller than its VRAM gets, so that path is tested on a card with a large BAR.
+ * With RADIANCE_TAPE_KARGS=vram in the environment the recorded passes' blocks are copied into VRAM
+ * by DMA instead. The rest of the command line goes to the harness (rad_test.h).
  */
 #pragma once
 

@@ -1141,6 +1141,44 @@ TEST(a_ranged_copy_carries_its_event_record) {
     rad_event_destroy(sys);
 }
 
+/* A recorded pass's arguments are put where the card reads them at the tape's first play
+ * (tape_place): VRAM through the BAR, pinned host memory with --host-kargs, and with
+ * RADIANCE_TAPE_KARGS=vram on top of that VRAM no CPU mapping reaches, which the memory-fault
+ * report must not read (aql::tape_args_host_readable). The tape plays the same copy wherever its
+ * block went, and plays it again. A card only: the host backend records no tape. */
+TEST(a_recorded_pass_plays_wherever_its_arguments_were_placed) {
+    if (rad::device_is_host() || !rad::tape_supported()) SKIP("a card with recorded passes only");
+    const int64_t n = 4096;
+    Stream st;
+    DevBuf<uint8_t> a(n, RAD_MEM_DEVICE), b(n, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> in(n, RAD_MEM_HOST_PINNED), out(n, RAD_MEM_HOST_PINNED);
+    REQUIRE(a && b && in && out);
+
+    REQUIRE(rad::tape_begin() >= 0);
+    CHECK_OK(rad_memcpy_async(b, a, n, st.s));            /* a blit kernel: it carries arguments */
+    rad::RadTape t = rad::tape_end(true);
+    REQUIRE(t != nullptr);
+    REQUIRE(rad::tape_len(t) > 0);
+    CHECK_OK(rad::tape_place(t));
+
+    /* A block the DMA filled lies in VRAM the report cannot read, and only RADIANCE_TAPE_KARGS=vram
+     * asks for that; any other placement, or a copy that failed and fell back to host memory (warned
+     * about on stderr), can be read. */
+    const char* mode = std::getenv("RADIANCE_TAPE_KARGS");
+    if (!rad::aql::tape_args_host_readable(t))
+        CHECK(mode && !std::strcmp(mode, "vram"));
+
+    for (int round = 0; round < 3; ++round) {
+        fill(in, n, 0x600 + (uint32_t)round);
+        CHECK_OK(rad_memcpy_async(a, in, n, st.s));
+        CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+        CHECK_OK(rad_memcpy_async(out, b, n, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_EQ(std::memcmp(out, in, (size_t)n), 0);
+    }
+    rad::tape_destroy(t);
+}
+
 /* The card's copy kernel moves 16-byte pieces: the prefix is a multiple of 16 and both bases are
  * 16-byte aligned. Both backends refuse a call outside that, so a caller bug fails on the host
  * suite and not first on a card. */

@@ -423,7 +423,9 @@ bool init_devices() {
         /* The host writes every dispatch's arguments (a_stream_create), in VRAM when the BAR
          * spans it. A smaller BAR makes the runtime map VRAM for the CPU PROT_NONE, which would
          * fault at the first launch; the ring goes to pinned host memory instead, as HIP's own
-         * launches do, at the cost of the card reading each dispatch's arguments over the link. */
+         * launches do, at the cost of the card reading each dispatch's arguments over the link.
+         * A recorded pass's arguments do not change; RADIANCE_TAPE_KARGS=vram copies them into
+         * VRAM once (tape_place), so that only dispatches issued live pay. */
         if (vram_host_writable(g.dev[(size_t)i].kfd_id) == 0) {
             g.dev[(size_t)i].host_kargs = true;
             RAD_WARN("device: card %d (%s) has a PCI BAR smaller than its VRAM (Resizable BAR "
@@ -778,12 +780,17 @@ uint64_t mono_ns() {
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+/* A ledger kind of this backend's own: VRAM that the runtime's DMA fills and no CPU mapping
+ * reaches (a recorded pass's argument block, RADIANCE_TAPE_KARGS=vram). The host cannot read it. */
+constexpr int kKindDeviceOnly = -2;
+
 const char* mem_kind(int kind) {
     switch (kind) {
         case RAD_MEM_DEVICE:      return "device";
         case RAD_MEM_HOST:        return "host";
         case RAD_MEM_HOST_PINNED: return "host-pinned";
         case RAD_MEM_HOST_MAPPED: return "host-mapped";
+        case kKindDeviceOnly:     return "device-only arguments";
         default:                  return "backend";
     }
 }
@@ -839,6 +846,16 @@ std::string where_is(uintptr_t a) {
     return s;
 }
 
+/* Whether this thread may read the byte at `a`: false inside a block this backend filled by DMA and
+ * never opened to the CPU (kKindDeviceOnly), where a read faults the process. Called with
+ * g_alloc_mu held. */
+bool host_readable(uintptr_t a) {
+    auto it = g_live.upper_bound(a);
+    if (it == g_live.begin()) return true;
+    const AllocRec& r = std::prev(it)->second;
+    return !(a < r.base + (uintptr_t)r.bytes && r.kind == kKindDeviceOnly);
+}
+
 /* The runtime allocation containing the address, if any. Covers what this backend did not
  * allocate (a kernel library's own hipMalloc, runtime internals). */
 std::string runtime_view(uintptr_t a) {
@@ -881,7 +898,8 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
     /* The running kernel and its arguments. A queue's read index stays on a packet until it
      * completes, so the packet there is in flight. Every pointer-shaped argument word is located
      * like the address, which names the operand that got a stale or short buffer. Only card
-     * `card`'s queues; the host reads the arguments at the packet's kernarg_address. */
+     * `card`'s queues; the host reads the arguments at the packet's kernarg_address, unless they
+     * lie where no CPU mapping reaches (host_readable). */
     std::lock_guard<std::mutex> sl(G().streams_mu);
     for (Stream* s : G().streams) {
         if (s->ord != card) continue;
@@ -902,6 +920,14 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
         const uint64_t* ka = static_cast<const uint64_t*>(p->kernarg_address);
         if (!ka) continue;
         std::lock_guard<std::mutex> lk(g_alloc_mu);
+        /* A played dispatch's arguments lie in its tape's block, which RADIANCE_TAPE_KARGS=vram
+         * fills by DMA in VRAM this process has no mapping of: reading it here would end the
+         * report, and the exit status below, in a SIGSEGV. */
+        if (!host_readable((uintptr_t)ka)) {
+            RAD_ERR("  arguments at %p lie in VRAM the host cannot map (a recorded pass's block), "
+                    "so they are not decoded", (const void*)ka);
+            continue;
+        }
         for (uint32_t i = 0; i < kKargMax / 8; ++i) {
             const uint64_t w = ka[i];
             if (!looks_like_pointer(w)) continue;
@@ -1021,8 +1047,9 @@ inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
  * A pass is recorded once and then written straight into the queues. The engine issues the same
  * kernels with the same arguments step after step, and nearly all of a dispatch's host cost is
  * producing it (block code, operand resolution, argument packing). A recorded dispatch is the
- * finished packet plus its argument block, kept in VRAM for the tape's lifetime, so playback is a
- * 60-byte copy into the queue and a header store.
+ * finished packet plus its argument block, put where the card reads it (VRAM, or pinned host memory
+ * on a small BAR) at the tape's first play (tape_place) and kept there for the tape's lifetime, so
+ * playback is a 60-byte copy into the queue and a header store.
  *
  * Recorded: what this thread submits while a capture is open -- dispatches (kernels and the
  * backend's own copies and fills) and event records and waits. Events are kept by event and
@@ -1056,6 +1083,7 @@ struct Tape {
      * device's pool (KargPool): an audit's tape, compared and dropped, never takes one. */
     char*                karg = nullptr;
     size_t               karg_cap = 0;      /* the block's size, for the pool */
+    bool                 karg_vram = false; /* a VRAM block the host cannot write (small BAR) */
     bool                 placed = false;
     int                  ord = -1;          /* the device every record submits to */
     std::string          bad;               /* why this tape cannot be played, if it cannot */
@@ -2081,7 +2109,7 @@ bool tape_idle(const Tape* t) {
 constexpr size_t kKargPoolKeep  = 4;
 constexpr size_t kKargPoolBytes = (size_t)4 << 20;
 
-struct KargBlock { char* p = nullptr; size_t cap = 0; };
+struct KargBlock { char* p = nullptr; size_t cap = 0; bool vram = false; };
 struct KargPool  { std::vector<KargBlock> idle; size_t bytes = 0; };
 std::mutex g_karg_mu;
 KargPool   g_karg_pool[kMaxDevices];
@@ -2101,13 +2129,13 @@ size_t karg_round(size_t need) {
     return (need + step - 1) / step * step;
 }
 
-void karg_release(int ord, char* p, size_t cap) {
+void karg_release(int ord, char* p, size_t cap, bool vram) {
     if (!p) return;
     if (karg_pool_on() && ord >= 0 && ord < kMaxDevices) {
         std::lock_guard<std::mutex> lk(g_karg_mu);
         KargPool& kp = g_karg_pool[ord];
         if (kp.idle.size() < kKargPoolKeep && kp.bytes + cap <= kKargPoolBytes) {
-            kp.idle.push_back(KargBlock{ p, cap });
+            kp.idle.push_back(KargBlock{ p, cap, vram });
             kp.bytes += cap;
             return;
         }
@@ -2116,8 +2144,8 @@ void karg_release(int ord, char* p, size_t cap) {
     hsa_amd_memory_pool_free(p);
 }
 
-/* An idle block of `ord`'s pool for `need` bytes, or null. */
-KargBlock karg_take(int ord, size_t need) {
+/* An idle block of `ord`'s pool of the right kind for `need` bytes, or null. */
+KargBlock karg_take(int ord, size_t need, bool vram) {
     KargBlock got;
     if (!karg_pool_on() || ord < 0 || ord >= kMaxDevices) return got;
     std::lock_guard<std::mutex> lk(g_karg_mu);
@@ -2125,7 +2153,7 @@ KargBlock karg_take(int ord, size_t need) {
     size_t best = kp.idle.size();
     for (size_t i = 0; i < kp.idle.size(); ++i) {
         const KargBlock& b = kp.idle[i];
-        if (b.cap < need || b.cap / 5 * 4 > need) continue;
+        if (b.vram != vram || b.cap < need || b.cap / 5 * 4 > need) continue;
         if (best == kp.idle.size() || b.cap < kp.idle[best].cap) best = i;
     }
     if (best == kp.idle.size()) return got;
@@ -2140,7 +2168,7 @@ KargBlock karg_take(int ord, size_t need) {
 std::atomic<int> g_fail_place{0};
 
 void tape_free(Tape* t) {
-    karg_release(t->ord, t->karg, t->karg_cap);
+    karg_release(t->ord, t->karg, t->karg_cap, t->karg_vram);
     t->karg = nullptr;
     t->magic = 0;
     delete t;
@@ -2202,11 +2230,83 @@ RadTape a_tape_end(int keep) {
     return t;
 }
 
-/* Puts the tape's argument blocks on its card, into the memory the stream ring uses there (VRAM
- * the host writes through the BAR, or pinned host memory without one), in a block from the
- * device's pool when it holds one of about the size, and points every dispatch record at them;
- * the packets are then final except for the header. Padded by a slot: a chained kernel played
- * from here reads its record's place (RAD_CHAIN_KARG_OFF) past its own arguments. */
+/* Small BAR (Dev::host_kargs): the argument ring has to stay in pinned host memory, which the
+ * host writes for every dispatch, and a tape's blocks stay there too, so every played dispatch
+ * reads its arguments across the link. They never change after recording, so
+ * RADIANCE_TAPE_KARGS=vram puts them in VRAM the host cannot map instead, copied once by the
+ * runtime's DMA from pinned staging, and a played dispatch reads its arguments from VRAM. The copy
+ * is waited for before any packet names the block, so it orders nothing on the card's queues; it
+ * costs one host wait per tape, at its first play, queued behind whatever the card's DMA engine
+ * holds (a weight stream's copies, if they share it).
+ *
+ * Opt-in because no card has run it. It is the first use of hsa_amd_memory_async_copy in this
+ * backend, whose own DMA lane exists because the runtime's copies bracket themselves with a
+ * write-back and invalidation of the whole L2 and slow the kernels running beside them; and that
+ * the copy's lines reach a kernel is the runtime's doing, which this code cannot show. */
+bool karg_vram_copy(const Dev& d, void* dst, const void* src, size_t n) {
+    /* Pinned staging per thread (a rank thread places its own tapes), opened to one card. */
+    thread_local void*    stage = nullptr;
+    thread_local size_t   stage_n = 0;
+    thread_local uint64_t stage_agent = 0;
+    if (stage_n < n || stage_agent != d.agent.handle) {
+        if (stage) hsa_amd_memory_pool_free(stage);
+        stage = nullptr;
+        stage_n = 0;
+        stage_agent = d.agent.handle;
+        const size_t want = karg_round(n);
+        void* p = nullptr;
+        if (hsa_amd_memory_pool_allocate(G().host_fine, want, 0, &p) != HSA_STATUS_SUCCESS)
+            return false;
+        if (hsa_amd_agents_allow_access(1, &d.agent, nullptr, p) != HSA_STATUS_SUCCESS) {
+            hsa_amd_memory_pool_free(p);
+            return false;
+        }
+        stage = p;
+        stage_n = want;
+    }
+    std::memcpy(stage, src, n);
+    const hsa_signal_t sig = thread_signal();
+    if (!sig.handle) return false;
+    hsa_signal_silent_store_relaxed(sig, 1);
+    if (hsa_amd_memory_async_copy(dst, d.agent, stage, G().cpu, n, 0, nullptr, sig) !=
+        HSA_STATUS_SUCCESS) {
+        hsa_signal_silent_store_relaxed(sig, 0);
+        return false;
+    }
+    return host_wait(sig) == RAD_OK;
+}
+
+/* Set by the first failed copy: every later placement goes to pinned host memory at once. */
+std::atomic<bool> g_karg_vram_failed{false};
+
+/* RADIANCE_TAPE_KARGS=vram asks for the VRAM placement; anything else keeps the blocks in pinned
+ * host memory. It is refused with HSA_ENABLE_SDMA=0: the runtime would serve the copy with a blit
+ * kernel on a compute queue of its own, which once made stays for the process and time-slices the
+ * card against the engine's queues (see hipMemset below). */
+bool karg_vram_on() {
+    static const bool want = [] {
+        const char* v = std::getenv("RADIANCE_TAPE_KARGS");
+        if (!v || std::strcmp(v, "vram") != 0) return false;
+        const char* sdma = std::getenv("HSA_ENABLE_SDMA");
+        if (sdma && !std::strcmp(sdma, "0")) {
+            RAD_WARN("device: RADIANCE_TAPE_KARGS=vram is ignored with HSA_ENABLE_SDMA=0: the "
+                     "runtime would make the copy with a kernel on a compute queue of its own, "
+                     "which time-slices the card against the engine's queues");
+            return false;
+        }
+        RAD_INFO("device: RADIANCE_TAPE_KARGS=vram: on a card with a small BAR, a recorded pass's "
+                 "kernel arguments are copied into VRAM at its first play");
+        return true;
+    }();
+    return want && !g_karg_vram_failed.load(std::memory_order_relaxed);
+}
+
+/* Puts the tape's argument blocks on its card and points every dispatch record at them; the
+ * packets are then final except for the header. Where the stream ring lives decides where a block
+ * can be written from: VRAM through the BAR, or pinned host memory with a small BAR, where
+ * RADIANCE_TAPE_KARGS=vram asks for a DMA copy into VRAM instead (karg_vram_copy), falling back to
+ * pinned host memory as the ring. Padded by a slot: a chained kernel played from here reads its
+ * record's place (RAD_CHAIN_KARG_OFF) past its own arguments. */
 int tape_place(Tape* t) {
     if (t->placed) return RAD_OK;
     if (t->karg_host.empty() || t->ord < 0) { t->placed = true; return RAD_OK; }
@@ -2220,27 +2320,59 @@ int tape_place(Tape* t) {
     const Dev& d = G().dev[(size_t)t->ord];
     const size_t n = t->karg_host.size();
     const size_t need = n + kKargSlot;
-    KargBlock b = karg_take(t->ord, need);
-    if (!b.p) {
+    const bool vram = d.host_kargs && karg_vram_on();
+    auto alloc = [&](bool in_vram, KargBlock* out) {
         const size_t cap = karg_round(need);
-        hsa_amd_memory_pool_t pool = d.host_kargs ? G().host_fine : d.vram;
-        hsa_agent_t peer = d.host_kargs ? d.agent : G().cpu;
+        hsa_amd_memory_pool_t pool = in_vram || !d.host_kargs ? d.vram : G().host_fine;
         void* ka = nullptr;
-        if (hsa_amd_memory_pool_allocate(pool, cap, 0, &ka) != HSA_STATUS_SUCCESS ||
-            hsa_amd_agents_allow_access(1, &peer, nullptr, ka) != HSA_STATUS_SUCCESS) {
-            if (ka) hsa_amd_memory_pool_free(ka);
+        if (hsa_amd_memory_pool_allocate(pool, cap, 0, &ka) != HSA_STATUS_SUCCESS) return false;
+        /* A block the host writes is opened to the CPU (through the BAR) or to the card (pinned
+         * host memory); one the DMA fills is the card's own. */
+        if (!in_vram) {
+            hsa_agent_t peer = d.host_kargs ? d.agent : G().cpu;
+            if (hsa_amd_agents_allow_access(1, &peer, nullptr, ka) != HSA_STATUS_SUCCESS) {
+                hsa_amd_memory_pool_free(ka);
+                return false;
+            }
+        }
+        /* A DMA-filled block has no CPU mapping: the fault report must not read it. */
+        note_alloc(ka, (int64_t)cap, in_vram ? kKindDeviceOnly : -1);
+        *out = KargBlock{ static_cast<char*>(ka), cap, in_vram };
+        return true;
+    };
+    KargBlock b{};
+    bool ok = false;
+    if (vram) {
+        /* No VRAM to spare now falls back for this tape alone; a failed copy, for good. */
+        b = karg_take(t->ord, need, true);
+        if (b.p || alloc(true, &b)) {
+            ok = karg_vram_copy(d, b.p, t->karg_host.data(), n);
+            if (!ok) {
+                if (!g_karg_vram_failed.exchange(true))
+                    RAD_WARN("device: card %d: the runtime's copy of a recorded pass's kernel "
+                             "arguments into VRAM failed; this and every later recorded pass "
+                             "reads them from pinned host memory, as the argument ring", t->ord);
+                /* Freed, not pooled: no later placement takes a VRAM block. */
+                note_free(b.p);
+                hsa_amd_memory_pool_free(b.p);
+                b = KargBlock{};
+            }
+        }
+    }
+    if (!ok) {
+        b = karg_take(t->ord, need, false);
+        if (!b.p && !alloc(false, &b)) {
             device_set_error("a recorded pass could not be placed: %zu bytes of kernel arguments "
                              "found no room in %s", n,
                              d.host_kargs ? "pinned host memory" : "VRAM");
             return RAD_E_NOMEM;
         }
-        note_alloc(ka, (int64_t)cap, -1);
-        b = KargBlock{ static_cast<char*>(ka), cap };
+        std::memcpy(b.p, t->karg_host.data(), n);
+        _mm_sfence();
     }
-    std::memcpy(b.p, t->karg_host.data(), n);
-    _mm_sfence();
     t->karg = b.p;
     t->karg_cap = b.cap;
+    t->karg_vram = b.vram;
     for (TapeRec& r : t->rec)
         if (r.kind == kTapeDispatch) r.pkt.kernarg_address = t->karg + r.karg_off;
     t->placed = true;
@@ -4305,6 +4437,12 @@ bool ride_reusable(void* token) {
     return reusable(g);
 }
 void fail_tape_place(int n) { g_fail_place.store(n, std::memory_order_relaxed); }
+bool tape_args_host_readable(void* tape) {
+    const Tape* t = tape_of(tape);
+    if (!t || !t->karg) return true;
+    std::lock_guard<std::mutex> lk(g_alloc_mu);
+    return host_readable((uintptr_t)t->karg);
+}
 }  // namespace aql
 
 size_t aql_code_registered(void) { return a_code_mark(); }
@@ -4604,6 +4742,7 @@ namespace aql {
 /* A build without the AQL backend hands out no ride and places no tape. */
 bool ride_reusable(void*) { return false; }
 void fail_tape_place(int) {}
+bool tape_args_host_readable(void*) { return true; }
 }  // namespace aql
 }  // namespace rad
 

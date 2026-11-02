@@ -438,7 +438,9 @@ endif()
 #
 # A card whose PCI BAR is smaller than its VRAM gets its kernel argument rings and recorded-pass
 # argument blocks in pinned host memory (core/device/aql.cpp, init_devices). --host-kargs places
-# them there on any card, so device_test and runtime_test run that path a second time.
+# them there on any card, so device_test and runtime_test run that path a second time. The
+# _hostkargs_vram entries run it a third time with RADIANCE_TAPE_KARGS=vram, which copies the
+# recorded passes' blocks into VRAM by DMA instead (opt-in; tape_place).
 if(RAD_HIP_FOUND)
   foreach(n device_test runtime_test)
     if(TARGET ${n})
@@ -448,6 +450,12 @@ if(RAD_HIP_FOUND)
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+      add_test(NAME ${n}_hostkargs_vram COMMAND ${n} --host-kargs -perf_)
+      set_tests_properties(${n}_hostkargs_vram PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_TAPE_KARGS=vram")
     endif()
   endforeach()
 endif()
