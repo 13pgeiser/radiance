@@ -1311,15 +1311,25 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         any_mask    |= (p.flags & RAD_SP_MASK)    != 0;
         any_penalty |= (p.flags & RAD_SP_PENALTY) != 0;
         any_dry     |= (p.flags & RAD_SP_DRY)     != 0;
-        any_xtc     |= (p.flags & RAD_SP_XTC)     != 0;
         if (p.flags & RAD_SP_GREEDY) any_greedy = true;
         else {
             any_chain = true;
             /* sample_temp leaves a row at temperature <= 0 or exactly 1 as it is */
             any_temp |= p.temp > 0.0f && p.temp != 1.0f;
-            any_topp |= p.top_p < 1.0f;
-            any_minp |= p.min_p > 0.0f;
-            any_typ  |= p.typical_p < 1.0f;
+            /* The cuts only remove candidates, and a top-1 row has one: a greedy row over a split
+             * vocabulary or asking for logprobs, and every row of a drafter's greedy pass. Every
+             * implementation keeps it (top-p and min-p keep the best, typical keeps a lone
+             * candidate, XTC needs two above its threshold), so such a row issues none of them;
+             * nor does a top_p or typical_p outside (0, 1), which every kernel skips. A drafter's
+             * greedy pass under a split vocabulary, whose rows are zeroed, issued top-p and
+             * typical every round: two launches with a max and a sum over the candidate width a
+             * row, for nothing. */
+            if (p.top_k != 1) {
+                any_topp |= p.top_p > 0.0f && p.top_p < 1.0f;
+                any_minp |= p.min_p > 0.0f;
+                any_typ  |= p.typical_p > 0.0f && p.typical_p < 1.0f;
+                any_xtc  |= (p.flags & RAD_SP_XTC) != 0;
+            }
         }
     }
 

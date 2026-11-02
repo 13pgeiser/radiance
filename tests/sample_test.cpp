@@ -4303,4 +4303,47 @@ TEST(rank_zero_stages_every_rank_as_each_would_stage_itself) {
     CHECK_EQ(x0.s.lead({ &x0.s }), RAD_E_INVAL);
 }
 
+/* A top-1 row keeps its one candidate through every cut, so a step of top-1 rows issues none: a
+ * greedy row asking for logprobs (a top-1 chain row, as every greedy row is under a split
+ * vocabulary) with top-p, min-p, typical and XTC set samples its argmax and its logprob without
+ * them. A row with more than one candidate issues all four. Every row of a drafter's greedy pass
+ * is top-1 too, with those fields at 0; under a split vocabulary it issued top-p and typical, a
+ * max and a sum over the candidate width a row, every round. */
+TEST(a_top1_row_issues_no_candidate_cut) {
+    HostChain ch(32, 2, 0);
+    NEED_CHAIN(ch)
+    auto issued = [&](const char* name) {
+        ch.ctx.flush_issued();
+        for (const OpInfo& o : ch.prog.ops)
+            if (o.op == name && o.issued) return true;
+        return false;
+    };
+    static const char* const kCuts[] = { "sample_topp", "sample_minp", "sample_typical",
+                                         "sample_xtc" };
+    SamplingParams g = greedy_params();
+    g.n_probs = 1;
+    g.top_p = 0.5f;
+    g.min_p = 0.1f;
+    g.typical_p = 0.5f;
+    g.xtc_probability = 1.0f;
+    g.xtc_threshold = 0.01f;
+    std::vector<float> lg(32);
+    for (int t = 0; t < 32; ++t) lg[(size_t)t] = 0.1f * (float)t;
+    Request a = make_req(1, { 1 }, g);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    CHECK_EQ(tok[0], 31);
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_NEAR(lp.logprob, lg[31] - log_sum_exp(lg), 1e-5);
+    for (const char* op : kCuts) CHECK(!issued(op));
+
+    SamplingParams two = g;
+    two.temp = 1.0f;
+    two.top_k = 2;
+    Request b = make_req(2, { 1 }, two);
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    for (const char* op : kCuts) CHECK(issued(op));
+}
+
 RAD_TEST_MAIN()
