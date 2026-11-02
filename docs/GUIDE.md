@@ -2730,7 +2730,7 @@ passes but not launches (the UNet runs once per image and branch), so two take t
 | `presence_penalty`, `frequency_penalty` | [-2, 2] |
 | `repetition_penalty` (or `repeat_penalty`), `repeat_last_n` | |
 | `xtc_probability`, `xtc_threshold` | |
-| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` | |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` | absent breakers are llama-server's four; at most 16, each cut to 40 bytes. With DRY on, the list is resolved against the vocabulary when the request is admitted (a scan of the vocabulary per breaker, paid again only for a list that has fallen out of the 16 most recently used and that no running request holds), and one that cannot be resolved is a 400 |
 | `seed` | absent means "pick one", not seed 0 |
 | `n` | 1 to `--max-n` (by default the larger of 8 and `--max-num-seqs`). Fan-out over the same prompt; the prefix cache makes it nearly free after the first |
 | `priority` | |

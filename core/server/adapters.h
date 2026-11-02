@@ -715,6 +715,19 @@ public:
         return gbnf_compile(gbnf, "root", v_, out, &err);
     }
 
+    /* Only for a list the chain reads (DRY on) and admission accepts: a longer list than
+     * kDryMaxBreakers is refused by the sampler's own admission check, by name. */
+    int resolve_dry_breakers(SamplingParams* sp, std::string& err) const override {
+        if (!sp || !v_ || !dry_enabled(*sp) || sp->dry_seq_breakers.empty() ||
+            sp->dry_seq_breakers.size() > kDryMaxBreakers)
+            return RAD_OK;
+        const int st = dry_breakers_for(*v_, sp->dry_seq_breakers, &sp->dry_breaker_set);
+        if (st < 0)
+            err = std::string("they could not be resolved against this vocabulary (") +
+                  rad_strerror(st) + ")";
+        return st;
+    }
+
 private:
     const VocabView* v_;
 };

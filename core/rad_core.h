@@ -38,6 +38,7 @@ class Mover;
 class HeatEngine;
 class Sampler;
 struct GbnfProgram;
+struct DryBreakers;
 class Tokenizer;
 class ChatTemplate;
 class RadFile;
@@ -636,6 +637,13 @@ struct SamplingParams {
     bool   greedy() const { return top_k == 1 || temp <= 0.0f; }
     std::string grammar;             /* GBNF, or "" */
     std::vector<std::string> dry_seq_breakers;
+    /* `dry_seq_breakers` resolved against the vocabulary by the admitting thread
+     * (core/sample/host_ref.h, dry_breakers_for), for a request that runs DRY. Each breaker is a
+     * scan of the whole vocabulary; held here, the sampler finds the list's set in the
+     * vocabulary's memo when it starts the request instead of scanning on the scheduler thread,
+     * even if the memo has unpinned it meanwhile. Null for a request not admitted through the
+     * server, or one without DRY; the sampler then resolves the list through the same memo. */
+    std::shared_ptr<const DryBreakers> dry_breaker_set;
 
     /* The reasoning block and its body's token limit (-1 = none). At the limit the sampler masks
      * every position still inside the block to `reasoning.close`, so the answer follows (vLLM's

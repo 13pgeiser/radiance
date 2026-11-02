@@ -797,7 +797,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     r->sp.dry_penalty_last_n = (int)i64;
 
     /* Absent means llama.cpp's four breakers (newline, colon, quote, asterisk), not none; a sent
-     * list, even empty, replaces them. The sampler resolves breakers only when DRY runs. */
+     * list, even empty, replaces them. They are resolved against the vocabulary only when DRY
+     * runs, at the end of admission (resolve_dry_breakers). */
     auto dsb = b.find("dry_sequence_breakers");
     if (dsb == b.end() || dsb->is_null()) {
         r->sp.dry_seq_breakers = dry_breakers(r->sp.dry_seq_breakers, lim.default_dry_breakers_set);
@@ -1293,6 +1294,18 @@ static int compile_grammar(const OaiDeps& d, OaiRequest* r, const char* param, A
     std::string why;
     if (d.grammar->compile(r->sp.grammar, &r->sp.grammar_program, why) >= 0) return RAD_OK;
     *err = err_bad(param, "the grammar this request implies cannot be run: " + why);
+    return RAD_E_INVAL;
+}
+
+/* Resolves DRY's sequence breakers at admission (IGrammarCompiler::resolve_dry_breakers): a list's
+ * first resolution scans the whole vocabulary once per breaker, which on the scheduler thread
+ * stalls every sequence's step, and a list that cannot be resolved is a 400 here rather than a
+ * request cancelled on the step path. A request with DRY off is left alone. */
+static int resolve_dry_breakers(const OaiDeps& d, OaiRequest* r, ApiError* err) {
+    if (!d.grammar) return RAD_OK;
+    std::string why;
+    if (d.grammar->resolve_dry_breakers(&r->sp, why) >= 0) return RAD_OK;
+    *err = err_bad("dry_sequence_breakers", why);
     return RAD_E_INVAL;
 }
 
@@ -2183,6 +2196,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     /* The grammar may be the caller's or the template's own. */
     RAD_TRY(compile_grammar(d, out, out->tools_present ? "tools" : "grammar", err));
+    RAD_TRY(resolve_dry_breakers(d, out, err));
 
     const std::string& rendered = render.prompt;
 
@@ -2243,6 +2257,7 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
     RAD_TRY(parse_output_format(b, d, out, err));
 
     RAD_TRY(compile_grammar(d, out, b.contains("grammar") ? "grammar" : "response_format", err));
+    RAD_TRY(resolve_dry_breakers(d, out, err));
 
     if (!get_bool(b, "echo", &out->echo, err)) return RAD_E_INVAL;
 

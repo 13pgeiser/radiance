@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <numeric>
 #include <unordered_set>
 
@@ -320,6 +323,128 @@ int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>&
     }
     out->index(n);
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ the breaker memo */
+
+namespace {
+
+/* One per vocabulary, on the view (VocabView::dry_cache), for the reason gbnf.cpp keeps its
+ * programs there: a table keyed on the view's address would serve a dead model's sets to a new
+ * view allocated at the same address. */
+struct DryCache {
+    std::mutex mu;
+    struct Cached {
+        std::shared_ptr<const DryBreakers> pinned;
+        std::weak_ptr<const DryBreakers>   alive;
+        uint64_t                           used = 0;
+    };
+    /* (tail bound, the breakers as cut, empty ones dropped): everything a set depends on. */
+    std::map<std::pair<int, std::vector<std::string>>, Cached> lists;
+    uint64_t clock = 0;
+};
+
+DryCache& dry_cache_for(const VocabView& v) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    if (!v.dry_cache) v.dry_cache = std::make_shared<DryCache>();
+    return *static_cast<DryCache*>(v.dry_cache.get());
+}
+
+/* Unpin the least recently used lists past the cap and forget those nothing holds. Caller holds
+ * C.mu. */
+void dry_cache_trim(DryCache& C) {
+    for (;;) {
+        size_t pinned = 0;
+        auto victim = C.lists.end();
+        for (auto it = C.lists.begin(); it != C.lists.end(); ++it) {
+            if (!it->second.pinned) continue;
+            ++pinned;
+            if (victim == C.lists.end() || it->second.used < victim->second.used) victim = it;
+        }
+        if (pinned <= kDryPinnedLists) break;
+        victim->second.pinned.reset();
+    }
+    for (auto it = C.lists.begin(); it != C.lists.end();) {
+        if (!it->second.pinned && it->second.alive.expired()) it = C.lists.erase(it);
+        else ++it;
+    }
+}
+
+/* The set for `key` if pinned or still held, re-pinned as most recently used. Caller holds C.mu. */
+std::shared_ptr<const DryBreakers> dry_cache_find(
+    DryCache& C, const std::pair<int, std::vector<std::string>>& key) {
+    auto it = C.lists.find(key);
+    if (it == C.lists.end()) return nullptr;
+    const bool was_pinned = (bool)it->second.pinned;
+    std::shared_ptr<const DryBreakers> p =
+        was_pinned ? it->second.pinned : it->second.alive.lock();
+    if (!p) {
+        C.lists.erase(it);
+        return nullptr;
+    }
+    it->second.pinned = p;
+    it->second.used   = ++C.clock;
+    if (!was_pinned) dry_cache_trim(C);
+    return p;
+}
+
+}  /* namespace */
+
+int dry_breakers_for(const VocabView& vocab, const std::vector<std::string>& breakers,
+                     std::shared_ptr<const DryBreakers>* out, int max_tail_len) {
+    if (!out) return RAD_E_INVAL;
+    out->reset();
+    if (breakers.size() > kDryMaxBreakers) {
+        RAD_WARN("dry: %zu sequence breakers, more than the %zu the breaker scan accepts",
+                 breakers.size(), kDryMaxBreakers);
+        return RAD_E_INVAL;
+    }
+    /* No exception escapes: this runs on the admitting thread and on the scheduler thread, where
+     * either would end the server. */
+    try {
+        std::pair<int, std::vector<std::string>> key;
+        key.first = max_tail_len;
+        for (const std::string& b : breakers) {
+            std::string cut = utf8_prefix(b, kDryBreakerMaxBytes);
+            if (!cut.empty()) key.second.push_back(std::move(cut));
+        }
+        if (key.second.empty()) return RAD_OK;
+
+        DryCache& C = dry_cache_for(vocab);
+        {
+            std::lock_guard<std::mutex> lk(C.mu);
+            if (auto hit = dry_cache_find(C, key)) {
+                *out = std::move(hit);
+                return RAD_OK;
+            }
+        }
+
+        /* Scanned outside the lock, so a request with a new list does not hold up one with a
+         * cached list. Two racing on one list both scan; the loser's copy is dropped. */
+        const auto t0 = std::chrono::steady_clock::now();
+        auto set = std::make_shared<DryBreakers>();
+        const int st = dry_prepare_breakers(vocab, key.second, set.get(), max_tail_len);
+        if (st < 0) return st;
+        RAD_DEBUG("dry: %zu sequence breakers resolved to %zu token sequences in %.1f ms",
+                  key.second.size(), set->seqs.size(),
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                            t0).count());
+
+        std::lock_guard<std::mutex> lk(C.mu);
+        if (auto hit = dry_cache_find(C, key)) {
+            *out = std::move(hit);
+            return RAD_OK;
+        }
+        std::shared_ptr<const DryBreakers> p = std::move(set);
+        C.lists[key] = DryCache::Cached{ p, p, ++C.clock };
+        dry_cache_trim(C);
+        *out = std::move(p);
+        return RAD_OK;
+    } catch (const std::bad_alloc&) {
+        RAD_WARN("dry: out of memory resolving the sequence breakers");
+        return RAD_E_NOMEM;
+    }
 }
 
 int dry_rep_limit(const DryBreakers& breakers, const int32_t* window, int n) {

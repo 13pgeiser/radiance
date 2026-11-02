@@ -427,9 +427,7 @@ static bool penalties_on(const SamplingParams& sp) {
            (sp.rep_penalty != 1.0f || sp.freq_penalty != 0.0f || sp.pres_penalty != 0.0f);
 }
 
-static bool dry_on(const SamplingParams& sp) {
-    return sp.dry_multiplier > 0.0f && sp.dry_base >= 1.0f && sp.dry_penalty_last_n != 0;
-}
+static bool dry_on(const SamplingParams& sp) { return dry_enabled(sp); }
 
 /* The windowed no-repeat-ngram ban: n-gram length 0 is off (the request default). A window <= 0
  * is legal and means the whole staged history, the un-windowed processor; it is not a separate
@@ -483,8 +481,9 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                         " logprobs alternatives may be asked for";
         return RAD_E_INVAL;
     }
-    /* Each breaker is a full-vocabulary scan on the scheduler thread (see kDryMaxBreakers).
-     * Refused rather than truncated, which would silently change the output. */
+    /* Each breaker is a full-vocabulary scan (see kDryMaxBreakers), memoised per list but paid
+     * once for every new list. Refused rather than truncated, which would silently change the
+     * output. */
     if (dry_on(sp) && sp.dry_seq_breakers.size() > kDryMaxBreakers) {
         if (why)
             *why = "dry_sequence_breakers has " + std::to_string(sp.dry_seq_breakers.size()) +
@@ -576,10 +575,11 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
             if (err) *err = "DRY needs a vocabulary to resolve its sequence breakers";
             return RAD_E_STATE;
         }
-        /* Once per request: a full vocabulary scan per breaker costs milliseconds at a 151K
-         * vocab. */
-        const int s = dry_prepare_breakers(*vocab_, sp.dry_seq_breakers, &st.dry,
-                                           kDryBreakerMaxTail);
+        /* A full vocabulary scan per breaker costs milliseconds at a 151K vocab, so it is the
+         * vocabulary's memo that answers: the admitting thread already resolved a server
+         * request's list (SamplingParams::dry_breaker_set, which also keeps the set alive), and
+         * every other request with the same list, the default four included, shares it. */
+        const int s = dry_breakers_for(*vocab_, sp.dry_seq_breakers, &st.dry, kDryBreakerMaxTail);
         if (s < 0) {
             if (err) *err = "a DRY sequence breaker could not be resolved against the vocabulary";
             return s;
@@ -721,7 +721,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
         auto it = seqs_.find(r->id);
         SeqState* st = it == seqs_.end() ? nullptr : &it->second;
-        const DryBreakers* brk = st && !st->dry.empty() ? &st->dry : nullptr;
+        const DryBreakers* brk = st && st->dry && !st->dry->empty() ? st->dry.get() : nullptr;
 
         /* The window is walked, then rewound: position k is masked against the state after
          * accepting drafts 0..k-1. The push happens even when the grammar is not yet

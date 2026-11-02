@@ -513,6 +513,19 @@ public:
      * 400 naming why. */
     virtual int compile(const std::string& gbnf, std::shared_ptr<const GbnfProgram>* out,
                         std::string& err) const = 0;
+
+    /* DRY's sequence breakers, resolved on the admitting thread into the set the request carries
+     * (SamplingParams::dry_breaker_set), for a request that runs DRY. The other per-request input
+     * the sampler derives from the vocabulary: each breaker is a scan of the whole vocabulary,
+     * memoised per list (core/sample/host_ref.h, dry_breakers_for), and on the scheduler thread a
+     * list's first scan would hold up every sequence's step. Failure is a 400 naming why. This
+     * default leaves the request as it is; the sampler then resolves the list when it starts the
+     * request. */
+    virtual int resolve_dry_breakers(SamplingParams* sp, std::string& err) const {
+        (void)sp;
+        (void)err;
+        return RAD_OK;
+    }
 };
 
 /* ================================================================== optional backends */

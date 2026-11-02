@@ -689,9 +689,10 @@ int Engine::step_loop() {
         auto stage_sampler = [&]() -> int {
         if (!so.reqs.empty() && !embedding_) {
             /* Per-request sampler state is built on first sight: the grammar (compiled at
-             * admission) is positioned and DRY sequence breakers are resolved against the
-             * vocabulary. Without this, `grammar` and `dry_sequence_breakers` would silently do
-             * nothing. Every rank does it, since each masks its own vocabulary shard.
+             * admission) is positioned and DRY sequence breakers are found in the vocabulary's
+             * memo (resolved at admission). Without this, `grammar` and `dry_sequence_breakers`
+             * would silently do nothing. Every rank does it, since each masks its own vocabulary
+             * shard.
              *
              * A failure (e.g. a left-recursive grammar) cancels the request, not the engine. The
              * server compiles at admission, so this should be unreachable. */

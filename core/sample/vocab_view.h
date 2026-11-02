@@ -54,6 +54,11 @@ public:
      * compiled grammars. Opaque and mutable: its contents are the backend's business and filling
      * it does not change what the vocabulary says. */
     mutable std::shared_ptr<void> gbnf_cache;
+
+    /* DRY's resolved sequence breakers, per breaker list (host_ref.h, dry_breakers_for). Here for
+     * the same reason: a list's set is a scan of this vocabulary, and another view must never be
+     * served it. */
+    mutable std::shared_ptr<void> dry_cache;
 };
 
 /* A vocabulary held as a table, for the sampler and grammar tests. */

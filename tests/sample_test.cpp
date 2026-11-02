@@ -3560,4 +3560,131 @@ TEST(the_coupled_evidence_survives_the_drafters_greedy_build) {
     CHECK_EQ(ev.rows, (int64_t)6);
 }
 
+/* ================================================================== staging cost: what is staged once */
+
+namespace {
+
+/* A view that counts its piece reads: a breaker scan reads every piece once per breaker. */
+class CountingVocab : public SimpleVocab {
+public:
+    using SimpleVocab::SimpleVocab;
+    mutable int64_t reads = 0;
+    const std::string& token_piece(int32_t id) const override {
+        ++reads;
+        return SimpleVocab::token_piece(id);
+    }
+};
+
+/* The same multimap entries, the same bitset answers. */
+bool same_breakers(const DryBreakers& a, const DryBreakers& b, int32_t n_vocab) {
+    if (a.seqs.size() != b.seqs.size()) return false;
+    for (const auto& e : a.seqs) {
+        bool found = false;
+        auto r = b.seqs.equal_range(e.first);
+        for (auto it = r.first; it != r.second && !found; ++it) found = it->second == e.second;
+        if (!found) return false;
+    }
+    for (int32_t t = 0; t < n_vocab; ++t)
+        if (a.is_head(t) != b.is_head(t) || a.is_single(t) != b.is_single(t)) return false;
+    return true;
+}
+
+}  /* namespace */
+
+/* A breaker set depends on the vocabulary and the list alone, so it is scanned once per list and
+ * vocabulary and shared: a second resolution reads no piece. The list is keyed as cut (two
+ * breakers alike in their first 40 bytes are one), a list cut to nothing has no set, a set held
+ * by a request outlives its unpinning, and another vocabulary scans its own. */
+TEST(dry_breaker_sets_are_scanned_once_per_vocabulary_and_list) {
+    CountingVocab v({ "a", "\n", "b:", "c", "x\n", ":" });
+    std::shared_ptr<const DryBreakers> s1, s2;
+    CHECK_OK(dry_breakers_for(v, { "\n", ":" }, &s1));
+    REQUIRE(s1 != nullptr);
+    const int64_t scan = v.reads;
+    CHECK(scan >= 2 * v.n_tokens());
+    CHECK_OK(dry_breakers_for(v, { "\n", ":" }, &s2));
+    CHECK(s1 == s2);
+    CHECK_EQ(v.reads, scan);
+
+    DryBreakers ref;
+    CHECK_OK(dry_prepare_breakers(v, { "\n", ":" }, &ref));
+    CHECK(same_breakers(*s1, ref, v.n_tokens()));
+    CHECK(s1->is_single(1));
+    CHECK(s1->is_single(5));
+
+    const std::string stem(kDryBreakerMaxBytes, 'q');
+    std::shared_ptr<const DryBreakers> l1, l2;
+    CHECK_OK(dry_breakers_for(v, { stem + "1" }, &l1));
+    const int64_t after_long = v.reads;
+    CHECK_OK(dry_breakers_for(v, { stem + "2" }, &l2));
+    CHECK(l1 == l2);
+    CHECK_EQ(v.reads, after_long);
+
+    std::shared_ptr<const DryBreakers> none = s1;
+    CHECK_OK(dry_breakers_for(v, { "", "" }, &none));
+    CHECK(none == nullptr);
+    CHECK_EQ(dry_breakers_for(v, std::vector<std::string>(kDryMaxBreakers + 1, "\n"), &none),
+             RAD_E_INVAL);
+
+    /* More lists than the cache pins: the held one is still found without a scan, an unheld one
+     * that was unpinned is scanned again. */
+    for (size_t i = 0; i < kDryPinnedLists + 2; ++i) {
+        std::shared_ptr<const DryBreakers> x;
+        CHECK_OK(dry_breakers_for(v, { std::string(1, (char)('A' + i)) }, &x));
+    }
+    int64_t before = v.reads;
+    std::shared_ptr<const DryBreakers> again;
+    CHECK_OK(dry_breakers_for(v, { "\n", ":" }, &again));
+    CHECK(again == s1);
+    CHECK_EQ(v.reads, before);
+    std::shared_ptr<const DryBreakers> first;
+    CHECK_OK(dry_breakers_for(v, { "A" }, &first));
+    CHECK(v.reads > before);
+
+    CountingVocab w({ "a", "\n", "b:", "c", "x\n", ":" });
+    std::shared_ptr<const DryBreakers> sw;
+    CHECK_OK(dry_breakers_for(w, { "\n", ":" }, &sw));
+    CHECK(sw != nullptr && sw != s1);
+    CHECK(w.reads >= 2 * w.n_tokens());
+}
+
+/* Every rank and every request naming one list share one scan. Before, each request's
+ * begin_request scanned the vocabulary once per breaker on every rank, on the scheduler thread,
+ * and a server request's list resolved at admission (SamplingParams::dry_breaker_set) is found
+ * with no scan at all. */
+TEST(dry_breakers_are_resolved_once_for_every_rank_and_request) {
+    CountingVocab v({ "a", "\n", "b", "c" });
+    SamplingParams sp;
+    sp.dry_multiplier = 0.8f;
+    sp.dry_seq_breakers = { "\n", "b" };
+    Sampler r0, r1;
+    r0.attach_vocab(&v);
+    r1.attach_vocab(&v);
+    std::string err;
+    CHECK_OK(r0.begin_request(1, sp, &err));
+    const int64_t scan = v.reads;
+    CHECK(scan > 0);
+    CHECK_OK(r1.begin_request(1, sp, &err));
+    CHECK_OK(r0.begin_request(2, sp, &err));
+    CHECK_EQ(v.reads, scan);
+
+    CountingVocab w({ "a", "\n", "b", "c" });
+    SamplingParams pre = sp;
+    REQUIRE(dry_breakers_for(w, pre.dry_seq_breakers, &pre.dry_breaker_set) >= 0);
+    const int64_t admitted = w.reads;
+    Sampler s;
+    s.attach_vocab(&w);
+    CHECK_OK(s.begin_request(3, pre, &err));
+    CHECK_EQ(w.reads, admitted);
+
+    /* DRY off: nothing is resolved. */
+    SamplingParams off = sp;
+    off.dry_multiplier = 0.0f;
+    CountingVocab u({ "a", "\n" });
+    Sampler q;
+    q.attach_vocab(&u);
+    CHECK_OK(q.begin_request(4, off, &err));
+    CHECK_EQ(u.reads, (int64_t)0);
+}
+
 RAD_TEST_MAIN()

@@ -29,6 +29,7 @@
 #include "vocab_view.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -137,10 +138,11 @@ private:
     }
 };
 
-/* Bounds on the breaker scan. Each breaker is a full-vocabulary pass on the scheduler thread,
- * once per rank, stalling every sequence while it runs. Upstream truncates a breaker to 40 bytes
- * and its tail to 20 tokens (llama_sampler_init_dry). The count bound is this engine's own, well
- * above the four breakers clients send by default; a request over it is refused at admission. */
+/* Bounds on the breaker scan. Each breaker is a full-vocabulary pass, paid once per list
+ * (dry_breakers_for) on the thread that first resolves it: the admitting thread for a server
+ * request. Upstream truncates a breaker to 40 bytes and its tail to 20 tokens
+ * (llama_sampler_init_dry). The count bound is this engine's own, well above the four breakers
+ * clients send by default; a request over it is refused at admission. */
 constexpr size_t kDryMaxBreakers      = 16;
 constexpr size_t kDryBreakerMaxBytes  = 40;
 constexpr int    kDryBreakerMaxTail   = 20;
@@ -151,6 +153,24 @@ constexpr int    kDryBreakerMaxTail   = 20;
  * has no tokeniser, rather than silently running DRY without breakers. */
 int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>& breakers,
                          DryBreakers* out, int max_tail_len = kDryBreakerMaxTail);
+
+/* dry_prepare_breakers, memoised per vocabulary (VocabView::dry_cache). A breaker set depends only
+ * on the vocabulary, the breakers as cut to kDryBreakerMaxBytes and the tail bound, never on the
+ * request or the rank, and nothing writes it once built, so every request and rank naming one list
+ * shares one set. Clients that send no list get llama.cpp's four, so without the memo every DRY
+ * request paid four vocabulary scans (5-12 ms at 150-260K tokens) per rank, on the scheduler
+ * thread, where the rank threads wait for it before they can issue the chain.
+ *
+ * Built on the caller's thread and outside the lock: the server calls this on the admitting thread
+ * (SamplingParams::dry_breaker_set), so the scheduler thread finds the set built. Keys come from
+ * clients, so the cache pins only the kDryPinnedLists most recently used lists and otherwise keeps
+ * a list only while something holds it. `*out` is null for a list with no breaker left after the
+ * cut (DRY runs without breakers). Statuses as dry_prepare_breakers, plus RAD_E_NOMEM; a failure
+ * is not cached. */
+constexpr size_t kDryPinnedLists = 16;
+int dry_breakers_for(const VocabView& vocab, const std::vector<std::string>& breakers,
+                     std::shared_ptr<const DryBreakers>* out,
+                     int max_tail_len = kDryBreakerMaxTail);
 
 /* Step 1 of upstream's llama_sampler_dry_apply: walking back from the end of `window` (n tokens,
  * oldest first), the first token that heads a complete breaker sequence caps the counted repeat
@@ -164,6 +184,14 @@ struct DryParams {
     int32_t allowed_length = 2;
     int32_t penalty_last_n = -1;    /* -1 = the whole context */
 };
+
+/* Whether DRY runs for a request, as llama.cpp decides it: a positive multiplier (a negative one
+ * would reward repetition), a base of at least 1 and a window other than 0. The sampler's
+ * admission, request setup and staging and the server's breaker resolution share it, so a
+ * breaker list is resolved exactly when the chain will read it. */
+inline bool dry_enabled(const SamplingParams& sp) {
+    return sp.dry_multiplier > 0.0f && sp.dry_base >= 1.0f && sp.dry_penalty_last_n != 0;
+}
 
 /* Upstream: llama_sampler_dry_apply, Z-algorithm and all. Ported from Koboldcpp originally
  * (LostRuins/koboldcpp#982, author pi6am) by way of llama.cpp. */

@@ -780,6 +780,48 @@ TEST(the_rest_of_the_sampler_is_seeded_from_the_deployment_too) {
     CHECK(chat_with(f, lim, "").sp.dry_seq_breakers == std::vector<std::string>({ "\n" }));
 }
 
+/* DRY's breakers are resolved when the request is admitted, on the admitting thread, into the set
+ * it carries (SamplingParams::dry_breaker_set): the vocabulary's memo then holds that set, and the
+ * scheduler thread finds it without a scan. Only for a request that runs DRY; a list that cannot
+ * be resolved is a 400 here, where it was a request cancelled on the step path. */
+TEST(dry_breakers_are_resolved_when_the_request_is_admitted) {
+    Fixture f;
+    SimpleVocab v({ "a", "\n", ":", "\"", "*", "ab" });
+    GrammarBridge gb(&v);
+    OaiDeps d = f.odeps();
+    d.grammar = &gb;
+    OaiRequest r;
+    ApiError e;
+    CHECK_OK(parse_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"dry_multiplier":0.8})", d, f.limits(),
+        &r, &e));
+    REQUIRE(r.sp.dry_breaker_set != nullptr);
+    std::shared_ptr<const DryBreakers> memo;
+    CHECK_OK(dry_breakers_for(v, { "\n", ":", "\"", "*" }, &memo));
+    CHECK(memo == r.sp.dry_breaker_set);
+    CHECK(r.sp.dry_breaker_set->is_single(1));
+
+    OaiRequest off;
+    CHECK_OK(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})", d,
+                                f.limits(), &off, &e));
+    CHECK(off.sp.dry_breaker_set == nullptr);
+
+    /* "ax": its 'a' ends the piece "a", so the tail "x" must tokenise, and no piece spells it. */
+    OaiRequest bad;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],)"
+                                R"("dry_multiplier":0.8,"dry_sequence_breakers":["ax"]})",
+                                d, f.limits(), &bad, &e),
+             RAD_E_INVAL);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("dry_sequence_breakers"));
+
+    /* Completions are admitted the same way. */
+    OaiRequest c;
+    CHECK_OK(parse_completion_request(R"({"prompt":"hi","dry_multiplier":0.8})", d, f.limits(),
+                                      &c, &e));
+    CHECK(c.sp.dry_breaker_set == memo);
+}
+
 /* A sampler field's range is one table for the request and the flag; this pins the request half
  * to the exact sentences requests get. */
 TEST(the_shared_sampler_ranges_refuse_in_the_words_a_request_always_got) {

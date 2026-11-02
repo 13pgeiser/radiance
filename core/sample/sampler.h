@@ -151,7 +151,10 @@ public:
     /* Build the request's grammar state, if it has a grammar. Runs on the scheduler thread, so it
      * should not compile: a server request carries its grammar compiled
      * (SamplingParams::grammar_program) and this only positions a grammar in it. A request
-     * without one is compiled here, at the cost of its mask plan. */
+     * without one is compiled here, at the cost of its mask plan. DRY's breakers come from the
+     * vocabulary's memo (dry_breakers_for), filled by the admitting thread for a server request
+     * (SamplingParams::dry_breaker_set), so a breaker list is scanned once per process, not once
+     * per request and rank. */
     int begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err);
     void end_request(uint64_t req_id);
     /* begin_request is not idempotent: a second call rebuilds the automaton and discards what it
@@ -247,11 +250,12 @@ private:
         return cfg_.world_size > 1 && cfg_.n_vocab_local < cfg_.n_vocab;
     }
 
-    /* `dry` holds the resolved sequence breakers, empty when the request sent none. Empty does
-     * not mean DRY is off; DRY runs whenever its multiplier is set. */
+    /* `dry` holds the resolved sequence breakers, shared with every request and rank naming the
+     * same list (dry_breakers_for); null or empty when the request sent none. Empty does not mean
+     * DRY is off; DRY runs whenever its multiplier is set. */
     struct SeqState {
         std::unique_ptr<GrammarBackend> grammar;
-        DryBreakers                     dry;
+        std::shared_ptr<const DryBreakers> dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
