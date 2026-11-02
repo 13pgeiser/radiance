@@ -73,8 +73,13 @@ struct FakeTokenizer : ITokenizer {
     bool special(int32_t id) const {
         return (fim && id >= 1001 && id <= 1003) || (repo && (id == 1004 || id == 1005));
     }
+    /* How many encode() calls were made, for a test that a refused request was never
+     * tokenised. */
+    mutable std::atomic<int64_t> n_encodes{0};
+    int64_t encodes() const { return n_encodes.load(); }
     std::vector<int32_t> encode(const std::string& s, bool add_special,
                                 bool parse_special) const override {
+        n_encodes.fetch_add(1);
         last_parse_special = parse_special;
         if (parse_special)
             for (int32_t id = 1001; id <= 1005; ++id)

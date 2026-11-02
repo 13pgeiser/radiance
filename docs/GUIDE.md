@@ -2185,7 +2185,7 @@ by 0.002-0.003 nats.
 | `--served-model-name NAME` | container's name | the model id `/v1/models` lists, the metrics carry and a response names when its request named none. A request may name any model; the loaded one serves it |
 | `--mm-max-patches N` | auto | patches one vision-encoder pass carries, and so the largest image (a patch is 16x16 pixels, 14x14 on GLM-5.3). `auto` is 16384 when the container carries a vision tower; 0 serves text only and keeps the tower off the card. A pass is not one tower invocation: inside it the tower batches at most 8 tiles per weight read, and the pass size may reduce that (4 tiles at the 64-pixel grid with the default 16384 patches); a picture contributes a separate pass per grid. See the concurrency notes for Unlimited-OCR (§5.18) |
 | `--override-chat-template PATH` | container's | a Jinja chat template file served in place of the container's. The reply format (reasoning markers, tool calls) is derived from it too, unless the architecture plugin declares one. An unreadable or empty file stops startup |
-| `--max-queued-requests N` | 8 × `--max-num-seqs` | requests admitted and unfinished at once; past it, 429 |
+| `--max-queued-requests N` | 8 × `--max-num-seqs` | requests admitted and unfinished at once; past it, 429 (the settings under a burst are below the table) |
 | `--http-threads N` | one per hardware thread, at least 4 | HTTP workers kept while idle |
 | `--read-timeout S` | 30 | seconds a client may go silent while sending a request |
 | `--write-timeout S` | 600 | seconds one write to a client may block |
@@ -2193,6 +2193,25 @@ by 0.002-0.003 nats.
 | `--max-body-mib N` | 512 | the largest request body; images and video arrive base64 inside it |
 | `--retry-after S` | 1 | the `Retry-After` a 429 carries |
 | `--no-cors` | CORS on | send no CORS headers (§6.6) |
+
+**Under a burst.** A request body is parsed, rendered through the chat template, tokenised and its
+media prepared on an HTTP worker before the server asks whether the queue has room, so a burst of
+long cold prompts, or of requests beyond `--max-queued-requests`, spends cores the step loop and
+the rank threads wake up to. (The tokenizer's segment cache makes a re-sent conversation cheap; the
+cost is a cold prompt or a picture.) Three environment variables, each off until set and read once
+at startup, trade something for those threads' latency:
+
+- `RADIANCE_REFUSE_BEFORE_PARSE=1`: a text, embedding or `/v1/systemone` request that arrives while
+  the queue has no place left at all gets the 429 before its body is parsed (`/infill` after its
+  fill-in-the-middle token lookups). The exact check, `n` places, still follows the parse. A body
+  the parse would refuse, a malformed one or an `n` beyond the whole queue, is told 429 too until a
+  place frees, not 400.
+- `RADIANCE_PARSE_SLOTS=N`: at most N request bodies of 64 KiB or more are parsed at once (JSON,
+  template renders, tokenisation, media); the rest wait their turn, and a smaller body never waits.
+  It costs the burst's own time to first token.
+- `RADIANCE_HTTP_NICE=N`: each HTTP worker runs N nice levels (1-19) lower than the nice value it
+  started with, normally 0; lowering needs no privilege. The step loop and the rank threads keep
+  theirs.
 
 **Request defaults and bounds** (§4.9). A request that names the field wins.
 

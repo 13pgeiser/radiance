@@ -10,6 +10,7 @@
 #include "systemone.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
+#include "burst.h"
 
 #include <nlohmann/json.hpp>
 
@@ -54,6 +55,13 @@ Server::Server(const Deps& d, const ServerOptions& o)
     odeps_.embed = deps_.embed;
 
     queue_depth_ = opt_.queue_depth > 0 ? opt_.queue_depth : opt_.max_seqs * 8;
+    refuse_parse_ = opt_.refuse_before_parse || burst::refuse_before_parse();
+    {
+        std::string b = burst::describe();
+        if (refuse_parse_)
+            b += std::string(b.empty() ? "" : ", ") + "RADIANCE_REFUSE_BEFORE_PARSE=1";
+        if (!b.empty()) RAD_INFO("admission under load: %s", b.c_str());
+    }
     started_at_ = unix_now();
     register_routes();
 }
@@ -397,13 +405,29 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
     int64_t cur = in_flight_.fetch_add(n, std::memory_order_acq_rel) + n;
     if (cur > queue_depth_) {
         in_flight_.fetch_sub(n, std::memory_order_acq_rel);
-        metrics_.observe_rejected();
-        return error_response(err_overloaded("the admission queue is full; retry after " +
-                                             std::to_string(opt_.retry_after_s) + "s"),
-                              peer, shape);
+        return overloaded(peer, shape);
     }
     metrics_.set_queue_depth(cur);
     return std::nullopt;
+}
+
+HttpResponse Server::overloaded(const std::string& peer, ApiShape shape) {
+    metrics_.observe_rejected();
+    return error_response(err_overloaded("the admission queue is full; retry after " +
+                                         std::to_string(opt_.retry_after_s) + "s"),
+                          peer, shape);
+}
+
+/* Read without reserving: a request that slips in after a release is admitted as before, and
+ * one this refuses would have been refused after its parse unless a place freed up meanwhile. A
+ * full queue is when parses cost most, a burst of clients beyond it each parsing to be told 429,
+ * on the cores the step loop and the rank threads need. The parse's own refusals (a malformed
+ * body, `n` beyond the queue) give way to the 429 while the queue is full, which a client sees,
+ * so this is on only when asked for (ServerOptions::refuse_before_parse). */
+std::optional<HttpResponse> Server::refuse_full(const std::string& peer, ApiShape shape) {
+    if (!refuse_parse_) return std::nullopt;
+    if (in_flight_.load(std::memory_order_acquire) < queue_depth_) return std::nullopt;
+    return overloaded(peer, shape);
 }
 
 void Server::release(int64_t n) {
@@ -1406,10 +1430,13 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
 
 HttpResponse Server::handle_chat(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    if (auto no = refuse_full(req.peer)) return *no;
     OaiRequest r;
     ApiError err;
+    burst::ParseSlot slot(req.body.size());
     if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    slot.release();
     return serve(req, r);
 }
 
@@ -1457,13 +1484,16 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
  * go out in Anthropic's shapes. */
 HttpResponse Server::handle_messages(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer, ApiShape::Anthropic)) return *no;
+    if (auto no = refuse_full(req.peer, ApiShape::Anthropic)) return *no;
     std::string chat, label;
     bool cm = false;
     ApiError err;
     OaiRequest r;
+    burst::ParseSlot slot(req.body.size());
     if (anthropic_to_chat(req.body, lim_, &chat, &label, &err, &cm) < 0 ||
         parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer, ApiShape::Anthropic);
+    slot.release();
     r.shape = ApiShape::Anthropic;
     r.context_management = cm;
     r.id = random_id("msg_");
@@ -1483,10 +1513,13 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
  * answered in its shape (native_result). */
 HttpResponse Server::handle_native_completion(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    if (auto no = refuse_full(req.peer)) return *no;
     OaiRequest r;
     ApiError err;
+    burst::ParseSlot slot(req.body.size());
     if (parse_completion_request(req.body, odeps_, lim_, &r, &err, /*native=*/true) < 0)
         return error_response(err, req.peer);
+    slot.release();
     r.shape = ApiShape::LlamaNative;
     return serve(req, r);
 }
@@ -1525,6 +1558,9 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
                                              "<reponame>", "<REPO>" });
     const int32_t sep = special_token(tok, { "<|file_sep|>", "<|fim_sep|>", "<fim-sep>",
                                              "<file_sep>", "<filename>" });
+    if (auto no = refuse_full(req.peer)) return *no;
+    /* The slot covers the parse and every tokenisation below. */
+    burst::ParseSlot slot(req.body.size());
 
     json b;
     {
@@ -1630,6 +1666,7 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
     OaiRequest r;
     if (parse_completion_request(b.dump(), odeps_, lim_, &r, &err, /*native=*/true) < 0)
         return error_response(err, req.peer);
+    slot.release();
     r.shape = ApiShape::LlamaNative;
     return serve(req, r);
 }
@@ -1638,13 +1675,16 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
  * served by the chat path, answered as a response object or its event stream. */
 HttpResponse Server::handle_responses(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    if (auto no = refuse_full(req.peer)) return *no;
     std::string chat, echo;
     ApiError err;
     OaiRequest r;
     std::map<std::string, std::pair<std::string, std::string>> ns;
+    burst::ParseSlot slot(req.body.size());
     if (responses_to_chat(req.body, lim_, &chat, &echo, &err, &ns) < 0 ||
         parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    slot.release();
     r.shape = ApiShape::Responses;
     r.tool_namespace = std::move(ns);
     r.id = random_id("resp_");
@@ -1654,10 +1694,13 @@ HttpResponse Server::handle_responses(const HttpRequest& req) {
 
 HttpResponse Server::handle_completion(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    if (auto no = refuse_full(req.peer)) return *no;
     OaiRequest r;
     ApiError err;
+    burst::ParseSlot slot(req.body.size());
     if (parse_completion_request(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
+    slot.release();
     return serve(req, r);
 }
 
@@ -1689,12 +1732,15 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
 
+    if (auto no = refuse_full(req.peer)) return *no;
     OaiRequest r;
     ApiError err;
+    burst::ParseSlot slot(req.body.size());
     const int parsed = rerank ? parse_rerank_request(req.body, odeps_, lim_, &r, &err)
                               : parse_embeddings_request(req.body, odeps_, lim_, &r, &err);
     if (parsed < 0)
         return error_response(err, req.peer);
+    slot.release();
     r.peer = req.peer;
 
     const int64_t dim = deps_.embed->dim();
@@ -1819,6 +1865,10 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
 HttpResponse Server::handle_systemone(const HttpRequest& req) {
     if (!deps_.sched || !deps_.tok)
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
+    /* Every kind below parses and tokenises its questions before it asks for its places. */
+    if (opt_.decision_type == "d1" || opt_.decision_type == "clef" ||
+        opt_.decision_type == "laya" || opt_.decision_type == "mica")
+        if (auto no = refuse_full(req.peer)) return *no;
     if (opt_.decision_type == "clef") return handle_clef(req);
     if (opt_.decision_type == "laya") return handle_laya(req);
     if (opt_.decision_type == "mica") return handle_mica(req);

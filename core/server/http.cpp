@@ -1,6 +1,7 @@
 #include "http.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
+#include "burst.h"
 
 /* httplib pulls in <thread>, <sys/socket.h> and much else; only this unit includes it. */
 #include "cpp-httplib/httplib.h"
@@ -447,6 +448,9 @@ private:
     }
 
     void work() {
+        /* RADIANCE_HTTP_NICE: requests are parsed, rendered and tokenised here, beside the step
+         * loop and the rank threads. */
+        burst::http_worker();
         std::unique_lock<std::mutex> lk(m_);
         for (;;) {
             while (jobs_.empty() && !stop_) {

@@ -120,6 +120,10 @@ struct ServerOptions {
      * max_seqs: enough for a full batch plus a prefill queue, while bounding the memory waiting
      * requests hold. */
     int64_t     queue_depth = 0;
+    /* Answer 429 before the parse once the queue has no place left (Server::refuse_full); also
+     * RADIANCE_REFUSE_BEFORE_PARSE=1. Off, a request is parsed first, and the parse's own refusal
+     * (a malformed body, `n` beyond the queue) is what a full queue tells. */
+    bool        refuse_before_parse = false;
     int64_t     max_seqs = 256;
     int         retry_after_s = 1;
 
@@ -411,6 +415,15 @@ private:
      * graveyard first. */
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
+    /* admit()'s 429 before the parse, when ServerOptions::refuse_before_parse asks for it: the
+     * queue has no place left at all, so a request needing at least one is refused without the
+     * JSON parse, template renders, tokenisation and media preparation it would have spent first.
+     * The parse's own refusals (a malformed body, `n` beyond the queue) then give way to the 429
+     * while the queue is full, which is why it is off by default. admit() still takes the places
+     * after the parse. */
+    std::optional<HttpResponse> refuse_full(const std::string& peer,
+                                            ApiShape shape = ApiShape::OpenAI);
+    HttpResponse overloaded(const std::string& peer, ApiShape shape);
     void  release(int64_t n);
     void  sweep_abandoned();
     /* Wait, bounded, for the scheduler to finish everything it was told to cancel. */
@@ -450,6 +463,7 @@ private:
 
     std::atomic<int64_t> in_flight_{0};
     int64_t              queue_depth_ = 0;
+    bool                 refuse_parse_ = false;   /* refuse_before_parse, or its variable */
     std::atomic<int64_t> realtime_sessions_{0};
     std::atomic<int64_t> speech_sessions_{0};
     std::atomic<bool>    stopping_{false};

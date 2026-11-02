@@ -3364,6 +3364,120 @@ TEST(a_429_carries_the_deployments_retry_after) {
     srv.reset();
 }
 
+/* By default a full queue changes nothing about how a request is judged: it is parsed first, so a
+ * malformed body is the parser's 400 and `n` beyond the whole queue admit()'s 400 "split it",
+ * whether or not a place is free, and only a request that parses is told 429. The tokenizer is
+ * reached for the ones that parse. */
+TEST(a_full_queue_still_parses_before_it_refuses_by_default) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeEmbedder emb;
+    sched.reply = "abcdefgh";
+    sched.hang = true;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.embed = &emb;
+    ServerOptions o;
+    o.max_seqs = 1;
+    o.queue_depth = 1;
+    o.default_max_tokens = 32;
+    o.decision_type = "d1";
+    auto srv = std::make_unique<Server>(d, o);
+    std::atomic<bool> never{false};
+    auto post = [&](const char* path, const char* body) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = path;
+        q.body = body;
+        q.closed = [&never] { return never.load(); };
+        return srv->router().dispatch(q);
+    };
+    HttpResponse live = post("/v1/completions", R"({"prompt":"hi","stream":true})");
+    REQUIRE_EQ(live.status, 200);
+    CHECK_EQ(srv->in_flight(), 1LL);
+    const int64_t encodes = tok.encodes();
+    for (const char* path : { "/v1/completions", "/v1/chat/completions", "/completion",
+                              "/v1/responses", "/v1/messages", "/v1/embeddings",
+                              "/v1/systemone" }) {
+        HttpResponse bad = post(path, "{not json");
+        CHECK_EQ(bad.status, 400);
+        if (bad.status != 400) fprintf(stderr, "    %s -> %d\n", path, bad.status);
+    }
+    CHECK_EQ(tok.encodes(), encodes);
+    /* A body that parses is tokenised and then told 429 by admit(). */
+    CHECK_EQ(post("/v1/completions", R"({"prompt":"hi"})").status, 429);
+    CHECK(tok.encodes() > encodes);
+    /* `n` beyond the whole queue is admit()'s 400, full or not. */
+    CHECK_EQ(post("/v1/completions", R"({"prompt":"hi","n":2})").status, 400);
+    if (live.on_close) live.on_close(false);
+    CHECK_EQ(srv->in_flight(), 0LL);
+    CHECK_EQ(post("/v1/completions", "{not json").status, 400);
+    CHECK_EQ(post("/v1/completions", R"({"prompt":"hi","n":2})").status, 400);
+    sched.join_all();
+    srv.reset();
+}
+
+/* With ServerOptions::refuse_before_parse (RADIANCE_REFUSE_BEFORE_PARSE=1) a full queue refuses
+ * before the parse: a request that would be told 429 after its JSON, renders and tokenisation is
+ * told at once, so even a malformed body gets the 429 while nothing could admit it, and the
+ * tokenizer is never reached. With a place free the same body is the parser's 400 again.
+ * /v1/embeddings and /v1/systemone too, which parse and tokenise before they ask, and /infill
+ * once it has looked up its fill-in-the-middle tokens. */
+TEST(with_refuse_before_parse_a_full_queue_refuses_before_parsing_the_request) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeEmbedder emb;
+    sched.reply = "abcdefgh";
+    sched.hang = true;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.embed = &emb;
+    ServerOptions o;
+    o.max_seqs = 1;
+    o.queue_depth = 1;
+    o.default_max_tokens = 32;
+    o.decision_type = "d1";
+    o.refuse_before_parse = true;
+    auto srv = std::make_unique<Server>(d, o);
+    std::atomic<bool> never{false};
+    auto post = [&](const char* path, const char* body) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = path;
+        q.body = body;
+        q.closed = [&never] { return never.load(); };
+        return srv->router().dispatch(q);
+    };
+    HttpResponse live = post("/v1/completions", R"({"prompt":"hi","stream":true})");
+    REQUIRE_EQ(live.status, 200);
+    CHECK_EQ(srv->in_flight(), 1LL);
+    const int64_t encodes = tok.encodes();
+    for (const char* path : { "/v1/completions", "/v1/chat/completions", "/completion",
+                              "/v1/responses", "/v1/messages", "/v1/embeddings",
+                              "/v1/systemone" }) {
+        HttpResponse r = post(path, "{not json");
+        CHECK_EQ(r.status, 429);
+        if (r.status != 429) fprintf(stderr, "    %s -> %d\n", path, r.status);
+        CHECK_EQ(post(path, R"({"prompt":"hi","messages":[{"role":"user","content":"hi"}]})").status,
+                 429);
+    }
+    CHECK_EQ(tok.encodes(), encodes);
+    /* /infill's token lookups encode the tokens' names, not the body. */
+    tok.fim = true;
+    CHECK_EQ(post("/infill", "{not json").status, 429);
+    CHECK_EQ(srv->in_flight(), 1LL);
+    if (live.on_close) live.on_close(false);
+    CHECK_EQ(srv->in_flight(), 0LL);
+    CHECK_EQ(post("/v1/completions", "{not json").status, 400);
+    CHECK_EQ(post("/v1/systemone", "{not json").status, 400);
+    CHECK_EQ(post("/v1/embeddings", "{not json").status, 400);
+    CHECK_EQ(post("/infill", "{not json").status, 400);
+    sched.join_all();
+    srv.reset();
+}
+
 /* ================================================================== llama-server parity */
 
 /* llama-server's spellings reach the engine as the fields they name, and two spellings of one
