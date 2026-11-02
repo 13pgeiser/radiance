@@ -541,7 +541,7 @@ extern "C" int rad_kv_layer_index(RadCtx* c, rad_kvgroup g, int layer) {
  * issue stream, which is before the layer's store. Off unless a test selects the stage view. */
 extern "C" int rad_kv_stage_layer(RadCtx* c, rad_kvgroup g, const RadKVGroupBatch* kvb, int layer) {
     (void)g;
-    if (!c || !kvb || !c->stage_on) return 0;
+    if (!c || !kvb || !kvb->stream || !c->stage_on) return 0;
     if (layer == c->stage_last) return 1;
     c->stage_last = layer;
     c->stages.push_back(StageRec{ c->issues.size(), layer });
