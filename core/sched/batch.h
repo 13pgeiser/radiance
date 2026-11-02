@@ -3,9 +3,10 @@
  * build and every consumer reads the same buffers.
  *
  * Everything comes from pools sized at max_tok / max_seqs at init; nothing on this path
- * allocates. Staging is pinned host memory, uploaded in one async copy per rank, carved from a
- * ring so that a build never overwrites staging an earlier upload is still reading (that would
- * tear a block table) and the host can stage several passes ahead of the card.
+ * allocates. Staging is pinned host memory, uploaded in one async copy per rank (each array's
+ * live head and the changed block-table entries, as ranges of one dispatch), carved from a ring
+ * so that a build never overwrites staging an earlier upload is still reading (that would tear a
+ * block table) and the host can stage several passes ahead of the card.
  */
 #pragma once
 #include "advance.h"
@@ -255,10 +256,11 @@ private:
      * slab and never move. */
     struct Set {
         int64_t host_bytes = 0, dev_bytes = 0;
-        /* Everything below `bt_base` is uploaded whole every build. Past it, the card holds every
-         * group's block tables at fixed places, while the host span holds the payload (changed
-         * table entries, packed) followed by the ranges saying where each run lands (see
-         * BtMirror). `dev_bytes` is the allocation, sized for every group's largest table. */
+        /* Below `bt_base` every array sits at the same offset in the span and the slab, and a
+         * build uploads each one's live head (stage_heads). Past it, the card holds every group's
+         * block tables at fixed places, while the host span holds the payload (changed table
+         * entries, packed) followed by the ranges saying where each run lands (see BtMirror).
+         * `dev_bytes` is the allocation, sized for every group's largest table. */
         int32_t* bt_h0 = nullptr;  int32_t* bt_d0 = nullptr;
         int64_t  bt_base = 0;
         /* One device slab per rank, required for correctness: a single slab on rank 0 would leave
@@ -307,10 +309,10 @@ private:
         std::vector<Group>           groups;
     };
 
-    /* Host staging ring. A build takes one contiguous span for what it uploads (the fixed prefix
-     * and its block-table payload), fills it, and records an event per rank behind the upload. A
-     * span is reusable once every rank's upload has run; `reserve` waits for that only when the
-     * ring is full. */
+    /* Host staging ring. A build takes one contiguous span for what it uploads (the arrays below
+     * bt_base and its block-table payload), fills it, and records an event per rank on the
+     * upload, the span's last reader (rad_memcpy_ranges_record). A span is reusable once every
+     * rank's upload has run; `reserve` waits for that only when the ring is full. */
     struct Flight {
         int64_t begin = 0, end = 0;
         int     ev = -1;               /* row of ev_ holding one event per rank */
@@ -395,10 +397,20 @@ private:
         std::vector<int64_t>  len;
     };
     std::vector<BtMirror> bt_mirror_;
-    /* This build's upload ranges, host-side, until build() writes them behind the payload. */
+    /* This build's upload ranges, host-side, until build() writes them behind the payload: the
+     * block tables' (build_groups), then the live heads' (stage_heads). */
     std::vector<RadCopyRange> ranges_;
     int64_t pay_words_ = 0;   /* payload build_groups wrote, in int32 words */
     void forget_tables();
+    /* The counts that bound what a build wrote below bt_base. */
+    struct Heads {
+        int64_t n_tok = 0, n_ahead = 0, n_seq = 0, n_out = 0, n_dout = 0, n_ck = 0, n_mm = 0,
+                n_pw = 0;
+        bool    tree = false, lora = false;
+    };
+    void stage_heads(const Set& s, const char* span, const Heads& h);
+    static int64_t head_ranges_max(const Set& s);
+    int64_t head_ranges_ = 0;   /* head_ranges_max of the set, for the span's range list */
     int64_t last_n_seq_ = 0;
     bool    last_tree_  = false;   /* the last build staged spec_parent (advance_args' parent_off) */
 
@@ -407,11 +419,11 @@ private:
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *
-     * Encoder rows are kept out of the slab, whose prefix is uploaded every build; max_tok
-     * embedding rows would be megabytes per decode step. Each rank has its own device region,
-     * filled only by a build that carries rows: rank 0 from pinned staging, the others with zeros
-     * (see RadBatch::mm_embd). The staging is refilled only after its last upload has run
-     * (`mm_ev_`). */
+     * Encoder rows are kept out of the slab, whose arrays every build's ring span carves at
+     * capacity; max_tok embedding rows would make each span megabytes. Each rank has its own
+     * device region, filled only by a build that carries rows: rank 0 from pinned staging, the
+     * others with zeros (see RadBatch::mm_embd). The staging is refilled only after its last
+     * upload has run (`mm_ev_`). */
     bool                   mm_on_ = false;
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */
     bool                   lora_on_ = false;

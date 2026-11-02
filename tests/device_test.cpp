@@ -1092,6 +1092,55 @@ TEST(a_ranged_copy_lands_its_prefix_then_each_range_in_order) {
     CHECK_EQ(rad_memcpy_ranges_async(dst, src, -16, list, 1, st.s), RAD_E_INVAL);
 }
 
+/* The step batch's flight event rides on its upload (rad_memcpy_ranges_record): on a card the
+ * record is the copy's own completion, so a host wait on the event returns once the copy, and the
+ * chain ahead of it, has landed. A system-scope event and an empty copy take an ordinary record;
+ * the host backend always does. */
+TEST(a_ranged_copy_carries_its_event_record) {
+    const int64_t n = 8192, chain_bytes = 1 << 20;
+    Stream st;
+    DevBuf<uint8_t> src(n, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> dst(n, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> next(n, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> big_a(chain_bytes, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> big_b(chain_bytes, RAD_MEM_DEVICE);
+    DevBuf<RadCopyRange> list(4 * (int64_t)sizeof(RadCopyRange), RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && next && big_a && big_b && list);
+    RadEvent local = nullptr, sys = nullptr;
+    REQUIRE_EQ(rad_event_create_as(&local, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT), RAD_OK);
+    REQUIRE_EQ(rad_event_create_as(&sys, RAD_EVENT_HOST_WAIT), RAD_OK);
+    fill(src, n, 0x1111);
+    fill(next, n, 0x2222);
+    std::memset(big_a, 0x33, (size_t)chain_bytes);
+    const RadCopyRange r[2] = { { 512, 4096, 1024 }, { 0, 7000, 512 } };
+    std::memcpy(list, r, sizeof r);
+    std::vector<uint8_t> want((size_t)n);
+    std::memcpy(want.data(), next, (size_t)n);
+    for (const RadCopyRange& x : r) std::memcpy(want.data() + x.dst, next + x.src, (size_t)x.bytes);
+
+    for (RadEvent e : { local, sys }) {
+        CHECK_OK(rad_memcpy_async(dst, src, n, st.s));
+        for (int i = 0; i < 8; ++i) CHECK_OK(rad_memcpy_async(big_b, big_a, chain_bytes, st.s));
+        CHECK_OK(rad_memcpy_async(src, next, n, st.s));
+        CHECK_OK(rad_memcpy_ranges_record(dst, src, 256, list, 2, e, st.s));
+        CHECK_OK(rad_event_sync(e));
+        /* The prefix and both ranges, read after the wait on the event alone. */
+        std::vector<uint8_t> got((size_t)n);
+        std::memcpy(got.data(), dst, (size_t)n);
+        CHECK_EQ(std::memcmp(got.data(), next, 256), 0);
+        for (const RadCopyRange& x : r)
+            CHECK_EQ(std::memcmp(got.data() + x.dst, want.data() + x.dst, (size_t)x.bytes), 0);
+        CHECK_OK(rad_stream_sync(st.s));
+        fill(src, n, 0x1111);
+    }
+    /* Nothing to copy still records. */
+    CHECK_OK(rad_memcpy_ranges_record(dst, src, 0, nullptr, 0, local, st.s));
+    CHECK_OK(rad_event_sync(local));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad_event_destroy(local);
+    rad_event_destroy(sys);
+}
+
 /* The card's copy kernel moves 16-byte pieces: the prefix is a multiple of 16 and both bases are
  * 16-byte aligned. Both backends refuse a call outside that, so a caller bug fails on the host
  * suite and not first on a card. */

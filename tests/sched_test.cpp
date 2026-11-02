@@ -6513,6 +6513,317 @@ TEST(the_cards_block_tables_match_the_manager_after_every_build) {
     CHECK(checked > 100);
 }
 
+/* A build uploads each array's live head, not the max_tok-sized prefix every array is carved at:
+ * a decode step of two sequences reads a few words of each, while the prefix holds a prefill's
+ * worth of tokens, positions and slots (and its read-ahead). The heads read the step's values;
+ * what lies past them on the card is left as it was. */
+TEST(a_build_uploads_each_arrays_live_head_and_not_its_tail) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    CHECK_OK(f.start());
+    f.submit(40, 64);
+    f.submit(70, 64);
+
+    g_fake_ranged_bytes = 0;
+    const RadBatch* pf = f.sch.step();
+    REQUIRE(pf != nullptr);
+    REQUIRE_EQ(pf->n_tok, (int64_t)110);
+    const int64_t pf_bytes = g_fake_ranged_bytes;
+    /* The prefill's heads: 110 tokens and positions, a slot a token in every group. */
+    CHECK(pf_bytes >= 110 * 4 * 2);
+    f.commit_plain();
+
+    /* Mark the card's token array past where the decode step's head ends. The arrays sit at the
+     * same place on the card for every build. */
+    int32_t* tok = const_cast<int32_t*>(pf->token_ids);
+    const int64_t cap = 3 * f.cfg.max_tok;                 /* the step's and its read-ahead's */
+    for (int64_t i = 2; i < cap; ++i) tok[i] = 0x5a5a5a5a;
+
+    g_fake_ranged_bytes = 0;
+    const RadBatch* d = f.sch.step();
+    REQUIRE(d != nullptr);
+    REQUIRE_EQ(d->n_tok, (int64_t)2);
+    REQUIRE(d->token_ids == pf->token_ids);
+    /* The heads are the step's. */
+    CHECK_EQ(d->token_ids[0], 7);
+    CHECK_EQ(d->token_ids[1], 7);
+    CHECK_EQ(d->positions[0], 40);
+    CHECK_EQ(d->positions[1], 70);
+    CHECK_EQ(d->cu_seqlens[0], 0);
+    CHECK_EQ(d->cu_seqlens[1], 1);
+    CHECK_EQ(d->cu_seqlens[2], 2);
+    CHECK_EQ(d->q_lens[0], 1);
+    CHECK_EQ(d->ctx_lens[1], 70);
+    CHECK_EQ(d->kv[0].seqused[1], 71);
+    /* The tail is untouched: a whole-prefix copy would have written the ring's bytes over it. */
+    int64_t kept = 0;
+    for (int64_t i = 2; i < cap; ++i) kept += tok[i] == 0x5a5a5a5a;
+    CHECK_EQ(kept, cap - 2);
+    /* And the upload is a fraction of the prefill's, which itself is no more than its heads. The
+     * token array alone is 6 KiB carved. */
+    CHECK(g_fake_ranged_bytes < 8 * 1024);
+    CHECK(g_fake_ranged_bytes < pf_bytes);
+}
+
+/* A build's flight, the event that says its host span may be written again, rides on the upload
+ * (rad_memcpy_ranges_record): one record a rank, on the copy, and no record packet of its own. The
+ * derivations, which also read the span, are copied out before it, so the upload is the span's last
+ * reader and the derived buffers still hold the step's values. */
+TEST(a_builds_flight_rides_on_its_upload) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    CHECK_OK(f.start());
+    f.submit(40, 64);
+    f.submit(70, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+
+    g_fake_records = 0;
+    g_fake_ranged_records = 0;
+    const RadBatch* d = f.sch.step();
+    REQUIRE(d != nullptr);
+    CHECK_EQ(g_fake_ranged_records, (int64_t)1);           /* one rank */
+    CHECK_EQ(g_fake_records, (int64_t)0);
+    /* seq_start_index: each sequence's first token row. */
+    const int32_t* ss = f.derived("seq_start");
+    REQUIRE(ss != nullptr);
+    CHECK_EQ(ss[0], 0);
+    CHECK_EQ(ss[1], 1);
+}
+
+/* The upload carries each array's live head and nothing else, so an array a build fills that no
+ * head names would never reach the card, and nothing but a kernel reading a stale word would show
+ * it. Here the staging ring and the slab are born as poison: a word of the span that still reads
+ * poison after a build was not written, and one the build wrote that still reads poison (or
+ * anything else) on the card was not uploaded. Every word below the block tables that a build
+ * wrote must read the same on the card, for each kind of step whose build fills arrays of its own:
+ * a tree verify's parents, an adapter step's slots, encoder rows' rotary planes and targets, the
+ * plugin's words. The host-only regions at the end of the arrays (the derivations' staging, none
+ * here, and the conv slots) are filled and never uploaded, and are left out. */
+namespace {
+constexpr uint8_t kPoisonByte = 0xa5;
+constexpr int32_t kPoisonWord = (int32_t)0xa5a5a5a5;
+
+struct PoisonedBuilder {
+    BatchBuilder bb;
+    explicit PoisonedBuilder(Fixture& f) {
+        ChunkGeometry geo;
+        CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+        KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+        for (size_t i = 0; i < kvg.g.size(); ++i) {
+            const int64_t w = f.kv.state_index_width((int32_t)i);
+            if (w > 0) kvg.g[i].sidx_width = w;
+        }
+        std::vector<BatchBuilder::RankIO> rio;
+        rio.push_back({ 0, nullptr, &f.prog });
+        g_fake_fill = kPoisonByte;
+        CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+        g_fake_fill = -1;
+    }
+    ~PoisonedBuilder() { bb.fini(); }
+};
+
+/* A fixture of two paged groups (full and windowed), no derived buffer and no conv group. */
+void poisoned_fixture(Fixture& f) {
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/64, /*max_ctx=*/4096,
+            /*windowed=*/true, /*linear=*/false);
+}
+
+StepEntry poisoned_entry(Fixture& f, uint64_t seq, int card, int n_tokens, int ctx_len) {
+    CHECK_OK(f.kv.add_sequence(seq));
+    CHECK_OK(f.kv.ensure(seq, ctx_len + n_tokens + 16));
+    StepEntry e;
+    e.seq = seq;
+    e.card = card;
+    e.n_tokens = n_tokens;
+    e.ctx_len = ctx_len;
+    return e;
+}
+
+/* `b` is the batch `build` returned for rank 0, whose upload was the latest. */
+void expect_every_written_word_uploaded(const Fixture& f, const RadBatch* b, const char* what) {
+    REQUIRE(b != nullptr);
+    REQUIRE(g_fake_last_src != nullptr);
+    const char* const slab = static_cast<const char*>(g_fake_last_dst);
+    const char* const span = static_cast<const char*>(g_fake_last_src);
+    /* The first block table opens the part of the slab that is not a mirror of the span. Before
+     * it, last, come the host-only regions: the derivations' staging (none here) and the conv slot
+     * of every group and sequence, which build_groups resets to -1 for the derivations to read and
+     * which never crosses. */
+    const int64_t tables = reinterpret_cast<const char*>(b->kv[0].block_table) - slab;
+    const int64_t conv = ((int64_t)f.cfg.max_seqs * b->n_kv_groups * 4 + 255) / 256 * 256;
+    const int64_t below = tables - conv;
+    REQUIRE(below > 0);
+    int64_t written = 0, missed = 0, first = -1;
+    for (int64_t o = 0; o + 4 <= below; o += 4) {
+        int32_t h, d;
+        std::memcpy(&h, span + o, 4);
+        std::memcpy(&d, slab + o, 4);
+        if (h == kPoisonWord) continue;
+        ++written;
+        if (d != h && missed++ == 0) first = o;
+    }
+    if (missed)
+        fprintf(stderr, "    %s: %lld of the %lld words the build wrote are not on the card, the "
+                "first at byte %lld of %lld\n", what, (long long)missed, (long long)written,
+                (long long)first, (long long)below);
+    CHECK(written > 0);
+    CHECK_EQ(missed, (int64_t)0);
+}
+}  // namespace
+
+TEST(a_builds_every_written_word_below_the_block_tables_is_uploaded) {
+    /* A mixed step: a decode row, a verify block with drafts, a prefill chunk that takes a
+     * checkpoint, and a history pass's row that names its logits and carries a round-1 row. */
+    {
+        Fixture f;
+        poisoned_fixture(f);
+        PoisonedBuilder pb(f);
+        const int32_t draft[2] = { 31, 32 };
+        StepPlan p;
+        p.reset();
+        StepEntry a = poisoned_entry(f, 1, 0, 1, 79);
+        a.produces_token = true;
+        StepEntry v = poisoned_entry(f, 2, 1, 3, 40);
+        v.produces_token = true;
+        v.n_spec = 2;
+        v.n_draft = 2;
+        v.draft = draft;
+        StepEntry c = poisoned_entry(f, 3, 2, 24, 0);
+        c.is_prefill = true;
+        c.ckpt_tok = 23;
+        c.ckpt_slot = 5;
+        StepEntry h = poisoned_entry(f, 4, 3, 2, 10);
+        h.hidden_row = 3;
+        h.draft_out = true;
+        for (const StepEntry& e : { a, v, c, h }) {
+            p.e.push_back(e);
+            p.n_tok += e.n_tokens;
+        }
+        p.n_spec = 2;
+        expect_every_written_word_uploaded(f, pb.bb.build(p, f.kv, 0), "a mixed step");
+        /* The same sequences as a decode step afterwards, in the part of the ring the first
+         * build did not use. */
+        p.reset();
+        a.ctx_len = 80;
+        a.is_prefill = false;
+        p.e.push_back(a);
+        p.n_tok = 1;
+        expect_every_written_word_uploaded(f, pb.bb.build(p, f.kv, 1), "a decode step");
+    }
+    /* A tree verify stages every verify block's parents. */
+    {
+        Fixture f;
+        poisoned_fixture(f);
+        PoisonedBuilder pb(f);
+        const int32_t draft[3] = { 31, 32, 33 };
+        const int32_t parent[3] = { 0, 0, 2 };
+        StepPlan p;
+        p.reset();
+        StepEntry v = poisoned_entry(f, 1, 0, 4, 40);
+        v.produces_token = true;
+        v.n_spec = 3;
+        v.n_draft = 3;
+        v.draft = draft;
+        v.draft_parent = parent;
+        p.e.push_back(v);
+        p.n_tok = 4;
+        p.n_spec = 3;
+        p.spec_is_tree = true;
+        const RadBatch* b = pb.bb.build(p, f.kv, 0);
+        expect_every_written_word_uploaded(f, b, "a tree step");
+        REQUIRE(b != nullptr && b->spec_parent != nullptr);
+        CHECK_EQ(b->spec_parent[0], -1);                 /* the anchor */
+        CHECK_EQ(b->spec_parent[1], 0);
+        CHECK_EQ(b->spec_parent[3], 2);                  /* draft 3 hangs off draft 2's row */
+    }
+    /* An adapter step: each row's slot. */
+    {
+        Fixture f;
+        poisoned_fixture(f);
+        f.cfg.lora.max_loras = 2;
+        PoisonedBuilder pb(f);
+        Request r;
+        r.prompt.assign(8, 1);
+        r.lora_slot = 1;
+        r.lora_uid = 7;
+        StepPlan p;
+        p.reset();
+        StepEntry e = poisoned_entry(f, 1, 0, 8, 0);
+        e.req = &r;
+        e.is_prefill = true;
+        e.produces_token = true;
+        p.e.push_back(e);
+        p.n_tok = 8;
+        const RadBatch* b = pb.bb.build(p, f.kv, 0);
+        expect_every_written_word_uploaded(f, b, "an adapter step");
+        REQUIRE(b != nullptr && b->lora_slot != nullptr);
+        CHECK_EQ(b->lora_slot[7], 1);
+    }
+    /* Encoder rows: the rotary planes, which every row of the step has, and the rows' targets. */
+    {
+        Fixture f;
+        poisoned_fixture(f);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 128;
+        PoisonedBuilder pb(f);
+        auto item = std::make_shared<mm::Item>();
+        item->n_seg = 1;
+        item->seg_rows = 20;
+        item->encoded = true;
+        item->embd = mm::Rows::alloc(20 * 4);
+        for (size_t i = 0; i < item->embd.size(); ++i) item->embd[i] = (uint16_t)i;
+        Request r;
+        r.prompt.assign(64, 1);
+        r.media = std::make_shared<mm::PromptMedia>();
+        r.media->items.push_back(mm::Placed{ item, 10 });
+        mm::RopeLayout::Run run;
+        run.tok = 10; run.n = 20; run.w = 5; run.base = 10; run.shift = -15; run.item = 0;
+        r.media->rope.runs.push_back(run);
+        StepPlan p;
+        p.reset();
+        StepEntry e = poisoned_entry(f, 1, 0, 40, 0);
+        e.req = &r;
+        e.is_prefill = true;
+        p.e.push_back(e);
+        p.n_tok = 40;
+        const RadBatch* b = pb.bb.build(p, f.kv, 0);
+        expect_every_written_word_uploaded(f, b, "a step with encoder rows");
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_mm_rows, (int64_t)20);
+        CHECK_EQ(b->mm_rows[19], 29);
+        CHECK_EQ(b->rope_pos[40 + 12], 10);              /* token 12 of the picture's grid: */
+        CHECK_EQ(b->rope_pos[2 * 40 + 12], 12);          /* row 0, column 2 */
+    }
+    /* The plugin's words: the words and their sequence offsets. */
+    {
+        Fixture f;
+        poisoned_fixture(f);
+        f.prog.plugin_words = 8;
+        PoisonedBuilder pb(f);
+        Request r;
+        r.prompt.assign(8, 1);
+        r.plugin_words = { 0, 7, 8, 9 };
+        StepPlan p;
+        p.reset();
+        StepEntry e = poisoned_entry(f, 1, 0, 8, 0);
+        e.req = &r;
+        e.is_prefill = true;
+        e.produces_token = true;
+        p.e.push_back(e);
+        p.n_tok = 8;
+        const RadBatch* b = pb.bb.build(p, f.kv, 0);
+        expect_every_written_word_uploaded(f, b, "a step with the plugin's words");
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_plugin_words, (int64_t)4);
+        CHECK_EQ(b->plugin_words[3], 9);
+        CHECK_EQ(b->plugin_cu[1], 4);
+    }
+}
+
 /* A streamed group's prefill stage copies what the step's own sequences' tables name
  * (kvstream/stage.h, "Volume"), so the engine reads the step's sequences off the batch it is about
  * to run: the build's rows in order, for that batch only. */

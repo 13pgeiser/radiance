@@ -27,9 +27,16 @@ static bool g_fake_device = false;
  * assertions on cu_seqlens and the slot mapping read exactly the bytes a kernel would. */
 extern "C" {
 
+/* The byte fresh allocations are born as, or -1 for the zeros calloc gives: a test that wants to see
+ * what a build leaves unwritten, or an upload leaves behind, sets a poison around the init that
+ * allocates the staging. */
+static int g_fake_fill = -1;
 __attribute__((weak)) void* rad_dev_alloc(int64_t bytes, int) {
     g_fake_device = true;
-    return std::calloc(1, (size_t)(bytes > 0 ? bytes : 1));
+    const size_t n = (size_t)(bytes > 0 ? bytes : 1);
+    void* p = std::calloc(1, n);
+    if (p && g_fake_fill >= 0) std::memset(p, g_fake_fill, n);
+    return p;
 }
 __attribute__((weak)) void rad_dev_free(void* p, int) { std::free(p); }
 
@@ -47,12 +54,31 @@ __attribute__((weak)) int rad_memset_async(void* d, int v, int64_t n, RadStream)
     if (n > 0) std::memset(d, v, (size_t)n);
     return RAD_OK;
 }
+/* Bytes the ranged copies moved, so a test can bound what a build uploads, and the destination and
+ * source of the latest one (a build's slab and host span). */
+static int64_t g_fake_ranged_bytes = 0;
+static const void* g_fake_last_dst = nullptr;
+static const void* g_fake_last_src = nullptr;
 __attribute__((weak)) int rad_memcpy_ranges_async(void* d, const void* s, int64_t prefix,
                                                   const RadCopyRange* r, int n, RadStream) {
+    g_fake_last_dst = d;
+    g_fake_last_src = s;
     if (prefix > 0) std::memcpy(d, s, (size_t)prefix);
-    for (int i = 0; i < n; ++i)
+    g_fake_ranged_bytes += prefix > 0 ? prefix : 0;
+    for (int i = 0; i < n; ++i) {
         std::memcpy((char*)d + r[i].dst, (const char*)s + r[i].src, (size_t)r[i].bytes);
+        g_fake_ranged_bytes += r[i].bytes;
+    }
     return RAD_OK;
+}
+/* Ranged copies that carried an event, and ordinary event records: a build's flight rides on its
+ * upload rather than taking a record of its own. */
+static int64_t g_fake_ranged_records = 0, g_fake_records = 0;
+__attribute__((weak)) int rad_memcpy_ranges_record(void* d, const void* s, int64_t prefix,
+                                                   const RadCopyRange* r, int n, RadEvent,
+                                                   RadStream st) {
+    ++g_fake_ranged_records;
+    return rad_memcpy_ranges_async(d, s, prefix, r, n, st);
 }
 __attribute__((weak)) int rad_memcpy_list_async(const RadCopySeg* g, int n, unsigned, RadStream) {
     for (int i = 0; i < n; ++i)
@@ -67,7 +93,7 @@ __attribute__((weak)) int  rad_event_create(RadEvent* e) { *e = &g_fake_event; r
 __attribute__((weak)) int  rad_event_create_local(RadEvent* e) { *e = &g_fake_event; return RAD_OK; }
 __attribute__((weak)) int  rad_event_create_as(RadEvent* e, unsigned) { *e = &g_fake_event; return RAD_OK; }
 __attribute__((weak)) void rad_event_destroy(RadEvent) {}
-__attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK; }
+__attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { ++g_fake_records; return RAD_OK; }
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 
 }  /* extern "C" */

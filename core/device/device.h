@@ -57,6 +57,14 @@ struct RadCopyRange {
  * workgroup copies one range, so callers cut long runs into ranges of a few KB. */
 extern "C" int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                                        const RadCopyRange* ranges, int n, RadStream s);
+/* The same copy, then `done` recorded behind it. On a backend whose dispatches carry completion
+ * signals, and for an event made RAD_EVENT_LOCAL, the record rides on the copy's own dispatch,
+ * which keeps its barrier bit, so its completion says what a record's barrier packet would (the
+ * copy and everything before it on `s` are done) without a packet of its own. Otherwise it is an
+ * ordinary record after the copy. */
+extern "C" int rad_memcpy_ranges_record(void* dst, const void* src, int64_t prefix,
+                                        const RadCopyRange* ranges, int n, RadEvent done,
+                                        RadStream s);
 
 /* One copy of a list: `bytes` from `src` to `dst`, both absolute addresses. */
 struct RadCopySeg {
@@ -355,6 +363,10 @@ struct DeviceBackend {
 
     /* ---- see dev_stuck_ms. Null on a backend that cannot tell. */
     int64_t (*stuck_ms)(void);
+
+    /* ---- rad_memcpy_ranges_record. Null: a ranged copy and an ordinary record after it. */
+    int     (*memcpy_ranges_record)(void* dst, const void* src, int64_t prefix,
+                                    const RadCopyRange* ranges, int n, RadEvent done, RadStream s);
 };
 
 

@@ -626,6 +626,13 @@ int rad_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spit
 int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     return dev()->memset_async(dst, value, bytes, s);
 }
+int rad_memcpy_ranges_record(void* dst, const void* src, int64_t prefix,
+                             const RadCopyRange* ranges, int n, RadEvent done, RadStream s) {
+    if (dev()->memcpy_ranges_record)
+        return dev()->memcpy_ranges_record(dst, src, prefix, ranges, n, done, s);
+    RAD_TRY(dev()->memcpy_ranges_async(dst, src, prefix, ranges, n, s));
+    return dev()->event_record(done, s);
+}
 int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                             const RadCopyRange* ranges, int n, RadStream s) {
     return dev()->memcpy_ranges_async(dst, src, prefix, ranges, n, s);

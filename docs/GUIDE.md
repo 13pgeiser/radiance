@@ -1208,8 +1208,9 @@ What it costs:
   the score plane, and the connection reads' scratch stay a pass tall; at TP4 and 256K context the
   KV pool goes from 12.42 GiB a card at a 2048 budget to 12.14 (11.53 for a 4096 budget without the
   span).
-- **Decode steps.** The step's token, position, output and slot-map arrays are carved for the budget
-  and uploaded whole every step, so at 4096 a decode step uploads twice the bytes it does at 2048.
+- **Decode steps: nothing.** The step's token, position, output and slot-map arrays are carved for
+  the budget, but a build uploads only what it filled, so a decode step moves the same bytes at
+  4096 as at 2048.
 - **Expert residency, where routed experts are in host memory** (`--placement expert_tiered`). The
   span's extra rows are VRAM the expert slab does not get (320 MiB a card on Flash-Next at TP2).
   Every step but a spanned one runs at an arena level of the shared size, which lends those rows to

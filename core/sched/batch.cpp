@@ -102,8 +102,9 @@ static inline int32_t token_at(const StepEntry& e, int64_t i) {
 
 /* ------------------------------------------------------------------ set layout */
 /* Called with null bases to measure and with real ones to assign, so the two cannot drift. Every
- * array is carved as a host/device pair at the same offset, host-only ones included, so one copy
- * of a prefix moves a whole build. The block tables, whose size varies per build, go last. */
+ * array is carved as a host/device pair at the same offset, host-only ones included, so one ranged
+ * copy (stage_heads) moves a whole build. The block tables, whose size varies per build, go
+ * last. */
 void BatchBuilder::carve(Set& s, char* h) {
     char* const d = s.dev.empty() ? nullptr : static_cast<char*>(s.dev[0]);
     const int64_t T = max_tok_, S = max_seqs_;
@@ -213,7 +214,10 @@ void BatchBuilder::size_set(Set& s, const std::vector<KVGroupInfo>& groups) {
 int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
     size_set(s, groups);
 
-    /* One slab per rank, on its card. rad_dev_alloc uses the current device, hence the bind. */
+    /* One slab per rank, on its card. rad_dev_alloc uses the current device, hence the bind.
+     * Zeroed once: a build uploads only each array's live head (stage_heads), so a tail no build
+     * has reached holds these zeros, as it held the first lap of the ring when every build copied
+     * the whole prefix. Nothing reads a tail; this keeps it defined anyway. */
     s.dev.assign(ranks_.size(), nullptr);
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RAD_TRY(rad_dev_set(ranks_[r].device));
@@ -223,14 +227,19 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
                     humanb(s.dev_bytes).c_str(), r);
             return RAD_E_NOMEM;
         }
+        if (ranks_[r].stream) RAD_TRY(rad_memset_async(s.dev[r], 0, s.dev_bytes, ranks_[r].stream));
     }
     RAD_TRY(rad_dev_set(ranks_[0].device));
 
     /* The ring holds three worst-case builds before a long-context prefill waits on an upload two
-     * builds back. A decode build's span is far smaller, so hundreds fit. */
+     * builds back. A decode build's span is far smaller, so hundreds fit. Ranges: the block
+     * tables' (one per row or state group plus one per k_range_max of payload), then the live
+     * heads'. */
     int64_t worst_pay = 0;
     for (const Group& g : s.groups) worst_pay += max_seqs_ * g.max_blocks * (int64_t)sizeof(int32_t);
-    const int64_t worst_ranges = worst_pay / k_range_max + max_seqs_ * (int64_t)s.groups.size() + 1;
+    head_ranges_ = head_ranges_max(s);
+    const int64_t worst_ranges = worst_pay / k_range_max +
+                                 max_seqs_ * (int64_t)s.groups.size() + 1 + head_ranges_;
     ranges_.reserve((size_t)worst_ranges);
     ring_.bytes = 3 * (s.host_bytes + worst_ranges * (int64_t)sizeof(RadCopyRange) + k_carve_align);
     ring_.host = static_cast<char*>(rad_dev_alloc(ring_.bytes, RAD_MEM_HOST_PINNED));
@@ -932,6 +941,80 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ the live heads */
+/* A gap this short between two heads crosses with them: copying it costs less than a workgroup of
+ * its own, and the S-sized arrays (256-byte aligned, a few words live each, 1 KiB apiece at 256
+ * sequences) then cross as one range. A max_tok-sized tail (2 KiB at 512 tokens) does not. */
+static const int64_t k_gap_max = 1024;
+
+/* Calls to `head` in stage_heads (24 + 4 a group, with room), each at most one piece more than
+ * its own bytes take; the bytes themselves are below bt_base. */
+int64_t BatchBuilder::head_ranges_max(const Set& s) {
+    return 26 + 4 * (int64_t)s.groups.size() + s.bt_base / k_range_max + 1;
+}
+
+/* Appends to `ranges_` the part of every array below bt_base that this build wrote and the card
+ * reads: n_tok words of a per-token array (the token array also its read-ahead), n_seq of a
+ * per-sequence one, each count array's own count, and the advance's row descriptors, first
+ * positions and group headers (advance.h), whose reads stop at n_seq too. In carve order, so a
+ * head extends the range before it across a short gap. Source and destination offsets are equal:
+ * the span mirrors the slab. */
+void BatchBuilder::stage_heads(const Set& s, const char* span, const Heads& h) {
+    const size_t p0 = ranges_.size();
+    auto head = [&](const void* p, int64_t bytes) {
+        if (!p || bytes <= 0) return;
+        int64_t o = (const char*)p - span, nb = bytes;
+        if (ranges_.size() > p0) {
+            RadCopyRange& b = ranges_.back();
+            const int64_t end = b.src + b.bytes, cap = b.src + k_range_max;
+            if (o >= end && o - end <= k_gap_max && o < cap) {
+                const int64_t e2 = std::min(o + nb, cap);
+                b.bytes = e2 - b.src;
+                b.dst = b.src;
+                nb = o + nb - e2;
+                o = e2;
+            }
+        }
+        while (nb > 0) {
+            const int64_t t = std::min(nb, k_range_max);
+            ranges_.push_back(RadCopyRange{ o, o, t });
+            o += t;
+            nb -= t;
+        }
+    };
+    auto words = [](int64_t n) { return n * (int64_t)sizeof(int32_t); };
+    const int64_t S = max_seqs_;
+    head(s.h_tok, words(h.n_tok + h.n_ahead));
+    head(s.h_pos, words(h.n_tok));
+    if (h.tree) head(s.h_parent, words(h.n_tok));
+    head(s.h_cu, words(h.n_seq + 1));
+    head(s.h_sid, words(h.n_seq));
+    head(s.h_q, words(h.n_seq));
+    head(s.h_ctx, words(h.n_seq));
+    head(s.h_acc, words(h.n_seq));
+    head(s.h_cktok, words(h.n_ck));
+    head(s.h_ckslot, words(h.n_ck));
+    head(s.h_out, words(h.n_out));
+    head(s.h_dout, words(h.n_dout));
+    for (int64_t k = 0; k < 4; ++k) head(s.h_rows + k * S, words(h.n_seq));
+    for (int64_t g = 0; g < (int64_t)s.groups.size(); ++g) head(s.h_first + g * S, words(h.n_seq));
+    head(s.h_rpos, words(h.n_seq));
+    head(s.h_tlen, words(h.n_seq));
+    head(s.h_grp, (int64_t)s.groups.size() * (int64_t)sizeof(AdvGroup));
+    for (const Group& g : s.groups) {
+        head(g.h_slot, words(h.n_tok));
+        head(g.h_used, words(h.n_seq));
+        head(g.h_sidx, words(h.n_seq * g.sidx_pitch));
+    }
+    if (mm_on_) head(s.h_rope, words(3 * h.n_tok));
+    head(s.h_mmrow, words(h.n_mm));
+    if (h.lora) head(s.h_lora, words(h.n_tok));
+    if (h.n_pw > 0) {
+        head(s.h_pw, words(h.n_pw));
+        head(s.h_pwcu, words(h.n_seq + 1));
+    }
+}
+
 /* ------------------------------------------------------------------ build */
 const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step) {
     if (plan.e.empty()) return nullptr;
@@ -979,9 +1062,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         pay_need += n_seq * pitch * (int64_t)sizeof(int32_t);
     }
     /* The span: fixed prefix, payload and range list, each at its bound (one range per row or
-     * state group plus one per k_range_max of payload). Only what the build uses is held once
-     * known. */
-    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1;
+     * state group plus one per k_range_max of payload, then the live heads'). Only what the build
+     * uses is held once known. */
+    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1 +
+                               head_ranges_;
     int64_t off = 0;
     const int64_t need = align_up(s.bt_base + align_up(pay_need, 16) +
                                   max_ranges * (int64_t)sizeof(RadCopyRange), k_carve_align);
@@ -1203,6 +1287,12 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
         return nullptr;
     }
+    {
+        Heads h;
+        h.n_tok = n_tok; h.n_ahead = n_ahead; h.n_seq = n_seq; h.n_out = n_out; h.n_dout = n_dout;
+        h.n_ck = n_ck; h.n_mm = n_mm; h.n_pw = n_pw; h.tree = plan.spec_is_tree; h.lora = lora_rows;
+        stage_heads(s, ring_.host + off, h);
+    }
     const int64_t rng_at = s.bt_base + align_up(pay_words_ * (int64_t)sizeof(int32_t), 16);
     const int n_rng = (int)ranges_.size();
     if (n_rng > max_ranges) {
@@ -1218,27 +1308,46 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     /* ---------------------------------------------------------- one copy per rank
      *
      * Below bt_base the device slab mirrors the host span byte for byte (carve() aligns offsets,
-     * not pointers), so a step's whole staging crosses in one transfer, with changed block-table
-     * entries as ranges in the same dispatch. Copying per array would move fewer bytes, but a
-     * decode step has about 2 KB live across dozens of arrays, where per-transfer dispatch cost
-     * dominates; the unused tail costs a few microseconds of DMA. Since everything crosses every
-     * step, `num_accepted` needs no gate.
+     * not pointers), and each array's live head crosses as a range (stage_heads) in the same
+     * dispatch as the changed block-table entries: still one transfer a rank, of the ~2 KB a
+     * decode build has live rather than the max_tok-sized prefix (~100 KB at 2048 tokens, ~400 KB
+     * at 8192 with an encoder: 3.5-15 us of link a build, three builds a DFlash2 step). The
+     * host-only regions (derivation staging, conv slots) never cross. Every head is rewritten every
+     * build, so `num_accepted` needs no gate; a tail past a head holds whatever an earlier build
+     * left there (the whole-prefix copy left the ring's stale bytes), and nothing reads it.
      *
      * The copy stays on the compute stream. A separate staging stream is slower at every
      * concurrency: the copy must wait on an event for the step that last read the slab, adding
-     * cross-stream round-trips, while on the compute stream it issues in line. Do not move it. */
+     * cross-stream round-trips, while on the compute stream it issues in line. Do not move it.
+     *
+     * The flight's event, which reserve() waits on, rides on the copy (rad_memcpy_ranges_record),
+     * so the copy must be the last thing to read the span: the derivations, which copy their
+     * results out of it, go first. They are ahead of it on the stream and it keeps its barrier
+     * bit, so its completion covers them, and the record's barrier packet between the upload and
+     * the pass is saved. A failure from here on leaves tables the mirror counts as staged
+     * unstaged, so it forgets them. */
+    if (run_derivations(plan, s) < 0) {
+        forget_tables();
+        return nullptr;
+    }
+    const int ev = ev_free_.back();
+    ev_free_.pop_back();
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        const int st = rad_memcpy_ranges_async(s.dev[r], ring_.host + off, s.bt_base, rng, n_rng,
-                                               ranks_[r].stream);
+        const int st = rad_memcpy_ranges_record(s.dev[r], ring_.host + off, 0, rng, n_rng,
+                                                ev_[(size_t)ev][r], ranks_[r].stream);
         if (st < 0) {
             forget_tables();
+            ev_free_.push_back(ev);
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
             return nullptr;
         }
     }
-
-    /* Derivations read the host staging: after the fills, before the event. */
-    RAD_TRY_NULL(run_derivations(plan, s));
+    /* The flight: the span is reusable once every rank's event (on its upload) has completed.
+     * Registered as soon as the uploads are issued, so that a failure below neither leaks the
+     * event row nor leaves the span free while they may still read it. */
+    ring_.fifo[(ring_.first + ring_.live) % kFlights] = Flight{ off, off + used, ev };
+    ++ring_.live;
+    ring_.head = off + used;
 
     /* ---------------------------------------------------------- encoder rows
      * Behind the slab on every rank's stream. Rank 0 gets the staged rows, the others zeros, so the
@@ -1338,23 +1447,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.checkpoint_slot = n_ck ? on_rank(base, b0, s.d_ckslot) : nullptr;
         B.n_ahead = n_ahead;
     }
-    /* Record the flight behind everything reading this span: the upload and the derivation
-     * copies. */
-    const int ev = ev_free_.back();
-    ev_free_.pop_back();
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        if (rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream) < 0) {
-            RAD_ERR("step batch: could not record rank %zu's staging event", r);
-            ev_free_.push_back(ev);
-            return nullptr;
-        }
-    }
-    ring_.fifo[(ring_.first + ring_.live) % kFlights] = Flight{ off, off + used, ev };
-    ++ring_.live;
     last_n_seq_ = n_seq;
     last_n_tok_ = n_tok;
     last_tree_  = plan.spec_is_tree;
-    ring_.head = off + used;
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;
     return &o.batch[0];

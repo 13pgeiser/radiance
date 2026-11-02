@@ -1113,6 +1113,13 @@ inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,
               "the chain record sits in an argument slot's tail, past every kernel's arguments");
 
+/* rad_memcpy_ranges_record's record: the completion signal this thread's next dispatch on `s`
+ * carries, unless a ride is pending there (rad_ride, which it then carries instead), and whether
+ * it did. Per thread rather than a stream's ride: another thread's dispatch on the queue in
+ * between cannot take it. */
+struct NextDone { Stream* s = nullptr; hsa_signal_t sig{}; bool taken = false; };
+thread_local NextDone t_done;
+
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
             uint64_t* out_idx = nullptr) {
     s->lock();
@@ -1193,7 +1200,11 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     if (s->ride.handle) {
         p->completion_signal = s->ride;
         s->ride.handle = 0;
+    } else if (t_done.s == s) {
+        p->completion_signal = t_done.sig;
+        t_done.taken = true;
     }
+    if (t_done.s == s) t_done.s = nullptr;
     const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0);
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
@@ -2561,6 +2572,44 @@ int a_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
                                        n, s);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
+}
+
+/* The record rides on the copy's dispatch as a ride does (rad_ride): the dispatch keeps its
+ * barrier bit and completes the record's signal, which a local event releases at agent scope, the
+ * scope every dispatch releases at. That saves the record's barrier packet between the step
+ * batch's upload and the pass behind it (BatchBuilder::build). The signal goes to this thread's
+ * copy dispatch alone (t_done). An event of system scope, a ride already pending on the queue, a
+ * capture, or nothing to copy take the ordinary record. */
+int a_memcpy_ranges_record(void* dst, const void* src, int64_t prefix, const RadCopyRange* ranges,
+                           int n, RadEvent re, RadStream rs) {
+    Event* e = ev_of(re);
+    Stream* s = ours(rs);
+    if (!e || !s || !e->local || capturing() || (prefix == 0 && n == 0)) {
+        RAD_TRY(a_memcpy_ranges_async(dst, src, prefix, ranges, n, rs));
+        return a_event_record(re, rs);
+    }
+    int rel = HSA_FENCE_SCOPE_NONE;
+    Sig* g = record_arm(e, s, &rel);
+    if (!g) {
+        device_set_error("rad_memcpy_ranges_record: no signal could be made");
+        return RAD_E_DEVICE;
+    }
+    (void)rel;   /* agent scope for a local event: the dispatch's own release covers it */
+    t_done = NextDone{ s, g->h, false };
+    const int rc = a_memcpy_ranges_async(dst, src, prefix, ranges, n, rs);
+    const bool taken = t_done.taken;
+    t_done = NextDone{};
+    /* On a packet, the signal is the event's whatever the call reported: the packet completes
+     * it. */
+    if (taken) {
+        record_adopt(e, g);
+        return rc < 0 ? rc : RAD_OK;
+    }
+    /* Nothing completes the signal: it never becomes the event's. */
+    hsa_signal_silent_store_relaxed(g->h, 0);
+    sig_retire(g);
+    if (rc < 0) return rc;
+    return a_event_record(re, rs);
 }
 
 /* ---- the DMA lane: a card's own SDMA queue ------------------------------------------------------
@@ -4151,6 +4200,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.code_runs = a_code_runs;
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
+        g_aql.memcpy_ranges_record = a_memcpy_ranges_record;
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;
