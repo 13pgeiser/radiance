@@ -1041,8 +1041,8 @@ private:
     /* ends_every_request's test for one row of the step just issued. */
     bool    row_ends(const StepEntry& e, const Request& r) const;
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
-     * disk, a preempted prefill has no room yet, or the media its hit leaves it to compute is
-     * queued for the encoder) and the walk may ask the one behind it. */
+     * disk or restored from the host tier, a preempted prefill has no room yet, or the media its
+     * hit leaves it to compute is queued for the encoder) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;

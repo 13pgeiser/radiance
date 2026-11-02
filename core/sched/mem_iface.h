@@ -173,8 +173,11 @@ struct IKVManager {
 /* ------------------------------------------------------------------ the prefix cache */
 /* What IPrefixCache::restore did: brought back every entry the tiers hold for the prompt (or there
  * were none), brought back part of them because the pool could not hold the chain, or, asked for
- * the whole chain only, left it on the host. */
-enum class RestoreResult : uint8_t { Whole, Cut, Declined };
+ * the whole chain only, left it on the host. Pending: the copy is in flight
+ * (RADIANCE_TIER_ASYNC_RESTORE, TierRestores in core/runtime/tierexec.h) and the request waits, as
+ * for its media, while the steps of others run beside it; a later attempt collects it as Whole or
+ * Cut. */
+enum class RestoreResult : uint8_t { Whole, Cut, Declined, Pending };
 
 struct IPrefixCache {
     virtual ~IPrefixCache() = default;

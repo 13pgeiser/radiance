@@ -1522,6 +1522,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve) {
          * a restore waits one step, once, instead of being cut. */
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
         const RestoreResult rr = pc_->restore(r, whole_only);
+        /* In flight (RADIANCE_TIER_ASYNC_RESTORE): the request keeps its place and the walk asks
+         * the one behind it, as for media still being encoded; the restore is collected at the
+         * next attempt, before anything here is counted. */
+        if (rr == RestoreResult::Pending) return kAdmitWait;
         if (rr == RestoreResult::Declined) {
             pc_moved();   /* the room it made stays */
             s.restore_waited = true;

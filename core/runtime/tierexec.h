@@ -10,7 +10,9 @@
  *     engine polls between steps. The engine keeps building steps meanwhile and the scheduler
  *     lock is not held;
  *   - a restore in makes the compute stream wait for it, so the step reading the restored blocks
- *     runs after they land.
+ *     runs after they land. Under RADIANCE_TIER_ASYNC_RESTORE it signals a ticket instead, and the
+ *     request it is for is admitted once every rank's ticket has landed (TierRestores, below);
+ *     the steps in between run beside it.
  *
  * Transfer shape. A paged pool is layer-major: layer l of group g owns
  * `[base + l*layer_stride, + layer_stride)` and a block in it is at
@@ -36,6 +38,7 @@
 #include "mem/kvtier.h"
 #include "plugin/registry.h"
 #include "rad_core.h"
+#include "sched/mem_iface.h"
 
 #include <cstdint>
 #include <string>
@@ -75,6 +78,7 @@ public:
                            const std::vector<int32_t>& groups, SlotLayout* out);
     void close();
     bool enabled() const { return enabled_; }
+    int  device() const { return device_; }
     std::string report() const { return report_; }
 
     /* configure()'s sizes from one entry's bytes on this rank, the longest context and the block
@@ -114,8 +118,32 @@ public:
      * `ok[i]` is whether job i was fully enqueued on this rank. */
     int  issue_restore(std::vector<TierJob>& jobs, RadStream compute, std::vector<char>* ok);
     /* Leader only. Gives back a failed restore's blocks and reports every job to the policy.
-     * `now_ns` is the pass time; a promotion counts as a use. */
-    void report_pass(std::vector<TierJob>& jobs, const std::vector<char>& ok, uint64_t now_ns);
+     * `now_ns` is the pass time; a promotion counts as a use. `settled`: everything any rank
+     * queued against the jobs' blocks is known to have landed (a restore in flight whose tickets
+     * have all signalled), so giving them back waits for nothing; otherwise it waits for this
+     * rank's transfer stream first (quiesce). */
+    void report_pass(std::vector<TierJob>& jobs, const std::vector<char>& ok, uint64_t now_ns,
+                     bool settled = false);
+
+    /* ---------------- a restore in flight (RADIANCE_TIER_ASYNC_RESTORE) ----------------
+     *
+     * issue_restore without the compute stream's wait: the chain lands on the transfer stream while
+     * steps run, and `*ticket` names it (-1 when nothing was enqueued, which reads as landed). The
+     * jobs are reserved, cut and started exactly as issue_restore's, and are reported only once
+     * every rank has landed (restore_state); until then their records are pending, so no lookup
+     * hits them, no eviction takes them and no other restore plans them.
+     *
+     * A ticket holds an event until restore_join, so at most kRing restores are out on a rank, and
+     * restore_room says whether another can start without a host wait (a free ticket, and an index
+     * region whose last upload has run). Refused, issue_restore_async reserves nothing and returns
+     * RAD_E_FULL. */
+    bool restore_room() const;
+    int  issue_restore_async(std::vector<TierJob>& jobs, std::vector<char>* ok, int* ticket);
+    /* 1 once the restore has landed, 0 while it is in flight, negative when the transfer stream
+     * reported an error. */
+    int  restore_state(int ticket);
+    /* Orders `compute` after the restore, as issue_restore does, and frees the ticket. */
+    void restore_join(int ticket, RadStream compute);
 
     /* A lookup hit off-device: the job that would bring it back, or false when the entry is not
      * off-device or already has work outstanding. */
@@ -138,6 +166,7 @@ public:
 
     struct Stats {
         int64_t passes = 0, jobs = 0, bytes_out = 0, bytes_in = 0;
+        int64_t quiesces = 0;                        /* host waits for the transfer stream */
         int64_t rep_checked = 0, rep_mismatch = 0;   /* verify_replicated's tallies */
         int64_t dma_lists = 0;                       /* batches moved as copy lists */
     };
@@ -188,6 +217,9 @@ private:
     /* The hash of one entry as the slot holds it: the replicated window, then this rank's own. */
     uint64_t entry_sum(const char* slot) const;
     int  enqueue_copy(std::vector<TierJob>& jobs, RadStream compute);
+    /* Both restores' body: the leader's reservation and cut, then every batch on the transfer
+     * stream. `*queued` says whether anything was enqueued for a reader to wait on. */
+    int  enqueue_restore(std::vector<TierJob>& jobs, std::vector<char>* ok, bool* queued);
 
     bool      enabled_ = false;
     bool      leader_ = false;   /* this rank chooses block ids; the others follow */
@@ -231,6 +263,11 @@ private:
     RadEvent  ev_compute_ = nullptr;  /* the compute stream, as a copy out found it */
     RadEvent  ev_copy_ = nullptr;     /* the last copy out, landed */
     RadEvent  ev_restore_ = nullptr;  /* the last restore, landed */
+    /* Restores in flight: each ticket's event marks its restore landed. `ticket_synced_`: the
+     * event could not be recorded, so the issue waited on the host instead. */
+    RadEvent  ticket_ev_[kRing] = {};
+    bool      ticket_used_[kRing] = {};
+    bool      ticket_synced_[kRing] = {};
     bool      copy_out_ = false;
     /* Transfer stream. Each stream costs a hardware queue, and a fourth queue costs this card 65% of
      * its decode step, so the tier borrows the expert mover's maintenance stream
@@ -271,6 +308,126 @@ private:
 
     std::string report_;
     Stats     st_;
+};
+
+/* ================================================================== a restore across the ranks
+ *
+ * The leader plans (IdleTiers::plan_promote) and reserves, every rank moves its shard into the same
+ * block ids, and once all have the leader reports every job and the cache takes each entry that
+ * came back at its new blocks. restore() is an admission attempt's whole part in it (Engine::serve
+ * installs it as the binding's restore_fn). It restores at once, the reading step waiting on the
+ * device (land() below), or, under RADIANCE_TIER_ASYNC_RESTORE, in flight:
+ *
+ *   an admission attempt:   restore() issues the chain  -->  in flight, the request waits
+ *   every rank has landed:  tick() or the next attempt finishes it (each compute stream ordered
+ *                           after its scatter, the report, the rebind)
+ *   the next attempt:       restore() takes it: whatever of the chain is off the card still (the
+ *                           pool cut it, a trim took some back) goes the same way, and the
+ *                           answer is Whole, or Cut if any restore of it was
+ *
+ * While in flight the request waits (RestoreResult::Pending, the scheduler's kAdmitWait) and the
+ * steps of the running sequences go on beside the copy instead of behind it: on Flash-Next at TP2
+ * a 100K-token turn is ~26-30 ms of link that every co-running stream otherwise waits for in the
+ * admission step. The request itself is admitted at the first step after its chain has landed, so
+ * its first token can come up to one step later; the trade is TTFT for the others' ITL, so it is
+ * opt in.
+ *
+ * The bookkeeping is what makes it safe to leave the chain in flight: until the report its records
+ * are pending, so a lookup stops at them, eviction and expiry pass them by and no second restore
+ * plans them (a release that forgets one meanwhile is settled by the report, which gives its blocks
+ * back); its blocks are reserved, at refcount one, so the allocator, the loan and the trims cannot
+ * reach them. Rank 0's cache, manager and tiers take the report; the engine holds the scheduler's
+ * lock around every call, as around a restore at once. */
+class TierRestores {
+public:
+    struct Rank { TierExec* x = nullptr; RadStream compute = nullptr; };
+    void bind(std::vector<Rank> ranks, PrefixCache* pc, KVManager* kv, IdleTiers* tiers);
+    bool bound() const { return !ranks_.empty(); }
+
+    /* RADIANCE_TIER_ASYNC_RESTORE as a setting: asked for by any value but empty or "0", and never
+     * under --deterministic, where the step a restored request joins would depend on when the card
+     * finishes its copy, and with it the batches every co-running request is computed in, as the
+     * heat engine's moves would. `*refused` is set when it was asked for and that said no. */
+    static bool async_wanted(const char* value, bool deterministic, bool* refused = nullptr);
+    void set_async(bool on) { async_ = on; }
+    bool async() const { return async_; }
+
+    /* The restore of one admission attempt, for the binding's restore_fn. `step_is_empty`: the
+     * step being planned holds no other sequence, so a host wait stalls only this request.
+     * Without async() the restore runs at once. With it:
+     *
+     *   - the request's own restore still in flight: Pending;
+     *   - another request's restore in flight over a chain this prompt reaches (PrefixCache::
+     *     restoring): Pending, so the lookup does not stop where it is in flight and this prefill
+     *     what is about to land;
+     *   - an empty step: at once;
+     *   - a rank with no free ticket or index region: Pending, nothing reserved;
+     *   - otherwise the chain (or the tail of it a finished restore left, or a trim took back) is
+     *     held against drop_clean and issued in flight, and the answer is Pending.
+     *
+     * A restore the pool cut stays cut: the answer is Cut once nothing is left to bring back, for
+     * the part restored earlier as for the rest. A whole_only attempt (the room is not there yet
+     * for the chain) is Declined without touching the earlier restore's result, which the attempt
+     * after it still finds. Nothing is brought back when there is nothing to run it on, and the
+     * answer is Whole. */
+    RestoreResult restore(PCBinding<PrefixCache>& b, const Request& req, uint64_t salt,
+                          bool whole_only, bool step_is_empty);
+
+    /* The report and rebind of a restore every rank has finished, either kind: the leader reports
+     * each job (a failed one gives its blocks back), and every entry that came back is rebound to
+     * its new blocks; one the cache no longer holds gives them back too. False when any job did
+     * not come back. `settled` as for TierExec::report_pass: a restore at once is not (its copies
+     * may still be running behind the compute stream's wait), a landed one in flight is. */
+    bool land(std::vector<TierJob>& jobs, const std::vector<char>& ok, bool settled = false) const;
+
+    /* Whether every rank can take one more restore in flight without a host wait. */
+    bool room() const;
+    /* Starts `jobs` for request `req` on every rank: 1 when it is in flight, 0 when a rank had no
+     * room (nothing was reserved), negative when nothing could be enqueued or there is nothing to
+     * run it on. Unless it is in flight the jobs are reported back at once, unstarted ones to the
+     * host tier unchanged, as a cut restore's tail is. `cut`: the plan was already short of the
+     * chain, or the request's earlier restore was; a finished restore of `req` is folded into the
+     * new one. `host_ns` is the step thread's time so far, for note_restore. */
+    int  issue(uint64_t req, std::vector<TierJob>&& jobs, bool cut, int64_t host_ns);
+    /* The request's restore: -1 when there is none, 0 while it is in flight, 1 once it has
+     * finished, with `*cut` whether any of the chain did not come back. A landed one is finished
+     * here if tick() has not yet. The result stays until take(). */
+    int  result(uint64_t req, bool* cut, uint64_t now_ns);
+    /* The request has its result: forgets it. */
+    void take(uint64_t req);
+    /* result() and take() in one: what the request's next attempt asks. */
+    int  collect(uint64_t req, bool* cut, uint64_t now_ns);
+    /* Whether a restore that has not finished is out. */
+    bool in_flight() const;
+    /* Finishes every restore every rank has landed, and forgets a finished one no request has
+     * collected for `stale_ns` (its request has gone; what it brought back stays in the cache). */
+    void tick(uint64_t now_ns, uint64_t stale_ns = 60ull * 1000000000ull);
+    size_t size() const { return recs_.size(); }
+
+private:
+    struct Rec {
+        uint64_t req = 0;
+        std::vector<TierJob> jobs;
+        std::vector<char> ok;          /* job i enqueued on every rank */
+        std::vector<int> ticket;       /* each rank's */
+        bool     cut = false;
+        bool     done = false;
+        int64_t  host_ns = 0;          /* the step thread's time on it */
+        uint64_t done_ns = 0;
+    };
+    /* 1 when every rank has landed, 0 while any is in flight, negative when one failed (then
+     * every job fails: the shards would disagree). */
+    int  poll(const Rec& r) const;
+    void finish(Rec& r, int landed, uint64_t now_ns);
+    void lead_device() const;
+
+    std::vector<Rank> ranks_;
+    PrefixCache* pc_ = nullptr;
+    KVManager*   kv_ = nullptr;
+    IdleTiers*   tiers_ = nullptr;
+    std::vector<Rec> recs_;
+    bool async_ = false;
+    std::vector<MMContentKey> mm_;     /* a request's media keys, kept for their capacity */
 };
 
 }  /* namespace rad */

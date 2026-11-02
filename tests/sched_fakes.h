@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -499,9 +500,17 @@ struct FakePC : IPrefixCache {
     std::vector<bool> restores_whole;     /* each call's whole_only */
     bool decline_whole = false;           /* a whole_only restore is declined */
     RestoreResult restore_result = RestoreResult::Whole;   /* any other restore */
+    /* A restore in flight (RADIANCE_TIER_ASYNC_RESTORE): a request's next `in_flight[id]` calls
+     * answer Pending before its restore is collected. */
+    std::map<uint64_t, int> in_flight;
     RestoreResult restore(const Request& r, bool whole_only) override {
         restores.push_back(r.id);
         restores_whole.push_back(whole_only);
+        auto it = in_flight.find(r.id);
+        if (it != in_flight.end() && it->second > 0) {
+            --it->second;
+            return RestoreResult::Pending;
+        }
         return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
     }
 

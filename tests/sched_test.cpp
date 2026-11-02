@@ -1910,6 +1910,40 @@ TEST(a_cut_restore_is_counted_once_per_admission) {
     (void)a;
 }
 
+/* A restore in flight (RADIANCE_TIER_ASYNC_RESTORE) holds neither the queue nor the step: the
+ * request keeps its place and looks nothing up, the one behind it is admitted, and it is admitted
+ * at the attempt that collects its restore, the only one that counts it. */
+TEST(a_restore_in_flight_waits_without_holding_the_queue) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    f.pc.restore_result = RestoreResult::Cut;
+
+    uint64_t a = f.submit(160, 8);
+    uint64_t b = f.submit(160, 8);
+    f.pc.in_flight[a] = 2;                          /* two attempts find it on its way */
+
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+    CHECK_EQ(f.sch.plan().e[0].seq, b);             /* b went ahead */
+    CHECK_EQ(f.pc.lookups, 1ll);                    /* b's; a looked nothing up */
+    CHECK_EQ(f.sch.find(a)->n_computed, 0);
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 1);   /* b's own cut restore */
+    f.commit_plain();
+
+    CHECK(f.sch.step() != nullptr);                 /* still on its way: b decodes alone */
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+    CHECK_EQ(f.sch.plan().e[0].seq, b);
+    f.commit_plain();
+
+    CHECK(f.sch.step() != nullptr);                 /* collected: a is admitted */
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)2);
+    CHECK_EQ(f.sch.plan().e[1].seq, a);
+    CHECK(f.sch.plan().e[1].is_prefill);
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 2);
+    CHECK_EQ(f.sch.metrics().running, 2);
+}
+
 /* A hit that skipped tokens with no snapshot to resume from would corrupt the linear state, so it
  * is refused outright rather than served with a zeroed state. */
 TEST(a_hit_with_no_checkpoint_slot_reuses_nothing) {

@@ -759,6 +759,23 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
     return RAD_OK;
 }
 
+/* An entry in the index that is neither on the card nor resident on the host has a job out, and the
+ * only job that outlives a call into the tiers is a promotion (a capacity drop reports at once). */
+bool PrefixCache::restoring(const std::vector<int32_t>& tokens,
+                            const std::vector<MMContentKey>& mm) const {
+    if (!enabled_ || !tiers_ || tokens.empty()) return false;
+    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    for (int64_t b = 0; b < n_full; ++b) {
+        auto it = map_.find(hs[(size_t)b]);
+        if (it == map_.end()) return false;
+        if (!same_tokens(it->second, tokens.data() + b * block_size_)) return false;
+        if (it->second.in_lru || tiers_->resident_off_device(hs[(size_t)b])) continue;
+        return true;
+    }
+    return false;
+}
+
 bool PrefixCache::shared_with_live(const Entry& e) const {
     for (size_t k = 0; k < entry_groups_.size() && k < e.blocks.size(); ++k)
         if (kv_->block_refcount(entry_groups_[k], e.blocks[k]) > 1) return true;

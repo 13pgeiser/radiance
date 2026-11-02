@@ -101,6 +101,9 @@ struct Engine::Rank {
  * and a failure is not lost. */
 struct TierPump : CopyPass {
     int                  slow_budget = 0;   /* capacity drops one plan may make */
+    /* Restores across the ranks, at once or in flight (TierRestores); bound with the restore
+     * path. */
+    TierRestores         restores;
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step

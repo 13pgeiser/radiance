@@ -1735,6 +1735,19 @@ scatters within VRAM stay kernels.
 
 Restoring a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
+The copy runs in the step that admits the returning conversation, and every running sequence's
+token in that step waits for it: on Qwen3.8-Flash-Next at `--tp 2` a 20K-token turn is ~6 ms of
+link and a 100K-token turn ~30 ms, on top of the admission's first prefill chunk.
+`RADIANCE_TIER_ASYNC_RESTORE=1` (§8; opt-in, not yet measured on a card) runs it beside the running
+sequences' steps instead: the returning request waits in the queue while its chain is copied (the
+requests behind it are admitted meanwhile) and is admitted at the first step after it has landed,
+so its own first token can come up to one step later. With nothing else running it restores at
+once, as without the variable. A request whose prompt reaches a chain another request is restoring
+waits for that restore rather than prefill what is about to land, and a chain the pool could hold
+only in part has its remainder copied the same way before the request is admitted (the restore
+still counts as cut). Set to anything but empty or `0` it is on; under `--deterministic` it does
+nothing, the step a request joins would then depend on when the copy lands, and the log says so.
+
 On a hybrid model the recurrent state matters as much as the attention blocks: restoring the blocks
 alone re-runs every linear layer over the whole transcript, which hit-rate counters still report as a
 hit. Snapshots never take VRAM: each is copied to host memory after the step that produced it and
@@ -4145,6 +4158,7 @@ rad-kbench --home $RADIANCE_HOME --max-cases 1   # are the kernels correct?
 | `RADIANCE_TIER_DMA` | opt-in, not yet measured on a card: the host tier's copies go to the card's DMA engine as copy lists instead of copy kernels (§4.8). On for any value but empty or `0`; the log says so. It changes which queue the copies use, not what a step computes |
 | `ROCM_PATH` | where ROCm lives, if not `/opt/rocm` (build time) |
 | `HF_TOKEN` | for `scripts/hfget.sh` and `--model <owner/name>` on a gated or private repo |
+| `RADIANCE_TIER_ASYNC_RESTORE` | opt-in, not yet measured on a card: a restore from the host tier runs beside the running sequences' steps, and its request is admitted once it has landed (§4.8). On for any value but empty or `0`; ignored, with a warning, under `--deterministic`. It trades the restored request's first token, up to a step later, for the other sequences' steps |
 | `XDG_CACHE_HOME` | where `--model <owner/name>` fetches to without `--download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
 | `RADIANCE_MM_DATA_PARALLEL` | `1` (or `on`, `true`, `yes`): with `--tp` above 1, the ranks run different encoder passes side by side, one a rank, each read back from its own card, instead of every rank running each pass: a burst of pictures or a long video encodes up to `--tp` times faster, a single pass no faster. It takes `--tp` - 1 more pinned copies of a pass's input staging. `--mm-encode-passes` still counts passes, so a round under it runs at most that many: give it `--tp` or more. Off by default: it changes which card computes a picture's rows, and is not yet validated on cards. Unset, `0`, `off`, `false` or `no`, nothing changes; any other value is warned about and ignored |

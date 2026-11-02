@@ -6888,6 +6888,465 @@ TEST(a_group_replicated_on_one_rank_only_is_refused_by_the_slot_layout) {
     }
 }
 
+/* RADIANCE_TIER_ASYNC_RESTORE: a chain restored in flight lands the same bytes as one restored at
+ * once. Until the restore is finished its entries are pending, whatever the device has done: no
+ * lookup hits them, a second request reaching them is told to wait (PrefixCache::restoring), no
+ * other restore can plan them, and a rank whose four tickets are out has no room for a fifth.
+ * Then the tick finishes every restore, each request collects its own, and every byte of every
+ * layer is the one copied out, in new blocks. The stand-in kernels run on the caller's thread
+ * after draining the stream (tierrows.cc), so the device side cannot be held in flight here; the
+ * transfer stream is drained before the finish instead. */
+static void run_async_restore(int world) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the tier transfer needs the host backend (%s here)\n",
+                    device_backend_name());
+        return;
+    }
+    unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+    unsetenv("RADIANCE_TIER_DMA");
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+
+    std::vector<std::unique_ptr<Fixture>> fx;
+    for (int r = 0; r < world; ++r) {
+        fx.push_back(std::make_unique<Fixture>());
+        fx.back()->cfg.checkpoint_slots = 0;
+        REQUIRE_EQ(fx.back()->build_groups(two_paged_groups()), RAD_OK);
+    }
+    Fixture& f = *fx[0];
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    std::vector<const KVManager*> kvs;
+    for (auto& fp : fx) kvs.push_back(&fp->kv);
+    TierExec::SlotLayout L;
+    REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
+
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(40 * L.slot_bytes, L.slot_bytes)));
+    f.pc.set_tiers(&t);
+
+    /* The transfer streams are the test's, standing in for the mover's, so the test can drain
+     * them. */
+    std::vector<RadStream> compute((size_t)world, nullptr), xfer((size_t)world, nullptr);
+    std::vector<std::unique_ptr<TierExec>> x;
+    std::vector<TierRestores::Rank> ranks;
+    for (int r = 0; r < world; ++r) {
+        REQUIRE_EQ(rad_stream_create(&compute[(size_t)r], 0), RAD_OK);
+        REQUIRE_EQ(rad_stream_create(&xfer[(size_t)r], 0), RAD_OK);
+        x.push_back(std::make_unique<TierExec>());
+        REQUIRE_EQ(x.back()->configure(&reg, &fx[(size_t)r]->kv, &t, cg, /*max_batch=*/3,
+                                       /*max_copy=*/64, /*max_chain=*/64, /*leader=*/r == 0,
+                                       /*device=*/0, /*slot_off=*/L.own_off[(size_t)r],
+                                       /*shared=*/xfer[(size_t)r]), RAD_OK);
+        ranks.push_back({ x.back().get(), compute[(size_t)r] });
+    }
+    TierRestores tr;
+    tr.bind(ranks, &f.pc, &f.kv, &t);
+    auto drain = [&]() { for (RadStream s : xfer) CHECK_OK(rad_stream_sync(s)); };
+
+    const auto prompt = tok_run(4100, 336);
+    publish(f, 1, prompt, 320);
+    f.kv.free_sequence(1);
+    std::vector<std::vector<int32_t>> hit;
+    REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+    const std::vector<std::vector<int32_t>> was = hit;
+    for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r);
+
+    std::vector<TierJob> out;
+    t.plan_writeback(64, &out);
+    REQUIRE_EQ(out.size(), 20u);
+    for (int r = 0; r < world; ++r) CHECK_OK(x[(size_t)r]->issue_copy(out, compute[(size_t)r]));
+    for (int r = 0; r < world; ++r) CHECK_EQ(x[(size_t)r]->wait_copy(), 1);
+    x[0]->report_pass(out, std::vector<char>(out.size(), 1), 0);
+    CHECK_EQ(f.pc.drop_clean(), 20);
+    for (auto& fp : fx) scribble(*fp);
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.ensure(2, 5 * 16));
+
+    /* ---- back, in five restores of four entries ---- */
+    const std::vector<BlockHash> keys = f.pc.restorable_from(prompt, {});
+    REQUIRE_EQ(keys.size(), 20u);
+    auto plan = [&](size_t from, size_t to) -> std::vector<TierJob> {
+        std::vector<TierJob> jobs;
+        for (size_t k = from; k < to; ++k) {
+            TierJob j;
+            const bool planned = x[0]->plan_promote(keys[k], &j);
+            CHECK(planned);
+            if (planned) jobs.push_back(j);
+        }
+        return jobs;
+    };
+    CHECK(!tr.in_flight());
+    for (uint64_t req = 0; req < 4; ++req) {
+        CHECK(tr.room());
+        CHECK_EQ(tr.issue(100 + req, plan(4 * req, 4 * req + 4), /*cut=*/false, 0), 1);
+    }
+    /* Four tickets out on every rank: a fifth would wait on the host for one, so it has no room
+     * and its request waits a step instead. */
+    CHECK(!tr.room());
+    CHECK(tr.in_flight());
+    CHECK_EQ(tr.size(), (size_t)4);
+    /* Issued anyway, the fifth is refused before the leader reserves a block, and its jobs go
+     * back to the host tier unstarted, plannable again. */
+    const int64_t held = f.kv.held_blocks(cg[0]);
+    CHECK_EQ(tr.issue(105, plan(16, 20), false, 0), 0);
+    CHECK_EQ(tr.size(), (size_t)4);
+    CHECK_EQ(f.kv.held_blocks(cg[0]), held);
+    for (size_t k = 16; k < 20; ++k) CHECK(t.resident_off_device(keys[k]));
+    /* Their report waits for nothing: they hold no blocks, and nothing is queued against them. */
+    CHECK_EQ(x[0]->stats().quiesces, 0ll);
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_attn_tokens, 0);       /* pending: no hit on its blocks */
+    CHECK(f.pc.restoring(prompt, {}));
+    CHECK(!f.pc.restoring(tok_run(9000, 336), {}));
+    TierJob twice;
+    CHECK(!x[0]->plan_promote(keys[0], &twice));               /* nobody plans it again */
+    bool cut = true;
+    CHECK_EQ(tr.collect(999, &cut, rad_mono_ns()), -1);       /* no restore for that request */
+
+    /* The first is collected by its request, which finishes it; the tick finishes the rest. */
+    drain();
+    CHECK_EQ(tr.collect(100, &cut, rad_mono_ns()), 1);
+    CHECK(!cut);
+    CHECK_EQ(tr.size(), (size_t)3);
+    tr.tick(rad_mono_ns());
+    CHECK(!tr.in_flight());
+    CHECK(tr.room());
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_attn_tokens, 256);
+    CHECK(f.pc.restoring(prompt, {}) == false);                /* the tail is on the host, idle */
+    CHECK_EQ(tr.issue(104, plan(16, 20), false, 0), 1);
+    CHECK(f.pc.restoring(prompt, {}));
+    drain();
+    tr.tick(rad_mono_ns());
+    for (uint64_t req = 101; req < 105; ++req) {
+        cut = true;
+        CHECK_EQ(tr.collect(req, &cut, rad_mono_ns()), 1);
+        CHECK(!cut);
+    }
+    CHECK_EQ(tr.size(), (size_t)0);
+    CHECK(!f.pc.restoring(prompt, {}));
+    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+
+    REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
+    const std::vector<std::vector<int32_t>> now = hit;
+    int64_t moved = 0;
+    for (size_t k = 0; k < was[0].size(); ++k) moved += was[0][k] != now[0][k];
+    CHECK(moved > 0);
+    for (int r = 0; r < world; ++r) CHECK_EQ(same_bytes(*fx[(size_t)r], r, was, now), 20);
+    for (const BlockHash& k : keys) CHECK(t.droppable(k));
+    CHECK_EQ(t.stats().promoted, 20);
+    CHECK_EQ(t.stats().restores, 5);
+
+    /* A finished restore nobody collects (its request went away) is forgotten after a while; what
+     * it brought back stays in the cache. */
+    CHECK_EQ(f.pc.drop_clean(), 20);
+    REQUIRE_EQ(f.pc.restorable_from(prompt, {}).size(), 20u);
+    CHECK_EQ(tr.issue(200, plan(0, 20), false, 0), 1);
+    drain();
+    tr.tick(rad_mono_ns());
+    CHECK_EQ(tr.size(), (size_t)1);
+    tr.tick(rad_mono_ns() + 61ull * 1000000000ull);
+    CHECK_EQ(tr.size(), (size_t)0);
+    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_attn_tokens, 320);
+
+    /* A restore at once that the pool cuts after five entries: the started five land and hit,
+     * and the unstarted tail goes back to the host tier without a host wait for the transfer
+     * the report follows. */
+    CHECK_EQ(f.pc.drop_clean(), 20);
+    const int64_t room = f.kv.free_blocks(cg[0]);
+    REQUIRE_EQ(f.kv.free_blocks(cg[1]), room);
+    CHECK_OK(f.kv.add_sequence(3));
+    CHECK_OK(f.kv.ensure(3, (room - 5) * 16));
+    std::vector<TierJob> cut_jobs = plan(0, 20);
+    const int64_t waits = x[0]->stats().quiesces;
+    std::vector<char> ok(cut_jobs.size(), 1);
+    for (int r = 0; r < world; ++r) {
+        std::vector<char> mine;
+        CHECK_OK(x[(size_t)r]->issue_restore(cut_jobs, compute[(size_t)r], &mine));
+        for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
+    }
+    CHECK(!tr.land(cut_jobs, ok));
+    CHECK_EQ(x[0]->stats().quiesces, waits);
+    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_attn_tokens, 80);
+    for (size_t k = 5; k < 20; ++k) CHECK(t.resident_off_device(keys[k]));
+    f.kv.free_sequence(3);
+
+    /* A conversation released while its restore is in flight (release_session, a reset) has no
+     * entry to land in. Once every rank has landed, nothing queued against the reserved blocks
+     * is still running, so they go back to the pool without a host wait for the transfer stream,
+     * which on a card also carries the mover's swaps. */
+    CHECK_EQ(f.pc.drop_clean(), 5);
+    const int64_t before0 = f.kv.held_blocks(cg[0]), before1 = f.kv.held_blocks(cg[1]);
+    const int64_t quiet = x[0]->stats().quiesces;
+    CHECK_EQ(tr.issue(300, plan(0, 20), false, 0), 1);
+    CHECK_EQ(f.kv.held_blocks(cg[0]), before0 + 20);
+    f.pc.clear();
+    drain();
+    tr.tick(rad_mono_ns());
+    CHECK_EQ(x[0]->stats().quiesces, quiet);
+    CHECK_EQ(f.kv.held_blocks(cg[0]), before0);
+    CHECK_EQ(f.kv.held_blocks(cg[1]), before1);
+    CHECK_EQ(tr.collect(300, &cut, rad_mono_ns()), 1);
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_attn_tokens, 0);
+    for (const BlockHash& k : keys) CHECK(!t.resident_off_device(k));
+    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+
+    for (auto& xp : x) xp->close();
+    for (RadStream s : compute) rad_stream_destroy(s);
+    for (RadStream s : xfer) rad_stream_destroy(s);
+    f.pc.set_tiers(nullptr);
+}
+
+TEST(a_chain_restored_in_flight_is_pending_until_finished_and_lands_the_same_bytes) {
+    run_async_restore(1);
+    run_async_restore(2);
+}
+
+/* TierRestores::restore, the decision an admission attempt's restore makes (Engine::serve installs it
+ * as the binding's restore_fn), against the real cache, tiers and executors on the host backend.
+ * Two conversations of twenty entries are copied out and dropped from VRAM, and a sequence holds
+ * the lowest blocks so a chain cannot come back to its old ones.
+ *
+ *   - Off, a restore runs at once even in a busy step; the gate reads the variable and
+ *     --deterministic.
+ *   - On, a busy step issues it in flight and the request waits (Pending); a second request over
+ *     the same chain waits for that restore and issues none of its own; both are told Whole once
+ *     it has landed.
+ *   - On, a step with nothing else in it restores at once.
+ *   - On, a rank with no free ticket makes the request wait a step and reserves nothing.
+ *   - A restore the pool cut stays cut: its tail is brought back in flight too, not at once in the
+ *     busy step that collects the first part, and the answer is Cut however whole the tail comes
+ *     back, also across an attempt that was declined for the whole chain.
+ *   - A restore with nothing to run it on reports its jobs back unstarted. */
+static void run_restore_path(int world) {
+    if (!device_is_host()) {
+        std::printf("  SKIP  the tier transfer needs the host backend (%s here)\n",
+                    device_backend_name());
+        return;
+    }
+    unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+    unsetenv("RADIANCE_TIER_DMA");
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+
+    std::vector<std::unique_ptr<Fixture>> fx;
+    for (int r = 0; r < world; ++r) {
+        fx.push_back(std::make_unique<Fixture>());
+        fx.back()->cfg.checkpoint_slots = 0;
+        REQUIRE_EQ(fx.back()->build_groups(two_paged_groups()), RAD_OK);
+    }
+    Fixture& f = *fx[0];
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    std::vector<const KVManager*> kvs;
+    for (auto& fp : fx) kvs.push_back(&fp->kv);
+    TierExec::SlotLayout L;
+    REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(80 * L.slot_bytes, L.slot_bytes)));
+    f.pc.set_tiers(&t);
+
+    std::vector<RadStream> compute((size_t)world, nullptr), xfer((size_t)world, nullptr);
+    std::vector<std::unique_ptr<TierExec>> x;
+    std::vector<TierRestores::Rank> ranks;
+    for (int r = 0; r < world; ++r) {
+        REQUIRE_EQ(rad_stream_create(&compute[(size_t)r], 0), RAD_OK);
+        REQUIRE_EQ(rad_stream_create(&xfer[(size_t)r], 0), RAD_OK);
+        x.push_back(std::make_unique<TierExec>());
+        REQUIRE_EQ(x.back()->configure(&reg, &fx[(size_t)r]->kv, &t, cg, /*max_batch=*/3,
+                                       /*max_copy=*/64, /*max_chain=*/64, /*leader=*/r == 0,
+                                       /*device=*/0, /*slot_off=*/L.own_off[(size_t)r],
+                                       /*shared=*/xfer[(size_t)r]), RAD_OK);
+        ranks.push_back({ x.back().get(), compute[(size_t)r] });
+    }
+    TierRestores tr;
+    tr.bind(ranks, &f.pc, &f.kv, &t);
+    PCBinding<PrefixCache> b(&f.pc);
+    auto drain = [&]() {
+        for (RadStream s : xfer) CHECK_OK(rad_stream_sync(s));
+        for (RadStream s : compute) CHECK_OK(rad_stream_sync(s));
+    };
+    auto request = [&](uint64_t id, const std::vector<int32_t>& prompt) {
+        Request q;
+        q.id = id;
+        q.prompt = prompt;
+        return q;
+    };
+    auto hit = [&](const std::vector<int32_t>& prompt) {
+        return f.pc.lookup(prompt, {}).n_attn_tokens;
+    };
+    /* Every restore finished and every entry back on the host. */
+    auto all_to_host = [&]() {
+        drain();
+        tr.tick(rad_mono_ns());
+        CHECK(!tr.in_flight());
+        f.pc.release(1);
+        f.pc.release(2);
+        f.pc.release(3);
+        (void)f.pc.drop_clean();
+    };
+    /* A restore, as the engine's lambda asks for it: salt 0, whole chain not required. */
+    auto restore = [&](const Request& q, bool whole_only, bool empty_step) {
+        return tr.restore(b, q, 0, whole_only, empty_step);
+    };
+
+    const auto pa = tok_run(4100, 336), pb = tok_run(9100, 336);
+    publish(f, 11, pa, 320);
+    f.kv.free_sequence(11);
+    publish(f, 12, pb, 320);
+    f.kv.free_sequence(12);
+    for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r);
+    std::vector<TierJob> out;
+    t.plan_writeback(64, &out);
+    REQUIRE_EQ(out.size(), 40u);
+    for (int r = 0; r < world; ++r) CHECK_OK(x[(size_t)r]->issue_copy(out, compute[(size_t)r]));
+    for (int r = 0; r < world; ++r) CHECK_EQ(x[(size_t)r]->wait_copy(), 1);
+    x[0]->report_pass(out, std::vector<char>(out.size(), 1), 0);
+    CHECK_EQ(f.pc.drop_clean(), 40);
+    for (auto& fp : fx) scribble(*fp);
+    CHECK_OK(f.kv.add_sequence(90));
+    CHECK_OK(f.kv.ensure(90, 5 * 16));
+    const std::vector<BlockHash> keys_a = f.pc.restorable_from(pa, {});
+    const std::vector<BlockHash> keys_b = f.pc.restorable_from(pb, {});
+    REQUIRE_EQ(keys_a.size(), 20u);
+    REQUIRE_EQ(keys_b.size(), 20u);
+    const Request qa = request(1, pa), qa2 = request(2, pa), qb = request(3, pb);
+
+    /* ---- the gate ---- */
+    bool refused = true;
+    CHECK(!TierRestores::async_wanted(nullptr, false, &refused));
+    CHECK(!refused);
+    CHECK(!TierRestores::async_wanted("", false, &refused));
+    CHECK(!TierRestores::async_wanted("0", false, &refused));
+    CHECK(!refused);
+    CHECK(TierRestores::async_wanted("1", false, &refused));
+    CHECK(!refused);
+    CHECK(TierRestores::async_wanted("yes", false));
+    CHECK(!TierRestores::async_wanted("1", true, &refused));      /* --deterministic wins */
+    CHECK(refused);
+    CHECK(!TierRestores::async_wanted("0", true, &refused));
+    CHECK(!refused);
+    CHECK(!TierRestores::async_wanted(nullptr, true, &refused));
+    CHECK(!refused);
+
+    /* ---- off: at once, in a busy step too ---- */
+    CHECK(!tr.async());
+    CHECK(restore(qa, false, /*empty_step=*/false) == RestoreResult::Whole);
+    CHECK_EQ(tr.size(), (size_t)0);
+    CHECK_EQ(hit(pa), 320);
+    all_to_host();
+    CHECK_EQ(hit(pa), 0);
+
+    /* ---- on, a busy step: in flight; a second request over the chain waits for it ---- */
+    tr.set_async(true);
+    CHECK(tr.async());
+    CHECK(restore(qa, false, false) == RestoreResult::Pending);
+    CHECK_EQ(tr.size(), (size_t)1);
+    CHECK(tr.in_flight());
+    CHECK_EQ(hit(pa), 0);                                        /* pending: no hit */
+    CHECK(restore(qa2, false, false) == RestoreResult::Pending); /* waits for the first's */
+    CHECK_EQ(tr.size(), (size_t)1);                              /* and issued nothing */
+    CHECK(f.pc.restoring(pa, {}));
+    drain();
+    tr.tick(rad_mono_ns());
+    CHECK(!tr.in_flight());
+    CHECK(restore(qa, false, false) == RestoreResult::Whole);    /* collected */
+    CHECK_EQ(tr.size(), (size_t)0);
+    CHECK_EQ(hit(pa), 320);
+    CHECK(restore(qa2, false, false) == RestoreResult::Whole);   /* nothing left to bring back */
+    CHECK_EQ(tr.size(), (size_t)0);
+    all_to_host();
+
+    /* ---- on, a step with nothing else in it: at once ---- */
+    CHECK(restore(qa, false, /*empty_step=*/true) == RestoreResult::Whole);
+    CHECK_EQ(tr.size(), (size_t)0);
+    CHECK_EQ(hit(pa), 320);
+    all_to_host();
+
+    /* ---- on, every ticket out: the request waits a step and reserves nothing ---- */
+    auto plan_b = [&](size_t from, size_t to) {
+        std::vector<TierJob> jobs;
+        for (size_t k = from; k < to; ++k) {
+            TierJob j;
+            const bool planned = x[0]->plan_promote(keys_b[k], &j);
+            CHECK(planned);
+            if (planned) jobs.push_back(j);
+        }
+        return jobs;
+    };
+    for (uint64_t i = 0; i < 4; ++i) CHECK_EQ(tr.issue(100 + i, plan_b(5 * i, 5 * i + 5), false, 0), 1);
+    CHECK(!tr.room());
+    const int64_t held = f.kv.held_blocks(cg[0]);
+    CHECK(restore(qa, false, false) == RestoreResult::Pending);
+    CHECK_EQ(tr.size(), (size_t)4);
+    CHECK_EQ(f.kv.held_blocks(cg[0]), held);
+    for (const BlockHash& k : keys_a) CHECK(t.resident_off_device(k));    /* still plannable */
+    drain();
+    tr.tick(rad_mono_ns());
+    for (uint64_t i = 0; i < 4; ++i) {
+        bool cut = true;
+        CHECK_EQ(tr.collect(100 + i, &cut, rad_mono_ns()), 1);
+        CHECK(!cut);
+    }
+    CHECK_EQ(hit(pb), 320);
+    all_to_host();
+
+    /* ---- a restore the pool cuts stays cut ---- */
+    /* Five free blocks a group: the first restore brings five entries back. */
+    const int64_t room = f.kv.free_blocks(cg[0]);
+    REQUIRE_EQ(f.kv.free_blocks(cg[1]), room);
+    CHECK_OK(f.kv.add_sequence(91));
+    CHECK_OK(f.kv.ensure(91, (room - 5) * 16));
+    CHECK(restore(qa, false, false) == RestoreResult::Pending);
+    CHECK_EQ(tr.size(), (size_t)1);
+    drain();
+    tr.tick(rad_mono_ns());
+    CHECK_EQ(tr.size(), (size_t)1);                              /* finished, not collected */
+    /* Asked for the whole chain while the pool still cannot hold it: declined, and the record
+     * of the cut restore stays for the attempt that follows. */
+    CHECK(restore(qa, /*whole_only=*/true, false) == RestoreResult::Declined);
+    CHECK_EQ(tr.size(), (size_t)1);
+    CHECK_EQ(hit(pa), 80);
+    /* Room appears: the tail is brought back in flight, not at once in this busy step. */
+    f.kv.free_sequence(91);
+    CHECK(restore(qa, false, false) == RestoreResult::Pending);
+    CHECK_EQ(tr.size(), (size_t)1);
+    CHECK(tr.in_flight());
+    CHECK_EQ(hit(pa), 80);                                       /* the tail is not there yet */
+    drain();
+    tr.tick(rad_mono_ns());
+    CHECK(restore(qa, false, false) == RestoreResult::Cut);     /* whole tail, still a cut restore */
+    CHECK_EQ(tr.size(), (size_t)0);
+    CHECK_EQ(hit(pa), 320);
+    all_to_host();
+
+    /* ---- with nothing to run it on, the jobs come back unstarted ---- */
+    TierRestores unbound;
+    unbound.bind({}, &f.pc, &f.kv, &t);
+    CHECK(!unbound.bound());
+    std::vector<TierJob> orphan = plan_b(0, 4);
+    REQUIRE_EQ(orphan.size(), 4u);
+    CHECK(unbound.issue(7, std::move(orphan), false, 0) < 0);
+    for (size_t k = 0; k < 4; ++k) {
+        TierJob j;
+        CHECK(x[0]->plan_promote(keys_b[k], &j));               /* not left pending */
+        t.report(j, false);
+    }
+    CHECK_EQ(unbound.size(), (size_t)0);
+
+    drain();
+    for (auto& xp : x) xp->close();
+    for (RadStream s : compute) rad_stream_destroy(s);
+    for (RadStream s : xfer) rad_stream_destroy(s);
+    f.pc.set_tiers(nullptr);
+}
+
+TEST(a_restore_attempt_decides_between_at_once_in_flight_and_waiting) {
+    run_restore_path(1);
+    run_restore_path(2);
+}
+
 /* With speculation each sequence has two physical state slots while the free list counts logical
  * ones; mixing them would read an idle pool as half full. */
 TEST(kv_bytes_in_use_count_a_speculating_state_once_per_sequence) {

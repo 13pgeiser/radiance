@@ -449,6 +449,11 @@ public:
      * slot. The restore's raw reservations (KVManager::reserve_block) become cache-held
      * references. */
     int rebind(const BlockHash& key, const std::vector<int32_t>& blocks);
+    /* Whether this prompt's chain, as far as a lookup could reach once restored, passes an entry
+     * whose promotion is still in flight: one another request's restore is bringing back
+     * (RADIANCE_TIER_ASYNC_RESTORE). A request reaching it waits for that restore rather than
+     * prefill what is about to land. */
+    bool restoring(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm) const;
 
 
     /* ---------------- the linear half of an idle session ----------------

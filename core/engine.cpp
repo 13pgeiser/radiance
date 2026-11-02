@@ -1703,6 +1703,15 @@ void Engine::tier_tick() {
     TierPump& P = *pump_;
     const uint64_t now = rad_mono_ns();
 
+    /* ---- restores in flight (RADIANCE_TIER_ASYNC_RESTORE) ----------------------------------- */
+    /* Finished as soon as every rank has landed, so the blocks are the cache's again (held for
+     * their request) even while that request waits behind others; it collects the result at its
+     * next admission attempt. Polling is cheap; the lock is for the report and the rebind. */
+    if (P.restores.size() > 0) {
+        const auto lk = sched_.hold();
+        P.restores.tick(now);
+    }
+
     /* ---- a copy that has landed on every rank is reported ---------------------------------- */
     if (!P.copy.empty()) {
         bool all = true, good = true;
@@ -1963,60 +1972,31 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * Every rank restores its own shard. Rank 0's TierExec holds the policy: it allocates the
      * blocks and reports the job, and the others follow into the same block ids. A failure only
      * shortens the prefix, so no error is returned. */
-    if (ranks_[0]->tierx.enabled()) {
+    if (pump_ && ranks_[0]->tierx.enabled()) {
         auto* b = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
+        {
+            std::vector<TierRestores::Rank> tr;
+            for (auto& r : ranks_) tr.push_back({ &r->tierx, r->ctx.stream() });
+            pump_->restores.bind(std::move(tr), &ranks_[0]->prefix, &ranks_[0]->kv,
+                                 &ranks_[0]->tiers);
+            /* RADIANCE_TIER_ASYNC_RESTORE: any value but empty or "0"; not under --deterministic. */
+            bool refused = false;
+            pump_->restores.set_async(TierRestores::async_wanted(
+                std::getenv("RADIANCE_TIER_ASYNC_RESTORE"), cfg_.deterministic, &refused));
+            if (pump_->restores.async())
+                RAD_INFO("kv tiers: a restore runs beside the running sequences' steps and its "
+                         "request is admitted once it has landed (RADIANCE_TIER_ASYNC_RESTORE)");
+            else if (refused)
+                RAD_WARN("RADIANCE_TIER_ASYNC_RESTORE is set, but --deterministic keeps a restore "
+                         "in the step that admits its request, so that step does not depend on "
+                         "when the copy lands");
+        }
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
-         * 0's manager safe; nothing here may call back into the scheduler. */
+         * 0's manager safe; nothing here may call back into the scheduler. Scheduler::plan() is a
+         * read of the step being planned, which takes no lock. */
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
-            const uint64_t t0 = rad_mono_ns();
-            PrefixCache& pc = ranks_[0]->prefix;
-            /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
-             * list cannot hold would otherwise come back only as far as it reaches. One block
-             * table serves every rank, so what rank 0's cache gives up is room on every rank. */
-            RestoreResult res = RestoreResult::Whole;
-            const std::vector<BlockHash> want = b->restore_plan(
-                req, cvec_salt_for(req.sp.use_control_vector), whole_only, &res);
-            if (want.empty()) return res;
-            /* The whole chain in one restore. With 4-token blocks a long conversation is tens of
-             * thousands of entries; batched, it is one launch per (group, layer) per staging batch
-             * and one copy per run of arena slots instead of a round trip per entry. */
-            std::vector<TierJob> jobs;
-            jobs.reserve(want.size());
-            for (const BlockHash& h : want) {
-                TierJob j;
-                if (!ranks_[0]->tierx.plan_promote(h, &j)) break;
-                jobs.push_back(std::move(j));
-            }
-            /* A record still in flight ends the chain here, as a short reservation does below. */
-            if (jobs.size() < want.size()) res = RestoreResult::Cut;
-            if (jobs.empty()) return res;
-            std::vector<char> ok(jobs.size(), 1);
-            for (auto& r : ranks_) {
-                std::vector<char> mine;
-                (void)r->tierx.issue_restore(jobs, r->ctx.stream(), &mine);
-                for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
-            }
-            /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
-            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-            ranks_[0]->tierx.report_pass(jobs, ok, rad_mono_ns());
-            /* Rebind every entry that came back, not only the leading run: the tiers already
-             * marked each resident at its new blocks. A job's blocks are one per entry slot. */
-            const std::vector<int32_t>& cg = pc.entry_groups();
-            for (size_t i = 0; i < jobs.size(); ++i) {
-                TierJob& j = jobs[i];
-                if (!ok[i]) { res = RestoreResult::Cut; continue; }
-                const int rb = pc.rebind(j.key, j.blocks);
-                if (rb != RAD_OK) {
-                    /* No entry to land in: release the reserved blocks and forget the tier record,
-                     * which would otherwise release them later from under their next owner. */
-                    ranks_[0]->tierx.quiesce();
-                    for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
-                        if (j.blocks[k] >= 0) ranks_[0]->kv.release_block(cg[k], j.blocks[k]);
-                    ranks_[0]->tiers.forget(j.key);
-                }
-            }
-            ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
-            return res;
+            return pump_->restores.restore(*b, req, cvec_salt_for(req.sp.use_control_vector),
+                                           whole_only, sched_.plan().e.empty());
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix
          * cache binding under the scheduler's lock when dropping already-copied entries did not

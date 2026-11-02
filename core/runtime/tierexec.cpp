@@ -228,6 +228,11 @@ void TierExec::release_device() {
         ring_ev_[i] = nullptr;
         ring_used_[i] = false;
     }
+    for (int i = 0; i < kRing; ++i) {
+        if (ticket_ev_[i]) rad_event_destroy(ticket_ev_[i]);
+        ticket_ev_[i] = nullptr;
+        ticket_used_[i] = ticket_synced_[i] = false;
+    }
     if (ev_compute_) { rad_event_destroy(ev_compute_); ev_compute_ = nullptr; }
     if (ev_copy_)    { rad_event_destroy(ev_copy_);    ev_copy_ = nullptr; }
     if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
@@ -251,6 +256,7 @@ int TierExec::device_init() {
     bool ev = rad_event_create(&ev_compute_) == RAD_OK && rad_event_create(&ev_copy_) == RAD_OK &&
               rad_event_create(&ev_restore_) == RAD_OK;
     for (int i = 0; i < kRing && ev; ++i) ev = rad_event_create(&ring_ev_[i]) == RAD_OK;
+    for (int i = 0; i < kRing && ev; ++i) ev = rad_event_create(&ticket_ev_[i]) == RAD_OK;
     /* The verify scratch is a diagnostic's: without it the replicated groups go unchecked, and
      * the tiers run as they would without RADIANCE_DEBUG_TIER_VERIFY. */
     if (verify_rep_) {
@@ -583,11 +589,85 @@ int TierExec::wait_copy() {
 void TierExec::quiesce() {
     if (!enabled_ || !stream_) return;
     if (rad_dev_set(device_) < 0) return;
+    ++st_.quiesces;
     (void)rad_stream_sync(stream_);
 }
 
 int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                             std::vector<char>* ok) {
+    bool queued = false;
+    const int st = enqueue_restore(jobs, ok, &queued);
+    if (!queued) return st;
+    /* The reading step waits on the device; if the event cannot be enqueued, fall back to a host
+     * wait. */
+    if (rad_event_record(ev_restore_, stream_) != RAD_OK ||
+        rad_event_wait(compute, ev_restore_) != RAD_OK) {
+        (void)rad_stream_sync(stream_);
+    }
+    return st;
+}
+
+/* A restore is as cheap to start in flight as at once; what it may not do is wait on the host. The
+ * index region it takes must have been read by its last upload, which issue_restore would wait for,
+ * and it needs a ticket's event. */
+bool TierExec::restore_room() const {
+    if (!enabled_ || !stream_) return true;          /* nothing built yet, so nothing out */
+    bool ticket = false;
+    for (int t = 0; t < kRing && !ticket; ++t) ticket = !ticket_used_[t];
+    if (!ticket) return false;
+    if (!ring_used_[ring_next_]) return true;
+    (void)rad_dev_set(device_);
+    return rad_event_query(ring_ev_[ring_next_]) != 0;
+}
+
+int TierExec::issue_restore_async(std::vector<TierJob>& jobs, std::vector<char>* ok,
+                                  int* ticket) {
+    *ticket = -1;
+    ok->assign(jobs.size(), 0);
+    if (!enabled_ || jobs.empty()) return RAD_OK;
+    /* Refused before anything is reserved, so the jobs go back unstarted. */
+    if (!restore_room()) return RAD_E_FULL;
+    bool queued = false;
+    const int st = enqueue_restore(jobs, ok, &queued);
+    if (!queued) return st;
+    int t = 0;
+    while (t < kRing && ticket_used_[t]) ++t;       /* restore_room found one free */
+    if (t == kRing) {
+        /* Unreachable after restore_room; landed on the host rather than left untracked. */
+        (void)rad_stream_sync(stream_);
+        return st;
+    }
+    ticket_used_[t] = true;
+    /* Without the event the restore is landed here, on the host, as issue_restore would fall
+     * back to; the ticket then reads landed at once. */
+    ticket_synced_[t] = rad_event_record(ticket_ev_[t], stream_) != RAD_OK;
+    if (ticket_synced_[t]) (void)rad_stream_sync(stream_);
+    *ticket = t;
+    return st;
+}
+
+int TierExec::restore_state(int ticket) {
+    if (ticket < 0 || ticket >= kRing || !ticket_used_[ticket] || ticket_synced_[ticket]) return 1;
+    (void)rad_dev_set(device_);
+    const int q = rad_event_query(ticket_ev_[ticket]);
+    if (q < 0) warn_once("the restore into the pool", q);
+    return q > 0 ? 1 : q;
+}
+
+void TierExec::restore_join(int ticket, RadStream compute) {
+    if (ticket < 0 || ticket >= kRing || !ticket_used_[ticket]) return;
+    (void)rad_dev_set(device_);
+    /* Landed already, so the wait costs the compute stream nothing; it is kept so the step reading
+     * the blocks is ordered after their scatter on the device as well, as issue_restore orders it,
+     * and not only by the host having seen the event. */
+    if (!ticket_synced_[ticket] && rad_event_wait(compute, ticket_ev_[ticket]) != RAD_OK)
+        (void)rad_event_sync(ticket_ev_[ticket]);
+    ticket_used_[ticket] = false;
+    ticket_synced_[ticket] = false;
+}
+
+int TierExec::enqueue_restore(std::vector<TierJob>& jobs, std::vector<char>* ok, bool* queued) {
+    *queued = false;
     ok->assign(jobs.size(), 0);
     if (!enabled_ || jobs.empty()) return RAD_OK;
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
@@ -643,8 +723,9 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
 
     /* From here a failure leaves blocks partly overwritten. Mark jobs started first, so report()
      * drops a failed started job instead of trusting its host copy. The compute stream waits on
-     * whatever was enqueued, success or not, because a failed job's blocks return to the pool and
-     * must not be reused before the queued transfers into them. */
+     * whatever was enqueued, success or not (issue_restore at once, restore_join for a restore in
+     * flight), because a failed job's blocks return to the pool and must not be reused before the
+     * queued transfers into them. */
     for (size_t i = 0; i < m; ++i) jobs[i].started = true;
     const int ri = ring_next_;
     ring_next_ = (ring_next_ + 1) % kRing;
@@ -674,13 +755,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     if (st != RAD_OK) warn_once("the restore into the pool", st);
     for (size_t i = 0; i < done; ++i) (*ok)[i] = 1;
     st_.bytes_in += (int64_t)done * entry_bytes_;
-
-    /* The reading step waits on the device; if the event cannot be enqueued, fall back to a host
-     * wait. */
-    if (rad_event_record(ev_restore_, stream_) != RAD_OK ||
-        rad_event_wait(compute, ev_restore_) != RAD_OK) {
-        (void)rad_stream_sync(stream_);
-    }
+    /* Whatever was enqueued, success or not, is what the reader must wait for. */
+    *queued = true;
     ++st_.passes;
     st_.jobs += (int64_t)m;
     return st;
@@ -689,15 +765,19 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
 /* ------------------------------------------------------------------ the report */
 
 void TierExec::report_pass(std::vector<TierJob>& jobs, const std::vector<char>& ok,
-                           uint64_t now_ns) {
+                           uint64_t now_ns, bool settled) {
     if (!enabled_ || !leader_) return;
-    bool quiet = false;
+    /* Settled, nothing is left to wait for. */
+    bool quiet = settled;
     for (size_t i = 0; i < jobs.size(); ++i) {
         TierJob& j = jobs[i];
         const bool good = i < ok.size() && ok[i];
         /* A failed promotion releases the leader's blocks once nothing queued against them can
-         * still land; after report() nothing names them again. */
-        if (j.kind == TierJob::Kind::ToDevice && !good) {
+         * still land; after report() nothing names them again. A job past the reservation's cut
+         * holds none and had nothing queued (enqueue_restore cleared it), so it waits for
+         * nothing: a cut restore otherwise held the step thread for the whole transfer just
+         * enqueued, and a restore in flight for everything ahead of it on the stream. */
+        if (j.kind == TierJob::Kind::ToDevice && !good && !j.blocks.empty()) {
             if (!quiet) { quiesce(); quiet = true; }
             for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
                 if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
@@ -710,6 +790,248 @@ void TierExec::report_pass(std::vector<TierJob>& jobs, const std::vector<char>& 
 bool TierExec::plan_promote(const BlockHash& key, TierJob* out) {
     if (!enabled_ || !leader_) return false;
     return tiers_->plan_promote(key, out);
+}
+
+/* ------------------------------------------------------------------ TierRestores */
+
+void TierRestores::bind(std::vector<Rank> ranks, PrefixCache* pc, KVManager* kv,
+                        IdleTiers* tiers) {
+    ranks_ = std::move(ranks);
+    pc_ = pc;
+    kv_ = kv;
+    tiers_ = tiers;
+    recs_.clear();
+}
+
+void TierRestores::lead_device() const {
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0].x->device());
+}
+
+bool TierRestores::land(std::vector<TierJob>& jobs, const std::vector<char>& ok,
+                        bool settled) const {
+    if (ranks_.empty() || !pc_ || !kv_ || !tiers_) return false;
+    TierExec& lead = *ranks_[0].x;
+    lead.report_pass(jobs, ok, rad_mono_ns(), settled);
+    /* Rebind every entry that came back, not only the leading run: the tiers already marked each
+     * resident at its new blocks. A job's blocks are one per entry slot. */
+    const std::vector<int32_t>& cg = pc_->entry_groups();
+    bool whole = true;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        TierJob& j = jobs[i];
+        if (i >= ok.size() || !ok[i]) { whole = false; continue; }
+        if (pc_->rebind(j.key, j.blocks) == RAD_OK) continue;
+        /* No entry to land in: release the reserved blocks and forget the tier record, which would
+         * otherwise release them later from under their next owner. */
+        if (!settled) lead.quiesce();
+        for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
+            if (j.blocks[k] >= 0) kv_->release_block(cg[k], j.blocks[k]);
+        tiers_->forget(j.key);
+    }
+    return whole;
+}
+
+bool TierRestores::room() const {
+    for (const Rank& r : ranks_)
+        if (!r.x->restore_room()) { lead_device(); return false; }
+    lead_device();
+    return true;
+}
+
+bool TierRestores::in_flight() const {
+    for (const Rec& r : recs_) if (!r.done) return true;
+    return false;
+}
+
+int TierRestores::issue(uint64_t req, std::vector<TierJob>&& jobs, bool cut, int64_t host_ns) {
+    if (jobs.empty()) return RAD_E_INVAL;
+    if (ranks_.empty() || !pc_ || !kv_ || !tiers_) {
+        /* Nothing to run it on, and the caller has marked every record pending: they go back to the
+         * host tier as they were, nothing having been reserved or started. */
+        if (tiers_)
+            for (TierJob& j : jobs) tiers_->report(j, /*ok=*/false);
+        return RAD_E_INVAL;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    Rec r;
+    r.req = req;
+    r.jobs = std::move(jobs);
+    r.cut = cut;
+    r.ok.assign(r.jobs.size(), 1);
+    r.ticket.assign(ranks_.size(), -1);
+    /* Every rank, before the leader reserves anything: a follower refused after the leader had
+     * started would fail every job, and a failed started promotion drops its host copy. */
+    if (!room()) {
+        std::fill(r.ok.begin(), r.ok.end(), 0);
+        (void)land(r.jobs, r.ok);
+        return 0;
+    }
+    bool queued = false;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        std::vector<char> mine;
+        (void)ranks_[i].x->issue_restore_async(r.jobs, &mine, &r.ticket[i]);
+        for (size_t k = 0; k < r.ok.size(); ++k) r.ok[k] = r.ok[k] && k < mine.size() && mine[k];
+        queued = queued || r.ticket[i] >= 0;
+    }
+    lead_device();
+    if (!queued) {
+        /* Nothing is on the way, so nothing is waited for: the jobs report now, the unstarted ones
+         * back to the host tier unchanged, and the request goes on to its lookup. */
+        (void)land(r.jobs, r.ok);
+        return RAD_E_FULL;
+    }
+    r.host_ns = host_ns + (int64_t)(rad_mono_ns() - t0);
+    /* The request's earlier, finished restore is folded into this one (its cut came in as `cut`). */
+    take(req);
+    recs_.push_back(std::move(r));
+    return 1;
+}
+
+int TierRestores::poll(const Rec& r) const {
+    int st = 1;
+    for (size_t i = 0; i < ranks_.size() && i < r.ticket.size(); ++i) {
+        const int q = ranks_[i].x->restore_state(r.ticket[i]);
+        if (q < 0) { st = q; break; }
+        if (q == 0) st = 0;
+    }
+    lead_device();
+    return st;
+}
+
+void TierRestores::finish(Rec& r, int landed, uint64_t now_ns) {
+    const uint64_t t0 = rad_mono_ns();
+    /* Each rank's compute stream is ordered after its own shard's scatter before any step can
+     * read the blocks: the lookup that hits them runs after this. */
+    for (size_t i = 0; i < ranks_.size() && i < r.ticket.size(); ++i)
+        ranks_[i].x->restore_join(r.ticket[i], ranks_[i].compute);
+    lead_device();
+    if (landed < 0) std::fill(r.ok.begin(), r.ok.end(), 0);
+    /* Landed on every rank, nothing queued against the blocks is still running, so a failed job
+     * or an entry gone meanwhile gives its blocks back without waiting for the transfer stream,
+     * which holds the mover's swaps as well. After an error some rank may still be copying. */
+    if (!land(r.jobs, r.ok, /*settled=*/landed > 0)) r.cut = true;
+    r.jobs.clear();
+    r.jobs.shrink_to_fit();
+    r.done = true;
+    r.done_ns = now_ns;
+    r.host_ns += (int64_t)(rad_mono_ns() - t0);
+    if (tiers_) tiers_->note_restore(r.host_ns);
+}
+
+int TierRestores::result(uint64_t req, bool* cut, uint64_t now_ns) {
+    for (Rec& r : recs_) {
+        if (r.req != req) continue;
+        if (!r.done) {
+            const int st = poll(r);
+            if (st == 0) return 0;
+            finish(r, st, now_ns);
+        }
+        if (cut) *cut = r.cut;
+        return 1;
+    }
+    return -1;
+}
+
+void TierRestores::take(uint64_t req) {
+    recs_.erase(std::remove_if(recs_.begin(), recs_.end(),
+                               [&](const Rec& r) { return r.req == req && r.done; }),
+                recs_.end());
+}
+
+int TierRestores::collect(uint64_t req, bool* cut, uint64_t now_ns) {
+    const int st = result(req, cut, now_ns);
+    if (st > 0) take(req);
+    return st;
+}
+
+void TierRestores::tick(uint64_t now_ns, uint64_t stale_ns) {
+    for (Rec& r : recs_) {
+        if (r.done) continue;
+        const int st = poll(r);
+        if (st != 0) finish(r, st, now_ns);
+    }
+    recs_.erase(std::remove_if(recs_.begin(), recs_.end(),
+                               [&](const Rec& r) {
+                                   return r.done && now_ns - r.done_ns > stale_ns;
+                               }),
+                recs_.end());
+}
+
+/* ------------------------------------------------------------------ an admission attempt */
+
+bool TierRestores::async_wanted(const char* value, bool deterministic, bool* refused) {
+    const bool asked = value && *value && std::strcmp(value, "0") != 0;
+    if (refused) *refused = asked && deterministic;
+    return asked && !deterministic;
+}
+
+RestoreResult TierRestores::restore(PCBinding<PrefixCache>& b, const Request& req, uint64_t salt,
+                                    bool whole_only, bool step_is_empty) {
+    if (ranks_.empty() || !pc_ || !kv_ || !tiers_) return RestoreResult::Whole;
+    const uint64_t t0 = rad_mono_ns();
+    bool async = async_;
+    bool earlier_cut = false;
+    if (async) {
+        /* The restore issued on an earlier attempt: still on its way, or finished and waiting to
+         * be taken. */
+        if (result(req.id, &earlier_cut, t0) == 0) return RestoreResult::Pending;
+        /* Another request's restore still brings part of this chain back: wait for it, or the
+         * lookup would stop where it is in flight and this would prefill what is about to land. */
+        if (in_flight()) {
+            media_keys(req, &mm_, salt);
+            if (pc_->restoring(req.prompt, mm_)) return RestoreResult::Pending;
+        }
+        /* A step with nothing else in it stalls only this request, which lands sooner at once;
+         * otherwise every rank must take it without a host wait, or it waits a step. */
+        if (step_is_empty) async = false;
+        else if (!room()) return RestoreResult::Pending;
+    }
+    /* The attempt's answer: the earlier restore is spent, and a cut restore stays cut. */
+    auto done = [&](RestoreResult r) {
+        take(req.id);
+        return earlier_cut && r == RestoreResult::Whole ? RestoreResult::Cut : r;
+    };
+    /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free list
+     * cannot hold would otherwise come back only as far as it reaches. One block table serves
+     * every rank, so what rank 0's cache gives up is room on every rank. */
+    RestoreResult res = RestoreResult::Whole;
+    const std::vector<BlockHash> want = b.restore_plan(req, salt, whole_only, &res);
+    /* The room made stays for the next attempt, and so does the earlier restore's cut. */
+    if (res == RestoreResult::Declined) return res;
+    if (want.empty()) return done(res);
+    /* The whole chain in one restore. With 4-token blocks a long conversation is tens of
+     * thousands of entries; batched, it is one launch per (group, layer) per staging batch and
+     * one copy per run of arena slots instead of a round trip per entry. */
+    std::vector<TierJob> jobs;
+    jobs.reserve(want.size());
+    for (const BlockHash& h : want) {
+        TierJob j;
+        if (!ranks_[0].x->plan_promote(h, &j)) break;
+        jobs.push_back(std::move(j));
+    }
+    /* A record still in flight ends the chain here, as a short reservation does below. */
+    if (jobs.size() < want.size()) res = RestoreResult::Cut;
+    if (jobs.empty()) return done(res);
+    if (async) {
+        /* Held against drop_clean from the moment it lands until the request is admitted or ends
+         * (IPrefixCache::hold), as a refused admission holds what it restored. */
+        b.hold(req);
+        const int is = issue(req.id, std::move(jobs), res == RestoreResult::Cut || earlier_cut,
+                             (int64_t)(rad_mono_ns() - t0));
+        /* In flight, or no room on some rank after all (the jobs went back unstarted and the next
+         * attempt asks again); otherwise nothing could be enqueued. */
+        return is >= 0 ? RestoreResult::Pending : done(RestoreResult::Cut);
+    }
+    std::vector<char> ok(jobs.size(), 1);
+    for (const Rank& r : ranks_) {
+        std::vector<char> mine;
+        (void)r.x->issue_restore(jobs, r.compute, &mine);
+        for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
+    }
+    /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
+    lead_device();
+    if (!land(jobs, ok)) res = RestoreResult::Cut;
+    tiers_->note_restore((int64_t)(rad_mono_ns() - t0));
+    return done(res);
 }
 
 }  /* namespace rad */
