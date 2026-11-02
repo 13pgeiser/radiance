@@ -27,6 +27,7 @@ set(EXL3QUANT_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3_quant.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3_src.cpp
     ${EXL3IMPORT}/common/exl3_decode.c
+    ${EXL3IMPORT}/common/exl3i_decode.c
     ${EXL3IMPORT}/common/exl3_layout.c)
 set(EXL3QUANT_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -37,7 +38,7 @@ rad_add_plugin(exl3quant quantizers SOURCES ${EXL3QUANT_COMMON} INCLUDES ${EXL3Q
 
 # exl3_decode.c's orderings are bit-exact: an FMA that fused a multiply into a Hadamard sum would
 # move the oracle (and so the convert-time error report) off exllamav3's own decode.
-set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c
+set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c ${EXL3IMPORT}/common/exl3i_decode.c
                             PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
                                        C_STANDARD 99 C_STANDARD_REQUIRED ON)
 target_compile_options(exl3quant PRIVATE -ffp-contract=off)
@@ -46,7 +47,8 @@ target_compile_options(exl3quant PRIVATE -ffp-contract=off)
 # the fixture's own numbers.
 add_executable(exl3quant_test tests/exl3quant_test.cpp
     ${EXL3IMPORT}/common/exl3_layout.c
-    ${EXL3IMPORT}/common/exl3_decode.c)
+    ${EXL3IMPORT}/common/exl3_decode.c
+    ${EXL3IMPORT}/common/exl3i_decode.c)
 set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c
                             PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 find_library(RAD_DL_LIB dl)   # glibc >= 2.34 folds libdl into libc; link it only when it exists
