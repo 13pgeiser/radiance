@@ -665,6 +665,10 @@ public:
 
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }
+    /* Quarantine barriers recorded on the compute stream, and the mover stream's waits on the
+     * gate, since init. Rank thread only; tests read them. */
+    int64_t quarantine_barriers() const { return n_barriers_; }
+    int64_t gate_waits() const { return n_gate_waits_; }
     std::string report() const;
 
 private:
@@ -687,12 +691,14 @@ private:
         int64_t  slab_slot = -1;
         int64_t  pool_slot = -1;
         int64_t  to_slot = -1;
-        RadEvent ev = nullptr;
+        RadEvent ev = nullptr;         /* behind the move's copy, on the mover stream */
+        int16_t  q = -1;               /* its quarantine barrier in Mover::qev_, while quarantined */
 
         void clear() {
             state = State::Free;
             unit = -1;
             slab_slot = pool_slot = to_slot = -1;
+            q = -1;
         }
         /* Whether the move hands `slab_slot` back once its quarantine clears. An Admit keeps
          * its slot: the unit becomes the slot's resident. */
@@ -764,10 +770,20 @@ private:
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
+    /* The quarantine barriers (retire): one event recorded on the compute stream per retire that
+     * published anything, shared by every record it published, in a ring. A slot recorded again
+     * while records of an older round still name it only moves their barrier later on the same
+     * in-order stream, never earlier, and the lead gate keeps the stream within a few dispatches,
+     * so a ring this deep is rarely lapped at all. */
+    static constexpr int kQuarantine = 16;
+    RadEvent  qev_[kQuarantine] = {};
+    int       qnext_ = 0;
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */
     struct StagePick { const char* src; int32_t u; int64_t bytes, need; char* dst; };
     std::vector<StagePick>  stage_picks_;  /* the units stage_units may take, in pool order */
     int       gate_dispatch_ = -1;
+    int       gate_waited_ = -1;        /* the gate_dispatch_ the mover stream last waited on */
+    int64_t   n_barriers_ = 0, n_gate_waits_ = 0;
 
     /* A dispatch's swap copies (demotions, promotions, migrations) go to the card's DMA engine as
      * one list (flush_moves), sent at the end of balance() and before anything reads their
@@ -868,6 +884,9 @@ private:
 
     int  retire(HeatEngine* heat);
     int  record_gate();
+    /* record_gate(), then the mover stream's wait on it, once per record: the stream runs in
+     * order, so every copy queued after the first wait is already behind it. */
+    int  wait_gate();
     void republish(int32_t unit);
     void* reserve(const char* what, int64_t bytes, int kind);
     int  free_move_record() const;

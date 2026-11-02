@@ -2397,6 +2397,69 @@ TEST(every_lent_slot_is_filled_in_one_dispatch) {
         CHECK(at[k] - at[k - 1] >= r.hf.plan.classes[0].stride);
 }
 
+/* Every record one retire publishes shares a single quarantine barrier on the compute stream. One
+ * barrier a record put up to 128 of them between a step's sampler and the next step's first layer,
+ * each signalling when the first did, since nothing went between them. The slots still come back
+ * only once the stream has passed it. */
+TEST(one_quarantine_barrier_serves_every_record_a_retire_publishes) {
+    LoanRig r(24);
+    CHECK_OK(r.build());
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    CHECK_OK(r.dispatch());
+    int64_t issued = 0;
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) issued += r.h.busy(u);
+    CHECK(issued > 4);
+    /* Every copy lands, so the next retire publishes them all at once. */
+    CHECK_OK(rad_stream_sync(r.m.transfer_stream()));
+    const int64_t b0 = r.m.quarantine_barriers();
+    const uint64_t q0 = r.m.stats().quarantined;
+    CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+    CHECK_EQ(r.m.stats().quarantined - q0, (uint64_t)issued);
+    CHECK_EQ(r.m.quarantine_barriers() - b0, (int64_t)1);
+    CHECK_EQ(r.m.stats().promotions, (uint64_t)issued);
+    for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+    CHECK(!any_busy(r.h, r.hf.plan));
+
+    /* Drops publish when issued: a loan taken back drops every lent unit in one call, and the
+     * next retire quarantines them behind one barrier. */
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, 0));
+    CHECK_OK(r.m.balance(&r.h));
+    CHECK_EQ(r.m.stats().dropped, (uint64_t)issued);
+    const int64_t b1 = r.m.quarantine_barriers();
+    CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+    CHECK_EQ(r.m.quarantine_barriers() - b1, (int64_t)1);
+    for (Deadline dl; (any_busy(r.h, r.hf.plan) || r.m.loan_held(Mover::kLendKV) > 0) &&
+                      !dl.passed();)
+        CHECK_OK(r.dispatch());
+    CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
+    /* A retire that published nothing records nothing. */
+    const int64_t b2 = r.m.quarantine_barriers();
+    CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+    CHECK_EQ(r.m.quarantine_barriers(), b2);
+}
+
+/* A dispatch's moves go to the DMA engine as one list behind one wait on the gate; a wait per move
+ * restated it. The next dispatch records the gate again and waits on it afresh. */
+TEST(a_dispatch_waits_on_its_gate_once_for_all_its_moves) {
+    LoanRig r(24);
+    CHECK_OK(r.build());
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    const int64_t w0 = r.m.gate_waits();
+    CHECK_OK(r.dispatch());
+    int64_t issued = 0;
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) issued += r.h.busy(u);
+    CHECK(issued > 4);
+    CHECK_EQ(r.m.gate_waits() - w0, (int64_t)1);
+    for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+    CHECK_EQ(r.m.gate_waits() - w0, (int64_t)1);          /* nothing more moved */
+    CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    CHECK_OK(r.dispatch());
+    CHECK_EQ(r.m.gate_waits() - w0, (int64_t)2);
+    for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+    CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned + (int32_t)issued);
+}
+
 /* The turnover slots stay free, and a shrinking loan does not take them for good. The fill stops
  * that many slots short so the engine's swaps have somewhere to land. Free slots are at the loan's
  * top, which a reclaiming cache takes first; the mover then rebuilds them by dropping the coldest

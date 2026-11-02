@@ -624,6 +624,175 @@ TEST(a_weight_table_resolves_only_the_entries_that_moved) {
     CHECK(v[2] == (void*)moved_expert);
 }
 
+/* The same GEMM reading a second table, the experts' scales, as a block-scaled routed GEMM does. */
+static const RadOperandSpec g_moe_scaled_opds[] = {
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WTAB, 0 }, { "bs", RAD_OPD_WTAB, 0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+static const RadOpSchema g_moe_scaled_schema = {
+    "moe_gemm_scaled", g_gemm_params, 4, g_moe_scaled_opds, 4,
+    "A[M,K] x (B[e][N,K] * S[e])^T -> Y[M,N]"
+};
+
+/* An op's tables are patched together. A moved expert changes its entry in each table an op reads
+ * (its weights and its scales), and a patch dispatch per table put one more ordered one-wave kernel
+ * between the played stretches for each. One dispatch carries them all, and a later table of the
+ * op finds nothing left to do. */
+TEST(an_ops_weight_tables_are_patched_in_one_dispatch) {
+    static uint16_t wbytes[4][32], sbytes[4][32], moved_w[2][32], moved_s[2][32];
+    Fixture f;
+    std::vector<rad_weight> all, w, sc;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.w" + std::to_string(e)).c_str(), RAD_BF16, 8, 4,
+                                 wbytes[e]));
+    for (int e = 0; e < 4; ++e)
+        sc.push_back(f.add_weight(("blk.0.s" + std::to_string(e)).c_str(), RAD_BF16, 8, 4,
+                                  sbytes[e]));
+    all = w;
+    all.insert(all.end(), sc.begin(), sc.end());
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op op = f.add_op("moe_gemm_scaled", "M", { 8192 }, { k_pre }, { "prefill" },
+                         &g_moe_scaled_schema, all);
+    f.P.ops[op].weight_opd = { 1, 1, 1, 1, 2, 2, 2, 2 };
+
+    TableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    for (int e = 0; e < 4; ++e) {
+        res.slot[(size_t)w[(size_t)e]].ptr = wbytes[e];
+        res.slot[(size_t)sc[(size_t)e]].ptr = sbytes[e];
+    }
+    CHECK_OK(f.start(&res));
+
+    auto issue_twice = [&](int step_no) {
+        g_rec.clear();
+        CHECK_OK(f.step(4, step_no, [&](Ctx& c) {
+            RadOperand opd[4] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_WTAB(sc[0], 4), RAD_B(y) };
+            CHECK_OK(c.issue(op, opd, 4, RAD_N_BATCH));
+            CHECK_OK(c.issue(op, opd, 4, RAD_N_BATCH));
+        }));
+    };
+    auto entries = [&](int operand) {
+        std::vector<void*> v(4, nullptr);
+        CHECK_OK(rad_memcpy_async(v.data(), g_rec[0].t[operand].data, 4 * sizeof(void*),
+                                  f.ctx.stream()));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        return v;
+    };
+
+    issue_twice(0);                                /* the first issue uploads both whole */
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)0);
+
+    /* Experts 1 and 3 move: two entries in each table, one dispatch. */
+    res.move(w[1], moved_w[0]);
+    res.move(sc[1], moved_s[0]);
+    res.move(w[3], moved_w[1]);
+    res.move(sc[3], moved_s[1]);
+    issue_twice(1);
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)1);
+    std::vector<void*> vw = entries(1), vs = entries(2);
+    CHECK(vw[0] == (void*)wbytes[0]);
+    CHECK(vw[1] == (void*)moved_w[0]);
+    CHECK(vw[2] == (void*)wbytes[2]);
+    CHECK(vw[3] == (void*)moved_w[1]);
+    CHECK(vs[0] == (void*)sbytes[0]);
+    CHECK(vs[1] == (void*)moved_s[0]);
+    CHECK(vs[2] == (void*)sbytes[2]);
+    CHECK(vs[3] == (void*)moved_s[1]);
+
+    /* Only the second table changed: still one dispatch, and the first table is left alone. */
+    res.move(sc[2], moved_s[0]);
+    issue_twice(2);
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)2);
+    vw = entries(1);
+    vs = entries(2);
+    CHECK(vw[2] == (void*)wbytes[2]);
+    CHECK(vs[2] == (void*)moved_s[0]);
+
+    issue_twice(3);                                /* nothing moved */
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)2);
+}
+
+/* An issue may leave out an operand (RAD_NONE, or a trailing optional one), and a table left out
+ * must not be patched on that issue's stream: the next issue to name it reads it, perhaps on the
+ * other lane, unordered behind the patch. Such an issue parts the op's tables for good, and each is
+ * patched at its own issue again, on that issue's stream. */
+TEST(an_issue_that_leaves_out_one_of_its_ops_tables_parts_them) {
+    static uint16_t wbytes[4][32], sbytes[4][32], moved_w[2][32], moved_s[2][32];
+    Fixture f;
+    std::vector<rad_weight> all, w, sc;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.w" + std::to_string(e)).c_str(), RAD_BF16, 8, 4,
+                                 wbytes[e]));
+    for (int e = 0; e < 4; ++e)
+        sc.push_back(f.add_weight(("blk.0.s" + std::to_string(e)).c_str(), RAD_BF16, 8, 4,
+                                  sbytes[e]));
+    all = w;
+    all.insert(all.end(), sc.begin(), sc.end());
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op op = f.add_op("moe_gemm_scaled", "M", { 8192 }, { k_pre }, { "prefill" },
+                         &g_moe_scaled_schema, all);
+    f.P.ops[op].weight_opd = { 1, 1, 1, 1, 2, 2, 2, 2 };
+
+    TableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    for (int e = 0; e < 4; ++e) {
+        res.slot[(size_t)w[(size_t)e]].ptr = wbytes[e];
+        res.slot[(size_t)sc[(size_t)e]].ptr = sbytes[e];
+    }
+    CHECK_OK(f.start(&res));
+
+    void** wdev = nullptr;
+    void** sdev = nullptr;
+    auto issue = [&](int step_no, bool scales) {
+        g_rec.clear();
+        CHECK_OK(f.step(4, step_no, [&](Ctx& c) {
+            RadOperand opd[4] = { RAD_B(x), RAD_WTAB(w[0], 4),
+                                  scales ? RAD_WTAB(sc[0], 4) : RAD_NONE, RAD_B(y) };
+            CHECK_OK(c.issue(op, opd, 4, RAD_N_BATCH));
+        }));
+        REQUIRE(!g_rec.empty());
+        wdev = (void**)g_rec[0].t[1].data;
+        if (scales) sdev = (void**)g_rec[0].t[2].data;
+        else        CHECK(g_rec[0].t[2].data == nullptr);
+    };
+    auto entry = [&](void** table, int e) {
+        void* v = nullptr;
+        CHECK_OK(rad_memcpy_async(&v, table + e, sizeof(void*), f.ctx.stream()));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        return v;
+    };
+
+    issue(0, true);                                /* both uploaded whole */
+    REQUIRE(wdev != nullptr && sdev != nullptr);
+    res.move(w[1], moved_w[0]);
+    res.move(sc[1], moved_s[0]);
+    issue(1, true);
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)1);   /* together, while the issue names both */
+
+    /* Expert 2 moves, and the next issue leaves the scales out: only its own table is patched,
+     * and the scales' entry waits for an issue that reads it. */
+    res.move(w[2], moved_w[1]);
+    res.move(sc[2], moved_s[1]);
+    issue(2, false);
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)2);
+    CHECK(entry(wdev, 2) == (void*)moved_w[1]);
+    CHECK(entry(sdev, 2) == (void*)sbytes[2]);
+    issue(3, true);
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)3);
+    CHECK(entry(sdev, 2) == (void*)moved_s[1]);
+    CHECK(entry(sdev, 1) == (void*)moved_s[0]);
+
+    /* Parted for good: an issue naming both again patches each at its own resolution. */
+    res.move(w[3], moved_w[0]);
+    res.move(sc[3], moved_s[0]);
+    issue(4, true);
+    CHECK_EQ(f.ctx.table_patches(), (int64_t)5);
+    CHECK(entry(wdev, 3) == (void*)moved_w[0]);
+    CHECK(entry(sdev, 3) == (void*)moved_s[0]);
+}
+
 /* A table's run is fixed by the declaration. The weights declared at a table position (OpInfo::
  * weight_opd) are bound as one table before the first step. A declared run with a gap is refused
  * there (the kernel strides from one base, so a gap reads the wrong expert), and an issue naming

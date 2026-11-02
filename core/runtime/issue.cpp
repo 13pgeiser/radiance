@@ -129,6 +129,16 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
     std::memset(t.host, 0, (size_t)n * sizeof(void*));
     t.pend.reserve((size_t)n);
     *slot_out = wtabs_.size();
+    /* bind_weight_tables binds an op's table operands one after another, so a table follows the
+     * op's previous one into its ring (WeightTable::sib). One bound later (a table the
+     * declaration did not describe) joins the ring of the op's last table the same way; the parting
+     * check in resolve_weight_table keeps it from being patched ahead of an issue that omits it. */
+    t.sib = (int32_t)*slot_out;
+    if (!wtabs_.empty() && (wtabs_.back().key >> 32) == (key >> 32)) {
+        WeightTable& prev = wtabs_.back();
+        t.sib = prev.sib;
+        prev.sib = (int32_t)*slot_out;
+    }
     if (wmemb_head_.size() < program_->weights.size())
         wmemb_head_.resize(program_->weights.size(), -1);
     for (int64_t e = 0; e < n; ++e) {
@@ -196,7 +206,7 @@ static double g_wtab_us = 0.0, g_wtab_us_p = 0.0;
 static long   g_wtab_e  = 0,   g_wtab_e_p  = 0;
 
 int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n,
-                              RadTensor* out) {
+                              RadTensor* out, const RadOperand* opd, int n_opd) {
     const uint64_t key = ((uint64_t)h << 32) | (uint32_t)operand;
     size_t slot;
     auto it = wtab_of_.find(key);
@@ -221,6 +231,29 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
                                       first, (long long)n));
     }
     WeightTable& t = wtabs_[slot];
+    /* The op's tables are patched together at the first of them an issue refreshes, which holds
+     * only while every issue of the op names them all: a table one issue left out would be patched
+     * on that issue's stream and read by a later one, perhaps on the other lane, unordered behind
+     * the patch. The ABI lets an issue leave out trailing optional operands, so an issue that does
+     * parts the op's tables for the rest of the run, each refreshed at its own issue again. Every
+     * recorded pass was issued live first, so a played one never patches a table its issue left
+     * out. */
+    if (t.sib != (int32_t)slot) {
+        for (int32_t s = t.sib; s != (int32_t)slot; s = wtabs_[(size_t)s].sib) {
+            const WeightTable& u = wtabs_[(size_t)s];
+            const int p = (int)(uint32_t)u.key;
+            if (p < n_opd && opd[p].kind == RAD_OPK_WTAB && opd[p].handle == u.first &&
+                opd[p].rows == u.n)
+                continue;
+            for (int32_t a = t.sib; a != (int32_t)slot;) {
+                const int32_t next = wtabs_[(size_t)a].sib;
+                wtabs_[(size_t)a].sib = a;
+                a = next;
+            }
+            t.sib = (int32_t)slot;
+            break;
+        }
+    }
     /* While recording, the refresh is host work: cut the tape and name the table, so a play
      * refreshes it on this lane with whatever the mover has changed by then. */
     if (rec_) {
@@ -246,15 +279,15 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     const bool wt_time = g_dbg_issue && rank() == 0;   /* one thread accumulates */
     const auto t_wt0 = wt_time ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
-    auto resolve = [&](int64_t e, void** out) -> int {
-        const rad_weight w = (rad_weight)(t.first + e);
+    auto resolve = [&](const WeightTable& tb, int opd, int64_t e, void** out) -> int {
+        const rad_weight w = (rad_weight)(tb.first + e);
         void* p = resolve_weight(w);
         if (!p)
             return abort_step_msg(h, RAD_E_STATE,
                                   fmt("weight '%s' (entry %lld of operand %d's table) has no "
                                       "pointer at issue: the load phase never bound it and no "
                                       "residency table claims it",
-                                      program_->weights[w].name.c_str(), (long long)e, operand));
+                                      program_->weights[w].name.c_str(), (long long)e, opd));
         *out = p;
         return RAD_OK;
     };
@@ -283,7 +316,7 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
                                               "('%s') disagrees with entry 0 about axis %u",
                                               operand, (long long)e,
                                               program_->weights[w].name.c_str(), d));
-            RAD_TRY(resolve(e, &t.cur[(size_t)e]));
+            RAD_TRY(resolve(t, operand, e, &t.cur[(size_t)e]));
             t.host[e] = t.cur[(size_t)e];
         }
         walked = t.n;
@@ -292,36 +325,64 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             return abort_step_msg(h, rc,
                                   fmt("operand %d: the weight table could not be uploaded", operand));
         t.checked = true;
+        t.full = false;
+        t.pend.clear();
     } else {
         /* Entries that may have moved: resolve each (which also orders the stream behind an
-         * in-flight transfer) and patch only those whose pointer differs. */
+         * in-flight transfer) and patch only those whose pointer differs.
+         *
+         * The op's other tables go in the same patches. A moved expert changes an entry in each
+         * table of its parity (gate_up and down weights and their scales), and an op reads two
+         * or four of them, so a patch per table put up to eight one-wave dispatches per routed
+         * layer between the played stretches, each ordered behind the last. They are all
+         * operands of this one issue on this stream: no packet goes out between their
+         * resolutions, and the op's launch follows them all, so patching them here, at the first,
+         * is the order a patch per table had. A table's own refresh then finds nothing queued. */
         WtabPatch pt;
-        auto one = [&](int64_t e) -> int {
-            void* p = nullptr;
-            RAD_TRY(resolve(e, &p));
-            ++walked;
-            if (t.cur[(size_t)e] == p) return RAD_OK;
-            t.cur[(size_t)e] = p;
-            pt.dst[pt.n] = static_cast<void**>(t.dev) + e;
-            pt.val[pt.n] = p;
-            if (++pt.n == (uint32_t)kWtabPatch) {
-                RAD_TRY(wtab_patch(pt, cur_stream()));
-                pt.n = 0;
-            }
-            return RAD_OK;
+        auto flush = [&]() -> int {
+            if (pt.n == 0) return RAD_OK;
+            ++n_table_patches_;
+            const int rc = wtab_patch(pt, cur_stream());
+            pt.n = 0;
+            return rc;
         };
-        if (t.full) {
-            for (int64_t e = 0; e < t.n; ++e) RAD_TRY(one(e));
-        } else {
-            for (int32_t e : t.pend) RAD_TRY(one(e));
-        }
-        const int rc = wtab_patch(pt, cur_stream());
+        const int32_t self = (int32_t)(&t - wtabs_.data());
+        int32_t at = self;
+        do {
+            WeightTable& u = wtabs_[(size_t)at];
+            at = u.sib >= 0 ? u.sib : self;
+            /* A sibling not issued yet uploads itself whole at its own first issue. */
+            if (!u.checked || (!u.full && u.pend.empty())) continue;
+            const int opd = (int)(uint32_t)u.key;
+            auto one = [&](int64_t e) -> int {
+                void* p = nullptr;
+                RAD_TRY(resolve(u, opd, e, &p));
+                ++walked;
+                if (u.cur[(size_t)e] == p) return RAD_OK;
+                u.cur[(size_t)e] = p;
+                pt.dst[pt.n] = static_cast<void**>(u.dev) + e;
+                pt.val[pt.n] = p;
+                if (++pt.n == (uint32_t)kWtabPatch) {
+                    const int rc = flush();
+                    if (rc < 0)
+                        return abort_step_msg(h, rc, fmt("operand %d: the weight table could not "
+                                                         "be patched", opd));
+                }
+                return RAD_OK;
+            };
+            if (u.full) {
+                for (int64_t e = 0; e < u.n; ++e) RAD_TRY(one(e));
+            } else {
+                for (int32_t e : u.pend) RAD_TRY(one(e));
+            }
+            u.full = false;
+            u.pend.clear();
+        } while (at != self);
+        const int rc = flush();
         if (rc < 0)
             return abort_step_msg(h, rc,
                                   fmt("operand %d: the weight table could not be patched", operand));
     }
-    t.full = false;
-    t.pend.clear();
     if (wt_time) {
         g_wtab_us += std::chrono::duration<double, std::micro>(
                          std::chrono::steady_clock::now() - t_wt0).count();
@@ -787,7 +848,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                       fmt("operand %d is a weight table and carries an offset or "
                                           "a column slice; neither has a meaning for a table -- "
                                           "slice the entries at declare instead", i));
-            const int rc = resolve_weight_table(h, i, (rad_weight)w0, cnt, &tt);
+            const int rc = resolve_weight_table(h, i, (rad_weight)w0, cnt, &tt, opd, n_opd);
             if (rc < 0) return rc;
             break;
         }

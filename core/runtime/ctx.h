@@ -367,6 +367,8 @@ public:
     void        dump_profile() const;      /* spec §16, opt-in, with its caveat printed */
     const char* step_error() const { return step_fail_.c_str(); }
     int64_t     stream_waits() const { return n_stream_waits_; }
+    /* Weight-table patch dispatches (runtime/wtab.h) issued so far; tests read it. */
+    int64_t     table_patches() const { return n_table_patches_; }
     /* Lane 1 has work lane 0 has not joined (lane1_pending_). */
     bool        lane1_pending() const { return lane1_pending_; }
     /* Host synchronisations on the step path. Always zero unless per-op timing is on (spec §16);
@@ -496,6 +498,10 @@ private:
         std::vector<void*>   cur;     /* what the device array holds, entry for entry */
         std::vector<int32_t> pend;    /* entries a residency change named since the last issue */
         bool                 full = false;   /* every entry: the templates were rebound */
+        /* The next table of the same op, in a ring (itself when alone): an op's tables are
+         * patched together at the first of them its issue refreshes (table_refresh), while every
+         * issue of the op names them all (resolve_weight_table). */
+        int32_t              sib = -1;
     };
     /* Which tables hold a weight, as a linked list per weight: `wmemb_head_[w]` indexes `wmemb_`,
      * -1 means none. Two ops may share a run, so a weight can be in several tables. */
@@ -511,8 +517,9 @@ private:
      * anything is issued. */
     void sync_residency();
     /* Brings the table's device array up to date on the current stream: every entry on the first
-     * issue, afterwards the queued ones. */
+     * issue, afterwards the queued ones, together with those queued for the op's other tables. */
     int  table_refresh(rad_op h, int operand, WeightTable& t);
+    int64_t n_table_patches_ = 0;          /* wtab_patch dispatches, for table_patches() */
     /* ------------------------------------------------------------------ recorded passes
      *
      * A decode pass repeats step after step: same kernels, arguments and queues. The host work
@@ -663,7 +670,10 @@ private:
      * Returns RAD_OK, or aborts the step and returns its status. */
     int ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* slot_out);
     int bind_weight_tables();
-    int resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n, RadTensor* out);
+    /* `opd` and `n_opd` are the whole issue's operands: an op's tables are patched together only
+     * while each of its issues names every one of them. */
+    int resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n, RadTensor* out,
+                             const RadOperand* opd, int n_opd);
     int weight_table_tensor(rad_op h, int operand, const WeightTable& t, const RadTensor& e0,
                             RadTensor* out);
     void free_weight_tables();

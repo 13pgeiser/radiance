@@ -90,6 +90,7 @@ Mover::~Mover() {
         rad_stream_destroy(mover_);
     }
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
+    for (RadEvent e : qev_) if (e) rad_event_destroy(e);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
@@ -366,6 +367,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
      * and tell the host when a slot is free, and the host never reads the ordered bytes through
      * them. A copy out to host memory carries system scope on its own packets. */
     RAD_TRY(rad_event_create_local(&gate_));
+    for (RadEvent& e : qev_) RAD_TRY(rad_event_create_local(&e));
+    qnext_ = 0;
+    gate_dispatch_ = gate_waited_ = -1;
     /* A window's event is waited on by the HOST, before the window is read into again. */
     win_ev_.assign((size_t)n_windows_, nullptr);
     win_rec_.assign((size_t)n_windows_, 0);
@@ -470,6 +474,20 @@ int Mover::record_gate() {
     return RAD_OK;
 }
 
+/* A dispatch's moves each used to queue their own wait on the gate ahead of the one copy list
+ * (flush_moves), a barrier packet per move on the mover's queue that restated the first: the
+ * stream runs in order, so everything queued after the first wait, a move's copy or another
+ * sharer's, is behind it already, and every wait names the same record. A new gate record (the
+ * next dispatch) is waited on afresh. */
+int Mover::wait_gate() {
+    RAD_TRY(record_gate());
+    if (gate_waited_ == gate_dispatch_) return RAD_OK;
+    RAD_TRY(rad_event_wait(mover_, gate_));
+    gate_waited_ = gate_dispatch_;
+    ++n_gate_waits_;
+    return RAD_OK;
+}
+
 int Mover::begin_dispatch(int dispatch, HeatEngine* heat) {
     dispatch_ = dispatch;
     heat_ = heat;
@@ -569,7 +587,7 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
     }
     if (!src) return RAD_E_STATE;
 
-    RAD_TRY(rad_event_wait(mover_, gate_));
+    RAD_TRY(wait_gate());
     RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
     RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
 
@@ -1176,7 +1194,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
          * free even though zero-copy reads use the other direction: both directions share one
          * budget and a demotion costs about what a promotion does, the exchange rate heat.h's
          * min_gain is tuned against. */
-        if (rad_event_wait(mover_, gate_) < 0) { cp.pool.add_free(g); return false; }
+        if (wait_gate() < 0) { cp.pool.add_free(g); return false; }
         queue_move_copy((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(us.slab_slot), us.bytes,
                         rec);
         Move& m = moves_[(size_t)rec];
@@ -1486,7 +1504,7 @@ bool Mover::migrate(int32_t unit, HeatEngine* heat) {
         cp.slab.add_free(to);
         return false;
     }
-    if (rad_event_wait(mover_, gate_) < 0) {
+    if (wait_gate() < 0) {
         cp.slab.add_free(to);
         return false;
     }
@@ -1512,7 +1530,7 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     if (us.pool_slot < 0) return RAD_E_STATE;
     const void* src = (const char*)cp.pool_base + us.pool_slot * cp.stride;
     Move& m = moves_[(size_t)rec];
-    RAD_TRY(rad_event_wait(mover_, gate_));
+    RAD_TRY(wait_gate());
     queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
     m.kind = Move::Kind::Promote;
     m.slab_slot = slot;
@@ -1939,9 +1957,15 @@ int Mover::retire(HeatEngine* heat) {
     }
 
     /* Quarantine, as a separate pass. Kernels issued in earlier layers may still name the freed
-     * slot. Re-recording the move's event on the compute stream is the barrier: when it signals,
-     * every launch made before the publish has retired and the slot is safe to write. It must be
-     * downstream of the publish in stream order, so it is not folded into the loop above. */
+     * slot. An event recorded on the compute stream is the barrier: when it signals, every launch
+     * made before the publish has retired and the slot is safe to write. It must be downstream of
+     * the publish in stream order, so it is not folded into the loop above.
+     *
+     * One barrier serves every record this call published. Recorded one per record, they were
+     * adjacent barrier packets on the compute stream with nothing between them, so each signalled
+     * when the first did; at --tp 1, where the 64-move budget binds, up to 128 of them sat between
+     * one step's sampler and the next step's first layer. */
+    int q = -1;
     for (Move& m : moves_) {
         if (m.state != Move::State::Published) continue;
         if (!compute_) {
@@ -1949,16 +1973,29 @@ int Mover::retire(HeatEngine* heat) {
                     (int)m.unit);
             return RAD_E_STATE;
         }
-        RAD_TRY(rad_event_record(m.ev, compute_));
+        if (q < 0) {
+            q = qnext_;
+            RAD_TRY(rad_event_record(qev_[q], compute_));
+            qnext_ = (qnext_ + 1) % kQuarantine;
+            ++n_barriers_;
+        }
+        m.q = (int16_t)q;
         m.state = Move::State::Quarantine;
         ++stats_.quarantined;
     }
 
+    int8_t clear[kQuarantine];                  /* per barrier: -1 not asked yet, else signalled */
+    std::fill(clear, clear + kQuarantine, (int8_t)-1);
     for (Move& m : moves_) {
         if (m.state != Move::State::Quarantine) continue;
-        const int q = rad_event_query(m.ev);
-        if (q < 0) return RAD_E_DEVICE;
-        if (q == 0) continue;
+        if (m.q < 0 || m.q >= kQuarantine) return RAD_E_STATE;
+        int8_t& c = clear[m.q];
+        if (c < 0) {
+            const int r = rad_event_query(qev_[m.q]);
+            if (r < 0) return RAD_E_DEVICE;
+            c = r ? 1 : 0;
+        }
+        if (c == 0) continue;
 
         /* A Stage record never gets here: it is freed as soon as it lands. */
         ClassPools& cp = pools_[(size_t)unit_[(size_t)m.unit].klass];
