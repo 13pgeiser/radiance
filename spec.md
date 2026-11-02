@@ -1187,7 +1187,8 @@ It carries: token ids and positions; per-group slot mappings and block tables; s
 (`cu_seqlens`); query and context lengths with their host-side upper bounds; the speculative window
 layout (§10); encoder rows and M-RoPE positions (§11); checkpoint destinations (§7.3); the phase,
 which the run phase uses to index bucket tables (§2.2); the decode/prefill split; and each row's
-runtime LoRA adapter slot (`lora_slot`, null on a step with no adapter row).
+runtime LoRA adapter slot (`lora_slot`, null on a step with no adapter row, and on every draft
+pass).
 
 The split is `n_seq_decode` and `n_tok_decode`: the core orders every step so its decode rows come
 first, and those two say where they end. A block that treats the two kinds of row differently (a

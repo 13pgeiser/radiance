@@ -329,7 +329,10 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
     }
     if (n_refused) return RAD_E_UNSUPPORTED;
 
-    if (gen) P.lora_rused.assign(P.lora_pools.size() * (size_t)S, 0);
+    /* The ranks each pool takes in each slot, filled as slots load: a generator's narrow its pair,
+     * a text model's say only whether the slot's adapter targets the pool at all (R or 0), which
+     * the opt-in idle-pool skip reads (Ctx::set_lora_slots). */
+    P.lora_rused.assign(P.lora_pools.size() * (size_t)S, 0);
     if (d.sites_out) {
         std::vector<lora::Site> kept;
         for (size_t i = 0; i < sites.size(); ++i)

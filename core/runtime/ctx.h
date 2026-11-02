@@ -237,6 +237,11 @@ public:
     /* The runtime LoRA slot every row of the generator passes that follow runs with, -1 for none
      * (Ctx::issue_lora). Set by the pass loop before it releases the rank for a pass. */
     void set_gen_lora_slot(int32_t s) { gen_lora_slot_ = s; }
+    /* The runtime LoRA slots the next token step's rows name (BatchBuilder::lora_slots: bit s for
+     * slot s, 0 unknown), set by the engine before it releases the ranks. Read only under
+     * RADIANCE_LORA_SKIP_IDLE_POOLS=1 (lora_skip_), which issues no adapter op at a site whose
+     * pool none of those slots' adapters targets (Program::lora_rused). */
+    void set_lora_slots(uint64_t slots);
 
     /* ---------------------------------------------------------- run-phase queries */
     const RadBatch* batch()      const { return batch_; }
@@ -417,6 +422,14 @@ private:
     int  bind_ops();
     int  issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
     int32_t gen_lora_slot_ = -1;
+    /* RADIANCE_LORA_SKIP_IDLE_POOLS (opt-in): a site whose pool no slot of the step targets issues
+     * no adapter op. Its rows' y is then left exactly as the GEMM wrote it, where the zeroed pool's
+     * y + 0 turns a -0 into +0; whether that happens to a row depends on which other adapters
+     * share its step, so a request's bytes alone and in a mixed batch can differ in the sign of an
+     * exact zero (docs/OPS.md promises they do not), hence opt-in. `lora_pool_on_` is the step's
+     * pools, a bit each, folded into the pass key. */
+    bool                  lora_skip_ = false;
+    std::vector<uint64_t> lora_pool_on_;
     int  bind_routing();
     int  bind_profiling();
     int  check_domain(rad_op h, int domain) const;

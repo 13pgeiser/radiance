@@ -1102,6 +1102,45 @@ TEST(runtime_lora_base_rows_and_mixed_steps_are_exact) {
     CHECK(mixed_exact);
 }
 
+/* RADIANCE_LORA_SKIP_IDLE_POOLS=1 on a server whose pools reach every projection while the one
+ * adapter it serves targets q_proj and v_proj: every other pool is idle in every step, so the
+ * adapter ops at those sites are not issued. The chain under it runs on the real engine: the load
+ * says which pools the adapter fills (Engine::lora_load, Program::lora_rused), the builder names
+ * the slots a step's rows run (BatchBuilder::lora_slots), the engine hands them to every rank
+ * (Engine::prepare_release, Ctx::set_lora_slots), and the pass key follows the pools in use.
+ * Documents through the adapter and as the base, four to a step, come out with the numbers of the
+ * run that issues the idle ops: the zeroed pool adds only 0, so at most the sign of a zero differs. */
+TEST(runtime_lora_skipping_idle_pools_keeps_the_numbers) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_lora_skip");
+    const std::string narrow = d / "narrow";
+    REQUIRE(tiny::write_lora(narrow, w.qwen35, { "q_proj", "v_proj" }, 8, 16.0, 29, 0.25f));
+    std::string targets;
+    for (const std::string& t : kLoraTargets) targets += (targets.empty() ? "" : ",") + t;
+    const char* const note = "skip the pools none of its adapters targets";
+    auto record = [&](const char* name, const std::vector<std::string>& env, std::string* log) {
+        std::vector<std::string> a = { "--kld-record", d / name, "--kld-corpus", w.corpus_short,
+                                       "--max-num-batched-tokens", "512", "--max-num-seqs", "4",
+                                       "--lora", "nar=" + narrow, "--lora-target-modules", targets,
+                                       "--kld-lora", "nar", "--kld-lora-sources", "d1" };
+        const Ran r = radiance(w.qwen35, a, env);
+        if (r.status != 0) fprintf(stderr, "    %s exited %d:\n%s\n", name, r.status,
+                                   tail(r.log).c_str());
+        *log = r.log;
+        return r.status == 0;
+    };
+    std::string off_log, on_log;
+    REQUIRE(record("off", {}, &off_log));
+    REQUIRE(record("skip", { "RADIANCE_LORA_SKIP_IDLE_POOLS=1" }, &on_log));
+    CHECK(!has(off_log, note));
+    CHECK(has(on_log, note));
+    std::string why;
+    const bool same = same_recording(d / "off", d / "skip", &why);
+    if (!same) fprintf(stderr, "    skipping idle pools: %s\n", why.c_str());
+    CHECK(same);
+}
+
 /* What would serve an adapter that cannot land, or one no request could reach, is refused at
  * startup by name: a target module the trunk does not have (or has only as the vocabulary head),
  * and an adapter that has the served model's own name. */

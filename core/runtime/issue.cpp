@@ -444,6 +444,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (gen ? gen_lora_slot_ < 0 : (!batch_->lora_slot || batch_->draft_pass != 0)) return RAD_OK;
     const OpPlan& p = plans_[h];
     const LoraIssueSite& s = program_->lora_sites[(size_t)p.lora_site];
+    /* Opt-in (lora_skip_): no adapter of the step targets this site's pool, so the pair would add
+     * a zeroed pool's 0 to every adapter row. */
+    if (!gen && lora_skip_ && s.pool >= 0 && (size_t)s.pool / 64 < lora_pool_on_.size() &&
+        !((lora_pool_on_[(size_t)s.pool / 64] >> (s.pool % 64)) & 1u))
+        return RAD_OK;
     if (n == RAD_N_BATCH) n = batch_->n_tok;
     if (n <= 0) return RAD_OK;
     /* The adapter ops run in the gemm's domain and read the pools, which are device buffers: on a

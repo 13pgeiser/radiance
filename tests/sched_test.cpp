@@ -3715,6 +3715,90 @@ TEST(the_step_batch_carries_each_rows_adapter_slot) {
     for (int64_t i = 1; i < 65; ++i) CHECK_EQ(b->lora_slot[i], -1);   /* the base prefill */
 }
 
+/* The slots a step's rows name (Scheduler::step_lora_slots: bit s for slot s), which the engine
+ * hands every rank for the opt-in idle-pool skip (Ctx::set_lora_slots). Base rows name none, and
+ * 0 leaves every pool on; each adapter in a mixed step sets its own bit once, whatever its row
+ * count; a slot past bit 63 stands for itself and every other, so every bit; a batch the
+ * scheduler did not build is no step of any adapter. */
+TEST(a_step_names_the_adapter_slots_its_rows_run) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.lora.max_loras = 70;
+    CHECK_OK(f.start());
+    auto with_slot = [&](int n_prompt, int slot) {
+        auto r = f.request(n_prompt, 64);
+        r->lora_slot = slot;
+        r->lora_uid = 100 + (uint64_t)slot;
+        return f.add(std::move(r));
+    };
+
+    f.submit(16, 64);                                      /* a base request */
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK(b->lora_slot == nullptr);
+    CHECK_EQ(f.sch.step_lora_slots(b), (uint64_t)0);
+    f.commit_plain();
+
+    /* The base request decodes beside two adapters' prefills. */
+    REQUIRE(with_slot(24, 1) != 0);
+    REQUIRE(with_slot(24, 3) != 0);
+    b = f.sch.step();
+    REQUIRE(b != nullptr);
+    REQUIRE(b->lora_slot != nullptr);
+    CHECK_EQ(f.sch.step_lora_slots(b), ((uint64_t)1 << 1) | ((uint64_t)1 << 3));
+    f.commit_plain();
+
+    /* The next step has the others decoding and a slot-65 prefill: every bit. */
+    REQUIRE(with_slot(20, 65) != 0);
+    b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.step_lora_slots(b), ~(uint64_t)0);
+
+    RadBatch other{};
+    CHECK_EQ(f.sch.step_lora_slots(&other), (uint64_t)0);
+    CHECK_EQ(f.sch.step_lora_slots(nullptr), (uint64_t)0);
+}
+
+/* A draft pass carries no slot array, adapter rows or not: the core issues no adapter op on one
+ * (the trunk verifies its proposals with the adapter), and the array would only make the same
+ * drafter pass a second pass key (Ctx::pass_key reads the pointer) on steps with an adapter row. */
+TEST(a_draft_pass_carries_no_adapter_slot) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = 4;
+    f.cfg.lora.max_loras = 2;
+    CHECK_OK(f.start());
+
+    auto r = f.request(160, 64);
+    r->lora_slot = 1;
+    r->lora_uid = 7;
+    const uint64_t a = f.add(std::move(r));
+    REQUIRE(a != 0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    REQUIRE(b->lora_slot != nullptr);                        /* the trunk runs the adapter */
+    for (int64_t i = 0; i < b->n_tok; ++i) CHECK_EQ(b->lora_slot[i], 1);
+    CHECK_EQ(f.sch.step_lora_slots(b), (uint64_t)1 << 1);
+
+    int rounds = 4;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
+    const RadBatch* hb = f.sch.serial_batch(0, 1);
+    REQUIRE(hb != nullptr);
+    CHECK(hb->draft_pass < 0);
+    CHECK(hb->lora_slot == nullptr);
+    CHECK_EQ(f.sch.step_lora_slots(hb), (uint64_t)0);        /* and names no slot */
+    const RadBatch* r2 = f.sch.serial_batch(2, 1);
+    REQUIRE(r2 != nullptr);
+    CHECK(r2->lora_slot == nullptr);
+    CHECK_EQ(f.sch.step_lora_slots(r2), (uint64_t)0);
+    f.sch.serial_end(2);
+}
+
 /* With no adapters served the field is null and the step slab is byte for byte what it was before
  * the field existed: the slot array is the only thing adapters add to it. */
 TEST(no_adapters_no_slot_array) {

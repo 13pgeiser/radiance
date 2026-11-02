@@ -144,6 +144,10 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    /* The runtime LoRA slots the rows of `b` (a batch build() returned that is still valid) name,
+     * bit s for slot s, every bit for a slot past 63; 0 for a batch with no adapter row, a draft
+     * pass, or another batch. What the adapter ops of the step can need (Ctx::set_lora_slots). */
+    uint64_t lora_slots(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -332,6 +336,7 @@ private:
         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
         bool                                      has_seqs = false;
+        uint64_t                                  lora_slots = 0;   /* see lora_slots() */
     };
 
     struct Derived {

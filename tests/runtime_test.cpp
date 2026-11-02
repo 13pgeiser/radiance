@@ -1191,6 +1191,103 @@ TEST(adapter_ops_follow_a_lora_site_only_on_a_step_with_an_adapter_row) {
     f.batch.gen = 0;
 }
 
+/* RADIANCE_LORA_SKIP_IDLE_POOLS: a site whose pool no adapter of the step targets issues no
+ * adapter op, and the pools that are on are part of the pass key. Off (the default) every site of
+ * a step with an adapter row issues the pair, whatever its pool holds. */
+TEST(the_idle_pool_skip_issues_no_adapter_op_at_a_pool_no_adapter_of_the_step_targets) {
+    for (int on = 0; on < 2; ++on) {
+        Fixture f;
+        const rad_weight w0 = f.add_weight("blk.0.w0", RAD_BF16, 8, 4, g_weight_bytes);
+        const rad_weight w1 = f.add_weight("blk.0.w1", RAD_BF16, 8, 4, g_weight_bytes);
+        const rad_buf x  = f.add_buffer("x", RAD_BF16, 16, 4, 0);
+        const rad_buf y  = f.add_buffer("y", RAD_BF16, 16, 8, 256);
+        rad_buf pa[2], pb[2], ps[2];
+        for (int p = 0; p < 2; ++p) {
+            pa[p] = f.add_buffer(p ? "lora.a1" : "lora.a0", RAD_BF16, 2, 16, 1024 + 768 * p);
+            pb[p] = f.add_buffer(p ? "lora.b1" : "lora.b0", RAD_BF16, 2, 32, 1280 + 768 * p);
+            ps[p] = f.add_buffer(p ? "lora.s1" : "lora.s0", RAD_F32, 2, 8, 1536 + 768 * p);
+        }
+        const rad_buf t0 = f.add_buffer("lora.t0", RAD_F32, 16, 4, 3072);
+        const rad_buf t1 = f.add_buffer("lora.t1", RAD_F32, 16, 4, 3328);
+        const rad_op g0 = f.add_op("gemm_nt", "M", { 64 }, { k_gemm }, { "gemm" }, &g_gemm_schema, { w0 });
+        const rad_op g1 = f.add_op("gemm_nt", "M", { 64 }, { k_gemm }, { "gemm" }, &g_gemm_schema, { w1 });
+        for (int p = 0; p < 2; ++p) {
+            const rad_op g = p ? g1 : g0;
+            const rad_op sh = f.add_op("lora_shrink", "M", { 64 }, { k_shrink }, { "shrink" }, nullptr, {});
+            const rad_op ex = f.add_op("lora_expand", "M", { 64 }, { k_expand }, { "expand" }, nullptr, {});
+            f.P.ops[g].lora_site = p;
+            f.P.ops[sh].anchor = (int32_t)g;
+            f.P.ops[ex].anchor = (int32_t)g;
+            rad::LoraIssueSite site;
+            site.gemm = g; site.shrink = sh; site.expand = ex;
+            site.opd_a = 0; site.opd_y = 2;
+            site.a_dtype = RAD_BF16; site.y_dtype = RAD_BF16;
+            site.pool = p; site.t = 0;
+            site.R = 4; site.K = 4; site.N = 8;
+            f.P.lora_sites.push_back(site);
+            rad::LoraPool pool;
+            pool.weight = p ? "blk.0.w1" : "blk.0.w0";
+            pool.a = pa[p]; pool.b = pb[p]; pool.scale = ps[p];
+            pool.R = 4; pool.K = 4; pool.N = 8; pool.S = 2;
+            f.P.lora_pools.push_back(pool);
+        }
+        rad::LoraScratch scr;
+        scr.R = 4;
+        scr.lane[0] = t0; scr.lane[1] = t1;
+        f.P.lora_t.push_back(scr);
+        /* Slot 0's adapter targets pool 0 only, slot 1's pool 1 only: [p * S + s]. */
+        f.P.lora_rused = { 4, 0, 0, 4 };
+        if (on) setenv("RADIANCE_LORA_SKIP_IDLE_POOLS", "1", 1);
+        const int st = f.start();
+        unsetenv("RADIANCE_LORA_SKIP_IDLE_POOLS");
+        CHECK_OK(st);
+
+        auto body = [&](Ctx& c) {
+            RadOperand o0[3] = { RAD_B(x), RAD_W(w0), RAD_B(y) };
+            CHECK_OK(c.issue(g0, o0, 3, RAD_N_BATCH));
+            RadOperand o1[3] = { RAD_B(x), RAD_W(w1), RAD_B(y) };
+            CHECK_OK(c.issue(g1, o1, 3, RAD_N_BATCH));
+        };
+        auto names = [] {
+            std::string s;
+            for (const Rec& r : g_rec) s += std::string(s.empty() ? "" : " ") + r.kernel;
+            return s;
+        };
+        int32_t slots0[4] = { 0, -1, 0, -1 };
+        f.batch.lora_slot = slots0;
+        f.batch.phase = RAD_PHASE_DECODE;
+        f.ctx.set_lora_slots(1ull << 0);
+        g_rec.clear();
+        CHECK_OK(f.step(4, 0, body));
+        CHECK_EQ(names(), std::string(on ? "gemm shrink expand gemm"
+                                         : "gemm shrink expand gemm shrink expand"));
+        /* Both adapters in the step: both pools. */
+        int32_t slots01[4] = { 0, -1, 1, -1 };
+        f.batch.lora_slot = slots01;
+        f.ctx.set_lora_slots((1ull << 0) | (1ull << 1));
+        g_rec.clear();
+        CHECK_OK(f.step(4, 1, body));
+        CHECK_EQ(names(), std::string("gemm shrink expand gemm shrink expand"));
+        /* Slot 1 alone: pool 1 only, a pass of its own key. */
+        int32_t slots1[4] = { 1, -1, 1, -1 };
+        f.batch.lora_slot = slots1;
+        f.ctx.set_lora_slots(1ull << 0);
+        const uint64_t ka = f.ctx.pass_key(&f.batch);
+        f.ctx.set_lora_slots(1ull << 1);
+        CHECK_EQ(f.ctx.pass_key(&f.batch) != ka, on == 1);
+        g_rec.clear();
+        CHECK_OK(f.step(4, 2, body));
+        CHECK_EQ(names(), std::string(on ? "gemm gemm shrink expand"
+                                         : "gemm shrink expand gemm shrink expand"));
+        /* Slots not named (a batch the scheduler did not build): every pool. */
+        f.ctx.set_lora_slots(0);
+        g_rec.clear();
+        CHECK_OK(f.step(4, 3, body));
+        CHECK_EQ(names(), std::string("gemm shrink expand gemm shrink expand"));
+        f.batch.lora_slot = nullptr;
+    }
+}
+
 /* Site is a property of the weights (spec §5.1). A domain with no kernel in some band is refused,
  * naming the op and band: the planner was told at declare which sites are unavailable, so asking
  * anyway is a planner bug. */

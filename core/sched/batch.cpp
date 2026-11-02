@@ -990,6 +990,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     Out& o = out_[out_next_];
     o.has_seqs = true;
     o.seqs.clear();
+    o.lora_slots = 0;
     for (const StepEntry& e : plan.e) o.seqs.push_back(e.seq);
 
     const int64_t n_tok = plan.n_tok;
@@ -1004,6 +1005,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int32_t rope_mixed = 0;
     int64_t n_mm = 0;
     bool lora_rows = false;
+    uint64_t lora_slots = 0;   /* the slots the rows name (Out::lora_slots) */
     int32_t cvec_rows = 0;
     int64_t n_pw = 0;
     if (pw_cap_) s.h_pwcu[0] = 0;
@@ -1057,11 +1059,17 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             }
         }
         /* Every row of a sequence runs with its request's adapter (RadBatch::lora_slot), fixed at
-         * admission; a placeholder row with no request is a base row. */
-        if (lora_on_) {
+         * admission; a placeholder row with no request is a base row. A draft pass carries none:
+         * the core issues no adapter op on one (Ctx::issue_lora) and no plugin reads the field, so
+         * a slot array there would only give the same drafter pass a second recording key
+         * (Ctx::pass_key reads the pointer) whenever an adapter request shares its step. */
+        if (lora_on_ && plan.draft_pass == 0) {
             const int32_t ls = e.req ? e.req->lora_slot : -1;
             for (int32_t j = 0; j < e.n_tokens; ++j) s.h_lora[k + j] = ls;
-            if (ls >= 0 && e.n_tokens > 0) lora_rows = true;
+            if (ls >= 0 && e.n_tokens > 0) {
+                lora_rows = true;
+                lora_slots |= ls < 64 ? 1ull << ls : ~0ull;
+            }
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector). */
         if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) cvec_rows = 1;
@@ -1264,6 +1272,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         score_only = scored == n_out;
     }
 
+    o.lora_slots = lora_rows ? lora_slots : 0;
+
     /* ---------------------------------------------------------- the batch, one per rank */
     for (size_t r = 0; r < ranks_.size(); ++r) {
         void* const base = s.dev[r];
@@ -1305,8 +1315,8 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.n_mm_rows = n_mm;
         B.mm_rows = n_mm ? on_rank(base, b0, s.d_mmrow) : nullptr;
         B.mm_embd = n_mm ? mm_dev_[r] : nullptr;
-        /* Null on a step with no adapter row: the core then issues no adapter op, and the step
-         * runs the same pass as an engine serving no adapters. */
+        /* Null on a step with no adapter row, and on every draft pass: the core then issues no
+         * adapter op, and the step runs the same pass as an engine serving no adapters. */
         B.lora_slot = lora_rows ? on_rank(base, b0, s.d_lora) : nullptr;
         B.control_vector = cvec_rows;
         B.n_plugin_words = n_pw;
@@ -1356,6 +1366,14 @@ const std::vector<uint64_t>* BatchBuilder::step_seqs(const RadBatch* b) const {
         for (const RadBatch& rb : o.batch)
             if (&rb == b) return o.has_seqs ? &o.seqs : nullptr;
     return nullptr;
+}
+
+uint64_t BatchBuilder::lora_slots(const RadBatch* b) const {
+    if (!b) return 0;
+    for (const Out& o : out_)
+        for (const RadBatch& rb : o.batch)
+            if (&rb == b) return o.lora_slots;
+    return 0;
 }
 
 const RadBatch* BatchBuilder::batch_for(int rank) const {
@@ -1614,6 +1632,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     /* An encoder pass runs no sequence's KV. */
     o.has_seqs = false;
     o.seqs.clear();
+    o.lora_slots = 0;
     for (size_t r = 0; r < ranks_.size(); ++r) encoder_batch(o, r, step, enc, &st);
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;
@@ -1628,6 +1647,7 @@ const RadBatch* BatchBuilder::build_encoder_dp(const std::vector<std::vector<Enc
     Out& o = out_[out_next_];
     o.has_seqs = false;
     o.seqs.clear();
+    o.lora_slots = 0;
     for (size_t r = 0; r < ranks_.size(); ++r) {
         if (r >= passes.size() || passes[r].empty()) {
             encoder_batch(o, r, step + (int)r, enc, nullptr);

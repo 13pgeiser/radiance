@@ -523,6 +523,10 @@ int Engine::prepare_release(const RadBatch* b) {
      * parked, so no allocation races the read. */
     kvstream_step_runs(ranks_[0]->kv, b, sched_.step_seqs(b), &stage_runs_);
     for (auto& rk : ranks_) kvstream_bound_live(&rk->ctx, stage_runs_);
+    /* The adapter slots the step's rows name, for the opt-in idle-pool skip (Ctx::set_lora_slots);
+     * 0, every pool, for a batch that is not the scheduler's. */
+    const uint64_t lora_slots = sched_.step_lora_slots(b);
+    for (auto& rk : ranks_) rk->ctx.set_lora_slots(lora_slots);
     return RAD_OK;
 }
 

@@ -244,6 +244,16 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     }
 
     RAD_TRY(lora_copy(slot, packed, err));
+    /* Which pools the adapter targets, before a request can name the slot (the publish); the
+     * slot's previous adapter left its own there. */
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Program& P = ranks_[ri]->program;
+        const size_t S = (size_t)cfg_.lora.slots();
+        for (size_t p = 0; p < P.lora_pools.size() && p < packed[ri].size(); ++p)
+            if (p * S + (size_t)slot < P.lora_rused.size())
+                P.lora_rused[p * S + (size_t)slot] =
+                    packed[ri][p].empty ? 0 : (int32_t)P.lora_pools[p].R;
+    }
 
     lora_table_.publish(slot, name, dir);
     const lora::AdapterInfo& a = infos[0];

@@ -1937,6 +1937,12 @@ below.
 - `/v1/models` lists each adapter as its own model, `parent` naming the base.
 - The prefix cache keys every block on the adapter, so KV is never shared across adapters, and a
   reload under the same name starts cold.
+- `RADIANCE_LORA_SKIP_IDLE_POOLS=1` (opt-in): a step runs no adapter op at a targeted GEMM that
+  none of its adapters targets (a step of `q_proj,v_proj` adapters on a server that also serves
+  one for every projection), saving two launches a GEMM there. Off, such a GEMM adds the slot's
+  zeroed pool, which turns an exact -0 in its output into +0; on, that depends on which adapters
+  share the step, so a request's bytes alone and in a mixed batch can differ in the sign of an
+  exact zero.
 
 Refused at startup or load, by name: DoRA, embedding or `lm_head` LoRA, `modules_to_save`, trained
 biases, PEFT's `layer_replication`, QA-LoRA and activated LoRA, a module the base does not have, and
@@ -4179,6 +4185,7 @@ TranslateGemma 18.3 ms a step, against 19.8-20.5.
 | `RADIANCE_PROFILE_EVERY` | with `--profile-ops`, dump the per-op table every N steps (default 32) |
 | `RADIANCE_AQL_STAMP`, `RADIANCE_AQL_STAMP_OUT` | `N`: time every dispatch of one recorded pass in N on card 0, each with a completion signal of its own, without changing its barriers or chains (`--profile-ops` plays no recorded pass). One CSV line a dispatch (pass, record, queue, kernel, ordered, chained, start and end in ns) goes to `RADIANCE_AQL_STAMP_OUT` (default `/tmp/radiance-stamps-<pid>.csv`); `scripts/stampgaps.py` summarises it per kind of pass. AQL backend only |
 | `RADIANCE_LOG_STEPS` | log one line per step: its phase, sequences, and each one's token count and context (§4.5) |
+| `RADIANCE_LORA_SKIP_IDLE_POOLS` | `1`: a step issues no runtime LoRA ops at a targeted GEMM whose pool none of the adapters its rows name targets (§4.9.1), and the pools in use are part of a recorded pass's key. Off by default, since it changes bytes: an exact -0 in such a GEMM's output stays -0 instead of becoming +0 through the zeroed pool, for the rows of the steps whose adapters leave the pool idle |
 
 Engine development has its own instruments: `RADIANCE_DEBUG_*` (residual probes, routing and issue
 dumps), `RADIANCE_OP_ORACLE*` (named ops checked against `libref` on the operands the model issued;

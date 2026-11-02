@@ -397,7 +397,9 @@ public:
     rad_buf                    lora_rows = 0;
     int64_t                    lora_rows_n = 0;
     /* A generator's slots pack each combination's ranks from j = 0: the ranks pool p takes in
-     * slot s at [p * S + s], 0 for a pool the combination does not reach (no adapter op runs). */
+     * slot s at [p * S + s], 0 for a pool the combination does not reach (no adapter op runs). A
+     * text model's slots are not packed; there the entry is R or 0, whether the slot's adapter
+     * targets the pool, for the opt-in idle-pool skip (Ctx::set_lora_slots). */
     std::vector<int32_t>       lora_rused;
 
     /* The declared draft head (rad_declare_drafter). `kind == RAD_DRAFT_NONE` when none, the

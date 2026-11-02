@@ -103,6 +103,28 @@ void Ctx::shutdown() {
 
 int Ctx::bind_thread() { return rad_dev_set(device_); }
 
+/* A pool is on when any named slot's adapter targets it (Program::lora_rused), or when nothing
+ * says it does not: no slots named, a slot past 63, a table not filled. Runs between steps, with
+ * this rank parked. */
+void Ctx::set_lora_slots(uint64_t slots) {
+    if (!lora_skip_) return;
+    const Program& P = *program_;
+    const bool all = slots == 0 || slots == ~0ull;
+    for (uint64_t& w : lora_pool_on_) w = all ? ~0ull : 0;
+    if (all) return;
+    for (size_t p = 0; p < P.lora_pools.size(); ++p) {
+        const int64_t S = P.lora_pools[p].S;
+        for (uint64_t m = slots; m; m &= m - 1) {
+            const int s = __builtin_ctzll(m);
+            const size_t i = p * (size_t)(S > 0 ? S : 0) + (size_t)s;
+            if (s >= S || i >= P.lora_rused.size() || P.lora_rused[i] > 0) {
+                lora_pool_on_[p / 64] |= 1ull << (p % 64);
+                break;
+            }
+        }
+    }
+}
+
 /* ================================================================== prepare */
 
 int Ctx::prepare() {
@@ -124,6 +146,16 @@ int Ctx::prepare() {
     tape_on_ = record_passes_ && tape_supported() && !profiling_ && !oracle_ && !taps;
     if (taps && record_passes_ && tape_supported() && rank_ == 0)
         RAD_INFO("recorded passes: off, the program accumulates calibration Grams (gram_accum)");
+    /* RADIANCE_LORA_SKIP_IDLE_POOLS (see lora_skip_ in ctx.h), read per Ctx rather than once a
+     * process so that a test can ask for it. Every pool is on until the engine names the slots. */
+    {
+        const char* v = std::getenv("RADIANCE_LORA_SKIP_IDLE_POOLS");
+        lora_skip_ = v && *v && std::strcmp(v, "0") != 0 && !program_->lora_sites.empty();
+        lora_pool_on_.assign((program_->lora_pools.size() + 63) / 64, ~0ull);
+        if (lora_skip_ && rank_ == 0)
+            RAD_INFO("lora: a step's adapter ops skip the pools none of its adapters targets "
+                     "(RADIANCE_LORA_SKIP_IDLE_POOLS)");
+    }
     return RAD_OK;
 }
 
@@ -977,8 +1009,11 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     ptr(b->out_ids);    ptr(b->q_lens);     ptr(b->ctx_lens);      ptr(b->num_accepted);
     ptr(b->spec_parent); ptr(b->checkpoint_tok); ptr(b->checkpoint_slot); ptr(b->draft_out_ids);
     /* Null on a step with no adapter row, which then issues no adapter op (Ctx::issue_lora): the
-     * two are different passes. The slots themselves are read on the card. */
+     * two are different passes. The slots themselves are read on the card. Skipping idle pools
+     * (lora_skip_), the pools the step's adapters target decide which sites issue the pair. */
     ptr(b->lora_slot);
+    if (b->lora_slot && lora_skip_)
+        for (uint64_t w : lora_pool_on_) mix(w);
     /* Zero issues no projection op (RadBatch::control_vector). */
     mix((uint64_t)b->control_vector);
     for (int g = 0; g < b->n_kv_groups; ++g) {
