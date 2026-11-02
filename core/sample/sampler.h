@@ -218,6 +218,8 @@ public:
      * logprobs; RAD_E_INVAL with `out->token` = -1 when the numbers are not finite (no finite
      * logit in the row, or none for the token). */
     int logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const;
+    /* Candidate columns the last logprobs readback copied per row (rank 0). */
+    int64_t logprobs_columns() const { return lp_cols_; }
     /* Whether `sample_logprobs` resolved; what the server advertises as logprobs support. */
     bool has_logprobs() const { return op_logprobs_ != RAD_NULL_HANDLE; }
     const SamplerConfig& config() const { return cfg_; }
@@ -257,6 +259,7 @@ public:
     }
     /* What `run` issues and uploads beside the rows, for checking a build without a device. */
     bool staged_any_whitelist() const { return any_ngram_wl_; }
+    bool staged_any_logprobs() const { return any_lp_; }
     /* Staged row `row`'s bound coupled state, as `run` uploads it: all-zero where the row carries
      * none (bonus row, greedy row, uncoupled step). Lets a build be checked without a device. */
     const RadMtpCoupleState& staged_couple(int64_t row) const { return couple_stage_[row]; }
@@ -410,6 +413,10 @@ private:
     /* Whether any banned row this step whitelists a column of this rank's shard; only then is
      * the exemption plane uploaded and passed to sample_ngram_ban. */
     bool    any_ngram_wl_ = false;
+    /* Whether any row this step asks for logprobs, so every rank issues the summary and, under a
+     * split vocabulary, its all-gather; only rank 0 keeps the rows' LpRows. Cleared by
+     * build_greedy. */
+    bool    any_lp_     = false;
 
     /* The whole-vocabulary mask the grammar fills, from which this rank's shard is cut, and the
      * last one staged, which a new mask is compared with before it takes a plane row. Used only
@@ -439,24 +446,37 @@ private:
      * libr4d's all-gather of a split vocabulary requires. The extra pair is never reported. */
     static constexpr int kLpK = RAD_MAX_LOGPROBS + 1;
     static int64_t lp_width() { return 2 + 2 * (int64_t)kLpK; }
-    /* What raw_logit needs to undo a RAD_SP_LOGPROBS row's chain, saved by build_step: the
-     * staged row, the temperature the candidate value carries, the history window and the DRY
-     * breakers. Copied, because the next step rebuilds the staging. */
+    /* What raw_logit needs to undo a RAD_SP_LOGPROBS row's chain, saved by build_step on rank 0
+     * (the only rank logprobs_for reads): the staged row, the temperature the candidate value
+     * carries, the history window and the DRY breakers. Copied, because the next step rebuilds
+     * the staging; the first n_lp_ entries are this step's, and the rest keep their history's
+     * storage, so a steady step allocates nothing. */
     struct LpRow {
         int64_t            row = -1;
         int32_t            n_top = 0;
         float              temp = 1.0f;          /* the candidate value is l / temp */
         DeviceSampleParams p{};
         std::vector<int32_t> hist;               /* the staged history row, [0, hist_len) */
-        const DryBreakers* dry = nullptr;        /* lives in seqs_ for the request's lifetime */
+        /* The request's SeqState holds it, and drain_completed, which drops that, runs only after
+         * the step's collect has read the row. */
+        const DryBreakers* dry = nullptr;
     };
-    std::vector<LpRow> lp_rows_;
+    std::vector<LpRow>   lp_rows_;
+    size_t               n_lp_ = 0;
+    /* lp_rows_ index of each staged row, -1 for a row not staged for logprobs; logprobs_for's
+     * lookup, which ran over every LpRow per emitted token. */
+    std::vector<int32_t> lp_index_;
     /* Rank 0's copies, written behind the pick: the summaries ([rows, W * lp_width()], W ranks
      * side by side) and the candidate planes the pick drew from. */
     float*   lp_host_    = nullptr;
     int32_t* lp_ci_host_ = nullptr;
     float*   lp_cv_host_ = nullptr;
     int64_t  lp_lo_ = 0, lp_hi_ = 0;             /* the rows copied, [lo, hi) */
+    /* Candidate columns copied per row, from 0: the widest logprobs row's top_k (the pick draws a
+     * row's token from its first top_k candidates; every cut after top-k only removes), the whole
+     * width for top_k 0 or a coupled verify. */
+    int64_t  lp_cols_ = 0;
+    int64_t  lp_k_    = 0;                       /* that width, as the last build_step staged it */
     /* A token's raw logit from the value the pick drew it at: temperature, DRY and the penalties
      * undone in reverse order. */
     float raw_logit(const LpRow& L, int32_t token, float v) const;

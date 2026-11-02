@@ -400,6 +400,7 @@ int Sampler::stage_alloc() {
     const int64_t rows = rows_for(cfg_);
     /* At most one entry per request; reserved here so a coupled step never allocates. */
     couple_build_.seqs.reserve((size_t)cfg_.max_seqs);
+    lp_index_.assign((size_t)rows, -1);
 
     /* Pinned: uploaded every step, and a pageable source turns the async copy into a staged one
      * with a host bounce (spec §8). */
@@ -730,8 +731,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_ngram_ = false;
     any_ngram_wl_ = false;
     any_couple_ = false;
+    any_lp_ = false;
     cur_stage_ = params_stage_;
-    lp_rows_.clear();
+    n_lp_ = 0;
+    lp_k_ = 0;
     /* The evidence snapshot this build owns; build_greedy never touches it. */
     couple_build_.step = step;
     couple_build_.rows = 0;
@@ -880,6 +883,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             const int64_t row = n_seq_++;
+            lp_index_[(size_t)row] = -1;
             /* Row k verifies draft k against the state its round left. A row with no bound state
              * (the bonus row, a greedy row, an uncoupled step) gets a zeroed one, and the verify
              * leaves the pick's token alone. */
@@ -1086,20 +1090,25 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 prev_full = false;
 
             if (want_lp) {
+                any_lp_ = true;
+                /* The pick draws from the row's first top_k candidates (every cut after top-k
+                 * only removes), so the readback needs no more columns than the widest. */
+                lp_k_ = std::max<int64_t>(lp_k_, p.top_k > 0 ? p.top_k : cfg_.max_candidates);
+            }
+            if (want_lp && cfg_.rank == 0) {
                 /* Temperature the candidate value carries: early and late, each counted only
                  * where its kernel applies it (temp > 0 and not 1). */
                 auto t_of = [](float t) { return t > 0.0f && t != 1.0f ? t : 1.0f; };
-                LpRow L;
+                if (n_lp_ == lp_rows_.size()) lp_rows_.emplace_back();
+                lp_index_[(size_t)row] = (int32_t)n_lp_;
+                LpRow& L = lp_rows_[n_lp_++];
                 L.row   = row;
                 L.n_top = sp.n_probs;
                 L.temp  = t_of(p.temp) * t_of(late_stage_[row].temp);
                 L.p     = p;
-                if (p.hist_len > 0) {
-                    const int32_t* h = hist_stage_ + row * cfg_.max_hist;
-                    L.hist.assign(h, h + p.hist_len);
-                }
+                const int32_t* h = hist_stage_ + row * cfg_.max_hist;
+                L.hist.assign(h, h + std::max<int32_t>(p.hist_len, 0));
                 L.dry = brk;
-                lp_rows_.push_back(std::move(L));
             }
         }
 
@@ -1170,6 +1179,7 @@ int Sampler::build_greedy(int64_t n) {
     any_ngram_ = false;
     any_ngram_wl_ = false;
     any_couple_ = false;
+    any_lp_ = false;
     cur_stage_ = greedy_stage_;
     /* Nothing a step's build staged is written here: a drafter's pass is built right after the
      * step's chain was issued, whose uploads read the pinned staging only when the stream reaches
@@ -1294,8 +1304,9 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
 
     /* The logprobs summary reads the raw logits, before any stage writes them in place. Only for
      * a build_step build with logprobs rows: a draft pass must not overwrite the summary rank 0
-     * is about to copy back. */
-    const bool lp = !lp_rows_.empty() && cur_stage_ == params_stage_ && op_logprobs_;
+     * is about to copy back. Every rank issues it, since under a split vocabulary its all-gather
+     * is a collective; only rank 0 keeps the rows (LpRow). */
+    const bool lp = any_lp_ && cur_stage_ == params_stage_ && op_logprobs_;
     const RadOperand o_lp = opd_rows(buf_lp_, n_seq_);
     if (lp) {
         RAD_TRY(issue(op_logprobs_, { o_logits, o_params, o_lp }));
@@ -1373,19 +1384,35 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
 
     /* Copy the logprobs rows to the host behind the pick, on rank 0 only (collect_step asks
      * it): the summary and the candidate planes, which logprobs_for reads when the summary lacks
-     * the token. Only rows from the first to the last that asked. */
-    if (lp && cfg_.rank == 0) {
-        lp_lo_ = lp_rows_.front().row;
-        lp_hi_ = lp_rows_.back().row + 1;
+     * the token. Only rows from the first to the last that asked, and of the candidate planes
+     * only the columns a pick drew from: the widest row's top_k (lp_k_), 160 B a row at top_k 40
+     * instead of the 4 KiB plane, the whole width for top_k 0 or a coupled verify (whose token
+     * need not be among the first top_k). Rounded up to four columns, so a row is whole 16-byte
+     * words and the pitched copy takes the blit's 16-byte path: the extra columns lie past every
+     * asking row's top_k, and logprobs_for, which scans from column 0, meets the drawn token
+     * first. */
+    if (lp && cfg_.rank == 0 && n_lp_ > 0) {
+        lp_lo_ = lp_rows_[0].row;
+        lp_hi_ = lp_rows_[n_lp_ - 1].row + 1;
         const int64_t w = lp_width() * (vocab_parallel() ? cfg_.world_size : 1);
         const int64_t nc = cfg_.max_candidates, n = lp_hi_ - lp_lo_;
+        lp_cols_ = any_couple_ ? nc : std::min((std::max<int64_t>(lp_k_, 1) + 3) & ~(int64_t)3, nc);
         const char* sp = (const char*)rad_buf_ptr(c, vocab_parallel() ? buf_lp_g_ : buf_lp_);
         const char* ci = (const char*)rad_buf_ptr(c, buf_cand_i_);
         const char* cv = (const char*)rad_buf_ptr(c, buf_cand_v_);
         if (!sp || !ci || !cv) return RAD_E_STATE;
         RAD_TRY(rad_memcpy_async(lp_host_ + lp_lo_ * w, sp + lp_lo_ * w * 4, n * w * 4, s));
-        RAD_TRY(rad_memcpy_async(lp_ci_host_ + lp_lo_ * nc, ci + lp_lo_ * nc * 4, n * nc * 4, s));
-        RAD_TRY(rad_memcpy_async(lp_cv_host_ + lp_lo_ * nc, cv + lp_lo_ * nc * 4, n * nc * 4, s));
+        if (lp_cols_ >= nc) {
+            RAD_TRY(rad_memcpy_async(lp_ci_host_ + lp_lo_ * nc, ci + lp_lo_ * nc * 4, n * nc * 4,
+                                     s));
+            RAD_TRY(rad_memcpy_async(lp_cv_host_ + lp_lo_ * nc, cv + lp_lo_ * nc * 4, n * nc * 4,
+                                     s));
+        } else {
+            RAD_TRY(rad_memcpy_2d_async(lp_ci_host_ + lp_lo_ * nc, nc * 4, ci + lp_lo_ * nc * 4,
+                                        nc * 4, lp_cols_ * 4, n, s));
+            RAD_TRY(rad_memcpy_2d_async(lp_cv_host_ + lp_lo_ * nc, nc * 4, cv + lp_lo_ * nc * 4,
+                                        nc * 4, lp_cols_ * 4, n, s));
+        }
     }
     return RAD_OK;
 }
@@ -1473,10 +1500,9 @@ int merge_logprob_rows(const float* st, int W, int k, double* log_z, int32_t* id
 
 int Sampler::logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const {
     if (!out || !lp_host_ || row < lp_lo_ || row >= lp_hi_) return RAD_E_STATE;
-    const LpRow* L = nullptr;
-    for (const LpRow& x : lp_rows_)
-        if (x.row == row) { L = &x; break; }
-    if (!L) return RAD_E_STATE;
+    const int32_t li = row < (int64_t)lp_index_.size() ? lp_index_[(size_t)row] : -1;
+    if (li < 0 || (size_t)li >= n_lp_ || lp_rows_[(size_t)li].row != row) return RAD_E_STATE;
+    const LpRow* L = &lp_rows_[(size_t)li];
 
     /* Merge every rank's shard summary. */
     const int W = vocab_parallel() ? cfg_.world_size : 1;
@@ -1506,10 +1532,11 @@ int Sampler::logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const 
     for (int j = 0; j < n && std::isnan(own); ++j)
         if (ids[j] == token) own = (double)vals[j];
     if (std::isnan(own)) {
+        /* Only the columns run copied; the rest of the host plane is an earlier step's. */
         const int64_t nc = cfg_.max_candidates;
         const int32_t* ci = lp_ci_host_ + row * nc;
         const float*   cv = lp_cv_host_ + row * nc;
-        for (int64_t c = 0; c < nc && std::isnan(own); ++c)
+        for (int64_t c = 0; c < lp_cols_ && std::isnan(own); ++c)
             if (ci[c] == token) own = (double)raw_logit(*L, token, cv[c]);
     }
     if (!std::isfinite(own)) {

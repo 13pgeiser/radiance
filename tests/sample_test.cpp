@@ -3978,4 +3978,78 @@ TEST(the_ngram_whitelist_is_cut_once_to_the_shard_its_ids_name) {
     }
 }
 
+/* Logprobs: the row's LpRow is found by index, only rank 0 keeps them, and the candidate planes
+ * come back at the widest asking row's top_k (the pick draws there), rounded up to whole 16-byte
+ * words (top_k 3 reads 4 of the 16 columns), so a token outside the summary still has its raw
+ * logprob. */
+TEST(logprobs_rows_read_back_only_the_columns_the_pick_drew_from) {
+    HostChain ch(32, 3, 0, nullptr, 16);
+    NEED_CHAIN(ch)
+    SamplingParams lp;
+    lp.top_k = 3;
+    lp.temp = 0.5f;
+    lp.n_probs = 1;
+    lp.pres_penalty = 4.0f;
+    SamplingParams plain;
+    std::vector<float> lg(3 * 32, 0.0f);
+    for (int r = 0; r < 3; ++r)
+        for (int t = 0; t < 32; ++t) lg[(size_t)(r * 32 + t)] = 5.0f - 0.1f * (float)t;
+    /* Tokens 0..23 are in the history and lose 4 to the presence penalty, so the pick draws from
+     * 24..26: outside the summary's 21 largest raw logits. */
+    std::vector<int32_t> hist;
+    for (int t = 0; t < 24; ++t) hist.push_back(t);
+    Request a = make_req(1, hist, lp), b = make_req(2, { 1 }, plain), c = make_req(3, hist, lp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a, &b, &c }, lg, &tok));
+    CHECK_EQ(ch.s.logprobs_columns(), (int64_t)4);
+    for (int row : { 0, 2 }) {
+        CHECK(tok[(size_t)row] >= 24 && tok[(size_t)row] <= 26);
+        TokenLogprobs out;
+        CHECK_OK(ch.s.logprobs_for(row, tok[(size_t)row], &out));
+        std::vector<float> raw(lg.begin() + row * 32, lg.begin() + (row + 1) * 32);
+        CHECK_NEAR(out.logprob, raw[(size_t)tok[(size_t)row]] - (float)log_sum_exp(raw), 1e-4);
+    }
+    TokenLogprobs none;
+    CHECK_EQ(ch.s.logprobs_for(1, tok[1], &none), RAD_E_STATE);
+}
+
+/* Every rank issues the logprobs summary of a step with a logprobs row, since under a split
+ * vocabulary its all-gather is a collective, but only rank 0, which reads them back, keeps the
+ * rows' LpRows: another rank's history copies were made for nothing. */
+TEST(only_rank_zero_keeps_the_logprobs_rows_every_rank_summarises) {
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+    RadModelMeta meta{};
+    meta.arch_id = "sampler_split";
+    meta.name = "sampler_split";
+    RadBuildCtx bc{};
+    bc.world_size = 2;
+    bc.max_seqs = 2;
+    bc.max_tok = 2;
+    bc.max_ctx = 64;
+    bc.scope = "";
+    Builder b(reg, meta, bc);
+    Sampler s;
+    SamplerConfig cfg;
+    cfg.n_vocab = 64;
+    cfg.n_vocab_local = 32;
+    cfg.max_seqs = 2;
+    cfg.world_size = 2;
+    cfg.rank = 1;
+    cfg.vocab_off = 32;
+    cfg.max_hist = 16;
+    cfg.max_candidates = 8;
+    CHECK_OK(s.declare(&b, cfg));
+    SamplingParams sp;
+    sp.n_probs = 2;
+    sp.pres_penalty = 1.0f;
+    Request a = make_req(1, { 3, 40 }, sp);
+    CHECK_OK(s.build_step({ &a }));
+    CHECK(s.staged_any_logprobs());
+    TokenLogprobs lp;
+    CHECK_EQ(s.logprobs_for(0, 3, &lp), RAD_E_STATE);
+    CHECK_OK(s.build_greedy(1));
+    CHECK(!s.staged_any_logprobs());
+}
+
 RAD_TEST_MAIN()
