@@ -3911,10 +3911,15 @@ int Engine::start() {
                                 },
                                 &r->ctx));
         if (r->fstager.enabled() && r->index == 0)
-            RAD_INFO("file stager: %zu routed layers hold experts read from the container; each "
-                     "pass reads a layer's (up to %s) into one of two VRAM buffers before its "
-                     "first expert op, so every step is paced by the drive",
-                     r->fstager.n_layers(), humanb(r->plan.file_layer_max).c_str());
+            RAD_INFO("file stager: it covers %zu routed layers (a pool-cached unit of one may "
+                     "be read from the container); each pass reads a layer's (up to %s) into one "
+                     "of two VRAM buffers before its first expert op, so every step is paced by the drive%s",
+                     r->fstager.n_layers(), humanb(r->plan.file_layer_max).c_str(),
+                     r->fstager.whole_rows() > 0
+                         ? fmt("; a pass of %lld tokens or more reads its layers whole, each "
+                               "while the card computes the one before",
+                               (long long)r->fstager.whole_rows()).c_str()
+                         : "");
         if (r->stager.enabled() && r->fstager.enabled()) {
             r->stagers.set(&r->stager, &r->fstager);
             r->ctx.set_stager(&r->stagers);

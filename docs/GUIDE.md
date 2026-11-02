@@ -873,13 +873,18 @@ cgroup of the engine that filled them.
 
 **`--weights-disk-tier`** serves a model larger than the card and the host pool together, with every
 step paced by the drive. A routed expert that fits neither lives only in the container. Before each
-routed layer's first expert op, on every pass, the engine reads all that layer's on-disk experts into
-one of two VRAM buffers (a router's picks are not known on the host, and a prefill chunk routes to
-nearly all of them). The buffers come out of the weight budget (the plan's `file buffers` line), and
-the reads go through four 32 MiB pinned windows out of `--host-pool-mib`, as long runs that skip
-resident experts. It is meant for running a checkpoint as shipped, to calibrate or compare against.
-The bf16 Qwen3.8-Flash-Next (335 GiB) runs on two cards at about 28 s a step, the same at one token as
-at 32K, so use large prefill steps:
+routed layer's first expert op, on every pass, the engine reads the layer's on-disk experts that its
+rows route to into one of two VRAM buffers: the layer's router has run by then, and its counts are
+copied back first (one wait on the card per routed layer), so an expert no row routes stays on the
+drive. A step whose rows route nearly every expert, 64 rows an expert on average (3277 tokens for
+Qwen3.8-Flash-Next's 512 experts at top-10), reads its layers whole instead, each one while the card
+computes the one before, with no wait on the card. The buffers come out of the weight budget (the
+plan's `file buffers` line), and the reads go through four 32 MiB pinned windows out of
+`--host-pool-mib`, as long runs that skip resident experts. Without `--deterministic` the host pool
+is also a cache of the drive: an expert read from it is kept in a free pool slot, and a full pool
+gives its coldest expert back to the drive for a warmer one. It is meant for running a checkpoint
+as shipped, to calibrate or compare against. The bf16 Qwen3.8-Flash-Next (335 GiB) runs on two
+cards at about 28 s a 32K-token step, so use large prefill steps:
 
 ```sh
 rad-convert /srv/models/Qwen/Qwen3.8-Flash-Next -o flashnext-bf16.rad --max-ctx 4096   # no recipe: bf16

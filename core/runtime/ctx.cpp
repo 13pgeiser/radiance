@@ -822,13 +822,30 @@ const int32_t* Ctx::route_counts_device(int layer, int64_t* n_expert) const {
     if (n_expert) *n_expert = 0;
     if (layer < 0 || (size_t)layer >= route_.size()) return nullptr;
     const RouteSlot& s = route_[(size_t)layer];
-    /* No step gate: route_report lands at the END of the block's passes (heat consumes it a
-     * step later), but the reported buffer is the block's own ecnt, whose CONTENT the router
-     * kernel rewrote this pass -- and the file stager's trigger runs after that router on the
-     * same stream, so a stream-ordered copy reads this pass's counts. The counts are indexed
-     * by the rank's local expert slot (the kernel subtracts expert_base), which is also what
-     * the mover's units carry. */
+    /* No step gate: route_report lands at the END of the block's passes, so at the file stager's
+     * trigger (the layer's first expert op) the pointer is the one the last pass reported. That
+     * is right only for a buffer whose address is the same in this pass: the block's own counts
+     * buffer, which its router rewrites every pass -- and the trigger runs after that router on
+     * the same stream, so a stream-ordered copy reads the counts of the rows about to run. The
+     * counts are indexed by the rank's local expert slot (the kernel subtracts expert_base),
+     * which is also what the mover's units carry. */
     if (!s.routing.expert_count || s.reported < 0) return nullptr;
+    /* A transient buffer is at another offset at another arena level, and liveness lets a
+     * later buffer share its bytes, since no declared op reads the counts (the report is a
+     * handoff, not an op): the bytes under the last pass's pointer may be anything. A whole read
+     * is slow but right; counts read there could name a routed expert zero and leave it
+     * unread. Every architecture here declares the counts RAD_BUF_PERSIST. */
+    const char* p = (const char*)s.routing.expert_count;
+    const char* base = (const char*)arena_.base();
+    if (base && program_ && p >= base + program_->arena_fixed_bytes && p < base + arena_.bytes()) {
+        if (!route_transient_noted_) {
+            route_transient_noted_ = true;
+            RAD_WARN("rank %d: layer %d reports its routing counts in a transient buffer, so the "
+                     "file stager reads its routed experts whole; declare the counts "
+                     "RAD_BUF_PERSIST", rank_, layer);
+        }
+        return nullptr;
+    }
     if (n_expert) *n_expert = s.routing.n_expert ? s.routing.n_expert : route_n_expert_;
     return s.routing.expert_count;
 }
