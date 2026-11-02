@@ -81,12 +81,70 @@ struct MMContentKey {
     int32_t  tok_begin = 0;    /* [begin, end) in prompt-token coordinates */
     int32_t  tok_end = 0;
     uint64_t hash = 0;
+    bool operator==(const MMContentKey& o) const {
+        return tok_begin == o.tok_begin && tok_end == o.tok_end && hash == o.hash;
+    }
 };
 
 /* The chained hash of one block. `parent` is the previous block's hash (a zeroed BlockHash for
  * block 0), `block_begin` is the block's first token position. */
 BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t n,
                            const MMContentKey* mm, int32_t n_mm, int64_t block_begin);
+
+/* Blocks chain_block_hash has hashed on the calling thread. A test's measure of a caller that
+ * should hash a chain once: the count is per thread, so it costs the hash nothing. */
+uint64_t chain_blocks_hashed();
+
+/* ------------------------------------------------------------------ a sequence and its chain */
+/* What the cache's walks read of a sequence: its tokens as up to two runs, prompt ++ output
+ * without a copy, and its chain, `hs[b]` the chained hash of whole blocks 0..b. `n_hs` covers at
+ * least every whole block the call reads (a lookup size() / block_size(), a restore or a hold one
+ * token fewer, a publish n_tokens / block_size()); a shorter chain is the caller's bug and the
+ * call treats it as a miss. The (tokens, media) overloads on PrefixCache hash the chain
+ * themselves; the scheduler's binding keeps it across a request's calls (PrefixChain). */
+struct ChainedSeq {
+    const int32_t*   a = nullptr;      /* the prompt */
+    int64_t          na = 0;
+    const int32_t*   b = nullptr;      /* what follows it, or nothing */
+    int64_t          nb = 0;
+    const BlockHash* hs = nullptr;
+    int64_t          n_hs = 0;
+    int64_t size() const { return na + nb; }
+    /* `n` tokens from `pos`: in place when they lie in one run, else copied into `scratch`. */
+    const int32_t* span(int64_t pos, int64_t n, int32_t* scratch) const;
+};
+
+/* A request's chain, kept across its cache calls (Request::prefix_chain). Without it every call
+ * hashed the sequence from token 0 -- two dependent mixes a token, about 0.7 ms at 200K tokens:
+ * the lookup, each restore planning pass, the hold of a refused admission, both ends of every
+ * checkpoint (a long prefill re-chained everything before each interval twice), and the publish,
+ * which also copied prompt ++ output to hash it. Here each block is hashed once and the chain
+ * grows with the sequence.
+ *
+ * It is valid for the inputs it was built from, which the binding checks on every call: the
+ * cache's block size, the media keys (adapter, control vector, pictures; media_keys) and the
+ * prompt's length. A copy of the Request does not inherit it (PrefixChainSlot). Tokens are not
+ * compared, so it relies on what the engine guarantees: the prompt is fixed once submitted and
+ * the output only grows. The one cut, the max_tokens backstop in the scheduler's commit, drops a
+ * tail, and every whole block before it keeps its hash.
+ *
+ * That guarantee carries correctness, not only hit rates. A lookup checks every block's tokens,
+ * but the publish files the sequence's blocks under the chain's keys and a checkpoint its state
+ * under one: a chain stale for its tokens would file KV and recurrent state under another
+ * prefix's keys, and a later lookup that matches the next block's tokens would adopt KV computed
+ * behind a different prefix. */
+struct PrefixChain {
+    int64_t                   block = 0;
+    int64_t                   n_prompt = 0;
+    std::vector<MMContentKey> mm;
+    std::vector<BlockHash>    hs;
+};
+
+/* Extends `c` over the whole blocks of `a ++ b` up to `n_blocks` (fewer when the sequence is
+ * shorter), hashing only the blocks it lacks. A chain longer than the sequence (a cut) is first
+ * cut back to the sequence's whole blocks. Returns how many blocks `c` covers now. */
+int64_t extend_chain(PrefixChain& c, const int32_t* a, int64_t na, const int32_t* b, int64_t nb,
+                     int64_t n_blocks);
 
 /* ------------------------------------------------------------------ the split lookup */
 struct CacheHit {
@@ -282,6 +340,10 @@ public:
                     const std::vector<MMContentKey>& mm,
                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
                     const HitCap* cap = nullptr, uint64_t session = 0) const;
+    /* The same over a sequence whose chain the caller keeps (ChainedSeq). One probe of the index
+     * a block: the walk keeps each entry it matched for the touch and the block lists. */
+    CacheHit lookup(const ChainedSeq& s, std::vector<std::vector<int32_t>>* blocks_out = nullptr,
+                    const HitCap* cap = nullptr, uint64_t session = 0) const;
 
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
@@ -290,6 +352,11 @@ public:
                const std::vector<MMContentKey>& mm,
                const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens,
+               const std::string& label = std::string());
+    /* The same over a sequence and its chain: `s` is prompt ++ output, of which the first
+     * `n_tokens` are published. */
+    int insert(uint64_t session, const ChainedSeq& s,
+               const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens,
                const std::string& label = std::string());
 
     /* Release up to `n_entries` least recently used entries' KV references; returns how many went.
@@ -303,6 +370,15 @@ public:
      * that cannot wait goes to evict_lru. Returns how many entries went: each gave back
      * blocks_per_entry(i) blocks of cached group i. */
     int64_t trim(int64_t n_entries);
+    /* Whether an eviction or a trim can free anything: some entry's blocks are held by the cache
+     * alone. False means every resident entry is shared with a live sequence, and both return 0
+     * without walking the LRU (under pressure that walk visits every entry each failed ensure,
+     * with the card idle). O(1): the KV manager keeps the count (cache_only_blocks). */
+    bool evictable() const;
+    /* Entries the last trim passed over because their host copy had not landed: what landing the
+     * pending copies (PCBinding::flush_fn) could let the next trim take. 0 means a flush would
+     * free nothing, so it is skipped. */
+    int64_t trim_waited() const { return trim_waited_; }
     /* Give up every VRAM copy that costs nothing to drop: host copy landed and no running sequence
      * reading it. Used when the memory has a better use (the expert slab's loan). Entries still
      * shared are retried after a sequence frees blocks. Returns how many entries left VRAM. */
@@ -337,6 +413,10 @@ public:
     std::vector<BlockHash> restorable_from(const std::vector<int32_t>& tokens,
                                            const std::vector<MMContentKey>& mm,
                                            int64_t fit = INT64_MAX, bool* cut = nullptr) const;
+    /* The same over a sequence and its chain. With nothing held off the card it answers without a
+     * walk, and otherwise asks the tiers about the whole matched run under one lock. */
+    std::vector<BlockHash> restorable_from(const ChainedSeq& s, int64_t fit = INT64_MAX,
+                                           bool* cut = nullptr) const;
     /* Entries a restore can place now: free blocks against the carve over the blocks an entry
      * takes in the group, the least over the cached groups. Lent blocks count, since
      * KVManager::reserve_blocks recalls the loan for them. */
@@ -347,6 +427,9 @@ public:
      * so nothing is lost; with no host tier it takes nothing. In entries, as trim(). */
     int64_t trim_for(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
                      int64_t n_entries);
+    /* The same over a sequence and its chain. The chain is spared by a mark on its entries, not a
+     * set built from its keys. */
+    int64_t trim_for(const ChainedSeq& s, int64_t n_entries);
 
     /* The tiers lost the bytes. Erases the entry without releasing blocks: an off-device entry
      * owns none, and its recorded ids now belong to other sequences. Installed as
@@ -374,6 +457,7 @@ public:
      * and every retry would restore the chain again. drop_clean skips held entries until
      * release(); trim and evict_lru still take them. Idempotent per request. */
     void hold(uint64_t req, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm);
+    void hold(uint64_t req, const ChainedSeq& s);
     void release(uint64_t req);
     /* Start of a step's admissions. Snapshots the previous step's lookups handed out have been
      * read by its forward by now, and the ones it reserved have been saved into (the engine
@@ -465,6 +549,11 @@ private:
         /* Blocks ever published right after this one, saturating: the ways prompts went on from
          * this head (CacheHit::branch_at). An evicted child still counts. */
         uint8_t n_children = 0;
+        /* trim_for's spare set: the entry is on the chain being restored when this equals the
+         * call's mark_epoch_. A mark rather than a hash set of the chain's keys, which cost an
+         * insert per block (tens of thousands at 4-token blocks) on every restore that made
+         * room. 0 is never a live mark. */
+        uint32_t mark = 0;
         /* Last hit or publish, monotonic clock. Every path that moves an entry to the LRU's back
          * stamps it, so the list is in this order and expiry stops at the first entry it keeps. */
         uint64_t used_ns = 0;
@@ -488,10 +577,12 @@ private:
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
                                      const std::vector<MMContentKey>& mm,
                                      int64_t n_blocks) const;
-    void touch(const BlockHash& h, uint64_t now_ns) const;
-    /* trim(), leaving the entries in `spare` (when given) where they are. */
-    int64_t trim_sparing(int64_t n_entries,
-                         const std::unordered_set<BlockHash, BlockHashHash>* spare);
+    /* A one-run sequence over `tokens` with the chain `hs`, for the (tokens, media) overloads. */
+    static ChainedSeq seq_of(const std::vector<int32_t>& tokens, const std::vector<BlockHash>& hs);
+    /* A use: the entry to the LRU's back, stamped. Resident entries only. */
+    void touch(Entry& e, uint64_t now_ns) const;
+    /* trim(), leaving the entries marked `spare` (nonzero) and every held entry where they are. */
+    int64_t trim_sparing(int64_t n_entries, uint32_t spare);
     /* A live sequence also holds one of this entry's blocks, so releasing it frees nothing. */
     bool shared_with_live(const Entry& e) const;
     /* Whether `e` holds the block_size_ token ids at `src`, so a hash collision is a miss. */
@@ -511,7 +602,7 @@ private:
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
      * a second session beside its conversation, two ladders where retention should keep one.
      * The admission's lookup and the publish both call it. */
-    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto) const;
+    void take_over(uint64_t session, const BlockHash* hs, int64_t n_hs, int64_t upto) const;
     /* Take one key out of a session's index entry, and the entry when it empties. */
     void unindex_ckpt(uint64_t session, const BlockHash& key);
     /* For the debug lines: whether `c` is its session's deepest snapshot, and seconds since a
@@ -521,7 +612,7 @@ private:
      * Checkpoints sit on any block boundary (the interval or a prompt's tail), so this walks the
      * snapshots, a few hundred, rather than the chain's blocks. */
     std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator
-    deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const;
+    deepest_ckpt(const BlockHash* hs, int64_t n_hs, int64_t limit) const;
     static double idle_s(uint64_t used_ns);
 
     KVManager*  kv_ = nullptr;
@@ -537,6 +628,15 @@ private:
 
     mutable std::unordered_map<BlockHash, Entry, BlockHashHash> map_;
     mutable std::list<BlockHash> lru_;    /* front = oldest; resident entries only */
+    /* Scratch, kept for its capacity: lookup's and insert's entry per block of the chain (an
+     * element's address survives a rehash), insert's block lists for the tiers, a block of tokens
+     * a span across prompt and output is copied into, and restorable_from's off-device answers. */
+    mutable std::vector<Entry*> walk_;
+    std::vector<const std::vector<int32_t>*> used_;
+    mutable std::vector<int32_t> tok_scratch_;
+    mutable std::vector<char> off_;
+    uint32_t    mark_epoch_ = 0;          /* Entry::mark */
+    int64_t     trim_waited_ = 0;         /* trim_waited() */
     /* Clean entries a sequence was still reading at drop_clean's last pass, and the pool's
      * sequence-free count then. They are rechecked only once that count moves. */
     std::vector<BlockHash> drop_wait_;

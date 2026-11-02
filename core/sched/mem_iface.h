@@ -461,11 +461,39 @@ struct PCBinding final : IPrefixCache {
     mutable std::vector<MMContentKey> mm_;
     explicit PCBinding(PC* p) : m(p) {}
 
+    /* The request's chain (Request::prefix_chain) over at least its first `n_blocks` whole blocks
+     * of prompt ++ output, for the media keys in mm_. Started over when it was made for other
+     * inputs: another block size, other media keys, or a prompt of another length (which the
+     * engine never makes; a cheap guard on PrefixChain's one assumption). A copy of the Request
+     * has none and starts its own (PrefixChainSlot). Otherwise only the blocks it lacks are
+     * hashed. */
+    const PrefixChain& chain_of(const Request& r, int64_t n_blocks) const {
+        std::shared_ptr<PrefixChain>& c = r.prefix_chain.p;
+        const int64_t bs = m->block_size(), np = (int64_t)r.prompt.size();
+        if (!c) c = std::make_shared<PrefixChain>();
+        if (c->block != bs || c->n_prompt != np || c->mm != mm_) {
+            c->block = bs;
+            c->n_prompt = np;
+            c->mm = mm_;
+            c->hs.clear();
+        }
+        (void)extend_chain(*c, r.prompt.data(), (int64_t)r.prompt.size(), r.output.data(),
+                           (int64_t)r.output.size(), n_blocks);
+        return *c;
+    }
+    /* The prompt as an admission reads it, with its chain: every whole block of it. */
+    ChainedSeq prompt_seq(const Request& r, uint64_t salt) const {
+        media_keys(r, &mm_, salt);
+        const int64_t bs = m->block_size();
+        const PrefixChain& c = chain_of(r, bs > 0 ? (int64_t)r.prompt.size() / bs : 0);
+        return ChainedSeq{ r.prompt.data(), (int64_t)r.prompt.size(), nullptr, 0, c.hs.data(),
+                           (int64_t)c.hs.size() };
+    }
+
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
-        media_keys(r, &mm_, salt_id);
         /* r.id: the admission takes its conversation's snapshots over. */
-        return m->lookup(r.prompt, mm_, out, cap, r.id);
+        return m->lookup(prompt_seq(r, salt_id), out, cap, r.id);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
@@ -483,55 +511,67 @@ struct PCBinding final : IPrefixCache {
     std::vector<BlockHash> restore_plan(const Request& r, uint64_t salt, bool whole_only = false,
                                         RestoreResult* res = nullptr) {
         if (res) *res = RestoreResult::Whole;
-        media_keys(r, &mm_, salt);
-        std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
+        const ChainedSeq s = prompt_seq(r, salt);
+        std::vector<BlockHash> want = m->restorable_from(s);
         const int64_t need = (int64_t)want.size() - m->restore_room();
         if (need <= 0) return want;
-        const int64_t k = m->trim_for(r.prompt, mm_, need);
-        if (k < need && flush_fn && flush_fn()) (void)m->trim_for(r.prompt, mm_, need - k);
+        const int64_t k = m->trim_for(s, need);
+        /* Landing copies helps only if the trim passed over entries waiting for one. */
+        if (k < need && m->trim_waited() > 0 && flush_fn && flush_fn())
+            (void)m->trim_for(s, need - k);
         /* Landing copies may have moved records; take the chain again against the room made. */
         if (whole_only) {
-            want = m->restorable_from(r.prompt, mm_);
+            want = m->restorable_from(s);
             if ((int64_t)want.size() <= m->restore_room()) return want;
             if (res) *res = RestoreResult::Declined;
             return {};
         }
         bool cut = false;
-        want = m->restorable_from(r.prompt, mm_, m->restore_room(), &cut);
+        want = m->restorable_from(s, m->restore_room(), &cut);
         if (cut && res) *res = RestoreResult::Cut;
         return want;
     }
     void begin_step() override { m->begin_step(); }
-    void hold(const Request& r) override {
-        media_keys(r, &mm_, salt_id);
-        m->hold(r.id, r.prompt, mm_);
+    void hold(const Request& r) override { m->hold(r.id, prompt_seq(r, salt_id)); }
+    /* The request is done with the cache, and its chain with it: the Request itself may wait for
+     * the server to reap it. */
+    void release(const Request& r) override {
+        m->release(r.id);
+        r.prefix_chain.p.reset();
     }
-    void release(const Request& r) override { m->release(r.id); }
     const std::vector<int32_t>& cached_groups() const override { return m->cached_groups(); }
     void set_drafter_floor(int64_t tokens) override { m->set_drafter_floor(tokens); }
 
     /* Indexes prompt ++ output: the next turn sends the reply back in its prompt, so indexing the
-     * prompt alone would stop hitting at the first assistant token. */
+     * prompt alone would stop hitting at the first assistant token. The two are read in place and
+     * the chain extended over the reply only. */
     int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens) override {
-        std::vector<int32_t> toks;
-        toks.reserve(r.prompt.size() + r.output.size());
-        toks.insert(toks.end(), r.prompt.begin(), r.prompt.end());
-        toks.insert(toks.end(), r.output.begin(), r.output.end());
-        if (n_tokens > (int64_t)toks.size()) n_tokens = (int64_t)toks.size();
-        /* r.id is the session, the same id reserve_checkpoint keys its snapshots by. */
+        const int64_t np = (int64_t)r.prompt.size(), no = (int64_t)r.output.size();
+        if (n_tokens > np + no) n_tokens = np + no;
         media_keys(r, &mm_, salt_id);
-        return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label);
+        const int64_t bs = m->block_size();
+        const PrefixChain& c = chain_of(r, bs > 0 && n_tokens > 0 ? n_tokens / bs : 0);
+        const ChainedSeq s{ r.prompt.data(), np, r.output.data(), no, c.hs.data(),
+                            (int64_t)c.hs.size() };
+        /* r.id is the session, the same id reserve_checkpoint keys its snapshots by. */
+        return m->insert(r.id, s, blocks, n_tokens, r.session_label);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
      * returns whether any landed. Runs on the step thread under the scheduler's lock. */
     std::function<bool()> flush_fn;
     /* Under pressure, first drop entries whose host copy has landed (trim), then land pending
      * copies and trim again. Only the rest is erased; with tiers on, an erase is warned about,
-     * since a later turn will prefill that conversation again. */
+     * since a later turn will prefill that conversation again.
+     *
+     * When every entry is shared with a live sequence nothing here can free a block, and each
+     * step would otherwise walk the LRU two or three times and wait for the copies in flight to
+     * find that out (PrefixCache::evictable). The flush waits on the transfer stream, so it runs
+     * only when the trim passed over an entry that a landed copy would let go. */
     int64_t evict(int64_t n) override {
+        if (!m->evictable()) return 0;
         int64_t k = m->trim(n);
-        if (k < n && flush_fn && flush_fn()) k += m->trim(n - k);
+        if (k < n && m->trim_waited() > 0 && flush_fn && flush_fn()) k += m->trim(n - k);
         if (k >= n) return k;
         const int64_t before = m->stats().evictions;
         k += m->evict_lru(n - k);
@@ -585,28 +625,18 @@ struct PCBinding final : IPrefixCache {
 
 private:
     uint64_t lost_warned_ns_ = 0;
-    mutable std::vector<int32_t> blk_;   /* prefix_hash's block of tokens, kept for its capacity */
 
     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
-     * drift apart. */
+     * drift apart. One entry of the request's chain, which lookup() walks too. */
     BlockHash prefix_hash(const Request& r, int64_t pos) const {
         media_keys(r, &mm_, salt_id);
         const int64_t bs = m->block_size();
-        BlockHash h{};
-        if (bs <= 0) return h;
-        const int64_t np = (int64_t)r.prompt.size(), no = (int64_t)r.output.size();
-        const int64_t have = np + no;
+        if (bs <= 0) return BlockHash{};
+        const int64_t have = (int64_t)(r.prompt.size() + r.output.size());
         const int64_t n_blocks = (pos < have ? pos : have) / bs;
-        blk_.resize((size_t)bs);
-        for (int64_t b = 0; b < n_blocks; ++b) {
-            const int64_t base = b * bs;
-            for (int64_t j = 0; j < bs; ++j) {
-                const int64_t k = base + j;
-                blk_[(size_t)j] = k < np ? r.prompt[(size_t)k] : r.output[(size_t)(k - np)];
-            }
-            h = chain_block_hash(h, blk_.data(), (int32_t)bs, mm_.data(), (int32_t)mm_.size(), base);
-        }
-        return h;
+        if (n_blocks <= 0) return BlockHash{};
+        const PrefixChain& c = chain_of(r, n_blocks);
+        return (int64_t)c.hs.size() >= n_blocks ? c.hs[(size_t)(n_blocks - 1)] : BlockHash{};
     }
 };
 

@@ -4363,6 +4363,37 @@ TEST(the_session_view_says_what_a_return_reuses_and_what_is_off_the_card) {
     }
 }
 
+/* restorable_from answers "nothing off the card" without walking a prompt's chain when the host
+ * list is empty. That is exact because a host record with no job out is exactly one on the list. */
+TEST(the_tiers_know_without_a_walk_whether_anything_is_off_the_card) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    t.note_used(bh(1), {10}, 1 * SEC);
+    t.note_used(bh(2), {11}, 1 * SEC);
+    CHECK(!t.any_off_device());
+    copy_now(t);
+    CHECK(!t.any_off_device());                          /* clean, still in VRAM */
+    REQUIRE(drop_now(t, bh(1)));
+    CHECK(t.any_off_device());
+    const std::vector<BlockHash> keys = {bh(1), bh(2), bh(3)};
+    std::vector<char> off;
+    t.off_device(keys.data(), 3, &off);
+    CHECK(off == (std::vector<char>{1, 0, 0}));
+    TierJob j;
+    REQUIRE(t.plan_promote(bh(1), &j));
+    CHECK(!t.any_off_device());                          /* on its way back: resident nowhere */
+    t.off_device(keys.data(), 3, &off);
+    CHECK(off == (std::vector<char>{0, 0, 0}));
+    j.started = true;
+    j.blocks = {12};
+    t.report(j, true, 2 * SEC);
+    CHECK(!t.any_off_device());
+    REQUIRE(drop_now(t, bh(2)));
+    CHECK(t.any_off_device());
+    t.forget(bh(2));
+    CHECK(!t.any_off_device());
+}
+
 TEST(tiers_stay_off_until_a_size_is_given) {
     IdleTiers t;
     CHECK_OK(t.configure(tier_config(0, 1024)));
@@ -4892,6 +4923,73 @@ TEST(pressure_lands_a_waiting_copy_instead_of_erasing_the_entry) {
     PCBinding<PrefixCache> bare(&x.f.pc);
     CHECK_EQ(bare.evict(20), 20);
     CHECK_EQ(x.f.pc.stats().evictions, 20ll);
+}
+
+/* With every entry shared by a live sequence nothing can be freed, and the binding says so at once:
+ * no trim walk, no erase pass, and no wait for the copies still on their way, which before ran on
+ * every failed ensure while the pool stayed that full. */
+TEST(pressure_with_every_entry_shared_waits_for_no_copy) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    publish(x.f, 1, tok_run(7600, 336), 320);       /* still running: every block shared */
+    PCBinding<PrefixCache> b(&x.f.pc);
+    int flushes = 0;
+    b.flush_fn = [&]() { ++flushes; return !copy_now(x.t).empty(); };
+    CHECK(!x.f.pc.evictable());
+    const std::vector<BlockHash> order = x.f.pc.lru_order();
+    CHECK_EQ(b.evict(20), 0);
+    CHECK_EQ(b.trim(20), 0);
+    CHECK_EQ(flushes, 0);
+    CHECK(x.f.pc.lru_order() == order);
+    CHECK_EQ(x.f.pc.stats().drops + x.f.pc.stats().evictions, 0ll);
+
+    /* Once the sequence ends the entries are the cache's alone; their copies are still on the
+     * way, so the binding lands them and drops instead of erasing. */
+    x.f.kv.free_sequence(1);
+    CHECK(x.f.pc.evictable());
+    CHECK_EQ(b.evict(20), 20);
+    CHECK_EQ(flushes, 1);
+    CHECK_EQ(x.f.pc.stats().drops, 20ll);
+    CHECK_EQ(x.f.pc.stats().evictions, 0ll);
+}
+
+/* A trim short of its target that passed no entry over for a copy in flight took all it could; a
+ * flush would add nothing, so the binding goes on without waiting on the transfer stream. */
+TEST(a_trim_short_of_its_target_waits_only_for_copies_it_passed_over) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    publish(x.f, 1, tok_run(7600, 336), 320);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);                                  /* every copy has landed */
+    PCBinding<PrefixCache> b(&x.f.pc);
+    int flushes = 0;
+    b.flush_fn = [&]() { ++flushes; return !copy_now(x.t).empty(); };
+    CHECK_EQ(b.evict(64), 20);
+    CHECK_EQ(flushes, 0);
+    CHECK_EQ(x.f.pc.trim_waited(), 0);
+    CHECK_EQ(x.f.pc.stats().drops, 20ll);
+    CHECK_EQ(x.f.pc.stats().evictions, 0ll);
+}
+
+/* An eviction or trim that can free nothing leaves the cache as it was: no entry moves in the LRU,
+ * and none is stamped as used, so expiry still sees each one's last hit or publish (prefix.h:
+ * "An entry is used by a hit or a publish"). Before, the pass moved every shared entry to the back
+ * stamped with its own clock. */
+TEST(an_eviction_that_can_free_nothing_leaves_the_cache_as_it_was) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/false, /*ckpt_slots=*/0), RAD_OK);
+    publish(f, 1, tok_run(100, 336), 320);
+    publish(f, 2, tok_run(5000, 336), 320);         /* both running */
+    const uint64_t between = rad_mono_ns();
+    while (rad_mono_ns() <= between) {}
+    const std::vector<BlockHash> order = f.pc.lru_order();
+    CHECK(!f.pc.evictable());
+    CHECK_EQ(f.pc.evict_lru(8), 0);
+    CHECK_EQ(f.pc.trim(8), 0);
+    CHECK(f.pc.lru_order() == order);
+    /* Expiry with its cutoff after the publishes and before the passes takes every entry. */
+    const uint64_t ttl = 1000 * SEC;
+    CHECK_EQ(f.pc.expire(between + ttl, ttl), 40);
 }
 
 /* A waiting request's chain stays on the card. An admission refused after its restore gives the
@@ -7139,6 +7237,147 @@ TEST(the_bindings_keys_carry_the_requests_adapter_load) {
     const auto next = cat(cat(base.prompt, base.output), tok_run(42000, 50));
     CHECK_EQ(f.pc.lookup(next, {}).n_attn_tokens, 336);
     CHECK_EQ(b.lookup(via(turn(11, next, {}), 5), nullptr, nullptr).n_attn_tokens, 0);
+}
+
+/* A request's cache calls share one chain (Request::prefix_chain). The restore planning, the
+ * lookup, the hold of a refused admission, both ends of every checkpoint and the publish each
+ * hashed the sequence from token 0 before; over a whole turn each block is now hashed once, and
+ * the keys are still the chain the next turn's lookup walks. */
+TEST(the_binding_hashes_a_requests_chain_once_across_its_calls) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    PCBinding<PrefixCache> b(&x.f.pc);
+    Request r = turn(7, tok_run(100, 300), {});           /* 18 whole blocks */
+    const uint64_t t0 = chain_blocks_hashed();
+    CHECK(b.restore_plan(r, 0).empty());
+    CHECK_EQ(b.lookup(r, nullptr, nullptr).n_attn_tokens, 0);
+    b.hold(r);
+    CHECK_OK(x.f.kv.add_sequence(r.id));
+    CHECK_OK(x.f.kv.ensure(r.id, 340));
+    int32_t slot = -1;
+    for (int64_t pos : { 64, 128, 192, 256 }) {
+        x.f.pc.begin_step();
+        CHECK_OK(b.reserve_checkpoint(r, pos, &slot));
+        b.commit_checkpoint(r, pos);
+    }
+    CHECK_EQ(chain_blocks_hashed() - t0, 18u);           /* the prompt's blocks, once */
+    r.output = tok_run(9000, 40);                         /* the reply: 340 tokens, 21 blocks */
+    x.f.pc.begin_step();
+    CHECK_OK(b.reserve_checkpoint(r, 320, &slot));
+    b.commit_checkpoint(r, 320);
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : x.f.pc.cached_groups()) bt.push_back(x.f.kv.block_table(r.id, g));
+    CHECK_OK(b.insert(r, bt, 340));
+    CHECK_EQ(chain_blocks_hashed() - t0, 21u);           /* and the reply's, once */
+    b.release(r);
+    CHECK(!r.prefix_chain.p);                             /* done with the cache */
+    x.f.kv.free_sequence(r.id);
+
+    const Request next = turn(8, cat(cat(r.prompt, r.output), tok_run(20000, 50)), {});
+    const CacheHit h = b.lookup(next, nullptr, nullptr);
+    CHECK_EQ(h.n_attn_tokens, 336);
+    CHECK_EQ(h.n_linear_tokens, 320);
+    CHECK_EQ(h.checkpoint_slot, slot);
+}
+
+/* A copy of a Request may part from the original's output, so it does not inherit the chain: it
+ * builds its own on its first call, and neither publishes under the other's keys. A move carries
+ * the chain with the tokens. */
+TEST(a_copied_request_builds_its_own_chain) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/false, /*ckpt_slots=*/0), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    Request a = turn(7, tok_run(100, 300), {});
+    CHECK_EQ(b.lookup(a, nullptr, nullptr).n_attn_tokens, 0);   /* a's chain: its prompt */
+    REQUIRE(a.prefix_chain.p);
+    Request c = a;
+    CHECK(!c.prefix_chain.p);
+    Request d;
+    d = a;
+    CHECK(!d.prefix_chain.p);
+    const PrefixChain* const kept = a.prefix_chain.p.get();
+    Request moved = std::move(a);
+    CHECK(moved.prefix_chain.p.get() == kept);
+    const uint64_t h0 = chain_blocks_hashed();
+    CHECK_EQ(b.lookup(moved, nullptr, nullptr).n_attn_tokens, 0);
+    CHECK_EQ(chain_blocks_hashed(), h0);                     /* no block hashed again */
+    a = std::move(moved);
+    c.id = 8;
+    a.output = tok_run(9000, 40);
+    c.output = tok_run(5000, 40);
+    for (const Request* r : { &a, &c }) {
+        CHECK_OK(f.kv.add_sequence(r->id));
+        CHECK_OK(f.kv.ensure(r->id, 340));
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(r->id, g));
+        CHECK_OK(b.insert(*r, bt, 340));
+        f.kv.free_sequence(r->id);
+    }
+    CHECK(c.prefix_chain.p != a.prefix_chain.p);
+    /* Block 18 straddles the prompt and the reply, so each reply's own blocks start there. */
+    for (const Request* r : { &a, &c }) {
+        const auto next = cat(cat(r->prompt, r->output), tok_run(20000, 50));
+        CHECK_EQ(f.pc.lookup(next, {}).n_attn_tokens, 336);
+    }
+}
+
+/* The chain is a function of the media keys too. A request whose keys differ from those its chain
+ * was built under (the server fixes an adapter's uid at submission; this changes it anyway) is
+ * hashed again rather than looked up under the old keys. */
+TEST(a_requests_chain_is_rebuilt_under_other_media_keys) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/false, /*ckpt_slots=*/0), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    const auto prompt = tok_run(40000, 300);
+    publish(f, 1, prompt, 300);                           /* the base model's keys */
+    f.kv.free_sequence(1);
+    Request r = turn(7, cat(prompt, tok_run(50000, 50)), {});
+    r.lora_slot = 0;
+    r.lora_uid = 5;
+    CHECK_EQ(b.lookup(r, nullptr, nullptr).n_attn_tokens, 0);
+    r.lora_slot = -1;
+    r.lora_uid = 0;
+    CHECK_EQ(b.lookup(r, nullptr, nullptr).n_attn_tokens, 288);
+}
+
+/* The engine never rewrites a submitted prompt, and the chain relies on it. A prompt of another
+ * length is the one rewrite the binding can see cheaply, and it starts the chain over rather than
+ * key the new tokens by the old ones' hashes. */
+TEST(a_requests_chain_is_rebuilt_for_a_prompt_of_another_length) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/false, /*ckpt_slots=*/0), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    const auto other = tok_run(60000, 320);
+    publish(f, 1, other, 320);
+    f.kv.free_sequence(1);
+    Request r = turn(7, tok_run(100, 300), {});
+    CHECK_EQ(b.lookup(r, nullptr, nullptr).n_attn_tokens, 0);
+    r.prompt = cat(other, tok_run(70000, 30));
+    CHECK_EQ(b.lookup(r, nullptr, nullptr).n_attn_tokens, 320);
+}
+
+/* The scheduler's one cut of a sequence (the max_tokens backstop) drops a tail: the chain is cut
+ * back with it, and what is left keeps its hashes. */
+TEST(a_cut_reply_is_published_under_the_chain_of_what_is_left) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/4), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    Request r = turn(7, tok_run(100, 300), tok_run(9000, 60));   /* 360 tokens, 22 blocks */
+    CHECK_OK(f.kv.add_sequence(r.id));
+    CHECK_OK(f.kv.ensure(r.id, 360));
+    int32_t slot = -1;
+    CHECK_OK(b.reserve_checkpoint(r, 352, &slot));        /* the chain over all 22 */
+    b.commit_checkpoint(r, 352);
+    REQUIRE(r.prefix_chain.p);
+    CHECK_EQ(r.prefix_chain.p->hs.size(), 22u);
+    r.output.resize(20);                                  /* 320 tokens left */
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(r.id, g));
+    CHECK_OK(b.insert(r, bt, 360));                       /* clamped to what is left */
+    CHECK_EQ(r.prefix_chain.p->hs.size(), 20u);
+    f.kv.free_sequence(r.id);
+    const auto next = cat(cat(r.prompt, r.output), tok_run(20000, 50));
+    CHECK_EQ(f.pc.lookup(next, {}).n_attn_tokens, 320);
 }
 
 /* ================================================================== retention policies */

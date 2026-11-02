@@ -33,6 +33,8 @@ class Arena;
 class Pools;
 class KVManager;
 class PrefixCache;
+struct PrefixChain;
+
 class Scheduler;
 class Planner;
 class Mover;
@@ -729,6 +731,20 @@ struct TokenScores {
     std::vector<float>   logits;
 };
 
+/* Where a Request keeps its prefix chain (Request::prefix_chain). A copy of the Request starts
+ * empty: the chain is a function of the tokens it was hashed from, and a copy is free to part from
+ * them, so sharing it would let a copy publish blocks and snapshots under keys of tokens it does
+ * not hold. A move carries the chain along with the tokens. shared_ptr rather than unique_ptr
+ * because PrefixChain is incomplete here, and a shared_ptr's deleter is fixed where it is made. */
+struct PrefixChainSlot {
+    std::shared_ptr<PrefixChain> p;
+    PrefixChainSlot() = default;
+    PrefixChainSlot(const PrefixChainSlot&) noexcept {}
+    PrefixChainSlot& operator=(const PrefixChainSlot&) noexcept { p.reset(); return *this; }
+    PrefixChainSlot(PrefixChainSlot&&) noexcept = default;
+    PrefixChainSlot& operator=(PrefixChainSlot&&) noexcept = default;
+};
+
 struct Request {
     uint64_t             id = 0;
     /* The runtime LoRA adapter this request runs with (core/lora/): its slot in the adapter pools,
@@ -819,6 +835,13 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+
+    /* The prefix cache's chained block hashes over prompt ++ output, built by the request's first
+     * cache call and extended as the sequence grows (PrefixChain, core/mem/prefix.h), so its
+     * lookups, restores, checkpoint keys and publish do not each hash from token 0. Only the
+     * scheduler's cache binding touches it (PCBinding, under the scheduler's lock), through the
+     * const Request its calls take, hence mutable. A copy starts without one (PrefixChainSlot). */
+    mutable PrefixChainSlot prefix_chain;
 
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */

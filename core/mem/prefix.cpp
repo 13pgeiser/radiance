@@ -26,8 +26,12 @@ static inline uint64_t mix64(uint64_t x) {
 std::string BlockHash::str() const { return fmt("%016llx%016llx", (unsigned long long)hi,
                                                 (unsigned long long)lo); }
 
+static thread_local uint64_t t_blocks_hashed = 0;
+uint64_t chain_blocks_hashed() { return t_blocks_hashed; }
+
 BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t n,
                            const MMContentKey* mm, int32_t n_mm, int64_t block_begin) {
+    ++t_blocks_hashed;
     /* The parent seeds both lanes, so identical tokens under a different prefix hash differently. */
     BlockHash h;
     h.hi = mix64(parent.hi ^ 0x243f6a8885a308d3ull);
@@ -53,6 +57,42 @@ BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t
     /* Never let a block hash to zero: a zeroed BlockHash is the chain root and must be unique. */
     if (!h.valid()) h.lo = 1;
     return h;
+}
+
+const int32_t* ChainedSeq::span(int64_t pos, int64_t n, int32_t* scratch) const {
+    if (pos + n <= na) return a + pos;
+    if (pos >= na) return b + (pos - na);
+    /* The one block that straddles the prompt's end. */
+    const int64_t k = na - pos;
+    std::memcpy(scratch, a + pos, (size_t)k * sizeof(int32_t));
+    std::memcpy(scratch + k, b, (size_t)(n - k) * sizeof(int32_t));
+    return scratch;
+}
+
+int64_t extend_chain(PrefixChain& c, const int32_t* a, int64_t na, const int32_t* b, int64_t nb,
+                     int64_t n_blocks) {
+    const int64_t bs = c.block;
+    if (bs <= 0) return 0;
+    const int64_t whole = (na + nb) / bs;
+    /* The sequence was cut (max_tokens' backstop): what is left of it keeps its hashes. */
+    if ((int64_t)c.hs.size() > whole) c.hs.resize((size_t)whole);
+    if (n_blocks > whole) n_blocks = whole;
+    if ((int64_t)c.hs.size() >= n_blocks) return (int64_t)c.hs.size();
+    /* A block is a few dozen tokens (the lcm of the cached groups' blocks), so the straddling
+     * block's copy fits on the stack; a larger one goes to the heap, once per call. */
+    int32_t local[256];
+    std::vector<int32_t> big;
+    int32_t* scratch = local;
+    if (bs > 256) { big.resize((size_t)bs); scratch = big.data(); }
+    c.hs.reserve((size_t)n_blocks);
+    const ChainedSeq s{ a, na, b, nb, nullptr, 0 };
+    BlockHash parent = c.hs.empty() ? BlockHash{} : c.hs.back();
+    for (int64_t k = (int64_t)c.hs.size(); k < n_blocks; ++k) {
+        parent = chain_block_hash(parent, s.span(k * bs, bs, scratch), (int32_t)bs, c.mm.data(),
+                                  (int32_t)c.mm.size(), k * bs);
+        c.hs.push_back(parent);
+    }
+    return (int64_t)c.hs.size();
 }
 
 /* ------------------------------------------------------------------ retention policies */
@@ -171,6 +211,8 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     per_.clear();
     entry_groups_.clear();
     map_.clear(); lru_.clear();
+    walk_.clear(); used_.clear(); tok_scratch_.clear(); off_.clear();
+    trim_waited_ = 0;
     ck_by_prefix_.clear(); ck_by_session_.clear();
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
@@ -254,6 +296,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         }
     }
 
+    tok_scratch_.assign((size_t)block_size_, 0);
     enabled_ = true;
     report_ = fmt("prefix cache: %zu paged group(s) in %lld-token entries; checkpoints "
                   "every %lld tokens (%lld slots of %s a rank, pinned host memory), retention "
@@ -290,6 +333,7 @@ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens
                                               const std::vector<MMContentKey>& mm,
                                               int64_t n_blocks) const {
     std::vector<BlockHash> hs;
+    if (!enabled_ || block_size_ <= 0) return hs;
     hs.reserve((size_t)n_blocks);
     BlockHash parent;
     for (int64_t b = 0; b < n_blocks; ++b) {
@@ -300,14 +344,20 @@ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens
     return hs;
 }
 
+ChainedSeq PrefixCache::seq_of(const std::vector<int32_t>& tokens,
+                               const std::vector<BlockHash>& hs) {
+    return ChainedSeq{ tokens.data(), (int64_t)tokens.size(), nullptr, 0, hs.data(),
+                       (int64_t)hs.size() };
+}
+
 /* A snapshot is on the chain when its key equals the chain hash at its position. */
 std::unordered_map<BlockHash, PrefixCache::Ckpt, BlockHashHash>::iterator
-PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const {
+PrefixCache::deepest_ckpt(const BlockHash* hs, int64_t n_hs, int64_t limit) const {
     auto best = ck_by_prefix_.end();
     for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ++it) {
         const Ckpt& c = it->second;
         if (!c.valid || c.slot < 0 || c.pos <= 0 || c.pos > limit || c.pos % block_size_ != 0 ||
-            c.pos / block_size_ > (int64_t)hs.size())
+            c.pos / block_size_ > n_hs)
             continue;
         if (best != ck_by_prefix_.end() && c.pos <= best->second.pos) continue;
         if (hs[(size_t)(c.pos / block_size_ - 1)] != it->first) continue;
@@ -316,25 +366,42 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
     return best;
 }
 
-void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
-    auto it = map_.find(h);
-    if (it == map_.end() || !it->second.in_lru) return;
-    lru_.splice(lru_.end(), lru_, it->second.lru);
-    it->second.used_ns = now_ns;
+void PrefixCache::touch(Entry& e, uint64_t now_ns) const {
+    if (!e.in_lru) return;
+    lru_.splice(lru_.end(), lru_, e.lru);
+    e.used_ns = now_ns;
 }
 
 CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
                              const std::vector<MMContentKey>& mm,
                              std::vector<std::vector<int32_t>>* blocks_out,
                              const HitCap* cap, uint64_t session) const {
+    const std::vector<BlockHash> hs =
+        chain_all(tokens, mm, block_size_ > 0 ? (int64_t)tokens.size() / block_size_ : 0);
+    return lookup(seq_of(tokens, hs), blocks_out, cap, session);
+}
+
+CacheHit PrefixCache::lookup(const ChainedSeq& s, std::vector<std::vector<int32_t>>* blocks_out,
+                             const HitCap* cap, uint64_t session) const {
     CacheHit hit;
-    if (blocks_out) { blocks_out->assign(groups_.size(), {}); }
-    if (!enabled_ || tokens.empty()) return hit;
+    /* Emptied, not replaced: the scheduler hands the same lists to every admission, and keeping
+     * their capacity keeps a hit's block lists from allocating each time. */
+    if (blocks_out) {
+        blocks_out->resize(groups_.size());
+        for (std::vector<int32_t>& v : *blocks_out) v.clear();
+    }
+    if (!enabled_ || s.size() <= 0) return hit;
     ++stats_.lookups;
 
-    const int64_t n_full = (int64_t)tokens.size() / block_size_;
-    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    const int64_t n_full = s.size() / block_size_;
+    /* A chain short of the sequence is the caller's bug, and a miss is always safe. */
+    if (s.n_hs < n_full) return hit;
+    const BlockHash* hs = s.hs;
 
+    /* One probe of the index a block. The walk keeps each entry it matched, and the touch and the
+     * block lists below read them from there: at 4-token blocks a 200K-token prompt is 50K
+     * entries, and three probes each (match, touch, list) were three cache misses each. */
+    walk_.clear();
     int64_t matched = 0;
     bool departed = false;              /* the prompt goes on where nothing is cached */
     for (; matched < n_full; ++matched) {
@@ -344,16 +411,19 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
          * belong to other sequences. The prefix stops here (also while a promotion is in flight);
          * the caller may promote and look up again (restorable_from). */
         if (!it->second.in_lru) break;
-        if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
+        if (!same_tokens(it->second,
+                         s.span(matched * block_size_, block_size_, tok_scratch_.data())))
+            break;
+        walk_.push_back(&it->second);
     }
 
-    if (departed && matched > 0 && map_.find(hs[(size_t)matched - 1])->second.n_children >= 2)
+    if (departed && matched > 0 && walk_[(size_t)matched - 1]->n_children >= 2)
         hit.branch_at = (int32_t)(matched * block_size_);
 
     /* Back a full hit off by one entry so one token remains to compute a logit from. */
-    if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
+    if (matched * block_size_ >= s.size() && matched > 0) --matched;
 
-    auto deepest = [&](int64_t limit) { return deepest_ckpt(hs, limit); };
+    auto deepest = [&](int64_t limit) { return deepest_ckpt(hs, n_full, limit); };
     /* Tokens a hit of `m` blocks lets a sequence skip: all of them, or with recurrent state only
      * up to the deepest checkpoint (Scheduler::admit_one resumes there). */
     auto reusable = [&](int64_t m) -> int64_t {
@@ -376,17 +446,17 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     const uint64_t now = rad_mono_ns();
     /* Deepest first, so the chain's first block is the most recent: under pressure a conversation
      * loses its end before its start, and what is left still hits. */
-    for (int64_t b = matched - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    for (int64_t b = matched - 1; b >= 0; --b) touch(*walk_[(size_t)b], now);
     if (blocks_out)
         for (int64_t b = 0; b < matched; ++b) {
-            const Entry& e = map_.find(hs[(size_t)b])->second;
+            const Entry& e = *walk_[(size_t)b];
             for (size_t k = 0, g = 0; g < groups_.size(); ++g)
                 for (int32_t j = 0; j < per_[g]; ++j, ++k)
                     (*blocks_out)[g].push_back(e.blocks[k]);
         }
     /* A hit is a use for the tiers' idle clock too; otherwise a prefix hit every turn, or one just
      * promoted for this lookup, would look idle since its publish. */
-    if (tiers_ && matched > 0) tiers_->note_hits(hs.data(), matched, now);
+    if (tiers_ && matched > 0) tiers_->note_hits(hs, matched, now);
     hit.n_attn_tokens = (int32_t)(matched * block_size_);
     stats_.block_hits += matched;
     stats_.block_misses += n_full - matched;
@@ -409,7 +479,7 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     best->second.used_ns = now;
     handed_.push_back(best->first);
     ++stats_.ckpt_hits;
-    if (session != 0) take_over(session, hs, hit.n_attn_tokens);
+    if (session != 0) take_over(session, hs, n_full, hit.n_attn_tokens);
     return hit;
 }
 
@@ -436,19 +506,34 @@ int PrefixCache::insert(uint64_t session,
                         const std::vector<std::vector<int32_t>>& blocks,
                         int64_t n_tokens, const std::string& label) {
     if (!enabled_) return RAD_OK;
-    if (blocks.size() != groups_.size()) return RAD_E_INVAL;
     if (n_tokens > (int64_t)tokens.size()) return RAD_E_INVAL;
+    const std::vector<BlockHash> hs =
+        chain_all(tokens, mm, n_tokens > 0 ? n_tokens / block_size_ : 0);
+    return insert(session, seq_of(tokens, hs), blocks, n_tokens, label);
+}
+
+int PrefixCache::insert(uint64_t session, const ChainedSeq& s,
+                        const std::vector<std::vector<int32_t>>& blocks, int64_t n_tokens,
+                        const std::string& label) {
+    if (!enabled_) return RAD_OK;
+    if (blocks.size() != groups_.size()) return RAD_E_INVAL;
+    if (n_tokens > s.size()) return RAD_E_INVAL;
 
     const int64_t n_full = n_tokens / block_size_;
     if (n_full <= 0) return RAD_OK;
+    if (s.n_hs < n_full) return RAD_E_INVAL;
     for (size_t g = 0; g < blocks.size(); ++g)
         if ((int64_t)blocks[g].size() < n_full * per_[g]) return RAD_E_INVAL;
 
-    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    const BlockHash* hs = s.hs;
     const uint64_t now = rad_mono_ns();
+    /* Every block's entry, existing or new, for the touch and the tiers below: one probe a block,
+     * and the parent of a new entry is the previous slot, not another lookup. */
+    walk_.assign((size_t)n_full, nullptr);
     for (int64_t b = 0; b < n_full; ++b) {
         const BlockHash& h = hs[(size_t)b];
         auto it = map_.find(h);
+        if (it != map_.end()) walk_[(size_t)b] = &it->second;
         /* With snapshots (recurrent state or a sliding window) an existing entry keeps the bytes
          * it was published with, wherever it is held: a snapshot deeper in the chain was computed
          * from them, and a recompute in another step shape can round the KV differently. The
@@ -474,47 +559,45 @@ int PrefixCache::insert(uint64_t session,
 
         Entry e;
         if (!retain_entry(blocks, b, &e.blocks)) return RAD_E_STATE;
-        e.tokens.assign(tokens.begin() + b * block_size_,
-                        tokens.begin() + (b + 1) * block_size_);
+        const int32_t* t = s.span(b * block_size_, block_size_, tok_scratch_.data());
+        e.tokens.assign(t, t + block_size_);
         e.used_ns = now;
         lru_.push_back(h);
         e.lru = std::prev(lru_.end());
         e.in_lru = true;
-        map_.emplace(h, std::move(e));
+        walk_[(size_t)b] = &map_.emplace(h, std::move(e)).first->second;
         if (b > 0) {
-            auto p = map_.find(hs[(size_t)b - 1]);
-            if (p != map_.end() && p->second.n_children < 255) ++p->second.n_children;
+            Entry& p = *walk_[(size_t)b - 1];
+            if (p.n_children < 255) ++p.n_children;
         }
     }
     /* Deepest first, as in lookup: the first block ends most recent. */
-    for (int64_t b = n_full - 1; b >= 0; --b) touch(hs[(size_t)b], now);
+    for (int64_t b = n_full - 1; b >= 0; --b) touch(*walk_[(size_t)b], now);
 
     /* The tiers learn the chain only here: insert() is the one call that knows a chain was
-     * completed, and the only place every entry's block ids are in hand.
+     * completed, and the only place every entry's block ids are in hand. One lock for the chain.
      *
      * The ids come from the map, not from `blocks`. For an entry that already existed the loop
      * above kept the cache's blocks, and `blocks` belongs to a sequence about to be freed; the
      * tiers would copy from blocks reassigned to another sequence. */
     if (tiers_ && demotable_) {
-        for (int64_t b = 0; b < n_full; ++b) {
-            auto it = map_.find(hs[(size_t)b]);
-            if (it == map_.end()) continue;
-            tiers_->note_used(hs[(size_t)b], it->second.blocks, now, b);
-        }
+        used_.resize((size_t)n_full);
+        for (int64_t b = 0; b < n_full; ++b) used_[(size_t)b] = &walk_[(size_t)b]->blocks;
+        tiers_->note_used(hs, used_.data(), n_full, now);
     }
     /* The session index names no blocks, so it is kept with or without a host copy. */
-    if (tiers_) tiers_->note_session(session, hs, n_tokens, now, label);
+    if (tiers_) tiers_->note_session(session, hs, n_full, n_tokens, now, label);
 
-    take_over(session, hs, n_full * block_size_);
+    take_over(session, hs, n_full, n_full * block_size_);
     return RAD_OK;
 }
 
-void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
+void PrefixCache::take_over(uint64_t session, const BlockHash* hs, int64_t n_hs,
                             int64_t upto) const {
     for (auto& kvp : ck_by_prefix_) {
         Ckpt& c = kvp.second;
         if (c.session == session || c.pos <= 0 || c.pos > upto || c.pos % block_size_ != 0 ||
-            hs[(size_t)(c.pos / block_size_ - 1)] != kvp.first)
+            c.pos / block_size_ > n_hs || hs[(size_t)(c.pos / block_size_ - 1)] != kvp.first)
             continue;
         auto old = ck_by_session_.find(c.session);
         if (old != ck_by_session_.end()) {
@@ -533,26 +616,45 @@ void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
 std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& tokens,
                                                     const std::vector<MMContentKey>& mm,
                                                     int64_t fit, bool* cut) const {
+    if (cut) *cut = false;
+    if (!enabled_ || !tiers_ || tokens.empty()) return {};
+    const std::vector<BlockHash> hs =
+        chain_all(tokens, mm, ((int64_t)tokens.size() - 1) / block_size_);
+    return restorable_from(seq_of(tokens, hs), fit, cut);
+}
+
+std::vector<BlockHash> PrefixCache::restorable_from(const ChainedSeq& s, int64_t fit,
+                                                    bool* cut) const {
     std::vector<BlockHash> out;
     if (cut) *cut = false;
-    if (!enabled_ || !tiers_ || tokens.empty()) return out;
+    if (!enabled_ || !tiers_ || s.size() <= 0) return out;
 
     /* Only blocks a hit can use: one token must remain, so a prompt ending on a block boundary
      * never reuses its last block (lookup backs off by one). */
-    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
-    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    const int64_t n_full = (s.size() - 1) / block_size_;
+    if (s.n_hs < n_full) return out;
+    /* Every admission asks, and most find nothing off the card: a host record that is not moving
+     * is on the host list, so an empty list answers without a walk. */
+    if (!tiers_->any_off_device()) return out;
+    const BlockHash* hs = s.hs;
 
     /* Walk as lookup does, past where it stopped, and collect every off-device block on the
      * chain, not just the first run. Stopping at the first gap would make the hit length depend on
      * how far the maintenance pass had got; the scheduler chunks the rest of the prefill against
      * that length, and greedy output is tie-level sensitive to the GEMM shapes (§19). Restoring
-     * the whole chain makes the hit length a function of the prompt. */
-    std::vector<int64_t> at;     /* each entry's block on the chain */
-    for (int64_t b = 0; b < n_full; ++b) {
-        auto it = map_.find(hs[(size_t)b]);
+     * the whole chain makes the hit length a function of the prompt. The tiers are asked about
+     * the whole matched run under one lock, not one lock a block. */
+    int64_t run = 0;
+    for (; run < n_full; ++run) {
+        auto it = map_.find(hs[(size_t)run]);
         if (it == map_.end()) break;
-        if (!same_tokens(it->second, tokens.data() + b * block_size_)) break;
-        if (!tiers_->resident_off_device(hs[(size_t)b])) continue;
+        if (!same_tokens(it->second, s.span(run * block_size_, block_size_, tok_scratch_.data())))
+            break;
+    }
+    tiers_->off_device(hs, run, &off_);
+    std::vector<int64_t> at;     /* each entry's block on the chain */
+    for (int64_t b = 0; b < run; ++b) {
+        if (!off_[(size_t)b]) continue;
         out.push_back(hs[(size_t)b]);
         at.push_back(b);
     }
@@ -562,7 +664,7 @@ std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& 
     if (cut) *cut = true;
     int64_t keep = std::max<int64_t>(0, fit);
     if (has_linear_) {
-        const auto best = deepest_ckpt(hs, at[(size_t)keep] * block_size_);
+        const auto best = deepest_ckpt(hs, n_full, at[(size_t)keep] * block_size_);
         const int64_t upto = best == ck_by_prefix_.end() ? 0 : best->second.pos / block_size_;
         keep = std::lower_bound(at.begin(), at.begin() + keep, upto) - at.begin();
     }
@@ -584,12 +686,30 @@ int64_t PrefixCache::restore_room() const {
 
 int64_t PrefixCache::trim_for(const std::vector<int32_t>& tokens,
                               const std::vector<MMContentKey>& mm, int64_t n_entries) {
+    trim_waited_ = 0;
+    if (!enabled_ || n_entries <= 0 || !tiers_ || !tiers_->host_on() || !evictable()) return 0;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, (int64_t)tokens.size() / block_size_);
+    return trim_for(seq_of(tokens, hs), n_entries);
+}
+
+int64_t PrefixCache::trim_for(const ChainedSeq& s, int64_t n_entries) {
+    trim_waited_ = 0;
     /* Without a host tier a trim erases, and making room for a restore must lose nothing. */
     if (!enabled_ || n_entries <= 0 || !tiers_ || !tiers_->host_on()) return 0;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, (int64_t)tokens.size() / block_size_);
-    std::unordered_set<BlockHash, BlockHashHash> spare(hs.begin(), hs.end());
-    for (const auto& h : held_) spare.insert(h.first);
-    return trim_sparing(n_entries, &spare);
+    /* Before marking anything: with every entry shared there is nothing to take. */
+    if (!evictable()) return 0;
+    const int64_t n = s.size() / block_size_;
+    if (s.n_hs < n) return 0;
+    /* A fresh mark for this call's chain; held entries are spared by held_ itself. */
+    if (++mark_epoch_ == 0) {
+        for (auto& kv : map_) kv.second.mark = 0;
+        mark_epoch_ = 1;
+    }
+    for (int64_t b = 0; b < n; ++b) {
+        auto it = map_.find(s.hs[(size_t)b]);
+        if (it != map_.end()) it->second.mark = mark_epoch_;
+    }
+    return trim_sparing(n_entries, mark_epoch_);
 }
 
 void PrefixCache::drop_offdevice(const BlockHash& key) {
@@ -644,11 +764,21 @@ void PrefixCache::release_blocks(const Entry& e) {
         kv_->release_block(entry_groups_[k], e.blocks[k]);
 }
 
+/* The KV manager counts, per group, the blocks the cache alone holds. Every resident entry holds
+ * blocks_per_entry(0) blocks of the first cached group, all marked as the cache's, so an entry no
+ * live sequence shares counts there: a count of zero means every entry is shared, and a walk
+ * would free nothing. */
+bool PrefixCache::evictable() const {
+    return kv_ && !groups_.empty() && kv_->cache_only_blocks(groups_[0]) > 0;
+}
+
 int64_t PrefixCache::evict_lru(int64_t n) {
     int64_t done = 0;
+    if (n <= 0 || !evictable()) return 0;
     /* One pass over the list as it was on entry. An entry a live sequence also holds is in use:
      * it moves to the back, stamped, so the list stays in clock order and the next call does not
-     * walk the same shared run. */
+     * walk the same shared run. Once nothing is the cache's alone, the rest of the list is shared
+     * and the pass ends. */
     const uint64_t now = rad_mono_ns();
     for (int64_t seen = (int64_t)lru_.size(); done < n && seen > 0 && !lru_.empty(); --seen) {
         const BlockHash h = lru_.front();
@@ -663,27 +793,33 @@ int64_t PrefixCache::evict_lru(int64_t n) {
         lru_.pop_front();
         e.in_lru = false;
         release_blocks(e);
+        bool kept = false;
         if (tiers_) {
             /* Host copy landed: the entry leaves VRAM and stays in the index. */
             if (tiers_->droppable(h)) {
                 tiers_->drop_commit(h);
                 ++stats_.drops;
-                ++done;
-                continue;
+                kept = true;
+            } else {
+                tiers_->forget(h);
             }
-            tiers_->forget(h);
         }
-        map_.erase(it);
+        if (!kept) {
+            map_.erase(it);
+            ++stats_.evictions;
+        }
         ++done;
-        ++stats_.evictions;
+        if (!evictable()) break;
     }
     return done;
 }
 
-int64_t PrefixCache::trim(int64_t n_entries) { return trim_sparing(n_entries, nullptr); }
+int64_t PrefixCache::trim(int64_t n_entries) { return trim_sparing(n_entries, 0); }
 
-int64_t PrefixCache::trim_sparing(int64_t n_entries,
-                                  const std::unordered_set<BlockHash, BlockHashHash>* spare) {
+int64_t PrefixCache::trim_sparing(int64_t n_entries, uint32_t spare) {
+    trim_waited_ = 0;
+    /* Every entry shared with a live sequence: the walk below would visit each and free none. */
+    if (n_entries <= 0 || !evictable()) return 0;
     /* Tiers attached but off count as no tiers: no copy will ever land, so do not wait for one. */
     const bool keep = tiers_ && tiers_->host_on();
     const uint64_t now = rad_mono_ns();
@@ -695,7 +831,7 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
         auto m = map_.find(h);
         if (m == map_.end()) { it = lru_.erase(it); continue; }
         Entry& e = m->second;
-        if (spare && spare->count(h)) { ++it; continue; }
+        if (spare != 0 && (e.mark == spare || held_.count(h) > 0)) { ++it; continue; }
         if (shared_with_live(e)) {
             /* In use: to the back, as in evict_lru. */
             auto next = std::next(it);
@@ -704,8 +840,9 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
             it = next;
             continue;
         }
-        /* Skip an entry whose copy is still in flight; one the tier cannot hold never gets a copy. */
-        if (keep && demotable_ && !tiers_->droppable(h)) { ++it; continue; }
+        /* Skip an entry whose copy is still in flight; one the tier cannot hold never gets a copy.
+         * Counted: landing the pending copies could let the next trim take these. */
+        if (keep && demotable_ && !tiers_->droppable(h)) { ++trim_waited_; ++it; continue; }
         it = lru_.erase(it);
         e.in_lru = false;
         release_blocks(e);
@@ -718,6 +855,8 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
             ++stats_.evictions;
         }
         ++done;
+        /* What is left is shared with a live sequence: nothing further down can go. */
+        if (!evictable()) break;
     }
     return done;
 }
@@ -981,15 +1120,23 @@ void PrefixCache::unindex_ckpt(uint64_t session, const BlockHash& key) {
 void PrefixCache::hold(uint64_t req, const std::vector<int32_t>& tokens,
                        const std::vector<MMContentKey>& mm) {
     if (!enabled_ || !tiers_ || tokens.empty() || holds_.count(req)) return;
-    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    const std::vector<BlockHash> hs =
+        chain_all(tokens, mm, ((int64_t)tokens.size() - 1) / block_size_);
+    hold(req, seq_of(tokens, hs));
+}
+
+void PrefixCache::hold(uint64_t req, const ChainedSeq& s) {
+    if (!enabled_ || !tiers_ || s.size() <= 0 || holds_.count(req)) return;
+    const int64_t n_full = std::min<int64_t>((s.size() - 1) / block_size_, s.n_hs);
     std::vector<BlockHash>& mine = holds_[req];
     for (int64_t b = 0; b < n_full; ++b) {
-        auto it = map_.find(hs[(size_t)b]);
+        const BlockHash& h = s.hs[(size_t)b];
+        auto it = map_.find(h);
         if (it == map_.end()) break;
-        if (!same_tokens(it->second, tokens.data() + b * block_size_)) break;
-        mine.push_back(hs[(size_t)b]);
-        ++held_[hs[(size_t)b]];
+        if (!same_tokens(it->second, s.span(b * block_size_, block_size_, tok_scratch_.data())))
+            break;
+        mine.push_back(h);
+        ++held_[h];
     }
 }
 

@@ -162,6 +162,18 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
                           int64_t depth) {
     if (!host_on()) return;
     std::lock_guard lk(mu_);
+    used_locked(key, blocks, now_ns, depth);
+}
+
+void IdleTiers::note_used(const BlockHash* keys, const std::vector<int32_t>* const* blocks,
+                          int64_t n, uint64_t now_ns) {
+    if (!host_on() || !keys || !blocks || n <= 0) return;
+    std::lock_guard lk(mu_);
+    for (int64_t i = 0; i < n; ++i) used_locked(keys[i], *blocks[i], now_ns, i);
+}
+
+void IdleTiers::used_locked(const BlockHash& key, const std::vector<int32_t>& blocks,
+                            uint64_t now_ns, int64_t depth) {
     Rec& r = recs_[key];
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
     /* Before touch, which files a host record under it. */
@@ -217,6 +229,22 @@ void IdleTiers::drop_rooted(const BlockHash& key) {
     if (ro == roots_.end()) return;
     const std::vector<uint64_t> ids = ro->second;       /* drop_session rewrites the list */
     for (uint64_t id : ids) drop_session(id);
+}
+
+bool IdleTiers::any_off_device() const {
+    std::lock_guard lk(mu_);
+    return !host_lru_.empty();
+}
+
+void IdleTiers::off_device(const BlockHash* keys, int64_t n, std::vector<char>* out) const {
+    out->assign((size_t)std::max<int64_t>(n, 0), 0);
+    if (!keys || n <= 0) return;
+    std::lock_guard lk(mu_);
+    for (int64_t i = 0; i < n; ++i) {
+        auto it = recs_.find(keys[i]);
+        if (it != recs_.end() && !it->second.pending && it->second.tier != KVTier::Device)
+            (*out)[(size_t)i] = 1;
+    }
 }
 
 void IdleTiers::forget(const BlockHash& key) {
@@ -590,6 +618,12 @@ void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, i
     s.chain = chain;
     s.label = std::move(kept_label);
     at_root.push_back(id);
+}
+
+void IdleTiers::note_session(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
+                             uint64_t now_ns, const std::string& label) {
+    if (!chain || n <= 0) return;
+    note_session(id, std::vector<BlockHash>(chain, chain + n), n_tokens, now_ns, label);
 }
 
 void IdleTiers::drop_session(uint64_t id) {

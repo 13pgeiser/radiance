@@ -120,6 +120,10 @@ public:
      * index in its chain; among entries used at the same moment the deeper one is worth less. */
     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
                    int64_t depth = 0);
+    /* The same for a published chain, `blocks[i]` the entry blocks of `keys[i]` at depth i, under
+     * one lock for the chain rather than one a block. */
+    void note_used(const BlockHash* keys, const std::vector<int32_t>* const* blocks, int64_t n,
+                   uint64_t now_ns);
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
@@ -135,6 +139,12 @@ public:
     /* Device for keys this object has never seen: the cache holds them in the pool. */
     KVTier tier_of(const BlockHash& key) const;
     bool   resident_off_device(const BlockHash& key) const;
+    /* resident_off_device for `n` keys under one lock: `(*out)[i]` is 1 for each that is. */
+    void   off_device(const BlockHash* keys, int64_t n, std::vector<char>* out) const;
+    /* Whether any entry is resident off the card. A host record with no job out is exactly one on
+     * the host list, so this is that list's emptiness: a restore with nothing to bring back is
+     * answered without walking its chain. */
+    bool   any_off_device() const;
 
     /* ---------------- copy on idle ----------------
      *
@@ -240,6 +250,8 @@ public:
      * later turn extends is absorbed into it: one row per conversation, not per turn. */
     void note_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
                       uint64_t now_ns, const std::string& label = std::string());
+    void note_session(uint64_t id, const BlockHash* chain, int64_t n, int64_t n_tokens,
+                      uint64_t now_ns, const std::string& label = std::string());
     void set_model(const std::string& m) { model_ = m; }
     /* Newest activity first, tier histograms recomputed from the records. The walk takes the lock
      * in slices and yields between them (YieldingMutex), so rows may describe moments a few
@@ -328,6 +340,9 @@ private:
         HostLru::iterator it;
     };
 
+    /* note_used's body, the lock held. */
+    void used_locked(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
+                     int64_t depth);
     /* Blocks in VRAM with no host copy yet. */
     bool wants_copy(const Rec& r) const;
     void queue_copy(const BlockHash& key, Rec& r);
