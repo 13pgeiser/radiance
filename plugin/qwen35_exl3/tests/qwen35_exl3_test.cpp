@@ -11,7 +11,15 @@
 /* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
  * a/b as plain bf16 [48, 5120] and everything else as the fakes do. */
+/* A mixed container (test_exl3i): these weights answer exl3i encodings, every other the fakes' exl3 one. */
+struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; };
+static const V3Weight* V3_WEIGHTS = nullptr;
+static int N_V3 = 0;
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
+    for (int i = 0; source && i < N_V3; ++i)
+        if (!std::strcmp(source, V3_WEIGHTS[i].name))
+            return exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked, V3_WEIGHTS[i].rows,
+                                       V3_WEIGHTS[i].cols, out);
     if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
         *out = rad_enc_plain(RAD_BF16);
         if (shape) { shape[0] = 48; shape[1] = 5120; }
@@ -219,10 +227,71 @@ void test_act_modes() {
     }
 }
 
+/* EXL3-V3 weights beside exl3 ones: an exl3i weight declares its record plane (u32 [rows/16, (cols/16) m/2], a stacked
+ * weight's row parts in 16-row groups) and an exl3i_dense op with rate / codebook / act and no dtype; every other weight
+ * stays on exl3_dense; a tensor-parallel split of an exl3i weight is refused. */
+void test_exl3i() {
+    printf("[TEST] Checking exl3i (EXL3-V3) weights beside exl3 ones...\n");
+    static const V3Weight v3[] = {
+        { "blk.0.ffn_down.weight", 40, EXL3I_CB_MUL1I8, 0, 5120, 17408 },          /* K2.5 */
+        { "blk.0.ffn_gate_up.weight", 36, EXL3I_CB_MUL1I8, 1, 34816, 5120 },      /* K2.25, stacked */
+        { "blk.3.attn_qg.weight", 8, EXL3I_CB_MUL1I8, 0, 12288, 5120 },          /* K0.5 */
+        { "blk.1.ssm_out.weight", 100, EXL3I_CB_MUL1, 0, 5120, 6144 },           /* K6.25, plain mul1 */
+    };
+    V3_WEIGHTS = v3; N_V3 = 4;
+    RadModelMeta m = make_qwen35_meta(4);
+    RadEncoding enc4{};
+    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    {
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        RadBuilder b{};
+        b.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        int n3 = 0, ni = 0, seen = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == qwen35_exl3::kExl3DenseOp) { ++n3; continue; }
+            if (op.op != qwen35_exl3::kExl3iDenseOp) continue;
+            ++ni;
+            std::string rate, cb, act;
+            bool dtype = false;
+            for (const auto& p : op.p) {
+                if (p.key == "rate") rate = p.sval;
+                if (p.key == "codebook") cb = p.sval;
+                if (p.key == "act") act = p.sval;
+                if (p.key == "dtype") dtype = true;
+            }
+            assert(!dtype && act == "f16");
+            const auto& rec = b.weights[op.w[0] - 1];
+            for (int i = 0; i < 4; ++i) {
+                if (rec.name != std::string(v3[i].name) + ".record") continue;
+                ++seen;
+                char want[16];
+                assert(rate == exl3i_rate_str(v3[i].m, want) && cb == exl3i_codebook_name(v3[i].cb));
+                assert(rec.d.dtype == RAD_U32 && rec.d.rank == 2 && rec.d.shape[0] == v3[i].rows / 16 &&
+                       rec.d.shape[1] == exl3i_row_words(v3[i].cols, v3[i].m));
+                assert(rec.d.planes && !std::strcmp(rec.d.planes, "record"));
+                for (uint32_t j = 0; j < rec.d.n_row_parts; ++j) assert(rec.d.row_parts[j] * 16 == m.n_ff);
+                assert(op.w.size() == (size_t)(v3[i].stacked ? 4 : 3));
+            }
+        }
+        assert(ni == 4 && seen == 4);
+        printf("  -> OK (4 exl3i_dense ops with rate / codebook and their record planes, %d exl3_dense ops)\n", n3);
+    }
+    {
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
+        RadBuilder b{};
+        b.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);
+        printf("  -> OK (TP2 over exl3i weights refused)\n");
+    }
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
 int main() {
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
     test_act_modes();
+    test_exl3i();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
