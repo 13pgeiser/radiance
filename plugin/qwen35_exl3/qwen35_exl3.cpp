@@ -438,6 +438,9 @@ static const RadPluginInfo kPluginInfo = {
     ""
 };
 
+#include "rad_abi_layout.h"
+RAD_PLUGIN_ABI_LAYOUT_EXPORT
+
 extern "C" {
 
 uint32_t rad_plugin_abi_version(void) {
