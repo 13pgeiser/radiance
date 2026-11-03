@@ -1786,6 +1786,53 @@ TEST(n_streamed_choices_share_one_usage_chunk_after_every_final_chunk) {
 
 /* ================================================================== reasoning */
 
+TEST(reasoning_close_retry_closes_and_continues_once_on_eos) {
+    Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.reasoning_close_retry = true; } });
+    f.tmpl.think_open = "<think>";
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    f.tmpl.real_parser = close_marker_reply_parser();
+    REQUIRE(f.tmpl.real_parser != nullptr);
+    f.sched.reply_for = [](const std::vector<int32_t>& prompt) {
+        if (std::find(prompt.begin(), prompt.end(), (int32_t)'|') != prompt.end())
+            return std::string("Answer.");
+        return std::string("Careful reasoning") + '\0';
+    };
+
+    const std::string body = R"({"messages":[{"role":"user","content":"hi"}]})";
+    const json buffered = json::parse(f.post("/v1/chat/completions", body).body);
+    CHECK_EQ(buffered["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
+    CHECK_EQ(buffered["choices"][0]["message"]["reasoning_content"].get<std::string>(),
+             std::string("Careful reasoning"));
+    CHECK_EQ(buffered["choices"][0]["message"]["content"].get<std::string>(),
+             std::string("\n\nAnswer."));
+
+    HttpResponse stream = f.post("/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"stream":true})");
+    int bad = 0;
+    const std::string wire = drain(stream);
+    const std::vector<std::string> payloads = sse_payloads(wire, &bad);
+    CHECK_EQ(bad, 0);
+    std::string streamed_reasoning, streamed_content;
+    for (const std::string& payload : payloads) {
+        if (payload == "[DONE]") continue;
+        const json event = json::parse(payload);
+        if (event["choices"].empty()) continue;
+        const json& delta = event["choices"][0]["delta"];
+        if (delta.contains("reasoning_content"))
+            streamed_reasoning += delta["reasoning_content"].get<std::string>();
+        if (delta.contains("content")) streamed_content += delta["content"].get<std::string>();
+    }
+    CHECK_EQ(streamed_reasoning, std::string("Careful reasoning"));
+    CHECK_EQ(streamed_content, std::string("\n\nAnswer."));
+    CHECK(has(wire, "\"finish_reason\":\"stop\""));
+    CHECK_EQ(f.sched.prompts.size(), (size_t)4);
+    CHECK(std::find(f.sched.prompts[1].begin(), f.sched.prompts[1].end(), (int32_t)'|') !=
+          f.sched.prompts[1].end());
+    CHECK(!f.sched.seen[1].sp.reasoning.known());
+    CHECK(f.sched.seen[1].max_tokens < f.sched.seen[0].max_tokens);
+}
+
 /* How much of completion_tokens was reasoning, on both paths: the reply opens inside the block
  * (the render says so), and `|` (one token to FakeTokenizer) closes it after three body tokens,
  * so four of the seven tokens are reasoning, the close included. A model whose block cannot be

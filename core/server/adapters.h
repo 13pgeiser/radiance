@@ -375,6 +375,7 @@ public:
     }
     int32_t eos() const override { return vocab_->eos(); }
     int32_t bos() const override { return vocab_->bos(); }
+    bool is_eog(int32_t id) const override { return vocab_->is_eog(id); }
 
     VocabInfo vocab_info() const override {
         VocabInfo i;

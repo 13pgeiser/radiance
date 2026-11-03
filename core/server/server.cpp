@@ -41,6 +41,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
+    lim_.reasoning_close_retry = opt_.reasoning_close_retry;
     lim_.default_sampling = opt_.default_sampling;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
@@ -540,7 +541,11 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             g.index = idx;
             g.prompt_index = (int)p;
             g.sink = std::make_shared<Sink>();
+            g.attempts.push_back(g.sink);
             if (r.want_logprobs) g.sink->enable_logprobs(r.n_logprobs);
+            g.lora_slot = lora_slot;
+            g.lora_uid = lora_uid;
+            g.use_control_vector = projection_on;
             g.think.start(r.sp.reasoning);
             g.detok = deps_.tok->detokenizer(r.stop, r.preserved_tokens);
             if (!g.detok) {
@@ -614,7 +619,7 @@ std::optional<HttpResponse> Server::abandoned(const HttpRequest& req,
 
 void Server::cancel_all(std::vector<Generation>& gens, bool count_disconnect) {
     for (auto& g : gens) {
-        if (g.sink->done()) continue;
+        if (!g.sink || g.sink->done()) continue;
         g.sink->request_cancel();
         deps_.sched->cancel(g.id);
     }
@@ -631,9 +636,15 @@ void Server::retire(std::vector<Generation>& gens) {
     for (auto& g : gens) {
         if (g.retired) continue;
         g.retired = true;
-        if (!g.id) continue;
-        if (g.sink->done()) deps_.sched->reap(g.id);
-        else pending.push_back(g.sink);
+        if (g.attempts.empty()) {
+            if (!g.sink || !g.sink->id) continue;
+            if (g.sink->done()) deps_.sched->reap(g.sink->id);
+            else pending.push_back(g.sink);
+        } else for (const auto& sink : g.attempts) {
+            if (!sink || !sink->id) continue;
+            if (sink->done()) deps_.sched->reap(sink->id);
+            else pending.push_back(sink);
+        }
     }
     if (pending.empty()) return;
     std::lock_guard<std::mutex> lk(grave_m_);
@@ -666,6 +677,93 @@ static std::vector<LogprobEntry> kept_logprobs(const std::vector<LogprobEntry>& 
     return std::vector<LogprobEntry>(lp.begin(), lp.begin() + (long)lp_before_cut(lp, 0, cut));
 }
 
+bool Server::retry_open_reasoning(const OaiRequest& r, Generation& g) {
+    if (!r.reasoning_close_retry || r.endpoint != Endpoint::Chat || g.reasoning_close_retry_used ||
+        r.ignore_eos || r.want_logprobs || r.continued.size() || !r.reply_parser ||
+        !r.sp.reasoning.known() || !g.think.inside() || g.retry_tokens.empty())
+        return false;
+    /* A strict grammar describes the whole first response and cannot safely be resumed from a
+     * synthetic close. Lazy tool grammars can be re-seeded from the complete generated prefix. */
+    if (!r.sp.grammar.empty() && !r.sp.grammar_lazy) return false;
+
+    /* Do not alter a reply that already has answer text, a complete tool call, or a partial call.
+     * The parser is per request, so this check agrees with the reader the stream already fed. */
+    std::unique_ptr<IReplyReader> reader = r.reply_parser->open();
+    reader->feed(g.text, nullptr);
+    reader->finish(nullptr);
+    const ParsedMessage parsed = reader->message();
+    if (!parsed.content.empty() || !parsed.tool_calls.empty() || parsed.open_call) return false;
+
+    std::vector<int32_t> generated = g.retry_tokens;
+    /* This policy is specifically for a sampled end-of-generation token, not any other way the
+     * sink might report a stop. Keep the accepted prefix intact and omit only that terminal EOG. */
+    if (generated.empty() || !deps_.tok->is_eog(generated.back())) return false;
+    generated.pop_back();
+
+    const int32_t close = r.sp.reasoning.close;
+    const std::string close_text = deps_.tok->token_bytes(close);
+    if (close_text.empty()) return false;
+    std::vector<int32_t> suffix{ close };
+    const std::vector<int32_t> spaces = deps_.tok->encode("\n\n", false, false);
+    suffix.insert(suffix.end(), spaces.begin(), spaces.end());
+    if (suffix.empty()) return false;
+    const std::string suffix_text = close_text + deps_.tok->decode(spaces);
+
+    int64_t used = 0;
+    for (const auto& attempt : g.attempts) used += attempt->n_produced();
+    const int64_t remaining = (int64_t)r.max_tokens - used - (int64_t)suffix.size();
+    if (remaining < 1) return false;
+
+    Request rq;
+    rq.prompt = r.prompts[(size_t)g.prompt_index].tokens;
+    rq.prompt.insert(rq.prompt.end(), generated.begin(), generated.end());
+    rq.prompt.insert(rq.prompt.end(), suffix.begin(), suffix.end());
+    if (rq.prompt.size() > (size_t)INT32_MAX) return false;
+    rq.sp = r.sp;
+    rq.sp.seed += (uint64_t)(g.index % std::max(1, r.n)) + (uint64_t)std::max(1, r.n);
+    rq.sp.reasoning = ReasoningSpan{};
+    rq.sp.thinking_budget = -1;
+    rq.sp.grammar_prefix += g.text + suffix_text;
+    rq.max_tokens = (int32_t)remaining;
+    rq.stop = r.stop;  /* the continuation is after the synthetic reasoning close */
+    rq.ignore_eos = false;
+    rq.priority = r.priority;
+    rq.stream = r.stream;
+    rq.media = r.prompts[(size_t)g.prompt_index].media;
+    rq.session_label = r.session_label;
+    rq.lora_slot = g.lora_slot;
+    rq.lora_uid = g.lora_uid;
+    rq.sp.use_control_vector = g.use_control_vector;
+
+    std::string why;
+    if (deps_.sched->admit(rq.sp, &why) < 0) return false;
+    auto sink = std::make_shared<Sink>();
+    rq.sink = sink.get();
+    std::unique_ptr<IDetokenizer> detok = deps_.tok->detokenizer(r.stop, r.preserved_tokens);
+    if (!detok) return false;
+    std::vector<Request> requests;
+    requests.push_back(std::move(rq));
+    std::vector<uint64_t> ids;
+    deps_.sched->submit_all(requests, &ids);
+    if (ids.empty() || ids[0] == 0) return false;
+
+    sink->id = ids[0];
+    g.attempts.push_back(sink);
+    g.sink = std::move(sink);
+    g.id = ids[0];
+    g.detok = std::move(detok);
+    g.text += suffix_text;
+    g.think.st = ReasoningCount::Done;
+    g.retry_tokens.clear();
+    g.reasoning_close_retry_used = true;
+    g.progress_sent = -1;
+    g.finish = Finish::None;
+    g.closed = false;
+    RAD_INFO("req %s reasoning-close retry: closed the open reasoning span and continued once",
+             r.id.c_str());
+    return true;
+}
+
 bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
     bool progress = false;
     SinkToken buf[128];
@@ -690,6 +788,8 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
             progress = true;
             for (size_t i = 0; i < n; ++i) {
                 g.think.push(r.sp.reasoning, buf[i].token);
+                if (r.reasoning_close_retry && !g.reasoning_close_retry_used)
+                    g.retry_tokens.push_back(buf[i].token);
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
@@ -773,6 +873,10 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
             if (!tail.empty()) { g.text += tail; progress = true; }
             g.finish = g.sink->finish_reason();
             if (g.sink->overflowed()) metrics_.observe_overflow();
+            if (g.finish == Finish::Stop && retry_open_reasoning(r, g)) {
+                progress = true;
+                continue;
+            }
             g.closed = true;
             progress = true;
         }
@@ -790,8 +894,19 @@ UsageOut Server::usage_of(const OaiRequest& r, const std::vector<Generation>& ge
     for (const auto& p : r.prompts) u.prompt += (int64_t)p.tokens.size();
     if (r.sp.reasoning.known()) u.reasoning = 0;
     for (const auto& g : gens) {
-        u.completion += g.sink->n_produced();
-        if (g.prompt_index * r.n == g.index) u.cached += g.sink->n_cached();
+        const auto add_attempt = [&](const std::shared_ptr<Sink>& s, bool retry) {
+            if (!s) return;
+            u.completion += s->n_produced();
+            if (retry) {
+                u.prompt += s->n_prompt();
+                u.cached += s->n_cached();
+            } else if (g.prompt_index * r.n == g.index) {
+                u.cached += s->n_cached();
+            }
+        };
+        if (g.attempts.empty()) add_attempt(g.sink, false);
+        else for (size_t i = 0; i < g.attempts.size(); ++i)
+            add_attempt(g.attempts[i], i != 0);
         if (u.reasoning >= 0) u.reasoning += g.think.tokens;
     }
     return u;
@@ -833,10 +948,23 @@ TimingsOut Server::timings_of(const Sink* const* sinks, size_t n, int64_t receiv
     return t;
 }
 
+TimingsOut Server::timings_of(const Generation& g, int64_t received_ns) {
+    if (g.attempts.empty()) {
+        const Sink* one = g.sink.get();
+        return timings_of(&one, 1, received_ns);
+    }
+    std::vector<const Sink*> v;
+    v.reserve(g.attempts.size());
+    for (const auto& s : g.attempts) v.push_back(s.get());
+    return timings_of(v.data(), v.size(), received_ns);
+}
+
 TimingsOut Server::timings_of(const std::vector<Generation>& gens, int64_t received_ns) {
     std::vector<const Sink*> v;
-    v.reserve(gens.size());
-    for (const auto& g : gens) v.push_back(g.sink.get());
+    for (const auto& g : gens) {
+        if (g.attempts.empty()) v.push_back(g.sink.get());
+        else for (const auto& s : g.attempts) v.push_back(s.get());
+    }
     return timings_of(v.data(), v.size(), received_ns);
 }
 
@@ -875,17 +1003,25 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
     int64_t n_gen = 0;
     double ttft = -1.0, tpot = -1.0, decode = -1.0, e2e = 0.0;
     for (const auto& g : gens) {
-        int64_t produced = g.sink->n_produced();
+        const auto& attempts = g.attempts;
+        int64_t produced = 0;
+        for (const auto& s : attempts.empty()
+                                 ? std::vector<std::shared_ptr<Sink>>{ g.sink } : attempts)
+            if (s) produced += s->n_produced();
         n_gen += produced;
-        e2e = std::max(e2e, (double)g.sink->age_ns() * 1e-9);
-        int64_t tf = g.sink->t_first_token_ns(), tl = g.sink->t_last_token_ns();
+        const Sink* first = attempts.empty() ? g.sink.get() : attempts.front().get();
+        const Sink* last = attempts.empty() ? g.sink.get() : attempts.back().get();
+        if (!first || !last) continue;
+        e2e = std::max(e2e, (double)first->age_ns() * 1e-9);
+        const int64_t tf = first->t_first_token_ns(), tl = last->t_last_token_ns();
         if (tf >= 0) {
-            double t = (double)tf * 1e-9;
+            const double t = (double)tf * 1e-9;
             ttft = ttft < 0 ? t : std::min(ttft, t);
-            if (produced > 1 && tl > tf) {
-                double d = (double)(tl - tf) * 1e-9;
+            const int64_t last_from_first = last->t_start_ns() - first->t_start_ns() + tl;
+            if (produced > 1 && last_from_first > tf) {
+                const double d = (double)(last_from_first - tf) * 1e-9;
                 decode = decode < 0 ? d : std::max(decode, d);
-                double per = d / (double)(produced - 1);
+                const double per = d / (double)(produced - 1);
                 tpot = tpot < 0 ? per : std::max(tpot, per);
             }
         }
@@ -1259,8 +1395,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             /* llama.cpp's `timings_per_token`: this choice's timings so far on every chunk. */
             TimingsOut now;
             if (st->r.timings_per_token) {
-                const Sink* one = g.sink.get();
-                now = timings_of(&one, 1, st->r.t_received_ns);
+                now = timings_of(g, st->r.t_received_ns);
                 if (g.delta) g.delta->set_timings(now);
             }
             if (st->r.endpoint == Endpoint::Chat) {
@@ -1308,8 +1443,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             for (auto& g : st->gens) {
                 /* Each choice's own timings on its final chunk, as llama.cpp sends them, so they
                  * arrive even without a usage chunk. */
-                const Sink* one = g.sink.get();
-                const TimingsOut gt = timings_of(&one, 1, st->r.t_received_ns);
+                const TimingsOut gt = timings_of(g, st->r.t_received_ns);
                 /* The 200 headers are already sent, so a failed generation becomes an error event
                  * in the stream; a silent end would pass a truncated answer as complete. */
                 ApiError e;

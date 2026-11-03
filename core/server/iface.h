@@ -339,6 +339,10 @@ public:
         std::string kind;            /* "bpe", "spm", "wpm", ... -- how it splits */
     };
     virtual VocabInfo vocab_info() const { return VocabInfo{}; }
+    virtual bool is_eog(int32_t id) const {
+        const VocabInfo i = vocab_info();
+        return id >= 0 && (id == i.eos || id == i.eot);
+    }
 
     /* The raw piece an id stands for, not its decoded text: /tokenize's `return_token_strs` shows
      * what the tokeniser chose, and decoding one id at a time would turn a byte-fallback token

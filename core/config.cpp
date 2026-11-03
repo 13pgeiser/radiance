@@ -261,6 +261,8 @@ static const Flag g_flags[] = {
     "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"
     "                                    so a client's max_tokens is not spent on reasoning alone. Unset is no\n"
     "                                    limit. Needs a reasoning block that ends in one token, as </think> is" },
+    { "--reasoning-close-retry", nullptr, "on end-of-turn inside an open reasoning block, insert its closing marker\n"
+    "                                    and continue once (experimental; off by default)" },
     { "--typical-p",          "F",      "default typical_p, (0, 1]. This flag and the eleven below set the default\n"
     "                                    for requests that do not name the field; a request that names it wins" },
     { "--presence-penalty",   "F",      "default presence_penalty, [-2, 2]" },
@@ -742,6 +744,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->control_vector = v;
         }
+        else if (S("--reasoning-close-retry")) c->reasoning_close_retry = true;
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
         else if (S("--prefill-span"))          { if (!num(1, INT32_MAX, &c->prefill_span)) return RAD_E_INVAL; }
@@ -1425,6 +1428,8 @@ const ShowRow kShow[] = {
     { "--reasoning-effort-map", [](const Config& c) { return joined(c.reasoning_effort_map, "="); } },
     { "--thinking-token-budget", [](const Config& c) {
           return c.thinking_token_budget < 0 ? std::string("none") : num(c.thinking_token_budget); } },
+    { "--reasoning-close-retry", [](const Config& c) {
+          return c.reasoning_close_retry ? std::string("enabled") : std::string("off"); } },
     { "--typical-p",          [](const Config& c) { return opt(c.sample_typical_p, "the request default"); } },
     { "--presence-penalty",   [](const Config& c) { return opt(c.sample_pres_penalty, "the request default"); } },
     { "--frequency-penalty",  [](const Config& c) { return opt(c.sample_freq_penalty, "the request default"); } },

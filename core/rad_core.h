@@ -1061,6 +1061,8 @@ struct Config {
     std::map<std::string, std::string> reasoning_effort_map;
     /* --thinking-token-budget: the chat endpoint's default `thinking_token_budget`, -1 for none. */
     int64_t     thinking_token_budget = -1;
+    /* --reasoning-close-retry: continue once when EOS leaves a parsed reasoning span open. */
+    bool        reasoning_close_retry = false;
     int         port = 8000;
     /* --api-key: the bearer key every request but the probes and the dashboard page must carry.
      * Empty serves without one. */

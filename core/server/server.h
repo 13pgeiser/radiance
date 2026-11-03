@@ -137,6 +137,8 @@ struct ServerOptions {
     /* Deployment default for `thinking_token_budget`, -1 for none. See
      * OaiLimits::default_thinking_budget. */
     int64_t     default_thinking_budget = -1;
+    /* Recover one generation that stops while its reasoning block remains open. Experimental. */
+    bool        reasoning_close_retry = false;
     /* Sampling for a request that sends no sampler fields; only the sampler knobs are read. See
      * OaiLimits::default_sampling. */
     SamplingParams default_sampling;
@@ -274,6 +276,7 @@ private:
 
     static UsageOut usage_of(const OaiRequest& r, const std::vector<Generation>& gens);
     static TimingsOut timings_of(const Sink* const* sinks, size_t n, int64_t received_ns);
+    static TimingsOut timings_of(const Generation& g, int64_t received_ns);
     static TimingsOut timings_of(const std::vector<Generation>& gens, int64_t received_ns);
 
     void register_routes();
@@ -430,6 +433,8 @@ private:
 
     /* Drain sinks into decoded text. Returns true if anything new arrived. */
     bool  pump(std::vector<Generation>& gens, const OaiRequest& r);
+    /* One bounded Strata-style recovery: close an open reasoning block and continue after EOS. */
+    bool  retry_open_reasoning(const OaiRequest& r, Generation& g);
     bool  all_done(const std::vector<Generation>& gens) const;
 
     HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r);

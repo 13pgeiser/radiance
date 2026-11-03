@@ -375,11 +375,12 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(!d.proceed_incompatible);
     CHECK(!d.profile_ops);
     CHECK(!d.live_view);
+    CHECK(!d.reasoning_close_retry);
 
     Config c;
     CHECK_EQ(parse({ "--deterministic", "--no-prefix-cache", "--debug-placement",
                      "--debug-accept-reference-kernels", "--profile-ops", "--live",
-                     "--proceed-with-incompatible-configuration" }, &c), RAD_OK);
+                     "--proceed-with-incompatible-configuration", "--reasoning-close-retry" }, &c), RAD_OK);
     CHECK(c.deterministic);
     CHECK(!c.prefix_cache);
     CHECK(c.debug_placement);
@@ -387,6 +388,7 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(c.proceed_incompatible);
     CHECK(c.profile_ops);
     CHECK(c.live_view);
+    CHECK(c.reasoning_close_retry);
 }
 
 /* The graph dump implies the selection table: without the kernel chosen for each node, the graph

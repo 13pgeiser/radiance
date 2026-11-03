@@ -124,6 +124,8 @@ struct OaiRequest {
     std::string stops_after;
     /* Generate past end-of-text, to max_tokens. See Request::ignore_eos. */
     bool        ignore_eos = false;
+    /* Deployment policy: close an open reasoning span and continue once after EOS. */
+    bool        reasoning_close_retry = false;
     int             priority = 0;
 
     std::vector<PromptInput> prompts;   /* /v1/completions accepts a batch; chat has exactly one */
@@ -221,6 +223,7 @@ struct OaiLimits {
      * leaves no answer. Applied only to a request that names no budget, and only where the
      * reply's reasoning block can be counted. */
     int64_t     default_thinking_budget = -1;
+    bool        reasoning_close_retry = false;
 
     /* The sampler a request that sends no sampler fields is served with, field by field.
      *

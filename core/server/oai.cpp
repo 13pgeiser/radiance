@@ -1856,6 +1856,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->id = random_id("chatcmpl-");
     out->created = unix_now();
     out->model = lim.model_id;
+    out->reasoning_close_retry = lim.reasoning_close_retry;
     if (!lim.version.empty()) out->system_fingerprint = "radiance-" + lim.version;
     if (!get_str(b, "model", &out->model, err)) return RAD_E_INVAL;
     if (out->model.empty()) out->model = lim.model_id;

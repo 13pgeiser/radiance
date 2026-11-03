@@ -18,6 +18,16 @@ namespace server {
 
 struct Server::Generation {
     std::shared_ptr<Sink>         sink;
+    /* All attempts for one API choice. `sink` is the active/final attempt; earlier completed
+     * sinks remain here until their stats are accounted and scheduler ids reaped. */
+    std::vector<std::shared_ptr<Sink>> attempts;
+    /* The first attempt's exact generated ids, retained only for the bounded close-and-continue
+     * recovery. The terminal EOG is removed before constructing the continuation prompt. */
+    std::vector<int32_t> retry_tokens;
+    bool reasoning_close_retry_used = false;
+    int32_t lora_slot = -1;
+    uint64_t lora_uid = 0;
+    bool use_control_vector = false;
     /* The runtime LoRA adapter this choice runs with, held so it cannot be unloaded under it. */
     std::shared_ptr<void>         lora_hold;
     std::unique_ptr<IDetokenizer> detok;

@@ -96,6 +96,7 @@ struct FakeTokenizer : ITokenizer {
     }
     int32_t eos() const override { return 0; }
     int32_t bos() const override { return 1; }
+    bool is_eog(int32_t id) const override { return id == 0; }
     VocabInfo vocab_info() const override {
         VocabInfo i;
         i.n_tokens = 1006;
@@ -371,6 +372,20 @@ inline std::shared_ptr<IReplyParser> qwen_reply_parser(const json& tools) {
 }
 
 /* Hy-Memory's native outer call section, name prefix, and tagged argument wire format. */
+inline std::shared_ptr<IReplyParser> close_marker_reply_parser() {
+    ChatFormat f;
+    f.reasoning_open = "<think>";
+    f.reasoning_close = "|";
+    std::shared_ptr<const ReplyFormat> rf;
+    std::string why;
+    if (ReplyFormat::compile(f, &rf, &why) < 0) return nullptr;
+    ReplyOptions ro;
+    ro.generation_prompt = "<assistant><think>";
+    std::shared_ptr<const ReplyParser> rp;
+    if (ReplyParser::create(rf, ro, &rp, &why) < 0) return nullptr;
+    return std::make_shared<ReplyParserBridge>(rp);
+}
+
 inline std::shared_ptr<IReplyParser> hyv3_reply_parser(const json& tools) {
     ChatFormat f;
     f.reasoning_open = "<think>";
