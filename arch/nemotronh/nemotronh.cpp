@@ -295,8 +295,9 @@ struct LatentMoe {
         RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.h, w.lat.x));
-        /* The routed arm reads the latent's codes unless its experts are bf16. */
-        if (!ms.cfg.expert_bf16) RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
+        /* The routed arm reads the latent's codes unless its experts are bf16 (or llama.cpp's blocks, which
+         * read the bf16 activation too). */
+        if (!ms.cfg.expert_bf16 && !ms.cfg.expert_ggml) RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
         Geom ge = g;
         ge.n_embd = s.latent;
         ge.n_ff_all = s.ff[(size_t)l];
@@ -838,7 +839,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.router_bias = nm.ckpt("%s.gate.e_score_correction_bias", pre);
         ms.experts = nm.ckpt("%s.experts", pre);
         RAD_ARCH_TRY(MoeFP8::probe(b, nm, l, ms, &c));
-        any_bf16 = any_bf16 || c.expert_bf16;
+        any_bf16 = any_bf16 || c.expert_bf16 || c.expert_ggml;
     }
     /* Whole experts per rank for a calibration run and for bf16 experts: rank r owns experts
      * [r E/W, (r+1) E/W) of each layer. */
