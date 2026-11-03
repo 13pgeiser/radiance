@@ -4,6 +4,7 @@
 #include "rad_plugin.h"
 
 #include <nlohmann/json.hpp>
+#include <set>
 
 #include <algorithm>
 #include <filesystem>
@@ -1113,8 +1114,28 @@ int Checkpoint::open_safetensors(const std::string& path) {
         }
     }
     detect_import();
+    retag_modelopt_blocks();
     meta_.finish();
     return RAD_OK;
+}
+
+/* ModelOpt's GGUF-block layers: `X.weight` is U8 [.., blocks, block_bytes]; read it as the GGUF block
+ * tensor of that type, logical [.., blocks * values per block]. */
+void Checkpoint::retag_modelopt_blocks() {
+    if (import_ != Import::ModelOpt || mo_blocks_.empty()) return;
+    for (const auto& kv : mo_blocks_) {
+        auto it = index_.find(kv.first + ".weight");
+        if (it == index_.end()) continue;
+        SrcTensor& t = tensors_[it->second];
+        const GgufDtype* gd = gguf_dtype(kv.second);
+        if (!gd || t.rad_dtype != RAD_U8 || t.shape.size() < 2 ||
+            t.shape.back() != (int64_t)gd->block_bytes)
+            continue;
+        t.shape.pop_back();
+        t.shape.back() *= gd->blck;
+        t.ggml = kv.second;
+        t.rad_dtype = RAD_DT_INVALID;
+    }
 }
 
 /* Companion models: a folder beside the model's own weights holding a model of its own (its
@@ -1370,32 +1391,49 @@ void Checkpoint::detect_import() {
          * AWQ-scaled one ships a pre_quant_scale this does not apply) is refused by name. */
         std::vector<std::string> algos;
         const std::string ql = "quantization_config.quantized_layers.";
+        std::unordered_map<std::string, std::string> l_algo, l_gs;
         for (size_t i = 0; i < meta_.keys.size(); ++i) {
             const std::string& k = meta_.keys[i];
-            const std::string tail = ".quant_algo";
-            if (k.rfind(ql, 0) == 0 && k.size() > ql.size() + tail.size() &&
-                k.compare(k.size() - tail.size(), tail.size(), tail) == 0)
-                algos.push_back(meta_.vals[i]);
-            const std::string gtail = ".group_size";
-            if (k.rfind(ql, 0) == 0 && k.size() > ql.size() + gtail.size() &&
-                k.compare(k.size() - gtail.size(), gtail.size(), gtail) == 0 &&
-                meta_.vals[i] != "16" && import_why_.empty())
-                import_why_ = "ModelOpt's '" + k.substr(ql.size(), k.size() - ql.size() -
-                                                         gtail.size()) +
-                              "' has group_size " + meta_.vals[i] + "; NVFP4 is read in groups of 16";
+            if (k.rfind(ql, 0) != 0) continue;
+            for (const char* t : { ".quant_algo", ".group_size" }) {
+                const std::string tail = t;
+                if (k.size() > ql.size() + tail.size() &&
+                    k.compare(k.size() - tail.size(), tail.size(), tail) == 0)
+                    (tail == ".quant_algo" ? l_algo : l_gs)[k.substr(ql.size(), k.size() - ql.size() - tail.size())] =
+                        meta_.vals[i];
+            }
+        }
+        /* NVIDIA's 24GB release (MIXED_PRECISION): llama.cpp's IQ2_XXS for the experts and Q8_0 for the dense
+         * linears and the head, both as ggml blocks [N, K / block, bytes] in U8 (`packing: ggml`), and W4A16_NVFP4
+         * (the NVFP4 tensor form above) for the Mamba projections. A block type's group_size is its own (256,
+         * 32); only the FP4 layers are read in groups of 16. */
+        for (const auto& la : l_algo) {
+            algos.push_back(la.second);
+            const bool fp4 = la.second == "NVFP4" || la.second == "W4A16_NVFP4";
+            auto g = l_gs.find(la.first);
+            if (fp4 && g != l_gs.end() && g->second != "16" && import_why_.empty())
+                import_why_ = "ModelOpt's '" + la.first + "' has group_size " + g->second +
+                              "; NVFP4 is read in groups of 16";
+            if (la.second == "IQ2_XXS") mo_blocks_[la.first] = 16;
+            else if (la.second == "Q8_0") mo_blocks_[la.first] = 8;
         }
         const std::string top = qc("quant_algo");
         if (top != "MIXED_PRECISION") algos.push_back(top);
-        if (top == "NVFP4" && !qc("group_size").empty() && qc("group_size") != "16" &&
+        if ((top == "NVFP4" || top == "W4A16_NVFP4") && !qc("group_size").empty() && qc("group_size") != "16" &&
             import_why_.empty())
             import_why_ = "ModelOpt's NVFP4 here has group_size " + qc("group_size") +
                           "; it is read in groups of 16";
         if (algos.empty() && import_why_.empty())
             import_why_ = "ModelOpt's quantization_config names no quant_algo";
-        for (const std::string& a : algos)
-            if (a != "NVFP4" && a != "FP8" && import_why_.empty())
-                import_why_ = "ModelOpt's quant_algo '" + a + "' is not one this reads; NVFP4 "
-                              "and FP8 (per tensor), alone or per layer, are";
+        {
+            std::set<std::string> seen;
+            for (const std::string& a : algos)
+                if (a != "NVFP4" && a != "W4A16_NVFP4" && a != "FP8" && a != "IQ2_XXS" && a != "Q8_0" &&
+                    seen.insert(a).second && import_why_.empty())
+                    import_why_ = "ModelOpt's quant_algo '" + a + "' is not one this reads; NVFP4, "
+                                  "W4A16_NVFP4, FP8 (per tensor) and the GGUF blocks IQ2_XXS and Q8_0, "
+                                  "alone or per layer, are";
+        }
         if (import_why_.empty()) import_ = Import::ModelOpt;
         else import_why_ = "modelopt: " + import_why_;
     } else if (qm == "paroquant") {
