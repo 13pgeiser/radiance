@@ -1,7 +1,7 @@
 # exl3quant -- the `exl3` quantiser plugin: imports an exllamav3 export (turboderp's Qwen3.8-27B
 # size ladder) into the canonical EXL3 encoding. Host code only; builds the same with or without HIP.
 #
-# Standalone against an installed radiance 1.15.1 (plugin ABI 32):
+# Standalone against an installed radiance 1.16.0 (plugin ABI 33):
 #   cmake -S plugin/exl3quant -B build-exl3quant -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-1.12.0
 #   cmake --build build-exl3quant -j4
 # In radiance's tree it is an ordinary quantiser plugin (rad_add_plugin is already defined).
@@ -11,10 +11,10 @@ if(NOT COMMAND rad_add_plugin)
   set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_BINARY_DIR}/home" CACHE PATH "the $RADIANCE_HOME this build installs under")
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
-  set(EXL3QUANT_ABI 32)
+  set(EXL3QUANT_ABI 33)
   if(NOT RADIANCE_ABI_VERSION EQUAL EXL3QUANT_ABI)
     message(FATAL_ERROR "exl3quant is written against radiance plugin ABI ${EXL3QUANT_ABI} "
-                        "(radiance 1.15.1); the radiance found has ABI ${RADIANCE_ABI_VERSION}. "
+                        "(radiance 1.16.0); the radiance found has ABI ${RADIANCE_ABI_VERSION}. "
                         "Point CMAKE_PREFIX_PATH at a matching install (RADIANCE_VERSION).")
   endif()
   enable_testing()

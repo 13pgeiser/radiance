@@ -1,5 +1,5 @@
 # qwen35_exl3 architecture plugin
-# Out-of-tree build against installed Radiance 1.15.1 (ABI 32)
+# Out-of-tree build against installed Radiance 1.16.0 (ABI 33)
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
@@ -7,9 +7,9 @@ if(NOT COMMAND rad_add_plugin)
   set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_BINARY_DIR}/home" CACHE PATH "the \$RADIANCE_HOME this build installs under")
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
-  set(QWEN35_EXL3_ABI 32)
+  set(QWEN35_EXL3_ABI 33)
   if(NOT RADIANCE_ABI_VERSION EQUAL QWEN35_EXL3_ABI)
-    message(FATAL_ERROR "qwen35_exl3 is written against radiance plugin ABI ${QWEN35_EXL3_ABI} (radiance 1.15.1); "
+    message(FATAL_ERROR "qwen35_exl3 is written against radiance plugin ABI ${QWEN35_EXL3_ABI} (radiance 1.16.0); "
                         "the radiance found has ABI ${RADIANCE_ABI_VERSION}. Point CMAKE_PREFIX_PATH at a matching "
                         "install (RADIANCE_VERSION).")
   endif()
