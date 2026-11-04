@@ -28,8 +28,15 @@ enum class Hidden : uint8_t {
     GlobalOffsetX, GlobalOffsetY, GlobalOffsetZ,
     GridDims,
     DynamicLds,
+    HostCallBuffer, /* hidden_hostcall_buffer: the LLVM 24 code objects' hostcall slot. A kernel
+                     * that does not call the hostcall builtin never reads it, so the backend
+                     * leaves it zeroed; it must be recognised or the whole kernel is refused. */
     Unsupported,    /* anything else: a kernel that wants it is refused by name */
 };
+
+/* KernelRec's per-kind slot table (aql.cpp) is indexed by (int)Hidden, so it must span every
+ * writable kind; growing the enum past the table is a silent out-of-bounds write. */
+static_assert((int)Hidden::Unsupported < 20, "KernelRec::hid[] must cover every Hidden kind");
 
 struct KernelArg {
     uint32_t offset = 0;

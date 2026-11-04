@@ -1052,6 +1052,42 @@ TEST(group_router_selects_only_inside_the_best_groups) {
     CHECK_EQ(run("router_sigmoid_group_topk", bad), RAD_E_SHAPE);
 }
 
+TEST(group_router_at_the_tiny_geometry_keeps_four_of_eight_sixteen_expert_groups) {
+    T lg(RAD_F32, { 1, 128 }), bias(RAD_F32, { 128 }), ids(RAD_I32, { 1, 8 }), w(RAD_F32, { 1, 8 });
+    // One planted expert a group (16 a group): p 0.90, 0.30, 0.85, 0.10, 0.80, 0.05, 0.75, 0.70,
+    // and a floor of 0.001 everywhere else. The planted sums lead, so topk_group 4 keeps groups
+    // 0, 2, 4 and 6: the four largest planted experts are in, groups 1, 3, 5 and 7 bring nothing.
+    const float planted[8] = { 0.90f, 0.30f, 0.85f, 0.10f, 0.80f, 0.05f, 0.75f, 0.70f };
+    std::vector<float> p(128, 0.001f), lgv;
+    for (int g = 0; g < 8; ++g) p[g * 16 + 2] = planted[g];
+    for (size_t i = 0; i < p.size(); ++i) lgv.push_back(std::log(p[i] / (1 - p[i])));
+    lg.f(lgv);
+    bias.f(std::vector<float>(128, 0.0f));
+    A a;
+    a.t(lg).t(bias).t(ids).t(w).i("M", 1).i("n_expert", 128).i("top_k", 8).i("n_group", 8)
+        .i("topk_group", 4).i("norm", 1).d("route_scale", 2.5).s("dtype", "f32");
+    auto has = [&](int e) {
+        for (int i = 0; i < 8; ++i)
+            if (ids.iat(i) == e) return true;
+        return false;
+    };
+    REQUIRE_EQ(run("router_sigmoid_group_topk", a), RAD_OK);
+    CHECK_EQ(ids.iat(0), 2);    // the kept groups' planted experts, in score order:
+    CHECK_EQ(ids.iat(1), 34);   // 0.90, 0.85, 0.80, 0.75
+    CHECK_EQ(ids.iat(2), 66);
+    CHECK_EQ(ids.iat(3), 98);
+    for (int g : { 1, 3, 5, 7 }) CHECK(!has(g * 16 + 2));  // the dropped groups stay out
+    CHECK_NEAR(w.at(0), 2.5f * 0.90f / (0.90f + 0.85f + 0.80f + 0.75f + 0.004f), 1e-5);
+    // A correction bias ranks group 3's sum past group 6's and seats its expert; the weights
+    // stay the unbias'd sigmoid.
+    std::vector<float> bs(128, 0.0f);
+    bs[3 * 16 + 2] = 0.9f;
+    bias.f(bs);
+    REQUIRE_EQ(run("router_sigmoid_group_topk", a), RAD_OK);
+    CHECK(has(50));
+    CHECK(!has(98));
+}
+
 TEST(paged_latent_attention_is_causal_adds_the_rotary_part_and_gates_per_head) {
     // One sequence of three tokens, the last two queried (positions 1 and 2). Token 0 and 1 sit
     // in page 1, token 2 in page 0; a row is the latent (2) then the rotary part (2).

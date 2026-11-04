@@ -91,6 +91,9 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
     }
     const std::set<std::pair<std::string, std::string>> want = {
         { "anima", "" }, { "bailinghybrid", "" }, { "breeze", "" }, { "clef", "" },
+        { "bailinghybrid", "gguf_ftype_7" }, { "bailinghybrid", "gguf_ftype_15" },
+        { "bailinghybrid", "gguf_ftype_17" }, { "bailinghybrid", "gguf_ftype_18" },
+        { "bailinghybrid", "gguf_ftype_25" },
         { "clef", "fp8_e4m3" }, { "embeddinggemma2", "" },
         { "fishomni", "bsgemm-moe" }, { "flux3", "" }, { "flux3distilled", "" },
         { "gemma3", "" }, { "gemma4", "" },

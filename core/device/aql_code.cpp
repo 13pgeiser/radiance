@@ -236,6 +236,7 @@ Hidden hidden_kind(const std::string& k) {
         { "hidden_global_offset_z", Hidden::GlobalOffsetZ },
         { "hidden_grid_dims",       Hidden::GridDims },
         { "hidden_dynamic_lds_size", Hidden::DynamicLds },
+        { "hidden_hostcall_buffer", Hidden::HostCallBuffer },
     };
     for (const auto& t : kTab) if (k == t.n) return t.h;
     return Hidden::Unsupported;

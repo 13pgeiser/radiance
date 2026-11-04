@@ -1,21 +1,27 @@
-/* bailing_hybrid -- Ling-3.0-flash and its fine-tunes (`model_type: bailing_hybrid`,
- * BailingMoeV3ForCausalLM), from the bf16 checkpoint, the routed experts as a recipe stores them
- * (data/recipes/ling3-w4a8-rtn.recipe, ling3-w4a8-gptq.recipe).
+/* bailing_hybrid -- Ling-3.0-flash, Ling-3.0-tiny and their fine-tunes (`model_type:
+ * bailing_hybrid`, BailingMoeV3ForCausalLM), from the bf16 checkpoint, the routed experts as a
+ * recipe stores them (data/recipes/ling3-w4a8-rtn.recipe, ling3-w4a8-gptq.recipe), and the tiny
+ * family's GGUF releases (arch/bailing_hybrid_gguf and kin: IQ4_NL, Q8_0, Q4_K_M, Q5_K_M, Q6_K,
+ * the iq4 release's codes through data/recipes/ling-3.0-tiny-iq4.recipe).
  *
  * ============================== WHAT IT SERVES ==============================
  *
- *   layers        42 in groups of six: five Kimi delta attention (KDA) layers, then one dense
- *                 latent attention (MLA) layer, so layers 5, 11, ..., 41 are MLA
- *   KDA           32 heads of 128, separate q/k/v projections each with its own causal
- *                 convolution, a full-rank per-channel forget gate (`f_proj`) and output gate
- *                 (`g_proj`), lower bound -5
- *   MLA           no query LoRA, a 512-wide latent and a 64-wide rotary part (interleaved pairs),
- *                 heads of 128 + 64, values of 128, a sigmoid gate per head
- *   feed-forward  layers 0-1 dense (6144); from layer 2, 512 experts of 768 at top-8 under
- *                 group-limited sigmoid routing (8 groups, 4 kept, a correction bias, x2.5), an
- *                 ungated shared expert, and a SwiGLU clipped after the SiLU in the last layers
- *                 (`expert_swiglu_limit_list`, `share_expert_swiglu_limit_list`, as vLLM and
- *                 SGLang serve it; HF's reference ignores it)
+ *   layers        flash: 42 in groups of six -- five Kimi delta attention (KDA) layers, then one
+ *                 dense latent attention (MLA) layer, so layers 5, 11, ..., 41 are MLA.
+ *                 tiny: 24 in groups of four, MLA at 3, 7, ..., 23.
+ *   KDA           flash: 32 heads of 128; tiny: 16. Separate q/k/v projections each with its own
+ *                 causal convolution, a full-rank per-channel forget gate (`f_proj`) and output
+ *                 gate (`g_proj`), lower bound -5
+ *   MLA           a 512-wide latent and a 64-wide rotary part (interleaved pairs), heads of
+ *                 128 + 64, values of 128, a sigmoid gate per head. flash has no query LoRA;
+ *                 tiny projects through one: q_a and its norm feed q_b, whose rows serve the
+ *                 two query parts.
+ *   feed-forward  flash: layers 0-1 dense (6144); from layer 2, 512 experts of 768 at top-8.
+ *                 tiny: layer 0 dense (4608); from layer 1, 128 experts of 512 at top-8. Both
+ *                 under group-limited sigmoid routing (8 groups, 4 kept, a correction bias,
+ *                 x2.5), an ungated shared expert, and a SwiGLU clipped after the SiLU in the
+ *                 last layers (`expert_swiglu_limit_list`, `share_expert_swiglu_limit_list`, as
+ *                 vLLM and SGLang serve it; HF's reference ignores it)
  *
  * The KDA core is GLM-5.3's (KdaState), the router GLM-5.3's with groups (GlmRouter), the
  * feed-forward MoeFP8. The KDA and MLA blocks around them are in this file.
@@ -55,8 +61,9 @@ using namespace rad::arch;
 struct Shape {
     int64_t n_embd = 0, n_layer = 0, heads = 0, head_dim = 0, nope = 0, rope = 0, v_dim = 0,
             latent = 0, experts = 0, top_k = 0, groups = 0, topk_groups = 0, ff_exp = 0,
-            ff_shared = 0, ff_dense = 0, dense_layers = 0, group_size = 0, conv = 0;
+            ff_shared = 0, ff_dense = 0, dense_layers = 0, group_size = 0, conv = 0, q_lora = 0;
     double lower = -5, route_scale = 1;
+    bool gguf = false;   /* the checkpoint spells its tensors blk. and ssm. names (the release GGUF) */
     std::vector<double> lim_exp, lim_shared;
 };
 
@@ -82,34 +89,45 @@ struct LingKda {
         w = wire;
         const int64_t heads = sh.heads / g.world, width = heads * sh.head_dim;
         const auto grp = grp_layer(l);
+        /* One name a projection, the checkpoint's spelling: config.json for the safetensors,
+         * blk. and ssm. names for the release GGUF. */
+        auto ck = [&](const char* hf, const char* gg) -> const char* {
+            /* The safetensors names are the layer prefix plus the projection (`pre`, `model.layers.%d`);
+             * the release GGUF spells them blk./ssm. with the layer as %d. */
+            return sh.gguf ? nm.ckpt(gg, l) : nm.ckpt(hf, pre);
+        };
         RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), 3 * width, g.n_embd,
                                  RAD_SHARD_ROW, grp,
-                                 { nm.ckpt("%s.q_proj.weight", pre), nm.ckpt("%s.k_proj.weight", pre),
-                                   nm.ckpt("%s.v_proj.weight", pre) },
+                                 { ck("%s.q_proj.weight", "blk.%d.attn_q.weight"),
+                                   ck("%s.k_proj.weight", "blk.%d.attn_k.weight"),
+                                   ck("%s.v_proj.weight", "blk.%d.attn_v.weight") },
                                  w.input, w.core.qkv, 0, { width, width, width }));
         RAD_ARCH_TRY(beta.declare(b, nm, g, nm.f("blk.%d.attn_beta", l), heads, g.n_embd,
-                                  RAD_SHARD_ROW, grp, { nm.ckpt("%s.b_proj.weight", pre) },
+                                  RAD_SHARD_ROW, grp, { ck("%s.b_proj.weight", "blk.%d.ssm_beta.weight") },
                                   w.input, w.core.beta));
         RAD_ARCH_TRY(forget.declare(b, nm, g, nm.f("blk.%d.attn_forget", l), width, g.n_embd,
-                                    RAD_SHARD_ROW, grp, { nm.ckpt("%s.f_proj.weight", pre) },
+                                    RAD_SHARD_ROW, grp, { ck("%s.f_proj.weight", "blk.%d.ssm_f_a.weight") },
                                     w.input, w.core.a));
         RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), width, g.n_embd,
-                                  RAD_SHARD_ROW, grp, { nm.ckpt("%s.g_proj.weight", pre) },
+                                  RAD_SHARD_ROW, grp, { ck("%s.g_proj.weight", "blk.%d.ssm_g_a.weight") },
                                   w.input, w.core.gate));
         KdaState::Config kc;
         kc.heads = heads;
         kc.dim = sh.head_dim;
         kc.width = sh.conv;
         kc.lower = sh.lower;
-        KdaState::Src ks{ nm.ckpt("%s.q_conv1d.weight", pre), nm.ckpt("%s.k_conv1d.weight", pre),
-                          nm.ckpt("%s.v_conv1d.weight", pre), nm.ckpt("%s.A_log", pre),
-                          nm.ckpt("%s.dt_bias", pre),         nm.ckpt("%s.o_norm.weight", pre) };
+        KdaState::Src ks{ ck("%s.q_conv1d.weight", "blk.%d.ssm_conv1d_q.weight"),
+                          ck("%s.k_conv1d.weight", "blk.%d.ssm_conv1d_k.weight"),
+                          ck("%s.v_conv1d.weight", "blk.%d.ssm_conv1d_v.weight"),
+                          ck("%s.A_log", "blk.%d.ssm_a_raw"),
+                          ck("%s.dt_bias", "blk.%d.ssm_dt.bias"),
+                          ck("%s.o_norm.weight", "blk.%d.ssm_norm.weight") };
         RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, w.core, ks));
         const char* on = nm.f("blk.%d.attn_output", l);
-        RAD_ARCH_TRY(output.probe(b, nm, g, on, { nm.ckpt("%s.o_proj.weight", pre) }));
+        RAD_ARCH_TRY(output.probe(b, nm, g, on, { ck("%s.o_proj.weight", "blk.%d.attn_output.weight") }));
         if (!output.reads_x) RAD_ARCH_TRY(out_quant.declare(b, g, w.core_out, width));
         RAD_ARCH_TRY(output.declare(b, nm, g, on, g.n_embd, width, RAD_SHARD_COL, grp,
-                                    { nm.ckpt("%s.o_proj.weight", pre) }, w.core_out, w.out));
+                                    { ck("%s.o_proj.weight", "blk.%d.attn_output.weight") }, w.core_out, w.out));
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
@@ -131,6 +149,8 @@ struct LingKda {
 struct LingMla {
     struct Wire {
         ActFP8 input{};
+        ActFP8 qa{};          /* [T, q_lora], the tiny query LoRA's normed latent (the trunk's,
+                                   projected through q_a, for the parts' GEMMs) */
         rad_buf q_rope = 0;   /* [T, heads * rope] */
         rad_buf q_nope = 0;   /* [T, heads * nope] */
         rad_buf row = 0;      /* [T, latent + rope], the cache row */
@@ -146,11 +166,11 @@ struct LingMla {
     int layer = 0;
     int64_t heads = 0, qw = 0, cw = 0;
     rad_kvgroup kv = 0;
-    LinearFP8 q_rope_proj{}, q_nope_proj{}, kv_a{}, g_proj{}, output{};
-    QuantFP8 value_quant{};
-    rad_weight kv_gain = 0, kv_b = 0;
-    rad_op op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0, op_absorb = 0, op_attn = 0,
-           op_expand = 0, op_ar = 0;
+    LinearFP8 q_a_proj{}, q_rope_proj{}, q_nope_proj{}, kv_a{}, g_proj{}, output{};
+    QuantFP8 value_quant{}, qa_quant{};
+    rad_weight kv_gain = 0, qa_gain = 0, kv_b = 0;
+    rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0,
+           op_absorb = 0, op_attn = 0, op_expand = 0, op_ar = 0;
     int64_t block = 0;
 
     static constexpr int64_t kBlock = 16;
@@ -169,7 +189,17 @@ struct LingMla {
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, kv));
         /* One row map a part, a piece a head: [h * (nope + rope) + off, + width). Successive ROWS
          * maps for one name extend it in call order (rad_builder.h), eight pieces a map. */
-        const char* qsrc = nm.ckpt("%s.q_proj.weight", pre);
+        /* flash projects the query from the trunk; tiny runs it through a LoRA first (q_a, its
+         * norm, then q_b), and the parts' rows come off q_b against the normed latent. */
+        const int64_t qk = s.q_lora ? s.q_lora : g.n_embd;
+        const ActFP8& qin = s.q_lora ? w.qa : w.input;
+        auto ck = [&](const char* hf, const char* gg) -> const char* {
+            /* The safetensors names are the layer prefix plus the projection (`pre`, `model.layers.%d`);
+             * the release GGUF spells them blk./ssm. with the layer as %d. */
+            return s.gguf ? nm.ckpt(gg, l) : nm.ckpt(hf, pre);
+        };
+        const char* qsrc = s.q_lora ? ck("%s.q_b_proj.weight", "blk.%d.attn_q_b.weight")
+                                    : ck("%s.q_proj.weight", "blk.%d.attn_q.weight");
         auto part = [&](const char* name, int64_t off, int64_t width) -> int {
             for (int64_t h0 = 0; h0 < s.heads; h0 += 8) {
                 RadNameMap m = map_base(name, RAD_MAP_ROWS);
@@ -183,18 +213,45 @@ struct LingMla {
             }
             return RAD_OK;
         };
-        RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), s.nope, s.rope));
-        RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, s.nope));
+        if (s.gguf) {
+            /* The reader split the quantised q_b into plain blocks a row map cannot see. */
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_rope.weight", l),
+                                  nm.ckpt("blk.%d.attn_q_b_rope.weight", l)));
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_nope.weight", l),
+                                  nm.ckpt("blk.%d.attn_q_b_nope.weight", l)));
+        } else {
+            RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), s.nope, s.rope));
+            RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, s.nope));
+        }
+        if (s.q_lora) {
+            RAD_ARCH_TRY(q_a_proj.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), s.q_lora, g.n_embd,
+                                          RAD_SHARD_NONE, grp,
+                                          { ck("%s.q_a_proj.weight", "blk.%d.attn_q_a.weight") }, w.input, w.qa.x));
+            const char* an = nm.f("blk.%d.attn_q_a_norm.weight", l);
+            RAD_ARCH_TRY(map_copy(b, an, ck("%s.q_a_layernorm.weight", "blk.%d.attn_q_a_norm.weight")));
+            qa_gain = decl_w(b, an, RAD_F32, { s.q_lora }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                             grp);
+            if (!qa_gain) return RAD_E_INVAL;
+            op_qa_norm = rw(b,
+                            RAD_OP(b, "rmsnorm",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", s.q_lora),
+                                              RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                                   RAD_WEIGHTS(qa_gain)),
+                            { w.qa.x }, { w.qa.x });
+            if (!op_qa_norm) return RAD_E_INVAL;
+        }
         q_rope_proj.mapped = q_nope_proj.mapped = true;
         RAD_ARCH_TRY(q_rope_proj.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), heads * s.rope,
-                                         g.n_embd, RAD_SHARD_ROW, grp, { qsrc }, w.input, w.q_rope));
+                                         qk, RAD_SHARD_ROW, grp, { qsrc }, qin, w.q_rope));
         RAD_ARCH_TRY(q_nope_proj.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), heads * s.nope,
-                                         g.n_embd, RAD_SHARD_ROW, grp, { qsrc }, w.input, w.q_nope));
+                                         qk, RAD_SHARD_ROW, grp, { qsrc }, qin, w.q_nope));
+        if (s.q_lora && !q_nope_proj.reads_x) RAD_ARCH_TRY(qa_quant.declare(b, g, w.qa, s.q_lora));
         RAD_ARCH_TRY(kv_a.declare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), cw, g.n_embd,
-                                  RAD_SHARD_NONE, grp, { nm.ckpt("%s.kv_a_proj_with_mqa.weight", pre) },
+                                  RAD_SHARD_NONE, grp,
+                                  { ck("%s.kv_a_proj_with_mqa.weight", "blk.%d.attn_kv_a_mqa.weight") },
                                   w.input, w.row));
         const char* kn = nm.f("blk.%d.attn_kv_a_norm.weight", l);
-        RAD_ARCH_TRY(map_copy(b, kn, nm.ckpt("%s.kv_a_layernorm.weight", pre)));
+        RAD_ARCH_TRY(map_copy(b, kn, ck("%s.kv_a_layernorm.weight", "blk.%d.attn_kv_a_norm.weight")));
         kv_gain = decl_w(b, kn, RAD_F32, { s.latent }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         if (!kv_gain) return RAD_E_INVAL;
         op_kv_norm = rw(b,
@@ -217,7 +274,8 @@ struct LingMla {
                              RAD_NOWEIGHTS),
                       { w.row }, {});
         const char* bn = nm.f("blk.%d.attn_kv_b.weight", l);
-        RAD_ARCH_TRY(map_copy(b, bn, nm.ckpt("%s.kv_b_proj.weight", pre)));
+        /* The GGUF keeps k_b and v_b head-last; the reader fuses them into this name. */
+        RAD_ARCH_TRY(map_copy(b, bn, ck("%s.kv_b_proj.weight", "blk.%d.attn_kv_b.weight")));
         kv_b = decl_w(b, bn, RAD_BF16, { heads * (s.nope + s.v_dim), s.latent }, RAD_ACCESS_PER_TOKEN,
                       RAD_SHARD_ROW, grp);
         if (!op_kv_norm || !op_q_rope || !op_k_rope || !op_store || !kv_b) return RAD_E_INVAL;
@@ -229,7 +287,8 @@ struct LingMla {
                               RAD_WEIGHTS(kv_b)),
                        { w.q_nope }, { w.q_lat });
         RAD_ARCH_TRY(g_proj.declare(b, nm, g, nm.f("blk.%d.attn_head_gate", l), heads, g.n_embd,
-                                    RAD_SHARD_ROW, grp, { nm.ckpt("%s.g_proj.weight", pre) },
+                                    RAD_SHARD_ROW, grp,
+                                    { ck("%s.g_proj.weight", "blk.%d.attn_gate.weight") },
                                     w.input, w.gate));
         op_attn = rw(b,
                      RAD_OP(b, "mla_attn_paged",
@@ -255,10 +314,10 @@ struct LingMla {
             return RAD_E_INVAL;
         }
         const char* on = nm.f("blk.%d.attn_output", l);
-        RAD_ARCH_TRY(output.probe(b, nm, g, on, { nm.ckpt("%s.dense.weight", pre) }));
+        RAD_ARCH_TRY(output.probe(b, nm, g, on, { ck("%s.dense.weight", "blk.%d.attn_output.weight") }));
         if (!output.reads_x) RAD_ARCH_TRY(value_quant.declare(b, g, w.value, heads * s.v_dim));
         RAD_ARCH_TRY(output.declare(b, nm, g, on, g.n_embd, heads * s.v_dim, RAD_SHARD_COL, grp,
-                                    { nm.ckpt("%s.dense.weight", pre) }, w.value, w.out));
+                                    { ck("%s.dense.weight", "blk.%d.attn_output.weight") }, w.value, w.out));
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
@@ -271,8 +330,14 @@ struct LingMla {
         }
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
-        q_rope_proj.step(c, w.input, w.q_rope, T);
-        q_nope_proj.step(c, w.input, w.q_nope, T);
+        const ActFP8& qin = s.q_lora ? w.qa : w.input;
+        if (s.q_lora) {
+            q_a_proj.step(c, w.input, w.qa.x, T);
+            RAD_ISSUE_N(c, op_qa_norm, T, brows(w.qa.x, T), RAD_W(qa_gain), brows(w.qa.x, T));
+            qa_quant.step(c, T);
+        }
+        q_rope_proj.step(c, qin, w.q_rope, T);
+        q_nope_proj.step(c, qin, w.q_nope, T);
         kv_a.step(c, w.input, w.row, T);
         g_proj.step(c, w.input, w.gate, T);
         RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, s.latent, T), RAD_W(kv_gain),
@@ -370,6 +435,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.dense_layers = cfg(meta, "first_k_dense_replace", 0);
     s.group_size = cfg(meta, "layer_group_size", 0);
     s.conv = cfg(meta, "short_conv_kernel_size", 0);
+    s.q_lora = cfg(meta, "q_lora_rank", 0);
+    s.gguf = cfg(meta, "gguf_source", 0) != 0;
     s.lower = rad_meta_getf(meta, "kda_lower_bound", 0.0);
     s.route_scale = rad_meta_getf(meta, "routed_scaling_factor", 0.0);
     s.lim_exp = cfg_list(meta, "expert_swiglu_limit_list");
@@ -382,7 +449,11 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         { "qk_nope_head_dim == v_head_dim (mla_project's head)", s.nope > 0 && s.nope == s.v_dim },
         { "an even qk_rope_head_dim", s.rope > 0 && !(s.rope & 1) },
         { "an even kv_lora_rank + qk_rope_head_dim", s.latent > 0 && !((s.latent + s.rope) & 1) },
-        { "q_lora_rank null", cfg(meta, "q_lora_rank", 0) == 0 },
+        { "q_lora_rank null, or 256 for the tiny family's query LoRA",
+          s.q_lora == 0 || s.q_lora == 256 },
+        { "the tiny family's query LoRA in a GGUF release (the reader splits its quantised q_b; "
+          "a full-rank attn_q has no GGUF path)",
+          !s.gguf || s.q_lora != 0 },
         { "no_kda_lora", cfg(meta, "no_kda_lora", 0) != 0 },
         { "kda_safe_gate", cfg(meta, "kda_safe_gate", 1) != 0 },
         { "a negative kda_lower_bound", s.lower < 0 && std::isfinite(s.lower) },
@@ -461,6 +532,10 @@ static int buffers(RadBuilder* b, Model& m) {
     aw.q_lat = bf("mla_q_latent", { T, H * s.latent });
     aw.gate = bf("mla_gate", { T, H });
     aw.attn = bf("mla_attn_latent", { T, H * s.latent });
+    if (s.q_lora) {
+        aw.qa.x = bf("mla_q_a", { T, s.q_lora });
+        RAD_ARCH_TRY(aw.qa.declare_qs(b, nm, g, "mla_q_a", s.q_lora));
+    }
     aw.value.x = bf("mla_value", { T, H * s.v_dim });
     RAD_ARCH_TRY(aw.value.declare_qs(b, nm, g, "mla_value", H * s.v_dim));
 
@@ -613,11 +688,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.cfg = mc;
         ms.cfg.swiglu_limit = limit_at(s.lim_exp, l);
         ms.cfg.shared_swiglu_limit = limit_at(s.lim_shared, l);
-        ms.norm = nm.ckpt("%s.post_attention_layernorm.weight", pre);
-        ms.router = nm.ckpt("%s.mlp.gate.weight", pre);
-        ms.router_bias = nm.ckpt("%s.mlp.gate.expert_bias", pre);
-        ms.experts = nm.ckpt("%s.mlp.experts", pre);
-        ms.shared = nm.ckpt("%s.mlp.shared_experts", pre);
+        ms.norm = s.gguf ? nm.ckpt("blk.%d.ffn_norm.weight", l)
+                         : nm.ckpt("%s.post_attention_layernorm.weight", pre);
+        ms.router = s.gguf ? nm.ckpt("blk.%d.ffn_gate_inp.weight", l)
+                           : nm.ckpt("%s.mlp.gate.weight", pre);
+        ms.router_bias = s.gguf ? nm.ckpt("blk.%d.exp_probs_b.bias", l)
+                                : nm.ckpt("%s.mlp.gate.expert_bias", pre);
+        if (s.gguf) {
+            /* The release GGUF stacks the experts expert-last, the block's split-stacked
+             * source slicing one expert off each: [E, ff, emb] gate and up, [E, emb, ff] down. */
+            ms.experts_gate = nm.ckpt("blk.%d.ffn_gate_exps.weight", l);
+            ms.experts_up   = nm.ckpt("blk.%d.ffn_up_exps.weight", l);
+            ms.experts_down = nm.ckpt("blk.%d.ffn_down_exps.weight", l);
+        } else {
+            ms.experts = nm.ckpt("%s.mlp.experts", pre);
+        }
+        ms.shared = s.gguf ? nm.ckpt("blk.%d.mlp.shared_experts", l)
+                           : nm.ckpt("%s.mlp.shared_experts", pre);
         RAD_ARCH_TRY(MoeFP8::probe(b, nm, l, ms, &ms.cfg));
         if (ms.cfg.expert_rot) mc.expert_rot = 1;
         if (ms.cfg.expert_bf16) mc.expert_bf16 = 1;
@@ -673,9 +760,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- the embedding, the layers, the final norm and the head. */
-    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.word_embeddings.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight")));
+    /* The release GGUF already spells the head tensors under the container's names; the first
+     * source the container holds wins. */
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("token_embd.weight"), nm.ckpt("model.word_embeddings.weight"),
+                              nm.ckpt("token_embd.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
+                              nm.ckpt("output.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight"),
+                              nm.ckpt("output_norm.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB,
@@ -698,7 +790,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.dense = l < s.dense_layers;
         const char* pre = nm.ckpt("model.layers.%d", l);
         const char* nn = nm.f("blk.%d.attn_norm.weight", l);
-        RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.input_layernorm.weight", pre)));
+        RAD_ARCH_TRY(map_copy(b, nn, s.gguf ? nm.ckpt("blk.%d.attn_norm.weight", l)
+                                           : nm.ckpt("%s.input_layernorm.weight", pre)));
         lay.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                           grp_layer(l));
         RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
@@ -718,10 +811,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         { m.x, m.y }, { m.x });
         if (!lay.op_add) return RAD_E_INVAL;
         if (lay.dense) {
-            MlpFP8::Src ds{ nm.ckpt("%s.post_attention_layernorm.weight", pre),
-                            nm.ckpt("%s.mlp.gate_proj.weight", pre),
-                            nm.ckpt("%s.mlp.up_proj.weight", pre),
-                            nm.ckpt("%s.mlp.down_proj.weight", pre) };
+            MlpFP8::Src ds{ s.gguf ? nm.ckpt("blk.%d.ffn_norm.weight", l)
+                                   : nm.ckpt("%s.post_attention_layernorm.weight", pre),
+                           s.gguf ? nm.ckpt("blk.%d.ffn_gate.weight", l)
+                                  : nm.ckpt("%s.mlp.gate_proj.weight", pre),
+                           s.gguf ? nm.ckpt("blk.%d.ffn_up.weight", l)
+                                  : nm.ckpt("%s.mlp.up_proj.weight", pre),
+                           s.gguf ? nm.ckpt("blk.%d.ffn_down.weight", l)
+                                  : nm.ckpt("%s.mlp.down_proj.weight", pre) };
             RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, l, m.dw, ds));
         } else {
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.mw, msrc[(size_t)l]));
@@ -878,8 +975,34 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 }  /* namespace bailing_hybrid */
 
+/* The GGUF release wrappers (arch/bailing_hybrid_gguf* and kin) define these to their file's
+ * `general.file_type` and plugin name and include the file; the base plugin keeps the empty
+ * quant. The name is spelled by a macro, not by RAD_ARCH_PLUGIN's stringifier: a macro argument
+ * that reaches `#` expands as written, and a wrapper that only renames the namespace would ship
+ * five plugins all called "bailing_hybrid". */
+#ifndef BAILING_HYBRID_QUANT
+#define BAILING_HYBRID_QUANT ""
+#endif
+#ifndef BAILING_HYBRID_PLUGIN
+#define BAILING_HYBRID_PLUGIN "bailing_hybrid"
+#endif
+
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(bailing_hybrid)
-RAD_ARCH_PLUGIN(bailing_hybrid, "bailinghybrid", "", "0.1.0",
-                "Ling-3.0 (bailing_hybrid): KDA and dense latent attention, group-routed experts")
+extern "C" const char* rad_arch_id(void) { return "bailinghybrid"; }
+extern "C" const char* rad_arch_quant(void) { return BAILING_HYBRID_QUANT; }
+extern "C" int rad_arch_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {
+    return bailing_hybrid::declare(b, m, c);
+}
+extern "C" void rad_arch_step(struct RadCtx* c, const struct RadBatch* batch) {
+    bailing_hybrid::step(c, batch);
+}
+extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }
+extern "C" const RadPluginInfo* rad_plugin_info(void) {
+    static const RadPluginInfo info = {
+        RAD_PLUGIN_ARCH, BAILING_HYBRID_PLUGIN, "0.1.0",
+        "Ling-3.0 (bailing_hybrid): KDA and dense latent attention, group-routed experts", "" };
+    return &info;
+}
 #endif

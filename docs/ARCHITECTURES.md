@@ -19,6 +19,11 @@ plugin claims.
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert, or Qwen's FP8 release as it ships |
 | `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash from AMD's Quark MXFP4 export: four mHC residual streams over 34 KDA and 11 sparse latent-attention (MLA) layers with a DSA indexer, 288 MXFP4 experts at top-8 under sigmoid routing, block-FP8 attention and dense layers at f32 scales, each weight served as stored; its MTP layer is a serial drafter. Pictures through its vision tower (`arch/common/rad_block_glm_vision.h`); bf16 KV |
 | `arch/bailing_hybrid` | `bailinghybrid` | *(empty)* | Ling-3.0-flash and its fine-tunes (Ling-3.0-flash-Sante) from the bf16 checkpoint: 35 KDA and 7 dense latent-attention (MLA) layers with a rotary part and a head-wise gate, 512 experts at top-8 under group-limited sigmoid routing with an ungated shared expert, the routed experts as the recipe stores them (`data/recipes/ling3-w4a8-rtn.recipe`); its MTP layer is a serial drafter; bf16 KV |
+| `arch/bailing_hybrid_gguf` | `bailinghybrid` | `gguf_ftype_25` | Ling-3.0-tiny (24 layers, MLA every fourth with a 256-wide query LoRA, 128 experts of 512 at top-8) as the IQ4_NL GGUF release, its experts re-quantised by `data/recipes/ling-3.0-tiny-iq4.recipe`; no MTP; bf16 KV |
+| `arch/bailing_hybrid_gguf_q80` | `bailinghybrid` | `gguf_ftype_7` | the same tiny family, Q8_0 GGUF release, served whole |
+| `arch/bailing_hybrid_gguf_q4km` | `bailinghybrid` | `gguf_ftype_15` | the same tiny family, Q4_K_M GGUF release, served whole |
+| `arch/bailing_hybrid_gguf_q5km` | `bailinghybrid` | `gguf_ftype_17` | the same tiny family, Q5_K_M GGUF release, served whole |
+| `arch/bailing_hybrid_gguf_q6k` | `bailinghybrid` | `gguf_ftype_18` | the same tiny family, Q6_K GGUF release, served whole |
 | `arch/nemotronh` | `nemotronh` | *(empty)* | Nemotron-3.5-Bolt-74B-A9B (`nemotron_h_omni` around `nemotron_h_puzzle`), its language model from the bf16 checkpoint: 40 Mamba-2, 40 latent-MoE and 8 NoPE attention blocks in the order `layers_block_type` gives, 240 to 496 ungated relu^2 experts a layer in a 1024-wide latent with a relu^2 shared expert; linears and experts as the recipe stores them (`data/recipes/nemotron74-fp8.recipe`, `nemotron74-w4nl64-gptq.recipe`); pictures and video through its C-RADIO tower (`arch/nemotronh/radio.h`); bf16 KV |
 | `arch/lfm2_bf16` | `lfm2` | *(empty)* | LiquidAI's LFM2 and LFM2-VL, bf16, one rank |
 | `arch/spark25_bf16` | `spark25` | *(empty)* | Spark X2.6, bf16 checkpoint, mixed sliding/full attention, TP1 or TP with exact collectives ([geometry](#spark25-spark-x26)). Optional DSpark drafter when the container already holds `draft.*` tensors, TP1 only. |
@@ -976,10 +981,12 @@ the four depths above.
 
 ---
 
-# `bailing_hybrid`: Ling-3.0-flash
+# `bailing_hybrid`: Ling-3.0-flash and Ling-3.0-tiny
 
-`arch/bailing_hybrid` serves Ling-3.0-flash (`model_type: bailing_hybrid`, BailingMoeV3ForCausalLM)
-and its fine-tunes from the bf16 checkpoint. The reference is vLLM's `bailing_moe_v3.py` and
+`arch/bailing_hybrid` serves Ling-3.0-flash and Ling-3.0-tiny (`model_type: bailing_hybrid`,
+BailingMoeV3ForCausalLM) and their fine-tunes from the bf16 checkpoint, tiny additionally as its
+GGUF releases through thin-include wrappers (`arch/bailing_hybrid_gguf` and kin). The reference is
+vLLM's `bailing_moe_v3.py` and
 SGLang's; the HF `modeling_bailing_moe_v3.py` agrees except for the SwiGLU clamp (below). The plugin
 reuses GLM-5.3's KDA core (`KdaState`), sigmoid router (`GlmRouter`, with groups) and draft head
 (`GlmMtp`), and `MoeFP8`; its KDA and MLA blocks are in the plugin file.
@@ -1004,6 +1011,24 @@ feed-forward: layers 0-1 dense SwiGLU 2 x 6144; layers 2-41 MoE
     routed experts at 4 in layers 35-41, the shared one at 5 (34-39) and 7 (40-41)
 MTP: checkpoint layer 42 -- enorm, hnorm, eh_proj 5120 -> 2560, one MLA layer with the full MoE,
   final_layernorm; the trunk's embedding and lm_head
+
+tiny: 24 layers, hidden 1536, rope_theta 6e6, groups of four -- MLA at 3, 7, ..., 23; 16 heads
+  of 128 through the whole model
+  the MLA takes its query through a LoRA: q_a 1536 -> 256, RMS-normed, then q_b 256 ->
+    16 x (128 + 64), whose rows serve the two parts; kv_a 1536 -> 512 + 64, kv_b 512 ->
+    16 x (128 + 128); the gate 1536 -> 16; o 2048 -> 1536 (`dense`)
+  KDA, 16 heads of 128: q, k, v 1536 -> 3 x 2048, convs, forget and output gates as flash
+  feed-forward: layer 0 dense SwiGLU 2 x 4608; layers 1-23 MoE, 128 routed experts of 512 at
+    top-8, 8 groups of 16 ranked the same way, 4 kept; one shared expert of 512; no clamp lists
+  no MTP layer (`num_nextn_predict_layers: 0`)
+
+GGUF releases (tiny): IQ4_NL, Q8_0, Q4_K_M, Q5_K_M, Q6_K -- the file's `general.file_type` is
+  the claim (`gguf_ftype_25`, `_7`, `_15`, `_17`, `_18`); the release files carry their
+  producer's renumbered ftable (IQ4_NL 25, Q4_K_M 15, Q5_K_M 17, Q6_K 18, Q8_0 7), not the
+  pinned ggml enum. Q8_0, Q4_K and Q6_K import as planes and are served whole; Q5_K and
+  IQ4_NL decode in checkpoint.cpp, the IQ4_NL experts re-quantise to the engine's i4 planes
+  through `data/recipes/ling-3.0-tiny-iq4.recipe`; the safetensors conversions ship as
+  `ling-3.0-tiny-fp8.recipe` and `ling-3.0-tiny-mxfp4.recipe`.
 ```
 
 Traps:
@@ -1022,6 +1047,10 @@ Traps:
   for `rope` and `[T, 32 * 128]` for the absorption. A single `[T, 32, 192]` plane with column
   views turns the wrong rows on libavx, whose `rope` reads a rank-3 operand's head stride as its
   row stride.
+- **tiny's query runs a LoRA first.** q_a 1536 -> 256 and its norm precede q_b; the same two-plane
+  row maps run over `q_b_proj` against the normed latent, so the parts' GEMMs take K = 256 and read
+  the LoRA's ActFP8 wire (the producer quantises it when the container stores fp8). The `need[]`
+  gate admits `q_lora_rank` 256 and nothing else.
 - **The cache row is [latent | rotary key].** One KV head of 288, the row's first half in the K
   slot and the second in the V slot, so `kv_store` writes the 576-wide row contiguously and
   `mla_attn_paged` reads it as `[pages, 1, block, 576]`. Scores are taken in the latent; the head
