@@ -710,6 +710,81 @@ int ref_moe_gemm(const RadArgs* a, RadStream)   { return moe_gemm_impl(a, false)
 int ref_moe_gemm_q(const RadArgs* a, RadStream) { return moe_gemm_impl(a, true); }
 int ref_moe_gemm_q_mod4(const RadArgs* a, RadStream) { return moe_gemm_impl(a, true, 4); }
 
+/* ------------------------------------------------------------------ moe_gemm_w4a8 */
+/* y[i, :] = a[sorted_tok[i] / top_k, :] @ w[e(i)]^T: an int8 activation with an f32 scale per
+ * (row, 128 of K), two's-complement int4 experts (nibbles, -8..7) with an f32 scale per (row,
+ * 128 of K). Each 128-block accumulates its raw product sum in i32 (exact), then folds
+ * (sub * a_scale) * w_scale in f32 in ascending block order -- the exact arithmetic and order
+ * the libr3d kernel runs, so the two agree bit for bit. A row no expert owns (a dropped slot)
+ * is left as the caller set it. */
+int ref_moe_gemm_w4a8(const RadArgs* a, RadStream) {
+    if (!have(a, 7)) return RAD_E_INVAL;
+    const RadTensor* A  = &a->t[0];
+    const RadTensor* AS = &a->t[1];
+    const RadTensor* ST = &a->t[2];
+    const RadTensor* OF = &a->t[3];
+    const RadTensor* W  = &a->t[4];
+    const RadTensor* WS = &a->t[5];
+    const RadTensor* Y  = &a->t[6];
+    if (A->dtype != RAD_I8 || AS->dtype != RAD_F32 || W->dtype != RAD_I4 || WS->dtype != RAD_F32 ||
+        Y->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t n_expert = p_int(a, "n_expert", W->rank >= 3 ? W->shape[0] : 0);
+    const int64_t top_k = p_int(a, "top_k", 1);
+    if (n_expert <= 0 || top_k <= 0) return RAD_E_SHAPE;
+    const int64_t M  = A->rank >= 2 ? A->shape[0] : 0;
+    const int64_t K  = A->rank >= 2 ? A->shape[1] : 0;
+    const int64_t T  = Y->rank >= 2 ? Y->shape[0] : 0;
+    const int64_t N  = Y->rank >= 2 ? Y->shape[1] : 0;
+    if (M <= 0 || T <= 0 || N <= 0 || K <= 0 || K % 128) return RAD_E_SHAPE;
+    if (p_int(a, "M", M) != M || p_int(a, "N", N) != N || p_int(a, "K", K) != K)
+        return RAD_E_SHAPE;
+    if (W->rank < 3 || W->shape[0] < n_expert || W->shape[1] < N || W->shape[2] < K)
+        return RAD_E_SHAPE;
+    if (WS->rank < 3 || WS->shape[0] < n_expert || WS->shape[1] < N || WS->shape[2] < K / 128)
+        return RAD_E_SHAPE;
+    if (numel(AS) < M * (K / 128) || numel(ST) < T || numel(OF) < n_expert + 1) return RAD_E_SHAPE;
+
+    const int64_t a_ld  = A->rank >= 2 ? A->stride[0] : K;
+    const int64_t y_ld  = Y->rank >= 2 ? Y->stride[0] : N;
+    const int64_t w_ld  = W->stride[1];                 // nibbles per weight row
+    const int64_t ws_ld = WS->stride[1];                // scales per weight row
+    const int8_t* ap  = (const int8_t*)A->data;
+    const float* asp = (const float*)AS->data;
+    const int32_t* st = (const int32_t*)ST->data;
+    const int32_t* of = (const int32_t*)OF->data;
+    const uint8_t* wp = (const uint8_t*)W->data;
+    const float* wsp = (const float*)WS->data;
+    float* yp = (float*)Y->data;
+
+    for (int64_t i = 0; i < T; ++i) {
+        const int32_t f = st[i];
+        if (f < 0 || (int64_t)f / top_k >= M) continue;   // a dropped slot: the row is untouched
+        const int64_t src = f / top_k;
+        int64_t e = 0;
+        while (e + 1 < n_expert && of[e + 1] <= i) ++e;
+        if (i < of[e] || i >= of[e + 1]) continue;        // no expert owns this row
+        const int8_t* ar  = ap + src * a_ld;
+        const float* asr  = asp + src * (K / 128);
+        const uint8_t* wr = wp + (size_t)e * (size_t)N * w_ld / 2;
+        const float* wsr  = wsp + (size_t)e * (size_t)N * ws_ld;
+        for (int64_t n = 0; n < N; ++n) {
+            const uint8_t* wrow = wr + (size_t)n * w_ld / 2;
+            const float* wsrow  = wsr + (size_t)n * ws_ld;
+            float acc = 0.f;
+            for (int64_t b = 0; b < K / 128; ++b) {
+                int32_t sub = 0;
+                const int64_t k0 = b * 128;
+                for (int64_t k = 0; k < 128; ++k)
+                    sub += (int32_t)ar[k0 + k] * (int32_t)w4_code(wrow, k0 + k);
+                acc += (float)sub * asr[b] * wsrow[b];
+            }
+            yp[i * y_ld + n] = acc;
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ moe_gather */
 /* y[t] = sum over the token's slots of expert_w[t, j] * y_expert[position of (t, j)].
  *

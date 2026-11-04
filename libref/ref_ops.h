@@ -278,6 +278,7 @@ int ref_router_gemm_topk_scatter(const RadArgs*, RadStream);
 int ref_moe_gemm           (const RadArgs*, RadStream);
 int ref_moe_gemm_q         (const RadArgs*, RadStream);
 int ref_moe_gemm_q_mod4    (const RadArgs*, RadStream);
+int ref_moe_gemm_w4a8      (const RadArgs*, RadStream);
 /* The layout hooks of moe_gemm_q and moe_gemm_q_mod4: a codebook expert's views of several planes
  * in the joined form of abi/rad_planes.h, checked against `dtype` (ref_moe.cpp). */
 int ref_moe_cb_layout      (const RadParam*, int, int, const RadEncoding*, const int*,
@@ -546,6 +547,7 @@ REF_SHAPE_FN(ref_router_gemm_topk_scatter);
 REF_SHAPE_FN(ref_moe_gemm);
 REF_SHAPE_FN(ref_moe_gemm_q);
 REF_SHAPE_FN(ref_moe_gemm_q_mod4);
+REF_SHAPE_FN(ref_moe_gemm_w4a8);
 REF_SHAPE_FN(ref_scale_rows);
 REF_SHAPE_FN(ref_moe_gather);
 REF_SHAPE_FN(ref_row_topk);

@@ -611,6 +611,14 @@ static const RadParamSpec pMoeGemmQ[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_
 static const RadOperandSpec oMoeGemmQ[] = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
                                             OPD("sorted_tok"), OPD("expert_offset"),
                                             WTAB("w_odd"), WTAB("w_odd_scale"), OUT("y") };
+ /* The grouped int4 GEMM: an int8 activation with an f32 scale per (row, 128 of K), two's-
+  * complement int4 experts with an f32 scale per (row, 128 of K); one weight table, token-order
+  * activation only. */
+ static const RadParamSpec pMoeGemmW4A8[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                              P_INT("top_k") };
+ static const RadOperandSpec oMoeGemmW4A8[] = { OPD("a"), OPD("a_scale"), OPD("sorted_tok"),
+                                                OPD("expert_offset"), WTAB("w"), WTAB("w_scale"),
+                                                OUT("y") };
 /* The same op over four classes by expert number mod 4: `w`/`w_scale` class 0 at [N, K],
  * `w_q`/`w_q_scale` class q at [N_q, K_q], expert e at entry e / 4 of class e % 4; how four ranks
  * share the extra block of a five-block expert (as in libr4d's schema). */
@@ -1633,6 +1641,11 @@ static const RadOpSchema kSchemas[] = {
   "two tables by parity: `w` the even ones at [N, K], `w_odd` the odd ones at [N_odd, K_odd], "
   "expert e at entry e/2. The output is max(N, N_odd) wide in `parts` stacked parts, and a "
   "narrower class fills each part's leading columns and zeros the rest." },
+{ "moe_gemm_w4a8", ARR(pMoeGemmW4A8), ARR(oMoeGemmW4A8),
+  "moe_gemm with an int8 activation (an f32 scale per (row, 128 of K)) and two's-complement "
+  "int4 experts (nibbles, -8..7) with an f32 scale per (row, 128 of K); one weight table, "
+  "token-order activation only. Each 128-block of K is summed in exact i32 and folded "
+  "(sub * a_scale) * w_scale in f32." },
 { "moe_gemm_q_mod4", ARR(pMoeGemmQMod4), ARR(oMoeGemmQMod4),
   "moe_gemm_q over FOUR weight-table classes by the expert's number mod 4: `w` class 0 at [N, K], "
   "`w_q` class q at [N_q, K_q], expert e at entry e/4 of class e%4. The output is as wide as the "
@@ -2525,6 +2538,9 @@ ROW_CB("ref_moe_gemm_q", "moe_gemm_q", "moe",
 ROW_CB("ref_moe_gemm_q_mod4", "moe_gemm_q_mod4", "moe",
        "grouped GEMM over the expert-sorted rows, quantised operands, four classes by number mod 4",
        DT_FLOAT_CB, ref_moe_gemm_q_mod4),
+SIMPLE("ref_moe_gemm_w4a8", "moe_gemm_w4a8", "moe",
+       "grouped GEMM over the expert-sorted rows, int8 activation and two's-complement int4 "
+       "experts", DT_FLOAT, ref_moe_gemm_w4a8),
 SIMPLE("ref_moe_gather", "moe_gather", "moe", "weighted scatter back to token order", DT_FLOAT,
        ref_moe_gather),
 SIMPLE("ref_rope_table", "rope_table", "attn", "cos/sin at each position's own row", DT_FLOAT, ref_rope_table),

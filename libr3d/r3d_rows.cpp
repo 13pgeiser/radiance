@@ -359,6 +359,19 @@ static const RadParamSpec pMoeGemmQ[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_
                                           P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"),
                                           P_INTO("parts") };
 
+/* moe_gemm_w4a8: the grouped int4 GEMM (r3d_moe_gemm_w4a8.hip): an int8 activation with an f32
+ * scale per (row, 128 of K), two's-complement int4 experts (nibbles, -8..7) with an f32 scale per
+ * (row, 128 of K); one weight table. Token-order activation only (row i reads sorted_tok[i]/top_k). */
+static const RadOperandSpec oMoeGemmW4A8[] = { { "a", RAD_OPD_IN, 0 },
+                                               { "a_scale", RAD_OPD_IN, 0 },
+                                               { "sorted_tok", RAD_OPD_IN, 0 },
+                                               { "expert_offset", RAD_OPD_IN, 0 },
+                                               { "w", RAD_OPD_WTAB, 0 },
+                                               { "w_scale", RAD_OPD_WTAB, 0 },
+                                               { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pMoeGemmW4A8[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
+                                             P_INT("top_k") };
+
  /* moe_gemm: the grouped GEMM with unquantised experts, libref's schema; one weight table. */
 static const RadOperandSpec oMoeGemm[] = { { "a", RAD_OPD_IN, 0 },
                                           { "w", RAD_OPD_WTAB, 0 },
@@ -680,6 +693,12 @@ static const RadOpSchema kSchemas[] = {
             "The grouped quantised GEMM: y[i] = a[sorted_tok[i]/top_k] @ w_e^T with a per-(row, "
             "grid-of-K) scale fold, e the expert of sorted row i. E4M3 operands upcast to f16 in "
             "registers; the even experts are `w` / `w_scale`, the odd `w_odd` / `w_odd_scale`."),
+
+    SCHEMA("moe_gemm_w4a8", pMoeGemmW4A8, oMoeGemmW4A8,
+            "The grouped int4 GEMM: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the expert of sorted "
+            "row i. An int8 activation and two's-complement int4 experts (nibbles, -8..7), each "
+            "with an f32 scale per (row, 128 of K); each 128-block of K is summed in exact i32 and "
+            "folded (sub * a_scale) * w_scale in f32."),
 
     SCHEMA("moe_gemm", pMoeGemm, oMoeGemm,
             "The grouped GEMM with unquantised experts: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e "
@@ -1196,6 +1215,7 @@ static const RadConstraint cMoeGemmQ[] = { C_IN("dtype", "fp8a8f32"), C_GE("n_ex
                                            C_GE("top_k", 1) };
 static const RadConstraint cMoeGemmMxfp4[] = { C_IN("dtype", "mxfp4a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
+static const RadConstraint cMoeGemmW4A8[] = { C_GE("n_expert", 1), C_GE("top_k", 1) };
 static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1),
                                              C_IN("dtype", "bf16") };
 /* No constraint on `n_local`: it is optional, and a band that leaves it out (every expert local)
@@ -2126,6 +2146,19 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, r3d_rad_moe_gemm_mxfp4a8,
    nullptr, nullptr, nullptr,
    nullptr, nullptr },
+
+{ "moe_gemm_w4a8", "moe_gemm_w4a8", "moe",
+  "The grouped int4 GEMM over the expert-sorted rows: int8 x widened-int4 in the exact i32 "
+  "wave-matrix, one 128-block of K per scale fold",
+  "16 sorted rows per block, eight waves of 16 columns; the block walks its expert runs, the "
+  "padding rows reading the run's first; K % 128; token-order a",
+  "i8 a with f32 a_scale per (row, 128 of K); I4 (packed, two a byte) weight table with f32 "
+  "w_scale per (row, 128 of K); f32 y in sorted order",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cMoeGemmW4A8), NOTUNE,
+  nullptr, nullptr, r3d_rad_moe_gemm_w4a8,
+  nullptr, nullptr, nullptr,
+  nullptr, nullptr },
 
    /* ------------------------------------------------------------------ r3d_gdn_recurrent_update_k128_v128.hip
   *

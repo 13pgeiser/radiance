@@ -2077,6 +2077,27 @@ int ref_moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     return o.finish("moe_gemm_q_mod4", operand, out);
 }
 
+/* The grouped int4 GEMM: an int8 activation with an f32 scale per (row, 128 of K), two's-
+ * complement int4 experts (nibbles, -8..7) with an f32 scale per (row, 128 of K); one weight
+ * table, token-order a only. */
+int ref_moe_gemm_w4a8_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t N  = gi(p, n_p, "N", 0);
+    const int64_t K  = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0);
+    const int64_t k  = gi(p, n_p, "top_k", 0);
+    if (M <= 0 || N <= 0 || K <= 0 || K % 128 || ne <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t((uint32_t)RAD_I8, { M, K });                 /* a -- int8 */
+    o.t((uint32_t)RAD_F32, { M, K / 128 });          /* a_scale */
+    o.t_idx({ M * k }, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* sorted_tok */
+    o.t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);   /* expert_offset */
+    o.t((uint32_t)RAD_I4, { ne, N, K });             /* w -- nibbles, two a byte */
+    o.t((uint32_t)RAD_F32, { ne, N, K / 128 });      /* w_scale */
+    o.t((uint32_t)RAD_F32, { M * k, N });            /* y -- in sorted order */
+    return o.finish("moe_gemm_w4a8", operand, out);
+}
+
 int ref_moe_gather_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t k = gi(p, n_p, "top_k", 0);
