@@ -975,8 +975,9 @@ layer 63 k6_v4
 ```
 
 The file is read at argument parsing and refused, with its line, on a word that is not `layer`, a
-line that is not three words, a layer number that is not one, a layout outside `fp8`, `fp8_v4`,
-`k6_v4`, `k4h_v4`, `k4h_v2h` and `i8h`, a layer named twice, or no layer at all. At startup the server refuses the flag,
+line that is not three words, a layer number that is not one, a layout outside `bf16`, `fp8`,
+`fp8_v4`, `k6_v4`, `k4h_v4`, `k4h_v2h` and `i8h`, `rotated` on a `bf16` line, a layer named twice,
+or no layer at all. At startup the server refuses the flag,
 naming the plugin, where the architecture does not declare its cache per layer (`qwen35_fp8`, its
 MoE and W8A8 builds, and `qwen4exp_fp8` do), and names the first layer asking for a
 layout the plugin has no kernels for at this model's geometry. The plugin then refuses an entry
@@ -987,7 +988,7 @@ Qwen3.8-Flash-Next only the attention cache takes a recipe; the QSA indexer's bl
 their own cache.
 
 Layers of one layout share a KV group (`kv_attn_fp8`, `kv_attn_fp8_v4`, `kv_attn_k6_v4`,
-`kv_attn_k4h_v4`, `kv_attn_k4h_v2h`, `kv_attn_i8h`), and the
+`kv_attn_k4h_v4`, `kv_attn_k4h_v2h`, `kv_attn_i8h`, `kv_attn_bf16`), and the
 pool is split so every group holds the same tokens, each paying its own page. Startup logs the
 groups beside the rest of the pool (`kv:`) and then the recipe and what it buys:
 
@@ -1067,6 +1068,17 @@ byte-identical): all of `fp8`'s KL is the rounding of the stored values, none of
 attention, whose kernels widen E4M3 to the same f16 the bf16 ones widen bf16 to. `i8h` moves the
 output a tenth less than `fp8` for 0.8 % more bytes (paired by position, a bootstrap over blocks of
 256 positions puts the difference at -0.0037 to -0.0018). Speed is not measured.
+
+**Unquantised for one layer: `bf16`.** `layer 7 bf16` keeps that layer's cache exactly as
+`--kv-cache-dtype bf16` keeps every layer's: a `kv_attn_bf16` group at head_dim 256 and bf16, the
+bf16 store and attention kernels (prologue fold, streamed store and the sparse decode's
+gate-in-merge included), 1024 bytes a token and head, 16 bits an element; the recipe's other layers
+keep their layouts. The MTP head behind a `bf16` last layer is the bf16 head. It takes no
+`rotated`. `qwen4exp_fp8` serves it at every geometry; `--kv-cache-dtype
+fp8` stays the recipe's flag (a drafter's cache is fp8 whatever the recipe says), and a recipe of
+`bf16` alone is `--kv-cache-dtype bf16`'s attention cache byte for byte. It is what a KL limit
+under every 8-bit layout's is met with: keep the sensitive layers unquantised.
+
 
 **Prefill attention in e4m3.** `--attn-prefill-fp8 qk`, `pv` or `both` runs the prefill
 attention's Q·Kᵀ (the query rounded to E4M3 after the softmax scale), its P·V (the probabilities
@@ -2192,7 +2204,7 @@ by 0.002-0.003 nats.
 | `--gpu-headroom-mib N` | 96 | VRAM left unclaimed on every card |
 | `--gpu-memory-mib N` | 0 (use `--gpu-headroom-mib`) | VRAM claimed on every card; inverse of `--gpu-headroom-mib`. Give one (§4.3) |
 | `--kv-cache-dtype T` | bf16 | `bf16`, `fp8`, or on Qwen3.8-27B and Qwen3.8-Flash-Next `fp8_v4` or `k6_v4` (§4.4) |
-| `--kv-recipe FILE` | none | each trunk attention layer's layout from `fp8`, `fp8_v4`, `k6_v4`, `k4h_v4`, `k4h_v2h`, `i8h`, one `layer N LAYOUT` line a layer, `rotated` after it for a rotated layer; needs `--kv-cache-dtype fp8`; `qwen35_fp8`, `qwen4exp_fp8` (§4.4) |
+| `--kv-recipe FILE` | none | each trunk attention layer's layout from `fp8`, `fp8_v4`, `k6_v4`, `k4h_v4`, `k4h_v2h`, `i8h`, `bf16` (`qwen4exp_fp8`), one `layer N LAYOUT` line a layer, `rotated` after it for a rotated layer; needs `--kv-cache-dtype fp8`; `qwen35_fp8`, `qwen4exp_fp8` (§4.4) |
 | `--state-cache-dtype T` | f32 | `f32` or `f16`: the recurrent (delta-net) state cache; f16 halves the state memory and is lossy, `qwen35` plugins only (§4.4) |
 | `--attn-prefill-fp8 MODE` | off | `off`, `qk`, `pv` or `both`: the prefill attention's Q·Kᵀ, P·V or both in E4M3 over an `fp8`, `fp8_v4` or `k6_v4` cache; lossy, Qwen3.8-27B (§4.4) |
 | `--host-pool-mib N` | 0 | pinned host tier (weights) |
