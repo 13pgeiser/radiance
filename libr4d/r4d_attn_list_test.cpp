@@ -1,6 +1,6 @@
 /* r4d_attn_list_test.cpp -- attn_paged_list (r4d_attn_paged_list_h256_gqa6.hip) on a card.
  *
- *     r4d_attn_list_test <libr4d.so> [--bench] [--bench-only]
+ *     r4d_attn_list_test <libr4d.so> [--bench] [--bench-only] [--sizes]
  *
  * Calls the entry points by symbol (dlsym), so it needs no engine and no row table: the dense
  * attn_paged decode (r4d_rad_attn_decode_h256_*) is the oracle for full lists, a host f32 attention
@@ -9,8 +9,8 @@
  *   full    a list of every position up to the row's own equals attn_paged (bf16, fp8 with
  *           per-sequence descales, fp8_v4, k6_v4): one row, a single page, a single key, a ragged
  *           batch of three sequences (bit-exact: same split count), and verify rows (several rows a
- *           sequence, each its own causal list; attn_paged splits them differently, so within one
- *           bf16 step).
+ *           sequence, each its own causal list; attn_paged splits them differently, so within
+ *           1e-3 + one bf16 step, both checked against the host reference too).
  *   random  sink 4 + 4096 random + window 512 keys (sel_max 4612) at 32k and 128k context, counts
  *           below sel_max with -1 padding, a zero-count row, two sequences of two rows (ragged),
  *           against the host reference (bf16, fp8); the dense kernel's own error against the same
@@ -329,12 +329,13 @@ std::vector<float> reference(const Batch& b, int kind, uint64_t seed, bool desc,
 
 /* ---- comparisons ------------------------------------------------------------------------------ */
 int g_fail = 0;
-/* maxulp: the largest difference in units of the bf16 output's last place at the reference value
- * (2^(e - 7) for |ref| in [2^e, 2^(e+1)), floored at 2^-20). */
+/* maxulp: the largest difference over (1e-3 + one bf16 step at the reference value), the step
+ * 2^(e - 7) for |ref| in [2^e, 2^(e+1)). A difference within it is 1e-3 absolute or one output
+ * rounding: near zero the output is a cancelling sum, so a step there says nothing. */
 struct Diff { double maxabs = 0, maxref = 0, maxulp = 0; long nan = 0; };
 inline double bf16_ulp(double v) {
     v = std::max(std::fabs(v), 1.0 / (1 << 20));
-    return std::ldexp(1.0, (int)std::floor(std::log2(v)) - 7);
+    return 1e-3 + std::ldexp(1.0, (int)std::floor(std::log2(v)) - 7);
 }
 Diff diff_dev(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
     Diff d;
@@ -358,11 +359,11 @@ Diff diff_ref(const std::vector<uint16_t>& a, const std::vector<float>& r) {
     }
     return d;
 }
-/* Passes when max|diff| <= tol, or, with `ulps` > 0, when every element is within that many bf16
- * steps of the reference. */
+/* Passes when max|diff| <= tol, or, with `ulps` > 0, when every element is within `ulps` times
+ * (1e-3 + one bf16 step) of the reference. */
 void report(const char* what, const Diff& d, double tol, double ulps = 0) {
     const bool ok = d.nan == 0 && (d.maxabs <= tol || (ulps > 0 && d.maxulp <= ulps));
-    std::printf("  %-4s %-58s max|diff| %.3e = %.2f ulp (max|ref| %.3f)%s\n", ok ? "ok" : "FAIL",
+    std::printf("  %-4s %-58s max|diff| %.3e, %.2f of 1e-3+ulp (max|ref| %.3f)%s\n", ok ? "ok" : "FAIL",
                 what, d.maxabs, d.maxulp, d.maxref, d.nan ? " NONFINITE" : "");
     if (!ok) ++g_fail;
 }
@@ -405,6 +406,13 @@ void test_full(const Lib& L, const char* what, const std::vector<int>& ctx,
         char name[160];
         std::snprintf(name, sizeof name, "full %s %s", kKindName[kind], what);
         report(name, diff_dev(list, dense), 0.0, ulps);
+        if (ulps > 0 && kind < 2) {      /* both against the host f32 attention */
+            const auto ref = reference(b, kind, 0xC0FFEE + kind, desc, sel, max_ctx, cnt);
+            std::snprintf(name, sizeof name, "  list vs host f32 (%s)", kKindName[kind]);
+            report(name, diff_ref(list, ref), 1e-2);
+            std::snprintf(name, sizeof name, "  attn_paged vs host f32 (%s)", kKindName[kind]);
+            report(name, diff_ref(dense, ref), 1e-2);
+        }
     }
 }
 
@@ -556,14 +564,70 @@ void bench(const Lib& L) {
         }
 }
 
+/* --sizes: the list form's time against its length, one decode row at 128k (the fixed cost of
+ * the two launches and the per-tile latency show at the short end). */
+void bench_sizes(const Lib& L) {
+    std::printf("\nbench: us a call against the list length, one decode row, ctx 131072\n");
+    const int ctx_len = 131072;
+    for (int kind = 0; kind < 2; ++kind) {
+        const Batch b = make_batch({ctx_len}, {1}, 99);
+        const size_t lb = cache_bytes(kind, b.pages);
+        Dev kv(lb);
+        HIPCK(hipMemset(kv.p, 0x38, lb));
+        DevBatch d;
+        upload(d, b);
+        std::printf("  %-6s", kKindName[kind]);
+        for (int n : {16, 256, 1024, 4612, 16384}) {
+            std::mt19937_64 rng(n);
+            std::vector<int> pos(ctx_len);
+            for (int i = 0; i < ctx_len; ++i) pos[i] = i;
+            std::vector<Dev> sels, cnts;
+            std::vector<Call> lc(16);
+            for (int i = 0; i < 16; ++i) {
+                std::shuffle(pos.begin(), pos.end(), rng);
+                std::vector<int> sel(pos.begin(), pos.begin() + n), cnt{n};
+                std::sort(sel.begin(), sel.end());
+                sels.emplace_back(sel.size() * 4); sels.back().put(sel);
+                cnts.emplace_back(4); cnts.back().put(cnt);
+            }
+            d.sel = Dev(4); d.cnt = Dev(4);
+            int64_t need = 0;
+            for (int i = 0; i < 16; ++i) {
+                lc[i] = make_call(b, d, kv, kind, false, kind == 1, 262144 * 4, true, n);
+                lc[i].t[8].data = sels[i].p;
+                lc[i].t[9].data = cnts[i].p;
+                lc[i].seal(nullptr, 0);
+                need = std::max(need, L.list_scr(&lc[i].a));
+            }
+            Dev scr((size_t)need);
+            for (auto& c : lc) c.seal(scr.p, need);
+            hipEvent_t e0, e1;
+            HIPCK(hipEventCreate(&e0)); HIPCK(hipEventCreate(&e1));
+            for (int w = 0; w < 3; ++w) for (auto& c : lc) L.list[kind](&c.a, nullptr);
+            HIPCK(hipDeviceSynchronize());
+            const int iters = 512;
+            HIPCK(hipEventRecord(e0, nullptr));
+            for (int it = 0; it < iters; ++it) L.list[kind](&lc[it % 16].a, nullptr);
+            HIPCK(hipEventRecord(e1, nullptr));
+            HIPCK(hipEventSynchronize(e1));
+            float ms = 0;
+            HIPCK(hipEventElapsedTime(&ms, e0, e1));
+            std::printf("  n%d %.1f", n, 1000.0 * ms / iters);
+            HIPCK(hipEventDestroy(e0)); HIPCK(hipEventDestroy(e1));
+        }
+        std::printf("\n");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <libr4d.so> [--bench] [--bench-only]\n", argv[0]); return 2; }
-    bool do_bench = false, only = false;
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <libr4d.so> [--bench] [--bench-only] [--sizes]\n", argv[0]); return 2; }
+    bool do_bench = false, only = false, sizes = false;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) do_bench = true;
         if (!std::strcmp(argv[i], "--bench-only")) do_bench = only = true;
+        if (!std::strcmp(argv[i], "--sizes")) sizes = only = true;
     }
     Lib L(argv[1]);
     HIPCK(hipSetDevice(0));
@@ -576,7 +640,8 @@ int main(int argc, char** argv) {
         test_full(L, "ragged batch: 3 seqs (5000, 37, 20000), cu_seqlens", {5000, 37, 20000},
                   {1, 1, 1}, true, 0.0);
         /* several rows a sequence: attn_paged runs them in one workgroup with its own segments, so
-         * the merge rounds differently; one bf16 step. */
+         * the merge rounds differently: within 1e-3 + one bf16 step, and as close to a host f32
+         * attention as attn_paged is. */
         test_full(L, "verify rows: (3000 x3, 700 x2), cu_seqlens", {3000, 700}, {3, 2}, true, 1.0);
         test_full(L, "verify rows, uniform q_len 4 (2 seqs)", {4000, 2500}, {4, 4}, false, 1.0);
         std::printf("attn_paged_list against a host f32 reference (random lists)\n");
@@ -584,6 +649,7 @@ int main(int argc, char** argv) {
         test_random(L, 131072);
     }
     if (do_bench) bench(L);
+    if (sizes) bench_sizes(L);
     std::printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

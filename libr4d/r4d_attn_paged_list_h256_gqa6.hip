@@ -55,6 +55,12 @@ using std::max;
 // The dense h256/gqa6 decode's option set (D_OPT in r4d_attn_paged_h256_gqa6.hip) plus O_LIST.
 // O_LIST turns off BTS (a list tile has no table entries to stage); GPREV is off at one wave.
 #define L_OPT (3429947 | O_LIST)
+// Over the fp8 cache also O_KRAW: an m-tile's sixteen K fragment loads in one round, which pays
+// here where a segment is four or five tiles and every tile's K is a fresh gather. One row, 4612
+// keys, us a call (R9700, 128k context): fp8 35.4 -> 32.3 (16384 keys 77.5 -> 69.9); over bf16 it
+// loses (57.6 -> 61.5; the raw round holds 64 more VGPRs and spills 59 against 43). Not tried on
+// fp8_v4; k6_v4 refuses it. Loading the page a tile earlier still (the list entry two tiles ahead)
+// gained 1-2 % and is not taken.
 // The merge constants of the dense decode (D_JPB, D_VECMIN there).
 #define L_JPB 2
 #define L_VECMIN 256
@@ -71,8 +77,8 @@ static int list_launch(const R4DArgs* a, hipStream_t s) {
     if (a->q_heads / a->kv_heads != L_GQA) return -2;
     if (a->q_len != 1 || a->cu_q || !a->list) return -4;
     const int splits = r4d_decode_splits(a, L_TILE);
-    hipLaunchKernelGGL((r4d_attn_decode_kernel<1, L_TILE, L_HEAD_DIM, L_GQA, 16, KVP,
-                                               L_OPT | XOPT>),
+    constexpr int OPT = L_OPT | XOPT | ((KVP == 0 && XOPT == 0) ? O_KRAW : 0);
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<1, L_TILE, L_HEAD_DIM, L_GQA, 16, KVP, OPT>),
                        dim3(splits, a->kv_heads, a->num_seqs), dim3(32), 0, s, *a, splits);
     CHK();
     // As the dense decode: the wave merge while the segments fit a wave and the rows fill the card.

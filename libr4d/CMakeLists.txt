@@ -261,6 +261,12 @@ set_target_properties(r4d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_B
 # The collective cases need every card of the box in the container.
 install(TARGETS r4d_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# attn_paged_list on a card, against attn_paged and a host f32 attention, and its timing against the
+# dense decode (--bench). Like r4d_selftest it dlopens the plugin: `r4d_attn_list_test <libr4d.so>`.
+add_executable(r4d_attn_list_test ${CMAKE_CURRENT_SOURCE_DIR}/r4d_attn_list_test.cpp)
+target_link_libraries(r4d_attn_list_test PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
+set_target_properties(r4d_attn_list_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 # C++17: at C++20 clang tightens the address-space check on
 # __builtin_amdgcn_global_load_tr_b128_v8i16 in r4d_common.h. Kernel cost figures are for C++17.
 set_target_properties(libr4d PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
