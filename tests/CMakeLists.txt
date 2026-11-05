@@ -518,7 +518,8 @@ set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 # recurrence, the MXFP4 expert GEMM's forms, the MLA matrix row's pairings, GLM's MoE decode
 # fusions, GLM's DSA scoring split by query rows, the Hadamard rotation of a rotated KV layer
 # (had_rotate), and the k4h_v4 and k4h_v2h caches' stores (r4d_model_bf16.hip) and Flash-Next's
-# paged attention over them (the gqa12 and four-rank gqa6 units), whose kernels a card-less build otherwise never runs. emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
+# paged attention over them (the gqa12 and four-rank gqa6 units), and a `vmean` layer's
+# broadcast adds and its centred store, whose kernels a card-less build otherwise never runs. emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
 # __syncthreads and cross-lane ops are barriers (one not reached uniformly is reported as a
 # deadlock). Checked against ports of libref's ref_attn_paged and ref_qsa_select, the host
 # arithmetic in ref_host.cpp, for the joins the unfused chain bit for bit, for the LoRA pair libref
@@ -548,7 +549,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
 # defines, which is not in this build: cfg_stub.cpp defines them at their axis defaults, in both
 # arms below.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres
-                  dsa m2xfp4 lili had k4h)
+                  dsa m2xfp4 lili had k4h vmean)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -590,7 +591,7 @@ else()
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
                 ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_m2xfp4.cpp ${R4D_EMU}/test_lili.cpp
-                ${R4D_EMU}/test_had.cpp ${R4D_EMU}/test_k4h.cpp
+                ${R4D_EMU}/test_had.cpp ${R4D_EMU}/test_k4h.cpp ${R4D_EMU}/test_vmean.cpp
                 ${R4D_EMU}/cfg_stub.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
@@ -608,8 +609,8 @@ else()
         list(APPEND objs ${dir}/${stem}.o)
       endif()
     endforeach()
-    # test_lora, test_kda, test_had and test_k4h open libref with dlopen to hold the emulated
-    # kernels to it.
+    # test_lora, test_kda, test_had, test_k4h and test_vmean open libref with dlopen to hold the
+    # emulated kernels to it.
     set(dl "")
     foreach(l ${CMAKE_DL_LIBS})
       list(APPEND dl -l${l})
@@ -629,7 +630,8 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres dsa m2xfp4 lili had)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres dsa m2xfp4 lili had
+            vmean)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The packed caches' cases, one test a layout: together they take about 110 s here, too close to
@@ -646,14 +648,14 @@ if(R4D_EMU_BUILT)
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_dsa r4d_emu_m2xfp4 r4d_emu_lili r4d_emu_had r4d_emu_k4h_k4h_v4
-                       r4d_emu_k4h_k4h_v2h r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4
+                       r4d_emu_k4h_k4h_v2h r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 r4d_emu_vmean
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
   # rounding, and that test needs it. had_rotate is held to libref's bytes, and needs it too, as
-  # do the k4h_v4, k4h_v2h and i8h caches' stores and attention.
+  # do the k4h_v4, k4h_v2h, i8h and k5_v4 caches' stores and attention, and a `vmean` layer's adds.
   set_tests_properties(r4d_emu_lora r4d_emu_kda r4d_emu_had r4d_emu_k4h_k4h_v4 r4d_emu_k4h_k4h_v2h
-                       r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 PROPERTIES
+                       r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 r4d_emu_vmean PROPERTIES
                        ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
   # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
   # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.

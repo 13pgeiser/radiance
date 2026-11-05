@@ -145,6 +145,11 @@ struct Model {
     std::vector<int> kvq;
     /* Each trunk layer's RAD_KVQ_ROTATED (a `rotated` recipe line): AttnGatedFP8::rotate. */
     std::vector<char> kvrot;
+    /* Each trunk layer's RAD_KVQ_VMEAN (a `vmean` recipe line): AttnGatedFP8::vmean_sub/add from
+     * RadBuildCtx::kv_vmean. */
+    std::vector<char> kvmean;
+    /* The V means' calibration tap under --calib-dir (rad_calib_vmean.h). */
+    CalibVMean vcal;
     /* PLE lives on exactly one layer; -1 when the checkpoint has none or this build does not
      * declare that layer. */
     PleLayer    ple;
@@ -705,7 +710,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * group is RAD_BF16 at head_dim and its ops band on kv_dtype "bf16", so the block takes
          * the bf16 store, attention, prologue fold, streamed store and gate-in-merge rows exactly
          * as under the flag (nothing is turned off), and a recipe of bf16 alone is the flag's
-         * program. It has those rows at every geometry the flag has, and is never rotated. */
+         * program. It has those rows at every geometry the flag has, and is never rotated or
+         * centred.
+         *
+         * `vmean` (RAD_KVQ_VMEAN) centres a layer's V on a static mean before an integer V
+         * layout stores it (AttnGatedFP8::vmean_sub); it needs the engine's table and a layout
+         * with integer V, and is refused, naming the layer, otherwise. */
         auto kvq_name = [](int q) -> const char* {
             return q == RAD_KVQ_V4 ? "fp8_v4" : q == RAD_KVQ_K6V4 ? "k6_v4"
                  : q == RAD_KVQ_K4H ? "k4h_v4" : q == RAD_KVQ_K4HV2H ? "k4h_v2h"
@@ -718,6 +728,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool f8 = fd.dtype == RAD_F8E4M3;
         std::vector<int> kvq_of((size_t)g.n_layer, RAD_KVQ_NONE);   /* per trunk layer */
         std::vector<char> rot_of((size_t)g.n_layer, 0);
+        std::vector<char> vmean_of((size_t)g.n_layer, 0);
         if (ctx->kv_recipe) {
             if (!f8) {
                 fprintf(stderr, "radiance: a KV recipe chooses layouts of the fp8 cache, and this "
@@ -728,7 +739,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 if (ctx->kv_recipe[l] < 0) continue;
                 /* The layout, and apart from it whether the layer runs rotated, which any layout
                  * can: the rotation is an op of its own beside the layout's rows. */
-                const int q = ctx->kv_recipe[l] & ~RAD_KVQ_ROTATED;
+                const int q = ctx->kv_recipe[l] & ~(RAD_KVQ_ROTATED | RAD_KVQ_VMEAN);
                 if (l >= g.n_layer || !is_full_attention(l, interval)) {
                     fprintf(stderr, "radiance: KV recipe: layer %lld keeps no attention cache in "
                                     "this model (%lld layers, full attention every %lld from "
@@ -741,9 +752,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     "this plugin does not know\n", (long long)l, q);
                     return RAD_E_UNSUPPORTED;
                 }
-                if (q == RAD_KVQ_BF16 && (ctx->kv_recipe[l] & RAD_KVQ_ROTATED)) {
-                    fprintf(stderr, "radiance: KV recipe: layer %lld asks for bf16 rotated; the "
-                                    "bf16 cache is never rotated\n", (long long)l);
+                if (q == RAD_KVQ_BF16 &&
+                    (ctx->kv_recipe[l] & (RAD_KVQ_ROTATED | RAD_KVQ_VMEAN))) {
+                    fprintf(stderr, "radiance: KV recipe: layer %lld asks for bf16 %s; the bf16 "
+                                    "cache is neither rotated nor centred\n", (long long)l,
+                            ctx->kv_recipe[l] & RAD_KVQ_ROTATED ? "rotated" : "with a V mean");
                     return RAD_E_UNSUPPORTED;
                 }
                 if (kvq_rotated(q) && !(ctx->kv_recipe[l] & RAD_KVQ_ROTATED)) {
@@ -751,8 +764,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     "its keys hold only rotated\n", (long long)l, kvq_name(q));
                     return RAD_E_UNSUPPORTED;
                 }
+                const bool vm = (ctx->kv_recipe[l] & RAD_KVQ_VMEAN) != 0;
+                if (vm && (q == RAD_KVQ_NONE || !ctx->kv_vmean)) {
+                    fprintf(stderr, "radiance: KV recipe: layer %lld subtracts a V mean, which "
+                                    "%s\n", (long long)l,
+                            q == RAD_KVQ_NONE ? "only a layout with integer V takes"
+                                              : "the engine did not hand over (kv_vmean)");
+                    return RAD_E_UNSUPPORTED;
+                }
                 kvq_of[(size_t)l] = q;
                 rot_of[(size_t)l] = (ctx->kv_recipe[l] & RAD_KVQ_ROTATED) != 0;
+                vmean_of[(size_t)l] = vm;
             }
             for (int64_t l = 0; l < g.n_layer; ++l)
                 if (is_full_attention(l, interval) &&
@@ -833,16 +855,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* `kv_full`, `g` and the indexer's config keep the last attention layer's group, which the
          * MTP head shares; each trunk layer takes its own beside its attention block. */
         int last_q = RAD_KVQ_NONE;
+        int64_t last_l = -1;
         for (int64_t l = g.n_layer - 1; l >= 0; --l)
-            if (is_full_attention(l, interval)) { last_q = kvq_of[(size_t)l]; break; }
+            if (is_full_attention(l, interval)) { last_q = kvq_of[(size_t)l]; last_l = l; break; }
         if (n_layouts == 0) last_q = RAD_KVQ_NONE;
+        const bool last_vmean = last_l >= 0 && vmean_of[(size_t)last_l];
         m.kvq     = std::move(kvq_of);
         m.kvrot   = std::move(rot_of);
+        m.kvmean  = std::move(vmean_of);
         m.kv_full = m.kv_q[last_q];
         /* A k4h_v4, k4h_v2h or i8h group holds rotated K and V only, so the MTP head behind such a
          * layer rotates as the trunk's layers in it do; any other group keeps the head unrotated.
          * Behind a bf16 layer the head is the --kv-cache-dtype bf16 head: its group, its rows. */
         m.mtp.attn.rotate = kvq_rotated(last_q);
+        /* The head shares the last attention layer's cache, so it centres V on that layer's mean,
+         * in the head's own basis. An attention-zero rank stores nothing to centre. */
+        if (last_vmean && !g.attn_zero &&
+            !kv_vmean_slices(ctx->kv_vmean, last_l, m.mtp.attn.rotate, g, &m.mtp.attn.vmean_sub,
+                             &m.mtp.attn.vmean_add))
+            return RAD_E_UNSUPPORTED;
+        /* The calibration tap: the trunk's attention layers, this rank's KV heads. */
+        {
+            std::vector<int> attn_layers;
+            for (int64_t l = 0; l < g.n_layer; ++l)
+                if (is_full_attention(l, interval)) attn_layers.push_back((int)l);
+            const bool spanned = g.world > g.n_head_kv_all || g.attn_world != g.world;
+            const int64_t kv_first = (spanned ? g.kv_off : g.attn_rank * g.kv_dim()) / g.head_dim;
+            RAD_ARCH_TRY(m.vcal.begin(ctx, g, attn_layers, kv_first));
+        }
         /* The op parameter must use the spelling the rows band on, which is rad_dtype_name's. */
         g.kv_dtype = m.kv_dt[last_q];
 
@@ -1267,6 +1307,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (g.attn_zero && kv) RAD_ARCH_TRY(rad_kv_group_zero(b, kv));
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
             lay.attn.rotate = m.kvrot[(size_t)l] != 0;
+            if (m.kvmean[(size_t)l] && !g.attn_zero &&
+                !kv_vmean_slices(ctx->kv_vmean, l, lay.attn.rotate, g, &lay.attn.vmean_sub,
+                                 &lay.attn.vmean_add))
+                return RAD_E_UNSUPPORTED;
+            if (m.vcal.on) lay.attn.vcal = &m.vcal;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, ga, (int)l, kv, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
             /* The indexer, after the attention block so its ops sit where the sparse attention

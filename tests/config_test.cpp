@@ -1007,17 +1007,19 @@ TEST(a_k4h_v2h_recipe_line_is_rotated_and_priced_at_fourteen_thirty_seconds_of_f
 }
 
 /* k5_v4 (int5 K, int4 V, f16 scales a group of 32; RAD_KVQ_K5V4) is k6_v4's kind, not the k4h
- * layouts': a plain line loads unrotated and `rotated` rotates it; it is priced at 320 bits a
- * 32 + 32 group (5.0 bits an element, 20/32 of fp8); and it is a recipe word only, never a
- * --kv-cache-dtype. */
+ * layouts': a plain line loads unrotated and `rotated` rotates it; it takes `vmean` (its V is
+ * integer); it is priced at 320 bits a 32 + 32 group (5.0 bits an element, 20/32 of fp8); and it
+ * is a recipe word only, never a --kv-cache-dtype. */
 TEST(a_k5_v4_recipe_line_is_rotated_only_when_it_says_so_and_priced_at_five_bits) {
     std::vector<int32_t> r;
-    CHECK_EQ(kv_recipe_parse("layer 0 k5_v4\nlayer 1 k6_v4\nlayer 2 k5_v4 rotated\n", "r.txt", &r),
-             RAD_OK);
-    const int32_t rot = RAD_KVQ_ROTATED;
-    CHECK(r == std::vector<int32_t>({ RAD_KVQ_K5V4, RAD_KVQ_K6V4, RAD_KVQ_K5V4 | rot }));
-    CHECK_EQ(kv_recipe_summary(r), std::string("k6_v4 at layer 1; k5_v4 at layer 0; k5_v4 rotated "
-                                               "at layer 2"));
+    std::string file;
+    CHECK_EQ(kv_recipe_parse("vmean m.txt\nlayer 0 k5_v4\nlayer 1 k6_v4\nlayer 2 k5_v4 rotated vmean\n"
+                             "layer 3 k5_v4 vmean\n", "r.txt", &r, &file), RAD_OK);
+    const int32_t rot = RAD_KVQ_ROTATED, vm = RAD_KVQ_VMEAN;
+    CHECK(r == std::vector<int32_t>({ RAD_KVQ_K5V4, RAD_KVQ_K6V4, RAD_KVQ_K5V4 | rot | vm,
+                                      RAD_KVQ_K5V4 | vm }));
+    CHECK_EQ(kv_recipe_summary(r), std::string("k6_v4 at layer 1; k5_v4 at layers 0, 3; k5_v4 rotated "
+                                               "at layer 2; V mean subtracted at layers 2, 3"));
     CHECK_EQ(kv_layout_of("k5_v4"), (int)RAD_KVQ_K5V4);
     CHECK_EQ(std::string(kv_layout_name(RAD_KVQ_K5V4)), std::string("k5_v4"));
     CHECK_EQ(kv_layout_group_bits(RAD_KVQ_K5V4), 320);
@@ -1027,15 +1029,20 @@ TEST(a_k5_v4_recipe_line_is_rotated_only_when_it_says_so_and_priced_at_five_bits
 }
 
 /* i8h (int8 K and V, one f16 scale a token and head) is rotated as the k4h layouts are: its line
- * loads rotated with or without the word, it is priced at 516 bits a 32 + 32 group (258/256 of
- * fp8 at head_dim 256), and it is a recipe word only, never a --kv-cache-dtype. */
-TEST(an_i8h_recipe_line_is_rotated_and_is_priced_just_over_fp8) {
+ * loads rotated with or without the word, it takes `vmean` (its V is integer), it is priced at 516
+ * bits a 32 + 32 group (258/256 of fp8 at head_dim 256), and it is a recipe word only, never a
+ * --kv-cache-dtype. */
+TEST(an_i8h_recipe_line_is_rotated_takes_a_v_mean_and_is_priced_just_over_fp8) {
     std::vector<int32_t> r;
-    CHECK_EQ(kv_recipe_parse("layer 0 i8h\nlayer 1 fp8\nlayer 2 i8h rotated\n", "r.txt", &r),
-             RAD_OK);
+    std::string file;
+    CHECK_EQ(kv_recipe_parse("vmean m.txt\nlayer 0 i8h\nlayer 1 fp8\nlayer 2 i8h rotated vmean\n",
+                             "r.txt", &r, &file), RAD_OK);
     const int32_t rot = RAD_KVQ_ROTATED;
-    CHECK(r == std::vector<int32_t>({ RAD_KVQ_I8H | rot, RAD_KVQ_NONE, RAD_KVQ_I8H | rot }));
-    CHECK_EQ(kv_recipe_summary(r), std::string("fp8 at layer 1; i8h rotated at layers 0, 2"));
+    CHECK(r == std::vector<int32_t>({ RAD_KVQ_I8H | rot, RAD_KVQ_NONE,
+                                      RAD_KVQ_I8H | rot | RAD_KVQ_VMEAN }));
+    CHECK_EQ(file, std::string("m.txt"));
+    CHECK_EQ(kv_recipe_summary(r), std::string("fp8 at layer 1; i8h rotated at layers 0, 2; V mean "
+                                               "subtracted at layer 2"));
     CHECK_EQ(kv_layout_of("i8h"), (int)RAD_KVQ_I8H);
     CHECK_EQ(std::string(kv_layout_name(RAD_KVQ_I8H)), std::string("i8h"));
     CHECK_EQ(kv_layout_group_bits(RAD_KVQ_I8H), 516);
@@ -1047,9 +1054,10 @@ TEST(an_i8h_recipe_line_is_rotated_and_is_priced_just_over_fp8) {
 
 /* bf16 is a recipe layout too (RAD_KVQ_BF16): the layer keeps the unquantised cache, beside fp8
  * layouts in the same file, priced at 1024 bits a 32 + 32 group (twice fp8) and listed first, the
- * widest. It is never rotated, so `rotated` on its line is refused with the line. A recipe naming only bf16 still needs --kv-cache-dtype fp8, the recipe's flag, and
+ * widest. It is neither rotated nor centred, so `rotated` and `vmean` on its line are refused with
+ * the line. A recipe naming only bf16 still needs --kv-cache-dtype fp8, the recipe's flag, and
  * --kv-cache-dtype bf16 stays the whole-model spelling of it. */
-TEST(a_bf16_recipe_line_keeps_that_layer_unquantised_and_takes_no_rotation) {
+TEST(a_bf16_recipe_line_keeps_that_layer_unquantised_and_takes_no_rotation_or_v_mean) {
     std::vector<int32_t> r;
     CHECK_EQ(kv_recipe_parse("layer 0 bf16\nlayer 1 i8h\nlayer 2 bf16  # the sensitive one\n"
                              "layer 3 fp8\n", "r.txt", &r), RAD_OK);
@@ -1074,6 +1082,9 @@ TEST(a_bf16_recipe_line_keeps_that_layer_unquantised_and_takes_no_rotation) {
     };
     CHECK(has(refusal("layer 0 fp8\nlayer 3 bf16 rotated\n"),
               "r.txt line 2: layer 3: bf16 is the unquantised cache and takes no 'rotated'"));
+    CHECK(has(refusal("vmean m.txt\nlayer 3 bf16 vmean\n"),
+              "r.txt line 2: layer 3: bf16 is the unquantised cache and takes no 'vmean'"));
+    CHECK(has(refusal("vmean m.txt\nlayer 3 bf16 rotated vmean\n"), "takes no 'rotated'"));
 
     const std::string path = radtest::tmp_path("bf16.kvrecipe");
     FILE* fp = std::fopen(path.c_str(), "w");
@@ -1090,6 +1101,207 @@ TEST(a_bf16_recipe_line_keeps_that_layer_unquantised_and_takes_no_rotation) {
     });
     CHECK(has(err, "pass --kv-cache-dtype fp8"));
     unlink(path.c_str());
+}
+
+namespace {
+
+/* A V mean file for `layers` of a model with `heads` KV heads of `dim`: head h of layer l holds
+ * l + h / 8 + d / 1024 at dim d, so every value says where it came from. */
+std::string vmean_text(const std::vector<int>& layers, int heads, int dim) {
+    std::string t = "# a calibration run's means\nkv_vmean 1 head_dim " + std::to_string(dim) +
+                    " kv_heads " + std::to_string(heads) + " rows 4096\n";
+    char buf[64];
+    for (int l : layers)
+        for (int h = 0; h < heads; ++h) {
+            t += "layer " + std::to_string(l) + " head " + std::to_string(h);
+            for (int d = 0; d < dim; ++d) {
+                std::snprintf(buf, sizeof buf, " %.9g", l + h / 8.0 + d / 1024.0);
+                t += buf;
+            }
+            t += "\n";
+        }
+    return t;
+}
+
+void write_file(const std::string& path, const std::string& text) {
+    FILE* fp = std::fopen(path.c_str(), "w");
+    REQUIRE(fp != nullptr);
+    CHECK_EQ(std::fwrite(text.data(), 1, text.size(), fp), text.size());
+    std::fclose(fp);
+}
+
+}  /* namespace */
+
+/* A recipe line may end in `vmean` (after `rotated`): that layer subtracts a static V mean
+ * (RAD_KVQ_VMEAN beside its layout and rotation), read from the file the recipe's `vmean FILE`
+ * line names, beside the recipe unless the path is absolute. The file's values are kept as
+ * written, by layer and KV head, and the startup summary lists the centred layers. */
+TEST(a_kv_recipe_layer_ending_in_vmean_takes_its_mean_from_the_file_the_recipe_names) {
+    const std::string dir = radtest::tmp_path("vmean.d");
+    mkdir(dir.c_str(), 0755);
+    write_file(dir + "/flash15.kvmean", vmean_text({ 3, 7, 11, 15 }, 2, 8));
+    write_file(dir + "/r.kvrecipe", "vmean flash15.kvmean   # beside the recipe\n"
+                                    "layer 3 fp8\n"
+                                    "layer 7 k6_v4 vmean\n"
+                                    "layer 11 fp8_v4 rotated vmean\n"
+                                    "layer 15 k4h_v2h vmean\n");
+    Config c;
+    const std::string rp = dir + "/r.kvrecipe";
+    CHECK_EQ(parse({ "--kv-cache-dtype", "fp8", "--kv-recipe", rp.c_str() }, &c), RAD_OK);
+    const int32_t rot = RAD_KVQ_ROTATED, vm = RAD_KVQ_VMEAN;
+    REQUIRE_EQ(c.kv_recipe.size(), (size_t)16);
+    CHECK_EQ(c.kv_recipe[3], (int32_t)RAD_KVQ_NONE);
+    CHECK_EQ(c.kv_recipe[7], (int32_t)(RAD_KVQ_K6V4 | vm));
+    CHECK_EQ(c.kv_recipe[11], (int32_t)(RAD_KVQ_V4 | rot | vm));
+    CHECK_EQ(c.kv_recipe[15], (int32_t)(RAD_KVQ_K4HV2H | rot | vm));
+    CHECK_EQ(c.kv_vmean.head_dim, 8);
+    CHECK_EQ(c.kv_vmean.n_head_kv, 2);
+    CHECK_EQ(c.kv_vmean.rows, 4096LL);
+    CHECK_EQ(c.kv_vmean.path, dir + "/flash15.kvmean");
+    REQUIRE_EQ(c.kv_vmean.layer.size(), (size_t)4);
+    CHECK_EQ(c.kv_vmean.layer.at(11)[8 + 3], (float)(11 + 1 / 8.0 + 3 / 1024.0));
+    CHECK_EQ(kv_recipe_summary(c.kv_recipe),
+             std::string("fp8 at layer 3; k6_v4 at layer 7; fp8_v4 rotated at layer 11; k4h_v2h "
+                         "rotated at layer 15; V mean subtracted at layers 7, 11, 15"));
+
+    /* An absolute path is taken as written. */
+    write_file(dir + "/flash7.kvmean", vmean_text({ 7 }, 2, 8));
+    write_file(dir + "/abs.kvrecipe", "vmean " + dir + "/flash7.kvmean\nlayer 7 k4h_v4 vmean\n");
+    Config d;
+    const std::string ap = dir + "/abs.kvrecipe";
+    CHECK_EQ(parse({ "--kv-cache-dtype", "fp8", "--kv-recipe", ap.c_str() }, &d), RAD_OK);
+    CHECK_EQ(d.kv_recipe[7], (int32_t)(RAD_KVQ_K4H | rot | vm));
+    /* Without a `vmean` line or word nothing is read and nothing is kept. */
+    Config e;
+    CHECK_EQ(kv_recipe_parse("layer 3 k6_v4\n", "r.txt", &e.kv_recipe), RAD_OK);
+    CHECK(e.kv_vmean.layer.empty());
+}
+
+/* A V mean that loads wrong is a deployment nobody measured, so the recipe and the file are
+ * refused with the file, the line and the layer named: `vmean` on fp8, or out of order; a `vmean`
+ * word with no file line and a file line no layer reads; and in the file a bad header, a line of
+ * the wrong width, a value that is not a finite number, a head outside the header's, a (layer,
+ * head) twice, a layer missing a head, a `vmean` layer the file does not hold, and a layer the
+ * recipe does not name. The engine refuses the file for a model of other heads or head_dim. */
+TEST(a_malformed_or_mismatched_v_mean_is_refused_by_name) {
+    auto recipe = [&](const std::string& text) {
+        std::vector<int32_t> out = { 1 };
+        std::string file;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = kv_recipe_parse(text, "r.txt", &out, &file); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(out.empty());
+        return err;
+    };
+    CHECK(has(recipe("vmean m.txt\nlayer 3 fp8 vmean\n"),
+              "line 2: layer 3: 'vmean' is for a layout with integer V"));
+    CHECK(has(recipe("vmean m.txt\nlayer 3 k6_v4 vmean rotated\n"), "line 2: a recipe line is"));
+    CHECK(has(recipe("vmean m.txt\nlayer 3 k6_v4 vmean vmean\n"), "line 2: a recipe line is"));
+    CHECK(has(recipe("layer 3 k6_v4 vmean\n"),
+              "1 layer(s) say 'vmean' and no 'vmean FILE' line names their means"));
+    CHECK(has(recipe("vmean m.txt\nlayer 3 k6_v4\n"), "'vmean m.txt' and no layer says 'vmean'"));
+    CHECK(has(recipe("vmean\nlayer 3 k6_v4 vmean\n"), "line 1: 'vmean FILE' names the V mean file"));
+
+    auto file = [&](const std::string& text) {
+        KvVMean out;
+        out.head_dim = 7;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = kv_vmean_parse(text, "m.txt", &out); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(out.layer.empty());
+        CHECK_EQ(out.head_dim, 0);
+        CHECK(has(err, "m.txt"));
+        return err;
+    };
+    const std::string hdr = "kv_vmean 1 head_dim 2 kv_heads 2 rows 9\n";
+    CHECK(has(file("layer 3 head 0 1 2\n"), "line 1: the first line is 'kv_vmean 1 head_dim D"));
+    CHECK(has(file("kv_vmean 2 head_dim 2 kv_heads 2 rows 9\n"), "line 1: the first line is"));
+    CHECK(has(file(""), "no 'kv_vmean 1 head_dim D kv_heads H rows R' line"));
+    CHECK(has(file(hdr + "layer 3 head 0 1\n"), "line 2: layer 3 head 0 has 1 values; head_dim is 2"));
+    CHECK(has(file(hdr + "layer 3 head 0 1 2 3\n"), "has 3 values; head_dim is 2"));
+    CHECK(has(file(hdr + "layer 3 head 0 1 nan\n"), "'nan' is not a finite number"));
+    CHECK(has(file(hdr + "layer 3 head 0 1 1e999\n"), "'1e999' is not a finite number"));
+    CHECK(has(file(hdr + "layer 3 head 0 1 2x\n"), "'2x' is not a finite number"));
+    CHECK(has(file(hdr + "layer 3 head 2 1 2\n"), "line 2: layer 3: head 2 is outside the file's 2"));
+    CHECK(has(file(hdr + "layer 3 head 0 1 2\nlayer 3 head 1 1 2\nlayer 3 head 0 1 2\n"),
+              "line 4: layer 3 head 0 is listed twice"));
+    CHECK(has(file(hdr + "layer 3 head 1 1 2\n"), "layer 3 has no line for head 0"));
+    CHECK(has(file(hdr + "layer -1 head 0 1 2\n"), "line 2: a line is 'layer L head H'"));
+
+    /* Through the flag: the file's layers against the recipe's. */
+    const std::string dir = radtest::tmp_path("vmean.bad");
+    mkdir(dir.c_str(), 0755);
+    write_file(dir + "/m.kvmean", vmean_text({ 3, 9 }, 2, 8));
+    auto flag = [&](const std::string& text) {
+        write_file(dir + "/r.kvrecipe", text);
+        const std::string rp = dir + "/r.kvrecipe";
+        int rc = RAD_OK;
+        const std::string err = stderr_of(
+            [&] { rc = parse_fresh({ "--kv-cache-dtype", "fp8", "--kv-recipe", rp.c_str() }); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        return err;
+    };
+    CHECK(has(flag("vmean m.kvmean\nlayer 3 k6_v4 vmean\nlayer 7 k6_v4 vmean\nlayer 9 fp8\n"),
+              "layer 7 says 'vmean' and " + dir + "/m.kvmean has no V mean for it"));
+    CHECK(has(flag("vmean m.kvmean\nlayer 3 k6_v4 vmean\n"),
+              "holds layer 9, which the recipe does not name"));
+    CHECK(has(flag("vmean gone.kvmean\nlayer 3 k6_v4 vmean\n"),
+              "cannot read its V mean file '" + dir + "/gone.kvmean'"));
+
+    /* Against the model, at startup. */
+    KvVMean v;
+    REQUIRE_EQ(kv_vmean_parse(vmean_text({ 3 }, 2, 8), "m.txt", &v), RAD_OK);
+    std::vector<int32_t> r(4, -1);
+    r[3] = RAD_KVQ_K6V4 | RAD_KVQ_VMEAN;
+    std::vector<uint16_t> t = { 1 };
+    std::string err = stderr_of([&] { CHECK_EQ(kv_vmean_table(v, r, 16, 2, 4, &t), RAD_E_INVAL); });
+    CHECK(has(err, "m.txt holds 2 KV heads of 8 and this model has 2 of 16"));
+    CHECK(t.empty());
+    err = stderr_of([&] { CHECK_EQ(kv_vmean_table(v, r, 8, 4, 8, &t), RAD_E_INVAL); });
+    CHECK(has(err, "this model has 4 of 8"));
+    r[1] = RAD_KVQ_V4 | RAD_KVQ_VMEAN;
+    err = stderr_of([&] { CHECK_EQ(kv_vmean_table(v, r, 8, 2, 4, &t), RAD_E_INVAL); });
+    CHECK(has(err, "m.txt has no V mean for layer 1"));
+}
+
+/* The table the engine uploads (RadKvVMean): per layer and basis, -mu by KV head then +mu by query
+ * head, query head h taking KV head h / gqa; the plain basis is the file's values, the rotated one
+ * H mu / sqrt(D) in had_rotate's (Sylvester) order; both the one bf16 rounding of mu, the
+ * subtraction its exact negation; a layer without `vmean` is zero. Small enough to check by hand:
+ * D = 4, two KV heads, four query heads. */
+TEST(the_v_mean_table_holds_minus_mu_by_kv_head_and_mu_by_query_head_in_both_bases) {
+    KvVMean v;
+    REQUIRE_EQ(kv_vmean_parse("kv_vmean 1 head_dim 4 kv_heads 2 rows 1\n"
+                              "layer 1 head 0 1 2 3 4\nlayer 1 head 1 0.5 0 0 -0.5\n"
+                              "layer 0 head 0 9 9 9 9\nlayer 0 head 1 9 9 9 9\n",
+                              "m.txt", &v),
+             RAD_OK);
+    std::vector<int32_t> r = { RAD_KVQ_K6V4, RAD_KVQ_K4H | RAD_KVQ_ROTATED | RAD_KVQ_VMEAN };
+    std::vector<uint16_t> t;
+    REQUIRE_EQ(kv_vmean_table(v, r, 4, 2, 4, &t), RAD_OK);
+    const size_t E = (2 + 4) * 4;
+    REQUIRE_EQ(t.size(), 2 * 2 * E);
+    auto f = [](uint16_t b) {
+        const uint32_t u = (uint32_t)b << 16;
+        float x;
+        std::memcpy(&x, &u, 4);
+        return x;
+    };
+    for (size_t i = 0; i < 2 * E; ++i) CHECK_EQ(t[i], (uint16_t)0);   /* layer 0: no vmean */
+    const float plain[2][4] = { { 1, 2, 3, 4 }, { 0.5f, 0, 0, -0.5f } };
+    /* H4 / 2 over (1, 2, 3, 4): (10, -2, -4, 0) / 2; over (0.5, 0, 0, -0.5): (0, 1, 1, 0) / 2. */
+    const float rotd[2][4] = { { 5, -1, -2, 0 }, { 0, 0.5f, 0.5f, 0 } };
+    for (int b = 0; b < 2; ++b) {
+        const uint16_t* e = t.data() + (2 + b) * E;
+        const float (*mu)[4] = b ? rotd : plain;
+        for (int k = 0; k < 2; ++k)
+            for (int d = 0; d < 4; ++d) {
+                CHECK_EQ(f(e[k * 4 + d]), -mu[k][d]);
+                CHECK_EQ((uint16_t)(e[k * 4 + d] ^ 0x8000u), e[8 + 2 * k * 4 + d]);
+            }
+        for (int h = 0; h < 4; ++h)
+            for (int d = 0; d < 4; ++d) CHECK_EQ(f(e[8 + h * 4 + d]), mu[h / 2][d]);
+    }
 }
 
 /* --kv-resident is the whole switch: absent or 0 and nothing streams, and it is whole tokens

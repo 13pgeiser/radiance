@@ -43,8 +43,11 @@ extern "C" {
  *
  * 44: an eighth kv_recipe layout, RAD_KVQ_K5V4 (k5_v4: int5 K, int4 V, f16 scales a group of 32;
  * rad_builder.h), and its kv_quant_ok bit; no struct moved. A plugin built at 43 would read a k5_v4
- * layer as a layout it does not know and refuse it. */
-#define RAD_ABI_VERSION 44u
+ * layer as a layout it does not know and refuse it.
+ *
+ * 45: a static V mean per layer (--kv-recipe `vmean`): a kv_recipe entry a third meaning,
+ * RAD_KVQ_VMEAN, RadBuildCtx gained kv_vmean, and RadKvVMean (rad_builder.h) is new. */
+#define RAD_ABI_VERSION 45u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
