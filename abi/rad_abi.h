@@ -18,8 +18,11 @@ extern "C" {
  * the number. Every kind of plugin reports it, and a plugin that does not report exactly this
  * version is refused at load with both versions printed. Each also exports the layout's fingerprint
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
- * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default. */
-#define RAD_ABI_VERSION 37u
+ * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default.
+ *
+ * 38: a per-layer KV recipe (--kv-recipe): RadBuildCtx gained kv_recipe and n_kv_recipe,
+ * RadArchProbe kv_recipe_ok (rad_builder.h). */
+#define RAD_ABI_VERSION 38u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:

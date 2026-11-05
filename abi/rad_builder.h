@@ -301,6 +301,23 @@ typedef struct RadBuildCtx {
      * drive has to be stored whole, so a plugin that can lay its routed experts out either way
      * keeps them whole for this; 0 leaves it free to split them across the ranks by width. */
     int      expert_file_tier;
+
+    /* ---- appended in ABI 38 (a per-layer KV recipe) */
+    /* --kv-recipe: the trunk's attention layer l keeps its cache in layout kv_recipe[l], a
+     * RAD_KVQ_* where RAD_KVQ_NONE is plain E4M3, or -1 where the recipe names no layer l
+     * (l < n_kv_recipe; past it there is no entry either). Null without a recipe, and then
+     * kv_quant is every layer's layout. With one, kv_dtype is RAD_F8E4M3 and kv_quant
+     * RAD_KVQ_NONE; the engine sets it only for a plugin whose probe has
+     * RadArchProbe::kv_recipe_ok and, for each layout the recipe names, that layout's bit in
+     * kv_quant_ok. The plugin refuses an entry for a layer that keeps no attention cache, and an
+     * attention layer with none, naming the layer: a recipe written for another model must not
+     * load as a near miss. A recipe giving every layer one layout is that layout's
+     * --kv-cache-dtype, the same program byte for byte.
+     *
+     * Both past the old end (the padding after expert_file_tier stays padding, as the layout rule
+     * requires: tests/abi_layout_test.cpp). */
+    const int32_t* kv_recipe;
+    int32_t        n_kv_recipe;
 } RadBuildCtx;
 
 /* ================================================================== control vectors */
@@ -1705,6 +1722,14 @@ typedef struct RadArchProbe {
      * `gen_rows` (its largest pass: a step's two branches, or a query pass's points). It keeps no
      * KV. */
     int32_t gen_shape;
+
+    /* ---- appended in ABI 38 (a per-layer KV recipe) */
+    /* Nonzero when the plugin declares each attention layer's cache from RadBuildCtx::kv_recipe.
+     * --kv-recipe is refused at startup with the plugin named when this is 0: a plugin that
+     * ignored the recipe would store every layer as plain E4M3.
+     *
+     * int64_t so that it starts past the padding after gen_shape, the struct's old end. */
+    int64_t kv_recipe_ok;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

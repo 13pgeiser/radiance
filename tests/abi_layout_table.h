@@ -1,8 +1,8 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 37 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 38 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
-{ "RadArchProbe", "", 0, 128 },
+{ "RadArchProbe", "", 0, 136 },
 { "RadArchProbe", "draft_depth", 0, 4 },
 { "RadArchProbe", "draft_depth_fixed", 4, 4 },
 { "RadArchProbe", "shape_probe_ok", 8, 4 },
@@ -23,6 +23,7 @@
 { "RadArchProbe", "gen_max_pixels", 104, 8 },
 { "RadArchProbe", "gen_max_refs", 112, 8 },
 { "RadArchProbe", "gen_shape", 120, 4 },
+{ "RadArchProbe", "kv_recipe_ok", 128, 8 },
 { "RadArgs", "", 0, 72 },
 { "RadArgs", "t", 0, 8 },
 { "RadArgs", "n_t", 8, 4 },
@@ -109,7 +110,7 @@
 { "RadBufDecl", "domain", 60, 4 },
 { "RadBufDecl", "derive", 64, 8 },
 { "RadBufDecl", "kv", 72, 4 },
-{ "RadBuildCtx", "", 0, 208 },
+{ "RadBuildCtx", "", 0, 224 },
 { "RadBuildCtx", "rank", 0, 4 },
 { "RadBuildCtx", "world_size", 4, 4 },
 { "RadBuildCtx", "max_tok", 8, 8 },
@@ -143,6 +144,8 @@
 { "RadBuildCtx", "gen_max_pixels", 184, 8 },
 { "RadBuildCtx", "gen_max_refs", 192, 8 },
 { "RadBuildCtx", "expert_file_tier", 200, 4 },
+{ "RadBuildCtx", "kv_recipe", 208, 8 },
+{ "RadBuildCtx", "n_kv_recipe", 216, 4 },
 { "RadAudioGenBatch", "", 0, 344 },
 { "RadAudioGenBatch", "n_lane", 0, 8 },
 { "RadAudioGenBatch", "lane", 8, 8 },
@@ -311,7 +314,7 @@
 { "RadEncPlane", "kind", 28, 4 },
 { "RadEncPlane", "block", 32, 16 },
 { "RadEncPlane", "extent", 48, 16 },
-{ "RadEncoderDecl", "", 0, 56 },
+{ "RadEncoderDecl", "", 0, 64 },
 { "RadEncoderDecl", "name", 0, 8 },
 { "RadEncoderDecl", "modalities", 8, 4 },
 { "RadEncoderDecl", "patch_dim", 16, 8 },
@@ -320,6 +323,7 @@
 { "RadEncoderDecl", "n_embd", 40, 8 },
 { "RadEncoderDecl", "out", 48, 4 },
 { "RadEncoderDecl", "one_grid", 52, 4 },
+{ "RadEncoderDecl", "bidirectional", 56, 4 },
 { "RadEncoding", "", 0, 568 },
 { "RadEncoding", "scheme", 0, 24 },
 { "RadEncoding", "transform", 24, 24 },
