@@ -7,7 +7,8 @@
  * dtypes of exl3_dense: the V1 / V2 rows (exl3r4d, exl3dense) and their schema stay as they are.
  *
  * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" |
- * "mul1i8"), act (include/exl3_act.h; absent = "f16"). Operands: a, record, suh, svh, suh1 (optional, last), y.
+ * "mul1i8" | "mul1i4"), act (include/exl3_act.h; absent = "f16"). Operands: a, record, suh, svh, suh1 (optional, last),
+ * y. Version 2: codebook mul1i4 and the a4g<N> act modes.
  *
  * Both sides check EXL3I_IFACE_VERSION; bump it on any change below. */
 #ifndef EXL3I_ABI_H
@@ -25,7 +26,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 1
+#define EXL3I_IFACE_VERSION 2
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"
@@ -55,7 +56,7 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
     };
     static const RadOpSchema s[1] = {
         { EXL3I_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, EXL3I_N_OPD,
-          "EXL3-V3 dense linears (exl3i weights: any rate in 1/8 steps, mul1 / mul1i8): per row, a[m] scaled by suh "
+          "EXL3-V3 dense linears (exl3i weights: any rate in 1/8 steps, mul1 / mul1i8 / mul1i4): per row, a[m] scaled by suh "
           "(suh.1 for the second half when present) and rotated, times W_hat, rotated back and scaled by svh -- "
           "exl3_dense's arithmetic. include/exl3i_abi.h." },
     };

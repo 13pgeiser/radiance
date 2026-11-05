@@ -1,6 +1,7 @@
 /* exl3i_twopass_ref.c -- the two-pass prefill planes' C reference (exl3i_twopass_ref.h). Build with -ffp-contract=off. */
 #include "exl3i_twopass_ref.h"
 #include "exl3i_a8.h"
+#include "exl3i_a4.h"
 #include "exl3_decode.h"
 
 #include <math.h>
@@ -26,18 +27,23 @@ static int chunk_ok(const Exl3iView* v, int64_t c0, int64_t nc) {
            c0 % 16 == 0 && nc % 16 == 0 && c0 + nc <= v->rows;
 }
 
+int exl3i_ref_i4q(uint16_t value) { return (int)rintf(exl3_half_to_float(value) * EXL3I_I4_INV - 0.5f); }
+
+float exl3i_ref_a8_ws(int cb) { return cb == EXL3I_CB_MUL1I4 ? EXL3I_A4_ST * 0.5f : EXL3I_A8_WS; }
+
 int exl3i_ref_i8plane(const Exl3iView* v, int64_t c0, int64_t nc, int8_t* out) {
     uint16_t val[256];
     int tr[256], tc[256], p;
     int64_t tn, tk;
-    if (!chunk_ok(v, c0, nc) || v->cb != EXL3I_CB_MUL1I8 || !out) return -1;
+    if (!chunk_ok(v, c0, nc) || (v->cb != EXL3I_CB_MUL1I8 && v->cb != EXL3I_CB_MUL1I4) || !out) return -1;
     for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &tr[p], &tc[p]);
     for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {
             tile_values(v, tn, tk, val);
             for (p = 0; p < 256; ++p) {   /* position p is W_hat[k = 16 tk + r][n = 16 tn + c] */
                 const int64_t n = 16 * tn + tc[p] - c0, k = 16 * tk + tr[p];
-                out[exl3i_i8plane_off(n, k, v->cols)] = (int8_t)exl3i_a8_wq(exl3_half_to_float(val[p]));
+                out[exl3i_i8plane_off(n, k, v->cols)] = (int8_t)(v->cb == EXL3I_CB_MUL1I4 ? 2 * exl3i_ref_i4q(val[p]) + 1
+                                                                                     : exl3i_a8_wq(exl3_half_to_float(val[p])));
             }
         }
     return 0;
@@ -111,6 +117,11 @@ void exl3i_ref_actq(const uint16_t* x, int64_t x_pitch, int x_bf16, const uint16
 
 void exl3i_ref_a8_gemm(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
                        int64_t N, int64_t K, double* out) {
+    exl3i_ref_a8_gemm_cb(aq, sa, w8, svh, mats, M, N, K, EXL3I_CB_MUL1I8, out);
+}
+
+void exl3i_ref_a8_gemm_cb(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
+                          int64_t N, int64_t K, int cb, double* out) {
     const int64_t nkb = K / 128;
     int8_t* wr = (int8_t*)malloc((size_t)(N * K));
     double z[128];
@@ -131,7 +142,7 @@ void exl3i_ref_a8_gemm(const int8_t* aq, const float* sa, const int8_t* w8, cons
                     for (k = kb * 128; k < kb * 128 + 128; ++k) dot += (long)a[k] * w[k];
                     acc += (double)s[kb] * (double)dot;
                 }
-                z[i] = acc * (double)EXL3I_A8_WS;
+                z[i] = acc * (double)exl3i_ref_a8_ws(cb);
             }
             for (b = 1; b < 128; b <<= 1)
                 for (i = 0; i < 128; ++i)
@@ -148,8 +159,13 @@ void exl3i_ref_a8_gemm(const int8_t* aq, const float* sa, const int8_t* w8, cons
 
 void exl3i_ref_a8_gemm_dev(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
                            int64_t N, int64_t K, int y_dt, void* y, int64_t y_pitch) {
+    exl3i_ref_a8_gemm_dev_cb(aq, sa, w8, svh, mats, M, N, K, EXL3I_CB_MUL1I8, y_dt, y, y_pitch);
+}
+
+void exl3i_ref_a8_gemm_dev_cb(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats,
+                              int64_t M, int64_t N, int64_t K, int cb, int y_dt, void* y, int64_t y_pitch) {
     const int64_t nkb = K / 128;
-    const float B = 12582912.0f, C = EXL3I_A8_WS * 0.08838834764831845f;   /* exl3i_a8_gemm's p.C, an f32 product */
+    const float B = 12582912.0f, C = exl3i_ref_a8_ws(cb) * 0.08838834764831845f;   /* exl3i_a8_gemm's p.C, an f32 product */
     int8_t* wr = (int8_t*)malloc((size_t)(N * K));
     float z[128];
     int64_t n, k, m, nb, kb;

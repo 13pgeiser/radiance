@@ -112,7 +112,8 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
 
 // ============================================================================= wdec8
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
-// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices
+// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mul1i8
+// q, mul1i4 2q + 1)
 // (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form, or with EXL3I_I8_CLOSED 0 exl3i_a8_wq of the
 // f16 values), one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
 // stored whole: a wave writes its 1 KiB supertile contiguously.
@@ -159,14 +160,10 @@ static int wdec8_go(const Exl3iA8Args* a, void* stream) {
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// The rate's policy, as exl3i_launch_cb picks it (codebook mul1i8 only).
-extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
-  constexpr int CB = EXL3I_DEV_CB_MUL1I8;
-  if (!a || a->K % 64 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N)
-    return RAD_E_SHAPE;
+// The rate's policy, as exl3i_launch_cb picks it (codebook mul1i8, or mul1i4: its index 2q + 1).
+template <int CB>
+static int wdec8_cb(const Exl3iA8Args* a, void* stream) {
   const int m = a->m;
-  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
-  if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
   if (m % 16 == 0) switch (m / 16) {
     case 1: return wdec8_go<RateInt<1, CB>>(a, stream);
     case 2: return wdec8_go<RateInt<2, CB>>(a, stream);
@@ -180,4 +177,14 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
   if (m < 16) return wdec8_go<RateFrac<CB, 1>>(a, stream);
   if (m < 80) return wdec8_go<RateFrac<CB, 0>>(a, stream);
   return wdec8_go<RateFrac<CB, 2>>(a, stream);
+}
+
+extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
+  if (!a || a->K % 64 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N)
+    return RAD_E_SHAPE;
+  const int m = a->m;
+  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
+  if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
+  if (a->cb == EXL3I_DEV_CB_MUL1I4) return wdec8_cb<EXL3I_DEV_CB_MUL1I4>(a, stream);
+  return wdec8_cb<EXL3I_DEV_CB_MUL1I8>(a, stream);   /* mul1i8 (0: an older caller's zeroed block) */
 }

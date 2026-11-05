@@ -1,11 +1,12 @@
 /* nt.c -- exl3i_dense's host side: the operand checks, the argument block (exl3r4d's, filled as exl3r4d's nt.c fills
- * it, plus the rate), the GSCR region's scratch, the A8 path's dispatch and arena (exl3i_a8.h), and the weight's
- * layout hooks.
+ * it, plus the rate), the GSCR region's scratch, the A8 and A4 paths' dispatch and arenas (exl3i_a8.h, exl3i_a4.h),
+ * and the weight's layout hooks.
  *
  * THE PATHS. act f16 (row exl3i_gemm_nt): nt_pass, T2 from EXL3R4D_T2_MIN rows. act a8t / a8g<G> (row
- * exl3i_gemm_nt_a8, codebook mul1i8 only): at a launch of EXL3I_A8_MIN_ROWS real rows or more the A8 path (actq,
+ * exl3i_gemm_nt_a8, codebook mul1i8 or mul1i4): at a launch of EXL3I_A8_MIN_ROWS real rows or more the A8 path (actq,
  * then per column chunk wdec8 and the i8a8 GEMM); below, the f16 path's nt_pass (never T2: the A8 arena is sized
- * for the A8 path), the same stored weight.
+ * for the A8 path), the same stored weight. act a4g64 / a4g128 (row exl3i_gemm_nt_a4, codebook mul1i4 only): the
+ * same with the A4 path (actq4, then per chunk wdec4 and the iu4 GEMM) at the same threshold.
  *
  * THE STORED RECORD. The container's record plane (include/exl3i_encoding.h) is a table of 16-row groups, each its
  * cols/16 tiles in k order: tile (tk, tn) at word (tn kt + tk) W, W = m / 2 (row-sliceable). The kernel reads
@@ -15,6 +16,7 @@
 #include "exl3i_dev.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
+#include "exl3i_a4.h"
 #include "rad_types.h"
 #include <stdlib.h>
 #include <string.h>
@@ -32,8 +34,9 @@ static int64_t flat_width(const RadTensor* t) {
 }
 
 /* The geometry and the operands: exl3r4d's checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
- * y, the alignments) plus the rate, the codebook and the act mode: f16, or an A8 mode on mul1i8 (the int8 plane is
- * that codebook's grid; mul1's values are not on it) whose group divides K. */
+ * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 mode on mul1i8 or mul1i4 (the int8 plane
+ * is their grid; mul1's values are not on it) whose group divides K; an A4 mode on mul1i4 (the int4 plane), group 64
+ * or 128, K a multiple of 256. */
 static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
                 const RadTensor** ts, const RadTensor** ts1, const RadTensor** tv) {
     if (a->n_t < EXL3I_N_OPD) return RAD_E_INVAL;
@@ -46,8 +49,11 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
     if (!*x || !*y || !*tr || !*ts || !*tv) return RAD_E_INVAL;
     const int rc = exl3i_geom_parse(a->p, a->n_p, g);
     if (rc != RAD_OK) return rc;
-    if (g->act.kind != EXL3_ACT_F16) {
-        if (g->cb != EXL3I_CB_MUL1I8) return RAD_E_UNSUPPORTED;
+    if (g->act.kind == EXL3_ACT_A4G) {
+        if (g->cb != EXL3I_CB_MUL1I4) return RAD_E_UNSUPPORTED;
+        if (!exl3i_a4_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
+    } else if (g->act.kind != EXL3_ACT_F16) {
+        if (g->cb != EXL3I_CB_MUL1I8 && g->cb != EXL3I_CB_MUL1I4) return RAD_E_UNSUPPORTED;
         if (!exl3i_a8_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
     }
     if (*ts1 && g->N % 256) return RAD_E_SHAPE;
@@ -167,6 +173,7 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     q.mats = pl.mats;
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    q.cb = g.cb;
     rc = exl3i_a8_actq(&q, s);
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
         q.c0 = (int32_t)c0;
@@ -177,10 +184,57 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     return rc;
 }
 
-static int act_a8(const RadArgs* a) {
+/* The A4 path at a launch's real rows T (as a8_launch): the arena at T, the rows quantised once, then each column chunk
+ * decoded to the int4 plane and multiplied. */
+static int a4_launch(const RadArgs* a, RadStream s) {
+    const RadTensor *x, *y, *tr, *ts, *ts1, *tv;
+    Exl3iGeom g;
+    int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
+    if (rc != RAD_OK) return rc;
+    const int64_t T = x->shape[0], group = exl3i_a4_group(g.act.kind, g.act.group, g.K);
+    Exl3iA4Plan pl;
+    if (exl3i_a4_plan(T, g.N, g.K, ts1 != 0, group, a8_chunk_bytes(), a8_min_rows(), &pl) != 0) return RAD_E_SHAPE;
+    if (!a->scratch || a->scratch_bytes < pl.total) return RAD_E_SCRATCH;
+    if (!rad_ptr_aligned(a->scratch, EXL3I_A8_ALIGN)) return RAD_E_ALIGN;
+    if (!rad_ptr_aligned(tv->data, 16)) return RAD_E_ALIGN;
+    Exl3iA8Args q;
+    memset(&q, 0, sizeof q);
+    q.x = x->data;
+    q.codes = tr->data;
+    q.suh = ts->data;
+    q.suh1 = ts1 ? ts1->data : 0;
+    q.svh = tv->data;
+    q.y = y->data;
+    q.aq = (int8_t*)((char*)a->scratch + pl.aq_off);
+    q.sa = (float*)((char*)a->scratch + pl.sa_off);
+    q.ra = (float*)((char*)a->scratch + pl.ra_off);
+    q.wq = (int8_t*)((char*)a->scratch + pl.w_off);
+    q.x_pitch = x->stride[0];
+    q.y_pitch = y->stride[0];
+    q.M = (int32_t)T;
+    q.N = (int32_t)g.N;
+    q.K = (int32_t)g.K;
+    q.m = g.m;
+    q.group = (int32_t)group;
+    q.mats = pl.mats;
+    q.x_bf16 = x->dtype == RAD_BF16;
+    q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
+    q.cb = g.cb;
+    rc = exl3i_a4_actq(&q, s);
+    for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
+        q.c0 = (int32_t)c0;
+        q.nc = (int32_t)(g.N - c0 < pl.chunk ? g.N - c0 : pl.chunk);
+        rc = exl3i_a4_wdec4(&q, s);
+        if (rc == RAD_OK) rc = exl3i_a4_gemm(&q, s);
+    }
+    return rc;
+}
+
+/* The launch's act kind (EXL3_ACT_*), f16 when absent. */
+static int act_kind(const RadArgs* a) {
     const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
     Exl3Act m;
-    return ac && exl3_act_parse(ac, &m) == 0 && m.kind != EXL3_ACT_F16;
+    return ac && exl3_act_parse(ac, &m) == 0 ? m.kind : EXL3_ACT_F16;
 }
 
 int exl3i_nt_launch(const RadArgs* a, RadStream s) {
@@ -188,25 +242,37 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     int cb = 0;
     const int rc = fill(a, &q, &cb);
     if (rc != RAD_OK) return rc;
-    if (act_a8(a)) {
-        if (q.g.T >= a8_min_rows()) return a8_launch(a, s);
+    const int kind = act_kind(a);
+    if (kind != EXL3_ACT_F16) {
+        if (q.g.T >= a8_min_rows()) return kind == EXL3_ACT_A4G ? a4_launch(a, s) : a8_launch(a, s);
         q.g.raw = 0;   /* below the threshold: nt_pass (the arena holds the region, not T2's chunk) */
     }
     if (!q.g.xr) return RAD_E_INVAL;
+    if (cb == EXL3I_CB_MUL1I4) return exl3i_launch_nt_mul1i4(&q, EXL3I_NPW, s);
     return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : exl3i_launch_nt_mul1(&q, EXL3I_NPW, s);
 }
 
 /* act f16, exl3r4d's: the region [T][2K] f16, 256-B aligned, and T2's decoded chunk from EXL3R4D_T2_MIN rows.
- * An A8 mode: the A8 arena at M (exl3i_a8.h; the region alone below EXL3I_A8_MIN_ROWS). -1: a geometry no path serves. */
+ * An A8 mode: the A8 arena at M (exl3i_a8.h; the region alone below EXL3I_A8_MIN_ROWS); an A4 mode the A4 arena
+ * (exl3i_a4.h). -1: a geometry no path serves. */
 int64_t exl3i_nt_scratch(const RadArgs* a) {
     Exl3iGeom g;
     if (exl3i_geom_parse(a->p, a->n_p, &g) != RAD_OK) return -1;
+    if (g.act.kind == EXL3_ACT_A4G) {
+        Exl3iA4Plan pl;
+        const int stacked = g.N % 256 == 0;   /* as below: whether suh.1 is there is unknown to the hook */
+        if (g.cb != EXL3I_CB_MUL1I4) return -1;
+        if (exl3i_a4_plan(g.M, g.N, g.K, stacked, exl3i_a4_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
+                          a8_min_rows(), &pl) != 0)
+            return -1;
+        return pl.total;
+    }
     if (g.act.kind != EXL3_ACT_F16) {
         Exl3iA8Plan pl;
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
-        if (g.cb != EXL3I_CB_MUL1I8) return -1;
+        if (g.cb != EXL3I_CB_MUL1I8 && g.cb != EXL3I_CB_MUL1I4) return -1;
         if (exl3i_a8_plan(g.M, g.N, g.K, stacked, exl3i_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;

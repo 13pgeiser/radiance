@@ -5,6 +5,8 @@
 #include "exl3i_encoding.h"
 #include "exl3_act.h"
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <vector>
@@ -62,10 +64,26 @@ inline int exl3_act_of(const char* name, char* out) {
     const char* v = rad_meta_gets(m, key, nullptr);
     if (!v) return RAD_OK;
     if (exl3_act_parse(v, &a) != 0) {
-        std::fprintf(stderr, "radiance: qwen35_exl3: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>)\n", key, v);
+        std::fprintf(stderr, "radiance: qwen35_exl3: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, a4g<N>)\n", key, v);
         return RAD_E_FORMAT;
     }
     exl3_act_str(&a, out);
+    return RAD_OK;
+}
+
+/* A shared-input group (attention q / k / v, GDN qkv / z; gate_up is one weight) runs one activation mode (design v3.md
+ * §1b.4, #46-03): the mix writes one mode for the group, and a container whose metadata gives its members different
+ * modes is refused here, by name, instead of serving a mode mix no search priced. */
+inline int exl3_act_same(const char* group, int layer, std::initializer_list<const Exl3DenseWeight*> ws) {
+    const Exl3DenseWeight* first = nullptr;
+    for (const Exl3DenseWeight* w : ws) {
+        if (!first) { first = w; continue; }
+        if (std::strcmp(first->act, w->act) != 0) {
+            std::fprintf(stderr, "radiance: qwen35_exl3: blk.%d %s: one activation mode a shared-input group, got '%s' and '%s'\n",
+                         layer, group, first->act, w->act);
+            return RAD_E_FORMAT;
+        }
+    }
     return RAD_OK;
 }
 
