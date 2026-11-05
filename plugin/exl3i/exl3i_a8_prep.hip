@@ -112,9 +112,10 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
 
 // ============================================================================= wdec8
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
-// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy (mul1i8's f16 values, decode_frag's
-// element order), each value's int8 index (exl3i_a8_wq), one dword exchanged with lane ^ 16 a tile (exl3i_a8.h
-// exl3i_wdec8_send / _frag), and the lane's 32 bytes stored whole: a wave writes its 1 KiB supertile contiguously.
+// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices
+// (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form, or with EXL3I_I8_CLOSED 0 exl3i_a8_wq of the
+// f16 values), one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
+// stored whole: a wave writes its 1 KiB supertile contiguously.
 template <class R>
 __global__ void __launch_bounds__(256) exl3i_a8_wdec8_kernel(Exl3iA8Args a) {
   constexpr int NW = R::NW;
@@ -136,15 +137,8 @@ __global__ void __launch_bounds__(256) exl3i_a8_wdec8_kernel(Exl3iA8Args a) {
     for (int r = 0; r < 2; r++)
 #pragma unroll
       for (int x = 0; x < NW; x++) wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
-    const v8h v = plan.decode(wd);
     unsigned d[2];
-#pragma unroll
-    for (int hw = 0; hw < 2; hw++) {
-      unsigned b = 0;
-#pragma unroll
-      for (int e = 0; e < 4; e++) b |= (unsigned)(exl3i_a8_wq((float)v[4 * hw + e]) & 0xFF) << (8 * e);
-      d[hw] = b;
-    }
+    plan.decode8(wd, d);
     const unsigned recv = (unsigned)__shfl_xor((int)exl3i_wdec8_send(lane, d[0], d[1]), 16, WAVE32);
     unsigned lo, hi;
     exl3i_wdec8_frag(lane, d[0], d[1], recv, &lo, &hi);
