@@ -545,12 +545,13 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_lili.hip
                 ${R4D_DIR}/r4d_attn_paged_h256_gqa12.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa6_bs4.hip
                 ${R4D_DIR}/r4d_model_bf16.hip
-                ${R4D_DIR}/r4d_qsa_block_key_bf16.hip ${R4D_DIR}/r4d_qsa_score_bf16.hip)
+                ${R4D_DIR}/r4d_qsa_block_key_bf16.hip ${R4D_DIR}/r4d_qsa_score_bf16.hip
+                ${R4D_DIR}/r4d_qsa_work_bf16.hip)
 # The M2XFP4 units' plugin entries and the paged attention call cfg readers that r4d_rows.cpp
 # defines, which is not in this build: cfg_stub.cpp defines them at their axis defaults, in both
 # arms below.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres
-                  dsa m2xfp4 lili had k4h vmean vpred bkey)
+                  dsa m2xfp4 lili had k4h vmean vpred bkey qsplit)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -593,7 +594,8 @@ else()
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
                 ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_m2xfp4.cpp ${R4D_EMU}/test_lili.cpp
                 ${R4D_EMU}/test_had.cpp ${R4D_EMU}/test_k4h.cpp ${R4D_EMU}/test_vmean.cpp
-                ${R4D_EMU}/test_vpred.cpp ${R4D_EMU}/test_bkey.cpp ${R4D_EMU}/cfg_stub.cpp)
+                ${R4D_EMU}/test_vpred.cpp ${R4D_EMU}/test_bkey.cpp ${R4D_EMU}/test_qsplit.cpp
+                ${R4D_EMU}/cfg_stub.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -632,7 +634,7 @@ else()
 endif()
 if(R4D_EMU_BUILT)
   foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres dsa m2xfp4 lili had
-            vmean vpred bkey)
+            vmean vpred bkey qsplit)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The packed caches' cases, one test a layout: together they take about 110 s here, too close to
@@ -651,16 +653,17 @@ if(R4D_EMU_BUILT)
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_dsa r4d_emu_m2xfp4 r4d_emu_lili r4d_emu_had r4d_emu_k4h_k4h_v4
                        r4d_emu_k4h_k4h_v2h r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 r4d_emu_k4h_k4h_v4_pk
-                       r4d_emu_k4h_k4h_v2h_pk r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey
+                       r4d_emu_k4h_k4h_v2h_pk r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey r4d_emu_qsplit
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
   # rounding, and that test needs it. had_rotate is held to libref's bytes, and needs it too, as
-  # do the k4h_v4, k4h_v2h, i8h and k5_v4 caches' stores and attention, a `vmean` layer's adds, and
-  # the int8 block keys' store and score.
+  # do the k4h_v4, k4h_v2h, i8h and k5_v4 caches' stores and attention, a `vmean` layer's adds,
+  # the int8 block keys' store and score, and the selection and work list with the block keys
+  # split across ranks.
   set_tests_properties(r4d_emu_lora r4d_emu_kda r4d_emu_had r4d_emu_k4h_k4h_v4 r4d_emu_k4h_k4h_v2h
                        r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 r4d_emu_k4h_k4h_v4_pk r4d_emu_k4h_k4h_v2h_pk
-                       r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey PROPERTIES
+                       r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey r4d_emu_qsplit PROPERTIES
                        ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
   # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
   # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.

@@ -55,8 +55,14 @@ extern "C" {
  *
  * 47: the QSA indexer's block keys in int8 (--qsa-bkey-dtype i8): RadBuildCtx gained
  * qsa_bkey_dtype and RadArchProbe qsa_bkey_i8_ok (rad_builder.h). A plugin built at 46 would keep
- * bf16 block keys under a flag that promised half their memory. */
-#define RAD_ABI_VERSION 47u
+ * bf16 block keys under a flag that promised half their memory.
+ *
+ * 48: the QSA indexer's block keys split across the tensor-parallel ranks (--qsa-bkey-split on):
+ * RadBuildCtx gained qsa_bkey_split and RadArchProbe qsa_bkey_split_ok (rad_builder.h), with the
+ * new ops `qsa_select_part` and `qsa_select_join` and the optional `ranks` and `rank` of `qsa_work`
+ * (docs/OPS.md). A plugin built at 47 would keep every block key on every rank under a flag that
+ * promised to halve them. */
+#define RAD_ABI_VERSION 48u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:

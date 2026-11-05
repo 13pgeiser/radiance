@@ -1,8 +1,8 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 47 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 48 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
-{ "RadArchProbe", "", 0, 144 },
+{ "RadArchProbe", "", 0, 152 },
 { "RadArchProbe", "draft_depth", 0, 4 },
 { "RadArchProbe", "draft_depth_fixed", 4, 4 },
 { "RadArchProbe", "shape_probe_ok", 8, 4 },
@@ -25,6 +25,7 @@
 { "RadArchProbe", "gen_shape", 120, 4 },
 { "RadArchProbe", "kv_recipe_ok", 128, 8 },
 { "RadArchProbe", "qsa_bkey_i8_ok", 136, 8 },
+{ "RadArchProbe", "qsa_bkey_split_ok", 144, 8 },
 { "RadArgs", "", 0, 72 },
 { "RadArgs", "t", 0, 8 },
 { "RadArgs", "n_t", 8, 4 },
@@ -111,7 +112,7 @@
 { "RadBufDecl", "domain", 60, 4 },
 { "RadBufDecl", "derive", 64, 8 },
 { "RadBufDecl", "kv", 72, 4 },
-{ "RadBuildCtx", "", 0, 248 },
+{ "RadBuildCtx", "", 0, 256 },
 { "RadBuildCtx", "rank", 0, 4 },
 { "RadBuildCtx", "world_size", 4, 4 },
 { "RadBuildCtx", "max_tok", 8, 8 },
@@ -150,6 +151,7 @@
 { "RadBuildCtx", "kv_vmean", 224, 8 },
 { "RadBuildCtx", "kv_vpred", 232, 8 },
 { "RadBuildCtx", "qsa_bkey_dtype", 240, 4 },
+{ "RadBuildCtx", "qsa_bkey_split", 248, 8 },
 { "RadAudioGenBatch", "", 0, 344 },
 { "RadAudioGenBatch", "n_lane", 0, 8 },
 { "RadAudioGenBatch", "lane", 8, 8 },
