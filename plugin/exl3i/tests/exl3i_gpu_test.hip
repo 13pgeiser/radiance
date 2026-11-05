@@ -11,7 +11,7 @@
 //      ssm_out input [T, 48, 128] read as [T, 6144]
 //   D  T2 (two-pass prefill) and nt_pass byte-identical at M = 600 (EXL3I_T2_OFF)
 //   E  integer K, mul1: byte-identical to exl3r4d's row (V2's kernel) on the same weight, when EXL3_R4D.so is given
-//   F  refusals: bad rate / codebook / act strings, a rate that disagrees with the encoding, suh.1 with N % 256,
+//   F  refusals: bad rate / codebook / act strings (A8 on mul1), a rate that disagrees with the encoding, suh.1 with N % 256,
 //      operands of the wrong dtype or shape
 // The plugin's build id (rad_plugin_info) is printed first: a result belongs to that build.
 #include <hip/hip_runtime.h>
@@ -128,8 +128,8 @@ static Plugin open_plugin(const char* path, const char* op) {
     auto at = (const RadKernelInfo* (*)(int))dlsym(P.h, "rad_kernel_at");
     if (!ver || !inf || !cnt || !at || ver() != RAD_ABI_VERSION) { std::fprintf(stderr, "%s: not an ABI %d plugin\n", path, RAD_ABI_VERSION); std::exit(2); }
     P.info = inf();
-    for (int i = 0; i < cnt(); ++i)
-        if (!std::strcmp(at(i)->op, op)) P.row = at(i);
+    for (int i = 0; i < cnt(); ++i)   // the first row of the op: exl3i's f16 row (exl3i_gemm_nt_a8 follows it)
+        if (!std::strcmp(at(i)->op, op) && !P.row) P.row = at(i);
     if (!P.row) { std::fprintf(stderr, "%s: no row for %s\n", path, op); std::exit(2); }
     return P;
 }
@@ -510,9 +510,9 @@ static void test_refusals() {
         void* dx = nullptr;
         make_x(Run{1, RAD_F16, RAD_F16, 0, false}, 256, &dx);
         std::vector<char> y;
-        Params pa8(1, 256, 256, "2.5", "mul1i8", "a8t");
+        Params pa8(1, 256, 256, "2.5", "mul1", "a8t");   // A8 on mul1 (mul1i8 + a8t is exl3i_gemm_nt_a8's: tests/test_twopass.hip)
         expect(launch(PI, pa8, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, EXL3I_DT_TILES, 16,
-                      exl3i_row_words(256, 40)), RAD_E_UNSUPPORTED, "launch: act a8t");
+                      exl3i_row_words(256, 40)), RAD_E_UNSUPPORTED, "launch: act a8t on mul1");
         expect(launch(PI, pa, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, RAD_U32, 16,
                       exl3i_row_words(256, 40)), RAD_E_SHAPE, "launch: the record not in the stored form");
         expect(launch(PI, pa, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_I32, 0, false}, dx, &y, EXL3I_DT_TILES, 16,
