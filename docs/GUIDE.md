@@ -1333,6 +1333,32 @@ short of the boundary and the next step finishes it. A prompt with nothing besid
 `off` lets a chunk take the whole step; `N` holds a shared chunk to N tokens (startup warns when N is
 under the stager's step). `radiance:engine_prefill_chunks_capped_total` counts the chunks held back.
 
+**Adaptive mixed-step latency** (`--mixed-step-target-ms N`, default off). A mixed step contains
+both prefill rows and at least one decoding sequence. When this flag is set, completed mixed steps
+teach a model-agnostic controller an aggregate prefill-row cap. The cap is shared fairly among the
+prefills in that step, decode rows are reserved first, and a lone prefill remains unchanged. This
+is a soft service-time target, not a request deadline: timing starts when the engine issues the
+step and ends after its forward and speculative-drafter work. Queueing, HTTP transport and the
+client are outside it, and the legal chunk quantum, fixed decode cost, media passes or host jitter
+can make the target unattainable.
+
+The controller starts at one quarter of the model's shared-step capacity, corrects an over-target
+representative chunk immediately, and grows cautiously after three clearly under-target samples.
+A true prompt tail does not change the learned cap; a checkpoint or fixed busy-chunk boundary does,
+because the prompt continues and a lower cap can shorten its next step. If the target is lower than
+one legal mixed step, the cap bottoms out at one prefill quantum and misses remain visible. Startup
+refuses configurations whose token budget or explicit busy cap cannot carry one legal prefill
+quantum beside a decode row. When the batch budget cannot carry one quantum for every simultaneous
+prefill, equal sharing applies to the requests that fit and the scheduler's priority/arrival order
+continues the rest on later steps; startup prints that capacity. Raise the batch budget if every
+admitted prefill must progress in every mixed step.
+
+Use the target for an interactive multi-user deployment where long fresh prompts otherwise make
+active streams pause. It redistributes when useful work completes; it does not make the prefill
+free, and may lower fresh-prefill throughput under contention. Pin and measure the target per
+deployment rather than branching the scheduler by model name. The relevant metrics are
+`radiance:mixed_step_target_steps_total`, `_misses_total`, and `_prefill_cap`.
+
 **Check the prefix cache after changing the chunk.** The larger arena shrinks the KV pool (here
 516,864 to 499,920 pool tokens, 3.3%), and §4.3's cliff is sharp. With two ~180K sessions (first
 turns back to back, then the first session's second turn), a 512 chunk took 137.7 s, 130.0 s and
@@ -2090,6 +2116,7 @@ by 0.002-0.003 nats.
 |---|---|---|
 | `--max-num-batched-tokens N` | 2048 | largest token count one step may carry |
 | `--prefill-interleave N` | auto:1 (0 under `--deterministic`, KL mode, generators) | decode-only steps after each prefill chunk while other sequences decode (§4.5), at most 64; `auto` fits them in a quarter of the chunk step's measured time, `auto:SHARE` in SHARE of it (0 < SHARE <= 4); `0` lets every step carry a chunk |
+| `--mixed-step-target-ms N` | 0 (off) | soft completed-service-time target for mixed prefill/decode steps; learns one aggregate prefill cap while decoders are active and leaves uncontended prefill unchanged (§4.5) |
 | `--preempt-wait-ms N` | 5000 | how long a preempted prefill may wait for its whole-recompute gate before reclaiming cache blocks and preempting lowest-priority running requests until one overdue request can prefill; `0` falls back on the next step. A preempted request publishes what it computed to the prefix cache, as a finished one does, so its recompute adopts its prompt instead of computing it again; under pressure the cache gives those blocks back, the newest last, before another request is preempted |
 | `--busy-prefill-chunk MODE` | auto | a prefill chunk's share of a step that has other work: `auto` leaves decode rows and waiting requests their room (§4.5), `off` takes the whole step, `N` holds it to N tokens |
 | `--max-num-seqs N` | 256 | largest number of sequences one step may carry |
@@ -3885,6 +3912,8 @@ there is none.
 | `draft_depth_adaptive`, `draft_verify_depth_total{depth}` | the adaptive window's mean over the running sequences, and verifies by the drafts they carried; only with `--draft-window adaptive` (§4.6) |
 | `engine_prefill_chunks_capped_total` | prefill chunks held back to share a step (§4.5) |
 | `engine_steps_held_total` | decode-only steps `--prefill-interleave` ran between chunks (§4.5) |
+| `mixed_step_target_steps_total`, `mixed_step_target_misses_total` | mixed steps observed by `--mixed-step-target-ms`, and those whose completed engine service time exceeded its soft target (§4.5) |
+| `mixed_step_target_prefill_cap` | current learned aggregate prefill-row cap; absent while the policy is off (§4.5) |
 | `attn_cached_tokens_total`, `linear_cached_tokens_total` | prefix reuse, both halves |
 | `linear_checkpoints_written_total`, `linear_prefix_cache_hit_rate` | |
 | `prefix_cache_evictions_total`, `prefix_cache_ckpt_evictions_total` | |

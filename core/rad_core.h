@@ -846,6 +846,9 @@ struct Config {
     bool    prefill_interleave_set = false;
     int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
+    /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
+     * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
+    int64_t mixed_step_target_ms = 0;
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */

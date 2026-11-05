@@ -80,6 +80,9 @@ static const Flag g_flags[] = {
                                         "of the chunk step's time, auto:SHARE in SHARE of it (0-4];\n"
                                         "0 lets every step carry a chunk; served default auto:1\n"
                                         "(0 under --deterministic, KL mode, generators)" },
+    { "--mixed-step-target-ms", "N",    "soft duration target in milliseconds for a mixed prefill/decode\n"
+                                        "step. The scheduler learns an aggregate prefill cap from\n"
+                                        "completed mixed steps; 0 (default) is off" },
     { "--preempt-wait-ms",    "N",      "how long a preempted prefill may wait for the whole-\n"
                                         "recompute gate before reclaiming cache blocks and\n"
                                         "preempting the lowest-priority running request; 0\n"
@@ -589,6 +592,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             else if (!parse_int(a.c_str(), v, 0, 64, &c->prefill_interleave)) return RAD_E_INVAL;
         }
+        else if (S("--mixed-step-target-ms"))  { if (!num(0, 60000, &c->mixed_step_target_ms)) return RAD_E_INVAL; }
         else if (S("--preempt-wait-ms"))       { if (!num(0, INT64_MAX, &c->preempt_wait_ms)) return RAD_E_INVAL; }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
         else if (S("--max-model-len"))         { if (!num(0, INT64_MAX, &c->max_ctx)) return RAD_E_INVAL; }
@@ -1366,6 +1370,8 @@ const ShowRow kShow[] = {
           return c.prefill_interleave > 0 ? num(c.prefill_interleave)
                : c.prefill_interleave < 0 ? "auto:" + std::to_string(c.prefill_interleave_share)
                                           : std::string("off"); } },
+    { "--mixed-step-target-ms", [](const Config& c) {
+          return c.mixed_step_target_ms > 0 ? num(c.mixed_step_target_ms) : std::string("off"); } },
     { "--preempt-wait-ms",    [](const Config& c) { return num(c.preempt_wait_ms); } },
     { "--max-num-seqs",       [](const Config& c) { return num(c.max_seqs); } },
     { "--max-model-len",      [](const Config& c) {

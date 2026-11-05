@@ -357,6 +357,9 @@ public:
      * so the draft rounds are charged to the step (see the definition). Without it the counters
      * stay correct but there is no timing. */
     void            step_finished();
+    /* Feed the open mixed step a completed service time, as step_finished does. Visible for
+     * deterministic scheduler tests and timed host simulations. */
+    void            note_mixed_step_cost(int64_t ns);
 
     /* ---------------------------------------------------- the serial drafter (spec §10)
      *
@@ -497,7 +500,8 @@ public:
      * and `shared` says rows are already planned ahead of it. Returns `budget` when
      * --busy-prefill-chunk is off, or when auto has nothing to reserve. */
     int64_t busy_cap(int64_t n_computed, int64_t n_target, int64_t budget, int64_t reserve,
-                     bool shared = false, bool rows_only = false) const;
+                     bool shared = false, bool rows_only = false,
+                     int64_t mixed_target_shares = 0, int64_t mixed_target_decode_reserve = 0) const;
     /* Where a prefill chunk of a `n_target`-token sequence may end. For a sequence with a runtime
      * window (IKVManager::set_window) a chunk ends at the prompt, and past it the output a
      * recompute replays runs one token a step: the ring rewrites its slots in place, so a
@@ -787,6 +791,17 @@ private:
     static constexpr int64_t kInterleaveAutoMax = 64;
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
     void    step_cost_locked(bool chunk, double seconds);
+    /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder
+     * whose output latency the cap protects. */
+    MixedStepTarget mixed_target_;
+    bool            mixed_target_active_ = false;
+    /* Aggregate prefill rows already admitted to this mixed step. The learned cap is a budget
+     * for the step, not a per-request allowance. */
+    int64_t         mixed_target_prefill_planned_ = 0;
+    /* At least one prefill in the issued mixed step has work beyond this chunk. Unlike a true
+     * prompt tail, a policy or checkpoint-limited chunk is representative feedback. */
+    bool            mixed_target_prefill_continues_ = false;
+    void            mixed_target_observe_locked(int64_t ns);
     /* The throughput window (step_finished): each kind's tokens and the wall time the steps
      * covered, both decayed with the same time constant, so their ratio is tokens over time. */
     double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;
@@ -850,7 +865,8 @@ private:
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
-    int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0);
+    int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0,
+                   int64_t mixed_target_shares = 0);
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;
