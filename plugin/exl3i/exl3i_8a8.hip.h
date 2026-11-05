@@ -138,7 +138,8 @@ struct Tile {
     float C;             // WS / sqrt(128)
 };
 
-__device__ __forceinline__ void exl3_store(const Tile& p, uint32_t m, uint32_t n, const float (&r)[8]) {
+template <class TileT>   // Tile, or the A4 tile's (exl3i_4a4.hip.h): the same store fields
+__device__ __forceinline__ void exl3_store(const TileT& p, uint32_t m, uint32_t n, const float (&r)[8]) {
     float sv[8];
     {
         const uint4 s = *(const uint4*)(p.svh + n);
