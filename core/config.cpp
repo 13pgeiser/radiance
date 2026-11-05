@@ -98,7 +98,8 @@ static const Flag g_flags[] = {
     { "--kv-recipe",          "FILE",   "each attention layer's layout from that set, k4h_v4\n"
                                         "(rotated int4 K and V, 0.56), k4h_v2h (int2 V, 0.44) or i8h\n"
                                         "(int8, a scale a token and head, 1.01; all rotated,\n"
-                                        "Flash-Next) or bf16 (2; Flash-Next), a 'layer N\n"
+                                        "Flash-Next), k5_v4 (int5 K, int4 V, 0.63; Flash-Next)\n"
+                                        "or bf16 (2; Flash-Next), a 'layer N\n"
                                         "LAYOUT [rotated]' line a layer (docs/GUIDE.md); needs\n"
                                         "--kv-cache-dtype fp8" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
@@ -533,6 +534,8 @@ static const KvLayout kKvLayouts[] = {
     { "fp8_v4", RAD_KVQ_V4,   32 * 8 + (32 * 4 + 16) },
     /* K int6 too, its own f16 scale: 22/32. */
     { "k6_v4",  RAD_KVQ_K6V4, (32 * 6 + 16) + (32 * 4 + 16) },
+    /* K int5, a bit a dim under k6_v4's: 20/32, 5.0 bits an element. Rotated or not, as k6_v4. */
+    { "k5_v4",  RAD_KVQ_K5V4, (32 * 5 + 16) + (32 * 4 + 16) },
     /* K int4 as well, stored rotated: 18/32. The rotation is part of the layout (below). */
     { "k4h_v4", RAD_KVQ_K4H,  (32 * 4 + 16) + (32 * 4 + 16) },
     /* V int2 under KVarN's variance normalisation, rotated as k4h_v4: 14/32. */
@@ -614,7 +617,7 @@ int kv_recipe_parse(const std::string& text, const char* name, std::vector<int32
         const int q = kv_layout_of(layout.c_str());
         if (q < 0) {
             RAD_ERR("%s line %d: layer %ld: '%s' is not a KV layout; bf16, fp8, fp8_v4, k6_v4, "
-                    "k4h_v4, k4h_v2h or i8h", name, ln, l, layout.c_str());
+                    "k5_v4, k4h_v4, k4h_v2h or i8h", name, ln, l, layout.c_str());
             return RAD_E_INVAL;
         }
         if (q == RAD_KVQ_BF16 && !mark.empty()) {

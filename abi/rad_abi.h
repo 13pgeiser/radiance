@@ -39,8 +39,12 @@ extern "C" {
  *
  * 43: a seventh kv_recipe layout, RAD_KVQ_BF16 (the layer keeps the plain bf16 cache
  * --kv-cache-dtype bf16 keeps, beside fp8-family layers; rad_builder.h), and its kv_quant_ok bit;
- * no struct moved. A plugin built at 42 would read a bf16 layer as a layout it does not know. */
-#define RAD_ABI_VERSION 43u
+ * no struct moved. A plugin built at 42 would read a bf16 layer as a layout it does not know.
+ *
+ * 44: an eighth kv_recipe layout, RAD_KVQ_K5V4 (k5_v4: int5 K, int4 V, f16 scales a group of 32;
+ * rad_builder.h), and its kv_quant_ok bit; no struct moved. A plugin built at 43 would read a k5_v4
+ * layer as a layout it does not know and refuse it. */
+#define RAD_ABI_VERSION 44u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:

@@ -981,7 +981,8 @@ TEST(a_k4h_v4_recipe_line_is_rotated_whether_or_not_it_says_so) {
     CHECK(has(err, "--kv-cache-dtype takes bf16, fp8, fp8_v4 or k6_v4, not 'k4h_v4'"));
     std::vector<int32_t> out;
     err = stderr_of([&] { CHECK_EQ(kv_recipe_parse("layer 0 k4h\n", "r.txt", &out), RAD_E_INVAL); });
-    CHECK(has(err, "'k4h' is not a KV layout; bf16, fp8, fp8_v4, k6_v4, k4h_v4, k4h_v2h or i8h"));
+    CHECK(has(err, "'k4h' is not a KV layout; bf16, fp8, fp8_v4, k6_v4, k5_v4, k4h_v4, k4h_v2h or "
+                   "i8h"));
 }
 
 /* k4h_v2h (int4 K, KVarN-normalised int2 V) is rotated as k4h_v4 is: its line loads rotated with
@@ -1003,6 +1004,26 @@ TEST(a_k4h_v2h_recipe_line_is_rotated_and_priced_at_fourteen_thirty_seconds_of_f
         CHECK(parse_fresh({ "--kv-cache-dtype", "k4h_v2h" }) < 0);
     });
     CHECK(has(err, "--kv-cache-dtype takes bf16, fp8, fp8_v4 or k6_v4, not 'k4h_v2h'"));
+}
+
+/* k5_v4 (int5 K, int4 V, f16 scales a group of 32; RAD_KVQ_K5V4) is k6_v4's kind, not the k4h
+ * layouts': a plain line loads unrotated and `rotated` rotates it; it is priced at 320 bits a
+ * 32 + 32 group (5.0 bits an element, 20/32 of fp8); and it is a recipe word only, never a
+ * --kv-cache-dtype. */
+TEST(a_k5_v4_recipe_line_is_rotated_only_when_it_says_so_and_priced_at_five_bits) {
+    std::vector<int32_t> r;
+    CHECK_EQ(kv_recipe_parse("layer 0 k5_v4\nlayer 1 k6_v4\nlayer 2 k5_v4 rotated\n", "r.txt", &r),
+             RAD_OK);
+    const int32_t rot = RAD_KVQ_ROTATED;
+    CHECK(r == std::vector<int32_t>({ RAD_KVQ_K5V4, RAD_KVQ_K6V4, RAD_KVQ_K5V4 | rot }));
+    CHECK_EQ(kv_recipe_summary(r), std::string("k6_v4 at layer 1; k5_v4 at layer 0; k5_v4 rotated "
+                                               "at layer 2"));
+    CHECK_EQ(kv_layout_of("k5_v4"), (int)RAD_KVQ_K5V4);
+    CHECK_EQ(std::string(kv_layout_name(RAD_KVQ_K5V4)), std::string("k5_v4"));
+    CHECK_EQ(kv_layout_group_bits(RAD_KVQ_K5V4), 320);
+
+    const std::string err = stderr_of([&] { CHECK(parse_fresh({ "--kv-cache-dtype", "k5_v4" }) < 0); });
+    CHECK(has(err, "--kv-cache-dtype takes bf16, fp8, fp8_v4 or k6_v4, not 'k5_v4'"));
 }
 
 /* i8h (int8 K and V, one f16 scale a token and head) is rotated as the k4h layouts are: its line
