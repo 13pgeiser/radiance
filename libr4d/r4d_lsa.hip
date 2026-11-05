@@ -26,11 +26,15 @@
 // [blocks, 1, window, (dim + cap) * 2 / bucket]: centroids [buckets][64] bf16, then members
 // [buckets][cap] int16, block-local positions ascending, -1 past a bucket's size (ref_lsa.h Geom).
 //
-// The select is two launches. One thread scores one bucket against its row's query (the device's
-// whole width on a decode row's 65536 buckets at 512k context), into the f32 `score` plane; then a
-// workgroup a row finds the top_p-th best score by a four-digit radix select, sorts the candidates
+// The select is two launches (three with its scratch). One thread scores one bucket against its
+// row's query (the device's whole width on a decode row's 65536 buckets at 512k context), into the
+// f32 `score` plane, and with the scratch also counts the scores' first radix digit into the row's
+// histogram; then a workgroup of 1024 a row finds the top_p-th best score by a three-digit radix
+// select (11, 11, 10 bits of the order key; the first from those counts), sorts the candidates
 // best first (an equal score to the lower bucket, by a composite key that makes the order unique),
-// cuts the walk at top_k by a prefix count and sorts the expansion into position order.
+// cuts the walk at top_k by a prefix count and sorts the expansion into position order. The scratch
+// changes where the first digit is counted, never the result. Every one of these steps is the
+// workgroup's latency at decode, so the pick takes the widest workgroup and reads four loads ahead.
 //
 // Returns a RAD status rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
 
@@ -47,6 +51,8 @@
 namespace {
 
 constexpr int kThreads    = 256;
+constexpr int kPick       = 1024;   /* the select's pick, a workgroup a row: its scans and sorts
+                                     * are its latency, so it takes the widest workgroup */
 constexpr int kDim        = 64;     /* index dims: the published maps' width, and the only one here */
 constexpr int kMaxKey     = 1024;   /* key-and-query input dims, n_head_kv * (head_dim - rot) */
 constexpr int kMaxKv      = 16;
@@ -54,7 +60,12 @@ constexpr int kMaxPools   = 128;    /* window / pool: two threads a pool in Ward
 constexpr int kMaxBuckets = 64;     /* window / bucket */
 constexpr int kMaxCap     = 32;
 
+/* The select's radix digits over a score's 32-bit order key: 11, 11 and 10 bits. */
+constexpr int kHist1      = 2048;
+
 static_assert(kThreads == 2 * kMaxPools, "Ward's search gives each pool two threads");
+static_assert(kHist1 % kPick == 0 && 1024 % kPick == 0,
+              "the digit search gives each thread whole bins of every digit");
 
 /* The one dot product (ref_lsa.h `dot`). */
 __device__ __forceinline__ float lsa_dot(const float* a, const float* b) {
@@ -63,30 +74,32 @@ __device__ __forceinline__ float lsa_dot(const float* a, const float* b) {
     return acc;
 }
 
-/* Exclusive prefix sum of one int a thread over the workgroup, `*total` its sum. `sh` is
- * kThreads ints of LDS; every thread must call it. */
+/* Exclusive prefix sum of one int a thread over a workgroup of NT, `*total` its sum. `sh` is NT
+ * ints of LDS; every thread must call it. */
+template <int NT>
 __device__ int lsa_excl_scan(int v, int* sh, int* total) {
     const int t = (int)threadIdx.x;
     sh[t] = v;
     __syncthreads();
-    for (int off = 1; off < kThreads; off <<= 1) {
+    for (int off = 1; off < NT; off <<= 1) {
         const int x = t >= off ? sh[t - off] : 0;
         __syncthreads();
         sh[t] += x;
         __syncthreads();
     }
     const int incl = sh[t];
-    *total = sh[kThreads - 1];
+    *total = sh[NT - 1];
     __syncthreads();
     return incl - v;
 }
 
-/* Ascending bitonic sort of `n` (a power of two) values in LDS; every thread must call it. */
-template <class T>
+/* Ascending bitonic sort of `n` (a power of two) values in LDS by a workgroup of NT; every thread
+ * must call it. */
+template <int NT, class T>
 __device__ void lsa_sort(T* s, int n) {
     for (int k = 2; k <= n; k <<= 1)
         for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = (int)threadIdx.x; i < n; i += kThreads) {
+            for (int i = (int)threadIdx.x; i < n; i += NT) {
                 const int l = i ^ j;
                 if (l > i) {
                     const T a = s[i], b = s[l];
@@ -127,6 +140,35 @@ __device__ __forceinline__ int lsa_seq_of(const int32_t* cu, int n_seq, int m) {
     return -1;
 }
 
+/* The digit a radix select takes: over `nbins` counts, the bin d (from the top) with fewer than
+ * `k` keys above it and at least `k` from it down. `out` gets d, k less the keys above it, and
+ * d's count. A chunk of bins a thread, then a walk by one thread over the chunks and the chunk's
+ * bins; every thread must call it. */
+template <int NT>
+__device__ void lsa_digit(const int* hist, int nbins, int k, int* sums, int* out) {
+    const int t = (int)threadIdx.x, per = nbins / NT;
+    int s = 0;
+    for (int i = 0; i < per; ++i) s += hist[t * per + i];
+    sums[t] = s;
+    __syncthreads();
+    if (t == 0) {
+        int above = 0, c = NT - 1;
+        for (; c > 0; --c) {
+            if (above + sums[c] >= k) break;
+            above += sums[c];
+        }
+        int d = c * per + per - 1;
+        for (; d > c * per; --d) {
+            if (above + hist[d] >= k) break;
+            above += hist[d];
+        }
+        out[0] = d;
+        out[1] = k - above;
+        out[2] = hist[d];
+    }
+    __syncthreads();
+}
+
 // ============================================================== lsa_index_store
 
 /* A workgroup a row. The query input sums each group's heads on the position-free dims in head
@@ -157,11 +199,20 @@ __global__ __launch_bounds__(kThreads) void lsa_index_store_kernel(
     for (int e = t; e < 2 * n_kv * kDim; e += kThreads) {
         const int side = e / (n_kv * kDim), h = (e / kDim) % n_kv, j = e % kDim;
         const uint16_t* w = map + (long)side * key_dim * kDim;
+        /* One chain, its loads issued ahead of it: the map is read from L2 at decode, and a
+         * load a step would leave the chain waiting on each. */
+        const float* xs = &x[side][h * free];
+        const uint16_t* wc = w + (long)h * free * kDim + j;
         float acc = 0.0f;
-        for (int i = 0; i < free; ++i) {
-            const int row = h * free + i;
-            acc = fmaf(x[side][row], bf16_to_f32(w[(long)row * kDim + j]), acc);
+        int i = 0;
+        for (; i + 32 <= free; i += 32) {
+            float wv[32];
+#pragma unroll
+            for (int u = 0; u < 32; ++u) wv[u] = bf16_to_f32(wc[(long)(i + u) * kDim]);
+#pragma unroll
+            for (int u = 0; u < 32; ++u) acc = fmaf(xs[i + u], wv[u], acc);
         }
+        for (; i < free; ++i) acc = fmaf(xs[i], bf16_to_f32(wc[(long)i * kDim]), acc);
         part[side][h][j] = acc;
     }
     __syncthreads();
@@ -276,13 +327,30 @@ __global__ __launch_bounds__(kThreads) void lsa_cluster_kernel(
             const int j1 = j0 + span < P ? j0 + span : P;
             float bc = INFINITY;
             int   bj = 0;
+            /* Four partners' dot products at once, each its own chain in the one order, so
+             * the costs are lsa_dot's; they are then compared in partner order. */
             if (i < P && alive[i])
-                for (int j = j0; j < j1; ++j) {
-                    if (j == i || !alive[j] || sz[i] + sz[j] > (float)cap) continue;
-                    const float g  = lsa_dot(&ks[i * kDim], &ks[j * kDim]);
-                    const float m2 = (sq[i] + sq[j]) + 2.0f * g;
-                    const float c  = (al[i] + al[j]) - sqrtf(m2 > 0.0f ? m2 : 0.0f);
-                    if (c < bc) { bc = c; bj = j; }
+                for (int j = j0; j < j1; j += 4) {
+                    int jj[4];
+                    bool ok[4];
+                    for (int u = 0; u < 4; ++u) {
+                        const int x = j + u;
+                        ok[u] = x < j1 && x != i && alive[x] && sz[i] + sz[x] <= (float)cap;
+                        jj[u] = x < P ? x : P - 1;
+                    }
+                    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (int d = 0; d < kDim; ++d) {
+                        const float xi = ks[i * kDim + d];
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) acc[u] = fmaf(xi, ks[jj[u] * kDim + d], acc[u]);
+                    }
+                    for (int u = 0; u < 4; ++u) {
+                        if (!ok[u]) continue;
+                        const int x = jj[u];
+                        const float m2 = (sq[i] + sq[x]) + 2.0f * acc[u];
+                        const float c  = (al[i] + al[x]) - sqrtf(m2 > 0.0f ? m2 : 0.0f);
+                        if (c < bc) { bc = c; bj = x; }
+                    }
                 }
             hc[t] = bc;
             hj[t] = bj;
@@ -371,9 +439,11 @@ __global__ __launch_bounds__(kThreads) void lsa_score_kernel(
     const float* __restrict__ iq, long iq_ld, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu, int n_seq, const uint8_t* __restrict__ bkt, long bkt_pages,
     long page_bytes, const int32_t* __restrict__ bt, long bt_ld, long bt_cols,
-    float* __restrict__ score, long sc_ld, int live, int window, int nb) {
+    float* __restrict__ score, long sc_ld, int live, int window, int nb,
+    uint32_t* __restrict__ hist) {
     __shared__ float qv[kDim];
     __shared__ int   info[2];
+    __shared__ uint32_t lh[kHist1];
     const int m = (int)blockIdx.y, t = (int)threadIdx.x;
     if (t == 0) {
         const int s = lsa_seq_of(cu, n_seq, m);
@@ -382,9 +452,10 @@ __global__ __launch_bounds__(kThreads) void lsa_score_kernel(
     }
     if (t < kDim) qv[t] = iq[(long)m * iq_ld + t];
     __syncthreads();
+    if ((int)blockIdx.x * kThreads >= info[1]) return;
     const int b = (int)blockIdx.x * kThreads + t;
-    if (b >= info[1]) return;
-    const int pg = bt[(long)info[0] * bt_ld + b / nb];
+    const bool live_b = b < info[1];
+    const int pg = live_b ? bt[(long)info[0] * bt_ld + b / nb] : -1;
     float acc = -INFINITY;
     if (pg >= 0 && pg < bkt_pages) {
         const uint4* c4 = (const uint4*)(bkt + (long)pg * page_bytes + (long)(b % nb) * kDim * 2);
@@ -398,22 +469,39 @@ __global__ __launch_bounds__(kThreads) void lsa_score_kernel(
             }
         }
     }
-    score[(long)m * sc_ld + b] = acc;
+    if (live_b) score[(long)m * sc_ld + b] = acc;
+    /* The row's first radix digit, counted here across the device rather than by the pick's one
+     * workgroup: the order keys' top 11 bits, a workgroup's counts added into the row's. */
+    if (hist) {
+        for (int i = t; i < kHist1; i += kThreads) lh[i] = 0;
+        __syncthreads();
+        if (live_b) atomicAdd(&lh[lsa_okey(acc) >> 21], 1u);
+        __syncthreads();
+        for (int i = t; i < kHist1; i += kThreads)
+            if (lh[i]) atomicAdd(&hist[(long)m * kHist1 + i], lh[i]);
+    }
+}
+
+__global__ __launch_bounds__(kThreads) void lsa_hist_zero_kernel(uint32_t* __restrict__ hist,
+                                                                  long n) {
+    const long i = (long)blockIdx.x * kThreads + threadIdx.x;
+    if (i < n) hist[i] = 0;
 }
 
 /* A workgroup a query row: the top_p candidates, best first, walked to top_k keys. */
-__global__ __launch_bounds__(kThreads) void lsa_pick_kernel(
+__global__ __launch_bounds__(kPick) void lsa_pick_kernel(
     const float* __restrict__ score, long sc_ld, int live, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu, int n_seq, const uint8_t* __restrict__ bkt, long bkt_pages,
     long page_bytes, const int32_t* __restrict__ bt, long bt_ld, long bt_cols,
     int32_t* __restrict__ sel, long sel_ld, int sel_w, int32_t* __restrict__ nsel,
-    int window, int sink, int top_k, int top_p, int nb, int cap, int cand_n) {
+    int window, int sink, int top_k, int top_p, int nb, int cap, int cand_n,
+    const uint32_t* __restrict__ hist) {
     R4D_DYN_LDS(uint64_t, dyn);
     uint64_t* cand = dyn;                         /* [cand_n] candidates, then sorted */
     int32_t*  cnt  = (int32_t*)(cand + cand_n);   /* [cand_n] keys each reads, then where they go */
     int32_t*  exp  = cnt + cand_n;                /* [lsa_pow2(top_k)] the expansion */
-    __shared__ int hist[256];
-    __shared__ int scan[kThreads];
+    __shared__ int bins[kHist1];
+    __shared__ int scan[kPick];
     __shared__ int info[6];
     const int m = (int)blockIdx.x, t = (int)threadIdx.x;
     if (t == 0) {
@@ -427,42 +515,53 @@ __global__ __launch_bounds__(kThreads) void lsa_pick_kernel(
     const int s = info[0], p = info[1], n = info[2];
     int32_t* out = sel + (long)m * sel_ld;
     if (s < 0 || p < 0) {
-        for (int i = t; i < sel_w; i += kThreads) out[i] = -1;
+        for (int i = t; i < sel_w; i += kPick) out[i] = -1;
         if (t == 0) nsel[m] = 0;
         return;
     }
     const int ws = p + 1 - window > 0 ? p + 1 - window : 0;
     const float* sc = score + (long)m * sc_ld;
     const int32_t* row_bt = bt + (long)s * bt_ld;
+    /* Every visible bucket's order key, this thread's share, four loads ahead of their use: the
+     * plane is read from L2, and a loop of one load at a time is its latency end to end. */
+    auto each_key = [&](auto&& f) {
+        int b = t;
+        for (; b + 3 * kPick < n; b += 4 * kPick) {
+            const float v0 = sc[b], v1 = sc[b + kPick], v2 = sc[b + 2 * kPick], v3 = sc[b + 3 * kPick];
+            f(b, lsa_okey(v0));
+            f(b + kPick, lsa_okey(v1));
+            f(b + 2 * kPick, lsa_okey(v2));
+            f(b + 3 * kPick, lsa_okey(v3));
+        }
+        for (; b < n; b += kPick) f(b, lsa_okey(sc[b]));
+    };
 
     /* ---- the candidates: every visible bucket, or the top_p best */
     int C = n;
     if (n <= top_p) {
-        for (int b = t; b < n; b += kThreads) cand[b] = lsa_cand(lsa_okey(sc[b]), b);
+        for (int b = t; b < n; b += kPick) cand[b] = lsa_cand(lsa_okey(sc[b]), b);
     } else {
+        /* Three digits of the order key, 11, 11 and 10 bits; the first from the score launch's
+         * counts where it kept them, else counted here like the others. */
         uint32_t prefix = 0, mask = 0;
         int k_rem = top_p;
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            hist[t] = 0;
-            __syncthreads();
-            for (int b = t; b < n; b += kThreads) {
-                const uint32_t key = lsa_okey(sc[b]);
-                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1);
+        const int shifts[3] = { 21, 10, 0 }, widths[3] = { 11, 11, 10 };
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = shifts[pass], nbins = 1 << widths[pass];
+            if (pass == 0 && hist) {
+                for (int i = t; i < kHist1; i += kPick) bins[i] = (int)hist[(long)m * kHist1 + i];
+                __syncthreads();
+            } else {
+                for (int i = t; i < nbins; i += kPick) bins[i] = 0;
+                __syncthreads();
+                each_key([&](int, uint32_t key) {
+                    if ((key & mask) == prefix) atomicAdd(&bins[(key >> shift) & (uint32_t)(nbins - 1)], 1);
+                });
+                __syncthreads();
             }
-            __syncthreads();
-            if (t == 0) {
-                int above = 0, d = 255;
-                for (; d > 0; --d) {
-                    if (above + hist[d] >= k_rem) break;
-                    above += hist[d];
-                }
-                info[3] = d;
-                info[4] = k_rem - above;
-                info[5] = hist[d];
-            }
-            __syncthreads();
+            lsa_digit<kPick>(bins, nbins, k_rem, scan, &info[3]);
             prefix |= (uint32_t)info[3] << shift;
-            mask |= 255u << shift;
+            mask |= (uint32_t)(nbins - 1) << shift;
             k_rem = info[4];
             __syncthreads();
         }
@@ -473,21 +572,20 @@ __global__ __launch_bounds__(kThreads) void lsa_pick_kernel(
         const int need_eq = k_rem, all_eq = info[5] == k_rem;
         if (t == 0) info[3] = 0;
         __syncthreads();
-        for (int b = t; b < n; b += kThreads) {
-            const uint32_t key = lsa_okey(sc[b]);
+        each_key([&](int b, uint32_t key) {
             if (key > thr || (all_eq && key == thr)) cand[atomicAdd(&info[3], 1)] = lsa_cand(key, b);
-        }
+        });
         __syncthreads();
         if (!all_eq) {
             int eq_base = 0, c_base = info[3];
-            for (int b0 = 0; b0 < n; b0 += kThreads) {
+            for (int b0 = 0; b0 < n; b0 += kPick) {
                 const int b = b0 + t;
                 const int eq = b < n && lsa_okey(sc[b]) == thr;
                 int eq_tot;
-                const int eq_ex = lsa_excl_scan(eq, scan, &eq_tot);
+                const int eq_ex = lsa_excl_scan<kPick>(eq, scan, &eq_tot);
                 const int take = eq && eq_base + eq_ex < need_eq;
                 int tk_tot;
-                const int tk_ex = lsa_excl_scan(take, scan, &tk_tot);
+                const int tk_ex = lsa_excl_scan<kPick>(take, scan, &tk_tot);
                 if (take) cand[c_base + tk_ex] = lsa_cand(thr, b);
                 eq_base += eq_tot;
                 c_base += tk_tot;
@@ -496,21 +594,38 @@ __global__ __launch_bounds__(kThreads) void lsa_pick_kernel(
         C = top_p;
     }
     const int C2 = lsa_pow2(C > 0 ? C : 1);
-    for (int i = C + t; i < C2; i += kThreads) cand[i] = ~0ull;
+    for (int i = C + t; i < C2; i += kPick) cand[i] = ~0ull;
     __syncthreads();
-    lsa_sort(cand, C2);
+    lsa_sort<kPick>(cand, C2);
 
     /* ---- the keys each candidate reads past the sinks and before the window */
-    auto members = [&](int b, int* blk) -> const int16_t* {
+    /* A bucket's members into `mm` (cap of them, -1 padded), 16 bytes a load where the row
+     * allows; false for a page outside the pool. */
+    auto members = [&](int b, int* blk, int16_t* mm) -> bool {
         *blk = b / nb;
         const int pg = row_bt[*blk];
-        if (pg < 0 || pg >= bkt_pages) return nullptr;
-        return (const int16_t*)(bkt + (long)pg * page_bytes + (long)nb * kDim * 2) +
-               (long)(b % nb) * cap;
+        if (pg < 0 || pg >= bkt_pages) return false;
+        const int16_t* src = (const int16_t*)(bkt + (long)pg * page_bytes + (long)nb * kDim * 2) +
+                             (long)(b % nb) * cap;
+        if (cap % 8 == 0) {
+            const uint4* s4 = (const uint4*)src;
+            for (int v = 0; v < cap / 8; ++v) {
+                const uint4 w = s4[v];
+                const uint32_t u[4] = { w.x, w.y, w.z, w.w };
+                for (int h = 0; h < 4; ++h) {
+                    mm[v * 8 + 2 * h]     = (int16_t)(u[h] & 0xffffu);
+                    mm[v * 8 + 2 * h + 1] = (int16_t)(u[h] >> 16);
+                }
+            }
+        } else {
+            for (int k = 0; k < cap; ++k) mm[k] = src[k];
+        }
+        return true;
     };
-    for (int i = t; i < C; i += kThreads) {
+    for (int i = t; i < C; i += kPick) {
         int blk = 0, c = 0;
-        if (const int16_t* mm = members(lsa_cand_bucket(cand[i]), &blk))
+        int16_t mm[kMaxCap];
+        if (members(lsa_cand_bucket(cand[i]), &blk, mm))
             for (int k = 0; k < cap && mm[k] >= 0; ++k) {
                 const int at = blk * window + mm[k];
                 c += at >= sink && at < ws;
@@ -519,33 +634,34 @@ __global__ __launch_bounds__(kThreads) void lsa_pick_kernel(
     }
     __syncthreads();
     int base = 0;
-    for (int i0 = 0; i0 < C; i0 += kThreads) {
+    for (int i0 = 0; i0 < C; i0 += kPick) {
         const int i = i0 + t;
         int tot;
-        const int ex = lsa_excl_scan(i < C ? cnt[i] : 0, scan, &tot);
+        const int ex = lsa_excl_scan<kPick>(i < C ? cnt[i] : 0, scan, &tot);
         if (i < C) cnt[i] = base + ex;
         base += tot;
     }
     const int E = base < top_k ? base : top_k;
     __syncthreads();
-    for (int i = t; i < C; i += kThreads) {
+    for (int i = t; i < C; i += kPick) {
         int at0 = cnt[i];
         if (at0 >= top_k) continue;
         int blk = 0;
-        if (const int16_t* mm = members(lsa_cand_bucket(cand[i]), &blk))
+        int16_t mm[kMaxCap];
+        if (members(lsa_cand_bucket(cand[i]), &blk, mm))
             for (int k = 0; k < cap && mm[k] >= 0 && at0 < top_k; ++k) {
                 const int at = blk * window + mm[k];
                 if (at >= sink && at < ws) exp[at0++] = at;
             }
     }
     const int E2 = lsa_pow2(E > 0 ? E : 1);
-    for (int i = E + t; i < E2; i += kThreads) exp[i] = INT_MAX;
+    for (int i = E + t; i < E2; i += kPick) exp[i] = INT_MAX;
     __syncthreads();
-    lsa_sort(exp, E2);
+    lsa_sort<kPick>(exp, E2);
 
     /* ---- sinks, expansion, window: one ascending list */
     const int ns = sink < ws ? sink : ws, total = ns + E + (p - ws + 1);
-    for (int i = t; i < sel_w; i += kThreads)
+    for (int i = t; i < sel_w; i += kPick)
         out[i] = i < ns ? i : i < ns + E ? exp[i - ns] : i < total ? ws + (i - ns - E) : -1;
     if (t == 0) nsel[m] = total;
 }
@@ -674,7 +790,8 @@ enum { LS_IQ = 0, LS_POS = 1, LS_CU = 2, LS_BKT = 3, LS_BT = 4, LS_SCORE = 5, LS
 extern "C" int r4d_rad_lsa_select(const RadArgs* a, RadStream stream) {
     const LsaSizes z = lsa_sizes(a);
     if (r4d_geti_or(a, "dim", 0) != kDim || !z.ok(true)) return R4D_NO(RAD_E_SHAPE);
-    if (lsa_pick_lds(z.top_p, z.top_k) + 4096 > 64 * 1024) return R4D_NO(RAD_E_SHAPE);
+    if (lsa_pick_lds(z.top_p, z.top_k) + kHist1 * 4 + kPick * 4 + 1024 > 64 * 1024)
+        return R4D_NO(RAD_E_SHAPE);
     const RadTensor *iq = r4d_opt(a, LS_IQ), *po = r4d_opt(a, LS_POS), *cu = r4d_opt(a, LS_CU);
     const RadTensor *bk = r4d_opt(a, LS_BKT), *bt = r4d_opt(a, LS_BT), *sc = r4d_opt(a, LS_SCORE);
     const RadTensor *se = r4d_opt(a, LS_SEL), *ns = r4d_opt(a, LS_NSEL);
@@ -693,6 +810,16 @@ extern "C" int r4d_rad_lsa_select(const RadArgs* a, RadStream stream) {
     if (M < 1) return RAD_OK;
     const long long live = sc->shape[1];
     if (M > 65535 || live > INT_MAX - kThreads) return R4D_NO(RAD_E_SHAPE);
+    /* The first digit's counts, [M][2048], where the scratch holds them: the score launch counts
+     * across the device what the pick's one workgroup would. Without, the pick counts it. */
+    uint32_t* hist = a->scratch && a->scratch_bytes >= M * kHist1 * 4 ? (uint32_t*)a->scratch
+                                                                       : nullptr;
+    if (hist) {
+        const long n = (long)M * kHist1;
+        const int rc = R4D_EMIT(stream, lsa_hist_zero_kernel, dim3((unsigned)((n + kThreads - 1) / kThreads)),
+                                dim3(kThreads), 0, hist, n);
+        if (rc != RAD_OK) return rc;
+    }
     if (live > 0) {
         const int rc = R4D_EMIT(stream, lsa_score_kernel,
                                 dim3((unsigned)((live + kThreads - 1) / kThreads), (unsigned)M),
@@ -701,16 +828,24 @@ extern "C" int r4d_rad_lsa_select(const RadArgs* a, RadStream stream) {
                                 (const uint8_t*)bk->data, (long)bk->shape[0],
                                 (long)z.page_bytes(), (const int32_t*)bt->data,
                                 (long)bt->stride[0], (long)bt->shape[1], (float*)sc->data,
-                                (long)sc->stride[0], (int)live, (int)z.window, (int)z.nb());
+                                (long)sc->stride[0], (int)live, (int)z.window, (int)z.nb(), hist);
         if (rc != RAD_OK) return rc;
     }
     const int cand_n = lsa_pow2((int)z.top_p);
-    return R4D_EMIT(stream, lsa_pick_kernel, dim3((unsigned)M), dim3(kThreads),
+    return R4D_EMIT(stream, lsa_pick_kernel, dim3((unsigned)M), dim3(kPick),
                     (uint32_t)lsa_pick_lds(z.top_p, z.top_k), (const float*)sc->data,
                     (long)sc->stride[0], (int)live, (const int32_t*)po->data,
                     (const int32_t*)cu->data, (int)n_seq, (const uint8_t*)bk->data,
                     (long)bk->shape[0], (long)z.page_bytes(), (const int32_t*)bt->data,
                     (long)bt->stride[0], (long)bt->shape[1], (int32_t*)se->data,
                     (long)se->stride[0], (int)se->shape[1], (int32_t*)ns->data, (int)z.window,
-                    (int)z.sink, (int)z.top_k, (int)z.top_p, (int)z.nb(), (int)z.cap, cand_n);
+                    (int)z.sink, (int)z.top_k, (int)z.top_p, (int)z.nb(), (int)z.cap, cand_n,
+                    (const uint32_t*)hist);
+}
+
+/* The first digit's counts for every row the band may carry: [M][2048] u32, 8 KiB a row. A
+ * launch with less (or none) counts the digit in the pick instead, with the same result. */
+extern "C" int64_t r4d_rad_lsa_select_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0);
+    return M > 0 ? (int64_t)M * kHist1 * 4 : 0;
 }

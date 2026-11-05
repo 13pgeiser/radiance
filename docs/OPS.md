@@ -3486,9 +3486,13 @@ the 64 dims), takes the `top_p` best (an equal score to the lower bucket), and r
 best bucket first, keeping those at or past `sink` and before the window `[p + 1 - window, p]`, until
 `top_k` are held; the last bucket is cut short. `sel` is the sinks `[0, min(sink, window start))`,
 those keys and the window, ascending, -1 padded to its width (at least `sink + top_k + window`), and
-`nsel` its length. Two launches: a thread a bucket scores into `score`, then a workgroup a row finds
-the `top_p`-th best by a radix select, sorts the candidates best first by a key no two share, cuts the
-walk by a prefix count and sorts the expansion.
+`nsel` its length. libr4d's `lsa_select_i32` is two launches: a thread a bucket scores into `score`,
+then a workgroup of 1024 a row finds the `top_p`-th best by a three-digit radix select over the
+scores' order keys (11, 11 and 10 bits), sorts the candidates best first by a key no two share, cuts
+the walk by a prefix count and sorts the expansion. Given its scratch (`[M][2048]` u32) the scoring
+launch also counts the first digit across the device, which the pick would otherwise count alone; the
+result is the same either way. On an R9700 one decode row takes ~100 us at 128k of context and
+~135 us at 512k, the flat design's budget.
 
 ## Draft heads
 

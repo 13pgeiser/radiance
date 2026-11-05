@@ -9573,8 +9573,9 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cLsaCluster), NOTUNE,
   nullptr, nullptr, r4d_rad_lsa_cluster, nullptr, nullptr, nullptr, nullptr },
 
-/* Two launches: a thread a bucket scores, then a workgroup a row radix-selects the top_p,
- * sorts them best first, cuts at top_k and sorts the expansion. */
+/* Two launches: a thread a bucket scores (and, given the scratch, counts the first radix digit
+ * across the device), then a workgroup a row radix-selects the top_p, sorts them best first, cuts
+ * at top_k and sorts the expansion. */
 { "lsa_select_i32", "lsa_select", "attn",
   "D-LSA decode selection: centroid scan, top-p, expansion to an ascending position list",
   "64 index dims, top_p up to 2048 and top_k up to 8192 within the LDS, any context",
@@ -9582,7 +9583,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "i32 [M, >= sink + top_k + window] positions and lengths",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cLsaSelect), NOTUNE,
-  nullptr, nullptr, r4d_rad_lsa_select, nullptr, nullptr, nullptr, nullptr },
+  nullptr, nullptr, r4d_rad_lsa_select, r4d_rad_lsa_select_scratch, nullptr, nullptr, nullptr },
 
 /* The only query-independent piece of QSA, hence a kernel of its own: a block key is fixed once
  * its tokens exist, so it is built when the last arrives and read by every later query. */

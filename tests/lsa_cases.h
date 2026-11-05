@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <random>
@@ -45,9 +46,10 @@ Opd opd(std::vector<T>& v, uint32_t dt, std::vector<int64_t> shape) {
 }
 
 /* Runs the entry point `symbol` over the operands (their host bytes in, every operand's bytes back
- * out). */
+ * out). With `scratch`, the call gets the scratch `<symbol>_scratch` sizes from the parameters, if
+ * the library exports one. */
 using Backend = std::function<int(const char* symbol, std::vector<Opd>& t,
-                                  const std::vector<RadParam>& p)>;
+                                  const std::vector<RadParam>& p, bool scratch)>;
 
 inline RadTensor tensor_of(const Opd& o, void* data) {
     RadTensor t{};
@@ -132,7 +134,7 @@ inline void index_store(const Backend& run, Tally& tl, int64_t T, int64_t n_head
                            opd(cache, RAD_BF16, { blocks, 1, 16, D }), opd(iq, RAD_F32, { T, D }) };
     std::vector<RadParam> p = { pint("head_dim", hd), pint("n_head", n_head), pint("n_head_kv", n_kv),
                                 pint("rot", rot), pint("dim", D), pint("block_size", 16) };
-    const int rc = run("r4d_rad_lsa_index_store", t, p);
+    const int rc = run("r4d_rad_lsa_index_store", t, p, false);
     char what[160];
     std::snprintf(what, sizeof what, "lsa_index_store T=%lld heads %lld/%lld hd %lld rot %lld",
                   (long long)T, (long long)n_head, (long long)n_kv, (long long)hd, (long long)rot);
@@ -194,7 +196,7 @@ inline void cluster(const Backend& run, Tally& tl, const rad_lsa::Geom& g,
                            opd(idx, RAD_BF16, { ip.pages, 1, 16, D }), opd(ip.bt, RAD_I32, { n_seq, ip.cols }),
                            opd(bkt, RAD_U8, { bp.pages, 1, g.window, PB / g.window }),
                            opd(bp.bt, RAD_I32, { n_seq, bp.cols }) };
-    const int rc = run("r4d_rad_lsa_cluster", t, geom_params(g));
+    const int rc = run("r4d_rad_lsa_cluster", t, geom_params(g), false);
     char what[160];
     std::snprintf(what, sizeof what, "lsa_cluster window %lld, %lld sequences, %lld rows, %lld blocks closing",
                   (long long)g.window, (long long)n_seq, (long long)T, (long long)closed);
@@ -211,7 +213,8 @@ inline void cluster(const Backend& run, Tally& tl, const rad_lsa::Geom& g,
  * sequence, so blocks [0, ctx / window) are closed. `dup` gives that many buckets of each sequence
  * one centroid, for ties. */
 inline void select(const Backend& run, Tally& tl, const rad_lsa::Geom& g, int64_t n_seq, int64_t ctx,
-                   const std::vector<std::pair<int64_t, int64_t>>& rows, int64_t dup, uint64_t seed) {
+                   const std::vector<std::pair<int64_t, int64_t>>& rows, int64_t dup, uint64_t seed,
+                   bool scratch) {
     std::mt19937_64 rng(seed);
     const int64_t D = g.dim, PB = g.page_bytes(), NB = g.buckets(), blocks = ctx / g.window;
     Paged bp(rng, n_seq, ctx, g.window, 2);
@@ -262,11 +265,14 @@ inline void select(const Backend& run, Tally& tl, const rad_lsa::Geom& g, int64_
                            opd(bkt, RAD_U8, { bp.pages, 1, g.window, PB / g.window }),
                            opd(bp.bt, RAD_I32, { n_seq, bp.cols }), opd(score, RAD_F32, { M, live }),
                            opd(sel, RAD_I32, { M, W }), opd(nsel, RAD_I32, { M }) };
-    const int rc = run("r4d_rad_lsa_select", t, geom_params(g));
-    char what[200];
+    std::vector<RadParam> p = geom_params(g);
+    p.push_back(pint("M", M));
+    const int rc = run("r4d_rad_lsa_select", t, p, scratch);
+    char what[220];
     std::snprintf(what, sizeof what, "lsa_select window %lld top_k %lld top_p %lld, %lld rows over %lld "
-                  "buckets a sequence%s", (long long)g.window, (long long)g.top_k, (long long)g.top_p,
-                  (long long)M, (long long)(blocks * NB), dup ? ", with ties" : "");
+                  "buckets a sequence%s%s", (long long)g.window, (long long)g.top_k, (long long)g.top_p,
+                  (long long)M, (long long)(blocks * NB), dup ? ", with ties" : "",
+                  scratch ? ", the first digit counted by the scan" : "");
     tl.check(rc == RAD_OK, std::string(what) + ": status");
     int64_t bad = 0;
     for (int64_t m = 0; m < M; ++m) {
@@ -278,6 +284,110 @@ inline void select(const Backend& run, Tally& tl, const rad_lsa::Geom& g, int64_
         bad += !ok;
     }
     tl.check(bad == 0, std::string(what) + ": every row's list and length");
+}
+
+/* ================================================================== the torch reference's fixtures */
+/* tests/mklsagolden.py dump: the design's sizes, the keys and queries beside the reference's
+ * buckets and reads (the reads over its own buckets, centroids in bf16). */
+struct Fixture {
+    rad_lsa::Geom g;
+    int64_t T = 0, Q = 0;
+    std::vector<uint16_t> keys;        /* [T][dim] */
+    std::vector<float>    queries;     /* [Q][dim] */
+    std::vector<int64_t>  positions;   /* [Q] */
+    std::vector<int32_t>  labels;      /* [blocks][pools] */
+    std::vector<float>    centroids;   /* [blocks * buckets][dim] f32 */
+    std::vector<int32_t>  members;     /* [blocks * buckets][cap], absolute, -1 padded */
+    std::vector<int32_t>  sel, lens;   /* [Q][width], [Q] */
+};
+
+inline bool load_fixture(const std::string& path, Fixture* f) {
+    std::ifstream in(path, std::ios::binary);
+    char magic[4];
+    int32_t ver = 0;
+    int64_t h[10];
+    if (!in.read(magic, 4) || std::memcmp(magic, "LSAF", 4) || !in.read((char*)&ver, 4) || ver != 1 ||
+        !in.read((char*)h, sizeof h))
+        return false;
+    rad_lsa::Geom& g = f->g;
+    g.window = h[0]; g.sink = h[1]; g.top_k = h[2]; g.top_p = h[3]; g.pool = h[4];
+    g.bucket = h[5]; g.cap = h[6]; g.dim = h[7];
+    f->T = h[8]; f->Q = h[9];
+    const int64_t D = g.dim, blocks = f->T / g.window, NB = g.buckets();
+    auto rd = [&](auto& v, int64_t n) {
+        v.resize((size_t)n);
+        return (bool)in.read((char*)v.data(), (std::streamsize)(n * sizeof(v[0])));
+    };
+    return rd(f->keys, f->T * D) && rd(f->queries, f->Q * D) && rd(f->positions, f->Q) &&
+           rd(f->labels, blocks * g.pools()) && rd(f->centroids, blocks * NB * D) &&
+           rd(f->members, blocks * NB * g.cap) && rd(f->sel, f->Q * g.width()) && rd(f->lens, f->Q);
+}
+
+/* The kernels against the reference itself, not through ref_lsa.h: lsa_cluster over every block of
+ * the fixture's keys (one sequence's prefill, the pages in order) for the buckets, and lsa_select
+ * over the reference's own buckets for the reads. Counts what differs; `*blocks_bad` and
+ * `*reads_bad` are the blocks whose bucket sets and the reads whose key sets differ. */
+inline bool fixture(const Backend& run, const std::string& path, int64_t* blocks, int64_t* blocks_bad,
+                    int64_t* cen_bad, int64_t* reads, int64_t* reads_bad) {
+    Fixture f;
+    if (!load_fixture(path, &f) || f.g.check()) return false;
+    const rad_lsa::Geom& g = f.g;
+    const int64_t D = g.dim, NB = g.buckets(), PB = g.page_bytes(), nblk = f.T / g.window;
+    /* ---- the clustering */
+    std::vector<uint16_t> idx = f.keys;
+    std::vector<int32_t> ibt((size_t)(f.T / 16)), bbt((size_t)nblk), pos((size_t)f.T), cu = { 0, (int32_t)f.T };
+    std::iota(ibt.begin(), ibt.end(), 0);
+    std::iota(bbt.begin(), bbt.end(), 0);
+    std::iota(pos.begin(), pos.end(), 0);
+    std::vector<uint8_t> bkt((size_t)(nblk * PB), 0);
+    std::vector<Opd> t = { opd(pos, RAD_I32, { f.T }), opd(cu, RAD_I32, { 2 }),
+                           opd(idx, RAD_BF16, { f.T / 16, 1, 16, D }), opd(ibt, RAD_I32, { 1, f.T / 16 }),
+                           opd(bkt, RAD_U8, { nblk, 1, g.window, PB / g.window }), opd(bbt, RAD_I32, { 1, nblk }) };
+    if (run("r4d_rad_lsa_cluster", t, geom_params(g), false) != RAD_OK) return false;
+    *blocks += nblk;
+    for (int64_t b = 0; b < nblk; ++b) {
+        const uint8_t* pg = &bkt[(size_t)(b * PB)];
+        const int16_t* mem = (const int16_t*)(pg + g.members_offset());
+        bool same = true;
+        for (int64_t i = 0; i < NB * g.cap; ++i) {
+            const int32_t want = f.members[(size_t)(b * NB * g.cap + i)];
+            same &= (mem[i] < 0 ? -1 : mem[i] + b * g.window) == want;
+        }
+        *blocks_bad += !same;
+        if (!same) continue;
+        const uint16_t* cen = (const uint16_t*)pg;
+        for (int64_t i = 0; i < NB * D; ++i)
+            *cen_bad += cen[i] != rad_lsa::f32_bf16(f.centroids[(size_t)(b * NB * D + i)]);
+    }
+    /* ---- the reads, over the reference's buckets */
+    for (int64_t b = 0; b < nblk; ++b) {
+        uint8_t* pg = &bkt[(size_t)(b * PB)];
+        uint16_t* cen = (uint16_t*)pg;
+        int16_t* mem = (int16_t*)(pg + g.members_offset());
+        for (int64_t i = 0; i < NB * D; ++i) cen[i] = rad_lsa::f32_bf16(f.centroids[(size_t)(b * NB * D + i)]);
+        for (int64_t i = 0; i < NB * g.cap; ++i) {
+            const int32_t m = f.members[(size_t)(b * NB * g.cap + i)];
+            mem[i] = (int16_t)(m < 0 ? -1 : m - b * g.window);
+        }
+    }
+    const int64_t M = f.Q, W = g.width();
+    std::vector<float> iq = f.queries, score((size_t)(M * nblk * NB));
+    std::vector<int32_t> qpos((size_t)M), qcu = { 0, (int32_t)M }, sel((size_t)(M * W)), nsel((size_t)M);
+    for (int64_t m = 0; m < M; ++m) qpos[(size_t)m] = (int32_t)f.positions[(size_t)m];
+    std::vector<Opd> u = { opd(iq, RAD_F32, { M, D }), opd(qpos, RAD_I32, { M }), opd(qcu, RAD_I32, { 2 }),
+                           opd(bkt, RAD_U8, { nblk, 1, g.window, PB / g.window }), opd(bbt, RAD_I32, { 1, nblk }),
+                           opd(score, RAD_F32, { M, nblk * NB }), opd(sel, RAD_I32, { M, W }), opd(nsel, RAD_I32, { M }) };
+    std::vector<RadParam> p = geom_params(g);
+    p.push_back(pint("M", M));
+    if (run("r4d_rad_lsa_select", u, p, true) != RAD_OK) return false;
+    *reads += M;
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<int32_t> want(f.sel.begin() + m * W, f.sel.begin() + m * W + f.lens[(size_t)m]);
+        std::sort(want.begin(), want.end());
+        const std::vector<int32_t> got(sel.begin() + m * W, sel.begin() + m * W + nsel[(size_t)m]);
+        *reads_bad += got != want;
+    }
+    return true;
 }
 
 /* ================================================================== the set */
@@ -294,21 +404,25 @@ inline void run_all(const Backend& run, Tally& tl, bool large) {
     cluster(run, tl, design, { { 512 * 3 + 511, 512 * 3 + 511 }, { 1000, 1000 }, { 100, 1300 } }, 2048, 4);
     /* Rows before any closed block, on a boundary, past it, and deep; every bucket a candidate
      * (small: 40 blocks of 8 over top_p 24 is the radix path; the 2-block sequence's rows the
-     * other). */
-    select(run, tl, small, 3, 64 * 40,
-           { { 0, 5 }, { 0, 63 }, { 0, 64 }, { 0, 127 }, { 0, 64 * 40 - 1 }, { 1, 64 * 3 + 7 },
-             { 1, 64 * 20 }, { 1, 64 * 20 + 1 }, { 1, 64 * 20 + 2 }, { 2, 64 * 39 + 63 } }, 0, 5);
-    select(run, tl, small, 2, 64 * 30, { { 0, 64 * 29 + 3 }, { 0, 64 * 30 - 1 }, { 1, 64 * 25 } }, 30, 6);
-    select(run, tl, small, 1, 64 * 2, { { 0, 64 * 2 - 1 }, { 0, 64 + 1 } }, 0, 7);
-    if (large) {
-        select(run, tl, design, 2, 512 * 24,
-               { { 0, 512 * 24 - 1 }, { 0, 512 * 9 + 100 }, { 1, 512 * 23 }, { 1, 512 * 23 + 1 } }, 0, 8);
-        select(run, tl, design, 1, 512 * 20, { { 0, 512 * 20 - 1 } }, 1100, 9);
-    } else {
-        rad_lsa::Geom mid = design;   /* the design's block, a smaller budget */
-        mid.top_k = 512; mid.top_p = 96;
-        select(run, tl, mid, 2, 512 * 8, { { 0, 512 * 8 - 1 }, { 1, 512 * 5 + 17 } }, 0, 8);
-        select(run, tl, mid, 1, 512 * 6, { { 0, 512 * 6 - 1 } }, 120, 9);
+     * other). Each with the first digit counted by the pick and by the scan. */
+    for (bool scratch : { false, true }) {
+        select(run, tl, small, 3, 64 * 40,
+               { { 0, 5 }, { 0, 63 }, { 0, 64 }, { 0, 127 }, { 0, 64 * 40 - 1 }, { 1, 64 * 3 + 7 },
+                 { 1, 64 * 20 }, { 1, 64 * 20 + 1 }, { 1, 64 * 20 + 2 }, { 2, 64 * 39 + 63 } }, 0, 5, scratch);
+        select(run, tl, small, 2, 64 * 30, { { 0, 64 * 29 + 3 }, { 0, 64 * 30 - 1 }, { 1, 64 * 25 } }, 30, 6,
+               scratch);
+        select(run, tl, small, 1, 64 * 2, { { 0, 64 * 2 - 1 }, { 0, 64 + 1 } }, 0, 7, scratch);
+        if (large) {
+            select(run, tl, design, 2, 512 * 24,
+                   { { 0, 512 * 24 - 1 }, { 0, 512 * 9 + 100 }, { 1, 512 * 23 }, { 1, 512 * 23 + 1 } }, 0, 8,
+                   scratch);
+            select(run, tl, design, 1, 512 * 20, { { 0, 512 * 20 - 1 } }, 1100, 9, scratch);
+        } else {
+            rad_lsa::Geom mid = design;   /* the design's block, a smaller budget */
+            mid.top_k = 512; mid.top_p = 96;
+            select(run, tl, mid, 2, 512 * 8, { { 0, 512 * 8 - 1 }, { 1, 512 * 5 + 17 } }, 0, 8, scratch);
+            select(run, tl, mid, 1, 512 * 6, { { 0, 512 * 6 - 1 } }, 120, 9, scratch);
+        }
     }
 }
 

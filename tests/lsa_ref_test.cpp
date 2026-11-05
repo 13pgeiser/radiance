@@ -21,10 +21,10 @@
 #include "rad_test.h"
 
 #include "ref_lsa.h"
+#include "lsa_cases.h"
 #include "lsa_golden.h"
 
 #include <cinttypes>
-#include <fstream>
 #include <sstream>
 
 namespace {
@@ -199,38 +199,7 @@ TEST(frame) {
     CHECK_EQ(out[(size_t)n], -1);
 }
 
-/* ---- fixtures from mklsagolden.py dump */
-namespace {
-
-struct Fixture {
-    Case c;
-    std::vector<int32_t> labels, members, sel, lens;
-    std::vector<float> centroids;
-};
-
-bool load(const std::string& path, Fixture* f) {
-    std::ifstream in(path, std::ios::binary);
-    char magic[4];
-    int32_t ver = 0;
-    int64_t h[10];
-    if (!in.read(magic, 4) || std::memcmp(magic, "LSAF", 4) || !in.read((char*)&ver, 4) || ver != 1 ||
-        !in.read((char*)h, sizeof h))
-        return false;
-    Case& c = f->c;
-    c.g.window = h[0]; c.g.sink = h[1]; c.g.top_k = h[2]; c.g.top_p = h[3]; c.g.pool = h[4];
-    c.g.bucket = h[5]; c.g.cap = h[6]; c.g.dim = h[7]; c.T = h[8]; c.Q = h[9];
-    const int64_t D = c.g.dim, blocks = c.T / c.g.window, NB = c.g.buckets();
-    auto rd = [&](auto& v, int64_t n) {
-        v.resize((size_t)n);
-        return (bool)in.read((char*)v.data(), (std::streamsize)(n * sizeof(v[0])));
-    };
-    return rd(c.keys, c.T * D) && rd(c.queries, c.Q * D) && rd(c.positions, c.Q) &&
-           rd(f->labels, blocks * c.g.pools()) && rd(f->centroids, blocks * NB * D) &&
-           rd(f->members, blocks * NB * c.g.cap) && rd(f->sel, c.Q * c.g.width()) && rd(f->lens, c.Q);
-}
-
-}  /* namespace */
-
+/* ---- fixtures from mklsagolden.py dump (lsa_cases.h reads them) */
 TEST(fixtures) {
     const char* env = std::getenv("LSA_FIXTURES");
     if (!env || !*env) SKIP("LSA_FIXTURES names no fixture (mklsagolden.py dump)");
@@ -240,9 +209,11 @@ TEST(fixtures) {
     std::string path;
     int64_t all_blocks = 0, all_bad_blocks = 0, all_reads = 0, all_bad_reads = 0;
     while (ss >> path) {
-        Fixture f;
-        REQUIRE(load(path, &f));
-        const Case& c = f.c;
+        lsa_cases::Fixture f;
+        REQUIRE(lsa_cases::load_fixture(path, &f));
+        Case c;
+        c.g = f.g; c.T = f.T; c.Q = f.Q;
+        c.keys = f.keys; c.queries = f.queries; c.positions = f.positions;
         REQUIRE(c.g.check() == nullptr);
         const int64_t blocks = c.T / c.g.window, NB = c.g.buckets(), P = c.g.pools(), D = c.g.dim;
         std::vector<uint8_t> pages;

@@ -1,6 +1,6 @@
 /* lsa_device_test.cpp -- D-LSA's index side (libr4d/r4d_lsa.hip) on a card, against libref/ref_lsa.h.
  *
- *   lsa_device_test LIB [--bench]
+ *   lsa_device_test LIB [--bench | --fixture FILE...]
  *
  * LIB is libr4d.so, or any library exporting r4d_rad_lsa_index_store, r4d_rad_lsa_cluster and
  * r4d_rad_lsa_select. The fixtures are tests/lsa_cases.h's, as the emulator runs them
@@ -11,6 +11,9 @@
  * and a prefill chunk, the clustering of one block and of a chunk's sixteen, and the select of one
  * decode row at 128k and 512k of context (synthetic pages: unit centroids, eight keys a bucket),
  * which is the per-layer cost a decode step pays sixteen times on Qwen3.8-27B.
+ *
+ * --fixture holds the kernels to the paper's torch reference directly, on tests/mklsagolden.py's
+ * dumps: the bucket sets of every block and the key sets of every read, counted where they differ.
  *
  * Exit status 77 when no card is visible, as the harness's skip. */
 #include "rad_abi.h"
@@ -53,7 +56,8 @@ struct Lib {
 /* The operands on the card for one call: copied in, the call, copied back. With `reps` > 0 the
  * call is repeated that many times after a warm launch and the mean time returned in *us. */
 int device_call(Lib& lib, hipStream_t st, const char* sym, std::vector<lsa_cases::Opd>& t,
-                const std::vector<RadParam>& p, int reps = 0, double* us = nullptr) {
+                const std::vector<RadParam>& p, int reps = 0, double* us = nullptr,
+                bool scratch = false) {
     std::vector<void*> dev(t.size(), nullptr);
     std::vector<RadTensor> ts;
     for (size_t i = 0; i < t.size(); ++i) {
@@ -66,6 +70,16 @@ int device_call(Lib& lib, hipStream_t st, const char* sym, std::vector<lsa_cases
     a.n_t = (int)ts.size();
     a.p = p.data();
     a.n_p = (int)p.size();
+    /* The scratch the library sizes for the call, poisoned, as the core's arena is not cleared. */
+    void* scr = nullptr;
+    const std::string ssym = std::string(sym) + "_scratch";
+    auto sfn = scratch ? reinterpret_cast<int64_t (*)(const RadArgs*)>(dlsym(lib.h, ssym.c_str())) : nullptr;
+    if (sfn && sfn(&a) > 0) {
+        a.scratch_bytes = sfn(&a);
+        hipcheck(hipMalloc(&scr, (size_t)a.scratch_bytes), "malloc scratch");
+        hipcheck(hipMemset(scr, 0xa5, (size_t)a.scratch_bytes), "poison scratch");
+        a.scratch = scr;
+    }
     const lsa_cases::Launch fn = lib.at(sym);
     int rc = fn(&a, (RadStream)st);
     hipcheck(hipStreamSynchronize(st), sym);
@@ -87,6 +101,7 @@ int device_call(Lib& lib, hipStream_t st, const char* sym, std::vector<lsa_cases
         hipcheck(hipMemcpy(t[i].data, dev[i], t[i].bytes, hipMemcpyDeviceToHost), "copy out");
         (void)hipFree(dev[i]);
     }
+    if (scr) (void)hipFree(scr);
     return rc;
 }
 
@@ -138,7 +153,15 @@ void bench(Lib& lib, hipStream_t st) {
         std::printf("bench lsa_cluster      %5lld blocks closing     %9.1f us\n", (long long)closing, us);
     }
 
-    for (int64_t ctx : { 131072, 524288 }) {
+    /* The design's budget at two contexts, then a small budget and a batch of rows, which split the
+     * cost between the scan, the pick's fixed work and its rows. */
+    struct SelCase { int64_t ctx, top_k, top_p, rows; };
+    for (const SelCase sc : { SelCase{ 131072, 4096, 1024, 1 }, SelCase{ 524288, 4096, 1024, 1 },
+                              SelCase{ 524288, 512, 128, 1 }, SelCase{ 524288, 4096, 1024, 4 } }) {
+        rad_lsa::Geom gs = g;
+        gs.top_k = sc.top_k;
+        gs.top_p = sc.top_p;
+        const int64_t ctx = sc.ctx, R = sc.rows;
         const int64_t blocks = ctx / g.window, buckets = blocks * NB;
         std::vector<uint8_t> bkt((size_t)(blocks * PB));
         for (int64_t b = 0; b < blocks; ++b) {
@@ -151,20 +174,29 @@ void bench(Lib& lib, hipStream_t st) {
                 for (int64_t m = 0; m < g.cap; ++m) mem[i * g.cap + m] = (int16_t)(m < g.bucket ? i * g.bucket + m : -1);
             }
         }
-        std::vector<int32_t> bt((size_t)blocks);
-        std::iota(bt.begin(), bt.end(), 0);
-        std::vector<float> iq((size_t)D), score((size_t)buckets);
-        float n = 0.0f;
-        for (auto& x : iq) { x = nd(rng); n += x * x; }
-        for (auto& x : iq) x /= std::sqrt(n);
-        std::vector<int32_t> pos = { (int32_t)(ctx - 1) }, cu = { 0, 1 }, sel((size_t)g.width()), nsel(1);
-        std::vector<Opd> t = { opd(iq, RAD_F32, { 1, D }), opd(pos, RAD_I32, { 1 }), opd(cu, RAD_I32, { 2 }),
+        /* R sequences sharing the pages, one decode row each. */
+        std::vector<int32_t> bt((size_t)(R * blocks));
+        for (int64_t r = 0; r < R; ++r) std::iota(bt.begin() + r * blocks, bt.begin() + (r + 1) * blocks, 0);
+        std::vector<float> iq((size_t)(R * D)), score((size_t)(R * buckets));
+        for (int64_t r = 0; r < R; ++r) {
+            float n = 0.0f;
+            for (int64_t d = 0; d < D; ++d) { iq[(size_t)(r * D + d)] = nd(rng); n += iq[(size_t)(r * D + d)] * iq[(size_t)(r * D + d)]; }
+            for (int64_t d = 0; d < D; ++d) iq[(size_t)(r * D + d)] /= std::sqrt(n);
+        }
+        std::vector<int32_t> pos((size_t)R, (int32_t)(ctx - 1)), cu((size_t)R + 1), sel((size_t)(R * gs.width())), nsel((size_t)R);
+        std::iota(cu.begin(), cu.end(), 0);
+        std::vector<Opd> t = { opd(iq, RAD_F32, { R, D }), opd(pos, RAD_I32, { R }), opd(cu, RAD_I32, { R + 1 }),
                                opd(bkt, RAD_U8, { blocks, 1, g.window, PB / g.window }),
-                               opd(bt, RAD_I32, { 1, blocks }), opd(score, RAD_F32, { 1, buckets }),
-                               opd(sel, RAD_I32, { 1, g.width() }), opd(nsel, RAD_I32, { 1 }) };
-        device_call(lib, st, "r4d_rad_lsa_select", t, geom_params(g), 20, &us);
-        std::printf("bench lsa_select       1 row at %4lldk context  %9.1f us  (%d keys)\n",
-                    (long long)(ctx / 1024), us, nsel[0]);
+                               opd(bt, RAD_I32, { R, blocks }), opd(score, RAD_F32, { R, buckets }),
+                               opd(sel, RAD_I32, { R, gs.width() }), opd(nsel, RAD_I32, { R }) };
+        std::vector<RadParam> ps = geom_params(gs);
+        ps.push_back(pint("M", R));
+        double us_noscr = 0.0;
+        device_call(lib, st, "r4d_rad_lsa_select", t, ps, 20, &us_noscr, false);
+        device_call(lib, st, "r4d_rad_lsa_select", t, ps, 20, &us, true);
+        std::printf("bench lsa_select       %lld row(s) at %4lldk, top_k %4lld top_p %4lld  %9.1f us  "
+                    "(%d keys; %.1f us without the scratch)\n", (long long)R, (long long)(ctx / 1024),
+                    (long long)sc.top_k, (long long)sc.top_p, us, nsel[0], us_noscr);
     }
 }
 
@@ -192,10 +224,27 @@ int main(int argc, char** argv) {
         bench(lib, st);
         return 0;
     }
+    if (argc > 2 && !std::strcmp(argv[2], "--fixture")) {
+        const lsa_cases::Backend card = [&](const char* sym, std::vector<lsa_cases::Opd>& t,
+                                            const std::vector<RadParam>& p, bool scratch) {
+            return device_call(lib, st, sym, t, p, 0, nullptr, scratch);
+        };
+        int64_t blocks = 0, blocks_bad = 0, cen_bad = 0, reads = 0, reads_bad = 0;
+        for (int i = 3; i < argc; ++i)
+            if (!lsa_cases::fixture(card, argv[i], &blocks, &blocks_bad, &cen_bad, &reads, &reads_bad)) {
+                std::fprintf(stderr, "%s: not a fixture, or a launch failed\n", argv[i]);
+                return 1;
+            }
+        std::printf("lsa_device_test fixtures: %d files; blocks %lld, bucket sets differing %lld "
+                    "(centroid elements differing in bf16 %lld); reads %lld, key sets differing %lld\n",
+                    argc - 3, (long long)blocks, (long long)blocks_bad, (long long)cen_bad,
+                    (long long)reads, (long long)reads_bad);
+        return 0;
+    }
     lsa_cases::Tally tl;
     const lsa_cases::Backend card = [&](const char* sym, std::vector<lsa_cases::Opd>& t,
-                                        const std::vector<RadParam>& p) {
-        return device_call(lib, st, sym, t, p);
+                                        const std::vector<RadParam>& p, bool scratch) {
+        return device_call(lib, st, sym, t, p, 0, nullptr, scratch);
     };
     const auto t0 = std::chrono::steady_clock::now();
     lsa_cases::run_all(card, tl, true);

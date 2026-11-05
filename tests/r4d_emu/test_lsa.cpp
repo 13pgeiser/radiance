@@ -12,11 +12,12 @@
 extern "C" int r4d_rad_lsa_index_store(const RadArgs*, RadStream);
 extern "C" int r4d_rad_lsa_cluster(const RadArgs*, RadStream);
 extern "C" int r4d_rad_lsa_select(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_lsa_select_scratch(const RadArgs*);
 
 int main() {
     lsa_cases::Tally tl;
     const lsa_cases::Backend host = [](const char* sym, std::vector<lsa_cases::Opd>& t,
-                                       const std::vector<RadParam>& p) {
+                                       const std::vector<RadParam>& p, bool scratch) {
         const lsa_cases::Launch fn = !std::strcmp(sym, "r4d_rad_lsa_index_store") ? r4d_rad_lsa_index_store
                                    : !std::strcmp(sym, "r4d_rad_lsa_cluster")     ? r4d_rad_lsa_cluster
                                                                                    : r4d_rad_lsa_select;
@@ -27,6 +28,12 @@ int main() {
         a.n_t = (int)ts.size();
         a.p = p.data();
         a.n_p = (int)p.size();
+        std::vector<uint8_t> scr;
+        if (scratch && fn == r4d_rad_lsa_select) {
+            scr.assign((size_t)r4d_rad_lsa_select_scratch(&a), 0xa5);
+            a.scratch = scr.data();
+            a.scratch_bytes = (int64_t)scr.size();
+        }
         return fn(&a, nullptr);
     };
     lsa_cases::run_all(host, tl, false);

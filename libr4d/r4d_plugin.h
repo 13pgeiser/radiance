@@ -678,6 +678,7 @@ int64_t r4d_rad_qsa_select_scratch(const RadArgs*);
 int r4d_rad_lsa_index_store (const RadArgs*, RadStream);
 int r4d_rad_lsa_cluster     (const RadArgs*, RadStream);
 int r4d_rad_lsa_select      (const RadArgs*, RadStream);
+int64_t r4d_rad_lsa_select_scratch(const RadArgs*);
 int r4d_rad_kv_resolve      (const RadArgs*, RadStream);
 int64_t r4d_rad_kv_resolve_scratch(const RadArgs*);
 int r4d_rad_kv_store_streamed(const RadArgs*, RadStream);
