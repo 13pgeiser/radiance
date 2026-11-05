@@ -1,5 +1,6 @@
 /* exl3i_encoding.h -- EXL3-V3's weight encoding, "exl3i": the EXL3 trellis at any rate K = m / 16 (m even, 2..128: the
- * fractional rates, 1/8 steps, sub-1 K), in the plain mul1 codebook or its int8-rounded form. Header-only; owner Q.
+ * fractional rates, 1/8 steps, sub-1 K), in the plain mul1 codebook, its int8-rounded form or its int4 grid.
+ * Header-only; owner Q.
  *
  * Why not the canonical "exl3" encoding (exl3_encoding.h): that one keeps one K-bit symbol a weight in a uK plane, which
  * needs a whole number of bits a weight. At a fractional rate, position i of a tile takes D(i) = KA or KA + 1 bits,
@@ -9,7 +10,8 @@
  *   scheme     "exl3i"
  *   transform  "<codebook>/h128/k<rate>"      "mul1/h128/k2.25", "mul1i8/h128/k0.5", "mul1i8/h128/k4": the codebook
  *                                              (mul1, or mul1i8: each value rounded to the int8 grid, what V3's int8
- *                                              GEMM multiplies and what our quantizer searched with), the rotation
+ *                                              GEMM multiplies and what our quantizer searched with, or mul1i4: the
+ *                                              int4 grid of the i4 ladder, "mul1i4/h128/k2"), the rotation
  *                                              (Hadamard block 128, both sides), the rate in canonical %g form
  *   plane 0    codes   u1  TILED [1 x cols]   one bit a row, zero: the core's encoding rule wants a "codes" plane
  *                                              first; this scheme's data is the record (plane 1)
@@ -41,7 +43,7 @@
 extern "C" {
 #endif
 
-#define EXL3I_ENCODING_VERSION 1
+#define EXL3I_ENCODING_VERSION 2   /* 2: codebook mul1i4 */
 #define EXL3I_SCHEME "exl3i"
 
 enum { EXL3I_PLANE_CODES = 0, EXL3I_PLANE_RECORD = 1, EXL3I_PLANE_SUH = 2, EXL3I_PLANE_SVH = 3,

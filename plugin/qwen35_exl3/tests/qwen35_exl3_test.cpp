@@ -190,13 +190,13 @@ void test_step_execution_and_ordering() {
 } /* namespace */
 
 /* The weights' activation modes: exl3.act.<weight> metadata keys reach the op as "act" (f16 where absent), and a
- * value that is not a mode refuses the declaration. */
+ * value that is not a mode refuses the declaration, as does a shared-input group (ssm qkv / z here) given two modes. */
 void test_act_modes() {
     printf("[TEST] Checking per-weight activation modes (exl3.act.* metadata -> op parameter act)...\n");
     RadModelMeta m = make_qwen35_meta(4);
-    const char* keys[] = { "exl3.act.blk.3.ffn_down.weight", "exl3.act.blk.0.ssm_qkv.weight" };
-    const char* vals[] = { "a8g128", "a8t" };
-    m.n_kv = 2; m.kv_key = keys; m.kv_val = vals;
+    const char* keys[] = { "exl3.act.blk.3.ffn_down.weight", "exl3.act.blk.0.ssm_qkv.weight", "exl3.act.blk.0.ssm_z.weight" };
+    const char* vals[] = { "a8g128", "a8t", "a8t" };
+    m.n_kv = 3; m.kv_key = keys; m.kv_val = vals;
     RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
     RadEncoding enc4{};
     exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
@@ -212,14 +212,22 @@ void test_act_modes() {
             for (const auto& p : op.p) if (p.key == "act") act = p.sval;
             const std::string w = b.weights[op.w[0] - 1].name;   /* the codes plane: "<weight>.codes" */
             if (w == "blk.3.ffn_down.weight.codes") { assert(act == "a8g128"); ++n_a8g; }
-            else if (w == "blk.0.ssm_qkv.weight.codes") { assert(act == "a8t"); ++n_a8t; }
+            else if (w == "blk.0.ssm_qkv.weight.codes" || w == "blk.0.ssm_z.weight.codes") { assert(act == "a8t"); ++n_a8t; }
             else { assert(act == "f16"); ++n_f16; }
         }
-        assert(n_a8g == 1 && n_a8t == 1 && n_f16 == n - 2);
-        printf("  -> OK (%d exl3_dense ops: 1 a8g128, 1 a8t, %d f16)\n", n, n_f16);
+        assert(n_a8g == 1 && n_a8t == 2 && n_f16 == n - 3);
+        printf("  -> OK (%d exl3_dense ops: 1 a8g128, 2 a8t, %d f16)\n", n, n_f16);
     }
     {
-        const char* bad[] = { "a8g100", "a8t" };
+        const char* mixed[] = { "a8g128", "a8t", "a4g64" };   /* ssm qkv a8t, ssm z a4g64: one group, two modes */
+        m.kv_val = mixed;
+        RadBuilder b{};
+        b.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);
+        printf("  -> OK (a shared-input group with two modes refused)\n");
+    }
+    {
+        const char* bad[] = { "a8g100", "a8t", "a8t" };
         m.kv_val = bad;
         RadBuilder b{};
         b.encs.push_back({"", enc4});

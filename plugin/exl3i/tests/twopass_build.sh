@@ -40,7 +40,8 @@ if [ "$WHAT" = host ] || [ "$WHAT" = all ]; then
     EXTRA+=("$OUT/tp_xref.o"); DEFS="$DEFS -DEXL3I_HAVE_XREF"
   fi
   $CC -std=c11 -O2 -ffp-contract=off -Wall -Wextra $I $DEFS "$HERE/tests/exl3i_twopass_host_test.c" \
-      "$HERE/tests/exl3i_twopass_ref.c" "$HERE/nt.c" "$HERE/rows.c" "$COMMON/exl3i_decode.c" "$COMMON/exl3_decode.c" \
+      "$HERE/tests/exl3i_twopass_ref.c" "$HERE/tests/exl3i_a4_ref.c" "$HERE/nt.c" "$HERE/rows.c" \
+      "$COMMON/exl3i_decode.c" "$COMMON/exl3_decode.c" \
       "${EXTRA[@]}" -lm -lstdc++ -o "$OUT/exl3i_twopass_host_test"
   "$OUT/exl3i_twopass_host_test"
 fi
@@ -48,7 +49,7 @@ fi
 if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   step "device: the plugin's objects (gfx1201)"
   pids=()
-  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_a8_prep exl3i_a8_gemm; do
+  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_nt_cb2 exl3i_a8_prep exl3i_a8_gemm exl3i_a4_prep exl3i_a4_gemm; do
     $CXX $HIPFLAGS -fPIC -falign-functions=4096 $I -c "$HERE/$f.hip" -o "$OUT/$f.o" -Rpass-analysis=kernel-resource-usage \
         > "$OUT/$f.log" 2>&1 & pids+=($!)
   done
@@ -61,12 +62,14 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
     $CC -std=c11 -O2 -fPIC -ffp-contract=off $I -c "$COMMON/$f.c" -o "$OUT/c_$f.o"
   done
   $CC -std=c11 -O2 -ffp-contract=off $I -c "$HERE/tests/exl3i_twopass_ref.c" -o "$OUT/tp_ref.o"
+  $CC -std=c11 -O2 -ffp-contract=off $I -I"$HERE/tests" -c "$HERE/tests/exl3i_a4_ref.c" -o "$OUT/a4_ref.o"
   step "device: exl3i.so"
-  $LINK -shared -fPIC "$OUT"/exl3i_nt_cb0.o "$OUT"/exl3i_nt_cb1.o "$OUT"/exl3i_a8_prep.o "$OUT"/exl3i_a8_gemm.o \
+  $LINK -shared -fPIC "$OUT"/exl3i_nt_cb0.o "$OUT"/exl3i_nt_cb1.o "$OUT"/exl3i_nt_cb2.o "$OUT"/exl3i_a8_prep.o \
+      "$OUT"/exl3i_a8_gemm.o "$OUT"/exl3i_a4_prep.o "$OUT"/exl3i_a4_gemm.o \
       "$OUT"/nt.o "$OUT"/rows.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -lm -o "$OUT/exl3i.so"
-  step "device: exl3i_gpu_test, test_twopass, bench_twopass"
+  step "device: exl3i_gpu_test, test_twopass, test_a4, bench_twopass"
   pids=()
-  for f in exl3i_gpu_test test_twopass bench_twopass; do
+  for f in exl3i_gpu_test test_twopass test_a4 bench_twopass; do
     $CXX $HIPFLAGS $I -c "$HERE/tests/$f.hip" -o "$OUT/t_$f.o" > "$OUT/t_$f.log" 2>&1 & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || { grep -hE 'error' "$OUT"/t_*.log | head -20; exit 1; }; done
@@ -74,11 +77,13 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
       -o "$OUT/exl3i_gpu_test"
   $LINK "$OUT"/t_test_twopass.o "$OUT"/tp_ref.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm \
       -o "$OUT/test_twopass"
-  $LINK "$OUT"/t_bench_twopass.o "$OUT"/exl3i_a8_prep.o "$OUT"/exl3i_a8_gemm.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o \
-      $LINKFLAGS -ldl -lm -o "$OUT/bench_twopass"
+  $LINK "$OUT"/t_test_a4.o "$OUT"/tp_ref.o "$OUT"/a4_ref.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS \
+      -ldl -lm -o "$OUT/test_a4"
+  $LINK "$OUT"/t_bench_twopass.o "$OUT"/exl3i_a8_prep.o "$OUT"/exl3i_a8_gemm.o "$OUT"/exl3i_a4_prep.o "$OUT"/exl3i_a4_gemm.o \
+      "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm -o "$OUT/bench_twopass"
   step "device: gfx1201 code in every device object"
   BUNDLER=${BUNDLER:-clang-offload-bundler}
-  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_a8_prep exl3i_a8_gemm; do
+  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_nt_cb2 exl3i_a8_prep exl3i_a8_gemm exl3i_a4_prep exl3i_a4_gemm; do
     if command -v llvm-objcopy > /dev/null && command -v "$BUNDLER" > /dev/null; then
       llvm-objcopy --dump-section=.hip_fatbin="$OUT/$f.fatbin" "$OUT/$f.o"
       "$BUNDLER" --list --type=o --input="$OUT/$f.fatbin" | grep -q 'gfx1201' || { echo "$f: no gfx1201 code"; exit 1; }
@@ -87,8 +92,9 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
       echo "  (no llvm-objcopy / clang-offload-bundler on PATH: bundle check skipped)"; break
     fi
   done
-  step "device: register use and scratch of the A8 kernels"
+  step "device: register use and scratch of the A8 and A4 kernels"
   grep -hE 'Function Name|VGPRs:|ScratchSize|Occupancy' "$OUT"/exl3i_a8_prep.log "$OUT"/exl3i_a8_gemm.log \
+      "$OUT"/exl3i_a4_prep.log "$OUT"/exl3i_a4_gemm.log \
     | sed -E 's/.*remark: +//; s/ \[-Rpass-analysis=kernel-resource-usage\]//' | paste - - - - | sed 's/\t/  /g'
   echo "built $ID into $OUT"
 fi

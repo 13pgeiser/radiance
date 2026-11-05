@@ -4,10 +4,11 @@
 #   cmake -S plugin/exl3i -B build-exl3i -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #
 # DEVICE ONLY (exl3r4d's rules: a device build targeting gfx1201). The kernel is exl3r4d's (../exl3r4d: its common
-# device header and argument block) with the decode a rate policy; the two codebooks compile as two translation units.
-# The A8 path (exl3i_a8.h: mul1i8 with an int8 activation mode, from 512 rows) is two more: its producer passes
-# (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile carried as
-# exl3i_8a8.hip.h), apart because the two device libraries share helper names.
+# device header and argument block) with the decode a rate policy; the three codebooks compile as three translation
+# units. The A8 path (exl3i_a8.h: mul1i8 / mul1i4 with an int8 activation mode, from 512 rows) is two more: its producer
+# passes (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile
+# carried as exl3i_8a8.hip.h), apart because the two device libraries share helper names. The A4 path (exl3i_a4.h:
+# mul1i4 with an int4 activation mode) likewise: exl3i_a4_prep.hip and exl3i_a4_gemm.hip (exl3i_4a4.hip.h).
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(exl3i LANGUAGES C CXX)
@@ -43,8 +44,8 @@ set_tests_properties(exl3i_plan_test PROPERTIES LABELS "host")
 # the int8 plane against radiance's own r4d_fp8_frag.h; EXL3I_XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c adds the
 # quantizer side's oracle as a cross-check.
 set(EXL3I_XREF_C "" CACHE FILEPATH "rad-exl3-mix's v3/infer/ref/exl3i_ref.c, for the host test's oracle cross-check")
-set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c nt.c rows.c ${EXL3I_COMMON}/exl3i_decode.c
-    ${EXL3I_COMMON}/exl3_decode.c)
+set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c nt.c rows.c
+    ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
 set(EXL3I_TP_DEFS "")
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../libr4d/r4d_fp8_frag.h)
   list(APPEND EXL3I_TP_SRC tests/exl3i_twopass_frag.cpp)
@@ -88,7 +89,8 @@ if(EXL3I_HIP)
   endif()
   rad_add_plugin(exl3i kernels
     SOURCES rows.c nt.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-    HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
+    HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_nt_cb2.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
+                exl3i_a4_prep.hip exl3i_a4_gemm.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})
   set_target_properties(exl3i PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -136,13 +138,19 @@ if(EXL3I_HIP)
   set_source_files_properties(tests/test_twopass.hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(tests/exl3i_twopass_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_twopass PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
-  add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip)
+  add_executable(test_a4 tests/test_a4.hip tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c ${EXL3I_COMMON}/exl3i_decode.c
+                 ${EXL3I_COMMON}/exl3_decode.c)
+  set_source_files_properties(tests/test_a4.hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(tests/exl3i_a4_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  target_include_directories(test_a4 PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
+  add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip exl3i_a4_prep.hip
+                 exl3i_a4_gemm.hip)
   set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(bench_twopass PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
   # its copies of the A8 passes (the phases rows) compiled as the plugin's are: the device level, -ffp-contract=off,
   # the VOPD setting (without, CMake's default HIP flags: -O2 and the compiler's VOPD pairing)
   rad_hipify(bench_twopass ${EXL3I_TARGETS})
-  foreach(t test_twopass bench_twopass)
+  foreach(t test_twopass test_a4 bench_twopass)
     target_link_libraries(${t} PRIVATE radiance::abi)
     if(EXL3I_DL)
       target_link_libraries(${t} PRIVATE ${EXL3I_DL})
@@ -153,4 +161,6 @@ if(EXL3I_HIP)
   endforeach()
   add_test(NAME test_twopass COMMAND test_twopass $<TARGET_FILE:exl3i>)
   set_tests_properties(test_twopass PROPERTIES LABELS "gpu")
+  add_test(NAME test_a4 COMMAND test_a4 $<TARGET_FILE:exl3i>)
+  set_tests_properties(test_a4 PROPERTIES LABELS "gpu")
 endif()

@@ -12,7 +12,10 @@
  *
  * Codebooks: mul1, v = fp16(fma(fp16(1024 + bytesum(state * 0x83DCD12D)), K_INV, K_BIAS)), one rounding, K_INV =
  * fp16 0x1EEE, K_BIAS = fp16 0xC931 (exllamav3's); mul1i8, q = clamp(rint(f32(v) * (1 / (4 K_INV))), -127, 127), value
- * fp16(q * 4 K_INV) (exllamav3 fork codebook.cuh mul1_i8_round: what V3's quantizer searched with).
+ * fp16(q * 4 K_INV) (exllamav3 fork codebook.cuh mul1_i8_round: what V3's quantizer searched with); mul1i4, the int4
+ * grid (fork patch 0006, EXL3_MUL1_I4: the i4 ladder, the codebook A4 runs on): q = clamp(rint(f32(v) * INV4 - 0.5),
+ * -8, 7), value fp16(f32(q + 0.5) * ST4), ST4 = f32(2.6f / 7.5f), INV4 = f32(7.5f / 2.6f) -- 16 half-integer levels;
+ * q is the same whether v * INV4 - 0.5 is one FMA or two roundings (checked for every state).
  *
  * The weight is W = diag(suh) . Hb . W_hat . Hb . diag(svh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
  * cols = k] view. Build with -ffp-contract=off. Reentrant. */
@@ -26,19 +29,20 @@
 extern "C" {
 #endif
 
-#define EXL3I_DECODE_API_VERSION 1
+#define EXL3I_DECODE_API_VERSION 2   /* 2: codebook mul1i4 */
 
-enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1 };
+enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1, EXL3I_CB_MUL1I4 = 2 };
 enum { EXL3I_M_MIN = 2, EXL3I_M_MAX = 128 };   /* rates 1/8 .. 8 */
 
 static inline const char* exl3i_codebook_name(int cb) {
-    return cb == EXL3I_CB_MUL1 ? "mul1" : cb == EXL3I_CB_MUL1I8 ? "mul1i8" : 0;
+    return cb == EXL3I_CB_MUL1 ? "mul1" : cb == EXL3I_CB_MUL1I8 ? "mul1i8" : cb == EXL3I_CB_MUL1I4 ? "mul1i4" : 0;
 }
 static inline int exl3i_codebook_from_name(const char* s) {
     if (!s) return -1;
     if (s[0] == 'm' && s[1] == 'u' && s[2] == 'l' && s[3] == '1') {
         if (!s[4]) return EXL3I_CB_MUL1;
         if (s[4] == 'i' && s[5] == '8' && !s[6]) return EXL3I_CB_MUL1I8;
+        if (s[4] == 'i' && s[5] == '4' && !s[6]) return EXL3I_CB_MUL1I4;
     }
     return -1;
 }
@@ -70,6 +74,10 @@ int exl3i_mask(int n);
 
 /* A 16-bit state's value in codebook cb, as fp16 bits. */
 uint16_t exl3i_codebook_value(uint32_t state, int cb);
+
+/* mul1i4's grid step and its inverse (f32, as the quantizer's constants fold). */
+#define EXL3I_I4_ST (2.6f / 7.5f)
+#define EXL3I_I4_INV (7.5f / 2.6f)
 
 /* One tile (m / 2 u32 words) -> its 256 values (fp16 bits) in RING order (exl3_pos_to_tile places them); the states
  * too when `states` is not null. -1 for a bad rate or codebook. */

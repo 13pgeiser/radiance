@@ -132,6 +132,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_z.weight", l), v_dim, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.in_z,
                                   0, nullptr, &wt_z));
+    RAD_ARCH_TRY(exl3_act_same("ssm qkv / z", l, {&wt_in, &wt_z}));
 
     w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l),     RAD_BF16,
                         {conv_dim, cfg.conv_width},

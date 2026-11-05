@@ -19,6 +19,12 @@ uint16_t exl3i_codebook_value(uint32_t state, int cb) {
     const uint16_t v = exl3_codebook_value(state, EXL3_CB_MUL1);   /* mul1, exactly as exl3's oracle */
     float kinv, s4, inv, q;
     if (cb == EXL3I_CB_MUL1) return v;
+    if (cb == EXL3I_CB_MUL1I4) {
+        const float st = EXL3I_I4_ST, inv4 = EXL3I_I4_INV;
+        float q4 = rintf(exl3_half_to_float(v) * inv4 - 0.5f);
+        q4 = fminf(fmaxf(q4, -8.0f), 7.0f);
+        return exl3_half_from_double((double)((q4 + 0.5f) * st));   /* as __float2half_rn((q + 0.5f) * st) */
+    }
     kinv = exl3_half_to_float(0x1EEE);
     s4 = 4.0f * kinv;
     inv = 1.0f / s4;
