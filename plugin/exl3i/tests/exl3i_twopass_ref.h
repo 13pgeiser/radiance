@@ -26,7 +26,8 @@ int exl3i_ref_f16plane(const Exl3iView* v, int64_t c0, int64_t nc, uint16_t* out
 
 /* One 128-feature block of one row rotated as the device's rotate128_math (exl3r4d_common.hip.h) computes it, bit for
  * bit: v = f16(x x suh) (x f16 or bf16), the natural-order transform as single-rounded f32 adds in its stage order
- * (feature bits 0, 1 in a lane; 2..5 the DPP stages; 6 the lane ^ 16 stage), then f16(v x f32(1 / sqrt(128))). */
+ * (feature bits 0, 1 in a lane; 2..5 the DPP stages; 6 the lane ^ 16 stage), then f16(v x f32(1 / sqrt(128))) with
+ * the product rounded once (gfx1201's compiled form is v_fma_mixlo_f16, even under -ffp-contract=off). */
 void exl3i_ref_rotate128(const uint16_t* x, int x_bf16, const uint16_t* suh, uint16_t* out);
 
 /* The A8 activation planes of rows [0, M) (exl3i_a8.h actq): aq int8 [mats][M][K], sa f32 [mats][M][K/128]; x
