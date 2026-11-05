@@ -26,6 +26,24 @@ Why no new f16 tile: radiance has no f16-weight prefill tile (its 16-bit tiled G
 f16 codebook values); T2 already is the two-pass f16 plane with a 16-bit WMMA tile (85% of sustained f16 peak).
 Its plane now has a C reference and a byte check (`test_twopass` B).
 
+**mul1i8's decode (w29, `exl3i_rate.hip.h`).** Both forms come from the byte sum S of mul1's hash (exl3r4d's state
+extraction and `hash_pair` unchanged) and are bit-exact against the oracle for all 65,536 states (host test A, device
+`exl3i_gpu_test` A and `test_twopass` A/B):
+- int8 (wdec8, `decode8`): `n = max((S + 3) >> 2, 1)` per u16 half (`v_pk_lshrrev_b16`, `v_pk_max_u16`), then one
+  `v_perm_b32` and `xor 0x80808080` per 4 values (q = n − 128 = max((S − 509) >> 2, −127)).
+- f16 (nt_pass, T2's wdec, `decode`): `fp16(1024 + n) = fma(fp16(1024 + S), 1/4 + 2^-12, 768)` (one rounding to the
+  integers of [1024, 2048)), `q = max(· − 1152, −127)`, `× 4 K_INV`, then the sign bit for S ≤ 510 (`v_pk_sub_u16`,
+  `v_and_or_b32`): mul1's value is negative there, so the oracle's rint gives −0 at q = 0 (S 509, 510). Without that
+  sign fix (bench flag `EXL3I_I8_CLOSED=2`) the values are equal and every output check passes, but T2's f16 plane
+  differs in a zero's sign (test_twopass B).
+- Flags (compile time, every TU alike): `EXL3I_I8_CLOSED` 1 (default) / 0 (the first form: mul1's f16 value rounded
+  through f32, and wdec8's `exl3i_a8_wq` back to an int) / 2 (bench only, above). Bench only, never served:
+  `EXL3I_BENCH_IQRH=1` (mul1i8's slot decodes IQR-V4's hash codebook, `(s·A + B) & 0x3F3F3F3F`, byte sum − 126, for
+  the #100 speed comparison; not our values) and `EXL3I_ABLATE_DECODE=1` (words straight into the fragment: the floor).
+- VALU a value (gfx1201 assembly of one tile's decode above the ablated floor, K 2 / 3 / 4 / 5): int8 15.3 / 13.6 /
+  13.3 / 13.6 before → 7.8 / 6.1 / 5.8 / 6.1; f16 9.8 / 9.4 / 8.9 / 9.4 → 8.3 / 7.9 / 7.4 / 7.9. Timing: rad-exl3-mix
+  `docs/design/kernel-opts.md` (#100 results).
+
 Arena (`exl3i_a8_plan`): int8 activations [mats][M][K], f32 scales [mats][M][K/128], one chunk's int8 plane; shares
 the scratch's start with the f16 region used below 512 rows. Largest answer over the trunk shapes at M ≤ 4096: 225 MB
 (down at 4096, two activation planes, because the scratch hook sees no operands and cannot tell a stacked weight);
@@ -42,8 +60,8 @@ Knobs for benches/tests only (read by both the scratch hook and the launch): `EX
   byte; `rotate128_math` transcription vs `exl3_had128`; quantiser invariants; A8 arithmetic vs x·Wᵀ (0.63% rel rms at
   g128); arena at M 1/511/512/513/2048/4096 for all 9 trunk shapes; `nt.c`/`rows.c` dispatch with stubbed launchers
   (54 trunk launches, chunking, threshold knob); refusals (act spellings, A8 on mul1, group ∤ K, rows past the scratch,
-  stacked N % 256, encodings); the device-arithmetic emulation of the A8 GEMM near its exact fold. PASS, 57 checks
-  (56 without libr4d in the tree: no `frag_src` cross-check).
+  stacked N % 256, encodings); the device-arithmetic emulation of the A8 GEMM near its exact fold; mul1i8's closed forms
+  emulated for every state. PASS, 59 checks (58 without libr4d in the tree: no `frag_src` cross-check).
 - `tests/test_twopass.hip` (device; **PASS, 808 checks**, gfx1201 card 0, 2026-11-05): the op's scratch read back and
   compared with `tests/exl3i_twopass_ref.c` byte for byte (int8 weight plane, int8 activations and scales at every rate;
   T2's rotated rows and f16 plane), every A8 output byte for byte against `exl3i_ref_a8_gemm_dev` (the device's fold,
@@ -134,3 +152,7 @@ The first (buggy) run timed the same within 1-3% except actq (now +25-30%: four 
    4096 rows). A schema parameter would fix it (interface bump).
 6. Not done: the i4 grid (exl3i has no i4 codebook yet: oracle, encoding name and decode variant needed; the int8 plane
    and GEMM would carry it unchanged for A8), A4 (an iu4 tile), the gated activation quantiser in gate_up's epilogue.
+7. **`test_twopass --quick` fails C a8t K 2560** (3 checks: int8 activations and scales vs the reference, then y vs
+   the emulation in 172 of 163,840 values) with the first and the closed-form decode alike (w29, 2026-11-05); the full
+   run passes that case (808 of 808). The activation side does not depend on the decode, so this looks like a tie in
+   actq against its reference at the quick run's random data. Not investigated.

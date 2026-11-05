@@ -6,17 +6,46 @@
 //   R::words(m)         u32 a tile (a constant for integer K, so the addressing folds as in exl3r4d)
 //   R(lane, m)          the lane's plan: woff[2][NW] (word indices), the decode's state
 //   decode(w)           the lane's v8h A fragment from its words w[run][x] = tile word woff[run][x]
+//   decode8(w, d)       the same eight values as int8 grid indices (wdec8, mul1i8 only): d[hw] byte e = element 4 hw + e
 //
-// RateInt<BITS, CB>: integer K. exl3r4d's Plan<BITS> and decode_frag unchanged (its tuned forms), then, for mul1i8,
-// each value rounded to the int8 grid exactly as the quantizer's codebook.cuh mul1_i8_round.
+// RateInt<BITS, CB>: integer K. exl3r4d's Plan<BITS>; mul1 decodes by exl3r4d's decode_frag unchanged (its tuned
+// forms), mul1i8 by the same state extraction and hash (exl3i_hash_run, a copy of decode_run's) and its closed forms
+// (EXL3I_I8_CLOSED below), the values bit for bit the quantizer's codebook.cuh mul1_i8_round.
 // RateFrac<CB, MODE>: fractional and sub-1 rates, the plan at run time (exl3i_plan.h, host-checked by
 // tests/exl3i_plan_test.c): MODE 0 KA 1..4 (two words), 1 KA 0 (two words, the 0-bit steps' salt), 2 KA 5..7 (three).
 // Values: common/exl3i_decode.h's codebooks, bit for bit (tests/exl3i_gpu_test.hip).
 #pragma once
 #include "exl3r4d_common.hip.h"
 #include "exl3i_plan.h"
+#include "exl3i_a8.h"
 
 enum { EXL3I_DEV_CB_MUL1 = 0, EXL3I_DEV_CB_MUL1I8 = 1 };
+
+// mul1i8's decode (w29, kernel-opts P2 / D2). S = bytesum(state * 0x83DCD12D) in [0, 1020]; mul1's value is
+// fp16(fp16(1024 + S) K_INV + K_BIAS), mul1i8's its int8 grid index q = clamp(rint(value / 4 K_INV), +-127) and
+// value fp16(q 4 K_INV). Closed forms, checked for every S (tests/exl3i_twopass_host_test.c, section A2):
+//   int8: q = max((S - 509) >> 2, -127), i.e. n = q + 128 = max((S + 3) >> 2, 1) and the byte n ^ 0x80;
+//   f16:  fp16(1024 + n') = fp16((1024 + S)(1/4 + 2^-12) + 768) exactly (n' = (S + 3) >> 2, one FMA rounding to the
+//         integers of [1024, 2048)), q = max(n' - 1152, -127) and fp16(q 4 K_INV) (exact steps), then the sign bit of
+//         S <= 510: mul1's value is negative there, so rint gives -0 for q = 0 at S 509, 510 (the oracle's bits).
+// EXL3I_I8_CLOSED: 1 (default) the closed forms; 0 the first form (mul1's fp16 value, then the rounding through f32
+// and, in wdec8, back to an int through f32); 2 bench only: the f16 form without the -0 (equal values, a zero's sign
+// differs at S 509, 510 -- not the oracle's bits).
+#ifndef EXL3I_I8_CLOSED
+#define EXL3I_I8_CLOSED 1
+#endif
+// Bench only (w29, #100): EXL3I_BENCH_IQRH 1 decodes mul1i8's slot with IQR-V4's hash codebook instead -- each state
+// alone, (state * A + B) & 0x3F3F3F3F (one v_mad_u32_u24, one AND), bytesum - 126: int8 natively, f16 as (S - 126) / 64.
+// NOT our values (a speed comparison on the same kernels). EXL3I_ABLATE_DECODE 1: the words straight into the fragment,
+// no decode ALU (the floor a kernel's decode share is measured against). Neither is ever built into a served plugin.
+#ifndef EXL3I_BENCH_IQRH
+#define EXL3I_BENCH_IQRH 0
+#endif
+#ifndef EXL3I_ABLATE_DECODE
+#define EXL3I_ABLATE_DECODE 0
+#endif
+#define EXL3I_IQRH_A 0xB5297Bu     /* libquant's tcq_a / tcq_b defaults (w27) */
+#define EXL3I_IQRH_B 0x2545F491u
 
 // A pair of mul1 values rounded to the int8 grid: q = clamp(rint(f32(v) / (4 K_INV)), +-127), fp16(q * 4 K_INV).
 static __device__ __forceinline__ unsigned exl3i_i8_pair(unsigned p) {
@@ -27,18 +56,133 @@ static __device__ __forceinline__ unsigned exl3i_i8_pair(unsigned p) {
   return __builtin_bit_cast(unsigned, (v2h){(_Float16)(q0 * s4), (_Float16)(q1 * s4)});
 }
 
-// Two states (s0 low, s1 high) -> their fp16 pair: exl3r4d's packed hash and mul1 FMA, then CB's rounding.
-template <int CB>
-static __device__ __forceinline__ unsigned exl3i_value_pair(unsigned s0, unsigned s1) {
-  unsigned h0, h1;
-  hash_pair(s0 | s1 << 16, h0, h1);
+// mul1's fp16 pair from two hashes (h0 low): exl3r4d's byte sums and FMA.
+static __device__ __forceinline__ unsigned exl3i_mul1_fin(unsigned h0, unsigned h1) {
   const _Float16 kinv = __builtin_bit_cast(_Float16, (unsigned short)0x1EEE);
   const _Float16 kbias = __builtin_bit_cast(_Float16, (unsigned short)0xC931);
   const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));
-  const unsigned p = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){kinv, kinv},
-                                                                            (v2h){kbias, kbias}));
-  if constexpr (CB == EXL3I_DEV_CB_MUL1I8) return exl3i_i8_pair(p);
-  return p;
+  return __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){kinv, kinv},
+                                                                (v2h){kbias, kbias}));
+}
+
+// The codebook's fp16 pair from two hashes (h0 low).
+template <int CB>
+static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1) {
+  if constexpr (CB == EXL3I_DEV_CB_MUL1) return exl3i_mul1_fin(h0, h1);
+  else if constexpr (EXL3I_BENCH_IQRH) {
+    const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
+    const _Float16 c = (_Float16)0.015625f, b = (_Float16)(-1150.0f * 0.015625f);
+    return __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){c, c}, (v2h){b, b}));
+  } else if constexpr (EXL3I_I8_CLOSED == 0) {
+    return exl3i_i8_pair(exl3i_mul1_fin(h0, h1));
+  } else {
+    const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
+    const _Float16 m = __builtin_bit_cast(_Float16, (unsigned short)0x3401);   // 1/4 + 2^-12
+    const _Float16 ws = __builtin_bit_cast(_Float16, (unsigned short)0x26EE);  // 4 K_INV
+    const v2h y = __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){m, m}, (v2h){(_Float16)768.0f, (_Float16)768.0f});
+    const v2h d = y - (v2h){(_Float16)1152.0f, (_Float16)1152.0f}, lo = {(_Float16)-127.0f, (_Float16)-127.0f};
+#if __has_builtin(__builtin_elementwise_maxnum)
+    const v2h q = __builtin_elementwise_maxnum(d, lo);
+#else
+    const v2h q = __builtin_elementwise_max(d, lo);
+#endif
+    const unsigned v = __builtin_bit_cast(unsigned, q * (v2h){ws, ws});
+    if constexpr (EXL3I_I8_CLOSED == 2) return v;
+    unsigned sg;   // bit 15 of each half: S <= 510, i.e. fp16(1024 + S) < 0x65FF as u16
+    asm("v_pk_sub_u16 %0, %1, %2" : "=v"(sg) : "v"(a), "s"(0x65FF65FFu));
+    return v | (sg & 0x80008000u);
+  }
+}
+
+// The codebook's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 in [1, 255] (exl3i_pack8 makes bytes).
+template <int CB>
+static __device__ __forceinline__ unsigned exl3i_fin8(unsigned h0, unsigned h1) {
+  if constexpr (EXL3I_BENCH_IQRH) {
+    return sad_hi(h1, sad_lo(h0, 0x00020002u));   // S + 2 = q + 128, S in [0, 252]
+  } else {
+    unsigned a = sad_hi(h1, sad_lo(h0, 0x00030003u)), n;   // S + 3
+    asm("v_pk_lshrrev_b16 %0, %1, %2" : "=v"(n) : "s"(0x00020002u), "v"(a));
+    asm("v_pk_max_u16 %0, %1, %2" : "=v"(a) : "v"(n), "s"(0x00010001u));
+    return a;
+  }
+}
+
+// Two exl3i_fin8 pairs (elements 0, 1 in lo, 2, 3 in hi) -> four int8 bytes.
+static __device__ __forceinline__ unsigned exl3i_pack8(unsigned lo, unsigned hi) {
+  return __builtin_amdgcn_perm(hi, lo, 0x06040200u) ^ 0x80808080u;
+}
+
+// IQR's hash of one 16-bit state.
+static __device__ __forceinline__ unsigned exl3i_iqrh_hash(unsigned s) {
+  unsigned h;
+  asm("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(h) : "v"(s), "s"(EXL3I_IQRH_A), "s"(EXL3I_IQRH_B));
+  return h & 0x3F3F3F3Fu;
+}
+
+// Four states -> their hashes (mul1's packed pairs, or IQR's one a state).
+static __device__ __forceinline__ void exl3i_hash4(const unsigned (&st)[4], unsigned (&h)[4]) {
+  if constexpr (EXL3I_BENCH_IQRH) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) h[i] = exl3i_iqrh_hash(st[i]);
+  } else {
+    hash_pair(st[3] | st[1] << 16, h[3], h[1]);
+    hash_pair(st[2] | st[0] << 16, h[2], h[0]);
+  }
+}
+
+// exl3r4d's decode_run up to the hashes (the same extraction, word for word), for the codebooks past mul1: the run's
+// four positions q0 .. q0 + 3 -> h[0..3].
+template <int BITS, int NW>
+static __device__ __forceinline__ void exl3i_hash_run(const unsigned (&w)[NW], unsigned s, unsigned (&h)[4]) {
+  const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], s);   // the 32 stream bits ending at e3
+  if constexpr (BITS == 4 && !EXL3I_BENCH_IQRH) {
+    const unsigned p31 = __builtin_amdgcn_perm(w[NW - 2], w[NW - 1], 0x02010100u + (s >> 4) * 0x02020202u);
+    const unsigned lo4 = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], s + 4u);
+    const unsigned p20 = __builtin_amdgcn_perm(lo4, lo4, 0x02010100u);
+    hash_pair(p31, h[3], h[1]);
+    hash_pair(p20, h[2], h[0]);
+    return;
+  }
+  unsigned mid = 0;
+  if constexpr (3 * BITS + 16 > 32) {
+    const unsigned hi = NW == 3 ? __builtin_amdgcn_alignbit(w[0], w[1], s) : (w[0] >> s);
+    mid = __builtin_amdgcn_alignbit(hi, lo, 16);   // bits 16..47 above e3 - 48
+  }
+  unsigned st[4];
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const int off = (3 - i) * BITS;   // state i ends off bits below e3
+    st[i] = off + 16 <= 32 ? __builtin_amdgcn_ubfe(lo, off, 16) : __builtin_amdgcn_ubfe(mid, off - 16, 16);
+  }
+  exl3i_hash4(st, h);
+}
+
+// Two states (s0 low, s1 high) -> their fp16 pair (the fractional rates' per-state form).
+template <int CB>
+static __device__ __forceinline__ unsigned exl3i_value_pair(unsigned s0, unsigned s1) {
+  unsigned h0, h1;
+  if constexpr (CB != EXL3I_DEV_CB_MUL1 && EXL3I_BENCH_IQRH) { h0 = exl3i_iqrh_hash(s0); h1 = exl3i_iqrh_hash(s1); }
+  else hash_pair(s0 | s1 << 16, h0, h1);
+  return exl3i_fin16<CB>(h0, h1);
+}
+
+// The ablation's fragment: the words themselves (the loads stay live, no decode ALU).
+template <int NW>
+static __device__ __forceinline__ v8h exl3i_ablate16(const unsigned (&w)[2][NW]) {
+  union { unsigned u[4]; v8h f; } x;
+  x.u[0] = w[0][0]; x.u[1] = w[1][0]; x.u[2] = w[0][NW - 1]; x.u[3] = w[1][NW - 1];
+  return x.f;
+}
+
+// wdec8's bytes from a v8h of mul1i8 values (the first form: through f32, exl3i_a8_wq).
+static __device__ __forceinline__ void exl3i_wq8(const v8h v, unsigned (&d)[2]) {
+#pragma unroll
+  for (int hw = 0; hw < 2; hw++) {
+    unsigned b = 0;
+#pragma unroll
+    for (int e = 0; e < 4; e++) b |= (unsigned)(exl3i_a8_wq((float)v[4 * hw + e]) & 0xFF) << (8 * e);
+    d[hw] = b;
+  }
 }
 
 template <int BITS, int CB>
@@ -59,14 +203,45 @@ struct RateInt {
     }
   }
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    if constexpr (CB == EXL3I_DEV_CB_MUL1) {
+    if constexpr (EXL3I_ABLATE_DECODE) {
+      return exl3i_ablate16<NW>(w);
+    } else if constexpr (CB == EXL3I_DEV_CB_MUL1) {
       return decode_frag<BITS, NW>(w, shift);
-    } else {
+    } else if constexpr (EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
       union { v8h f; unsigned u[4]; } x;
       x.f = decode_frag<BITS, NW>(w, shift);
 #pragma unroll
       for (int i = 0; i < 4; i++) x.u[i] = exl3i_i8_pair(x.u[i]);
       return x.f;
+    } else {
+      // element order as decode_frag: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
+      union { unsigned u[4]; v8h f; } x;
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        unsigned h[4];
+        exl3i_hash_run<BITS, NW>(w[r], shift[r], h);
+        x.u[r] = exl3i_fin16<CB>(h[0], h[1]);
+        x.u[2 + r] = exl3i_fin16<CB>(h[2], h[3]);
+      }
+      return x.f;
+    }
+  }
+  __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
+    if constexpr (EXL3I_ABLATE_DECODE) {
+      d[0] = w[0][0] ^ w[1][0]; d[1] = w[0][NW - 1] ^ w[1][NW - 1];
+    } else if constexpr (EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
+      exl3i_wq8(decode(w), d);
+    } else {
+      unsigned p[4];
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        unsigned h[4];
+        exl3i_hash_run<BITS, NW>(w[r], shift[r], h);
+        p[r] = exl3i_fin8<CB>(h[0], h[1]);
+        p[2 + r] = exl3i_fin8<CB>(h[2], h[3]);
+      }
+      d[0] = exl3i_pack8(p[0], p[1]);
+      d[1] = exl3i_pack8(p[2], p[3]);
     }
   }
 };
@@ -92,10 +267,16 @@ struct RateFrac {
     }
   }
   __device__ __forceinline__ void run(const unsigned (&w)[NW], int r, unsigned& p01, unsigned& p23) const {
-    const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);   // the 32 ring bits ending at e3
+    unsigned st[4];
+    states(w, r, st);
+    p01 = exl3i_value_pair<CB>(st[0], st[1]);
+    p23 = exl3i_value_pair<CB>(st[2], st[3]);
+  }
+  // The run's four states.
+  __device__ __forceinline__ void states(const unsigned (&w)[NW], int r, unsigned (&st)[4]) const {
+    const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
     [[maybe_unused]] unsigned mid = 0;
     if constexpr (MODE == 2) mid = __builtin_amdgcn_alignbit(__builtin_amdgcn_alignbit(w[0], w[1], shift[r]), lo, 16);
-    unsigned st[4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       if constexpr (MODE == 2)
@@ -104,14 +285,32 @@ struct RateFrac {
         st[i] = __builtin_amdgcn_ubfe(lo, off[r][i], 16);
       if constexpr (MODE == 1) st[i] ^= xr[r][i];
     }
-    p01 = exl3i_value_pair<CB>(st[0], st[1]);
-    p23 = exl3i_value_pair<CB>(st[2], st[3]);
   }
   // element order as exl3r4d's decode_frag: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
+    if constexpr (EXL3I_ABLATE_DECODE) return exl3i_ablate16<NW>(w);
     union { unsigned u[4]; v8h f; } x;
     run(w[0], 0, x.u[0], x.u[2]);
     run(w[1], 1, x.u[1], x.u[3]);
     return x.f;
+  }
+  __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
+    if constexpr (EXL3I_ABLATE_DECODE) {
+      d[0] = w[0][0] ^ w[1][0]; d[1] = w[0][NW - 1] ^ w[1][NW - 1];
+    } else if constexpr (EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
+      exl3i_wq8(decode(w), d);
+    } else {
+      unsigned p[4];
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        unsigned st[4], h[4];
+        states(w[r], r, st);
+        exl3i_hash4(st, h);
+        p[r] = exl3i_fin8<CB>(h[0], h[1]);
+        p[2 + r] = exl3i_fin8<CB>(h[2], h[3]);
+      }
+      d[0] = exl3i_pack8(p[0], p[1]);
+      d[1] = exl3i_pack8(p[2], p[3]);
+    }
   }
 };

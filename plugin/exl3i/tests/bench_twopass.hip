@@ -1,6 +1,6 @@
 // bench_twopass.hip -- the two-pass prefill's timing driver at the board's trunk shapes (Qwen3.8-27B): the exl3i op
 // through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
-//   bench_twopass EXL3I.so [--rate 4] [--reps 20] [--shapes gate_up,down,...] [--m 2048 | --sweep]
+//   bench_twopass EXL3I.so [--rate 4] [--reps 20] [--shapes gate_up,down,...] [--m 2048[,M2...] | --sweep]
 //                          [--modes f16,a8,a8x,phases] [--csv FILE]
 // Modes (each a row of the output):
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
@@ -9,6 +9,8 @@
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
 //           the plugin's sources): actq, wdec8 (the whole weight, one chunk where it fits), gemm
 // Weights are random trellis codes at --rate (codebook mul1i8; every value is a valid code), a and y bf16 (the graph's).
+// The decode a build carries (exl3i_rate.hip.h's EXL3I_I8_CLOSED / EXL3I_BENCH_IQRH / EXL3I_ABLATE_DECODE, set for the
+// plugin and this binary alike) is printed in the header; the #100 comparison (w29) builds one tree per decode.
 // Each timing is the median of --reps launches (events around each, after 3 warm-ups), with the minimum. The summary at
 // M 2048 sums a decoder layer: GDN (gdn_qkv, gdn_z, ssm_out, gate_up, down; the a/b projections are bf16 gemm_nt, not
 // here) and attention (attn_qg, attn_k, attn_v, attn_o, gate_up, down), and the 48 : 16 mean -- compare with the
@@ -130,7 +132,7 @@ static Stat time_it(F&& f, int reps) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass EXL3I.so [--rate 4] [--reps 20] [--shapes a,b] [--m M | --sweep] [--modes f16,a8,a8x,phases] [--csv FILE]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass EXL3I.so [--rate 4] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,phases] [--csv FILE]\n"); return 2; }
     std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "";
     int reps = 20;
     std::vector<int> Ms = { 2048 };
@@ -142,7 +144,16 @@ int main(int argc, char** argv) {
         else if (a == "--shapes") shapes = val();
         else if (a == "--modes") modes = val();
         else if (a == "--csv") csvp = val();
-        else if (a == "--m") Ms = { std::atoi(val().c_str()) };
+        else if (a == "--m") {   // one M or a list: 1,4,16
+            const std::string v = val();
+            Ms.clear();
+            for (size_t p = 0; p <= v.size();) {
+                size_t q = v.find(',', p);
+                if (q == std::string::npos) q = v.size();
+                Ms.push_back(std::atoi(v.substr(p, q - p).c_str()));
+                p = q + 1;
+            }
+        }
         else if (a == "--sweep") Ms = { 16, 32, 64, 128, 256, 384, 511, 512, 768, 1024, 1536, 2048, 3072, 4096 };
         else { std::fprintf(stderr, "unknown %s\n", a.c_str()); return 2; }
     }
@@ -155,6 +166,17 @@ int main(int argc, char** argv) {
     HIPCHECK(hipGetDeviceProperties(&prop, 0));
     std::printf("exl3i %s -- %s; device %s %s; rate K%s mul1i8, a / y bf16, %d reps\n", INFO->version, INFO->description, prop.name,
                 prop.gcnArchName, rate.c_str(), reps);
+#ifndef EXL3I_I8_CLOSED
+#define EXL3I_I8_CLOSED 1
+#endif
+#ifndef EXL3I_BENCH_IQRH
+#define EXL3I_BENCH_IQRH 0
+#endif
+#ifndef EXL3I_ABLATE_DECODE
+#define EXL3I_ABLATE_DECODE 0
+#endif
+    std::printf("decode build: EXL3I_I8_CLOSED %d, EXL3I_BENCH_IQRH %d, EXL3I_ABLATE_DECODE %d\n", EXL3I_I8_CLOSED,
+                EXL3I_BENCH_IQRH, EXL3I_ABLATE_DECODE);
     FILE* csv = csvp.empty() ? nullptr : std::fopen(csvp.c_str(), "w");
     if (csv) std::fprintf(csv, "shape,N,K,M,mode,us_median,us_min,tflops,rc\n");
     std::printf("%-8s %6s %6s %5s  %-7s %10s %10s %7s\n", "shape", "N", "K", "M", "mode", "us_med", "us_min", "TFLOP/s");

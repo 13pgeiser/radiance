@@ -3,7 +3,8 @@
  * real nt.c / rows.c (compiled in, the device launchers stubbed: they record their argument blocks), and the
  * refusals. Sections (each prints a line; the last line is PASS or FAIL with the count):
  *   A  codebook: mul1i8's 65536 values on the int8 grid (q = value / WS exactly, fp16(q WS) = value); the oracle against
- *      rad-exl3-mix's v3/infer/ref/exl3i_ref.c (values, ring order, tile permutation; when built with EXL3I_XREF_C)
+ *      rad-exl3-mix's v3/infer/ref/exl3i_ref.c (values, ring order, tile permutation; when built with EXL3I_XREF_C);
+ *      the device's closed forms (exl3i_rate.hip.h, EXL3I_I8_CLOSED) emulated: int8 index and fp16 bits, every state
  *   B  the int8 plane: the reference (exl3i_ref_i8plane) against radiance's own fragment map (libr4d/r4d_fp8_frag.h
  *      frag_src, when built with it) and the oracle's W_hat, every rate; wdec8 emulated lane by lane (decode_frag's
  *      element map, the lane ^ 16 exchange, the 32-byte store), byte for byte
@@ -99,6 +100,26 @@ static void test_codebook(void) {
         if (q < -127 || q > 127 || exl3i_a8_wq(h2f(v)) != q || h2f(exl3_half_from_double((double)((float)q * ws))) != h2f(v)) ++bad;
     }
     check(bad == 0, "A: mul1i8 values on the int8 grid");
+    {   /* the closed forms, from S = bytesum(state * 0x83DCD12D) as the device's sad sums it */
+        int b8 = 0, b16 = 0;
+        const double m4 = 0.25 + 1.0 / 4096.0;   /* fp16 0x3401 */
+        for (s = 0; s < 65536; ++s) {
+            const uint32_t h = (uint32_t)s * 0x83DCD12Du;
+            const int S = (int)(h & 255) + (int)(h >> 8 & 255) + (int)(h >> 16 & 255) + (int)(h >> 24);
+            const int n = ((S + 3) >> 2) < 1 ? 1 : (S + 3) >> 2;   /* v_pk_lshrrev_b16, v_pk_max_u16 */
+            const double y = h2f(exl3_half_from_double((1024.0 + S) * m4 + 768.0));   /* one fp16 FMA */
+            double q = y - 1152.0;
+            uint16_t v;
+            if (q < -127.0) q = -127.0;
+            v = exl3_half_from_double(q * (double)ws);
+            if (S <= 510) v |= 0x8000;
+            b8 += (int)(int8_t)(uint8_t)(n ^ 0x80) != exl3i_ref_q8((uint32_t)s);
+            b16 += v != exl3i_codebook_value((uint32_t)s, EXL3I_CB_MUL1I8);
+        }
+        check(b8 == 0, "A: mul1i8's int8 closed form = the oracle's index, every state");
+        check(b16 == 0, "A: mul1i8's fp16 closed form = the oracle's bits (with -0), every state");
+        printf("A closed forms: int8 %d, fp16 %d of 65536 states differ\n", b8, b16);
+    }
 #ifdef EXL3I_HAVE_XREF
     {
         int xb = 0, m, i, t;
