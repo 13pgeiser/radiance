@@ -912,6 +912,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(m.vcal.begin(ctx, g, attn_layers, kv_first));
             RAD_ARCH_TRY(m.pcal.begin(ctx, g, attn_layers, kv_first));
         }
+        /* --qsa-bkey-dtype: int8 block keys for every QSA layer and the MTP head (one group). */
+        if (ctx->qsa_bkey_dtype != 0 && ctx->qsa_bkey_dtype != RAD_I8) {
+            fprintf(stderr, "radiance: QSA block keys at dtype %d; the indexer stores bf16 or "
+                            "i8\n", (int)ctx->qsa_bkey_dtype);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.qsacfg.bkey_i8 = ctx->qsa_bkey_dtype == RAD_I8;
         /* The op parameter must use the spelling the rows band on, which is rad_dtype_name's. */
         g.kv_dtype = m.kv_dt[last_q];
 
@@ -2024,6 +2031,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* --kv-recipe: declare() takes each attention layer's layout from it, among those above,
      * and its rotation (RAD_KVQ_ROTATED, on any of them: AttnGatedFP8::rotate). */
     out->kv_recipe_ok = 1;
+    /* --qsa-bkey-dtype i8: libr4d's qsa_block_key and qsa_score take `key_dtype` i8 at the
+     * indexer's geometry (n a multiple of 32 to 256). */
+    out->qsa_bkey_i8_ok = 1;
     /* The gated residual applies a control vector after every block's write (HcProject). */
     out->control_vector_ok = 1;
     /* Chained launches pay with the MTP drafter: the speculative step's small kernels wait on the

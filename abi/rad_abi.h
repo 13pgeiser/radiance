@@ -51,8 +51,12 @@ extern "C" {
  * 46: V predicted from the same layer's K (--kv-recipe `vpred`): a kv_recipe entry's fourth
  * meaning, RAD_KVQ_VPRED, RadBuildCtx gained kv_vpred, RadKvVPred (rad_builder.h) is new, and with
  * it the op `kv_vpred` and attn_paged's kv_dtype k4h_v4_pk / k4h_v2h_pk (docs/OPS.md). A plugin
- * built at 45 would read a vpred layer's entry as a layout it does not know and refuse it. */
-#define RAD_ABI_VERSION 46u
+ * built at 45 would read a vpred layer's entry as a layout it does not know and refuse it.
+ *
+ * 47: the QSA indexer's block keys in int8 (--qsa-bkey-dtype i8): RadBuildCtx gained
+ * qsa_bkey_dtype and RadArchProbe qsa_bkey_i8_ok (rad_builder.h). A plugin built at 46 would keep
+ * bf16 block keys under a flag that promised half their memory. */
+#define RAD_ABI_VERSION 47u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
