@@ -5,6 +5,9 @@
 #
 # DEVICE ONLY (exl3r4d's rules: a device build targeting gfx1201). The kernel is exl3r4d's (../exl3r4d: its common
 # device header and argument block) with the decode a rate policy; the two codebooks compile as two translation units.
+# The A8 path (exl3i_a8.h: mul1i8 with an int8 activation mode, from 512 rows) is two more: its producer passes
+# (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile carried as
+# exl3i_8a8.hip.h), apart because the two device libraries share helper names.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(exl3i LANGUAGES C CXX)
@@ -35,6 +38,35 @@ endif()
 add_test(NAME exl3i_plan_test COMMAND exl3i_plan_test)
 set_tests_properties(exl3i_plan_test PROPERTIES LABELS "host")
 
+# The two-pass prefill's host test (tests/exl3i_twopass_host_test.c): the planes' layout, the passes' lane arithmetic, the
+# arena, nt.c / rows.c's dispatch with the device launchers stubbed. No device. With libr4d in the tree it also checks
+# the int8 plane against radiance's own r4d_fp8_frag.h; EXL3I_XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c adds the
+# quantizer side's oracle as a cross-check.
+set(EXL3I_XREF_C "" CACHE FILEPATH "rad-exl3-mix's v3/infer/ref/exl3i_ref.c, for the host test's oracle cross-check")
+set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c nt.c rows.c ${EXL3I_COMMON}/exl3i_decode.c
+    ${EXL3I_COMMON}/exl3_decode.c)
+set(EXL3I_TP_DEFS "")
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../libr4d/r4d_fp8_frag.h)
+  list(APPEND EXL3I_TP_SRC tests/exl3i_twopass_frag.cpp)
+else()
+  list(APPEND EXL3I_TP_DEFS EXL3I_NO_LIBR4D)
+endif()
+if(EXL3I_XREF_C AND EXISTS "${EXL3I_XREF_C}")
+  list(APPEND EXL3I_TP_SRC tests/exl3i_twopass_xref.c)
+  list(APPEND EXL3I_TP_DEFS EXL3I_HAVE_XREF)
+  set_source_files_properties(tests/exl3i_twopass_xref.c PROPERTIES COMPILE_DEFINITIONS "EXL3I_XREF_C=\"${EXL3I_XREF_C}\"")
+endif()
+add_executable(exl3i_twopass_host_test ${EXL3I_TP_SRC})
+target_include_directories(exl3i_twopass_host_test PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(exl3i_twopass_host_test PRIVATE ${EXL3I_TP_DEFS})
+target_compile_options(exl3i_twopass_host_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-ffp-contract=off>)
+target_link_libraries(exl3i_twopass_host_test radiance::abi)
+if(EXL3I_LIBM)
+  target_link_libraries(exl3i_twopass_host_test ${EXL3I_LIBM})
+endif()
+add_test(NAME exl3i_twopass_host_test COMMAND exl3i_twopass_host_test)
+set_tests_properties(exl3i_twopass_host_test PROPERTIES LABELS "host")
+
 set(EXL3I_HIP OFF)
 if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
   rad_plugin_gpu_targets(EXL3I_TARGETS "^gfx1201$")
@@ -56,7 +88,7 @@ if(EXL3I_HIP)
   endif()
   rad_add_plugin(exl3i kernels
     SOURCES rows.c nt.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-    HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip
+    HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})
   set_target_properties(exl3i PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -96,4 +128,26 @@ if(EXL3I_HIP)
   endif()
   add_test(NAME exl3i_gpu_test COMMAND exl3i_gpu_test $<TARGET_FILE:exl3i>)
   set_tests_properties(exl3i_gpu_test PROPERTIES LABELS "gpu")
+
+  # The two-pass prefill's device test (tests/test_twopass.hip): both rows through the ABI, the scratch's planes against
+  # the C reference byte for byte, the selftest matrix. And its timing driver (tests/bench_twopass.hip; not a test).
+  add_executable(test_twopass tests/test_twopass.hip tests/exl3i_twopass_ref.c ${EXL3I_COMMON}/exl3i_decode.c
+                 ${EXL3I_COMMON}/exl3_decode.c)
+  set_source_files_properties(tests/test_twopass.hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(tests/exl3i_twopass_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  target_include_directories(test_twopass PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
+  add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip)
+  set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(bench_twopass PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
+  foreach(t test_twopass bench_twopass)
+    target_link_libraries(${t} radiance::abi)
+    if(EXL3I_DL)
+      target_link_libraries(${t} ${EXL3I_DL})
+    endif()
+    if(EXL3I_LIBM)
+      target_link_libraries(${t} ${EXL3I_LIBM})
+    endif()
+  endforeach()
+  add_test(NAME test_twopass COMMAND test_twopass $<TARGET_FILE:exl3i>)
+  set_tests_properties(test_twopass PROPERTIES LABELS "gpu")
 endif()
