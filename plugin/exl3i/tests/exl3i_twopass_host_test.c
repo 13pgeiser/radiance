@@ -341,6 +341,16 @@ static void test_a8_math(void) {
             }
         snprintf(msg, sizeof msg, "E: the A8 reference near x . W^T (%s): rel rms %.3g", st ? "stacked" : "plain", sqrt(se / sr));
         check(sqrt(se / sr) < 2e-2, msg);
+        {   /* the device-arithmetic emulation (f32 y) against the exact fold of the same operands */
+            float* yd = (float*)malloc((size_t)(M * N) * sizeof(float));
+            double de = 0, dr = 0;
+            exl3i_ref_a8_gemm_dev(aq, sa, w8, w.svh, st ? 2 : 1, M, N, K, 1, yd, N);
+            for (i = 0; i < M * N; ++i) { de += ((double)yd[i] - y[i]) * ((double)yd[i] - y[i]); dr += y[i] * y[i]; }
+            snprintf(msg, sizeof msg, "E: the device-arithmetic emulation near the exact fold (%s): rel rms %.3g",
+                     st ? "stacked" : "plain", sqrt(de / dr));
+            check(sqrt(de / dr) < 2e-3, msg);
+            free(yd);
+        }
         printf("E A8 arithmetic (%s, [%lld x %lld] K4, M %lld): rel rms err vs x . W^T %.4f (int8 g128 activations)\n",
                st ? "stacked gate_up" : "plain", (long long)N, (long long)K, (long long)M, sqrt(se / sr));
         free(W); free(x); free(aq); free(sa); free(w8); free(y); free_w(&w);

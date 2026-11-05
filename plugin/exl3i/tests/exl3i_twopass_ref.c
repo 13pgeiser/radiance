@@ -145,3 +145,60 @@ void exl3i_ref_a8_gemm(const int8_t* aq, const float* sa, const int8_t* w8, cons
         }
     free(wr);
 }
+
+void exl3i_ref_a8_gemm_dev(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
+                           int64_t N, int64_t K, int y_dt, void* y, int64_t y_pitch) {
+    const int64_t nkb = K / 128;
+    const float B = 12582912.0f, C = EXL3I_A8_WS * 0.08838834764831845f;   /* exl3i_a8_gemm's p.C, an f32 product */
+    int8_t* wr = (int8_t*)malloc((size_t)(N * K));
+    float z[128];
+    int64_t n, k, m, nb, kb;
+    for (n = 0; n < N; ++n)
+        for (k = 0; k < K; ++k) wr[n * K + k] = w8[exl3i_i8plane_off(n, k, K)];
+    for (m = 0; m < M; ++m)
+        for (nb = 0; nb < N / 128; ++nb) {
+            const int mat = mats == 2 && nb * 128 >= N / 2;
+            const int8_t* a = aq + ((int64_t)mat * M + m) * K;
+            const float* s = sa + ((int64_t)mat * M + m) * nkb;
+            int i, b, t;
+            for (i = 0; i < 128; ++i) {   /* the K loop: raw, the fold, the bias flushes */
+                const int8_t* w = wr + (nb * 128 + i) * K;
+                float out = 0.0f, corr = 0.0f;
+                for (kb = 0; kb < nkb; ++kb) {
+                    long dot = 0;
+                    for (k = kb * 128; k < kb * 128 + 128; ++k) dot += (long)a[k] * w[k];
+                    if (kb % 8 == 0 && kb) {
+                        out = fmaf(-B, corr, out);
+                        corr = 0.0f;
+                    }
+                    corr += s[kb];
+                    out = fmaf((float)(12582912L + dot), s[kb], out);
+                }
+                z[i] = fmaf(-B, corr, out);
+            }
+            /* bits 0-2 (a lane's eight slots), 3 (lane ^ 16), 4 (a wave's two tiles): butterflies, low + high, low - high */
+            for (b = 1; b < 32; b <<= 1)
+                for (i = 0; i < 128; ++i)
+                    if (!(i & b)) {
+                        const float lo = z[i], hi = z[i | b];
+                        z[i] = lo + hi;
+                        z[i | b] = lo - hi;
+                    }
+            /* bits 5-6: output wave ww sums the four waves' values in wave order, signed by popcount(ww & w2) */
+            for (i = 0; i < 128; ++i) {
+                const int ww = i >> 5, r0 = i & 31;
+                const int64_t n_ = nb * 128 + i;
+                float r = 0.0f, o;
+                for (t = 0; t < 4; ++t) r = fmaf((__builtin_popcount(ww & t) & 1) ? -1.0f : 1.0f, z[32 * t + r0], r);
+                o = (r * C) * exl3_half_to_float(svh[n_]);
+                if (y_dt == 1) memcpy((char*)y + (m * y_pitch + n_) * 4, &o, 4);
+                else {
+                    uint16_t h;
+                    if (y_dt == 2) h = exl3_half_from_double((double)o);
+                    else { uint32_t u; memcpy(&u, &o, 4); h = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }
+                    memcpy((char*)y + (m * y_pitch + n_) * 2, &h, 2);
+                }
+            }
+        }
+    free(wr);
+}
