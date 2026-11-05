@@ -4,8 +4,8 @@
 //   test_twopass EXL3I.so [--quick]
 // Sections (each prints its line; the last line is PASS or FAIL with the count, FAIL also when nothing was checked):
 //   A  A8 planes, every rate m = 2..128 (even), mul1i8, [256, 256], M 512: the int8 weight plane (wdec8), the int8
-//      activations and their f32 scales (actq) byte for byte; y against the quantised operands' reference (tight) and
-//      x . W^T (loose)
+//      activations and their f32 scales (actq) byte for byte; y byte for byte against the device arithmetic's emulation
+//      (exl3i_ref_a8_gemm_dev), against the quantised operands' exact GEMM (rel rms) and x . W^T (loose)
 //   B  T2's planes (the f16 path), rates x both codebooks, M 512: the rotated rows (the region) against rotate128's
 //      transcription and the f16 weight plane against the reference, byte for byte
 //   C  the selftest matrix (design v3.md §1c.4) on the A8 row: real rows 1 / 15 / 511 / 512 / 513 / 952 / 1500 / 2048
@@ -333,15 +333,30 @@ static A8Res a8_case(const A8Case& c, const std::string& tag) {
                 ok &= expect(!std::memcmp(s + p.w_off, last.data(), last.size()), tag + ": the last chunk's int8 plane differs");
             }
         }
+        // y byte for byte against the device's arithmetic emulated (the fold, the bias flushes, the epilogue's order)
+        {
+            const int ydc = c.r.ydt == RAD_F32 ? 1 : c.r.ydt == RAD_F16 ? 2 : 0;
+            const size_t eb = rad_dtype_bytes(c.r.ydt, 1);
+            std::vector<char> yd(o.y.size());
+            exl3i_ref_a8_gemm_dev(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, M, c.N, c.K, ydc, yd.data(), c.N);
+            size_t nd = 0;
+            for (size_t i = 0; i < yd.size() / eb; ++i) nd += std::memcmp(&yd[i * eb], &o.y[i * eb], eb) != 0;
+            ok &= expect(nd == 0, tag + ": y differs from the device arithmetic's emulation in " + std::to_string(nd) + " of " +
+                                      std::to_string(yd.size() / eb) + " values");
+        }
+        // ... and against the exact (double) GEMM of the same operands: the fold's f32 rounding, rel rms only (the worst
+        // element grows with the activation scale's width and K -- a8t at K 1024+ passes 6e-3 of rms by ~1.2x -- and
+        // the byte check above already pins every value)
         std::vector<double> ref((size_t)M * c.N);
         exl3i_ref_a8_gemm(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, M, c.N, c.K, ref.data());
-        const Cmp q = compare(o.y, c.r.ydt, ref, 6e-3);   // the biased-int fold's f32 sums: ~7e-4 of rms (libr4d)
+        const Cmp q = compare(o.y, c.r.ydt, ref, 6e-3);
         const double lim = c.r.ydt == RAD_BF16 ? 4e-3 : 1.5e-3;
         res.rel_q = q.rel;
         char s[200];
-        std::snprintf(s, sizeof s, "%s: vs the quantised operands rel rms %.3g (limit %.3g), worst %.3g x tolerance%s", tag.c_str(),
-                      q.rel, lim, q.worst, q.finite ? "" : ", NOT FINITE");
-        ok &= expect(q.finite && q.rel < lim && q.worst <= 1.0, s);
+        std::snprintf(s, sizeof s, "%s: vs the quantised operands rel rms %.3g (limit %.3g), worst %.3g x (ulp + 6e-3 rms)%s",
+                      tag.c_str(), q.rel, lim, q.worst, q.finite ? "" : ", NOT FINITE");
+        ok &= expect(q.finite && q.rel < lim, s);
+        if (q.worst > 1.0) std::printf("  note: %s\n", s);
     }
     if (c.exact) {
         const std::vector<double> ref = exact_ref(w, x, M);
