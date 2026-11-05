@@ -1684,6 +1684,60 @@ window per rank.
 
 Restoring a 200K-token turn costs a copy over PCIe; recomputing it costs minutes.
 
+**Window residency, for a model that does not read all of its history.** The tiers above move a
+conversation that has *finished*. A sparse-attention model needs something else: while a turn is
+running, its attention reads a selected part of the history (QSA reads the best 512 blocks plus the
+tail, `docs/QSA.md`), so most of its cache is VRAM nothing touches. A KV group declares that reach
+(`RadKVGroupDecl::residency_window`, set by `arch/common/rad_qsa.h` on the attention group and never
+on the block-key group, which the scorer reads whole), and `--kv-residency-mib N` opens a host-mapped
+store (the card reads it; a host without SVM refuses the flag, and the scratch pages the pager
+needs are reserved out of the KV budget and logged at startup) for the blocks the reach does not
+cover: one block a slot, up to N MiB over every residency group's store. A demoted block's
+copy lands in its slot, then its pool block goes back to the free list -- that is the VRAM the
+window saves -- and its table entry becomes a cold entry naming the slot (`-2 - slot`, spec §7.3).
+The sequence's context is the same table; only where one entry's bytes live has changed.
+
+```sh
+radiance --model flashnext.rad --kv-residency-mib 2048 --kv-residency-sink-tokens 512
+```
+
+- `--kv-residency-mib N` (default 0, off): the store's size. Off is what a server with the VRAM
+  should do; on, blocks between the sink region and the tail leave the card.
+- `--kv-residency-sink-tokens N` (default 512): how much of the *start* of a conversation stays
+  resident. A sparse selection is not positional, so a positional window is the wrong shape, but
+  the first blocks are the attention sinks every step scores: demoting them would promote them
+  again every step.
+- A sweep skips a block another live sequence also holds (a forked child, or two requests that hit
+  the same cached prefix) and the last (partial) block an append writes into; `/stats`
+  `kv_residency.skipped` counts those. A block the prefix cache shares with one sequence moves,
+  and the cache entry follows it into the store; a conversation waiting for its next turn (held by
+  the cache alone) leaves the card whole, with whatever of the sweep's budget the running
+  sequences left.
+- A store slot holds one block of one group, and each residency group has its own store of slots
+  its block's size (every rank's, under `--tp`); `--kv-residency-mib` is split so every group's
+  store holds the same tokens. The startup line `kv residency: store ...` names the blocks the
+  stores hold and each group's slots, block and layers' fragments.
+- Exclusive with `--kv-resident` (KV streaming answers the same question host-first); the server
+  refuses both together.
+
+**Status.** Live. With the store open the engine installs the scheduler's mover: after every
+committed step a sweep of at most 32 MiB a rank (1 024 blocks on Flash-Next at `--tp 2`) leaves the
+pool for the store, from the sequences done prefilling and then from conversations only the prefix
+cache holds; a prefill row (and every row of a step that may be dense) promotes its sequence's cold
+blocks first; and `qsa_page` pages a cold block a decode row's selection names into a scratch page
+between the selection and the attention, the MTP head's draft rows included. Startup says
+`kv residency: window enforced`.
+`/stats` `kv_residency.freed_bytes` is the VRAM given back; `paged_in` is how many cold entries the
+pager rewrote (summed over QSA layers and decode rows, from a counter on the card, rank 0), and is
+the number that tells you the window is doing something; `paged_hits` is how many of those the
+pager's page cache served from a scratch page still holding the block, with no copy over the link
+(`RADIANCE_QSA_PAGE_CACHE=0` turns the cache off for an A/B). A model that declares no window warns that
+the flag does nothing and moves nothing. Under tensor parallelism every rank moves its own shard.
+On two R9700 at `--tp 2` (Flash-Next, fp8 cache) the output with residency on is byte-identical to
+residency off, MTP included, and single-sequence decode costs 3-15 %. The design, the measurements
+and the limits are in [WINDOW-RESIDENCY.md](WINDOW-RESIDENCY.md); how to measure it in
+`docs/qsa-residency-bench.md`.
+
 On a hybrid model the recurrent state matters as much as the attention blocks: restoring the blocks
 alone re-runs every linear layer over the whole transcript, which hit-rate counters still report as a
 hit. Snapshots never take VRAM: each is copied to host memory after the step that produced it and
@@ -2110,6 +2164,8 @@ by 0.002-0.003 nats.
 |---|---|---|
 | `--prefix-cache-mib N` | 0 (off) | copy finished conversations' KV to host memory, up to N MiB (§4.8) |
 | `--prefix-cache-ttl S` | 3600 | seconds an unused conversation is kept, in VRAM or host memory; `0` never expires |
+| `--kv-residency-mib N` | 0 (off) | pinned host store for the KV blocks a sparse consumer's window does not cover (§4.8, spec §7.3) |
+| `--kv-residency-sink-tokens N` | 512 | tokens at the start of a conversation kept resident when `--kv-residency-mib` is on |
 
 **Placement and state**
 

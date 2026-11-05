@@ -68,6 +68,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
         const int64_t w = kv->state_index_width((int32_t)i);
         if (w > 0) kvgeom_.g[i].sidx_width = w;
+        kvgeom_.g[i].scratch_pitch = kv->scratch_pitch((int32_t)i);
     }
     has_linear_state_ = false;
     for (const auto& g : kvgeom_.g) if (!g.paged) has_linear_state_ = true;
@@ -1665,8 +1666,113 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 }
 
 /* ------------------------------------------------------------------ the step */
+/* ------------------------------------------------------------------ window residency */
+void Scheduler::set_residency_mover(ResidencyMover m, int64_t sweep_blocks) {
+    std::lock_guard<std::mutex> lk(mu_);
+    res_mover_ = std::move(m);
+    res_sweep_blocks_ = sweep_blocks;
+}
+
+/* The mover takes one group per call (TierExec::issue_moves), so the list is cut at group changes.
+ * A failed batch is an error to report, not a state to repair: the manager already encoded the
+ * entries, so the moves it named must still be accounted as in flight. */
+int Scheduler::res_issue(bool to_host) {
+    int rc = RAD_OK;
+    for (size_t a = 0; a < res_moves_.size(); ) {
+        size_t z = a;
+        while (z < res_moves_.size() && res_moves_[z].group == res_moves_[a].group) ++z;
+        const std::vector<BlockMove> part(res_moves_.begin() + (std::ptrdiff_t)a,
+                                          res_moves_.begin() + (std::ptrdiff_t)z);
+        const int st = res_mover_.move(part, to_host);
+        if (st < 0) {
+            RAD_ERR("kv residency: %s of %zu block(s) failed: %s", to_host ? "demote" : "promote",
+                    part.size(), rad_strerror(st));
+            if (rc == RAD_OK) rc = st;
+        }
+        a = z;
+    }
+    if (!res_moves_.empty()) res_inflight_ = true;
+    res_moves_.clear();
+    return rc;
+}
+
+/* Whether a step may read its decode rows' tables densely. A QSA consumer (arch/common/rad_qsa.h,
+ * rad_block_attn_gated_fp8.h) takes the dense attention for the whole step only while
+ * `max_ctx_len + max_q_len <= qsa_exact_to = budget + ratio - 1`, with the budget its declared
+ * window and the ratio its block: past that every row, decode and prefill, reads its selection
+ * (`sel`), never the table. The batch's reach is at least any entry's ctx_len + n_tokens
+ * (max_ctx_len is a rounded-up maximum), so an entry past `window + block - 1` makes the step
+ * sparse for every group with a window. The same bound already holds the decode step's verify
+ * rows (T != n_seq) on the pager: a window below the consumer's dense reach would break both. */
+bool Scheduler::res_dense_rows(const StepPlan& p) const {
+    int64_t reach = 0;
+    for (const StepEntry& e : p.e) reach = std::max<int64_t>(reach, (int64_t)e.ctx_len + e.n_tokens);
+    for (int32_t g = 0; g < kv_->n_groups(); ++g) {
+        const int64_t win = kv_->residency_window(g), bt = kv_->block_tokens(g);
+        if (win > 0 && bt > 0 && reach <= win + bt - 1) return true;
+    }
+    return false;
+}
+
+void Scheduler::res_reap() {
+    if (!res_inflight_ || !res_mover_.landed || !res_mover_.landed()) return;
+    kv_->residency_demote_landed();
+    kv_->residency_complete();
+    res_inflight_ = false;
+}
+
+void Scheduler::res_sweep() {
+    if (!res_mover_.move || res_sweep_blocks_ <= 0) return;
+    /* One sweep in flight at a time. Landing is a poll of the newest transfer, so a sweep issued
+     * every step would keep that transfer always pending and the blocks of every earlier one held:
+     * on the card the store filled while not one byte of VRAM came back. Waiting for the last batch
+     * to be reaped (at the start of a step) bounds what is held to one batch, at half the rate. */
+    if (res_inflight_) return;
+    int64_t left = res_sweep_blocks_;
+    const int32_t ng = kv_->n_groups();
+    for (int32_t slot : running_) {
+        if (left <= 0) break;
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running || s.req->state != ReqState::Running) continue;
+        /* A sequence still prefilling is promoted whole by its next chunk (res_dense_rows: a
+         * prefill row cannot page), so demoting it now would only move its middle twice. One
+         * whose last chunk was this step waits one step too: the drafter's history pass over that
+         * chunk follows this commit, and it pages only the rows the scratch holds
+         * (serial_batch). */
+        if (s.req->n_computed + 1 < s.seq_len()) continue;
+        bool chunk = false;
+        for (const StepEntry& e : plan_.e) chunk |= e.is_prefill && e.seq == s.req->id;
+        if (chunk) continue;
+        /* No skip for a step issued ahead or a drafter's rows: they read the device table staged
+         * when they were built, whose pool ids stay valid. A demoted block is freed only once its
+         * copy has landed, the copy waits on the compute stream as it stood at the sweep, and a new
+         * owner writes the block only in a later step on that same in-order stream, after every
+         * earlier reader. The next build uploads the changed entries, and the pager serves them.
+         * Skipping such sequences, as the first version did, swept nothing at all under step-ahead
+         * issue and MTP, which hold every decoding sequence on every step. */
+        for (int32_t g = 0; g < ng && left > 0; ++g) {
+            const int64_t win = kv_->residency_window(g), bt = kv_->block_tokens(g);
+            if (win <= 0 || bt <= 0) continue;
+            /* Whole blocks, rounded up: a partly covered block is still read. */
+            const int64_t head = (cfg_.residency_sink_tokens + bt - 1) / bt;
+            const int64_t tail = (win + bt - 1) / bt;
+            const size_t before = res_moves_.size();
+            const int st = kv_->residency_demote(s.req->id, g, head, tail, left, &res_moves_);
+            if (st < 0) RAD_WARN("kv residency: sweep of request %llu: %s",
+                                 (unsigned long long)s.req->id, rad_strerror(st));
+            left -= (int64_t)(res_moves_.size() - before);
+        }
+    }
+    /* Then what only the prefix cache holds: a conversation waiting for its next turn, whose
+     * blocks nothing reads until that turn's prefill promotes them. Running sequences first,
+     * since a decode step pays their paging; the cache takes what of the budget they left. */
+    if (left > 0) (void)kv_->residency_demote_cached(left, &res_moves_);
+    if (!res_moves_.empty()) (void)res_issue(/*to_host=*/true);
+}
+
 const RadBatch* Scheduler::step() {
     std::lock_guard<std::mutex> lk(mu_);
+    res_reap();
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
 
@@ -2267,8 +2373,58 @@ const RadBatch* Scheduler::step() {
         lost_restore = true;
     }
 
+    /* A cold entry is a store slot, not a block: whatever reads a table densely must find it
+     * promoted first, and the compute stream waits on the copy (the mover). Which rows that is
+     * (res_dense_rows): a dense step's every sequence; in a sparse step only the prefill rows,
+     * which the pager cannot serve -- its scratch is per decode row (KVManager::scratch_rows), so
+     * a sparse step's decode rows keep their cold entries and page what they select, as in a
+     * decode step. A pool too full to take them all abandons the step like a failed staging, and
+     * the next one asks again once the sweep or a finish has freed room. */
+    bool promote_failed = false;
+    if (res_mover_.move && plan_.phase != RAD_PHASE_DECODE) {
+        uint64_t full_seq = 0;
+        bool full = false;
+        const bool all = res_dense_rows(plan_);
+        for (const StepEntry& e : plan_.e) {
+            if (!all && !e.is_prefill) continue;
+            int st = kv_->residency_promote_all(e.seq, &res_moves_);
+            /* Room first from the prefix cache, as growth takes it (bounded the same way). */
+            for (int round = 0; st == RAD_E_FULL && round < kEvictRounds && pc_ &&
+                                cfg_.prefix_cache && pc_->evict(kEvictBlocks) > 0; ++round)
+                st = kv_->residency_promote_all(e.seq, &res_moves_);
+            if (st == RAD_E_FULL && !full) { full = true; full_seq = e.seq; }
+            if (st < 0) {
+                RAD_WARN("kv residency: request %llu could not be made dense: %s",
+                         (unsigned long long)e.seq, rad_strerror(st));
+                promote_failed = true;
+            }
+        }
+        if (res_issue(/*to_host=*/false) < 0) promote_failed = true;
+        /* Still full: the sequence that could not be promoted gives its blocks up, by recompute.
+         * Without this a pool that stays full replans the same dense step forever -- the sweep
+         * that would free room runs only after a committed step, and an abandoned one commits
+         * nothing. It must be that sequence and not the
+         * back of the running set: the back is usually the prompt that made the step mixed, which
+         * would be readmitted at once into the same failing step while the cold sequence never
+         * decodes. Recompute is dear for a long context, but such a sequence cannot run densely
+         * in this pool at all; re-prefilled, it holds no cold entry. */
+        if (full) {
+            for (size_t i = 0; i < running_.size(); ++i) {
+                const SchedReq& r = *reqs_[(size_t)running_[i]];
+                if (r.req && r.req->id == full_seq) {
+                    /* preempt_back takes the back; move this one there, the rest keep order. */
+                    std::rotate(running_.begin() + (std::ptrdiff_t)i,
+                                running_.begin() + (std::ptrdiff_t)i + 1, running_.end());
+                    preempt_back();
+                    break;
+                }
+            }
+        }
+    }
+
     step_start_ = std::chrono::steady_clock::now();
-    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_);
+    const RadBatch* b = (lost_restore || promote_failed) ? nullptr
+                                                          : builder_.build(plan_, *kv_, step_);
     if (!b) {
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
          * advance: the next step re-schedules the same chunks on the KV already allocated. The
@@ -2787,6 +2943,16 @@ int Scheduler::commit(StepResult& res) {
      * issued before this step's readback, and the engine waits for the drafter's passes behind it
      * before issuing anything that could reuse what is released here. */
     sweep_deferred();
+    /* After the release above, so a block it returned is not the sweep's to see. After every step,
+     * not only decode ones: while prompts are being prefilled almost every step is mixed, and a
+     * sweep after decode steps alone left the decoding conversations' middles in VRAM for as long
+     * as any prompt was arriving (res_sweep skips the sequences that are still prefilling). */
+    /* Reap first: under step-ahead issue the engine calls step_next() and rarely step(), so a
+     * reap at step() alone left the first batch held for the whole decode -- on the card, one
+     * sweep went out, never landed in the scheduler's view, and VRAM never came back. The poll is
+     * a query of one event a rank; it never waits. */
+    res_reap();
+    res_sweep();
     res.n_prefill_done = (int)last_prefill_ids_.size();
     res.n_finished     = step_finished_;
     return RAD_OK;
@@ -3069,6 +3235,20 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
         serial_plan_.n_tok += e.n_tokens;
     }
     if (serial_plan_.e.empty()) return nullptr;
+    /* Every row is a decode row (phase DECODE), and the pager pages only [0, n_tok_decode)
+     * (rad_qsa.h): left 0, the head's attention would read a cold block's entry as absent and
+     * acceptance would collapse under window residency. Bounded to whole entries within the
+     * scratch rows (KVManager::scratch_rows), which a pager row indexes.
+     * shortcut: a history pass longer than the scratch rows (after a prefill chunk) pages only
+     * the entries that fit; drafts only, never a token, and no sweep runs before it. Upgrade by sizing scratch for the history pass if that case matters. */
+    {
+        const int64_t cap = cfg_.max_seqs * (1 + (cfg_.n_spec > 0 ? (int64_t)cfg_.n_spec : 0));
+        for (const StepEntry& e : serial_plan_.e) {
+            if (serial_plan_.n_tok_decode + e.n_tokens > cap) break;
+            serial_plan_.n_tok_decode += e.n_tokens;
+            ++serial_plan_.n_seq_decode;
+        }
+    }
 
     /* RADIANCE_DEBUG_STAGE: splits a draft pass's host staging into the plan loop above and
      * `builder_.build`, reporting the average of each. Both are small next to issuing the pass
@@ -3473,6 +3653,17 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_released = pc_->released();
                m.prefix_ckpt_released = pc_->ckpt_released();
                m.prefix_held_tokens = pc_->held_tokens(); }
+    if (kv_) {
+        const IKVManager::Residency r = kv_->residency();
+        m.res_demoted = r.demoted;   m.res_promoted = r.promoted;
+        m.res_skipped = r.skipped;   m.res_misses   = r.misses;
+        m.res_host_bytes = r.host_bytes; m.res_cap_bytes = r.cap_bytes;
+        m.res_freed_bytes = r.freed_bytes;
+        m.res_link_bytes = r.link_bytes; m.res_scratch_bytes = r.scratch_bytes;
+        m.res_paged_in = r.paged_in;
+        m.res_paged_hits = r.paged_hits;
+        m.res_seqs = kv_->residency_seqs();
+    }
     m.attn_hit_rate = m.prompt_tokens
         ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;
     m.linear_hit_rate = m.prompt_tokens

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <set>
 #include <string>
 
 #include <unistd.h>
@@ -5084,6 +5085,495 @@ TEST(a_sequence_back_in_a_row_it_left_is_restaged_whole) {
     bb.fini();
 }
 
+/* The pager reads its operands from the batch (RadKVGroupBatch::residency_*), and a stale or unset
+ * one would have it copy from the wrong slot or into a page another row owns. They must be filled
+ * every build -- the staging is re-carved each step -- for the group that has a window, and stay
+ * zero for the one that has not, because a non-null store is also what makes the core issue the
+ * pager op at all. */
+TEST(a_residency_group_s_batch_carries_the_store_its_layer_offsets_and_scratch_pages) {
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 3;                 /* rows = max_seqs x (1 + n_spec), copied into the builder */
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    const int64_t pitch = 5, rows = f.cfg.max_seqs * (1 + f.cfg.n_spec);
+    static const int64_t off[] = { -1, 4096, 6144 };
+    std::vector<int32_t> scratch((size_t)(rows * pitch));
+    for (size_t i = 0; i < scratch.size(); ++i) scratch[i] = (int32_t)(100 + i);
+    f.kv.pager_group = 0;
+    f.kv.pager_pitch = pitch;
+    f.kv.pager_view.store = reinterpret_cast<void*>(uintptr_t(0x7f0000000000));
+    f.kv.pager_view.slot_bytes = 8192;
+    f.kv.pager_view.layer_off = off;
+    f.kv.pager_view.scratch = scratch.data();
+    int64_t counter = 0;
+    f.kv.pager_view.paged = &counter;
+
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    for (size_t i = 0; i < kvg.g.size(); ++i) {
+        const int64_t w = f.kv.state_index_width((int32_t)i);
+        if (w > 0) kvg.g[i].sidx_width = w;
+        kvg.g[i].scratch_pitch = f.kv.scratch_pitch((int32_t)i);
+    }
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog });
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 32));
+    StepPlan p;
+    for (int round = 0; round < 2; ++round) {      /* the second build re-carves the staging */
+        p.reset();
+        StepEntry e;
+        e.seq = 1;
+        e.card = 0;
+        e.n_tokens = 1;
+        e.ctx_len = 31;
+        p.e.push_back(e);
+        p.n_tok = 1;
+        const RadBatch* b = bb.build(p, f.kv, round);
+        CHECK(b != nullptr);
+        if (!b) break;
+        const RadKVGroupBatch& g = b->kv[0];
+        CHECK(g.residency_store == f.kv.pager_view.store);
+        CHECK_EQ(g.residency_slot_bytes, (int64_t)8192);
+        CHECK(g.residency_layer_off == off);
+        /* The pager's counter rides in the batch, for the group that has the pager and no other. */
+        CHECK(g.residency_paged == &counter);
+        CHECK_EQ(g.residency_scratch_pitch, pitch);
+        CHECK(g.residency_scratch != nullptr);
+        if (!g.residency_scratch) break;
+        for (int64_t i = 0; i < rows * pitch; ++i) CHECK_EQ(g.residency_scratch[i], (int32_t)(100 + i));
+        /* A group with no window is all zero, so no pager op is issued for it. */
+        const RadKVGroupBatch& none = b->kv[1];
+        CHECK(none.residency_store == nullptr);
+        CHECK_EQ(none.residency_slot_bytes, (int64_t)0);
+        CHECK(none.residency_layer_off == nullptr);
+        CHECK(none.residency_scratch == nullptr);
+        CHECK(none.residency_paged == nullptr);
+        CHECK_EQ(none.residency_scratch_pitch, (int64_t)0);
+    }
+    bb.fini();
+}
+
+/* The page cache's operands ride in the batch with the pager's (RadKVGroupBatch::residency_tags,
+ * _tags_rows, _hits), and the build clears the tags, on the rank's stream before the step, whenever
+ * the manager's residency epoch moved since the last clear (a store slot freed may hold another
+ * block by this step): once at the first build, not again while the epoch holds, again after it
+ * moves. A tag the build did not clear is the pager's to keep. */
+TEST(a_residency_group_s_batch_carries_the_page_cache_and_clears_it_when_a_slot_was_freed) {
+    Fixture f;
+    f.build();
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    const int64_t pitch = 5, rows = f.cfg.max_seqs;
+    static const int64_t off[] = { -1, 4096, 6144 };
+    std::vector<int32_t> scratch((size_t)(rows * pitch), 0);
+    std::vector<int32_t> tags((size_t)(2 * rows * pitch), 7);
+    int64_t counters[2] = { 0, 0 };
+    f.kv.pager_group = 0;
+    f.kv.pager_pitch = pitch;
+    f.kv.pager_view.store = reinterpret_cast<void*>(uintptr_t(0x7f0000000000));
+    f.kv.pager_view.slot_bytes = 8192;
+    f.kv.pager_view.layer_off = off;
+    f.kv.pager_view.scratch = scratch.data();
+    f.kv.pager_view.paged = &counters[0];
+    f.kv.pager_view.tags = tags.data();
+    f.kv.pager_view.tags_rows = rows;
+    f.kv.pager_view.tags_bytes = (int64_t)(tags.size() * sizeof(int32_t));
+    f.kv.pager_view.hits = &counters[1];
+    f.kv.pager_view.epoch = 3;
+
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    for (size_t i = 0; i < kvg.g.size(); ++i) {
+        const int64_t w = f.kv.state_index_width((int32_t)i);
+        if (w > 0) kvg.g[i].sidx_width = w;
+        kvg.g[i].scratch_pitch = f.kv.scratch_pitch((int32_t)i);
+    }
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog });
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 32));
+    auto zeros = [&]() { int64_t n = 0; for (int32_t t : tags) n += t == 0; return n; };
+    /* epoch per round: 3 (first build: cleared), 3 (kept), 4 (cleared), 4 (kept) */
+    const int64_t epoch[] = { 3, 3, 4, 4 };
+    const bool cleared[] = { true, false, true, false };
+    for (int round = 0; round < 4; ++round) {
+        std::fill(tags.begin(), tags.end(), 7);
+        f.kv.pager_view.epoch = epoch[round];
+        StepPlan p;
+        StepEntry e;
+        e.seq = 1;
+        e.card = 0;
+        e.n_tokens = 1;
+        e.ctx_len = 31;
+        p.e.push_back(e);
+        p.n_tok = 1;
+        const RadBatch* b = bb.build(p, f.kv, round);
+        CHECK(b != nullptr);
+        if (!b) break;
+        const RadKVGroupBatch& g = b->kv[0];
+        CHECK(g.residency_tags == tags.data());
+        CHECK_EQ(g.residency_tags_rows, rows);
+        CHECK(g.residency_hits == &counters[1]);
+        CHECK_EQ(zeros(), cleared[round] ? (int64_t)tags.size() : 0);
+        const RadKVGroupBatch& none = b->kv[1];
+        CHECK(none.residency_tags == nullptr);
+        CHECK_EQ(none.residency_tags_rows, (int64_t)0);
+        CHECK(none.residency_hits == nullptr);
+    }
+    bb.fini();
+}
+
+/* ------------------------------------------------------------------ window residency */
+namespace {
+/* The engine's half of the sweep, recorded: what the scheduler asked to move in which direction,
+ * and whether the copies have "landed" yet (a test flips it). */
+struct Rig {
+    std::vector<std::pair<bool, std::vector<BlockMove>>> runs;
+    bool landed = false;
+    int64_t moved(bool to_host) const {
+        int64_t n = 0;
+        for (const auto& r : runs) if (r.first == to_host) n += (int64_t)r.second.size();
+        return n;
+    }
+    void arm(Fixture& f, int64_t sweep, int64_t window = 64, int64_t sink = 32) {
+        f.kv.res_group = 0;
+        f.kv.res_window = window;
+        f.kv.res_open = true;
+        f.cfg.residency_sink_tokens = sink;
+        Scheduler::ResidencyMover m;
+        m.move = [this](const std::vector<BlockMove>& mv, bool to_host) {
+            runs.push_back({ to_host, mv });
+            return RAD_OK;
+        };
+        m.landed = [this] { return landed; };
+        f.sch.set_residency_mover(std::move(m), sweep);
+    }
+};
+
+/* Steps until the planned step is a decode step, committing the prefill chunks on the way. */
+void run_to_decode(Fixture& f) {
+    for (int i = 0; i < 64; ++i) {
+        const RadBatch* b = f.sch.step();
+        CHECK(b != nullptr);
+        if (!b || f.sch.plan().phase == RAD_PHASE_DECODE) return;
+        f.commit_plain();
+    }
+}
+}  /* namespace */
+
+/* The sweep is what bounds the copy a step pays and what keeps the blocks every step reads where
+ * they are: at most `sweep_blocks` leave per committed decode step across all sequences, and the
+ * sink blocks at the start and the window at the end are never among them, nor is the partial last
+ * block. The VRAM comes back only once the copies are reported landed. */
+TEST(the_sweep_after_a_decode_step_respects_its_bound_and_never_demotes_the_sink_or_the_tail) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/5, /*window=*/64, /*sink=*/32);
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(320, 64);       /* 20 blocks of 16, a 21st once it decodes */
+    run_to_decode(f);
+    CHECK_EQ(rig.moved(true), (int64_t)0);      /* a prefill chunk sweeps nothing */
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    /* One sweep is issued and, until its copies land, no other: what is held is one batch. */
+    f.commit_plain();
+    const int64_t first = rig.moved(true);
+    CHECK(first > 0 && first <= 5);
+    for (int step = 0; step < 3; ++step) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ(rig.moved(true), first);
+    }
+    CHECK_EQ(f.kv.free_blocks(0), free_before);  /* held, not freed, until the copies land */
+
+    /* Landing at once from here: every step reaps the last batch and sweeps at most 5 more. */
+    rig.landed = true;
+    int64_t last = first;
+    for (int step = 0; step < 12; ++step) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK(rig.moved(true) - last <= 5);
+        last = rig.moved(true);
+    }
+    /* The sequence grows as it decodes, so its tail slides and a block leaves the window now
+     * and then; a step with no new cold block, after a landed one, is the steady state. */
+    for (int step = 0; step < 4; ++step) { CHECK(f.sch.step() != nullptr); f.commit_plain(); }
+    CHECK(f.sch.step() != nullptr);             /* reaps the final batch */
+    const std::vector<int32_t>& t = f.kv.block_table(a, 0);
+    const int64_t n = (int64_t)t.size();
+    /* sink 32 tokens = 2 blocks, window 64 tokens = 4 blocks, and the last entry partial. */
+    int64_t cold = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const bool inside = i < 2 || i >= n - 4;
+        if (t[(size_t)i] <= -2) { ++cold; CHECK(!inside); }
+        else if (!inside) CHECK(false);         /* everything between must have gone cold */
+    }
+    CHECK_EQ(cold, n - 2 - 4);
+    CHECK_EQ(cold, rig.moved(true));
+    /* Every landed batch gave its blocks back. The decode steps grew the sequence by a few
+     * tokens, which may have taken a block of their own. */
+    CHECK(f.kv.free_blocks(0) + 2 >= free_before + cold);
+}
+
+/* While prompts arrive nearly every step is mixed, and a sweep after decode steps alone left the
+ * decoding conversations' middles in VRAM for as long as any prompt was being prefilled. A mixed
+ * step's commit sweeps too, but only sequences that are done prefilling: one mid-prompt would be
+ * promoted whole by its next chunk, and one whose last chunk was this step waits a step for the
+ * drafter's history pass over that chunk. */
+TEST(a_mixed_step_sweeps_the_decoding_sequences_and_not_the_ones_still_prefilling) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/64);
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(320, 64);       /* two chunks of at most 256 */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                            /* a's first chunk: a is mid-prompt */
+    CHECK_EQ(rig.moved(true), (int64_t)0);
+    const uint64_t b = f.submit(1200, 8);        /* several chunks */
+    bool mixed = false;
+    for (int i = 0; i < 16 && !mixed; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        const StepPlan& p = f.sch.plan();
+        REQUIRE((int)p.phase != (int)RAD_PHASE_DECODE);   /* b keeps every step a prefill one */
+        mixed = p.phase == RAD_PHASE_MIXED;
+        bool a_chunk = false, b_left = false;
+        for (const StepEntry& e : p.e) {
+            a_chunk |= e.is_prefill && e.seq == a;
+            b_left  |= e.is_prefill && e.seq == b && !e.produces_token;
+        }
+        if (mixed) REQUIRE(b_left);              /* b is still mid-prompt after this step */
+        f.commit_plain();
+        if (!mixed) CHECK_EQ(rig.moved(true), (int64_t)0);  /* a prefilled in it, or still is */
+        (void)a_chunk;
+    }
+    REQUIRE(mixed);
+    CHECK(rig.moved(true) > 0);                  /* the mixed step's commit swept `a` */
+    for (int32_t e : f.kv.block_table(b, 0)) CHECK(e >= 0 || e == -1);   /* b is untouched */
+    int64_t cold = 0;
+    for (int32_t e : f.kv.block_table(a, 0)) cold += e <= -2;
+    CHECK_EQ(cold, rig.moved(true));
+}
+
+/* A mixed step past the consumer's dense reach (window + block - 1 = 79 tokens here) is sparse for
+ * every row: decode rows read their selection through the pager, as in a decode step, so they keep
+ * their cold entries; only the prefill rows, which the per-decode-row scratch cannot page, are
+ * promoted. Promoting the decode rows too, as every mixed step used to, brought each decoding
+ * conversation's whole middle back whenever a prompt shared its step. */
+TEST(a_sparse_mixed_step_promotes_its_prefill_rows_and_leaves_decode_rows_to_the_pager) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/64);
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(320, 64);
+    run_to_decode(f);
+    f.commit_plain();                            /* sweeps every middle block of `a` */
+    const int64_t demoted = rig.moved(true);
+    CHECK(demoted > 0);
+    rig.landed = true;
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();                            /* reaps; a is cold in the middle */
+    int64_t cold_a = 0;
+    for (int32_t e : f.kv.block_table(a, 0)) cold_a += e <= -2;
+    CHECK(cold_a > 0);
+
+    /* A returning conversation beside the decoding row: its chain has 10 cold entries. */
+    f.pc.seed_cold(256, /*first=*/2, /*n=*/10);
+    f.pc.lin = 256;
+    f.pc.src = 3;
+    const uint64_t c = f.submit(300, 8);
+    const RadBatch* b = f.sch.step();
+    CHECK(b != nullptr);
+    if (!b) return;
+    CHECK_EQ((int)f.sch.plan().phase, (int)RAD_PHASE_MIXED);
+    CHECK_EQ(rig.moved(false), (int64_t)10);     /* the prefill row's cold entries, no more */
+    CHECK_EQ(f.kv.res_cold, cold_a);             /* the decode row kept every cold entry */
+    REQUIRE_EQ(b->n_seq, 2);
+    CHECK_EQ(f.sch.plan().e[0].seq, a);          /* decode rows first: the pager's rows */
+    CHECK_EQ(b->n_seq_decode, 1);
+    CHECK(b->n_tok_decode >= 1);
+    const RadKVGroupBatch& g = b->kv[0];
+    int64_t cold_row = 0;
+    const std::vector<int32_t>& ta = f.kv.block_table(a, 0);
+    for (size_t k = 0; k < ta.size(); ++k) cold_row += g.block_table[(int64_t)k] <= -2;
+    CHECK_EQ(cold_row, cold_a);                  /* staged cold: the pager rewrites them */
+    CHECK_EQ(f.sch.plan().e[1].seq, c);
+    const std::vector<int32_t>& tc = f.kv.block_table(c, 0);
+    for (size_t k = 0; k < tc.size(); ++k)
+        CHECK(g.block_table[g.block_table_pitch + (int64_t)k] >= 0);
+}
+
+/* A step every row of which is within the consumer's dense reach takes the dense attention, which
+ * reads every table entry: there a decode row's cold entry would be a store slot read as a pool
+ * block, so a dense mixed step promotes its decode rows too. With no sink, a 70-token row whose
+ * 64-token window leaves its first block outside is such a row (reach 71 <= 79). */
+TEST(a_dense_mixed_step_promotes_its_decode_rows_too) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/64, /*window=*/64, /*sink=*/0);
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(70, 64);
+    run_to_decode(f);
+    f.commit_plain();
+    rig.landed = true;
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();                            /* reaps */
+    int64_t cold = 0;
+    for (int32_t e : f.kv.block_table(a, 0)) cold += e <= -2;
+    REQUIRE(cold > 0);
+
+    f.submit(8, 4);                              /* a short prompt beside it: mixed and dense */
+    const RadBatch* b = f.sch.step();
+    CHECK(b != nullptr);
+    if (!b) return;
+    CHECK_EQ((int)f.sch.plan().phase, (int)RAD_PHASE_MIXED);
+    for (const StepEntry& e : f.sch.plan().e) CHECK(e.ctx_len + e.n_tokens <= 79);
+    CHECK_EQ(rig.moved(false), cold);
+    CHECK_EQ(f.kv.res_cold, (int64_t)0);
+    const RadKVGroupBatch& g = b->kv[0];
+    for (int32_t i = 0; i < b->n_seq; ++i) {
+        const std::vector<int32_t>& t = f.kv.block_table(f.sch.plan().e[(size_t)i].seq, 0);
+        for (size_t k = 0; k < t.size(); ++k)
+            CHECK(g.block_table[i * g.block_table_pitch + (int64_t)k] >= 0);
+    }
+}
+
+/* A conversation paged out and published is still a cache hit: the chain's cold entries are
+ * adopted as they are, the step's one promotion brings them back, and the prefill that follows
+ * reads pool ids only -- the prompt skips the recompute of a context whose bytes sit in host
+ * memory. */
+TEST(a_prompt_that_hits_a_cached_chain_with_cold_entries_prefills_on_pool_ids_after_one_promotion) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/64);
+    CHECK_OK(f.start());
+    f.pc.seed_cold(256, /*first=*/2, /*n=*/10);     /* 16 blocks, entries 2..11 cold */
+    f.pc.lin = 256;
+    f.pc.src = 3;
+
+    const uint64_t a = f.submit(600, 8);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.find(a)->n_cached, 256);         /* the whole chain counted as a hit */
+    CHECK_EQ(rig.moved(false), (int64_t)10);        /* one promotion, every cold entry in it */
+    CHECK_EQ(rig.moved(true), (int64_t)0);
+    CHECK_EQ(f.kv.res_cold, (int64_t)0);
+    const RadKVGroupBatch& g = b->kv[0];
+    const std::vector<int32_t>& t = f.kv.block_table(a, 0);
+    CHECK(t.size() >= 16);
+    for (size_t k = 0; k < t.size(); ++k) {
+        CHECK(t[k] >= 0);
+        CHECK(g.block_table[k] >= 0);
+    }
+}
+
+/* A dense step whose sequence cannot be promoted because the pool is full must not be planned and
+ * abandoned forever: the sweep that would free room runs only after a committed step. The scheduler
+ * preempts the back of the running set by recompute, as it does when a sequence cannot grow, so
+ * every failed attempt costs one request and the server keeps stepping. The step is dense (every
+ * row within window + block - 1 = 79 tokens, no sink), so its decode row is promoted too. */
+TEST(a_dense_step_the_pool_cannot_promote_preempts_instead_of_retrying_forever) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/64, /*window=*/64, /*sink=*/0);
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(70, 64);
+    run_to_decode(f);
+    f.commit_plain();                            /* sweeps the block of `a` the window left */
+    rig.landed = true;
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();                            /* reaps: the freed block is back */
+    int64_t cold = 0;
+    for (int32_t e : f.kv.block_table(a, 0)) cold += e <= -2;
+    REQUIRE(cold > 0);
+    /* Room for the newcomer's 8 tokens (1 block), not for `a`'s promotion: admission succeeds,
+     * the mixed step's promotion cannot. */
+    std::vector<int32_t> taken;
+    auto& fl = f.kv.freelist[0];
+    while (fl.size() > 1) { taken.push_back(fl.back()); fl.pop_back(); }
+
+    const int64_t pre0 = f.sch.metrics().preemptions;
+    f.submit(8, 4);                              /* beside a decoding row: a dense mixed step */
+    int stepped = 0;
+    for (int i = 0; i < 20; ++i)
+        if (f.sch.step() != nullptr) { ++stepped; f.commit_plain(); }
+    CHECK(f.sch.metrics().preemptions > pre0);   /* something gave its blocks up */
+    CHECK(stepped > 0);                          /* and the server kept stepping */
+    for (int32_t b : taken) f.kv.freelist[0].push_back(b);
+}
+
+/* What the running sequences leave of a sweep's budget goes to the blocks only the prefix cache
+ * holds (conversations waiting for their next turn), on the same bound and with one sweep in
+ * flight. Without it a block only the cache held never left VRAM: idle conversations filled the
+ * pool. A sequence that is decoding goes first, since its steps pay for paging. */
+TEST(the_sweep_gives_what_running_sequences_leave_of_its_budget_to_blocks_only_the_cache_holds) {
+    Fixture f;
+    f.build();
+    Rig rig;
+    rig.arm(f, /*sweep=*/5, /*window=*/64, /*sink=*/32);
+    CHECK_OK(f.start());
+    std::set<int32_t> idle;
+    for (int i = 0; i < 12; ++i) {
+        const int32_t b = f.kv.grab(0);
+        idle.insert(b);
+        f.kv.res_idle.push_back({ 0, b });
+    }
+    const int64_t free0 = f.kv.free_blocks(0);
+    const uint64_t a = f.submit(320, 64);       /* 20 blocks of 16, a 21st once it decodes */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                            /* a prefill chunk: `a` is not swept, the cache is */
+    REQUIRE_EQ(f.kv.res_idle_asks.size(), (size_t)1);
+    CHECK_EQ(f.kv.res_idle_asks[0], (int64_t)5);
+    CHECK_EQ(rig.moved(true), (int64_t)5);
+    for (const BlockMove& m : rig.runs.back().second) CHECK(idle.count(m.block) == 1);
+
+    rig.landed = true;
+    run_to_decode(f);
+    f.commit_plain();
+    /* The first decode commit's sweep: `a`'s middle took the whole budget, the cache waits. */
+    REQUIRE(!rig.runs.empty());
+    for (const BlockMove& m : rig.runs.back().second) CHECK(idle.count(m.block) == 0);
+    int64_t last = rig.moved(true);
+    for (int step = 0; step < 16; ++step) {
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK(rig.moved(true) - last <= 5);
+        last = rig.moved(true);
+    }
+    CHECK(f.sch.step() != nullptr);              /* reaps the final batch */
+    CHECK(f.kv.res_idle.empty());                /* every idle block left */
+    int64_t cold = 0;
+    for (int32_t e : f.kv.block_table(a, 0)) cold += e <= -2;
+    CHECK_EQ(rig.moved(true), cold + 12);
+    CHECK(f.kv.free_blocks(0) + 2 >= free0 + 12 + cold - 21);
+}
+
+/* --kv-residency-mib 0 gives the scheduler no mover, and then nothing moves even when the manager
+ * would take a demotion: the sweep and the promotion are both behind it. */
+TEST(without_a_residency_mover_the_scheduler_demotes_and_promotes_nothing) {
+    Fixture f;
+    f.build();
+    f.kv.res_group = 0;
+    f.kv.res_window = 64;
+    f.kv.res_open = true;
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(320, 64);
+    run_to_decode(f);
+    for (int i = 0; i < 4; ++i) { f.commit_plain(); CHECK(f.sch.step() != nullptr); }
+    CHECK_EQ(f.kv.res_cold, (int64_t)0);
+    for (int32_t e : f.kv.block_table(a, 0)) CHECK(e >= 0);
+}
+
 /* Two conv groups, each derivation reading its own window. With one shared slot array and window,
  * only the last-declared RAD_KV_CONV group would be filled and the other's row would stay -1.
  * (Today only `conv_state_index` reads these, and no architecture calls it; conv kernels use the
@@ -5575,6 +6065,56 @@ TEST(the_history_pass_carries_draft_round_one) {
     CHECK_EQ(r2->n_tok, 1);
     CHECK_EQ(r2->n_draft_out, 0);
     f.sch.serial_end(2);
+}
+
+/* Every row of a draft pass is a decode row, and the pager (rad_qsa.h) pages exactly the rows
+ * [0, n_tok_decode) into their scratch rows. A draft pass staged with n_tok_decode 0 had the MTP
+ * head's attention read every cold block its selection named as an absent one: drafts degraded,
+ * acceptance fell from 0.63 to 0.41 under --kv-residency-mib, and with an f16 recurrent state
+ * (whose text depends on how many drafts each step accepts) the text changed. The count is
+ * bounded by the scratch rows, max_seqs x (1 + n_spec), in whole sequences. */
+TEST(draft_passes_stage_their_rows_as_decode_rows_within_the_pagers_scratch) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.cfg.n_spec = 4;
+    f.cfg.max_seqs = 2;                        /* scratch rows: 2 x 5 = 10 */
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 64);
+    CHECK(f.sch.step() != nullptr);
+    {
+        /* After the prompt: its history pass owes ~160 rows, more than the scratch holds. */
+        int rounds = 4;
+        Scheduler::SerialRow rows[4];
+        (void)f.sch.serial_begin(&rounds, rows, 4);
+        const RadBatch* hb = f.sch.serial_batch(0, 1);
+        REQUIRE(hb != nullptr);
+        CHECK(hb->n_tok > 10);
+        CHECK_EQ(hb->n_tok_decode, (int64_t)0);
+        CHECK_EQ(hb->n_seq_decode, (int64_t)0);
+        f.sch.serial_end(0);
+    }
+    f.commit_plain(11);
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    REQUIRE(f.sch.step() != nullptr);
+
+    int rounds = 4;
+    Scheduler::SerialRow rows[4];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 1);
+    const RadBatch* hb = f.sch.serial_batch(0, 1);
+    REQUIRE(hb != nullptr);
+    CHECK_EQ(hb->phase, RAD_PHASE_DECODE);
+    CHECK_EQ(hb->n_tok, 5);
+    CHECK_EQ(hb->n_tok_decode, (int64_t)5);
+    CHECK_EQ(hb->n_seq_decode, (int64_t)hb->n_seq);
+    for (int rd = 2; rd <= rounds; ++rd) {
+        const RadBatch* rb = f.sch.serial_batch(rd, 1);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->n_tok_decode, (int64_t)rb->n_tok);
+        CHECK_EQ(rb->n_seq_decode, (int64_t)rb->n_seq);
+    }
+    f.sch.serial_end(rounds);
 }
 
 /* The serial driver's two shapes over one verify step. A head with its own cache owes the history

@@ -3036,6 +3036,11 @@ order, not a slow one.
 | `qsa_tail_store` | `M`(range) `n` `ratio` `ring` `seqs` `dtype` | `k`, `pos`, `cu`, `state`:inout, `sidx` |
 | `qsa_work` | `M`(range) `n` `ratio` `ring` `seqs` `work` `dtype` | `k`, `pos`, `cu`, `state`, `sidx`, `bt`, `rope`? → `stage`, `page`, `bpos`, `nc` |
 
+| `qsa_page` | `M`(range) `topk` `blocks` `seqs` `block_bytes` | `sel`:inout, `store`, `pool`:inout, `scratch`, `paged`:inout?, `tags`:inout?, `hits`:inout? |
+
+`qsa_page` is the sixth op of the family and runs only when the attention group declares a
+residency window and the store is open (see "`qsa_page`" below).
+
 Five ops decompose one indexer, which scores blocks of key history against the query and hands
 `attn_paged` a shorter block table. `docs/QSA.md` describes the decomposition and
 `arch/common/rad_qsa.h` issues all five. libref implements all five (the oracle for libr4d's
@@ -3119,6 +3124,66 @@ score[m][b] = ( sum over heads h of relu( q[m][h] . bk[bt[seq(m)][b]] ) ) / sqrt
   and the top-k of the output is already the table the attention reads.
 - **A negative table entry scores `-inf`, not zero.** A table is padded to its declared width and a
   real score can be zero (every head vetoed the block), so zero would let padding outrank it.
+
+### `qsa_page`
+
+Between `qsa_select` and the attention, for each QSA layer of a group with a residency window:
+rewrites every *cold* entry of the selection to a scratch page holding that block's bytes.
+libref implements it (`ref_qsa_page`), and libr4d's `qsa_page_u8` is held to it byte for byte by
+`r4d_selftest`. The device kernel cannot refuse: an entry whose slot or scratch id is out of range
+is left as it was, so a bad table never writes out of bounds -- the reference's refusals are the
+check that such a table is never built.
+`arch/common/rad_qsa.h` declares it when `RadBuildCtx::kv_residency` is set (and the rank keeps an
+attention cache) and issues it on the decode rows (`M` = `n_tok_decode`) when the step's batch has
+the store open. `pool` is inout (only the scratch blocks of cold entries are written); `store` and
+`pool` are byte planes. The reference refuses with `RAD_E_INVAL`, before any write, a slot outside
+the store, a scratch id outside the pool, or two cold positions sharing a scratch page.
+
+- **Block-table encoding** (`RadKVGroupBatch`, `rad_kv_cold_entry` in `rad_runtime.h`): an entry is a
+  pool block id (`>= 0`), empty (`-1`), or cold (`-2 - slot`, `slot` indexing the residency store).
+  Only a group declaring a residency window holds cold entries. `qsa_select` passes a cold entry
+  through like any live one (its liveness test is "page != -1"); the attention must never see one.
+- **Params:** `M` the selection's rows, `topk` the selection width less the partial page (a row is
+  `topk + 1` wide, as `qsa_select`'s `sel`), `blocks` unused by the rewrite but kept equal to the
+  select's for shape checks, `seqs`, `block_bytes` the bytes of one layer's fragment of a block.
+- **Inputs:** `sel` `[M, topk + 1]` i32 (in place; the output), `store` the residency store as this
+  layer sees it -- `residency_store + residency_layer_off[layer]`, folded on the host because the
+  offset table is host memory no device kernel may read; `[slots, >= block_bytes]` with a row pitch
+  of `residency_slot_bytes`, so row `s` starts this layer's fragment of slot `s` -- `pool` this
+  layer's pool `[blocks, block_bytes]`, `scratch` `[M, topk + 1]` i32 the row's scratch page ids
+  (`residency_scratch`, row pitch `residency_scratch_pitch`). `paged` (optional) is one i64 on the
+  card (`RadKVGroupBatch::residency_paged`): the op adds the number of cold entries it rewrote to it,
+  so a run reads how much it paged with one copy at the end. It is an add, not a store, the launch
+  adds nothing when it is refused or finds no cold entry, and absent means not counted. libr4d's
+  kernel adds with one atomic per rewritten entry (a sum, so scheduling does not change it).
+- **Output:** for each position `j` of row `m` with `sel[m, j] <= -2`, the first `block_bytes` of
+  `store` row `slot` are copied into pool block `scratch[m, j]`, and `sel[m, j]` becomes
+  `scratch[m, j]`. A resident entry (`>= 0`) and an empty one (`-1`) pass through unchanged, so a
+  row with no cold entry is a no-op. Scratch pages are valid for the step that wrote them only.
+- **Determinism:** each `(m, j)` position, and so each scratch page, has exactly one writer; no
+  atomics, no two threads write one byte, and the result does not depend on scheduling. libr4d's
+  workgroup rewrites its entry only after every thread of it has read the entry.
+- **The page cache** (`tags`, `hits`; ABI 38, `RadKVGroupBatch::residency_tags`): with `tags`
+  `[R >= M, >= topk + 1]` i32, in place, a row's scratch pages are a cache that outlives the step.
+  `scratch[m, p]` is page `p` of row `m`, whichever position it serves, and `tags[m, p]` is
+  `1 + slot` for the slot whose fragment that page holds, `0` (or negative) for none. Per row, in
+  order: a cold position whose slot some page of the row is tagged with is a *hit* and takes the
+  lowest such page, with **no copy**; the remaining cold positions, in position order, are *misses*
+  and take the row's pages no hit took, in page order (the k-th miss the k-th free page), are
+  copied as above and tagged. Every cold entry still ends as a page holding its slot's fragment, so
+  the attention reads the bytes it would without the cache; only which page, and whether this
+  launch copied it, differ. `paged` still counts every rewritten entry; `hits` (one i64, optional)
+  adds the hits. The reference refuses, before any write, a slot outside the store, or a taken page
+  whose id is outside the pool or equal to another taken page's. **The caller owns invalidation**:
+  a tag names a slot, so once a slot may hold another block (it was freed) every tag must be
+  cleared before the next launch (the engine zeroes the planes on the compute stream,
+  `BatchBuilder`, whenever `KVManager::residency_epoch` moved). libr4d runs it as two launches: the
+  plan (a workgroup a row: an LDS hash of the row's tags, two prefix scans; it rewrites every cold
+  entry and marks a miss's page `-(1 + slot)`) and the fill (a workgroup a page: a marked page
+  receives its fragment, then its tag `1 + slot`, so a page whose fill never ran is never a hit). A
+  row is at most 1025 pages wide there (`topk <= 1024`; wider is refused, `RAD_E_UNSUPPORTED`); an
+  id outside the pool is never taken and a slot outside the store is left cold, as the kernel
+  cannot refuse. `r4d_emu_qsapage` and r4d_selftest hold it to libref.
 
 ### `qsa_select`
 

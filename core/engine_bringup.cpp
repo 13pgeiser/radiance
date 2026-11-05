@@ -1029,6 +1029,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
     bc.expert_file_tier = cfg_.weights_disk_tier ? 1 : 0;
+    bc.kv_residency = cfg_.residency_mib > 0;   /* the pager op is declared only when asked for */
     bc.scope      = "";
     bc.max_enc_patches = cfg_.mm_max_patches > 0 ? cfg_.mm_max_patches : 0;
     bc.max_audio_frames = cfg_.mm_audio_frames > 0 ? cfg_.mm_audio_frames : 0;
@@ -1856,6 +1857,7 @@ int Engine::plan() {
             for (size_t i = 0; i < kg.g.size(); ++i) {
                 const int64_t w = probe.state_index_width((int32_t)i);
                 if (w > 0) kg.g[i].sidx_width = w;
+                if (const KVGroupPlan* gp = probe.plan((int32_t)i)) kg.g[i].scratch_pitch = gp->scratch_pitch;
             }
             f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
@@ -3559,6 +3561,153 @@ int Engine::configure_kv() {
         }
         for (auto& r : ranks_)
             r->kv.set_checkpoint_store(&ck_store_, shard_off[(size_t)(&r - &ranks_[0])]);
+    }
+
+    /* ---------------- window residency (spec §7.3) ---------------- */
+    /* A group whose consumer reads a window of its history declares it (RadKVGroupDecl::
+     * residency_window, set by arch/common/rad_qsa.h); the blocks the window does not cover can
+     * then live in a pinned store instead of VRAM. One slot is one block, so this runs after the
+     * carve, which is where a block's size exists, and under tensor parallelism the slot holds
+     * every rank's shard at its own offset. A slot holds one block of one group, and each group
+     * has its own store of slots its block's size (KVManager::set_residency_store): groups of
+     * different widths would otherwise leave every narrower block's slot mostly empty. */
+    {
+        /* Per residency group (rank 0's index): every rank's offset in its slot, and the slot. */
+        struct ResGroup { int32_t g; int64_t slot = 0, block_size = 0, slots = 0; std::vector<int64_t> off; };
+        std::vector<ResGroup> rgs;
+        int64_t window_tokens = 0, n_groups = 0;
+        std::string per_group;   /* each group's block, for the store's line */
+        for (int32_t g = 0; g < ranks_[0]->kv.n_groups(); ++g) {
+            const KVGroupPlan* pp = ranks_[0]->kv.plan(g);
+            if (!pp || !pp->residency()) continue;
+            const KVGroupPlan& p = *pp;
+            window_tokens = std::max(window_tokens, p.residency_window);
+            ++n_groups;
+            ResGroup rg{g};
+            rg.block_size = p.block_size;
+            for (const auto& r : ranks_) {
+                rg.off.push_back(rg.slot);
+                rg.slot += r->kv.residency_block_bytes(g);
+            }
+            rg.slot = align_up(rg.slot, (int64_t)256);
+            rgs.push_back(rg);
+        }
+        if (n_groups == 0) {
+            if (cfg_.residency_mib > 0)
+                RAD_WARN("kv residency: --kv-residency-mib %lld does nothing here: no KV group "
+                         "declares a residency window, which only a sparse consumer sets "
+                         "(arch/common/rad_qsa.h, spec §7.3)", (long long)cfg_.residency_mib);
+        } else if (cfg_.residency_mib <= 0) {
+            RAD_INFO("kv residency: %lld group(s) declare a %lld-token window, and "
+                     "--kv-residency-mib 0 keeps every block of them resident",
+                     (long long)n_groups, (long long)window_tokens);
+        } else {
+            const int64_t cap = cfg_.residency_mib << 20;
+            /* The groups demote the same tokens, so the budget is split to hold the same tokens
+             * of each: in proportion to a group's slot bytes a token. */
+            std::vector<ResidencySplit> split;
+            for (const ResGroup& rg : rgs) split.push_back({ rg.slot, rg.block_size });
+            const int64_t tokens = residency_split_tokens(cap, split);
+            int64_t total_slots = 0, widest = 0;
+            for (ResGroup& rg : rgs) {
+                rg.slots = tokens / rg.block_size;
+                total_slots += rg.slots;
+                widest = std::max(widest, rg.slot);
+            }
+            if (tokens <= 0 || std::any_of(rgs.begin(), rgs.end(),
+                                           [](const ResGroup& rg) { return rg.slots <= 0; })) {
+                RAD_ERR("kv residency: --kv-residency-mib %lld holds no block of every group (the "
+                        "widest slot %s). Raise it or pass 0 to keep every block resident",
+                        (long long)cfg_.residency_mib, humanb(widest).c_str());
+                return RAD_E_NOMEM;
+            }
+            res_stores_.clear();
+            res_stores_.resize((size_t)ranks_[0]->kv.n_groups());
+            int64_t store_bytes = 0;
+            for (const ResGroup& rg : rgs) {
+                auto& st = res_stores_[(size_t)rg.g];
+                st = std::make_unique<HostArena>();
+                /* Host-mapped, because the pager reads it from the card: a host that cannot map
+                 * the store refuses by flag name (HostArena::open_mapped says so) rather than
+                 * opening a store nothing can page from. */
+                if (const int rc = st->open_mapped(rg.slot, rg.slot * rg.slots); rc == RAD_E_UNSUPPORTED)
+                    return rc;
+                else if (rc != RAD_OK) {
+                    RAD_ERR("kv residency: the host did not map %s for %lld blocks of group '%s': %s",
+                            humanb(rg.slot * rg.slots).c_str(), (long long)rg.slots,
+                            ranks_[0]->kv.plan(rg.g)->name.c_str(), rad_dev_last_error());
+                    return RAD_E_NOMEM;
+                }
+                store_bytes += st->cap_bytes();
+                for (size_t i = 0; i < ranks_.size(); ++i)
+                    RAD_TRY(ranks_[i]->kv.set_residency_store(rg.g, st.get(), rg.off[i]));
+                const KVGroupPlan& p = *ranks_[0]->kv.plan(rg.g);
+                per_group += (per_group.empty() ? "" : ", ") + p.name + " " +
+                             std::to_string(rg.slots) + " slots of " + humanb(rg.slot) + " (" +
+                             humanb(p.bytes_per_block) + ", " + std::to_string(p.n_layers) +
+                             " layers of " + humanb(p.layer_bytes_per_block()) + ")";
+            }
+            /* What the pager's scratch pages cost the card (KVGroupPlan::scratch_blocks, charged to
+             * the KV budget before the split), per rank 0's groups. */
+            int64_t scratch_bytes = 0, scratch_pages = 0;
+            for (const auto& p : ranks_[0]->kv.plans()) {
+                scratch_bytes += p.scratch_blocks * p.bytes_per_block;
+                scratch_pages += p.scratch_blocks;
+            }
+            RAD_INFO("kv residency: store %s of host-mapped memory, %lld blocks in %lld groups' "
+                     "stores (%lld tokens of each group), a slot one block of its group, rank 0's: "
+                     "%s; scratch reservation %s of VRAM (%lld pages for %lld decode rows, charged "
+                     "to the KV budget); window %lld tokens",
+                     humanb(store_bytes).c_str(), (long long)total_slots, (long long)n_groups,
+                     (long long)tokens, per_group.c_str(), humanb(scratch_bytes).c_str(),
+                     (long long)scratch_pages, (long long)ranks_[0]->kv.scratch_rows(),
+                     (long long)window_tokens);
+            /* The transfers (TierExec::issue_moves) on every rank, over the residency groups, and
+             * the pager's counter on each rank's card. A rank that cannot move the bytes would
+             * leave the store open and the window unenforced, which is worse than refusing the
+             * flag, so it stops the start. The scheduler's sweep and the engine's mover are
+             * installed in Engine::init once the scheduler exists (TierExec::sweep_blocks). */
+            std::vector<int32_t> rg;
+            for (int32_t g = 0; g < ranks_[0]->kv.n_groups(); ++g)
+                if (const KVGroupPlan* p = ranks_[0]->kv.plan(g); p && p->residency()) rg.push_back(g);
+            for (auto& r : ranks_) {
+                LogRank lr(r->index);
+                RAD_TRY(rad_dev_set(r->device));
+                const int rc = r->resx.configure(&rad_tools_registry(), &r->kv, &r->tiers, rg,
+                                                 TierExec::kMoveBatch, 1, 1,
+                                                 /*leader=*/&r == &ranks_[0], r->device, 0,
+                                                 /*shared=*/r->mover.transfer_stream());
+                int64_t* paged = rc == RAD_OK ? r->resx.paged_counter() : nullptr;
+                if (rc != RAD_OK || !paged) {
+                    RAD_ERR("kv residency: rank %d cannot move blocks between the pool and the "
+                            "store (%s). Pass --kv-residency-mib 0 to keep every block resident",
+                            r->index, rc != RAD_OK ? rad_strerror(rc) : "no memory for the pager's counter");
+                    return rc != RAD_OK ? rc : RAD_E_NOMEM;
+                }
+                r->kv.set_residency_paged(paged);
+                /* The page cache (docs/OPS.md `qsa_page`, `tags`): a scratch page keeps the block it
+                 * last received, so a step selecting it again copies nothing. Without its memory
+                 * the pager copies every cold entry, as before; RADIANCE_QSA_PAGE_CACHE=0 asks for
+                 * that (the A/B the cache's speed is measured against). */
+                static const char* pc = std::getenv("RADIANCE_QSA_PAGE_CACHE");
+                const int64_t tb = r->kv.residency_tags_bytes();
+                int32_t* tags = (pc && !std::strcmp(pc, "0")) ? nullptr : r->resx.page_tags(tb);
+                r->kv.set_residency_hits(r->resx.hits_counter());
+                r->kv.set_residency_tags(tags, tags ? tb : 0);
+                if (&r == &ranks_[0])
+                    RAD_INFO("kv residency: page cache %s (%s of VRAM for the slot tags of %lld "
+                             "scratch rows)",
+                             tags ? "on" : (pc && !std::strcmp(pc, "0") ? "off (RADIANCE_QSA_PAGE_CACHE=0)"
+                                                                      : "off (no memory)"),
+                             humanb(tags ? tb : 0).c_str(), (long long)r->kv.scratch_rows());
+            }
+            RAD_TRY(rad_dev_set(ranks_[0]->device));
+            RAD_INFO("kv residency: window enforced -- after a step, blocks outside the sink and "
+                     "the %lld-token tail leave the pool for the store, %d per batch and at most "
+                     "%s a rank per step; a prefill row promotes its sequence whole first",
+                     (long long)window_tokens, TierExec::kMoveBatch,
+                     humanb(TierExec::kSweepBytes).c_str());
+        }
     }
     for (auto& r : ranks_) {
         LogRank lr(r->index);

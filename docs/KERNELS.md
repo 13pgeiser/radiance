@@ -41,9 +41,9 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 
 ## Rows nothing ran
 
-188 of 1031 declared row(s) were reached by a case in this pass.
+188 of 1034 declared row(s) were reached by a case in this pass.
 
-`libavx`: 179 row(s) not reached:
+`libavx`: 180 row(s) not reached:
 
 | kernel | op |
 |---|---|
@@ -164,6 +164,7 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 | `avx_position_scale` | `position_scale` |
 | `avx_qk_norm_rope` | `qk_norm_rope` |
 | `avx_qsa_block_key` | `qsa_block_key` |
+| `avx_qsa_page` | `qsa_page` |
 | `avx_qsa_score` | `qsa_score` |
 | `avx_qsa_select` | `qsa_select` |
 | `avx_qsa_tail_store` | `qsa_tail_store` |
@@ -227,7 +228,7 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 | `avx_win_input` | `win_input` |
 | `avx_win_prep` | `win_prep` |
 
-`libr4d`: 479 row(s) not reached:
+`libr4d`: 480 row(s) not reached:
 
 | kernel | op |
 |---|---|
@@ -640,6 +641,7 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 | `qkv_norm_rope_kv_store_fp8` | `qkv_norm_rope_kv_store` |
 | `qkv_norm_rope_kv_store_h128_bf16` | `qkv_norm_rope_kv_store` |
 | `qsa_block_key_bf16` | `qsa_block_key` |
+| `qsa_page_u8` | `qsa_page` |
 | `qsa_score_bf16` | `qsa_score` |
 | `qsa_select_i32` | `qsa_select` |
 | `qsa_tail_store_bf16` | `qsa_tail_store` |
@@ -722,7 +724,7 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 | `spechub_mtp_couple_propose` | `mtp_couple_propose` |
 | `spechub_mtp_couple_verify` | `mtp_couple_verify` |
 
-`libref`: 179 row(s) not reached:
+`libref`: 180 row(s) not reached:
 
 | kernel | op |
 |---|---|
@@ -843,6 +845,7 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 | `ref_position_scale` | `position_scale` |
 | `ref_qk_norm_rope` | `qk_norm_rope` |
 | `ref_qsa_block_key` | `qsa_block_key` |
+| `ref_qsa_page` | `qsa_page` |
 | `ref_qsa_score` | `qsa_score` |
 | `ref_qsa_select` | `qsa_select` |
 | `ref_qsa_tail_store` | `qsa_tail_store` |

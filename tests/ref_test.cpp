@@ -27,6 +27,8 @@
 #include <thread>
 #include <vector>
 #include <cstdlib>
+#include <cstring>
+#include <random>
 #include <dlfcn.h>
 
 using namespace ref;
@@ -1261,7 +1263,7 @@ TEST(op_vocabulary) {
         "rmsnorm_rows", "rope_rows", "gemm_nt_q_short", "gemm_nt_q_gated_wide",
         /* The rest of the QSA indexer and DFlash2's convolution: not fusions, so a model that
          * issues them has no other host path. */
-        "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "dflash_conv",
+        "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "qsa_page", "dflash_conv",
         "router_topk", "moe_scatter", "router_topk_scatter", "router_gemm_topk_scatter",
         "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather",
         "row_topk",
@@ -9371,6 +9373,294 @@ TEST(qsa_work_gathers_completing_blocks_from_the_tail_and_the_batch) {
     for (int c = 0; c < 3; ++c) CHECK_EQ(bp3.iat(1 * 3 + c), 1000LL * (c + 1) + 1);
 }
 
+namespace {
+/* A pager fixture: a store of `slots` slots of two layers' fragments (`bb` bytes each; byte value
+ * 1 + slot * 16 + layer * 8 + i, so a copy from the wrong slot or layer is visible) and a pool of
+ * `blocks` blocks of `bb` bytes, every byte 0xEE. */
+struct Page {
+    static constexpr int64_t bb = 8, slots = 5, blocks = 12;
+    T sel, store, pool, scratch;
+    int64_t M, topk;
+    Page(const std::vector<int64_t>& s, const std::vector<int64_t>& sc, int64_t topk_, int64_t layer)
+        : sel(RAD_I32, {(int64_t)s.size() / (topk_ + 1), topk_ + 1}),
+          store(RAD_U8, {slots, 2 * bb}), pool(RAD_U8, {blocks, bb}),
+          scratch(RAD_I32, {(int64_t)s.size() / (topk_ + 1), topk_ + 1}),
+          M((int64_t)s.size() / (topk_ + 1)), topk(topk_) {
+        sel.n(s); scratch.n(sc);
+        for (int64_t i = 0; i < slots * 2 * bb; ++i) store.mem[(size_t)i] = (uint8_t)(1 + i / (2 * bb) * 16 + i % (2 * bb) / bb * 8 + i % bb);
+        std::fill(pool.mem.begin(), pool.mem.end(), (uint8_t)0xEE);
+        /* The operand is this layer's view, as the plugin passes it: the layer's offset folded
+         * into the base, each row still a whole slot apart. */
+        store.t.data = store.mem.data() + layer * bb;
+        store.t.shape[1] = bb;
+    }
+    int go(T* paged = nullptr) {
+        A a; a.t(sel).t(store).t(pool).t(scratch);
+        if (paged) a.t(*paged);
+        a.i("M", M).i("topk", topk).i("blocks", 6).i("seqs", 1).i("block_bytes", bb);
+        return run("qsa_page", a);
+    }
+    /* The bytes of pool block `b` equal layer `layer`'s fragment of store slot `slot`. */
+    bool holds(int64_t b, int64_t slot, int64_t layer) const {
+        return std::memcmp(pool.mem.data() + b * bb, store.mem.data() + slot * 2 * bb + layer * bb, (size_t)bb) == 0;
+    }
+    bool untouched(int64_t b) const {
+        for (int64_t i = 0; i < bb; ++i) if (pool.mem[(size_t)(b * bb + i)] != 0xEE) return false;
+        return true;
+    }
+};
+}  /* namespace */
+
+/* qsa_page with no cold entry changes nothing: resident ids and -1 pass through, the pool is not
+ * written, and the scratch plane is not even read for them (it holds garbage ids). */
+TEST(qsa_page_leaves_a_selection_without_cold_entries_alone) {
+    Page p({ 3, 7, -1, 0, 11, -1 }, { 99, -5, 0, 1, 2, 3 }, 2, 0);
+    CHECK_OK(p.go());
+    const std::vector<int64_t> want = { 3, 7, -1, 0, 11, -1 };
+    for (size_t i = 0; i < want.size(); ++i) CHECK_EQ(p.sel.iat((int64_t)i), want[i]);
+    for (int64_t b = 0; b < Page::blocks; ++b) CHECK(p.untouched(b));
+}
+
+/* All cold: every entry becomes its scratch page, which holds the store slot's bytes for the
+ * layer asked, not the other layer's and not another slot's. */
+TEST(qsa_page_copies_the_layers_fragment_of_every_cold_entry) {
+    for (int64_t layer = 0; layer < 2; ++layer) {
+        Page p({ rad_kv_cold_entry(4), rad_kv_cold_entry(0), rad_kv_cold_entry(2) }, { 6, 7, 8 }, 2, layer);
+        CHECK_OK(p.go());
+        CHECK_EQ(p.sel.iat(0), 6LL); CHECK_EQ(p.sel.iat(1), 7LL); CHECK_EQ(p.sel.iat(2), 8LL);
+        CHECK(p.holds(6, 4, layer)); CHECK(p.holds(7, 0, layer)); CHECK(p.holds(8, 2, layer));
+        CHECK(!p.holds(6, 4, 1 - layer));
+        CHECK(p.untouched(5)); CHECK(p.untouched(9));
+    }
+}
+
+/* Mixed, over several rows and with a cold tail entry (the partial page is the last column): a
+ * cold entry is rewritten, a resident one and a -1 are kept, and the scratch page of a position
+ * that stays resident is not written even though the plane names one. */
+/* The core binds a KV operand in its layer's own shape -- [blocks, kv_heads, block_size, 2 *
+ * head_dim] of the group's dtype -- not as a byte plane, and the pager moves bytes whatever that
+ * shape is: a block is its leading stride, contiguous. The same cold entries copy the same bytes
+ * into a bf16 rank-4 view of the pool as into the byte plane, and a pool whose block has a gap
+ * inside it is refused (a gap between blocks is only a pitch, and fine). */
+TEST(qsa_page_moves_bytes_whatever_the_pools_shape_and_dtype) {
+    Page p({ rad_kv_cold_entry(4), rad_kv_cold_entry(0), rad_kv_cold_entry(2) }, { 6, 7, 8 }, 2, 1);
+    /* 8 bytes a block = 4 bf16 elements as 1 kv head x 2 tokens x 2 values, packed. */
+    p.pool.t.dtype = RAD_BF16;
+    p.pool.t.rank = 4;
+    p.pool.t.shape[0] = Page::blocks; p.pool.t.shape[1] = 1; p.pool.t.shape[2] = 2; p.pool.t.shape[3] = 2;
+    p.pool.t.stride[0] = 4; p.pool.t.stride[1] = 4; p.pool.t.stride[2] = 2; p.pool.t.stride[3] = 1;
+    CHECK_OK(p.go());
+    CHECK_EQ(p.sel.iat(0), 6LL); CHECK_EQ(p.sel.iat(1), 7LL); CHECK_EQ(p.sel.iat(2), 8LL);
+    CHECK(p.holds(6, 4, 1)); CHECK(p.holds(7, 0, 1)); CHECK(p.holds(8, 2, 1));
+    CHECK(p.untouched(5)); CHECK(p.untouched(9));
+
+    Page q({ rad_kv_cold_entry(1), -1 }, { 3, 4 }, 1, 0);
+    q.pool.t.dtype = RAD_BF16;
+    q.pool.t.rank = 3;
+    q.pool.t.shape[0] = Page::blocks / 2; q.pool.t.shape[1] = 2; q.pool.t.shape[2] = 2;
+    q.pool.t.stride[0] = 8; q.pool.t.stride[1] = 4; q.pool.t.stride[2] = 1;  /* a gap inside a block */
+    CHECK_EQ(q.go(), (int)RAD_E_STRIDE);
+    CHECK(q.untouched(3));
+}
+
+TEST(qsa_page_rewrites_only_the_cold_entries_of_each_row_including_the_tail) {
+    Page p({ 3, rad_kv_cold_entry(1), rad_kv_cold_entry(3),      /* row 0: resident, cold, cold tail */
+             rad_kv_cold_entry(2), -1, 9,                         /* row 1: cold, empty, resident */
+             -1, -1, -1,                                          /* row 2: nothing selected */
+             5, 6, rad_kv_cold_entry(0) },                        /* row 3: cold tail only */
+           { 0, 1, 2,  3, 4, 5,  6, 7, 8,  9, 10, 11 }, 2, 1);
+    CHECK_OK(p.go());
+    const std::vector<int64_t> want = { 3, 1, 2,  3, -1, 9,  -1, -1, -1,  5, 6, 11 };
+    for (size_t i = 0; i < want.size(); ++i) CHECK_EQ(p.sel.iat((int64_t)i), want[i]);
+    CHECK(p.holds(1, 1, 1)); CHECK(p.holds(2, 3, 1)); CHECK(p.holds(3, 2, 1)); CHECK(p.holds(11, 0, 1));
+    for (int64_t b : { 0, 4, 5, 6, 7, 8, 9, 10 }) CHECK(p.untouched(b));
+}
+
+/* A bad cold entry is refused before any byte moves: a slot past the store, a scratch page past the
+ * pool, and two cold positions that would write one page. */
+TEST(qsa_page_refuses_a_cold_entry_it_cannot_serve_before_writing) {
+    Page a({ rad_kv_cold_entry(0), rad_kv_cold_entry(Page::slots) }, { 1, 2 }, 1, 0);
+    CHECK_EQ(a.go(), (int)RAD_E_INVAL);
+    CHECK(a.untouched(1)); CHECK_EQ(a.sel.iat(0), (int64_t)rad_kv_cold_entry(0));
+    Page b({ rad_kv_cold_entry(0), rad_kv_cold_entry(1) }, { 1, Page::blocks }, 1, 0);
+    CHECK_EQ(b.go(), (int)RAD_E_INVAL);
+    CHECK(b.untouched(1));
+    Page c({ rad_kv_cold_entry(0), rad_kv_cold_entry(1) }, { 4, 4 }, 1, 0);
+    CHECK_EQ(c.go(), (int)RAD_E_INVAL);
+    CHECK(c.untouched(4));
+}
+
+/* The optional counter operand: the pager adds the cold entries it rewrote (not the width of the
+ * selection) to what it already holds, launch after launch, so a caller reads how much a run paged
+ * with one copy at the end. A refused launch adds nothing, and a selection with no cold entry adds
+ * nothing. */
+TEST(qsa_page_adds_the_cold_entries_it_rewrote_to_its_counter) {
+    T paged(RAD_I64, {1});
+    paged.n({ 40 });
+    Page a({ 3, rad_kv_cold_entry(1), rad_kv_cold_entry(3),  rad_kv_cold_entry(2), -1, 9 },
+           { 0, 1, 2,  3, 4, 5 }, 2, 0);
+    CHECK_OK(a.go(&paged));
+    CHECK_EQ(paged.iat(0), 43LL);
+    Page none({ 3, 7, -1 }, { 0, 1, 2 }, 2, 0);
+    CHECK_OK(none.go(&paged));
+    CHECK_EQ(paged.iat(0), 43LL);
+    Page bad({ rad_kv_cold_entry(0), rad_kv_cold_entry(Page::slots) }, { 1, 2 }, 1, 0);
+    CHECK_EQ(bad.go(&paged), (int)RAD_E_INVAL);
+    CHECK_EQ(paged.iat(0), 43LL);
+    Page again({ rad_kv_cold_entry(4), 2 }, { 5, 6 }, 1, 0);
+    CHECK_OK(again.go(&paged));
+    CHECK_EQ(paged.iat(0), 44LL);
+}
+
+/* The page cache (`tags`, docs/OPS.md): a row's scratch pages keep the slot they last received.
+ * Launch 1 has empty tags, so every cold entry is a miss: copied into the row's free pages in
+ * order and tagged. Launch 2 selects two of those slots again (in other positions) and one new
+ * one: the two are hits, rewritten to the pages that already hold them with no copy, and the new
+ * one takes the first page no hit took. Both counters, and the pool bytes a hit leaves alone. */
+TEST(qsa_page_with_tags_rewrites_a_repeated_slot_to_the_page_holding_it_without_a_copy) {
+    Page p({ rad_kv_cold_entry(4), 3, rad_kv_cold_entry(0),
+             rad_kv_cold_entry(2), -1, rad_kv_cold_entry(1) },
+           { 6, 7, 8,  9, 10, 11 }, 2, 1);
+    T tags(RAD_I32, {2, 3}), paged(RAD_I64, {1}), hits(RAD_I64, {1});
+    tags.n({ 0, 0, 0,  0, 0, 0 }); paged.n({ 0 }); hits.n({ 0 });
+    auto go = [&]() {
+        A a; a.t(p.sel).t(p.store).t(p.pool).t(p.scratch).t(paged).t(tags).t(hits);
+        a.i("M", p.M).i("topk", p.topk).i("blocks", 6).i("seqs", 1).i("block_bytes", Page::bb);
+        return run("qsa_page", a);
+    };
+    CHECK_OK(go());
+    const std::vector<int64_t> s1 = { 6, 3, 7,  9, -1, 10 }, t1 = { 5, 1, 0,  3, 2, 0 };
+    for (size_t i = 0; i < s1.size(); ++i) { CHECK_EQ(p.sel.iat((int64_t)i), s1[i]); CHECK_EQ(tags.iat((int64_t)i), t1[i]); }
+    CHECK(p.holds(6, 4, 1)); CHECK(p.holds(7, 0, 1)); CHECK(p.holds(9, 2, 1)); CHECK(p.holds(10, 1, 1));
+    CHECK(p.untouched(8)); CHECK(p.untouched(11));
+    CHECK_EQ(paged.iat(0), 4LL); CHECK_EQ(hits.iat(0), 0LL);
+
+    /* Poison the hit pages: a hit must not copy, so the poison stays (the engine never writes a
+     * scratch page behind the pager; the poison only proves no copy ran). */
+    p.pool.mem[(size_t)(7 * Page::bb)] = 0x11;
+    p.sel.n({ rad_kv_cold_entry(0), rad_kv_cold_entry(3), rad_kv_cold_entry(4),
+              -1, rad_kv_cold_entry(2), 5 });
+    CHECK_OK(go());
+    const std::vector<int64_t> s2 = { 7, 8, 6,  -1, 9, 5 }, t2 = { 5, 1, 4,  3, 2, 0 };
+    for (size_t i = 0; i < s2.size(); ++i) { CHECK_EQ(p.sel.iat((int64_t)i), s2[i]); CHECK_EQ(tags.iat((int64_t)i), t2[i]); }
+    CHECK_EQ(p.pool.mem[(size_t)(7 * Page::bb)], 0x11);
+    CHECK(p.holds(8, 3, 1)); CHECK(p.holds(6, 4, 1)); CHECK(p.holds(9, 2, 1));
+    CHECK_EQ(paged.iat(0), 8LL); CHECK_EQ(hits.iat(0), 3LL);
+}
+
+/* What the attention reads does not depend on the cache: over a run of launches whose selections
+ * drift (most slots kept, some swapped, positions shuffled), every position of every launch names
+ * a page holding exactly the bytes the uncached pager's page for it holds (both the store slot's
+ * fragment); resident and empty entries are the same ids. The hits are at least the slots a row
+ * shares with its previous selection, and the counters add up. A tag naming a slot whose bytes
+ * changed is stale, which is why the engine clears the tags whenever a slot is freed: cleared,
+ * the next launch copies the new bytes. */
+TEST(qsa_page_with_tags_gives_the_attention_the_bytes_the_uncached_pager_gives) {
+    const int64_t M = 2, topk = 15, w = topk + 1, slots = 48, bb = 24, res = 8;
+    const int64_t blocks = res + M * w;
+    std::mt19937 rng(29);
+    T store(RAD_U8, {slots, bb});
+    for (auto& b : store.mem) b = (uint8_t)rng();
+    T pool_c(RAD_U8, {blocks, bb}), pool_u(RAD_U8, {blocks, bb});
+    for (int64_t i = 0; i < blocks * bb; ++i) pool_c.mem[(size_t)i] = pool_u.mem[(size_t)i] = (uint8_t)(i * 7);
+    /* Scratch pages after the resident blocks, shuffled. */
+    std::vector<int64_t> ids;
+    for (int64_t i = 0; i < M * w; ++i) ids.push_back(res + i);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    T scratch(RAD_I32, {M, w}); scratch.n(ids);
+    T tags(RAD_I32, {M, w}), paged(RAD_I64, {1}), hits(RAD_I64, {1}), paged_u(RAD_I64, {1});
+    std::fill(tags.mem.begin(), tags.mem.end(), (uint8_t)0);
+    paged.n({ 0 }); hits.n({ 0 }); paged_u.n({ 0 });
+    std::vector<std::vector<int64_t>> prev((size_t)M);
+    int64_t want_paged = 0, min_hits = 0;
+    for (int step = 0; step < 12; ++step) {
+        if (step == 8) {
+            /* A slot reused for another block: the engine clears the tags first. */
+            for (int64_t i = 0; i < bb; ++i) store.mem[(size_t)(5 * bb + i)] ^= 0x5a;
+            std::fill(tags.mem.begin(), tags.mem.end(), (uint8_t)0);
+            for (auto& v : prev) v.clear();
+        }
+        std::vector<int64_t> sv;
+        for (int64_t m = 0; m < M; ++m) {
+            /* Keep most of the previous cold slots, swap a few, refill. */
+            std::vector<int64_t> keep;
+            for (int64_t sl : prev[(size_t)m]) if (rng() % 5) keep.push_back(sl);
+            std::vector<int64_t> cold = keep;
+            const int64_t n_cold = 9 + (int64_t)(rng() % 5);
+            while ((int64_t)cold.size() < n_cold) {
+                const int64_t sl = (int64_t)(rng() % slots);
+                if (std::find(cold.begin(), cold.end(), sl) == cold.end()) cold.push_back(sl);
+            }
+            if ((int64_t)cold.size() > n_cold) cold.resize((size_t)n_cold);
+            for (int64_t sl : cold)
+                min_hits += std::find(prev[(size_t)m].begin(), prev[(size_t)m].end(), sl) != prev[(size_t)m].end();
+            std::vector<int64_t> row;
+            for (int64_t sl : cold) row.push_back(rad_kv_cold_entry((int32_t)sl));
+            while ((int64_t)row.size() < w) row.push_back(rng() % 3 ? (int64_t)(rng() % res) : -1);
+            std::shuffle(row.begin(), row.end(), rng);
+            sv.insert(sv.end(), row.begin(), row.end());
+            prev[(size_t)m] = cold;
+            want_paged += (int64_t)cold.size();
+        }
+        T sel_c(RAD_I32, {M, w}), sel_u(RAD_I32, {M, w});
+        sel_c.n(sv); sel_u.n(sv);
+        /* The uncached pager's scratch: a page a position, the same pool ids. */
+        A a; a.t(sel_c).t(store).t(pool_c).t(scratch).t(paged).t(tags).t(hits);
+        a.i("M", M).i("topk", topk).i("blocks", blocks).i("seqs", M).i("block_bytes", bb);
+        CHECK_OK(run("qsa_page", a));
+        A u; u.t(sel_u).t(store).t(pool_u).t(scratch).t(paged_u);
+        u.i("M", M).i("topk", topk).i("blocks", blocks).i("seqs", M).i("block_bytes", bb);
+        CHECK_OK(run("qsa_page", u));
+        int64_t bad = 0;
+        for (int64_t i = 0; i < M * w; ++i) {
+            const int64_t c = sel_c.iat(i), x = sel_u.iat(i);
+            if ((c < 0) != (x < 0) || (c < 0 && c != x)) { ++bad; continue; }
+            if (c >= 0 && std::memcmp(pool_c.mem.data() + c * bb, pool_u.mem.data() + x * bb, (size_t)bb)) ++bad;
+            if (sv[(size_t)i] <= -2 &&
+                std::memcmp(pool_c.mem.data() + c * bb, store.mem.data() + (-2 - sv[(size_t)i]) * bb, (size_t)bb))
+                ++bad;
+        }
+        CHECK_EQ(bad, 0LL);
+    }
+    CHECK_EQ(paged.iat(0), want_paged);
+    CHECK_EQ(paged_u.iat(0), want_paged);
+    CHECK(hits.iat(0) >= min_hits);
+    CHECK(min_hits > want_paged / 2);
+    std::printf("    page cache: %lld of %lld cold entries served without a copy (at least %lld shared "
+                "with the row's previous selection)\n", (long long)hits.iat(0), (long long)want_paged,
+                (long long)min_hits);
+}
+
+/* With tags, refused before any write as without: a slot outside the store, a taken page outside
+ * the pool, two taken pages with one id; and tags of the wrong dtype or narrower than the rows. */
+TEST(qsa_page_with_tags_refuses_what_it_cannot_serve_before_writing) {
+    auto go = [](Page& p, T& tags) {
+        A a; a.t(p.sel).t(p.store).t(p.pool).t(p.scratch).tnull().t(tags);
+        a.i("M", p.M).i("topk", p.topk).i("blocks", 6).i("seqs", 1).i("block_bytes", Page::bb);
+        return run("qsa_page", a);
+    };
+    T tags(RAD_I32, {1, 2}); tags.n({ 0, 0 });
+    Page a({ rad_kv_cold_entry(0), rad_kv_cold_entry(Page::slots) }, { 1, 2 }, 1, 0);
+    CHECK_EQ(go(a, tags), (int)RAD_E_INVAL);
+    CHECK(a.untouched(1)); CHECK_EQ(tags.iat(0), 0LL);
+    Page b({ rad_kv_cold_entry(0), rad_kv_cold_entry(1) }, { 1, Page::blocks }, 1, 0);
+    CHECK_EQ(go(b, tags), (int)RAD_E_INVAL);
+    CHECK(b.untouched(1)); CHECK_EQ(tags.iat(0), 0LL);
+    Page c({ rad_kv_cold_entry(0), rad_kv_cold_entry(1) }, { 4, 4 }, 1, 0);
+    CHECK_EQ(go(c, tags), (int)RAD_E_INVAL);
+    CHECK(c.untouched(4));
+    /* An id outside the pool on a page no cold position takes is not read. */
+    Page d({ rad_kv_cold_entry(0), 3 }, { 4, Page::blocks }, 1, 0);
+    CHECK_OK(go(d, tags));
+    CHECK_EQ(d.sel.iat(0), 4LL); CHECK_EQ(tags.iat(0), 1LL);
+    Page e({ rad_kv_cold_entry(0), 3 }, { 4, 5 }, 1, 0);
+    T narrow(RAD_I32, {1, 1}); narrow.n({ 0 });
+    CHECK_EQ(go(e, narrow), (int)RAD_E_SHAPE);
+    T wrong(RAD_I64, {1, 2}); wrong.n({ 0, 0 });
+    CHECK_EQ(go(e, wrong), (int)RAD_E_DTYPE);
+    CHECK(e.untouched(4)); CHECK_EQ(e.sel.iat(0), (int64_t)rad_kv_cold_entry(0));
+}
+
 /* dflash_conv: tap 0 always, tap 1 only past a block's first row; each tap's coefficient is base
  * plus its group's delta, read from the first taps * NG columns of a twice-as-wide row. */
 TEST(dflash_conv_resets_its_taps_at_each_block) {
@@ -10460,6 +10750,8 @@ std::vector<Geo> geometries() {
                                     .s("dtype", "bf16")),
         G("qsa_work", "M", 6, a.i("M", R).i("n", 32).i("ratio", 4).i("ring", 6).i("seqs", 2)
                               .i("work", 8).s("dtype", "bf16")),
+        G("qsa_page", "M", 4, a.i("M", R).i("topk", 3).i("blocks", 6).i("seqs", 2)
+                              .i("block_bytes", 16)),
         G("dflash_conv", "T", 6, a.i("T", R).i("hidden_size", 32).i("taps", 2).i("group_size", 16)
                                  .i("NG", 2).i("block_size", 4).s("dtype", "bf16")),
         G("scale_rows", "M", 3, a.i("M", R).i("n", 8).s("act", "sigmoid").s("dtype", "f32")),
@@ -11093,6 +11385,65 @@ TEST(gdn_recurrent_anchor_fits_a_small_heads_block) {
     CHECK(r.differ_one > 0);
     const int one[4] = { 1, 1, 1, 1 };
     CHECK_EQ(anchor_against_per_candidate(16, 16, 8, one).status, RAD_E_SHAPE);
+}
+
+/* Why window residency must keep the drafts, not only the verified text, byte for byte. The same
+ * four tokens, all accepted, run as two steps of two or as four of one. With an f32 state the
+ * anchor replays them exactly, so the last token's `o` does not depend on the split; with an f16
+ * state (--state-cache-dtype f16) the anchor is rounded each time it is published and a replayed
+ * token reads f16 factors where the step that ran it read f32, so the split -- which is how many
+ * drafts each step accepted -- changes `o`, and so the text. A residency run whose drafts differ
+ * (a cold block read as absent by the head) diverged only under an f16 state. */
+namespace {
+std::vector<uint8_t> anchor_last_o(uint32_t sdt, const std::vector<int>& split) {
+    const int64_t K = 64, V = 64, H = 1, NT = 4;
+    uint32_t rs = 91;
+    auto rnd = [&rs]() { rs = rs * 1664525u + 1013904223u; return (float)((int)(rs >> 9) % 2001 - 1000) / 1000.0f; };
+    std::vector<float> qv(NT * K), kv(NT * K), vv(NT * V), avv(NT), bvv(NT), zv(NT * V), sv(V * K);
+    for (auto* p : { &qv, &kv, &vv, &avv, &bvv, &zv, &sv }) for (auto& x : *p) x = rnd();
+    for (auto& x : sv) x *= 0.1f;
+    T alog(RAD_F32, {H}); alog.f({-2.0f});
+    T dtb(RAD_F32, {H}); dtb.f({-1.0f});
+    T nw(RAD_F32, {V}); nw.f(std::vector<float>((size_t)V, 1.0f));
+    T st(sdt, {6, H, V, K});
+    for (int64_t i = 0; i < V * K; ++i) st_dt(sdt, st.t.data, 2 * V * K + i, sv[(size_t)i]);
+    T idx(RAD_I32, {1, 6}); idx.n({0, 1, 2, 3, 4, 5});   /* one window, never shifting */
+    std::vector<uint8_t> last;
+    int64_t t0 = 0, prev = 1;
+    for (const int ql : split) {
+        auto sub = [&](const std::vector<float>& x, int64_t w) {
+            return std::vector<float>(x.begin() + t0 * w, x.begin() + (t0 + ql) * w);
+        };
+        T q(RAD_BF16, {ql, 1, K}); q.f(sub(qv, K));
+        T k(RAD_BF16, {ql, 1, K}); k.f(sub(kv, K));
+        T v(RAD_BF16, {ql, H, V}); v.f(sub(vv, V));
+        T av(RAD_BF16, {ql, H}); av.f(sub(avv, 1));
+        T bv(RAD_BF16, {ql, H}); bv.f(sub(bvv, 1));
+        T z(RAD_BF16, {ql, H, V}); z.f(sub(zv, V));
+        T na(RAD_I32, {1}); na.n({prev});               /* every token of the step before */
+        T cu(RAD_I32, {2}); cu.n({0, ql});
+        T o(RAD_F32, {ql, H, V});
+        A a; a.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(na).t(cu).t(z).t(nw)
+              .t(o).tnull().tnull().i("q_len", ql).i("head_k", K).i("head_v", V)
+              .i("n_head_v", H).d("scale", 0.125).d("eps", 1e-6).s("act", "silu")
+              .s("state_form", "anchor");
+        if (run("gdn_recurrent_update", a) < 0) return {};
+        last.assign(o.mem.begin() + (ql - 1) * V * 4, o.mem.begin() + ql * V * 4);
+        t0 += ql;
+        prev = ql;
+    }
+    return last;
+}
+}  /* namespace */
+
+TEST(gdn_anchor_text_is_independent_of_acceptance_at_f32_and_not_at_f16) {
+    const std::vector<uint8_t> a32 = anchor_last_o(RAD_F32, { 2, 2 }),
+                               b32 = anchor_last_o(RAD_F32, { 1, 1, 1, 1 }),
+                               a16 = anchor_last_o(RAD_F16, { 2, 2 }),
+                               b16 = anchor_last_o(RAD_F16, { 1, 1, 1, 1 });
+    REQUIRE(!a32.empty() && !b32.empty() && !a16.empty() && !b16.empty());
+    CHECK(a32 == b32);
+    CHECK(a16 != b16);
 }
 
 /* ================================================================== integer and packed stores
