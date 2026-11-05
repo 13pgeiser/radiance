@@ -21,8 +21,11 @@ extern "C" {
  * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default.
  *
  * 38: a per-layer KV recipe (--kv-recipe): RadBuildCtx gained kv_recipe and n_kv_recipe,
- * RadArchProbe kv_recipe_ok (rad_builder.h). */
-#define RAD_ABI_VERSION 38u
+ * RadArchProbe kv_recipe_ok (rad_builder.h).
+ *
+ * 39: a kv_recipe entry a second meaning, RAD_KVQ_ROTATED beside the layout (rad_builder.h); no
+ * struct moved. A plugin built at 38 would read a rotated layer as a layout it does not know. */
+#define RAD_ABI_VERSION 39u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
