@@ -95,8 +95,10 @@ struct ActFP8 {
             if (!q || !s) return RAD_E_INVAL;
         }
         if (i8) {
-            q8 = decl_b(b, nm.f("%s.q8", name), RAD_I8,  { m, n });
-            s8 = decl_b(b, nm.f("%s.s8", name), RAD_F32, { m, fp8_blocks(n) });
+            /* act_two: the hi and the lo codes side by side, and their scales */
+            const int64_t w = g.act_two ? 2 : 1;
+            q8 = decl_b(b, nm.f("%s.q8", name), RAD_I8,  { m, w * n });
+            s8 = decl_b(b, nm.f("%s.s8", name), RAD_F32, { m, w * ((n + g.act_group - 1) / g.act_group) });
             if (!q8 || !s8) return RAD_E_INVAL;
         }
         return (fp8_pair || i8) ? RAD_OK : RAD_E_INVAL;
@@ -707,6 +709,55 @@ struct RowParts {
 };
 
 /* ================================================================== one block-scaled linear */
+/* A linear stored as row slabs (slabckpt.py, `radiance_slabs`): its shard parts (each a checkpoint source's index in
+ * the linear's src list, the first row there, the rows), the TP chunks a part is cut in, and the rows each (part,
+ * chunk) gives each slab, part-major. */
+struct SlabLayout {
+    int     tp = 0, n_part = 0;
+    int     part_src[8] = {};
+    int64_t part_r0[8] = {}, part_n[8] = {};
+    int64_t cnt[32][3] = {};
+};
+/* `base`'s entry of `lay` ("base=TP|t:r0:n,...|c0,c1,c2/...;..."), or false. */
+inline bool slab_layout(const char* lay, const char* base, SlabLayout* o) {
+    if (!lay || !base) return false;
+    const size_t bl = std::strlen(base);
+    for (const char* p = lay; *p;) {
+        const char* e = std::strchr(p, ';');
+        const size_t len = e ? (size_t)(e - p) : std::strlen(p);
+        if (len > bl && !std::strncmp(p, base, bl) && p[bl] == '=') {
+            std::string v(p + bl + 1, len - bl - 1);
+            SlabLayout s;
+            const size_t a = v.find('|'), b = v.find('|', a + 1);
+            if (a == std::string::npos || b == std::string::npos) return false;
+            s.tp = std::atoi(v.substr(0, a).c_str());
+            std::string parts = v.substr(a + 1, b - a - 1), cnts = v.substr(b + 1);
+            for (size_t q = 0; q <= parts.size() && s.n_part < 8;) {
+                const size_t r = std::min(parts.find(',', q), parts.size());
+                long long t = 0, r0 = 0, n = 0;
+                if (std::sscanf(parts.c_str() + q, "%lld:%lld:%lld", &t, &r0, &n) != 3) return false;
+                s.part_src[s.n_part] = (int)t, s.part_r0[s.n_part] = r0, s.part_n[s.n_part] = n;
+                ++s.n_part;
+                q = r + 1;
+            }
+            int i = 0;
+            for (size_t q = 0; q <= cnts.size() && i < 32; ++i) {
+                const size_t r = std::min(cnts.find('/', q), cnts.size());
+                long long c0 = 0, c1 = 0, c2 = 0;
+                if (std::sscanf(cnts.c_str() + q, "%lld,%lld,%lld", &c0, &c1, &c2) != 3) return false;
+                s.cnt[i][0] = c0, s.cnt[i][1] = c1, s.cnt[i][2] = c2;
+                q = r + 1;
+            }
+            if (s.tp < 1 || i != s.n_part * s.tp) return false;
+            *o = s;
+            return true;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return false;
+}
+
 struct LinearFP8 {
     rad_weight w = 0, ws = 0;
     rad_op     op = 0;
@@ -727,6 +778,18 @@ struct LinearFP8 {
      * writes E4M3. Read from the weight's encoding. */
     bool       i8 = false;
     rad_op     op_q = 0;
+    /* Row slabs (SlabLayout): the slabs' linears, each over its rows of the weight at its own width, their outputs'
+     * planes, the gather back to the weight's row order and its stored index. Empty: one weight, as everywhere. */
+    std::vector<LinearFP8> slabs;
+    rad_buf    slab_y[3] = { 0, 0, 0 };
+    int64_t    slab_n[3] = { 0, 0, 0 };
+    rad_weight slab_gidx = 0;
+    rad_op     op_gather = 0;
+    bool       slab_mapped = false;   /* probe() made the slabs' name maps */
+    /* The weight a prefetch reads ahead: the stored one, or the middle slab's. */
+    rad_weight lead_w() const { return slabs.empty() ? w : slabs[1].w; }
+    /* The int8 input's row pitches, codes and scales: K and K / act_group, twice each at act_two */
+    int64_t    q8_pitch = 0, s8_pitch = 0;
     /* OCP-MXFP4 weight read by `gemm_nt_q` at dtype mxfp4a8 against the usual E4M3 activation pair:
      * e2m1 codes with one E8M0 exponent per 32 of K (libquant `codes=fp4_e2m1 group=32
      * scale=e8m0`). libr4d folds each block's exponent into the e4m3 operand against a per-row
@@ -791,6 +854,12 @@ struct LinearFP8 {
      * are the same as for declare(). */
     int  probe(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                std::initializer_list<const char*> src);
+    /* Row slabs: the slabs' name maps (and the gather indexes'), and the linear as its slabs. */
+    int  map_slabs(RadBuilder* b, Names& nm, const char* base, const SlabLayout& sl,
+                   std::initializer_list<const char*> src);
+    int  declare_slabs(RadBuilder* b, Names& nm, const Geom& g, const char* base, const SlabLayout& sl,
+                       int shard, RadWeightGroup grp, std::initializer_list<const char*> src,
+                       const ActFP8& a, rad_buf y, int64_t max_rows);
 
     /* `base` is the declared name without suffix ("blk.7.ffn_gate_up"); the logical weight is
      * `<base>.weight` with views `.weight` (codes) and `.scale`. `src` is one checkpoint name, or
@@ -927,8 +996,10 @@ inline W8hForm linear_w8h_form(const RadEncoding& e) {
         return W8hForm::None;
     const RadEncPlane* sc = rad_enc_plane(&e, "scale");
     const bool two = linear_w8h_scale2(e), rowf = linear_w8h_rowf(e);
+    /* (an int8 weight may take its scale per 32 columns: served at act_group 32, i8a8h32) */
     if (!sc || (sc->dtype != RAD_BF16 && !two && !rowf) || sc->block[0] != 1 ||
-        sc->block[1] != (rowf ? 0 : RAD_FP8_BLOCK))
+        (sc->block[1] != (rowf ? 0 : RAD_FP8_BLOCK) &&
+         !(sc->block[1] == 32 && e.n_planes == 2 && e.plane[0].dtype == RAD_I8)))
         return W8hForm::None;
     const uint32_t cd = e.plane[0].dtype;
     /* A vector grid: one code a [1 x V] run of columns, an i8 grid {E x V}. */
@@ -944,16 +1015,21 @@ inline W8hForm linear_w8h_form(const RadEncoding& e) {
                      cd == RAD_U6 || cd == RAD_U7 || cd == RAD_U8;
     if (e.plane[0].block[1] != 1) return W8hForm::None;
     if (e.n_planes == 2) return cd == RAD_I8 ? W8hForm::I8 : sgn ? W8hForm::Signed : W8hForm::None;
-    if (e.n_planes - (trellis ? linear_w8h_mad(e) + (rowf ? 1 : 0) : 0) != (two ? 4 : 3) || !uns)
+    /* a trellis's extra planes: the computed code's constants, the column factors, tcq_x's top bits */
+    const int extra = trellis ? linear_w8h_mad(e) + (rowf ? 1 : 0) + (rad_enc_plane(&e, "codes.x") ? 1 : 0) : 0;
+    if (e.n_planes - extra != (two ? 4 : 3) || !uns)
         return W8hForm::None;
     /* A trellis: the codes a bitshift trellis shifts in down each column, an i8 value a state. */
     if (trellis) {
         const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
         if (!tp) return W8hForm::None;
-        const int64_t S = tp->extent[0];
-        return tp->kind == RAD_PLANE_TABLE && tp->dtype == RAD_I8 && tp->extent[1] == 1 &&
-                       tp->block[0] > 0 && S > ((int64_t)1 << rad_dtype_bits(cd)) && S <= 65536 &&
-                       (S & (S - 1)) == 0
+        /* a computed code's table may be the marker [1, L] (libquant from 2026-11-03): its state bits, the values
+         * computed from A and B, to 2^20 states; otherwise the 2^L values themselves, to 2^16 */
+        const bool marker = linear_w8h_mad(e) && tp->extent[0] == 1 && tp->extent[1] > 1 && tp->extent[1] <= 20;
+        const int64_t S = marker ? (int64_t)1 << tp->extent[1] : tp->extent[0];
+        return tp->kind == RAD_PLANE_TABLE && tp->dtype == RAD_I8 && (marker || tp->extent[1] == 1) &&
+                       tp->block[0] > 0 && S > ((int64_t)1 << rad_dtype_bits(cd)) &&
+                       S <= (marker ? ((int64_t)1 << 20) : 65536) && (S & (S - 1)) == 0
                    ? W8hForm::Trellis : W8hForm::None;
     }
     const RadEncPlane* zp = rad_enc_plane(&e, "zero");
@@ -1066,12 +1142,143 @@ inline bool linear_is_paro_w5(const RadEncoding& e) {
            zp->dtype == RAD_U8 && zp->block[0] == 1 && zp->block[1] == RAD_FP8_BLOCK;
 }
 
+/* A slab's pieces, part-major then chunk: its rows of each (part, chunk), from the reordered checkpoint. */
+inline int LinearFP8::map_slabs(RadBuilder* b, Names& nm, const char* base, const SlabLayout& sl,
+                                std::initializer_list<const char*> src) {
+    std::vector<const char*> sv(src);
+    for (int s = 0; s < 3; ++s) {
+        RadNameMap m = map_base(nm.f("%s.s%d.weight", base, s), RAD_MAP_ROWS);
+        for (int p = 0; p < sl.n_part; ++p) {
+            if (sl.part_src[p] < 0 || sl.part_src[p] >= (int)sv.size()) {
+                fprintf(stderr, "radiance: '%s' slab part %d names source %d of %zu\n", base, p, sl.part_src[p], sv.size());
+                return RAD_E_INVAL;
+            }
+            const int64_t ch = sl.part_n[p] / sl.tp;
+            for (int c = 0; c < sl.tp; ++c) {
+                const int64_t* k = sl.cnt[p * sl.tp + c];
+                if (!k[s]) continue;
+                if (m.n_src >= 8) {
+                    fprintf(stderr, "radiance: '%s' slab %d needs more than 8 pieces\n", base, s);
+                    return RAD_E_INVAL;
+                }
+                m.src[m.n_src] = sv[(size_t)sl.part_src[p]];
+                m.src_index[m.n_src] = (int)(sl.part_r0[p] + c * ch + (s > 0 ? k[0] : 0) + (s > 1 ? k[1] : 0));
+                m.src_rows[m.n_src] = k[s];
+                ++m.n_src;
+            }
+        }
+        if (m.n_src && rad_decl_name_map(b, &m) < 0) {
+            fprintf(stderr, "radiance: '%s' slab %d: its name map (%d pieces) was refused\n", base, s, m.n_src);
+            return RAD_E_INVAL;
+        }
+    }
+    /* both gathers' indexes ride in the container, whatever world the convert runs at */
+    for (int R : { 1, 2 })
+        if (sl.tp % R == 0)
+            if (map_copy(b, nm.f("%s.slab_gidx_tp%d", base, R), nm.f("%s.slab_gidx_tp%d", base, R)) < 0) {
+                fprintf(stderr, "radiance: '%s': the gather index %s.slab_gidx_tp%d was not mapped\n", base, base, R);
+                return RAD_E_INVAL;
+            }
+    return RAD_OK;
+}
+
+inline int LinearFP8::declare_slabs(RadBuilder* b, Names& nm, const Geom& g, const char* base,
+                                    const SlabLayout& sl, int shard, RadWeightGroup grp,
+                                    std::initializer_list<const char*> src, const ActFP8& a, rad_buf y,
+                                    int64_t max_rows) {
+    const int R = g.world > 0 ? g.world : 1, r = g.rank;
+    if (sl.tp % R) {
+        fprintf(stderr, "radiance: '%s' is stored as row slabs cut for %d ranks, not %d\n", base, sl.tp, R);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!slab_mapped) RAD_ARCH_TRY(map_slabs(b, nm, base, sl, src));
+    slab_mapped = true;
+    const int per = sl.tp / R;              /* a rank's TP chunks of each part */
+    const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
+    slabs.assign(3, LinearFP8{});
+    int64_t n_all = 0;
+    for (int s = 0; s < 3; ++s) {
+        int64_t loc[8] = {};
+        int np = 0;
+        int64_t n_local = 0, n_glob = 0;
+        for (int p = 0; p < sl.n_part; ++p) {
+            int64_t l = 0, gsum = 0;
+            for (int c = 0; c < sl.tp; ++c) {
+                gsum += sl.cnt[p * sl.tp + c][s];
+                if (c / per == r) l += sl.cnt[p * sl.tp + c][s];
+            }
+            if (gsum) loc[np++] = l;        /* a part with no rows in this slab is no part of it */
+            n_local += l;
+            n_glob += gsum;
+        }
+        slab_n[s] = n_local;
+        if (!n_glob) continue;
+        LinearFP8& L = slabs[(size_t)s];
+        L.mapped = true;
+        L.access = access;
+        slab_y[s] = decl_b(b, nm.f("%s.s%d.y", base, s), RAD_BF16, { hi, n_local });
+        if (!slab_y[s]) {
+            fprintf(stderr, "radiance: '%s' slab %d: its [%lld, %lld] plane was refused\n", base, s, (long long)hi, (long long)n_local);
+            return RAD_E_INVAL;
+        }
+        const char* sb = nm.f("%s.s%d", base, s);
+        fprintf(stderr, "radiance: '%s' slab %d: %lld rows a rank in %d parts\n", base, s, (long long)n_local, np);
+        switch (np) {
+        case 1: RAD_ARCH_TRY(L.declare(b, nm, g, sb, n_local, K, shard, grp, src, a, slab_y[s], max_rows, { loc[0] })); break;
+        case 2: RAD_ARCH_TRY(L.declare(b, nm, g, sb, n_local, K, shard, grp, src, a, slab_y[s], max_rows, { loc[0], loc[1] })); break;
+        case 3: RAD_ARCH_TRY(L.declare(b, nm, g, sb, n_local, K, shard, grp, src, a, slab_y[s], max_rows, { loc[0], loc[1], loc[2] })); break;
+        case 4: RAD_ARCH_TRY(L.declare(b, nm, g, sb, n_local, K, shard, grp, src, a, slab_y[s], max_rows, { loc[0], loc[1], loc[2], loc[3] })); break;
+        default: fprintf(stderr, "radiance: '%s' slab %d has %d parts\n", base, s, np); return RAD_E_INVAL;
+        }
+        if (!L.i8) {
+            fprintf(stderr, "radiance: '%s' is a row slab of a weight that is not an int8 trunk linear\n", sb);
+            return RAD_E_UNSUPPORTED;
+        }
+        n_all += n_local;
+    }
+    if (n_all != N) {
+        fprintf(stderr, "radiance: '%s' row slabs hold %lld rows a rank, the linear %lld\n", base,
+                (long long)n_all, (long long)N);
+        return RAD_E_SHAPE;
+    }
+    i8 = true;                              /* as its slabs: no fused gated fold over it */
+    /* Both worlds' indexes are viewed: the converter writes only the weights a declare views, and a container made at
+     * one rank must still serve two. The other world's stays unread (its rows on every rank). */
+    rad_weight gw[3] = { 0, 0, 0 };
+    for (int W : { 1, 2 }) {
+        if (sl.tp % W) continue;
+        const bool mine = W == R && R > 1;           /* this world's, sharded: a rank declares its own share */
+        gw[W] = decl_w(b, nm.f("%s.slab_gidx_tp%d", base, W), RAD_I16, { mine ? N : N * R }, access,
+                       mine ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp);
+    }
+    const char* gn = nm.f("%s.slab_gidx_tp%d", base, R);
+    slab_gidx = R <= 2 ? gw[R] : 0;
+    if (!slab_gidx) {
+        fprintf(stderr, "radiance: '%s': the gather index %s [%lld] int16 was refused\n", base, gn, (long long)(N * R));
+        return RAD_E_INVAL;
+    }
+    op_gather = rw(b, RAD_OP(b, "gather_cols3",
+                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", N), RAD_STR("dtype", "bf16")),
+                             RAD_WEIGHTS(slab_gidx)),
+                   { slab_y[0], slab_y[1], slab_y[2] }, { y });
+    if (!op_gather) fprintf(stderr, "radiance: '%s': its gather_cols3 op was refused\n", base);
+    return op_gather ? RAD_OK : RAD_E_INVAL;
+}
+
 inline int LinearFP8::probe(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
+    SlabLayout sl;
+    const bool slabbed = slab_layout(g.slabs, base, &sl);
     const char* wn = nm.f("%s.weight", base);
-    RAD_ARCH_TRY(map_linear(b, wn, src));
-    mapped = true;
+    if (slabbed) {                          /* no <base>.weight: the slabs' maps, the middle one's encoding */
+        RAD_ARCH_TRY(map_slabs(b, nm, base, sl, src));
+        slab_mapped = true;
+        wn = nm.f("%s.s1.weight", base);
+    } else {
+        RAD_ARCH_TRY(map_linear(b, wn, src));
+        mapped = true;
+    }
     RadEncoding enc{};
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
@@ -1190,6 +1397,16 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
     N = n_out;
     K = n_in;
     if (N <= 0 || K <= 0 || src.size() == 0) return RAD_E_INVAL;
+    {
+        SlabLayout sl;
+        if (slab_layout(g.slabs, base, &sl)) {
+            if (span_hi > 0) {
+                fprintf(stderr, "radiance: '%s' is stored as row slabs, which an uneven shard does not cut\n", base);
+                return RAD_E_UNSUPPORTED;
+            }
+            return declare_slabs(b, nm, g, base, sl, shard, grp, src, a, y, max_rows);
+        }
+    }
 
     /* Name map first: the weight's encoding, looked up through it, picks the branch below. */
     const char* wn = nm.f("%s.weight", base);
@@ -1253,6 +1470,14 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
     const bool rot8 = known && (linear_is_w8h(enc) || asym);
     i8 = known && (linear_is_w8(enc) || rot8);
     if (i8) {
+        /* the weight's scale columns: 128, or 32 for an int8 weight served at act_group 32 */
+        const RadEncPlane* scp = rad_enc_plane(&enc, "scale");
+        const int64_t wg = !asym && scp && scp->block[1] == 32 ? 32 : RAD_FP8_BLOCK;
+        if (wg == 32 && g.act_group != 32) {
+            fprintf(stderr, "radiance: '%s' has a scale per 32 columns, served only at "
+                            "quantization_config.act_group=32\n", wn);
+            return RAD_E_INVAL;
+        }
         if (stored) {
             fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
                             "may\n", wn, stored);
@@ -1287,9 +1512,12 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
         const char* cv = form == W8hForm::Zero    ? "codes,zero"
                        : form == W8hForm::Table ? "codes,table"
                        : form == W8hForm::Grid  ? "codes,grid"
-                       : form == W8hForm::Trellis ? (linear_w8h_mad(enc) ? "codes,trellis,trellis.mad"
-                                                                          : "codes,trellis")
-                                                : "codes";
+                       : form == W8hForm::Trellis
+                           ? (rad_enc_plane(&enc, "codes.x")      /* tcq_x's top bits too */
+                                  ? (linear_w8h_mad(enc) ? "codes,trellis,trellis.mad,codes.x"
+                                                         : "codes,trellis,codes.x")
+                                  : linear_w8h_mad(enc) ? "codes,trellis,trellis.mad" : "codes,trellis")
+                           : "codes";
         /* Declared at the stored codes' dtype; the kernel's layout keeps them at that width
          * (libr4d's r4d_iqr_layout.cpp). */
         w  = decl_view(b, wn, nullptr, cv, enc.plane[0].dtype, { N, K }, access, shard, grp,
@@ -1303,7 +1531,7 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
                                                 access, shard, grp, rp.w, rp.n)
              : two ? decl_view(b, sn, wn, "scale,scale.1", RAD_F8E4M3, { N, K }, access, shard,
                                grp, rp.w, rp.n)
-                   : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / RAD_FP8_BLOCK }, access,
+                   : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / wg }, access,
                                shard, grp, rp.w, rp.n);
         if (!w || !ws) return RAD_E_INVAL;
         if (span_hi > 0) {
@@ -1324,18 +1552,33 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
                         (long long)span_hi, RAD_FP8_BLOCK);
                 return RAD_E_INVAL;
             }
-            RAD_ARCH_TRY(rad_weight_shard_span(b, ws, col ? span_lo / RAD_FP8_BLOCK : span_lo,
-                                               col ? span_hi / RAD_FP8_BLOCK : span_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, ws, col ? span_lo / wg : span_lo,
+                                               col ? span_hi / wg : span_hi));
         }
         const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
+        /* quantization_config.act_group=32: a scale per 32 activation columns, read by the
+         * prefill tiles at i8a8h32 -- rotated int8 and IQR weights only */
+        const bool ag32 = g.act_group == 32;
+        if (g.act_group != RAD_FP8_BLOCK && (!ag32 || !rot8 || asym || a.q8_fed)) {
+            fprintf(stderr, "radiance: '%s': activation scales per %lld columns serve a rotated int8 "
+                            "or IQR weight quantising its own input\n", wn, (long long)g.act_group);
+            return RAD_E_INVAL;
+        }
+        if (g.act_two && !ag32) {
+            fprintf(stderr, "radiance: '%s': quantization_config.act_two needs act_group 32\n", wn);
+            return RAD_E_INVAL;
+        }
+        q8_pitch = (g.act_two ? 2 : 1) * K;
+        s8_pitch = (g.act_two ? 2 : 1) * (K / g.act_group);
         if (!a.q8_fed)
-            op_q = rw(b, RAD_OP(b, rot8 ? "had_quant_act_i8g" : "quant_act_i8g",
+            op_q = rw(b, RAD_OP(b, g.act_two ? "had_quant_act_i8g32x2" : ag32 ? "had_quant_act_i8g32"
+                                 : rot8 ? "had_quant_act_i8g" : "quant_act_i8g",
                      RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", K),
-                                RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "bf16")),
+                                RAD_INT("group", ag32 ? 32 : RAD_FP8_BLOCK), RAD_STR("dtype", "bf16")),
                      RAD_NOWEIGHTS),
                   { a.x }, { a.q8, a.s8 });
         const char* qdt = asym ? (enc.plane[0].dtype == RAD_U5 ? "w5a8i8" : "w4a8i8_asym")
-                               : rot8 ? "i8a8h" : "i8a8";
+                               : rot8 ? (g.act_two ? "i8a8h32x2" : ag32 ? "i8a8h32" : "i8a8h") : "i8a8";
         /* A trellis on an int8 grid of several rows a scale (libquant's tcq_rb) says how many
          * (`w_rb`), which a GEMM's fold may read as one scale a block of rows. */
         op = trb ? rw(b, RAD_OP(b, "gemm_nt_q",
@@ -1346,7 +1589,7 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
                       { a.q8, a.s8 }, { y })
                  : rw(b, RAD_OP(b, "gemm_nt_q",
                           RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", qdt)),
+                                     RAD_INT("group", wg), RAD_STR("dtype", qdt)),
                           RAD_WEIGHTS(w, ws)),
                       { a.q8, a.s8 }, { y });
         return (op_q || a.q8_fed) && op ? RAD_OK : RAD_E_INVAL;
@@ -1657,16 +1900,37 @@ inline void LinearFP8::step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, in
                             int64_t rows, int64_t y0) const {
     if (rows <= 0) rows = T - r0;
     const int64_t yr = y0 < 0 ? r0 : y0;
+    if (!slabs.empty()) {                   /* the input quantised once, a GEMM a slab, the planes gathered */
+        bool quantised = false;
+        for (int s = 0; s < 3; ++s) {
+            if (!slab_n[s]) continue;
+            const LinearFP8& L = slabs[(size_t)s];
+            const int64_t qp = L.q8_pitch ? L.q8_pitch : K, sp = L.s8_pitch ? L.s8_pitch : K / RAD_FP8_BLOCK;
+            if (!quantised && L.op_q) {
+                RAD_ISSUE_N(c, L.op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, qp),
+                            brow_slice(a.s8, r0, rows, sp));
+                quantised = true;
+            }
+            RAD_ISSUE_N(c, L.op, rows, brow_slice(a.q8, r0, rows, qp), brow_slice(a.s8, r0, rows, sp),
+                        RAD_W(L.w), RAD_W(L.ws), brow_slice(slab_y[s], r0, rows, slab_n[s]), RAD_NONE, RAD_NONE);
+        }
+        RAD_ISSUE_N(c, op_gather, rows,
+                    slab_n[0] ? brow_slice(slab_y[0], r0, rows, slab_n[0]) : RAD_NONE,
+                    slab_n[1] ? brow_slice(slab_y[1], r0, rows, slab_n[1]) : RAD_NONE,
+                    slab_n[2] ? brow_slice(slab_y[2], r0, rows, slab_n[2]) : RAD_NONE,
+                    RAD_W(slab_gidx), brow_slice(y, yr, rows, N));
+        return;
+    }
     if (bf16) {
         RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, K), RAD_W(w), brow_slice(y, yr, rows, N));
         return;
     }
     if (i8) {
+        const int64_t qp = q8_pitch ? q8_pitch : K, sp = s8_pitch ? s8_pitch : K / RAD_FP8_BLOCK;
         if (op_q)
-            RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
-                        brow_slice(a.s8, r0, rows, K / RAD_FP8_BLOCK));
-        RAD_ISSUE_N(c, op, rows, brow_slice(a.q8, r0, rows, K),
-                    brow_slice(a.s8, r0, rows, K / RAD_FP8_BLOCK),
+            RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, qp),
+                        brow_slice(a.s8, r0, rows, sp));
+        RAD_ISSUE_N(c, op, rows, brow_slice(a.q8, r0, rows, qp), brow_slice(a.s8, r0, rows, sp),
                     RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
         return;
     }

@@ -730,6 +730,16 @@ struct Geom {
     char    rope_sections[24] = "";
     const char* dtype  = "bf16";   /* the OPERAND COMBINATION, spec §2.3's dtype key */
     uint32_t act_dtype = RAD_BF16; /* what activation buffers are made of */
+    /* An int8 trunk's activation scale columns: 128 (had_quant_act_i8g, i8a8h), or 32 when the
+     * container says quantization_config.act_group=32 (had_quant_act_i8g32, i8a8h32). */
+    int64_t act_group = 128;
+    /* quantization_config.act_two=1 (at act_group 32): each activation value coded twice, its hi int8
+     * code and the residual's at a 254th of the scale (had_quant_act_i8g32x2, i8a8h32x2): ~15 bits a value,
+     * the GEMM's K loop run over both. */
+    bool act_two = false;
+    /* The checkpoint's `radiance_slabs` (slabckpt.py): the linears stored as row slabs, null for none. Owned by
+     * the model (a string it keeps), read by LinearFP8::declare. */
+    const char* slabs = nullptr;
     /* The KV cache dtype, separate from `dtype`: weights follow the checkpoint, the cache is a
      * deployment choice. Must be spelled as `rad_dtype_name` gives it, because the attention and
      * kv_store rows band on it verbatim. */

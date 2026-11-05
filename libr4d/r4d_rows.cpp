@@ -2307,6 +2307,38 @@ static const RadOperandSpec oLogits[] = {
     { "logits",  RAD_OPD_OUT,    0 },
 };
 
+/* The lm_head as width classes of the vocabulary's rows: up to four (codes, scales, ids) triples,
+ * a class's rows on this rank in `rows<i>`, ids global (`vocab_offset` is this rank's first), and
+ * `vrow`, the inverse: each of the rank's ids' class width and row. */
+static const RadParamSpec pLogitsVocab[] = {
+    { "M",            RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab",      RAD_P_INT, RAD_REQUIRED },
+    { "n_embd",       RAD_P_INT, RAD_REQUIRED },
+    { "dtype",        RAD_P_STR, RAD_REQUIRED },
+    { "vocab_offset", RAD_P_INT, RAD_REQUIRED },
+    { "rows0",        RAD_P_INT, RAD_REQUIRED },
+    { "rows1",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows2",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows3",        RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oLogitsVocab[] = {
+    { "x",      RAD_OPD_IN,     0 },
+    { "w0",     RAD_OPD_WEIGHT, 0 },
+    { "s0",     RAD_OPD_WEIGHT, 0 },
+    { "ids0",   RAD_OPD_WEIGHT, 0 },
+    { "w1",     RAD_OPD_WEIGHT, 1 },
+    { "s1",     RAD_OPD_WEIGHT, 1 },
+    { "ids1",   RAD_OPD_WEIGHT, 1 },
+    { "w2",     RAD_OPD_WEIGHT, 1 },
+    { "s2",     RAD_OPD_WEIGHT, 1 },
+    { "ids2",   RAD_OPD_WEIGHT, 1 },
+    { "w3",     RAD_OPD_WEIGHT, 1 },
+    { "s3",     RAD_OPD_WEIGHT, 1 },
+    { "ids3",   RAD_OPD_WEIGHT, 1 },
+    { "vrow",   RAD_OPD_WEIGHT, 0 },
+    { "logits", RAD_OPD_OUT,    0 },
+};
+
 /* Every sampler scalar is per row and arrives in `params`, an array of RadSampleParams
  * (abi/rad_sample.h). Parameters are geometry, frozen at declare, so only the two extents are
  * parameters. */
@@ -2562,6 +2594,10 @@ static const RadOperandSpec oTimestep[] = { { "t", RAD_OPD_IN, 0 }, { "y", RAD_O
                                             { "table", RAD_OPD_WEIGHT, 1 } };
 static const RadOperandSpec oGather2[] = {
     { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oGatherCols3[] = {
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 1 }, { "c", RAD_OPD_IN, 1 },
+    { "idx", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pLane[] = { P_INT("M"), P_INT("n"), P_INT("stride"), P_STR("dtype") };
 static const RadOperandSpec oLaneGather[] = {
@@ -3182,6 +3218,15 @@ static const RadOpSchema kSchemas[] = {
            "present: `tok` holds its row count more tokens after the step's, continuing the LAST "
            "sequence, and their ids -- as the step that runs them will compute them -- go there; "
            "the window is the step's own."),
+    SCHEMA("logits_gemm_vocab", pLogitsVocab, oLogitsVocab,
+           "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of "
+           "the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its "
+           "codes, s<i> its scales) and ids<i> the global vocabulary id of each, whose logit it "
+           "writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. The classes "
+           "cover the rank's share of the vocabulary once; ascending ids within a class keep the "
+           "stores together. vrow[n_vocab] is the inverse, each of the rank's ids' class width in "
+           "the top four bits and its row in the class's whole tensor below, which must fall in "
+           "this rank's rows (vocab_offset / n_vocab is the rank)."),
     SCHEMA("logits_gemm", pLogits, oLogits,
            "the lm_head projection. gemm_nt's arithmetic under the vocabulary edge's parameter "
            "spelling; M is one row per SAMPLED position, `gather_rows` having run first."),
@@ -3563,6 +3608,13 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("had_quant_act_i8g", pQuantActFp8, oQuantActFp8,
            "quant_act_i8g with a `group`-wide Hadamard along K first; pairs with an i8 weight stored "
            "rotated, its scale carrying the residual factor of `group`."),
+    SCHEMA("had_quant_act_i8g32", pQuantActFp8, oQuantActFp8,
+           "had_quant_act_i8g with one scale per (row, 32 columns) after the 128-wide Hadamard: "
+           "`group` 32, four scales a 128-column block. What the GEMMs at dtype i8a8h32 read."),
+    SCHEMA("had_quant_act_i8g32x2", pQuantActFp8, oQuantActFp8,
+           "had_quant_act_i8g32 with a second int8 code a value: `q` [M, 2n] holds the hi codes, then the "
+           "residual's at a 254th of the scale, `scale` [M, 2n/32] their scales. What the GEMMs at dtype "
+           "i8a8h32x2 read."),
     SCHEMA("givens_rotate", pGivensRotate, oGivensRotate,
            "ParoQuant's rotation without a quantiser: y = x / rscale rotated by `stages` rounds of "
            "Givens pairs, `parts` copies side by side ([M, parts * n]) in y's own dtype. For a weight "
@@ -3748,6 +3800,9 @@ static const RadOpSchema kSchemas[] = {
            "pos -- an adaln time-embedding curve precomputed at convert."),
     SCHEMA("gather_rows2", pGenMn, oGather2,
            "y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]."),
+    SCHEMA("gather_cols3", pGenMn, oGatherCols3,
+           "y[m, j] = [a | b | c][m, idx[j]] (idx int16 read as uint16, the sources at their own widths): a linear "
+           "stored as row slabs, each slab's GEMM its own plane, read back in the weight's row order."),
     SCHEMA("lane_gather", pLane, oLaneGather, "y[cu[e] + k] = src[lane[e] * stride + k]."),
     SCHEMA("lane_store", pLane, oLaneStore, "dst[l * stride + k] = src[k] for every lane listed."),
     SCHEMA("randn_lanes", pLane, oRandnLanes,
@@ -4918,7 +4973,11 @@ static const RadConstraint cGemmNtI8A8M16[] = {
 };
 static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
+    C_IN("dtype", "i8a8 i8a8h i8a8h32 i8a8h32x2"),
+};
+/* gemm_i8a8_g32_tiled: the int8 weight's scale per (row, 32 K), the activation's too (i8a8h32) */
+static const RadConstraint cGemmNtI8A8G32Tiled[] = {
+    C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", 32), C_IN("dtype", "i8a8h32 i8a8h32x2"),
 };
 /* The rb8 and rb32 tiles': a weight scale per whole 8- or 32-row blocks (`w_rb` a multiple). */
 static const RadConstraint cGemmNtI8A8Rb8Tiled[] = {
@@ -4937,7 +4996,7 @@ static const RadConstraint cGemmNtIqrM64[] = {
 };
 static const RadConstraint cGemmNtIqrTiled[] = {
     C_DIV("K", 256), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
+    C_IN("dtype", "i8a8 i8a8h i8a8h32 i8a8h32x2"),
 };
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
@@ -4948,6 +5007,10 @@ static const RadConstraint cQuantActFp8[] = {
  * butterfly, matching no rotated weight block). */
 static const RadConstraint cHadQuantActFp8[] = {
     C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+/* had_quant_act_i8g32: the same rotation, a scale per 32 columns. */
+static const RadConstraint cHadQuantActI8g32[] = {
+    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
 /* ParoQuant's dense rotation: the same whole-group rule, and `out` one of the two quantisers its
  * epilogue has. */
@@ -5601,6 +5664,7 @@ static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dty
  * 2560 the row would win selection and then fail at layout with no fallback. r4d_fp8_lm.h pads the
  * stored row to 16 bytes instead (under 0.3% at K = 2560), so every multiple of 128 is served. */
 static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
+static const RadConstraint cLogitsVocab[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
@@ -6449,6 +6513,21 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_logits_gemm_i8, nullptr,
   r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits,
   nullptr, r4d_rad_unrelayout_i8_logits },
+
+{ "logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
+  "the vocabulary-weighted IQR head in one launch over every class: each block decodes its "
+  "class's computed-trellis codes (the class's width) into int8 fragments through LDS and runs "
+  "two int8 WMMA passes against the rotated activation's sixteen bits (hi and lo planes); up to 32 "
+  "tokens into a staging plane in row order gathered through vrow, above that at each row's id",
+  "any M (64 tokens a pass); n_embd a multiple of 256; each class a multiple of 256 rows",
+  "bf16 x, rotated by fwht128 and quantised to 16 bits a (token, 128) in the call's scratch; "
+  "classes of tcq_code=mad codes (2 to 7 bits, runs of 256 rows) under one f32 scale a row; F32 "
+  "LOGITS OUT, int32 block sums folded in fp32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_LOGITS_FP8,
+  ROW(cLogitsVocab), NOTUNE,
+  nullptr, nullptr, r4d_rad_logits_gemm_vocab, r4d_rad_logits_gemm_vocab_scratch,
+  r4d_rad_layout_iqr_vocab, r4d_rad_relayout_iqr_vocab,
+  nullptr, r4d_rad_unrelayout_iqr_vocab },
 
 { "logits_gemm_iqr", "logits_gemm", "vocab",
   "logits_gemm_i8 over an IQR head kept at its codes' width: each lane's sixteen codes read at "
@@ -8221,6 +8300,18 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
   nullptr, r4d_rad_unrelayout_i8_block },
 
+{ "gemm_i8a8_g32_tiled", "gemm_nt_q", "gemm",
+  "gemm_i8a8_tiled at a weight scale per (row, 32 K): each 32-column group folds with its own "
+  "weight and activation scales",
+  "the i8 row's at group 32, dtype i8a8h32 only",
+  "i8 A with an f32 scale per (row, 32 K), i8 W with a bf16 scale per ROW per 32 K (tile-major "
+  "[N/16][K/32][16]), bf16 C; the weight rotated as at i8a8h",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtI8A8G32Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_tiled, nullptr,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
 { "gemm_i8a8_rb8_tiled", "gemm_nt_q", "gemm",
   "gemm_i8a8_tiled at a weight scale constant over 8 rows: one scale a lane a tile, the int32 "
   "accumulator started at 0x4B400000 so a slot reads as f32 with no conversion, the fp8 fold",
@@ -8795,6 +8886,26 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cHadQuantActFp8), NOTUNE,
   nullptr, nullptr, r4d_rad_had_quant_act_i8g },
+
+{ "had_quant_act_i8g32", "had_quant_act_i8g32", "quant",
+  "had_quant_act_i8g with one scale per (row, 32 columns): the 128-wide Hadamard, then each 32 "
+  "columns' amax over eight lanes",
+  "had_quant_act_fp8's: n a multiple of 128; group 32",
+  "bf16 in, int8 out in PLAIN ROW-MAJOR order with an f32 scale of amax/127 per (row, 32 columns), "
+  "four a 128-column block; for the GEMMs at dtype i8a8h32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHadQuantActI8g32), NOTUNE,
+  nullptr, nullptr, r4d_rad_had_quant_act_i8g32 },
+
+{ "had_quant_act_i8g32x2", "had_quant_act_i8g32x2", "quant",
+  "had_quant_act_i8g32 with each value's residual coded again: the hi codes, then rint((x / s - hi) * "
+  "254) at the scale s / 254, so a value is s (hi + lo / 254)",
+  "had_quant_act_i8g32's: n a multiple of 128; group 32",
+  "bf16 in, int8 out [M, 2n] (the hi codes, then the lo) with f32 scales [M, 2n/32] (s, then s / 254); "
+  "for the GEMMs at dtype i8a8h32x2",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHadQuantActI8g32), NOTUNE,
+  nullptr, nullptr, r4d_rad_had_quant_act_i8g32x2 },
 
 /* QSA (docs/QSA.md). The work list: one workgroup per potential block. */
 { "qsa_work_bf16", "qsa_work", "attn",
@@ -9753,6 +9864,14 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGenRows8), NOTUNE,
   nullptr, nullptr, r4d_rad_gather_rows2 },
+
+{ "gather_cols3_bf16", "gather_cols3", "elem",
+  "a row's columns from up to three sources by a 16-bit index into their concatenation",
+  "any M and n, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gather_cols3 },
 
 { "lane_gather_w32", "lane_gather", "elem",
   "each entry's rows out of its lane",

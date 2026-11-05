@@ -24,6 +24,10 @@ struct Fp8Ops {
     const RadTensor *a, *ascale, *b, *bscale, *y;
     long long M, N, K, nkb;
     long a_ld, sa_ld, w_ld, sw_ld;    /* a_ld / w_ld in elements here; see the note at each use */
+    bool ag32;                        /* dtype i8a8h32: the activation's scale per (row, 32 K) */
+    bool wg32;                        /* and `group` 32: the int8 weight's scale per (row, 32 K) too */
+    bool two;                         /* dtype i8a8h32x2: i8a8h32 with the activation's hi and lo codes,
+                                         [M][2K] and [M][2 K/32] (had_quant_act_i8g32x2) */
 };
 
 /* Reads this family's operands and pitches. libr4d takes the weight pitch in bytes and the scale
@@ -68,10 +72,17 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
      * layout widens it to the bf16 [N][K/128] a one-level scale is, at that plane's pitch. */
     const bool two = wscale == FP8_OPS_ROW_SCALE && g->bscale->shape[0] == g->N &&
                      g->bscale->shape[1] == g->K;
+    {
+        const char* dt = r4d_gets(a, "dtype");
+        g->two = dt && std::strcmp(dt, "i8a8h32x2") == 0;
+        g->ag32 = g->two || (dt && std::strcmp(dt, "i8a8h32") == 0);
+        g->wg32 = g->ag32 && wscale == FP8_OPS_ROW_SCALE && r4d_geti_or(a, "group", blk) == 32;
+        if (!g->ag32 && r4d_geti_or(a, "group", blk) != blk) return R4D_NO(RAD_E_SHAPE);
+    }
     if (!two) {
         if (g->bscale->shape[0] != (wscale == FP8_OPS_ROW_SCALE ? g->N : (g->N + blk - 1) / blk))
             return R4D_NO(RAD_E_SHAPE);
-        if (g->bscale->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
+        if (g->bscale->shape[1] != (g->wg32 ? 4 * g->nkb : g->nkb)) return R4D_NO(RAD_E_SHAPE);
     }
 
     const long long wp = r4d_row_pitch(g->b), sp = two ? g->nkb : r4d_row_pitch(g->bscale);
@@ -83,13 +94,17 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
     g->sw_ld = sp;
 
     if (g->a->rank < 2) return R4D_NO(RAD_E_SHAPE);
-    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K) return R4D_NO(RAD_E_SHAPE);
+    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K * (g->two ? 2 : 1))
+        return R4D_NO(RAD_E_SHAPE);
     const long long ap = r4d_row_pitch(g->a);
     if (ap < 0) return R4D_NO(RAD_E_STRIDE);
     g->a_ld = ap;
+    if (g->ag32 && g->K % blk) return R4D_NO(RAD_E_SHAPE);
     if (g->ascale) {
         if (g->ascale->rank != 2) return R4D_NO(RAD_E_SHAPE);
-        if (g->ascale->shape[0] != g->M || g->ascale->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
+        if (g->ascale->shape[0] != g->M ||
+            g->ascale->shape[1] != (g->ag32 ? (g->two ? 8 : 4) * g->nkb : g->nkb))
+            return R4D_NO(RAD_E_SHAPE);
         const long long asp = r4d_row_pitch(g->ascale);
         if (asp < 0) return R4D_NO(RAD_E_STRIDE);
         g->sa_ld = asp;

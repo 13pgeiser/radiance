@@ -148,6 +148,8 @@ struct Model {
     /* The trunk's linears are int8 (LinearFP8::i8), learned before the activations are declared
      * because it decides whether they carry an int8 code pair. Only qwen35_w8a8 sets it. */
     bool trunk_i8 = false;
+    /* The checkpoint's radiance_slabs (Geom::slabs points here) */
+    std::string slabs;
 
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_hout = 0, b_logits = 0;
@@ -206,6 +208,12 @@ struct Model {
     rad_op   op_tap = 0;
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
+    /* A vocabulary-weighted head (logits_gemm_vocab): its width classes' codes, scales and rows'
+     * vocabulary ids, and this rank's rows of each. */
+    enum { MAX_VCLS = 4 };
+    int        n_vcls = 0;
+    rad_weight w_vw[MAX_VCLS] = {}, w_vs[MAX_VCLS] = {}, w_vi[MAX_VCLS] = {}, w_vrow = 0;
+    int64_t    vcls_rows[MAX_VCLS] = {};
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
     /* Set by a plugin built over this one whose head answers a request from its words
      * (RadBatch::plugin_words): a `fill` of the logits rows that plugin declared. A step every
@@ -518,6 +526,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * attention, delta-net kernels and collectives run on bf16, and E4M3 activations exist only
      * between quant_act_fp8 and the GEMM that reads them. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+#if QWEN35_W8A8
+    /* the int8 trunk's activation scale columns (rad-convert --set quantization_config.act_group=32) */
+    m.g.act_group = rad_meta_geti(meta, "quantization_config.act_group", 128);
+    /* rad-convert --set quantization_config.act_two=1: the two-pass int8 activation (act_group 32) */
+    m.g.act_two = rad_meta_geti(meta, "quantization_config.act_two", 0) != 0;
+    /* slabckpt.py's row slabs: the linears stored as up to three weights a width, gathered back */
+    if (const char* sl = rad_meta_gets(meta, "radiance_slabs", nullptr)) {
+        m.slabs = sl;
+        m.g.slabs = m.slabs.c_str();
+    }
+    if (m.g.act_two && m.g.act_group != 32) {
+        fprintf(stderr, "radiance: quantization_config.act_two needs act_group 32\n");
+        return RAD_E_INVAL;
+    }
+    if (m.g.act_group != 128 && m.g.act_group != 32) {
+        fprintf(stderr, "radiance: quantization_config.act_group %lld: 128 or 32\n",
+                (long long)m.g.act_group);
+        return RAD_E_UNSUPPORTED;
+    }
+#endif
 
 #if QWEN35_MOE
     if (meta->n_expert <= 0) {
@@ -703,7 +731,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             { nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight", pre, (long long)l),
               nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight", pre, (long long)l) }));
         RadEncoding enc{};
-        m.trunk_i8 = weight_enc(b, nm.f("blk.%lld.ssm_inz.weight", (long long)l), &enc) &&
+        SlabLayout sl;                      /* row slabs: the middle slab's encoding is the weight's form */
+        const bool slab = slab_layout(m.g.slabs, nm.f("blk.%lld.ssm_inz", (long long)l), &sl);
+        m.trunk_i8 = weight_enc(b, nm.f(slab ? "blk.%lld.ssm_inz.s1.weight" : "blk.%lld.ssm_inz.weight",
+                                        (long long)l), &enc) &&
                      (linear_is_w8h(enc) || linear_is_wnh(enc));
         break;
     }
@@ -865,10 +896,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * declare no quantiser: one launch for q, k and v instead of three, and none before down. The
      * codes are the same bytes. Where the forms are not declared (the CPU kernels), each
      * projection quantises its own input from the bf16 plane, as before. */
-    if (rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
+    /* (not at act_group 32: the fused producers write a scale per 128 columns) */
+    if (g.act_group == 128 && rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
         (g.world != 2 || rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")))
         m.a_h.q8_fed = m.a_h.q8_rot = true;
-    if (rad_op_declared(b, "gated_had_quant_i8g")) m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
+    if (g.act_group == 128 && rad_op_declared(b, "gated_had_quant_i8g"))
+        m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
 #endif
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
@@ -927,10 +960,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). */
-    m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                         weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                         {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    /* A vocabulary-weighted head, where the model holds one in place of output.weight: the rows
+     * sorted by their token's probability into classes of one computed-trellis width each,
+     * `output.k<B>.weight`, with `output.k<B>.ids` [rows, 1] each row's vocabulary id, and
+     * `output.vrow` [n_vocab, 1] the inverse (each id's class width and row). Each class is
+     * row-sharded like any lm_head, the converter keeping an id's row among its rank's rows
+     * (libr4d's logits_gemm_vocab). */
+    for (int B = 7; B >= 2; --B) {
+        const char* wn = nm.f("output.k%d.weight", B);
+        RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("lm_head.k%d.weight", B)));
+        RadEncoding e{};
+        int64_t shp[RAD_MAX_RANK] = {};
+        if (rad_weight_encoding(b, wn, &e, shp, nullptr) != RAD_OK) continue;
+        if (m.n_vcls == Model::MAX_VCLS || shp[0] % (256 * g.world) || shp[1] != g.n_embd) {
+            fprintf(stderr, "radiance: '%s' is not a head class this build reads (at most %d "
+                            "classes, rows a multiple of 256 a rank)\n", wn, (int)Model::MAX_VCLS);
+            return RAD_E_SHAPE;
+        }
+        const int64_t n = shp[0] / g.world;
+        const int k = m.n_vcls++;
+        m.w_vw[k] = decl_view(b, wn, nullptr, "codes,trellis,trellis.mad", e.plane[0].dtype,
+                              {n, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.w_vs[k] = decl_view(b, nm.f("output.k%d.scale", B), wn,
+                              rad_enc_plane(&e, "scale.col") ? "scale,scale.col" : "scale",
+                              RAD_F32, {n, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        const char* in = nm.f("output.k%d.ids", B);
+        RAD_ARCH_TRY(map_copy(b, in, nm.ckpt("lm_head.k%d.ids", B)));
+        m.w_vi[k] = decl_w(b, in, RAD_I32, {n, 1}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.vcls_rows[k] = n;
+    }
+    if (m.n_vcls) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("output.vrow"), nm.ckpt("lm_head.vrow")));
+        m.w_vrow = decl_w(b, nm.f("output.vrow"), RAD_I32, {g.n_vocab, 1}, RAD_ACCESS_VOCAB,
+                          RAD_SHARD_ROW, grp_model());
+    } else {
+        /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). */
+        m.w_lm_head = decl_w(b, nm.f("output.weight"),
+                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    }
 
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
@@ -1105,7 +1173,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
-            lay.pf_gu_w  = lay.mlp.gate_up.w;
+            lay.pf_gu_w  = lay.mlp.gate_up.lead_w();
             lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, kPrefetchBytes);
             if (!lay.full) {
                 lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes);
@@ -1114,7 +1182,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             if (l + 1 < m.n_main) {
                 const Layer& nx = m.layers[(size_t)l + 1];
-                lay.pf_next_w  = nx.full ? nx.attn.qg.w : nx.gdn.in.w;
+                lay.pf_next_w  = nx.full ? nx.attn.qg.lead_w() : nx.gdn.in.lead_w();
                 lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
             }
         }
@@ -1134,12 +1202,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          RAD_NOWEIGHTS),
                      {m.a_h.x}, {m.b_hout});
 
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                    RAD_INT("n_vocab", g.n_vocab),
-                                    RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(m.w_lm_head)),
-                     {m.b_hout}, {m.b_logits});
+    m.op_logits = m.n_vcls
+        ? rw(b, RAD_OP(b, "logits_gemm_vocab",
+                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                            RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype),
+                            RAD_INT("vocab_offset", g.vocab_off),
+                            RAD_INT("rows0", m.vcls_rows[0]), RAD_INT("rows1", m.vcls_rows[1]),
+                            RAD_INT("rows2", m.vcls_rows[2]), RAD_INT("rows3", m.vcls_rows[3])),
+                 RAD_WEIGHTS(m.w_vw[0], m.w_vs[0], m.w_vi[0], m.w_vw[1], m.w_vs[1], m.w_vi[1],
+                             m.w_vw[2], m.w_vs[2], m.w_vi[2], m.w_vw[3], m.w_vs[3], m.w_vi[3],
+                             m.w_vrow)),
+             {m.b_hout}, {m.b_logits})
+        : rw(b, RAD_OP(b, "logits_gemm",
+                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                            RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                 RAD_WEIGHTS(m.w_lm_head)),
+             {m.b_hout}, {m.b_logits});
 
     /* ---- the multi-token-prediction head (rad_block_mtp_fp8.h).
      *
@@ -1149,7 +1227,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *
      * Also only when there is no DFlash2 drafter (`n_taps` == 0): a deployment drafts with one,
      * and DFlash2 (one forward per block rather than one per token) is the better one here. */
-    if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0) {
+    /* (A vocabulary-weighted head has no output.weight for the draft head to read.) */
+    if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0 && !m.n_vcls) {
         /* Sized at max_tok, not max_logit_rows: a draft round is one row per sequence, but the
          * history pass that fills the head's own K and V is one row per token over a whole prefill
          * chunk (26 MiB at a 512-token chunk, beside 477 MiB of head weights). */
@@ -1295,6 +1374,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * and a drafter's. */
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
+}
+
+/* The lm_head over the gathered rows: the one weight, or a vocabulary-weighted head's classes. */
+static void issue_logits(RadCtx* c, const Model& m, int n) {
+    if (!m.n_vcls) {
+        RAD_ISSUE_N(c, m.op_logits, n, brows(m.b_hout, n), RAD_W(m.w_lm_head),
+                    brows(m.b_logits, n));
+        return;
+    }
+    auto w = [](rad_weight h) { return h ? RAD_W(h) : RAD_NONE; };
+    RAD_ISSUE_N(c, m.op_logits, n, brows(m.b_hout, n), w(m.w_vw[0]), w(m.w_vs[0]), w(m.w_vi[0]),
+                w(m.w_vw[1]), w(m.w_vs[1]), w(m.w_vi[1]), w(m.w_vw[2]), w(m.w_vs[2]), w(m.w_vi[2]),
+                w(m.w_vw[3]), w(m.w_vs[3]), w(m.w_vi[3]), RAD_W(m.w_vrow), brows(m.b_logits, n));
 }
 
 #if !QWEN35_MOE
@@ -1523,9 +1615,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
                     brows(m.a_h.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.b_hout, batch->n_out));
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
-                    brows(m.b_logits, batch->n_out));
+        issue_logits(c, m, batch->n_out);
     }
 }
 #endif
@@ -1631,9 +1721,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.a_h.x, batch->n_tok),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.b_hout, batch->n_out));
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
-                    brows(m.b_logits, batch->n_out));
+        issue_logits(c, m, batch->n_out);
     }
 }
 

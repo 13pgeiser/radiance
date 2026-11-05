@@ -75,7 +75,7 @@ void frag_walk(long long N, long long K, Move move) {
                 }
 }
 
-struct FGeom { long long N, K, sn, sk; };
+struct FGeom { long long N, K, sn, sk, grp; };
 
 int fgeom(const RadParam* p, int n_p, FGeom* g) {
     g->N = r4d_pgeti_or(p, n_p, "N", 0);
@@ -83,9 +83,14 @@ int fgeom(const RadParam* p, int n_p, FGeom* g) {
     if (g->N <= 0 || g->K <= 0) return RAD_E_SHAPE;
     /* The block is compiled into the kernels as `>> 7`. The constraint table already refuses
      * other groups; this catches a caller that invokes the hook without selection. */
-    if (r4d_pgeti_or(p, n_p, "group", R4D_FP8_BLOCK) != R4D_FP8_BLOCK) return RAD_E_SHAPE;
+    /* group 32: an int8 weight's scale per (row, 32 K), read only at dtype i8a8h32 */
+    g->grp = r4d_pgeti_or(p, n_p, "group", R4D_FP8_BLOCK);
+    const char* dt = r4d_pgets(p, n_p, "dtype");
+    if (g->grp != R4D_FP8_BLOCK &&
+        !(g->grp == 32 && dt && (std::strcmp(dt, "i8a8h32") == 0 || std::strcmp(dt, "i8a8h32x2") == 0)))
+        return RAD_E_SHAPE;
     g->sn = (g->N + R4D_FP8_BLOCK - 1) / R4D_FP8_BLOCK;
-    g->sk = (g->K + R4D_FP8_BLOCK - 1) / R4D_FP8_BLOCK;
+    g->sk = (g->K + g->grp - 1) / g->grp;
     return RAD_OK;
 }
 
@@ -242,12 +247,13 @@ extern "C" int r4d_rad_unrelayout_fp8_block(const RadParam* p, int n_p, int oper
 namespace {
 bool i8_rotated(const RadParam* p, int n_p) {
     const char* d = r4d_pgets(p, n_p, "dtype");
-    return d && std::strcmp(d, "i8a8h") == 0;
+    return d && (std::strcmp(d, "i8a8h") == 0 || std::strcmp(d, "i8a8h32") == 0 ||
+                 std::strcmp(d, "i8a8h32x2") == 0);
 }
 
-/* int8 codes with a bf16 scale per (row, 128), at transform `tr`. */
-bool i8_codes(const RadEncoding* enc, const char* tr) {
-    return r4d_enc::affine(enc, RAD_I8, RAD_BF16, 1, R4D_FP8_BLOCK, RAD_DT_INVALID, tr);
+/* int8 codes with a bf16 scale per (row, `grp`: 128, or 32 at i8a8h32), at transform `tr`. */
+bool i8_codes(const RadEncoding* enc, const char* tr, long long grp) {
+    return r4d_enc::affine(enc, RAD_I8, RAD_BF16, 1, grp, RAD_DT_INVALID, tr);
 }
 
 int i8_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
@@ -258,7 +264,7 @@ int i8_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
     if (rc != RAD_OK) return rc;
     if (operand != FL_B && operand != FL_BSCALE) return RAD_E_UNSUPPORTED;
     const bool rot = i8_rotated(p, n_p);
-    if (!i8_codes(enc, rot ? "fwht128" : "")) return RAD_E_DTYPE;
+    if (!i8_codes(enc, rot ? "fwht128" : "", g.grp)) return RAD_E_DTYPE;
     if (operand == FL_BSCALE) {
         if (!r4d_enc::selects(enc, sel, n, "scale") || !r4d_enc::dims(pl[0], g.N, g.sk))
             return RAD_E_SHAPE;
@@ -342,7 +348,7 @@ int lm_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* en
     const int rc = lgeom(p, n_p, &g);
     if (rc != RAD_OK) return rc;
     if (i8) {
-        if (!i8_codes(enc, "")) return RAD_E_DTYPE;
+        if (!i8_codes(enc, "", R4D_FP8_BLOCK)) return RAD_E_DTYPE;   /* the head: a scale per 128 */
         if (!r4d_enc::selects(enc, sel, n, "codes", "scale")) return RAD_E_SHAPE;
         if (!r4d_enc::dims(pl[0], g.N, g.K) || !r4d_enc::dims(pl[1], g.N, g.sk))
             return RAD_E_SHAPE;

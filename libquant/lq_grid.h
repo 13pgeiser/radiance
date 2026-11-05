@@ -55,6 +55,15 @@
 
 namespace lq {
 
+/* tcq_x=X's rows: a row with a (k+1)-bit code is X of every four, spread evenly (X = 2: rows 1 and 3
+ * of each four; 1: row 3; 3: rows 1, 2, 3), and its top bit is bit tcq_xslot_of of its group's u<X>
+ * element. */
+inline int tcq_extra_of(int x, int64_t r) {
+    const int m = (int)(r & 3);
+    return (m + 1) * x / 4 - m * x / 4;
+}
+inline int tcq_xslot_of(int x, int64_t r) { return (int)(r & 3) * x / 4; }
+
 struct Grid {
     uint32_t codes = RAD_DT_INVALID;
     bool     is_float = false;     /* a float code: fp8, fp6, fp4 */
@@ -107,6 +116,9 @@ struct Grid {
      * does (vq_unit). */
     int      tcq_L = 0, tcq_k = 0;
     int64_t  tcq_rows = 0;
+    /* tcq_beam=M: the search keeps the M cheapest paths a row (the M-algorithm, tcq_beam in lq_grid.cpp) in place of
+     * the full Viterbi over 2^L states; 0: the full search. At M >= 2^L the two find the same codes. */
+    int64_t  tcq_beam = 0;
     std::vector<float> tcq_lut;           /* 2^L integer values in -127..127 */
     float    tcq_peak = 0.0f;             /* tcq_peak=1: the table's largest magnitude, which no
                                              block's largest value may pass; else 0 */
@@ -126,6 +138,22 @@ struct Grid {
      * table is still stored, A and B beside it ("trellis.mad"). */
     bool     tcq_mad = false;
     uint32_t tcq_a = 0, tcq_b = 0;
+    /* tcq_x=X (1..3): a rate of k + X/4 bits a code. In each group of four rows (the row index mod
+     * 4, which every run keeps: tcq_rows is a multiple of four) X rows take a (k+1)-bit code,
+     * spread evenly (tcq_extra_of), so their states shift in one bit more: state_r =
+     * (state_{r-1} << k_r | code_r) mod 2^L. The codes plane keeps every code's low k bits; the
+     * group's X top bits are one u<X> element a column of their own plane ("codes.x", block
+     * 4 x 1), so the codes take exactly k + X/4 bits a weight. 0: off. */
+    int      tcq_x = 0;
+    int      tcq_kr(int64_t r) const { return tcq_k + tcq_extra_of(tcq_x, r); }
+    uint32_t tcq_xdt() const { return tcq_x == 1 ? RAD_U1 : tcq_x == 2 ? RAD_U2 : RAD_U3; }
+    /* tcq_hrow=P (gptq): each row's squared error in the trellis's search weighted by
+     * w_r = (h_r / the mean h of its run)^P, h_r the row's output weight (calib's
+     * hrow.r0.<stem>.f32: the loss's output Gram's diagonal, e.g. the KL's), so the path spends its
+     * accuracy on the rows the loss feels. Only the search changes: the codes, their format and the
+     * scales are the plain grid's. Held as sqrt(w_r) a row, the factor the search multiplies a
+     * row's value and scale by; empty without tcq_hrow. */
+    std::vector<float> tcq_sw;
 
     /* The planes of the encoding, by index; -1 when the grid has none. */
     int plane_zero() const { return asym ? 2 : -1; }
@@ -138,6 +166,10 @@ struct Grid {
      * tcq_colf's or ones, so a reader has one form for both (libr4d's kRowF32). */
     bool row_scaled() const { return tcq_L && br == 1 && bc == 0 && !lv2; }
     int plane_colf() const { return row_scaled() ? plane_grid() + (tcq_mad ? 2 : 1) : -1; }
+    /* tcq_x's top bits, after the trellis's other planes */
+    int plane_x() const {
+        return tcq_x ? (row_scaled() ? plane_colf() : tcq_mad ? plane_mad() : plane_grid()) + 1 : -1;
+    }
     int plane_table() const {
         return table.empty() ? -1 : 2 + (asym ? 1 : 0) + (lv2 ? 1 : 0);
     }
@@ -185,17 +217,26 @@ std::vector<float> tcq_lut_mad(int L, uint32_t a, uint32_t b);
 
 /* A trellis grid's search state for one run, reused across runs. */
 struct TcqWork {
-    std::vector<float>   cost, next, best, rx, rs, rr;
-    std::vector<uint8_t> back;
+    std::vector<float>   cost, next, best, rx, rs, rr, wx, ws;
+    std::vector<uint8_t> back, kr, wkr;         /* tcq_x: the run's and the seam window's code bits */
     std::vector<int64_t> path;
+    /* tcq_beam: a row's paths ([n, M] states and their parents' slots), the last row's keys, the candidates
+     * (key, parent slot), each row's path count, the end state's forced code bits and their values */
+    std::vector<uint32_t> bst, bfv;
+    std::vector<int32_t>  bpar, border;
+    std::vector<uint64_t> bkey;
+    std::vector<std::pair<uint64_t, int32_t>> bcand;
+    std::vector<int64_t>  bn;
+    std::vector<uint8_t>  bfb;
 };
 /* A trellis grid's codes for a run of n <= tcq_rows rows of one column: a tail-biting path (the
  * state before the first row is the state after the last) of least sum over the rows of
  * (x_r - v_r)^2, v_r = s_r * lut[state_r], its codes into `codes` and the values they decode to
  * into `dq`. With `ratio` (tcq_rb), v_r = s_r * rint(lut[state_r] * ratio_r) instead: s_r is then
- * the row block's scale and ratio_r the row's own scale over it. */
+ * the row block's scale and ratio_r the row's own scale over it. With `sw` (tcq_hrow), the sum
+ * is of sw_r^2 (x_r - v_r)^2: the search runs on sw_r x_r and sw_r s_r, the values decode with s. */
 void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int32_t* codes,
-                  float* dq, TcqWork& w, const float* ratio = nullptr);
+                  float* dq, TcqWork& w, const float* ratio = nullptr, const float* sw = nullptr);
 
 /* A trellis grid's two-level scales are read as one bf16 a block: the bf16 of the first level
  * (b->stored) times the second's stored value s2, which is what libr4d widens them to for its
@@ -227,6 +268,8 @@ struct Planes {
     uint8_t* mad = nullptr;
     uint8_t* colf = nullptr;
     int64_t  colf_cols = 0;
+    uint8_t* xcodes = nullptr;          /* tcq_x: [rows / 4][cols] u<X> */
+    int64_t  x_row = 0;                 /* bytes */
     int64_t  codes_row = 0, scale_row = 0, zero_row = 0, scale2_row = 0;   /* bytes */
     int64_t  scale_cols = 0, scale2_cols = 0;                             /* elements a row */
 };

@@ -958,6 +958,179 @@ TEST(a_trellis_grid_decodes_through_its_states_and_beats_the_scalar_grid) {
     CHECK_EQ(quantise(quantizer("gptq"), i, "x", R, C, w).status, RAD_E_INVAL);
 }
 
+/* tcq_x=X: X rows of every four take a code one bit wider, so a trellis has rates between the
+ * whole bits. The wider rows' top bits are a plane of their own, a u<X> element a column per four
+ * rows, so the codes cost exactly k + X/4 bits a weight; the decode reads them back into the
+ * states; the error lands between the neighbouring whole rates, below their even mix. */
+TEST(a_quarter_step_trellis_stores_its_top_bits_apart_and_sits_between_the_whole_rates) {
+    NEED_LIBQUANT();
+    const int64_t R = 256, C = 256;
+    const std::vector<float> w = draw(R * C, 23, 8.0f);
+    auto opts = [](const char* codes, int x) {
+        Opts o;
+        o.s("codes", codes).i("tcq", 12).i("tcq_rows", 256).i("group", 128).s("scale", "bf16")
+            .s("transform", "fwht128");
+        if (x) o.i("tcq_x", x);
+        return o;
+    };
+    double e[5] = {};
+    for (int x = 0; x <= 3; ++x) {
+        Opts o = opts("u2", x);
+        Quantised q = quantise(quantizer("gptq"), o, "x", R, C, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const RadEncPlane* xp = rad_enc_plane(&q.enc, "codes.x");
+        if (x) {
+            REQUIRE(xp != nullptr);
+            CHECK_EQ(xp->dtype, (uint32_t)(x == 1 ? RAD_U1 : x == 2 ? RAD_U2 : RAD_U3));
+            CHECK_EQ(xp->block[0], (int64_t)4);
+            CHECK_EQ(xp->block[1], (int64_t)1);
+            CHECK_EQ((int64_t)q.planes[xp - q.enc.plane].size(), R / 4 * C * x / 8);
+        } else {
+            CHECK(xp == nullptr);
+        }
+        CHECK_EQ((int64_t)q.planes[0].size(), R * C * 2 / 8);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE(!d.empty());
+        e[x] = rel_err(w, d);
+    }
+    Opts o3 = opts("u3", 0);
+    Quantised q3 = quantise(quantizer("gptq"), o3, "x", R, C, w);
+    REQUIRE_EQ(q3.status, RAD_OK);
+    const std::vector<float> d3 = decode(q3, R, C);
+    REQUIRE(!d3.empty());
+    e[4] = rel_err(w, d3);
+    std::fprintf(stderr, "    u2 %.4f, +1/4 %.4f, +2/4 %.4f, +3/4 %.4f, u3 %.4f\n", e[0], e[1], e[2], e[3], e[4]);
+    for (int x = 0; x < 4; ++x) CHECK(e[x + 1] < e[x]);
+    for (int x = 1; x <= 3; ++x)        /* below time-sharing u2 / u3 in squared error */
+        CHECK(e[x] * e[x] < (1.0 - x / 4.0) * e[0] * e[0] + x / 4.0 * e[4] * e[4]);
+    /* the wider code must fit its byte and stay below the state */
+    Opts wide = opts("u8", 1);
+    CHECK_EQ(quantise(quantizer("gptq"), wide, "x", R, C, w).status, RAD_E_INVAL);
+    Opts big = opts("u2", 4);
+    CHECK_EQ(quantise(quantizer("gptq"), big, "x", R, C, w).status, RAD_E_INVAL);
+}
+
+/* tcq_hrow=P weights each row's squared error in the trellis's search by (h_r / its run's mean)^P,
+ * h from calib's hrow.r0.<stem>.f32: the path is shared by a run's rows, so it can buy the heavy
+ * rows' accuracy with the light rows'. The codes stay the plain grid's format. With a few rows
+ * carrying most of h, the h-weighted error falls well below the plain search's; the plain error rises
+ * less than that. No trellis, or no row file, is refused. */
+TEST(a_row_weighted_trellis_search_spends_its_accuracy_on_the_heavy_rows) {
+    NEED_LIBQUANT();
+    const int64_t R = 256, C = 256;
+    const std::vector<float> w = draw(R * C, 23, 8.0f);
+    TempDir td("rad_tcq_hrow");
+    REQUIRE(!td.path.empty());
+    const std::vector<float> z = draw(R, 24);
+    std::vector<float> h((size_t)R);
+    for (int64_t r = 0; r < R; ++r) h[(size_t)r] = std::exp(2.5f * z[(size_t)r] / 0.0289f);   /* draw() is ~N(0, 0.029) */
+    {
+        FILE* f = std::fopen((td.path + "/hrow.r0.x.f32").c_str(), "wb");
+        REQUIRE(f != nullptr);
+        REQUIRE_EQ(std::fwrite(h.data(), 4, h.size(), f), h.size());
+        std::fclose(f);
+    }
+    Opts t;
+    t.s("codes", "u2").i("tcq", 10).i("tcq_rows", 256).i("group", 128).s("scale", "bf16")
+        .s("transform", "fwht128").s("calib", td.path.c_str());
+    Opts tw = t;
+    tw.f("tcq_hrow", 1.0);
+    const Quantised q = quantise(quantizer("gptq"), t, "x", R, C, w);
+    const Quantised qw = quantise(quantizer("gptq"), tw, "x", R, C, w);
+    REQUIRE_EQ(q.status, RAD_OK);
+    REQUIRE_EQ(qw.status, RAD_OK);
+    CHECK_EQ(enc_name(q.enc), enc_name(qw.enc));
+    const std::vector<float> d = decode(q, R, C), dw = decode(qw, R, C);
+    REQUIRE(!d.empty());
+    REQUIRE(!dw.empty());
+    double hp = 0, hw = 0, ep = 0, ew = 0;
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t c = 0; c < C; ++c) {
+            const size_t i = (size_t)(r * C + c);
+            const double a = (double)w[i] - d[i], b = (double)w[i] - dw[i];
+            hp += h[(size_t)r] * a * a;
+            hw += h[(size_t)r] * b * b;
+            ep += a * a;
+            ew += b * b;
+        }
+    std::fprintf(stderr, "    h-weighted error: weighted search %.3f of the plain one; plain error %.3f\n",
+                 hw / hp, ew / ep);
+    CHECK(hw < 0.8 * hp);
+    CHECK(ew / ep < hp / hw);
+    /* no trellis to weight, and no row file */
+    Opts s;
+    s.s("codes", "i4").i("group", 128).s("scale", "bf16").s("calib", td.path.c_str()).f("tcq_hrow", 1.0);
+    CHECK_EQ(quantise(quantizer("gptq"), s, "x", R, C, w).status, RAD_E_INVAL);
+    CHECK_EQ(quantise(quantizer("gptq"), tw, "y", R, C, w).status, RAD_E_INVAL);
+}
+
+/* tcq_order=1 runs GPTQ over a trellis's columns by descending input energy and stores the codes in
+ * column order: each column is its own trellis, so the encoding and its reader are unchanged and only
+ * GPTQ's feedback moves. Over inputs whose channels differ in energy by orders of magnitude the
+ * output error falls, and the codes decode in column order (a scrambled store would cost far more
+ * than the order gains). It takes one static scale a row: groups and dyn=1 are refused. */
+TEST(a_trellis_in_act_order_stores_its_codes_in_column_order) {
+    NEED_LIBQUANT();
+    const int64_t R = 256, C = 256, T = 1024;
+    const std::vector<float> w = draw(R * C, 31, 8.0f);
+    std::vector<float> x = draw(T * C, 32);
+    const std::vector<float> z = draw(C, 33);
+    for (int64_t i = 0; i < C; ++i) {                /* channel energies spread over ~e^+-4 */
+        const float s = std::exp(2.0f * z[(size_t)i] / 0.0289f);
+        for (int64_t t = 0; t < T; ++t) x[(size_t)(t * C + i)] *= s;
+    }
+    std::vector<float> h((size_t)(C * C), 0.0f);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t i = 0; i < C; ++i)
+            for (int64_t j = 0; j < C; ++j)
+                h[(size_t)(i * C + j)] += x[(size_t)(t * C + i)] * x[(size_t)(t * C + j)];
+    TempDir td("rad_tcq_order");
+    REQUIRE(!td.path.empty());
+    REQUIRE(write_gram(td.path + "/gram.r0.blk.5.ffn_down.bin", C, T, h));
+    const char* name = "blk.5.ffn_down.weight";
+    Opts a;
+    a.s("codes", "u3").i("tcq", 12).s("tcq_code", "mad").i("tcq_rows", 128).s("block", "1x*")
+        .s("scale", "f32").s("calib", td.path.c_str());
+    Opts b = a;
+    b.i("tcq_order", 1);
+    const Quantised q0 = quantise(quantizer("gptq"), a, name, R, C, w);
+    const Quantised q1 = quantise(quantizer("gptq"), b, name, R, C, w);
+    REQUIRE_EQ(q0.status, RAD_OK);
+    REQUIRE_EQ(q1.status, RAD_OK);
+    CHECK_EQ(enc_name(q0.enc), enc_name(q1.enc));
+    const std::vector<float> d0 = decode(q0, R, C), d1 = decode(q1, R, C);
+    REQUIRE(!d0.empty());
+    REQUIRE(!d1.empty());
+    auto out_err = [&](const std::vector<float>& d) {       /* sum over rows of dw^T H dw */
+        double e = 0;
+        std::vector<double> dw((size_t)C);
+        for (int64_t r = 0; r < R; ++r) {
+            for (int64_t i = 0; i < C; ++i) dw[(size_t)i] = (double)w[(size_t)(r * C + i)] - d[(size_t)(r * C + i)];
+            for (int64_t i = 0; i < C; ++i) {
+                double s = 0;
+                for (int64_t j = 0; j < C; ++j) s += (double)h[(size_t)(i * C + j)] * dw[(size_t)j];
+                e += dw[(size_t)i] * s;
+            }
+        }
+        return e;
+    };
+    const double e0 = out_err(d0), e1 = out_err(d1);
+    std::fprintf(stderr, "    output error: act order %.3f of column order\n", e1 / e0);
+    CHECK(e1 < e0);
+    /* one static scale a row only: (row, 128) groups, static or dyn=1, quantise in column order alone */
+    Opts g;
+    g.s("codes", "u3").i("tcq", 12).s("tcq_code", "mad").i("tcq_rows", 128).i("group", 128)
+        .s("scale", "bf16").s("calib", td.path.c_str());
+    Opts dy = g;
+    dy.i("dyn", 1);
+    CHECK_EQ(quantise(quantizer("gptq"), g, name, R, C, w).status, RAD_OK);
+    CHECK_EQ(quantise(quantizer("gptq"), dy, name, R, C, w).status, RAD_OK);
+    g.i("tcq_order", 1);
+    dy.i("tcq_order", 1);
+    CHECK_EQ(quantise(quantizer("gptq"), g, name, R, C, w).status, RAD_E_INVAL);
+    CHECK_EQ(quantise(quantizer("gptq"), dy, name, R, C, w).status, RAD_E_INVAL);
+}
+
 TEST(nvfp4_is_two_scale_levels_the_second_a_tensor) {
     NEED_LIBQUANT();
     const int64_t R = 16, C = 256;
@@ -1180,6 +1353,42 @@ TEST(a_quantisers_own_scheme_decodes_through_its_hook_and_only_while_it_is_loade
     std::string why;
     CHECK_EQ(enc_decode_rows(v, 0, R, out.data(), &why), RAD_E_UNSUPPORTED);
     CHECK(why.find("radtest-halves") != std::string::npos);
+}
+
+/* tcq_beam=M: the search keeps the M cheapest paths a row in place of the full Viterbi over 2^L states. At M = 2^L
+ * every state is kept and each tie goes as the full search's does: the same bytes, with and without tcq_x's wider
+ * rows. A narrower beam can only lose (no Hessian here, so each run's search is the whole objective), and a sixteenth
+ * of the states loses little. */
+TEST(a_beam_trellis_search_with_every_state_finds_the_full_searchs_codes) {
+    NEED_LIBQUANT();
+    const int64_t R = 512, C = 256;
+    const std::vector<float> w = draw(R * C, 31, 8.0f);
+    for (int x : { 0, 2 }) {
+        Opts f;
+        f.s("codes", "u2").i("tcq", 10).i("tcq_rows", 256).i("group", 128).s("scale", "bf16")
+            .s("transform", "fwht128");
+        if (x) f.i("tcq_x", x);
+        Opts b = f, nb = f;
+        b.i("tcq_beam", 1024);
+        nb.i("tcq_beam", 64);
+        const Quantised qf = quantise(quantizer("gptq"), f, "x", R, C, w);
+        const Quantised qb = quantise(quantizer("gptq"), b, "x", R, C, w);
+        const Quantised qn = quantise(quantizer("gptq"), nb, "x", R, C, w);
+        REQUIRE_EQ(qf.status, RAD_OK);
+        REQUIRE_EQ(qb.status, RAD_OK);
+        REQUIRE_EQ(qn.status, RAD_OK);
+        CHECK(qf.planes == qb.planes);
+        const std::vector<float> df = decode(qf, R, C), dn = decode(qn, R, C);
+        REQUIRE(!df.empty());
+        REQUIRE(!dn.empty());
+        const double ef = rel_err(w, df), en = rel_err(w, dn);
+        std::fprintf(stderr, "    tcq_x=%d: full %.5f, beam of 64 %.5f\n", x, ef, en);
+        CHECK(en >= ef * (1.0 - 1e-6));
+        CHECK(en < ef * 1.15);
+    }
+    Opts bad;
+    bad.s("codes", "u2").i("tcq", 10).i("tcq_beam", 4).i("group", 128).s("scale", "bf16");
+    CHECK_EQ(quantise(quantizer("gptq"), bad, "x", R, C, w).status, (int)RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

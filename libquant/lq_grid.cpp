@@ -405,9 +405,9 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
         const uint32_t cdt = codes ? rad_dtype_parse(codes) : (uint32_t)RAD_DT_INVALID;
         const int k = cdt == RAD_U8 ? 8
                     : rad_dtype_packed_int(cdt, &sg) > 0 && !sg ? rad_dtype_bits(cdt) : 0;
-        if (!k || L <= k || L > 16) {
+        if (!k || L <= k || L > 20) {
             if (why) *why = "tcq=L is a trellis of 2^L states over unsigned codes of k bits, "
-                            "codes=u1..u8, k < L <= 16";
+                            "codes=u1..u8, k < L <= 16 (tcq_code=mad: <= 20)";
             return RAD_E_INVAL;
         }
         if (!g->vq.empty() || rad_param_gets(o, n_o, "table", nullptr) ||
@@ -422,6 +422,11 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             if (why) *why = "tcq_rows= is the rows one trellis runs over, 1 or more";
             return RAD_E_INVAL;
         }
+        g->tcq_beam = rad_param_geti(o, n_o, "tcq_beam", 0);
+        if (g->tcq_beam < 0 || (g->tcq_beam && g->tcq_beam < ((int64_t)1 << (k + 1))) || g->tcq_beam > (1 << 20)) {
+            if (why) *why = "tcq_beam=M keeps M paths a row: 0 (the full search), or 2^(k+1) to 2^20";
+            return RAD_E_INVAL;
+        }
         const int64_t S = (int64_t)1 << L;
         double lut_unit = 0.0;
         if (const char* code = rad_param_gets(o, n_o, "tcq_code", nullptr)) {
@@ -433,6 +438,9 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             g->tcq_a = (uint32_t)rad_param_geti(o, n_o, "tcq_a", 0xB5297B) & 0xFFFFFFu;
             g->tcq_b = (uint32_t)rad_param_geti(o, n_o, "tcq_b", 0x2545F491);
             g->tcq_lut = tcq_lut_mad((int)L, g->tcq_a, g->tcq_b);
+        } else if (L > 16) {
+            if (why) *why = "a trellis past 16 state bits is a computed one (tcq_code=mad): no 2^L table is stored";
+            return RAD_E_INVAL;
         } else if (const char* lf = rad_param_gets(o, n_o, "tcq_lut", nullptr)) {
             /* The states' values, integers in -127..127 separated by white space, in state order;
              * a line "# unit X" names the units a unit-rms block spans (default: the values' rms). */
@@ -473,6 +481,13 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
         g->tcq_colf = rad_param_geti(o, n_o, "tcq_colf", 0) != 0;
         if (g->tcq_rb < 0 || (g->tcq_rb && g->tcq_rows % g->tcq_rb)) {
             if (why) *why = "tcq_rb= is the rows one int8 scale covers; it must divide tcq_rows";
+            return RAD_E_INVAL;
+        }
+        g->tcq_x = (int)rad_param_geti(o, n_o, "tcq_x", 0);
+        if (g->tcq_x < 0 || g->tcq_x > 3 ||
+            (g->tcq_x && (k + 1 > 8 || L <= k + 1 || g->tcq_rows % 4))) {
+            if (why) *why = "tcq_x=X is X rows of every four at k + 1 bits (X 1..3): k + 1 <= 8 and "
+                            "below L, tcq_rows a multiple of 4";
             return RAD_E_INVAL;
         }
         g->codes = cdt;
@@ -736,12 +751,17 @@ RadEncoding grid_encoding(const Grid& g) {
          * whose block is otherwise unused and here holds the rows one trellis runs over and the
          * rows one int8 scale covers (tcq_rb; 1, each row its own, is the plain trellis). */
         rad_enc_copy_str(e.scheme, "trellis");
-        const int i = rad_enc_add_table(&e, "trellis", RAD_I8, (int64_t)1 << g.tcq_L, 1);
+        /* tcq_code=mad: the table is a marker [1, L], the values computed from A and B where they are read (2^L
+         * bytes a weight no kernel reads: 64 KiB at L = 16); a table code keeps its 2^L values */
+        const int i = g.tcq_mad ? rad_enc_add_table(&e, "trellis", RAD_I8, 1, g.tcq_L)
+                                : rad_enc_add_table(&e, "trellis", RAD_I8, (int64_t)1 << g.tcq_L, 1);
         if (i >= 0) e.plane[i].block[0] = g.tcq_rows, e.plane[i].block[1] = g.tcq_rb ? g.tcq_rb : 1;
         /* tcq_code=mad: A and B, the code a reader computes the table from */
         if (g.tcq_mad) rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
         /* one scale a row: each 128-column block's factor, one for all rows (Grid::row_scaled) */
         if (g.row_scaled()) rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        /* tcq_x: each group of four rows' top bits, one u<X> element a column */
+        if (g.tcq_x) rad_enc_add_plane(&e, "codes.x", g.tcq_xdt(), 4, 1);
     }
     if (g.fwht) {
         char t[RAD_ENC_STR];
@@ -1074,20 +1094,29 @@ void tcq_step(const float* cost, float* next, float* best, uint8_t* from, const 
 
 namespace {
 /* Viterbi over n rows: from predecessor state `start`, or from any state when start < 0; the path
- * of least cost ending in state `end`, or in the cheapest when end < 0. Its states into `path`. */
-void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt, int64_t n,
-                 int64_t start, int64_t end, int64_t* path, TcqWork& w) {
-    const int L = g.tcq_L, k = g.tcq_k, B = 1 << k;
-    const int64_t S = (int64_t)1 << L, Q = S >> k, mask = S - 1;
+ * of least cost ending in state `end`, or in the cheapest when end < 0. Its states into `path`.
+ * Row r's code has kr[r] bits (tcq_x), or the grid's k without kr: a (k+1)-bit row's 2^(k+1)
+ * predecessors are q + t * Q/2, q = st >> (k + 1). `back` keeps a row's choices at the k-bit
+ * stride. */
+void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt, const uint8_t* kr,
+                 int64_t n, int64_t start, int64_t end, int64_t* path, TcqWork& w) {
+    const int L = g.tcq_L, k0 = g.tcq_k;
+    const int64_t S = (int64_t)1 << L, Q0 = S >> k0, mask = S - 1;
+    auto bits = [&](int64_t r) { return kr ? (int)kr[r] : k0; };
     const float* lut = g.tcq_lut.data();
     const float inf = 3.0e38f;
-    for (int64_t st = 0; st < S; ++st) {
-        const float d = x[0] - s[0] * (rt ? rb_round(lut[st], rt[0], g.tcq_mad) : lut[st]);
-        w.cost[(size_t)st] = start < 0 || (st >> k) == (start & (Q - 1)) ? d * d : inf;
+    {
+        const int k = bits(0);
+        const int64_t Q = S >> k;
+        for (int64_t st = 0; st < S; ++st) {
+            const float d = x[0] - s[0] * (rt ? rb_round(lut[st], rt[0], g.tcq_mad) : lut[st]);
+            w.cost[(size_t)st] = start < 0 || (st >> k) == (start & (Q - 1)) ? d * d : inf;
+        }
     }
     for (int64_t r = 1; r < n; ++r) {
-        tcq_step(w.cost.data(), w.next.data(), w.best.data(), w.back.data() + r * Q, lut, Q, B,
-                 x[r], s[r], rt ? rt[r] : -1.0f, g.tcq_mad);
+        const int k = bits(r);
+        tcq_step(w.cost.data(), w.next.data(), w.best.data(), w.back.data() + r * Q0, lut, S >> k,
+                 1 << k, x[r], s[r], rt ? rt[r] : -1.0f, g.tcq_mad);
         w.cost.swap(w.next);
     }
     int64_t st = end;
@@ -1099,25 +1128,169 @@ void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt,
     for (int64_t r = n - 1; r >= 0; --r) {
         path[r] = st;
         if (r > 0) {
+            const int k = bits(r);
             const int64_t q = st >> k;
-            st = (q + (int64_t)w.back[(size_t)(r * Q + q)] * Q) & mask;
+            st = (q + (int64_t)w.back[(size_t)(r * Q0 + q)] * (S >> k)) & mask;
         }
     }
 }
 }  /* namespace */
 
+namespace {
+/* The beam's order: a path's f32 cost (non-negative, so its bits order as the costs, a NaN above every number) above
+ * its state, one u64. */
+inline uint64_t beam_key(float c, uint32_t st) {
+    uint32_t b;
+    std::memcpy(&b, &c, 4);
+    return (uint64_t)b << 32 | st;
+}
+inline float beam_cost(uint64_t key) {
+    const uint32_t b = (uint32_t)(key >> 32);
+    float c;
+    std::memcpy(&c, &b, 4);
+    return c;
+}
+
+/* tcq_beam=M (Grid::tcq_beam): tcq_viterbi's search over n rows, from `start` (< 0: any state) to `end` (< 0: the
+ * cheapest), as the M-algorithm: each row keeps the M cheapest paths. A path's children are its state shifted by the
+ * row's k code bits; paths whose states share their low L - k bits (a group) have the same children, so each group's
+ * cheapest path (by key: cost, then state) is the one expanded, and every child is a distinct state. The row keeps
+ * the M children of least key. From `start` the first row's states are its children; to `end` the codes whose bits
+ * the end state holds (row r's low bits from the codes after it) take those bits alone. With M >= 2^L every state is
+ * kept and each tie goes to the lower state, as tcq_step's first predecessor and tcq_viterbi's first cheapest end do:
+ * the same codes. */
+void tcq_beam(const Grid& g, const float* x, const float* s, const float* rt, const uint8_t* kr, int64_t n,
+              int64_t start, int64_t end, int64_t* path, TcqWork& w) {
+    const int L = g.tcq_L, k0 = g.tcq_k;
+    const int64_t M = g.tcq_beam;
+    const uint32_t mask = (uint32_t)(((uint64_t)1 << L) - 1);
+    auto bits = [&](int64_t r) { return kr ? (int)kr[r] : k0; };
+    const float* lut = g.tcq_lut.data();
+    auto value = [&](int64_t r, uint32_t st) { return rt ? rb_round(lut[st], rt[r], g.tcq_mad) : lut[st]; };
+    w.bfb.assign((size_t)n, 0);
+    w.bfv.assign((size_t)n, 0);
+    if (end >= 0) {
+        int o = 0;
+        for (int64_t r = n - 1; r >= 0 && o < L; --r) {
+            const int k = bits(r), nb = k < L - o ? k : L - o;
+            w.bfb[(size_t)r] = (uint8_t)nb;
+            w.bfv[(size_t)r] = (uint32_t)(((uint64_t)end >> o) & ((1u << nb) - 1));
+            o += k;
+        }
+    }
+    auto allowed = [&](int64_t r, uint32_t c) { return (c & ((1u << w.bfb[(size_t)r]) - 1)) == w.bfv[(size_t)r]; };
+    w.bst.resize((size_t)(n * M));
+    w.bpar.resize((size_t)(n * M));
+    w.bn.resize((size_t)n);
+    std::vector<std::pair<uint64_t, int32_t>>& cand = w.bcand;
+    /* row r's paths: the M candidates of least key (all keys distinct: distinct states) */
+    auto keep = [&](int64_t r) {
+        if ((int64_t)cand.size() > M)
+            std::nth_element(cand.begin(), cand.begin() + M, cand.end(),
+                             [](const std::pair<uint64_t, int32_t>& a, const std::pair<uint64_t, int32_t>& b) {
+                                 return a.first < b.first;
+                             });
+        const int64_t m = (int64_t)cand.size() < M ? (int64_t)cand.size() : M;
+        w.bkey.resize((size_t)m);
+        for (int64_t j = 0; j < m; ++j) {
+            w.bkey[(size_t)j] = cand[(size_t)j].first;
+            w.bst[(size_t)(r * M + j)] = (uint32_t)cand[(size_t)j].first;
+            w.bpar[(size_t)(r * M + j)] = cand[(size_t)j].second;
+        }
+        w.bn[(size_t)r] = m;
+    };
+    cand.clear();
+    {
+        const int k = bits(0);
+        if (start >= 0) {
+            for (uint32_t c = 0; c < (1u << k); ++c) {
+                if (!allowed(0, c)) continue;
+                const uint32_t st = (uint32_t)((((uint64_t)start << k) | c) & mask);
+                const float d = x[0] - s[0] * value(0, st);
+                cand.push_back({ beam_key(d * d, st), -1 });
+            }
+        } else {
+            for (uint64_t st = 0; st <= mask; ++st) {
+                if (!allowed(0, (uint32_t)st & ((1u << k) - 1))) continue;
+                const float d = x[0] - s[0] * value(0, (uint32_t)st);
+                cand.push_back({ beam_key(d * d, (uint32_t)st), -1 });
+            }
+        }
+        keep(0);
+    }
+    for (int64_t r = 1; r < n; ++r) {
+        const int k = bits(r);
+        const uint32_t gm = (uint32_t)(((uint64_t)1 << (L - k)) - 1);
+        const int64_t m0 = w.bn[(size_t)(r - 1)];
+        /* the last row's paths by group, each group's least key first */
+        w.border.resize((size_t)m0);
+        for (int64_t i = 0; i < m0; ++i) w.border[(size_t)i] = (int32_t)i;
+        const uint64_t* pk = w.bkey.data();
+        std::sort(w.border.begin(), w.border.end(), [&](int32_t a, int32_t b) {
+            const uint32_t ga = (uint32_t)pk[a] & gm, gb = (uint32_t)pk[b] & gm;
+            return ga != gb ? ga < gb : pk[a] < pk[b];
+        });
+        cand.clear();
+        for (int64_t t = 0; t < m0; ++t) {
+            const int32_t i = w.border[(size_t)t];
+            if (t > 0 && ((uint32_t)pk[w.border[(size_t)(t - 1)]] & gm) == ((uint32_t)pk[i] & gm)) continue;
+            const uint32_t ps = (uint32_t)pk[i];
+            const float pc = beam_cost(pk[i]);
+            for (uint32_t c = 0; c < (1u << k); ++c) {
+                if (!allowed(r, c)) continue;
+                const uint32_t st = (uint32_t)((((uint64_t)ps << k) | c) & mask);
+                const float d = x[r] - s[r] * value(r, st);
+                cand.push_back({ beam_key(d * d + pc, st), i });
+            }
+        }
+        keep(r);
+    }
+    int64_t j = 0;
+    for (int64_t i = 1; i < w.bn[(size_t)(n - 1)]; ++i)
+        if (w.bkey[(size_t)i] < w.bkey[(size_t)j]) j = i;
+    for (int64_t r = n - 1; r >= 0; --r) {
+        path[r] = w.bst[(size_t)(r * M + j)];
+        j = w.bpar[(size_t)(r * M + j)];
+    }
+}
+}  /* namespace */
+
 void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int32_t* codes,
-                  float* dq, TcqWork& w, const float* ratio) {
+                  float* dq, TcqWork& w, const float* ratio, const float* sw) {
     const int k = g.tcq_k;
     const int64_t S = (int64_t)1 << g.tcq_L;
-    w.cost.resize((size_t)S);
-    w.next.resize((size_t)S);
-    w.best.resize((size_t)(S >> k));
-    w.back.resize((size_t)(n * (S >> k)));
+    if (!g.tcq_beam) {                  /* the full search's 2^L costs and each row's choices; a beam keeps its own */
+        w.cost.resize((size_t)S);
+        w.next.resize((size_t)S);
+        w.best.resize((size_t)(S >> k));
+        w.back.resize((size_t)(n * (S >> k)));
+    }
     w.rx.resize((size_t)n);
     w.rs.resize((size_t)n);
     w.rr.resize(ratio ? (size_t)n : 0);
     w.path.resize((size_t)n);
+    /* tcq_x: row r of the run is row r of its four-row group (runs start at multiples of
+     * tcq_rows, a multiple of four) */
+    if (g.tcq_x) {
+        w.kr.resize((size_t)n);
+        w.wkr.resize((size_t)n);
+        for (int64_t r = 0; r < n; ++r) w.kr[(size_t)r] = (uint8_t)g.tcq_kr(r);
+    }
+    /* tcq_hrow: the search sees sw_r x_r against sw_r s_r v, a state's cost in row r sw_r^2 times
+     * the plain one; the values below decode with the plain scales. lq_tcq_gpu.hip forms the
+     * same two products. */
+    const float* xs = x;
+    const float* ss = s;
+    if (sw) {
+        w.wx.resize((size_t)n);
+        w.ws.resize((size_t)n);
+        for (int64_t r = 0; r < n; ++r) {
+            w.wx[(size_t)r] = x[r] * sw[r];
+            w.ws[(size_t)r] = s[r] * sw[r];
+        }
+        xs = w.wx.data();
+        ss = w.ws.data();
+    }
     /* Tail-biting: the run's state before its first row is its state after its last, so no bits
      * go to a start. The boundary state is taken from the best free path over a window across
      * the seam -- the run's last h rows, then its first h -- at the seam; survivor paths merge
@@ -1127,18 +1300,20 @@ void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int3
     const int64_t h = 8 * c < n / 2 ? 8 * c : n / 2;
     for (int64_t i = 0; i < 2 * h; ++i) {
         const int64_t r = i < h ? n - h + i : i - h;
-        w.rx[(size_t)i] = x[r];
-        w.rs[(size_t)i] = s[r];
+        w.rx[(size_t)i] = xs[r];
+        w.rs[(size_t)i] = ss[r];
         if (ratio) w.rr[(size_t)i] = ratio[r];
+        if (g.tcq_x) w.wkr[(size_t)i] = w.kr[(size_t)r];
     }
-    tcq_viterbi(g, w.rx.data(), w.rs.data(), ratio ? w.rr.data() : nullptr, 2 * h, -1, -1,
-                w.path.data(), w);
+    auto search = g.tcq_beam ? tcq_beam : tcq_viterbi;
+    search(g, w.rx.data(), w.rs.data(), ratio ? w.rr.data() : nullptr,
+           g.tcq_x ? w.wkr.data() : nullptr, 2 * h, -1, -1, w.path.data(), w);
     const int64_t seam = w.path[(size_t)(h - 1)];
-    tcq_viterbi(g, x, s, ratio, n, seam, seam, w.path.data(), w);
+    search(g, xs, ss, ratio, g.tcq_x ? w.kr.data() : nullptr, n, seam, seam, w.path.data(), w);
     const float* lut = g.tcq_lut.data();
     for (int64_t r = 0; r < n; ++r) {
         const int64_t st = w.path[(size_t)r];
-        codes[r] = (int32_t)(st & ((1 << k) - 1));
+        codes[r] = (int32_t)(st & ((1 << (g.tcq_x ? (int)w.kr[(size_t)r] : k)) - 1));
         dq[r] = (ratio ? rb_round(lut[st], ratio[r], g.tcq_mad) : lut[st]) * s[r];
     }
 }
@@ -1154,7 +1329,8 @@ std::vector<float> tcq_lut_mad(int L, uint32_t a, uint32_t b) {
 
 int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const void* const* planes,
                     int64_t row0, int64_t rows, float* out) {
-    const int nm = (rad_enc_plane(e, "trellis.mad") ? 1 : 0) + (rad_enc_plane(e, "scale.col") ? 1 : 0);
+    const int nm = (rad_enc_plane(e, "trellis.mad") ? 1 : 0) + (rad_enc_plane(e, "scale.col") ? 1 : 0) +
+                   (rad_enc_plane(e, "codes.x") ? 1 : 0);
     if (!rad_enc_is(e, "trellis") || (e->n_planes - nm != 3 && e->n_planes - nm != 4))
         return RAD_E_UNSUPPORTED;
     const RadEncPlane *cp = &e->plane[0], *sp = rad_enc_plane(e, "scale"),
@@ -1162,15 +1338,30 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     int sg = 0;
     const int bits = cp->dtype == RAD_U8 ? 8
                    : rad_dtype_packed_int(cp->dtype, &sg) > 0 && !sg ? rad_dtype_bits(cp->dtype) : 0;
+    /* tcq_code=mad's table may be the marker [1, L]: the values computed from A and B */
+    const RadEncPlane* mp = rad_enc_plane(e, "trellis.mad");
+    const bool marker = mp && tp && tp->extent[0] == 1 && tp->extent[1] > 1 && tp->extent[1] <= 24;
     if (!bits || !sp || !tp || sp->kind != RAD_PLANE_TILED || sp->block[0] != 1 ||
         sp->block[1] < 0 || tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 ||
-        tp->extent[1] != 1 || tp->block[0] < 1 || (e->n_planes - nm == 4) != (s2p != nullptr))
+        (!marker && tp->extent[1] != 1) || tp->block[0] < 1 || (e->n_planes - nm == 4) != (s2p != nullptr))
         return RAD_E_UNSUPPORTED;
     /* a scale block of 0 columns is the whole row (tcq_colf's one scale a row) */
-    const int64_t S = tp->extent[0], T = tp->block[0], bc = sp->block[1] ? sp->block[1] : cols,
-                  rb = tp->block[1];
+    const int64_t S = marker ? (int64_t)1 << tp->extent[1] : tp->extent[0], T = tp->block[0],
+                  bc = sp->block[1] ? sp->block[1] : cols, rb = tp->block[1];
     const RadEncPlane* cfp = rad_enc_plane(e, "scale.col");
     const float* cf = cfp ? (const float*)planes[cfp - e->plane] : nullptr;
+    /* tcq_x: the four-row groups' top bits */
+    const RadEncPlane* xp = rad_enc_plane(e, "codes.x");
+    int X = 0;
+    if (xp) {
+        int xs = 0;
+        X = rad_dtype_packed_int(xp->dtype, &xs) > 0 && !xs ? rad_dtype_bits(xp->dtype) : 0;
+        if (X < 1 || X > 3 || xp->kind != RAD_PLANE_TILED || xp->block[0] != 4 || xp->block[1] != 1 ||
+            T % 4)
+            return RAD_E_FORMAT;
+    }
+    const uint8_t* xcodes = xp ? (const uint8_t*)planes[xp - e->plane] : nullptr;
+    const int64_t xrow = xp ? rad_enc_row_bytes(xp->dtype, cols) : 0;
     if (S < 2 || (S & (S - 1)) || cols % bc || rb < 1 || T % rb) return RAD_E_FORMAT;
     if (row0 % T || (rows % T && row0 + rows != rows_all)) return RAD_E_SHAPE;
     int L = 0;
@@ -1179,7 +1370,14 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     const uint32_t mask = (uint32_t)(S - 1);
     const uint8_t* codes = (const uint8_t*)planes[0];
     const uint8_t* scale = (const uint8_t*)planes[1];
-    const int8_t* lut = (const int8_t*)planes[tp - e->plane];
+    std::vector<int8_t> mlut;
+    if (marker) {                                     /* the computed code's values (tcq_lut_mad's) */
+        const uint32_t* ab = (const uint32_t*)planes[mp - e->plane];
+        const std::vector<float> v = tcq_lut_mad(L, ab[0], ab[1]);
+        mlut.resize(v.size());
+        for (size_t k = 0; k < v.size(); ++k) mlut[k] = (int8_t)v[k];
+    }
+    const int8_t* lut = marker ? mlut.data() : (const int8_t*)planes[tp - e->plane];
     const int64_t crow = rad_enc_row_bytes(cp->dtype, cols);
     const int64_t srow = rad_enc_row_bytes(sp->dtype, cols / bc);
     /* A block's scale as the int8 GEMMs read it: the first level, or the bf16 of the first level
@@ -1213,10 +1411,16 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
         const int64_t r1 = std::min(r0 + T, rows_all);
         std::vector<float> bmax(rb > 1 ? (size_t)(cols / bc) : 0);
         std::vector<uint32_t> st((size_t)cols, 0u);
+        /* row t's code bits and its code, with tcq_x's top bit */
+        auto shift_in = [&](int64_t t, int64_t j, uint32_t s0) {
+            const int ex = X ? tcq_extra_of(X, t) : 0;
+            uint32_t cd = (uint32_t)rad_load_bits(codes + t * crow, bits, j);
+            if (ex) cd |= ((uint32_t)(rad_load_bits(xcodes + (t / 4) * xrow, X, j) >> tcq_xslot_of(X, t)) & 1u)
+                          << bits;
+            return ((s0 << (bits + ex)) | cd) & mask;
+        };
         for (int64_t t = r1 - c; t < r1; ++t)
-            for (int64_t j = 0; j < cols; ++j)
-                st[(size_t)j] = ((st[(size_t)j] << bits) |
-                                 (uint32_t)rad_load_bits(codes + t * crow, bits, j)) & mask;
+            for (int64_t j = 0; j < cols; ++j) st[(size_t)j] = shift_in(t, j, st[(size_t)j]);
         for (int64_t r = r0; r < r1; ++r) {
             float* o = out + (r - row0) * cols;
             if (rb > 1 && r % rb == 0)
@@ -1227,8 +1431,7 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
                     bmax[(size_t)jb] = m;
                 }
             for (int64_t j = 0; j < cols; ++j) {
-                st[(size_t)j] = ((st[(size_t)j] << bits) |
-                                 (uint32_t)rad_load_bits(codes + r * crow, bits, j)) & mask;
+                st[(size_t)j] = shift_in(r, j, st[(size_t)j]);
                 const float sr = block_scale(r, j);
                 if (rb > 1) {
                     const float bm = bmax[(size_t)(j / bc)];
@@ -1293,6 +1496,10 @@ Planes grid_planes(const Grid& g, int64_t cols, void* const* planes) {
     if (g.row_scaled()) {
         p.colf = (uint8_t*)planes[g.plane_colf()];
         p.colf_cols = cols / 128;
+    }
+    if (g.tcq_x) {
+        p.xcodes = (uint8_t*)planes[g.plane_x()];
+        p.x_row = rad_dtype_bytes(g.tcq_xdt(), cols);
     }
     return p;
 }
@@ -1464,7 +1671,9 @@ void grid_store_scales(const Grid& g, const Scales& s, const Planes& p) {
             }
     if (p.grid)
         for (size_t k = 0; k < g.vq.size(); ++k) ((int8_t*)p.grid)[k] = (int8_t)g.vq[k];
-    if (p.grid)
+    if (p.grid && g.tcq_L && g.tcq_mad)
+        std::memset(p.grid, 0, (size_t)g.tcq_L);          /* the marker's bytes */
+    else if (p.grid)
         for (size_t k = 0; k < g.tcq_lut.size(); ++k) ((int8_t*)p.grid)[k] = (int8_t)g.tcq_lut[k];
     if (p.mad) {
         ((uint32_t*)p.mad)[0] = g.tcq_a;

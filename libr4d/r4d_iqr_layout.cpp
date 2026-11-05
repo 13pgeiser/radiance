@@ -90,24 +90,33 @@ bool classify(const RadEncoding* enc, const char* tr, Form* f, int64_t* entries)
         const RadEncPlane* tp = rad_enc_plane(enc, "trellis");
         /* tcq_code=mad: A and B beside the table, the values computed where they are read */
         const RadEncPlane* mp = rad_enc_plane(enc, "trellis.mad");
-        const int b = unsigned_bits(cp.dtype);
+        /* tcq_x: four rows' top bits, one u<X> element a column */
+        const RadEncPlane* xp = rad_enc_plane(enc, "codes.x");
+        const int b = unsigned_bits(cp.dtype), X = xp ? unsigned_bits(xp->dtype) : 0;
+        if (xp && (X < 1 || X > 3 || xp->kind != RAD_PLANE_TILED || xp->block[0] != 4 ||
+                   xp->block[1] != 1 || b + 1 > 8))
+            return false;
         uint32_t sc = 0;
-        if (!tp || !b || cp.block[0] != 1 || cp.block[1] != 1 || !scale_form(enc, mp ? 4 : 3, &sc))
+        if (!tp || !b || cp.block[0] != 1 || cp.block[1] != 1 ||
+            !scale_form(enc, (mp ? 4 : 3) + (xp ? 1 : 0), &sc))
             return false;
         if (mp && (mp->kind != RAD_PLANE_TABLE || mp->dtype != RAD_U32 || mp->extent[0] != 2 ||
                    mp->extent[1] != 1))
             return false;
-        const int L = log2_exact(tp->extent[0]);
+        /* a computed code's table plane may be the marker [1, L] (libquant from 2026-11-03): its state bits,
+         * the values computed from A and B; otherwise the 2^L values themselves */
+        const bool marker = mp && tp && tp->extent[0] == 1 && tp->extent[1] > 1;
+        const int L = !tp ? -1 : marker ? (int)tp->extent[1] : log2_exact(tp->extent[0]);
         const int lrun = log2_exact(tp->block[0]);
         const int lrb = tp->block[1] > 1 ? log2_exact(tp->block[1]) : 0;
         /* A table's values are read from LDS (16 KiB at L = 14), a computed code's from none; a run
          * is whole 16-row tiles. */
-        if (tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 || tp->extent[1] != 1 || L <= b ||
-            L > (mp ? 16 : 14) || lrun < 4 || lrb < 0 || lrb > lrun)
+        if (tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 || (!marker && tp->extent[1] != 1) || L <= b ||
+            L > (mp ? 20 : 14) || lrun < 4 || lrb < 0 || lrb > lrun)
             return false;
         f->kind = mp ? kTrellisMad : kTrellis; f->bits = (uint32_t)b; f->L = (uint32_t)L; f->lrun = (uint32_t)lrun;
-        f->lrb = (uint32_t)lrb; f->scale = sc;
-        *entries = tp->extent[0];
+        f->lrb = (uint32_t)lrb; f->scale = sc; f->lv = (uint32_t)X;
+        *entries = marker ? 0 : tp->extent[0];      /* the table's values a plane holds: none for the marker */
         return span(*f) <= 16;
     }
     if (!rad_enc_is(enc, "affine")) return false;
@@ -183,7 +192,7 @@ void lfill(RadLayout* out, const char* tag, uint32_t dt, long long d0, long long
 /* The selected planes by role. */
 struct Planes {
     const RadTensor *codes = nullptr, *aux = nullptr, *scale = nullptr, *scale2 = nullptr,
-                    *mad = nullptr, *colf = nullptr;
+                    *mad = nullptr, *colf = nullptr, *xcodes = nullptr;
 };
 bool planes_of(const RadEncoding* enc, const int* sel, const RadTensor* pl, int n, Planes* o) {
     if (!sel || !pl) return false;
@@ -194,6 +203,7 @@ bool planes_of(const RadEncoding* enc, const int* sel, const RadTensor* pl, int 
         else if (!std::strncmp(r, "scale.1", RAD_ENC_STR)) o->scale2 = &pl[i];
         else if (!std::strncmp(r, "trellis.mad", RAD_ENC_STR)) o->mad = &pl[i];
         else if (!std::strncmp(r, "scale.col", RAD_ENC_STR)) o->colf = &pl[i];
+        else if (!std::strncmp(r, "codes.x", RAD_ENC_STR)) o->xcodes = &pl[i];
         else if (!std::strncmp(r, "zero", RAD_ENC_STR) || !std::strncmp(r, "table", RAD_ENC_STR) ||
                  !std::strncmp(r, "grid", RAD_ENC_STR) || !std::strncmp(r, "trellis", RAD_ENC_STR))
             o->aux = &pl[i];
@@ -208,11 +218,17 @@ int weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* s
     int rc = geom(p, n_p, g);
     if (rc != RAD_OK) return rc;
     const char* d = r4d_pgets(p, n_p, "dtype");
-    const bool rot = d && std::strcmp(d, "i8a8h") == 0;
+    /* i8a8h, i8a8h32 (the activation's scale per 32 columns) and i8a8h32x2 (its two-pass codes): the
+     * same rotated weight */
+    const bool rot = d && (std::strcmp(d, "i8a8h") == 0 || std::strcmp(d, "i8a8h32") == 0 ||
+                           std::strcmp(d, "i8a8h32x2") == 0);
     if (!classify(enc, rot ? "fwht128" : "", f, entries) || !built(word(*f))) return RAD_E_DTYPE;
     if (!planes_of(enc, sel, pl, n, v) || !v->codes) return RAD_E_SHAPE;
     const bool aux = f->kind != kSigned;
     if (aux != (v->aux != nullptr) || (f->kind == kTrellisMad) != (v->mad != nullptr))
+        return RAD_E_SHAPE;
+    if ((is_trellis(f->kind) && f->lv) != (v->xcodes != nullptr) ||
+        (v->xcodes && !r4d_enc::dims(*v->xcodes, g->N / 4, g->K)))
         return RAD_E_SHAPE;
     const long long kc = f->kind == kGrid ? g->K >> f->lv : g->K;
     if (!r4d_enc::dims(*v->codes, g->N, kc)) return RAD_E_SHAPE;
@@ -266,16 +282,23 @@ void walk_tile(const Form& f, long long K, long long rt, V visit) {
         for (int lane = 0; lane < 32; ++lane) {
             const long long l0 = u0 + (long long)lane * lane_bits(f), k0 = kb * 128 + 4 * lane;
             if (is_trellis(f.kind)) {
-                for (int e = 0; e < 4; ++e)
-                    for (int q = 0; q < 16; ++q)
-                        visit(rt * 16 + 15 - q, k0 + e, l0 + (e * 16 + q) * B);
+                /* stream code q is tile row 15 - q, B or B + 1 bits (tcq_x) */
+                const long long cb = col_bits(f);
+                for (int e = 0; e < 4; ++e) {
+                    long long p = l0 + e * cb;
+                    for (int q = 0; q < 16; ++q) {
+                        const int w = B + (int)xtra(f.lv, (uint32_t)(15 - q));
+                        visit(rt * 16 + 15 - q, k0 + e, p, w);
+                        p += w;
+                    }
+                }
                 continue;
             }
             const int per = f.kind == kGrid ? 4 >> f.lv : 4;   /* codes a row */
             for (int r = 0; r < 16; ++r)
                 for (int e = 0; e < per; ++e)
                     visit(rt * 16 + r, f.kind == kGrid ? (k0 >> f.lv) + e : k0 + e,
-                          l0 + (r * per + e) * B);
+                          l0 + (r * per + e) * B, B);
         }
     }
 }
@@ -299,22 +322,39 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
     std::memset(d, 0, (size_t)bytes);
     std::atomic<int> bad{ RAD_OK };
     const int B = (int)f.bits;
+    const int X = is_trellis(f.kind) ? (int)f.lv : 0;
     par_for(g.N / 16, [&](long long lo, long long hi) {
         for (long long rt = lo; rt < hi; ++rt)
-            walk_tile(f, g.K, rt, [&](long long r, long long c, long long bit) {
-                const uint32_t code = (uint32_t)get_bits(r4d_enc::row(*v.codes, r), c * B, B);
+            walk_tile(f, g.K, rt, [&](long long r, long long c, long long bit, int w) {
+                uint32_t code = (uint32_t)get_bits(r4d_enc::row(*v.codes, r), c * B, B);
+                if (w > B) {        /* tcq_x: its top bit from the four rows' u<X> */
+                    const uint32_t x = (uint32_t)get_bits(r4d_enc::row(*v.xcodes, r / 4), c * X, X);
+                    code |= ((x >> ((r & 3) * X / 4)) & 1u) << B;
+                }
                 if (f.kind == kSigned || f.kind == kTable || f.kind == kZero) {
                     const int val = scalar_value(f, v, entries, r, c, code);
                     if (val < -127 || val > 127) bad = RAD_E_FORMAT;
                 } else if (f.kind == kGrid && (int64_t)code >= entries) {
                     bad = RAD_E_FORMAT;
                 }
-                put_bits(d, bit, code, B);
+                put_bits(d, bit, code, w);
             });
     });
     if (bad != RAD_OK) return bad;
     uint8_t* aux = d + aux_off(f, g.N, g.K);
-    if (f.kind == kTable || f.kind == kGrid || is_trellis(f.kind)) {
+    if (f.kind == kTrellisMad) {
+        /* The kernels compute the values from A and B, so VRAM keeps those alone; a container's full table (an
+         * older one) must be that code. */
+        if (!v.mad || !v.mad->data) return RAD_E_SHAPE;
+        const uint32_t a = ((const uint32_t*)v.mad->data)[0], b = ((const uint32_t*)v.mad->data)[1];
+        const int8_t* t = (const int8_t*)v.aux->data;
+        for (long long st = 0; st < entries; ++st) {
+            const uint32_t h = (((uint32_t)st & 0xFFFFFFu) * (a & 0xFFFFFFu) + b) & 0x3F3F3F3Fu;
+            const int q = (int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) + (h >> 24)) - 126;
+            if (q != t[st]) return RAD_E_FORMAT;
+        }
+        std::memcpy(aux, v.mad->data, 8);
+    } else if (f.kind == kTable || f.kind == kGrid || is_trellis(f.kind)) {
         const long long n = f.kind == kTable ? entries
                           : f.kind == kGrid ? entries << f.lv : entries;
         const int8_t* t = (const int8_t*)v.aux->data;
@@ -347,17 +387,39 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
     const int B = (int)f.bits;
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
     std::memset(v.codes->data, 0, (size_t)(rb * g.N));
+    const int X = is_trellis(f.kind) ? (int)f.lv : 0;
+    const long long xb = v.xcodes ? rad_dtype_bytes(v.xcodes->dtype, v.xcodes->shape[1]) : 0;
+    if (v.xcodes) std::memset(v.xcodes->data, 0, (size_t)(xb * (g.N / 4)));
+    /* a tile's four-row groups are its own: workers on different tiles never share an x byte */
     par_for(g.N / 16, [&](long long lo, long long hi) {
         for (long long rt = lo; rt < hi; ++rt)
-            walk_tile(f, g.K, rt, [&](long long r, long long c, long long bit) {
-                put_bits((uint8_t*)v.codes->data + r * rb, c * B, get_bits(s, bit, B), B);
+            walk_tile(f, g.K, rt, [&](long long r, long long c, long long bit, int w) {
+                const uint64_t code = get_bits(s, bit, w);
+                put_bits((uint8_t*)v.codes->data + r * rb, c * B, code & ((1ull << B) - 1ull), B);
+                if (w > B)
+                    put_bits((uint8_t*)v.xcodes->data + (r / 4) * xb, c * X + (r & 3) * X / 4,
+                             code >> B, 1);
             });
     });
     const uint8_t* aux = s + aux_off(f, g.N, g.K);
-    if (f.kind == kTable || f.kind == kGrid || is_trellis(f.kind)) {
+    if (f.kind == kTrellisMad) {
+        /* VRAM holds A and B: the container's table plane is rebuilt -- the hash's 2^L values (an older
+         * container's full table), or the marker's L zero bytes */
+        if (!v.mad || !v.mad->data) return RAD_E_SHAPE;
+        std::memcpy(v.mad->data, aux, 8);
+        const uint32_t a = ((const uint32_t*)v.mad->data)[0], b = ((const uint32_t*)v.mad->data)[1];
+        int8_t* t = (int8_t*)v.aux->data;
+        if (entries) {
+            for (long long st = 0; st < entries; ++st) {
+                const uint32_t h = (((uint32_t)st & 0xFFFFFFu) * (a & 0xFFFFFFu) + b) & 0x3F3F3F3Fu;
+                t[st] = (int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
+            }
+        } else {
+            std::memset(t, 0, (size_t)(v.aux->shape[0] * v.aux->shape[1]));
+        }
+    } else if (f.kind == kTable || f.kind == kGrid || is_trellis(f.kind)) {
         const long long n = f.kind == kGrid ? entries << f.lv : entries;
         std::memcpy(v.aux->data, aux, (size_t)n);
-        if (f.kind == kTrellisMad && v.mad && v.mad->data) std::memcpy(v.mad->data, aux + n, 8);
     } else if (f.kind == kZero) {
         const int zb = unsigned_bits(v.aux->dtype);
         const long long zr = rad_dtype_bytes(v.aux->dtype, v.aux->shape[1]);
@@ -389,7 +451,8 @@ int scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* se
     int rc = geom(p, n_p, g);
     if (rc != RAD_OK) return rc;
     const char* d = r4d_pgets(p, n_p, "dtype");
-    const bool rot = d && std::strcmp(d, "i8a8h") == 0;
+    const bool rot = d && (std::strcmp(d, "i8a8h") == 0 || std::strcmp(d, "i8a8h32") == 0 ||
+                           std::strcmp(d, "i8a8h32x2") == 0);
     int64_t entries = 0;
     if (!classify(enc, rot ? "fwht128" : "", f, &entries) || !built(word(*f))) return RAD_E_DTYPE;
     if (!planes_of(enc, sel, pl, n, v) || !v->scale || v->codes || v->aux) return RAD_E_SHAPE;
@@ -732,4 +795,70 @@ extern "C" int r4d_rad_unrelayout_iqr_logits(const RadParam* p, int n_p, int ope
     }
     std::memcpy(v.aux->data, s + lm_tab(f, rows, dim), (size_t)entries);
     return RAD_OK;
+}
+
+/* ==================================================================== logits_gemm_vocab's classes
+ *
+ * Each width class of the head is a gemm_nt_q weight of its own rows (operands 1 + 3i its codes,
+ * 2 + 3i its scales), stored as that row stores it, with the class's rows (`rows<i>`) and n_embd
+ * as its geometry and the rotated forms (the classes are fwht128). A class's vocabulary ids
+ * (3 + 3i) are read as stored. */
+namespace {
+int vocab_geom(const RadParam* p, int n_p, int operand, RadParam (&q)[4], int* il) {
+    if (operand < 1 || operand > 12 || (operand - 1) % 3 == 2) return RAD_E_UNSUPPORTED;
+    static const char* kRows[] = { "rows0", "rows1", "rows2", "rows3" };
+    const int i = (operand - 1) / 3;
+    std::memset(q, 0, sizeof q);
+    q[0].key = "N";
+    q[0].kind = RAD_P_INT;
+    q[0].ival = r4d_pgeti_or(p, n_p, kRows[i], 0);
+    q[1].key = "K";
+    q[1].kind = RAD_P_INT;
+    q[1].ival = r4d_pgeti_or(p, n_p, "n_embd", 0);
+    q[2].key = "group";
+    q[2].kind = RAD_P_INT;
+    q[2].ival = 128;
+    q[3].key = "dtype";
+    q[3].kind = RAD_P_STR;
+    q[3].sval = "i8a8h";
+    *il = (operand - 1) % 3 == 0 ? IL_B : IL_BSCALE;
+    return RAD_OK;
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_iqr_vocab(const RadParam* p, int n_p, int operand,
+                                        const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                        int n, RadLayout* out) {
+    RadParam q[4];
+    int il = 0;
+    const int rc = vocab_geom(p, n_p, operand, q, &il);
+    if (rc != RAD_OK) return rc;
+    Form f;
+    int64_t entries = 0;
+    if (!classify(enc, "fwht128", &f, &entries) || f.kind != kTrellisMad || f.scale != kRowF32 ||
+        f.lrb != 0 || f.lrun != 8)
+        return RAD_E_DTYPE;
+    return r4d_rad_layout_iqr(q, 4, il, enc, sel, pl, n, out);
+}
+
+extern "C" int r4d_rad_relayout_iqr_vocab(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, void* dst,
+                                          int64_t dst_bytes) {
+    RadParam q[4];
+    int il = 0;
+    const int rc = vocab_geom(p, n_p, operand, q, &il);
+    if (rc != RAD_OK) return rc;
+    return r4d_rad_relayout_iqr(q, 4, il, enc, sel, pl, n, dst, dst_bytes);
+}
+
+extern "C" int r4d_rad_unrelayout_iqr_vocab(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const void* src, int64_t src_bytes,
+                                            const RadTensor* pl, int n) {
+    RadParam q[4];
+    int il = 0;
+    const int rc = vocab_geom(p, n_p, operand, q, &il);
+    if (rc != RAD_OK) return rc;
+    return r4d_rad_unrelayout_iqr(q, 4, il, enc, sel, src, src_bytes, pl, n);
 }
