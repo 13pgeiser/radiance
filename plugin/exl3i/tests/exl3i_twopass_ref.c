@@ -81,7 +81,9 @@ void exl3i_ref_rotate128(const uint16_t* x, int x_bf16, const uint16_t* suh, uin
                 v[f | b] = lo - hi;
             }
     }
-    for (f = 0; f < 128; ++f) out[f] = exl3_half_from_double((double)(v[f] * RS));
+    /* the scale's product rounded once: the device's (_Float16)(v * RS) is one v_fma_mixlo_f16 (exact product, one
+     * rounding to fp16), not an f32 multiply then a conversion (the two differ on ~4e-5 of values by 1 ulp) */
+    for (f = 0; f < 128; ++f) out[f] = exl3_half_from_double((double)v[f] * (double)RS);
 }
 
 void exl3i_ref_actq(const uint16_t* x, int64_t x_pitch, int x_bf16, const uint16_t* suh, const uint16_t* suh1,
