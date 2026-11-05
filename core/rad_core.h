@@ -1316,6 +1316,10 @@ const char* kv_layout_name(int kvq);
  * Rotation (RAD_KVQ_ROTATED) does not change the bits. */
 std::vector<int> kv_layouts();
 int              kv_layout_group_bits(int kvq);
+/* Whether rad-autoquant calibrates layout `kvq` only where --layouts or --variants names it (a row
+ * of the layout table marked opt-in; none today, k5_v4 was until RadianceMemory #22); false for
+ * every other layout and for anything else. */
+bool             kv_layout_opt_in(int kvq);
 /* The recipe's layers, layout by layout, the rotated ones last, for the startup log: "fp8 at
  * layers 3, 7; k6_v4 at layer 11; k6_v4 rotated at layer 15". */
 std::string kv_recipe_summary(const std::vector<int32_t>& recipe);

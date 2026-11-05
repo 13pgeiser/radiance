@@ -378,6 +378,13 @@ if(TARGET laya_decision_test)
   set_tests_properties(laya_decision_test PROPERTIES LABELS "e2e" TIMEOUT 300)
 endif()
 
+# kv_autoquant_test's solver cases read the per-layer costs measured on the card
+# (tests/data/autoquant).
+if(TARGET kv_autoquant_test)
+  target_compile_definitions(kv_autoquant_test PRIVATE
+                             RAD_AUTOQUANT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/autoquant")
+endif()
+
 # abi_layout_test compares the ABI's struct layouts with a C translation unit's: abi_c_test.c
 # includes every abi/ header as strict C11, so a header only C++ accepts fails the build.
 if(TARGET abi_layout_test)

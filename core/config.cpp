@@ -525,12 +525,17 @@ static bool parse_template_kwargs(const char* v, std::map<std::string, std::stri
 /* ------------------------------------------------------------------ --kv-recipe */
 /* The layouts a recipe can name, widest first: the name in the file, the RAD_KVQ_* the plugin
  * declares, and what one group of 32 K elements and 32 V elements costs in bits, scales included
- * (the unit a bit budget over recipes is counted in). A row added here is a recipe word and a
- * calibration candidate at once. */
-struct KvLayout { const char* name; int kvq; int group_bits; };
+ * (the unit rad-autoquant's bit budget is counted in). A row added here is a recipe word and a
+ * calibration candidate at once: rad-autoquant's variants are each row as kv_recipe_parse reads it
+ * plain, `rotated` and `vmean` (kv_autoquant_variants), so a new layout's rules (rotation implied,
+ * no V mean) belong in the parser below and nowhere else. A row marked `opt_in` is a recipe word
+ * like any other but no default candidate: rad-autoquant calibrates it only where --layouts or
+ * --variants names it (kv_layout_opt_in), so adding it leaves a default calibration run as it was.
+ * Unmarking the row makes it a default candidate. */
+struct KvLayout { const char* name; int kvq; int group_bits; bool opt_in = false; };
 static const KvLayout kKvLayouts[] = {
     /* The cache --kv-cache-dtype bf16 keeps, for one layer: nothing rounded but bf16's own. Twice
-     * fp8; what a layer too sensitive for any 8-bit layout keeps. */
+     * fp8; what a layer too sensitive for any 8-bit layout keeps (rad-autoquant's base). */
     { "bf16",   RAD_KVQ_BF16, 32 * 16 + 32 * 16 },
     /* K and V int8, stored rotated, one f16 scale a token and head for each: at head_dim 256 a
      * group of 32 carries an eighth of a scale, 2 bits, so 258/256 of fp8. Wider than fp8; it buys
@@ -542,7 +547,8 @@ static const KvLayout kKvLayouts[] = {
     { "fp8_v4", RAD_KVQ_V4,   32 * 8 + (32 * 4 + 16) },
     /* K int6 too, its own f16 scale: 22/32. */
     { "k6_v4",  RAD_KVQ_K6V4, (32 * 6 + 16) + (32 * 4 + 16) },
-    /* K int5, a bit a dim under k6_v4's: 20/32, 5.0 bits an element. Rotated or not, as k6_v4. */
+    /* K int5, a bit a dim under k6_v4's: 20/32, 5.0 bits an element. Rotated or not, as k6_v4.
+     * A default candidate since RadianceMemory #22 (opt-in before it, #19). */
     { "k5_v4",  RAD_KVQ_K5V4, (32 * 5 + 16) + (32 * 4 + 16) },
     /* K int4 as well, stored rotated: 18/32. The rotation is part of the layout (below). */
     { "k4h_v4", RAD_KVQ_K4H,  (32 * 4 + 16) + (32 * 4 + 16) },
@@ -561,6 +567,12 @@ const char* kv_layout_name(int kvq) {
     for (const KvLayout& l : kKvLayouts)
         if (l.kvq == kvq) return l.name;
     return nullptr;
+}
+
+bool kv_layout_opt_in(int kvq) {
+    for (const KvLayout& l : kKvLayouts)
+        if (l.kvq == kvq) return l.opt_in;
+    return false;
 }
 
 int kv_layout_group_bits(int kvq) {

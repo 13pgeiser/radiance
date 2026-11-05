@@ -1043,7 +1043,8 @@ TEST(a_k4h_v2h_recipe_line_is_rotated_and_priced_at_fourteen_thirty_seconds_of_f
 /* k5_v4 (int5 K, int4 V, f16 scales a group of 32; RAD_KVQ_K5V4) is k6_v4's kind, not the k4h
  * layouts': a plain line loads unrotated and `rotated` rotates it; it takes `vmean` (its V is
  * integer); it is priced at 320 bits a 32 + 32 group (5.0 bits an element, 20/32 of fp8); and it
- * is a recipe word only, never a --kv-cache-dtype. */
+ * is a recipe word only, never a --kv-cache-dtype. Since RadianceMemory #22 rad-autoquant
+ * calibrates it by default (opt-in under #19, kv_layout_opt_in), so no layout is opt-in today. */
 TEST(a_k5_v4_recipe_line_is_rotated_only_when_it_says_so_and_priced_at_five_bits) {
     std::vector<int32_t> r;
     std::string file;
@@ -1057,6 +1058,9 @@ TEST(a_k5_v4_recipe_line_is_rotated_only_when_it_says_so_and_priced_at_five_bits
     CHECK_EQ(kv_layout_of("k5_v4"), (int)RAD_KVQ_K5V4);
     CHECK_EQ(std::string(kv_layout_name(RAD_KVQ_K5V4)), std::string("k5_v4"));
     CHECK_EQ(kv_layout_group_bits(RAD_KVQ_K5V4), 320);
+    /* No layout is opt-in: k5_v4 is a default candidate like every other (#22). */
+    for (int q : kv_layouts()) CHECK(!kv_layout_opt_in(q));
+    CHECK(!kv_layout_opt_in(99));
 
     const std::string err = stderr_of([&] { CHECK(parse_fresh({ "--kv-cache-dtype", "k5_v4" }) < 0); });
     CHECK(has(err, "--kv-cache-dtype takes bf16, fp8, fp8_v4 or k6_v4, not 'k5_v4'"));
