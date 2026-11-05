@@ -1195,6 +1195,25 @@ and the decode kernel serves the whole step in one launch. `max_seqs` is a capac
 (`RAD_PROLE_CAPACITY`): the block declares it at the step size, and the activation arena's smaller
 declares bound it lower.
 
+| op | params | operands |
+|---|---|---|
+| `attn_paged_list` | `q_len`(range) `head_dim` `gqa` `block_size` `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `sel_max` | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out`; `sel_slots`, `sel_count` |
+
+**`attn_paged_list`** (device-only) is attention over a selected key list a query row, the read of
+a latent sparse-attention selector (D-LSA: sink + top-k + window, ~4.6k keys of a long context).
+`sel_slots` is `[rows, sel_max]` i32 token positions, `sel_count` `[rows]` i32: row `r` attends to
+exactly the keys at positions `sel_slots[r, 0 .. sel_count[r])` of its sequence (`cu_seqlens`, else
+the uniform `q_len`), each mapped to its page through the sequence's `block_table` row, the same
+keys for every kv head. Entries past the count are not read (a selector pads with -1); every entry
+below it must be a position the sequence holds. The list is the whole mask: there is no causal
+bound, window or sink of the op's own, so `causal` 1 and `window` 0 are stated only to keep
+`attn_paged`'s vocabulary. A list of every position up to the row's own is `attn_paged`; libr4d's
+rows are its split-KV decode kernel over list indices, so that case is bit-identical when the two
+split alike. `sel_max` is the list width: the split law's span and, with `n_head`, `max_seqs` and
+`q_len`, the scratch hook's bound (each row is launched alone, so `max_seqs * q_len` rows). A row
+with count 0 is a zero row. `block_size` is required, as on `attn_paged_gate_quant`. libr4d serves
+h256/gqa6 over bf16, fp8_e4m3, fp8_v4 and k6_v4 caches to `q_len` 10; no host library declares it.
+
 ### The KV cache operand
 
 `attn_paged` and `kv_store` take the group's cache as operand 1, passed as `RAD_KV(group, layer)`.

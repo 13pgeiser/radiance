@@ -40,6 +40,8 @@ endif()
 
 set(R4D_UNITS
   "r4d_attn_paged_h256_gqa6|"
+  # The same decode kernel over a selected key list a query row (attn_paged_list, D-LSA).
+  "r4d_attn_paged_list_h256_gqa6|"
   "r4d_attn_paged_h128_gqa4|"
   # Gemma 4 dense sliding window: head_dim 256, 2 queries per KV head, windowed decode and
   # prefill.
