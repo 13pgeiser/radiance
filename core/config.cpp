@@ -95,7 +95,8 @@ static const Flag g_flags[] = {
     { "--kv-cache-dtype",     "T",      "bf16 | fp8 | fp8_v4 | k6_v4 -- fp8 halves what a token of\n"
                                         "context costs; fp8_v4 keeps V in 4 bits (0.78 of fp8), k6_v4\n"
                                         "also K in 6 (0.69); both Qwen3.8-27B and -Flash-Next" },
-    { "--kv-recipe",          "FILE",   "each attention layer's layout from that set, a 'layer N\n"
+    { "--kv-recipe",          "FILE",   "each attention layer's layout from that set or k4h_v4\n"
+                                        "(rotated int4 K and V, 0.56; Flash-Next), a 'layer N\n"
                                         "LAYOUT [rotated]' line a layer (docs/GUIDE.md); needs\n"
                                         "--kv-cache-dtype fp8" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
@@ -511,23 +512,54 @@ static bool parse_template_kwargs(const char* v, std::map<std::string, std::stri
 }
 
 /* ------------------------------------------------------------------ --kv-recipe */
+/* The layouts a recipe can name, widest first: the name in the file, the RAD_KVQ_* the plugin
+ * declares, and what one group of 32 K elements and 32 V elements costs in bits, scales included
+ * (the unit a bit budget over recipes is counted in). A row added here is a recipe word and a
+ * calibration candidate at once. */
+struct KvLayout { const char* name; int kvq; int group_bits; };
+static const KvLayout kKvLayouts[] = {
+    /* E4M3 K and V; the descales are per (sequence, head), nothing a group. */
+    { "fp8",    RAD_KVQ_NONE, 32 * 8 + 32 * 8 },
+    /* V int4 with an f16 scale a group: 25/32 of fp8. */
+    { "fp8_v4", RAD_KVQ_V4,   32 * 8 + (32 * 4 + 16) },
+    /* K int6 too, its own f16 scale: 22/32. */
+    { "k6_v4",  RAD_KVQ_K6V4, (32 * 6 + 16) + (32 * 4 + 16) },
+    /* K int4 as well, stored rotated: 18/32. The rotation is part of the layout (below). */
+    { "k4h_v4", RAD_KVQ_K4H,  (32 * 4 + 16) + (32 * 4 + 16) },
+};
+
 int kv_layout_of(const char* name) {
     if (!name) return -1;
-    if (!std::strcmp(name, "fp8"))    return RAD_KVQ_NONE;
-    if (!std::strcmp(name, "fp8_v4")) return RAD_KVQ_V4;
-    if (!std::strcmp(name, "k6_v4"))  return RAD_KVQ_K6V4;
+    for (const KvLayout& l : kKvLayouts)
+        if (!std::strcmp(name, l.name)) return l.kvq;
     return -1;
 }
 
 const char* kv_layout_name(int kvq) {
-    return kvq == RAD_KVQ_NONE ? "fp8" : kvq == RAD_KVQ_V4 ? "fp8_v4"
-         : kvq == RAD_KVQ_K6V4 ? "k6_v4" : nullptr;
+    for (const KvLayout& l : kKvLayouts)
+        if (l.kvq == kvq) return l.name;
+    return nullptr;
+}
+
+int kv_layout_group_bits(int kvq) {
+    for (const KvLayout& l : kKvLayouts)
+        if (l.kvq == kvq) return l.group_bits;
+    return -1;
+}
+
+std::vector<int> kv_layouts() {
+    std::vector<int> v;
+    for (const KvLayout& l : kKvLayouts) v.push_back(l.kvq);
+    return v;
 }
 
 /* One `layer N LAYOUT` line per attention layer, `layer N LAYOUT rotated` for a layer that stores
  * its K and V rotated (RAD_KVQ_ROTATED: the normalised Hadamard over head_dim, its query rotated
  * before the attention and the output back after it); `#` starts a comment, blank lines are
- * skipped.
+ * skipped. k4h_v4 is a rotated layout (RAD_KVQ_K4H): its line marks the layer rotated whether
+ * or not it ends in `rotated`. Implied rather than demanded, because the name already says it
+ * (the h is the Hadamard), a k4h_v4 layer without the rotation is not a deployment anyone can ask
+ * for, and a recipe written from the table above names every layout as `layer N LAYOUT`.
  * Layer numbers are the checkpoint's (blk.N), so a recipe reads against the model's own config.
  * Strict: a word the format does not have, a layer named twice, or a layout outside the set is a
  * refusal with its line, never a skipped line, since a recipe that loads short is a different
@@ -567,8 +599,8 @@ int kv_recipe_parse(const std::string& text, const char* name, std::vector<int32
         }
         const int q = kv_layout_of(layout.c_str());
         if (q < 0) {
-            RAD_ERR("%s line %d: layer %ld: '%s' is not a KV layout; fp8, fp8_v4 or k6_v4", name,
-                    ln, l, layout.c_str());
+            RAD_ERR("%s line %d: layer %ld: '%s' is not a KV layout; fp8, fp8_v4, k6_v4 or "
+                    "k4h_v4", name, ln, l, layout.c_str());
             return RAD_E_INVAL;
         }
         if ((size_t)l >= r.size()) r.resize((size_t)l + 1, -1);
@@ -576,7 +608,7 @@ int kv_recipe_parse(const std::string& text, const char* name, std::vector<int32
             RAD_ERR("%s line %d: layer %ld is named twice", name, ln, l);
             return RAD_E_INVAL;
         }
-        r[(size_t)l] = q | (mark.empty() ? 0 : RAD_KVQ_ROTATED);
+        r[(size_t)l] = q | (mark.empty() && q != RAD_KVQ_K4H ? 0 : RAD_KVQ_ROTATED);
     }
     if (r.empty()) {
         RAD_ERR("%s names no layer; each attention layer needs a 'layer N LAYOUT' line", name);
@@ -589,7 +621,7 @@ int kv_recipe_parse(const std::string& text, const char* name, std::vector<int32
 std::string kv_recipe_summary(const std::vector<int32_t>& recipe) {
     std::string s;
     for (int rot : { 0, (int)RAD_KVQ_ROTATED })
-        for (int q : { (int)RAD_KVQ_NONE, (int)RAD_KVQ_V4, (int)RAD_KVQ_K6V4 }) {
+        for (int q : kv_layouts()) {
             std::string layers;
             for (size_t l = 0; l < recipe.size(); ++l)
                 if (recipe[l] == (q | rot)) layers += (layers.empty() ? "" : ", ") + std::to_string(l);

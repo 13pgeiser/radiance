@@ -975,8 +975,8 @@ layer 63 k6_v4
 ```
 
 The file is read at argument parsing and refused, with its line, on a word that is not `layer`, a
-line that is not three words, a layer number that is not one, a layout outside `fp8`, `fp8_v4`
-and `k6_v4`, a layer named twice, or no layer at all. At startup the server refuses the flag,
+line that is not three words, a layer number that is not one, a layout outside `fp8`, `fp8_v4`,
+`k6_v4` and `k4h_v4`, a layer named twice, or no layer at all. At startup the server refuses the flag,
 naming the plugin, where the architecture does not declare its cache per layer (`qwen35_fp8`, its
 MoE and W8A8 builds, and `qwen4exp_fp8` do), and names the first layer asking for a
 layout the plugin has no kernels for at this model's geometry. The plugin then refuses an entry
@@ -986,7 +986,8 @@ shares the last attention layer's cache and layout, and a drafter's own cache st
 Qwen3.8-Flash-Next only the attention cache takes a recipe; the QSA indexer's block keys keep
 their own cache.
 
-Layers of one layout share a KV group (`kv_attn_fp8`, `kv_attn_fp8_v4`, `kv_attn_k6_v4`), and the
+Layers of one layout share a KV group (`kv_attn_fp8`, `kv_attn_fp8_v4`, `kv_attn_k6_v4`,
+`kv_attn_k4h_v4`), and the
 pool is split so every group holds the same tokens, each paying its own page. Startup logs the
 groups beside the rest of the pool (`kv:`) and then the recipe and what it buys:
 
@@ -1007,6 +1008,17 @@ kernels are unchanged, and the layer gives up the fused prologue-and-store (and,
 sparse decode, the gate folded into the attention), since each would skip a rotation. Startup's
 summary lists rotated layers apart (`k6_v4 rotated at layer 11`). What rotation buys a layout in
 KL has not been measured yet.
+
+**Four-bit keys: `k4h_v4`.** A recipe layout of its own, not a `--kv-cache-dtype`: K and V both as
+int4 in groups of 32 with an f16 scale, 288 bytes a token and head at head_dim 256 (18/32 of
+`fp8`), always rotated. Unrotated keys carry outlier channels that four bits cannot hold beside
+the rest of their group, so `layer 7 k4h_v4` is read as `layer 7 k4h_v4 rotated` (the `h` is the
+Hadamard; writing `rotated` is allowed and changes nothing), and the summary says `k4h_v4 rotated`.
+Implied rather than demanded, so a recipe line written from the layout table names the rotated
+deployment. Only `qwen4exp_fp8` serves it, at Flash-Next's QSA geometry (head_dim 256, 4-token
+pages, gqa 12 at one and two ranks, gqa 6 at four); anywhere else startup refuses the layer by
+name. When the last attention layer is `k4h_v4` the MTP head, which shares its cache, rotates too.
+Its KL, its speed and whether rotation and four bits pay at long context are not measured yet.
 
 **Prefill attention in e4m3.** `--attn-prefill-fp8 qk`, `pv` or `both` runs the prefill
 attention's Q·Kᵀ (the query rounded to E4M3 after the softmax scale), its P·V (the probabilities

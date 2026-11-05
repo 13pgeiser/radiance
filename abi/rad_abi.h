@@ -24,8 +24,11 @@ extern "C" {
  * RadArchProbe kv_recipe_ok (rad_builder.h).
  *
  * 39: a kv_recipe entry a second meaning, RAD_KVQ_ROTATED beside the layout (rad_builder.h); no
- * struct moved. A plugin built at 38 would read a rotated layer as a layout it does not know. */
-#define RAD_ABI_VERSION 39u
+ * struct moved. A plugin built at 38 would read a rotated layer as a layout it does not know.
+ *
+ * 40: a fourth kv_quant / kv_recipe layout, RAD_KVQ_K4H (k4h_v4: rotated int4 K, int4 V;
+ * rad_builder.h), and its bit in RadArchProbe::kv_quant_ok; no struct moved. */
+#define RAD_ABI_VERSION 40u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
