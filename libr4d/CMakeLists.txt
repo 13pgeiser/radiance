@@ -172,6 +172,8 @@ set(R4D_UNITS
   "r4d_qsa_block_key_bf16|"
   "r4d_qsa_score_bf16|"
   "r4d_qsa_select_bf16|"
+  # D-LSA's index side: the index key store, the closed-block clustering, the decode selection.
+  "r4d_lsa|"
   "r4d_kv_resolve|"
   "r4d_qsa_tail_store_bf16|"
   "r4d_qsa_work_bf16|"

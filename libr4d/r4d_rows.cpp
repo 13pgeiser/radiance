@@ -1501,6 +1501,74 @@ static const RadOperandSpec oQsaScore[] = {
     { "score", RAD_OPD_OUT, 0 },
 };
 
+/* D-LSA's index side (r4d_lsa.hip, docs/OPS.md `lsa_*`): new ops whose schemas this plugin fixes.
+ *
+ * `lsa_index_store` is the declared consumer of the `kv_lsa_idx` group (its `block_size`), and
+ * `lsa_cluster` of `kv_lsa_bkt` (a page a cluster block, so its `block_size` is `window`).
+ * `lsa_select` reads `kv_lsa_bkt` too and names no block size, so it consumes nothing. The sizes
+ * are the flat design's names (libref/ref_lsa.h Geom). */
+static const RadParamSpec pLsaIndexStore[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
+    { "n_head",     RAD_P_INT, RAD_REQUIRED },
+    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
+    { "rot",        RAD_P_INT, RAD_REQUIRED },   /* the rotated prefix of a head */
+    { "dim",        RAD_P_INT, RAD_REQUIRED },   /* index dims */
+    { "block_size", RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oLsaIndexStore[] = {
+    { "q",     RAD_OPD_IN,    0 },   /* [M, n_head * head_dim] bf16, normed and rotated */
+    { "k",     RAD_OPD_IN,    0 },   /* [M, n_head_kv * head_dim] bf16, the same */
+    /* [2 * n_head_kv * (head_dim - rot), dim] bf16: W_Q, then W_K. A raw pointer to the map the
+     * engine uploaded (RadBuildCtx::lsa), not a weight: it is no part of the container. */
+    { "map",   RAD_OPD_IN,    0 },
+    { "slot",  RAD_OPD_IN,    0 },   /* [M] the kv_lsa_idx slot mapping */
+    { "cache", RAD_OPD_INOUT, 0 },   /* kv_lsa_idx, this layer */
+    { "iq",    RAD_OPD_OUT,   0 },   /* [M, dim] f32 index queries */
+};
+static const RadParamSpec pLsaCluster[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "window",     RAD_P_INT, RAD_REQUIRED },
+    { "pool",       RAD_P_INT, RAD_REQUIRED },
+    { "bucket",     RAD_P_INT, RAD_REQUIRED },
+    { "cap",        RAD_P_INT, RAD_REQUIRED },
+    { "dim",        RAD_P_INT, RAD_REQUIRED },
+    { "block_size", RAD_P_INT, RAD_REQUIRED },   /* kv_lsa_bkt's: `window` */
+};
+static const RadOperandSpec oLsaCluster[] = {
+    /* [M] the step's positions: a sequence's rows close every block whose last key lies between
+     * its first row's position and its last's */
+    { "pos",    RAD_OPD_IN,    0 },
+    { "cu",     RAD_OPD_IN,    0 },   /* [n_seq + 1] cu_seqlens */
+    { "idx",    RAD_OPD_IN,    0 },   /* kv_lsa_idx, this layer */
+    { "idx_bt", RAD_OPD_IN,    0 },   /* its block table */
+    { "bkt",    RAD_OPD_INOUT, 0 },   /* kv_lsa_bkt, this layer */
+    { "bkt_bt", RAD_OPD_IN,    0 },   /* its block table */
+};
+static const RadParamSpec pLsaSelect[] = {
+    { "M",      RAD_P_INT, RAD_REQUIRED },
+    { "window", RAD_P_INT, RAD_REQUIRED },
+    { "sink",   RAD_P_INT, RAD_REQUIRED },
+    { "top_k",  RAD_P_INT, RAD_REQUIRED },
+    { "top_p",  RAD_P_INT, RAD_REQUIRED },
+    { "pool",   RAD_P_INT, RAD_REQUIRED },
+    { "bucket", RAD_P_INT, RAD_REQUIRED },
+    { "cap",    RAD_P_INT, RAD_REQUIRED },
+    { "dim",    RAD_P_INT, RAD_REQUIRED },
+};
+static const RadOperandSpec oLsaSelect[] = {
+    { "iq",    RAD_OPD_IN,    0 },   /* [M, dim] f32 */
+    { "pos",   RAD_OPD_IN,    0 },   /* [M] */
+    { "cu",    RAD_OPD_IN,    0 },   /* [n_seq + 1] */
+    { "bkt",   RAD_OPD_IN,    0 },   /* kv_lsa_bkt, this layer */
+    { "bkt_bt", RAD_OPD_IN,   0 },
+    /* [M, live] f32, the bucket scores: its width bounds the buckets a row may see, so a caller
+     * passes a column view at the step's context bound */
+    { "score", RAD_OPD_INOUT, 0 },
+    { "sel",   RAD_OPD_OUT,   0 },   /* [M, >= sink + top_k + window] i32 positions, -1 padded */
+    { "nsel",  RAD_OPD_OUT,   0 },   /* [M] i32 */
+};
+
 /* `rmsnorm_quant_fp8` and `gated_quant_fp8`, new ops whose schemas this plugin fixes. Each is its
  * producer's operand list with the quantiser's two outputs added and the producer's bf16 output
  * made optional, so an architecture that fuses changes only the op name and adds `q` and `scale`.
@@ -3864,6 +3932,29 @@ static const RadOpSchema kSchemas[] = {
            "negative cancel another's positive. `bt` holds PAGE IDS, and a negative entry scores "
            "-inf rather than zero, because a real score can be zero and padding must not outrank "
            "a block the model chose to ignore."),
+    SCHEMA("lsa_index_store", pLsaIndexStore, oLsaIndexStore,
+           "D-LSA's index key and query of every row: the key input is each KV head's dims PAST "
+           "ITS ROTATED PREFIX ([rot, head_dim), after the k norm), heads side by side; the query "
+           "input each group's query heads summed in f32 on the same dims and ROUNDED TO BF16. "
+           "Each goes through its bf16 map (W_Q rows first, then W_K) as one fmaf chain per KV "
+           "head summed in head order, the product ROUNDED TO BF16, then normalized "
+           "(x / max(|x|, 1e-12)). The key is stored at its slot in bf16, the query written in "
+           "f32. A row whose slot is negative stores nothing."),
+    SCHEMA("lsa_cluster", pLsaCluster, oLsaCluster,
+           "cluster every cluster block whose LAST key a sequence's rows wrote this step: its "
+           "`window` index keys pooled by `pool` in order, merged by Ward (rounds of "
+           "mutual-cheapest pairs under `cap`, an equal cost to the lower index) into window / "
+           "bucket buckets, written as the block's kv_lsa_bkt page: centroids (the bucket's keys "
+           "summed in position order, over the sum's norm) in bf16, then members as block-local "
+           "int16 positions, ascending, -1 past the bucket's size. Every other page is left "
+           "alone. libref/ref_lsa.h is the arithmetic, bit for bit."),
+    SCHEMA("lsa_select", pLsaSelect, oLsaSelect,
+           "every query row's read: the buckets of the blocks closed before its position (pos / "
+           "window of them) scored by iq . centroid, the TOP_P best taken best first (an equal "
+           "score to the lower bucket), their members past the sinks and before the window read "
+           "in that order until TOP_K are held (the last bucket cut short). `sel` is the sinks, "
+           "those keys and the window [pos + 1 - window, pos] as ONE ASCENDING LIST of positions, "
+           "-1 padded, `nsel` its length; the attention maps a position to its page itself."),
     SCHEMA("qsa_block_key", pQsaBlockKey, oQsaBlockKey,
            "the QSA indexer's compressed key: out[b] = rope(rmsnorm(mean of the `ratio` raw keys "
            "of block b), at the position of the block's FIRST token). The mean is accumulated in "
@@ -5327,6 +5418,25 @@ static const RadConstraint cKvResolve[] = {
 static const RadConstraint cQsaScore[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
+};
+
+/* D-LSA (r4d_lsa.hip): 64 index dims everywhere. The store's bound is its LDS input row (n_head_kv
+ * * (head_dim - rot) <= 1024, checked at launch); the clustering's is Ward's pool table, two threads
+ * a pool (window / pool <= 128, window / bucket <= 64, cap <= 32, checked at launch with the sizes'
+ * nesting); the select's is its LDS candidate and expansion sorts (top_p <= 2048, top_k <= 8192,
+ * their sum's bytes checked at launch). */
+static const RadConstraint cLsaIndexStore[] = {
+    C_EQ("dim", 64), C_GE("head_dim", 2), C_GE("n_head_kv", 1), C_LE("n_head_kv", 16),
+    C_GE("block_size", 1),
+};
+static const RadConstraint cLsaCluster[] = {
+    C_EQ("dim", 64), C_GE("window", 16), C_LE("window", 4096), C_LE("cap", 32),
+    C_GE("block_size", 16), C_LE("block_size", 4096),
+};
+static const RadConstraint cLsaSelect[] = {
+    C_EQ("dim", 64), C_GE("window", 16), C_LE("window", 4096), C_LE("cap", 32),
+    C_GE("top_p", 1), C_LE("top_p", 2048), C_GE("top_k", 1), C_LE("top_k", 8192),
+    C_GE("M", 1), C_LE("M", 65535),
 };
 
 /* The head dim is bounded by the LDS row the block reduction needs, and the rotary width by the
@@ -9443,6 +9553,36 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cQsaScore), NOTUNE,
   nullptr, nullptr, r4d_rad_qsa_score, nullptr, nullptr, nullptr,
   r4d_shape_qsa_score },
+
+/* D-LSA's index side (r4d_lsa.hip), bit for bit libref/ref_lsa.h. */
+{ "lsa_index_store_bf16", "lsa_index_store", "attn",
+  "D-LSA index keys into kv_lsa_idx and index queries, a workgroup a row",
+  "64 index dims, n_head_kv * (head_dim - rot) up to 1024, any block size",
+  "bf16 q and k rows, a bf16 [2, key_dim, 64] map, an i32 slot mapping; a bf16 cache and f32 "
+  "queries",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLsaIndexStore), NOTUNE,
+  nullptr, nullptr, r4d_rad_lsa_index_store, nullptr, nullptr, nullptr, nullptr },
+
+{ "lsa_cluster_bf16", "lsa_cluster", "attn",
+  "D-LSA closed-block clustering: pool and Ward into one kv_lsa_bkt page, a workgroup a block",
+  "64 index dims, window / pool up to 128 pools, window / bucket up to 64 buckets, cap up to 32",
+  "i32 positions, cu_seqlens and block tables, the bf16 kv_lsa_idx cache; the u8 kv_lsa_bkt "
+  "pages of the blocks the step closed",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLsaCluster), NOTUNE,
+  nullptr, nullptr, r4d_rad_lsa_cluster, nullptr, nullptr, nullptr, nullptr },
+
+/* Two launches: a thread a bucket scores, then a workgroup a row radix-selects the top_p,
+ * sorts them best first, cuts at top_k and sorts the expansion. */
+{ "lsa_select_i32", "lsa_select", "attn",
+  "D-LSA decode selection: centroid scan, top-p, expansion to an ascending position list",
+  "64 index dims, top_p up to 2048 and top_k up to 8192 within the LDS, any context",
+  "f32 index queries, i32 positions and tables, the u8 kv_lsa_bkt pages, an f32 score plane; "
+  "i32 [M, >= sink + top_k + window] positions and lengths",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLsaSelect), NOTUNE,
+  nullptr, nullptr, r4d_rad_lsa_select, nullptr, nullptr, nullptr, nullptr },
 
 /* The only query-independent piece of QSA, hence a kernel of its own: a block key is fixed once
  * its tokens exist, so it is built when the last arrives and read by every later query. */

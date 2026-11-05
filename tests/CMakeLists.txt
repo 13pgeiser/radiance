@@ -163,6 +163,7 @@ set(RAD_TESTS_WHOLE_CORE shipped_plugins_test)
 file(GLOB RAD_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
 if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/dspark_device_test\\.cpp$")
+  list(FILTER RAD_TESTS EXCLUDE REGEX "/lsa_device_test\\.cpp$")
 endif()
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
@@ -261,7 +262,27 @@ foreach(t ${RAD_TESTS})
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   endif()
-  if(n STREQUAL "dspark_device_test")
+  # D-LSA's host selector is held to the torch reference's answers (lsa_golden.h), and to the bit:
+  # no contraction, as libr4d's kernels it is the oracle of.
+  if(n STREQUAL "lsa_ref_test")
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libref)
+    target_compile_options(${n} PRIVATE -ffp-contract=off)
+  endif()
+  # D-LSA's kernels on a card, against the same oracle, through the built libr4d.so.
+  if(n STREQUAL "lsa_device_test")
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libref)
+    target_compile_options(${n} PRIVATE -ffp-contract=off)
+    target_link_libraries(${n} PRIVATE ${CMAKE_DL_LIBS})
+    if(RAD_HIP_FOUND AND TARGET libr4d)
+      add_dependencies(${n} libr4d)
+      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+      set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "dspark_device_test")
     if(RAD_HIP_FOUND AND TARGET libr4d)
       add_dependencies(${n} libr4d)
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
@@ -540,11 +561,11 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_moe_mxfp4.hip ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_gemm_m2xfp4a8_decode.hip ${R4D_DIR}/r4d_gemm_m2xfp4a8_tiled.hip
-                ${R4D_DIR}/r4d_lili.hip)
+                ${R4D_DIR}/r4d_lili.hip ${R4D_DIR}/r4d_lsa.hip)
 # The M2XFP4 units' plugin entries call two cfg readers that r4d_rows.cpp defines, which is not in
 # this build: cfg_stub.cpp defines them at their axis defaults, in both arms below.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres
-                  dsa m2xfp4 lili)
+                  dsa m2xfp4 lili lsa)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -552,7 +573,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
   set_source_files_properties(${R4D_EMU_HIP} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;c++")
   add_library(r4d_emu_kernels OBJECT ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/cfg_stub.cpp
                                      ${R4D_EMU}/emu/emu.cpp)
-  target_include_directories(r4d_emu_kernels PUBLIC ${R4D_EMU}/emu ${R4D_EMU} ${R4D_DIR})
+  # libref/ref_lsa.h and tests/lsa_cases.h: D-LSA's oracle and fixtures, shared with the card test.
+  target_include_directories(r4d_emu_kernels PUBLIC ${R4D_EMU}/emu ${R4D_EMU} ${R4D_DIR}
+                                                    ${CMAKE_SOURCE_DIR}/libref ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(r4d_emu_kernels PUBLIC rad_abi)
   # As in libr4d: the joins must match the unfused chain bit for bit, so no FMA contraction.
   target_compile_options(r4d_emu_kernels PRIVATE -ffp-contract=off -Wno-psabi)
@@ -577,7 +600,8 @@ else()
     set(dir ${CMAKE_CURRENT_BINARY_DIR}/r4d_emu)
     file(MAKE_DIRECTORY ${dir})
     set(flags -std=c++20 -O2 -ffp-contract=off -Wno-psabi -I${R4D_EMU}/emu -I${R4D_EMU}
-              -I${CMAKE_SOURCE_DIR}/abi -I${R4D_DIR})
+              -I${CMAKE_SOURCE_DIR}/abi -I${R4D_DIR} -I${CMAKE_SOURCE_DIR}/libref
+              -I${CMAKE_CURRENT_SOURCE_DIR})
     set(objs "")
     foreach(src ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp
                 ${R4D_EMU}/test_attn.cpp ${R4D_EMU}/test_pick.cpp ${R4D_EMU}/test_norm.cpp
@@ -586,6 +610,7 @@ else()
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_moemx.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
                 ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_m2xfp4.cpp ${R4D_EMU}/test_lili.cpp
+                ${R4D_EMU}/test_lsa.cpp
                 ${R4D_EMU}/cfg_stub.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
@@ -623,7 +648,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres dsa m2xfp4 lili)
+  foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres dsa m2xfp4 lili lsa)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -634,7 +659,7 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                       r4d_emu_dsa r4d_emu_m2xfp4 r4d_emu_lili
+                       r4d_emu_dsa r4d_emu_m2xfp4 r4d_emu_lili r4d_emu_lsa
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within

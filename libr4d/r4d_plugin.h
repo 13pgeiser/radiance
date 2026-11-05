@@ -674,6 +674,10 @@ int r4d_rad_qsa_block_key   (const RadArgs*, RadStream);
 int r4d_rad_qsa_score       (const RadArgs*, RadStream);
 int r4d_rad_qsa_select      (const RadArgs*, RadStream);
 int64_t r4d_rad_qsa_select_scratch(const RadArgs*);
+/* D-LSA's index side (r4d_lsa.hip). */
+int r4d_rad_lsa_index_store (const RadArgs*, RadStream);
+int r4d_rad_lsa_cluster     (const RadArgs*, RadStream);
+int r4d_rad_lsa_select      (const RadArgs*, RadStream);
 int r4d_rad_kv_resolve      (const RadArgs*, RadStream);
 int64_t r4d_rad_kv_resolve_scratch(const RadArgs*);
 int r4d_rad_kv_store_streamed(const RadArgs*, RadStream);
