@@ -1,0 +1,96 @@
+# rad-autoquant: a KV layout per attention layer, the fewest bits measured within a mean KL of 0.005 above the noise floor
+# reference the bf16 cache, 4 documents, the shortest 33998 tokens
+# every layer bf16: mean KL 0.000000 +- 0.000000, top-1 1.0000 +- 0.0000, -0.024306 above the floor, dNLL +0.0000 +- 0.0000 (the base)
+# every layer i8h: mean KL 0.023552 +- 0.002552, top-1 0.9477 +- 0.0064, -0.000755 above the floor, dNLL -0.0024 +- 0.0046
+# every layer i8h vmean: mean KL 0.024311 +- 0.002809, top-1 0.9436 +- 0.0068, +0.000005 above the floor, dNLL +0.0013 +- 0.0037
+# every layer fp8: mean KL 0.026249 +- 0.002450, top-1 0.9435 +- 0.0068, +0.001942 above the floor, dNLL +0.0010 +- 0.0043
+# every layer fp8 rotated: mean KL 0.026963 +- 0.002864, top-1 0.9418 +- 0.0075, +0.002656 above the floor, dNLL +0.0018 +- 0.0054
+# every layer fp8_v4: mean KL 0.036777 +- 0.004022, top-1 0.9338 +- 0.0077, +0.012471 above the floor, dNLL -0.0009 +- 0.0059
+# every layer fp8_v4 vmean: mean KL 0.034230 +- 0.003686, top-1 0.9339 +- 0.0082, +0.009924 above the floor, dNLL +0.0049 +- 0.0043
+# every layer fp8_v4 rotated: mean KL 0.036410 +- 0.003868, top-1 0.9335 +- 0.0079, +0.012104 above the floor, dNLL +0.0038 +- 0.0050
+# every layer fp8_v4 rotated vmean: mean KL 0.031955 +- 0.003379, top-1 0.9403 +- 0.0067, +0.007649 above the floor, dNLL +0.0011 +- 0.0053
+# every layer k6_v4: mean KL 0.034429 +- 0.003405, top-1 0.9366 +- 0.0066, +0.010123 above the floor, dNLL +0.0008 +- 0.0049
+# every layer k6_v4 vmean: mean KL 0.032083 +- 0.003476, top-1 0.9364 +- 0.0072, +0.007777 above the floor, dNLL +0.0017 +- 0.0054
+# every layer k6_v4 rotated: mean KL 0.035230 +- 0.003688, top-1 0.9358 +- 0.0075, +0.010923 above the floor, dNLL +0.0012 +- 0.0052
+# every layer k6_v4 rotated vmean: mean KL 0.030866 +- 0.002990, top-1 0.9409 +- 0.0071, +0.006559 above the floor, dNLL +0.0017 +- 0.0060
+# every layer k5_v4: mean KL 0.037415 +- 0.003754, top-1 0.9326 +- 0.0071, +0.013108 above the floor, dNLL +0.0043 +- 0.0055
+# every layer k5_v4 vmean: mean KL 0.033857 +- 0.003928, top-1 0.9366 +- 0.0079, +0.009550 above the floor, dNLL +0.0024 +- 0.0046
+# every layer k5_v4 rotated: mean KL 0.036458 +- 0.003715, top-1 0.9330 +- 0.0074, +0.012151 above the floor, dNLL +0.0022 +- 0.0047
+# every layer k5_v4 rotated vmean: mean KL 0.032832 +- 0.003308, top-1 0.9374 +- 0.0069, +0.008526 above the floor, dNLL -0.0006 +- 0.0053
+# every layer k4h_v4: mean KL 0.043694 +- 0.004539, top-1 0.9308 +- 0.0080, +0.019387 above the floor, dNLL +0.0040 +- 0.0071
+# every layer k4h_v4 vmean: mean KL 0.039379 +- 0.004253, top-1 0.9320 +- 0.0070, +0.015072 above the floor, dNLL +0.0028 +- 0.0057
+# every layer k4h_v4 vpred: mean KL 0.037296 +- 0.003847, top-1 0.9324 +- 0.0071, +0.012989 above the floor, dNLL +0.0054 +- 0.0050
+# every layer k4h_v2h: mean KL 0.137199 +- 0.013187, top-1 0.8773 +- 0.0122, +0.112893 above the floor, dNLL +0.0345 +- 0.0107
+# every layer k4h_v2h vmean: mean KL 0.083314 +- 0.007873, top-1 0.8990 +- 0.0108, +0.059008 above the floor, dNLL +0.0132 +- 0.0079
+# every layer k4h_v2h vpred: mean KL 0.055471 +- 0.005425, top-1 0.9187 +- 0.0090, +0.031165 above the floor, dNLL +0.0083 +- 0.0074
+# noise floor, every layer bf16 with --max-num-batched-tokens 64: mean KL 0.024306 +- 0.002561, top-1 0.9474 +- 0.0059, dNLL -0.0008 +- 0.0050
+# (the KL of recomputing the unquantised model in another order: a scale for a recipe's KL, not a bound for KV-only changes)
+# no per-layer runs: i8h vmean (0.024311 at 8.06 bits; i8h: 0.023552 at 8.06)
+# no per-layer runs: fp8 rotated (0.026963 at 8.00 bits; fp8: 0.026249 at 8.00)
+# no per-layer runs: fp8_v4 (0.036777 at 6.25 bits; fp8_v4 vmean: 0.034230 at 6.25)
+# no per-layer runs: fp8_v4 vmean (0.034230 at 6.25 bits; fp8_v4 rotated vmean: 0.031955 at 6.25)
+# no per-layer runs: fp8_v4 rotated (0.036410 at 6.25 bits; fp8_v4 vmean: 0.034230 at 6.25)
+# no per-layer runs: fp8_v4 rotated vmean (0.031955 at 6.25 bits; k6_v4 rotated vmean: 0.030866 at 5.50)
+# no per-layer runs: k6_v4 (0.034429 at 5.50 bits; k6_v4 vmean: 0.032083 at 5.50)
+# no per-layer runs: k6_v4 vmean (0.032083 at 5.50 bits; k6_v4 rotated vmean: 0.030866 at 5.50)
+# no per-layer runs: k6_v4 rotated (0.035230 at 5.50 bits; k6_v4: 0.034429 at 5.50)
+# no per-layer runs: k5_v4 (0.037415 at 5.00 bits; k5_v4 vmean: 0.033857 at 5.00)
+# no per-layer runs: k5_v4 vmean (0.033857 at 5.00 bits; k5_v4 rotated vmean: 0.032832 at 5.00)
+# no per-layer runs: k5_v4 rotated (0.036458 at 5.00 bits; k5_v4 vmean: 0.033857 at 5.00)
+# no per-layer runs: k4h_v4 (0.043694 at 4.50 bits; k4h_v4 vmean: 0.039379 at 4.50)
+# no per-layer runs: k4h_v4 vmean (0.039379 at 4.50 bits; k4h_v4 vpred: 0.037296 at 4.50)
+# no per-layer runs: k4h_v2h (0.137199 at 3.50 bits; k4h_v2h vmean: 0.083314 at 3.50)
+# no per-layer runs: k4h_v2h vmean (0.083314 at 3.50 bits; k4h_v2h vpred: 0.055471 at 3.50)
+# each layer alone in a variant, the rest the base: mean KL above the base
+#   layer          i8h          fp8 k6_v4+rotated+vmean k5_v4+rotated+vmean k4h_v4+vpred k4h_v2h+vpred
+#       3    2.359e-02    2.384e-02           2.469e-02           2.490e-02    2.608e-02     3.101e-02
+#       7    2.167e-02    2.258e-02           2.338e-02           2.411e-02    2.495e-02     3.030e-02
+#      11    1.794e-02    1.895e-02           2.097e-02           2.050e-02    2.100e-02     2.459e-02
+#      15    1.473e-02    1.589e-02           1.675e-02           1.686e-02    1.747e-02     2.100e-02
+#      19    1.111e-02    1.162e-02           1.285e-02           1.350e-02    1.401e-02     1.693e-02
+#      23    8.633e-03    8.957e-03           9.696e-03           9.954e-03    1.059e-02     1.262e-02
+#      27    6.077e-03    6.723e-03           8.156e-03           8.233e-03    9.283e-03     1.304e-02
+#      31    3.277e-03    3.901e-03           4.244e-03           4.705e-03    6.065e-03     8.669e-03
+#      35    1.553e-03    1.856e-03           2.247e-03           2.411e-03    2.906e-03     4.196e-03
+#      39    9.126e-04    1.014e-03           1.178e-03           1.278e-03    1.597e-03     2.359e-03
+#      43    4.901e-04    6.464e-04           6.695e-04           7.617e-04    1.245e-03     2.269e-03
+#      47    1.411e-04    2.812e-04           2.730e-04           2.999e-04    3.974e-04     9.111e-04
+# the next solution has no fewer bits than every layer fp8, measured within the limits, and is not measured
+# pass 1 answer: 8.0000 bits, mean KL 0.026249 +- 0.002450, top-1 0.9435 +- 0.0068, +0.001942 above the floor, dNLL +0.0010 +- 0.0043 (every layer fp8)
+# pass 2: the variant order (the kept variants by bits, on the lower hull of their uniform runs' mean KL): bf16 (16.00 bits, 0.000000) > k6_v4 rotated vmean (5.50 bits, 0.030866) > k5_v4 rotated vmean (5.00 bits, 0.032832) > k4h_v4 vpred (4.50 bits, 0.037296) > k4h_v2h vpred (3.50 bits, 0.055471); off it: i8h (8.06 bits, 0.023552), fp8 (8.00 bits, 0.026249)
+# pass 2 from every layer fp8: each layer alone one step narrower, the rest as it: mean KL above it
+#       3  fp8 -> k6_v4 rotated vmean  6.728e-04
+#       7  fp8 -> k6_v4 rotated vmean  1.257e-03
+#      11  fp8 -> k6_v4 rotated vmean  4.232e-04
+#      15  fp8 -> k6_v4 rotated vmean  2.404e-04
+#      19  fp8 -> k6_v4 rotated vmean  6.992e-04
+#      23  fp8 -> k6_v4 rotated vmean  1.355e-04
+#      27  fp8 -> k6_v4 rotated vmean  1.446e-05
+#      31  fp8 -> k6_v4 rotated vmean  2.256e-04
+#      35  fp8 -> k6_v4 rotated vmean  1.610e-04
+#      39  fp8 -> k6_v4 rotated vmean  0.000e+00
+#      43  fp8 -> k6_v4 rotated vmean  0.000e+00
+#      47  fp8 -> k6_v4 rotated vmean  0.000e+00
+# pass 2 solved 1: room 0.003058 above every layer fp8, predicted mean KL 0.028821, measured 5.7083 bits, mean KL 0.030579 +- 0.003450, top-1 0.9394 +- 0.0079, +0.006273 above the floor, dNLL -0.0007 +- 0.0042 (pass 2 verify 1), above the limit
+# pass 2 solved 2: room 0.001816 above every layer fp8, predicted mean KL 0.027449, measured 6.1250 bits, mean KL 0.028747 +- 0.003045, top-1 0.9399 +- 0.0071, +0.004441 above the floor, dNLL -0.0008 +- 0.0058 (pass 2 verify 2)
+# chosen: 6.1250 bits, mean KL 0.028747 +- 0.003045, top-1 0.9399 +- 0.0071, +0.004441 above the floor, dNLL -0.0008 +- 0.0058 (pass 2 verify 2), the fewest bits measured within floor + 0.005
+# (+- the 95% half-width from the run's .rows, each document a stratum)
+# its cache: 5.35 KiB a token, state 55.24 MiB a sequence (rank 0's, from its log)
+# with --qsa-bkey-dtype i8: 6.1250 bits, mean KL 0.028074 +- 0.003093, top-1 0.9410 +- 0.0056, +0.003767 above the floor, dNLL +0.0022 +- 0.0046, 4.99 KiB a token, state 55.24 MiB a sequence
+# with --state-cache-dtype f16: 6.1250 bits, mean KL 0.030000 +- 0.003441, top-1 0.9391 +- 0.0066, +0.005694 above the floor, dNLL +0.0007 +- 0.0047, 5.35 KiB a token, state 28.24 MiB a sequence, above the limits
+# with --qsa-bkey-split on: not run, exact (the ranks' merged selection is the unsplit one byte for byte, the KL rows the same): block keys 0.40 KiB a token, 0.20 KiB split
+# knobs: --qsa-bkey-dtype i8 --qsa-bkey-split on, the fewest bytes a token within every limit: 6.1250 bits, mean KL 0.028074 +- 0.003093, top-1 0.9410 +- 0.0056, +0.003767 above the floor, dNLL +0.0022 +- 0.0046, 4.79 KiB a token, state 55.24 MiB a sequence
+# serve with: --kv-cache-dtype fp8 --kv-recipe qwen3.8-flash-next-floor-0.005.kvrecipe --qsa-bkey-dtype i8 --qsa-bkey-split on
+vmean qwen3.8-flash-next.kv_vmean.txt
+layer 3 fp8
+layer 7 fp8
+layer 11 k6_v4 rotated vmean
+layer 15 k6_v4 rotated vmean
+layer 19 fp8
+layer 23 k6_v4 rotated vmean
+layer 27 k6_v4 rotated vmean
+layer 31 k6_v4 rotated vmean
+layer 35 k6_v4 rotated vmean
+layer 39 k6_v4 rotated vmean
+layer 43 k6_v4 rotated vmean
+layer 47 k6_v4 rotated vmean

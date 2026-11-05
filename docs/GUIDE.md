@@ -1187,6 +1187,9 @@ At eight bits it does not pay: `i8h` on every layer with `vmean` measures 0.0243
 94.36 % (mean KL, p99, top-1) against `i8h`'s 0.0236 / 0.236 / 94.77 % in the same setup (paired
 by position, +0.0008, -0.0002 to +0.0017: no gain this corpus can see).
 
+The four recipes that ship for Qwen3.8-Flash-Next, their measured numbers, their serve flags and
+how their vmean and vpred files are made are in [KV-PRESETS.md](KV-PRESETS.md).
+
 
 **A measured recipe.** `rad-autoquant` writes the recipe from the KL mode, against a bf16-cache
 reference over long documents. `--max-kl 0.035` asks for the fewest bits whose *measured* mean KL

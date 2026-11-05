@@ -1,0 +1,19 @@
+# Default KV recipe for Qwen3.8-Flash-Next (--tp 2): the rad-autoquant --max-kl 0.009 answer
+# (aq4-max-kl-0.009) with layer 47 in bf16, because the MTP drafter's attention takes the last
+# attention layer's layout: with layer 47 in k4h_v2h vpred its acceptance fell from 0.63 to 0.41.
+# Measured: 12.25 bpw, 9.56 KiB a token (split block keys), KL 0.0065 / recall 0.0009 / multi-round
+# 0.0017, MTP acceptance 0.636. serve with: --kv-cache-dtype fp8 --kv-recipe qwen3.8-flash-next-near-lossless.kvrecipe --qsa-bkey-split on
+vmean qwen3.8-flash-next.kv_vmean.txt
+vpred qwen3.8-flash-next.kv_vpred.txt
+layer 3 bf16
+layer 7 bf16
+layer 11 bf16
+layer 15 bf16
+layer 19 bf16
+layer 23 bf16
+layer 27 bf16
+layer 31 k5_v4 rotated vmean
+layer 35 k5_v4 rotated vmean
+layer 39 k4h_v4 vpred
+layer 43 k4h_v4 vpred
+layer 47 bf16

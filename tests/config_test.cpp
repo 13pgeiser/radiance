@@ -22,6 +22,7 @@
 #include <regex>
 #include <sstream>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1410,6 +1411,16 @@ TEST(a_kv_recipe_layer_ending_in_vpred_takes_its_maps_from_the_file_the_recipe_n
     CHECK(pf.empty());
     CHECK_EQ(e.kv_recipe[3], (int32_t)(RAD_KVQ_K4H | rot));
     CHECK(e.kv_vpred.layer.empty());
+    /* An absolute path is taken as written, as a vmean path is (the relative case is the one
+     * above, resolved beside the recipe). */
+    write_file(dir + "/flash3.kvpred", vpred_text({ 3 }, 2, 8));
+    write_file(dir + "/vpabs.kvrecipe",
+               "vpred " + dir + "/flash3.kvpred\nlayer 3 k4h_v4 vpred\n");
+    Config a;
+    const std::string ap = dir + "/vpabs.kvrecipe";
+    CHECK_EQ(parse({ "--kv-cache-dtype", "fp8", "--kv-recipe", ap.c_str() }, &a), RAD_OK);
+    CHECK_EQ(a.kv_recipe[3], (int32_t)(RAD_KVQ_K4H | rot | vp));
+    CHECK_EQ(a.kv_vpred.path, dir + "/flash3.kvpred");
 }
 
 /* A map that loads wrong is a deployment nobody measured, so the recipe and the file are refused
@@ -2297,6 +2308,64 @@ TEST(rope_scaling_takes_yarn_with_a_factor_above_one_or_none) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK(d.rope_scaling.empty());
+}
+
+/* The KV presets that ship in data/kv-recipes/ parse with the engine's own reader, so a preset
+ * broken by an edit fails the build instead of at a customer's start. Each names its vmean file
+ * beside it (the calibration the tree ships) and, for the two that mark `vpred` layers, a map file
+ * the test writes: the 22 MiB calibration map is not in the tree, only its sha256 (docs/
+ * KV-PRESETS.md). */
+TEST(the_shipped_kv_presets_parse_with_the_engine_reader) {
+    std::string dir = __FILE__;
+    dir = dir.substr(0, dir.find_last_of('/')) + "/../data/kv-recipes";
+    const char* files[] = { "qwen3.8-flash-next-near-lossless.kvrecipe",
+                            "qwen3.8-flash-next-fp8-equivalent.kvrecipe",
+                            "qwen3.8-flash-next-floor-0.005.kvrecipe",
+                            "qwen3.8-flash-next-compact.kvrecipe" };
+    std::ifstream vin(dir + "/qwen3.8-flash-next.kv_vmean.txt");
+    REQUIRE(vin.good());
+    const std::string vmean((std::istreambuf_iterator<char>(vin)),
+                            std::istreambuf_iterator<char>());
+    const std::string tmp = radtest::tmp_path("presets.d");
+    mkdir(tmp.c_str(), 0755);
+    for (const char* f : files) {
+        std::ifstream in(dir + "/" + f);
+        REQUIRE(in.good());
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        std::vector<int> vpl;
+        for (std::istringstream ls(text); ls.good();) {
+            std::string line;
+            std::getline(ls, line);
+            const size_t hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+            std::istringstream w(line);
+            std::string a, b, c, d;
+            if ((w >> a >> b >> c >> d) && a == "layer" && d == "vpred")
+                vpl.push_back(std::stoi(b));
+        }
+        write_file(tmp + "/" + f, text);
+        write_file(tmp + "/qwen3.8-flash-next.kv_vmean.txt", vmean);
+        if (!vpl.empty()) {
+            std::string m = "kv_vpred 1 head_dim 8 kv_heads 2 rows 1\n";
+            for (int l : vpl)
+                for (int h = 0; h < 2; ++h) {
+                    m += "layer " + std::to_string(l) + " head " + std::to_string(h) +
+                         " bias 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5\n";
+                    for (int i = 0; i < 8; ++i)
+                        m += "layer " + std::to_string(l) + " head " + std::to_string(h) + " row " +
+                             std::to_string(i) +
+                             " 0 0 0 0 0 0 0 0\n";
+                }
+            write_file(tmp + "/qwen3.8-flash-next.kv_vpred.txt", m);
+        }
+        Config c;
+        const std::string rp = tmp + "/" + f;
+        REQUIRE_EQ(parse({ "--kv-cache-dtype", "fp8", "--kv-recipe", rp.c_str() }, &c), RAD_OK);
+        CHECK_EQ(c.kv_vmean.path, tmp + "/qwen3.8-flash-next.kv_vmean.txt");
+        CHECK_EQ(c.kv_vpred.layer.size(), vpl.size());
+        REQUIRE(c.kv_recipe.size() == (size_t)48);   /* every attention layer 3..47 named */
+    }
 }
 
 RAD_TEST_MAIN()
