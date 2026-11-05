@@ -27,6 +27,13 @@
 // gather reads whole 256-byte (fp8) or 512-byte (bf16) runs: sparse at page grain, dense at the
 // DRAM-burst grain.
 //
+// Measured (R9700, one decode row, one layer, r4d_attn_list_test --bench, calls rotating over
+// up to 16 layers' caches): 4612 keys take 31-32 us over fp8 and 53-57 us over bf16 at any context,
+// where attn_paged takes 136 / 465 / 2048 us (fp8) and 245 / 900 / 3762 us (bf16) at 32k / 128k /
+// 512k. Against the list length (fp8, --sizes): 12 us at 16 keys (the two launches and one tile's
+// latency), 16 at 1024, 31 at 4612, 70 at 16384, i.e. ~3.3 ns a key past the floor, about the
+// dense decode's bandwidth.
+//
 // Design credit: the slot-list key source of saber-engine's split-KV decode
 // (crates/saber-kernels/hip/sattn_decode.h, KeyMap::List; Apache-2.0, GGZ14/saber-engine) is the
 // same idea over a pre-resolved physical slot list. No code is taken from it; the kernel here is
