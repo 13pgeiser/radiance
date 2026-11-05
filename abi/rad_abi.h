@@ -46,8 +46,13 @@ extern "C" {
  * layer as a layout it does not know and refuse it.
  *
  * 45: a static V mean per layer (--kv-recipe `vmean`): a kv_recipe entry a third meaning,
- * RAD_KVQ_VMEAN, RadBuildCtx gained kv_vmean, and RadKvVMean (rad_builder.h) is new. */
-#define RAD_ABI_VERSION 45u
+ * RAD_KVQ_VMEAN, RadBuildCtx gained kv_vmean, and RadKvVMean (rad_builder.h) is new.
+ *
+ * 46: V predicted from the same layer's K (--kv-recipe `vpred`): a kv_recipe entry's fourth
+ * meaning, RAD_KVQ_VPRED, RadBuildCtx gained kv_vpred, RadKvVPred (rad_builder.h) is new, and with
+ * it the op `kv_vpred` and attn_paged's kv_dtype k4h_v4_pk / k4h_v2h_pk (docs/OPS.md). A plugin
+ * built at 45 would read a vpred layer's entry as a layout it does not know and refuse it. */
+#define RAD_ABI_VERSION 46u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
