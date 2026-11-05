@@ -519,7 +519,9 @@ set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 # fusions, GLM's DSA scoring split by query rows, the Hadamard rotation of a rotated KV layer
 # (had_rotate), and the k4h_v4 and k4h_v2h caches' stores (r4d_model_bf16.hip) and Flash-Next's
 # paged attention over them (the gqa12 and four-rank gqa6 units), a `vmean` layer's
-# broadcast adds and its centred store, and the QSA indexer's int8 block-key store and score, whose kernels a card-less build otherwise never runs. emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
+# broadcast adds and its centred store, and the QSA indexer's int8 block-key store and score, and
+# the delta net's recurrence, folded convolution and
+# chunked scan at an f16 state, whose kernels a card-less build otherwise never runs. emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
 # __syncthreads and cross-lane ops are barriers (one not reached uniformly is reported as a
 # deadlock). Checked against ports of libref's ref_attn_paged and ref_qsa_select, the host
 # arithmetic in ref_host.cpp, for the joins the unfused chain bit for bit, for the LoRA pair libref
@@ -546,12 +548,14 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_attn_paged_h256_gqa12.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa6_bs4.hip
                 ${R4D_DIR}/r4d_model_bf16.hip
                 ${R4D_DIR}/r4d_qsa_block_key_bf16.hip ${R4D_DIR}/r4d_qsa_score_bf16.hip
-                ${R4D_DIR}/r4d_qsa_work_bf16.hip)
+                ${R4D_DIR}/r4d_qsa_work_bf16.hip
+                ${R4D_DIR}/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip
+                ${R4D_DIR}/r4d_gdn_chunk_scan_k128_v128_c64_bf16.hip)
 # The M2XFP4 units' plugin entries and the paged attention call cfg readers that r4d_rows.cpp
 # defines, which is not in this build: cfg_stub.cpp defines them at their axis defaults, in both
 # arms below.
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres
-                  dsa m2xfp4 lili had k4h vmean vpred bkey qsplit)
+                  dsa m2xfp4 lili had k4h vmean vpred bkey qsplit gdn)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -594,7 +598,7 @@ else()
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
                 ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_m2xfp4.cpp ${R4D_EMU}/test_lili.cpp
                 ${R4D_EMU}/test_had.cpp ${R4D_EMU}/test_k4h.cpp ${R4D_EMU}/test_vmean.cpp
-                ${R4D_EMU}/test_vpred.cpp ${R4D_EMU}/test_bkey.cpp ${R4D_EMU}/test_qsplit.cpp
+                ${R4D_EMU}/test_vpred.cpp ${R4D_EMU}/test_bkey.cpp ${R4D_EMU}/test_qsplit.cpp ${R4D_EMU}/test_gdn.cpp
                 ${R4D_EMU}/cfg_stub.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
@@ -612,7 +616,7 @@ else()
         list(APPEND objs ${dir}/${stem}.o)
       endif()
     endforeach()
-    # test_lora, test_kda, test_had, test_k4h, test_vmean and test_vpred open libref with dlopen to
+    # test_lora, test_kda, test_had, test_k4h, test_vmean, test_vpred and test_gdn open libref with dlopen to
     # hold the emulated kernels to it.
     set(dl "")
     foreach(l ${CMAKE_DL_LIBS})
@@ -634,7 +638,7 @@ else()
 endif()
 if(R4D_EMU_BUILT)
   foreach(t pick norm escale qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres dsa m2xfp4 lili had
-            vmean vpred bkey qsplit)
+            vmean vpred bkey qsplit gdn)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The packed caches' cases, one test a layout: together they take about 110 s here, too close to
@@ -653,17 +657,17 @@ if(R4D_EMU_BUILT)
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_dsa r4d_emu_m2xfp4 r4d_emu_lili r4d_emu_had r4d_emu_k4h_k4h_v4
                        r4d_emu_k4h_k4h_v2h r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 r4d_emu_k4h_k4h_v4_pk
-                       r4d_emu_k4h_k4h_v2h_pk r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey r4d_emu_qsplit
+                       r4d_emu_k4h_k4h_v2h_pk r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey r4d_emu_qsplit r4d_emu_gdn
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
   # rounding, and that test needs it. had_rotate is held to libref's bytes, and needs it too, as
   # do the k4h_v4, k4h_v2h, i8h and k5_v4 caches' stores and attention, a `vmean` layer's adds,
   # the int8 block keys' store and score, and the selection and work list with the block keys
-  # split across ranks.
+  # split across ranks, and the gdn kernels at an f16 state.
   set_tests_properties(r4d_emu_lora r4d_emu_kda r4d_emu_had r4d_emu_k4h_k4h_v4 r4d_emu_k4h_k4h_v2h
                        r4d_emu_k4h_i8h r4d_emu_k4h_k5_v4 r4d_emu_k4h_k4h_v4_pk r4d_emu_k4h_k4h_v2h_pk
-                       r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey r4d_emu_qsplit PROPERTIES
+                       r4d_emu_vmean r4d_emu_vpred r4d_emu_bkey r4d_emu_qsplit r4d_emu_gdn PROPERTIES
                        ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
   # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
   # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.
