@@ -6,7 +6,10 @@
 //   R::words(m)         u32 a tile (a constant for integer K, so the addressing folds as in exl3r4d)
 //   R(lane, m)          the lane's plan: woff[2][NW] (word indices), the decode's state
 //   decode(w)           the lane's v8h A fragment from its words w[run][x] = tile word woff[run][x]
-//   decode8(w, d)       the same eight values as int8 grid indices (wdec8, mul1i8 only): d[hw] byte e = element 4 hw + e
+//   decode8(w, d)       the same eight values as int8 grid indices (wdec8; mul1i8: q, mul1i4: 2q + 1): d[hw] byte e =
+//                       element 4 hw + e
+//   decode4(w)          the same eight values as mul1i4's int4 grid indices q (wdec4, A4), one dword: nibbles
+//                       e0 e2 e4 e6 e1 e3 e5 e7 (exl3i_pack4)
 //
 // RateInt<BITS, CB>: integer K. exl3r4d's Plan<BITS>; mul1 decodes by exl3r4d's decode_frag unchanged (its tuned
 // forms), mul1i8 by the same state extraction and hash (exl3i_hash_run, a copy of decode_run's) and its closed forms
@@ -19,7 +22,7 @@
 #include "exl3i_plan.h"
 #include "exl3i_a8.h"
 
-enum { EXL3I_DEV_CB_MUL1 = 0, EXL3I_DEV_CB_MUL1I8 = 1 };
+enum { EXL3I_DEV_CB_MUL1 = 0, EXL3I_DEV_CB_MUL1I8 = 1, EXL3I_DEV_CB_MUL1I4 = 2 };
 
 // mul1i8's decode (w29, kernel-opts P2 / D2). S = bytesum(state * 0x83DCD12D) in [0, 1020]; mul1's value is
 // fp16(fp16(1024 + S) K_INV + K_BIAS), mul1i8's its int8 grid index q = clamp(rint(value / 4 K_INV), +-127) and
@@ -47,6 +50,28 @@ enum { EXL3I_DEV_CB_MUL1 = 0, EXL3I_DEV_CB_MUL1I8 = 1 };
 #define EXL3I_IQRH_A 0xB5297Bu     /* libquant's tcq_a / tcq_b defaults (w27) */
 #define EXL3I_IQRH_B 0x2545F491u
 
+// mul1i4's decode (w34): from the same byte sum S, n = q + 8 = clamp((5 S - 504) >> 8, 0, 15), exactly the oracle's
+// clamp(rint(f32(mul1 value) * INV4 - 0.5), -8, 7) + 8 for every S (its 15 steps at S 152, 204, ..., 869; checked for
+// every state, tests/exl3i_twopass_host_test.c section I). The pair as (n0 | n1 << 16), four packed ops after the SADs.
+// Its fp16 value fp16(f32(q + 1/2) ST4) (fin16): 2q + 1 made exact in fp16 (fp16(1024 + 2n + 1) by its bits, - 1040),
+// then fma(2q + 1, A1, (2q + 1) A2) with A1 + A2 = ST4 / 2 to 22 bits (A1 fp16 0x318C, A2 the subnormal 0x806D): the
+// oracle's bits for all 16 levels (a single fp16 FMA from n has none). The int8 plane's index (fin8, A8 on mul1i4)
+// is 2q + 1 (values (2q + 1) ST4 / 2), the int4 plane's (decode4) q.
+static __device__ __forceinline__ unsigned exl3i_i4n(unsigned h0, unsigned h1) {
+  unsigned s = sad_hi(h1, sad_lo(h0, 0u)), t;   // S0 | S1 << 16
+  asm("v_pk_mad_i16 %0, %1, %2, %3" : "=v"(t) : "v"(s), "s"(0x00050005u), "s"(0xFE08FE08u));   // 5 S - 504
+  asm("v_pk_ashrrev_i16 %0, %1, %2" : "=v"(s) : "s"(0x00080008u), "v"(t));
+  asm("v_pk_max_i16 %0, %1, 0" : "=v"(t) : "v"(s));
+  asm("v_pk_min_i16 %0, %1, %2" : "=v"(s) : "v"(t), "s"(0x000F000Fu));
+  return s;
+}
+
+// Four exl3i_i4n pairs (p0 = elements 0, 1; p1 = 2, 3; p2 = 4, 5; p3 = 6, 7) -> one dword of int4 q: nibble i holds
+// element 2i (i < 4) or 2(i - 4) + 1, as q = n - 8 (n ^ 8).
+static __device__ __forceinline__ unsigned exl3i_pack4(unsigned p0, unsigned p1, unsigned p2, unsigned p3) {
+  return (p0 | p1 << 4 | p2 << 8 | p3 << 12) ^ 0x88888888u;
+}
+
 // A pair of mul1 values rounded to the int8 grid: q = clamp(rint(f32(v) / (4 K_INV)), +-127), fp16(q * 4 K_INV).
 static __device__ __forceinline__ unsigned exl3i_i8_pair(unsigned p) {
   const float s4 = 4.0f * (float)__builtin_bit_cast(_Float16, (unsigned short)0x1EEE), inv = 1.0f / s4;
@@ -69,7 +94,16 @@ static __device__ __forceinline__ unsigned exl3i_mul1_fin(unsigned h0, unsigned 
 template <int CB>
 static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1) {
   if constexpr (CB == EXL3I_DEV_CB_MUL1) return exl3i_mul1_fin(h0, h1);
-  else if constexpr (EXL3I_BENCH_IQRH) {
+  else if constexpr (CB == EXL3I_DEV_CB_MUL1I4) {
+    const unsigned n = exl3i_i4n(h0, h1);
+    unsigned y;
+    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(y) : "v"(n), "s"(0x00020002u), "s"(0x64016401u));   // fp16(1024 + 2n + 1)
+    const _Float16 a1 = __builtin_bit_cast(_Float16, (unsigned short)0x318C);
+    const _Float16 a2 = __builtin_bit_cast(_Float16, (unsigned short)0x806D);
+    const v2h mp = __builtin_bit_cast(v2h, y) - (v2h){(_Float16)1040.0f, (_Float16)1040.0f};   // 2q + 1, exact
+    const v2h in = mp * (v2h){a2, a2};
+    return __builtin_bit_cast(unsigned, __builtin_elementwise_fma(mp, (v2h){a1, a1}, in));
+  } else if constexpr (EXL3I_BENCH_IQRH) {
     const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
     const _Float16 c = (_Float16)0.015625f, b = (_Float16)(-1150.0f * 0.015625f);
     return __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){c, c}, (v2h){b, b}));
@@ -97,7 +131,12 @@ static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1)
 // The codebook's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 in [1, 255] (exl3i_pack8 makes bytes).
 template <int CB>
 static __device__ __forceinline__ unsigned exl3i_fin8(unsigned h0, unsigned h1) {
-  if constexpr (EXL3I_BENCH_IQRH) {
+  if constexpr (CB == EXL3I_DEV_CB_MUL1I4) {
+    const unsigned n = exl3i_i4n(h0, h1);
+    unsigned a;
+    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(a) : "v"(n), "s"(0x00020002u), "s"(0x00710071u));   // 2n + 113 = 2q + 1 + 128
+    return a;
+  } else if constexpr (EXL3I_BENCH_IQRH) {
     return sad_hi(h1, sad_lo(h0, 0x00020002u));   // S + 2 = q + 128, S in [0, 252]
   } else {
     unsigned a = sad_hi(h1, sad_lo(h0, 0x00030003u)), n;   // S + 3
@@ -207,7 +246,7 @@ struct RateInt {
       return exl3i_ablate16<NW>(w);
     } else if constexpr (CB == EXL3I_DEV_CB_MUL1) {
       return decode_frag<BITS, NW>(w, shift);
-    } else if constexpr (EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
+    } else if constexpr (CB == EXL3I_DEV_CB_MUL1I8 && EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
       union { v8h f; unsigned u[4]; } x;
       x.f = decode_frag<BITS, NW>(w, shift);
 #pragma unroll
@@ -229,7 +268,7 @@ struct RateInt {
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
     if constexpr (EXL3I_ABLATE_DECODE) {
       d[0] = w[0][0] ^ w[1][0]; d[1] = w[0][NW - 1] ^ w[1][NW - 1];
-    } else if constexpr (EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
+    } else if constexpr (CB == EXL3I_DEV_CB_MUL1I8 && EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
       exl3i_wq8(decode(w), d);
     } else {
       unsigned p[4];
@@ -242,6 +281,21 @@ struct RateInt {
       }
       d[0] = exl3i_pack8(p[0], p[1]);
       d[1] = exl3i_pack8(p[2], p[3]);
+    }
+  }
+  __device__ __forceinline__ unsigned decode4(const unsigned (&w)[2][NW]) const {
+    if constexpr (EXL3I_ABLATE_DECODE) {
+      return w[0][0] ^ w[1][NW - 1];
+    } else {
+      unsigned p[4];
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        unsigned h[4];
+        exl3i_hash_run<BITS, NW>(w[r], shift[r], h);
+        p[r] = exl3i_i4n(h[0], h[1]);
+        p[2 + r] = exl3i_i4n(h[2], h[3]);
+      }
+      return exl3i_pack4(p[0], p[1], p[2], p[3]);
     }
   }
 };
@@ -297,7 +351,7 @@ struct RateFrac {
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
     if constexpr (EXL3I_ABLATE_DECODE) {
       d[0] = w[0][0] ^ w[1][0]; d[1] = w[0][NW - 1] ^ w[1][NW - 1];
-    } else if constexpr (EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
+    } else if constexpr (CB == EXL3I_DEV_CB_MUL1I8 && EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
       exl3i_wq8(decode(w), d);
     } else {
       unsigned p[4];
@@ -311,6 +365,22 @@ struct RateFrac {
       }
       d[0] = exl3i_pack8(p[0], p[1]);
       d[1] = exl3i_pack8(p[2], p[3]);
+    }
+  }
+  __device__ __forceinline__ unsigned decode4(const unsigned (&w)[2][NW]) const {
+    if constexpr (EXL3I_ABLATE_DECODE) {
+      return w[0][0] ^ w[1][NW - 1];
+    } else {
+      unsigned p[4];
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        unsigned st[4], h[4];
+        states(w[r], r, st);
+        exl3i_hash4(st, h);
+        p[r] = exl3i_i4n(h[0], h[1]);
+        p[2 + r] = exl3i_i4n(h[2], h[3]);
+      }
+      return exl3i_pack4(p[0], p[1], p[2], p[3]);
     }
   }
 };
