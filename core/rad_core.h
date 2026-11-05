@@ -933,6 +933,19 @@ struct Config {
      * default on. The graph is declared once, so this flag is the deployment's only decision about
      * whether the op exists at all; the value names the startup switch. */
     std::string control_vector = "disabled";
+    /* --lsa MAP: D-LSA, latent sparse attention (core/lsa.h). Empty, the default, declares nothing
+     * of it. With a map, each full-attention layer of a plugin that serves it stores an index key
+     * a token, clusters each `lsa_window`-key block once it closes, and has its decode queries
+     * read their sinks, their window and the `lsa_top_k` keys of their `lsa_top_p` best buckets.
+     * The sizes are the paper's flat design's (src/lsa/sglang/settings/design.py). */
+    std::string lsa_map;
+    int64_t lsa_window = 512;
+    int64_t lsa_sink = 4;
+    int64_t lsa_top_k = 4096;
+    int64_t lsa_top_p = 1024;
+    int64_t lsa_pool = 4;
+    int64_t lsa_bucket = 8;
+    int64_t lsa_bucket_cap = 16;
     int64_t checkpoint_interval = 2048;   /* linear-state checkpoints (spec §7.3) */
     /* Checkpoint intervals one step may carry of a prefill alone in its step, from an interval
      * boundary past the first (--prefill-span; 1 splits at every interval). The step's rows stay

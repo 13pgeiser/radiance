@@ -97,6 +97,10 @@ struct Model {
 
     std::vector<Layer> layers;
 
+    /* --lsa: D-LSA's index side, shared by the full-attention layers (rad_block_lsa.h); its map
+     * is null without the flag, and nothing of it is declared. */
+    LsaShared lsa{};
+
     /* --calib-dir: the whole Hessian of every linear's input over a --calib-corpus run. */
     CalibFull calib;
     int       cs_head = -1;     /* the lm_head's input, recorded with the last layer */
@@ -338,6 +342,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                            {m.b_x}, {m.b_x});
 
+    if (ctx->lsa) RAD_ARCH_TRY(m.lsa.declare(b, nm, g, m.n_rot, ctx->lsa));
+
     /* ---- the layers. */
     AttnGatedBF16::Wire aw{};
     aw.x = m.b_x; aw.h = m.b_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
@@ -372,6 +378,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
+            lay.attn.lsa_shared = ctx->lsa ? &m.lsa : nullptr;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as));
         } else {
             GdnBF16::Src gs{};
@@ -472,9 +479,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (nextn > 0)
         rad_note(b, "the %lld MTP/NextN layer(s) under `mtp.` are not declared: this plugin "
                     "serves the trunk only", (long long)nextn);
+    if (ctx->lsa)
+        rad_note(b, "D-LSA: window %lld, sink %lld, top_k %lld, top_p %lld; decode rows read at most "
+                    "%lld keys a layer%s", (long long)ctx->lsa->window, (long long)ctx->lsa->sink,
+                 (long long)ctx->lsa->top_k, (long long)ctx->lsa->top_p, (long long)m.lsa.width,
+                 rad_op_declared(b, "attn_paged_list") ? ""
+                     : " once a library declares attn_paged_list (dense until then)");
 
     /* The vision tower, last, so its activations share the arena with every buffer above. */
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
+    return RAD_OK;
+}
+
+/* Only D-LSA's answer: every other field stays zero, as without the export. */
+static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+    if (!meta || !out) return RAD_E_INVAL;
+    out->lsa_ok = 1;
     return RAD_OK;
 }
 
@@ -545,4 +565,5 @@ static void step(RadCtx* c, const RadBatch* batch) {
 RAD_ARCH_PLUGIN(qwen35_bf16, "qwen35", "", "0.1.0",
                 "Qwen3.5 / 3.6 / 3.8 dense (0.8B..27B), bf16 weights and activations, gated "
                 "attention over paged KV every fourth layer and gated delta net between")
+RAD_ARCH_PROBE(qwen35_bf16)
 #endif

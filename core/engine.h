@@ -21,6 +21,7 @@
 #include "rad_core.h"
 #include "rad_spechub.h"   /* RadMtpCoupleDraw/State: the coupled MTP wire rows */
 #include "cvec.h"
+#include "lsa.h"
 #include <map>
 #include <set>
 #include "build/startup.h"
@@ -644,6 +645,11 @@ private:
      * POST /admin/control-vector). Atomic: the server's admin thread writes it while
      * request threads read it; nothing about the graph changes with it. */
     std::atomic<bool>              cvec_default_{false};
+    /* ---- D-LSA's index maps (core/lsa.h), loaded once at bringup from --lsa and empty without it;
+     * `lsa_views_` is, per rank, the ABI view build_ctx hands a declaring plugin, whose `maps` is
+     * that rank's device copy (freed with the engine, as a control vector's). */
+    LsaMap                         lsa_;
+    std::vector<RadLsaMap>         lsa_views_;
     std::vector<std::string> env_set_;   /* the RADIANCE_* names set when the engine was made */
     bool        report_printed_ = false;
     /* Runtime device identity (PCI address, name, integrated flag, runtime version), read once in

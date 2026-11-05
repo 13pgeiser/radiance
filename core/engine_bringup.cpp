@@ -1053,6 +1053,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     if (cvec_.loaded() && rank >= 0 && rank < (int) cvec_views_.size() &&
         cvec_views_[(size_t) rank].dir)
         bc.cvec = &cvec_views_[(size_t) rank];
+    /* D-LSA's maps, when --lsa loaded them: this rank's view, or null. Read at declare only. */
+    if (lsa_.loaded() && rank >= 0 && rank < (int) lsa_views_.size() &&
+        lsa_views_[(size_t) rank].maps)
+        bc.lsa = &lsa_views_[(size_t) rank];
     return bc;
 }
 
@@ -1405,6 +1409,32 @@ int Engine::declare() {
         cvec_default_.store(false);
     }
 
+    /* D-LSA (core/lsa.h). Without --lsa nothing is read and the graph declares none of it. With it,
+     * a plugin that does not serve it for this model (RadArchProbe::lsa_ok) or a map that does not
+     * fit is refused: the operator asked for the feature. */
+    if (!cfg_.lsa_map.empty()) {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        if (!pb.lsa_ok) {
+            RAD_ERR("--lsa %s: the '%s' plugin does not serve D-LSA for this model",
+                    cfg_.lsa_map.c_str(), plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        std::string why;
+        if (lsa_map_load(cfg_.lsa_map, meta_.n_layers, cfg_, &lsa_, &why) != RAD_OK) {
+            RAD_ERR("--lsa %s: %s", cfg_.lsa_map.c_str(), why.c_str());
+            lsa_ = LsaMap{};
+            return RAD_E_INVAL;
+        }
+        lsa_views_.assign(ranks_.size(), RadLsaMap{});
+        RAD_INFO("D-LSA: %s: %lld layers of [%lld, %lld] maps; window %lld, sink %lld, top_k %lld, "
+                 "top_p %lld, pool %lld, bucket %lld (cap %lld)",
+                 lsa_.path.c_str(), (long long) lsa_.n_maps(), (long long) lsa_.key_dim,
+                 (long long) lsa_.index_dim, (long long) lsa_.window, (long long) lsa_.sink,
+                 (long long) lsa_.top_k, (long long) lsa_.top_p, (long long) lsa_.pool,
+                 (long long) lsa_.bucket, (long long) lsa_.bucket_cap);
+    }
+
     /* Declare once per rank (rank and world_size in RadBuildCtx; the plugin declares dimensions
      * already divided, spec §9), every rank concurrently on its own thread. Concurrency is
      * required: kernel init() runs during declare, and a collective's init is a rendezvous
@@ -1435,6 +1465,15 @@ int Engine::declare() {
                     return;
                 }
                 cvec_views_[(size_t)ri] = control_vector_view(cvec_, d);
+            }
+            /* This rank's copy of D-LSA's maps, the same way. */
+            if (lsa_.loaded()) {
+                const void* d = lsa_map_upload(lsa_, ri);
+                if (!d) {
+                    st[(size_t)ri] = RAD_E_DEVICE;
+                    return;
+                }
+                lsa_views_[(size_t)ri] = lsa_map_view(lsa_, d);
             }
             const RadBuildCtx bc = build_ctx(ri, cfg_.max_tok);
             LoraDeclare ld;
@@ -1912,7 +1951,8 @@ int Engine::plan() {
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
         const int64_t cvec_bytes = cvec_.loaded() ? (int64_t) cvec_.dir.size() * 4 : 0;
-        for (VramFacts& f : facts) f.held_out = cvec_bytes;
+        /* D-LSA's map copies likewise. */
+        for (VramFacts& f : facts) f.held_out = cvec_bytes + lsa_.bytes();
         RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
                                         ngram_device, ngram_host, ck_store + host_arenas));
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before

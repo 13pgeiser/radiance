@@ -163,6 +163,18 @@ static const Flag g_flags[] = {
     "                                    disabled -- the default, also with no flag at all -- loads\n"
     "                                    nothing: no projection op is declared, and a request that\n"
     "                                    asks for the vector is refused" },
+    { "--lsa",                "MAP",    "D-LSA latent sparse attention (off by default): the index\n"
+    "                                    maps, a torch zip of {L}.W_Q_idx and {L}.W_K_idx a\n"
+    "                                    full-attention layer (d-lsa-weights-v1). A decode query then\n"
+    "                                    reads its sinks, its window and the top-k keys of its best\n"
+    "                                    buckets instead of its whole context" },
+    { "--lsa-window",         "N",      "D-LSA's window, and the keys a block clusters (default 512)" },
+    { "--lsa-sink",           "N",      "D-LSA's first keys always read (default 4)" },
+    { "--lsa-top-k",          "N",      "D-LSA's long-range keys a query reads (default 4096)" },
+    { "--lsa-top-p",          "N",      "D-LSA's buckets a query picks (default 1024)" },
+    { "--lsa-pool",           "N",      "D-LSA's consecutive keys clustered as one (default 4)" },
+    { "--lsa-bucket",         "N",      "D-LSA's average keys a bucket (default 8)" },
+    { "--lsa-bucket-cap",     "N",      "D-LSA's most keys a bucket (default 16)" },
     { "--deterministic",      nullptr,  "pin placement to the plan the loader made, so the resident\n"
     "                                    set cannot change under the heat engine. The sampler is\n"
     "                                    already order-independent and needs no pinning; note that\n"
@@ -754,6 +766,14 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->control_vector = v;
         }
+        else if (S("--lsa"))             { if (!(v = need(i))) return RAD_E_INVAL; c->lsa_map = v; }
+        else if (S("--lsa-window"))      { if (!num(1, 1 << 20, &c->lsa_window)) return RAD_E_INVAL; }
+        else if (S("--lsa-sink"))        { if (!num(0, 1 << 20, &c->lsa_sink)) return RAD_E_INVAL; }
+        else if (S("--lsa-top-k"))       { if (!num(1, 1 << 20, &c->lsa_top_k)) return RAD_E_INVAL; }
+        else if (S("--lsa-top-p"))       { if (!num(1, 1 << 20, &c->lsa_top_p)) return RAD_E_INVAL; }
+        else if (S("--lsa-pool"))        { if (!num(1, 1 << 20, &c->lsa_pool)) return RAD_E_INVAL; }
+        else if (S("--lsa-bucket"))      { if (!num(1, 1 << 20, &c->lsa_bucket)) return RAD_E_INVAL; }
+        else if (S("--lsa-bucket-cap"))  { if (!num(1, 1 << 20, &c->lsa_bucket_cap)) return RAD_E_INVAL; }
         else if (S("--deterministic"))         c->deterministic = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
         else if (S("--prefill-span"))          { if (!num(1, INT32_MAX, &c->prefill_span)) return RAD_E_INVAL; }
@@ -1390,6 +1410,14 @@ const ShowRow kShow[] = {
           return o.empty() ? std::string(c.lora.enabled() ? "the adapters' own" : "-") : o; } },
     { "--placement",          [](const Config& c) { return c.placement; } },
     { "--control-vector",     [](const Config& c) { return c.control_vector; } },
+    { "--lsa",                [](const Config& c) { return c.lsa_map.empty() ? std::string("off") : c.lsa_map; } },
+    { "--lsa-window",         [](const Config& c) { return num(c.lsa_window); } },
+    { "--lsa-sink",           [](const Config& c) { return num(c.lsa_sink); } },
+    { "--lsa-top-k",          [](const Config& c) { return num(c.lsa_top_k); } },
+    { "--lsa-top-p",          [](const Config& c) { return num(c.lsa_top_p); } },
+    { "--lsa-pool",           [](const Config& c) { return num(c.lsa_pool); } },
+    { "--lsa-bucket",         [](const Config& c) { return num(c.lsa_bucket); } },
+    { "--lsa-bucket-cap",     [](const Config& c) { return num(c.lsa_bucket_cap); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },

@@ -26,6 +26,7 @@
 #define RAD_BLOCK_ATTN_GATED_H
 
 #include "rad_arch.h"
+#include "rad_block_lsa.h"
 
 namespace rad {
 namespace arch {
@@ -69,6 +70,15 @@ struct AttnGatedBF16 {
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op op_attn = 0, op_kv_store = 0, op_sigmoid = 0, op_gate = 0;
     rad_op op_o = 0, op_ar = 0, op_add = 0;
+
+    /* D-LSA (rad_block_lsa.h): set by the plugin before declare under --lsa, null otherwise, and
+     * then nothing below declares or issues any of it. With it the decode rows attend over their
+     * lists through `attn_paged_list` where a kernel library declares that op; without one the
+     * lists are not computed and the attention stays dense (the index keys and buckets are still
+     * kept, so the cache is the same either way). */
+    LsaShared* lsa_shared = nullptr;
+    LsaIndex   lsa{};
+    rad_op     op_attn_list = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src);
@@ -217,6 +227,23 @@ inline int AttnGatedBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                          RAD_NOWEIGHTS),
                      {w.k, w.v}, {});
 
+    if (lsa_shared) {
+        /* Declared before the index side's groups, which take their block sizes from the ops
+         * declared after them. */
+        if (rad_op_declared(b, "attn_paged_list"))
+            op_attn_list = rw(b, decl_attn(b, g, "attn_paged_list",
+                                 RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+                                            RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                            RAD_INT("causal", 1), RAD_INT("window", 0),
+                                            RAD_INT("n_head", g.n_head),
+                                            RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                            RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
+                                            RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_NOWEIGHTS),
+                              {w.q, lsa_shared->sel, lsa_shared->nsel}, {w.attn});
+        RAD_ARCH_TRY(lsa.declare(b, nm, g, l, n_rot, kv, lsa_shared, w.q, w.k));
+    }
+
     /* The gate, as two ops: the op vocabulary has no gated multiply with a bf16 output
      * (`gated_had_quant_i8` is the same arithmetic with an int8 epilogue). The sigmoid reads the
      * strided gate view of the interleaved projection into the contiguous gate buffer. */
@@ -286,16 +313,43 @@ inline void AttnGatedBF16::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE(c, op_kv_store,
               brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
 
-    /* The longest query length, not the token count, selects the attention band: a verify step and
-     * a prefill chunk can have the same token count at very different q_len. */
-    RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                brows(w.q, T), kv_cache(kv, layer),
-                praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                praw(used, RAD_I32, batch->n_seq),
-                RAD_NONE, RAD_NONE,
-                /* cu_seqlens: the batch may be ragged (a prefill chunk beside decode rows). */
-                praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                brows(w.attn, T));
+    /* D-LSA: every row's index key, every block the step closes, the decode rows' lists. The
+     * decode half (sequences [0, D), rows [0, DT)) then attends over its lists and the prefill
+     * half densely, at the op's top band as rad_block_attn_gated_fp8.h issues a mixed step's. */
+    int64_t D = 0, DT = 0;
+    if (lsa.sh) {
+        lsa.store(c, batch, w.q, w.k);
+        batch_split(batch, &D, &DT);
+        if (!op_attn_list) DT = 0;
+        if (DT > 0) lsa.select(c, batch, D, DT);
+    }
+    if (DT > 0) {
+        const int64_t pitch = kvb ? kvb->block_table_pitch : 0;
+        RAD_ISSUE_N(c, op_attn_list,
+                    batch->max_q_len_decode > 0 ? batch->max_q_len_decode : batch->max_q_len,
+                    brows(w.q, DT), kv_cache(kv, layer), praw2(table, RAD_I32, D, pitch),
+                    praw(used, RAD_I32, D), RAD_NONE, RAD_NONE,
+                    praw(batch->cu_seqlens, RAD_I32, D + 1), brows(w.attn, DT),
+                    brows(lsa.sh->sel, DT), brows(lsa.sh->nsel, DT));
+        if (D < batch->n_seq) {
+            const int64_t P = batch->n_seq - D;
+            RAD_ISSUE_N(c, op_attn, g.max_tok, brows(w.q, T), kv_cache(kv, layer),
+                        praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                        praw(used ? used + D : nullptr, RAD_I32, P), RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens + D, RAD_I32, P + 1), brows(w.attn, T));
+        }
+    } else {
+        /* The longest query length, not the token count, selects the attention band: a verify
+         * step and a prefill chunk can have the same token count at very different q_len. */
+        RAD_ISSUE_N(c, op_attn, batch->max_q_len,
+                    brows(w.q, T), kv_cache(kv, layer),
+                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                    praw(used, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE,
+                    /* cu_seqlens: the batch may be ragged (a prefill chunk beside decode rows). */
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    brows(w.attn, T));
+    }
 
     /* out = attn * sigmoid(gate), the gate read out of the interleaved projection. */
     RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,

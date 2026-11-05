@@ -285,6 +285,15 @@ Engine::~Engine() {
         cvec_views_[(size_t) r->index].dir = nullptr;
     }
     cvec_views_.clear();
+    /* D-LSA's per-rank map copies, likewise. */
+    for (const auto& r : ranks_) {
+        if (!r || (size_t) r->index >= lsa_views_.size()) continue;
+        const void* d = lsa_views_[(size_t) r->index].maps;
+        if (!d || rad_dev_set(r->device) < 0) continue;
+        rad_dev_free((void*) d, RAD_MEM_DEVICE);
+        lsa_views_[(size_t) r->index].maps = nullptr;
+    }
+    lsa_views_.clear();
     /* --profile-ops prints its final table here, the last point where the program still holds
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
