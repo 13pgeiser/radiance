@@ -189,6 +189,40 @@ static const RadOperandSpec oAttnPagedGq[] = {
     { "q8_scale",    RAD_OPD_OUT, 0 },
 };
 
+/* attn_paged over a selected key list a query row (latent sparse attention's selection, D-LSA):
+ * attn_paged's parameters and operands, then the list. `block_size` is required, as on
+ * attn_paged_gate_quant: the dense attn_paged of the same layer derives it and sizes the KV group,
+ * and the caller passes it on. `sel_max` is the list width, the split law's span and the scratch
+ * hook's bound (rows are one a query, so the scratch needs it at declare). Not in docs/OPS.md
+ * before this op; libref has no implementation, so it resolves to libr4d or to nothing. */
+static const RadParamSpec pAttnPagedList[] = {
+    P_INT("q_len"),
+    P_INT("head_dim"),
+    P_INT("gqa"),
+    P_INT("block_size"),
+    P_INT("causal"),
+    P_INT("window"),
+    P_STR("q_dtype"),
+    P_STR("kv_dtype"),
+    P_F64O("scale"),
+    P_INTO("max_ctx"),
+    P_INTO("n_head"),
+    P_INTO("max_seqs"),
+    P_INT("sel_max"),
+};
+static const RadOperandSpec oAttnPagedList[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "out",         RAD_OPD_OUT, 0 },
+    { "sel_slots",   RAD_OPD_IN,  0 },   /* [rows, sel_max] i32 token positions, -1 padded */
+    { "sel_count",   RAD_OPD_IN,  0 },   /* [rows] i32 */
+};
+
 static const RadParamSpec pAttnDense[] = {
     P_INT("M"),
     P_INT("head_dim"),
@@ -3526,6 +3560,12 @@ static const RadOpSchema kSchemas[] = {
            "attn_paged followed by gate_quant_fp8 over its output, in the split-KV merge: each "
            "merged (token, head) row is gated, rounded, written to `out` and quantised to E4M3 "
            "with one scale per 128 columns into `q8` / `q8_scale`."),
+    SCHEMA("attn_paged_list", pAttnPagedList, oAttnPagedList,
+           "attn_paged over a selected key list a query row: row r attends to exactly the keys at "
+           "token positions sel_slots[r, 0 .. sel_count[r]) of its sequence (through the block "
+           "table), shared by every kv head. The list is the whole mask (no causal bound or window "
+           "of its own); entries past the count are not read. A list of every position up to the "
+           "row's is attn_paged."),
     SCHEMA("attn_dense", pAttnDense, oAttnDense,
            "dense attention over cu_seqlens segments (rows cu/cu_div), with attn_paged's window "
            "rule over a segment's positions and optional blocks of `block` rows that attend "
@@ -4364,6 +4404,18 @@ static const RadConstraint cAttnDecodeBf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* attn_paged_list: the decode rows' geometry. q_len bands the step (every row is launched alone,
+ * so it bounds only the scratch); window and causal are attn_paged's spelling of "the list is the
+ * mask". */
+#define R4D_ATTN_LIST_C(KV)                                                                        \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),            \
+    C_EQ("causal", 1), C_LE("q_len", 10), C_GE("sel_max", 1), C_IN("q_dtype", "bf16"),            \
+    C_IN("kv_dtype", KV)
+static const RadConstraint cAttnListBf16[]  = { R4D_ATTN_LIST_C("bf16") };
+static const RadConstraint cAttnListFp8[]   = { R4D_ATTN_LIST_C("fp8_e4m3") };
+static const RadConstraint cAttnListFp8v4[] = { R4D_ATTN_LIST_C("fp8_v4") };
+static const RadConstraint cAttnListK6v4[]  = { R4D_ATTN_LIST_C("k6_v4") };
+#undef R4D_ATTN_LIST_C
 /* The DFlash2 drafter: head_dim 128, 4 queries per kv head, and a sliding window, which this
  * kernel supports and the h256 pair above does not. */
 static const RadConstraint cAttnDecodeH128Fp8[] = {
@@ -7330,6 +7382,47 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_attn_decode_h256_bf16, r4d_rad_attn_decode_h256_scratch,
   nullptr, nullptr,
   r4d_shape_attn_paged },
+
+/* attn_paged_list: the decode kernel above over a selected key list (O_LIST,
+ * r4d_attn_paged_list_h256_gqa6.hip). */
+{ "attn_list_h256_gqa6_bf16kv", "attn_paged_list", "attn",
+  "paged attention over a selected key list a query row, split-KV (decode / verify)",
+  "head_dim 256, 6 queries per kv head, paged block 16, one launch row a query row",
+  "bf16 query, bf16 kv cache, i32 list, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnListBf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_list_h256_bf16, r4d_rad_attn_list_h256_scratch,
+  nullptr, nullptr,
+  nullptr },
+{ "attn_list_h256_gqa6_fp8kv", "attn_paged_list", "attn",
+  "paged attention over a selected key list a query row, split-KV (decode / verify)",
+  "head_dim 256, 6 queries per kv head, paged block 16, one launch row a query row",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, i32 list, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnListFp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_list_h256_fp8, r4d_rad_attn_list_h256_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_list_h256_gqa6_fp8v4", "attn_paged_list", "attn",
+  "paged attention over a selected key list a query row, split-KV (decode / verify)",
+  "head_dim 256, 6 queries per kv head, paged block 16, one launch row a query row",
+  "bf16 query, fp8_v4 kv cache (E4M3 K, int4 V in groups of 32 with f16 scales), i32 list, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnListFp8v4), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_list_h256_fp8v4, r4d_rad_attn_list_h256_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_list_h256_gqa6_k6v4", "attn_paged_list", "attn",
+  "paged attention over a selected key list a query row, split-KV (decode / verify)",
+  "head_dim 256, 6 queries per kv head, paged block 16, one launch row a query row",
+  "bf16 query, k6_v4 kv cache (int6 K, int4 V, each in groups of 32 with f16 scales), i32 list, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnListK6v4), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_list_h256_k6v4, r4d_rad_attn_list_h256_scratch,
+  nullptr, nullptr,
+  nullptr },
 
 { "attn_decode_h128_gqa4_fp8kv", "attn_paged", "attn",
   "paged causal attention with a sliding window, split-KV (decode / draft block)",

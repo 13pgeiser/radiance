@@ -875,6 +875,44 @@ static void attn_case(const Plugin& pl, const char* name, int64_t head_dim, int6
     run_case(r, ts, ps);
 }
 
+/* attn_paged_list (h256/gqa6): attn_case's batch, its two sequences' rows each given the full list
+ * of its context, positions 0 .. ctx - 1 behind a width of ctx + 3 padded with -1. `row` is a
+ * token's row in a (block, head) page: 512 for bf16 and fp8, 400 fp8_v4, 352 k6_v4. Numerics
+ * against attn_paged and a host attention are r4d_attn_list_test's. */
+static void attn_list_case(const Plugin& pl, const char* name, const char* kv_dtype, int64_t row) {
+    if (!sel(name)) return;
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok(name, false, "row absent"); return; }
+    const int64_t seqs = 2, kv_heads = 2, gqa = 6, blocks = 8, bs = 16, hd = 256;
+    const int64_t q_heads = kv_heads * gqa, max_blocks = blocks / seqs, ctx = max_blocks * bs;
+    const int64_t width = ctx + 3;
+    const uint32_t kvdt = !std::strcmp(kv_dtype, "bf16") ? RAD_BF16
+                        : !std::strcmp(kv_dtype, "fp8_e4m3") ? RAD_F8E4M3 : RAD_U8;
+    std::vector<int32_t> sel((size_t)(seqs * width), -1);
+    for (int64_t s = 0; s < seqs; ++s)
+        for (int64_t j = 0; j < ctx; ++j) sel[(size_t)(s * width + j)] = (int32_t)j;
+    std::vector<RadTensor> ts = {
+        T(nullptr, RAD_BF16, { seqs, q_heads, hd }),
+        T(nullptr, kvdt,     { blocks, kv_heads, bs, row }),
+        TI32({ seqs, max_blocks }, iota_i32(seqs * max_blocks)),
+        TI32({ seqs }, rep_i32(seqs, (int32_t)ctx)),
+        TF32({ seqs, kv_heads }, 1.0f),
+        TF32({ seqs, kv_heads }, 1.0f),
+        T(nullptr, RAD_I32,  { seqs + 1 }),
+        T(nullptr, RAD_BF16, { seqs, q_heads, hd }),
+        TI32({ seqs, width }, sel),
+        TI32({ seqs }, rep_i32(seqs, (int32_t)ctx)),
+    };
+    if (kvdt != RAD_F8E4M3) { absent(ts[4]); absent(ts[5]); }
+    absent(ts[6]);
+    std::vector<RadParam> ps = {
+        PI("q_len", 1), PI("head_dim", hd), PI("gqa", gqa), PI("block_size", bs),
+        PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
+        PI("sel_max", width),
+    };
+    run_case(r, ts, ps);
+}
+
 
 static void gemm_case(const Plugin& pl, const char* name, const char* dtype, int64_t M,
                       int64_t N, int64_t K, uint32_t adt, int need_ascale, int need_asum,
@@ -31078,6 +31116,10 @@ static void device_phase(const Plugin& pl) {
     attn_prefill_fp8_perf(pl);
     attn_case(pl, "attn_decode_h256_gqa6_fp8kv",   256, 6,  1, "fp8_e4m3", 0);
     attn_case(pl, "attn_decode_h256_gqa6_bf16kv",  256, 6,  1, "bf16",     0);
+    attn_list_case(pl, "attn_list_h256_gqa6_bf16kv", "bf16",     512);
+    attn_list_case(pl, "attn_list_h256_gqa6_fp8kv",  "fp8_e4m3", 512);
+    attn_list_case(pl, "attn_list_h256_gqa6_fp8v4",  "fp8_v4",   400);
+    attn_list_case(pl, "attn_list_h256_gqa6_k6v4",   "k6_v4",    352);
     attn_case(pl, "attn_decode_h128_gqa4_fp8kv",   128, 4,  1, "fp8_e4m3", 0);
     attn_case(pl, "attn_decode_h128_gqa4_bf16kv",  128, 4,  1, "bf16",     0);
     /* attn_paged_qrow on the split-KV decode kernel: head_dim 128 at gqa 8 (two query groups a kv

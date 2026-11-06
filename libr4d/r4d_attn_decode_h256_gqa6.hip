@@ -68,6 +68,13 @@
 // sees, inside its sequence's query block, only itself and its ancestors, and its window is
 // measured from the block's first position plus its depth. Compiled in only where a row asks.
 #define O_TREE  536870912
+// LIST: keys from a selected list (attn_paged_list, r4d_attn_paged_list_h256_gqa6.hip). Each query
+// row is launched as a sequence of its own (q_len 1, seqused_k = the row's count) and walks list
+// indices: key j is position R4DArgs::list[row * list_ld + j] of the row's sequence (list_cu),
+// mapped through that sequence's block table. Lane l (l & 15) resolves key l of a tile, the K
+// fetch reads it in place and the V fetch takes its two keys by lane exchange. One wave only (a
+// row is gqa query heads), so no LDS staging of the map. Compiled in only where a row asks.
+#define O_LIST  1073741824
 __host__ __device__ __forceinline__ int r4d_attn_tiles(int ctx, int tile) { return (ctx + tile - 1) / tile; }
 __host__ __device__ __forceinline__ int r4d_attn_tps(int ctx, int tile, int splits) {
     int t = r4d_attn_tiles(ctx, tile); return (t + splits - 1) / splits;
@@ -117,7 +124,8 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int PF    = 1 << ((OPT >> 10) & 3);
     constexpr int SGB   = (OPT & O_SGB) ? 1 : 0;
     constexpr int DOT2  = ((OPT & O_DOT2) && (OPT & O_F16)) ? 1 : 0;
-    constexpr int BTS   = (OPT & O_BTS)  ? 1 : 0;
+    // A list tile's keys sit on up to 16 pages, so the tile has no block-table entries to stage.
+    constexpr int BTS   = ((OPT & O_BTS) && !(OPT & O_LIST)) ? 1 : 0;
     constexpr int LDSB  = (OPT & O_LDSB) ? 1 : 0;
     constexpr int V4    = ((OPT & O_V4) && !KVP) ? 1 : 0;
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
@@ -136,6 +144,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int QLD   = (OPT & O_QLD)   ? 1 : 0;
     constexpr int KVREP = (OPT & O_KVREP) ? 1 : 0;
     constexpr int TREE  = (OPT & O_TREE)  ? 1 : 0;
+    constexpr int LIST  = (OPT & O_LIST)  ? 1 : 0;
+    static_assert(!LIST || (NWARPS == 1 && TILE == 16 && BS == 16 && !KLDS && !WIN && !TREE),
+                  "a list row is one wave over 16-key tiles, K read from the paged cache");
     typedef DT16<F16> D;
     typedef typename D::frag frag16;
 
@@ -152,6 +163,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     // 48-row shape q_len 8 x gqa 6 at NWARPS 3: a further 2-15%). At four or more (NWARPS 1-2, or a
     // bf16 cache) it spills and loses ~10%, so the geometry gates it, not just the flag.
     constexpr int GPREV = ((OPT & O_GPREV) && VREGS <= 3 && !V4) ? 1 : 0;
+    static_assert(!(OPT & O_LIST) || !GPREV, "one wave holds a whole V tile: no prefetch");
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = D::GROW;
 
@@ -217,9 +229,11 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     const int qrow = live ? qi : (qlen - 1);
     const int qhead = kvh * GQA + hi;
 
-    const int* __restrict__ bt = a.block_table + (size_t)seq * a.max_blocks;
+    // LIST: blockIdx.z is the query row; its sequence owns the block table and the descales.
+    const int bseq = LIST ? r4d_q_seq(a.list_cu, a.list_seqs, a.list_qlen, seq) : seq;
+    const int* __restrict__ bt = a.block_table + (size_t)bseq * a.max_blocks;
     const float kdesc = a.k_descale
-                      ? a.k_descale[seq * (KVREP ? a.kv_heads / a.kv_rep : a.kv_heads) + kvc]
+                      ? a.k_descale[bseq * (KVREP ? a.kv_heads / a.kv_rep : a.kv_heads) + kvc]
                       : 1.0f;
     const float mul   = a.scale * kdesc * 1.44269504089f;
 
@@ -280,6 +294,26 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     const int vg = lane >> 3, vj = lane & 7;
     uint4 vreg[VREGS];
 
+    // ---- LIST: the tile's key map. Lane l resolves key min(k0 + (l & 15), ctx - 1): its list entry
+    // is loaded a tile ahead (lpos), so the page lookup at the tile's start waits only on a load the
+    // previous tile issued. K reads the lane's own key; the V fetch's two keys a lane (8 j + (l & 7),
+    // or 2 (l & 7) + j for the V4 caches' key pairs) come across by lane exchange.
+    const int* __restrict__ lsel = LIST ? a.list + (size_t)seq * a.list_ld : nullptr;
+    int lpos = 0, lblk = 0, lslot = 0;
+    int vblk[2] = {0, 0}, vslot[2] = {0, 0};
+    auto list_tile = [&](int k0) {
+        lblk  = bt[lpos / BS];
+        lslot = lpos % BS;
+        lpos  = lsel[min(k0 + TILE + (lane & 15), ctx - 1)];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int key = V4 ? 2 * (lane & 7) + j : 8 * j + (lane & 7);
+            vblk[j]  = __shfl(lblk, key, 32);
+            vslot[j] = __shfl(lslot, key, 32);
+        }
+    };
+    if (LIST) lpos = lsel[min(t_lo * TILE + (lane & 15), ctx - 1)];
+
     // ---- fp8_v4 / k6_v4: V's int4 codes into sV16 ([dim][key]) as the prefill kernel stages them
     // (r4d_attn_prefill_h256_gqa6.hip: a key pair's 8 dims a thread, two code words and the pair's
     // scale, widened with packed f16 into one dword a dim), fetched in the tile: no prefetch.
@@ -304,9 +338,10 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 for (int j = 0; j < 2; ++j) {
                     int kk = min(k0 + 2 * kp + j, ctx - 1);
                     if (WIN && kk < wlo0) kk = wlo0;
-                    const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                    const int bk = LIST ? vblk[j] : BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                    const int sl = LIST ? vslot[j] : kk % BS;
                     const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
-                                        + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
+                                        + (size_t)kvc * a.kv_head_stride + (size_t)sl * ROWB;
                     v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
                     sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
                 }
@@ -359,10 +394,12 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 int kk = min(k0 + kg * 8 + vj, ctx - 1);
                 if (WIN && kk < wlo0) kk = wlo0;
                 const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                const int blk = LIST ? (kg ? vblk[1] : vblk[0])
+                                     : BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                const int sl  = LIST ? (kg ? vslot[1] : vslot[0]) : kk % BS;
                 const size_t o = (size_t)blk * a.kv_block_stride
                                + (size_t)kvc * a.kv_head_stride
-                               + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
+                               + (size_t)sl * ROWB + HEAD_DIM + d0;
                 const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
                                     : (const void*)((const uint8_t*)a.kv + o);
                 vreg[r] = __builtin_bit_cast(uint4, load_tr_b128(p));
@@ -425,6 +462,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
+        if constexpr (LIST) list_tile(k0);
         int blkn[NB];
         if (BTS && ti + 1 < t_hi) {
             load_bt((ti + 1) * NB, blkn);
@@ -464,9 +502,10 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             if (!KLDS) {
                 int kk = min(k0 + mt * 16 + c, ctx - 1);
                 if (WIN && kk < wlo0) kk = wlo0;
-                const int kb = BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
+                const int kb = LIST ? lblk : BTS ? blk[(kk - k0) / BS] : bt[kk / BS];
+                const int sl = LIST ? lslot : kk % BS;
                 grow = (const uint8_t*)a.kv + ((size_t)kb * a.kv_block_stride
-                     + (size_t)kvc * a.kv_head_stride + (size_t)(kk % BS) * ROWB)
+                     + (size_t)kvc * a.kv_head_stride + (size_t)sl * ROWB)
                      * (KVP ? 2 : 1);
             }
             // A fragment's raw K: 8 elements of 1 byte (fp8) or 2 (bf16).
@@ -860,7 +899,10 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
 
     const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     const int krep = a.kv_rep > 1 ? a.kv_rep : 1;                    /* its cache head: kvh / krep */
-    const float vd = a.v_descale ? a.v_descale[seq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
+    /* a list launch's rows are its sequences; the descales stay per step sequence (O_LIST) */
+    const int dseq = (a.v_descale && a.list) ? r4d_q_seq(a.list_cu, a.list_seqs, a.list_qlen, seq)
+                                             : seq;
+    const float vd = a.v_descale ? a.v_descale[dseq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
     uint16_t ob[DPL];
     #pragma unroll
     for (int j = 0; j < DPL; ++j) {
@@ -1015,7 +1057,10 @@ void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQ
 
     const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     const int krep = a.kv_rep > 1 ? a.kv_rep : 1;                    /* its cache head: kvh / krep */
-    const float vd = a.v_descale ? a.v_descale[seq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
+    /* a list launch's rows are its sequences; the descales stay per step sequence (O_LIST) */
+    const int dseq = (a.v_descale && a.list) ? r4d_q_seq(a.list_cu, a.list_seqs, a.list_qlen, seq)
+                                             : seq;
+    const float vd = a.v_descale ? a.v_descale[dseq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
     finish(f32_to_bf16(tot > 0.0f ? av * vd / tot : 0.0f));
 }
 

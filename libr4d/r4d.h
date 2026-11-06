@@ -86,6 +86,16 @@ struct R4DArgs {
     // row, -2 for an ordinary causal row, else the row's parent's index within its sequence's rows
     // (-1 for the block's first). Read only by the O_TREE instances; null elsewhere.
     const int* spec_parent;
+    // A selected key list (attn_paged_list, r4d_attn_paged_list_h256_gqa6.hip), read only by the
+    // O_LIST instances; null elsewhere. The launch takes each query row as a sequence of its own:
+    // num_seqs is the row count, q_len 1, cu_q null and seqused_k the rows' list lengths. Row r's
+    // key j is token position list[r * list_ld + j] of the row's step sequence, found from
+    // list_cu / list_seqs / list_qlen as r4d_q_seq finds it from cu_q; that sequence's block table
+    // row and descales are the ones read.
+    const int* list;
+    long list_ld;
+    const int* list_cu;
+    int  list_seqs, list_qlen;
 };
 
 // Rows of q and out. The split-KV scratch is laid out by dense query row, so the host sizing hook
@@ -136,6 +146,12 @@ int  r4d_attn_decode_h256_gqa2_qld_bf16kv (const R4DArgs* a, hipStream_t stream)
 // ...and a tree verify's mask from R4DArgs::spec_parent (attn_paged_qrow_tree).
 int  r4d_attn_decode_h256_gqa2_qld_tree_fp8kv  (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_qld_tree_bf16kv (const R4DArgs* a, hipStream_t stream);
+// The split-KV decode over a selected key list (O_LIST, R4DArgs::list): head_dim 256, gqa 6,
+// paged block 16, one launch row per query row (r4d_attn_paged_list_h256_gqa6.hip).
+int  r4d_attn_list_h256_gqa6_bf16kv (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_list_h256_gqa6_fp8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_list_h256_gqa6_fp8v4kv(const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_list_h256_gqa6_k6v4kv (const R4DArgs* a, hipStream_t stream);
 // The geometry the attention kernels above are compiled for, so a caller can check a model
 // before the first launch.
 void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max_decode_rows);
