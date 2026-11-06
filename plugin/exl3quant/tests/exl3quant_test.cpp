@@ -508,6 +508,140 @@ void test_exl3i() {
     }
 }
 
+/* ------------------------------------------------------------------ exl3i, codebook mul1i4 (ourq --codebook i4) */
+
+std::string DIRI4, DIRI8C;   /* ourq levels stamped i4 (the i4 ladder) and i8c (no exl3i codebook) */
+std::vector<char> TR4_DOWN, TR4_GATE, TR4_UP, TR4_O;
+
+/* a one-file level in `dir` with the given stamp.json; fills the trellises it is asked for */
+void build_level_i4(std::string* dir, const char* stamp, bool full) {
+    st_all.clear(); st_off = 0;
+    *dir = std::tmpnam(nullptr);
+    std::string save = DIR; DIR = *dir;
+    if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
+    put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
+    put_str("stamp.json", stamp);
+    TR4_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 32, "mul1", 11);    /* K2 */
+    if (full) {
+        TR4_GATE = proj_i("model.language_model.layers.0.mlp.gate_proj", 128, 256, 48, "mul1", 12);  /* K3 */
+        TR4_UP   = proj_i("model.language_model.layers.0.mlp.up_proj",   128, 256, 48, "mul1", 13);
+        TR4_O    = proj_i("model.language_model.layers.0.self_attn.o_proj", 128, 128, 8, "mul1", 14);  /* K0.5 */
+    }
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    put("model.safetensors", body.data(), body.size());
+    DIR = save;
+}
+
+/* the int4 grid: 16 half-integer levels (q + 0.5) ST4, q in -8..7 */
+bool on_i4_grid(const std::vector<float>& w) {
+    for (float x : w) {
+        const float q = x / EXL3I_I4_ST - 0.5f;
+        const float r = std::nearbyint(q);
+        if (r < -8 || r > 7 || std::fabs(q - r) > 1e-2f) return false;
+    }
+    return true;
+}
+
+void test_exl3i_i4() {
+    build_level_i4(&DIRI4, "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"i8\"}}, "
+                          "{\"stamp\": \"y\", \"args\": {\"codebook\": \"i4\"}}]", true);
+    build_level_i4(&DIRI8C, "[{\"stamp\": \"z\", \"args\": {\"codebook\": \"i8c\"}}]", false);
+    Opts o = base(DIRI4);
+    o.s("codebook", "mul1i4");
+    RadEncoding e;
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+
+    /* encodings: the transform names the codebook, the rate from the trellis */
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i i4: down encodes");
+    check(exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 32 && cb == EXL3I_CB_MUL1I4 && !stk &&
+          r == 128 && c == 256, "exl3i i4: down is K2 mul1i4 [128, 256]");
+    check(!std::strcmp(e.transform, "mul1i4/h128/k2"), "exl3i i4: transform spelling mul1i4/h128/k2");
+    check(rad_enc_valid(&e) == 1, "exl3i i4: the encoding is valid for the core");
+    check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, nullptr, nullptr) == RAD_OK && m == 48 && stk == 1 &&
+          cb == EXL3I_CB_MUL1I4 && !std::strcmp(e.transform, "mul1i4/h128/k3"), "exl3i i4: gate_up stacked K3");
+    check(enc_i("blk.0.attn_output.weight", 128, 128, o, &e) == RAD_OK &&
+          !std::strcmp(e.transform, "mul1i4/h128/k0.5"), "exl3i i4: sub-1 K0.5");
+
+    /* refusals: the stamp says i4, so mul1 / mul1i8 are refused; an i8c level has no exl3i codebook */
+    Opts o8 = base(DIRI4), o1 = base(DIRI4), oc = base(DIRI8C), oc8 = base(DIRI8C), obad = base(DIRI4);
+    o8.s("codebook", "mul1i8");
+    o1.s("codebook", "mul1");
+    oc.s("codebook", "mul1i4");
+    oc8.s("codebook", "mul1i8");
+    obad.s("codebook", "mul1i2");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, o8, &e) == RAD_E_DTYPE, "exl3i i4: codebook=mul1i8 on an i4 level");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, o1, &e) == RAD_E_DTYPE, "exl3i i4: codebook=mul1 on an i4 level");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, oc, &e) == RAD_E_DTYPE, "exl3i i4: an i8c level, codebook=mul1i4");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, oc8, &e) == RAD_E_DTYPE, "exl3i i4: an i8c level, codebook=mul1i8");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, obad, &e) == RAD_E_INVAL, "exl3i i4: codebook=mul1i2 is E_INVAL");
+    /* the i8 level (test_exl3i's) refuses mul1i4 */
+    Opts o48 = base(DIRI);
+    o48.s("codebook", "mul1i4");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, o48, &e) == RAD_E_DTYPE, "exl3i i4: codebook=mul1i4 on an i8 level");
+
+    /* the import: down K2, W_hat = the source's tiles in mul1i4, every value on the int4 grid; decode hook = oracle */
+    {
+        check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i i4: down encodes (2)");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, "blk.0.ffn_down.weight", 128, 256, o, &pl) == RAD_OK, "exl3i i4: down imports");
+        const auto ref = what_from_source(TR4_DOWN, 256, 128, 32, EXL3I_CB_MUL1I4);
+        Exl3iView v{};
+        v.rows = 128; v.cols = 256; v.m = 32; v.cb = EXL3I_CB_MUL1I4;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)128 * 256);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref,
+              "exl3i i4: W_hat from the record = W_hat from the source's tiles");
+        check(on_i4_grid(got), "exl3i i4: every W_hat value is on the int4 grid");
+        const auto ref8 = what_from_source(TR4_DOWN, 256, 128, 32, EXL3I_CB_MUL1I8);
+        check(ref8 != ref, "exl3i i4: the mul1i8 reading of the same record differs");
+        std::vector<const void*> cp;
+        for (auto& p : pl) cp.push_back(p.data());
+        RadQuantWeight w = weight("blk.0.ffn_down.weight", 128, 256);
+        std::vector<float> full((size_t)128 * 256), want((size_t)128 * 256);
+        v.suh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SUH].data());
+        v.svh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SVH].data());
+        check(QI->decode(&e, &w, cp.data(), 0, 128, full.data()) == RAD_OK, "exl3i i4: the decode hook decodes");
+        check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i i4: decode hook = the oracle");
+    }
+    /* stacked K3: gate rows then up rows, in mul1i4 */
+    {
+        check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, o, &e) == RAD_OK, "exl3i i4: gate_up encodes (2)");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, "blk.0.ffn_gate_up.weight", 512, 128, o, &pl) == RAD_OK, "exl3i i4: gate_up imports");
+        const auto g = what_from_source(TR4_GATE, 128, 256, 48, EXL3I_CB_MUL1I4);
+        const auto u = what_from_source(TR4_UP, 128, 256, 48, EXL3I_CB_MUL1I4);
+        Exl3iView v{};
+        v.rows = 512; v.cols = 128; v.m = 48; v.cb = EXL3I_CB_MUL1I4;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)512 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 512, got.data()) == 0 &&
+              std::vector<float>(got.begin(), got.begin() + 256 * 128) == g &&
+              std::vector<float>(got.begin() + 256 * 128, got.end()) == u, "exl3i i4: gate rows then up rows");
+        check(on_i4_grid(got), "exl3i i4: gate_up on the int4 grid");
+    }
+    /* sub-1 K0.5: the salted 0-bit steps read the int4 grid too */
+    {
+        check(enc_i("blk.0.attn_output.weight", 128, 128, o, &e) == RAD_OK, "exl3i i4: attn_output encodes");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, "blk.0.attn_output.weight", 128, 128, o, &pl) == RAD_OK, "exl3i i4: attn_output imports");
+        const auto ref = what_from_source(TR4_O, 128, 128, 8, EXL3I_CB_MUL1I4);
+        Exl3iView v{};
+        v.rows = 128; v.cols = 128; v.m = 8; v.cb = EXL3I_CB_MUL1I4;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)128 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref && on_i4_grid(got),
+              "exl3i i4: K0.5 W_hat = the source's tiles, on the grid");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,10 +668,14 @@ int main(int argc, char** argv) {
     test_refusals();
     test_quantize_partial();
     test_exl3i();
+    test_exl3i_i4();
 
-    std::remove((DIR + "/config.json").c_str());
-    std::remove((DIR + "/model.safetensors").c_str());
-    ::rmdir(DIR.c_str());
+    for (const std::string* d : {&DIR, &DIRI, &DIRI4, &DIRI8C}) {
+        std::remove((*d + "/config.json").c_str());
+        std::remove((*d + "/stamp.json").c_str());
+        std::remove((*d + "/model.safetensors").c_str());
+        ::rmdir(d->c_str());
+    }
     std::fprintf(stderr, "%s: %d failure(s)\n", FAILS ? "FAIL" : "ok", FAILS);
     return FAILS ? 1 : 0;
 }
