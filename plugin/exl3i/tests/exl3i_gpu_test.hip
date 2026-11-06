@@ -2,9 +2,10 @@
 // scratch hook, launch) against the C oracle (common/exl3i_decode.c), plus the decode policies alone. Usage:
 //   exl3i_gpu_test EXL3I.so [EXL3_R4D.so]
 // Sections (each prints its own line; the last line is PASS or FAIL with the count):
-//   A  decode: every rate m = 2..128 (even) x both codebooks, the policy the launcher picks (RateInt / RateFrac),
+//   A  decode: every rate m = 2..128 (even) x the three codebooks, the policy the launcher picks (RateInt / RateFrac),
 //      every lane's fragment of 128 random tiles, bit for bit against exl3i_decode_tile
-//   B  GEMM at every rate x codebook, [256, 256], M = 1 (the decode band) and M = 17 (MT tiles): y against x . W^T
+//   B  GEMM at every rate x codebook (mul1, mul1i8, mul1i4), [256, 256], M = 1 (the decode band) and M = 17 (MT tiles):
+//      y against x . W^T
 //      in double (W the oracle's decode); row 0 of both runs byte-identical (MT 1 and MT 4 forms)
 //   C  shapes and dtypes on a rate sample: M in {1, 15, 16, 17, 511, 512, 513, 952} (the T2 threshold's
 //      neighbours), y bf16 / f16 / f32, a f16 / bf16 (a padded row pitch), the stacked seam (suh.1), the GDN
@@ -87,14 +88,14 @@ static void test_decode() {
     HIPCHECK(hipMalloc(&dw, (size_t)T * 64 * 4));
     HIPCHECK(hipMalloc(&dout, (size_t)T * 256 * 2));
     long bad = 0, n = 0;
-    for (int cb = 0; cb < 2; ++cb)
+    for (int cb = 0; cb < 3; ++cb)
         for (int m = 2; m <= 128; m += 2) {
             const int W = m / 2;
             std::vector<uint32_t> h((size_t)T * W);
             for (auto& x : h) x = rnd() ^ (rnd() << 16);
             HIPCHECK(hipMemcpy(dw, h.data(), h.size() * 4, hipMemcpyHostToDevice));
             void* args[] = { &dw, (void*)&m, &dout };
-            const void* fn = cb ? dec_fn<1>(m) : dec_fn<0>(m);
+            const void* fn = cb == 2 ? dec_fn<2>(m) : cb ? dec_fn<1>(m) : dec_fn<0>(m);
             HIPCHECK(hipLaunchKernel(fn, dim3(T), dim3(32), args, 0, 0));
             std::vector<uint16_t> o((size_t)T * 256);
             HIPCHECK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
@@ -108,7 +109,7 @@ static void test_decode() {
             bad += b; n += (long)T * 256;
         }
     dfree(dw); dfree(dout);
-    std::printf("A decode: %ld values over 64 rates x 2 codebooks, %ld differ\n", n, bad);
+    std::printf("A decode: %ld values over 64 rates x 3 codebooks, %ld differ\n", n, bad);
 }
 
 // ============================================================================= the row through its ABI
@@ -357,7 +358,7 @@ static bool gemm_case(int m, int cb, int N, int K, bool stacked, const Run& r, s
 static void test_rates() {
     int n = 0, bad = 0;
     double worst = 0;
-    for (int cb = 0; cb < 2; ++cb)
+    for (int cb = 0; cb < 3; ++cb)
         for (int m = 2; m <= 128; m += 2) {
             const uint64_t seed = RNG;
             std::vector<char> y1, y17;
@@ -370,7 +371,7 @@ static void test_rates() {
             n += 2; bad += !a + !b + !same;
             worst = std::max(worst, std::max(r1, r17));
         }
-    std::printf("B every rate: %d GEMMs (64 rates x 2 codebooks x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes\n",
+    std::printf("B every rate: %d GEMMs (64 rates x 3 codebooks x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes\n",
                 n, bad, worst);
 }
 
@@ -403,7 +404,7 @@ static void test_shapes() {
 static void test_t2() {
     int n = 0, bad = 0;
     for (int m : { 8, 36, 40, 64, 100, 128 })
-        for (int cb = 0; cb < 2; ++cb) {
+        for (int cb = 0; cb < 3; ++cb) {
             const uint64_t seed = RNG;
             std::vector<char> ya, yb;
             unsetenv("EXL3I_T2_OFF");

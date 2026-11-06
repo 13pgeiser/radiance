@@ -150,8 +150,10 @@ The first (buggy) run timed the same within 1-3% except actq (now +25-30%: four 
    card at 250 W too.
 5. **The scratch hook** cannot see suh.1 (no operands at declare): two activation planes wherever N % 256 (+11 MB at
    4096 rows). A schema parameter would fix it (interface bump).
-6. Not done: the i4 grid (exl3i has no i4 codebook yet: oracle, encoding name and decode variant needed; the int8 plane
-   and GEMM would carry it unchanged for A8), A4 (an iu4 tile), the gated activation quantiser in gate_up's epilogue.
+6. ~~Not done: the i4 grid, A4, the gated activation quantiser.~~ **Done in A4.md (w34):** codebook mul1i4 (f16, A8
+   and A4 rows), the A4 path (int4 plane, int4 activations g64 / g128, an iu4 tile). Still not done: the gated
+   activation quantiser in gate_up's epilogue. Found there: T2 takes a stacked weight only with its seam on T2's
+   256-column block (N/2 % 256; every trunk gate_up has it), else nt_pass; before, N/2 % 256 != 0 gave wrong up rows.
 7. **`test_twopass --quick` fails C a8t K 2560** (3 checks: int8 activations and scales vs the reference, then y vs
    the emulation in 172 of 163,840 values) with the first and the closed-form decode alike (w29, 2026-11-05); the full
    run passes that case (808 of 808). The activation side does not depend on the decode, so this looks like a tie in
