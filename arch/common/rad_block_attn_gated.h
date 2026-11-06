@@ -237,6 +237,7 @@ inline int AttnGatedBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                             RAD_INT("causal", 1), RAD_INT("window", 0),
                                             RAD_INT("n_head", g.n_head),
                                             RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                            RAD_INT("sel_max", lsa_shared->width),
                                             RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                             RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                                  RAD_NOWEIGHTS),
