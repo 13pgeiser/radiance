@@ -7,3 +7,10 @@
 #define exl3i_perm xref_perm
 #define exl3i_decode_tile xref_decode_tile
 #include EXL3I_XREF_C
+
+/* the file's codebooks: mul1 and mul1i8, and mul1i4 (cb 2) once it defines EXL3I_REF_CB_I4 (rad-exl3-mix w53's patch) */
+#ifdef EXL3I_REF_CB_I4
+const int xref_n_cb = 3;
+#else
+const int xref_n_cb = 2;
+#endif
