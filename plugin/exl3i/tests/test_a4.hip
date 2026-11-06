@@ -16,6 +16,8 @@
 //      sizes byte-identical, a replay byte-identical, finite outputs; below 512 rows the A4 row's output byte-identical
 //      to the f16 row's; the threshold knob
 //   D  refusals through the ABI: A4 on mul1i8, K % 256, rows past the scratch, act spellings
+//   R  real weights (EXL3I_REAL=FILE[:FILE...], the importer's planes of real i4 tensors, e.g. w53's i4smoke .exi):
+//      section A's checks (a4g64, a4g128 where the rate allows) and section B's on each, cropped to 512 rows a part
 // The plugin's build id is printed first: a result belongs to that build.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
@@ -304,13 +306,14 @@ struct A4Case {
     bool planes = false;        // compare the scratch's planes byte for byte
     bool exact = true;          // also against x . W^T
     int64_t extra = 0;
+    const Weight* given = nullptr;   // a weight to use (section R) instead of a random one at m, N, K
 };
 
 struct A4Res { bool ok = false; std::vector<char> y; double rel_q = 0, rel_x = 0; };
 
 static A4Res a4_case(const A4Case& c, const std::string& tag) {
     A4Res res;
-    Weight w = make_weight(c.m, EXL3I_CB_MUL1I4, c.N, c.K, c.stacked);
+    Weight w = c.given ? *c.given : make_weight(c.m, EXL3I_CB_MUL1I4, c.N, c.K, c.stacked);
     Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), "mul1i4", c.act);
     Dev d;
     if (!expect(store_weight(R4, w, pa, &d) == RAD_OK, tag + ": the layout hooks refused")) return res;
@@ -403,35 +406,78 @@ static void test_a4_planes() {
 }
 
 // ============================================================================= B: mul1i4 on the f16 and A8 rows
+// One mul1i4 weight on the f16 row (T2's plane and y, nt_pass) and the A8 row (its plane and y); the counts into n / bad.
+static void other_rows(Weight& w, const std::string& tag, int* pn, int* pbad, double* pwt, double* pwn) {
+    int& n = *pn; int& bad = *pbad; double& wt = *pwt; double& wn = *pwn;
+    const int m = w.m, N = w.N, K = w.K;
+    Dev d;
+    Params pf(512, N, K, rate_s(m).c_str(), "mul1i4", "f16");
+    if (!expect(store_weight(RF, w, pf, &d) == RAD_OK, tag + ": hooks")) return;
+    {   // T2 at 512 rows: its f16 plane (fin16) byte for byte, y against x . W^T
+        const Run r{512, RAD_BF16, RAD_F32, 0, false};
+        Xin x;
+        make_x(r, K, &x);
+        unsetenv("EXL3I_T2_OFF");
+        Out o = launch(RF, pf, w, d, r, x, true);
+        bool ok = expect(o.rc == RAD_OK, tag + ": T2 launch");
+        if (ok) {
+            std::vector<uint16_t> f16((size_t)N * K);
+            Exl3iView v = w.view();
+            exl3i_ref_f16plane(&v, 0, N, f16.data());
+            const int64_t xr_bytes = ((int64_t)512 * 2 * K * 2 + 255) / 256 * 256;
+            ok &= expect(!std::memcmp(o.scratch.data() + xr_bytes, f16.data(), f16.size() * 2), tag + ": T2's f16 plane (mul1i4) differs");
+            const Cmp e = compare(o.y, RAD_F32, exact_ref(w, x, 512), 1e-3);
+            wt = std::max(wt, e.rel);
+            ok &= expect(e.finite && e.rel < 1.5e-3, tag + ": T2 y vs x . W^T rel rms " + std::to_string(e.rel));
+        }
+        ++n; bad += !ok;
+    }
+    {   // nt_pass at 100 rows
+        const Run r{100, RAD_F16, RAD_BF16, 0, false};
+        Xin x;
+        make_x(r, K, &x);
+        Out o = launch(RF, pf, w, d, r, x, false);
+        const Cmp e = compare(o.y, RAD_BF16, exact_ref(w, x, 100), 4e-3);
+        wn = std::max(wn, e.rel);
+        ++n; bad += !expect(o.rc == RAD_OK && e.finite && e.rel < 4e-3 && e.worst <= 1.0, tag + ": nt_pass y vs x . W^T rel rms " + std::to_string(e.rel));
+    }
+    {   // A8 on mul1i4: the int8 plane (2q + 1) and y byte for byte
+        Params pa(512, N, K, rate_s(m).c_str(), "mul1i4", "a8g128");
+        Dev da;
+        store_weight(RA, w, pa, &da);
+        const Run r{512, RAD_F16, RAD_BF16, 0, false};
+        Xin x;
+        make_x(r, K, &x);
+        Out o = launch(RA, pa, w, da, r, x, true);
+        bool ok = expect(o.rc == RAD_OK, tag + ": A8 launch");
+        if (ok) {
+            const int mats = w.stacked ? 2 : 1;
+            const Exl3iA8Plan p = a8_plan(512, w, 128);
+            std::vector<uint16_t> xr = x_rows(x, 512, K);
+            std::vector<int8_t> aq((size_t)mats * 512 * K), w8((size_t)N * K);
+            std::vector<float> sa((size_t)mats * 512 * (K / 128));
+            exl3i_ref_actq(xr.data(), K, 0, w.suh.data(), w.suh1.data(), mats, 512, K, 128, aq.data(), sa.data());
+            Exl3iView v = w.view();
+            exl3i_ref_i8plane(&v, 0, N, w8.data());
+            ok &= expect(!std::memcmp(o.scratch.data() + p.w_off, w8.data(), w8.size()), tag + ": A8's int8 plane (2q + 1) differs");
+            std::vector<char> yd(o.y.size());
+            exl3i_ref_a8_gemm_dev_cb(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, 512, N, K, EXL3I_CB_MUL1I4, 0, yd.data(), N);
+            ok &= expect(yd == o.y, tag + ": A8 on mul1i4: y differs from the emulation");
+            const Cmp e = compare(o.y, RAD_BF16, exact_ref(w, x, 512), 0.12);
+            ok &= expect(e.finite && e.rel < 2.5e-2, tag + ": A8 on mul1i4 vs x . W^T rel rms " + std::to_string(e.rel));
+        }
+        ++n; bad += !ok;
+    }
+}
+
 static void test_other_rows() {
     int n = 0, bad = 0;
     double wt = 0, wn = 0;
     for (int m : { 2, 8, 16, 24, 32, 40, 48, 64, 128 }) {
         const int N = m % 16 == 8 ? 512 : 256, K = 256;   // stacked: the seam on T2's 256-column block (N/2 % 256)
         Weight w = make_weight(m, EXL3I_CB_MUL1I4, N, K, m % 16 == 8);
-        Dev d;
-        Params pf(512, N, K, rate_s(m).c_str(), "mul1i4", "f16");
-        if (!expect(store_weight(RF, w, pf, &d) == RAD_OK, "B hooks")) continue;
         const std::string tag = "B m " + std::to_string(m);
-        {   // T2 at 512 rows: its f16 plane (fin16) byte for byte, y against x . W^T
-            const Run r{512, RAD_BF16, RAD_F32, 0, false};
-            Xin x;
-            make_x(r, K, &x);
-            unsetenv("EXL3I_T2_OFF");
-            Out o = launch(RF, pf, w, d, r, x, true);
-            bool ok = expect(o.rc == RAD_OK, tag + ": T2 launch");
-            if (ok) {
-                std::vector<uint16_t> f16((size_t)N * K);
-                Exl3iView v = w.view();
-                exl3i_ref_f16plane(&v, 0, N, f16.data());
-                const int64_t xr_bytes = ((int64_t)512 * 2 * K * 2 + 255) / 256 * 256;
-                ok &= expect(!std::memcmp(o.scratch.data() + xr_bytes, f16.data(), f16.size() * 2), tag + ": T2's f16 plane (mul1i4) differs");
-                const Cmp e = compare(o.y, RAD_F32, exact_ref(w, x, 512), 1e-3);
-                wt = std::max(wt, e.rel);
-                ok &= expect(e.finite && e.rel < 1.5e-3, tag + ": T2 y vs x . W^T rel rms " + std::to_string(e.rel));
-            }
-            ++n; bad += !ok;
-        }
+        other_rows(w, tag, &n, &bad, &wt, &wn);
         if (m % 16 == 8) {   // stacked with the seam inside T2's block (N 256): nt_pass at 512 rows, right (the guard)
             Weight ws = make_weight(m, EXL3I_CB_MUL1I4, 256, K, true);
             Params ps(512, 256, K, rate_s(m).c_str(), "mul1i4", "f16");
@@ -443,42 +489,6 @@ static void test_other_rows() {
             Out o = launch(RF, ps, ws, dss, r, x, false);
             const Cmp e = compare(o.y, RAD_F32, exact_ref(ws, x, 512), 1e-3);
             ++n; bad += !expect(o.rc == RAD_OK && e.finite && e.rel < 1.5e-3, tag + ": stacked N 256 at 512 rows (T2's seam guard) rel rms " + std::to_string(e.rel));
-        }
-        {   // nt_pass at 100 rows
-            const Run r{100, RAD_F16, RAD_BF16, 0, false};
-            Xin x;
-            make_x(r, K, &x);
-            Out o = launch(RF, pf, w, d, r, x, false);
-            const Cmp e = compare(o.y, RAD_BF16, exact_ref(w, x, 100), 4e-3);
-            wn = std::max(wn, e.rel);
-            ++n; bad += !expect(o.rc == RAD_OK && e.finite && e.rel < 4e-3 && e.worst <= 1.0, tag + ": nt_pass y vs x . W^T rel rms " + std::to_string(e.rel));
-        }
-        {   // A8 on mul1i4: the int8 plane (2q + 1) and y byte for byte
-            Params pa(512, N, K, rate_s(m).c_str(), "mul1i4", "a8g128");
-            Dev da;
-            store_weight(RA, w, pa, &da);
-            const Run r{512, RAD_F16, RAD_BF16, 0, false};
-            Xin x;
-            make_x(r, K, &x);
-            Out o = launch(RA, pa, w, da, r, x, true);
-            bool ok = expect(o.rc == RAD_OK, tag + ": A8 launch");
-            if (ok) {
-                const int mats = w.stacked ? 2 : 1;
-                const Exl3iA8Plan p = a8_plan(512, w, 128);
-                std::vector<uint16_t> xr = x_rows(x, 512, K);
-                std::vector<int8_t> aq((size_t)mats * 512 * K), w8((size_t)N * K);
-                std::vector<float> sa((size_t)mats * 512 * (K / 128));
-                exl3i_ref_actq(xr.data(), K, 0, w.suh.data(), w.suh1.data(), mats, 512, K, 128, aq.data(), sa.data());
-                Exl3iView v = w.view();
-                exl3i_ref_i8plane(&v, 0, N, w8.data());
-                ok &= expect(!std::memcmp(o.scratch.data() + p.w_off, w8.data(), w8.size()), tag + ": A8's int8 plane (2q + 1) differs");
-                std::vector<char> yd(o.y.size());
-                exl3i_ref_a8_gemm_dev_cb(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, 512, N, K, EXL3I_CB_MUL1I4, 0, yd.data(), N);
-                ok &= expect(yd == o.y, tag + ": A8 on mul1i4: y differs from the emulation");
-                const Cmp e = compare(o.y, RAD_BF16, exact_ref(w, x, 512), 0.12);
-                ok &= expect(e.finite && e.rel < 2.5e-2, tag + ": A8 on mul1i4 vs x . W^T rel rms " + std::to_string(e.rel));
-            }
-            ++n; bad += !ok;
         }
     }
     std::printf("B mul1i4 on the f16 and A8 rows: %d cases, %d failed (T2's f16 plane byte for byte, worst rel rms vs x . W^T: "
@@ -616,6 +626,67 @@ static void test_refusals() {
     std::printf("D refusals: %d checks, %d failed\n", n, bad);
 }
 
+// ============================================================================= R: real weights
+// The importer's planes of real tensors (EXL3I_REAL=FILE[:FILE...]; "EXI1", int32 m, cb, N, K, stacked, then the record
+// u32, suh f16, suh.1 f16 when stacked, svh f16: w53's i4smoke), each part cropped to its first `cap` rows (its record
+// rows and svh; the scales and K whole), through section A's and section B's checks.
+static bool load_exi(const std::string& path, int64_t cap, Weight* w) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char mg[4];
+    int32_t h[5];
+    bool ok = std::fread(mg, 1, 4, f) == 4 && !std::memcmp(mg, "EXI1", 4) && std::fread(h, 4, 5, f) == 5;
+    const int m = h[0], cb = h[1], N = h[2], K = h[3], st = h[4], parts = st ? 2 : 1;
+    ok = ok && exl3i_rate_ok(m) && cb >= 0 && N > 0 && K > 0 && N % (128 * parts) == 0 && K % 128 == 0;
+    if (!ok) { std::fclose(f); return false; }
+    const int64_t rw = exl3i_row_words(K, m), n = N / parts, keep = std::min<int64_t>(n, cap);
+    std::vector<uint32_t> rec((size_t)(N / 16) * rw);
+    std::vector<uint16_t> suh(K), suh1(K), svh(N);
+    ok = std::fread(rec.data(), 4, rec.size(), f) == rec.size() && std::fread(suh.data(), 2, K, f) == (size_t)K &&
+         (!st || std::fread(suh1.data(), 2, K, f) == (size_t)K) && std::fread(svh.data(), 2, N, f) == (size_t)N;
+    std::fclose(f);
+    if (!ok) return false;
+    *w = Weight{m, cb, (int)(keep * parts), K, st != 0, {}, suh, st ? suh1 : suh, {}, {}};
+    for (int p = 0; p < parts; ++p) {
+        w->rec.insert(w->rec.end(), rec.begin() + (size_t)(p * n / 16) * rw, rec.begin() + (size_t)((p * n + keep) / 16) * rw);
+        w->svh.insert(w->svh.end(), svh.begin() + p * n, svh.begin() + p * n + keep);
+    }
+    return true;
+}
+
+static void test_real() {
+    const char* env = std::getenv("EXL3I_REAL");
+    if (!env || !*env) { std::printf("R real weights: none (EXL3I_REAL unset)\n"); return; }
+    int n = 0, bad = 0, nw = 0;
+    double wq = 0, wx = 0, wt = 0, wn = 0;
+    const std::string list = env;
+    for (size_t a = 0, b; a < list.size(); a = b + 1) {
+        b = list.find(':', a);
+        if (b == std::string::npos) b = list.size();
+        const std::string path = list.substr(a, b - a);
+        Weight w;
+        if (!expect(load_exi(path, 512, &w), "R " + path + ": not an EXI1 file")) { ++n; ++bad; continue; }
+        if (!expect(w.cb == EXL3I_CB_MUL1I4, "R " + path + ": not mul1i4")) { ++n; ++bad; continue; }
+        ++nw;
+        const std::string tag = "R " + path.substr(path.rfind('/') + 1) + " (K" + rate_s(w.m) + " [" + std::to_string(w.N) +
+                                ", " + std::to_string(w.K) + "]" + (w.stacked ? " stacked" : "") + ")";
+        for (int G = 64; G <= 128; G += 64) {
+            if (G == 128 && w.m % 8) continue;
+            A4Case c;
+            c.given = &w; c.m = w.m; c.N = w.N; c.K = w.K; c.stacked = w.stacked; c.Md = 2048;
+            c.group = G; c.act = G == 64 ? "a4g64" : "a4g128";
+            c.r = Run{512, RAD_BF16, RAD_BF16, 0, false}; c.planes = true;
+            const A4Res r = a4_case(c, tag + " g" + std::to_string(G));
+            ++n; bad += !r.ok;
+            wq = std::max(wq, r.rel_q); wx = std::max(wx, r.rel_x);
+        }
+        other_rows(w, tag, &n, &bad, &wt, &wn);
+    }
+    std::printf("R real weights: %d weights, %d cases, %d failed (A4 planes and y byte for byte, worst rel rms %.3g vs "
+                "quantised operands, %.3g vs x . W^T; T2's f16 plane, A8's 2q + 1 plane and y byte for byte, worst rel rms "
+                "T2 %.3g, nt_pass %.3g)\n", nw, n, bad, wq, wx, wt, wn);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_a4 EXL3I.so [--quick]\n"); return 2; }
     QUICK = argc > 2 && !std::strcmp(argv[2], "--quick");
@@ -629,6 +700,7 @@ int main(int argc, char** argv) {
     test_other_rows();
     test_matrix();
     test_refusals();
+    test_real();
     if (CHECKED == 0) { std::printf("TEST_A4 FAIL (0 checks)\n"); return 1; }
     std::printf("TEST_A4 %s (%d checks%s)\n", FAILS ? "FAIL" : "PASS", CHECKED, FAILS ? (", " + std::to_string(FAILS) + " failed").c_str() : "");
     return FAILS != 0;

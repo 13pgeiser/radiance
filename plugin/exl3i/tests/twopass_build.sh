@@ -3,8 +3,10 @@
 # plugin/exl3i/CMakeLists.txt does, for a machine without the radiance CMake tree (a compile check) or for a quick card run.
 #   OUT=<dir> [CXX=<hip clang++>] [HIPFLAGS="..."] [LINK=<c++>] [LINKFLAGS="..."] [CC=cc] \
 #     [XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c] plugin/exl3i/tests/twopass_build.sh [host|device|all]
-# CXX / HIPFLAGS default to hipcc's: hipcc --offload-arch=gfx1201 -O3 -std=c++17 (with a bare clang: -x hip
-# --offload-arch=gfx1201 --rocm-path=<rocm>). Nothing is relocatable device code, so every object carries its own
+# CXX / HIPFLAGS default to hipcc with the plugin's device flags (cmake/RadAddPlugin.cmake: -O3 -DNDEBUG -g0,
+# -ffp-contract=off, VOPD off, uncompressed): hipcc --offload-arch=gfx1201 -std=c++17 + those (with a bare clang: -x hip
+# --offload-arch=gfx1201 --rocm-path=<rocm>). Without -ffp-contract=off the A4 g128 half-step terms differ from the C
+# reference (test_a4 section A, 17 cases) -- the tests compare against -ffp-contract=off arithmetic. Nothing is relocatable device code, so every object carries its own
 # gfx1201 code and the links are host links: LINK (default $CXX) with LINKFLAGS (a bare clang: -L<rocm lib> -lamdhip64).
 # Prints each step; exits non-zero on the first failure.
 # host: the plan test and the two-pass host test, built and RUN. device: the plugin (exl3i.so), exl3i_gpu_test,
@@ -16,7 +18,7 @@ ROOT=$(cd "$HERE/../.." && pwd)                    # the radiance tree
 OUT=${OUT:?set OUT to a build directory}
 CC=${CC:-cc}
 CXX=${CXX:-hipcc}
-HIPFLAGS=${HIPFLAGS:---offload-arch=gfx1201 -O3 -std=c++17}
+HIPFLAGS=${HIPFLAGS:---offload-arch=gfx1201 -O3 -DNDEBUG -g0 -std=c++17 -ffp-contract=off -mllvm -amdgpu-enable-vopd=false --no-offload-compress}
 LINK=${LINK:-$CXX}
 LINKFLAGS=${LINKFLAGS:-}
 mkdir -p "$OUT"
