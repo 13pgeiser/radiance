@@ -43,6 +43,24 @@ engine: `--profile-ops` (recorded passes off, barriers added), `--no-prefix-cach
 publishing to pay for), `RADIANCE_HEAT_RESIDENCY > 0` (experts over the link), no usable chat
 template (raw text, so tokens a step and acceptance are not chat traffic's), and a busy host.
 
+## Reproducibility: whether the numbers repeat
+
+The table above makes a run a measurement. Whether its numbers repeat on the next run, or on another
+day, depends on more than the workload, so every report states it in three parts and the Markdown
+gathers them under **Reproducibility**. None of them changes the verdict or the exit code: each is
+how the engine serves, and its fix makes it a different engine.
+
+| what moves the numbers | what the report carries |
+|---|---|
+| the runs of one point disagree | `spread_pct`, (max − min) / median, beside every summarised number. `stability` lists each headline number above **5 %** (`diag::kMaxSpreadPct`) — decode rate and ms a step for every category prompt and concurrency point, TTFT and prefill rate for the prefill sweep, the arriving prompt's TTFT — and its verdict is `stable`, `UNSTABLE` or `not judged` (no point with two runs). A category's own summary pools prompts that differ by design, so its stability is judged prompt by prompt (`prompts_summary`) |
+| the machine | `conditions`: the build, the host settings that move a step's time (CPU governor and energy preference, kernel, device runtime, THP, IOMMU) and the serving cards (DPM ranges, power cap against its default, voltage offset, runtime PM, link), with the startup report's findings and their fix. A finding at warn level is also a warning of the run. `conditions.fingerprint` hashes all but the findings; with `--diagnose-baseline`, `parity.conditions` lists every field that differs between the two reports — informational, since tokens do not depend on clocks |
+| the cards' state | each run's `cards`: temperature (edge, junction, memory), power, performance level and current DPM levels before and after it, read between runs only (the SMU answers under its lock). `thermal` gives each card's range over the report and warns when runs started more than 10 °C apart (`diag::kMaxStartTempSpreadC`) or the performance level changed |
+| the engine's own adaptivity | `reproducibility` notes it: dynamic placement (the heat engine moves experts as it sees routing, so a run starts with the resident set the runs before it left; `--deterministic` pins it), `--prefill-interleave auto` (decode-only steps sized by how long a chunk step took), a card at performance level `auto` (clocks chosen by the firmware; a fixed level such as `profile_standard` holds them, below serving clocks), and fewer than 5 runs a point |
+
+For an A/B comparison of two builds: the same `conditions.fingerprint`, `--diagnose-runs 5` or more,
+`--deterministic` for a MoE model, a fixed `--prefill-interleave`, a fixed performance level on the
+cards, and both reports `stable`. Then a difference larger than the points' spread is the build's.
+
 ## Parity
 
 `--diagnose-baseline FILE` compares every request's tokens with an earlier `diagnose.json` of the

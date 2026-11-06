@@ -7,6 +7,7 @@
 #include "rad_test.h"
 
 #include "diag/diagnose.h"
+#include "diag/diag.h"
 
 #include "rad_runtime.h"
 
@@ -857,6 +858,189 @@ TEST(the_engine_section_carries_no_path) {
     /* Not an object (a failed engine_info parse) is an empty section, not a crash. */
     CHECK(engine_report(json::object()).empty());
     CHECK(engine_report(json()).empty());
+}
+
+/* ---- reproducibility ---- */
+
+TEST(runs_carry_their_spread_against_the_median) {
+    std::vector<json> runs;
+    for (double v : { 30.0, 10.0, 20.0 }) {
+        json r;
+        r["requests"]["aggregate_tok_s"] = v;
+        runs.push_back(r);
+    }
+    runs[1]["requests"]["ttft_ms"]["p50"] = 5.0;   /* one run only: no spread */
+    const json s = summarize_runs(runs);
+    CHECK(near(s["requests.aggregate_tok_s"]["spread_pct"].get<double>(), 100.0));   /* (30-10)/20 */
+    CHECK(s["requests.ttft_ms.p50"]["spread_pct"].is_null());
+}
+
+namespace {
+json summary_with(double median, double min, double max, int64_t runs = 5) {
+    const json m = { { "median", median }, { "min", min }, { "max", max },
+                     { "spread_pct", (max - min) / median * 100.0 } };
+    return { { "runs", runs }, { "requests.aggregate_tok_s", m }, { "counters.ms_per_decode_step", m } };
+}
+}  /* namespace */
+
+TEST(stability_names_the_numbers_whose_runs_disagree) {
+    json rep;
+    auto prompt = [](int k, const json& sum) { return json{ { "prompt", k }, { "summary", sum } }; };
+    /* code's pooled summary spreads 40%: its two prompts differ, which is not instability. */
+    rep["categories"] = json::array(
+        { { { "category", "code" }, { "summary", summary_with(100, 80, 120) },
+            { "prompts_summary", json::array({ prompt(1, summary_with(100, 96, 104)), prompt(2, summary_with(120, 120, 120)) }) } },
+          { { "category", "prose" }, { "summary", summary_with(100, 99, 101) },
+            { "prompts_summary", json::array({ prompt(1, summary_with(100, 99, 101)) }) } } });
+    rep["concurrency"] = json::array({ { { "streams", 4 }, { "summary", summary_with(100, 100, 100) } } });
+    const json s = stability_report(rep);
+    CHECK_EQ(s["verdict"].get<std::string>(), std::string("UNSTABLE"));
+    CHECK_EQ(s["judged"].get<int64_t>(), (int64_t)8);   /* three prompts and one point, two numbers each */
+    REQUIRE(s["unstable"].size() == 2);   /* code #1's two numbers spread 8% */
+    CHECK_EQ(s["unstable"][0]["point"].get<std::string>(), std::string("categories code #1"));
+    CHECK(near(s["unstable"][0]["spread_pct"].get<double>(), 8.0));
+
+    rep["categories"].erase(0);
+    CHECK_EQ(stability_report(rep)["verdict"].get<std::string>(), std::string("stable"));
+    CHECK_EQ(stability_report(rep, 0.5)["verdict"].get<std::string>(), std::string("UNSTABLE"));   /* prose: 2% */
+    CHECK_EQ(stability_report(json::object())["verdict"].get<std::string>(), std::string("not judged"));
+}
+
+namespace {
+diag::Facts two_cards() {
+    diag::Facts f;
+    f.host.cpu_model = "AMD Ryzen 9 9950X";
+    f.host.cpu_governor = "powersave";
+    f.host.cpu_epp = "performance";
+    f.host.kernel = "6.18.0";
+    f.host.cmdline = "root=/home/someone/secret iommu=pt";
+    diag::CardFacts a;
+    a.bdf = "0000:03:00.0";
+    a.rank = 0;
+    a.name = "AMD Radeon AI PRO R9700";
+    a.gfx = "gfx1201";
+    a.sclk = "500-2350 MHz";
+    a.power_cap_uw = 250000000;
+    a.power_cap_default_uw = 300000000;
+    diag::CardFacts igpu;
+    igpu.bdf = "0000:7c:00.0";
+    igpu.gfx = "gfx1036";
+    f.cards = { igpu, a };
+    return f;
+}
+}  /* namespace */
+
+TEST(conditions_carry_the_serving_cards_and_no_path) {
+    diag::RunFacts r;
+    r.version = "1.2.3";
+    diag::Finding x;
+    x.level = diag::Finding::Warn;
+    x.id = "power-cap-below-default";
+    x.what = "cap 250 W";
+    const json c = conditions_report(two_cards(), r, { x });
+    REQUIRE(c["cards"].size() == 1);   /* the unserved iGPU is not a condition of the run */
+    CHECK_EQ(c["cards"][0]["gfx"].get<std::string>(), std::string("gfx1201"));
+    CHECK(near(c["cards"][0]["power_cap_w"].get<double>(), 250.0));
+    CHECK(near(c["cards"][0]["power_cap_default_w"].get<double>(), 300.0));
+    CHECK_EQ(c["host"]["cpu_governor"].get<std::string>(), std::string("powersave"));
+    CHECK(c["host"]["cpu_driver"].is_null());
+    CHECK_EQ(c["findings"][0]["id"].get<std::string>(), std::string("power-cap-below-default"));
+    CHECK_EQ(c["fingerprint"].get<std::string>().size(), (size_t)16);
+    CHECK(c.dump().find("/home") == std::string::npos);   /* the command line is not carried */
+}
+
+TEST(conditions_differences_name_the_field_and_ignore_findings) {
+    diag::RunFacts r;
+    const json a = conditions_report(two_cards(), r, {});
+    CHECK(conditions_differences(a, a).empty());
+
+    diag::Facts g = two_cards();
+    g.host.cpu_governor = "performance";
+    g.cards[1].power_cap_uw = 300000000;
+    diag::Finding x;
+    x.id = "link-below-max";
+    const json b = conditions_report(g, r, { x });
+    CHECK(a["fingerprint"] != b["fingerprint"]);
+    const json d = conditions_differences(b, a);
+    REQUIRE(d.size() == 2);   /* the governor and the cap; not the findings, not the fingerprint */
+    CHECK_EQ(d[0]["field"].get<std::string>(), std::string("/host/cpu_governor"));
+    CHECK_EQ(d[0]["now"].get<std::string>(), std::string("performance"));
+    CHECK_EQ(d[0]["baseline"].get<std::string>(), std::string("powersave"));
+    CHECK_EQ(d[1]["field"].get<std::string>(), std::string("/cards/0/power_cap_w"));
+
+    /* The findings alone do not change the fingerprint: their text is read under load. */
+    CHECK(conditions_report(two_cards(), r, { x })["fingerprint"] == a["fingerprint"]);
+}
+
+namespace {
+json run_on(double start_c, double end_c, const char* level) {
+    json card = { { "bdf", "0000:03:00.0" }, { "junction_c", start_c }, { "edge_c", start_c - 10 },
+                  { "perf_level", level } };
+    json done = card;
+    done["junction_c"] = end_c;
+    return { { "cards", { { "start", json::array({ card }) }, { "end", json::array({ done }) } } } };
+}
+}  /* namespace */
+
+TEST(thermal_report_flags_runs_started_in_different_states) {
+    json rep;
+    rep["categories"] = json::array({ { { "category", "code" },
+                                        { "runs", json::array({ run_on(41, 70, "auto"), run_on(44, 72, "auto") }) } } });
+    rep["interference"] = { { "runs", json::array({ { { "phase", run_on(43, 71, "auto") } } }) } };
+    json t = thermal_report(rep);
+    REQUIRE(t["cards"].size() == 1);
+    CHECK_EQ(t["cards"][0]["runs"].get<int64_t>(), (int64_t)3);
+    CHECK(near(t["cards"][0]["start_c"]["min"].get<double>(), 41.0));
+    CHECK(near(t["cards"][0]["start_c"]["max"].get<double>(), 44.0));
+    CHECK(near(t["cards"][0]["end_c"]["max"].get<double>(), 72.0));
+    CHECK(t["warnings"].empty());
+
+    rep["prefill"] = json::array({ { { "requested_tokens", 1024 }, { "runs", json::array({ run_on(58, 80, "high") }) } } });
+    t = thermal_report(rep);
+    REQUIRE(t["warnings"].size() == 2);   /* 41..58 C at the start, and auto then high */
+    CHECK(t["warnings"][0].get<std::string>().find("between 41 and 58 C") != std::string::npos);
+    CHECK(t["warnings"][1].get<std::string>().find("auto, high") != std::string::npos);
+
+    CHECK(thermal_report(json::object())["cards"].empty());   /* a host run samples nothing */
+}
+
+TEST(parity_says_whether_the_conditions_matched) {
+    json a = report_with({ { 1, 2 } }), b = report_with({ { 1, 2 } });
+    json out;
+    std::string why;
+    REQUIRE(compare_outputs(a, b, &out, &why) == RAD_OK);
+    CHECK(out["conditions"].is_string());   /* neither side recorded them */
+
+    diag::RunFacts r;
+    diag::Facts g = two_cards();
+    a["conditions"] = conditions_report(two_cards(), r, {});
+    g.host.kernel = "6.19.0";
+    b["conditions"] = conditions_report(g, r, {});
+    REQUIRE(compare_outputs(a, b, &out, &why) == RAD_OK);
+    CHECK_EQ(out["verdict"].get<std::string>(), std::string("identical"));   /* tokens do not depend on it */
+    REQUIRE(out["conditions"].size() == 1);
+    CHECK_EQ(out["conditions"][0]["field"].get<std::string>(), std::string("/host/kernel"));
+}
+
+TEST(markdown_renders_the_reproducibility_section) {
+    json rep;
+    rep["verdict"] = "valid";
+    rep["categories"] = json::array({ { { "category", "code" }, { "summary", summary_with(100, 90, 110) },
+                                        { "prompts_summary", json::array({ { { "prompt", 1 },
+                                                                             { "summary", summary_with(100, 90, 110) } } }) } } });
+    rep["stability"] = stability_report(rep);
+    diag::RunFacts r;
+    r.version = "1.2.3";
+    rep["conditions"] = conditions_report(two_cards(), r, {});
+    rep["thermal"] = thermal_report(json::object());
+    rep["reproducibility"] = json::array({ "a note" });
+    const std::string m = render_markdown(rep);
+    CHECK(m.find("**Run-to-run: UNSTABLE**") != std::string::npos);
+    CHECK(m.find("## Reproducibility") != std::string::npos);
+    CHECK(m.find("| categories code #1 | requests.aggregate_tok_s | 20%") != std::string::npos);
+    CHECK(m.find("CPU governor powersave (energy preference performance)") != std::string::npos);
+    CHECK(m.find("250 W (300 W)") != std::string::npos);
+    CHECK(m.find("- a note") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

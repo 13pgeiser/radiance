@@ -113,6 +113,46 @@ int Engine::run_diagnose() {
         "those, and the difference to these numbers is their cost",
     });
 
+    /* ---- the conditions: what the run ran on, and the serving cards to sample between runs ----
+     * The startup report's machine reading and its findings, taken once before the workload; the
+     * cards' temperatures and performance level again around every run (diag::sample_cards), so a
+     * report shows when two runs, or two reports, were taken on cards in different states. */
+    const diag::Facts facts0 = hardware_facts(/*serving=*/true);
+    const diag::RunFacts rfacts = run_facts(false);
+    const std::vector<diag::Finding> findings = diag::check(facts0, rfacts);
+    std::vector<std::string> serving_bdfs;
+    for (const diag::CardFacts& c : facts0.cards)
+        if (c.rank >= 0) serving_bdfs.push_back(c.bdf);
+    for (const diag::Finding& x : findings)
+        if (x.level >= diag::Finding::Warn && x.id != "profile-ops" && x.id != "prefix-cache-off")
+            warn("machine: " + x.what + " (" + x.fix + ")");   /* those two the mode says below, in its terms */
+
+    /* What makes the numbers depend on more than the build and the machine. Notes, not problems:
+     * each is how the engine serves, and the fix makes it a different engine. */
+    json repro = json::array();
+    {
+        bool heat = false;
+        for (const auto& r : ranks_) heat = heat || r->heat.enabled();
+        if (heat)
+            repro.push_back("placement is dynamic: the heat engine moves experts as it sees routing, so the "
+                            "resident set a run starts with depends on the runs before it; --deterministic "
+                            "pins the loader's plan for an A/B comparison");
+        if (cfg_.prefill_interleave < 0)
+            repro.push_back("--prefill-interleave auto sizes the decode-only steps between prefill chunks by "
+                            "how long a chunk step took, so a long prompt's step sequence depends on timing; "
+                            "--prefill-interleave 0 or N fixes it");
+        const std::vector<diag::CardSample> s0 = diag::sample_cards("", serving_bdfs);
+        for (const diag::CardSample& c : s0)
+            if (c.perf_level == "auto")
+                repro.push_back("card " + c.bdf + ": performance level auto, so the firmware picks clocks by "
+                                "load, temperature and power; a fixed level (profile_standard in "
+                                "power_dpm_force_performance_level) holds them for a comparison, below "
+                                "serving clocks");
+        if (cfg_.diagnose_runs < 5)
+            repro.push_back(std::to_string(cfg_.diagnose_runs) + " measured run(s) a point: a spread of so "
+                            "few samples says little; --diagnose-runs 5 or more for a comparison");
+    }
+
     /* ---- prompts: the chat template where the container has one, as the server renders it ---- */
     server::TokenizerBridge tok(vocab_);
     server::ChatTemplateBridge chat;
@@ -219,6 +259,7 @@ int Engine::run_diagnose() {
                     return RAD_E_INVAL;
                 }
         sched_.reset_prefix_cache();
+        const std::vector<diag::CardSample> cards0 = diag::sample_cards("", serving_bdfs);
         const SchedMetrics before = sched_.metrics();
         const uint64_t seq0 = sched_.step_record_count();
 
@@ -289,7 +330,10 @@ int Engine::run_diagnose() {
             last = c;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        const std::vector<diag::CardSample> cards1 = diag::sample_cards("", serving_bdfs);
         *in = diag::PhaseInput{};
+        if (!serving_bdfs.empty())
+            in->cards = { { "start", diag::card_samples_json(cards0) }, { "end", diag::card_samples_json(cards1) } };
         in->name = name;
         in->kind = kind;
         in->streams = (int)sinks.size();
@@ -378,8 +422,12 @@ int Engine::run_diagnose() {
         for (const auto& e : corpus)
             if (e.category == cat) es.push_back(&e);
         std::vector<json> rs;
+        /* A category's summary pools its prompts; whether a number repeats is a question about one
+         * prompt's runs, so each prompt is summarised on its own as well (diag::stability_report). */
+        json per_prompt = json::array();
         for (size_t k = 0; k < es.size(); ++k) {
             const diag::CorpusEntry& e = *es[k];
+            const size_t from = rs.size();
             const int mt = e.max_tokens > 0 ? e.max_tokens : dec_tokens;
             RAD_TRY(measure("category " + cat + " #" + std::to_string(k + 1), diag::PhaseKind::Decode,
                             [&](bool warm, std::vector<Job>* jobs) -> int {
@@ -392,6 +440,8 @@ int Engine::run_diagnose() {
                                 return RAD_OK;
                             },
                             &rs));
+            per_prompt.push_back({ { "prompt", (int64_t)k + 1 },
+                                   { "summary", diag::summarize_runs(std::vector<json>(rs.begin() + (std::ptrdiff_t)from, rs.end())) } });
         }
         int64_t reqs = 0, stopped = 0;
         for (const json& r : rs) {
@@ -400,7 +450,7 @@ int Engine::run_diagnose() {
         }
         categories.push_back({ { "category", cat }, { "prompts", (int64_t)es.size() },
                                { "requests", reqs }, { "stopped_on_eos", stopped },
-                               { "summary", diag::summarize_runs(rs) },
+                               { "summary", diag::summarize_runs(rs) }, { "prompts_summary", per_prompt },
                                { "draft_by_position", diag::pool_draft_positions(rs) }, { "runs", rs } });
     }
 
@@ -565,12 +615,33 @@ int Engine::run_diagnose() {
         w["fingerprint"] = diag::workload_fingerprint(fp);
     }
     rep["workload"] = w;
+    const double load1 = loadavg1();
+    if (load1 > (double)ncpu / 4)
+        warn("the host was busy at the end (load average " + std::to_string(load1) + " on " +
+             std::to_string(ncpu) + " CPUs)");
     json envj;
     envj["variables"] = env_snapshot();
     envj["loadavg_start"] = load0;
-    envj["loadavg_end"] = loadavg1();
+    envj["loadavg_end"] = load1;
     envj["cpus"] = ncpu;
     rep["environment"] = envj;
+    rep["conditions"] = diag::conditions_report(facts0, rfacts, findings);
+    {
+        const json measured = { { "categories", categories }, { "concurrency", concurrency },
+                                { "prefill", prefill }, { "interference", interference } };
+        rep["stability"] = diag::stability_report(measured);
+        for (const json& u : rep["stability"]["unstable"]) {
+            char b[256];
+            std::snprintf(b, sizeof b, "%s: %s spread %.1f%% over %s runs (median %s), above %.0f%%",
+                          u["point"].get<std::string>().c_str(), u["metric"].get<std::string>().c_str(),
+                          u["spread_pct"].get<double>(), u["runs"].dump().c_str(), u["median"].dump().c_str(),
+                          diag::kMaxSpreadPct);
+            warn(b);
+        }
+        rep["thermal"] = diag::thermal_report(measured);
+        for (const json& w : rep["thermal"]["warnings"]) warn(w.get<std::string>());
+    }
+    rep["reproducibility"] = repro;
     rep["verdict"] = problems.empty() ? std::string("valid") : std::string("NOT A MEASUREMENT -- see problems");
     rep["problems"] = problems;
     for (const auto& p : problems) warnings.push_back(p);

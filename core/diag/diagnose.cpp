@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <numeric>
 
 namespace rad {
@@ -100,6 +101,8 @@ json coeff_var(const std::vector<double>& v) {
 
 std::string num(const json& v, const char* unit = "") {
     if (v.is_null()) return "–";
+    if (v.is_string()) return v.get<std::string>() + unit;
+    if (v.is_boolean()) return v.get<bool>() ? "yes" : "no";
     char b[64];
     if (v.is_number_integer()) std::snprintf(b, sizeof b, "%lld%s", (long long)v.get<int64_t>(), unit);
     else std::snprintf(b, sizeof b, "%.3g%s", v.get<double>(), unit);
@@ -377,6 +380,7 @@ json phase_report(const PhaseInput& in) {
         st["prefill_chunk_ms"] = to_json(quantiles(pf));
     }
     j["steps"] = st;
+    if (!in.cards.is_null()) j["cards"] = in.cards;
     return j;
 }
 
@@ -407,7 +411,12 @@ json summarize_paths(const std::vector<json>& runs, const std::vector<std::strin
             continue;
         }
         const Quantiles q = quantiles(v);
-        j[key] = { { "median", round3(q.p50) }, { "min", round3(q.min) }, { "max", round3(q.max) } };
+        /* How far the runs disagree, against the median: null for one run, or a median of 0. */
+        const json spread = v.size() >= 2 && q.p50 != 0.0
+                                ? json(round3((q.max - q.min) / std::fabs(q.p50) * 100.0))
+                                : json(nullptr);
+        j[key] = { { "median", round3(q.p50) }, { "min", round3(q.min) }, { "max", round3(q.max) },
+                   { "spread_pct", spread } };
     }
     return j;
 }
@@ -446,6 +455,192 @@ std::string workload_fingerprint(const json& p) {
     char b[24];
     std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
     return b;
+}
+
+/* ================================================================== reproducibility */
+
+json card_samples_json(const std::vector<CardSample>& samples) {
+    auto deg = [](int64_t mc) { return mc >= 0 ? json(round3((double)mc / 1000.0)) : json(nullptr); };
+    auto str = [](const std::string& v) { return v.empty() ? json(nullptr) : json(v); };
+    json a = json::array();
+    for (const CardSample& c : samples)
+        a.push_back({ { "bdf", c.bdf }, { "edge_c", deg(c.edge_mc) }, { "junction_c", deg(c.junction_mc) },
+                      { "mem_c", deg(c.mem_mc) },
+                      { "power_w", c.power_uw >= 0 ? json(round3((double)c.power_uw / 1e6)) : json(nullptr) },
+                      { "perf_level", str(c.perf_level) }, { "sclk", str(c.sclk_cur) }, { "mclk", str(c.mclk_cur) },
+                      { "busy_percent", c.busy_percent >= 0 ? json(c.busy_percent) : json(nullptr) } });
+    return a;
+}
+
+json conditions_report(const Facts& f, const RunFacts& r, const std::vector<Finding>& findings) {
+    auto str = [](const std::string& v) { return v.empty() ? json(nullptr) : json(v); };
+    auto n = [](int64_t v) { return v >= 0 ? json(v) : json(nullptr); };
+    auto watts = [](int64_t uw) { return uw > 0 ? json(round3((double)uw / 1e6)) : json(nullptr); };
+    json c;
+    c["engine"] = { { "version", r.version }, { "device_build", r.device_build }, { "host_backend", r.host_backend },
+                    { "tp", r.tp }, { "deterministic", r.deterministic }, { "profile_ops", r.profile_ops },
+                    { "reference_kernels", r.reference_kernels }, { "prefix_cache", r.prefix_cache } };
+    const HostFacts& h = f.host;
+    c["host"] = { { "cpu_model", str(h.cpu_model) }, { "cores", n(h.cores) }, { "threads", n(h.threads) },
+                  { "kernel", str(h.kernel) }, { "runtime", str(h.runtime) },
+                  { "cpu_governor", str(h.cpu_governor) }, { "cpu_epp", str(h.cpu_epp) },
+                  { "cpu_driver", str(h.cpu_driver) }, { "thp_enabled", str(h.thp_enabled) },
+                  { "iommu", str(h.iommu) }, { "container", str(h.container) } };
+    std::vector<const CardFacts*> serving;
+    for (const CardFacts& k : f.cards)
+        if (k.rank >= 0) serving.push_back(&k);
+    std::sort(serving.begin(), serving.end(), [](const CardFacts* a, const CardFacts* b) { return a->rank < b->rank; });
+    json cards = json::array();
+    for (const CardFacts* k : serving) {
+        json link = nullptr;
+        if (!k->chain.empty()) link = link_text(k->chain.back().max_speed, k->chain.back().max_width);
+        cards.push_back({ { "rank", k->rank }, { "name", str(k->name) }, { "gfx", str(k->gfx) },
+                          { "pci_device", str(k->pci_device) }, { "sclk", str(k->sclk) }, { "mclk", str(k->mclk) },
+                          { "power_cap_w", watts(k->power_cap_uw) },
+                          { "power_cap_default_w", watts(k->power_cap_default_uw) },
+                          { "voltage_offset", str(k->vddgfx_offset) },
+                          { "runtime_pm", str(k->runtime_control) }, { "link_max", link } });
+    }
+    c["cards"] = cards;
+    /* The fingerprint before the findings go in: their text carries numbers read under load. */
+    c["fingerprint"] = workload_fingerprint(c);
+    json fs = json::array();
+    for (const Finding& x : findings) {
+        const char* lv = x.level == Finding::Incompatible ? "incompatible" : x.level == Finding::Warn ? "warn" : "note";
+        fs.push_back({ { "level", lv }, { "id", x.id }, { "what", x.what }, { "fix", x.fix } });
+    }
+    c["findings"] = fs;
+    return c;
+}
+
+json conditions_differences(const json& now, const json& base) {
+    json out = json::array();
+    auto flat = [](const json& c) {
+        json k = c;
+        if (k.is_object()) {
+            k.erase("findings");
+            k.erase("fingerprint");
+        }
+        return k.flatten();
+    };
+    const json a = flat(now), b = flat(base);
+    for (auto it = a.begin(); it != a.end(); ++it) {
+        const json other = b.contains(it.key()) ? b[it.key()] : json(nullptr);
+        if (other != it.value()) out.push_back({ { "field", it.key() }, { "now", it.value() }, { "baseline", other } });
+    }
+    for (auto it = b.begin(); it != b.end(); ++it)
+        if (!a.contains(it.key())) out.push_back({ { "field", it.key() }, { "now", nullptr }, { "baseline", it.value() } });
+    return out;
+}
+
+json stability_report(const json& rep, double max_spread_pct) {
+    struct Point { const char* section; const char* key; std::vector<const char*> metrics; };
+    static const std::vector<const char*> kDecode = { "requests.aggregate_tok_s", "counters.ms_per_decode_step" };
+    /* A category's own summary pools different prompts, whose rates differ by what they ask for:
+     * it is judged prompt by prompt (prompts_summary), never as a whole. */
+    static const std::vector<Point> kPoints = {
+        { "concurrency", "streams", kDecode },
+        { "prefill", "requested_tokens", { "requests.ttft_ms.p50", "requests.prefill_tok_s.p50" } },
+    };
+    json unstable = json::array();
+    int64_t judged = 0;
+    auto look = [&](const std::string& point, const json& sum, const char* metric) {
+        if (!sum.is_object() || !sum.contains(metric) || !sum[metric].is_object()) return;
+        const json& m = sum[metric];
+        if (!m.contains("spread_pct") || !m["spread_pct"].is_number()) return;
+        ++judged;
+        const double sp = m["spread_pct"].get<double>();
+        if (sp > max_spread_pct)
+            unstable.push_back({ { "point", point }, { "metric", metric }, { "spread_pct", sp },
+                                 { "median", m["median"] }, { "min", m["min"] }, { "max", m["max"] },
+                                 { "runs", sum.value("runs", json()) } });
+    };
+    if (rep.contains("categories") && rep["categories"].is_array())
+        for (const json& c : rep["categories"])
+            for (const json& p : c.value("prompts_summary", json::array()))
+                for (const char* m : kDecode)
+                    look("categories " + c.value("category", std::string("?")) + " #" + p["prompt"].dump(),
+                         p.value("summary", json()), m);
+    for (const Point& p : kPoints) {
+        if (!rep.contains(p.section) || !rep[p.section].is_array()) continue;
+        for (const json& x : rep[p.section]) {
+            const std::string point = std::string(p.section) + " " +
+                                      (x[p.key].is_string() ? x[p.key].get<std::string>() : x[p.key].dump());
+            for (const char* m : p.metrics) look(point, x.value("summary", json()), m);
+        }
+    }
+    if (rep.contains("interference") && rep["interference"].is_object())
+        look("interference", rep["interference"].value("summary", json()), "arrival_ttft_ms");
+    json j;
+    j["threshold_pct"] = max_spread_pct;
+    j["judged"] = judged;
+    j["unstable"] = unstable;
+    j["verdict"] = judged == 0 ? "not judged" : unstable.empty() ? "stable" : "UNSTABLE";
+    return j;
+}
+
+json thermal_report(const json& rep) {
+    struct Card {
+        std::vector<double> start, end;
+        std::vector<std::string> levels;
+        int64_t runs = 0;
+    };
+    std::map<std::string, Card> cards;
+    auto temp = [](const json& c) -> double {
+        for (const char* k : { "junction_c", "edge_c" })
+            if (c.contains(k) && c[k].is_number()) return c[k].get<double>();
+        return NAN;
+    };
+    auto take = [&](const json& run) {
+        if (!run.is_object() || !run.contains("cards") || !run["cards"].is_object()) return;
+        const json& cs = run["cards"];
+        for (const char* side : { "start", "end" })
+            for (const json& c : cs.value(side, json::array())) {
+                Card& k = cards[c.value("bdf", std::string("?"))];
+                const double t = temp(c);
+                if (std::isfinite(t)) (std::strcmp(side, "start") == 0 ? k.start : k.end).push_back(t);
+                if (c.contains("perf_level") && c["perf_level"].is_string()) {
+                    const std::string l = c["perf_level"].get<std::string>();
+                    if (std::find(k.levels.begin(), k.levels.end(), l) == k.levels.end()) k.levels.push_back(l);
+                }
+                if (std::strcmp(side, "start") == 0) ++k.runs;
+            }
+    };
+    for (const char* sec : { "categories", "concurrency", "prefill" })
+        if (rep.contains(sec) && rep[sec].is_array())
+            for (const json& p : rep[sec])
+                for (const json& r : p.value("runs", json::array())) take(r);
+    if (rep.contains("interference") && rep["interference"].is_object())
+        for (const json& r : rep["interference"].value("runs", json::array())) take(r.value("phase", json()));
+
+    auto range = [](const std::vector<double>& v) -> json {
+        if (v.empty()) return nullptr;
+        const auto mm = std::minmax_element(v.begin(), v.end());
+        return { { "min", round3(*mm.first) }, { "max", round3(*mm.second) } };
+    };
+    json out = json::array(), warnings = json::array();
+    for (const auto& [bdf, k] : cards) {
+        out.push_back({ { "bdf", bdf }, { "runs", k.runs }, { "start_c", range(k.start) }, { "end_c", range(k.end) },
+                        { "perf_levels", k.levels } });
+        if (k.start.size() >= 2) {
+            const auto mm = std::minmax_element(k.start.begin(), k.start.end());
+            if (*mm.second - *mm.first > kMaxStartTempSpreadC) {
+                char b[256];
+                std::snprintf(b, sizeof b,
+                              "card %s started its runs between %.0f and %.0f C: runs began in different thermal "
+                              "states, so their clocks under load may differ",
+                              bdf.c_str(), *mm.first, *mm.second);
+                warnings.push_back(b);
+            }
+        }
+        if (k.levels.size() > 1) {
+            std::string l;
+            for (const auto& x : k.levels) l += (l.empty() ? "" : ", ") + x;
+            warnings.push_back("card " + bdf + " changed its performance level during the report (" + l +
+                               "): the runs were measured under different clock policies");
+        }
+    }
+    return { { "cards", out }, { "warnings", warnings } };
 }
 
 int compare_outputs(const json& now, const json& base, json* out, std::string* why) {
@@ -616,6 +811,12 @@ int compare_outputs(const json& now, const json& base, json* out, std::string* w
                  : !missing.empty()        ? "identical where both ran; points missing"
                                            : "identical";
     j["acceptance_verdict"] = dropped.empty() ? "no drop" : "DROPPED";
+    /* Not part of either verdict: tokens do not depend on the clocks. It says whether the two
+     * reports' timings were taken under the same conditions. */
+    if (now.contains("conditions") && base.contains("conditions"))
+        j["conditions"] = conditions_differences(now["conditions"], base["conditions"]);
+    else
+        j["conditions"] = "not recorded on both sides";
     *out = j;
     return RAD_OK;
 }
@@ -868,6 +1069,10 @@ std::string render_markdown(const json& rep) {
     }
     if (rep.contains("workload")) m += "Workload: " + rep["workload"].value("description", std::string()) + "\n\n";
     if (rep.contains("verdict")) m += "**Verdict: " + rep["verdict"].get<std::string>() + "**\n\n";
+    if (rep.contains("stability") && rep["stability"].is_object())
+        m += "**Run-to-run: " + rep["stability"].value("verdict", std::string()) + "** (headline numbers whose runs "
+             "spread more than " + num(rep["stability"].value("threshold_pct", json())) + "% of their median are "
+             "listed under Reproducibility)\n\n";
     if (rep.contains("warnings") && !rep["warnings"].empty()) {
         m += "**Warnings**\n\n";
         for (const auto& w : rep["warnings"]) m += "- " + w.get<std::string>() + "\n";
@@ -975,6 +1180,60 @@ std::string render_markdown(const json& rep) {
         }
         for (const auto& x : p.value("missing", json::array())) m += "- missing: " + x.get<std::string>() + "\n";
         if (!p.value("missing", json::array()).empty()) m += "\n";
+    }
+    {
+        const bool any = (rep.contains("conditions") && rep["conditions"].is_object()) ||
+                         (rep.contains("stability") && rep["stability"].is_object());
+        if (any) m += "## Reproducibility\n\n";
+        if (rep.contains("stability") && rep["stability"].is_object()) {
+            const json& u = rep["stability"].value("unstable", json::array());
+            if (!u.empty()) {
+                m += "| Point | Number | Spread | Median | Runs |\n|---|---|---|---|---|\n";
+                for (const json& x : u)
+                    m += "| " + x.value("point", std::string()) + " | " + x.value("metric", std::string()) + " | " +
+                         num(x["spread_pct"]) + "% | " + num(x["median"]) + " | " + num(x.value("runs", json())) + " |\n";
+                m += "\n";
+            }
+        }
+        if (rep.contains("conditions") && rep["conditions"].is_object()) {
+            const json& c = rep["conditions"];
+            const json h = c.value("host", json::object());
+            const json e = c.value("engine", json::object());
+            m += "Conditions `" + c.value("fingerprint", std::string()) + "`: radiance " + num(e.value("version", json())) +
+                 ", CPU governor " + num(h.value("cpu_governor", json())) + " (energy preference " +
+                 num(h.value("cpu_epp", json())) + "), kernel " + num(h.value("kernel", json())) + ", runtime " +
+                 num(h.value("runtime", json())) + ".\n\n";
+            const json& cards = c.value("cards", json::array());
+            if (!cards.empty()) {
+                m += "| Rank | Card | sclk | mclk | Power cap (default) | Voltage offset | Runtime PM |\n"
+                     "|---|---|---|---|---|---|---|\n";
+                for (const json& k : cards)
+                    m += "| " + num(k["rank"]) + " | " + num(k["name"]) + " " + num(k["gfx"]) + " | " + num(k["sclk"]) +
+                         " | " + num(k["mclk"]) + " | " + num(k["power_cap_w"], " W") + " (" +
+                         num(k["power_cap_default_w"], " W") + ") | " + num(k["voltage_offset"]) + " | " +
+                         num(k["runtime_pm"]) + " |\n";
+                m += "\n";
+            }
+        }
+        if (rep.contains("thermal") && rep["thermal"].is_object()) {
+            const json& t = rep["thermal"].value("cards", json::array());
+            if (!t.empty()) {
+                m += "| Card | Runs | Start temperature | End temperature | Performance level |\n|---|---|---|---|---|\n";
+                auto rg = [](const json& r) {
+                    return r.is_object() ? num(r["min"]) + "–" + num(r["max"]) + " C" : std::string("–");
+                };
+                for (const json& k : t) {
+                    std::string lv;
+                    for (const json& l : k.value("perf_levels", json::array()))
+                        lv += (lv.empty() ? "" : ", ") + l.get<std::string>();
+                    m += "| " + k.value("bdf", std::string()) + " | " + num(k["runs"]) + " | " + rg(k["start_c"]) + " | " +
+                         rg(k["end_c"]) + " | " + (lv.empty() ? std::string("–") : lv) + " |\n";
+                }
+                m += "\n";
+            }
+        }
+        for (const json& n : rep.value("reproducibility", json::array())) m += "- " + n.get<std::string>() + "\n";
+        if (!rep.value("reproducibility", json::array()).empty()) m += "\n";
     }
     if (rep.contains("not_measured")) {
         m += "## Not measured\n\n";

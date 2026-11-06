@@ -787,6 +787,15 @@ TEST(the_diagnose_mode_measures_itself_and_reproduces_its_tokens) {
     }
     CHECK_EQ(cached, (int64_t)0);
     CHECK_EQ(lost, (int64_t)0);
+    /* What the run was taken under, and whether its runs agree. The verdict itself is not held
+     * here: these are a CI host's timings. */
+    REQUIRE(rep.contains("conditions"));
+    CHECK_EQ(rep["conditions"]["fingerprint"].get<std::string>().size(), (size_t)16);
+    CHECK(rep["conditions"]["cards"].empty());   /* the host backend serves no card */
+    CHECK(rep["stability"].contains("verdict"));
+    CHECK_EQ(cat["prompts_summary"].size(), (size_t)3);
+    CHECK(rep["thermal"]["cards"].empty());
+    CHECK(rep["reproducibility"].is_array());
     /* Names, not values: the report is pasted into issues. */
     for (const json& n : rep["environment"]["variables"])
         CHECK(n.get<std::string>().find('=') == std::string::npos);
@@ -808,6 +817,14 @@ TEST(the_diagnose_mode_measures_itself_and_reproduces_its_tokens) {
     CHECK(md.find("# Diagnosis") == 0);
     CHECK(md.find("**Verdict: valid**") != std::string::npos);
     CHECK(md.find("## Parity") != std::string::npos);
+    CHECK(md.find("## Reproducibility") != std::string::npos);
+    {
+        /* Two runs on one machine, one after the other: the same conditions. */
+        const json rep2 = json::parse(json2, nullptr, false);
+        REQUIRE(rep2.is_object());
+        CHECK(rep2["parity"]["conditions"].is_array());
+        CHECK(rep2["parity"]["conditions"].empty());
+    }
     for (const char* marker : { "MARKER", "SYNTHETIC_SECRET" }) {
         CHECK(json2.find(marker) == std::string::npos);
         CHECK(md.find(marker) == std::string::npos);

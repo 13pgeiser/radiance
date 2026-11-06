@@ -36,6 +36,11 @@
 namespace rad {
 namespace diag {
 
+struct Facts;
+struct RunFacts;
+struct Finding;
+struct CardSample;
+
 using json = nlohmann::ordered_json;
 
 /* ONE ENGINE STEP, as the scheduler commits it. Plain data, fixed size: the scheduler writes one
@@ -112,6 +117,9 @@ struct PhaseInput {
     std::vector<StepRecord>    steps;          /* the steps the phase ran, in order */
     uint64_t                   steps_lost = 0;  /* records the ring overwrote before they were read */
     std::vector<RequestTiming> requests;
+    /* The serving cards' state before and after the run ({"start": [...], "end": [...]}, each
+     * card_samples_json), null when the driver read none. */
+    json                       cards;
 };
 
 /* The phase's section of the report. Every derived number names what it was derived from. */
@@ -134,6 +142,45 @@ json pool_draft_positions(const std::vector<json>& runs);
 json summarize_runs(const std::vector<json>& runs);
 /* The same over the numbers at the given JSON pointers, keyed by the pointer with '/' as '.'. */
 json summarize_paths(const std::vector<json>& runs, const std::vector<std::string>& paths);
+
+/* ------------------------------------------------------------------ reproducibility */
+
+/* A headline number whose runs spread wider than this, as (max - min) / median, makes the point
+ * UNSTABLE in the report's stability section: the runs disagree by more than most changes a
+ * comparison is run to find. */
+constexpr double kMaxSpreadPct = 5.0;
+/* Runs of one report that start this many degrees apart (junction, else edge) began on cards in
+ * different thermal states. */
+constexpr double kMaxStartTempSpreadC = 10.0;
+
+/* The cards' samples as JSON: temperatures in degrees C, power in W, the performance level and the
+ * current DPM levels; an unknown field is null. */
+json card_samples_json(const std::vector<CardSample>& samples);
+
+/* WHAT THE RUN RAN ON, so two reports can be told comparable or not: the engine build, the host
+ * settings that move a step's time (CPU governor and energy preference, kernel, device runtime,
+ * THP, IOMMU mode) and the serving cards (rank >= 0) with their DPM ranges, power cap against its
+ * default, voltage offset, runtime power management and link. No path and no command line: the
+ * report is pasted into issues. `findings` are the startup report's (diag::check) and are listed
+ * with their fix. `fingerprint` hashes everything but the findings, whose text carries load-
+ * dependent numbers. */
+json conditions_report(const Facts& f, const RunFacts& r, const std::vector<Finding>& findings);
+
+/* The fields of two reports' `conditions` that differ, as {"field", "now", "baseline"} with the
+ * field as a JSON pointer; empty when they ran under the same conditions. */
+json conditions_differences(const json& now, const json& base);
+
+/* RUN-TO-RUN AGREEMENT. For each measured point the headline numbers -- aggregate and per-step
+ * decode rate for each category prompt (its `prompts_summary`; the category's own summary pools
+ * prompts that differ by design) and each concurrency point, TTFT and prefill rate for the prefill sweep, the arriving
+ * prompt's TTFT for interference -- whose spread_pct exceeds `max_spread_pct`. `verdict` is
+ * "stable", "UNSTABLE" or "not judged" (no point has two runs). */
+json stability_report(const json& report, double max_spread_pct = kMaxSpreadPct);
+
+/* THE CARDS ACROSS THE MEASURED RUNS: per card the start and end temperatures' range and the
+ * performance levels seen, from each run's `cards`. `warnings` names a start-temperature spread
+ * above kMaxStartTempSpreadC and a performance level that changed during the report. */
+json thermal_report(const json& report);
 
 /* A DECODE STALL: what a prompt arriving into running streams costs them. `from`..`to` is the
  * window from the new request's admission to its first token; the report gives the longest gap
