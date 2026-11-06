@@ -576,7 +576,11 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3r4d_nt_scratch sizes both).
-  if (a->T >= EXL3R4D_T2_MIN && a->raw && !getenv("EXL3I_T2_OFF") && a->y_cols % T2_BN == 0 && K % (16 * T2_KC) == 0) {
+  // T2 picks a workgroup's activation half once per T2_BN columns, so a stacked weight takes it only with its seam on a
+  // block boundary (N/2 % 256; every trunk gate_up has it); otherwise nt_pass, whose seam is per 128 columns (w34: at
+  // N 256 stacked T2 read the gate half for the up rows)
+  if (a->T >= EXL3R4D_T2_MIN && a->raw && !getenv("EXL3I_T2_OFF") && a->y_cols % T2_BN == 0 && K % (16 * T2_KC) == 0 &&
+      (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
     if (hipLaunchKernel((const void*)exl3i_nt_prep_kernel<R::CBV>, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,

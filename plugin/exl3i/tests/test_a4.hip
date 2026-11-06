@@ -407,7 +407,7 @@ static void test_other_rows() {
     int n = 0, bad = 0;
     double wt = 0, wn = 0;
     for (int m : { 2, 8, 16, 24, 32, 40, 48, 64, 128 }) {
-        const int N = 256, K = 256;
+        const int N = m % 16 == 8 ? 512 : 256, K = 256;   // stacked: the seam on T2's 256-column block (N/2 % 256)
         Weight w = make_weight(m, EXL3I_CB_MUL1I4, N, K, m % 16 == 8);
         Dev d;
         Params pf(512, N, K, rate_s(m).c_str(), "mul1i4", "f16");
@@ -431,6 +431,18 @@ static void test_other_rows() {
                 ok &= expect(e.finite && e.rel < 1.5e-3, tag + ": T2 y vs x . W^T rel rms " + std::to_string(e.rel));
             }
             ++n; bad += !ok;
+        }
+        if (m % 16 == 8) {   // stacked with the seam inside T2's block (N 256): nt_pass at 512 rows, right (the guard)
+            Weight ws = make_weight(m, EXL3I_CB_MUL1I4, 256, K, true);
+            Params ps(512, 256, K, rate_s(m).c_str(), "mul1i4", "f16");
+            Dev dss;
+            store_weight(RF, ws, ps, &dss);
+            const Run r{512, RAD_BF16, RAD_F32, 0, false};
+            Xin x;
+            make_x(r, K, &x);
+            Out o = launch(RF, ps, ws, dss, r, x, false);
+            const Cmp e = compare(o.y, RAD_F32, exact_ref(ws, x, 512), 1e-3);
+            ++n; bad += !expect(o.rc == RAD_OK && e.finite && e.rel < 1.5e-3, tag + ": stacked N 256 at 512 rows (T2's seam guard) rel rms " + std::to_string(e.rel));
         }
         {   // nt_pass at 100 rows
             const Run r{100, RAD_F16, RAD_BF16, 0, false};

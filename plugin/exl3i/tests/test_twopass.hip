@@ -393,7 +393,7 @@ static void test_t2_planes() {
     const int rates[] = { 2, 14, 32, 40, 64, 84, 112, 128 };
     for (int cb = 0; cb < 2; ++cb)
         for (int m : rates) {
-            const int N = 256, K = 256, M = 512;
+            const int N = cb == 1 ? 512 : 256, K = 256, M = 512;   // stacked: the seam on T2's 256-column block
             Weight w = make_weight(m, cb, N, K, cb == 1);
             Params pa(M, N, K, rate_s(m).c_str(), exl3i_codebook_name(cb), "f16");
             Dev d;
