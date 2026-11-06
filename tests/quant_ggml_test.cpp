@@ -156,6 +156,53 @@ TEST(the_reader_names_the_planes_the_quantiser_writes) {
     }
 }
 
+/* The core's two IQ2_XXS table copies hold the same bytes libquant's hold. */
+TEST(the_reader_holds_the_iq2_xxs_tables_the_quantiser_holds) {
+    NEED_LIBQUANT();
+    CHECK_EQ(std::memcmp(ggml_planes::kSignsIq2xs, lq::ggml::ksigns_iq2xs, sizeof lq::ggml::ksigns_iq2xs), 0);
+    CHECK_EQ(std::memcmp(ggml_planes::kIq2xxsGrid, lq::ggml::iq2xxs_grid,
+                         sizeof lq::ggml::iq2xxs_grid),
+            0);
+}
+/* The core's split of an IQ2_XXS row's blocks writes the same plane rows libquant's unpack
+ * does, table included: seeded random blocks through both paths, compared byte for byte. */
+TEST(the_reader_splits_iq2_xxs_as_the_quantiser_unpacks_it) {
+    NEED_LIBQUANT();
+    const uint32_t type = 16;  /* GGML_TYPE_IQ2_XXS */
+    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+    REQUIRE(k != nullptr);
+    const int64_t nb = 64, cols = nb * k->block;
+    uint64_t seed = 0x4951325858535F52ull;
+    auto rnd = [&]() {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return seed >> 33;
+    };
+    std::vector<uint8_t> blocks((size_t)(nb * k->block_bytes));
+    for (uint8_t& b : blocks) b = (uint8_t)rnd();
+    RadEncoding enc;
+    REQUIRE(ggml_plane_encoding(type, &enc));
+    const int n = enc.n_planes;
+    std::vector<std::vector<uint8_t>> core(n), lq(n);
+    for (int i = 0; i < n; ++i) {
+        const RadEncPlane& p = enc.plane[i];
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&p, 1, cols, &pr, &pc);
+        size_t bytes = (size_t)rad_enc_row_bytes(p.dtype, pc);
+        if (p.kind == RAD_PLANE_TABLE) bytes = (size_t)rad_enc_plane_bytes(&p, 1, cols);
+        core[i].assign(bytes, 0);
+        lq[i].assign(bytes, 0);
+    }
+    uint8_t* row[RAD_ENC_MAX_PLANES] = { nullptr };
+    for (int i = 0; i < n; ++i) row[i] = lq[i].data();
+    k->unpack(blocks.data(), nb, row);
+    lq::ggml::write_shared(lq::ggml::GGML_TYPE_IQ2_XXS, enc, (void* const*)row);
+    uint8_t* crow[RAD_ENC_MAX_PLANES] = { nullptr };
+    for (int i = 0; i < n; ++i) crow[i] = core[i].data();
+    ggml_plane_row(type, blocks.data(), cols, crow);
+    for (int i = 0; i < n; ++i)
+        CHECK_EQ(std::memcmp(core[i].data(), lq[i].data(), core[i].size()), 0);
+}
+
 TEST(every_type_decodes_within_its_bound) {
     NEED_LIBQUANT();
     const int64_t C = 1024;

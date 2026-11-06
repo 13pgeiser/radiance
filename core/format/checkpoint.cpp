@@ -3122,7 +3122,7 @@ namespace {
  * ggml block types decodable to f32. Their geometry lives in core/text; decoding lives here, where
  * weights are read. Q4_K and Q6_K are the K-quants this HYV3 GGUF adapter needs. */
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7,
-       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_BF16 = 30 };
+       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_IQ2_XXS = 16, GGML_BF16 = 30 };
 
 int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
     auto half = [&](const uint8_t* q) { uint16_t h; std::memcpy(&h, q, 2); return rad_f16_to_f32(h); };
@@ -3214,6 +3214,28 @@ int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
                 }
             }
             return RAD_OK;
+        case GGML_IQ2_XXS: {
+            static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+            for (int64_t b = 0; b < n / 256; ++b, p += 66) {
+                const float d = half(p);
+                const uint8_t* qs = p + 2;
+                for (int ib = 0; ib < 8; ++ib) {
+                    uint32_t a0, a1;
+                    std::memcpy(&a0, qs + 8 * ib, 4);
+                    std::memcpy(&a1, qs + 8 * ib + 4, 4);
+                    const float db = d * (0.5f + (a1 >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g =
+                            (const uint8_t*)(ggml_planes::kIq2xxsGrid + ((a0 >> (8 * l)) & 0xFFu));
+                        const uint8_t s = ggml_planes::kSignsIq2xs[(a1 >> (7 * l)) & 127];
+                        for (int j = 0; j < 8; ++j)
+                            dst[b * 256 + ib * 32 + l * 8 + j] =
+                                db * g[j] * (s & kmask[j] ? -1.f : 1.f);
+                    }
+                }
+            }
+            return RAD_OK;
+        }
         default:
             return RAD_E_UNSUPPORTED;
     }
@@ -3788,16 +3810,30 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
     }
     if (w.ggml_blocks) {
         /* GGUF blocks, split one row at a time into every plane's row: a call pays the whole row
-         * for the one plane it keeps, and rad-convert asks plane by plane. */
+         * for the one plane it keeps, and rad-convert asks plane by plane. A TABLE plane's row
+         * buffer holds the whole table (the split fills it on every call); its rows come out of
+         * it, so a tensor shorter than the table still yields the table in full. */
         int64_t at[RAD_ENC_MAX_PLANES + 1] = { 0 };
         for (int i = 0; i < w.enc.n_planes; ++i) {
             int64_t qr = 0, qc = 0;
             rad_enc_plane_dims(&w.enc.plane[i], 1, w.cols, &qr, &qc);
-            at[i + 1] = at[i] + rad_enc_row_bytes(w.enc.plane[i].dtype, qc);
+            int64_t bytes = rad_enc_row_bytes(w.enc.plane[i].dtype, qc);
+            if (w.enc.plane[i].kind == RAD_PLANE_TABLE)
+                bytes = rad_enc_plane_bytes(&w.enc.plane[i], 1, w.cols);
+            at[i + 1] = at[i] + bytes;
         }
         std::vector<uint8_t> split((size_t)at[w.enc.n_planes]);
         uint8_t* row[RAD_ENC_MAX_PLANES] = { nullptr };
         for (int i = 0; i < w.enc.n_planes; ++i) row[i] = split.data() + at[i];
+        const RadEncPlane& pk = w.enc.plane[k];
+        if (pk.kind == RAD_PLANE_TABLE) {
+            const SrcTensor& p0 = *w.pieces[0];
+            ggml_plane_row(p0.ggml, (const uint8_t*)p0.data, w.cols, row);
+            const int64_t trow = rad_enc_row_bytes(pk.dtype, pk.extent[1]);
+            for (int64_t r = 0; r < nr; ++r)
+                std::memcpy(o + r * trow, row[k] + (r0 + r) * trow, (size_t)trow);
+            return RAD_OK;
+        }
         int64_t base = 0;
         for (const SrcTensor* piece : w.pieces) {
             const int64_t prows = piece->numel() / w.cols, rb = piece->bytes / prows;

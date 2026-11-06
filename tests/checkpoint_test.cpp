@@ -2142,6 +2142,60 @@ std::vector<GKv> llama_kvs(int64_t file_type) {
 
 }  /* namespace */
 
+/* The IQ2_XXS GGUF (Nemotron-3.5-Bolt's 2-bit release ships in this format) imports as the
+ * engine's affine planes, and its decode gives llama.cpp's dequantize_row_iq2_xxs values. */
+TEST(a_gguf_iq2_xxs_tensor_imports_and_decodes_as_llama_cpp) {
+    const std::string dir = fresh_dir();
+    const std::string path = dir + "/m.gguf";
+    /* [2, 512]: two rows of two blocks each; seeded random blocks, finite f16 scales. */
+    const int R = 2, C = 512, nb = R * (C / 256);
+    uint64_t seed = 0x4951325858535F43ull;
+    auto rnd = [&]() {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return seed >> 33;
+    };
+    std::vector<uint8_t> blocks((size_t)nb * 66);
+    for (uint8_t& b : blocks) b = (uint8_t)rnd();
+    for (int b = 0; b < nb; ++b) {
+        const uint16_t d = rad_f32_to_f16(0.5f + 0.125f * (float)b);
+        blocks[b * 66] = (uint8_t)d;
+        blocks[b * 66 + 1] = (uint8_t)(d >> 8);
+    }
+    GTensor t{ "t.iq2_xxs", 16, { 512, 2 }, blocks };
+    write_gguf(path, llama_kvs(1), { t });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("t.iq2_xxs", RAD_MAP_COPY, { "t.iq2_xxs" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "t.iq2_xxs", false, &w, &why), RAD_OK);
+    CHECK(w.imported);
+    CHECK(!w.trivial);
+    CHECK(has(w.why, "iq2_xxs"));
+    CHECK_EQ(w.shape[0], (int64_t)R);
+    CHECK_EQ(w.shape[1], (int64_t)C);
+    CHECK_EQ(w.enc.plane[1].kind, (uint32_t)RAD_PLANE_TABLE);
+    char en[128];
+    rad_enc_format(&w.enc, en, sizeof en);
+    CHECK(has(en, "grid"));
+    std::vector<float> f((size_t)R * C);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, R, f.data(), &why), RAD_OK);
+    std::vector<float> ref(f.size());
+    const lq::ggml::DequantFn dq = lq::ggml::dequant_of(16);
+    REQUIRE(dq != nullptr);
+    dq(blocks.data(), ref.data(), R * C);
+    int bad = 0;
+    for (size_t i = 0; i < f.size(); ++i) bad += f[i] != ref[i];
+    CHECK_EQ(bad, 0);
+    /* A row range inside the second row: the table's requested rows come out of the table. */
+    std::vector<float> one(C);
+    REQUIRE_EQ(ckpt_rows_f32(w, 1, 1, one.data(), &why), RAD_OK);
+    bad = 0;
+    for (int j = 0; j < C; ++j) bad += one[j] != ref[C + j];
+    CHECK_EQ(bad, 0);
+}
+
 /* Integer metadata arrays: up to 1024 values spelled out in full in the metadata (a plugin reads
  * them at declare), and every one readable as a tensor under its key, I64 for 64-bit elements,
  * I32 otherwise. */
