@@ -1,7 +1,8 @@
 # exl3i two-pass prefill (EXL3-V3, design option C)
 
-Branch `qc-exl3-v3-twopass` (from `qc-exl3-v3` 008e8ff). **Runtime:** changes **prefill** compute (the A8 path at
-M ≥ 512 for weights whose `exl3.act.<weight>` is an A8 mode); decode (M < 512) and every f16 weight are unchanged.
+Branch `qc-exl3-v3-twopass` (from `qc-exl3-v3` 008e8ff; merged with the A4 path in `qc-exl3-v3-merged`, A4.md's last
+section). **Runtime:** changes **prefill** compute (the A8 path at M ≥ 512 for weights whose `exl3.act.<weight>` is an
+A8 mode); decode (M < 512) and every f16 weight are unchanged.
 
 ## What runs
 
