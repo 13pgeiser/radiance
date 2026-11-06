@@ -67,10 +67,11 @@ void exl3i_test_frag_src(int64_t rt, int64_t ks, int64_t lane, int64_t t, int64_
 int exl3i_test_frag_consts(void);   /* kSuperK, kTileBytes, kLaneBytes as 64 / 1024 / 32 */
 #endif
 #ifdef EXL3I_HAVE_XREF
-uint16_t xref_codebook(uint32_t state, int i8);
+extern const int xref_n_cb;   /* 2: mul1, mul1i8; 3: + mul1i4 (cb = EXL3I_CB_*) */
+uint16_t xref_codebook(uint32_t state, int cb);
 int xref_perm(int i);
 int xref_frac_mask(int n);
-int xref_decode_tile(const uint32_t* words, int ka, int mask, int i8, uint16_t* states, uint16_t* values);
+int xref_decode_tile(const uint32_t* words, int ka, int mask, int cb, uint16_t* states, uint16_t* values);
 #endif
 
 typedef struct { int m, cb; int64_t N, K; int stacked; uint32_t* rec; uint16_t *suh, *suh1, *svh; } Wt;
@@ -131,21 +132,22 @@ static void test_codebook(void) {
     {
         int xb = 0, m, i, t;
         for (s = 0; s < 65536; ++s)
-            for (i = 0; i < 2; ++i) xb += xref_codebook((uint32_t)s, i) != exl3i_codebook_value((uint32_t)s, i ? EXL3I_CB_MUL1I8 : EXL3I_CB_MUL1);
+            for (i = 0; i < xref_n_cb; ++i) xb += xref_codebook((uint32_t)s, i) != exl3i_codebook_value((uint32_t)s, i);
         for (i = 0; i < 256; ++i) { int r, c; exl3_pos_to_tile(i, &r, &c); xb += xref_perm(i) != r * 16 + c; }
         for (m = 2; m <= 128; m += 2)
             for (t = 0; t < 8; ++t) {
                 uint32_t wd[64];
                 uint16_t a[256], b[256];
-                int cb = t & 1;
+                int cb = t % xref_n_cb;
                 for (i = 0; i < m / 2; ++i) wd[i] = rnd() ^ (rnd() << 16);
                 exl3i_decode_tile(wd, m, cb, a, 0);
                 xref_decode_tile(wd, m / 16, xref_frac_mask(m % 16), cb, 0, b);
                 xb += memcmp(a, b, sizeof a) != 0;
             }
         check(xb == 0, "A: the plugin's oracle = rad-exl3-mix v3/infer/ref/exl3i_ref.c");
-        printf("A codebook: 65536 mul1i8 states on the grid, %d off; oracle vs v3/infer/ref/exl3i_ref.c (values, "
-               "permutation, 64 rates x 8 tiles): %d differ\n", bad, xb);
+        printf("A codebook: 65536 mul1i8 states on the grid, %d off; oracle vs v3/infer/ref/exl3i_ref.c (values in %s, "
+               "permutation, 64 rates x 8 tiles): %d differ\n", bad, xref_n_cb == 3 ? "mul1 / mul1i8 / mul1i4" :
+               "mul1 / mul1i8 (the file has no mul1i4)", xb);
     }
 #else
     printf("A codebook: 65536 mul1i8 states on the grid, %d off; v3/infer/ref/exl3i_ref.c cross-check skipped (build "
