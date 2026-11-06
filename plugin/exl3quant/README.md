@@ -15,6 +15,16 @@ the planes, the stacked gate_up's suh.1, and the decode hook the oracle (and rad
 | `bits`     | K, 1..8. Every imported trellis must be K (its last dimension 16*K). **Absent, K is the source's, per weight** -- the size ladder: one recipe serves every point, each weight at its own K. |
 | `codebook` | `mul1` (default), `mcg`, `3inst`. A projection's codebook is its marker file (`.mul1` / `.mcg` / neither) and must agree. |
 
+## the second quantiser, `exl3i` (EXL3-V3)
+
+`rad_quant_at(1)` imports our quantizer's levels (rad-exl3-mix `quantize/ourq.py`: any rate in 1/8 steps, sub-1
+included) into the `exl3i` encoding (`../exl3import/include/exl3i_encoding.h`), same names as above:
+`blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mul1i4 [rate=2]`. The rate is the trellis' own (`rate=` checks it).
+`codebook` is required -- `mul1`, `mul1i8` (int8-rounded) or `mul1i4` (the i4 ladder's int4 grid): all three leave
+the same `.mul1` marker, so the trellis cannot say. When the level has ourq's `stamp.json`, its last run's
+`args.codebook` must agree (`mul1` = mul1, `i8` = mul1i8, `i4` = mul1i4; any other, e.g. `i8c`, has no exl3i codebook
+and is refused with `RAD_E_DTYPE`).
+
 ## which names
 
 The `qwen35_exl3` architecture's (this tree) container names, mapped to the checkpoint's:
