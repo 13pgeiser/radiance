@@ -27,6 +27,8 @@
     { "tcq", RAD_P_INT, nullptr,                                                               \
       "a trellis of 2^L states down each column over codes=uK, one code a row (gptq)" },         \
     { "tcq_rows", RAD_P_INT, "256", "the rows one tail-biting trellis runs over" },             \
+    { "tcq_beam", RAD_P_INT, "0",                                                              \
+      "M: the search keeps the M cheapest paths a row (a beam) in place of the full Viterbi; 0: full" }, \
     { "tcq_gain", RAD_P_F64, "1", "a trellis block's rms over the table's, its scale's divisor" }, \
     { "tcq_peak", RAD_P_INT, "0",                                                              \
       "1: a trellis block's scale never puts its largest value past the table's" },              \
@@ -38,6 +40,8 @@
     { "tcq_b", RAD_P_INT, "625341585", "tcq_code=mad's addend B" },                             \
     { "tcq_colf", RAD_P_INT, "0",                                                              \
       "1: one scale a row times a factor a 128-column block shared by all rows (block=1x*)" },   \
+    { "tcq_x", RAD_P_INT, "0",                                                                 \
+      "X (1..3): X rows of every four a code one bit wider, k + X/4 bits a code (codes.x)" },  \
     { "tcq_lut", RAD_P_STR, nullptr,                                                           \
       "the trellis's 2^L state values, integers in -127..127 (default: normal quantiles)" },     \
     { "group", RAD_P_INT, nullptr, "one scale per this many columns of a row" },               \

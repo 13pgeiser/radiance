@@ -307,6 +307,25 @@ __global__ __launch_bounds__(kT) void gather2_kernel(
         *(uint4*)(y + (size_t)r * y_ld + c) = src ? *(const uint4*)(src + c) : make_uint4(0, 0, 0, 0);
 }
 
+// gather_cols3: a row's columns from up to three sources, idx[j] the column in their concatenation [a | b | c]
+// (a's width na, b's nb): a linear stored as row slabs, each slab's GEMM writing its own [M, n_s] plane, read back
+// in the weight's row order. 16-bit indexes (a rank's columns < 65536). A block a row; a thread a column at a time
+// (the columns land anywhere in the sources, so no wide load).
+__global__ __launch_bounds__(kT) void gather_cols3_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, const uint16_t* __restrict__ c,
+    const uint16_t* __restrict__ idx, uint16_t* __restrict__ y, int n, int na, int nb, int a_ld, int b_ld,
+    int c_ld, int y_ld) {
+    const int r = blockIdx.x;
+    const uint16_t* const ra = a + (size_t)r * a_ld;
+    const uint16_t* const rb = b ? b + (size_t)r * b_ld : nullptr;
+    const uint16_t* const rc = c ? c + (size_t)r * c_ld : nullptr;
+    uint16_t* const ry = y + (size_t)r * y_ld;
+    for (int j = threadIdx.x; j < n; j += kT) {
+        const int v = idx[j];
+        ry[j] = v < na ? ra[v] : v < na + nb ? rb[v - na] : rc[v - na - nb];
+    }
+}
+
 // The lane copies move 32-bit words: a row is `words` words (64 bf16 latent channels are 32, an
 // f32 mask value is one), so one kernel serves every dtype the lanes hold.
 __global__ __launch_bounds__(kT) void lane_gather_kernel(
@@ -1203,6 +1222,33 @@ extern "C" int r4d_rad_gather_rows2(const RadArgs* a, RadStream s) {
     hipLaunchKernelGGL(gather2_kernel, dim3((unsigned)ry), dim3(kT), 0, (hipStream_t)s,
                        (const uint16_t*)A->data, (const uint16_t*)B->data, (const int*)idx->data,
                        (uint16_t*)y->data, (int)n, (int)ra, (int)rb, (int)al, (int)bl, (int)yl);
+    return st_of(hipGetLastError());
+}
+
+/* gather_cols3: a, b?, c?, idx (int16 [n] read as uint16: the column in [a | b | c]), y [M, n]; the sources'
+ * widths are their own (the slabs'), so only y's is n. */
+extern "C" int r4d_rad_gather_cols3(const RadArgs* a, RadStream s) {
+    const RadTensor *A = r4d_opt(a, 0), *B = r4d_opt(a, 1), *C = r4d_opt(a, 2), *idx = r4d_opt(a, 3),
+                    *y = r4d_opt(a, 4);
+    if (!A || !idx || !y) return R4D_NO(RAD_E_INVAL);
+    if (!is_bf16(A) || !is_bf16(y) || (B && !is_bf16(B)) || (C && !is_bf16(C)) || idx->dtype != RAD_I16)
+        return R4D_NO(RAD_E_DTYPE);
+    const long long n = r4d_geti_or(a, "n", 0);
+    if (n <= 0 || !r4d_contig(idx) || r4d_numel(idx) < n) return R4D_NO(RAD_E_SHAPE);
+    long long ry = 0, yl = 0, ra = 0, al = 0, rb = 0, bl = 0, rc = 0, cl = 0;
+    yl = r4d_rows_pitch(y, n, &ry);
+    al = r4d_rows_pitch(A, A->rank >= 2 ? A->shape[A->rank - 1] : 1, &ra);
+    if (B) bl = r4d_rows_pitch(B, B->rank >= 2 ? B->shape[B->rank - 1] : 1, &rb);
+    if (C) cl = r4d_rows_pitch(C, C->rank >= 2 ? C->shape[C->rank - 1] : 1, &rc);
+    if (yl < 0 || al < 0 || bl < 0 || cl < 0) return R4D_NO(RAD_E_STRIDE);
+    if (ry <= 0 || ra < ry || (B && rb < ry) || (C && rc < ry)) return R4D_NO(RAD_E_SHAPE);
+    const long long na = A->shape[A->rank - 1], nb = B ? B->shape[B->rank - 1] : 0,
+                    nc = C ? C->shape[C->rank - 1] : 0;
+    if (na + nb + nc > 65536) return R4D_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(gather_cols3_kernel, dim3((unsigned)ry), dim3(kT), 0, (hipStream_t)s,
+                       (const uint16_t*)A->data, B ? (const uint16_t*)B->data : nullptr,
+                       C ? (const uint16_t*)C->data : nullptr, (const uint16_t*)idx->data, (uint16_t*)y->data,
+                       (int)n, (int)na, (int)nb, (int)al, (int)bl, (int)cl, (int)yl);
     return st_of(hipGetLastError());
 }
 

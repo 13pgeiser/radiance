@@ -157,7 +157,15 @@ struct Dec {
     static constexpr uint32_t B = F::B;
     static constexpr bool TR = is_trellis(F::KIND), GRID = F::KIND == kGrid;
     static constexpr bool MAD = F::KIND == kTrellisMad;   /* values computed, no table */
-    static constexpr uint32_t LANE_BITS = GRID ? (64u >> F::LV) * B : 64u * B;
+    /* A trellis's quarter steps (X = tcq_x, the lv slot): a column's codes are CB bits, stream
+     * code q (tile row 15 - q, bottom-up) at POS(q), B or B + 1 bits wide (r4d_iqr.h, xtra). */
+    static constexpr uint32_t X = TR ? F::LV : 0u, CB = 16u * B + 4u * X;
+    static constexpr uint32_t pos_of(uint32_t q) {
+        uint32_t p = 0;
+        for (uint32_t i = 0; i < q; ++i) p += B + xtra(X, 15u - i);
+        return p;
+    }
+    static constexpr uint32_t LANE_BITS = GRID ? (64u >> F::LV) * B : TR ? 4u * CB : 64u * B;
     /* A grid lane segment may start mid-dword: read the dword-aligned window covering it. */
     static constexpr bool ALIGNED = LANE_BITS % 32u == 0u;
     static constexpr uint32_t ND = ALIGNED ? LANE_BITS / 32u : (LANE_BITS + 24u + 31u) / 32u;
@@ -205,7 +213,18 @@ struct Dec {
         if constexpr (TR) {
             const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
             const uint8_t* up = c.W + ((size_t)rp * c.nkb + kb) * ub;
-            load_dw<NP>(r.p, up + (size_t)lane * (LANE_BITS / 8u), live);
+            if constexpr (ALIGNED) {
+                load_dw<NP>(r.p, up + (size_t)lane * (LANE_BITS / 8u), live);
+            } else {
+                /* an odd X: the segment starts mid-dword, as a grid's may */
+                const uint32_t off = lane * (LANE_BITS / 8u);
+                uint32_t w[NP];
+                load_dw<NP>(w, up + (off & ~3u), live);
+                const uint32_t sh = (off & 3u) * 8u;
+#pragma unroll
+                for (uint32_t i = 0; i < NP; ++i)
+                    r.p[i] = __builtin_amdgcn_alignbit(i + 1u < NP ? w[i + 1u] : 0u, w[i], sh);
+            }
         } else {
             r.p[0] = 0u;
         }
@@ -219,7 +238,7 @@ struct Dec {
     __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
         static_assert(!UNS || (MAD && F::LRB == 0), "unsigned values: a computed trellis, one scale a row");
         if constexpr (TR) {
-            constexpr uint32_t L = F::L, CB = 16u * B;
+            constexpr uint32_t L = F::L;
             /* All 64 states, then all 64 lookups, then the values: the LDS reads go out together
              * instead of each waiting on the last's use. */
             uint32_t st[64];
@@ -227,7 +246,7 @@ struct Dec {
             for (uint32_t q = 0; q < 16; ++q)
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e) {
-                    const uint32_t pos = e * CB + q * B, own = CB - q * B;
+                    const uint32_t pos = e * CB + pos_of(q), own = CB - pos_of(q);
                     st[q * 4 + e] = L <= own ? field<ND>(r.d, pos, L)
                                              : field<ND>(r.d, pos, own) |
                                                    field<NP>(r.p, e * CB, L - own) << own;
@@ -235,11 +254,10 @@ struct Dec {
             [[maybe_unused]] int32_t t[HALF ? 1 : 64];
             [[maybe_unused]] _Float16 th[HALF ? 64 : 1];
             if constexpr (MAD) {
-                /* bytesum((st * A + B) & 0x3F3F3F3F) - 126: st < 2^16 and A < 2^24, so the
+                /* bytesum((st * A + B) & 0x3F3F3F3F) - 126: st < 2^20 and A < 2^24, so the
                  * 24-bit multiply is the full product mod 2^32 */
                 constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-                const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128) +
-                                                       ((int64_t)1 << F::L));
+                const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
                 const uint32_t A = ab[0], Bc = ab[1];
 #pragma unroll
                 for (uint32_t i = 0; i < 64; ++i) {
@@ -315,16 +333,15 @@ struct Dec {
      * each byte is the value plus 126 times the activation, the sum and the product in one. */
     __device__ static void hashes(const Raw& r, const Ctx& c, uint32_t (&h)[16][4]) {
         static_assert(MAD, "hashes: a computed trellis");
-        constexpr uint32_t L = F::L, CB = 16u * B;
+        constexpr uint32_t L = F::L;
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128) +
-                                               ((int64_t)1 << F::L));
+        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
         const uint32_t A = ab[0], Bc = ab[1];
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q)
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e) {
-                const uint32_t pos = e * CB + q * B, own = CB - q * B;
+                const uint32_t pos = e * CB + pos_of(q), own = CB - pos_of(q);
                 const uint32_t st = L <= own ? field<ND>(r.d, pos, L)
                                              : field<ND>(r.d, pos, own) | field<NP>(r.p, e * CB, L - own) << own;
                 h[15u - q][e] = (__umul24(st, A) + Bc) & 0x3F3F3F3Fu;

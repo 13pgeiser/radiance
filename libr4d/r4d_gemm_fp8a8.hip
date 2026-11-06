@@ -742,13 +742,14 @@ __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __r
     y[i] = f32_to_bf16(acc);
 }
 
-template <bool I8, int RB = 0>
+template <bool I8, int RB = 0, bool AG32 = false, bool WG32 = false, bool TWO = false>
 __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                              uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
                              uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld) {
-    gemm_8a8_prefill_body<I8, RB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{});
+    gemm_8a8_prefill_body<I8, RB, PrefillPlain, false, AG32, WG32, TWO>(A, Sa, W, Sw, C, M, K, N, a_ld,
+                                                                        sa_ld, sw_ld, PrefillPlain{});
 }
 
 // ---- the prefill tile, gated -------------------------------------------------------------------
@@ -1434,7 +1435,7 @@ static int gemm_fp8a8_gated_launch(long a, long ascale, long wq, long ws, long q
 // The same GEMM for prefill row counts: same operands and layouts, the 128x128 prefill tile
 // (gemm_8a8_prefill_kernel). No split-K: the grid is ceil(M/128) x N/128, hundreds of blocks at any
 // prefill shape.
-template <bool I8, int RB = 0>
+template <bool I8, int RB = 0, bool AG32 = false, bool WG32 = false, bool TWO = false>
 static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                           int a_ld, int sa_ld, int w_ld, int sw_ld, long stream);
 
@@ -1476,7 +1477,7 @@ extern "C" int r4d_gemm_i8a8_nt_m16(long a, long ascale, long wq, long ws, long 
                                   scratch, scratch_bytes, (RadStream)(uintptr_t)stream, true);
 }
 
-template <bool I8, int RB>
+template <bool I8, int RB, bool AG32, bool WG32, bool TWO>
 static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                           int a_ld, int sa_ld, int w_ld, int sw_ld, long stream) {
     if (!a || !ascale || !wq || !ws || !c) return -1;
@@ -1487,14 +1488,14 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     if (N % (int)kPBN) return -5;
     // C is written 16 bytes at a time.
     if ((uintptr_t)c & 15u) return -3;
-    if (!a_ld)  a_ld  = K;
+    if (!a_ld)  a_ld  = TWO ? 2 * K : K;
     (void)w_ld;   // the fragment-order plane has no row pitch
     const int nkb = (K + (int)kBlock - 1) / (int)kBlock;
-    if (!sa_ld) sa_ld = nkb;
-    if (!sw_ld) sw_ld = nkb;
+    if (!sa_ld) sa_ld = AG32 ? (TWO ? 8 : 4) * nkb : nkb;
+    if (!sw_ld) sw_ld = WG32 ? 4 * nkb : nkb;
 
     const dim3 grid(((uint32_t)M + kPBM - 1) / kPBM, (uint32_t)N / kPBN, 1);
-    const int rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<I8, RB>), grid,
+    const int rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<I8, RB, AG32, WG32, TWO>), grid,
                             dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
                             (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
                             (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
@@ -1666,6 +1667,7 @@ extern "C" int r4d_rad_gemm_i8a8_m16(const RadArgs* a, RadStream stream) {
     Fp8Ops g;
     int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
     if (rc != RAD_OK) return rc;
+    if (g.ag32) return R4D_NO(RAD_E_UNSUPPORTED);   /* i8a8h32 runs the prefill tile at every M */
     if (g.M > r4d_gemm_fp8a8_nt_m16_max_m()) return R4D_NO(RAD_E_SHAPE);
     if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
     const int e = gemm_fp8a8_nt_m16_emit(
@@ -1681,6 +1683,32 @@ extern "C" int r4d_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {
     int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
     if (rc != RAD_OK) return rc;
     if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    if (g.two) {    /* dtype i8a8h32x2: the hi and lo codes, at a weight scale per 32 or 128 K */
+        const int e = g.wg32
+            ? gemm_8a8_tiled<true, 0, true, true, true>(
+                  r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+                  (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+                  (long)(uintptr_t)s)
+            : gemm_8a8_tiled<true, 0, true, false, true>(
+                  r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+                  (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+                  (long)(uintptr_t)s);
+        return e == 0 ? RAD_OK : RAD_E_SHAPE;
+    }
+    if (g.wg32) {   /* and group 32: the weight's scale per (row, 32 K) too */
+        const int e = gemm_8a8_tiled<true, 0, true, true>(
+            r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+            (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+            (long)(uintptr_t)s);
+        return e == 0 ? RAD_OK : RAD_E_SHAPE;
+    }
+    if (g.ag32) {   /* dtype i8a8h32: the activation's scale per (row, 32 K) */
+        const int e = gemm_8a8_tiled<true, 0, true>(
+            r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+            (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+            (long)(uintptr_t)s);
+        return e == 0 ? RAD_OK : RAD_E_SHAPE;
+    }
     const int e = r4d_gemm_i8a8_tiled(
         r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
         (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,

@@ -7,8 +7,8 @@
  * the columns the card left, and the table. The cases cover the shapes the kernel forms differ by
  * (2^L states, k-bit codes, lanes sharing a group's predecessors, the int8 row-block grid), a
  * short last run, a short last block, no Hessian, values small enough that the squared errors
- * are subnormal, and the computed code (tcq_code); then a weight split over two cards, and three
- * such quantised side by side.
+ * are subnormal, the computed code (tcq_code) and a search weighted by row (tcq_hrow); then a
+ * weight split over two cards, and three such quantised side by side.
  *
  * The unit entry runs with every card hidden and checks that a missing card is refused; the
  * _card entry runs the comparisons.
@@ -58,6 +58,17 @@ const std::string& calib_dir() {
                 const std::string stem = "blk.0.k" + std::to_string(K);
                 write_gram(t.path + "/gram.r0." + stem + ".bin", K, 2048, gram(K, 2048, 300 + K));
             }
+            /* tcq_hrow's row weights for the N = K cases: heavy tailed, a few rows most of it */
+            for (int64_t N : { 256, 512 }) {
+                const std::vector<float> z = draw(N, 40 + N);
+                std::vector<float> h((size_t)N);
+                for (int64_t r = 0; r < N; ++r) h[(size_t)r] = std::exp(2.5f * z[(size_t)r] / 0.0289f);   /* draw() is ~N(0, 0.029) */
+                FILE* f = std::fopen((t.path + "/hrow.r0.blk.0.k" + std::to_string(N) + ".f32").c_str(), "wb");
+                if (f) {
+                    std::fwrite(h.data(), 4, h.size(), f);
+                    std::fclose(f);
+                }
+            }
         }
     } dir;
     return dir.t.path;
@@ -70,6 +81,9 @@ struct Case {
     bool calib, v2;      /* v2: E4M3 under one f32, fwht128, dyn=1 (the IQR recipes' form) */
     float scale = 1.0f;  /* times the weight */
     const char* code = nullptr;   /* tcq_code= (a computed table) */
+    int x = 0;                    /* tcq_x= (X rows of every four a bit wider) */
+    double hrow = 0.0;            /* tcq_hrow= (a search weighted by row; N = K = 256 or 512) */
+    int beam = 0;                 /* tcq_beam= (the M cheapest paths a row) */
 };
 
 Opts opts(const Case& c) {
@@ -85,6 +99,9 @@ Opts opts(const Case& c) {
     }
     if (c.calib) o.s("calib", calib_dir().c_str());
     if (c.code) o.s("tcq_code", c.code);
+    if (c.x) o.i("tcq_x", c.x);
+    if (c.hrow > 0.0) o.f("tcq_hrow", c.hrow);
+    if (c.beam) o.i("tcq_beam", c.beam);
     return o;
 }
 
@@ -150,6 +167,30 @@ TEST(the_card_writes_the_hosts_bytes) {
         { "L16 k4 rb32, the computed code",           16, 4, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L16 k3 rb32, the computed code",           16, 3, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L15 k2, one cost buffer, computed",        15, 2, 0,  256, 256, true,  true,  1.0f, "mad" },
+        { "L16 k8, the 8-bit form, computed",        16, 8, 0,  256, 128, true,  true,  1.0f, "mad" },
+        { "L16 k4 x1 rb32, computed",                 16, 4, 32, 256, 256, true,  true,  1.0f, "mad", 1 },
+        { "L16 k4 x2, computed",                      16, 4, 0,  256, 256, true,  true,  1.0f, "mad", 2 },
+        { "L16 k5 x3 rb32, computed",                 16, 5, 32, 256, 256, true,  true,  1.0f, "mad", 3 },
+        { "L16 k3 x2, one cost buffer, computed",     16, 3, 0,  256, 256, true,  true,  1.0f, "mad", 2 },
+        { "L15 k2 x2, one cost buffer, computed",     15, 2, 0,  256, 256, true,  true,  1.0f, "mad", 2 },
+        { "L16 k7 x1, 8-bit rows, computed",          16, 7, 0,  256, 128, true,  true,  1.0f, "mad", 1 },
+        { "L12 k4 x2, a short last run",              12, 4, 0,  300, 256, true,  true,  1.0f, nullptr, 2 },
+        { "L16 k4 rb32 computed, rows weighted",      16, 4, 32, 256, 256, true,  true,  1.0f, "mad", 0, 1.0 },
+        { "L16 k5 computed, rows weighted ^0.5",      16, 5, 0,  256, 256, true,  true,  1.0f, "mad", 0, 0.5 },
+        { "L14 k4 rb32, rows weighted",               14, 4, 32, 512, 512, true,  true,  1.0f, nullptr, 0, 1.0 },
+        { "L16 k4 x2 rb32 computed, rows weighted",   16, 4, 32, 256, 256, true,  true,  1.0f, "mad", 2, 1.0 },
+        { "L16 k5 x1 computed, rows weighted ^0.5",   16, 5, 0,  512, 512, true,  true,  1.0f, "mad", 1, 0.5 },
+        /* the beam (tcq_beam): narrower than the states, so it prunes; 2^20 states have no full search here */
+        { "L12 k4 beam 64, computed",                 12, 4, 0,  256, 256, true,  true,  1.0f, "mad", 0, 0.0, 64 },
+        { "L16 k5 x3 beam 1024, rows weighted ^0.5",  16, 5, 0,  256, 256, true,  true,  1.0f, "mad", 3, 0.5, 1024 },
+        { "L20 k4 x2 beam 1024",                      20, 4, 0,  256, 128, true,  true,  1.0f, "mad", 2, 0.0, 1024 },
+        { "L20 k6 beam 1024, rows weighted",          20, 6, 0,  256, 256, true,  true,  1.0f, "mad", 0, 1.0, 1024 },
+        { "L20 k5 x1 beam 1024, a short last run",    20, 5, 0,  300, 128, true,  true,  1.0f, "mad", 1, 0.0, 1024 },
+        { "L20 k4 beam 4096",                         20, 4, 0,  256, 128, true,  true,  1.0f, "mad", 0, 0.0, 4096 },
+        /* the wide form (M > 4096): its paths in global memory, a 13-bit slot, u64 history */
+        { "L20 k4 beam 8192, the wide form",          20, 4, 0,  256, 128, true,  true,  1.0f, "mad", 0, 0.0, 8192 },
+        { "L20 k5 x1 beam 6144, a short last run",    20, 5, 0,  300, 128, true,  true,  1.0f, "mad", 1, 0.0, 6144 },
+        { "L20 k3 x2 beam 8192, rows weighted",       20, 3, 0,  256, 256, true,  true,  1.0f, "mad", 2, 1.0, 8192 },
     };
     for (const Case& c : cases) {
         std::vector<float> w = draw(c.N * c.K, 500 + (uint64_t)c.L * 16 + (uint64_t)c.k, 6.0f);

@@ -15,6 +15,8 @@
 #include "rad_plugin.h"
 #include "rad_abi_layout.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -58,9 +60,16 @@ const RadQuantOption kGptqOptions[] = {
     { "act_order", RAD_P_INT, "0",
       "1: quantise the columns by descending input energy, stored in that order with the "
       "permutation as the encoding's transform (a kernel permutes its activation to match)" },
+    { "tcq_order", RAD_P_INT, "0",
+      "a trellis's column order: 1 runs GPTQ over the columns by descending input energy, the codes "
+      "stored in column order (each column is its own trellis, so the reader is unchanged)" },
     { "cd", RAD_P_INT, "0",
       "sweeps of coordinate descent after the loop: every code re-chosen at its conditional "
       "optimum against the same damped Hessian, the other columns held (lq_gptq.h)" },
+    { "tcq_hrow", RAD_P_F64, "0",
+      "P > 0 (a trellis): the search weights each row's squared error by (h_r / its run's mean h)^P, "
+      "h_r from calib's hrow.r0.<stem>.f32 (one f32 a row: the loss's output weight, e.g. the KL's "
+      "output Gram's diagonal); the codes' format is unchanged (Grid::tcq_sw)" },
     { "dyn", RAD_P_INT, "0",
       "1: each 128-column group's scale chosen when the loop reaches it, from the values earlier "
       "columns' error has moved it to (one scale level, groups of 128)" },
@@ -124,6 +133,33 @@ int gptq_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
 
 int64_t whole_weight(const RadParam*, int, const RadQuantWeight*) { return 0; }
 
+/* tcq_hrow's factors: sqrt((h_r / mean h over the run of `run` rows holding r)^p), h from
+ * dir/hrow.r0.<stem>.f32 (N f32). A run with no weight at all keeps every factor 1. */
+int gptq_hrow(const char* dir, const char* name, int64_t N, int64_t run, double p,
+              std::vector<float>* sw) {
+    if (!dir || !*dir || !name || N <= 0 || run <= 0) return RAD_E_INVAL;
+    const std::string path = std::string(dir) + "/hrow.r0." + calib_stem(name) + ".f32";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return RAD_E_INVAL;
+    std::vector<float> h((size_t)N);
+    const bool ok = std::fread(h.data(), 4, h.size(), f) == h.size() && std::fgetc(f) == EOF;
+    std::fclose(f);
+    if (!ok) return RAD_E_INVAL;
+    sw->assign((size_t)N, 1.0f);
+    for (int64_t r0 = 0; r0 < N; r0 += run) {
+        const int64_t r1 = std::min(N, r0 + run);
+        double m = 0.0;
+        for (int64_t r = r0; r < r1; ++r) m += std::max(0.0, (double)h[(size_t)r]);
+        m /= (double)(r1 - r0);
+        if (!(m > 0.0)) continue;
+        for (int64_t r = r0; r < r1; ++r)
+            (*sw)[(size_t)r] = (float)std::sqrt(std::pow(std::max(0.0, (double)h[(size_t)r]) / m, p));
+    }
+    std::fprintf(stderr, "libquant: '%s' searches its trellis weighted by %s^%g\n", name,
+                 path.c_str(), p);
+    return RAD_OK;
+}
+
 /* gptq's one scheme the core does not decode: a trellis grid's. */
 int gptq_decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
                 int64_t row0, int64_t rows, float* out) {
@@ -144,17 +180,26 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     const char* dir = rad_param_gets(o, n_o, "calib", nullptr);
     const double damp = rad_param_getf(o, n_o, "damp", 0.01);
     const bool act = rad_param_geti(o, n_o, "act_order", 0) != 0;
+    /* A trellis's columns are independent codes, so GPTQ may take them in any order while they stay
+     * stored in column order: the order is the quantiser's alone. */
+    const bool tord = g.tcq_L && rad_param_geti(o, n_o, "tcq_order", 0) != 0;
     std::vector<int32_t> perm;
     std::vector<float> imp_p;
     const float* imp = w->importance;
-    if (act) {
-        perm = gptq_act_order(dir, w->name, K, g.fwht);
+    auto permute = [&](float* m, bool inverse) {
         std::vector<float> row((size_t)K);
         for (int64_t r = 0; r < N; ++r) {
-            float* wr = src + r * K;
-            for (int64_t j = 0; j < K; ++j) row[(size_t)j] = wr[perm[(size_t)j]];
+            float* wr = m + r * K;
+            for (int64_t j = 0; j < K; ++j) {
+                if (inverse) row[(size_t)perm[(size_t)j]] = wr[j];
+                else row[(size_t)j] = wr[perm[(size_t)j]];
+            }
             std::memcpy(wr, row.data(), (size_t)K * sizeof(float));
         }
+    };
+    if (act || tord) {
+        perm = gptq_act_order(dir, w->name, K, g.fwht);
+        permute(src, false);
         if (imp) {
             imp_p.resize((size_t)K);
             for (int64_t j = 0; j < K; ++j) imp_p[(size_t)j] = imp[perm[(size_t)j]];
@@ -170,8 +215,17 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     if (dyn && !gptq_dynamic_ok(g, sc))
         return refuse(w, "dyn=1 chooses a 128-column group's scale as GPTQ reaches it, which needs "
                          "one scale level per row and 128 columns");
+    if (tord && (dyn || sc.bc < K || g.lv2 || g.tcq_rb || g.tcq_colf))
+        return refuse(w, "tcq_order=1 runs the columns out of order, so it takes one static scale a "
+                         "row (block=1x*, no dyn, scale2, row blocks or tcq_colf)");
 
-    const Gram uf = gptq_factor(dir, w->name, K, g.fwht, damp, act ? perm.data() : nullptr);
+    const double hp = rad_param_getf(o, n_o, "tcq_hrow", 0.0);
+    if (hp > 0.0) {
+        if (!g.tcq_L) return refuse(w, "tcq_hrow= weights a trellis's search; this grid has none");
+        const int st_h = gptq_hrow(dir, w->name, N, g.tcq_rows, hp, &g.tcq_sw);
+        if (st_h != RAD_OK) return refuse(w, "tcq_hrow= needs calib's hrow.r0.<stem>.f32, one f32 a row");
+    }
+    const Gram uf = gptq_factor(dir, w->name, K, g.fwht, damp, act || tord ? perm.data() : nullptr);
     const float* u = uf ? uf->data() : nullptr;
 
     std::vector<int32_t> codes((size_t)(N * K));
@@ -186,18 +240,45 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
             return st;
         }
     }
+    if (tord) {                                      /* back to column order: the values, and the codes */
+        permute(src, true);
+        if (!x0.empty()) permute(x0.data(), true);
+        std::vector<int32_t> row((size_t)K);
+        for (int64_t r = 0; r < N; ++r) {
+            int32_t* cr = codes.data() + r * K;
+            for (int64_t j = 0; j < K; ++j) row[(size_t)perm[(size_t)j]] = cr[j];
+            std::memcpy(cr, row.data(), (size_t)K * sizeof(int32_t));
+        }
+    }
     grid_store_scales(g, sc, p);
     if (!x0.empty()) {
         const Gram h = calib_gram(dir, w->name, K, g.fwht, "gptq cd");
         if (h) gptq_refine(g, x0.data(), src, codes.data(), sc, N, K, h->data(), damp, cd);
     }
     const int64_t V = g.vq.empty() ? 1 : g.vdim;            /* one code a vector */
+    /* tcq_x: the codes plane takes each code's low k bits, codes.x each four rows' top bits */
+    const int32_t lowm = g.tcq_x ? (1 << g.tcq_k) - 1 : -1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (N * K > (1 << 20))
 #endif
     for (int64_t r = 0; r < N; ++r) {
         uint8_t* cr = p.codes + r * p.codes_row;
-        for (int64_t c = 0; c < K; c += V) grid_store_code(g, cr, c / V, codes[(size_t)(r * K + c)]);
+        for (int64_t c = 0; c < K; c += V) grid_store_code(g, cr, c / V, codes[(size_t)(r * K + c)] & lowm);
+    }
+    if (g.tcq_x) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (N * K > (1 << 20))
+#endif
+        for (int64_t r4 = 0; r4 < N / 4; ++r4) {
+            uint8_t* xr = p.xcodes + r4 * p.x_row;
+            for (int64_t c = 0; c < K; ++c) {
+                int v = 0;
+                for (int64_t r = 4 * r4; r < 4 * r4 + 4; ++r)
+                    if (tcq_extra_of(g.tcq_x, r))
+                        v |= ((codes[(size_t)(r * K + c)] >> g.tcq_k) & 1) << tcq_xslot_of(g.tcq_x, r);
+                rad_store_code(xr, g.tcq_xdt(), c, v);
+            }
+        }
     }
     if (act) {
         const int tp = grid_encoding(g).n_planes;      /* t.perm follows the grid's planes */

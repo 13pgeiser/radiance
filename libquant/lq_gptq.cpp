@@ -388,7 +388,8 @@ void gptq_quantise_tcq(const Grid& g, float* w, int32_t* codes, Scales& scales, 
                 for (int64_t r = 0; r < n; ++r) x[(size_t)r] = w[(size_t)((n0 + r) * K + i)];
                 gptq_tcq_col_scales(g, scales, n0, n, i, s.data(), rt.data());
                 grid_tcq_run(g, x.data(), s.data(), n, cs.data(), dq.data(), work,
-                             g.tcq_rb ? rt.data() : nullptr);
+                             g.tcq_rb ? rt.data() : nullptr,
+                             g.tcq_sw.empty() ? nullptr : g.tcq_sw.data() + n0);
                 for (int64_t r = 0; r < n; ++r) {
                     float* wr = w + (size_t)((n0 + r) * K);
                     codes[(size_t)((n0 + r) * K + i)] = cs[(size_t)r];

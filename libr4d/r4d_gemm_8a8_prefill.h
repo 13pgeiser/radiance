@@ -94,20 +94,32 @@ struct PrefillPlain {
 /* ROWF (RB 32): the weight's scale is one f32 a row times one f32 a 128-K block for all rows (an
  * IQR weight under kRowF32): the block's factor `Cf[kb]` is the fold's wave-uniform scale, as RB
  * 32's, and each row's `Rs[n]` scales its outputs at the store. */
-template <bool I8, int RB, class Pre, bool ROWF = false>
+/* AG32 (dtype i8a8h32): the activation's scale is one per (row, 32 K), four a 128-column block. Each
+ * 32-column group's int32 sums fold into `out` as its two k steps end -- inside the staged tile, the
+ * weight's scale for the block read before its tiles as without AG32 -- from a zero accumulator, so
+ * the tcq_rb bias (RB) is not used: one conversion a fold, four folds a block. */
+/* WG32 (with AG32, int8, RB 0): the int8 weight's scale per (row, 32 K) too, the tile-major plane
+ * [N/16][K/32][16]; each 32-column group folds with its own weight scales, four uint4 a tile a block. */
+/* TWO (with AG32, dtype i8a8h32x2): the activation is two code planes side by side, [M][2K] (the hi
+ * codes, then the residual's at a 254th of the scale) with [M][2 K/32] scales: the K loop runs over 2K
+ * activation columns and the weight's index wraps to 0 at K, so both halves fold into the one f32
+ * accumulator before the one bf16 store. */
+template <bool I8, int RB, class Pre, bool ROWF = false, bool AG32 = false, bool WG32 = false,
+          bool TWO = false>
 __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa, const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
     uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr) {
     static_assert(!ROWF || RB == 32, "a row's scale and a block's factor fold as RB 32's one scale");
+    static_assert(!TWO || AG32, "the two-pass activation is the 32-column fold's");
     constexpr uint32_t P = lds_pitch<kPFK>();
     static_assert(kPBM * 2u == kPWaves * kWave, "two threads stage an activation row");
     // Double-buffered: one barrier a staged tile, which publishes it.
     __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPBM * P];
     static_assert(sizeof(s_a) == kPrefillLds, "the staging LDS a begin hook may borrow");
     // The activation scales of the current and the next 128-column block, one per block row.
-    __shared__ float s_as[2][kPBM];
+    __shared__ float s_as[2][kPBM * (AG32 ? 4u : 1u)];
 
     const uint32_t tid = threadIdx.x, lane = tid % kWave;
     // Uniform per wave, and through readfirstlane known so, so what derives from it stays scalar.
@@ -130,6 +142,8 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     }
     const uint32_t m0 = bm * kPBM, n0 = bn * kPBN;
     const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
+    // The activation's blocks and columns: the weight's, twice over with TWO.
+    const uint32_t nka = TWO ? 2u * nkb : nkb, KA = TWO ? 2u * K : K;
     pre.begin(bm, bn, &s_a[0][0]);
 
     // Staging: two threads a row, 32 bytes each. Rows past M re-read row M-1, and every load is
@@ -168,23 +182,48 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 #pragma unroll
     for (uint32_t i = 0; i < kPTW; ++i)
         w0[i] = stage8_load(wsrc + (size_t)i * ksuper * kTileBytes, true);
-    s_as[0][tid % kPBM] = ssrc[0];
-    float scn = ssrc[min(1u, nkb - 1u)];
+    float scn[AG32 ? 4u : 1u];
+    if constexpr (AG32) {
+#pragma unroll
+        for (uint32_t u = 0; u < 4u; ++u) {
+            s_as[0][(tid % kPBM) * 4u + u] = ssrc[u];
+            scn[u] = ssrc[min(1u, nka - 1u) * 4u + u];
+        }
+    } else {
+        s_as[0][tid % kPBM] = ssrc[0];
+        scn[0] = ssrc[min(1u, nkb - 1u)];
+    }
 
     /* One staged K tile, the first or second half of scale block `kb`: publish the activation
      * tile (and in the second half the next block's scales), issue the next tile's loads, then four
      * k steps from `cur`. The first k step of a block starts from a zero accumulator, so `raw` needs
      * no clearing after the fold. */
-    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW], float ws,
+                    const uint4* w8p, const float* wbp) {
         stage8_store<kPFK>(s_a[half], sr, sc, pa);
-        if (half == 1u) s_as[(kb + 1u) % 2u][tid % kPBM] = scn;
+        if (half == 1u) {
+            if constexpr (AG32) {
+#pragma unroll
+                for (uint32_t u = 0; u < 4u; ++u) s_as[(kb + 1u) % 2u][(tid % kPBM) * 4u + u] = scn[u];
+            } else {
+                s_as[(kb + 1u) % 2u][tid % kPBM] = scn[0];
+            }
+        }
         lds_barrier();
-        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, K - kPFK);
+        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, KA - kPFK);
+        const uint32_t cw = TWO && c1 >= K ? c1 - K : c1;   // the weight's column: the lo half rereads it
         pa = stage8_load(asrc + c1, true);
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i)
-            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / kSuperK) * kTileBytes, true);
-        if (half == 1u) scn = ssrc[min(kb + 2u, nkb - 1u)];
+            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + cw / kSuperK) * kTileBytes, true);
+        if (half == 1u) {
+            if constexpr (AG32) {
+#pragma unroll
+                for (uint32_t u = 0; u < 4u; ++u) scn[u] = ssrc[min(kb + 2u, nka - 1u) * 4u + u];
+            } else {
+                scn[0] = ssrc[min(kb + 2u, nkb - 1u)];
+            }
+        }
 #pragma unroll
         for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
             i2v bf[kPTA];
@@ -196,36 +235,74 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 #pragma unroll
                 for (uint32_t j = 0; j < kPTA; ++j)
                     raw[i][j] = mma8<I8>(af, bf[j],
-                                         (half == 0u && ks == 0u) ? rb_first<RB>() : raw[i][j]);
+                                         AG32 ? (ks % 2u == 0u ? acc_zero() : raw[i][j])
+                                              : (half == 0u && ks == 0u) ? rb_first<RB>() : raw[i][j]);
+            }
+            if constexpr (AG32) {
+                if (ks % 2u == 1u) {   /* a 32-column group's two k steps are done: fold it */
+                    const uint32_t g = half * 2u + ks / 2u;
+#pragma unroll
+                    for (uint32_t j = 0; j < kPTA; ++j) {
+                        const float as = s_as[kb % 2u][(arow + j * 16u + frag_c(lane)) * 4u + g];
+#pragma unroll
+                        for (uint32_t i = 0; i < kPTW; ++i) {
+                            float sf[8];
+                            if constexpr (I8 && !RB && !ROWF) {
+                                const uint4 wq = w8p[WG32 ? i * 4u + g : i];
+                                const uint32_t d[4] = { wq.x, wq.y, wq.z, wq.w };
+#pragma unroll
+                                for (uint32_t t = 0; t < 8; ++t)
+                                    sf[t] = as * bscale((uint16_t)(d[t / 2] >> (16 * (t % 2))));
+                            } else {
+                                const float w1 = RB == 8 ? wbp[i] : ws;
+#pragma unroll
+                                for (uint32_t t = 0; t < 8; ++t) sf[t] = w1 * as;
+                            }
+#pragma unroll
+                            for (uint32_t t = 0; t < 8; ++t)
+                                out[i][j][t] = __builtin_fmaf(acc_val<I8>(raw[i][j][t]), sf[t], out[i][j][t]);
+                        }
+                    }
+                }
             }
         }
     };
 
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
+    for (uint32_t kb = 0; kb < nka; ++kb) {
+        const uint32_t kw = TWO && kb >= nkb ? kb - nkb : kb;   // the weight's block (TWO's lo half: again)
         // The weight's scales for this block, read ahead of the two tiles that hide them: one bf16
         // for the block's 128 rows, or with I8 one per row, a lane's eight rows of a tile adjacent
         // in the tile-major [N/16][K/128][16] plane.
         float ws = 0.0f;
-        uint4 w8[I8 && !RB ? kPTW : 1u];
+        static_assert(!WG32 || (AG32 && I8 && !RB && !ROWF), "WG32: the int8 tile at AG32");
+        uint4 w8[I8 && !RB ? kPTW * (WG32 ? 4u : 1u) : 1u];
         float wb[RB == 8 ? kPTW : 1u];
         if constexpr (ROWF) {
-            ws = Cf[kb];
+            ws = Cf[kw];
         } else if constexpr (RB == 32) {
             /* the wave's 32 rows hold one value: the first's, a wave-uniform load */
-            ws = bscale(Sw[((size_t)wt0 * nkb + kb) * 16u]);
+            ws = bscale(Sw[((size_t)wt0 * nkb + kw) * 16u]);
         } else if constexpr (RB == 8) {
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i)
-                wb[i] = bscale(Sw[((size_t)(wt0 + i) * nkb + kb) * 16u + (lane >> 4) * 8u]);
+                wb[i] = bscale(Sw[((size_t)(wt0 + i) * nkb + kw) * 16u + (lane >> 4) * 8u]);
+        } else if constexpr (I8 && WG32) {
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+                for (uint32_t u = 0; u < 4u; ++u)
+                    w8[i * 4u + u] = *(const uint4*)(Sw + ((size_t)(wt0 + i) * nkb * 4u + kw * 4u + u) * 16u +
+                                                     (lane >> 4) * 8u);
         } else if constexpr (I8) {
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i)
-                w8[i] = *(const uint4*)(Sw + ((size_t)(wt0 + i) * nkb + kb) * 16u + (lane >> 4) * 8u);
+                w8[i] = *(const uint4*)(Sw + ((size_t)(wt0 + i) * nkb + kw) * 16u + (lane >> 4) * 8u);
         } else {
-            ws = bscale(Sw[(size_t)(n0 / kBlock) * sw_ld + kb]);
+            ws = bscale(Sw[(size_t)(n0 / kBlock) * sw_ld + kw]);
         }
-        tile(kb, 0u, w0, w1);
-        tile(kb, 1u, w1, w0);
+        tile(kb, 0u, w0, w1, ws, w8, wb);
+        tile(kb, 1u, w1, w0, ws, w8, wb);
+        if constexpr (AG32) continue;   /* folded in the tiles */
         if constexpr (RB != 0) {
             if (kb % kRbFlush == 0u && kb) {   // the last kRbFlush blocks' bias, before this fold
 #pragma unroll
@@ -282,7 +359,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             const uint32_t n = n0 + (ww * kPTW + i) * 16u + acc_row(lane, 0);
             if (m < M) {
                 f8v v = out[i][j];
-                if constexpr (RB != 0)
+                if constexpr (RB != 0 && !AG32)
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
                         v[t] = __builtin_fmaf(-kRbBiasF, corr[RB == 8 ? i : 0][j], v[t]);

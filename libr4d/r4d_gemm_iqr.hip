@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 /* The i8a8 narrow tile's grid and split rules and its finisher counters (r4d_gemm_fp8a8.hip): a
  * split here sums each output as the int8 tile's does. */
@@ -499,7 +500,7 @@ struct IqrPre {
     }
 };
 
-template <class F, int RB>
+template <class F, int RB, bool AG32 = false, bool TWO = false>
 __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
@@ -508,11 +509,12 @@ void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const floa
     if constexpr (F::SC == kRowF32) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint8_t* const sb = pre.c.S;
-        gemm_8a8_prefill_body<true, 32, IqrPre<F>, true>(
+        gemm_8a8_prefill_body<true, 32, IqrPre<F>, true, AG32, false, TWO>(
             A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre, (const float*)sb,
             (const float*)(sb + cf_off(f, N, K)));
     } else {
-        gemm_8a8_prefill_body<true, RB>(A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre);
+        gemm_8a8_prefill_body<true, RB, IqrPre<F>, false, AG32, false, TWO>(A, Sa, W, Sw, C, M, K, N, a_ld,
+                                                                           sa_ld, sw_ld, pre);
     }
 }
 
@@ -524,6 +526,8 @@ struct Operands {
     const RadTensor *a, *as, *b, *bs, *y;
     long long M, N, K, nkb, a_ld, sa_ld;
     uint32_t word;
+    bool ag32;     /* dtype i8a8h32: the activation's scale per (row, 32 K) */
+    bool two;      /* dtype i8a8h32x2: and its hi and lo codes, [M][2K] and [M][2 K/32] */
 };
 
 int operands(const RadArgs* a, Operands* g) {
@@ -546,8 +550,15 @@ int operands(const RadArgs* a, Operands* g) {
     g->K = g->b->shape[1];
     if (g->b->shape[0] != g->N || g->N % 16 || g->K % kFK) return R4D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
-    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K) return R4D_NO(RAD_E_SHAPE);
-    if (g->as->shape[0] != g->M || g->as->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
+    {
+        const char* dt = r4d_gets(a, "dtype");
+        g->two = dt && std::strcmp(dt, "i8a8h32x2") == 0;
+        g->ag32 = g->two || (dt && std::strcmp(dt, "i8a8h32") == 0);
+    }
+    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K * (g->two ? 2 : 1))
+        return R4D_NO(RAD_E_SHAPE);
+    if (g->as->shape[0] != g->M || g->as->shape[1] != (g->ag32 ? (g->two ? 8 : 4) * g->nkb : g->nkb))
+        return R4D_NO(RAD_E_SHAPE);
     g->a_ld = r4d_row_pitch(g->a);
     g->sa_ld = r4d_row_pitch(g->as);
     if (g->a_ld < 0 || g->sa_ld < 0 || r4d_row_pitch(g->y) != g->N) return R4D_NO(RAD_E_STRIDE);
@@ -685,7 +696,36 @@ int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadS
                   (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, \
                   ws, (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N,          \
                   (uint32_t)g.a_ld, (uint32_t)g.sa_ld, (uint32_t)g.nkb)
-    if (f.lrb >= 5) R4D_IQR_PF(32);
+    if (g.ag32) {
+        /* i8a8h32: built for the row-scaled forms (kRowF32, the trunk's) and a bf16 scale a (row, 128) */
+        if constexpr (F::SC == kRowF32) {
+            rc = g.two ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true, true>), grid, dim3(kPWaves * kWave), 0,
+                          pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
+                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
+                          (uint32_t)g.nkb)
+               : R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true>), grid, dim3(kPWaves * kWave), 0,
+                          pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
+                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
+                          (uint32_t)g.nkb);
+        } else if constexpr (F::SC == kBf16 && F::LRB == 0) {
+            /* a bf16 scale a (row, 128) (the head-fed projections): the int8 grid's fold, each row's own
+             * scale a block with the activation's per 32 columns, as an int8 weight's */
+            rc = g.two ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true, true>), grid, dim3(kPWaves * kWave), 0,
+                          pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
+                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
+                          (uint32_t)g.nkb)
+               : R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true>), grid, dim3(kPWaves * kWave), 0,
+                          pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
+                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
+                          (uint32_t)g.nkb);
+        } else {
+            return R4D_NO(RAD_E_UNSUPPORTED);
+        }
+    } else if (f.lrb >= 5) R4D_IQR_PF(32);
     else if (f.lrb >= 3) R4D_IQR_PF(8);
     else R4D_IQR_PF(0);
 #undef R4D_IQR_PF
@@ -712,6 +752,7 @@ extern "C" int r4d_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) {
     Operands g;
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
+    if (g.ag32) return R4D_NO(RAD_E_UNSUPPORTED);   /* i8a8h32 runs the prefill tile at every M */
     if (g.M > 64) return R4D_NO(RAD_E_SHAPE);
     const uint32_t kw = kernel_word(g.word);
     const int sn = (int)r4d_geti_or(a, "split_n", 0);

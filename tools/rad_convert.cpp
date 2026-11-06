@@ -379,7 +379,7 @@ void usage() {
         "                       change or a new weight is an expert. <file>.pre-append keeps the\n"
         "                       old header and length\n"
         "      --gpus LIST      the cards (HIP device numbers, comma separated) the quantisers\n"
-        "                       may run on, and large weights then run two at a time. A\n"
+        "                       may run on, and large weights then run three a card at a time. A\n"
         "                       quantiser writes the same bytes on a card as on the host; with\n"
         "                       no quantiser plugin that has a device path, refused\n"
         "      --plan-only      declare, plan every weight's encoding, print the plan, and stop\n"
@@ -1503,9 +1503,10 @@ int main(int argc, char** argv) {
         }
     }
     {
-        /* With the quantisers on cards (--gpus), large weights run two at a time, so one's host
-         * work (its rows read, its Hessian factored, its error measured) overlaps the other's on
-         * the card. Each runs on a thread of its own, whose OpenMP regions get a full team. */
+        /* With the quantisers on cards (--gpus), large weights run three a card at a time: a weight of
+         * few runs fills only part of a card, and one's host work (its rows read, its Hessian
+         * factored, its error measured) overlaps the others' on the cards. Each runs on a thread of
+         * its own, whose OpenMP regions get a full team. */
         std::atomic<size_t> next{0};
         auto worker = [&] {
             for (size_t i; failed.load() == RAD_OK && (i = next.fetch_add(1)) < large.size();) {
@@ -1519,9 +1520,13 @@ int main(int argc, char** argv) {
         if (gpus.empty()) {
             worker();
         } else {
-            std::thread side(worker);
+            const char* wenv = std::getenv("RAD_CARD_WORKERS");      /* large-weight workers a card (default 3) */
+            const size_t per = wenv && std::atoi(wenv) > 0 ? (size_t)std::atoi(wenv) : 3;
+            const size_t nw = std::max<size_t>(1, std::min<size_t>(large.size(), per * gpus.size()));
+            std::vector<std::thread> side;
+            for (size_t t = 1; t < nw; ++t) side.emplace_back(worker);
             worker();
-            side.join();
+            for (std::thread& t : side) t.join();
         }
     }
     if (failed.load() != RAD_OK) { w.abort(); return 1; }

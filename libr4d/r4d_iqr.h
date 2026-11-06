@@ -77,7 +77,7 @@ constexpr uint32_t kWordMask = 0x0FFFFFFFu;
 struct Form {
     uint32_t kind = 0;    /* Kind */
     uint32_t bits = 0;    /* B: code bits */
-    uint32_t lv = 0;      /* Grid: log2 V */
+    uint32_t lv = 0;      /* Grid: log2 V; Trellis: X, the rows of every four a bit wider (tcq_x) */
     uint32_t L = 0;       /* Trellis: state bits */
     uint32_t lrb = 0;     /* Trellis: log2 rows a scale (tcq_rb), 0 for one a row */
     uint32_t scale = 0;   /* Scale */
@@ -107,9 +107,17 @@ inline bool is_scale_dtype(uint32_t dt) { return (dt & ~kWordMask) == R4D_DT_IQR
 /* A trellis kind: the codes' stream, the run and the continuation into the unit above. */
 R4D_IQR_HD constexpr bool is_trellis(uint32_t kind) { return kind == kTrellis || kind == kTrellisMad; }
 
+/* A trellis's quarter steps (libquant's tcq_x = X, the form's lv): X rows of every four take a code
+ * of B + 1 bits, spread evenly -- row r's extra bit is xtra(X, r), and a column's 16 codes in a
+ * unit hold 16 B + 4 X bits. The rows' widths depend on r mod 4 alone, which a 16-row tile keeps. */
+R4D_IQR_HD constexpr uint32_t xtra(uint32_t X, uint32_t r) {
+    return ((r & 3u) + 1u) * X / 4u - (r & 3u) * X / 4u;
+}
+R4D_IQR_HD constexpr uint32_t col_bits(const Form& f) { return 16u * f.bits + 4u * f.lv; }
+
 /* Bits of one lane's segment of a unit. */
 R4D_IQR_HD constexpr uint32_t lane_bits(const Form& f) {
-    return f.kind == kGrid ? (64u >> f.lv) * f.bits : 64u * f.bits;
+    return f.kind == kGrid ? (64u >> f.lv) * f.bits : is_trellis(f.kind) ? 4u * col_bits(f) : 64u * f.bits;
 }
 R4D_IQR_HD constexpr int64_t unit_bytes(const Form& f) { return 4 * (int64_t)lane_bits(f); }
 R4D_IQR_HD constexpr int64_t codes_bytes(const Form& f, int64_t N, int64_t K) {
@@ -124,7 +132,7 @@ R4D_IQR_HD constexpr int64_t aux_bytes(const Form& f, int64_t N, int64_t K) {
     return f.kind == kTable ? 256
          : f.kind == kGrid ? ((int64_t)1 << f.bits) << f.lv
          : f.kind == kTrellis ? (int64_t)1 << f.L
-         : f.kind == kTrellisMad ? ((int64_t)1 << f.L) + 8
+         : f.kind == kTrellisMad ? 8          /* A and B: the values are computed, no table */
          : f.kind == kZero ? N * (K / 128)
          : 0;
 }
@@ -186,7 +194,39 @@ R4D_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 2, 0, 16, 0, kRowF32) X(kTrellisMad, 3, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 4, 0, 16, 0, kRowF32) X(kTrellisMad, 5, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 6, 0, 16, 0, kRowF32) X(kTrellisMad, 7, 0, 16, 0, kRowF32)                     \
-    X(kTrellisMad, 2, 0, 15, 0, kRowF32)
+    X(kTrellisMad, 8, 0, 16, 0, kRowF32)                                                          \
+    X(kTrellisMad, 2, 0, 15, 0, kRowF32)                                                          \
+    /* its quarter steps (tcq_x = X in the lv slot): 2.5, 3.25 .. 6.75, 7.5 bits */               \
+    X(kTrellisMad, 2, 2, 15, 0, kRowF32)                                                          \
+    X(kTrellisMad, 3, 1, 16, 0, kRowF32) X(kTrellisMad, 3, 2, 16, 0, kRowF32)                     \
+    X(kTrellisMad, 3, 3, 16, 0, kRowF32)                                                          \
+    X(kTrellisMad, 4, 1, 16, 0, kRowF32) X(kTrellisMad, 4, 2, 16, 0, kRowF32)                     \
+    X(kTrellisMad, 4, 3, 16, 0, kRowF32)                                                          \
+    X(kTrellisMad, 5, 1, 16, 0, kRowF32) X(kTrellisMad, 5, 2, 16, 0, kRowF32)                     \
+    X(kTrellisMad, 5, 3, 16, 0, kRowF32)                                                          \
+    X(kTrellisMad, 6, 1, 16, 0, kRowF32) X(kTrellisMad, 6, 2, 16, 0, kRowF32)                     \
+    X(kTrellisMad, 6, 3, 16, 0, kRowF32)                                                          \
+    X(kTrellisMad, 7, 2, 16, 0, kRowF32)                                                          \
+    /* the computed 2^20-state trellis (libquant's tcq_beam search), its whole and quarter steps */ \
+    X(kTrellisMad, 3, 2, 20, 0, kRowF32)                                                          \
+    X(kTrellisMad, 4, 0, 20, 0, kRowF32) X(kTrellisMad, 4, 1, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 4, 2, 20, 0, kRowF32) X(kTrellisMad, 4, 3, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 5, 0, 20, 0, kRowF32) X(kTrellisMad, 5, 1, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 5, 2, 20, 0, kRowF32) X(kTrellisMad, 5, 3, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 6, 0, 20, 0, kRowF32) X(kTrellisMad, 6, 1, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 6, 2, 20, 0, kRowF32) X(kTrellisMad, 6, 3, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 7, 0, 20, 0, kRowF32)                                                          \
+    /* the computed trellis under a bf16 scale a (row, 128), as libquant's group=128 scale=bf16   \
+     * (dyn=1: the head-fed projections): the fold reads it in place, as the tables' own */       \
+    X(kTrellisMad, 4, 0, 16, 0, kBf16) X(kTrellisMad, 5, 0, 16, 0, kBf16)                         \
+    X(kTrellisMad, 6, 0, 16, 0, kBf16) X(kTrellisMad, 7, 0, 16, 0, kBf16)                         \
+    X(kTrellisMad, 4, 0, 20, 0, kBf16) X(kTrellisMad, 4, 1, 20, 0, kBf16)                         \
+    X(kTrellisMad, 4, 2, 20, 0, kBf16) X(kTrellisMad, 4, 3, 20, 0, kBf16)                         \
+    X(kTrellisMad, 5, 0, 20, 0, kBf16) X(kTrellisMad, 5, 1, 20, 0, kBf16)                         \
+    X(kTrellisMad, 5, 2, 20, 0, kBf16) X(kTrellisMad, 5, 3, 20, 0, kBf16)                         \
+    X(kTrellisMad, 6, 0, 20, 0, kBf16) X(kTrellisMad, 6, 1, 20, 0, kBf16)                         \
+    X(kTrellisMad, 6, 2, 20, 0, kBf16) X(kTrellisMad, 6, 3, 20, 0, kBf16)                         \
+    X(kTrellisMad, 7, 0, 20, 0, kBf16)
 
 /* The form word without its run, which the kernels take as an argument. */
 R4D_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
