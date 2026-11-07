@@ -264,15 +264,16 @@ int main(int argc, char** argv) {
         {"wmma h256 gqa2 ahead w20 picture 90 of 300 fp8", 256, 2, 2, true, false, false, true, 20, {90}, {300}, -1, 0, 0, 0, 1, true},
         /* LiLiCorr's drafter (attn_paged_sink): 32 query heads over 2 KV heads at h128 (16 over 1 at
          * TP 2), a block of 8 non-causal rows past the context, a 1024-token window; one sequence
-         * and a batch, unsplit and split, a bf16 and an fp8 cache */
+         * and a batch, unsplit and split, a bf16 and an fp8 cache, and a prefill-shaped launch
+         * that takes the WMMA kernel (with and without fp8 descales) */
         {"sink h128 gqa16 kvh2 block8 w1024", 128, 16, 2, false, false, false, false, 1024, {8}, {1500},
          -1, 0, 0, 0, -1, false, true},
         {"sink h128 gqa16 kvh1 block8 x3 split", 128, 16, 1, false, false, true, false, 1024, {8, 8, 8},
          {900, 40, 2100}, -1, 262144, s128, 0, -1, false, true},
         {"sink h128 gqa16 kvh2 fp8+descale split", 128, 16, 2, true, false, false, true, 1024, {8}, {1300},
          -1, 262144, s128, 0, -1, false, true},
-        {"sink h128 gqa16 prefill-shaped stays scalar", 128, 16, 1, false, false, false, false, 1024, {96},
-         {400}, -1, 0, 0, 0, 0, false, true},
+        {"sink h128 gqa16 prefill-shaped takes WMMA", 128, 16, 1, false, false, false, false, 1024, {96},
+         {400}, -1, 0, 0, 0, 1, false, true},
         {"sink h128 gqa16 missing-block", 128, 16, 1, false, false, false, false, 1024, {8}, {70}, 1,
          0, 0, 0, -1, false, true},
         /* and at TP 4, 8 query heads over the rank's replicated KV head */
@@ -282,8 +283,10 @@ int main(int argc, char** argv) {
          {900, 40, 2100}, -1, 262144, s128, 0, -1, false, true},
         {"sink h128 gqa8 kvh1 fp8+descale split", 128, 8, 1, true, false, false, true, 1024, {8}, {1300},
          -1, 262144, s128, 0, -1, false, true},
-        {"sink h128 gqa8 prefill-shaped stays scalar", 128, 8, 1, false, false, false, false, 1024, {96},
-         {400}, -1, 0, 0, 0, 0, false, true},
+        {"sink h128 gqa8 prefill-shaped takes WMMA", 128, 8, 1, false, false, false, false, 1024, {96},
+         {400}, -1, 0, 0, 0, 1, false, true},
+        {"sink h128 gqa8 prefill-shaped WMMA fp8+descale", 128, 8, 1, true, false, false, true, 1024,
+         {96}, {400}, -1, 0, 0, 0, 1, false, true},
         /* and what must stay scalar: a verify batch, many sequences, a few rows each */
         {"scalar: 8 x verify16, ragged", 512, 4, 1, false, true, true, false, 0, {16, 16, 16, 16, 16, 16, 16, 16},
          {40, 50, 60, 70, 80, 90, 100, 110}, -1, 262144, s512, 0, 0},
