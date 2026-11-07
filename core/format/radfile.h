@@ -68,8 +68,11 @@ public:
 
     /* Drop the blob from the page cache and this process's page tables, so a container larger
      * than RAM does not leave the cache full of pages nothing will read. Only the blob: the tables
-     * are small and read constantly. Advisory; the kernel may decline. */
-    void drop_blob_cache() const;
+     * are small and read constantly. `keep` (file offset, bytes) is left alone: the mapped tier,
+     * read through the mounting for the engine's life, whose cached pages a restart would
+     * otherwise throw away -- every gather from it then starts cold. Advisory; the kernel may
+     * decline either way. */
+    void drop_blob_cache(const std::vector<std::pair<int64_t, int64_t>>& keep = {}) const;
 
     /* Drop one range of the blob behind a single forward cursor. A buffered front-to-back read of
      * a container larger than RAM otherwise builds reclaim pressure that slows the read itself.
@@ -167,6 +170,21 @@ private:
     std::vector<ExpertGroup>                      groups_;
     std::unordered_map<std::string_view, int64_t> by_name_;
 };
+
+/* The blob range [*off, *off + *len) a pointer covers, when it lies wholly inside the container
+ * [base, base + size): what a load records for the mapped tier. False when the address is not in
+ * the blob -- a copy in RAM (--ngram-placement ram), or a table read from its own file
+ * (disk=DIR) -- in which case keeping it would name bytes that belong to something else. */
+bool rad_blob_range(const uint8_t* base, int64_t size, const void* p, int64_t n,
+                    int64_t* off, int64_t* len);
+
+/* The ranges of [tables, size) a page-cache drop must free when `keep` stays: the complement of
+ * the keep ranges as (offset, bytes), the same convention `keep` uses. Page-rounded the way the
+ * drop needs it -- a gap's start rounds up and its end down, so a page holding kept bytes is never
+ * dropped. Unsorted, overlapping and out-of-range input is merged and clamped; a keep list covering
+ * the whole blob gives no ranges. */
+std::vector<std::pair<int64_t, int64_t>> rad_keep_complement(
+    int64_t tables, int64_t size, std::vector<std::pair<int64_t, int64_t>> keep);
 
 /* ================================================================== writer */
 /* Streaming writer: the blob is never held in RAM (a checkpoint may be 100 GB). The tables

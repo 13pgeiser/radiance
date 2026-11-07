@@ -820,6 +820,12 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
+    /* --mapped-keep-cached on|off: leave the pages of the mapped tier (an n-gram table read from
+     * the container for the engine's life) in the page cache when the load drops the container's
+     * pages (RadFile::drop_blob_cache); off drops them too, as before. Those pages are gathered
+     * from every step, and a first long prefill after a restart otherwise faults them all back
+     * from disk. */
+    bool  mapped_keep_cached = true;
     /* Smallest all-reduce message, in KiB, that the lossy wire compresses; smaller ones are sent
      * exact. Compression pays only when the transfer is bandwidth-bound: a decode step's handful
      * of residual rows costs more to rotate than it saves, while a prefill chunk is far larger.

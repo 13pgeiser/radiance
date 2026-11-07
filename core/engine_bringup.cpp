@@ -2643,7 +2643,8 @@ private:
  * card. */
 static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                            const std::vector<int>& devices, RelayoutPool* pool,
-                           int64_t* read_out) {
+                           int64_t* read_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& keep_cached) {
     *read_out = 0;
     if (runs.empty()) return RAD_OK;
 
@@ -2875,9 +2876,18 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         return RAD_OK;
     }();
 
-    /* Release the page cache of weights never read from the file again, leaving it to the mapped
-     * tier (e.g. a mapped n-gram table, read from its mapping for the process lifetime). */
-    file->drop_blob_cache();
+    /* Release the page cache of weights never read from the file again, but not the mapped tier's:
+     * an n-gram table is read through the mapping for the engine's life, so dropping its pages here
+     * makes every gather from it start cold -- on a 103 GiB table that is gigabytes re-faulted from
+     * disk on the first long prefill after a restart. `keep_cached` is empty with
+     * --mapped-keep-cached off, which drops the blob whole as before. */
+    if (!keep_cached.empty()) {
+        int64_t kept = 0;
+        for (const auto& r : keep_cached) kept += r.second;
+        RAD_INFO("load: the mapped tier's %s stays page-cached (--mapped-keep-cached off drops it)",
+                 humanb(kept).c_str());
+    }
+    file->drop_blob_cache(keep_cached);
     /* Drain before freeing: a sweep that failed part-way may have copies outstanding. */
     for (int b = 0; b < kWin; ++b) pool->drain(b);
     for (int b = 0; b < kWin; ++b) if (buf[b]) rad_dev_free(buf[b], RAD_MEM_HOST_PINNED);
@@ -2940,6 +2950,9 @@ int Engine::load_weights() {
     int64_t total = 0, n_loaded = 0, n_missing = 0;
     /* Counted apart from `n_loaded`: mapped weights are published in place, not loaded. */
     int64_t n_mapped = 0, mapped_bytes = 0;
+    /* The mapped tier's ranges inside the container: left page-cached by the sweep's drop
+     * (--mapped-keep-cached, on by default). */
+    std::vector<std::pair<int64_t, int64_t>> keep_ranges;
 
     /* Two phases. The walk decides which rank wants which bytes, where they land, and what is
      * refused, without touching the disk; sweep_container then reads the container once in file
@@ -3131,6 +3144,14 @@ int Engine::load_weights() {
                  * too large to be resident, so the default 128 KiB readahead would read 32 pages
                  * for a row of a few hundred bytes. MADV_RANDOM is per range, so the rest of the
                  * container keeps sequential readahead. The effect shows only with a cold cache. */
+                /* The container's own bytes are what the drop can keep: a copy in RAM
+                 * (--ngram-placement ram) or a table read from its own file (disk=DIR) is not the
+                 * blob, and naming it here would keep pages that belong to something else. */
+                if (cfg_.mapped_keep_cached) {
+                    int64_t off = 0, len = 0;
+                    if (rad_blob_range(file_->base(), file_->size(), w.host_ptr, n, &off, &len))
+                        keep_ranges.emplace_back(off, len);
+                }
                 posix_madvise(w.ptr, (size_t)n, POSIX_MADV_RANDOM);
                 r->mover.publish_mapped((rad_weight)i, w.ptr);
                 ++n_mapped;
@@ -3284,7 +3305,9 @@ int Engine::load_weights() {
     const auto rt0 = std::chrono::steady_clock::now();
     int sw_st = RAD_OK;
     if (file_) {
-        sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes);
+        std::sort(keep_ranges.begin(), keep_ranges.end());
+        keep_ranges.erase(std::unique(keep_ranges.begin(), keep_ranges.end()), keep_ranges.end());
+        sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes, keep_ranges);
     } else {
         /* Every weight to the workers in declaration order, as the budget allows. */
         for (size_t k = 0; k < staged.size() && !pool.failed(); ++k) {

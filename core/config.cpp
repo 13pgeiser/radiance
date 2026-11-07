@@ -128,6 +128,11 @@ static const Flag g_flags[] = {
     "                                    pinned copy a file in DIR (a tmpfs) mapped shared, so\n"
     "                                    two engines on separate cards hold one table: the\n"
     "                                    first fills it, the last to exit deletes it" },
+    { "--mapped-keep-cached", "MODE",   "on (default) | off: whether the load's page-cache drop\n"
+    "                                    leaves the mapped tier's pages (an n-gram table read from\n"
+    "                                    the container for the engine's life) resident. off drops\n"
+    "                                    them as earlier versions did, so every gather from the\n"
+    "                                    table starts cold after a restart" },
     { "--weights-disk-tier",  nullptr,  "read weights that fit neither VRAM nor the host pool from the\n"
     "                                    container on disk (O_DIRECT) -- the file tier, units on\n"
     "                                    Tier::SSD; a routed expert is read a layer at\n"
@@ -700,6 +705,15 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->tower_placement = p;
+        }
+        else if (S("--mapped-keep-cached")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "on"))  c->mapped_keep_cached = true;
+            else if (!std::strcmp(v, "off")) c->mapped_keep_cached = false;
+            else {
+                RAD_ERR("--mapped-keep-cached takes on or off, not '%s'", v);
+                return RAD_E_INVAL;
+            }
         }
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
@@ -1388,6 +1402,7 @@ const ShowRow kShow[] = {
           const std::string& dir = c.ngram_share_dir.empty() ? c.ngram_disk_dir : c.ngram_share_dir;
           return dir.empty() ? v : v + "=" + dir; } },
     { "--vision-tower-placement", [](const Config& c) { return std::string(table_placement_name(c.tower_placement)); } },
+    { "--mapped-keep-cached", [](const Config& c) { return onoff(c.mapped_keep_cached); } },
     { "--weights-disk-tier",  [](const Config& c) { return onoff(c.weights_disk_tier); } },
     { "--prefix-cache-mib",   [](const Config& c) {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },

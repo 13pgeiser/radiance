@@ -539,7 +539,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
-        { "--draft-coupling", { "on" } },
+        { "--draft-coupling", { "on" } }, { "--mapped-keep-cached", { "off" } },
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--allow-host", { "box" } },
@@ -1595,6 +1595,28 @@ TEST(rope_scaling_takes_yarn_with_a_factor_above_one_or_none) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK(d.rope_scaling.empty());
+}
+
+/* The mapped tier's page-cache drop: on unless asked off, and a typo is a refusal rather than a
+ * silent fall back to the default -- a deployment that meant "off" and got "on" keeps gigabytes of
+ * a table resident, and one that meant "on" and got "off" pays for it on every gather. */
+TEST(mapped_keep_cached_is_on_unless_asked_off) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK(c.mapped_keep_cached);
+    CHECK_EQ(parse({ "--mapped-keep-cached", "on" }, &c), RAD_OK);
+    CHECK(c.mapped_keep_cached);
+    CHECK_EQ(parse({ "--mapped-keep-cached", "off" }, &c), RAD_OK);
+    CHECK(!c.mapped_keep_cached);
+}
+
+TEST(mapped_keep_cached_refuses_anything_but_on_or_off) {
+    for (const char* bad : { "", "1", "true", "yes", "Off", "offf" }) {
+        Config c;
+        CHECK(parse({ "--mapped-keep-cached", bad }, &c) < 0);
+    }
+    Config c;
+    CHECK(parse({ "--mapped-keep-cached" }, &c) < 0);        /* missing its argument */
 }
 
 RAD_TEST_MAIN()
