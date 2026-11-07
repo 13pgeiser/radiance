@@ -193,6 +193,31 @@ int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int6
             add((uint32_t)RAD_BF16, {M, N});                /* y */
             add((uint32_t)RAD_F32,  {K / group, (M + 15) / 16 * 16});  /* a_sum, group-major */
             skip_opd();                                      /* b_ref */
+        } else if (q && (std::strcmp(q, "w5a16") == 0 || std::strcmp(q, "w4a16_asym") == 0)) {
+            /* ParoQuant's asymmetric int5 / int4 grids (libr4d/r4d_gemm_w5a16_nt_m64.hip): a nibble
+             * plane of N*K/2 bytes in w4's fragment order, then (int5 only) a fifth-bit plane of
+             * N*K/8, and one dword per row and 128 of K holding the f16 scale and the f16
+             * -(1024 + zero) -- extents owned by libr4d/r4d_layout.cpp's w5_enc_layout. A
+             * partitioned weight (pb1/pb2, the fused gate|up) reads one activation copy a part,
+             * side by side: A is [M, parts * K] and `K` stays the per-part width (mx_parts). The
+             * served activation is bf16 (givens_rotate's output), narrowed in the kernel. The
+             * integer draw keeps the dwords under 2^12, so scales are small finite f16 and the
+             * zero half is +0: finite outputs, which is all timing and the cross-check need. */
+            if (N <= 0 || K <= 0 || group != 128 || (K % 128) || (N % 16))
+                return RAD_E_UNSUPPORTED;
+            const int64_t pb1 = gi("pb1", 0), pb2 = gi("pb2", 0);
+            const int64_t e1 = pb1 > 0 && pb1 < N ? pb1 : N;
+            int64_t e2 = pb2 > 0 && pb2 < N ? pb2 : N;
+            if (e2 < e1) e2 = e1;
+            const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
+            const bool five = std::strcmp(q, "w5a16") == 0;
+            add((uint32_t)RAD_BF16, {M, parts * K});                        /* a       */
+            skip_opd();                                                      /* a_scale */
+            add((uint32_t)RAD_U8,   {N, five ? K * 5 / 8 : K / 2});          /* b       */
+            add((uint32_t)RAD_U32,  {N, K / group});                         /* b_scale */
+            add((uint32_t)RAD_BF16, {M, N});                                 /* y       */
+            skip_opd();                                                      /* a_sum   */
+            skip_opd();                                                      /* b_ref   */
         } else {
             const bool a8  = q && std::strcmp(q, "fp8a8")  == 0;
             const bool a16 = q && std::strcmp(q, "fp8a16") == 0;
