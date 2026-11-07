@@ -5859,7 +5859,10 @@ static const RadTunable tArLane[] = {
  * entry point compiles 2, 4, 8 and 16. `rc`, the candidates a chunk keeps, is bounded by pt1*32
  * and derived. */
 static const int64_t kTopkNch[] = { 0, 1024, 2048, 4096 };
-static const int64_t kTopkPt1[] = { 2, 4, 8, 16 };
+/* PT1 below 8 cannot place one eight-column vector load in full, so it loses candidates on real
+ * (smooth) logits while matching on the tuner's random draws (r4d_rowtopk_bf16.hip's header);
+ * only the exact depths are offered to the tuner. */
+static const int64_t kTopkPt1[] = { 8, 16 };
 static const RadTunable tTopk[] = {
   { "nch", kTopkNch, NELEM(kTopkNch), 0, "requested chunk width in columns. 0 = derive from R and N at issue" },
   { "pt1", kTopkPt1, NELEM(kTopkPt1), 8, "stage-1 partial depth in waves" },

@@ -270,6 +270,17 @@ double max_rel_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b
         const int64_t n = rad_numel(sh[k].shape);
         const int64_t bytes = rad_dtype_bytes(sh[k].dtype, n);
         if (bytes <= 0 || at + (size_t)bytes > a.size()) break;
+        /* An integer output (a top-k's columns, a selection's ids) is a choice, not a rounding:
+         * one different index is a different answer, however close the values beside it are, so
+         * it must match the defaults bit for bit. A relative error over it would pass a top-k
+         * that drops a true candidate whenever the substitute's logit is near. */
+        const uint32_t dt = sh[k].dtype;
+        if (dt == RAD_I32 || dt == RAD_U32 || dt == RAD_I16 || dt == RAD_U16 || dt == RAD_I8 ||
+            dt == RAD_U8 || dt == RAD_I64) {
+            if (std::memcmp(a.data() + at, b.data() + at, (size_t)bytes) != 0) return 1.0;
+            at += (size_t)bytes;
+            continue;
+        }
         std::vector<float> fa, fb;
         rad_widen(a.data() + at, sh[k].dtype, n, &fa);
         rad_widen(b.data() + at, sh[k].dtype, n, &fb);
