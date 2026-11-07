@@ -694,6 +694,87 @@ TEST(hyv3_bf16_selects_block_fp8_and_mxfp4_expert_formats) {
     }
 }
 
+TEST(hyv3_bf16_serves_int8_experts_and_feeds_the_shared_down) {
+    /* The routed experts are i8*bf16[1x128] and the trunk is int8: the block must take the
+     * input's int8 pair, ask for moe_gemm_q at i8a8, keep one scale per (row, 128 of K), and
+     * feed a plain int8 shared down projection from the gated quantizer. */
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadBuilder b;
+    b.encs = {
+        { "attn_q.weight", w8 }, { "attn_k.weight", w8 },
+        { "attn_v.weight", w8 }, { "attn_output.weight", w8 },
+        { "ffn_gate_up.weight", w8 }, { "ffn_down.weight", w8 },
+        { "ffn_gate_up_exps", w8 }, { "ffn_down_exps", w8 },
+        { "ffn_gate_up_shexp.weight", w8 }, { "ffn_down_shexp.weight", w8 },
+        { "output.weight", w8 },
+    };
+    RadBuildCtx ctx = build_ctx(0, 2);
+    ctx.max_tok = 4096;
+    REQUIRE_EQ(hyv3_bf16::declare(&b, &meta, &ctx), RAD_OK);
+    const auto& moe = hyv3_bf16::models[0].layers[1].moe;
+    CHECK_EQ(moe.c.expert_i8, 1);
+    CHECK_EQ(moe.c.expert_bf16, 0);
+    CHECK(moe.w.h.q8_fed);
+    CHECK(moe.w.eff.q8_fed);
+    CHECK(moe.w.sff.q8_fed);
+    int i8_ops = 0;
+    for (const RecOp& op : b.ops) {
+        if (op.op != "moe_gemm_q") continue;
+        const RecParam* dt = param(&op, "dtype");
+        if (dt && dt->sval == "i8a8") ++i8_ops;
+    }
+    CHECK(i8_ops >= 2);
+    const RecWeight* gu_s = find_w(b, "blk.1.ffn_gate_up_exps.0.scale");
+    const RecWeight* dn_s = find_w(b, "blk.1.ffn_down_exps.0.scale");
+    REQUIRE(gu_s && dn_s);
+    CHECK_EQ(gu_s->d.shape[0], hyv3_bf16_fixture::expert_gate[0] + hyv3_bf16_fixture::expert_up[0]);
+    CHECK_EQ(gu_s->d.shape[1], hyv3_bf16_fixture::expert_gate[1] / 128);
+    CHECK_EQ(dn_s->d.shape[0], hyv3_bf16_fixture::expert_down[0]);
+    CHECK_EQ(dn_s->d.shape[1], hyv3_bf16_fixture::expert_down[1] / 128);
+    RadBatch batch = decode_batch();
+    RadCtx run{}; run.b = &b; run.batch = &batch;
+    hyv3_bf16::step(&run, &batch);
+    CHECK(lint_step(b, {&run}).empty());
+}
+
+TEST(moe_refuses_int8_experts_without_the_int8_pair) {
+    using namespace rad::arch;
+    /* Declare the i8-expert layer once (it has a q8/s8 pair), then hand the block a wire with
+     * that pair cleared. The block must refuse before it maps the experts, not feed them a plane
+     * no producer writes. */
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    const RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadBuilder b;
+    b.encs = {
+        { "attn_q.weight", w8 }, { "attn_k.weight", w8 },
+        { "attn_v.weight", w8 }, { "attn_output.weight", w8 },
+        { "ffn_gate_up.weight", w8 }, { "ffn_down.weight", w8 },
+        { "ffn_gate_up_exps", w8 }, { "ffn_down_exps", w8 },
+        { "ffn_gate_up_shexp.weight", w8 }, { "ffn_down_shexp.weight", w8 },
+        { "output.weight", w8 },
+    };
+    RadBuildCtx ctx = build_ctx(0, 2);
+    ctx.max_tok = 4096;
+    REQUIRE_EQ(hyv3_bf16::declare(&b, &meta, &ctx), RAD_OK);
+    const auto& model = hyv3_bf16::models[0];
+    const auto& moe = model.layers[1].moe;
+    REQUIRE_EQ(moe.c.expert_i8, 1);
+    MoeFP8::Wire w = moe.w;
+    w.h.q8 = w.h.s8 = 0;
+    MoeFP8::Src src{};
+    src.cfg = moe.c;
+    src.cfg.shared_fp32_combine = 0;   /* reach the pair check, not the combine check */
+    src.norm = "model.layers.1.post_attention_layernorm.weight";
+    RadBuilder b2;
+    Names nm = model.nm;
+    MoeFP8 bad;
+    CHECK_EQ(bad.declare(&b2, nm, model.g, 1, w, src, true, false, kArNone, false),
+             RAD_E_INVAL);
+}
+
 TEST(hyv3_folds_residual_adds_into_the_next_norm_but_materializes_the_final_output) {
     RadModelMeta meta = hyv3_fp8_test_meta();
     meta.quant = "";
@@ -2585,7 +2666,7 @@ TEST(mxfp4_expert_declarations_preserve_tp4_and_tp8_scale_geometry_and_movement_
     using namespace rad::arch;
     const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     REQUIRE(rad_enc_valid(&mx));
-    CHECK_EQ(MoeFP8::format_of(mx), 8);
+    CHECK_EQ(rad::arch::MoeFP8::format_of(mx), 8);
     for (int world : { 4, 8 })
         for (bool glm : { false, true })
             for (int rank = 0; rank < world; ++rank) {
@@ -12830,4 +12911,15 @@ TEST(krea2_rebalance_scales_each_tap_and_is_off_without_the_option) {
                 CHECK_EQ(tap, 12);
             }
         }
+}
+
+TEST(moe_reads_int8_experts) {
+    /* i8 codes with one bf16 scale per (row, 128 of K) are format 10; another grid or scale
+     * type is refused by name rather than served with the wrong fold. */
+    const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    CHECK_EQ(rad::arch::MoeFP8::format_of(i8), 10);
+    const RadEncoding group64 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 64);
+    CHECK_EQ(rad::arch::MoeFP8::format_of(group64), (int)RAD_E_DTYPE);
+    const RadEncoding f32scale = rad_enc_affine(RAD_I8, RAD_F32, 1, 128);
+    CHECK_EQ(rad::arch::MoeFP8::format_of(f32scale), (int)RAD_E_DTYPE);
 }

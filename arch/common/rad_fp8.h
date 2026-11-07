@@ -392,7 +392,12 @@ struct NormQuantFP8 {
     void step(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
     /* The op this step runs: the fused form for the step's wire if declared, else the plain op. */
     rad_op pick(int64_t T) const {
-        if (op_arn && ar_wire_is_exact(gm, T)) return op_arn;
+        /* The exact form also covers a plain int8 junction, which has no 6-bit form: the
+         * predecessor's ar_taken() says the fold is on (ar_fused_ok), so this side must take
+         * the collective even if it travels exact. When the fold is off, return `op` and let
+         * the predecessor issue its own reduce. */
+        if (op_arn && (ar_wire_is_exact(gm, T) || (!op_arn6 && ar_fused_ok(gm, T))))
+            return op_arn;
         if (op_arn6 && ar_fused_ok(gm, T)) return op_arn6;
         return op;
     }
@@ -419,17 +424,39 @@ inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, 
                         "linears are bf16; its blocks take a prepared input instead\n");
         return RAD_E_UNSUPPORTED;
     }
-    /* Rotated int8 codes (ActFP8::q8_rot) come from the `_had_quant_i8g` twins, into the int8
-     * pair; the model checked they are declared before feeding. Otherwise E4M3, as always. */
-    hi8 = a.q8_fed && a.q8_rot;
+    /* Int8 codes from the producer (ActFP8::q8_fed) go into the int8 pair: rotated ones from the
+     * `_had_quant_i8g` twins, plain ones from `rmsnorm_quant_i8g` (quant_act_i8g's grid, which is
+     * a fixed 128 columns and therefore takes no `group` parameter). The model checked the pair is
+     * declared before feeding. Otherwise E4M3, as always. */
+    const bool rot8 = a.q8_fed && a.q8_rot;
+    hi8 = a.q8_fed;
     const rad_buf cq = hi8 ? a.q8 : a.q, cs = hi8 ? a.s8 : a.s;
     if (!src || !a.x || !cq || !cs || !w || n <= 0) return RAD_E_INVAL;
-    op = RAD_OP(b, hi8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
-                RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
-                           RAD_INT("n", n), RAD_F64("eps", g.eps),
-                           RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype),
-                           RAD_F64("wadd", g.wadd)),
-                RAD_WEIGHTS(w));
+    if (hi8 && !rot8) {
+        if (n % RAD_FP8_BLOCK) {
+            fprintf(stderr, "radiance: an int8 norm needs n in whole %d-column groups; this "
+                            "input is %lld wide\n", RAD_FP8_BLOCK, (long long)n);
+            return RAD_E_INVAL;
+        }
+        if (!rad_op_declared(b, "rmsnorm_quant_i8g")) {
+            fprintf(stderr, "radiance: this model's input is fed int8 codes and no loaded library "
+                            "declares rmsnorm_quant_i8g; load libr4d or keep the trunk E4M3\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    if (hi8 && !rot8)
+        op = RAD_OP(b, "rmsnorm_quant_i8g",
+                    RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
+                               RAD_INT("n", n), RAD_F64("eps", g.eps),
+                               RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                    RAD_WEIGHTS(w));
+    else
+        op = RAD_OP(b, rot8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
+                    RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
+                               RAD_INT("n", n), RAD_F64("eps", g.eps),
+                               RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype),
+                               RAD_F64("wadd", g.wadd)),
+                    RAD_WEIGHTS(w));
     if (!op) return RAD_E_INVAL;
     /* Arrays rather than rw(): the sets are conditional, and a braced list in a ternary is not
      * lifetime-extended. `residual` is INOUT, so it is in both sets; otherwise the planner could
@@ -447,22 +474,38 @@ inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, 
      * with `x` the stream and no residual. The kernel supports it (r4d_fused_quant_fp8.hip) and the
      * schema marks `residual` optional. */
     if (fuse_ar && g.world == 2) {
-        op_arn = RAD_OP(b, hi8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
-                        RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
-                                   RAD_INT("n", n), RAD_F64("eps", g.eps),
-                                   RAD_INT("group", RAD_FP8_BLOCK),
-                                   RAD_INT("world_size", g.world),
-                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
-                        RAD_WEIGHTS(w));
+        /* `ar_rmsnorm_quant_i8g` is the plain int8 junction (no `group` parameter either). */
+        if (hi8 && !rot8 && !rad_op_declared(b, "ar_rmsnorm_quant_i8g")) {
+            fprintf(stderr, "radiance: this model's input is fed int8 codes and no loaded library "
+                            "declares ar_rmsnorm_quant_i8g; load libr4d or run without the fused "
+                            "all-reduce\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (hi8 && !rot8)
+            op_arn = RAD_OP(b, "ar_rmsnorm_quant_i8g",
+                            RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
+                                       RAD_INT("n", n), RAD_F64("eps", g.eps),
+                                       RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                            RAD_WEIGHTS(w));
+        else
+            op_arn = RAD_OP(b, rot8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
+                            RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
+                                       RAD_INT("n", n), RAD_F64("eps", g.eps),
+                                       RAD_INT("group", RAD_FP8_BLOCK),
+                                       RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                            RAD_WEIGHTS(w));
         if (!op_arn) return RAD_E_INVAL;
         rad_buf wr_ar[4] = { cq, cs, a.x, res ? res : src };
         rad_op_reads (b, op_arn, rd, res ? 2 : 1);
         rad_op_writes(b, op_arn, wr_ar, 4);
 
         /* Only where the compressed wire is reachable and servable: a lossy payload accepted, and
-         * the width tiled by the chunk (otherwise a fatal step-time shape refusal). */
-        if (fuse_ar != kArExact && !g.wire_exact && (n % kArWire6Chunk) == 0) {
-            op_arn6 = RAD_OP(b, hi8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
+         * the width tiled by the chunk (otherwise a fatal step-time shape refusal). The plain int8
+         * junction has no 6-bit-wire form, so those inputs keep the exact wire. */
+        if (fuse_ar != kArExact && !g.wire_exact && (n % kArWire6Chunk) == 0 && (!hi8 || rot8)) {
+            op_arn6 = RAD_OP(b, rot8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
                              RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
                                         RAD_INT("n", n), RAD_F64("eps", g.eps),
                                         RAD_INT("group", RAD_FP8_BLOCK),
@@ -483,8 +526,8 @@ inline void NormQuantFP8::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t r
     if (rows <= 0) rows = T - r0;
     RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
-                brow_slice(a.q, r0, rows, n),
-                brow_slice(a.s, r0, rows, n / RAD_FP8_BLOCK),
+                brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
+                brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / RAD_FP8_BLOCK),
                 brow_slice(a.x, r0, rows, n));
 }
 
@@ -811,8 +854,11 @@ struct LinearFP8 {
     rad_op     op_rot = 0;
     int64_t    rot_parts = 1, rot_stages = 0;
     /* probe() found an int8 weight; lets a model learn its trunk's format from one linear before
-     * declaring activation buffers (ActFP8::declare_qs's `i8`). */
+     * declaring activation buffers (ActFP8::declare_qs's `i8`). `probed_i8_rot` separates the
+     * rotated grids (i8a8h, w4a8i8_asym, w5a8i8), which read had_quant_act_i8g's codes, from the
+     * plain i8*bf16[1x128] grid. */
     bool       probed_i8 = false;
+    bool       probed_i8_rot = false;
     /* Whether this linear's block-fp8 GEMM takes the short-prompt split rule
      * (`gemm_nt_q_short`, narrow_ksplit's `short_unsplit`): at N <= 512, K <= 5120 and 41..64 rows
      * the split's per-slice floors dominate, so the row runs unsplit. Opt-in, so every other
@@ -1122,6 +1168,7 @@ inline int LinearFP8::probe(RadBuilder* b, Names& nm, const Geom& g, const char*
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                        enc.plane[0].dtype == RAD_BF16;
     probed_i8 = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
+    probed_i8_rot = known && (linear_is_w8h(enc) || linear_is_wnh(enc));
     /* A rotated weight rotates and quantises the bf16 plane itself; a 4-bit one casts or
      * quantises it. */
     const bool rotated = known && (linear_is_paro_mxfp4(enc) || linear_is_paro_w5(enc) ||
