@@ -5198,6 +5198,13 @@ static const RadConstraint cGemmNtW5[] = {
     C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
     C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w5a16"),
 };
+/* The same kernel below 17 rows, as a row of its own so M <= 16 is a band with its own tuned
+ * point: a speculative verify of two sequences (16 rows) otherwise shares the M <= 32 band's
+ * point, which the tuner picks for 32 rows (npw 4 pays off there and costs at 16). */
+static const RadConstraint cGemmNtW5M16[] = {
+    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N", 16),
+    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w5a16"),
+};
 static const RadConstraint cGemmNtW4Asym[] = {
     C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
     C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a16_asym"),
@@ -8576,6 +8583,17 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "accumulate",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
   ROW(cGemmNtW5), ROW(tGemmSkinny), r4d_tune_valid_gemm,
+  nullptr, nullptr, r4d_rad_gemm_w5a16_m64, nullptr, r4d_rad_layout_w5, r4d_rad_relayout_w5,
+  nullptr, r4d_rad_unrelayout_w5 },
+
+{ "gemm_w5a16_nt_m16", "gemm_nt_q", "gemm",
+  "gemm_w5a16_nt_m64 at M <= 16: the same kernel and stored form, a row of its own so the band "
+  "below 17 rows is tuned apart from the 32-row verify",
+  "M <= 16; N a multiple of 16; K divisible by SK*128; weight as gemm_w5a16_nt_m64 stores it",
+  "f16 A (parts side by side), 5-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 "
+  "accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_M16,
+  ROW(cGemmNtW5M16), ROW(tGemmSkinny), r4d_tune_valid_gemm,
   nullptr, nullptr, r4d_rad_gemm_w5a16_m64, nullptr, r4d_rad_layout_w5, r4d_rad_relayout_w5,
   nullptr, r4d_rad_unrelayout_w5 },
 
