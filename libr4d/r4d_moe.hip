@@ -3091,6 +3091,448 @@ extern "C" int r4d_rad_moe_gemm_w4a8_mod4(const RadArgs* a, RadStream stream) {
     return moe_gemm_launch<1>(a, stream, 4);
 }
 
+/* ---- i8a8: canonical signed-int8 experts, one bf16 scale per (row, 128 of K) ----------------
+ *
+ * A decode-first form: one block a (sorted row, 64-column tile), one thread an output column.
+ * It reads the E4M3 activation and its f32 per-128 scale, the int8 weight row and its bf16
+ * per-128 scale, and folds the two scales per group. Memory-bound; no LDS stage, no WMMA.
+ * Gate/up and down both have the same contract, so one kernel serves them.
+ *
+ * Decode only: at M = 1..6 a 16x16 WMMA tile is mostly padding, and the expert weight is read
+ * once either way. Prefill takes the WMMA forms below.
+ */
+template <int TPB, bool AI8>
+__global__ __launch_bounds__(TPB) void moe_gemm_i8a8_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    MoeCls ce, MoeCls co,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint16_t* __restrict__ Y,
+    uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k,
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t M, uint32_t sorted_a) {
+    const uint32_t row = blockIdx.x;
+    if (row >= T) return;
+    __shared__ int32_t s_e, s_tok;
+    if (threadIdx.x == 0) {
+        const int32_t flat = sorted[row];
+        int32_t e = -1, tok = -1;
+        if (flat >= 0 && row < (uint32_t)off[n_expert]) {
+            int32_t lo = 0, hi = (int32_t)n_expert;
+            while (lo + 1 < hi) {
+                const int32_t mid = (lo + hi) >> 1;
+                if (off[mid] <= (int32_t)row) lo = mid; else hi = mid;
+            }
+            e = lo;
+            tok = sorted_a ? (int32_t)row : flat / (int32_t)top_k;
+            if (tok < 0 || (uint32_t)tok >= M) { e = -1; tok = -1; }
+        }
+        s_e = e;
+        s_tok = tok;
+    }
+    __syncthreads();
+
+    const uint32_t n = blockIdx.y * TPB + threadIdx.x;
+    const int32_t e = s_e;
+    if (e < 0) { if (n < N) Y[(size_t)row * y_ld + n] = 0; return; }
+
+    /* Every thread in the block reads the same activation row, so decode it once into shared. */
+    extern __shared__ float s_a[];
+    const uint32_t tok = (uint32_t)s_tok;
+    const uint8_t* arow = Aq + (size_t)tok * a_ld;
+    for (uint32_t k = threadIdx.x; k < K; k += TPB)
+        s_a[k] = AI8 ? (float)(int8_t)arow[k] : r4d_fp8::e4m3((uint32_t)arow[k]);
+    __syncthreads();
+    if (n >= N) return;
+
+    const MoeCls& C = (e & 1) ? co : ce;
+    const uint8_t*  Wp   = wtab_at(C.w, C.w_s0, (uint32_t)e >> 1);
+    const uint16_t* Ws   = (const uint16_t*)wtab_at(C.s, C.s_s0, (uint32_t)e >> 1);
+    const int8_t*   wrow = (const int8_t*)Wp + (size_t)n * C.w_ld;
+    const uint16_t* srow = Ws + (size_t)n * C.s_ld;
+    const float*    asrow = As + (size_t)tok * as_ld;
+
+    float acc = 0.0f;
+    for (uint32_t k0 = 0; k0 < K; k0 += 128u) {
+        const float sa = asrow[k0 >> 7];
+        const float sw = bf16_to_f32(srow[k0 >> 7]);
+        float sub = 0.0f;
+#pragma unroll 4
+        for (uint32_t j = 0; j < 128u; ++j)
+            sub += s_a[k0 + j] * (float)wrow[k0 + j];
+        acc += sub * sa * sw;
+    }
+    Y[(size_t)row * y_ld + n] = f32_to_bf16(acc);
+}
+
+/* ---- i8a8 prefill by WMMA ---------------------------------------------------------------
+ *
+ * One block per (expert, 128 output columns). The block walks the expert's whole run in
+ * 16-activation-row chunks; a K tile of 128 stages the 64 output rows' int8 weights once and
+ * reuses them for every chunk. Each int8 weight is split exactly into 16*hi + lo, hi a signed
+ * nibble and lo an unsigned one, both exact in E4M3; two FP8 WMMAs per K step and one fold
+ * reproduce int8 x E4M3 without an int8 activation path. The scalar kernel stays the decode
+ * kernel, where a 16x16 tile is mostly padding.
+ */
+__device__ __constant__ uint8_t kI8HiE4[16] = {
+    0x00, 0x38, 0x40, 0x44, 0x48, 0x4A, 0x4C, 0x4E,
+    0xD0, 0xCE, 0xCC, 0xCA, 0xC8, 0xC4, 0xC0, 0xB8 };
+__device__ __constant__ uint8_t kI8LoE4[16] = {
+    0x00, 0x38, 0x40, 0x44, 0x48, 0x4A, 0x4C, 0x4E,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57 };
+
+constexpr uint32_t kI8OutCols = 128;
+constexpr uint32_t kI8wOutCols = 256;
+
+template <int TPB>
+__global__ __launch_bounds__(TPB) void moe_gemm_i8a8_wmma_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    MoeCls ce, MoeCls co,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint16_t* __restrict__ Y,
+    uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k,
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t M, uint32_t sorted_a) {
+    const uint32_t e = blockIdx.x;
+    if (e >= n_expert) return;
+    const uint32_t n0 = blockIdx.y * kI8OutCols;
+    const uint32_t start = (uint32_t)off[e];
+    const uint32_t end   = (uint32_t)off[e + 1];
+    const uint32_t live  = (uint32_t)off[n_expert];
+    if (start >= end) return;
+
+    __shared__ uint8_t s_hi[16], s_lo[16];
+    __shared__ uint8_t s_w_hi[kI8OutCols][136], s_w_lo[kI8OutCols][136];
+    __shared__ uint8_t s_a[16][136];
+    __shared__ float   s_ws[kI8OutCols], s_as[16];
+    __shared__ int32_t s_tok[16];
+    __shared__ int8_t  s_ok[16];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u, wave = tid >> 5;
+    const uint32_t c = lane & 15u, h = lane >> 4;
+    if (tid < 16) { s_hi[tid] = kI8HiE4[tid]; s_lo[tid] = kI8LoE4[tid]; }
+    __syncthreads();
+
+    const MoeCls& C = (e & 1) ? co : ce;
+    const uint8_t*  Wp = wtab_at(C.w, C.w_s0, e >> 1);
+    const uint16_t* Ws = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> 1);
+    const uint32_t nkb = K / 128u;
+
+    for (uint32_t pass = start; pass < end; pass += 64u) {
+        const uint32_t rem = end - pass;
+        const uint32_t nch = (rem + 15u) / 16u < 4u ? (rem + 15u) / 16u : 4u;
+        float out[4][8];
+        for (uint32_t ch = 0; ch < nch; ++ch)
+            for (int j = 0; j < 8; ++j) out[ch][j] = 0.0f;
+
+        for (uint32_t kb = 0; kb < nkb; ++kb) {
+            const uint32_t k0 = kb * 128u;
+            /* Stage this K tile's 64 output rows as exact hi/lo E4M3 planes. */
+            for (uint32_t idx = tid; idx < kI8OutCols * 128u; idx += TPB) {
+                const uint32_t n = idx >> 7, k = idx & 127u;
+                const uint8_t b = (uint8_t)Wp[(size_t)(n0 + n) * C.w_ld + k0 + k];
+                s_w_hi[n][k] = s_hi[b >> 4];
+                s_w_lo[n][k] = s_lo[b & 15u];
+            }
+            if (tid < kI8OutCols) s_ws[tid] = r4d_fp8::bscale(Ws[(size_t)(n0 + tid) * C.s_ld + kb]);
+            __syncthreads();
+
+            for (uint32_t ch = 0; ch < nch; ++ch) {
+                const uint32_t rbase = pass + ch * 16u;
+                const uint32_t clen = (rem - ch * 16u < 16u) ? rem - ch * 16u : 16u;
+                if (tid < 16) {
+                    int32_t tok = -1; int8_t ok = 0;
+                    if (tid < clen) {
+                        const uint32_t row = rbase + tid;
+                        const int32_t flat = sorted[row];
+                        if (flat >= 0 && row < live) {
+                            tok = sorted_a ? (int32_t)row : flat / (int32_t)top_k;
+                            ok = (tok >= 0 && (uint32_t)tok < M) ? 1 : 0;
+                        }
+                    }
+                    s_tok[tid] = tok;
+                    s_ok[tid]  = ok;
+                    s_as[tid]  = ok ? As[(size_t)tok * as_ld + kb] : 0.0f;
+                }
+                __syncthreads();
+                for (uint32_t idx = tid; idx < 16u * 128u; idx += TPB) {
+                    const uint32_t r = idx >> 7, k = idx & 127u;
+                    uint8_t v = 0;
+                    if (r < clen && s_ok[r])
+                        v = Aq[(size_t)s_tok[r] * a_ld + k0 + k];
+                    s_a[r][k] = v;
+                }
+                __syncthreads();
+
+                f8v hi = r4d_fp8::acc_zero(), lo = r4d_fp8::acc_zero();
+                for (uint32_t ks = 0; ks < 8u; ++ks) {
+                    const uint32_t kk = ks * 16u;
+                    const r4d_fp8::i2v bf = r4d_fp8::frag<128>(s_a[0], 0u, kk, lane);
+                    const r4d_fp8::i2v ah = r4d_fp8::frag<128>(s_w_hi[0], wave * 16u, kk, lane);
+                    const r4d_fp8::i2v al = r4d_fp8::frag<128>(s_w_lo[0], wave * 16u, kk, lane);
+                    hi = r4d_fp8::mma(ah, bf, hi);
+                    lo = r4d_fp8::mma(al, bf, lo);
+                }
+                const float sa = s_as[c];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t outrow = wave * 16u + h * 8u + (uint32_t)j;
+                    out[ch][j] += (16.0f * hi[j] + lo[j]) * s_ws[outrow] * sa;
+                }
+                __syncthreads();
+            }
+        }
+
+        for (uint32_t ch = 0; ch < nch; ++ch) {
+            const uint32_t clen = (rem - ch * 16u < 16u) ? rem - ch * 16u : 16u;
+            if (c >= clen) continue;
+            const uint32_t row = pass + ch * 16u + c;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t outrow = wave * 16u + h * 8u + (uint32_t)j;
+                Y[(size_t)row * y_ld + n0 + outrow] = f32_to_bf16(out[ch][j]);
+            }
+        }
+    }
+
+    /* The sort's dropped tail is not in any expert run; zero it once. */
+    if (e == 0 && tid < kI8OutCols && live < T) {
+        for (uint32_t row = live; row < T; ++row)
+            Y[(size_t)row * y_ld + n0 + tid] = 0;
+    }
+}
+
+/* ---- i8a8 prefill by WMMA, int8 activation ------------------------------------------------
+ *
+ * The activation arrives as int8 codes (`rmsnorm_quant_i8g` / the gated quantizer), so ONE
+ * `v_wmma_i32_16x16x16_iu8` replaces the two FP8 WMMAs and the `16*hi + lo` fold. The weight
+ * stays canonical int8; only one LDS plane is staged, which halves the block's shared memory
+ * and allows a 256-column tile. The int32 accumulator is reset every 128-K group and folded with
+ * that group's activation and weight scales, exactly as the hi/lo form folds its two f32
+ * accumulators.
+ */
+template <int TPB>
+__global__ __launch_bounds__(TPB) void moe_gemm_i8a8_i8w_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    MoeCls ce, MoeCls co,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint16_t* __restrict__ Y,
+    uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k,
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t M, uint32_t sorted_a) {
+    const uint32_t e = blockIdx.x;
+    if (e >= n_expert) return;
+    const uint32_t n0 = blockIdx.y * kI8wOutCols;
+    const uint32_t start = (uint32_t)off[e];
+    const uint32_t end   = (uint32_t)off[e + 1];
+    const uint32_t live  = (uint32_t)off[n_expert];
+    if (start >= end) return;
+
+    __shared__ uint8_t s_w[kI8wOutCols][136];
+    __shared__ uint8_t s_a[16][136];
+    __shared__ float   s_ws[kI8wOutCols], s_as[16];
+    __shared__ int32_t s_tok[16];
+    __shared__ int8_t  s_ok[16];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u, wave = tid >> 5;
+    const uint32_t c = lane & 15u, h = lane >> 4;
+
+    const MoeCls& C = (e & 1) ? co : ce;
+    const int8_t*   Wp = (const int8_t*)wtab_at(C.w, C.w_s0, e >> 1);
+    const uint16_t* Ws = (const uint16_t*)wtab_at(C.s, C.s_s0, e >> 1);
+    const uint32_t nkb = K / 128u;
+
+    for (uint32_t pass = start; pass < end; pass += 64u) {
+        const uint32_t rem = end - pass;
+        const uint32_t nch = (rem + 15u) / 16u < 4u ? (rem + 15u) / 16u : 4u;
+        float out[4][8];
+        for (uint32_t ch = 0; ch < nch; ++ch)
+            for (int j = 0; j < 8; ++j) out[ch][j] = 0.0f;
+
+        for (uint32_t kb = 0; kb < nkb; ++kb) {
+            const uint32_t k0 = kb * 128u;
+            for (uint32_t idx = tid; idx < kI8wOutCols * 128u; idx += TPB) {
+                const uint32_t n = idx >> 7, k = idx & 127u;
+                s_w[n][k] = (uint8_t)Wp[(size_t)(n0 + n) * C.w_ld + k0 + k];
+            }
+            if (tid < kI8wOutCols) s_ws[tid] = r4d_fp8::bscale(Ws[(size_t)(n0 + tid) * C.s_ld + kb]);
+            __syncthreads();
+
+            for (uint32_t ch = 0; ch < nch; ++ch) {
+                const uint32_t rbase = pass + ch * 16u;
+                const uint32_t clen = (rem - ch * 16u < 16u) ? rem - ch * 16u : 16u;
+                if (tid < 16) {
+                    int32_t tok = -1; int8_t ok = 0;
+                    if (tid < clen) {
+                        const uint32_t row = rbase + tid;
+                        const int32_t flat = sorted[row];
+                        if (flat >= 0 && row < live) {
+                            tok = sorted_a ? (int32_t)row : flat / (int32_t)top_k;
+                            ok = (tok >= 0 && (uint32_t)tok < M) ? 1 : 0;
+                        }
+                    }
+                    s_tok[tid] = tok;
+                    s_ok[tid]  = ok;
+                    s_as[tid]  = ok ? As[(size_t)tok * as_ld + kb] : 0.0f;
+                }
+                __syncthreads();
+                for (uint32_t idx = tid; idx < 16u * 128u; idx += TPB) {
+                    const uint32_t r = idx >> 7, k = idx & 127u;
+                    uint8_t v = 0;
+                    if (r < clen && s_ok[r])
+                        v = Aq[(size_t)s_tok[r] * a_ld + k0 + k];
+                    s_a[r][k] = v;
+                }
+                __syncthreads();
+
+                f8v acc = r4d_fp8::acc_zero();
+                for (uint32_t ks = 0; ks < 8u; ++ks) {
+                    const uint32_t kk = ks * 16u;
+                    const r4d_fp8::i2v bf = r4d_fp8::frag<128>(s_a[0], 0u, kk, lane);
+                    const r4d_fp8::i2v af = r4d_fp8::frag<128>(s_w[0], wave * 16u, kk, lane);
+                    acc = r4d_fp8::mma8<true>(af, bf, acc);
+                }
+                const float sa = s_as[c];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t outrow = wave * 16u + h * 8u + (uint32_t)j;
+                    out[ch][j] += r4d_fp8::acc_val<true>(acc[j]) * s_ws[outrow] * sa;
+                }
+                __syncthreads();
+            }
+        }
+
+        for (uint32_t ch = 0; ch < nch; ++ch) {
+            const uint32_t clen = (rem - ch * 16u < 16u) ? rem - ch * 16u : 16u;
+            if (c >= clen) continue;
+            const uint32_t row = pass + ch * 16u + c;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t outrow = wave * 16u + h * 8u + (uint32_t)j;
+                Y[(size_t)row * y_ld + n0 + outrow] = f32_to_bf16(out[ch][j]);
+            }
+        }
+    }
+
+    if (e == 0 && tid < kI8wOutCols && live < T) {
+        for (uint32_t row = live; row < T; ++row)
+            Y[(size_t)row * y_ld + n0 + tid] = 0;
+    }
+}
+
+static int moe_gemm_i8a8_launch(const RadArgs* a, RadStream stream) {
+    const RadTensor* Aq     = r4d_opt(a, 0);
+    const RadTensor* As     = r4d_opt(a, 1);
+    const RadTensor* sorted = r4d_opt(a, 4);
+    const RadTensor* off    = r4d_opt(a, 5);
+    const RadTensor* Wc[2]  = { r4d_opt(a, 2), r4d_opt(a, 6) };
+    const RadTensor* Wsc[2] = { r4d_opt(a, 3), r4d_opt(a, 7) };
+    const RadTensor* Y      = r4d_opt(a, 8);
+    if (!Aq || !As || !sorted || !off || !Wc[0] || !Wsc[0] || !Wc[1] || !Wsc[1] || !Y)
+        return R4D_NO(RAD_E_INVAL);
+    if (!Aq->data || !As->data || !sorted->data || !off->data || !Wc[0]->data ||
+        !Wsc[0]->data || !Wc[1]->data || !Wsc[1]->data || !Y->data)
+        return R4D_NO(RAD_E_INVAL);
+    if ((Aq->dtype != RAD_F8E4M3 && Aq->dtype != RAD_I8) || As->dtype != RAD_F32 ||
+        Y->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    const bool ai8 = Aq->dtype == RAD_I8;
+    if (sorted->dtype != RAD_I32 || off->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+
+    const long long N = r4d_geti_or(a, "N", 0);
+    const long long K = r4d_geti_or(a, "K", 0);
+    const long long n_expert = r4d_geti_or(a, "n_expert", 0);
+    const long long top_k = r4d_geti_or(a, "top_k", 0);
+    if (N <= 0 || K <= 0 || n_expert <= 0 || top_k <= 0) return R4D_NO(RAD_E_SHAPE);
+    /* Prefill stages whole 128-column tiles (256 with an int8 activation) and has no remainder
+     * tile, so N must cover them. */
+    if (N % kI8OutCols || K % 128) return R4D_NO(RAD_E_SHAPE);
+    if (ai8 && (N % kI8wOutCols)) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (r4d_geti_or(a, "group", 128) != 128) return R4D_NO(RAD_E_SHAPE);
+
+    long long T = 0, M = 0, Ms = 0;
+    const long long y_ld = r4d_rows_pitch(Y, N, &T);
+    if (y_ld < 0 || T <= 0) return R4D_NO(RAD_E_STRIDE);
+    const long long a_ld = r4d_rows_pitch(Aq, K, &M);
+    if (a_ld < 0 || M <= 0) return R4D_NO(RAD_E_STRIDE);
+    const long long as_ld = r4d_rows_pitch(As, K / 128, &Ms);
+    if (as_ld < 0 || Ms < M) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1)
+        return R4D_NO(RAD_E_SHAPE);
+
+    const char* ord = r4d_gets(a, "a_order");
+    const bool sorted_a = ord && !std::strcmp(ord, "sorted");
+    if (ord && !sorted_a && std::strcmp(ord, "token")) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (M < (sorted_a ? T : (T + top_k - 1) / top_k)) return R4D_NO(RAD_E_SHAPE);
+
+    MoeCls ce{}, co{};
+    auto cls_of = [&](const RadTensor* w, const RadTensor* ws, long long cnt,
+                      MoeCls* c) -> int {
+        long long w_ld = 0, s_ld = 0;
+        size_t w_s0 = 0, s_s0 = 0;
+        int rc = wtab_of(w, RAD_I8, 8, cnt, N, K, &c->w, &w_s0, &w_ld);
+        if (rc != RAD_OK) return rc;
+        rc = wtab_of(ws, RAD_BF16, 16, cnt, N, K / 128, &c->s, &s_s0, &s_ld);
+        if (rc != RAD_OK) return rc;
+        if (w_s0 > 0xFFFFFFFFull || s_s0 > 0xFFFFFFFFull) return R4D_NO(RAD_E_STRIDE);
+        c->w_s0 = (uint32_t)w_s0;
+        c->s_s0 = (uint32_t)s_s0;
+        c->n = (uint32_t)N;
+        c->k = (uint32_t)K;
+        c->w_ld = (uint32_t)w_ld;
+        c->s_ld = (uint32_t)s_ld;
+        return RAD_OK;
+    };
+    int rc = cls_of(Wc[0], Wsc[0], (n_expert + 1) / 2, &ce);
+    if (rc != RAD_OK) return rc;
+    rc = cls_of(Wc[1], Wsc[1], n_expert / 2, &co);
+    if (rc != RAD_OK) return rc;
+
+    if (T >= 64) {
+        /* Prefill: one block per (expert, output-column tile), the run's rows in 16-row chunks. */
+        const dim3 grid((unsigned)n_expert, (unsigned)(N / kI8OutCols));
+        const dim3 grid8((unsigned)n_expert, (unsigned)(N / kI8wOutCols));
+        if (ai8)
+            R4D_EMIT(stream, (moe_gemm_i8a8_i8w_kernel<512>), grid8, dim3(512), 0,
+                     (const uint8_t*)Aq->data, (const float*)As->data, ce, co,
+                     (const int32_t*)sorted->data, (const int32_t*)off->data, (uint16_t*)Y->data,
+                     (uint32_t)T, (uint32_t)N, (uint32_t)K, (uint32_t)n_expert, (uint32_t)top_k,
+                     (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, (uint32_t)M,
+                     (uint32_t)sorted_a);
+        else
+            R4D_EMIT(stream, (moe_gemm_i8a8_wmma_kernel<256>), grid, dim3(256), 0,
+                     (const uint8_t*)Aq->data, (const float*)As->data, ce, co,
+                     (const int32_t*)sorted->data, (const int32_t*)off->data, (uint16_t*)Y->data,
+                     (uint32_t)T, (uint32_t)N, (uint32_t)K, (uint32_t)n_expert, (uint32_t)top_k,
+                     (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, (uint32_t)M,
+                     (uint32_t)sorted_a);
+    } else if (K > 16256) {
+        /* The decode form's activation row is K floats in LDS: 16256*4 + 8 bytes of static
+         * state is the largest 128-multiple under the 64 KiB workgroup limit. */
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    } else {
+        const dim3 grid((unsigned)T, (unsigned)((N + 63) / 64));
+        if (ai8)
+            R4D_EMIT(stream, (moe_gemm_i8a8_kernel<64, true>), grid, dim3(64),
+                     (size_t)K * sizeof(float), (const uint8_t*)Aq->data, (const float*)As->data,
+                     ce, co, (const int32_t*)sorted->data, (const int32_t*)off->data,
+                     (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
+                     (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld, (uint32_t)as_ld,
+                     (uint32_t)y_ld, (uint32_t)M, (uint32_t)sorted_a);
+        else
+            R4D_EMIT(stream, (moe_gemm_i8a8_kernel<64, false>), grid, dim3(64),
+                     (size_t)K * sizeof(float), (const uint8_t*)Aq->data, (const float*)As->data,
+                     ce, co, (const int32_t*)sorted->data, (const int32_t*)off->data,
+                     (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
+                     (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld, (uint32_t)as_ld,
+                     (uint32_t)y_ld, (uint32_t)M, (uint32_t)sorted_a);
+    }
+    R4D_MOE_CHK();
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream stream) {
+    return moe_gemm_i8a8_launch(a, stream);
+}
+
 /* `moe_gemm` at bf16: operands a, w (one table), sorted_tok, expert_offset -> y. Band and forms
  * follow moe_gemm_launch's rule, so the same scratch hook sizes the run map.
  *

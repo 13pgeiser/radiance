@@ -1429,6 +1429,24 @@ extern "C" int r4d_rad_layout_moe_fp8_mod4(const RadParam* p, int n_p, int opera
                                                                n, out);
 }
 
+/* Canonical i8 codes and their bf16 scales are already in the layout the kernel reads:
+ * RAD_E_UNSUPPORTED is the ABI spelling for "no relayout". Validate the pairing first, as the
+ * MXFP4 arm does: a scale on another grid would otherwise be accepted here and folded wrongly. */
+extern "C" int r4d_rad_layout_i8_rowmajor(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, RadLayout*) {
+    if (operand != 2 && operand != 3 && operand != 6 && operand != 7) return RAD_E_UNSUPPORTED;
+    if (!r4d_enc::affine(enc, RAD_I8, RAD_BF16, 1, 128)) return RAD_E_DTYPE;
+    MoeView v;
+    const int rc = moe_view(p, n_p, operand, &v);
+    if (rc != RAD_OK) return rc;
+    const long long N = r4d_pgeti_or(v.p, v.n, "N", 0), K = r4d_pgeti_or(v.p, v.n, "K", 0);
+    const bool scale = operand == 3 || operand == 7;
+    if (n != 1 || !pl || !sel || !selects(enc, sel, n, scale ? "scale" : "codes") ||
+        !dims(pl[0], N, scale ? K / 128 : K) || K % 128) return RAD_E_SHAPE;
+    return RAD_E_UNSUPPORTED;
+}
+
 /* ---- conv2d_nhwc: PyTorch's [cout][cin][k][k] stored tap-major, [cout][k][k][cin].
  *
  * The implicit-GEMM convolution (r4d_gen.hip) contracts over K = (tap, channel) with the channel

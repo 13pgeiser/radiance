@@ -5123,6 +5123,11 @@ static const RadConstraint cMoeGemmQ[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "fp8a8"),
 };
+static const RadConstraint cMoeGemmI8[] = {
+    /* Prefill tiles are 128 columns (256 at an int8 activation) with no remainder tile. */
+    C_GE("M", 1), C_DIV("N", 128), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8"),
+};
 static const RadConstraint cMoeMx[] = {
     C_GE("M", 1), C_LE("M", 32767), C_GE("N", 1), C_DIV("K", 128),
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
@@ -9199,6 +9204,22 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
    * hand a dense reference the codes even though callers cannot allocate the packed plane. */
   nullptr, nullptr, r4d_rad_moe_gemm_w4a8, r4d_rad_moe_gemm_w4a8_scratch,
   r4d_rad_layout_moe_w4, r4d_rad_relayout_moe_w4, nullptr, r4d_rad_unrelayout_moe_w4 },
+
+/* Two classes only: there is no `moe_gemm_q_mod4` row at dtype i8a8. */
+{ "moe_gemm_i8a8", "moe_gemm_q", "moe",
+  "grouped signed-int8 GEMM: a scalar block a sorted row and 64-column tile at decode, a WMMA "
+  "block an expert run at prefill; int8 codes with a bf16 scale per row per 128 of K, E4M3 or "
+  "int8 activation with an f32 scale per 128, bf16 out",
+  "N a multiple of 128 (256 with an int8 activation), K a multiple of 128, group 128; equal "
+  "parity widths, parity tables, token and sorted order; the decode form takes K up to 16256 "
+  "(its activation row stages in LDS)",
+  "E4M3 or int8 activation and f32 per-128 scales, int8 weight and bf16 per-row per-128 scales, "
+  "bf16 out; an int8 activation takes one `v_wmma_i32_16x16x16_iu8` a K step at prefill, an E4M3 "
+  "one two FP8 WMMAs over the weight's exact `16*hi + lo` split",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_i8a8, nullptr,
+  r4d_rad_layout_i8_rowmajor, nullptr, r4d_shape_moe_gemm_i8 },
 
 { "moe_gemm_fp8a8_mod4", "moe_gemm_q_mod4", "moe",
   "moe_gemm_fp8a8 over four classes of experts by number mod 4: the same kernel, each run reading "

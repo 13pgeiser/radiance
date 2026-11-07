@@ -1678,6 +1678,38 @@ extern "C" int r4d_shape_moe_gemm_q(const RadParam* p, int n_p, int operand, Rad
     R4D_PICK(l);
 }
 
+/* The signed-int8 expert form: A and the weight tables are int8 codes, the activation scale is
+ * f32 per (row, 128), and the weight scale is bf16 per (row, 128 of K) -- one per row, not one per
+ * 128x128 tile. `moe_gemm_i8a8`'s launcher reads the activation as int8 or E4M3; the fixture
+ * describes the canonical int8 form. */
+extern "C" int r4d_shape_moe_gemm_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t N0 = pi(p, n_p, "N"), K0 = pi(p, n_p, "K");
+    const int64_t N1 = pi(p, n_p, "N_odd", N0), K1 = pi(p, n_p, "K_odd", K0);
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    int64_t g = pi(p, n_p, "group");
+    if (ne <= 0 || k <= 0 || N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0) return RAD_E_UNSUPPORTED;
+    if (g <= 0) g = 128;
+    const int64_t N = N0 > N1 ? N0 : N1, K = K0 > K1 ? K0 : K1;
+    const int64_t ne0 = (ne + 1) / 2, ne1 = ne / 2;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const char* ord = rad_param_gets(p, n_p, "a_order", nullptr);
+    const int64_t AR = (ord && !std::strcmp(ord, "sorted")) ? M * k : M;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_I8, AR, K),                       /* a */
+        opd((uint32_t)RAD_F32, AR, (K + g - 1) / g),        /* a_scale */
+        opd((uint32_t)RAD_I8, ne0, N0, K0),                 /* w -- the even experts */
+        opd((uint32_t)RAD_BF16, ne0, N0, (K0 + g - 1) / g), /* w_scale */
+        opd_idx(M * k, 0, M * k, -1),                       /* sorted_tok */
+        opd_idx(ne + 1, 0, M * k + 1, -1),                  /* expert_offset */
+        opd((uint32_t)RAD_I8, ne1, N1, K1),                 /* w_odd */
+        opd((uint32_t)RAD_BF16, ne1, N1, (K1 + g - 1) / g), /* w_odd_scale */
+        opd(D, M * k, N),                                   /* y, in sorted order */
+    };
+    R4D_PICK(l);
+}
+
 /* The four-class form: class q holds the experts e with e % 4 == q at [N_q, K_q], defaulting to
  * class 0's, ceil((n - q) / 4) of them; `y` follows the last class. */
 extern "C" int r4d_shape_moe_gemm_q_mod4(const RadParam* p, int n_p, int operand,

@@ -584,6 +584,8 @@ int64_t r4d_rad_moe_gemm_w4a8_scratch(const RadArgs*);
 /* The same grouped GEMM with a 4-bit expert weight: same operands, schema and inner loop; only the
  * LDS staging and scale grid differ. See r4d_layout.cpp's moe w4 section for the stored plane. */
 int     r4d_rad_moe_gemm_w4a8      (const RadArgs*, RadStream);
+/* Canonical int8 experts with a bf16 scale per (row, 128 of K). */
+int     r4d_rad_moe_gemm_i8a8      (const RadArgs*, RadStream);
 /* `moe_gemm_q_mod4`: the same two kernels over four classes of experts, by the expert's number
  * mod 4. The scratch hooks are the two-class ones. */
 int     r4d_rad_moe_gemm_q_mod4    (const RadArgs*, RadStream);
@@ -727,6 +729,9 @@ int r4d_rad_layout_moe_fp8(const RadParam*, int, int, const RadEncoding*, const 
                            const RadTensor*, int, RadLayout*);
 int r4d_rad_layout_moe_fp8_mod4(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);
+/* Canonical int8 codes and their bf16 per-128 scales: already in the kernel's layout. */
+int r4d_rad_layout_i8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*,
+                               const RadTensor*, int, RadLayout*);
 int r4d_rad_layout_w8a16(const RadParam*, int, int, const RadEncoding*, const int*,
                          const RadTensor*, int, RadLayout*);
 int r4d_rad_layout_w8a8(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -1026,6 +1031,7 @@ int r4d_shape_router_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_moe_scatter    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gemm_q     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_moe_gemm_i8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gemm_q_mod4(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gather     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);
