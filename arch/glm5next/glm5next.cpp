@@ -152,6 +152,7 @@ static int kda_buffers(RadBuilder* b, Model& m) {
     };
     auto& kw = m.kw;
     kw.input = m.act.x;
+    kw.act = m.act;
     kw.out = m.y;
     kw.forget_low = bf("forget_low", 128);
     kw.gate_low = bf("gate_low", 128);

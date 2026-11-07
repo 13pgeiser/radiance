@@ -1,8 +1,8 @@
-/* GLM-5.3's KDA layer: the seven bf16 projections around the recurrent core (GlmKda), and the
- * core itself over already projected inputs (KdaState), whose ple_conv supplies exactly causal
- * depthwise convolution + SiLU, cold start and accepted-history rollback included. The two
- * low-rank gate paths have no intervening activation. The caller supplies the normalized input
- * and owns the mHC residual connection.
+/* GLM-5.3's KDA layer: the seven projections (bf16, block FP8 or MXFP4) around the recurrent
+ * core (GlmKda), and the core itself over already projected inputs (KdaState), whose ple_conv
+ * supplies exactly causal depthwise convolution + SiLU, cold start and accepted-history rollback
+ * included. The two low-rank gate paths have no intervening activation. The caller supplies the
+ * normalized input and owns the mHC residual connection.
  *
  * Under tensor parallelism the heads split (GlmTp::heads), and with them the q/k/v rows, the
  * convolution taps, the state and the output projection's columns; the two rank-128 projections
@@ -132,17 +132,50 @@ struct KdaState {
     }
 };
 
+/* The seven projections take each weight as the container stores it (LinearFP8 reads the
+ * encoding): bf16 as released, or block FP8 / MXFP4 from a recipe. A quantised weight reads an
+ * E4M3 activation pair. The four that read the layer input take the norm's pair (Wire::act, which
+ * rmsnorm_quant_fp8 writes beside the bf16 plane); the two up-projections and the output
+ * projection read a block-internal activation, which a quant_act_fp8 turns into the pair only
+ * when its consumer is quantised (QuantFP8, into the planes the plugin declared in Wire::*_q).
+ * A bf16 container declares the graph it did before: no quantiser, and every linear on `x`. */
 struct GlmKda {
     struct Wire {
         rad_buf input = 0, forget_low = 0, gate_low = 0, out = 0;
+        /* The normalized input with its E4M3 pair; without the pair (x alone) every linear must
+         * be bf16. */
+        ActFP8 act{};
+        /* E4M3 planes for forget_low, gate_low and the core's output, declared by the first
+         * layer whose projection reads them (feed). */
+        ActFP8 forget_q{}, gate_q{}, out_q{};
         KdaState::Wire core{};
     };
     Geom g{};
     Wire w{};
     KdaState core{};
     LinearFP8 qkv{}, beta{}, forget_a{}, forget_b{}, gate_a{}, gate_b{}, output{};
+    QuantFP8 quant_f{}, quant_g{}, quant_o{};
+    ActFP8 a_in{}, a_f{}, a_g{}, a_o{};
     rad_op op_ar = 0;
-    int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, const Wire& wire,
+    static ActFP8 plain(rad_buf x) {
+        ActFP8 a{};
+        a.x = x;
+        return a;
+    }
+    /* The activation a linear over `x` reads: the E4M3 pair when it is quantised (probe() left
+     * reads_x clear), with the quantiser declared here; the bf16 plane alone otherwise. The pair's
+     * planes are shared by every layer (the plugin's Wire) and declared by the first that needs
+     * them, so a bf16 container declares no plane and keeps its graph. */
+    static int feed(RadBuilder* b, Names& nm, const Geom& g, LinearFP8& lin, rad_buf x,
+                    ActFP8& planes, const char* name, int64_t width, QuantFP8& q, ActFP8& out) {
+        out = plain(x);
+        if (lin.reads_x) return RAD_OK;
+        if (!planes.q) RAD_ARCH_TRY(planes.declare_qs(b, nm, g, name, width));
+        out.q = planes.q;
+        out.s = planes.s;
+        return q.declare(b, g, out, width);
+    }
+    int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, Wire& wire,
                 const char* prefix, const KdaState::Src& src, rad_kvgroup state,
                 rad_kvgroup history, bool reduce = true) {
         g = geom;
@@ -151,68 +184,68 @@ struct GlmKda {
             !w.input || !w.forget_low || !w.gate_low || !w.out || w.input == w.out ||
             w.forget_low == w.gate_low)
             return RAD_E_INVAL;
-        // All seven projections are plain bf16 in the pinned checkpoint; under w_bf16,
-        // LinearFP8::declare refuses a quantised one by name.
+        // The recurrent core's ops are bf16 whatever the projections are.
         Geom bg = g;
         bg.w_bf16 = true;
         const int64_t width = GlmTp::kda_width(g.world), heads = GlmTp::heads(g.world);
         const auto group = grp_layer(layer);
-        auto act = [](rad_buf x) {
-            ActFP8 a{};
-            a.x = x;
-            return a;
-        };
-        const auto input = act(w.input);
+        a_in = w.act.x ? w.act : plain(w.input);
         RAD_ARCH_TRY(qkv.declare(
-            b, nm, bg, nm.f("blk.%d.attn_qkv", layer), 3 * width, 4096, RAD_SHARD_ROW, group,
+            b, nm, g, nm.f("blk.%d.attn_qkv", layer), 3 * width, 4096, RAD_SHARD_ROW, group,
             { nm.ckpt("%s.q_proj.weight", prefix), nm.ckpt("%s.k_proj.weight", prefix),
               nm.ckpt("%s.v_proj.weight", prefix) },
-            input, w.core.qkv, 0, { width, width, width }));
-        RAD_ARCH_TRY(beta.declare(b, nm, bg, nm.f("blk.%d.attn_beta", layer), heads, 4096,
+            a_in, w.core.qkv, 0, { width, width, width }));
+        RAD_ARCH_TRY(beta.declare(b, nm, g, nm.f("blk.%d.attn_beta", layer), heads, 4096,
                                   RAD_SHARD_ROW, group, { nm.ckpt("%s.b_proj.weight", prefix) },
-                                  input, w.core.beta));
+                                  a_in, w.core.beta));
         /* Both low-rank down-projections before either up-projection, in step() as here: the
          * four reads of the input then share one ordered point of a recorded pass and the two
          * up-projections the next, where forget_b between them cost a third. Declared in the
          * issue order because the buffer plan takes lifetimes from this list, and forget_low and
          * gate_low must not share bytes while both are live. */
         RAD_ARCH_TRY(forget_a.declare(
-            b, nm, bg, nm.f("blk.%d.attn_forget_a", layer), 128, 4096, RAD_SHARD_NONE, group,
-            { nm.ckpt("%s.f_a_proj.weight", prefix) }, input, w.forget_low));
-        RAD_ARCH_TRY(gate_a.declare(b, nm, bg, nm.f("blk.%d.attn_gate_a", layer), 128, 4096,
+            b, nm, g, nm.f("blk.%d.attn_forget_a", layer), 128, 4096, RAD_SHARD_NONE, group,
+            { nm.ckpt("%s.f_a_proj.weight", prefix) }, a_in, w.forget_low));
+        RAD_ARCH_TRY(gate_a.declare(b, nm, g, nm.f("blk.%d.attn_gate_a", layer), 128, 4096,
                                     RAD_SHARD_NONE, group,
-                                    { nm.ckpt("%s.g_a_proj.weight", prefix) }, input, w.gate_low));
-        RAD_ARCH_TRY(forget_b.declare(
-            b, nm, bg, nm.f("blk.%d.attn_forget_b", layer), width, 128, RAD_SHARD_ROW, group,
-            { nm.ckpt("%s.f_b_proj.weight", prefix) }, act(w.forget_low), w.core.a));
-        RAD_ARCH_TRY(gate_b.declare(b, nm, bg, nm.f("blk.%d.attn_gate_b", layer), width, 128,
-                                    RAD_SHARD_ROW, group, { nm.ckpt("%s.g_b_proj.weight", prefix) },
-                                    act(w.gate_low), w.core.gate));
+                                    { nm.ckpt("%s.g_a_proj.weight", prefix) }, a_in, w.gate_low));
+        const char *fb = nm.f("blk.%d.attn_forget_b", layer),
+                   *gb = nm.f("blk.%d.attn_gate_b", layer);
+        RAD_ARCH_TRY(forget_b.probe(b, nm, g, fb, { nm.ckpt("%s.f_b_proj.weight", prefix) }));
+        RAD_ARCH_TRY(gate_b.probe(b, nm, g, gb, { nm.ckpt("%s.g_b_proj.weight", prefix) }));
+        RAD_ARCH_TRY(feed(b, nm, g, forget_b, w.forget_low, wire.forget_q, "forget_low", 128,
+                          quant_f, a_f));
+        RAD_ARCH_TRY(feed(b, nm, g, gate_b, w.gate_low, wire.gate_q, "gate_low", 128, quant_g,
+                          a_g));
+        RAD_ARCH_TRY(forget_b.declare(b, nm, g, fb, width, 128, RAD_SHARD_ROW, group,
+                                      { nm.ckpt("%s.f_b_proj.weight", prefix) }, a_f, w.core.a));
+        RAD_ARCH_TRY(gate_b.declare(b, nm, g, gb, width, 128, RAD_SHARD_ROW, group,
+                                    { nm.ckpt("%s.g_b_proj.weight", prefix) }, a_g, w.core.gate));
         KdaState::Config cfg;
         cfg.heads = heads;
         RAD_ARCH_TRY(core.declare(b, nm, bg, layer, state, history, cfg, w.core, src));
-        RAD_ARCH_TRY(output.declare(b, nm, bg, nm.f("blk.%d.attn_output", layer), 4096, width,
-                                    RAD_SHARD_COL, group, { nm.ckpt("%s.o_proj.weight", prefix) },
-                                    act(w.core.out), w.out));
+        const char* on = nm.f("blk.%d.attn_output", layer);
+        RAD_ARCH_TRY(output.probe(b, nm, g, on, { nm.ckpt("%s.o_proj.weight", prefix) }));
+        RAD_ARCH_TRY(feed(b, nm, g, output, w.core.out, wire.out_q, "recurrent_out", width,
+                          quant_o, a_o));
+        RAD_ARCH_TRY(output.declare(b, nm, g, on, 4096, width, RAD_SHARD_COL, group,
+                                    { nm.ckpt("%s.o_proj.weight", prefix) }, a_o, w.out));
         if (reduce) op_ar = GlmTp::reduce(b, g, w.out);
         return reduce && g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
     void step(RadCtx* ctx, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
-        auto act = [](rad_buf x) {
-            ActFP8 a{};
-            a.x = x;
-            return a;
-        };
-        const auto input = act(w.input);
-        qkv.step(ctx, input, w.core.qkv, T);
-        beta.step(ctx, input, w.core.beta, T);
-        forget_a.step(ctx, input, w.forget_low, T);
-        gate_a.step(ctx, input, w.gate_low, T);
-        forget_b.step(ctx, act(w.forget_low), w.core.a, T);
-        gate_b.step(ctx, act(w.gate_low), w.core.gate, T);
+        qkv.step(ctx, a_in, w.core.qkv, T);
+        beta.step(ctx, a_in, w.core.beta, T);
+        forget_a.step(ctx, a_in, w.forget_low, T);
+        gate_a.step(ctx, a_in, w.gate_low, T);
+        quant_f.step(ctx, T);
+        quant_g.step(ctx, T);
+        forget_b.step(ctx, a_f, w.core.a, T);
+        gate_b.step(ctx, a_g, w.core.gate, T);
         core.step(ctx, batch);
-        output.step(ctx, act(w.core.out), w.out, T);
+        quant_o.step(ctx, T);
+        output.step(ctx, a_o, w.out, T);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * 4096, brows(w.out, T), RAD_NONE);
     }
 };
