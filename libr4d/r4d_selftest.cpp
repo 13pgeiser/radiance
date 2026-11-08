@@ -5855,8 +5855,10 @@ static void w4_bf16_activation_matches_cast(const Plugin& pl, int64_t N = 48, in
  * partitioned weights and the dispatcher's 64-row chunks. */
 static void w5a16_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int64_t pb1 = 0,
                           int64_t pb2 = 0, int bits = 5, uint32_t zdt = RAD_U8,
-                          bool one_row_exact = false, int tuned_sk = 0) {
-    const char* row = bits == 5 ? "gemm_w5a16_nt_m64" : "gemm_w4a16_asym_nt_m64";
+                          bool one_row_exact = false, int tuned_sk = 0,
+                          const char* row_name = nullptr) {
+    const char* row = row_name ? row_name
+                               : bits == 5 ? "gemm_w5a16_nt_m64" : "gemm_w4a16_asym_nt_m64";
     const char* dtype = bits == 5 ? "w5a16" : "w4a16_asym";
     if (!sel(row)) return;
     const PartCut cut(N, pb1, pb2);
@@ -33854,6 +33856,17 @@ static void device_phase(const Plugin& pl) {
         w5a16_numeric(pl, 300, 400, 640, 192);
         w5a16_numeric(pl, 4, 34816, 5120, 17408);
         w5a16_numeric(pl, 150, 5120, 17408);
+    }
+
+    if (sel("gemm_w5a16_nt_m16")) {
+        if (!g_case) std::printf("\nParoQuant's 5-bit GEMM below 17 rows, its own row, against the planes' meaning\n");
+        const char* m16 = "gemm_w5a16_nt_m16";
+        w5a16_numeric(pl, 1, 272, 640, 0, 0, 5, RAD_U8, true, 0, m16);
+        w5a16_numeric(pl, 5, 400, 640, 144, 0, 5, RAD_U8, false, 0, m16);
+        w5a16_numeric(pl, 8, 272, 640, 0, 0, 5, RAD_U8, false, 0, m16);
+        w5a16_numeric(pl, 16, 400, 2560, 0, 0, 5, RAD_U8, false, 0, m16);
+        w5a16_numeric(pl, 16, 512, 2560, 128, 384, 5, RAD_U8, false, 0, m16);
+        w5a16_numeric(pl, 4, 34816, 5120, 17408, 0, 5, RAD_U8, false, 0, m16);
     }
 
     if (sel("givens_rotate")) {
