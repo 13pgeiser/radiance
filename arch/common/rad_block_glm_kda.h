@@ -162,18 +162,32 @@ struct GlmKda {
         a.x = x;
         return a;
     }
-    /* The activation a linear over `x` reads: the E4M3 pair when it is quantised (probe() left
-     * reads_x clear), with the quantiser declared here; the bf16 plane alone otherwise. The pair's
-     * planes are shared by every layer (the plugin's Wire) and declared by the first that needs
-     * them, so a bf16 container declares no plane and keeps its graph. */
-    static int feed(RadBuilder* b, Names& nm, const Geom& g, LinearFP8& lin, rad_buf x,
-                    ActFP8& planes, const char* name, int64_t width, QuantFP8& q, ActFP8& out) {
+    /* The geometry a projection declares at: the model's when the container stores it quantised,
+     * the bf16 one otherwise, plain bf16 or an encoding not known (a declare with no container)
+     * alike, which keeps the bf16 GEMM over `x` the block always ran. probe() makes the name map,
+     * so declare() reads the same weight. */
+    static int pick(RadBuilder* b, Names& nm, const Geom& g, const Geom& bg, LinearFP8& lin,
+                    const char* base, std::initializer_list<const char*> src, Geom& out) {
+        RAD_ARCH_TRY(lin.probe(b, nm, g, base, src));
+        RadEncoding enc{};
+        const bool known = weight_enc(b, nm.f("%s.weight", base), &enc);
+        const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+                           enc.plane[0].dtype == RAD_BF16;
+        out = known && !plain ? g : bg;
+        return RAD_OK;
+    }
+    /* The activation a projection over `x` reads: the bf16 plane alone for a bf16 one, else the
+     * E4M3 pair, with the quantiser declared here. The pair's planes are shared by every layer
+     * (the plugin's Wire) and declared by the first that needs them, so a bf16 container declares
+     * no plane and keeps its graph. */
+    static int feed(RadBuilder* b, Names& nm, const Geom& lg, rad_buf x, ActFP8& planes,
+                    const char* name, int64_t width, QuantFP8& q, ActFP8& out) {
         out = plain(x);
-        if (lin.reads_x) return RAD_OK;
-        if (!planes.q) RAD_ARCH_TRY(planes.declare_qs(b, nm, g, name, width));
+        if (lg.w_bf16) return RAD_OK;
+        if (!planes.q) RAD_ARCH_TRY(planes.declare_qs(b, nm, lg, name, width));
         out.q = planes.q;
         out.s = planes.s;
-        return q.declare(b, g, out, width);
+        return q.declare(b, lg, out, width);
     }
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, Wire& wire,
                 const char* prefix, const KdaState::Src& src, rad_kvgroup state,
@@ -184,52 +198,62 @@ struct GlmKda {
             !w.input || !w.forget_low || !w.gate_low || !w.out || w.input == w.out ||
             w.forget_low == w.gate_low)
             return RAD_E_INVAL;
-        // The recurrent core's ops are bf16 whatever the projections are.
+        // The recurrent core and every bf16 projection declare at the bf16 geometry.
         Geom bg = g;
         bg.w_bf16 = true;
         const int64_t width = GlmTp::kda_width(g.world), heads = GlmTp::heads(g.world);
         const auto group = grp_layer(layer);
         a_in = w.act.x ? w.act : plain(w.input);
-        RAD_ARCH_TRY(qkv.declare(
-            b, nm, g, nm.f("blk.%d.attn_qkv", layer), 3 * width, 4096, RAD_SHARD_ROW, group,
-            { nm.ckpt("%s.q_proj.weight", prefix), nm.ckpt("%s.k_proj.weight", prefix),
-              nm.ckpt("%s.v_proj.weight", prefix) },
-            a_in, w.core.qkv, 0, { width, width, width }));
-        RAD_ARCH_TRY(beta.declare(b, nm, g, nm.f("blk.%d.attn_beta", layer), heads, 4096,
-                                  RAD_SHARD_ROW, group, { nm.ckpt("%s.b_proj.weight", prefix) },
+        const char *qn = nm.f("blk.%d.attn_qkv", layer), *bn = nm.f("blk.%d.attn_beta", layer),
+                   *fa = nm.f("blk.%d.attn_forget_a", layer),
+                   *ga = nm.f("blk.%d.attn_gate_a", layer),
+                   *fb = nm.f("blk.%d.attn_forget_b", layer),
+                   *gb = nm.f("blk.%d.attn_gate_b", layer),
+                   *on = nm.f("blk.%d.attn_output", layer);
+        const char *q_src = nm.ckpt("%s.q_proj.weight", prefix),
+                   *k_src = nm.ckpt("%s.k_proj.weight", prefix),
+                   *v_src = nm.ckpt("%s.v_proj.weight", prefix),
+                   *b_src = nm.ckpt("%s.b_proj.weight", prefix),
+                   *fa_src = nm.ckpt("%s.f_a_proj.weight", prefix),
+                   *ga_src = nm.ckpt("%s.g_a_proj.weight", prefix),
+                   *fb_src = nm.ckpt("%s.f_b_proj.weight", prefix),
+                   *gb_src = nm.ckpt("%s.g_b_proj.weight", prefix),
+                   *o_src = nm.ckpt("%s.o_proj.weight", prefix);
+        Geom gq, gbeta, gfa, gga, gfb, ggb, go;
+        RAD_ARCH_TRY(pick(b, nm, g, bg, qkv, qn, { q_src, k_src, v_src }, gq));
+        RAD_ARCH_TRY(qkv.declare(b, nm, gq, qn, 3 * width, 4096, RAD_SHARD_ROW, group,
+                                 { q_src, k_src, v_src }, a_in, w.core.qkv, 0,
+                                 { width, width, width }));
+        RAD_ARCH_TRY(pick(b, nm, g, bg, beta, bn, { b_src }, gbeta));
+        RAD_ARCH_TRY(beta.declare(b, nm, gbeta, bn, heads, 4096, RAD_SHARD_ROW, group, { b_src },
                                   a_in, w.core.beta));
         /* Both low-rank down-projections before either up-projection, in step() as here: the
          * four reads of the input then share one ordered point of a recorded pass and the two
          * up-projections the next, where forget_b between them cost a third. Declared in the
          * issue order because the buffer plan takes lifetimes from this list, and forget_low and
          * gate_low must not share bytes while both are live. */
-        RAD_ARCH_TRY(forget_a.declare(
-            b, nm, g, nm.f("blk.%d.attn_forget_a", layer), 128, 4096, RAD_SHARD_NONE, group,
-            { nm.ckpt("%s.f_a_proj.weight", prefix) }, a_in, w.forget_low));
-        RAD_ARCH_TRY(gate_a.declare(b, nm, g, nm.f("blk.%d.attn_gate_a", layer), 128, 4096,
-                                    RAD_SHARD_NONE, group,
-                                    { nm.ckpt("%s.g_a_proj.weight", prefix) }, a_in, w.gate_low));
-        const char *fb = nm.f("blk.%d.attn_forget_b", layer),
-                   *gb = nm.f("blk.%d.attn_gate_b", layer);
-        RAD_ARCH_TRY(forget_b.probe(b, nm, g, fb, { nm.ckpt("%s.f_b_proj.weight", prefix) }));
-        RAD_ARCH_TRY(gate_b.probe(b, nm, g, gb, { nm.ckpt("%s.g_b_proj.weight", prefix) }));
-        RAD_ARCH_TRY(feed(b, nm, g, forget_b, w.forget_low, wire.forget_q, "forget_low", 128,
-                          quant_f, a_f));
-        RAD_ARCH_TRY(feed(b, nm, g, gate_b, w.gate_low, wire.gate_q, "gate_low", 128, quant_g,
-                          a_g));
-        RAD_ARCH_TRY(forget_b.declare(b, nm, g, fb, width, 128, RAD_SHARD_ROW, group,
-                                      { nm.ckpt("%s.f_b_proj.weight", prefix) }, a_f, w.core.a));
-        RAD_ARCH_TRY(gate_b.declare(b, nm, g, gb, width, 128, RAD_SHARD_ROW, group,
-                                    { nm.ckpt("%s.g_b_proj.weight", prefix) }, a_g, w.core.gate));
+        RAD_ARCH_TRY(pick(b, nm, g, bg, forget_a, fa, { fa_src }, gfa));
+        RAD_ARCH_TRY(forget_a.declare(b, nm, gfa, fa, 128, 4096, RAD_SHARD_NONE, group, { fa_src },
+                                      a_in, w.forget_low));
+        RAD_ARCH_TRY(pick(b, nm, g, bg, gate_a, ga, { ga_src }, gga));
+        RAD_ARCH_TRY(gate_a.declare(b, nm, gga, ga, 128, 4096, RAD_SHARD_NONE, group, { ga_src },
+                                    a_in, w.gate_low));
+        RAD_ARCH_TRY(pick(b, nm, g, bg, forget_b, fb, { fb_src }, gfb));
+        RAD_ARCH_TRY(pick(b, nm, g, bg, gate_b, gb, { gb_src }, ggb));
+        RAD_ARCH_TRY(feed(b, nm, gfb, w.forget_low, wire.forget_q, "forget_low", 128, quant_f,
+                          a_f));
+        RAD_ARCH_TRY(feed(b, nm, ggb, w.gate_low, wire.gate_q, "gate_low", 128, quant_g, a_g));
+        RAD_ARCH_TRY(forget_b.declare(b, nm, gfb, fb, width, 128, RAD_SHARD_ROW, group, { fb_src },
+                                      a_f, w.core.a));
+        RAD_ARCH_TRY(gate_b.declare(b, nm, ggb, gb, width, 128, RAD_SHARD_ROW, group, { gb_src },
+                                    a_g, w.core.gate));
         KdaState::Config cfg;
         cfg.heads = heads;
         RAD_ARCH_TRY(core.declare(b, nm, bg, layer, state, history, cfg, w.core, src));
-        const char* on = nm.f("blk.%d.attn_output", layer);
-        RAD_ARCH_TRY(output.probe(b, nm, g, on, { nm.ckpt("%s.o_proj.weight", prefix) }));
-        RAD_ARCH_TRY(feed(b, nm, g, output, w.core.out, wire.out_q, "recurrent_out", width,
-                          quant_o, a_o));
-        RAD_ARCH_TRY(output.declare(b, nm, g, on, 4096, width, RAD_SHARD_COL, group,
-                                    { nm.ckpt("%s.o_proj.weight", prefix) }, a_o, w.out));
+        RAD_ARCH_TRY(pick(b, nm, g, bg, output, on, { o_src }, go));
+        RAD_ARCH_TRY(feed(b, nm, go, w.core.out, wire.out_q, "recurrent_out", width, quant_o, a_o));
+        RAD_ARCH_TRY(output.declare(b, nm, go, on, 4096, width, RAD_SHARD_COL, group, { o_src },
+                                    a_o, w.out));
         if (reduce) op_ar = GlmTp::reduce(b, g, w.out);
         return reduce && g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }

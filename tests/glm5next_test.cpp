@@ -1117,8 +1117,8 @@ TEST(glm53_refusals_name_what_was_refused) {
     RadModelMeta other = meta;
     other.n_vocab = 151552;
     CHECK(has(refusal(other, ok), "vocab_size is 151552"));
-    /* A KDA projection stored quantised: the block's linears run as bf16 GEMMs, and the refusal
-     * names the weight. */
+    /* A KDA projection stored in a form its shard cannot hold: beta's 8 rows a rank at eight
+     * ranks are under one 128-row FP8 block, and the refusal names the weight. */
     {
         const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
         const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
@@ -1132,8 +1132,72 @@ TEST(glm53_refusals_name_what_was_refused) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = glm5next::declare(&b, &meta, &ok); });
         CHECK(rc < 0);
-        CHECK(has(err, "blk.1.attn_beta.weight"));
-        CHECK(has(err, "plain bf16"));
+        CHECK(has(err, "blk.1.attn_beta"));
+        CHECK(has(err, "128x128 scale blocks"));
+    }
+}
+
+/* KDA projections a recipe stored block FP8 or MXFP4 run as quantised GEMMs over E4M3
+ * activations: the four that read the layer input take the norm's pair, and each layer adds
+ * three quantisers (the two gate up-projections' inputs and the output projection's). A bf16
+ * container's graph is unchanged (glm53_is_the_pinned_graph_and_steps). */
+TEST(glm53_kda_projections_serve_fp8_and_mxfp4_as_stored) {
+    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
+                           "index_topk" };
+    const char* vals[] = { "1", "4", "288", "2048" };
+    RadModelMeta meta{};
+    meta.n_layers = 45;
+    meta.n_embd = 4096;
+    meta.n_vocab = 154880;
+    meta.rms_eps = 1e-5f;
+    meta.n_kv = 4;
+    meta.kv_key = keys;
+    meta.kv_val = vals;
+    RadBuildCtx c{};
+    c.rank = 0;
+    c.max_tok = 64;
+    c.max_seqs = 2;
+    c.max_ctx = 4096;
+    c.max_spec = 3;
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    using Encs = std::vector<std::pair<std::string, RadEncoding>>;
+    const Encs experts = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
+                           { "mtp.blk.45.ffn_down_exps", fp8 },
+                           { "ffn_gate_up_exps", mx },
+                           { "ffn_down_exps", mx },
+                           { "ffn_gate_up_shexp", mx },
+                           { "ffn_down_shexp", mx },
+                           { "ffn_gate_up.weight", fp8 },
+                           { "ffn_down.weight", fp8 } };
+    auto graph = [&](const Encs& kda, RadBuilder& b) {
+        b.kv_block = 4;
+        b.encs = kda;
+        b.encs.insert(b.encs.end(), experts.begin(), experts.end());
+        return glm5next::declare(&b, &meta, &c);
+    };
+    const int kda_layers = 34;
+    for (int world : { 1, 2, 4, 8 }) {
+        c.world_size = world;
+        RadBuilder base;
+        REQUIRE_EQ(graph({}, base), RAD_OK);
+        for (int form = 0; form < 2; ++form) {
+            const auto e = form ? mx : fp8;
+            Encs kda = { { "attn_qkv", e },    { "attn_forget_a", e }, { "attn_forget_b", e },
+                         { "attn_gate_a", e }, { "attn_gate_b", e },   { "attn_output", e } };
+            // MXFP4 takes rows in 16s, so beta's 64 can be quantised while a rank keeps 16 of
+            // them (to TP4); FP8's 128-row block never can.
+            const bool beta = form && 64 / world >= 16;
+            if (beta) kda.push_back({ "attn_beta", e });
+            const int quantised = beta ? 7 : 6;
+            RadBuilder b;
+            REQUIRE_EQ(graph(kda, b), RAD_OK);
+            CHECK_EQ(count_op(b, "quant_act_fp8") - count_op(base, "quant_act_fp8"),
+                     3 * kda_layers);
+            CHECK_EQ(count_op(base, "gemm_nt") - count_op(b, "gemm_nt"), quantised * kda_layers);
+            CHECK_EQ(count_op(b, "gemm_nt_q") - count_op(base, "gemm_nt_q"),
+                     quantised * kda_layers);
+        }
     }
 }
 
