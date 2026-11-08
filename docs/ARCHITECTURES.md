@@ -1889,9 +1889,25 @@ The tower differs from Qwen-VL's (`rad_block_vit.h`) in five ways, each visible 
 
 The tower's weights are never quantised: a container that quantises them is refused by name.
 
-**Drafting.** Meta's DFlash drafter for this model taps trunk layers 1, 13, 25, 37, 49 and lives
-in its own checkpoint, which this tree has no fixture for; the trunk is served alone, and a
-drafter container would wire through `rad_block_dflash2.h` like gemma3's.
+**Context extension.** The architecture takes it by mechanical means, and takes it well: 13 of
+the 52 layers are full-attention **NoPE** (`layer_rope_theta` 0 -- no positions at all) and the 39
+sliding layers carry rotary over a 2048-wide window, so the rotary is only ever read as in-window
+relative offsets. Serving past the trained 131072 positions is `--max-model-len` alone; the
+engine's warning that nothing scales the rotary is expected and harmless here. Measured at tp 2
+(NVFP4 trunk, quantised drafter, fp8 KV): a **495,145-token** prompt -- three administration
+needles at 20/50/80% of a repetitive hay -- prefills in 272 s (1822 tok/s; the tail chunks slow
+quadratically) and retrieves **all three codes in order**; decode at that depth runs 16 tok/s
+(62 ms/token: attention over 495K keys, the drafter, prompt lookup), and draft acceptance is
+*higher* than at short context (31.8-37.8% -- the repetitive hay suits the drafter and prompt
+lookup alike). For a stronger stretch, `--rope-scaling yarn:FACTOR[:ORIG]` writes YaRN into the
+container's rotary keys at load (llama.cpp's 1M recipe is factor 8 over 131072); the blend lands
+on the sliding layers' rope ops only (`yarn_from` reads the keys into the rope Geom -- the NoPE
+layers have nothing to scale) and the drafter reads its own `draft.rope_parameters`
+(`drafter_geom` already calls `yarn_from` for it). Measured under `yarn:8` at tp 2: a
+**913,130-token** prompt -- the same three needles at 20/50/80% -- prefills in 717 s (1273 tok/s)
+and retrieves **all three codes in order**; decode runs 6.6 tok/s (151 ms/token) with 21.6%
+acceptance. The windows fit the two 32 GB cards beside the weights with fp8 KV: the full pool is
+~1.6 GiB a rank at 495K and ~3.3 at 1M.
 
 ---
 

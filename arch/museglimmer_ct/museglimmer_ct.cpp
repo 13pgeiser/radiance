@@ -534,10 +534,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* Two Geoms: the trunk's for the buffers and shards, one with the sliding layers' rotary base
-     * for the rope ops (decl_rope takes theta from the Geom it is given). */
+    /* The rotary scaling is read into the rope Geom, against the sliding layers' own base: the
+     * extension reaches their rope and leaves the NoPE full layers untouched (they have no rotary
+     * to scale); the mechanical extension past the trained positions is the no-keys default. */
     m.g_rope          = g;
     m.g_rope.theta    = (float)theta_rope;
+    RAD_ARCH_TRY(yarn_from(m.g_rope, meta, "", g.head_dim));
 
     const int64_t q_dim  = g.q_dim();
     const int64_t kv_dim = g.kv_dim();

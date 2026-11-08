@@ -1384,4 +1384,59 @@ TEST(muse_dflash_quantised_serves_the_nvfp4_recipe_grid) {
     }
 }
 
+/* Context extension. The family is unusually suited to it: only the 2048-wide sliding layers
+ * carry rotary and the full-attention layers are NoPE, so serving past the trained 131072
+ * positions is `--max-model-len` alone (the engine warns; positions beyond training are
+ * extrapolated), and `--rope-scaling yarn:FACTOR` writes text_config.rope_parameters for a
+ * stronger stretch. The blend belongs to the sliding layers' rope ops only; the drafter reads its
+ * own draft.rope_parameters and does not inherit the target's. */
+TEST(museglimmer_carries_yarn_on_the_sliding_layers_rope) {
+    MetaKV mk = muse_meta();
+    mk.set("text_config.rope_parameters.rope_type", "yarn")
+        .set("text_config.rope_parameters.factor", "8")
+        .set("text_config.rope_parameters.original_max_position_embeddings", "131072");
+    RadBuilder b;
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    /* Six sliding layers x (q, k): every rope op carries the blend, computed at the sliding
+     * layers' own theta 500000 over the 128 rotary dimensions. */
+    const int ropes = count_op(b, "rope");
+    CHECK_EQ(ropes, 12);
+    const RecOp* first = find_op(b, "rope", 0);
+    const RecOp* last = find_op(b, "rope", ropes - 1);
+    REQUIRE(first != nullptr);
+    REQUIRE(last != nullptr);
+    for (const RecOp* rp : { first, last }) {
+        CHECK(near(pflt(rp, "yarn_factor"), 8.0, 1e-9));
+        CHECK(near(pflt(rp, "yarn_magnitude"), 1.0 + 0.1 * std::log(8.0), 1e-9));
+        /* The fixture's rotary is 8 wide: the correction range is 1.98..3.03 at beta 32/1. */
+        CHECK(near(pflt(rp, "yarn_low"), 1.0, 1e-9));    /* floor at beta_fast 32 */
+        CHECK(near(pflt(rp, "yarn_high"), 4.0, 1e-9));   /* ceil at beta_slow 1 */
+    }
+}
+
+TEST(the_muse_dflash_drafter_reads_its_own_yarn_keys) {
+    MetaKV mk = muse_draft_meta();
+    mk.set("draft.rope_parameters.rope_type", "yarn")
+        .set("draft.rope_parameters.factor", "4")
+        .set("draft.rope_parameters.original_max_position_embeddings", "131072");
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(world - 1, world, 3);
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        /* The drafter's three rope ops (context, query q and k) carry the blend at the drafter's
+         * head_dim 32 and theta 500000; the trunk's twelve stay unscaled. */
+        const RecOp* dr = find_op(b, "rope", 12);
+        REQUIRE(dr != nullptr);
+        CHECK(near(pflt(dr, "yarn_factor"), 4.0, 1e-9));
+        CHECK(near(pflt(dr, "yarn_magnitude"), 1.0 + 0.1 * std::log(4.0), 1e-9));
+        CHECK(near(pflt(dr, "yarn_low"), 7.0, 1e-9));
+        CHECK(near(pflt(dr, "yarn_high"), 13.0, 1e-9));
+        const RecOp* tr = find_op(b, "rope", 0);
+        REQUIRE(tr != nullptr);
+        CHECK_EQ(pflt(tr, "yarn_factor"), -12345.0);   /* absent: the trunk is unscaled */
+    }
+}
+
 RAD_TEST_MAIN()
