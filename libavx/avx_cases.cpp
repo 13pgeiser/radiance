@@ -670,6 +670,9 @@ std::vector<Case> build_cases() {
                               HF("theta", 10000.0), HF("eps", 1e-6), HI("rotary_dim", 0),
                               HI("v_norm", 1), HS("dtype", dt) });
         add("grid_embed", { HI("M", 20), HI("n", 72), HI("side", 6), HS("dtype", dt) });
+        /* The zero-padded form: drawn grids never exceed the table, so the off-table masking is
+         * covered by avx_check's hand-built case. */
+        add("grid_embed_pad", { HI("M", 20), HI("n", 72), HI("side", 6), HS("dtype", dt) });
         /* Two table sides. A drawn grid never exceeds the table, so upscaling is covered by
          * avx_check's hand-built case. */
         add("grid_embed_aa", { HI("M", 20), HI("n", 72), HI("side", 16), HS("dtype", dt) });

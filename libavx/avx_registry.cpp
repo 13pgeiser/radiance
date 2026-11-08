@@ -144,6 +144,9 @@ static const RadParamSpec pLayernorm[]   = { P_INT("M"), P_INT("n"), P_F64("eps"
 static const RadOperandSpec oLayernorm[] = { OPD("x"), WGT("w"), WGT_O("b"), OUT("y") };
 static const RadParamSpec pGridEmbed[]   = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype") };
 static const RadOperandSpec oGridEmbed[] = { INOUT("x"), WGT("table"), OPD("coord") };
+static const RadParamSpec pWindowOrder[] = { P_INT("M"), P_INT("window") };
+static const RadOperandSpec oWindowOrder[] = { OPD("crd"), OPD_O("cu"), OUT("idx"), OUT("inv"),
+                                               OUT("pos"), OUT("cuw") };
 static const RadParamSpec pGridEmbedCpe[]   = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype"),
                                                 P_INTO("n_prefix") };
 static const RadOperandSpec oGridEmbedCpe[] = { INOUT("x"), WGT("table"), OPD("coord"), WGT_O("prefix") };
@@ -1008,6 +1011,13 @@ static const RadOpSchema kSchemas[] = {
 { "layernorm", ARR(pLayernorm), ARR(oLayernorm), "layer norm with gain and optional bias." },
 { "grid_embed", ARR(pGridEmbed), ARR(oGridEmbed),
   "x += a side x side position table resampled bilinearly to the row's grid." },
+{ "grid_embed_pad", ARR(pGridEmbed), ARR(oGridEmbed),
+  "x += the table resampled half-pixel bilinear (align_corners=False) with zero-padded taps: a "
+  "tap off the table contributes nothing rather than reading an edge (Muse's)." },
+{ "window_order", ARR(pWindowOrder), ARR(oWindowOrder),
+  "The window-attention permutation of one pass from its coordinate planes: idx/inv the "
+  "permutation and its inverse, pos the swapped one-offset rope positions, cuw the cumulative "
+  "window boundaries; window <= 0 is the identity." },
 { "grid_embed_aa", ARR(pGridEmbed), ARR(oGridEmbed),
   "x += the table resampled as torch's antialiased half-pixel bilinear, SigLIP2's." },
 { "lili_cand", ARR(pLiliCand), ARR(oLiliCand),
@@ -1686,6 +1696,12 @@ SIMPLE("avx_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT
        L(layernorm)),
 SIMPLE("avx_grid_embed", "grid_embed", "elem",
        "bilinear resample of a learned position grid, added in", DT_FLOAT, L(grid_embed)),
+SIMPLE("avx_grid_embed_pad", "grid_embed_pad", "elem",
+       "half-pixel bilinear resample of a position grid, zero-padded taps, added in", DT_FLOAT,
+       L(grid_embed_pad)),
+SIMPLE("avx_window_order", "window_order", "elem",
+       "the window-attention permutation of one pass, from its coordinates", DT_ANY,
+       L(window_order)),
 SIMPLE("avx_grid_embed_aa", "grid_embed_aa", "elem",
        "antialiased half-pixel bilinear resample of a position grid, added in", DT_FLOAT,
        L(grid_embed_aa)),

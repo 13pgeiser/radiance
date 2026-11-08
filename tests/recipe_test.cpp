@@ -295,4 +295,55 @@ TEST(the_sage_dflash2_recipes_decide_the_trunk_and_the_drafter) {
     }
 }
 
+/* The Muse Glimmer recipes as they ship. The bf16 one is documentation only -- no rule, so every
+ * weight keeps the checkpoint's form. The w4a8 one routes every trunk linear to int4 on the
+# 128-column grid (the value projection to int8), and nothing else: the layer norms, the
+ * embedding and the head match no rule. The patterns are the plugin's declared names:
+ * separate q and gate projections (this family's q_proj/gate_proj are two tensors), the gate|up
+ * concat, and the sliding/full two-group trunk. */
+TEST(the_museglimmer_recipes_decide_the_model_they_were_written_for) {
+    const std::string dir = std::string(__FILE__).substr(
+                                0, std::string(__FILE__).find_last_of('/')) + "/../data/recipes";
+    {
+        std::ifstream in(dir + "/museglimmer-30b-bf16.recipe");
+        REQUIRE(in.good());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Recipe r;
+        std::string why;
+        REQUIRE_EQ(r.add_text(text, "museglimmer-30b-bf16.recipe", &why), RAD_OK);
+        CHECK_EQ(r.rules().size(), (size_t)0);
+        CHECK(r.match("blk.3.attn_q.weight") == nullptr);
+    }
+    {
+        std::ifstream in(dir + "/museglimmer-30b-w4a8.recipe");
+        REQUIRE(in.good());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Recipe r;
+        std::string why;
+        REQUIRE_EQ(r.add_text(text, "museglimmer-30b-w4a8.recipe", &why), RAD_OK);
+        CHECK_EQ(r.rules().size(), (size_t)7);
+        const char* i4[] = { "blk.0.attn_q.weight", "blk.51.attn_k.weight", "blk.7.attn_gate.weight",
+                             "blk.3.attn_output.weight", "blk.3.ffn_gate_up.weight",
+                             "blk.3.ffn_down.weight" };
+        for (const char* n : i4) {
+            const RecipeRule* m = r.match(n);
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->quantizer, std::string("rtn"));
+            CHECK(has_opt(m, "codes", "i4"));
+            CHECK(has_opt(m, "group", "128"));
+            CHECK(has_opt(m, "scale", "f16"));
+            CHECK(has_opt(m, "rule", "search"));
+        }
+        const RecipeRule* v = r.match("blk.3.attn_v.weight");
+        REQUIRE(v != nullptr);
+        CHECK(has_opt(v, "codes", "i8"));
+        const char* kept[] = { "blk.3.attn_norm.weight", "blk.3.attn_post.weight",
+                               "blk.3.ffn_norm.weight", "blk.3.ffn_post.weight",
+                               "token_embd.weight", "output_norm.weight", "output.weight",
+                               "model.vision_tower.layers.3.attn.q_proj.weight" };
+        for (const char* n : kept)
+            CHECK(r.match(n) == nullptr);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -1735,6 +1735,166 @@ is one 800-token translation run four times).
 
 ---
 
+# `museglimmer`: Meta Muse Glimmer 30B
+
+`arch/museglimmer` serves the text trunk and the vision tower of a
+`MuseGlimmerForConditionalGeneration` checkpoint (`model_type: muse_glimmer`, HF
+`meta-models/Muse-Glimmer-30B`), `arch/museglimmer_ct` the same container converted to an int4
+trunk (`--set quantization_config.quant_method=compressed-tensors`). The trunk block lives in the
+plugin, the tower in `arch/common/rad_block_museglimmer_vision.h`; the reference is transformers'
+`modeling_muse_glimmer`.
+
+```
+Muse Glimmer 30B
+  52 layers, hidden 6656, ff 19968, vocab 202048 (head not tied), rms_norm_eps 1e-5
+  layer_types: sliding_attention except every 4th layer full (3, 7, ..., 51)
+    sliding  32 heads / 2 kv x 128, rope theta 500000 over all 128 dims, window 2048
+    full     NoPE: no rotary at all (the config's layer_rope_theta is 0 there)
+  q_proj and gate_proj are separate tensors, each [4096, 6656]: two GEMMs, not a fused q|gate
+  q and k are RMS-normed per head with NO gain (MuseGlimmerRMSNorm with_scale=False); the query
+    is then multiplied by qk_scale_factor 3.87, the key is not; scores scaled 1/sqrt(128)
+  every layer norm is centered, x_hat * (1 + w): the attention's and feed-forward's inputs at
+    rms_norm_eps 1e-5, their OUTPUTS at post_norm_eps 1e-8, and the residual adds the normed
+    branch (Gemma-2 sandwich); the final norm is a plain gain, wadd 0
+  the embedding is RMS-normed after the lookup (weightless, 1e-5); not folded into the table,
+    because a drafter embeds without it
+  logits are pre-scaled by output_multiplier 1/sqrt(26) (carried on the final norm's mult) and
+    soft-capped: 20 * tanh(logits * mult / 20)
+```
+
+Traps:
+
+- **The q/k norm is weightless and the query alone carries qk_scale_factor.** Serving it as a
+  plain 1/sqrt(head_dim) with no norm, or scaling both q and k, is a different model.
+- **The full-attention layers have no rotary.** A theta of 500000 there (the family default
+  rope_parameters value) is wrong; the per-layer `layer_rope_theta` array is the authority, and
+  where a container omits it the plugin derives it: theta on the sliding layers, 0 on the full
+  ones.
+- **The output branch is normed, not the raw projection**: `x += post_norm(y)` at both junctions,
+  the post norm at 1e-8.
+- **The head sees scaled inputs.** The final norm's `mult` carries output_multiplier, so logits
+  are already pre-scaled when `logit_softcap` applies cap * tanh(x / cap). Scaling the head's
+  weights instead would break a bf16 head against a quantised one under the same container.
+
+**KV groups.** `kv_sliding` (`RAD_KV_WINDOW`, 2048) bound to the sliding layers, `kv_full`
+(`RAD_KV_FULL`) to the full ones, 2 heads of 128. The window group holds 2048 tokens a sequence
+per sliding layer, so long contexts cost a fraction of what a full pool would.
+
+**Vision.** A 50-block windowed ViT (hidden 1536, 16 heads x 96, ff 8960, patch 14, temporal 2,
+merge 2) declared only when the deployment asked for media (`--mm-max-patches`). The preprocessor
+resizes to a multiple of 28 px under a 4096-token budget (closest aspect, no minimum size), emits
+patch rows as (temporal, channel, y, x) in the reference's raster order, and expands
+`<|image_start|> 200080`, `(grid/4) x <|patch|> 200092`, `<|image_end|> 200081`; video is
+`<|vid_start|>`, then per frame group `Time: {t:.1f}s` (tokenised text), the group's `<|video|>
+200091` tokens and a `<|vid_frame_separator|> 200087`, and `<|vid_end|> 200083` last, fps 2.0 at
+96 frames with a 144-token per-group budget.
+
+The tower differs from Qwen-VL's (`rad_block_vit.h`) in five ways, each visible in
+`rad_block_museglimmer_vision.h`:
+
+- **Window attention is a permutation, not a banded mask.** `window_order` computes the
+  InternVL-style reorder (windows of `pos_emb_height` = 32 patches a side, partitioned per frame,
+  ragged edges kept as smaller windows) from the coordinate planes, plus its inverse, the rope
+  positions and the per-window cu. Full-attention layers pass the frame `cu` unchanged: the
+  permutation moves rows within a frame, so frame boundaries survive it. Blocks run in window
+  order; the inverse gather restores it before `ln_post`.
+- **The rope positions are (col + 1, row + 1)**, not (row, col): the reference flips the two
+  components and offsets by one (`position_ids.flip(-1) + 1`). `window_order` emits them ready.
+- **The position table is resampled with zero-padding bilinear** (`grid_embed_pad`): at
+  half-pixel centres, align_corners=False, taps beyond the 32x32 table weighted zero. `grid_embed`
+  (Qwen-VL's) clamps to the border instead; they agree only at grids at or below the table.
+- **The merge is the reference's `pixel_shuffle`.** `pixtral_merge` folds each 2x2 block's four
+  patch rows into one row of 4 x width with the channels interleaved
+  (`[block, 4, width].permute(0, 2, 1)`); four consecutive rows concatenated instead would be a
+  different tensor, and the adapter's first linear (whose weights are trained on the interleaved
+  form) would read a permuted image.
+- **The DFlash drafter is declared from the same container** (`rad_block_muse_dflash.h`), when the
+  conversion merged `meta-models/Muse-Glimmer-30B-assistant` under `draft.` (`rad-convert
+  --draft-model`). Five plain layers over the residuals of trunk layers 1/13/25/37/49, SwiGLU,
+  per-head q/k gains, no attention gate, no Markov head and no candidate selector: the head is the
+  trunk's own `output.weight` and the proposal is its plain argmax over the last `block_size - 1`
+  rows (the anchor row predicts nothing, so `steps()` is 15 of a 16-row block). It shards with the
+  trunk at tp (q/k/v/gate_up by rows, o/down by columns, an all_reduce after each; the block's rows
+  embed from the trunk's vocab-sharded table, so the partial lookup gets an exact all_reduce of its
+  own, like the trunk's embedding) and its argmax
+  is distributed over the vocab-sharded head (`row_topk` with `vocab_off` → `all_gather` →
+  `pair_argmax`); buffers are sized by `max_seqs * steps` and the head reads the predicting rows
+  through `out_ids`, so batches draft side by side.
+  Its seven matrices are block fp8 / MXFP4 like the trunk's (the recipe's `dspark.*` rules;
+  `DenseFP8`, an E4M3 activation per row and 128 of K), which is what the 53-tensor assistant
+  release is not: converted without them it stayed bf16 and 4.76 GiB of the 26.5 GiB container,
+  read in full every draft step. It also declares a **short block** of 4 rows / 3 drafts
+  (`rad_drafter_short_block`; `--draft-short-from 2`), since the same graph is ranged by rows.
+  Measured on one 30B trunk card (`museglimmer-30b-nvfp4.rad` and the drafter container, 300-token
+  prompts, spec against the trunk's own no-speculation numbers):
+
+  | | tp 1 b1 | tp 1 b4 (aggregate) | tp 2 b1 | tp 2 b2 | tp 2 b4 |
+  |---|---|---|---|---|---|
+  | no drafter | 51.7 | 51.5 (206) | 52.1 | 51.4 (103) | 51.4 (206) |
+  | bf16 drafter | 57.2 | 51.5 (202) | 57.2 | 32.7 (130) | 32.7 (130) |
+  | block fp8 / MXFP4 drafter | **89.9** | **57.0 (228)** | **65.5** | **55.0 (110)** | 41.7 (167) |
+
+  The tp 2 b2/b4 rows of the quantised drafter measured the batched drafts while they were broken
+  (the shifted read below scored each sequence's neighbour's anchor as its first draft, so batched
+  acceptance sat near single digits and the drafter paid pure overhead). With the head reading
+  `out_ids`, batched acceptance returns to single-stream levels: measured on the NVFP4 +
+  quantised-drafter container at tp 2, 500-token answers, four streams, **18.0-19.9%** acceptance
+  and **196-208 tok/s wall** against **52.3 tok/s a stream** on the drafter-less container; single
+  stream runs **121-205 tok/s, 2.3-3.9x** the drafter-less container's 52.3.
+
+  The bf16 drafter paid 4.76 GiB of read a draft step, which dominated the step and is why tp 2's
+  batches lost; quantising it takes that to 1.42 GiB and the container from 26.51 to 23.17 GiB.
+  The two remaining losses at tp 2/b4 (~38 ms a speculative step against 19.8 ms plain, with the
+  short block at either 4 or 2 rows) are the drafter's per-step work, not its read.
+  **The workload sets the win.** Fresh prose is the drafter's floor and a rewrite/transcription task
+  its ceiling: tp 2, one stream, per stream 52.1 -> 60.7 tok/s on prose, 52.1 -> 76.3 on a Python
+  script written from scratch, 51.9 -> 86.4 on a script reproduced and re-documented, with the
+  draft-acceptance metric reading 3.7% / ~6% / 8.5% on those three. At two sequences the same
+  order holds (+8% / +1% / +36%), and at four the drafter loses in all three (~40-42 against
+  ~49-50), which is the step's fixed cost, not the text.
+  **The head reads the scheduler's `out_ids`**, gathered out of the staged block (`w.hg`): one
+  query-pass entry per drafting sequence, `block` rows, and `out_ids` its last `depth` rows (the
+  scheduler's block_query fills them from each entry's own `hidden_row`). "The last `depth` rows
+  of the staged block" -- an earlier read, kept when a chunked prefill handed `out_ids` that were
+  not block-local -- coincides with `out_ids` only while every staged sequence drafts; at two or
+  more it drops each sequence's first mask row and scores its neighbour's anchor row, whose
+  logits pose as that sequence's first draft. Measured, one card on the rewrite task single
+  stream: **108.5 tok/s** (2.09x the 51.9 the same prompt gets with no drafter), position-0
+  acceptance 79.8%; at four streams the shifted read's acceptance collapses to a few percent
+  while the text stays clean, because every rejected draft changes no token.
+  **Fusions.** `gate_up|silu|quantise` is one launch (`gemm_nt_q_gated_mx` over the MXFP4 weight,
+  `gemm_nt_q_gated` over block fp8), verified and measured: tp 2 b1/b2/b4 64.9/55.6/42.5 tok/s
+  against 65.5/55.0/41.7 unfused -- equal within noise, so ten fewer launches a step is not what
+  the speculative step spends its ~38 ms on. `rmsnorm_quant_fp8` (norm + quantise in one launch)
+  is *not* usable here: declaring it makes the engine lay the drafter's fp8 attention weights out
+  in `r4d.fp8.w.frag64`, and a weight in that form cannot be read where it lies, so a weight the
+  planner puts on the mapped tier refuses to start ('...was placed on the mapped tier ... its
+  stored form is not the container's'). Reproduced with and without the `rad_op_declared` probe,
+  with the gated fold on and off; not with it undeclared.
+- **The adapter activates twice**: `gelu(fc2(gelu(fc1(x))))`, then a bias-less projection to the
+  text width, then a weightless RMS norm (`perception_emb_norm`, the text model's eps) before the
+  rows scatter into the embedding.
+- **The vision layer rule counts from the first block and always makes the last full** (the
+  reference config's derivation); the shipped array is checked against that rule and a
+  disagreement is refused.
+
+**Linears.** Each trunk weight is served as its encoding stores it:
+
+| recipe rule | served | activation |
+|---|---|---|
+| none (bf16) | `gemm_nt` | bf16 |
+| `codes=u4\\|u5 zero=u8 group=128 scale=f16` (CT-INT4) | `gemm_nt_q` w4a8i8_asym, decode band at w4a16_asym | int8, a scale per (row, 128) (`quant_act_i8g`) |
+| `codes=i8 group=128 scale=bf16` | `gemm_nt_q` i8a8 | int8, an f32 scale per (row, 128) (`quant_act_i8g`) |
+| `codes=i4\\|i8 group=128 scale=f16` (`museglimmer-30b-w4a8.recipe`) | `gemm_nt_q` w4a8 / w8a8 | int8, one scale a row (`quant_act_i8`; the grouped producer paired with these GEMMs makes NaN logits, as in gemma4_bf16) |
+
+The tower's weights are never quantised: a container that quantises them is refused by name.
+
+**Drafting.** Meta's DFlash drafter for this model taps trunk layers 1, 13, 25, 37, 49 and lives
+in its own checkpoint, which this tree has no fixture for; the trunk is served alone, and a
+drafter container would wire through `rad_block_dflash2.h` like gemma3's.
+
+---
+
 # `qwenimage21`: Qwen-Image 2.1 and 2.1-Turbo, an image generator
 
 `arch/qwenimage21` declares a generator (`rad_declare_generator`), which makes the program a

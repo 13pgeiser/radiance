@@ -1,0 +1,52 @@
+# museglimmer-30b-modelopt-nvfp4.recipe -- NVIDIA's ModelOpt NVFP4 release of Muse Glimmer 30B
+# (nvidia/Muse-Glimmer-30B-NVFP4): FP8 attention projections, NVFP4 MLPs and lm_head.
+#
+#   rad-convert <the NVFP4 release> --recipe data/recipes/museglimmer-30b-modelopt-nvfp4.recipe \
+#       --set quantization_config.quant_method=compressed-tensors -o muse-glimmer-30b-nvfp4.rad
+#
+# The release is ModelOpt's MIXED_PRECISION: the five attention projections of every layer are FP8
+# (e4m3 codes with one f32 scale per tensor); the MLP gate, up and down and the lm_head are NVFP4
+# (e2m1 codes, an e4m3 scale per 16 of K, times an f32 weight_scale_2 per tensor); the norms, the
+# embedding and the whole vision tower are bf16. The static input scales are not read: activations
+# are quantised from their own values at run time.
+#
+#   - The attention projections are per-layer mixed in this release: 180 of 260 are FP8, the rest
+#     NVFP4 (layers 24, 46, 48, 49, 50, 51 and others ship their q/k/v/gate/o at four bits). One
+#     `import` rule cannot serve both forms, so every attention projection is re-quantised with
+#     `rtn` to block fp8; on the FP8-sourced ones that re-expresses their own per-tensor scale at
+#     128x128, within 2^-8, and on the NVFP4-sourced ones it rounds four bits up to fp8.
+#   - No kernel reads NVFP4, so the MLPs and the head are made OCP-MXFP4 from their exact values
+#     (`fp4_e2m1`, an e8m0 exponent per 32 of K), the encoding and kernel of the quark mxfp4
+#     recipes. That rounds twice (e4m3 scales per 16 to a power of two per 32); q38's recipe
+#     measures the cost at 0.116 relative on the release's NVFP4 values. Keeping the MLPs block
+#     fp8 instead stays within 0.027 at a larger size.
+#   - The lm_head is NVFP4 in this release. Its 202048 rows are not a whole number of 128s, so it
+#     takes the per-row int8 grid (`codes=i8 group=128 scale=bf16`, i8a8) rather than block fp8.
+#   - The tower stays bf16: the plugin refuses a quantised tower weight by name, and the release
+#     ships none.
+#
+# The `--set` selects the plugin registered for the compressed-tensors descriptor; the import
+# renames the release's own quantization_config away, so without it the bf16 plugin is selected and
+# refuses the fp8/mxfp4 encodings by name.
+
+blk.*.attn_q.weight         rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_gate.weight      rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_k.weight         rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_v.weight         rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_output.weight    rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+
+blk.*.ffn_gate_up.weight    rtn     codes=fp4_e2m1 group=32 scale=e8m0
+blk.*.ffn_down.weight       rtn     codes=fp4_e2m1 group=32 scale=e8m0
+
+output.weight               rtn     codes=i8 group=128 scale=bf16
+
+# The drafter, when one is merged (--draft-model <the 30B-assistant release>): the same encodings
+# as the trunk's own attention and MLPs, so the 53 tensors it ships in bf16 stop costing 4.76 GiB
+# of read a draft step (and 3.5 GiB of the container). Its head is the trunk's, already int8.
+dspark.blk.*.attn_q.weight       rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+dspark.blk.*.attn_k.weight       rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+dspark.blk.*.attn_v.weight       rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+dspark.blk.*.attn_output.weight  rtn     codes=fp8_e4m3 block=128x128 scale=bf16
+dspark.blk.*.ffn_gate_up.weight  rtn     codes=fp4_e2m1 group=32 scale=e8m0
+dspark.blk.*.ffn_down.weight     rtn     codes=fp4_e2m1 group=32 scale=e8m0
+dspark.fc.weight                 rtn     codes=fp4_e2m1 group=32 scale=e8m0

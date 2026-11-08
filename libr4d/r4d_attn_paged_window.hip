@@ -1297,7 +1297,9 @@ extern "C" {
     int r4d_rad_attn_window_h##HD##_gqa##G##_fp8(const RadArgs* a, RadStream s) {                           \
         return r4d_win::launch_attn<HD, G, true>(a, s);                                                \
     }
-R4D_WIN_DEF(128, 1)
+/* h128 gqa16: Muse Glimmer's sliding layers, 32 query heads over 2 KV heads; the same
+ * launch_attn the sink variant below already runs at this geometry. */
+R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 16)
 R4D_WIN_DEF(256, 1) R4D_WIN_DEF(256, 2) R4D_WIN_DEF(256, 4) R4D_WIN_DEF(256, 8)
 R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) R4D_WIN_DEF(512, 16)
 #undef R4D_WIN_DEF

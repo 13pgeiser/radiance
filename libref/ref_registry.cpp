@@ -172,6 +172,10 @@ static const RadOperandSpec oLayernorm[] = { OPD("x"), WGT("w"), WGT_O("b"), OUT
 /* A learned position table resampled to each row's grid and added in (a vision tower's). */
 static const RadParamSpec pGridEmbed[] = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype") };
 static const RadOperandSpec oGridEmbed[] = { INOUT("x"), WGT("table"), OPD("coord") };
+/* window_order: the window permutation of one pass, from the coordinate planes alone. */
+static const RadParamSpec pWindowOrder[] = { P_INT("M"), P_INT("window") };
+static const RadOperandSpec oWindowOrder[] = { OPD("crd"), OPD_O("cu"), OUT("idx"), OUT("inv"),
+                                               OUT("pos"), OUT("cuw") };
 /* grid_embed_cpe adds the rows a segment carries ahead of its patches (n_prefix, `prefix`). */
 static const RadParamSpec pGridEmbedCpe[] = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype"),
                                               P_INTO("n_prefix") };
@@ -1225,6 +1229,23 @@ static const RadOpSchema kSchemas[] = {
   "`coord` is [4, M] -- row, column, grid height, grid width -- and the position is sampled "
   "bilinearly with the grid's corners on the table's corners (align_corners), edge taps clamped. "
   "The taps are summed in f32 and rounded to x's dtype, then added to x and rounded again." },
+{ "grid_embed_pad", ARR(pGridEmbed), ARR(oGridEmbed),
+  "x[m] += the table resampled at row m's grid position in the half-pixel-centre form "
+  "(align_corners=False) with grid_sample's padding_mode=\"zeros\": per axis taps at floor(src) "
+  "and floor(src) + 1 of src = (i + 0.5) * side / size - 0.5, each carrying the hat weight "
+  "(1 - |src - tap|)+, and a tap whose UNCLAMPED index falls outside the table contributes zero "
+  "rather than reading an edge. Same operands and tap order as `grid_embed`; equal to it whenever "
+  "the grid fits the table, different only when a grid upsamples past it (Muse's case)." },
+{ "window_order", ARR(pWindowOrder), ARR(oWindowOrder),
+  "The window-attention permutation of one encoder pass (HF's get_vision_window_index) computed "
+  "from the coordinates alone: `crd` [4, P] i32 is row, column, segment height, segment width per "
+  "patch and `cu` [S+1] i32 the per-frame segment boundaries. Windows of `window` patches "
+  "partition each segment, window-row-major, ragged at the segment's right and bottom edges, "
+  "patches raster within a window and windows never across segments. Outputs i32: `idx` [P], "
+  "slot -> source patch (the gather index); `inv` [P], the inverse; `pos` [2, P], each slot's rope "
+  "positions (col + 1, row + 1), component-major like the planes; `cuw` [P+1], the cumulative "
+  "window boundaries in the permuted order, n_windows + 1 entries used. `M` bands the pass; slots "
+  "past M are the identity. `window` <= 0 is the identity permutation, cuw = cu." },
 { "grid_embed_aa", ARR(pGridEmbed), ARR(oGridEmbed),
   "x += the side x side table resampled as torch's F.interpolate(bilinear, align_corners=False, "
   "antialias=True) resamples it to the row's grid -- SigLIP2's position embedding: per axis a "
@@ -2379,6 +2400,12 @@ SIMPLE("ref_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT
        ref_layernorm),
 SIMPLE("ref_grid_embed", "grid_embed", "elem",
        "bilinear resample of a learned position grid, added in", DT_FLOAT, ref_grid_embed),
+SIMPLE("ref_grid_embed_pad", "grid_embed_pad", "elem",
+       "half-pixel bilinear resample of a position grid, zero-padded taps, added in", DT_FLOAT,
+       ref_grid_embed_pad),
+SIMPLE("ref_window_order", "window_order", "elem",
+       "the window-attention permutation of one pass, from its coordinates", DT_ANY,
+       ref_window_order),
 SIMPLE("ref_grid_embed_aa", "grid_embed_aa", "elem",
        "antialiased half-pixel bilinear resample of a position grid, added in", DT_FLOAT,
        ref_grid_embed_aa),

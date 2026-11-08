@@ -1,0 +1,44 @@
+# museglimmer-30b-nvfp4.recipe -- NVIDIA's ModelOpt NVFP4 release of Meta's Muse Glimmer 30B
+# (nvidia/Muse-Glimmer-30B-NVFP4): FP8 attention projections, NVFP4 MLPs and lm_head.
+#
+#   rad-convert /srv/fastseek/models/muse-glimmer-nvfp4 --recipe data/recipes/museglimmer-30b-nvfp4.recipe -o muse-glimmer-30b-nvfp4.rad
+#
+# The release is ModelOpt's mixed precision: the five attention projections (q, gate, k, v, o) are
+# FP8 with a scale per [128 x 128] block; the MLP gate/up/down and the lm_head are NVFP4 (e2m1
+# codes, an e4m3 scale per 16 of K, times an f32 weight_scale_2 per tensor). The norms, the
+# embedding, the 50-block vision tower and the adapter stay bf16 as shipped.
+#
+# An imported quantisation's descriptor is a tool name, not a served form: the checkpoint reader
+# renames quantization_config.* to imported_quantization_config.* and the plugin chosen is the
+# family's ("museglimmer", "") plugin. The reading plugin must therefore serve each weight's
+# encoding as the container states it.
+#
+#   - The FP8 attention projections keep their codes: the import writes each tensor's scale as the
+#     block plane the block-fp8 GEMM reads, rounded to bf16. K is 6656 and N is 4096 or 256, whole
+#     numbers of 128s, so the block grid lands exactly.
+#   - No kernel reads NVFP4, so the MLPs are made OCP-MXFP4 (fp4_e2m1, an e8m0 scale per 32 of K,
+#     the encoding q38-27b-quark-mxfp4-df2.recipe serves) from their exact NVFP4 values. That rounds
+#     twice (e4m3 scales per 16 to a power of two per 32); the same conversion on Qwen3.8-27B cost
+#     0.116 relative error against the release's NVFP4 values (see q38-27b-modelopt-nvfp4.recipe).
+#     `codes=fp8_e4m3 block=128x128 scale=bf16` on the two MLP rules instead keeps them within
+#     0.027 at 28.2 GiB of weights against 20.8 -- about 8 GiB more than the MXFP4 trunk below.
+#   - The head is int8, a scale per [1 x 128] (its 202048 rows are whole 16s; a 128x128 block grid
+#     would not land, 202048 not being a multiple of 128). It is more precise than the release's
+#     NVFP4 head and 1.35 GiB.
+#   - The embedding table and the vision tower stay bf16: the embedding is read as a lookup table
+#     and the tower's weights are never quantised (the plugin refuses a container that quantises
+#     them).
+#
+# Trunk size at these rules is about 21 GiB of weights (4.6 FP8 attention + 11.6 MXFP4 MLPs +
+# 1.35 int8 head) beside 2.7 GiB of embedding and 3.6 GiB of tower: it serves from one 32 GiB card.
+
+blk.*.attn_q.weight                  import  block=128x128 scale=bf16
+blk.*.attn_gate.weight               import  block=128x128 scale=bf16
+blk.*.attn_k.weight                  import  block=128x128 scale=bf16
+blk.*.attn_v.weight                  import  block=128x128 scale=bf16
+blk.*.attn_output.weight             import  block=128x128 scale=bf16
+
+blk.*.ffn_gate_up.weight             rtn     codes=fp4_e2m1 group=32 scale=e8m0
+blk.*.ffn_down.weight                rtn     codes=fp4_e2m1 group=32 scale=e8m0
+
+output.weight                        rtn     codes=i8 group=128 scale=bf16

@@ -1382,10 +1382,13 @@ void Checkpoint::detect_import() {
                           "; it is read in groups of 16";
         if (algos.empty() && import_why_.empty())
             import_why_ = "ModelOpt's quantization_config names no quant_algo";
+        /* W4A16_NVFP4 is the same NVFP4 weight with bf16 activations, which is what this reader
+         * serves either way: activations are quantised from their own values, never from a stored
+         * input scale. NVIDIA's Muse Glimmer release states it per layer beside FP8. */
         for (const std::string& a : algos)
-            if (a != "NVFP4" && a != "FP8" && import_why_.empty())
-                import_why_ = "ModelOpt's quant_algo '" + a + "' is not one this reads; NVFP4 "
-                              "and FP8 (per tensor), alone or per layer, are";
+            if (a != "NVFP4" && a != "W4A16_NVFP4" && a != "FP8" && import_why_.empty())
+                import_why_ = "ModelOpt's quant_algo '" + a + "' is not one this reads; NVFP4, "
+                              "W4A16_NVFP4 and FP8 (per tensor), alone or per layer, are";
         if (import_why_.empty()) import_ = Import::ModelOpt;
         else import_why_ = "modelopt: " + import_why_;
     } else if (qm == "paroquant") {
