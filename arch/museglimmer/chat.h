@@ -53,9 +53,13 @@ inline const RadChatFormat* muse_chat_format() {
         x.string_value = RAD_CHAT_VALUE_RAW;   /* the template writes string arguments raw */
         x.other_value = RAD_CHAT_VALUE_JSON;   /* booleans, numbers, arrays, objects as tojson */
         x.value_newlines = 1;
-        static const char* const kTriggers[] = {"<atem:function_calls>"};
-        x.triggers = kTriggers;
-        x.n_triggers = 1;
+        /* No grammar triggers: the reference deployment (vLLM's --tool-call-parser muse) runs
+         * unconstrained and parses whatever the model writes. A trigger arms the lazy tool-call
+         * grammar, and with the DFlash drafter the trigger fires mid-verify -- inside drafted
+         * text -- at the reasoning-to-call boundary, which spins the sampler and loops the
+         * channel header (measured: drafter on = the header repeats 3-4x and the reply stalls;
+         * drafter off = one header, clean call). The streaming parser reads natural ATEM as
+         * it is. */
         return x;
     }();
     return &f;

@@ -1149,6 +1149,7 @@ struct ReplyStream::Impl {
     explicit Impl(const ReplyParser::Impl& p) : P(p), F(p.fmt->impl()) {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
+        think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
         if (P.anywhere) {
             text_dfa = P.calls ? &F.text_think : &F.think_only;
             n_open = P.calls ? F.openers.size() : 0;
@@ -1211,6 +1212,16 @@ struct ReplyStream::Impl {
     std::string vheld;
     size_t      vs_pos = 0;
     bool        fenced = false;
+    /* Channel-scoped protocols (Muse): with tools on, a trailing `to=NAME<|message|>` while
+     * reasoning streams is the handoff to a tool call, not reasoning text. The reasoning's
+     * tail is held until it cannot grow into framing or a header; a completed tool-channel
+     * header is dropped along with everything after it -- the section opener is where the
+     * call machinery takes over. Without the hold the header lands in the reasoning stream,
+     * and a model that hesitates at the handoff repeats it (observed on Muse Glimmer: three
+     * or four `to=read<|message|>` headers before the section, under speculative decoding). */
+    bool        think_hold_on = false;
+    std::string think_hold;
+    bool        think_handoff = false;
 
     /* The argument object being read: its open brackets; whether a key (not a value) is being
      * read; a separator read but not yet written (written only once the next member shows the
@@ -1293,12 +1304,108 @@ struct ReplyStream::Impl {
 
     void think_out(const char* p, size_t n) {
         if (n == 0) return;
+        if (think_handoff) return;   /* past the tool-channel header: call framing, dropped */
         touch(0);
-        if (think_text) { msg.reasoning.append(p, n); return; }
-        for (size_t i = 0; i < n; ++i)
-            if (!is_blank((unsigned char)p[i])) { think_text = true; break; }
-        think_pend.append(p, n);
-        if (think_text) { msg.reasoning += think_pend; think_pend.clear(); }
+        if (!think_hold_on) {
+            if (think_text) { msg.reasoning.append(p, n); return; }
+            for (size_t i = 0; i < n; ++i)
+                if (!is_blank((unsigned char)p[i])) { think_text = true; break; }
+            think_pend.append(p, n);
+            if (think_text) { msg.reasoning += think_pend; think_pend.clear(); }
+            return;
+        }
+        touch(0);
+        think_hold.append(p, n);
+        flush_think_hold(false);
+    }
+
+    void emit_reasoning_upto(size_t emit) {
+        if (emit == 0) return;
+        const std::string part = think_hold.substr(0, emit);
+        if (think_text) { msg.reasoning += part; }
+        else {
+            for (size_t i = 0; i < part.size(); ++i)
+                if (!is_blank((unsigned char)part[i])) { think_text = true; break; }
+            think_pend += part;
+            if (think_text) { msg.reasoning += think_pend; think_pend.clear(); }
+        }
+    }
+
+    /* The handoff position from the last `<|eom|>`: the tail reads as the tool-channel
+     * header -- optional `<|start|>assistant`, ws, `to=`, recipient name bytes (never
+     * `user`: that transition matches the reply close above and is consumed by it), then
+     * `<|message|>` or a prefix of it while the header streams. npos: no handoff. */
+    size_t tool_handoff_at() const {
+        static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
+        /* The framing is bounded (terminator + assistant + `to=` + a recipient + the message
+         * marker); scanning only the tail keeps a byte-at-a-time stream linear. */
+        const size_t wstart = think_hold.size() - std::min(kHoldWindow, think_hold.size());
+        size_t p = std::string::npos;
+        for (size_t q = think_hold.find(eom, wstart); q != std::string::npos;
+             q = think_hold.find(eom, q + 1))
+            p = q;
+        if (p == std::string::npos) return std::string::npos;
+        size_t k = p + eom.size();
+        if (think_hold.compare(k, start.size(), start) == 0) k += start.size();
+        while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
+        if (think_hold.compare(k, to.size(), to) != 0) return std::string::npos;
+        return p;   /* everything from `<|eom|>` on is the tool call's framing */
+    }
+
+    /* Muse's channel protocol, per the reference parsers (vLLM's muse reasoning/tool
+     * parsers; llama.cpp PR #26841): reasoning streams until `<|eom|>`, and the model
+     * sometimes leaves the analysis channel WITHOUT it, opening a tool channel directly
+     * (`<|start|>assistant to=read<|message|>`) -- a documented model-side defect. So the
+     * reasoning's tail is held while it could still grow into that framing, and once the
+     * handoff is detected everything from the header on is dropped: the call machinery
+     * (the section + invoke tags) has already produced the tool_calls events. */
+    void flush_think_hold(bool final_feed) {
+        if (think_handoff) return;   /* past the handoff: framing, dropped */
+        size_t emit = think_hold.size();
+        const size_t handoff = tool_handoff_at();
+        if (handoff != std::string::npos) {
+            emit = handoff;
+            think_handoff = true;
+        } else if (!final_feed) {
+            /* Hold a tail that could still grow into the handoff framing: a partial
+             * `<|eom|>` / `<|start|>` / `<|message|>` marker, or a trailing ` to=NAME`. */
+            static const std::string markers[] = {"<|eom|>", "<|start|>", "<|message|>"};
+            for (const std::string& mk : markers)
+                for (size_t k = std::min(mk.size(), think_hold.size()); k > 0; --k)
+                    if (think_hold.compare(think_hold.size() - k, k, mk, 0, k) == 0)
+                        emit = std::min(emit, think_hold.size() - k);
+            const size_t wstart_t = think_hold.size() - std::min(kHoldWindow, think_hold.size());
+            size_t at = std::string::npos;
+            for (size_t q = think_hold.find("to=", wstart_t); q != std::string::npos;
+                 q = think_hold.find("to=", q + 1))
+                at = q;
+            if (at != std::string::npos) {
+                bool tail = true;
+                for (size_t k = at + 3; k < think_hold.size(); ++k)
+                    if (!is_name_byte((unsigned char)think_hold[k])) { tail = false; break; }
+                if (tail) {
+                    size_t a = at;
+                    while (a > 0 && is_ws((unsigned char)think_hold[a - 1])) --a;
+                    emit = std::min(emit, a);
+                }
+            }
+            if (emit >= think_hold.size()) {
+                emit_reasoning_upto(emit);
+                think_hold.clear();   /* nothing held: everything goes out now */
+                return;
+            }
+        }
+        if (emit > 0) emit_reasoning_upto(emit);
+        think_hold.erase(0, emit);
+        if (final_feed) think_hold.clear();
+    }
+
+    /* The tail the framing scans read; a longer tail is real reasoning, never framing. */
+    static constexpr size_t kHoldWindow = 160;
+
+    static bool is_name_byte(unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.' || c == '-';
     }
 
     void text_out(const char* p, size_t n) {
@@ -2066,10 +2173,11 @@ struct ReplyStream::Impl {
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
-            if (hit == 0) { trail = 0; st = St::ThinkCloseWs; }
+            if (hit == 0) { flush_think_hold(true); trail = 0; st = St::ThinkCloseWs; }
             else if (hit > 0) {
                 const std::string& marker = d.pattern(hit);
                 if (!F.section_open_core.empty() && marker == F.section_open_core) {
+                    flush_think_hold(true);
                     open_section();
                     st = St::Text;
                 } else if (!F.section_open_core.empty() && !section_active) {
@@ -2935,6 +3043,7 @@ struct ReplyStream::Impl {
         }
         hold.clear();
         ds = 0;
+        if (think_hold_on) flush_think_hold(true);
         if (!think_text) think_pend.clear();
         content.finish(msg.content);
         if (cur >= 0) publish(cur, true);
