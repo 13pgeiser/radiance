@@ -374,6 +374,8 @@ struct Model {
     /* The routed arm's planes by (experts, width): layers of one class share them. */
     std::map<std::pair<int64_t, int64_t>, MoeFP8::Wire> classes;
     rad_weight token = 0, head = 0, final_gain = 0;
+    /* The llama.cpp block of the head (rad_ggml.h); null when it is a plain weight. */
+    const char* head_type = nullptr;
     rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0;
     /* The vision encoder (C-RADIO and its projector) and the scatter of its rows over the token
      * embeddings they replace. */
@@ -736,7 +738,7 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
     lw.ast    = decl_b(b, nm.f("lili_ast"),   A, {dg.max_seqs, lc.hs});
     lw.an     = decl_b(b, nm.f("lili_an"),    A, {dg.max_seqs, lc.hs});
     lw.aout   = decl_b(b, nm.f("lili_aout"),  A, {dg.max_seqs, lc.fdim});
-    RAD_ARCH_TRY(m.lili.declare(b, nm, dg, lc, m.head, m.token, "draft", lw));
+    RAD_ARCH_TRY(m.lili.declare(b, nm, dg, lc, m.head, m.token, "draft", lw, m.head_type));
     m.have_df = true;
 
     RadDrafterDecl drf{};
@@ -899,8 +901,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           nm.ckpt("language_model.backbone.norm_f.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    /* The head as the release holds it: when its planes name a llama.cpp block (rad_ggml.h) it is
+     * declared at the codes' dtype and served with logits_gemm_ggml (deepseek41's rule); m.head_type
+     * names that block for the op, and stays null when the head is a plain weight. */
+    RadEncoding he{};
+    int64_t hblk = 0;
+    m.head_type = weight_enc(b, nm.f("output.weight"), &he) ? ggml_type_of(he, &hblk) : nullptr;
+    m.head = decl_w(b, nm.f("output.weight"), m.head_type ? ggml_codes_dtype(he) : (uint32_t)RAD_BF16,
+                    { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     m.embed = rw(b,
@@ -994,13 +1002,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_STR("dtype", "bf16")),
                          RAD_NOWEIGHTS),
                   { m.final_hidden }, { m.logit_input });
-    m.head_op =
-        rw(b,
-           RAD_OP(b, "logits_gemm",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                             RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", "bf16")),
-                  RAD_WEIGHTS(m.head)),
-           { m.logit_input }, { m.logits });
+    if (m.head_type)
+        m.head_op = rw(b, RAD_OP(b, "logits_gemm_ggml",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                            RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                            RAD_STR("type", m.head_type), RAD_STR("dtype", "bf16")),
+                                 RAD_WEIGHTS(m.head)),
+                      { m.logit_input }, { m.logits });
+    else
+        m.head_op = rw(b, RAD_OP(b, "logits_gemm",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                            RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                            RAD_STR("dtype", "bf16")),
+                                 RAD_WEIGHTS(m.head)),
+                      { m.logit_input }, { m.logits });
     if (!m.embed || !m.norm || !m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.n_taps > 0) RAD_ARCH_TRY(declare_lilicorr(b, meta, ctx, m, (int)s.n_layer));
     int64_t n_m = 0, n_e = 0, n_a = 0;
