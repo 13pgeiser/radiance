@@ -50,7 +50,7 @@ struct MemReader {
     int64_t  pos = 0;
 };
 
-int mem_write(void* op, const uint8_t* buf, int n) {
+int mem_write(void* op, uint8_t* buf, int n) {
     MemFile* f = static_cast<MemFile*>(op);
     const int64_t end = f->pos + n;
     if (end > (int64_t)f->data.size()) f->data.resize((size_t)end);
