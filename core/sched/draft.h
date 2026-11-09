@@ -25,6 +25,22 @@
  * shape that must be recorded before it plays (runtime/ctx.h). `max_depth` stays the ceiling and
  * everything is sized for it.
  *
+ * T is measured only at depths a step runs, so a depth D never chose stays an estimate. On a MoE
+ * the estimate's shape (the prior, 6% a draft) is far too flat once several rows share a step:
+ * each verify row reads its own routed experts, and the rows' union grows with the depth. D would
+ * then never leave the depth the prior picked, though a shallower one is measurably faster. So
+ * once D has held, a step class probes a neighbouring depth (D-1, or D+1 where some stop reaches
+ * it) whose time is untrusted or older than kProbeEvery of that class's steps: a warm-up at that
+ * depth where its key has none (a new pass shape records before it plays), then kProbeSteps steps
+ * each at that depth and at D, alternated in blocks (kProbeBlock), so both are timed at the same
+ * context and row mix (a
+ * MoE's step grows several percent per thousand tokens of context, and a new request starts it
+ * low again). The ratio of the two sides' medians prices that depth against D from then on. Past
+ * its first choice, D moves only to a depth paired with it so, or else whose time in the class is
+ * trusted: kCostTrust samples past the first kCostWarm of its key, which are dropped once a later
+ * one arrives. An estimate never moves D; a probe measures instead, one depth at a time. A probe
+ * changes only how many drafts a step verifies, never what is accepted.
+ *
  * The policy is for serial drafters only (Scheduler::init): a block drafter proposes its block in
  * one pass and prompt lookup runs none, so neither pays per-round cost.
  *
@@ -61,6 +77,10 @@ public:
         /* The adaptive policy: `--draft-window adaptive` with a serial drafter, decided by
          * Scheduler::init. Off, the depth is max_depth. */
         bool adapt = false;
+        /* Decode steps after start whose times are not kept: a new engine's first steps run
+         * several times slower than its steady ones (recordings, caches, expert placement), for
+         * a few hundred steps, and would seed every early mean high. 0 keeps every step. */
+        int  warmup_steps = 0;
     };
 
     /* ---------------------------------------------------------- the policy's constants
@@ -102,9 +122,35 @@ public:
      * trade. A constant because a row's share cannot be separated from the head's rounds in step
      * times keyed by depth. */
     static constexpr double kDraftMinChance = 0.1;
-    /* Step times are kept per running-row class: 1, 2-3, 4-7, 8-15, 16+. Cost moves with how many
-     * rows share the weight reads; power-of-two classes keep every key fed. */
-    static constexpr int kCostClasses = 5;
+    /* Step times are kept per running-row count, 1 to 15 each and 16 up together. Cost moves with
+     * how many rows share the weight reads, and on a MoE steeply even between neighbours (each row
+     * reads its own experts: 4 rows and 7 differ by a third), so a class of several counts would
+     * time two depths at different mixes of them and compare those. A count not yet timed borrows
+     * the nearest one's time (step_cost). */
+    static constexpr int kCostClasses = 16;
+    /* A neighbouring depth's time in a class is refreshed once it is older than 1024 of that
+     * class's drafting steps (an untrusted one is probed at once): about 15 s of decode at one
+     * sequence. A probe runs kProbeSteps steps at a depth usually a few percent worse, so at
+     * 256 the probes cost a measurable ~1.5% of a single stream's rate; at 1024 they are ~1% of
+     * the steps, and a context still grows little between refreshes. */
+    static constexpr int kProbeEvery = 1024;
+    /* A probe's steps on each side (it alternates its depth and the one it left): as many as the
+     * hold, so each side's median is several samples deep. */
+    static constexpr int kProbeSteps = kHold;
+    /* It alternates in blocks of 4 steps, not step by step. A step's time is its verify plus the
+     * draft rounds after it, and those rounds draft for the next step at the depth then in force,
+     * while a step verifies what the rounds before it drafted: the first step after a switch is
+     * timed at one depth's verify and the other's rounds, under the smaller depth's key. Switching
+     * every step would time every step so and squeeze the two sides' ratio toward one; in blocks,
+     * three steps of four are clean, and each side's median passes over its one mixed step. */
+    static constexpr int kProbeBlock = 4;
+    /* A key's first samples are a warm-up: a pass shape is recorded on its second sighting and
+     * played from the third (runtime/ctx.h), so the first two steps of a new depth run slower than
+     * the depth does. They stand as the key's mean until a third arrives, which restarts it. */
+    static constexpr int kCostWarm = 2;
+    /* Samples past the warm-up before a key is trusted (a move target), as many as the outlier
+     * clip needs before it trusts a mean. */
+    static constexpr int kCostTrust = 4;
 
     int  configure(const Params& p);
     const Params& params() const { return p_; }
@@ -140,6 +186,16 @@ public:
     int  plan_step(DraftAdapt* const* seq, int n_seq, int n_rows);
     /* The step depth in force: 0 before the first step chose one. */
     int  step_depth() const { return step_d_; }
+    /* Probes started (a neighbouring depth run to time it), and whether one is running. */
+    int64_t probes() const { return probes_; }
+    bool    probing() const { return probe_d_ > 0; }
+    /* A depth's time over D's at `n_rows`, as a probe paired them; 0 when it is not paired with
+     * the D in force. For tests and logs. */
+    double  pair_ratio(int depth, int n_rows) const {
+        if (depth < 1 || depth > RAD_SCHED_MAX_SPEC || n_rows < 1) return 0.0;
+        const int c = cost_class(n_rows);
+        return pair_ref_[c][depth] == step_d_ ? pair_r_[c][depth] : 0.0;
+    }
     /* The deepest window a step at depth D carries: D capped at the deepest stop it was chosen
      * over; the ceiling before the first choice or with the policy off. Proposals from outside
      * the head (prompt lookup) are held to it, so they add no deeper pass shape. */
@@ -152,6 +208,8 @@ public:
      * samples; else the nearest measured key scaled by the prior's ratio (1 + 0.06 d); else the
      * unitless prior itself. */
     double step_cost(int depth, int n_rows) const;
+    /* Whether the key's time is trusted: kCostTrust samples past its warm-up. */
+    bool   cost_trusted(int depth, int n_rows) const;
     /* Samples behind a key: for tests and logs. */
     int64_t cost_samples(int depth, int n_rows) const;
 
@@ -208,6 +266,25 @@ private:
     /* T(d, class): the mean step time of each key, and the steps behind it. */
     double  cost_ms_[RAD_SCHED_MAX_SPEC + 1][kCostClasses] = {};
     int64_t cost_n_ [RAD_SCHED_MAX_SPEC + 1][kCostClasses] = {};
+    /* Drafting steps planned in each class, and that count when each key was last timed or
+     * probed: a key's age, in its own class's steps. */
+    int64_t class_steps_[kCostClasses] = {};
+    int64_t cost_at_[RAD_SCHED_MAX_SPEC + 1][kCostClasses] = {};
+    /* The probe in flight: its depth (0 = none), its class, the depth it left (its reference),
+     * the steps it has run and will run, its warm-up, and the warm-up samples still to drop. */
+    int32_t probe_d_ = 0, probe_c_ = 0, probe_from_ = 0;
+    int32_t probe_i_ = 0, probe_total_ = 0, probe_warm_ = 0, pair_skip_ = 0;
+    /* Its alternated samples: [0] at its depth, [1] at its reference. */
+    double  pair_v_[2][2 * kProbeSteps] = {};
+    int32_t pair_n_[2] = {};
+    /* Per class and depth: the depth a probe paired it with (0 = none), and its time over that
+     * depth's, from the two sides' medians. Kept both ways, so a move to the probed depth leaves
+     * the depth it left paired with it. */
+    int8_t  pair_ref_[kCostClasses][RAD_SCHED_MAX_SPEC + 1] = {};
+    double  pair_r_[kCostClasses][RAD_SCHED_MAX_SPEC + 1] = {};
+    int64_t probes_ = 0;
+    /* Steps still to pass before step times are kept (Params::warmup_steps). */
+    int64_t startup_left_ = 0;
 
     /* Fill a sequence's estimate from the prior and set its first stop. */
     void    start(DraftAdapt& s) const;

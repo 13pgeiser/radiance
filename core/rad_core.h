@@ -1014,6 +1014,10 @@ struct Config {
     int     spec_ngram_min = 2;
     int     spec_ngram_max = 4;
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
+    /* Under the adaptive window, decode steps after start whose times are not kept: an
+     * engine's first few hundred steps run several times slower than its steady ones
+     * (recordings, caches, expert placement). Not a flag; tests set 0. */
+    int     draft_warmup_steps = 256;
     /* A block drafter's short block (rad_drafter_short_block) from this many decoding sequences in
      * the step just run; 0 never. -1, auto: never for a chain, and from two for a tree
      * (rad_drafter_tree), whose nodes are verify rows every drafting sequence pays for. Ignored

@@ -1431,11 +1431,16 @@ radiance --model m.rad --num-speculative-tokens 6 --draft-window adaptive
 
 A serial draft head runs as many rounds as the deepest window in the step, so the depth is chosen per
 step: the one that maximises the tokens its sequences are expected to emit over the measured cost of
-such a step (every decode step's time by depth and sequence count; an unmeasured depth is priced from
-the nearest measured one). Under that depth each sequence stops at the first draft whose chance of
-being emitted is under one in ten. The depth moves only after eight steps and for a 2% gain, since
-each new window is a new pass shape and a new recording. A new sequence starts from what earlier
-sequences finished on.
+such a step, timed by depth and by each sequence count apart (on a MoE four sequences and seven
+differ by a third). Past its first choice the depth moves only to a depth that was timed against it:
+once it has held, the engine probes a neighbouring depth whose time is missing or more than 1024
+steps old, running that depth and the current one alternately in blocks of four steps, so both are
+timed at the same context, and prices it by the ratio of the two. An unmeasured depth is still priced
+from the nearest measured one for the first choice, but never moves the depth after it. The engine's
+first 256 decode steps after start are not timed. Under that depth each sequence stops at the first
+draft whose chance of being emitted is under one in ten. The depth moves only after eight steps and
+for a 2% gain, since each new window is a new pass shape and a new recording. A new sequence starts
+from what earlier sequences finished on.
 
 A block drafter proposes its whole block in one pass and each sequence verifies the first min(D,
 its stop) of it; prompt lookup as the only drafter is measured the same way, its drafts feeding each
