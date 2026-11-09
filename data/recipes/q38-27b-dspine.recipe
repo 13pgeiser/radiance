@@ -1,0 +1,35 @@
+# q38-27b-dspine.recipe -- AMD's Quark AWQ-MXFP4 Qwen3.8-27B with the DSpine drafter.
+#
+#   scripts/dspine_tables.py --drafter <tencent/Qwen3.8-27B-DSpine-b16> \
+#       --base <amd/Qwen3.8-27B-Quark-AWQ-MXFP4>/model.safetensors --out draft.dspine.safetensors
+#   rad-convert <amd/Qwen3.8-27B-Quark-AWQ-MXFP4> --draft-model <tencent/Qwen3.8-27B-DSpine-b16> \
+#       --add draft.dspine.safetensors --recipe q38-27b-dspine.recipe -o qwen3.8-27b-mxfp4-dspine.rad
+#
+# The trunk is q38-27b-quark-mxfp4-df2.recipe's trunk with ONE rule dropped: `output.weight` stays
+# bf16. DSpine's proposal tail multiplies the target's own head rows into two of its tables (tg and
+# tsv, built by scripts/dspine_tables.py from these very rows), and the reference reads them bf16.
+# The block-fp8 head the df2 recipes use moves that product's argmax, so the acceptance numbers
+# published for DSpine are not comparable with a requantised head. Cost: 1.17 GiB over fp8, against
+# the 108.9 -> 121.6 tok/s that a 2-bit head with the rescore bought DFlash2 at TP1 depth 7. The head
+# is read once per proposed token either way, so this is the one place to spend weight for parity.
+#
+# THE DRAFTER is quantised exactly as the released DFlash2 container quantises its own, so the two
+# acceptance numbers differ only in the drafter: fc and the five layers' linears at OCP-MXFP4. There
+# is no 2-bit draft-head copy here -- `dflash.draft_head.weight` is a DFlash2 plane, and DSpine's
+# candidate scoring goes through tg, which is bf16 and lives in the dspine.* planes this recipe names
+# no rule for. The bridge's matrices and the two derived tables are bf16 as the checkpoint and the
+# --add file carry them.
+#
+# dspine.tsv.weight is 480 MiB and dspine.tg.weight 240 MiB: vocabulary-wide tables are the price of
+# the greedy path. The drafter's own codebook (485 MiB) stays, since the block's anchor row reads a
+# code by token.
+
+blk.*.ssm_ab.weight                  cast dtype=bf16
+
+dflash.fc.weight                     rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_q.weight           rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_k.weight           rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_v.weight           rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_output.weight      rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_gate_up.weight      rtn  codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_down.weight         rtn  codes=fp4_e2m1 group=32 scale=e8m0
