@@ -462,6 +462,11 @@ int r4d_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
 int r4d_rad_gdn_gated_rmsnorm   (const RadArgs*, RadStream);
 int r4d_rad_dflash_conv         (const RadArgs*, RadStream);
 int r4d_rad_dflash_select       (const RadArgs*, RadStream);
+/* -- DSpine's bridge and its proposal tail (r4d_dspine_bf16.hip) -- */
+int r4d_rad_row_rms             (const RadArgs*, RadStream);
+int r4d_rad_dspine_read         (const RadArgs*, RadStream);
+int r4d_rad_dspine_gate         (const RadArgs*, RadStream);
+int r4d_rad_dspine_walk         (const RadArgs*, RadStream);
 
 /* -- the gated residual (r4d_hc_bf16.hip) -- */
 int     r4d_rad_hc_enter       (const RadArgs*, RadStream);

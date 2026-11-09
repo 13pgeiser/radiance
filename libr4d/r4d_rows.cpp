@@ -797,6 +797,57 @@ static const RadOperandSpec oDflashTree[] = {
     { "parents", RAD_OPD_OUT,    0 },
 };
 
+/* DSpine's bridge and its proposal tail: rows are the query pass's rows, `block` a sequence with
+ * the block's anchor first, so the previous row is the previous position of the same block
+ * (arch/common/rad_block_dspine.h). */
+static const RadParamSpec pRowRms[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "n", RAD_P_INT, RAD_REQUIRED },
+    { "eps", RAD_P_F64, RAD_OPTIONAL }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oRowRms[] = {
+    { "x",   RAD_OPD_IN,  0 },
+    { "rms", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pDspineRead[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "code_size", RAD_P_INT, RAD_REQUIRED },
+    { "block", RAD_P_INT, RAD_REQUIRED }, { "n_vocab", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oDspineRead[] = {
+    { "prj",      RAD_OPD_IN,     0 },
+    { "codebook", RAD_OPD_WEIGHT, 0 },
+    { "anchor",   RAD_OPD_IN,     0 },
+    { "codes",    RAD_OPD_OUT,    0 },
+};
+static const RadParamSpec pDspineGate[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "rank", RAD_P_INT, RAD_REQUIRED },
+    { "block", RAD_P_INT, RAD_REQUIRED }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oDspineGate[] = {
+    { "pack", RAD_OPD_IN,     0 },
+    { "bias", RAD_OPD_WEIGHT, 0 },
+    { "msg",  RAD_OPD_OUT,    0 },
+};
+static const RadParamSpec pDspineWalk[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "steps", RAD_P_INT, RAD_REQUIRED },
+    { "top_k", RAD_P_INT, RAD_REQUIRED }, { "rank", RAD_P_INT, RAD_REQUIRED },
+    { "n_embd", RAD_P_INT, RAD_REQUIRED }, { "n_vocab", RAD_P_INT, RAD_REQUIRED },
+    { "anchor_stride", RAD_P_INT, RAD_REQUIRED }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oDspineWalk[] = {
+    { "hidden", RAD_OPD_IN,     0 },
+    { "pack",   RAD_OPD_IN,     0 },
+    { "rms",    RAD_OPD_IN,     0 },
+    { "cand",   RAD_OPD_IN,     0 },
+    { "anchor", RAD_OPD_IN,     0 },
+    { "head",   RAD_OPD_WEIGHT, 0 },
+    { "nweight", RAD_OPD_WEIGHT, 0 },
+    { "tg",     RAD_OPD_WEIGHT, 0 },
+    { "tsv",    RAD_OPD_WEIGHT, 0 },
+    { "bias",   RAD_OPD_WEIGHT, 0 },
+    { "tokens", RAD_OPD_OUT,    0 },
+};
+
 /* ------------------------------------------------------------------------------ collectives */
 static const RadParamSpec pAllReduce[] = {
     { "world_size", RAD_P_INT, RAD_REQUIRED },
@@ -3582,6 +3633,25 @@ static const RadOpSchema kSchemas[] = {
            "probability parent + log_softmax(score / temp) over them; each round takes the largest "
            "untaken child (ties to the first pushed). tokens and parents list the taken nodes in "
            "order, a parent as its node index, 0 for the anchor."),
+    SCHEMA("row_rms", pRowRms, oRowRms,
+           "One F32 RMS a row: rms = sqrt(sum(x^2)/n + eps), floored at the smallest f32 normal. "
+           "`rmsnorm_p` divides by the same quantity and keeps no copy, which is why the bridge's "
+           "delta needs this row."),
+    SCHEMA("dspine_read", pDspineRead, oDspineRead,
+           "DSpine's code read: unit-L2 times sqrt(code_size) over the projected rows, and a "
+           "block's anchor row read out of the codebook instead -- the code is the token. The "
+           "code's length is the whole message, so there is no learned gain (`l2norm_chan` has "
+           "one), and an id outside the vocabulary reads zeros."),
+    SCHEMA("dspine_gate", pDspineGate, oDspineGate,
+           "DSpine's gated message over a packed [q | s | v] plane: sigmoid(q[r] + s[r-1] + bias) "
+           "* v[r-1], zero on a block's anchor row, which has no predecessor inside the block to "
+           "carry."),
+    SCHEMA("dspine_walk", pDspineWalk, oDspineWalk,
+           "DSpine's greedy proposal walk: each step scores `top_k` candidates as the target head's "
+           "own base term over the row, plus the row's RMS times the bridge's bilinear form against "
+           "the previous pick, and keeps the greatest (ties to the likelier candidate, as `row_topk` "
+           "returns them decreasing). One op because the walk is serial: the next step's predecessor "
+           "is this step's argmax."),
     SCHEMA("all_reduce", pAllReduce, oAllReduce,
            "sum over the tensor-parallel group. `exact` separates the exact sum from the "
            "quantised wire and a caller that does not declare it gets no kernel. At 4 and 8 ranks "
@@ -4889,6 +4959,18 @@ static const RadConstraint cDflashTree[] = {
     C_GE("steps", 1), C_LE("steps", 63), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_GE("nodes", 1), C_LE("nodes", 63),
     C_IN("dtype", "bf16"),
+};
+/* DSpine's bridge reads a row eight bf16 a lane. The walk's candidate, message and hidden arrays
+ * are LDS extents, `sa` being the f32 n_embd one (r4d_dspine_bf16.hip). */
+static const RadConstraint cRowRms[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C_GE("n", 8) };
+static const RadConstraint cDspineRead[] = { C_IN("dtype", "bf16"), C_DIV("code_size", 8),
+                                             C_GE("block", 1) };
+static const RadConstraint cDspineGate[] = { C_IN("dtype", "bf16"), C_DIV("rank", 8),
+                                             C_GE("block", 1) };
+static const RadConstraint cDspineWalk[] = {
+    C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_DIV("rank", 32), C_LE("rank", 512), C_DIV("n_embd", 8), C_LE("n_embd", 5120),
+    C_GE("anchor_stride", 1), C_IN("dtype", "bf16"),
 };
 /* The sandwich-norm joins hold 24 elements a thread over a 256-thread block (n <= 6144), and the
  * route form quantises in whole 128-column groups. pair_argmax takes any row; expert_scale's top_k
@@ -10108,6 +10190,43 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDflashTree), NOTUNE,
   nullptr, nullptr, r4d_rad_dflash_tree, nullptr, nullptr, nullptr, nullptr },
+
+{ "row_rms_bf16", "row_rms", "dspine",
+  "One f32 RMS a row, a wave a row: the quantity DSpine's bridge multiplies its delta by",
+  "any M, pitched bf16 rows of a width that is a multiple of 8",
+  "bf16 in, f32 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cRowRms), NOTUNE,
+  nullptr, nullptr, r4d_rad_row_rms },
+
+{ "dspine_read_bf16", "dspine_read", "dspine",
+  "DSpine's code read, one thread a code (r4d_dspine_bf16.hip): a code is 16 wide, so one thread's "
+  "sum is the reference's order, and an anchor row is gathered out of the codebook",
+  "code_size a multiple of 8, pitched bf16 rows, a dense codebook",
+  "bf16 in and out, i32 anchor ids",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDspineRead), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspine_read },
+
+{ "dspine_gate_bf16", "dspine_gate", "dspine",
+  "DSpine's gated message: eight columns a thread over the packed rows, the predecessor's halves "
+  "read in place of a shift, and nothing to reduce",
+  "rank a multiple of 8, pitched bf16 rows",
+  "bf16 packed rows, f32 bias, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDspineGate), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspine_gate },
+
+{ "dspine_walk_bf16", "dspine_walk", "dspine",
+  "DSpine's proposal walk over the target head's candidates, one workgroup a sequence and no launch "
+  "between steps: the head's rows are read once a candidate, and the predecessor's message is "
+  "rebuilt in LDS from the last pick",
+  "top_k <= 32 and rank a multiple of 32 and <= 512, n_embd a multiple of 8 and <= 5120: the "
+  "candidate, message and hidden arrays are LDS extents",
+  "bf16 rows, head and both folded tables, f32 RMS and bias, i32 candidates and tokens out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDspineWalk), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspine_walk },
 
 /* pair_argmax, the sandwich-norm joins and expert_scale. The joins and expert_scale have no
  * opd_shape: libref has no row for them, and tests/r4d_emu holds their source to the replaced chain

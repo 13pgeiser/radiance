@@ -1244,6 +1244,7 @@ TEST(op_vocabulary) {
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
         "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
+        "row_rms", "dspine_read", "dspine_gate", "dspine_walk",
         "dflash_markov_greedy", "dflash_markov_greedy_f32",
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
@@ -9749,6 +9750,96 @@ TEST(dflash_select_walks_from_its_own_previous_pick) {
     CHECK_EQ(tok.iat(1), 0LL);
 }
 
+/* DSpine's bridge reads a block's anchor row out of the codebook by token id and every other row as
+ * a unit-length code scaled by sqrt(code_size) -- l2norm_chan's own gain and roundings, with no
+ * learned multiplier. */
+TEST(dspine_read_takes_the_anchor_from_the_codebook) {
+    T prj(RAD_F32, {4, 4});
+    prj.f({1, 0, 0, 0,   3, 4, 0, 0,   0, 0, 0, 0,   0, 0, 0, 2});
+    T cb(RAD_F32, {4, 4});
+    cb.f({0, 0, 0, 0,   0, 0, 0, 0,   1, 2, 3, 4,   0, 0, 0, 0});
+    T anc(RAD_I32, {4}); anc.n({2, 0, 0, 0});
+    T code(RAD_F32, {4, 4});
+    A a; a.t(prj).t(cb).t(anc).t(code).i("M", 4).i("code_size", 4).i("block", 2)
+          .i("n_vocab", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_read", a));
+    /* Row 0 is a block's anchor: sqrt(4) * codebook[2]. */
+    const float anchor[4] = { 2, 4, 6, 8 };
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(code.at(i), anchor[i], 1e-5);
+    /* Row 1 is a projection: sqrt(4) * [3,4,0,0] / 5. */
+    const float proj[4] = { 1.2f, 1.6f, 0, 0 };
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(code.at(4 + i), proj[i], 1e-5);
+    /* The second block's anchor reads token 0, a row of zeros, and row 3 keeps a unit code. */
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(code.at(8 + i), 0.0f, 1e-5);
+    const float unit[4] = { 0, 0, 0, 2 };
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(code.at(12 + i), unit[i], 1e-5);
+}
+
+/* DSpine's gate reads the gate half of the packed row and the previous row's halves, and carries
+ * nothing on a block's anchor row -- the anchor has no predecessor inside the block. */
+TEST(dspine_gate_shifts_one_row_and_zeroes_the_anchor) {
+    T pack(RAD_F32, {4, 6});
+    pack.f({0, 0,  0, 0,  2, 4,        /* row 0: anchor */
+            0, 0,  0, 0,  0, 0,         /* row 1: q, and row 0 supplies s and v */
+            0, 0,  0, 0,  1, 1,         /* row 2: anchor of the second block */
+            0, 0,  0, 0,  0, 0});       /* row 3 */
+    T bias(RAD_F32, {2}); bias.f({0, 0});
+    T msg(RAD_F32, {4, 2});
+    A a; a.t(pack).t(bias).t(msg).i("M", 4).i("rank", 2).i("block", 2).s("dtype", "f32");
+    CHECK_OK(run("dspine_gate", a));
+    for (int i = 0; i < 2; ++i) { CHECK_EQ(msg.at(i), 0.0f); CHECK_EQ(msg.at(4 + i), 0.0f); }
+    /* sigmoid(0 + 0 + 0) = a half, times the anchor row's value. */
+    CHECK_NEAR(msg.at(2), 1.0f, 1e-5); CHECK_NEAR(msg.at(3), 2.0f, 1e-5);
+    CHECK_NEAR(msg.at(6), 0.5f, 1e-5); CHECK_NEAR(msg.at(7), 0.5f, 1e-5);
+
+    /* A learned bias moves the gate where it is non-zero: channel 0 sees sigmoid(1), channel 1 keeps
+     * its half. */
+    T bias2(RAD_F32, {2}); bias2.f({1, 0});
+    T msg2(RAD_F32, {4, 2});
+    A b; b.t(pack).t(bias2).t(msg2).i("M", 4).i("rank", 2).i("block", 2).s("dtype", "f32");
+    CHECK_OK(run("dspine_gate", b));
+    const float sig = 1.0f / (1.0f + std::exp(-1.0f));
+    CHECK_NEAR(msg2.at(2), 2.0f * sig, 1e-5); CHECK_NEAR(msg2.at(3), 2.0f, 1e-5);
+}
+
+/* DSpine's walk scores each candidate as the head's own base term plus the row's RMS times the
+ * bilinear form against the previous pick, and the anchor is the first row's predecessor. Ties go to
+ * the earlier candidate, which is the likelier one as `row_topk` returns them. */
+TEST(dspine_walk_scores_the_head_and_the_bridge_form) {
+    T hid(RAD_F32, {2, 2}); hid.f({1, 0,   0, 1});
+    T pack(RAD_F32, {2, 3}); pack.f({0, 0, 0,   0, 0, 0});
+    T rms(RAD_F32, {2}); rms.f({1, 1});
+    T cand(RAD_I32, {2, 2}); cand.n({0, 2,   1, 3});
+    T anc(RAD_I32, {3}); anc.n({1, 0, 0});
+    T head(RAD_F32, {4, 2}); head.f({1, 0,   0, 1,   1, 1,   0, 0});
+    T nwt(RAD_F32, {2}); nwt.f({1, 1});
+    T tg(RAD_F32, {4, 1}); tg.f({0, 4, 2, 0});
+    /* tsv's rows are the folded gate half then the value half. */
+    T tsv(RAD_F32, {4, 2}); tsv.f({0, 0,   0, 1,   0, 1,   0, 0});
+    T bias(RAD_F32, {1}); bias.f({0});
+    T tok(RAD_I32, {1, 2});
+    A a; a.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(nwt).t(tg).t(tsv).t(bias).t(tok)
+          .i("M", 1).i("steps", 2).i("top_k", 2).i("rank", 1).i("n_embd", 2).i("n_vocab", 4)
+          .i("anchor_stride", 3).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk", a));
+    /* Step 0: the anchor is token 1, whose value is 1, so the form is a half times tg. Base is 1 for
+     * both candidates, tg[2] is twice tg[0]: token 2 wins. Step 1 reads token 2's value: token 1's
+     * base (1) plus a half times 4 beats token 3's 0. */
+    CHECK_EQ(tok.iat(0), 2LL);
+    CHECK_EQ(tok.iat(1), 1LL);
+
+    /* A codebook row of zeros for the anchor (token 0) leaves the base term alone, and step 0's two
+     * candidates tie at 1: the earlier one wins. */
+    T anc0(RAD_I32, {3}); anc0.n({0, 0, 0});
+    T tok0(RAD_I32, {1, 2});
+    A b; b.t(hid).t(pack).t(rms).t(cand).t(anc0).t(head).t(nwt).t(tg).t(tsv).t(bias).t(tok0)
+          .i("M", 1).i("steps", 2).i("top_k", 2).i("rank", 1).i("n_embd", 2).i("n_vocab", 4)
+          .i("anchor_stride", 3).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk", b));
+    CHECK_EQ(tok0.iat(0), 0LL);
+    CHECK_EQ(tok0.iat(1), 1LL);
+}
+
 /* The DSpark reference scores all vocabulary entries after applying the Markov bias. Both
  * sequences choose tokens outside their base-logit top 16; step 1 conditions on the prior greedy
  * choice, and the step-0 tie across tile boundaries resolves to the lower token id. */
@@ -10398,6 +10489,13 @@ std::vector<Geo> geometries() {
                                      .s("dtype", "fp8a8").s("act", "silu")),
         G("dflash_select", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                    .i("n_vocab", 30).s("dtype", "bf16")),
+        G("row_rms", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
+        G("dspine_read", "M", 4, a.i("M", R).i("code_size", 8).i("block", 2).i("n_vocab", 30)
+                                      .s("dtype", "bf16")),
+        G("dspine_gate", "M", 4, a.i("M", R).i("rank", 4).i("block", 2).s("dtype", "bf16")),
+        G("dspine_walk", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
+                                     .i("n_embd", 16).i("n_vocab", 30).i("anchor_stride", 4)
+                                     .s("dtype", "bf16")),
         G("dflash_markov_greedy", "M", 2, a.i("M", R).i("steps", 3).i("rank", 32)
                                              .i("n_vocab", 130).i("anchor_stride", 1)
                                              .s("dtype", "bf16")),

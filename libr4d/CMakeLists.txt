@@ -210,6 +210,9 @@ set(R4D_UNITS
   "r4d_dflash_select_bf16|"
   "r4d_dflash_markov_bf16|"
   "r4d_dflash_tree_bf16|"
+  # DSpine's bridge (row_rms, dspine_read, dspine_gate) and its proposal walk: one unit, because the
+  # four rows are one block's code and share its rounding rules.
+  "r4d_dspine_bf16|"
   # Routed MoE: router, scatter, the grouped block-scaled fp8 GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"

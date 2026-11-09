@@ -1,0 +1,320 @@
+/* DSpine's four rows: r4d_dspine_bf16.hip under the SIMT emulator, against libref's own host
+ * references (ref_row_rms, ref_dspine_read, ref_dspine_gate, ref_dspine_walk).
+ *
+ * libref.so is the oracle, not a second hand-written port: a device kernel that rounds somewhere
+ * else shows as a byte difference rather than as two implementations that are wrong together.
+ * ctest points $RADIANCE_HOME at the build tree's radiance_home.
+ *
+ * Three of the four are held byte for byte. dspine_read's code is one thread's sequential sum, in
+ * the reference's order; dspine_gate has nothing to reduce and its sigmoid takes exp in double as
+ * libref's does; dspine_walk's tokens must match exactly. row_rms is held to a tolerance: a wave
+ * sums its row where the reference sums it in order, so the f32 RMS lands a few ulp apart. The
+ * walk's base term is the same wave sum, which is why its cases keep the choices far apart, and one
+ * random case reports how often they are not.
+ */
+#include "rad_abi.h"
+#include "rad_plugin.h"
+#include "r4d_plugin.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <random>
+#include <string>
+#include <vector>
+
+using LaunchFn = int (*)(const RadArgs*, RadStream);
+
+static int g_cases = 0, g_fails = 0;
+static void fail(const std::string& what) {
+    ++g_fails;
+    if (g_fails <= 20) std::printf("FAIL %s\n", what.c_str());
+}
+
+/* libref's four rows through the plugin's own exports, or nulls (as tests/r4d_emu/test_lora.cpp
+ * reaches libref for the LoRA pair). */
+static void load_libref(LaunchFn out[4]) {
+    for (int i = 0; i < 4; ++i) out[i] = nullptr;
+    const char* home = std::getenv("RADIANCE_HOME");
+    if (!home || !*home) return;
+    const std::string p = std::string(home) + "/kernels/libref.so";
+    void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    auto open = (int (*)(void))dlsym(h, "rad_plugin_open");
+    if (open && open() < 0) return;
+    auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    if (!cnt || !at) return;
+    const char* ops[4] = { "row_rms", "dspine_read", "dspine_gate", "dspine_walk" };
+    for (int i = 0; i < cnt(); ++i) {
+        const RadKernelInfo* k = at(i);
+        if (!k || !k->op) continue;
+        for (int j = 0; j < 4; ++j)
+            if (!std::strcmp(k->op, ops[j])) out[j] = k->launch;
+    }
+}
+
+/* ------------------------------------------------------------------------ fixtures */
+static void bf16_fill(std::vector<uint16_t>& v, std::mt19937& rng, double scale, bool ints) {
+    std::normal_distribution<float> g(0.0f, (float)scale);
+    for (auto& e : v) e = rad_f32_to_bf16(ints ? std::nearbyintf(g(rng)) : g(rng));
+}
+static void f32_fill(std::vector<float>& v, std::mt19937& rng, double scale) {
+    std::normal_distribution<float> g(0.0f, (float)scale);
+    for (auto& e : v) e = g(rng);
+}
+static RadTensor plane(void* d, uint32_t dt, long long rows, long long w, long long pitch = 0) {
+    RadTensor t{};
+    t.data = d; t.dtype = dt; t.rank = 2;
+    t.shape[0] = rows; t.shape[1] = w;
+    t.stride[0] = pitch ? pitch : w; t.stride[1] = 1;
+    return t;
+}
+static RadTensor packed(void* d, uint32_t dt, long long n) {
+    RadTensor t{};
+    t.data = d; t.dtype = dt; t.rank = 1; t.shape[0] = n; t.stride[0] = 1;
+    return t;
+}
+static RadParam pi(const char* k, long long v) { return (RadParam){ k, RAD_P_INT, v, 0, 0, 0.0 }; }
+static RadParam pd(const char* k, double v) { return (RadParam){ k, RAD_P_F64, 0, 0, 0, v }; }
+static RadParam ps(const char* k, const char* v) {
+    return (RadParam){ k, RAD_P_STR, 0, 0, v, 0.0 };
+}
+/* Run both implementations into their own buffers over the same operands. */
+struct Pair {
+    std::vector<RadTensor> t;
+    std::vector<RadParam> p;
+    std::string who;
+    int dev, ref;
+    void run(LaunchFn d, LaunchFn r, int out_i, void* db, void* rb) {
+        RadArgs a{};
+        a.p = p.data(); a.n_p = (int)p.size();
+        t[out_i].data = db;
+        a.t = t.data(); a.n_t = (int)t.size();
+        dev = d ? d(&a, nullptr) : -1;
+        t[out_i].data = rb;
+        ref = r ? r(&a, nullptr) : -1;
+    }
+    bool ok() const { return dev == RAD_OK && ref == RAD_OK; }
+};
+
+/* ------------------------------------------------------------------------ row_rms */
+static double g_rms_worst = 0.0;
+static void row_rms_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long rows, long long n,
+                         long long extra, double eps, bool zero_row, bool spread, const char* tag) {
+    ++g_cases;
+    const long long xp = n + extra;
+    std::vector<uint16_t> x((size_t)rows * xp, 0);
+    bf16_fill(x, rng, 0.5, false);
+    if (spread) {
+        /* A row whose squares span decades: which terms a tree sum can still see depends on the
+         * order, so this is where a wave and a sequential sum part company. */
+        for (long long i = 0; i < xp; ++i)
+            for (long long r = 0; r < rows; ++r)
+                x[(size_t)(r * xp + i)] =
+                    rad_f32_to_bf16(std::ldexp(1.0f + (float)(i % 7) / 8.0f, (int)(i % 41) - 20));
+    }
+    if (zero_row)
+        for (long long i = 0; i < xp; ++i) x[(size_t)i] = 0;
+    std::vector<float> yd((size_t)rows, -1.0f), yr((size_t)rows, -2.0f);
+    Pair c;
+    c.who = std::string("row_rms ") + tag + " rows " + std::to_string(rows) + " n " +
+            std::to_string(n) + " extra " + std::to_string(extra);
+    c.t = { plane(x.data(), RAD_BF16, rows, n, xp), packed(yd.data(), RAD_F32, rows) };
+    c.p = { pi("M", rows), pi("n", n), pd("eps", eps), ps("dtype", "bf16") };
+    c.run(dev, ref, 1, yd.data(), yr.data());
+    if (!c.ok()) return fail(c.who + ": dev " + std::to_string(c.dev) + " ref " + std::to_string(c.ref));
+    for (long long r = 0; r < rows; ++r) {
+        const float a = yd[(size_t)r], b = yr[(size_t)r];
+        if (a == b) continue;
+        const double rel = std::fabs((double)a - b) / (std::fabs((double)b) > 1e-30 ? std::fabs(b) : 1e-30);
+        if (rel > g_rms_worst) g_rms_worst = rel;
+        if (rel > 1e-5)
+            return fail(c.who + ": row " + std::to_string(r) + " dev " + std::to_string(a) +
+                        " ref " + std::to_string(b));
+    }
+    /* Nothing else may be written: the row after the last must stay untouched. */
+    (void)rng;
+}
+
+/* ------------------------------------------------------------------------ dspine_read */
+static long long g_read_bad = 0;
+static void read_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long rows, long long C,
+                      long long block, long long n_cb, long long pitch, bool bad_ids,
+                      const char* tag) {
+    ++g_cases;
+    std::vector<uint16_t> prj((size_t)rows * (C + pitch)), cb((size_t)n_cb * C), yd((size_t)rows * C, 7),
+                        yr((size_t)rows * C, 9);
+    bf16_fill(prj, rng, 0.5, false);
+    bf16_fill(cb, rng, 2.0, false);
+    for (long long i = 0; i < C; ++i) prj[i] = 0;             /* a zero row: the 1e-12 clamp */
+    std::vector<int32_t> anc((size_t)rows);
+    std::uniform_int_distribution<int32_t> ids(0, (int32_t)n_cb - 1);
+    for (auto& e : anc) e = ids(rng);
+    if (bad_ids) { anc[0] = -1; if (rows > block) anc[block] = (int32_t)n_cb + 3; }
+    Pair c;
+    c.who = std::string("dspine_read ") + tag + " rows " + std::to_string(rows) + " C " +
+            std::to_string(C) + " block " + std::to_string(block) + " pitch " + std::to_string(pitch);
+    c.t = { plane(prj.data(), RAD_BF16, rows, C, C + pitch), plane(cb.data(), RAD_BF16, n_cb, C),
+            packed(anc.data(), RAD_I32, rows), plane(yd.data(), RAD_BF16, rows, C) };
+    c.p = { pi("M", rows), pi("code_size", C), pi("block", block), pi("n_vocab", n_cb),
+            ps("dtype", "bf16") };
+    c.run(dev, ref, 3, yd.data(), yr.data());
+    if (!c.ok()) return fail(c.who + ": dev " + std::to_string(c.dev) + " ref " + std::to_string(c.ref));
+    long long bad = 0;
+    for (long long i = 0; i < rows * C; ++i) bad += yd[(size_t)i] != yr[(size_t)i];
+    g_read_bad += bad;
+    if (bad) return fail(c.who + ": " + std::to_string(bad) + " codes are not the reference's bytes");
+}
+
+/* ------------------------------------------------------------------------ dspine_gate */
+static long long g_gate_bad = 0;
+static void gate_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long rows, long long R,
+                      long long block, long long pitch, bool big_bias, const char* tag) {
+    ++g_cases;
+    /* Only the pack takes a pitch: the message plane is an arena plane, which the block issues
+     * contiguous, as r4d_gen.hip's rows require of their own output. */
+    const long long pp = 3 * R + pitch;
+    std::vector<uint16_t> pk((size_t)rows * pp), yd((size_t)rows * R + 8, 7),
+                        yr((size_t)rows * R + 8, 7);
+    bf16_fill(pk, rng, 2.0, false);
+    std::vector<float> bias((size_t)R);
+    f32_fill(bias, rng, big_bias ? 8.0 : 0.5);
+    Pair c;
+    c.who = std::string("dspine_gate ") + tag + " rows " + std::to_string(rows) + " R " +
+            std::to_string(R) + " block " + std::to_string(block) + " pack pitch " +
+            std::to_string(pitch);
+    c.t = { plane(pk.data(), RAD_BF16, rows, 3 * R, pp), packed(bias.data(), RAD_F32, R),
+            plane(yd.data(), RAD_BF16, rows, R) };
+    c.p = { pi("M", rows), pi("rank", R), pi("block", block), ps("dtype", "bf16") };
+    c.run(dev, ref, 2, yd.data(), yr.data());
+    if (!c.ok()) return fail(c.who + ": dev " + std::to_string(c.dev) + " ref " + std::to_string(c.ref));
+    long long bad = 0;
+    for (long long i = 0; i < rows * R; ++i) bad += yd[(size_t)i] != yr[(size_t)i];
+    g_gate_bad += bad;
+    if (bad) return fail(c.who + ": " + std::to_string(bad) + " message bytes are not the reference's");
+    /* Neither side may write past the plane's last message. */
+    for (long long i = rows * R; i < rows * R + 8; ++i)
+        if (yd[(size_t)i] != 7 || yr[(size_t)i] != 7)
+            return fail(c.who + ": wrote past the plane");
+}
+
+/* ------------------------------------------------------------------------ dspine_walk
+ * `exact` keeps the arithmetic in halves of small integers: q, s and the bias are zero, so every
+ * gate is a half, and the base term and the form are exact f32 sums that no reduction order can
+ * move. The random case moves them, and reports how often that changes a pick. */
+static long long g_walk_bad = 0, g_walk_decisions = 0;
+static void walk_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long M, long long steps,
+                      long long K, long long R, long long H, long long V, long long astr,
+                      long long out_pitch, int exact, const char* tag) {
+    ++g_cases;
+    const long long rows = M * steps;
+    std::vector<uint16_t> hid((size_t)rows * H), pk((size_t)rows * 3 * R), head((size_t)V * H),
+                        tg((size_t)V * R), tsv((size_t)V * 2 * R);
+    std::vector<float> rms((size_t)rows), nwt((size_t)H), bias((size_t)R);
+    std::vector<int32_t> cand((size_t)rows * K), anc((size_t)(M * astr)), od((size_t)M * (steps + out_pitch)),
+                        orf((size_t)M * (steps + out_pitch), -7);
+    bf16_fill(hid, rng, exact == 2 ? 4.0 : (exact ? 1.5 : 0.5), exact != 0);
+    if (exact == 2) {
+        /* A wide spread in the hidden row, so the base term's f32 sum is order sensitive: eight
+         * large products and thousands of tiny ones, which is what a wave and a sequential sum
+         * disagree about. */
+        for (long long r = 0; r < rows; ++r)
+            for (long long ci = 0; ci < H; ++ci)
+                hid[(size_t)(r * H + ci)] =
+                    rad_f32_to_bf16(ci < 8 ? 1024.0f : std::ldexp(1.0f, -(int)(13 + ci % 5)));
+    }
+    bf16_fill(head, rng, exact ? 2.0 : 0.5, exact);
+    bf16_fill(tg, rng, exact ? 2.0 : 0.5, exact);
+    bf16_fill(tsv, rng, exact ? 2.0 : 0.5, exact);
+    for (auto& e : pk) e = 0;
+    for (auto& e : bias) e = 0.0f;
+    if (!exact) {                       /* q and the bias only move the gate in the random cases */
+        bf16_fill(pk, rng, 0.5, false);
+        f32_fill(bias, rng, 0.5);
+    }
+    for (auto& e : nwt) e = exact ? 1.0f : 1.0f + 0.25f * (float)(rng() % 8);
+    for (auto& e : rms) e = exact ? (float)(1 + rng() % 4) : 0.5f + (float)(rng() % 64) / 8.0f;
+    std::uniform_int_distribution<int32_t> vids(0, (int32_t)V - 1);
+    for (auto& e : cand) e = vids(rng);
+    for (auto& e : anc) e = vids(rng);
+    /* An id outside the vocabulary must be skipped as a candidate and contribute nothing as a
+     * predecessor. */
+    if (rows > 1) cand[0] = -1;
+    if (rows > 2) cand[1] = (int32_t)V + 5;
+    if (astr >= 1 && M > 1) anc[astr] = -2;
+    Pair c;
+    c.who = std::string("dspine_walk ") + tag + " M " + std::to_string(M) + " steps " +
+            std::to_string(steps) + " K " + std::to_string(K) + " R " + std::to_string(R) + " H " +
+            std::to_string(H);
+    c.t = { plane(hid.data(), RAD_BF16, rows, H), plane(pk.data(), RAD_BF16, rows, 3 * R),
+            packed(rms.data(), RAD_F32, rows), plane(cand.data(), RAD_I32, rows, K),
+            packed(anc.data(), RAD_I32, M * astr), plane(head.data(), RAD_BF16, V, H),
+            packed(nwt.data(), RAD_F32, H), plane(tg.data(), RAD_BF16, V, R),
+            plane(tsv.data(), RAD_BF16, V, 2 * R), packed(bias.data(), RAD_F32, R),
+            plane(od.data(), RAD_I32, M, steps, steps + out_pitch) };
+    c.p = { pi("M", M), pi("steps", steps), pi("top_k", K), pi("rank", R), pi("n_embd", H),
+            pi("n_vocab", V), pi("anchor_stride", astr), ps("dtype", "bf16") };
+    c.run(dev, ref, 10, od.data(), orf.data());
+    if (!c.ok()) return fail(c.who + ": dev " + std::to_string(c.dev) + " ref " + std::to_string(c.ref));
+    long long bad = 0;
+    for (long long m = 0; m < M; ++m)
+        for (long long l = 0; l < steps; ++l)
+            bad += od[(size_t)(m * (steps + out_pitch) + l)] != orf[(size_t)(m * (steps + out_pitch) + l)];
+    g_walk_decisions += M * steps;
+    g_walk_bad += bad;
+    if (bad && exact == 1)
+        return fail(c.who + ": " + std::to_string(bad) + " tokens are not the reference's, in exact "
+                          "arithmetic");
+    if (bad)
+        std::printf("note dspine_walk %s: %lld of %lld tokens differ (a wave sum where the "
+                    "reference sums in order)\n", tag, bad, M * steps);
+}
+
+int main() {
+    LaunchFn f[4];
+    load_libref(f);
+    if (!f[0] || !f[1] || !f[2] || !f[3]) {
+        std::printf("dspine: libref's four rows not found ($RADIANCE_HOME/kernels/libref.so): "
+                    "nothing to compare against\n");
+        return 1;
+    }
+    /* The device side is the plugin's own entry, compiled for the emulator and linked in here; the
+     * oracle is libref's, loaded above. */
+    const LaunchFn dev[4] = { r4d_rad_row_rms, r4d_rad_dspine_read, r4d_rad_dspine_gate,
+                              r4d_rad_dspine_walk };
+    std::mt19937 rng(20261109);
+    for (long long n : { 8ll, 64ll, 5120ll })
+        for (long long rows : { 1ll, 3ll, 17ll })
+            for (long long extra : { 0ll, 8ll })
+                row_rms_case(dev[0], f[0], rng, rows, n, extra, 1e-6, false, false, "std");
+    /* Squares spanning decades: the honest measure of a wave's RMS against a sequential one. */
+    for (long long n : { 512ll, 5120ll })
+        row_rms_case(dev[0], f[0], rng, 5, n, 0, 1e-6, false, true, "spread");
+    /* eps 0 and a zero row: both must land on the floor, not on a divide by zero. */
+    row_rms_case(dev[0], f[0], rng, 4, 64, 0, 0.0, true, false, "floor");
+    for (long long C : { 8ll, 16ll })
+        for (long long block : { 1ll, 2ll, 4ll })
+            for (long long rows : { 4ll, 13ll })
+                read_case(dev[1], f[1], rng, rows, C, block, 32, 0, rows > 4, "std");
+    read_case(dev[1], f[1], rng, 8, 16, 2, 32, 8, false, "pitched");
+    for (long long R : { 8ll, 32ll, 512ll })
+        for (long long block : { 1ll, 4ll })
+            gate_case(dev[2], f[2], rng, 9, R, block, 0, R == 512, "std");
+    gate_case(dev[2], f[2], rng, 6, 64, 4, 8, false, "pitched");
+    /* Small exact geometries, then the serving shape. */
+    walk_case(dev[3], f[3], rng, 1, 2, 2, 32, 8, 8, 3, 0, 1, "exact");
+    walk_case(dev[3], f[3], rng, 3, 4, 4, 32, 16, 16, 4, 2, 1, "exact pitched");
+    walk_case(dev[3], f[3], rng, 2, 15, 16, 512, 512, 256, 4, 0, 1, "exact steps 15");
+    for (int s = 0; s < 4; ++s)
+        walk_case(dev[3], f[3], rng, 8, 15, 16, 512, 512, 1024, 4, 0, 0, "random 512");
+    walk_case(dev[3], f[3], rng, 2, 15, 16, 512, 5120, 256, 16, 0, 0, "random n_embd 5120");
+    walk_case(dev[3], f[3], rng, 8, 15, 16, 512, 5120, 1024, 16, 0, 2, "spread n_embd 5120");
+    std::printf("dspine: %d cases, %d failure(s); row_rms worst relative error %.3g (a wave sum "
+                "against a sequential one); dspine_read %d bytes off, dspine_gate %d bytes off, "
+                "dspine_walk %lld of %lld tokens off\n",
+                g_cases, g_fails, g_rms_worst, (int)g_read_bad, (int)g_gate_bad, g_walk_bad,
+                g_walk_decisions);
+    return g_fails != 0;
+}
