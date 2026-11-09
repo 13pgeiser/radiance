@@ -344,7 +344,7 @@ static const RadOperandSpec oDflashMarkov[] = { OPD("logits"), OPD("anchor"), WG
  * checkpoint calls its code width and `rank` the bridge's gate/value width: two different numbers
  * (1024 and 512 there), so the family keeps both names. Rows are the query pass's rows: `block` a
  * sequence, the anchor first. */
-static const RadParamSpec pRowRms[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadParamSpec pRowRms[] = { P_INT("M"), P_INT("n"), P_F64O("eps"), P_STR("dtype") };
 static const RadOperandSpec oRowRms[] = { OPD("x"), OUT("rms") };
 static const RadParamSpec pDspineRead[] = { P_INT("M"), P_INT("code_size"), P_INT("block"),
                                             P_INT("n_vocab"), P_STR("dtype") };
@@ -355,7 +355,7 @@ static const RadParamSpec pDspineGate[] = { P_INT("M"), P_INT("rank"), P_INT("bl
 static const RadOperandSpec oDspineGate[] = { OPD("pack"), WGT("bias"), OUT("msg") };
 static const RadParamSpec pDspineWalk[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                             P_INT("rank"), P_INT("n_embd"), P_INT("n_vocab"),
-                                            P_INTO("anchor_stride"), P_STR("dtype") };
+                                            P_INT("anchor_stride"), P_STR("dtype") };
 static const RadOperandSpec oDspineWalk[] = { OPD("hidden"), OPD("pack"), OPD("rms"), OPD("cand"),
                                               OPD("anchor"), WGT("head"), WGT("nweight"),
                                               WGT("tg"), WGT("tsv"), WGT("bias"), OUT("tokens") };
