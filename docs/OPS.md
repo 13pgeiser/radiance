@@ -3506,6 +3506,51 @@ inside one workgroup. Written literally it is `steps` full-vocabulary `[rank, n_
 products; through this operand it is a codebook gather. The only approximation is the top-K
 candidate set, which can cost acceptance and nothing else.
 
+### DSpine
+
+DSpine (`tencent/Qwen3.8-27B-DSpine-b16`) keeps DFlash2's five layers and its candidate walk, and
+replaces the convolution with a code. Each layer writes a short message about the prefix it has
+already committed, rather than mixing neighbouring positions, so nothing here needs a tap window.
+Rows are the query pass's rows, `block` a sequence with the block's anchor first: `block` says which
+row is an anchor, and "the previous row" means the previous position of the same block.
+
+| op | params | operands |
+|---|---|---|
+| `row_rms` | `M` `n` `eps`:f64 `dtype` | `x` -> `rms` |
+| `dspine_read` | `M` `code_size` `block` `n_vocab` `dtype` | `projected`, `codebook`w, `anchor` -> `codes` |
+| `dspine_gate` | `M` `rank` `block` `dtype` | `pack`, `bias`w -> `msg` |
+| `dspine_walk` | `M` `steps` `top_k` `rank` `n_embd` `n_vocab` `anchor_stride`/opt `dtype` | `hidden`, `pack`, `rms`, `cand`, `anchor`, `head`w, `nweight`w, `tg`w, `tsv`w, `bias`w -> `tokens` |
+
+`row_rms` is one F32 root-mean-square a row, floored at the least normal f32. The bridge scales its
+delta by that magnitude after the write GEMM, and `rmsnorm_p` divides by the same quantity and keeps
+no copy of it, so the scalar has to exist on its own.
+
+`dspine_read` is `codes[r] = sqrt(code_size) * projected[r] / ||projected[r]||`: `l2norm_chan`'s gain
+and its two roundings, with no learned multiplier, because the code's length is the whole message. On
+a block's anchor row it reads `codebook[anchor[r]]` scaled the same way instead. The anchor is the
+prefix's first token, and for it the code is the token.
+
+`dspine_gate` is `msg[r] = sigmoid(q[r] + s[r-1] + bias) * v[r-1]` over packed rows laid out
+`[q | s | v]`, `rank` wide each, and zero on an anchor row. The shift by one row is the dependence the
+block's attention cannot see: it is the prefix, not the position. An anchor has no predecessor inside
+its own block, so it carries nothing forward, its delta is zero, and it keeps its own value.
+
+`dspine_walk` proposes one sequence's `steps` tokens, serial in `n` as `dflash_select` is serial in
+`l`: the predecessor is not known until the previous row has been decided. Candidates are the target
+head's best `top_k` over the row's raw hidden state. For candidate c after predecessor p the score is
+`<hidden[n] * nweight, head[c]> + rms[n] * <m, tg[c]>`, with
+`m = sigmoid(q[n] + tsv[p][0:rank] + bias) * tsv[p][rank:2*rank]`; p is the anchor for the first row
+and the walk's own pick after that. The greatest score wins and the earlier candidate breaks a tie,
+which is the order `row_topk` returns them in. An id outside this rank's vocabulary cannot win and is
+skipped, so a padding row's anchor contributes nothing.
+
+`tg[v] = (head[v] * nweight) @ write^T` and `tsv[v] = sqrt(code_size) * codebook[v] @
+[predecessor_gate; prev]^T` are the two tables the greedy path reads instead of the codebook:
+240 MiB and 480 MiB at a 248320 vocabulary. `scripts/dspine_tables.py` builds them at convert time
+from the same head rows and norm the block reads, and `--add` carries them into the container. The
+checkpoint's `code_bridge_second_pass.mode` is `serial_table`, which is this walk; the sampled walk
+the DSpine paper also reports is not implemented here, and `--draft-coupling` has no DSpine path.
+
 ### LiLiCorr
 
 | op | params | operands |

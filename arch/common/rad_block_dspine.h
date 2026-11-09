@@ -662,17 +662,18 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                            RAD_NOWEIGHTS),
                     {w.dlog}, {w.cand, w.unary});
     /* One sequence's whole block per row of this op: it needs the anchor (from the step's token_ids,
-     * `block` a sequence with the anchor first), the rows' q and rms, and both vocabulary tables. */
+     * `block` a sequence with the anchor first), the rows' q and rms, and both vocabulary tables.
+     * `nweight` is the drafter's own final norm: the base term reads the raw row scaled by it, the
+     * way the reference folds it into `base` but not into the candidate set's logits. */
     op_walk = rw(b, RAD_OP(b, "dspine_walk",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                       RAD_INT("steps", cfg.steps()), RAD_INT("top_k", cfg.top_k),
-                                      RAD_INT("rank", R), RAD_INT("block", cfg.block),
-                                      RAD_INT("anchor_stride", cfg.block),
-                                      RAD_INT("n_embd", g.n_embd),
+                                      RAD_INT("rank", R), RAD_INT("n_embd", g.n_embd),
                                       RAD_INT("n_vocab", g.n_vocab_all),
-                                      RAD_STR("mode", "serial_table"), RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(w_head, w_tg, w_tsv)),
-                    {w.sel_h, w.sel_q, w.sel_r, w.cand, w.unary}, {w.tokens});
+                                      RAD_INT("anchor_stride", cfg.block),
+                                      RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_head, w_norm, w_tg, w_tsv, w_gbias)),
+                    {w.sel_h, w.sel_q, w.sel_r, w.cand}, {w.tokens});
 
     return RAD_OK;
 }
@@ -796,9 +797,8 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
     RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S));
     RAD_ISSUE_N(c, op_walk, batch->n_seq, brows(w.sel_h, S), brows(w.sel_q, S),
-                brows(w.sel_r, S), brows(w.cand, S), brows(w.unary, S),
-                praw(batch->token_ids, RAD_I32, T),
-                RAD_W(w_head), RAD_W(w_tg), RAD_W(w_tsv),
+                brows(w.sel_r, S), brows(w.cand, S), praw(batch->token_ids, RAD_I32, T),
+                RAD_W(w_head), RAD_W(w_norm), RAD_W(w_tg), RAD_W(w_tsv), RAD_W(w_gbias),
                 brows(w.tokens, batch->n_seq));
 }
 

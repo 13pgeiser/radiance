@@ -4239,3 +4239,54 @@ int ref_bwe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     o.t(D, { M, ch });                                         /* y */
     return o.finish("bwe_up", operand, out);
 }
+
+/* DSpine's bridge and its proposal tail. Rows are the query pass's rows, `block` a sequence with the
+ * block's anchor first, so `M` counts sequences here as it does in `dflash_select`. */
+int ref_row_rms_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), { M, n });                 /* x */
+    o.t((uint32_t)RAD_F32, { M });                 /* rms */
+    return o.finish("row_rms", operand, out);
+}
+int ref_dspine_read_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), C = gi(p, n_p, "code_size", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || C <= 0 || nv <= 0 || gi(p, n_p, "block", 0) <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), { M, C });                                    /* projected */
+    o.t((uint32_t)RAD_BF16, { nv, C });                               /* codebook */
+    o.t_idx_dt((uint32_t)RAD_I32, { M }, nv, -1, 0);                  /* anchor */
+    o.t(act_dt(p, n_p), { M, C });                                    /* codes */
+    return o.finish("dspine_read", operand, out);
+}
+int ref_dspine_gate_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), R = gi(p, n_p, "rank", 0);
+    if (M <= 0 || R <= 0 || gi(p, n_p, "block", 0) <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), { M, 3 * R });             /* pack: [q | s | v] */
+    o.t((uint32_t)RAD_F32, { R });                 /* bias */
+    o.t(act_dt(p, n_p), { M, R });                 /* msg */
+    return o.finish("dspine_gate", operand, out);
+}
+int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), steps = gi(p, n_p, "steps", 0), K = gi(p, n_p, "top_k", 0);
+    const int64_t R = gi(p, n_p, "rank", 0), H = gi(p, n_p, "n_embd", 0), nv = gi(p, n_p, "n_vocab", 0);
+    const int64_t astr = gi(p, n_p, "anchor_stride", steps + 1);
+    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || H <= 0 || nv <= 0 || astr <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t rows = M * steps;
+    Opd o;
+    o.t(act_dt(p, n_p), { rows, H });                                  /* hidden */
+    o.t(act_dt(p, n_p), { rows, 3 * R });                              /* pack */
+    o.t((uint32_t)RAD_F32, { rows });                                  /* rms */
+    o.t_idx_dt((uint32_t)RAD_I32, { rows, K }, nv, -1, 0);             /* cand */
+    o.t_idx_dt((uint32_t)RAD_I32, { M * astr }, nv, -1, 0);            /* anchor */
+    o.t((uint32_t)RAD_BF16, { nv, H });                                /* head */
+    o.t((uint32_t)RAD_F32, { H });                                     /* nweight */
+    o.t((uint32_t)RAD_BF16, { nv, R });                                /* tg */
+    o.t((uint32_t)RAD_BF16, { nv, 2 * R });                            /* tsv */
+    o.t((uint32_t)RAD_F32, { R });                                     /* bias */
+    o.t_idx_dt((uint32_t)RAD_I32, { M, steps }, nv, -1, 0);            /* tokens */
+    return o.finish("dspine_walk", operand, out);
+}

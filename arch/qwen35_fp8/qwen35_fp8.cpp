@@ -87,6 +87,7 @@
 #endif
 #include <arch/rad_block_mtp_fp8.h>
 #include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_dspine.h>
 #include <arch/rad_block_vit.h>
 
 #include <cstring>
@@ -190,6 +191,13 @@ struct Model {
     Dflash2       df{};
     Dflash2::Wire dfw{};
     rad_kvgroup   kv_draft = 0;
+
+    /* The DSpine drafter: the same five layers and the same two passes, with a code bridge in
+     * place of DFlash2's convolution and candidate selector (rad_block_dspine.h). One container
+     * carries one of the two, so only one of these two drafters is ever declared. */
+    bool          have_dsp = false;
+    Dspine        dsp{};
+    Dspine::Wire  dspw{};
 
     /* the multi-token-prediction head, declared only when the deployment speculates */
     bool     have_mtp = false;
@@ -513,6 +521,169 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
              m.n_taps, (long long)dc.steps());
+    return RAD_OK;
+}
+
+/* The DSpine drafter: its geometry, KV group, buffers and block, in the order declare_dflash2
+ * above uses them. It is a second model over the drafter's own `draft.` config, and as there
+ * nothing is defaulted quietly: a config this block does not implement is refused by name.
+ *
+ * Two things DFlash2 does, this drafter does not: it has no convolution to size against, and no
+ * candidate plane to rescore, because it scores its candidates against the target's own bf16 head
+ * and the two tables `--add` carries. `--draft-coupling` is refused below. */
+static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                          Model& m, int base_layer) {
+    Names& nm = m.nm;
+    Geom   dg{};
+    /* Plain RMS norm, as in DFlash2: `drafter_geom` sets `wadd` to zero for both. */
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DSpine"));
+
+    Dspine::Config dc{};
+    dc.n_taps     = m.n_taps;
+    dc.block      = ctx->max_spec + 1;
+    dc.code_size  = rad_meta_geti(meta,
+                                  "draft.dflash_config.selected_prefix_code_bridge.code_size", 0);
+    dc.rank       = rad_meta_geti(meta, "draft.dflash_config.selected_prefix_code_bridge.rank", 0);
+    dc.top_k      = rad_meta_geti(meta, "draft.code_bridge_second_pass.head_topk", 0);
+    dc.eps_bridge = rad_meta_getf(meta, "draft.dflash_config.selected_prefix_code_bridge.eps", 0.0);
+    dc.causal     = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
+    /* The drafter's `layer_types` are all sliding_attention, so its own window -- not the
+     * target's context length -- is what bounds the draft cache. */
+    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
+        dc.window = rad_meta_geti(meta, "draft.sliding_window", 0);
+
+    if (dc.code_size <= 0 || dc.rank <= 0 || dc.top_k <= 0) {
+        fprintf(stderr, "radiance: this DSpine checkpoint declares no code bridge geometry "
+                        "(code_size %lld, rank %lld, head_topk %lld). Every draft is scored "
+                        "through that bridge: its width is the message each layer writes and its "
+                        "candidate count is what the walk carries, so there is nothing to run.\n",
+                (long long)dc.code_size, (long long)dc.rank, (long long)dc.top_k);
+        return RAD_E_INVAL;
+    }
+
+    /* No power-of-two rule, unlike DFlash2: the convolution that masked a row's position with
+     * `block_size - 1` is gone, and the bridge reaches its predecessor by reading the previous
+     * row, which any block length can address. `block` still has to hold an anchor and at least
+     * one draft, which `Dspine::declare` refuses otherwise. DSpine writes its own block length at
+     * the top of its config (`draft.block_size`), where DFlash2 nests it under `dflash_config`. */
+    const long long trained = rad_meta_geti(meta, "draft.block_size",
+                                            rad_meta_geti(meta, "draft.dflash_config.block_size", 0));
+    if (trained > 0 && trained != dc.block)
+        rad_note(b, "DSpine was trained at block_size %lld (%lld draft tokens) and runs at "
+                    "%lld; it accepts less away from its trained block length",
+                 trained, trained - 1, (long long)dc.block);
+
+    /* --draft-coupling (RadBuildCtx::draft_coupling) needs a per-position distribution to draw x
+     * from, and this walk has none: it scores one candidate table and takes the best (the
+     * checkpoint's `code_bridge_second_pass.mode` is `serial_table`), so the sampler has nothing
+     * of the drafter's to couple the target's own draw to (abi/rad_spechub.h). */
+    if (ctx->draft_coupling) {
+        rad_note(b, "--draft-coupling on: DSpine's walk proposes greedily from one candidate "
+                    "table and implements no coupled walk");
+        return RAD_E_UNSUPPORTED;
+    }
+
+    /* The window bounds the cache, as in DFlash2. */
+    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+
+    /* Activations, sized exactly as DFlash2 sizes its own: the context pass has one row per
+     * committed token, the query pass one row per block position. The bridge's scratch joins the
+     * query pass at `qr`, not `sr`: every position writes its own code, and the tail reads only
+     * the rows that draft, which the gathers narrow to `sr`. */
+    const int64_t qd  = dg.n_head * dg.head_dim;
+    const int64_t kvd = dg.n_head_kv * dg.head_dim;
+    int64_t qr = dg.max_seqs * dc.block;
+    if (qr > dg.max_tok) qr = dg.max_tok;
+    const int64_t sr   = dg.max_seqs * dc.steps();
+
+    Dspine::Wire& dw = m.dspw;
+    dw.src     = m.b_dfsrc;
+    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
+    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
+    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
+    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
+    dw.h.x     = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
+    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
+    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
+    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
+    dw.attn.x  = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
+    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
+    dw.ffn.x   = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
+    /* FP8 copies, the same linears DFlash2 quantises plus `fc`: every activation feeding one has
+     * an E4M3 copy and an f32 scale plane. The bridge's GEMMs read bf16 and are fed nothing. */
+    dw.srcq    = decl_b(b, nm.f("df_srcq"), RAD_F8E4M3,
+                        {dg.max_tok, dc.n_taps * dg.n_embd});
+    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32,
+                        {dg.max_tok, fp8_blocks(dc.n_taps * dg.n_embd)});
+    dw.cq      = decl_b(b, nm.f("df_cq"),   RAD_F8E4M3, {dg.max_tok, dg.n_embd});
+    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32,    {dg.max_tok, fp8_blocks(dg.n_embd)});
+    dw.h.q     = decl_b(b, nm.f("df_hq"),   RAD_F8E4M3, {qr, dg.n_embd});
+    dw.h.s     = decl_b(b, nm.f("df_hs"),   RAD_F32,    {qr, fp8_blocks(dg.n_embd)});
+    dw.attn.q  = decl_b(b, nm.f("df_atq"),  RAD_F8E4M3, {qr, qd});
+    dw.attn.s  = decl_b(b, nm.f("df_ats"),  RAD_F32,    {qr, fp8_blocks(qd)});
+    dw.ffn.q   = decl_b(b, nm.f("df_ffq"),  RAD_F8E4M3, {qr, dg.n_ff});
+    dw.ffn.s   = decl_b(b, nm.f("df_ffs"),  RAD_F32,    {qr, fp8_blocks(dg.n_ff)});
+    /* The bridge: one set reused by every layer, the way `ck` and `cv` are. `rms` is the scalar
+     * `row_rms` emits and the delta scales by, so it is f32 and one a row; `code` is the unit-L2
+     * code the next layer's read produces and `pack` its three rank-wide gate, predecessor and
+     * value halves. */
+    dw.nrm     = decl_b(b, nm.f("df_nrm"),  dg.act_dtype, {qr, dg.n_embd});
+    dw.rms     = decl_b(b, nm.f("df_rms"),  RAD_F32, {qr});
+    dw.prj     = decl_b(b, nm.f("df_prj"),  dg.act_dtype, {qr, dc.code_size});
+    dw.code    = decl_b(b, nm.f("df_code"), dg.act_dtype, {qr, dc.code_size});
+    dw.pack    = decl_b(b, nm.f("df_pack"), dg.act_dtype, {qr, 3 * dc.rank});
+    dw.msg     = decl_b(b, nm.f("df_msg"),  dg.act_dtype, {qr, dc.rank});
+    dw.dl      = decl_b(b, nm.f("df_dl"),   dg.act_dtype, {qr, dg.n_embd});
+    /* The tail's gathered rows, in the engine's `out_ids` order, so the anchor drops out. */
+    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
+    dw.sel_q   = decl_b(b, nm.f("df_selq"), dg.act_dtype, {sr, 3 * dc.rank});
+    dw.sel_r   = decl_b(b, nm.f("df_selr"), RAD_F32, {sr});
+    /* The target's head over the raw rows. Asking the block for its head width keeps the buffer
+     * consistent with the op declared over it, as DFlash2 does. */
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dspine::head_rows(dg)});
+    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, dc.top_k});
+    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, dc.top_k});
+    /* The proposal buffer (RadDrafterDecl::proposal), named as DFlash2 names its own: the engine
+     * reads the block's draft out of `dflash_tokens` whatever head produced it. */
+    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+
+    /* Three prefixes, because DSpine's tensors come from three places: the drafter's own, the
+     * bridge's as the checkpoint names them, and the two derived tables and the split stacks that
+     * scripts/dspine_tables.py writes into the `--add` file. The block spells each one into its
+     * tensor names behind no separator, so every prefix carries its trailing dot. */
+    RAD_ARCH_TRY(m.dsp.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, m.w_lm_head,
+                               "draft.", "draft.selected_prefix_bridge.", "draft.dspine.", dw));
+    m.have_dsp = true;
+
+    /* Block drafter, as DFlash2 declares itself: one context pass and one pass filling the whole
+     * block, whose anchor row predicts nothing. The mask token is the embedding every drafted
+     * slot carries, and `window` must be the one this plugin gated its attention with. */
+    RadDrafterDecl drf{};
+    drf.name           = "dspine";
+    drf.kind           = RAD_DRAFT_BLOCK;
+    drf.depth          = ctx->max_spec;
+    drf.block          = dc.block;
+    drf.proposal       = dw.tokens;
+    drf.proposal_pitch = dc.steps();
+    drf.window         = dc.window;
+    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
+    if (drf.mask_token < 0) {
+        fprintf(stderr, "radiance: this DSpine checkpoint declares no "
+                        "dflash_config.mask_token_id, and every drafted position embeds it -- "
+                        "there is nothing to run.\n");
+        return RAD_E_FORMAT;
+    }
+    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+
+    rad_note(b, "DSpine drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
+                "ffn %lld, %s attention with a %lld-token window, %d trunk tap(s); one forward "
+                "proposes %lld tokens through a %lld-code bridge at rank %lld, %lld candidates a "
+                "position",
+             (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
+             (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
+             (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
+             m.n_taps, (long long)dc.steps(), (long long)dc.code_size, (long long)dc.rank,
+             (long long)dc.top_k);
     return RAD_OK;
 }
 
@@ -1346,15 +1517,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
     }
 
-    /* ---- the DFlash2 drafter (rad_block_dflash2.h), at absolute layers n_main.. of its own KV
-     * group. `n_taps` is non-zero only when `draft.architectures` names a DFlash model and
-     * max_spec is positive. */
+    /* ---- the block drafter (rad_block_dflash2.h, rad_block_dspine.h), at absolute layers
+     * n_main.. of its own KV group. `n_taps` is non-zero only when `draft.architectures` names a
+     * DFlash model and max_spec is positive. */
     if (m.n_taps > 0) {
-        RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
+        /* Both checkpoints answer `draft.architectures` with `["DFlashDraftModel"]`, so the
+         * architecture cannot tell them apart; a selected-prefix decode mode is a key only
+         * DSpine's config writes, and DFlash2 has no such mode to answer. */
+        const char* mode =
+            rad_meta_gets(meta, "draft.dflash_config.selected_prefix_decode_mode", "");
+        const bool dspine = mode != nullptr && *mode != '\0';
+        if (dspine) RAD_ARCH_TRY(declare_dspine(b, meta, ctx, m, (int)m.n_main));
+        else        RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
         if (nextn > 0)
-            rad_note(b, "the DFlash2 drafter replaces the %lld-layer MTP head, which is not "
+            rad_note(b, "the %s drafter replaces the %lld-layer MTP head, which is not "
                         "declared or carried; convert without --draft-model for the MTP head",
-                     (long long)nextn);
+                     dspine ? "DSpine" : "DFlash2", (long long)nextn);
     }
 
     rad_note(b, "rank %d/%d: %lld trunk layers, %lld full attention + %lld gated delta net, "
@@ -1664,9 +1842,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.op_rope_cs && batch->n_tok <= qk_fuse_rows(m.g) && !rope_mixed(batch))
             RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok,
                         rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
-        /* For DFlash2, positive is the query pass, proposing the whole block at once, and
-         * negative the context pass, turning the tokens the trunk just committed into the
+        /* For DFlash2 and DSpine, positive is the query pass, proposing the whole block at once,
+         * and negative the context pass, turning the tokens the trunk just committed into the
          * drafter's own K and V. */
+        if (m.have_dsp) {
+            if (batch->draft_pass > 0) m.dsp.step(c, batch);
+            else                      m.dsp.context(c, batch);
+            return;
+        }
         if (m.have_df) {
             if (batch->draft_pass > 0) m.df.step(c, batch);
             else                      m.df.context(c, batch);
@@ -1767,7 +1950,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * after, so 3 is used.
  *
  * DFlash2 proposes the whole block in one pass, so its depth is the block length it was trained
- * at (block_size 8: one anchor and 7 mask positions), and any other depth is refused.
+ * at (block_size 8: one anchor and 7 mask positions), and any other depth is refused. DSpine is
+ * the same one-pass shape at its own block length (block_size 16: one anchor and 15 drafts), and
+ * it carries that number at the top of its config rather than under `dflash_config`.
  *
  * 0 when the container carries no drafter. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
@@ -1784,6 +1969,18 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The delta-net state cache is declared at RadBuildCtx::state_dtype. */
     out->state_f16_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
+    /* Both drafters answer `draft.architectures` with `["DFlashDraftModel"]`, so the probe picks
+     * on the same key declare does: a selected-prefix decode mode is DSpine's (the call site in
+     * `declare` above). */
+    const char* mode = rad_meta_gets(meta, "draft.dflash_config.selected_prefix_decode_mode", "");
+    if (mode != nullptr && *mode != '\0') {
+        const long long bs = rad_meta_geti(meta, "draft.block_size",
+                                           rad_meta_geti(meta, "draft.dflash_config.block_size", 16));
+        out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
+        out->draft_depth_fixed = 1;   /* the bridge reads its predecessor by row; the trained
+                                       * block is the only length it accepts well */
+        return RAD_OK;
+    }
     if (da && std::strstr(da, "DFlash2")) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;

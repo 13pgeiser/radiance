@@ -340,6 +340,25 @@ static const RadOperandSpec oDflashSelect[] = { OPD("cand"), OPD("unary"), OPD_O
 static const RadOperandSpec oDflashMarkov[] = { OPD("logits"), OPD("anchor"), WGT("pred"),
                                                 WGT("succ"), OUT("tile_scores"),
                                                 OUT("tile_tokens"), OUT("tokens") };
+/* DSpine's selected-prefix bridge (tencent/Qwen3.8-27B-DSpine-b16). `code_size` is what that
+ * checkpoint calls its code width and `rank` the bridge's gate/value width: two different numbers
+ * (1024 and 512 there), so the family keeps both names. Rows are the query pass's rows: `block` a
+ * sequence, the anchor first. */
+static const RadParamSpec pRowRms[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadOperandSpec oRowRms[] = { OPD("x"), OUT("rms") };
+static const RadParamSpec pDspineRead[] = { P_INT("M"), P_INT("code_size"), P_INT("block"),
+                                            P_INT("n_vocab"), P_STR("dtype") };
+static const RadOperandSpec oDspineRead[] = { OPD("projected"), WGT("codebook"), OPD("anchor"),
+                                              OUT("codes") };
+static const RadParamSpec pDspineGate[] = { P_INT("M"), P_INT("rank"), P_INT("block"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oDspineGate[] = { OPD("pack"), WGT("bias"), OUT("msg") };
+static const RadParamSpec pDspineWalk[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
+                                            P_INT("rank"), P_INT("n_embd"), P_INT("n_vocab"),
+                                            P_INTO("anchor_stride"), P_STR("dtype") };
+static const RadOperandSpec oDspineWalk[] = { OPD("hidden"), OPD("pack"), OPD("rms"), OPD("cand"),
+                                              OPD("anchor"), WGT("head"), WGT("nweight"),
+                                              WGT("tg"), WGT("tsv"), WGT("bias"), OUT("tokens") };
 static const RadParamSpec pDflashTree[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                             P_INT("rank"), P_INT("n_vocab"),
                                             P_INTO("anchor_stride"), P_INT("nodes"),
@@ -1465,6 +1484,29 @@ static const RadOpSchema kSchemas[] = {
   "previous pick. `hp` absent is a plane of ones, which drops the form to a plain low-rank "
   "bigram. Serial in l by construction -- the predecessor is not known until the previous step "
   "has been decided." },
+{ "row_rms", ARR(pRowRms), ARR(oRowRms),
+  "One F32 root-mean-square a row: rms[r] = sqrt(mean(x[r]^2) + eps), floored at the least normal "
+  "f32. `rmsnorm_p` divides by the same quantity and keeps no copy of it, and DSpine's bridge "
+  "scales its delta by the magnitude after the fact, so the scalar has to exist on its own." },
+{ "dspine_read", ARR(pDspineRead), ARR(oDspineRead),
+  "DSpine's code read: `codes[r] = sqrt(code_size) * projected[r] / ||projected[r]||` (l2norm_chan "
+  "without the learned gain), except on a block's anchor row, where it reads codebook[anchor[r]] "
+  "scaled the same way. The anchor is the prefix's first token, and the bridge writes its code "
+  "instead of projecting a hidden state." },
+{ "dspine_gate", ARR(pDspineGate), ARR(oDspineGate),
+  "DSpine's bridge message: msg[r] = sigmoid(q[r] + s[r-1] + bias) * v[r-1] over packed rows "
+  "[q | s | v] `rank` wide each, and zero on a block's anchor row -- the anchor has no predecessor "
+  "inside the block, so it carries nothing forward. The shift by one row is the dependence the "
+  "block's attention cannot see: it is the prefix, not the position." },
+{ "dspine_walk", ARR(pDspineWalk), ARR(oDspineWalk),
+  "DSpine's proposal walk, one sequence's `steps` picks at a time. Candidates are the target head's "
+  "top `top_k` over the row's raw hidden state; the score is "
+  "`<hidden[n] * nweight, head[c]> + rms[n] * <m, tg[c]>` with "
+  "`m = sigmoid(q[n] + tsv[p][0:rank] + bias) * tsv[p][rank:2*rank]`, p the anchor for the first row "
+  "and the previous pick after that, and the greatest score wins (the lower candidate index breaks a "
+  "tie, which is the order `row_topk` returns). `tg[v] = (head[v] * nweight) @ write^T` and "
+  "`tsv[v] = sqrt(code_size) * codebook[v] @ [predecessor_gate; prev]^T` are the two folded tables. "
+  "Serial in n by construction, like `dflash_select`." },
 { "dflash_markov_greedy", ARR(pDflashMarkov), ARR(oDflashMarkov),
   "The DSpark reference walk: score all vocabulary ids at each position as draft_logit[token] + "
   "sum_r pred[previous_token][r] * succ[token][r], select the greatest score (lower id breaks "
@@ -2504,6 +2546,18 @@ SIMPLE("ref_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
 SIMPLE("ref_dflash_select", "dflash_select", "draft",
        "DFlash2's greedy walk over the candidate lattice",
        "i32 candidates, bf16 codebooks, i32 tokens out", ref_dflash_select),
+SIMPLE("ref_row_rms", "row_rms", "draft",
+       "One F32 RMS a row, which DSpine's bridge scales its delta by",
+       "any activation in, f32 out", ref_row_rms),
+SIMPLE("ref_dspine_read", "dspine_read", "draft",
+       "DSpine's code read, with the block's anchor row out of the codebook",
+       "bf16 in and out, i32 anchor ids", ref_dspine_read),
+SIMPLE("ref_dspine_gate", "dspine_gate", "draft",
+       "DSpine's gated bridge message, shifted one row and zero on the anchor",
+       "bf16 packed rows, f32 bias", ref_dspine_gate),
+SIMPLE("ref_dspine_walk", "dspine_walk", "draft",
+       "DSpine's greedy proposal walk over the target head's candidates",
+       "bf16 rows, head and folded tables, f32 RMS, i32 tokens out", ref_dspine_walk),
 SIMPLE("ref_dflash_markov_greedy", "dflash_markov_greedy", "draft",
        "DSpark's full-vocabulary greedy Markov walk",
        "bf16 logits and codebooks, f32/i32 tile winners, i32 tokens out",

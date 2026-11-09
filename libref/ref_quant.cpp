@@ -1088,3 +1088,175 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ row_rms / dspine_read / dspine_gate / dspine_walk */
+/* DSpine (tencent/Qwen3.8-27B-DSpine-b16) replaces DFlash2's convolutions with a code: the bridge
+ * writes a short message about the prefix instead of mixing neighbouring positions. Three of these
+ * four ops are the bridge, and they read the query pass's rows, `block` a sequence with the block's
+ * anchor first, so "the previous row" means "the previous position of the same block".
+ *
+ * The reference keeps the row's RMS as a separate f32 and multiplies the bridge's delta by it after
+ * the write GEMM. `rmsnorm_p` divides by the same quantity and keeps no copy, hence `row_rms`. Every
+ * rounding here follows the reference's own order: the code is bf16 twice over (divided, then
+ * scaled), the message is one bf16 product, and the walk's base term is the bf16 head's matmul. */
+
+/* The reference's gate: torch.sigmoid, spelled the way ref_l2norm_chan spells it. */
+static inline float dspine_sig(float x) { return 1.0f / (1.0f + ref_exp(-x)); }
+
+int ref_row_rms(const RadArgs* a, RadStream) {
+    if (a->n_t < 2) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    if (!x->data || !y->data) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0);
+    const float   e = p_f32(a, "eps", 1e-6f);
+    const int64_t rows = rows_of(y, 1);
+    if (n <= 0 || rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+
+    const int64_t xs = laststride(x);
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(x, r, n);
+        float ss = 0.0f;
+        for (int64_t i = 0; i < n; ++i) { const float v = ldt(x, xb + i * xs); ss += v * v; }
+        const float rms = std::sqrt(ss / (float)n + e);
+        stt(y, offlin(y, r), rms > 1.1754943508222875e-38f ? rms : 1.1754943508222875e-38f);
+    }
+    return RAD_OK;
+}
+
+int ref_dspine_read(const RadArgs* a, RadStream) {
+    if (a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *prj = &a->t[0], *cb = &a->t[1], *anc = &a->t[2], *y = &a->t[3];
+    if (!prj->data || !cb->data || !anc->data || !y->data) return RAD_E_INVAL;
+    const int64_t C = p_int(a, "code_size", 0), block = p_int(a, "block", 0);
+    const int64_t rows = rows_of(y, C);
+    if (C <= 0 || block <= 0 || rows <= 0 || rows_of(prj, C) < rows || rows_of(anc, 1) < rows)
+        return RAD_E_SHAPE;
+    const int64_t n_cb = rows_of(cb, C);
+
+    /* l2norm_chan's own gain and its two roundings, with no learned multiplier: the code's length is
+     * the whole message. */
+    const float gain = std::sqrt((float)C);
+    const uint32_t dt = y->dtype;
+    const int64_t ps = laststride(prj), cs = laststride(cb), ys = laststride(y);
+    REF_PAR_FOR(rows * C)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t yb = rowoff(y, r, C);
+        if (r % block == 0) {
+            /* The anchor is the prefix's first token, and the bridge reads that token's codebook row
+             * rather than projecting a hidden state: the code is the token. */
+            const int64_t v = ld_int(anc->dtype, anc->data, offlin(anc, r));
+            const int64_t vb = rowoff(cb, v < 0 ? 0 : (v >= n_cb ? n_cb - 1 : v), C);
+            for (int64_t i = 0; i < C; ++i)
+                stt(y, yb + i * ys,
+                    round_dt(dt, v >= 0 && v < n_cb ? gain * ldt(cb, vb + i * cs) : 0.0f));
+            continue;
+        }
+        const int64_t pb = rowoff(prj, r, C);
+        float ss = 0.0f;
+        for (int64_t i = 0; i < C; ++i) { const float w = ldt(prj, pb + i * ps); ss += w * w; }
+        const float nrm = std::max(std::sqrt(ss), 1e-12f);
+        for (int64_t i = 0; i < C; ++i)
+            stt(y, yb + i * ys,
+                round_dt(dt, round_dt(dt, ldt(prj, pb + i * ps) / nrm) * gain));
+    }
+    return RAD_OK;
+}
+
+int ref_dspine_gate(const RadArgs* a, RadStream) {
+    if (a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *pk = &a->t[0], *bias = &a->t[1], *y = &a->t[2];
+    if (!pk->data || !bias->data || !y->data) return RAD_E_INVAL;
+    const int64_t R = p_int(a, "rank", 0), block = p_int(a, "block", 0);
+    const int64_t rows = rows_of(y, R);
+    if (R <= 0 || block <= 0 || rows <= 0 || rows_of(pk, 3 * R) < rows || numel(bias) < R)
+        return RAD_E_SHAPE;
+
+    const uint32_t dt = y->dtype;
+    const int64_t ps = laststride(pk), ys = laststride(y);
+    REF_PAR_FOR(rows * R)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t yb = rowoff(y, r, R);
+        /* No predecessor inside the block, so nothing to carry: the reference zeroes the anchor row
+         * and the write GEMM's delta for it is zero, which is how the anchor keeps its own value. */
+        if (r % block == 0) {
+            for (int64_t i = 0; i < R; ++i) stt(y, yb + i * ys, 0.0f);
+            continue;
+        }
+        const int64_t qb = rowoff(pk, r, 3 * R), pb = rowoff(pk, r - 1, 3 * R);
+        for (int64_t i = 0; i < R; ++i)
+            stt(y, yb + i * ys,
+                round_dt(dt, dspine_sig(ldt(pk, qb + i * ps) + ldt(pk, pb + (R + i) * ps) +
+                                            ldt(bias, offlin(bias, i))) *
+                                 ldt(pk, pb + (2 * R + i) * ps)));
+    }
+    return RAD_OK;
+}
+
+int ref_dspine_walk(const RadArgs* a, RadStream) {
+    if (a->n_t < 11) return RAD_E_INVAL;
+    const RadTensor *hid = &a->t[0], *pk = &a->t[1], *rms = &a->t[2], *cand = &a->t[3],
+                    *anc = &a->t[4], *head = &a->t[5], *nwt = &a->t[6], *tg = &a->t[7],
+                    *tsv = &a->t[8], *bias = &a->t[9], *out = &a->t[10];
+    for (int i = 0; i < 11; ++i)
+        if (!a->t[i].data) return RAD_E_INVAL;
+
+    const int64_t K = p_int(a, "top_k", 0), steps = p_int(a, "steps", 0), R = p_int(a, "rank", 0),
+                  H = p_int(a, "n_embd", 0), nv = p_int(a, "n_vocab", 0),
+                  astr = p_int(a, "anchor_stride", steps + 1);
+    /* Rows come from `cand` [M * steps, K], the way `dflash_select` reads them. */
+    const int64_t M = steps > 0 && K > 0 ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0))
+                                         : 0;
+    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || H <= 0 || nv <= 0 || astr <= 0)
+        return RAD_E_SHAPE;
+    if (rows_of(hid, H) < M * steps || rows_of(pk, 3 * R) < M * steps || rows_of(rms, 1) < M * steps)
+        return RAD_E_SHAPE;
+    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * steps || numel(nwt) < H || numel(bias) < R)
+        return RAD_E_SHAPE;
+    if (rows_of(head, H) < nv || rows_of(tg, R) < nv || rows_of(tsv, 2 * R) < nv) return RAD_E_SHAPE;
+
+    const int64_t hs = laststride(hid), ps = laststride(pk), xs = laststride(head),
+                  gs = laststride(tg), ts = laststride(tsv), ns = laststride(nwt);
+    REF_PAR_FOR(M * steps * H)
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<float> msg((size_t)R);
+        /* The first row's predecessor is the block's anchor; after that, the walk's own pick. */
+        int64_t pid = ld_int(anc->dtype, anc->data, offlin(anc, m * astr));
+        for (int64_t l = 0; l < steps; ++l) {
+            const int64_t r = m * steps + l;
+            const int64_t hb = rowoff(hid, r, H), qb = rowoff(pk, r, 3 * R);
+            const float   sc = ldt(rms, offlin(rms, r));
+            /* The predecessor's gate and value, out of the one folded table the greedy path needs.
+             * A padding row's anchor outside the vocabulary contributes nothing, as in dflash_select. */
+            const bool ok = pid >= 0 && pid < nv;
+            const int64_t tb = ok ? rowoff(tsv, pid, 2 * R) : 0;
+            for (int64_t i = 0; i < R; ++i)
+                msg[(size_t)i] = ok
+                    ? dspine_sig(ldt(pk, qb + i * ps) + ldt(tsv, tb + i * ts) +
+                                 ldt(bias, offlin(bias, i))) *
+                          ldt(tsv, tb + (R + i) * ts)
+                    : 0.0f;
+
+            int64_t best = 0;
+            float   best_s = -INFINITY;
+            for (int64_t k = 0; k < K; ++k) {
+                const int64_t cid = ld_int(cand->dtype, cand->data, rowoff(cand, r, K) + k);
+                /* A candidate outside the vocabulary (another rank's id, a padding row) can never
+                 * win, so it is skipped rather than failing the launch mid-parallel-region. */
+                if (cid < 0 || cid >= nv) continue;
+                const int64_t cb = rowoff(head, cid, H), gb = rowoff(tg, cid, R);
+                float base = 0.0f, form = 0.0f;
+                for (int64_t i = 0; i < H; ++i)
+                    base += ldt(hid, hb + i * hs) * ldt(nwt, i * ns) * ldt(head, cb + i * xs);
+                for (int64_t i = 0; i < R; ++i) form += msg[(size_t)i] * ldt(tg, gb + i * gs);
+                const float v = round_dt(hid->dtype, base) + sc * form;
+                /* The first greatest wins, and `row_topk` returns candidates in decreasing
+                 * probability, so a tie keeps the likelier candidate. */
+                if (v > best_s) { best_s = v; best = k; }
+            }
+            pid = ld_int(cand->dtype, cand->data, rowoff(cand, r, K) + best);
+            st_int(out->dtype, out->data, offlin(out, r), pid);
+        }
+    }
+    return RAD_OK;
+}
