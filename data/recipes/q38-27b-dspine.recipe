@@ -5,24 +5,26 @@
 #   rad-convert <amd/Qwen3.8-27B-Quark-AWQ-MXFP4> --draft-model <tencent/Qwen3.8-27B-DSpine-b16> \
 #       --add draft.dspine.safetensors --recipe q38-27b-dspine.recipe -o qwen3.8-27b-mxfp4-dspine.rad
 #
-# The trunk is q38-27b-quark-mxfp4-df2.recipe's trunk with ONE rule dropped: `output.weight` stays
-# bf16. DSpine's proposal tail multiplies the target's own head rows into two of its tables (tg and
-# tsv, built by scripts/dspine_tables.py from these very rows), and the reference reads them bf16.
-# The block-fp8 head the df2 recipes use moves that product's argmax, so the acceptance numbers
-# published for DSpine are not comparable with a requantised head. Cost: 1.17 GiB over fp8, against
-# the 108.9 -> 121.6 tok/s that a 2-bit head with the rescore bought DFlash2 at TP1 depth 7. The head
-# is read once per proposed token either way, so this is the one place to spend weight for parity.
+# The trunk is q38-27b-quark-mxfp4-df2.recipe's trunk, head included: `output.weight` goes block fp8,
+# exactly as the DFlash2 container stores it. Two things depend on that plane. DSpine's proposal tail
+# multiplies the target's own head rows into two tables (tg and tsv, built by scripts/dspine_tables.py
+# from the CHECKPOINT's bf16 rows, so their values are the reference's and never the container's). And
+# `logit_rerank` can only read fp8 or int8 rows: with the head in bf16 the rescore stays off, and
+# DSpine's candidates keep their coarse scores. Measured on this card, greedy, one prompt, depth 7:
+# DFlash2 accepted 94.1% and ran 238.2 tok/s, DSpine accepted 64.1% at 139.6 tok/s, with no rescore
+# in DSpine's tail at all. The rescore is the house's own answer to a coarse candidate set
+# (arch/common/rad_block_dflash2.h:983-991), so it is what this container turns on, and the head's
+# bytes are the price: block fp8 costs 1.17 GiB less than the bf16 head this recipe used to keep.
 #
-# THE DRAFTER is quantised exactly as the released DFlash2 container quantises its own, so the two
-# acceptance numbers differ only in the drafter: fc and the five layers' linears at OCP-MXFP4. There
-# is no 2-bit draft-head copy here -- `dflash.draft_head.weight` is a DFlash2 plane, and DSpine's
-# candidate scoring goes through tg, which is bf16 and lives in the dspine.* planes this recipe names
-# no rule for. The bridge's matrices and the two derived tables are bf16 as the checkpoint and the
-# --add file carry them.
+# THE DRAFTER is quantised as the released DFlash2 container quantises its own, so the two acceptance
+# numbers differ only in the drafter: fc and the five layers' linears at OCP-MXFP4. The bridge's
+# matrices and the two derived tables are bf16 as the checkpoint and the --add file carry them.
 #
 # dspine.tsv.weight is 480 MiB and dspine.tg.weight 240 MiB: vocabulary-wide tables are the price of
 # the greedy path. The drafter's own codebook (485 MiB) stays, since the block's anchor row reads a
 # code by token.
+
+output.weight                        rtn  codes=fp8_e4m3 block=128x128 scale=bf16
 
 blk.*.ssm_ab.weight                  cast dtype=bf16
 

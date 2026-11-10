@@ -175,6 +175,12 @@ struct Dspine {
         rad_buf dlog  = 0; /* [srows, head_rows(g)] bf16  raw @ head^T */
         rad_buf cand  = 0; /* [srows, top_k] i32  candidate token ids, global */
         rad_buf unary = 0; /* [srows, top_k] f32  and their logits */
+        /* The rescore's planes, declared only when `w_lm` is set: the coarse head's top kRerankR,
+         * the same rows rescored against the target's head, and the (id, value) pairs
+         * `row_topk_merge` narrows back into `cand`/`unary`. 0 when the rescore is off. */
+        rad_buf rcand  = 0; /* [srows, kRerankR] i32 */
+        rad_buf runary = 0; /* [srows, kRerankR] f32 */
+        rad_buf rpairs = 0; /* [srows, kRerankR, 2] f32 */
         rad_buf tokens = 0;/* [max_seqs, steps] i32  the draft; the engine reads it by name */
     };
 
@@ -229,6 +235,15 @@ struct Dspine {
 
     /* ---- the tail */
     rad_op op_gather = 0, op_gather_q = 0, op_gather_r = 0, op_logits = 0, op_topk = 0, op_walk = 0;
+    rad_op op_rerank = 0;                   /* the candidates rescored against the target's head */
+    rad_op op_narrow = 0;     /* that set narrowed to `cand`/`unary`, the walk's own width */
+    /* The target's lm_head, set by the plugin before declare when logit_rerank can read it (fp8 or
+     * int8 rows); 0 keeps the coarse head's scores. */
+    rad_weight w_lm = 0;
+    /* Candidates the coarse head proposes for the rerank (logit_rerank's and row_topk's ceiling).
+     * Rescoring is exact, so a wider set can only find more of the exact top top_k. */
+    static constexpr int64_t kRerankR = 32;
+    int64_t    top_w = 0;                   /* the coarse top-K's width: kRerankR or top_k */
 
     /* `ck` is the drafter's own prefix, `ck_bridge` the checkpoint's prefix for the bridge tensors
      * (`draft.selected_prefix_bridge.`), and `ck_add` the prefix scripts/dspine_tables.py writes its
@@ -622,11 +637,51 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                         RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(w_head)),
                       {w.sel_h}, {w.dlog});
+    /* Exact rescoring when the target's head can be read row by row, the way DFlash2 rescores
+     * (rad_block_dflash2.h's op_drerank): the coarse head proposes its top kRerankR, `logit_rerank`
+     * scores those against the target's head and re-sorts, and `row_topk_merge` narrows the best
+     * top_k back into `cand`/`unary`, so the walk reads the plane it has always read. A head stored
+     * at a width logit_rerank cannot read keeps the coarse scores and a top_k wide candidate set.
+     *
+     * The merge reads the pair plane as `world_size` sets of top_k, so top_k has to divide
+     * kRerankR: this checkpoint's head_topk of 16 gives the two sets of 16 the merge is sized for,
+     * and a top_k that does not divide it leaves a partial set, so the rescore stays off. */
+    const bool rerank = w_lm && (head_sharded(g) || g.world <= 1) && cfg.top_k <= kRerankR &&
+                        kRerankR % cfg.top_k == 0;
+    if (!rerank) top_w = cfg.top_k;
+    const rad_buf ct = rerank ? w.rcand  : w.cand;
+    const rad_buf ut = rerank ? w.runary : w.unary;
+    if (rerank && (!ct || !ut || !w.rpairs)) {
+        fprintf(stderr, "radiance: dspine was given a head to rescore against but no rescore "
+                        "planes (rcand %u, runary %u, rpairs %u)\n", (unsigned)ct,
+                (unsigned)ut, (unsigned)w.rpairs);
+        return RAD_E_INVAL;
+    }
     op_topk = rw(b, RAD_OP(b, "row_topk",
                            RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
-                                      RAD_INT("R", cfg.top_k), RAD_STR("dtype", g.dtype)),
+                                      RAD_INT("R", top_w), RAD_STR("dtype", g.dtype)),
                            RAD_NOWEIGHTS),
-                    {w.dlog}, {w.cand, w.unary});
+                    {w.dlog}, {ct, ut});
+    if (rerank) {
+        op_rerank = rw(b, RAD_OP(b, "logit_rerank",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("R", top_w),
+                                            RAD_INT("n_vocab", head_rows(g)),
+                                            RAD_INT("n_embd", g.n_embd),
+                                            RAD_INT("vocab_off", g.vocab_off),
+                                            RAD_STR("dtype", g.dtype)),
+                                 RAD_WEIGHTS(w_lm)),
+                          {w.sel_h, w.rcand}, {w.rcand, w.runary, w.rpairs});
+        if (!op_rerank) return RAD_E_INVAL;
+        /* The narrowing is a merge over one rank's own plane, not a reduction across ranks: the
+         * plane is already sorted, and no other op copies a row's first top_k entries. */
+        op_narrow = rw(b, RAD_OP(b, "row_topk_merge",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("R", cfg.top_k),
+                                            RAD_INT("world_size", kRerankR / cfg.top_k),
+                                            RAD_STR("dtype", g.dtype)),
+                                 RAD_NOWEIGHTS),
+                          {w.rpairs}, {w.cand, w.unary});
+        if (!op_narrow) return RAD_E_INVAL;
+    }
     /* One sequence's whole block per row of this op: it needs the anchor (from the step's token_ids,
      * `block` a sequence with the anchor first), the rows' q and rms, and both vocabulary tables.
      * `nweight` is the drafter's own final norm: the base term reads the raw row scaled by it, the
@@ -765,7 +820,16 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_gather_r, S, RAD_B(w.rms), praw(batch->out_ids, RAD_I32, S),
                 brows(w.sel_r, S));
     RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
-    RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S));
+    /* Rescored, the coarse top-K lands in the wide planes and the merge puts the walk's own
+     * top_k-wide set back where it always was. */
+    const rad_buf ct = op_rerank ? w.rcand  : w.cand;
+    const rad_buf ut = op_rerank ? w.runary : w.unary;
+    RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(ct, S), brows(ut, S));
+    if (op_rerank) {
+        RAD_ISSUE_N(c, op_rerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.rcand, S),
+                    brows(w.rcand, S), brows(w.runary, S), brows(w.rpairs, S));
+        RAD_ISSUE_N(c, op_narrow, S, brows(w.rpairs, S), brows(w.cand, S), brows(w.unary, S));
+    }
     RAD_ISSUE_N(c, op_walk, batch->n_seq, brows(w.sel_h, S), brows(w.sel_q, S),
                 brows(w.sel_r, S), brows(w.cand, S), praw(batch->token_ids, RAD_I32, T),
                 RAD_W(w_head), RAD_W(w_norm), RAD_W(w_tg), RAD_W(w_tsv), RAD_W(w_gbias),

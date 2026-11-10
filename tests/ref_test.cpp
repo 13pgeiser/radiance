@@ -9734,6 +9734,39 @@ TEST(logit_rerank_rescores_sorts_and_pads) {
     CHECK_EQ(ix2.iat(1), -1LL);
 }
 
+/* The candidate chain DSpine's tail declares when the target's head can be read row by row:
+ * `row_topk` at the rescore's width, `logit_rerank` against that head in place, then
+ * `row_topk_merge` narrowing the pair plane to the width the walk reads (rad_block_dspine.h). The
+ * narrow set is the exact head's best, which the coarse head's order does not give, and it lands at
+ * the walk's own `top_k` pitch. */
+TEST(dspine_rescore_narrows_the_wide_set_to_the_walks_width) {
+    const int64_t R = 4, K = 2;                    /* the rescore's width and the walk's */
+    T x(RAD_F32, {1, 1}); x.f({1});                /* one column: the exact logit is the head row */
+    T coarse(RAD_F32, {1, 4}); coarse.f({0.9f, 0.8f, 0.7f, 0.6f});
+    T head(RAD_F32, {4, 1}); head.f({1, 2, 3, 4}); /* the exact head, the other way round */
+    T wide(RAD_I32, {1, R}), wval(RAD_F32, {1, R}), pairs(RAD_F32, {1, R, 2});
+    A top; top.t(coarse).t(wide).t(wval).tnull().i("M", 1).i("N", 4).i("R", R).s("dtype", "f32");
+    CHECK_OK(run("row_topk", top));
+    CHECK_EQ(wide.iat(0), 0LL);
+    CHECK_EQ(wide.iat(3), 3LL);
+
+    A rr; rr.t(x).t(head).t(wide).t(wide).t(wval).t(pairs)
+             .i("M", 1).i("R", R).i("n_vocab", 4).i("n_embd", 1).s("dtype", "f32");
+    CHECK_OK(run("logit_rerank", rr));
+    CHECK_EQ(wide.iat(0), 3LL);
+    CHECK_EQ(wval.at(0), 4.0f);
+
+    T cand(RAD_I32, {1, K}), unary(RAD_F32, {1, K});
+    A mg; mg.t(pairs).t(cand).t(unary).i("M", 1).i("R", K).i("world_size", R / K)
+             .s("dtype", "f32");
+    CHECK_OK(run("row_topk_merge", mg));
+    const int64_t want[2] = { 3, 2 };               /* not the coarse head's {0, 1} */
+    for (int i = 0; i < (int)K; ++i) {
+        CHECK_EQ(cand.iat(i), want[i]);
+        CHECK_EQ(unary.at(i), (float)(4 - i));
+    }
+}
+
 /* dflash_select's walk scores each step's candidates against the previous step's pick, not the
  * anchor: here step 1 picks token 0 after step 0 picked 1, where the anchor would pick 3. */
 TEST(dflash_select_walks_from_its_own_previous_pick) {

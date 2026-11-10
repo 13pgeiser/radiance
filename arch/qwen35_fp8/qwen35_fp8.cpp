@@ -528,9 +528,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
  * above uses them. It is a second model over the drafter's own `draft.` config, and as there
  * nothing is defaulted quietly: a config this block does not implement is refused by name.
  *
- * Two things DFlash2 does, this drafter does not: it has no convolution to size against, and no
- * candidate plane to rescore, because it scores its candidates against the target's own bf16 head
- * and the two tables `--add` carries. `--draft-coupling` is refused below. */
+ * Two things DFlash2 does, this drafter did not: it has no convolution to size against, and no
+ * candidate plane of its own -- it scores its candidates against the target's own head and the two
+ * tables `--add` carries. Its candidate set is rescored the same way DFlash2 rescores its own, and
+ * only when that head is stored at a width `logit_rerank` can read. `--draft-coupling` is refused
+ * below. */
 static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                           Model& m, int base_layer) {
     Names& nm = m.nm;
@@ -641,8 +643,26 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     /* The target's head over the raw rows. Asking the block for its head width keeps the buffer
      * consistent with the op declared over it, as DFlash2 does. */
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dspine::head_rows(dg)});
+    /* The walk reads `cand`/`unary` at `top_k` per row, the width its own op declares, so the
+     * rescore works in a plane kRerankR wide and `row_topk_merge` narrows it (rad_block_dspine.h).
+     * The planes are sized as DFlash2 sizes its own: the wide set only where logit_rerank can read
+     * the head (fp8 or int8 rows) and every candidate is one this rank owns. */
+    {
+        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dspine::head_sharded(dg) || dg.world <= 1) &&
+            dc.top_k <= Dspine::kRerankR && Dspine::kRerankR % dc.top_k == 0) {
+            m.dsp.w_lm  = m.w_lm_head;
+            m.dsp.top_w = Dspine::kRerankR;
+        }
+    }
+    const int64_t tw = m.dsp.w_lm ? m.dsp.top_w : dc.top_k;
     dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, dc.top_k});
     dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, dc.top_k});
+    if (m.dsp.w_lm) {
+        dw.rcand  = decl_b(b, nm.f("df_rcand"),  RAD_I32, {sr, tw});
+        dw.runary = decl_b(b, nm.f("df_runcary"), RAD_F32, {sr, tw});
+        dw.rpairs = decl_b(b, nm.f("df_rpair"),  RAD_F32, {sr, tw, 2});
+    }
     /* The proposal buffer (RadDrafterDecl::proposal), named as DFlash2 names its own: the engine
      * reads the block's draft out of `dflash_tokens` whatever head produced it. */
     dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
