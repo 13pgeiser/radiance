@@ -63,7 +63,7 @@
  * vocabulary, and the greedy chain reads them by candidate id, so the walk touches 2 * 16 rows of
  * each a position.
  *
- * ============================== FOUR OPS THIS BLOCK NEEDS ==============================
+ * ============================== FIVE OPS THIS BLOCK NEEDS ==============================
  *
  *   row_rms       one fp32 RMS a row, which nothing else in the vocabulary emits. `rmsnorm_p`
  *                 normalises but keeps its scalar to itself, and the bridge multiplies its delta by
@@ -73,6 +73,9 @@
  *                 and the fp32 order of the sum are both load-bearing, and no existing elementwise
  *                 op can carry a learned bias as a tensor (`chan_affine` takes its multipliers as
  *                 parameter lists).
+ *   dspine_write  out = f + rms * delta, where `rms` is a per-row fp32 magnitude and the store is the
+ *                 only narrowing. `scale_rows` is the shape of it but not the arithmetic: it takes
+ *                 its scalar in the activation's dtype and rounds the product before the add.
  *   dspine_walk   the candidate table, the argmax and the back-chain for one sequence's block.
  *
  * The chain's tie rule is the reference's, verbatim: the higher probability wins, ties break on the
@@ -494,10 +497,12 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                            RAD_WEIGHTS(w_gbias)),
                      {w.pack}, {w.msg});
     /* The delta is written over the whole block and the anchor row's message is zero, so the anchor
-     * row's delta is zero: no second band, and the reference's "anchor row zeroed" falls out. */
-    op_delta = rw(b, RAD_OP(b, "scale_rows",
+     * row's delta is zero: no second band, and the reference's "anchor row zeroed" falls out. The
+     * magnitude reaches the store as the f32 the reference keeps it in, which is why this is
+     * `dspine_write` and not `scale_rows`. */
+    op_delta = rw(b, RAD_OP(b, "dspine_write",
                             RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_embd),
-                                       RAD_STR("act", "none"), RAD_STR("dtype", g.dtype)),
+                                       RAD_STR("dtype", g.dtype)),
                             RAD_NOWEIGHTS),
                      {w.dl, w.rms, w.x}, {w.x});
 

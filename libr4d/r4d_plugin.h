@@ -466,6 +466,7 @@ int r4d_rad_dflash_select       (const RadArgs*, RadStream);
 int r4d_rad_row_rms             (const RadArgs*, RadStream);
 int r4d_rad_dspine_read         (const RadArgs*, RadStream);
 int r4d_rad_dspine_gate         (const RadArgs*, RadStream);
+int r4d_rad_dspine_write        (const RadArgs*, RadStream);
 int r4d_rad_dspine_walk         (const RadArgs*, RadStream);
 
 /* -- the gated residual (r4d_hc_bf16.hip) -- */

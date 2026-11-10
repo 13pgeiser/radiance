@@ -1244,7 +1244,7 @@ TEST(op_vocabulary) {
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
         "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
-        "row_rms", "dspine_read", "dspine_gate", "dspine_walk",
+        "row_rms", "dspine_read", "dspine_gate", "dspine_write", "dspine_walk",
         "dflash_markov_greedy", "dflash_markov_greedy_f32",
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
@@ -9802,6 +9802,44 @@ TEST(dspine_gate_shifts_one_row_and_zeroes_the_anchor) {
     CHECK_NEAR(msg2.at(2), 2.0f * sig, 1e-5); CHECK_NEAR(msg2.at(3), 2.0f, 1e-5);
 }
 
+/* DSpine's write spends the row's magnitude: the product and the sum are f32 and the store is the
+ * only narrowing. Rounding the magnitude to bf16 first -- what `scale_rows` does -- lands on other
+ * bytes, so the case is built on a magnitude below bf16's mantissa. */
+TEST(dspine_write_scales_by_the_f32_magnitude_and_narrows_once) {
+    /* 1 + 3*2^-10 is below bf16's mantissa, so narrowed first it is a plain one, and a whole one
+     * times 3 is 3. Kept f32, the same product is three and one step: the step is the whole point
+     * of the op. */
+    const float rms0 = 1.0f + 3.0f * std::ldexp(1.0f, -10);
+    T dl(RAD_BF16, {2, 2});  dl.f({3, 3,   1, 1});
+    T rms(RAD_F32, {2});     rms.f({rms0, 1.0f});
+    T f(RAD_BF16, {2, 2});   f.f({0, 0,   1, 1});
+    T y(RAD_BF16, {2, 2});
+    A a; a.t(dl).t(rms).t(f).t(y).i("M", 2).i("n", 2).s("dtype", "bf16");
+    CHECK_OK(run("dspine_write", a));
+    CHECK_NEAR(y.at(0), 3.015625f, 1e-6);        /* bf16(3 * (1 + 3*2^-10)) */
+    CHECK_NEAR(y.at(1), 3.015625f, 1e-6);
+    CHECK_NEAR(y.at(2), 2.0f, 1e-6);              /* the plain row, every row written */
+    CHECK_NEAR(y.at(3), 2.0f, 1e-6);
+
+    /* The block writes the stream over itself, so `f` and `y` are one plane: an element is read
+     * before it is written, and no row depends on another. */
+    T x(RAD_BF16, {2, 2}); x.f({0, 0,   1, 1});
+    A b; b.t(dl).t(rms).t(x).t(x).i("M", 2).i("n", 2).s("dtype", "bf16");
+    CHECK_OK(run("dspine_write", b));
+    CHECK_NEAR(x.at(0), 3.015625f, 1e-6);
+    CHECK_NEAR(x.at(3), 2.0f, 1e-6);
+
+    /* A magnitude plane with a pitch, the way an arena slice reaches a row: `rms` is read at its own
+     * stride, not at `r`. */
+    T rms2(RAD_F32, {4}); rms2.f({rms0, 0,   1.0f, 0});
+    rms2.t.shape[0] = 2; rms2.t.stride[0] = 2;
+    T y2(RAD_BF16, {2, 2});
+    A c; c.t(dl).t(rms2).t(f).t(y2).i("M", 2).i("n", 2).s("dtype", "bf16");
+    CHECK_OK(run("dspine_write", c));
+    CHECK_NEAR(y2.at(0), 3.015625f, 1e-6);
+    CHECK_NEAR(y2.at(3), 2.0f, 1e-6);
+}
+
 /* DSpine's walk scores each candidate as the head's own base term plus the row's RMS times the
  * bilinear form against the previous pick, and the anchor is the first row's predecessor. Ties go to
  * the earlier candidate, which is the likelier one as `row_topk` returns them. */
@@ -10493,6 +10531,7 @@ std::vector<Geo> geometries() {
         G("dspine_read", "M", 4, a.i("M", R).i("code_size", 8).i("block", 2).i("n_vocab", 30)
                                       .s("dtype", "bf16")),
         G("dspine_gate", "M", 4, a.i("M", R).i("rank", 4).i("block", 2).s("dtype", "bf16")),
+        G("dspine_write", "M", 4, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("dspine_walk", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                      .i("n_embd", 16).i("n_vocab", 30).i("anchor_stride", 4)
                                      .s("dtype", "bf16")),

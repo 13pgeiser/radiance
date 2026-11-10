@@ -353,6 +353,8 @@ static const RadOperandSpec oDspineRead[] = { OPD("projected"), WGT("codebook"),
 static const RadParamSpec pDspineGate[] = { P_INT("M"), P_INT("rank"), P_INT("block"),
                                             P_STR("dtype") };
 static const RadOperandSpec oDspineGate[] = { OPD("pack"), WGT("bias"), OUT("msg") };
+static const RadParamSpec pDspineWrite[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oDspineWrite[] = { OPD("delta"), OPD("rms"), OPD("f"), OUT("y") };
 static const RadParamSpec pDspineWalk[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                             P_INT("rank"), P_INT("n_embd"), P_INT("n_vocab"),
                                             P_INT("anchor_stride"), P_STR("dtype") };
@@ -1498,6 +1500,11 @@ static const RadOpSchema kSchemas[] = {
   "[q | s | v] `rank` wide each, and zero on a block's anchor row -- the anchor has no predecessor "
   "inside the block, so it carries nothing forward. The shift by one row is the dependence the "
   "block's attention cannot see: it is the prefix, not the position." },
+{ "dspine_write", ARR(pDspineWrite), ARR(oDspineWrite),
+  "DSpine's bridge write: y[m, i] = bf16(f[m, i] + rms[m] * delta[m, i]) -- the layer's stream plus "
+  "the write's delta scaled by the row's own f32 magnitude. The product and the sum are f32 and the "
+  "store is the only rounding. `scale_rows` narrows the product before the add, which is a rounding "
+  "the bridge does not make, and it takes its scalar as the activation's dtype." },
 { "dspine_walk", ARR(pDspineWalk), ARR(oDspineWalk),
   "DSpine's proposal walk, one sequence's `steps` picks at a time. Candidates are the target head's "
   "top `top_k` over the row's raw hidden state; the score is "
@@ -2555,6 +2562,9 @@ SIMPLE("ref_dspine_read", "dspine_read", "draft",
 SIMPLE("ref_dspine_gate", "dspine_gate", "draft",
        "DSpine's gated bridge message, shifted one row and zero on the anchor",
        "bf16 packed rows, f32 bias", ref_dspine_gate),
+SIMPLE("ref_dspine_write", "dspine_write", "draft",
+       "DSpine's bridge write: the row's f32 magnitude times the delta, over the stream",
+       "bf16 delta, f and y, f32 rms", ref_dspine_write),
 SIMPLE("ref_dspine_walk", "dspine_walk", "draft",
        "DSpine's greedy proposal walk over the target head's candidates",
        "bf16 rows, head and folded tables, f32 RMS, i32 tokens out", ref_dspine_walk),

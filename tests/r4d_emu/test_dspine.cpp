@@ -1,16 +1,17 @@
-/* DSpine's four rows: r4d_dspine_bf16.hip under the SIMT emulator, against libref's own host
- * references (ref_row_rms, ref_dspine_read, ref_dspine_gate, ref_dspine_walk).
+/* DSpine's five rows: r4d_dspine_bf16.hip under the SIMT emulator, against libref's own host
+ * references (ref_row_rms, ref_dspine_read, ref_dspine_gate, ref_dspine_write, ref_dspine_walk).
  *
  * libref.so is the oracle, not a second hand-written port: a device kernel that rounds somewhere
  * else shows as a byte difference rather than as two implementations that are wrong together.
  * ctest points $RADIANCE_HOME at the build tree's radiance_home.
  *
- * Three of the four are held byte for byte. dspine_read's code is one thread's sequential sum, in
+ * Four of the five are held byte for byte. dspine_read's code is one thread's sequential sum, in
  * the reference's order; dspine_gate has nothing to reduce and its sigmoid takes exp in double as
- * libref's does; dspine_walk's tokens must match exactly. row_rms is held to a tolerance: a wave
- * sums its row where the reference sums it in order, so the f32 RMS lands a few ulp apart. The
- * walk's base term is the same wave sum, which is why its cases keep the choices far apart, and one
- * random case reports how often they are not.
+ * libref's does; dspine_write is one product and one sum, both f32 and neither contracted, so its
+ * one narrowing is the store's; dspine_walk's tokens must match exactly. row_rms is held to a
+ * tolerance: a wave sums its row where the reference sums it in order, so the f32 RMS lands a few
+ * ulp apart. The walk's base term is the same wave sum, which is why its cases keep the choices far
+ * apart, and one random case reports how often they are not.
  */
 #include "rad_abi.h"
 #include "rad_plugin.h"
@@ -32,10 +33,10 @@ static void fail(const std::string& what) {
     if (g_fails <= 20) std::printf("FAIL %s\n", what.c_str());
 }
 
-/* libref's four rows through the plugin's own exports, or nulls (as tests/r4d_emu/test_lora.cpp
+/* libref's five rows through the plugin's own exports, or nulls (as tests/r4d_emu/test_lora.cpp
  * reaches libref for the LoRA pair). */
-static void load_libref(LaunchFn out[4]) {
-    for (int i = 0; i < 4; ++i) out[i] = nullptr;
+static void load_libref(LaunchFn out[5]) {
+    for (int i = 0; i < 5; ++i) out[i] = nullptr;
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home || !*home) return;
     const std::string p = std::string(home) + "/kernels/libref.so";
@@ -46,11 +47,11 @@ static void load_libref(LaunchFn out[4]) {
     auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
     if (!cnt || !at) return;
-    const char* ops[4] = { "row_rms", "dspine_read", "dspine_gate", "dspine_walk" };
+    const char* ops[5] = { "row_rms", "dspine_read", "dspine_gate", "dspine_write", "dspine_walk" };
     for (int i = 0; i < cnt(); ++i) {
         const RadKernelInfo* k = at(i);
         if (!k || !k->op) continue;
-        for (int j = 0; j < 4; ++j)
+        for (int j = 0; j < 5; ++j)
             if (!std::strcmp(k->op, ops[j])) out[j] = k->launch;
     }
 }
@@ -200,6 +201,39 @@ static void gate_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long r
             return fail(c.who + ": wrote past the plane");
 }
 
+/* ------------------------------------------------------------------------ dspine_write
+ * The magnitude carries bits below bf16's mantissa, which is what the case is about: a kernel that
+ * narrowed `rms` before the product could not write these bytes. */
+static long long g_write_bad = 0;
+static void write_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long rows, long long n,
+                       long long dp, long long fp, const char* tag) {
+    ++g_cases;
+    /* Only the delta and the stream take a pitch: the written plane is an arena plane, which the
+     * block issues contiguous, as r4d_gen.hip's rows require of their own output. */
+    std::vector<uint16_t> dl((size_t)rows * (n + dp)), ff((size_t)rows * (n + fp)),
+                        yd((size_t)rows * n + 8, 7), yr((size_t)rows * n + 8, 7);
+    bf16_fill(dl, rng, 2.0, false);
+    bf16_fill(ff, rng, 2.0, false);
+    std::vector<float> rms((size_t)rows);
+    for (auto& e : rms) e = 1.0f + std::ldexp((float)(rng() % 256), -11);
+    Pair c;
+    c.who = std::string("dspine_write ") + tag + " rows " + std::to_string(rows) + " n " +
+            std::to_string(n) + " pitches " + std::to_string(dp) + "/" + std::to_string(fp);
+    c.t = { plane(dl.data(), RAD_BF16, rows, n, n + dp), packed(rms.data(), RAD_F32, rows),
+            plane(ff.data(), RAD_BF16, rows, n, n + fp), plane(yd.data(), RAD_BF16, rows, n) };
+    c.p = { pi("M", rows), pi("n", n), ps("dtype", "bf16") };
+    c.run(dev, ref, 3, yd.data(), yr.data());
+    if (!c.ok()) return fail(c.who + ": dev " + std::to_string(c.dev) + " ref " + std::to_string(c.ref));
+    long long bad = 0;
+    for (long long i = 0; i < rows * n; ++i) bad += yd[(size_t)i] != yr[(size_t)i];
+    g_write_bad += bad;
+    if (bad) return fail(c.who + ": " + std::to_string(bad) + " stream bytes are not the reference's");
+    /* Neither side may write past the plane's last row. */
+    for (long long i = rows * n; i < rows * n + 8; ++i)
+        if (yd[(size_t)i] != 7 || yr[(size_t)i] != 7)
+            return fail(c.who + ": wrote past the plane");
+}
+
 /* ------------------------------------------------------------------------ dspine_walk
  * `exact` keeps the arithmetic in halves of small integers: q, s and the bias are zero, so every
  * gate is a half, and the base term and the form are exact f32 sums that no reduction order can
@@ -273,17 +307,17 @@ static void walk_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long M
 }
 
 int main() {
-    LaunchFn f[4];
+    LaunchFn f[5];
     load_libref(f);
-    if (!f[0] || !f[1] || !f[2] || !f[3]) {
-        std::printf("dspine: libref's four rows not found ($RADIANCE_HOME/kernels/libref.so): "
+    if (!f[0] || !f[1] || !f[2] || !f[3] || !f[4]) {
+        std::printf("dspine: libref's five rows not found ($RADIANCE_HOME/kernels/libref.so): "
                     "nothing to compare against\n");
         return 1;
     }
     /* The device side is the plugin's own entry, compiled for the emulator and linked in here; the
      * oracle is libref's, loaded above. */
-    const LaunchFn dev[4] = { r4d_rad_row_rms, r4d_rad_dspine_read, r4d_rad_dspine_gate,
-                              r4d_rad_dspine_walk };
+    const LaunchFn dev[5] = { r4d_rad_row_rms, r4d_rad_dspine_read, r4d_rad_dspine_gate,
+                              r4d_rad_dspine_write, r4d_rad_dspine_walk };
     std::mt19937 rng(20261109);
     for (long long n : { 8ll, 64ll, 5120ll })
         for (long long rows : { 1ll, 3ll, 17ll })
@@ -303,18 +337,22 @@ int main() {
         for (long long block : { 1ll, 4ll })
             gate_case(dev[2], f[2], rng, 9, R, block, 0, R == 512, "std");
     gate_case(dev[2], f[2], rng, 6, 64, 4, 8, false, "pitched");
+    for (long long n : { 8ll, 64ll, 5120ll })
+        for (long long rows : { 1ll, 5ll })
+            write_case(dev[3], f[3], rng, rows, n, 0, 0, "std");
+    write_case(dev[3], f[3], rng, 7, 512, 8, 16, "pitched");
     /* Small exact geometries, then the serving shape. */
-    walk_case(dev[3], f[3], rng, 1, 2, 2, 32, 8, 8, 3, 0, 1, "exact");
-    walk_case(dev[3], f[3], rng, 3, 4, 4, 32, 16, 16, 4, 2, 1, "exact pitched");
-    walk_case(dev[3], f[3], rng, 2, 15, 16, 512, 512, 256, 4, 0, 1, "exact steps 15");
+    walk_case(dev[4], f[4], rng, 1, 2, 2, 32, 8, 8, 3, 0, 1, "exact");
+    walk_case(dev[4], f[4], rng, 3, 4, 4, 32, 16, 16, 4, 2, 1, "exact pitched");
+    walk_case(dev[4], f[4], rng, 2, 15, 16, 512, 512, 256, 4, 0, 1, "exact steps 15");
     for (int s = 0; s < 4; ++s)
-        walk_case(dev[3], f[3], rng, 8, 15, 16, 512, 512, 1024, 4, 0, 0, "random 512");
-    walk_case(dev[3], f[3], rng, 2, 15, 16, 512, 5120, 256, 16, 0, 0, "random n_embd 5120");
-    walk_case(dev[3], f[3], rng, 8, 15, 16, 512, 5120, 1024, 16, 0, 2, "spread n_embd 5120");
+        walk_case(dev[4], f[4], rng, 8, 15, 16, 512, 512, 1024, 4, 0, 0, "random 512");
+    walk_case(dev[4], f[4], rng, 2, 15, 16, 512, 5120, 256, 16, 0, 0, "random n_embd 5120");
+    walk_case(dev[4], f[4], rng, 8, 15, 16, 512, 5120, 1024, 16, 0, 2, "spread n_embd 5120");
     std::printf("dspine: %d cases, %d failure(s); row_rms worst relative error %.3g (a wave sum "
                 "against a sequential one); dspine_read %d bytes off, dspine_gate %d bytes off, "
-                "dspine_walk %lld of %lld tokens off\n",
-                g_cases, g_fails, g_rms_worst, (int)g_read_bad, (int)g_gate_bad, g_walk_bad,
-                g_walk_decisions);
+                "dspine_write %lld bytes off, dspine_walk %lld of %lld tokens off\n",
+                g_cases, g_fails, g_rms_worst, (int)g_read_bad, (int)g_gate_bad, (long long)g_write_bad,
+                g_walk_bad, g_walk_decisions);
     return g_fails != 0;
 }

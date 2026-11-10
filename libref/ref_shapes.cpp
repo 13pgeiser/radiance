@@ -4269,6 +4269,16 @@ int ref_dspine_gate_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t(act_dt(p, n_p), { M, R });                 /* msg */
     return o.finish("dspine_gate", operand, out);
 }
+int ref_dspine_write_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), { M, n });             /* delta: the write GEMM's output */
+    o.t((uint32_t)RAD_F32, { M });             /* rms: row_rms of the stream's rows */
+    o.t(act_dt(p, n_p), { M, n });             /* f: the stream */
+    o.t(act_dt(p, n_p), { M, n });             /* y */
+    return o.finish("dspine_write", operand, out);
+}
 int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), steps = gi(p, n_p, "steps", 0), K = gi(p, n_p, "top_k", 0);
     const int64_t R = gi(p, n_p, "rank", 0), H = gi(p, n_p, "n_embd", 0), nv = gi(p, n_p, "n_vocab", 0);

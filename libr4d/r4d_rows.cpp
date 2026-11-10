@@ -828,6 +828,16 @@ static const RadOperandSpec oDspineGate[] = {
     { "bias", RAD_OPD_WEIGHT, 0 },
     { "msg",  RAD_OPD_OUT,    0 },
 };
+static const RadParamSpec pDspineWrite[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "n", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oDspineWrite[] = {
+    { "delta", RAD_OPD_IN,  0 },
+    { "rms",   RAD_OPD_IN,  0 },
+    { "f",     RAD_OPD_IN,  0 },
+    { "y",     RAD_OPD_OUT, 0 },
+};
 static const RadParamSpec pDspineWalk[] = {
     { "M", RAD_P_INT, RAD_REQUIRED }, { "steps", RAD_P_INT, RAD_REQUIRED },
     { "top_k", RAD_P_INT, RAD_REQUIRED }, { "rank", RAD_P_INT, RAD_REQUIRED },
@@ -3646,6 +3656,12 @@ static const RadOpSchema kSchemas[] = {
            "DSpine's gated message over a packed [q | s | v] plane: sigmoid(q[r] + s[r-1] + bias) "
            "* v[r-1], zero on a block's anchor row, which has no predecessor inside the block to "
            "carry."),
+    SCHEMA("dspine_write", pDspineWrite, oDspineWrite,
+           "DSpine's bridge write: y[m, i] = bf16(f[m, i] + rms[m] * delta[m, i]), the layer's "
+           "stream plus the write's delta scaled by the row's own f32 magnitude. The product and the "
+           "sum are f32 and the store is the only rounding. `scale_rows` cannot stand in for it: it "
+           "narrows the product before the add and reads its scalar in the activation's dtype, so "
+           "its bytes are not the bridge's."),
     SCHEMA("dspine_walk", pDspineWalk, oDspineWalk,
            "DSpine's greedy proposal walk: each step scores `top_k` candidates as the target head's "
            "own base term over the row, plus the row's RMS times the bridge's bilinear form against "
@@ -4967,6 +4983,8 @@ static const RadConstraint cDspineRead[] = { C_IN("dtype", "bf16"), C_DIV("code_
                                              C_GE("block", 1) };
 static const RadConstraint cDspineGate[] = { C_IN("dtype", "bf16"), C_DIV("rank", 8),
                                              C_GE("block", 1) };
+/* The write is eight bf16 a lane, as the gate is: the row's width is what must divide by 8. */
+static const RadConstraint cDspineWrite[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C_GE("n", 8) };
 static const RadConstraint cDspineWalk[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_DIV("n_embd", 8), C_LE("n_embd", 5120),
@@ -10227,6 +10245,15 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDspineGate), NOTUNE,
   nullptr, nullptr, r4d_rad_dspine_gate },
+
+{ "dspine_write_bf16", "dspine_write", "dspine",
+  "DSpine's bridge write: eight columns a thread, the row's f32 magnitude read once a thread, and "
+  "the store the only rounding (r4d_dspine_bf16.hip)",
+  "any M; pitched bf16 rows of a width that is a multiple of 8; a dense f32 magnitude plane",
+  "bf16 delta, stream and out, f32 rms",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDspineWrite), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspine_write },
 
 { "dspine_walk_bf16", "dspine_walk", "dspine",
   "DSpine's proposal walk over the target head's candidates, one workgroup a sequence and no launch "

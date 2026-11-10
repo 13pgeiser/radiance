@@ -1089,16 +1089,17 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ row_rms / dspine_read / dspine_gate / dspine_walk */
+/* ------------------------------------------------------------------ row_rms / dspine_read / dspine_gate / dspine_write / dspine_walk */
 /* DSpine (tencent/Qwen3.8-27B-DSpine-b16) replaces DFlash2's convolutions with a code: the bridge
- * writes a short message about the prefix instead of mixing neighbouring positions. Three of these
- * four ops are the bridge, and they read the query pass's rows, `block` a sequence with the block's
+ * writes a short message about the prefix instead of mixing neighbouring positions. Four of these
+ * five ops are the bridge, and they read the query pass's rows, `block` a sequence with the block's
  * anchor first, so "the previous row" means "the previous position of the same block".
  *
  * The reference keeps the row's RMS as a separate f32 and multiplies the bridge's delta by it after
  * the write GEMM. `rmsnorm_p` divides by the same quantity and keeps no copy, hence `row_rms`. Every
  * rounding here follows the reference's own order: the code is bf16 twice over (divided, then
- * scaled), the message is one bf16 product, and the walk's base term is the bf16 head's matmul. */
+ * scaled), the message is one bf16 product, the write is one bf16 store over an f32 sum, and the
+ * walk's base term is the bf16 head's matmul. */
 
 /* The reference's gate: torch.sigmoid, spelled the way ref_l2norm_chan spells it. */
 static inline float dspine_sig(float x) { return 1.0f / (1.0f + ref_exp(-x)); }
@@ -1189,6 +1190,32 @@ int ref_dspine_gate(const RadArgs* a, RadStream) {
                 round_dt(dt, dspine_sig(ldt(pk, qb + i * ps) + ldt(pk, pb + (R + i) * ps) +
                                             ldt(bias, offlin(bias, i))) *
                                  ldt(pk, pb + (2 * R + i) * ps)));
+    }
+    return RAD_OK;
+}
+
+/* The bridge's write, which is where the row's magnitude is spent. The reference sums in f32 and
+ * narrows once, at the store, so neither the delta nor the magnitude may be narrowed first: that is
+ * the one thing `scale_rows` gets wrong here, since it rounds the product before the add and reads
+ * its scalar in the activation's dtype. `f` and `y` are the same plane at the block's site, so each
+ * element is read before it is written. */
+int ref_dspine_write(const RadArgs* a, RadStream) {
+    if (a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *dl = &a->t[0], *rms = &a->t[1], *f = &a->t[2], *y = &a->t[3];
+    if (!dl->data || !rms->data || !f->data || !y->data) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t rows = rows_of(y, n);
+    if (n <= 0 || rows <= 0 || rows_of(dl, n) < rows || rows_of(f, n) < rows || numel(rms) < rows)
+        return RAD_E_SHAPE;
+
+    const int64_t ds = laststride(dl), fs = laststride(f), ys = laststride(y);
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        /* The magnitude is f32 and one a row, so it is read once and kept whole. */
+        const float m = ldt(rms, offlin(rms, r));
+        const int64_t db = rowoff(dl, r, n), fb = rowoff(f, r, n), yb = rowoff(y, r, n);
+        for (int64_t i = 0; i < n; ++i)
+            stt(y, yb + i * ys, ldt(f, fb + i * fs) + m * ldt(dl, db + i * ds));
     }
     return RAD_OK;
 }

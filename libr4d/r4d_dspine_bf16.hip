@@ -1,22 +1,25 @@
-// DSpine's bridge and its proposal tail: the row's RMS, the code read, the gated message and the
-// greedy walk (libref/ref_quant.cpp's ref_row_rms, ref_dspine_read, ref_dspine_gate, ref_dspine_walk).
+// DSpine's bridge and its proposal tail: the row's RMS, the code read, the gated message, the
+// bridge's write and the greedy walk (libref/ref_quant.cpp's ref_row_rms, ref_dspine_read,
+// ref_dspine_gate, ref_dspine_write, ref_dspine_walk).
 //
 // DSpine replaces DFlash2's convolutions with a code: a block writes a short message about its
 // prefix instead of mixing neighbouring positions, and the block's first row -- the anchor -- writes
-// no message at all. Three of these four rows are that bridge. They read the query pass's rows,
+// no message at all. Four of these five rows are that bridge. They read the query pass's rows,
 // `block` a sequence with the block's anchor first, so "the previous row" means "the previous
 // position of the same block".
 //
 //   row_rms      rms[r]  = sqrt(sum(x[r]^2)/n + eps), floored at the smallest f32 normal
 //   dspine_read  y[r]    = sqrt(C) * x[r] / ||x[r]||, and sqrt(C) * codebook[anc[r]] on an anchor
 //   dspine_gate  msg[r]  = sigmoid(q[r] + s[r-1] + bias) * v[r-1], zero on an anchor row
+//   dspine_write y[r]    = bf16(f[r] + rms[r] * delta[r]), the f32 sum narrowed once at the store
 //   dspine_walk  token   = argmax_c bf16(hidden . nweight . head[c]) + rms * <msg, tg[c]>
 //
 // Each kernel rounds where its libref function does (the code twice over, divided then scaled; the
-// message one product; the walk's base term as the bf16 head's matmul), and the walk's serial form
-// is r4d_dflash_select_bf16.hip's: one workgroup a sequence, the next step's predecessor left in LDS
-// by the argmax. Only reduction order differs (a wave sum here, the reference's sequential one
-// there), so a row's RMS and the walk's base term can land one bf16 step apart.
+// message one product; the write one store over an f32 sum; the walk's base term as the bf16 head's
+// matmul), and the walk's serial form is r4d_dflash_select_bf16.hip's: one workgroup a sequence, the
+// next step's predecessor left in LDS by the argmax. Only reduction order differs (a wave sum here,
+// the reference's sequential one there), so a row's RMS and the walk's base term can land one bf16
+// step apart.
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include "r4d_gdn_args.h"
@@ -160,6 +163,34 @@ __global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_gate_kernel(
     dsp_st8(yr + c, o);
 }
 
+/* ------------------------------------------------------------------------ dspine_write
+ * dl   [rows, dl_ld] bf16  the write GEMM's delta
+ * rms  [rows]        f32   row_rms of the same rows
+ * f    [rows, f_ld]  bf16  the stream the delta is written over
+ * y    [rows, y_ld]  bf16  the stream plus the scaled delta
+ *
+ * A thread eight columns, as the gate's kernel is: nothing to reduce, so the only rounding is the
+ * store's. The magnitude is f32 and is NOT narrowed first -- the reference multiplies in f32 and
+ * narrows once, and `scale_rows` (which narrows the product before the add) lands on other bytes.
+ * `f` and `y` are the same plane at the block's site: this thread reads its eight columns before it
+ * writes them, and no other thread touches them. */
+__global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_write_kernel(
+    const r4d_u16* __restrict__ dl, const float* __restrict__ rms, const r4d_u16* __restrict__ f,
+    r4d_u16* __restrict__ y, int64_t rows, int n, int64_t dl_ld, int64_t f_ld, int64_t y_ld) {
+    const int64_t cw = n / 8;
+    const int64_t t = (int64_t)blockIdx.x * DSP_THREADS + threadIdx.x;
+    if (t >= rows * cw) return;
+    const int64_t r = t / cw;
+    const int c = (int)((t - r * cw) * 8);
+    const float m = rms[r];
+    float d[8], fv[8], o[8];
+    dsp_ld8(f + r * f_ld + c, fv);
+    dsp_ld8(dl + r * dl_ld + c, d);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = fv[j] + m * d[j];
+    dsp_st8(y + r * y_ld + c, o);
+}
+
 /* ------------------------------------------------------------------------ dspine_walk
  * hid  [rows, hid_ld]    bf16  the draft head's rows (sel_h), rows = M * steps
  * pk   [rows, pk_ld]     bf16  the bridge's packed rows, [q | s | v]
@@ -272,6 +303,7 @@ __global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_walk_kernel(
 enum { RW_X = 0, RW_RMS };
 enum { RD_PRJ = 0, RD_CB, RD_ANC, RD_Y };
 enum { RG_PK = 0, RG_BIAS, RG_Y };
+enum { RWW_DL = 0, RWW_RMS, RWW_F, RWW_Y };
 enum { RK_HID = 0, RK_PK, RK_RMS, RK_CAND, RK_ANC, RK_HEAD, RK_NWT, RK_TG, RK_TSV, RK_BIAS,
        RK_OUT };
 
@@ -367,6 +399,37 @@ extern "C" int r4d_rad_dspine_gate(const RadArgs* a, RadStream s) {
                        dim3((unsigned)((total + DSP_THREADS - 1) / DSP_THREADS)), dim3(DSP_THREADS),
                        0, (hipStream_t)s, (const r4d_u16*)pk->data, (const float*)bias->data,
                        (r4d_u16*)y->data, rows, (int)R, (int)block, pk_ld, y_ld);
+    return R4D_RAW((int)hipGetLastError());
+}
+
+extern "C" int r4d_rad_dspine_write(const RadArgs* a, RadStream s) {
+    const RadTensor *dl = r4d_opt(a, RWW_DL), *rms = r4d_opt(a, RWW_RMS), *f = r4d_opt(a, RWW_F),
+                    *y = r4d_opt(a, RWW_Y);
+    if (!dl || !rms || !f || !y) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(dl, RAD_BF16);
+    R4D_DT(f, RAD_BF16);
+    R4D_DT(y, RAD_BF16);
+    R4D_DT(rms, RAD_F32);
+    const long long n = r4d_geti_or(a, "n", 0);
+    if (n <= 0 || (n % 8)) return R4D_NO(RAD_E_SHAPE);
+    /* The output carries the band's row count, as the gate takes it from its message plane. */
+    if (!r4d_contig(y) || (r4d_numel(y) % n)) return R4D_NO(RAD_E_STRIDE);
+    const long long rows = r4d_numel(y) / n;
+    const long long y_ld = dsp_plane(y, RAD_BF16, n, rows);
+    if (y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    /* The delta and the stream are pitched planes of the same rows; the magnitude is one f32 a row,
+     * dense, as row_rms writes it. */
+    const long long dl_ld = dsp_plane(dl, RAD_BF16, n, rows);
+    const long long f_ld = dsp_plane(f, RAD_BF16, n, rows);
+    if (dl_ld < 0 || f_ld < 0) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(rms) || r4d_numel(rms) < rows) return R4D_NO(RAD_E_SHAPE);
+    if (!dsp_vec_ok(dl, dl_ld) || !dsp_vec_ok(f, f_ld) || !dsp_vec_ok(y, y_ld))
+        return R4D_NO(RAD_E_STRIDE);
+    const long long total = rows * (n / 8);
+    hipLaunchKernelGGL(r4d_dspine_write_kernel,
+                       dim3((unsigned)((total + DSP_THREADS - 1) / DSP_THREADS)), dim3(DSP_THREADS),
+                       0, (hipStream_t)s, (const r4d_u16*)dl->data, (const float*)rms->data,
+                       (const r4d_u16*)f->data, (r4d_u16*)y->data, rows, (int)n, dl_ld, f_ld, y_ld);
     return R4D_RAW((int)hipGetLastError());
 }
 
