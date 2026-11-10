@@ -389,12 +389,7 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype)),
                     RAD_NOWEIGHTS),
                 {w.src}, {w.srcq, w.srcs});
-    op_cfc = rw(b, RAD_OP(b, "gemm_nt_q",
-                   RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("N", g.n_embd),
-                              RAD_INT("K", cfg.n_taps * g.n_embd),
-                              RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "fp8a8")),
-                   RAD_WEIGHTS(w_fc.w, w_fc.s)),
-               {w.srcq, w.srcs}, {w.c});
+    op_cfc = w_fc.gemm(b, crows, g.n_embd, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.c});
     op_cnorm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
@@ -408,18 +403,8 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
               {w.c}, {w.cq, w.cs});
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
-        op_ck[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                         RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("N", kvd),
-                                    RAD_INT("K", g.n_embd), RAD_INT("group", RAD_FP8_BLOCK),
-                                    RAD_STR("dtype", "fp8a8")),
-                         RAD_WEIGHTS(w_k[i].w, w_k[i].s)),
-                     {w.cq, w.cs}, {w.ck});
-        op_cv[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                         RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("N", kvd),
-                                    RAD_INT("K", g.n_embd), RAD_INT("group", RAD_FP8_BLOCK),
-                                    RAD_STR("dtype", "fp8a8")),
-                         RAD_WEIGHTS(w_v[i].w, w_v[i].s)),
-                     {w.cq, w.cs}, {w.cv});
+        op_ck[i] = w_k[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.ck});
+        op_cv[i] = w_v[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.cv});
         op_cknorm[i] = rw(b, RAD_OP(b, "rmsnorm",
                              RAD_PARAMS(RAD_RANGE("M", 1, crows * g.n_head_kv),
                                         RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
@@ -520,24 +505,10 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         const int i = (int)l;
         op_anorm[i] = decl_norm(w_anorm[i], i != 0);
         if (!op_anorm[i]) return RAD_E_INVAL;
-        op_qp[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("N", qd),
-                                           RAD_INT("K", g.n_embd), RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_WEIGHTS(w_q[i].w, w_q[i].s)),
-                         {w.h.q, w.h.s}, {w.q});
-        op_kp[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("N", kvd),
-                                           RAD_INT("K", g.n_embd), RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_WEIGHTS(w_k[i].w, w_k[i].s)),
-                         {w.h.q, w.h.s}, {w.k});
-        op_vp[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("N", kvd),
-                                           RAD_INT("K", g.n_embd), RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_WEIGHTS(w_v[i].w, w_v[i].s)),
-                         {w.h.q, w.h.s}, {w.v});
+        op_qp[i] = w_q[i].gemm(b, qrows, qd, g.n_embd, {w.h.q, w.h.s}, {w.q});
+        op_kp[i] = w_k[i].gemm(b, qrows, kvd, g.n_embd, {w.h.q, w.h.s}, {w.k});
+        op_vp[i] = w_v[i].gemm(b, qrows, kvd, g.n_embd, {w.h.q, w.h.s}, {w.v});
+        if (!op_qp[i] || !op_kp[i] || !op_vp[i]) return RAD_E_INVAL;
         op_qn[i] = rw(b, RAD_OP(b, "rmsnorm",
                                 RAD_PARAMS(RAD_RANGE("M", 1, qrows * g.n_head),
                                            RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
@@ -550,28 +521,18 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                            RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
                                 RAD_WEIGHTS(w_kn[i])),
                          {w.k}, {w.k});
-        op_op[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("N", g.n_embd),
-                                           RAD_INT("K", qd), RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_WEIGHTS(w_o[i].w, w_o[i].s)),
-                         {w.attn.q, w.attn.s}, {w.h.x});
+        op_op[i] = w_o[i].gemm(b, qrows, g.n_embd, qd, {w.attn.q, w.attn.s}, {w.h.x});
+        if (!op_op[i]) return RAD_E_INVAL;
         op_fnorm[i] = decl_norm(w_fnorm[i], true);
         if (!op_fnorm[i]) return RAD_E_INVAL;
-        op_gu[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("N", 2 * g.n_ff),
-                                           RAD_INT("K", g.n_embd), RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_WEIGHTS(w_gu[i].w, w_gu[i].s)),
-                         {w.h.q, w.h.s}, {w.gate_up});
-        op_gug[i] = decl_gated_fold(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
-                                    {w.h.q, w.h.s}, {w.ffn.q, w.ffn.s}, &gated_rows);
-        op_dn[i] = rw(b, RAD_OP(b, "gemm_nt_q",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("N", g.n_embd),
-                                           RAD_INT("K", g.n_ff), RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_WEIGHTS(w_dn[i].w, w_dn[i].s)),
-                         {w.ffn.q, w.ffn.s}, {w.h.x});
+        op_gu[i] = w_gu[i].gemm(b, qrows, 2 * g.n_ff, g.n_embd, {w.h.q, w.h.s}, {w.gate_up});
+        /* The fold is an fp8a8 tile, so an MXFP4 or M2XFP4 gate_up takes the pair and the
+         * separate `silu_mul`, as DFlash2 does. */
+        if (!w_gu[i].mx && !w_gu[i].m2x)
+            op_gug[i] = decl_gated_fold(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
+                                        {w.h.q, w.h.s}, {w.ffn.q, w.ffn.s}, &gated_rows);
+        op_dn[i] = w_dn[i].gemm(b, qrows, g.n_embd, g.n_ff, {w.ffn.q, w.ffn.s}, {w.h.x});
+        if (!op_gu[i] || !op_dn[i]) return RAD_E_INVAL;
         /* The bridge, after this layer's feed-forward has been folded into the stream: it reads
          * `w.x` and writes `w.x`, in place, as the context pass's norm does. */
         op_read[i] = rw(b, RAD_OP(b, "gemm_nt",
