@@ -644,6 +644,8 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
 inline void Dspine::context(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
+    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+    const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
     RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                 brows(w.c, T), RAD_NONE, w_fc.bref());
@@ -659,7 +661,8 @@ inline void Dspine::context(RadCtx* c, const RadBatch* batch) const {
                     brows(w.ck, T * g.n_head_kv), RAD_W(w_kn[i]),
                     brows(w.ck, T * g.n_head_kv));
         RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
-        RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T), RAD_NONE);
+        RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T),
+                    praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
     }
 }
 
@@ -703,13 +706,14 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
         /* Noise rows are stored past `seqused`, where the next context pass overwrites them. */
         RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
-                    praw(slot, RAD_I32, T));
+                    praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
         RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                    brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                    brows(w.q, T), kv_cache(kv, first_layer + i),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
                     praw(used, RAD_I32, batch->n_seq),
-                    brows(w.attn.x, T),
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1));
+                    RAD_NONE, RAD_NONE,
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    brows(w.attn.x, T));
         RAD_ISSUE_N(c, op_qat, T, brows(w.attn.x, T), brows(w.attn.q, T), brows(w.attn.s, T));
         RAD_ISSUE_N(c, op_op[i], T, brows(w.attn.q, T), brows(w.attn.s, T),
                     RAD_W(w_o[i].w), RAD_W(w_o[i].s), brows(w.h.x, T), RAD_NONE, w_o[i].bref());
