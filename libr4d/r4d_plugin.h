@@ -829,6 +829,7 @@ int r4d_rad_causal_conv1d   (const RadArgs*, RadStream);
 int r4d_rad_cast            (const RadArgs*, RadStream);
 int r4d_rad_gather_rows     (const RadArgs*, RadStream);
 int r4d_rad_gather_rows_u8  (const RadArgs*, RadStream);
+int r4d_rad_gather_rows_f32 (const RadArgs*, RadStream);
 int r4d_rad_scatter_rows_u8 (const RadArgs*, RadStream);
 int r4d_rad_scatter_rows_bf16(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm         (const RadArgs*, RadStream);

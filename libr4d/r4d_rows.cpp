@@ -6264,6 +6264,17 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_gather_rows_u8, nullptr, nullptr, nullptr,
   r4d_shape_gather_rows_u8 },
 
+/* fp32 rows: the DSpine bridge hands its per-row RMS to the proposal tail, and a gather of one
+ * float a row has no rounding to disagree over, so libref's bf16-through-float path agrees. */
+{ "gather_rows_f32", "gather_rows", "elem",
+  "y[i, :] = x[idx[i], :] over fp32 rows, one workgroup a row, four bytes a thread",
+  "any n; source and destination row pitches are read off the operands",
+  "i32 indices, f32 rows",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cF32Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_gather_rows_f32, nullptr, nullptr, nullptr,
+  r4d_shape_gather_rows },
+
 { "scatter_rows_u8", "scatter_rows", "elem",
   "x[idx[i], :] = v[i, :] over opaque bytes, one workgroup a row, 4 bytes a thread",
   "n a multiple of 4; distinct indices; the destination pitch is read off the operand",

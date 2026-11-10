@@ -1592,6 +1592,11 @@ static inline int dt_u8(const RadTensor* t) {
     return (t && (t->dtype == RAD_U8 || t->dtype == RAD_I8)) ? RAD_OK : RAD_E_DTYPE;
 }
 
+/* fp32 rows: the DSpine bridge's per-row RMS, which travels to the proposal tail. */
+static inline int dt_f32(const RadTensor* t) {
+    return (t && t->dtype == RAD_F32) ? RAD_OK : RAD_E_DTYPE;
+}
+
 #define R4D_NEED(x) do { const int _s = (x); if (_s != RAD_OK) return R4D_NO(_s); } while (0)
 
 /* ------------------------------------------------------------------ embed_lookup */
@@ -1716,6 +1721,31 @@ extern "C" int r4d_rad_gather_rows_u8(const RadArgs* a, RadStream stream) {
     return gather_rows_u8_emit(r4d_addr(x), r4d_addr(idx), r4d_addr(y),
                                (int)M, (int)n, (int)src, (int)x_ld, (int)y_ld,
                                stream) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* fp32 rows. An f32 element is the byte kernel's four-byte unit exactly, so the same kernel serves
+ * them with the widths and pitches scaled by four; a copy carries no rounding to disagree over. */
+extern "C" int r4d_rad_gather_rows_f32(const RadArgs* a, RadStream stream) {
+    const RadTensor* x   = r4d_opt(a, GR_X);
+    const RadTensor* idx = r4d_opt(a, GR_IDX);
+    const RadTensor* y   = r4d_opt(a, GR_Y);
+    if (!x || !idx || !y) return R4D_NO(RAD_E_INVAL);
+    R4D_NEED(dt_f32(x));
+    R4D_NEED(dt_i32(idx));
+    R4D_NEED(dt_f32(y));
+    if (!r4d_contig(idx)) return R4D_NO(RAD_E_STRIDE);
+
+    const long long n = r4d_geti_or(a, "n", r4d_dim(y, (int)y->rank - 1));
+    if (n <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0, src = 0;
+    const long long y_ld = r4d_rows_pitch(y, n, &M);
+    const long long x_ld = r4d_rows_pitch(x, n, &src);
+    if (y_ld < 0 || x_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || src <= 0 || r4d_numel(idx) < M) return R4D_NO(RAD_E_SHAPE);
+
+    return gather_rows_u8_emit(r4d_addr(x), r4d_addr(idx), r4d_addr(y),
+                               (int)M, (int)(n * 4), (int)(src * 4), (int)(x_ld * 4),
+                               (int)(y_ld * 4), stream) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* Operands (v, idx, x), x inout: rows the call does not name are left unchanged. */
