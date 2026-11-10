@@ -585,6 +585,180 @@ inline bool write_dflash2(const std::string& dir, const DFlash2& s) {
            write_safetensors(dir + "/model.safetensors", ts);
 }
 
+/* ------------------------------------------------------- dspine: a code-bridge drafter */
+
+/* A DSpine drafter, tencent/Qwen3.8-27B-DSpine-b16's at toy sizes, for a target of the same
+ * `hidden` and `vocab`: plain Qwen3 layers on a causal sliding window, an fc over the trunk's
+ * residual stream after the `taps` layers, and no convolution and no candidate selector. After
+ * every layer a low-rank bridge carries one `code_size` code to the next layer through a
+ * `rank`-wide message; the last layer's message writes a delta to the stream, and the target's own
+ * head scores the `top_k` candidates the walk carries. It ships no embedding and no head: it reads
+ * the target's, so `vocab` is the target's and `hidden` is the target's.
+ *
+ * qwen35_fp8 declares it (that plugin's declare_dspine), and the container's quantisation is what
+ * selects that plugin, so the convert that makes the container sets quantization_config. The two
+ * derived vocabulary tables and the bridge's read and write matrices are not in the release: it
+ * derives them into a second file, which `--add` merges (write_dspine_tables).
+ *
+ * The widths are block edges: the block declares fc and the layers' linears block fp8 (rad_fp8.h's
+ * DenseFP8), whose scale planes take whole 128s in both directions, so `hidden`,
+ * `heads * head_dim`, `kv_heads * head_dim` and `ffn` are multiples of 128. */
+struct DSpine {
+    int64_t layers = 5, hidden = 128, heads = 4, kv_heads = 2, head_dim = 64, ffn = 128;
+    int64_t window = 256, block = 4, code_size = 32, rank = 16, top_k = 4;
+    int64_t vocab = 320, ctx = 4096, mask_id = 4, target_layers = 6;
+    std::vector<int64_t> taps = { 1, 2, 3, 4, 5 };   /* the trunk layers fc reads */
+    /* As DFlash2's: a drafter whose branches are weak answers its mask token's neighbour at every
+     * position whatever it attends to, and no draft of its own reaches a verify. */
+    float    branch = 4.0f, qk = 3.0f;
+    uint64_t seed = 7;
+};
+
+/* The drafter's own file: config.json and model.safetensors. Every key of the release's config is
+ * here at the tiny value, even the keys no code reads (the feature-teacher schedule, the training
+ * flags), so this is a shape-for-shape copy of a real drafter's config; the keys declare_dspine and
+ * drafter_geom read carry a comment. `selected_prefix_decode_mode` is the one that makes the plugin
+ * pick DSpine over DFlash2, which has no such mode to answer. */
+inline bool write_dspine(const std::string& dir, const DSpine& s) {
+    Rng r(s.seed);
+    const int64_t H = s.hidden, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
+    nlohmann::ordered_json types = nlohmann::ordered_json::array();
+    for (int64_t l = 0; l < s.layers; ++l) types.push_back("sliding_attention");
+    nlohmann::ordered_json feats = nlohmann::ordered_json::array();
+    for (int64_t l = 1; l <= s.layers; ++l) feats.push_back(l);
+    nlohmann::ordered_json bridge;
+    bridge["code_size"] = s.code_size;            /* the code's width: what one layer writes */
+    bridge["eps"] = 1e-6;
+    bridge["kappa"] = 10.0;
+    bridge["rank"] = s.rank;                      /* the message's width */
+    nlohmann::ordered_json refine;
+    refine["head_topk"] = s.top_k;
+    refine["kind"] = "exact_sender";
+    refine["version"] = 1;
+    refine["weight"] = 1.0;
+    nlohmann::ordered_json schedule;
+    schedule["hold_fraction"] = 0.16666666666666666;
+    schedule["kind"] = "block_bernoulli";
+    schedule["peak_probability"] = 0.5;
+    schedule["zero_fraction"] = 0.3333333333333333;
+    nlohmann::ordered_json dfc;
+    dfc["context_fusion_checkpointing"] = true;
+    dfc["decoder_checkpointing"] = true;
+    dfc["draft_block_causal"] = true;
+    dfc["mask_token_id"] = s.mask_id;             /* every drafted slot embeds this */
+    dfc["selected_prefix_code_bridge"] = bridge;
+    dfc["selected_prefix_decode_mode"] = "serial";
+    dfc["selected_prefix_feature_gt_training"] = true;
+    dfc["selected_prefix_feature_layers"] = feats;
+    dfc["selected_prefix_feature_teacher_layers"] = { 1, 2, 3 };
+    dfc["selected_prefix_feature_teacher_schedule"] = schedule;
+    dfc["selected_prefix_feature_write_mode"] = "independent";
+    dfc["selected_prefix_feature_writes"] = true;
+    dfc["selected_prefix_last_write_refine"] = refine;
+    dfc["selected_prefix_terminal"] = false;
+    dfc["target_layer_ids"] = s.taps;             /* inside the target's layer count */
+    nlohmann::ordered_json second;
+    second["first_exact"] = 4;
+    second["head_topk"] = s.top_k;                /* candidates the walk carries a position */
+    second["mode"] = "serial_table";
+    nlohmann::ordered_json c;
+    c["architectures"] = { "DFlashDraftModel" };  /* both drafters answer this; the mode tells them
+                                                     apart */
+    c["attention_bias"] = false;
+    c["attention_dropout"] = 0.0;
+    c["block_size"] = s.block;                    /* the length it was trained at: anchor plus 3 */
+    c["bos_token_id"] = nullptr;
+    c["code_bridge_second_pass"] = second;
+    c["dflash_config"] = dfc;
+    c["draft_vocab_size"] = s.vocab;
+    c["dtype"] = "bfloat16";
+    c["eos_token_id"] = (int)kEndOfText;
+    c["head_dim"] = s.head_dim;
+    c["hidden_act"] = "silu";
+    c["hidden_size"] = H;
+    c["initializer_range"] = 0.02;
+    c["intermediate_size"] = s.ffn;
+    c["is_causal"] = true;                        /* DSpine's block is causal, DFlash2's is not */
+    c["layer_types"] = types;
+    c["max_position_embeddings"] = s.ctx;
+    c["max_window_layers"] = s.layers;
+    c["model_type"] = "qwen3";
+    c["num_attention_heads"] = s.heads;
+    c["num_hidden_layers"] = s.layers;
+    c["num_key_value_heads"] = s.kv_heads;
+    c["num_target_layers"] = s.target_layers;
+    c["pad_token_id"] = nullptr;
+    c["rms_norm_eps"] = 1e-6;
+    c["rope_parameters"] = { { "rope_theta", 10000.0 }, { "rope_type", "default" } };
+    c["rope_scaling"] = nullptr;
+    c["rope_theta"] = 10000.0;
+    c["sliding_window"] = s.window;               /* bounds the drafter's own cache */
+    c["tie_word_embeddings"] = false;
+    c["torch_dtype"] = "bfloat16";
+    c["use_cache"] = true;
+    c["use_sliding_window"] = true;
+    c["vocab_size"] = s.vocab;                    /* must be the target's: it reads its head */
+
+    std::vector<Tensor> ts;
+    ts.push_back(linear("fc.weight", H, (int64_t)s.taps.size() * H, r));
+    ts.push_back(noise("hidden_norm.weight", { H }, r, 0.1f, 1.0f));
+    for (int64_t l = 0; l < s.layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        ts.push_back(noise(p + "input_layernorm.weight", { H }, r, 0.1f, 1.0f));
+        ts.push_back(noise(p + "post_attention_layernorm.weight", { H }, r, 0.1f, 1.0f));
+        ts.push_back(linear(p + "self_attn.q_proj.weight", q, H, r));
+        ts.push_back(linear(p + "self_attn.k_proj.weight", kv, H, r));
+        ts.push_back(linear(p + "self_attn.v_proj.weight", kv, H, r));
+        ts.push_back(linear(p + "self_attn.o_proj.weight", H, q, r, s.branch));
+        ts.push_back(noise(p + "self_attn.q_norm.weight", { s.head_dim }, r, 0.1f, s.qk));
+        ts.push_back(noise(p + "self_attn.k_norm.weight", { s.head_dim }, r, 0.1f, s.qk));
+        ts.push_back(linear(p + "mlp.gate_proj.weight", s.ffn, H, r));
+        ts.push_back(linear(p + "mlp.up_proj.weight", s.ffn, H, r));
+        ts.push_back(linear(p + "mlp.down_proj.weight", H, s.ffn, r, s.branch));
+    }
+    ts.push_back(noise("norm.weight", { H }, r, 0.1f, 1.0f));
+    /* The bridge's own two planes: the anchor row's code by token id, and its gate's bias. */
+    ts.push_back(noise("selected_prefix_bridge.codebook", { s.vocab, s.code_size }, r, 0.5f));
+    ts.push_back(noise("selected_prefix_bridge.gate.bias", { s.rank }, r, 0.1f));
+    return write_text(dir + "/config.json", c.dump(2)) &&
+           write_safetensors(dir + "/model.safetensors", ts);
+}
+
+/* The file `rad-convert --add` merges beside the drafter: the bridge's read and write matrices,
+ * one plane a layer where the release stacks them, and the two vocabulary-wide tables the walk
+ * reads. `Checkpoint::add_shard` keeps an --add file's names and the block maps `draft.dspine.*`,
+ * so every name here carries the container's prefix already. All bf16, as the release's planes are.
+ * A different seed's stream, so no table repeats the checkpoint's weights. */
+inline bool write_dspine_tables(const std::string& path, const DSpine& s) {
+    Rng r(s.seed + 1);
+    const int64_t H = s.hidden, C = s.code_size, R = s.rank;
+    std::vector<Tensor> ts;
+    /* gate, predecessor and value concatenated, so one GEMM gives all three thirds. */
+    ts.push_back(linear("draft.dspine.packed_w", 3 * R, C, r));
+    for (int64_t l = 0; l < s.layers; ++l) {
+        /* The last layer reads with the plain `read_last`; the earlier ones with the stack. */
+        ts.push_back(linear("draft.dspine." + (l + 1 < s.layers ? "read_w." + std::to_string(l)
+                                                                 : std::string("read_last")),
+                            C, H, r));
+        ts.push_back(linear("draft.dspine.write_w." + std::to_string(l), H, R, r));
+    }
+    ts.push_back(noise("draft.dspine.tg", { s.vocab, R }, r, 0.5f));
+    ts.push_back(noise("draft.dspine.tsv", { s.vocab, 2 * R }, r, 0.5f));
+    return write_safetensors(path, ts);
+}
+
+/* The rules the drafter's linears need: the block declares them block fp8, so their bytes must be
+ * fp8 in the container, on the 128-wide scale blocks that read them. The trunk's stay bf16, which
+ * the same plugin declares as it finds them. */
+inline const char* kDspineDraftFp8Recipe =
+    "dflash.fc.weight                rtn codes=fp8_e4m3 block=128x128 scale=bf16\n"
+    "dflash.blk.*.attn_q.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16\n"
+    "dflash.blk.*.attn_k.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16\n"
+    "dflash.blk.*.attn_v.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16\n"
+    "dflash.blk.*.attn_output.weight rtn codes=fp8_e4m3 block=128x128 scale=bf16\n"
+    "dflash.blk.*.ffn_gate_up.weight rtn codes=fp8_e4m3 block=128x128 scale=bf16\n"
+    "dflash.blk.*.ffn_down.weight    rtn codes=fp8_e4m3 block=128x128 scale=bf16\n";
+
 /* ------------------------------------------------------------------ llama: dense attention */
 
 /* LLaMA (`llama`, served by llama_dense_fp8 once rad-convert has made its linears block fp8):

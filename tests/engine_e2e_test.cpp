@@ -216,6 +216,11 @@ struct World {
     /* The same with a 1024-token window, the 31B's own: a snapshot at 512-1023 lies inside it and
      * holds every row from position 0. */
     std::string g31w, g31w_df2;
+    /* DSpine's arm, the drafter qwen35_fp8 declares rather than gemma4_bf16's: a qwen35 trunk at
+     * 128 wide (the narrowest linear a block-fp8 drafter takes) beside a tiny DSpine drafter and
+     * the file --add merges (tiny_model.h: DSpine), in one container whose quantisation selects
+     * that plugin -- the convert below says how. */
+    std::string qwen35_dsp, dspine_draft, g31_dspine_add, g31_dsp;
     std::string corpus;        /* six documents, two sharing a 300-token head; 1820 tokens */
     std::string corpus_short;  /* four documents, 760 tokens */
     std::string corpus_tiny;   /* two documents, 300 tokens, for libref's slow fp8 GEMMs */
@@ -246,8 +251,13 @@ struct World {
         g31_df2 = dir / "g31_df2.rad";
         g31w = dir / "g31w";
         g31w_df2 = dir / "g31w_df2.rad";
+        qwen35_dsp = dir / "qwen35_dsp";
+        dspine_draft = dir / "dspine_draft";
+        g31_dspine_add = dir / "dspine_tables.safetensors";
+        g31_dsp = dir / "g31_dsp.rad";
         for (const std::string* d : { &qwen35, &lfm2, &gemma4, &llama, &qwen35_kv, &gemma4_kv,
-                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w })
+                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w,
+                                      &qwen35_dsp, &dspine_draft })
             if (mkdir(d->c_str(), 0755) != 0) return;
         tiny::Qwen35 qkv;
         qkv.head_dim = 128;
@@ -269,6 +279,16 @@ struct World {
         g31s.window = 64;
         tiny::Gemma4 g31ws = g31s;
         g31ws.window = 1024;
+        /* Six trunk layers: the drafter taps five of them, and one width of 128 is the drafter's
+         * own block edge (its fc reads the taps at the target's width). */
+        tiny::Qwen35 qdsp;
+        qdsp.layers = 6;
+        qdsp.hidden = 128;
+        /* head_dim 128 as well: this container's trunk linears are block fp8, and a gated
+         * attention layer ends in one gate-and-quantise op over each (token, head) row, whose
+         * scale plane is one f32 a group of 128 columns. At the default head_dim of 32 the trunk
+         * has no such op to declare, and qwen35_fp8 refuses the build rather than issue it. */
+        qdsp.head_dim = 128;
         if (!tiny::write_qwen35(qwen35, {}) || !tiny::write_lfm2(lfm2, {}) ||
             !tiny::write_gemma4(gemma4, {}) || !tiny::write_llama(llama, {}) ||
             !tiny::write_qwen35(qwen35_kv, qkv) || !tiny::write_gemma4(gemma4_kv, gkv) ||
@@ -282,7 +302,10 @@ struct World {
             !tiny::write_text(dir / "llama_int4.recipe", tiny::kInt4ImportRecipe) ||
             !tiny::write_text(dir / "llama_mxfp4.recipe", tiny::kLlamaMxfp4Recipe) ||
             !tiny::write_gemma4(g31, g31s) || !tiny::write_gemma4(g31w, g31ws) ||
-            !tiny::write_dflash2(g31_draft, {}))
+            !tiny::write_dflash2(g31_draft, {}) || !tiny::write_qwen35(qwen35_dsp, qdsp) ||
+            !tiny::write_dspine(dspine_draft, {}) ||
+            !tiny::write_dspine_tables(g31_dspine_add, {}) ||
+            !tiny::write_text(dir / "dspine.recipe", tiny::kDspineDraftFp8Recipe))
             return;
 
         tiny::Rng r(11);
@@ -330,6 +353,19 @@ struct World {
                 fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
                 return;
             }
+        }
+        /* DSpine's container, on the same shape of call: --draft-model for the drafter's own file,
+         * --add for the tables its bridge reads (--add keeps its names, which carry `draft.`
+         * already), and the trunk's quantisation set to what the plugin that declares DSpine
+         * answers, since a drafter is served by that plugin and no other. */
+        const int st_dsp = tiny::run({ RAD_E2E_CONVERT, qwen35_dsp, "--draft-model", dspine_draft,
+                                       "--add", g31_dspine_add, "-o", g31_dsp,
+                                       "--recipe", dir / "dspine.recipe", "--set",
+                                       "quantization_config.quant_method=fp8", "--kernels", "libref" },
+                                     engine_env(), &convert_log);
+        if (st_dsp != 0) {
+            fprintf(stderr, "    rad-convert exited %d:\n%s\n", st_dsp, tail(convert_log).c_str());
+            return;
         }
         ok = true;
     }
@@ -1930,6 +1966,53 @@ TEST(a_block_drafter_after_a_prefix_hit_proposes_what_a_cold_run_does) {
         CHECK(wp == cp);
         CHECK(tokens_of(warm[i]) == tokens_of(cold[i]));
     }
+}
+
+/* The DSpine drafter run end to end, on a qwen35 trunk 128 wide: rad-convert has laid its bridge
+ * out, the plugin has declared its walk, and verifying a block may change nothing. Every recorded
+ * logit over the tiny corpus equals the same container's without speculation -- the drafter's
+ * context pass runs on those very prefills -- and a decoding run answers a plain run's tokens.
+ * Three of this drafter's bugs reached a serve by naming an operand the engine does not take, so
+ * what is checked is the run and not only the convert: a drafter that declares itself and drafts
+ * nothing would leave every logit right and pass the recording alone, so the counter below has to
+ * hold too. */
+TEST(a_dspine_drafter_changes_no_logit_and_drafts_while_it_verifies) {
+    World& w = world();
+    REQUIRE(w.ok);
+    /* The recording compares like with like: --kld-record scores the trunk's own rows and drafts
+     * nothing, so the engine refuses --num-speculative-tokens in that mode ("leave it at auto or
+     * 0"). Both runs take the same model at the same step shape; the drafter is checked on the
+     * serving path below, where it does draft. */
+    check_recording_matches(w.g31_dsp, w.corpus_tiny,
+                            { "--max-num-batched-tokens", "512", "--max-num-seqs", "1" });
+    const std::vector<int32_t> prompt = prompt_ids(61, 120);
+    json plain, spec;
+    std::vector<std::vector<std::string>> proposed;
+    {
+        Server s;
+        REQUIRE(s.start(w.g31_dsp, kPlain));
+        plain = post(s.port, "/completion", completion(prompt, 24));
+        CHECK_EQ(s.stop(), 0);
+    }
+    {
+        /* -v for the proposals: the line names the drafter that made them, so a prompt lookup's
+         * drafts cannot answer for the bridge's. */
+        Server s;
+        REQUIRE(s.start(w.g31_dsp, { "--num-speculative-tokens", "3", "--no-prefix-cache", "-v" }));
+        spec = post(s.port, "/completion", completion(prompt, 24));
+        CHECK_EQ(s.stop(), 0);
+        proposed = proposals(s.output(), 1);
+    }
+    const int64_t drafted = timing(spec, "draft_n");
+    size_t n_prop = 0;
+    for (const std::vector<std::string>& p : proposed) n_prop += p.size();
+    if (!(drafted > 0 && n_prop > 0))
+        fprintf(stderr, "    %lld token(s) drafted over %zu proposal line(s)\n", (long long)drafted,
+                n_prop);
+    CHECK_EQ(tokens_of(spec).size(), (size_t)24);
+    CHECK(tokens_of(plain) == tokens_of(spec));
+    CHECK(drafted > 0);
+    CHECK(n_prop > 0);
 }
 
 /* A prompt resumed from a window snapshot, on the tiny 31B: gemma4_bf16 declares the sliding layers
