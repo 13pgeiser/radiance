@@ -248,6 +248,10 @@ emu_v8i emu_wmma_iu8(bool, emu_v2i, bool, emu_v2i, emu_v8i, bool) {
     std::fprintf(stderr, "emu: v_wmma_i32_16x16x16_iu8 is not emulated\n");
     std::abort();
 }
+emu_v8i emu_wmma_iu4(bool, emu_v2i, bool, emu_v2i, emu_v8i, bool) {
+    std::fprintf(stderr, "emu: v_wmma_i32_16x16x32_iu4 is not emulated\n");
+    std::abort();
+}
 unsigned emu_ballot(bool p) {
     int l;
     const int* s = exchange(p ? 1 : 0, &l, kOpBallot);

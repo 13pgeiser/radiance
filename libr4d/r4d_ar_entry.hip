@@ -1354,8 +1354,10 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (hi8 && K % grp) return RAD_E_SHAPE;
     if (r4d_numel(w) != K) return RAD_E_SHAPE;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (q->shape[0] != M || q->shape[1] != K) return RAD_E_SHAPE;
-    if (sc->shape[0] != M || sc->shape[1] != nkb) return RAD_E_SHAPE;
+    /* hi8: the codes' and scales' widths pick the int8 variant (r4d_q8_variant) */
+    const int var = hi8 ? r4d_q8_variant(K, q->shape[1], sc->shape[1]) : (q->shape[1] == K && sc->shape[1] == nkb ? 0 : -1);
+    if (q->shape[0] != M || var < 0) return RAD_E_SHAPE;
+    if (sc->shape[0] != M) return RAD_E_SHAPE;
     if (ob && (ob->shape[0] != M || ob->shape[1] != K)) return RAD_E_SHAPE;
     if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
     /* x is the message, so it must be tight; other operands may be pitched. */
@@ -1414,14 +1416,14 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (nblocks < 1) nblocks = 1;
 
     const int e = hi8
-        ? r4d_ar_rmsnorm_had_quant_i8g(
+        ? r4d_ar_rmsnorm_had_quant_i8g_v(
               in->peer_scratch[0], in->my_scratch,
               in->peer_flags[0], in->my_flags, in->my_seq,
               in->slot16, r4d_addr(x), r4d_addr(rs), r4d_addr(w), r4d_addr(ob), r4d_addr(q),
               r4d_addr(sc), (int)M, (int)K, eps, wadd, w_f32,
               (int)rp, (int)yp, (int)qp, (int)sp,
               (long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq, wire,
-              in->locpack, in->slot_bytes / 2, in->my_stage)
+              in->locpack, in->slot_bytes / 2, in->my_stage, var)
         : r4d_ar_rmsnorm_quant_fp8(
               in->peer_scratch[0], in->my_scratch,
               in->peer_flags[0], in->my_flags, in->my_seq,

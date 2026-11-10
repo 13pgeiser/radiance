@@ -529,16 +529,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if QWEN35_W8A8
     /* the int8 trunk's activation scale columns (rad-convert --set quantization_config.act_group=32) */
     m.g.act_group = rad_meta_geti(meta, "quantization_config.act_group", 128);
-    /* rad-convert --set quantization_config.act_two=1: the two-pass int8 activation (act_group 32) */
-    m.g.act_two = rad_meta_geti(meta, "quantization_config.act_two", 0) != 0;
+    /* rad-convert --set quantization_config.act_two=1: the two-pass int8 activation (act_group 32); 2:
+     * its residual in four bits. RADIANCE_ACT_TWO=0|1|2 overrides the container's, for measuring. */
+    m.g.act_two = (int)rad_meta_geti(meta, "quantization_config.act_two", 0);
+    if (const char* e = getenv("RADIANCE_ACT_TWO"); e && *e) {
+        const int v = atoi(e);
+        fprintf(stderr, "radiance: RADIANCE_ACT_TWO=%d overrides quantization_config.act_two=%d\n", v, m.g.act_two);
+        m.g.act_two = v;
+    }
+    if (m.g.act_two < 0 || m.g.act_two > 2) {
+        fprintf(stderr, "radiance: quantization_config.act_two %d: 0, 1 or 2\n", m.g.act_two);
+        return RAD_E_INVAL;
+    }
     /* slabckpt.py's row slabs: the linears stored as up to three weights a width, gathered back */
     if (const char* sl = rad_meta_gets(meta, "radiance_slabs", nullptr)) {
         m.slabs = sl;
         m.g.slabs = m.slabs.c_str();
     }
-    if (m.g.act_two && m.g.act_group != 32) {
-        fprintf(stderr, "radiance: quantization_config.act_two needs act_group 32\n");
-        return RAD_E_INVAL;
+    /* RADIANCE_ACT_GROUP=128|32 likewise (act_two 1 and 2 run at either) */
+    if (const char* e = getenv("RADIANCE_ACT_GROUP"); e && *e) {
+        const int v = atoi(e);
+        fprintf(stderr, "radiance: RADIANCE_ACT_GROUP=%d overrides quantization_config.act_group=%lld\n", v,
+                (long long)m.g.act_group);
+        m.g.act_group = v;
     }
     if (m.g.act_group != 128 && m.g.act_group != 32) {
         fprintf(stderr, "radiance: quantization_config.act_group %lld: 128 or 32\n",
@@ -896,11 +909,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * declare no quantiser: one launch for q, k and v instead of three, and none before down. The
      * codes are the same bytes. Where the forms are not declared (the CPU kernels), each
      * projection quantises its own input from the bf16 plane, as before. */
-    /* (not at act_group 32: the fused producers write a scale per 128 columns) */
-    if (g.act_group == 128 && rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
+    /* At every int8 variant (act_group 32 or 128, act_two 0-2): the producers write the variant
+     * the codes' and scales' widths ask for (libr4d's r4d_q8_variant), the same bytes as the
+     * standalone quantiser, so one launch where a projection quantised its own input. */
+    if (rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
         (g.world != 2 || rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")))
         m.a_h.q8_fed = m.a_h.q8_rot = true;
-    if (g.act_group == 128 && rad_op_declared(b, "gated_had_quant_i8g"))
+    if (rad_op_declared(b, "gated_had_quant_i8g"))
         m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
 #endif
 

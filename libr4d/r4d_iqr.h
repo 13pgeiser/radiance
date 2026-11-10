@@ -208,7 +208,9 @@ R4D_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 6, 3, 16, 0, kRowF32)                                                          \
     X(kTrellisMad, 7, 2, 16, 0, kRowF32)                                                          \
     /* the computed 2^20-state trellis (libquant's tcq_beam search), its whole and quarter steps */ \
-    X(kTrellisMad, 3, 2, 20, 0, kRowF32)                                                          \
+    X(kTrellisMad, 2, 0, 20, 0, kRowF32) X(kTrellisMad, 2, 2, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 3, 0, 20, 0, kRowF32) X(kTrellisMad, 3, 1, 20, 0, kRowF32)                     \
+    X(kTrellisMad, 3, 2, 20, 0, kRowF32) X(kTrellisMad, 3, 3, 20, 0, kRowF32)                     \
     X(kTrellisMad, 4, 0, 20, 0, kRowF32) X(kTrellisMad, 4, 1, 20, 0, kRowF32)                     \
     X(kTrellisMad, 4, 2, 20, 0, kRowF32) X(kTrellisMad, 4, 3, 20, 0, kRowF32)                     \
     X(kTrellisMad, 5, 0, 20, 0, kRowF32) X(kTrellisMad, 5, 1, 20, 0, kRowF32)                     \

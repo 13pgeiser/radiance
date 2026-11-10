@@ -24,7 +24,17 @@
 using namespace r4d_iqr;
 
 /* Operand indices of `gemm_nt_q` (r4d_rows.cpp). */
-enum { IL_B = 2, IL_BSCALE = 3 };
+enum { IL_B = 2, IL_BSCALE = 3, IL_BREF = 6 };
+
+/* `b_ref` (IL_BREF): a row-slab linear's gather index (int16 [N] read as uint16: the column of the
+ * slabs' concatenation each output column takes, gather_cols3's), stored inverted -- int32 [N], the
+ * output column of each concatenated row -- so each slab's GEMM writes its rows into the linear's
+ * output in place, from its `slab_off`, with no gather after it. Every slab reads the same bytes. */
+static int slab_map_planes(const RadTensor* pl, int n, int64_t* nf) {
+    if (!pl || n != 1 || pl[0].dtype != RAD_I16) return RAD_E_DTYPE;
+    *nf = r4d_numel(&pl[0]);
+    return *nf > 0 && *nf <= 65536 ? RAD_OK : RAD_E_SHAPE;
+}
 
 namespace {
 
@@ -218,10 +228,11 @@ int weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* s
     int rc = geom(p, n_p, g);
     if (rc != RAD_OK) return rc;
     const char* d = r4d_pgets(p, n_p, "dtype");
-    /* i8a8h, i8a8h32 (the activation's scale per 32 columns) and i8a8h32x2 (its two-pass codes): the
-     * same rotated weight */
+    /* i8a8h, i8a8h32 (the activation's scale per 32 columns), i8a8h32x2 / i8a8hx2 (the two-pass codes at a scale
+     * per 32 / 128) and i8a8h32r4 / i8a8hr4 (the four-bit residual): the same rotated weight */
     const bool rot = d && (std::strcmp(d, "i8a8h") == 0 || std::strcmp(d, "i8a8h32") == 0 ||
-                           std::strcmp(d, "i8a8h32x2") == 0);
+                           std::strcmp(d, "i8a8h32x2") == 0 || std::strcmp(d, "i8a8hx2") == 0 ||
+                           std::strcmp(d, "i8a8h32r4") == 0 || std::strcmp(d, "i8a8hr4") == 0);
     if (!classify(enc, rot ? "fwht128" : "", f, entries) || !built(word(*f))) return RAD_E_DTYPE;
     if (!planes_of(enc, sel, pl, n, v) || !v->codes) return RAD_E_SHAPE;
     const bool aux = f->kind != kSigned;
@@ -452,7 +463,8 @@ int scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* se
     if (rc != RAD_OK) return rc;
     const char* d = r4d_pgets(p, n_p, "dtype");
     const bool rot = d && (std::strcmp(d, "i8a8h") == 0 || std::strcmp(d, "i8a8h32") == 0 ||
-                           std::strcmp(d, "i8a8h32x2") == 0);
+                           std::strcmp(d, "i8a8h32x2") == 0 || std::strcmp(d, "i8a8hx2") == 0 ||
+                           std::strcmp(d, "i8a8h32r4") == 0 || std::strcmp(d, "i8a8hr4") == 0);
     int64_t entries = 0;
     if (!classify(enc, rot ? "fwht128" : "", f, &entries) || !built(word(*f))) return RAD_E_DTYPE;
     if (!planes_of(enc, sel, pl, n, v) || !v->scale || v->codes || v->aux) return RAD_E_SHAPE;
@@ -565,6 +577,13 @@ extern "C" int r4d_rad_layout_iqr(const RadParam* p, int n_p, int operand, const
         lfill(out, "r4d.iqr.s", R4D_DT_IQR_S | word(f), g.N, g.nkb, scale_bytes(f, g.N, g.K));
         return RAD_OK;
     }
+    if (operand == IL_BREF) {
+        int64_t nf = 0;
+        const int rc = slab_map_planes(pl, n, &nf);
+        if (rc != RAD_OK) return rc;
+        lfill(out, "r4d.iqr.slabinv", RAD_I32, nf, 1, nf * 4);
+        return RAD_OK;
+    }
     return RAD_E_UNSUPPORTED;
 }
 
@@ -586,6 +605,21 @@ extern "C" int r4d_rad_relayout_iqr(const RadParam* p, int n_p, int operand,
         if (rc != RAD_OK) return rc;
         if (v.scale2 && !v.scale2->data) return RAD_E_SHAPE;
         return scale_relayout(f, g, v, (uint8_t*)dst, dst_bytes);
+    }
+    if (operand == IL_BREF) {   /* the gather index inverted; a column named twice or never refuses */
+        int64_t nf = 0;
+        const int rc = slab_map_planes(pl, n, &nf);
+        if (rc != RAD_OK) return rc;
+        if (dst_bytes != nf * 4 || !pl[0].data) return RAD_E_SHAPE;
+        const uint16_t* src = (const uint16_t*)pl[0].data;
+        int32_t* d = (int32_t*)dst;
+        for (int64_t q = 0; q < nf; ++q) d[q] = -1;
+        for (int64_t j = 0; j < nf; ++j) {
+            const int64_t q = src[j];
+            if (q >= nf || d[q] != -1) return RAD_E_SHAPE;
+            d[q] = (int32_t)j;
+        }
+        return RAD_OK;
     }
     return RAD_E_UNSUPPORTED;
 }

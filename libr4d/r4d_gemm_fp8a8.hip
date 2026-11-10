@@ -952,33 +952,75 @@ constexpr uint32_t kMaxCtr = 8192;
  * The lock is not held while a block is made. Zeroing it waits for the card, and under tensor
  * parallelism the card can be inside an all-reduce whose other half the peer rank has yet to issue;
  * if the peer's first launch of a split GEMM then waited on this lock, neither rank would advance. */
+/* Blocks are carved from chunks of kChunkBlocks, one hipMalloc a chunk: a step's outputs are row
+ * slices of arena buffers, so a long run with varying batches makes new keys all along, and a
+ * hipMalloc a block (rounded up to the allocator's granularity) late in a run, with the card settled
+ * near its headroom (~130 MiB free), can fail -- which a prefill tile cannot run without. A chunk is
+ * a card's (hipMalloc allocates on the calling thread's device, which owns its streams); blocks a
+ * chunk hands out are never returned, as blocks were never freed. Growth is logged at each power of
+ * two from 256 blocks, and a failed allocation once, with its cause. */
+constexpr size_t kChunkBlocks = 256;
+
 unsigned int* split_ctr(RadStream s, const void* out) {
     static std::mutex m;
     static std::map<std::pair<RadStream, const void*>, unsigned int*> blocks;
+    struct Chunk { unsigned int* next = nullptr; size_t left = 0; size_t blocks = 0; };
+    static std::map<int, Chunk> chunks;   /* by device */
     const auto key = std::make_pair(s, out);
-    {
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            if (auto it = blocks.find(key); it != blocks.end()) return it->second;
+            Chunk& c = chunks[dev];
+            if (c.left) {
+                unsigned int* b = c.next;
+                c.next += kMaxCtr;
+                --c.left;
+                blocks.emplace(key, b);
+                const size_t n = ++c.blocks;
+                if (n >= 256 && (n & (n - 1)) == 0)
+                    fprintf(stderr, "libr4d: split counters on device %d: %zu blocks (%zu MiB)\n", dev, n,
+                            n * kMaxCtr * sizeof(unsigned int) >> 20);
+                return b;
+            }
+        }
+        /* A new chunk, made and zeroed outside the lock: zeroing waits for the card, and under tensor
+         * parallelism the card can be inside an all-reduce whose other half the peer rank has yet to
+         * issue; if the peer's first launch of a split GEMM then waited on this lock, neither rank
+         * would advance. In the engine hipMemset is the AQL backend's and has finished when it returns
+         * (core/device/aql.cpp); under HIP's own runtime (r4d_selftest) it runs on the null stream,
+         * which a non-blocking stream does not wait for, so wait here. */
+        const size_t bytes = kChunkBlocks * (size_t)kMaxCtr * sizeof(unsigned int);
+        void* p = nullptr;
+        hipError_t e = hipMalloc(&p, bytes);
+        if (e == hipSuccess) {
+            e = hipMemset(p, 0, bytes);
+            if (e == hipSuccess) e = hipDeviceSynchronize();
+            if (e != hipSuccess) { (void)hipFree(p); p = nullptr; }
+        }
+        if (!p) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1) == 0) {
+                size_t fr = 0, tot = 0;
+                (void)hipMemGetInfo(&fr, &tot);
+                fprintf(stderr, "libr4d: split counters on device %d: a %zu MiB chunk failed (%s), %zu MiB free; "
+                                "a GEMM that needs one refuses\n", dev, bytes >> 20, hipGetErrorString(e), fr >> 20);
+            }
+            (void)hipGetLastError();   /* not this launch's error to report */
+            return nullptr;
+        }
         std::lock_guard<std::mutex> lk(m);
-        if (auto it = blocks.find(key); it != blocks.end()) return it->second;
+        Chunk& c = chunks[dev];
+        if (c.left) {   /* another thread added one meanwhile: keep it, free this one */
+            (void)hipFree(p);
+            continue;
+        }
+        c.next = (unsigned int*)p;
+        c.left = kChunkBlocks;
     }
-    void* p = nullptr;
-    if (hipMalloc(&p, (size_t)kMaxCtr * sizeof(unsigned int)) != hipSuccess) return nullptr;
-    /* Zero before any launch reads it. In the engine hipMemset is the AQL backend's and has
-     * finished when it returns (core/device/aql.cpp); under HIP's own runtime (r4d_selftest) it
-     * runs on the null stream, which a non-blocking stream does not wait for, so wait here. */
-    if (hipMemset(p, 0, (size_t)kMaxCtr * sizeof(unsigned int)) != hipSuccess ||
-        hipDeviceSynchronize() != hipSuccess) {
-        (void)hipFree(p);
-        return nullptr;
-    }
-    unsigned int* kept = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(m);
-        const auto [it, fresh] = blocks.emplace(key, (unsigned int*)p);
-        if (fresh) return it->second;
-        kept = it->second;
-    }
-    (void)hipFree(p);  // another thread made this key's block in the meantime
-    return kept;
+    return nullptr;
 }
 // The narrow tile's wave count MW, which is its M tile: the wave grid is MW x 1, so a block covers
 // MW*16 weight rows and the grid over N is N/(MW*16). The rule is fitted together with

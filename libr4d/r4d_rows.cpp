@@ -853,6 +853,9 @@ static const RadParamSpec pGemmNtQ[] = {
     /* The weight rows one int8 scale covers, when the weight's form makes it more than one (a
      * trellis on libquant's tcq_rb grid); the rb8 tile reads it (docs/OPS.md). */
     { "w_rb", RAD_P_INT, RAD_OPTIONAL },
+    /* A row slab's first row in its linear's slab concatenation, where its `b_ref` (the IQR rows'
+     * slab map) is read from (docs/OPS.md). */
+    { "slab_off", RAD_P_INT, RAD_OPTIONAL },
 };
 /* docs/OPS.md's `gemm_nt_q` is `a`, `a_scale`, `b`w, `b_scale`w -> `y`. Two of libr4d's six
  * quantised GEMMs need a seventh operand. RadLayout can declare aux streams beside a weight, but
@@ -3615,6 +3618,19 @@ static const RadOpSchema kSchemas[] = {
            "had_quant_act_i8g32 with a second int8 code a value: `q` [M, 2n] holds the hi codes, then the "
            "residual's at a 254th of the scale, `scale` [M, 2n/32] their scales. What the GEMMs at dtype "
            "i8a8h32x2 read."),
+    SCHEMA("had_quant_act_i8g32r4", pQuantActFp8, oQuantActFp8,
+           "had_quant_act_i8g32 with the residual coded again in four bits at a 16th of the scale: `q` "
+           "[M, n + n/2] holds the hi codes, then the residual's two a byte, each 32 columns' 16 bytes "
+           "in WMMA fragment order (columns 0-7, 16-23, 8-15, 24-31); `scale` [M, n/32]. What the GEMMs "
+           "at dtype i8a8h32r4 read."),
+    SCHEMA("had_quant_act_i8gx2", pQuantActFp8, oQuantActFp8,
+           "had_quant_act_i8g (one scale per (row, 128 columns)) with a second int8 code a value: `q` [M, 2n] holds "
+           "the hi codes, then the residual's at a 254th of the scale, `scale` [M, 2n/128] their scales. What the "
+           "GEMMs at dtype i8a8hx2 read."),
+    SCHEMA("had_quant_act_i8gr4", pQuantActFp8, oQuantActFp8,
+           "had_quant_act_i8g (one scale per (row, 128 columns)) with the residual coded again in four "
+           "bits at a 16th of the scale, as had_quant_act_i8g32r4: `q` [M, n + n/2], `scale` [M, n/128]. "
+           "What the GEMMs at dtype i8a8hr4 read."),
     SCHEMA("givens_rotate", pGivensRotate, oGivensRotate,
            "ParoQuant's rotation without a quantiser: y = x / rscale rotated by `stages` rounds of "
            "Givens pairs, `parts` copies side by side ([M, parts * n]) in y's own dtype. For a weight "
@@ -4992,11 +5008,11 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
  * K a multiple of 256, the narrow tile's K step, which both rows check so they serve one band. */
 static const RadConstraint cGemmNtIqrM64[] = {
     C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
+    C_IN("dtype", "i8a8 i8a8h i8a8h32x2 i8a8hx2 i8a8h32r4 i8a8hr4"),
 };
 static const RadConstraint cGemmNtIqrTiled[] = {
     C_DIV("K", 256), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h i8a8h32 i8a8h32x2"),
+    C_IN("dtype", "i8a8 i8a8h i8a8h32 i8a8h32x2 i8a8hx2 i8a8h32r4 i8a8hr4"),
 };
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
@@ -8343,7 +8359,10 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "M <= 64; K a multiple of 256; N a multiple of 16, and of a trellis's run",
   "i8 A with an f32 scale per (row, 128 K), W an IQR form's codes, decoding to int8 values with a "
   "scale per row per 128 K (bf16, or E4M3 under an f32; on a tcq_rb trellis its block's), bf16 C; "
-  "the int8 narrow tile's split, accumulation and fold, so its output bytes",
+  "the int8 narrow tile's split, accumulation and fold, so its output bytes. dtype i8a8h32x2 (the "
+  "activation's scale per 32 K and its lo codes, dotted with the same decoded values) and "
+  "i8a8h32r4 (its four-bit residual) on the row-f32 and bf16-scale forms: the prefill tile's "
+  "32-column fold",
   RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
   ROW(cGemmNtIqrM64), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_iqr_m64, r4d_rad_gemm_iqr_m64_scratch,
@@ -8906,6 +8925,36 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cHadQuantActI8g32), NOTUNE,
   nullptr, nullptr, r4d_rad_had_quant_act_i8g32x2 },
+
+{ "had_quant_act_i8g32r4", "had_quant_act_i8g32r4", "quant",
+  "had_quant_act_i8g32 with each value's residual coded in four bits: the hi codes, then "
+  "rint((x / s - hi) * 16) in -8..7 at the scale s / 16, so a value is s (hi + lo / 16)",
+  "had_quant_act_i8g32's: n a multiple of 128; group 32",
+  "bf16 in, int8 out [M, n + n/2] (the hi codes, then the lo two a byte in fragment order) with "
+  "f32 scales [M, n/32]; for the GEMMs at dtype i8a8h32r4",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHadQuantActI8g32), NOTUNE,
+  nullptr, nullptr, r4d_rad_had_quant_act_i8g32r4 },
+
+{ "had_quant_act_i8gx2", "had_quant_act_i8gx2", "quant",
+  "had_quant_act_i8g with each value's residual coded again: the hi codes at a scale per (row, 128 columns), "
+  "then rint((x / s - hi) * 254) at the scale s / 254, so a value is s (hi + lo / 254)",
+  "had_quant_act_i8g's: n a multiple of 128; group 128",
+  "bf16 in, int8 out [M, 2n] (the hi codes, then the lo) with f32 scales [M, 2n/128] (s, then s / 254); "
+  "for the GEMMs at dtype i8a8hx2",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHadQuantActFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_had_quant_act_i8gx2 },
+
+{ "had_quant_act_i8gr4", "had_quant_act_i8gr4", "quant",
+  "had_quant_act_i8g with each value's residual coded in four bits: the hi codes at a scale per "
+  "(row, 128 columns), then rint((x / s - hi) * 16) in -8..7 at s / 16",
+  "had_quant_act_i8g's: n a multiple of 128; group 128",
+  "bf16 in, int8 out [M, n + n/2] (the hi codes, then the residual two a byte in fragment order) "
+  "with f32 scales [M, n/128]; for the GEMMs at dtype i8a8hr4",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHadQuantActFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_had_quant_act_i8gr4 },
 
 /* QSA (docs/QSA.md). The work list: one workgroup per potential block. */
 { "qsa_work_bf16", "qsa_work", "attn",

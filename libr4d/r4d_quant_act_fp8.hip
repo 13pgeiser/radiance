@@ -50,14 +50,22 @@ constexpr uint32_t kGroup = 128;
 // AG32 (int8 only, had_quant_act_i8g32): one scale per (row, 32 columns), the amax of the eight
 // lanes that own them (a lane's four columns are 4l .. 4l + 3), four scales a 128-column block at
 // s[row * s_ld + 4 kb + l / 8]. The rotation stays 128 wide.
-// TWO (with AG32, had_quant_act_i8g32x2): a second int8 code a value, the residual's at the scale s / 254:
-// lo = rint((x / s - hi) * 254), |lo| <= 127, so x = s (hi + lo / 254). The hi codes are AG32's own, in
-// columns [0, K) of the row; the lo codes in [K, 2K), their scales after the hi ones (4 nkb on).
-template <bool ROT, bool I8 = false, bool CHAIN = false, bool AG32 = false, bool TWO = false>
+// TWO (int8, had_quant_act_i8g32x2 with AG32, had_quant_act_i8gx2 without): a second int8 code a value, the
+// residual's at the scale s / 254: lo = rint((x / s - hi) * 254), |lo| <= 127, so x = s (hi + lo / 254). The hi
+// codes are the one-pass quantiser's own, in columns [0, K) of the row; the lo codes in [K, 2K), their scales
+// after the hi ones (4 nkb on with AG32, nkb on at a scale per 128).
+// R4 (with AG32, had_quant_act_i8g32r4): the residual coded again in four bits at the scale s / 16:
+// lo = rint((x / s - hi) * 16) in -8 .. 7, so x = s (hi + lo / 16), the scale implied (AG32's scales
+// only). Two codes a byte, low nibble first, in [K, K + K/2) of the row, each 32-column group's 16
+// bytes in WMMA fragment order: its columns 0-7, 16-23, 8-15, 24-31, so a lane half's sixteen codes
+// of a 16x16x32 int4 step (columns h*8 + 0..7 and 16 + h*8 + 0..7) are eight contiguous bytes.
+// (r4d_fp8::r4_byte: a column's byte in its group's 16)
+template <bool ROT, bool I8 = false, bool CHAIN = false, bool AG32 = false, bool TWO = false, bool R4 = false>
 __device__ __forceinline__ void quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
-    static_assert(!TWO || AG32, "the two-pass codes are the 32-column quantiser's");
+    static_assert(!TWO || I8, "the two-pass codes are the int8 quantiser's");
+    static_assert(!R4 || (I8 && !TWO), "the four-bit residual is the int8 quantiser's, alone");
     if (CHAIN) r4d_chain_wait();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
@@ -90,7 +98,8 @@ __device__ __forceinline__ void quant_act_fp8_body(
         const float sc = m > 0.0f ? m * (1.0f / kTop) : 1.0f;
         if (AG32 ? (lane & 7u) == 0u : lane == 0u) {
             s[(size_t)row * s_ld + (AG32 ? kb * 4u + lane / 8u : kb)] = sc;
-            if constexpr (TWO) s[(size_t)row * s_ld + nkb * 4u + kb * 4u + lane / 8u] = sc * (1.0f / 254.0f);
+            if constexpr (TWO)
+                s[(size_t)row * s_ld + (AG32 ? nkb * 4u + kb * 4u + lane / 8u : nkb + kb)] = sc * (1.0f / 254.0f);
         }
         const float inv = 1.0f / sc;
         int pk = 0;
@@ -105,10 +114,18 @@ __device__ __forceinline__ void quant_act_fp8_body(
                     const int l = (int)rintf(fminf(fmaxf((t - (float)c) * 254.0f, -127.0f), 127.0f));
                     lo |= ((uint32_t)l & 0xFFu) << (8 * j);
                 }
+                if constexpr (R4) {
+                    const int l = (int)rintf(fminf(fmaxf((t - (float)c) * 16.0f, -8.0f), 7.0f));
+                    lo |= ((uint32_t)l & 0xFu) << (4 * j);
+                }
             }
             pk = (int)b;
             if constexpr (TWO)
                 if (c0 < K) *(uint32_t*)(q + qrow + K + c0) = lo;
+            if constexpr (R4)
+                if (c0 < K)
+                    *(uint16_t*)(q + qrow + K + (kb * kGroup + (lane / 8u) * 32u) / 2u + r4d_fp8::r4_byte((lane % 8u) * 4u)) =
+                        (uint16_t)lo;
         } else {
             pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
                                                  fminf(fmaxf(v[1] * inv, -448.0f), 448.0f), pk,
@@ -126,13 +143,13 @@ __device__ __forceinline__ void quant_act_fp8_body(
 
 #define R4D_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld
-template <bool ROT, bool I8 = false, bool AG32 = false, bool TWO = false>
+template <bool ROT, bool I8 = false, bool AG32 = false, bool TWO = false, bool R4 = false>
 __global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, false, AG32, TWO>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, false, AG32, TWO, R4>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
-template <bool ROT, bool I8 = false, bool AG32 = false, bool TWO = false>
+template <bool ROT, bool I8 = false, bool AG32 = false, bool TWO = false, bool R4 = false>
 __global__ __launch_bounds__(kThreads) void r4dchain_quant_act_fp8(R4D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, true, AG32, TWO>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, true, AG32, TWO, R4>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
 #undef R4D_QAF_PARAMS
 
@@ -143,24 +160,26 @@ extern "C" int r4d_quant_act_fp8_group(void) { return (int)kGroup; }
 //   a  [M][K]                bf16, `x_ld` elements a row (0 = K)
 //   q  [M][K]                E4M3, `q_ld` bytes a row (0 = K), rounded up to 4
 //   s  [M][ceil(K/128)]      f32,  `s_ld` elements a row (0 = ceil(K/128))
-// (`two`: q [M][2K] and s [M][2 K/32], the hi half then the lo half)
+// (`two`: q [M][2K] and s [M][2 K/32] (with ag32) or [M][2 K/128], the hi half then the lo half; `r4`: q [M][K + K/2],
+// s [M][K/32] or [M][K/128])
 //
 // `rot` runs the 128-wide Hadamard first and additionally requires K % 128 == 0 (see the kernel).
 static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
                                 int x_ld, int q_ld, int s_ld, RadStream stream, bool rot,
                                 bool i8 = false, bool chain = false, bool ag32 = false,
-                                bool two = false) {
+                                bool two = false, bool r4 = false) {
     int emit_rc = RAD_OK;
     if (!a || !q || !s) return -1;
     if (M <= 0 || K <= 0) return -2;
     if (K % 4) return -3;              // a lane owns four columns; see the kernel
     if (rot && (K % (int)kGroup)) return -5;
     if (!x_ld) x_ld = K;
-    if (!q_ld) q_ld = two ? 2 * K : K;
+    if (!q_ld) q_ld = two ? 2 * K : r4 ? K + K / 2 : K;
     const int nkb = (K + (int)kGroup - 1) / (int)kGroup;
     if (ag32 && (!rot || !i8)) return -6;  // built for the rotated int8 form only
-    if (two && !ag32) return -6;           // the two-pass codes are the 32-column quantiser's
-    if (!s_ld) s_ld = ag32 ? (two ? 8 : 4) * nkb : nkb;
+    if (two && (!rot || !i8)) return -6;   // the two-pass codes: the rotated int8 quantiser's, per 32 or 128
+    if (r4 && (!rot || !i8 || two)) return -6;   // the residual: the rotated int8 quantiser's, per 32 or 128
+    if (!s_ld) s_ld = ag32 ? (two ? 8 : 4) * nkb : (two ? 2 : 1) * nkb;
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = chain && M <= 64;
 #define R4D_QA(ROT_, I8_)                                                                     \
@@ -170,7 +189,28 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
         : R4D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_>), dim3((uint32_t)M),               \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
-    if (two) {
+    if (r4 && ag32) {
+        emit_rc = ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<true, true, true, false, true>), dim3((uint32_t)M),
+                                dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
+                                (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)
+                     : R4D_EMIT(stream, (quant_act_fp8_kernel<true, true, true, false, true>), dim3((uint32_t)M),
+                                dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
+                                (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld);
+    } else if (r4) {   /* a scale per 128 columns */
+        emit_rc = ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<true, true, false, false, true>), dim3((uint32_t)M),
+                                dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
+                                (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)
+                     : R4D_EMIT(stream, (quant_act_fp8_kernel<true, true, false, false, true>), dim3((uint32_t)M),
+                                dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
+                                (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld);
+    } else if (two && !ag32) {   /* a scale per 128 columns */
+        emit_rc = ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<true, true, false, true>), dim3((uint32_t)M),
+                                dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
+                                (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)
+                     : R4D_EMIT(stream, (quant_act_fp8_kernel<true, true, false, true>), dim3((uint32_t)M),
+                                dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
+                                (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld);
+    } else if (two) {
         emit_rc = ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<true, true, true, true>), dim3((uint32_t)M),
                                 dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s,
                                 (uint32_t)K, (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)
@@ -209,7 +249,7 @@ extern "C" int r4d_had_quant_act_fp8(long a, long q, long s, int M, int K,
 /* ================================================================== the fp8 activation quantiser */
 
 static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool i8 = false,
-                             bool ag32 = false, bool two = false) {
+                             bool ag32 = false, bool two = false, bool r4 = false) {
     const RadTensor* x  = r4d_opt(a, QF_X);
     const RadTensor* q  = r4d_opt(a, QF_Q);
     const RadTensor* sc = r4d_opt(a, QF_S);
@@ -226,13 +266,13 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
     /* The group is fixed by the checkpoint's scale grid; a different declared group is refused. */
     if (r4d_geti_or(a, "group", grp) != grp) return R4D_NO(RAD_E_SHAPE);
     /* two: the hi and the lo codes side by side, and their scales */
-    if (q->shape[0] != M || q->shape[1] != (two ? 2 * K : K)) return R4D_NO(RAD_E_SHAPE);
+    if (q->shape[0] != M || q->shape[1] != (two ? 2 * K : r4 ? K + K / 2 : K)) return R4D_NO(RAD_E_SHAPE);
     if (sc->shape[0] != M || sc->shape[1] != (two ? 2 * nkb : nkb)) return R4D_NO(RAD_E_SHAPE);
     const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     if (xp < 0 || qp < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
     const int e = quant_act_fp8_launch(r4d_addr(x), r4d_addr(q), r4d_addr(sc), (int)M, (int)K,
                                        (int)xp, (int)qp, (int)sp, stream, rot, i8,
-                                       r4d_geti_or(a, "chain", 0) != 0, ag32, two);
+                                       r4d_geti_or(a, "chain", 0) != 0, ag32, two, r4);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -264,10 +304,29 @@ extern "C" int r4d_rad_had_quant_act_i8g32(const RadArgs* a, RadStream stream) {
     return rad_quant_act_fp8(a, stream, true, true, true);
 }
 
+/* The two-pass form at a scale per 128 columns, for the GEMMs at dtype i8a8hx2: had_quant_act_i8g's hi codes and
+ * a lo code of the residual at a 254th of the scale, [M][2K] codes and [M][2 K/128] scales. */
+extern "C" int r4d_rad_had_quant_act_i8gx2(const RadArgs* a, RadStream stream) {
+    return rad_quant_act_fp8(a, stream, true, true, false, true);
+}
+
 /* And its two-pass form, for the GEMMs at dtype i8a8h32x2: each value's hi code (had_quant_act_i8g32's)
  * and a lo code of the residual at a 254th of the scale, [M][2K] codes and [M][2 K/32] scales. */
 extern "C" int r4d_rad_had_quant_act_i8g32x2(const RadArgs* a, RadStream stream) {
     return rad_quant_act_fp8(a, stream, true, true, true, true);
+}
+
+/* And its four-bit residual, for the GEMMs at dtype i8a8h32r4: each value's hi code and the
+ * residual's at a 16th of the scale in four bits, [M][K + K/2] codes (the lo two a byte, each 32
+ * columns' 16 bytes in fragment order) and AG32's [M][K/32] scales. */
+extern "C" int r4d_rad_had_quant_act_i8g32r4(const RadArgs* a, RadStream stream) {
+    return rad_quant_act_fp8(a, stream, true, true, true, false, true);
+}
+
+/* had_quant_act_i8g with the same four-bit residual: one scale per (row, 128 columns), for the GEMMs
+ * at dtype i8a8hr4 -- the fold once a 128-K block, the residual's precision kept. */
+extern "C" int r4d_rad_had_quant_act_i8gr4(const RadArgs* a, RadStream stream) {
+    return rad_quant_act_fp8(a, stream, true, true, false, false, true);
 }
 
 // ============================================================== quant_cols_fp8

@@ -704,6 +704,9 @@ the wrong copy.
 | `had_quant_act_i8g` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `had_quant_act_i8g32` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `had_quant_act_i8g32x2` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
+| `had_quant_act_i8g32r4` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
+| `had_quant_act_i8gx2` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
+| `had_quant_act_i8gr4` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `gated_had_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gated_had_quant_i8g` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `rmsnorm_had_quant_i8g` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
@@ -763,8 +766,8 @@ may not have arrived.
 | `gemm_nt` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
 | `gemm_nt_f32` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
-| `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
-| `gemm_nt_q_short` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? (the narrow fp8 row with the short-prompt split rule: N <= 512, K <= 5120 and 41..64 rows run unsplit) |
+| `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt `slab_off`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
+| `gemm_nt_q_short` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt `slab_off`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? (the narrow fp8 row with the short-prompt split rule: N <= 512, K <= 5120 and 41..64 rows run unsplit) |
 | `gemm_nt_q_bias` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`, `b`w, `b_scale`w, `bias`w → `y` |
 
 `nt` is A row-major `[M,K]` times B transposed `[N,K]`, giving `[M,N]`: the layout every weight in
@@ -816,6 +819,15 @@ per-128 scale and take the row's in the epilogue.
 A kernel may then fold one scale a block of rows: libr4d's `gemm_iqr_tiled` does (its form says
 how many), as do `gemm_i8a8_rb8_tiled` and `gemm_i8a8_rb32_tiled` for an int8 weight whose
 per-row scale plane holds each block's one value in each row.
+
+`slab_off` is a row slab's first row in its linear's slab concatenation. A linear stored as row slabs
+(slabckpt.py's `radiance_slabs`) whose slabs are all IQR weights may run one `gemm_nt_q` a slab that
+writes its rows into the linear's own `y` (`y` is [M, the linear's width], `N` the slab's rows), with
+no slab plane and no `gather_cols3`: `b_ref` is a view of the linear's gather index (`slab_gidx`,
+int16, the column of the concatenation each output column takes), which libr4d's IQR rows store
+inverted -- the output column of each concatenated row -- and read from `slab_off`. The gather keeps
+its own view of the index as it is. The arch plugins do this at decode heights (M <= 64) only: at a
+prefill height the scattered 2-byte stores cost more than the gather.
 
 `split_n` is the output width whose K split the call takes, when it is a row slice of a wider
 linear (a rank's share of a weight whose rows do not divide among the ranks, issued as two slices).

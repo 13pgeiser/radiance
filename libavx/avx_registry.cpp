@@ -264,10 +264,11 @@ static const RadParamSpec pGemmBias[]   = { P_INT("M"), P_INT("N"), P_INT("K"), 
 static const RadOperandSpec oGemmBias[] = { OPD("a"), WGT("b"), WGT("bias"), OPD_O("res"),
                                             OUT("y") };
 
-/* `split_n` and `w_rb` are libr4d's (docs/OPS.md); accepted and ignored here. */
+/* `split_n`, `w_rb` and `slab_off` are libr4d's (docs/OPS.md); accepted and ignored here (no IQR
+ * weight, the only `slab_off` reader, has a kernel here). */
 static const RadParamSpec pGemmQ[]        = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
                                               P_STR("dtype"), P_INTO("pb1"), P_INTO("pb2"),
-                                              P_INTO("split_n"), P_INTO("w_rb") };
+                                              P_INTO("split_n"), P_INTO("w_rb"), P_INTO("slab_off") };
 static const RadParamSpec pGemmQBias[]    = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"),
                                               P_STR("dtype") };
 static const RadOperandSpec oGemmQ[]      = { OPD("a"), OPD_O("a_scale"), WGT("b"), WGT("b_scale"),

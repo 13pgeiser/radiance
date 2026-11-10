@@ -735,8 +735,10 @@ struct Geom {
     int64_t act_group = 128;
     /* quantization_config.act_two=1 (at act_group 32): each activation value coded twice, its hi int8
      * code and the residual's at a 254th of the scale (had_quant_act_i8g32x2, i8a8h32x2): ~15 bits a value,
-     * the GEMM's K loop run over both. */
-    bool act_two = false;
+     * the GEMM's K loop run over both. act_two=2: the residual in four bits at a 16th of the scale
+     * (had_quant_act_i8g32r4, i8a8h32r4), ~12 bits a value, its pass an int4 WMMA against the weight's
+     * nibbles at the prefill. */
+    int act_two = 0;
     /* The checkpoint's `radiance_slabs` (slabckpt.py): the linears stored as row slabs, null for none. Owned by
      * the model (a string it keeps), read by LinearFP8::declare. */
     const char* slabs = nullptr;

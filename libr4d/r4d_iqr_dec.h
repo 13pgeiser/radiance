@@ -43,7 +43,16 @@ struct Ctx {
     const int8_t* tab;      /* the form's table, staged in LDS */
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
+    /* A row slab's output (gemm_iqr's `b_ref`): weight row n is output column omap[n] of rows ldy
+     * wide, the linear's own output written in place; null for an output N wide. */
+    const int32_t* omap;
+    uint32_t ldy;
 };
+/* Where weight row `n`'s output for token `m` goes: column omap[n] of an ldy-wide row under a slab
+ * map, else column n of an N-wide one. */
+__device__ __forceinline__ size_t out_at(const Ctx& c, uint32_t m, uint32_t n, uint32_t N) {
+    return c.omap ? (size_t)m * c.ldy + (uint32_t)c.omap[n] : (size_t)m * N + n;
+}
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 8 of padding, so the sixteen
  * rows' 8-byte fragment reads fall on distinct banks. */

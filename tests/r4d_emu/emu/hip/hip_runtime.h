@@ -153,6 +153,10 @@ typedef int emu_v8i __attribute__((ext_vector_type(8)));
 emu_v8i emu_wmma_iu8(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool clamp);
 #define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, cl) \
     emu_wmma_iu8((sa), (a), (sb), (b), (c), (cl))
+/* v_wmma_i32_16x16x32_iu4 (r4d_fp8_wmma.h's mma4, the four-bit residual): not emulated either */
+emu_v8i emu_wmma_iu4(bool sa, emu_v2i a, bool sb, emu_v2i b, emu_v8i c, bool clamp);
+#define __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(sa, a, sb, b, c, cl) \
+    emu_wmma_iu4((sa), (a), (sb), (b), (c), (cl))
 /* ---- gfx11 (gfx1151) forms, for tests/halo_emu's libhalo sources (halo_wmma.h's layout):
  * v_wmma_f32_16x16x16_bf16/f16 take sixteen consecutive k a lane -- A lane l is row l & 15,
  * B lane l column l & 15, lanes 16-31 replicate -- and D lane l element e is D[2e + (l >> 4)][l & 15].

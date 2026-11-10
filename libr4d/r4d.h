@@ -864,6 +864,19 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0);
+// ... at an int8 variant of the rotated quantiser (r4d_q8_variant: a scale per 32, two-pass codes,
+// the four-bit residual), as the standalone had_quant_act_i8g32 / x2 / r4 / i8gr4 write it.
+int  r4d_ar_rmsnorm_had_quant_i8g_v(long peer_scratch, long my_scratch, long peer_flags,
+                                    long my_flags, long seq_ctrs, long slot_stride16,
+                                    long x, long res, long w, long y, long q, long s,
+                                    int M, int n, float eps, float wadd, int w_f32,
+                                    int r_ld, int y_ld, int q_ld, int s_ld, long stream,
+                                    int nblocks, int nthreads, int drain, int acq, int wire,
+                                    long loc_pack, long loc_scale_off, long stage, int var);
+// The variant a rotated int8 producer's operands ask for, from their widths: codes K, 2K or
+// K + K/2 and scales K/128, K/32 or 2K/32 give 0, 2, 4, 5 or 6 (bit 2 a scale per 32, bits 0-1 the
+// second code: 1 two-pass, 2 the residual), -1 for none.
+int  r4d_q8_variant(long long K, long long qw, long long sw);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
 // the reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8

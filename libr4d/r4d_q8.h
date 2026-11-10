@@ -13,6 +13,13 @@
 #include <cstdint>
 #include "r4d_common.h"   // r4d_wave_max, for q8_row_i8g
 
+/* The four-bit residual's byte (dtype i8a8h32r4 / i8a8hr4) of column c (0..31) in its 32-column
+ * group's 16, two codes a byte, low nibble first, in WMMA fragment order (columns 0-7, 16-23, 8-15,
+ * 24-31): r4d_fp8_wmma.h's r4_byte, here for the quantising producers. */
+__host__ __device__ constexpr uint32_t q8_r4_byte(uint32_t c) {
+    return (((c / 8u) & 1u) * 2u + (c / 16u)) * 4u + (c % 8u) / 2u;
+}
+
 template <bool I8>
 __device__ __forceinline__ constexpr float q8_top() {
     return I8 ? 127.0f : 448.0f;

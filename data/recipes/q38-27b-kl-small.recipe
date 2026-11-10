@@ -1,13 +1,13 @@
-# q38-27b-kl-small.recipe -- the Small entry of docs/QC-QWEN38-KL.md: Qwen3.8-27B at 5.4988 bits a weight.
+# q38-27b-kl-small.recipe -- the Small entry of docs/QC-QWEN38-KL.md (KL-IQR-V1): Qwen3.8-27B at 5.4988 bits a weight.
 # Radiance's IQR computed trellis with widths by predicted KL in quarter steps (tcq_x), most lines at 2^20 states
 # (tcq_beam), a row-weighted search (tcq_hrow), row slabs on ffn_gate_up and ssm_inz (the .s0/.s1/.s2 lines) and a
 # vocabulary-weighted head (the output.k<B> lines, data/vhead/q38-27b-vhead-5.0.cls through tools/vhead.py).
 # It converts a checkpoint with those slabs and classes, against calibration with the row weights
-# (hrow.r0.<stem>.f32) beside the Grams, at quantization_config.act_group=32 and act_two=1:
+# (hrow.r0.<stem>.f32) beside the Grams, at quantization_config.act_group=128 and act_two=1:
 #
 #   CALIB=<calibration> rad-convert CHECKPOINT --recipe data/recipes/q38-27b-kl-small.recipe \
 #       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
-#       --set quantization_config.act_group=32 --set quantization_config.act_two=1 -o OUT.rad
+#       --set quantization_config.act_group=128 --set quantization_config.act_two=1 -o OUT.rad
 
 blk.0.ffn_down.weight gptq codes=u4 tcq=20 tcq_code=mad tcq_x=3 tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.15 damp=0.01 calib=$CALIB tcq_hrow=0.25 tcq_beam=4096
 blk.0.ffn_gate_up.s0.weight gptq codes=u2 tcq=15 tcq_code=mad tcq_rows=256 tcq_x=2 block=1x* scale=f32 transform=fwht128 tcq_gain=1.06 damp=0.01 calib=$CALIB tcq_hrow=0.25

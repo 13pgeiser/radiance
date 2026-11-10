@@ -217,4 +217,32 @@ __device__ __forceinline__ void stage8_store(uint8_t* __restrict__ lds, uint32_t
     }
 }
 
+// ---- the four-bit residual (dtype i8a8h32r4, had_quant_act_i8g32r4) ----------------------------
+//
+// Two codes a byte, low nibble first, each 32-column group's 16 bytes in WMMA fragment order: its
+// columns 0-7, 16-23, 8-15, 24-31. A lane half h of a 16x16x32 int4 step reads eight contiguous
+// bytes (columns h*8 + 0..7, then 16 + h*8 + 0..7), the columns its int8 fragments of the group's
+// two 16-column steps hold (r4d_fp8_frag.h), so a weight's nibbles pair with them as its bytes do.
+// The byte of column c (0..31) in its group's 16:
+__host__ __device__ constexpr uint32_t r4_byte(uint32_t c) {
+    return (((c / 8u) & 1u) * 2u + (c / 16u)) * 4u + (c % 8u) / 2u;
+}
+// Four codes (16 bits, low first) as four signed bytes.
+__device__ __forceinline__ uint32_t r4_bytes4(uint32_t h) {
+    const uint32_t s = (h & 0xFu) | ((h & 0xF0u) << 4) | ((h & 0xF00u) << 8) | ((h & 0xF000u) << 12);
+    return ((s ^ 0x08080808u) + 0x78787878u) ^ 0x80808080u;   // each byte n ^ 8 in 0..15, less 8
+}
+// A group's 16 bytes as its 32 signed bytes in column order (a Stage8 of the int8 staging).
+__device__ __forceinline__ Stage8 r4_group8(uint4 g) {
+    Stage8 r;
+    r.v = make_uint4(r4_bytes4(g.x & 0xFFFFu), r4_bytes4(g.x >> 16), r4_bytes4(g.z & 0xFFFFu), r4_bytes4(g.z >> 16));
+    r.w = make_uint4(r4_bytes4(g.y & 0xFFFFu), r4_bytes4(g.y >> 16), r4_bytes4(g.w & 0xFFFFu), r4_bytes4(g.w >> 16));
+    return r;
+}
+// The int4 WMMA, 16x16x32: both operands signed four-bit, eight bytes a lane.
+__device__ __forceinline__ f8v mma4(i2v a, i2v b, f8v c) {
+    return __builtin_bit_cast(f8v, __builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(
+                                       true, a, true, b, __builtin_bit_cast(i8v, c), false));
+}
+
 }  // namespace r4d_fp8
