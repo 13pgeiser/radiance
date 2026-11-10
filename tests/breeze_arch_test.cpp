@@ -59,7 +59,16 @@ TEST(breeze_clone_encodes_text_segments_independently_and_audio_only_once) {
         if (f.b.ops[issue.op - 1].op == "vq_euclidean") {
             ++quantisers; CHECK_EQ(issue.n, (int64_t)2);
         }
-        if (issue.op == f.m.ref.embed) ++embeddings;
+        if (issue.op == f.m.ref.embed) {
+            ++embeddings;
+            /* rvq_embed's second table starts at codebook 1, not at codebook 0.
+             * The same slice is required for the reference frames and their audio EOS. */
+            CHECK_EQ(issue.opd[1].handle, f.m.w_cb);
+            CHECK_EQ(issue.opd[1].offset, (int64_t)0);
+            CHECK_EQ(issue.opd[2].handle, f.m.w_cb);
+            CHECK_EQ(issue.opd[2].offset, (int64_t)2051 * 2048);
+            CHECK_EQ(issue.opd[2].rows, (int64_t)15 * 2051);
+        }
     }
     CHECK_EQ(text_segments, 4);
     CHECK_EQ(reference_encodes, 1);

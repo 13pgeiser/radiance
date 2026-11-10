@@ -2238,13 +2238,20 @@ bidirectionally at position zero. Audio rows are the f32 sum of sixteen backbone
 embeddings rounded once to bf16; they never pass through the text encoder. The backbone attends
 causally over the assembled prompt. At guidance 1 both branches repeat the conditional prompt,
 including its reference-frame map; no reference context is carried into another request.
+`rvq_embed` reads codebook zero from its first table and codebooks 1..15 from its second:
+the latter is a view starting at row 2051 of the shared table, just as for generated-frame
+feedback. This applies to both reference frames and their audio EOS; passing the full table
+twice shifts fifteen codebooks and corrupts the conditioning even when encoder codes are right.
 
-Native cloning verification (2026-11-10, one R9700): a generated 3.44-second reference and its
-exact transcript produced a 2.08-second WAV in 1.37 seconds. WAV, live PCM and SSE completed with
-HTTP 200; the same seed reproduced the WAV byte for byte, and removing the reference changed
-the output. Fourteen device checks cover the encoder primitives, including Euclidean/tie
-behaviour, pitched guards, f32 causal strided convolutions and attention against a double
-softmax oracle. These checks do not constitute a speaker-similarity benchmark.
+Native cloning verification (2026-11-10, one R9700): all 688 codec indices of a synthetic
+3.44-second reference agreed with the upstream Mimi encoder. With an eight-second recording,
+the assembled reference-audio and EOS embeddings matched an independent PyTorch calculation
+exactly after correcting the residual-table view. Independently encoded text segments differed
+by about 1.1% relative L2 (cosine >0.9999); both prompt branches were byte-identical. The
+architecture recording test checks the table view for both reference frames and EOS.
+Fourteen device checks cover the encoder primitives, including Euclidean/tie behaviour,
+pitched guards, f32 causal strided convolutions and attention against a double softmax oracle.
+These checks do not constitute a speaker-similarity benchmark; listening evaluation is separate.
 
 ```
 text      T5Gemma 2's text encoder in Gemma 3 1B's shape: 26 layers of 1152, 4 query heads over one

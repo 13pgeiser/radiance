@@ -1330,6 +1330,15 @@ static void step_text(RadCtx* c, const Model& m, int64_t T, RadOperand tokens,
     RAD_ISSUE_N(c, m.op_eproj, T, brows(m.b_eh, T), RAD_W(m.w_eproj), output);
 }
 
+/* rvq_embed reads codebook 0 from its first table and codebooks 1..15 from its
+ * second table, whose row zero must therefore be the start of codebook 1. */
+static RadOperand residual_codebooks(const Model& m) {
+    RadOperand t = RAD_W(m.w_cb);
+    t.offset = (int64_t)kVocab * m.gl.n_embd;
+    t.rows = (int64_t)(kCodes - 1) * kVocab;
+    return t;
+}
+
 static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadAudioGenBatch* A = batch->agen_b;
     const int64_t T = batch->n_tok;
@@ -1346,10 +1355,10 @@ static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
             if (f >= 0) {
                 int64_t n = 1;
                 while (t + n < T && A->ref_frame_h[t + n] == f + n) ++n;
-                RAD_ISSUE_N(c, E.embed, n, bcol(E.codes, f, n, 16), RAD_W(m.w_cb), RAD_W(m.w_cb),
+                RAD_ISSUE_N(c, E.embed, n, bcol(E.codes, f, n, 16), RAD_W(m.w_cb), residual_codebooks(m),
                             brow_slice(m.b_x, t, n, m.gl.n_embd));
                 t += n;
-                RAD_ISSUE_N(c, E.embed, 1, brows(E.eos_codes, 16), RAD_W(m.w_cb), RAD_W(m.w_cb),
+                RAD_ISSUE_N(c, E.embed, 1, brows(E.eos_codes, 16), RAD_W(m.w_cb), residual_codebooks(m),
                             brow_slice(m.b_x, t, 1, m.gl.n_embd));
                 ++t;
             } else {
@@ -1431,10 +1440,8 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
     /* 3. the frame into its lane's history, and the backbone over the frame's embedding */
     RAD_ISSUE_N(c, m.op_store, n, brows(m.b_codes, kCodes), lanes, frame,
                 brows(m.b_status, m.lanes), brows(m.b_codes_all, m.lanes * kCodes));
-    RadOperand t1 = RAD_W(m.w_cb);
-    t1.offset = (int64_t)kVocab * D;
-    t1.rows = (int64_t)(kCodes - 1) * kVocab;
-    RAD_ISSUE_N(c, m.op_fb, S, brows(m.b_codes, kCodes), RAD_W(m.w_cb), t1, brows(m.b_x, S));
+    RAD_ISSUE_N(c, m.op_fb, S, brows(m.b_codes, kCodes), RAD_W(m.w_cb), residual_codebooks(m),
+                brows(m.b_x, S));
     step_backbone(c, batch, m);
     store_hidden(c, m, A, S, A->last_row, S);
 }
