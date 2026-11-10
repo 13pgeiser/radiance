@@ -237,6 +237,10 @@ int ref_vsa_select(const RadArgs*, RadStream);
 int ref_attn_vsa(const RadArgs*, RadStream);
 /* ref_audio.cpp */
 int ref_conv1d(const RadArgs*, RadStream);
+int ref_elu(const RadArgs*, RadStream);
+int ref_vq_euclidean(const RadArgs*, RadStream);
+int ref_elu_shape(const RadParam*, int, int, RadOpdDesc*);
+int ref_vq_euclidean_shape(const RadParam*, int, int, RadOpdDesc*);
 int ref_conv_t1d(const RadArgs*, RadStream);
 int ref_snake(const RadArgs*, RadStream);
 int ref_snake_aa(const RadArgs*, RadStream);

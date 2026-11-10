@@ -35,6 +35,9 @@
 #include <cstdlib>
 #include <cstring>
 
+/* The f32 reference encoder shares rope's schema but keeps its activations in f32. */
+extern "C" int r4d_rad_encoder_rope(const RadArgs*, RadStream);
+
 namespace {
 
 constexpr uint32_t kWave    = 32;
@@ -2242,6 +2245,7 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
     const RadTensor* qkv = r4d_opt(a, RP_QKV);
     const RadTensor* pos = r4d_opt(a, RP_POS);
     if (!qkv || !pos) return R4D_NO(RAD_E_INVAL);
+    if (qkv->dtype == RAD_F32) return r4d_rad_encoder_rope(a, s);
     R4D_NEED(dt_bf16(qkv));
     R4D_NEED(dt_i32(pos));
     if (!r4d_contig(pos)) return R4D_NO(RAD_E_STRIDE);

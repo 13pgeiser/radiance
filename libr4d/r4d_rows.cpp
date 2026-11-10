@@ -2845,7 +2845,11 @@ static const RadOperandSpec oVqEncode[] = {
     { "codes", RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pFrameMix[] = { P_INT("M"), P_INT("n_embd"), P_INT("L"), P_INT("stride"),
-                                          P_INTO("rep"), P_STR("dtype") };
+                                           P_INTO("rep"), P_STR("dtype") };
+static const RadParamSpec pVqEuclidean[] = { P_INT("M"), P_INT("n"), P_INT("bins"), P_STR("dtype") };
+static const RadOperandSpec oVqEuclidean[] = {
+    { "x", RAD_OPD_INOUT, 0 }, { "cb", RAD_OPD_WEIGHT, 0 }, { "codes", RAD_OPD_OUT, 0 },
+};
 static const RadOperandSpec oFrameMix[] = {
     { "hid", RAD_OPD_IN, 0 }, { "logits", RAD_OPD_WEIGHT, 0 }, { "scale", RAD_OPD_WEIGHT, 0 },
     { "lane", RAD_OPD_IN, 0 }, { "frame", RAD_OPD_IN, 0 }, { "status", RAD_OPD_IN, 0 },
@@ -4056,6 +4060,9 @@ static const RadOpSchema kSchemas[] = {
            "(the lower index on a tie), then x -= out_w cb[code] + out_b."),
     SCHEMA("frame_mix_store", pFrameMix, oFrameMix,
            "a frame's conditioning row (softmax-weighted planes times scale) into its lane."),
+    SCHEMA("vq_euclidean", pVqEuclidean, oVqEuclidean,
+           "nearest Euclidean centroid, codes written and centroid subtracted from x."),
+    SCHEMA("elu", pGenMn, oGenUnary, "y = x >= 0 ? x : expm1(x), alpha 1."),
     SCHEMA("end_status", pEndStatus, oEndStatus,
            "status[lane[i]] = ids[rep i] == end ? -1 : ids[rep i]."),
     SCHEMA("ras_pick", pRasPick, oRasPick,
@@ -5891,6 +5898,9 @@ static const RadTunable tRmsQ8[] = {
  * power-of-two padding. */
 static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
+static const RadConstraint cEncoderNorm[] = { C_IN("dtype", "f32"), C_GE("n", 1), C_LE("n", 4096) };
+static const RadConstraint cEncoderAttn[] = { C_IN("dtype", "f32"), C_EQ("head_dim", 64),
+    C_EQ("gqa", 1), C_EQ("causal", 1), C_GE("M", 1), C_LE("M", 512) };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
 static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
 /* Opaque byte rows, four at a time: the vectorised copy's alignment, stated so the selector
@@ -6502,7 +6512,27 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGemmBiasF32), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_f32_nt_bias, nullptr, nullptr, nullptr,
-  r4d_shape_gemm_nt_bias },
+   r4d_shape_gemm_nt_bias },
+{ "gemm_f32_nt", "gemm_nt", "gemm",
+  "unbiased f32 GEMM on the shared FMA tile", "pitched A and Y, contiguous W", "f32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cF32Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_f32_nt, nullptr, nullptr, nullptr, r4d_shape_gemm_nt },
+{ "layernorm_f32", "layernorm", "norm",
+  "two-pass f32 layer norm", "n <= 4096, pitched rows", "f32 rows, gain and bias",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cEncoderNorm), NOTUNE,
+  nullptr, nullptr, r4d_rad_encoder_layernorm, nullptr, nullptr, nullptr, r4d_shape_layernorm },
+{ "gelu_f32", "gelu", "elem",
+  "exact erf GELU", "pitched rows", "f32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cF32Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_encoder_gelu, nullptr, nullptr, nullptr, r4d_shape_unary },
+{ "attn_dense_h64_f32", "attn_dense", "attn",
+  "f32 causal encoder attention without a global score plane", "M <= 512, head_dim 64, gqa 1", "f32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cEncoderAttn), NOTUNE,
+  nullptr, nullptr, r4d_rad_encoder_attn },
 
 { "add_bf16", "add", "elem",
   "elementwise sum, with the one row-broadcast form; `div` divides the rounded sum",
@@ -10619,7 +10649,17 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "bf16 or f32 rows and weights, f32 arithmetic, the row rounded once",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cVqEncode), NOTUNE,
-  nullptr, nullptr, r4d_rad_vq_encode },
+   nullptr, nullptr, r4d_rad_vq_encode },
+{ "vq_euclidean_f32", "vq_euclidean", "elem",
+  "nearest Euclidean centroid", "one workgroup a row", "f32 rows and centroids, i32 codes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cF32Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_vq_euclidean, nullptr, nullptr, nullptr, r4d_shape_vq_euclidean },
+{ "elu_f32", "elu", "elem",
+  "ELU, alpha 1", "row pitches honoured", "f32 rows",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cF32Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_elu, nullptr, nullptr, nullptr, r4d_shape_unary },
 
 { "frame_mix_store_bf16", "frame_mix_store", "elem",
   "a frame's conditioning row into its lane", "a workgroup a lane, L <= 16",

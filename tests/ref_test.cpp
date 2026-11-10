@@ -1290,7 +1290,7 @@ TEST(op_vocabulary) {
         "chan_split", "interleave2", "iota", "cu_repeat", "int_affine", "frame_store",
         /* Fish Audio drama-3's (arch/fishomni): the repetition-aware choice between two draws,
          * and its codec encoder's residual quantiser step. */
-        "ras_pick", "vq_encode",
+        "ras_pick", "vq_encode", "vq_euclidean", "elu",
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
@@ -8724,6 +8724,45 @@ TEST(vq_encode_takes_the_nearest_code_by_cosine_and_leaves_the_residual) {
     CHECK_EQ(run("vq_encode", b), RAD_E_SHAPE);
 }
 
+TEST(breeze_euclidean_quantisation_preserves_distance_and_tie_order) {
+    T x(RAD_F32, {3, 2}); x.f({4, 0, 2, 0, 0, 3});
+    T cb(RAD_F32, {3, 2}); cb.f({1, 0, 3, 0, 0, 2});
+    T codes(RAD_I32, {3});
+    A a; a.t(x).t(cb).t(codes).i("M", 3).i("n", 2).i("bins", 3).s("dtype", "f32");
+    CHECK_OK(run("vq_euclidean", a));
+    /* Cosine would choose 0 for [4, 0]; Euclidean must choose the longer centroid 1.
+     * [2, 0] is exactly equidistant from 0 and 1 and chooses the lower index. */
+    CHECK_EQ(codes.iat(0), 1); CHECK_EQ(codes.iat(1), 0); CHECK_EQ(codes.iat(2), 2);
+    CHECK_EQ(x.at(0), 1.0f); CHECK_EQ(x.at(1), 0.0f);
+    CHECK_EQ(x.at(2), 1.0f); CHECK_EQ(x.at(3), 0.0f);
+    CHECK_EQ(x.at(4), 0.0f); CHECK_EQ(x.at(5), 1.0f);
+    CHECK_OK(run("vq_euclidean", a));  /* next residual step, not the original vector */
+    CHECK_EQ(codes.iat(0), 0); CHECK_EQ(codes.iat(1), 0); CHECK_EQ(codes.iat(2), 2);
+    A bad; bad.t(x).t(cb).t(codes).i("M", 3).i("n", 2).i("bins", 4).s("dtype", "f32");
+    CHECK_EQ(run("vq_euclidean", bad), RAD_E_SHAPE);
+}
+
+TEST(breeze_elu_has_unit_alpha_and_works_in_place) {
+    T x(RAD_F32, {4, 1}); x.f({-1, 0, 2, -100});
+    A a; a.t(x).t(x).i("M", 4).i("n", 1).s("dtype", "f32");
+    CHECK_OK(run("elu", a));
+    CHECK(std::abs(x.at(0) - (-0.6321205588f)) < 1e-7f);
+    CHECK_EQ(x.at(1), 0.0f); CHECK_EQ(x.at(2), 2.0f); CHECK_EQ(x.at(3), -1.0f);
+}
+
+TEST(breeze_downsample_replication_is_a_prefix_and_crop) {
+    /* Original [1, 2, 3, 4], replicate left pad of 2 -> [1, 1, 1, 2, 3, 4].
+     * An ordinary causal conv on the prefixed input gives one extra leading row. */
+    T x(RAD_F32, {6, 1}); x.f({1, 1, 1, 2, 3, 4});
+    T w(RAD_F32, {1, 1, 4}); w.f({1, 10, 100, 1000});
+    T cu(RAD_I32, {2}); cu.n({0, 6});
+    T y(RAD_F32, {3, 1});
+    A a; a.t(x).t(w).t(cu).tnull().t(y).i("M", 6).i("cin", 1).i("cout", 1).i("k", 4)
+          .i("dil", 1).i("causal", 1).i("stride", 2).s("dtype", "f32");
+    CHECK_OK(run("conv1d", a));
+    CHECK_EQ(y.at(1), 2111.0f); CHECK_EQ(y.at(2), 4321.0f);
+}
+
 /* snake_aa's paddings, with the activation the identity (alpha 0: sin(0 u) = 0). Ratio 2, filters
  * of 4: P = 1. Sequence [10, 20, 40] pads to [10, 10, 20, 40, 40]; the transposed f_up [1, 2, 3, 4]
  * gives [10, 20, 40, 60, 50, 80, 100, 160, 160, 240, 120, 160], doubled and cropped by 3 a side:
@@ -10610,6 +10649,8 @@ std::vector<Geo> geometries() {
         G("ras_pick", "M", 2, a.i("M", R).i("win", 4).i("lo", 1).i("hi", 9).i("rep", 1)),
         G("vq_encode", "M", 3, a.i("M", R).i("n", 16).i("dim", 4).i("bins", 24)
                                 .s("dtype", "f32")),
+        G("vq_euclidean", "M", 3, a.i("M", R).i("n", 16).i("bins", 24).s("dtype", "f32")),
+        G("elu", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("resample_nearest", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("fourier_embed", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("win_input", "M", 8, a.i("M", R).i("n_lat", 4).i("n_zero", 2).i("n_cond", 3)

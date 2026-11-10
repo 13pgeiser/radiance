@@ -3265,12 +3265,40 @@ curl -s http://localhost:8000/v1/audio/speech -H 'Content-Type: application/json
   minutes; the model ends the speech at the end of the text. The prompt holds at most 512 tokens.
 - **`seed`**, **`response_format`**, **`speed`** and **`voice`** are read as for music below
   (`voice` is ignored here too: the instructions say who speaks); `num_inference_steps` is refused
-  (the model has no denoiser). Cloning a voice from a recording is not served.
+  (the model has no denoiser).
+
+**Voice cloning:** supply `references: [{"audio": "...", "text": "..."}]`, with one clean recording
+and its exact transcript. `audio` is a base64-encoded audio file or a base64 data URL, not a server
+path or remote URL. The server decodes/resamples it to 24 kHz mono. The recording may hold at most
+10 seconds, including zero-padding to whole 1920-sample frames. Its transcript, audio frames and
+new speech together must fit the 512-row prompt. Obtain the speaker's consent and rights to the
+recording before cloning.
+
+```sh
+python3 - <<'PY' > clone.json
+import base64, json
+with open("reference.wav", "rb") as f:
+    audio = base64.b64encode(f.read()).decode("ascii")
+print(json.dumps({"input": "Here is a new sentence in the reference voice.",
+                  "references": [{"audio": audio, "text": "The exact words in reference.wav."}],
+                  "guidance_scale": 1, "response_format": "wav", "seed": 42}))
+PY
+curl --fail-with-body http://localhost:8000/v1/audio/speech \
+    -H 'Content-Type: application/json' --data-binary @clone.json -o clone.wav
+```
+
+Cloning uses Breeze's `ref_clone_tata` continuation template. Omit `instructions` and use
+`guidance_scale: 1` (the default); reference-guided voice direction and dual guidance are not
+served. WAV, PCM, HTTP streaming and the speech WebSocket use the same reference encoder.
+**Reconvert older Breeze `.rad` files with the updated recipe:** older conversions omitted the
+audio encoder's weights. The new encoder and its Euclidean codebooks stay in f32; no Python model
+runtime or external encoder service is needed for requests.
 
 Speech is played four frames (0.32 s) at a time as it is made, so the streamed forms below carry it
 as it is spoken. On one R9700 a sentence is made at 0.6 of the time it plays (5.1 s of speech in
 3.1 s), and a stream's first audio comes 0.21 s after the request; four speak at once at about the
-speed they play (43 s of speech in 12.1 s). Breeze-TTS-2 is licensed for research and
+speed they play (43 s of speech in 12.1 s). These measurements are for reference-free speech;
+cloning adds reference-encoding work before the first frame. Breeze-TTS-2 is licensed for research and
 non-commercial use only, and BreezeBlue counts hosting it as an API as commercial.
 
 #### Speech: drama-3

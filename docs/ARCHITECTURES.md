@@ -2219,6 +2219,33 @@ plays a lane's newest frames, four at most, as soon as they are made. It is serv
 `/v1/audio/speech` and `/v1/audio/speech/stream` ([GUIDE §5.15](GUIDE.md)), bf16 on one card. The
 checkpoint is the release directory; its codec, in `audio_tokenizer/`, is read with it.
 
+Voice cloning uses the same `/v1/audio/speech` `references` array as drama-3, limited to one
+recording of at most ten seconds, with its exact transcript and guidance 1 (no `instructions`).
+`arch/breeze/reference.h` declares the tokenizer's encoder in f32: SEANet's causal convolutions
+(ELU, residual bottlenecks, strides 4/5/6/8), eight Mimi transformer layers at 25 Hz (LayerNorm,
+8 heads of 64, causal window 250, GELU feed-forward, learned residual scales), a replicate-padded
+stride-2 convolution, then independent semantic/acoustic input projections and 1+15 Euclidean
+residual quantisation steps. Centroids are EMA sums divided by usage; ties choose the lower code.
+These are the encoder's codebooks, not the decoder's dequantisation tables, and not drama-3's
+cosine quantiser. The encoder weights are included by the updated conversion recipe.
+Its f32 GEMM, LayerNorm, GELU, causal attention and full-head 64-dimensional NeoX rotary have
+device paths too; reference encoding does not depend on host-reference fallbacks. The f32 causal
+strided convolution uses the same FMA tile as the vocoder's f32 convolution.
+
+The clone prompt is `<bos>[S0]transcript`, the reference frames, an audio EOS frame (sixteen
+codebook EOS indices, all zero), then `<bos>[S0]input`. Each text segment is independently encoded
+bidirectionally at position zero. Audio rows are the f32 sum of sixteen backbone codebook
+embeddings rounded once to bf16; they never pass through the text encoder. The backbone attends
+causally over the assembled prompt. At guidance 1 both branches repeat the conditional prompt,
+including its reference-frame map; no reference context is carried into another request.
+
+Native cloning verification (2026-11-10, one R9700): a generated 3.44-second reference and its
+exact transcript produced a 2.08-second WAV in 1.37 seconds. WAV, live PCM and SSE completed with
+HTTP 200; the same seed reproduced the WAV byte for byte, and removing the reference changed
+the output. Fourteen device checks cover the encoder primitives, including Euclidean/tie
+behaviour, pitched guards, f32 causal strided convolutions and attention against a double
+softmax oracle. These checks do not constitute a speaker-similarity benchmark.
+
 ```
 text      T5Gemma 2's text encoder in Gemma 3 1B's shape: 26 layers of 1152, 4 query heads over one
           KV head of 256 (q/k RMS-normed, scale 1/16), sandwich RMS norms with a (1 + w) gain,

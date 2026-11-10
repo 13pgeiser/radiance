@@ -628,6 +628,13 @@ extern "C" int r4d_shape_unary(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_vq_euclidean(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), bins = pi(p, n_p, "bins");
+    if (M <= 0 || n <= 0 || bins <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {opd(RAD_F32, M, n), opd(RAD_F32, bins, n), opd(RAD_I32, 1, M)};
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_silu_mul(const RadParam* p, int n_p, int operand,
                                   RadOpdDesc* out) {
 

@@ -3933,6 +3933,25 @@ int ref_resample_nearest_shape(const RadParam* p, int n_p, int operand, RadOpdDe
     return o.finish("resample_nearest", operand, out);
 }
 
+int ref_elu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), {M, n});
+    o.t(act_dt(p, n_p), {M, n});
+    return o.finish("elu", operand, out);
+}
+
+int ref_vq_euclidean_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bins = gi(p, n_p, "bins", 0);
+    if (M <= 0 || n <= 0 || bins <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), {M, n});
+    o.t(act_dt(p, n_p), {bins, n});
+    o.t_idx({M}, bins, -1, 0);
+    return o.finish("vq_euclidean", operand, out);
+}
+
 int ref_fourier_embed_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     if (M <= 0 || n <= 0 || (n & 1)) return RAD_E_UNSUPPORTED;

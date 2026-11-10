@@ -1095,6 +1095,8 @@ static const RadParamSpec pVqEncode[] = { P_INT("M"), P_INT("n"), P_INT("dim"), 
                                           P_STR("dtype") };
 static const RadOperandSpec oVqEncode[] = { INOUT("x"), WGT("in_w"), WGT("in_b"), WGT("cb"),
                                             WGT("out_w"), WGT("out_b"), OUT("codes") };
+static const RadParamSpec pVqEuclidean[] = { P_INT("M"), P_INT("n"), P_INT("bins"), P_STR("dtype") };
+static const RadOperandSpec oVqEuclidean[] = { INOUT("x"), WGT("cb"), OUT("codes") };
 static const RadParamSpec pFrameMix[] = { P_INT("M"), P_INT("n_embd"), P_INT("L"), P_INT("stride"),
                                           P_INTO("rep"), P_STR("dtype") };
 static const RadOperandSpec oFrameMix[] = { OPD("hid"), WGT("logits"), WGT("scale"), OPD("lane"),
@@ -2112,8 +2114,8 @@ static const RadOpSchema kSchemas[] = {
   "a 1-D convolution over the sequences `cu_seqlens` bounds, channels innermost: x [rows, cin], "
   "y [rows, cout], PyTorch's [cout, cin, k] weight and an optional bias, dilation `dil` and padding "
   "dil (k - 1) / 2 a side (k odd), or dil (k - 1) on the left with `causal` 1, zeros outside each "
-  "sequence; `res` added after the bias, then `act` none, tanh or clamp (to [-1, 1]). bf16 only "
-  "with `stride` > 1: one sequence [0, rows of x], an explicit `pad` and any k, output row m "
+   "sequence; `res` added after the bias, then `act` none, tanh or clamp (to [-1, 1]). With "
+   "`stride` > 1 and an explicit `pad` (bf16 only): one sequence [0, rows of x], any k, output row m "
   "reading x[m * stride + tap * dil - pad] — PyTorch's zero-padded strided conv exactly." },
 { "conv_t1d", ARR(pConvT1d), ARR(oConvT1d),
   "a transposed 1-D convolution of kernel `k` >= stride (2 stride by default), padding `pad` "
@@ -2142,7 +2144,10 @@ static const RadOpSchema kSchemas[] = {
 { "vq_encode", ARR(pVqEncode), ARR(oVqEncode),
   "one residual vector quantiser step: e = in_w x + in_b, the code the row of cb of greatest "
   "cosine with e (the lower index on a tie), then x -= out_w cb[code] + out_b; f32, x rounded "
-  "once." },
+   "once." },
+{ "vq_euclidean", ARR(pVqEuclidean), ARR(oVqEuclidean),
+  "nearest Euclidean centroid (lower index on ties), codes written and centroid subtracted from x." },
+{ "elu", ARR(pMnD), ARR(oUnary), "y = x >= 0 ? x : expm1(x), alpha 1." },
 { "frame_mix_store", ARR(pFrameMix), ARR(oFrameMix),
   "a frame's conditioning row: the softmax(logits)-weighted sum of hid's L planes times scale, "
   "stored at dst[lane * stride + frame - 1] for frame >= 1 and status[lane] >= 0." },
@@ -2843,7 +2848,10 @@ SIMPLE("ref_cfg_topk_sample", "cfg_topk_sample", "sample", "a guided top-k pick 
 SIMPLE("ref_rvq_embed", "rvq_embed", "elem", "a frame's embedding from its residual codes",
        DT_FLOAT, ref_rvq_embed),
 SIMPLE("ref_vq_encode", "vq_encode", "elem",
-       "a residual quantiser's step: the nearest code by cosine", DT_FLOAT, ref_vq_encode),
+        "a residual quantiser's step: the nearest code by cosine", DT_FLOAT, ref_vq_encode),
+SIMPLE("ref_vq_euclidean", "vq_euclidean", "elem", "Euclidean residual quantiser", DT_FLOAT,
+       ref_vq_euclidean),
+SIMPLE("ref_elu", "elu", "elem", "ELU, alpha 1", DT_FLOAT, ref_elu),
 SIMPLE("ref_frame_mix_store", "frame_mix_store", "elem", "a frame's conditioning row into its lane",
        DT_FLOAT, ref_frame_mix_store),
 SIMPLE("ref_end_status", "end_status", "elem", "a frame's status from its first pick", DT_ANY,

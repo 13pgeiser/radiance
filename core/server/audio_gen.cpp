@@ -257,6 +257,12 @@ int Server::speech_request(const json& body, const std::string& text,
     if (!refs.empty() && !inst.empty())
         return fail(err_unsupported("instructions", "a request with references takes no "
                                                     "instructions; the clips set the voice"));
+    /* A model whose negative template omits the reference has not declared reference CFG.
+     * In particular Breeze's ref_clone_tata is an unguided continuation, not voice design. */
+    if (!refs.empty() && info.branches != 1 && r->cfg > 1.0f &&
+        info.neg_tmpl.find("{references}") == std::string::npos)
+        return fail(err_unsupported("guidance_scale", "voice cloning requires guidance_scale 1; "
+                                                     "this model has no guided reference template"));
 
     /* ---- the prompt */
     std::string i2, t2, why;

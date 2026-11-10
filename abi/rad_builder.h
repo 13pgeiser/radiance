@@ -1259,7 +1259,10 @@ typedef struct RadAudioGenDecl {
      * prepare() has limited to those a caller may write), and so is the text after it. A clip is
      * mono f32 in [-1, 1] at `ref_rate`, right-padded with zeros to a whole number of `ref_hop`
      * samples, each `ref_hop` samples one frame; a request's clips hold at most `ref_max_samples`
-     * samples together. NULL `tmpl_ref`: references are refused. */
+     * samples together. With two branches, references require default_cfg 1 and a plain
+     * neg_tmpl: guidance 1 repeats the conditional prompt and frame map in both branches.
+     * Reference CFG and reference-guided instructions are not served. NULL `tmpl_ref`:
+     * references are refused. */
     const char* tmpl_ref;
     const char* ref_item;
     int64_t     ref_rate;

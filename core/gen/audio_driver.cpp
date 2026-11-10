@@ -293,6 +293,8 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
     /* References: the clips the declaration allows, each a whole number of frames, and a frame
      * for every row that names one. */
     if (!r->ref_cu.empty() || !r->ref_frame.empty() || !r->ref_audio.empty()) {
+        if (nb_ == 2 && r->cfg != 0.0f && r->cfg != 1.0f)
+            return no("voice cloning requires guidance_scale 1; reference CFG is not served");
         const int64_t n_ref = (int64_t)r->ref_cu.size() - 1, hop = d.ref_hop;
         bool ok = d.ref_max > 0 && n_ref >= 1 && n_ref <= d.ref_max && r->ref_cu[0] == 0 &&
                   r->ref_cu.back() == (int64_t)r->ref_audio.size() &&
@@ -701,12 +703,21 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
     if (n_ref > 0) {
         std::memcpy(hptr<float>(R_RAUD), q.ref_audio.data(), q.ref_audio.size() * 4);
         std::memcpy(hptr<int32_t>(R_RCU), q.ref_cu.data(), q.ref_cu.size() * 4);
-        std::memcpy(hptr<int32_t>(R_RFRM), q.ref_frame.data() + p0, (size_t)cb[0] * 4);
         reg_[R_RAUD].used = (int64_t)q.ref_audio.size() * 4;
         reg_[R_RCU].used = (int64_t)q.ref_cu.size() * 4;
-        reg_[R_RFRM].used = cb[0] * 4;
         h_rcu_ = q.ref_cu;
         h_rfrm_.assign(q.ref_frame.begin() + p0, q.ref_frame.begin() + p0 + cb[0]);
+        /* At guidance 1 the driver runs the conditional prompt in both branches. Its audio
+         * rows must be duplicated too, not silently turned into text in the second branch. */
+        if (nb_ > 1) {
+            if (j.cfg == 1.0f)
+                h_rfrm_.insert(h_rfrm_.end(), q.ref_frame.begin() + p0,
+                               q.ref_frame.begin() + p0 + cb[1]);
+            else
+                h_rfrm_.resize((size_t)rows, -1);
+        }
+        std::memcpy(hptr<int32_t>(R_RFRM), h_rfrm_.data(), h_rfrm_.size() * 4);
+        reg_[R_RFRM].used = (int64_t)h_rfrm_.size() * 4;
     }
     if (upload() < 0) return nullptr;
     base_batches(rows, nb_, (int32_t)cmax, (int32_t)(p0 + cmax), step, true, pitch);

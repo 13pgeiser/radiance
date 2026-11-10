@@ -1456,6 +1456,8 @@ libref function says which (`libref/ref_audio.cpp`).
 | `cfg_topk_sample` | `M`(range) `n_vocab` `k` `rep` `cond_k`/opt `cfg`:f64 `temp`:f64/opt `stream` `dtype` `sup_lo`/opt `sup_hi`/opt `penalty`:f64/opt `top_p`:f64/opt | `logits`, `seed`, `frame` → `ids`; `cfg`?, `lane`?, `hist`:inout? |
 | `rvq_embed` | `M`(range) `n_embd` `n_codes` `vocab` `off0` `scale`:f64 `dtype` `round`/opt `clamp`/opt | `codes`, `t0`w, `t1`w → `y` |
 | `vq_encode` | `M`(range) `n` `dim` `bins` `dtype` | `x`:inout, `in_w`w, `in_b`w, `cb`w, `out_w`w, `out_b`w → `codes` |
+| `vq_euclidean` | `M`(range) `n` `bins` `dtype` | `x`:inout, `cb`w → `codes` |
+| `elu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `frame_mix_store` | `M`(range) `n_embd` `L` `stride` `rep`/opt `dtype` | `hid`, `logits`w, `scale`w, `lane`, `frame`, `status`, `dst`:inout |
 | `end_status` | `M`(range) `end` `rep` | `ids`, `lane`, `status`:inout |
 | `ras_pick` | `M`(range) `win` `lo` `hi` `rep`/opt `clear`/opt | `first`, `alt`, `lane`, `hist`:inout → `ids` |
@@ -1511,6 +1513,20 @@ conditional first, then the unconditional) are consecutive rows, `rep` of them a
   `x -= out_w cb[code] + out_b` (`out_w` `[n, dim]`, the raw codebook row), rounded once into `x`.
   f32 arithmetic. A chain of these over a codec's codebooks, each quantising what the last left, is
   its residual quantiser.
+- `vq_euclidean`: Mimi's RVQ step (Breeze's reference encoder), after the enclosing split
+  quantiser's input projection. For each row of `x` `[rows, n]`, choose the nearest row of `cb`
+  `[bins, n]` by squared Euclidean distance in f32, ties to the lower index; write that index to
+  `codes` i32 at its own stride, and subtract the chosen centroid from `x`. No normalisation and
+  no per-codebook projections; the semantic and acoustic residual chains are independent. The
+  device kernel supports f32, one workgroup a row, `n <= 4096`, `bins <= 65536`.
+- `elu`: `y = x >= 0 ? x : expm1(x)`, alpha 1, at each operand's row pitch. In-place use is valid.
+  The device kernel supports f32 (Breeze's reference encoder).
+
+The reference encoder also uses f32 device forms of ordinary `gemm_nt`, `layernorm` (up to 4096
+channels), exact-erf `gelu` and `attn_dense` (causal, head dimension 64, GQA 1, at most 512 rows).
+The existing `rope` entry dispatches f32 inputs to the full-head 64-dimensional NeoX form with
+one-component positions and no YaRN or Llama-3 scaling. Causal strided `conv1d` supports f32 as
+well as bf16; the explicit symmetric `pad` form remains bf16-only.
 - `frame_store`: `dst[(lane n_codes + k) stride + frame - skip] = codes[k, rep i]` for every `k`,
   when `frame >= skip` and `status[lane] >= 0`: a frame's codes into its lane's history, each
   codebook a row over the lane's frames, so a run of a lane's frames is a block of `n_codes`
