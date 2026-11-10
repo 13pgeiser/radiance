@@ -646,15 +646,15 @@ inline void Dspine::context(RadCtx* c, const RadBatch* batch) const {
     if (T <= 0) return;
     RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
     RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
-                brows(w.c, T));
+                brows(w.c, T), RAD_NONE, w_fc.bref());
     RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
     RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
         RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T));
+                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
         RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T));
+                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
         RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
                     brows(w.ck, T * g.n_head_kv), RAD_W(w_kn[i]),
                     brows(w.ck, T * g.n_head_kv));
@@ -692,11 +692,11 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
         /* ---- attention, causal over the block and the context */
         issue_norm(op_anorm[i], i != 0, w_anorm[i], T);
         RAD_ISSUE_N(c, op_qp[i], T, brows(w.h.q, T), brows(w.h.s, T),
-                    RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T));
+                    RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
         RAD_ISSUE_N(c, op_kp[i], T, brows(w.h.q, T), brows(w.h.s, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T));
+                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
         RAD_ISSUE_N(c, op_vp[i], T, brows(w.h.q, T), brows(w.h.s, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T));
+                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
         RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
         RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv, brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
         RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
@@ -712,7 +712,7 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1));
         RAD_ISSUE_N(c, op_qat, T, brows(w.attn.x, T), brows(w.attn.q, T), brows(w.attn.s, T));
         RAD_ISSUE_N(c, op_op[i], T, brows(w.attn.q, T), brows(w.attn.s, T),
-                    RAD_W(w_o[i].w), RAD_W(w_o[i].s), brows(w.h.x, T));
+                    RAD_W(w_o[i].w), RAD_W(w_o[i].s), brows(w.h.x, T), RAD_NONE, w_o[i].bref());
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
 
         /* ---- the feed-forward, behind the same fused norm-add-quantise */
@@ -723,12 +723,12 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
                         brows(w.ffn.q, T), brows(w.ffn.s, T));
         } else {
             RAD_ISSUE_N(c, op_gu[i], T, brows(w.h.q, T), brows(w.h.s, T),
-                        RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T));
+                        RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
             RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn.x, T));
             RAD_ISSUE_N(c, op_qff, T, brows(w.ffn.x, T), brows(w.ffn.q, T), brows(w.ffn.s, T));
         }
         RAD_ISSUE_N(c, op_dn[i], T, brows(w.ffn.q, T), brows(w.ffn.s, T),
-                    RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h.x, T));
+                    RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h.x, T), RAD_NONE, w_dn[i].bref());
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
 
         /* ---- the bridge, over the stream this layer just wrote. The fold that put the feed-forward
