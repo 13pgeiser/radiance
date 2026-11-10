@@ -631,7 +631,15 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                           RAD_STR("dtype", "f32")),
                                RAD_NOWEIGHTS),
                         {w.rms}, {w.sel_r});
-    /* The candidate set is the target's head over the raw rows, bf16, f32 accumulate. */
+    /* The rescore's own predicate, spelled once, needs the planes the plugin sized; see `rerank`
+     * below, where the sharded-head test joins it. `rerank_pre` is the same question asked before
+     * the coarse GEMM, which the rescore makes redundant. */
+    const bool rerank_pre = w_lm && cfg.top_k <= kRerankR && kRerankR % cfg.top_k == 0;
+    /* The candidate set is the target's head over the raw rows, bf16, f32 accumulate. Declared only
+     * without the rescore: `logit_rerank` scores sel_h against the head's rows itself (its own dot
+     * product in libref/ref_moe.cpp), so with the rescore on this GEMM would feed nothing, and over
+     * an fp8 head it resolves no device row and drags the walk to the host with it. */
+    if (!rerank_pre)
     op_logits = rw(b, RAD_OP(b, "gemm_nt",
                              RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
                                         RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -657,6 +665,9 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                 (unsigned)ut, (unsigned)w.rpairs);
         return RAD_E_INVAL;
     }
+    /* Without the rescore the coarse top-K is the candidate set; with it, `logit_rerank` below
+     * proposes and sorts its own from the raw rows, so `dlog` has no reader. */
+    if (!rerank)
     op_topk = rw(b, RAD_OP(b, "row_topk",
                            RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
                                       RAD_INT("R", top_w), RAD_STR("dtype", g.dtype)),
@@ -819,12 +830,14 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
                 brows(w.sel_q, S));
     RAD_ISSUE_N(c, op_gather_r, S, RAD_B(w.rms), praw(batch->out_ids, RAD_I32, S),
                 brows(w.sel_r, S));
-    RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
+    if (op_logits)
+        RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
     /* Rescored, the coarse top-K lands in the wide planes and the merge puts the walk's own
      * top_k-wide set back where it always was. */
     const rad_buf ct = op_rerank ? w.rcand  : w.cand;
     const rad_buf ut = op_rerank ? w.runary : w.unary;
-    RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(ct, S), brows(ut, S));
+    if (op_topk)
+        RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(ct, S), brows(ut, S));
     if (op_rerank) {
         RAD_ISSUE_N(c, op_rerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.rcand, S),
                     brows(w.rcand, S), brows(w.runary, S), brows(w.rpairs, S));
