@@ -1274,6 +1274,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         const char* pre = "model.language_model.layers";
         if (lay.full) {
+            /* The gate and the fp8 quantiser are one op over each (token, head) row of head_dim
+             * (rad_block_attn_gated_fp8.h). Where no loaded library declares it the block falls
+             * back to `sigmoid` + `mul` + `quant_act_fp8`, and that chain's scale plane is one f32
+             * a whole 128-column group of `q_dim`: a head narrower than a group carries neither,
+             * so the block would declare nothing and issue a handle declare never returned. Name
+             * the missing op here instead. */
+            const char* gate_q = m.a_attn.q8_rot ? "gate_had_quant_i8g" : "gate_quant_fp8";
+            if (g.head_dim % RAD_FP8_BLOCK != 0 && !rad_op_declared(b, gate_q)) {
+                fprintf(stderr, "radiance: qwen35: a gated attention layer ends in %s over rows of "
+                                "head_dim %lld, no loaded kernel library declares it, and the "
+                                "unfused sigmoid + mul + quant_act_fp8 chain quantises q_dim in "
+                                "groups of %d, so head_dim must be a multiple of %d\n",
+                        gate_q, (long long)g.head_dim, RAD_FP8_BLOCK, RAD_FP8_BLOCK);
+                return RAD_E_UNSUPPORTED;
+            }
             AttnGatedFP8::Src as{};
             as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",     pre, (long long)l);
             as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight",    pre, (long long)l);
