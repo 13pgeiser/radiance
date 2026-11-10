@@ -22,9 +22,11 @@
 // step apart.
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include <cstdint>
 #include "r4d_gdn_args.h"
 #include "r4d_dflash_conv_body.h"   // r4d_bf2f, r4d_f2bf, r4d_u16, R4dV8
 #include "r4d_common.h"             // r4d_wave_sum
+#include "r4d_fp8_wmma.h"           // r4d_fp8::e4m3, r4d_fp8::bscale (the walk's fp8 head)
 #define DSP_THREADS 256
 #define DSP_WAVE    32
 #define DSP_WAVES   (DSP_THREADS / DSP_WAVE)
@@ -54,6 +56,15 @@ __device__ __forceinline__ void dsp_st8(r4d_u16* p, const float* f) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) u.h[j] = r4d_f2bf(f[j]);
     *(r4d_u32x4*)p = u.v;
+}
+
+/* Eight E4M3 codes, two 4-byte loads, widened the way the fp8 GEMMs widen them. */
+__device__ __forceinline__ void dsp_ld8c(const uint8_t* p, float* f) {
+    const uint32_t q0 = *(const uint32_t*)p, q1 = *(const uint32_t*)(p + 4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) f[j] = r4d_fp8::e4m3((q0 >> (8 * j)) & 0xFFu);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) f[4 + j] = r4d_fp8::e4m3((q1 >> (8 * j)) & 0xFFu);
 }
 
 /* ------------------------------------------------------------------------ row_rms
@@ -197,7 +208,10 @@ __global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_write_kernel(
  * rms  [rows]            f32   row_rms of the same rows
  * cand [rows, cand_ld]   i32   row_topk's candidate ids, decreasing probability
  * anc  [M * anchor_stride] i32 the block's anchor a sequence, the first step's predecessor
- * head [n_vocab, H]      bf16  the target's lm_head
+ * head [n_vocab, H]      bf16  the target's lm_head, or null when FP8
+ * hc   [n_vocab, H]      E4M3  its codes, when FP8
+ * hsc  [ceil(V/128)][ceil(H/128)] bf16, hsc_ld a row: the checkpoint's `weight_scale_inv` plane,
+ *                                one scale per 128x128 block, when FP8
  * nwt  [H]               f32   the drafter's own final norm
  * tg   [n_vocab, rank]   bf16  the write matrix's columns, one a candidate
  * tsv  [n_vocab, 2*rank] bf16  the folded gate half then the value half, one a predecessor
@@ -212,13 +226,19 @@ __global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_write_kernel(
  * An id outside the vocabulary (another rank's id, a padding row's anchor) can never win, so its
  * candidate scores -inf and a predecessor contributes nothing -- ref_dspine_walk skips it outright.
  * sa is hidden . nweight, the candidate-independent half of the base term, so the head's rows are
- * read once a candidate rather than the row's product recomputed K times. */
+ * read once a candidate rather than the row's product recomputed K times.
+ *
+ * FP8 says which head this instantiation reads. It is a template argument rather than a flag so the
+ * choice leaves the loops entirely: each instantiation holds one head read, and the bf16 one is the
+ * bytes it always was. */
+template <bool FP8>
 __global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_walk_kernel(
     const r4d_u16* __restrict__ hid, const r4d_u16* __restrict__ pk, const float* __restrict__ rms,
     const int* __restrict__ cand, const int* __restrict__ anc, const r4d_u16* __restrict__ head,
+    const uint8_t* __restrict__ hc, const uint16_t* __restrict__ hsc,
     const float* __restrict__ nwt, const r4d_u16* __restrict__ tg, const r4d_u16* __restrict__ tsv,
     const float* __restrict__ bias, int* __restrict__ out, int steps, int K, int rank, int H, int V,
-    int cand_ld, int hid_ld, int pk_ld, int out_ld, int anchor_stride) {
+    int cand_ld, int hid_ld, int pk_ld, int out_ld, int anchor_stride, int hsc_ld) {
     const int s = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & (DSP_WAVE - 1);
@@ -265,14 +285,31 @@ __global__ __launch_bounds__(DSP_THREADS) void r4d_dspine_walk_kernel(
             const int c = wave + i * DSP_WAVES;
             if (c < K) {
                 const bool ok = cid[i] >= 0 && cid[i] < V;
-                const r4d_u16* __restrict__ frow = head + (int64_t)(ok ? cid[i] : 0) * H;
                 const r4d_u16* __restrict__ grow = tg + (int64_t)(ok ? cid[i] : 0) * rank;
                 float base = 0.0f, form = 0.0f;
-                for (int h = lane * 8; h < H; h += DSP_WAVE * 8) {
-                    float f[8];
-                    dsp_ld8(frow + h, f);
+                /* The head, read one way or the other. A lane's eight columns always sit in one
+                 * 128-column scale block, so the coded path takes one bf16 scale an eight: the
+                 * plane is [ceil(V/128)][ceil(H/128)] with hsc_ld elements a row, as
+                 * r4d_gemm_fp8a8.hip indexes it, and the product code * scale is the decoded row. */
+                if (FP8) {
+                    const int64_t cid0 = ok ? cid[i] : 0;
+                    const uint8_t* __restrict__ frow = hc + cid0 * H;
+                    const uint16_t* __restrict__ srow = hsc + (cid0 >> 7) * hsc_ld;
+                    for (int h = lane * 8; h < H; h += DSP_WAVE * 8) {
+                        float f[8];
+                        dsp_ld8c(frow + h, f);
+                        const float s = r4d_fp8::bscale(srow[h >> 7]);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) base += sa[h + j] * f[j];
+                        for (int j = 0; j < 8; ++j) base += sa[h + j] * (f[j] * s);
+                    }
+                } else {
+                    const r4d_u16* __restrict__ frow = head + (int64_t)(ok ? cid[i] : 0) * H;
+                    for (int h = lane * 8; h < H; h += DSP_WAVE * 8) {
+                        float f[8];
+                        dsp_ld8(frow + h, f);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) base += sa[h + j] * f[j];
+                    }
                 }
                 for (int r = lane; r < rank; r += DSP_WAVE) form += sm[r] * r4d_bf2f(grow[r]);
                 base = r4d_wave_sum(ok ? base : 0.0f);
@@ -304,8 +341,8 @@ enum { RW_X = 0, RW_RMS };
 enum { RD_PRJ = 0, RD_CB, RD_ANC, RD_Y };
 enum { RG_PK = 0, RG_BIAS, RG_Y };
 enum { RWW_DL = 0, RWW_RMS, RWW_F, RWW_Y };
-enum { RK_HID = 0, RK_PK, RK_RMS, RK_CAND, RK_ANC, RK_HEAD, RK_NWT, RK_TG, RK_TSV, RK_BIAS,
-       RK_OUT };
+enum { RK_HID = 0, RK_PK, RK_RMS, RK_CAND, RK_ANC, RK_HEAD, RK_HSCALE, RK_NWT, RK_TG, RK_TSV,
+       RK_BIAS, RK_OUT };
 
 /* A rank-2 operand of one dtype read as (rows, width) with an explicit row pitch, the way
  * dflash_select reads its three planes at one row index. */
@@ -440,6 +477,7 @@ extern "C" int r4d_rad_dspine_walk(const RadArgs* a, RadStream s) {
     const RadTensor* cand = r4d_opt(a, RK_CAND);
     const RadTensor* anc  = r4d_opt(a, RK_ANC);
     const RadTensor* head = r4d_opt(a, RK_HEAD);
+    const RadTensor* hscale = r4d_opt(a, RK_HSCALE);
     const RadTensor* nwt  = r4d_opt(a, RK_NWT);
     const RadTensor* tg   = r4d_opt(a, RK_TG);
     const RadTensor* tsv  = r4d_opt(a, RK_TSV);
@@ -447,6 +485,12 @@ extern "C" int r4d_rad_dspine_walk(const RadArgs* a, RadStream s) {
     const RadTensor* out  = r4d_opt(a, RK_OUT);
     if (!hid || !pk || !rms || !cand || !anc || !head || !nwt || !tg || !tsv || !bias || !out)
         return R4D_NO(RAD_E_INVAL);
+    /* The head's dtype is what the two rows differ by, so it picks the instantiation: a bf16 head,
+     * or E4M3 codes with a bf16 scale plane beside them. A bf16 caller has no scale to pass and
+     * hands the head itself in that slot; this row never reads it. */
+    const bool coded = head->dtype == RAD_F8E4M3;
+    if (!coded && !hscale) return R4D_NO(RAD_E_INVAL);
+    if (coded && (!hscale || !hscale->data)) return R4D_NO(RAD_E_INVAL);
     /* M comes from the output plane (one row a sequence), not the parameter: RadArgs carries the
      * band's bound for M, as in dflash_select. */
     if (out->rank != 2) return R4D_NO(RAD_E_SHAPE);
@@ -471,7 +515,8 @@ extern "C" int r4d_rad_dspine_walk(const RadArgs* a, RadStream s) {
     /* The three vocabulary tables are read by global token id, so they must be whole and dense: a
      * row-sharded one would silently score another rank's rows. */
     R4D_DT(rms, RAD_F32);
-    R4D_DT(head, RAD_BF16);
+    if (coded) R4D_DT(head, RAD_F8E4M3);
+    else       R4D_DT(head, RAD_BF16);
     R4D_DT(nwt, RAD_F32);
     R4D_DT(tg, RAD_BF16);
     R4D_DT(tsv, RAD_BF16);
@@ -487,14 +532,30 @@ extern "C" int r4d_rad_dspine_walk(const RadArgs* a, RadStream s) {
     if (anc->dtype != RAD_I32 && anc->dtype != RAD_U32) return R4D_NO(RAD_E_DTYPE);
     if (astr < 1 || !r4d_contig(anc)) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(anc) < (M - 1) * astr + 1) return R4D_NO(RAD_E_SHAPE);
-    /* The head's rows and the draft rows are read eight bf16 a lane. */
+    /* The head's rows and the draft rows are read eight wide a lane: bf16 halves or E4M3 bytes. */
     if (!dsp_vec_ok(head, H) || !dsp_vec_ok(hid, hid_ld)) return R4D_NO(RAD_E_STRIDE);
-    hipLaunchKernelGGL(r4d_dspine_walk_kernel, dim3((unsigned)M), dim3(DSP_THREADS), 0,
-                       (hipStream_t)s, (const r4d_u16*)hid->data, (const r4d_u16*)pk->data,
-                       (const float*)rms->data, (const int*)cand->data, (const int*)anc->data,
-                       (const r4d_u16*)head->data, (const float*)nwt->data,
-                       (const r4d_u16*)tg->data, (const r4d_u16*)tsv->data, (const float*)bias->data,
-                       (int*)out->data, (int)steps, (int)K, (int)R, (int)H, (int)V, (int)cand_ld,
-                       (int)hid_ld, (int)pk_ld, (int)out_ld, (int)astr);
+    /* The scale plane is the checkpoint's [ceil(V/128)][ceil(H/128)] bf16 grid, read at its own row
+     * pitch (r4d_gemm_fp8a8.hip's `sw_ld`, which libr4d takes from the tensor's pitch). */
+    long long hsc_ld = 0;
+    if (coded) {
+        R4D_DT(hscale, RAD_BF16);
+        hsc_ld = dsp_plane(hscale, RAD_BF16, (H + 127) / 128, (V + 127) / 128);
+        if (hsc_ld < 0) return R4D_NO(RAD_E_SHAPE);
+        if (!r4d_aligned(hscale->data, 2)) return R4D_NO(RAD_E_STRIDE);
+    }
+#define R4D_DSP_WALK(FP8, HC, HS, HLD)                                                          \
+    hipLaunchKernelGGL(r4d_dspine_walk_kernel<FP8>, dim3((unsigned)M), dim3(DSP_THREADS), 0,     \
+                       (hipStream_t)s, (const r4d_u16*)hid->data, (const r4d_u16*)pk->data,      \
+                       (const float*)rms->data, (const int*)cand->data, (const int*)anc->data,   \
+                       (const r4d_u16*)head->data, (HC), (HS), (const float*)nwt->data,          \
+                       (const r4d_u16*)tg->data, (const r4d_u16*)tsv->data,                      \
+                       (const float*)bias->data, (int*)out->data, (int)steps, (int)K, (int)R,    \
+                       (int)H, (int)V, (int)cand_ld, (int)hid_ld, (int)pk_ld, (int)out_ld,       \
+                       (int)astr, (int)(HLD))
+    if (coded)
+        R4D_DSP_WALK(true, (const uint8_t*)head->data, (const uint16_t*)hscale->data, hsc_ld);
+    else
+        R4D_DSP_WALK(false, nullptr, nullptr, 0);
+#undef R4D_DSP_WALK
     return R4D_RAW((int)hipGetLastError());
 }

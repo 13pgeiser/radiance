@@ -285,12 +285,14 @@ static void walk_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long M
     c.t = { plane(hid.data(), RAD_BF16, rows, H), plane(pk.data(), RAD_BF16, rows, 3 * R),
             packed(rms.data(), RAD_F32, rows), plane(cand.data(), RAD_I32, rows, K),
             packed(anc.data(), RAD_I32, M * astr), plane(head.data(), RAD_BF16, V, H),
+            /* A bf16 head has no scale plane, so its own weight fills the slot the device ignores. */
+            plane(head.data(), RAD_BF16, V, H),
             packed(nwt.data(), RAD_F32, H), plane(tg.data(), RAD_BF16, V, R),
             plane(tsv.data(), RAD_BF16, V, 2 * R), packed(bias.data(), RAD_F32, R),
             plane(od.data(), RAD_I32, M, steps, steps + out_pitch) };
     c.p = { pi("M", M), pi("steps", steps), pi("top_k", K), pi("rank", R), pi("n_embd", H),
             pi("n_vocab", V), pi("anchor_stride", astr), ps("dtype", "bf16") };
-    c.run(dev, ref, 10, od.data(), orf.data());
+    c.run(dev, ref, 11, od.data(), orf.data());
     if (!c.ok()) return fail(c.who + ": dev " + std::to_string(c.dev) + " ref " + std::to_string(c.ref));
     long long bad = 0;
     for (long long m = 0; m < M; ++m)
@@ -304,6 +306,80 @@ static void walk_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng, long long M
     if (bad)
         std::printf("note dspine_walk %s: %lld of %lld tokens differ (a wave sum where the "
                     "reference sums in order)\n", tag, bad, M * steps);
+}
+
+/* The same walk over an E4M3 head, held byte for byte against the head decoded to bf16. Every value
+ * is a small integer and every 128x128 block scale is a power of two, so `code * scale` is exact in
+ * halves and in f32: the coded head must pick the tokens the decoded head picks, and both the device
+ * and the reference must pick them. H and V span two scale blocks each, so a lane's eight columns do
+ * sit inside one block while a candidate's row crosses them. */
+static long long g_fp8_bad = 0, g_fp8_off = 0;
+static void walk_fp8_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng) {
+    ++g_cases;
+    const long long M = 2, steps = 3, K = 8, R = 32, H = 512, V = 256, astr = 4;
+    const long long rows = M * steps, kblk = (H + 127) / 128;
+    std::vector<uint16_t> hid((size_t)rows * H), pk((size_t)rows * 3 * R, 0), hd((size_t)V * H),
+                        tg((size_t)V * R), tsv((size_t)V * 2 * R);
+    std::vector<float> rms((size_t)rows), nwt((size_t)H), bias((size_t)R, 0.0f);
+    std::vector<int32_t> cand((size_t)rows * K), anc((size_t)(M * astr)), od((size_t)M * steps),
+                        ob((size_t)M * steps), orf((size_t)M * steps, -7), orf2((size_t)M * steps, -11);
+    std::vector<uint8_t> hc((size_t)V * H);
+    std::vector<uint16_t> hs((size_t)V * kblk);
+    /* Exact arithmetic, as the `exact` cases: q and the bias are zero, so every gate is a half. */
+    bf16_fill(hid, rng, 1.5, true);
+    bf16_fill(tg, rng, 2.0, true);
+    bf16_fill(tsv, rng, 2.0, true);
+    for (auto& e : nwt) e = 1.0f;
+    for (auto& e : rms) e = (float)(1 + rng() % 4);
+    std::uniform_int_distribution<int32_t> vids(0, (int32_t)V - 1);
+    for (auto& e : cand) e = vids(rng);
+    for (auto& e : anc) e = vids(rng);
+    /* Block (br, bc) carries the scale 2^(br+bc-1), so the codes span four different multipliers.
+     * The bf16 head is what the codes mean, which is the equality the case is about. */
+    for (long long c = 0; c < V; ++c)
+        for (long long k = 0; k < H; ++k) {
+            const float s = std::ldexp(1.0f, (int)(c >> 7) + (int)(k >> 7) - 1);
+            const float v = (float)((c * 7 + k * 3) % 17 - 8);        /* -8 .. 8, exact in E4M3 */
+            hs[(size_t)((c >> 7) * kblk + (k >> 7))] = rad_f32_to_bf16(s);
+            hd[(size_t)(c * H + k)] = rad_f32_to_bf16(v);
+            hc[(size_t)(c * H + k)] = rad_f32_to_fp8e4m3(v / s);
+        }
+    std::vector<RadParam> p = { pi("M", M), pi("steps", steps), pi("top_k", K), pi("rank", R),
+                                pi("n_embd", H), pi("n_vocab", V), pi("anchor_stride", astr) };
+    Pair a, b;
+    a.who = "dspine_walk fp8 head";
+    b.who = "dspine_walk bf16 head, same values";
+    a.t = { plane(hid.data(), RAD_BF16, rows, H), plane(pk.data(), RAD_BF16, rows, 3 * R),
+            packed(rms.data(), RAD_F32, rows), plane(cand.data(), RAD_I32, rows, K),
+            packed(anc.data(), RAD_I32, M * astr), plane(hc.data(), RAD_F8E4M3, V, H),
+            plane(hs.data(), RAD_BF16, V, kblk), packed(nwt.data(), RAD_F32, H),
+            plane(tg.data(), RAD_BF16, V, R), plane(tsv.data(), RAD_BF16, V, 2 * R),
+            packed(bias.data(), RAD_F32, R), plane(od.data(), RAD_I32, M, steps, steps) };
+    b.t = a.t;
+    b.t[5] = plane(hd.data(), RAD_BF16, V, H);
+    b.t[6] = plane(hd.data(), RAD_BF16, V, H);
+    b.t[11] = plane(ob.data(), RAD_I32, M, steps, steps);
+    a.p = p; a.p.push_back(ps("dtype", "fp8_e4m3"));
+    b.p = p; b.p.push_back(ps("dtype", "bf16"));
+    a.run(dev, ref, 11, od.data(), orf.data());
+    b.run(dev, ref, 11, ob.data(), orf2.data());
+    if (!a.ok())
+        return fail(a.who + ": dev " + std::to_string(a.dev) + " ref " + std::to_string(a.ref));
+    if (!b.ok())
+        return fail(b.who + ": dev " + std::to_string(b.dev) + " ref " + std::to_string(b.ref));
+    long long bad = 0, off = 0;
+    for (long long i = 0; i < M * steps; ++i) {
+        bad += od[(size_t)i] != orf[(size_t)i] || ob[(size_t)i] != orf2[(size_t)i];
+        if (od[(size_t)i] != ob[(size_t)i]) off += sizeof(int32_t);
+    }
+    g_fp8_bad += bad;
+    g_fp8_off += off;
+    if (bad)
+        return fail(a.who + ": " + std::to_string(bad) + " of " + std::to_string(M * steps) +
+                          " tokens are not their own reference's");
+    if (off)
+        return fail(a.who + ": the coded head and the bf16 head differ by " + std::to_string(off) +
+                          " bytes of token ids");
 }
 
 int main() {
@@ -345,6 +421,7 @@ int main() {
     walk_case(dev[4], f[4], rng, 1, 2, 2, 32, 8, 8, 3, 0, 1, "exact");
     walk_case(dev[4], f[4], rng, 3, 4, 4, 32, 16, 16, 4, 2, 1, "exact pitched");
     walk_case(dev[4], f[4], rng, 2, 15, 16, 512, 512, 256, 4, 0, 1, "exact steps 15");
+    walk_fp8_case(dev[4], f[4], rng);
     for (int s = 0; s < 4; ++s)
         walk_case(dev[4], f[4], rng, 8, 15, 16, 512, 512, 1024, 4, 0, 0, "random 512");
     walk_case(dev[4], f[4], rng, 2, 15, 16, 512, 5120, 256, 16, 0, 0, "random n_embd 5120");
@@ -354,5 +431,8 @@ int main() {
                 "dspine_write %lld bytes off, dspine_walk %lld of %lld tokens off\n",
                 g_cases, g_fails, g_rms_worst, (int)g_read_bad, (int)g_gate_bad, (long long)g_write_bad,
                 g_walk_bad, g_walk_decisions);
+    std::printf("dspine_walk fp8 head: %lld token(s) off their reference, %lld bytes where the "
+                "coded head and the bf16 head disagree\n",
+                g_fp8_bad, g_fp8_off);
     return g_fails != 0;
 }

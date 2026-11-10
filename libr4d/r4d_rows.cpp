@@ -851,6 +851,9 @@ static const RadOperandSpec oDspineWalk[] = {
     { "cand",   RAD_OPD_IN,     0 },
     { "anchor", RAD_OPD_IN,     0 },
     { "head",   RAD_OPD_WEIGHT, 0 },
+    /* The head's block scale plane when `head` holds E4M3 codes, and `head` itself when it is bf16:
+     * the walk takes one operand list whatever the head's dtype, and the bf16 row reads neither. */
+    { "head_scale", RAD_OPD_WEIGHT, 0 },
     { "nweight", RAD_OPD_WEIGHT, 0 },
     { "tg",     RAD_OPD_WEIGHT, 0 },
     { "tsv",    RAD_OPD_WEIGHT, 0 },
@@ -4985,10 +4988,17 @@ static const RadConstraint cDspineGate[] = { C_IN("dtype", "bf16"), C_DIV("rank"
                                              C_GE("block", 1) };
 /* The write is eight bf16 a lane, as the gate is: the row's width is what must divide by 8. */
 static const RadConstraint cDspineWrite[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C_GE("n", 8) };
+/* `dtype` names the head: an fp8 head leaves the bridge's rows and both folded tables bf16, so one
+ * parameter cannot describe both operands, and the resolver picks the head's form. */
 static const RadConstraint cDspineWalk[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_DIV("n_embd", 8), C_LE("n_embd", 5120),
     C_GE("anchor_stride", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDspineWalkFp8[] = {
+    C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_DIV("rank", 32), C_LE("rank", 512), C_DIV("n_embd", 8), C_LE("n_embd", 5120),
+    C_GE("anchor_stride", 1), C_IN("dtype", "fp8_e4m3"),
 };
 /* The sandwich-norm joins hold 24 elements a thread over a 256-thread block (n <= 6144), and the
  * route form quantises in whole 128-column groups. pair_argmax takes any row; expert_scale's top_k
@@ -10261,9 +10271,21 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "rebuilt in LDS from the last pick",
   "top_k <= 32 and rank a multiple of 32 and <= 512, n_embd a multiple of 8 and <= 5120: the "
   "candidate, message and hidden arrays are LDS extents",
-  "bf16 rows, head and both folded tables, f32 RMS and bias, i32 candidates and tokens out",
+  "bf16 rows, head and both folded tables (dspine_walk_fp8 takes the head as E4M3 codes with a bf16 "
+  "scale plane and the rest bf16), f32 RMS and bias, i32 candidates and tokens out",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDspineWalk), NOTUNE,
+  nullptr, nullptr, r4d_rad_dspine_walk },
+
+{ "dspine_walk_fp8", "dspine_walk", "dspine",
+  "The same walk over a block-scaled fp8 head: the candidate's row is eight E4M3 codes a lane, "
+  "widened and multiplied by the one bf16 scale covering their 128x128 block, so the base term is "
+  "the decoded head's",
+  "as dspine_walk_bf16, and n_embd and n_vocab may cross 128-column and 128-row scale blocks",
+  "bf16 rows and both folded tables, fp8_e4m3 head with a bf16 scale plane, f32 RMS and bias, i32 "
+  "candidates and tokens out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDspineWalkFp8), NOTUNE,
   nullptr, nullptr, r4d_rad_dspine_walk },
 
 /* pair_argmax, the sandwich-norm joins and expert_scale. The joins and expert_scale have no

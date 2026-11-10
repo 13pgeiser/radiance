@@ -3519,7 +3519,7 @@ row is an anchor, and "the previous row" means the previous position of the same
 | `row_rms` | `M` `n` `eps`:f64 `dtype` | `x` -> `rms` |
 | `dspine_read` | `M` `code_size` `block` `n_vocab` `dtype` | `projected`, `codebook`w, `anchor` -> `codes` |
 | `dspine_gate` | `M` `rank` `block` `dtype` | `pack`, `bias`w -> `msg` |
-| `dspine_walk` | `M` `steps` `top_k` `rank` `n_embd` `n_vocab` `anchor_stride`/opt `dtype` | `hidden`, `pack`, `rms`, `cand`, `anchor`, `head`w, `nweight`w, `tg`w, `tsv`w, `bias`w -> `tokens` |
+| `dspine_walk` | `M` `steps` `top_k` `rank` `n_embd` `n_vocab` `anchor_stride`/opt `dtype` | `hidden`, `pack`, `rms`, `cand`, `anchor`, `head`w, `head_scale`w, `nweight`w, `tg`w, `tsv`w, `bias`w -> `tokens` |
 
 `row_rms` is one F32 root-mean-square a row, floored at the least normal f32. The bridge scales its
 delta by that magnitude after the write GEMM, and `rmsnorm_p` divides by the same quantity and keeps
@@ -3542,7 +3542,10 @@ head's best `top_k` over the row's raw hidden state. For candidate c after prede
 `m = sigmoid(q[n] + tsv[p][0:rank] + bias) * tsv[p][rank:2*rank]`; p is the anchor for the first row
 and the walk's own pick after that. The greatest score wins and the earlier candidate breaks a tie,
 which is the order `row_topk` returns them in. An id outside this rank's vocabulary cannot win and is
-skipped, so a padding row's anchor contributes nothing.
+skipped, so a padding row's anchor contributes nothing. `dtype` names the head: `bf16`, or
+`fp8_e4m3` codes read with `head_scale`, the checkpoint's bf16 scale per 128x128 block, whose shape
+is `[n_vocab][n_embd/128]` as `gemm_nt_q`'s `b_scale` is. A bf16 head has no scale plane, so its own
+weight fills that slot and no row reads it.
 
 `tg[v] = (head[v] * nweight) @ write^T` and `tsv[v] = sqrt(code_size) * codebook[v] @
 [predecessor_gate; prev]^T` are the two tables the greedy path reads instead of the codebook:

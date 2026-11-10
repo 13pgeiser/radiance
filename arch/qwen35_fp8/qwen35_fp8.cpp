@@ -647,12 +647,28 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
      * rescore works in a plane kRerankR wide and `row_topk_merge` narrows it (rad_block_dspine.h).
      * The planes are sized as DFlash2 sizes its own: the wide set only where logit_rerank can read
      * the head (fp8 or int8 rows) and every candidate is one this rank owns. */
+    rad_weight dsp_head = 0, dsp_hscale = 0;   /* the head's two views, when it is E4M3 */
     {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
         if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dspine::head_sharded(dg) || dg.world <= 1) &&
             dc.top_k <= Dspine::kRerankR && Dspine::kRerankR % dc.top_k == 0) {
             m.dsp.w_lm  = m.w_lm_head;
             m.dsp.top_w = Dspine::kRerankR;
+        }
+        /* An E4M3 head reaches `dspine_walk` as two plain operands, the way every block-fp8 linear
+         * of this trunk does (rad_fp8.h): the codes plane and the checkpoint's `weight_scale_inv`, a
+         * bf16 [ceil(N/128)][ceil(K/128)] grid declared at {N, K/128} as `gemm_nt_q`'s `b_scale` is.
+         * The walk's rows have no layout hook, so they cannot read the joined weight the logits and
+         * the rerank read; a view of one plane is stored as it is. The bf16 head has no scale plane,
+         * so nothing is declared and the block hands the head itself to the walk's scale slot. */
+        if (hd == RAD_F8E4M3) {
+            dsp_head = decl_view(b, nm.f("output.head_codes"), nm.f("output.weight"), "codes",
+                                 RAD_F8E4M3, { dg.n_vocab, dg.n_embd }, RAD_ACCESS_VOCAB,
+                                 RAD_SHARD_ROW, grp_model());
+            dsp_hscale = decl_view(b, nm.f("output.head_scale"), nm.f("output.weight"), "scale",
+                                   RAD_BF16, { dg.n_vocab, dg.n_embd / RAD_FP8_BLOCK },
+                                   RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+            if (!dsp_head || !dsp_hscale) return RAD_E_INVAL;
         }
     }
     const int64_t tw = m.dsp.w_lm ? m.dsp.top_w : dc.top_k;
@@ -671,7 +687,9 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
      * bridge's as the checkpoint names them, and the two derived tables and the split stacks that
      * scripts/dspine_tables.py writes into the `--add` file. The block spells each one into its
      * tensor names behind no separator, so every prefix carries its trailing dot. */
-    RAD_ARCH_TRY(m.dsp.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, m.w_lm_head,
+    RAD_ARCH_TRY(m.dsp.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok,
+                               dsp_head ? dsp_head : m.w_lm_head, dsp_hscale,
+                               dsp_head ? "fp8_e4m3" : dg.dtype,
                                "draft.", "draft.selected_prefix_bridge.", "draft.dspine.", dw));
     m.have_dsp = true;
 

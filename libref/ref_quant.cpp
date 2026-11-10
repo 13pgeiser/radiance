@@ -1097,9 +1097,10 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
  *
  * The reference keeps the row's RMS as a separate f32 and multiplies the bridge's delta by it after
  * the write GEMM. `rmsnorm_p` divides by the same quantity and keeps no copy, hence `row_rms`. Every
- * rounding here follows the reference's own order: the code is bf16 twice over (divided, then
+  * rounding here follows the reference's own order: the code is bf16 twice over (divided, then
  * scaled), the message is one bf16 product, the write is one bf16 store over an f32 sum, and the
- * walk's base term is the bf16 head's matmul. */
+ * walk's base term is the head's matmul, over a bf16 head or over E4M3 codes times their block
+ * scale. */
 
 /* The reference's gate: torch.sigmoid, spelled the way ref_l2norm_chan spells it. */
 static inline float dspine_sig(float x) { return 1.0f / (1.0f + ref_exp(-x)); }
@@ -1221,11 +1222,11 @@ int ref_dspine_write(const RadArgs* a, RadStream) {
 }
 
 int ref_dspine_walk(const RadArgs* a, RadStream) {
-    if (a->n_t < 11) return RAD_E_INVAL;
+    if (a->n_t < 12) return RAD_E_INVAL;
     const RadTensor *hid = &a->t[0], *pk = &a->t[1], *rms = &a->t[2], *cand = &a->t[3],
-                    *anc = &a->t[4], *head = &a->t[5], *nwt = &a->t[6], *tg = &a->t[7],
-                    *tsv = &a->t[8], *bias = &a->t[9], *out = &a->t[10];
-    for (int i = 0; i < 11; ++i)
+                    *anc = &a->t[4], *head = &a->t[5], *hsc = &a->t[6], *nwt = &a->t[7],
+                    *tg = &a->t[8], *tsv = &a->t[9], *bias = &a->t[10], *out = &a->t[11];
+    for (int i = 0; i < 12; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
 
     const int64_t K = p_int(a, "top_k", 0), steps = p_int(a, "steps", 0), R = p_int(a, "rank", 0),
@@ -1241,8 +1242,14 @@ int ref_dspine_walk(const RadArgs* a, RadStream) {
     if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * steps || numel(nwt) < H || numel(bias) < R)
         return RAD_E_SHAPE;
     if (rows_of(head, H) < nv || rows_of(tg, R) < nv || rows_of(tsv, 2 * R) < nv) return RAD_E_SHAPE;
+    /* A coded head brings a bf16 scale per 128x128 block, [ceil(nv/128)][ceil(H/128)]; a plain head
+     * carries `head` itself in that slot, which nothing reads. */
+    const bool coded = head->dtype == RAD_F8E4M3;
+    const int64_t kblk = (H + 127) / 128;
+    if (coded && (rows_of(hsc, kblk) < (nv + 127) / 128)) return RAD_E_SHAPE;
 
     const int64_t hs = laststride(hid), ps = laststride(pk), xs = laststride(head),
+                  ss = laststride(hsc),
                   gs = laststride(tg), ts = laststride(tsv), ns = laststride(nwt);
     REF_PAR_FOR(M * steps * H)
     for (int64_t m = 0; m < M; ++m) {
@@ -1273,8 +1280,17 @@ int ref_dspine_walk(const RadArgs* a, RadStream) {
                 if (cid < 0 || cid >= nv) continue;
                 const int64_t cb = rowoff(head, cid, H), gb = rowoff(tg, cid, R);
                 float base = 0.0f, form = 0.0f;
-                for (int64_t i = 0; i < H; ++i)
-                    base += ldt(hid, hb + i * hs) * ldt(nwt, i * ns) * ldt(head, cb + i * xs);
+                if (coded) {
+                    /* Codes times the scale covering their block, the one f32 product ref_planes.h's
+                     * ScaledRows does, so the base term is the decoded head's. */
+                    const int64_t sb = rowoff(hsc, cid / 128, kblk);
+                    for (int64_t i = 0; i < H; ++i)
+                        base += ldt(hid, hb + i * hs) * ldt(nwt, i * ns) *
+                                (ldt(head, cb + i * xs) * ldt(hsc, sb + (i / 128) * ss));
+                } else {
+                    for (int64_t i = 0; i < H; ++i)
+                        base += ldt(hid, hb + i * hs) * ldt(nwt, i * ns) * ldt(head, cb + i * xs);
+                }
                 for (int64_t i = 0; i < R; ++i) form += msg[(size_t)i] * ldt(tg, gb + i * gs);
                 const float v = round_dt(hid->dtype, base) + sc * form;
                 /* The first greatest wins, and `row_topk` returns candidates in decreasing

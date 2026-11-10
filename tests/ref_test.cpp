@@ -9889,7 +9889,7 @@ TEST(dspine_walk_scores_the_head_and_the_bridge_form) {
     T tsv(RAD_F32, {4, 2}); tsv.f({0, 0,   0, 1,   0, 1,   0, 0});
     T bias(RAD_F32, {1}); bias.f({0});
     T tok(RAD_I32, {1, 2});
-    A a; a.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(nwt).t(tg).t(tsv).t(bias).t(tok)
+    A a; a.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias).t(tok)
           .i("M", 1).i("steps", 2).i("top_k", 2).i("rank", 1).i("n_embd", 2).i("n_vocab", 4)
           .i("anchor_stride", 3).s("dtype", "f32");
     CHECK_OK(run("dspine_walk", a));
@@ -9903,7 +9903,7 @@ TEST(dspine_walk_scores_the_head_and_the_bridge_form) {
      * candidates tie at 1: the earlier one wins. */
     T anc0(RAD_I32, {3}); anc0.n({0, 0, 0});
     T tok0(RAD_I32, {1, 2});
-    A b; b.t(hid).t(pack).t(rms).t(cand).t(anc0).t(head).t(nwt).t(tg).t(tsv).t(bias).t(tok0)
+    A b; b.t(hid).t(pack).t(rms).t(cand).t(anc0).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias).t(tok0)
           .i("M", 1).i("steps", 2).i("top_k", 2).i("rank", 1).i("n_embd", 2).i("n_vocab", 4)
           .i("anchor_stride", 3).s("dtype", "f32");
     CHECK_OK(run("dspine_walk", b));

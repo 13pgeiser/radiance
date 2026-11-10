@@ -4286,17 +4286,25 @@ int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || H <= 0 || nv <= 0 || astr <= 0)
         return RAD_E_UNSUPPORTED;
     const int64_t rows = M * steps;
+    /* `dtype` names the head, since that is what picks the row. The bridge's rows stay bf16 beside
+     * a coded head (the block declares them at its activation dtype), and both folded tables are
+     * bf16 whatever the head is. */
+    const uint32_t hd = act_dt(p, n_p);
+    const bool coded = hd == (uint32_t)RAD_F8E4M3;
+    const uint32_t ad = coded ? (uint32_t)RAD_BF16 : hd;
     Opd o;
-    o.t(act_dt(p, n_p), { rows, H });                                  /* hidden */
-    o.t(act_dt(p, n_p), { rows, 3 * R });                              /* pack */
-    o.t((uint32_t)RAD_F32, { rows });                                  /* rms */
-    o.t_idx_dt((uint32_t)RAD_I32, { rows, K }, nv, -1, 0);             /* cand */
-    o.t_idx_dt((uint32_t)RAD_I32, { M * astr }, nv, -1, 0);            /* anchor */
-    o.t((uint32_t)RAD_BF16, { nv, H });                                /* head */
-    o.t((uint32_t)RAD_F32, { H });                                     /* nweight */
-    o.t((uint32_t)RAD_BF16, { nv, R });                                /* tg */
-    o.t((uint32_t)RAD_BF16, { nv, 2 * R });                            /* tsv */
-    o.t((uint32_t)RAD_F32, { R });                                     /* bias */
-    o.t_idx_dt((uint32_t)RAD_I32, { M, steps }, nv, -1, 0);            /* tokens */
+    o.t(ad, { rows, H });                                        /* hidden */
+    o.t(ad, { rows, 3 * R });                                    /* pack */
+    o.t((uint32_t)RAD_F32, { rows });                            /* rms */
+    o.t_idx_dt((uint32_t)RAD_I32, { rows, K }, nv, -1, 0);       /* cand */
+    o.t_idx_dt((uint32_t)RAD_I32, { M * astr }, nv, -1, 0);      /* anchor */
+    o.t(hd, { nv, H });                                          /* head */
+    if (coded) o.t((uint32_t)RAD_BF16, { nv, (H + 127) / 128 });/* head_scale, as gemm_nt_q's b_scale */
+    else       o.t(hd, { nv, H });                               /* head_scale: the head itself */
+    o.t((uint32_t)RAD_F32, { H });                               /* nweight */
+    o.t((uint32_t)RAD_BF16, { nv, R });                          /* tg */
+    o.t((uint32_t)RAD_BF16, { nv, 2 * R });                      /* tsv */
+    o.t((uint32_t)RAD_F32, { R });                               /* bias */
+    o.t_idx_dt((uint32_t)RAD_I32, { M, steps }, nv, -1, 0);      /* tokens */
     return o.finish("dspine_walk", operand, out);
 }

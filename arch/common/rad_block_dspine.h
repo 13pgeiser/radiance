@@ -199,7 +199,12 @@ struct Dspine {
     DenseFP8   w_fc{};
     rad_weight w_hnorm = 0, w_norm = 0;
     rad_weight w_tok = 0;                    /* the target's embedding table */
-    rad_weight w_head = 0;                   /* the target's lm_head, bf16, read whole */
+    rad_weight w_head = 0;                   /* the target's lm_head, read whole: bf16 or E4M3 codes */
+    /* The head's bf16 scale plane per 128x128 block, or `w_head` itself when the head is bf16 and
+     * the walk has no scale to read. The walk takes one operand list either way. */
+    rad_weight w_hscale = 0;
+    /* The head's dtype, which is what `dspine_walk`'s `dtype` names (its rows stay bf16). */
+    const char* head_dtype = "bf16";
     /* The bridge's model-scope tables. `w_tg` and `w_tsv` are the two derived planes; the codebook
      * is the checkpoint's, and `w_packed` is [gate; predecessor_gate; prev] concatenated by
      * scripts/dspine_tables.py so one GEMM gives all three thirds. */
@@ -250,8 +255,9 @@ struct Dspine {
      * own tensors under (`draft.dspine.`). The split stacks and the two derived tables come from the
      * --add file; the codebook and the gate bias come from the checkpoint. */
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int base_layer,
-                 rad_kvgroup group, rad_weight tok_embd, rad_weight lm_head, const char* ck,
-                 const char* ck_bridge, const char* ck_add, const Wire& wire);
+                 rad_kvgroup group, rad_weight tok_embd, rad_weight lm_head, rad_weight head_scale,
+                 const char* head_dtype, const char* ck, const char* ck_bridge, const char* ck_add,
+                 const Wire& wire);
     /* The context pass, one row per committed token. */
     void context(RadCtx* c, const RadBatch* batch) const;
     /* The query pass, the bridge and the walk, `block` rows per sequence. */
@@ -266,10 +272,15 @@ private:
 
 inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c,
                            int base_layer, rad_kvgroup group, rad_weight tok_embd,
-                           rad_weight lm_head, const char* ck, const char* ck_bridge,
+                           rad_weight lm_head, rad_weight head_scale, const char* head_dtype,
+                           const char* ck, const char* ck_bridge,
                            const char* ck_add, const Wire& wire) {
     g = geom; cfg = c; w = wire; first_layer = base_layer; kv = group; w_tok = tok_embd;
     w_head = lm_head;
+    /* A bf16 head has no scale plane, so its own weight fills the walk's scale slot; the bf16 row
+     * reads neither operand. */
+    w_hscale = head_scale ? head_scale : lm_head;
+    head_dtype = head_dtype && *head_dtype ? head_dtype : "bf16";
     if (!ck || !ck_bridge || !ck_add || !w_tok || !w_head) return RAD_E_INVAL;
     if (g.n_layer <= 0 || g.n_layer > MAX_LAYERS) {
         fprintf(stderr, "radiance: dspine has %lld layers; this block carries at most %d\n",
@@ -696,15 +707,16 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
     /* One sequence's whole block per row of this op: it needs the anchor (from the step's token_ids,
      * `block` a sequence with the anchor first), the rows' q and rms, and both vocabulary tables.
      * `nweight` is the drafter's own final norm: the base term reads the raw row scaled by it, the
-     * way the reference folds it into `base` but not into the candidate set's logits. */
+     * way the reference folds it into `base` but not into the candidate set's logits. `dtype` names
+     * the head, since a block-fp8 head is a different row; the bridge's rows stay the act dtype. */
     op_walk = rw(b, RAD_OP(b, "dspine_walk",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
                                       RAD_INT("steps", cfg.steps()), RAD_INT("top_k", cfg.top_k),
                                       RAD_INT("rank", R), RAD_INT("n_embd", g.n_embd),
                                       RAD_INT("n_vocab", g.n_vocab_all),
                                       RAD_INT("anchor_stride", cfg.block),
-                                      RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(w_head, w_norm, w_tg, w_tsv, w_gbias)),
+                                      RAD_STR("dtype", head_dtype)),
+                           RAD_WEIGHTS(w_head, w_hscale, w_norm, w_tg, w_tsv, w_gbias)),
                     {w.sel_h, w.sel_q, w.sel_r, w.cand}, {w.tokens});
 
     return RAD_OK;
@@ -845,8 +857,8 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
     }
     RAD_ISSUE_N(c, op_walk, batch->n_seq, brows(w.sel_h, S), brows(w.sel_q, S),
                 brows(w.sel_r, S), brows(w.cand, S), praw(batch->token_ids, RAD_I32, T),
-                RAD_W(w_head), RAD_W(w_norm), RAD_W(w_tg), RAD_W(w_tsv), RAD_W(w_gbias),
-                brows(w.tokens, batch->n_seq));
+                RAD_W(w_head), RAD_W(w_hscale), RAD_W(w_norm), RAD_W(w_tg), RAD_W(w_tsv),
+                RAD_W(w_gbias), brows(w.tokens, batch->n_seq));
 }
 
 }  // namespace arch

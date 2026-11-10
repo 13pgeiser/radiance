@@ -359,7 +359,8 @@ static const RadParamSpec pDspineWalk[] = { P_INT("M"), P_INT("steps"), P_INT("t
                                             P_INT("rank"), P_INT("n_embd"), P_INT("n_vocab"),
                                             P_INT("anchor_stride"), P_STR("dtype") };
 static const RadOperandSpec oDspineWalk[] = { OPD("hidden"), OPD("pack"), OPD("rms"), OPD("cand"),
-                                              OPD("anchor"), WGT("head"), WGT("nweight"),
+                                              OPD("anchor"), WGT("head"), WGT("head_scale"),
+                                              WGT("nweight"),
                                               WGT("tg"), WGT("tsv"), WGT("bias"), OUT("tokens") };
 static const RadParamSpec pDflashTree[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                             P_INT("rank"), P_INT("n_vocab"),
@@ -2567,7 +2568,8 @@ SIMPLE("ref_dspine_write", "dspine_write", "draft",
        "bf16 delta, f and y, f32 rms", ref_dspine_write),
 SIMPLE("ref_dspine_walk", "dspine_walk", "draft",
        "DSpine's greedy proposal walk over the target head's candidates",
-       "bf16 rows, head and folded tables, f32 RMS, i32 tokens out", ref_dspine_walk),
+       "bf16 rows and folded tables, f32 RMS, i32 tokens out; the head is bf16, or E4M3 codes with "
+       "a bf16 scale plane per 128x128 block in `head_scale`", ref_dspine_walk),
 SIMPLE("ref_dflash_markov_greedy", "dflash_markov_greedy", "draft",
        "DSpark's full-vocabulary greedy Markov walk",
        "bf16 logits and codebooks, f32/i32 tile winners, i32 tokens out",
