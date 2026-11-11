@@ -758,6 +758,24 @@ static const RadOperandSpec oConvRecurrent[] = {
     OUT_O("o_scale")
 };
 
+/* The decode trio over a tree verify (rad_drafter_tree): the chain op's operands, then the step's
+ * parents (RadBatch::spec_parent). */
+static const RadOperandSpec oConvUpdateTree[] = {
+    OPD("x"), WGT("w"), WGT_O("b"), INOUT("conv_state"), OPD("state_idx"), OPD("num_accepted"),
+    OPD("cu"), OUT("q"), OUT("k"), OUT("v"), OPD("spec_parent")
+};
+static const RadOperandSpec oRecurrentTree[] = {
+    OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"), WGT("A_log"), WGT("dt_bias"),
+    INOUT("state"), OPD("state_idx"), OPD("num_accepted"), OPD("cu"), OPD_O("z"),
+    WGT_O("norm_w"), OUT("o"), OUT_O("o_q"), OUT_O("o_scale"), OPD("spec_parent")
+};
+static const RadOperandSpec oConvRecurrentTree[] = {
+    OPD("x"), WGT("conv_w"), WGT_O("conv_b"), INOUT("conv_state"), OPD("conv_idx"), OPD("a"),
+    OPD("b"), WGT("A_log"), WGT("dt_bias"), INOUT("state"), OPD("state_idx"),
+    OPD("num_accepted"), OPD("cu"), OPD("z"), WGT("norm_w"), OUT("o"), OUT_O("o_q"),
+    OUT_O("o_scale"), OPD("spec_parent")
+};
+
 static const RadParamSpec pGatedNorm[] = { P_INT("M"), P_INT("channels"), P_F64("eps"),
                                            P_STR("act") };
 static const RadOperandSpec oGatedNorm[] = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
@@ -1806,6 +1824,19 @@ static const RadOpSchema kSchemas[] = {
   "gdn_conv_update followed by gdn_recurrent_update, with q, k and v never written: the operands "
   "are the convolution's (`conv_idx` is its state_idx) and then the recurrence's without those "
   "three. The rolling-window and state contracts are the two ops' own." },
+{ "gdn_conv_update_tree", ARR(pConvUpdate), ARR(oConvUpdateTree),
+  "gdn_conv_update over a tree verify (rad_drafter_tree): spec_parent[row] is the row's parent "
+  "within its sequence's rows, -1 for the block's first row and -2 for an ordinary causal row, "
+  "which continues the row before it. A row's taps are its ancestors' inputs, newest first, and "
+  "above the block's first row the committed history. The window is rewritten by row as the "
+  "chain's is; the core then moves the accepted path's entries to the front." },
+{ "gdn_recurrent_update_tree", ARR(pRecurrent), ARR(oRecurrentTree),
+  "gdn_recurrent_update over a tree verify: a row's state is its parent's with the row applied, "
+  "the committed state's for the block's first row. Under `anchor` the factor records are written "
+  "by row and a row is applied from its stored record, so the core's move of the accepted path's "
+  "records to the front leaves the next step the replay it has after a chain." },
+{ "gdn_conv_recurrent_update_tree", ARR(pConvRecurrent), ARR(oConvRecurrentTree),
+  "gdn_conv_update_tree followed by gdn_recurrent_update_tree, with q, k and v never written." },
 { "gdn_gated_rmsnorm", ARR(pGatedNorm), ARR(oGatedNorm),
   "o = x * rsqrt(mean_channels(x^2) + eps) * w * act(z). `act` is \"silu\" or \"sigmoid\"." },
 
@@ -2680,6 +2711,15 @@ SIMPLE("ref_gdn_recurrent_update", "gdn_recurrent_update", "gdn",
 SIMPLE("ref_gdn_conv_recurrent_update", "gdn_conv_recurrent_update", "gdn",
        "gdn_conv_update then gdn_recurrent_update, composed from those two references", DT_FLOAT,
        ref_gdn_conv_recurrent_update),
+SIMPLE("ref_gdn_conv_update_tree", "gdn_conv_update_tree", "gdn",
+       "gdn decode conv over a tree verify's rows (spec_parent)", DT_FLOAT,
+       ref_gdn_conv_update_tree),
+SIMPLE("ref_gdn_recurrent_update_tree", "gdn_recurrent_update_tree", "gdn",
+       "gdn decode recurrence over a tree verify's rows (spec_parent), per-candidate or anchor "
+       "state", DT_FLOAT, ref_gdn_recurrent_update_tree),
+SIMPLE("ref_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "gdn",
+       "gdn_conv_update_tree then gdn_recurrent_update_tree, composed from those two references",
+       DT_FLOAT, ref_gdn_conv_recurrent_update_tree),
 SIMPLE("ref_gdn_gated_rmsnorm", "gdn_gated_rmsnorm", "gdn", "gated RMS norm over a head", DT_FLOAT,
        ref_gdn_gated_rmsnorm),
 

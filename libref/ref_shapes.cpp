@@ -2621,6 +2621,24 @@ int ref_gdn_conv_update_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     return o.finish("gdn_conv_update", operand, out);
 }
 
+/* The `_tree` forms: the chain op's operands, then the parents, each row an ordinary causal one
+ * (-2), as attn_paged_tree's: a drawn plane would name parents that are not a tree. `skip` is the
+ * chain op's operand count, its optional outputs included. */
+static int gdn_tree_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out, int skip,
+                          const char* name) {
+    GdnGeom g;
+    if (!gdn_geom(p, n_p, "q_len", &g)) return RAD_E_UNSUPPORTED;
+    Opd o;
+    for (int i = 0; i < skip; ++i) o.skip();
+    o.t_idx({ g.S * g.M }, 0, -2, 0);                /* spec_parent */
+    return o.finish(name, operand, out);
+}
+
+int ref_gdn_conv_update_tree_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 10) return ref_gdn_conv_update_shape(p, n_p, operand, out);
+    return gdn_tree_shape(p, n_p, operand, out, 10, "gdn_conv_update_tree");
+}
+
 int ref_gdn_kkt_solve_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     GdnGeom g;
     if (!gdn_geom(p, n_p, "M", &g)) return RAD_E_UNSUPPORTED;
@@ -2704,6 +2722,17 @@ int ref_gdn_conv_recurrent_update_shape(const RadParam* p, int n_p, int operand,
     o.skip();                                        /* o_q -- see gdn_recurrent_update */
     o.skip();                                        /* o_scale */
     return o.finish("gdn_conv_recurrent_update", operand, out);
+}
+
+int ref_gdn_recurrent_update_tree_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 16) return ref_gdn_recurrent_update_shape(p, n_p, operand, out);
+    return gdn_tree_shape(p, n_p, operand, out, 16, "gdn_recurrent_update_tree");
+}
+
+int ref_gdn_conv_recurrent_update_tree_shape(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    if (operand < 18) return ref_gdn_conv_recurrent_update_shape(p, n_p, operand, out);
+    return gdn_tree_shape(p, n_p, operand, out, 18, "gdn_conv_recurrent_update_tree");
 }
 
 int ref_gdn_gated_rmsnorm_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

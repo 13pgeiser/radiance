@@ -1304,6 +1304,7 @@ TEST(op_vocabulary) {
         "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
+        "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
@@ -5405,6 +5406,73 @@ TEST(op_gdn_conv_recurrent_update_is_the_pair) {
     for (int64_t i = 0; i < TT * Hv * V; ++i) CHECK_EQ(o1.at(i), o2.at(i));
     for (int64_t i = 0; i < TT * Hv * V * K; ++i) CHECK_EQ(st1.at(i), st2.at(i));
     for (int64_t i = 0; i < CD * (W - 2 + TT); ++i) CHECK_EQ(cs1.at(i), cs2.at(i));
+}
+
+/* The tree form (rad_drafter_tree): every row's output is the one the chain op gives that row at
+ * the end of its root path, under both state forms, and a chain-shaped tree is the chain op. */
+TEST(op_gdn_conv_recurrent_update_tree_runs_each_root_path_as_the_chain) {
+    const int64_t Hg = 1, K = 8, Hv = 2, V = 8, W = 4, CD = 2 * Hg * K + Hv * V, TT = 3;
+    auto fill = [](T& t, float s) {
+        int64_t n = 1;
+        for (uint32_t d = 0; d < t.t.rank; ++d) n *= t.t.shape[d];
+        for (int64_t i = 0; i < n; ++i) st_dt(t.t.dtype, t.t.data, i, s * (float)((i * 7) % 11 - 5));
+    };
+    /* `rows` of a [TT, w] plane, in order. */
+    auto pick = [](const T& src, int64_t w, std::initializer_list<int> rows, T& dst) {
+        int64_t r = 0;
+        for (int row : rows) {
+            for (int64_t i = 0; i < w; ++i) st_dt(RAD_F32, dst.t.data, r * w + i, src.at(row * w + i));
+            ++r;
+        }
+    };
+    T x(RAD_F32, {TT, CD}), w(RAD_F32, {CD, W}), av(RAD_F32, {TT, Hv}), bv(RAD_F32, {TT, Hv});
+    T alog(RAD_F32, {Hv}), dtb(RAD_F32, {Hv}), z(RAD_F32, {TT, Hv, V}), nw(RAD_F32, {V});
+    fill(x, 0.1f); fill(w, 0.2f); fill(av, 0.3f); fill(bv, 0.25f); fill(alog, 0.1f);
+    fill(dtb, 0.1f); fill(z, 0.3f); fill(nw, 0.1f);
+    T cidx(RAD_I32, {1}); cidx.n({0});
+    T nacc(RAD_I32, {1}); nacc.n({1});
+
+    for (int anc = 0; anc < 2; ++anc) {
+        /* One run: `rows` of the step as a chain, or all of it as a tree under `parents`. */
+        auto run_rows = [&](std::initializer_list<int> rows, const std::vector<int64_t>* parents,
+                            std::vector<float>* out) {
+            const int64_t n = (int64_t)rows.size();
+            T xs(RAD_F32, {n, CD}), as(RAD_F32, {n, Hv}), bs(RAD_F32, {n, Hv});
+            T zs(RAD_F32, {n, Hv, V}), o(RAD_F32, {n, Hv, V});
+            pick(x, CD, rows, xs); pick(av, Hv, rows, as); pick(bv, Hv, rows, bs);
+            pick(z, Hv * V, rows, zs);
+            T cs(RAD_F32, {1, CD, W - 2 + TT});
+            fill(cs, 0.05f);
+            /* anchor: slot 0 the state, slot 1 its factor records; else a slot a row */
+            T st(RAD_F32, {anc ? 2 : TT, Hv, V, K});
+            fill(st, 0.02f);
+            if (anc)
+                for (int64_t i = Hv * V * K; i < 2 * Hv * V * K; ++i) st_dt(RAD_F32, st.t.data, i, 0);
+            T sidx(RAD_I32, {1, anc ? 6 : TT});
+            if (anc) sidx.n({0, 0, 0, 1, 1, 1}); else sidx.n({0, 1, 2});
+            T cu(RAD_I32, {2}); cu.n({0, n});
+            A f; f.t(xs).t(w).tnull().t(cs).t(cidx).t(as).t(bs).t(alog).t(dtb).t(st).t(sidx)
+                  .t(nacc).t(cu).t(zs).t(nw).t(o);
+            T par(RAD_I32, {n});
+            if (parents) { par.n(*parents); f.tnull().tnull().t(par); }
+            f.i("q_len", n).i("head_k", K).i("head_v", V).i("conv_width", W);
+            if (anc) f.s("state_form", "anchor");
+            CHECK_OK(run(parents ? "gdn_conv_recurrent_update_tree" : "gdn_conv_recurrent_update", f));
+            out->clear();
+            for (int64_t i = 0; i < n * Hv * V; ++i) out->push_back(o.at(i));
+        };
+        std::vector<float> tree, chain, path;
+        const std::vector<int64_t> branched = { -1, 0, 0 }, line = { -1, 0, 1 };
+        run_rows({0, 1, 2}, &branched, &tree);
+        run_rows({0, 1}, nullptr, &chain);
+        run_rows({0, 2}, nullptr, &path);
+        for (int64_t i = 0; i < 2 * Hv * V; ++i) CHECK_EQ(tree[(size_t)i], chain[(size_t)i]);
+        for (int64_t i = 0; i < Hv * V; ++i)
+            CHECK_EQ(tree[(size_t)(2 * Hv * V + i)], path[(size_t)(Hv * V + i)]);
+        run_rows({0, 1, 2}, &line, &tree);
+        run_rows({0, 1, 2}, nullptr, &chain);
+        CHECK(tree == chain);
+    }
 }
 
 TEST(op_gdn_gated_rmsnorm) {
@@ -10477,6 +10545,13 @@ std::vector<Geo> geometries() {
         G("gdn_conv_recurrent_update", "q_len", 2, a.i("q_len", R).i("head_k", 8).i("head_v", 8)
                                                    .i("conv_width", 4).i("n_head_k", 1)
                                                    .i("n_head_v", 2)),
+        G("gdn_conv_update_tree", "q_len", 2, a.i("q_len", R).i("head_k", 8).i("head_v", 8)
+                                              .i("conv_width", 4).i("n_head_k", 1).i("n_head_v", 2)),
+        G("gdn_recurrent_update_tree", "q_len", 2, a.i("q_len", R).i("head_k", 8).i("head_v", 8)
+                                                   .i("n_head_k", 1).i("n_head_v", 2)),
+        G("gdn_conv_recurrent_update_tree", "q_len", 2, a.i("q_len", R).i("head_k", 8)
+                                                        .i("head_v", 8).i("conv_width", 4)
+                                                        .i("n_head_k", 1).i("n_head_v", 2)),
         G("gdn_gated_rmsnorm", "M", 3, a.i("M", R).i("channels", 8).d("eps", 1e-6).s("act", "silu")),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
