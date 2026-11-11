@@ -249,6 +249,10 @@ struct Dspine {
     /* The target's lm_head, set by the plugin before declare when logit_rerank can read it (fp8 or
      * int8 rows); 0 keeps the coarse head's scores. */
     rad_weight w_lm = 0;
+    /* The same head as the container holds it, its codes and its scale plane selected together.
+     * `logits_gemm`'s layout hook (`lm_enc_layout`, libr4d/r4d_fp8_layout.cpp:337) insists on both
+     * planes, so the projection cannot be pointed at one view of them. 0 for a bf16 head. */
+    rad_weight w_head_lm = 0;
     /* Candidates the coarse head proposes for the rerank (logit_rerank's and row_topk's ceiling).
      * Rescoring is exact, so a wider set can only find more of the exact top top_k. */
     static constexpr int64_t kRerankR = 32;
@@ -655,11 +659,16 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
      * op_logits). Both feeds are declared unconditionally: `row_topk` below is the rescore's
      * proposer, so no arm of the drafter runs without it. */
     const bool coded_head = std::strcmp(head_dtype, "bf16") != 0;
+    if (coded_head && !w_head_lm) {
+        fprintf(stderr, "radiance: dspine's head is coded (%s) but the plugin gave it no joined "
+                        "head weight to project with\n", head_dtype);
+        return RAD_E_INVAL;
+    }
     if (coded_head)
     op_dlog = rw(b, RAD_OP(b, "logits_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n_vocab", head_rows(g)),
                                       RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(w_head)),
+                           RAD_WEIGHTS(w_head_lm)),
                     {w.sel_h}, {w.dlog32});
     else
     op_logits = rw(b, RAD_OP(b, "gemm_nt",
@@ -871,7 +880,7 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
     const rad_buf ct = op_rerank ? w.rcand  : w.cand;
     const rad_buf ut = op_rerank ? w.runary : w.unary;
     if (op_dlog)
-        RAD_ISSUE_N(c, op_dlog, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog32, S));
+        RAD_ISSUE_N(c, op_dlog, S, brows(w.sel_h, S), RAD_W(w_head_lm), brows(w.dlog32, S));
     else
         RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
     if (op_cast)

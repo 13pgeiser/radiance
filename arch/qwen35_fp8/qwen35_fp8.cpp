@@ -655,6 +655,9 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     rad_weight dsp_head = 0, dsp_hscale = 0;   /* the head's two views, when it is E4M3 */
     {
         const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        /* The coarse projection needs the container's joined head whatever the rescore decides,
+         * because `logits_gemm`'s layout hook selects the codes and the scale plane together. */
+        if (hd == RAD_F8E4M3 || hd == RAD_I8) m.dsp.w_head_lm = m.w_lm_head;
         if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dspine::head_sharded(dg) || dg.world <= 1) &&
             dc.top_k <= Dspine::kRerankR && Dspine::kRerankR % dc.top_k == 0) {
             m.dsp.w_lm  = m.w_lm_head;
