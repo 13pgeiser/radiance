@@ -434,6 +434,10 @@ int main(int argc, char** argv) {
     RadArchProbe probe{};
     (void)rad_tools_probe(plugins, meta, &probe);
     ctx.max_spec = spec >= 0 ? spec : probe.draft_depth;
+    /* Trees where the engine would ask for them (Engine::declare: the plugin's probe says they
+     * pay and a drafter decodes speculatively): the verify's tree rows and the wider block are
+     * then the graph that is tuned. */
+    ctx.draft_tree = ctx.max_spec > 0 && probe.tree_pays != 0;
     ctx.max_seqs = max_seqs; ctx.max_ctx = meta.n_ctx_train; ctx.scope = "";
 
     /* Peer access, measured before selection, as Engine does: collectives constrain device.p2p
