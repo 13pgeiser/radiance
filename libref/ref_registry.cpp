@@ -362,6 +362,15 @@ static const RadOperandSpec oDspineWalk[] = { OPD("hidden"), OPD("pack"), OPD("r
                                               OPD("anchor"), WGT("head"), WGT("head_scale"),
                                               WGT("nweight"),
                                               WGT("tg"), WGT("tsv"), WGT("bias"), OUT("tokens") };
+/* The sampled form takes the walk's eleven inputs at the same positions, then the request's sampling
+ * values and one f32 draw a draft row, and it reports the drafter's probability of every candidate
+ * beside its token (abi/rad_sample.h: the sampling values are data, never parameters). */
+static const RadOperandSpec oDspineWalkSampled[] = { OPD("hidden"), OPD("pack"), OPD("rms"),
+                                              OPD("cand"), OPD("anchor"), WGT("head"),
+                                              WGT("head_scale"), WGT("nweight"),
+                                              WGT("tg"), WGT("tsv"), WGT("bias"),
+                                              OPD("params"), OPD("uniforms"),
+                                              OUT("tokens"), OUT("q") };
 static const RadParamSpec pDflashTree[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                             P_INT("rank"), P_INT("n_vocab"),
                                             P_INTO("anchor_stride"), P_INT("nodes"),
@@ -1515,6 +1524,16 @@ static const RadOpSchema kSchemas[] = {
   "tie, which is the order `row_topk` returns). `tg[v] = (head[v] * nweight) @ write^T` and "
   "`tsv[v] = sqrt(code_size) * codebook[v] @ [predecessor_gate; prev]^T` are the two folded tables. "
   "Serial in n by construction, like `dflash_select`." },
+{ "dspine_walk_sampled", ARR(pDspineWalk), ARR(oDspineWalkSampled),
+  "DSpine's sampled draft chain: `dspine_walk`'s score drawn from instead of argmaxed, and the "
+  "drafter's probability `q` of every candidate at the row. `q = softmax(score / temp)` narrowed by "
+  "the request's joint top-k / top-p / min-p -- a candidate survives while its rank is under top_k, "
+  "the mass ahead of it has not passed top_p, and it is within min_p of the greatest -- renormalised "
+  "over the survivors, and drawn by inverse CDF against `uniforms[n]`, the draw falling past the last "
+  "survivor taking that survivor. The predecessor is the previous row's draw, so the chain is serial "
+  "like the walk, and the surviving `q` is what rejection sampling divides the target's p by. A row "
+  "whose `params` are greedy (the flag, or temp <= 1e-5, or top_k 1) takes the walk's argmax and "
+  "reports it as certain." },
 { "dflash_markov_greedy", ARR(pDflashMarkov), ARR(oDflashMarkov),
   "The DSpark reference walk: score all vocabulary ids at each position as draft_logit[token] + "
   "sum_r pred[previous_token][r] * succ[token][r], select the greatest score (lower id breaks "
@@ -2570,6 +2589,11 @@ SIMPLE("ref_dspine_walk", "dspine_walk", "draft",
        "DSpine's greedy proposal walk over the target head's candidates",
        "bf16 rows and folded tables, f32 RMS, i32 tokens out; the head is bf16, or E4M3 codes with "
        "a bf16 scale plane per 128x128 block in `head_scale`", ref_dspine_walk),
+SIMPLE("ref_dspine_walk_sampled", "dspine_walk_sampled", "draft",
+       "DSpine's sampled draft chain, with the drafter's probability of what it drew",
+       "the walk's bf16 rows and folded tables and f32 RMS, plus f32 params and draws, i32 tokens and "
+       "f32 q out; the head is bf16, or E4M3 codes with a bf16 scale plane per 128x128 block in "
+       "`head_scale`", ref_dspine_walk_sampled),
 SIMPLE("ref_dflash_markov_greedy", "dflash_markov_greedy", "draft",
        "DSpark's full-vocabulary greedy Markov walk",
        "bf16 logits and codebooks, f32/i32 tile winners, i32 tokens out",

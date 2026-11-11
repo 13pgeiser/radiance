@@ -43,6 +43,7 @@
 
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "rad_sample.h"
 
 #include <cstdint>
 #include <cstring>
@@ -432,6 +433,26 @@ float ref_q8_row(const float* x, int64_t n, float* code);
 
 static inline const RadTensor* t_in(const RadArgs* a, int i) { return rad_arg_in(a, i); }
 static inline bool have(const RadArgs* a, int n) { return rad_args_have(a, n) != 0; }
+
+/* The `params` operand, checked once: the per-row sampling scalars every stage of abi/rad_sample.h
+ * reads. An op that samples takes them as data, never as parameters, because a parameter is frozen
+ * at declare and two requests in one batch differ. */
+struct Rows {
+    const RadSampleParams* p;
+    int64_t                n;
+};
+
+static inline int param_rows(const RadTensor* t, int64_t M, Rows* out) {
+    if (!t || !t->data) return RAD_E_INVAL;
+    /* The row array is a byte blob declared as [rows, sizeof(RadSampleParams)/4] words, the only way
+     * the builder can express a per-row byte size. The dtype must be 32-bit: a 16-bit view could
+     * pass a byte-count check and then misread every row. */
+    if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (numel(t) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
+    out->p = (const RadSampleParams*)t->data;
+    out->n = M;
+    return RAD_OK;
+}
 
 /* ================================================================== parallel loops
  * OpenMP over whole outputs, with an if() clause: a loop with fewer than REF_PAR_MIN units of

@@ -1221,84 +1221,253 @@ int ref_dspine_write(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
-int ref_dspine_walk(const RadArgs* a, RadStream) {
-    if (a->n_t < 12) return RAD_E_INVAL;
-    const RadTensor *hid = &a->t[0], *pk = &a->t[1], *rms = &a->t[2], *cand = &a->t[3],
-                    *anc = &a->t[4], *head = &a->t[5], *hsc = &a->t[6], *nwt = &a->t[7],
-                    *tg = &a->t[8], *tsv = &a->t[9], *bias = &a->t[10], *out = &a->t[11];
-    for (int i = 0; i < 12; ++i)
+/* The two walks' shared state: the eleven inputs they read at the same operand positions, their
+ * geometry, and the strides of the planes their scoring loops walk. */
+struct DspWalk {
+    const RadTensor *hid, *pk, *rms, *cand, *anc, *head, *hsc, *nwt, *tg, *tsv, *bias;
+    int64_t          M, steps, K, R, H, nv, astr;
+    int64_t          hs, ps, xs, ss, gs, ts, ns;   /* the same operands' last strides */
+    bool             coded;
+};
+
+/* The eleven shared inputs, the geometry, and every shape check both forms make, so a call is
+ * refused the same way whichever one it is. `numel(cand)` gives the rows, the way `dflash_select`
+ * reads them; the caller has already refused a short operand list. */
+static int dspine_walk_inputs(const RadArgs* a, DspWalk* w) {
+    if (!have(a, 11)) return RAD_E_INVAL;
+    for (int i = 0; i < 11; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
+    const RadTensor* cand = &a->t[3];
+    w->hid = &a->t[0];  w->pk = &a->t[1];   w->rms = &a->t[2];  w->cand = cand;
+    w->anc = &a->t[4];  w->head = &a->t[5]; w->hsc = &a->t[6];  w->nwt = &a->t[7];
+    w->tg = &a->t[8];   w->tsv = &a->t[9];  w->bias = &a->t[10];
 
     const int64_t K = p_int(a, "top_k", 0), steps = p_int(a, "steps", 0), R = p_int(a, "rank", 0),
                   H = p_int(a, "n_embd", 0), nv = p_int(a, "n_vocab", 0),
                   astr = p_int(a, "anchor_stride", steps + 1);
-    /* Rows come from `cand` [M * steps, K], the way `dflash_select` reads them. */
-    const int64_t M = steps > 0 && K > 0 ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0))
-                                         : 0;
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || H <= 0 || nv <= 0 || astr <= 0)
+    w->M = steps > 0 && K > 0 ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
+    w->steps = steps;  w->K = K;  w->R = R;  w->H = H;  w->nv = nv;  w->astr = astr;
+    if (w->M <= 0 || steps <= 0 || K <= 0 || R <= 0 || H <= 0 || nv <= 0 || astr <= 0)
         return RAD_E_SHAPE;
-    if (rows_of(hid, H) < M * steps || rows_of(pk, 3 * R) < M * steps || rows_of(rms, 1) < M * steps)
+    if (rows_of(w->hid, H) < w->M * steps || rows_of(w->pk, 3 * R) < w->M * steps ||
+        rows_of(w->rms, 1) < w->M * steps)
         return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * steps || numel(nwt) < H || numel(bias) < R)
+    if (numel(w->anc) < (w->M - 1) * astr + 1 || numel(w->nwt) < H || numel(w->bias) < R)
         return RAD_E_SHAPE;
-    if (rows_of(head, H) < nv || rows_of(tg, R) < nv || rows_of(tsv, 2 * R) < nv) return RAD_E_SHAPE;
+    if (rows_of(w->head, H) < nv || rows_of(w->tg, R) < nv || rows_of(w->tsv, 2 * R) < nv)
+        return RAD_E_SHAPE;
     /* A coded head brings a bf16 scale per 128x128 block, [ceil(nv/128)][ceil(H/128)]; a plain head
      * carries `head` itself in that slot, which nothing reads. */
-    const bool coded = head->dtype == RAD_F8E4M3;
+    w->coded = w->head->dtype == RAD_F8E4M3;
     const int64_t kblk = (H + 127) / 128;
-    if (coded && (rows_of(hsc, kblk) < (nv + 127) / 128)) return RAD_E_SHAPE;
+    if (w->coded && (rows_of(w->hsc, kblk) < (nv + 127) / 128)) return RAD_E_SHAPE;
 
-    const int64_t hs = laststride(hid), ps = laststride(pk), xs = laststride(head),
-                  ss = laststride(hsc),
-                  gs = laststride(tg), ts = laststride(tsv), ns = laststride(nwt);
-    REF_PAR_FOR(M * steps * H)
-    for (int64_t m = 0; m < M; ++m) {
-        std::vector<float> msg((size_t)R);
+    w->hs = laststride(w->hid);  w->ps = laststride(w->pk);  w->xs = laststride(w->head);
+    w->ss = laststride(w->hsc);  w->gs = laststride(w->tg);   w->ts = laststride(w->tsv);
+    w->ns = laststride(w->nwt);
+    return RAD_OK;
+}
+
+/* One draft row `r`'s K scores into `s`, given the predecessor token `pid`:
+ * `s[c] = <hidden[r] * nweight, head[cand[r][c]]> + rms[r] * <msg, tg[cand[r][c]]>`, with `msg` the
+ * row's gated message for that predecessor (the caller's scratch, `R` wide). `msg` is the only term
+ * that reads the predecessor, which is why the sampled chain needs no K by K table: it recomputes one
+ * message a step and reuses the row's base term.
+ *
+ * A candidate outside the vocabulary (another rank's id, a padding row) scores -INFINITY, so the
+ * walk's argmax skips it and the chain's softmax gives it nothing; a predecessor outside the
+ * vocabulary contributes no message at all, as in dflash_select. The base term is narrowed once, to
+ * the hidden's own dtype, before the form is added: that rounding is r4d_dspine_bf16.hip's. */
+static void dspine_row_scores(const DspWalk& w, int64_t r, int64_t pid, float* msg, float* s) {
+    const int64_t hb = rowoff(w.hid, r, w.H), qb = rowoff(w.pk, r, 3 * w.R);
+    const float   sc = ldt(w.rms, offlin(w.rms, r));
+    const bool    ok = pid >= 0 && pid < w.nv;
+    const int64_t tb = ok ? rowoff(w.tsv, pid, 2 * w.R) : 0;
+    for (int64_t i = 0; i < w.R; ++i)
+        msg[(size_t)i] = ok
+            ? dspine_sig(ldt(w.pk, qb + i * w.ps) + ldt(w.tsv, tb + i * w.ts) +
+                         ldt(w.bias, offlin(w.bias, i))) *
+                  ldt(w.tsv, tb + (w.R + i) * w.ts)
+            : 0.0f;
+
+    const int64_t cb0 = rowoff(w.cand, r, w.K);
+    for (int64_t k = 0; k < w.K; ++k) {
+        const int64_t cid = ld_int(w.cand->dtype, w.cand->data, cb0 + k);
+        if (cid < 0 || cid >= w.nv) { s[k] = -INFINITY; continue; }
+        const int64_t gb = rowoff(w.tg, cid, w.R);
+        float base = 0.0f, form = 0.0f;
+        if (w.coded) {
+            /* Codes times the scale covering their block, the one f32 product ref_planes.h's
+             * ScaledRows does, so the base term is the decoded head's. */
+            const int64_t cb = rowoff(w.head, cid, w.H), sb = rowoff(w.hsc, cid / 128, (w.H + 127) / 128);
+            for (int64_t i = 0; i < w.H; ++i)
+                base += ldt(w.hid, hb + i * w.hs) * ldt(w.nwt, i * w.ns) *
+                        (ldt(w.head, cb + i * w.xs) * ldt(w.hsc, sb + (i / 128) * w.ss));
+        } else {
+            const int64_t cb = rowoff(w.head, cid, w.H);
+            for (int64_t i = 0; i < w.H; ++i)
+                base += ldt(w.hid, hb + i * w.hs) * ldt(w.nwt, i * w.ns) * ldt(w.head, cb + i * w.xs);
+        }
+        for (int64_t i = 0; i < w.R; ++i) form += msg[(size_t)i] * ldt(w.tg, gb + i * w.gs);
+        s[k] = round_dt(w.hid->dtype, base) + sc * form;
+    }
+}
+
+int ref_dspine_walk(const RadArgs* a, RadStream) {
+    if (!have(a, 12)) return RAD_E_INVAL;
+    const RadTensor *out = &a->t[11];
+    if (!out->data) return RAD_E_INVAL;
+    DspWalk w;
+    RAD_REF_TRY(dspine_walk_inputs(a, &w));
+    if (numel(out) < w.M * w.steps) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(w.M * w.steps * w.H)
+    for (int64_t m = 0; m < w.M; ++m) {
+        std::vector<float> msg((size_t)w.R), s((size_t)w.K);
         /* The first row's predecessor is the block's anchor; after that, the walk's own pick. */
-        int64_t pid = ld_int(anc->dtype, anc->data, offlin(anc, m * astr));
-        for (int64_t l = 0; l < steps; ++l) {
-            const int64_t r = m * steps + l;
-            const int64_t hb = rowoff(hid, r, H), qb = rowoff(pk, r, 3 * R);
-            const float   sc = ldt(rms, offlin(rms, r));
-            /* The predecessor's gate and value, out of the one folded table the greedy path needs.
-             * A padding row's anchor outside the vocabulary contributes nothing, as in dflash_select. */
-            const bool ok = pid >= 0 && pid < nv;
-            const int64_t tb = ok ? rowoff(tsv, pid, 2 * R) : 0;
-            for (int64_t i = 0; i < R; ++i)
-                msg[(size_t)i] = ok
-                    ? dspine_sig(ldt(pk, qb + i * ps) + ldt(tsv, tb + i * ts) +
-                                 ldt(bias, offlin(bias, i))) *
-                          ldt(tsv, tb + (R + i) * ts)
-                    : 0.0f;
-
+        int64_t pid = ld_int(w.anc->dtype, w.anc->data, offlin(w.anc, m * w.astr));
+        for (int64_t l = 0; l < w.steps; ++l) {
+            const int64_t r = m * w.steps + l;
+            dspine_row_scores(w, r, pid, msg.data(), s.data());
             int64_t best = 0;
             float   best_s = -INFINITY;
-            for (int64_t k = 0; k < K; ++k) {
-                const int64_t cid = ld_int(cand->dtype, cand->data, rowoff(cand, r, K) + k);
-                /* A candidate outside the vocabulary (another rank's id, a padding row) can never
-                 * win, so it is skipped rather than failing the launch mid-parallel-region. */
-                if (cid < 0 || cid >= nv) continue;
-                const int64_t cb = rowoff(head, cid, H), gb = rowoff(tg, cid, R);
-                float base = 0.0f, form = 0.0f;
-                if (coded) {
-                    /* Codes times the scale covering their block, the one f32 product ref_planes.h's
-                     * ScaledRows does, so the base term is the decoded head's. */
-                    const int64_t sb = rowoff(hsc, cid / 128, kblk);
-                    for (int64_t i = 0; i < H; ++i)
-                        base += ldt(hid, hb + i * hs) * ldt(nwt, i * ns) *
-                                (ldt(head, cb + i * xs) * ldt(hsc, sb + (i / 128) * ss));
-                } else {
-                    for (int64_t i = 0; i < H; ++i)
-                        base += ldt(hid, hb + i * hs) * ldt(nwt, i * ns) * ldt(head, cb + i * xs);
-                }
-                for (int64_t i = 0; i < R; ++i) form += msg[(size_t)i] * ldt(tg, gb + i * gs);
-                const float v = round_dt(hid->dtype, base) + sc * form;
-                /* The first greatest wins, and `row_topk` returns candidates in decreasing
-                 * probability, so a tie keeps the likelier candidate. */
-                if (v > best_s) { best_s = v; best = k; }
-            }
-            pid = ld_int(cand->dtype, cand->data, rowoff(cand, r, K) + best);
+            /* The first greatest wins, and `row_topk` returns candidates in decreasing
+             * probability, so a tie keeps the likelier candidate. */
+            for (int64_t k = 0; k < w.K; ++k)
+                if (s[k] > best_s) { best_s = s[k]; best = k; }
+            pid = ld_int(w.cand->dtype, w.cand->data, rowoff(w.cand, r, w.K) + best);
             st_int(out->dtype, out->data, offlin(out, r), pid);
+        }
+    }
+    return RAD_OK;
+}
+
+/* DSpine's sampled draft chain: the walk's scores drawn from instead of argmaxed, and the drafter's
+ * probability of the token it drew. Rejection sampling divides the target's p by this q, so a chain
+ * that reported only its tokens could not be verified at all
+ * (sglang_dspine/kernels/dspine.py's `_serial_sample_chain`, whose math `dspine_mlx`'s
+ * `serial_sample_chain` and `filter_probs` copy).
+ *
+ * That reference builds a true-fp32 `[n, K, K]` table first (`serial_rs_table`): the score of every
+ * candidate at every draft row for every predecessor candidate. This op does not. radiance's score
+ * splits into a base term that reads only the row and a form term that reads only the predecessor,
+ * so one message and one score vector per step is the whole row of the table the chain actually
+ * walks, and the K predecessors that are never reached are never scored. See docs/OPS.md.
+ *
+ * The per-request sampling values are data, not parameters, as abi/rad_sample.h requires: `params`
+ * carries the inverse temperature (`1 / temp`, the way `sample_temp` takes it), the filter's `top_k`
+ * over the K candidates, `top_p`, `min_p` and the greedy flag. `uniforms` is one f32 draw a draft
+ * row, the reference's `u` plane: the chain is serial, so a step must not borrow its neighbour's
+ * number, and a plane is what lets a replayed chain draw the same tokens twice. */
+int ref_dspine_walk_sampled(const RadArgs* a, RadStream) {
+    if (!have(a, 15)) return RAD_E_INVAL;
+    const RadTensor *prm = &a->t[11], *uni = &a->t[12], *tok = &a->t[13], *qo = &a->t[14];
+    for (int i = 11; i < 15; ++i)
+        if (!a->t[i].data) return RAD_E_INVAL;
+    DspWalk w;
+    RAD_REF_TRY(dspine_walk_inputs(a, &w));
+    Rows pr;
+    RAD_REF_TRY(param_rows(prm, w.M, &pr));
+    if (numel(uni) < w.M * w.steps || numel(tok) < w.M * w.steps ||
+        numel(qo) < w.M * w.steps * w.K)
+        return RAD_E_SHAPE;
+
+    const int64_t qs = laststride(qo);
+    REF_PAR_FOR(w.M * w.steps * (w.H + w.K))
+    for (int64_t m = 0; m < w.M; ++m) {
+        const RadSampleParams& sp = pr.p[m];
+        /* The paper's own switch (dspine_mlx/dspine_mlx/sglang/sampling.py:37): top_k == 1 or
+         * temperature <= 1e-5 is greedy, and the inverse temperature is clamped at the same 1e-5
+         * (sampling.py:51), so a row that is not greedy cannot overflow the scaling. The house's
+         * per-row flag says the same thing outright. */
+        const bool  greedy = (sp.flags & RAD_SP_GREEDY) != 0 || !(sp.temp > 1e-5f);
+        const float inv_t = 1.0f / (sp.temp > 1e-5f ? sp.temp : 1e-5f);
+        /* The filter's top_k over the K candidates, clamped the way the paper's caller clamps it
+         * (dspine_mlx/dspine_mlx/generate.py:107): a request top_k of 0 or less is unrestricted. */
+        const int64_t kf = sp.top_k <= 0 ? w.K : (sp.top_k > w.K ? w.K : sp.top_k);
+        const float   tp = sp.top_p, mp = sp.min_p;
+
+        std::vector<float> msg((size_t)w.R), s((size_t)w.K), p((size_t)w.K), q((size_t)w.K),
+                           cd((size_t)w.K);
+        int64_t pid = ld_int(w.anc->dtype, w.anc->data, offlin(w.anc, m * w.astr));
+        for (int64_t l = 0; l < w.steps; ++l) {
+            const int64_t r = m * w.steps + l;
+            dspine_row_scores(w, r, pid, msg.data(), s.data());
+            float mx = -INFINITY;
+            for (int64_t k = 0; k < w.K; ++k) if (s[k] > mx) mx = s[k];
+
+            int64_t choice = 0;
+            if (mx == -INFINITY) {
+                /* No candidate of this row is in the vocabulary at all: nothing can win, so the
+                 * chain walks lane 0, which is what the argmax takes here, and calls it certain.
+                 * A padding row, and its token is dropped upstream with the row. */
+                for (int64_t k = 0; k < w.K; ++k) q[(size_t)k] = k == 0 ? 1.0f : 0.0f;
+            } else if (greedy) {
+                for (int64_t k = 0; k < w.K; ++k) {
+                    if (s[k] > s[(size_t)choice]) choice = k;
+                    q[(size_t)k] = 0.0f;
+                }
+                q[(size_t)choice] = 1.0f;
+            } else {
+                /* p = softmax(s * inv_temp), max-subtracted, scaled before the subtraction as the
+                 * reference scales it. An excluded candidate's -INFINITY lands on exp(-inf) = 0, so
+                 * it carries no mass and is never the draw. */
+                const float mxt = mx * inv_t;
+                float sum = 0.0f;
+                for (int64_t k = 0; k < w.K; ++k) {
+                    p[(size_t)k] = ref_exp(s[k] * inv_t - mxt);
+                    sum += p[(size_t)k];
+                }
+                for (int64_t k = 0; k < w.K; ++k) p[(size_t)k] = p[(size_t)k] / sum;
+                float maxp = 0.0f;
+                for (int64_t k = 0; k < w.K; ++k) if (p[(size_t)k] > maxp) maxp = p[(size_t)k];
+
+                /* The joint top-k / top-p / min-p of `filter_probs`: a candidate's rank is how many
+                 * are ahead of it (a tie goes to the lower lane, the order `row_topk` returns),
+                 * `before` is their mass, and it survives while it is inside the top k, its
+                 * predecessors' mass has not passed top_p, and it is within min_p of the greatest. */
+                float wsum = 0.0f;
+                int64_t last = 0;
+                for (int64_t c = 0; c < w.K; ++c) {
+                    int64_t rank = 0;
+                    float   before = 0.0f;
+                    for (int64_t d = 0; d < w.K; ++d) {
+                        const float pd = p[(size_t)d];
+                        if (pd > p[(size_t)c] || (pd == p[(size_t)c] && d < c)) {
+                            ++rank;
+                            before += pd;
+                        }
+                    }
+                    const bool keep =
+                        rank < kf && before <= tp && p[(size_t)c] >= mp * maxp;
+                    q[(size_t)c] = keep ? p[(size_t)c] : 0.0f;
+                    if (keep) last = c;
+                    wsum += q[(size_t)c];
+                }
+                if (wsum > 0.0f) {
+                    float cdf = 0.0f;
+                    for (int64_t k = 0; k < w.K; ++k) {
+                        q[(size_t)k] = q[(size_t)k] / wsum;
+                        cdf += q[(size_t)k];
+                        cd[(size_t)k] = cdf;
+                    }
+                    /* Inverse CDF, and the draw that falls past the last kept lane takes that lane. */
+                    const float threshold = ldt(uni, offlin(uni, r)) * cdf;
+                    int64_t n = 0;
+                    for (int64_t k = 0; k < w.K; ++k) n += cd[(size_t)k] <= threshold ? 1 : 0;
+                    choice = n < last ? n : last;
+                } else {
+                    /* Nothing survives the filter (a row whose top_p is below zero is the only way
+                     * here): the reference divides 0 by 0 and clips to lane 0. Zeros are reported
+                     * instead, because a NaN in `q` would poison the acceptance it is read for. */
+                    for (int64_t k = 0; k < w.K; ++k) q[(size_t)k] = 0.0f;
+                }
+            }
+
+            pid = ld_int(w.cand->dtype, w.cand->data, rowoff(w.cand, r, w.K) + choice);
+            st_int(tok->dtype, tok->data, offlin(tok, r), pid);
+            const int64_t qb = rowoff(qo, r, w.K);
+            for (int64_t k = 0; k < w.K; ++k) stt(qo, qb + k * qs, q[(size_t)k]);
         }
     }
     return RAD_OK;

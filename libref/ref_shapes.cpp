@@ -4279,16 +4279,18 @@ int ref_dspine_write_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     o.t(act_dt(p, n_p), { M, n });             /* y */
     return o.finish("dspine_write", operand, out);
 }
-int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+/* Both DSpine walks share their eleven inputs and the geometry that sizes them; the sampled one
+ * adds the sampling values, the per-row draws, and the drafter's probabilities. The `dtype` names the
+ * head, since that is what picks the row. The bridge's rows stay bf16 beside a coded head (the block
+ * declares them at its activation dtype), and both folded tables are bf16 whatever the head is. */
+static int dspine_walk_shape(const RadParam* p, int n_p, int operand, const char* op, bool sampled,
+                             RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), steps = gi(p, n_p, "steps", 0), K = gi(p, n_p, "top_k", 0);
     const int64_t R = gi(p, n_p, "rank", 0), H = gi(p, n_p, "n_embd", 0), nv = gi(p, n_p, "n_vocab", 0);
     const int64_t astr = gi(p, n_p, "anchor_stride", steps + 1);
     if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || H <= 0 || nv <= 0 || astr <= 0)
         return RAD_E_UNSUPPORTED;
     const int64_t rows = M * steps;
-    /* `dtype` names the head, since that is what picks the row. The bridge's rows stay bf16 beside
-     * a coded head (the block declares them at its activation dtype), and both folded tables are
-     * bf16 whatever the head is. */
     const uint32_t hd = act_dt(p, n_p);
     const bool coded = hd == (uint32_t)RAD_F8E4M3;
     const uint32_t ad = coded ? (uint32_t)RAD_BF16 : hd;
@@ -4306,6 +4308,18 @@ int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t((uint32_t)RAD_BF16, { nv, R });                          /* tg */
     o.t((uint32_t)RAD_BF16, { nv, 2 * R });                      /* tsv */
     o.t((uint32_t)RAD_F32, { R });                               /* bias */
+    if (sampled) {
+        sample_params(o, M, 0, 0);                               /* params: temp, top_k, top_p, min_p */
+        /* One f32 draw a draft row in [0, 1), the chain's own: a serial walk may not reuse a step. */
+        o.t_fill((uint32_t)RAD_F32, { rows }, (uint32_t)RAD_FILL_SIGMOID, 0);
+    }
     o.t_idx_dt((uint32_t)RAD_I32, { M, steps }, nv, -1, 0);      /* tokens */
-    return o.finish("dspine_walk", operand, out);
+    if (sampled) o.t((uint32_t)RAD_F32, { rows, K });            /* q: the drafter's odds a candidate */
+    return o.finish(op, operand, out);
+}
+int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return dspine_walk_shape(p, n_p, operand, "dspine_walk", false, out);
+}
+int ref_dspine_walk_sampled_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return dspine_walk_shape(p, n_p, operand, "dspine_walk_sampled", true, out);
 }

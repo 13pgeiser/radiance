@@ -1245,6 +1245,7 @@ TEST(op_vocabulary) {
          * from failing with "site 'host' is unavailable for this band". */
         "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
         "row_rms", "dspine_read", "dspine_gate", "dspine_write", "dspine_walk",
+        "dspine_walk_sampled",
         "dflash_markov_greedy", "dflash_markov_greedy_f32",
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
@@ -9911,6 +9912,251 @@ TEST(dspine_walk_scores_the_head_and_the_bridge_form) {
     CHECK_EQ(tok0.iat(1), 1LL);
 }
 
+/* The sampled chain is the walk's scores drawn from instead of argmaxed, and it reports the drafter's
+ * probability of what it drew. Every expected number here comes from the rule by hand, not from the
+ * implementation: p is the softmax of the scores over the K candidates, a candidate survives while it
+ * is inside the top k, the mass ahead of it has not passed top_p, and it is within min_p of the
+ * greatest, q is the survivors renormalised, and the drawn lane is how many steps of q's running sum
+ * are at or below the row's uniform. */
+TEST(dspine_walk_sampled_draws_the_ladder_by_hand) {
+    constexpr int H = 2, NV = 8, K = 4, STEPS = 3;
+    const float L3 = 1.0986123f;                        /* ln 3, so exp(-ln 3) is a third */
+    T hid(RAD_F32, {STEPS, H}); hid.f({1, 0,   1, 0,   1, 0});
+    T pack(RAD_F32, {STEPS, 3}); pack.f({0, 0, 0,   0, 0, 0,   0, 0, 0});
+    T rms(RAD_F32, {STEPS}); rms.f({1, 1, 1});
+    T cand(RAD_I32, {STEPS, K}); cand.n({1, 2, 3, 4,   1, 2, 3, 4,   1, 2, 3, 4});
+    T anc(RAD_I32, {4}); anc.n({0, 0, 0, 0});
+    T head(RAD_F32, {NV, H}); head.f({0, 0,   0, 0,   -L3, 0,   -L3, 0,   -L3, 0,   0, 0,   0, 0,   0, 0});
+    T nwt(RAD_F32, {H}); nwt.f({1, 1});
+    /* tg all zero: the form term is dead, so the predecessor cannot reach these rows and every step
+     * faces the same ladder. */
+    T tg(RAD_F32, {NV, 1}); tg.f({0, 0, 0, 0,   0, 0, 0, 0});
+    T tsv(RAD_F32, {NV, 2}); tsv.f({0, 0,   0, 0,   0, 0,   0, 0,   0, 0,   0, 0,   0, 0,   0, 0});
+    T bias(RAD_F32, {1}); bias.f({0});
+    T uni(RAD_F32, {STEPS}); uni.f({0.4f, 0.7f, 0.99f});
+    T tok(RAD_I32, {1, STEPS});
+    T q(RAD_F32, {STEPS, K});
+    SP sp(1);
+    A a; a.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp.operand()).t(uni).t(tok).t(q)
+          .i("M", 1).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", a));
+    /* Scores {0, -ln3, -ln3, -ln3} at every step, so p = {1, 1/3, 1/3, 1/3} over a total of 2:
+     * q = {1/2, 1/6, 1/6, 1/6} (the filter drops nothing at top_k = K, top_p = 1, min_p = 0) and the
+     * running sum is {1/2, 2/3, 5/6, 1}. 0.4 sits below the first rung, 0.7 between the second and
+     * third, 0.99 past the third, so the lanes are 0, 2, 3: tokens 1, 3, 4. */
+    for (int r = 0; r < STEPS; ++r) {
+        CHECK_NEAR(q.at(r * K + 0), 1.0f / 2.0f, 1e-6);
+        CHECK_NEAR(q.at(r * K + 1), 1.0f / 6.0f, 1e-6);
+        CHECK_NEAR(q.at(r * K + 2), 1.0f / 6.0f, 1e-6);
+        CHECK_NEAR(q.at(r * K + 3), 1.0f / 6.0f, 1e-6);
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += q.at(r * K + k);
+        CHECK_NEAR(sum, 1.0f, 1e-6);                    /* q is a distribution, not a confidence */
+    }
+    CHECK_EQ(tok.iat(0), 1LL);
+    CHECK_EQ(tok.iat(1), 3LL);
+    CHECK_EQ(tok.iat(2), 4LL);
+    /* The emitted token is where q is greatest: the draw of row 0 took the 1/2 lane. */
+    CHECK_EQ(tok.iat(0), cand.iat(0));
+    CHECK(q.at(0) > q.at(1) && q.at(0) > q.at(2) && q.at(0) > q.at(3));
+
+    /* top_k = 3 drops the fourth lane (three candidates are ahead of it), so q renormalises over the
+     * mass that remains: {1/2, 1/6, 1/6} over 5/6 is {3/5, 1/5, 1/5, 0}, the running sum is
+     * {3/5, 4/5, 1, 1}, and no draw can pass the last survivor: 0.9 and 0.999999 both stop at the
+     * same third lane, while 0.5 still falls below the first rung. */
+    T uni3(RAD_F32, {STEPS}); uni3.f({0.9f, 0.999999f, 0.5f});
+    T tok3(RAD_I32, {1, STEPS});
+    T q3(RAD_F32, {STEPS, K});
+    SP sp3(1);
+    sp3[0].top_k = 3;
+    A b; b.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp3.operand()).t(uni3).t(tok3).t(q3)
+          .i("M", 1).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", b));
+    for (int r = 0; r < STEPS; ++r) {
+        CHECK_NEAR(q3.at(r * K + 0), 0.6f, 1e-6);
+        CHECK_NEAR(q3.at(r * K + 1), 0.2f, 1e-6);
+        CHECK_NEAR(q3.at(r * K + 2), 0.2f, 1e-6);
+        CHECK_NEAR(q3.at(r * K + 3), 0.0f, 1e-6);
+    }
+    CHECK_EQ(tok3.iat(0), 3LL);
+    CHECK_EQ(tok3.iat(1), 3LL);
+    CHECK_EQ(tok3.iat(2), 1LL);
+
+    /* min_p = 0.35 keeps only what reaches 0.35 of the greatest p, and 0.35 times 1/2 is 0.175,
+     * above the 1/6 the other three carry: one candidate survives, its q is 1 whatever the draw. */
+    T uni4(RAD_F32, {STEPS}); uni4.f({0.01f, 0.6f, 0.999999f});
+    T tok4(RAD_I32, {1, STEPS});
+    T q4(RAD_F32, {STEPS, K});
+    SP sp4(1);
+    sp4[0].min_p = 0.35f;
+    A c; c.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp4.operand()).t(uni4).t(tok4).t(q4)
+          .i("M", 1).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", c));
+    for (int r = 0; r < STEPS; ++r) {
+        CHECK_NEAR(q4.at(r * K + 0), 1.0f, 1e-6);
+        for (int k = 1; k < K; ++k) CHECK_NEAR(q4.at(r * K + k), 0.0f, 1e-6);
+        CHECK_EQ(tok4.iat(r), 1LL);
+    }
+}
+
+/* The chain is serial: step l reads the token step l-1 drew. The base term is zeroed from step 1 on
+ * (rows 1 and 2 of `hid` are zeros), so the form term alone decides those rows and the predecessor's
+ * codebook row is the only thing that moves them. */
+TEST(dspine_walk_sampled_chains_steps_and_never_writes_back) {
+    constexpr int H = 2, NV = 8, K = 4, STEPS = 3;
+    const float L3 = 1.0986123f;
+    T hid(RAD_F32, {STEPS, H}); hid.f({1, 0,   0, 0,   0, 0});
+    T pack(RAD_F32, {STEPS, 3}); pack.f({0, 0, 0,   0, 0, 0,   0, 0, 0});
+    T rms(RAD_F32, {STEPS}); rms.f({1, 1, 1});
+    T cand(RAD_I32, {STEPS, K}); cand.n({1, 2, 3, 4,   1, 2, 3, 4,   1, 2, 3, 4});
+    T anc(RAD_I32, {4}); anc.n({0, 0, 0, 0});
+    T head(RAD_F32, {NV, H}); head.f({0, 0,   0, 0,   -L3, 0,   -L3, 0,   -L3, 0,   0, 0,   0, 0,   0, 0});
+    T nwt(RAD_F32, {H}); nwt.f({1, 1});
+    T tg(RAD_F32, {NV, 1}); tg.f({0, 1, 1, -1,   -1, 0, 0, 0});
+    /* Each row is the gate half then the value half: token 0 (the anchor) has no value, so step 0
+     * sees the ladder alone; tokens 1, 2 and 4 carry a value of 4 through a closed gate (sigmoid 0 =
+     * a half, so a message of 2); token 3 opens its gate (sigmoid 4 = 0.9820138, so 3.928055). */
+    T tsv(RAD_F32, {NV, 2}); tsv.f({0, 0,   0, 4,   0, 4,   4, 4,   0, 4,   0, 0,   0, 0,   0, 0});
+    T bias(RAD_F32, {1}); bias.f({0});
+    T uni(RAD_F32, {STEPS}); uni.f({0.4f, 0.995f, 0.4f});
+    T tok(RAD_I32, {1, STEPS});
+    T q(RAD_F32, {STEPS, K});
+    SP sp(1);
+    A a; a.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp.operand()).t(uni).t(tok).t(q)
+          .i("M", 1).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", a));
+    /* The two messages these rows can carry: a closed gate (sigmoid 0) times a value of 4 is 2, and
+     * token 3's open gate is 4 times sigmoid 4. Four scores of {x, x, -x, -x} give the greatest p of
+     * 1 / (2 + 2 exp(-2x)), which is what the rule says and what is checked here, evaluated in double.
+     * Step 0: the anchor's message is 0, so p = {1/2, 1/6, 1/6, 1/6} and 0.4 takes lane 0: token 1.
+     * Step 1 reads token 1's message of 2, so p = {0.4910069, 0.4910069, 0.0089931, 0.0089931} and the
+     * running sum is {0.4910069, 0.9820138, 0.9910069, 1}. 0.995 sits past the third rung: lane 3,
+     * token 4. Step 2 reads token 4's message of 2 again, and 0.4 falls below the first rung: token 1. */
+    const auto top = [](double x) { return (float)(1.0 / (2.0 + 2.0 * std::exp(-2.0 * x))); };
+    const float p2 = top(0.5 * 4.0), p3 = top(4.0 / (1.0 + std::exp(-4.0)));
+    CHECK_EQ(tok.iat(0), 1LL);
+    CHECK_EQ(tok.iat(1), 4LL);
+    CHECK_EQ(tok.iat(2), 1LL);
+    for (int r = 0; r < STEPS; ++r) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += q.at(r * K + k);
+        CHECK_NEAR(sum, 1.0f, 1e-6);
+    }
+    CHECK_NEAR(q.at(1 * K + 0), p2, 1e-6);
+    CHECK_NEAR(q.at(1 * K + 3), (1.0f - 2.0f * p2) / 2.0f, 1e-6);
+
+    /* The same draw at step 1 lands elsewhere once step 0 drew token 3 instead of token 1: that
+     * token's gate is open, so the scores are 3.9280551 times {1, 1, -1, -1}, p is
+     * {0.4998064, 0.4998064, 0.0001936, 0.0001936} and the second rung is at 0.9996128, above 0.995, so
+     * step 1 takes lane 1: token 2, and step 2 reads token 2's closed gate and takes token 1. One
+     * changed draw moved its own step and the next one, and no earlier step. */
+    T uni2(RAD_F32, {STEPS}); uni2.f({0.7f, 0.995f, 0.4f});
+    T tok2(RAD_I32, {1, STEPS});
+    T q2(RAD_F32, {STEPS, K});
+    A b; b.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp.operand()).t(uni2).t(tok2).t(q2)
+          .i("M", 1).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", b));
+    CHECK_EQ(tok2.iat(0), 3LL);
+    CHECK_EQ(tok2.iat(1), 2LL);
+    CHECK_EQ(tok2.iat(2), 1LL);
+    CHECK_NEAR(q2.at(1 * K + 0), p3, 1e-6);
+
+    /* A draw changed only at the last step leaves every earlier step and its q exactly as they
+     * were, which is the direction the chain runs: causality along the row. */
+    T uni3(RAD_F32, {STEPS}); uni3.f({0.4f, 0.995f, 0.7f});
+    T tok3(RAD_I32, {1, STEPS});
+    T q3(RAD_F32, {STEPS, K});
+    A c; c.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp.operand()).t(uni3).t(tok3).t(q3)
+          .i("M", 1).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 4).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", c));
+    CHECK_EQ(tok3.iat(0), tok.iat(0));
+    CHECK_EQ(tok3.iat(1), tok.iat(1));
+    CHECK_EQ(tok3.iat(2), 2LL);                         /* 0.7 passes the first rung of 0.4910069 */
+    for (int r = 0; r < 2; ++r)
+        for (int k = 0; k < K; ++k) CHECK_NEAR(q3.at(r * K + k), q.at(r * K + k), 0.0f);
+}
+
+/* At temperature 1 with a draw of 0.999999 the chain takes the same token the argmax walk takes, and
+ * its q is the softmax mass of that token: the greedy round is the peaked case of the sampled one,
+ * not a separate path. The head terms are 40 apart, and the form term cannot reach 2, so the greatest
+ * score is separated from the rest by e^-40: the mass of the winner is 1 to within 1e-6. */
+TEST(dspine_walk_sampled_at_a_peaked_row_is_the_argmax_walk) {
+    constexpr int H = 2, NV = 8, K = 4, STEPS = 3, M = 2;
+    T hid(RAD_F32, {M * STEPS, H}); hid.f({1, 0,   1, 0,   1, 0,   1, 0,   1, 0,   1, 0});
+    T pack(RAD_F32, {M * STEPS, 3}); pack.f({0, 0, 0,   0, 0, 0,   0, 0, 0,   0, 0, 0,   0, 0, 0,   0, 0, 0});
+    T rms(RAD_F32, {M * STEPS}); rms.f({1, 1, 1, 1, 1, 1});
+    /* Row 0 of each sequence holds an invalid candidate, the way a short block's tail lane does. */
+    T cand(RAD_I32, {M * STEPS, K});
+    cand.n({-1, 2, 3, 4,   1, 5, 6, 7,   2, 6, 7, 3,   1, 2, 3, 4,   1, 5, 6, 7,   2, 6, 7, 3});
+    T anc(RAD_I32, {M * 2}); anc.n({0, 0,   -1, 0});   /* the second sequence anchors outside the vocabulary */
+    T head(RAD_F32, {NV, H}); head.f({0, 0,   40, 0,   80, 0,   120, 0,   160, 0,   200, 0,   240, 0,   280, 0});
+    T nwt(RAD_F32, {H}); nwt.f({1, 1});
+    T tg(RAD_F32, {NV, 1}); tg.f({0, 0, 0.25f, -0.25f,   0.5f, 0.5f, -0.5f, 0.25f});
+    T tsv(RAD_F32, {NV, 2}); tsv.f({0, 0,   0, 4,   0, 4,   4, 4,   0, 4,   0, 4,   0, 4,   0, 4});
+    T bias(RAD_F32, {1}); bias.f({0});
+    T uni(RAD_F32, {M * STEPS}); uni.f({0.999999f, 0.999999f, 0.999999f, 0.999999f, 0.999999f, 0.999999f});
+    T tok(RAD_I32, {M, STEPS}), gtok(RAD_I32, {M, STEPS});
+    T q(RAD_F32, {M * STEPS, K}), gq(RAD_F32, {M * STEPS, K});
+    T walk(RAD_I32, {M, STEPS});
+    SP sp(M), gsp(M);
+    for (int m = 0; m < M; ++m) gsp[(size_t)m].flags = RAD_SP_GREEDY;
+    A a; a.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(sp.operand()).t(uni).t(tok).t(q)
+          .i("M", M).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 2).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", a));
+    A g; g.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias)
+          .t(gsp.operand()).t(uni).t(gtok).t(gq)
+          .i("M", M).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 2).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk_sampled", g));
+    A w; w.t(hid).t(pack).t(rms).t(cand).t(anc).t(head).t(head).t(nwt).t(tg).t(tsv).t(bias).t(walk)
+          .i("M", M).i("steps", STEPS).i("top_k", K).i("rank", 1).i("n_embd", H).i("n_vocab", NV)
+          .i("anchor_stride", 2).s("dtype", "f32");
+    CHECK_OK(run("dspine_walk", w));
+    /* Both sequences walk the same candidates: 4, then 7, then 7 (the head rises with the token id,
+     * so the greatest id in the row's candidate set wins every step). */
+    for (int m = 0; m < M; ++m)
+        for (int l = 0; l < STEPS; ++l) {
+            CHECK_EQ(tok.iat(m * STEPS + l), walk.iat(m * STEPS + l));
+            CHECK_EQ(gtok.iat(m * STEPS + l), walk.iat(m * STEPS + l));
+        }
+    CHECK_EQ(walk.iat(0), 4LL);
+    CHECK_EQ(walk.iat(1), 7LL);
+    CHECK_EQ(walk.iat(2), 7LL);
+    for (int r = 0; r < M * STEPS; ++r) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += q.at(r * K + k);
+        CHECK_NEAR(sum, 1.0f, 1e-6);
+    }
+    /* Row 0's winner is lane 3 and its invalid lane carries no mass at all. */
+    CHECK_NEAR(q.at(3), 1.0f, 1e-6);
+    CHECK_NEAR(q.at(0), 0.0f, 1e-6);
+    CHECK_NEAR(q.at(1 * K + 3), 1.0f, 1e-6);            /* row 1's winner is lane 3, token 7 */
+    CHECK_NEAR(q.at(2 * K + 2), 1.0f, 1e-6);            /* row 2's winner is lane 2, token 7 */
+    /* The greedy flag reports one-hot q instead: the same token, taken certainly. */
+    for (int r = 0; r < M * STEPS; ++r) {
+        const int64_t win = tok.iat(r);
+        int lane = -1;
+        for (int k = 0; k < K; ++k) lane = cand.iat(r * K + k) == win ? k : lane;
+        CHECK(lane >= 0);
+        for (int k = 0; k < K; ++k)
+            CHECK_NEAR(gq.at(r * K + k), k == lane ? 1.0f : 0.0f, 1e-9f);
+    }
+}
+
 /* The DSpark reference scores all vocabulary entries after applying the Markov bias. Both
  * sequences choose tokens outside their base-logit top 16; step 1 conditions on the prior greedy
  * choice, and the step-0 tie across tile boundaries resolves to the lower token id. */
@@ -10568,6 +10814,9 @@ std::vector<Geo> geometries() {
         G("dspine_walk", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                      .i("n_embd", 16).i("n_vocab", 30).i("anchor_stride", 4)
                                      .s("dtype", "bf16")),
+        G("dspine_walk_sampled", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
+                                         .i("n_embd", 16).i("n_vocab", 30).i("anchor_stride", 4)
+                                         .s("dtype", "bf16")),
         G("dflash_markov_greedy", "M", 2, a.i("M", R).i("steps", 3).i("rank", 32)
                                              .i("n_vocab", 130).i("anchor_stride", 1)
                                              .s("dtype", "bf16")),

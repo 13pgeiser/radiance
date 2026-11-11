@@ -39,28 +39,6 @@
 
 using namespace ref;
 
-namespace {
-
-/* The params operand, checked once. */
-struct Rows {
-    const RadSampleParams* p;
-    int64_t                n;
-};
-
-static inline int param_rows(const RadTensor* t, int64_t M, Rows* out) {
-    if (!t || !t->data) return RAD_E_INVAL;
-    /* The row array is a byte blob declared as [rows, sizeof(RadSampleParams)/4] u32, the only way
-     * the builder can express a per-row byte size. The dtype must be 32-bit: a 16-bit view could
-     * pass a byte-count check and then misread every row. */
-    if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return RAD_E_DTYPE;
-    if (numel(t) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
-    out->p = (const RadSampleParams*)t->data;
-    out->n = M;
-    return RAD_OK;
-}
-
-}  /* namespace */
-
 /* ------------------------------------------------------------------ the history window */
 /* The window both history stages read: `hist_off` and `hist_len` address the row's own row of the
  * history plane, clamped to it, and `last_n` keeps the tail of that span (the most recent tokens).
