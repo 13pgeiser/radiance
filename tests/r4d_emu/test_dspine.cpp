@@ -1,21 +1,29 @@
-/* DSpine's five rows: r4d_dspine_bf16.hip under the SIMT emulator, against libref's own host
- * references (ref_row_rms, ref_dspine_read, ref_dspine_gate, ref_dspine_write, ref_dspine_walk).
+/* DSpine's six rows: r4d_dspine_bf16.hip under the SIMT emulator, against libref's own host
+ * references (ref_row_rms, ref_dspine_read, ref_dspine_gate, ref_dspine_write, ref_dspine_walk,
+ * ref_dspine_walk_sampled).
  *
  * libref.so is the oracle, not a second hand-written port: a device kernel that rounds somewhere
  * else shows as a byte difference rather than as two implementations that are wrong together.
  * ctest points $RADIANCE_HOME at the build tree's radiance_home.
  *
- * Four of the five are held byte for byte. dspine_read's code is one thread's sequential sum, in
+ * Five of the six are held byte for byte. dspine_read's code is one thread's sequential sum, in
  * the reference's order; dspine_gate has nothing to reduce and its sigmoid takes exp in double as
  * libref's does; dspine_write is one product and one sum, both f32 and neither contracted, so its
  * one narrowing is the store's; dspine_walk's tokens must match exactly. row_rms is held to a
  * tolerance: a wave sums its row where the reference sums it in order, so the f32 RMS lands a few
  * ulp apart. The walk's base term is the same wave sum, which is why its cases keep the choices far
  * apart, and one random case reports how often they are not.
+ *
+ * The sixth row, dspine_walk_sampled, has no device kernel yet (the reference is landing first, so
+ * the sampled rule is reviewable before it reaches the engine). Its case therefore drives libref.so
+ * alone, through the plugin's exports, and holds the chain to the rule and to its own argmax walk:
+ * see sampled_case.
  */
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "rad_sample.h"
 #include "r4d_plugin.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,10 +41,10 @@ static void fail(const std::string& what) {
     if (g_fails <= 20) std::printf("FAIL %s\n", what.c_str());
 }
 
-/* libref's five rows through the plugin's own exports, or nulls (as tests/r4d_emu/test_lora.cpp
+/* libref's six rows through the plugin's own exports, or nulls (as tests/r4d_emu/test_lora.cpp
  * reaches libref for the LoRA pair). */
-static void load_libref(LaunchFn out[5]) {
-    for (int i = 0; i < 5; ++i) out[i] = nullptr;
+static void load_libref(LaunchFn out[6]) {
+    for (int i = 0; i < 6; ++i) out[i] = nullptr;
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home || !*home) return;
     const std::string p = std::string(home) + "/kernels/libref.so";
@@ -47,11 +55,12 @@ static void load_libref(LaunchFn out[5]) {
     auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
     auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
     if (!cnt || !at) return;
-    const char* ops[5] = { "row_rms", "dspine_read", "dspine_gate", "dspine_write", "dspine_walk" };
+    const char* ops[6] = { "row_rms", "dspine_read", "dspine_gate", "dspine_write", "dspine_walk",
+                           "dspine_walk_sampled" };
     for (int i = 0; i < cnt(); ++i) {
         const RadKernelInfo* k = at(i);
         if (!k || !k->op) continue;
-        for (int j = 0; j < 5; ++j)
+        for (int j = 0; j < 6; ++j)
             if (!std::strcmp(k->op, ops[j])) out[j] = k->launch;
     }
 }
@@ -99,6 +108,15 @@ struct Pair {
     }
     bool ok() const { return dev == RAD_OK && ref == RAD_OK; }
 };
+
+/* One implementation over the pair's own operands, for a row with no device kernel yet. The output
+ * tensors already point at their buffers, so nothing is re-pointed here. */
+static int run1(Pair& c, LaunchFn r) {
+    RadArgs a{};
+    a.p = c.p.data(); a.n_p = (int)c.p.size();
+    a.t = c.t.data(); a.n_t = (int)c.t.size();
+    return r ? r(&a, nullptr) : -1;
+}
 
 /* ------------------------------------------------------------------------ row_rms */
 static double g_rms_worst = 0.0;
@@ -382,11 +400,165 @@ static void walk_fp8_case(LaunchFn dev, LaunchFn ref, std::mt19937& rng) {
                           " bytes of token ids");
 }
 
+/* DSpine's sampled draft chain, driven through libref.so only: this row has no device kernel yet.
+ * The case therefore compares the shipped library against the rule it implements and against its own
+ * argmax walk, loaded from the same library, rather than against a second hand-written port.
+ *
+ * The peaked fixture is the paper's degeneracy: the head carries one distinct multiple of 64 per
+ * candidate and the form term is zero, so every score is at least 64 below the greatest and the
+ * softmax of the row is the winner alone (exp(-64) is 1.6e-28, far below any tolerance). A draw of
+ * 0.999999 then lands on the winner at every step, which is the token dspine_walk takes, and its q is
+ * the whole mass: 1. The random fixture is where the interesting properties live: q is a distribution
+ * over the survivors of the filter at every step, and a draw changed at one step cannot move any
+ * earlier step of that sequence. The greedy flag is the paper's own greedy round, so its tokens are
+ * the walk's on any data, and its q is one-hot. */
+static long long g_samp_rows = 0, g_samp_tok_bad = 0, g_samp_q_bad = 0, g_samp_back = 0,
+                 g_samp_shift = 0;
+static void sampled_case(LaunchFn walk, LaunchFn samp, std::mt19937& rng, long long M, long long steps,
+                         long long K, long long R, long long H, long long V, long long astr,
+                         bool peaked, const char* tag) {
+    ++g_cases;
+    const long long rows = M * steps, pw = (long long)(sizeof(RadSampleParams) / 4);
+    std::vector<uint16_t> hid((size_t)rows * H, 0), pk((size_t)rows * 3 * R, 0), tg((size_t)V * R, 0),
+                        tsv((size_t)V * 2 * R, 0), hd((size_t)V * H, 0);
+    std::vector<float> rms((size_t)rows, 1.0f), nwt((size_t)H, 1.0f), bias((size_t)R, 0.0f);
+    std::vector<int32_t> cand((size_t)rows * K), anc((size_t)(M * astr)), tok((size_t)rows, -7),
+                        wtok((size_t)rows, -11), gtok((size_t)rows, -13);
+    std::vector<float> uni((size_t)rows), q((size_t)rows * K, -1.0f), gq((size_t)rows * K, -1.0f);
+    std::vector<RadSampleParams> prm((size_t)M), gprm((size_t)M);
+    if (peaked) {
+        /* One column carries the row, so the base term is the head's own entry: 64 times the token id,
+         * exact in bf16 for the ids these cases draw (V stays at or below 64, so 64 times the id needs
+         * at most six significant bits). Candidates are drawn apart, so no two lanes of a row tie and
+         * the greatest score is unique. */
+        for (long long r = 0; r < rows; ++r) hid[(size_t)(r * H)] = rad_f32_to_bf16(64.0f);
+        for (long long v = 0; v < V; ++v) hd[(size_t)(v * H)] = rad_f32_to_bf16((float)v);
+        for (long long r = 0; r < rows; ++r)
+            for (long long k = 0; k < K; ++k) cand[(size_t)(r * K + k)] = (int32_t)((r * 3 + k * 5 + 1) % V);
+        if (rows > 1) cand[0] = -1;                     /* a lane outside the vocabulary, skipped */
+    } else {
+        bf16_fill(hid, rng, 0.5, false);
+        bf16_fill(hd, rng, 0.5, false);
+        bf16_fill(pk, rng, 0.5, false);
+        bf16_fill(tg, rng, 1.0, false);
+        bf16_fill(tsv, rng, 1.0, false);
+        f32_fill(bias, rng, 0.5);
+        for (auto& e : rms) e = 0.5f + (float)(rng() % 64) / 8.0f;
+        for (auto& e : uni) e = (float)(rng() % 1000) / 1000.0f;
+        std::uniform_int_distribution<int32_t> vids(0, (int32_t)V - 1);
+        for (auto& e : cand) e = vids(rng);
+        for (auto& e : anc) e = vids(rng);
+        if (rows > 1) cand[0] = -1;
+        if (rows > 2) cand[1] = (int32_t)V + 5;
+        if (astr >= 1 && M > 1) anc[astr] = -2;
+    }
+    /* The peaked fixture's anchor is token 0, and its form term is zero either way. */
+    /* The paper's request for a sampled chain: temperature 1, nothing filtered, not greedy
+     * (dspine_mlx/dspine_mlx/sglang/sampling.py:37 keeps such a row off the greedy path). */
+    for (auto& e : prm) {
+        std::memset(&e, 0, sizeof e);
+        e.temp = 1.0f; e.top_p = 1.0f; e.min_p = 0.0f; e.top_k = (int32_t)K;
+    }
+    gprm = prm;
+    for (auto& e : gprm) e.flags = RAD_SP_GREEDY;
+    if (peaked) for (auto& e : uni) e = 0.999999f;
+
+    std::vector<RadParam> p = { pi("M", M), pi("steps", steps), pi("top_k", K), pi("rank", R),
+                                pi("n_embd", H), pi("n_vocab", V), pi("anchor_stride", astr),
+                                ps("dtype", "bf16") };
+    Pair c;
+    c.who = std::string("dspine_walk_sampled ") + tag + " M " + std::to_string(M) + " steps " +
+            std::to_string(steps) + " K " + std::to_string(K) + " R " + std::to_string(R) + " H " +
+            std::to_string(H);
+    c.t = { plane(hid.data(), RAD_BF16, rows, H), plane(pk.data(), RAD_BF16, rows, 3 * R),
+            packed(rms.data(), RAD_F32, rows), plane(cand.data(), RAD_I32, rows, K),
+            packed(anc.data(), RAD_I32, M * astr), plane(hd.data(), RAD_BF16, V, H),
+            plane(hd.data(), RAD_BF16, V, H), packed(nwt.data(), RAD_F32, H),
+            plane(tg.data(), RAD_BF16, V, R), plane(tsv.data(), RAD_BF16, V, 2 * R),
+            packed(bias.data(), RAD_F32, R), plane(prm.data(), RAD_U32, M, pw),
+            packed(uni.data(), RAD_F32, rows), plane(tok.data(), RAD_I32, M, steps, steps),
+            plane(q.data(), RAD_F32, rows, K) };
+    c.p = p;
+    if (int rc = run1(c, samp)) return fail(c.who + ": sampled row returned " + std::to_string(rc));
+
+    Pair w;
+    w.who = c.who + " (the walk)";
+    w.t = { c.t[0], c.t[1], c.t[2], c.t[3], c.t[4], c.t[5], c.t[6], c.t[7], c.t[8], c.t[9], c.t[10],
+            plane(wtok.data(), RAD_I32, M, steps, steps) };
+    w.p = p;
+    if (int rc = run1(w, walk)) return fail(w.who + " returned " + std::to_string(rc));
+
+    Pair g;
+    g.who = c.who + " (greedy flag)";
+    g.t = c.t;
+    g.t[11] = plane(gprm.data(), RAD_U32, M, pw);
+    g.t[13] = plane(gtok.data(), RAD_I32, M, steps, steps);
+    g.t[14] = plane(gq.data(), RAD_F32, rows, K);
+    g.p = p;
+    if (int rc = run1(g, samp)) return fail(g.who + " returned " + std::to_string(rc));
+
+    for (long long r = 0; r < rows; ++r) {
+        ++g_samp_rows;
+        float sum = 0.0f;
+        for (long long k = 0; k < K; ++k) sum += q[(size_t)(r * K + k)];
+        if (std::fabs(sum - 1.0f) > 1e-5f) ++g_samp_q_bad;      /* q is a distribution, not 1/mass */
+        /* The greedy round takes the walk's token on any data and reports it as certain. */
+        if (gtok[(size_t)r] != wtok[(size_t)r]) ++g_samp_tok_bad;
+        int ones = 0;
+        for (long long k = 0; k < K; ++k) ones += gq[(size_t)(r * K + k)] == 1.0f ? 1 : 0;
+        if (ones != 1) ++g_samp_q_bad;
+        if (!peaked) continue;
+        /* The peaked row: the draw lands where the walk lands, and the mass there is the row's own
+         * softmax mass, which is 1 because the runner-up is 256 score points behind. */
+        if (tok[(size_t)r] != wtok[(size_t)r]) ++g_samp_tok_bad;
+        int lane = -1;
+        for (long long k = 0; k < K; ++k) lane = cand[(size_t)(r * K + k)] == tok[(size_t)r] ? (int)k : lane;
+        if (lane < 0) { ++g_samp_q_bad; continue; }
+        if (std::fabs(q[(size_t)(r * K + lane)] - 1.0f) > 1e-6f) ++g_samp_q_bad;
+        for (long long k = 0; k < K; ++k)
+            if (k != lane && std::fabs(q[(size_t)(r * K + k)]) > 1e-6f) ++g_samp_q_bad;
+    }
+    if (peaked) return;
+
+    /* Causality along the chain: a draw changed at one row must leave every earlier row of that
+     * sequence exactly as it was, in its token and in its q. Any change has to land at the row or
+     * after it, because the chain is serial and a step reads its predecessor's token only. */
+    std::vector<int32_t> btok((size_t)rows);
+    std::vector<float> bu(rows), buq((size_t)rows * K);
+    for (long long idx = 0; idx < rows; ++idx) {
+        bu = uni;
+        bu[(size_t)idx] = uni[(size_t)idx] < 0.5f ? 0.9876543f : 0.0123457f;
+        std::fill(btok.begin(), btok.end(), -1);
+        std::fill(buq.begin(), buq.end(), -1.0f);
+        Pair b;
+        b.who = c.who + " (draw at row " + std::to_string(idx) + ")";
+        b.t = c.t;
+        b.t[12] = packed(bu.data(), RAD_F32, rows);
+        b.t[13] = plane(btok.data(), RAD_I32, M, steps, steps);
+        b.t[14] = plane(buq.data(), RAD_F32, rows, K);
+        b.p = p;
+        if (int rc = run1(b, samp)) return fail(b.who + " returned " + std::to_string(rc));
+        const long long m = idx / steps;
+        long long moved = 0;
+        for (long long l = 0; l < steps; ++l) {
+            const long long r = m * steps + l;
+            if (l < idx - m * steps) {
+                if (btok[(size_t)r] != tok[(size_t)r]) ++g_samp_back;
+                for (long long k = 0; k < K; ++k)
+                    if (buq[(size_t)(r * K + k)] != q[(size_t)(r * K + k)]) ++g_samp_back;
+                continue;
+            }
+            moved += btok[(size_t)r] != tok[(size_t)r] ? 1 : 0;
+        }
+        g_samp_shift += moved;      /* a draw that lands again is legal, so it is only counted */
+    }
+}
+
 int main() {
-    LaunchFn f[5];
+    LaunchFn f[6];
     load_libref(f);
-    if (!f[0] || !f[1] || !f[2] || !f[3] || !f[4]) {
-        std::printf("dspine: libref's five rows not found ($RADIANCE_HOME/kernels/libref.so): "
+    if (!f[0] || !f[1] || !f[2] || !f[3] || !f[4] || !f[5]) {
+        std::printf("dspine: libref's six rows not found ($RADIANCE_HOME/kernels/libref.so): "
                     "nothing to compare against\n");
         return 1;
     }
@@ -426,6 +598,11 @@ int main() {
         walk_case(dev[4], f[4], rng, 8, 15, 16, 512, 512, 1024, 4, 0, 0, "random 512");
     walk_case(dev[4], f[4], rng, 2, 15, 16, 512, 5120, 256, 16, 0, 0, "random n_embd 5120");
     walk_case(dev[4], f[4], rng, 8, 15, 16, 512, 5120, 1024, 16, 0, 2, "spread n_embd 5120");
+    /* The sampled chain, libref only: the peaked degeneracy first, then the chain itself. */
+    sampled_case(f[4], f[5], rng, 2, 4, 8, 32, 64, 64, 4, true, "peaked");
+    sampled_case(f[4], f[5], rng, 2, 4, 4, 32, 16, 32, 4, true, "peaked small");
+    sampled_case(f[4], f[5], rng, 3, 5, 8, 32, 512, 256, 4, false, "random");
+    sampled_case(f[4], f[5], rng, 2, 7, 32, 512, 5120, 1024, 16, false, "random n_embd 5120");
     std::printf("dspine: %d cases, %d failure(s); row_rms worst relative error %.3g (a wave sum "
                 "against a sequential one); dspine_read %d bytes off, dspine_gate %d bytes off, "
                 "dspine_write %lld bytes off, dspine_walk %lld of %lld tokens off\n",
@@ -434,5 +611,9 @@ int main() {
     std::printf("dspine_walk fp8 head: %lld token(s) off their reference, %lld bytes where the "
                 "coded head and the bf16 head disagree\n",
                 g_fp8_bad, g_fp8_off);
+    std::printf("dspine_walk_sampled (libref only, no device kernel yet): %lld rows; %lld token(s) "
+                "off the walk or its greedy round, %lld q row(s) not a distribution or not one-hot, "
+                "%lld earlier row(s) moved by a later draw, %lld row(s) a changed draw moved\n",
+                g_samp_rows, g_samp_tok_bad, g_samp_q_bad, g_samp_back, g_samp_shift);
     return g_fails != 0;
 }
