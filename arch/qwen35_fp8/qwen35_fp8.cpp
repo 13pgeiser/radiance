@@ -643,6 +643,11 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     /* The target's head over the raw rows. Asking the block for its head width keeps the buffer
      * consistent with the op declared over it, as DFlash2 does. */
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dspine::head_rows(dg)});
+    /* A coded head's `logits_gemm` row writes f32 (libr4d/r4d_rows.cpp's logits_gemm_fp8), and
+     * `row_topk` reads only bf16, so the block narrows it in a pass of its own. Declared only for
+     * such a head, so a bf16 head pays nothing for the arm it does not take. */
+    if (weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16) != RAD_BF16)
+        dw.dlog32 = decl_b(b, nm.f("df_dlog32"), RAD_F32, {sr, Dspine::head_rows(dg)});
     /* The walk reads `cand`/`unary` at `top_k` per row, the width its own op declares, so the
      * rescore works in a plane kRerankR wide and `row_topk_merge` narrows it (rad_block_dspine.h).
      * The planes are sized as DFlash2 sizes its own: the wide set only where logit_rerank can read

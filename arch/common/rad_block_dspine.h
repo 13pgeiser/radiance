@@ -120,6 +120,8 @@
 #include "rad_arch.h"
 #include "rad_fp8.h"
 
+#include <cstring>              /* std::strcmp on the head's dtype name */
+
 namespace rad {
 namespace arch {
 
@@ -172,6 +174,7 @@ struct Dspine {
         rad_buf sel_h = 0; /* [srows, n_embd]  the gathered rows, in the engine's out_ids order */
         rad_buf sel_q = 0; /* [srows, 3 * rank]  the same rows' last-layer packed values */
         rad_buf sel_r = 0; /* [srows]          f32  their RMS */
+        rad_buf dlog32 = 0;/* [srows, head_rows(g)] f32  raw @ head^T, when the head is coded */
         rad_buf dlog  = 0; /* [srows, head_rows(g)] bf16  raw @ head^T */
         rad_buf cand  = 0; /* [srows, top_k] i32  candidate token ids, global */
         rad_buf unary = 0; /* [srows, top_k] f32  and their logits */
@@ -239,7 +242,8 @@ struct Dspine {
     rad_op op_pack = 0, op_gate = 0, op_write[MAX_LAYERS] = {}, op_delta = 0;
 
     /* ---- the tail */
-    rad_op op_gather = 0, op_gather_q = 0, op_gather_r = 0, op_logits = 0, op_topk = 0, op_walk = 0;
+    rad_op op_gather = 0, op_gather_q = 0, op_gather_r = 0, op_logits = 0, op_dlog = 0, op_cast = 0,
+           op_topk = 0, op_walk = 0;
     rad_op op_rerank = 0;                   /* the candidates rescored against the target's head */
     rad_op op_narrow = 0;     /* that set narrowed to `cand`/`unary`, the walk's own width */
     /* The target's lm_head, set by the plugin before declare when logit_rerank can read it (fp8 or
@@ -642,20 +646,35 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                           RAD_STR("dtype", "f32")),
                                RAD_NOWEIGHTS),
                         {w.rms}, {w.sel_r});
-    /* The rescore's own predicate, spelled once, needs the planes the plugin sized; see `rerank`
-     * below, where the sharded-head test joins it. `rerank_pre` is the same question asked before
-     * the coarse GEMM, which the rescore makes redundant. */
-    const bool rerank_pre = w_lm && cfg.top_k <= kRerankR && kRerankR % cfg.top_k == 0;
-    /* The candidate set is the target's head over the raw rows, bf16, f32 accumulate. Declared only
-     * without the rescore: `logit_rerank` scores sel_h against the head's rows itself (its own dot
-     * product in libref/ref_moe.cpp), so with the rescore on this GEMM would feed nothing, and over
-     * an fp8 head it resolves no device row and drags the walk to the host with it. */
-    if (!rerank_pre)
+    /* The candidate set is the target's head over the raw rows. A bf16 head goes through
+     * `gemm_nt`, whose bf16 row writes bf16 logits, as it always did. A coded head cannot: a
+     * quantised head has no `gemm_nt` row, so the projection is `logits_gemm`, the vocabulary
+     * edge's own op, whose `logits_gemm_fp8` and `logits_gemm_i8` rows read the head's codes and
+     * scales and write f32 (libr4d/r4d_rows.cpp). That is the shape DFlash2's 2-bit draft head is
+     * scored in (rad_block_dflash2.h's op_drerank, over the head mtp_fp8.h declares at its own
+     * op_logits). Both feeds are declared unconditionally: `row_topk` below is the rescore's
+     * proposer, so no arm of the drafter runs without it. */
+    const bool coded_head = std::strcmp(head_dtype, "bf16") != 0;
+    if (coded_head)
+    op_dlog = rw(b, RAD_OP(b, "logits_gemm",
+                           RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n_vocab", head_rows(g)),
+                                      RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_head)),
+                    {w.sel_h}, {w.dlog32});
+    else
     op_logits = rw(b, RAD_OP(b, "gemm_nt",
                              RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
                                         RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(w_head)),
                       {w.sel_h}, {w.dlog});
+    /* `row_topk` has one row, `rowtopk_bf16`, and it reads bf16 (its C_IN("dtype", "bf16")), so the
+     * f32 feed is narrowed first: one more element pass, kRerankR of a whole vocabulary's worth. */
+    if (coded_head)
+    op_cast = rw(b, RAD_OP(b, "cast",
+                           RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", head_rows(g)),
+                                      RAD_STR("from", "f32"), RAD_STR("to", "bf16")),
+                           RAD_NOWEIGHTS),
+                    {w.dlog32}, {w.dlog});
     /* Exact rescoring when the target's head can be read row by row, the way DFlash2 rescores
      * (rad_block_dflash2.h's op_drerank): the coarse head proposes its top kRerankR, `logit_rerank`
      * scores those against the target's head and re-sorts, and `row_topk_merge` narrows the best
@@ -668,6 +687,11 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
     const bool rerank = w_lm && (head_sharded(g) || g.world <= 1) && cfg.top_k <= kRerankR &&
                         kRerankR % cfg.top_k == 0;
     if (!rerank) top_w = cfg.top_k;
+    if (coded_head && !w.dlog32) {
+        fprintf(stderr, "radiance: dspine was given a coded head (%s) but no f32 plane for its "
+                        "logits\n", head_dtype);
+        return RAD_E_INVAL;
+    }
     const rad_buf ct = rerank ? w.rcand  : w.cand;
     const rad_buf ut = rerank ? w.runary : w.unary;
     if (rerank && (!ct || !ut || !w.rpairs)) {
@@ -676,12 +700,12 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                 (unsigned)ut, (unsigned)w.rpairs);
         return RAD_E_INVAL;
     }
-    /* Without the rescore the coarse top-K is the candidate set; with it, `logit_rerank` below
-     * proposes and sorts its own from the raw rows, so `dlog` has no reader. */
-    if (!rerank)
+    /* The coarse top-K always runs: without the rescore it is the candidate set, and with it the
+     * wide planes are `logit_rerank`'s own input list, which that op only rescores and re-sorts --
+     * an id it cannot read becomes a pad, so an unfed plane would propose one id forever. */
     op_topk = rw(b, RAD_OP(b, "row_topk",
                            RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
-                                      RAD_INT("R", top_w), RAD_STR("dtype", g.dtype)),
+                                      RAD_INT("R", top_w), RAD_STR("dtype", "bf16")),
                            RAD_NOWEIGHTS),
                     {w.dlog}, {ct, ut});
     if (rerank) {
@@ -842,14 +866,17 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
                 brows(w.sel_q, S));
     RAD_ISSUE_N(c, op_gather_r, S, RAD_B(w.rms), praw(batch->out_ids, RAD_I32, S),
                 brows(w.sel_r, S));
-    if (op_logits)
-        RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
     /* Rescored, the coarse top-K lands in the wide planes and the merge puts the walk's own
      * top_k-wide set back where it always was. */
     const rad_buf ct = op_rerank ? w.rcand  : w.cand;
     const rad_buf ut = op_rerank ? w.runary : w.unary;
-    if (op_topk)
-        RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(ct, S), brows(ut, S));
+    if (op_dlog)
+        RAD_ISSUE_N(c, op_dlog, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog32, S));
+    else
+        RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_head), brows(w.dlog, S));
+    if (op_cast)
+        RAD_ISSUE_N(c, op_cast, S, brows(w.dlog32, S), brows(w.dlog, S));
+    RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(ct, S), brows(ut, S));
     if (op_rerank) {
         RAD_ISSUE_N(c, op_rerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.rcand, S),
                     brows(w.rcand, S), brows(w.runary, S), brows(w.rpairs, S));
