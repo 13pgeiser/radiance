@@ -558,7 +558,9 @@ for the block's first row, every parent before its child. Inside the block (keys
 ordinary row does, except that a window is measured from the block's first position plus the row's
 depth, the position its token takes once its path is committed. Causal layers only. libref serves
 `attn_paged_tree`; libr4d `attn_paged_qrow_tree` at h256/gqa2 on the split-KV decode kernel and at
-every geometry of the windowed kernels, to 64 rows a block.
+every geometry of the windowed kernels, to 64 rows a block, and `attn_paged_tree` at h256/gqa6 on
+the split-KV decode kernel over each of its four cache layouts (bf16, fp8, fp8_v4, k6_v4), to 16
+rows a sequence (six waves, where the chain's band stops at ten rows).
 
 | op | params | operands |
 |---|---|---|
@@ -2424,6 +2426,9 @@ wrong.
 | `gdn_recurrent_update` | `q_len`(range) `head_k` `head_v` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt | `q`,`k`,`v`,`a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`?,`norm_w`w? → `o`,`o_q`?,`o_scale`? |
 | `gdn_conv_recurrent_update` | `q_len`(range) `head_k` `head_v` `conv_width` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt | `x`, `conv_w`w, `conv_b`w?, `conv_state`:inout, `conv_idx`, `a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`,`norm_w`w → `o`,`o_q`?,`o_scale`? |
 | `gdn_conv_recurrent_update_had` | `q_len`(range) `head_k` `head_v` `conv_width` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt `group`/opt | `x`, `conv_w`w, `conv_b`w?, `conv_state`:inout, `conv_idx`, `a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`,`norm_w`w → `o`,`o_q`,`o_scale` |
+| `gdn_conv_update_tree` | as `gdn_conv_update` | as `gdn_conv_update`; `spec_parent` |
+| `gdn_recurrent_update_tree` | as `gdn_recurrent_update` | as `gdn_recurrent_update`; `spec_parent` |
+| `gdn_conv_recurrent_update_tree` | as `gdn_conv_recurrent_update` | as `gdn_conv_recurrent_update`; `spec_parent` |
 | `gdn_gated_rmsnorm` | `M`(range) `channels` `eps`:f64 `act`:str | `x`, `z`, `w`w → `o` |
 
 **`kda_update` is Kimi delta attention with per-channel decay.** Per token and head it
@@ -2546,6 +2551,28 @@ before the per-(token, head) amax, for an out projection stored rotated (`i8a8h`
 byte-identical to `gdn_conv_recurrent_update` followed by `had_quant_act_i8g`. `group` 256 is
 IQ8R's, one scale per two value heads (`o_scale` `[tokens, n_head_v / 2]`), each head still rotated
 on its own.
+
+**The `_tree` forms** (`gdn_conv_update_tree`, `gdn_recurrent_update_tree`,
+`gdn_conv_recurrent_update_tree`, and libr4d's `gdn_conv_recurrent_update_had_tree`, which takes
+`_had`'s `group` too) run the decode ops over a tree verify (`rad_drafter_tree`): the chain op's parameters and operands, then
+`spec_parent`, `[rows]` i32, the step's `RadBatch::spec_parent` as on `attn_paged_tree`. Row t of a
+sequence continues from row `spec_parent[t]` of that sequence: -1 is the committed state, which a
+sequence's first row always continues, and -2, an ordinary causal row, the row before it. A row's
+convolution taps are its ancestors' inputs, newest first, and above the block's first row the
+committed history; its recurrent state is its parent's with the row applied. Everything the ops
+leave behind stays indexed by row -- the conv window's entry `conv_width - 2 + t`, the anchor
+form's factor record t, the outputs -- and the core moves the accepted path's entries and records
+to the front once the acceptance is known (`ADV_COMPACT`, path[t] to t + 1; the record layout is
+`abi/rad_gdn_anchor.h`), so the next step's `num_accepted` names a prefix exactly as it does after
+a chain and both rollback contracts hold unchanged. libref serves the three under both state
+forms, each row's result that of its root path run as a chain. libr4d serves the two folds, anchor
+form, at `head_k` = `head_v` = 128 and up to 16 rows a sequence (the 16 records a head's block
+holds). Its workgroup holds one state and a tree needs one a branch, so it keeps the anchor S0 in
+registers and computes every row in low-rank form: along a root path a_1..a_d,
+`S_X w = e^{G_X} S0 w + sum_j e^{G_X - G_{a_j}} u_{a_j} (k_{a_j} . w)`, so a row costs two dots
+against S0 plus a few scalars a path row, and no row waits on another's state traffic. The outputs
+are the chain's up to rounding, not to the byte; the records, and so the committed state the next
+step replays, are the chain's bytes.
 
 **The output gate `z` may be a column slice**, on both `gdn_recurrent_update` and
 `gdn_gated_rmsnorm`. The delta-net block projects `[q|k|v|z]` in one GEMM

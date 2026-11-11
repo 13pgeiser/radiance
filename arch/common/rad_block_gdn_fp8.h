@@ -129,6 +129,13 @@ struct GdnFP8 {
     /* Whether op_cr writes the out projection's codes; otherwise q_o follows it. */
     bool    cr_codes = false;
     int64_t cr_rows = 0;
+    /* Tree verification (rad_drafter_tree): the fold's `_tree` form over a step's decode rows,
+     * which honours RadBatch::spec_parent (a row continues from its parent's state and
+     * convolution window). Declared only when `tree` is set before declare; 0 where no library
+     * serves it, which the architecture reads as "no trees". */
+    bool    tree = false;
+    rad_op  op_cr_tree = 0;
+    int64_t cr_tree_rows = 0;
     /* Set by the architecture after declare: a `prefetch` of the out-projection's leading bytes
      * (decl_prefetch, rad_arch.h), issued beside the decode recurrent update on steps of up to
      * pf_out_rows rows and pf_out_seqs sequences. 0 where none is declared. */
@@ -363,7 +370,35 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));
         }
-        if (op_cr) cr_rows = hi;
+        /* The fold's window is the conv cache's depth, conv_width - 2 + 1 + max_spec, which
+         * its kernel holds in registers: a deployment drafting deeper keeps the pair. */
+        if (op_cr && g.max_spec + 1 <= hi) cr_rows = hi;
+    }
+    if (tree && g.max_spec > 0) {
+        /* The chain fold's codes and `group` (cr_codes above): the rotated form where the chain's
+         * is, `group` 256 where the chain's pairs value heads. */
+        const bool had = w.o.q8_rot && cr_codes;
+        const bool wide = had && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
+        const char* name = had ? "gdn_conv_recurrent_update_had_tree"
+                               : "gdn_conv_recurrent_update_tree";
+        const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
+        const RadParam tp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v),
+                                RAD_INT("conv_width", cfg.conv_width),
+                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                RAD_STR("state_form", "anchor"),
+                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+        const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
+        if (rad_op_declared(b, name) && g.max_spec + 1 <= hi)
+            op_cr_tree = rw(b, rad_decl_op(b, name, tp,
+                                           (int)(sizeof tp / sizeof *tp) - (wide ? 0 : 1), tw, 4),
+                            {w.in.x, w.ab}, {w.o.x});
+        if (op_cr_tree && cr_codes) {
+            const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
+            RAD_ARCH_TRY(rad_op_writes(b, op_cr_tree, oq, 2));
+        }
+        if (op_cr_tree) cr_tree_rows = hi;
     }
 
     RAD_ARCH_TRY(q_o.declare(b, g, w.o, v_dim));
@@ -516,7 +551,22 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             rad_lane(c, 0);
         }
     }
-    if (D > 0 && op_cr && qd <= cr_rows) {
+    /* A tree step (rad_drafter_tree): the decode rows' verify blocks are trees. */
+    if (D > 0 && op_cr_tree && batch->spec_parent && batch->draft_pass == 0 &&
+        qd <= cr_tree_rows) {
+        RAD_ISSUE_N(c, op_cr_tree, qd,
+                    bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                    praw(cv_idx, RAD_I32, D),
+                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
+                    praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    bcol(w.in.x, conv_dim, v_dim, DT), RAD_W(w_out_norm), brows(w.o.x, DT),
+                    cr_codes ? brows(w.o.cq(), DT) : RAD_NONE,
+                    cr_codes ? brows(w.o.cs(), DT) : RAD_NONE,
+                    praw(batch->spec_parent, RAD_I32, DT));
+        if (w.o.cq() && !cr_codes) q_o.step(c, T, 0, DT);
+    } else if (D > 0 && op_cr && qd <= cr_rows) {
         RAD_ISSUE_N(c, op_cr, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),

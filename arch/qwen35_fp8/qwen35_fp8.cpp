@@ -190,6 +190,10 @@ struct Model {
      * the whole block. If a container carries both, only DFlash2 is declared, being the better
      * drafter on this target. */
     bool          have_df = false;
+    /* Tree verification (RadBuildCtx::draft_tree): every trunk layer has its tree form -- the
+     * attention's attn_paged_tree, the delta net's gdn_conv_recurrent_update_tree -- and the
+     * drafter proposes trees once it has declared dflash_tree too. */
+    bool          tree = false;
     Dflash2       df{};
     Dflash2::Wire dfw{};
     rad_kvgroup   kv_draft = 0;
@@ -329,6 +333,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dc.prefetch    = kPrefetchBytes;   /* reads beside the drafter's all-reduces (at tp > 1) */
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
+    /* A tree (m.tree, asked before the trunk) is `max_spec` nodes grown over the lattice of the
+     * block the drafter was trained at: the block is the trained one and
+     * `num-speculative-tokens` counts nodes (15: the block's 7 drafts and 8 more branches). */
+    {
+        const long long tb = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
+        if (m.tree && tb > 1) {
+            dc.block      = tb;
+            dc.tree_nodes = ctx->max_spec;
+        }
+    }
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
     dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
     dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
@@ -461,7 +475,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     /* The proposal buffer (RadDrafterDecl::proposal): a DFlash2 pass proposes through the
      * selector, never through the sampler's token buffer. */
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+    const int64_t nodes = dc.tree_nodes > 0 ? dc.tree_nodes : dc.steps();
+    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
+    /* Trees: the selector's lattice grown best-first, each edge weighed by the softmax of its
+     * scores over a temperature; 1.25 as on the Gemma 4 31B's DFlash2 drafter and in
+     * zedongpeng.com/blog/2026/qwen38-4090-decode. */
+    if (m.tree) {
+        dc.tree      = true;
+        dc.tree_temp = 1.25;
+        dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
+    }
 
     /* --draft-coupling (RadBuildCtx::draft_coupling): the walk samples each draft from Q, its
      * scores' softmax over the best eight candidates, and the sampler couples the target's own draw
@@ -496,6 +519,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), dw));
     m.have_df = true;
+    m.tree = m.df.cfg.tree;   /* false where dflash_tree did not resolve or the walk is coupled */
+    if (!m.tree && nodes != dc.steps()) {
+        fprintf(stderr, "radiance: a DFlash2 tree of %lld nodes needs dflash_tree, which no library "
+                        "serves here; the block's chain is %lld\n", (long long)nodes,
+                (long long)dc.steps());
+        return RAD_E_UNSUPPORTED;
+    }
 
     /* Block drafter: a context pass mirroring the trunk step, then one pass filling the whole
      * block. `mask_token_id` is read only here and travels in the drafter declaration. `window`
@@ -509,7 +539,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
      * head runs over rows 1..depth (rad_builder.h, RadDrafterDecl::block). */
     drf.block          = dc.block;
     drf.proposal       = dw.tokens;
-    drf.proposal_pitch = dc.steps();
+    drf.proposal_pitch = nodes;
     drf.window         = dc.window;
     drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
     if (drf.mask_token < 0) {
@@ -519,6 +549,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         return RAD_E_FORMAT;
     }
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.tree) {
+        RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
+        rad_note(b, "DFlash2 drafter: a tree of %lld nodes a step (softmax temperature %.3g) over "
+                    "the lattice of its %lld-row block, verified in %lld rows", (long long)nodes,
+                 dc.tree_temp, (long long)dc.block, (long long)nodes + 1);
+    }
     if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
@@ -1108,6 +1144,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * unfolded: it is a separate chain over its own residual buffer and saves only two launches a
      * step. */
     m.layers.resize((size_t)m.n_main);
+    /* Tree verification for a DFlash2 drafter (RadBuildCtx::draft_tree, which the engine sets
+     * from this plugin's probe; rad_drafter_tree): asked of every layer here, before the drafter,
+     * and used only if every layer has its tree form. Only where more nodes are asked for than
+     * the block's chain holds: at the drafter's own depth (the default) a tree of that many
+     * nodes measured level with the chain, so the chain stays and the graph is mainline's. */
+    const long long tree_chain = rad_meta_geti(meta, "draft.dflash_config.block_size", 8) - 1;
+    const bool tree_want = ctx->max_spec > tree_chain && m.n_taps > 0 && ctx->draft_tree != 0;
+    bool tree_all = tree_want;
 #if !QWEN35_MOE
     /* GPTQ calibration over the trunk's own int8 codes (rad_calib_full.h, site_i8): one rank, the
      * serial step. The scratch is the widest input's square, the feed-forward's. */
@@ -1129,6 +1173,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
         const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
+        lay.attn.tree = lay.gdn.tree = tree_want;
 
         const char* pre = "model.language_model.layers";
         if (lay.full) {
@@ -1162,6 +1207,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, gc, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
         }
+        if (tree_want && !(lay.full ? lay.attn.op_attn_tree : lay.gdn.op_cr_tree))
+            tree_all = false;
 
         Ffn::Src ms{};
 #if QWEN35_MOE
@@ -1378,6 +1425,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the DFlash2 drafter (rad_block_dflash2.h), at absolute layers n_main.. of its own KV
      * group. `n_taps` is non-zero only when `draft.architectures` names a DFlash model and
      * max_spec is positive. */
+    if (tree_want && !tree_all)
+        rad_note(b, "DFlash2 tree: no library serves a tree verify for every layer here "
+                    "(attn_paged_tree, gdn_conv_recurrent_update_tree); the drafter proposes a "
+                    "chain");
+    m.tree = tree_all;
     if (m.n_taps > 0) {
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
         if (nextn > 0)
@@ -1822,6 +1874,18 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;   /* trained at exactly this block; any other is a refusal */
+        /* Its proposals verified as a tree (dflash_tree, rad_drafter_tree), where the trunk's
+         * layers have their tree forms (declare falls back to the chain where one has none);
+         * `num-speculative-tokens` then counts the tree's nodes, up to 15. Qwen3.8-27B IQ6R-S-V4 on
+         * one R9700, i8 KV, greedy, eight prompts of 800 tokens, one stream: the chain of 7 71.1
+         * tok/s, a tree of 13 nodes 87.4. RADIANCE_QWEN_TREE=0 keeps the chain. The routed
+         * builds keep the chain: no tree has been measured on them. */
+#if !QWEN35_MOE
+        {
+            const char* e = std::getenv("RADIANCE_QWEN_TREE");
+            out->tree_pays = e && e[0] == '0' ? 0 : 1;
+        }
+#endif
         return RAD_OK;
     }
     if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0)

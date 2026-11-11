@@ -122,6 +122,11 @@ struct AttnGatedFP8 {
     rad_op     op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op     op_attn = 0, op_kv_store = 0, op_gq = 0;
     rad_op     op_attn_gq = 0;          /* attn_paged + gate_quant_fp8 or gate_had_quant_i8g */
+    /* Tree verification (rad_drafter_tree): `attn_paged_tree` over a step's decode rows, which
+     * honours RadBatch::spec_parent. Declared only when `tree` is set before declare; 0 where no
+     * library serves it, which the architecture reads as "no trees". */
+    bool       tree = false;
+    rad_op     op_attn_tree = 0;
     /* kv_store_streamed: the host mirror always, the ring slot when `res` says the block is resident
      * (docs/OPS.md). Zero when no row serves it; a streamed group then fails the step. */
     rad_op     op_kv_stream = 0;
@@ -352,6 +357,26 @@ inline int AttnGatedFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int
         rad_op_reads(b, op_attn, rd,
                      (qsa_sel && qsa_sequ) ? (qsa_nsel ? 4 : 3) : 1);
         rad_op_writes(b, op_attn, &w.attn.x, 1);
+    }
+
+    /* The tree form over the decode rows: a verify block of 1 + max_spec rows a sequence. Dense
+     * attention only; a layer with a QSA selection keeps the chain. */
+    if (tree && op_attn && !(qsa_sel && qsa_sequ) && rad_op_declared(b, "attn_paged_tree")) {
+        const int64_t thi = std::min<int64_t>(g.max_tok, std::max<int64_t>(1, g.max_spec + 1));
+        op_attn_tree = rad_decl_op(b, "attn_paged_tree",
+                         RAD_PARAMS(RAD_RANGE("q_len", 1, thi), RAD_INT("head_dim", g.head_dim),
+                                    RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                    RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                    RAD_INT("block_size",
+                                            kv_block > 0 ? kv_block : (int64_t)RAD_KV_BLOCK),
+                                    RAD_INT("max_seqs", g.max_seqs),
+                                    RAD_INT("max_ctx", g.max_ctx),
+                                    RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                         RAD_NOWEIGHTS);
+        if (op_attn_tree) {
+            rad_op_reads(b, op_attn_tree, &w.q, 1);
+            rad_op_writes(b, op_attn_tree, &w.attn.x, 1);
+        }
     }
 
     /* The resolve belongs here rather than in the indexer: it must follow this layer's store,
@@ -810,9 +835,28 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         const int64_t pitch = kvb ? kvb->block_table_pitch : 0;
         const int32_t qp = batch->max_q_len_prefill > 0 ? batch->max_q_len_prefill
                                                         : batch->max_q_len;
-        if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
+        /* A tree step (rad_drafter_tree): the decode rows' verify blocks see, inside the block,
+         * only their ancestors (RadBatch::spec_parent), so those rows go through the tree form.
+         * Where one launch serves the whole step beside a short chunk, the ordinary form runs
+         * over every row first and the tree form rewrites the decode rows, which come first. */
+        const bool tree_step = op_attn_tree && batch->spec_parent && batch->draft_pass == 0 &&
+                               D > 0;
+        const int32_t qd = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
+                               ? batch->max_q_len_decode : batch->max_q_len;
+        auto tree_rows = [&]() {
+            RAD_ISSUE_N(c, op_attn_tree, qd,
+                        brows(w.q, DT), kv_cache(kv, layer),
+                        praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                        brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
+        };
+        if (tree_step && D == batch->n_seq) {
+            tree_rows();
+        } else if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
             batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
             const int64_t P = batch->n_seq - D;
+            if (tree_step) tree_rows();
+            else
             RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
                         brows(w.q, DT), kv_cache(kv, layer),
                         praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
@@ -833,6 +877,7 @@ inline void AttnGatedFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         /* cu_seqlens: verify rows may be of different lengths. */
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(w.attn.x, T));
+            if (tree_step) tree_rows();
         }
     }
 

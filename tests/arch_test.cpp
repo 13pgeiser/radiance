@@ -8575,6 +8575,58 @@ TEST(qwen35_fp8_dflash2_drafter_takes_a_power_of_two_block) {
     }
 }
 
+/* Asked for trees (RadBuildCtx::draft_tree), the DFlash2 drafter keeps its trained block of 8 and
+ * grows `max_spec` nodes over it: every trunk layer declares its tree form (the attention's
+ * attn_paged_tree, the delta net's fold over a tree), the selector is dflash_tree, and the core is
+ * told the parents. Not asked, or asked at the block's own depth, nothing of it is declared. */
+TEST(qwen35_fp8_dflash2_drafter_grows_a_tree_over_its_trained_block) {
+    MetaKV mk = with_dflash2(q35fp8_meta());
+    for (int tree = 0; tree < 2; ++tree) {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, tree ? 15 : 7);
+        ctx.draft_tree = tree;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int64_t n_attn = 0, n_gdn = 0, n_full = 0, n_sel = 0;
+        for (const RecOp& o : b.ops) {
+            n_attn += o.op == "attn_paged_tree";
+            n_gdn  += o.op == "gdn_conv_recurrent_update_tree";
+            n_full += o.op == "attn_paged";
+            n_sel  += o.op == "dflash_tree";
+        }
+        CHECK_EQ(b.drafter_parents != 0, tree != 0);
+        CHECK_EQ(n_sel > 0, tree != 0);
+        CHECK_EQ(b.drafter.block, 8);
+        CHECK_EQ(b.drafter.depth, tree ? 15 : 7);
+        CHECK_EQ(n_attn > 0, tree != 0);
+        CHECK_EQ(n_gdn > 0, tree != 0);
+        if (tree) {
+            const RecBuf* par = find_b(b, "dflash_parents");
+            REQUIRE(par != nullptr);
+            CHECK_EQ(par->d.shape[1], 15);
+            CHECK(noted(b, "a tree of 15 nodes a step"));
+        }
+        (void)n_full;
+    }
+    {   /* Asked at the drafter's own depth, the chain stays and nothing of a tree is declared. */
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.draft_tree = 1;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int64_t n_tree = 0;
+        for (const RecOp& o : b.ops)
+            n_tree += o.op == "attn_paged_tree" || o.op == "gdn_conv_recurrent_update_tree" ||
+                      o.op == "dflash_tree";
+        CHECK_EQ(n_tree, 0);
+        CHECK_EQ(b.drafter_parents, 0);
+        CHECK_EQ(b.drafter.depth, 7);
+    }
+    {   /* The probe asks for trees; RADIANCE_QWEN_TREE=0 is the way out. */
+        RadArchProbe p{};
+        CHECK_OK(qwen35_fp8::probe(mk.meta(), &p));
+        CHECK_EQ(p.tree_pays, 1);
+    }
+}
+
 /* The block drafter's engine step (verify, context pass, query pass) lints clean at one and two
  * ranks, and its bf16 GEMMs run once a pass. */
 TEST(qwen35_fp8_steps_lint_clean_with_a_dflash2_drafter) {

@@ -1650,6 +1650,20 @@ nodes, grown over the block the drafter was trained at. A request with a grammar
 tools) speculates on a tree too: each row is masked against the grammar after its own ancestors.
 `draft-coupling: on` samples one path, so a coupled drafter proposes the chain.
 
+Qwen3.8-27B with its DFlash2 drafter (`qwen35_fp8`, block 8) verifies trees too: its attention
+layers through `attn_paged_tree` and its 48 delta-net layers through
+`gdn_conv_recurrent_update_tree`, whose conv window entries and replay records the core moves with
+the accepted path. On one R9700 (an IQ6R-S-V4 container, i8 KV, tuned, greedy, 800 tokens; one
+stream the mean of eight prompts, two and three streams in all), the chain of 7 decodes 71 / 109 / 155
+tok/s at one / two / three streams, a tree of 9 nodes 81 / 132 / 186 and a tree of 13 87 / 141 / 157.
+A tree is verified once more nodes are asked for than the chain's (`num-speculative-tokens: 9` to
+`13`); at the drafter's own depth, 7, the default, the chain runs as before, and
+`RADIANCE_QWEN_TREE=0` keeps it at any depth. The routed (MoE) builds keep the chain. Those
+figures are with `draft-short-from: 0`: the short block (`auto`, from two sequences) costs the tree
+more than it saves (on 1.17 with fp8 KV a tree of 13 decoded 133 / 164 tok/s in all at two / three
+streams without it, 113 / 153 with it). Serve this model's trees with `draft-short-from: 0`. A single
+run of the same configuration moves by up to 9% at three streams.
+
 **A shorter block under load: `draft-short-from: N`.** A block drafter's block is paid for by
 every drafting sequence, whatever each one verifies. At one sequence a long block pays; at many, its
 drafter rows and its weaker first positions cost more than the extra drafts bring. A drafter that also
@@ -4518,6 +4532,7 @@ TranslateGemma 18.3 ms a step, against 19.8-20.5.
 | | |
 |---|---|
 | `RADIANCE_TUNE` | pin a kernel's tunable axes instead of reading the tune cache: `op:key=value[,key=value][;op:...]`. For comparing tunings, not for deployment |
+| `RADIANCE_QWEN_TREE` | `0`: `qwen35_fp8` keeps its DFlash2 drafter's chain instead of verifying trees (§4.6) |
 | `RADIANCE_CALIB_DIR` | where an engine run writes calibration data for a recipe's `gptq calib=DIR` |
 | `RADIANCE_CALIB_TOKENS` | with `RADIANCE_CALIB_DIR`, the tokens the calibration tap accumulates before it writes and switches itself off (default 65536) |
 | `RADIANCE_G3_CALIB_LAYERS` | `lo:hi`: `arch/gemma3`'s calibration tap over layers lo to hi - 1 only, to take a large model's Grams in passes (docs/ARCHITECTURES.md) |
