@@ -11,6 +11,7 @@
 #include "sched/mtp_couple_plan.h"
 #include "sched/scheduler.h"
 #include "device/device.h"
+#include "rad_gdn_anchor.h"
 
 #include <algorithm>
 #include <chrono>
@@ -197,7 +198,10 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
 }
 
 /* ADV_COMPACT on every rank, against the scheduler's latest build (the tree step just accepted):
- * the accepted paths' K and V into place in every paged group. Each rank's pools are its own. */
+ * the accepted paths' K and V into place in every paged group, and the accepted paths' conv
+ * window entries and anchor replay records to the front of every recurrent group's window and
+ * factor block (AdvPoolKind), so the next step's `num_accepted` names a prefix again. Each rank's
+ * pools are its own. */
 int Engine::tree_compact(int rows) {
     for (size_t i = 0; i < ranks_.size(); ++i) {
         Rank& rk = *ranks_[i];
@@ -207,32 +211,74 @@ int Engine::tree_compact(int rows) {
         a.st   = rk.step_slots;
         const Program& p = rk.program;
         for (size_t g = 1; g < p.kv_groups.size() && (int)g < a.n_groups; ++g) {
-            const int kind = p.kv_groups[g].decl.kind;
-            if (kind != RAD_KV_FULL && kind != RAD_KV_WINDOW) continue;
+            const RadKVGroupDecl& d = p.kv_groups[g].decl;
+            const int kind = d.kind;
+            if (kind != RAD_KV_FULL && kind != RAD_KV_WINDOW && kind != RAD_KV_CONV &&
+                kind != RAD_KV_LINEAR)
+                continue;
             const KVPoolBinding* b = rk.ctx.kv_binding((uint32_t)g);
-            if (!b || !b->base || b->rank != 4) continue;   /* a zero group on this rank */
+            if (!b || !b->base) continue;   /* a zero group on this rank */
             const int bits = rad_dtype_bits(b->dtype);
-            const int64_t row = bits > 0 ? b->shape[3] * bits / 8 : 0;
             int32_t layers = 0;
             for (int32_t s : b->layer_slot) layers += s >= 0;
-            if (row <= 0 || row % 4 || (bits != 8 && bits != 16 && bits != 32) ||
-                (b->bytes && (int64_t)layers * b->layer_stride > b->bytes)) {
-                RAD_ERR("speculation: KV group %zu's cache (%s, %lld-byte rows) is not one a tree's "
-                        "acceptance can move", g, rad_dtype_name(b->dtype), (long long)row);
-                return RAD_E_UNSUPPORTED;
-            }
             if (a.n_pool >= kAdvMaxPools) {
-                RAD_ERR("speculation: more than %d paged KV groups for a tree's acceptance",
+                RAD_ERR("speculation: more than %d KV groups for a tree's acceptance",
                         (int)kAdvMaxPools);
                 return RAD_E_UNSUPPORTED;
             }
-            AdvPool& q = a.pool[a.n_pool++];
+            AdvPool q{};
             q.base         = static_cast<char*>(b->base);
             q.layer_stride = b->layer_stride;
             q.n_layers     = layers;
-            q.n_head       = (int32_t)b->shape[1];
-            q.row_bytes    = (int32_t)row;
             q.grp          = (int32_t)g;
+            if (kind == RAD_KV_FULL || kind == RAD_KV_WINDOW) {
+                if (b->rank != 4) continue;
+                const int64_t row = bits > 0 ? b->shape[3] * bits / 8 : 0;
+                if (row <= 0 || row % 4 || (bits != 8 && bits != 16 && bits != 32) ||
+                    (b->bytes && (int64_t)layers * b->layer_stride > b->bytes)) {
+                    RAD_ERR("speculation: KV group %zu's cache (%s, %lld-byte rows) is not one a "
+                            "tree's acceptance can move", g, rad_dtype_name(b->dtype),
+                            (long long)row);
+                    return RAD_E_UNSUPPORTED;
+                }
+                q.kind      = ADV_POOL_PAGED;
+                q.n_head    = (int32_t)b->shape[1];
+                q.row_bytes = (int32_t)row;
+            } else if (kind == RAD_KV_CONV) {
+                /* The rolling window (docs/OPS.md, gdn_conv_update): conv_width - 2 entries of
+                 * history, then one per row of the step. */
+                if (b->rank != 3 || d.conv_width < 2 || (bits != 16 && bits != 32)) {
+                    RAD_ERR("speculation: conv group %zu's window (%s, width %lld) is not one a "
+                            "tree's acceptance can move", g, rad_dtype_name(b->dtype),
+                            (long long)d.conv_width);
+                    return RAD_E_UNSUPPORTED;
+                }
+                q.kind      = ADV_POOL_CONV;
+                q.row_bytes = bits / 8;
+                q.hist      = (int32_t)(d.conv_width - 2);
+                q.n_chan    = (int32_t)b->shape[1];
+                q.n_ent     = (int32_t)b->shape[2];
+                q.n_head    = (int32_t)((b->shape[1] + kAdvConvChunk - 1) / kAdvConvChunk);
+            } else {
+                /* A recurrent state under the anchor form (two copies: the state and the replay
+                 * records, abi/rad_gdn_anchor.h). A group kept per candidate has no records. */
+                const KVGroupPlan* pl = rk.kv.plan((int32_t)g);
+                if (!pl || pl->state_copies != 2) continue;
+                if (b->rank != 4 || (bits != 16 && bits != 32)) {
+                    RAD_ERR("speculation: state group %zu (%s, rank %u) is not one a tree's "
+                            "acceptance can move", g, rad_dtype_name(b->dtype), b->rank);
+                    return RAD_E_UNSUPPORTED;
+                }
+                const int64_t H = b->shape[1], V = b->shape[2], K = b->shape[3];
+                q.kind       = ADV_POOL_ANCHOR;
+                q.row_bytes  = bits / 8;
+                q.n_head     = (int32_t)H;
+                q.copy_off   = (int32_t)pl->n_seq_states();
+                q.rec_elems  = (int32_t)rad_gdn_anchor_fstr(K, V);
+                q.head_elems = V * K;
+                q.slot_elems = H * V * K;
+            }
+            a.pool[a.n_pool++] = q;
         }
         RAD_TRY(step_compact(a, rk.ctx.stream()));
     }
