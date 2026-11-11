@@ -2252,6 +2252,12 @@ architecture recording test checks the table view for both reference frames and 
 Fourteen device checks cover the encoder primitives, including Euclidean/tie behaviour,
 pitched guards, f32 causal strided convolutions and attention against a double softmax oracle.
 These checks do not constitute a speaker-similarity benchmark; listening evaluation is separate.
+The corrected eight-second-reference clone was subsequently approved by the local listener as
+matching the supplied voice. This is one subjective evaluation, not broad speaker/language
+coverage. Through the local manager on a warm R9700, 2.80 seconds of cloned speech completed in
+1.85 seconds (1.80 seconds on repeat), about 1.5 times real-time playback speed. Live PCM and
+SSE completed in 1.80 seconds each. These are whole-response times, including reference encoding
+and transfer, not measurements of time to first audio. The same seed reproduced the WAV bytes.
 
 ```
 text      T5Gemma 2's text encoder in Gemma 3 1B's shape: 26 layers of 1152, 4 query heads over one
