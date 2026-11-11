@@ -221,6 +221,9 @@ R4D_WIN_TREE_DECL(512, 1) R4D_WIN_TREE_DECL(512, 2) R4D_WIN_TREE_DECL(512, 4) R4
     int r4d_rad_attn_window_ahead_h##HD##_gqa##G##_i8 (const RadArgs*, RadStream);
 R4D_WIN_AHEAD_DECL(256, 1) R4D_WIN_AHEAD_DECL(256, 2) R4D_WIN_AHEAD_DECL(256, 4) R4D_WIN_AHEAD_DECL(256, 8)
 #undef R4D_WIN_AHEAD_DECL
+/* attn_paged_tree at h256/gqa6 (dense q) on the split-KV decode kernel, up to 16 rows a sequence. */
+int     r4d_rad_attn_tree_decode_h256_i8  (const RadArgs*, RadStream);
+int     r4d_rad_attn_tree_decode_h256_bf16(const RadArgs*, RadStream);
 /* dflash_tree (r4d_dflash_tree_bf16.hip): dflash_select's lattice grown best-first into a tree. */
 int     r4d_rad_dflash_tree(const RadArgs*, RadStream);
 /* The top-1 of a row of all-gathered (id, value) pairs, written one id a row: the vocab-sharded
@@ -476,6 +479,9 @@ int r4d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
  * never written (r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). */
 int r4d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
 int r4d_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
+/* ...over a tree verify (spec_parent appended): up to 16 rows a sequence, anchor form. */
+int r4d_rad_gdn_conv_recurrent_update_tree(const RadArgs*, RadStream);
+int r4d_rad_gdn_conv_recurrent_update_had_tree(const RadArgs*, RadStream);
 int r4d_rad_gdn_gated_rmsnorm   (const RadArgs*, RadStream);
 int r4d_rad_dflash_conv         (const RadArgs*, RadStream);
 int r4d_rad_dflash_select       (const RadArgs*, RadStream);

@@ -584,6 +584,51 @@ static const RadOperandSpec oGdnConvRecurrentUpdateHad[] = {
     { "o_scale",      RAD_OPD_OUT,    0 },
 };
 
+/* The two folds over a tree verify (rad_drafter_tree): the same operands, then the step's parents
+ * (RadBatch::spec_parent), one int32 a row. */
+static const RadOperandSpec oGdnConvRecurrentUpdateTree[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "conv_w",       RAD_OPD_WEIGHT, 0 },
+    { "conv_b",       RAD_OPD_WEIGHT, 1 },
+    { "conv_state",   RAD_OPD_INOUT,  0 },
+    { "conv_idx",     RAD_OPD_IN,     0 },
+    { "a",            RAD_OPD_IN,     0 },
+    { "b",            RAD_OPD_IN,     0 },
+    { "A_log",        RAD_OPD_WEIGHT, 0 },
+    { "dt_bias",      RAD_OPD_WEIGHT, 0 },
+    { "state",        RAD_OPD_INOUT,  0 },
+    { "state_idx",    RAD_OPD_IN,     0 },
+    { "num_accepted", RAD_OPD_IN,     0 },
+    { "cu",           RAD_OPD_IN,     0 },
+    { "z",            RAD_OPD_IN,     0 },
+    { "norm_w",       RAD_OPD_WEIGHT, 0 },
+    { "o",            RAD_OPD_OUT,    0 },
+    { "o_q",          RAD_OPD_OUT,    1 },
+    { "o_scale",      RAD_OPD_OUT,    1 },
+    { "spec_parent",  RAD_OPD_IN,     0 },
+};
+static const RadOperandSpec oGdnConvRecurrentUpdateHadTree[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "conv_w",       RAD_OPD_WEIGHT, 0 },
+    { "conv_b",       RAD_OPD_WEIGHT, 1 },
+    { "conv_state",   RAD_OPD_INOUT,  0 },
+    { "conv_idx",     RAD_OPD_IN,     0 },
+    { "a",            RAD_OPD_IN,     0 },
+    { "b",            RAD_OPD_IN,     0 },
+    { "A_log",        RAD_OPD_WEIGHT, 0 },
+    { "dt_bias",      RAD_OPD_WEIGHT, 0 },
+    { "state",        RAD_OPD_INOUT,  0 },
+    { "state_idx",    RAD_OPD_IN,     0 },
+    { "num_accepted", RAD_OPD_IN,     0 },
+    { "cu",           RAD_OPD_IN,     0 },
+    { "z",            RAD_OPD_IN,     0 },
+    { "norm_w",       RAD_OPD_WEIGHT, 0 },
+    { "o",            RAD_OPD_OUT,    0 },
+    { "o_q",          RAD_OPD_OUT,    0 },
+    { "o_scale",      RAD_OPD_OUT,    0 },
+    { "spec_parent",  RAD_OPD_IN,     0 },
+};
+
 /* The control vector's projection (r4d_hc_bf16.hip, with the other gated-residual kernels): a bf16
  * stream, one unit f32 direction for every stream, an int32 switch per row. */
 static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("scale"),
@@ -3492,6 +3537,9 @@ static const RadOpSchema kSchemas[] = {
            "ordinary causal row, else the row's parent's index within its sequence's rows (-1 for "
            "the block's first row). Inside the block such a row sees itself and its ancestors "
            "only, and its window is measured from the block's first position plus its depth."),
+    SCHEMA("attn_paged_tree", pAttnPaged, oAttnPagedTree,
+           "attn_paged over a tree verify (rad_drafter_tree), q dense: spec_parent as on "
+           "attn_paged_qrow_tree."),
     SCHEMA("attn_paged_gate_quant", pAttnPagedGq, oAttnPagedGq,
            "attn_paged followed by gate_quant_fp8 over its output, in the split-KV merge: each "
            "merged (token, head) row is gated, rounded, written to `out` and quantised to E4M3 "
@@ -3562,6 +3610,16 @@ static const RadOpSchema kSchemas[] = {
            "projection stored rotated (i8a8h). Byte-identical to gdn_conv_recurrent_update "
            "followed by had_quant_act_i8g. `group` 256 is IQ8R's: one scale per two value heads "
            "(`o_scale` [tokens, n_head_v / 2]), each head still rotated on its own."),
+    SCHEMA("gdn_conv_recurrent_update_tree", pGdnConvRecurrentUpdate, oGdnConvRecurrentUpdateTree,
+           "gdn_conv_recurrent_update over a tree verify (rad_drafter_tree), anchor form: row t "
+           "continues from row spec_parent[t] of its sequence (-1 the committed state, -2 the row "
+           "before), its convolution taps its ancestors' inputs and then the committed history. "
+           "Records, window entries and outputs stay indexed by row; the core moves the accepted "
+           "path's to the front afterwards. A chain-shaped tree is gdn_conv_recurrent_update."),
+    SCHEMA("gdn_conv_recurrent_update_had_tree", pGdnConvRecurrentUpdateHad,
+           oGdnConvRecurrentUpdateHadTree,
+           "gdn_conv_recurrent_update_tree with gdn_conv_recurrent_update_had's codes (and its "
+           "`group`)."),
     SCHEMA("hc_enter", pHcPlain, oHcEnter,
            "h[s] = x for each of the hc streams -- the wide residual stream's first value."),
     SCHEMA("mhc_pre", pMhcPre, oMhcPre,
@@ -4246,6 +4304,13 @@ static const RadConstraint cAttnDecodeBf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* attn_paged_tree on the same kernel at up to six waves: 16 rows a sequence. */
+#define C_ATTN_TREE_H256G6(KV)                                                                    \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),            \
+    C_EQ("causal", 1), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV)
+static const RadConstraint cAttnTreeDecodeI8[]   = { C_ATTN_TREE_H256G6("i8") };
+static const RadConstraint cAttnTreeDecodeBf16[] = { C_ATTN_TREE_H256G6("bf16") };
+#undef C_ATTN_TREE_H256G6
 /* The DFlash2 drafter: head_dim 128, 4 queries per kv head, and a sliding window, which this
  * kernel supports and the h256 pair above does not. */
 static const RadConstraint cAttnDecodeH128I8[] = {
@@ -4714,6 +4779,11 @@ static const RadConstraint cGdnRecurrentUpdate[] = {
 static const RadConstraint cGdnConvRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
     C_LE("q_len", 8),
+};
+/* The tree fold: a 15-node tree and its anchor row, RU_TMAX records. */
+static const RadConstraint cGdnConvRecurrentUpdateTree[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
+    C_LE("q_len", 16), C_IN("state_form", "anchor"),
 };
 static const RadConstraint cGdnGatedRmsNorm[] = {
     C_EQ("channels", 128),
@@ -7115,6 +7185,24 @@ static const RadKernelInfo kKernels[] = {
   r4d_shape_attn_paged },
 
 
+/* The same decode under attn_paged_tree: a tree verify's mask (O_TREE instances), q dense, up to
+ * 16 rows a sequence (six waves). The partials are the chain rows', sized from this band. */
+#define R4D_TREE_H256G6_ROW(NM, CONS, FN, SCR, KVDOC)                                             \
+{ "attn_tree_decode_h256_gqa6_" NM, "attn_paged_tree", "attn",                                    \
+  "paged causal attention over a tree verify, split-KV",                                          \
+  "head_dim 256, 6 queries per kv head, paged block 16, q_len <= 16",                             \
+  "bf16 query, " KVDOC ", i32 parents, bf16 out, f16 partials",                                   \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                        \
+  ROW(CONS), ROW(tAttnSplit), nullptr,                                                            \
+  nullptr, nullptr, FN, SCR,                                                                      \
+  nullptr, nullptr,                                                                               \
+  nullptr },
+R4D_TREE_H256G6_ROW("i8", cAttnTreeDecodeI8, r4d_rad_attn_tree_decode_h256_i8,
+                    r4d_rad_attn_decode_h256_i8_scratch,
+                    "i8 kv cache (int8 K and V, one f16 scale each per token and head)")
+R4D_TREE_H256G6_ROW("bf16kv", cAttnTreeDecodeBf16, r4d_rad_attn_tree_decode_h256_bf16,
+                    r4d_rad_attn_decode_h256_scratch, "bf16 kv cache")
+#undef R4D_TREE_H256G6_ROW
 { "attn_decode_h128_gqa4_i8", "attn_paged", "attn",
   "paged causal attention with a sliding window, split-KV (decode / draft block)",
   "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, "
@@ -8099,6 +8187,25 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGdnConvRecurrentUpdate), NOTUNE,
   nullptr, nullptr, r4d_rad_gdn_conv_recurrent_update_had },
+
+{ "gdn_conv_recurrent_update_tree_k128_v128_bf16", "gdn_conv_recurrent_update_tree", "gdn",
+  "gdn_conv_recurrent_update_k128_v128_bf16 over a tree verify: the anchor held in registers and "
+  "every row computed from it in low-rank form (its root path's u and a Gram pass of the block's "
+  "k.k and k.q), no barrier between rows",
+  "head_k/head_v 128, conv width 4, a sequence's block at most 16 rows, anchor state",
+  "as gdn_conv_recurrent_update_k128_v128_bf16, bf16 conv weights, i32 parents. Outputs equal "
+  "that row's over each root path to rounding; records and conv windows are its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGdnConvRecurrentUpdateTree), NOTUNE,
+  nullptr, nullptr, r4d_rad_gdn_conv_recurrent_update_tree },
+
+{ "gdn_conv_recurrent_update_had_tree_k128_v128_bf16", "gdn_conv_recurrent_update_had_tree", "gdn",
+  "gdn_conv_recurrent_update_tree_k128_v128_bf16 with had_quant_act_i8g's pass in its epilogue",
+  "as gdn_conv_recurrent_update_tree_k128_v128_bf16; int8 codes; group 128 or 256",
+  "as gdn_conv_recurrent_update_tree_k128_v128_bf16, the codes had_quant_act_i8g's over `o`",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGdnConvRecurrentUpdateTree), NOTUNE,
+  nullptr, nullptr, r4d_rad_gdn_conv_recurrent_update_had_tree },
 
 { "kda_update_k128_v128_bf16", "kda_update", "gdn", "per-channel KDA recurrence and candidate rollback",
   "heads 1..65535, K=V=128, prefill and verify", "bf16 activations, f32 gates and state",
@@ -10999,6 +11106,9 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
+        /* ...and their tree verify forms (TREE instances, the same launch shape) */
+        "gdn_conv_recurrent_update_tree_k128_v128_bf16",
+        "gdn_conv_recurrent_update_had_tree_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
         "ar_hc_write", "ar_gather_hc_write",
@@ -11019,6 +11129,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and the dense layout's decode attention and merge at six query heads a KV head
          * (Qwen3.8-27B), the int8 and bf16 caches */
         "attn_decode_h256_gqa6_i8", "attn_decode_h256_gqa6_bf16kv",
+        /* ...and its tree verify at up to six waves (O_TREE instances, the same merge) */
+        "attn_tree_decode_h256_gqa6_i8", "attn_tree_decode_h256_gqa6_bf16kv",
         /* a layer's plain experts beside a quantised table: their bf16 routed GEMM with its run
          * map and the gated product between the pair, up to a decode step's routed slots */
         "moe_gemm_bf16", "silu_mul_bf16",
