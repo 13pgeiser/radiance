@@ -98,10 +98,14 @@
  *
  * ============================== NOT DONE ==============================
  *
- *   The sampled chain. `dflash_config.selected_prefix_decode_mode` is `serial` in the checkpoint,
- *   and this block proposes greedily whatever the sampler does; a stochastic target wants the
- *   sampled walk, which needs `codebook`, `predecessor_gate` and `prev` kept as separate operands
- *   so the refined row can be rebuilt per candidate.
+ *   The sampled chain runs under `--draft-coupling` as `dspine_couple_propose` (plugin/spechub),
+ *   the same maximal coupling DFlash2 proposes under: the walk again, sampling each position from
+ *   the FP64 softmax of the scores the greedy walk already computes. It differs from the reference
+ *   in one respect, the same respect DFlash2 differs in: the reference filters a step's K
+ *   candidates by the request's top_k / top_p / min_p before the softmax (dspine_mlx/dspine_mlx/
+ *   propose.py's `filter_probs`) and takes eight, while this op takes the eight best and no
+ *   filters, so its Q is the drafter's unfiltered law. libref's `dspine_walk_sampled` is the
+ *   filtered law, for the day the filters are wanted.
  *
  *   The codebook stays resident for the anchor row alone (485 MiB). `tsv[anchor]` is the same
  *   row's gate and value, so a variant that writes the anchor's `packed` from `tsv` instead drops
@@ -138,6 +142,11 @@ struct Dspine {
         int64_t window = 0;       /* the drafter's sliding attention width, 0 for none */
         double  eps_bridge = 0;   /* the bridge's own eps (1e-6), not the model's rms_norm_eps */
         int     causal = 0;       /* `is_causal`: DSpine's block is causal, DSpark's is not */
+        /* The coupled walk's proposal temperature. The reference divides the candidate scores by the
+         * REQUEST's temperature; 1.0 makes this block's Q the model's own law at whatever
+         * temperature the request carries, which is the parity choice. DFlash2 tunes its own to 0.6
+         * (arch/qwen35_fp8/qwen35_fp8.cpp's draft wiring); nothing is tuned here yet. */
+        double  q_temp = 1.0;
         /* The anchor row predicts nothing: the tail reads the stash from row 1 on. */
         int64_t steps() const { return block - 1; }
     };
@@ -185,6 +194,11 @@ struct Dspine {
         rad_buf runary = 0; /* [srows, kRerankR] f32 */
         rad_buf rpairs = 0; /* [srows, kRerankR, 2] f32 */
         rad_buf tokens = 0;/* [max_seqs, steps] i32  the draft; the engine reads it by name */
+        /* ---- --draft-coupling: the engine stages a draw here and reads the proposal's Q back
+         * there, named as the engine looks them up (`ends("mtp_couple_draws")`). Declared only
+         * when the plugin wires them, exactly as DFlash2's block takes them. */
+        rad_buf couple_draws = 0;   /* [max_seqs, RAD_MTP_COUPLE_DRAW_WORDS] u32 */
+        rad_buf couple_state = 0;   /* [steps, max_seqs, RAD_MTP_COUPLE_STATE_WORDS] u32 */
     };
 
     static bool    head_sharded(const Geom& g) { return vocab_head_sharded(g); }
@@ -243,7 +257,7 @@ struct Dspine {
 
     /* ---- the tail */
     rad_op op_gather = 0, op_gather_q = 0, op_gather_r = 0, op_logits = 0, op_dlog = 0, op_cast = 0,
-           op_topk = 0, op_walk = 0;
+           op_topk = 0, op_walk = 0, op_couple = 0;
     rad_op op_rerank = 0;                   /* the candidates rescored against the target's head */
     rad_op op_narrow = 0;     /* that set narrowed to `cand`/`unary`, the walk's own width */
     /* The target's lm_head, set by the plugin before declare when logit_rerank can read it (fp8 or
@@ -752,6 +766,32 @@ inline int Dspine::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                            RAD_WEIGHTS(w_head, w_hscale, w_norm, w_tg, w_tsv, w_gbias)),
                     {w.sel_h, w.sel_q, w.sel_r, w.cand}, {w.tokens});
 
+    /* --draft-coupling: the walk again, sampled (abi/rad_spechub.h, rad_dspine_couple_walk), over
+     * the same candidate planes right after the greedy walk. It reads the base scores the candidate
+     * set was selected from (`cand`/`unary`, the same two planes DFlash2's coupled walk reads), the
+     * rows' gate half and RMS (`sel_q`/`sel_r`, the same gathers dspine_walk reads) and the bridge's
+     * two tables. A greedy request's row keeps the walk's tokens; a sampled one gets x ~ Q at every
+     * position and the Q it was drawn from, which the engine reads back and binds to the verify. The
+     * tokens stay global ids, so the engine's take (ADV_BTAKE) is unchanged. */
+    if (w.couple_draws || w.couple_state) {
+        if (!w.couple_draws || !w.couple_state || cfg.steps() > RAD_MTP_COUPLE_MAX_ROUNDS ||
+            cfg.top_k > RAD_DFLASH_COUPLE_MAX_K || R > RAD_DFLASH_COUPLE_MAX_R ||
+            R % RAD_DFLASH_EDGE_PARTS)
+            return RAD_E_UNSUPPORTED;
+        op_couple = rw(b, RAD_OP(b, "dspine_couple_propose",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                            RAD_INT("steps", cfg.steps()),
+                                            RAD_INT("top_k", cfg.top_k), RAD_INT("rank", R),
+                                            RAD_INT("n_vocab", g.n_vocab_all),
+                                            RAD_INT("anchor_stride", cfg.block),
+                                            RAD_INT("max_rounds", cfg.steps()),
+                                            RAD_F64("q_temp", cfg.q_temp)),
+                                 RAD_WEIGHTS(w_tg, w_tsv, w_gbias)),
+                       {w.cand, w.unary, w.sel_q, w.sel_r},
+                       {w.tokens, w.couple_state});
+        if (!op_couple) return RAD_E_INVAL;
+    }
+
     return RAD_OK;
 }
 
@@ -895,6 +935,13 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
                 brows(w.sel_r, S), brows(w.cand, S), praw(batch->token_ids, RAD_I32, T),
                 RAD_W(w_head), RAD_W(w_hscale), RAD_W(w_norm), RAD_W(w_tg), RAD_W(w_tsv),
                 RAD_W(w_gbias), brows(w.tokens, batch->n_seq));
+    if (op_couple)
+        RAD_ISSUE_N(c, op_couple, batch->n_seq, brows(w.cand, S), brows(w.unary, S),
+                    brows(w.sel_q, S), brows(w.sel_r, S), praw(batch->token_ids, RAD_I32, T),
+                    RAD_W(w_tg), RAD_W(w_tsv), RAD_W(w_gbias),
+                    praw(batch->seq_ids, RAD_I32, batch->n_seq),
+                    brows(w.couple_draws, batch->n_seq), brows(w.tokens, batch->n_seq),
+                    RAD_B(w.couple_state));
 }
 
 }  // namespace arch

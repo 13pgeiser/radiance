@@ -383,6 +383,168 @@ __global__ __launch_bounds__(kDfThreads) void dflash_couple(
     }
 }
 
+
+/* DSpine's coupled walk: one workgroup a sequence, the same shape as dflash_couple above. Per step
+ * thread 0 forms the candidate-independent message `sa` (the bridge's gate of the predecessor's tsv
+ * row, scaled by the row's RMS, rad_dspine_msg_slice's slices in order), then thread (c, j) computes
+ * part j of candidate c's dot with it (rad_dspine_form_part), and thread 0 adds the parts in order,
+ * takes the step (rad_dflash_couple_step, which is candidate-law code and shared) and publishes the
+ * token as the next predecessor. The arithmetic and its order are the host reference's, so tokens
+ * and states match rad_ref_dspine_couple bit for bit. */
+__global__ __launch_bounds__(kDfThreads) void dspine_couple(
+    const int32_t* cand, const float* unary, const uint16_t* pack, const float* rms,
+    const int32_t* anchor, const uint16_t* tg, const uint16_t* tsv, const uint16_t* bias,
+    const int32_t* card, const uint32_t* draw, int32_t* tokens, uint32_t* state, int64_t steps,
+    int64_t K, int64_t R, int64_t vocab, int64_t astr, int64_t ld_cand, int64_t ld_unary,
+    int64_t ld_pack, int64_t ld_draw, int64_t ld_tok, int64_t st_round, int64_t st_row,
+    float q_temp) {
+    __shared__ float   sa[RAD_DFLASH_COUPLE_MAX_R];
+    __shared__ float   part[kDfThreads];
+    __shared__ float   sc[RAD_DFLASH_COUPLE_MAX_K];
+    __shared__ int32_t sid[RAD_DFLASH_COUPLE_MAX_K];
+    __shared__ int32_t spid;
+    __shared__ int32_t lid[8], slot_id[8];
+    __shared__ float   lv[8], slot_v[8];
+    __shared__ int     sn;
+    __shared__ float   stop;
+    __shared__ double  w[8], wq[8], ssum;
+    __shared__ RadMtpCoupleState sst;
+    const int64_t s   = blockIdx.x;
+    const int     tid = threadIdx.x;
+    const RadMtpCoupleDraw d = *reinterpret_cast<const RadMtpCoupleDraw*>(draw + s * ld_draw);
+    int32_t* tok = tokens + s * ld_tok;
+    uint32_t* st0 = state + s * st_row;
+    if (d.mode != 1) {
+        /* A greedy request: dspine_walk's tokens stand, and each round records them (status 0). */
+        if (tid == 0)
+            for (int64_t l = 0; l < steps; ++l)
+                (void)rad_dflash_couple_step(sc, sid, (int)K, q_temp, d, false, (int)l + 1, vocab,
+                                             tok[l],
+                                             reinterpret_cast<RadMtpCoupleState*>(st0 + l * st_round));
+        return;
+    }
+    const bool card_ok = d.card == card[s];
+    if (tid == 0) spid = anchor[s * astr];
+    __syncthreads();
+    const int c = tid / RAD_DFLASH_EDGE_PARTS, j = tid % RAD_DFLASH_EDGE_PARTS;
+    const int64_t w_ = R / RAD_DFLASH_EDGE_PARTS;
+    for (int64_t l = 0; l < steps; ++l) {
+        const int64_t row = s * steps + l;
+        const int32_t id = c < K ? cand[row * ld_cand + c] : -1;
+        const bool    id_ok = id >= 0 && id < vocab;
+        const float   un = tid < K ? unary[row * ld_unary + tid] : 0.0f;
+        const int32_t pid = spid;
+        const bool ok = pid >= 0 && pid < vocab;
+        /* The row's whole message, one thread, in the host's slice order: rank reads of a row that
+         * every candidate shares, so it is not worth spreading, and the sigmoid is not associative.
+         * The row's RMS rides in, which is what dspine_walk multiplies the form by. */
+        if (tid == 0) {
+            const float   sr = rms[row];
+            const uint16_t* trow = tsv + (int64_t)(ok ? pid : 0) * (2 * R);
+            const uint16_t* grow = pack + row * ld_pack;
+            for (int q = 0; q < RAD_DFLASH_EDGE_PARTS; ++q)
+                rad_dspine_msg_slice(grow + (int64_t)q * w_, trow + (int64_t)q * w_,
+                                     trow + R + (int64_t)q * w_, bias + (int64_t)q * w_,
+                                     sa + (int64_t)q * w_, w_, ok);
+            for (int64_t r = 0; r < R; ++r) sa[r] *= sr;
+        }
+        __syncthreads();
+        if (c < K) {
+            part[tid] = id_ok ? rad_dspine_form_part(sa, tg + (int64_t)id * R, R, j) : 0.0f;
+            if (j == 0) sid[c] = id;
+        }
+        __syncthreads();
+        if (tid < K) {
+            float acc = 0.0f;
+            if (sid[tid] >= 0 && sid[tid] < vocab)
+                for (int q = 0; q < RAD_DFLASH_EDGE_PARTS; ++q)
+                    acc += part[tid * RAD_DFLASH_EDGE_PARTS + q];
+            sc[tid] = un + acc;
+        }
+        if (tid < 8) slot_id[tid] = -2;
+        __syncthreads();
+        RadMtpCoupleState* so = reinterpret_cast<RadMtpCoupleState*>(st0 + l * st_round);
+        if (tid < K) {
+            const int32_t id2 = sid[tid];
+            const float   v   = sc[tid];
+            if (id2 >= 0 && id2 < vocab && v == v) {
+                int rank = 0;
+                for (int k = 0; k < K; ++k) {
+                    const int32_t ik = sid[k];
+                    const float   vk = sc[k];
+                    rank += (ik >= 0 && ik < vocab && vk == vk && (vk > v || (vk == v && k < tid)));
+                }
+                if (rank < 8) { slot_id[rank] = id2; slot_v[rank] = v / q_temp; }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            sn = -1;
+            if (card_ok) {
+                int live = 0;
+                bool bad = false;
+                for (int n = 0; n < 8 && slot_id[n] != -2; ++n) {
+                    const float v = slot_v[n];
+                    if (v == INFINITY) { bad = true; break; }
+                    if (v == -INFINITY) continue;
+                    for (int i = 0; i < live; ++i) bad = bad || lid[i] == slot_id[n];
+                    if (bad) break;
+                    lid[live] = slot_id[n];
+                    lv[live++] = v;
+                }
+                if (!bad && live > 0) {
+                    float top = lv[0];
+                    for (int i = 1; i < live; ++i)
+                        if (lv[i] > top) top = lv[i];
+                    stop = top;
+                    sn = live;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < 8 && tid < sn) w[tid] = ::exp((double)lv[tid] - stop);
+        __syncthreads();
+        if (tid == 0 && sn > 0) {
+            double sum = 0;
+            for (int i = 0; i < sn; ++i) sum += w[i];
+            ssum = sum;
+        }
+        __syncthreads();
+        if (tid < 8 && tid < sn) wq[tid] = w[tid] / ssum;
+        __syncthreads();
+        if (tid == 0) {
+            RadMtpCoupleState& ss = sst;
+            ss.draw = d;
+            ss.pos = 0;
+            ss.round = (int)l + 1;
+            ss.status = -1;
+            ss.count = 0;
+            for (int i = 0; i < 8; ++i) { ss.ids[i] = -1; ss.q[i] = 0; }
+            for (int i = 0; i < sn; ++i)
+                if (wq[i] > 0) { ss.ids[ss.count] = lid[i]; ss.q[ss.count++] = wq[i]; }
+            if (ss.count > 0) {
+                const double u = rad_spechub_uniform(d.seed, d.base,
+                                                     RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)(l + 1));
+                ss.x = ss.ids[rad_mtp_couple_pick(ss, u)];
+                ss.status = 1;
+            } else {
+                ss.count = 0;
+                for (int i = 0; i < 8; ++i) { ss.ids[i] = -1; ss.q[i] = 0; }
+                int   best = 0;
+                float bv = -INFINITY;
+                for (int k = 0; k < K; ++k)
+                    if (sc[k] > bv) { bv = sc[k]; best = k; }
+                ss.x = sid[best];
+            }
+            tok[l] = ss.x;
+            spid = ss.x;
+        }
+        __syncthreads();
+        if (tid < (int)RAD_MTP_COUPLE_STATE_WORDS)
+            reinterpret_cast<uint32_t*>(so)[tid] = reinterpret_cast<const uint32_t*>(&sst)[tid];
+    }
+}
+
 }  /* namespace */
 
 int rad_mine_dflash_couple_launch(const RadArgs* a, RadStream stream) {
@@ -411,4 +573,14 @@ int rad_mine_mtp_couple_verify_launch(const RadArgs* a, RadStream stream) {
     return R4D_EMIT(stream, couple_verify, dim3((unsigned)c.M), dim3(kThreads), 0,
                     c.idx, c.val, c.params, c.state, c.token, c.M, c.n_cand, c.vocab,
                     c.ld[0], c.ld[1], c.ld[2], c.ld[3], c.ld[4]);
+}
+
+int rad_mine_dspine_couple_launch(const RadArgs* a, RadStream stream) {
+    RadDspineCoupleCall c{};
+    const int rc = rad_dspine_couple_args(a, &c);
+    if (rc != RAD_OK) return rc;
+    return R4D_EMIT(stream, dspine_couple, dim3((unsigned)c.M), dim3(kDfThreads), 0,
+                    c.cand, c.unary, c.pack, c.rms, c.anchor, c.tg, c.tsv, c.bias, c.card, c.draw,
+                    c.tokens, c.state, c.steps, c.K, c.R, c.vocab, c.anchor_stride, c.ld_cand,
+                    c.ld_unary, c.ld_pack, c.ld_draw, c.ld_tok, c.st_round, c.st_row, c.q_temp);
 }

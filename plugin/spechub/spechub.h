@@ -63,19 +63,47 @@ struct RadDflashCoupleCall {
     float   q_temp;
 };
 
+/* DSpine's coupled walk (`dspine_couple_propose`, abi/rad_spechub.h): one sequence a row. Its
+ * operands, in schema order: cand, unary, pack, rms, anchor, tg w, tsv w, bias w, seq_ids, draw,
+ * tokens (INOUT: dspine_walk's greedy tokens, rewritten for a sampled row), state. `pack` is the
+ * drafter's last-layer packed plane, of which only the gate third is read, so its row pitch is
+ * 3 * rank; `rms` is the same rows' RMS. */
+struct RadDspineCoupleCall {
+    const int32_t*  cand;     /* [M*steps, >= K] */
+    const float*    unary;    /* [M*steps, >= K] */
+    const uint16_t* pack;     /* [M*steps, >= 3R] bf16 */
+    const float*    rms;      /* [>= M*steps] f32 */
+    const int32_t*  anchor;   /* the step's token ids, the anchor of sequence s at s*anchor_stride */
+    const uint16_t* tg;       /* [vocab, R] bf16 */
+    const uint16_t* tsv;      /* [vocab, 2R] bf16 */
+    const uint16_t* bias;     /* [R] bf16 */
+    const int32_t*  card;     /* [>= M] RadBatch::seq_ids */
+    const uint32_t* draw;     /* [M, DRAW_WORDS] */
+    int32_t*        tokens;   /* [M, >= steps] */
+    uint32_t*       state;    /* [rounds, >= M, STATE_WORDS] */
+    int64_t M, steps, K, R, vocab, anchor_stride;
+    int64_t ld_cand, ld_unary, ld_pack, ld_draw, ld_tok, st_round, st_row;
+    float   q_temp;
+};
+
 int rad_mtp_couple_propose_shape(const RadParam*, int, int, RadOpdDesc*);
 int rad_mtp_couple_verify_shape(const RadParam*, int, int, RadOpdDesc*);
 int rad_dflash_couple_shape(const RadParam*, int, int, RadOpdDesc*);
+int rad_dspine_couple_shape(const RadParam*, int, int, RadOpdDesc*);
 int rad_mtp_couple_propose_args(const RadArgs*, RadMtpCoupleProposeCall*);
 int rad_mtp_couple_verify_args(const RadArgs*, RadMtpCoupleVerifyCall*);
 int rad_dflash_couple_args(const RadArgs*, RadDflashCoupleCall*);
+int rad_dspine_couple_args(const RadArgs*, RadDspineCoupleCall*);
+
+int rad_mine_dspine_couple_launch(const RadArgs*, RadStream);
+int rad_ref_dspine_couple(const RadArgs*, RadStream);
 
 /* The geometry/validation the shape hooks and the arg readers share. `op` 0 proposes, 1 verifies. */
 int rad_couple_validate(const RadArgs*, int op, int64_t* M, int64_t* vocab, int64_t* n_cand);
 
-/* The op set. Three schemas, three device rows and three host-reference rows; row/schema index 2 is
- * dflash_couple_propose. */
-#define RAD_SPECHUB_N_OPS 3
+/* The op set. Four schemas, four device rows and four host-reference rows; row/schema index 2 is
+ * dflash_couple_propose, 3 dspine_couple_propose. */
+#define RAD_SPECHUB_N_OPS 4
 int rad_spechub_schema_count();
 const RadOpSchema* rad_spechub_schema_at(int i);
 RadKernelInfo rad_spechub_row(int i, RadLaunchFn launch);

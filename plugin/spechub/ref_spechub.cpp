@@ -39,3 +39,24 @@ int rad_ref_dflash_couple(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* One sequence at a time through rad_dspine_couple_walk, the definition the device kernel matches
+ * bit for bit. The drafter's packed plane carries three thirds a row; only the gate third is read,
+ * so its row pitch is the whole plane's. */
+int rad_ref_dspine_couple(const RadArgs* a, RadStream) {
+    RadDspineCoupleCall c{};
+    const int rc = rad_dspine_couple_args(a, &c);
+    if (rc != RAD_OK) return rc;
+    for (int64_t s = 0; s < c.M; ++s) {
+        const RadMtpCoupleDraw& d =
+            *reinterpret_cast<const RadMtpCoupleDraw*>(c.draw + s * c.ld_draw);
+        rad_dspine_couple_walk(c.cand + s * c.steps * c.ld_cand,
+                               c.unary + s * c.steps * c.ld_unary, c.ld_cand, c.ld_unary,
+                               c.pack + s * c.steps * c.ld_pack, c.ld_pack,
+                               c.rms + s * c.steps, c.anchor[s * c.anchor_stride], c.tg, c.tsv,
+                               c.bias, (int)c.K, c.R, c.vocab, c.steps, c.q_temp, d,
+                               d.card == c.card[s], c.tokens + s * c.ld_tok,
+                               c.state + s * c.st_row, c.st_round);
+    }
+    return RAD_OK;
+}

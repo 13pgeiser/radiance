@@ -20,6 +20,12 @@ const RadParamSpec kDflashParams[] = {
     PI("M"), PI("steps"), PI("top_k"), PI("rank"), PI("n_vocab"), PI("anchor_stride"),
     PI("max_rounds"), { "q_temp", RAD_P_F64, RAD_OPTIONAL, 0 },
 };
+/* DSpine's coupled walk takes DFlash2's geometry: the same candidate cap, rank bounds and round cap,
+ * and the same `q_temp` the request's temperature sets. */
+const RadParamSpec kDspineParams[] = {
+    PI("M"), PI("steps"), PI("top_k"), PI("rank"), PI("n_vocab"), PI("anchor_stride"),
+    PI("max_rounds"), { "q_temp", RAD_P_F64, RAD_OPTIONAL, 0 },
+};
 #undef PI
 
 /* `idx` is INOUT: the round's proposal IS the head's column 0, and a sampled row overwrites it. */
@@ -57,6 +63,21 @@ const RadOperandSpec kDflashOperands[] = {
     { "state",   RAD_OPD_INOUT,  0 },
 };
 
+const RadOperandSpec kDspineOperands[] = {
+    { "cand",    RAD_OPD_IN,     0 },
+    { "unary",   RAD_OPD_IN,     0 },
+    { "pack",    RAD_OPD_IN,     0 },
+    { "rms",     RAD_OPD_IN,     0 },
+    { "anchor",  RAD_OPD_IN,     0 },
+    { "tg",      RAD_OPD_WEIGHT, 0 },
+    { "tsv",     RAD_OPD_WEIGHT, 0 },
+    { "bias",    RAD_OPD_WEIGHT, 0 },
+    { "seq_ids", RAD_OPD_IN,     0 },
+    { "draw",    RAD_OPD_IN,     0 },
+    { "tokens",  RAD_OPD_INOUT,  0 },
+    { "state",   RAD_OPD_INOUT,  0 },
+};
+
 const RadOpSchema kSchemas[] = {
     { "mtp_couple_propose", kProposeParams, 4, kProposeOperands, 5,
       "Linear MTP round `round`: x~Q, Q = FP64 T1 softmax of the final top8 scores; x into idx "
@@ -73,6 +94,13 @@ const RadOpSchema kSchemas[] = {
       "draw's (seed, base, KEY_DRAFT + step + 1), x the next step's predecessor; tokens and "
       "state[step][row] written. mode0 rows keep tokens (status 0); a Q that cannot be built or "
       "seq_ids != draw.card takes the walk's argmax (status -1)." },
+    { "dspine_couple_propose", kDspineParams, 8, kDspineOperands, 12,
+      "DSpine's bridge walk, sampled: at each step Q = FP64 softmax of (unary + rms * <sigmoid(gate "
+      "+ tsv[pid] + bias) * tsv_val[pid], tg[cand]>) / q_temp over the best eight in-vocabulary "
+      "candidates, x~Q at the draw's (seed, base, KEY_DRAFT + step + 1), x the next step's "
+      "predecessor; tokens and state[step][row] written. mode0 rows keep dspine_walk's tokens "
+      "(status 0); a Q that cannot be built or seq_ids != draw.card takes the walk's argmax "
+      "(status -1)." },
 };
 
 }  /* namespace */
@@ -387,8 +415,128 @@ int rad_dflash_couple_args(const RadArgs* a, RadDflashCoupleCall* out) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ dspine_couple_propose */
+
+namespace {
+
+/* DSpine's walk takes the same geometry as DFlash2's: the same candidate width cap, the same rank
+ * bounds, the same round cap. Only the score's shape differs, and that lives in the op. */
+int dspine_geometry(const RadParam* p, int n, bool range, int64_t* M, int64_t* steps, int64_t* K,
+                    int64_t* R, int64_t* vocab, int64_t* astr, int64_t* rounds) {
+    return dflash_geometry(p, n, range, M, steps, K, R, vocab, astr, rounds);
+}
+
+}  /* namespace */
+
+int rad_dspine_couple_shape(const RadParam* p, int n, int i, RadOpdDesc* out) {
+    if (!out || i < 0 || i >= 12) return RAD_E_INVAL;
+    int64_t M, steps, K, R, v, astr, rounds;
+    const int rc = dspine_geometry(p, n, true, &M, &steps, &K, &R, &v, &astr, &rounds);
+    if (rc != RAD_OK) return rc;
+    RadOpdDesc d{};
+    d.idx_const = -1;
+    d.rank = 2;
+    switch (i) {
+    /* DSpine's candidate planes carry one row a SEQUENCE, step l at row l (what dspine_walk reads
+     * at row s * steps + l), not `M * steps` rows: the gather has already narrowed them. */
+    case 0: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = K;
+            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+    case 1: d.dtype = RAD_F32; d.shape[0] = M; d.shape[1] = K; break;
+    /* The drafter's packed plane: the gate third is what the op reads, so the plane must carry all
+     * three (the block declares it [srows, 3 * rank]). */
+    case 2: d.dtype = RAD_BF16; d.shape[0] = M; d.shape[1] = 3 * R; break;
+    case 3: d.dtype = RAD_F32; d.rank = 1; d.shape[0] = M; break;
+    case 4: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
+            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+    case 5: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = R; break;
+    case 6: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = 2 * R; break;
+    case 7: d.dtype = RAD_BF16; d.rank = 1; d.shape[0] = R; break;
+    case 8: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
+            d.fill = RAD_FILL_INDEX; d.idx_max = M; break;
+    case 9: d.dtype = RAD_U32; d.shape[0] = M; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; break;
+    case 10: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = steps;
+            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+    default:
+        d.dtype = RAD_U32;
+        d.rank = 3;
+        d.shape[0] = rounds;
+        d.shape[1] = M;
+        d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+        break;
+    }
+    *out = d;
+    return RAD_OK;
+}
+
+int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
+    if (!a || !a->t || !out || a->n_t != 12) return RAD_E_INVAL;
+    int64_t M, steps, K, R, v, astr, rounds;
+    int rc = dspine_geometry(a->p, a->n_p, false, &M, &steps, &K, &R, &v, &astr, &rounds);
+    if (rc != RAD_OK) return rc;
+    const RadTensor* t = a->t;
+    const int64_t live = t[10].rank == 2 ? t[10].shape[0] : 0;
+    if (live < 1 || live > M) return RAD_E_SHAPE;
+    M = live;
+    RadDspineCoupleCall c{};
+    c.M = M; c.steps = steps; c.K = K; c.R = R; c.vocab = v; c.anchor_stride = astr;
+    c.q_temp = (float)rad_param_getf(a->p, a->n_p, "q_temp", 1.0);
+    if (!(c.q_temp > 0.0f) || c.q_temp != c.q_temp || c.q_temp > 1e6f) return RAD_E_INVAL;
+    /* The candidate, base-score, packed and RMS planes are one row a sequence, and the walk reads
+     * them at s * steps + l, so they must reach (M - 1) * steps + 1 rows. */
+    const int64_t rows = (M - 1) * steps + 1;
+    if ((c.ld_cand  = plane2(t[0], RAD_I32, rows, K)) < 0) return RAD_E_SHAPE;
+    if ((c.ld_unary = plane2(t[1], RAD_F32, rows, K)) < 0) return RAD_E_SHAPE;
+    /* Only the gate third is read, but the plane is the drafter's whole packed one. */
+    if ((c.ld_pack  = plane2(t[2], RAD_BF16, rows, 3 * R)) < 0) return RAD_E_SHAPE;
+    if (!dense_at_least(t[3], RAD_F32, rows)) return RAD_E_SHAPE;
+    if (!dense_at_least(t[4], RAD_I32, (M - 1) * astr + 1)) return RAD_E_SHAPE;
+    if (!dense_at_least(t[5], RAD_BF16, v * R) || !dense_at_least(t[6], RAD_BF16, v * 2 * R) ||
+        !dense_at_least(t[7], RAD_BF16, R)) return RAD_E_SHAPE;
+    if (!dense_at_least(t[8], RAD_I32, M)) return RAD_E_SHAPE;
+    if ((c.ld_draw = plane2(t[9], RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS)) < 0) return RAD_E_SHAPE;
+    if ((c.ld_tok  = plane2(t[10], RAD_I32, M, steps)) < 0) return RAD_E_SHAPE;
+    const RadTensor& st = t[11];
+    if (!st.data || st.dtype != RAD_U32 || st.rank != 3 || st.shape[0] < steps ||
+        st.shape[1] < M || st.shape[2] != (int64_t)RAD_MTP_COUPLE_STATE_WORDS || st.stride[2] != 1 ||
+        st.stride[1] < (int64_t)RAD_MTP_COUPLE_STATE_WORDS || st.stride[0] < st.stride[1] * M)
+        return RAD_E_SHAPE;
+    /* The wire rows are loaded whole as structs with doubles. */
+    if ((uintptr_t)t[9].data % 8 || c.ld_draw % 2 || (uintptr_t)st.data % 8 || st.stride[0] % 2 ||
+        st.stride[1] % 2)
+        return RAD_E_INVAL;
+    c.st_round = st.stride[0];
+    c.st_row = st.stride[1];
+    c.cand = (const int32_t*)t[0].data;
+    c.unary = (const float*)t[1].data;
+    c.pack = (const uint16_t*)t[2].data;
+    c.rms = (const float*)t[3].data;
+    c.anchor = (const int32_t*)t[4].data;
+    c.tg = (const uint16_t*)t[5].data;
+    c.tsv = (const uint16_t*)t[6].data;
+    c.bias = (const uint16_t*)t[7].data;
+    c.card = (const int32_t*)t[8].data;
+    c.draw = (const uint32_t*)t[9].data;
+    c.tokens = (int32_t*)t[10].data;
+    c.state = (uint32_t*)st.data;
+    *out = c;
+    return RAD_OK;
+}
+
 RadKernelInfo rad_spechub_row(int i, RadLaunchFn launch) {
     RadKernelInfo r{};
+    if (i == 3) {
+        r.name = "spechub_dspine_couple_propose";
+        r.op = "dspine_couple_propose";
+        r.family = "draft";
+        r.computes = "DSpine's bridge walk with x~Q per step, FP64 softmax of the bridge scores";
+        r.shape = "M,steps<=max_rounds<=8,top_k<=32,rank%8==0<=512,n_vocab,anchor_stride";
+        r.dtypes = "bf16,f32,i32,u32";
+        r.domain = RAD_DOMAIN_DEVICE;
+        r.priority = 100;
+        r.launch = launch;
+        r.opd_shape = rad_dspine_couple_shape;
+        return r;
+    }
     if (i == 2) {
         r.name = "spechub_dflash_couple_propose";
         r.op = "dflash_couple_propose";

@@ -2901,8 +2901,10 @@ resolutions of one op. The one exception is `sample_chain` (below).
 | `mtp_couple_propose` | `M`(range) `n_vocab` `round` `max_rounds` | `idx`:inout, `val`, `seq_ids`, `draw` → `state`:inout |
 | `mtp_couple_verify` | `M`(range) `n_cand` `n_vocab` | `cand_idx`, `cand_val`, `params`, `state` → `token`:inout |
 | `dflash_couple_propose` | `M`(range) `steps` `top_k` `rank` `n_vocab` `anchor_stride` `max_rounds` `q_temp`:f64/opt | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w, `seq_ids`, `draw`, `tokens`:inout → `state`:inout |
+| `dspine_couple_propose` | `M`(range) `steps` `top_k` `rank` `n_vocab` `anchor_stride` `max_rounds` `q_temp`:f64/opt | `cand`, `unary`, `pack`, `rms`, `anchor`, `tg`w, `tsv`w, `bias`w, `seq_ids`, `draw`, `tokens`:inout → `state`:inout |
 
-`mtp_couple_propose`, `dflash_couple_propose` and `mtp_couple_verify` are the speculative coupling
+`mtp_couple_propose`, `dflash_couple_propose`, `dspine_couple_propose` and `mtp_couple_verify` are
+the speculative coupling
 (`--draft-coupling on`), and nothing else in the engine knows about coupling. Turning coupling on
 requires a linear chain of drafts: a serial head's rounds, or a block drafter whose architecture
 declares the coupled walk (DFlash2); no drafter, or a block drafter without the walk, is refused at
@@ -2939,6 +2941,27 @@ verify, and is stored exactly, which is all the coupling needs to be lossless; `
 architecture's, 0.6 on Qwen3.5/3.8) moves acceptance only. Each edge is eight
 partial `fmaf` chains over contiguous slices of the rank, added in order, so the device kernel and
 the host oracle agree bit for bit.
+
+`dspine_couple_propose` is DSpine's block walk sampled, the same law (`rad_dflash_couple_step`) over
+the bridge instead of DFlash2's edge tables (abi/rad_spechub.h, `rad_dspine_couple_walk`). At
+position `l` every candidate scores `unary[l][c] + rms[l] · Σ_r m[l][r]·tg[cand[l][c]][r]`, where
+`m[l][r] = sigmoid(gate[l][r] + tsv[pid][r] + bias[r]) · tsv_val[pid][r]` is the bridge's message of
+the predecessor `pid` and `unary[l]` is the head's logits `dspine_walk` picked its candidate set from;
+`pid` is the anchor at `l = 0` and the walk's own sample after it. It differs from DFlash2's walk in
+where the candidates live: DSpine's `dspine_walk` keeps one candidate row a sequence, so `cand`,
+`unary`, `pack` and `rms` are read at row `l` of sequence `s` (`s·steps + l`) and the step's law
+follows the sampled token through the bridge's `tsv` row rather than through a shared candidate set.
+`Q_l` is the FP64 softmax of `score / q_temp` over the best eight in-vocabulary candidates, `x_l ~ Q_l`
+at the draw's `(seed, base, KEY_DRAFT + l + 1)`, and `x_l` replaces `dspine_walk`'s token in `tokens`
+and becomes position `l + 1`'s predecessor. It runs right after `dspine_walk`, which is untouched, so
+a greedy request pays nothing and keeps the argmax walk; a greedy row records `status = 0` and a draw
+staged for another card takes the argmax of these scores (`status = -1`). `q_temp` is 1.0: the
+reference divides the bridge's scores by the request's temperature, and the engine's sampler applies
+that temperature to the target's logits, so at 1.0 the draft and the target are asked the same
+question and the drafter's law stays independent of the request's sampler settings. The rank is 512,
+eight partial `fmaf` chains over contiguous slices, in the host oracle's order, and `dspine_walk`'s
+own form term is the same product with the RMS multiplied into the dot's result rather than into
+each message element, which differs only by the rounding of those products.
 
 `sample_temp` divides a row's logits by its `temp` and leaves a row whose `temp` is 0 or less, or
 exactly 1, as it is. The sampler relies on that: a step none of whose chain rows has another
@@ -3520,6 +3543,7 @@ row is an anchor, and "the previous row" means the previous position of the same
 | `dspine_read` | `M` `code_size` `block` `n_vocab` `dtype` | `projected`, `codebook`w, `anchor` -> `codes` |
 | `dspine_gate` | `M` `rank` `block` `dtype` | `pack`, `bias`w -> `msg` |
 | `dspine_walk` | `M` `steps` `top_k` `rank` `n_embd` `n_vocab` `anchor_stride`/opt `dtype` | `hidden`, `pack`, `rms`, `cand`, `anchor`, `head`w, `head_scale`w, `nweight`w, `tg`w, `tsv`w, `bias`w -> `tokens` |
+| `dspine_walk_sampled` | the same as `dspine_walk` | `hidden`, `pack`, `rms`, `cand`, `anchor`, `head`w, `head_scale`w, `nweight`w, `tg`w, `tsv`w, `bias`w, `params`, `uniforms` -> `tokens`, `q` |
 
 `row_rms` is one F32 root-mean-square a row, floored at the least normal f32. The bridge scales its
 delta by that magnitude after the write GEMM, and `rmsnorm_p` divides by the same quantity and keeps
@@ -3547,12 +3571,37 @@ skipped, so a padding row's anchor contributes nothing. `dtype` names the head: 
 is its own grid `[n_vocab/128][n_embd/128]`. A bf16 head has no scale plane, so its own
 weight fills that slot and no row reads it.
 
+`dspine_walk_sampled` is that walk drawn from instead of argmaxed, and it is the row rejection
+sampling needs: `tokens` are the drafted ids and `q` is the drafter's probability of the token it drew,
+over all `top_k` candidates, so the target's `p` has something to be divided by. The paper builds a
+`serial_table` first: a true-fp32 `[n, K, K]` plane of every candidate's score at every row for every
+predecessor candidate (`serial_rs_table` and `_serial_sample_chain` in `sglang_dspine/kernels/dspine.py`,
+copied by `serial_sample_chain` and `filter_probs` in `dspine_mlx`). This op does not materialise it.
+radiance's score splits into a base term that reads only the row and a form term that reads only the
+predecessor, so a row costs `K*n_embd` MACs once for the base and `K*rank` MACs per predecessor
+scored: at `K`=32, `rank`=512 the whole `K`-wide row of the table is 163,840 plus 524,288 MACs and
+4096 bytes, and the serial chain walks one entry of it a step.
+
+Per row the rule is the reference's. `p` is the softmax of the scores times the request's inverse
+temperature, max subtracted. A candidate survives while its rank (the number ahead of it, a tie going
+to the lower lane) is inside `params`' `top_k`, the mass ahead of it has not passed `top_p`, and it is
+within `min_p` of the greatest. `q` is `p` over the survivors renormalised, its running sum is stepped
+against `uniforms[r]` times the total, and the draw lands on the first lane past it, clipped to the
+last survivor. The token is `cand` at that lane, and that candidate is the next row's predecessor.
+`params` is the `RadSampleParams` row every sampler op reads (`abi/rad_sample.h`: the values are data,
+so temperature, the filter and the greedy flag are per sequence and freeze nowhere); the paper's own
+switch, `top_k == 1` or temperature at or below 1e-5, is the greedy round, whose `q` is one-hot on the
+argmax and whose tokens are `dspine_walk`'s. `uniforms` is one f32 a draft row, the paper's `u` plane:
+the chain is serial, so a step must not borrow its neighbour's number, and a plane is what lets a
+replayed chain draw the same tokens twice. The row is reference-only so far: no `r4d` kernel, and
+nothing in `arch/` asks for it yet.
+
 `tg[v] = (head[v] * nweight) @ write^T` and `tsv[v] = sqrt(code_size) * codebook[v] @
 [predecessor_gate; prev]^T` are the two tables the greedy path reads instead of the codebook:
 240 MiB and 480 MiB at a 248320 vocabulary. `scripts/dspine_tables.py` builds them at convert time
 from the same head rows and norm the block reads, and `--add` carries them into the container. The
 checkpoint's `code_bridge_second_pass.mode` is `serial_table`, which is this walk; the sampled walk
-the DSpine paper also reports is not implemented here, and `--draft-coupling` has no DSpine path.
+the paper also reports is `dspine_walk_sampled` above, and `--draft-coupling` has no DSpine path.
 
 ### LiLiCorr
 

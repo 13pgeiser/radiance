@@ -579,9 +579,13 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
      * from, and this walk has none: it scores one candidate table and takes the best (the
      * checkpoint's `code_bridge_second_pass.mode` is `serial_table`), so the sampler has nothing
      * of the drafter's to couple the target's own draw to (abi/rad_spechub.h). */
-    if (ctx->draft_coupling) {
-        rad_note(b, "--draft-coupling on: DSpine's walk proposes greedily from one candidate "
-                    "table and implements no coupled walk");
+    if (ctx->draft_coupling &&
+        (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.top_k > RAD_DFLASH_COUPLE_MAX_K ||
+         dc.rank % RAD_DFLASH_EDGE_PARTS || dc.rank > RAD_DFLASH_COUPLE_MAX_R)) {
+        rad_note(b, "--draft-coupling on: DSpine's coupled walk takes at most %d drafts, %d "
+                    "candidates and a bridge rank that is a multiple of %d up to %d",
+                 RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
+                 RAD_DFLASH_COUPLE_MAX_R);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -692,6 +696,27 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     /* The proposal buffer (RadDrafterDecl::proposal), named as DFlash2 names its own: the engine
      * reads the block's draft out of `dflash_tokens` whatever head produced it. */
     dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+
+    /* --draft-coupling (RadBuildCtx::draft_coupling): `dspine_couple_propose` walks the same
+     * candidate planes again and SAMPLES each position from the FP64 softmax of the scores
+     * dspine_walk computes, so the sampler has the drafter's own law to couple the target's draw to
+     * (abi/rad_spechub.h, rad_dspine_couple_walk). Q's temperature stays 1.0, the reference's own
+     * divisor: DFlash2 tunes 0.6 because its walk's scores are flatter than the target's law, while
+     * DSpine's scores already are the target's head's logits plus a correction, so nothing is tuned
+     * here. The buffers carry the MTP head's names, which is how the engine finds them. */
+    if (ctx->draft_coupling) {
+        dc.q_temp = 1.0;
+        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
+                                 RAD_BUF_PERSIST);
+        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+        rad_note(b, "DSpine coupled: the walk samples x~Q (FP64 softmax of the bridge scores / %g "
+                    "over the best eight candidates) at each of %lld positions, and the sampler "
+                    "couples the target's own draw to it; fixed-seed tokens are NOT preserved",
+                 dc.q_temp, (long long)dc.steps());
+    }
 
     /* Three prefixes, because DSpine's tensors come from three places: the drafter's own, the
      * bridge's as the checkpoint names them, and the two derived tables and the split stacks that

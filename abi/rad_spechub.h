@@ -408,6 +408,107 @@ static inline void rad_dflash_couple_walk(const int32_t* cand, const float* unar
     }
 }
 
+/* ================================================================== DSpine's coupled walk
+ *
+ * The same sampled walk over DSpine's bridge, the counterpart of `dspine_walk` the way
+ * `dflash_couple_propose` is the counterpart of `dflash_select`. At draft position l candidate c
+ * scores
+ *
+ *     score[l, c] = unary[l, c] + rms[l] * < m[l], tg[cand[l, c]] >
+ *
+ * with `unary` the target head's logits the candidate plane was selected from (the block's
+ * `df_cand`/`df_unary` pair, exactly the two planes DFlash2's coupled walk reads), and the message
+ *
+ *     m[l][r] = sigmoid(q[l][r] + tsv[pid][r] + bias[r]) * tsv[pid][rank + r]
+ *
+ * a function of the row's packed gate half `q[l]` and of the predecessor `pid` alone: the anchor at
+ * l = 0, the walk's own previous sample after it. So Q_l follows the walk's earlier samples and
+ * never the target's verification, which is all the maximal coupling needs (rad_mtp_couple_decide),
+ * and DSpine's q costs nothing extra to state because the step's Q is the softmax of these same
+ * scores. The reference's own law is the same shape: its table entry for a sender is this score, and
+ * it takes the softmax of a sender's row at the request's temperature.
+ *
+ * Q_l is the FP64 softmax of score[l, c] / q_temp over the eight best candidates whose ids are in
+ * the vocabulary, exactly as DFlash2 builds it (rad_mtp_couple_build_q), and x_l ~ Q_l at the draw's
+ * (seed, base, KEY_DRAFT + l + 1). `tsv`/`tg`/`bias` are the checkpoint's derived planes, read the
+ * way dspine_walk reads them. A predecessor outside the vocabulary leaves the message zero, as the
+ * walk's own `ok` does.
+ *
+ * Bit-identical host and device: the message and each candidate's dot are RAD_DFLASH_EDGE_PARTS
+ * partial sums over contiguous rank slices, added in slice order, the way rad_dflash_edge_part is.
+ * Unlike DFlash2 the gate is a per-element activation, so it is not associative and a slice writes
+ * its own elements rather than a running sum. */
+static inline RAD_SPECHUB_HD float rad_dspine_sig(float x) {
+    return (float)(1.0 / (1.0 + ::exp(-(double)x)));
+}
+
+/* One rank slice of one row's message: `g` the row's packed gate half, `t`/`v` the predecessor's
+ * tsv gate and value halves over the same slice, `bias` the checkpoint's gate bias. A predecessor
+ * outside the vocabulary passes ok = false and the slice is zeros. */
+static inline RAD_SPECHUB_HD void rad_dspine_msg_slice(const uint16_t* g, const uint16_t* t,
+                                                       const uint16_t* v, const uint16_t* bias,
+                                                       float* m, int64_t w, bool ok) {
+    if (!ok) {
+        for (int64_t r = 0; r < w; ++r) m[r] = 0.0f;
+        return;
+    }
+    for (int64_t r = 0; r < w; ++r)
+        m[r] = rad_dspine_sig(rad_dflash_bf2f(g[r]) + rad_dflash_bf2f(t[r]) +
+                              rad_dflash_bf2f(bias[r])) *
+               rad_dflash_bf2f(v[r]);
+}
+
+/* Part `j` of one candidate's score: < m, tg_row > over the slice [j*R/P, (j+1)*R/P), both operands
+ * read at the slice (rad_dflash_edge_part's shape). */
+static inline RAD_SPECHUB_HD float rad_dspine_form_part(const float* m, const uint16_t* tg_row,
+                                                        int64_t R, int j) {
+    const int64_t w = R / RAD_DFLASH_EDGE_PARTS;
+    float acc = 0.0f;
+    for (int64_t r = (int64_t)j * w; r < (int64_t)(j + 1) * w; ++r)
+        acc = fmaf(m[r], rad_dflash_bf2f(tg_row[r]), acc);
+    return acc;
+}
+
+/* One sequence's draft, `tokens[0, steps)`, and the `steps` round states the coupled verify reads.
+ * `gate` is the row's packed gate half at gate + l * ld_gate (the drafter's `df_pack`, whose row
+ * pitch is 3 * rank), `rms` the same rows' RMS one an element apart, `tsv` [vocab, 2R] and `tg`
+ * [vocab, R]. K <= 32 and R <= 512, the plugin validates both. */
+static inline void rad_dspine_couple_walk(const int32_t* cand, const float* unary, int64_t ld_cand,
+                                          int64_t ld_unary, const uint16_t* gate, int64_t ld_gate,
+                                          const float* rms, int32_t anchor, const uint16_t* tg,
+                                          const uint16_t* tsv, const uint16_t* bias, int K,
+                                          int64_t R, int64_t vocab, int64_t steps, float q_temp,
+                                          const RadMtpCoupleDraw& d, bool card_ok, int32_t* tokens,
+                                          uint32_t* state, int64_t st_round) {
+    const int64_t     w = R / RAD_DFLASH_EDGE_PARTS;
+    float             m[RAD_DFLASH_COUPLE_MAX_R], sc[RAD_DFLASH_COUPLE_MAX_K] = {};
+    int32_t           pid = anchor;
+    for (int64_t l = 0; l < steps; ++l) {
+        RadMtpCoupleState* s = reinterpret_cast<RadMtpCoupleState*>(state + l * st_round);
+        const int32_t*     id = cand + l * ld_cand;
+        if (d.mode == 1) {
+            const float*   un = unary + l * ld_unary;
+            const bool     ok = pid >= 0 && pid < vocab;
+            const uint16_t* trow = tsv + (int64_t)(ok ? pid : 0) * (2 * R);
+            const uint16_t* grow = gate + l * ld_gate;
+            for (int j = 0; j < RAD_DFLASH_EDGE_PARTS; ++j)
+                rad_dspine_msg_slice(grow + (int64_t)j * w, trow + (int64_t)j * w,
+                                     trow + R + (int64_t)j * w, bias + (int64_t)j * w,
+                                     m + (int64_t)j * w, w, ok);
+            const float sr = rms[l];
+            for (int c = 0; c < K; ++c) {
+                float acc = 0.0f;
+                if (id[c] >= 0 && id[c] < vocab)
+                    for (int j = 0; j < RAD_DFLASH_EDGE_PARTS; ++j)
+                        acc += rad_dspine_form_part(m, tg + (int64_t)id[c] * R, R, j);
+                sc[c] = un[c] + sr * acc;
+            }
+        }
+        pid = rad_dflash_couple_step(sc, id, K, q_temp, d, card_ok, (int)l + 1, vocab, tokens[l], s);
+        tokens[l] = pid;
+    }
+}
+
 #undef RAD_SPECHUB_HD
 #endif  /* __cplusplus */
 #endif  /* RAD_SPECHUB_H */

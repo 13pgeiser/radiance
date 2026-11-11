@@ -37,8 +37,8 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 /* Mixed library: 0, and the per-row answer below does the classifying. */
 extern "C" int rad_plugin_reference(void) { return 0; }
 
-/* Row layout is [device 0..2, ref 0..2] with a card, [ref 0..2] without; row/op index 2 is
- * dflash_couple_propose. The device rows are the production kernels; the host rows are the oracle
+/* Row layout is [device 0..3, ref 0..3] with a card, [ref 0..3] without; row/op index 2 is
+ * dflash_couple_propose, 3 dspine_couple_propose. The device rows are the production kernels; the host rows are the oracle
  * rad-kbench checks them against and the only thing a card-less machine can run. */
 extern "C" int rad_kernel_reference(int i) {
 #ifdef RAD_SPECHUB_WITH_DEVICE
@@ -78,6 +78,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
         rad_spechub_row(0, rad_mine_mtp_couple_propose_launch),
         rad_spechub_row(1, rad_mine_mtp_couple_verify_launch),
         rad_spechub_row(2, rad_mine_dflash_couple_launch),
+        rad_spechub_row(3, rad_mine_dspine_couple_launch),
     };
     if (i >= 0 && i < RAD_SPECHUB_N_OPS) return &dev[i];
     i -= RAD_SPECHUB_N_OPS;
@@ -86,6 +87,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
         ref_row(0, rad_ref_mtp_couple_propose, "ref_mtp_couple_propose"),
         ref_row(1, rad_ref_mtp_couple_verify, "ref_mtp_couple_verify"),
         ref_row(2, rad_ref_dflash_couple, "ref_dflash_couple_propose"),
+        ref_row(3, rad_ref_dspine_couple, "ref_dspine_couple_propose"),
     };
     if (i < 0 || i >= RAD_SPECHUB_N_OPS) return nullptr;
     return &ref[i];
