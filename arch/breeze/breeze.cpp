@@ -1252,6 +1252,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.neg_tmpl = kPlain;
         d.branches = 2;
         d.tmpl_ref = "{references}<bos>[S0]{input}";
+        d.tmpl_ref_instruct = "{references}<bos>[S0]<ins_bos>{instructions}<ins_eos>{input}";
+        d.neg_tmpl_ref = d.tmpl_ref;
         d.ref_item = "<bos>[S0]{text}{audio}<|audio_eos|>";
         d.ref_rate = kSampleRate;
         d.ref_hop = kSamplesPerFrame;
@@ -1343,6 +1345,11 @@ static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadAudioGenBatch* A = batch->agen_b;
     const int64_t T = batch->n_tok;
     if (A->n_ref) {
+        if (!A->prompt_cu_h || A->prompt_cu_h[0] != 0 ||
+            A->prompt_cu_h[batch->n_seq] != T) {
+            rad_step_fail(c, "breeze: reference prompt needs its host branch boundaries");
+            return;
+        }
         step_reference(c, batch, m);
         const Reference& E = m.ref;
         RAD_ISSUE_N(c, E.text_indices, kMaxPrompt, brows(E.text_pos, kMaxPrompt));
@@ -1350,26 +1357,32 @@ static void step_prompt(RadCtx* c, const RadBatch* batch, const Model& m) {
         /* Each branch has two independent text-encoder segments around its audio. The
          * backbone alone attends across the concatenation. Never encode audio placeholders
          * or the audio EOS as text, and reset rotary positions for each text segment. */
-        for (int64_t t = 0; t < T;) {
-            const int32_t f = A->ref_frame_h[t];
-            if (f >= 0) {
-                int64_t n = 1;
-                while (t + n < T && A->ref_frame_h[t + n] == f + n) ++n;
-                RAD_ISSUE_N(c, E.embed, n, bcol(E.codes, f, n, 16), RAD_W(m.w_cb), residual_codebooks(m),
-                            brow_slice(m.b_x, t, n, m.gl.n_embd));
-                t += n;
-                RAD_ISSUE_N(c, E.embed, 1, brows(E.eos_codes, 16), RAD_W(m.w_cb), residual_codebooks(m),
-                            brow_slice(m.b_x, t, 1, m.gl.n_embd));
-                ++t;
-            } else {
-                int64_t n = 1;
-                while (t + n < T && A->ref_frame_h[t + n] < 0 &&
-                       t + n != T / 2) ++n;
-                ref_bounds(c, E, E.text_cu, n);
-                step_text(c, m, n, praw(batch->token_ids + t, RAD_I32, n),
-                          brows(E.text_pos, n), brows(E.text_cu, 2),
-                          brow_slice(m.b_x, t, n, m.gl.n_embd));
-                t += n;
+        for (int64_t branch = 0; branch < batch->n_seq; ++branch) {
+            const int64_t end = A->prompt_cu_h[branch + 1];
+            for (int64_t t = A->prompt_cu_h[branch]; t < end;) {
+                const int32_t f = A->ref_frame_h[t];
+                if (f >= 0) {
+                    int64_t n = 1;
+                    while (t + n < end && A->ref_frame_h[t + n] == f + n) ++n;
+                    if (t + n >= end) {
+                        rad_step_fail(c, "breeze: reference frames need their audio EOS row");
+                        return;
+                    }
+                    RAD_ISSUE_N(c, E.embed, n, bcol(E.codes, f, n, 16), RAD_W(m.w_cb),
+                                residual_codebooks(m), brow_slice(m.b_x, t, n, m.gl.n_embd));
+                    t += n;
+                    RAD_ISSUE_N(c, E.embed, 1, brows(E.eos_codes, 16), RAD_W(m.w_cb),
+                                residual_codebooks(m), brow_slice(m.b_x, t, 1, m.gl.n_embd));
+                    ++t;
+                } else {
+                    int64_t n = 1;
+                    while (t + n < end && A->ref_frame_h[t + n] < 0) ++n;
+                    ref_bounds(c, E, E.text_cu, n);
+                    step_text(c, m, n, praw(batch->token_ids + t, RAD_I32, n),
+                              brows(E.text_pos, n), brows(E.text_cu, 2),
+                              brow_slice(m.b_x, t, n, m.gl.n_embd));
+                    t += n;
+                }
             }
         }
     } else {

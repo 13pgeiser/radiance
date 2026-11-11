@@ -748,6 +748,7 @@ struct AudioGenInfo {
     /* RadAudioGenDecl's references: the prompt with them and one reference ("" when the model
      * takes none), the clips' rate and frame, and the most of them and their samples. */
     std::string tmpl_ref, ref_item;
+    std::string tmpl_ref_instruct, neg_tmpl_ref;
     int64_t ref_rate = 0, ref_hop = 0, ref_max_samples = 0;
     int32_t ref_max = 0;
 };

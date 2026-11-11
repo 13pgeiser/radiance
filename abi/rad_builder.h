@@ -1261,7 +1261,7 @@ typedef struct RadAudioGenDecl {
      * samples, each `ref_hop` samples one frame; a request's clips hold at most `ref_max_samples`
      * samples together. With two branches, references require default_cfg 1 and a plain
      * neg_tmpl: guidance 1 repeats the conditional prompt and frame map in both branches.
-     * Reference CFG and reference-guided instructions are not served. NULL `tmpl_ref`:
+     * Reference direction is opt-in through the templates appended below. NULL `tmpl_ref`:
      * references are refused. */
     const char* tmpl_ref;
     const char* ref_item;
@@ -1269,6 +1269,12 @@ typedef struct RadAudioGenDecl {
     int64_t     ref_hop;
     int64_t     ref_max_samples;
     int32_t     ref_max;
+    /* ABI 38: reference-plus-instructions uses tmpl_ref_instruct ({references},
+     * {instructions}, {input} once each). Its guidance baseline is neg_tmpl_ref
+     * ({references}, {input}, no instructions). Both branches retain the same clips;
+     * their text lengths and reference-frame maps may differ. NULL: direction refused. */
+    const char* tmpl_ref_instruct;
+    const char* neg_tmpl_ref;
 } RadAudioGenDecl;
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);

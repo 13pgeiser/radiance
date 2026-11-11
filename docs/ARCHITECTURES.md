@@ -2220,7 +2220,8 @@ plays a lane's newest frames, four at most, as soon as they are made. It is serv
 checkpoint is the release directory; its codec, in `audio_tokenizer/`, is read with it.
 
 Voice cloning uses the same `/v1/audio/speech` `references` array as drama-3, limited to one
-recording of at most ten seconds, with its exact transcript and guidance 1 (no `instructions`).
+recording of at most ten seconds, with its exact transcript. Plain cloning uses guidance 1;
+reference-plus-direction also supplies `instructions` (start with guidance 4).
 `arch/breeze/reference.h` declares the tokenizer's encoder in f32: SEANet's causal convolutions
 (ELU, residual bottlenecks, strides 4/5/6/8), eight Mimi transformer layers at 25 Hz (LayerNorm,
 8 heads of 64, causal window 250, GELU feed-forward, learned residual scales), a replicate-padded
@@ -2238,6 +2239,14 @@ bidirectionally at position zero. Audio rows are the f32 sum of sixteen backbone
 embeddings rounded once to bf16; they never pass through the text encoder. The backbone attends
 causally over the assembled prompt. At guidance 1 both branches repeat the conditional prompt,
 including its reference-frame map; no reference context is carried into another request.
+Reference direction uses `ref_edit_tata`: the final text segment is
+`<bos>[S0]<ins_bos>instructions<ins_eos>input`; its negative branch is the plain clone prompt
+with the same reference. ABI 38 appends opt-in conditional/negative direction templates to
+`RadAudioGenDecl` and host prompt boundaries to `RadAudioGenBatch`. The driver stages each
+branch's own frame map and the architecture splits text segments at the actual branch boundary,
+not half the pass length. The reference encoder still runs once. This is two-branch CFG, not
+the upstream three-branch dual-guidance scheme. Engine and plugins must be rebuilt together;
+the already-updated cloning weights do not need another conversion for direction.
 `rvq_embed` reads codebook zero from its first table and codebooks 1..15 from its second:
 the latter is a view starting at row 2051 of the shared table, just as for generated-frame
 feedback. This applies to both reference frames and their audio EOS; passing the full table
@@ -2258,6 +2267,16 @@ coverage. Through the local manager on a warm R9700, 2.80 seconds of cloned spee
 1.85 seconds (1.80 seconds on repeat), about 1.5 times real-time playback speed. Live PCM and
 SSE completed in 1.80 seconds each. These are whole-response times, including reference encoding
 and transfer, not measurements of time to first audio. The same seed reproduced the WAV bytes.
+Reference direction was also verified locally with the same eight-second reference and text:
+plain cloning made 9.92 seconds of speech in 6.15 seconds (RTF 0.620); soft/slow direction made
+11.44 seconds in 7.01 seconds (0.612); bright/energetic made 8.40 seconds in 5.19 seconds (0.618).
+First PCM/SSE audio arrived in about 0.27 seconds through the manager. A subsequent angry
+direction made 9.76 seconds in 6.03 seconds (0.618). The local listener approved soft, bright
+and angry delivery with the cloned voice. These are single-reference subjective checks, not
+general speaker/language validation. Plain cloning remained byte-identical to its previously
+approved native sample, and fixed-seed directed WAVs reproduced byte for byte. Host ABI,
+builder, speech, driver and architecture suites, fourteen reference GPU checks, live PCM/SSE,
+and real browser direction/reset-to-plain-clone tests passed. Lower RTF is faster.
 
 ```
 text      T5Gemma 2's text encoder in Gemma 3 1B's shape: 26 layers of 1152, 4 query heads over one

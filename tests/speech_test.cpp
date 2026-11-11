@@ -311,7 +311,7 @@ TEST(a_cloning_model_takes_references_as_clips_and_transcripts_in_its_prompt) {
 }
 
 /* ================================================================== the response */
-TEST(breeze_cloning_uses_one_reference_and_refuses_unimplemented_voice_direction) {
+TEST(breeze_cloning_uses_one_reference_and_direction_is_opt_in) {
     if (!mm::decoder_available()) { SKIP("audio decoder unavailable"); return; }
     Speech s;
     auto& info = s.gen.inf;
@@ -343,6 +343,22 @@ TEST(breeze_cloning_uses_one_reference_and_refuses_unimplemented_voice_direction
     body["guidance_scale"] = 1;
     body["instructions"] = "a different voice";
     CHECK_EQ(s.refused(body), std::string("instructions"));
+    info.tmpl_ref_instruct = "{references}<bos>[S0]<ins_bos>{instructions}<ins_eos>{input}";
+    info.neg_tmpl_ref = info.tmpl_ref;
+    body["guidance_scale"] = 4;
+    CHECK_EQ(s.post(body).status, 200);
+    const auto& directed = s.last();
+    CHECK_EQ(directed.cfg, 4.0f);
+    CHECK_EQ(directed.neg_ref_frame.size(), directed.neg_tokens.size());
+    CHECK_EQ(std::count(directed.ref_frame.begin(), directed.ref_frame.end(), 0), 1);
+    CHECK_EQ(std::count(directed.neg_ref_frame.begin(), directed.neg_ref_frame.end(), 0), 1);
+    CHECK(directed.tokens.size() > directed.neg_tokens.size());
+    const auto text_of = [](const std::vector<int32_t>& ids) {
+        std::string text; for (int32_t i : ids) if (i) text.push_back((char)i); return text;
+    };
+    CHECK(has(text_of(directed.tokens), "<ins_bos>a different voice<ins_eos>new words"));
+    CHECK(!has(text_of(directed.neg_tokens), "a different voice"));
+    CHECK(has(text_of(directed.neg_tokens), "reference words"));
     body.erase("instructions");
     body["references"].push_back(ref);
     CHECK_EQ(s.refused(body), std::string("references"));

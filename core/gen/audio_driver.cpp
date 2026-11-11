@@ -292,8 +292,9 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
     if (r->cfg != 0.0f && !(r->cfg >= 1.0f)) return no("guidance_scale must be >= 1");
     /* References: the clips the declaration allows, each a whole number of frames, and a frame
      * for every row that names one. */
-    if (!r->ref_cu.empty() || !r->ref_frame.empty() || !r->ref_audio.empty()) {
-        if (nb_ == 2 && r->cfg != 0.0f && r->cfg != 1.0f)
+    if (!r->ref_cu.empty() || !r->ref_frame.empty() || !r->ref_audio.empty() ||
+        !r->neg_ref_frame.empty()) {
+        if (nb_ == 2 && r->cfg != 0.0f && r->cfg != 1.0f && r->neg_ref_frame.empty())
             return no("voice cloning requires guidance_scale 1; reference CFG is not served");
         const int64_t n_ref = (int64_t)r->ref_cu.size() - 1, hop = d.ref_hop;
         bool ok = d.ref_max > 0 && n_ref >= 1 && n_ref <= d.ref_max && r->ref_cu[0] == 0 &&
@@ -305,6 +306,10 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
         const int64_t frames = ok ? r->ref_cu.back() / hop : 0;
         for (int64_t t = 0; ok && t < T; ++t)
             ok = r->ref_frame[(size_t)t] >= -1 && r->ref_frame[(size_t)t] < frames;
+        if (ok && !r->neg_ref_frame.empty()) {
+            ok = nb_ == 2 && neg_own_ && (int64_t)r->neg_ref_frame.size() == Tn;
+            for (int32_t f : r->neg_ref_frame) ok = ok && f >= -1 && f < frames;
+        }
         if (!ok)
             return no(d.ref_max > 0 ? "the references do not fit this model: at most " +
                                           std::to_string(d.ref_max) + " clips of whole frames, " +
@@ -713,6 +718,9 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
             if (j.cfg == 1.0f)
                 h_rfrm_.insert(h_rfrm_.end(), q.ref_frame.begin() + p0,
                                q.ref_frame.begin() + p0 + cb[1]);
+            else if (!q.neg_ref_frame.empty())
+                h_rfrm_.insert(h_rfrm_.end(), q.neg_ref_frame.begin() + p0,
+                               q.neg_ref_frame.begin() + p0 + cb[1]);
             else
                 h_rfrm_.resize((size_t)rows, -1);
         }
@@ -726,6 +734,7 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         out_[r].gen = RAD_GEN_PASS_PROMPT;
         RadAudioGenBatch& A = aout_[r];
+        A.prompt_cu_h = cu;
         A.n_lane = 1;
         A.lane_h = h_lane_.data();
         A.last_h = h_last_.data();

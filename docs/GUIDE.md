@@ -3288,8 +3288,14 @@ curl --fail-with-body http://localhost:8000/v1/audio/speech \
 ```
 
 Cloning uses Breeze's `ref_clone_tata` continuation template. Omit `instructions` and use
-`guidance_scale: 1` (the default); reference-guided voice direction and dual guidance are not
-served. WAV, PCM, HTTP streaming and the speech WebSocket use the same reference encoder.
+`guidance_scale: 1` (the default) to keep the reference delivery. To direct the cloned voice,
+also supply `instructions`, for example `"Speak softly and slowly, with a reassuring delivery."`,
+and start with `guidance_scale: 4`. This selects `ref_edit_tata`: the conditional prompt includes
+the reference and direction, while its guidance baseline includes the same reference without
+direction. Each branch has its own text length and reference-frame map; the audio is encoded
+once and shared. Higher guidance strengthens direction but can affect naturalness or identity.
+This is ordinary two-branch guidance, not Breeze's three-branch dual-guidance mode (not served).
+WAV, PCM, HTTP streaming and the speech WebSocket use the same reference encoder and templates.
 **Reconvert older Breeze `.rad` files with the updated recipe:** older conversions omitted the
 audio encoder's weights. The new encoder and its Euclidean codebooks stay in f32; no Python model
 runtime or external encoder service is needed for requests.

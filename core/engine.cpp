@@ -3416,6 +3416,8 @@ int Engine::run_server() {
         in.branches = ad.branches == 1 ? 1 : 2;
         in.input_special = ad.input_special != 0;
         in.tmpl_ref = pg.agen_str.tmpl_ref;
+        in.tmpl_ref_instruct = pg.agen_str.tmpl_ref_instruct;
+        in.neg_tmpl_ref = pg.agen_str.neg_tmpl_ref;
         in.ref_item = pg.agen_str.ref_item;
         in.ref_rate = ad.ref_rate;
         in.ref_hop = ad.ref_hop;

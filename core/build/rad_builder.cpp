@@ -1576,6 +1576,23 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
             return RAD_E_INVAL;
         }
     }
+    if (d->tmpl_ref_instruct || d->neg_tmpl_ref) {
+        auto once = [](const char* t, const char* key) {
+            const char* p = t ? std::strstr(t, key) : nullptr;
+            return p && !std::strstr(p + 1, key);
+        };
+        if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref || d->branches == 1 ||
+            !once(d->tmpl_ref_instruct, "{references}") ||
+            !once(d->tmpl_ref_instruct, "{input}") ||
+            !once(d->tmpl_ref_instruct, "{instructions}") ||
+            !once(d->neg_tmpl_ref, "{references}") || !once(d->neg_tmpl_ref, "{input}") ||
+            std::strstr(d->neg_tmpl_ref, "{instructions}")) {
+            err(RAD_E_INVAL, "declare_audio_generator '%s': reference direction needs paired "
+                             "conditional/reference-only templates with one references/input "
+                             "slot each and instructions only in the conditional template", nm);
+            return RAD_E_INVAL;
+        }
+    }
     if (d->branches != 0 && d->branches != 1 && d->branches != 2) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': branches is %d; a request runs 1 sequence "
                          "or 2 (0 means 2)", nm, (int)d->branches);
@@ -1669,6 +1686,8 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     prog_.agen_str.tmpl_plain = d->tmpl_plain ? d->tmpl_plain : "";
     prog_.agen_str.neg_tmpl = d->neg_tmpl ? d->neg_tmpl : "";
     prog_.agen_str.tmpl_ref = d->tmpl_ref ? d->tmpl_ref : "";
+    prog_.agen_str.tmpl_ref_instruct = d->tmpl_ref_instruct ? d->tmpl_ref_instruct : "";
+    prog_.agen_str.neg_tmpl_ref = d->neg_tmpl_ref ? d->neg_tmpl_ref : "";
     prog_.agen_str.ref_item = d->tmpl_ref && d->ref_item ? d->ref_item : "";
     prog_.audio_gen = *d;
     /* As for the image generator: the Program is moved after declare; strings live in agen_str. */
@@ -1677,6 +1696,8 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     prog_.audio_gen.tmpl_plain = nullptr;
     prog_.audio_gen.neg_tmpl = nullptr;
     prog_.audio_gen.tmpl_ref = nullptr;
+    prog_.audio_gen.tmpl_ref_instruct = nullptr;
+    prog_.audio_gen.neg_tmpl_ref = nullptr;
     prog_.audio_gen.ref_item = nullptr;
     /* Without references the clips' geometry is nothing: the driver stages none. */
     if (!d->tmpl_ref) {

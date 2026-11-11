@@ -40,6 +40,7 @@ TEST(breeze_clone_encodes_text_segments_independently_and_audio_only_once) {
     RadAudioGenBatch A{};
     A.n_lane = 1; A.last_h = last; A.n_ref = 1; A.ref_samples = 3840;
     A.ref_cu = ref_cu; A.ref_cu_h = ref_cu; A.ref_audio = &audio; A.ref_frame_h = map;
+    A.prompt_cu_h = cu;
     RadBatch batch{};
     batch.gen = RAD_GEN_PASS_PROMPT; batch.n_tok = 18; batch.n_seq = 2;
     batch.token_ids = tokens; batch.positions = positions; batch.cu_seqlens = cu; batch.agen_b = &A;
@@ -83,6 +84,34 @@ TEST(breeze_reference_transcripts_cannot_inject_audio_or_template_markers) {
     CHECK_EQ(breeze::text_prepare(RAD_TEXT_REFERENCE, "the reference words", out, sizeof(out)), 19);
     for (const char* marker : {"<bos>", "<eos>", "<|AUDIO|>", "<|audio_eos|>", "<ins_bos>", "<ins_eos>"})
         CHECK_EQ(breeze::text_prepare(RAD_TEXT_REFERENCE, marker, out, sizeof(out)), (int64_t)RAD_E_INVAL);
+}
+
+TEST(breeze_reference_direction_uses_actual_unequal_branch_boundaries) {
+    Fixture f;
+    int32_t tokens[22]{}, positions[22]{}, cu[] = {0, 13, 22}, ref_cu[] = {0, 3840};
+    int32_t map[] = {-1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1,
+                     -1, -1, -1, 0, 1, -1, -1, -1, -1};
+    int32_t last[] = {0}; float audio = 0;
+    RadAudioGenBatch A{};
+    A.n_lane = 1; A.last_h = last; A.n_ref = 1; A.ref_samples = 3840;
+    A.ref_cu = ref_cu; A.ref_cu_h = ref_cu; A.ref_audio = &audio;
+    A.ref_frame_h = map; A.prompt_cu_h = cu;
+    RadBatch batch{};
+    batch.gen = RAD_GEN_PASS_PROMPT; batch.n_tok = 22; batch.n_seq = 2;
+    batch.token_ids = tokens; batch.positions = positions; batch.cu_seqlens = cu; batch.agen_b = &A;
+    RadCtx c; c.b = &f.b; c.batch = &batch;
+    breeze::step_prompt(&c, &batch, f.m);
+    std::vector<int64_t> lengths, offsets;
+    int encodes = 0;
+    for (const auto& issue : c.issues) {
+        if (issue.op == f.m.op_eembed) lengths.push_back(issue.n);
+        if (issue.op == f.m.op_eproj) offsets.push_back(issue.opd.back().offset / 2048);
+        if (issue.op == f.m.ref.first.op) ++encodes;
+    }
+    CHECK(lengths == std::vector<int64_t>({3, 7, 3, 3}));
+    CHECK(offsets == std::vector<int64_t>({0, 6, 13, 19}));
+    CHECK_EQ(encodes, 1);
+    CHECK_LINT(f.b, &c);
 }
 
 TEST(breeze_reference_declarations_use_the_real_kernel_vocabulary) {
