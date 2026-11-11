@@ -657,16 +657,18 @@ static int declare_dspine(RadBuilder* b, const RadModelMeta* meta, const RadBuil
         }
         /* An E4M3 head reaches `dspine_walk` as two plain operands, the way every block-fp8 linear
          * of this trunk does (rad_fp8.h): the codes plane and the checkpoint's `weight_scale_inv`, a
-         * bf16 [ceil(N/128)][ceil(K/128)] grid declared at {N, K/128} as `gemm_nt_q`'s `b_scale` is.
-         * The walk's rows have no layout hook, so they cannot read the joined weight the logits and
-         * the rerank read; a view of one plane is stored as it is. The bf16 head has no scale plane,
-         * so nothing is declared and the block hands the head itself to the walk's scale slot. */
+         * bf16 [ceil(N/128)][ceil(K/128)] grid. `gemm_nt_q` takes that plane through its layout hook
+         * and never names its shape; the walk's rows have no hook, so they get the plane's own
+         * extents, and a view is stored as it is. The bf16 head has no scale plane, so nothing is
+         * declared and the block hands the head itself to the walk's scale slot. */
         if (hd == RAD_F8E4M3) {
             dsp_head = decl_view(b, nm.f("output.head_codes"), nm.f("output.weight"), "codes",
                                  RAD_F8E4M3, { dg.n_vocab, dg.n_embd }, RAD_ACCESS_VOCAB,
                                  RAD_SHARD_ROW, grp_model());
             dsp_hscale = decl_view(b, nm.f("output.head_scale"), nm.f("output.weight"), "scale",
-                                   RAD_BF16, { dg.n_vocab, dg.n_embd / RAD_FP8_BLOCK },
+                                   RAD_BF16,
+                                   { (dg.n_vocab + RAD_FP8_BLOCK - 1) / RAD_FP8_BLOCK,
+                                     dg.n_embd / RAD_FP8_BLOCK },
                                    RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
             if (!dsp_head || !dsp_hscale) return RAD_E_INVAL;
         }

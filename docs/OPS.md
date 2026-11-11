@@ -3544,7 +3544,7 @@ and the walk's own pick after that. The greatest score wins and the earlier cand
 which is the order `row_topk` returns them in. An id outside this rank's vocabulary cannot win and is
 skipped, so a padding row's anchor contributes nothing. `dtype` names the head: `bf16`, or
 `fp8_e4m3` codes read with `head_scale`, the checkpoint's bf16 scale per 128x128 block, whose shape
-is `[n_vocab][n_embd/128]` as `gemm_nt_q`'s `b_scale` is. A bf16 head has no scale plane, so its own
+is its own grid `[n_vocab/128][n_embd/128]`. A bf16 head has no scale plane, so its own
 weight fills that slot and no row reads it.
 
 `tg[v] = (head[v] * nweight) @ write^T` and `tsv[v] = sqrt(code_size) * codebook[v] @

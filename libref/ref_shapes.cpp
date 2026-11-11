@@ -4299,7 +4299,8 @@ int ref_dspine_walk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t_idx_dt((uint32_t)RAD_I32, { rows, K }, nv, -1, 0);       /* cand */
     o.t_idx_dt((uint32_t)RAD_I32, { M * astr }, nv, -1, 0);      /* anchor */
     o.t(hd, { nv, H });                                          /* head */
-    if (coded) o.t((uint32_t)RAD_BF16, { nv, (H + 127) / 128 });/* head_scale, as gemm_nt_q's b_scale */
+    if (coded)  /* head_scale: the plane's own grid, what the plugin declares and the kernel reads */
+        o.t((uint32_t)RAD_BF16, { (nv + 127) / 128, (H + 127) / 128 });
     else       o.t(hd, { nv, H });                               /* head_scale: the head itself */
     o.t((uint32_t)RAD_F32, { H });                               /* nweight */
     o.t((uint32_t)RAD_BF16, { nv, R });                          /* tg */
