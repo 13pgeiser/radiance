@@ -293,7 +293,7 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
 }
 
 // wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8); RAD_E_UNSUPPORTED when it does not apply (another
-// codebook, no counter block, EXL3I_A8_FUSE=0): the caller runs the two passes.
+// codebook, no counter block, K > 8192 at M <= 512, EXL3I_A8_FUSE=0): the caller runs the two passes.
 extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   const char* e = getenv("EXL3I_A8_FUSE");
   if ((e && atoi(e) == 0) || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
@@ -301,6 +301,9 @@ extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
   if (a->nc / 128 > 4096) return RAD_E_UNSUPPORTED;
+  // a long K at four activation tiles or fewer: each block decodes two or more long strips before its K loop and too
+  // few other blocks hide it (down at M 512: x1.05 fused; from M 768 x0.92)
+  if (a->K > 8192 && a->M <= 4 * (int)exl3i_8a8::kPBM) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = exl3i_a8d_ctl_for(stream);
   if (!ctl) return RAD_E_UNSUPPORTED;
   const int m = a->m;
