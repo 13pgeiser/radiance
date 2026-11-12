@@ -513,6 +513,16 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             l["kv_stream_bytes"]  = s.link.kv_stream_bytes;
             l["kv_streaming"]   = s.link.kv_streaming;
             l["kv_stream_active"] = s.link.kv_stream_active;
+            json lr = json::array();
+            for (const auto& r : s.link.ranks)
+                lr.push_back({ { "ar_calls", r.ar_calls }, { "ar_bytes", r.ar_bytes }, { "h2d_bytes", r.h2d_bytes },
+                               { "d2h_bytes", r.d2h_bytes }, { "stream_bytes", r.stream_bytes },
+                               { "prefetch_bytes", r.prefetch_bytes }, { "staged_bytes", r.staged_bytes },
+                               { "promotions", r.promotions }, { "demotions", r.demotions },
+                               { "routed", r.routed }, { "routed_resident", r.routed_resident },
+                               { "units", r.units }, { "units_vram", r.units_vram },
+                               { "units_pinned", r.units_pinned } });
+            l["ranks"] = std::move(lr);
             o["link"] = std::move(l);
         }
         if (s.passes.present) {

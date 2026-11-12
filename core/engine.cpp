@@ -3402,6 +3402,7 @@ int Engine::run_server() {
 
             s.link.present        = true;
             s.link.world          = (int)ranks_.size();
+            s.link.ranks.clear();
             s.link.ar_calls       = ranks_[0]->ctx.ar_calls();
             s.link.ar_bytes       = ranks_[0]->ctx.ar_bytes();
             s.link.h2d_bytes = s.link.d2h_bytes = s.link.ssd_reads = 0;
@@ -3431,6 +3432,32 @@ int Engine::run_server() {
                 s.link.prefetch_bytes += (int64_t)rms.prefetch_bytes;
                 s.link.staged_bytes   += (int64_t)rms.staged_bytes;
                 if (rk->heat.enabled()) s.link.stream_bytes += (int64_t)rk->heat.stats().stream_bytes;
+                /* Rank by rank as well (LinkStat::Rank). */
+                server::LinkStat::Rank lr;
+                lr.ar_calls       = rk->ctx.ar_calls();
+                lr.ar_bytes       = rk->ctx.ar_bytes();
+                lr.h2d_bytes      = (int64_t)rms.h2d_bytes;
+                lr.d2h_bytes      = (int64_t)rms.d2h_bytes;
+                lr.prefetch_bytes = (int64_t)rms.prefetch_bytes;
+                lr.staged_bytes   = (int64_t)rms.staged_bytes;
+                lr.promotions     = (int64_t)rms.promotions;
+                lr.demotions      = (int64_t)rms.demotions;
+                const bool live = rk->heat.enabled();
+                if (live) {
+                    const HeatStats rhs = rk->heat.stats();
+                    lr.stream_bytes    = (int64_t)rhs.stream_bytes;
+                    lr.routed          = (int64_t)rhs.routed;
+                    lr.routed_resident = (int64_t)rhs.routed_resident;
+                }
+                for (size_t u = 0; u < rk->plan.units.size(); ++u) {
+                    const MoveUnit& mu = rk->plan.units[u];
+                    if (mu.expert < 0 || mu.layer < 0) continue;
+                    const Tier t = live ? rk->heat.tier_published((int32_t)u) : mu.tier;
+                    lr.units++;
+                    if (t == Tier::VRAM) lr.units_vram++;
+                    else if (t == Tier::HostPinned) lr.units_pinned++;
+                }
+                s.link.ranks.push_back(lr);
             }
             /* KV streaming: only rank 0's resolve counters are read -- every rank sees the same
              * misses by design -- so the figure takes the world factor to reach all cards, the
