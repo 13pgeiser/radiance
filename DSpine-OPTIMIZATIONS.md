@@ -95,10 +95,15 @@ change, and it is untested (open).
 
 **Ship-on-its-own candidate.** DFlash2 with `--draft-coupling on` is +11.2% single stream and +15.2%
 at concurrency 8 over the same container without it. That result does not mention DSpine and needs
-one flag. Before recommending it as a default, two things must be checked and neither has been: the
-engine prints `fixed-seed tokens are NOT preserved`, so anything that replays a seed changes output,
-and acceptance stops being bit-determined by the target's argmax (measured from the note; the
-consequence is inferred).
+one flag. It is the cleanest thing in this file for a separate radiance change (opinion, the agent's).
+
+Two checks are owed before it is called a win, and neither has been done. First, the arm measured a
+request shape at `--max-num-seqs 8` on one card; the shipped `radiance-flashnext` deployment runs
+`--tp-wire exact --kv-cache-dtype k6_v4` across two cards, and a coupling gain measured on a
+different geometry does not transfer until it is re-measured there (inferred). Second, the engine
+prints `fixed-seed tokens are NOT preserved` when the flag is on: sampling stops being reproducible
+from a seed, and acceptance stops being bit-determined by the target's argmax (measured from the
+note; the consequence for anyone replaying a seed is inferred). A reviewer will ask for both.
 
 ## 2. A block-fp8 scale plane must be declared at its own grid
 
