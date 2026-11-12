@@ -32,6 +32,9 @@ if [ "$WHAT" = host ] || [ "$WHAT" = all ]; then
   $CC -std=c11 -O2 -ffp-contract=off -Wall -Wextra $I "$HERE/tests/exl3i_plan_test.c" "$COMMON/exl3i_decode.c" \
       "$COMMON/exl3_decode.c" -lm -o "$OUT/exl3i_plan_test"
   "$OUT/exl3i_plan_test"
+  step "host: exl3i_plan_tab_test"
+  ${CXXHOST:-c++} -std=c++17 -O2 -Wall -Wextra $I "$HERE/tests/exl3i_plan_tab_test.cpp" -o "$OUT/exl3i_plan_tab_test"
+  "$OUT/exl3i_plan_tab_test"
   step "host: exl3i_twopass_host_test"
   DEFS=""; EXTRA=()
   if [ -f "$ROOT/libr4d/r4d_fp8_frag.h" ]; then
