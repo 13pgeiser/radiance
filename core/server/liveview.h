@@ -144,6 +144,17 @@ struct LinkStat {
     int64_t kv_stream_bytes = 0;
     bool    kv_streaming = false;
     bool    kv_stream_active = false;
+    /* The same counters rank by rank, in rank order (local, 2026-11-11): on a machine whose cards sit on
+     * unequal links, and under an uneven expert split, the sum hides which link carries the traffic.
+     * `units`, `units_vram` and `units_pinned` are the rank's routed-expert units and where they are
+     * now; `ar_bytes` is the rank's own all-reduce payload (Ctx::ar_bytes). */
+    struct Rank {
+        int64_t ar_calls = 0, ar_bytes = 0;
+        int64_t h2d_bytes = 0, d2h_bytes = 0, stream_bytes = 0, prefetch_bytes = 0, staged_bytes = 0;
+        int64_t promotions = 0, demotions = 0, routed = 0, routed_resident = 0;
+        int64_t units = 0, units_vram = 0, units_pinned = 0;
+    };
+    std::vector<Rank> ranks;
 };
 
 /* How the ranks ran their passes, summed over ranks (see Ctx::PassCounts). A played pass costs
