@@ -443,7 +443,9 @@ static void test_plan(void) {
             {
                 Exl3iA8Plan q;
                 exl3i_a8_plan(M, sh->N, sh->K, sh->N % 256 == 0, 128, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &q);
-                bad += hook != q.total || hook < p.total;
+                /* at M <= 16 the decode form's K split (KS) adds its partial sums, at most 32 slices of M x N f32 */
+                bad += M > 16 ? hook != q.total || hook < p.total
+                              : hook < q.total || hook > q.total + 32LL * M * sh->N * 4 || hook < p.total;
             }
             if (hook > worst) worst = hook;
             if (M == 512 || M == 2048 || M == 4096)

@@ -82,12 +82,37 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
     return RAD_OK;
 }
 
+static int64_t env_i(const char* k, int64_t dflt, int64_t lo);
+
+/* KS (exl3i_dev.h): K slices across workgroups for a launch of T <= 16 rows, from the weight's shape alone (so the
+ * scratch hook and the launch agree): enough slices that the grid has about EXL3I_KS_WG workgroups (N / 128 a slice;
+ * 0 = off), each slice at least two 128-feature blocks, at most 32 slices. EXL3I_KSPLIT=<n> (bench) forces n slices
+ * (1: off). The partial sums take ksn T N f32 past the GSCR region. */
+#ifndef EXL3I_KS_WG
+#define EXL3I_KS_WG 512
+#endif
+static int ks_slices(int64_t T, int64_t N, int64_t K) {
+    const int64_t force = env_i("EXL3I_KSPLIT", 0, 0), wg = env_i("EXL3I_KS_WG", EXL3I_KS_WG, 0);
+    if (T > 16 || T < 1) return 1;
+    const int64_t nkb = K / 128, cbs = N / 128;
+    int64_t s = force > 0 ? force : wg > 0 && cbs > 0 ? (wg + cbs - 1) / cbs : 1;
+    if (s > nkb / 2) s = nkb / 2;
+    if (s > 32) s = 32;
+    return s < 2 ? 1 : (int)s;
+}
+static int64_t region_bytes(int64_t T, int64_t K) { return (T * 2 * K * 2 + 255) / 256 * 256; }
+static int64_t ks_bytes(int64_t T, int64_t N, int64_t K) {
+    const int s = ks_slices(T, N, K);
+    return s > 1 ? (int64_t)s * T * N * 4 : 0;
+}
+
 static int fill(const RadArgs* a, Exl3iGemm* q, int* cb) {
     const RadTensor *x, *y, *tr, *ts, *ts1, *tv;
     Exl3iGeom g;
     const int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
     if (rc != RAD_OK) return rc;
     memset(q, 0, sizeof *q);
+    q->ksn = 1;
     Exl3r4dGemm* d = &q->g;
     d->cls[0].codes = tr->data;
     d->cls[0].suh = ts->data;
@@ -107,6 +132,13 @@ static int fill(const RadArgs* a, Exl3iGemm* q, int* cb) {
         const int64_t xr_bytes = ((int64_t)x->shape[0] * 2 * g.K * 2 + 255) / 256 * 256;
         d->raw = x->shape[0] >= EXL3R4D_T2_MIN && a->scratch_bytes >= xr_bytes + EXL3R4D_T2_CHUNK_BYTES
                      ? (float*)((char*)a->scratch + xr_bytes) : 0;
+    }
+    {
+        const int64_t T = x->shape[0], at = region_bytes(T, g.K), kb = ks_bytes(T, g.N, g.K);
+        if (kb > 0 && a->scratch && a->scratch_bytes >= at + kb) {
+            q->ksn = ks_slices(T, g.N, g.K);
+            q->part = (float*)((char*)a->scratch + at);
+        }
     }
     d->xr_pitch = 2 * g.K;
     d->x_pitch = x->stride[0];
@@ -252,6 +284,12 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : exl3i_launch_nt_mul1(&q, EXL3I_NPW, s);
 }
 
+/* At most 16 rows, room for KS's partial sums past the region (at the declared M, which bounds a launch's T). */
+static int64_t ks_scratch(const Exl3iGeom* g, int64_t total) {
+    const int64_t kb = ks_bytes(g->M, g->N, g->K), need = region_bytes(g->M, g->K) + kb;
+    return kb > 0 && need > total ? need : total;
+}
+
 /* act f16, exl3r4d's: the region [T][2K] f16, 256-B aligned, and T2's decoded chunk from EXL3R4D_T2_MIN rows.
  * An A8 mode: the A8 arena at M (exl3i_a8.h; the region alone below EXL3I_A8_MIN_ROWS); an A4 mode the A4 arena
  * (exl3i_a4.h). -1: a geometry no path serves. */
@@ -265,7 +303,7 @@ int64_t exl3i_nt_scratch(const RadArgs* a) {
         if (exl3i_a4_plan(g.M, g.N, g.K, stacked, exl3i_a4_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;
-        return pl.total;
+        return ks_scratch(&g, pl.total);
     }
     if (g.act.kind != EXL3_ACT_F16) {
         Exl3iA8Plan pl;
@@ -276,9 +314,9 @@ int64_t exl3i_nt_scratch(const RadArgs* a) {
         if (exl3i_a8_plan(g.M, g.N, g.K, stacked, exl3i_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;
-        return pl.total;
+        return ks_scratch(&g, pl.total);
     }
-    return (g.M * 2 * g.K * 2 + 255) / 256 * 256 + (g.M >= EXL3R4D_T2_MIN ? EXL3R4D_T2_CHUNK_BYTES : 0);
+    return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= EXL3R4D_T2_MIN ? EXL3R4D_T2_CHUNK_BYTES : 0));
 }
 
 /* ------------------------------------------------------------------ the layout hooks */

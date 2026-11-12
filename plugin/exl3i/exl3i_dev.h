@@ -13,6 +13,13 @@ typedef struct Exl3iGemm {
     Exl3r4dGemm g;   /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */
     int32_t     m;   /* rate m / 16 */
     int32_t     cb;  /* EXL3I_CB_* */
+    /* KS (decode, T <= 16): the K split across workgroups. ksn slices (1: off), grid.z the slice; each workgroup writes
+     * its raw f32 sums [ksn][T][N] to part (scratch past the GSCR region), the last of a column block's ksn to arrive
+     * (ctr, the launch's stream's counter block, zero at entry and reset by that workgroup) sums them in slice order and
+     * runs the epilogue. nt.c sets ksn and part (exl3i_ks_slices), the device side's launch kctr. */
+    int32_t     ksn;
+    float*      part;
+    unsigned*   kctr;
 } Exl3iGemm;
 
 /* One launch per codebook translation unit (compiled in parallel). RAD_OK or a negative RAD_E_*; never allocates or
