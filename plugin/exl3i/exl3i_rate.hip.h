@@ -137,6 +137,27 @@ static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1)
   }
 }
 
+// DQ (the decode form, mul1i8): the pair's int8 grid indices q as exact fp16 integers, unscaled -- exl3i_fin16's closed
+// form without the step's multiply and the zero's sign (the kernel multiplies its f32 sums by EXL3I_I8_STEP once).
+// Two packed ops fewer a pair than fin16 and no sign fix: the weight is q * step exactly instead of fp16(q * step).
+#define EXL3I_I8_STEP 0x26EEu   /* fp16 4 K_INV, mul1i8's grid step */
+static __device__ __forceinline__ unsigned exl3i_fin16q(unsigned h0, unsigned h1) {
+  const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
+  const _Float16 m = __builtin_bit_cast(_Float16, (unsigned short)0x3401);   // 1/4 + 2^-12
+  const v2h y = __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){m, m}, (v2h){(_Float16)768.0f, (_Float16)768.0f});
+  const v2h d = y - (v2h){(_Float16)1152.0f, (_Float16)1152.0f}, lo = {(_Float16)-127.0f, (_Float16)-127.0f};
+#if __has_builtin(__builtin_elementwise_maxnum)
+  return __builtin_bit_cast(unsigned, __builtin_elementwise_maxnum(d, lo));
+#else
+  return __builtin_bit_cast(unsigned, __builtin_elementwise_max(d, lo));
+#endif
+}
+template <int CB, bool Q>
+static __device__ __forceinline__ unsigned exl3i_fin16x(unsigned h0, unsigned h1) {
+  if constexpr (Q) return exl3i_fin16q(h0, h1);
+  else return exl3i_fin16<CB>(h0, h1);
+}
+
 // The codebook's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 in [1, 255] (exl3i_pack8 makes bytes).
 template <int CB>
 static __device__ __forceinline__ unsigned exl3i_fin8(unsigned h0, unsigned h1) {
@@ -206,12 +227,12 @@ static __device__ __forceinline__ void exl3i_hash_run(const unsigned (&w)[NW], u
 }
 
 // Two states (s0 low, s1 high) -> their fp16 pair (the fractional rates' per-state form).
-template <int CB>
+template <int CB, bool Q = false>
 static __device__ __forceinline__ unsigned exl3i_value_pair(unsigned s0, unsigned s1) {
   unsigned h0, h1;
   if constexpr (CB != EXL3I_DEV_CB_MUL1 && EXL3I_BENCH_IQRH) { h0 = exl3i_iqrh_hash(s0); h1 = exl3i_iqrh_hash(s1); }
   else hash_pair(s0 | s1 << 16, h0, h1);
-  return exl3i_fin16<CB>(h0, h1);
+  return exl3i_fin16x<CB, Q>(h0, h1);
 }
 
 // The ablation's fragment: the words themselves (the loads stay live, no decode ALU).
@@ -250,12 +271,15 @@ struct RateInt {
       for (int x = 0; x < NW; x++) woff[r][x] = P.woff[r][x];
     }
   }
+  // Q: mul1i8's unscaled indices (exl3i_fin16q; the decode form's DQ), else the codebook's fp16 values.
+  template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
+    static_assert(!Q || CB == EXL3I_DEV_CB_MUL1I8, "DQ is mul1i8's");
     if constexpr (EXL3I_ABLATE_DECODE) {
       return exl3i_ablate16<NW>(w);
     } else if constexpr (CB == EXL3I_DEV_CB_MUL1) {
       return decode_frag<BITS, NW>(w, shift);
-    } else if constexpr (CB == EXL3I_DEV_CB_MUL1I8 && EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH) {
+    } else if constexpr (CB == EXL3I_DEV_CB_MUL1I8 && EXL3I_I8_CLOSED == 0 && !EXL3I_BENCH_IQRH && !Q) {
       union { v8h f; unsigned u[4]; } x;
       x.f = decode_frag<BITS, NW>(w, shift);
 #pragma unroll
@@ -268,8 +292,8 @@ struct RateInt {
       for (int r = 0; r < 2; r++) {
         unsigned h[4];
         exl3i_hash_run<BITS, NW>(w[r], shift[r], h);
-        x.u[r] = exl3i_fin16<CB>(h[0], h[1]);
-        x.u[2 + r] = exl3i_fin16<CB>(h[2], h[3]);
+        x.u[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
+        x.u[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
       }
       return x.f;
     }
@@ -352,11 +376,12 @@ struct RateFrac {
     }
 #endif
   }
+  template <bool Q = false>
   __device__ __forceinline__ void run(const unsigned (&w)[NW], int r, unsigned& p01, unsigned& p23) const {
     unsigned st[4];
     states(w, r, st);
-    p01 = exl3i_value_pair<CB>(st[0], st[1]);
-    p23 = exl3i_value_pair<CB>(st[2], st[3]);
+    p01 = exl3i_value_pair<CB, Q>(st[0], st[1]);
+    p23 = exl3i_value_pair<CB, Q>(st[2], st[3]);
   }
   // The run's four states.
   __device__ __forceinline__ void states(const unsigned (&w)[NW], int r, unsigned (&st)[4]) const {
@@ -373,11 +398,13 @@ struct RateFrac {
     }
   }
   // element order as exl3r4d's decode_frag: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
+  template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
+    static_assert(!Q || CB == EXL3I_DEV_CB_MUL1I8, "DQ is mul1i8's");
     if constexpr (EXL3I_ABLATE_DECODE) return exl3i_ablate16<NW>(w);
     union { unsigned u[4]; v8h f; } x;
-    run(w[0], 0, x.u[0], x.u[2]);
-    run(w[1], 1, x.u[1], x.u[3]);
+    run<Q>(w[0], 0, x.u[0], x.u[2]);
+    run<Q>(w[1], 1, x.u[1], x.u[3]);
     return x.f;
   }
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
