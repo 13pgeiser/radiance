@@ -262,6 +262,46 @@ int ar8_settle(ArInst* in, int rank, int world) {
     return RAD_OK;
 }
 
+/* The four-rank exact two-shot's shard weights (local, 2026-11-11): R4D_AR4_SHARD_WEIGHTS, four weights
+ * in rank order ("1,0,1,0"), for a machine whose cards are not on equal links. Unset, the shards are
+ * even, as before. A rank weighted 0 owns no shard: each message reaches it once instead of 1.5 times,
+ * and the weighted ranks take what it gives up (1 + 2 * share of the message each). With two cards at
+ * x8 and two at x4, 1,0,1,0 makes every link's time the same (2 messages at twice the rate, 1 at the
+ * rate) where the even split waits on the x4 pair. R4D_AR4_SHARD_WEIGHTS_MIN (elements, default 0)
+ * keeps smaller messages even. The table changes which link a word crosses, never its fold, so the
+ * result has the same bits (r4d_ar_shards.h). Only the plain exact two-shot takes it: the coded lane
+ * form, the tiered-int8 wire and the one-shot keep their own layouts. A list that is not four weights
+ * stops the build by name. */
+int ar4_settle(ArInst* in) {
+    static std::once_flag said;
+    const char* e = std::getenv("R4D_AR4_SHARD_WEIGHTS");
+    if (!e || !*e) return RAD_OK;
+    int w[R4D_MAX_RANKS] = { 0 };
+    if (!r4d_ar_shard_weights_parse(e, 4, w)) {
+        std::fprintf(stderr, "[r4d] R4D_AR4_SHARD_WEIGHTS=%s is not four weights of 0 to %d separated by "
+                     "commas with a sum above zero\n", e, (int)R4D_AR_SHARD_WEIGHT_MAX);
+        return RAD_E_INVAL;
+    }
+    long long min_elems = 0;
+    if (const char* m = std::getenv("R4D_AR4_SHARD_WEIGHTS_MIN")) {
+        char* end = nullptr;
+        min_elems = std::strtoll(m, &end, 10);
+        if (end == m || *end || min_elems < 0) {
+            std::fprintf(stderr, "[r4d] R4D_AR4_SHARD_WEIGHTS_MIN=%s is not a count of elements\n", m);
+            return RAD_E_INVAL;
+        }
+    }
+    if (w[0] == w[1] && w[1] == w[2] && w[2] == w[3]) return RAD_OK;   /* the even split */
+    std::call_once(said, [&w, min_elems] {
+        std::fprintf(stderr, "[r4d] four-rank exact two-shot shards weighted %d,%d,%d,%d from %lld "
+                     "elements up (R4D_AR4_SHARD_WEIGHTS)\n", w[0], w[1], w[2], w[3], min_elems);
+    });
+    in->shard_weighted = 1;
+    std::memcpy(in->shard_w, w, sizeof(in->shard_w));
+    in->weights_min = min_elems;
+    return RAD_OK;
+}
+
 /* Sequence counter allocation in words: 2 * nbw (r4d_ar_seq.h), then r4d_ar_link_landed's block
  * counter, padded to a cache line. */
 long kSeqWords(long nbw) { return 2L * nbw + 32; }
@@ -306,10 +346,13 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     if (world == 8) {
         const int rc8 = ar8_settle(in, rank, world);
         if (rc8 != RAD_OK) return rc8;
+    } else if (world == 4) {
+        const int rc4 = ar4_settle(in);
+        if (rc4 != RAD_OK) return rc4;
     }
     if (in->shard_weighted) {
         const long need16 =
-            2 * r4d_ar_shard_max_bound((long)max_numel * in->esize / 16, 8, in->shard_w);
+            2 * r4d_ar_shard_max_bound((long)max_numel * in->esize / 16, world, in->shard_w);
         /* Sized only if some message this instance carries is weighted. */
         if (max_numel >= in->weights_min && need16 > in->slot16) {
             in->slot16 = need16;
@@ -1066,26 +1109,38 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
      * the same bytes, for half the bytes a rank (a 16-row verify's message, 516 KiB a card at
      * 3x, is what the link waits on). It shares the wide family's flags, counters and slots, and
      * a shard pair fits any slot that holds the whole message. */
-    const long ts_min = r4d_cfg_ar_ts_min(a);
+    /* R4D_AR4_TS_MIN (elements) replaces the row's `ts_min` where set (local, 2026-11-11): with
+     * weighted shards (R4D_AR4_SHARD_WEIGHTS) a smaller bound sends a rank weighted 0 each small
+     * message once where the one-shot sends it three times, for the two-shot's second handshake. */
+    static const long ts_env = [] {
+        const char* e = std::getenv("R4D_AR4_TS_MIN");
+        char* end = nullptr;
+        const long v = e && *e ? std::strtol(e, &end, 10) : -1;
+        return e && *e && end && !*end && v >= 0 ? v : -1L;
+    }();
+    const long ts_min = ts_env >= 0 ? ts_env : r4d_cfg_ar_ts_min(a);
     const long words16 = c.numel * in->esize / 16;
-    if (ts_min > 0 && c.numel >= ts_min && words16 % in->world == 0 &&
-        2 * (c.numel * in->esize) / in->world <= in->slot_bytes &&
+    const int* weights = ar8_weights_for(in, c.numel);
+    long ts_off[R4D_MAX_RANKS + 1];
+    const long ts_sh_max = words16 >= in->world || weights
+                               ? r4d_ar_shard_table(words16, in->world, weights, ts_off) : 0;
+    if (ts_min > 0 && c.numel >= ts_min && (weights || words16 % in->world == 0) &&
+        ts_sh_max > 0 && 2 * ts_sh_max * 16 <= in->slot_bytes &&
         c.numel <= R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) {
         R4dArCfg cfgv;
         r4d_cfg_ar(a, &cfgv);
         int nb = cfgv.nblocks > 0 ? cfgv.nblocks
-                                  : nb_for_shard(words16 / in->world,
-                                                 in->nb_cap > 24 ? 24 : in->nb_cap);
+                                  : nb_for_shard(ts_sh_max, in->nb_cap > 24 ? 24 : in->nb_cap);
         if (nb > in->max_blocks) nb = in->max_blocks;
         const long gate = link_gate(a), early = in->host ? 0L : gate;
         R4D_TRY("ar_oneshot_4rank_exact (two-shot)",
-            r4d_ar_twoshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                                       in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                                       in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                                       c.inp, c.out, c.numel, in->dtype, in->rank,
-                                       (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
-                                       c.pub, early, early ? in->gate_ctr : 0L,
-                                       ar_chain(a, c.numel)));
+            r4d_ar_twoshot_4rank_exact_w(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                         in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                         in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                         c.inp, c.out, c.numel, in->dtype, in->rank,
+                                         (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
+                                         c.pub, early, early ? in->gate_ctr : 0L,
+                                         ar_chain(a, c.numel), weights));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
     /* The wide release, the two-rank family's rule: over P2P the kernel ends the engine's hold
@@ -1160,11 +1215,18 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.in->world != 4) return RAD_E_SHAPE;
     if (c.numel > R4D_AR_TWOSHOT_WIDE_MAX_ELEMS) return RAD_E_SHAPE;
-    /* The message must shard evenly in whole 16-byte words and 2*shard must fit the slot. */
-    const long words16 = c.numel * c.in->esize / 16;
-    if (words16 % c.in->world) return RAD_E_SHAPE;
-    if (2 * (c.numel * c.in->esize) / c.in->world > c.in->slot_bytes) return RAD_E_SCRATCH;
+    /* The message must shard evenly in whole 16-byte words and 2*shard must fit the slot. Weighted
+     * shards (R4D_AR4_SHARD_WEIGHTS, ar4_settle) are uneven anyway, and the slot was sized for the
+     * longest. */
     const ArInst* in = c.in;
+    const int* weights = ar8_weights_for(in, c.numel);
+    const long words16 = c.numel * in->esize / 16;
+    if (!weights && words16 % in->world) return RAD_E_SHAPE;
+    {
+        long off[R4D_MAX_RANKS + 1];
+        const long sh_max = r4d_ar_shard_table(words16, in->world, weights, off);
+        if (2 * sh_max * 16 > in->slot_bytes) return RAD_E_SCRATCH;
+    }
     /* A reduction beside compute (overlap 1) carries its pushes coded at ~12.2 bits a bf16 value
      * (r4d_ar_twoshot_Nrank_exact.hip, the coded form), at 4 blocks of 1024 threads, wherever the
      * message fits that form; the same bytes either way. On 4x R9700 4 x 1024 gave the 31B's
@@ -1172,7 +1234,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
      * beside them. `coded` 0, a launch parameter no declaration carries, keeps the plain wire:
      * r4d_selftest's plain arm. */
     const bool lane = r4d_geti_or(a, "overlap", 0) == 1;
-    if (lane && r4d_geti_or(a, "coded", 1) != 0 &&
+    if (!weights && lane && r4d_geti_or(a, "coded", 1) != 0 &&
         r4d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16)) {
         const long gate = link_gate(a), early = in->host ? 0L : gate;
         R4D_TRY("ar_twoshot_4rank_exact (coded)",
@@ -1188,13 +1250,13 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
      * push); through the host mailbox early stays 0 and the engine releases by barrier. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
     R4D_TRY("ar_twoshot_4rank_exact",
-        r4d_ar_twoshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                                   in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                                   in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                                   c.inp, c.out, c.numel, in->dtype, in->rank,
-                                   (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub, early, early ? in->gate_ctr : 0L,
-                                   ar_chain(a, c.numel)));
+        r4d_ar_twoshot_4rank_exact_w(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                     in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                     in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                     c.inp, c.out, c.numel, in->dtype, in->rank,
+                                     (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                     c.pub, early, early ? in->gate_ctr : 0L,
+                                     ar_chain(a, c.numel), weights));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
