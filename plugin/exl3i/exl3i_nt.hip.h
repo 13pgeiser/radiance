@@ -53,6 +53,11 @@
 #ifndef EXL3R4D_NT_PF
 #define EXL3R4D_NT_PF 2
 #endif
+// The decode form's (MT 1, no PREP) mul1i8 decode: 1 the grid indices into the WMMAs and the step after the sums (DQ in
+// nt_pass), 0 the codebook's fp16 values (the prefill forms' decode).
+#ifndef EXL3I_DEC_Q
+#define EXL3I_DEC_Q 1
+#endif
 // The decode form's (MT 1, no PREP) load stages: k steps of weight words and activation fragments in flight a wave.
 #ifndef EXL3I_DEC_PF
 #define EXL3I_DEC_PF EXL3R4D_NT_PF
@@ -206,6 +211,10 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
   [[maybe_unused]] v8h svp[epi_opw<NPW, 1>()][1];   /* the epilogue's svh-early form (SVH_EARLY 0: unused) */
+  // DQ (the decode form, mul1i8, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step once
+  // after the K loop (exl3i_fin16q).
+  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && R::CBV == EXL3I_DEV_CB_MUL1I8 && !EXL3I_ABLATE_DECODE &&
+                      !EXL3I_BENCH_IQRH;
 
   // The K loop: the down's adopted PF-stage buffer form (V1b; the three-word form is K = 4's, every other K
   // the four-word one, R23).
@@ -262,7 +271,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #define NT_COMPUTE(W_, A_)                                                         \
   do {                                                                               \
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
-      const v8h wf = plan.decode(W_[j]);                                             \
+      const v8h wf = plan.template decode<DQ>(W_[j]);                                \
       _Pragma("unroll") for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, A_[t], acc[t][j]); \
     }                                                                                \
   } while (0)
@@ -365,6 +374,11 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #undef NT_LOAD
 #undef NT_COMPUTE
 
+  if constexpr (DQ) {
+    const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)EXL3I_I8_STEP);
+#pragma unroll
+    for (int j = 0; j < NPW; j++) acc[0][j] *= step;
+  }
   if constexpr (KS) {
     // this slice's raw sums: lane (row nl, columns 16 tile + 8 h + e of the block), only the run's rows
     const int nrun = r1 - rc, N = w.rows;
