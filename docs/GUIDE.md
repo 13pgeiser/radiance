@@ -2785,6 +2785,7 @@ keys are refused on it, and so are the pixel bands.
 | `calib-layers: LO:HI` | record layers `LO`..`HI-1` only (default every layer), for a model whose statistics do not fit in host memory in one run |
 | `kld-top: N` | `kld-record` keeps each position's `N` most likely tokens exactly and the mass of the rest instead of the whole vocabulary, for a corpus too large for full rows; 0 (default) keeps the whole vocabulary |
 | `kld-out: FILE` | the `kld-ref` report as JSON, and every position's numbers in `FILE.rows` |
+| `kld-progress: FILE` | `kld-ref` appends a JSON line to `FILE` as each document finishes (its KL sum, rows, top-1) and the document's per-position KL to `FILE.kl`, so a watcher can stop a run early; the report and `FILE.rows` are unchanged |
 | `kld-lora: NAME` | run the documents through the `lora` adapter `NAME` (§4.9.1), e.g. against a reference recorded from the merged checkpoint |
 | `kld-lora-sources: PREFIX` | with `kld-lora`, only the documents whose `source` starts with `PREFIX` run through the adapter; the rest run as the base, in the same steps |
 

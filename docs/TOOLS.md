@@ -937,6 +937,8 @@ numbers from the two forms do not compare.
 agreement to `FILE.rows` (`[positions, 4]` f32, reference row order), so two candidates can be
 compared position by position.
 
+`kld-progress: FILE` follows a run as it goes: when a document's last position is scored, its per-position KL is appended to `FILE.kl` (f32) and then one JSON line to `FILE` -- `doc`, `source`, `row0`, `rows`, `kl_sum` (double), `top1`, `kl_off` (its byte offset in `FILE.kl`), `t` (seconds) -- in the order documents finish. A watcher comparing a candidate with an incumbent document by document can stop the run once the candidate is clearly worse. The report and `.rows` are the same as without it.
+
 A runtime LoRA adapter (GUIDE.md §4.9.1) is scored the same way: `lora: {NAME: DIR}` with `kld-lora: NAME`
 runs every document through the adapter, against a reference recorded from the merged checkpoint
 (or from PEFT itself). `kld-lora-sources: PREFIX` runs only the documents whose `source` starts
