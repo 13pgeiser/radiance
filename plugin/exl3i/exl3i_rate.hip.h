@@ -14,15 +14,24 @@
 // RateInt<BITS, CB>: integer K. exl3r4d's Plan<BITS>; mul1 decodes by exl3r4d's decode_frag unchanged (its tuned
 // forms), mul1i8 by the same state extraction and hash (exl3i_hash_run, a copy of decode_run's) and its closed forms
 // (EXL3I_I8_CLOSED below), the values bit for bit the quantizer's codebook.cuh mul1_i8_round.
-// RateFrac<CB, MODE>: fractional and sub-1 rates, the plan at run time (exl3i_plan.h, host-checked by
-// tests/exl3i_plan_test.c): MODE 0 KA 1..4 (two words), 1 KA 0 (two words, the 0-bit steps' salt), 2 KA 5..7 (three).
+// RateFrac<CB, MODE>: fractional and sub-1 rates, the plan (exl3i_plan.h, host-checked by tests/exl3i_plan_test.c) read
+// from a table the compiler builds (exl3i_plan_tab.h, tests/exl3i_plan_tab_test.cpp): MODE 0 KA 1..4 (two words), 1 KA 0
+// (two words, the 0-bit steps' salt), 2 KA 5..7 (three).
 // Values: common/exl3i_decode.h's codebooks, bit for bit (tests/exl3i_gpu_test.hip).
 #pragma once
 #include "exl3r4d_common.hip.h"
 #include "exl3i_plan.h"
+#include "exl3i_plan_tab.h"
 #include "exl3i_a8.h"
 
 enum { EXL3I_DEV_CB_MUL1 = 0, EXL3I_DEV_CB_MUL1I8 = 1, EXL3I_DEV_CB_MUL1I4 = 2 };
+
+// RateFrac's lane plans, built by the compiler (exl3i_plan_tab.h; one copy a translation unit). EXL3I_PLAN_RUNTIME 1
+// (bench only): the run-time exl3i_plan() as before, for the A / B timing.
+#ifndef EXL3I_PLAN_RUNTIME
+#define EXL3I_PLAN_RUNTIME 0
+#endif
+static __constant__ exl3i_pt::Tab exl3i_plan_tab = exl3i_pt::build();
 
 // mul1i8's decode (w29, kernel-opts P2 / D2). S = bytesum(state * 0x83DCD12D) in [0, 1020]; mul1's value is
 // fp16(fp16(1024 + S) K_INV + K_BIAS), mul1i8's its int8 grid index q = clamp(rint(value / 4 K_INV), +-127) and
@@ -309,6 +318,7 @@ struct RateFrac {
   int woff[2][NW];
   unsigned shift[2], off[2][4], xr[2][4];
   __device__ __forceinline__ RateFrac(int lane, int m) {
+#if EXL3I_PLAN_RUNTIME
     Exl3iPlan P;
     exl3i_plan(&P, lane, m / 16, exl3i_mask_n(m % 16));
 #pragma unroll
@@ -319,6 +329,28 @@ struct RateFrac {
 #pragma unroll
       for (int i = 0; i < 4; i++) { off[r][i] = P.off[r][i]; xr[r][i] = P.xr[r][i]; }
     }
+#else
+    // the lane's four dwords (and the salts at sub-1), read once
+    const uint4 e = *(const uint4*)exl3i_plan_tab.e[m >> 1][lane];
+    const unsigned ev[4] = {e.x, e.y, e.z, e.w};
+    unsigned xv[4] = {0, 0, 0, 0};
+    if constexpr (MODE == 1) {
+      const uint4 x = *(const uint4*)exl3i_plan_tab.xr[m >> 1][lane];
+      xv[0] = x.x; xv[1] = x.y; xv[2] = x.z; xv[3] = x.w;
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const unsigned w = ev[2 * r], o = ev[2 * r + 1];
+      shift[r] = w >> 24;
+#pragma unroll
+      for (int x = 0; x < NW; x++) woff[r][x] = (int)((w >> (8 * (3 - NW + x))) & 0xFFu);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        off[r][i] = (o >> (8 * i)) & 0xFFu;
+        xr[r][i] = (xv[2 * r + (i >> 1)] >> (16 * (i & 1))) & 0xFFFFu;
+      }
+    }
+#endif
   }
   __device__ __forceinline__ void run(const unsigned (&w)[NW], int r, unsigned& p01, unsigned& p23) const {
     unsigned st[4];
