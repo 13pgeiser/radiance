@@ -6,10 +6,14 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include <cstdlib>
+#include <mutex>
+
 #include "exl3r4d_common.hip.h"
 #include "exl3i_rate.hip.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
+#include "exl3i_8a8.hip.h"
 
 // ============================================================================= actq
 // One wave a (mat, row, group) task: the group's 128-feature blocks rotated as the f16 path's prep kernel rotates
@@ -117,16 +121,12 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
 // (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form, or with EXL3I_I8_CLOSED 0 exl3i_a8_wq of the
 // f16 values), one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
 // stored whole: a wave writes its 1 KiB supertile contiguously.
+// One wave's (16-row tile rt of the chunk, 64-k supertile ks): wdec8's unit, also the fused GEMM's (below).
 template <class R>
-__global__ void __launch_bounds__(256) exl3i_a8_wdec8_kernel(Exl3iA8Args a) {
+static __device__ __forceinline__ void wdec8_super(const Exl3iA8Args& a, const R& plan, int rt, int ks, int lane) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(a.m);
-  const int lane = (int)threadIdx.x % WAVE32;
-  const int ntc = a.nc / 16, ntiles = a.N / 16, ksuper = a.K / 64;
-  const size_t st = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
-  if (st >= (size_t)ntc * ksuper) return;   // wave-uniform
-  const int rt = (int)(st % ntc), ks = (int)(st / ntc);
-  const R plan(lane, a.m);
+  const int ntiles = a.N / 16, ksuper = a.K / 64;
   const gu8 codes = (gu8)(const unsigned char*)a.codes;
   const size_t tn = (size_t)a.c0 / 16 + rt;
   unsigned o[8];
@@ -149,6 +149,17 @@ __global__ void __launch_bounds__(256) exl3i_a8_wdec8_kernel(Exl3iA8Args a) {
   unsigned char* const dst = (unsigned char*)a.wq + ((size_t)rt * ksuper + ks) * 1024 + lane * 32;
   *(v4u*)dst = (v4u){o[0], o[1], o[2], o[3]};
   *(v4u*)(dst + 16) = (v4u){o[4], o[5], o[6], o[7]};
+}
+
+template <class R>
+__global__ void __launch_bounds__(256) exl3i_a8_wdec8_kernel(Exl3iA8Args a) {
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int ntc = a.nc / 16, ksuper = a.K / 64;
+  const size_t st = (size_t)blockIdx.x * 8 + threadIdx.x / WAVE32;
+  if (st >= (size_t)ntc * ksuper) return;   // wave-uniform
+  const int rt = (int)(st % ntc), ks = (int)(st / ntc);
+  const R plan(lane, a.m);
+  wdec8_super<R>(a, plan, rt, ks, lane);
 }
 
 template <class R>
@@ -187,4 +198,125 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
   if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
   if (a->cb == EXL3I_DEV_CB_MUL1I4) return wdec8_cb<EXL3I_DEV_CB_MUL1I4>(a, stream);
   return wdec8_cb<EXL3I_DEV_CB_MUL1I8>(a, stream);   /* mul1i8 (0: an older caller's zeroed block) */
+}
+
+// ============================================================================= the fused A8 GEMM (FUSE, mul1i8)
+// The GEMM (exl3i_8a8.hip.h, exl3i_a8_gemm.hip's tile) decodes its own weight: a block first claims 16-row strips of
+// its 128-row weight tile bn (counters ctl[3 bn]: claimed, decoded, finished) and decodes each into the plane as
+// wdec8 does (its eight waves over the strip's 64-k supertiles), until none is left; then it waits for the tile's
+// eight strips, and runs the K loop. Blocks of one weight tile arrive together (the raster's activation-tile groups),
+// so the decode is spread over them and overlapped with other tiles' K loops; later groups find the plane ready. A
+// block never waits before claiming everything it can, so a strip being waited for is being decoded by a running
+// block. The last of the tile's gridDim.x blocks resets its counters (zero for the next launch on the stream). The
+// plane's bytes are wdec8's and the K loop is the tile's, so y is the separate passes' byte for byte.
+template <class R>
+__global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
+void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
+  uint32_t bm, bn;
+  exl3i_8a8::raster(bm, bn);
+  unsigned* const c = ctl + 3u * bn;
+  __shared__ unsigned s_v;
+  const int tid = (int)threadIdx.x, lane = tid % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32), ksuper = a.K / 64;
+  const R plan(lane, a.m);
+  for (;;) {
+    if (tid == 0)
+      s_v = __hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >= 8u
+                ? 8u : __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    const unsigned st = s_v;
+    __syncthreads();
+    if (st >= 8u) break;   // workgroup-uniform
+    const int rt = (int)(bn * 8u + st);
+    for (int ks = wave; ks < ksuper; ks += 8) wdec8_super<R>(a, plan, rt, ks, lane);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  if (tid == 0)
+    while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
+  __syncthreads();
+  __threadfence();   // every wave's acquire: the tile's plane as the decoders wrote it
+  exl3i_8a8::exl3_8a8_body_at(p, bm, bn);
+  __syncthreads();
+  if (tid == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+    __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+}
+
+// The fused GEMM's counters: a block of EXL3I_A8D_CTL a (device, stream), zero from module load (KS's scheme,
+// exl3i_nt.hip.h).
+#define EXL3I_A8D_SLOTS 16
+#define EXL3I_A8D_CTL (3 * 4096)
+static __device__ unsigned exl3i_a8d_ctl[EXL3I_A8D_SLOTS * EXL3I_A8D_CTL];
+static unsigned* exl3i_a8d_ctl_for(void* stream) {
+  static std::mutex mu;
+  static struct { int dev; void* s; unsigned* p; } tab[64];
+  static int n = 0, used[64];
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
+  std::lock_guard<std::mutex> g(mu);
+  for (int i = 0; i < n; i++)
+    if (tab[i].dev == dev && tab[i].s == stream) return tab[i].p;
+  if (n == 64 || used[dev] == EXL3I_A8D_SLOTS) return nullptr;
+  void* base = nullptr;
+  if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_a8d_ctl)) != hipSuccess || !base) return nullptr;
+  tab[n] = {dev, stream, (unsigned*)base + (size_t)used[dev]++ * EXL3I_A8D_CTL};
+  return tab[n++].p;
+}
+
+template <class R>
+static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
+  using namespace exl3i_8a8;
+  Tile p;   // as exl3i_a8_gemm (exl3i_a8_gemm.hip) fills it; mul1i8's step
+  p.A = (const uint8_t*)a->aq;
+  p.Sa = a->sa;
+  p.W = (const uint8_t*)a->wq;
+  p.svh = (const uint16_t*)a->svh;
+  p.y = a->y;
+  p.M = (uint32_t)a->M;
+  p.K = (uint32_t)a->K;
+  p.N = (uint32_t)a->N;
+  p.c0 = (uint32_t)a->c0;
+  p.mats = (uint32_t)a->mats;
+  p.y_pitch = (uint32_t)a->y_pitch;
+  p.y_dt = (uint32_t)a->y_dt;
+  p.C = EXL3I_A8_WS * 0.08838834764831845f;
+  const dim3 grid((unsigned)((a->M + kPBM - 1) / kPBM), (unsigned)(a->nc / kPBN));
+  if (grid.y > 65535u) return RAD_E_SHAPE;
+  Exl3iA8Args q = *a;
+  void* args[] = {&p, &q, &ctl};
+  return hipLaunchKernel((const void*)exl3i_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
+                 hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+// wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8); RAD_E_UNSUPPORTED when it does not apply (another
+// codebook, no counter block, EXL3I_A8_FUSE=0): the caller runs the two passes.
+extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
+  const char* e = getenv("EXL3I_A8_FUSE");
+  if ((e && atoi(e) == 0) || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
+  if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
+      (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
+    return RAD_E_SHAPE;
+  if (a->nc / 128 > 4096) return RAD_E_UNSUPPORTED;
+  unsigned* const ctl = exl3i_a8d_ctl_for(stream);
+  if (!ctl) return RAD_E_UNSUPPORTED;
+  const int m = a->m;
+  constexpr int CB = EXL3I_DEV_CB_MUL1I8;
+  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
+  if (m % 16 == 0) switch (m / 16) {
+    case 1: return gemmd_go<RateInt<1, CB>>(a, ctl, stream);
+    case 2: return gemmd_go<RateInt<2, CB>>(a, ctl, stream);
+    case 3: return gemmd_go<RateInt<3, CB>>(a, ctl, stream);
+    case 4: return gemmd_go<RateInt<4, CB>>(a, ctl, stream);
+    case 5: return gemmd_go<RateInt<5, CB>>(a, ctl, stream);
+    case 6: return gemmd_go<RateInt<6, CB>>(a, ctl, stream);
+    case 7: return gemmd_go<RateInt<7, CB>>(a, ctl, stream);
+    default: return gemmd_go<RateInt<8, CB>>(a, ctl, stream);
+  }
+  if (m < 16) return gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
+  if (m < 80) return gemmd_go<RateFrac<CB, 0>>(a, ctl, stream);
+  return gemmd_go<RateFrac<CB, 2>>(a, ctl, stream);
 }
