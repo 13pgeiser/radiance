@@ -5,7 +5,8 @@
 // reported: the slices, max |y_ks - y_off|, that over max |y_off| (rel), and the count of bf16 values that differ.
 // Checks: rel <= 2^-7 (a few bf16 ulps at the output's scale: one f32 reorder of a K-long sum), the KS run byte-identical
 // when repeated 20 times back to back (the slice-order reduce; the counters reset by each launch), and the T = 1 row of
-// a T = 4 launch identical to the T = 1 launch's (rows independent). Last line PASS / FAIL.
+// a T = 4 launch identical to the T = 1 launch's (rows independent; with DOT, T = 1's form, only within the bound). And
+// at T 1 the DOT form (four v_dot2 a tile) against the WMMA form (EXL3I_DEC_DOT=0), KS off and on. Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_decode.h"
@@ -102,8 +103,9 @@ int main(int argc, char** argv) {
                 for (auto& v : hx) { float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
                 HIPCHECK(hipMemcpy(x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
             }
-            auto run = [&](int T, const char* ksplit, int reps) {
+            auto run = [&](int T, const char* ksplit, int reps, const char* dot = "1") {
                 setenv("EXL3I_KSPLIT", ksplit, 1);
+                setenv("EXL3I_DEC_DOT", dot, 1);
                 auto p = params(T);
                 RadTensor t[6]{};
                 t[0] = tensor(x, RAD_BF16, T, s.K);
@@ -128,6 +130,7 @@ int main(int argc, char** argv) {
                 }
                 if (sc) HIPCHECK(hipFree(sc));
                 unsetenv("EXL3I_KSPLIT");
+                unsetenv("EXL3I_DEC_DOT");
                 return outs;
             };
             // the slices the shipped rule picks (nt.c ks_slices, repeated here for the report)
@@ -154,9 +157,31 @@ int main(int argc, char** argv) {
                 for (auto& o : on) rep_ok &= o == on[0];
                 if (T == 1) ks1 = on[0];
                 bool row_ok = T == 1 || std::equal(ks1.begin(), ks1.end(), on[0].begin());
+                if (!row_ok) {   // DOT: T 1 sums in another order than T 4's WMMA; within the bound instead
+                    double m2 = 0, r2 = 0;
+                    for (size_t i = 0; i < ks1.size(); ++i) { m2 = std::max(m2, (double)std::fabs(bf2f(ks1[i]) - bf2f(on[0][i]))); r2 = std::max(r2, (double)std::fabs(bf2f(ks1[i]))); }
+                    row_ok = m2 <= r2 / 128;
+                }
                 std::printf("%-8s %5s %-7s %3d %4d %12.4g %10.3g %8ld%s%s\n", s.name, rs.c_str(), cbn.c_str(), T, ksn, mx, rel, nd,
                             rep_ok ? "" : "  NOT REPEATABLE", row_ok ? "" : "  ROW 0 DIFFERS FROM T=1");
                 if (rel > 1.0 / 128 || !rep_ok || !row_ok) ++FAILS;
+            }
+            {   // DOT (T 1): the dot form vs the WMMA form, split and unsplit
+                for (const char* ksp : { "1", "0" }) {
+                    const auto wm = run(1, ksp, 1, "0")[0], dt = run(1, ksp, 1, "1")[0];
+                    double mx = 0, ref = 0;
+                    long nd = 0;
+                    for (size_t i = 0; i < wm.size(); ++i) {
+                        const double a = bf2f(wm[i]), b = bf2f(dt[i]);
+                        if (!std::isfinite(b)) { ++FAILS; break; }
+                        mx = std::max(mx, std::fabs(a - b)); ref = std::max(ref, std::fabs(a)); nd += wm[i] != dt[i];
+                    }
+                    const double rel = ref > 0 ? mx / ref : 0;
+                    worst = std::max(worst, rel);
+                    std::printf("%-8s %5s %-7s %3d %4s %12.4g %10.3g %8ld  (DOT vs WMMA, KS %s)\n", s.name, rs.c_str(), cbn.c_str(), 1,
+                                ksp[0] == '1' ? "1" : "auto", mx, rel, nd, ksp[0] == '1' ? "off" : "on");
+                    if (rel > 1.0 / 128) ++FAILS;
+                }
             }
             HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(suh)); HIPCHECK(hipFree(svh)); if (suh1) HIPCHECK(hipFree(suh1));
             HIPCHECK(hipFree(x)); HIPCHECK(hipFree(y));
