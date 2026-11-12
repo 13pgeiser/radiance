@@ -109,7 +109,10 @@
 // 128-feature blocks [nkb z / ksn, nkb (z + 1) / ksn), writes its raw sums to kpart, and the last of the column
 // block's ksn workgroups to arrive (kctr[blockIdx.x]) sums every slice's in slice order (so the bits do not depend on
 // who arrives last) into the epilogue. The sums differ from KS off's (one f32 order a slice, then across slices).
-template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false>
+// DOT (the decode form at one row, T == 1): each tile's sums by four v_dot2_f32_f16 a lane (its eight k against row 0's)
+// instead of a WMMA whose other 15 rows are padding; after the K loop the lane pair (h 0 / 1) adds and row 0's 16 columns
+// move into the WMMA accumulator layout for the epilogue. Sums in another order than the WMMA's.
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false>
 static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
                                                int m, int ksn = 1, float* kpart = nullptr,
                                                unsigned* kctr = nullptr) {
@@ -121,6 +124,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
   static_assert(RG == 1 || (PREP && EXL3R4D_NT_ALDS), "row groups are the staged-slab form's");
   static_assert(!KS || (MT == 1 && !PREP && RG == 1), "the K split across workgroups is the decode form's");
+  static_assert(!DOT || (MT == 1 && !PREP && RG == 1), "DOT is the decode form's");
   constexpr int WVC = 8 / NPW;           // waves a row group (the 128 columns)
   const int rg = RG > 1 ? wave / WVC : 0, wc = RG > 1 ? wave % WVC : wave;
   const int col_local = wc / SK, ksplit = wc % SK;
@@ -211,6 +215,9 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
   [[maybe_unused]] v8h svp[epi_opw<NPW, 1>()][1];   /* the epilogue's svh-early form (SVH_EARLY 0: unused) */
+  [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
+#pragma unroll
+  for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
   // DQ (the decode form, mul1i8, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step once
   // after the K loop (exl3i_fin16q).
   constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && R::CBV == EXL3I_DEV_CB_MUL1I8 && !EXL3I_ABLATE_DECODE &&
@@ -272,7 +279,15 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   do {                                                                               \
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
       const v8h wf = plan.template decode<DQ>(W_[j]);                                \
-      _Pragma("unroll") for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, A_[t], acc[t][j]); \
+      if constexpr (DOT) {                                                           \
+        const v8h af_ = A_[0];                                                       \
+        float d_ = dacc[j];                                                          \
+        _Pragma("unroll") for (int e = 0; e < 8; e += 2)                             \
+          d_ = __builtin_amdgcn_fdot2((v2h){wf[e], wf[e + 1]}, (v2h){af_[e], af_[e + 1]}, d_, false); \
+        dacc[j] = d_;                                                                \
+      } else {                                                                       \
+        _Pragma("unroll") for (int t = 0; t < MT; t++) acc[t][j] = mma(wf, A_[t], acc[t][j]); \
+      }                                                                              \
     }                                                                                \
   } while (0)
 
@@ -374,6 +389,16 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #undef NT_LOAD
 #undef NT_COMPUTE
 
+  if constexpr (DOT) {
+    // column n's sum = lane n's + lane n + 16's; row 0's columns 8 h + e go to lane 16 h's element e (other rows: zero,
+    // never stored)
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      const float c = dacc[j] + __shfl_xor(dacc[j], 16, WAVE32);
+#pragma unroll
+      for (int e = 0; e < 8; e++) acc[0][j][e] = __shfl(c, 8 * h + e, WAVE32);
+    }
+  }
   if constexpr (DQ) {
     const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)EXL3I_I8_STEP);
 #pragma unroll
@@ -423,7 +448,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 // Column blocks fastest: the resident workgroups share one row block's activations. REFUTED, the swap (row blocks
 // fastest, to share a column block's weights): 2k prefill exl3_dense 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
-template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false>
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false>
 __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_nt_kernel(Exl3iGemm q) {
   EXL3R4D_KARG_PREFETCH();
   extern __shared__ float lds[];
@@ -431,7 +456,7 @@ __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_
   const Planes w = planes_of(p, 0);   // the one weight
   const int rc = (int)blockIdx.y * EXL3_BLOCK * MT * RG;
   if (rc < p.T)
-    nt_pass<R, NPW, MT, PREP, RG, KS>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
+    nt_pass<R, NPW, MT, PREP, RG, KS, DOT>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
                                       q.part, q.kctr);
 }
 
@@ -620,10 +645,15 @@ static unsigned* exl3i_kctr_for(void* stream) {
 }
 
 template <class R>
-static const void* nt_fn(int npw, int mt, bool ks = false) {
+static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
-    return npw == 2 && !ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG> : nullptr;
+    return npw == 2 && !ks && !dot ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG> : nullptr;
   if (mt != 1) return nullptr;
+  if (dot) {   // the shipped arm's NPW only
+    if (npw != 2) return nullptr;
+    return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true, true>
+              : (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, false, true>;
+  }
   if (ks) switch (npw) {
     case 1: return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, true>;
     case 2: return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true>;
@@ -668,7 +698,11 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
   bool ks = mt == 1 && a->T <= 16 && qa->ksn > 1 && qa->part && a->y_cols / 128 <= EXL3I_KCTR_N;
   if (ks && !(q.kctr = exl3i_kctr_for(stream))) ks = false;   // no counter block: the unsplit form
-  const void* fn = nt_fn<R>(npw, mt, ks);
+  // DOT: one row (EXL3I_DEC_DOT=0 in the environment: the WMMA form)
+  const char* dot_env = getenv("EXL3I_DEC_DOT");
+  const bool dot_on = !dot_env || atoi(dot_env) != 0;
+  const bool dot = dot_on && mt == 1 && a->T == 1 && npw == 2;
+  const void* fn = nt_fn<R>(npw, mt, ks, dot);
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3r4d_nt_scratch sizes both).
