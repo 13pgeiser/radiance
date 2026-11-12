@@ -25,8 +25,11 @@
  */
 #include "rad_test.h"
 
+#include "../plugin/spechub/spechub.h"
 #include "rad_sample.h"
 #include "rad_spechub.h"
+
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <cmath>
@@ -353,6 +356,117 @@ TEST(a_refused_dspine_draw_takes_the_walks_argmax) {
         CHECK_EQ(s.x, pid);
         CHECK_EQ(s.count, 0);
     }
+}
+
+/* 5. THE ROW'S SHAPE HOOK AND ITS ARG PARSER AGREE ON THE SLOT ORDER.
+ *
+ * `opd_shape` describes the operands for the buffer planner; `rad_dspine_couple_args` reads the very
+ * same slots at launch. Nothing checks the two against each other, and the ONLY order that matters
+ * is the architecture's declare (arch/common/rad_block_dspine.h passes the bridge's three tables
+ * with RAD_WEIGHTS, so they sit ahead of `anchor`). When the row's table listed `anchor` where the
+ * declare passes `tg`, the parser read the anchor plane as if it were the bf16 table, refused the
+ * op, and the FIRST REQUEST died with "shape this kernel does not serve" -- on a card, invisible to
+ * every CPU test. So this case builds tensors exactly as the hook describes them and requires the
+ * parser to accept them, then breaks one slot and requires the refusal.
+ *
+ * The plugin is dlopened, the way spechub_wiring_test does: a test links only the ABI headers.
+ * Geometries are the shipping ones at depth 7 (top_k = the container's head_topk 16, rank 512,
+ * vocabulary 248320, anchor_stride = block 8), so a widened cap or a reinterpreted pitch shows up
+ * here and not on the card. */
+TEST(the_dspine_couple_row_describes_the_operands_its_parser_reads) {
+    void* h = dlopen(RAD_SPECHUB_LIB, RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(h != nullptr);
+    /* The hooks are plugin-private; the rows are the public door. Take the hook off the row and the
+     * parser off its own exported symbol. */
+    const auto count = (int (*)())dlsym(h, "rad_kernel_count");
+    const auto at = (const RadKernelInfo * (*)(int)) dlsym(h, "rad_kernel_at");
+    REQUIRE(count != nullptr);
+    REQUIRE(at != nullptr);
+    RadShapeFn shape = nullptr;
+    RadLaunchFn args = nullptr;
+    for (int i = 0; i < count(); ++i) {
+        const RadKernelInfo* k = at(i);
+        if (!k || std::string(k->op) != "dspine_couple_propose") continue;
+        if (k->opd_shape) shape = k->opd_shape;
+        /* The host oracle row is the parser without a card: it runs the same rad_dspine_couple_args
+         * and then the walk. */
+        if (k->domain == RAD_DOMAIN_HOST) args = k->launch;
+    }
+    REQUIRE(shape != nullptr);
+    REQUIRE(args != nullptr);
+
+    /* M is a range at declare time; the shape hook reads it as its high bound. */
+    const RadParam p[] = {
+        {.key = "M",             .kind = RAD_P_RANGE, .ival = 1, .ihi = 8},   /* swapped below */
+        {.key = "steps",         .kind = RAD_P_INT,   .ival = 7},
+        {.key = "top_k",         .kind = RAD_P_INT,   .ival = 16},
+        {.key = "rank",          .kind = RAD_P_INT,   .ival = 512},
+        {.key = "n_vocab",       .kind = RAD_P_INT,   .ival = 248320},
+        {.key = "anchor_stride", .kind = RAD_P_INT,   .ival = 8},
+        {.key = "max_rounds",    .kind = RAD_P_INT,   .ival = 7},
+        {.key = "q_temp",        .kind = RAD_P_F64,   .dval = 1.0},
+    };
+    const int n_p = (int)(sizeof(p) / sizeof(p[0]));
+
+    /* `opd_shape` runs before selection and reads M as the band's high bound; the launch reads a
+     * resolved int, and a range reaching a launch is a selection bug the parser must refuse. */
+    RadParam launch_p[8];
+    for (int i = 0; i < n_p; ++i) launch_p[i] = p[i];
+    launch_p[0].kind = RAD_P_INT;
+    launch_p[0].ival = 8;
+
+    RadOpdDesc d[12];
+    for (int i = 0; i < 12; ++i) REQUIRE_EQ(shape(p, n_p, i, &d[i]), 0);
+    /* The bridge's tables ahead of the anchor, the declare's order. */
+    CHECK_EQ(d[4].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d[4].rank, (uint32_t)2);
+    CHECK_EQ(d[7].dtype, (uint32_t)RAD_I32);
+    CHECK_EQ(d[7].rank, (uint32_t)1);
+
+    RadTensor t[12];
+    void* mem[12] = {nullptr};
+    for (int i = 0; i < 12; ++i) {
+        int64_t n = 1;
+        for (uint32_t r = 0; r < d[i].rank; ++r) n *= d[i].shape[r];
+        const int64_t es = (d[i].dtype == RAD_F32 || d[i].dtype == RAD_U32) ? 4 : 2;
+        REQUIRE(n > 0);
+        mem[i] = calloc((size_t)n, (size_t)es);
+        REQUIRE(mem[i] != nullptr);
+        t[i] = RadTensor{};
+        t[i].data = mem[i];
+        t[i].dtype = d[i].dtype;
+        t[i].rank = d[i].rank;
+        int64_t stride = 1;
+        for (int r = (int)d[i].rank - 1; r >= 0; --r) {
+            t[i].shape[r] = d[i].shape[r];
+            t[i].stride[r] = stride;
+            stride *= d[i].shape[r];
+        }
+    }
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 12;
+    a.p = launch_p;
+    a.n_p = n_p;
+
+    RadDspineCoupleCall c{};
+    (void)c;
+    CHECK_OK(args(&a, nullptr));
+
+    /* Break one slot the way the bug did -- the anchor's shape in tg's place -- and the parser must
+     * refuse rather than read the wrong plane. */
+    const RadTensor keep = t[4];
+    t[4] = t[7];
+    CHECK(args(&a, nullptr) != 0);
+    t[4] = keep;
+    const uint32_t dt = t[4].dtype;
+    t[4].dtype = RAD_I32;
+    CHECK(args(&a, nullptr) != 0);
+    t[4].dtype = dt;
+    CHECK_OK(args(&a, nullptr));
+
+    for (int i = 0; i < 12; ++i) free(mem[i]);
+    dlclose(h);
 }
 
 

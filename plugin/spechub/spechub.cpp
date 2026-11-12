@@ -438,47 +438,52 @@ int rad_dspine_couple_shape(const RadParam* p, int n, int i, RadOpdDesc* out) {
     int64_t M, steps, K, R, v, astr, rounds;
     const int rc = dspine_geometry(p, n, true, &M, &steps, &K, &R, &v, &astr, &rounds);
     if (rc != RAD_OK) return rc;
+    /* The candidate planes are one row a SEQUENCE and step l sits at row l, so the last sequence
+     * reads row (M - 1) * steps. The block sizes those buffers at `M * steps` (max_seqs * steps),
+     * which is what a cold caller sizing from this description must build: the parser asks for the
+     * tight minimum and accepts anything at least that big, so describing the buffer the engine
+     * really has is the only size both agree on. */
+    const int64_t rows = M * steps;
     RadOpdDesc d{};
     d.idx_const = -1;
     d.rank = 2;
     switch (i) {
     /* DSpine's candidate planes carry one row a SEQUENCE, step l at row l (what dspine_walk reads
-     * at row s * steps + l), not `M * steps` rows: the gather has already narrowed them. */
-    case 0: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = K;
+     * at row s * steps + l). The gather declares them at max_seqs * steps, which is `rows`. */
+    case 0: d.dtype = RAD_I32; d.shape[0] = rows; d.shape[1] = K;
             d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
-    case 1: d.dtype = RAD_F32; d.shape[0] = M; d.shape[1] = K; break;
+    case 1: d.dtype = RAD_F32; d.shape[0] = rows; d.shape[1] = K; break;
     /* The drafter's packed plane: the gate third is what the op reads, so the plane must carry all
      * three (the block declares it [srows, 3 * rank]). */
-    case 2: d.dtype = RAD_BF16; d.shape[0] = M; d.shape[1] = 3 * R; break;
-    case 3: d.dtype = RAD_F32; d.rank = 1; d.shape[0] = M; break;
-    case 4: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
-            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
-    case 5: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = R; break;
-    case 6: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = 2 * R; break;
-    case 7: d.dtype = RAD_BF16; d.rank = 1; d.shape[0] = R; break;
+    case 2: d.dtype = RAD_BF16; d.shape[0] = rows; d.shape[1] = 3 * R; break;
+    case 3: d.dtype = RAD_F32; d.rank = 1; d.shape[0] = rows; break;
+    /* The bridge's three tables, passed with RAD_WEIGHTS by the declare and therefore ahead of
+     * `anchor`: tg [n_vocab, rank], tsv [n_vocab, 2 * rank] (the value half is read at + rank),
+     * bias [rank]. */
+    case 4: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = R; break;
+    case 5: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = 2 * R; break;
+    case 6: d.dtype = RAD_BF16; d.rank = 1; d.shape[0] = R; break;
     /* The anchor is the step's token_ids plane: `block` a sequence with the anchor first, so it is
-     * read at s * anchor_stride and its ids are the target's, not this drafter's own table. */
+     * read at s * anchor_stride and its ids are the target's, not this drafter's own table. The
+     * engine stages the whole [max_seqs, block] plane, so that is the extent to describe. */
+    case 7: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M * astr;
+            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
     case 8: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
-            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
-    case 9: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
             d.fill = RAD_FILL_INDEX; d.idx_max = M; break;
-    case 10: d.dtype = RAD_U32; d.shape[0] = M; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; break;
-    case 11: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = steps;
+    case 9: d.dtype = RAD_U32; d.shape[0] = M; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; break;
+    case 10: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = steps;
             d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
-    default:
-        d.dtype = RAD_U32;
-        d.rank = 3;
-        d.shape[0] = rounds;
-        d.shape[1] = M;
-        d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
-        break;
+    case 11: d.dtype = RAD_U32; d.rank = 3; d.shape[0] = rounds; d.shape[1] = M;
+            d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS; break;
     }
     *out = d;
     return RAD_OK;
 }
 
+/* Validate the operand planes and fill `out`. `out` may be null: the caller then wants only the
+ * answer, which is what a host test of a declared row asks for. */
 int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
-    if (!a || !a->t || !out || a->n_t != 12) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t != 12) return RAD_E_INVAL;
     int64_t M, steps, K, R, v, astr, rounds;
     int rc = dspine_geometry(a->p, a->n_p, false, &M, &steps, &K, &R, &v, &astr, &rounds);
     if (rc != RAD_OK) return rc;
@@ -527,7 +532,7 @@ int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
     c.draw = (const uint32_t*)t[9].data;
     c.tokens = (int32_t*)t[10].data;
     c.state = (uint32_t*)st.data;
-    *out = c;
+    if (out) *out = c;
     return RAD_OK;
 }
 
