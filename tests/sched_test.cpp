@@ -17,6 +17,7 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <thread>
 
 #include <unistd.h>
 
@@ -2310,6 +2311,46 @@ TEST(state_chunk_bounds_split_a_long_prefill_at_absolute_multiples) {
 }
 
 /* ================================================================== cancellation */
+TEST(an_idle_wait_ends_when_a_request_arrives_and_not_before) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    CHECK_OK(f.start());
+    using clk = std::chrono::steady_clock;
+
+    /* Nothing arrives: the wait runs out its time. */
+    uint64_t seen = f.sch.arrivals();
+    CHECK(f.sch.step() == nullptr);
+    auto t0 = clk::now();
+    f.sch.wait_arrival(seen, std::chrono::milliseconds(30));
+    CHECK(clk::now() - t0 >= std::chrono::milliseconds(25));
+
+    /* A request added between the read and the wait ends it at once, the race the idle loop
+     * depends on: step() found nothing, then add() ran before the loop went to sleep. */
+    seen = f.sch.arrivals();
+    CHECK(f.sch.step() == nullptr);
+    uint64_t a = f.submit(160, 64);
+    t0 = clk::now();
+    f.sch.wait_arrival(seen, std::chrono::seconds(5));
+    CHECK(clk::now() - t0 < std::chrono::seconds(1));
+
+    /* From another thread while waiting: add, cancel and wake each end it. */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    for (int k = 0; k < 3; ++k) {
+        seen = f.sch.arrivals();
+        std::thread other([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (k == 0) (void)f.sch.cancel(a);
+            else if (k == 1) a = f.submit(160, 64);
+            else f.sch.wake();
+        });
+        t0 = clk::now();
+        f.sch.wait_arrival(seen, std::chrono::seconds(5));
+        CHECK(clk::now() - t0 < std::chrono::seconds(1));
+        other.join();
+    }
+}
+
 TEST(cancellation_frees_blocks_immediately) {
     Fixture f;
     f.build(/*blocks=*/20, /*states=*/64);

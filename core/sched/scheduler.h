@@ -18,7 +18,9 @@
 #include "metrics.h"
 #include "ngram.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 #include <functional>
 #endif
@@ -198,6 +200,13 @@ public:
 
     /* ---------------------------------------------------------- off the step path */
     int      add(std::unique_ptr<Request> r);
+    /* An idle step loop sleeps here instead of polling. Read arrivals() before step(); a step that
+     * finds nothing then waits until add(), add_all(), cancel() or wake() has run since, or
+     * `max` has passed. The count moves under mu_, so a call between the read and the wait is
+     * never missed. */
+    uint64_t arrivals() const { return arrivals_.load(std::memory_order_acquire); }
+    void     wait_arrival(uint64_t seen, std::chrono::microseconds max);
+    void     wake();
     /* `n` requests under one hold of the queue lock, each accepted or refused as add() would, with
      * its result in rc[i]. For the sequences of one API request, which must reach the same step. */
     void     add_all(std::unique_ptr<Request>* rs, size_t n, int* rc);
@@ -638,6 +647,8 @@ private:
     static constexpr double kDebugMiss = 0.3;
 
     mutable std::mutex mu_;
+    std::condition_variable arrival_cv_;   /* see wait_arrival */
+    std::atomic<uint64_t>   arrivals_{0};  /* moved under mu_, notified after it is released */
 
     SchedMetrics metrics_locked() const;
     int          requests_locked(ReqStat* out, int max) const;
@@ -798,6 +809,7 @@ private:
 
     /* arrival; mu_ held */
     int  add_locked(std::unique_ptr<Request> r);
+    int  cancel_locked(uint64_t id);   /* takes mu_ itself; cancel() then wakes the step loop */
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;

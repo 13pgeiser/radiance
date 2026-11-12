@@ -51,6 +51,9 @@
 
 namespace rad {
 
+/* The longest an idle step loop sleeps between rounds when no request arrives (Engine::serve). */
+static constexpr std::chrono::milliseconds kIdleWait{50};
+
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
 namespace {
 struct KVRollbackTestEvidence {
@@ -809,6 +812,8 @@ int Engine::step_loop() {
         step_watch.progress();
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
         phase_t_ = std::chrono::steady_clock::now();
+        /* Read before step(), so a request added after it found nothing ends the idle wait. */
+        const uint64_t seen = sched_.arrivals();
         /* Encode media for waiting requests while nothing is in flight. The scheduler issues no
          * step ahead while a request waits, and a request with unencoded media waits. */
         if (!ahead && sched_.encodes_pending()) {
@@ -839,8 +844,17 @@ int Engine::step_loop() {
             tier_tick();
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
+            /* For about 100 ms the wait grows in 5 us steps to 1 ms. After that the loop sleeps until
+             * a request arrives or kIdleWait passes, instead of waking a thousand times a second
+             * for as long as the server has nothing to do, which keeps a many-core host out of its
+             * deep idle states. kIdleWait stays short because the loop still has work while idle:
+             * loan_tick runs every 100 ms, a LoRA load waits for kSlotCoolRounds rounds, and the
+             * step watch expects a round within 20 s. Tier copies are still polled at 1 ms. */
             if (idle < 200) ++idle;
-            std::this_thread::sleep_for(std::chrono::microseconds(idle * 5));
+            if (idle < 200 || tier_busy())
+                std::this_thread::sleep_for(std::chrono::microseconds(idle * 5));
+            else
+                sched_.wait_arrival(seen, kIdleWait);
             continue;
         }
         idle = 0;
@@ -1879,6 +1893,12 @@ void Engine::arena_tick(uint64_t now_ns) {
  * The scheduler's lock covers only the bookkeeping (planning and reporting touch rank 0's
  * manager, the prefix cache and the index an HTTP cancel changes). Issuing and polling touch none
  * of that, and a transfer's records stay pending while it is out. */
+bool Engine::tier_busy() const {
+    if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
+    const IdleTiers& t = ranks_[0]->tiers;
+    return !pump_->copy.empty() || t.writeback_waiting() || t.starved();
+}
+
 void Engine::tier_tick() {
     Rank& lead = *ranks_[0];
     if (!pump_ || !lead.tierx.enabled()) return;
@@ -2321,6 +2341,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     /* Stop the step loop before the server's storage is destroyed: Request::sink points into it,
      * and an unfinished request still writes there (server.h). */
     stopping_.store(true, std::memory_order_release);
+    sched_.wake();
     barrier_->abort();
     if (stepper.joinable()) stepper.join();
     for (auto& t : rank_threads_) if (t.joinable()) t.join();

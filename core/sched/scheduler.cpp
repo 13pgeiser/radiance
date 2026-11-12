@@ -296,16 +296,39 @@ void Scheduler::fini() {
 
 /* ------------------------------------------------------------------ arrival */
 int Scheduler::add(std::unique_ptr<Request> r) {
-    std::lock_guard<std::mutex> lk(mu_);
-    return add_locked(std::move(r));
+    int st;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        st = add_locked(std::move(r));
+        arrivals_.fetch_add(1, std::memory_order_release);
+    }
+    arrival_cv_.notify_all();
+    return st;
+}
+
+void Scheduler::wait_arrival(uint64_t seen, std::chrono::microseconds max) {
+    std::unique_lock<std::mutex> lk(mu_);
+    arrival_cv_.wait_for(lk, max, [&] { return arrivals_.load(std::memory_order_relaxed) != seen; });
+}
+
+void Scheduler::wake() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        arrivals_.fetch_add(1, std::memory_order_release);
+    }
+    arrival_cv_.notify_all();
 }
 
 /* One lock for all of them, so the step that admits the first finds them all waiting. Otherwise a
  * step could start between two adds and admit a timing-dependent subset, and the batch (and its
  * tie-level rounding) would vary between identical runs. */
 void Scheduler::add_all(std::unique_ptr<Request>* rs, size_t n, int* rc) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (size_t i = 0; i < n; ++i) rc[i] = add_locked(std::move(rs[i]));
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < n; ++i) rc[i] = add_locked(std::move(rs[i]));
+        arrivals_.fetch_add(1, std::memory_order_release);
+    }
+    arrival_cv_.notify_all();
 }
 
 int Scheduler::add_locked(std::unique_ptr<Request> r) {
@@ -737,6 +760,12 @@ int Scheduler::fail_prefilling(const char* why) {
 }
 
 int Scheduler::cancel(uint64_t id) {
+    const int st = cancel_locked(id);
+    wake();
+    return st;
+}
+
+int Scheduler::cancel_locked(uint64_t id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return RAD_E_NOTFOUND;
