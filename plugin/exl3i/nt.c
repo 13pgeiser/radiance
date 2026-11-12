@@ -216,6 +216,8 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
         q.c0 = (int32_t)c0;
         q.nc = (int32_t)(g.N - c0 < pl.chunk ? g.N - c0 : pl.chunk);
+        rc = exl3i_a8_gemmd(&q, s);   /* FUSE: the GEMM decodes its own weight tiles (mul1i8) */
+        if (rc != RAD_E_UNSUPPORTED) continue;
         rc = exl3i_a8_wdec8(&q, s);
         if (rc == RAD_OK) rc = exl3i_a8_gemm(&q, s);
     }
