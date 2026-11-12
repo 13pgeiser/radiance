@@ -486,6 +486,7 @@ struct OptsI {
     std::string src;
     int m = -1;    /* rate=: m / 16, or -1 (the source's) */
     int cb = -1;   /* codebook=, required */
+    int r16 = 0;   /* rows=r16: the rows are stored in R16 order (the head, #155; exl3i_encoding.h version 3) */
 };
 
 const char kNameI[] = "exl3i";
@@ -496,6 +497,9 @@ const RadQuantOption kOptionsI[] = {
     {"codebook", RAD_P_STR, nullptr,
      "mul1 | mul1i8 | mul1i4 (required: the trellis does not say which; checked against src/stamp.json when present)"},
     {"rate", RAD_P_STR, nullptr, "K as text (2.25, 0.5, 4): every imported trellis must be at this rate"},
+    {"rows", RAD_P_STR, nullptr,
+     "natural (default) | r16: the rows were quantized in R16 order (ourq --head-perm R16.npy, the head; checked against "
+     "src/stamp.json and the permutation file when readable) and stay so; the kernel un-permutes its output"},
 };
 
 bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
@@ -508,8 +512,12 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         } else if (!std::strcmp(k, "rate") && o[i].kind == RAD_P_STR && o[i].sval) {
             out->m = exl3i_rate_parse(o[i].sval);
             if (out->m < 0) { *why = std::string("rate=") + o[i].sval + " is not a rate (1/8 steps, 0.125 .. 8)"; return false; }
+        } else if (!std::strcmp(k, "rows") && o[i].kind == RAD_P_STR && o[i].sval) {
+            if (!std::strcmp(o[i].sval, "r16")) out->r16 = 1;
+            else if (!std::strcmp(o[i].sval, "natural")) out->r16 = 0;
+            else { *why = std::string("rows=") + o[i].sval + " is not natural or r16"; return false; }
         } else {
-            *why = std::string("option '") + k + "' is not one this quantiser takes (src, codebook, rate)";
+            *why = std::string("option '") + k + "' is not one this quantiser takes (src, codebook, rate, rows)";
             return false;
         }
     }
@@ -537,6 +545,68 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
                exl3i_codebook_name(cb);
         return false;
     }
+    return true;
+}
+
+/* The level's record of a row permutation (ourq.py --head-perm: stamp.json's last run, args.head_perm, the .npy path;
+ * stored row j = natural row perm[j]) against rows=: r16 wants one whose file, when readable, is exactly the R16 closed
+ * form (exl3i_r16_row) for `rows` rows; natural wants none. True when they agree (or the directory has no stamp). */
+bool read_npy_i64(const std::string& path, std::vector<int64_t>* v, std::string* why) {
+    std::string t, err;
+    if (!exl3::read_file(path, &t, &err)) { *why = path + ": " + err; return false; }
+    if (t.size() < 10 || t.compare(0, 6, "\x93NUMPY") != 0) { *why = path + ": not a .npy file"; return false; }
+    const size_t hl = (unsigned char)t[6] == 1 ? (size_t)(unsigned char)t[8] | (size_t)(unsigned char)t[9] << 8
+                                                : (size_t)(unsigned char)t[8] | (size_t)(unsigned char)t[9] << 8 |
+                                                      (size_t)(unsigned char)t[10] << 16 | (size_t)(unsigned char)t[11] << 24;
+    const size_t off = ((unsigned char)t[6] == 1 ? 10 : 12) + hl;
+    if (off > t.size()) { *why = path + ": a truncated .npy header"; return false; }
+    const std::string h = t.substr(0, off);
+    const bool i8 = h.find("'<i8'") != std::string::npos, i4 = h.find("'<i4'") != std::string::npos;
+    if ((!i8 && !i4) || h.find("'fortran_order': False") == std::string::npos) { *why = path + ": not a C-order int64 / int32 vector"; return false; }
+    const size_t es = i8 ? 8 : 4, n = (t.size() - off) / es;
+    v->resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        int64_t x = 0;
+        if (i8) std::memcpy(&x, t.data() + off + i * 8, 8);
+        else { int32_t y; std::memcpy(&y, t.data() + off + i * 4, 4); x = y; }
+        (*v)[i] = x;
+    }
+    return true;
+}
+
+bool perm_agrees(const std::string& dir, int r16, int64_t rows, std::string* why) {
+    std::string text, err;
+    if (!exl3::read_file(dir + "/stamp.json", &text, &err)) {
+        if (r16) { *why = dir + " has no stamp.json: rows=r16 wants ourq's record of the head permutation"; return false; }
+        return true;
+    }
+    exl3::Json j;
+    if (!exl3::parse_json(text.data(), text.data() + text.size(), &j, &err) || j.kind != exl3::Json::Arr || j.arr.empty()) {
+        *why = dir + "/stamp.json: not ourq's stamp list";
+        return false;
+    }
+    const exl3::Json* args = j.arr.back().get("args");
+    const exl3::Json* hp = args ? args->get("head_perm") : nullptr;
+    const bool has = hp && hp->kind == exl3::Json::Str && !hp->str.empty();
+    if (!r16) {
+        if (has) { *why = dir + " was quantized with head_perm " + hp->str + " (stamp.json): give rows=r16"; return false; }
+        return true;
+    }
+    if (!has) { *why = "rows=r16, but " + dir + "/stamp.json records no head_perm"; return false; }
+    std::vector<int64_t> p;
+    std::string e2;
+    if (!read_npy_i64(hp->str, &p, &e2)) {
+        std::fprintf(stderr, "exl3i: %s (the stamp's head_perm) unreadable here (%s): rows=r16 taken from the recipe\n",
+                     hp->str.c_str(), e2.c_str());
+        return true;
+    }
+    if ((int64_t)p.size() != rows) { *why = hp->str + " has " + std::to_string(p.size()) + " rows; the weight " + std::to_string(rows); return false; }
+    for (int64_t s = 0; s < rows; ++s)
+        if (p[s] != exl3i_r16_row(s, rows)) {
+            *why = hp->str + " is not the R16 order (stored row " + std::to_string(s) + " = natural row " + std::to_string(p[s]) +
+                   ", R16 says " + std::to_string(exl3i_r16_row(s, rows)) + ")";
+            return false;
+        }
     return true;
 }
 
@@ -611,6 +681,8 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     *s = exl3::Source::open(op->src, &why);
     if (!*s) { say(w->name, why); return RAD_E_FORMAT; }
     if (!stamp_agrees(op->src, op->cb, &why)) { say(w->name, why); return RAD_E_DTYPE; }
+    if (op->r16 && (nm->stacked || w->rows % 128)) { say(w->name, "rows=r16: rows in 128s, not stacked"); return RAD_E_SHAPE; }
+    if (!perm_agrees(op->src, op->r16, w->rows, &why)) { say(w->name, why); return RAD_E_DTYPE; }
     int st = prefix_for(*nm, *s, prefix, np);
     if (st != RAD_OK) return st;
     if ((st = resolve_i(w, *nm, *op, *s, prefix, m, &why)) != RAD_OK) { say(w->name, why); return st; }
@@ -625,7 +697,8 @@ int encoding_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding*
     int m = -1;
     const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
     if (st != RAD_OK) return st;
-    return exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
+    return op.r16 ? exl3i_encoding_make_r16(m, op.cb, nm.stacked, w->rows, w->cols, out)
+                  : exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
 }
 
 int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int64_t row0, int64_t rows,
@@ -669,9 +742,9 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
 
 int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes, int64_t row0, int64_t rows,
              float* out) {
-    int m = 0, cb = 0, stacked = 0;
+    int m = 0, cb = 0, stacked = 0, r16 = 0;
     int64_t r = 0, c = 0;
-    const int st = exl3i_encoding_read(e, &m, &cb, &stacked, &r, &c);
+    const int st = exl3i_encoding_read_r16(e, &m, &cb, &stacked, &r, &c, &r16);
     if (st != RAD_OK) return st;
     if (w && (w->rows != r || w->cols != c)) return RAD_E_SHAPE;
     Exl3iView v;
@@ -681,6 +754,22 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     v.suh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH]);
     v.svh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SVH]);
     v.suh1 = stacked ? static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH1]) : nullptr;
+    if (r16) {   /* logical (vocabulary) row v is stored row s = (v % (r / 8)) / 16 * 128 + v / (r / 8) * 16 + v % 16: decode
+                  * each needed 128-row stored block once (the output rotation spans it) and take its rows */
+        if (row0 < 0 || rows < 0 || row0 + rows > r) return RAD_E_SHAPE;
+        std::vector<float> blk((size_t)128 * c);
+        int64_t have = -1;
+        for (int64_t i = 0; i < rows; ++i) {
+            const int64_t lv = row0 + i, e8 = r / 8, s = (lv % e8) / 16 * 128 + lv / e8 * 16 + lv % 16, b = s / 128;
+            if (b != have) {
+                const int rc = exl3i_decode_rows(&v, b * 128, 128, blk.data());
+                if (rc) return rc == -2 ? RAD_E_SHAPE : rc == -3 ? RAD_E_NOMEM : RAD_E_INVAL;
+                have = b;
+            }
+            std::memcpy(out + i * c, blk.data() + (s - b * 128) * c, (size_t)c * sizeof(float));
+        }
+        return RAD_OK;
+    }
     switch (exl3i_decode_rows(&v, row0, rows, out)) {
         case 0: return RAD_OK;
         case -2: return RAD_E_SHAPE;

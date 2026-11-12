@@ -9,16 +9,18 @@
 #if EXL3I_IFACE_VERSION != 2
 #error "exl3i is written against EXL3I_IFACE_VERSION 2 (include/exl3i_abi.h)"
 #endif
-#if EXL3I_DECODE_API_VERSION != 2 || EXL3I_ENCODING_VERSION != 2
-#error "exl3i is written against EXL3I_DECODE_API_VERSION 2 and EXL3I_ENCODING_VERSION 2"
+#if EXL3I_DECODE_API_VERSION != 2 || EXL3I_ENCODING_VERSION != 3
+#error "exl3i is written against EXL3I_DECODE_API_VERSION 2 and EXL3I_ENCODING_VERSION 3"
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* The stored record: tiles k-major (nt.c), [rows/16, row words] as the container's plane. Plugin-private dtype. */
-enum { EXL3I_DT_TILES = RAD_DT_PLUGIN_BASE + 0 };
+/* The stored record: tiles k-major (nt.c), [rows/16, row words] as the container's plane. Plugin-private dtypes:
+ * EXL3I_DT_TILES_R16 the same bytes of a weight whose rows are in R16 order (exl3i_encoding.h version 3), so the
+ * launch writes output s at row exl3i_r16_row(s, N). */
+enum { EXL3I_DT_TILES = RAD_DT_PLUGIN_BASE + 0, EXL3I_DT_TILES_R16 = RAD_DT_PLUGIN_BASE + 1 };
 
 int     exl3i_nt_launch(const RadArgs* a, RadStream s);
 int64_t exl3i_nt_scratch(const RadArgs* a);

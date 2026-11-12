@@ -20,6 +20,7 @@ typedef struct Exl3iGemm {
     int32_t     ksn;
     float*      part;
     unsigned*   kctr;
+    int32_t     r16;   /* the weight's rows in R16 order: output s is stored at row exl3i_r16_row(s, N) (nt.c, the layout dtype) */
 } Exl3iGemm;
 
 /* One launch per codebook translation unit (compiled in parallel). RAD_OK or a negative RAD_E_*; never allocates or
