@@ -2951,6 +2951,13 @@ the predecessor `pid` and `unary[l]` is the head's logits `dspine_walk` picked i
 where the candidates live: DSpine's `dspine_walk` keeps one candidate row a sequence, so `cand`,
 `unary`, `pack` and `rms` are read at row `l` of sequence `s` (`s·steps + l`) and the step's law
 follows the sampled token through the bridge's `tsv` row rather than through a shared candidate set.
+`tg` and `tsv` are bf16 as the container stores them and `bias` is f32 (`dspine.gate_bias`,
+arch/common/rad_block_dspine.h:397, the same split `dspine_gate` reads). `rad_dspine_couple_args`
+validates every slot's dtype and extent against the planes the block declares, because a slot it
+disagrees about cannot fail anywhere else: `opd_shape` runs only in the oracle and the planner is
+silent at startup, so a wrong description surfaces as
+`kernel spechub_dspine_couple_propose ... refused op 'dspine_couple_propose' ... shape this kernel
+does not serve` on the first request, with the engine stopped.
 `Q_l` is the FP64 softmax of `score / q_temp` over the best eight in-vocabulary candidates, `x_l ~ Q_l`
 at the draw's `(seed, base, KEY_DRAFT + l + 1)`, and `x_l` replaces `dspine_walk`'s token in `tokens`
 and becomes position `l + 1`'s predecessor. It runs right after `dspine_walk`, which is untouched, so

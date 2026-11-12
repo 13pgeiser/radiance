@@ -443,19 +443,20 @@ static inline RAD_SPECHUB_HD float rad_dspine_sig(float x) {
 }
 
 /* One rank slice of one row's message: `g` the row's packed gate half, `t`/`v` the predecessor's
- * tsv gate and value halves over the same slice, `bias` the checkpoint's gate bias. A predecessor
- * outside the vocabulary passes ok = false and the slice is zeros. */
+ * tsv gate and value halves over the same slice, `bias` the checkpoint's gate bias AT ITS OWN
+ * offset — the bias is one [rank] vector, so `off` names the slice's first element rather than a
+ * second stride the caller has to guess (dspine_gate takes it the same way). A predecessor outside
+ * the vocabulary passes ok = false and the slice is zeros. */
 static inline RAD_SPECHUB_HD void rad_dspine_msg_slice(const uint16_t* g, const uint16_t* t,
-                                                       const uint16_t* v, const uint16_t* bias,
-                                                       float* m, int64_t w, bool ok) {
+                                                       const uint16_t* v, const float* bias,
+                                                       int64_t off, float* m, int64_t w, bool ok) {
     if (!ok) {
         for (int64_t r = 0; r < w; ++r) m[r] = 0.0f;
         return;
     }
-    for (int64_t r = 0; r < w; ++r)
-        m[r] = rad_dspine_sig(rad_dflash_bf2f(g[r]) + rad_dflash_bf2f(t[r]) +
-                              rad_dflash_bf2f(bias[r])) *
-               rad_dflash_bf2f(v[r]);
+    for (int64_t r = 0; r < w; ++r) m[r] = rad_dspine_sig(rad_dflash_bf2f(g[r]) +
+                                                          rad_dflash_bf2f(t[r]) + bias[off + r]) *
+                                          rad_dflash_bf2f(v[r]);
 }
 
 /* Part `j` of one candidate's score: < m, tg_row > over the slice [j*R/P, (j+1)*R/P), both operands
@@ -476,7 +477,7 @@ static inline RAD_SPECHUB_HD float rad_dspine_form_part(const float* m, const ui
 static inline void rad_dspine_couple_walk(const int32_t* cand, const float* unary, int64_t ld_cand,
                                           int64_t ld_unary, const uint16_t* gate, int64_t ld_gate,
                                           const float* rms, int32_t anchor, const uint16_t* tg,
-                                          const uint16_t* tsv, const uint16_t* bias, int K,
+                                          const uint16_t* tsv, const float* bias, int K,
                                           int64_t R, int64_t vocab, int64_t steps, float q_temp,
                                           const RadMtpCoupleDraw& d, bool card_ok, int32_t* tokens,
                                           uint32_t* state, int64_t st_round) {
@@ -493,7 +494,7 @@ static inline void rad_dspine_couple_walk(const int32_t* cand, const float* unar
             const uint16_t* grow = gate + l * ld_gate;
             for (int j = 0; j < RAD_DFLASH_EDGE_PARTS; ++j)
                 rad_dspine_msg_slice(grow + (int64_t)j * w, trow + (int64_t)j * w,
-                                     trow + R + (int64_t)j * w, bias + (int64_t)j * w,
+                                     trow + R + (int64_t)j * w, bias, (int64_t)j * w,
                                      m + (int64_t)j * w, w, ok);
             const float sr = rms[l];
             for (int c = 0; c < K; ++c) {

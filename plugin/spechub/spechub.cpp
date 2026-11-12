@@ -459,10 +459,11 @@ int rad_dspine_couple_shape(const RadParam* p, int n, int i, RadOpdDesc* out) {
     case 3: d.dtype = RAD_F32; d.rank = 1; d.shape[0] = rows; break;
     /* The bridge's three tables, passed with RAD_WEIGHTS by the declare and therefore ahead of
      * `anchor`: tg [n_vocab, rank], tsv [n_vocab, 2 * rank] (the value half is read at + rank),
-     * bias [rank]. */
+     * bias [rank] f32 (dspine.gate_bias, arch/common/rad_block_dspine.h:397 — the bridge's tables
+     * are bf16 and the bias is not, the same split dspine_gate reads). */
     case 4: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = R; break;
     case 5: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = 2 * R; break;
-    case 6: d.dtype = RAD_BF16; d.rank = 1; d.shape[0] = R; break;
+    case 6: d.dtype = RAD_F32; d.rank = 1; d.shape[0] = R; break;
     /* The anchor is the step's token_ids plane: `block` a sequence with the anchor first, so it is
      * read at s * anchor_stride and its ids are the target's, not this drafter's own table. The
      * engine stages the whole [max_seqs, block] plane, so that is the extent to describe. */
@@ -504,7 +505,7 @@ int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
     if ((c.ld_pack  = plane2(t[2], RAD_BF16, rows, 3 * R)) < 0) return RAD_E_SHAPE;
     if (!dense_at_least(t[3], RAD_F32, rows)) return RAD_E_SHAPE;
     if (!dense_at_least(t[4], RAD_BF16, v * R) || !dense_at_least(t[5], RAD_BF16, v * 2 * R) ||
-        !dense_at_least(t[6], RAD_BF16, R)) return RAD_E_SHAPE;
+        !dense_at_least(t[6], RAD_F32, R)) return RAD_E_SHAPE;
     if (!dense_at_least(t[7], RAD_I32, (M - 1) * astr + 1)) return RAD_E_SHAPE;
     if (!dense_at_least(t[8], RAD_I32, M)) return RAD_E_SHAPE;
     if ((c.ld_draw = plane2(t[9], RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS)) < 0) return RAD_E_SHAPE;
@@ -526,7 +527,7 @@ int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
     c.rms = (const float*)t[3].data;
     c.tg = (const uint16_t*)t[4].data;
     c.tsv = (const uint16_t*)t[5].data;
-    c.bias = (const uint16_t*)t[6].data;
+    c.bias = (const float*)t[6].data;
     c.anchor = (const int32_t*)t[7].data;
     c.card = (const int32_t*)t[8].data;
     c.draw = (const uint32_t*)t[9].data;

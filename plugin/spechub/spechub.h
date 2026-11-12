@@ -64,8 +64,9 @@ struct RadDflashCoupleCall {
 };
 
 /* DSpine's coupled walk (`dspine_couple_propose`, abi/rad_spechub.h): one sequence a row. Its
- * operands, in schema order: cand, unary, pack, rms, anchor, tg w, tsv w, bias w, seq_ids, draw,
- * tokens (INOUT: dspine_walk's greedy tokens, rewritten for a sampled row), state. `pack` is the
+ * operands, in schema order — the ARCHITECTURE's declare order, arch/common/rad_block_dspine.h:
+ * cand, unary, pack, rms, tg w, tsv w, bias w, anchor, seq_ids, draw, tokens (INOUT: dspine_walk's
+ * greedy tokens, rewritten for a sampled row), state. `pack` is the
  * drafter's last-layer packed plane, of which only the gate third is read, so its row pitch is
  * 3 * rank; `rms` is the same rows' RMS. */
 struct RadDspineCoupleCall {
@@ -76,7 +77,7 @@ struct RadDspineCoupleCall {
     const int32_t*  anchor;   /* the step's token ids, the anchor of sequence s at s*anchor_stride */
     const uint16_t* tg;       /* [vocab, R] bf16 */
     const uint16_t* tsv;      /* [vocab, 2R] bf16 */
-    const uint16_t* bias;     /* [R] bf16 */
+    const float*    bias;     /* [R] f32, as dspine.gate_bias is declared */
     const int32_t*  card;     /* [>= M] RadBatch::seq_ids */
     const uint32_t* draw;     /* [M, DRAW_WORDS] */
     int32_t*        tokens;   /* [M, >= steps] */

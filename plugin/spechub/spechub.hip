@@ -393,7 +393,7 @@ __global__ __launch_bounds__(kDfThreads) void dflash_couple(
  * and states match rad_ref_dspine_couple bit for bit. */
 __global__ __launch_bounds__(kDfThreads) void dspine_couple(
     const int32_t* cand, const float* unary, const uint16_t* pack, const float* rms,
-    const int32_t* anchor, const uint16_t* tg, const uint16_t* tsv, const uint16_t* bias,
+    const int32_t* anchor, const uint16_t* tg, const uint16_t* tsv, const float* bias,
     const int32_t* card, const uint32_t* draw, int32_t* tokens, uint32_t* state, int64_t steps,
     int64_t K, int64_t R, int64_t vocab, int64_t astr, int64_t ld_cand, int64_t ld_unary,
     int64_t ld_pack, int64_t ld_draw, int64_t ld_tok, int64_t st_round, int64_t st_row,
@@ -444,7 +444,7 @@ __global__ __launch_bounds__(kDfThreads) void dspine_couple(
             const uint16_t* grow = pack + row * ld_pack;
             for (int q = 0; q < RAD_DFLASH_EDGE_PARTS; ++q)
                 rad_dspine_msg_slice(grow + (int64_t)q * w_, trow + (int64_t)q * w_,
-                                     trow + R + (int64_t)q * w_, bias + (int64_t)q * w_,
+                                     trow + R + (int64_t)q * w_, bias, (int64_t)q * w_,
                                      sa + (int64_t)q * w_, w_, ok);
             for (int64_t r = 0; r < R; ++r) sa[r] *= sr;
         }

@@ -61,13 +61,13 @@ float bf2f(uint16_t h) {
 struct Bridge {
     std::vector<uint16_t> tg;     /* [kV, kR] */
     std::vector<uint16_t> tsv;    /* [kV, 2 * kR] */
-    std::vector<uint16_t> bias;   /* [kR] */
+    std::vector<float> bias;      /* [kR] f32, the container's dspine.gate_bias dtype */
     Bridge() : tg((size_t)kV * kR), tsv((size_t)kV * 2 * kR), bias((size_t)kR) {
         std::mt19937 g(20261111u);
         std::uniform_real_distribution<float> u(-0.7f, 0.7f);
         for (auto& x : tg) x = f2bf(u(g));
         for (auto& x : tsv) x = f2bf(u(g));
-        for (auto& x : bias) x = f2bf(u(g) * 0.5f);
+        for (auto& x : bias) x = u(g) * 0.5f;
     }
 };
 
@@ -104,7 +104,7 @@ double ref_score64(const Rows& rows, const Bridge& br, int l, int c, int32_t pid
         const double q = bf2f(rows.pack[(size_t)l * 3 * kR + r]);
         const double gg = bf2f(br.tsv[(size_t)pid * 2 * kR + r]);
         const double vv = bf2f(br.tsv[(size_t)pid * 2 * kR + kR + r]);
-        const double bb = bf2f(br.bias[r]);
+        const double bb = br.bias[r];
         form += (1.0 / (1.0 + std::exp(-(q + gg + bb)))) * vv *
                 (double)bf2f(br.tg[(size_t)id * kR + r]);
     }
@@ -125,7 +125,7 @@ float ref_score(const Rows& rows, const Bridge& br, int l, int c, int32_t pid) {
     for (int r = 0; r < kR; ++r) {
         const float sg = ok ? (float)(1.0 / (1.0 + std::exp(-(double)(bf2f(rows.pack[(size_t)l * 3 * kR + r]) +
                                            bf2f(br.tsv[(size_t)pid * 2 * kR + r]) +
-                                           bf2f(br.bias[r]))))) * bf2f(br.tsv[(size_t)pid * 2 * kR + kR + r])
+                                           br.bias[r])))) * bf2f(br.tsv[(size_t)pid * 2 * kR + kR + r])
                             : 0.0f;
         m[r] = sg * rows.rms[l];
     }
@@ -291,7 +291,7 @@ TEST(a_predecessor_outside_the_vocabulary_leaves_the_message_zero) {
     Bridge dead;   /* every tg, tsv and bias entry zero: the same scores from the other direction */
     std::memset(dead.tg.data(), 0, dead.tg.size() * 2);
     std::memset(dead.tsv.data(), 0, dead.tsv.size() * 2);
-    std::memset(dead.bias.data(), 0, dead.bias.size() * 2);
+    std::memset(dead.bias.data(), 0, dead.bias.size() * sizeof(float));
     const std::vector<double> Q = ref_Q(r2, dead, 0, 3, 1.0f);
     CHECK_EQ(s.count, kK);
     for (int i = 0; i < s.count; ++i) CHECK_NEAR(s.q[i], Q[(size_t)s.ids[i]], 1e-6);
@@ -417,19 +417,52 @@ TEST(the_dspine_couple_row_describes_the_operands_its_parser_reads) {
 
     RadOpdDesc d[12];
     for (int i = 0; i < 12; ++i) REQUIRE_EQ(shape(p, n_p, i, &d[i]), 0);
-    /* The bridge's tables ahead of the anchor, the declare's order. */
-    CHECK_EQ(d[4].dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d[4].rank, (uint32_t)2);
-    CHECK_EQ(d[7].dtype, (uint32_t)RAD_I32);
-    CHECK_EQ(d[7].rank, (uint32_t)1);
+    /* THE WHOLE DESCRIPTION, PINED. The order and the dtypes are the block's, not the row's
+     * opinion: arch/common/rad_block_dspine.h declares dspine.gate_bias RAD_F32 (:397) while tg and
+     * tsv are RAD_BF16 (:415, and the tsv twin [n_vocab, 2 * rank]), and it passes the three tables
+     * with RAD_WEIGHTS, so they sit AHEAD of `anchor`. The row first listed `anchor` at slot 4 and
+     * then took f32 bias as bf16: both times the parser refused the op, the FIRST REQUEST died with
+     * "shape this kernel does not serve", and no CPU test could see it. So nothing here is derived
+     * from the hook — the hook is what is being checked. */
+    struct Want {
+        uint32_t dtype;
+        uint32_t rank;
+        int64_t  shape[3];
+    };
+    const int64_t K = 16, R = 512, V = 248320, M = 8, STEPS = 7, ASTR = 8;
+    /* The block declares the candidate planes at max_seqs * steps and the gather fills them, so that
+     * is the extent the hook must describe. The parser asks only for the tight
+     * (M - 1) * steps + 1 the walk can reach and accepts anything larger, so a description that
+     * shrinks to the minimum would still launch but would size a cold caller's buffer short. */
+    const int64_t rows = M * STEPS;
+    const Want want[12] = {
+        {RAD_I32, 2, {rows, K, 0}},
+        {RAD_F32, 2, {rows, K, 0}},
+        {RAD_BF16, 2, {rows, 3 * R, 0}},
+        {RAD_F32, 1, {rows, 0, 0}},
+        {RAD_BF16, 2, {V, R, 0}},
+        {RAD_BF16, 2, {V, 2 * R, 0}},
+        {RAD_F32, 1, {R, 0, 0}},
+        {RAD_I32, 1, {M * ASTR, 0, 0}},
+        {RAD_I32, 1, {M, 0, 0}},
+        {RAD_U32, 2, {M, RAD_MTP_COUPLE_DRAW_WORDS, 0}},
+        {RAD_I32, 2, {M, STEPS, 0}},
+        {RAD_U32, 3, {STEPS, M, RAD_MTP_COUPLE_STATE_WORDS}},
+    };
+    for (int i = 0; i < 12; ++i) {
+        CHECK_EQ(d[i].dtype, want[i].dtype);
+        CHECK_EQ(d[i].rank, want[i].rank);
+        for (uint32_t r = 0; r < want[i].rank; ++r) CHECK_EQ(d[i].shape[r], want[i].shape[r]);
+    }
 
     RadTensor t[12];
     void* mem[12] = {nullptr};
     for (int i = 0; i < 12; ++i) {
         int64_t n = 1;
         for (uint32_t r = 0; r < d[i].rank; ++r) n *= d[i].shape[r];
-        const int64_t es = (d[i].dtype == RAD_F32 || d[i].dtype == RAD_U32) ? 4 : 2;
+        const int64_t es = rad_dtype_bytes(d[i].dtype, 1);
         REQUIRE(n > 0);
+        REQUIRE(es > 0);
         mem[i] = calloc((size_t)n, (size_t)es);
         REQUIRE(mem[i] != nullptr);
         t[i] = RadTensor{};
@@ -453,8 +486,9 @@ TEST(the_dspine_couple_row_describes_the_operands_its_parser_reads) {
     (void)c;
     CHECK_OK(args(&a, nullptr));
 
-    /* Break one slot the way the bug did -- the anchor's shape in tg's place -- and the parser must
-     * refuse rather than read the wrong plane. */
+    /* Break slots the way the two bugs did: the anchor's shape in tg's place (the order bug), and
+     * f32 bias handed to a row that takes it as bf16 (the dtype bug). Either must refuse rather
+     * than read the wrong plane. */
     const RadTensor keep = t[4];
     t[4] = t[7];
     CHECK(args(&a, nullptr) != 0);
@@ -463,6 +497,10 @@ TEST(the_dspine_couple_row_describes_the_operands_its_parser_reads) {
     t[4].dtype = RAD_I32;
     CHECK(args(&a, nullptr) != 0);
     t[4].dtype = dt;
+    const uint32_t bt = t[6].dtype;
+    t[6].dtype = RAD_BF16;
+    CHECK(args(&a, nullptr) != 0);
+    t[6].dtype = bt;
     CHECK_OK(args(&a, nullptr));
 
     for (int i = 0; i < 12; ++i) free(mem[i]);
