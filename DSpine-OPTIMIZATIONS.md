@@ -100,6 +100,22 @@ are 138.28 (branch) and 138.62 (release), both with a standard deviation near 39
 plus or minus 6 on the mean (measured). A 0.6% gap cannot be seen at that spread (arithmetic), so no
 arm here beats another coupled arm, and no branch change helped or hurt DFlash2 through coupling.
 
+**The 2×2, so nobody has to guess which arm pairs with which.** Same container
+(`qwen3.8-27b-mxfp4.rad`), same card, same harness, one flag and one image changed at a time; means of
+`decode_tps` over 160 runs, with the 95% interval on each mean.
+
+| | coupling off | coupling on |
+| --- | --- | --- |
+| `stilldeadcode/radiance:1.15.1` (the release) | 123.54 ± 6.32 (`df2`) | 138.62 ± 6.15 (`df2-coup-rel`) |
+| `radiance:90e0315` (this branch) | 123.86 ± 6.06 (`df2-base`) | 138.28 ± 5.88 (`df2-coup`) |
+
+Reading it down gives the flag: +15.1 and +14.4 points, both far outside the interval (measured).
+Reading it across gives the image: +0.32 points uncoupled and −0.34 coupled, both inside it (measured).
+This branch neither beats nor hurts 1.15.1 on DFlash2, in either setting, and nothing in it needs to:
+the branch's own subject is DSpine (inferred). `df2-base` is the arm that makes that claim, and its
+`RESULTS.md` lines read 3.337 tokens a decode step and 33.4% draft accepted, against the release's
+3.271 and 32.5%.
+
 **The flag costs the step almost nothing.** DFlash2's per-update interval moves 31.53 → 31.65 ms on
 the release, +0.38% (measured), while its emission moves 3.271 → 3.800 tokens an update, +16.2%
 (measured). The coupled walk is not free, but it is worth 15 times what it costs (arithmetic on those
