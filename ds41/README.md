@@ -44,6 +44,38 @@ Tuning workload (`tune/tune.py`) on the final build with `nearest`: new prompts 
 56.40, copy-heavy code edit 89.52, copy-heavy config edit 100.55. Follow-up decode: 53.4 tok/s at 8K
 context, 51.6 at 32K, 48.3 at 130K.
 
+## Four cards on unequal links
+
+At `--tp 4` each rank owns a quarter of the routed experts, and on this box (two cards at x8, two at
+x4 on M.2 risers) about 12% of every rank's experts do not fit in VRAM beside a 4 x 262K context
+cache, so every card streams and promotes experts over its own link. These additions let the slow
+or weak links carry less:
+
+- `RADIANCE_DS41_EXPERT_SPLIT=108,84,108,84` (the plugin): the experts a layer each rank holds, in
+  rank order, even counts summing to the model's 384. A rank given 84 holds all 3,360 of its units in
+  VRAM, so nothing is streamed or promoted to it; the others take more and stream the overflow. A
+  list that does not fit is refused at startup by name. Answers differ in wording from the even
+  split's, as two ranks' do from four's (mean KL 0.052 over 24 documents either way); a split is
+  deterministic.
+- `R4D_AR4_SHARD_WEIGHTS=1,0,1,0` (libr4d): the four-rank exact two-shot all-reduce's shard weights,
+  the table the eight-rank two-shot already had. A rank weighted 0 owns no shard and receives each
+  two-shot message once instead of 1.5 times; the weighted ranks receive 1 + 2 x their share. Same
+  results (mean KL 2e-7, top-1 identical; `r4d_selftest`'s nine four-rank rows pass bit for bit under
+  1,0,1,0, 2,1,2,0 and 0,0,0,1, except the case that expects a 5-word message refused).
+  `R4D_AR4_SHARD_WEIGHTS_MIN` keeps messages under that many elements even; `R4D_AR4_TS_MIN` replaces
+  the one-shot row's `ts_min`, so smaller messages go two-shot too (1024: about 3% of decode speed).
+- `--tp-wire wht6` is honoured (the branch pinned the wire exact): all-reduce messages from 128 KiB
+  up, the prefill chunks, go as tiered int8 with even shards. Lossy, off by default.
+- `/stats` gives `link.ranks`: all-reduce payload, promotion, demotion and streamed bytes and the
+  expert units by tier, rank by rank. The all-reduce figure is the payload: a rank receives three
+  times it for a one-shot message and 1.5 times for an even two-shot.
+
+Compact BetterBench at four ranks, 240 W, every link at Gen5 (combined decode; prefill at 1.5K / 5.9K
+/ 23.5K tokens): `108,84,108,84` with even shards 80.3 tok/s and 2,449 / 2,459 / 2,538; with
+`1,0,1,0` 80.7 and 2,448 / 2,453 / 2,477; with `wht6` 80.7 and 2,579 / 2,697 / 2,726. The even expert
+split measured 79.5 and 1,521 / 1,976 / 2,111 with one x4 link at Gen4, where it sent that card 120 GB
+of experts in the run; the uneven split sends it none.
+
 ## Known problem
 
 Some launches run new prompts at 37-39 tok/s instead of about 52 (about 25 ms a step instead of 19)
