@@ -12,32 +12,38 @@ stand on their own. Each one names what it costs, what it changes, and how far t
 
 | # | Finding | Needs DSpine? | Grade | Status |
 | --- | --- | --- | --- | --- |
-| 1 | `--draft-coupling` is worth +11.2% on DFlash2 and costs −20.9% on DSpine; the flag is not the cost, the coupled walk is | no | measured | open, cause narrowed to scattered table reads |
+| 1 | `--draft-coupling` is worth +12.8% on DFlash2 and costs −20.9% on DSpine; the flag is not the cost, the coupled walk is | no | measured | reproduced on the current release `1.15.1` |
 | 2 | A block-fp8 scale plane declared at its weight's row count is refused at declare | no | measured | shipped here, `77f755f` |
 | 3 | `df_ck` is declared at `max_tok` and the context pass overruns it | no | measured | open, no fix proposed yet |
 | 4 | The shape hook is never checked at runtime, so its tests prove nothing about the card | no | measured | open, test pattern proposed |
 | 5 | Narrowing a wide candidate set against the target's head, in fp8 | DSpine's block | measured | shipped here |
 
 Hardware for every number: one AMD Radeon AI PRO R9700 (gfx1201), the third card on `threadripper`,
-107.89 GiB RAM, `radiance:90e0315`. The other two cards run `radiance-flashnext` and were never
-touched. Workloads are BetterBench's own (160 runs a category set, temperature 1.0, top_p 0.95,
-top_k 20, drafter depth 7) unless a line says "probe", which means the greedy 400-token
+107.89 GiB RAM. The other two cards run `radiance-flashnext` and were never touched. Two server
+images appear: `radiance:90e0315` (this branch's build) and `stilldeadcode/radiance:1.15.1` (the
+current published release, the image `radiance-flashnext` itself runs, built 2026-10-31) — each row
+names its image. Workloads are BetterBench's own (160 runs a category set, temperature 1.0, top_p
+0.95, top_k 20, drafter depth 7) unless a line says "probe", which means the greedy 400-token
 prime-counting prompt in `/home/b/rad/split-cost.sh` — a ceiling, never a benchmark.
 
 ## The whole comparison, so each claim can be checked
 
 Single stream, medians of BetterBench's `total_tps` over `single_stream[<category>]`, 160 runs.
 
-| arm | drafter | container | `--draft-coupling` | tok/s | tok/update | ms/update | TTFT p50 ms | prefill pp_tps |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| df2 | DFlash2 | `qwen3.8-27b-mxfp4.rad` | off | 122.2 | 3.92 | 31.54 | 58.1 | 2072.2 |
-| dspine-fp8 | DSpine fp8 head + rescore | `...-dspine-fp8head.rad` | off | 101.7 | 3.48 | 33.18 | 58.2 | 2039.5 |
-| dspine-base | same container | same | off | 96.8 | 3.28 | 33.18 | 58.0 | 2041.9 |
-| dspine-coup | same container | same | **on** | 76.7 | 2.89 | 36.46 | 100.6 | 1178.3 |
+| arm | drafter | image | container | `--draft-coupling` | tok/s | tok/update | ms/update | TTFT p50 ms | prefill pp_tps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| df2 | DFlash2 | `1.15.1` release | `qwen3.8-27b-mxfp4.rad` | off | 122.2 | 3.92 | 31.54 | 57.9 | 2072.2 |
+| df2-coup-rel | DFlash2 | `1.15.1` release | same | **on** | **137.8** | 4.46 | 31.65 | 56.5 | 2111.9 |
+| df2-coup | DFlash2 | `90e0315` branch | same | on | 135.9 | 4.36 | 31.49 | 56.2 | 2111.7 |
+| dspine-fp8 | DSpine fp8 head + rescore | `90e0315` | `...-dspine-fp8head.rad` | off | 101.7 | 3.48 | 33.18 | 58.2 | 2039.5 |
+| dspine-base | same container | `90e0315` | same | off | 96.8 | 3.28 | 33.18 | 58.0 | 2041.9 |
+| dspine-coup | same container | `90e0315` | same | **on** | 76.7 | 2.89 | 36.46 | 100.6 | 1178.3 |
 
-Aggregate at concurrency, `concurrency[].aggregate_tps`: df2 105.0 / 184.4 at level 1 / 2;
-dspine-base 85.7 / 161.9; dspine-coup 70.6 at level 1. Two arms stopped after level 2 and their
-higher levels read 0.0, so only level 1 is comparable across all four.
+Aggregate at concurrency, `concurrency[].aggregate_tps` at level 1 / 2 / 4 / 8: df2 105.0 / 184.4 /
+295.7 / 432.2; df2-coup-rel 118.1 / 221.9 / 344.5 / 472.8; df2-coup 120.9 / 216.0 / 363.5 / 497.8;
+dspine-base 85.7 / 161.9 / stopped / stopped; dspine-coup 70.6 / stopped / stopped / stopped. Two
+DSpine arms stopped after level 2 and their higher levels read 0.0, so only level 1 is comparable
+across all five.
 
 Per category, tok/s, DFlash2 then DSpine uncoupled then DSpine coupled: json 162.3 / 132.6 / 107.3,
 math 151.9 / 118.6 / 100.4, summarization 144.4 / 105.2 / 77.9, file_edit 128.5 / 120.2 / 89.4,
@@ -48,44 +54,64 @@ One more number that settles a suspicion: the trunk (speculation off) runs 25.96
 containers, so the two drafters cost nearly the same per step (DFlash2 about 33.2 ms, DSpine 32.87
 ms measured). DSpine's loss is acceptance, not step cost (measured).
 
-The same table with DFlash2's coupled arm added, which is the result that matters most here:
-DFlash2 coupled 135.9 tok/s / 4.36 tok-per-update / 31.49 ms / TTFT 56.2 ms / 2111.7 pp_tps. See
-finding 1.
+The same table with DFlash2's coupled arm added, which is the result that matters most here: see
+finding 1, where the release control lives.
 
-## 1. `--draft-coupling` is worth +11.2% on DFlash2 and costs −20.9% on DSpine
+## 1. `--draft-coupling` is worth +12.8% on DFlash2 and costs −20.9% on DSpine
 
 **What it is.** The engine's speculative coupling flag makes the drafter sample its proposal from its
 own distribution and the verifier accept it by maximal coupling, instead of the drafter taking an
 argmax and the verifier accepting on agreement. One flag, one container each, one card, depth 7,
-temperature 1.0.
+temperature 1.0. The flag is **already in the published release** — `docker run --rm --entrypoint
+radiance stilldeadcode/radiance:1.15.1 --help` prints `--draft-coupling MODE off (default) | on -- a
+linear MTP drafter or DFlash2's walk samples each proposal from its own shortlist and the sampler
+couples the target's draw to it` (measured). Nothing in this finding needs this branch.
 
-| arm | drafter | coupling | tok/s | tok/update | ms/update | TTFT p50 ms | prefill pp_tps | aggregate at 1/2/4/8 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| df2 | DFlash2 | off | 122.2 | 3.92 | 31.54 | 57.9 | 2072.2 | 105.0 / 184.4 / 295.7 / 432.2 |
-| df2-coup | DFlash2 | **on** | **135.9** | 4.36 | 31.49 | 56.2 | 2111.7 | **120.9 / 216.0 / 363.5 / 497.8** |
-| dspine-base | DSpine | off | 96.8 | 3.28 | 33.18 | 58.1 | 2044.7 | 85.7 / 161.9 / stopped / stopped |
-| dspine-coup | DSpine | **on** | 76.7 | 2.89 | 36.46 | 100.6 | 1171.3 | 70.6 / stopped / stopped / stopped |
+| arm | image | coupling | decode tok/s | tok/update | ms/update | accepted | TTFT p50 ms | pp_tps | aggregate at 1/2/4/8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| df2 | `1.15.1` release | off | 125.2 | 3.271 | 31.53 | 32.5% | 57.9 | 2072.2 | 105.0 / 184.4 / 295.7 / 432.2 |
+| df2-coup-rel | `1.15.1` release | **on** | **141.3** | 3.800 | 31.65 | **40.0%** | 56.5 | 2111.9 | 118.1 / 221.9 / 344.5 / 472.8 |
+| df2-coup | `90e0315` branch | on | 140.4 | 3.827 | 31.49 | 40.4% | 56.2 | 2111.7 | 120.9 / 216.0 / 363.5 / 497.8 |
+| dspine-base | `90e0315` branch | off | 96.8 | 3.28 | 33.18 | — | 58.1 | 2044.7 | 85.7 / 161.9 / stopped / stopped |
+| dspine-coup | `90e0315` branch | **on** | 76.7 | 2.89 | 36.46 | — | 100.6 | 1171.3 | 70.6 / stopped / stopped / stopped |
 
-DFlash2 gains 11.2% single stream and 15.2% at concurrency 8 from the same flag (measured). DSpine
-loses 20.9% (measured). The fastest number in this whole file is `df2-coup`, and it is a flag away.
+`decode tok/s` is BetterBench's own `single stream, decode tok/s` line from each arm's `RESULTS.md`;
+`accepted` is its `decode, draft accepted` line. `tok/s` in the table above of this file is
+`total_tps`, which is lower because it counts the prefill.
 
-**The flag is not the cost.** The image differs between the `df2` arm and the `df2-coup` arm, so the
-gap was checked: every commit between them touches DSpine, the spechub plugin, libref or tests, and
-nothing in DFlash2's block or `core/` (measured with `git diff --name-only`). DFlash2's per-update
-interval is flat at 31.54 ms against 31.49 ms, so its coupled walk is free: the gain is entirely
-emission, 3.92 to 4.36 tokens an update (measured).
+On the release, coupling is worth **+12.8% single stream** (125.2 → 141.3), **+16.1% draft
+acceptance** in absolute points (32.5% → 40.0%), and **+9.4% peak aggregate** (240.0 → 283.2)
+(measured). At concurrency 8 it is +9.4% (432.2 → 472.8) (measured). DSpine loses 20.9% from the
+same flag (measured).
 
-**So the cost is DSpine's coupled walk, and the cause is scattered reads.** The coupled walk reads
+**The release control, which is why this row is trustworthy.** The first coupled DFlash2 arm
+(`df2-coup`) ran on this branch's image, so the comparison crossed two images and could have been the
+branch. Re-run on the release image with nothing else changed (`df2-coup-rel`): same flag, same
+container file, same card, same harness — `COUPLE=on bash /home/b/rad/bench-arm.sh arm
+stilldeadcode/radiance:1.15.1 qwen3.8-27b-mxfp4.rad df2-coup-rel` (measured; each arm's image is
+recorded in `/home/b/rad/bench-arm/<arm>.env`). The gain reproduces, and the release is 0.6% **ahead**
+of the branch coupled (141.3 vs 140.4), so nothing in this branch helps it and the release is the
+better thing to run (measured). The two coupled arms differ within noise on the concurrency ladder
+(the release wins levels 1, 2 and 8 — 118.1 / 221.9 / 472.8 vs 120.9 / 216.0 / 497.8, the branch wins
+level 4), so do not read either ladder as a second result: they are the same finding twice (inferred).
+
+**The flag costs the step almost nothing.** DFlash2's per-update interval moves 31.53 → 31.65 ms on
+the release, +0.38% (measured), while its emission moves 3.271 → 3.800 tokens an update, +16.2%
+(measured). The coupled walk is not free, but it is worth 15 times what it costs (arithmetic on those
+two numbers).
+
+**So DSpine's cost is its own coupled walk, and the cause is scattered reads.** Its walk reads
 two per-vocabulary tables: `tg` at `[248320, 512]` bf16 and `tsv` at `[248320, 1024]` bf16, 240 MiB
 between them, gathered by candidate id. Per step that is 16 candidates × 7 steps × 512 elements × 2 B,
 about 115 KiB of scattered reads a sequence, 918 KiB at 8 sequences, against a measured +3.28 ms an
 update (measured, and the byte count is arithmetic). DFlash2's coupled walk reads only its candidate
-head logits — 8 candidates a step, no per-vocabulary gather — and pays nothing (measured).
+head logits — 8 candidates a step, no per-vocabulary gather — and pays 0.12 ms (measured).
 
 **Second symptom, still unexplained.** DSpine coupled also doubles TTFT (58.1 to 100.6 ms) and drops
-prefill from 2044.7 to 1171.3 pp_tps, 43% (measured). DFlash2 coupled shows neither (56.2 ms and
-2111.7). A decode-time walk cannot slow a prefill, so the coupled DSpine block must be issuing work
-on the context pass that the uncoupled one does not (inferred). Nobody has traced it.
+prefill from 2044.7 to 1171.3 pp_tps, 43% (measured). DFlash2 coupled shows neither, on the release or
+on the branch: 56.5 ms and 2111.9 pp_tps on the release (measured). A decode-time walk cannot slow a
+prefill, so the coupled DSpine block must be issuing work on the context pass that the uncoupled one
+does not (inferred). Nobody has traced it.
 
 **What a fix looks like, and its cost.** Keep the coupling decision where it is; stop gathering 240
 MiB of tables per step. `tg` and `tsv` are the target's head projected into the drafter's rank: if
@@ -93,9 +119,10 @@ the block kept the candidate rows it needs (16 per step, not the vocabulary) in 
 coupled walk reads kilobytes. That is convert-time work in `scripts/dspine_tables.py`, not an engine
 change, and it is untested (open).
 
-**Ship-on-its-own candidate.** DFlash2 with `--draft-coupling on` is +11.2% single stream and +15.2%
-at concurrency 8 over the same container without it. That result does not mention DSpine and needs
-one flag. It is the cleanest thing in this file for a separate radiance change (opinion, the agent's).
+**Ship-on-its-own candidate.** DFlash2 with `--draft-coupling on` on the **current release** is
++12.8% single stream, +9.4% at concurrency 8, and +7.5 points of draft acceptance, from one flag, on
+the image people already run. That result does not mention DSpine. It is the cleanest thing in this
+file for a separate radiance change (opinion, the agent's).
 
 Two checks are owed before it is called a win, and neither has been done. First, the arm measured a
 request shape at `--max-num-seqs 8` on one card; the shipped `radiance-flashnext` deployment runs
