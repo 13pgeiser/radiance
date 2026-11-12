@@ -95,6 +95,11 @@ better thing to run (measured). The two coupled arms differ within noise on the 
 (the release wins levels 1, 2 and 8 — 118.1 / 221.9 / 472.8 vs 120.9 / 216.0 / 497.8, the branch wins
 level 4), so do not read either ladder as a second result: they are the same finding twice (inferred).
 
+The two coupled arms are also statistically the same run. Over the 160 runs each, `decode_tps` means
+are 138.28 (branch) and 138.62 (release), both with a standard deviation near 39 and a 95% interval of
+plus or minus 6 on the mean (measured). A 0.6% gap cannot be seen at that spread (arithmetic), so no
+arm here beats another coupled arm, and no branch change helped or hurt DFlash2 through coupling.
+
 **The flag costs the step almost nothing.** DFlash2's per-update interval moves 31.53 → 31.65 ms on
 the release, +0.38% (measured), while its emission moves 3.271 → 3.800 tokens an update, +16.2%
 (measured). The coupled walk is not free, but it is worth 15 times what it costs (arithmetic on those
