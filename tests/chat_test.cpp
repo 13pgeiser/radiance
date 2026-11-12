@@ -267,6 +267,82 @@ TEST(replayed_tool_call_arguments_render_as_parameter_xml) {
     CHECK(p.prompt.find("{\"path\": \"/work/a.py\"") == std::string::npos);
 }
 
+/* A tool-call round in the current turn, as a client replays it: the reasoning under the name
+ * another server returned it as, and the call's arguments as `args` (absent when null). */
+static json replayed_round(const char* reasoning_key, const char* reasoning,
+                           const json* args) {
+    json fn = {{"name", "read"}};
+    if (args) fn["arguments"] = *args;
+    json asst = {{"role", "assistant"}, {"content", ""},
+                 {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
+                                              {"function", fn}}})}};
+    if (reasoning_key) asst[reasoning_key] = reasoning;
+    json msgs = json::array();
+    msgs.push_back({{"role", "user"}, {"content", "Read /work/a.py."}});
+    msgs.push_back(asst);
+    msgs.push_back({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "print(1)\n"}});
+    return msgs;
+}
+
+/* vLLM and OpenRouter return reasoning as `reasoning`, Ollama as `thinking`; a client replays it
+ * under that name. It renders as the turn's think block, as `reasoning_content` does, instead of
+ * an empty one. */
+TEST(replayed_reasoning_under_another_servers_name_renders_as_the_think_block) {
+    if (!qwen().need()) return;
+    const json args = "{\"path\": \"/work/a.py\"}";
+    for (const char* key : {"reasoning_content", "reasoning", "thinking"}) {
+        ChatPrompt p;
+        ChatOptions opt;
+        CHECK_OK(qwen().t->apply(replayed_round(key, "Read the file first.", &args), tools_json(),
+                                 opt, &p));
+        CHECK(p.prompt.find("<think>\nRead the file first.\n</think>") != std::string::npos);
+    }
+    /* `reasoning_content` is the message's own and wins over an alias beside it. */
+    json both = replayed_round("reasoning_content", "own", &args);
+    both[1]["reasoning"] = "alias";
+    ChatPrompt p;
+    ChatOptions opt;
+    CHECK_OK(qwen().t->apply(both, tools_json(), opt, &p));
+    CHECK(p.prompt.find("<think>\nown\n</think>") != std::string::npos);
+    CHECK(p.prompt.find("alias") == std::string::npos);
+    /* An empty `reasoning_content` is none: some clients send the field on every message. */
+    json empty_own = replayed_round("reasoning_content", " ", &args);
+    empty_own[1]["reasoning"] = "Read the file first.";
+    ChatPrompt q;
+    CHECK_OK(qwen().t->apply(empty_own, tools_json(), opt, &q));
+    CHECK(q.prompt.find("<think>\nRead the file first.\n</think>") != std::string::npos);
+}
+
+/* A call without arguments, replayed as "" (a stored stream) or with no `arguments`, is the
+ * empty object. Refusing it refused every later turn of the conversation. */
+TEST(a_replayed_call_with_empty_or_absent_arguments_is_the_empty_object) {
+    if (!qwen().need()) return;
+    const json empty = "", spaces = "  \n", obj = "{}";
+    ChatPrompt want;
+    ChatOptions opt;
+    CHECK_OK(qwen().t->apply(replayed_round(nullptr, nullptr, &obj), tools_json(), opt, &want));
+    CHECK(want.prompt.find("<function=read>\n</function>") != std::string::npos);
+    for (const json* a : {&empty, &spaces, (const json*)nullptr}) {
+        ChatPrompt p;
+        CHECK_OK(qwen().t->apply(replayed_round(nullptr, nullptr, a), tools_json(), opt, &p));
+        CHECK_EQ(p.prompt, want.prompt);
+    }
+}
+
+/* Arguments that are not JSON are still refused, but as the request's fault and naming the call,
+ * not as a refusal by the template. */
+TEST(replayed_arguments_that_are_not_json_are_refused_naming_the_call) {
+    if (!qwen().need()) return;
+    const json bad = "{\"path\": \"/work/a.py\"";
+    ChatPrompt p;
+    ChatOptions opt;
+    CHECK_EQ(qwen().t->apply(replayed_round(nullptr, nullptr, &bad), tools_json(), opt, &p),
+             (int)RAD_E_INVAL);
+    CHECK(p.error.find("messages[1].tool_calls[0].function.arguments is not JSON") !=
+          std::string::npos);
+    CHECK(p.error.find("template") == std::string::npos);
+}
+
 /* ------------------------------------------------------------------ golden renders
  *
  * Every shipped template renders the requests in tests/data/chat/golden/cases.json byte for byte

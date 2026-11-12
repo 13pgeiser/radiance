@@ -192,7 +192,78 @@ static bool lead_system(const ojson& messages, ojson* out) {
     return true;
 }
 
-int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOptions& opt,
+/* History a client replays in a shape the lifted parser drops or refuses, rewritten into the one
+ * it reads. Returns 1 with the rewrite in `out`, 0 when nothing needed it (the request is passed
+ * on untouched, so nothing is copied), or RAD_E_INVAL with the reason in `err`.
+ *
+ * Reasoning. The parser reads a turn's reasoning from `reasoning_content` only. vLLM and
+ * OpenRouter return it as `reasoning` and Ollama as `thinking`, and a client replays it under the
+ * name it was given, so the template rendered that turn with an empty think block: neither what
+ * the model wrote nor what the prefix cache holds for the turn. Either name is read as
+ * `reasoning_content` when the message has none of its own: no `reasoning_content`, a null one,
+ * or an empty one (some clients send the field on every message, empty when it is not theirs).
+ *
+ * Arguments. A call that takes no arguments comes back as `"arguments": ""` from a client that
+ * stores the streamed string, or with no `arguments` at all. The parser throws on the second and
+ * the template's JSON parse on the first, so one such call anywhere in the history refused every
+ * later turn of the conversation. Both mean the empty object, which is what this server returns
+ * for a call without arguments. A non-empty string that is not JSON stays refused, but here and
+ * naming the call: the same parse inside the template was reported as "the model's chat template
+ * refused this conversation", which sends the reader to the wrong place. */
+static int replayed_history(const ojson& messages, ojson* out, std::string* err) {
+    if (!messages.is_array()) return 0;
+    bool copied = false;
+    auto edit = [&](size_t i) -> ojson& {
+        if (!copied) {
+            *out   = messages;
+            copied = true;
+        }
+        return (*out)[i];
+    };
+    auto blank = [](const ojson& s) {
+        return s.get_ref<const std::string&>().find_first_not_of(" \t\r\n") == std::string::npos;
+    };
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const ojson& m = messages[i];
+        if (!m.is_object() || m.value("role", "") != "assistant") continue;
+
+        const auto rc = m.find("reasoning_content");
+        if (rc == m.end() || rc->is_null() || (rc->is_string() && blank(*rc))) {
+            for (const char* alias : { "reasoning", "thinking" }) {
+                const auto a = m.find(alias);
+                if (a != m.end() && a->is_string() && !blank(*a)) {
+                    edit(i)["reasoning_content"] = *a;
+                    break;
+                }
+            }
+        }
+
+        const auto tcs = m.find("tool_calls");
+        if (tcs == m.end() || !tcs->is_array()) continue;
+        for (size_t j = 0; j < tcs->size(); ++j) {
+            const ojson& tc = (*tcs)[j];
+            const auto fn = tc.is_object() ? tc.find("function") : tc.end();
+            if (!tc.is_object() || fn == tc.end() || !fn->is_object()) continue;
+            const auto args = fn->find("arguments");
+            if (args == fn->end() || (args->is_string() && blank(*args))) {
+                edit(i)["tool_calls"][j]["function"]["arguments"] = "{}";
+                continue;
+            }
+            if (!args->is_string()) continue;
+            try {
+                const ojson parsed = ojson::parse(args->get_ref<const std::string&>());
+                (void)parsed;
+            } catch (const std::exception& e) {
+                *err = "messages[" + std::to_string(i) + "].tool_calls[" + std::to_string(j) +
+                       "].function.arguments is not JSON: " + e.what();
+                return RAD_E_INVAL;
+            }
+        }
+    }
+    return copied ? 1 : 0;
+}
+
+int ChatTemplate::apply(const ojson& request_messages, const ojson& tools, const ChatOptions& opt,
                         ChatPrompt* out) const {
     if (!ready()) {
         RAD_ERR("chat: apply() before load()");
@@ -213,6 +284,16 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
             return RAD_E_INVAL;
         }
     }
+
+    ojson rewritten;
+    std::string why;
+    const int replayed = replayed_history(request_messages, &rewritten, &why);
+    if (replayed < 0) {
+        RAD_WARN("chat: request did not parse: %s", why.c_str());
+        out->error = why;
+        return RAD_E_INVAL;
+    }
+    const ojson& messages = replayed > 0 ? rewritten : request_messages;
 
     common_chat_templates_inputs in;
     try {
