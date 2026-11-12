@@ -886,7 +886,12 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
     g.dtype = "bf16";
     g.act_dtype = RAD_BF16;
     g.w_bf16 = true;
-    g.wire_exact = 1;
+    /* The all-reduce wire is exact unless --tp-wire wht6 asks for the lossy one (local, 2026-11-11: the
+     * branch pinned it exact; libr4d has the tiered-int8 two-shot at three and four ranks and the
+     * rotated 6-bit at two, for bf16 messages from --tp-wire-min-kb up, which here are the prefill
+     * chunks'). A world or a message libr4d has no lossy row for stops the start by name. */
+    g.wire_exact = ctx->tp_wire_lossy ? 0 : 1;
+    g.wire_min_bytes = ctx->tp_wire_min_bytes;
     return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 ? RAD_E_INVAL : RAD_OK;
 }
 
