@@ -12,7 +12,7 @@ stand on their own. Each one names what it costs, what it changes, and how far t
 
 | # | Finding | Needs DSpine? | Grade | Status |
 | --- | --- | --- | --- | --- |
-| 1 | `--draft-coupling` costs about 3.3 ms a step, whatever the drafter | no | measured | open, cause inferred |
+| 1 | `--draft-coupling` is worth +11.2% on DFlash2 and costs −20.9% on DSpine; the flag is not the cost, the coupled walk is | no | measured | open, cause narrowed to scattered table reads |
 | 2 | A block-fp8 scale plane declared at its weight's row count is refused at declare | no | measured | shipped here, `77f755f` |
 | 3 | `df_ck` is declared at `max_tok` and the context pass overruns it | no | measured | open, no fix proposed yet |
 | 4 | The shape hook is never checked at runtime, so its tests prove nothing about the card | no | measured | open, test pattern proposed |
@@ -48,59 +48,57 @@ One more number that settles a suspicion: the trunk (speculation off) runs 25.96
 containers, so the two drafters cost nearly the same per step (DFlash2 about 33.2 ms, DSpine 32.87
 ms measured). DSpine's loss is acceptance, not step cost (measured).
 
-## 1. `--draft-coupling` costs about 3.3 ms a step, whatever the drafter
+The same table with DFlash2's coupled arm added, which is the result that matters most here:
+DFlash2 coupled 135.9 tok/s / 4.36 tok-per-update / 31.49 ms / TTFT 56.2 ms / 2111.7 pp_tps. See
+finding 1.
 
-**What it is.** The engine's speculative coupling flag makes the drafter sample its proposal from
-its own distribution and the verifier accept it by maximal coupling. Measured on DSpine at depth 7:
-single stream falls from 96.8 to 76.7 tok/s (measured, −20.9%), aggregate at level 1 falls from 85.7
-to 70.6 (measured, −17.6%), and the per-update interval rises from 33.18 ms to 36.46 ms (measured,
-+3.28 ms).
+## 1. `--draft-coupling` is worth +11.2% on DFlash2 and costs −20.9% on DSpine
 
-**The cost is constant, not per sequence.** 36.46 − 33.18 = 3.28 ms at level 1, and the level-1 to
-level-8 aggregate ratio barely moves (85.7 to 70.6 is 17.6%, the same as single stream). A cost that
-does not grow with the batch is per step (inferred).
+**What it is.** The engine's speculative coupling flag makes the drafter sample its proposal from its
+own distribution and the verifier accept it by maximal coupling, instead of the drafter taking an
+argmax and the verifier accepting on agreement. One flag, one container each, one card, depth 7,
+temperature 1.0.
 
-**It is not the kernel.** The engine's own gauge `radiance:decode_step_seconds_recent` reads 32.97 ms
-coupled against 32.87 ms uncoupled on the same greedy probe (measured) — 0.1 ms. The step timer does
-not see the 3.3 ms, so the money is spent between steps (measured, and the inference that follows).
+| arm | drafter | coupling | tok/s | tok/update | ms/update | TTFT p50 ms | prefill pp_tps | aggregate at 1/2/4/8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| df2 | DFlash2 | off | 122.2 | 3.92 | 31.54 | 57.9 | 2072.2 | 105.0 / 184.4 / 295.7 / 432.2 |
+| df2-coup | DFlash2 | **on** | **135.9** | 4.36 | 31.49 | 56.2 | 2111.7 | **120.9 / 216.0 / 363.5 / 497.8** |
+| dspine-base | DSpine | off | 96.8 | 3.28 | 33.18 | 58.1 | 2044.7 | 85.7 / 161.9 / stopped / stopped |
+| dspine-coup | DSpine | **on** | 76.7 | 2.89 | 36.46 | 100.6 | 1171.3 | 70.6 / stopped / stopped / stopped |
 
-**Where between steps.** Coupling makes acceptance depend on the card's draft result, so the host
-must read the draft state back before it commits, and the draft pass can no longer overlap the next
-step's launch. `core/engine_draft.cpp:604-614` shows the shape of it — the block driver's tail,
-coupled or not:
+DFlash2 gains 11.2% single stream and 15.2% at concurrency 8 from the same flag (measured). DSpine
+loses 20.9% (measured). The fastest number in this whole file is `df2-coup`, and it is a flag away.
 
-```cpp
-    RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
-    Rank& r0 = *ranks_[0];
-    if (mtp_couple_) {
-        /* Positions 1..steps of the drafting rows, on the stream of the slots below. */
-        const void* state = r0.ctx.buf_ptr(couple_state_buf_);
-        ...
-        RAD_TRY(rad_memcpy_2d_async(couple_readback_, pitch, state, pitch,
-                                    (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), steps,
-                                    r0.ctx.stream()));
-    }
-    RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
-                             (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
-```
+**The flag is not the cost.** The image differs between the `df2` arm and the `df2-coup` arm, so the
+gap was checked: every commit between them touches DSpine, the spechub plugin, libref or tests, and
+nothing in DFlash2's block or `core/` (measured with `git diff --name-only`). DFlash2's per-update
+interval is flat at 31.54 ms against 31.49 ms, so its coupled walk is free: the gain is entirely
+emission, 3.92 to 4.36 tokens an update (measured).
 
-The bytes are trivial (n × steps × 152 B, about 8.5 KiB at 8 sequences and 7 steps), so the price is
-the synchronisation the host then waits on, not the bandwidth (inferred). `Engine::stage_couple_draws`
-at `core/engine_draft.cpp:467-484` stages each step's draws from pinned host memory before the draft
-pass, so the round trip is host → device → host every step (measured in the code, not profiled).
+**So the cost is DSpine's coupled walk, and the cause is scattered reads.** The coupled walk reads
+two per-vocabulary tables: `tg` at `[248320, 512]` bf16 and `tsv` at `[248320, 1024]` bf16, 240 MiB
+between them, gathered by candidate id. Per step that is 16 candidates × 7 steps × 512 elements × 2 B,
+about 115 KiB of scattered reads a sequence, 918 KiB at 8 sequences, against a measured +3.28 ms an
+update (measured, and the byte count is arithmetic). DFlash2's coupled walk reads only its candidate
+head logits — 8 candidates a step, no per-vocabulary gather — and pays nothing (measured).
 
-**The check that will settle it.** A DFlash2 arm with `--draft-coupling on` on the same container it
-scored 122.2 with. It was running when this file was written, so the row is empty on purpose.
+**Second symptom, still unexplained.** DSpine coupled also doubles TTFT (58.1 to 100.6 ms) and drops
+prefill from 2044.7 to 1171.3 pp_tps, 43% (measured). DFlash2 coupled shows neither (56.2 ms and
+2111.7). A decode-time walk cannot slow a prefill, so the coupled DSpine block must be issuing work
+on the context pass that the uncoupled one does not (inferred). Nobody has traced it.
 
-| arm | coupling | tok/s | verdict |
-| --- | --- | --- | --- |
-| df2 | off | 122.2 | reference |
-| df2 | on | open | if it lands near 97, the tax is the machinery and fixing it lifts both drafters; if it lands near 120, the tax is DSpine's coupled walk |
+**What a fix looks like, and its cost.** Keep the coupling decision where it is; stop gathering 240
+MiB of tables per step. `tg` and `tsv` are the target's head projected into the drafter's rank: if
+the block kept the candidate rows it needs (16 per step, not the vocabulary) in a narrow plane, the
+coupled walk reads kilobytes. That is convert-time work in `scripts/dspine_tables.py`, not an engine
+change, and it is untested (open).
 
-**What a fix looks like.** Keep the coupling decision on the card. The host already publishes the
-target's pick; if the accept-or-resample choice is made device-side from the state plane, the host
-never waits on the draft pass and the overlap comes back. That is a design note, not a tested patch
-(open).
+**Ship-on-its-own candidate.** DFlash2 with `--draft-coupling on` is +11.2% single stream and +15.2%
+at concurrency 8 over the same container without it. That result does not mention DSpine and needs
+one flag. Before recommending it as a default, two things must be checked and neither has been: the
+engine prints `fixed-seed tokens are NOT preserved`, so anything that replays a seed changes output,
+and acceptance stops being bit-determined by the target's argmax (measured from the note; the
+consequence is inferred).
 
 ## 2. A block-fp8 scale plane must be declared at its own grid
 
