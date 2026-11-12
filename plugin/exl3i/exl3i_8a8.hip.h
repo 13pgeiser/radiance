@@ -170,8 +170,23 @@ __device__ __forceinline__ void exl3_store(const TileT& p, uint32_t m, uint32_t 
     }
 }
 
-// The tile: gemm_8a8_prefill_body<I8 = true, RB = 32> with the weight scale 1 and EXL3's store (above).
-__device__ __forceinline__ void exl3_8a8_body(const Tile& p) {
+// The block's (activation tile bm, weight tile bn) under the raster grouping (kGroupM activation tiles a group).
+__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn) {
+    bm = blockIdx.x;
+    bn = blockIdx.y;
+    if (gridDim.x > kGroupM) {
+        const uint32_t per = kGroupM * gridDim.y;
+        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        bm = first + r % gm;
+        bn = r / gm;
+    }
+}
+
+// The tile: gemm_8a8_prefill_body<I8 = true, RB = 32> with the weight scale 1 and EXL3's store (above), at the block
+// (bm, bn) (exl3_8a8_body: raster's).
+__device__ __forceinline__ void exl3_8a8_body_at(const Tile& p, uint32_t bm, uint32_t bn) {
     constexpr uint32_t P = lds_pitch<kPFK>();
     static_assert(kPBM * 2u == kPWaves * kWave, "two threads stage an activation row");
     __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPBM * P];
@@ -182,16 +197,6 @@ __device__ __forceinline__ void exl3_8a8_body(const Tile& p) {
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const uint32_t ww = wave % kPWW, wa = wave / kPWW;
     const uint32_t M = p.M, K = p.K;
-
-    uint32_t bm = blockIdx.x, bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gridDim.y;
-        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
-        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
-        bm = first + r % gm;
-        bn = r / gm;
-    }
     const uint32_t m0 = bm * kPBM, n0 = bn * kPBN, nabs = p.c0 + n0;
     const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
     // the stacked gate_up's seam: a block's 128 rows lie on one side (N % 256), and read that side's activation
@@ -335,6 +340,12 @@ __device__ __forceinline__ void exl3_8a8_body(const Tile& p) {
         }
         lds_barrier();   // the exchange is rewritten for the next j
     }
+}
+
+__device__ __forceinline__ void exl3_8a8_body(const Tile& p) {
+    uint32_t bm, bn;
+    raster(bm, bn);
+    exl3_8a8_body_at(p, bm, bn);
 }
 
 }  // namespace exl3i_8a8
