@@ -479,6 +479,16 @@ void r4d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long slot_stride16, long inp, long out, long n_elem, long dtype,
                                 long rank, long stream, long nblocks, long nthreads, long drain,
                                 long acq, long pub, long gate, long gate_ctr, long chain);
+// The same with a shard table from `shard_weights` (four weights, r4d_ar_shards.h; null: even). A
+// rank weighted 0 owns no shard: it receives each message once (the reduced shards) instead of 1.5
+// times, and the ranks that own the shards receive more. Same bits under every table.
+void r4d_ar_twoshot_4rank_exact_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                  long peer_flags0, long peer_flags1, long peer_flags2,
+                                  long my_scratch, long my_flags, long seq_ctrs,
+                                  long slot_stride16, long inp, long out, long n_elem, long dtype,
+                                  long rank, long stream, long nblocks, long nthreads, long drain,
+                                  long acq, long pub, long gate, long gate_ctr, long chain,
+                                  const int* shard_weights);
 // The four-rank exact two-shot with both pushes coded losslessly at ~12.2 bits a bf16 value (the
 // same bytes out; r4d_ar_twoshot_Nrank_exact.hip). r4d_ar_twoshot_coded_ok says whether a message
 // and slot fit the coded form: bf16, shards of whole 256-value waves, two coded regions a slot.
