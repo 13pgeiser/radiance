@@ -8,6 +8,10 @@
  * for the A8 path), the same stored weight. act a4g64 / a4g128 (row exl3i_gemm_nt_a4, codebook mul1i4 only): the
  * same with the A4 path (actq4, then per chunk wdec4 and the iu4 GEMM) at the same threshold.
  *
+ * R16 (exl3i_encoding.h version 3): a weight whose rows are stored in R16 order (the head) gets the record dtype
+ * EXL3I_DT_TILES_R16 from the layout hook; the f16 row's launch then writes output s at row exl3i_r16_row(s, N)
+ * (Exl3iGemm.r16, the epilogue's store). The A8 / A4 rows refuse it.
+ *
  * THE STORED RECORD. The container's record plane (include/exl3i_encoding.h) is a table of 16-row groups, each its
  * cols/16 tiles in k order: tile (tk, tn) at word (tn kt + tk) W, W = m / 2 (row-sliceable). The kernel reads
  * exl3r4d's order, k-major: tile (tk, tn) at (tk nt + tn) W. The relayout moves whole tiles (W words each), nothing
@@ -66,8 +70,9 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
     if (yw != g->N || xw < g->K) return RAD_E_SHAPE;
     if (!rad_ptr_aligned((*x)->data, 8) || ((*x)->stride[0] * 2) % 8) return RAD_E_ALIGN;
     if (!rad_ptr_aligned((*y)->data, 16) || rad_dtype_bytes((*y)->dtype, (*y)->stride[0]) % 16) return RAD_E_ALIGN;
-    /* the record, as the layout hook stored it */
-    if ((*tr)->dtype != EXL3I_DT_TILES || (*tr)->rank != 2 || (*tr)->shape[0] != g->N / 16 ||
+    /* the record, as the layout hook stored it (EXL3I_DT_TILES_R16: rows in R16 order, the f16 row only) */
+    if ((*tr)->dtype == EXL3I_DT_TILES_R16 && (g->act.kind != EXL3_ACT_F16 || *ts1 || g->N % 128)) return RAD_E_UNSUPPORTED;
+    if (((*tr)->dtype != EXL3I_DT_TILES && (*tr)->dtype != EXL3I_DT_TILES_R16) || (*tr)->rank != 2 || (*tr)->shape[0] != g->N / 16 ||
         (*tr)->shape[1] != exl3i_row_words(g->K, g->m))
         return RAD_E_SHAPE;
     if (!rad_ptr_aligned((*tr)->data, 256)) return RAD_E_ALIGN;
@@ -156,6 +161,7 @@ static int fill(const RadArgs* a, Exl3iGemm* q, int* cb) {
     d->nslot = 1;
     q->m = g.m;
     q->cb = g.cb;
+    q->r16 = tr->dtype == EXL3I_DT_TILES_R16;
     *cb = g.cb;
     return RAD_OK;
 }
@@ -337,12 +343,13 @@ void exl3i_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int 
 
 /* Operand -> its plane, checked against the encoding and the geometry: *q the operand, rows / cols / m the weight's. */
 static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
-                 const RadTensor* planes, int n_planes, int64_t* rows, int64_t* cols, int* m) {
+                 const RadTensor* planes, int n_planes, int64_t* rows, int64_t* cols, int* m, int* r16) {
     static const char* const role[EXL3I_N_OPD] = { 0, "record", "suh", "svh", "suh.1", 0 };
     if (operand < 0 || operand >= EXL3I_N_OPD || !role[operand]) return RAD_E_UNSUPPORTED;
-    int em, ecb, stacked;
+    int em, ecb, stacked, o16;
     int64_t er, ec;
-    if (exl3i_encoding_read(enc, &em, &ecb, &stacked, &er, &ec) != RAD_OK) return RAD_E_DTYPE;
+    if (exl3i_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
+    if (r16) *r16 = o16;
     Exl3iGeom g;
     if (exl3i_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
     if (g.m != em || g.cb != ecb) return RAD_E_DTYPE;
@@ -369,8 +376,8 @@ static int64_t record_bytes(int64_t rows, int64_t cols, int m) { return rows / 1
 int exl3i_nt_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                     const RadTensor* planes, int n_planes, RadLayout* out) {
     int64_t rows, cols;
-    int m;
-    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m);
+    int m, r16;
+    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m, &r16);
     if (rc != RAD_OK) return rc;
     if (!out) return RAD_E_INVAL;
     memset(out, 0, sizeof *out);
@@ -384,8 +391,8 @@ int exl3i_nt_layout(const RadParam* p, int n_p, int operand, const RadEncoding* 
         out->bytes = planes[0].shape[0] * planes[0].shape[1] * 2;
         return RAD_OK;
     }
-    out->tag = "exl3i.tiles.kmajor";
-    out->dtype = EXL3I_DT_TILES;
+    out->tag = r16 ? "exl3i.tiles.kmajor.r16" : "exl3i.tiles.kmajor";
+    out->dtype = r16 ? EXL3I_DT_TILES_R16 : EXL3I_DT_TILES;
     out->bytes = record_bytes(rows, cols, m);
     return RAD_OK;
 }
@@ -394,7 +401,7 @@ int exl3i_nt_relayout(const RadParam* p, int n_p, int operand, const RadEncoding
                       const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
     int64_t rows, cols;
     int m;
-    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m);
+    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m, 0);
     if (rc != RAD_OK) return rc;
     if (operand != EXL3I_OPD_RECORD) {
         const int64_t b = planes[0].shape[0] * planes[0].shape[1] * 2;
@@ -411,7 +418,7 @@ int exl3i_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncodi
                         const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes) {
     int64_t rows, cols;
     int m;
-    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m);
+    const int rc = check(operand, p, n_p, enc, sel, planes, n_planes, &rows, &cols, &m, 0);
     if (rc != RAD_OK) return rc;
     if (operand != EXL3I_OPD_RECORD) {
         const int64_t b = planes[0].shape[0] * planes[0].shape[1] * 2;

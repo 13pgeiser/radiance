@@ -565,11 +565,14 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // both come from ONE pass over the 8 staged tiles -- E = the even tiles' signed sum, O = the odd tiles', out(2c) =
 // E + O, out(2c + 1) = E - O: 16 LDS loads and 64 FMAs + 16 adds a lane instead of had_tiles twice (32 and 128).
 // The sum is paired (E, O) instead of sequential over all 8: bits move inside the tolerance (a numerics decision).
+// yr16 (exl3i, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
+// ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (exl3i_encoding.h); svh stays
+// indexed by s. 0 (every exl3r4d caller): n0.
 template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false>
 static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
-                                                      const v8h (*svp)[MATS] = nullptr) {
+                                                      const v8h (*svp)[MATS] = nullptr, int yr16 = 0) {
   constexpr int WV = 8 * MATS / NPW;
   constexpr float RS = 0.08838834764831845f;  // 1 / sqrt(128)
   constexpr int OPW = epi_opw<NPW, MATS>();
@@ -710,11 +713,12 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
         } else {
           load_h8(w.svh + n0, sv);
         }
+        const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
         if (p.y_dt == 2) {  // gemm_exl3_nt's f16 y
           union { _Float16 hv[8]; v4u u; } oh;
 #pragma unroll
           for (int e = 0; e < 8; e++) oh.hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
-          *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + n0) = oh.u;
+          *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = oh.u;
         } else if (p.y_dt == 1) {  // gemm_exl3_nt's f32 y (the logits): the same values, unrounded
           v4f o0, o1;
 #pragma unroll
@@ -722,7 +726,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
             o0[e] = live ? (r[e] * RS) * sv[e] : 0.f;
             o1[e] = live ? (r[4 + e] * RS) * sv[4 + e] : 0.f;
           }
-          float* yf = (float*)p.y + (size_t)row * p.y_pitch + n0;
+          float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
           *(v4f*)yf = o0;
           *(v4f*)(yf + 4) = o1;
         } else {
@@ -732,7 +736,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
             out[q] = live ? (unsigned)f32_to_bf16((r[2 * q] * RS) * sv[2 * q]) |
                                 ((unsigned)f32_to_bf16((r[2 * q + 1] * RS) * sv[2 * q + 1]) << 16)
                           : 0u;
-          st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
+          st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
         }
       }
     }

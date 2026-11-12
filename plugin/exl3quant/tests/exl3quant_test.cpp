@@ -642,6 +642,89 @@ void test_exl3i_i4() {
     }
 }
 
+/* ------------------------------------------------------------------ exl3i, rows=r16 (the head in R16 order, #155) */
+
+std::string DIRR, DIRR_BAD;   /* ourq head levels stamped with head_perm: the R16 file / an identity file */
+
+void put_npy_i64(const std::string& path, const std::vector<int64_t>& v) {
+    std::string d = "{'descr': '<i8', 'fortran_order': False, 'shape': (" + std::to_string(v.size()) + ",), }";
+    while ((10 + d.size() + 1) % 64) d += ' ';
+    d += '\n';
+    std::string f = std::string("\x93NUMPY\x01\x00", 8);
+    f += (char)(d.size() & 0xFF); f += (char)(d.size() >> 8);
+    f += d;
+    f.append(reinterpret_cast<const char*>(v.data()), v.size() * 8);
+    FILE* o = std::fopen(path.c_str(), "wb");
+    if (!o) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); exit(2); }
+    std::fwrite(f.data(), 1, f.size(), o);
+    std::fclose(o);
+}
+
+/* a head level: lm_head [256, 128] at K4, stamp.json args.head_perm = dir/R16.npy, written as `perm` */
+std::vector<char> TRH;
+void build_level_head(std::string* dir, const std::vector<int64_t>& perm, bool npy) {
+    st_all.clear(); st_off = 0;
+    *dir = std::tmpnam(nullptr);
+    std::string save = DIR; DIR = *dir;
+    if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
+    put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
+    put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"i8\", \"head_perm\": \"" + *dir + "/R16.npy\"}}]");
+    if (npy) put_npy_i64(*dir + "/R16.npy", perm);
+    TRH = proj_i("lm_head", 128, 256, 64, "mul1", 21);
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    put("model.safetensors", body.data(), body.size());
+    DIR = save;
+}
+
+void test_exl3i_r16() {
+    const int64_t N = 256, K = 128;
+    std::vector<int64_t> r16(N), ident(N);
+    for (int64_t s = 0; s < N; ++s) { r16[s] = exl3i_r16_row(s, N); ident[s] = s; }
+    build_level_head(&DIRR_BAD, ident, true);
+    build_level_head(&DIRR, r16, true);   /* last: TRH is this level's trellis */
+    Opts o = base(DIRR), nat = base(DIRR), bad = base(DIRR_BAD), plain = base(DIRI), junk = base(DIRR);
+    o.s("codebook", "mul1i8").s("rows", "r16");
+    nat.s("codebook", "mul1i8");
+    bad.s("codebook", "mul1i8").s("rows", "r16");
+    plain.s("codebook", "mul1i8").s("rows", "r16");
+    junk.s("codebook", "mul1i8").s("rows", "r8");
+    RadEncoding e;
+    int r = -1, m = 0;
+    check(enc_i("output.weight", N, K, o, &e) == RAD_OK && exl3i_encoding_read_r16(&e, &m, 0, 0, 0, 0, &r) == RAD_OK && r == 1 &&
+          m == 64 && !std::strcmp(e.transform, "mul1i8/h128/k4/r16"), "exl3i r16: the head encodes as mul1i8/h128/k4/r16");
+    check(enc_i("output.weight", N, K, nat, &e) == RAD_E_DTYPE, "exl3i r16: a head_perm level without rows=r16 is refused");
+    check(enc_i("output.weight", N, K, bad, &e) == RAD_E_DTYPE, "exl3i r16: a head_perm file that is not R16 is refused");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i r16: rows=r16 without a head_perm is refused");
+    check(enc_i("output.weight", N, K, junk, &e) == RAD_E_INVAL, "exl3i r16: rows=r8 is E_INVAL");
+    /* the import: the record in stored (R16) order, unchanged; the decode hook answers vocabulary rows */
+    check(enc_i("output.weight", N, K, o, &e) == RAD_OK, "exl3i r16: encodes (2)");
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "output.weight", N, K, o, &pl) == RAD_OK, "exl3i r16: imports");
+    Exl3iView v{};
+    v.rows = N; v.cols = K; v.m = 64; v.cb = EXL3I_CB_MUL1I8;
+    v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+    v.suh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SUH].data());
+    v.svh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SVH].data());
+    std::vector<float> stored((size_t)N * K), logical((size_t)N * K), part((size_t)40 * K);
+    check(exl3i_decode_rows(&v, 0, N, stored.data()) == 0, "exl3i r16: the stored rows decode");
+    std::vector<const void*> cp;
+    for (auto& p : pl) cp.push_back(p.data());
+    RadQuantWeight w = weight("output.weight", N, K);
+    check(QI->decode(&e, &w, cp.data(), 0, N, logical.data()) == RAD_OK, "exl3i r16: the decode hook decodes");
+    bool ok = true;
+    for (int64_t s = 0; s < N; ++s) ok = ok && !std::memcmp(&logical[(size_t)exl3i_r16_row(s, N) * K], &stored[(size_t)s * K], K * 4);
+    check(ok, "exl3i r16: decode hook row exl3i_r16_row(s) = stored row s, every s");
+    check(QI->decode(&e, &w, cp.data(), 100, 40, part.data()) == RAD_OK &&
+          !std::memcmp(part.data(), &logical[(size_t)100 * K], part.size() * 4), "exl3i r16: a row range of the decode hook");
+    for (const std::string* d : {&DIRR, &DIRR_BAD}) std::remove((*d + "/R16.npy").c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -669,8 +752,9 @@ int main(int argc, char** argv) {
     test_quantize_partial();
     test_exl3i();
     test_exl3i_i4();
+    test_exl3i_r16();
 
-    for (const std::string* d : {&DIR, &DIRI, &DIRI4, &DIRI8C}) {
+    for (const std::string* d : {&DIR, &DIRI, &DIRI4, &DIRI8C, &DIRR, &DIRR_BAD}) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());

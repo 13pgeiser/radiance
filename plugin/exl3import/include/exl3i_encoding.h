@@ -24,6 +24,12 @@
  *   plane 3    svh     f16 TILED [1 x 0]      output scales
  *   plane 4    suh.1   f16 TILED [0 x 1]      STACKED gate_up only: the up half's input scales
  *
+ * Row order (version 3): a transform ending "/r16" ("mul1i8/h128/k4/r16") says the weight's rows are stored in R16
+ * order (#155, the output head): stored row s holds vocabulary row ((s >> 4) & 7) N / 8 + (s >> 7) 16 + (s & 15), i.e.
+ * each 128-row Hadamard block takes one 16-row run from each eighth of the rows (rows a multiple of 128, not stacked).
+ * The codes were searched in that basis, so the order stays; the kernel writes output s at that row. A reader older
+ * than version 3 refuses the transform (rather than serve the rows permuted).
+ *
  * The step pattern is not stored: rate m / 16 has one, the even spread exl3i_mask(m % 16) (exllamav3's frac_mask),
  * and a rate below 1 reads its 0-bit steps salted (exl3i_decode.h). The file is the format; a reader that does not
  * know a rate refuses the encoding.
@@ -43,7 +49,8 @@
 extern "C" {
 #endif
 
-#define EXL3I_ENCODING_VERSION 2   /* 2: codebook mul1i4 */
+#define EXL3I_ENCODING_VERSION 3   /* 2: codebook mul1i4; 3: the R16 row order (transform suffix /r16) */
+#define EXL3I_ROWS_R16_SUFFIX "/r16"
 #define EXL3I_SCHEME "exl3i"
 
 enum { EXL3I_PLANE_CODES = 0, EXL3I_PLANE_RECORD = 1, EXL3I_PLANE_SUH = 2, EXL3I_PLANE_SVH = 3,
@@ -70,20 +77,39 @@ static inline int exl3i_encoding_make(int m, int cb, int stacked, int64_t rows, 
     return RAD_OK;
 }
 
+/* R16 row order (version 3): output row s of the weight is row exl3i_r16_row(s, rows) of the natural order. */
+static inline int64_t exl3i_r16_row(int64_t s, int64_t rows) { return ((s >> 4) & 7) * (rows / 8) + (s >> 7) * 16 + (s & 15); }
+/* The same encoding with the R16 row order: RAD_OK, or RAD_E_INVAL when the rows are not a multiple of 128, the weight
+ * is stacked (suh.1) or the transform has no room. */
+static inline int exl3i_encoding_make_r16(int m, int cb, int stacked, int64_t rows, int64_t cols, RadEncoding* out) {
+    char t[RAD_ENC_STR];
+    const int rc = exl3i_encoding_make(m, cb, stacked, rows, cols, out);
+    if (rc != RAD_OK) return rc;
+    if (stacked || rows % 128) return RAD_E_INVAL;
+    if (strlen(out->transform) + strlen(EXL3I_ROWS_R16_SUFFIX) >= RAD_ENC_STR) return RAD_E_INVAL;
+    snprintf(t, sizeof t, "%s%s", out->transform, EXL3I_ROWS_R16_SUFFIX);
+    rad_enc_copy_str(out->transform, t);
+    return RAD_OK;
+}
 /* Read one back: RAD_E_UNSUPPORTED when the scheme is not exl3i (a decoder answers that and the core asks the next);
  * RAD_E_FORMAT when it says exl3i but is not exactly what exl3i_encoding_make writes for some rate, codebook,
  * stacking and shape; RAD_OK with the fields filled (any pointer may be null). */
-static inline int exl3i_encoding_read(const RadEncoding* e, int* m, int* cb, int* stacked, int64_t* rows,
-                                      int64_t* cols) {
+static inline int exl3i_encoding_read_r16(const RadEncoding* e, int* m, int* cb, int* stacked, int64_t* rows,
+                                          int64_t* cols, int* r16) {
     RadEncoding want;
     char buf[RAD_ENC_STR];
     char* k;
-    int mm, c, s;
+    int mm, c, s, o;
     int64_t r, cl;
+    size_t n;
+    const size_t ns = strlen(EXL3I_ROWS_R16_SUFFIX);
     if (!e || !rad_enc_is(e, EXL3I_SCHEME)) return RAD_E_UNSUPPORTED;
     if (e->n_planes < 4 || e->n_planes > 5) return RAD_E_FORMAT;
     memcpy(buf, e->transform, RAD_ENC_STR);
     buf[RAD_ENC_STR - 1] = 0;
+    n = strlen(buf);
+    o = n > ns && !strcmp(buf + n - ns, EXL3I_ROWS_R16_SUFFIX);
+    if (o) buf[n - ns] = 0;
     k = strstr(buf, "/h128/k");
     if (!k) return RAD_E_FORMAT;
     *k = 0;
@@ -92,14 +118,21 @@ static inline int exl3i_encoding_read(const RadEncoding* e, int* m, int* cb, int
     s = e->n_planes == 5;
     cl = e->plane[EXL3I_PLANE_CODES].block[1];
     r = e->plane[EXL3I_PLANE_RECORD].extent[0] * 16;
-    if (c < 0 || mm < 0 || exl3i_encoding_make(mm, c, s, r, cl, &want) != RAD_OK || !rad_enc_equal(e, &want))
+    if (c < 0 || mm < 0 || (o ? exl3i_encoding_make_r16(mm, c, s, r, cl, &want) : exl3i_encoding_make(mm, c, s, r, cl, &want)) != RAD_OK ||
+        !rad_enc_equal(e, &want))
         return RAD_E_FORMAT;
     if (m) *m = mm;
     if (cb) *cb = c;
     if (stacked) *stacked = s;
     if (rows) *rows = r;
     if (cols) *cols = cl;
+    if (r16) *r16 = o;
     return RAD_OK;
+}
+/* exl3i_encoding_read_r16 without the row order (an R16 weight reads too; ask exl3i_encoding_read_r16 for it). */
+static inline int exl3i_encoding_read(const RadEncoding* e, int* m, int* cb, int* stacked, int64_t* rows,
+                                      int64_t* cols) {
+    return exl3i_encoding_read_r16(e, m, cb, stacked, rows, cols, 0);
 }
 
 #ifdef __cplusplus

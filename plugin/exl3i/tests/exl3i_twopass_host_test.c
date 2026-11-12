@@ -708,6 +708,28 @@ static void test_refusals(void) {
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i2 refused");
         rad_enc_copy_str(e.transform, "mul1i8/h128/k2.25");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: a rate that disagrees with the record's width refused");
+        {   /* version 3: the R16 row order */
+            int r16 = -1, mm = 0;
+            check(exl3i_encoding_make_r16(64, EXL3I_CB_MUL1I8, 0, 248320, 5120, &e) == RAD_OK &&
+                  !strcmp(e.transform, "mul1i8/h128/k4/r16"), "H: an R16 encoding is made (transform .../r16)");
+            check(exl3i_encoding_read_r16(&e, &mm, 0, 0, 0, 0, &r16) == RAD_OK && r16 == 1 && mm == 64, "H: an R16 encoding reads, r16 1");
+            check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_OK, "H: exl3i_encoding_read takes an R16 encoding too");
+            check(exl3i_encoding_make_r16(64, EXL3I_CB_MUL1I8, 0, 248320 - 16, 5120, &e) == RAD_E_INVAL, "H: R16 with rows not in 128s refused");
+            check(exl3i_encoding_make_r16(64, EXL3I_CB_MUL1I8, 1, 34816, 5120, &e) == RAD_E_INVAL, "H: R16 stacked refused");
+            check(exl3i_encoding_make_r16(38, EXL3I_CB_MUL1I8, 0, 256, 256, &e) == RAD_OK && exl3i_encoding_read_r16(&e, 0, 0, 0, 0, 0, &r16) == RAD_OK &&
+                  r16 == 1, "H: R16 at K2.375 (the longest transform) fits");
+            exl3i_encoding_make(64, EXL3I_CB_MUL1I8, 0, 256, 256, &e);
+            check(exl3i_encoding_read_r16(&e, 0, 0, 0, 0, 0, &r16) == RAD_OK && r16 == 0, "H: a natural encoding reads r16 0");
+            strcpy(e.transform, "mul1i8/h128/k4/r8");
+            check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: an unknown row order refused");
+            {   /* the closed form is a permutation of 0 .. N - 1 */
+                static unsigned char seen[248320];
+                int okp = 1;
+                memset(seen, 0, sizeof seen);
+                for (int64_t s = 0; s < 248320; ++s) { const int64_t v = exl3i_r16_row(s, 248320); if (v < 0 || v >= 248320 || seen[v]++) okp = 0; }
+                check(okp && exl3i_r16_row(16, 248320) == 31040 && exl3i_r16_row(128, 248320) == 16, "H: exl3i_r16_row is a permutation (16 -> 31040, 128 -> 16)");
+            }
+        }
     }
     printf("H refusals: %d checks\n", CHECKS - n0);
 }

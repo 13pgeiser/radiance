@@ -115,7 +115,7 @@
 template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false>
 static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
                                                int m, int ksn = 1, float* kpart = nullptr,
-                                               unsigned* kctr = nullptr) {
+                                               unsigned* kctr = nullptr, int r16 = 0) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
   constexpr int PF = MT == 1 && !PREP ? EXL3I_DEC_PF : EXL3R4D_NT_PF;
@@ -440,7 +440,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
     epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
-                                                        in_run[t], true, lds + rg * 4096, svp);   // 16 KB a group
+                                                        in_run[t], true, lds + rg * 4096, svp, r16);   // 16 KB a group
   }
 }
 
@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_
   const int rc = (int)blockIdx.y * EXL3_BLOCK * MT * RG;
   if (rc < p.T)
     nt_pass<R, NPW, MT, PREP, RG, KS, DOT>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
-                                      q.part, q.kctr);
+                                      q.part, q.kctr, q.r16);
 }
 
 // The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
@@ -530,7 +530,8 @@ __global__ void __launch_bounds__(256) exl3i_wdec_kernel(Exl3iGemm q) {
 }
 
 template <int CB>   // as exl3i_nt_prep_kernel: one instance a translation unit
-__global__ void __launch_bounds__(256) exl3i_gemm_t2_kernel(Exl3r4dGemm p) {
+__global__ void __launch_bounds__(256) exl3i_gemm_t2_kernel(Exl3iGemm q) {
+  const Exl3r4dGemm& p = q.g;
   extern __shared__ float lds[];
   const Planes w = planes_of(p, 0);
   constexpr int MT = T2_MT, NPW = T2_NPW, WN = T2_WN, KC = T2_KC, BM = T2_BM, BN = T2_BN, NTH = 256;
@@ -616,7 +617,7 @@ __global__ void __launch_bounds__(256) exl3i_gemm_t2_kernel(Exl3r4dGemm p) {
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
     epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
-                                                lds + (wm * 2 + wn / 2) * 4096);
+                                                lds + (wm * 2 + wn / 2) * 4096, nullptr, q.r16);
   }
 }
 template <class R>
@@ -728,7 +729,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
       if (hipLaunchKernel(df, dim3((unsigned)((tiles + 7) / 8)), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
       const unsigned grid = (unsigned)(((a->T + T2_BM - 1) / T2_BM) * (ncols / T2_BN));
-      if (hipLaunchKernel((const void*)exl3i_gemm_t2_kernel<R::CBV>, dim3(grid), dim3(256), args, (size_t)65536,
+      if (hipLaunchKernel((const void*)exl3i_gemm_t2_kernel<R::CBV>, dim3(grid), dim3(256), qargs, (size_t)65536,
                           (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
     }

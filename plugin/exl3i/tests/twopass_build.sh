@@ -72,9 +72,9 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   $LINK -shared -fPIC "$OUT"/exl3i_nt_cb0.o "$OUT"/exl3i_nt_cb1.o "$OUT"/exl3i_nt_cb2.o "$OUT"/exl3i_a8_prep.o \
       "$OUT"/exl3i_a8_gemm.o "$OUT"/exl3i_a4_prep.o "$OUT"/exl3i_a4_gemm.o \
       "$OUT"/nt.o "$OUT"/rows.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -lm -o "$OUT/exl3i.so"
-  step "device: exl3i_gpu_test, test_twopass, test_a4, test_ks, bench_twopass"
+  step "device: exl3i_gpu_test, test_twopass, test_a4, test_ks, test_r16, bench_twopass"
   pids=()
-  for f in exl3i_gpu_test test_twopass test_a4 test_ks bench_twopass; do
+  for f in exl3i_gpu_test test_twopass test_a4 test_ks test_r16 bench_twopass; do
     $CXX $HIPFLAGS $I -c "$HERE/tests/$f.hip" -o "$OUT/t_$f.o" > "$OUT/t_$f.log" 2>&1 & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || { grep -hE 'error' "$OUT"/t_*.log | head -20; exit 1; }; done
@@ -85,6 +85,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   $LINK "$OUT"/t_test_a4.o "$OUT"/tp_ref.o "$OUT"/a4_ref.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS \
       -ldl -lm -o "$OUT/test_a4"
   $LINK "$OUT"/t_test_ks.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm -o "$OUT/test_ks"
+  $LINK "$OUT"/t_test_r16.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm -o "$OUT/test_r16"
   $LINK "$OUT"/t_bench_twopass.o "$OUT"/exl3i_a8_prep.o "$OUT"/exl3i_a8_gemm.o "$OUT"/exl3i_a4_prep.o "$OUT"/exl3i_a4_gemm.o \
       "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm -o "$OUT/bench_twopass"
   step "device: gfx1201 code in every device object"
