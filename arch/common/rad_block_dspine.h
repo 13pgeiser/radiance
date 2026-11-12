@@ -937,8 +937,9 @@ inline void Dspine::step(RadCtx* c, const RadBatch* batch) const {
                 RAD_W(w_gbias), brows(w.tokens, batch->n_seq));
     if (op_couple)
         RAD_ISSUE_N(c, op_couple, batch->n_seq, brows(w.cand, S), brows(w.unary, S),
-                    brows(w.sel_q, S), brows(w.sel_r, S), praw(batch->token_ids, RAD_I32, T),
+                    brows(w.sel_q, S), brows(w.sel_r, S),
                     RAD_W(w_tg), RAD_W(w_tsv), RAD_W(w_gbias),
+                    praw(batch->token_ids, RAD_I32, T),
                     praw(batch->seq_ids, RAD_I32, batch->n_seq),
                     brows(w.couple_draws, batch->n_seq), brows(w.tokens, batch->n_seq),
                     RAD_B(w.couple_state));

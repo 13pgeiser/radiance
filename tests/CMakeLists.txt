@@ -323,20 +323,16 @@ if(TARGET spechub)
     target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
   endif()
   add_dependencies(spechub_wiring_test spechub)
-  # The coupled DSpine test also dlopens the plugin: its last case asks the plugin's own operand
-  # description hook whether the slots it describes are the ones its argument parser reads.
-  target_link_libraries(spechub_dspine_couple_test PRIVATE ${CMAKE_DL_LIBS})
-  target_compile_definitions(spechub_dspine_couple_test PRIVATE
-    RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
-  add_dependencies(spechub_dspine_couple_test spechub)
   # sample_test's coupling case declares a Sampler with draft_coupling set and needs the verify
   # op the spechub plugin carries (its host row); it skips when the library is absent.
   add_dependencies(sample_test spechub)
-  # spechub_dspine_couple_test's last case dlopens the plugin and asks the row's opd_shape hook for
-  # every operand description, so the plugin has to be built before it runs.
+  # spechub_dspine_couple_test's last two cases dlopen the plugin: one asks the row's opd_shape hook
+  # for every operand description, one reads the plugin's operand table and the block's issue site
+  # out of this tree's sources and requires them to agree. The plugin has to be built before it runs.
   target_link_libraries(spechub_dspine_couple_test PRIVATE ${CMAKE_DL_LIBS})
   target_compile_definitions(spechub_dspine_couple_test PRIVATE
-    RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
+    RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so"
+    RAD_SRC_DIR="${CMAKE_SOURCE_DIR}")
   add_dependencies(spechub_dspine_couple_test spechub)
 endif()
 

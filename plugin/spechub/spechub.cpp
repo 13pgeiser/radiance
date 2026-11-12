@@ -65,9 +65,11 @@ const RadOperandSpec kDflashOperands[] = {
 
 /* The order is the ARCHITECTURE'S declare order, not the order the maths reads them in:
  * arch/common/rad_block_dspine.h passes the three bridge tables with RAD_WEIGHTS right after the
- * two gathered planes it reads, so the tables land at t[5..7] and the anchor joins the plain
- * operands after them. A row that lists them any other way reads the anchor as if it were a table
- * and refuses the op. */
+ * two gathered planes it reads, so they land at t[4..6] and the anchor (the step's token_ids plane)
+ * joins the plain operands after them at t[7]. Both ends of this contract are CHECKED, not trusted:
+ * spechub_dspine_couple_test's last case reads this table and the block's `RAD_ISSUE_N` site out of
+ * the sources and requires them to agree, because listing them any other way reads the anchor as if
+ * it were a table and the op refuses — on a card, after a full image build. */
 const RadOperandSpec kDspineOperands[] = {
     { "cand",    RAD_OPD_IN,     0 },
     { "unary",   RAD_OPD_IN,     0 },

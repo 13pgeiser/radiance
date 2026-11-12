@@ -35,7 +35,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -512,6 +515,129 @@ TEST(the_dspine_couple_row_describes_the_operands_its_parser_reads) {
 
 
 
+/* 6. THE BLOCK'S ISSUE SITE AND THE PLUGIN'S ROW AGREE ON THE SLOTS.
+ *
+ * Three of the four failures this op has had were the two ends of the operand contract disagreeing:
+ * the row's table once listed `anchor` where the declare passes `tg`, the row once took the f32
+ * `dspine.gate_bias` as bf16, and the block's `RAD_ISSUE_N` passed the anchor ahead of the three
+ * tables while the table (rightly) put them first. Every one of them surfaced the same way, on a
+ * card, after a 45 minute image build:
+ *   E kernel spechub_dspine_couple_propose ... refused op 'dspine_couple_propose' at M=1 [band
+ *     M<=8] geometry {steps=7 top_k=16 rank=512 n_vocab=248320 anchor_stride=8 max_rounds=7
+ *     q_temp=1 M=8}: shape this kernel does not serve
+ * because `opd_shape` runs only in the oracle and the buffer planner says nothing at startup. The
+ * operand COUNT is audited by tests/op_operand_audit.py; nothing checked the ORDER, and the order is
+ * the only thing that decides which plane a slot reads. So both files are read here as text and
+ * compared. RAD_SRC_DIR names this checkout, so the check runs from any build directory. */
+namespace {
+
+std::string slurp(const char* path) {
+    std::ifstream f(path);
+    if (!f) return "";
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+/* The `{ "name", RAD_OPD_* , n }` entries of one `const RadOperandSpec NAME[] = { ... };`. */
+std::vector<std::string> table_operands(const std::string& src, const std::string& name) {
+    std::vector<std::string> out;
+    const std::string head = "RadOperandSpec " + name + "[] = {";
+    const size_t b = src.find(head);
+    if (b == std::string::npos) return out;
+    const size_t e = src.find("};", b);
+    if (e == std::string::npos) return out;
+    size_t p = b + head.size();
+    while (true) {
+        const size_t q = src.find('{', p);
+        if (q == std::string::npos || q > e) break;
+        const size_t o = src.find('"', q + 1);
+        const size_t c = src.find('"', o + 1);
+        if (o == std::string::npos || c == std::string::npos || o > e) break;
+        out.push_back(src.substr(o + 1, c - o - 1));
+        p = q + 1;
+    }
+    return out;
+}
+
+/* Top-level arguments of `RAD_ISSUE_N(c, op, COUNT, ...)`, as the macro sees them: it is a function
+ * call, so splitting on top-level commas is exactly the operand order. */
+std::vector<std::string> issue_args(const std::string& src, const std::string& op_var) {
+    std::vector<std::string> out;
+    const size_t h = src.find("RAD_ISSUE_N(c, " + op_var + ", ");
+    if (h == std::string::npos) return out;
+    size_t i = src.find('(', h);
+    if (i == std::string::npos) return out;
+    int depth = 0;
+    std::string cur;
+    for (; i < src.size(); ++i) {
+        const char ch = src[i];
+        if (ch == '(' || ch == '{') ++depth;
+        if (ch == ')' || ch == '}') {
+            if (--depth == 0) {
+                out.push_back(cur);
+                break;
+            }
+        }
+        if (ch == ',' && depth == 1) {
+            out.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        if (depth >= 1) cur += ch;
+    }
+    return out;   /* [0] = c, [1] = the op, [2] = the row count, then the operands */
+}
+
+std::string trim(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \n\t\r");
+    const size_t b = s.find_last_not_of(" \n\t\r");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+/* The wire's buffer in each argument, mapped back to the row's operand name. `sel_q`/`sel_r` are
+ * the bridge's packed and RMS planes under their gather names, and `w_gbias` is the bias. */
+std::string operand_of(const std::string& arg) {
+    static const struct {
+        const char* needle;
+        const char* name;
+    } kMap[] = {
+        {"w.cand", "cand"},       {"w.unary", "unary"}, {"w.sel_q", "pack"},
+        {"w.sel_r", "rms"},       {"w_tg", "tg"},       {"w_tsv", "tsv"},
+        {"w_gbias", "bias"},      {"token_ids", "anchor"},
+        {"w.seq_ids", "seq_ids"}, {"seq_ids", "seq_ids"},
+        {"couple_draws", "draw"}, {"w.tokens", "tokens"},
+        {"couple_state", "state"},
+    };
+    for (const auto& m : kMap) {
+        if (arg.find(m.needle) != std::string::npos) return m.name;
+    }
+    return "?";
+}
+
+}  // namespace
+
+TEST(the_dspine_coupled_issue_matches_its_row) {
+    const std::string plugin = slurp(RAD_SRC_DIR "/plugin/spechub/spechub.cpp");
+    const std::string block = slurp(RAD_SRC_DIR "/arch/common/rad_block_dspine.h");
+    REQUIRE(!plugin.empty());
+    REQUIRE(!block.empty());
+    const std::vector<std::string> row = table_operands(plugin, "kDspineOperands");
+    std::vector<std::string> issue;
+    for (const auto& a : issue_args(block, "op_couple")) issue.push_back(operand_of(a));
+    REQUIRE(row.size() == 12u);
+    /* Drop `c`, the op handle and the row count; the rest are the operands, in slot order. */
+    REQUIRE(issue.size() == row.size() + 3u);
+    issue.erase(issue.begin(), issue.begin() + 3);
+    for (size_t i = 0; i < row.size(); ++i) {
+        if (issue[i] != row[i]) {
+            std::fprintf(stderr,
+                         "slot %zu: the row reads `%s`, the block passes `%s`\n", i, row[i].c_str(),
+                         issue[i].c_str());
+        }
+        CHECK(issue[i] == row[i]);
+    }
+}
 
 
 RAD_TEST_MAIN()
