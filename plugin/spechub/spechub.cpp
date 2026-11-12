@@ -63,15 +63,20 @@ const RadOperandSpec kDflashOperands[] = {
     { "state",   RAD_OPD_INOUT,  0 },
 };
 
+/* The order is the ARCHITECTURE'S declare order, not the order the maths reads them in:
+ * arch/common/rad_block_dspine.h passes the three bridge tables with RAD_WEIGHTS right after the
+ * two gathered planes it reads, so the tables land at t[5..7] and the anchor joins the plain
+ * operands after them. A row that lists them any other way reads the anchor as if it were a table
+ * and refuses the op. */
 const RadOperandSpec kDspineOperands[] = {
     { "cand",    RAD_OPD_IN,     0 },
     { "unary",   RAD_OPD_IN,     0 },
     { "pack",    RAD_OPD_IN,     0 },
     { "rms",     RAD_OPD_IN,     0 },
-    { "anchor",  RAD_OPD_IN,     0 },
     { "tg",      RAD_OPD_WEIGHT, 0 },
     { "tsv",     RAD_OPD_WEIGHT, 0 },
     { "bias",    RAD_OPD_WEIGHT, 0 },
+    { "anchor",  RAD_OPD_IN,     0 },
     { "seq_ids", RAD_OPD_IN,     0 },
     { "draw",    RAD_OPD_IN,     0 },
     { "tokens",  RAD_OPD_INOUT,  0 },
@@ -451,10 +456,14 @@ int rad_dspine_couple_shape(const RadParam* p, int n, int i, RadOpdDesc* out) {
     case 5: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = R; break;
     case 6: d.dtype = RAD_BF16; d.shape[0] = v; d.shape[1] = 2 * R; break;
     case 7: d.dtype = RAD_BF16; d.rank = 1; d.shape[0] = R; break;
+    /* The anchor is the step's token_ids plane: `block` a sequence with the anchor first, so it is
+     * read at s * anchor_stride and its ids are the target's, not this drafter's own table. */
     case 8: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
+            d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
+    case 9: d.dtype = RAD_I32; d.rank = 1; d.shape[0] = M;
             d.fill = RAD_FILL_INDEX; d.idx_max = M; break;
-    case 9: d.dtype = RAD_U32; d.shape[0] = M; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; break;
-    case 10: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = steps;
+    case 10: d.dtype = RAD_U32; d.shape[0] = M; d.shape[1] = RAD_MTP_COUPLE_DRAW_WORDS; break;
+    case 11: d.dtype = RAD_I32; d.shape[0] = M; d.shape[1] = steps;
             d.fill = RAD_FILL_INDEX; d.idx_max = v; break;
     default:
         d.dtype = RAD_U32;
@@ -474,7 +483,7 @@ int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
     int rc = dspine_geometry(a->p, a->n_p, false, &M, &steps, &K, &R, &v, &astr, &rounds);
     if (rc != RAD_OK) return rc;
     const RadTensor* t = a->t;
-    const int64_t live = t[10].rank == 2 ? t[10].shape[0] : 0;
+    const int64_t live = t[9].rank == 2 ? t[9].shape[0] : 0;
     if (live < 1 || live > M) return RAD_E_SHAPE;
     M = live;
     RadDspineCoupleCall c{};
@@ -489,9 +498,9 @@ int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
     /* Only the gate third is read, but the plane is the drafter's whole packed one. */
     if ((c.ld_pack  = plane2(t[2], RAD_BF16, rows, 3 * R)) < 0) return RAD_E_SHAPE;
     if (!dense_at_least(t[3], RAD_F32, rows)) return RAD_E_SHAPE;
-    if (!dense_at_least(t[4], RAD_I32, (M - 1) * astr + 1)) return RAD_E_SHAPE;
-    if (!dense_at_least(t[5], RAD_BF16, v * R) || !dense_at_least(t[6], RAD_BF16, v * 2 * R) ||
-        !dense_at_least(t[7], RAD_BF16, R)) return RAD_E_SHAPE;
+    if (!dense_at_least(t[4], RAD_BF16, v * R) || !dense_at_least(t[5], RAD_BF16, v * 2 * R) ||
+        !dense_at_least(t[6], RAD_BF16, R)) return RAD_E_SHAPE;
+    if (!dense_at_least(t[7], RAD_I32, (M - 1) * astr + 1)) return RAD_E_SHAPE;
     if (!dense_at_least(t[8], RAD_I32, M)) return RAD_E_SHAPE;
     if ((c.ld_draw = plane2(t[9], RAD_U32, M, RAD_MTP_COUPLE_DRAW_WORDS)) < 0) return RAD_E_SHAPE;
     if ((c.ld_tok  = plane2(t[10], RAD_I32, M, steps)) < 0) return RAD_E_SHAPE;
@@ -510,10 +519,10 @@ int rad_dspine_couple_args(const RadArgs* a, RadDspineCoupleCall* out) {
     c.unary = (const float*)t[1].data;
     c.pack = (const uint16_t*)t[2].data;
     c.rms = (const float*)t[3].data;
-    c.anchor = (const int32_t*)t[4].data;
-    c.tg = (const uint16_t*)t[5].data;
-    c.tsv = (const uint16_t*)t[6].data;
-    c.bias = (const uint16_t*)t[7].data;
+    c.tg = (const uint16_t*)t[4].data;
+    c.tsv = (const uint16_t*)t[5].data;
+    c.bias = (const uint16_t*)t[6].data;
+    c.anchor = (const int32_t*)t[7].data;
     c.card = (const int32_t*)t[8].data;
     c.draw = (const uint32_t*)t[9].data;
     c.tokens = (int32_t*)t[10].data;

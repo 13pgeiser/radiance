@@ -57,6 +57,47 @@ std::vector<std::string> reference_only_ops(const Plugin& p, const std::vector<i
 
 }  /* namespace */
 
+/* The schema's operand list is the SLOT ORDER the kernel is handed, and the architecture's declare
+ * call fixes that order. They agree only by hand, and a row that lists them differently reads one
+ * operand as another: the arg parser then refuses the op and the drafter's step dies with
+ * "shape this kernel does not serve" at the first request, which no CPU test can see. So the
+ * declared order is pinned here beside the declare call it mirrors (arch/common/rad_block_dspine.h
+ * passes the bridge's three tables with RAD_WEIGHTS, so they precede `anchor`). */
+TEST(spechub_wiring_the_coupled_rows_list_their_operands_in_the_declare_order) {
+    struct Fn {
+        void* h = nullptr;
+        int (*count)() = nullptr;
+        const RadOpSchema* (*at)(int) = nullptr;
+        ~Fn() { if (h) dlclose(h); }
+    } f;
+    f.h = dlopen(RAD_SPECHUB_LIB, RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(f.h != nullptr);
+    f.count = (int (*)())dlsym(f.h, "rad_kernel_schema_count");
+    f.at = (const RadOpSchema * (*)(int)) dlsym(f.h, "rad_kernel_schema_at");
+    REQUIRE(f.count != nullptr);
+    REQUIRE(f.at != nullptr);
+
+    const char* kDflash[] = {"cand",     "unary", "hp",    "anchor", "pred",   "succ",
+                             "seq_ids",  "draw",  "tokens", "state"};
+    const char* kDspine[] = {"cand",   "unary", "pack", "rms",  "tg",   "tsv", "bias",
+                             "anchor", "seq_ids", "draw", "tokens", "state"};
+    int seen = 0;
+    for (int i = 0; i < f.count(); ++i) {
+        const RadOpSchema* s = f.at(i);
+        REQUIRE(s != nullptr);
+        const bool d2 = std::string(s->op) == "dflash_couple_propose";
+        const bool dsp = std::string(s->op) == "dspine_couple_propose";
+        if (!d2 && !dsp) continue;
+        ++seen;
+        const char** want = d2 ? kDflash : kDspine;
+        const int n = d2 ? 10 : 12;
+        CHECK_EQ(s->n_operands, n);
+        for (int k = 0; k < n && k < s->n_operands; ++k)
+            CHECK(std::string(s->operands[k].name) == std::string(want[k]));
+    }
+    CHECK_EQ(seen, 2);
+}
+
 TEST(spechub_wiring_the_device_rows_are_production_and_the_oracle_rows_are_reference) {
     Plugin p;
     REQUIRE(p.open(RAD_SPECHUB_LIB));
