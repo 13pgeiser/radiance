@@ -6,8 +6,8 @@
 //      every lane's fragment of 128 random tiles, bit for bit against exl3i_decode_tile
 //   B  GEMM at every rate x codebook (mul1, mul1i8, mul1i4), [256, 256], M = 1 (the decode band) and M = 17 (MT tiles):
 //      y against x . W^T
-//      in double (W the oracle's decode); row 0 of both runs byte-identical (MT 1 and MT 4 forms; mul1i8 within 1/1024
-//      of max |y|: the decode form's DQ scales after the sums)
+//      in double (W the oracle's decode); row 0 of the M = 1 run (the decode form: DOT, and DQ on mul1i8) within 1/1024
+//      of max |y| of the M = 17 run's (MT 4)
 //   C  shapes and dtypes on a rate sample: M in {1, 15, 16, 17, 511, 512, 513, 952} (the T2 threshold's
 //      neighbours), y bf16 / f16 / f32, a f16 / bf16 (a padded row pitch), the stacked seam (suh.1), the GDN
 //      ssm_out input [T, 48, 128] read as [T, 6144]
@@ -368,9 +368,9 @@ static void test_rates() {
             RNG = seed;   // the same weight and the same first row of x
             const bool b = gemm_case(m, cb, 256, 256, false, Run{17, RAD_F16, RAD_F16, 0, false}, &y17, nullptr, nullptr, nullptr, &r17);
             bool same = y1.size() && y17.size() >= y1.size() && !std::memcmp(y1.data(), y17.data(), y1.size());
-            if (cb == EXL3I_CB_MUL1I8 && !same && y1.size() && y17.size() >= y1.size()) {
-                // the decode form multiplies mul1i8's grid indices and scales the sums once (nt_pass DQ): row 0 within one
-                // f16 ulp of the output's scale of MT 4's (which multiplies the fp16 values)
+            if (!same && y1.size() && y17.size() >= y1.size()) {
+                // M 1 is the decode form's DOT (v_dot2 sums, another order than MT 4's WMMA), on mul1i8 also DQ (the grid
+                // indices, the sums scaled once): row 0 within one f16 ulp of the output's scale of MT 4's
                 double mx = 0, ref = 0;
                 for (size_t i = 0; i < y1.size() / 2; ++i) {
                     uint16_t u1, u17;
@@ -385,7 +385,7 @@ static void test_rates() {
             worst = std::max(worst, std::max(r1, r17));
         }
     std::printf("B every rate: %d GEMMs (64 rates x 3 codebooks x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes "
-                "(mul1i8: within %.3g of max |y|, the decode form's DQ)\n", n, bad, worst, dq_worst);
+                "(else within %.3g of max |y|: the decode form's DOT / DQ)\n", n, bad, worst, dq_worst);
 }
 
 // ============================================================================= C: shapes and dtypes
