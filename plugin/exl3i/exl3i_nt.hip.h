@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <cstdlib>
+#include <mutex>
 
 #include "exl3r4d_common.hip.h"
 #include "exl3i_rate.hip.h"
@@ -51,6 +52,10 @@
 // EPIB off, no SGB).
 #ifndef EXL3R4D_NT_PF
 #define EXL3R4D_NT_PF 2
+#endif
+// The decode form's (MT 1, no PREP) load stages: k steps of weight words and activation fragments in flight a wave.
+#ifndef EXL3I_DEC_PF
+#define EXL3I_DEC_PF EXL3R4D_NT_PF
 #endif
 #ifndef EXL3R4D_NT_KX_BUF
 #define EXL3R4D_NT_KX_BUF 1
@@ -95,16 +100,22 @@
 #define EXL3R4D_NT_KC 4                       // k steps a slab (64 features)
 #define EXL3R4D_NT_AP (16 * EXL3R4D_NT_KC + 8)  // the slab's LDS row pitch, halfs (+16 B against bank conflicts)
 
-template <class R, int NPW, int MT, bool PREP, int RG>
+// KS (decode, MT 1, no PREP): this workgroup is K slice blockIdx.z of ksn -- it rotates and multiplies only its slice's
+// 128-feature blocks [nkb z / ksn, nkb (z + 1) / ksn), writes its raw sums to kpart, and the last of the column
+// block's ksn workgroups to arrive (kctr[blockIdx.x]) sums every slice's in slice order (so the bits do not depend on
+// who arrives last) into the epilogue. The sums differ from KS off's (one f32 order a slice, then across slices).
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false>
 static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
-                                               int m) {
+                                               int m, int ksn = 1, float* kpart = nullptr,
+                                               unsigned* kctr = nullptr) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
-  constexpr int PF = EXL3R4D_NT_PF;
+  constexpr int PF = MT == 1 && !PREP ? EXL3I_DEC_PF : EXL3R4D_NT_PF;
   const int SK = p.sk;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
   static_assert(RG == 1 || (PREP && EXL3R4D_NT_ALDS), "row groups are the staged-slab form's");
+  static_assert(!KS || (MT == 1 && !PREP && RG == 1), "the K split across workgroups is the decode form's");
   constexpr int WVC = 8 / NPW;           // waves a row group (the 128 columns)
   const int rg = RG > 1 ? wave / WVC : 0, wc = RG > 1 ? wave % WVC : wave;
   const int col_local = wc / SK, ksplit = wc % SK;
@@ -124,8 +135,15 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   // is 0 here).
   gu8 wt[NPW];
   const unsigned* wexp = w.codes;
-  const size_t kps = ksteps / SK;
-  const size_t ks0 = (size_t)ksplit * kps;
+  // KS: this slice's 128-feature blocks [kb0, kb1)
+  [[maybe_unused]] int kb0 = 0, kb1 = w.cols / 128;
+  if constexpr (KS) {
+    const int nkb = w.cols / 128, z = (int)blockIdx.z;
+    kb0 = nkb * z / ksn;
+    kb1 = nkb * (z + 1) / ksn;
+  }
+  const size_t kps = KS ? (size_t)(kb1 - kb0) * 8 : ksteps / SK;
+  const size_t ks0 = KS ? (size_t)kb0 * 8 : (size_t)ksplit * kps;
   const int vl = col_local * NPW;
   const int nt0 = cb * 8 + vl % 8;
   const size_t tile0 = ks0 * ntiles + nt0;
@@ -139,7 +157,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   // in-workgroup, every column block would rotate the same rows again (272 times over at gate_up).
   if constexpr (!PREP) {
     const int nrows = min(EXL3_BLOCK * MT, r1 - rc);
-    const int blocks = w.cols / 128;
+    const int blocks = KS ? kb1 - kb0 : w.cols / 128;   // KS: the slice's blocks only (bk below is relative to kb0)
     const int tasks = nrows * blocks;
     const int nwaves = (int)EXL3R4D_BDIM / WAVE32;
     constexpr int NB = 4;
@@ -154,7 +172,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
       for (int b = 0; b < NB; b++) {
         const int t1 = t0 + b * nwaves, tsk = t1 < tasks ? t1 : t0;
         bi[b] = tsk / blocks;
-        bk[b] = tsk - bi[b] * blocks;
+        bk[b] = tsk - bi[b] * blocks + kb0;
       }
 #pragma unroll
       for (int b = 0; b < NB; b++) {
@@ -347,6 +365,38 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #undef NT_LOAD
 #undef NT_COMPUTE
 
+  if constexpr (KS) {
+    // this slice's raw sums: lane (row nl, columns 16 tile + 8 h + e of the block), only the run's rows
+    const int nrun = r1 - rc, N = w.rows;
+    float* const pz = kpart + (size_t)blockIdx.z * nrun * N;
+#pragma unroll
+    for (int j = 0; j < NPW; j++)
+      if (nl < nrun) {
+        float* const d = pz + (size_t)nl * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
+        *(v4f*)d = (v4f){acc[0][j][0], acc[0][j][1], acc[0][j][2], acc[0][j][3]};
+        *(v4f*)(d + 4) = (v4f){acc[0][j][4], acc[0][j][5], acc[0][j][6], acc[0][j][7]};
+      }
+    __shared__ unsigned s_arrived;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0)
+      s_arrived = __hip_atomic_fetch_add(&kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if (s_arrived != (unsigned)ksn - 1u) return;   // workgroup-uniform
+    if (tid == 0) __hip_atomic_store(&kctr[cb], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      v8f s = (v8f)(0.f);
+      if (nl < nrun)
+        for (int z = 0; z < ksn; z++) {
+          const float* const d = kpart + ((size_t)z * nrun + nl) * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
+          const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
+          s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
+        }
+      acc[0][j] = s;
+    }
+  }
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
@@ -359,14 +409,16 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 // Column blocks fastest: the resident workgroups share one row block's activations. REFUTED, the swap (row blocks
 // fastest, to share a column block's weights): 2k prefill exl3_dense 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
-template <class R, int NPW, int MT, bool PREP, int RG>
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false>
 __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_nt_kernel(Exl3iGemm q) {
   EXL3R4D_KARG_PREFETCH();
   extern __shared__ float lds[];
   const Exl3r4dGemm& p = q.g;
   const Planes w = planes_of(p, 0);   // the one weight
   const int rc = (int)blockIdx.y * EXL3_BLOCK * MT * RG;
-  if (rc < p.T) nt_pass<R, NPW, MT, PREP, RG>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds, q.m);
+  if (rc < p.T)
+    nt_pass<R, NPW, MT, PREP, RG, KS>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
+                                      q.part, q.kctr);
 }
 
 // The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
@@ -532,11 +584,38 @@ template <class R>
 static const void* wdec_fn() { return (const void*)exl3i_wdec_kernel<R>; }
 #endif
 
+// KS's arrival counters: a block of EXL3I_KCTR_N a (device, stream), zero from module load, each launch's last
+// arrivers reset theirs -- so launches in one stream reuse a block, and launches in two streams never share one.
+#define EXL3I_KCTR_SLOTS 16
+#define EXL3I_KCTR_N 4096
+static __device__ unsigned exl3i_kctr[EXL3I_KCTR_SLOTS * EXL3I_KCTR_N];
+static unsigned* exl3i_kctr_for(void* stream) {
+  static std::mutex mu;
+  static struct { int dev; void* s; unsigned* p; } tab[64];
+  static int n = 0, used[64];   // used[dev]: slots handed out on that device
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
+  std::lock_guard<std::mutex> g(mu);
+  for (int i = 0; i < n; i++)
+    if (tab[i].dev == dev && tab[i].s == stream) return tab[i].p;
+  if (n == 64 || used[dev] == EXL3I_KCTR_SLOTS) return nullptr;
+  void* base = nullptr;
+  if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_kctr)) != hipSuccess || !base) return nullptr;
+  tab[n] = {dev, stream, (unsigned*)base + (size_t)used[dev]++ * EXL3I_KCTR_N};
+  return tab[n++].p;
+}
+
 template <class R>
-static const void* nt_fn(int npw, int mt) {
+static const void* nt_fn(int npw, int mt, bool ks = false) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
-    return npw == 2 ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG> : nullptr;
+    return npw == 2 && !ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG> : nullptr;
   if (mt != 1) return nullptr;
+  if (ks) switch (npw) {
+    case 1: return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, true>;
+    case 2: return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true>;
+    case 4: return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1, true>;
+    default: return nullptr;
+  }
   switch (npw) {
     case 1: return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1>;
     case 2: return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1>;
@@ -572,7 +651,10 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   Exl3r4dGemm& p = q.g;
   void* args[] = {&p};    // the prep and T2 GEMM kernels: exl3r4d's block
   void* qargs[] = {&q};   // the nt and wdec kernels: the block and the rate
-  const void* fn = nt_fn<R>(npw, mt);
+  // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
+  bool ks = mt == 1 && a->T <= 16 && qa->ksn > 1 && qa->part && a->y_cols / 128 <= EXL3I_KCTR_N;
+  if (ks && !(q.kctr = exl3i_kctr_for(stream))) ks = false;   // no counter block: the unsplit form
+  const void* fn = nt_fn<R>(npw, mt, ks);
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3r4d_nt_scratch sizes both).
@@ -617,7 +699,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
                         (hipStream_t)stream) != hipSuccess)
       return RAD_E_DEVICE;
   }
-  dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg));
+  dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg), ks ? (unsigned)qa->ksn : 1u);
   dim3 block((unsigned)(wv * sk * WAVE32 * rg));
   if (hipLaunchKernel(fn, grid, block, qargs, (size_t)smem, (hipStream_t)stream) != hipSuccess)
     return RAD_E_DEVICE;
