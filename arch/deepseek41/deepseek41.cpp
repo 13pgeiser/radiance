@@ -25,6 +25,7 @@
  * blk.{n_layer}.. with `nextn_predict_layers`) runs on the block-drafter protocol: see struct Dsp. */
 #include <arch/rad_block_moe_fp8.h>
 #include <arch/rad_deepseek41_chat.h>
+#include <arch/rad_expert_split.h>
 
 #include <algorithm>
 #include <cmath>
@@ -395,7 +396,7 @@ struct Model {
     /* This rank's columns [sh_lo, sh_hi) of the shared expert when its width does not split
      * evenly into whole blocks (shared_slice); 0, 0 is the even split. */
     int64_t sh_lo = 0, sh_hi = 0;
-    /* This rank's routed experts [ne_base, ne_base + ne_rank) of the model's numbering (expert_split). */
+    /* This rank's routed experts [ne_base, ne_base + ne_rank) of the model's numbering (rad_expert_split). */
     int64_t ne_rank = 0, ne_base = 0;
     /* buffers */
     rad_buf h0 = 0, h1 = 0, xcol = 0, xn = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
@@ -778,44 +779,6 @@ static void shared_slice(int64_t n_ff, int world, int rank, int64_t* lo, int64_t
     *hi = (b0 + base + (rank < extra ? 1 : 0)) * kSharedBlock;
 }
 
-/* The routed experts a rank holds. By default n_expert / world each. RADIANCE_DS41_EXPERT_SPLIT gives
- * every rank's count instead, comma-separated in rank order ("108,84,108,84"): whole experts, an even
- * count each (the grouped GEMM takes two parity tables), summing to the model's. The router is
- * replicated and each rank sorts only the slots in its own range (MoeFP8::Config::expert_base), so the
- * ranks need not hold equal runs, as the DSpark drafter's do not at three ranks. It is for a machine
- * whose cards are not on equal links: a rank given few enough experts holds all of them in VRAM, so
- * none is streamed to it over its link, and the ranks on the faster links take the rest (local, 2026-11-11).
- * A list that does not fit the model or the world is refused by name, not ignored. Returns false then. */
-static bool expert_split(int64_t n_expert, int world, int rank, int64_t* n, int64_t* base, bool* given) {
-    *given = false;
-    const char* env = std::getenv("RADIANCE_DS41_EXPERT_SPLIT");
-    if (!env || !*env || world <= 1) {
-        *n = n_expert / world;
-        *base = rank * *n;
-        return n_expert % world == 0 && *n % 2 == 0;
-    }
-    *given = true;
-    std::vector<int64_t> v;
-    for (const char* p = env; *p;) {
-        char* end = nullptr;
-        const long long x = std::strtoll(p, &end, 10);
-        if (end == p) return false;
-        v.push_back(x);
-        p = *end == ',' ? end + 1 : end;
-        if (*end && *end != ',') return false;
-    }
-    int64_t sum = 0;
-    for (int64_t x : v) {
-        if (x < 2 || x % 2) return false;
-        sum += x;
-    }
-    if ((int)v.size() != world || sum != n_expert) return false;
-    *n = v[(size_t)rank];
-    *base = 0;
-    for (int r = 0; r < rank; ++r) *base += v[(size_t)r];
-    return true;
-}
-
 static int geometry(Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     const auto& c = m.c;
@@ -851,12 +814,17 @@ static int geometry(Model& m, const RadBuildCtx* ctx) {
      * is split by width. */
     int64_t sh_lo = 0, sh_hi = 0;
     shared_slice(c.n_ff, world, ctx->rank, &sh_lo, &sh_hi);
+    /* The routed experts a rank holds: n_expert / world each, or RADIANCE_EXPERT_SPLIT's list (the
+     * plugin's own RADIANCE_DS41_EXPERT_SPLIT is still read); rad_expert_split.h. Even counts: the
+     * grouped GEMM takes two tables by parity. */
     bool split_given = false;
-    if (!expert_split(c.n_expert, world, ctx->rank, &m.ne_rank, &m.ne_base, &split_given)) {
+    const char* split_env = "";
+    if (!rad_expert_split(c.n_expert, world, ctx->rank, 2, "RADIANCE_DS41_EXPERT_SPLIT", &m.ne_rank, &m.ne_base,
+                          &split_given, &split_env)) {
         if (split_given)
-            fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_EXPERT_SPLIT=%s does not split %lld experts over "
+            fprintf(stderr, "radiance: deepseek41: %s=%s does not split %lld experts over "
                             "%d ranks (one even count a rank, comma-separated, summing to the model's)\n",
-                    std::getenv("RADIANCE_DS41_EXPERT_SPLIT"), (long long)c.n_expert, world);
+                    split_env, std::getenv(split_env), (long long)c.n_expert, world);
         else
             fprintf(stderr, "radiance: deepseek41: %lld experts do not split over %d ranks (an even count of "
                             "whole experts each)\n", (long long)c.n_expert, world);
@@ -2087,7 +2055,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
              c.idx_src.size(), (long long)c.n_expert, (long long)c.top_k, c.ple.size());
     if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
-        rad_note(b, "routed experts split unevenly (RADIANCE_DS41_EXPERT_SPLIT): rank %d holds %lld of %lld a layer, from %lld",
+        rad_note(b, "routed experts split unevenly (RADIANCE_EXPERT_SPLIT): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
     return RAD_OK;
 }

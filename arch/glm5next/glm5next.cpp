@@ -28,6 +28,9 @@
 #include <arch/rad_block_glm_vision.h>
 #include <arch/rad_block_mlp_fp8.h>
 #include <arch/rad_block_moe_fp8.h>
+#include <arch/rad_expert_split.h>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 namespace glm5next {
@@ -405,11 +408,29 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         s.cfg.top_k = 8;
         s.cfg.n_ff_shared = GlmTp::expert_width(g.world);
         if (m.whole_experts) {
-            s.cfg.n_expert = 288 / g.world;
-            // A shape probe may pass rank >= world (arch_test's parallel declares reuse i % 4);
-            // old code tolerated that because expert_base stayed 0, so clamp to rank 0's window.
-            const int ep_rank = g.rank < g.world ? g.rank : 0;
-            s.cfg.expert_base = ep_rank * (288 / g.world);
+            // The window is 288/world experts a rank, or RADIANCE_EXPERT_SPLIT's list of counts in
+            // rank order (rad_expert_split.h), for a machine whose cards are not on equal links: a
+            // rank given few enough experts holds all of them in VRAM and none is streamed to it.
+            // Even counts, as the quantised GEMM's two parity tables need. A shape probe may pass
+            // rank >= world (arch_test's parallel declares reuse i % 4); it takes rank 0's window.
+            int64_t ne = 0, base = 0;
+            bool given = false;
+            const char* env = "";
+            if (!rad_expert_split(288, g.world, g.rank, 2, nullptr, &ne, &base, &given, &env)) {
+                if (given)
+                    fprintf(stderr, "radiance: glm5next: %s=%s does not split 288 experts over %d ranks "
+                                    "(one even count a rank, comma-separated, summing to 288)\n",
+                            env, std::getenv(env), g.world);
+                else
+                    fprintf(stderr, "radiance: glm5next: 288 experts do not split over %d ranks (an even "
+                                    "count of whole experts each)\n", g.world);
+                return RAD_E_UNSUPPORTED;
+            }
+            s.cfg.n_expert = ne;
+            s.cfg.expert_base = base;
+            if (given && l == 3 && !draft)
+                rad_note(b, "routed experts split unevenly (RADIANCE_EXPERT_SPLIT): rank %d holds %lld of 288 a layer, from %lld",
+                         g.rank, (long long)ne, (long long)base);
             s.cfg.probed_expert = s.cfg.expert_base;  // probe this rank's first owned expert
             s.cfg.n_ff_exp = 2048;                    // whole: whole experts' intermediate
         } else {
