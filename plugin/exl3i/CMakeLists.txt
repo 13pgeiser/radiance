@@ -38,6 +38,12 @@ if(EXL3I_LIBM)
 endif()
 add_test(NAME exl3i_plan_test COMMAND exl3i_plan_test)
 set_tests_properties(exl3i_plan_test PROPERTIES LABELS "host")
+# The compile-time lane plans (exl3i_plan_tab.h, what RateFrac reads) against exl3i_plan(), every rate and lane.
+add_executable(exl3i_plan_tab_test tests/exl3i_plan_tab_test.cpp)
+target_include_directories(exl3i_plan_tab_test PRIVATE ${EXL3I_INCLUDES})
+set_target_properties(exl3i_plan_tab_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+add_test(NAME exl3i_plan_tab_test COMMAND exl3i_plan_tab_test)
+set_tests_properties(exl3i_plan_tab_test PROPERTIES LABELS "host")
 
 # The two-pass prefill's host test (tests/exl3i_twopass_host_test.c): the planes' layout, the passes' lane arithmetic, the
 # arena, nt.c / rows.c's dispatch with the device launchers stubbed. No device. With libr4d in the tree it also checks
