@@ -302,18 +302,22 @@ struct Plan {
 #ifndef EXL3R4D_V1CD  // ADOPTED (runs/v1cd): 312/312 suite outputs byte-identical; chain tp2 -1.13 / -2.10 / -2.56 us
 #define EXL3R4D_V1CD 1  // at M=1/2/4 (M=8 unchanged); gate_up K loop 405 -> 354 a 8 tiles, down 206 -> 182 a 4
 #endif
+// The constants are literals in the asm text, never "s" operands: LLVM's GFX12 SGPR hazard pass (AMDGPUWaitSGPRHazards)
+// does not see an inline asm's VALU read of an SGPR, so the pair it reads goes untracked and later SALU writes to it get
+// no s_wait_alu depctr_sa_sdst(0) (radisa MISSING_ALU_WAIT: 1,130-1,404 sites in exl3i / exl3r4d per toolchain, 0 after,
+// #175 w137). Same bits (w137 asmlit: every form, 2^26 inputs, both toolchains; whole-model KLD rows byte-identical).
 static __device__ __forceinline__ void hash_pair(unsigned ab, unsigned& ha, unsigned& hb) {
 #if EXL3R4D_V1CD
   unsigned pa, pb;
-  asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(pa) : "v"(ab), "s"(0x83DC0000u));
-  asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(pb) : "v"(ab), "s"(0x83DC0000u));
+  asm("v_pk_mul_lo_u16 %0, %1, 0x83dc0000 op_sel_hi:[0,1]" : "=v"(pa) : "v"(ab));
+  asm("v_pk_mul_lo_u16 %0, %1, 0x83dc0000" : "=v"(pb) : "v"(ab));
 #else
   unsigned ph;
-  asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(ph) : "v"(ab), "s"(0x83DC83DCu));
+  asm("v_pk_mul_lo_u16 %0, %1, 0x83dc83dc" : "=v"(ph) : "v"(ab));
   const unsigned pa = ph << 16, pb = ph & 0xFFFF0000u;
 #endif
-  asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(ha) : "v"(ab), "s"(0xD12Du), "v"(pa));
-  asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(hb) : "v"(ab), "s"(0xD12Du), "v"(pb));
+  asm("v_mad_u32_u16 %0, %1, 0xd12d, %2" : "=v"(ha) : "v"(ab), "v"(pa));
+  asm("v_mad_u32_u16 %0, %1, 0xd12d, %2 op_sel:[1,0,0,0]" : "=v"(hb) : "v"(ab), "v"(pb));
 }
 
 // The run's four positions q0..q0 + 3 -> two dwords of fp16 pairs (q0, q0 + 1), (q0 + 2, q0 + 3).
