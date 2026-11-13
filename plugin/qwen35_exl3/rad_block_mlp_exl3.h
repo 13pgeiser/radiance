@@ -22,6 +22,7 @@ struct MlpEXL3 {
         rad_buf h    = 0;   /* [max_tok, n_embd] normed input, then down output */
         rad_buf gate_up = 0; /* [max_tok, 2*n_ff] the stacked gate | up */
         rad_buf ffn  = 0;   /* [max_tok, n_ff] */
+        Exl3AqBuf* aq = nullptr;   /* AQ's shared row buffer (exl3_dense_op.h) */
     };
 
     struct Src {
@@ -37,6 +38,7 @@ struct MlpEXL3 {
 
     rad_weight w_norm = 0;
     Exl3DenseWeight wt_gate_up{}, wt_down{};
+    Exl3Aq aq_in{}, aq_down{};   /* AQ: the norm for gate_up (its two planes), silu_mul for down */
 
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
 
@@ -76,7 +78,9 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
 
-    op_gate_up = decl_exl3_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.gate_up, w.h);
+    RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_gate_up}, w.aq, w.x,
+                               0, w_norm, 0));
+    op_gate_up = decl_exl3_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h, w.gate_up, &aq_in, 0);
 
     op_act = rw(b, RAD_OP(b, "silu_mul",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),
@@ -84,7 +88,9 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                     RAD_NOWEIGHTS),
                 {w.gate_up}, {w.ffn});
 
-    op_down = decl_exl3_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn, w.h);
+    RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "silu_mul", 0.0, 0.0, g.act_dtype, {&wt_down}, w.aq, w.gate_up,
+                                 0, 0, 0));
+    op_down = decl_exl3_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn, w.h, &aq_down, 0);
 
     if (g.world > 1)
         op_ar = rw(b, RAD_OP(b, "all_reduce",
@@ -106,10 +112,13 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
 
 inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
-    RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up);
-    RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
-    issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h);
+    /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes gate_up's planes, silu_mul down's */
+    const Exl3Aq* aqi = aq_in.issue(c, T);
+    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
+    const Exl3Aq* aqd = aq_down.issue(c, T);
+    if (!aqd) RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
+    issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h, aqd);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }

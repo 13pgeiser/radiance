@@ -296,11 +296,179 @@ void test_exl3i() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+/* AQ (exl3i_abi.h version 3): every trunk weight exl3i a8g128 mul1i8 (layer 1's gate_up mul1, which AQ does not serve).
+ * Declared: one exl3i_actq a producer site (GDN norm -> qkv / z with h; attention norm -> qg / k / v; gate mul -> o; MLP
+ * norm -> gate_up; silu_mul -> down), each consumer's aq_plane / aq_planes, the shared buffer once at the widest row.
+ * A step of 16 rows issues as before; one of 1024 rows issues the sites in place of their producers and the consumers
+ * with the aq operand. The step lint is clean over both. QWEN35_EXL3_AQ=0 declares none. */
+void test_aq() {
+    printf("[TEST] Checking AQ: producer sites, consumers' planes, steps at 16 and 1024 rows...\n");
+    static std::vector<V3Weight> v3;
+    static std::vector<std::string> names, keys_s;
+    static std::vector<const char*> keys, vals;
+    v3.clear(); names.clear(); keys_s.clear(); keys.clear(); vals.clear();
+    names.reserve(64);
+    auto add = [&](const char* fmt, int l) {
+        char nm[96];
+        std::snprintf(nm, sizeof nm, fmt, l);
+        names.push_back(nm);
+        keys_s.push_back(std::string("exl3.act.") + nm);
+    };
+    struct Sh { const char* fmt; int64_t rows, cols; int stacked; };
+    const Sh gdn[] = { { "blk.%d.ssm_qkv.weight", 10240, 5120, 0 }, { "blk.%d.ssm_z.weight", 6144, 5120, 0 },
+                       { "blk.%d.ssm_out.weight", 5120, 6144, 0 } };
+    const Sh att[] = { { "blk.%d.attn_qg.weight", 12288, 5120, 0 }, { "blk.%d.attn_k.weight", 1024, 5120, 0 },
+                       { "blk.%d.attn_v.weight", 1024, 5120, 0 }, { "blk.%d.attn_output.weight", 5120, 6144, 0 } };
+    const Sh mlp[] = { { "blk.%d.ffn_gate_up.weight", 34816, 5120, 1 }, { "blk.%d.ffn_down.weight", 5120, 17408, 0 } };
+    std::vector<std::pair<const Sh*, int>> all;
+    for (int l = 0; l < 4; ++l) {
+        if (l == 3) for (const Sh& x : att) all.push_back({ &x, l });
+        else for (const Sh& x : gdn) all.push_back({ &x, l });
+        for (const Sh& x : mlp) all.push_back({ &x, l });
+    }
+    for (auto& e : all) add(e.first->fmt, e.second);
+    for (size_t i = 0; i < all.size(); ++i) {
+        const Sh& x = *all[i].first;
+        const bool mul1 = all[i].second == 1 && x.stacked;   /* layer 1's gate_up: codebook mul1 */
+        v3.push_back({ names[i].c_str(), 64, mul1 ? EXL3I_CB_MUL1 : EXL3I_CB_MUL1I8, x.stacked, x.rows, x.cols });
+        keys.push_back(keys_s[i].c_str());
+        vals.push_back("a8g128");
+    }
+    V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+    RadModelMeta m = make_qwen35_meta(4);
+    m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+    RadEncoding enc4{};
+    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
+    RadBuilder b{};
+    b.encs.push_back({"", enc4});
+    assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+
+    auto pint = [](const RecOp& op, const char* k, long long dflt) {
+        for (const auto& p : op.p) if (p.key == k) return (long long)p.ival;
+        return dflt;
+    };
+    auto pstr = [](const RecOp& op, const char* k) {
+        for (const auto& p : op.p) if (p.key == k) return p.sval;
+        return std::string();
+    };
+    /* the sites: 3 GDN layers x (norm, silu_mul) + layers 0 and 2's gate_up norm, layer 3: norm, mul, gate_up norm, silu */
+    int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0;
+    for (const auto& op : b.ops) {
+        if (op.op != EXL3I_OP_ACTQ) continue;
+        ++n_site;
+        const std::string pre = pstr(op, "pre");
+        const long long pl = pint(op, "planes", 0);
+        assert(op.w.size() == (size_t)(pre == "rmsnorm" ? 5 : 4));
+        if (pre == "rmsnorm") { ++n_rms; assert(pl == 2 || pl == 3); assert(pint(op, "K", 0) == 5120); }
+        else if (pre == "silu_mul") { ++n_silu; assert(pl == 1 && pint(op, "K", 0) == 17408); }
+        else if (pre == "mul") { ++n_mul; assert(pl == 1 && pint(op, "K", 0) == 6144); }
+        else assert(0);
+        for (size_t i = (size_t)pl; i < 4; ++i) assert(op.w[i] == op.w[0]);   /* s0 stands in for the absent planes */
+    }
+    assert(n_rms == 3 + 1 + 2 + 1 && n_silu == 4 && n_mul == 1 && n_site == 12);
+    /* the consumers' planes */
+    int n_aq = 0, n_plain = 0;
+    for (const auto& op : b.ops) {
+        if (op.op != qwen35_exl3::kExl3iDenseOp) continue;
+        const std::string w = b.weights[op.w[0] - 1].name;
+        const long long p0 = pint(op, "aq_plane", -1), np = pint(op, "aq_planes", 0);
+        if (np == 0) { ++n_plain; continue; }
+        ++n_aq;
+        if (w.find("attn_qg") != std::string::npos) assert(p0 == 0 && np == 3);
+        else if (w.find("attn_k.") != std::string::npos) assert(p0 == 1 && np == 3);
+        else if (w.find("attn_v.") != std::string::npos) assert(p0 == 2 && np == 3);
+        else if (w.find("ssm_qkv") != std::string::npos) assert(p0 == 0 && np == 2);
+        else if (w.find("ssm_z") != std::string::npos) assert(p0 == 1 && np == 2);
+        else if (w.find("gate_up") != std::string::npos) assert(p0 == 0 && np == 2 && w.find("blk.1.") == std::string::npos);
+        else assert(p0 == 0 && np == 1);   /* down, o */
+    }
+    assert(n_aq == 3 * 2 + 4 + 3 + 4 && n_plain == 3 + 1);   /* ssm_out x 3 and layer 1's gate_up */
+    int n_aqbuf = 0;
+    for (const auto& bf : b.bufs)
+        if (bf.name == "aq") {
+            ++n_aqbuf;
+            assert(bf.d.dtype == RAD_U8 && bf.d.shape[0] == 4096 && bf.d.shape[1] == exl3i_aq_row_bytes(17408, 1));
+        }
+    assert(n_aqbuf == 1);
+
+    auto run = [&](int64_t T, RadCtx& c) {
+        static std::vector<int32_t> toks;
+        toks.assign((size_t)T, 0);
+        static int32_t out1[1] = { 0 };
+        static int32_t cu[3];
+        cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+        c.rank = 0;
+        RadBatch batch{};
+        batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+        qwen35_exl3::step(&c, &batch);
+    };
+    auto count = [&](const RadCtx& c, const char* opn, int* with_aq) {
+        int n = 0;
+        if (with_aq) *with_aq = 0;
+        for (const auto& is : c.issues) {
+            const auto* d = b.op_of(is.op);
+            if (!d || d->op != opn) continue;
+            ++n;
+            if (with_aq && is.opd.size() > 6 && is.opd[6].kind == RAD_OPK_BUF) ++*with_aq;
+        }
+        return n;
+    };
+    {
+        RadCtx c{};
+        run(16, c);
+        int wa = 0;
+        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 0);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 0);
+        assert(count(c, "silu_mul", nullptr) == 4);
+        const auto lint = lint_step(b, { &c });
+        assert(report_lint(lint) == 0);
+        printf("  -> OK (16 rows: no exl3i_actq, 21 exl3i_dense without aq, lint clean)\n");
+    }
+    {
+        RadCtx c{};
+        run(1024, c);
+        int wa = 0;
+        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 12);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 17);
+        assert(count(c, "silu_mul", nullptr) == 0 && count(c, "mul", nullptr) == 0);
+        const int n_norm = count(c, "rmsnorm", nullptr);
+        RadCtx c16{};
+        run(16, c16);
+        assert(n_norm == count(c16, "rmsnorm", nullptr) - 7);   /* layer 1's gate_up norm stays */
+        const auto lint = lint_step(b, { &c });
+        assert(report_lint(lint) == 0);
+        printf("  -> OK (1024 rows: 12 exl3i_actq in place of 7 norms, 4 silu_mul, 1 mul; 17 of 21 exl3i_dense on aq; lint "
+               "clean)\n");
+    }
+    {
+        setenv("QWEN35_EXL3_AQ", "0", 1);
+        RadBuilder b0{};
+        b0.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b0, &m, &ctx) == RAD_OK);
+        unsetenv("QWEN35_EXL3_AQ");
+        for (const auto& op : b0.ops) assert(op.op != EXL3I_OP_ACTQ && pint(op, "aq_planes", 0) == 0);
+        for (const auto& bf : b0.bufs) assert(bf.name != "aq");
+        printf("  -> OK (QWEN35_EXL3_AQ=0: no site, no aq buffer)\n");
+    }
+    {
+        RadBuilder b1{};
+        b1.encs.push_back({"", enc4});
+        b1.undeclared.insert(EXL3I_OP_ACTQ);   /* an exl3i from before version 3 */
+        assert(qwen35_exl3::declare(&b1, &m, &ctx) == RAD_OK);
+        for (const auto& op : b1.ops) assert(op.op != EXL3I_OP_ACTQ && pint(op, "aq_planes", 0) == 0);
+        printf("  -> OK (no exl3i_actq in the vocabulary: the producers as before)\n");
+    }
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
 int main() {
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
     test_act_modes();
     test_exl3i();
+    test_aq();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
