@@ -408,15 +408,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Activation buffers */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
-    /* Media (qwen35_bf16): the scatter of the vision tower's rows into x, when the deployment asked for media and the
-     * container carries a tower. Its weights, not only its config: a container packed text-only (this plugin before
-     * #164 scope 3, or a recipe without the tower) keeps the checkpoint's vision_config keys. The probe maps nothing
-     * (a second COPY map of the stem, the tower's own, is refused by the builder): the stem's encoding under its
-     * declared name (load: the container answers) or its checkpoint name (convert: the checkpoint answers). */
+    /* Media: the vision tower (rad_block_vit.h, bf16) and the scatter of its rows into x (MediaRows), as qwen35_bf16
+     * declares them, when the deployment asked for media and the container carries the tower's weights -- not only its
+     * config: a container packed text-only (this plugin before #164 scope 3, or a recipe without the tower) keeps the
+     * checkpoint's vision_config. The tower's own gate (gate_weights: the stem's map, then its encoding, which convert
+     * answers from the checkpoint and load from the container) decides, so it is declared here, ahead of the trunk
+     * (the stock archs declare it last; its encoder pass runs alone and hands its rows over through the engine's media
+     * staging, so the order only moves its activations in the arena plan), and MediaRows follows its answer. */
     if (VisionTower::present(meta) && ctx->max_enc_patches > 0) {
-        RadEncoding venc{};
-        m.media = rad_weight_encoding(b, nm.f("v.patch.weight"), &venc, nullptr, nullptr) == RAD_OK ||
-                  rad_weight_encoding(b, nm.ckpt("model.visual.patch_embed.proj.weight"), &venc, nullptr, nullptr) == RAD_OK;
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64, false, true));
+        m.media = m.vit.on;
         if (!m.media)
             rad_note(b, "qwen35_exl3: vision_config names a tower this container does not carry; serving text only");
     }
@@ -634,10 +635,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
     }
 
-    /* The vision tower, last, so its activations share the arena with every buffer above (qwen35_bf16). */
-    if (m.media) {
-        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
-    }
     return RAD_OK;
 }
 
