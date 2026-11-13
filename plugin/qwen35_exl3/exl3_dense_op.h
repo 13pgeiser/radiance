@@ -4,8 +4,11 @@
 #include "exl3_encoding.h"
 #include "exl3i_encoding.h"
 #include "exl3_act.h"
+#include "exl3i_abi.h"   /* AQ: exl3i_actq's operands, EXL3I_AQ_* */
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <initializer_list>
 #include <rad_abi.h>
 #include <rad_builder.h>
@@ -235,23 +238,136 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
     return RAD_OK;
 }
 
-/* Helper to declare projection op: exl3_dense (if EXL3) or gemm_nt (if BF16) */
+/* ---- AQ (exl3i_abi.h version 3): the producer writes its consumers' int8 planes.
+ * At a prefill step of EXL3I_AQ_MIN_ROWS rows or more (the A8 path's threshold, env EXL3I_A8_MIN_ROWS as exl3i reads
+ * it) a producer whose consumers are all exl3i A8 weights (a8g128, mul1i8: exl3_aq_weight) runs as exl3i_actq with its
+ * stage folded in (pre rmsnorm / silu_mul / mul: the same bf16 values, exl3i_abi.h), writing each consumer's plane to the
+ * shared row buffer `aq`; the consumers read their planes there instead of quantising the bf16 output themselves. Below
+ * the threshold (decode) the producer and the consumers are issued as before. QWEN35_EXL3_AQ=0 turns it off. */
+inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
+    return w.is_exl3i && w.codebook == EXL3I_CB_MUL1I8 && std::strcmp(w.act, "a8g128") == 0;
+}
+inline bool exl3_aq_enabled() {
+    const char* v = std::getenv("QWEN35_EXL3_AQ");
+    return !(v && v[0] == '0' && !v[1]);
+}
+inline int64_t exl3_aq_min_rows() {   /* exl3i nt.c's env_i("EXL3I_A8_MIN_ROWS", ..., 1) */
+    const char* v = std::getenv("EXL3I_A8_MIN_ROWS");
+    char* end = nullptr;
+    if (!v || !*v) return EXL3I_AQ_MIN_ROWS;
+    const long long x = std::strtoll(v, &end, 10);
+    return *end || x < 1 ? EXL3I_AQ_MIN_ROWS : (int64_t)x;
+}
+
+/* The row buffer every site shares (u8 [max_tok, width]), declared by the first site that turns on: a container AQ
+ * serves nowhere (f16, a4g, V2 weights) carries none. */
+struct Exl3AqBuf {
+    const char* name = nullptr;
+    int64_t     rows = 0, width = 0;
+    rad_buf     buf = 0;
+    rad_buf get(RadBuilder* b) {
+        if (!buf && name && rows > 0 && width > 0) buf = rad::arch::decl_b(b, name, RAD_U8, { rows, width });
+        return buf;
+    }
+};
+
+/* One producer site: exl3i_actq over x [T, K] (x2: mul's second factor; g: rmsnorm's gain; h: where the stage's bf16
+ * value also goes, for a reader that is not a consumer) for consumers `ws` (a stacked weight takes two planes). */
+struct Exl3Aq {
+    rad_op  op = 0;   /* 0: AQ does not serve this site */
+    rad_buf aq = 0, x = 0, x2 = 0, h = 0;
+    rad_weight g = 0;
+    rad_weight s[EXL3I_AQ_MAX_PLANES] = {};
+    int     planes = 0;
+    int64_t min_rows = 0;
+
+    /* The plane consumer i's weight starts at (its aq_plane). */
+    static int plane_of(std::initializer_list<const Exl3DenseWeight*> ws, const Exl3DenseWeight* w) {
+        int p = 0;
+        for (const Exl3DenseWeight* v : ws) {
+            if (v == w) return p;
+            p += v->w_suh1 ? 2 : 1;
+        }
+        return -1;
+    }
+
+    /* Declares the site when every consumer is an AQ weight and the planes fit; else leaves op 0 (the caller declares
+     * its consumers without aq). */
+    int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
+                std::initializer_list<const Exl3DenseWeight*> ws, Exl3AqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
+                rad_weight gain, rad_buf h_buf) {
+        *this = Exl3Aq{};
+        if (!exl3_aq_enabled() || !ab || act_dtype != RAD_BF16 || K % 128) return RAD_OK;
+        if (!rad_op_declared(b, EXL3I_OP_ACTQ)) return RAD_OK;   /* an exl3i from before version 3 */
+        int n = 0;
+        for (const Exl3DenseWeight* w : ws) {
+            if (!exl3_aq_weight(*w)) return RAD_OK;
+            if (n + (w->w_suh1 ? 2 : 1) > EXL3I_AQ_MAX_PLANES) return RAD_OK;
+            s[n++] = w->w_suh;
+            if (w->w_suh1) s[n++] = w->w_suh1;
+        }
+        if (n == 0) return RAD_OK;
+        for (int i = n; i < EXL3I_AQ_MAX_PLANES; ++i) s[i] = s[0];   /* weights fill their slots in order: s0 stands in */
+        const bool norm = std::strcmp(pre, "rmsnorm") == 0;
+        RadParam p[] = { RAD_RANGE("M", 1, max_tok), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
+                         RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
+        std::vector<rad_weight> wts(s, s + EXL3I_AQ_MAX_PLANES);
+        if (norm) wts.push_back(gain);
+        rad_op o = rad_decl_op(b, EXL3I_OP_ACTQ, p, norm ? 6 : 4, wts.data(), (int)wts.size());
+        if (!o || !rad_op_resolved(b, o)) return RAD_OK;   /* no kernel: the site stays off */
+        const rad_buf aq_buf = ab->get(b);
+        if (!aq_buf) return RAD_E_INVAL;
+        if (x2_buf && h_buf) rad::arch::rw(b, o, { x_buf, x2_buf }, { aq_buf, h_buf });
+        else if (x2_buf)     rad::arch::rw(b, o, { x_buf, x2_buf }, { aq_buf });
+        else if (h_buf)      rad::arch::rw(b, o, { x_buf }, { aq_buf, h_buf });
+        else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
+        op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
+        min_rows = exl3_aq_min_rows();
+        return RAD_OK;
+    }
+
+    /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
+     * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. */
+    const Exl3Aq* issue(RadCtx* c, int64_t T) const {
+        if (!op || T < min_rows) return nullptr;
+        using rad::arch::brows;
+        RAD_ISSUE_N(c, op, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(aq, T),
+                    x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE, h ? brows(h, T) : RAD_NONE);
+        return this;
+    }
+};
+
+/* The shared row buffer's width: the widest site's row (exl3i_aq_row_bytes), in 16-byte steps. */
+inline int64_t exl3_aq_row_width(std::initializer_list<std::pair<int64_t, int>> sites) {
+    int64_t w = 0;
+    for (const auto& s : sites) w = std::max<int64_t>(w, exl3i_aq_row_bytes(s.first, s.second));
+    return (w + 15) / 16 * 16;
+}
+
+/* Helper to declare projection op: exl3_dense (if EXL3) or gemm_nt (if BF16). aq (a site that is on, so every consumer
+ * an AQ weight): the op also reads the producer-quantised rows, its planes from aq_plane (exl3i_abi.h). */
 inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K,
                              const char* default_dtype, const Exl3DenseWeight& wt,
-                             rad_buf in_act, rad_buf out_act) {
+                             rad_buf in_act, rad_buf out_act,
+                             const Exl3Aq* site = nullptr, int aq_plane = 0) {
     if (wt.is_exl3) {
         std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
         if (wt.w_suh1) wts.push_back(wt.w_suh1);
 
+        const bool aq = wt.is_exl3i && site && site->op;
         RadParam params[] = {
             RAD_RANGE("M", 1, max_tok),
             RAD_INT("N", N),
             RAD_INT("K", K),
             wt.is_exl3i ? RAD_STR("rate", wt.rate) : RAD_STR("dtype", wt.dtype_str),
             RAD_STR("codebook", wt.cb_name),
-            RAD_STR("act", wt.act)          /* exl3_abi.h v9 / exl3i_abi.h: every declaration, f16 included */
+            RAD_STR("act", wt.act),         /* exl3_abi.h v9 / exl3i_abi.h: every declaration, f16 included */
+            RAD_INT("aq_plane", aq_plane),
+            RAD_INT("aq_planes", aq ? site->planes : 0)
         };
-        rad_op op = rad_decl_op(b, wt.is_exl3i ? kExl3iDenseOp : kExl3DenseOp, params, 6, wts.data(), (int)wts.size());
+        rad_op op = rad_decl_op(b, wt.is_exl3i ? kExl3iDenseOp : kExl3DenseOp, params, aq ? 8 : 6, wts.data(), (int)wts.size());
+        /* with aq the rows `a` names are the site's input (Exl3Aq::rows): read for its row count only */
+        if (aq) return rad::arch::rw(b, op, { in_act, site->aq, site->x }, { out_act });
         return rad::arch::rw(b, op, { in_act }, { out_act });
     } else {
         RadParam params[] = {
@@ -265,11 +381,16 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
     }
 }
 
-/* Helper to issue projection at step time */
+/* Helper to issue projection at step time. aq: the site quantised this step's rows (Exl3Aq::issue returned true), the op
+ * reads its planes there, and `a` names the site's input (its rows; in_act the producer did not write); null: in_act. */
 inline void issue_exl3_proj(RadCtx* c, rad_op op, int64_t T,
-                            const Exl3DenseWeight& wt, rad_buf in_act, rad_buf out_act) {
+                            const Exl3DenseWeight& wt, rad_buf in_act, rad_buf out_act, const Exl3Aq* aq = nullptr) {
     /* RAD_ISSUE_N: the band is T's (the logits run at n_out rows, not the step's n_tok) */
-    if (wt.is_exl3) {
+    if (wt.is_exl3 && aq) {
+        RAD_ISSUE_N(c, op, T, rad::arch::brows(aq->x, T),
+                  RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                  rad::arch::brows(out_act, T), rad::arch::brows(aq->aq, T));
+    } else if (wt.is_exl3) {
         if (wt.w_suh1) {
             RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),
                       RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1),

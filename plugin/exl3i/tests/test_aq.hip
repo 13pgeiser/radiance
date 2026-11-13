@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
             for (int xbf : { 1, 0 }) {
                 const int m = 40, K = c.K, N = c.N, np = c.planes;
                 const int64_t rb = exl3i_aq_row_bytes(K, np), nkb = K / 128;
+                const int64_t ld = T == 600 ? rb + 2048 : rb;   // T 600: rows padded (a buffer shared by several sites)
                 // the weight (random trellis, mul1i8, K2.5) through the hooks
                 RadEncoding e;
                 exl3i_encoding_make(m, EXL3I_CB_MUL1I8, c.stacked, N, K, &e);
@@ -196,7 +197,7 @@ int main(int argc, char** argv) {
                 std::vector<void*> ds(np);
                 for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), K * 2);
                 void *daq, *dy0, *dy1;
-                HIPCHECK(hipMalloc(&daq, (size_t)T * rb));
+                HIPCHECK(hipMalloc(&daq, (size_t)T * ld));
                 HIPCHECK(hipMalloc(&dy0, (size_t)T * N * 2));
                 HIPCHECK(hipMalloc(&dy1, (size_t)T * N * 2));
                 // 1. exl3i_actq -> daq; against the host reference, plane by plane
@@ -205,12 +206,12 @@ int main(int argc, char** argv) {
                     RadTensor t[EXL3I_AQ_N_OPD]{};
                     t[0] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
                     for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
-                    t[5] = tensor(daq, RAD_U8, T, rb);
+                    t[5] = tensor(daq, RAD_U8, T, ld);
                     RadArgs a{};
                     a.p = pq; a.n_p = 3; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
                     if (RQ->launch(&a, nullptr) != RAD_OK) { std::printf("actq launch failed\n"); ++FAILS; }
                     HIPCHECK(hipDeviceSynchronize());
-                    std::vector<uint8_t> got((size_t)T * rb);
+                    std::vector<uint8_t> got((size_t)T * ld);
                     HIPCHECK(hipMemcpy(got.data(), daq, got.size(), hipMemcpyDeviceToHost));
                     long bad = 0;
                     std::vector<int8_t> rq((size_t)T * K);
@@ -218,8 +219,8 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < np; ++i) {
                         exl3i_ref_actq(xh.data(), K, xbf, sv[i].data(), sv[i].data(), 1, T, K, 128, rq.data(), rs.data());
                         for (int r = 0; r < T; ++r) {
-                            bad += std::memcmp(got.data() + (size_t)r * rb + (size_t)i * K, rq.data() + (size_t)r * K, K) != 0;
-                            bad += std::memcmp(got.data() + (size_t)r * rb + (size_t)np * K + (size_t)i * nkb * 4, rs.data() + (size_t)r * nkb, nkb * 4) != 0;
+                            bad += std::memcmp(got.data() + (size_t)r * ld + (size_t)i * K, rq.data() + (size_t)r * K, K) != 0;
+                            bad += std::memcmp(got.data() + (size_t)r * ld + (size_t)np * K + (size_t)i * nkb * 4, rs.data() + (size_t)r * nkb, nkb * 4) != 0;
                         }
                     }
                     std::printf("%-8s T %4d x %-4s planes %d: actq rows differing from the reference %ld%s\n", c.name, T, xbf ? "bf16" : "f16",
@@ -236,7 +237,7 @@ int main(int argc, char** argv) {
                     t[3] = tensor(dsvh, RAD_F16, N, 1);
                     t[4] = tensor(c.stacked ? ds[c.plane + 1] : nullptr, RAD_F16, 1, K);
                     t[5] = tensor(y, RAD_BF16, T, N);
-                    t[6] = tensor(with_aq ? daq : nullptr, RAD_U8, T, rb);
+                    t[6] = tensor(with_aq ? daq : nullptr, RAD_U8, T, ld);
                     RadArgs a{};
                     a.p = p.data(); a.n_p = (int)p.size(); a.t = t; a.n_t = 7; a.world_size = 1;
                     const int64_t sb = RA->scratch(&a);

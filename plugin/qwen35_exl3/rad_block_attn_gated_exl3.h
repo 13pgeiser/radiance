@@ -24,6 +24,7 @@ struct AttnGatedEXL3 {
         rad_buf q    = 0;   /* [max_tok, q_dim]   de-interleaved, normed, rotated */
         rad_buf gate = 0;   /* [max_tok, q_dim]   sigmoid of the de-interleaved gate */
         rad_buf attn = 0;   /* [max_tok, q_dim]   attention output, then gated in place */
+        Exl3AqBuf* aq = nullptr;   /* AQ's shared row buffer (exl3_dense_op.h) */
     };
 
     struct Src {
@@ -45,6 +46,7 @@ struct AttnGatedEXL3 {
 
     rad_weight w_norm = 0, w_q_norm = 0, w_k_norm = 0;
     Exl3DenseWeight wt_qg{}, wt_k{}, wt_v{}, wt_o{};
+    Exl3Aq aq_in{}, aq_o{};   /* AQ: the norm for q / k / v, the gate's mul for o */
 
     rad_op op_norm = 0, op_qg = 0, op_kp = 0, op_vp = 0;
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
@@ -114,9 +116,14 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
 
-    op_qg = decl_exl3_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg);
-    op_kp = decl_exl3_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k);
-    op_vp = decl_exl3_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v);
+    RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
+                               w.aq, w.x, 0, w_norm, 0));
+    op_qg = decl_exl3_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
+                           Exl3Aq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
+    op_kp = decl_exl3_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in,
+                           Exl3Aq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_k));
+    op_vp = decl_exl3_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_v, w.h, w.v, &aq_in,
+                           Exl3Aq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_v));
 
     op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
@@ -166,7 +173,8 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                      RAD_NOWEIGHTS),
                  {w.attn, w.gate}, {w.attn});
 
-    op_o = decl_exl3_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, w.h);
+    RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, q_dim, "mul", 0.0, 0.0, g.act_dtype, {&wt_o}, w.aq, w.attn, w.gate, 0, 0));
+    op_o = decl_exl3_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, w.h, &aq_o, 0);
 
     if (g.world > 1)
         op_ar = rw(b, RAD_OP(b, "all_reduce",
@@ -194,10 +202,12 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch) const {
 
     const int64_t T = batch->n_tok;
 
-    RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    issue_exl3_proj(c, op_qg, T, wt_qg, w.h, w.qg);
-    issue_exl3_proj(c, op_kp, T, wt_k,  w.h, w.k);
-    issue_exl3_proj(c, op_vp, T, wt_v,  w.h, w.v);
+    /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes q / k / v's planes, not h */
+    const Exl3Aq* aqi = aq_in.issue(c, T);
+    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    issue_exl3_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi);
+    issue_exl3_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi);
+    issue_exl3_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi);
 
     RAD_ISSUE_N(c, op_q_norm, T * g.n_head,
                 bcol(w.qg, 0, g.head_dim, T), RAD_W(w_q_norm), brows(w.q, T));
@@ -219,9 +229,11 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch) const {
 
     RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
                 bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
-    RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
+    /* AQ: the gate's product goes straight to o's plane */
+    const Exl3Aq* aqo = aq_o.issue(c, T);
+    if (!aqo) RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
 
-    issue_exl3_proj(c, op_o, T, wt_o, w.attn, w.h);
+    issue_exl3_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
