@@ -13,6 +13,7 @@
 #include "exl3i_rate.hip.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
+#include "exl3i_abi.h"   // EXL3I_AQ_PRE_*
 #include "exl3i_8a8.hip.h"
 
 // ============================================================================= actq
@@ -115,20 +116,30 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
 }
 
 // ============================================================================= AQ: exl3i_actq (exl3i_abi.h version 3)
-// One wave a (row, 128-feature block): the block of x read once, then for each consumer i its plane exactly as
-// exl3i_a8_actq_kernel<1> makes it at a8g128 (rotate128_math with s_i, the wave's absmax, exl3i_a8_scale / _inv,
-// quant4): planes byte for byte the dense op's own. Packed rows: [planes][K] int8, then [planes][K / 128] f32.
-__global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
-  const int lane = (int)threadIdx.x % WAVE32;
-  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+// For each consumer i the plane exactly as exl3i_a8_actq_kernel<1> makes it at a8g128 (rotate128_math with s_i, the
+// wave's absmax, exl3i_a8_scale / _inv, quant4): planes byte for byte the dense op's own. Packed rows: [planes][K] int8,
+// then [planes][K / 128] f32. The 128 values a wave quantises are x's, or the producer stage's (pre), computed as
+// radiance's unfused op computes them and rounded to bf16 as it stores them (libr4d r4d_model_bf16.hip at v1.17.0:
+// rmsnorm_body, silu_mul_kernel, binary_kernel; the arithmetic below is theirs, -ffp-contract=off on both sides).
+
+// libr4d r4d_common.h's f32_to_bf16 / bf16_to_f32 (round to nearest even in software; a shift back)
+static __device__ __forceinline__ unsigned short aq_f2bf(float f) {
+  const unsigned u = __builtin_bit_cast(unsigned, f);
+  return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static __device__ __forceinline__ float aq_bf2f(unsigned short h) { return __builtin_bit_cast(float, (unsigned)h << 16); }
+static __device__ __forceinline__ v2u aq_pack4(const unsigned short* h) {
+  v2u v;
+  v[0] = (unsigned)h[0] | (unsigned)h[1] << 16;
+  v[1] = (unsigned)h[2] | (unsigned)h[3] << 16;
+  return v;
+}
+
+// One wave's 128 values (lane: features 4 lane .. 4 lane + 3 of block kb) into every consumer's plane of row `row`.
+static __device__ __forceinline__ void aq_planes(const Exl3iAqArgs& a, v2u x, int row, int kb, int lane, bool f16) {
   const int nkb = a.K / 128;
-  const long long task = (long long)blockIdx.x * 8 + wave;
-  if (task >= (long long)a.M * nkb) return;
-  const int row = (int)(task / nkb), kb = (int)(task % nkb);
-  const v2u x = *(const v2u*)((const unsigned short*)a.x + (size_t)row * a.x_pitch + (size_t)kb * 128 + 4 * lane);
   uint8_t* const o = a.out + (size_t)row * a.out_ld;
   float* const so = (float*)(o + (size_t)a.planes * a.K);
-  const bool f16 = a.x_bf16 == 0;
 #pragma unroll 1
   for (int i = 0; i < a.planes; i++) {
     const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + (size_t)kb * 128 + 4 * lane);
@@ -142,17 +153,109 @@ __global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
   }
 }
 
+// none / silu_mul / mul: one wave a (row, 128-feature block), the block read once for every consumer.
+template <int PRE>
+__global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+  const int nkb = a.K / 128;
+  const long long task = (long long)blockIdx.x * 8 + wave;
+  if (task >= (long long)a.M * nkb) return;
+  const int row = (int)(task / nkb), kb = (int)(task % nkb);
+  const size_t c = (size_t)kb * 128 + 4 * lane;
+  const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
+  v2u x;
+  if constexpr (PRE == EXL3I_AQ_PRE_NONE) {
+    x = *(const v2u*)(xr + c);
+  } else {
+    const v2u g = *(const v2u*)(xr + c);
+    const v2u u = PRE == EXL3I_AQ_PRE_SILU_MUL ? *(const v2u*)(xr + a.K + c)
+                                               : *(const v2u*)((const unsigned short*)a.x2 + (size_t)row * a.x2_pitch + c);
+    unsigned short hv[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const float gf = aq_bf2f((unsigned short)(g[j >> 1] >> (16 * (j & 1))));
+      const float uf = aq_bf2f((unsigned short)(u[j >> 1] >> (16 * (j & 1))));
+      // silu_mul_kernel: (g / (1 + expf(-g))) * u; binary_kernel (mul): u * v
+      hv[j] = PRE == EXL3I_AQ_PRE_SILU_MUL ? aq_f2bf((gf / (1.0f + expf(-gf))) * uf) : aq_f2bf(gf * uf);
+    }
+    x = aq_pack4(hv);
+    if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
+  }
+  aq_planes(a, x, row, kb, lane, PRE == EXL3I_AQ_PRE_NONE && a.x_bf16 == 0);
+}
+
+// rmsnorm: a workgroup of 256 a row. rmsnorm_body's sum of squares (r4d_lanes_sumsq: lane v adds columns v, v + 256, ...
+// in order; the wave's butterfly xor 16, 8, 4, 2, 1 -- r4d_wave_sum's exchanges and order, lane 0's sum kept; the wave
+// sums added from the first), its scale rsqrtf(ss / n + eps), its store bf16(x s (g + wadd)); then each wave its blocks.
+__global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
+  __shared__ float lds[8];
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+  const int row = (int)blockIdx.x;
+  const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
+  float ss = 0.0f;
+  {
+    unsigned i = threadIdx.x;
+    const unsigned n = (unsigned)a.K;
+    for (; i + 7 * 256 < n; i += 8 * 256) {   // r4d_lanes_sumsq's eight loads before their adds; the adds in order
+      float v[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(xr[i + k * 256]);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+    }
+    for (; i < n; i += 256) { const float v = aq_bf2f(xr[i]); ss += v * v; }
+  }
+  ss += __shfl_xor(ss, 16, WAVE32);
+  ss += __shfl_xor(ss, 8, WAVE32);
+  ss += __shfl_xor(ss, 4, WAVE32);
+  ss += __shfl_xor(ss, 2, WAVE32);
+  ss += __shfl_xor(ss, 1, WAVE32);
+  if (lane == 0) lds[wave] = ss;
+  __syncthreads();
+  float tot = 0.0f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) tot += lds[w];
+  const float sc = rsqrtf(tot / (float)a.K + a.eps);
+  const int nkb = a.K / 128;
+#pragma unroll 1
+  for (int kb = wave; kb < nkb; kb += 8) {
+    const size_t c = (size_t)kb * 128 + 4 * lane;
+    const v2u xv = *(const v2u*)(xr + c);
+    unsigned short hv[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const float g = a.g_f32 ? ((const float*)a.g)[c + j] : aq_bf2f(((const unsigned short*)a.g)[c + j]);
+      hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (g + a.wadd));
+    }
+    const v2u x = aq_pack4(hv);
+    if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
+    aq_planes(a, x, row, kb, lane, false);
+  }
+}
+
 extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
   if (!a || a->M < 1 || a->K < 128 || a->K % 128 || a->planes < 1 || a->planes > 4) return RAD_E_SHAPE;
   for (int i = 0; i < a->planes; i++)
     if (!a->s[i]) return RAD_E_INVAL;
   if (a->out_ld < (int64_t)a->planes * (a->K + 4 * (a->K / 128)) || a->out_ld % 4) return RAD_E_SHAPE;
+  if (a->pre != EXL3I_AQ_PRE_NONE && !a->x_bf16) return RAD_E_DTYPE;
+  if ((a->pre == EXL3I_AQ_PRE_RMSNORM && !a->g) || (a->pre == EXL3I_AQ_PRE_MUL && !a->x2)) return RAD_E_INVAL;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
   Exl3iAqArgs q = *a;
   void* args[] = {&q};
-  return hipLaunchKernel((const void*)exl3i_aq_actq_kernel, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,
-                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  const void* fn;
+  dim3 grid((unsigned)((tasks + 7) / 8));
+  switch (a->pre) {
+    case EXL3I_AQ_PRE_NONE: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE>; break;
+    case EXL3I_AQ_PRE_SILU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL>; break;
+    case EXL3I_AQ_PRE_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL>; break;
+    case EXL3I_AQ_PRE_RMSNORM: fn = (const void*)exl3i_aq_rmsnorm_kernel; grid = dim3((unsigned)a->M); break;
+    default: return RAD_E_INVAL;
+  }
+  return hipLaunchKernel(fn, grid, dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 // ============================================================================= wdec8

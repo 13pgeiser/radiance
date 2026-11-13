@@ -37,13 +37,19 @@ typedef struct Exl3iA8Args {
 } Exl3iA8Args;
 
 /* exl3i_actq (AQ): x [M, K] for up to four consumers' input scales s[i] -> out, packed per row as [planes][K] int8 then
- * [planes][K / 128] f32 (out_ld bytes a row) -- each plane the A8 path's own a8g128 quantisation (exl3i_a8_actq). */
+ * [planes][K / 128] f32 (out_ld bytes a row) -- each plane the A8 path's own a8g128 quantisation (exl3i_a8_actq) of x,
+ * or of the producer stage `pre` (EXL3I_AQ_PRE_*, exl3i_abi.h) applied to x: rmsnorm (gain g, eps, wadd), silu_mul
+ * (x [M, 2K], gate first), mul (x x x2); its bf16 value also to h when h is set. */
 typedef struct Exl3iAqArgs {
-    const void*  x;          /* [M][x_pitch] f16 | bf16 */
+    const void*  x;          /* [M][x_pitch] f16 | bf16 (bf16 for every pre but none) */
     const void*  s[4];       /* f16 [K] each, planes of them */
     uint8_t*     out;
-    int64_t      x_pitch, out_ld;
-    int32_t      M, K, planes, x_bf16;
+    const void*  x2;         /* pre mul: bf16 [M][x2_pitch] */
+    const void*  g;          /* pre rmsnorm: the gain, f32 (g_f32) | bf16 [K] */
+    void*        h;          /* optional: bf16 [M][h_pitch], the pre stage's value */
+    int64_t      x_pitch, out_ld, x2_pitch, h_pitch;
+    float        eps, wadd;
+    int32_t      M, K, planes, x_bf16, pre, g_f32;
 } Exl3iAqArgs;
 int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream);
 

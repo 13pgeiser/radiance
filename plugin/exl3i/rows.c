@@ -143,9 +143,10 @@ static const RadKernelInfo k_rows[] = {
         .name = "exl3i_actq", .op = EXL3I_OP_ACTQ, .family = "quant",
         .computes = "EXL3-V3's A8 activation quantiser for up to four consumers of one x (exl3i_abi.h version 3): per row "
                     "and consumer i, x x s_i rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own "
-                    "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32",
+                    "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32; with pre "
+                    "rmsnorm / silu_mul / mul of the producer's bf16 output (libr4d's arithmetic), optionally stored to h",
         .shape = "any M; K % 128; planes 1 .. 4",
-        .dtypes = "x f16 or bf16; s_i f16; out u8",
+        .dtypes = "x f16 or bf16 (bf16 with a pre stage); s_i f16; out u8; g f32 or bf16; x2, h bf16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_aq, .n_constraints = N_AQ,
         .launch = aq_launch, .opd_shape = exl3i_aq_shape,

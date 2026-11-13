@@ -2,7 +2,10 @@
 // (exl3i_ref_actq: the A8 path's own a8g128 arithmetic) byte for byte, and the dense op's A8 output with aq (its planes
 // at aq_plane of aq_planes) against its output quantising itself, byte for byte. Usage: test_aq EXL3I.so
 // Cases: gate_up (stacked, planes 1-2 of 3), gdn_qkv (plane 0 of 2), attn_k (plane 2 of 3), down (K 17408, 1 plane),
-// at 512 / 600 / 2048 rows, a bf16 and f16. Last line PASS / FAIL.
+// at 512 / 600 / 2048 rows, a bf16 and f16. With radiance's libr4d.so (second argument) also the producer stages: pre
+// rmsnorm / silu_mul / mul against libr4d's own unfused row (rmsnorm_bf16, silu_mul_bf16, mul_bf16) followed by the
+// plain actq -- the planes and h byte for byte (the oracle r4d_fuse.cpp uses for libr4d's own fusions).
+// Usage: test_aq EXL3I.so [LIBR4D.so]. Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_decode.h"
@@ -32,8 +35,115 @@ static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1) {
 }
 static void* dput(const void* h, size_t n) { void* d; HIPCHECK(hipMalloc(&d, n)); HIPCHECK(hipMemcpy(d, h, n, hipMemcpyHostToDevice)); return d; }
 
+// ---- the producer stages against libr4d's unfused rows
+static RadParam f64p(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
+
+static int test_pre(const char* r4d) {
+    if (!r4d) { std::printf("pre stages: SKIP (no libr4d.so given)\n"); return 0; }
+    void* h = dlopen(r4d, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { std::printf("dlopen %s: %s  FAIL\n", r4d, dlerror()); ++FAILS; return 1; }
+    auto cnt = (int (*)())dlsym(h, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo *rn = nullptr, *rs = nullptr, *rm = nullptr;
+    for (int i = 0; cnt && i < cnt(); ++i) {
+        if (!std::strcmp(at(i)->name, "rmsnorm_bf16")) rn = at(i);
+        if (!std::strcmp(at(i)->name, "silu_mul_bf16")) rs = at(i);
+        if (!std::strcmp(at(i)->name, "mul_bf16")) rm = at(i);
+    }
+    if (!rn || !rs || !rm) { std::printf("libr4d rows rmsnorm_bf16 / silu_mul_bf16 / mul_bf16 not found  FAIL\n"); ++FAILS; return 1; }
+    struct Case { const char* pre; int K, planes; bool hout; };
+    const Case cases[] = { { "rmsnorm", 5120, 3, false }, { "rmsnorm", 5120, 2, true }, { "rmsnorm", 5120, 2, false },
+                           { "silu_mul", 17408, 1, false }, { "mul", 6144, 1, false }, { "mul", 6144, 1, true } };
+    int n = 0;
+    for (const Case& c : cases)
+        for (int T : { 512, 600, 2048 }) {
+            const int K = c.K, np = c.planes, xw = !std::strcmp(c.pre, "silu_mul") ? 2 * K : K;
+            const int64_t rb = exl3i_aq_row_bytes(K, np);
+            // x: N(0, 1)-ish bf16 with a few large features (the residual stream's), x2 a gate in (0, 1)
+            std::vector<uint16_t> xh((size_t)T * xw), x2h((size_t)T * K);
+            for (size_t i = 0; i < xh.size(); ++i) {
+                float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f;
+                if ((rnd() & 1023) == 0) f *= 64.0f;
+                xh[i] = f2bf(f);
+            }
+            for (auto& q : x2h) q = f2bf((rnd() & 0xFFFF) / 65536.0f);
+            if (T == 600) for (int k = 0; k < xw; ++k) xh[(size_t)7 * xw + k] = 0;   // a zero row (rsqrt(eps))
+            std::vector<float> gain(K);
+            for (auto& g : gain) g = ((int)(rnd() & 0xFFFF) - 32768) / 65536.0f;   // zero-centred, wadd 1
+            std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
+            for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+            void *dx = dput(xh.data(), xh.size() * 2), *dx2 = dput(x2h.data(), x2h.size() * 2), *dg = dput(gain.data(), K * 4);
+            std::vector<void*> ds(np);
+            for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), K * 2);
+            void *dy, *dh, *dq0, *dq1;
+            HIPCHECK(hipMalloc(&dy, (size_t)T * K * 2));
+            HIPCHECK(hipMalloc(&dh, (size_t)T * K * 2));
+            HIPCHECK(hipMalloc(&dq0, (size_t)T * rb));
+            HIPCHECK(hipMalloc(&dq1, (size_t)T * rb));
+            HIPCHECK(hipMemset(dh, 0xA5, (size_t)T * K * 2));
+            // 1. libr4d's row -> y
+            int rc;
+            {
+                RadArgs a{};
+                a.world_size = 1;
+                if (!std::strcmp(c.pre, "rmsnorm")) {
+                    RadParam p[5] = { RAD_INT("M", T), RAD_INT("n", K), f64p("eps", 1e-6), RAD_STR("dtype", "bf16"), f64p("wadd", 1.0) };
+                    RadTensor t[3] = { tensor(dx, RAD_BF16, T, K), tensor(dg, RAD_F32, 1, K), tensor(dy, RAD_BF16, T, K) };
+                    t[1].rank = 1; t[1].shape[0] = K; t[1].stride[0] = 1;
+                    a.p = p; a.n_p = 5; a.t = t; a.n_t = 3;
+                    rc = rn->launch(&a, nullptr);
+                } else if (!std::strcmp(c.pre, "silu_mul")) {
+                    RadParam p[3] = { RAD_INT("M", T), RAD_INT("n", K), RAD_STR("dtype", "bf16") };
+                    RadTensor t[2] = { tensor(dx, RAD_BF16, T, 2 * K), tensor(dy, RAD_BF16, T, K) };
+                    a.p = p; a.n_p = 3; a.t = t; a.n_t = 2;
+                    rc = rs->launch(&a, nullptr);
+                } else {
+                    RadParam p[3] = { RAD_INT("M", T), RAD_INT("n", K), RAD_STR("dtype", "bf16") };
+                    RadTensor t[3] = { tensor(dx, RAD_BF16, T, K), tensor(dx2, RAD_BF16, T, K), tensor(dy, RAD_BF16, T, K) };
+                    a.p = p; a.n_p = 3; a.t = t; a.n_t = 3;
+                    rc = rm->launch(&a, nullptr);
+                }
+            }
+            // 2. the plain actq of y; 3. the fused actq of x
+            auto actq = [&](const char* pre, void* x, int w, void* out, bool hout) {
+                RadParam p[6] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("pre", pre),
+                                  f64p("eps", 1e-6), f64p("wadd", 1.0) };
+                RadTensor t[EXL3I_AQ_N_OPD]{};
+                t[0] = tensor(x, RAD_BF16, T, w);
+                for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
+                t[5] = tensor(out, RAD_U8, T, rb);
+                t[6] = tensor(!std::strcmp(pre, "mul") ? dx2 : nullptr, RAD_BF16, T, K);
+                t[7] = tensor(!std::strcmp(pre, "rmsnorm") ? dg : nullptr, RAD_F32, 1, K);
+                t[8] = tensor(hout ? dh : nullptr, RAD_BF16, T, K);
+                RadArgs a{};
+                a.p = p; a.n_p = 6; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+                return RQ->launch(&a, nullptr);
+            };
+            const int r0 = actq("none", dy, K, dq0, false), r1 = actq(c.pre, dx, xw, dq1, c.hout);
+            HIPCHECK(hipDeviceSynchronize());
+            std::vector<uint8_t> q0((size_t)T * rb), q1((size_t)T * rb);
+            std::vector<uint16_t> y((size_t)T * K), hh((size_t)T * K);
+            HIPCHECK(hipMemcpy(q0.data(), dq0, q0.size(), hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(q1.data(), dq1, q1.size(), hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(y.data(), dy, y.size() * 2, hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(hh.data(), dh, hh.size() * 2, hipMemcpyDeviceToHost));
+            long dq = 0, dhv = 0;
+            for (size_t i = 0; i < q0.size(); ++i) dq += q0[i] != q1[i];
+            if (c.hout) for (size_t i = 0; i < y.size(); ++i) dhv += y[i] != hh[i];
+            else for (size_t i = 0; i < hh.size(); ++i) dhv += hh[i] != 0xA5A5;   // h absent: untouched
+            const bool bad = rc != RAD_OK || r0 != RAD_OK || r1 != RAD_OK || dq || dhv;
+            std::printf("pre %-8s K %5d T %4d planes %d h %d: libr4d row + actq vs fused: %ld of %zu plane bytes differ, "
+                        "h %ld differ%s\n", c.pre, K, T, np, (int)c.hout, dq, q0.size(), dhv, bad ? "  FAIL" : "");
+            FAILS += bad; ++n;
+            HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dx2)); HIPCHECK(hipFree(dg)); HIPCHECK(hipFree(dy)); HIPCHECK(hipFree(dh));
+            HIPCHECK(hipFree(dq0)); HIPCHECK(hipFree(dq1));
+            for (void* d : ds) HIPCHECK(hipFree(d));
+        }
+    return n;
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: test_aq EXL3I.so\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: test_aq EXL3I.so [LIBR4D.so]\n"); return 2; }
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
     auto inf = (const RadPluginInfo* (*)())dlsym(h, "rad_plugin_info");
@@ -152,6 +262,7 @@ int main(int argc, char** argv) {
                 HIPCHECK(hipFree(dy0)); HIPCHECK(hipFree(dy1));
                 for (void* d : ds) HIPCHECK(hipFree(d));
             }
+    n += test_pre(argc > 2 ? argv[2] : nullptr);
     std::printf("%d checks\n%s (%d failures)\n", n, FAILS ? "TEST_AQ FAIL" : "TEST_AQ PASS", FAILS);
     return FAILS ? 1 : 0;
 }
