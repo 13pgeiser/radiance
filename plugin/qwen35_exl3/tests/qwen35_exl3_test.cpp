@@ -570,6 +570,22 @@ void test_media_and_dflash2() {
         for (const auto& w : b0.weights) assert(w.name.rfind("v.", 0) != 0 && w.name.rfind("dflash.", 0) != 0);
         printf("  -> OK (max_spec 0, no media: no drafter, no taps, no tower)\n");
     }
+    {   /* media asked for, but the container packed text-only (vision_config kept, no v.* weights): text only */
+        RadBuilder b1;
+        b1.encs = { { "blk.", enc4 }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
+        assert(qwen35_exl3::declare(&b1, mk.meta(), &ctx) == RAD_OK);
+        assert(b1.encoder_name.empty());
+        int n_scatter = 0;
+        for (const auto& o : b1.ops) n_scatter += o.op == "scatter_rows";
+        for (const auto& w : b1.weights) assert(w.name.rfind("v.", 0) != 0);
+        assert(n_scatter == 0 && b1.drafter.kind == RAD_DRAFT_BLOCK);
+        const auto pre1 = kit(b1, {}, { 32, 32 });
+        const auto v1 = run_passes(b1, qwen35_exl3::step, { pre1.get() });
+        assert(steps_ok(v1) && report_lint(lint_step(b1, view(v1))) == 0);
+        printf("  -> OK (a text-only container with vision_config: no tower, no scatter, the drafter still declared)\n");
+    }
 }
 
 int main() {
