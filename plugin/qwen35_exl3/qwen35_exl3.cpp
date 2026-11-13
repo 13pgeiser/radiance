@@ -50,6 +50,8 @@ struct Model {
     rad_buf b_gdec = 0, b_beta = 0, b_kkt = 0, b_go = 0;
     /* MLP */
     rad_buf b_mlp_gate_up = 0, b_ffn = 0;
+    /* AQ: the producers' int8 rows for their exl3i A8 consumers (declared by the first site that turns on) */
+    Exl3AqBuf aq{};
 
     /* Vocabulary edges */
     rad_weight      w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_out_norm = 0;
@@ -234,6 +236,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_mlp_gate_up = decl_b(b, nm.f("mlp_gate_up"), g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn      = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
 
+    /* AQ's widest row: the attention norm's three planes, down's (K n_ff), o's (K q_dim), GDN's / gate_up's two */
+    m.aq.name  = nm.f("aq");
+    m.aq.rows  = g.max_tok;
+    m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
+
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
     m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
@@ -309,15 +316,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Trunk layers */
     AttnGatedEXL3::Wire aw{};
     aw.x = m.b_x; aw.h = m.b_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
-    aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn;
+    aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn; aw.aq = &m.aq;
 
     GdnEXL3::Wire gw{};
     gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.a = m.b_ga; gw.b = m.b_gb; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
-    gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go;
+    gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go; gw.aq = &m.aq;
 
     MlpEXL3::Wire mw{};
-    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn;
+    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn; mw.aq = &m.aq;
 
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
