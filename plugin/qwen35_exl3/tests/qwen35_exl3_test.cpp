@@ -37,6 +37,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -517,6 +518,12 @@ void test_media_and_dflash2() {
     RadBuilder b;
     assert(build(b, 7, 1024) == RAD_OK);
     assert(b.encoder_name == "vision" && b.encoder.max_patches == 1024);
+    {   /* every declared name mapped once (the builder refuses a second COPY map of one weight; the fakes record it) */
+        std::map<std::string, int> nmap;
+        for (const auto& mp : b.maps) ++nmap[mp.declared];
+        for (const auto& [k, n] : nmap) { if (n != 1) fprintf(stderr, "    '%s' mapped %d times\n", k.c_str(), n); assert(n == 1); }
+        assert(nmap.count("v.patch.weight") == 1);
+    }
     assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter.depth == 7 && b.drafter.block == 8 && b.drafter.mask_token == 248070);
     int n_cast = 0, n_sel = 0, n_scatter = 0;
     for (const auto& o : b.ops) {
