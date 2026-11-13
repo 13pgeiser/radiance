@@ -161,6 +161,11 @@ set(R4D_UNITS
   # plane more. Same bands and fold as the OCP rows; the meta multipliers ride r4d_m2xfp4.h's table.
   "r4d_gemm_m2xfp4a8_tiled|"
   "r4d_gemm_m2xfp4a8_decode|"
+  # NVFP4 (W4A16): the checkpoint's own planes (e2m1 codes, e4m3 scales, one f32 global),
+  # read in place. The device kernels, and the row entry (decode GEMV, prefill dequant to
+  # the bf16 gemm_nt).
+  "r4d_nvfp4a16_kernels|"
+  "r4d_gemm_nvfp4a16|"
   # Block-scaled FP8 (the format Qwen3.8-27B-FP8 ships in). The 128x128 block is fixed by the
   # checkpoint, and the entry points reject a mismatch.
   "r4d_gemm_fp8a16_nt_m1|"

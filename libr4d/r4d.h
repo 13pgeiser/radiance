@@ -625,6 +625,12 @@ int  r4d_gemm_mxfp4a8_tiled_group(void);
 // The decode band (M <= 128) is r4d_rad_gemm_mxfp4a8_decode only: its split-K partial is the op's
 // scratch, which only the plugin ABI provides.
 int  r4d_gemm_mxfp4a8_decode_max_m(void);
+// NVFP4 (W4A16): the checkpoint's own planes (e2m1 codes [N, K/2], an e4m3 scale per 16 of K,
+// one f32 global per tensor in b_ref), read in place. The decode band (M <= 16) is the GEMV of
+// r4d_nvfp4a16_kernels.hip only: its split-K partial is the op's scratch, which only the plugin
+// ABI provides. M > 16 dequants to bf16 in the scratch and runs r4d_gemm_bf16_nt_m64 /
+// r4d_gemm_bf16_nt_tiled.
+int  r4d_gemm_nvfp4a16_max_m(void);
 
 // ---- Block-scaled FP8, as checkpoints ship it -------------------------------------------------
 //

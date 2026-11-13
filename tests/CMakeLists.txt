@@ -959,6 +959,17 @@ if(TARGET nemotron35_device_test)
   endif()
 endif()
 
+# The NVFP4 row's device test: random ModelOpt NVFP4 planes held to a double dequant reference.
+if(TARGET r4d_nvfp4a16_device_test)
+  set_target_properties(r4d_nvfp4a16_device_test PROPERTIES ENABLE_EXPORTS ON)
+  if(TARGET libr4d)
+    add_dependencies(r4d_nvfp4a16_device_test libr4d)
+    add_test(NAME r4d_nvfp4a16_device_test_card COMMAND r4d_nvfp4a16_device_test)
+    set_tests_properties(r4d_nvfp4a16_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
+  endif()
+endif()
+
 # Large BF16 GEMMs require real device memory; ordinary host entries skip them.
 if(TARGET r4d_bf16_capacity_test)
   set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)

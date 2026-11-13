@@ -5752,6 +5752,15 @@ static const RadConstraint cGemmM2xfp4A8Decode[] = {
 static const RadConstraint cGemmM2xfp4A8Tiled[] = {
     C_GE("M", 1), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "m2xfp4"),
 };
+/* NVFP4 (W4A16): the checkpoint's own planes (r4d_gemm_nvfp4a16.hip). The dtype string alone
+ * separates it: the weight is read in place (codes [N, K/2], e4m3 scale [N, K/16], the f32
+ * global in b_ref), with no fragment order, so the row carries no layout hooks. K % 256 is the
+ * decode kernel's unit and N % 16 its column tile; the group is 16, fixed by the format. One row
+ * over the whole M band: the decode kernel serves M <= 64 (r4d_gemm_nvfp4a16_max_m), M > 64
+ * dequants to bf16 in the op's scratch and runs the bf16 gemm_nt. */
+static const RadConstraint cGemmNvfp4A16[] = {
+    C_GE("M", 1), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", 16), C_IN("dtype", "nvfp4a16"),
+};
 /* r4d_gemm_w8a8_tiled: the same kernel at radix 8. Its asym arm is not declared in r4d.h, so
  * `w8a8_asym` is absent from the dtype set. */
 static const RadConstraint cGemmW8A8Tiled[] = {
@@ -9207,6 +9216,21 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cGemmM2xfp4A8Tiled), ROW(tGemmMxfp4Tiled), nullptr,
   nullptr, nullptr, r4d_rad_gemm_m2xfp4a8_tiled, r4d_rad_gemm_m2xfp4a8_tiled_scratch,
   r4d_rad_layout_m2xfp4, r4d_rad_relayout_m2xfp4 },
+/* NVFP4 (W4A16): the checkpoint's own planes, read in place, so no layout hooks (stored as is).
+ * Decode band M <= 64: the GEMV at M = 1, the flat-in-M WMMA at M = 2..64. M > 64: the dequant
+ * to bf16 in the op's scratch, then the bf16 gemm_nt. */
+{ "gemm_nvfp4a16", "gemm_nt_q", "gemm",
+  "native NVFP4 GEMM over the checkpoint's own planes, read in place: a bf16 WMMA with the "
+  "weight as the B operand for the decode band (M = 1..64, a row's bits the same at every M), "
+  "and a dequant to bf16 plus the bf16 gemm_nt for prefill row counts",
+  "any M; K a multiple of 256, N of 16; group 16; b_ref (the f32 global) required; the prefill "
+  "dequant in the op's scratch",
+  "bf16 A, e2m1 codes with an e4m3 scale per 16 K and one f32 global per tensor, bf16 C, "
+  "fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNvfp4A16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_nvfp4a16, r4d_rad_gemm_nvfp4a16_scratch,
+  nullptr, nullptr, nullptr, nullptr },
 
 /* Band read off the entry point's own rejection tests. */
 { "gemm_w4a8_prefill", "gemm_nt_q", "gemm",

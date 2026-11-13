@@ -558,6 +558,10 @@ int r4d_rad_gemm_m2xfp4a8_tiled(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_m2xfp4a8_tiled_scratch(const RadArgs*);
 int r4d_rad_gemm_m2xfp4a8_decode(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_m2xfp4a8_decode_scratch(const RadArgs*);
+/* NVFP4 (W4A16): the checkpoint's own planes, read in place; the decode GEMV band and the
+ * prefill dequant into the bf16 gemm_nt (r4d_gemm_nvfp4a16.hip). */
+int r4d_rad_gemm_nvfp4a16(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_nvfp4a16_scratch(const RadArgs*);
 int r4d_rad_gemm_mxfp4a8_gated_wide(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_mxfp4a8_gated_wide_scratch(const RadArgs*);
 int r4d_rad_dequant_w4      (const RadArgs*, RadStream);
