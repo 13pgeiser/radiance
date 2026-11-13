@@ -3,6 +3,11 @@
  * Derived from Radiance's arch/common/rad_block_gdn.h:
  * Replaces projection gemm_nt declarations (op_in, op_z, op_out) with exl3_dense.
  * Keeps RMSNorm, conv prep / update, kkt solve, chunk scan, gated rmsnorm, and recurrent update.
+ *
+ * The gate and beta projections (a / b) are plain bf16 by default, two gemm_nt launches. A container that holds
+ * them as one trellis weight `ssm_ab` (Config::ab_rows > 0: a's rows, b's, then padding to a multiple of 128, as the
+ * quantizer's LDLQ needs) serves them as one exl3 / exl3i projection in the qkv / z input group (its activation
+ * mode, its plane of the group's AQ site), and the GDN ops read a and b as column views of its output (#178-02).
  */
 #ifndef RAD_BLOCK_GDN_EXL3_H
 #define RAD_BLOCK_GDN_EXL3_H
@@ -24,7 +29,8 @@ struct GdnEXL3 {
         int64_t head_v     = 0;
         int64_t conv_width = 4;
         int64_t chunk      = 64;   /* the chunked-scan interval, and checkpoint interval */
-        int64_t a_rows = 0, b_rows = 0;   /* the plain gate and beta projection rows */
+        int64_t a_rows = 0, b_rows = 0;   /* the gate and beta projection rows */
+        int64_t ab_rows = 0;   /* > 0: a | b | padding as one trellis weight of ab_rows rows (ssm_ab); 0: plain a, b */
 
         int64_t k_dim()    const { return n_head_k * head_k; }
         int64_t v_dim()    const { return n_head_v * head_v; }
@@ -38,6 +44,7 @@ struct GdnEXL3 {
         rad_buf in   = 0;   /* [max_tok, conv_dim]         [q|k|v], pre-convolution */
         rad_buf a    = 0;   /* [max_tok, a_rows]           the gate, plain bf16 */
         rad_buf b    = 0;   /* [max_tok, b_rows]           the beta, plain bf16 */
+        rad_buf ab   = 0;   /* [max_tok, ab_rows]          ssm_ab's output: a | b | padding (fused layers only) */
         rad_buf z    = 0;   /* [max_tok, v_dim]            the output gate */
         rad_buf q    = 0;   /* [max_tok, n_head_k, head_k] post-convolution, l2-normed */
         rad_buf k    = 0;   /* [max_tok, n_head_k, head_k] */
@@ -72,10 +79,11 @@ struct GdnEXL3 {
     rad_weight w_norm = 0, w_conv = 0;
     rad_weight w_a_log = 0, w_dt_bias = 0, w_out_norm = 0;
     Exl3DenseWeight wt_in{}, wt_z{}, wt_out{};
-    Exl3Aq aq_in{};   /* AQ: the norm for qkv / z (h still written: a / b read it) */
+    Exl3DenseWeight wt_ab{};   /* fused layers: a | b | padding, a trellis weight in the qkv / z group */
+    Exl3Aq aq_in{};   /* AQ: the norm for qkv / z (and ssm_ab); h still written when plain a / b read it */
     rad_weight w_a = 0, w_b = 0;   /* the plain gate and beta projections */
 
-    rad_op op_norm = 0, op_in = 0, op_a = 0, op_b = 0, op_z = 0;
+    rad_op op_norm = 0, op_in = 0, op_a = 0, op_b = 0, op_ab = 0, op_z = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     rad_op op_out = 0, op_ar = 0, op_add = 0;
@@ -92,6 +100,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         cfg.conv_width <= 0 || cfg.chunk <= 0)
         return RAD_E_INVAL;
 
+    if (cfg.ab_rows > 0 && (cfg.ab_rows < cfg.a_rows + cfg.b_rows || cfg.ab_rows % 128 || !w.ab)) return RAD_E_INVAL;
     if (cfg.n_head_v % cfg.n_head_k != 0) {
         fprintf(stderr, "radiance: %lld value heads is not a multiple of %lld key heads\n",
                 (long long)cfg.n_head_v, (long long)cfg.n_head_k);
@@ -108,7 +117,8 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * EXL3 exports hold them unquantised, and the fused ssm_in (q|k|v|a|b) is not in 128s at
      * this model (10416 rows), so ssm_qkv is the one exl3 weight and the GDN ops take a/b as
      * their separate optional gate and beta operands. The a/b name maps are the model's (every
-     * GDN layer, before the buffer plan): only ssm_qkv is mapped here. */
+     * GDN layer, before the buffer plan): only ssm_qkv is mapped here. A fused layer's ssm_ab (a | b | padding)
+     * is mapped there too, and is a trellis weight (the model's declare looked). */
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_qkv.weight", l), src.in_qkv));
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_z.weight", l),      src.in_z));
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d.weight", l), src.conv1d));
@@ -125,16 +135,24 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_qkv.weight", l), cfg.conv_dim(), g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.in_qkv,
                                   3, qkv_parts, &wt_in));
-    w_a = decl_w(b, nm.f("blk.%d.ssm_a.weight", l), RAD_BF16, {cfg.a_rows, g.n_embd},
-                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
-    w_b = decl_w(b, nm.f("blk.%d.ssm_b.weight", l), RAD_BF16, {cfg.b_rows, g.n_embd},
-                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
+    if (cfg.ab_rows > 0) {
+        RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_ab.weight", l), cfg.ab_rows, g.n_embd,
+                                      RAD_SHARD_ROW, grp_layer(l), nm.f("blk.%d.ssm_ab.weight", l),
+                                      0, nullptr, &wt_ab));
+        if (!wt_ab.is_exl3) return RAD_E_FORMAT;
+    } else {
+        w_a = decl_w(b, nm.f("blk.%d.ssm_a.weight", l), RAD_BF16, {cfg.a_rows, g.n_embd},
+                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
+        w_b = decl_w(b, nm.f("blk.%d.ssm_b.weight", l), RAD_BF16, {cfg.b_rows, g.n_embd},
+                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
+    }
 
     /* ssm_z EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_z.weight", l), v_dim, g.n_embd,
                                   RAD_SHARD_ROW, grp_layer(l), src.in_z,
                                   0, nullptr, &wt_z));
-    RAD_ARCH_TRY(exl3_act_same("ssm qkv / z", l, {&wt_in, &wt_z}));
+    if (cfg.ab_rows > 0) RAD_ARCH_TRY(exl3_act_same("ssm qkv / z / ab", l, {&wt_in, &wt_z, &wt_ab}));
+    else                 RAD_ARCH_TRY(exl3_act_same("ssm qkv / z", l, {&wt_in, &wt_z}));
 
     w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l),     RAD_BF16,
                         {conv_dim, cfg.conv_width},
@@ -157,23 +175,38 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)), {w.x}, {w.h});
 
-    RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_in, &wt_z}, w.aq, w.x,
-                               0, w_norm, w.h));
-    op_in = decl_exl3_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
-                           Exl3Aq::plane_of({&wt_in, &wt_z}, &wt_in));
-    /* a/b: plain bf16 projections, the GDN ops' separate gate and beta operands. */
-    op_a = rw(b, RAD_OP(b, "gemm_nt",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.a_rows),
-                                   RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(w_a)),
-                 {w.h}, {w.a});
-    op_b = rw(b, RAD_OP(b, "gemm_nt",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.b_rows),
-                                   RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(w_b)),
-                 {w.h}, {w.b});
-    op_z  = decl_exl3_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z, &aq_in,
-                           Exl3Aq::plane_of({&wt_in, &wt_z}, &wt_z));
+    if (cfg.ab_rows > 0) {
+        /* ssm_ab is the site's third consumer: its own plane (its suh is its own after the scale refit), the same
+         * launch; nothing reads h on the AQ path then, so the site does not write it */
+        RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
+                                   {&wt_in, &wt_z, &wt_ab}, w.aq, w.x, 0, w_norm, 0));
+        op_in = decl_exl3_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
+                               Exl3Aq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
+        op_ab = decl_exl3_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h, w.ab, &aq_in,
+                               Exl3Aq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_ab));
+        op_z  = decl_exl3_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z, &aq_in,
+                               Exl3Aq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_z));
+    } else {
+        RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_in, &wt_z}, w.aq,
+                                   w.x, 0, w_norm, w.h));
+        op_in = decl_exl3_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
+                               Exl3Aq::plane_of({&wt_in, &wt_z}, &wt_in));
+        /* a/b: plain bf16 projections, the GDN ops' separate gate and beta operands. */
+        op_a = rw(b, RAD_OP(b, "gemm_nt",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.a_rows),
+                                       RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                            RAD_WEIGHTS(w_a)),
+                     {w.h}, {w.a});
+        op_b = rw(b, RAD_OP(b, "gemm_nt",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.b_rows),
+                                       RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                            RAD_WEIGHTS(w_b)),
+                     {w.h}, {w.b});
+        op_z  = decl_exl3_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z,  w.h, w.z, &aq_in,
+                               Exl3Aq::plane_of({&wt_in, &wt_z}, &wt_z));
+    }
+    /* the gate and beta as the GDN ops read them: ssm_ab's output (column views at issue) or the plain pair */
+    const bool fused = cfg.ab_rows > 0;
 
     /* ---- chunked path (prefill) */
     op_conv_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
@@ -181,7 +214,8 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                      RAD_INT("head_v", cfg.head_v), RAD_INT("chunk", cfg.chunk),
                                      RAD_INT("conv_width", cfg.conv_width)),
                           RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
-                      {w.in, w.a, w.b}, {w.q, w.k, w.v, w.gdec, w.beta});
+                      fused ? std::initializer_list<rad_buf>{w.in, w.ab} : std::initializer_list<rad_buf>{w.in, w.a, w.b},
+                      {w.q, w.k, w.v, w.gdec, w.beta});
     op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
                      RAD_NOWEIGHTS),
@@ -215,7 +249,9 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                  RAD_STR("state_form",
                                          g.max_spec > 0 ? "anchor" : "per_candidate")),
                       RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
-                  {w.q, w.k, w.v, w.a, w.b, w.z}, {w.o});
+                  fused ? std::initializer_list<rad_buf>{w.q, w.k, w.v, w.ab, w.z}
+                        : std::initializer_list<rad_buf>{w.q, w.k, w.v, w.a, w.b, w.z},
+                  {w.o});
 
     op_out = decl_exl3_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h);
 
@@ -247,13 +283,22 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t S        = batch->n_seq;
     const int64_t conv_dim = cfg.conv_dim();
 
-    /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes qkv / z's planes and h (for a / b) in one launch */
+    /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes qkv / z's planes (and ssm_ab's, or h for plain a / b) in one
+     * launch */
     const Exl3Aq* aqi = aq_in.issue(c, T);
     if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
     issue_exl3_proj(c, op_in, T, wt_in, w.h, w.in, aqi);
-    RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a, T));
-    RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
+    const bool fused = cfg.ab_rows > 0;
+    if (fused) {
+        issue_exl3_proj(c, op_ab, T, wt_ab, w.h, w.ab, aqi);
+    } else {
+        RAD_ISSUE(c, op_a, brows(w.h, T), RAD_W(w_a), brows(w.a, T));
+        RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
+    }
     issue_exl3_proj(c, op_z,  T, wt_z,  w.h, w.z, aqi);
+    /* the gate and beta over n rows: column views of ssm_ab's output, or the plain buffers */
+    auto ga = [&](int64_t n) { return fused ? bcol(w.ab, 0, cfg.a_rows, n) : brows(w.a, n); };
+    auto gb = [&](int64_t n) { return fused ? bcol(w.ab, cfg.a_rows, cfg.b_rows, n) : brows(w.b, n); };
 
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
@@ -270,7 +315,7 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
         RAD_ISSUE_N(c, op_recur, qd,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT),
-                    brows(w.a, DT), brows(w.b, DT),
+                    ga(DT), gb(DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -282,7 +327,7 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE(c, op_conv_prep,
                   brows(w.in, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  brows(w.a, T), brows(w.b, T),
+                  ga(T), gb(T),
                   praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
                   praw(batch->ctx_lens + D, RAD_I32, P),
                   brows(w.q, T), brows(w.k, T), brows(w.v, T),
