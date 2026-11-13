@@ -59,11 +59,20 @@
 #define EXL3I_DEC_Q 1
 #endif
 // The decode form's (MT 1, no PREP) load stages: k steps of weight words and activation fragments in flight a wave.
+// 3 (#175 w137; was the prefill forms' 2): at T 1 on the R9700 the 48 : 16 layer x0.94-0.996 at every K from 2 to 7 and
+// the LM head x0.92-0.96 at fractional K from 4.125 (K4.125 531 -> 577 GB/s; the ablation's floor 621), x1.05 at K2,
+// +-1.5% at K2.5 / K4 / K6: a fractional tile's decode (more VALU, a fourth word) no longer hides behind two stages of
+// loads. T 4 / 8 +-1.5% (K6.5 x0.93-0.97). Same bits.
 #ifndef EXL3I_DEC_PF
-#define EXL3I_DEC_PF EXL3R4D_NT_PF
+#define EXL3I_DEC_PF 3
 #endif
 #ifndef EXL3R4D_NT_KX_BUF
 #define EXL3R4D_NT_KX_BUF 1
+#endif
+// The three-word runs (integer K7, fractional K5.125-7.875) by buffer loads too (#175 w137): they took the global form,
+// a 64-bit address add a word (12 a K step at NPW 2), and 140 VGPRs against 88-94 at the two-word rates.
+#ifndef EXL3I_NW3_BUF
+#define EXL3I_NW3_BUF 1
 #endif
 #ifndef EXL3R4D_NT_EPIC
 #define EXL3R4D_NT_EPIC 1
@@ -231,7 +240,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
       __builtin_amdgcn_make_buffer_rsrc((void*)abase, (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const unsigned bso = (unsigned)(tile0 * WORDS * 4);
   [[maybe_unused]] const unsigned bwm = wvo[0][0], bw0 = wvo[0][1], bwp = wvo[1][NW - 1];
-  constexpr bool kBuf = EXL3R4D_BUF && NW == 2 && (R::K4 || EXL3R4D_NT_KX_BUF);
+  constexpr bool kBuf = EXL3R4D_BUF && (NW == 2 || EXL3I_NW3_BUF) && (R::K4 || EXL3R4D_NT_KX_BUF);
   constexpr int kAux = EXL3R4D_NT ? 1 : 0;
 
 #define NT_LOAD(ks, W_, A_)                                                        \
