@@ -313,8 +313,9 @@ struct LatentMoe {
         /* The shared expert over the hidden state, this rank's slice of its 5376 columns. */
         if (sh_w > 0) {
             const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
-            RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
-                                       { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
+            if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
+                RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
+                                           { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
             RAD_ARCH_TRY(sh_up.declare(b, nm, g, nm.f("blk.%d.ffn_up_shexp", l), sh_w, g.n_embd,
                                        RAD_SHARD_ROW, grp,
                                        { nm.ckpt("%s.shared_experts.up_proj.weight", pre) }, w.h,
@@ -856,14 +857,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             c.n_ff_exp = s.ff[(size_t)l];
             for (int q = 0; q < 4; ++q) c.ff_lo4[q] = c.ff_hi4[q] = 0;
         }
-    /* The shared expert's slice: even, or slice_of's whole blocks. */
+    /* The shared expert's slice: even, or slice_of's whole blocks. A block is fp8's 128 columns, or
+     * what a llama.cpp block covers along K when the release stores the down projection so: a
+     * rank's columns of gemm_nt_ggml are whole blocks, and NVIDIA's IQ2_XXS 5376 = 21 x 256 splits
+     * 11 + 10 over two ranks. The probe maps each down projection here, before the layers. */
+    m.layers.resize((size_t)s.n_layer);
+    int64_t sh_unit = RAD_FP8_BLOCK;
+    for (int l = 0; s.ff_shared > 0 && l < (int)s.n_layer; ++l) {
+        if (s.kind[(size_t)l] != kMoe) continue;
+        const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
+        RAD_ARCH_TRY(m.layers[(size_t)l].moe.sh_down.probe(
+            b, nm, g, dn,
+            { nm.ckpt("language_model.backbone.layers.%d.mixer.shared_experts.down_proj.weight", l) }));
+        RadEncoding e{};
+        int64_t blk = 0;
+        if (weight_enc(b, nm.f("%s.weight", dn), &e) && ggml_type_of(e, &blk) && blk > sh_unit)
+            sh_unit = blk;
+    }
     int64_t sh_lo = 0, sh_hi = 0, sh_w = s.ff_shared / world;
     {
-        const int64_t sb = s.ff_shared / RAD_FP8_BLOCK;
+        const int64_t sb = s.ff_shared / sh_unit;
         if (sb % world) {
             slice_of(sb, world, g.rank, 0, &sh_lo, &sh_hi);
-            sh_lo *= RAD_FP8_BLOCK;
-            sh_hi *= RAD_FP8_BLOCK;
+            sh_lo *= sh_unit;
+            sh_hi *= sh_unit;
             sh_w = sh_hi - sh_lo;
         }
     }
@@ -950,7 +967,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.kind = s.kind[(size_t)l];
