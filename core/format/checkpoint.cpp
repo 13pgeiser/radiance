@@ -1718,21 +1718,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         if (!(m > 0.0f) || !std::isfinite(m))
             return refuse(RAD_E_FORMAT, "'" + s2->name + "' is not a usable f32 multiplier: " +
                                         std::to_string(m));
-        const int64_t nsc = N * (K / 16);
-        auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 4);
-        float* tab = reinterpret_cast<float*>(raw.get());
-        const uint8_t* sb = (const uint8_t*)s->data;
-        for (int64_t i = 0; i < nsc; ++i) {
-            tab[i] = rad_fp8e4m3_to_f32(sb[(size_t)i]) * m;
-            if (!std::isfinite(tab[i]))
-                return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
-                                            "at element " + std::to_string(i));
-        }
-        owned_.push_back(std::move(raw));
-        SrcTensor sv = *s;
-        sv.rad_dtype = RAD_F32;
-        sv.data      = owned_.back().get();
-        sv.bytes     = nsc * 4;
+        SrcTensor sv = *s;   /* keep e4m3 as F8E4M3 */
         SrcTensor pv = *p;
         pv.rad_dtype = RAD_FP4E2M1;
         pv.shape     = { N, K };
@@ -1740,6 +1726,11 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         *codes = &sliced_.back();
         sliced_.push_back(std::move(sv));
         *scale = &sliced_.back();
+        /* Store the f32 global as a 1-element plane for the scale.1 encoding role. */
+        SrcTensor gv = *s2;
+        gv.shape     = { 1 };
+        sliced_.push_back(std::move(gv));
+        imported_global_[name] = &sliced_.back();
         imported_[name] = { *codes, *scale };
         return RAD_OK;
     }
@@ -1893,6 +1884,10 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
 const SrcTensor* Checkpoint::import_meta(const std::string& name) const {
     auto it = imported_meta_.find(name);
     return it == imported_meta_.end() ? nullptr : it->second;
+}
+const SrcTensor* Checkpoint::import_global(const std::string& name) const {
+    auto it = imported_global_.find(name);
+    return it == imported_global_.end() ? nullptr : it->second;
 }
 
 int Checkpoint::open(const std::string& path) {
@@ -2925,21 +2920,40 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
          * (the scale is derived), so the loader refuses it and rad-convert decodes it for a
          * recipe. Joined only along rows: the planes and the f32 read follow the pieces row by
          * row. */
-        bool f32 = true;
-        for (const SrcTensor* s : out->scales) f32 = f32 && s->rad_dtype == RAD_F32;
-        if (!f32) {
+        bool all_e4m3 = true, all_f32 = true;
+        for (const SrcTensor* s : out->scales) {
+            all_e4m3 = all_e4m3 && s->rad_dtype == RAD_F8E4M3;
+            all_f32  = all_f32  && s->rad_dtype == RAD_F32;
+        }
+        if (!all_e4m3 && !all_f32) {
             out->why = "its FP4 pieces are not all NVFP4";
         } else if (d != 0 && out->pieces.size() > 1) {
             out->why = "its NVFP4 pieces are joined along a column, across their global scales";
+        } else if (all_e4m3) {
+            /* A row-mapped piece is named for its source tensor with a [r0:r1] row range
+             * appended; the import stored the global under the source tensor's own name. */
+            const SrcTensor* gsc = ck.import_global(ckpt_tensor_of(*out->pieces[0]));
+            if (!gsc) {
+                out->why = "its native NVFP4 has no global scale beside its e4m3";
+            } else {
+                out->imported = true;
+                out->nvfp4_global = gsc;
+                rad_enc_clear(&out->enc);
+                rad_enc_copy_str(out->enc.scheme, "affine");
+                rad_enc_add_plane(&out->enc, "codes", RAD_FP4E2M1, 1, 1);
+                rad_enc_add_plane(&out->enc, "scale", RAD_F8E4M3, 1, 16);
+                rad_enc_add_plane(&out->enc, "scale.1", RAD_F32, 0, 0);
+                out->why = "it is native NVFP4 (e2m1 codes, e4m3 scale per 16, f32 global)";
+            }
         } else {
             out->imported = true;
-            out->why = "it is NVFP4 (e2m1 codes, an e4m3 scale per 16 of K and an f32 global "
-                       "scale per tensor), which no kernel serves; rad-convert decodes it for a "
-                       "recipe rule";
             rad_enc_clear(&out->enc);
             rad_enc_copy_str(out->enc.scheme, "affine");
             rad_enc_add_plane(&out->enc, "codes", RAD_FP4E2M1, 1, 1);
             rad_enc_add_plane(&out->enc, "scale", RAD_F32, 1, 16);
+            out->why = "it is NVFP4 (e2m1 codes, an e4m3 scale per 16 of K and an f32 global "
+                       "scale per tensor), which no kernel serves; rad-convert decodes it for a "
+                       "recipe rule";
         }
     } else if (dt == RAD_FP4E2M1 && scaled && ck.imports() == Checkpoint::Import::ParoM2) {
         /* ParoQuant's M2XFP4: the MXFP4 planes byte for byte -- e2m1 codes, an e8m0 exponent per
@@ -3450,6 +3464,12 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
             base += pr;
         }
     }
+    /* Native NVFP4: the f32 global (scale.1) multiplies the e4m3 scale. */
+    if (w.nvfp4_global) {
+        float g;
+        std::memcpy(&g, w.nvfp4_global->data, 4);
+        for (int64_t i = 0; i < nr * w.cols; ++i) out[i] *= g;
+    }
     return RAD_OK;
 }
 
@@ -3614,6 +3634,14 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
     if (!(w.trivial || w.imported) || k < 0 || k >= w.enc.n_planes)
         return refuse(RAD_E_STATE, "not a plane of a trivial or imported encoding");
     const std::vector<const SrcTensor*>& src = k == 0 ? w.pieces : w.scales;
+    /* Native NVFP4 scale.1: the f32 global, one scalar per tensor. */
+    if (w.nvfp4_global && k > 0 &&
+        strncmp(w.enc.plane[k].role, "scale.1", RAD_ENC_STR) == 0) {
+        if (r0 != 0 || nr != 1)
+            return refuse(RAD_E_SHAPE, "the NVFP4 global is one scalar");
+        std::memcpy(dst, w.nvfp4_global->data, 4);
+        return RAD_OK;
+    }
     int64_t pr = 0, pc = 0;
     rad_enc_plane_dims(&w.enc.plane[k], w.rows, w.cols, &pr, &pc);
     if (r0 < 0 || nr < 0 || r0 + nr > pr) return refuse(RAD_E_SHAPE, "plane rows out of range");

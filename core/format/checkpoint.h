@@ -214,6 +214,8 @@ public:
     /* The metadata plane an imported `name` carries, when its form has one (ParoM2): [N, K/32] u8,
      * one byte a group, as `weight_meta` ships it. Null for every other form. */
     const SrcTensor* import_meta(const std::string& name) const;
+    /* The f32 global scale of a ModelOpt NVFP4 weight, by name. Null for every other form. */
+    const SrcTensor* import_global(const std::string& name) const;
 
 private:
     /* `owner` is the index's weight_map, if any: a tensor it places in another shard is skipped
@@ -263,6 +265,8 @@ private:
     std::unordered_map<std::string, std::pair<const SrcTensor*, const SrcTensor*>> imported_;
     /* The metadata plane of an imported form that has one (ParoM2), by name. */
     std::unordered_map<std::string, const SrcTensor*> imported_meta_;
+    /* The f32 global scale of a ModelOpt NVFP4 weight, by name (one scalar per tensor). */
+    std::unordered_map<std::string, const SrcTensor*> imported_global_;
 };
 
 /* ================================================================== logical weights */
@@ -301,6 +305,8 @@ struct CkptWeight {
      * still reads piece by piece (a row join ending inside a scale block); one that cannot be
      * read leaves `enc` unstated, and ckpt_rows_f32 refuses it with `why`. */
     bool        imported = false;
+    /* ModelOpt NVFP4: the f32 global scale (weight_scale_2), one scalar per tensor. */
+    const SrcTensor* nvfp4_global = nullptr;
     /* ParoQuant MXFP4 (Import::ParoMx), also `imported`: written plane by plane through
      * ckpt_plane_rows. Planes 0 and 1 are Quark's codes and exponents byte for byte; the rest are
      * the "givens" transform's tables, built from `pq_pairs`/`pq_theta`/`pq_scale`, one set per

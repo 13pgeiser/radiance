@@ -2837,13 +2837,78 @@ TEST(a_modelopt_nvfp4_weight_decodes_with_its_second_scale_multiplying) {
     CHECK(w.imported && !w.trivial);
     char en[96];
     rad_enc_format(&w.enc, en, sizeof en);
-    CHECK_EQ(std::string(en), std::string("fp4_e2m1*f32[1x16]"));
+    CHECK_EQ(std::string(en), std::string("fp4_e2m1*fp8_e4m3[1x16]*f32[*x*]"));
     std::vector<float> f((size_t)(N * K));
     REQUIRE_EQ(ckpt_rows_f32(w, 0, N, f.data(), &why), RAD_OK);
     int bad = 0;
     for (size_t i = 0; i < f.size(); ++i) bad += f[i] != want[i];
     CHECK_EQ(bad, 0);
     CHECK_EQ(f[1], 3.0f * (2.0f * 0.25f));       /* k 1: code 5 (3.0), byte 0's high nibble */
+}
+
+/* A row view of a ModelOpt NVFP4 weight carries the source tensor's single f32 global, not the
+ * first e4m3 block scale of the slice. The container's in_proj is served as row views (z, xbc,
+ * dt) of one [18560, 4096] NVFP4 tensor; each view's scale.1 plane must be weight_scale_2. */
+TEST(a_row_view_of_a_modelopt_nvfp4_weight_carries_its_source_global) {
+    static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    const int64_t N = 4, K = 32;
+    const float s2 = 0.25f;
+    /* Distinct e4m3 block scales per row so a first-element (wrong) global is unambiguous. */
+    const float blk[4][2] = { { 2.0f, 0.5f }, { 0.5f, 2.0f }, { 1.0f, 1.0f }, { 4.0f, 0.25f } };
+    std::vector<uint8_t> nib((size_t)(N * K));
+    std::vector<float> want((size_t)(N * K));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k) {
+            const uint8_t c = (uint8_t)((n * 7 + k * 5) % 16);
+            nib[(size_t)(n * K + k)] = c;
+            want[(size_t)(n * K + k)] = (c & 8 ? -1.0f : 1.0f) * kMag[c & 7] * (blk[n][k / 16] * s2);
+        }
+    std::vector<T> ts;
+    T p{ "g.weight", "U8", { N, K / 2 }, {} };
+    for (int64_t i = 0; i < N * K; i += 2)
+        p.bytes.push_back((uint8_t)(nib[(size_t)i] | (nib[(size_t)i + 1] << 4)));
+    ts.push_back(p);
+    T s{ "g.weight_scale", "F8_E4M3", { N, K / 16 }, {} };
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t b = 0; b < 2; ++b) {
+            uint8_t x;
+            rad_store_f32(&x, RAD_F8E4M3, 0, blk[n][b]);
+            s.bytes.push_back(x);
+        }
+    }
+    ts.push_back(s);
+    ts.push_back(f32_scalar("g.weight_scale_2", s2));
+    ts.push_back(f32_scalar("g.input_scale", 3.0f));
+    const std::string dir = write_checkpoint(ts, kModelOptConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.imports() == Checkpoint::Import::ModelOpt);
+    /* The whole tensor and a row view of it. */
+    Program prog;
+    prog.name_map.push_back(map("g", RAD_MAP_COPY, { "g.weight" }));
+    RadNameMap gz = map("gz", RAD_MAP_ROWS, { "g.weight" }, { 0 });
+    gz.src_rows[0] = 2;
+    prog.name_map.push_back(gz);
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gz", false, &w, &why), RAD_OK);
+    CHECK(w.imported && !w.trivial);
+    REQUIRE_EQ(w.enc.n_planes, 3);
+    CHECK_EQ(w.enc.plane[2].dtype, (uint32_t)RAD_F32);
+    /* The scale.1 plane is the source f32 global, one scalar, not the slice's first e4m3. */
+    uint8_t glob[4];
+    REQUIRE_EQ(ckpt_plane_rows(w, 2, 0, 1, glob, &why), RAD_OK);
+    float gv;
+    std::memcpy(&gv, glob, 4);
+    CHECK_EQ(gv, s2);
+    /* The decode multiplies by the source global for every row of the view. */
+    std::vector<float> f((size_t)(2 * K));
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 2, f.data(), &why), RAD_OK);
+    int bad = 0;
+    for (int64_t n = 0; n < 2; ++n)
+        for (int64_t k = 0; k < K; ++k)
+            bad += f[(size_t)(n * K + k)] != want[(size_t)(n * K + k)];
+    CHECK_EQ(bad, 0);
 }
 
 /* ModelOpt's FP8 is E4M3 codes with one f32 scale per tensor. Each piece's scale is written once
