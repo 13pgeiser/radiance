@@ -353,6 +353,11 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
 // block never waits before claiming everything it can, so a strip being waited for is being decoded by a running
 // block. The last of the tile's gridDim.x blocks resets its counters (zero for the next launch on the stream). The
 // plane's bytes are wdec8's and the K loop is the tile's, so y is the separate passes' byte for byte.
+// Every branch in the claim loop is wave-uniform: wave 0 claims and releases with all its lanes (lane 0 adds 1, the
+// others 0; readfirstlane takes lane 0's old value) and st is read with readfirstlane. With `if (tid == 0)` there,
+// ROCm 7.14 / clang 23 split thread 0 off into an outer loop (its release, then its next claim, behind the loop's
+// barriers) while the block's other threads looped through the barriers on the same stale s_v: the hang (#175 w137,
+// the ISA in PERF.md). ROCm 10.1 / clang 24 kept the one loop; both now get uniform branches.
 template <class R>
 __global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
@@ -364,18 +369,22 @@ void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32), ksuper = a.K / 64;
   const R plan(lane, a.m);
   for (;;) {
-    if (tid == 0)
-      s_v = __hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >= 8u
-                ? 8u : __hip_atomic_fetch_add(c, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (wave == 0) {
+      unsigned v = __builtin_amdgcn_readfirstlane(__hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+      if (v < 8u)
+        v = __builtin_amdgcn_readfirstlane(
+            __hip_atomic_fetch_add(c, lane == 0 ? 1u : 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+      s_v = v < 8u ? v : 8u;   // every lane the same value
+    }
     __syncthreads();
-    const unsigned st = s_v;
+    const unsigned st = __builtin_amdgcn_readfirstlane(s_v);
     __syncthreads();
-    if (st >= 8u) break;   // workgroup-uniform
+    if (st >= 8u) break;
     const int rt = (int)(bn * 8u + st);
     for (int ks = wave; ks < ksuper; ks += 8) wdec8_super<R>(a, plan, rt, ks, lane);
     __threadfence();
     __syncthreads();
-    if (tid == 0) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    if (wave == 0) __hip_atomic_fetch_add(c + 1, lane == 0 ? 1u : 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
   }
   if (tid == 0)
     while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
@@ -442,15 +451,12 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
 }
 
 // wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8); RAD_E_UNSUPPORTED when it does not apply (another
-// codebook, no counter block, K > 8192 at M <= 512) or is not asked for: the caller runs the two passes.
-// OPT-IN (EXL3I_A8_FUSE=1) since 11-13: built with box2's ROCm 7.14 / AMD clang 23 the kernel hangs the R9700 on its
-// first launch at any rate (whole-model K4.125 A8 prefill; test_twopass; bench_aq2 at gate_up's / qkv's shapes): every
-// resident block decodes its strip and two of a block's eight waves never pass the fence after it (a release fence
-// alone does the same), so the barrier, and the tile's counters, never complete. Built with dad1's ROCm core-10.1 /
-// clang 24 it passes every test on the 9070 XT. Until that is understood a GPU hang outweighs its x0.94-0.97 at M 2048.
+// codebook, no counter block, K > 8192 at M <= 512) or is turned off: the caller runs the two passes.
+// ON by default again since #175 (w137, 11-13; opt-out EXL3I_A8_FUSE=0). It was opt-in from d517103: built with ROCm
+// 7.14 / AMD clang 23 the kernel hung the R9700 on its first launch -- the claim loop's thread-0 branches (above).
 extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   const char* e = getenv("EXL3I_A8_FUSE");
-  if (!e || atoi(e) == 0 || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
+  if ((e && *e && atoi(e) == 0) || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
