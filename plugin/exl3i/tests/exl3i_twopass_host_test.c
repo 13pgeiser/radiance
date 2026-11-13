@@ -1101,8 +1101,8 @@ static void test_a4_path(void) {
 
 /* ================================================================ L: AQ (exl3i_abi.h version 3) */
 /* The dense op given aq + aq_plane / aq_planes takes the A8 path without its own actq, the GEMM pointed at its planes in
- * the producer's packed rows; without aq_planes, below 512 rows or on another group it is as before. exl3i_actq checks
- * its operands and hands the device its rows. */
+ * the producer's packed rows; without aq_planes it is as before; below 512 rows or on another group with aq it refuses
+ * (`a` may be stale). exl3i_actq checks its operands, its pre stages' too, and hands the device its rows. */
 static void test_aq(void) {
     const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");
     const RadKernelInfo* rq = row_named("exl3i_actq");
@@ -1140,9 +1140,12 @@ static void test_aq(void) {
         /* no aq_planes: aq is not read, the op quantises itself */
         a.n_p = 6; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 1 || gemm_log[0].a_ld != 0; ++n;
-        /* 511 rows: below the A8 threshold aq is not read (the f16 path) */
+        /* 511 rows: below the A8 threshold, aq given: refused, nothing launched */
         a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
         t7[0].shape[0] = 511; t7[5].shape[0] = 511; t7[6].shape[0] = 511; reset_calls();
+        bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[0] + n_nt[1] + n_nt[2] != 0; ++n;
+        /* ... and without aq there the f16 path as before */
+        t7[6].data = 0; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 0 || n_gemm != 0 || n_nt[1] != 1; ++n;
         free(aq); free_ops(&o);
     }
@@ -1173,7 +1176,11 @@ static void test_aq(void) {
         void* sv[3] = { amalloc((size_t)K * 2), amalloc((size_t)K * 2), amalloc((size_t)K * 2) };
         void* out = amalloc((size_t)(T * rb));
         RadTensor t[EXL3I_AQ_N_OPD];
-        RadParam pq[3] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3) };
+        RadParam pq[6] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3), RAD_STR("pre", "none"),
+                           { "eps", RAD_P_F64, 0, 0, 0, 1e-6 }, { "wadd", RAD_P_F64, 0, 0, 0, 1.0 } };
+        void* gain = amalloc((size_t)K * 4);
+        void* hb = amalloc((size_t)(T * K * 2));
+        void* gu = amalloc((size_t)(T * 2 * K * 2));
         RadArgs a;
         int i;
         memset(t, 0, sizeof t);
@@ -1192,7 +1199,38 @@ static void test_aq(void) {
         bad += rq->launch(&a, 0) == RAD_OK; ++n;
         t[3].data = sv[2]; t[5].stride[0] = rb - 4;   /* rows too short: refused */
         bad += rq->launch(&a, 0) == RAD_OK; ++n;
-        free(x); free(out); for (i = 0; i < 3; ++i) free(sv[i]);
+        t[5].stride[0] = rb;
+        /* pre rmsnorm: the gain (f32), eps, wadd and h through; without g refused; an f16 x refused */
+        a.n_t = EXL3I_AQ_N_OPD;
+        pq[3] = (RadParam)RAD_STR("pre", "rmsnorm"); a.n_p = 6;
+        t[7].data = gain; t[7].dtype = RAD_F32; t[7].rank = 1; t[7].shape[0] = K; t[7].stride[0] = 1;
+        t[8] = t[0]; t[8].data = hb;
+        n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != EXL3I_AQ_PRE_RMSNORM || last_aq.g != gain ||
+               !last_aq.g_f32 || last_aq.h != hb || last_aq.eps != 1e-6f || last_aq.wadd != 1.0f || last_aq.h_pitch != K; ++n;
+        t[7].data = 0;
+        bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
+        t[7].data = gain; t[0].dtype = RAD_F16;
+        bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
+        t[0].dtype = RAD_BF16;
+        /* pre silu_mul: x [M, 2K] wanted; [M, K] refused */
+        pq[3] = (RadParam)RAD_STR("pre", "silu_mul");
+        bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
+        t[0].data = gu; t[0].shape[1] = 2 * K; t[0].stride[0] = 2 * K; n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != EXL3I_AQ_PRE_SILU_MUL || last_aq.x_pitch != 2 * K; ++n;
+        /* pre mul: x2 wanted */
+        t[0].data = x; t[0].shape[1] = K; t[0].stride[0] = K;
+        pq[3] = (RadParam)RAD_STR("pre", "mul");
+        bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
+        t[6] = t[0]; t[6].data = hb; t[8].data = 0; n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.x2 != hb || last_aq.h != 0; ++n;
+        /* an unknown pre: refused at the schema */
+        pq[3] = (RadParam)RAD_STR("pre", "gelu");
+        bad += rq->launch(&a, 0) != RAD_E_SCHEMA; ++n;
+        /* pre none with h: refused (nothing to store) */
+        pq[3] = (RadParam)RAD_STR("pre", "none"); t[8].data = hb;
+        bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
+        free(x); free(out); free(gain); free(hb); free(gu); for (i = 0; i < 3; ++i) free(sv[i]);
     }
     check(bad == 0, "L: AQ dispatch and exl3i_actq");
     printf("L AQ: %d cases, %d wrong (the A8 path on the producer's planes, no own actq; the refusals; exl3i_actq's rows)\n", n, bad);

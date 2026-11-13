@@ -15,11 +15,19 @@
  * vector s_i: per row the consumers' int8 planes as the A8 path's own quantiser makes them (x scaled by s_i, rotated,
  * one f32 scale a (row, 128 inputs), a8g128), packed per row as [planes][K] int8 then [planes][K / 128] f32
  * (exl3i_aq_row_bytes). A dense op given aq (and aq_plane = p, aq_planes = n of the actq that wrote it) reads its planes
- * p (and p + 1 for a stacked gate_up's suh.1) instead of quantising `a` itself, at a launch the A8 path takes (a8g128,
- * 512 rows or more); below that it reads `a` as before. The bytes are the A8 path's own, so the output is the same.
+ * p (and p + 1 for a stacked gate_up's suh.1) instead of quantising `a` itself. The bytes are the A8 path's own, so the
+ * output is the same. aq is read at any launch it is given at (a8g128 only), and a launch below the A8 path's threshold
+ * (EXL3I_AQ_MIN_ROWS, env EXL3I_A8_MIN_ROWS: the dense op's own) with it is refused: a producer that wrote planes
+ * instead of `a` (`pre` below) has left `a` stale, so the caller issues AQ only from that many rows.
  *
- * exl3i_actq parameters: M (rows), K, planes (1..4); operands: x (f16 | bf16 [M, K]), s0 (weight, f16 [K]), s1 .. s3
- * (weights, optional: planes > 1), out (u8 [M, exl3i_aq_row_bytes(K, planes)]).
+ * exl3i_actq parameters: M (rows), K, planes (1..4), pre (optional, "none"), eps / wadd (f64, pre rmsnorm); operands: x
+ * (f16 | bf16 [M, K]; [M, 2K] for silu_mul), s0 (weight, f16 [K]), s1 .. s3 (weights, optional: planes > 1), out (u8
+ * [M, exl3i_aq_row_bytes(K, planes)]), x2 (optional, bf16 [M, K]: mul's second factor), g (optional weight, f32 | bf16
+ * [K]: rmsnorm's gain), h (optional out, bf16 [M, K]: the pre stage's value, written when given).
+ * `pre` folds the producer into the quantiser, the value quantised being radiance's unfused op's bf16 output byte for
+ * byte (libr4d r4d_model_bf16.hip at v1.17.0, its arithmetic copied): "rmsnorm" bf16(x rsqrt(mean(x^2) + eps)
+ * (g + wadd)), the sum of squares in rmsnorm_kernel's kR4dSumLanes partition and wave order; "silu_mul" bf16(silu(x[:,
+ * :K]) x[:, K:]); "mul" bf16(x x2). x is bf16 for every pre but "none".
  *
  * Both sides check EXL3I_IFACE_VERSION; bump it on any change below. */
 #ifndef EXL3I_ABI_H
@@ -47,7 +55,12 @@ extern "C" {
 enum { EXL3I_OPD_A = 0, EXL3I_OPD_RECORD = 1, EXL3I_OPD_SUH = 2, EXL3I_OPD_SVH = 3, EXL3I_OPD_SUH1 = 4,
        EXL3I_OPD_Y = 5, EXL3I_OPD_AQ = 6, EXL3I_N_OPD = 7, EXL3I_N_OPD_MIN = 6 };
 /* exl3i_actq's operands */
-enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 5, EXL3I_AQ_N_OPD = 6, EXL3I_AQ_MAX_PLANES = 4 };
+enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 5, EXL3I_AQ_X2 = 6, EXL3I_AQ_G = 7, EXL3I_AQ_H = 8,
+       EXL3I_AQ_N_OPD = 9, EXL3I_AQ_N_OPD_MIN = 6, EXL3I_AQ_MAX_PLANES = 4 };
+/* exl3i_actq's producer stage (`pre`) */
+enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 2, EXL3I_AQ_PRE_MUL = 3 };
+/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h), env EXL3I_A8_MIN_ROWS */
+#define EXL3I_AQ_MIN_ROWS 512
 
 /* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
 static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_t)planes * (K + 4 * (K / 128)); }
@@ -78,6 +91,9 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "planes",   RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "pre",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "eps",      RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "wadd",     RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec aq_opd[EXL3I_AQ_N_OPD] = {
         { "x",   RAD_OPD_IN,     0 },
@@ -86,6 +102,9 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "s2",  RAD_OPD_WEIGHT, 1 },
         { "s3",  RAD_OPD_WEIGHT, 1 },
         { "out", RAD_OPD_OUT,    0 },
+        { "x2",  RAD_OPD_IN,     1 },
+        { "g",   RAD_OPD_WEIGHT, 1 },
+        { "h",   RAD_OPD_OUT,    1 },
     };
     static const RadOpSchema s[2] = {
         { EXL3I_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, EXL3I_N_OPD,
@@ -96,19 +115,32 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { EXL3I_OP_ACTQ, p_aq, (int)(sizeof p_aq / sizeof p_aq[0]), aq_opd, EXL3I_AQ_N_OPD,
           "EXL3-V3's activation quantiser for the A8 path, one x for up to four consumers: per row and consumer i, x scaled "
           "by s_i, rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own a8g128 planes, packed per "
-          "row as [planes][K] int8 then [planes][K / 128] f32. include/exl3i_abi.h." },
+          "row as [planes][K] int8 then [planes][K / 128] f32; `pre` folds the producer (rmsnorm, silu_mul, mul) in. "
+          "include/exl3i_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
 }
 
-/* exl3i_actq's geometry: M, K (a positive multiple of 128), planes 1 .. EXL3I_AQ_MAX_PLANES. */
-static inline int exl3i_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes) {
+/* exl3i_actq's producer stage: EXL3I_AQ_PRE_*, -1 for a name not known */
+static inline int exl3i_aq_pre_parse(const char* s) {
+    if (!s || !strcmp(s, "none")) return EXL3I_AQ_PRE_NONE;
+    if (!strcmp(s, "rmsnorm")) return EXL3I_AQ_PRE_RMSNORM;
+    if (!strcmp(s, "silu_mul")) return EXL3I_AQ_PRE_SILU_MUL;
+    if (!strcmp(s, "mul")) return EXL3I_AQ_PRE_MUL;
+    return -1;
+}
+
+/* exl3i_actq's geometry: M, K (a positive multiple of 128), planes 1 .. EXL3I_AQ_MAX_PLANES, pre (may be 0). */
+static inline int exl3i_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes, int* pre) {
     if (!rad_param_find(p, n_p, "M") || !rad_param_find(p, n_p, "K") || !rad_param_find(p, n_p, "planes"))
         return RAD_E_SCHEMA;
     *M = rad_param_getdim(p, n_p, "M", 0);
     *K = rad_param_geti(p, n_p, "K", 0);
     *planes = (int)rad_param_geti(p, n_p, "planes", 0);
     if (*M < 1 || *K < 128 || *K % 128 || *planes < 1 || *planes > EXL3I_AQ_MAX_PLANES) return RAD_E_SHAPE;
+    const int pr = exl3i_aq_pre_parse(rad_param_gets(p, n_p, "pre", 0));
+    if (pr < 0) return RAD_E_SCHEMA;
+    if (pre) *pre = pr;
     return RAD_OK;
 }
 
