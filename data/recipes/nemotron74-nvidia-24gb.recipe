@@ -1,0 +1,18 @@
+# nemotron74-nvidia-24gb.recipe -- NVIDIA's 2-bit Nemotron-3.5-Bolt-74B-A9B-24GB release (ModelOpt
+# MIXED_PRECISION safetensors) with its LiLiCorr DFlash drafter, imported as NVIDIA stores it:
+#   routed and shared experts  IQ2_XXS  llama.cpp blocks, moe_gemm_ggml / gemm_nt_ggml
+#   latent, attention, head    Q8_0     llama.cpp blocks, gemm_nt_ggml / logits_gemm_ggml
+#   mamba in_proj/out_proj,    NVFP4    e2m1 codes, an e4m3 scale per 16 of K, one f32 global,
+#   the drafter's fc and block linears   gemm_nvfp4a16
+#   vision tower, embedding, norms, the drafter's lili projections: bf16
+# No weight is quantised again. The rules below keep the tensors the arch reads as bf16.
+#
+#   rad-convert <NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB> --draft-model <...-24GB-LiLiCorr> \
+#     --recipe data/recipes/nemotron74-nvidia-24gb.recipe --max-ctx 262144 -o nemotron74-nvidia-24gb.rad
+
+dflash.lili.token_proj.weight cast dtype=bf16
+dflash.lili.pass_proj.weight cast dtype=bf16
+dflash.lili.context_proj.weight cast dtype=bf16
+dflash.lili.blk.*.attn_out.weight cast dtype=bf16
+dflash.lili.blk.*.mlp_up.weight cast dtype=bf16
+dflash.lili.blk.*.mlp_down.weight cast dtype=bf16
