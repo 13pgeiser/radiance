@@ -410,13 +410,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
     /* Media (qwen35_bf16): the scatter of the vision tower's rows into x, when the deployment asked for media and the
      * container carries a tower. Its weights, not only its config: a container packed text-only (this plugin before
-     * #164 scope 3, or a recipe without the tower) keeps the checkpoint's vision_config keys. The probe is
-     * VisionTower::declare's gate_weights one (the stem's map, then its encoding: convert answers from the checkpoint,
-     * load from the container). */
+     * #164 scope 3, or a recipe without the tower) keeps the checkpoint's vision_config keys. The probe maps nothing
+     * (a second COPY map of the stem, the tower's own, is refused by the builder): the stem's encoding under its
+     * declared name (load: the container answers) or its checkpoint name (convert: the checkpoint answers). */
     if (VisionTower::present(meta) && ctx->max_enc_patches > 0) {
-        if (map_copy(b, nm.f("v.patch.weight"), nm.ckpt("model.visual.patch_embed.proj.weight")) < 0) return RAD_E_INVAL;
         RadEncoding venc{};
-        m.media = rad_weight_encoding(b, nm.f("v.patch.weight"), &venc, nullptr, nullptr) == RAD_OK;
+        m.media = rad_weight_encoding(b, nm.f("v.patch.weight"), &venc, nullptr, nullptr) == RAD_OK ||
+                  rad_weight_encoding(b, nm.ckpt("model.visual.patch_embed.proj.weight"), &venc, nullptr, nullptr) == RAD_OK;
         if (!m.media)
             rad_note(b, "qwen35_exl3: vision_config names a tower this container does not carry; serving text only");
     }
@@ -636,8 +636,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The vision tower, last, so its activations share the arena with every buffer above (qwen35_bf16). */
     if (m.media) {
-        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64, false, true));
-        if (!m.vit.on) return RAD_E_STATE;   /* the probe above and the tower's own gate disagree */
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     }
     return RAD_OK;
 }
