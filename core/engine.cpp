@@ -3459,6 +3459,33 @@ int Engine::run_server() {
                 }
                 s.link.ranks.push_back(lr);
             }
+            /* Card to card: what each rank's collectives sent to each rank (Ctx::traffic). */
+            {
+                static const char* const kRoute[] = { "oneshot", "twoshot", "twoshot_coded", "lossy", "gather" };
+                const int w = (int)ranks_.size();
+                std::vector<Ctx::LinkTraffic> tr;
+                for (auto& rk : ranks_) tr.push_back(rk->ctx.traffic());
+                s.link.ar_routes.clear();
+                s.link.ar_uncounted_calls = 0;
+                s.link.ar_traffic = w <= Ctx::kTrafficRanks && !tr.empty() && tr[0].present;
+                if (s.link.ar_traffic) {
+                    for (int i = 0; i < Ctx::kTrafficRoutes; ++i) s.link.ar_routes.push_back({ kRoute[i], 0, 0 });
+                    for (int r = 0; r < w; ++r) {
+                        auto& lr = s.link.ranks[(size_t)r];
+                        lr.ar_to.assign((size_t)w, 0);
+                        for (int q = 0; q < w; ++q) {
+                            lr.ar_to[(size_t)q] = tr[(size_t)r].to[q];
+                            lr.ar_out_bytes += tr[(size_t)r].to[q];
+                            lr.ar_in_bytes  += tr[(size_t)q].to[r];
+                        }
+                        for (int i = 0; i < Ctx::kTrafficRoutes; ++i) {
+                            s.link.ar_routes[(size_t)i].calls += tr[(size_t)r].route_calls[i];
+                            s.link.ar_routes[(size_t)i].bytes += tr[(size_t)r].route_bytes[i];
+                        }
+                        s.link.ar_uncounted_calls += tr[(size_t)r].uncounted;
+                    }
+                }
+            }
             /* KV streaming: only rank 0's resolve counters are read -- every rank sees the same
              * misses by design -- so the figure takes the world factor to reach all cards, the
              * way the summed move rows sit there. The counters ride the step's ctl read; nothing

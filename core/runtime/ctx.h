@@ -437,6 +437,25 @@ public:
     int64_t     ar_calls() const { return ar_calls_.load(std::memory_order_relaxed); }
     int64_t     ar_bytes() const { return ar_bytes_.load(std::memory_order_relaxed); }
 
+    /* Card to card (local, 2026-11-11): what this rank's collectives sent to each rank, by the route
+     * the kernel library took for each message, which only it knows. The library counts a pass that
+     * is issued in full (its export r4d_ar_traffic_rank, handed in once by set_traffic_source); a
+     * pass played from a tape never reaches the library, so record_pass keeps the difference its
+     * recording made and play adds it again. `to` is bytes to each rank; a route's `calls` and
+     * `bytes` are messages and their payload; `uncounted` is the library's fused collectives, which
+     * the table leaves out. `present` false: the kernel library keeps no such count. */
+    enum { kTrafficRanks = 16, kTrafficRoutes = 5 };
+    struct LinkTraffic {
+        int64_t to[kTrafficRanks] = {};
+        int64_t route_calls[kTrafficRoutes] = {}, route_bytes[kTrafficRoutes] = {};
+        int64_t uncounted = 0;
+        bool    present = false;
+    };
+    using TrafficFn = int (*)(int rank, long long* to, int cap, long long* routes, int cap_routes,
+                              long long* uncounted);
+    static void set_traffic_source(TrafficFn fn);
+    LinkTraffic traffic() const;
+
     /* How each pass was run. A play writes recorded packets; every other outcome walks the issue
      * path. `issued_*` split unplayed passes by cause: no key, key refused, key seen first time.
      * `audited` counts plays re-issued to check the tape. `dispatched` is the kernels plays wrote,
@@ -623,6 +642,7 @@ private:
         std::vector<TapeXp> xp;
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
         int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
+        LinkTraffic traffic;      /* what the recording added to the kernel library's count */
         bool     touch_pending[2] = {};
         bool     scratch_open[2] = {};
         int64_t  plays = 0;
@@ -957,6 +977,9 @@ private:
     int64_t n_host_syncs_ = 0;
     int64_t n_host_drains_ = 0;
     std::atomic<int64_t> ar_calls_{0}, ar_bytes_{0};
+    /* The traffic of the passes played from tapes (traffic() adds the library's own count). */
+    std::atomic<int64_t> tr_to_[kTrafficRanks] = {}, tr_calls_[kTrafficRoutes] = {}, tr_bytes_[kTrafficRoutes] = {};
+    bool traffic_lib(LinkTraffic* out) const;
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};
     std::atomic<int64_t> pc_dispatched_{0}, pc_unordered_{0};

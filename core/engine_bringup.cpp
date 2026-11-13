@@ -5,6 +5,7 @@
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
 #include "engine_priv.h"
+#include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
 #include "kld.h"
@@ -971,6 +972,12 @@ int Engine::load_plugins() {
         RAD_TRY(rad_engine_claim(plugins_.arch_plugin, cfg_.tp, &base));
         slot_base_ = base;
         reg_->set_tp_group(base);
+    }
+    /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic). */
+    Ctx::set_traffic_source(nullptr);
+    for (const Plugin& pl : reg_->plugins()) {
+        void* f = pl.handle ? dlsym(pl.handle, "r4d_ar_traffic_rank") : nullptr;
+        if (f) { Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f)); break; }
     }
     const Plugin* ap = reg_->plugin(plugins_.arch_plugin);
     arch_step_ = ap ? ap->arch_step : nullptr;

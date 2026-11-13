@@ -1111,6 +1111,38 @@ void Ctx::tape_drop(PassTape& t) {
     t.dev = nullptr;
 }
 
+/* The kernel library's card-to-card count (Ctx::LinkTraffic). */
+namespace { std::atomic<Ctx::TrafficFn> g_traffic_fn{nullptr}; }
+void Ctx::set_traffic_source(TrafficFn fn) { g_traffic_fn.store(fn, std::memory_order_relaxed); }
+
+/* This rank's row of the library's count, as it stands. False when the library keeps none. */
+bool Ctx::traffic_lib(LinkTraffic* out) const {
+    *out = LinkTraffic{};
+    const TrafficFn fn = g_traffic_fn.load(std::memory_order_relaxed);
+    if (!fn) return false;
+    long long to[kTrafficRanks] = {}, routes[2 * kTrafficRoutes] = {}, unc = 0;
+    if (fn(rank_, to, kTrafficRanks, routes, kTrafficRoutes, &unc) <= 0) return false;
+    for (int i = 0; i < kTrafficRanks; ++i) out->to[i] = to[i];
+    for (int i = 0; i < kTrafficRoutes; ++i) {
+        out->route_calls[i] = routes[2 * i];
+        out->route_bytes[i] = routes[2 * i + 1];
+    }
+    out->uncounted = unc;
+    out->present = true;
+    return true;
+}
+
+Ctx::LinkTraffic Ctx::traffic() const {
+    LinkTraffic t;
+    if (!traffic_lib(&t)) return t;
+    for (int i = 0; i < kTrafficRanks; ++i) t.to[i] += tr_to_[i].load(std::memory_order_relaxed);
+    for (int i = 0; i < kTrafficRoutes; ++i) {
+        t.route_calls[i] += tr_calls_[i].load(std::memory_order_relaxed);
+        t.route_bytes[i] += tr_bytes_[i].load(std::memory_order_relaxed);
+    }
+    return t;
+}
+
 /* Issues the pass for real, through the architecture, recording it. Returns 1 when `out` holds a
  * tape, 0 when the pass ran but cannot be recorded. */
 int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
@@ -1118,6 +1150,8 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     out->key = key;
     if (tape_begin() < 0) { arch_step_(this, b); return 0; }
     const int64_t i0 = n_issues_, c0 = ar_calls_.load(), y0 = ar_bytes_.load();
+    LinkTraffic tr0;
+    const bool tr = traffic_lib(&tr0);
     rec_ = out;
     rec_mark_ = 0;
     haz_ops_.clear();
@@ -1138,6 +1172,14 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     out->issues = n_issues_ - i0;
     out->ar_calls = ar_calls_.load() - c0;
     out->ar_bytes = ar_bytes_.load() - y0;
+    if (LinkTraffic tr1; tr && traffic_lib(&tr1)) {
+        out->traffic.present = true;
+        for (int i = 0; i < kTrafficRanks; ++i) out->traffic.to[i] = tr1.to[i] - tr0.to[i];
+        for (int i = 0; i < kTrafficRoutes; ++i) {
+            out->traffic.route_calls[i] = tr1.route_calls[i] - tr0.route_calls[i];
+            out->traffic.route_bytes[i] = tr1.route_bytes[i] - tr0.route_bytes[i];
+        }
+    }
     out->touch_pending[0] = host_touch_pending_[0];
     out->touch_pending[1] = host_touch_pending_[1];
     out->scratch_open[0] = scratch_open_[0];
@@ -1419,6 +1461,14 @@ int Ctx::play_pass(PassTape& t) {
     n_issues_ += t.issues;
     ar_calls_.fetch_add(t.ar_calls, std::memory_order_relaxed);
     ar_bytes_.fetch_add(t.ar_bytes, std::memory_order_relaxed);
+    if (t.traffic.present) {
+        for (int i = 0; i < kTrafficRanks; ++i)
+            if (t.traffic.to[i]) tr_to_[i].fetch_add(t.traffic.to[i], std::memory_order_relaxed);
+        for (int i = 0; i < kTrafficRoutes; ++i) {
+            if (t.traffic.route_calls[i]) tr_calls_[i].fetch_add(t.traffic.route_calls[i], std::memory_order_relaxed);
+            if (t.traffic.route_bytes[i]) tr_bytes_[i].fetch_add(t.traffic.route_bytes[i], std::memory_order_relaxed);
+        }
+    }
     host_touch_pending_[0] = t.touch_pending[0];
     host_touch_pending_[1] = t.touch_pending[1];
     scratch_open_[0] = t.scratch_open[0];
