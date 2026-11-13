@@ -19,10 +19,12 @@ what is left. Data and bench scripts: rad-exl3-mix `v3/bench/data/w124/` (README
 | 8c3ba37 | AQ producer stages: `exl3i_actq` `pre` = rmsnorm / silu_mul / mul (+ optional `h`), the value quantised being libr4d's unfused op's bf16 output (its arithmetic copied); a launch given aq below the A8 threshold is refused | yes | `test_aq` against libr4d's own `rmsnorm_bf16` / `silu_mul_bf16` / `mul_bf16` + actq: 0 bytes differ |
 | e12c2bf | `exl3i_actq` layout hooks: its s0..s3 stored as exl3i_dense stores suh (`exl3i.f16.vec`) — a weight is stored once | — | host L |
 | 1aa18de | qwen35_exl3 AQ: GDN norm → qkv / z (+ h for a / b), attention norm → qg / k / v, gate mul → o, MLP norm → gate_up, silu_mul → down, from 512 rows (`QWEN35_EXL3_AQ=0` off) | yes | `qwen35_exl3_test` test_aq (sites, planes, steps at 16 / 1024 rows, lint) |
+| 5273e01 | inline-asm constants in the asm text (literal / inline constant), not `"s"` operands: LLVM's GFX12 SGPR hazard pass does not see an asm's SGPR read (radisa MISSING_ALU_WAIT 1,404 / 1,130 → 0, #175) | yes | w137 asmlit (each form, 2^26 inputs, both toolchains); whole-model KLD rows byte-identical |
+| e776f32 | FUSE's claim loop with wave-uniform branches (the ROCm 7.14 hang, below); FUSE on by default again (`EXL3I_A8_FUSE=0` off) | yes | `test_twopass` (default = FUSE), `test_twopass_fuse`, `test_twopass_nofuse` on 7.14 and 10.1; whole-model KLD rows byte-identical |
 | 8afc1fc, a3799b5, ae909bf | qwen35_exl3: the vision tower and the DFlash2 drafter (stock radiance's blocks; below); media only when the container carries the tower's weights; the probe maps nothing | — | `qwen35_exl3_test` test_media_and_dflash2 |
 
 Knobs (environment, benches only): `EXL3I_KSPLIT=<n>` (1: KS off), `EXL3I_KS_WG` (KS's workgroup target, 512),
-`EXL3I_DEC_DOT=0` (WMMA at T 1), `EXL3I_A8_FUSE=1` (FUSE on; off by default since d517103), `QWEN35_EXL3_AQ=0` (the
+`EXL3I_DEC_DOT=0` (WMMA at T 1), `EXL3I_A8_FUSE=0` (FUSE off; on by default since e776f32), `QWEN35_EXL3_AQ=0` (the
 arch's AQ off); build: `EXL3I_DEC_Q=0` (no DQ), `EXL3I_DEC_PF`
 (the decode form's load stages), `EXL3I_PLAN_RUNTIME=1` (the old plan).
 
@@ -105,16 +107,75 @@ FFmpeg 7.1.1 (box2's install has no media decoder and refuses every image).
 - **VRAM (static weights, per card):** text container 14.11 GiB; + the tower 0.86 GiB (879 MiB); + the drafter 1.55 GiB
   (IQR's the same 1.55 GiB).
 
-## FUSE hangs the R9700 when built with ROCm 7.14 (open)
+## FUSE hung the R9700 when built with ROCm 7.14 (solved, #175)
 
 The first whole-model A8 run (box2, K4.125 a8g128) hung the card in `exl3i_a8_gemmd_kernel` on the first prefill launch;
-today's kernels (no FUSE) scored the same container. Reproduced outside the engine with box2's toolchain (ROCm 7.14.1
-pip SDK, AMD clang 23): `test_twopass` and `bench_aq2` at qg's shape (M 512, N 12288, K 5120, grid 4 × 96), K4 and
-K4.125 alike. Instrumented (each block's stage in host-mapped memory): all 96 resident blocks claim and decode their
-strip; then in some blocks two of the eight waves never pass the fence after the decode (a release-only agent fence the
-same), so the barrier and the tile's counters never complete. The source built with dad1's ROCm core-10.1 / clang 24
-passes every test. The kernel spills 3 VGPRs under clang 23 (16 B / lane; the two-pass GEMM spills 12 B and runs).
-FUSE is opt-in until understood: a GPU hang outweighs ×0.94–0.97.
+reproduced with `test_twopass` and `bench_aq2` under box2's pip ROCm 7.14.1 (AMD clang 23); dad1's ROCm core-10.1
+(clang 24) ran it. **Cause (w137, from the ISA):** the claim loop had two `if (tid == 0)` blocks around its barriers (the
+release of the decoded strip at the end of an iteration, the next claim at the top). clang 23 threaded that condition
+across the back edge and the structurizer made two nested loops: thread 0 alone in the outer one (release, claim, store
+`s_v`) and every other thread of the block -- the 31 other lanes of wave 0 and waves 1-7 -- in an inner loop that starts
+at the first barrier (`s_and_not1_b32 exec_lo, exec_lo, s56` drops lane 0 out of the inner loop; waves without thread 0
+loop straight back to `s_barrier_signal`). The barriers are per wave, so they still completed, but thread 0's release
+and claim only ran once the inner loop ended -- which needs `st >= 8`, which only thread 0 writes: the block decoded the
+same strip forever. clang 24 kept one loop with the `tid == 0` blocks as masked regions inside it. **Fix (e776f32):** no
+thread-dependent branch in the loop: wave 0 claims and releases with all its lanes (lane 0 adds 1, the others 0;
+`readfirstlane` takes lane 0's returned value) and `st` is read with `readfirstlane`. Both compilers now emit uniform
+scalar branches there. A `readfirstlane` on `st` alone (thread-0 branches kept) still hung, and so did the radisa-clean
+build (5273e01 without e776f32): the lint's MISSING_ALU_WAIT errors are real hazards per LLVM's own model but not this
+hang.
+
+Checks: `test_twopass` with FUSE (808 checks) PASS on 7.14 (25 s; it hung before) and 10.1, every gpu ctest of the
+plugins PASS on both; whole-model KLD (golden-search27c-c, 67,932 positions, the K4.125 A8 pack with a bf16 head) rows
+**byte-identical** to today's kernels (rad10-perf home, 5c9956c, mean 0.285753) for 7.14 / 10.1 × FUSE off / on / the
+new default. FUSE's kernel spills 3 VGPRs (7.14) / 7 VGPRs (10.1) per lane, unchanged by the fix.
+
+## #175 (w137, 11-13): ISA lint, prefill and decode on box2 against IQR-V4 S
+
+Scripts and summed data: rad-exl3-mix `v3/bench/k175/` (README there).
+
+**ISA lint** (Code000's rdna4-isa-suite, `radisa check` per unit in source and object mode, every exl3i / exl3dense /
+exl3r4d unit, with ROCm 10.1's VOPD clang and the pip ROCm 7.14.1): before, MISSING_ALU_WAIT 1,404 (10.1) / 1,130
+(7.14) in 370-378 kernels, all from the inline asm's `"s"` constants (exl3r4d `hash_pair`, exl3i `i4n` / `fin16` /
+`fin8` / `iqrh_hash`) and the SALU sites downstream whose SGPR pairs those asm statements read (exl3i_nt.hip.h
+377-431, exl3r4d_common.hip.h 88-730). After 5273e01: 0 errors on both; left: REGISTER_SPILL (26 kernels: FUSE, the A4
+GEMM, a few nt forms) and one SCRATCH_USE (exl3dense's dequant kernel, a 528 B private array), both review-only. `run.sh`
+(collect + audit of every gfx1201 code object of the build: 6,439-6,510 kernels in 121-126 objects) on the staged perf
+build and on our plugins with the fix, both toolchains: 0 errors, every byte decodes; INCOMPLETE only from stock
+kernels' indirect calls (`sam_attn*`, `couple_verify`); LOCAL_MEMORY_HAZARD review findings everywhere (~90k in ours,
+~670k in stock: the tool's unproven-wait heuristic). Cost of the literals: none measured (wdec8 / decode M 1 / 4 within
+±0.4% at K2.5 / K4.125; the GEMM object byte-identical; e2e prefill base − fix −74 / +4 / +12 ms over three interleaved
+rounds on card 1: 2,376 tok/s both, decode 32.0 vs 31.8 ms).
+
+**8k prefill, e2e** (box2 R9700 at the donor's 210 W cap, rad10-perf binary, w138's #176 server settings, bench.py
+chat requests, a nonce line each, 3 runs a round; client TTFT median / the web UI's tok/s from the server log):
+
+| card 0 | round 1 | round 2 | tok/s | decode C 1 (ms / step) |
+|---|---|---|---|---|
+| V3 K4.125 A8 + R16 K4 head, today's kernels | 3,417 ms | 3,455 ms | 2,404 | 31.6 |
+| the same, the fixes, FUSE off | 3,444 | 3,457 | 2,390 | 31.4 |
+| the same, the fixes, FUSE on | 3,446 | 3,449 | 2,396 | 31.5 |
+| IQR-V4 S (spec off) | 3,269 | 3,265 | 2,529 | 25.4 |
+
+FUSE's kernel-level ×0.94-0.97 (9070 XT, M 2048) does not show end to end here: ±0.1%.
+
+**Where the 8k gap is: in no op; both run at the power cap.** `--profile-ops` (one warm 8k prefill: the per-op difference between servers
+that ran 1 and 5 prefills) has V3's ops at 3,338 ms against IQR's 3,378: GEMM 2,683 vs 2,775 (gate_up 1,274 / 1,301,
+down 593 / 622, GDN projections qkv + z + a + b 448 vs IQR's fused inz + ab 480, ssm_out 181 / 181, attention projections
+185 / 190), activation quant 209 (actq with the producer folded) vs 188 (IQR's fused norm / gate + Hadamard + int8)
++ 17, GDN 155 / 164, attention 203 / 213, norms 20 / 20, elementwise 67 (V3's separate residual adds 56 and the
+sigmoid 10) vs 0.5 (IQR folds them). Profiled, V3 is not slower; unprofiled it is 4-6% slower. rocm-smi during six
+back-to-back 8k prefills (card 1): both runs sit at the cap -- V3 212 W, sclk 1,865 MHz (3.36 s), IQR 208 W, 1,760 MHz
+(3.26 s) -- so wall time follows energy: ~712 J against ~677 J a prefill (+5%). Profiling's per-op syncs leave idle gaps
+that take the card off its cap, so the profiled times do not show the gap (card 1: IQR slows 3.26 → 3.43 s under
+profiling, V3 does not, 3.44 → 3.38: unprofiled, IQR's kernels overlap more or draw less power; the two are not
+separable without a trace). Junction temperature drifts the same way between back-to-back runs (64 → 71 °C; a run
+straight after idle is ~2% faster), so A/B rows here are interleaved. Decode at C 1 (512 tokens) is
+at the cap too: V3 208 W at 2,397 MHz, 33.5 ms / step (7.0 J), IQR 203 W at 2,431 MHz, 25.6 ms (5.2 J): the decode gap
+is work (the trellis decode's ALU, above), not clocks. rocprofv3 cannot trace radiance (its queue interception breaks
+the AQL backend's first upload: device error) and `RADIANCE_AQL_STAMP=1` doubles the prefill time, so there is no
+unprofiled per-kernel split; reducing energy per prefill (fewer passes over the activations: IQR's folded residual add
+/ gate, a GEMM that does less per byte) is what would move the 8k number on this card.
 
 ## Refuted
 
@@ -130,4 +191,4 @@ FUSE is opt-in until understood: a GPU hang outweighs ×0.94–0.97.
   or a GEMV whose decode needs fewer VALU per value (int8 activations: a precision trade, judged relative).
 
 - **AQ for ssm_out** (behind the GDN gated norm, a core op) and the head: still quantise for themselves.
-- **FUSE under ROCm 7.14**: find the hang (above) before turning it back on.
+- **FUSE under ROCm 7.14**: done (#175, e776f32): the hang was the claim loop's thread-0 branches; FUSE is on by default.
