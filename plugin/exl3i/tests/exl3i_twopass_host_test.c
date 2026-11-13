@@ -61,6 +61,10 @@ int exl3i_a4_rbf(void) { return EXL3I_A4_RBF; }
 int exl3i_a8_actq(const Exl3iA8Args* a, void* s) { (void)s; ++n_actq; last_actq = *a; return RAD_OK; }
 int exl3i_a8_wdec8(const Exl3iA8Args* a, void* s) { (void)s; if (n_wdec < 64) wdec_log[n_wdec] = *a; ++n_wdec; return RAD_OK; }
 int exl3i_a8_gemm(const Exl3iA8Args* a, void* s) { (void)s; if (n_gemm < 64) gemm_log[n_gemm] = *a; ++n_gemm; return RAD_OK; }
+/* AQ: the producer-side quantiser (exl3i_actq), recorded */
+static int n_aq;
+static Exl3iAqArgs last_aq;
+int exl3i_aq_actq(const Exl3iAqArgs* a, void* s) { (void)s; ++n_aq; last_aq = *a; return RAD_OK; }
 /* FUSE: one launch on the device; here its two passes' records (the dispatch checks count both) */
 int exl3i_a8_gemmd(const Exl3iA8Args* a, void* s) { int rc = exl3i_a8_wdec8(a, s); return rc == RAD_OK ? exl3i_a8_gemm(a, s) : rc; }
 
@@ -1095,6 +1099,105 @@ static void test_a4_path(void) {
     printf("I A4 row: %d checks\n", CHECKS - n0);
 }
 
+/* ================================================================ L: AQ (exl3i_abi.h version 3) */
+/* The dense op given aq + aq_plane / aq_planes takes the A8 path without its own actq, the GEMM pointed at its planes in
+ * the producer's packed rows; without aq_planes, below 512 rows or on another group it is as before. exl3i_actq checks
+ * its operands and hands the device its rows. */
+static void test_aq(void) {
+    const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");
+    const RadKernelInfo* rq = row_named("exl3i_actq");
+    int bad = 0, n = 0;
+    check(ra && rq, "L: rows exl3i_gemm_nt_a8 and exl3i_actq");
+    if (!ra || !rq) return;
+    {   /* gate_up (stacked) on planes 1, 2 of 3, K 5120, 2048 rows */
+        const int64_t T = 2048, N = 34816, K = 5120, np = 3, rb = exl3i_aq_row_bytes(K, (int)np);
+        Ops o;
+        RadParam pp[8];
+        RadTensor t7[7];
+        RadArgs a;
+        void* aq = amalloc((size_t)(T * rb));
+        make_ops(&o, T, N, K, 64, 1, RAD_BF16);
+        memcpy(pp, params(2048, N, K, "4", "mul1i8", "a8g128"), 6 * sizeof(RadParam));
+        pp[6] = (RadParam)RAD_INT("aq_plane", 1);
+        pp[7] = (RadParam)RAD_INT("aq_planes", np);
+        memcpy(t7, o.t, 6 * sizeof(RadTensor));
+        memset(&t7[6], 0, sizeof t7[6]);
+        t7[6].data = aq; t7[6].dtype = RAD_U8; t7[6].rank = 2; t7[6].shape[0] = T; t7[6].shape[1] = rb; t7[6].stride[0] = rb;
+        t7[6].stride[1] = 1;
+        memset(&a, 0, sizeof a);
+        a.p = pp; a.n_p = 8; a.t = t7; a.n_t = 7; a.world_size = 1;
+        a.scratch_bytes = ra->scratch(&a);
+        o.scratch = amalloc((size_t)a.scratch_bytes); a.scratch = o.scratch;
+        reset_calls(); n_aq = 0;
+        bad += ra->launch(&a, 0) != RAD_OK;
+        bad += n_actq != 0 || n_gemm < 1;
+        bad += (char*)gemm_log[0].aq != (char*)aq + 1 * K || (char*)gemm_log[0].sa != (char*)aq + np * K + 4 * (1 * (K / 128));
+        bad += gemm_log[0].a_ld != rb || gemm_log[0].a_ms != K || gemm_log[0].sa_ld != rb / 4 || gemm_log[0].sa_ms != K / 128;
+        ++n;
+        /* aq_planes 2 cannot hold planes 1, 2: refused */
+        pp[7] = (RadParam)RAD_INT("aq_planes", 2);
+        bad += ra->launch(&a, 0) == RAD_OK; ++n;
+        /* no aq_planes: aq is not read, the op quantises itself */
+        a.n_p = 6; reset_calls();
+        bad += ra->launch(&a, 0) != RAD_OK || n_actq != 1 || gemm_log[0].a_ld != 0; ++n;
+        /* 511 rows: below the A8 threshold aq is not read (the f16 path) */
+        a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
+        t7[0].shape[0] = 511; t7[5].shape[0] = 511; t7[6].shape[0] = 511; reset_calls();
+        bad += ra->launch(&a, 0) != RAD_OK || n_actq != 0 || n_gemm != 0 || n_nt[1] != 1; ++n;
+        free(aq); free_ops(&o);
+    }
+    {   /* a8g256 with aq: refused (AQ's planes are a8g128) */
+        const int64_t T = 1024, N = 5120, K = 17408, rb = exl3i_aq_row_bytes(K, 1);
+        Ops o;
+        RadParam pp[8];
+        RadTensor t7[7];
+        RadArgs a;
+        void* aq = amalloc((size_t)(T * rb));
+        make_ops(&o, T, N, K, 64, 0, RAD_BF16);
+        memcpy(pp, params(1024, N, K, "4", "mul1i8", "a8g256"), 6 * sizeof(RadParam));
+        pp[6] = (RadParam)RAD_INT("aq_plane", 0);
+        pp[7] = (RadParam)RAD_INT("aq_planes", 1);
+        memcpy(t7, o.t, 6 * sizeof(RadTensor));
+        memset(&t7[6], 0, sizeof t7[6]);
+        t7[6].data = aq; t7[6].dtype = RAD_U8; t7[6].rank = 2; t7[6].shape[0] = T; t7[6].shape[1] = rb; t7[6].stride[0] = rb;
+        memset(&a, 0, sizeof a);
+        a.p = pp; a.n_p = 8; a.t = t7; a.n_t = 7; a.world_size = 1;
+        a.scratch_bytes = ra->scratch(&a);
+        o.scratch = amalloc((size_t)a.scratch_bytes); a.scratch = o.scratch;
+        bad += ra->launch(&a, 0) == RAD_OK; ++n;
+        free(aq); free_ops(&o);
+    }
+    {   /* exl3i_actq: 3 planes of K 5120 over 2048 bf16 rows */
+        const int64_t T = 2048, K = 5120, rb = exl3i_aq_row_bytes(K, 3);
+        void* x = amalloc((size_t)(T * K * 2));
+        void* sv[3] = { amalloc((size_t)K * 2), amalloc((size_t)K * 2), amalloc((size_t)K * 2) };
+        void* out = amalloc((size_t)(T * rb));
+        RadTensor t[EXL3I_AQ_N_OPD];
+        RadParam pq[3] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3) };
+        RadArgs a;
+        int i;
+        memset(t, 0, sizeof t);
+        t[0].data = x; t[0].dtype = RAD_BF16; t[0].rank = 2; t[0].shape[0] = T; t[0].shape[1] = K; t[0].stride[0] = K; t[0].stride[1] = 1;
+        for (i = 0; i < 3; ++i) {
+            t[1 + i].data = sv[i]; t[1 + i].dtype = RAD_F16; t[1 + i].rank = 2; t[1 + i].shape[0] = 1; t[1 + i].shape[1] = K;
+            t[1 + i].stride[0] = K; t[1 + i].stride[1] = 1;
+        }
+        t[5].data = out; t[5].dtype = RAD_U8; t[5].rank = 2; t[5].shape[0] = T; t[5].shape[1] = rb; t[5].stride[0] = rb; t[5].stride[1] = 1;
+        memset(&a, 0, sizeof a);
+        a.p = pq; a.n_p = 3; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+        n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.planes != 3 || last_aq.out_ld != rb || last_aq.M != T ||
+               last_aq.K != K || last_aq.s[2] != sv[2] || !last_aq.x_bf16; ++n;
+        t[3].data = 0;   /* a missing third scale vector: refused */
+        bad += rq->launch(&a, 0) == RAD_OK; ++n;
+        t[3].data = sv[2]; t[5].stride[0] = rb - 4;   /* rows too short: refused */
+        bad += rq->launch(&a, 0) == RAD_OK; ++n;
+        free(x); free(out); for (i = 0; i < 3; ++i) free(sv[i]);
+    }
+    check(bad == 0, "L: AQ dispatch and exl3i_actq");
+    printf("L AQ: %d cases, %d wrong (the A8 path on the producer's planes, no own actq; the refusals; exl3i_actq's rows)\n", n, bad);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -1103,6 +1206,7 @@ int main(void) {
     test_a8_math();
     test_plan();
     test_dispatch();
+    test_aq();
     test_refusals();
     test_i4();
     test_a4_path();

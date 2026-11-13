@@ -30,7 +30,22 @@ typedef struct Exl3iA8Args {
     int32_t      y_dt;      /* 0 bf16, 1 f32, 2 f16 */
     int32_t      c0, nc;    /* the current column chunk [c0, c0 + nc), both multiples of 128 */
     int32_t      cb;        /* EXL3I_CB_*: mul1i8 or mul1i4 (A8: the int8 plane's index and step; A4: mul1i4) */
+    /* A8: where the GEMM reads the activation planes -- row pitches (int8 elements of aq, floats of sa) and the second
+     * plane's offset (a stacked gate_up's suh.1). 0: the arena's own [mats][M][K] / [mats][M][K / 128] (actq's). AQ
+     * (exl3i_abi.h version 3): the producer's packed rows, aq / sa at this weight's first plane. */
+    int64_t      a_ld, a_ms, sa_ld, sa_ms;
 } Exl3iA8Args;
+
+/* exl3i_actq (AQ): x [M, K] for up to four consumers' input scales s[i] -> out, packed per row as [planes][K] int8 then
+ * [planes][K / 128] f32 (out_ld bytes a row) -- each plane the A8 path's own a8g128 quantisation (exl3i_a8_actq). */
+typedef struct Exl3iAqArgs {
+    const void*  x;          /* [M][x_pitch] f16 | bf16 */
+    const void*  s[4];       /* f16 [K] each, planes of them */
+    uint8_t*     out;
+    int64_t      x_pitch, out_ld;
+    int32_t      M, K, planes, x_bf16;
+} Exl3iAqArgs;
+int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream);
 
 /* RAD_OK or a negative RAD_E_* (RAD_E_DEVICE a failed launch, RAD_E_SHAPE a geometry the kernels do not take); stream-
  * ordered, never allocate or synchronise. actq: the rows into aq / sa. wdec8: chunk [c0, c0 + nc) into wq (mul1i8

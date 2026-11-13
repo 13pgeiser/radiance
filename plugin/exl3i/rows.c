@@ -1,7 +1,8 @@
 /* rows.c -- exl3i, the gfx1201 kernel library for EXL3-V3's dense linear (exl3i_dense): its identity, its rows, the
  * shape hook.
  *
- * Three rows, one launch (nt.c picks the path), one stored weight form (the same layout hooks):
+ * Three rows of exl3i_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
+ * exl3i_actq (version 3: the producer-side A8 quantiser, AQ):
  *   exl3i_gemm_nt     act f16, codebook mul1 / mul1i8 / mul1i4: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mul1i8 / mul1i4: the A8 path (exl3i_a8.h) at launches of
  *                     512 real rows or more, nt_pass below
@@ -41,6 +42,8 @@ static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     desc(&v[EXL3I_OPD_SVH], RAD_F16, 1, (int64_t[]){ g.N }, RAD_FILL_NORMAL);
     desc(&v[EXL3I_OPD_SUH1], RAD_F16, 1, (int64_t[]){ g.K }, RAD_FILL_NORMAL);
     desc(&v[EXL3I_OPD_Y], RAD_F16, 2, (int64_t[]){ g.M, g.N }, RAD_FILL_NORMAL);
+    desc(&v[EXL3I_OPD_AQ], RAD_U8, 2, (int64_t[]){ g.M, exl3i_aq_row_bytes(g.K, 1) }, RAD_FILL_INDEX);   /* read only with aq_planes */
+    v[EXL3I_OPD_AQ].idx_max = 256;
     *out = v[operand];
     return RAD_OK;
 }
@@ -75,6 +78,17 @@ static const RadConstraint c_a4[] = {
     RAD_CDIV("N", 128),
 };
 #define N_A4 (int)(sizeof c_a4 / sizeof c_a4[0])
+
+static int aq_launch(const RadArgs* a, RadStream s) { return exl3i_aq_launch(a, s); }
+
+/* exl3i_actq: K in 128s, 1 .. 4 planes */
+static const RadConstraint c_aq[] = {
+    RAD_CGE("M", 1),
+    RAD_CDIV("K", 128),
+    RAD_CGE("planes", 1),
+    RAD_CLE("planes", EXL3I_AQ_MAX_PLANES),
+};
+#define N_AQ (int)(sizeof c_aq / sizeof c_aq[0])
 
 static const RadKernelInfo k_rows[] = {
     {
@@ -124,6 +138,17 @@ static const RadKernelInfo k_rows[] = {
         .launch = nt_launch, .scratch = nt_scratch,
         .layout = exl3i_nt_layout, .relayout = exl3i_nt_relayout, .opd_shape = nt_shape,
         .unrelayout = exl3i_nt_unrelayout,
+    },
+    {
+        .name = "exl3i_actq", .op = EXL3I_OP_ACTQ, .family = "quant",
+        .computes = "EXL3-V3's A8 activation quantiser for up to four consumers of one x (exl3i_abi.h version 3): per row "
+                    "and consumer i, x x s_i rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own "
+                    "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32",
+        .shape = "any M; K % 128; planes 1 .. 4",
+        .dtypes = "x f16 or bf16; s_i f16; out u8",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_aq, .n_constraints = N_AQ,
+        .launch = aq_launch, .opd_shape = exl3i_aq_shape,
     },
 };
 

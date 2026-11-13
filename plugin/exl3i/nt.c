@@ -43,7 +43,7 @@ static int64_t flat_width(const RadTensor* t) {
  * or 128, K a multiple of 256. */
 static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
                 const RadTensor** ts, const RadTensor** ts1, const RadTensor** tv) {
-    if (a->n_t < EXL3I_N_OPD) return RAD_E_INVAL;
+    if (a->n_t < EXL3I_N_OPD_MIN) return RAD_E_INVAL;   /* aq (version 3) may be absent from an older launch */
     *x = rad_arg_in(a, EXL3I_OPD_A);
     *y = rad_arg_in(a, EXL3I_OPD_Y);
     *tr = rad_arg_in(a, EXL3I_OPD_RECORD);
@@ -212,7 +212,24 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     q.x_bf16 = x->dtype == RAD_BF16;
     q.y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;
     q.cb = g.cb;
-    rc = exl3i_a8_actq(&q, s);
+    /* AQ (version 3): the producer quantised the rows (exl3i_actq), this weight's planes at aq_plane of aq_planes */
+    const RadTensor* aq = a->n_t > EXL3I_OPD_AQ ? rad_arg_in(a, EXL3I_OPD_AQ) : 0;
+    const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
+    if (aq && aq->data && np > 0) {   /* without aq_planes (a tool's synthesised operand) aq is not read */
+        const int64_t rb = exl3i_aq_row_bytes(g.K, (int)np), nkb = g.K / 128;
+        if (group != 128 || np < 1 || np > EXL3I_AQ_MAX_PLANES || p0 < 0 || p0 + pl.mats > np) return RAD_E_SHAPE;
+        if (aq->rank != 2 || aq->shape[0] < T || aq->stride[0] < rb || aq->stride[0] % 4 || rad_dtype_bytes(aq->dtype, 1) != 1)
+            return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(aq->data, 16)) return RAD_E_ALIGN;
+        q.aq = (int8_t*)aq->data + p0 * g.K;
+        q.sa = (float*)((char*)aq->data + np * g.K) + p0 * nkb;
+        q.a_ld = aq->stride[0];
+        q.a_ms = g.K;
+        q.sa_ld = aq->stride[0] / 4;
+        q.sa_ms = nkb;
+    } else {
+        rc = exl3i_a8_actq(&q, s);
+    }
     for (int64_t c0 = 0; rc == RAD_OK && c0 < g.N; c0 += pl.chunk) {
         q.c0 = (int32_t)c0;
         q.nc = (int32_t)(g.N - c0 < pl.chunk ? g.N - c0 : pl.chunk);
@@ -346,7 +363,7 @@ void exl3i_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int 
 /* Operand -> its plane, checked against the encoding and the geometry: *q the operand, rows / cols / m the weight's. */
 static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
                  const RadTensor* planes, int n_planes, int64_t* rows, int64_t* cols, int* m, int* r16) {
-    static const char* const role[EXL3I_N_OPD] = { 0, "record", "suh", "svh", "suh.1", 0 };
+    static const char* const role[EXL3I_N_OPD] = { 0, "record", "suh", "svh", "suh.1", 0, 0 };
     if (operand < 0 || operand >= EXL3I_N_OPD || !role[operand]) return RAD_E_UNSUPPORTED;
     int em, ecb, stacked, o16;
     int64_t er, ec;
@@ -430,5 +447,56 @@ int exl3i_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncodi
     }
     if (!src || !planes[0].data || src_bytes < record_bytes(rows, cols, m)) return RAD_E_INVAL;
     exl3i_tiles_to_rows((const uint32_t*)src, rows, cols, m, (uint32_t*)planes[0].data);
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ exl3i_actq (AQ, exl3i_abi.h version 3) */
+
+/* x [M, K] f16 | bf16, s0 .. s(planes - 1) f16 [K], out u8 [>= M, >= exl3i_aq_row_bytes(K, planes)], pitch % 4. */
+int exl3i_aq_launch(const RadArgs* a, RadStream s) {
+    int64_t M, K;
+    int planes;
+    int rc = exl3i_aq_parse(a->p, a->n_p, &M, &K, &planes);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < EXL3I_AQ_N_OPD) return RAD_E_INVAL;
+    const RadTensor* x = rad_arg_in(a, EXL3I_AQ_X);
+    const RadTensor* o = rad_arg_in(a, EXL3I_AQ_OUT);
+    if (!x || !o || !x->data || !o->data) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 && x->dtype != RAD_F16) return RAD_E_DTYPE;
+    if (rad_dtype_bytes(o->dtype, 1) != 1) return RAD_E_DTYPE;
+    const int64_t xw = flat_width(x), T = x->shape[0];
+    if (xw < K || T < 1 || o->rank != 2 || o->shape[0] < T || o->stride[0] < exl3i_aq_row_bytes(K, planes) || o->stride[0] % 4)
+        return RAD_E_SHAPE;
+    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 || !rad_ptr_aligned(o->data, 16)) return RAD_E_ALIGN;
+    Exl3iAqArgs q;
+    memset(&q, 0, sizeof q);
+    for (int i = 0; i < planes; ++i) {
+        const RadTensor* v = rad_arg_in(a, EXL3I_AQ_S0 + i);
+        if (!v || !v->data || v->dtype != RAD_F16 || rad_tensor_numel(v) != K) return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(v->data, 8)) return RAD_E_ALIGN;
+        q.s[i] = v->data;
+    }
+    q.x = x->data;
+    q.out = (uint8_t*)o->data;
+    q.x_pitch = x->stride[0];
+    q.out_ld = o->stride[0];
+    q.M = (int32_t)T;
+    q.K = (int32_t)K;
+    q.planes = planes;
+    q.x_bf16 = x->dtype == RAD_BF16;
+    return exl3i_aq_actq(&q, s);
+}
+
+/* the actq op's operands as a tool synthesises them: x [M, K] f16, s_i [K], out u8 [M, row bytes] */
+int exl3i_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    int64_t M, K;
+    int planes;
+    if (exl3i_aq_parse(p, n_p, &M, &K, &planes) != RAD_OK) return RAD_E_UNSUPPORTED;
+    if (operand < 0 || operand >= EXL3I_AQ_N_OPD || !out) return RAD_E_SHAPE;
+    memset(out, 0, sizeof *out);
+    out->idx_const = -1;
+    if (operand == EXL3I_AQ_X) { out->dtype = RAD_F16; out->rank = 2; out->shape[0] = M; out->shape[1] = K; out->fill = RAD_FILL_NORMAL; }
+    else if (operand == EXL3I_AQ_OUT) { out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M; out->shape[1] = exl3i_aq_row_bytes(K, planes); }
+    else { out->dtype = RAD_F16; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL; }
     return RAD_OK;
 }
