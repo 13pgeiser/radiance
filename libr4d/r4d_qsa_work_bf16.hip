@@ -33,11 +33,14 @@ constexpr int kThreads = 128;
  * row constraint on the declared seqs (rad-convert declares 256, which must still resolve). */
 constexpr int kMaxSeq  = 256;
 
+/* A gather that moves element bits and computes nothing, so one body serves any element width: E is
+ * uint16_t for bf16 and uint32_t for f32 (the plane the staging copy feeds decides). */
+template <typename E>
 __device__ __forceinline__ void qsa_work_kernel_body(
-    const uint16_t* __restrict__ k, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu, const uint16_t* __restrict__ state,
+    const E* __restrict__ k, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, const E* __restrict__ state,
     const int32_t* __restrict__ sidx, const int32_t* __restrict__ bt,
-    uint16_t* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,
+    E* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,
     int32_t* __restrict__ nc,
     int n, int ratio, int ring, int seqs, int max_work, int k_ld, int s_slot, int s_row,
     int sidx_ld, int bt_ld, int g_ld, const int32_t* __restrict__ rope, int rplane,
@@ -106,37 +109,39 @@ __device__ __forceinline__ void qsa_work_kernel_body(
     /* The block's raw keys, each from this step or from the tail. */
     for (int i = 0; i < ratio; ++i) {
         const int q = b * ratio + i;                 /* this key's position */
-        const uint16_t* src;
+        const E* src;
         if (q >= p0) src = k + (size_t)(t0 + (q - p0)) * k_ld;
         else         src = state + (size_t)si * s_slot + (size_t)(q % ring) * s_row;
-        uint16_t* dst = stage + (size_t)(w * ratio + i) * g_ld;
+        E* dst = stage + (size_t)(w * ratio + i) * g_ld;
         for (int d = (int)threadIdx.x; d < n; d += kThreads) dst[d] = src[d];
     }
 }
 
 /* The plain and chained forms (r4d_chain.h): every block leaves through the wrapper. */
+template <typename E>
 __global__ __launch_bounds__(kThreads) void qsa_work_kernel(
-    const uint16_t* __restrict__ k, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu, const uint16_t* __restrict__ state,
+    const E* __restrict__ k, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, const E* __restrict__ state,
     const int32_t* __restrict__ sidx, const int32_t* __restrict__ bt,
-    uint16_t* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,
+    E* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,
     int32_t* __restrict__ nc,
     int n, int ratio, int ring, int seqs, int max_work, int k_ld, int s_slot, int s_row,
     int sidx_ld, int bt_ld, int g_ld, const int32_t* __restrict__ rope, int rplane,
     int bstep) {
-    qsa_work_kernel_body(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
+    qsa_work_kernel_body<E>(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
 }
+template <typename E>
 __global__ __launch_bounds__(kThreads) void r4dchain_qsa_work(
-    const uint16_t* __restrict__ k, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu, const uint16_t* __restrict__ state,
+    const E* __restrict__ k, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, const E* __restrict__ state,
     const int32_t* __restrict__ sidx, const int32_t* __restrict__ bt,
-    uint16_t* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,
+    E* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,
     int32_t* __restrict__ nc,
     int n, int ratio, int ring, int seqs, int max_work, int k_ld, int s_slot, int s_row,
     int sidx_ld, int bt_ld, int g_ld, const int32_t* __restrict__ rope, int rplane,
     int bstep) {
     r4d_chain_wait();
-    qsa_work_kernel_body(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
+    qsa_work_kernel_body<E>(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
     r4d_chain_done();
 }
 
@@ -158,7 +163,7 @@ static int r4d_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
                                  long stage, long page, long bpos, long nc, int n, int ratio,
                                  int ring, int seqs, int max_work, int k_ld, int s_slot,
                                  int s_row, int sidx_ld, int bt_ld, int g_ld, long rope,
-                                 int rplane, int bstep, RadStream stream) {
+                                 int rplane, int bstep, bool wide, RadStream stream) {
     if (!k || !pos || !cu || !state || !sidx || !bt || !stage || !page || !bpos || !nc)
         return R4D_NO(RAD_E_INVAL);
     if (n <= 0 || ratio <= 0 || ring < ratio || seqs <= 0 || max_work <= 0 || seqs > kMaxSeq)
@@ -167,7 +172,16 @@ static int r4d_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
     if (!s_row) s_row = n;
     if (!g_ld) g_ld = n;
     if (!sidx_ld) sidx_ld = 1;
-    return R4D_EMIT(stream, g_r4d_chain_arg ? &r4dchain_qsa_work : &qsa_work_kernel, dim3((unsigned)max_work), dim3(kThreads), 0,
+    if (wide)
+        return R4D_EMIT(stream, g_r4d_chain_arg ? &r4dchain_qsa_work<uint32_t> : &qsa_work_kernel<uint32_t>,
+                        dim3((unsigned)max_work), dim3(kThreads),
+                        0, (const uint32_t*)k, (const int32_t*)pos, (const int32_t*)cu,
+                        (const uint32_t*)state, (const int32_t*)sidx, (const int32_t*)bt,
+                        (uint32_t*)stage, (int32_t*)page, (int32_t*)bpos, (int32_t*)nc, n, ratio,
+                        ring, seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld,
+                        (const int32_t*)rope, rplane, bstep);
+    return R4D_EMIT(stream, g_r4d_chain_arg ? &r4dchain_qsa_work<uint16_t> : &qsa_work_kernel<uint16_t>,
+                    dim3((unsigned)max_work), dim3(kThreads), 0,
                     (const uint16_t*)k, (const int32_t*)pos, (const int32_t*)cu,
                     (const uint16_t*)state, (const int32_t*)sidx, (const int32_t*)bt,
                     (uint16_t*)stage, (int32_t*)page, (int32_t*)bpos, (int32_t*)nc, n, ratio,
@@ -237,13 +251,18 @@ extern "C" int r4d_rad_qsa_work(const RadArgs* a, RadStream stream) {
     const long long kp = r4d_row_pitch(k);
     const long long bp2 = r4d_row_pitch(bt), sp = r4d_row_pitch(st);
     if (kp < 0 || bp2 < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
-    if (k->dtype != RAD_BF16 || tl->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    /* Keys, tail and staging plane share one element type: bf16, or f32 (a compressor that stages
+     * its windows at full precision). */
+    if ((k->dtype != RAD_BF16 && k->dtype != RAD_F32) || tl->dtype != k->dtype ||
+        st->dtype != k->dtype)
+        return R4D_NO(RAD_E_DTYPE);
     const R4dChainArg chain_arg(r4d_geti_or(a, "chain", 0) != 0);
     return r4d_qsa_work_bf16_emit(r4d_addr(k), r4d_addr(po), r4d_addr(cu), r4d_addr(tl),
                                   r4d_addr(sx), r4d_addr(bt), r4d_addr(st), r4d_addr(pg),
                                   r4d_addr(bp), r4d_addr(nc), (int)n, (int)ratio, (int)ring,
                                   (int)seqs, (int)mw, (int)kp, (int)tl->stride[0],
                                   (int)tl->stride[2], (int)sxp, (int)bp2, (int)sp,
-                                  r4d_addr(rp), rp ? (int)rp->shape[1] : 0, (int)bstep, stream);
+                                  r4d_addr(rp), rp ? (int)rp->shape[1] : 0, (int)bstep,
+                                  k->dtype == RAD_F32, stream);
 }
 

@@ -957,6 +957,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      *
      * The device caches host-arena memory, so rad_dev_host_wrote after the launch makes the
      * host's writes visible to later kernels. */
+    const bool touch0 = host_touch_pending_[0], touch1 = host_touch_pending_[1];
     if (dom == RAD_DOMAIN_HOST) {
         /* Timed apart from the op: it is the cost of stopping the pipeline. */
         if (profiling_) {
@@ -968,6 +969,26 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         } else {
             const int js = host_join(opd, n_opd);
             if (js < 0) return abort_step(h, b, dom, ip, n, js);
+        }
+    }
+
+    /* A host gather from the mapped tier: every page its rows cover is asked for now, so the
+     * kernel's faults wait on reads already in flight rather than issuing them one at a time
+     * (runtime/rowprefetch.h). After the join, since the ids may be a device op's output. Timed
+     * with the op when profiling: it is the op's own read. */
+    RowPrefetch rowpf{};
+    if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
+        !(ip.row && ip.row->fetches_rows)) {
+        row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
+        if (rowpf.n) {
+            if (profiling_) {
+                const auto r0 = std::chrono::steady_clock::now();
+                row_prefetch_run(rowpf, t, n);
+                prof_ms_[(size_t)h] += std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - r0).count();
+            } else {
+                row_prefetch_run(rowpf, t, n);
+            }
         }
     }
 
@@ -1027,6 +1048,9 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         th.args = ip.args;
         th.n = n;
         th.drain = host_join_drains(opd, n_opd);
+        th.touch[0] = touch0;
+        th.touch[1] = touch1;
+        th.rp = rowpf;
         for (int i = 0; i < n_opd; ++i) th.t[i] = t[i];
         TapeStep st;
         st.kind = kTapeHost;
@@ -1134,6 +1158,8 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     } else {
         s = ip.launch(la, cur_stream());
     }
+    /* A read-ahead beside a host gather stops with its kernel (runtime/rowprefetch.h). */
+    if (rowpf_beside_) row_prefetch_done();
     if (hold) {
         /* Always released, by a barrier unless the launch ended the hold itself
          * (RAD_LINK_ENDED); otherwise a list waiting on the hold never ends. */
@@ -1179,6 +1205,7 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
     o.rec0 = rec0;
     o.rec1 = rec1;
     o.op = (uint32_t)(&p - plans_.data());
+    o.row = ip.row;
     const RadOpSchema* sc = p.info ? p.info->schema : nullptr;
     o.opaque = p.collective || !sc || sc->n_operands != n_opd || !ip.row || !ip.row->concurrent;
     std::pair<uintptr_t, uintptr_t> rd[MAX_OPERANDS + 1], wr[MAX_OPERANDS + 1];
@@ -1228,6 +1255,63 @@ int Ctx::host_join(const RadOperand* opd, int n_opd) {
     return host_join_wait(host_join_drains(opd, n_opd));
 }
 
+/* The tables a row gather's issue reads from the mapped tier (runtime/rowprefetch.h):
+ * every weight operand, taken whole, that holds at least n_vocab rows -- the gathers' own shape
+ * rule, which leaves out a codebook or a scalar scale -- at its stored row pitch. Nothing when
+ * the ids (operand 0) are not a buffer or raw pointer, or no table is mapped. */
+void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, const RadTensor* t,
+                            RowPrefetch* out) const {
+    out->n = 0;
+    if (n_opd < 2 || (opd[0].kind != RAD_OPK_BUF && opd[0].kind != RAD_OPK_RAW) || !t[0].data)
+        return;
+    long long vocab = 0, voff = 0;
+    if (!rad_args_geti(&a, "n_vocab", &vocab) || vocab <= 0) return;
+    rad_args_geti(&a, "vocab_offset", &voff);
+    for (int i = 1; i < n_opd && out->n < kRowTablesMax; ++i) {
+        const RadOperand& o = opd[i];
+        if (o.kind != RAD_OPK_WEIGHT || o.offset || o.rows > 0 || o.cols > 0) continue;
+        if (o.handle == RAD_NULL_HANDLE || (size_t)o.handle >= program_->weights.size()) continue;
+        const WeightInfo& w = program_->weights[o.handle];
+        if (w.tier != Tier::Mapped || !t[i].data) continue;
+        const int64_t rows = w.stored_rank ? w.stored_shape[0] : (w.decl.rank ? w.decl.shape[0] : 0);
+        const int64_t bytes = w.stored_bytes > 0 ? w.stored_bytes : w.logical_bytes;
+        if (rows < vocab || rows <= 0 || bytes <= 0 || bytes % rows) continue;
+        out->opd[out->n] = (int8_t)i;
+        out->row_bytes[out->n] = bytes / rows;
+        ++out->n;
+    }
+    out->rows = vocab;
+    out->voff = voff;
+}
+
+void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n) {
+    const int64_t have = rad_tensor_numel(&t[0]);
+    const int64_t m = have > 0 && have < n ? have : n;
+    if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
+        row_pages_resident(rp, t[0], m, t)) {
+        /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
+         * row_prefetch_done() after its launch. */
+        if (!rowpf_worker_) rowpf_worker_ = std::make_unique<RowPrefetchWorker>();
+        rowpf_worker_->start(rp, t[0], m, t);
+        rowpf_beside_ = true;
+        ++rowpf_calls_;
+        ++rowpf_beside_calls_;
+        return;
+    }
+    const int64_t pages = row_prefetch(rp, t[0], m, t, &rowpf_);
+    if (pages < 0) return;
+    ++rowpf_calls_;
+    rowpf_pages_ += pages;
+}
+
+/* The kernel a read-ahead ran beside has returned (or never launched): stop the helper and wait
+ * until it no longer reads the ids, before anything may write them. */
+void Ctx::row_prefetch_done() {
+    if (!rowpf_beside_) return;
+    rowpf_beside_ = false;
+    rowpf_pages_ += rowpf_worker_->finish();
+}
+
 /* Whether any operand is untracked by the host arena, so the join must drain the stream. */
 bool Ctx::host_join_drains(const RadOperand* opd, int n_opd) const {
     for (int i = 0; i < n_opd; ++i) {
@@ -1241,7 +1325,10 @@ bool Ctx::host_join_drains(const RadOperand* opd, int n_opd) const {
 
 int Ctx::host_join_wait(bool drain) {
     ++n_host_syncs_;
-    if (drain) return rad_stream_sync(cur_stream());
+    if (drain) {
+        ++n_host_drains_;
+        return rad_stream_sync(cur_stream());
+    }
     for (int l = 0; l < 2; ++l) {
         if (!host_touch_pending_[l]) continue;
         RAD_TRY(rad_event_sync(host_touch_ev_[l]));
@@ -1253,6 +1340,7 @@ int Ctx::host_join_wait(bool drain) {
 /* ================================================================== the cold paths */
 
 int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n, int status) {
+    row_prefetch_done();   /* no helper outlives the op that started it */
     const OpInfo&   o     = *plans_[h].info;
     const char*     kname = ip.row && ip.row->info ? ip.row->info->name : "<unnamed>";
     const char*     pname = ip.row ? ip.row->plugin.c_str() : "<unknown plugin>";

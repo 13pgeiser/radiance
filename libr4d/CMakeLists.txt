@@ -216,6 +216,15 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped block-scaled fp8 GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  "r4d_moe_iqr|"
+  "r4d_iqr_relayout|"
+  # DeepSeek-V4.1-Flash: the elementwise and small ops, the sparse attention and its indexer, and
+  # the GEMMs over llama.cpp's native blocks (GGUF imports), MXFP4's in a unit of their own.
+  "r4d_ds41_elem|"
+  "r4d_ds41_sparse|"
+  "r4d_ds41_ggml|"
+  # GGUF MXFP4 blocks (type=mxfp4) for gemm_nt_ggml and moe_gemm_ggml: the DSpark drafter's experts.
+  "r4d_ds41_mxfp4|"
 )
 
 set(R4D_SRC "")
@@ -243,11 +252,24 @@ endforeach()
 set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
                     r4d_fuse.cpp)
 
+# The native-block GEMMs' layout (planes -> llama.cpp's blocks) uses libquant's one definition of the
+# blocks, compiled in when libquant's sources are beside libr4d (in radiance's tree).
+set(R4D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${R4D_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND R4D_DECLARATION r4d_ds41_ggml_layout.cpp ${R4D_GGML_DIR}/lq_ggml_planes.cpp
+       ${R4D_GGML_DIR}/lq_ggml_dequant.cpp ${R4D_GGML_DIR}/lq_ggml_tables.cpp)
+  set(R4D_HAVE_GGML 1)
+endif()
+
 rad_add_plugin(libr4d kernels
   SOURCES     ${R4D_DECLARATION}
   HIP_SOURCES ${R4D_SRC}
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+if(R4D_HAVE_GGML)
+  target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
+  target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})
+endif()
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol
@@ -261,6 +283,14 @@ set_target_properties(r4d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_B
 #   r4d_selftest /opt/radiance/share/radiance/kernels/libr4d.so [--case <row>]
 # The collective cases need every card of the box in the container.
 install(TARGETS r4d_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# iqr_permute: rewrite a sealed IQR container in the GEMM's lane order, so a file read is a copy
+# and the host pool can hold it. Links libr4d for the CPU walk; the new container carries the
+# stored form as a "stored" encoding the loader reads directly.
+add_executable(iqr_permute ${CMAKE_CURRENT_SOURCE_DIR}/iqr_permute.cpp ${CMAKE_SOURCE_DIR}/core/format/radfile.cpp ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
+target_link_libraries(iqr_permute PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+target_include_directories(iqr_permute PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core/format)
+set_target_properties(iqr_permute PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # C++17: at C++20 clang tightens the address-space check on
 # __builtin_amdgcn_global_load_tr_b128_v8i16 in r4d_common.h. Kernel cost figures are for C++17.

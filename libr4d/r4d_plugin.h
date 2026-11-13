@@ -564,6 +564,8 @@ int r4d_rad_dequant_w4      (const RadArgs*, RadStream);
 int r4d_rad_rowtopk         (const RadArgs*, RadStream);
 int64_t r4d_rad_rowtopk_scratch(const RadArgs*);
 int r4d_rad_rowtopk_merge   (const RadArgs*, RadStream);
+int r4d_rad_rowtopk_f32     (const RadArgs*, RadStream);
+int64_t r4d_rad_rowtopk_f32_scratch(const RadArgs*);
 int r4d_rad_logit_rerank    (const RadArgs*, RadStream);
 int r4d_rad_logit_rerank_i8 (const RadArgs*, RadStream);
 
@@ -662,6 +664,10 @@ int r4d_rad_gemm_iqr_gated(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs*);
 int r4d_rad_gemm_iqr_tiled(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs*);
+/* The routed mixture of experts over IQR weights (r4d_moe_iqr.hip): the grouped decode GEMV,
+ * moe_gemm_q's grouping over r4d_iqr.h's forms. */
+int     r4d_rad_moe_gemm_iqr(const RadArgs*, RadStream);
+int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs*);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
@@ -727,6 +733,11 @@ int r4d_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, cons
                              const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
                                const RadTensor*, int, void*, int64_t);
+/* The IQR stored form written on the card from a container's planes (r4d_iqr_relayout.hip):
+ * trellis forms only, the routed experts. The host relayout stays the fallback. */
+int r4d_iqr_relayout_gpu(const void* codes, void* dst, int64_t N, int64_t K, uint32_t bits,
+                        uint32_t L, uint32_t entries, const void* table, const void* mad,
+                        int64_t dst_bytes, void* stream);
 int r4d_rad_embed_lookup_iqr(const RadArgs*, RadStream);
 int r4d_rad_layout_embed_q(const RadParam*, int, int, const RadEncoding*, const int*,
                            const RadTensor*, int, RadLayout*);
@@ -1099,6 +1110,12 @@ int r4d_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, uint64_t,
 int r4d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_gather_hc_write  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_attn_paged_gate_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
+
+/* DeepSeek-V4.1's ops: launches (r4d_ds41_<group>.hip) and shapes (r4d_ds41_<group>_shapes.inc). */
+#include "r4d_ds41_elem.h"
+#include "r4d_ds41_sparse.h"
+#include "r4d_ds41_ggml.h"
+#include "r4d_ds41_mxfp4.h"
 
 }  /* extern "C" */
 
