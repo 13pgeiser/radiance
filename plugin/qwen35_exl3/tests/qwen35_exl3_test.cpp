@@ -37,6 +37,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -463,12 +464,121 @@ void test_aq() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+/* Media and DFlash2 (#164 scope 3): an 8-layer trunk with the Qwen3.8 vision tower cut to two blocks and a DFlash2
+ * drafter merged under `draft.` (two layers reading trunk layers 1, 3, 5; block 8; selector rank 64 over 8), its
+ * linears MXFP4, the trunk exl3. Declared: the encoder "vision" and the scatter, the taps into dflash_src (one `cast`),
+ * the block drafter at depth 7, and the probe's fixed depth 7. Every pass an engine step runs -- decode, prefill, a
+ * mixed step, a verify followed by the drafter's context and query passes, an encoder pass -- runs without a step
+ * failure and lints clean. Without --max-spec no drafter or taps; without media no tower. */
+struct EncKit {
+    std::vector<uint16_t> pix;
+    std::vector<int32_t>  coord, cu;
+    RadBatch b{};
+};
+static std::unique_ptr<EncKit> enc_pass(int32_t mod, int64_t n, int64_t patch_dim) {
+    auto k = std::make_unique<EncKit>();
+    k->pix.assign((size_t)(n * patch_dim), 0);
+    k->coord.assign((size_t)(4 * n), 1);
+    k->cu = { 0, (int32_t)n };
+    k->b.enc = mod; k->b.enc_n_patch = n; k->b.enc_pixels = k->pix.data(); k->b.enc_coord = k->coord.data();
+    k->b.enc_n_seg = 1; k->b.enc_cu = k->cu.data(); k->b.enc_max_seg = (int32_t)n;
+    return k;
+}
+
+void test_media_and_dflash2() {
+    printf("[TEST] Checking the vision tower and the DFlash2 drafter (stock blocks over the exl3 trunk)...\n");
+    MetaKV mk(make_qwen35_meta(8));
+    mk.set("rope_parameters.mrope_section", "11 11 10").set("rope_parameters.mrope_interleaved", "1")
+      .set("vision_config.depth", "2").set("vision_config.hidden_size", "1152").set("vision_config.num_heads", "16")
+      .set("vision_config.intermediate_size", "4304").set("vision_config.patch_size", "16")
+      .set("vision_config.temporal_patch_size", "2").set("vision_config.in_channels", "3")
+      .set("vision_config.spatial_merge_size", "2").set("vision_config.out_hidden_size", "5120")
+      .set("vision_config.num_position_embeddings", "2304").set("vision_config.deepstack_visual_indexes", "")
+      .set("vision_config.hidden_act", "gelu_pytorch_tanh")
+      .set("draft.architectures", "DFlash2DraftModel").set("draft.num_hidden_layers", "2")
+      .set("draft.head_dim", "128").set("draft.num_attention_heads", "32").set("draft.num_key_value_heads", "8")
+      .set("draft.intermediate_size", "8192").set("draft.rms_norm_eps", "1e-06").set("draft.rope_theta", "10000000")
+      .set("draft.vocab_size", "248320").set("draft.dflash_config.target_layer_ids", "1 3 5")
+      .set("draft.dflash_config.block_size", "8").set("draft.dflash_config.mask_token_id", "248070")
+      .set("draft.dflash_config.selector_rank", "64").set("draft.dflash_config.selector_top_k", "8")
+      .set("draft.dflash_config.conv_kernel_size", "2").set("draft.dflash_config.conv_group_size", "16");
+    RadEncoding enc4{};
+    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    auto build = [&](RadBuilder& b, int max_spec, int64_t patches) {
+        b.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) },
+                   { "dflash.", mx }, { "", enc4 } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4;
+        ctx.max_spec = max_spec;
+        ctx.max_enc_patches = patches;
+        return qwen35_exl3::declare(&b, mk.meta(), &ctx);
+    };
+    RadBuilder b;
+    assert(build(b, 7, 1024) == RAD_OK);
+    assert(b.encoder_name == "vision" && b.encoder.max_patches == 1024);
+    assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter.depth == 7 && b.drafter.block == 8 && b.drafter.mask_token == 248070);
+    int n_cast = 0, n_sel = 0, n_scatter = 0;
+    for (const auto& o : b.ops) {
+        n_cast += o.op == "cast";
+        n_sel += o.op == "dflash_select";
+        n_scatter += o.op == "scatter_rows";
+    }
+    assert(n_cast == 1 && n_sel >= 1 && n_scatter >= 1);
+    bool src = false;
+    for (const auto& bf : b.bufs)
+        if (bf.name == "dflash_src") { src = true; assert(bf.d.shape[0] == 2048 && bf.d.shape[1] == 3 * 5120); }
+    assert(src);
+    {
+        RadArchProbe pr{};
+        assert(qwen35_exl3::probe(mk.meta(), &pr) == RAD_OK && pr.draft_depth == 7 && pr.draft_depth_fixed == 1);
+        RadModelMeta plain = make_qwen35_meta(8);
+        RadArchProbe p0{};
+        assert(qwen35_exl3::probe(&plain, &p0) == RAD_OK && p0.draft_depth == 0);
+    }
+    /* the engine's passes, linted */
+    const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    const auto pre = kit(b, {}, { 32, 32 });
+    const auto mix = kit(b, { 1, 8 }, { 6 });
+    const auto ver = kit(b, std::vector<int>(4, 8), {});
+    for (const Kit* k : { dec.get(), pre.get(), mix.get() }) {
+        const auto v = run_passes(b, qwen35_exl3::step, { k });
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+    }
+    const auto cx = context_pass(b, *ver);
+    const auto qp = query_pass(b, 4, 8, 7);
+    const auto v = run_passes(b, qwen35_exl3::step, { ver.get(), cx.get(), qp.get() });
+    assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+    int taps = 0;
+    for (const auto& is : v[0]->issues) { const auto* o = b.op_of(is.op); taps += o && o->op == "cast"; }
+    assert(taps == 3);   /* a trunk step writes each tap once */
+    const auto en = enc_pass(RAD_MM_IMAGE, 256, 3 * 2 * 16 * 16);
+    {
+        std::vector<std::unique_ptr<RadCtx>> ve;
+        ve.push_back(std::make_unique<RadCtx>());
+        ve[0]->b = &b; ve[0]->batch = &en->b; ve[0]->rank = 0; ve[0]->world = 1;
+        qwen35_exl3::step(ve[0].get(), &en->b);
+        assert(steps_ok(ve) && !ve[0]->issues.empty() && report_lint(lint_step(b, view(ve))) == 0);
+    }
+    printf("  -> OK (encoder 'vision', taps 1 3 5 into dflash_src, block drafter depth 7; decode / prefill / mixed / "
+           "verify + context + query / encoder passes clean)\n");
+    {
+        RadBuilder b0;
+        assert(build(b0, 0, 0) == RAD_OK);
+        assert(b0.encoder_name.empty() && b0.drafter.kind == 0);
+        for (const auto& bf : b0.bufs) assert(bf.name != "dflash_src");
+        for (const auto& w : b0.weights) assert(w.name.rfind("v.", 0) != 0 && w.name.rfind("dflash.", 0) != 0);
+        printf("  -> OK (max_spec 0, no media: no drafter, no taps, no tower)\n");
+    }
+}
+
 int main() {
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
     test_act_modes();
     test_exl3i();
     test_aq();
+    test_media_and_dflash2();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
