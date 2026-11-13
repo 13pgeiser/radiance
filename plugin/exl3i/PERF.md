@@ -21,12 +21,14 @@ what is left. Data and bench scripts: rad-exl3-mix `v3/bench/data/w124/` (README
 | 1aa18de | qwen35_exl3 AQ: GDN norm → qkv / z (+ h for a / b), attention norm → qg / k / v, gate mul → o, MLP norm → gate_up, silu_mul → down, from 512 rows (`QWEN35_EXL3_AQ=0` off) | yes | `qwen35_exl3_test` test_aq (sites, planes, steps at 16 / 1024 rows, lint) |
 | 5273e01 | inline-asm constants in the asm text (literal / inline constant), not `"s"` operands: LLVM's GFX12 SGPR hazard pass does not see an asm's SGPR read (radisa MISSING_ALU_WAIT 1,404 / 1,130 → 0, #175) | yes | w137 asmlit (each form, 2^26 inputs, both toolchains); whole-model KLD rows byte-identical |
 | e776f32 | FUSE's claim loop with wave-uniform branches (the ROCm 7.14 hang, below); FUSE on by default again (`EXL3I_A8_FUSE=0` off) | yes | `test_twopass` (default = FUSE), `test_twopass_fuse`, `test_twopass_nofuse` on 7.14 and 10.1; whole-model KLD rows byte-identical |
+| 3f41caf | bench_twopass: a `head` shape (248320 x 5120, when named) and an FNV-1a digest of y each row (two builds with the same output bits print the same digest) | — | — |
+| a60dec3 | fractional-K decode (#175, below): RateFrac's states as packed pairs (one shift / alignbit a state, one v_perm a pair), the three-word runs (K7, K5.125-7.875) by buffer loads (`EXL3I_NW3_BUF`), the decode form's load stages 2 → 3 (`EXL3I_DEC_PF`) | yes | `exl3i_gpu_test` A (every rate x codebook vs the oracle), all gpu ctests on 10.1 + 7.14, y digests at M 1 (10 rates x 10 shapes) and the A8 path (M 2048), whole-model KLD rows byte-identical at K4.125 and K2.5 |
 | 8afc1fc, a3799b5, ae909bf | qwen35_exl3: the vision tower and the DFlash2 drafter (stock radiance's blocks; below); media only when the container carries the tower's weights; the probe maps nothing | — | `qwen35_exl3_test` test_media_and_dflash2 |
 
 Knobs (environment, benches only): `EXL3I_KSPLIT=<n>` (1: KS off), `EXL3I_KS_WG` (KS's workgroup target, 512),
 `EXL3I_DEC_DOT=0` (WMMA at T 1), `EXL3I_A8_FUSE=0` (FUSE off; on by default since e776f32), `QWEN35_EXL3_AQ=0` (the
-arch's AQ off); build: `EXL3I_DEC_Q=0` (no DQ), `EXL3I_DEC_PF`
-(the decode form's load stages), `EXL3I_PLAN_RUNTIME=1` (the old plan).
+arch's AQ off); build: `EXL3I_DEC_Q=0` (no DQ), `EXL3I_DEC_PF` (the decode form's load stages, 3 since a60dec3),
+`EXL3I_NW3_BUF=0` (the three-word runs by global loads, as before a60dec3), `EXL3I_PLAN_RUNTIME=1` (the old plan).
 
 ## What decode was bound by
 
@@ -176,6 +178,54 @@ is work (the trellis decode's ALU, above), not clocks. rocprofv3 cannot trace ra
 the AQL backend's first upload: device error) and `RADIANCE_AQL_STAMP=1` doubles the prefill time, so there is no
 unprofiled per-kernel split; reducing energy per prefill (fewer passes over the activations: IQR's folded residual add
 / gate, a GEMM that does less per byte) is what would move the 8k number on this card.
+
+## Fractional-K decode (#175 w137, lead note 11-13 1:00 PM CST)
+
+**Why fractional K decoded slower than its bytes.** Not the plan table (read once a wave; no table load in the K
+loop) and not divergence (no branch in the loop). bench_twopass at T 1 on box2 (the decode form: KS + DQ + DOT, mul1i8;
+a `head` shape added) against the ablation build (`EXL3I_ABLATE_DECODE`: the same loads, no decode ALU): at integer K4 /
+K6 the head reads 626 / 628 GB/s with or without the decode (memory-bound, the ALU hidden), at K4.125 / K4.5 / K5.5 /
+K6.5 531 / 555 / 506 / 537 GB/s against the ablation's 621 / 617 / 619 / 589, and integer K7 522 vs 620. The ISA of the
+K loop (4 tiles, KS + DOT): K4 185 VALU (its byte-aligned perm extraction, 3 loads a tile); fractional KA <= 4 (MODE 0)
+218 (four ubfe + two lshl_or a run, 4 loads a tile); KA 5..7 (MODE 2) 351 VALU and 140 VGPRs: both ubfe forms and a
+select a state (the offset's side of 16 is a lane's run-time value) and the global-load path (`kBuf` was two-word only:
+a 64-bit address add a word); K7 (NW 3) the same load path, 276. The extra work does not hide behind two load stages.
+Below K4 every rate is ALU-bound (integer too: K2 249, K3 351 GB/s of codes over the layer; the ablation 369 / 453):
+that is the codebook's per-value ALU (w124, above), not the fractional extraction; K2.5 runs at K2 / K3's time.
+
+**Fix (a60dec3, same bits):** states as the packed pairs the hash takes (state 3 is the window's low half; states 0..2
+one shift of the 32-bit window at KA <= 4 or one `v_alignbit` of the 64-bit window at KA 5..7; one `v_perm` a pair):
+K loop VALU MODE 0 218 → 209, MODE 1 (sub-1) 251 → 226, MODE 2 351 → 218; the three-word runs by buffer loads: MODE 2
+140 → 88 VGPRs, K7 276 → 224 VALU; the decode form's load stages 2 → 3 (VGPRs 88 → 91-134, no spills). Tried: KS
+splits for the head (KSPLIT 2 / 4: the same gain as PF 3 on the head but other bits, ×1.2-1.3 slower on down / attn_o).
+Left: the head at fractional K is still ~8% under integer K's read rate (576 vs 629 GB/s at K4.125); a fourth load a
+tile and a tile that straddles cache lines (132 B at K4.125) are what differs from K4 now.
+
+Decode GEMV, T 1 (us; box2 card 2, 3 interleaved rounds, before = qc-exl3-v3 3055e75, after = a60dec3; the layer is
+the 48 GDN : 16 attention mean):
+
+| K | gate_up | down | gdn_qkv | gdn_z | attn_qg | attn_k / v | attn_o / ssm_out | head | layer | head GB/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2.5 | 167.0 → 156.4 | 95.0 → 90.2 | 60.4 → 57.7 | 43.5 → 40.7 | 68.1 → 65.0 | 19.9 → 19.5 | 42.9 → 42.1 | 1,023 → 1,016 | 409.8 → 388.5 (×0.948) | 388 → 391 |
+| 4.125 | 177.0 → 172.6 | 96.2 → 94.3 | 61.0 → 61.5 | 43.5 → 42.7 | 71.4 → 67.9 | 19.7 → 19.7 | 43.3 → 43.1 | 1,234 → 1,139 | 422.6 → 415.1 (×0.982) | 531 → 576 |
+| 4.5 | 188.3 → 183.5 | 101.9 → 102.2 | 65.6 → 63.5 | 45.4 → 45.5 | 74.6 → 72.3 | 19.9 → 19.9 | 45.1 → 45.8 | 1,287 → 1,201 | 447.2 → 441.3 (×0.987) | 555 → 595 |
+| 6.5 | 266.2 → 254.5 | 143.5 → 131.6 | 88.0 → 83.6 | 60.2 → 55.5 | 101.0 → 96.4 | 22.9 → 21.6 | 60.2 → 55.4 | 1,923 → 1,865 | 617.8 → 580.8 (×0.940) | 537 → 554 |
+
+Other rates, layer / head: K2 ×0.990 / ×1.046 (PF 3's one loss), K3 ×0.943 / ×0.943, K4 ×0.994 / ×0.995, K5.5 ×0.842 /
+×0.893, K6 ×0.973 / ×1.014, K7 ×0.861 / ×0.911. Code read rate over the layer after: K4 482, K4.125 472, K4.5 485,
+K5.5 524, K6 524, K6.5 532, K7 543 GB/s (fractional at integer K's rate); the head K4 629, K4.125 576, K4.5 595, K5.5
+567, K6 619, K6.5 554, K7 573. T 4 / 8: ±1.5% (K6.5 ×0.93-0.97). A8 prefill path (M 2048): ±1%, same digests.
+
+radisa (step 0's lint) on a60dec3, exl3i units, source + object mode: 0 errors except one MISSING_ALU_WAIT in
+RateInt<3>'s KS kernels (ROCm 10.1: source mode only, the built object passes; 7.14: both) -- a false positive of the
+suite's operand table: between `v_cmp_gt_i32_e64 s2, ...` and `v_cndmask_b32_e64 ..., s2` sits `s_mulk_i32 s3, 0x60`,
+a SALU read of the same pair (SOPK's D = D * imm; LLVM's MIR has the tied use, so its pass counts the read and ends the
+pending vector write), while radisa's isadb gives `s_mulk_i32` / `s_addk_co_i32` no read of D. A fix for the suite,
+not for our code.
+
+End to end (card 3, w138's #176 server, bench.py, ctx 0 / 256 tokens, server ms per decode step, medians of 3 runs a
+round, rows interleaved): V3 K4.125 A8 + R16 K4 head **31.67 → 30.54 ms** (3 rounds), V3 K2.5 + R16 K2.5 head **30.83 →
+29.64 ms** (2 rounds); 8k prefill unchanged (2,397 / 2,447 and 2,396 / 2,393 tok/s: order effects, the kernels ±1%).
 
 ## Refuted
 
