@@ -1,14 +1,15 @@
 /* embed_exl3i_gpu_test.hip -- the device row of embed_exl3i against its host row, bit for bit, then its time at the 27B's
  * token table (n_vocab 248320, n_embd 5120) beside embed_tq's (the Lloyd table it replaces), on one card.
  *
- *   exl3dense_embed_exl3i_gpu_test [--bench-only] [--ids N] [--tokens FILE.i32]
+ *   exl3dense_embed_exl3i_gpu_test [--bench-only] [--ids N] [--tokens FILE.i32] [--host]
  *
  * Check: random tables (every codebook; m 2 / 8 / 36 / 40 / 64 / 104 / 112 / 128; natural and R16 rows), every token,
  * then 300 repeats of earlier ids and out-of-range ids (the repeated-token path), device x == host x in every bit.
  * Bench: random records (the decode does not depend on the values), M = 1 / 16 / 128 / 1024 / 8192 tokens drawn
  * uniformly from [0, ids) (default the whole table: no id repeats and no block shared, the worst case), or the first
  * 8192 ids of a token file (--tokens: real text, e.g. a golden's tokens.i32), mean of 50 launches after 5 warm-up,
- * hipEvent timing. */
+ * hipEvent timing. --host: the exl3i tables (record, suh, svh) in mapped pinned host memory, read in place over PCIe
+ * (the host-RAM embedding case), embed_tq not run. */
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -40,6 +41,32 @@ RadTensor tensor(void* data, uint32_t dt, std::initializer_list<int64_t> shape) 
     int64_t acc = 1;
     for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = acc; acc *= t.shape[k]; }
     return t;
+}
+
+bool g_host = false;
+
+/* the table's copy the kernel reads: device memory, or (--host) mapped pinned host memory and its device alias */
+template <class T> T* tab_copy(const std::vector<T>& h) {
+    if (!g_host) {
+        T* d = nullptr;
+        HIPCHECK(hipMalloc(&d, h.size() * sizeof(T) + 16));
+        HIPCHECK(hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice));
+        return d;
+    }
+    T* p = nullptr;
+    HIPCHECK(hipHostMalloc((void**)&p, h.size() * sizeof(T) + 16, hipHostMallocMapped));
+    std::memcpy(p, h.data(), h.size() * sizeof(T));
+    void* d = nullptr;
+    HIPCHECK(hipHostGetDevicePointer(&d, p, 0));
+    return (T*)d;
+}
+
+template <class T> void tab_free(T* d) {
+    if (!g_host) { (void)hipFree(d); return; }
+    void* p = nullptr;
+    hipPointerAttribute_t at{};
+    if (hipPointerGetAttributes(&at, d) == hipSuccess) p = at.hostPointer;
+    (void)hipHostFree(p ? p : (void*)d);
 }
 
 template <class T> T* dev_copy(const std::vector<T>& h) {
@@ -170,7 +197,7 @@ void bench(int64_t ids, const char* tokfile) {
     uint16_t* dx = nullptr;
     HIPCHECK(hipMalloc(&dx, (size_t)(8192 * ne * 2)));
     /* embed_tq, Lloyd l3 (V2 3.00's): codes u3, a bf16 scale a 128, an 8-value table */
-    {
+    if (!g_host) {
         const int bits = 3;
         const int64_t rb = (ne * bits + 7) / 8;
         std::vector<uint8_t> codes((size_t)(nv * rb));
@@ -193,19 +220,25 @@ void bench(int64_t ids, const char* tokfile) {
         (void)hipFree(dc); (void)hipFree(ds); (void)hipFree(dt);
     }
     for (int cb : { EXL3I_CB_MUL1I8, EXL3I_CB_MUL1 })
-        for (int m : { 32, 40, 64, 104, 112 }) {
-            const Table T = make(nv, ne, m, cb, 0, 3);
-            uint32_t* drec = dev_copy(T.rec);
-            uint16_t* dsuh = dev_copy(T.suh);
-            uint16_t* dsvh = dev_copy(T.svh);
+        for (int m : { 32, 40, 64, 104, 112, 128 }) {
+            uint32_t* drec;
+            uint16_t *dsuh, *dsvh;
+            Table T;
+            {
+                Table F = make(nv, ne, m, cb, 0, 3);
+                drec = tab_copy(F.rec);
+                dsuh = tab_copy(F.suh);
+                dsvh = tab_copy(F.svh);
+                T = Table{F.nv, F.ne, F.m, F.cb, F.r16, {}, {}, {}};
+            }
             for (int64_t M : Ms) {
                 Bound b;
                 bind(b, T, dtok, M, drec, dsuh, dsvh, dx);
                 const double ms = time_ms(embed_exl3i_device_launch, &b.a, 50);
-                std::printf("bench embed_exl3i %-6s K%-4g M=%5lld: %9.1f us  (%.3f us a token)\n", exl3i_codebook_name(cb),
-                            m / 16.0, (long long)M, ms * 1e3, ms * 1e3 / M);
+                std::printf("bench embed_exl3i %-6s K%-4g M=%5lld: %9.1f us  (%.3f us a token)%s\n", exl3i_codebook_name(cb),
+                            m / 16.0, (long long)M, ms * 1e3, ms * 1e3 / M, g_host ? "  [host]" : "");
             }
-            (void)hipFree(drec); (void)hipFree(dsuh); (void)hipFree(dsvh);
+            tab_free(drec); tab_free(dsuh); tab_free(dsvh);
         }
     (void)hipFree(dtok);
     (void)hipFree(dx);
@@ -221,6 +254,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--bench-only")) bench_only = true;
         else if (!std::strcmp(argv[i], "--ids") && i + 1 < argc) ids = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) tokfile = argv[++i];
+        else if (!std::strcmp(argv[i], "--host")) g_host = true;
     }
     if (!bench_only) {
         unsigned seed = 1;
