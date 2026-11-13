@@ -121,6 +121,33 @@ inline RadOperand wrow_slice(rad_weight h, int64_t first, int64_t n, int64_t pit
     return o;
 }
 
+/* Whether the GEMM reads the input's E4M3 pair (the pair arm of `ACT_READS`) or its bf16 plane
+ * alone: the pair for the e4m3-activation GEMMs (fp8a8, mxfp4a8, m2xfp4), the plane for NVFP4
+ * (its kernel dequants the weight on the fly) and for a plain bf16 weight. */
+inline bool reads_pair(const DenseFP8& w) { return !w.nvfp4 && !w.bf16; }
+/* A macro, not a function: an initializer_list returned by value dangles (its temporary array
+ * dies with the call), and the declare-time liveness read from a dangling list is garbage, so
+ * the arena plans a buffer's lifetime short of an op that reads it. Expanded at the call site,
+ * the temporary lives until the gemm() call returns, after rw() has consumed the list. */
+#define ACT_READS(w, x, q, s)                                                          \
+    (reads_pair(w) ? std::initializer_list<rad_buf>{ q, s }                            \
+                   : std::initializer_list<rad_buf>{ x })
+
+/* Issues the dense GEMM `op` of `w` for `T` rows. The pair readers (fp8a8, mxfp4a8, m2xfp4)
+ * pass the E4M3 pair, both weight views and the b_ref slot; NVFP4 and plain-bf16 weights pass
+ * the input's bf16 plane and their single weight. The two forms differ in operand count (7 vs
+ * 3), so the call site cannot collapse them. `x`/`q`/`s`/`y` are raw buffer handles. */
+inline void issue_dense(RadCtx* c, rad_op op, const DenseFP8& w, int64_t T, rad_buf x,
+                        rad_buf q, rad_buf s, rad_buf y) {
+    if (w.bf16) {
+        RAD_ISSUE_N(c, op, T, brows(x, T), RAD_W(w.w), brows(y, T));
+        return;
+    }
+    RAD_ISSUE_N(c, op, T, w.nvfp4 ? brows(x, T) : brows(q, T),
+                w.nvfp4 ? RAD_NONE : brows(s, T), RAD_W(w.w), RAD_W(w.s), brows(y, T),
+                RAD_NONE, w.bref());
+}
+
 struct Dflash2 {
     enum { MAX_LAYERS = 8 };
 
@@ -240,6 +267,7 @@ struct Dflash2 {
     int     first_layer = 0;   /* absolute, for the KV group's layer_slot lookup */
     int64_t qrows = 0, crows = 0, srows = 0;
     int64_t gated_rows = 0;    /* the band op_gug was declared over; 0 when there is no fold */
+    bool      ctx_pair = false;  /* a context k/v GEMM still reads the E4M3 pair (not all NVFP4) */
     rad_kvgroup kv = 0;
 
     /* model-scope weights.
@@ -614,8 +642,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * The message is a range, as the all-reduce's: a fixed numel follows max_tok, and the
          * arena's sizing declare (RadBuildCtx::shape_probe) refuses a fixed parameter that
          * changes with the step size. */
-        op_cfc = w_fc.gemm(b, crows, fc_rows, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.cpart},
-                           g.n_embd);
+        op_cfc = w_fc.gemm(b, crows, fc_rows, cfg.n_taps * g.n_embd,
+                           ACT_READS(w_fc, w.src, w.srcq, w.srcs), {w.cpart}, g.n_embd);
         op_cgath = rw(b, RAD_OP(b, "all_gather",
                          RAD_PARAMS(RAD_INT("world_size", g.world),
                                     RAD_RANGE("numel", g.n_embd, crows * g.n_embd),
@@ -623,7 +651,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                          RAD_NOWEIGHTS),
                      {w.cpart}, {w.c});
     } else {
-        op_cfc = w_fc.gemm(b, crows, g.n_embd, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.c});
+        op_cfc = w_fc.gemm(b, crows, g.n_embd, cfg.n_taps * g.n_embd,
+                           ACT_READS(w_fc, w.src, w.srcq, w.srcs), {w.c});
     }
     /* In place, like the per-head q/k norms below: a row's scale is computed before the row is
      * written. */
@@ -643,8 +672,10 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const int i = (int)l;
         /* One op per weight: an op's declared weight list gives each weight its prefetch interval
          * and residency class. */
-        op_ck[i] = w_k[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.ck});
-        op_cv[i] = w_v[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.cv});
+        op_ck[i] = w_k[i].gemm(b, crows, kvd, g.n_embd, ACT_READS(w_k[i], w.c, w.cq, w.cs),
+                               {w.ck});
+        op_cv[i] = w_v[i].gemm(b, crows, kvd, g.n_embd, ACT_READS(w_v[i], w.c, w.cq, w.cs),
+                               {w.cv});
         op_cknorm[i] = rw(b, RAD_OP(b, "rmsnorm",
                              RAD_PARAMS(RAD_RANGE("M", 1, crows * g.n_head_kv),
                                         RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
@@ -652,6 +683,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                              RAD_WEIGHTS(w_kn[i])),
                          {w.ck}, {w.ck});
     }
+    /* The context quantiser is needed only when some context k/v GEMM still reads the E4M3 pair. */
+    for (int64_t l = 0; l < g.n_layer && !ctx_pair; ++l)
+        ctx_pair = reads_pair(w_k[l]) || reads_pair(w_v[l]);
     /* A whole-head NeoX rope over a q-only or k-only tensor of `heads` heads: `rope` rotates the
      * first n_head + n_head_kv heads, so n_head_kv is 0. Weightless, so one op serves every layer. */
     auto rope = [&](int64_t rows, int64_t heads, rad_buf x) {
@@ -729,9 +763,12 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                        RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                             RAD_WEIGHTS(w_acp[i])),
                         {w.h}, {w.coef});
-        op_qp[i] = w_q[i].gemm(b, qrows, qd, g.n_embd, {w.h2q, w.h2s}, {w.q});
-        op_kp[i] = w_k[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.k});
-        op_vp[i] = w_v[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.v});
+        op_qp[i] = w_q[i].gemm(b, qrows, qd, g.n_embd, ACT_READS(w_q[i], w.h2, w.h2q, w.h2s),
+                               {w.q});
+        op_kp[i] = w_k[i].gemm(b, qrows, kvd, g.n_embd, ACT_READS(w_k[i], w.h2, w.h2q, w.h2s),
+                               {w.k});
+        op_vp[i] = w_v[i].gemm(b, qrows, kvd, g.n_embd, ACT_READS(w_v[i], w.h2, w.h2q, w.h2s),
+                               {w.v});
         op_qn[i] = rw(b, RAD_OP(b, "rmsnorm",
                          RAD_PARAMS(RAD_RANGE("M", 1, qrows * g.n_head), RAD_INT("n", g.head_dim),
                                     RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk),
@@ -744,7 +781,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                     RAD_STR("dtype", g.dtype)),
                          RAD_WEIGHTS(w_kn[i])),
                      {w.k}, {w.k});
-        op_op[i] = w_o[i].gemm(b, qrows, g.n_embd, qd, {w.atq, w.ats}, {w.h});
+        op_op[i] = w_o[i].gemm(b, qrows, g.n_embd, qd, ACT_READS(w_o[i], w.attn, w.atq, w.ats),
+                               {w.h});
         op_fnorm[i] = rw(b, RAD_OP(b, "rmsnorm",
                             RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_embd),
                                        RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
@@ -756,13 +794,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                        RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                             RAD_WEIGHTS(w_fcp[i])),
                         {w.h}, {w.coef});
-        op_gu[i] = w_gu[i].gemm(b, qrows, 2 * g.n_ff, g.n_embd, {w.h2q, w.h2s}, {w.gate_up});
+        op_gu[i] = w_gu[i].gemm(b, qrows, 2 * g.n_ff, g.n_embd,
+                                ACT_READS(w_gu[i], w.h2, w.h2q, w.h2s), {w.gate_up});
         /* The fold saves two launches and the bf16 round trip of the [T, n_ff] product; it is an
-         * fp8a8 tile, so an MXFP4 or M2XFP4 gate_up takes the pair. */
-        if (!w_gu[i].mx && !w_gu[i].m2x)
+         * fp8a8 tile, so an MXFP4, M2XFP4, NVFP4 or bf16 gate_up takes the pair. */
+        if (!w_gu[i].mx && !w_gu[i].m2x && reads_pair(w_gu[i]))
             op_gug[i] = decl_gated_fold(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
                                         {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows);
-        op_dn[i] = w_dn[i].gemm(b, qrows, g.n_embd, g.n_ff, {w.ffq, w.ffs}, {w.h});
+        op_dn[i] = w_dn[i].gemm(b, qrows, g.n_embd, g.n_ff,
+                                ACT_READS(w_dn[i], w.ffn, w.ffq, w.ffs), {w.h});
     }
 
     /* The convolutions. `block_size` is the query block: the shifted tap is masked at each block's
@@ -1145,26 +1185,24 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
 
-    /* As wide as the prefill chunk, one launch per op (the fp8a8 pair covers every M). */
-    RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
+    /* As wide as the prefill chunk, one launch per op. An NVFP4 or bf16 linear reads its input's
+     * bf16 plane, so its quantiser is issued only when a consumer still reads the E4M3 pair. */
+    if (reads_pair(w_fc))
+        RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
     if (fc_rows) {
-        RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
-                    brows(w.cpart, T), RAD_NONE, w_fc.bref());
+        issue_dense(c, op_cfc, w_fc, T, w.src, w.srcq, w.srcs, w.cpart);
         RAD_ISSUE_N(c, op_cgath, T * g.n_embd, bcol(w.cpart, fc_off, fc_share, T),
                     brows(w.c, T));
     } else {
-        RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
-                    brows(w.c, T), RAD_NONE, w_fc.bref());
+        issue_dense(c, op_cfc, w_fc, T, w.src, w.srcq, w.srcs, w.c);
     }
     RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
-    RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    if (ctx_pair) RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
-        RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
-        RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
+        issue_dense(c, op_ck[i], w_k[i], T, w.c, w.cq, w.cs, w.ck);
+        issue_dense(c, op_cv[i], w_v[i], T, w.c, w.cq, w.cs, w.cv);
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
@@ -1228,13 +1266,11 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, aconv[i], T, brows(w.h, T), bcol(w.coef, 0, half, T),
                     wrow_slice(w_acb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
 
-        RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
-        RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
-        RAD_ISSUE_N(c, op_kp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
-        RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
+        if (reads_pair(w_q[i]) || reads_pair(w_k[i]) || reads_pair(w_v[i]))
+            RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
+        issue_dense(c, op_qp[i], w_q[i], T, w.h2, w.h2q, w.h2s, w.q);
+        issue_dense(c, op_kp[i], w_k[i], T, w.h2, w.h2q, w.h2s, w.k);
+        issue_dense(c, op_vp[i], w_v[i], T, w.h2, w.h2q, w.h2s, w.v);
         prefetch_beside(c, op_pfo[i], pfo_w[i], T);
         if (op_qkr[i]) {
             RAD_ISSUE_N(c, op_qkr[i], T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -1265,9 +1301,9 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(w.attn, T));
-        RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
-        RAD_ISSUE_N(c, op_op[i], T, brows(w.atq, T), brows(w.ats, T),
-                    RAD_W(w_o[i].w), RAD_W(w_o[i].s), brows(w.h, T), RAD_NONE, w_o[i].bref());
+        if (reads_pair(w_o[i]))
+            RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
+        issue_dense(c, op_op[i], w_o[i], T, w.attn, w.atq, w.ats, w.h);
         for (int j = 0; j < 2; ++j) prefetch_beside(c, op_pfa[i][j], pfa_w[i][j], T);
         /* Reduce before the closing convolution. It is linear with coefficients from the
          * replicated norm, so either order gives the same result; reducing first keeps x's
@@ -1282,19 +1318,19 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_fcoef[i], T, brows(w.h, T), RAD_W(w_fcp[i]), brows(w.coef, T));
         RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, 0, half, T),
                     wrow_slice(w_fcb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
-        RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
+        if (reads_pair(w_gu[i]))
+            RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
         if (op_gug[i] && T <= gated_rows) {
             RAD_ISSUE_N(c, op_gug[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.ffq, T), brows(w.ffs, T),
                         RAD_NONE);
         } else {
-            RAD_ISSUE_N(c, op_gu[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                        RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
+            issue_dense(c, op_gu[i], w_gu[i], T, w.h2, w.h2q, w.h2s, w.gate_up);
             RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
-            RAD_ISSUE_N(c, op_qff, T, brows(w.ffn, T), brows(w.ffq, T), brows(w.ffs, T));
+            if (reads_pair(w_dn[i]))
+                RAD_ISSUE_N(c, op_qff, T, brows(w.ffn, T), brows(w.ffq, T), brows(w.ffs, T));
         }
-        RAD_ISSUE_N(c, op_dn[i], T, brows(w.ffq, T), brows(w.ffs, T),
-                    RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h, T), RAD_NONE, w_dn[i].bref());
+        issue_dense(c, op_dn[i], w_dn[i], T, w.ffn, w.ffq, w.ffs, w.h);
         for (int j = 0; j < 2; ++j) prefetch_beside(c, op_pff[i][j], pff_w[i][j], T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, half, half, T),

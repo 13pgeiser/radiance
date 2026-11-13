@@ -789,6 +789,10 @@ struct LinearFP8 {
     /* Or M2XFP4 (libquant `m2xfp4`): the MXFP4 views, the meta plane riding the weight operand,
      * read by `gemm_nt_q` at dtype m2xfp4. */
     bool       m2x = false;
+    /* Or NVFP4 (ModelOpt W4A16_NVFP4, linear_is_nvfp4): the checkpoint's own planes read in
+     * place, `gemm_nt_q` at dtype nvfp4a16 against the input's bf16 plane; the f32 global rides
+     * the `b_ref` slot as a device scalar. */
+    bool       nvfp4 = false;
     /* Rotated (ParoQuant) variant of `mx`: the same GEMM over an activation that
      * `givens_dense_quant` makes from the bf16 plane (channel scale, dense per-group rotation and
      * E4M3 quantiser in one pass), once per independently rotated part of a fused projection
@@ -1059,6 +1063,20 @@ inline bool linear_is_m2xfp4(const RadEncoding& e) {
            mt->block[1] == RAD_MX_GROUP;
 }
 
+/* NVFP4 (ModelOpt W4A16_NVFP4): the checkpoint's own planes, read in place by gemm_nt_q at
+ * dtype nvfp4a16 against the input's bf16 plane (libquant `nvfp4`): e2m1 codes, an e4m3 scale
+ * per 16 of K, and one f32 global per tensor. The scale plane is one row per weight row, so a
+ * row cut lands on the same boundary in both. */
+inline bool linear_is_nvfp4(const RadEncoding& e) {
+    if (!rad_enc_is(&e, "affine") || e.n_planes != 3 || e.transform[0]) return false;
+    const RadEncPlane *cd = rad_enc_plane(&e, "codes");
+    const RadEncPlane *sc = rad_enc_plane(&e, "scale");
+    const RadEncPlane *g  = rad_enc_plane(&e, "scale.1");
+    return cd && cd->dtype == RAD_FP4E2M1 && cd->block[0] == 1 && cd->block[1] == 1 && sc &&
+           sc->dtype == RAD_F8E4M3 && sc->block[0] == 1 && sc->block[1] == 16 && g &&
+           g->dtype == RAD_F32 && g->block[0] == 0 && g->block[1] == 0;
+}
+
 /* A rotated weight (ParoQuant): an affine encoding in the basis of a "givens" transform, with the
  * rotation tables as planes (int32 column pairs, f32 angles, f32 channel scales; one set per part
  * of a fused projection). The GEMM reads the codes as stored; the activation is rotated first. */
@@ -1134,7 +1152,8 @@ inline int LinearFP8::probe(RadBuilder* b, Names& nm, const Geom& g, const char*
     const bool rotated = known && (linear_is_paro_mxfp4(enc) || linear_is_paro_w5(enc) ||
                                    linear_is_paro_m2xfp4(enc));
     const bool blocks = known && ggml_type_of(enc);
-    reads_x = g.w_bf16 || plain || probed_i8 || rotated || blocks || (known && linear_is_w4(enc));
+    reads_x = g.w_bf16 || plain || probed_i8 || rotated || blocks || (known && linear_is_w4(enc)) ||
+              (known && linear_is_nvfp4(enc));
     return RAD_OK;
 }
 
@@ -1579,6 +1598,55 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
         return RAD_OK;
     }
 
+    /* ---- NVFP4 (ModelOpt W4A16_NVFP4, linear_is_nvfp4) over the input's bf16 plane: the
+     * checkpoint's own planes read in place -- codes, the e4m3 scale, and the f32 global as
+     * `b_ref`, a device scalar the kernel loads. The scale is one row per weight row, so a row
+     * cut needs no alignment; K takes whole 64s, the GEMV's step width, and a column slice whole
+     * 16s, the scale group. One op over the whole M band: the row's GEMV serves the decode band,
+     * dequant to bf16 plus the bf16 gemm_nt the rest. */
+    if (known && linear_is_nvfp4(enc)) {
+        nvfp4 = true;
+        if (stored) {
+            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
+                            "may\n", wn, stored);
+            return RAD_E_INVAL;
+        }
+        if (!a.x) {
+            fprintf(stderr, "radiance: '%s' is an NVFP4 weight read against its input's bf16 "
+                            "plane, and its input has none\n", wn);
+            return RAD_E_DTYPE;
+        }
+        if (N % 16 || K % 64) {
+            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an NVFP4 weight takes rows in "
+                            "16s and K in whole 64s\n", base, (long long)N, (long long)K);
+            return RAD_E_INVAL;
+        }
+        RowParts rp;
+        RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
+        w    = decl_view(b, wn, nullptr, "codes", RAD_FP4E2M1, { N, K }, access, shard, grp, rp.w, rp.n);
+        ws   = decl_view(b, nm.f("%s.scale", base), wn, "scale", RAD_F8E4M3, { N, K / 16 },
+                         access, shard, grp, rp.w, rp.n);
+        /* One f32 for the whole tensor: every rank holds it, whatever the codes' shard. */
+        wref = decl_view(b, nm.f("%s.global", base), wn, "scale.1", RAD_F32, { 1, 1 },
+                         access, RAD_SHARD_NONE, grp);
+        if (!w || !ws || !wref) return RAD_E_INVAL;
+        if (span_hi > 0) {
+            const bool col = shard == RAD_SHARD_COL;
+            if (col && (span_lo % 16 || span_hi % 16)) {
+                fprintf(stderr, "radiance: '%s' is sliced [%lld, %lld) on this rank, which cuts a "
+                                "16-column scale group\n", base, (long long)span_lo,
+                        (long long)span_hi);
+                return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, ws, col ? span_lo / 16 : span_lo,
+                                               col ? span_hi / 16 : span_hi));
+        }
+        op = decl_gemm_q(b, 1, max_rows > 0 ? max_rows : g.max_tok, 16, "nvfp4a16", 0, 0,
+                         { w, ws, wref }, { a.x }, y);
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+
     /* The remaining formats read the E4M3 pair, which an int8-fed input lacks (a trunk mixing
      * formats that the model's probe did not detect). */
     if (a.q8_fed) {
@@ -1812,6 +1880,13 @@ inline void LinearFP8::step(RadCtx* c, const ActFP8& a, rad_buf y, int64_t T, in
                     RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_W(wref));
         return;
     }
+    if (nvfp4) {
+        /* NVFP4 reads the input's bf16 plane (reads_x), not the E4M3 pair; the f32 global
+         * rides the b_ref slot as a device scalar. */
+        RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, K), RAD_NONE, RAD_W(w),
+                    RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_W(wref));
+        return;
+    }
     RAD_ISSUE_N(c, op, rows, brow_slice(a.q, r0, rows, K),
                 brow_slice(a.s, r0, rows, K / RAD_FP8_BLOCK),
                 RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
@@ -1837,6 +1912,13 @@ struct DenseFP8 {
     bool       mx = false;
     /* Or M2XFP4 (libquant `m2xfp4`): the MXFP4 views, the meta plane riding the weight operand. */
     bool       m2x = false;
+    /* Or NVFP4 (ModelOpt W4A16_NVFP4, linear_is_nvfp4): the checkpoint's own planes read in
+     * place, `gemm_nt_q` at dtype nvfp4a16 against the input's bf16 plane; the f32 global
+     * (a device scalar) rides `b_ref()`. */
+    bool       nvfp4 = false;
+    /* Or plain bf16 when the container holds it (a release that keeps some drafter linears at
+     * checkpoint precision): a single view, `gemm_nt` over the input's bf16 plane. */
+    bool       bf16 = false;
 
     /* `mapped`: the caller made the name map already, to ask the encoding before choosing this
      * struct over another grid's -- a COPY map declared twice is refused (rad_builder.cpp). */
@@ -1854,8 +1936,9 @@ struct DenseFP8 {
                       int64_t hi, int64_t K, int access, RadWeightGroup grp) {
         if (lo < 0 || hi <= lo || lo % RAD_FP8_BLOCK || hi % RAD_FP8_BLOCK || K % RAD_FP8_BLOCK)
             return RAD_E_INVAL;
-        mx  = false;
-        m2x = false;
+        mx   = false;
+        m2x  = false;
+        bf16 = false;
         ref = 0;
         const char* wn = nm.f("%s.weight", base);
         const char* sn = nm.f("%s.scale", base);
@@ -1871,12 +1954,14 @@ struct DenseFP8 {
     /* This rank's rows [lo, hi) of a RAD_SHARD_ROW weight where the even shard is the wrong cut: a
      * KV head replicated over ranks (Geom::kv_off), the same rows on every rank that shares it.
      * Call after declare(), whose N is already hi - lo. The fp8 scale plane takes the span in its
-     * 128-row blocks; the MXFP4 and M2XFP4 planes are one row a weight row, as in LinearFP8. */
+     * 128-row blocks; the MXFP4, M2XFP4 and NVFP4 planes are one row a weight row, as in
+     * LinearFP8 (NVFP4's global is one scalar per tensor, so it is not spanned). */
     int span(RadBuilder* b, int64_t lo, int64_t hi) const {
         RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
-        if (mx || m2x) {
+        if (bf16) return RAD_OK;
+        if (mx || m2x || nvfp4) {
             RAD_ARCH_TRY(rad_weight_shard_span(b, s, lo, hi));
-            return rad_weight_shard_span(b, ref, lo, hi);
+            return nvfp4 ? RAD_OK : rad_weight_shard_span(b, ref, lo, hi);
         }
         if (lo % RAD_FP8_BLOCK || hi % RAD_FP8_BLOCK) {
             fprintf(stderr, "radiance: a row span [%lld, %lld) is not whole %d-row scale blocks\n",
@@ -1885,17 +1970,24 @@ struct DenseFP8 {
         }
         return rad_weight_shard_span(b, s, lo / RAD_FP8_BLOCK, hi / RAD_FP8_BLOCK);
     }
-    /* `gemm_nt_q` over this weight, `fp8a8`, `mxfp4a8` or `m2xfp4` as it was declared, ranged
-     * M 1..hi. `split_n`, when set, is the stored width a row slice takes its K split from
-     * (docs/OPS.md). */
+    /* `gemm_nt_q` over this weight, `fp8a8`, `mxfp4a8`, `m2xfp4` or `nvfp4a16` as it was
+     * declared, ranged M 1..hi. `split_n`, when set, is the stored width a row slice takes its K
+     * split from (docs/OPS.md). */
     rad_op gemm(RadBuilder* b, int64_t hi, int64_t N, int64_t K,
                 std::initializer_list<rad_buf> reads, std::initializer_list<rad_buf> writes,
                 int64_t split_n = 0) const {
-        if (mx || m2x)
+        if (bf16)
+            return rw(b, RAD_OP(b, "gemm_nt",
+                          RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                     RAD_STR("dtype", "bf16")),
+                          RAD_WEIGHTS(w)),
+                      reads, writes);
+        if (mx || m2x || nvfp4)
             return rw(b, RAD_OP(b, "gemm_nt_q",
                           RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", RAD_MX_GROUP),
-                                     RAD_STR("dtype", m2x ? "m2xfp4" : "mxfp4a8")),
+                                     RAD_INT("group", nvfp4 ? 16 : RAD_MX_GROUP),
+                                     RAD_STR("dtype", nvfp4 ? "nvfp4a16" : m2x ? "m2xfp4"
+                                                                          : "mxfp4a8")),
                           RAD_WEIGHTS(w, s, ref)),
                       reads, writes);
         if (split_n > 0)
@@ -1911,9 +2003,9 @@ struct DenseFP8 {
                       RAD_WEIGHTS(w, s)),
                   reads, writes);
     }
-    /* The op's trailing `b_ref` operand: the reference view for MXFP4 and M2XFP4, absent for
-     * fp8. */
-    RadOperand bref() const { return mx || m2x ? RAD_W(ref) : RAD_NONE; }
+    /* The op's trailing `b_ref` operand: the reference view for MXFP4, M2XFP4 and the NVFP4
+     * global, absent for fp8. */
+    RadOperand bref() const { return mx || m2x || nvfp4 ? RAD_W(ref) : RAD_NONE; }
 };
 
 inline int DenseFP8::declare(RadBuilder* b, Names& nm, const char* base, int64_t N, int64_t K,
@@ -1930,8 +2022,39 @@ inline int DenseFP8::declare(RadBuilder* b, Names& nm, const char* base, int64_t
         if (!mapped) RAD_ARCH_TRY(map_linear(b, wn, src));
         RadEncoding enc{};
         const bool known = weight_enc(b, wn, &enc);
-        mx = known && linear_is_mxfp4(enc);
-        m2x = known && linear_is_m2xfp4(enc);
+        mx    = known && linear_is_mxfp4(enc);
+        m2x   = known && linear_is_m2xfp4(enc);
+        nvfp4 = known && linear_is_nvfp4(enc);
+        const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+                           enc.plane[0].dtype == RAD_BF16;
+        if (plain) {
+            /* A plain bf16 weight (the release keeps some drafter linears there): one view,
+             * `gemm_nt` over the input's bf16 plane. Row parts apply as is. */
+            RowParts rp;
+            RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
+            w = decl_w_n(b, wn, RAD_BF16, { N, K }, access, shard, grp, 0, rp.w, rp.n);
+            bf16 = true;
+            return w ? RAD_OK : RAD_E_INVAL;
+        }
+        if (nvfp4) {
+            /* The scale is one row per weight row, so row parts need no alignment; K takes whole
+             * 64s, the GEMV's step width. */
+            if (N % 16 || K % 64) {
+                fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an NVFP4 weight takes rows "
+                                "in 16s and K in whole 64s\n", base, (long long)N, (long long)K);
+                return RAD_E_INVAL;
+            }
+            RowParts rp;
+            RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
+            w   = decl_view(b, wn, nullptr, "codes", RAD_FP4E2M1, { N, K }, access, shard, grp,
+                            rp.w, rp.n);
+            s   = decl_view(b, nm.f("%s.scale", base), wn, "scale", RAD_F8E4M3, { N, K / 16 },
+                            access, shard, grp, rp.w, rp.n);
+            /* One f32 for the whole tensor: every rank holds it, whatever the codes' shard. */
+            ref = decl_view(b, nm.f("%s.global", base), wn, "scale.1", RAD_F32, { 1, 1 },
+                            access, RAD_SHARD_NONE, grp);
+            return w && s && ref ? RAD_OK : RAD_E_INVAL;
+        }
         if (mx || m2x) {
             if (N % 16 || K % RAD_FP8_BLOCK) {
                 fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an %s weight takes rows "
