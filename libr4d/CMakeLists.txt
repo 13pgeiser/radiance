@@ -230,6 +230,9 @@ set(R4D_UNITS
   "r4d_ds41_ggml|"
   # GGUF MXFP4 blocks (type=mxfp4) for gemm_nt_ggml and moe_gemm_ggml: the DSpark drafter's experts.
   "r4d_ds41_mxfp4|"
+  # gemm_nt_ggml / logits_gemm_ggml at decode heights over IQ2_XXS and Q8_0 blocks: the bf16 WMMA
+  # with the weight as the B operand (called from r4d_ds41_ggml's gg_gemm).
+  "r4d_ggml_wmma|"
 )
 
 set(R4D_SRC "")

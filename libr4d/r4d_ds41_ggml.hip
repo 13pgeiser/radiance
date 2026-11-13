@@ -3510,6 +3510,14 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
     return R4D_NO(RAD_E_DTYPE);
 }
 
+/* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
+extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s);
+extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
+                                 const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
+                                 int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
+                                 int N, int K, RadStream s);
+
 /* gemm_nt_ggml and logits_gemm_ggml: y[M, N] = x[M, K] . w[N, K]^T. */
 int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool logits, bool gemv) {
     if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
@@ -3537,6 +3545,13 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
      * (decode, a speculative verify pass and a short prefill agree); the tiled kernel sums in
      * another order. */
     (void)gemv;
+    /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
+     * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
+    if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
+        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
+                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s);
+        if (wr != 1) return wr;
+    }
     if (M <= kGgDecodeRows) {
         GgGemvArgs A{};
         A.x = (const uint16_t*)x->data; A.x_ld = x_ld;
@@ -3626,6 +3641,15 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     /* Every pass whose sorted rows fit the decode kernels' lists takes them, whichever row (gemv or
      * tiled) the engine picked: a token's outputs are then the same bits whatever else is in the
      * pass (decode, a speculative verify pass and a short prefill agree). */
+    /* IQ2_XXS experts over the decode band: the bf16 WMMA of r4d_ggml_wmma.hip. An expert's row has
+     * the bits of gemm_nt_ggml's for that row (the same tile code), whatever the pass holds. */
+    if (T <= kMdMaxT && ty == GG_IQ2_XXS && gg_al16(A_->data, x_ld)) {
+        const int wr = r4d_ggml_wmma_moe(table ? nullptr : W->data, table ? (const void* const*)W->data : nullptr,
+                                         w_ld, w_es, A_->data, x_ld, (const int32_t*)so->data,
+                                         (const int32_t*)of->data, (int)T, (int)ne, (int)top_k,
+                                         a_sorted ? 1 : 0, (int)AR, Y->data, y_ld, (int)N, (int)K, s);
+        if (wr != 1) return wr;
+    }
     if (T <= kMdMaxT && (ty == GG_IQ1_S || ty == GG_IQ2_XXS)) {
         const long long tbd = gg_r16(ty == GG_IQ1_S ? kMddTab1 : kMddTab2);
         const long long meta = gg_r16(8LL * kMdMaxT + 4LL * (3 * kMdMaxT + 1 + 3));
