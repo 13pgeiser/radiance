@@ -538,15 +538,30 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             l["kv_streaming"]   = s.link.kv_streaming;
             l["kv_stream_active"] = s.link.kv_stream_active;
             json lr = json::array();
-            for (const auto& r : s.link.ranks)
-                lr.push_back({ { "ar_calls", r.ar_calls }, { "ar_bytes", r.ar_bytes }, { "h2d_bytes", r.h2d_bytes },
-                               { "d2h_bytes", r.d2h_bytes }, { "stream_bytes", r.stream_bytes },
-                               { "prefetch_bytes", r.prefetch_bytes }, { "staged_bytes", r.staged_bytes },
-                               { "promotions", r.promotions }, { "demotions", r.demotions },
-                               { "routed", r.routed }, { "routed_resident", r.routed_resident },
-                               { "units", r.units }, { "units_vram", r.units_vram },
-                               { "units_pinned", r.units_pinned } });
+            for (const auto& r : s.link.ranks) {
+                json jr = { { "ar_calls", r.ar_calls }, { "ar_bytes", r.ar_bytes }, { "h2d_bytes", r.h2d_bytes },
+                            { "d2h_bytes", r.d2h_bytes }, { "stream_bytes", r.stream_bytes },
+                            { "prefetch_bytes", r.prefetch_bytes }, { "staged_bytes", r.staged_bytes },
+                            { "promotions", r.promotions }, { "demotions", r.demotions },
+                            { "routed", r.routed }, { "routed_resident", r.routed_resident },
+                            { "units", r.units }, { "units_vram", r.units_vram },
+                            { "units_pinned", r.units_pinned } };
+                /* Card to card: what this rank's collectives sent to each rank, and the sums. */
+                if (s.link.ar_traffic) {
+                    jr["ar_to"] = r.ar_to;
+                    jr["ar_out_bytes"] = r.ar_out_bytes;
+                    jr["ar_in_bytes"] = r.ar_in_bytes;
+                }
+                lr.push_back(std::move(jr));
+            }
             l["ranks"] = std::move(lr);
+            if (s.link.ar_traffic) {
+                json jroutes = json::object();
+                for (const auto& rt : s.link.ar_routes)
+                    jroutes[rt.name] = { { "calls", rt.calls }, { "bytes", rt.bytes } };
+                l["ar_routes"] = std::move(jroutes);
+                l["ar_uncounted_calls"] = s.link.ar_uncounted_calls;
+            }
             o["link"] = std::move(l);
         }
         if (s.passes.present) {

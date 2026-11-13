@@ -23,6 +23,7 @@
 #include "r4d_ar_shards.h"
 #include "r4d_ar_links.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -185,6 +186,59 @@ bool ar8_own_link(R4DArLink* l) {
     std::snprintf(bdf, sizeof bdf, "%04x:%02x:%02x.%x", dom, b, d, f);
     return r4d_ar_link_bottleneck("", bdf, l);
 }
+
+/* Card-to-card traffic of the collectives (local, 2026-11-11). Ctx::ar_bytes is each rank's own
+ * payload; what a card receives depends on the route libr4d picks for the message, which only this
+ * file knows. Each entry below adds, for its rank, the bytes it sends to every other rank, so
+ * g_ar_sent[r][p] is what went from card r to card p and a column's sum is what arrived at a card.
+ * By construction, not by measuring the wire:
+ *   one-shot    the whole message to every peer.
+ *   two-shot    to peer p, this rank's part of p's shard (the push) and then this rank's own reduced
+ *               shard (the assemble): shard_p + shard_r bytes. Even shards make that half a message
+ *               a peer at four ranks; a rank that owns no shard sends only its parts of the others'.
+ *   coded       the two-shot with both pushes coded at about 12.2 bits a bf16 value; the bytes are
+ *               the data's, so this is an estimate at 12.2 / 16 of the plain two-shot's.
+ *   lossy       the tiered-int8 two-shot at 38 bytes a 32-value group, the two-rank wht6 at 6 bits
+ *               a value.
+ *   gather      this rank's piece to every peer.
+ * The fused collectives (the quantising reductions, hc_write) are not followed: they are counted as
+ * calls in g_ar_uncounted, so a reader can tell whether the table is the whole of the traffic.
+ * These entries run when a pass is issued in full. A pass the engine plays back from a tape does not
+ * come through here, so the engine takes the difference a recording made to its rank's counts
+ * (r4d_ar_traffic_rank before and after) and adds it again for every play (Ctx::record_pass).
+ * Relaxed atomics: a rank's thread is the only writer of its row. */
+enum { kTrOneShot = 0, kTrTwoShot, kTrCoded, kTrLossy, kTrGather, kTrRoutes };
+std::atomic<long long> g_ar_sent[R4D_MAX_RANKS][R4D_MAX_RANKS];
+std::atomic<long long> g_ar_route_calls[R4D_MAX_RANKS][kTrRoutes], g_ar_route_bytes[R4D_MAX_RANKS][kTrRoutes];
+std::atomic<long long> g_ar_uncounted[R4D_MAX_RANKS];
+
+void traffic_route(int rank, int route, long long payload) {
+    g_ar_route_calls[rank][route].fetch_add(1, std::memory_order_relaxed);
+    g_ar_route_bytes[rank][route].fetch_add(payload, std::memory_order_relaxed);
+}
+/* The whole message, or a rank's piece, to every peer; `num` / `den` scales a coded wire. */
+void traffic_all(const ArInst* in, long numel, int route, long num = 1, long den = 1) {
+    if (!in || in->rank < 0 || in->rank >= R4D_MAX_RANKS || in->world > R4D_MAX_RANKS) return;
+    const long long b = (long long)numel * in->esize;
+    for (int p = 0; p < in->world; ++p)
+        if (p != in->rank) g_ar_sent[in->rank][p].fetch_add(b * num / den, std::memory_order_relaxed);
+    traffic_route(in->rank, route, b);
+}
+void traffic_twoshot(const ArInst* in, long numel, const int* weights, int route, long num = 1, long den = 1) {
+    if (!in || in->rank < 0 || in->rank >= R4D_MAX_RANKS || in->world > R4D_MAX_RANKS) return;
+    long off[R4D_MAX_RANKS + 1];
+    r4d_ar_shard_table((long)numel * in->esize / 16, in->world, weights, off);
+    const long long mine = (long long)(off[in->rank + 1] - off[in->rank]) * 16;
+    for (int p = 0; p < in->world; ++p) {
+        if (p == in->rank) continue;
+        const long long theirs = (long long)(off[p + 1] - off[p]) * 16;
+        g_ar_sent[in->rank][p].fetch_add((theirs + mine) * num / den, std::memory_order_relaxed);
+    }
+    traffic_route(in->rank, route, (long long)numel * in->esize);
+}
+/* The fused entries have their instance under other names, so they are counted against rank 0's
+ * row: the count says whether there were any, not whose. */
+void traffic_uncounted_rank() { g_ar_uncounted[0].fetch_add(1, std::memory_order_relaxed); }
 
 /* The eight-rank two-shot's choice for one message, a function of its size and the instance
  * alone: a recorded launch keeps the table and piece count it was recorded with, and replays of
@@ -890,6 +944,7 @@ extern "C" int r4d_rad_ar_gather_2rank(const RadArgs* a, RadStream s) {
     long long row = 0, dpitch = 0, spitch = 0;
     int rc = ar_gather_wide_setup(a, 2, &in, &c, &row, &dpitch, &spitch);
     if (rc != RAD_OK) return rc;
+    traffic_all(in, c.numel, kTrGather);
     R4D_TRY("ar_gather_2rank",
         r4d_ar_gather_2rank(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                             in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
@@ -904,6 +959,7 @@ extern "C" int r4d_rad_ar_gather_3rank(const RadArgs* a, RadStream s) {
     long long row = 0, dpitch = 0, spitch = 0;
     int rc = ar_gather_wide_setup(a, 3, &in, &c, &row, &dpitch, &spitch);
     if (rc != RAD_OK) return rc;
+    traffic_all(in, c.numel, kTrGather);
     R4D_TRY("ar_gather_3rank",
         r4d_ar_gather_3rank(in->peer_scratch[0], in->peer_scratch[1],
                             in->peer_flags[0], in->peer_flags[1],
@@ -922,6 +978,7 @@ extern "C" int r4d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     /* One handshake, placement after it local: the release is the one-shot's. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_all(in, c.numel, kTrGather);
     R4D_TRY("ar_gather_4rank",
         r4d_ar_gather_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -939,6 +996,7 @@ extern "C" int r4d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
     long long row = 0, dpitch = 0, spitch = 0;
     int rc = ar_gather_wide_setup(a, 8, &in, &c, &row, &dpitch, &spitch);
     if (rc != RAD_OK) return rc;
+    traffic_all(in, c.numel, kTrGather);
     R4D_TRY("ar_gather_8rank",
         r4d_ar_gather_8rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                             in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
@@ -960,6 +1018,7 @@ extern "C" int r4d_rad_ar_oneshot_2rank_exact(const RadArgs* a, RadStream s) {
     int rc = ar_setup(a, &c, 0);
     if (rc != RAD_OK) return rc;
     if (c.in->world != 2) return RAD_E_SHAPE;
+    traffic_all(c.in, c.numel, kTrOneShot);
     R4D_TRY("ar_oneshot_2rank_exact",
         r4d_ar_oneshot_2rank_exact(c.in->peer_scratch[0], c.in->my_scratch,
                                    c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
@@ -1048,6 +1107,7 @@ extern "C" int r4d_rad_ar_oneshot_2rank_wht6(const RadArgs* a, RadStream s) {
     const long long floor_b = r4d_pgeti_or(a->p, a->n_p, "min_bytes", R4D_AR_WHT6_MIN_BYTES);
     const long long msg_b   = (long long)c.numel * c.in->esize;
     if (group <= 0 || c.numel % group || msg_b < floor_b) {
+        traffic_all(c.in, c.numel, kTrOneShot);
         R4D_TRY("ar_oneshot_2rank_exact",
             r4d_ar_oneshot_2rank_exact(c.in->peer_scratch[0], c.in->my_scratch,
                                        c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
@@ -1065,6 +1125,7 @@ extern "C" int r4d_rad_ar_oneshot_2rank_wht6(const RadArgs* a, RadStream s) {
         c.nblocks = nb;
     }
 
+    traffic_all(c.in, c.numel, kTrLossy, 6, 8 * c.in->esize);
     R4D_TRY("ar_oneshot_2rank_wht6",
         r4d_ar_oneshot_2rank_wht6(c.in->peer_scratch[0], c.in->my_scratch,
                                   c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
@@ -1089,6 +1150,7 @@ extern "C" int r4d_rad_ar_oneshot_3rank_exact(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.in->world != 3) return RAD_E_SHAPE;
     const ArInst* in = c.in;
+    traffic_all(c.in, c.numel, kTrOneShot);
     R4D_TRY("ar_oneshot_3rank_exact",
         r4d_ar_oneshot_3rank_exact(in->peer_scratch[0], in->peer_scratch[1],
                                    in->peer_flags[0], in->peer_flags[1],
@@ -1133,6 +1195,7 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
                                   : nb_for_shard(ts_sh_max, in->nb_cap > 24 ? 24 : in->nb_cap);
         if (nb > in->max_blocks) nb = in->max_blocks;
         const long gate = link_gate(a), early = in->host ? 0L : gate;
+        traffic_twoshot(in, c.numel, weights, kTrTwoShot);
         R4D_TRY("ar_oneshot_4rank_exact (two-shot)",
             r4d_ar_twoshot_4rank_exact_w(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                          in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -1148,6 +1211,7 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
      * traffic); through the host mailbox the reduce reads the bytes across the link, so early
      * stays 0 and the engine releases by barrier. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_all(c.in, c.numel, kTrOneShot);
     R4D_TRY("ar_oneshot_4rank_exact",
         r4d_ar_oneshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -1164,6 +1228,7 @@ extern "C" int r4d_rad_ar_oneshot_8rank_exact(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.in->world != 8) return RAD_E_SHAPE;
     const ArInst* in = c.in;
+    traffic_all(c.in, c.numel, kTrOneShot);
     R4D_TRY("ar_oneshot_8rank_exact",
         r4d_ar_oneshot_8rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
@@ -1199,6 +1264,7 @@ extern "C" int r4d_rad_ar_twoshot_3rank_exact(const RadArgs* a, RadStream s) {
     const long sh_max = (words16 + c.in->world - 1) / c.in->world;
     if (2 * sh_max * 16 > c.in->slot_bytes) return RAD_E_SCRATCH;
     const ArInst* in = c.in;
+    traffic_twoshot(c.in, c.numel, nullptr, kTrTwoShot);
     R4D_TRY("ar_twoshot_3rank_exact",
         r4d_ar_twoshot_3rank_exact(in->peer_scratch[0], in->peer_scratch[1],
                                    in->peer_flags[0], in->peer_flags[1],
@@ -1237,6 +1303,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     if (!weights && lane && r4d_geti_or(a, "coded", 1) != 0 &&
         r4d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16)) {
         const long gate = link_gate(a), early = in->host ? 0L : gate;
+        traffic_twoshot(in, c.numel, nullptr, kTrCoded, 122, 160);
         R4D_TRY("ar_twoshot_4rank_exact (coded)",
             r4d_ar_twoshot_4rank_exact_coded(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                              in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -1249,6 +1316,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     /* The kernel ends the hold after its second handshake (its reduce is fused with the phase-2
      * push); through the host mailbox early stays 0 and the engine releases by barrier. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_twoshot(in, c.numel, weights, kTrTwoShot);
     R4D_TRY("ar_twoshot_4rank_exact",
         r4d_ar_twoshot_4rank_exact_w(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                      in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -1286,6 +1354,7 @@ extern "C" int r4d_rad_ar_twoshot_8rank_exact(const RadArgs* a, RadStream s) {
     const long long timeline = r4d_pgeti_or(a->p, a->n_p, "timeline", 0);
     const long long form = r4d_pgeti_or(a->p, a->n_p, "form", R4D_AR8_FORM_LOCKSTEP);
     if (form < R4D_AR8_FORM_LOCKSTEP || form > R4D_AR8_FORM_SPLIT) return RAD_E_INVAL;
+    traffic_twoshot(in, c.numel, weights, kTrTwoShot);
     R4D_TRY("ar_twoshot_8rank_exact",
         r4d_ar_twoshot_8rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
@@ -1333,6 +1402,7 @@ extern "C" int r4d_rad_ar_twoshot_3rank_ti8(const RadArgs* a, RadStream s) {
     if (c.nthreads % 32) return RAD_E_INVAL;
 
     const ArInst* in = c.in;
+    traffic_twoshot(c.in, c.numel, nullptr, kTrLossy, 38, 32 * c.in->esize);
     R4D_TRY("ar_twoshot_3rank_ti8",
         r4d_ar_twoshot_3rank_ti8(in->peer_scratch[0], in->peer_scratch[1],
                                  in->peer_flags[0], in->peer_flags[1],
@@ -1364,6 +1434,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
     const ArInst* in = c.in;
     /* Released after the second handshake, as in the exact two-shot. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_twoshot(c.in, c.numel, nullptr, kTrLossy, 38, 32 * c.in->esize);
     R4D_TRY("ar_twoshot_4rank_ti8",
         r4d_ar_twoshot_4rank_ti8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                  in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -1438,6 +1509,7 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
     if (nb_min < 1 || nb_min > in->max_blocks) return RAD_E_SHAPE;
     if (nblocks < nb_min) nblocks = nb_min;
 
+    traffic_uncounted_rank();
     R4D_TRY("ar_ln_had_quant_i8",
         r4d_ar_ln_had_quant_i8(in->peer_scratch[0], in->my_scratch, in->peer_flags[0],
                                in->my_flags, in->my_seq, in->slot16,
@@ -1462,6 +1534,7 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
 /* `hi8`: ar_rmsnorm_had_quant_i8g, the same with had_quant_act_i8g's quantiser on the norm's pass
  * (int8 codes, K whole scale groups of 128 or IQ8R's 256, no post-norm). */
 static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
+    traffic_uncounted_rank();
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
     if (in->world != 2) return RAD_E_SHAPE;
@@ -1684,6 +1757,7 @@ static int ar_q8_args(const RadArgs* a, const ArInst* in, ArQ8Args* o, bool grp 
 }
 
 static int rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s, bool grp) {
+    traffic_uncounted_rank();
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
     if (in->world != 2) return RAD_E_SHAPE;
@@ -1942,6 +2016,7 @@ extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
 
+    traffic_uncounted_rank();
     R4D_TRY("ar_gather_hc_write_4rank",
         r4d_ar_gather_hc_write_4rank(
             in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -2040,6 +2115,7 @@ extern "C" int r4d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
 
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    traffic_uncounted_rank();
     R4D_TRY("ar_hc_write",
         r4d_ar_hc_write(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
                         in->my_seq, in->slot16, r4d_addr(y), r4d_addr(inj), r4d_addr(h),
@@ -2078,6 +2154,7 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
      * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
 
+    traffic_uncounted_rank();
     R4D_TRY("ar_hc_write_4rank",
         r4d_ar_hc_write_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                               in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
@@ -2088,4 +2165,22 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
                               early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+/* One rank's card-to-card traffic as counted above, for the engine (Ctx::record_pass and the
+ * server's /stats). `to` takes `cap` counts: the bytes this rank sent to each rank. `routes` takes
+ * 2 * cap_routes counts, calls then payload bytes for each route in the order one-shot, two-shot,
+ * coded two-shot, lossy, gather. `uncounted` gets the rank's calls of the fused collectives, whose
+ * traffic is not in the table. Returns the number of routes, or 0 for a rank out of range. */
+extern "C" __attribute__((visibility("default")))
+int r4d_ar_traffic_rank(int rank, long long* to, int cap, long long* routes, int cap_routes, long long* uncounted) {
+    if (rank < 0 || rank >= R4D_MAX_RANKS) return 0;
+    for (int p = 0; to && p < cap; ++p)
+        to[p] = p < R4D_MAX_RANKS ? g_ar_sent[rank][p].load(std::memory_order_relaxed) : 0;
+    for (int i = 0; routes && i < cap_routes; ++i) {
+        routes[2 * i]     = i < kTrRoutes ? g_ar_route_calls[rank][i].load(std::memory_order_relaxed) : 0;
+        routes[2 * i + 1] = i < kTrRoutes ? g_ar_route_bytes[rank][i].load(std::memory_order_relaxed) : 0;
+    }
+    if (uncounted) *uncounted = g_ar_uncounted[rank].load(std::memory_order_relaxed);
+    return kTrRoutes;
 }
