@@ -1,15 +1,17 @@
 /* embed_exl3i_gpu_test.hip -- the device row of embed_exl3i against its host row, bit for bit, then its time at the 27B's
  * token table (n_vocab 248320, n_embd 5120) beside embed_tq's (the Lloyd table it replaces), on one card.
  *
- *   exl3dense_embed_exl3i_gpu_test [--bench-only] [--ids N]
+ *   exl3dense_embed_exl3i_gpu_test [--bench-only] [--ids N] [--tokens FILE.i32]
  *
- * Check: random tables (every codebook; m 2 / 8 / 36 / 40 / 64 / 104 / 112 / 128; natural and R16 rows), every token and
- * two out-of-range ids, device x == host x in every bit. Bench: random records (the decode does not depend on the
- * values), M = 1 / 16 / 128 / 1024 / 8192 tokens drawn uniformly from [0, ids) (default the whole table: no block
- * shared, the worst case; --ids 30000 is closer to text, whose tokens sit in the low ids), mean of 50 launches after 5
- * warm-up, hipEvent timing. */
+ * Check: random tables (every codebook; m 2 / 8 / 36 / 40 / 64 / 104 / 112 / 128; natural and R16 rows), every token,
+ * then 300 repeats of earlier ids and out-of-range ids (the repeated-token path), device x == host x in every bit.
+ * Bench: random records (the decode does not depend on the values), M = 1 / 16 / 128 / 1024 / 8192 tokens drawn
+ * uniformly from [0, ids) (default the whole table: no id repeats and no block shared, the worst case), or the first
+ * 8192 ids of a token file (--tokens: real text, e.g. a golden's tokens.i32), mean of 50 launches after 5 warm-up,
+ * hipEvent timing. */
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -94,6 +96,8 @@ void check_one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
     for (int64_t v = 0; v < nv; ++v) tok.push_back((int32_t)v);
     tok.push_back(-1);
     tok.push_back((int32_t)nv);
+    std::mt19937 rr(seed + 1000);
+    for (int i = 0; i < 300; ++i) tok.push_back(i % 50 == 7 ? (int32_t)nv + 3 : tok[rr() % tok.size()]);
     const int64_t M = (int64_t)tok.size();
     std::vector<uint16_t> xh((size_t)(M * ne), 0xFFFF), xd((size_t)(M * ne), 0xEEEE);
     Bound hb;
@@ -111,10 +115,22 @@ void check_one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
     HIPCHECK(hipMemcpy(xd.data(), dx, xd.size() * 2, hipMemcpyDeviceToHost));
     int64_t diff = 0;
     for (size_t i = 0; i < xd.size(); ++i) diff += xd[i] != xh[i];
-    std::printf("m=%3d %-6s r16=%d: device rc %d, %lld of %lld bf16 values differ from the host row\n", m,
-                exl3i_codebook_name(cb), r16, rc, (long long)diff, (long long)xd.size());
-    if (rc != RAD_OK || diff) ++failures;
-    hipFree(dtok); hipFree(drec); hipFree(dsuh); hipFree(dsvh); hipFree(dx);
+    /* the small-batch grid (M < 64: a workgroup a token and 128 columns) on the first 40 tokens */
+    std::vector<uint16_t> xs((size_t)(40 * ne), 0xDDDD);
+    uint16_t* dxs = dev_copy(xs);
+    Bound sb;
+    bind(sb, T, dtok, 40, drec, dsuh, dsvh, dxs);
+    const int rc2 = embed_exl3i_device_launch(&sb.a, nullptr);
+    HIPCHECK(hipDeviceSynchronize());
+    HIPCHECK(hipMemcpy(xs.data(), dxs, xs.size() * 2, hipMemcpyDeviceToHost));
+    int64_t diff2 = 0;
+    for (size_t i = 0; i < xs.size(); ++i) diff2 += xs[i] != xh[i];
+    (void)hipFree(dxs);
+    std::printf("m=%3d %-6s r16=%d: device rc %d / %d, %lld of %lld (M %lld) and %lld of %lld (M 40) bf16 values differ "
+                "from the host row\n", m, exl3i_codebook_name(cb), r16, rc, rc2, (long long)diff, (long long)xd.size(),
+                (long long)M, (long long)diff2, (long long)xs.size());
+    if (rc != RAD_OK || rc2 != RAD_OK || diff || diff2) ++failures;
+    (void)hipFree(dtok); (void)hipFree(drec); (void)hipFree(dsuh); (void)hipFree(dsvh); (void)hipFree(dx);
 }
 
 double time_ms(int (*launch)(const RadArgs*, RadStream), const RadArgs* a, int reps) {
@@ -128,17 +144,28 @@ double time_ms(int (*launch)(const RadArgs*, RadStream), const RadArgs* a, int r
     HIPCHECK(hipEventSynchronize(e1));
     float ms = 0;
     HIPCHECK(hipEventElapsedTime(&ms, e0, e1));
-    hipEventDestroy(e0);
-    hipEventDestroy(e1);
+    (void)hipEventDestroy(e0);
+    (void)hipEventDestroy(e1);
     return ms / reps;
 }
 
-void bench(int64_t ids) {
+void bench(int64_t ids, const char* tokfile) {
     const int64_t nv = 248320, ne = 5120;
     std::mt19937 rng(11);
     const int64_t Ms[] = { 1, 16, 128, 1024, 8192 };
     std::vector<int32_t> tok(8192);
     for (auto& t : tok) t = (int32_t)(rng() % (uint32_t)ids);
+    if (tokfile) {
+        FILE* f = std::fopen(tokfile, "rb");
+        if (!f || std::fread(tok.data(), 4, tok.size(), f) != tok.size()) { std::printf("cannot read 8192 ids from %s\n", tokfile); std::exit(2); }
+        std::fclose(f);
+    }
+    {
+        std::vector<int32_t> u(tok);
+        std::sort(u.begin(), u.end());
+        std::printf("bench ids: %s, %lld distinct of 8192\n", tokfile ? tokfile : "uniform",
+                    (long long)(std::unique(u.begin(), u.end()) - u.begin()));
+    }
     int32_t* dtok = dev_copy(tok);
     uint16_t* dx = nullptr;
     HIPCHECK(hipMalloc(&dx, (size_t)(8192 * ne * 2)));
@@ -163,7 +190,7 @@ void bench(int64_t ids) {
             const double ms = time_ms(embed_tq_device_launch, &a, 50);
             std::printf("bench embed_tq    l3          M=%5lld: %9.1f us  (%.3f us a token)\n", (long long)M, ms * 1e3, ms * 1e3 / M);
         }
-        hipFree(dc); hipFree(ds); hipFree(dt);
+        (void)hipFree(dc); (void)hipFree(ds); (void)hipFree(dt);
     }
     for (int cb : { EXL3I_CB_MUL1I8, EXL3I_CB_MUL1 })
         for (int m : { 32, 40, 64, 104, 112 }) {
@@ -178,10 +205,10 @@ void bench(int64_t ids) {
                 std::printf("bench embed_exl3i %-6s K%-4g M=%5lld: %9.1f us  (%.3f us a token)\n", exl3i_codebook_name(cb),
                             m / 16.0, (long long)M, ms * 1e3, ms * 1e3 / M);
             }
-            hipFree(drec); hipFree(dsuh); hipFree(dsvh);
+            (void)hipFree(drec); (void)hipFree(dsuh); (void)hipFree(dsvh);
         }
-    hipFree(dtok);
-    hipFree(dx);
+    (void)hipFree(dtok);
+    (void)hipFree(dx);
 }
 
 }  // namespace
@@ -189,9 +216,11 @@ void bench(int64_t ids) {
 int main(int argc, char** argv) {
     bool bench_only = false;
     int64_t ids = 248320;
+    const char* tokfile = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench-only")) bench_only = true;
         else if (!std::strcmp(argv[i], "--ids") && i + 1 < argc) ids = std::atoll(argv[++i]);
+        else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) tokfile = argv[++i];
     }
     if (!bench_only) {
         unsigned seed = 1;
@@ -200,6 +229,6 @@ int main(int argc, char** argv) {
                 for (int r16 = 0; r16 < 2; ++r16) check_one(512, 256, m, cb, r16, seed++);
         std::printf(failures ? "%d FAILURES\n" : "embed_exl3i device == host: all bit-exact\n", failures);
     }
-    bench(ids);
+    bench(ids, tokfile);
     return failures ? 1 : 0;
 }
