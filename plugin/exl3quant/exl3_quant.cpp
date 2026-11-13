@@ -25,6 +25,8 @@
  *   blk.<L>.ssm_ab.weight     ->  linear_attn.in_proj_ab      (a | b | padding to 128 rows, as one trellis: the
  *                                                              quantizer's fused key; qwen35_exl3 maps it, #178-02)
  *   output.weight             ->  lm_head                     (top-level; the embed fallback is plain)
+ *   token_embd.weight         ->  model.language_model.embed_tokens   (exl3i only: a trellis token table, served by
+ *                                 exl3dense's embed_exl3i from the stored record; the exl3 quantiser declines it)
  *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
  *   architecture serves ssm_qkv exl3 beside plain a/b (the GDN ops' optional gate/beta operands).
  * The MoE forms (blk.<L>.ffn_*_exps.<E>.weight) are kept for the qwen4exp architecture.
@@ -93,7 +95,7 @@ bool read_opts(const RadParam* o, int n, Opts* out, std::string* why) {
 
 /* blk.<L>.ffn_gate_up_exps.<E>.weight | blk.<L>.ffn_down_exps.<E>.weight */
 struct Name {
-    enum Kind { kMoE, kDense, kMtp, kHead } kind = kMoE;
+    enum Kind { kMoE, kDense, kMtp, kHead, kEmbed } kind = kMoE;
     int layer = -1;
     long long expert = -1;
     bool stacked = false;
@@ -130,6 +132,11 @@ bool parse_name(const char* s, Name* out) {
     if (std::strcmp(s, "output.weight") == 0) {
         out->kind = Name::kHead;
         out->part[0] = "lm_head";
+        return true;
+    }
+    if (std::strcmp(s, "token_embd.weight") == 0) {   /* exl3i only (encoding / quantize decline it) */
+        out->kind = Name::kEmbed;
+        out->part[0] = "model.language_model.embed_tokens";
         return true;
     }
     if (std::sscanf(s, "blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer, &out->expert, &at) == 2 &&
@@ -173,8 +180,8 @@ bool parse_name(const char* s, Name* out) {
 
 /* The prefix a dense/mtp weight's projections live under, and its source layer bound. */
 int prefix_for(const Name& nm, exl3::Source* s, char* prefix, size_t n) {
-    if (nm.kind == Name::kHead)
-        prefix[0] = 0;   /* the head is a top-level tensor (lm_head) */
+    if (nm.kind == Name::kHead || nm.kind == Name::kEmbed)
+        prefix[0] = 0;   /* the head and the token table are top-level tensors (lm_head, the full embed_tokens name) */
     else if (nm.kind == Name::kMtp) std::snprintf(prefix, n, "mtp.layers.0");
     else if (nm.layer < s->n_layers())
         std::snprintf(prefix, n, "model.language_model.layers.%d", nm.layer);
@@ -288,7 +295,7 @@ int encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* o
     Name nm;
     Opts op;
     std::string why;
-    if (!parse_name(w->name, &nm)) return RAD_E_UNSUPPORTED;
+    if (!parse_name(w->name, &nm) || nm.kind == Name::kEmbed) return RAD_E_UNSUPPORTED;
     if (nm.fused) {
         say(w->name, "ssm_in is served as ssm_qkv (exl3) beside plain a/b: the fused 10416-row "
                      "weight is not in 128s at this model");
@@ -394,7 +401,7 @@ int quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* /* igno
     Name nm;
     Opts op;
     std::string why;
-    if (!parse_name(w->name, &nm)) { say(w->name, "is not a mapped dense, MTP, head or expert weight");
+    if (!parse_name(w->name, &nm) || nm.kind == Name::kEmbed) { say(w->name, "is not a mapped dense, MTP, head or expert weight");
         return RAD_E_UNSUPPORTED; }
     if (!read_opts(o, n_o, &op, &why)) { say(w->name, why); return RAD_E_INVAL; }
     if (nm.fused) { say(w->name, "ssm_in is served as ssm_qkv beside plain a/b (see the recipe)");
@@ -485,7 +492,10 @@ int decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* pla
  * codebook i8 = mul1i8, i4 = mul1i4, mul1 = mul1, mad = mad (#177-03: rxq / ourq --codebook mad; the a / b the stamp
  * records, args.mad or args.mad_a / mad_b, must be exl3i's), hash = mad (#177 w139's stage-3 levels: ourq / rxq
  * --codebook hash, exl3hashm's default A and B with no output map; ourq's args.hash tag, when there, must say so); any
- * other, e.g. i8c, has no exl3i codebook and is refused) when the directory has one. Same weight names as `exl3`. */
+ * other, e.g. i8c, has no exl3i codebook and is refused) when the directory has one. Same weight names as `exl3`, plus
+ * token_embd.weight (the source's model.language_model.embed_tokens trellis, e.g. ourq's head path run on the token
+ * table with an identity input Hessian and its keys renamed): served by exl3dense's embed_exl3i, which decodes the
+ * token's 128-row block from the stored record (no load-time expansion). */
 
 struct OptsI {
     std::string src;

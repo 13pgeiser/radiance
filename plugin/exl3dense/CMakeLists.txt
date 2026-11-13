@@ -32,7 +32,9 @@ set(EXL3DENSE_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear_ref.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exports.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.cpp
-    ${EXL3IMPORT}/common/exl3_decode.c)
+    ${CMAKE_CURRENT_SOURCE_DIR}/embed_exl3i.cpp
+    ${EXL3IMPORT}/common/exl3_decode.c
+    ${EXL3IMPORT}/common/exl3i_decode.c)
 set(EXL3DENSE_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${EXL3IMPORT}/common
@@ -50,13 +52,14 @@ else()
                   SOURCES ${EXL3DENSE_COMMON} INCLUDES ${EXL3DENSE_INCLUDES}
                   HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense.hip
                               ${CMAKE_CURRENT_SOURCE_DIR}/exl3dense_linear.hip
-                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.hip)
+                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.hip
+                              ${CMAKE_CURRENT_SOURCE_DIR}/embed_exl3i.hip)
   target_compile_definitions(exl3dense PRIVATE EXL3DENSE_WITH_DEVICE=1)
 endif()
 
 # exl3_decode.c's orderings are bit-exact: an FMA that fused a multiply into a Hadamard sum would
 # move the host oracle (and so the device-vs-oracle check) off exllamav3's own decode.
-set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c
+set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c ${EXL3IMPORT}/common/exl3i_decode.c
                             PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
                                        C_STANDARD 99 C_STANDARD_REQUIRED ON)
 target_compile_options(exl3dense PRIVATE -ffp-contract=off)
@@ -98,3 +101,40 @@ endif()
 add_test(NAME exl3dense_linear_host COMMAND exl3dense_linear_host_test)
 set_tests_properties(exl3dense_linear_host PROPERTIES LABELS host)
 
+
+# embed_exl3i's host check: the host row against the exl3i oracle (exl3i_decode_rows + one RNE bf16) over every codebook,
+# integer / fractional / sub-1 rates and both row orders, the layout hook and the malformed calls.
+add_executable(exl3dense_embed_exl3i_test
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_exl3i_test.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/embed_exl3i.cpp
+               ${EXL3IMPORT}/common/exl3_decode.c
+               ${EXL3IMPORT}/common/exl3i_decode.c)
+target_include_directories(exl3dense_embed_exl3i_test PRIVATE ${EXL3DENSE_INCLUDES})
+target_link_libraries(exl3dense_embed_exl3i_test PRIVATE radiance::abi)
+target_compile_options(exl3dense_embed_exl3i_test PRIVATE -ffp-contract=off)
+if(EXL3DENSE_LIBM)
+  target_link_libraries(exl3dense_embed_exl3i_test PRIVATE ${EXL3DENSE_LIBM})
+endif()
+add_test(NAME exl3dense_embed_exl3i COMMAND exl3dense_embed_exl3i_test)
+set_tests_properties(exl3dense_embed_exl3i PROPERTIES LABELS host)
+
+# The device row against the host row, bit for bit, and its time at the 27B's table (n_vocab 248320, n_embd 5120)
+# beside embed_tq's (label gpu: needs a card; not run by -L host).
+if(RAD_HIP_FOUND)
+  add_executable(exl3dense_embed_exl3i_gpu_test
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_exl3i_gpu_test.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/embed_exl3i.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/embed_exl3i.cpp
+                 ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.hip
+                 ${CMAKE_CURRENT_SOURCE_DIR}/embed_tq.cpp
+                 ${EXL3IMPORT}/common/exl3_decode.c
+                 ${EXL3IMPORT}/common/exl3i_decode.c)
+  target_include_directories(exl3dense_embed_exl3i_gpu_test PRIVATE ${EXL3DENSE_INCLUDES})
+  target_link_libraries(exl3dense_embed_exl3i_gpu_test PRIVATE radiance::abi)
+  target_compile_options(exl3dense_embed_exl3i_gpu_test PRIVATE -ffp-contract=off)
+  if(EXL3DENSE_LIBM)
+    target_link_libraries(exl3dense_embed_exl3i_gpu_test PRIVATE ${EXL3DENSE_LIBM})
+  endif()
+  add_test(NAME exl3dense_embed_exl3i_gpu COMMAND exl3dense_embed_exl3i_gpu_test)
+  set_tests_properties(exl3dense_embed_exl3i_gpu PROPERTIES LABELS gpu)
+endif()
