@@ -1080,6 +1080,18 @@ if(TARGET nemotron35_device_test)
   endif()
 endif()
 
+# The ggml rows' decode band over IQ2_XXS and Q8_0 (r4d_ggml_wmma.hip): random llama.cpp blocks held to
+# a double dequant reference, a row's bits at every M, and the moe rows equal to the gemm's.
+if(TARGET r4d_ggml_wmma_device_test)
+  set_target_properties(r4d_ggml_wmma_device_test PROPERTIES ENABLE_EXPORTS ON)
+  if(TARGET libr4d)
+    add_dependencies(r4d_ggml_wmma_device_test libr4d)
+    add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
+    set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
+  endif()
+endif()
+
 # Large BF16 GEMMs require real device memory; ordinary host entries skip them.
 if(TARGET r4d_bf16_capacity_test)
   set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)
