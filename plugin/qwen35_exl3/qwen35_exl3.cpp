@@ -4,11 +4,20 @@
  * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
  * (rad_block_gdn_exl3.h, rad_block_attn_gated_exl3.h, rad_block_mlp_exl3.h),
  * replacing projection gemm_nt declarations with dense EXL3 op (exl3_dense).
+ *
+ * Media and speculation are stock radiance's, unchanged (#164 scope 3, w124): the vision tower and the scatter
+ * of its rows (arch/common/rad_block_vit.h, bf16, as qwen35_bf16 declares them: only when the container
+ * carries a tower and the deployment asked for media), and the DFlash2 drafter (arch/common/rad_block_dflash2.h,
+ * declared as qwen35_fp8 declares it: only when the container carries a `draft.` DFlash2 and the deployment
+ * speculates; its linears block fp8 / MXFP4 and its 2-bit head as the recipe made them, the trunk's residual
+ * stream tapped at the layers it names). The trunk's exl3 weights are not touched by either.
  */
 
 #include "qwen35_exl3.h"
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"
 #include "rad_block_attn_gated_exl3.h"
 #include "rad_block_gdn_exl3.h"
@@ -53,6 +62,23 @@ struct Model {
     /* AQ: the producers' int8 rows for their exl3i A8 consumers (declared by the first site that turns on) */
     Exl3AqBuf aq{};
 
+    /* ---- media (arch/common/rad_block_vit.h), as qwen35_bf16: the vision tower and the scatter of its rows */
+    bool        media = false;
+    VisionTower vit{};
+    MediaRows   mrows{};
+
+    /* ---- the DFlash2 drafter (arch/common/rad_block_dflash2.h), as qwen35_fp8: its block, KV group and wire,
+     * and the trunk's taps (the residual stream after each named layer, copied into its column of dflash_src) */
+    bool          have_df = false;
+    Dflash2       df{};
+    Dflash2::Wire dfw{};
+    rad_kvgroup   kv_draft = 0;
+    enum { MAX_TAPS = 8 };
+    int      n_taps = 0;
+    int      tap_layer[MAX_TAPS] = {};
+    rad_buf  b_dfsrc = 0;   /* [max_tok, n_taps * n_embd] */
+    rad_op   op_tap = 0;
+
     /* Vocabulary edges */
     rad_weight      w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_out_norm = 0;
     int             tok_bits = 0;    /* > 0: token_embd is table-quantised under fwht128 (embed_tq) */
@@ -63,6 +89,175 @@ struct Model {
 };
 
 static Model g_model[MAX_RANKS];
+
+/* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2 (radiance 1.17.0), unchanged but for what this trunk does not
+ * have: no prefetch beside all-reduces (exl3i weights serve at tp 1) and no candidate rescoring against the target's
+ * head (logit_rerank reads an fp8 or int8 head; this one is exl3 / exl3i or bf16). Its geometry, KV group (the window,
+ * at absolute layers base_layer..), activations, the selector's planes and the drafter declaration are stock's. */
+static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                           Model& m, int base_layer) {
+    Names& nm = m.nm;
+    Geom   dg{};
+    /* Plain RMS norm: the drafter uses the ordinary norm where the trunk uses GemmaRMSNorm
+     * (rad_block_dflash2.h). */
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2"));
+
+    Dflash2::Config dc{};
+    dc.short_block = 1;   /* rad_drafter_short_block below */
+    dc.prefetch    = 0;
+    dc.n_taps   = m.n_taps;
+    dc.block    = ctx->max_spec + 1;
+    dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
+    dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
+    dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
+    dc.sel_topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
+    dc.causal   = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
+    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
+        dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
+                                  rad_meta_geti(meta, "draft.sliding_window", 0));
+    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
+        fprintf(stderr, "radiance: the DFlash2 drafter states no selector geometry "
+                        "(rank %lld, top_k %lld). Without it the block of drafts has no path "
+                        "through it.\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
+        return RAD_E_INVAL;
+    }
+    const long long trained = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
+    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
+        fprintf(stderr, "radiance: DFlash2's convolution masks the block position with "
+                        "block_size - 1, so the query block has to be a power of two. This serve "
+                        "asks for %d draft tokens, which makes it %lld; the checkpoint was trained "
+                        "at %lld (%lld draft tokens).\n",
+                ctx->max_spec, (long long)dc.block, trained, trained - 1);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (trained > 0 && trained != dc.block)
+        rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at "
+                    "%lld; it accepts less away from its trained block length",
+                 trained, trained - 1, (long long)dc.block);
+    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
+    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
+        fprintf(stderr, "radiance: this DFlash2 checkpoint scales its input embedding by %g and "
+                        "its draft logits by %g, and soft-caps them at %g. None of the three is "
+                        "implemented, and a drafter that ignored them would just accept less.\n",
+                escale, omul, scap);
+        return RAD_E_UNSUPPORTED;
+    }
+
+    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+
+    const int64_t qd  = dg.n_head * dg.head_dim;
+    const int64_t kvd = dg.n_head_kv * dg.head_dim;
+    int64_t qr = dg.max_seqs * dc.block;
+    if (qr > dg.max_tok) qr = dg.max_tok;
+    const int64_t sr   = dg.max_seqs * dc.steps();
+    const int64_t spad = ((sr + 15) / 16) * 16;
+
+    Dflash2::Wire& dw = m.dfw;
+    dw.src     = m.b_dfsrc;
+    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
+    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
+    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
+    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
+    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
+    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
+    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
+    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
+    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
+    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
+    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
+    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
+    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
+    dw.srcq    = decl_b(b, nm.f("df_srcq"), RAD_F8E4M3,
+                        {dg.max_tok, dc.n_taps * dg.n_embd});
+    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32,
+                        {dg.max_tok, fp8_blocks(dc.n_taps * dg.n_embd)});
+    dw.cq      = decl_b(b, nm.f("df_cq"),   RAD_F8E4M3, {dg.max_tok, dg.n_embd});
+    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32,    {dg.max_tok, fp8_blocks(dg.n_embd)});
+    dw.h2q     = decl_b(b, nm.f("df_h2q"),  RAD_F8E4M3, {qr, dg.n_embd});
+    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32,    {qr, fp8_blocks(dg.n_embd)});
+    dw.atq     = decl_b(b, nm.f("df_atq"),  RAD_F8E4M3, {qr, qd});
+    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32,    {qr, fp8_blocks(qd)});
+    dw.ffq     = decl_b(b, nm.f("df_ffq"),  RAD_F8E4M3, {qr, dg.n_ff});
+    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32,    {qr, fp8_blocks(dg.n_ff)});
+    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
+    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
+    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
+    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
+    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
+    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
+    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, dc.sel_topk});
+    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, dc.sel_topk});
+    if (Dflash2::head_sharded(dg)) {
+        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, dc.sel_topk, 2});
+        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * dc.sel_topk, 2});
+    }
+    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+
+    if (ctx->draft_coupling) {   /* --draft-coupling: as qwen35_fp8 (abi/rad_spechub.h) */
+        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
+            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+            rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
+                        "candidates and a selector rank that is a multiple of %d up to %d",
+                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
+                     RAD_DFLASH_COUPLE_MAX_R);
+            return RAD_E_UNSUPPORTED;
+        }
+        dc.q_temp = 0.6;
+        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
+                                 RAD_BUF_PERSIST);
+        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+    }
+
+    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
+                              nm.ckpt("lm_head.weight"), dw));
+    m.have_df = true;
+
+    RadDrafterDecl drf{};
+    drf.name           = "dflash2";
+    drf.kind           = RAD_DRAFT_BLOCK;
+    drf.depth          = ctx->max_spec;
+    drf.block          = dc.block;
+    drf.proposal       = dw.tokens;
+    drf.proposal_pitch = dc.steps();
+    drf.window         = dc.window;
+    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
+    if (drf.mask_token < 0) {
+        fprintf(stderr, "radiance: this DFlash2 checkpoint declares no "
+                        "dflash_config.mask_token_id, and every drafted position embeds it -- "
+                        "there is nothing to run.\n");
+        return RAD_E_FORMAT;
+    }
+    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
+
+    rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
+                "ffn %lld, %s attention with a %lld-token window, %d trunk tap(s); one forward "
+                "proposes %lld tokens through the candidate selector",
+             (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
+             (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
+             (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
+             m.n_taps, (long long)dc.steps());
+    return RAD_OK;
+}
+
+/* The speculation depth the container's drafter supports, answered before declare (qwen35_fp8's probe): DFlash2
+ * proposes its trained block in one pass, so the depth is block_size - 1 and fixed; 0 without one (this plugin
+ * declares no MTP head). */
+static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+    if (!meta || !out) return RAD_E_INVAL;
+    const char* da = rad_meta_gets(meta, "draft.architectures", "");
+    if (da && std::strstr(da, "DFlash2")) {
+        const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
+        out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
+        out->draft_depth_fixed = 1;
+    }
+    return RAD_OK;
+}
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
@@ -213,6 +408,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Activation buffers */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
+    /* Media (qwen35_bf16): the scatter of the vision tower's rows into x, when the container carries a tower and the
+     * deployment asked for media */
+    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
+    if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, g.n_embd, m.b_x));
 
     m.b_qg      = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {g.max_tok, g.n_head, 2 * g.head_dim});
     m.b_k       = decl_b(b, nm.f("attn_k"),   g.act_dtype, {g.max_tok, kv_dim});
@@ -242,6 +441,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
+
+    /* The DFlash2 drafter's taps (qwen35_fp8), only when the container carries the drafter and the deployment
+     * speculates: one residual row a tap, copied by `cast` into its column slice after the layer. Declared before
+     * the layers, so dflash_src is live from the first tap's write. */
+    if (ctx->max_spec > 0) {
+        const char* da = rad_meta_gets(meta, "draft.architectures", "");
+        if (da && std::strstr(da, "DFlash")) {
+            m.n_taps = parse_layer_ids(rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
+                                       m.n_main, m.tap_layer, Model::MAX_TAPS);
+            if (m.n_taps > 0) {
+                m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype, {g.max_tok, (int64_t)m.n_taps * g.n_embd});
+                m.op_tap = rw(b, RAD_OP(b, "cast",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                             RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                              {m.b_x}, {m.b_dfsrc});
+            }
+        }
+    }
     m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
@@ -394,6 +612,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              RAD_WEIGHTS(m.wt_head.w_bf16)),
                          {m.b_hout}, {m.b_logits});
 
+    /* The DFlash2 drafter at absolute layers n_main.. of its own KV group (n_taps > 0 only when the container
+     * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
+     * as a bf16 table: a table-quantised one (embed_tq) is refused by name. */
+    if (m.n_taps > 0) {
+        if (m.tok_bits) {
+            fprintf(stderr, "qwen35_exl3: the DFlash2 drafter embeds through the bf16 token table; this container's "
+                            "token_embd is table-quantised (embed_tq, %d bits) -- convert it bf16 to speculate\n",
+                    m.tok_bits);
+            return RAD_E_UNSUPPORTED;
+        }
+        RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
+    }
+
+    /* The vision tower, last, so its activations share the arena with every buffer above (qwen35_bf16). */
+    if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
 }
 
@@ -402,6 +635,24 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int rank = rad_rank(c);
     if (rank < 0 || rank >= MAX_RANKS) return;
     const Model& m = g_model[rank];
+
+    /* An encoder pass runs only the vision tower (RadBatch::enc). */
+    if (batch->enc) {
+        m.vit.step(c, batch);
+        return;
+    }
+    /* A drafter pass runs only the drafter: positive the query pass (the whole block), negative the context pass
+     * (the committed tokens' taps into the drafter's K and V). */
+    if (batch->draft_pass != 0) {
+        if (!m.have_df) {
+            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has no "
+                             "`draft.` DFlash2, or declare ran at max_spec 0");
+            return;
+        }
+        if (batch->draft_pass > 0) m.df.step(c, batch);
+        else                       m.df.context(c, batch);
+        return;
+    }
 
     if (m.tok_bits)
         RAD_ISSUE_N(c, m.op_embed, batch->n_tok,
@@ -412,15 +663,24 @@ static void step(RadCtx* c, const RadBatch* batch) {
                   praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
                   brows(m.b_x, batch->n_tok));
 
+    m.mrows.step(c, batch, m.b_x, batch->n_tok);
+
     if (m.op_embed_ar) {
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
     }
 
-    for (const Layer& l : m.layers) {
+    for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
+        const Layer& l = m.layers[(size_t)li];
         if (l.full) l.attn.step(c, batch);
         else        l.gdn.step(c, batch);
         l.mlp.step(c, batch);
+        /* The tap, after the layer: the drafter conditions on this layer's output, which the next layer overwrites */
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] != (int)li) continue;
+            RAD_ISSUE(c, m.op_tap, brows(m.b_x, batch->n_tok),
+                      bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, batch->n_tok));
+        }
     }
 
     RAD_ISSUE(c, m.op_final_norm,
@@ -473,6 +733,10 @@ int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx*
 
 void rad_arch_step(RadCtx* c, const RadBatch* batch) {
     qwen35_exl3::step(c, batch);
+}
+
+int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out) {
+    return qwen35_exl3::probe(meta, out);
 }
 
 } /* extern "C" */
