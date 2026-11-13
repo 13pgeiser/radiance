@@ -146,6 +146,7 @@
 { "RadBuildCtx", "expert_file_tier", 192, 4 },
 { "RadBuildCtx", "slot_base", 196, 4 },
 { "RadBuildCtx", "span_pass_step", 200, 4 },
+{ "RadBuildCtx", "draft_head_off", 204, 4 },
 { "RadAudioGenBatch", "", 0, 352 },
 { "RadAudioGenBatch", "n_lane", 0, 8 },
 { "RadAudioGenBatch", "lane", 8, 8 },

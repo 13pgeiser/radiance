@@ -1408,14 +1408,27 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
                             int64_t reserve, bool shared, bool rows_only,
                             int64_t mixed_target_shares, int64_t mixed_target_decode_reserve) const {
     const int64_t mode = cfg_.busy_prefill_chunk;
-    if (budget <= 0 || (mode == 0 && !mixed_target_active_)) return budget;
+    if (budget <= 0) return budget;
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    /* Long-prefill fair share (vLLM's long_prefill_token_threshold), applied to whatever cap the
+     * rest of this function settles on: when another request is eligible and this one would take a
+     * big chunk, hold it to N, floored by the fair share of the token budget. A lone prefill still
+     * gets the whole budget, so TTFT does not suffer when there is nobody to starve. Off (0), this
+     * is the plain clamp. */
+    const auto finish = [&](int64_t cap) -> int64_t {
+        const int64_t long_thr = cfg_.long_prefill_token_threshold;
+        const int64_t eligible = (int64_t)running_.size() + (int64_t)waiting_.size();
+        if (long_thr > 0 && eligible > 1 && n_target - n_computed > long_thr)
+            cap = std::min(cap, std::max(long_thr, budget / eligible));
+        return std::min(std::max(cap, Q), budget);
+    };
+    if (mode == 0 && !mixed_target_active_) return finish(budget);
     /* Auto holds a chunk back only for work that would otherwise get nothing this step: rows
      * behind it, or a request waiting to start. Rows planned ahead of it are in the step anyway.
      * An explicit N trades prefill speed for every other row's latency, so it applies whenever
      * the chunk shares the step. */
-    if (reserve <= 0 && !(mode > 0 && shared) && !(mixed_target_active_ && shared)) return budget;
+    if (reserve <= 0 && !(mode > 0 && shared) && !(mixed_target_active_ && shared)) return finish(budget);
     reserve = std::max<int64_t>(reserve, 0);
-    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
 
     int64_t cap = mode == 0 ? budget : budget - reserve;
     if (mode > 0) {
@@ -1458,7 +1471,7 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
         if (fair < Q || cap < Q) return 0;
         cap = std::min(cap, fair);
     }
-    return std::min(std::max(cap, Q), budget);
+    return finish(cap);
 }
 
 /* ------------------------------------------------------------------ decode-only steps */
@@ -1870,32 +1883,31 @@ void Scheduler::undo_hit(SchedReq& s) {
  * which is the loop. */
 bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
     const Request& r = *s.req;
-    const int64_t target = s.seq_len();
-    /* Whether the pools hold the recompute plus every runner's remaining need, given `hit` tokens
-     * of prefix the recompute adopts without new blocks. */
-    auto enough = [&](int64_t hit) {
-        for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
-            const KVGeom::G& gg = kvgeom_.g[g];
-            /* A group the manager gives no blocks (the sentinel at index 0) asks nothing. Counting
-             * it wanted the whole prompt from a pool of none and kept a preempted request out for
-             * good. */
-            if (!gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
-            int64_t need = (target + gg.block_size - 1) / gg.block_size -
-                           (int64_t)kv_->block_table(r.id, (int32_t)g).size() - hit / gg.block_size;
-            if (need < 0) need = 0;
-            for (int32_t slot : running_) {
-                const SchedReq& rs = *reqs_[(size_t)slot];
-                if (!rs.req) continue;
-                const Request& rr = *rs.req;
-                int64_t goal = rr.n_computed + 1;
-                if (rr.n_computed < (int64_t)rr.prompt.size())
-                    goal = std::max(goal, (int64_t)rr.prompt.size());
-                const int64_t rows = (goal + gg.block_size - 1) / gg.block_size;
-                const int64_t held = (int64_t)kv_->block_table(rr.id, (int32_t)g).size();
-                if (rows > held) need += rows - held;
-                need += 1;               /* one block past that, so the next step is not the victim */
-            }
-            if (need > kv_->available_blocks((int32_t)g)) return false;
+    const int64_t target = s.seq_len() + 1;   /* the whole recompute and its first decode position */
+    /* What the recompute adopts from the cache (its own prefix, published at the preemption) needs
+     * no new block. */
+    const int64_t hit = (cfg_.prefix_cache && pc_) ? pc_->lookup(r, nullptr, nullptr).n_attn_tokens : 0;
+
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        /* FULL groups grow with the prompt. WINDOW/RING recycle past their window, so counting
+         * ceil(prompt / block) against them keeps every long QSA (DS41) prompt out for good.
+         * A group the manager gives no blocks (the sentinel at index 0) asks nothing. */
+        if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
+        int64_t need = (target + gg.block_size - 1) / gg.block_size -
+                       (int64_t)kv_->block_table(r.id, (int32_t)g).size() - hit / gg.block_size;
+        if (need < 0) need = 0;
+        for (int32_t slot : running_) {
+            const SchedReq& rs = *reqs_[(size_t)slot];
+            if (!rs.req) continue;
+            const Request& rr = *rs.req;
+            int64_t goal = rr.n_computed + 1;
+            if (rr.n_computed < (int64_t)rr.prompt.size())
+                goal = std::max(goal, (int64_t)rr.prompt.size());
+            const int64_t rows = (goal + gg.block_size - 1) / gg.block_size;
+            const int64_t held = (int64_t)kv_->block_table(rr.id, (int32_t)g).size();
+            if (rows > held) need += rows - held;
+            need += 1;                       /* one block past that, so the next step is not the victim */
         }
         return true;
     };

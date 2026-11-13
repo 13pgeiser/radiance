@@ -1,0 +1,11 @@
+{
+  "_comment": "Compact baseline for DeepSeek-V4.1-Flash on 2x R9700 (--max-num-seqs 4): every decode category at 6 passes after 1 warm-up, concurrency at 1, 2 and 3 (nothing at 4 or above, by request), prefill at 2K, 8K and 32K. Same corpus and sampling as the standard runs, but too thin to publish.",
+  "warmup": 1,
+  "runs_per_category": 6,
+  "concurrency_levels": [1, 2, 3],
+  "concurrency_requests": 24,
+  "prefill_depths": [2000, 8000, 32000],
+  "prefill_runs": 3,
+  "prefill_warmup": 1,
+  "timeout_s": 1800.0
+}
