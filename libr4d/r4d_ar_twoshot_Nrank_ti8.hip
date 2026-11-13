@@ -13,19 +13,32 @@
 // Uneven shards, in whole groups (the exact two-shot's rule applied to groups): ng = numel/32
 // groups split ng/ws per shard and the first ng % ws take one more, so shard s starts at group
 // s*base + min(s, rem). Every slot is laid out for the longest shard (sg_max), so writer and reader
-// agree on sg_max alone. At 4 ranks the entry requires numel to tile 32 x 4, so the split is even;
+// agree on sg_max alone. At 4 ranks the entry requires numel to tile 32 x 4 for the even split;
 // at 3, a 2048-wide row is 64 groups.
+//
+// Weighted shards (local, 2026-11-13): at 4 ranks R4D_AR4_TI8_WEIGHTS (r4d_ar_entry.hip, the
+// table of r4d_ar_shards.h) splits the groups by weight: the host derives the
+// group table from the same weights on every rank and passes it, and a zero weight is an empty
+// shard, so that rank only encodes its contributions and decodes the assembled message. At
+// 1,0,1,0 a riser card receives only the second hop, 38/64 of the message's exact bytes, against
+// about 57/64 with even shards. The even table is the one the macros used before, so an
+// unweighted call lays out and folds exactly as it did.
 #include "r4d.h"
 #include "r4d_ar_ti8.h"
 #include "r4d_ar_wide.h"
+#include "r4d_ar_shards.h"
 #include <stdexcept>
 #include <string>
+
+// Shard s is groups [off[s], off[s+1]).
+template <int WS>
+struct R4DTi8Shards { int off[WS + 1]; };
 
 template <typename T, int WS>
 __global__ void r4d_ar_twoshot_wide_ti8_kernel(
     const T* __restrict__ in, R4DArWidePeers<char, WS - 1> peers, char* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, T* __restrict__ out,
-    unsigned int* __restrict__ seq_ctrs, int n_groups, long slot_stride_bytes,
+    unsigned int* __restrict__ seq_ctrs, R4DTi8Shards<WS> sh, int sg, long slot_stride_bytes,
     long b_off_bytes, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
@@ -36,11 +49,9 @@ __global__ void r4d_ar_twoshot_wide_ti8_kernel(
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
 
-  // shard s = groups [s*gbase + min(s, grem), +gbase + (s < grem)); sg is the longest
-  const int gbase = n_groups / WS, grem = n_groups % WS;
-  const int sg = gbase + (grem ? 1 : 0);
-#define R4D_TI8_OFF(s) ((size_t)((s) * gbase + ((s) < grem ? (s) : grem)) * TI8_GROUP)
-#define R4D_TI8_LEN(s) (gbase + ((s) < grem ? 1 : 0))
+  // shard s = groups [sh.off[s], sh.off[s+1]); sg is the longest
+#define R4D_TI8_OFF(s) ((size_t)sh.off[s] * TI8_GROUP)
+#define R4D_TI8_LEN(s) (sh.off[(s) + 1] - sh.off[s])
   const int rec_off = TI8_REC_OFF * sg, sc_off = TI8_SC_OFF * sg;  // wire layout: codes | rec | scales
   const int gpb = (sg + nb - 1) / nb;      // block b owns shard groups [gA, gB)
   const int gA = b * gpb;
@@ -151,7 +162,7 @@ static void ar_twoshot_ti8_launch(const long* peer_scratch, const long* peer_fla
                                   long slot_stride_bytes, long inp, long out, long n_elem,
                                   long dtype, long rank, long stream_i, long nblocks,
                                   long nthreads, long drain, long acq, long pub, long gate,
-                                  long gate_ctr) {
+                                  long gate_ctr, const int* weights) {
   constexpr int NPEERS = WS - 1;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("ti8 ar: rank " + std::to_string(rank) +
@@ -164,7 +175,11 @@ static void ar_twoshot_ti8_launch(const long* peer_scratch, const long* peer_fla
   const long n_groups = n_elem / TI8_GROUP;
   if (n_groups < WS)
     throw std::runtime_error("ti8 ar: fewer groups than ranks");
-  const int sg = (int)((n_groups + WS - 1) / WS);  // the longest shard, the slot layout's size
+  // The group table, the same on every rank (same weights, same n_groups); null weights: even.
+  long goff[WS + 1];
+  const int sg = (int)r4d_ar_shard_table(n_groups, WS, weights, goff);  // the longest shard
+  R4DTi8Shards<WS> sh{};
+  for (int i = 0; i <= WS; ++i) sh.off[i] = (int)goff[i];
   const long b_off = ((long)TI8_GROUP_BYTES * sg + 15) / 16 * 16;  // one wire image, 16B-aligned
   if (2 * b_off > slot_stride_bytes)
     throw std::runtime_error("ti8 ar: slot stride " + std::to_string(slot_stride_bytes) +
@@ -214,7 +229,7 @@ static void ar_twoshot_ti8_launch(const long* peer_scratch, const long* peer_fla
 #define R4D_AR_TS8_LAUNCH(T)                                                            \
   r4d_ar_twoshot_wide_ti8_kernel<T, WS><<<nb, nt, 0, st>>>(                             \
       (const T*)inp, peers, (char*)my_scratch, (unsigned int*)my_flags, (T*)out,        \
-      (unsigned int*)seq_ctrs, (int)n_groups, (long)slot_stride_bytes, b_off, (int)rank, \
+      (unsigned int*)seq_ctrs, sh, sg, (long)slot_stride_bytes, b_off, (int)rank,        \
       (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr)
   if (dtype == 0) R4D_AR_TS8_LAUNCH(__hip_bfloat16);
   else R4D_AR_TS8_LAUNCH(__half);
@@ -231,7 +246,7 @@ void r4d_ar_twoshot_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
   /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_twoshot_ti8_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, inp,
                            out, n_elem, dtype, rank, stream, nblocks, nthreads, drain,
-                           acq, pub, 0L, 0L);
+                           acq, pub, 0L, 0L, nullptr);
 }
 
 void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -240,12 +255,12 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
-                              long gate_ctr) {
+                              long gate_ctr, const int* weights) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_twoshot_ti8_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, inp,
                            out, n_elem, dtype, rank, stream, nblocks, nthreads, drain,
-                           acq, pub, gate, gate_ctr);
+                           acq, pub, gate, gate_ctr, weights);
 }
 
 // Tiered-int8 wire format dimensions, for sizing the caller's packed scratch.

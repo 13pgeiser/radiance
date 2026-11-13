@@ -522,7 +522,8 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
 // (the wire is not 16B-aligned), holding two wire images; the encoder writes its own slot too (no
 // loc_pack). numel must be whole 32-element groups, split over the ranks as evenly as they divide
 // (the first ng % ws shards one group longer), with every slot laid out for the longest shard.
-// The 4-rank entry still requires numel % 128 == 0, the even split.
+// The 4-rank entry requires numel % 128 == 0 for the even split; with `weights` (four shard
+// weights, r4d_ar_shards.h; null for even) the groups split by weight and zero means no shard.
 void r4d_ar_twoshot_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_flags0,
                               long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
                               long slot_stride_bytes, long inp, long out, long n_elem,
@@ -534,7 +535,7 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long slot_stride_bytes, long inp, long out, long n_elem,
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
-                              long gate_ctr);
+                              long gate_ctr, const int* weights = nullptr);
 void r4d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------

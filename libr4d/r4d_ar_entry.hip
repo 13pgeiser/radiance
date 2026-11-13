@@ -141,6 +141,11 @@ struct ArInst {
      * scratch was sized for them and a recorded launch keeps its table. */
     int  shard_weighted = 0;
     int  shard_w[R4D_MAX_RANKS] = { 0 };
+    /* The four-rank tiered-int8 two-shot's own weights (R4D_AR4_TI8_WEIGHTS, local 2026-11-13):
+     * unset is the even split. Kept apart from shard_w because the two wires want different
+     * splits: the exact wire is link-bound, the int8 wire mostly bound by its codec work. */
+    int  ti8_weighted = 0;
+    int  ti8_w[R4D_MAX_RANKS] = { 0 };
     /* Its piece count, 0 for the size rule (r4d_ar8_auto_pieces); a launch's `pieces` parameter
      * overrides it. */
     int  pieces = 0;
@@ -323,11 +328,31 @@ int ar8_settle(ArInst* in, int rank, int world) {
  * x8 and two at x4, 1,0,1,0 makes every link's time the same (2 messages at twice the rate, 1 at the
  * rate) where the even split waits on the x4 pair. R4D_AR4_SHARD_WEIGHTS_MIN (elements, default 0)
  * keeps smaller messages even. The table changes which link a word crosses, never its fold, so the
- * result has the same bits (r4d_ar_shards.h). Only the plain exact two-shot takes it: the coded lane
- * form, the tiered-int8 wire and the one-shot keep their own layouts. A list that is not four weights
+ * result has the same bits (r4d_ar_shards.h). Only the plain exact two-shot takes it; the tiered-int8
+ * wire has its own (R4D_AR4_TI8_WEIGHTS), the coded lane form and the one-shot their own layouts. A list that is not four weights
  * stops the build by name. */
 int ar4_settle(ArInst* in) {
-    static std::once_flag said;
+    static std::once_flag said, said_ti8;
+    /* R4D_AR4_TI8_WEIGHTS: the tiered-int8 two-shot's split, four weights as below; unset or equal,
+     * even. Measured 2026-11-13 (Flash-Next W5NL64, M2B at Gen4): 1,0,1,0 cut the riser cards'
+     * bytes to 0.61x a message but ran 6% slower than even (the x8 cards then do all the codec work),
+     * so even is the default and this is for trying splits in between. Shares weights_min. */
+    if (const char* t = std::getenv("R4D_AR4_TI8_WEIGHTS"); t && *t) {
+        int tw[R4D_MAX_RANKS] = { 0 };
+        if (!r4d_ar_shard_weights_parse(t, 4, tw)) {
+            std::fprintf(stderr, "[r4d] R4D_AR4_TI8_WEIGHTS=%s is not four weights of 0 to %d separated by "
+                         "commas with a sum above zero\n", t, (int)R4D_AR_SHARD_WEIGHT_MAX);
+            return RAD_E_INVAL;
+        }
+        if (!(tw[0] == tw[1] && tw[1] == tw[2] && tw[2] == tw[3])) {
+            std::call_once(said_ti8, [&tw] {
+                std::fprintf(stderr, "[r4d] four-rank tiered-int8 two-shot shards weighted %d,%d,%d,%d "
+                             "(R4D_AR4_TI8_WEIGHTS)\n", tw[0], tw[1], tw[2], tw[3]);
+            });
+            in->ti8_weighted = 1;
+            std::memcpy(in->ti8_w, tw, sizeof(in->ti8_w));
+        }
+    }
     const char* e = std::getenv("R4D_AR4_SHARD_WEIGHTS");
     if (!e || !*e) return RAD_OK;
     int w[R4D_MAX_RANKS] = { 0 };
@@ -1424,24 +1449,38 @@ extern "C" int r4d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
     r4d_ar_ti8_dims(&group, &group_bytes);
     if (group <= 0) return RAD_E_DEVICE;
     const long long floor_b = r4d_pgeti_or(a->p, a->n_p, "min_bytes", R4D_AR_WHT6_MIN_BYTES);
-    if ((long long)c.numel * c.in->esize < floor_b || c.numel % ((long)group * c.in->world))
+    /* R4D_AR4_TI8_WEIGHTS (local, 2026-11-13; r4d_ar_twoshot_Nrank_ti8.hip): whole groups split by
+     * weight, so a weighted message only needs whole groups, at least one a rank. Unweighted keeps
+     * the even split's rule, numel tiling 32 x 4. */
+    const int* weights =
+        c.in->ti8_weighted && c.numel >= c.in->weights_min ? c.in->ti8_w : nullptr;
+    const long n_groups = c.numel / group;
+    if ((long long)c.numel * c.in->esize < floor_b ||
+        (weights ? (c.numel % group || n_groups < c.in->world) : c.numel % ((long)group * c.in->world)))
         return r4d_rad_ar_oneshot_4rank_exact(a, s);
-    /* The slot holds two wire images of one shard, each 16-byte aligned. */
-    const long wire = ((c.numel / c.in->world / group) * group_bytes + 15) / 16 * 16;
+    /* The slot holds two wire images of the longest shard, each 16-byte aligned. */
+    long goff[R4D_MAX_RANKS + 1];
+    const long sg = r4d_ar_shard_table(n_groups, c.in->world, weights, goff);
+    long wire = (sg * group_bytes + 15) / 16 * 16;
+    if (weights && 2 * wire > c.in->slot_bytes) {   /* a split the slot was not sized for: even */
+        weights = nullptr;
+        if (c.numel % ((long)group * c.in->world)) return r4d_rad_ar_oneshot_4rank_exact(a, s);
+        wire = ((n_groups / c.in->world) * group_bytes + 15) / 16 * 16;
+    }
     if (2 * wire > c.in->slot_bytes) return RAD_E_SCRATCH;
     if (c.nthreads % 32) return RAD_E_INVAL;
 
     const ArInst* in = c.in;
     /* Released after the second handshake, as in the exact two-shot. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
-    traffic_twoshot(c.in, c.numel, nullptr, kTrLossy, 38, 32 * c.in->esize);
+    traffic_twoshot(c.in, c.numel, weights, kTrLossy, 38, 32 * c.in->esize);
     R4D_TRY("ar_twoshot_4rank_ti8",
         r4d_ar_twoshot_4rank_ti8(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                  in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                  in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
                                  c.inp, c.out, c.numel, in->dtype, in->rank,
                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                 c.pub, early, early ? in->gate_ctr : 0L));
+                                 c.pub, early, early ? in->gate_ctr : 0L, weights));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
