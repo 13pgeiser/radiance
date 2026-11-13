@@ -67,6 +67,9 @@ struct KernelRow {
     /* rad_kernel_chain said 2: its chained forms' acquire covers their scalar loads too, so their
      * packets need no acquire from the packet processor. */
     bool                 chain_fenced = false;
+    /* rad_kernel_fetches_rows: a row-gathering kernel reads the container's rows itself (its own
+     * row cache), so the page cache is not asked to prefetch them. False when unsaid. */
+    bool                 fetches_rows = false;
 };
 
 /* A kernel bound to one geometry, one domain and one variant, with init() already run. */
@@ -220,6 +223,9 @@ struct WeightInfo {
     void*          ptr = nullptr;
     void*          host_ptr = nullptr;
     uint64_t       file_offset = 0;
+    /* Each selected plane's offset in the container (file_offset is plane_offset[0]), for a
+     * file-tier weight the loader relayouts on every read (weight_file_relaid). */
+    uint64_t       file_plane_offset[RAD_ENC_MAX_PLANES] = {0};
 
     /* First and last op index that read the weight. Prefetch runs off these, so layer offload is
      * scheduling rather than prediction (spec §5). */
@@ -249,6 +255,7 @@ inline bool weight_file_direct(const WeightInfo& w, int world_size) {
     return w.identity && !w.widen && !w.narrow &&
            (w.decl.shard == RAD_SHARD_NONE || world_size <= 1);
 }
+
 
 struct BufferInfo {
     std::string name;
@@ -552,6 +559,28 @@ public:
 
 };
 
+/* The kernel whose layout hook settled `w`'s stored form, or null when it is stored as is or
+ * widened. */
+inline const RadKernelInfo* weight_layout_kernel(const Program& prog, const WeightInfo& w) {
+    if (w.identity || w.widen || w.lay_op < 0 || (size_t)w.lay_op >= prog.ops.size()) return nullptr;
+    const OpInfo& op = prog.ops[(size_t)w.lay_op];
+    if (w.lay_band < 0 || (size_t)w.lay_band >= op.bands.size() || w.lay_dom < 0 ||
+        w.lay_dom >= RAD_N_DOMAINS)
+        return nullptr;
+    const KernelRow* row = op.bands[(size_t)w.lay_band].dom[w.lay_dom].row;
+    return row ? row->info : nullptr;
+}
+
+/* Whether the file tier can serve `w` by relayouting it on every read, as the loader does once
+ * for a resident weight: whole planes (no shard at a world above one, so each plane is one range
+ * of the container), not widened, and a kernel that relayouts. */
+inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int world_size) {
+    if (w.identity || w.widen) return false;
+    if (w.decl.shard != RAD_SHARD_NONE && world_size > 1) return false;
+    const RadKernelInfo* ki = weight_layout_kernel(prog, w);
+    return ki && ki->relayout;
+}
+
 /* ================================================================== requests */
 
 enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled };
@@ -830,6 +859,15 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
+    /* --mapped-rewarm: re-touch the container's pages an earlier run left resident after the
+     * mapped load, through the page cache (RadFile::rewarm); a no-op on the file tier. */
+    bool  mapped_rewarm = false;
+    /* --row-prefetch: read a host gather's table rows on the mapped tier ahead of or beside its
+     * kernel (runtime/rowprefetch.h); CtxDesc::row_prefetch. */
+    bool  row_prefetch = true;
+    /* --debug-tape-dump: list each draft pass kind's first recording's dispatches on stderr
+     * (TAPEDUMP lines); CtxDesc::tape_dump. */
+    bool  debug_tape_dump = false;
     /* Smallest all-reduce message, in KiB, that the lossy wire compresses; smaller ones are sent
      * exact. Compression pays only when the transfer is bandwidth-bound: a decode step's handful
      * of residual rows costs more to rotate than it saves, while a prefill chunk is far larger.
@@ -854,6 +892,11 @@ struct Config {
      * steps for as long as a chunk step took) except under --deterministic, in KL mode and for a
      * generator; the Config default 0 is what a Scheduler built directly (tests) gets. */
     bool    prefill_interleave_set = false;
+    /* --long-prefill-token-threshold: cap a long prefill's chunk at N tokens while other
+     * requests exist. The effective cap is max(N, token budget / eligible requests), so a lone
+     * prefill still gets the whole budget. 0 (default) is off; this is the vLLM-style throttle
+     * that stops one long prompt from taking every token in a mixed step. */
+    int64_t long_prefill_token_threshold = 0;
     int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
     /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
@@ -866,6 +909,10 @@ struct Config {
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
+    /* --prefill-room-gate: a fresh prefill starts only when its whole prompt plus one decode
+     * position, beside every runner's remaining prompt and next-token headroom, fits the pool.
+     * Off admits the first chunk alone (the old behaviour); on is the default. */
+    bool  prefill_room_gate = true;
     int64_t preempt_wait_ms = 5000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */

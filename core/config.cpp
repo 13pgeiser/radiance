@@ -80,6 +80,7 @@ static const Flag g_flags[] = {
     { "--mixed-step-target-ms", "N",    "soft duration target in milliseconds for a mixed prefill/decode\n"
                                         "step. The scheduler learns an aggregate prefill cap from\n"
                                         "completed mixed steps; 0 (default) is off" },
+    { "--long-prefill-token-threshold", "N", "cap a long prefill's chunk at N tokens when other\n"
     { "--prefill-room-gate",  "MODE",   "on: a fresh prefill starts only when its whole prompt plus one\n"
                                         "decode position fits beside every runner; off (the default)\n"
                                         "admits a prompt when its first chunk fits" },
@@ -715,6 +716,7 @@ int config_parse(int argc, char** argv, Config* c) {
             else if (!std::strcmp(v, "off"))  c->busy_prefill_chunk = 0;
             else if (!parse_int(a.c_str(), v, 1, INT64_MAX, &c->busy_prefill_chunk)) return RAD_E_INVAL;
         }
+        else if (S("--long-prefill-token-threshold")) { if (!num(0, INT64_MAX, &c->long_prefill_token_threshold)) return RAD_E_INVAL; }
         else if (S("--prefill-interleave"))    {
             if (!(v = need(i))) return RAD_E_INVAL;
             c->prefill_interleave_set = true;
@@ -1762,6 +1764,11 @@ const ShowRow kShow[] = {
     { "--prefill-room-gate", [](const Config& c) {
           return c.prefill_room_gate ? std::string("on") : std::string("off"); } },
     { "--preempt-wait-ms",    [](const Config& c) { return num(c.preempt_wait_ms); } },
+    { "--long-prefill-token-threshold", [](const Config& c) {
+          return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)
+                                                    : std::string("0 (off)"); } },
+    { "--prefill-room-gate", [](const Config& c) {
+          return c.prefill_room_gate ? std::string("on") : std::string("off"); } },
     { "--max-num-seqs",       [](const Config& c) { return num(c.max_seqs); } },
     { "--max-model-len",      [](const Config& c) {
           return c.max_ctx ? num(c.max_ctx) : std::string("0 (the model's training context)"); } },

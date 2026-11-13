@@ -21,6 +21,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -76,6 +77,16 @@ public:
      * cold, from the drive. An address outside the container is ignored (a copy in RAM, or a
      * table read from its own file). Returns the bytes now kept. */
     int64_t keep_cached(const void* p, int64_t n);
+
+    /* What an earlier process left cached of the blob comes back: snapshot_resident(), called
+     * right after open() and before anything allocates, records the blob's pages resident in the
+     * page cache (mincore, as page runs), because the load's own pinned pools can push the kernel
+     * into direct reclaim that takes them; rewarm() asks the kernel (MADV_WILLNEED) for the
+     * recorded pages inside `ranges` -- the mapped tier, whose host gathers otherwise start cold
+     * after every restart -- up to `max_bytes`, and drops the record. Bytes asked for; 0 with no
+     * record. Advisory. The engine takes the snapshot unless --mapped-rewarm off. */
+    void    snapshot_resident();
+    int64_t rewarm(const std::vector<std::pair<int64_t, int64_t>>& ranges, int64_t max_bytes);
 
     /* Drop one range of the blob behind a single forward cursor. A buffered front-to-back read of
      * a container larger than RAM otherwise builds reclaim pressure that slows the read itself.
@@ -173,6 +184,7 @@ private:
     VocabSection                                  vocab_, aux_vocab_;
     std::vector<ExpertGroup>                      groups_;
     std::unordered_map<std::string_view, int64_t> by_name_;
+    std::vector<std::pair<int64_t, int64_t>>      resident_;   /* page runs cached at the snapshot */
 };
 
 /* The blob range [*off, *off + *len) a pointer covers, when it lies wholly inside the container
@@ -212,8 +224,17 @@ public:
     RadWriter& operator=(const RadWriter&) = delete;
 
     int  begin(const char* path);
+    /* Resume a killed write: open the target and its spill without truncating, so planes the
+     * journal marked complete stay where they are. abort() keeps both files. */
+    int  begin_resume(const char* path);
+    /* After seal(): record that a weight's planes are already at their offsets, for finish()'s
+     * completeness check. A resumed large weight skipped by the journal is named this way. */
+    int  mark_weight_done(int64_t idx);
+    /* Keep the target and its spill: a deliberate checkpoint, for a resume test or a pause. */
+    void abort_keep();
     void abort();                       /* discard, unlink both the target and the spill -- or, in
-                                         * append mode, cut the file back to its old length */
+                                         * append mode, cut the file back to its old length, or in
+                                         * resume mode leave both for the next attempt */
 
     void set_arch(std::string_view s)       { arch_ = s; }
     void set_model_name(std::string_view s) { model_ = s; }
@@ -308,7 +329,8 @@ private:
      * rebase them. */
     int  finish_append();
     int  check_complete() const;
-    bool     append_ = false;
+    bool        append_ = false;
+    bool        resume_ = false;    /* begin_resume: abort keeps the file and its spill */
     int64_t  old_size_ = 0, append_base_ = 0;
     uint64_t old_data_off_ = 0;
     RadFileHeader old_hdr_{};
