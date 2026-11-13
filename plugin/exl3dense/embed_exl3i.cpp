@@ -148,8 +148,10 @@ int embed_exl3i_args(const RadArgs* a, EmbedExl3iCall* o) {
     return RAD_OK;
 }
 
-/* The host row: per token and 128 columns, the 64 tiles of the block decoded by the oracle (exl3i_decode_tile), the
- * fold in embed_exl3i.h's order, the butterfly, the scales. Slow on purpose (a reference). */
+/* The host row: per token and 128 columns, exl3i_decode_rows' own operations on the token's block restricted to these
+ * columns (the k rotation is per 128 columns, so they need nothing else): the 64 tiles decoded by exl3i_decode_tile,
+ * exl3_had128 and x suh on each of the 128 rows, exl3_had128 on each column, the token's element x svh, RNE bf16. Slow on
+ * purpose (a reference); no allocation (a fixed scratch). */
 int embed_exl3i_host_launch(const RadArgs* a, RadStream s) {
     (void)s;
     EmbedExl3iCall c;
@@ -159,9 +161,9 @@ int embed_exl3i_host_launch(const RadArgs* a, RadStream s) {
     const int W = c.m / 2;
     int tr[256], tcol[256];
     for (int p = 0; p < 256; ++p) exl3_pos_to_tile(p, &tr[p], &tcol[p]);
-    static thread_local float what[128][128];   /* [block row r][column c] of the current 128 columns */
+    static thread_local float blk[128][128];   /* [block row r][column] of the current 128 columns */
     uint16_t val[256];
-    float v[128];
+    float col[128];
     for (int64_t mi = 0; mi < c.M; ++mi) {
         uint16_t* xr = c.x + mi * c.x_pitch;
         const int64_t id = c.tokens[mi];
@@ -177,23 +179,17 @@ int embed_exl3i_host_launch(const RadArgs* a, RadStream s) {
                 for (int t = 0; t < 8; ++t) {
                     const uint32_t* w = c.record + (b * 8 + st) * c.row_words + (g / 16 + t) * W;
                     exl3i_decode_tile(w, c.m, c.cb, val, nullptr);
-                    for (int p = 0; p < 256; ++p) what[st * 16 + tcol[p]][t * 16 + tr[p]] = half_f(val[p]);
+                    for (int p = 0; p < 256; ++p) blk[st * 16 + tcol[p]][t * 16 + tr[p]] = half_f(val[p]);
                 }
-            for (int col = 0; col < 128; ++col) {
-                float h0 = 0.f, h1 = 0.f;
-                for (int r = 0; r < 64; ++r) h0 = (__builtin_popcount((unsigned)(j & r)) & 1) ? h0 - what[r][col] : h0 + what[r][col];
-                for (int r = 64; r < 128; ++r) h1 = (__builtin_popcount((unsigned)(j & r)) & 1) ? h1 - what[r][col] : h1 + what[r][col];
-                v[col] = h0 + h1;
+            for (int r = 0; r < 128; ++r) {
+                exl3_had128(blk[r], 128);
+                for (int k = 0; k < 128; ++k) blk[r][k] *= half_f(c.suh[g + k]);
             }
-            for (int h = 1; h < 128; h <<= 1)
-                for (int i = 0; i < 128; i += h << 1)
-                    for (int k = i; k < i + h; ++k) {
-                        const float p = v[k], q = v[k + h];
-                        v[k] = p + q;
-                        v[k + h] = p - q;
-                    }
-            for (int col = 0; col < 128; ++col)
-                xr[g + col] = f32bf16(((v[col] * 0.0078125f) * half_f(c.suh[g + col])) * sv);
+            for (int k = 0; k < 128; ++k) {
+                for (int r = 0; r < 128; ++r) col[r] = blk[r][k];
+                exl3_had128(col, 128);
+                xr[g + k] = f32bf16(col[j] * sv);
+            }
         }
     }
     return RAD_OK;

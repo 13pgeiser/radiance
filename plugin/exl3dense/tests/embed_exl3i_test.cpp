@@ -1,11 +1,9 @@
 /* embed_exl3i_test.cpp -- the host check for embed_exl3i (embed_exl3i.h).
  *
  * Random exl3i tables (every codebook; integer, fractional and sub-1 rates; natural and R16 row order), every token
- * gathered by the host row and compared with the oracle: exl3i_decode_rows of the whole table, then one RNE bf16. The
- * two orders differ only in f32 rounding (the oracle rotates each row and normalises by a rounded 1/sqrt(128); the op
- * folds the block first and scales by 2^-7): at most 1 element in 500 differs, and none by more than 1 bf16 ulp or
- * 1e-5 of its row's RMS (an element near zero after the folds' cancellation can be several ulps of itself off).
- * Then the layout hook against the encodings, and the malformed calls the reader must refuse.
+ * gathered by the host row and compared with the oracle: exl3i_decode_rows of the whole table, then one RNE bf16. They
+ * must agree in every bit (the op's contract is the oracle's row). Then the layout hook against the encodings, and the
+ * malformed calls the reader must refuse.
  */
 #include "embed_exl3i.h"
 #include "exl3i_encoding.h"
@@ -146,7 +144,7 @@ void one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
                 m, exl3i_codebook_name(cb), r16, (long long)off, (long long)(nv * ne), (long long)worse, rel);
     std::snprintf(what, sizeof what, "m=%d cb=%s r16=%d: %lld off, %lld > 1 ulp up to %.2e RMS", m, exl3i_codebook_name(cb),
                   r16, (long long)off, (long long)worse, rel);
-    check(off * 500 <= nv * ne && rel <= 1e-5, what);
+    check(off == 0, what);
     check(zeros, "an id outside [0, n_vocab) writes a zero row");
 }
 
