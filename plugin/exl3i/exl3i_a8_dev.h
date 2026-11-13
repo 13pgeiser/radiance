@@ -60,7 +60,8 @@ int exl3i_a8_actq(const Exl3iA8Args* a, void* stream);
 int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream);
 int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream);
 /* FUSE (mul1i8): wdec8 + gemm of the chunk as one launch, the GEMM's blocks decoding their weight tiles first
- * (exl3i_a8_prep.hip). RAD_E_UNSUPPORTED: not applicable (another codebook, EXL3I_A8_FUSE=0) -- run the two passes. */
+ * (exl3i_a8_prep.hip). Opt-in (EXL3I_A8_FUSE=1: it hangs built with ROCm 7.14 / clang 23, exl3i_a8_prep.hip).
+ * RAD_E_UNSUPPORTED: not asked for or not applicable (another codebook) -- run the two passes. */
 int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream);
 
 /* The A4 path's: actq4 the rows into aq / sa / ra (group 64 or 128), wdec4 chunk [c0, c0 + nc) into the int4 plane
