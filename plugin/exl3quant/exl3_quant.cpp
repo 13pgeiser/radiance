@@ -22,6 +22,8 @@
  *   blk.<L>.ssm_qkv.weight    ->  linear_attn.in_proj_qkv
  *   blk.<L>.ssm_z.weight      ->  linear_attn.in_proj_z
  *   blk.<L>.ssm_out.weight    ->  linear_attn.out_proj
+ *   blk.<L>.ssm_ab.weight     ->  linear_attn.in_proj_ab      (a | b | padding to 128 rows, as one trellis: the
+ *                                                              quantizer's fused key; qwen35_exl3 maps it, #178-02)
  *   output.weight             ->  lm_head                     (top-level; the embed fallback is plain)
  *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
  *   architecture serves ssm_qkv exl3 beside plain a/b (the GDN ops' optional gate/beta operands).
@@ -119,6 +121,7 @@ static const DenseRule kDense[] = {
     { "ssm_inz", { "linear_attn.in_proj_qkv", nullptr }, false },   /* legacy: qkv only, the rest plain */
     { "ssm_z", { "linear_attn.in_proj_z", nullptr }, false },
     { "ssm_out", { "linear_attn.out_proj", nullptr }, false },
+    { "ssm_ab", { "linear_attn.in_proj_ab", nullptr }, false },   /* a | b | padding, one trellis (#178-02) */
 };
 
 bool parse_name(const char* s, Name* out) {
