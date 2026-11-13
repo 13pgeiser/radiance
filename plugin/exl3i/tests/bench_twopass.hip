@@ -1,6 +1,6 @@
 // bench_twopass.hip -- the two-pass prefill's timing driver at the board's trunk shapes (Qwen3.8-27B): the exl3i op
 // through its plugin ABI, f16 row against A8 row against A4 row, and the A8 / A4 paths' three passes alone. Usage:
-//   bench_twopass EXL3I.so [--rate 4] [--codebook mul1i8] [--reps 20] [--shapes gate_up,down,...]
+//   bench_twopass EXL3I.so [--rate 4] [--codebook mul1i8] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a4,a4g128,a4x,phases4] [--csv FILE]
 // Modes (each a row of the output):
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
@@ -15,7 +15,9 @@
 // code), a and y bf16 (the graph's). The A4 rows need --codebook mul1i4; the A8 and f16 rows take either.
 // The decode a build carries (exl3i_rate.hip.h's EXL3I_I8_CLOSED / EXL3I_BENCH_IQRH / EXL3I_ABLATE_DECODE, set for the
 // plugin and this binary alike) is printed in the header; the #100 comparison (w29) builds one tree per decode.
-// Each timing is the median of --reps launches (events around each, after 3 warm-ups), with the minimum. The summary at
+// Each row also prints an FNV-1a digest of y after its last launch (codes and inputs are seeded: two builds whose outputs
+// agree bit for bit print the same digest). Each timing is the median of --reps launches (events around each, after 3
+// warm-ups), with the minimum. The summary at
 // M 2048 sums a decoder layer: GDN (gdn_qkv, gdn_z, ssm_out, gate_up, down; the a/b projections are bf16 gemm_nt, not
 // here) and attention (attn_qg, attn_k, attn_v, attn_o, gate_up, down), and the 48 : 16 mean -- compare with the
 // board's gemm_us only after calibrating on a known entry (FP8 3712 us, EXL3-V2 ~8050). Default sweep:
@@ -43,6 +45,7 @@ static const Shape SHAPES[] = {
     { "gate_up", 34816, 5120, true }, { "down", 5120, 17408, false }, { "gdn_qkv", 10240, 5120, false },
     { "gdn_z", 6144, 5120, false }, { "attn_qg", 12288, 5120, false }, { "attn_k", 1024, 5120, false },
     { "attn_v", 1024, 5120, false }, { "attn_o", 5120, 6144, false }, { "ssm_out", 5120, 6144, false },
+    { "head", 248320, 5120, false },   // the LM head (row order aside); only when --shapes names it
 };
 
 static uint64_t RNG = 0x9E3779B97F4A7C15ull;
@@ -191,12 +194,12 @@ int main(int argc, char** argv) {
     std::printf("decode build: EXL3I_I8_CLOSED %d, EXL3I_BENCH_IQRH %d, EXL3I_ABLATE_DECODE %d\n", EXL3I_I8_CLOSED,
                 EXL3I_BENCH_IQRH, EXL3I_ABLATE_DECODE);
     FILE* csv = csvp.empty() ? nullptr : std::fopen(csvp.c_str(), "w");
-    if (csv) std::fprintf(csv, "shape,N,K,M,mode,us_median,us_min,tflops,rc\n");
+    if (csv) std::fprintf(csv, "shape,N,K,M,mode,us_median,us_min,tflops,rc,y_fnv\n");
     std::printf("%-8s %6s %6s %5s  %-7s %10s %10s %7s\n", "shape", "N", "K", "M", "mode", "us_med", "us_min", "TFLOP/s");
     const int Mmax = *std::max_element(Ms.begin(), Ms.end());
     std::map<std::string, std::map<int, std::map<std::string, double>>> T;   // shape -> M -> mode -> us
     for (const Shape& s : SHAPES) {
-        if (!has(shapes, s.name)) continue;
+        if (!has(shapes, s.name) || (shapes.empty() && !std::strcmp(s.name, "head"))) continue;
         DevW d = store(s, m);
         void *x, *y;
         HIPCHECK(hipMalloc(&x, (size_t)Mmax * s.K * 2));
@@ -212,9 +215,16 @@ int main(int argc, char** argv) {
             const double flop = 2.0 * M * s.N * s.K;
             auto report = [&](const char* mode, const Stat& st) {
                 const double tf = flop / (st.med * 1e-6) / 1e12;
-                std::printf("%-8s %6d %6d %5d  %-7s %10.1f %10.1f %7.1f%s\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf,
-                            st.rc ? "  (launch failed)" : "");
-                if (csv) std::fprintf(csv, "%s,%d,%d,%d,%s,%.2f,%.2f,%.2f,%d\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf, st.rc);
+                // y's bytes after the last launch (FNV-1a 64): the same inputs give the same digest on every build whose
+                // output bits agree (a kernel change that keeps the bits keeps it)
+                std::vector<uint8_t> yb((size_t)M * s.N * 2);
+                HIPCHECK(hipMemcpy(yb.data(), y, yb.size(), hipMemcpyDeviceToHost));
+                uint64_t fh = 0xcbf29ce484222325ull;
+                for (uint8_t c : yb) fh = (fh ^ c) * 0x100000001b3ull;
+                std::printf("%-8s %6d %6d %5d  %-7s %10.1f %10.1f %7.1f  y %016llx%s\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf,
+                            (unsigned long long)fh, st.rc ? "  (launch failed)" : "");
+                if (csv) std::fprintf(csv, "%s,%d,%d,%d,%s,%.2f,%.2f,%.2f,%d,%016llx\n", s.name, s.N, s.K, M, mode, st.med, st.min, tf, st.rc,
+                                      (unsigned long long)fh);
                 T[s.name][M][mode] = st.med;
             };
             auto op = [&](const RadKernelInfo* row, const char* act) {
