@@ -1232,6 +1232,26 @@ static void test_aq(void) {
         bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
         free(x); free(out); free(gain); free(hb); free(gu); for (i = 0; i < 3; ++i) free(sv[i]);
     }
+    {   /* layout: a suh plane through exl3i_actq's hook is stored as exl3i_dense stores it; g (operand 7) as it is */
+        const int64_t N = 1024, K = 5120;
+        RadEncoding e;
+        RadParam pd[6], pq[3] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3) };
+        RadTensor pl;
+        RadLayout L0, L1;
+        int sel, i;
+        exl3i_encoding_make(64, EXL3I_CB_MUL1I8, 0, N, K, &e);
+        memcpy(pd, params(2048, N, K, "4", "mul1i8", "a8g128"), sizeof pd);
+        sel = -1;
+        for (i = 0; i < (int)e.n_planes; ++i) if (!strcmp(e.plane[i].role, "suh")) sel = i;
+        memset(&pl, 0, sizeof pl);
+        pl.dtype = RAD_F16; pl.rank = 2; pl.shape[0] = 1; pl.shape[1] = K; pl.stride[0] = K; pl.stride[1] = 1;
+        bad += ra->layout(pd, 6, EXL3I_OPD_SUH, &e, &sel, &pl, 1, &L0) != RAD_OK;
+        bad += rq->layout(pq, 3, EXL3I_AQ_S0 + 2, &e, &sel, &pl, 1, &L1) != RAD_OK;
+        bad += strcmp(L0.tag, L1.tag) != 0 || L0.dtype != L1.dtype || L0.bytes != L1.bytes || L0.align != L1.align; ++n;
+        bad += rq->layout(pq, 3, EXL3I_AQ_G, &e, &sel, &pl, 1, &L1) != RAD_E_UNSUPPORTED; ++n;
+        pq[1] = (RadParam)RAD_INT("K", 4096);   /* a K not the weight's */
+        bad += rq->layout(pq, 3, EXL3I_AQ_S0, &e, &sel, &pl, 1, &L1) == RAD_OK; ++n;
+    }
     check(bad == 0, "L: AQ dispatch and exl3i_actq");
     printf("L AQ: %d cases, %d wrong (the A8 path on the producer's planes, no own actq; the refusals; exl3i_actq's rows)\n", n, bad);
 }

@@ -522,6 +522,60 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     return exl3i_aq_actq(&q, s);
 }
 
+/* exl3i_actq's weights: s0 .. s3 are exl3i weights' suh / suh.1 planes, which exl3i_dense stores as "exl3i.f16.vec" (a
+ * copy, 256-B aligned: exl3i_nt_layout); a weight is stored once, so this row asks for the same form. The rmsnorm gain g
+ * is read as it is (libr4d's rmsnorm row reads it so too). */
+static int aq_check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
+                    const RadTensor* planes, int n_planes) {
+    int64_t M, K, er, ec;
+    int planes_n, pre, em, ecb, stacked, o16;
+    if (operand < EXL3I_AQ_S0 || operand >= EXL3I_AQ_S0 + EXL3I_AQ_MAX_PLANES) return RAD_E_UNSUPPORTED;
+    if (exl3i_aq_parse(p, n_p, &M, &K, &planes_n, &pre) != RAD_OK) return RAD_E_SHAPE;
+    if (exl3i_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
+    if (ec != K) return RAD_E_SHAPE;
+    if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
+    if (strcmp(enc->plane[sel[0]].role, "suh") != 0 && strcmp(enc->plane[sel[0]].role, "suh.1") != 0) return RAD_E_SHAPE;
+    if (planes[0].rank != 2 || planes[0].dtype != RAD_F16) return RAD_E_DTYPE;
+    if (planes[0].shape[0] * planes[0].shape[1] != K) return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+int exl3i_aq_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                    const RadTensor* planes, int n_planes, RadLayout* out) {
+    const int rc = aq_check(operand, p, n_p, enc, sel, planes, n_planes);
+    if (rc != RAD_OK) return rc;
+    if (!out) return RAD_E_INVAL;
+    memset(out, 0, sizeof *out);
+    out->rank = 2;
+    out->shape[0] = planes[0].shape[0];
+    out->shape[1] = planes[0].shape[1];
+    out->align = 256;
+    out->tag = "exl3i.f16.vec";
+    out->dtype = RAD_F16;
+    out->bytes = planes[0].shape[0] * planes[0].shape[1] * 2;
+    return RAD_OK;
+}
+
+int exl3i_aq_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                      const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes) {
+    const int rc = aq_check(operand, p, n_p, enc, sel, planes, n_planes);
+    if (rc != RAD_OK) return rc;
+    const int64_t b = planes[0].shape[0] * planes[0].shape[1] * 2;
+    if (!dst || !planes[0].data || dst_bytes < b) return RAD_E_INVAL;
+    memcpy(dst, planes[0].data, (size_t)b);
+    return RAD_OK;
+}
+
+int exl3i_aq_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                        const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes) {
+    const int rc = aq_check(operand, p, n_p, enc, sel, planes, n_planes);
+    if (rc != RAD_OK) return rc;
+    const int64_t b = planes[0].shape[0] * planes[0].shape[1] * 2;
+    if (!src || !planes[0].data || src_bytes < b) return RAD_E_INVAL;
+    memcpy(planes[0].data, src, (size_t)b);
+    return RAD_OK;
+}
+
 /* the actq op's operands as a tool synthesises them: x [M, K] f16, s_i [K], out u8 [M, row bytes] */
 int exl3i_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     int64_t M, K;

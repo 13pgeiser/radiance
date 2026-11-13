@@ -150,6 +150,7 @@ static const RadKernelInfo k_rows[] = {
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_aq, .n_constraints = N_AQ,
         .launch = aq_launch, .opd_shape = exl3i_aq_shape,
+        .layout = exl3i_aq_layout, .relayout = exl3i_aq_relayout, .unrelayout = exl3i_aq_unrelayout,
     },
 };
 
