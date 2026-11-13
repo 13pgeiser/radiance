@@ -25,6 +25,12 @@ enum { EXL3I_DT_TILES = RAD_DT_PLUGIN_BASE + 0, EXL3I_DT_TILES_R16 = RAD_DT_PLUG
 int     exl3i_nt_launch(const RadArgs* a, RadStream s);
 int     exl3i_aq_launch(const RadArgs* a, RadStream s);                    /* exl3i_actq (AQ) */
 int     exl3i_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     exl3i_aq_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                        const RadTensor* planes, int n_planes, RadLayout* out);
+int     exl3i_aq_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                          const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes);
+int     exl3i_aq_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
+                            const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
 int64_t exl3i_nt_scratch(const RadArgs* a);
 int     exl3i_nt_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                         const RadTensor* planes, int n_planes, RadLayout* out);
