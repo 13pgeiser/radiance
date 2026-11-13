@@ -442,10 +442,15 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
 }
 
 // wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8); RAD_E_UNSUPPORTED when it does not apply (another
-// codebook, no counter block, K > 8192 at M <= 512, EXL3I_A8_FUSE=0): the caller runs the two passes.
+// codebook, no counter block, K > 8192 at M <= 512) or is not asked for: the caller runs the two passes.
+// OPT-IN (EXL3I_A8_FUSE=1) since 11-13: built with box2's ROCm 7.14 / AMD clang 23 the kernel hangs the R9700 on its
+// first launch at any rate (whole-model K4.125 A8 prefill; test_twopass; bench_aq2 at gate_up's / qkv's shapes): every
+// resident block decodes its strip and two of a block's eight waves never pass the fence after it (a release fence
+// alone does the same), so the barrier, and the tile's counters, never complete. Built with dad1's ROCm core-10.1 /
+// clang 24 it passes every test on the 9070 XT. Until that is understood a GPU hang outweighs its x0.94-0.97 at M 2048.
 extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   const char* e = getenv("EXL3I_A8_FUSE");
-  if ((e && atoi(e) == 0) || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
+  if (!e || atoi(e) == 0 || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
