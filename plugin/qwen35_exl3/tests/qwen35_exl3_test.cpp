@@ -12,15 +12,20 @@
 /* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
  * a/b as plain bf16 [48, 5120] and everything else as the fakes do. */
-/* A mixed container (test_exl3i): these weights answer exl3i encodings, every other the fakes' exl3 one. */
+/* A mixed container (test_exl3i): these weights answer exl3i encodings, every other the fakes' exl3 one. The GDN's fused
+ * a | b (ssm_ab) is absent unless listed (a container of plain a / b, as every one before #178-02). */
 struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
     for (int i = 0; source && i < N_V3; ++i)
-        if (!std::strcmp(source, V3_WEIGHTS[i].name))
+        if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
+            if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
+            if (rank) *rank = 2;
             return exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked, V3_WEIGHTS[i].rows,
                                        V3_WEIGHTS[i].cols, out);
+        }
+    if (source && std::strstr(source, ".ssm_ab.")) return RAD_E_NOTFOUND;
     if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
         *out = rad_enc_plain(RAD_BF16);
         if (shape) { shape[0] = 48; shape[1] = 5120; }
@@ -465,6 +470,185 @@ void test_aq() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+/* The GDN's a | b as one trellis weight (#178-02): ssm_ab exl3i K4 mul1i8 [128, 5120] in layers 0 and 2 (layer 1 keeps its
+ * plain a / b), every trunk weight a8g128. A fused layer declares one exl3i_dense of N 128 and no a / b gemm_nt, the
+ * GDN norm's site serves three planes (qkv 0, z 1, ab 2) and writes no h, and the GDN ops read a and b as 48-column
+ * views of gdn_ab at prefill (16 and 1024 rows) and decode; layer 1 is as before. Refused: ssm_ab at another act mode
+ * than qkv / z, a wrong shape, tensor parallelism 2. */
+void test_ab() {
+    printf("[TEST] Checking the fused GDN a | b (ssm_ab)...\n");
+    static std::vector<V3Weight> v3;
+    static std::vector<std::string> names, keys_s;
+    static std::vector<const char*> keys, vals;
+    v3.clear(); names.clear(); keys_s.clear(); keys.clear(); vals.clear();
+    names.reserve(64);
+    struct Sh { const char* fmt; int64_t rows, cols; int stacked; };
+    const Sh gdn[] = { { "blk.%d.ssm_qkv.weight", 10240, 5120, 0 }, { "blk.%d.ssm_z.weight", 6144, 5120, 0 },
+                       { "blk.%d.ssm_out.weight", 5120, 6144, 0 } };
+    const Sh ab = { "blk.%d.ssm_ab.weight", 128, 5120, 0 };
+    const Sh att[] = { { "blk.%d.attn_qg.weight", 12288, 5120, 0 }, { "blk.%d.attn_k.weight", 1024, 5120, 0 },
+                       { "blk.%d.attn_v.weight", 1024, 5120, 0 }, { "blk.%d.attn_output.weight", 5120, 6144, 0 } };
+    const Sh mlp[] = { { "blk.%d.ffn_gate_up.weight", 34816, 5120, 1 }, { "blk.%d.ffn_down.weight", 5120, 17408, 0 } };
+    std::vector<std::pair<const Sh*, int>> all;
+    for (int l = 0; l < 4; ++l) {
+        if (l == 3) for (const Sh& x : att) all.push_back({ &x, l });
+        else for (const Sh& x : gdn) all.push_back({ &x, l });
+        if (l == 0 || l == 2) all.push_back({ &ab, l });
+        for (const Sh& x : mlp) all.push_back({ &x, l });
+    }
+    for (auto& e : all) {
+        char nm[96];
+        std::snprintf(nm, sizeof nm, e.first->fmt, e.second);
+        names.push_back(nm);
+        keys_s.push_back(std::string("exl3.act.") + nm);
+    }
+    for (size_t i = 0; i < all.size(); ++i) {
+        const Sh& x = *all[i].first;
+        v3.push_back({ names[i].c_str(), 64, EXL3I_CB_MUL1I8, x.stacked, x.rows, x.cols });
+        keys.push_back(keys_s[i].c_str());
+        vals.push_back("a8g128");
+    }
+    V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+    RadModelMeta m = make_qwen35_meta(4);
+    m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+    RadEncoding enc4{};
+    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
+    RadBuilder b{};
+    b.encs.push_back({"", enc4});
+    assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+
+    auto pint = [](const RecOp& op, const char* k, long long dflt) {
+        for (const auto& p : op.p) if (p.key == k) return (long long)p.ival;
+        return dflt;
+    };
+    auto buf = [&](const char* n) {
+        for (size_t i = 0; i < b.bufs.size(); ++i) if (b.bufs[i].name == n) return (rad_buf)(i + 1);
+        return (rad_buf)0;
+    };
+    const rad_buf gab = buf("gdn_ab"), ga = buf("gdn_a"), gb = buf("gdn_b"), h = buf("h");
+    assert(gab && ga && gb && h);
+    assert(b.bufs[gab - 1].d.shape[0] == 4096 && b.bufs[gab - 1].d.shape[1] == 128);
+    /* the weights: ssm_ab in layers 0 and 2, plain a / b in layer 1 only */
+    int n_abw = 0, n_aw = 0;
+    for (const auto& w : b.weights) {
+        if (w.name.find(".ssm_ab.weight.record") != std::string::npos) {
+            ++n_abw;
+            assert(w.d.shape[0] == 128 / 16 && w.d.shape[1] == exl3i_row_words(5120, 64));
+        }
+        if (w.name == "blk.1.ssm_a.weight" || w.name == "blk.1.ssm_b.weight") ++n_aw;
+        assert(w.name != "blk.0.ssm_a.weight" && w.name != "blk.2.ssm_b.weight");
+    }
+    assert(n_abw == 2 && n_aw == 2);
+    /* the ops: one exl3i_dense of N 128 a fused layer, on plane 2 of 3; qkv / z on 0 / 1 of 3 there, of 2 in layer 1 */
+    int n_ab = 0, n_gemm_ab = 0, n_site3 = 0;
+    for (const auto& op : b.ops) {
+        if (op.op == "gemm_nt" && pint(op, "N", 0) == 48) ++n_gemm_ab;
+        if (op.op == EXL3I_OP_ACTQ && pint(op, "K", 0) == 5120) {
+            const long long pl = pint(op, "planes", 0);
+            if (pl == 3 && op.writes.size() == 1) ++n_site3;   /* the aq rows only: no h */
+        }
+        if (op.op != qwen35_exl3::kExl3iDenseOp) continue;
+        const std::string w = b.weights[op.w[0] - 1].name;
+        const long long p0 = pint(op, "aq_plane", -1), np = pint(op, "aq_planes", 0);
+        const bool fused = w.rfind("blk.0.", 0) == 0 || w.rfind("blk.2.", 0) == 0;
+        if (w.find("ssm_ab") != std::string::npos) {
+            ++n_ab;
+            assert(pint(op, "N", 0) == 128 && pint(op, "K", 0) == 5120 && p0 == 2 && np == 3);
+            assert(op.reads.size() == 3 && op.reads[0] == h && op.writes.size() == 1 && op.writes[0] == gab);
+        } else if (w.find("ssm_qkv") != std::string::npos) assert(p0 == 0 && np == (fused ? 3 : 2));
+        else if (w.find("ssm_z") != std::string::npos) assert(p0 == 1 && np == (fused ? 3 : 2));
+    }
+    assert(n_ab == 2 && n_gemm_ab == 2 && n_site3 == 3);   /* the two fused GDN norms and the attention norm */
+    for (const auto& op : b.ops)
+        if (op.op == "gdn_conv_prep" || op.op == "gdn_recurrent_update") {
+            const bool rd_ab = std::find(op.reads.begin(), op.reads.end(), gab) != op.reads.end();
+            const bool rd_a = std::find(op.reads.begin(), op.reads.end(), ga) != op.reads.end();
+            assert(rd_ab != rd_a);
+        }
+
+    auto run = [&](int64_t T, bool decode, RadCtx& c) {
+        static std::vector<int32_t> toks;
+        toks.assign((size_t)T, 0);
+        static int32_t out1[1] = { 0 };
+        static int32_t cu[3];
+        cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+        c.rank = 0;
+        RadBatch batch{};
+        batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+        if (decode) { batch.phase = RAD_PHASE_DECODE; batch.max_q_len = 1; }
+        else batch.phase = RAD_PHASE_PREFILL;
+        qwen35_exl3::step(&c, &batch);
+    };
+    /* the a / b operands of the GDN ops at one step: column views of gdn_ab (fused) or the plain buffers */
+    auto check_gdn = [&](const RadCtx& c, const char* opn, size_t ia, size_t ib, int64_t rows) {
+        int n_fused = 0, n_plain = 0;
+        for (const auto& is : c.issues) {
+            const auto* d = b.op_of(is.op);
+            if (!d || d->op != opn) continue;
+            const RadOperand& a = is.opd[ia];
+            const RadOperand& bb = is.opd[ib];
+            if (a.handle == gab) {
+                ++n_fused;
+                assert(bb.handle == gab && a.offset == 0 && a.cols == 48 && bb.offset == 48 && bb.cols == 48);
+                assert(a.rows == rows && bb.rows == rows);
+            } else {
+                ++n_plain;
+                assert(a.handle == ga && bb.handle == gb && a.cols == 0 && bb.cols == 0);
+            }
+        }
+        assert(n_fused == 2 && n_plain == 1);
+    };
+    auto count = [&](const RadCtx& c, const char* opn, int64_t N) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* d = b.op_of(is.op);
+            if (d && d->op == opn && (N == 0 || pint(*d, "N", 0) == N)) ++n;
+        }
+        return n;
+    };
+    for (int64_t T : { (int64_t)16, (int64_t)1024 }) {
+        RadCtx c{};
+        run(T, false, c);
+        check_gdn(c, "gdn_conv_prep", 7, 8, T);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, 128) == 2 && count(c, "gemm_nt", 48) == 2);
+        assert(count(c, EXL3I_OP_ACTQ, 0) == (T >= 512 ? 13 : 0));   /* 3 GDN + 1 attention + 4 MLP norms, 4 silu_mul, 1 mul */
+        const auto lint = lint_step(b, { &c });
+        assert(report_lint(lint) == 0);
+    }
+    {
+        RadCtx c{};
+        run(1, true, c);
+        check_gdn(c, "gdn_recurrent_update", 3, 4, 1);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, 128) == 2 && count(c, "gemm_nt", 48) == 2);
+        const auto lint = lint_step(b, { &c });
+        assert(report_lint(lint) == 0);
+    }
+    printf("  -> OK (2 fused layers: one exl3i_dense N 128 on AQ plane 2 of 3, the site writes no h, a / b column views "
+           "of gdn_ab at prefill 16 / 1024 and decode; the plain layer as before; lint clean)\n");
+
+    /* refusals */
+    {
+        vals[2 * 0 + 0] = "f16";   /* layer 0's ssm_qkv f16 against z / ab a8g128 */
+        RadBuilder b1{};
+        b1.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b1, &m, &ctx) == RAD_E_FORMAT);
+        vals[0] = "a8g128";
+        for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 256;
+        RadBuilder b2{};
+        b2.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b2, &m, &ctx) == RAD_E_SHAPE);
+        for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 128;
+        RadBuildCtx ctx2 = make_ctx(0, 2, 4096, 262144);
+        RadBuilder b3{};
+        b3.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b3, &m, &ctx2) == RAD_E_UNSUPPORTED);
+        printf("  -> OK (refused: an act mode other than qkv / z's, a 256-row ssm_ab, TP2)\n");
+    }
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
 /* Media and DFlash2 (#164 scope 3): an 8-layer trunk with the Qwen3.8 vision tower cut to two blocks and a DFlash2
  * drafter merged under `draft.` (two layers reading trunk layers 1, 3, 5; block 8; selector rank 64 over 8), its
  * linears MXFP4, the trunk exl3. Declared: the encoder "vision" and the scatter, the taps into dflash_src (one `cast`),
@@ -601,6 +785,7 @@ int main() {
     test_act_modes();
     test_exl3i();
     test_aq();
+    test_ab();
     test_media_and_dflash2();
     printf("ALL TESTS PASSED.\n");
     return 0;

@@ -56,6 +56,8 @@ struct Model {
     /* GDN */
     rad_buf b_in = 0, b_z = 0, b_gq = 0, b_gk = 0, b_gv = 0;
     rad_buf b_ga = 0, b_gb = 0;   /* the GDN gate and beta projections, plain bf16 */
+    rad_buf b_gab = 0;            /* fused layers: ssm_ab's output, a | b | padding */
+    std::vector<int64_t> ab_rows; /* per layer: ssm_ab's rows when it is a trellis weight, 0 for plain a / b */
     rad_buf b_gdec = 0, b_beta = 0, b_kkt = 0, b_go = 0;
     /* MLP */
     rad_buf b_mlp_gate_up = 0, b_ffn = 0;
@@ -371,19 +373,57 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * published EXL3 exports, and the fused ssm_in (q|k|v|a|b) is not in 128s at this model, so
      * the block serves ssm_qkv exl3 beside plain a/b. Their row counts are not in the geometry
      * (48 and 128 at 27B): map every GDN layer's a/b (the buffer plan needs them before the
-     * layer loop) and read the source extents. */
+     * layer loop) and read the source extents.
+     *
+     * A layer may instead hold them as one trellis weight, ssm_ab (#178-02): a's rows, b's, then the first rows of a
+     * again up to a multiple of 128 (the quantizer's LDLQ takes 128s; the padding is stored and its outputs unread),
+     * one row per value head each. It is mapped for every GDN layer; a layer whose ssm_ab is an exl3 / exl3i weight (a
+     * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. */
+    const int64_t ab_pair = 2 * n_head_v_all;
+    const int64_t ab_rows = (ab_pair + 127) / 128 * 128;
+    m.ab_rows.assign((size_t)g.n_layer, 0);
+    int64_t n_fused = 0, n_plain = 0, l_plain = -1;
     for (int l = 0; l < (int)g.n_layer; ++l) {
         if (is_full_attention(l, interval)) continue;
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_a.weight", l),
-                              nm.ckpt("model.language_model.layers.%d.linear_attn.in_proj_a.weight", l)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_b.weight", l),
-                              nm.ckpt("model.language_model.layers.%d.linear_attn.in_proj_b.weight", l)));
+        const char* in_a = nm.ckpt("model.language_model.layers.%d.linear_attn.in_proj_a.weight", l);
+        const char* in_b = nm.ckpt("model.language_model.layers.%d.linear_attn.in_proj_b.weight", l);
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_a.weight", l), in_a));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_b.weight", l), in_b));
+        if (ab_rows - ab_pair <= n_head_v_all) {   /* the padding is a's first rows: at most all of them */
+            if (ab_rows > ab_pair)
+                RAD_ARCH_TRY(map_rows(b, nm.f("blk.%d.ssm_ab.weight", l),
+                                      { { in_a, 0, n_head_v_all }, { in_b, 0, n_head_v_all }, { in_a, 0, ab_rows - ab_pair } }));
+            else
+                RAD_ARCH_TRY(map_rows(b, nm.f("blk.%d.ssm_ab.weight", l), { { in_a, 0, n_head_v_all }, { in_b, 0, n_head_v_all } }));
+            RadEncoding enc{};
+            int64_t sh[RAD_MAX_RANK] = {0};
+            uint32_t rk = 0;
+            if (rad_weight_encoding(b, nm.f("blk.%d.ssm_ab.weight", l), &enc, sh, &rk) == RAD_OK &&
+                (rad_enc_is(&enc, EXL3_SCHEME) || rad_enc_is(&enc, EXL3I_SCHEME))) {
+                if (rk != 2 || sh[0] != ab_rows || sh[1] != g.n_embd) {
+                    fprintf(stderr, "qwen35_exl3: blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
+                            (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);
+                    return RAD_E_SHAPE;
+                }
+                if (g.world > 1) {
+                    fprintf(stderr, "qwen35_exl3: blk.%d.ssm_ab (a | b as one trellis weight) serves at tensor "
+                                    "parallelism 1 only\n", l);
+                    return RAD_E_UNSUPPORTED;
+                }
+                m.ab_rows[(size_t)l] = ab_rows;
+                ++n_fused;
+                continue;
+            }
+        }
+        ++n_plain;
+        if (l_plain < 0) l_plain = l;
     }
-    {
+    gc.a_rows = gc.b_rows = n_head_v_all / g.world;   /* per rank: one row per v head, row-sharded with them */
+    if (n_plain > 0) {
         RadEncoding enc{};
         int64_t sh[RAD_MAX_RANK] = {0};
         uint32_t rk = 0;
-        RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.0.ssm_a.weight"), &enc, sh, &rk));
+        RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.%d.ssm_a.weight", (int)l_plain), &enc, sh, &rk));
         if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
             fprintf(stderr, "qwen35_exl3: in_proj_a is not [rows, n_embd] in the checkpoint\n");
             return RAD_E_FORMAT;
@@ -393,7 +433,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
         gc.a_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
-        RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.0.ssm_b.weight"), &enc, sh, &rk));
+        RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.%d.ssm_b.weight", (int)l_plain), &enc, sh, &rk));
         if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
             fprintf(stderr, "qwen35_exl3: in_proj_b is not [rows, n_embd] in the checkpoint\n");
             return RAD_E_FORMAT;
@@ -403,7 +443,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
         gc.b_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
+        if (n_fused > 0 && (gc.a_rows != n_head_v_all || gc.b_rows != n_head_v_all)) {
+            fprintf(stderr, "qwen35_exl3: in_proj_a / in_proj_b are %lld / %lld rows, not one a value head (%lld): "
+                            "ssm_ab's split would not be theirs\n", (long long)gc.a_rows, (long long)gc.b_rows,
+                    (long long)n_head_v_all);
+            return RAD_E_FORMAT;
+        }
     }
+    if (n_fused > 0)
+        rad_note(b, "qwen35_exl3: %lld GDN layer(s) serve a | b as one trellis weight (ssm_ab, %lld rows), %lld plain a / b",
+                 (long long)n_fused, (long long)ab_rows, (long long)n_plain);
 
     /* Activation buffers */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
@@ -431,8 +480,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_attn    = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, q_dim});
 
     m.b_in      = decl_b(b, nm.f("gdn_in"),   g.act_dtype, {g.max_tok, gc.conv_dim()});
-    m.b_ga      = decl_b(b, nm.f("gdn_a"),    g.act_dtype, {g.max_tok, gc.a_rows});
-    m.b_gb      = decl_b(b, nm.f("gdn_b"),    g.act_dtype, {g.max_tok, gc.b_rows});
+    if (n_plain > 0) {
+        m.b_ga  = decl_b(b, nm.f("gdn_a"),    g.act_dtype, {g.max_tok, gc.a_rows});
+        m.b_gb  = decl_b(b, nm.f("gdn_b"),    g.act_dtype, {g.max_tok, gc.b_rows});
+    }
+    if (n_fused > 0)
+        m.b_gab = decl_b(b, nm.f("gdn_ab"),   g.act_dtype, {g.max_tok, ab_rows});
     m.b_z       = decl_b(b, nm.f("gdn_z"),    g.act_dtype, {g.max_tok, v_dim});
     m.b_gq      = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {g.max_tok, gc.n_head_k, gc.head_k});
     m.b_gk      = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {g.max_tok, gc.n_head_k, gc.head_k});
@@ -547,7 +600,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn; aw.aq = &m.aq;
 
     GdnEXL3::Wire gw{};
-    gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.a = m.b_ga; gw.b = m.b_gb; gw.z = m.b_z;
+    gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.a = m.b_ga; gw.b = m.b_gb; gw.ab = m.b_gab; gw.z = m.b_z;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go; gw.aq = &m.aq;
 
@@ -585,7 +638,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",      pre, (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
-            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, gc, (int)l, m.kv_state, m.kv_conv, gw, gs));
+            GdnEXL3::Config lc = gc;
+            lc.ab_rows = m.ab_rows[(size_t)l];
+            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs));
         }
 
         MlpEXL3::Src ms{};

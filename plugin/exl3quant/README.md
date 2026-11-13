@@ -35,12 +35,14 @@ The `qwen35_exl3` architecture's (this tree) container names, mapped to the chec
 | `blk.<L>.attn_k.weight` / `attn_v` / `attn_output` | `self_attn.k_proj` / `v_proj` / `o_proj` |
 | `blk.<L>.ffn_gate.weight` / `ffn_up` / `ffn_down` | `mlp.gate_proj` / `up_proj` / `down_proj` |
 | `blk.<L>.ssm_qkv.weight` / `ssm_z` / `ssm_out` | `linear_attn.in_proj_qkv` / `in_proj_z` / `out_proj` |
+| `blk.<L>.ssm_ab.weight` | `linear_attn.in_proj_ab`: the GDN's a \| b \| padding to 128 rows as one trellis (the quantizer's fused key; `qwen35_exl3` serves it in the qkv / z group, #178-02) |
 | `output.weight` | `lm_head` (the embed fallback stays plain) |
 
 `blk.<L>.ssm_in.weight` is REFUSED by name: this model's fused q\|k\|v\|a\|b is 10416 rows, not
 in 128s, so the architecture serves `ssm_qkv` (exl3) beside plain bf16 `ssm_a` / `ssm_b` -- the
-GDN ops' separate optional gate and beta operands. The MoE forms (`ffn_*_exps`) are kept for the
-`qwen4exp` architecture. A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the
+GDN ops' separate optional gate and beta operands. A layer may hold its a / b as one trellis instead (`ssm_ab`,
+recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mul1i8 rate=4`): rows a, b, then a's first rows again up to 128
+(#178-02). The MoE forms (`ffn_*_exps`) are kept for the `qwen4exp` architecture. A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the
 next recipe rule decides it.
 
 ## what it checks, and what it refuses

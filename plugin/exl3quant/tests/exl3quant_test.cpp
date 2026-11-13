@@ -345,7 +345,7 @@ std::vector<char> proj_i(const std::string& base, int k, int n, int m, const std
     return tr;
 }
 
-std::vector<char> TR_DOWN, TR_GATE, TR_UP;
+std::vector<char> TR_DOWN, TR_GATE, TR_UP, TR_AB;
 
 void build_fixture_i() {
     st_all.clear(); st_off = 0;
@@ -363,6 +363,7 @@ void build_fixture_i() {
     proj_i("model.language_model.layers.0.linear_attn.in_proj_z", 128, 128, 40, "", 7);           /* 3inst */
     proj_i("model.language_model.layers.1.mlp.gate_proj", 128, 256, 36, "mul1", 8);               /* parts disagree */
     proj_i("model.language_model.layers.1.mlp.up_proj",   128, 256, 40, "mul1", 9);
+    TR_AB = proj_i("model.language_model.layers.1.linear_attn.in_proj_ab", 256, 128, 64, "mul1", 10);   /* a | b, K4 */
     std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
     for (auto& t : st_all) h += "," + t.header;
     h += "}";
@@ -505,6 +506,21 @@ void test_exl3i() {
         check(std::vector<float>(got.begin(), got.begin() + 256 * 128) == g &&
               std::vector<float>(got.begin() + 256 * 128, got.end()) == u, "exl3i: gate rows then up rows");
         check(pl.size() == 5 && pl[EXL3I_PLANE_SUH1].size() == 256, "exl3i: suh.1 present");
+    }
+    /* the GDN's fused a | b (#178-02): ssm_ab imports the quantizer's in_proj_ab key, one trellis */
+    {
+        check(enc_i("blk.1.ssm_ab.weight", 128, 256, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && cb == EXL3I_CB_MUL1I8 && !stk &&
+              r == 128 && c == 256, "exl3i: ssm_ab is K4 mul1i8 [128, 256] from in_proj_ab");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, "blk.1.ssm_ab.weight", 128, 256, o, &pl) == RAD_OK, "exl3i: ssm_ab imports");
+        Exl3iView v{};
+        v.rows = 128; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MUL1I8;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)128 * 256);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 &&
+              got == what_from_source(TR_AB, 256, 128, 64, EXL3I_CB_MUL1I8), "exl3i: ssm_ab W_hat = the source's tiles");
+        check(enc_i("blk.0.ssm_ab.weight", 128, 256, o, &e) != RAD_OK, "exl3i: a layer without in_proj_ab is refused");
     }
 }
 
