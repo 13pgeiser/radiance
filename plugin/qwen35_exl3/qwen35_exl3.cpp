@@ -90,6 +90,9 @@ struct Model {
     /* Vocabulary edges */
     rad_weight      w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_out_norm = 0;
     int             tok_bits = 0;    /* > 0: token_embd is table-quantised under fwht128 (embed_tq) */
+    rad_weight      w_tok_suh = 0, w_tok_svh = 0;
+    int             tok_m = 0, tok_cb = 0, tok_r16 = 0;   /* tok_m > 0: token_embd is an exl3i trellis at rate tok_m / 16
+                                                           * (embed_exl3i; w_tok = its record) */
     Exl3DenseWeight wt_head{};
     rad_op          op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
     /* exl3_fuse.h addnorm: each block leaves its residual add to the next norm (the last one's to op_final_addnorm);
@@ -609,6 +612,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const int ic = rad_enc_find(&te, "codes");
             m.tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
             if (m.tok_bits < 1 || m.tok_bits > 8) return RAD_E_DTYPE;
+        } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, EXL3I_SCHEME)) {
+            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mul1i8 [rows=r16]` (#174-02) */
+            int st = 0;
+            int64_t er = 0, ec = 0;
+            if (exl3i_encoding_read_r16(&te, &m.tok_m, &m.tok_cb, &st, &er, &ec, &m.tok_r16) != RAD_OK || st ||
+                er != g.n_vocab_all || ec != g.n_embd) {
+                fprintf(stderr, "qwen35_exl3: token_embd is exl3i but not a [%lld, %lld] unstacked table\n",
+                        (long long)g.n_vocab_all, (long long)g.n_embd);
+                return RAD_E_FORMAT;
+            }
         }
     }
     if (m.tok_bits) {
@@ -621,6 +634,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   {g.n_vocab_all, g.n_embd / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         m.w_tok_table = decl_view(b, nm.f("token_embd.table"), src, "table", RAD_F32,
                                   {1, (int64_t)1 << m.tok_bits}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    } else if (m.tok_m) {   /* the trellis as stored: every rank reads the whole table, as embed_tq's */
+        const char* src = nm.f("token_embd.weight");
+        m.w_tok = decl_view(b, nm.f("token_embd.record"), src, "record", RAD_U32,
+                            {g.n_vocab_all / 16, exl3i_row_words(g.n_embd, m.tok_m)}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                            grp_model());
+        m.w_tok_suh = decl_view(b, nm.f("token_embd.suh"), src, "suh", RAD_F16, {1, g.n_embd},
+                                RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        m.w_tok_svh = decl_view(b, nm.f("token_embd.svh"), src, "svh", RAD_F16, {g.n_vocab_all, 1},
+                                RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
     } else {
         m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
                          RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
@@ -640,6 +662,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("bits", m.tok_bits)),
                             wt, 3),
                         {}, {m.b_x});
+    } else if (m.tok_m) {
+        const rad_weight wt[3] = { m.w_tok, m.w_tok_suh, m.w_tok_svh };
+        m.op_embed = rw(b, RAD_OP(b, "embed_exl3i",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
+                                       RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("m", m.tok_m),
+                                       RAD_STR("codebook", exl3i_codebook_name(m.tok_cb)), RAD_INT("r16", m.tok_r16)),
+                            wt, 3),
+                        {}, {m.b_x});
     } else {
         m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
@@ -649,7 +679,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         {}, {m.b_x});
     }
 
-    if (g.world > 1 && !m.tok_bits) {   /* embed_tq reads whole rows on every rank: nothing to sum */
+    if (g.world > 1 && !m.tok_bits && !m.tok_m) {   /* embed_tq / embed_exl3i read whole rows on every rank: nothing to sum */
         m.op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
                                RAD_PARAMS(RAD_INT("world_size", g.world),
                                           RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
@@ -771,10 +801,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
      * as a bf16 table: a table-quantised one (embed_tq) is refused by name. */
     if (m.n_taps > 0) {
-        if (m.tok_bits) {
+        if (m.tok_bits || m.tok_m) {
             fprintf(stderr, "qwen35_exl3: the DFlash2 drafter embeds through the bf16 token table; this container's "
-                            "token_embd is table-quantised (embed_tq, %d bits) -- convert it bf16 to speculate\n",
-                    m.tok_bits);
+                            "token_embd is %s -- convert it bf16 to speculate\n",
+                    m.tok_bits ? "table-quantised (embed_tq)" : "an exl3i trellis (embed_exl3i)");
             return RAD_E_UNSUPPORTED;
         }
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
@@ -811,6 +841,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_embed, batch->n_tok,
                     praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok), RAD_W(m.w_tok_scale),
                     RAD_W(m.w_tok_table), brows(m.b_x, batch->n_tok));
+    else if (m.tok_m)
+        RAD_ISSUE_N(c, m.op_embed, batch->n_tok,
+                    praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok), RAD_W(m.w_tok_suh),
+                    RAD_W(m.w_tok_svh), brows(m.b_x, batch->n_tok));
     else
         RAD_ISSUE(c, m.op_embed,
                   praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),

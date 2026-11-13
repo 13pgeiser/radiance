@@ -14,6 +14,7 @@
 #include "exl3dense.h"
 #include "exl3dense_linear.h"
 #include "embed_tq.h"
+#include "embed_exl3i.h"
 #include "rad_abi_layout.h"
 
 namespace {
@@ -178,6 +179,44 @@ const RadKernelInfo kEmbedTqHost = {
     nullptr, nullptr,
 };
 
+/* embed_exl3i (embed_exl3i.h): the token table as an exl3i trellis, gathered from the stored record. */
+const RadConstraint kEmbedExl3iConstraints[] = {
+    RAD_CDIV("n_embd", 128),
+    RAD_CDIV("n_vocab", 128),
+};
+
+const RadKernelInfo kEmbedExl3iDevice = {
+    "embed_exl3i_gather", EMBED_EXL3I_OP, "vocab",
+    "x[m] = the exl3i table's row tokens[m]: a workgroup a (token, 128 columns) decodes its block's 64 tiles from the "
+    "stored record, folds the 128 rows with the token's Hadamard signs, rotates, scales; the host row's order",
+    "n_embd, n_vocab % 128 == 0, m even 2..128, mul1 / mul1i8 / mul1i4, natural or R16 rows; an id outside "
+    "[0, n_vocab) writes a zero row",
+    "i32 tokens, u32 record, f16 suh, f16 svh, bf16 x",
+    RAD_DOMAIN_DEVICE, 50,
+    kEmbedExl3iConstraints, (int)(sizeof kEmbedExl3iConstraints / sizeof kEmbedExl3iConstraints[0]),
+    nullptr, 0, nullptr,
+    nullptr, nullptr,
+    embed_exl3i_device_launch,
+    nullptr, embed_exl3i_layout, nullptr,
+    embed_exl3i_shape,
+    nullptr, nullptr,
+};
+
+const RadKernelInfo kEmbedExl3iHost = {
+    "ref_embed_exl3i", EMBED_EXL3I_OP, "vocab",
+    "the host row: the oracle's tile decode, then the same fold, butterfly and products in the same order",
+    "n_embd, n_vocab % 128 == 0, m even 2..128",
+    "i32 tokens, u32 record, f16 suh, f16 svh, bf16 x",
+    RAD_DOMAIN_HOST, 0,
+    kEmbedExl3iConstraints, (int)(sizeof kEmbedExl3iConstraints / sizeof kEmbedExl3iConstraints[0]),
+    nullptr, 0, nullptr,
+    nullptr, nullptr,
+    embed_exl3i_host_launch,
+    nullptr, embed_exl3i_layout, nullptr,
+    embed_exl3i_shape,
+    nullptr, nullptr,
+};
+
 }  /* namespace */
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
@@ -187,7 +226,7 @@ extern "C" int rad_plugin_reference(void) { return 0; }
 
 extern "C" int rad_kernel_reference(int i) {
 #ifdef EXL3DENSE_WITH_DEVICE
-    return i == 2 || i == 4 || i == 6;
+    return i == 2 || i == 4 || i == 6 || i == 8;
 #else
     (void)i;
     return 1;
@@ -195,7 +234,7 @@ extern "C" int rad_kernel_reference(int i) {
 }
 
 extern "C" int rad_kernel_schema_count(void) {
-    return exl3dense_linear_schema_count() + exl3dense_schema_count() + 1;
+    return exl3dense_linear_schema_count() + exl3dense_schema_count() + 2;
 }
 
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
@@ -203,14 +242,14 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const int nd = exl3dense_schema_count();
     if (i < nl) return exl3dense_linear_schema_at(i);
     if (i < nl + nd) return exl3dense_schema_at(i - nl);
-    return i == nl + nd ? embed_tq_schema() : nullptr;
+    return i == nl + nd ? embed_tq_schema() : i == nl + nd + 1 ? embed_exl3i_schema() : nullptr;
 }
 
 extern "C" int rad_kernel_count(void) {
 #ifdef EXL3DENSE_WITH_DEVICE
-    return 7;
+    return 9;
 #else
-    return 3;
+    return 4;
 #endif
 }
 
@@ -224,6 +263,8 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     case 4: return &kRef;
     case 5: return &kEmbedTqDevice;
     case 6: return &kEmbedTqHost;
+    case 7: return &kEmbedExl3iDevice;
+    case 8: return &kEmbedExl3iHost;
     default: return nullptr;
     }
 #else
@@ -231,6 +272,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     case 0: return &kLinearRef;
     case 1: return &kRef;
     case 2: return &kEmbedTqHost;
+    case 3: return &kEmbedExl3iHost;
     default: return nullptr;
     }
 #endif
