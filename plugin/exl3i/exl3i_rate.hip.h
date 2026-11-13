@@ -229,15 +229,6 @@ static __device__ __forceinline__ void exl3i_hash_run(const unsigned (&w)[NW], u
   exl3i_hash4(st, h);
 }
 
-// Two states (s0 low, s1 high) -> their fp16 pair (the fractional rates' per-state form).
-template <int CB, bool Q = false>
-static __device__ __forceinline__ unsigned exl3i_value_pair(unsigned s0, unsigned s1) {
-  unsigned h0, h1;
-  if constexpr (CB != EXL3I_DEV_CB_MUL1 && EXL3I_BENCH_IQRH) { h0 = exl3i_iqrh_hash(s0); h1 = exl3i_iqrh_hash(s1); }
-  else hash_pair(s0 | s1 << 16, h0, h1);
-  return exl3i_fin16x<CB, Q>(h0, h1);
-}
-
 // The ablation's fragment: the words themselves (the loads stay live, no decode ALU).
 template <int NW>
 static __device__ __forceinline__ v8h exl3i_ablate16(const unsigned (&w)[2][NW]) {
@@ -342,8 +333,10 @@ struct RateFrac {
   static constexpr int NW = MODE == 2 ? 3 : 2;
   static constexpr bool K4 = false;
   static __device__ __forceinline__ int words(int m) { return m / 2; }
+  // off[r][i]: state i's offset below e3 (i 0..2; state 3 ends at e3, offset 0); xp[r]: the run's salts as the packed
+  // pairs (0, 1), (2, 3) (MODE 1; 0 otherwise)
   int woff[2][NW];
-  unsigned shift[2], off[2][4], xr[2][4];
+  unsigned shift[2], off[2][3], xp[2][2];
   __device__ __forceinline__ RateFrac(int lane, int m) {
 #if EXL3I_PLAN_RUNTIME
     Exl3iPlan P;
@@ -354,7 +347,9 @@ struct RateFrac {
 #pragma unroll
       for (int x = 0; x < NW; x++) woff[r][x] = P.woff[r][3 - NW + x];
 #pragma unroll
-      for (int i = 0; i < 4; i++) { off[r][i] = P.off[r][i]; xr[r][i] = P.xr[r][i]; }
+      for (int i = 0; i < 3; i++) off[r][i] = P.off[r][i];
+      xp[r][0] = P.xr[r][0] | P.xr[r][1] << 16;
+      xp[r][1] = P.xr[r][2] | P.xr[r][3] << 16;
     }
 #else
     // the lane's four dwords (and the salts at sub-1), read once
@@ -372,33 +367,36 @@ struct RateFrac {
 #pragma unroll
       for (int x = 0; x < NW; x++) woff[r][x] = (int)((w >> (8 * (3 - NW + x))) & 0xFFu);
 #pragma unroll
-      for (int i = 0; i < 4; i++) {
-        off[r][i] = (o >> (8 * i)) & 0xFFu;
-        xr[r][i] = (xv[2 * r + (i >> 1)] >> (16 * (i & 1))) & 0xFFFFu;
-      }
+      for (int i = 0; i < 3; i++) off[r][i] = (o >> (8 * i)) & 0xFFu;
+      xp[r][0] = xv[2 * r];
+      xp[r][1] = xv[2 * r + 1];
     }
 #endif
   }
-  template <bool Q = false>
-  __device__ __forceinline__ void run(const unsigned (&w)[NW], int r, unsigned& p01, unsigned& p23) const {
-    unsigned st[4];
-    states(w, r, st);
-    p01 = exl3i_value_pair<CB, Q>(st[0], st[1]);
-    p23 = exl3i_value_pair<CB, Q>(st[2], st[3]);
-  }
-  // The run's four states.
-  __device__ __forceinline__ void states(const unsigned (&w)[NW], int r, unsigned (&st)[4]) const {
-    const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
-    [[maybe_unused]] unsigned mid = 0;
-    if constexpr (MODE == 2) mid = __builtin_amdgcn_alignbit(__builtin_amdgcn_alignbit(w[0], w[1], shift[r]), lo, 16);
+  // The run's four states as the packed pairs the hash takes: p01 = s0 | s1 << 16, p23 = s2 | s3 << 16 (fractional K,
+  // #175 w137). State i is the 16 bits at off[i] of the window ending at e3: lo (32 bits) at KA <= 4, {hi, lo} (64) at
+  // KA 5..7 (off up to 24), so a_i = (window >> off[i]) is one shift / alignbit (v_alignbit reads the shift's low five
+  // bits: off < 32), and each pair one v_perm of two low halves. Was four ubfe and two lshl_or a run (KA <= 4), and at
+  // KA 5..7 both ubfe forms and a select a state (the offset's side of 16 is a lane's run-time value).
+  __device__ __forceinline__ void pairs(const unsigned (&w)[NW], int r, unsigned& p01, unsigned& p23) const {
+    const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);   // the 32 stream bits ending at e3
+    unsigned a[3];
+    if constexpr (MODE == 2) {
+      const unsigned hi = __builtin_amdgcn_alignbit(w[0], w[1], shift[r]);           // the 32 above them
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-      if constexpr (MODE == 2)
-        st[i] = off[r][i] <= 16u ? __builtin_amdgcn_ubfe(lo, off[r][i], 16) : __builtin_amdgcn_ubfe(mid, off[r][i] - 16u, 16);
-      else
-        st[i] = __builtin_amdgcn_ubfe(lo, off[r][i], 16);
-      if constexpr (MODE == 1) st[i] ^= xr[r][i];
+      for (int i = 0; i < 3; i++) a[i] = __builtin_amdgcn_alignbit(hi, lo, off[r][i]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 3; i++) a[i] = lo >> off[r][i];
     }
+    p01 = __builtin_amdgcn_perm(a[1], a[0], 0x05040100u);
+    p23 = __builtin_amdgcn_perm(lo, a[2], 0x05040100u);
+    if constexpr (MODE == 1) { p01 ^= xp[r][0]; p23 ^= xp[r][1]; }
+  }
+  // A packed pair of states -> their hashes (low, high).
+  static __device__ __forceinline__ void hash_p(unsigned p, unsigned& ha, unsigned& hb) {
+    if constexpr (CB != EXL3I_DEV_CB_MUL1 && EXL3I_BENCH_IQRH) { ha = exl3i_iqrh_hash(p & 0xFFFFu); hb = exl3i_iqrh_hash(p >> 16); }
+    else hash_pair(p, ha, hb);
   }
   // element order as exl3r4d's decode_frag: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
   template <bool Q = false>
@@ -406,8 +404,15 @@ struct RateFrac {
     static_assert(!Q || CB == EXL3I_DEV_CB_MUL1I8, "DQ is mul1i8's");
     if constexpr (EXL3I_ABLATE_DECODE) return exl3i_ablate16<NW>(w);
     union { unsigned u[4]; v8h f; } x;
-    run<Q>(w[0], 0, x.u[0], x.u[2]);
-    run<Q>(w[1], 1, x.u[1], x.u[3]);
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      unsigned p01, p23, h[4];
+      pairs(w[r], r, p01, p23);
+      hash_p(p01, h[0], h[1]);
+      hash_p(p23, h[2], h[3]);
+      x.u[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
+      x.u[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
+    }
     return x.f;
   }
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
@@ -419,9 +424,10 @@ struct RateFrac {
       unsigned p[4];
 #pragma unroll
       for (int r = 0; r < 2; r++) {
-        unsigned st[4], h[4];
-        states(w[r], r, st);
-        exl3i_hash4(st, h);
+        unsigned p01, p23, h[4];
+        pairs(w[r], r, p01, p23);
+        hash_p(p01, h[0], h[1]);
+        hash_p(p23, h[2], h[3]);
         p[r] = exl3i_fin8<CB>(h[0], h[1]);
         p[2 + r] = exl3i_fin8<CB>(h[2], h[3]);
       }
@@ -436,9 +442,10 @@ struct RateFrac {
       unsigned p[4];
 #pragma unroll
       for (int r = 0; r < 2; r++) {
-        unsigned st[4], h[4];
-        states(w[r], r, st);
-        exl3i_hash4(st, h);
+        unsigned p01, p23, h[4];
+        pairs(w[r], r, p01, p23);
+        hash_p(p01, h[0], h[1]);
+        hash_p(p23, h[2], h[3]);
         p[r] = exl3i_i4n(h[0], h[1]);
         p[2 + r] = exl3i_i4n(h[2], h[3]);
       }
