@@ -7,8 +7,19 @@
  * dtypes of exl3_dense: the V1 / V2 rows (exl3r4d, exl3dense) and their schema stay as they are.
  *
  * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" |
- * "mul1i8" | "mul1i4"), act (include/exl3_act.h; absent = "f16"). Operands: a, record, suh, svh, suh1 (optional, last),
- * y. Version 2: codebook mul1i4 and the a4g<N> act modes.
+ * "mul1i8" | "mul1i4"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
+ * weight's planes sit in the aq operand's rows). Operands: a, record, suh, svh, suh1 (optional), y, aq (optional,
+ * version 3). Version 2: codebook mul1i4 and the a4g<N> act modes. Version 3: the producer-quantised activation.
+ *
+ * AQ (version 3). `exl3i_actq` quantises one activation x [M, K] for up to four consumers, each with its own input scale
+ * vector s_i: per row the consumers' int8 planes as the A8 path's own quantiser makes them (x scaled by s_i, rotated,
+ * one f32 scale a (row, 128 inputs), a8g128), packed per row as [planes][K] int8 then [planes][K / 128] f32
+ * (exl3i_aq_row_bytes). A dense op given aq (and aq_plane = p, aq_planes = n of the actq that wrote it) reads its planes
+ * p (and p + 1 for a stacked gate_up's suh.1) instead of quantising `a` itself, at a launch the A8 path takes (a8g128,
+ * 512 rows or more); below that it reads `a` as before. The bytes are the A8 path's own, so the output is the same.
+ *
+ * exl3i_actq parameters: M (rows), K, planes (1..4); operands: x (f16 | bf16 [M, K]), s0 (weight, f16 [K]), s1 .. s3
+ * (weights, optional: planes > 1), out (u8 [M, exl3i_aq_row_bytes(K, planes)]).
  *
  * Both sides check EXL3I_IFACE_VERSION; bump it on any change below. */
 #ifndef EXL3I_ABI_H
@@ -26,16 +37,22 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 2
+#define EXL3I_IFACE_VERSION 3
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"
+#define EXL3I_OP_ACTQ "exl3i_actq"
 
-/* operand positions */
+/* operand positions; a launch from before version 3 carries the first EXL3I_N_OPD_MIN */
 enum { EXL3I_OPD_A = 0, EXL3I_OPD_RECORD = 1, EXL3I_OPD_SUH = 2, EXL3I_OPD_SVH = 3, EXL3I_OPD_SUH1 = 4,
-       EXL3I_OPD_Y = 5, EXL3I_N_OPD = 6 };
+       EXL3I_OPD_Y = 5, EXL3I_OPD_AQ = 6, EXL3I_N_OPD = 7, EXL3I_N_OPD_MIN = 6 };
+/* exl3i_actq's operands */
+enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 5, EXL3I_AQ_N_OPD = 6, EXL3I_AQ_MAX_PLANES = 4 };
 
-static inline int exl3i_schema_count(void) { return 1; }
+/* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
+static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_t)planes * (K + 4 * (K / 128)); }
+
+static inline int exl3i_schema_count(void) { return 2; }
 
 static inline const RadOpSchema* exl3i_schema_at(int i) {
     static const RadParamSpec p_nt[] = {
@@ -45,6 +62,8 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "rate",     RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "codebook", RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "act",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "aq_plane", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "aq_planes", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec nt_opd[EXL3I_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },
@@ -53,14 +72,44 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "svh",    RAD_OPD_WEIGHT, 0 },
         { "suh1",   RAD_OPD_WEIGHT, 1 },
         { "y",      RAD_OPD_OUT,    0 },
+        { "aq",     RAD_OPD_IN,     1 },
     };
-    static const RadOpSchema s[1] = {
+    static const RadParamSpec p_aq[] = {
+        { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "planes",   RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+    };
+    static const RadOperandSpec aq_opd[EXL3I_AQ_N_OPD] = {
+        { "x",   RAD_OPD_IN,     0 },
+        { "s0",  RAD_OPD_WEIGHT, 0 },
+        { "s1",  RAD_OPD_WEIGHT, 1 },
+        { "s2",  RAD_OPD_WEIGHT, 1 },
+        { "s3",  RAD_OPD_WEIGHT, 1 },
+        { "out", RAD_OPD_OUT,    0 },
+    };
+    static const RadOpSchema s[2] = {
         { EXL3I_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, EXL3I_N_OPD,
           "EXL3-V3 dense linears (exl3i weights: any rate in 1/8 steps, mul1 / mul1i8 / mul1i4): per row, a[m] scaled by suh "
           "(suh.1 for the second half when present) and rotated, times W_hat, rotated back and scaled by svh -- "
-          "exl3_dense's arithmetic. include/exl3i_abi.h." },
+          "exl3_dense's arithmetic; with aq (version 3) the A8 path reads the producer-quantised planes. "
+          "include/exl3i_abi.h." },
+        { EXL3I_OP_ACTQ, p_aq, (int)(sizeof p_aq / sizeof p_aq[0]), aq_opd, EXL3I_AQ_N_OPD,
+          "EXL3-V3's activation quantiser for the A8 path, one x for up to four consumers: per row and consumer i, x scaled "
+          "by s_i, rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own a8g128 planes, packed per "
+          "row as [planes][K] int8 then [planes][K / 128] f32. include/exl3i_abi.h." },
     };
-    return i == 0 ? &s[0] : 0;
+    return i >= 0 && i < 2 ? &s[i] : 0;
+}
+
+/* exl3i_actq's geometry: M, K (a positive multiple of 128), planes 1 .. EXL3I_AQ_MAX_PLANES. */
+static inline int exl3i_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes) {
+    if (!rad_param_find(p, n_p, "M") || !rad_param_find(p, n_p, "K") || !rad_param_find(p, n_p, "planes"))
+        return RAD_E_SCHEMA;
+    *M = rad_param_getdim(p, n_p, "M", 0);
+    *K = rad_param_geti(p, n_p, "K", 0);
+    *planes = (int)rad_param_geti(p, n_p, "planes", 0);
+    if (*M < 1 || *K < 128 || *K % 128 || *planes < 1 || *planes > EXL3I_AQ_MAX_PLANES) return RAD_E_SHAPE;
+    return RAD_OK;
 }
 
 typedef struct Exl3iGeom {

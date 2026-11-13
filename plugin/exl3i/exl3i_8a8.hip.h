@@ -136,6 +136,9 @@ struct Tile {
     uint32_t y_pitch;    // elements
     uint32_t y_dt;       // 0 bf16, 1 f32, 2 f16
     float C;             // WS / sqrt(128)
+    // the activation planes' addressing: row pitches (A in bytes, Sa in floats) and the second plane's offset
+    // (exl3i_a8_dev.h a_ld .. sa_ms: the arena's [mats][M][K] or the producer's packed rows)
+    uint64_t a_ld, a_ms, sa_ld, sa_ms;
 };
 
 template <class TileT>   // Tile, or the A4 tile's (exl3i_4a4.hip.h): the same store fields
@@ -201,9 +204,9 @@ __device__ __forceinline__ void exl3_8a8_body_at(const Tile& p, uint32_t bm, uin
     const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
     // the stacked gate_up's seam: a block's 128 rows lie on one side (N % 256), and read that side's activation
     const uint32_t mat = (p.mats == 2u && nabs >= p.N / 2u) ? 1u : 0u;
-    const uint8_t* const A = p.A + (size_t)mat * M * K;
-    const float* const Sa = p.Sa + (size_t)mat * M * nkb;
-    const uint32_t a_ld = K, sa_ld = nkb;
+    const uint8_t* const A = p.A + (size_t)mat * p.a_ms;
+    const float* const Sa = p.Sa + (size_t)mat * p.sa_ms;
+    const size_t a_ld = p.a_ld, sa_ld = p.sa_ld;
 
     const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
     const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_ld + sc;

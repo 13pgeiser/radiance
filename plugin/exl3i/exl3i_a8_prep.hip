@@ -114,6 +114,47 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
              ? RAD_OK : RAD_E_DEVICE;
 }
 
+// ============================================================================= AQ: exl3i_actq (exl3i_abi.h version 3)
+// One wave a (row, 128-feature block): the block of x read once, then for each consumer i its plane exactly as
+// exl3i_a8_actq_kernel<1> makes it at a8g128 (rotate128_math with s_i, the wave's absmax, exl3i_a8_scale / _inv,
+// quant4): planes byte for byte the dense op's own. Packed rows: [planes][K] int8, then [planes][K / 128] f32.
+__global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+  const int nkb = a.K / 128;
+  const long long task = (long long)blockIdx.x * 8 + wave;
+  if (task >= (long long)a.M * nkb) return;
+  const int row = (int)(task / nkb), kb = (int)(task % nkb);
+  const v2u x = *(const v2u*)((const unsigned short*)a.x + (size_t)row * a.x_pitch + (size_t)kb * 128 + 4 * lane);
+  uint8_t* const o = a.out + (size_t)row * a.out_ld;
+  float* const so = (float*)(o + (size_t)a.planes * a.K);
+  const bool f16 = a.x_bf16 == 0;
+#pragma unroll 1
+  for (int i = 0; i < a.planes; i++) {
+    const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + (size_t)kb * 128 + 4 * lane);
+    const v2u v = rotate128_math(x, sv, f16, lane);
+    float m = 0.0f;   // exl3i_a8_actq_kernel<1>'s fold, step for step (a NaN block included)
+    m = fmaxf(m, amax4(v));
+    m = wave_max(m);
+    const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
+    *((unsigned*)(o + (size_t)i * a.K + (size_t)kb * 128) + lane) = quant4(v, inv);
+    if (lane == 0) so[i * nkb + kb] = sc;
+  }
+}
+
+extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
+  if (!a || a->M < 1 || a->K < 128 || a->K % 128 || a->planes < 1 || a->planes > 4) return RAD_E_SHAPE;
+  for (int i = 0; i < a->planes; i++)
+    if (!a->s[i]) return RAD_E_INVAL;
+  if (a->out_ld < (int64_t)a->planes * (a->K + 4 * (a->K / 128)) || a->out_ld % 4) return RAD_E_SHAPE;
+  const long long tasks = (long long)a->M * (a->K / 128);
+  if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
+  Exl3iAqArgs q = *a;
+  void* args[] = {&q};
+  return hipLaunchKernel((const void*)exl3i_aq_actq_kernel, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,
+                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
 // ============================================================================= wdec8
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
 // tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mul1i8
@@ -284,6 +325,11 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
   p.y_pitch = (uint32_t)a->y_pitch;
   p.y_dt = (uint32_t)a->y_dt;
   p.C = EXL3I_A8_WS * 0.08838834764831845f;
+  // the activation planes: the arena's [mats][M][K] / [mats][M][K / 128], or AQ's packed rows (a_ld set)
+  p.a_ld = a->a_ld ? (uint64_t)a->a_ld : (uint64_t)a->K;
+  p.a_ms = a->a_ld ? (uint64_t)a->a_ms : (uint64_t)a->M * a->K;
+  p.sa_ld = a->a_ld ? (uint64_t)a->sa_ld : (uint64_t)(a->K / 128);
+  p.sa_ms = a->a_ld ? (uint64_t)a->sa_ms : (uint64_t)a->M * (a->K / 128);
   const dim3 grid((unsigned)((a->M + kPBM - 1) / kPBM), (unsigned)(a->nc / kPBN));
   if (grid.y > 65535u) return RAD_E_SHAPE;
   Exl3iA8Args q = *a;
