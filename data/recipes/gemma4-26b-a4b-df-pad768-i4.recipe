@@ -1,0 +1,42 @@
+# gemma4-26b-a4b-df-pad768-i4.recipe -- phase 1 of the int4 sweep on gemma-4-26B-A4B-it: its routed
+# experts on an int4 grid (codes=i4 group=128 scale=bf16), everything else bf16, and z-lab's
+# DFlash drafter on block fp8, from the padded checkpoint, as arch/gemma4 serves it.
+#
+#   rad-convert <padded gemma-4-26B-A4B-it checkpoint> \
+#       --draft-model <gemma-4-26B-A4B-it-DFlash checkpoint> \
+#       --recipe data/recipes/gemma4-26b-a4b-df-pad768-i4.recipe -o gemma4-26b-a4b-df-pad768-i4.rad
+#
+# The checkpoint is already padded, outside the engine: each expert's gate and up gain 64 zero rows
+# (704 -> 768) and its down 64 zero columns, and moe_intermediate_size is 768. 768 is six whole
+# 128-blocks, which the grid needs for down's K; gate and up read K = 2816, 22 whole 128-blocks.
+# The padding is exact -- gelu(0) * 0 = 0 in the added intermediate columns, which meet zero columns
+# of down -- so the padded model computes the original's function.
+#
+# Only the routed experts -- ~90% of the weight bytes -- take the grid, round-to-nearest with one
+# bf16 scale per 1x128 block. The attention (q, k, v served by one linear, o), the dense arm's gate,
+# up and down (which include the shared expert), the router, the norms and the tied embedding stay
+# bf16: no rule matches them, so they keep the checkpoint's encoding, which the engine serves directly.
+# 30 layers, hidden 2816, 128 experts, top_k 8.
+#
+# The DFlash drafter (z-lab/gemma-4-26B-A4B-it-DFlash, block depth 15) is re-quantized here to block
+# fp8, not shipped as-is: it only proposes; the trunk verifies each draft, so quantizing it costs
+# acceptance rate, never correctness. Its linears all take one grid, because one quantised
+# activation feeds several of them and the plugin checks it.
+
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i4 group=128 scale=bf16
+blk.*.ffn_down_exps.*.weight         rtn  codes=i4 group=128 scale=bf16
+
+# The DFlash drafter's six linears: block fp8 (the drafter only proposes; the trunk verifies).
+dflash.fc.weight                     rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_q.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_k.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_v.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_output.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.ffn_gate_up.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.ffn_down.weight         rtn codes=fp8_e4m3 block=128x128 scale=bf16
+
+# The drafter's head: the target's tied table again under a name of its own, block fp8, which the
+# draft head reads instead of the bf16 table -- half the widest read on the draft path, for half
+# the table's bytes again (176 MiB a rank at tp 4). Drafts are verified, so this changes what is
+# proposed, never what is accepted.
+dflash.draft_head.weight             rtn codes=fp8_e4m3 block=128x128 scale=bf16
