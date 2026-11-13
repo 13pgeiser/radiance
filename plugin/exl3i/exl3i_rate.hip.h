@@ -66,12 +66,14 @@ static __constant__ exl3i_pt::Tab exl3i_plan_tab = exl3i_pt::build();
 // then fma(2q + 1, A1, (2q + 1) A2) with A1 + A2 = ST4 / 2 to 22 bits (A1 fp16 0x318C, A2 the subnormal 0x806D): the
 // oracle's bits for all 16 levels (a single fp16 FMA from n has none). The int8 plane's index (fin8, A8 on mul1i4)
 // is 2q + 1 (values (2q + 1) ST4 / 2), the int4 plane's (decode4) q.
+// The packed constants are in the asm text (an inline constant read for both halves with op_sel_hi 0, or one literal),
+// never "s" operands: see hash_pair (exl3r4d_common.hip.h) for the SGPR hazard an asm's SGPR read hides (#175 w137).
 static __device__ __forceinline__ unsigned exl3i_i4n(unsigned h0, unsigned h1) {
   unsigned s = sad_hi(h1, sad_lo(h0, 0u)), t;   // S0 | S1 << 16
-  asm("v_pk_mad_i16 %0, %1, %2, %3" : "=v"(t) : "v"(s), "s"(0x00050005u), "s"(0xFE08FE08u));   // 5 S - 504
-  asm("v_pk_ashrrev_i16 %0, %1, %2" : "=v"(s) : "s"(0x00080008u), "v"(t));
+  asm("v_pk_mad_i16 %0, %1, 5, 0xfe08fe08 op_sel_hi:[1,0,1]" : "=v"(t) : "v"(s));   // 5 S - 504
+  asm("v_pk_ashrrev_i16 %0, 8, %1 op_sel_hi:[0,1]" : "=v"(s) : "v"(t));
   asm("v_pk_max_i16 %0, %1, 0" : "=v"(t) : "v"(s));
-  asm("v_pk_min_i16 %0, %1, %2" : "=v"(s) : "v"(t), "s"(0x000F000Fu));
+  asm("v_pk_min_i16 %0, %1, 15 op_sel_hi:[1,0]" : "=v"(s) : "v"(t));
   return s;
 }
 
@@ -106,7 +108,7 @@ static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1)
   else if constexpr (CB == EXL3I_DEV_CB_MUL1I4) {
     const unsigned n = exl3i_i4n(h0, h1);
     unsigned y;
-    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(y) : "v"(n), "s"(0x00020002u), "s"(0x64016401u));   // fp16(1024 + 2n + 1)
+    asm("v_pk_mad_u16 %0, %1, 2, 0x64016401 op_sel_hi:[1,0,1]" : "=v"(y) : "v"(n));   // fp16(1024 + 2n + 1)
     const _Float16 a1 = __builtin_bit_cast(_Float16, (unsigned short)0x318C);
     const _Float16 a2 = __builtin_bit_cast(_Float16, (unsigned short)0x806D);
     const v2h mp = __builtin_bit_cast(v2h, y) - (v2h){(_Float16)1040.0f, (_Float16)1040.0f};   // 2q + 1, exact
@@ -132,7 +134,7 @@ static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1)
     const unsigned v = __builtin_bit_cast(unsigned, q * (v2h){ws, ws});
     if constexpr (EXL3I_I8_CLOSED == 2) return v;
     unsigned sg;   // bit 15 of each half: S <= 510, i.e. fp16(1024 + S) < 0x65FF as u16
-    asm("v_pk_sub_u16 %0, %1, %2" : "=v"(sg) : "v"(a), "s"(0x65FF65FFu));
+    asm("v_pk_sub_u16 %0, %1, 0x65ff65ff" : "=v"(sg) : "v"(a));
     return v | (sg & 0x80008000u);
   }
 }
@@ -164,14 +166,14 @@ static __device__ __forceinline__ unsigned exl3i_fin8(unsigned h0, unsigned h1) 
   if constexpr (CB == EXL3I_DEV_CB_MUL1I4) {
     const unsigned n = exl3i_i4n(h0, h1);
     unsigned a;
-    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(a) : "v"(n), "s"(0x00020002u), "s"(0x00710071u));   // 2n + 113 = 2q + 1 + 128
+    asm("v_pk_mad_u16 %0, %1, 2, 0x00710071 op_sel_hi:[1,0,1]" : "=v"(a) : "v"(n));   // 2n + 113 = 2q + 1 + 128
     return a;
   } else if constexpr (EXL3I_BENCH_IQRH) {
     return sad_hi(h1, sad_lo(h0, 0x00020002u));   // S + 2 = q + 128, S in [0, 252]
   } else {
     unsigned a = sad_hi(h1, sad_lo(h0, 0x00030003u)), n;   // S + 3
-    asm("v_pk_lshrrev_b16 %0, %1, %2" : "=v"(n) : "s"(0x00020002u), "v"(a));
-    asm("v_pk_max_u16 %0, %1, %2" : "=v"(a) : "v"(n), "s"(0x00010001u));
+    asm("v_pk_lshrrev_b16 %0, 2, %1 op_sel_hi:[0,1]" : "=v"(n) : "v"(a));
+    asm("v_pk_max_u16 %0, %1, 1 op_sel_hi:[1,0]" : "=v"(a) : "v"(n));
     return a;
   }
 }
@@ -182,9 +184,10 @@ static __device__ __forceinline__ unsigned exl3i_pack8(unsigned lo, unsigned hi)
 }
 
 // IQR's hash of one 16-bit state.
+static_assert(EXL3I_IQRH_A == 0xB5297Bu, "exl3i_iqrh_hash spells A in its asm");
 static __device__ __forceinline__ unsigned exl3i_iqrh_hash(unsigned s) {
   unsigned h;
-  asm("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(h) : "v"(s), "s"(EXL3I_IQRH_A), "s"(EXL3I_IQRH_B));
+  asm("v_mad_u32_u24 %0, %1, 0xb5297b, %2" : "=v"(h) : "v"(s), "v"(EXL3I_IQRH_B));   // A = EXL3I_IQRH_A (one literal a VOP3)
   return h & 0x3F3F3F3Fu;
 }
 
