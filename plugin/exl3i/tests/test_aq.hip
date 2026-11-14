@@ -5,11 +5,15 @@
 // at 512 / 600 / 2048 rows, a bf16 and f16. With radiance's libr4d.so (second argument) also the producer stages: pre
 // rmsnorm / silu_mul / mul against libr4d's own unfused row (rmsnorm_bf16, silu_mul_bf16, mul_bf16) followed by the
 // plain actq -- the planes and h byte for byte (the oracle r4d_fuse.cpp uses for libr4d's own fusions).
+// Form xb (version 4, mad's decode GEMV): the same cases at 1 / 3 / 8 rows on a mad weight: exl3i_actq form xb's rows
+// (xb = q 0x01010101, the scales, the -126 x bias sums) against the reference's q byte for byte, and the dense op's
+// output reading them against the GEMV quantising itself, byte for byte.
 // Usage: test_aq EXL3I.so [LIBR4D.so]. Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_decode.h"
 #include "exl3i_twopass_ref.h"
+#include "exl3i_abi.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -56,7 +60,7 @@ static int test_pre(const char* r4d) {
                            { "silu_mul", 17408, 1, false }, { "mul", 6144, 1, false }, { "mul", 6144, 1, true } };
     int n = 0;
     for (const Case& c : cases)
-        for (int T : { 512, 600, 2048 }) {
+        for (int T : { 1, 3, 8, 512, 600, 2048 }) {   // 1..8: the decode band's grid (rmsnorm: a row over several workgroups)
             const int K = c.K, np = c.planes, xw = !std::strcmp(c.pre, "silu_mul") ? 2 * K : K;
             const int64_t rb = exl3i_aq_row_bytes(K, np);
             // x: N(0, 1)-ish bf16 with a few large features (the residual stream's), x2 a gate in (0, 1)
@@ -67,7 +71,7 @@ static int test_pre(const char* r4d) {
                 xh[i] = f2bf(f);
             }
             for (auto& q : x2h) q = f2bf((rnd() & 0xFFFF) / 65536.0f);
-            if (T == 600) for (int k = 0; k < xw; ++k) xh[(size_t)7 * xw + k] = 0;   // a zero row (rsqrt(eps))
+            if (T == 600 || T == 8) for (int k = 0; k < xw; ++k) xh[(size_t)7 * xw + k] = 0;   // a zero row (rsqrt(eps))
             std::vector<float> gain(K);
             for (auto& g : gain) g = ((int)(rnd() & 0xFFFF) - 32768) / 65536.0f;   // zero-centred, wadd 1
             std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
@@ -139,6 +143,124 @@ static int test_pre(const char* r4d) {
             HIPCHECK(hipFree(dq0)); HIPCHECK(hipFree(dq1));
             for (void* d : ds) HIPCHECK(hipFree(d));
         }
+    return n;
+}
+
+// ---- form xb: mad's decode GEMV reading the producer's rows
+static int test_xb() {
+    struct Case { const char* name; int N, K; bool stacked; int plane, planes; };
+    const Case cases[] = { { "gate_up", 34816, 5120, true, 1, 3 }, { "gdn_qkv", 10240, 5120, false, 0, 2 },
+                           { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 } };
+    int n = 0;
+    for (const Case& c : cases)
+        for (int T : { 1, 3, 8 })
+            for (int xbf : { 1, 0 }) {
+                const int m = T == 3 ? 66 : 42, K = c.K, N = c.N, np = c.planes;
+                const int64_t pb = exl3i_aq_xb_plane_bytes(K), rb = exl3i_aq_xb_row_bytes(K, np), nkb = K / 128;
+                const int64_t ld = T == 3 ? rb + 4096 : rb;   // padded rows (a buffer shared by several sites)
+                RadEncoding e;
+                exl3i_encoding_make(m, EXL3I_CB_MAD, c.stacked, N, K, &e);
+                const int W = exl3i_row_words(K, m);
+                std::vector<uint32_t> rec((size_t)(N / 16) * W);
+                for (auto& x : rec) x = rnd() ^ (rnd() << 16);
+                char rt[16];
+                exl3i_rate_str(m, rt);
+                auto params = [&](bool with_aq) {
+                    std::vector<RadParam> p = { RAD_INT("M", 8), RAD_INT("N", N), RAD_INT("K", K), RAD_STR("rate", rt),
+                                                RAD_STR("codebook", "mad"), RAD_STR("act", "a8g128") };
+                    if (with_aq) { p.push_back(RAD_INT("aq_plane", c.plane)); p.push_back(RAD_INT("aq_planes", np)); }
+                    return p;
+                };
+                auto p0 = params(false);
+                RadTensor pl = tensor(rec.data(), RAD_U32, N / 16, W);
+                RadLayout L;
+                int sel = EXL3I_PLANE_RECORD;
+                if (RA->layout(p0.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L) != RAD_OK) { std::printf("layout refused\n"); return ++FAILS, n; }
+                std::vector<char> rl((size_t)L.bytes);
+                RA->relayout(p0.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, rl.data(), L.bytes);
+                std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
+                for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+                std::vector<uint16_t> svh(N);
+                for (auto& q : svh) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+                std::vector<uint16_t> xh((size_t)T * K);
+                for (auto& q : xh) { float f = ((int)(rnd() & 0xFFFF) - 32768) / 8192.0f; q = xbf ? f2bf(f) : f2h(f); }
+                void *drec = dput(rl.data(), rl.size()), *dx = dput(xh.data(), xh.size() * 2), *dsvh = dput(svh.data(), N * 2);
+                std::vector<void*> ds(np);
+                for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), K * 2);
+                void *daq, *dy0, *dy1;
+                HIPCHECK(hipMalloc(&daq, (size_t)T * ld));
+                HIPCHECK(hipMalloc(&dy0, (size_t)T * N * 4));
+                HIPCHECK(hipMalloc(&dy1, (size_t)T * N * 4));
+                {   // exl3i_actq form xb against the reference
+                    RadParam pq[4] = { RAD_INT("M", 8), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("form", "xb") };
+                    RadTensor t[EXL3I_AQ_N_OPD]{};
+                    t[0] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
+                    for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
+                    t[5] = tensor(daq, RAD_U8, T, ld);
+                    RadArgs a{};
+                    a.p = pq; a.n_p = 4; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+                    if (RQ->launch(&a, nullptr) != RAD_OK) { std::printf("actq xb launch failed\n"); ++FAILS; }
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<uint8_t> got((size_t)T * ld);
+                    HIPCHECK(hipMemcpy(got.data(), daq, got.size(), hipMemcpyDeviceToHost));
+                    long bad = 0;
+                    std::vector<int8_t> rq((size_t)T * K);
+                    std::vector<float> rs((size_t)T * nkb);
+                    for (int i = 0; i < np; ++i) {
+                        exl3i_ref_actq(xh.data(), K, xbf, sv[i].data(), sv[i].data(), 1, T, K, 128, rq.data(), rs.data());
+                        for (int r = 0; r < T; ++r) {
+                            const uint8_t* g = got.data() + (size_t)r * ld + (size_t)i * pb;
+                            const int8_t* q = &rq[(size_t)r * K];
+                            for (int k = 0; k < K; ++k) { uint32_t v; std::memcpy(&v, g + 4 * k, 4); bad += v != (uint32_t)(uint8_t)q[k] * 0x01010101u; }
+                            bad += std::memcmp(g + 4 * K, &rs[(size_t)r * nkb], nkb * 4) != 0;
+                            for (int kb = 0; kb < nkb; ++kb)
+                                for (int hh = 0; hh < 2; ++hh) {
+                                    int sum = 0;
+                                    for (int k = kb * 128; k < kb * 128 + 128; ++k) sum += ((k % 16) / 4) % 2 == hh ? q[k] : 0;
+                                    int32_t b; std::memcpy(&b, g + 4 * K + 4 * nkb + 4 * (2 * kb + hh), 4);
+                                    bad += b != 126 * sum;
+                                }
+                        }
+                    }
+                    std::printf("%-8s T %d x %-4s planes %d: actq xb rows differing from the reference %ld%s\n", c.name, T, xbf ? "bf16" : "f16",
+                                np, bad, bad ? "  FAIL" : "");
+                    FAILS += bad != 0; ++n;
+                }
+                auto dense = [&](bool with_aq, void* y) {
+                    auto p = params(with_aq);
+                    RadTensor t[7]{};
+                    t[0] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
+                    t[1] = tensor(drec, EXL3I_DT_TILES, N / 16, W);
+                    t[2] = tensor(ds[c.plane], RAD_F16, 1, K);
+                    t[3] = tensor(dsvh, RAD_F16, N, 1);
+                    t[4] = tensor(c.stacked ? ds[c.plane + 1] : nullptr, RAD_F16, 1, K);
+                    t[5] = tensor(y, RAD_F32, T, N);
+                    t[6] = tensor(with_aq ? daq : nullptr, RAD_U8, T, ld);
+                    RadArgs a{};
+                    a.p = p.data(); a.n_p = (int)p.size(); a.t = t; a.n_t = 7; a.world_size = 1;
+                    const int64_t sb = RA->scratch(&a);
+                    void* sc = nullptr;
+                    if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                    HIPCHECK(hipMemset(sc, 0xA5, (size_t)sb));   // an aq launch must not read the scratch's rows
+                    a.scratch = sc; a.scratch_bytes = sb;
+                    const int rc = RA->launch(&a, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    if (sc) HIPCHECK(hipFree(sc));
+                    return rc;
+                };
+                const int r0 = dense(false, dy0), r1 = dense(true, dy1);
+                std::vector<uint32_t> y0((size_t)T * N), y1((size_t)T * N);
+                HIPCHECK(hipMemcpy(y0.data(), dy0, y0.size() * 4, hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(y1.data(), dy1, y1.size() * 4, hipMemcpyDeviceToHost));
+                long diff = 0;
+                for (size_t i = 0; i < y0.size(); ++i) diff += y0[i] != y1[i];
+                std::printf("%-8s T %d x %-4s plane %d of %d: mad GEMV with aq (xb) vs quantising itself: %ld of %zu f32 outputs differ%s\n",
+                            c.name, T, xbf ? "bf16" : "f16", c.plane, np, diff, y0.size(), (r0 || r1 || diff) ? "  FAIL" : "");
+                FAILS += r0 != RAD_OK || r1 != RAD_OK || diff != 0; ++n;
+                HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dsvh)); HIPCHECK(hipFree(daq));
+                HIPCHECK(hipFree(dy0)); HIPCHECK(hipFree(dy1));
+                for (void* d : ds) HIPCHECK(hipFree(d));
+            }
     return n;
 }
 
@@ -263,6 +385,7 @@ int main(int argc, char** argv) {
                 HIPCHECK(hipFree(dy0)); HIPCHECK(hipFree(dy1));
                 for (void* d : ds) HIPCHECK(hipFree(d));
             }
+    n += test_xb();
     n += test_pre(argc > 2 ? argv[2] : nullptr);
     std::printf("%d checks\n%s (%d failures)\n", n, FAILS ? "TEST_AQ FAIL" : "TEST_AQ PASS", FAILS);
     return FAILS ? 1 : 0;

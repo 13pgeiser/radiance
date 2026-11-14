@@ -7,6 +7,8 @@
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
 //   a8      row exl3i_gemm_nt_a8, act a8g128: the A8 path from 512 rows, nt_pass below (what serving runs)
 //   a8x     the same with EXL3I_A8_MIN_ROWS=16: the A8 path at every M >= 16 (is the 512 threshold right?)
+//   a8q     codebook mad at M 1..8: the a8 row reading the producer's rows (AQ form xb, written by exl3i_actq once
+//           before the timing, as serving's producer replaces its norm / silu_mul / mul): the GEMV alone
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
 //           the plugin's sources): actq, wdec8 (the whole weight, one chunk where it fits), gemm
 //   a4, a4g128   row exl3i_gemm_nt_a4, act a4g64 / a4g128 (codebook mul1i4 only): the A4 path from 512 rows
@@ -54,7 +56,7 @@ static const Shape SHAPES[] = {
 static uint64_t RNG = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
 
-static const RadKernelInfo *RF = nullptr, *RA = nullptr, *R4 = nullptr;
+static const RadKernelInfo *RF = nullptr, *RA = nullptr, *R4 = nullptr, *RQ = nullptr;
 static std::string CB = "mul1i8";
 static const RadPluginInfo* INFO = nullptr;
 
@@ -71,6 +73,7 @@ static void open_plugin(const char* path) {
         if (!std::strcmp(at(i)->name, "exl3i_gemm_nt")) RF = at(i);
         if (!std::strcmp(at(i)->name, "exl3i_gemm_nt_a8")) RA = at(i);
         if (!std::strcmp(at(i)->name, "exl3i_gemm_nt_a4")) R4 = at(i);
+        if (!std::strcmp(at(i)->name, "exl3i_actq")) RQ = at(i);
     }
     if (!RF || !RA) { std::fprintf(stderr, "%s: rows exl3i_gemm_nt and exl3i_gemm_nt_a8 wanted\n", path); std::exit(2); }
 }
@@ -264,6 +267,47 @@ int main(int argc, char** argv) {
                 return st;
             };
             if (has(modes, "f16")) report("f16", op(RF, "f16"));
+            if (has(modes, "a8q") && cbi == EXL3I_CB_MAD && M <= EXL3I_AQ_XB_MAX_ROWS && RQ) {
+                // the producer's rows (form xb) for this weight's planes (suh, suh.1), then the dense op reading them
+                const int np = s.stacked ? 2 : 1;
+                const int64_t ld = exl3i_aq_xb_row_bytes(s.K, np);
+                void* aqb; HIPCHECK(hipMalloc(&aqb, (size_t)M * ld));
+                {
+                    RadParam pq[4] = { RAD_INT("M", M), RAD_INT("K", s.K), RAD_INT("planes", np), RAD_STR("form", "xb") };
+                    RadTensor t[EXL3I_AQ_N_OPD]{};
+                    t[0] = tensor(x, RAD_BF16, M, s.K);
+                    t[1] = tensor(d.suh, RAD_F16, 1, s.K);
+                    t[2] = tensor(s.stacked ? d.suh1 : d.suh, RAD_F16, 1, s.K);
+                    t[5] = tensor(aqb, RAD_U8, M, ld);
+                    RadArgs a{};
+                    a.p = pq; a.n_p = 4; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+                    if (RQ->launch(&a, nullptr) != RAD_OK) std::fprintf(stderr, "actq xb failed\n");
+                    HIPCHECK(hipDeviceSynchronize());
+                }
+                Params pa(M, s.N, s.K, rt, "a8g128");
+                pa.p.push_back(RAD_INT("aq_plane", 0));
+                pa.p.push_back(RAD_INT("aq_planes", np));
+                RadTensor t[7]{};
+                t[0] = tensor(x, RAD_BF16, M, s.K);
+                t[1] = tensor(d.rec, EXL3I_DT_TILES, s.N / 16, exl3i_row_words(s.K, m));
+                t[2] = tensor(d.suh, RAD_F16, 1, s.K);
+                t[3] = tensor(d.svh, RAD_F16, s.N, 1);
+                t[4] = tensor(d.suh1, RAD_F16, 1, s.K);
+                t[5] = tensor(y, RAD_BF16, M, s.N);
+                t[6] = tensor(aqb, RAD_U8, M, ld);
+                RadArgs a{};
+                a.t = t; a.n_t = 7; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
+                const int64_t sb = RA->scratch(&a);
+                void* sc = nullptr;
+                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                a.scratch = sc; a.scratch_bytes = sb;
+                size_t ci = 0;
+                const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return RA->launch(&a, nullptr) != RAD_OK; }, reps);
+                t[1].data = d.rec;
+                if (sc) HIPCHECK(hipFree(sc));
+                HIPCHECK(hipFree(aqb));
+                report("a8q", st);
+            }
             if (i4 && has(modes, "a4")) report("a4", op(R4, "a4g64"));
             if (i4 && has(modes, "a4g128")) report("a4g128", op(R4, "a4g128"));
             if (i4 && has(modes, "a4x")) {
@@ -329,7 +373,7 @@ int main(int argc, char** argv) {
     const char* gdn[] = { "gdn_qkv", "gdn_z", "ssm_out", "gate_up", "down" };
     const char* att[] = { "attn_qg", "attn_k", "attn_v", "attn_o", "gate_up", "down" };
     for (int M : Ms)
-        for (const char* mode : { "f16", "a8", "a8x", "a4", "a4g128", "a4x", "actq", "wdec8", "gemm", "actq4", "wdec4", "gemm4" }) {
+        for (const char* mode : { "f16", "a8", "a8q", "a8x", "a4", "a4g128", "a4x", "actq", "wdec8", "gemm", "actq4", "wdec4", "gemm4" }) {
             double g = 0, a = 0;
             bool all = true;
             for (const char* n : gdn) { auto it = T[n][M].find(mode); if (it == T[n][M].end()) all = false; else g += it->second; }

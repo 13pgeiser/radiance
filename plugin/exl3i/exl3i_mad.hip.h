@@ -6,10 +6,10 @@
 // its UNS path). The -126 x terms are the rows' own: their sum over a lane's columns of a 128-feature block is one
 // integer a (row, block, lane half) the quantiser writes once, so the K loop never sees it.
 //
-// THE ROWS. Each workgroup quantises the rows' 128-feature blocks of its K slice as exl3i_a8_actq does at a8g128
-// (rotate128_math with suh / suh.1, the wave's absmax, exl3i_a8_q: the A8 path's int8 bytes and f32 scales, bit for
-// bit), into the op's scratch (exl3i_mad_row_bytes a row and matrix, GSCR's rule: workgroups of one side write the same
-// bytes, each reads only what it wrote itself after its barrier):
+// THE ROWS, quantised as exl3i_a8_actq does at a8g128 (rotate128_math with suh / suh.1, the wave's absmax, exl3i_a8_q:
+// the A8 path's int8 bytes and f32 scales, bit for bit) once a step, by the producer (AQ, exl3i_actq form xb,
+// exl3i_abi.h version 4) or by this launch's pre-pass (exl3i_mad_rows_kernel) into the op's scratch; per row and matrix
+// (EXL3I_MAD_ROW_BYTES(K), 256-B aligned):
 //     xb   int32 [K]          x_c * 0x01010101 (the byte in every lane of the dword: sudot4's broadcast operand)
 //     sa   f32   [K / 128]    the block's scale
 //     bias int32 [K / 128][2] 126 x (sum of the block's columns of lane half h: k % 16 in 4h .. 4h + 3, 8 + 4h ..)
@@ -25,24 +25,23 @@
 #include "exl3i_nt.hip.h"
 #include "exl3i_a8q.hip.h"
 
-#ifndef EXL3I_MAD_PF   // weight load stages in flight (a divisor of 8: a block's eight k steps)
-#define EXL3I_MAD_PF 4
+#ifndef EXL3I_MAD_PF   // weight load stages in flight (a divisor of 8: a block's eight k steps). 2: at 4 the registers cost
+#define EXL3I_MAD_PF 2  // more than the depth gains above K2 (K2.625 gate_up 140 -> 122, K6.5 312 -> 242 us; K2 +-1%)
 #endif
 #ifndef EXL3I_MAD_NPW  // column tiles a wave
 #define EXL3I_MAD_NPW 2
 #endif
 static_assert(8 % EXL3I_MAD_PF == 0, "EXL3I_MAD_PF divides a block's 8 k steps");
-// Bench only (wrong outputs, timing): EXL3I_MAD_ABL bit 1 one weight word a run (the run's other word a copy), bit 2 the
-// rows' activations loaded once a block (reused over its 8 k steps), bit 4 no quantise prologue (the scratch's bytes).
-#ifndef EXL3I_MAD_ABL
-#define EXL3I_MAD_ABL 0
-#endif
 
 template <class R, int NPW, int TT, bool KS>
 __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
   static_assert(R::CBV == EXL3I_DEV_CB_MAD, "the byte-sum GEMV is mad's");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = EXL3I_MAD_PF;
+#ifdef EXL3I_MAD_PFX
+  constexpr int PFX = EXL3I_MAD_PFX;
+#else
   constexpr int PFX = TT <= 2 ? PF : 1;   // activation stages: with the weights' at 1 / 2 rows, else at use
+#endif
   extern __shared__ float lds[];
   const Exl3r4dGemm& p = q.g;
   const Planes w = planes_of(p, 0);
@@ -59,43 +58,14 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
     kb0 = nkb * z / q.ksn;
     kb1 = nkb * (z + 1) / q.ksn;
   }
+  // The rows' int8 form, row t at xq + t xq_ld, this matrix's plane xq_plane + mat: the producer's (AQ, exl3i_actq form
+  // xb) or the launch's pre-pass (exl3i_mad_rows_kernel). Not quantised in the workgroup: compiled in, that prologue held
+  // the K loop's registers (K6.5 gate_up 314 vs 238 us without it) for work every workgroup repeated.
   const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
-  unsigned char* const reg = (unsigned char*)p.xr + (size_t)mat_a * T * RB;   // this side's rows
+  unsigned char* const reg = (unsigned char*)q.xq + (size_t)(q.xq_plane + mat_a) * RB;
+  const size_t xld = (size_t)q.xq_ld;
 
-  // ---- the rows of this slice, quantised (one wave a (row, block) task)
-  if constexpr (!(EXL3I_MAD_ABL & 4)) {
-    typedef const __attribute__((address_space(1))) v2u* gv2;
-    const int blocks = kb1 - kb0, tasks = T * blocks;
-    const gu8 xg = (gu8)(const unsigned char*)p.x;
-    const gu8 sg = (gu8)(const unsigned char*)(mat_a ? w.suh1 : w.suh);
-    for (int t0 = wave; t0 < tasks; t0 += WV) {
-      const int t = t0 / blocks, kb = kb0 + t0 % blocks;
-      const v2u xv = *(gv2)(xg + ((size_t)t * p.x_pitch + kb * 128 + 4 * lane) * 2);
-      const v2u sv = *(gv2)(sg + (size_t)(kb * 128 + 4 * lane) * 2);
-      const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
-      float m = 0.0f;   // exl3i_a8_actq_kernel<1>'s fold
-      m = fmaxf(m, amax4(v));
-      m = wave_max(m);
-      const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
-      const unsigned q4 = quant4(v, inv);
-      unsigned char* const rb = reg + (size_t)t * RB;
-      v4u o;
-#pragma unroll
-      for (int e = 0; e < 4; e++) o[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
-      *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
-      // lane l holds k % 16 = 4 (l % 4) .. + 3 of k step l / 4: half (l % 4) & 1, i.e. l & 1
-      int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-      s4 += __shfl_xor(s4, 2, WAVE32);
-      s4 += __shfl_xor(s4, 4, WAVE32);
-      s4 += __shfl_xor(s4, 8, WAVE32);
-      s4 += __shfl_xor(s4, 16, WAVE32);
-      if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
-      if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
-    }
-    __syncthreads();   // the workgroup's release / acquire on global (GSCR's)
-  }
-
-  // ---- the K loop
+  // ---- the weight's plan and its first load stages (they do not wait for the rows)
   const R plan(lane, q.m);
   unsigned wvo[2][NW];
 #pragma unroll
@@ -103,20 +73,13 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
 #pragma unroll
     for (int x = 0; x < NW; x++) wvo[r][x] = 4u * (unsigned)plan.woff[r][x];
   const int nt0 = cb * 8 + wave * NPW;
-  // bit 8 (bench, wrong outputs): the tiles addressed row-major ([N/16][K/16], the container's order)
-  const size_t tile0 = (EXL3I_MAD_ABL & 8) ? (size_t)nt0 * (K / 16) + kb0 * 8 : (size_t)kb0 * 8 * ntiles + nt0;
+  const size_t tile0 = (size_t)kb0 * 8 * ntiles + nt0;
   const __amdgpu_buffer_rsrc_t wrs = __builtin_amdgcn_make_buffer_rsrc((void*)w.codes, (short)0, 0x7fffffff, 0x31004000);
   const __amdgpu_buffer_rsrc_t xrs = __builtin_amdgcn_make_buffer_rsrc((void*)reg, (short)0, 0x7fffffff, 0x31004000);
-  const unsigned bso = (unsigned)(tile0 * WORDS * 4), kbytes = (EXL3I_MAD_ABL & 8) ? WORDS * 4 : (unsigned)ntiles * WORDS * 4;
-  const unsigned jbytes = (EXL3I_MAD_ABL & 8) ? (unsigned)(K / 16) * WORDS * 4 : WORDS * 4;
+  const unsigned bso = (unsigned)(tile0 * WORDS * 4), kbytes = (unsigned)ntiles * WORDS * 4, jbytes = WORDS * 4;
   [[maybe_unused]] const unsigned bwm = wvo[0][0], bw0 = wvo[0][1], bwp = wvo[1][NW - 1];
   constexpr int kAux = EXL3R4D_NT ? 1 : 0;
-  // the rows' offsets (a row past T reads row 0: valid memory, never stored)
-  unsigned xo[TT];
-#pragma unroll
-  for (int t = 0; t < TT; t++) xo[t] = (unsigned)((t < T ? t : 0) * RB + (size_t)(kb0 * 128 + 4 * h) * 4);
   const int kps = (kb1 - kb0) * 8;
-
   auto loadw = [&](int ks, unsigned (&W)[NPW][2][NW]) {
     const unsigned so = bso + (unsigned)ks * kbytes;
 #pragma unroll
@@ -131,11 +94,20 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
         for (int r = 0; r < 2; r++)
 #pragma unroll
           for (int x = 0; x < NW; x++)
-            W[j][r][x] = (EXL3I_MAD_ABL & 1) && x ? W[j][r][0] ^ x
-                         : __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * jbytes, so, kAux);
+            W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * jbytes, so, kAux);
       }
     }
   };
+  unsigned wb[PF][NPW][2][NW];
+#pragma unroll
+  for (int u = 0; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
+
+  // ---- the K loop
+  // the rows' offsets (a row past T reads row 0: valid memory, never stored)
+  unsigned xo[TT];
+#pragma unroll
+  for (int t = 0; t < TT; t++) xo[t] = (unsigned)((t < T ? t : 0) * xld + (size_t)(kb0 * 128 + 4 * h) * 4);
+
   auto loadx = [&](int ks, int (&X)[TT][8]) {
 #pragma unroll
     for (int t = 0; t < TT; t++) {
@@ -146,10 +118,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
     }
   };
 
-  unsigned wb[PF][NPW][2][NW];
   int xr[PFX][TT][8];
-#pragma unroll
-  for (int u = 0; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
 #pragma unroll
   for (int u = 0; u < PFX - 1; u++) loadx(u < kps ? u : kps - 1, xr[u]);
   float accf[NPW][TT];
@@ -164,7 +133,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
     int bs[TT];
 #pragma unroll
     for (int t = 0; t < TT; t++) {
-      const size_t ro = (size_t)(t < T ? t : 0) * RB / 4;
+      const size_t ro = (size_t)(t < T ? t : 0) * xld / 4;
       sa[t] = sa0[ro + kb0 + g];
       bs[t] = bs0[ro + 2 * (kb0 + g) + h];
     }
@@ -177,8 +146,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
     for (int u = 0; u < 8; u++) {
       const int ks = g * 8 + u;
       loadw(ks + PF - 1 < kps ? ks + PF - 1 : kps - 1, wb[(u + PF - 1) % PF]);
-      if constexpr (EXL3I_MAD_ABL & 2) { if (u == 0) loadx(ks, xr[0]); }
-      else if constexpr (PFX > 1) loadx(ks + PFX - 1 < kps ? ks + PFX - 1 : kps - 1, xr[(u + PFX - 1) % PFX]);
+      if constexpr (PFX > 1) loadx(ks + PFX - 1 < kps ? ks + PFX - 1 : kps - 1, xr[(u + PFX - 1) % PFX]);
       else loadx(ks, xr[0]);
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
@@ -188,7 +156,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
         for (int t = 0; t < TT; t++)
 #pragma unroll
           for (int e = 0; e < 8; e++)
-            ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[e], true, xr[(EXL3I_MAD_ABL & 2) ? 0 : u % PFX][t][e], ai[j][t], false);
+            ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[e], true, xr[u % PFX][t][e], ai[j][t], false);
       }
     }
 #pragma unroll
@@ -197,12 +165,6 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
       for (int t = 0; t < TT; t++) accf[j][t] = fmaf((float)(ai[j][t] - bs[t]), sa[t], accf[j][t]);
   }
 
-  if constexpr ((EXL3I_MAD_ABL & 16) != 0) {   // bench: no reduction / epilogue, the raw sums stored (wrong outputs)
-#pragma unroll
-    for (int j = 0; j < NPW; j++)
-      if (h == 0) ((float*)p.y)[cb * 128 + 16 * (wave * NPW + j) + nl] = accf[j][0];
-    return;
-  }
   // ---- the lane pair's halves, x the step, into the WMMA accumulator layout (lane: row l % 16, columns 8 (l / 16) + e)
   const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)EXL3I_I8_STEP);
   float* const tr = lds + 2048 + wave * (NPW * TT * 16);   // [NPW][TT][16] past the epilogue's tiles
@@ -256,6 +218,42 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
   epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc, wave, 0, lane, cb, nl, nl < T, true, lds, svp, q.r16);
 }
 
+// The rows quantised once, before the GEMV when no producer wrote them (AQ form xb): one wave a (matrix,
+// row, 128-feature block), exl3i_a8_actq's arithmetic, into the scratch laid out as AQ's form xb rows
+// (row t at xr + t mats RB, matrix i's plane at i RB), which the GEMV then reads as q.xq.
+__global__ void __launch_bounds__(256) exl3i_mad_rows_kernel(Exl3iGemm q) {
+  const Exl3r4dGemm& p = q.g;
+  const Planes w = planes_of(p, 0);
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int K = w.cols, nkb = K / 128, mats = w.suh1 != w.suh ? 2 : 1;
+  const long long task = (long long)blockIdx.x * 8 + (int)threadIdx.x / WAVE32;
+  if (task >= (long long)mats * p.T * nkb) return;   // wave-uniform
+  const int kb = (int)(task % nkb), t = (int)(task / nkb % p.T), mat = (int)(task / nkb / p.T);
+  typedef const __attribute__((address_space(1))) v2u* gv2;
+  const v2u xv = *(gv2)((gu8)(const unsigned char*)p.x + ((size_t)t * p.x_pitch + kb * 128 + 4 * lane) * 2);
+  const v2u sv = *(gv2)((gu8)(const unsigned char*)(mat ? w.suh1 : w.suh) + (size_t)(kb * 128 + 4 * lane) * 2);
+  const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
+  float m = 0.0f;
+  m = fmaxf(m, amax4(v));
+  m = wave_max(m);
+  const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
+  const unsigned q4 = quant4(v, inv);
+  const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
+  unsigned char* const rb = (unsigned char*)p.xr + ((size_t)t * mats + mat) * RB;
+  v4u o;
+#pragma unroll
+  for (int e = 0; e < 4; e++) o[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
+  *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
+  int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
+  s4 += __shfl_xor(s4, 2, WAVE32);
+  s4 += __shfl_xor(s4, 4, WAVE32);
+  s4 += __shfl_xor(s4, 8, WAVE32);
+  s4 += __shfl_xor(s4, 16, WAVE32);
+  if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
+  if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
+}
+
+
 template <class R, int TT>
 static const void* mad_fn(int npw, bool ks) {
   if (npw != EXL3I_MAD_NPW) return nullptr;
@@ -277,6 +275,19 @@ static int exl3i_mad_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   const void* fn = TT == 1 ? mad_fn<R, 1>(npw, ks) : TT == 2 ? mad_fn<R, 2>(npw, ks)
                  : TT == 4 ? mad_fn<R, 4>(npw, ks) : mad_fn<R, 8>(npw, ks);
   if (!fn) return RAD_E_SHAPE;
+  if (!q.xq) {   // no producer wrote the rows: the pre-pass quantises them once into the scratch
+    {
+      const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;
+      const long long tasks = (long long)mats * T * nkb;
+      void* pargs[] = {&q};
+      if (hipLaunchKernel((const void*)exl3i_mad_rows_kernel, dim3((unsigned)((tasks + 7) / 8)), dim3(256), pargs, 0,
+                          (hipStream_t)stream) != hipSuccess)
+        return RAD_E_DEVICE;
+      q.xq = (const unsigned char*)a->xr;
+      q.xq_ld = (int64_t)mats * EXL3I_MAD_ROW_BYTES(a->cls[0].cols);
+      q.xq_plane = 0;
+    }
+  }
   void* qargs[] = {&q};
   dim3 grid((unsigned)(a->y_cols / 128), 1u, ks ? (unsigned)q.ksn : 1u);
   dim3 block((unsigned)(8 / npw * WAVE32));

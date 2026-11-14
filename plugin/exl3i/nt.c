@@ -318,12 +318,59 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     const int kind = act_kind(a);
     /* AQ: a producer that wrote the planes may have left `a` stale (exl3i_abi.h), so aq is never passed over here */
     const RadTensor* aq = a->n_t > EXL3I_OPD_AQ ? rad_arg_in(a, EXL3I_OPD_AQ) : 0;
-    if (aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0 &&
-        (kind != EXL3_ACT_A8G || q.g.T < a8_min_rows()))
+    const int aq_on = aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0;
+    /* version 4: a mad a8g128 launch of 1 .. EXL3I_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
+    const int aq_xb = aq_on && cb == EXL3I_CB_MAD && kind == EXL3_ACT_A8G && q.g.T <= EXL3I_AQ_XB_MAX_ROWS;
+    if (aq_on && !aq_xb && (kind != EXL3_ACT_A8G || q.g.T < a8_min_rows()))
         return RAD_E_SHAPE;
+    if (aq_xb) {
+        const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
+        const int mats = q.g.cls[0].suh1 ? 2 : 1;
+        const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols, at = mad_region_bytes(T, K), kb = ks_bytes(T, N, K);
+        Exl3Act am;
+        const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
+        if (!ac || exl3_act_parse(ac, &am) != 0 || am.group != 128) return RAD_E_SHAPE;
+        if (np < 1 || np > EXL3I_AQ_MAX_PLANES || p0 < 0 || p0 + mats > np) return RAD_E_SHAPE;
+        if (aq->rank != 2 || aq->shape[0] < T || rad_dtype_bytes(aq->dtype, 1) != 1 ||
+            aq->stride[0] < exl3i_aq_xb_row_bytes(K, (int)np) || aq->stride[0] % 256)
+            return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(aq->data, 256)) return RAD_E_ALIGN;
+        q.xq = (const unsigned char*)aq->data;
+        q.xq_ld = aq->stride[0];
+        q.xq_plane = (int32_t)p0;
+        q.ksn = 1;
+        q.part = 0;
+        if (kb > 0 && a->scratch && a->scratch_bytes >= at + kb) {
+            q.ksn = ks_slices(T, N, K);
+            q.part = (float*)((char*)a->scratch + at);
+        }
+        return exl3i_launch_mad_gemv(&q, EXL3I_MAD_NPW, s);
+    }
     if (kind != EXL3_ACT_F16) {
         if (q.g.T >= a8_min_rows()) return kind == EXL3_ACT_A4G ? a4_launch(a, s) : a8_launch(a, s);
         q.g.raw = 0;   /* below the threshold: nt_pass (the arena holds the region, not T2's chunk) */
+        if (cb == EXL3I_CB_MAD && q.g.T > EXL3I_MAD_MAX_ROWS && mad_gemv_on(a) && env_i("EXL3I_MAD_SPLIT", 0, 0)) {
+            /* test knob (whole-model KLD through the decode GEMV): the launch as 8-row GEMV pieces */
+            const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols, at = mad_region_bytes(EXL3I_MAD_MAX_ROWS, K);
+            const int64_t kb = ks_bytes(EXL3I_MAD_MAX_ROWS, N, K);
+            const RadTensor* y = rad_arg_in(a, EXL3I_OPD_Y);
+            if (!q.g.xr || a->scratch_bytes < at) return RAD_E_SCRATCH;
+            for (int64_t r0 = 0; r0 < T; r0 += EXL3I_MAD_MAX_ROWS) {
+                Exl3iGemm p = q;
+                p.g.T = p.g.n_tok = (int32_t)(T - r0 < EXL3I_MAD_MAX_ROWS ? T - r0 : EXL3I_MAD_MAX_ROWS);
+                p.g.x = (const char*)q.g.x + r0 * q.g.x_pitch * 2;
+                p.g.y = (char*)q.g.y + rad_dtype_bytes(y->dtype, r0 * q.g.y_pitch);
+                p.ksn = 1;
+                p.part = 0;
+                if (kb > 0 && a->scratch_bytes >= at + kb) {
+                    p.ksn = ks_slices(p.g.T, N, K);
+                    p.part = (float*)((char*)a->scratch + at);
+                }
+                const int r = exl3i_launch_mad_gemv(&p, EXL3I_MAD_NPW, s);
+                if (r != RAD_OK) return r;
+            }
+            return RAD_OK;
+        }
         if (cb == EXL3I_CB_MAD && q.g.T <= EXL3I_MAD_MAX_ROWS && mad_gemv_on(a)) {   /* the byte-sum GEMV */
             const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols, at = mad_region_bytes(T, K), kb = ks_bytes(T, N, K);
             if (q.g.xr && a->scratch_bytes >= at) {
@@ -498,6 +545,8 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     int planes, pre;
     int rc = exl3i_aq_parse(a->p, a->n_p, &M, &K, &planes, &pre);
     if (rc != RAD_OK) return rc;
+    const int form = exl3i_aq_form_parse(rad_param_gets(a->p, a->n_p, "form", 0));
+    const int64_t rowb = form == EXL3I_AQ_FORM_XB ? exl3i_aq_xb_row_bytes(K, planes) : exl3i_aq_row_bytes(K, planes);
     if (a->n_t < EXL3I_AQ_N_OPD_MIN) return RAD_E_INVAL;
     const RadTensor* x = rad_arg_in(a, EXL3I_AQ_X);
     const RadTensor* o = rad_arg_in(a, EXL3I_AQ_OUT);
@@ -510,9 +559,11 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     if (rad_dtype_bytes(o->dtype, 1) != 1) return RAD_E_DTYPE;
     const int64_t xw = flat_width(x), T = x->shape[0];
     if (xw < (pre == EXL3I_AQ_PRE_SILU_MUL ? 2 * K : K) || T < 1 || o->rank != 2 || o->shape[0] < T ||
-        o->stride[0] < exl3i_aq_row_bytes(K, planes) || o->stride[0] % 4)
+        o->stride[0] < rowb || o->stride[0] % (form == EXL3I_AQ_FORM_XB ? 256 : 4) ||
+        (form == EXL3I_AQ_FORM_XB && T > EXL3I_AQ_XB_MAX_ROWS))
         return RAD_E_SHAPE;
-    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 || !rad_ptr_aligned(o->data, 16)) return RAD_E_ALIGN;
+    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 || !rad_ptr_aligned(o->data, form == EXL3I_AQ_FORM_XB ? 256 : 16))
+        return RAD_E_ALIGN;
     Exl3iAqArgs q;
     memset(&q, 0, sizeof q);
     for (int i = 0; i < planes; ++i) {
@@ -552,6 +603,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     q.planes = planes;
     q.x_bf16 = x->dtype == RAD_BF16;
     q.pre = pre;
+    q.form = form;
     return exl3i_aq_actq(&q, s);
 }
 
@@ -630,7 +682,11 @@ int exl3i_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
         out->dtype = RAD_F32; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;
         if (pre != EXL3I_AQ_PRE_RMSNORM) out->flags = RAD_OPD_F_ABSENT;
     }
-    else if (operand == EXL3I_AQ_OUT) { out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M; out->shape[1] = exl3i_aq_row_bytes(K, planes); }
+    else if (operand == EXL3I_AQ_OUT) {
+        const int form = exl3i_aq_form_parse(rad_param_gets(p, n_p, "form", 0));
+        out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M;
+        out->shape[1] = form == EXL3I_AQ_FORM_XB ? exl3i_aq_xb_row_bytes(K, planes) : exl3i_aq_row_bytes(K, planes);
+    }
     else {
         out->dtype = RAD_F16; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;
         if (operand - EXL3I_AQ_S0 >= planes) out->flags = RAD_OPD_F_ABSENT;

@@ -50,6 +50,7 @@ typedef struct Exl3iAqArgs {
     int64_t      x_pitch, out_ld, x2_pitch, h_pitch;
     float        eps, wadd;
     int32_t      M, K, planes, x_bf16, pre, g_f32;
+    int32_t      form;       /* EXL3I_AQ_FORM_* (exl3i_abi.h): int8 planes, or xb (the mad GEMV's rows; version 4) */
 } Exl3iAqArgs;
 int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream);
 
