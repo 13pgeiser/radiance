@@ -3,12 +3,15 @@
  * Derived from Radiance's arch/common/rad_block_attn_gated.h:
  * Replaces projection gemm_nt declarations (op_qg, op_kp, op_vp, op_o) with exl3_dense.
  * Keeps RMSNorm, RoPE (M-RoPE partial rotary), Q/K head norms, sigmoid/gate, kv_store, attn_paged.
+ * At decode heights the head norms, the rotary and kv_store may run as one qk_norm_rope_gate_kv_store (exl3_fuse.h qk),
+ * and the output gate's sigmoid and product as one act_mul (exl3_fuse.h gate).
  */
 #ifndef RAD_BLOCK_ATTN_GATED_EXL3_H
 #define RAD_BLOCK_ATTN_GATED_EXL3_H
 
 #include <arch/rad_arch.h>
 #include "exl3_dense_op.h"
+#include "exl3_fuse.h"
 
 namespace qwen35_exl3 {
 
@@ -25,6 +28,7 @@ struct AttnGatedEXL3 {
         rad_buf gate = 0;   /* [max_tok, q_dim]   sigmoid of the de-interleaved gate */
         rad_buf attn = 0;   /* [max_tok, q_dim]   attention output, then gated in place */
         Exl3AqBuf* aq = nullptr;   /* AQ's shared row buffer (exl3_dense_op.h) */
+        rad_buf cos_sin = 0;  /* [exl3_rope_rows, rot] f32, filled once a step by the model's rope_table; 0: no qk fusion */
     };
 
     struct Src {
@@ -52,10 +56,16 @@ struct AttnGatedEXL3 {
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op op_attn = 0, op_kv_store = 0, op_sigmoid = 0, op_gate = 0;
     rad_op op_o = 0, op_ar = 0, op_add = 0;
+    rad_op op_addnorm = 0;   /* exl3_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
+    /* exl3_fuse.h qk: q / k norms, rotary and kv_store in one launch up to qk_rows rows, 0 if not served */
+    rad_op  op_qk_kv = 0;
+    int64_t qk_rows = 0;
+    rad_op  op_gate_act = 0;   /* exl3_fuse.h gate: sigmoid(gate) * attn in one launch, 0 if not served */
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
+    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
 };
 
 inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
@@ -115,6 +125,7 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
+    op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
                                w.aq, w.x, 0, w_norm, 0));
@@ -161,6 +172,26 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                          RAD_NOWEIGHTS),
                      {w.k, w.v}, {});
 
+    /* exl3_fuse.h qk: the prologue with the cache store folded in, declared after attn_paged (the cache block size is
+     * read back from it). The kernel rotates NeoX pairs from a table filled at one rotary component a token, exact when
+     * the components agree: step() takes it only then. No gate_out: sigmoid reads the gate in qg as before. */
+    const bool rope_neox = !std::strcmp(mode, "neox") || !std::strcmp(mode, "mrope") || g.rope_mc;
+    if (w.cos_sin && rope_neox && exl3_fuse_on(EXL3_FUSE_QK) && rad_op_declared(b, "qk_norm_rope_gate_kv_store")) {
+        const int64_t rows = exl3_qk_rows(g);
+        const rad_op o = RAD_OP(b, "qk_norm_rope_gate_kv_store",
+                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", g.head_dim),
+                                           RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv),
+                                           RAD_INT("rot", n_rot), RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
+                                           RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1),
+                                           RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                           RAD_STR("kv_dtype", g.kv_dtype)),
+                                RAD_WEIGHTS(w_q_norm, w_k_norm));
+        if (o && rad_op_resolved(b, o)) {
+            op_qk_kv = rw(b, o, {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
+            qk_rows = rows;
+        }
+    }
+
     op_sigmoid = rw(b, RAD_OP(b, "sigmoid",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                    RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
@@ -172,6 +203,16 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                 RAD_STR("dtype", g.dtype)),
                      RAD_NOWEIGHTS),
                  {w.attn, w.gate}, {w.attn});
+
+    /* exl3_fuse.h gate: (token, head) rows of head_dim as the sigmoid's, the gate read in place in qg, the product
+     * written over the attention output as mul writes it */
+    if (exl3_fuse_on(EXL3_FUSE_GATE) && rad_op_declared(b, "act_mul")) {
+        const rad_op o = RAD_OP(b, "act_mul",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head), RAD_INT("n", g.head_dim),
+                                           RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
+                                RAD_NOWEIGHTS);
+        if (o && rad_op_resolved(b, o)) op_gate_act = rw(b, o, {w.qg, w.attn}, {w.attn});
+    }
 
     RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, q_dim, "mul", 0.0, 0.0, g.act_dtype, {&wt_o}, w.aq, w.attn, w.gate, 0, 0));
     op_o = decl_exl3_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, w.h, &aq_o, 0);
@@ -194,7 +235,7 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     return RAD_OK;
 }
 
-inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch) const {
+inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -203,21 +244,28 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
 
     /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes q / k / v's planes, not h */
-    const Exl3Aq* aqi = aq_in.issue(c, T);
-    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_exl3_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi);
     issue_exl3_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi);
     issue_exl3_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi);
 
-    RAD_ISSUE_N(c, op_q_norm, T * g.n_head,
-                bcol(w.qg, 0, g.head_dim, T), RAD_W(w_q_norm), brows(w.q, T));
-    RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
-                brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
-    RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
-    RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+    if (op_qk_kv && T <= qk_rows && !rope_mixed(batch)) {
+        RAD_ISSUE_N(c, op_qk_kv, T,
+                    brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
+                    RAD_W(w_q_norm), RAD_W(w_k_norm),
+                    brows(w.q, T), brows(w.k, T), RAD_NONE,
+                    brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+    } else {
+        RAD_ISSUE_N(c, op_q_norm, T * g.n_head,
+                    bcol(w.qg, 0, g.head_dim, T), RAD_W(w_q_norm), brows(w.q, T));
+        RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
+                    brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+        RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
+        RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
 
-    RAD_ISSUE(c, op_kv_store,
-              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+        RAD_ISSUE(c, op_kv_store,
+                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+    }
 
     RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                 brows(w.q, T), kv_cache(kv, layer),
@@ -227,15 +275,22 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch) const {
                 praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                 brows(w.attn, T));
 
-    RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
-                bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
-    /* AQ: the gate's product goes straight to o's plane */
-    const Exl3Aq* aqo = aq_o.issue(c, T);
-    if (!aqo) RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
+    /* AQ: the gate's product goes straight to o's plane; else one act_mul where served, else sigmoid then mul */
+    const bool aq_takes = aq_o.op && T >= aq_o.min_rows;
+    const Exl3Aq* aqo = nullptr;
+    if (op_gate_act && !aq_takes) {
+        RAD_ISSUE_N(c, op_gate_act, T * g.n_head,
+                    bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn, T), brows(w.attn, T));
+    } else {
+        RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
+                    bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
+        aqo = aq_o.issue(c, T);
+        if (!aqo) RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
+    }
 
     issue_exl3_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+    if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
 
 }  /* namespace qwen35_exl3 */

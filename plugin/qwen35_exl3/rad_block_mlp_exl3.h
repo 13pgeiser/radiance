@@ -5,12 +5,14 @@
  * half in rows [0, n_ff) on the suh plane, the up half in rows [n_ff, 2n_ff) on the suh1
  * plane), served by one dense EXL3 op (N = 2*n_ff, the kernel's stacked path) feeding
  * silu_mul, plus op_down. Keeps RMSNorm, silu_mul, and all-reduce / residual add.
+ * The residual add may be left to the next block's norm and this norm may take the previous block's (exl3_fuse.h).
  */
 #ifndef RAD_BLOCK_MLP_EXL3_H
 #define RAD_BLOCK_MLP_EXL3_H
 
 #include <arch/rad_arch.h>
 #include "exl3_dense_op.h"
+#include "exl3_fuse.h"
 
 namespace qwen35_exl3 {
 
@@ -41,10 +43,12 @@ struct MlpEXL3 {
     Exl3Aq aq_in{}, aq_down{};   /* AQ: the norm for gate_up (its two planes), silu_mul for down */
 
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
+    rad_op op_addnorm = 0;   /* exl3_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                  const Src& src);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
+    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
 };
 
 inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
@@ -77,6 +81,7 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)),
                  {w.x}, {w.h});
+    op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_gate_up}, w.aq, w.x,
                                0, w_norm, 0));
@@ -110,17 +115,16 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
     return RAD_OK;
 }
 
-inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch) const {
+inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
     const int64_t T = batch->n_tok;
     /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes gate_up's planes, silu_mul down's */
-    const Exl3Aq* aqi = aq_in.issue(c, T);
-    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
     const Exl3Aq* aqd = aq_down.issue(c, T);
     if (!aqd) RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
     issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h, aqd);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+    if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
 
 }  /* namespace qwen35_exl3 */
