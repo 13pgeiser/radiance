@@ -129,6 +129,7 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
 
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
                                w.aq, w.x, 0, w_norm, 0));
+    if (exl3_fuse_on(EXL3_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (exl3_fuse.h) */
     op_qg = decl_exl3_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
                            Exl3Aq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
     op_kp = decl_exl3_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in,

@@ -559,7 +559,8 @@ int exl3i_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncodi
 /* ------------------------------------------------------------------ exl3i_actq (AQ, exl3i_abi.h version 3) */
 
 /* x [M, K] f16 | bf16 ([M, 2K] bf16 for silu_mul), s0 .. s(planes - 1) f16 [K], out u8 [>= M, >= exl3i_aq_row_bytes(K,
- * planes)], pitch % 4; pre rmsnorm: g f32 | bf16 [K]; pre mul: x2 bf16 [M, K]; h (optional) bf16 [M, K]. */
+ * planes)], pitch % 4; pre rmsnorm: g f32 | bf16 [K]; pre mul: x2 bf16 [M, K]; h (optional) bf16 [M, K]; res = 1 (pre
+ * rmsnorm, version 5): res and xo bf16 [M, K]. */
 int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     int64_t M, K;
     int planes, pre;
@@ -573,6 +574,8 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     const RadTensor* x2 = a->n_t > EXL3I_AQ_X2 ? rad_arg_in(a, EXL3I_AQ_X2) : 0;
     const RadTensor* gn = a->n_t > EXL3I_AQ_G ? rad_arg_in(a, EXL3I_AQ_G) : 0;
     const RadTensor* h = a->n_t > EXL3I_AQ_H ? rad_arg_in(a, EXL3I_AQ_H) : 0;
+    const RadTensor* res = a->n_t > EXL3I_AQ_RES ? rad_arg_in(a, EXL3I_AQ_RES) : 0;
+    const RadTensor* xo = a->n_t > EXL3I_AQ_XO ? rad_arg_in(a, EXL3I_AQ_XO) : 0;
     if (!x || !o || !x->data || !o->data) return RAD_E_INVAL;
     if (x->dtype != RAD_BF16 && x->dtype != RAD_F16) return RAD_E_DTYPE;
     if (pre != EXL3I_AQ_PRE_NONE && x->dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -613,6 +616,18 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
         if (!rad_ptr_aligned(h->data, 8) || (h->stride[0] * 2) % 8) return RAD_E_ALIGN;
         q.h = h->data;
         q.h_pitch = h->stride[0];
+    }
+    if (exl3i_aq_res(a->p, a->n_p)) {   /* version 5: x + res into xo, then the norm */
+        if (!res || !res->data || !xo || !xo->data) return RAD_E_INVAL;
+        if (res->dtype != RAD_BF16 || xo->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (flat_width(res) < K || res->shape[0] < T || flat_width(xo) < K || xo->shape[0] < T) return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(res->data, 8) || (res->stride[0] * 2) % 8 || !rad_ptr_aligned(xo->data, 8) ||
+            (xo->stride[0] * 2) % 8)
+            return RAD_E_ALIGN;
+        q.res = res->data;
+        q.res_pitch = res->stride[0];
+        q.xo = xo->data;
+        q.xo_pitch = xo->stride[0];
     }
     q.x = x->data;
     q.out = (uint8_t*)o->data;
@@ -697,6 +712,10 @@ int exl3i_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     else if (operand == EXL3I_AQ_X2 || operand == EXL3I_AQ_H) {   /* absent unless the pre stage reads / writes it */
         out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = M; out->shape[1] = K; out->fill = RAD_FILL_NORMAL;
         if ((operand == EXL3I_AQ_X2 && pre != EXL3I_AQ_PRE_MUL) || (operand == EXL3I_AQ_H && !pre)) out->flags = RAD_OPD_F_ABSENT;
+    }
+    else if (operand == EXL3I_AQ_RES || operand == EXL3I_AQ_XO) {   /* version 5: with res = 1 only */
+        out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = M; out->shape[1] = K; out->fill = RAD_FILL_NORMAL;
+        if (!exl3i_aq_res(p, n_p)) out->flags = RAD_OPD_F_ABSENT;
     }
     else if (operand == EXL3I_AQ_G) {
         out->dtype = RAD_F32; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;

@@ -4,7 +4,8 @@
  *   addnorm  a block's residual add (x += h) folded into the next block's input norm, or the final norm: add_rmsnorm,
  *            byte-identical to add then rmsnorm (libr4d r4d_fuse.cpp hook). Where the norm itself is folded into AQ's
  *            exl3i_actq (prefill from EXL3I_AQ_MIN_ROWS rows; with mad consumers also the 1-row decode band, form xb)
- *            the add is issued alone before it, as before.
+ *            the add goes into the site too (exl3i version 5: actq's res, add_rmsnorm's bytes; Exl3Aq::declare_res),
+ *            or, where exl3i does not serve that, is issued alone before it.
  *   gdn      gdn_conv_update + gdn_recurrent_update at decode: gdn_conv_recurrent_update (byte-identical, hook), up
  *            to 8 tokens a sequence (its window is a register preload).
  *   qk       the attention prologue at decode heights (<= 64 rows, no media rows): q / k norms, the rotary of q and k
@@ -68,17 +69,17 @@ inline rad_op decl_addnorm(RadBuilder* b, const rad::arch::Geom& g, double wadd,
 }
 
 /* A block's input norm. `pend`: the previous block left its residual add (x += h) to this one -- folded into
- * add_rmsnorm when declared and the norm is not AQ's (Exl3Aq::takes: the A8 rows or the decode band's xb), else issued
- * alone first. Returns the AQ site that served the norm
+ * add_rmsnorm when declared and the norm is not AQ's (Exl3Aq::takes: the A8 rows or the decode band's xb), into AQ's
+ * site when the form it takes has the add (Exl3Aq::res_at, exl3i version 5), else issued alone first. Returns the AQ site that served the norm
  * (Exl3Aq::issue), null when the bf16 norm was written to h. */
 inline const Exl3Aq* issue_in_norm(RadCtx* c, int64_t T, bool pend, rad_op op_add, rad_op op_addnorm, rad_op op_norm,
                                    const Exl3Aq& aq, rad_buf x, rad_buf h, rad_weight w_norm) {
     using rad::arch::brows;
-    if (pend && (!op_addnorm || aq.takes(T))) {
+    if (pend && (aq.takes(T) ? !aq.res_at(T) : !op_addnorm)) {
         RAD_ISSUE(c, op_add, brows(x, T), brows(h, T), brows(x, T));
         pend = false;
     }
-    if (const Exl3Aq* s = aq.issue(c, T)) return s;
+    if (const Exl3Aq* s = aq.issue(c, T, pend)) return s;
     if (pend) RAD_ISSUE(c, op_addnorm, brows(x, T), brows(h, T), RAD_W(w_norm), brows(h, T));
     else      RAD_ISSUE(c, op_norm, brows(x, T), RAD_W(w_norm), brows(h, T));
     return nullptr;
