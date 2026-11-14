@@ -506,6 +506,15 @@ rad_op rad_decl_op(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
+#ifdef __cplusplus
+#define RAD_PARAMS(...)   ::rad::detail::param_arr(__VA_ARGS__), \
+                          ::rad::detail::param_cnt(__VA_ARGS__)
+#define RAD_NOPARAMS      ((const RadParam*)0), 0
+#define RAD_WEIGHTS(...)  ::rad::detail::weight_arr(__VA_ARGS__), \
+                          ::rad::detail::weight_cnt(__VA_ARGS__)
+#define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
+#define RAD_OP(b, op, ...) rad_decl_op((b), (op), __VA_ARGS__)
+#else
 #define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
 #define RAD_NOPARAMS      ((const RadParam*)0), 0
@@ -513,6 +522,7 @@ rad_op rad_decl_op(RadBuilder* b, const char* op,
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...) rad_decl_op((b), (op), __VA_ARGS__)
+#endif
 
 /* An op's buffer operands. rad_decl_op names only weights, which placement moves; the buffer
  * planner needs liveness, i.e. which ops read and write which buffers. A transient with no
@@ -2002,5 +2012,40 @@ uint64_t    rad_arch_pass_key(struct RadCtx* c, const struct RadBatch* batch,
 
 #ifdef __cplusplus
 }   /* extern "C" */
+
+/* C++ wrappers: C99 compound literals cannot take the address of a temporary array in C++,
+ * so the declare macros route through templates that copy the values into thread-local storage
+ * and return a pointer. The declare phase is single-threaded and each pointer is consumed
+ * immediately by the callee, so the shared storage is safe. */
+namespace rad { namespace detail {
+
+template<typename... Args>
+inline const RadParam* param_arr(Args... args) {
+    thread_local RadParam storage[64];
+    int i = 0;
+    ((storage[i++] = args), ...);
+    return storage;
+}
+
+template<typename... Args>
+inline int param_cnt(Args... args) {
+    return sizeof...(Args);
+}
+
+template<typename... Args>
+inline const rad_weight* weight_arr(Args... args) {
+    thread_local rad_weight storage[64];
+    int i = 0;
+    ((storage[i++] = args), ...);
+    return storage;
+}
+
+template<typename... Args>
+inline int weight_cnt(Args... args) {
+    return sizeof...(Args);
+}
+
+}}  /* namespace rad::detail */
+
 #endif
 #endif /* RAD_BUILDER_H */

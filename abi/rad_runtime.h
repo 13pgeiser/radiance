@@ -895,8 +895,10 @@ typedef struct RadOperand {
     ((RadOperand){ RAD_OPK_RAW, (dt), 0, (void*)(ptr), 0, (r), (c) })
 #define RAD_NONE            ((RadOperand){ RAD_OPK_NONE,   RAD_DT_INVALID, 0, 0, 0, 0, 0 })
 
+#ifndef __cplusplus
 #define RAD_OPD(...)  ((const RadOperand[]){ __VA_ARGS__ }), \
                       (int)(sizeof((const RadOperand[]){ __VA_ARGS__ }) / sizeof(RadOperand))
+#endif
 
 /* ================================================================== issue */
 /* The core resolves each weight handle to a pointer, waits on the mover's event if the weight is
@@ -929,8 +931,13 @@ int rad_lane(RadCtx* c, int lane);
 int rad_lane_join(RadCtx* c, int from, int to);
 
 /* Same, with the ranged value taken from the batch. */
+#ifdef __cplusplus
+#define RAD_ISSUE(c, op, ...) ::rad::detail::rad_issue_v((c), (op), RAD_N_BATCH, __VA_ARGS__)
+#define RAD_ISSUE_N(c, op, n, ...) ::rad::detail::rad_issue_v((c), (op), (n), __VA_ARGS__)
+#else
 #define RAD_ISSUE(c, op, ...) rad_issue((c), (op), RAD_OPD(__VA_ARGS__), RAD_N_BATCH)
 #define RAD_ISSUE_N(c, op, n, ...) rad_issue((c), (op), RAD_OPD(__VA_ARGS__), (n))
+#endif
 
 /* Fail the step with a reason. An architecture block's step() returns void, so this is how it
  * refuses a batch shape it does not serve; the engine stops with `what` in the message. Returns
@@ -1038,5 +1045,19 @@ void* rad_buf_ptr(RadCtx* c, rad_buf b);
 
 #ifdef __cplusplus
 }   /* extern "C" */
+
+/* C++ wrappers: C99 compound literals (RAD_OPD) cannot take the address of a temporary array
+ * in C++, so the issue macros route through a template that materialises the operands in a
+ * local array for the duration of the call. */
+namespace rad { namespace detail {
+
+template<typename... Args>
+inline int rad_issue_v(RadCtx* c, rad_op op, int64_t n, Args... args) {
+    const RadOperand arr[] = {args...};
+    return rad_issue(c, op, arr, (int)sizeof...(args), n);
+}
+
+}}  /* namespace rad::detail */
+
 #endif
 #endif /* RAD_RUNTIME_H */
