@@ -2,6 +2,7 @@
 // through its plugin ABI, f16 row against A8 row against A4 row, and the A8 / A4 paths' three passes alone. Usage:
 //   bench_twopass EXL3I.so [--rate 4] [--codebook mul1i8] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a4,a4g128,a4x,phases4] [--csv FILE]
+//                          [--cold]
 // Modes (each a row of the output):
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
 //   a8      row exl3i_gemm_nt_a8, act a8g128: the A8 path from 512 rows, nt_pass below (what serving runs)
@@ -11,8 +12,10 @@
 //   a4, a4g128   row exl3i_gemm_nt_a4, act a4g64 / a4g128 (codebook mul1i4 only): the A4 path from 512 rows
 //   a4x     a4 with EXL3I_A8_MIN_ROWS=16
 //   phases4 the A4 path's passes alone (a4g64): actq4, wdec4, gemm4
-// Weights are random trellis codes at --rate in --codebook (mul1i8, or mul1i4 for the A4 rows; every value is a valid
-// code), a and y bf16 (the graph's). The A4 rows need --codebook mul1i4; the A8 and f16 rows take either.
+// Weights are random trellis codes at --rate in --codebook (mul1i8, mad, or mul1i4 for the A4 rows; every value is a
+// valid code), a and y bf16 (the graph's). mad's a8 row at M 1..8 is the byte-sum GEMV (exl3i_mad.hip.h). --cold: each
+// launch reads its own copy of the record, enough copies for 256 MB (the R9700's 64 MB of L2 + MALL never holds the
+// weight a launch reads, as in a step that streams every layer past it; madgemv.hip's rule). The A4 rows need --codebook mul1i4; the A8 and f16 rows take either.
 // The decode a build carries (exl3i_rate.hip.h's EXL3I_I8_CLOSED / EXL3I_BENCH_IQRH / EXL3I_ABLATE_DECODE, set for the
 // plugin and this binary alike) is printed in the header; the #100 comparison (w29) builds one tree per decode.
 // Each row also prints an FNV-1a digest of y after its last launch (codes and inputs are seeded: two builds whose outputs
@@ -88,7 +91,9 @@ struct Params {
     }
 };
 
-struct DevW { void *rec = nullptr, *suh = nullptr, *suh1 = nullptr, *svh = nullptr; };
+struct DevW { void *rec = nullptr, *suh = nullptr, *suh1 = nullptr, *svh = nullptr; std::vector<void*> cold; };
+static bool COLD = false;
+static int BURST = 0;   // --burst N: the time of N back-to-back launches / N (madgemv.hip's method) instead of each alone
 
 static DevW store(const Shape& s, int m) {
     DevW d;
@@ -106,6 +111,13 @@ static DevW store(const Shape& s, int m) {
     RF->relayout(pa.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, buf.data(), L.bytes);
     HIPCHECK(hipMalloc(&d.rec, buf.size()));
     HIPCHECK(hipMemcpy(d.rec, buf.data(), buf.size(), hipMemcpyHostToDevice));
+    d.cold.push_back(d.rec);
+    if (COLD)
+        for (size_t tot = buf.size(); tot < (256u << 20); tot += buf.size()) {
+            void* c; HIPCHECK(hipMalloc(&c, buf.size()));
+            HIPCHECK(hipMemcpy(c, d.rec, buf.size(), hipMemcpyDeviceToDevice));
+            d.cold.push_back(c);
+        }
     auto vec = [](int n) {
         std::vector<uint16_t> v((size_t)n);
         for (auto& x : v) { _Float16 h = (_Float16)((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f)); std::memcpy(&x, &h, 2); }
@@ -130,10 +142,11 @@ static Stat time_it(F&& f, int reps) {
     for (int i = 0; i < reps; ++i) {
         HIPCHECK(hipEventRecord(a, 0));
         s.rc |= f();
+        for (int j = 1; j < BURST; ++j) s.rc |= f();
         HIPCHECK(hipEventRecord(b, 0));
         HIPCHECK(hipEventSynchronize(b));
         float ms; HIPCHECK(hipEventElapsedTime(&ms, a, b));
-        t.push_back(ms * 1000.0);
+        t.push_back(ms * 1000.0 / (BURST > 1 ? BURST : 1));
     }
     std::sort(t.begin(), t.end());
     s.med = t[t.size() / 2]; s.min = t[0];
@@ -155,6 +168,8 @@ int main(int argc, char** argv) {
         else if (a == "--shapes") shapes = val();
         else if (a == "--modes") modes = val();
         else if (a == "--csv") csvp = val();
+        else if (a == "--cold") COLD = true;
+        else if (a == "--burst") BURST = std::atoi(val().c_str());
         else if (a == "--m") {   // one M or a list: 1,4,16
             const std::string v = val();
             Ms.clear();
@@ -242,7 +257,9 @@ int main(int argc, char** argv) {
                 void* sc = nullptr;
                 if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
                 a.scratch = sc; a.scratch_bytes = sb;
-                const Stat st = time_it([&]() { return row->launch(&a, nullptr) != RAD_OK; }, reps);
+                size_t ci = 0;
+                const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return row->launch(&a, nullptr) != RAD_OK; }, reps);
+                t[1].data = d.rec;
                 if (sc) HIPCHECK(hipFree(sc));
                 return st;
             };
@@ -305,6 +322,7 @@ int main(int argc, char** argv) {
             }
         }
         HIPCHECK(hipFree(x)); HIPCHECK(hipFree(y));
+        for (size_t i = 1; i < d.cold.size(); ++i) (void)hipFree(d.cold[i]);
         hipFree(d.rec); hipFree(d.suh); hipFree(d.svh); if (d.suh1) hipFree(d.suh1);
     }
     // the decoder layer at each M every shape was timed at

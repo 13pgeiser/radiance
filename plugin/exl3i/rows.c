@@ -3,11 +3,12 @@
  *
  * Three rows of exl3i_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
  * exl3i_actq (version 3: the producer-side A8 quantiser, AQ):
- *   exl3i_gemm_nt     act f16, codebook mul1 / mul1i8 / mul1i4: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
- *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mul1i8 / mul1i4: the A8 path (exl3i_a8.h) at launches of
- *                     512 real rows or more, nt_pass below
+ *   exl3i_gemm_nt     act f16, codebook mul1 / mul1i8 / mul1i4 / mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
+ *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mul1i8 / mul1i4 / mad: the A8 path (exl3i_a8.h) at launches
+ *                     of 512 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
+ *                     (exl3i_mad.hip.h, the rows quantised as the A8 path quantises them)
  *   exl3i_gemm_nt_a4  act a4g64 / a4g128, codebook mul1i4: the A4 path (exl3i_a4.h) from 512 rows, nt_pass below
- * Refused at selection, by constraint: a codebook other than mul1 / mul1i8 / mul1i4, an act no row lists (an A8 mode
+ * Refused at selection, by constraint: a codebook other than mul1 / mul1i8 / mul1i4 / mad, an act no row lists (an A8 mode
  * on mul1, an A4 mode on anything but mul1i4 among them: no row computes it), K or N not a multiple of 128 (K of 256
  * for A4); by the shape hook and at launch: a rate
  * exl3i_rate_parse refuses (1/8 steps, 0.125 .. 8); by the scratch hook (declare) and at launch: an A8 group that does
@@ -52,7 +53,7 @@ static int64_t nt_scratch(const RadArgs* a) { return exl3i_nt_scratch(a); }
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mul1 mul1i8 mul1i4"),
+    RAD_CIN("codebook", "mul1 mul1i8 mul1i4 mad"),
     RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
@@ -62,7 +63,7 @@ static const RadConstraint c_nt[] = {
 /* The A8 modes the row lists (exl3_act.h spells any multiple of 128; these are the solver's options, v3.md §1b.3). */
 static const RadConstraint c_a8[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mul1i8 mul1i4"),
+    RAD_CIN("codebook", "mul1i8 mul1i4 mad"),
     RAD_CIN("act", "a8t a8g128 a8g256 a8g512 a8g1024"),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
@@ -96,9 +97,9 @@ static const RadKernelInfo k_rows[] = {
         .computes = "EXL3-V3 dense linear: exl3r4d_gemm_nt's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
                     "decode at any rate m / 16 (integer K exl3r4d's plan, fractional and sub-1 a run-time plan) in "
-                    "mul1, its int8-rounded form mul1i8 or its int4 grid mul1i4",
+                    "mul1, its int8-rounded form mul1i8, its int4 grid mul1i4 or IQR's computed code mad",
         .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "exl3i (rate=, codebook= mul1 | mul1i8 | mul1i4); a f16 or bf16; y bf16, f16 or f32",
+        .dtypes = "exl3i (rate=, codebook= mul1 | mul1i8 | mul1i4 | mad); a f16 or bf16; y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = nt_launch, .scratch = nt_scratch,
@@ -112,10 +113,12 @@ static const RadKernelInfo k_rows[] = {
                     "trellis decoded once into radiance's i8a8 fragment plane (int8 grid index: q, or 2q + 1 for "
                     "mul1i4), radiance's i8a8 prefill tile (activation scale folded a 128-K block), the output rotation "
                     "x the grid step (4 K_INV, or ST4 / 2) / sqrt(128) x svh at the store; below 512 rows "
-                    "exl3i_gemm_nt's f16 kernel on the same weight",
+                    "exl3i_gemm_nt's f16 kernel on the same weight; mad at a8g128 from 1 to 8 rows the byte-sum GEMV "
+                    "(each row quantised as the A8 path does, sudot4(hash, x 0x01010101) a weight, the -126 bias from the "
+                    "rows' sums)",
         .shape = "any M (A8 from 512 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 "
                  "steps",
-        .dtypes = "exl3i (rate=, codebook= mul1i8 | mul1i4); act a8t | a8g128 | a8g256 | a8g512 | a8g1024; a f16 or bf16; "
+        .dtypes = "exl3i (rate=, codebook= mul1i8 | mul1i4 | mad); act a8t | a8g128 | a8g256 | a8g512 | a8g1024; a f16 or bf16; "
                   "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_a8, .n_constraints = N_A8,

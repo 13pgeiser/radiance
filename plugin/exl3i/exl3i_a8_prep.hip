@@ -1,8 +1,8 @@
 // exl3i_a8_prep.hip -- the A8 path's two producer passes (exl3i_a8.h): the rows' rotation and int8 quantisation
 // (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use exl3r4d's / exl3i's device
 // code as is: rotate128_math (so a row's rotated values are the f16 path's, bit for bit, before they are quantised)
-// and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mul1i8), whose values the plane
-// holds as their int8 grid index. Kernel names carry exl3i_ (exl3i_nt.hip.h).
+// and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mul1i8, mad or mul1i4), whose values
+// the plane holds as their int8 grid index. Kernel names carry exl3i_ (exl3i_nt.hip.h).
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -15,6 +15,7 @@
 #include "exl3i_a8_dev.h"
 #include "exl3i_abi.h"   // EXL3I_AQ_PRE_*
 #include "exl3i_8a8.hip.h"
+#include "exl3i_a8q.hip.h"
 
 // ============================================================================= actq
 // One wave a (mat, row, group) task: the group's 128-feature blocks rotated as the f16 path's prep kernel rotates
@@ -22,37 +23,6 @@
 // then each value quantised (exl3i_a8_q) and the scale written once a 128-K block (repeated over the group). NB: the
 // group's blocks held in registers (1, 2, 4, 8 = a8g128 .. a8g1024); 0: any count, rotated twice (absmax, then the
 // values: a8t and the wider groups).
-// The lane's four rotated halves as two v2h. NB: each dword is copied out of the vector before the bit cast:
-// __builtin_bit_cast(v2h, v[1]) on an ext_vector element reads the vector's first element under the card's ROCm
-// clang (core-10.1, 24.0.0git: the cast takes the base's address), so features 2, 3 came back as 0, 1 (w28).
-static __device__ __forceinline__ void halves4(v2u v, v2h* a, v2h* b) {
-  const unsigned w0 = v[0], w1 = v[1];
-  *a = __builtin_bit_cast(v2h, w0);
-  *b = __builtin_bit_cast(v2h, w1);
-}
-
-static __device__ __forceinline__ float amax4(v2u v) {
-  v2h a, b;
-  halves4(v, &a, &b);
-  return fmaxf(fmaxf(fabsf((float)a[0]), fabsf((float)a[1])), fmaxf(fabsf((float)b[0]), fabsf((float)b[1])));
-}
-
-static __device__ __forceinline__ float wave_max(float m) {   // every lane gets the wave's max
-  m = fmaxf(m, dpp_f<0x161>(m));
-  m = fmaxf(m, dpp_f<0x162>(m));
-  m = fmaxf(m, dpp_f<0x164>(m));
-  m = fmaxf(m, dpp_f<0x168>(m));
-  return fmaxf(m, x16_f(m));
-}
-
-static __device__ __forceinline__ unsigned quant4(v2u v, float inv) {
-  v2h a, b;
-  halves4(v, &a, &b);
-  const int q0 = exl3i_a8_q((float)a[0], inv), q1 = exl3i_a8_q((float)a[1], inv);
-  const int q2 = exl3i_a8_q((float)b[0], inv), q3 = exl3i_a8_q((float)b[1], inv);
-  return (unsigned)(q0 & 0xFF) | (unsigned)(q1 & 0xFF) << 8 | (unsigned)(q2 & 0xFF) << 16 | (unsigned)(q3 & 0xFF) << 24;
-}
-
 template <int NB>
 __global__ void __launch_bounds__(256) exl3i_a8_actq_kernel(Exl3iA8Args a) {
   const int lane = (int)threadIdx.x % WAVE32;
@@ -341,6 +311,7 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
   if (a->cb == EXL3I_DEV_CB_MUL1I4) return wdec8_cb<EXL3I_DEV_CB_MUL1I4>(a, stream);
+  if (a->cb == EXL3I_DEV_CB_MAD) return wdec8_cb<EXL3I_DEV_CB_MAD>(a, stream);
   return wdec8_cb<EXL3I_DEV_CB_MUL1I8>(a, stream);   /* mul1i8 (0: an older caller's zeroed block) */
 }
 
@@ -450,13 +421,15 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
                  hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8); RAD_E_UNSUPPORTED when it does not apply (another
+// wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8, mad); RAD_E_UNSUPPORTED when it does not apply (another
 // codebook, no counter block, K > 8192 at M <= 512) or is turned off: the caller runs the two passes.
 // ON by default again since #175 (w137, 11-13; opt-out EXL3I_A8_FUSE=0). It was opt-in from d517103: built with ROCm
 // 7.14 / AMD clang 23 the kernel hung the R9700 on its first launch -- the claim loop's thread-0 branches (above).
+template <int CB>
+static int gemmd_cb(const Exl3iA8Args* a, unsigned* ctl, void* stream);
 extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   const char* e = getenv("EXL3I_A8_FUSE");
-  if ((e && *e && atoi(e) == 0) || !a || a->cb != EXL3I_DEV_CB_MUL1I8) return RAD_E_UNSUPPORTED;
+  if ((e && *e && atoi(e) == 0) || !a || !EXL3I_DEV_CB_I8GRID(a->cb)) return RAD_E_UNSUPPORTED;
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
@@ -466,8 +439,13 @@ extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   if (a->K > 8192 && a->M <= 4 * (int)exl3i_8a8::kPBM) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = exl3i_a8d_ctl_for(stream);
   if (!ctl) return RAD_E_UNSUPPORTED;
+  return a->cb == EXL3I_DEV_CB_MAD ? gemmd_cb<EXL3I_DEV_CB_MAD>(a, ctl, stream)
+                                     : gemmd_cb<EXL3I_DEV_CB_MUL1I8>(a, ctl, stream);
+}
+
+template <int CB>
+static int gemmd_cb(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
   const int m = a->m;
-  constexpr int CB = EXL3I_DEV_CB_MUL1I8;
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if (m % 16 == 0) switch (m / 16) {
     case 1: return gemmd_go<RateInt<1, CB>>(a, ctl, stream);
