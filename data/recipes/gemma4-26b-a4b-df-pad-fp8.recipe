@@ -1,0 +1,47 @@
+# gemma4-26b-a4b-df-pad-fp8.recipe -- gemma-4-26B-A4B-it with its experts padded to 768 wide,
+# its dense arm's intermediate padded to 2176, and z-lab's DFlash drafter, as arch/gemma4 serves
+# it, with the attention and the dense arm's projections block fp8 too.
+#
+#   rad-convert <padded gemma-4-26B-A4B-it checkpoint> --draft-model <gemma-4-26B-A4B-it-DFlash checkpoint> \
+#       --recipe data/recipes/gemma4-26b-a4b-df-pad-fp8.recipe -o gemma4-26b-a4b-df-pad-fp8.rad
+#
+# The padding happens BEFORE conversion, outside the engine: each expert's gate and up gain 64
+# zero rows (704 -> 768) and its down 64 zero columns, moe_intermediate_size becomes 768, and the
+# dense arm's gate and up gain 64 zero rows and its down 64 zero columns (2112 -> 2176),
+# intermediate_size 2176. It is exact -- gelu(0) * 0 = 0 in the added intermediate columns, which
+# meet zero columns of down -- so the padded model computes the original's function. 768 is six
+# whole 128-blocks and 2176 is seventeen, which the block fp8 GEMMs need in both axes, and the
+# gate and up start on a block boundary.
+#
+# The attention's projections (the fused q|k|v on a sliding layer, q and k on the full one, and
+# the output) and the dense arm's gate|up and down take the block fp8 grid: fp8_e4m3 codes with a
+# bf16 scale per 128x128 block, read by gemm_nt_q at fp8a8 over an E4M3 activation the graph
+# quantises beside the op that produces the bf16 plane. A container without these rules serves
+# the same checkpoint's trunk plain bf16 (data/recipes/gemma4-26b-a4b-df-pad768.recipe).
+
+# The attention and the dense arm's projections: block fp8.
+blk.*.attn_qkv.weight                rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_q.weight                  rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_k.weight                  rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.attn_output.weight             rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_gate_up.weight             rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_down.weight                rtn codes=fp8_e4m3 block=128x128 scale=bf16
+
+# Both expert projections block fp8. Everything else as gemma4-26b-a4b-df.recipe says.
+blk.*.ffn_gate_up_exps.*.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+blk.*.ffn_down_exps.*.weight         rtn codes=fp8_e4m3 block=128x128 scale=bf16
+
+# The DFlash drafter's six linears: block fp8 (the drafter only proposes; the trunk verifies).
+dflash.fc.weight                     rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_q.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_k.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_v.weight           rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_output.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.ffn_gate_up.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.ffn_down.weight         rtn codes=fp8_e4m3 block=128x128 scale=bf16
+
+# The drafter's head: the target's tied table again under a name of its own, block fp8, which the
+# draft head reads instead of the bf16 table -- half the widest read on the draft path, for half
+# the table's bytes again (176 MiB a rank at tp 4). Drafts are verified, so this changes what is
+# proposed, never what is accepted.
+dflash.draft_head.weight             rtn codes=fp8_e4m3 block=128x128 scale=bf16
