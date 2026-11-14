@@ -1313,10 +1313,10 @@ static void test_mad(void) {
             for (i = 1; i <= 10; ++i, ++n) {
                 const int64_t T = i <= 8 ? i : i == 9 ? 9 : 511;
                 int ok;
-                rc = run(ra, T <= 8 ? 8 : T, T, sh->N, sh->K, "2.625", 42, "mad", "a8g128", sh->stacked, RAD_BF16, -1, &o);
-                if (T <= 8) {
+                rc = run(ra, T <= 8 ? 8 : T, T, sh->N, sh->K, "2", 32, "mad", "a8g128", sh->stacked, RAD_BF16, -1, &o);
+                if (T <= 2) {   /* the GEMV by itself: T 1, and T 2 below K4 (rate 2 here: past K2 only head-sized N) */
                     const int64_t at = 2 * T * exl3i_mad_row_bytes(sh->K);
-                    ok = rc == RAD_OK && n_mad == 1 && n_nt[3] == 0 && n_actq == 0 && last_mad.g.T == T && last_mad.m == 42 &&
+                    ok = rc == RAD_OK && n_mad == 1 && n_nt[3] == 0 && n_actq == 0 && last_mad.g.T == T && last_mad.m == 32 &&
                          last_mad.cb == EXL3I_CB_MAD && last_mad.g.xr == o.scratch &&
                          (last_mad.ksn == 1 ? last_mad.part == 0 : (const char*)last_mad.part == (const char*)o.scratch + at);
                 } else {
@@ -1330,12 +1330,26 @@ static void test_mad(void) {
                 free_ops(&o);
             }
         }
-        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 .. 8 rows, nt_pass at 9 / 511) at every trunk shape");
+        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 / 2 rows below K4, nt_pass at 3 .. 511) at every trunk shape");
         printf("M dispatch: %d launches, %d wrong\n", n, bad);
     }
     rc = run(ra, 4096, 2048, 34816, 5120, "2.625", 42, "mad", "a8g128", 1, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_actq == 1 && n_gemm == 1 && gemm_log[0].cb == EXL3I_CB_MAD && n_mad == 0, "M: 2048 rows the A8 path, cb mad");
     free_ops(&o);
+    rc = run(ra, 8, 1, 5120, 17408, "2.625", 42, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: K2.625 trunk shape, 1 row, no producer's rows: nt_pass");
+    free_ops(&o);
+    rc = run(ra, 8, 2, 248320, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: the head at K4, 2 rows: nt_pass (2 rows below K4 only)");
+    free_ops(&o);
+    rc = run(ra, 8, 1, 248320, 5120, "4.125", 66, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 1 && n_nt[3] == 0, "M: the head at K4.125, 1 row: the GEMV (a head-sized N)");
+    free_ops(&o);
+    setenv("EXL3I_MAD_GEMV_T", "8", 1);
+    rc = run(ra, 8, 8, 5120, 17408, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 1 && n_nt[3] == 0, "M: EXL3I_MAD_GEMV_T=8: the GEMV at 8 rows");
+    free_ops(&o);
+    unsetenv("EXL3I_MAD_GEMV_T");
     rc = run(ra, 8, 1, 5120, 17408, "4", 64, "mad", "a8g256", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: a8g256 at 1 row: nt_pass (the GEMV is a8g128's)");
     free_ops(&o);

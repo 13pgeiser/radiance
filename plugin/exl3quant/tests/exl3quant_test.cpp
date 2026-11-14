@@ -658,6 +658,70 @@ void test_exl3i_i4() {
     }
 }
 
+/* ------------------------------------------------------------------ exl3i, codebook mad (#177-02 / -03) */
+
+#define EXL3I_A8_WS_TEST 0.027069091796875f   /* 4 K_INV (fp16 0x1EEE), exact */
+std::string DIRM[6];   /* mad / hash levels, one a stamp form (good and bad constants) */
+
+void test_exl3i_mad() {
+    static const char* const stamps[6] = {
+        "[{\"stamp\": \"r\", \"args\": {\"codebook\": \"mad\", \"mad\": {\"a\": \"0xd0474b\", \"b\": \"0x2545f491\"}}}]",   /* rxq */
+        "[{\"stamp\": \"o\", \"args\": {\"codebook\": \"mad\", \"mad_a\": 13649739, \"mad_b\": 625341585}}]",          /* ourq */
+        "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"hash\", \"hash\": \"d0474b-2545f491\"}}]",                      /* w139 */
+        "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mad\", \"mad\": {\"a\": \"0xb5297b\", \"b\": \"0x2545f491\"}}}]",   /* other a */
+        "[{\"stamp\": \"y\", \"args\": {\"codebook\": \"mad\", \"mad_a\": 13649739, \"mad_b\": 1}}]",                  /* other b */
+        "[{\"stamp\": \"z\", \"args\": {\"codebook\": \"hash\", \"hash\": \"d0474b-2545f491-m1bdfe861\"}}]",            /* a map */
+    };
+    for (int i = 0; i < 6; ++i) build_level_i4(&DIRM[i], stamps[i], i == 0);
+    RadEncoding e;
+    int m = 0, cb = 0;
+    for (int i = 0; i < 6; ++i) {
+        Opts o = base(DIRM[i]);
+        o.s("codebook", "mad");
+        const int rc = enc_i("blk.0.ffn_down.weight", 128, 256, o, &e);
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "exl3i mad: stamp form %d %s", i, i < 3 ? "accepted" : "refused (another code)");
+        check(i < 3 ? rc == RAD_OK && exl3i_encoding_read(&e, &m, &cb, nullptr, nullptr, nullptr) == RAD_OK &&
+                          cb == EXL3I_CB_MAD && m == 32 && !std::strcmp(e.transform, "mad/h128/k2")
+                    : rc == RAD_E_DTYPE, msg);
+        Opts o8 = base(DIRM[i]);
+        o8.s("codebook", "mul1i8");
+        std::snprintf(msg, sizeof msg, "exl3i mad: stamp form %d refuses codebook=mul1i8", i);
+        check(enc_i("blk.0.ffn_down.weight", 128, 256, o8, &e) == RAD_E_DTYPE, msg);
+    }
+    Opts oi8 = base(DIRI);   /* an i8 level refuses mad */
+    oi8.s("codebook", "mad");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, oi8, &e) == RAD_E_DTYPE, "exl3i mad: codebook=mad on an i8 level");
+    /* the import: W_hat = the source's tiles read in mad, every value on the int8 grid; decode hook = the oracle */
+    Opts o = base(DIRM[0]);
+    o.s("codebook", "mad");
+    check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, o, &e) == RAD_OK && !std::strcmp(e.transform, "mad/h128/k3"),
+          "exl3i mad: gate_up stacked K3 (mad/h128/k3)");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i mad: down encodes (2)");
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "blk.0.ffn_down.weight", 128, 256, o, &pl) == RAD_OK, "exl3i mad: down imports");
+    const auto ref = what_from_source(TR4_DOWN, 256, 128, 32, EXL3I_CB_MAD);
+    Exl3iView v{};
+    v.rows = 128; v.cols = 256; v.m = 32; v.cb = EXL3I_CB_MAD;
+    v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+    std::vector<float> got((size_t)128 * 256);
+    bool grid = true;
+    check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref, "exl3i mad: W_hat from the record = the source's tiles");
+    for (float x : got) {   /* x = fp16(q 4 K_INV) for an integer q, |q| <= 126 */
+        const float q = std::nearbyint(x / EXL3I_A8_WS_TEST);
+        grid = grid && std::fabs(q) <= 126.0f && (float)(_Float16)(q * EXL3I_A8_WS_TEST) == x;
+    }
+    check(grid, "exl3i mad: every W_hat value is fp16(q 4 K_INV), |q| <= 126");
+    std::vector<const void*> cp;
+    for (auto& p : pl) cp.push_back(p.data());
+    RadQuantWeight w = weight("blk.0.ffn_down.weight", 128, 256);
+    std::vector<float> full((size_t)128 * 256), want((size_t)128 * 256);
+    v.suh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SUH].data());
+    v.svh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SVH].data());
+    check(QI->decode(&e, &w, cp.data(), 0, 128, full.data()) == RAD_OK, "exl3i mad: the decode hook decodes");
+    check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i mad: decode hook = the oracle");
+}
+
 /* ------------------------------------------------------------------ exl3i, rows=r16 (the head in R16 order, #155) */
 
 std::string DIRR, DIRR_BAD;   /* ourq head levels stamped with head_perm: the R16 file / an identity file */
@@ -768,9 +832,10 @@ int main(int argc, char** argv) {
     test_quantize_partial();
     test_exl3i();
     test_exl3i_i4();
+    test_exl3i_mad();
     test_exl3i_r16();
 
-    for (const std::string* d : {&DIR, &DIRI, &DIRI4, &DIRI8C, &DIRR, &DIRR_BAD}) {
+    for (const std::string* d : {&DIR, &DIRI, &DIRI4, &DIRI8C, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());
