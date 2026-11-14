@@ -21,6 +21,11 @@
  *   output.weight             ->  lm_head                     (top-level; the embed fallback is plain)
  *   token_embd.weight         ->  model.language_model.embed_tokens   (exl3i only: a trellis token table, served by
  *                                 exl3i's embed_exl3i from the stored record)
+ *   gemma4_exl3 (Gemma 4 dense) shares the checkpoint's layer prefix and the ffn / k / v names; it adds
+ *   blk.<L>.attn_q.weight     ->  self_attn.q_proj            (q alone: Gemma 4 has no output gate)
+ *   blk.<L>.attn_o.weight     ->  self_attn.o_proj
+ *   blk.<L>.ffn_gate_up.weight stacks mlp.gate_proj | mlp.up_proj as for Qwen's MLP. A Gemma 4 global layer
+ *   (k == v) has no v_proj, hence no blk.<L>.attn_v.weight.
  *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
  *   architecture serves ssm_qkv exl3 beside plain a/b (the GDN ops' optional gate/beta operands).
  * The MoE forms (blk.<L>.ffn_*_exps.<E>.weight) are kept for the qwen4exp architecture.
@@ -61,6 +66,8 @@ struct DenseRule {
 
 static const DenseRule kDense[] = {
     { "attn_qg", { "self_attn.q_proj", nullptr }, false },
+    { "attn_q", { "self_attn.q_proj", nullptr }, false },   /* gemma4_exl3's containers: q alone (no gate) */
+    { "attn_o", { "self_attn.o_proj", nullptr }, false },   /* ...and its o_proj name */
     { "attn_k", { "self_attn.k_proj", nullptr }, false },
     { "attn_v", { "self_attn.v_proj", nullptr }, false },
     { "attn_out", { "self_attn.o_proj", nullptr }, false },

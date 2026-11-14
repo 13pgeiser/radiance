@@ -43,6 +43,17 @@ The `qwen35_exl3` architecture's (this tree) container names, mapped to the chec
 | `output.weight` | `lm_head` (the embed fallback stays plain) |
 | `token_embd.weight` | `model.language_model.embed_tokens`, a trellis token table (served by the exl3i plugin's embedding gather from the stored record) |
 
+The `gemma4_exl3` architecture (Gemma 4 dense, same checkpoint layer prefix `model.language_model.layers.<L>`)
+uses the same table where the names meet, and these two beside it:
+
+| container | source |
+|-----------|--------|
+| `blk.<L>.attn_q.weight` / `attn_k` / `attn_v` / `attn_o` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
+| `blk.<L>.ffn_gate_up.weight` (stacked) / `ffn_down` | `mlp.gate_proj` \| `up_proj` (gate rows first, up second, suh and suh.1) / `mlp.down_proj` |
+
+A Gemma 4 global layer reads V from K and has no `v_proj`: no `blk.<L>.attn_v.weight` there. Embedding, head,
+norms, the assistant head and the vision tower are not EXL3 weights and stay on their stock paths.
+
 `blk.<L>.ssm_in.weight` is REFUSED by name: this model's fused q\|k\|v\|a\|b is 10416 rows, not in 128s, so the
 architecture serves `ssm_qkv` (exl3) beside plain bf16 `ssm_a` / `ssm_b`. A layer may hold its a / b as one trellis
 instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
