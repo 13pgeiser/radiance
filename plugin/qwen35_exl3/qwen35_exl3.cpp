@@ -19,6 +19,7 @@
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"
+#include "exl3i_rerank.h"
 #include "rad_block_attn_gated_exl3.h"
 #include "rad_block_gdn_exl3.h"
 #include "rad_block_mlp_exl3.h"
@@ -95,7 +96,8 @@ static Model g_model[MAX_RANKS];
 /* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2 (radiance 1.17.0), unchanged but for what this trunk does not
  * have: no prefetch beside all-reduces (exl3i weights serve at tp 1), and candidates are rescored against a copy of
  * the original lm_head the recipe adds (`dflash.rerank_head`, below) instead of the target's head (logit_rerank reads
- * an fp8 or int8 head; this one is exl3 / exl3i or bf16). The draft head (`dflash.draft_head`, the block's) maps the
+ * an fp8 or int8 head; this one is exl3 / exl3i or bf16) -- or, with no copy and an exl3i head, against that head
+ * itself by exl3i_rerank (#180-02). The draft head (`dflash.draft_head`, the block's) maps the
  * checkpoint's lm_head too, so both come from the bf16 original whatever head the trunk imports. Its geometry, KV
  * group (the window, at absolute layers base_layer..), activations, the selector's planes and the drafter declaration
  * are stock's. */
@@ -209,9 +211,34 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             m.df.top_w = Dflash2::kRerankR;
         }
     }
-    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
+    /* No copy and an exl3i head (#180-02, w155): exl3i_rerank rescores the candidates against the trunk's own
+     * output.weight, read where exl3i_dense's layout put it (the same stored form, so no byte more of VRAM): the value
+     * exl3i_dense's decode form -- what scores the verify rows -- writes at that row, to f32 rounding
+     * (include/exl3i_rerank.h). Only where a kernel serves it, at tp 1 (exl3i heads serve whole); QWEN35_EXL3_RERANK=0
+     * keeps the coarse head's own scores (the A/B). */
+    if (!m.df.w_lm && m.wt_head.is_exl3i && dg.world <= 1 && rad_op_declared(b, EXL3I_OP_RERANK)) {
+        const char* ev = std::getenv("QWEN35_EXL3_RERANK");
+        if (!(ev && ev[0] == '0' && !ev[1])) {
+            const rad_weight hw[3] = { m.wt_head.w_codes, m.wt_head.w_suh, m.wt_head.w_svh };
+            RadParam rp[] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2::kRerankR), RAD_INT("N", m.g.n_vocab),
+                              RAD_INT("K", m.g.n_embd), RAD_STR("rate", m.wt_head.rate),
+                              RAD_STR("codebook", m.wt_head.cb_name) };
+            const rad_op o = rad_decl_op(b, EXL3I_OP_RERANK, rp, 6, hw, 3);
+            if (o && rad_op_resolved(b, o)) {
+                m.df.op_rr_ext = o;
+                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
+                m.df.top_w = Dflash2::kRerankR;
+            }
+        }
+    }
+    const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
     dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
     dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
+    if (m.df.op_rr_ext) {
+        const rad_buf rd[2] = { dw.sel_h, dw.cand }, wr[2] = { dw.cand, dw.unary };
+        rad_op_reads (b, m.df.op_rr_ext, rd, 2);
+        rad_op_writes(b, m.df.op_rr_ext, wr, 2);
+    }
     if (Dflash2::head_sharded(dg)) {
         dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
         dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
@@ -265,7 +292,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
              m.n_taps, (long long)dc.steps(), m.df.head_i8 ? "int8" : "2-bit",
-             m.df.w_lm ? "its top 32 rescored against dflash.rerank_head" : "its own scores (no rescoring head)");
+             m.df.w_lm ? "its top 32 rescored against dflash.rerank_head"
+             : m.df.op_rr_ext ? "its top 32 rescored against output.weight itself (exl3i_rerank, no copy)"
+                              : "its own scores (no rescoring head)");
     return RAD_OK;
 }
 

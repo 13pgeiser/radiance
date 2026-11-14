@@ -14,8 +14,11 @@
  * exl3i_rate_parse refuses (1/8 steps, 0.125 .. 8); by the scratch hook (declare) and at launch: an A8 group that does
  * not divide K; at declare, by the layout hook: an encoding whose rate, codebook or shape is not the op's; at launch
  * (nt.c): the same again plus N % 256 with suh.1, the alignments, and an A8 launch past the rows its scratch was
- * sized for. */
+ * sized for.
+ * And exl3i_rerank (include/exl3i_rerank.h, #180-02): the drafter's candidates rescored against an exl3i head in the form
+ * exl3i_dense stores it (its layout hooks: one copy of the head). */
 #include "exl3i.h"
+#include "exl3i_rerank.h"
 #include "rad_abi_layout.h"
 
 #include <string.h>
@@ -91,6 +94,19 @@ static const RadConstraint c_aq[] = {
 };
 #define N_AQ (int)(sizeof c_aq / sizeof c_aq[0])
 
+static int rr_launch(const RadArgs* a, RadStream s) { return exl3i_rerank_launch(a, s); }
+
+/* exl3i_rerank: the device row's candidate ceiling, K and N in 128s */
+static const RadConstraint c_rr[] = {
+    RAD_CGE("M", 1),
+    RAD_CGE("R", 1),
+    RAD_CLE("R", EXL3I_RERANK_MAX_R),
+    RAD_CIN("codebook", "mul1 mul1i8 mul1i4 mad"),
+    RAD_CDIV("K", 128),
+    RAD_CDIV("N", 128),
+};
+#define N_RR (int)(sizeof c_rr / sizeof c_rr[0])
+
 static const RadKernelInfo k_rows[] = {
     {
         .name = "exl3i_gemm_nt", .op = EXL3I_OP_NT, .family = "gemm",
@@ -155,6 +171,20 @@ static const RadKernelInfo k_rows[] = {
         .launch = aq_launch, .opd_shape = exl3i_aq_shape,
         .layout = exl3i_aq_layout, .relayout = exl3i_aq_relayout, .unrelayout = exl3i_aq_unrelayout,
     },
+    {
+        .name = "exl3i_rerank", .op = EXL3I_OP_RERANK, .family = "moe",
+        .computes = "logit_rerank against an exl3i head (include/exl3i_rerank.h): per row, x x suh rotated to f16 "
+                    "(exl3_dense's rotation), each candidate's 128-row output-Hadamard block of the stored trellis decoded "
+                    "(grid indices x the step for mul1i8 / mad, as the decode form's DQ) and dotted in f32, its element of the "
+                    "output rotation x 1/sqrt(128) x svh -- exl3i_dense's decode-form logit at that row to f32 rounding; "
+                    "then the R re-sorted descending, ties to the lower id, pads last",
+        .shape = "any M; R 1 .. 256; K % 128, N % 128; rates 0.125 .. 8 in 1/8 steps; R16 rows by the record's dtype",
+        .dtypes = "exl3i (rate=, codebook= mul1 | mul1i8 | mul1i4 | mad); x bf16 or f16; idx i32; val, pairs f32",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_rr, .n_constraints = N_RR,
+        .launch = rr_launch, .opd_shape = exl3i_rerank_shape,
+        .layout = exl3i_nt_layout, .relayout = exl3i_nt_relayout, .unrelayout = exl3i_nt_unrelayout,
+    },
 };
 
 #ifndef EXL3I_BUILD_TARGET
@@ -176,8 +206,10 @@ uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
-int                rad_kernel_schema_count(void) { return exl3i_schema_count(); }
-const RadOpSchema* rad_kernel_schema_at(int i) { return exl3i_schema_at(i); }
+int                rad_kernel_schema_count(void) { return exl3i_schema_count() + 1; }
+const RadOpSchema* rad_kernel_schema_at(int i) {
+    return i == exl3i_schema_count() ? exl3i_rerank_schema() : exl3i_schema_at(i);
+}
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
 

@@ -38,6 +38,8 @@ int     exl3i_nt_relayout(const RadParam* p, int n_p, int operand, const RadEnco
                           const RadTensor* planes, int n_planes, void* dst, int64_t dst_bytes);
 int     exl3i_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
                             const void* src, int64_t src_bytes, const RadTensor* planes, int n_planes);
+int     exl3i_rerank_launch(const RadArgs* a, RadStream s);                 /* exl3i_rerank (rerank.c) */
+int     exl3i_rerank_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 void    exl3i_rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out);
 void    exl3i_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out);
 
