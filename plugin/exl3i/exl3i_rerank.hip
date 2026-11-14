@@ -139,6 +139,8 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   const int i = t & 127, hf = t >> 7, st = i >> 4, ct = i & 15;
   // this thread's 16 ring windows (tile rows rt = 0 .. 15 at column ct): exl3i_decode_tile's S, start, salt
   const int ka = c.m >> 4, nb = c.m & 15, RB = 16 * c.m;
+  // the window as one funnel shift: state = ({word wa, word wb} >> sh) & 0xFFFF with sh = 48 - start % 32 in 17 .. 48;
+  // from 32 the window lies in word wa alone (the high word then does not reach the low 16 bits), so (wa, wa) and sh - 32
   int wa[16], wb[16];
   unsigned sh[16], salt[16];
 #pragma unroll
@@ -147,9 +149,11 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
     const int S = ka * (p + 1) + (p >> 4) * nb + (((q + 1) * nb) >> 4);
     int start = S - 16;
     if (start < 0) start += RB;
-    wa[rt] = start >> 5;
-    wb[rt] = wa[rt] + 1 == W ? 0 : wa[rt] + 1;
-    sh[rt] = 48u - (unsigned)(start & 31);
+    const int a = start >> 5;
+    const unsigned s48 = 48u - (unsigned)(start & 31);
+    wa[rt] = a;
+    wb[rt] = s48 >= 32u ? a : (a + 1 == W ? 0 : a + 1);
+    sh[rt] = s48 >= 32u ? s48 - 32u : s48;
     const int d = ka + ((((q + 1) * nb) >> 4) - ((q * nb) >> 4));
     salt[rt] = d ? 0u : (0x9E37u * (unsigned)(q + 1)) & 0xFFFFu;
   }
@@ -157,7 +161,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   const int sw = 8 * W;   // one k step's 8 strips, contiguous in the k-major form
   for (int64_t cc = 0; cc < K / 128; ++cc) {
     __syncthreads();   // the previous chunk's words read (and, the first time, xr / lut written)
-    for (int e = t; e < 8 * sw; e += 256) {
+    for (int e = t; e < 8 * sw; e += 256) {   // (W is loop-invariant: the divisions' reciprocals are hoisted)
       const int tkl = e / sw, o = e - tkl * sw, ss = o / W;
       words[(tkl * 8 + ss) * TW + (o - ss * W)] = c.tiles[((cc * 8 + tkl) * nt + b * 8) * W + o];
     }
@@ -169,8 +173,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
       const uint16_t* xk = xr + cc * 128 + 16 * tkl;
 #pragma unroll
       for (int rt = 0; rt < 16; ++rt) {
-        const unsigned long long w2 = ((unsigned long long)tw[wa[rt]] << 32) | tw[wb[rt]];
-        const unsigned state = ((unsigned)(w2 >> sh[rt]) & 0xFFFFu) ^ salt[rt];
+        const unsigned state = (__builtin_amdgcn_alignbit(tw[wa[rt]], tw[wb[rt]], sh[rt]) & 0xFFFFu) ^ salt[rt];
         acc = fmaf(value_of<CB>(state, lut), h2f(xk[rt]), acc);
       }
     }
