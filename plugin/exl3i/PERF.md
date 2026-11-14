@@ -315,6 +315,20 @@ ctx 8k gen 32, 3 runs a round, 2 rounds, rows interleaved (b8 = 593473b; the two
 | K4.125 mad, the GEMV on the producers' xb rows | **30.36 (×0.90)** | 2,390 (+0.9%) |
 | IQR-V4 iq2r, drafter off (10.89 GB, ~2.1-bit trunk) | 20.29 | 2,597 |
 
+**Correction (w152, 11-14, #179; lead note 11-13 11:00 PM CST).** The mad rows above (b7, b8) ran on a race: KS's arrival
+counters were one block a stream, and the engine starts z's GEMV beside qkv's and k / v beside qg (`rad_kernel_concurrent`;
+on mad's xb rows nothing orders them), so the overlapped launches counted into each other's — mad decode emitted
+non-finite logits after a few tokens (text "!!!!"; greedy decode with logprobs: 0 of 8 requests finish). Fixed by fdd480c
+(counters keyed by (device, stream, output)). Re-measured on fdd480c (box2 card 1, same settings, 2 rounds interleaved,
+server ms / decode step at ctx 0): K2.625 i8 32.53, mad on nt_pass 27.27 (×0.838), the GEMV with its pre-pass 27.17, the
+GEMV on xb rows **25.39 (×0.781**, was 24.96 / ×0.770); K4.125 i8 33.58, nt_pass 31.44 (×0.936), pre-pass 31.44, xb rows
+**30.61 (×0.912**, was 30.36 / ×0.904); with #179's step (qc-exl3-v3-step) 24.82 (×0.763) / 29.95 (×0.892). The xb rows'
+gain over f16 rows is −6.9% / −2.6% (was −8% / −3%); 8k prefill as above. The decode-path KLD (EXL3I_MAD_SPLIT) **stands**:
+a race-free build (every launch ordered) reproduces the rows above byte for byte at both K (the overlapped prefill launches
+did not collide there). On fdd480c that knob's 8-row pieces each key their own counters (distinct y offsets) and use up the
+64 slots, so later pieces run unsplit (deterministic, another f32 order: +0.065% ± 0.29% / −0.22% ± 0.55% vs A8): key the
+pieces by the op's output base before relying on it again. Data: rad-exl3-mix `data/step179/remeasure177/`.
+
 **Most of the gain is the codebook, not the byte-sum form.** mad on today's nt_pass (f16 rows) already takes −16% /
 −6% of the step: its decode (one v_mad_u32_u24 + AND a state, q = S − 126 one packed subtract) is cheaper than
 mul1i8's (packed hash + closed-form grid rounding) and is plain C. Per op, profiled (`--profile-ops`, K2.625), the GEMV
