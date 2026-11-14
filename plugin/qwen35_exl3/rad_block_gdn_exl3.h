@@ -14,6 +14,7 @@
 
 #include <arch/rad_arch.h>
 #include "exl3_dense_op.h"
+#include "exl3_fuse.h"
 
 #include <cmath>
 
@@ -87,10 +88,15 @@ struct GdnEXL3 {
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     rad_op op_out = 0, op_ar = 0, op_add = 0;
+    rad_op op_addnorm = 0;   /* exl3_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
+    /* exl3_fuse.h gdn: conv update + recurrent update in one launch at decode, up to cr_rows tokens a sequence */
+    rad_op  op_cr = 0;
+    int64_t cr_rows = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
+    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
 };
 
 inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -174,6 +180,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                 RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(w_norm)), {w.x}, {w.h});
+    op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
     if (cfg.ab_rows > 0) {
         /* ssm_ab is the site's third consumer: its own plane (its suh is its own after the scale refit), the same
@@ -253,6 +260,25 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                         : std::initializer_list<rad_buf>{w.q, w.k, w.v, w.a, w.b, w.z},
                   {w.o});
 
+    /* exl3_fuse.h gdn: the pair above as one launch, the convolution in the recurrent update's prologue (q, k, v never
+     * reach memory). Its window is a register preload: eight tokens a sequence at most. Optional: the pair otherwise. */
+    if (exl3_fuse_on(EXL3_FUSE_GDN) && rad_op_declared(b, "gdn_conv_recurrent_update")) {
+        const int64_t hi = g.max_tok < 8 ? g.max_tok : 8;
+        const rad_op o = RAD_OP(b, "gdn_conv_recurrent_update",
+                                RAD_PARAMS(RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                           RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
+                                           RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                           RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
+                                           RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")),
+                                RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm));
+        if (o && rad_op_resolved(b, o)) {
+            op_cr = rw(b, o, fused ? std::initializer_list<rad_buf>{w.in, w.ab, w.z}
+                                   : std::initializer_list<rad_buf>{w.in, w.a, w.b, w.z},
+                       {w.o});
+            cr_rows = hi;
+        }
+    }
+
     op_out = decl_exl3_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h);
 
     if (g.world > 1)
@@ -272,7 +298,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     return RAD_OK;
 }
 
-inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
     const int32_t* st_idx = st ? st->state_index : nullptr;
@@ -285,8 +311,7 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
 
     /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes qkv / z's planes (and ssm_ab's, or h for plain a / b) in one
      * launch */
-    const Exl3Aq* aqi = aq_in.issue(c, T);
-    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_exl3_proj(c, op_in, T, wt_in, w.h, w.in, aqi);
     const bool fused = cfg.ab_rows > 0;
     if (fused) {
@@ -307,7 +332,17 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t PT = T - DT;
     const int64_t v_dim = cfg.v_dim();
 
-    if (D > 0) {
+    if (D > 0 && op_cr && qd <= cr_rows) {
+        RAD_ISSUE_N(c, op_cr, qd,
+                    brows(w.in, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                    praw(cv_idx, RAD_I32, D),
+                    ga(DT), gb(DT),
+                    RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
+                    praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    brows(w.z, DT), RAD_W(w_out_norm), brows(w.o, DT),
+                    RAD_NONE, RAD_NONE);
+    } else if (D > 0) {
         RAD_ISSUE_N(c, op_conv_update, qd,
                     brows(w.in, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D), praw(batch->num_accepted, RAD_I32, D),
@@ -348,7 +383,7 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch) const {
 
     issue_exl3_proj(c, op_out, T, wt_out, w.o, w.h);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+    if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
 
 }  /* namespace qwen35_exl3 */

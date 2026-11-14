@@ -23,6 +23,7 @@
 #include "rad_block_attn_gated_exl3.h"
 #include "rad_block_gdn_exl3.h"
 #include "rad_block_mlp_exl3.h"
+#include "exl3_fuse.h"
 
 #include <cassert>
 #include <cstdio>
@@ -54,6 +55,10 @@ struct Model {
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
     /* Full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0, b_attn = 0;
+    /* exl3_fuse.h qk: the rope cos / sin table every attention layer reads ([exl3_rope_rows, n_rot] f32, PERSIST: its
+     * rows outlive the step that wrote them) and its once-a-step fill; 0 when the fusion is off or not served */
+    rad_buf b_rope_cs = 0;
+    rad_op  op_rope_cs = 0;
     /* GDN */
     rad_buf b_in = 0, b_z = 0, b_gq = 0, b_gk = 0, b_gv = 0;
     rad_buf b_ga = 0, b_gb = 0;   /* the GDN gate and beta projections, plain bf16 */
@@ -87,6 +92,10 @@ struct Model {
     int             tok_bits = 0;    /* > 0: token_embd is table-quantised under fwht128 (embed_tq) */
     Exl3DenseWeight wt_head{};
     rad_op          op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    /* exl3_fuse.h addnorm: each block leaves its residual add to the next norm (the last one's to op_final_addnorm);
+     * a block whose norm is not served takes it as a plain add first, so `defer_add` needs only the switch */
+    bool            defer_add = false;
+    rad_op          op_final_add = 0, op_final_addnorm = 0;
 
     std::vector<Layer> layers;
 };
@@ -649,10 +658,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            {m.b_x}, {m.b_x});
     }
 
+    /* exl3_fuse.h qk: the rope table and its fill, declared before the layers that read it; without a fill the
+     * attention blocks keep their norm + rope + store chain. Its band is the fused prologue's (exl3_qk_rows). */
+    if (exl3_fuse_on(EXL3_FUSE_QK) && rad_op_declared(b, "qk_norm_rope_gate_kv_store") &&
+        rad_op_declared(b, "rope_table")) {
+        m.b_rope_cs = decl_b(b, nm.f("rope_cs"), RAD_F32, {exl3_rope_rows(g), m.n_rot}, RAD_BUF_PERSIST);
+        m.op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, exl3_qk_rows(g)), RAD_INT("rot", m.n_rot),
+                                            RAD_F64("theta", g.theta), RAD_F64("scale", g.rope_scale),
+                                            RAD_STR("dtype", "f32")),
+                                 RAD_NOWEIGHTS),
+                          {}, {m.b_rope_cs});
+    }
+
     /* Trunk layers */
     AttnGatedEXL3::Wire aw{};
     aw.x = m.b_x; aw.h = m.b_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
     aw.q = m.b_q; aw.gate = m.b_gate; aw.attn = m.b_attn; aw.aq = &m.aq;
+    aw.cos_sin = m.op_rope_cs ? m.b_rope_cs : 0;
 
     GdnEXL3::Wire gw{};
     gw.x = m.b_x; gw.h = m.b_h; gw.in = m.b_in; gw.a = m.b_ga; gw.b = m.b_gb; gw.ab = m.b_gab; gw.z = m.b_z;
@@ -705,6 +728,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
     }
+    /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved */
+    bool qk_any = false;
+    for (const Layer& lay : m.layers) qk_any = qk_any || (lay.full && lay.attn.op_qk_kv);
+    if (!qk_any) m.op_rope_cs = 0;
 
     /* Final norm and gather */
     m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -712,6 +739,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_F64("eps", g.eps), RAD_F64("wadd", final_wadd), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(m.w_out_norm)),
                          {m.b_x}, {m.b_h});
+    m.op_final_addnorm = decl_addnorm(b, g, final_wadd, m.w_out_norm, m.b_x, m.b_h);
+    m.defer_add = exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
+    if (m.defer_add)   /* the last block's add, when the final norm is not served fused */
+        m.op_final_add = rw(b, RAD_OP(b, "add",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                           RAD_STR("dtype", g.dtype)),
+                                RAD_NOWEIGHTS),
+                            {m.b_x, m.b_h}, {m.b_x});
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -788,11 +823,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_x, batch->n_tok), RAD_NONE);
     }
 
+    /* exl3_fuse.h qk: the rope table's rows for this step, read by every attention layer's fused prologue */
+    if (m.op_rope_cs && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
+        RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
+
+    /* pend: the last block left its residual add (x += h) to the next norm (exl3_fuse.h addnorm) */
+    bool pend = false;
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
-        if (l.full) l.attn.step(c, batch);
-        else        l.gdn.step(c, batch);
-        l.mlp.step(c, batch);
+        if (l.full) l.attn.step(c, batch, pend, m.defer_add);
+        else        l.gdn.step(c, batch, pend, m.defer_add);
+        /* a tapped layer finishes x itself: the tap reads it */
+        bool tap = false;
+        for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
+        l.mlp.step(c, batch, m.defer_add, m.defer_add && !tap);
+        pend = m.defer_add && !tap;
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next layer overwrites */
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] != (int)li) continue;
@@ -801,8 +846,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
     }
 
-    RAD_ISSUE(c, m.op_final_norm,
-              brows(m.b_x, batch->n_tok), RAD_W(m.w_out_norm), brows(m.b_h, batch->n_tok));
+    if (pend && m.op_final_addnorm) {
+        RAD_ISSUE(c, m.op_final_addnorm, brows(m.b_x, batch->n_tok), brows(m.b_h, batch->n_tok), RAD_W(m.w_out_norm),
+                  brows(m.b_h, batch->n_tok));
+    } else {
+        if (pend) RAD_ISSUE(c, m.op_final_add, brows(m.b_x, batch->n_tok), brows(m.b_h, batch->n_tok),
+                            brows(m.b_x, batch->n_tok));
+        RAD_ISSUE(c, m.op_final_norm,
+                  brows(m.b_x, batch->n_tok), RAD_W(m.w_out_norm), brows(m.b_h, batch->n_tok));
+    }
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
