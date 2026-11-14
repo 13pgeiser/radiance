@@ -1080,6 +1080,51 @@ void test_media_and_dflash2() {
     }
     printf("  -> OK (an exl3i head without a copy -> exl3i_rerank over output.weight's own planes, 32 candidates, issued "
            "once in the query pass; a copy -> logit_rerank; off / undeclared / no kernel -> no rescoring)\n");
+    /* #174-03: an exl3i trellis token table (K2.5 mul1i8) and the drafter -> the query pass embeds its block through
+     * embed_exl3i over the trunk's own record / suh / svh (M up to the query rows, 4 x 8), writing df_x, no embed_lookup
+     * anywhere and no all-reduce; issued once in the query pass, lint clean */
+    {
+        RadEncoding te{};
+        assert(exl3i_encoding_make_r16(40, EXL3I_CB_MUL1I8, 0, 248320, 5120, &te) == RAD_OK);
+        RadBuilder b4;
+        b4.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx },
+                    { "token_embd.", te }, { "", enc4 } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
+        assert(qwen35_exl3::declare(&b4, mk.meta(), &ctx) == RAD_OK);
+        assert(b4.drafter.kind == RAD_DRAFT_BLOCK && n_op(b4, "embed_lookup") == 0);
+        std::vector<const RecOp*> em;
+        for (const auto& o : b4.ops) if (o.op == "embed_exl3i") em.push_back(&o);
+        assert(em.size() == 2);
+        int64_t mmax[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            int64_t mm = 0, nv = 0;
+            std::string cbn;
+            for (const auto& p : em[i]->p) {
+                if (p.key == "M") mmax[i] = p.ihi;
+                if (p.key == "m") mm = p.ival;
+                if (p.key == "n_vocab") nv = p.ival;
+                if (p.key == "codebook") cbn = p.sval;
+            }
+            assert(mm == 40 && nv == 248320 && cbn == "mul1i8" && em[i]->w.size() == 3);
+        }
+        for (int i = 0; i < 3; ++i) assert(em[0]->w[i] == em[1]->w[i]);   /* one table, the trunk's */
+        const RecOp* dq = mmax[0] == 32 ? em[0] : em[1];
+        assert((mmax[0] == 32) != (mmax[1] == 32) && dq->writes.size() == 1);
+        rad_buf dfx = 0;
+        for (size_t i = 0; i < b4.bufs.size(); ++i) if (b4.bufs[i].name == "df_x") dfx = (rad_buf)(i + 1);
+        assert(dfx && dq->writes[0] == dfx);
+        const auto ver4 = kit(b4, std::vector<int>(4, 8), {});
+        const auto cx4  = context_pass(b4, *ver4);
+        const auto qp4  = query_pass(b4, 4, 8, 7);
+        const auto v4 = run_passes(b4, qwen35_exl3::step, { ver4.get(), cx4.get(), qp4.get() });
+        assert(steps_ok(v4) && report_lint(lint_step(b4, view(v4))) == 0);
+        int issued = 0;
+        for (const auto& is : v4[2]->issues) { const auto* o = b4.op_of(is.op); issued += o == dq; }
+        assert(issued == 1);
+    }
+    printf("  -> OK (an exl3i token table: the drafter's block embedded by embed_exl3i over the trunk's planes, no "
+           "embed_lookup, issued once in the query pass)\n");
 }
 
 int main() {
