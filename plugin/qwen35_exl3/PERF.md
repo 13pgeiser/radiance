@@ -1,16 +1,16 @@
 # qwen35_exl3 step pass (w152, #179, 2026-11-13 / 14)
 
 The decode step outside the GEMVs: what the plugin's own small ops cost, what was fused, measured how, and what is left.
-Branch `qc-exl3-v3-step` (on `qc-exl3-v3` fdd480c). Box2 card 1 (R9700, gfx1201, 210 W cap), rad10-perf core (ROCm 10.1).
+Branch `qc-exl3-v3-step` (on `qc-exl3-v3` b83698d; measured on fdd480c / 9f0a059 + the same counter fix). Box2 card 1 (R9700, gfx1201, 210 W cap), rad10-perf core (ROCm 10.1).
 Data: rad-exl3-mix `data/step179/` (per-op tables, e2e, KLD / decode checks, device tests); scripts `v3/bench/step179/`.
 
 ## Commits
 
 | commit | change | bits | test |
 |---|---|---|---|
-| 6fb093e | `exl3_fuse.h`: each block leaves its residual add to the next norm (`add_rmsnorm`, the final norm's too); `gdn_conv_recurrent_update` at decode (≤ 8 tokens a sequence); q / k norm + rope + kv_store as one `qk_norm_rope_gate_kv_store` at ≤ 64 rows (a `rope_table` fill a step); the attention gate's sigmoid · attn as one `act_mul`. libr4d ops, each declared only where a library resolves it; `QWEN35_EXL3_FUSE=0` (or a list `addnorm,gdn,qk,gate`) | identical | `test_fuse` (issue counts at decode / prefill / mixed / verify, off switches, a library resolving none), lint |
-| 3dbf3c4 | `Exl3Aq::takes(T)`: the fusions ask whether AQ's site takes this step (A8 rows, or w150's 1-row xb band on mad) before folding a site's norm or o's gate product | identical | `test_aq` mad case; the old predicate fails it |
-| 2a49430 | exl3i interface 5: `exl3i_actq` pre rmsnorm with `res` = 1 (operands res, xo): x = bf16(x + res) written to xo, then the norm — `add_rmsnorm`'s bytes; the decode band's split rows leave xo / h to the row's last workgroup (counters keyed by (device, stream, xo)). `Exl3Aq::declare_res`: the int8 / xb forms of each rmsnorm site with the add; `issue_in_norm` folds the pending add into the site | identical | exl3i `test_aq` test_res (add_rmsnorm + actq vs fused at 1..2048 rows, int8 / xb, split / one workgroup, h over res), host checks |
+| f221bb0 | `exl3_fuse.h`: each block leaves its residual add to the next norm (`add_rmsnorm`, the final norm's too); `gdn_conv_recurrent_update` at decode (≤ 8 tokens a sequence); q / k norm + rope + kv_store as one `qk_norm_rope_gate_kv_store` at ≤ 64 rows (a `rope_table` fill a step); the attention gate's sigmoid · attn as one `act_mul`. libr4d ops, each declared only where a library resolves it; `QWEN35_EXL3_FUSE=0` (or a list `addnorm,gdn,qk,gate`) | identical | `test_fuse` (issue counts at decode / prefill / mixed / verify, off switches, a library resolving none), lint |
+| 440b1f5 | `Exl3Aq::takes(T)`: the fusions ask whether AQ's site takes this step (A8 rows, or w150's 1-row xb band on mad) before folding a site's norm or o's gate product | identical | `test_aq` mad case; the old predicate fails it |
+| def87e9 | exl3i interface 5: `exl3i_actq` pre rmsnorm with `res` = 1 (operands res, xo): x = bf16(x + res) written to xo, then the norm — `add_rmsnorm`'s bytes; the decode band's split rows leave xo / h to the row's last workgroup (counters keyed by (device, stream, xo)). `Exl3Aq::declare_res`: the int8 / xb forms of each rmsnorm site with the add; `issue_in_norm` folds the pending add into the site | identical | exl3i `test_aq` test_res (add_rmsnorm + actq vs fused at 1..2048 rows, int8 / xb, split / one workgroup, h over res), host checks |
 
 ## How it was measured
 
@@ -31,7 +31,7 @@ goes back to the GEMVs: e2e gains are smaller than the removed kernel time.
 **Decode e2e** (w138's bench.py, server ms / decode step, median of 3 runs a round; mad rows interleaved in rounds 6–9,
 mul1i8 rounds 1–3 + ABBA). The mad homes carry the KS counter fix (fdd480c, below: without it mad decode is NaN).
 
-| pack | base | fusions (6fb093e) | + actq's residual (2a49430) |
+| pack | base | fusions (f221bb0) | + actq's residual (def87e9) |
 |---|---|---|---|
 | mad K2.5 (w151 635bac02), ctx 0 | 24.94 | 24.74 | **24.51 (−1.7%)** |
 | mad K2.5, ctx 8k | 25.96 | 25.75 | **25.53 (−1.7%)** |
@@ -69,7 +69,7 @@ launches IQR does not make (GDN qkv + z as one GEMV, gate_up with silu · mul in
 
 **The plugin's non-GEMV ops, all of them:** a diagnostic build that skips every op of the plugin's own but the GEMVs,
 the attention core and kv (outputs garbage; GEMV time does not depend on values): e2e 28.78 → 27.17 ms (K2.5 mul1i8,
-after 6fb093e). ~1.6 ms a step was all that fusing the plugin's ops could still take; actq's residual then took 0.23 ms
+after f221bb0). ~1.6 ms a step was all that fusing the plugin's ops could still take; actq's residual then took 0.23 ms
 (mad K2.5).
 
 ## Numerics
@@ -84,7 +84,10 @@ an all-ordered build (exl3i `rad_kernel_concurrent` 0).
 
 Host: `qwen35_exl3_test` (test_fuse, test_aq incl. the mad xb band with and without the add) and exl3i's host tests,
 ROCm 10.1 and 7.14. Device (box2 card 1): exl3i_gpu_test, test_twopass (FUSE default / on / off), test_ks (mul1i8, mul1,
-mad), test_r16, test_aq (+ libr4d: pre stages and test_res), test_a4 — all PASS on ROCm 10.1 and 7.14.
+mad), test_r16, test_aq (+ libr4d: pre stages and test_res), test_a4 — all PASS on ROCm 10.1 and 7.14. After the rebase on b83698d
+(w155's exl3i_rerank): host tests, test_aq and test_rerank PASS on both, KLD rows (mad K2.5) byte-identical, greedy decode
+bit-exact. A standalone plugin build there needs the tree's `arch/common/rad_block_dflash2.h` over the installed one (w155's
+op_rr_ext; `v3/bench/step179/plugb.sh` OVL=1, as w155's build155.sh).
 
 ## Found on the way: mad decode was NaN on qc-exl3-v3 (fixed: fdd480c)
 
@@ -95,9 +98,10 @@ before its slices land, a reset that loses an arrival. Mad decode emits non-fini
 differently run to run (gdec: 0 of 8 requests finish on both mad packs, base and fused builds alike); prefill KLD is
 unaffected (ordered). `v3/bench/step179/kctr-key.patch` (exl3i_nt.hip.h, exl3i_mad.hip.h; 13 lines) keys the counters
 by (device, stream, output): two launches the engine may overlap write two outputs. With it decode is bit-exact to an
-all-ordered build (768 / 768 steps, both packs). The lead applied it on qc-exl3-v3 as fdd480c (this branch's base). The
-A8 FUSE counters (`exl3i_a8d_ctl_for(stream)`) have the same keying; prefill rows are deterministic today, so
-its launches do not overlap — worth keying the same way.
+all-ordered build (768 / 768 steps, both packs). The lead applied it on qc-exl3-v3 as fdd480c (this branch's base); I
+re-measured #177-02's mad numbers on it (exl3i PERF.md, the correction under its e2e table: decode ×0.781 / ×0.912 vs i8,
+was ×0.770 / ×0.904; the decode-path KLD stands). The A8 FUSE counters (`exl3i_a8d_ctl_for(stream)`) have the same
+keying; prefill rows are deterministic today, so its launches do not overlap — worth keying the same way.
 
 ## Left
 
@@ -108,4 +112,4 @@ its launches do not overlap — worth keying the same way.
 - Prefill: nothing in the plugin's own ops is visible at the cap; the q / k prologue past 64 rows and the attention gate
   at prefill stay unfused (0.8% of a profiled prefill).
 - A stub test for an exl3i without interface 5 (the res forms unresolved: adds alone) needs the fakes to refuse one
-  param form of an op (tests/arch_fakes.h refuses by op name); the path is the pre-2a49430 one.
+  param form of an op (tests/arch_fakes.h refuses by op name); the path is the pre-def87e9 one.
