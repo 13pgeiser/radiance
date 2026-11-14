@@ -269,7 +269,7 @@ static int exl3i_mad_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (a->cls[0].cols % 128 || a->y_cols % 128 || !a->xr) return RAD_E_SHAPE;
   Exl3iGemm q = *qa;
   bool ks = qa->ksn > 1 && qa->part && a->y_cols / 128 <= EXL3I_KCTR_N;
-  if (ks && !(q.kctr = exl3i_kctr_for(stream))) ks = false;
+  if (ks && !(q.kctr = exl3i_kctr_for(stream, a->y))) ks = false;
   if (!ks) q.ksn = 1;
   const int TT = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
   const void* fn = TT == 1 ? mad_fn<R, 1>(npw, ks) : TT == 2 ? mad_fn<R, 2>(npw, ks)
