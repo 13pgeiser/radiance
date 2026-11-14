@@ -168,6 +168,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 
     DraftController::Params dp;
     dp.max_depth = cfg.n_spec;
+    dp.warmup_steps = cfg.draft_warmup_steps;
     /* The adaptive window (draft.h) prices a draft by the measured cost of the step it adds to.
      * A block drafter proposes its block in one pass, but each verified draft is still a verify
      * row, which is not free on a MoE that reads each row's routed experts. So it takes the same
@@ -2959,13 +2960,14 @@ void Scheduler::step_finished() {
         for (const StepEntry& e : plan_.e) rows += e.is_prefill ? 0 : e.n_tokens;
         if (rows > 0) lookup_.step_time(rows, wall * 1e3);
     }
-    /* The step's cost by query rows, for the adaptive window (draft.h): the same wall time,
-     * including the draft rounds after it, with a step issued ahead counted once. Drafting decode
-     * steps only: a step that verified nothing ran no head round. */
+    /* The step's cost at its depth, for the adaptive window (draft.h): the same wall time,
+     * including the draft rounds after it, with a step issued ahead counted once. Decode steps
+     * only. Keyed by the deepest window the step verified, which is the head depth it ran at
+     * whenever D held from the step before. */
     if (draft_.adaptive() && plan_.phase == RAD_PHASE_DECODE && plan_.n_spec > 0 && wall > 0) {
-        int64_t rows = 0;
-        for (const StepEntry& e : plan_.e) rows += e.is_prefill ? 0 : e.n_tokens;
-        if (rows > 0) draft_.step_time((int)rows, wall * 1e3);
+        int rows = 0;
+        for (const StepEntry& e : plan_.e) rows += (e.produces_token && !e.is_prefill) ? 1 : 0;
+        draft_.step_time((int)plan_.n_spec, rows, wall * 1e3);
     }
     last_step_at_ = step_end;
     /* So a second call, or one on a loop iteration that ran no step, charges nothing. */

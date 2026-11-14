@@ -3721,62 +3721,69 @@ TEST(the_adaptive_window_moves_only_past_its_hold_and_never_below_one_draft) {
     CHECK_EQ(w.depth, 0);
     off.observe(5, 2);
     CHECK_EQ(off.verified_at(5), (int64_t)0);
-    off.step_time(4, 12.0);                                     /* and no step is timed */
-    CHECK_EQ(off.cost_samples(4), (int64_t)0);
+    off.step_time(3, 1, 12.0);                                  /* and no step is timed */
+    CHECK_EQ(off.cost_samples(3, 1), (int64_t)0);
 
     /* Adaptive with no speculation is no policy at all. */
     DraftController zero = adaptive_controller(0);
     CHECK(!zero.adaptive());
 }
 
-/* The step cost is measured by query rows (StepCost). A timed row count is its own mean; one
- * between two timed counts lies on their line; one outside them is the nearest scaled by the
- * prior's shape; with nothing timed it is the prior. Same times, same choice. */
+/* The step cost is measured. A key (the step's deepest window, its class of running sequences)
+ * with samples is its own mean; one without borrows the nearest measured key's, scaled by the
+ * prior's shape; with nothing measured it is the prior. Same times, same choice. */
 TEST(the_adaptive_window_prices_a_step_from_measured_step_times) {
     DraftController c = adaptive_controller(6);
-    const double k = DraftController::kRowCost;
-    CHECK_NEAR(c.step_cost(1), 1.0, 1e-12);                    /* the prior */
-    CHECK_NEAR(c.step_cost(7), 1.0 + 6 * k, 1e-12);
+    CHECK_NEAR(c.step_cost(1, 1), 1.06, 1e-12);                /* the prior */
+    CHECK_NEAR(c.step_cost(6, 1), 1.36, 1e-12);
 
-    for (int i = 0; i < 10; ++i) c.step_time(4, 12.0);
-    CHECK_EQ(c.cost_samples(4), (int64_t)10);
-    CHECK_NEAR(c.step_cost(4), 12.0, 1e-9);
-    CHECK_NEAR(c.step_cost(6), 12.0 * (1 + 5 * k) / (1 + 3 * k), 1e-9);   /* outside: the shape */
-    CHECK_EQ(c.cost_samples(6), (int64_t)0);
-    for (int i = 0; i < 10; ++i) c.step_time(8, 16.0);
-    CHECK_NEAR(c.step_cost(6), 14.0, 1e-9);                    /* between: the line */
-    CHECK_NEAR(c.step_cost(3), 12.0 * (1 + 2 * k) / (1 + 3 * k), 1e-9);
-    CHECK_NEAR(c.step_cost(10), 16.0 * (1 + 9 * k) / (1 + 7 * k), 1e-9);
+    for (int i = 0; i < 10; ++i) c.step_time(3, 1, 12.0);
+    CHECK_EQ(c.cost_samples(3, 1), (int64_t)10);
+    CHECK_NEAR(c.step_cost(3, 1), 12.0, 1e-9);
+    CHECK_NEAR(c.step_cost(5, 1), 12.0 * 1.30 / 1.18, 1e-9);   /* borrowed, the prior's shape */
+    CHECK_NEAR(c.step_cost(3, 9), 12.0, 1e-9);                 /* the nearest class */
+    CHECK_EQ(c.cost_samples(3, 9), (int64_t)0);
+    /* Each row count is its own key, 16 and up together; an untimed count borrows the nearest. */
+    c.step_time(3, 2, 20.0);
+    CHECK_NEAR(c.step_cost(3, 2), 20.0, 1e-9);
+    CHECK_NEAR(c.step_cost(3, 3), 20.0, 1e-9);                 /* 3 borrows from 2 */
+    c.step_time(3, 4, 30.0);
+    CHECK_NEAR(c.step_cost(3, 3), 20.0, 1e-9);                 /* a tie: the fewer rows */
+    CHECK_NEAR(c.step_cost(3, 5), 30.0, 1e-9);
+    CHECK_EQ(c.cost_samples(3, 3), (int64_t)0);
+    c.step_time(3, 16, 40.0);
+    CHECK_NEAR(c.step_cost(3, 1000), 40.0, 1e-9);
+    CHECK_NEAR(c.step_cost(3, 12), 40.0, 1e-9);                /* 16 up is nearer than 4 */
 
     /* A step that waited on something else counts for at most four times the mean. */
-    const double before = c.step_cost(4);
-    c.step_time(4, 1.0e6);
-    CHECK(c.step_cost(4) <= before * 4.0);
-    CHECK(c.step_cost(4) > before);
+    const double before = c.step_cost(3, 1);
+    c.step_time(3, 1, 1.0e6);
+    CHECK(c.step_cost(3, 1) <= before * 4.0);
+    CHECK(c.step_cost(3, 1) > before);
 
     /* Nonsense is not a sample. */
-    c.step_time(0, 5.0);
-    c.step_time(2, -1.0);
-    CHECK_EQ(c.cost_samples(2), (int64_t)0);
-    CHECK_EQ(c.cost_samples(0), (int64_t)0);
+    c.step_time(0, 1, 5.0);
+    c.step_time(7, 1, 5.0);
+    c.step_time(2, 1, -1.0);
+    c.step_time(2, 0, 5.0);
+    CHECK_EQ(c.cost_samples(2, 1), (int64_t)0);
 
     /* One sequence that accepts nearly everything: on the prior the whole window pays... */
     DraftController p = adaptive_controller(6);
     DraftAdapt s = estimate(p, 0.9, 0.9);
     DraftAdapt* one[1] = { &s };
     CHECK_EQ(p.plan_step(one, 1, 1), 6);
-    /* ...and where the steps past three drafts (four rows) were measured dear, three is what
-     * pays. */
+    /* ...and where the steps past three were measured dear, three is what pays. */
     DraftController m = adaptive_controller(6);
     const double t[7] = { 0, 10.0, 11.0, 12.0, 30.0, 30.0, 30.0 };
-    for (int d = 1; d <= 6; ++d) m.step_time(1 + d, t[d]);
+    for (int d = 1; d <= 6; ++d) m.step_time(d, 1, t[d]);
     DraftAdapt u = estimate(m, 0.9, 0.9);
     DraftAdapt* mu[1] = { &u };
     CHECK_EQ(m.plan_step(mu, 1, 1), 3);
     CHECK_EQ(m.window_for(u), 3);
     /* Deterministic: the same times and the same estimate give the same depth. */
     DraftController m2 = adaptive_controller(6);
-    for (int d = 1; d <= 6; ++d) m2.step_time(1 + d, t[d]);
+    for (int d = 1; d <= 6; ++d) m2.step_time(d, 1, t[d]);
     DraftAdapt u2 = estimate(m2, 0.9, 0.9);
     DraftAdapt* mu2[1] = { &u2 };
     CHECK_EQ(m2.plan_step(mu2, 1, 1), 3);
@@ -3799,37 +3806,36 @@ TEST(the_adaptive_window_chooses_the_head_depth_over_the_whole_batch) {
     CHECK_EQ(c.window_for(deep), 6);
     CHECK_EQ(c.window_for(shallow), 1);
 
-    /* The same deep sequence among seven shallow ones, where steps were measured to grow by
-     * three units per row past the fifteen the eight carry at one draft each: the one that gains
-     * does not repay its rows and rounds. Every window comes down to one. */
+    /* The same deep sequence among seven shallow ones, at a class whose steps were measured to
+     * grow by three units per round: eight rows pay for the rounds, and the one that gains does not
+     * repay it. Every window comes down to one. */
     DraftController b = adaptive_controller(6);
-    for (int d = 1; d <= 6; ++d) b.step_time(15 + d, 10.0 + 3.0 * d);
+    for (int d = 1; d <= 6; ++d) b.step_time(d, 8, 10.0 + 3.0 * d);
     DraftAdapt bd = estimate(b, 0.95, 0.95);
     DraftAdapt bs[7];
     DraftAdapt* eight[8] = { &bd };
     for (int i = 0; i < 7; ++i) { bs[i] = estimate(b, 0.5, 0.15); eight[i + 1] = &bs[i]; }
     CHECK_EQ(b.plan_step(eight, 8, 8), 1);
     CHECK_EQ(b.window_for(bd), 1);
-    /* Alone, at row counts far under any timed one (priced on the prior's shape), the same
-     * sequence drafts deeper. */
+    /* Alone at its own class, unmeasured, the same sequence takes the whole window. */
     DraftController a = adaptive_controller(6);
-    for (int d = 1; d <= 6; ++d) a.step_time(15 + d, 10.0 + 3.0 * d);
+    for (int d = 1; d <= 6; ++d) a.step_time(d, 8, 10.0 + 3.0 * d);
     DraftAdapt ad = estimate(a, 0.95, 0.95);
     DraftAdapt* lone[1] = { &ad };
     CHECK(a.plan_step(lone, 1, 1) > 1);
 
     /* Rows that do not draft are part of the step: they emit a token whatever D is and pay for
-     * every round. Here three plain rows beside one drafting row, at the same measured times. */
+     * every round. Here three plain rows beside one drafting row at the same measured class. */
     DraftController r = adaptive_controller(6);
-    for (int d = 1; d <= 6; ++d) r.step_time(4 + d, 10.0 + 3.0 * d);
+    for (int d = 1; d <= 6; ++d) r.step_time(d, 4, 10.0 + 3.0 * d);
     DraftAdapt rd = estimate(r, 0.95, 0.95);
     DraftAdapt* rone[1] = { &rd };
     const int with_plain = r.plan_step(rone, 1, 4);
     DraftController r2 = adaptive_controller(6);
-    for (int d = 1; d <= 6; ++d) r2.step_time(4 + d, 10.0 + 3.0 * d);
+    for (int d = 1; d <= 6; ++d) r2.step_time(d, 4, 10.0 + 3.0 * d);
     DraftAdapt rd2 = estimate(r2, 0.95, 0.95);
     DraftAdapt* rone2[1] = { &rd2 };
-    const int alone = r2.plan_step(rone2, 1, 1);    /* two to seven rows: partly timed */
+    const int alone = r2.plan_step(rone2, 1, 1);    /* class 1 unmeasured: borrows class 4-7 */
     CHECK(with_plain <= alone);
 
     /* D moves past a hold and a hysteresis. The first step that drafts takes the best outright;
@@ -3838,11 +3844,205 @@ TEST(the_adaptive_window_chooses_the_head_depth_over_the_whole_batch) {
     DraftAdapt hs = estimate(h, 0.95, 0.95);
     DraftAdapt* hone[1] = { &hs };
     CHECK_EQ(h.plan_step(hone, 1, 1), 6);
-    for (int d = 1; d <= 6; ++d) h.step_time(1 + d, d <= 2 ? 10.0 : 40.0);
+    /* Each depth timed past its warm-up, so each is a depth D may move to. */
+    for (int k = 0; k < DraftController::kCostWarm + DraftController::kCostTrust; ++k)
+        for (int d = 1; d <= 6; ++d) h.step_time(d, 1, d <= 2 ? 10.0 : 40.0);
     for (int t = 0; t < DraftController::kHold - 1; ++t) CHECK_EQ(h.plan_step(hone, 1, 1), 6);
     CHECK_EQ(h.plan_step(hone, 1, 1), 2);
     /* No drafting sequence: D stays where it is. */
     CHECK_EQ(h.plan_step(hone, 0, 3), 2);
+}
+
+namespace {
+/* Drive `c` for `steps` steps of `n` drafting rows, each step timed at `cost(D)`, starting at the
+ * depth the first step plans. Returns the last D; `off` counts the steps away from `home`. */
+template <class Cost>
+int drive(DraftController& c, DraftAdapt* const* seq, int n, int steps, Cost cost, int home = 0,
+          int* off = nullptr) {
+    int d = c.plan_step(seq, n, n);
+    for (int t = 0; t < steps; ++t) {
+        c.step_time(d, n, cost(d));
+        d = c.plan_step(seq, n, n);
+        if (off && d != home) ++*off;
+    }
+    return d;
+}
+}  /* namespace */
+
+/* The prior's cost shape (6% a round) is far too flat for a MoE at several rows, whose verify rows
+ * read the union of their experts: D would never leave the depth the prior chose, because the
+ * shallower depths are never timed. A probe times the neighbouring depth, D moves there when it
+ * measures better, and the next neighbour is probed in turn: D walks, a depth at a time, to the
+ * depth that measures best. */
+TEST(the_adaptive_window_probes_a_neighbouring_depth_and_takes_the_one_that_measures_best) {
+    DraftController c = adaptive_controller(4);
+    DraftAdapt s[8];
+    DraftAdapt* eight[8];
+    for (int i = 0; i < 8; ++i) { s[i] = estimate(c, 0.85, 0.85); eight[i] = &s[i]; }
+    CHECK_EQ(s[0].depth, 4);
+    /* 8 units a round over 8 rows: each depth down pays more than the hysteresis. */
+    auto cost = [](int d) { return 10.0 + 8.0 * d; };
+    CHECK_EQ(c.plan_step(eight, 8, 8), 4);                      /* the prior's pick */
+
+    /* The depth that truly pays, from the same estimates and these times. */
+    int want = 1;
+    double want_g = -1.0;
+    for (int d = 1; d <= 4; ++d) {
+        const double g = 8.0 * c.yield(s[0], d) / cost(d);
+        if (g > want_g) { want_g = g; want = d; }
+    }
+    CHECK(want < 4);
+    CHECK_EQ(drive(c, eight, 8, 200, cost), want);
+    CHECK(c.probes() >= 1);
+    CHECK(c.cost_samples(3, 8) > 0);                            /* the neighbour was timed */
+
+    /* Deterministic: the same trace gives the same depth and the same probes. */
+    DraftController c2 = adaptive_controller(4);
+    DraftAdapt s2[8];
+    DraftAdapt* eight2[8];
+    for (int i = 0; i < 8; ++i) { s2[i] = estimate(c2, 0.85, 0.85); eight2[i] = &s2[i]; }
+    c2.plan_step(eight2, 8, 8);
+    CHECK_EQ(drive(c2, eight2, 8, 200, cost), want);
+    CHECK_EQ(c2.probes(), c.probes());
+}
+
+/* Where a round is nearly free (a weight-bound step), the deepest window stays, and the probes
+ * that keep its neighbour's time fresh are a small share of the steps: kProbeWarm + kProbeSteps
+ * steps every kProbeEvery. */
+TEST(the_adaptive_window_keeps_a_depth_that_pays_and_probes_rarely) {
+    DraftController c = adaptive_controller(4);
+    DraftAdapt s = estimate(c, 0.85, 0.85);
+    DraftAdapt* one[1] = { &s };
+    auto cost = [](int d) { return 10.0 + 0.3 * d; };
+    CHECK_EQ(c.plan_step(one, 1, 1), 4);
+    const int steps = 4000;
+    int off = 0;
+    CHECK_EQ(drive(c, one, 1, steps, cost, 4, &off), 4);
+    CHECK(c.probes() >= steps / (DraftController::kProbeEvery + DraftController::kProbeSteps +
+                                 DraftController::kCostWarm + DraftController::kHold));
+    CHECK(off > 0);
+    const int per = DraftController::kCostWarm + DraftController::kProbeSteps;
+    CHECK(off <= (steps / DraftController::kProbeEvery + 1) * per);
+}
+
+/* A key's first kCostWarm samples ran while their pass shapes recorded: they price the depth
+ * until a later sample restarts its mean. A probe that loses its class ends at once, back at the
+ * depth it left, and a depth trusted since is not probed again until it is stale. */
+TEST(a_keys_warm_up_stands_only_until_a_later_sample_and_a_probe_ends_when_the_batch_moves) {
+    DraftController c = adaptive_controller(4);
+    DraftAdapt s = estimate(c, 0.85, 0.85);
+    DraftAdapt* one[1] = { &s };
+    auto cost = [](int d) { return 10.0 + 0.3 * d; };
+    int d = c.plan_step(one, 1, 1);
+    for (int t = 0; t < 64 && !c.probing(); ++t) {
+        c.step_time(d, 1, cost(d));
+        d = c.plan_step(one, 1, 1);
+    }
+    REQUIRE(c.probing());
+    CHECK_EQ(d, 3);
+    CHECK_EQ(c.cost_samples(3, 1), (int64_t)0);
+    for (int k = 0; k < DraftController::kCostWarm; ++k) c.step_time(3, 1, 99.0);
+    CHECK_NEAR(c.step_cost(3, 1), 99.0, 1e-9);                  /* the warm-up stands... */
+    CHECK(!c.cost_trusted(3, 1));
+    c.step_time(3, 1, cost(3));
+    CHECK_NEAR(c.step_cost(3, 1), cost(3), 1e-9);               /* ...until a later sample */
+    for (int k = 1; k < DraftController::kCostTrust; ++k) {
+        CHECK(!c.cost_trusted(3, 1));
+        c.step_time(3, 1, cost(3));
+    }
+    CHECK(c.cost_trusted(3, 1));
+    CHECK_NEAR(c.step_cost(3, 1), cost(3), 1e-9);
+
+    /* The batch grows into another class mid-probe: the probe ends and D is chosen again there. */
+    DraftAdapt more[3] = { s, s, s };
+    DraftAdapt* four[4] = { &s, &more[0], &more[1], &more[2] };
+    c.plan_step(four, 4, 4);
+    CHECK(!c.probing());
+    /* Back at one row: depth 3 is trusted and fresh, so it is not probed again yet. */
+    c.plan_step(one, 1, 1);
+    CHECK(!c.probing());
+}
+
+/* Row counts are timed apart: on a MoE 4 rows and 7 differ by a third, and a class of both would
+ * compare two depths at whatever mix of them each happened to be timed at. And an engine's own
+ * warm-up (Params::warmup_steps) is not timed at all; nonsense samples do not use it up. */
+TEST(each_row_count_is_its_own_key_and_the_engines_warm_up_is_not_timed) {
+    DraftController c = adaptive_controller(4);
+    for (int k = 0; k < 8; ++k) { c.step_time(3, 4, 24.0); c.step_time(4, 7, 37.0); }
+    CHECK_NEAR(c.step_cost(3, 4), 24.0, 1e-9);
+    CHECK_NEAR(c.step_cost(4, 7), 37.0, 1e-9);
+    CHECK_EQ(c.cost_samples(4, 4), (int64_t)0);
+    CHECK_EQ(c.cost_samples(3, 7), (int64_t)0);
+    CHECK_EQ(c.cost_samples(3, 5), (int64_t)0);
+
+    DraftController::Params p;
+    p.max_depth = 4;
+    p.adapt = true;
+    p.warmup_steps = 5;
+    DraftController w;
+    CHECK_OK(w.configure(p));
+    w.step_time(0, 1, 5.0);                                     /* nonsense: not a step */
+    w.step_time(4, 0, 5.0);
+    for (int k = 0; k < 5; ++k) w.step_time(4, 1, 99.0);
+    CHECK_EQ(w.cost_samples(4, 1), (int64_t)0);
+    w.step_time(4, 1, 15.0);
+    CHECK_EQ(w.cost_samples(4, 1), (int64_t)1);
+    CHECK_NEAR(w.step_cost(4, 1), 15.0, 1e-9);
+}
+
+/* A probe alternates its depth and D, so both are timed under the same conditions, and prices its
+ * depth by the ratio of the two sides' medians. D's own mean may be stale -- timed at a longer
+ * context, or before a new request started its step low again -- and the probed depth's time
+ * against that mean would say nothing about the two depths. */
+TEST(a_probe_alternates_with_d_and_prices_its_depth_by_the_ratio) {
+    auto run = [](DraftController& c, double t3, int* n3, int* n4) {
+        DraftAdapt s = estimate(c, 0.85, 0.85);
+        DraftAdapt* one[1] = { &s };
+        int d = c.plan_step(one, 1, 1);
+        CHECK_EQ(d, 4);
+        for (int k = 0; k < DraftController::kCostWarm + DraftController::kCostTrust; ++k)
+            c.step_time(4, 1, 40.0);                            /* D's mean: timed dear, earlier */
+        for (int t = 0; t < 64 && !c.probing(); ++t) d = c.plan_step(one, 1, 1);
+        CHECK(c.probing());
+        if (!c.probing()) return -1;
+        CHECK_EQ(d, 3);
+        *n3 = *n4 = 0;
+        while (c.probing()) {                                   /* now both are cheap */
+            (d == 3 ? *n3 : *n4) += 1;
+            c.step_time(d, 1, d == 3 ? t3 : 11.0);
+            d = c.plan_step(one, 1, 1);
+        }
+        return d;
+    };
+    int n3 = 0, n4 = 0;
+    /* Depth 3 4% cheaper than 4, less than the ~14% fewer tokens it emits: D stays, though 3's own
+     * time is a quarter of D's stale mean. */
+    DraftController a = adaptive_controller(4);
+    CHECK_EQ(run(a, 10.56, &n3, &n4), 4);
+    CHECK_EQ(n3, DraftController::kCostWarm + DraftController::kProbeSteps);
+    CHECK_EQ(n4, DraftController::kProbeSteps);
+    CHECK_NEAR(a.pair_ratio(3, 1), 0.96, 1e-9);
+    /* 18% cheaper: D moves to 3, and 4 stays paired with it the other way round. */
+    DraftController b = adaptive_controller(4);
+    CHECK_EQ(run(b, 9.0, &n3, &n4), 3);
+    CHECK_NEAR(b.pair_ratio(4, 1), 11.0 / 9.0, 1e-9);
+}
+
+/* Past its first choice, D moves only to a depth whose time is trusted. An estimate -- a warm-up,
+ * a key timed once, or the prior's shape borrowed from a neighbour -- never moves it. */
+TEST(the_adaptive_window_moves_only_to_a_trusted_depth) {
+    DraftController c = adaptive_controller(4);
+    DraftAdapt s = estimate(c, 0.9, 0.9);
+    DraftAdapt* one[1] = { &s };
+    CHECK_EQ(c.plan_step(one, 1, 1), 4);                        /* the first choice, on the prior */
+    const int trust = DraftController::kCostWarm + DraftController::kCostTrust;
+    for (int k = 0; k < trust; ++k) { c.step_time(4, 1, 40.0); c.step_time(3, 1, 40.0); }
+    c.step_time(2, 1, 10.0);                                    /* much cheaper, timed once */
+    for (int t = 0; t < DraftController::kHold + 2; ++t) CHECK_EQ(c.plan_step(one, 1, 1), 4);
+    CHECK(!c.probing());                                        /* 3 is trusted and fresh */
+    for (int k = 1; k < trust; ++k) c.step_time(2, 1, 10.0);
+    CHECK(c.cost_trusted(2, 1));
+    CHECK_EQ(c.plan_step(one, 1, 1), 2);                        /* now it is a measurement */
 }
 
 /* The flag, for a drafting head (serial or block) or prompt lookup alone. --draft-window adaptive
@@ -4537,12 +4737,31 @@ TEST(prompt_lookup_does_not_scan_the_context) {
     CHECK_EQ(ix.indexed(), (int64_t)seq.size() - 1);
 }
 
-/* The scheduler's half of the cost: a decode step that verified drafts is timed at its query
- * rows, and the next cycle's head depth reads it. Measured dear past one draft a sequence, both
- * windows (and the rounds) come down to one. */
+/* The scheduler's half of the cost: a decode step that verified drafts is timed at its deepest
+ * window and row count, and the next cycle's head depth reads it. Measured dear past one round at
+ * two rows, both windows (and the rounds) come down to one. */
 TEST(the_adaptive_window_times_its_steps_and_the_next_cycle_reads_them) {
+    /* By default an engine's first steps are not timed (Config::draft_warmup_steps); this case
+     * times its very first decode step, so it runs without that warm-up. */
+    {
+        Fixture w;
+        adaptive_fixture(w, 4);
+        CHECK(w.cfg.draft_warmup_steps > 0);
+        CHECK_OK(w.start());
+        const uint64_t a = w.submit(160, 2000);
+        REQUIRE(w.sch.step() != nullptr);
+        w.commit_plain(11);
+        w.sch.step_finished();
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        CHECK_OK(w.sch.set_draft(a, draft, 4));
+        REQUIRE(w.sch.step() != nullptr);
+        w.commit_plain(11);
+        w.sch.step_finished();
+        for (int d = 1; d <= 4; ++d) CHECK_EQ(w.sch.draft().cost_samples(d, 1), (int64_t)0);
+    }
     Fixture f;
     adaptive_fixture(f, 4);
+    f.cfg.draft_warmup_steps = 0;
     CHECK_OK(f.start());
     REQUIRE(f.sch.draft().adaptive());
 
@@ -4555,7 +4774,7 @@ TEST(the_adaptive_window_times_its_steps_and_the_next_cycle_reads_them) {
     REQUIRE(f.sch.step() != nullptr);                  /* both prompts */
     commit_all();
     f.sch.step_finished();                             /* a prefill step: not a sample */
-    for (int d = 1; d <= 4; ++d) CHECK_EQ(f.sch.draft().cost_samples(2 + 2 * d), (int64_t)0);
+    for (int d = 1; d <= 4; ++d) CHECK_EQ(f.sch.draft().cost_samples(d, 2), (int64_t)0);
 
     int32_t draft[4] = { 21, 22, 23, 24 };
     CHECK_OK(f.sch.set_draft(a, draft, 4));
@@ -4564,11 +4783,11 @@ TEST(the_adaptive_window_times_its_steps_and_the_next_cycle_reads_them) {
     CHECK_EQ(f.sch.plan().n_spec, 4);
     commit_all();
     f.sch.step_finished();
-    CHECK_EQ(f.sch.draft().cost_samples(10), (int64_t)1);          /* two sequences, five rows each */
+    CHECK_EQ(f.sch.draft().cost_samples(4, 2), (int64_t)1);
 
     /* The hold, then a cycle that reads steps past one round as four times dearer. */
     for (int d = 1; d <= 4; ++d)
-        for (int i = 0; i < 64; ++i) f.sch.draft().step_time(2 + 2 * d, d == 1 ? 10.0 : 40.0);
+        for (int i = 0; i < 64; ++i) f.sch.draft().step_time(d, 2, d == 1 ? 10.0 : 40.0);
     for (int t = 0; t < DraftController::kHold + 1; ++t) {
         CHECK_OK(f.sch.set_draft(a, draft, 4));
         CHECK_OK(f.sch.set_draft(b, draft, 4));
