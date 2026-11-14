@@ -4,7 +4,9 @@
 // Per (N, K, rate, codebook, T, y dtype): the same random record launched as a natural weight and as an R16 one
 // (the hooks of both encodings; the bytes are equal): y_r16[:, exl3i_r16_row(s, N)] must equal y_nat[:, s] byte for byte
 // for every s and every row, through every path the f16 row takes (T 1 the decode form's DOT + KS, T 4 / 16 KS + DQ,
-// T 17 MT 4, T 600 T2). Plus: the A8 row refuses an R16 record. Last line PASS / FAIL.
+// T 17 MT 4, T 600 T2). Plus: the A8 row refuses an R16 mul1i8 record; a mad one it takes at a8g128 (#177-02): the
+// byte-sum GEMV at T 1 / 3 / 8 (natural vs R16 at a8g128), the f16 path above (T 16 the same; T 600 the R16 a8g128
+// launch against the natural f16 one: nt_pass vs T2, the same bytes). Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_decode.h"
@@ -46,7 +48,7 @@ int main(int argc, char** argv) {
     struct Case { int N, K; const char* rate; const char* cb; };
     // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mul1i8 (the i8 donors) and mul1 K7 (the K7 head)
     const Case cases[] = { { 4096, 5120, "4", "mul1i8" }, { 4096, 5120, "2.5", "mul1i8" }, { 2048, 5120, "7", "mul1" },
-                           { 248320, 1024, "6.5", "mul1i8" } };
+                           { 248320, 1024, "6.5", "mul1i8" }, { 4096, 5120, "2.5", "mad" }, { 248320, 1024, "4.125", "mad" } };
     int n = 0;
     for (const Case& c : cases) {
         const int m = exl3i_rate_parse(c.rate), cb = exl3i_codebook_from_name(c.cb);
@@ -120,19 +122,24 @@ int main(int argc, char** argv) {
             if (sc) HIPCHECK(hipFree(sc));
             return o;
         };
-        for (int T : { 1, 4, 16, 17, 600 })
+        const bool mad = cb == EXL3I_CB_MAD;
+        for (int ai = 0; ai < (mad && RA ? 2 : 1); ++ai)
+        for (int T : { 1, 3, 4, 8, 16, 17, 600 })
             for (uint32_t ydt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+                if (!mad && (T == 3 || T == 8)) continue;
+                const char* act = ai ? "a8g128" : "f16";
                 int rc1, rc2;
-                const auto yn = run(RF, T, ydt, EXL3I_DT_TILES, "f16", &rc1);
-                const auto yr = run(RF, T, ydt, EXL3I_DT_TILES_R16, "f16", &rc2);
+                // a8g128 at 600 rows: the natural record takes the A8 path, the R16 one the f16 path -> compare with f16's
+                const auto yn = run(ai && T <= 16 ? RA : RF, T, ydt, EXL3I_DT_TILES, ai && T <= 16 ? act : "f16", &rc1);
+                const auto yr = run(ai ? RA : RF, T, ydt, EXL3I_DT_TILES_R16, act, &rc2);
                 const size_t es = ydt == RAD_F32 ? 4 : 2;
                 long bad = 0;
                 if (rc1 != RAD_OK || rc2 != RAD_OK) { std::printf("launch rc %d / %d\n", rc1, rc2); ++FAILS; continue; }
                 for (int r = 0; r < T; ++r)
                     for (int64_t s = 0; s < c.N; ++s)
                         bad += std::memcmp(yn.data() + ((size_t)r * c.N + s) * es, yr.data() + ((size_t)r * c.N + exl3i_r16_row(s, c.N)) * es, es) != 0;
-                std::printf("N %6d K %5d K%-4s %-7s T %4d y %-4s: %ld of %lld outputs not at their R16 row%s\n", c.N, c.K, c.rate,
-                            c.cb, T, ydt == RAD_F32 ? "f32" : "bf16", bad, (long long)T * c.N, bad ? "  FAIL" : "");
+                std::printf("N %6d K %5d K%-6s %-7s %-6s T %4d y %-4s: %ld of %lld outputs not at their R16 row%s\n", c.N, c.K,
+                            c.rate, c.cb, act, T, ydt == RAD_F32 ? "f32" : "bf16", bad, (long long)T * c.N, bad ? "  FAIL" : "");
                 FAILS += bad != 0;
                 ++n;
             }

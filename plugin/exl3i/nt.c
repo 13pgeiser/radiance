@@ -10,7 +10,8 @@
  *
  * R16 (exl3i_encoding.h version 3): a weight whose rows are stored in R16 order (the head) gets the record dtype
  * EXL3I_DT_TILES_R16 from the layout hook; the f16 row's launch then writes output s at row exl3i_r16_row(s, N)
- * (Exl3iGemm.r16, the epilogue's store). The A8 / A4 rows refuse it.
+ * (Exl3iGemm.r16, the epilogue's store). The A8 / A4 rows refuse it, but for a mad weight at a8g128 (#177-02): the
+ * byte-sum GEMV at 1 .. 8 rows (its epilogue is nt_pass's), the f16 path above (the A8 tile has no R16 store).
  *
  * THE STORED RECORD. The container's record plane (include/exl3i_encoding.h) is a table of 16-row groups, each its
  * cols/16 tiles in k order: tile (tk, tn) at word (tn kt + tk) W, W = m / 2 (row-sliceable). The kernel reads
@@ -74,7 +75,12 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
     if (!rad_ptr_aligned((*x)->data, 8) || ((*x)->stride[0] * 2) % 8) return RAD_E_ALIGN;
     if (!rad_ptr_aligned((*y)->data, 16) || rad_dtype_bytes((*y)->dtype, (*y)->stride[0]) % 16) return RAD_E_ALIGN;
     /* the record, as the layout hook stored it (EXL3I_DT_TILES_R16: rows in R16 order, the f16 row only) */
-    if ((*tr)->dtype == EXL3I_DT_TILES_R16 && (g->act.kind != EXL3_ACT_F16 || *ts1 || g->N % 128)) return RAD_E_UNSUPPORTED;
+    /* R16: the f16 row; a mad R16 weight also at a8g128 (the byte-sum GEMV's epilogue stores R16 rows; the A8 tile does
+     * not, so its launches past 8 rows take the f16 path) */
+    if ((*tr)->dtype == EXL3I_DT_TILES_R16 &&
+        ((g->act.kind != EXL3_ACT_F16 && !(g->cb == EXL3I_CB_MAD && g->act.kind == EXL3_ACT_A8G && g->act.group == 128)) ||
+         *ts1 || g->N % 128))
+        return RAD_E_UNSUPPORTED;
     if (((*tr)->dtype != EXL3I_DT_TILES && (*tr)->dtype != EXL3I_DT_TILES_R16) || (*tr)->rank != 2 || (*tr)->shape[0] != g->N / 16 ||
         (*tr)->shape[1] != exl3i_row_words(g->K, g->m))
         return RAD_E_SHAPE;
@@ -109,7 +115,10 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
     return s < 2 ? 1 : (int)s;
 }
 static int64_t region_bytes(int64_t T, int64_t K) { return (T * 2 * K * 2 + 255) / 256 * 256; }
-/* The byte-sum GEMV (mad, a8g128, T <= EXL3I_MAD_MAX_ROWS): its rows for both matrices of a stacked weight. */
+/* The byte-sum GEMV (mad, a8g128, T <= EXL3I_MAD_MAX_ROWS): its rows for both matrices of a stacked weight. It does a
+ * sudot4 a weight a row, so past a row or two nt_pass's WMMA (DQ, f16 rows) is faster: with the producer's rows
+ * (aq, form xb) it takes any T up to 8 (their bf16 rows are stale); by itself T 1, and T 2 below K4 (box2, gate_up T 2:
+ * K2.5 126 vs 144 us, K4.125 164 vs 159; T 3: K2.5 232 vs 150), where the pre-pass pays (mad_gemv_rows). */
 #define EXL3I_MAD_MAX_ROWS 8
 static int64_t mad_region_bytes(int64_t T, int64_t K) { return 2 * T * exl3i_mad_row_bytes(K); }
 static int64_t ks_bytes(int64_t T, int64_t N, int64_t K) {
@@ -302,6 +311,16 @@ static int mad_gemv_on(const RadArgs* a) {
     if (!ac || exl3_act_parse(ac, &m) != 0 || m.kind != EXL3_ACT_A8G || m.group != 128) return 0;
     return env_i("EXL3I_MAD_GEMV", 1, 0) != 0;
 }
+/* The most rows the GEMV takes by itself (no producer's rows: it quantises them in a pre-pass, a second launch) at rate
+ * m / 16 on N output rows; 0: nt_pass. Past K2 a trunk shape's pre-pass costs more than the GEMV saves over nt_pass's DOT
+ * form on mad (box2, T 1, layer: K2 248 vs 269 us, K2.5 298 vs 280, K4.125 397 vs 368); a head-sized N amortises it (the
+ * head K2.5 747 vs 847, K4.125 1079 vs 1273). EXL3I_MAD_GEMV_T=<n>: up to n rows at every rate and shape (bench). */
+static int mad_gemv_rows(int m, int64_t N) {
+    const int64_t t = env_i("EXL3I_MAD_GEMV_T", 0, 0);
+    if (t > 0) return (int)(t < EXL3I_MAD_MAX_ROWS ? t : EXL3I_MAD_MAX_ROWS);
+    if (m > 32 && N < 65536) return 0;
+    return m < 64 ? 2 : 1;
+}
 
 /* The launch's act kind (EXL3_ACT_*), f16 when absent. */
 static int act_kind(const RadArgs* a) {
@@ -321,7 +340,7 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     const int aq_on = aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0;
     /* version 4: a mad a8g128 launch of 1 .. EXL3I_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && cb == EXL3I_CB_MAD && kind == EXL3_ACT_A8G && q.g.T <= EXL3I_AQ_XB_MAX_ROWS;
-    if (aq_on && !aq_xb && (kind != EXL3_ACT_A8G || q.g.T < a8_min_rows()))
+    if (aq_on && !aq_xb && (kind != EXL3_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
         return RAD_E_SHAPE;
     if (aq_xb) {
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
@@ -347,7 +366,8 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
         return exl3i_launch_mad_gemv(&q, EXL3I_MAD_NPW, s);
     }
     if (kind != EXL3_ACT_F16) {
-        if (q.g.T >= a8_min_rows()) return kind == EXL3_ACT_A4G ? a4_launch(a, s) : a8_launch(a, s);
+        if (q.g.T >= a8_min_rows() && !q.r16) return kind == EXL3_ACT_A4G ? a4_launch(a, s) : a8_launch(a, s);
+        if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) return RAD_E_SCRATCH;   /* f16 path's region */
         q.g.raw = 0;   /* below the threshold: nt_pass (the arena holds the region, not T2's chunk) */
         if (cb == EXL3I_CB_MAD && q.g.T > EXL3I_MAD_MAX_ROWS && mad_gemv_on(a) && env_i("EXL3I_MAD_SPLIT", 0, 0)) {
             /* test knob (whole-model KLD through the decode GEMV): the launch as 8-row GEMV pieces */
@@ -371,7 +391,7 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
             }
             return RAD_OK;
         }
-        if (cb == EXL3I_CB_MAD && q.g.T <= EXL3I_MAD_MAX_ROWS && mad_gemv_on(a)) {   /* the byte-sum GEMV */
+        if (cb == EXL3I_CB_MAD && q.g.T <= mad_gemv_rows(q.m, q.g.y_cols) && mad_gemv_on(a)) {   /* the byte-sum GEMV */
             const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols, at = mad_region_bytes(T, K), kb = ks_bytes(T, N, K);
             if (q.g.xr && a->scratch_bytes >= at) {
                 q.ksn = 1;

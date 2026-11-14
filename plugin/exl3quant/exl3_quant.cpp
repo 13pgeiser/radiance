@@ -482,9 +482,10 @@ int decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* pla
  * The rate comes from the trellis' last dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree;
  * rate= checks it when given). The codebook cannot be read off the trellis -- the int8-rounded one and the int4 grid
  * leave the same mul1 marker -- so codebook= is required, and checked against the level's stamp.json (ourq's settings:
- * codebook i8 = mul1i8, i4 = mul1i4, mul1 = mul1, hash = mad (#177: ourq / rxq --codebook hash, exl3hashm's default A
- * and B with no output map; ourq's args.hash tag, when there, must say so); any other, e.g. i8c, has no exl3i codebook
- * and is refused) when the directory has one. Same weight names as `exl3`. */
+ * codebook i8 = mul1i8, i4 = mul1i4, mul1 = mul1, mad = mad (#177-03: rxq / ourq --codebook mad; the a / b the stamp
+ * records, args.mad or args.mad_a / mad_b, must be exl3i's), hash = mad (#177 w139's stage-3 levels: ourq / rxq
+ * --codebook hash, exl3hashm's default A and B with no output map; ourq's args.hash tag, when there, must say so); any
+ * other, e.g. i8c, has no exl3i codebook and is refused) when the directory has one. Same weight names as `exl3`. */
 
 struct OptsI {
     std::string src;
@@ -544,14 +545,28 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
     const exl3::Json* c = args ? args->get("codebook") : nullptr;
     const std::string have = c && c->kind == exl3::Json::Str ? c->str : "mul1";   /* ourq's default */
     const int hc = have == "i8" ? EXL3I_CB_MUL1I8 : have == "i4" ? EXL3I_CB_MUL1I4 : have == "mul1" ? EXL3I_CB_MUL1
-                 : have == "hash" ? EXL3I_CB_MAD : -1;
-    if (hc == EXL3I_CB_MAD) {   /* ourq records its hash variant (A-B[-map]); only exl3i's mad constants, no map, is mad */
+                 : have == "mad" || have == "hash" ? EXL3I_CB_MAD : -1;
+    if (hc == EXL3I_CB_MAD && args) {
+        /* the code's constants where the level records them -- rxq: args.mad {a, b} as hex text; ourq --codebook mad:
+         * args.mad_a / mad_b; ourq --codebook hash (#177 w139): args.hash "A-B[-map]" -- must be exl3i's (no output map) */
         char want[32];
         std::snprintf(want, sizeof want, "%06x-%08x", (unsigned)EXL3I_MAD_A, (unsigned)EXL3I_MAD_B);
-        const exl3::Json* t = args ? args->get("hash") : nullptr;
-        if (t && (t->kind != exl3::Json::Str || t->str != want)) {
-            *why = dir + " was quantized with the hash variant " + (t->kind == exl3::Json::Str ? t->str : std::string("?")) +
-                   " (stamp.json); codebook=mad is " + want;
+        auto num = [](const exl3::Json* j, unsigned long long* v) {
+            if (!j) return false;
+            if (j->kind == exl3::Json::Num) { *v = (unsigned long long)j->num; return true; }
+            if (j->kind == exl3::Json::Str) { char* e = nullptr; *v = std::strtoull(j->str.c_str(), &e, 0); return e && !*e && !j->str.empty(); }
+            return false;
+        };
+        const exl3::Json* t = args->get("hash");
+        const exl3::Json* m = args->get("mad");
+        unsigned long long a = EXL3I_MAD_A, b = EXL3I_MAD_B;
+        bool ok = true;
+        if (t) ok = t->kind == exl3::Json::Str && t->str == want;
+        if (ok && m) ok = m->kind == exl3::Json::Obj && num(m->get("a"), &a) && num(m->get("b"), &b);
+        if (ok && args->get("mad_a")) ok = num(args->get("mad_a"), &a);
+        if (ok && args->get("mad_b")) ok = num(args->get("mad_b"), &b);
+        if (!ok || a != EXL3I_MAD_A || b != EXL3I_MAD_B) {
+            *why = dir + " was quantized with another mad / hash code (stamp.json's a, b or hash tag); codebook=mad is " + want;
             return false;
         }
     }

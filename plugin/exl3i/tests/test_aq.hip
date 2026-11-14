@@ -148,6 +148,7 @@ static int test_pre(const char* r4d) {
 
 // ---- form xb: mad's decode GEMV reading the producer's rows
 static int test_xb() {
+    setenv("EXL3I_MAD_GEMV_T", "8", 1);   // without aq too, the GEMV at every row count (by itself it stops at 1 / 2)
     struct Case { const char* name; int N, K; bool stacked; int plane, planes; };
     const Case cases[] = { { "gate_up", 34816, 5120, true, 1, 3 }, { "gdn_qkv", 10240, 5120, false, 0, 2 },
                            { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 } };
@@ -261,6 +262,7 @@ static int test_xb() {
                 HIPCHECK(hipFree(dy0)); HIPCHECK(hipFree(dy1));
                 for (void* d : ds) HIPCHECK(hipFree(d));
             }
+    unsetenv("EXL3I_MAD_GEMV_T");
     return n;
 }
 
