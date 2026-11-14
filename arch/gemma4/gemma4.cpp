@@ -1,6 +1,6 @@
-/* gemma4 -- Gemma 4 text decoders (26B-A4B MoE, and the dense members of the family): a bf16
- * trunk, routed experts bf16 or block fp8 (see FP8 EXPERTS), and the DFlash block-diffusion
- * drafter.
+/* gemma4 -- Gemma 4 text decoders (26B-A4B MoE, and the dense members of the family): trunk
+ * linears bf16 or block fp8 per weight (see FP8 EXPERTS and the section that follows it), the
+ * routed experts bf16 or block fp8, and the DFlash block-diffusion drafter.
  *
  * ============================== THE SHAPE (gemma-4-26B-A4B-it) ==============================
  *
@@ -79,13 +79,29 @@
  *            padded columns, which meet zero columns of down, so the function is unchanged, and
  *            then both projections are fp8 (data/recipes/gemma4-26b-a4b-df-pad768.recipe).
  *
+ * ============================== FP8 ATTENTION AND DENSE ARM ==============================
+ *
+ * The trunk's linears are served as the container holds them too, per layer and per projection
+ * (proj_format): bf16 by `gemm_nt` over the bf16 input, block fp8 (the recipe's `rtn
+ * codes=fp8_e4m3 block=128x128 scale=bf16`) by `gemm_nt_q` at fp8a8 over an E4M3 input the
+ * quantiser writes beside the op that produces the bf16 plane (rad_fp8.h's LinearFP8). A plain
+ * bf16 container changes nothing: each linear's GEMM is picked off its weight's encoding, and
+ * the bands and quantisers are declared only where a projection is block fp8.
+ *
+ *   attention  [4096 | 2048 x 2, 2816] fused, or [4096, 2816] and [2048, 2816] on a full
+ *            layer, and the output [2816, 4096]: whole 128 blocks at the 26B-A4B shape, at
+ *            the checkpoint's own width.
+ *   gate|up    [2 * n_ff, 2816] and down [2816, n_ff]: n_ff is 2112, which is not a whole
+ *            128-block count, so the checkpoint is padded to 2176 first, outside the engine:
+ *            17 whole blocks, the added 64 zero rows of gate and up giving gelu(0) * 0 = 0 in
+ *            the added columns, which meet zero columns of down, so the function is unchanged
+ *            (data/recipes/gemma4-26b-a4b-df-pad768-fp2.recipe).
+ *
  * ============================== NOT DECLARED ==============================
  *
  *   the vision tower (arch/embgemma2 declares Gemma 4's for an encoder): this plugin serves text;
  *   a container carrying a tower is served with --mm-max-patches 0 and media parts are refused by
- *   name;
- *   an fp8 attention or dense arm: under a tenth of the weight bytes, and the dense arm's 2112 is
- *   not whole 128-blocks.
+ *   name.
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_fp8.h>
@@ -143,14 +159,29 @@ struct Kind {
 
 struct Layer {
     int full = 0;
-    /* attention */
-    rad_weight w_anorm = 0, w_qkv = 0, w_q = 0, w_k = 0, w_qn = 0, w_kn = 0, w_o = 0, w_apost = 0;
-    rad_op op_anorm = 0, op_qkv = 0, op_qknr = 0, op_lift = 0;
-    rad_op op_q = 0, op_k = 0, op_vnorm = 0, op_qn = 0, op_kn = 0, op_qrope = 0, op_krope = 0;
-    rad_op op_store = 0, op_attn = 0, op_o = 0, op_ar_o = 0, op_apost = 0, op_add_a = 0;
-    /* dense arm */
-    rad_weight w_fnorm = 0, w_gu = 0, w_dn = 0, w_fpost1 = 0;
-    rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_dn = 0;
+    /* attention: the projections are bf16 or block fp8 per weight (proj_format). A block fp8 one
+     * takes rad_fp8.h's LinearFP8 -- gemm_nt_q over an E4M3 band beside the op that writes the
+     * bf16 plane; a plain bf16 one keeps b4c04b6's bare gemm_nt over the norm's output (w_*, op_*). */
+    rad_weight w_anorm = 0, w_qn = 0, w_kn = 0, w_apost = 0;
+    rad_weight w_qkv = 0, w_q = 0, w_k = 0, w_o = 0;   /* the plain bf16 projections */
+    LinearFP8 qkv_lin, q_lin, k_lin, o_lin;
+    ActFP8 a_in, a_out;    /* the attention input and output's bf16 plane and E4M3 band */
+    rad_op op_anorm = 0, op_qknr = 0, op_lift = 0, op_qin = 0, op_qat_out = 0;
+    rad_op op_qkv = 0, op_q = 0, op_k = 0, op_o = 0;   /* the plain bf16 projections */
+    rad_op op_apost = 0;   /* the post-attention norm, when the join is not served */
+    int fmt_qkv = 0, fmt_q = 0, fmt_k = 0, fmt_o = 0;   /* 0 bf16, 1 block fp8 */
+    rad_op op_vnorm = 0, op_qn = 0, op_kn = 0, op_qrope = 0, op_krope = 0;
+    rad_op op_store = 0, op_attn = 0, op_ar_o = 0, op_add_a = 0;
+    /* dense arm: the gate/up and down are bf16 or block fp8 per weight (proj_format). A block
+     * fp8 one takes rad_fp8.h's LinearFP8 (gu_lin/dn_lin, op_qff_in/op_qff_out); a plain bf16 one
+     * keeps b4c04b6's bare gemm_nt (w_gu/w_dn, op_gu/op_dn). */
+    rad_weight w_fnorm = 0, w_fpost1 = 0;
+    rad_weight w_gu = 0, w_dn = 0;   /* the plain bf16 gate|up and down */
+    LinearFP8 gu_lin, dn_lin;
+    ActFP8 a_ff_in, a_ff_out;   /* the feed-forward input and gated product's bf16 + E4M3 band */
+    rad_op op_fnorm = 0, op_act = 0, op_qff_in = 0, op_qff_out = 0;
+    rad_op op_gu = 0, op_dn = 0;   /* the plain bf16 gate|up and down */
+    int fmt_dgu = 0, fmt_ddn = 0;   /* 0 bf16, 1 block fp8 */
     /* routed arm. Each projection's experts are plain bf16 or block fp8, as the container holds
      * (expert_format). A bf16 projection's handles are its experts in order, one table; an fp8
      * one's are the even local experts then the odd ones, codes in w_egu/w_edn and scale views in
@@ -221,6 +252,21 @@ struct Model {
      * (the normed block input, a row a token) and down's (the gated product, a row a slot) */
     rad_buf b_hq = 0, b_hqs = 0, b_eq = 0, b_eqs = 0;
     int     n_gu_fp8 = 0, n_dn_fp8 = 0;   /* layers whose projection is fp8 */
+    /* the trunk linears' E4M3 inputs, declared only where some layer's projection is block fp8: the
+     * attention input (input_layernorm's output), the dense arm's input (pre_feedforward_layernorm's
+     * output) and the gated product (ffn_down's input), plus the attention output's band beside o.
+     * A band is shared across the layers only when the widths provably match: the attention input,
+     * the dense arm's input and the gated product are one band each, since every layer's input is
+     * the same width (n_embd and the dense arm's n_ff); the attention output's band is per class,
+     * since the two classes have different row widths (ks.q() and kf.q()) and the quantiser and
+     * its GEMM read K from the layer's attention output -- as the e4b serve keeps "attn_outs" and
+     * "attn_outg" (arch/gemma4_bf16/gemma4_bf16.cpp). Each per-layer quantiser writes the band
+     * beside the op that writes the bf16 plane it quantises. The dense arm's input is a different
+     * tensor from the attention's (the post-attention residual, normed, vs the pre-attention
+     * residual, normed), so the dense arm's gate_up has its own band (ffn_in) and quantiser, not
+     * the attention input's. */
+    rad_buf b_hqa = 0, b_hqsa = 0, b_ffnq = 0, b_ffnqs = 0, b_attnqs = 0, b_attnqss = 0, b_attnqg = 0, b_attnqsg = 0, b_actq = 0, b_actqs = 0;
+    int     n_attn_fp8 = 0, n_o_fp8 = 0, n_dgu_fp8 = 0, n_ddn_fp8 = 0;   /* trunk linears fp8 */
     rad_buf b_hout = 0, b_logits = 0;
 
     rad_weight w_tok = 0, w_onorm = 0;
@@ -346,6 +392,28 @@ static int expert_format(RadBuilder* b, const char* wn, int* fmt) {
     fprintf(stderr, "radiance: gemma4: '%s' is %s; the routed experts are served plain bf16 or "
                     "block fp8 (fp8_e4m3*bf16[128x128]). Convert with no rule for them, or with "
                     "`rtn codes=fp8_e4m3 block=128x128 scale=bf16`.\n", wn, en);
+    return RAD_E_DTYPE;
+}
+
+/* How a trunk projection is stored (the container's entry, or in rad-convert the recipe's plan,
+ * rad_weight_encoding), which picks the GEMM: plain bf16 is `gemm_nt` over the bf16 input, block
+ * fp8 (fp8_e4m3 codes, a bf16 scale per 128x128 block) is `gemm_nt_q` at fp8a8 over an E4M3
+ * band. The attention and feed-forward linears are bf16 or block fp8 only. A builder with no
+ * model behind it answers nothing, and the declared dtype bf16 is read. */
+static int proj_format(RadBuilder* b, const char* wn, int* fmt) {
+    RadEncoding e{};
+    *fmt = EXP_BF16;
+    if (!weight_enc(b, wn, &e)) return RAD_OK;
+    if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return RAD_OK;
+    if (block_fp8_128(e)) {
+        *fmt = EXP_FP8;
+        return RAD_OK;
+    }
+    char en[256];
+    rad_enc_format(&e, en, sizeof en);
+    fprintf(stderr, "radiance: gemma4: '%s' is %s; the attention and feed-forward linears are "
+                    "served plain bf16 or block fp8 (fp8_e4m3*bf16[128x128]). Convert with no "
+                    "rule for them, or with `rtn codes=fp8_e4m3 block=128x128 scale=bf16`.\n", wn, en);
     return RAD_E_DTYPE;
 }
 
@@ -806,22 +874,78 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* bf16 gains: `qk_norm_rope` reads its gains at the activation's width. */
         y.w_qn    = decl_w(b, nm.f("blk.%lld.attn_q_norm.weight", ll), RAD_BF16, {k.hd}, A, N, gl);
         y.w_kn    = decl_w(b, nm.f("blk.%lld.attn_k_norm.weight", ll), RAD_BF16, {k.hd}, A, N, gl);
-        y.w_o     = decl_w(b, nm.f("blk.%lld.attn_output.weight", ll), RAD_BF16, {E, k.q()}, A,
+        /* The o projection's format is known here, so a plain bf16 one declares w_o now — before
+         * the post-norm and qkv, the order b4c04b6 declares them. Its bare gemm_nt op (op_o) is
+         * declared below, where the attention output is written. A block fp8 one declares its
+         * linear (o_lin) there, since the E4M3 band needs the attention output. */
+        int f;
+        RAD_ARCH_TRY(proj_format(b, nm.f("blk.%lld.attn_output.weight", ll), &f));
+        y.fmt_o = f;
+        if (!y.fmt_o) {
+            y.w_o = decl_w(b, nm.f("blk.%lld.attn_output.weight", ll), RAD_BF16, {E, k.q()}, A,
                            RAD_SHARD_COL, gl);
+            if (!y.w_o) return RAD_E_INVAL;
+        }
         y.w_apost = decl_w(b, nm.f("blk.%lld.attn_post_norm.weight", ll), RAD_F32, {E}, A, N, gl);
+        /* The attention input's bf16 plane (the norm's output), shared by q, k and v (the fused
+         * qkv) and the q/k (the full layers). The E4M3 band is declared beside it where a
+         * projection is block fp8, and the dense arm's gate_up reuses it when that linear is
+         * fp8 too. */
+        y.a_in.x = m.b_h;
+        y.a_in.q = y.a_in.s = 0;
         if (!y.full) {
-            /* One projection, q|k|v, three row parts: every rank takes its slice of each. */
+            /* One projection, q|k|v, three row parts: every rank takes its slice of each. The
+             * format (bf16 or block fp8) is per weight (proj_format). */
             RAD_ARCH_TRY(map_concat(b, nm.f("blk.%lld.attn_qkv.weight", ll),
                                     { src("self_attn.q_proj.weight"), src("self_attn.k_proj.weight"),
                                       src("self_attn.v_proj.weight") }));
-            y.w_qkv = decl_w(b, nm.f("blk.%lld.attn_qkv.weight", ll), RAD_BF16,
-                             {k.q() + 2 * k.kv_dim(), E}, A, RAD_SHARD_ROW, gl, 0,
-                             {k.q(), k.kv_dim(), k.kv_dim()});
-            if (k.kv_repl) {
-                const int64_t lo[3] = { R * k.q(), k.kv_off, k.kv_off };
-                const int64_t hi[3] = { lo[0] + k.q(), lo[1] + k.kv_dim(), lo[2] + k.kv_dim() };
-                const int64_t tot[3] = { nh_all * k.hd, k.nkv_all * k.hd, k.nkv_all * k.hd };
-                RAD_ARCH_TRY(rad_weight_shard_span_parts(b, y.w_qkv, lo, hi, tot, 3));
+            int f;
+            RAD_ARCH_TRY(proj_format(b, nm.f("blk.%lld.attn_qkv.weight", ll), &f));
+            y.fmt_qkv = f;
+            if (y.fmt_qkv) {
+                /* The attention input's E4M3 band and scale: set before the linear is declared,
+                 * so its GEMM declares the band as its activation. */
+                if (!m.b_hqa) {
+                    m.b_hqa  = decl_b(b, nm.f("attn_in.q"), RAD_F8E4M3, {T, E});
+                    m.b_hqsa = decl_b(b, nm.f("attn_in.s"), RAD_F32, {T, fp8_blocks(E)});
+                    if (!m.b_hqa || !m.b_hqsa) return RAD_E_INVAL;
+                }
+                y.a_in.q = m.b_hqa; y.a_in.s = m.b_hqsa;
+                y.qkv_lin.mapped = true;
+                RAD_ARCH_TRY(y.qkv_lin.declare(b, nm, g, nm.f("blk.%lld.attn_qkv", ll),
+                                               k.q() + 2 * k.kv_dim(),
+                                               E, RAD_SHARD_ROW, gl,
+                                               { src("self_attn.q_proj.weight"), src("self_attn.k_proj.weight"),
+                                                 src("self_attn.v_proj.weight") },
+                                               y.a_in, m.b_qkv, 0,
+                                               { k.q(), k.kv_dim(), k.kv_dim() }));
+                if (k.kv_repl) {
+                    const int64_t lo[3] = { R * k.q(), k.kv_off, k.kv_off };
+                    const int64_t hi[3] = { lo[0] + k.q(), lo[1] + k.kv_dim(), lo[2] + k.kv_dim() };
+                    const int64_t tot[3] = { nh_all * k.hd, k.nkv_all * k.hd, k.nkv_all * k.hd };
+                    RAD_ARCH_TRY(y.qkv_lin.span_parts(b, lo, hi, tot, 3));
+                }
+                y.op_qin = rw(b, RAD_OP(b, "quant_act_fp8",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                  RAD_INT("group", RAD_FP8_BLOCK),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS),
+                                 {m.b_h}, {m.b_hqa, m.b_hqsa});
+                if (!y.op_qin) return RAD_E_INVAL;
+                m.n_attn_fp8++;
+            } else {
+                /* b4c04b6's path: the fused [q|k|v] as a plain bf16 weight with three row parts;
+                 * op_qkv (a bare gemm_nt) is declared with the attention ops below. */
+                y.w_qkv = decl_w(b, nm.f("blk.%lld.attn_qkv.weight", ll), RAD_BF16,
+                                 {k.q() + 2 * k.kv_dim(), E}, A, RAD_SHARD_ROW, gl, 0,
+                                 {k.q(), k.kv_dim(), k.kv_dim()});
+                if (!y.w_qkv) return RAD_E_INVAL;
+                if (k.kv_repl) {
+                    const int64_t lo[3] = { R * k.q(), k.kv_off, k.kv_off };
+                    const int64_t hi[3] = { lo[0] + k.q(), lo[1] + k.kv_dim(), lo[2] + k.kv_dim() };
+                    const int64_t tot[3] = { nh_all * k.hd, k.nkv_all * k.hd, k.nkv_all * k.hd };
+                    RAD_ARCH_TRY(rad_weight_shard_span_parts(b, y.w_qkv, lo, hi, tot, 3));
+                }
             }
         } else {
             if (!k.k_eq_v) {
@@ -831,12 +955,57 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             RAD_ARCH_TRY(map_copy(b, nm.f("blk.%lld.attn_q.weight", ll), src("self_attn.q_proj.weight")));
             RAD_ARCH_TRY(map_copy(b, nm.f("blk.%lld.attn_k.weight", ll), src("self_attn.k_proj.weight")));
-            y.w_q = decl_w(b, nm.f("blk.%lld.attn_q.weight", ll), RAD_BF16, {k.q(), E}, A,
-                           RAD_SHARD_ROW, gl);
-            y.w_k = decl_w(b, nm.f("blk.%lld.attn_k.weight", ll), RAD_BF16, {k.kv_dim(), E}, A,
-                           RAD_SHARD_ROW, gl);
-            if (k.kv_repl)
-                RAD_ARCH_TRY(rad_weight_shard_span(b, y.w_k, k.kv_off, k.kv_off + k.kv_dim()));
+            int f;
+            RAD_ARCH_TRY(proj_format(b, nm.f("blk.%lld.attn_q.weight", ll), &f));
+            y.fmt_q = f;
+            RAD_ARCH_TRY(proj_format(b, nm.f("blk.%lld.attn_k.weight", ll), &f));
+            y.fmt_k = f;
+            /* The attention input's E4M3 band and scale, where q or k is block fp8: set before the
+             * linears are declared, so their GEMMs declare the band as their activation. */
+            if (y.fmt_q || y.fmt_k) {
+                if (!m.b_hqa) {
+                    m.b_hqa  = decl_b(b, nm.f("attn_in.q"), RAD_F8E4M3, {T, E});
+                    m.b_hqsa = decl_b(b, nm.f("attn_in.s"), RAD_F32, {T, fp8_blocks(E)});
+                    if (!m.b_hqa || !m.b_hqsa) return RAD_E_INVAL;
+                }
+                y.a_in.q = m.b_hqa; y.a_in.s = m.b_hqsa;
+            }
+            if (y.fmt_q) {
+                y.q_lin.mapped = true;
+                RAD_ARCH_TRY(y.q_lin.declare(b, nm, g, nm.f("blk.%lld.attn_q", ll), k.q(), E,
+                                            RAD_SHARD_ROW, gl, { src("self_attn.q_proj.weight") },
+                                            y.a_in, m.b_qf));
+            } else {
+                /* b4c04b6's path: a plain bf16 q; op_q is declared with the attention ops below. */
+                y.w_q = decl_w(b, nm.f("blk.%lld.attn_q.weight", ll), RAD_BF16, {k.q(), E}, A,
+                               RAD_SHARD_ROW, gl);
+                if (!y.w_q) return RAD_E_INVAL;
+            }
+            /* k and v share the linear (k is v before its norm), so k's format is v's. */
+            if (y.fmt_k) {
+                y.k_lin.mapped = true;
+                RAD_ARCH_TRY(y.k_lin.declare(b, nm, g, nm.f("blk.%lld.attn_k", ll), k.kv_dim(), E,
+                                            RAD_SHARD_ROW, gl, { src("self_attn.k_proj.weight") },
+                                            y.a_in, m.b_kf, 0, {}, k.kv_repl ? k.kv_off : 0,
+                                            k.kv_repl ? k.kv_off + k.kv_dim() : 0));
+            } else {
+                /* b4c04b6's path: a plain bf16 k; op_k is declared with the attention ops below. */
+                y.w_k = decl_w(b, nm.f("blk.%lld.attn_k.weight", ll), RAD_BF16, {k.kv_dim(), E},
+                               A, RAD_SHARD_ROW, gl);
+                if (!y.w_k) return RAD_E_INVAL;
+                if (k.kv_repl)
+                    RAD_ARCH_TRY(rad_weight_shard_span(b, y.w_k, k.kv_off, k.kv_off + k.kv_dim()));
+            }
+            if (y.fmt_q || y.fmt_k) {
+                y.op_qin = rw(b, RAD_OP(b, "quant_act_fp8",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                  RAD_INT("group", RAD_FP8_BLOCK),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS),
+                                 {m.b_h}, {m.b_hqa, m.b_hqsa});
+                if (!y.op_qin) return RAD_E_INVAL;
+                m.n_attn_fp8++;
+            }
         }
 
         /* ------------------------------------------------ attention: ops, in issue order (the
@@ -844,7 +1013,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!(l > 0 && m.layers[(size_t)l - 1].next_norm))
             y.op_anorm = rmsnorm(T, E, y.w_anorm, 1.0, m.b_x, m.b_h);
         if (!y.full) {
-            y.op_qkv  = gemm(T, k.q() + 2 * k.kv_dim(), E, y.w_qkv, m.b_h, m.b_qkv);
+            if (!y.fmt_qkv)
+                y.op_qkv = gemm(T, k.q() + 2 * k.kv_dim(), E, y.w_qkv, m.b_h, m.b_qkv);
             y.op_qknr = rw(b, RAD_OP(b, "qk_norm_rope",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", k.hd),
                                            RAD_INT("n_head", k.nh), RAD_INT("n_head_kv", k.nkv),
@@ -877,10 +1047,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 y.op_attn = attn(k, m.b_qs, m.b_atts);
             }
             y.op_store = kv_store(k, m.b_qkv, m.b_qkv);
-            y.op_o     = gemm(T, E, k.q(), y.w_o, m.b_atts, m.b_o);
+            y.a_out.x = m.b_atts;   /* the attention output, o's input */
         } else {
-            y.op_q     = gemm(T, k.q(), E, y.w_q, m.b_h, m.b_qf);
-            y.op_k     = gemm(T, k.kv_dim(), E, y.w_k, m.b_h, m.b_kf);
+            if (!y.fmt_q)
+                y.op_q = gemm(T, k.q(), E, y.w_q, m.b_h, m.b_qf);
+            if (!y.fmt_k)
+                y.op_k = gemm(T, k.kv_dim(), E, y.w_k, m.b_h, m.b_kf);
             /* V first: the unit-gain norm of the raw k projection, before the key norm writes k. */
             y.op_vnorm = rmsnorm(T * k.nkv, k.hd, 0, 1.0, m.b_kf, m.b_vf);
             y.op_qn    = rmsnorm(T * k.nh, k.hd, y.w_qn, 1.0, m.b_qf, m.b_qf);
@@ -889,7 +1061,49 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             y.op_krope = rw(b, decl_full_rope(b, k, T, k.nkv), {m.b_kf}, {m.b_kf});
             y.op_attn  = attn(k, m.b_qf, m.b_attf);
             y.op_store = kv_store(k, m.b_kf, m.b_vf);
-            y.op_o     = gemm(T, E, k.q(), y.w_o, m.b_attf, m.b_o);
+            y.a_out.x = m.b_attf;   /* the attention output, o's input */
+        }
+        /* o: bf16 or block fp8 per weight (fmt_o, set above). A block fp8 one declares its
+         * linear (o_lin, op_qat_out) here, where the attention output's E4M3 band is known; a
+         * plain bf16 one declared w_o above (before the post-norm and qkv) and declares its bare
+         * gemm_nt op (op_o) here, over the attention output. */
+        if (y.fmt_o) {
+            /* The attention output's E4M3 band and scale: set before the linear is declared, so
+             * its GEMM declares the band as its activation. The two classes have different row
+             * widths (ks.q() and kf.q()), so they keep their own rows, as the e4b serve's
+             * attention outputs do (arch/gemma4_bf16/gemma4_bf16.cpp, "attn_outs" and
+             * "attn_outg"): one band per distinct K, at that K, never one band across two. */
+            if (y.full) {
+                if (!m.b_attnqg) {
+                    m.b_attnqg  = decl_b(b, nm.f("attn_outg.q"), RAD_F8E4M3, {T, k.q()});
+                    m.b_attnqsg = decl_b(b, nm.f("attn_outg.s"), RAD_F32, {T, fp8_blocks(k.q())});
+                    if (!m.b_attnqg || !m.b_attnqsg) return RAD_E_INVAL;
+                }
+                y.a_out.q = m.b_attnqg; y.a_out.s = m.b_attnqsg;
+            } else {
+                if (!m.b_attnqs) {
+                    m.b_attnqs  = decl_b(b, nm.f("attn_outs.q"), RAD_F8E4M3, {T, k.q()});
+                    m.b_attnqss = decl_b(b, nm.f("attn_outs.s"), RAD_F32, {T, fp8_blocks(k.q())});
+                    if (!m.b_attnqs || !m.b_attnqss) return RAD_E_INVAL;
+                }
+                y.a_out.q = m.b_attnqs; y.a_out.s = m.b_attnqss;
+            }
+            y.o_lin.mapped = true;
+            RAD_ARCH_TRY(y.o_lin.declare(b, nm, g, nm.f("blk.%lld.attn_output", ll), E, k.q(),
+                                        RAD_SHARD_COL, gl, { src("self_attn.o_proj.weight") },
+                                        y.a_out, m.b_o));
+            y.op_qat_out = rw(b, RAD_OP(b, "quant_act_fp8",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", k.q()),
+                                                  RAD_INT("group", RAD_FP8_BLOCK),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS),
+                                 {y.a_out.x}, {y.a_out.q, y.a_out.s});
+            if (!y.op_qat_out) return RAD_E_INVAL;
+            m.n_o_fp8++;
+        } else {
+            /* b4c04b6's path: a plain bf16 output projection; w_o is declared above, so only the
+             * bare gemm_nt op is declared here, over the attention's bf16 output. */
+            y.op_o = gemm(T, E, k.q(), y.w_o, y.a_out.x, m.b_o);
         }
         if (W > 1) y.op_ar_o = allreduce(T * E, m.b_o);
         /* The post-norm comes after the reduction, since it normalises the whole sum. Declared
@@ -904,10 +1118,89 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               src("post_feedforward_layernorm.weight")));
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%lld.layer_scalar", ll), src("layer_scalar")));
         y.w_fnorm  = decl_w(b, nm.f("blk.%lld.ffn_norm.weight", ll), RAD_F32, {E}, A, N, gl);
-        y.w_gu     = decl_w(b, nm.f("blk.%lld.ffn_gate_up.weight", ll), RAD_BF16, {2 * m.n_ff, E},
+        /* The dense arm's projections: bf16 or block fp8 per weight (proj_format). A block fp8
+         * one takes the LinearFP8's gemm_nt_q over an E4M3 band (gu_lin/dn_lin, op_qff_in/
+         * op_qff_out); a plain bf16 one keeps b4c04b6's bare gemm_nt (w_gu/w_dn, op_gu/op_dn). */
+        RAD_ARCH_TRY(proj_format(b, nm.f("blk.%lld.ffn_gate_up.weight", ll), &f));
+        y.fmt_dgu = f;
+        RAD_ARCH_TRY(proj_format(b, nm.f("blk.%lld.ffn_down.weight", ll), &f));
+        y.fmt_ddn = f;
+        /* A block fp8 grid needs whole 128x128 scale blocks in both axes: [2 n_ff, E] for gate|up
+         * and [E, n_ff] for down, so both must be multiples of 128. The checkpoint is padded to
+         * n_ff before conversion (as the experts to 768), so a misaligned one is a bad container.
+         * E is a multiple of 128 on every shape this plugin serves. */
+        if ((y.fmt_dgu || y.fmt_ddn) &&
+            (m.n_ff % RAD_FP8_BLOCK || E % RAD_FP8_BLOCK)) {
+            fprintf(stderr, "radiance: gemma4: layer %lld's dense arm is block fp8, but the "
+                            "feed-forward width %lld is not a whole number of %dx%d scale blocks. "
+                            "Pad the dense intermediate to a multiple of %d before converting "
+                            "(the experts are padded to 768 the same way), or keep ffn_gate_up "
+                            "and ffn_down bf16 (no recipe rule for them)\n", (long long)ll,
+                    (long long)m.n_ff, RAD_FP8_BLOCK, RAD_FP8_BLOCK, RAD_FP8_BLOCK);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The dense arm's input is pre_feedforward_layernorm's output on the post-attention
+         * residual -- a different tensor from the attention input (input_layernorm's output on the
+         * pre-attention residual). So the E4M3 band and the quantiser that writes it are the dense
+         * arm's own (ffn_in / op_qff_in), not the attention's, even when both are block fp8. The
+         * attention join overwrites the normed plane (b_h) with the dense arm's input before
+         * op_qff_in quantises it. Each band is set before its linear is declared, so the GEMM
+         * declares it as an input. */
+        y.a_ff_in.x = m.b_h;
+        y.a_ff_out.x = m.b_act;
+        if (y.fmt_dgu) {
+            if (!m.b_ffnq) {
+                m.b_ffnq  = decl_b(b, nm.f("ffn_in.q"), RAD_F8E4M3, {T, E});
+                m.b_ffnqs = decl_b(b, nm.f("ffn_in.s"), RAD_F32, {T, fp8_blocks(E)});
+                if (!m.b_ffnq || !m.b_ffnqs) return RAD_E_INVAL;
+            }
+            y.a_ff_in.q = m.b_ffnq; y.a_ff_in.s = m.b_ffnqs;
+            y.gu_lin.mapped = true;
+            RAD_ARCH_TRY(y.gu_lin.declare(b, nm, g, nm.f("blk.%lld.ffn_gate_up", ll), 2 * m.n_ff, E,
+                                         RAD_SHARD_ROW, gl,
+                                         { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") },
+                                         y.a_ff_in, m.b_gu, 0, { m.n_ff, m.n_ff }));
+            y.op_qff_in = rw(b, RAD_OP(b, "quant_act_fp8",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                 RAD_INT("group", RAD_FP8_BLOCK),
+                                                 RAD_STR("dtype", "bf16")),
+                                      RAD_NOWEIGHTS),
+                          {m.b_h}, {m.b_ffnq, m.b_ffnqs});
+            if (!y.op_qff_in) return RAD_E_INVAL;
+            m.n_dgu_fp8++;
+        } else {
+            /* b4c04b6's path: a plain bf16 gate|up with two row parts; op_gu (a bare gemm_nt) is
+             * declared with the dense arm's ops below. */
+            y.w_gu = decl_w(b, nm.f("blk.%lld.ffn_gate_up.weight", ll), RAD_BF16, {2 * m.n_ff, E},
                             A, RAD_SHARD_ROW, gl, 0, {m.n_ff, m.n_ff});
-        y.w_dn     = decl_w(b, nm.f("blk.%lld.ffn_down.weight", ll), RAD_BF16, {E, m.n_ff}, A,
-                            RAD_SHARD_COL, gl);
+            if (!y.w_gu) return RAD_E_INVAL;
+        }
+        if (y.fmt_ddn) {
+            if (!m.b_actq) {
+                m.b_actq  = decl_b(b, nm.f("act.q"), RAD_F8E4M3, {T, m.n_ff});
+                m.b_actqs = decl_b(b, nm.f("act.s"), RAD_F32, {T, fp8_blocks(m.n_ff)});
+                if (!m.b_actq || !m.b_actqs) return RAD_E_INVAL;
+            }
+            y.a_ff_out.q = m.b_actq; y.a_ff_out.s = m.b_actqs;
+            y.dn_lin.mapped = true;
+            RAD_ARCH_TRY(y.dn_lin.declare(b, nm, g, nm.f("blk.%lld.ffn_down", ll), E, m.n_ff,
+                                         RAD_SHARD_COL, gl, { src("mlp.down_proj.weight") },
+                                         y.a_ff_out, m.b_ff2));
+            y.op_qff_out = rw(b, RAD_OP(b, "quant_act_fp8",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.n_ff),
+                                                  RAD_INT("group", RAD_FP8_BLOCK),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS),
+                                 {m.b_act}, {m.b_actq, m.b_actqs});
+            if (!y.op_qff_out) return RAD_E_INVAL;
+            m.n_ddn_fp8++;
+        } else {
+            /* b4c04b6's path: a plain bf16 down; op_dn (a bare gemm_nt) is declared with the
+             * dense arm's ops below. */
+            y.w_dn = decl_w(b, nm.f("blk.%lld.ffn_down.weight", ll), RAD_BF16, {E, m.n_ff}, A,
+                           RAD_SHARD_COL, gl);
+            if (!y.w_dn) return RAD_E_INVAL;
+        }
         y.w_fpost  = decl_w(b, nm.f("blk.%lld.ffn_post_norm.weight", ll), RAD_F32, {E}, A, N, gl);
         /* bf16 and one element: the reference multiplies the bf16 stream by it. */
         y.w_scalar = decl_w(b, nm.f("blk.%lld.layer_scalar", ll), RAD_BF16, {1}, A, N, gl);
@@ -947,10 +1240,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             y.op_add_a = binop("add", T, E, m.b_x, m.b_o, m.b_x);
             y.op_fnorm = rmsnorm(T, E, y.w_fnorm, 1.0, m.b_x, m.b_h);
         }
-        y.op_gu    = gemm(T, 2 * m.n_ff, E, y.w_gu, m.b_h, m.b_gu);
+        /* The dense arm's remaining op. A block fp8 projection is the LinearFP8's GEMM, issued in
+         * the step as `gu_lin.step` / `dn_lin.step` behind its quantiser; a plain bf16 one is a
+         * bare gemm_nt (op_gu / op_dn), declared here. */
+        if (!y.fmt_dgu) y.op_gu = gemm(T, 2 * m.n_ff, E, y.w_gu, m.b_h, m.b_gu);
         y.op_act   = act_mul(T, m.n_ff, m.b_gu, m.b_act);
-        /* The dense partial into rows [0, T) of the join. */
-        y.op_dn    = gemm(T, E, m.n_ff, y.w_dn, m.b_act, m.b_ff2);
+        if (!y.fmt_ddn) y.op_dn = gemm(T, E, m.n_ff, y.w_dn, m.b_act, m.b_ff2);
 
         /* ------------------------------------------------ the routed arm */
         if (m.moe) {
@@ -1327,6 +1622,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  (long long)m.n_local, (long long)m.expert_base, (long long)m.n_expert,
                  (long long)m.top_k, (long long)m.n_ffe, how(m.n_gu_fp8), m.n_gu_fp8,
                  (long long)m.n_layer, how(m.n_dn_fp8), m.n_dn_fp8, (long long)m.moe_rows);
+        if (m.n_attn_fp8 || m.n_o_fp8 || m.n_dgu_fp8 || m.n_ddn_fp8)
+            rad_note(b, "trunk linears block fp8: attention input %d of %lld layers, "
+                        "attention output (o) %d, the dense arm's gate|up %d, down %d; "
+                        "the others plain bf16",
+                     m.n_attn_fp8, (long long)m.n_layer, m.n_o_fp8, m.n_dgu_fp8, m.n_ddn_fp8);
         if (W > 1)
             rad_note(b, "prefill overlap: %s", m.overlap
                         ? "a chunk of two routed passes or more runs as two slices, each slice's "
@@ -1492,15 +1792,34 @@ static void trunk(RadCtx* c, const Model& m, const RadBatch* batch) {
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& y = m.layers[li];
         if (y.op_anorm) RAD_ISSUE(c, y.op_anorm, brows(m.b_x, T), RAD_W(y.w_anorm), brows(m.b_h, T));
+        if (y.op_qin) RAD_ISSUE_N(c, y.op_qin, T, brows(m.b_h, T), brows(m.b_hqa, T),
+                                  brows(m.b_hqsa, T));
         if (!y.full) {
-            RAD_ISSUE(c, y.op_qkv, brows(m.b_h, T), RAD_W(y.w_qkv), brows(m.b_qkv, T));
+            if (y.fmt_qkv)
+                y.qkv_lin.step(c, y.a_in, m.b_qkv, T, 0, T, 0);
+            else
+                RAD_ISSUE(c, y.op_qkv, brows(m.b_h, T), RAD_W(y.w_qkv), brows(m.b_qkv, T));
         } else {
-            RAD_ISSUE(c, y.op_q, brows(m.b_h, T), RAD_W(y.w_q), brows(m.b_qf, T));
-            RAD_ISSUE(c, y.op_k, brows(m.b_h, T), RAD_W(y.w_k), brows(m.b_kf, T));
+            if (y.fmt_q)
+                y.q_lin.step(c, y.a_in, m.b_qf, T, 0, T, 0);
+            else
+                RAD_ISSUE(c, y.op_q, brows(m.b_h, T), RAD_W(y.w_q), brows(m.b_qf, T));
+            if (y.fmt_k)
+                y.k_lin.step(c, y.a_in, m.b_kf, T, 0, T, 0);
+            else
+                RAD_ISSUE(c, y.op_k, brows(m.b_h, T), RAD_W(y.w_k), brows(m.b_kf, T));
         }
         y.tap_in.step(c, m.b_h, T, m.tap_live);
         attend(c, m, y, li, batch);
-        RAD_ISSUE(c, y.op_o, brows(y.full ? m.b_attf : m.b_atts, T), RAD_W(y.w_o), brows(m.b_o, T));
+        if (y.op_qat_out) RAD_ISSUE_N(c, y.op_qat_out, T,
+                                      brows(y.full ? m.b_attf : m.b_atts, T),
+                                      brows(y.full ? m.b_attnqg : m.b_attnqs, T),
+                                      brows(y.full ? m.b_attnqsg : m.b_attnqss, T));
+        if (y.fmt_o)
+            y.o_lin.step(c, y.a_out, m.b_o, T, 0, T, 0);
+        else
+            RAD_ISSUE(c, y.op_o, brows(y.full ? m.b_attf : m.b_atts, T), RAD_W(y.w_o),
+                      brows(m.b_o, T));
         y.tap_o.step(c, y.full ? m.b_attf : m.b_atts, T, m.tap_live);
         if (y.op_ar_o) RAD_ISSUE_N(c, y.op_ar_o, T * E, brows(m.b_o, T), RAD_NONE);
         if (y.op_join_r) {
@@ -1520,11 +1839,21 @@ static void trunk(RadCtx* c, const Model& m, const RadBatch* batch) {
          * behind the attention join, and lane 0 joins it back before the reduction. */
         if (m.arms)
             lanes_ok = lanes_ok && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK;
-        RAD_ISSUE(c, y.op_gu, brows(m.b_h, T), RAD_W(y.w_gu), brows(m.b_gu, T));
+        if (y.op_qff_in) RAD_ISSUE_N(c, y.op_qff_in, T, brows(m.b_h, T), brows(m.b_ffnq, T),
+                                     brows(m.b_ffnqs, T));
+        if (y.fmt_dgu)
+            y.gu_lin.step(c, y.a_ff_in, m.b_gu, T, 0, T, 0);
+        else
+            RAD_ISSUE(c, y.op_gu, brows(m.b_h, T), RAD_W(y.w_gu), brows(m.b_gu, T));
         y.tap_gu.step(c, m.b_h, T, m.tap_live);
         RAD_ISSUE(c, y.op_act, bcol(m.b_gu, 0, m.n_ff, T), bcol(m.b_gu, m.n_ff, m.n_ff, T),
                   brows(m.b_act, T));
-        RAD_ISSUE(c, y.op_dn, brows(m.b_act, T), RAD_W(y.w_dn), brows(m.b_ff2, T));
+        if (y.op_qff_out) RAD_ISSUE_N(c, y.op_qff_out, T, brows(m.b_act, T),
+                                      brows(m.b_actq, T), brows(m.b_actqs, T));
+        if (y.fmt_ddn)
+            y.dn_lin.step(c, y.a_ff_out, m.b_ff2, T, 0, T, 0);
+        else
+            RAD_ISSUE(c, y.op_dn, brows(m.b_act, T), RAD_W(y.w_dn), brows(m.b_ff2, T));
         y.tap_dn.step(c, m.b_act, T, m.tap_live);
         if (m.arms) lanes_ok = rad_lane(c, 0) == RAD_OK && lanes_ok;
         if (m.moe) {
@@ -1600,23 +1929,46 @@ static int64_t split_at(const Model& m, int64_t T) {
     return P * ((T + P) / (2 * P));
 }
 
-/* Rows [r0, r0 + n) of a layer's projections: q|k|v on a sliding layer, q and k on a full one. */
+/* Rows [r0, r0 + n) of a layer's projections: q|k|v on a sliding layer, q and k on a full one.
+ * Where the input's quantiser is declared (a block fp8 projection), it writes the E4M3 band first. */
 static void project(RadCtx* c, const Model& m, const Layer& y, int64_t r0, int64_t n) {
     const RadOperand h = brow_slice(m.b_h, r0, n, m.E);
+    if (y.op_qin)
+        RAD_ISSUE_N(c, y.op_qin, n, h,
+                    brow_slice(m.b_hqa, r0, n, m.E),
+                    brow_slice(m.b_hqsa, r0, n, m.E / RAD_FP8_BLOCK));
     if (!y.full) {
-        RAD_ISSUE_N(c, y.op_qkv, n, h, RAD_W(y.w_qkv),
-                    brow_slice(m.b_qkv, r0, n, m.ks.q() + 2 * m.ks.kv_dim()));
+        if (y.fmt_qkv)
+            y.qkv_lin.step(c, y.a_in, m.b_qkv, n, r0, n, r0);
+        else
+            RAD_ISSUE_N(c, y.op_qkv, n, h, RAD_W(y.w_qkv),
+                        brow_slice(m.b_qkv, r0, n, m.ks.q() + 2 * m.ks.kv_dim()));
     } else {
-        RAD_ISSUE_N(c, y.op_q, n, h, RAD_W(y.w_q), brow_slice(m.b_qf, r0, n, m.kf.q()));
-        RAD_ISSUE_N(c, y.op_k, n, h, RAD_W(y.w_k), brow_slice(m.b_kf, r0, n, m.kf.kv_dim()));
+        if (y.fmt_q)
+            y.q_lin.step(c, y.a_in, m.b_qf, n, r0, n, r0);
+        else
+            RAD_ISSUE_N(c, y.op_q, n, h, RAD_W(y.w_q), brow_slice(m.b_qf, r0, n, m.kf.q()));
+        if (y.fmt_k)
+            y.k_lin.step(c, y.a_in, m.b_kf, n, r0, n, r0);
+        else
+            RAD_ISSUE_N(c, y.op_k, n, h, RAD_W(y.w_k),
+                        brow_slice(m.b_kf, r0, n, m.kf.kv_dim()));
     }
 }
 
 /* Rows [r0, r0 + n) of the output projection. */
 static void out_proj(RadCtx* c, const Model& m, const Layer& y, int64_t r0, int64_t n) {
     const int64_t q = y.full ? m.kf.q() : m.ks.q();
-    RAD_ISSUE_N(c, y.op_o, n, brow_slice(y.full ? m.b_attf : m.b_atts, r0, n, q), RAD_W(y.w_o),
-                brow_slice(m.b_o, r0, n, m.E));
+    if (y.fmt_o) {
+        if (y.op_qat_out)
+            RAD_ISSUE_N(c, y.op_qat_out, n, brow_slice(y.full ? m.b_attf : m.b_atts, r0, n, q),
+                        brow_slice(y.full ? m.b_attnqg : m.b_attnqs, r0, n, q),
+                        brow_slice(y.full ? m.b_attnqsg : m.b_attnqss, r0, n, q / RAD_FP8_BLOCK));
+        y.o_lin.step(c, y.a_out, m.b_o, n, r0, n, r0);
+    } else {
+        RAD_ISSUE_N(c, y.op_o, n, brow_slice(y.full ? m.b_attf : m.b_atts, r0, n, q), RAD_W(y.w_o),
+                    brow_slice(m.b_o, r0, n, m.E));
+    }
 }
 
 /* Rows [r0, r0 + n) from the attention join to the arms' partials, once those rows' attention
@@ -1632,12 +1984,26 @@ static void arms(RadCtx* c, const Model& m, const Layer& y, int64_t T, int64_t r
     else
         RAD_ISSUE_N(c, y.op_join_a, n, brow_slice(m.b_o, r0, n, E), RAD_W(y.w_apost),
                     brow_slice(m.b_x, r0, n, E), RAD_W(y.w_fnorm), brow_slice(m.b_h, r0, n, E));
-    RAD_ISSUE_N(c, y.op_gu, n, brow_slice(m.b_h, r0, n, E), RAD_W(y.w_gu),
-                brow_slice(m.b_gu, r0, n, 2 * F));
+    if (y.op_qff_in)
+        RAD_ISSUE_N(c, y.op_qff_in, n, brow_slice(m.b_h, r0, n, E),
+                    brow_slice(m.b_ffnq, r0, n, E),
+                    brow_slice(m.b_ffnqs, r0, n, E / RAD_FP8_BLOCK));
+    if (y.fmt_dgu)
+        y.gu_lin.step(c, y.a_ff_in, m.b_gu, n, r0, n, r0);
+    else
+        RAD_ISSUE_N(c, y.op_gu, n, brow_slice(m.b_h, r0, n, E), RAD_W(y.w_gu),
+                    brow_slice(m.b_gu, r0, n, 2 * F));
     RAD_ISSUE_N(c, y.op_act, n, bcol_at(m.b_gu, r0, 2 * F, 0, F, n),
                 bcol_at(m.b_gu, r0, 2 * F, F, F, n), brow_slice(m.b_act, r0, n, F));
-    RAD_ISSUE_N(c, y.op_dn, n, brow_slice(m.b_act, r0, n, F), RAD_W(y.w_dn),
-                brow_slice(m.b_ff2, 2 * r0, n, E));
+    if (y.op_qff_out)
+        RAD_ISSUE_N(c, y.op_qff_out, n, brow_slice(m.b_act, r0, n, F),
+                    brow_slice(m.b_actq, r0, n, F),
+                    brow_slice(m.b_actqs, r0, n, F / RAD_FP8_BLOCK));
+    if (y.fmt_ddn)
+        y.dn_lin.step(c, y.a_ff_out, m.b_ff2, n, r0, n, 2 * r0);
+    else
+        RAD_ISSUE_N(c, y.op_dn, n, brow_slice(m.b_act, r0, n, F), RAD_W(y.w_dn),
+                    brow_slice(m.b_ff2, 2 * r0, n, E));
     routed(c, m, y, T, r0, n, 2 * r0 + n);
 }
 
@@ -1797,9 +2163,10 @@ static const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_cha
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PLUGIN(gemma4, "gemma4", "", "0.1.0",
-                "Gemma 4 text decoders (26B-A4B MoE, dense 31B), bf16: sliding and full attention "
-                "with proportional rope and K = V, a dense and a routed feed-forward side by side, "
-                "and z-lab's DFlash block-diffusion drafter")
+                "Gemma 4 text decoders (26B-A4B MoE, dense 31B): sliding and full attention with "
+                "proportional rope and K = V, a dense and a routed feed-forward side by side, "
+                "the linears and the experts bf16 or block fp8 per weight, and z-lab's DFlash "
+                "block-diffusion drafter")
 RAD_ARCH_PROBE(gemma4)
 RAD_ARCH_CHAT_FORMAT(gemma4)
 #endif

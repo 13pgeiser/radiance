@@ -5500,6 +5500,25 @@ RadBatch head_batch(int pass) {
     }
     return b;
 }
+
+/* The dense arm and the attention projections are plain bf16 on a checkpoint this plugin claims
+ * (m.quant empty): the LinearFP8 gate picks gemm_nt over the bf16 input. */
+void g4moe_plain_encs(RadBuilder& b) {
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    b.encs = { { "attn_qkv.", plain }, { "attn_q.", plain }, { "attn_k.", plain },
+               { "attn_output.", plain }, { "ffn_gate_up.", plain }, { "ffn_down.", plain } };
+}
+
+/* The same six APPENDED after encodings a fixture already set — the drafter's keys must answer
+ * first, since 'attn_q.' is inside 'dflash.blk.0.attn_q.weight' and the fake takes the first key
+ * a name contains. */
+void g4moe_plain_encs_append(RadBuilder& b) {
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    for (const char* q : { "attn_qkv.", "attn_q.", "attn_k.", "attn_output.",
+                           "ffn_gate_up.", "ffn_down." })
+        b.encs.push_back({ q, plain });
+}
+
 }  /* namespace */
 
 TEST(gemma4_declares_no_head_without_one_or_without_speculation) {
@@ -5872,6 +5891,7 @@ TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
     RadBuilder b;
     RadModelMeta meta = gemma4_moe_meta();
     RadBuildCtx  ctx  = build_ctx();
+    g4moe_plain_encs(b);
     CHECK_OK(gemma4::declare(&b, &meta, &ctx));
 
     /* five sliding layers read q from the fused row (attn_paged_qrow); the full one attn_paged */
@@ -5899,6 +5919,7 @@ TEST(gemma4_moe_kv_groups_are_both_full_and_the_window_rides_the_op) {
     RadBuilder b;
     RadModelMeta meta = gemma4_moe_meta();
     RadBuildCtx  ctx  = build_ctx();
+    g4moe_plain_encs(b);
     CHECK_OK(gemma4::declare(&b, &meta, &ctx));
 
     REQUIRE((int)b.kv_groups.size() == 2);
@@ -5924,6 +5945,7 @@ TEST(gemma4_full_rope_is_the_whole_head_with_the_frequencies_past_64_pairs_cut) 
     RadBuilder b;
     RadModelMeta meta = gemma4_moe_meta();
     RadBuildCtx  ctx  = build_ctx();
+    g4moe_plain_encs(b);
     CHECK_OK(gemma4::declare(&b, &meta, &ctx));
 
     int full = 0;
@@ -5949,6 +5971,7 @@ TEST(gemma4_falls_back_to_the_chain_where_no_join_resolves) {
         if (refuse) { b.refuse.insert("norm_add_norm"); b.refuse.insert("join_add_scale"); }
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
+        g4moe_plain_encs(b);
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
 
         RadBatch batch = decode_batch();
@@ -6053,6 +6076,12 @@ TEST(gemma4_dflash_taps_are_live_from_the_layer_that_writes_them) {
     meta.kv_key = keys.data();
     meta.kv_val = vals.data();
     RadBuilder b;
+    const RadEncoding dfq = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    b.encs.push_back({ "dflash.fc.", dfq });
+    b.encs.push_back({ "dflash.blk.", dfq });
+    { const RadEncoding pl_ = rad_enc_plain(RAD_BF16);
+      for (const char* q : { "attn_qkv.", "attn_q.", "attn_k.", "attn_output.",
+             "ffn_gate_up.", "ffn_down." }) b.encs.push_back({ q, pl_ }); }
     RadBuildCtx ctx = build_ctx();
     ctx.max_spec = 15;
     CHECK_OK(gemma4::declare(&b, &meta, &ctx));
@@ -6093,6 +6122,7 @@ TEST(gemma4_sliding_attention_reads_q_in_the_fused_row) {
         if (refuse) b.refuse.insert("attn_paged_qrow");
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
+        g4moe_plain_encs(b);
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
         const int qkv = buf_named(b, "qkv_s"), qs = buf_named(b, "q_s");
         REQUIRE(qkv > 0);
@@ -6135,6 +6165,7 @@ TEST(gemma4_feed_forward_join_writes_the_next_input_norm) {
         if (refuse) { b.refuse.insert("norm_add_norm"); b.refuse.insert("join_add_scale"); }
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
+        g4moe_plain_encs(b);
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
         const int x = buf_named(b, "x"), h = buf_named(b, "h");
         REQUIRE(x > 0 && h > 0);
@@ -6172,6 +6203,7 @@ TEST(gemma4_routes_a_decode_step_in_one_launch) {
         if (refuse >= 2) b.refuse.insert("router_topk_scatter");
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
+        g4moe_plain_encs(b);
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
         RadBatch batch = decode_batch();
         RadCtx c{ .b = &b, .batch = &batch };
@@ -6197,6 +6229,7 @@ TEST(gemma4_scales_the_routing_weights_in_one_launch) {
         if (refuse) b.refuse.insert("expert_scale");
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
+        g4moe_plain_encs(b);
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
         RadBatch batch = decode_batch();
         RadCtx c{ .b = &b, .batch = &batch };
@@ -6224,8 +6257,11 @@ TEST(gemma4_dflash_head_reads_the_fp8_copy_where_the_container_holds_one) {
         meta.kv_key = keys.data();
         meta.kv_val = vals.data();
         RadBuilder b;
+        const RadEncoding dfq_ = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+        b.encs = { { "dflash.fc.", dfq_ }, { "dflash.blk.", dfq_ } };
         if (fp8)
-            b.encs = { { "dflash.draft_head", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) } };
+            b.encs.push_back({ "dflash.draft_head", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) });
+        g4moe_plain_encs_append(b);
         RadBuildCtx ctx = build_ctx();
         ctx.max_spec = 15;
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
@@ -6270,6 +6306,12 @@ TEST(gemma4_dflash_folds_the_residual_add_norm_and_quantiser_into_one_launch) {
         meta.kv_val = vals.data();
         RadBuilder b;
         if (refuse) b.refuse.insert("rmsnorm_quant_fp8");
+        const RadEncoding dfq = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+        b.encs.push_back({ "dflash.fc.", dfq });
+        b.encs.push_back({ "dflash.blk.", dfq });
+        { const RadEncoding pl_ = rad_enc_plain(RAD_BF16);
+          for (const char* q : { "attn_qkv.", "attn_q.", "attn_k.", "attn_output.",
+                 "ffn_gate_up.", "ffn_down." }) b.encs.push_back({ q, pl_ }); }
         RadBuildCtx ctx = build_ctx();
         ctx.max_spec = 15;
         CHECK_OK(gemma4::declare(&b, &meta, &ctx));
@@ -6406,6 +6448,9 @@ TEST(a_gemma4_prefill_chunk_runs_as_two_slices_with_its_reductions_on_the_second
         meta.n_kv   = (int)keys.size();
         meta.kv_key = keys.data();
         meta.kv_val = vals.data();
+        const RadEncoding dfq_ = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+        b.encs = { { "dflash.fc.", dfq_ }, { "dflash.blk.", dfq_ } };
+        g4moe_plain_encs_append(b);
         RadBuildCtx ctx = build_ctx(0, 4);
         ctx.max_tok  = 8192;
         ctx.max_spec = 15;
@@ -6512,7 +6557,8 @@ TEST(a_gemma4_prefill_chunk_runs_as_two_slices_with_its_reductions_on_the_second
 TEST(gemma4_without_the_fused_ops_declares_the_chains_and_asks_for_no_undeclared_op) {
     const RadEncoding fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
     RadBuilder b;
-    b.encs = { { "ffn_gate_up_exps", fp8 } };
+    g4moe_plain_encs(b);
+    b.encs.push_back({ "ffn_gate_up_exps", fp8 });
     for (const char* op : { "norm_add_norm", "norm_add_norm_route", "join_add_scale",
                             "expert_scale", "attn_paged_qrow" })
         b.undeclared.insert(op);
@@ -6544,7 +6590,8 @@ TEST(gemma4_attention_join_writes_the_routed_inputs_on_fp8_experts) {
     std::map<std::string, int> issued[2];
     for (int refuse = 0; refuse < 2; ++refuse) {
         RadBuilder b;
-        b.encs = { { "ffn_gate_up_exps", fp8 } };
+        g4moe_plain_encs(b);
+        b.encs.push_back({ "ffn_gate_up_exps", fp8 });
         if (refuse) b.refuse.insert("norm_add_norm_route");
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
@@ -6578,7 +6625,8 @@ TEST(gemma4_attention_join_writes_the_routed_inputs_on_fp8_experts) {
 
     /* tp 4, an 8192-token chunk in two slices */
     RadBuilder b;
-    b.encs = { { "ffn_gate_up_exps", fp8 } };
+    g4moe_plain_encs(b);
+    b.encs.push_back({ "ffn_gate_up_exps", fp8 });
     RadModelMeta meta = gemma4_moe_meta();
     RadBuildCtx  ctx  = build_ctx(0, 4);
     ctx.max_tok = 8192;
@@ -6593,6 +6641,266 @@ TEST(gemma4_attention_join_writes_the_routed_inputs_on_fp8_experts) {
     CHECK_EQ(races(b, c), 0);
     CHECK_EQ(count_issued(issued_ops(b, c), "norm_add_norm_route"), 12);
     CHECK_EQ(count_issued(issued_ops(b, c), "rmsnorm_quant_fp8"), 0);
+}
+
+/* The trunk's linears take the block fp8 grid where a recipe says so: the q|k|v (the fused row
+ * on a sliding layer, q and k on the full one), the attention output, and the dense arm's
+ * gate|up and down run `gemm_nt_q` at fp8a8 over the E4M3 bands, one `quant_act_fp8` beside each
+ * input, and the routed experts stay where the container holds them. The dense arm's 2112 is not
+ * a whole 128-block count, so a misaligned checkpoint with a fp8 dense arm is refused by name
+ * (the checkpoint is padded to a multiple of 128 before converting, as the experts to 768). */
+TEST(a_gemma4_trunk_block_fp8_runs_gemm_nt_q_and_a_misaligned_dense_arm_is_refused) {
+    const RadEncoding fp8   = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadBuilder b;
+    b.encs = { { "attn_qkv.", fp8 }, { "attn_q.", fp8 }, { "attn_k.", fp8 },
+               { "attn_output.", fp8 }, { "ffn_gate_up.", fp8 }, { "ffn_down.", fp8 },
+               { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain } };
+    RadModelMeta meta = gemma4_moe_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    for (int i = 0; i < meta.n_kv; ++i)
+        if (!std::strcmp(keys[i], "intermediate_size")) vals[i] = "2176";   /* padded to 17 blocks */
+    meta.kv_key = keys.data();
+    meta.kv_val = vals.data();
+    meta.n_ff   = 2176;
+    RadBuildCtx  ctx  = build_ctx();
+    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+
+    /* Five sliding layers: qkv, o, gate|up, down each a gemm_nt_q. The full one: q, k, o,
+     * gate|up, down. Six layers, 25 block fp8 linears; the routed experts stay plain bf16. */
+    CHECK_EQ(count_op(b, "gemm_nt_q"), 25);
+    CHECK_EQ(count_op(b, "moe_gemm_q"), 0);
+    CHECK(count_op(b, "moe_gemm") > 0);
+    /* One quantiser per input: the attention input, the dense arm's input (ffn_in), the attention
+     * output, and the gated product. Six layers, 24. The attention input and the dense arm's
+     * input are different tensors, so the dense arm's gate|up has its own band and quantiser, not
+     * the attention input's. */
+    CHECK_EQ(count_op(b, "quant_act_fp8"), 24);
+    CHECK(noted(b, "trunk linears block fp8: attention input 6 of 6 layers"));
+
+    RadBatch batch = decode_batch();
+    RadCtx c{ .b = &b, .batch = &batch };
+    gemma4::step(&c, &batch);
+    CHECK_LINT(b, &c);
+    CHECK(c.step_fail.empty());
+    CHECK_EQ(count_issued(issued_ops(b, c), "gemm_nt_q"), 25);
+    CHECK_EQ(count_issued(issued_ops(b, c), "quant_act_fp8"), 24);
+
+    /* The un-padded checkpoint's 2112 is not a whole number of 128-blocks. */
+    RadBuilder b2;
+    b2.encs = b.encs;
+    RadModelMeta meta2 = gemma4_moe_meta();
+    RadBuildCtx  ctx2 = build_ctx();
+    CHECK_EQ(stderr_of_rc([&] { return gemma4::declare(&b2, &meta2, &ctx2); }), RAD_E_UNSUPPORTED);
+}
+
+/* The full-fp8 trunk (attention projections AND the dense arm at block fp8): the dense arm's
+ * gate|up reads a band that is a quantisation of the dense arm's own input --
+ * pre_feedforward_layernorm's output on the post-attention residual -- not the attention's input
+ * band (input_layernorm's output on the pre-attention residual), which the attention projections
+ * read. The two are different tensors, so the dense arm's gate|up has its own band (ffn_in) and
+ * its own quantiser (op_qff_in), issued after the attention join overwrites the normed plane with
+ * the dense arm's input. The invariant the old graph violated: every E4M3 band has exactly one
+ * producing quantiser, and every GEMM reads the band its own quantiser wrote -- the dense arm's
+ * gate|up never the attention's band. */
+TEST(a_full_fp8_gemma4_trunk_dense_arm_reads_its_own_band) {
+    const RadEncoding fp8   = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadBuilder b;
+    b.encs = { { "attn_qkv.", fp8 }, { "attn_q.", fp8 }, { "attn_k.", fp8 },
+               { "attn_output.", fp8 }, { "ffn_gate_up.", fp8 }, { "ffn_down.", fp8 },
+               { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain } };
+    RadModelMeta meta = gemma4_moe_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    for (int i = 0; i < meta.n_kv; ++i)
+        if (!std::strcmp(keys[i], "intermediate_size")) vals[i] = "2176";   /* padded to 17 blocks */
+    meta.kv_key = keys.data();
+    meta.kv_val = vals.data();
+    meta.n_ff   = 2176;
+    RadBuildCtx  ctx  = build_ctx();
+    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+
+    /* The dense arm's gate|up (ffn_gate_up, K = n_embd) reads a band that is NOT the attention's
+     * (attn_qkv's) band: two different inputs, two different bands, each written by its own
+     * quantiser. The old graph's bug: the dense arm's gate|up reused the attention input's band,
+     * one band two groups, so the GEMM read a band its own quantiser never wrote (the attention
+     * join overwrote the normed plane it quantises, but the shared band held the attention's). */
+    int attn_in = -1, ffn_in = -1;
+    for (const auto& o : b.ops) {
+        if (o.op != "gemm_nt_q" || o.w.empty() || o.reads.size() < 1) continue;
+        const std::string wn = (o.w[0] > 0 && (size_t)o.w[0] - 1 < b.weights.size())
+                                  ? b.weights[(size_t)o.w[0] - 1].name : std::string();
+        if (wn.find("attn_qkv") != std::string::npos) attn_in = (int)o.reads[0];
+        if (wn.find("ffn_gate_up") != std::string::npos) ffn_in = (int)o.reads[0];
+    }
+    CHECK(attn_in > 0);
+    CHECK(ffn_in > 0);
+    CHECK(attn_in != ffn_in);   /* the dense arm's gate|up does not read the attention's band */
+    /* ... and no quantiser writes both bands (the two groups' quantisers are distinct). */
+    for (const auto& q : b.ops)
+        if (q.op == "quant_act_fp8")
+            CHECK(!(in(q.writes, (rad_buf)attn_in) && in(q.writes, (rad_buf)ffn_in)));
+
+    /* Every GEMM reads a band its own quantiser wrote (its input band has a producer). */
+    for (const auto& o : b.ops) {
+        if (o.op != "gemm_nt_q" || o.reads.empty()) continue;
+        const rad_buf code = o.reads[0];
+        int producers = 0;
+        for (const auto& q : b.ops)
+            if (q.op == "quant_act_fp8" && in(q.writes, code)) ++producers;
+        CHECK(producers >= 1);
+    }
+
+    /* The step lints clean and issues the dense arm's own quantiser (op_qff_in), which writes the
+     * band the dense arm's gate|up reads -- one per layer, and none of them the attention's band. */
+    RadBatch batch = decode_batch();
+    RadCtx c{ .b = &b, .batch = &batch };
+    gemma4::step(&c, &batch);
+    CHECK_LINT(b, &c);
+    CHECK(c.step_fail.empty());
+    int n_ffn_quant = 0, n_attn_quant = 0;
+    for (const auto& i : c.issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (!o || o->op != "quant_act_fp8" || o->writes.size() != 2) continue;
+        if (in(o->writes, (rad_buf)ffn_in)) {
+            ++n_ffn_quant;
+            CHECK(!in(o->writes, (rad_buf)attn_in));   /* the dense arm's quantiser is its own */
+        }
+        if (in(o->writes, (rad_buf)attn_in)) ++n_attn_quant;
+    }
+    CHECK_EQ(n_ffn_quant, 6);   /* one per layer, the dense arm's own quantiser */
+    CHECK_EQ(n_attn_quant, 6);  /* one per layer, the attention's own quantiser */
+}
+
+/* The block-fp8 trunk's o-proj quantiser: the attention output's E4M3 band is per class, since
+ * the sliding and full layers hold their attention output at different widths (ks.q() and
+ * kf.q()) -- "attn_outs" and "attn_outg", as the e4b serve's attention outputs
+ * (arch/gemma4_bf16/gemma4_bf16.cpp:2426). A band at the first layer's width would feed the
+ * full layer's quantiser and GEMM rows of the wrong width: libr4d's r4d_rad_quant_act_fp8
+ * re-derives M and K from its input and refuses codes that are not exactly {M, K} and a scale
+ * that is not {M, ceil(K/128)}; the check the device kernel serves at every step row count. */
+TEST(gemma4_trunk_fp8_o_proj_quantiser_serves_every_step_row_count) {
+    const RadEncoding fp8   = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadBuilder b;
+    b.encs = { { "attn_qkv.", fp8 }, { "attn_q.", fp8 }, { "attn_k.", fp8 },
+               { "attn_output.", fp8 }, { "ffn_gate_up.", fp8 }, { "ffn_down.", fp8 },
+               { "ffn_gate_up_exps", plain }, { "ffn_down_exps", plain } };
+    RadModelMeta meta = gemma4_moe_meta();
+    std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
+    std::vector<const char*> vals(meta.kv_val, meta.kv_val + meta.n_kv);
+    for (int i = 0; i < meta.n_kv; ++i)
+        if (!std::strcmp(keys[i], "intermediate_size")) vals[i] = "2176";
+    meta.kv_key = keys.data();
+    meta.kv_val = vals.data();
+    meta.n_ff   = 2176;
+    RadBuildCtx  ctx  = build_ctx();
+    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+
+    /* The meta's query widths: sliding 16 heads x 256, full 16 heads x 512. */
+    const int64_t T   = ctx.max_tok;
+    const int64_t blk = 128;                /* RAD_FP8_BLOCK, the scale block width */
+    const int64_t qs = 16ll * 256;
+    const int64_t qf = 16ll * 512;
+    /* rad_buf handles are 1-based (RadBuilder::op_of: ops[h - 1]). */
+    auto buf_of = [&b](const char* nm) -> int {
+        for (size_t i = 0; i < b.bufs.size(); ++i)
+            if (b.bufs[i].name == nm) return (int)(i + 1);
+        return -1;
+    };
+    const int sq = buf_of("attn_outs.q"), ss = buf_of("attn_outs.s");
+    const int fq = buf_of("attn_outg.q"), fs = buf_of("attn_outg.s");
+    /* One band per class, at the class's own width: codes [T, q], scale [T, ceil(q/128)] --
+     * "attn_outs" and "attn_outg", as the e4b serve's attention outputs (gemma4_bf16.cpp). */
+    REQUIRE(sq >= 0 && ss >= 0 && fq >= 0 && fs >= 0);
+    CHECK_EQ(b.bufs[sq - 1].d.shape[0], T);
+    CHECK_EQ(b.bufs[sq - 1].d.shape[1], qs);
+    CHECK_EQ(b.bufs[ss - 1].d.shape[0], T);
+    CHECK_EQ(b.bufs[ss - 1].d.shape[1], (qs + blk - 1) / blk);
+    CHECK_EQ(b.bufs[fq - 1].d.shape[0], T);
+    CHECK_EQ(b.bufs[fq - 1].d.shape[1], qf);
+    CHECK_EQ(b.bufs[fs - 1].d.shape[0], T);
+    CHECK_EQ(b.bufs[fs - 1].d.shape[1], (qf + blk - 1) / blk);
+
+    /* The full layer's o-proj quantiser (n = kf.q()) writes the full band, the five sliding
+     * ones (n = ks.q()) the sliding band. */
+    int n_full = 0, n_sliding = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "quant_act_fp8" || o.writes.size() != 2) continue;
+        if (pint(&o, "n") == qf) {
+            ++n_full;
+            CHECK_EQ((int)o.writes[0], fq);
+            CHECK_EQ((int)o.writes[1], fs);
+        } else if (pint(&o, "n") == qs) {
+            ++n_sliding;
+            CHECK_EQ((int)o.writes[0], sq);
+            CHECK_EQ((int)o.writes[1], ss);
+        }
+    }
+    CHECK_EQ(n_full, 1);
+    CHECK_EQ(n_sliding, 5);
+
+    /* A step issues the quantisers at every row count, and the issue is what the kernel
+     * serves: input, codes and scale all sliced to the row count, the codes at the op's n
+     * and the scale at ceil(n/128), so the kernel's {M, K} / {M, ceil(K/128)} check holds. */
+    static int32_t outs[2] = { 0, 1 };
+    for (const int64_t rows : { (int64_t)1, (int64_t)4, (int64_t)17, (int64_t)64, T }) {
+        RadBatch batch = rows == 4 ? decode_batch() : prefill_batch();
+        if (rows != 4) {
+            batch.n_tok = rows; batch.max_q_len = (int32_t)rows; batch.max_ctx_len = (int32_t)rows;
+            batch.n_out = 2;
+            outs[0] = (int32_t)(rows - 2); outs[1] = (int32_t)(rows - 1);
+            batch.out_ids = outs;
+        }
+        RadCtx c{ .b = &b, .batch = &batch };
+        gemma4::step(&c, &batch);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        int checked = 0;
+        for (const auto& i : c.issues) {
+            const RecOp* o = b.op_of(i.op);
+            if (!o || o->op != "quant_act_fp8") continue;
+            ++checked;
+            const int64_t n = pint(o, "n");
+            CHECK_EQ(i.n, rows);
+            REQUIRE(i.opd.size() == 3);
+            for (int j = 0; j < 3; ++j) {
+                const RadOperand& opd = i.opd[j];
+                CHECK_EQ((int)opd.kind, RAD_OPK_BUF);
+                CHECK_EQ(opd.rows, rows);
+                const RecBuf* rb = (opd.handle > 0 && (size_t)opd.handle - 1 < b.bufs.size())
+                                      ? &b.bufs[(size_t)opd.handle - 1] : nullptr;
+                REQUIRE(rb != nullptr);
+                CHECK_EQ(rb->d.shape[0], T);   /* the declared extent, sliced to rows at issue */
+                CHECK_EQ(rb->d.shape[1], j < 2 ? n : (n + blk - 1) / blk);
+            }
+        }
+        CHECK_EQ(checked, 24);   /* five sliding plus one full layer, four quantisers apiece */
+    }
+}
+
+/* The stock bf16 trunk stays bare: with every trunk projection plain bf16 (and the routed experts
+ * plain too), the six projections are declared as b4c04b6's -- a bare gemm_nt over the norm's
+ * output, no E4M3 band, no quantiser. A future edit that routes a projection through LinearFP8
+ * unconditionally would declare a quantiser (or a gemm_nt_q) and fail here. */
+TEST(a_plain_bf16_gemma4_trunk_stays_bare_gemm_nt_with_no_quantisers) {
+    RadBuilder b;
+    g4moe_plain_encs(b);   /* the six trunk projections plain bf16; the experts default plain too */
+    RadModelMeta meta = gemma4_moe_meta();
+    RadBuildCtx  ctx  = build_ctx();
+    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+
+    /* No block fp8 anywhere in the trunk: no quantiser and no gemm_nt_q. The experts are plain
+     * bf16 too, so moe_gemm (not moe_gemm_q). */
+    CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+    CHECK_EQ(count_op(b, "gemm_nt_q"), 0);
+    CHECK_EQ(count_op(b, "moe_gemm_q"), 0);
+    CHECK(count_op(b, "moe_gemm") > 0);
+    /* The six trunk linears over six layers: 5 sliding (qkv, o, gate|up, down) + 1 full
+     * (q, k, o, gate|up, down) = 25, every one a bare gemm_nt. */
+    CHECK(count_op(b, "gemm_nt") >= 25);
 }
 
 /* At four ranks the junctions carry their reductions at decode heights, in the same issue order as
