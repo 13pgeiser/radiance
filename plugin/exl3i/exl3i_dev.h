@@ -21,6 +21,11 @@ typedef struct Exl3iGemm {
     float*      part;
     unsigned*   kctr;
     int32_t     r16;   /* the weight's rows in R16 order: output s is stored at row exl3i_r16_row(s, N) (nt.c, the layout dtype) */
+    /* the mad GEMV's rows from the producer (AQ form xb, exl3i_abi.h version 4), or null (the GEMV quantises them):
+     * row t at xq + t xq_ld bytes, this weight's first plane xq_plane (exl3i_aq_xb_plane_bytes(K) each) */
+    const unsigned char* xq;
+    int64_t     xq_ld;
+    int32_t     xq_plane;
 } Exl3iGemm;
 
 /* One launch per codebook translation unit (compiled in parallel). RAD_OK or a negative RAD_E_*; never allocates or

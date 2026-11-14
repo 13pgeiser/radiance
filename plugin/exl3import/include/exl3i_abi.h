@@ -10,7 +10,16 @@
  * "mul1i8" | "mul1i4" | "mad"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
  * weight's planes sit in the aq operand's rows). Operands: a, record, suh, svh, suh1 (optional), y, aq (optional,
  * version 3). Version 2: codebook mul1i4 and the a4g<N> act modes. Version 3: the producer-quantised activation.
- * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid, #177).
+ * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid, #177), and exl3i_actq's `form` xb
+ * for it: the decode band's rows (1 .. EXL3I_AQ_XB_MAX_ROWS) in the byte-sum GEMV's form, read by a mad a8g128 dense op
+ * at that many rows (below).
+ *
+ * AQ form xb (version 4). exl3i_actq with form = "xb" writes, per row and consumer plane i (exl3i_aq_xb_plane_bytes(K)
+ * each, packed per row as [planes][that]): xb int32 [K] (the int8 value q of the a8g128 plane above, times
+ * 0x01010101), the f32 scales [K / 128], and int32 [K / 128][2] = 126 x the sum of q over the block's columns with k % 16
+ * in {4h .. 4h + 3, 8 + 4h .. 8 + 4h + 3} for h = 0, 1. A mad dense op at act a8g128 launched at 1 ..
+ * EXL3I_AQ_XB_MAX_ROWS rows reads its planes there (aq_plane / aq_planes as above); the A8 threshold's rule is the
+ * int8 form's. The values are the int8 form's, so the output is the same as without aq.
  *
  * AQ (version 3). `exl3i_actq` quantises one activation x [M, K] for up to four consumers, each with its own input scale
  * vector s_i: per row the consumers' int8 planes as the A8 path's own quantiser makes them (x scaled by s_i, rotated,
@@ -65,6 +74,18 @@ enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 
 
 /* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
 static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_t)planes * (K + 4 * (K / 128)); }
+/* form xb (version 4): a plane is xb int32 [K], scales f32 [K / 128], bias int32 [K / 128][2], 256-B aligned; the row
+ * [planes][that]. At most EXL3I_AQ_XB_MAX_ROWS rows a launch (the decode band). */
+#define EXL3I_AQ_XB_MAX_ROWS 8
+enum { EXL3I_AQ_FORM_I8 = 0, EXL3I_AQ_FORM_XB = 1 };
+#define EXL3I_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
+static inline int64_t exl3i_aq_xb_plane_bytes(int64_t K) { return EXL3I_AQ_XB_PLANE_BYTES(K); }
+static inline int64_t exl3i_aq_xb_row_bytes(int64_t K, int planes) { return (int64_t)planes * exl3i_aq_xb_plane_bytes(K); }
+static inline int exl3i_aq_form_parse(const char* s) {
+    if (!s || !strcmp(s, "int8")) return EXL3I_AQ_FORM_I8;
+    if (!strcmp(s, "xb")) return EXL3I_AQ_FORM_XB;
+    return -1;
+}
 
 static inline int exl3i_schema_count(void) { return 2; }
 
@@ -95,6 +116,7 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "pre",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "eps",      RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "wadd",     RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "form",     RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec aq_opd[EXL3I_AQ_N_OPD] = {
         { "x",   RAD_OPD_IN,     0 },
@@ -116,7 +138,8 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { EXL3I_OP_ACTQ, p_aq, (int)(sizeof p_aq / sizeof p_aq[0]), aq_opd, EXL3I_AQ_N_OPD,
           "EXL3-V3's activation quantiser for the A8 path, one x for up to four consumers: per row and consumer i, x scaled "
           "by s_i, rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own a8g128 planes, packed per "
-          "row as [planes][K] int8 then [planes][K / 128] f32; `pre` folds the producer (rmsnorm, silu_mul, mul) in. "
+          "row as [planes][K] int8 then [planes][K / 128] f32 (form xb, version 4: the mad GEMV's broadcast form); `pre` "
+          "folds the producer (rmsnorm, silu_mul, mul) in. "
           "include/exl3i_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
@@ -141,6 +164,7 @@ static inline int exl3i_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t
     if (*M < 1 || *K < 128 || *K % 128 || *planes < 1 || *planes > EXL3I_AQ_MAX_PLANES) return RAD_E_SHAPE;
     const int pr = exl3i_aq_pre_parse(rad_param_gets(p, n_p, "pre", 0));
     if (pr < 0) return RAD_E_SCHEMA;
+    if (exl3i_aq_form_parse(rad_param_gets(p, n_p, "form", 0)) < 0) return RAD_E_SCHEMA;
     if (pre) *pre = pr;
     return RAD_OK;
 }

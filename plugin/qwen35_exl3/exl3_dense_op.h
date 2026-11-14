@@ -243,12 +243,19 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
  * it) a producer whose consumers are all exl3i A8 weights (a8g128, mul1i8 or mad: exl3_aq_weight) runs as exl3i_actq with its
  * stage folded in (pre rmsnorm / silu_mul / mul: the same bf16 values, exl3i_abi.h), writing each consumer's plane to the
  * shared row buffer `aq`; the consumers read their planes there instead of quantising the bf16 output themselves. Below
- * the threshold (decode) the producer and the consumers are issued as before. QWEN35_EXL3_AQ=0 turns it off. */
+ * the threshold (decode) the producer and the consumers are issued as before -- except at 1 .. EXL3I_AQ_XB_MAX_ROWS rows
+ * when every consumer is mad (version 4): the site's xb op writes the GEMV's rows (form xb) to its own small buffer.
+ * QWEN35_EXL3_AQ=0 turns AQ off, QWEN35_EXL3_AQ_XB=0 the decode band's alone. */
 inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
     return w.is_exl3i && (w.codebook == EXL3I_CB_MUL1I8 || w.codebook == EXL3I_CB_MAD) && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool exl3_aq_enabled() {
     const char* v = std::getenv("QWEN35_EXL3_AQ");
+    return !(v && v[0] == '0' && !v[1]);
+}
+/* The decode band's AQ (form xb, mad consumers): QWEN35_EXL3_AQ_XB=0 turns it off (each GEMV quantises its rows). */
+inline bool exl3_aq_xb_enabled() {
+    const char* v = std::getenv("QWEN35_EXL3_AQ_XB");
     return !(v && v[0] == '0' && !v[1]);
 }
 inline int64_t exl3_aq_min_rows() {   /* exl3i nt.c's env_i("EXL3I_A8_MIN_ROWS", ..., 1) */
@@ -260,14 +267,22 @@ inline int64_t exl3_aq_min_rows() {   /* exl3i nt.c's env_i("EXL3I_A8_MIN_ROWS",
 }
 
 /* The row buffer every site shares (u8 [max_tok, width]), declared by the first site that turns on: a container AQ
- * serves nowhere (f16, a4g, V2 weights) carries none. */
+ * serves nowhere (f16, a4g, V2 weights) carries none. The decode band's (exl3i_abi.h version 4, form xb: the mad GEMV's
+ * rows, at most EXL3I_AQ_XB_MAX_ROWS) is its own small buffer, [rows_xb, width_xb], declared likewise. */
 struct Exl3AqBuf {
     const char* name = nullptr;
     int64_t     rows = 0, width = 0;
     rad_buf     buf = 0;
+    const char* name_xb = nullptr;
+    int64_t     rows_xb = 0, width_xb = 0;
+    rad_buf     buf_xb = 0;
     rad_buf get(RadBuilder* b) {
         if (!buf && name && rows > 0 && width > 0) buf = rad::arch::decl_b(b, name, RAD_U8, { rows, width });
         return buf;
+    }
+    rad_buf get_xb(RadBuilder* b) {
+        if (!buf_xb && name_xb && rows_xb > 0 && width_xb > 0) buf_xb = rad::arch::decl_b(b, name_xb, RAD_U8, { rows_xb, width_xb });
+        return buf_xb;
     }
 };
 
@@ -275,7 +290,8 @@ struct Exl3AqBuf {
  * value also goes, for a reader that is not a consumer) for consumers `ws` (a stacked weight takes two planes). */
 struct Exl3Aq {
     rad_op  op = 0;   /* 0: AQ does not serve this site */
-    rad_buf aq = 0, x = 0, x2 = 0, h = 0;
+    rad_op  op_xb = 0;   /* the decode band's (form xb), when every consumer is mad: 0 off */
+    rad_buf aq = 0, aq_xb = 0, x = 0, x2 = 0, h = 0;
     rad_weight g = 0;
     rad_weight s[EXL3I_AQ_MAX_PLANES] = {};
     int     planes = 0;
@@ -323,14 +339,41 @@ struct Exl3Aq {
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
         min_rows = exl3_aq_min_rows();
+        /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad (a mul1i8 consumer at
+         * decode reads the producer's bf16 value, which the site would not write) */
+        bool all_mad = true;
+        for (const Exl3DenseWeight* w : ws) all_mad = all_mad && w->codebook == EXL3I_CB_MAD;
+        if (all_mad && exl3_aq_xb_enabled()) {
+            const int64_t mx = std::min<int64_t>(max_tok, EXL3I_AQ_XB_MAX_ROWS);
+            RadParam px[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
+                              RAD_STR("form", "xb"), RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
+            rad_op ox = rad_decl_op(b, EXL3I_OP_ACTQ, px, norm ? 7 : 5, wts.data(), (int)wts.size());
+            const rad_buf xb_buf = ox && rad_op_resolved(b, ox) ? ab->get_xb(b) : 0;
+            if (xb_buf) {
+                if (x2_buf && h_buf) rad::arch::rw(b, ox, { x_buf, x2_buf }, { xb_buf, h_buf });
+                else if (x2_buf)     rad::arch::rw(b, ox, { x_buf, x2_buf }, { xb_buf });
+                else if (h_buf)      rad::arch::rw(b, ox, { x_buf }, { xb_buf, h_buf });
+                else                 rad::arch::rw(b, ox, { x_buf }, { xb_buf });
+                op_xb = ox; aq_xb = xb_buf;
+            }
+        }
         return RAD_OK;
     }
+
+    /* This step's rows take the decode band's form (the xb site): below the A8 threshold, at most
+     * EXL3I_AQ_XB_MAX_ROWS rows. */
+    bool xb_at(int64_t T) const { return op_xb && T < min_rows && T <= EXL3I_AQ_XB_MAX_ROWS; }
 
     /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
      * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. */
     const Exl3Aq* issue(RadCtx* c, int64_t T) const {
-        if (!op || T < min_rows) return nullptr;
         using rad::arch::brows;
+        if (xb_at(T)) {
+            RAD_ISSUE_N(c, op_xb, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(aq_xb, T),
+                        x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE, h ? brows(h, T) : RAD_NONE);
+            return this;
+        }
+        if (!op || T < min_rows) return nullptr;
         RAD_ISSUE_N(c, op, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(aq, T),
                     x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE, h ? brows(h, T) : RAD_NONE);
         return this;
@@ -342,6 +385,12 @@ inline int64_t exl3_aq_row_width(std::initializer_list<std::pair<int64_t, int>> 
     int64_t w = 0;
     for (const auto& s : sites) w = std::max<int64_t>(w, exl3i_aq_row_bytes(s.first, s.second));
     return (w + 15) / 16 * 16;
+}
+/* The decode band's (form xb): the widest site's exl3i_aq_xb_row_bytes (256-byte steps already). */
+inline int64_t exl3_aq_xb_row_width(std::initializer_list<std::pair<int64_t, int>> sites) {
+    int64_t w = 0;
+    for (const auto& s : sites) w = std::max<int64_t>(w, exl3i_aq_xb_row_bytes(s.first, s.second));
+    return w;
 }
 
 /* Helper to declare projection op: exl3_dense (if EXL3) or gemm_nt (if BF16). aq (a site that is on, so every consumer
@@ -367,6 +416,7 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
         };
         rad_op op = rad_decl_op(b, wt.is_exl3i ? kExl3iDenseOp : kExl3DenseOp, params, aq ? 8 : 6, wts.data(), (int)wts.size());
         /* with aq the rows `a` names are the site's input (Exl3Aq::rows): read for its row count only */
+        if (aq && site->aq_xb) return rad::arch::rw(b, op, { in_act, site->aq, site->aq_xb, site->x }, { out_act });
         if (aq) return rad::arch::rw(b, op, { in_act, site->aq, site->x }, { out_act });
         return rad::arch::rw(b, op, { in_act }, { out_act });
     } else {
@@ -389,7 +439,7 @@ inline void issue_exl3_proj(RadCtx* c, rad_op op, int64_t T,
     if (wt.is_exl3 && aq) {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(aq->x, T),
                   RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
-                  rad::arch::brows(out_act, T), rad::arch::brows(aq->aq, T));
+                  rad::arch::brows(out_act, T), rad::arch::brows(aq->xb_at(T) ? aq->aq_xb : aq->aq, T));
     } else if (wt.is_exl3) {
         if (wt.w_suh1) {
             RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T),

@@ -502,6 +502,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name  = nm.f("aq");
     m.aq.rows  = g.max_tok;
     m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
+    m.aq.name_xb  = nm.f("aq_xb");   /* the decode band's (mad, form xb) */
+    m.aq.rows_xb  = std::min<int64_t>(g.max_tok, EXL3I_AQ_XB_MAX_ROWS);
+    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
 
