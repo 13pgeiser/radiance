@@ -777,6 +777,49 @@ void test_media_and_dflash2() {
         assert(steps_ok(v1) && report_lint(lint_step(b1, view(v1))) == 0);
         printf("  -> OK (a text-only container with vision_config: no tower, no scatter, the drafter still declared)\n");
     }
+    /* the rescoring head (#180): absent from a container without the recipe line (above: mapped, not declared, no
+     * logit_rerank, candidates sel_topk wide); an int8 copy of lm_head turns logit_rerank on at kRerankR candidates */
+    auto cand_width = [](const RadBuilder& bb) {
+        for (const auto& bf : bb.bufs) if (bf.name == "df_cand") return bf.d.shape[1];
+        return (int64_t)-1;
+    };
+    auto n_op = [](const RadBuilder& bb, const char* name) {
+        int n = 0;
+        for (const auto& o : bb.ops) n += o.op == name;
+        return n;
+    };
+    {
+        bool rh = false;
+        for (const auto& w : b.weights) rh |= w.name == "dflash.rerank_head.weight";
+        int nmap = 0;
+        for (const auto& mp : b.maps) nmap += mp.declared == "dflash.rerank_head.weight";
+        assert(!rh && nmap == 1 && n_op(b, "logit_rerank") == 0 && cand_width(b) == 8);
+    }
+    for (const RadEncoding& re : { rad_enc_affine(RAD_I8, RAD_F16, 1, 128), rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) }) {
+        RadBuilder b2;
+        b2.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.rerank_head", re },
+                    { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx }, { "", enc4 } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
+        assert(qwen35_exl3::declare(&b2, mk.meta(), &ctx) == RAD_OK);
+        bool rh = false;
+        for (const auto& w : b2.weights)
+            if (w.name == "dflash.rerank_head.weight") {
+                rh = true;
+                assert(w.d.dtype == re.plane[0].dtype && w.d.shape[0] == 248320 && w.d.shape[1] == 5120);
+            }
+        assert(rh && n_op(b2, "logit_rerank") == 1 && cand_width(b2) == qwen35_exl3::Dflash2::kRerankR);
+        const auto ver2 = kit(b2, std::vector<int>(4, 8), {});
+        const auto cx2  = context_pass(b2, *ver2);
+        const auto qp2  = query_pass(b2, 4, 8, 7);
+        const auto v2 = run_passes(b2, qwen35_exl3::step, { ver2.get(), cx2.get(), qp2.get() });
+        assert(steps_ok(v2) && report_lint(lint_step(b2, view(v2))) == 0);
+        int reranks = 0;
+        for (const auto& is : v2[2]->issues) { const auto* o = b2.op_of(is.op); reranks += o && o->op == "logit_rerank"; }
+        assert(reranks == 1);
+    }
+    printf("  -> OK (rescoring head: none without the recipe line; an int8 / block-fp8 copy of lm_head -> logit_rerank "
+           "over 32 candidates in the query pass)\n");
 }
 
 int main() {
