@@ -276,9 +276,8 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, boo
                 brows(w.attn, T));
 
     /* AQ: the gate's product goes straight to o's plane; else one act_mul where served, else sigmoid then mul */
-    const bool aq_takes = aq_o.op && T >= aq_o.min_rows;
     const Exl3Aq* aqo = nullptr;
-    if (op_gate_act && !aq_takes) {
+    if (op_gate_act && !aq_o.takes(T)) {
         RAD_ISSUE_N(c, op_gate_act, T * g.n_head,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn, T), brows(w.attn, T));
     } else {

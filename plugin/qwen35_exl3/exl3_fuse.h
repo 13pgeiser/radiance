@@ -3,7 +3,8 @@
  *
  *   addnorm  a block's residual add (x += h) folded into the next block's input norm, or the final norm: add_rmsnorm,
  *            byte-identical to add then rmsnorm (libr4d r4d_fuse.cpp hook). Where the norm itself is folded into AQ's
- *            exl3i_actq (prefill from EXL3I_AQ_MIN_ROWS rows) the add is issued alone before it, as before.
+ *            exl3i_actq (prefill from EXL3I_AQ_MIN_ROWS rows; with mad consumers also the 1-row decode band, form xb)
+ *            the add is issued alone before it, as before.
  *   gdn      gdn_conv_update + gdn_recurrent_update at decode: gdn_conv_recurrent_update (byte-identical, hook), up
  *            to 8 tokens a sequence (its window is a register preload).
  *   qk       the attention prologue at decode heights (<= 64 rows, no media rows): q / k norms, the rotary of q and k
@@ -11,7 +12,8 @@
  *            As qwen35_fp8 serves it (rad_fp8.h: asserted byte-equal to the unfused chain in r4d_selftest).
  *   gate     the attention output gate, sigmoid of the gate then its product with the attention output: one act_mul
  *            (act sigmoid), bf16(bf16(sigmoid(g)) * attn) as the pair stores it (libr4d's sigmoid_bf16 and act_mul_bf16
- *            evaluate the same expression). Where AQ's site takes the product (prefill) the pair's sigmoid stays.
+ *            evaluate the same expression). Where AQ's site takes the product (prefill, the mad decode band) the
+ *            pair's sigmoid stays.
  *
  * QWEN35_EXL3_FUSE: unset or "1" all on, "0" all off, else a comma list of the ones on ("addnorm,gdn,qk,gate"). */
 #ifndef EXL3_FUSE_H
@@ -66,13 +68,13 @@ inline rad_op decl_addnorm(RadBuilder* b, const rad::arch::Geom& g, double wadd,
 }
 
 /* A block's input norm. `pend`: the previous block left its residual add (x += h) to this one -- folded into
- * add_rmsnorm when declared and the norm is not AQ's, else issued alone first. Returns the AQ site that served the norm
+ * add_rmsnorm when declared and the norm is not AQ's (Exl3Aq::takes: the A8 rows or the decode band's xb), else issued
+ * alone first. Returns the AQ site that served the norm
  * (Exl3Aq::issue), null when the bf16 norm was written to h. */
 inline const Exl3Aq* issue_in_norm(RadCtx* c, int64_t T, bool pend, rad_op op_add, rad_op op_addnorm, rad_op op_norm,
                                    const Exl3Aq& aq, rad_buf x, rad_buf h, rad_weight w_norm) {
     using rad::arch::brows;
-    const bool aq_takes = aq.op && T >= aq.min_rows;
-    if (pend && (!op_addnorm || aq_takes)) {
+    if (pend && (!op_addnorm || aq.takes(T))) {
         RAD_ISSUE(c, op_add, brows(x, T), brows(h, T), brows(x, T));
         pend = false;
     }
