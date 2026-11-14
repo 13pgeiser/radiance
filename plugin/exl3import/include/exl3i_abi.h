@@ -77,6 +77,10 @@ static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_
 /* form xb (version 4): a plane is xb int32 [K], scales f32 [K / 128], bias int32 [K / 128][2], 256-B aligned; the row
  * [planes][that]. At most EXL3I_AQ_XB_MAX_ROWS rows a launch (the decode band). */
 #define EXL3I_AQ_XB_MAX_ROWS 8
+/* The rows at which a producer feeding mad consumers writes form xb instead of its bf16 value (qwen35_exl3): the dense op
+ * takes the GEMV with the producer's rows at any T <= EXL3I_AQ_XB_MAX_ROWS, but by itself only at 1 (2 below K4) row --
+ * past that its nt_pass needs the bf16 rows. */
+#define EXL3I_AQ_XB_ISSUE_ROWS 1
 enum { EXL3I_AQ_FORM_I8 = 0, EXL3I_AQ_FORM_XB = 1 };
 #define EXL3I_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t exl3i_aq_xb_plane_bytes(int64_t K) { return EXL3I_AQ_XB_PLANE_BYTES(K); }

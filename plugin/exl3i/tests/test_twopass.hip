@@ -602,8 +602,7 @@ static std::vector<double> mad_ref_block(const Weight& w, const std::vector<int8
 }
 
 static void test_mad() {
-    const int64_t RB = exl3i_mad_row_bytes(1024);
-    (void)RB;
+    setenv("EXL3I_MAD_GEMV_T", "8", 1);   // the GEMV at every row count it takes (by itself it stops at 1 / 2 rows)
     // M1: every rate, small shapes, against the reference: the rows the GEMV quantised and y
     {
         int n = 0, bad = 0;
@@ -626,12 +625,12 @@ static void test_mad() {
                 std::vector<int8_t> aq((size_t)mats * T * K);
                 std::vector<float> sa((size_t)mats * T * (K / 128));
                 exl3i_ref_actq(xr.data(), K, r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, T, K, 128, aq.data(), sa.data());
-                // the GEMV's rows: matrix i, row t at (i T + t) exl3i_mad_row_bytes(K)
+                // the GEMV's rows (its pre-pass, AQ form xb's layout): row t, matrix i at (t mats + i) exl3i_mad_row_bytes(K)
                 const int64_t rb = exl3i_mad_row_bytes(K), nkb = K / 128;
                 int64_t off = 0;
                 for (int i = 0; i < mats; ++i)
                     for (int t = 0; t < T; ++t) {
-                        const char* row = o.scratch.data() + (size_t)(i * T + t) * rb;
+                        const char* row = o.scratch.data() + (size_t)(t * mats + i) * rb;
                         const int8_t* q = &aq[((size_t)i * T + t) * K];
                         for (int k = 0; k < K; ++k) {
                             uint32_t v; std::memcpy(&v, row + 4 * k, 4);
@@ -767,6 +766,29 @@ static void test_mad() {
         }
         std::printf("M3 mad GEMV: %d shapes, %d failed (rows independent bit for bit, KS repeatable, the f16 path within the int8 "
                     "activations' error)\n", n, bad);
+    }
+    unsetenv("EXL3I_MAD_GEMV_T");
+    {   // M4: the default rule without the producer's rows: the GEMV at 1 row (2 below K4) on a trunk shape at K <= 2,
+        // else the f16 path, byte for byte EXL3I_MAD_GEMV=0's
+        int bad = 0;
+        for (int m : { 32, 42, 66 })
+            for (int T : { 1, 2, 3 }) {
+                Weight w = make_weight(m, EXL3I_CB_MAD, 1024, 5120, false);
+                Params pa(8, 1024, 5120, rate_s(m).c_str(), "mad", "a8g128");
+                Dev d;
+                if (!expect(store_weight(RA, w, pa, &d) == RAD_OK, "M4 hooks")) continue;
+                const Run r{T, RAD_BF16, RAD_F32, 0, false};
+                Xin x;
+                make_x(r, 5120, &x);
+                Out o = launch(RA, pa, w, d, r, x, false);
+                setenv("EXL3I_MAD_GEMV", "0", 1);
+                Out of = launch(RA, pa, w, d, r, x, false);
+                unsetenv("EXL3I_MAD_GEMV");
+                const bool gemv = m <= 32 && (T == 1 || (T == 2 && m < 64));
+                bad += !expect(o.rc == RAD_OK && of.rc == RAD_OK && (o.y == of.y) == !gemv,
+                               "M4 K" + rate_s(m) + " T " + std::to_string(T) + (gemv ? ": the GEMV" : ": the f16 path"));
+            }
+        std::printf("M4 mad dispatch by rows: %d wrong\n", bad);
     }
 }
 

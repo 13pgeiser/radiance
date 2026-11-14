@@ -243,7 +243,7 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
  * it) a producer whose consumers are all exl3i A8 weights (a8g128, mul1i8 or mad: exl3_aq_weight) runs as exl3i_actq with its
  * stage folded in (pre rmsnorm / silu_mul / mul: the same bf16 values, exl3i_abi.h), writing each consumer's plane to the
  * shared row buffer `aq`; the consumers read their planes there instead of quantising the bf16 output themselves. Below
- * the threshold (decode) the producer and the consumers are issued as before -- except at 1 .. EXL3I_AQ_XB_MAX_ROWS rows
+ * the threshold (decode) the producer and the consumers are issued as before -- except at EXL3I_AQ_XB_ISSUE_ROWS (1) row
  * when every consumer is mad (version 4): the site's xb op writes the GEMV's rows (form xb) to its own small buffer.
  * QWEN35_EXL3_AQ=0 turns AQ off, QWEN35_EXL3_AQ_XB=0 the decode band's alone. */
 inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
@@ -344,7 +344,7 @@ struct Exl3Aq {
         bool all_mad = true;
         for (const Exl3DenseWeight* w : ws) all_mad = all_mad && w->codebook == EXL3I_CB_MAD;
         if (all_mad && exl3_aq_xb_enabled()) {
-            const int64_t mx = std::min<int64_t>(max_tok, EXL3I_AQ_XB_MAX_ROWS);
+            const int64_t mx = std::min<int64_t>(max_tok, EXL3I_AQ_XB_ISSUE_ROWS);
             RadParam px[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
                               RAD_STR("form", "xb"), RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
             rad_op ox = rad_decl_op(b, EXL3I_OP_ACTQ, px, norm ? 7 : 5, wts.data(), (int)wts.size());
@@ -361,8 +361,8 @@ struct Exl3Aq {
     }
 
     /* This step's rows take the decode band's form (the xb site): below the A8 threshold, at most
-     * EXL3I_AQ_XB_MAX_ROWS rows. */
-    bool xb_at(int64_t T) const { return op_xb && T < min_rows && T <= EXL3I_AQ_XB_MAX_ROWS; }
+     * EXL3I_AQ_XB_ISSUE_ROWS rows (batch-1 decode: where every mad consumer takes the GEMV). */
+    bool xb_at(int64_t T) const { return op_xb && T < min_rows && T <= EXL3I_AQ_XB_ISSUE_ROWS; }
 
     /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
      * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. */
