@@ -498,6 +498,44 @@ void test_aq() {
         }
         printf("  -> OK (with the fusions: 1024 rows 6 adds alone + 2 add_rmsnorm beside 12 sites, 16 rows 8 add_rmsnorm)\n");
     }
+    {   /* mad consumers (version 4): at 1 row the sites issue their xb op, so the fusions leave them the norm and the
+         * gate's product as at 1024 rows (the add alone before each site but the first, sigmoid then the site); 2 rows
+         * are past the band: no site, 8 add_rmsnorm, act_mul */
+        std::vector<V3Weight> v3m(v3);
+        for (auto& w : v3m) if (w.cb == EXL3I_CB_MUL1I8) w.cb = EXL3I_CB_MAD;
+        V3_WEIGHTS = v3m.data();
+        RadBuilder b5{};
+        b5.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b5, &m, &ctx) == RAD_OK);
+        int n_xb = 0;
+        for (const auto& op : b5.ops) n_xb += op.op == EXL3I_OP_ACTQ && pstr(op, "form") == "xb";
+        assert(n_xb == 12);
+        auto n5 = [&](const RadCtx& c, const char* opn) {
+            int n = 0;
+            for (const auto& is : c.issues) { const auto* d = b5.op_of(is.op); n += d && d->op == opn; }
+            return n;
+        };
+        for (int64_t T : { (int64_t)1, (int64_t)2 }) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            RadCtx c{};
+            c.rank = 0;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            qwen35_exl3::step(&c, &batch);
+            if (T == 1) assert(n5(c, "add") == 6 && n5(c, "add_rmsnorm") == 2 && n5(c, EXL3I_OP_ACTQ) == 12 &&
+                               n5(c, "sigmoid") == 1 && n5(c, "act_mul") == 0 && n5(c, "mul") == 0);
+            else        assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 8 && n5(c, EXL3I_OP_ACTQ) == 0 &&
+                               n5(c, "sigmoid") == 0 && n5(c, "act_mul") == 1);
+            assert(report_lint(lint_step(b5, { &c })) == 0);
+        }
+        printf("  -> OK (mad, with the fusions: 1 row 6 adds alone + 2 add_rmsnorm beside 12 xb sites, the gate's sigmoid "
+               "then o's site; 2 rows 8 add_rmsnorm, 1 act_mul)\n");
+    }
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
