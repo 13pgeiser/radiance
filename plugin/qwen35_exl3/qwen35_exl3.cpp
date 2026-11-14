@@ -243,6 +243,22 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             }
         }
     }
+    /* A trellis token table (#174-03, w157): the drafter embeds its block (the anchor and the mask tokens) through
+     * embed_exl3i, the rows the trunk's own embedding gives, decoded exactly from the stored record -- the mask token's
+     * row too, so no bf16 row is kept beside the trellis. */
+    if (m.tok_m) {
+        const rad_weight ew[3] = { m.w_tok, m.w_tok_suh, m.w_tok_svh };
+        const rad_op o = rw(b, RAD_OP(b, "embed_exl3i",
+                                RAD_PARAMS(RAD_RANGE("M", 1, qr), RAD_INT("n_embd", m.g.n_embd),
+                                           RAD_INT("n_vocab", m.g.n_vocab_all), RAD_INT("m", m.tok_m),
+                                           RAD_STR("codebook", exl3i_codebook_name(m.tok_cb)),
+                                           RAD_INT("r16", m.tok_r16)),
+                                ew, 3),
+                            {}, {dw.x});
+        if (!o) return RAD_E_INVAL;
+        m.df.op_embed_ext = o;
+        for (int i = 0; i < 3; ++i) m.df.emb_w[i] = ew[i];
+    }
     const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
     dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
     dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
@@ -299,14 +315,15 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
                 "ffn %lld, %s attention with a %lld-token window, %d trunk tap(s); one forward "
-                "proposes %lld tokens through the candidate selector; %s head, %s",
+                "proposes %lld tokens through the candidate selector; %s head, %s; block embedded by %s",
              (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
              m.n_taps, (long long)dc.steps(), m.df.head_i8 ? "int8" : "2-bit",
              m.df.w_lm ? "its top 32 rescored against dflash.rerank_head"
              : m.df.op_rr_ext ? "its top 32 rescored against output.weight itself (exl3i_rerank, no copy)"
-                              : "its own scores (no rescoring head)");
+                              : "its own scores (no rescoring head)",
+             m.df.op_embed_ext ? "embed_exl3i (the trunk's trellis table)" : "embed_lookup");
     return RAD_OK;
 }
 
@@ -799,12 +816,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The DFlash2 drafter at absolute layers n_main.. of its own KV group (n_taps > 0 only when the container
      * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
-     * as a bf16 table: a table-quantised one (embed_tq) is refused by name. */
+     * as a bf16 table, or an exl3i trellis one through embed_exl3i (op_embed_ext, #174-03): a table-quantised one
+     * (embed_tq) is refused by name. */
     if (m.n_taps > 0) {
-        if (m.tok_bits || m.tok_m) {
-            fprintf(stderr, "qwen35_exl3: the DFlash2 drafter embeds through the bf16 token table; this container's "
-                            "token_embd is %s -- convert it bf16 to speculate\n",
-                    m.tok_bits ? "table-quantised (embed_tq)" : "an exl3i trellis (embed_exl3i)");
+        if (m.tok_bits) {
+            fprintf(stderr, "qwen35_exl3: the DFlash2 drafter embeds through the bf16 or exl3i token table; this "
+                            "container's token_embd is table-quantised (embed_tq, %d bits) -- convert it to speculate\n",
+                    m.tok_bits);
             return RAD_E_UNSUPPORTED;
         }
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));

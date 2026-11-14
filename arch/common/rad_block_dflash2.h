@@ -58,7 +58,8 @@
  *
  * The embedding table and lm_head. The checkpoint (81 tensors) ships neither, and
  * `mask_token_id` is an ordinary id in the target's vocabulary (248070 here), so there is no
- * separate mask embedding.
+ * separate mask embedding. A table embed_lookup cannot read (qwen35_exl3's exl3i trellis) is
+ * gathered by the plugin's own op (op_embed_ext), the rows the target's own embedding gives.
  *
  * The head reads the 2-bit copy of the lm_head, as the MTP head does (rad_block_mtp_fp8.h,
  * op_dlogits): the target verifies every draft with its own head, so a coarser draft costs only
@@ -356,6 +357,13 @@ struct Dflash2 {
      * logit_rerank. 0: none. */
     rad_op     op_rr_ext = 0;
     rad_weight rr_w[3] = {};
+    /* An embedding op the plugin declares itself, for a token table embed_lookup cannot read (qwen35_exl3's exl3i trellis
+     * table: embed_exl3i). Its operands are embed_lookup's with the table as up to three weights, emb_w[0..]: token ids,
+     * table..., x. The plugin declares it over this block's x (M up to the query rows) with its writes, reading whole rows
+     * on every rank (no all-reduce), for an unscaled embedding, and sets op_embed_ext before declare; the block issues it
+     * where it would issue embed_lookup. 0: embed_lookup on w_tok. */
+    rad_op     op_embed_ext = 0;
+    rad_weight emb_w[3] = {};
     /* Candidates the coarse head proposes for the rerank (logit_rerank's and row_topk's ceiling).
      * Rescoring is exact, so a wider set can only find more of the exact top sel_topk. */
     static constexpr int64_t kRerankR = 32;
@@ -746,7 +754,13 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     /* ---------------------------------------------------------------- the query pass */
     /* An unscaled lookup is declared exactly as before the scale existed, so a Qwen container
      * resolves the same op. */
-    if (cfg.escale != 1.0)
+    if (op_embed_ext) {
+        if (cfg.escale != 1.0) {
+            fprintf(stderr, "radiance: dflash2: a plugin embedding op takes no input_embedding_scale\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        op_embed = op_embed_ext;
+    } else if (cfg.escale != 1.0)
         op_embed = rw(b, RAD_OP(b, "embed_lookup",
                          RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n_embd", g.n_embd),
                                     RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
@@ -762,7 +776,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                      {}, {w.x});
     /* The trunk's embedding is vocab-sharded, so the lookup is partial and needs an exact
      * all-reduce. */
-    if (g.world > 1)
+    if (g.world > 1 && !op_embed_ext)
         op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
                             RAD_PARAMS(RAD_INT("world_size", g.world),
                                        RAD_RANGE("numel", g.n_embd, qrows * g.n_embd),
@@ -1299,7 +1313,11 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     const rad_op* aconv = lo ? op_aconv_lo : op_aconv;
     const rad_op* fconv = lo ? op_fconv_lo : op_fconv;
 
-    RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.x, T));
+    if (op_embed_ext)
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(emb_w[0]), RAD_W(emb_w[1]),
+                    RAD_W(emb_w[2]), brows(w.x, T));
+    else
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.x, T));
     if (op_embed_ar)
         RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.x, T), RAD_NONE);
 
