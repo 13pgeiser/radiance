@@ -35,7 +35,7 @@ int exl3i_ref_i8plane(const Exl3iView* v, int64_t c0, int64_t nc, int8_t* out) {
     uint16_t val[256];
     int tr[256], tc[256], p;
     int64_t tn, tk;
-    if (!chunk_ok(v, c0, nc) || (v->cb != EXL3I_CB_MUL1I8 && v->cb != EXL3I_CB_MUL1I4) || !out) return -1;
+    if (!chunk_ok(v, c0, nc) || (v->cb != EXL3I_CB_MUL1I8 && v->cb != EXL3I_CB_MUL1I4 && v->cb != EXL3I_CB_MAD) || !out) return -1;
     for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &tr[p], &tc[p]);
     for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {

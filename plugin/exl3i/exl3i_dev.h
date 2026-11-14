@@ -28,6 +28,14 @@ typedef struct Exl3iGemm {
 int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* stream);
 int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* stream);
 int exl3i_launch_nt_mul1i4(const Exl3iGemm* a, int npw, void* stream);
+int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* stream);
+
+/* The byte-sum GEMV (exl3i_mad.hip.h; mad, act a8g128, 1 .. 8 rows): the rows quantised into g.xr, per matrix (2 for a
+ * stacked gate_up) and row exl3i_mad_row_bytes(K): xb int32 [K], sa f32 [K / 128], bias int32 [K / 128][2] (256-B
+ * aligned rows). KS as the decode form's (ksn, part past the rows). npw: EXL3I_MAD_NPW of the build. */
+#define EXL3I_MAD_ROW_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device side too */
+static inline int64_t exl3i_mad_row_bytes(int64_t K) { return EXL3I_MAD_ROW_BYTES(K); }
+int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* stream);
 
 #ifdef __cplusplus
 }  /* extern "C" */

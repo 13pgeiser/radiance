@@ -4,8 +4,8 @@
 #   cmake -S plugin/exl3i -B build-exl3i -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #
 # DEVICE ONLY (exl3r4d's rules: a device build targeting gfx1201). The kernel is exl3r4d's (../exl3r4d: its common
-# device header and argument block) with the decode a rate policy; the three codebooks compile as three translation
-# units. The A8 path (exl3i_a8.h: mul1i8 / mul1i4 with an int8 activation mode, from 512 rows) is two more: its producer
+# device header and argument block) with the decode a rate policy; the four codebooks compile as four translation
+# units (mad's with its byte-sum GEMV, exl3i_mad.hip.h). The A8 path (exl3i_a8.h: mul1i8 / mul1i4 with an int8 activation mode, from 512 rows) is two more: its producer
 # passes (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile
 # carried as exl3i_8a8.hip.h), apart because the two device libraries share helper names. The A4 path (exl3i_a4.h:
 # mul1i4 with an int4 activation mode) likewise: exl3i_a4_prep.hip and exl3i_a4_gemm.hip (exl3i_4a4.hip.h).
@@ -95,7 +95,7 @@ if(EXL3I_HIP)
   endif()
   rad_add_plugin(exl3i kernels
     SOURCES rows.c nt.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-    HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_nt_cb2.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
+    HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_nt_cb2.hip exl3i_nt_cb3.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
                 exl3i_a4_prep.hip exl3i_a4_gemm.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})

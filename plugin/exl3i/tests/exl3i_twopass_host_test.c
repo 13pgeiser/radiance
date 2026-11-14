@@ -47,13 +47,15 @@ static uint16_t f2h(float f) { return exl3_half_from_double((double)f); }
 static float h2f(uint16_t h) { return exl3_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
-static int n_nt[3], n_actq, n_wdec, n_gemm, n_actq4, n_wdec4, n_gemm4;
-static Exl3iGemm last_nt;
+static int n_nt[4], n_actq, n_wdec, n_gemm, n_actq4, n_wdec4, n_gemm4, n_mad;
+static Exl3iGemm last_nt, last_mad;
 static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64], last_actq4, wdec4_log[64], gemm4_log[64];
-static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_actq = n_wdec = n_gemm = n_actq4 = n_wdec4 = n_gemm4 = 0; }
+static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_nt[3] = n_actq = n_wdec = n_gemm = n_actq4 = n_wdec4 = n_gemm4 = n_mad = 0; }
 int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[0]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[1]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mul1i4(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[2]; last_nt = *a; return RAD_OK; }
+int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
+int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
 int exl3i_a4_actq(const Exl3iA8Args* a, void* s) { (void)s; ++n_actq4; last_actq4 = *a; return RAD_OK; }
 int exl3i_a4_wdec4(const Exl3iA8Args* a, void* s) { (void)s; if (n_wdec4 < 64) wdec4_log[n_wdec4] = *a; ++n_wdec4; return RAD_OK; }
 int exl3i_a4_gemm(const Exl3iA8Args* a, void* s) { (void)s; if (n_gemm4 < 64) gemm4_log[n_gemm4] = *a; ++n_gemm4; return RAD_OK; }
@@ -1256,6 +1258,108 @@ static void test_aq(void) {
     printf("L AQ: %d cases, %d wrong (the A8 path on the producer's planes, no own actq; the refusals; exl3i_actq's rows)\n", n, bad);
 }
 
+/* ================================================================ M: mad (#177-02) */
+static void test_mad(void) {
+    const RadKernelInfo* rf = row_named("exl3i_gemm_nt");
+    const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");
+    const float ws = 4.0f * h2f(0x1EEE);
+    const int n0 = CHECKS;
+    int s, bq = 0, bv = 0, b16 = 0, b16q = 0, b8 = 0, smin = 999, smax = -1, i, rc;
+    Ops o;
+    char msg[160];
+    check(exl3i_codebook_from_name("mad") == EXL3I_CB_MAD && !strcmp(exl3i_codebook_name(EXL3I_CB_MAD), "mad") &&
+          exl3i_codebook_from_name("mad8") < 0 && exl3i_codebook_from_name("ma") < 0, "M: the name mad");
+    for (s = 0; s < 65536; ++s) {
+        /* the definition, spelled out: ((s A + B) mod 2^32) & 0x3F3F3F3F, byte sum, - 126 */
+        const uint32_t h = ((uint32_t)s * 0xD0474Bu + 0x2545F491u) & 0x3F3F3F3Fu;
+        const int S = (int)(h & 255) + (int)(h >> 8 & 255) + (int)(h >> 16 & 255) + (int)(h >> 24), q = S - 126;
+        const uint16_t v = exl3i_codebook_value((uint32_t)s, EXL3I_CB_MAD);
+        if (S < smin) smin = S;
+        if (S > smax) smax = S;
+        bq += exl3i_codebook_q((uint32_t)s, EXL3I_CB_MAD) != q || (int)exl3i_mad_sum((uint32_t)s) != S;
+        bv += v != f2h((float)q * ws) || exl3i_a8_wq(h2f(v)) != q;
+        /* the device's closed forms (exl3i_rate.hip.h): fp16(1024 + S) - 1150 (fin16q), x the step (fin16), S + 2 (fin8) */
+        {
+            const double a = h2f(f2h(1024.0f + (float)S)), qd = h2f(f2h((float)(a - 1150.0)));
+            b16q += qd != (double)q;
+            b16 += f2h((float)(qd * (double)h2f(0x26EE))) != v;
+            b8 += (int)(int8_t)(uint8_t)((S + 2) ^ 0x80) != q;
+        }
+    }
+    check(bq == 0 && bv == 0, "M: mad's q and value = the definition, every state (value on the int8 grid, step 4 K_INV)");
+    check(b16q == 0 && b16 == 0 && b8 == 0, "M: mad's closed forms (fin16q, fin16, fin8) = the oracle, every state");
+    check(smin >= 0 && smax <= 252, "M: S in [0, 252] (|q| <= 126)");
+    printf("M codebook: 65536 states, q %d / value %d / closed forms %d %d %d differ; S in [%d, %d]\n", bq, bv, b16q, b16, b8,
+           smin, smax);
+    {   /* encodings: version 4 */
+        RadEncoding e;
+        int cb = -1, mm = 0;
+        check(exl3i_encoding_make(42, EXL3I_CB_MAD, 1, 34816, 5120, &e) == RAD_OK && !strcmp(e.transform, "mad/h128/k2.625") &&
+              exl3i_encoding_read(&e, &mm, &cb, 0, 0, 0) == RAD_OK && cb == EXL3I_CB_MAD && mm == 42, "M: a mad encoding is made and reads");
+        check(exl3i_encoding_make_r16(66, EXL3I_CB_MAD, 0, 248320, 5120, &e) == RAD_OK && !strcmp(e.transform, "mad/h128/k4.125/r16"),
+              "M: a mad R16 encoding");
+    }
+    /* rows: mad takes the f16 row and the A8 row, not the A4 one */
+    for (i = 0; i < 6; ++i) {
+        static const char* const acts[] = { "f16", "a8t", "a8g128", "a8g256", "a8g512", "a8g1024" };
+        snprintf(msg, sizeof msg, "M: act %s with mad: exactly one row", acts[i]);
+        check(row_takes(rf, "mad", acts[i]) + row_takes(ra, "mad", acts[i]) == 1, msg);
+    }
+    /* dispatch: a8g128 1 .. 8 rows the byte-sum GEMV (KS past its rows), 9 .. 511 nt_pass (mad's), 512+ the A8 path */
+    {
+        int bad = 0, n = 0, si;
+        for (si = 0; si < N_TRUNK; ++si) {
+            const Shape* sh = &TRUNK[si];
+            for (i = 1; i <= 10; ++i, ++n) {
+                const int64_t T = i <= 8 ? i : i == 9 ? 9 : 511;
+                int ok;
+                rc = run(ra, T <= 8 ? 8 : T, T, sh->N, sh->K, "2.625", 42, "mad", "a8g128", sh->stacked, RAD_BF16, -1, &o);
+                if (T <= 8) {
+                    const int64_t at = 2 * T * exl3i_mad_row_bytes(sh->K);
+                    ok = rc == RAD_OK && n_mad == 1 && n_nt[3] == 0 && n_actq == 0 && last_mad.g.T == T && last_mad.m == 42 &&
+                         last_mad.cb == EXL3I_CB_MAD && last_mad.g.xr == o.scratch &&
+                         (last_mad.ksn == 1 ? last_mad.part == 0 : (const char*)last_mad.part == (const char*)o.scratch + at);
+                } else {
+                    ok = rc == RAD_OK && n_mad == 0 && n_nt[3] == 1 && n_actq == 0 && last_nt.g.T == T;
+                }
+                if (!ok) {
+                    snprintf(msg, sizeof msg, "M dispatch %s T %lld: rc %d mad %d nt %d", sh->name, (long long)T, rc, n_mad, n_nt[3]);
+                    check(0, msg);
+                    ++bad;
+                }
+                free_ops(&o);
+            }
+        }
+        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 .. 8 rows, nt_pass at 9 / 511) at every trunk shape");
+        printf("M dispatch: %d launches, %d wrong\n", n, bad);
+    }
+    rc = run(ra, 4096, 2048, 34816, 5120, "2.625", 42, "mad", "a8g128", 1, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_actq == 1 && n_gemm == 1 && gemm_log[0].cb == EXL3I_CB_MAD && n_mad == 0, "M: 2048 rows the A8 path, cb mad");
+    free_ops(&o);
+    rc = run(ra, 8, 1, 5120, 17408, "4", 64, "mad", "a8g256", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: a8g256 at 1 row: nt_pass (the GEMV is a8g128's)");
+    free_ops(&o);
+    rc = run(rf, 8, 1, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: f16 at 1 row: nt_pass");
+    free_ops(&o);
+    setenv("EXL3I_MAD_GEMV", "0", 1);
+    rc = run(ra, 8, 1, 5120, 17408, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: EXL3I_MAD_GEMV=0: nt_pass");
+    free_ops(&o);
+    unsetenv("EXL3I_MAD_GEMV");
+    /* a scratch too small for the GEMV's rows: nt_pass (its region fits), never a write past the scratch */
+    rc = run(ra, 1, 1, 5120, 17408, "4", 64, "mad", "a8g128", 0, RAD_BF16, 1 * 2 * 17408 * 2, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[3] == 1, "M: no room for the GEMV's rows: nt_pass");
+    free_ops(&o);
+    rc = run(ra, 4096, 2048, 5120, 17408, "4", 64, "mul1i8", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && gemm_log[0].cb == EXL3I_CB_MUL1I8, "M: mul1i8 unchanged (A8 path, cb mul1i8)");
+    free_ops(&o);
+    rc = run(ra, 8, 1, 5120, 17408, "4", 64, "mul1i8", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_mad == 0 && n_nt[1] == 1, "M: mul1i8 at 1 row: nt_pass as before");
+    free_ops(&o);
+    printf("M mad: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -1268,6 +1372,7 @@ int main(void) {
     test_refusals();
     test_i4();
     test_a4_path();
+    test_mad();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

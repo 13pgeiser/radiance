@@ -7,9 +7,10 @@
  * dtypes of exl3_dense: the V1 / V2 rows (exl3r4d, exl3dense) and their schema stay as they are.
  *
  * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" |
- * "mul1i8" | "mul1i4"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
+ * "mul1i8" | "mul1i4" | "mad"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
  * weight's planes sit in the aq operand's rows). Operands: a, record, suh, svh, suh1 (optional), y, aq (optional,
  * version 3). Version 2: codebook mul1i4 and the a4g<N> act modes. Version 3: the producer-quantised activation.
+ * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid, #177).
  *
  * AQ (version 3). `exl3i_actq` quantises one activation x [M, K] for up to four consumers, each with its own input scale
  * vector s_i: per row the consumers' int8 planes as the A8 path's own quantiser makes them (x scaled by s_i, rotated,
@@ -45,7 +46,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 3
+#define EXL3I_IFACE_VERSION 4
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"

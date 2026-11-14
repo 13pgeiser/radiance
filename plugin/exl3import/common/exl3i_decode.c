@@ -15,10 +15,26 @@ int exl3i_mask(int n) {
 
 static uint16_t salt16(int i) { return (uint16_t)((0x9E37u * (uint32_t)((i & 15) + 1)) & 0xFFFFu); }
 
+uint32_t exl3i_mad_sum(uint32_t state) {
+    const uint32_t h = ((state & 0xFFFFFFu) * EXL3I_MAD_A + EXL3I_MAD_B) & 0x3F3F3F3Fu;
+    return (h & 255u) + (h >> 8 & 255u) + (h >> 16 & 255u) + (h >> 24);
+}
+
+int exl3i_codebook_q(uint32_t state, int cb) {
+    if (cb == EXL3I_CB_MAD) return (int)exl3i_mad_sum(state) - 126;
+    if (cb == EXL3I_CB_MUL1I8)
+        return (int)rintf(exl3_half_to_float(exl3i_codebook_value(state, cb)) / (4.0f * exl3_half_to_float(0x1EEE)));
+    return 0;
+}
+
 uint16_t exl3i_codebook_value(uint32_t state, int cb) {
     const uint16_t v = exl3_codebook_value(state, EXL3_CB_MUL1);   /* mul1, exactly as exl3's oracle */
     float kinv, s4, inv, q;
     if (cb == EXL3I_CB_MUL1) return v;
+    if (cb == EXL3I_CB_MAD) {   /* fp16(q 4 K_INV): q 4 K_INV is exact in f32, one rounding (exl3hashm's __float2half_rn) */
+        s4 = 4.0f * exl3_half_to_float(0x1EEE);
+        return exl3_half_from_double((double)((float)exl3i_codebook_q(state, cb) * s4));
+    }
     if (cb == EXL3I_CB_MUL1I4) {
         const float st = EXL3I_I4_ST, inv4 = EXL3I_I4_INV;
         float q4 = rintf(exl3_half_to_float(v) * inv4 - 0.5f);

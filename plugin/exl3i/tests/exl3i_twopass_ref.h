@@ -22,7 +22,7 @@ int exl3i_ref_i4q(uint16_t value);
 /* The int8 grid's step of the A8 plane: mul1i8 WS = 4 K_INV, mul1i4 ST4 / 2 (its index 2q + 1). */
 float exl3i_ref_a8_ws(int cb);
 
-/* W_hat's int8 indices of rows [c0, c0 + nc) (a chunk) of a mul1i8 or mul1i4 weight in the i8a8 fragment plane:
+/* W_hat's int8 indices of rows [c0, c0 + nc) (a chunk) of a mul1i8, mad or mul1i4 weight in the i8a8 fragment plane:
  * [nc/16][K/64][1024] bytes, exl3i_i8plane_off. Built tile by tile from exl3i_decode_tile (ring order, then
  * exl3_pos_to_tile), each value's index recovered from its fp16 value (mul1i8: exl3i_a8_wq; mul1i4: 2 exl3i_ref_i4q
  * + 1). 0, or -1 (arguments). */

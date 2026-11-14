@@ -11,7 +11,9 @@
  *   transform  "<codebook>/h128/k<rate>"      "mul1/h128/k2.25", "mul1i8/h128/k0.5", "mul1i8/h128/k4": the codebook
  *                                              (mul1, or mul1i8: each value rounded to the int8 grid, what V3's int8
  *                                              GEMM multiplies and what our quantizer searched with, or mul1i4: the
- *                                              int4 grid of the i4 ladder, "mul1i4/h128/k2"), the rotation
+ *                                              int4 grid of the i4 ladder, "mul1i4/h128/k2", or mad: IQR's
+ *                                              computed code on mul1i8's int8 grid, "mad/h128/k2.625", version 4:
+ *                                              a reader older than that refuses it), the rotation
  *                                              (Hadamard block 128, both sides), the rate in canonical %g form
  *   plane 0    codes   u1  TILED [1 x cols]   one bit a row, zero: the core's encoding rule wants a "codes" plane
  *                                              first; this scheme's data is the record (plane 1)
@@ -49,7 +51,7 @@
 extern "C" {
 #endif
 
-#define EXL3I_ENCODING_VERSION 3   /* 2: codebook mul1i4; 3: the R16 row order (transform suffix /r16) */
+#define EXL3I_ENCODING_VERSION 4   /* 2: codebook mul1i4; 3: the R16 row order (transform suffix /r16); 4: codebook mad */
 #define EXL3I_ROWS_R16_SUFFIX "/r16"
 #define EXL3I_SCHEME "exl3i"
 
