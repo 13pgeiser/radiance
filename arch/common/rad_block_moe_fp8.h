@@ -1607,7 +1607,6 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_NOWEIGHTS),
                              {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
         if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
-        }
     }
 
     /* The gather rounds the routed sum to BF16 before adding the rounded shared product.

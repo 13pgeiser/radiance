@@ -1039,7 +1039,7 @@ static bool parse_loose_dsml(ReplyMessage& msg, const std::vector<Tool>& tools) 
             if (is_text) {
                 args += json_quote(avalue);
             } else {
-                if (nlohmann::json::accept(avalue)) args += avalue;
+                if (Json::accept(avalue)) args += avalue;
                 else args += json_quote(avalue);
             }
             first_arg = false;
