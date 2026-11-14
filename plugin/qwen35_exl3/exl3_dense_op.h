@@ -363,6 +363,9 @@ struct Exl3Aq {
     /* This step's rows take the decode band's form (the xb site): below the A8 threshold, at most
      * EXL3I_AQ_XB_ISSUE_ROWS rows (batch-1 decode: where every mad consumer takes the GEMV). */
     bool xb_at(int64_t T) const { return op_xb && T < min_rows && T <= EXL3I_AQ_XB_ISSUE_ROWS; }
+    /* This step's rows are the site's (issue() returns it): the decode band's or the A8 path's. A caller that would
+     * fold the producer's stage into another op (exl3_fuse.h) asks here first. */
+    bool takes(int64_t T) const { return xb_at(T) || (op && T >= min_rows); }
 
     /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
      * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. */
