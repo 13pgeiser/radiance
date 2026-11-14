@@ -93,9 +93,12 @@ struct Model {
 static Model g_model[MAX_RANKS];
 
 /* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2 (radiance 1.17.0), unchanged but for what this trunk does not
- * have: no prefetch beside all-reduces (exl3i weights serve at tp 1) and no candidate rescoring against the target's
- * head (logit_rerank reads an fp8 or int8 head; this one is exl3 / exl3i or bf16). Its geometry, KV group (the window,
- * at absolute layers base_layer..), activations, the selector's planes and the drafter declaration are stock's. */
+ * have: no prefetch beside all-reduces (exl3i weights serve at tp 1), and candidates are rescored against a copy of
+ * the original lm_head the recipe adds (`dflash.rerank_head`, below) instead of the target's head (logit_rerank reads
+ * an fp8 or int8 head; this one is exl3 / exl3i or bf16). The draft head (`dflash.draft_head`, the block's) maps the
+ * checkpoint's lm_head too, so both come from the bf16 original whatever head the trunk imports. Its geometry, KV
+ * group (the window, at absolute layers base_layer..), activations, the selector's planes and the drafter declaration
+ * are stock's. */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer) {
     Names& nm = m.nm;
@@ -189,11 +192,29 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, dc.sel_topk});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, dc.sel_topk});
+    /* The rescoring head (#180, w153): logit_rerank reads fp8 or int8 rows and this trunk's head is exl3 / exl3i, so
+     * the container may carry its own copy, `dflash.rerank_head.weight`, made by the recipe from the checkpoint's
+     * lm_head -- the original bf16 one, never the trunk's quantised output.weight (which is an import of its own) --
+     * as `codes=i8 group=128 scale=f16 clamp=sym` or block fp8. Then the coarse head proposes kRerankR candidates and
+     * the selector reads the best sel_topk by the exact logits, as qwen35_fp8 does against its fp8 head. Mapped for
+     * every drafter and declared only when the recipe put it on one of those grids: a container without the line
+     * writes no copy (a mapped name nobody declares is not written) and keeps the coarse head's scores. */
+    {
+        const char* rn = nm.f("dflash.rerank_head.weight");
+        RAD_ARCH_TRY(map_copy(b, rn, nm.ckpt("lm_head.weight")));
+        const uint32_t hd = weight_codes_dtype(b, rn, RAD_BF16);
+        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
+            m.df.w_lm  = decl_w(b, rn, hd, {dg.n_vocab, dg.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+            if (!m.df.w_lm) return RAD_E_INVAL;
+            m.df.top_w = Dflash2::kRerankR;
+        }
+    }
+    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
+    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
+    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
     if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, dc.sel_topk, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * dc.sel_topk, 2});
+        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
+        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
     }
     dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
 
@@ -239,11 +260,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
                 "ffn %lld, %s attention with a %lld-token window, %d trunk tap(s); one forward "
-                "proposes %lld tokens through the candidate selector",
+                "proposes %lld tokens through the candidate selector; %s head, %s",
              (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
-             m.n_taps, (long long)dc.steps());
+             m.n_taps, (long long)dc.steps(), m.df.head_i8 ? "int8" : "2-bit",
+             m.df.w_lm ? "its top 32 rescored against dflash.rerank_head" : "its own scores (no rescoring head)");
     return RAD_OK;
 }
 
@@ -294,7 +316,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!layer_types) layer_types = meta_text_gets(meta, "text_config.layer_types", nullptr);
     RAD_ARCH_TRY(check_layer_schedule("qwen35", layer_types, g.n_layer, interval, {"full_attention"}));
 
-    /* Trunk layers: strictly the 64 text layers. Do NOT declare MTP or vision blocks */
+    /* Trunk layers: the 64 text layers. The vision tower and the DFlash2 drafter are declared beside them (below,
+     * each only when the container carries it and the deployment asks for it); the MTP head is not served. */
     m.n_main = g.n_layer;
 
     /* Norm eps and GEMM additions */
