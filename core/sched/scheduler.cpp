@@ -2969,6 +2969,41 @@ void Scheduler::step_finished() {
         for (const StepEntry& e : plan_.e) rows += (e.produces_token && !e.is_prefill) ? 1 : 0;
         draft_.step_time((int)plan_.n_spec, rows, wall * 1e3);
     }
+    /* RADIANCE_STEP_TRACE=FILE (diagnostic, off by default): one CSV line a step, the time the
+     * adaptive window charges it (wall_ms, from the previous step's end when that was under
+     * 500 ms ago) beside the step's own span (busy_ms) and the gap before it (gap_ms, negative
+     * for a step issued ahead), with its rows and context. Line-buffered; a few us a step. */
+    {
+        static FILE* const tf = []() -> FILE* {
+            const char* path = std::getenv("RADIANCE_STEP_TRACE");
+            if (!path || !*path) return nullptr;
+            FILE* f = std::fopen(path, "w");
+            if (!f) return nullptr;
+            std::setvbuf(f, nullptr, _IOLBF, 0);
+            std::fputs("step,t_ms,phase,n_spec,rows,decode_rows,prefill_rows,max_ctx,sum_ctx,"
+                       "wall_ms,busy_ms,gap_ms,D,adaptive\n", f);
+            return f;
+        }();
+        static const auto t0 = std::chrono::steady_clock::now();
+        if (tf) {
+            int rows = 0, drows = 0, prows = 0;
+            int64_t max_ctx = 0, sum_ctx = 0;
+            for (const StepEntry& e : plan_.e) {
+                if (e.is_prefill) { ++prows; continue; }
+                ++drows;
+                if (e.produces_token) ++rows;
+                sum_ctx += e.ctx_len;
+                if (e.ctx_len > max_ctx) max_ctx = e.ctx_len;
+            }
+            using ms = std::chrono::duration<double, std::milli>;
+            std::fprintf(tf, "%d,%.3f,%d,%d,%d,%d,%d,%lld,%lld,%.4f,%.4f,%.4f,%d,%d\n", step_,
+                         ms(step_end - t0).count(), (int)plan_.phase, (int)plan_.n_spec, rows,
+                         drows, prows, (long long)max_ctx, (long long)sum_ctx, wall * 1e3,
+                         ms(step_end - step_start_).count(), ms(step_start_ - last_step_at_).count(),
+                         draft_.adaptive() ? draft_.step_depth() : draft_.next_depth(),
+                         draft_.adaptive() ? 1 : 0);
+        }
+    }
     last_step_at_ = step_end;
     /* So a second call, or one on a loop iteration that ran no step, charges nothing. */
     step_start_ = {};
