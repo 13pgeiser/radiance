@@ -51,6 +51,12 @@ typedef struct Exl3iAqArgs {
     float        eps, wadd;
     int32_t      M, K, planes, x_bf16, pre, g_f32;
     int32_t      form;       /* EXL3I_AQ_FORM_* (exl3i_abi.h): int8 planes, or xb (the mad GEMV's rows; version 4) */
+    /* version 5, pre rmsnorm: x + res (bf16 [M][res_pitch]) is written to xo ([M][xo_pitch]) and normalised; null: none.
+     * rctr: the decode band's arrival counters (a row over several workgroups), set by exl3i_aq_actq */
+    const void*  res;
+    void*        xo;
+    int64_t      res_pitch, xo_pitch;
+    unsigned*    rctr;
 } Exl3iAqArgs;
 int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream);
 

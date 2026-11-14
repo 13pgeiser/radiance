@@ -12,7 +12,7 @@
  * version 3). Version 2: codebook mul1i4 and the a4g<N> act modes. Version 3: the producer-quantised activation.
  * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid, #177), and exl3i_actq's `form` xb
  * for it: the decode band's rows (1 .. EXL3I_AQ_XB_MAX_ROWS) in the byte-sum GEMV's form, read by a mad a8g128 dense op
- * at that many rows (below).
+ * at that many rows (below). Version 5: exl3i_actq's residual add (res / xo, below).
  *
  * AQ form xb (version 4). exl3i_actq with form = "xb" writes, per row and consumer plane i (exl3i_aq_xb_plane_bytes(K)
  * each, packed per row as [planes][that]): xb int32 [K] (the int8 value q of the a8g128 plane above, times
@@ -39,6 +39,12 @@
  * (g + wadd)), the sum of squares in rmsnorm_kernel's kR4dSumLanes partition and wave order; "silu_mul" bf16(silu(x[:,
  * :K]) x[:, K:]); "mul" bf16(x x2). x is bf16 for every pre but "none".
  *
+ * Residual (version 5, pre "rmsnorm" only): param res = 1 and operands res (bf16 [M, K]) and xo (out, bf16 [M, K]): the
+ * row first becomes bf16(x + res), which is written to xo and is what the norm takes -- libr4d's add_rmsnorm (x = x + a,
+ * the norm over the bf16 sum it stores), byte for byte. xo may be x itself and h may be res itself (the residual stream
+ * updated in place, the norm written over the addend): every read of a row's x and res comes before any write of xo or
+ * h to it.
+ *
  * Both sides check EXL3I_IFACE_VERSION; bump it on any change below. */
 #ifndef EXL3I_ABI_H
 #define EXL3I_ABI_H
@@ -55,7 +61,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 4
+#define EXL3I_IFACE_VERSION 5
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"
@@ -66,7 +72,8 @@ enum { EXL3I_OPD_A = 0, EXL3I_OPD_RECORD = 1, EXL3I_OPD_SUH = 2, EXL3I_OPD_SVH =
        EXL3I_OPD_Y = 5, EXL3I_OPD_AQ = 6, EXL3I_N_OPD = 7, EXL3I_N_OPD_MIN = 6 };
 /* exl3i_actq's operands */
 enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 5, EXL3I_AQ_X2 = 6, EXL3I_AQ_G = 7, EXL3I_AQ_H = 8,
-       EXL3I_AQ_N_OPD = 9, EXL3I_AQ_N_OPD_MIN = 6, EXL3I_AQ_MAX_PLANES = 4 };
+       EXL3I_AQ_RES = 9, EXL3I_AQ_XO = 10,   /* version 5: the residual add (param res = 1) */
+       EXL3I_AQ_N_OPD = 11, EXL3I_AQ_N_OPD_MIN = 6, EXL3I_AQ_MAX_PLANES = 4 };
 /* exl3i_actq's producer stage (`pre`) */
 enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 2, EXL3I_AQ_PRE_MUL = 3 };
 /* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h), env EXL3I_A8_MIN_ROWS */
@@ -121,6 +128,7 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "eps",      RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "wadd",     RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "form",     RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "res",      RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec aq_opd[EXL3I_AQ_N_OPD] = {
         { "x",   RAD_OPD_IN,     0 },
@@ -132,6 +140,8 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "x2",  RAD_OPD_IN,     1 },
         { "g",   RAD_OPD_WEIGHT, 1 },
         { "h",   RAD_OPD_OUT,    1 },
+        { "res", RAD_OPD_IN,     1 },
+        { "xo",  RAD_OPD_OUT,    1 },
     };
     static const RadOpSchema s[2] = {
         { EXL3I_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, EXL3I_N_OPD,
@@ -143,7 +153,7 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
           "EXL3-V3's activation quantiser for the A8 path, one x for up to four consumers: per row and consumer i, x scaled "
           "by s_i, rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own a8g128 planes, packed per "
           "row as [planes][K] int8 then [planes][K / 128] f32 (form xb, version 4: the mad GEMV's broadcast form); `pre` "
-          "folds the producer (rmsnorm, silu_mul, mul) in. "
+          "folds the producer (rmsnorm, silu_mul, mul) in; with res (version 5) rmsnorm's residual add x = x + res too. "
           "include/exl3i_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
@@ -158,7 +168,14 @@ static inline int exl3i_aq_pre_parse(const char* s) {
     return -1;
 }
 
-/* exl3i_actq's geometry: M, K (a positive multiple of 128), planes 1 .. EXL3I_AQ_MAX_PLANES, pre (may be 0). */
+/* exl3i_actq's residual add (version 5): 1 with res / xo, 0 without, -1 for a value not 0 or 1 */
+static inline int exl3i_aq_res(const RadParam* p, int n_p) {
+    const int64_t r = rad_param_geti(p, n_p, "res", 0);
+    return r == 0 || r == 1 ? (int)r : -1;
+}
+
+/* exl3i_actq's geometry: M, K (a positive multiple of 128), planes 1 .. EXL3I_AQ_MAX_PLANES, pre (may be 0); res only
+ * with pre rmsnorm. */
 static inline int exl3i_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes, int* pre) {
     if (!rad_param_find(p, n_p, "M") || !rad_param_find(p, n_p, "K") || !rad_param_find(p, n_p, "planes"))
         return RAD_E_SCHEMA;
@@ -169,6 +186,7 @@ static inline int exl3i_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t
     const int pr = exl3i_aq_pre_parse(rad_param_gets(p, n_p, "pre", 0));
     if (pr < 0) return RAD_E_SCHEMA;
     if (exl3i_aq_form_parse(rad_param_gets(p, n_p, "form", 0)) < 0) return RAD_E_SCHEMA;
+    if (exl3i_aq_res(p, n_p) < 0 || (exl3i_aq_res(p, n_p) && pr != EXL3I_AQ_PRE_RMSNORM)) return RAD_E_SCHEMA;
     if (pre) *pre = pr;
     return RAD_OK;
 }

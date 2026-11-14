@@ -8,6 +8,7 @@
 // Form xb (version 4, mad's decode GEMV): the same cases at 1 / 3 / 8 rows on a mad weight: exl3i_actq form xb's rows
 // (xb = q 0x01010101, the scales, the -126 x bias sums) against the reference's q byte for byte, and the dense op's
 // output reading them against the GEMV quantising itself, byte for byte.
+// Residual (version 5): libr4d's add_rmsnorm row then the plain actq against actq pre rmsnorm with res (test_res).
 // Usage: test_aq EXL3I.so [LIBR4D.so]. Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
@@ -143,6 +144,115 @@ static int test_pre(const char* r4d) {
             HIPCHECK(hipFree(dq0)); HIPCHECK(hipFree(dq1));
             for (void* d : ds) HIPCHECK(hipFree(d));
         }
+    return n;
+}
+
+// ---- the residual add (version 5): libr4d's add_rmsnorm row then the plain actq, against actq pre rmsnorm with res
+// (xo = x in place, h separate or over res itself), byte for byte: the planes, the residual stream and h. Every row count
+// of test_pre; at 1..8 rows the decode band's split form (the row's last workgroup writes xo / h) and, with
+// EXL3I_AQ_RES_SPLIT=0, one workgroup a row; there also form xb.
+static int test_res(const char* r4d) {
+    if (!r4d) { std::printf("residual: SKIP (no libr4d.so given)\n"); return 0; }
+    void* hl = dlopen(r4d, RTLD_NOW | RTLD_LOCAL);
+    if (!hl) { std::printf("dlopen %s: %s  FAIL\n", r4d, dlerror()); ++FAILS; return 1; }
+    auto cnt = (int (*)())dlsym(hl, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(hl, "rad_kernel_at");
+    const RadKernelInfo* ra = nullptr;
+    for (int i = 0; cnt && i < cnt(); ++i)
+        if (!std::strcmp(at(i)->name, "add_rmsnorm_bf16")) ra = at(i);
+    if (!ra) { std::printf("libr4d row add_rmsnorm_bf16 not found  FAIL\n"); ++FAILS; return 1; }
+    const int K = 5120;
+    struct Case { int planes; int h; };   // h: 0 none, 1 its own buffer, 2 over res (the GDN site: the norm over h)
+    const Case cases[] = { { 3, 0 }, { 2, 1 }, { 2, 2 } };
+    int n = 0;
+    for (const Case& c : cases)
+        for (int T : { 1, 3, 8, 512, 600, 2048 })
+            for (int form : { EXL3I_AQ_FORM_I8, EXL3I_AQ_FORM_XB })
+                for (int split : { 1, 0 }) {
+                    if (T > 8 && (form == EXL3I_AQ_FORM_XB || !split)) continue;
+                    const int np = c.planes;
+                    const int64_t rb = form == EXL3I_AQ_FORM_XB ? exl3i_aq_xb_row_bytes(K, np) : exl3i_aq_row_bytes(K, np);
+                    std::vector<uint16_t> xh((size_t)T * K), rh((size_t)T * K);
+                    for (auto& q : xh) {
+                        float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f;
+                        if ((rnd() & 1023) == 0) f *= 64.0f;
+                        q = f2bf(f);
+                    }
+                    for (auto& q : rh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 8192.0f);
+                    if (T == 600 || T == 8)   // a row whose sum is zero (rsqrt(eps)): res = -x
+                        for (int k = 0; k < K; ++k) rh[(size_t)7 * K + k] = xh[(size_t)7 * K + k] ^ 0x8000;
+                    std::vector<float> gain(K);
+                    for (auto& g : gain) g = ((int)(rnd() & 0xFFFF) - 32768) / 65536.0f;
+                    std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
+                    for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+                    void *x0 = dput(xh.data(), xh.size() * 2), *r0 = dput(rh.data(), rh.size() * 2);   // libr4d's
+                    void *x1 = dput(xh.data(), xh.size() * 2), *r1 = dput(rh.data(), rh.size() * 2);   // fused
+                    void* dg = dput(gain.data(), (size_t)K * 4);
+                    std::vector<void*> ds(np);
+                    for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), (size_t)K * 2);
+                    void *dy, *dh, *dq0, *dq1;
+                    HIPCHECK(hipMalloc(&dy, (size_t)T * K * 2));
+                    HIPCHECK(hipMalloc(&dh, (size_t)T * K * 2));
+                    HIPCHECK(hipMalloc(&dq0, (size_t)T * rb));
+                    HIPCHECK(hipMalloc(&dq1, (size_t)T * rb));
+                    HIPCHECK(hipMemset(dq0, 0, (size_t)T * rb));   // form xb's planes end in padding neither launch writes
+                    HIPCHECK(hipMemset(dq1, 0, (size_t)T * rb));
+                    HIPCHECK(hipMemset(dh, 0xA5, (size_t)T * K * 2));
+                    int rc;
+                    {   // 1. libr4d's add_rmsnorm: x0 += r0, y = rmsnorm(x0)
+                        RadParam p[5] = { RAD_INT("M", T), RAD_INT("n", K), f64p("eps", 1e-6), RAD_STR("dtype", "bf16"),
+                                          f64p("wadd", 1.0) };
+                        RadTensor t[4] = { tensor(x0, RAD_BF16, T, K), tensor(r0, RAD_BF16, T, K), tensor(dg, RAD_F32, 1, K),
+                                           tensor(dy, RAD_BF16, T, K) };
+                        t[2].rank = 1; t[2].shape[0] = K; t[2].stride[0] = 1;
+                        RadArgs a{};
+                        a.world_size = 1; a.p = p; a.n_p = 5; a.t = t; a.n_t = 4;
+                        rc = ra->launch(&a, nullptr);
+                    }
+                    auto actq = [&](bool fused, void* out) {
+                        RadParam p[8] = { RAD_INT("M", form == EXL3I_AQ_FORM_XB ? 8 : 2048), RAD_INT("K", K), RAD_INT("planes", np),
+                                          RAD_STR("pre", fused ? "rmsnorm" : "none"), f64p("eps", 1e-6), f64p("wadd", 1.0),
+                                          RAD_STR("form", form == EXL3I_AQ_FORM_XB ? "xb" : "int8"), RAD_INT("res", 1) };
+                        RadTensor t[EXL3I_AQ_N_OPD]{};
+                        t[0] = tensor(fused ? x1 : dy, RAD_BF16, T, K);
+                        for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
+                        t[5] = tensor(out, RAD_U8, T, rb);
+                        if (fused) {
+                            t[7] = tensor(dg, RAD_F32, 1, K);
+                            t[8] = tensor(c.h == 1 ? dh : c.h == 2 ? r1 : nullptr, RAD_BF16, T, K);
+                            t[9] = tensor(r1, RAD_BF16, T, K);
+                            t[10] = tensor(x1, RAD_BF16, T, K);
+                        }
+                        RadArgs a{};
+                        a.p = p; a.n_p = fused ? 8 : 7; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+                        return RQ->launch(&a, nullptr);
+                    };
+                    if (!split) setenv("EXL3I_AQ_RES_SPLIT", "0", 1);
+                    const int e0 = actq(false, dq0), e1 = actq(true, dq1);
+                    unsetenv("EXL3I_AQ_RES_SPLIT");
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<uint8_t> q0((size_t)T * rb), q1((size_t)T * rb);
+                    std::vector<uint16_t> y((size_t)T * K), xa((size_t)T * K), xb((size_t)T * K), hh((size_t)T * K);
+                    HIPCHECK(hipMemcpy(q0.data(), dq0, q0.size(), hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(q1.data(), dq1, q1.size(), hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(y.data(), dy, y.size() * 2, hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(xa.data(), x0, xa.size() * 2, hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(xb.data(), x1, xb.size() * 2, hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(hh.data(), c.h == 2 ? r1 : dh, hh.size() * 2, hipMemcpyDeviceToHost));
+                    long dq = 0, dx = 0, dhv = 0;
+                    for (size_t i = 0; i < q0.size(); ++i) dq += q0[i] != q1[i];
+                    for (size_t i = 0; i < xa.size(); ++i) dx += xa[i] != xb[i];
+                    if (c.h) for (size_t i = 0; i < y.size(); ++i) dhv += y[i] != hh[i];
+                    else for (size_t i = 0; i < hh.size(); ++i) dhv += hh[i] != 0xA5A5;
+                    const bool bad = rc != RAD_OK || e0 != RAD_OK || e1 != RAD_OK || dq || dx || dhv;
+                    std::printf("res K %d T %4d planes %d h %s form %-4s %s: add_rmsnorm + actq vs fused: %ld of %zu plane bytes, "
+                                "x %ld, h %ld differ%s\n", K, T, np, c.h == 2 ? "=res" : c.h ? "own " : "none",
+                                form == EXL3I_AQ_FORM_XB ? "xb" : "int8", split ? "split" : "1 wg ", dq, q0.size(), dx, dhv,
+                                bad ? "  FAIL" : "");
+                    FAILS += bad; ++n;
+                    for (void* d : { x0, r0, x1, r1, dg, dy, dh, dq0, dq1 }) HIPCHECK(hipFree(d));
+                    for (void* d : ds) HIPCHECK(hipFree(d));
+                }
     return n;
 }
 
@@ -389,6 +499,7 @@ int main(int argc, char** argv) {
             }
     n += test_xb();
     n += test_pre(argc > 2 ? argv[2] : nullptr);
+    n += test_res(argc > 2 ? argv[2] : nullptr);
     std::printf("%d checks\n%s (%d failures)\n", n, FAILS ? "TEST_AQ FAIL" : "TEST_AQ PASS", FAILS);
     return FAILS ? 1 : 0;
 }

@@ -174,30 +174,52 @@ __global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
   aq_planes(a, x, row, kb, lane, PRE == EXL3I_AQ_PRE_NONE && a.x_bf16 == 0);
 }
 
+// x + res (version 5): add_rmsnorm_body's sum, bf16(f32(x) + f32(res)) -- what the norm reads and what xo receives
+static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsigned short r) {
+  return aq_f2bf(aq_bf2f(x) + aq_bf2f(r));
+}
+
 // rmsnorm: a workgroup of 256 a row. rmsnorm_body's sum of squares (r4d_lanes_sumsq: lane v adds columns v, v + 256, ...
 // in order; the wave's butterfly xor 16, 8, 4, 2, 1 -- r4d_wave_sum's exchanges and order, lane 0's sum kept; the wave
 // sums added from the first), its scale rsqrtf(ss / n + eps), its store bf16(x s (g + wadd)); then each wave its blocks.
 // A few rows (the decode band: gridDim.y > 1) spread each row over gridDim.y workgroups, each summing the row's squares
 // itself (the same order, so the same scale) and taking blocks blockIdx.y 8 + wave, + 8 gridDim.y, ...: one workgroup
 // a row left the decode step's norm one workgroup long (14 us a site against rmsnorm's 9, #177-02).
+// With res (version 5) the row is x + res (aq_add) throughout, written to xo; xo may be x and h may be res (in place:
+// exl3i_abi.h). One workgroup a row writes xo and h block by block, its reads of the sum of squares behind the barrier;
+// over several, each reads the whole row, so the row's last workgroup to finish (rctr[row], reset by it) writes xo and h
+// whole once every one of them has read x and res.
 __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
   __shared__ float lds[8];
+  __shared__ unsigned s_arrived;
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int row = (int)blockIdx.x;
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
+  const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
   float ss = 0.0f;
   {
     unsigned i = threadIdx.x;
     const unsigned n = (unsigned)a.K;
-    for (; i + 7 * 256 < n; i += 8 * 256) {   // r4d_lanes_sumsq's eight loads before their adds; the adds in order
-      float v[8];
+    if (rr) {
+      for (; i + 7 * 256 < n; i += 8 * 256) {
+        float v[8];
 #pragma unroll
-      for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(xr[i + k * 256]);
+        for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(aq_add(xr[i + k * 256], rr[i + k * 256]));
 #pragma unroll
-      for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+      }
+      for (; i < n; i += 256) { const float v = aq_bf2f(aq_add(xr[i], rr[i])); ss += v * v; }
+    } else {
+      for (; i + 7 * 256 < n; i += 8 * 256) {   // r4d_lanes_sumsq's eight loads before their adds; the adds in order
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(xr[i + k * 256]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+      }
+      for (; i < n; i += 256) { const float v = aq_bf2f(xr[i]); ss += v * v; }
     }
-    for (; i < n; i += 256) { const float v = aq_bf2f(xr[i]); ss += v * v; }
   }
   ss += __shfl_xor(ss, 16, WAVE32);
   ss += __shfl_xor(ss, 8, WAVE32);
@@ -211,10 +233,20 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
   for (int w = 0; w < 8; ++w) tot += lds[w];
   const float sc = rsqrtf(tot / (float)a.K + a.eps);
   const int nkb = a.K / 128;
+  const bool late = rr && gridDim.y > 1;   // xo and h left to the row's last workgroup
 #pragma unroll 1
   for (int kb = (int)blockIdx.y * 8 + wave; kb < nkb; kb += 8 * (int)gridDim.y) {
     const size_t c = (size_t)kb * 128 + 4 * lane;
-    const v2u xv = *(const v2u*)(xr + c);
+    v2u xv = *(const v2u*)(xr + c);
+    if (rr) {
+      const v2u rv = *(const v2u*)(rr + c);
+      unsigned short sv[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        sv[j] = aq_add((unsigned short)(xv[j >> 1] >> (16 * (j & 1))), (unsigned short)(rv[j >> 1] >> (16 * (j & 1))));
+      xv = aq_pack4(sv);
+      if (!late) *(v2u*)((unsigned short*)a.xo + (size_t)row * a.xo_pitch + c) = xv;
+    }
     unsigned short hv[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -222,9 +254,76 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
       hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (g + a.wadd));
     }
     const v2u x = aq_pack4(hv);
-    if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
+    if (a.h && !late) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
     aq_planes(a, x, row, kb, lane, false);
   }
+  if (!late) return;
+  // KS's last-arriver scheme (exl3i_nt.hip.h): the arrivals after each workgroup's last read of x and res
+  __syncthreads();
+  if (threadIdx.x == 0)
+    s_arrived = __hip_atomic_fetch_add(&a.rctr[row], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+  __syncthreads();
+  if (s_arrived != gridDim.y - 1u) return;   // workgroup-uniform
+  if (threadIdx.x == 0) __hip_atomic_store(&a.rctr[row], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  // Each thread its 4-element groups q = threadIdx.x + 256 j, a batch of eight loaded before any of their stores: an
+  // element is read and written by one thread only, so xo over x and h over res stay right, and the loads are not left
+  // behind each store (the compiler must assume xo / h may alias the next group's x / res).
+  unsigned short* const xo = (unsigned short*)a.xo + (size_t)row * a.xo_pitch;
+  unsigned short* const hr = a.h ? (unsigned short*)a.h + (size_t)row * a.h_pitch : nullptr;
+  const int ng = a.K / 4;
+#pragma unroll 1
+  for (int q0 = (int)threadIdx.x; q0 < ng; q0 += 8 * 256) {
+    v2u xv[8], rv[8];
+    float gv[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const int q = q0 + 256 * j;
+      if (q >= ng) break;
+      xv[j] = *(const v2u*)(xr + 4 * q);
+      rv[j] = *(const v2u*)(rr + 4 * q);
+      if (hr)
+#pragma unroll
+        for (int e = 0; e < 4; e++)
+          gv[j][e] = a.g_f32 ? ((const float*)a.g)[4 * q + e] : aq_bf2f(((const unsigned short*)a.g)[4 * q + e]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const int q = q0 + 256 * j;
+      if (q >= ng) break;
+      unsigned short sv[4];
+#pragma unroll
+      for (int e = 0; e < 4; e++)
+        sv[e] = aq_add((unsigned short)(xv[j][e >> 1] >> (16 * (e & 1))), (unsigned short)(rv[j][e >> 1] >> (16 * (e & 1))));
+      if (hr) {
+        unsigned short hv[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++) hv[e] = aq_f2bf(aq_bf2f(sv[e]) * sc * (gv[j][e] + a.wadd));
+        *(v2u*)(hr + 4 * q) = aq_pack4(hv);
+      }
+      *(v2u*)(xo + 4 * q) = aq_pack4(sv);
+    }
+  }
+}
+
+// The decode band's residual arrival counters (version 5): EXL3I_AQ_XB_MAX_ROWS a (device, stream, xo), zero from module
+// load, reset by each row's last workgroup. Keyed by xo too: the engine may run two launches at once only where their
+// operands do not overlap (rad_kernel_concurrent), so two such launches write two xo.
+#define EXL3I_AQ_RCTR_SLOTS 64
+static __device__ unsigned exl3i_aq_rctr[EXL3I_AQ_RCTR_SLOTS * EXL3I_AQ_XB_MAX_ROWS];
+static unsigned* exl3i_aq_rctr_for(void* stream, const void* key) {
+  static std::mutex mu;
+  static struct { int dev; void* s; const void* k; unsigned* p; } tab[1024];
+  static int n = 0, used[64];
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
+  std::lock_guard<std::mutex> g(mu);
+  for (int i = 0; i < n; i++)
+    if (tab[i].dev == dev && tab[i].s == stream && tab[i].k == key) return tab[i].p;
+  if (n == 1024 || used[dev] == EXL3I_AQ_RCTR_SLOTS) return nullptr;
+  void* base = nullptr;
+  if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_aq_rctr)) != hipSuccess || !base) return nullptr;
+  tab[n] = {dev, stream, key, (unsigned*)base + (size_t)used[dev]++ * EXL3I_AQ_XB_MAX_ROWS};
+  return tab[n++].p;
 }
 
 extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
@@ -237,9 +336,11 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
     return RAD_E_SHAPE;
   if (a->pre != EXL3I_AQ_PRE_NONE && !a->x_bf16) return RAD_E_DTYPE;
   if ((a->pre == EXL3I_AQ_PRE_RMSNORM && !a->g) || (a->pre == EXL3I_AQ_PRE_MUL && !a->x2)) return RAD_E_INVAL;
+  if (a->res && (a->pre != EXL3I_AQ_PRE_RMSNORM || !a->xo)) return RAD_E_INVAL;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
   Exl3iAqArgs q = *a;
+  q.rctr = nullptr;
   void* args[] = {&q};
   const void* fn;
   dim3 grid((unsigned)((tasks + 7) / 8));
@@ -250,6 +351,11 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
     case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups in the decode band (few rows)
       fn = (const void*)exl3i_aq_rmsnorm_kernel;
       grid = dim3((unsigned)a->M, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
+      if (a->res && grid.y > 1) {   // no counters (or EXL3I_AQ_RES_SPLIT=0, tests): one workgroup a row
+        const char* e = std::getenv("EXL3I_AQ_RES_SPLIT");   // read a launch: tests set it between launches
+        const bool split = !e || std::atoi(e) != 0;
+        if (!split || !(q.rctr = exl3i_aq_rctr_for(stream, a->xo))) grid.y = 1;
+      }
       break;
     default: return RAD_E_INVAL;
   }

@@ -187,6 +187,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * launch; nothing reads h on the AQ path then, so the site does not write it */
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    {&wt_in, &wt_z, &wt_ab}, w.aq, w.x, 0, w_norm, 0));
+        if (exl3_fuse_on(EXL3_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (exl3_fuse.h) */
         op_in = decl_exl3_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
                                Exl3Aq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
         op_ab = decl_exl3_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h, w.ab, &aq_in,
@@ -196,6 +197,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     } else {
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_in, &wt_z}, w.aq,
                                    w.x, 0, w_norm, w.h));
+        if (exl3_fuse_on(EXL3_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (exl3_fuse.h) */
         op_in = decl_exl3_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
                                Exl3Aq::plane_of({&wt_in, &wt_z}, &wt_in));
         /* a/b: plain bf16 projections, the GDN ops' separate gate and beta operands. */
