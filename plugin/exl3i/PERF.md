@@ -227,6 +227,132 @@ End to end (card 3, w138's #176 server, bench.py, ctx 0 / 256 tokens, server ms 
 round, rows interleaved): V3 K4.125 A8 + R16 K4 head **31.67 → 30.54 ms** (3 rounds), V3 K2.5 + R16 K2.5 head **30.83 →
 29.64 ms** (2 rounds); 8k prefill unchanged (2,397 / 2,447 and 2,396 / 2,393 tok/s: order effects, the kernels ±1%).
 
+## Codebook mad and its byte-sum decode GEMV (#177-02, w150, 11-14)
+
+User decision 11-13 7:05 PM CST: mad (IQR's computed code, L16) replaces mul1i8. Commits on `qc-exl3-v3-mad` (off
+`qc-exl3-v3` 179220f): 2bdd5ca (codebook + GEMV + tests), 92dcef4 (AQ form xb, pre-pass, PF 2, decode-band actq),
+593473b (R16 heads, the GEMV's row rule, rxq / ourq mad stamps). Scripts, raw results and the box2 build recipe: rad-exl3-mix
+`v3/bench/mad17702/` (README there).
+
+**The codebook.** q = bytesum(((s · 0xD0474B + 0x2545F491) mod 2^32) & 0x3F3F3F3F) − 126 ∈ [−126, 126], value
+fp16(q · 4 K_INV): mul1i8's int8 grid and step, another q a state; exactly what ourq / rxq `--codebook mad` (and w139's
+`hash`) write (the oracle equals exl3hashm's numpy values for all 65,536 states). exl3i_decode.h API 3 (`EXL3I_CB_MAD`,
+"mad"), encoding version 4 (`mad/h128/k<rate>[/r16]`), interface 4. Every exl3i path takes it: nt_pass (DQ: q = S − 126
+as one packed fp16 subtract), T2, the A8 path (wdec8 / FUSE: the int8 index is S + 2 = q + 128, one SAD pair a pair of
+values), and the new GEMV. The exl3i importer takes `codebook=mad` and checks the level's stamp (rxq `codebook mad` +
+`mad {a, b}`, ourq `mad_a / mad_b`, w139's `hash` + tag); qwen35_exl3's AQ takes mad weights.
+
+**The GEMV (exl3i_mad.hip.h; mad, act a8g128).** `sudot4(h, x · 0x01010101)` = x · bytesum(h): one instruction a weight a
+row, nothing unpacked, no WMMA; the −126 x terms are summed once a (row, 128-block, lane half) by whoever quantises the
+row, so the K loop never sees them. The tile scan is exl3i's own (nt_pass's lane plan; `madh()` gives a lane's eight
+masked hashes in fragment order: one ubfe + v_mad_u32_u24 + AND a state, an alignbit a run; MODE 2 an alignbit + AND a
+state), int32 a (row, block, lane half) folded into f32 with the row's activation scale, the lane pair added, × the step,
+then nt_pass's epilogue (output rotation, 1/√128, svh, R16 rows) and KS split. The rows: from the producer
+(`exl3i_actq` form **xb**, interface 4: x · 0x01010101 int32, scales, bias sums; qwen35_exl3 declares an xb op beside
+each AQ site whose consumers are all mad and issues it at 1 row instead of the norm / silu_mul / mul) or, without one
+(ssm_out, the head, AQ off), a one-launch pre-pass. With the producer's xb rows it takes any T ≤ 8 (qwen35_exl3 issues
+them at 1 row); by itself T 1 (2 below K4: nt_pass's WMMA wins past that, gate_up T 2 K4.125 164 vs 159 µs, T 3 K2.5
+232 vs 150) and only where the pre-pass pays: a trunk shape at K ≤ 2 or a head-sized N (layer K2.5 298 vs 280 µs on
+nt_pass, the head K4.125 1079 vs 1273). Everything else takes nt_pass (DQ: mad's q is one packed fp16 subtract).
+
+**What made it fast** (gate_up K2, T 1, box2 card 1, burst timing, cold weights):
+- the hash as plain C, not inline asm: 138 → 101 µs. Same instructions; LLVM schedules (s_delay_alu) what it can see —
+  the asm form issued at ~59% of the VALU peak, the C form ~83% (madgemv's rate). **The same applies to mul1i8's
+  `hash_pair` / `exl3i_i4n` / the exl3r4d decode asm** (not changed here: a likely free gain for mul1 / mul1i8 / i4).
+- no quantise prologue in the workgroup: compiled in, it held the K loop's registers at high K (K6.5 gate_up 314 → 238
+  µs) on top of every workgroup redoing it (GSCR's redundancy); the producer or one pre-pass does it once.
+- 2 load stages, not 4 (K2.625 140 → 122, K6.5 312 → 242; ±1% at K2).
+Tried, no gain: row-major tile order (the container's) instead of k-major, NPW 1 / 4, activation loads once a block,
+fewer weight words a run (the K2 loop is not load-bound once the hash schedules), KS splits other than nt_pass's.
+
+**Decode GEMV µs, T 1** (box2 card 1, R9700 at the 210 W cap, burst of 20 launches, each on its own copy of the weight
+(256 MB of copies), median of 12, 2 rounds; mad = the GEMV on the producer's rows as served (`a8q`); layer = 48 GDN :
+16 attention mean; GB/s = the layer's trellis bytes / time; the card's practical read rate is ~585 GB/s, mul1i8 K8):
+
+| K | codebook | gate_up | down | gdn_qkv | gdn_z | attn_qg | attn_k / v | attn_o / ssm_out | layer | GB/s | head (pre-pass) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | mad | 91.0 | 52.7 | 34.1 | 24.4 | 38.0 | 13.1 | 25.2 | 228.7 (×0.66) | 416 | 616 |
+| 2 | mul1i8 | 144.3 | 80.0 | 50.0 | 33.9 | 56.1 | 15.3 | 35.8 | 344.2 | 276 | 970 |
+| 2.5 | mad | 113.5 | 63.4 | 39.9 | 28.6 | 44.3 | 13.7 | 29.1 | 275.3 (×0.77) | 431 | 752 |
+| 2.5 | mul1i8 | 150.3 | 83.0 | 51.8 | 35.0 | 58.7 | 15.5 | 36.9 | 357.6 | 332 | 1158 |
+| 2.625 | mad | 117.9 | 65.3 | 40.5 | 29.1 | 45.8 | 13.7 | 29.7 | 283.4 (×0.79) | 440 | 793 |
+| 2.625 | mul1i8 | 150.7 | 82.9 | 52.0 | 35.0 | 58.8 | 15.4 | 37.2 | 358.0 | 348 | 1167 |
+| 3 | mad | 127.1 | 67.3 | 42.1 | 29.7 | 48.2 | 14.1 | 30.0 | 297.4 (×0.85) | 479 | 1006 |
+| 3 | mul1i8 | 147.2 | 81.2 | 51.2 | 35.1 | 57.8 | 15.5 | 36.8 | 351.4 | 406 | 1153 |
+| 4 | mad | 151.3 | 81.9 | 50.8 | 34.5 | 58.6 | 14.7 | 35.0 | 354.1 (×0.96) | 537 | 1026 |
+| 4 | mul1i8 | 156.2 | 84.4 | 53.0 | 36.6 | 61.5 | 15.3 | 37.5 | 368.1 | 516 | 1018 |
+| 4.125 | mad | 160.7 | 87.0 | 53.3 | 36.4 | 60.4 | 14.7 | 37.2 | 374.5 (×0.97) | 523 | 1074 |
+| 4.125 | mul1i8 | 166.1 | 89.8 | 55.2 | 37.9 | 62.5 | 15.6 | 38.6 | 387.5 | 506 | 1258 |
+| 4.5 | mad | 172.0 | 93.2 | 56.8 | 38.4 | 64.6 | 15.2 | 39.2 | 399.3 (×0.97) | 535 | 1156 |
+| 4.5 | mul1i8 | 177.5 | 96.2 | 57.9 | 40.3 | 66.8 | 15.8 | 41.1 | 412.9 | 518 | 1272 |
+| 5 | mad | 203.0 | 102.7 | 62.1 | 41.1 | 73.4 | 16.2 | 42.0 | 451.4 (×1.00) | 526 | 1615 |
+| 5 | mul1i8 | 198.5 | 102.4 | 64.3 | 43.4 | 74.3 | 16.3 | 43.6 | 451.9 | 526 | 1381 |
+| 6 | mad | 228.6 | 120.8 | 73.0 | 47.6 | 85.8 | 17.0 | 48.2 | 518.1 (×1.00) | 550 | 1597 |
+| 6 | mul1i8 | 226.8 | 119.4 | 74.0 | 49.3 | 86.9 | 17.2 | 49.8 | 518.6 | 550 | 1538 |
+| 6.5 | mad | 237.9 | 126.3 | 76.4 | 50.0 | 88.7 | 17.2 | 50.5 | 540.1 (×0.97) | 572 | 1658 |
+| 6.5 | mul1i8 | 248.9 | 126.8 | 78.5 | 50.8 | 91.0 | 17.6 | 50.8 | 554.7 | 557 | 1855 |
+| 8 | mad | 293.3 | 152.7 | 92.3 | 59.4 | 109.0 | 19.0 | 60.0 | 656.5 (×1.01) | 579 | 2094 |
+| 8 | mul1i8 | 288.5 | 150.8 | 91.9 | 59.2 | 109.1 | 19.1 | 60.0 | 649.2 | 586 | 2021 |
+
+From K4 up the GEMV reads at 523–579 GB/s, at or near bytes ÷ bandwidth (89–99% of the card's ~585); below K4 it is
+VALU-bound (~4.3 VALU a weight: and 1.3, dot 1, mad 1, bfe 0.75, alignbit 0.25) at 416–479 GB/s — still 15–34% faster
+than mul1i8 there. The small shapes (attn_k / v 13–19 µs, 1.6 MB) are fixed-cost bound (launch, KS reduce, epilogue).
+Without the producer's rows (the pre-pass: ssm_out, the head) each launch costs ~+4 µs (the `a8` rows in
+`data/dkf`). The head at K5 (1615 vs 1381) is the one row where mad is slower: not looked into (heads are K2.5–K4).
+
+**e2e on w139's stage-3 packs** (box2 card 2, rad10-perf core, w138's #176 server settings, bench.py, ctx 0 gen 256 +
+ctx 8k gen 32, 3 runs a round, 2 rounds, rows interleaved (b8 = 593473b; the two b7 rows 1 round); trunk mad vs its i8 twin, bf16 head, ssm_a / b bf16):
+
+| pack | decode ms / step | 8k prefill tok/s |
+|---|---|---|
+| K2.625 i8 (base 179220f) | 32.43 | 2,407 |
+| K2.625 mad on today's decode form (nt_pass DQ / DOT, f16 rows; `QWEN35_EXL3_AQ_XB=0 EXL3I_MAD_GEMV=0`) | 27.29 (×0.84) | 2,410 |
+| K2.625 mad, the GEMV (pre-pass on every GEMV, no producer's rows; b7) | 27.11 | |
+| K2.625 mad, the GEMV on the producers' xb rows (this branch) | **24.96 (×0.77)** | 2,447 (+1.7%) |
+| K4.125 i8 | 33.58 | 2,369 |
+| K4.125 mad on today's decode form | 31.40 (×0.94) | 2,383 |
+| K4.125 mad, the GEMV, pre-pass everywhere (b7) | 32.54 | |
+| K4.125 mad, the GEMV on the producers' xb rows | **30.36 (×0.90)** | 2,390 (+0.9%) |
+| IQR-V4 iq2r, drafter off (10.89 GB, ~2.1-bit trunk) | 20.29 | 2,597 |
+
+**Most of the gain is the codebook, not the byte-sum form.** mad on today's nt_pass (f16 rows) already takes −16% /
+−6% of the step: its decode (one v_mad_u32_u24 + AND a state, q = S − 126 one packed subtract) is cheaper than
+mul1i8's (packed hash + closed-form grid rounding) and is plain C. Per op, profiled (`--profile-ops`, K2.625), the GEMV
+on xb rows and mad's nt_pass are equal (28.39 vs 28.30 ms / step; gate_up 7,788 vs 7,681 µs, down 4,248 vs 4,291, qkv
+2,008 vs 2,065; ssm_out 1,721 on the pre-pass vs 1,567). The further −8% / −3% e2e shows only unprofiled, at the 210 W
+cap (w137: decode runs at the cap): the GEMV does the same work with less energy (int8 rows, one instruction a weight),
+so the card clocks higher. It costs the int8 activations at decode (below: +0.3% / +1.8% KL against f16 rows).
+
+Decode per op (`--profile-ops`, 320 steps; profiled µs / step, K2.625): gate_up 7,785 vs 9,867, down 4,248 vs 5,600,
+qkv 2,010 vs 2,627, z 1,478 vs 1,811, attn_qg 749 vs 989, attn_o 501 vs 627, ssm_out 1,722 vs 1,892 (pre-pass), the
+decode AQ producers (actq xb, rmsnorm / silu_mul / mul folded in) 1,661 vs the ops they replace 1,685; total 28.4 vs
+33.5 ms; IQR iq2r 23.0 ms. What IQR still has that we don't (iq2r profile, `v3/bench/mad17702/data/prof`): residual add
+folded into the norm (1,025 µs vs 10), q / k norm + rope + gate + kv_store as one op (~730 vs 120), GDN qkv + z as one
+GEMV (inz), gate_up with silu · mul in its epilogue, a vocabulary-tiered head (3,955 µs bf16 head here vs 1,280).
+
+**Numerics.** Prefill (A8 path) is the reference dequant path byte for byte: whole-model KLD rows (golden-search27c-c,
+67,932 positions) of the mad-labelled stage-3 packs on this branch = w139's `home-hq` (EXL3I_BENCH_IQRH 1) on the
+mul1i8-labelled ones, K2.625 and K4.125; the i8 twins' rows = the base build's. Decode: the GEMV computes the A8 path's
+integers (its int8 rows are the A8 quantiser's bytes) in another f32 order; whole-model KLD through it (EXL3I_MAD_SPLIT
+=1, every prefill launch as 8-row GEMV pieces) against the A8 path, paired, gen-masked, per-document bootstrap SE:
+K2.625 +0.008% (SE 0.13%), K4.125 −0.14% (SE 0.40%). Against f16 rows (nt_pass, today's decode numerics): +0.30% (SE
+0.12%) / +1.8% (SE 0.7%) — the int8-activation trade the byte-sum form needs (IQR's too); decode now matches what the
+prefill KLD measures.
+
+**w151's ladder levels** (#177-03 stage B, `/data/q27/mad-packs`, codes stamp 635bac02): packed with this branch's
+importer (`codebook=mad`; rad10-perf's rad-convert with this branch's plugins: the older home-pack's qwen35_exl3 refuses
+encoding 4) and a8g128 act keys: whole-model KLD rows identical to their shim packs on w139's home-hq at K2.5
+(0.681289) and K4 (0.307438).
+
+**Tests** (box2, ROCm 10.1, build b8 = 593473b): host (`exl3i_twopass_host_test` M: codebook closed forms on all states, encodings, rows,
+dispatch), `exl3quant_test` (mad stamp forms, import = oracle), `exl3i_gpu_test` (A: decode bit for bit at 64 rates ×
+4 codebooks, madh's q at every position), `test_twopass` (A / B with mad: planes byte for byte, y = the device
+emulation; M: the GEMV at every rate vs the exact GEMM of the quantised operands ≤ 2.8e-7 of max |y|, the trunk shapes
++ head × 11 rates × T, rows bit for bit independent, KS repeatable; M4: the row rule), `test_aq` (form xb rows, GEMV
+with / without aq byte-identical, pre stages at 1 / 3 / 8 rows vs libr4d), `test_r16` (mad at a8g128: GEMV and f16
+path at the R16 rows), `test_ks` (mad), `test_a4`: all PASS. mul1i8's device code is instruction for instruction the
+base build's (only the argument block's size: +24 B).
+
 ## Refuted
 
 - wdec8 / GEMM overlap on a second stream (the chunk cut in sub-chunks, events between): ×1.03–1.40 slower — the
@@ -242,3 +368,19 @@ round, rows interleaved): V3 K4.125 A8 + R16 K4 head **31.67 → 30.54 ms** (3 r
 
 - **AQ for ssm_out** (behind the GDN gated norm, a core op) and the head: still quantise for themselves.
 - **FUSE under ROCm 7.14**: done (#175, e776f32): the hang was the claim loop's thread-0 branches; FUSE is on by default.
+
+Left after #177-02 (mad, w150):
+- **Decode at 3..16 rows on mad:** nt_pass (f16 WMMA, DQ) — already ×0.85 of mul1i8 there; an int8-WMMA tile that
+  decodes each unit into fragment order (IQR's iqr_m16 form) on the xb / int8 rows would make T 2–16 flat in T at
+  int8 cost (speculative verify, batches).
+- **Producers for ssm_out (the GDN gated norm, a core op) and the head (final norm):** they take nt_pass / the GEMV with
+  its pre-pass; an xb site there would give them the GEMV without the second launch.
+- **The asm decode in mul1 / mul1i8 / mul1i4** (`hash_pair`, `exl3i_i4n`, exl3r4d's decode_run): the same scheduling
+  loss mad's asm hash had (×1.37 at K2); plain C or builtins would likely speed the old codebooks' decode.
+- **Decode numerics are now a knob:** a8g128 weights decode on int8 rows (the GEMV, +0.3% / +1.8% KL at K2.625 /
+  K4.125 against f16 rows) — `EXL3I_MAD_GEMV=0` + `QWEN35_EXL3_AQ_XB=0` keep f16 rows at decode at −8% / −3% e2e. A
+  per-weight choice would need an act mode that splits prefill A8 from decode (not added).
+- **Non-GEMV step costs IQR folds** (residual add 1.0 ms / step, q / k norm + rope + gate + kv_store, GDN qkv + z as
+  one GEMV, gate_up silu · mul epilogue at prefill, a tiered head): w152's scope.
+- The mad head at K5 (1,615 vs 1,381 µs on the pre-pass) is the one rate where it loses: not examined.
+
