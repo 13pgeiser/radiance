@@ -240,12 +240,12 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
 
 /* ---- AQ (exl3i_abi.h version 3): the producer writes its consumers' int8 planes.
  * At a prefill step of EXL3I_AQ_MIN_ROWS rows or more (the A8 path's threshold, env EXL3I_A8_MIN_ROWS as exl3i reads
- * it) a producer whose consumers are all exl3i A8 weights (a8g128, mul1i8: exl3_aq_weight) runs as exl3i_actq with its
+ * it) a producer whose consumers are all exl3i A8 weights (a8g128, mul1i8 or mad: exl3_aq_weight) runs as exl3i_actq with its
  * stage folded in (pre rmsnorm / silu_mul / mul: the same bf16 values, exl3i_abi.h), writing each consumer's plane to the
  * shared row buffer `aq`; the consumers read their planes there instead of quantising the bf16 output themselves. Below
  * the threshold (decode) the producer and the consumers are issued as before. QWEN35_EXL3_AQ=0 turns it off. */
 inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
-    return w.is_exl3i && w.codebook == EXL3I_CB_MUL1I8 && std::strcmp(w.act, "a8g128") == 0;
+    return w.is_exl3i && (w.codebook == EXL3I_CB_MUL1I8 || w.codebook == EXL3I_CB_MAD) && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool exl3_aq_enabled() {
     const char* v = std::getenv("QWEN35_EXL3_AQ");

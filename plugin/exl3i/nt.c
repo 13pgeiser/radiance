@@ -28,6 +28,9 @@
 #ifndef EXL3I_NPW
 #define EXL3I_NPW 2   /* column tiles a wave (exl3r4d's shipped arm) */
 #endif
+#ifndef EXL3I_MAD_NPW
+#define EXL3I_MAD_NPW 2   /* the byte-sum GEMV's (exl3i_mad.hip.h; the same macro there) */
+#endif
 
 static int64_t flat_width(const RadTensor* t) {
     if (t->rank < 2 || t->rank > 3) return -1;
@@ -57,7 +60,7 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
         if (g->cb != EXL3I_CB_MUL1I4) return RAD_E_UNSUPPORTED;
         if (!exl3i_a4_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
     } else if (g->act.kind != EXL3_ACT_F16) {
-        if (g->cb != EXL3I_CB_MUL1I8 && g->cb != EXL3I_CB_MUL1I4) return RAD_E_UNSUPPORTED;
+        if (g->cb != EXL3I_CB_MUL1I8 && g->cb != EXL3I_CB_MUL1I4 && g->cb != EXL3I_CB_MAD) return RAD_E_UNSUPPORTED;
         if (!exl3i_a8_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
     }
     if (*ts1 && g->N % 256) return RAD_E_SHAPE;
@@ -106,6 +109,9 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
     return s < 2 ? 1 : (int)s;
 }
 static int64_t region_bytes(int64_t T, int64_t K) { return (T * 2 * K * 2 + 255) / 256 * 256; }
+/* The byte-sum GEMV (mad, a8g128, T <= EXL3I_MAD_MAX_ROWS): its rows for both matrices of a stacked weight. */
+#define EXL3I_MAD_MAX_ROWS 8
+static int64_t mad_region_bytes(int64_t T, int64_t K) { return 2 * T * exl3i_mad_row_bytes(K); }
 static int64_t ks_bytes(int64_t T, int64_t N, int64_t K) {
     const int s = ks_slices(T, N, K);
     return s > 1 ? (int64_t)s * T * N * 4 : 0;
@@ -288,6 +294,15 @@ static int a4_launch(const RadArgs* a, RadStream s) {
     return rc;
 }
 
+/* The byte-sum GEMV applies: a8g128 (its rows are the A8 path's a8g128 bytes); EXL3I_MAD_GEMV=0 (bench) turns it off
+ * (nt_pass with DQ on the same weight). */
+static int mad_gemv_on(const RadArgs* a) {
+    const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
+    Exl3Act m;
+    if (!ac || exl3_act_parse(ac, &m) != 0 || m.kind != EXL3_ACT_A8G || m.group != 128) return 0;
+    return env_i("EXL3I_MAD_GEMV", 1, 0) != 0;
+}
+
 /* The launch's act kind (EXL3_ACT_*), f16 when absent. */
 static int act_kind(const RadArgs* a) {
     const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
@@ -309,8 +324,21 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     if (kind != EXL3_ACT_F16) {
         if (q.g.T >= a8_min_rows()) return kind == EXL3_ACT_A4G ? a4_launch(a, s) : a8_launch(a, s);
         q.g.raw = 0;   /* below the threshold: nt_pass (the arena holds the region, not T2's chunk) */
+        if (cb == EXL3I_CB_MAD && q.g.T <= EXL3I_MAD_MAX_ROWS && mad_gemv_on(a)) {   /* the byte-sum GEMV */
+            const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols, at = mad_region_bytes(T, K), kb = ks_bytes(T, N, K);
+            if (q.g.xr && a->scratch_bytes >= at) {
+                q.ksn = 1;
+                q.part = 0;
+                if (kb > 0 && a->scratch_bytes >= at + kb) {
+                    q.ksn = ks_slices(T, N, K);
+                    q.part = (float*)((char*)a->scratch + at);
+                }
+                return exl3i_launch_mad_gemv(&q, EXL3I_MAD_NPW, s);
+            }
+        }
     }
     if (!q.g.xr) return RAD_E_INVAL;
+    if (cb == EXL3I_CB_MAD) return exl3i_launch_nt_mad(&q, EXL3I_NPW, s);
     if (cb == EXL3I_CB_MUL1I4) return exl3i_launch_nt_mul1i4(&q, EXL3I_NPW, s);
     return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : exl3i_launch_nt_mul1(&q, EXL3I_NPW, s);
 }
@@ -341,10 +369,15 @@ int64_t exl3i_nt_scratch(const RadArgs* a) {
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
-        if (g.cb != EXL3I_CB_MUL1I8 && g.cb != EXL3I_CB_MUL1I4) return -1;
+        if (g.cb != EXL3I_CB_MUL1I8 && g.cb != EXL3I_CB_MUL1I4 && g.cb != EXL3I_CB_MAD) return -1;
         if (exl3i_a8_plan(g.M, g.N, g.K, stacked, exl3i_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;
+        if (g.cb == EXL3I_CB_MAD && g.act.kind == EXL3_ACT_A8G && g.act.group == 128) {   /* the GEMV's rows + KS */
+            const int64_t T = g.M < EXL3I_MAD_MAX_ROWS ? g.M : EXL3I_MAD_MAX_ROWS;
+            const int64_t need = mad_region_bytes(T, g.K) + ks_bytes(T, g.N, g.K);
+            if (need > pl.total) pl.total = need;
+        }
         return ks_scratch(&g, pl.total);
     }
     return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= EXL3R4D_T2_MIN ? EXL3R4D_T2_CHUNK_BYTES : 0));

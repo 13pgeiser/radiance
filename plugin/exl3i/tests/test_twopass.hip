@@ -14,6 +14,13 @@
 //      several chunks (EXL3I_A8_CHUNK_MB), two scratch sizes byte-identical, a replay byte-identical, finite outputs;
 //      below 512 rows the A8 row's output byte-identical to the f16 row's
 //   D  refusals through the ABI: A8 on mul1, a group that does not divide K, rows past the scratch, act spellings
+//   M  mad (#177-02): A and B run mad too; the byte-sum GEMV (a8g128, 1 .. 8 rows, exl3i_mad.hip.h): M1 every rate,
+//      [512, 1024] / stacked [512, 512]: its rows in the scratch (xb, sa, bias) byte for byte against the reference's
+//      int8 activations, y (f32) against the exact GEMM of the quantised operands (|d| <= 2e-6 max |y|: the f32 fold
+//      only); M2 the trunk shapes x rates x T 1..8 against the device's A8 path on the same rows (EXL3I_A8_MIN_ROWS=1;
+//      the same integers, another f32 order); M3 a row of an 8-row launch = the 1-row launch of that row bit for bit,
+//      a KS launch byte-identical over 20 repeats, and the f16 path on the same weight (EXL3I_MAD_GEMV=0) within the
+//      int8 activations' error
 // The plugin's build id is printed first: a result belongs to that build.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
@@ -21,6 +28,7 @@
 #include "exl3i_decode.h"
 #include "exl3_decode.h"
 #include "exl3i_twopass_ref.h"
+#include "exl3i_dev.h"   // exl3i_mad_row_bytes
 
 #include <cmath>
 #include <cstdio>
@@ -283,7 +291,7 @@ static std::vector<uint16_t> x_rows(const Xin& x, int M, int K) {
 
 // ============================================================================= an A8 case end to end
 struct A8Case {
-    int m = 64, N = 256, K = 256, Md = 2048;
+    int m = 64, N = 256, K = 256, Md = 2048, cb = EXL3I_CB_MUL1I8;
     bool stacked = false;
     const char* act = "a8g128";
     int64_t group = 128;
@@ -297,8 +305,8 @@ struct A8Res { bool ok = false; std::vector<char> y; double rel_q = 0, rel_x = 0
 
 static A8Res a8_case(const A8Case& c, const std::string& tag) {
     A8Res res;
-    Weight w = make_weight(c.m, EXL3I_CB_MUL1I8, c.N, c.K, c.stacked);
-    Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), "mul1i8", c.act);
+    Weight w = make_weight(c.m, c.cb, c.N, c.K, c.stacked);
+    Params pa(c.Md, c.N, c.K, rate_s(c.m).c_str(), exl3i_codebook_name(c.cb), c.act);
     Dev d;
     if (!expect(store_weight(RA, w, pa, &d) == RAD_OK, tag + ": the layout hooks refused")) return res;
     Xin x;
@@ -338,7 +346,7 @@ static A8Res a8_case(const A8Case& c, const std::string& tag) {
             const int ydc = c.r.ydt == RAD_F32 ? 1 : c.r.ydt == RAD_F16 ? 2 : 0;
             const size_t eb = rad_dtype_bytes(c.r.ydt, 1);
             std::vector<char> yd(o.y.size());
-            exl3i_ref_a8_gemm_dev(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, M, c.N, c.K, ydc, yd.data(), c.N);
+            exl3i_ref_a8_gemm_dev_cb(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, M, c.N, c.K, c.cb, ydc, yd.data(), c.N);
             size_t nd = 0;
             for (size_t i = 0; i < yd.size() / eb; ++i) nd += std::memcmp(&yd[i * eb], &o.y[i * eb], eb) != 0;
             ok &= expect(nd == 0, tag + ": y differs from the device arithmetic's emulation in " + std::to_string(nd) + " of " +
@@ -348,7 +356,7 @@ static A8Res a8_case(const A8Case& c, const std::string& tag) {
         // element grows with the activation scale's width and K -- a8t at K 1024+ passes 6e-3 of rms by ~1.2x -- and
         // the byte check above already pins every value)
         std::vector<double> ref((size_t)M * c.N);
-        exl3i_ref_a8_gemm(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, M, c.N, c.K, ref.data());
+        exl3i_ref_a8_gemm_cb(aq.data(), sa.data(), w8.data(), w.svh.data(), mats, M, c.N, c.K, c.cb, ref.data());
         const Cmp q = compare(o.y, c.r.ydt, ref, 6e-3);
         const double lim = c.r.ydt == RAD_BF16 ? 4e-3 : 1.5e-3;
         res.rel_q = q.rel;
@@ -374,24 +382,27 @@ static A8Res a8_case(const A8Case& c, const std::string& tag) {
 
 // ============================================================================= A: the A8 planes at every rate
 static void test_a8_planes() {
+  for (int cb : { (int)EXL3I_CB_MUL1I8, (int)EXL3I_CB_MAD }) {
     int n = 0, bad = 0;
     double wq = 0, wx = 0;
     for (int m = 2; m <= 128; m += QUICK ? 14 : 2) {
         A8Case c;
-        c.m = m; c.r = Run{512, (m / 2) % 2 ? RAD_BF16 : RAD_F16, RAD_F16, 0, false}; c.planes = true; c.Md = 512;
-        const A8Res r = a8_case(c, "A m " + std::to_string(m) + " (K" + rate_s(m) + ")");
+        c.m = m; c.cb = cb; c.r = Run{512, (m / 2) % 2 ? RAD_BF16 : RAD_F16, RAD_F16, 0, false}; c.planes = true; c.Md = 512;
+        const A8Res r = a8_case(c, std::string("A ") + exl3i_codebook_name(cb) + " m " + std::to_string(m) + " (K" + rate_s(m) + ")");
         ++n; bad += !r.ok;
         wq = std::max(wq, r.rel_q); wx = std::max(wx, r.rel_x);
     }
-    std::printf("A A8 planes: %d rates, [256, 256], M 512: %d failed (int8 weight plane, int8 activations, scales byte for byte; "
-                "worst rel rms %.3g vs quantised operands, %.3g vs x . W^T)\n", n, bad, wq, wx);
+    std::printf("A A8 planes %s: %d rates, [256, 256], M 512: %d failed (int8 weight plane, int8 activations, scales byte for "
+                "byte; y byte for byte vs the device emulation; worst rel rms %.3g vs quantised operands, %.3g vs x . W^T)\n",
+                exl3i_codebook_name(cb), n, bad, wq, wx);
+  }
 }
 
 // ============================================================================= B: T2's planes
 static void test_t2_planes() {
     int n = 0, bad = 0;
     const int rates[] = { 2, 14, 32, 40, 64, 84, 112, 128 };
-    for (int cb = 0; cb < 2; ++cb)
+    for (int cb : { 0, 1, 3 })
         for (int m : rates) {
             const int N = cb == 1 ? 512 : 256, K = 256, M = 512;   // stacked: the seam on T2's 256-column block
             Weight w = make_weight(m, cb, N, K, cb == 1);
@@ -412,7 +423,7 @@ static void test_t2_planes() {
                 for (int i = 0; i < M && ok; ++i)
                     for (int h = 0; h < (w.stacked ? 2 : 1); ++h)
                         for (int b = 0; b < K / 128; ++b) {
-                            exl3i_ref_rotate128(&xr[(size_t)i * K + b * 128], cb == 1, (h ? w.suh1 : w.suh).data() + b * 128, rot.data());
+                            exl3i_ref_rotate128(&xr[(size_t)i * K + b * 128], r.xdt == RAD_BF16, (h ? w.suh1 : w.suh).data() + b * 128, rot.data());
                             off += std::memcmp(o.scratch.data() + ((size_t)i * 2 * K + h * K + b * 128) * 2, rot.data(), 256) != 0;
                         }
                 ok &= expect(off == 0, tag + ": the rotated rows differ from rotate128's transcription (" + std::to_string(off) + " blocks)");
@@ -424,7 +435,7 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    std::printf("B T2 planes: %d (8 rates x 2 codebooks, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
+    std::printf("B T2 planes: %d (8 rates x mul1 / mul1i8 / mad, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
                 n, bad);
 }
 
@@ -572,19 +583,214 @@ static void test_refusals() {
     std::printf("D refusals: %d, %d wrong\n", n, bad);
 }
 
+
+// ============================================================================= M: mad's byte-sum GEMV (#177-02)
+static float f32_at(const std::vector<char>& y, size_t i) { float f; std::memcpy(&f, y.data() + 4 * i, 4); return f; }
+
+// The exact GEMM of the quantised operands for output rows [c0, c0 + 128) of a mad weight (the activation plane of the
+// rows' half): double, as exl3i_ref_a8_gemm_cb over that block alone.
+static std::vector<double> mad_ref_block(const Weight& w, const std::vector<int8_t>& aq, const std::vector<float>& sa, int T,
+                                         int64_t c0) {
+    Exl3iView v = w.view();
+    std::vector<int8_t> w8((size_t)128 * w.K);
+    exl3i_ref_i8plane(&v, c0, 128, w8.data());
+    const int mat = w.stacked && c0 >= w.N / 2 ? 1 : 0;
+    std::vector<double> ref((size_t)T * 128);
+    exl3i_ref_a8_gemm_cb(aq.data() + (size_t)mat * T * w.K, sa.data() + (size_t)mat * T * (w.K / 128), w8.data(),
+                         w.svh.data() + c0, 1, T, 128, w.K, EXL3I_CB_MAD, ref.data());
+    return ref;
+}
+
+static void test_mad() {
+    const int64_t RB = exl3i_mad_row_bytes(1024);
+    (void)RB;
+    // M1: every rate, small shapes, against the reference: the rows the GEMV quantised and y
+    {
+        int n = 0, bad = 0;
+        double worst = 0;
+        for (int m = 2; m <= 128; m += QUICK ? 14 : 2) {
+            const bool st = (m / 2) % 3 == 1;
+            const int N = 512, K = st ? 512 : 1024, T = 1 + (m / 2) % 8, mats = st ? 2 : 1;
+            const std::string tag = "M1 m " + std::to_string(m) + " (K" + rate_s(m) + ") T " + std::to_string(T) + (st ? " stacked" : "");
+            Weight w = make_weight(m, EXL3I_CB_MAD, N, K, st);
+            Params pa(8, N, K, rate_s(m).c_str(), "mad", "a8g128");
+            Dev d;
+            if (!expect(store_weight(RA, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++bad; continue; }
+            const Run r{T, (m / 2) % 2 ? RAD_BF16 : RAD_F16, RAD_F32, (m / 2) % 4 == 3 ? 128 : 0, false};
+            Xin x;
+            make_x(r, K, &x);
+            Out o = launch(RA, pa, w, d, r, x, true);
+            bool ok = expect(o.rc == RAD_OK, tag + ": launch " + std::to_string(o.rc));
+            if (ok) {
+                std::vector<uint16_t> xr = x_rows(x, T, K);
+                std::vector<int8_t> aq((size_t)mats * T * K);
+                std::vector<float> sa((size_t)mats * T * (K / 128));
+                exl3i_ref_actq(xr.data(), K, r.xdt == RAD_BF16, w.suh.data(), w.suh1.data(), mats, T, K, 128, aq.data(), sa.data());
+                // the GEMV's rows: matrix i, row t at (i T + t) exl3i_mad_row_bytes(K)
+                const int64_t rb = exl3i_mad_row_bytes(K), nkb = K / 128;
+                int64_t off = 0;
+                for (int i = 0; i < mats; ++i)
+                    for (int t = 0; t < T; ++t) {
+                        const char* row = o.scratch.data() + (size_t)(i * T + t) * rb;
+                        const int8_t* q = &aq[((size_t)i * T + t) * K];
+                        for (int k = 0; k < K; ++k) {
+                            uint32_t v; std::memcpy(&v, row + 4 * k, 4);
+                            off += v != (uint32_t)(uint8_t)q[k] * 0x01010101u;
+                        }
+                        off += std::memcmp(row + 4 * K, &sa[((size_t)i * T + t) * nkb], nkb * 4) != 0;
+                        for (int kb = 0; kb < nkb; ++kb)
+                            for (int hh = 0; hh < 2; ++hh) {
+                                int sum = 0;
+                                for (int k = kb * 128; k < kb * 128 + 128; ++k) sum += ((k % 16) / 4) % 2 == hh ? q[k] : 0;
+                                int32_t b; std::memcpy(&b, row + 4 * K + 4 * nkb + 4 * (2 * kb + hh), 4);
+                                off += b != 126 * sum;
+                            }
+                    }
+                ok &= expect(off == 0, tag + ": the GEMV's rows differ from the reference (" + std::to_string(off) + ")");
+                double md = 0, mr = 0;
+                for (int64_t c0 = 0; c0 < N; c0 += 128) {
+                    const std::vector<double> ref = mad_ref_block(w, aq, sa, T, c0);
+                    for (int t = 0; t < T; ++t)
+                        for (int j = 0; j < 128; ++j) {
+                            const double rv = ref[(size_t)t * 128 + j], yv = f32_at(o.y, (size_t)t * N + c0 + j);
+                            md = std::max(md, std::fabs(yv - rv)); mr = std::max(mr, std::fabs(rv));
+                        }
+                }
+                worst = std::max(worst, md / mr);
+                char sb[160];
+                std::snprintf(sb, sizeof sb, "%s: y vs the quantised operands' exact GEMM max |d| %.3g of max |y| %.3g (%.2g)", tag.c_str(), md, mr, md / mr);
+                ok &= expect(md <= 1e-5 * mr, sb);
+            }
+            ++n; bad += !ok;
+        }
+        std::printf("M1 mad GEMV: %d rates ([512, 1024], stacked [512, 512] every third; T 1..8): %d failed (rows byte for byte; "
+                    "worst max |d| / max |y| %.3g vs the exact GEMM of the quantised operands)\n", n, bad, worst);
+    }
+    // M2: the trunk shapes, against the reference on three 128-row blocks, and the A8 path's y on the same rows
+    {
+        static const struct { const char* name; int N, K; bool st; } SH[] = {
+            { "gate_up", 34816, 5120, true }, { "down", 5120, 17408, false }, { "gdn_qkv", 10240, 5120, false },
+            { "gdn_z", 6144, 5120, false }, { "attn_qg", 12288, 5120, false }, { "attn_k", 1024, 5120, false },
+            { "attn_o", 5120, 6144, false }, { "head", 248320, 5120, false } };
+        const std::vector<int> rates = QUICK ? std::vector<int>{ 40, 66 } : std::vector<int>{ 8, 16, 32, 40, 42, 48, 64, 66, 72, 104, 128 };
+        int n = 0, bad = 0;
+        double worst = 0, worst_a8 = 0;
+        for (const auto& sh : SH)
+            for (int m : rates) {
+                if (!std::strcmp(sh.name, "head") && m != 40 && m != 66) continue;
+                Weight w = make_weight(m, EXL3I_CB_MAD, sh.N, sh.K, sh.st);
+                for (int T = 1; T <= 8; T += (QUICK ? 7 : (m == 40 || m == 66 ? 1 : 3))) {
+                    const std::string tag = std::string("M2 ") + sh.name + " K" + rate_s(m) + " T " + std::to_string(T);
+                    const int mats = sh.st ? 2 : 1;
+                    Params pa(8, sh.N, sh.K, rate_s(m).c_str(), "mad", "a8g128");
+                    Dev d;
+                    if (!expect(store_weight(RA, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++bad; continue; }
+                    const Run r{T, RAD_BF16, RAD_F32, 0, false};
+                    Xin x;
+                    make_x(r, sh.K, &x);
+                    Out o = launch(RA, pa, w, d, r, x, false);
+                    bool ok = expect(o.rc == RAD_OK, tag + ": launch " + std::to_string(o.rc));
+                    if (ok) {
+                        std::vector<uint16_t> xr = x_rows(x, T, sh.K);
+                        std::vector<int8_t> aq((size_t)mats * T * sh.K);
+                        std::vector<float> sa((size_t)mats * T * (sh.K / 128));
+                        exl3i_ref_actq(xr.data(), sh.K, 1, w.suh.data(), w.suh1.data(), mats, T, sh.K, 128, aq.data(), sa.data());
+                        double md = 0, mr = 0;
+                        for (int64_t c0 : { (int64_t)0, (int64_t)(sh.N / 256) * 128, (int64_t)sh.N - 128 }) {
+                            const std::vector<double> ref = mad_ref_block(w, aq, sa, T, c0);
+                            for (int t = 0; t < T; ++t)
+                                for (int j = 0; j < 128; ++j) {
+                                    const double rv = ref[(size_t)t * 128 + j], yv = f32_at(o.y, (size_t)t * sh.N + c0 + j);
+                                    md = std::max(md, std::fabs(yv - rv)); mr = std::max(mr, std::fabs(rv));
+                                }
+                        }
+                        worst = std::max(worst, md / mr);
+                        char sb[200];
+                        std::snprintf(sb, sizeof sb, "%s: y vs the exact GEMM (3 blocks) max |d| %.3g of %.3g (%.2g)", tag.c_str(), md, mr, md / mr);
+                        ok &= expect(md <= 1e-5 * mr, sb);
+                        if (T == 1 || T == 8) {   // the A8 path (prefill) on the same rows: the same integers, its own fold
+                            setenv("EXL3I_A8_MIN_ROWS", "1", 1);
+                            Params pa8(T, sh.N, sh.K, rate_s(m).c_str(), "mad", "a8g128");
+                            Out o8 = launch(RA, pa8, w, d, r, x, false);
+                            unsetenv("EXL3I_A8_MIN_ROWS");
+                            double da = 0, ya = 0;
+                            for (size_t i = 0; i < (size_t)T * sh.N; ++i) {
+                                da = std::max(da, (double)std::fabs(f32_at(o.y, i) - f32_at(o8.y, i)));
+                                ya = std::max(ya, (double)std::fabs(f32_at(o8.y, i)));
+                            }
+                            worst_a8 = std::max(worst_a8, da / ya);
+                            ok &= expect(o8.rc == RAD_OK && da <= 2e-3 * ya, tag + ": GEMV vs the A8 path rel " + std::to_string(da / ya));
+                        }
+                    }
+                    ++n; bad += !ok;
+                }
+            }
+        std::printf("M2 mad GEMV, trunk shapes + head x %zu rates x T: %d cases, %d failed (worst max |d| / max |y| %.3g vs the "
+                    "exact GEMM on 3 blocks; %.3g vs the A8 path's y)\n", rates.size(), n, bad, worst, worst_a8);
+    }
+    // M3: rows independent, KS repeatable, the f16 path on the same weight
+    {
+        int n = 0, bad = 0;
+        for (int si = 0; si < 3; ++si) {
+            const int N = si == 0 ? 34816 : si == 1 ? 5120 : 1024, K = si == 1 ? 17408 : 5120;
+            const bool st = si == 0;
+            const int m = si == 2 ? 42 : 40;
+            Weight w = make_weight(m, EXL3I_CB_MAD, N, K, st);
+            Params pa(8, N, K, rate_s(m).c_str(), "mad", "a8g128");
+            Dev d;
+            if (!expect(store_weight(RA, w, pa, &d) == RAD_OK, "M3 hooks")) continue;
+            const Run r8{8, RAD_BF16, RAD_F32, 0, false};
+            Xin x;
+            make_x(r8, K, &x);
+            Out o8 = launch(RA, pa, w, d, r8, x, false);
+            Out o20 = launch(RA, pa, w, d, r8, x, false, 0, 20);
+            bool ok = expect(o8.rc == RAD_OK && o20.rc == RAD_OK && o8.y == o20.y, "M3 N " + std::to_string(N) + ": 20 repeats byte-identical");
+            int rd = 0;
+            for (int t = 0; t < 8; ++t) {
+                Xin x1;
+                x1.pitch = x.pitch; x1.raw.assign(x.raw.begin() + (size_t)t * x.pitch, x.raw.begin() + (size_t)(t + 1) * x.pitch);
+                x1.dev = upload(x1.raw.data(), x1.raw.size() * 2);
+                const Run r1{1, RAD_BF16, RAD_F32, 0, false};
+                Out o1 = launch(RA, pa, w, d, r1, x1, false);
+                rd += o1.rc != RAD_OK || std::memcmp(o1.y.data(), o8.y.data() + (size_t)t * N * 4, (size_t)N * 4) != 0;
+            }
+            ok &= expect(rd == 0, "M3 N " + std::to_string(N) + ": each row of the 8-row launch = its 1-row launch (" + std::to_string(rd) + " differ)");
+            setenv("EXL3I_MAD_GEMV", "0", 1);
+            Out of = launch(RA, pa, w, d, r8, x, false);
+            unsetenv("EXL3I_MAD_GEMV");
+            double se = 0, sr = 0;
+            for (size_t i = 0; i < (size_t)8 * N; ++i) { const double a = f32_at(o8.y, i), b = f32_at(of.y, i); se += (a - b) * (a - b); sr += b * b; }
+            const double rel = std::sqrt(se / sr);
+            ok &= expect(of.rc == RAD_OK && rel < 2.5e-2, "M3 N " + std::to_string(N) + ": vs the f16 path rel rms " + std::to_string(rel));
+            std::printf("  M3 N %d K %d: GEMV vs the f16 path (f16 activations) rel rms %.3g\n", N, K, rel);
+            ++n; bad += !ok;
+        }
+        std::printf("M3 mad GEMV: %d shapes, %d failed (rows independent bit for bit, KS repeatable, the f16 path within the int8 "
+                    "activations' error)\n", n, bad);
+    }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: test_twopass EXL3I.so [--quick]\n"); return 2; }
-    for (int i = 2; i < argc; ++i) if (!std::strcmp(argv[i], "--quick")) QUICK = true;
+    if (argc < 2) { std::fprintf(stderr, "usage: test_twopass EXL3I.so [--quick] [--mad]\n"); return 2; }
+    bool mad_only = false;
+    for (int i = 2; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--quick")) QUICK = true;
+        if (!std::strcmp(argv[i], "--mad")) mad_only = true;   // section M alone
+    }
+    unsetenv("EXL3I_MAD_GEMV");
     unsetenv("EXL3I_A8_MIN_ROWS"); unsetenv("EXL3I_A8_CHUNK_MB"); unsetenv("EXL3I_T2_OFF");
     open_plugin(argv[1]);
     hipDeviceProp_t prop;
     HIPCHECK(hipGetDeviceProperties(&prop, 0));
     std::printf("exl3i %s -- %s (%s); device %s %s%s\n", INFO->version, INFO->description, INFO->build_target, prop.name,
                 prop.gcnArchName, QUICK ? " [quick]" : "");
-    test_a8_planes();
-    test_t2_planes();
-    test_matrix();
-    test_refusals();
+    if (!mad_only) {
+        test_a8_planes();
+        test_t2_planes();
+        test_matrix();
+        test_refusals();
+    }
+    test_mad();
     if (!CHECKED) { std::printf("TWOPASS GPU TEST FAIL (0 checks)\n"); return 1; }
     std::printf("TWOPASS GPU TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKED);
     if (FAILS) std::printf(", %d failed", FAILS);

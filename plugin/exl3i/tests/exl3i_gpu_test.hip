@@ -2,9 +2,10 @@
 // scratch hook, launch) against the C oracle (common/exl3i_decode.c), plus the decode policies alone. Usage:
 //   exl3i_gpu_test EXL3I.so [EXL3_R4D.so]
 // Sections (each prints its own line; the last line is PASS or FAIL with the count):
-//   A  decode: every rate m = 2..128 (even) x the three codebooks, the policy the launcher picks (RateInt / RateFrac),
-//      every lane's fragment of 128 random tiles, bit for bit against exl3i_decode_tile
-//   B  GEMM at every rate x codebook (mul1, mul1i8, mul1i4), [256, 256], M = 1 (the decode band) and M = 17 (MT tiles):
+//   A  decode: every rate m = 2..128 (even) x the four codebooks, the policy the launcher picks (RateInt / RateFrac),
+//      every lane's fragment of 128 random tiles, bit for bit against exl3i_decode_tile; mad's madh (the byte-sum GEMV's
+//      hashes) too: bytesum - 126 = the oracle value's grid index at every position
+//   B  GEMM at every rate x codebook (mul1, mul1i8, mul1i4, mad), [256, 256], M = 1 (the decode band) and M = 17 (MT tiles):
 //      y against x . W^T
 //      in double (W the oracle's decode); row 0 of the M = 1 run (the decode form: DOT, and DQ on mul1i8) within 1/1024
 //      of max |y| of the M = 17 run's (MT 4)
@@ -66,21 +67,39 @@ __global__ void k_dec(const unsigned* words, int m, unsigned short* out) {
     for (int e = 0; e < 8; e++) out[(size_t)tile * 256 + base + 8 * ((e >> 1) & 1) + (e & 1) + 2 * (e >> 2)] = u.h[e];
 }
 
-template <int CB>
+// mad: madh's eight hashes, each as bytesum - 126 (the GEMV's q), at the same positions
+template <class R>
+__global__ void k_madh(const unsigned* words, int m, unsigned short* out) {
+    const int lane = threadIdx.x, tile = blockIdx.x;
+    const R P(lane, m);
+    const unsigned* tw = words + (size_t)tile * R::words(m);
+    unsigned w[2][R::NW], hh[8];
+    for (int r = 0; r < 2; r++)
+        for (int x = 0; x < R::NW; x++) w[r][x] = tw[P.woff[r][x]];
+    P.madh(w, hh);
+    const int n = lane & 15, h = lane >> 4, base = 32 * (n & 7) + 4 * (n >> 3) + 16 * h;
+    for (int e = 0; e < 8; e++)
+        out[(size_t)tile * 256 + base + 8 * ((e >> 1) & 1) + (e & 1) + 2 * (e >> 2)] =
+            (unsigned short)(__builtin_amdgcn_sudot4(false, (int)hh[e], false, 0x01010101, 0, false) - 126);
+}
+
+template <class R> struct k_dec_t { static const void* f() { return (const void*)k_dec<R>; } };
+template <class R> struct k_madh_t { static const void* f() { return (const void*)k_madh<R>; } };
+template <int CB, template <class> class KF>
 static const void* dec_fn(int m) {   // the launcher's choice (exl3i_nt.hip.h exl3i_launch_cb)
     if (m % 16 == 0) switch (m / 16) {
-        case 1: return (const void*)k_dec<RateInt<1, CB>>;
-        case 2: return (const void*)k_dec<RateInt<2, CB>>;
-        case 3: return (const void*)k_dec<RateInt<3, CB>>;
-        case 4: return (const void*)k_dec<RateInt<4, CB>>;
-        case 5: return (const void*)k_dec<RateInt<5, CB>>;
-        case 6: return (const void*)k_dec<RateInt<6, CB>>;
-        case 7: return (const void*)k_dec<RateInt<7, CB>>;
-        default: return (const void*)k_dec<RateInt<8, CB>>;
+        case 1: return KF<RateInt<1, CB>>::f();
+        case 2: return KF<RateInt<2, CB>>::f();
+        case 3: return KF<RateInt<3, CB>>::f();
+        case 4: return KF<RateInt<4, CB>>::f();
+        case 5: return KF<RateInt<5, CB>>::f();
+        case 6: return KF<RateInt<6, CB>>::f();
+        case 7: return KF<RateInt<7, CB>>::f();
+        default: return KF<RateInt<8, CB>>::f();
     }
-    if (m < 16) return (const void*)k_dec<RateFrac<CB, 1>>;
-    if (m < 80) return (const void*)k_dec<RateFrac<CB, 0>>;
-    return (const void*)k_dec<RateFrac<CB, 2>>;
+    if (m < 16) return KF<RateFrac<CB, 1>>::f();
+    if (m < 80) return KF<RateFrac<CB, 0>>::f();
+    return KF<RateFrac<CB, 2>>::f();
 }
 
 static void test_decode() {
@@ -88,29 +107,32 @@ static void test_decode() {
     unsigned* dw; unsigned short* dout;
     HIPCHECK(hipMalloc(&dw, (size_t)T * 64 * 4));
     HIPCHECK(hipMalloc(&dout, (size_t)T * 256 * 2));
-    long bad = 0, n = 0;
-    for (int cb = 0; cb < 3; ++cb)
+    long bad = 0, n = 0, badq = 0;
+    for (int cb = 0; cb < 5; ++cb)   // 4: mad's madh
         for (int m = 2; m <= 128; m += 2) {
             const int W = m / 2;
             std::vector<uint32_t> h((size_t)T * W);
             for (auto& x : h) x = rnd() ^ (rnd() << 16);
             HIPCHECK(hipMemcpy(dw, h.data(), h.size() * 4, hipMemcpyHostToDevice));
             void* args[] = { &dw, (void*)&m, &dout };
-            const void* fn = cb == 2 ? dec_fn<2>(m) : cb ? dec_fn<1>(m) : dec_fn<0>(m);
+            const void* fn = cb == 4 ? dec_fn<3, k_madh_t>(m) : cb == 3 ? dec_fn<3, k_dec_t>(m) : cb == 2 ? dec_fn<2, k_dec_t>(m)
+                           : cb ? dec_fn<1, k_dec_t>(m) : dec_fn<0, k_dec_t>(m);
             HIPCHECK(hipLaunchKernel(fn, dim3(T), dim3(32), args, 0, 0));
             std::vector<uint16_t> o((size_t)T * 256);
             HIPCHECK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
             long b = 0;
             for (int t = 0; t < T; ++t) {
                 uint16_t va[256];
-                exl3i_decode_tile(&h[(size_t)t * W], m, cb, va, nullptr);
-                for (int p = 0; p < 256; ++p) b += o[(size_t)t * 256 + p] != va[p];
+                exl3i_decode_tile(&h[(size_t)t * W], m, cb == 4 ? 3 : cb, va, nullptr);
+                for (int p = 0; p < 256; ++p)
+                    b += cb == 4 ? (int)(int16_t)o[(size_t)t * 256 + p] != exl3i_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
             }
             if (b) { char s[96]; std::snprintf(s, sizeof s, "A decode m %d cb %d: %ld values differ", m, cb, b); fail(s); }
-            bad += b; n += (long)T * 256;
+            (cb == 4 ? badq : bad) += b; n += cb == 4 ? 0 : (long)T * 256;
         }
     dfree(dw); dfree(dout);
-    std::printf("A decode: %ld values over 64 rates x 3 codebooks, %ld differ\n", n, bad);
+    std::printf("A decode: %ld values over 64 rates x 4 codebooks, %ld differ; mad's madh: %ld of %ld grid indices differ\n", n, bad,
+                badq, 64L * T * 256);
 }
 
 // ============================================================================= the row through its ABI
@@ -359,7 +381,7 @@ static bool gemm_case(int m, int cb, int N, int K, bool stacked, const Run& r, s
 static void test_rates() {
     int n = 0, bad = 0;
     double worst = 0, dq_worst = 0;
-    for (int cb = 0; cb < 3; ++cb)
+    for (int cb = 0; cb < 4; ++cb)
         for (int m = 2; m <= 128; m += 2) {
             const uint64_t seed = RNG;
             std::vector<char> y1, y17;
@@ -384,7 +406,7 @@ static void test_rates() {
             n += 2; bad += !a + !b + !same;
             worst = std::max(worst, std::max(r1, r17));
         }
-    std::printf("B every rate: %d GEMMs (64 rates x 3 codebooks x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes "
+    std::printf("B every rate: %d GEMMs (64 rates x 4 codebooks x M 1, 17), %d failed, worst rel rms err %.3g; MT 1 = MT 4 row bytes "
                 "(else within %.3g of max |y|: the decode form's DOT / DQ)\n", n, bad, worst, dq_worst);
 }
 
@@ -417,7 +439,7 @@ static void test_shapes() {
 static void test_t2() {
     int n = 0, bad = 0;
     for (int m : { 8, 36, 40, 64, 100, 128 })
-        for (int cb = 0; cb < 3; ++cb) {
+        for (int cb = 0; cb < 4; ++cb) {
             const uint64_t seed = RNG;
             std::vector<char> ya, yb;
             unsetenv("EXL3I_T2_OFF");

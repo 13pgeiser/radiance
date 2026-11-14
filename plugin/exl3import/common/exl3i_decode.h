@@ -15,7 +15,10 @@
  * fp16(q * 4 K_INV) (exllamav3 fork codebook.cuh mul1_i8_round: what V3's quantizer searched with); mul1i4, the int4
  * grid (fork patch 0006, EXL3_MUL1_I4: the i4 ladder, the codebook A4 runs on): q = clamp(rint(f32(v) * INV4 - 0.5),
  * -8, 7), value fp16(f32(q + 0.5) * ST4), ST4 = f32(2.6f / 7.5f), INV4 = f32(7.5f / 2.6f) -- 16 half-integer levels;
- * q is the same whether v * INV4 - 0.5 is one FMA or two roundings (checked for every state).
+ * q is the same whether v * INV4 - 0.5 is one FMA or two roundings (checked for every state); mad (#177, version 3:
+ * IQR's computed code, the codebook V3 serves since 2026-11-13), q = bytesum(((state * MAD_A + MAD_B) mod 2^32) &
+ * 0x3F3F3F3F) - 126 in [-126, 126], value fp16(q 4 K_INV) -- mul1i8's grid and step, another q a state (what ourq.py
+ * --codebook hash writes: rad-exl3-mix v3/e3/hash177/exl3hashm, A 0xD0474B, B 0x2545F491, no output map).
  *
  * The weight is W = diag(suh) . Hb . W_hat . Hb . diag(svh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
  * cols = k] view. Build with -ffp-contract=off. Reentrant. */
@@ -29,13 +32,17 @@
 extern "C" {
 #endif
 
-#define EXL3I_DECODE_API_VERSION 2   /* 2: codebook mul1i4 */
+#define EXL3I_DECODE_API_VERSION 3   /* 2: codebook mul1i4; 3: codebook mad */
 
-enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1, EXL3I_CB_MUL1I4 = 2 };
+enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1, EXL3I_CB_MUL1I4 = 2, EXL3I_CB_MAD = 3 };
+/* mad's constants: the hash's multiplier (< 2^24) and addend */
+#define EXL3I_MAD_A 0xD0474Bu
+#define EXL3I_MAD_B 0x2545F491u
 enum { EXL3I_M_MIN = 2, EXL3I_M_MAX = 128 };   /* rates 1/8 .. 8 */
 
 static inline const char* exl3i_codebook_name(int cb) {
-    return cb == EXL3I_CB_MUL1 ? "mul1" : cb == EXL3I_CB_MUL1I8 ? "mul1i8" : cb == EXL3I_CB_MUL1I4 ? "mul1i4" : 0;
+    return cb == EXL3I_CB_MUL1 ? "mul1" : cb == EXL3I_CB_MUL1I8 ? "mul1i8" : cb == EXL3I_CB_MUL1I4 ? "mul1i4"
+         : cb == EXL3I_CB_MAD ? "mad" : 0;
 }
 static inline int exl3i_codebook_from_name(const char* s) {
     if (!s) return -1;
@@ -44,6 +51,7 @@ static inline int exl3i_codebook_from_name(const char* s) {
         if (s[4] == 'i' && s[5] == '8' && !s[6]) return EXL3I_CB_MUL1I8;
         if (s[4] == 'i' && s[5] == '4' && !s[6]) return EXL3I_CB_MUL1I4;
     }
+    if (s[0] == 'm' && s[1] == 'a' && s[2] == 'd' && !s[3]) return EXL3I_CB_MAD;
     return -1;
 }
 /* A rate this format has: m even, 2 <= m <= 128 (at m = 128 no extra bits, K8). */
@@ -74,6 +82,10 @@ int exl3i_mask(int n);
 
 /* A 16-bit state's value in codebook cb, as fp16 bits. */
 uint16_t exl3i_codebook_value(uint32_t state, int cb);
+/* mad: S, the byte sum of a state's masked hash (q = S - 126); the int8 grid index q of a state's value in an int8-grid
+ * codebook (mul1i8, mad: value fp16(q 4 K_INV)), what the integer kernels multiply; 0 for the others. */
+uint32_t exl3i_mad_sum(uint32_t state);
+int exl3i_codebook_q(uint32_t state, int cb);
 
 /* mul1i4's grid step and its inverse (f32, as the quantizer's constants fold). */
 #define EXL3I_I4_ST (2.6f / 7.5f)

@@ -227,9 +227,9 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (the decode form, mul1i8, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step once
-  // after the K loop (exl3i_fin16q).
-  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && R::CBV == EXL3I_DEV_CB_MUL1I8 && !EXL3I_ABLATE_DECODE &&
+  // DQ (the decode form, mul1i8 / mad, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step
+  // once after the K loop (exl3i_fin16q).
+  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && EXL3I_DEV_CB_I8GRID(R::CBV) && !EXL3I_ABLATE_DECODE &&
                       !EXL3I_BENCH_IQRH;
 
   // The K loop: the down's adopted PF-stage buffer form (V1b; the three-word form is K = 4's, every other K

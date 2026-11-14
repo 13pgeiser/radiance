@@ -482,8 +482,9 @@ int decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* pla
  * The rate comes from the trellis' last dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree;
  * rate= checks it when given). The codebook cannot be read off the trellis -- the int8-rounded one and the int4 grid
  * leave the same mul1 marker -- so codebook= is required, and checked against the level's stamp.json (ourq's settings:
- * codebook i8 = mul1i8, i4 = mul1i4, mul1 = mul1; any other, e.g. i8c, has no exl3i codebook and is refused) when the
- * directory has one. Same weight names as `exl3`. */
+ * codebook i8 = mul1i8, i4 = mul1i4, mul1 = mul1, hash = mad (#177: ourq / rxq --codebook hash, exl3hashm's default A
+ * and B with no output map; ourq's args.hash tag, when there, must say so); any other, e.g. i8c, has no exl3i codebook
+ * and is refused) when the directory has one. Same weight names as `exl3`. */
 
 struct OptsI {
     std::string src;
@@ -498,7 +499,7 @@ const RadQuantOption kOptionsI[] = {
      "the level directory the planes are imported from: ourq.py's output (or any exllamav3 layout): config.json, "
      "model.safetensors.index.json and safetensors shards"},
     {"codebook", RAD_P_STR, nullptr,
-     "mul1 | mul1i8 | mul1i4 (required: the trellis does not say which; checked against src/stamp.json when present)"},
+     "mul1 | mul1i8 | mul1i4 | mad (required: the trellis does not say which; checked against src/stamp.json when present)"},
     {"rate", RAD_P_STR, nullptr, "K as text (2.25, 0.5, 4): every imported trellis must be at this rate"},
     {"rows", RAD_P_STR, nullptr,
      "natural (default) | r16: the rows were quantized in R16 order (ourq --head-perm R16.npy, the head; checked against "
@@ -511,7 +512,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         if (!std::strcmp(k, "src") && o[i].kind == RAD_P_STR && o[i].sval) out->src = o[i].sval;
         else if (!std::strcmp(k, "codebook") && o[i].kind == RAD_P_STR && o[i].sval) {
             out->cb = exl3i_codebook_from_name(o[i].sval);
-            if (out->cb < 0) { *why = std::string("codebook=") + o[i].sval + " is not mul1, mul1i8 or mul1i4"; return false; }
+            if (out->cb < 0) { *why = std::string("codebook=") + o[i].sval + " is not mul1, mul1i8, mul1i4 or mad"; return false; }
         } else if (!std::strcmp(k, "rate") && o[i].kind == RAD_P_STR && o[i].sval) {
             out->m = exl3i_rate_parse(o[i].sval);
             if (out->m < 0) { *why = std::string("rate=") + o[i].sval + " is not a rate (1/8 steps, 0.125 .. 8)"; return false; }
@@ -525,7 +526,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         }
     }
     if (out->src.empty()) { *why = "src=DIR (the level) is required"; return false; }
-    if (out->cb < 0) { *why = "codebook= is required (mul1, mul1i8 or mul1i4: the trellis does not say)"; return false; }
+    if (out->cb < 0) { *why = "codebook= is required (mul1, mul1i8, mul1i4 or mad: the trellis does not say)"; return false; }
     return true;
 }
 
@@ -542,7 +543,18 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
     const exl3::Json* args = j.arr.back().get("args");
     const exl3::Json* c = args ? args->get("codebook") : nullptr;
     const std::string have = c && c->kind == exl3::Json::Str ? c->str : "mul1";   /* ourq's default */
-    const int hc = have == "i8" ? EXL3I_CB_MUL1I8 : have == "i4" ? EXL3I_CB_MUL1I4 : have == "mul1" ? EXL3I_CB_MUL1 : -1;
+    const int hc = have == "i8" ? EXL3I_CB_MUL1I8 : have == "i4" ? EXL3I_CB_MUL1I4 : have == "mul1" ? EXL3I_CB_MUL1
+                 : have == "hash" ? EXL3I_CB_MAD : -1;
+    if (hc == EXL3I_CB_MAD) {   /* ourq records its hash variant (A-B[-map]); only exl3i's mad constants, no map, is mad */
+        char want[32];
+        std::snprintf(want, sizeof want, "%06x-%08x", (unsigned)EXL3I_MAD_A, (unsigned)EXL3I_MAD_B);
+        const exl3::Json* t = args ? args->get("hash") : nullptr;
+        if (t && (t->kind != exl3::Json::Str || t->str != want)) {
+            *why = dir + " was quantized with the hash variant " + (t->kind == exl3::Json::Str ? t->str : std::string("?")) +
+                   " (stamp.json); codebook=mad is " + want;
+            return false;
+        }
+    }
     if (hc != cb) {
         *why = dir + " was quantized with codebook " + have + " (stamp.json); the recipe says codebook=" +
                exl3i_codebook_name(cb);
