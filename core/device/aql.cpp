@@ -447,17 +447,24 @@ bool init_devices() {
 
 /* ------------------------------------------------------------------ code object loading */
 
-const KernelMeta* module_meta(Module* m, const std::vector<std::string>& isas,
-                              const ModuleImage** img, const std::string& sym, std::string* why) {
+/* The module's code object for a card with targets `isas`, parsed once; im.co is null (reason in
+ * im.err) when the bundle has nothing the card runs. Under m->mu. */
+ModuleImage& module_image(Module* m, const std::vector<std::string>& isas) {
     /* Keyed by the card's preferred target with its modes, which is what decides the choice. */
     ModuleImage& im = m->image[isas.front()];
     if (!im.parsed) {
         im.parsed = true;
-        if (!bundle_code_object(m->bundle, isas, &im.co, &im.size, &im.err)) return nullptr;
+        if (!bundle_code_object(m->bundle, isas, &im.co, &im.size, &im.err)) return im;
         std::vector<KernelMeta> ks;
-        if (!code_object_kernels(im.co, im.size, &ks, &im.err)) { im.co = nullptr; return nullptr; }
+        if (!code_object_kernels(im.co, im.size, &ks, &im.err)) { im.co = nullptr; return im; }
         for (KernelMeta& k : ks) im.meta.emplace(k.symbol, std::move(k));
     }
+    return im;
+}
+
+const KernelMeta* module_meta(Module* m, const std::vector<std::string>& isas,
+                              const ModuleImage** img, const std::string& sym, std::string* why) {
+    const ModuleImage& im = module_image(m, isas);
     *img = &im;
     if (!im.co) { *why = im.err; return nullptr; }
     auto it = im.meta.find(sym);
@@ -3989,6 +3996,60 @@ int a_code_runs(size_t from, size_t to, int device, char* why, int cap) {
     return 1;
 }
 
+/* What a code object takes on the card once loaded: its loadable segments (ELF64 PT_LOAD
+ * p_memsz, so zero-initialised data counts too), each rounded to 64 KiB, plus 64 KiB for what
+ * the loader adds per executable. 126 units measured 221.6 MiB loaded against 220.4 MiB of
+ * segments (2026-11-14), so the allowance is generous. 0 for an image that is not ELF64. */
+int64_t code_object_vram(const void* co, size_t size) {
+    const unsigned char* b = static_cast<const unsigned char*>(co);
+    if (!b || size < 64 || std::memcmp(b, "\x7f" "ELF", 4) != 0 || b[4] != 2) return 0;
+    uint64_t phoff = 0;
+    uint16_t phentsize = 0, phnum = 0;
+    std::memcpy(&phoff, b + 0x20, 8);
+    std::memcpy(&phentsize, b + 0x36, 2);
+    std::memcpy(&phnum, b + 0x38, 2);
+    const int64_t kRound = 64 << 10;
+    int64_t sum = kRound;
+    for (uint16_t i = 0; i < phnum; ++i) {
+        const uint64_t o = phoff + (uint64_t)i * phentsize;
+        if (phentsize < 56 || o + 56 > size) break;
+        uint32_t type = 0;
+        uint64_t memsz = 0;
+        std::memcpy(&type, b + o, 4);
+        std::memcpy(&memsz, b + o + 0x28, 8);
+        if (type == 1) sum += ((int64_t)memsz + kRound - 1) / kRound * kRound;
+    }
+    return sum;
+}
+
+/* DeviceBackend::code_unloaded. A module is loaded at its first kernel's first launch (resolve),
+ * which comes after the VRAM budget has spent the card down to --gpu-headroom-mib, so the budget
+ * keeps room for every module not loaded yet. A model whose prompts first reach a kernel unit late
+ * (a short chat prompt's prefill band, after a long-document start) otherwise fails that launch
+ * with "the code object did not load". A bundle with nothing this card runs is not counted: the
+ * plugin loader has left its device kernels out (a_code_runs). */
+int a_code_unloaded(int device, int64_t* bytes, int* n) {
+    *bytes = 0;
+    *n = 0;
+    if (device < 0 || (size_t)device >= G().dev.size()) return RAD_E_INVAL;
+    const Dev& d = G().dev[(size_t)device];
+    std::vector<Module*> mods;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        mods = r.order;
+    }
+    for (Module* m : mods) {
+        std::lock_guard<std::mutex> lk(m->mu);
+        if (m->loaded[device]) continue;
+        const ModuleImage& im = module_image(m, d.isas);
+        if (!im.co) continue;
+        *bytes += code_object_vram(im.co, im.size);
+        ++*n;
+    }
+    return RAD_OK;
+}
+
 DeviceBackend g_aql;
 
 }  // namespace
@@ -4079,6 +4140,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.tape_record = a_tape_record;
         g_aql.code_mark = a_code_mark;
         g_aql.code_runs = a_code_runs;
+        g_aql.code_unloaded = a_code_unloaded;
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.stream_gate = a_stream_gate;

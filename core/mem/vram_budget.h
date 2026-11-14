@@ -6,9 +6,12 @@
  *
  *   capacity             totalGlobalMem, fixed for the part.
  *   already held         capacity - free VRAM, measured once after every kernel plugin has
- *                        initialised and its code objects are resident: the driver context and
- *                        loaded code. The only observed term, printed on its own line so a
- *                        desktop on the card shows up there instead of shrinking a pool.
+ *                        initialised: the driver context and the code loaded so far. The only
+ *                        observed term, printed on its own line so a desktop on the card shows up
+ *                        there instead of shrinking a pool.
+ *   code objects         the kernel plugins' code objects not loaded yet, at their loadable size
+ *                        (DeviceBackend::code_unloaded): the loader brings each onto the card at
+ *                        its kernel's first launch, after this split, so it is kept free.
  *   --gpu-headroom-mib   what the operator leaves alone (default 96 MiB).
  *   arena                activation arena plus scratch, from arena_plan_bytes() on the buffer
  *                        plan, the same call that later allocates it.
@@ -66,6 +69,9 @@ struct VramFacts {
     /* The next-layer expert prefetch's ring and buffers (xprefetch.h), when enabled; its stream is
      * one of `n_queues`. */
     int64_t prefetch    = 0;
+    /* The kernel plugins' code objects not loaded on this card when `free` was read, at their
+     * loadable size (dev_code_unloaded): each comes onto the card at its first launch. */
+    int64_t code        = 0;
     int64_t kv_ceiling = 0;   /* KVManager::ceiling(max_ctx) for this rank's declared groups */
     int64_t kv_fixed   = 0;   /* KVManager::fixed_bytes(): the part of the ceiling that is state */
     /* weight_footprint() for this rank; under tensor parallelism already this card's share. */
@@ -104,6 +110,7 @@ struct VramBudget {
     int64_t drift = 0;                /* kDriverDrift: what already_held moves by after it is read */
     int64_t queues = 0;               /* n_queues * queue_bytes, from the rank that needs most */
     int64_t prefetch = 0;             /* the expert prefetch's ring and buffers */
+    int64_t code = 0;                 /* code objects loaded at their first launch: kept free */
     int     n_queues = 0;
     int64_t queue_bytes = 0;
     int64_t claimable = 0;            /* after the fixed terms above */

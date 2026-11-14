@@ -355,6 +355,13 @@ struct DeviceBackend {
 
     /* ---- see dev_stuck_ms. Null on a backend that cannot tell. */
     int64_t (*stuck_ms)(void);
+
+    /* ---- the VRAM the registered code objects not yet loaded on `device` will take, in `*bytes`
+     * (their loadable segments), and how many they are, in `*n`. A loader that brings a code object
+     * onto the card at its kernel's first launch does so after the VRAM budget has spent the card,
+     * so the budget keeps this much free for it (core/mem/vram_budget.h, VramFacts::code). Null on
+     * a backend that loads no device code or loads all of it with the plugin. */
+    int     (*code_unloaded)(int device, int64_t* bytes, int* n);
 };
 
 
@@ -383,6 +390,8 @@ int     dev_vram_used(int device, int64_t* out);
  * every plugin runs (1). */
 size_t  dev_code_mark();
 int     dev_code_runs(size_t from, size_t to, int device, std::string* why);
+/* The current backend's DeviceBackend::code_unloaded: RAD_OK with 0 without one. */
+int     dev_code_unloaded(int device, int64_t* bytes, int* n);
 
 /* The current backend's DeviceBackend::integrated. */
 bool    dev_integrated(int device);

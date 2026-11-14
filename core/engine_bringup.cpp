@@ -1836,6 +1836,14 @@ int Engine::plan() {
                 lazy += tier;
             }
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
+            /* The kernel plugins' code objects not on the card yet: the loader brings each one at
+             * its kernel's first launch, after this split, so the budget keeps their size free. A
+             * kernel unit first reached by a later prompt (a short chat prompt's prefill band after
+             * long documents) would otherwise load into whatever --gpu-headroom-mib has left. */
+            {
+                int n = 0;
+                dev_code_unloaded(r->device, &f.code, &n);
+            }
             facts.push_back(f);
         }
         /* The pinned host pool is the experts' other home, less the file tier's staging, which
@@ -4100,8 +4108,13 @@ int Engine::start() {
         if (rad_dev_props(r->device, &props) < 0 || props.vram_bytes <= 0) continue;
 
         /* Both the headroom and the later allocations are still free here: serve() allocates
-         * the step staging; the KV tiers' staging and a second lane are built on first use. */
-        const int64_t late = late_step_bytes_ + late_lazy_bytes_;
+         * the step staging; the KV tiers' staging and a second lane are built on first use, and
+         * the code objects not loaded yet at their kernels' first launch (read again: startup may
+         * have launched some since the split). */
+        int64_t code = 0;
+        int n_code = 0;
+        dev_code_unloaded(r->device, &code, &n_code);
+        const int64_t late = late_step_bytes_ + late_lazy_bytes_ + code;
         const int64_t want = headroom + late;
         const int64_t got  = props.vram_free;
         const int64_t room = got - late;

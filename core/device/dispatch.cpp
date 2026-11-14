@@ -534,6 +534,11 @@ int     dev_code_runs(size_t from, size_t to, int device, std::string* why) {
     if (why) *why = buf;
     return r;
 }
+int     dev_code_unloaded(int device, int64_t* bytes, int* n) {
+    *bytes = 0;
+    *n = 0;
+    return dev()->code_unloaded ? dev()->code_unloaded(device, bytes, n) : RAD_OK;
+}
 
 }  /* namespace rad */
 

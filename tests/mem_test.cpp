@@ -654,6 +654,45 @@ TEST(the_engine_s_queues_come_off_the_card_before_the_split) {
     CHECK(unclaimed < 114 * MiB);
 }
 
+TEST(code_objects_loaded_at_first_launch_are_kept_free) {
+    /* A kernel unit's code object comes onto the card at its first launch, after the split: the
+     * rank with the most not yet loaded sets what is kept free, and the pools never get it. */
+    auto cfg = [] {
+        Config c = small_config();
+        c.vram_weights_mib = 0;
+        c.vram_kv_mib      = 0;
+        c.gpu_headroom_mib = 96;
+        return c;
+    };
+    VramFacts f{};
+    f.capacity   = 32LL << 30;
+    f.free       = f.capacity - (512LL << 20);
+    f.arena      = 144LL << 20;
+    f.staging    = 98LL << 20;
+    f.statics    = 2LL << 30;
+    f.experts    = 200LL << 30;
+    f.kv_ceiling = 100LL << 30;
+    Config c0 = cfg();
+    VramBudget b0;
+    CHECK_OK(vram_budget_resolve(c0, { f }, &b0));
+    CHECK_EQ(b0.code, 0LL);
+
+    VramFacts g = f, h = f;
+    g.code = 150LL << 20;
+    h.code = 220LL << 20;
+    Config c = cfg();
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { g, h }, &b));
+    CHECK_EQ(b.code, 220LL << 20);
+    CHECK_EQ(b.claimable, b0.claimable - (220LL << 20));
+    CHECK(b.report.find("code objects") != std::string::npos);
+    const int64_t MiB = 1024 * 1024;
+    const int64_t unclaimed = f.capacity - (512LL << 20) - f.arena - f.staging - b.code
+                            - c.vram_weights_mib * MiB - c.vram_kv_mib * MiB;
+    CHECK(unclaimed >= 112 * MiB);
+    CHECK(unclaimed < 114 * MiB);
+}
+
 TEST(the_smallest_card_binds_and_a_short_one_refuses_by_name) {
     Config c = small_config();
     c.vram_weights_mib = 0;
