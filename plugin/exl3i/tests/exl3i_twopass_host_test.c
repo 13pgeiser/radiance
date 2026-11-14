@@ -1181,8 +1181,8 @@ static void test_aq(void) {
         void* sv[3] = { amalloc((size_t)K * 2), amalloc((size_t)K * 2), amalloc((size_t)K * 2) };
         void* out = amalloc((size_t)(T * rb));
         RadTensor t[EXL3I_AQ_N_OPD];
-        RadParam pq[6] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3), RAD_STR("pre", "none"),
-                           { "eps", RAD_P_F64, 0, 0, 0, 1e-6 }, { "wadd", RAD_P_F64, 0, 0, 0, 1.0 } };
+        RadParam pq[7] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3), RAD_STR("pre", "none"),
+                           { "eps", RAD_P_F64, 0, 0, 0, 1e-6 }, { "wadd", RAD_P_F64, 0, 0, 0, 1.0 }, RAD_INT("res", 1) };
         void* gain = amalloc((size_t)K * 4);
         void* hb = amalloc((size_t)(T * K * 2));
         void* gu = amalloc((size_t)(T * 2 * K * 2));
@@ -1235,6 +1235,19 @@ static void test_aq(void) {
         /* pre none with h: refused (nothing to store) */
         pq[3] = (RadParam)RAD_STR("pre", "none"); t[8].data = hb;
         bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
+        /* version 5, res = 1: pre rmsnorm with res and xo through (xo may be x, the residual stream in place; h may be
+         * res); without xo, or at another pre, refused */
+        pq[3] = (RadParam)RAD_STR("pre", "rmsnorm"); a.n_p = 7; t[6].data = 0;
+        t[9] = t[0]; t[9].data = hb; t[10] = t[0];
+        n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != hb || last_aq.xo != x || last_aq.h != hb ||
+               last_aq.res_pitch != K || last_aq.xo_pitch != K || last_aq.pre != EXL3I_AQ_PRE_RMSNORM; ++n;
+        t[10].data = 0;
+        bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
+        t[10] = t[0]; pq[3] = (RadParam)RAD_STR("pre", "none"); t[8].data = 0;
+        bad += rq->launch(&a, 0) != RAD_E_SCHEMA; ++n;
+        a.n_p = 6; n_aq = 0;   /* res absent: res / xo not read */
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != 0 || last_aq.xo != 0; ++n;
         free(x); free(out); free(gain); free(hb); free(gu); for (i = 0; i < 3; ++i) free(sv[i]);
     }
     {   /* layout: a suh plane through exl3i_actq's hook is stored as exl3i_dense stores it; g (operand 7) as it is */

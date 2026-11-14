@@ -291,11 +291,14 @@ struct Exl3AqBuf {
 struct Exl3Aq {
     rad_op  op = 0;   /* 0: AQ does not serve this site */
     rad_op  op_xb = 0;   /* the decode band's (form xb), when every consumer is mad: 0 off */
-    rad_buf aq = 0, aq_xb = 0, x = 0, x2 = 0, h = 0;
+    rad_op  op_res = 0, op_xb_res = 0;   /* version 5 (declare_res): op / op_xb with the residual add x += res first */
+    rad_buf aq = 0, aq_xb = 0, x = 0, x2 = 0, h = 0, res = 0;
     rad_weight g = 0;
     rad_weight s[EXL3I_AQ_MAX_PLANES] = {};
     int     planes = 0;
     int64_t min_rows = 0;
+    int64_t max_tok = 0, K = 0;   /* declare's, for declare_res */
+    double  eps = 0, wadd = 0;
 
     /* The plane consumer i's weight starts at (its aq_plane). */
     static int plane_of(std::initializer_list<const Exl3DenseWeight*> ws, const Exl3DenseWeight* w) {
@@ -339,6 +342,7 @@ struct Exl3Aq {
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
         min_rows = exl3_aq_min_rows();
+        this->max_tok = max_tok; this->K = K; this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad (a mul1i8 consumer at
          * decode reads the producer's bf16 value, which the site would not write) */
         bool all_mad = true;
@@ -360,25 +364,53 @@ struct Exl3Aq {
         return RAD_OK;
     }
 
+    /* Version 5, an rmsnorm site that is on: its forms (int8, and xb where op_xb is) with the residual add folded in --
+     * x = bf16(x + res) written back to x, the norm of that (libr4d's add_rmsnorm; exl3i_abi.h res / xo). `res_buf`
+     * the block output the previous block left unadded (exl3_fuse.h addnorm); h may be it. A form exl3i does not
+     * serve stays 0 (the add is then issued alone before the site). */
+    void declare_res(RadBuilder* b, rad_buf res_buf) {
+        if (!op || !g || !res_buf) return;
+        std::vector<rad_weight> wts(s, s + EXL3I_AQ_MAX_PLANES);
+        wts.push_back(g);
+        for (int xb = 0; xb < 2; ++xb) {
+            if (xb && !op_xb) continue;
+            const int64_t mx = xb ? std::min<int64_t>(max_tok, EXL3I_AQ_XB_ISSUE_ROWS) : max_tok;
+            RadParam p[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes), RAD_STR("pre", "rmsnorm"),
+                             RAD_F64("eps", eps), RAD_F64("wadd", wadd), RAD_INT("res", 1), RAD_STR("form", "xb") };
+            const rad_op o = rad_decl_op(b, EXL3I_OP_ACTQ, p, xb ? 8 : 7, wts.data(), (int)wts.size());
+            if (!o || !rad_op_resolved(b, o)) continue;
+            const rad_buf out = xb ? aq_xb : aq;
+            if (h) rad::arch::rw(b, o, { x, res_buf }, { out, h, x });
+            else   rad::arch::rw(b, o, { x, res_buf }, { out, x });
+            (xb ? op_xb_res : op_res) = o;
+        }
+        if (op_res || op_xb_res) res = res_buf;
+    }
+
     /* This step's rows take the decode band's form (the xb site): below the A8 threshold, at most
      * EXL3I_AQ_XB_ISSUE_ROWS rows (batch-1 decode: where every mad consumer takes the GEMV). */
     bool xb_at(int64_t T) const { return op_xb && T < min_rows && T <= EXL3I_AQ_XB_ISSUE_ROWS; }
     /* This step's rows are the site's (issue() returns it): the decode band's or the A8 path's. A caller that would
      * fold the producer's stage into another op (exl3_fuse.h) asks here first. */
     bool takes(int64_t T) const { return xb_at(T) || (op && T >= min_rows); }
+    /* ... and the form it takes has the residual add (declare_res) */
+    bool res_at(int64_t T) const { return xb_at(T) ? op_xb_res != 0 : op_res && op && T >= min_rows; }
 
     /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
-     * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. */
-    const Exl3Aq* issue(RadCtx* c, int64_t T) const {
+     * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. `add`: with
+     * the residual add folded in (the caller has checked res_at). */
+    const Exl3Aq* issue(RadCtx* c, int64_t T, bool add = false) const {
         using rad::arch::brows;
-        if (xb_at(T)) {
-            RAD_ISSUE_N(c, op_xb, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(aq_xb, T),
+        const bool xb = xb_at(T);
+        if (!xb && (!op || T < min_rows)) return nullptr;
+        const rad_op o = xb ? (add ? op_xb_res : op_xb) : (add ? op_res : op);
+        const rad_buf out = xb ? aq_xb : aq;
+        if (add)
+            RAD_ISSUE_N(c, o, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(out, T),
+                        RAD_NONE, RAD_W(g), h ? brows(h, T) : RAD_NONE, brows(res, T), brows(x, T));
+        else
+            RAD_ISSUE_N(c, o, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(out, T),
                         x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE, h ? brows(h, T) : RAD_NONE);
-            return this;
-        }
-        if (!op || T < min_rows) return nullptr;
-        RAD_ISSUE_N(c, op, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(aq, T),
-                    x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE, h ? brows(h, T) : RAD_NONE);
         return this;
     }
 };
