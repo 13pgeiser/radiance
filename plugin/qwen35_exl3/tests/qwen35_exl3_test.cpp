@@ -307,9 +307,11 @@ void test_exl3i() {
  * Declared: one exl3i_actq a producer site (GDN norm -> qkv / z with h; attention norm -> qg / k / v; gate mul -> o; MLP
  * norm -> gate_up; silu_mul -> down), each consumer's aq_plane / aq_planes, the shared buffer once at the widest row.
  * A step of 16 rows issues as before; one of 1024 rows issues the sites in place of their producers and the consumers
- * with the aq operand. The step lint is clean over both. QWEN35_EXL3_AQ=0 declares none. */
+ * with the aq operand. The step lint is clean over both. QWEN35_EXL3_AQ=0 declares none. The step's fusions are off here
+ * (QWEN35_EXL3_FUSE=0: the counts are the unfused chain's); test_fuse has them with AQ. */
 void test_aq() {
     printf("[TEST] Checking AQ: producer sites, consumers' planes, steps at 16 and 1024 rows...\n");
+    setenv("QWEN35_EXL3_FUSE", "0", 1);
     static std::vector<V3Weight> v3;
     static std::vector<std::string> names, keys_s;
     static std::vector<const char*> keys, vals;
@@ -467,7 +469,152 @@ void test_aq() {
         for (const auto& op : b1.ops) assert(op.op != EXL3I_OP_ACTQ && pint(op, "aq_planes", 0) == 0);
         printf("  -> OK (no exl3i_actq in the vocabulary: the producers as before)\n");
     }
+    unsetenv("QWEN35_EXL3_FUSE");
+    {   /* with the step's fusions (test_fuse): the add alone before each AQ site but the first, inside add_rmsnorm where
+         * the norm is a plain one (layer 1's gate_up norm, the final norm, every norm at 16 rows) */
+        RadBuilder b4{};
+        b4.encs.push_back({"", enc4});
+        assert(qwen35_exl3::declare(&b4, &m, &ctx) == RAD_OK);
+        auto n4 = [&](const RadCtx& c, const char* opn) {
+            int n = 0;
+            for (const auto& is : c.issues) { const auto* d = b4.op_of(is.op); n += d && d->op == opn; }
+            return n;
+        };
+        for (int64_t T : { (int64_t)1024, (int64_t)16 }) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            RadCtx c{};
+            c.rank = 0;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            qwen35_exl3::step(&c, &batch);
+            if (T == 1024) assert(n4(c, "add") == 6 && n4(c, "add_rmsnorm") == 2 && n4(c, EXL3I_OP_ACTQ) == 12);
+            else           assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 8 && n4(c, EXL3I_OP_ACTQ) == 0);
+            assert(report_lint(lint_step(b4, { &c })) == 0);
+        }
+        printf("  -> OK (with the fusions: 1024 rows 6 adds alone + 2 add_rmsnorm beside 12 sites, 16 rows 8 add_rmsnorm)\n");
+    }
     V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
+/* The step's fusions (exl3_fuse.h, #179): a 4-layer trunk (GDN 0-2, attention 3), TP1. Declared: an add_rmsnorm a block
+ * plus the final norm's, gdn_conv_recurrent_update in each GDN layer, the rope table with its fill and
+ * qk_norm_rope_gate_kv_store in the attention layer. A decode step issues the residual adds only inside add_rmsnorm (one
+ * plain rmsnorm: layer 0's input norm), the GDN fold in place of conv + recurrent update, the prologue in place of the q /
+ * k norms, ropes and kv_store; a 512-row prefill chunk (past the prologue's band) and a mixed step of 102 rows the chain
+ * there (the mixed step's decode rows the fold); a verify of 9 tokens a sequence the GDN pair (past the fold's window)
+ * and the prologue. Every pass lints clean. QWEN35_EXL3_FUSE=0, a subset, a library that resolves none of the fused ops:
+ * the chain where off. With AQ (every trunk weight exl3i a8g128 mul1i8): at 1024 rows the add is issued alone before each
+ * site after the first, at 16 rows inside add_rmsnorm. */
+void test_fuse() {
+    printf("[TEST] Checking the step's fusions (addnorm, gdn conv + recurrent, qk prologue)...\n");
+    RadModelMeta m = make_qwen35_meta(4);
+    RadEncoding enc4{};
+    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    auto build = [&](RadBuilder& b) {
+        b.encs.push_back({"", enc4});
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4;
+        ctx.max_spec = 8;   /* a verify's rows sampled */
+        return qwen35_exl3::declare(&b, &m, &ctx);
+    };
+    auto nops = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) n += o.op == op;
+        return n;
+    };
+    auto nis = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) { const auto* d = b.op_of(is.op); n += d && d->op == op; }
+        return n;
+    };
+    RadBuilder b;
+    assert(build(b) == RAD_OK);
+    assert(nops(b, "add_rmsnorm") == 8 + 1 && nops(b, "gdn_conv_recurrent_update") == 3);
+    assert(nops(b, "qk_norm_rope_gate_kv_store") == 1 && nops(b, "rope_table") == 1);
+    bool cs = false;
+    for (const auto& bf : b.bufs)
+        if (bf.name == "rope_cs") { cs = true; assert(bf.d.kind == RAD_BUF_PERSIST && bf.d.shape[1] == 64); }
+    assert(cs);
+    const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    const auto pre = kit(b, {}, { 512 });
+    const auto mix = kit(b, { 1, 1 }, { 100 });
+    const auto ver = kit(b, std::vector<int>(4, 9), {});
+    {
+        const auto v = run_passes(b, qwen35_exl3::step, { dec.get() });
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        const RadCtx& c = *v[0];
+        assert(nis(b, c, "add") == 0 && nis(b, c, "add_rmsnorm") == 8 && nis(b, c, "rmsnorm") == 1);
+        assert(nis(b, c, "gdn_conv_recurrent_update") == 3 && nis(b, c, "gdn_conv_update") == 0 &&
+               nis(b, c, "gdn_recurrent_update") == 0);
+        assert(nis(b, c, "rope_table") == 1 && nis(b, c, "qk_norm_rope_gate_kv_store") == 1);
+        assert(nis(b, c, "rope") == 0 && nis(b, c, "kv_store") == 0);
+        assert(nis(b, c, "act_mul") == 1 && nis(b, c, "sigmoid") == 0 && nis(b, c, "mul") == 0);
+        printf("  -> OK (decode: 8 add_rmsnorm, no add, 3 GDN folds, rope_table + 1 prologue, 1 act_mul; lint clean)\n");
+    }
+    {
+        const auto v = run_passes(b, qwen35_exl3::step, { pre.get() });
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        const RadCtx& c = *v[0];
+        assert(nis(b, c, "add") == 0 && nis(b, c, "add_rmsnorm") == 8 && nis(b, c, "rmsnorm") == 1 + 2);
+        assert(nis(b, c, "rope_table") == 0 && nis(b, c, "qk_norm_rope_gate_kv_store") == 0);
+        assert(nis(b, c, "rope") == 2 && nis(b, c, "kv_store") == 1 && nis(b, c, "gdn_conv_recurrent_update") == 0);
+        const auto vm = run_passes(b, qwen35_exl3::step, { mix.get() });
+        assert(steps_ok(vm) && report_lint(lint_step(b, view(vm))) == 0);
+        assert(nis(b, *vm[0], "gdn_conv_recurrent_update") == 3 && nis(b, *vm[0], "gdn_conv_prep") == 3);
+        assert(nis(b, *vm[0], "qk_norm_rope_gate_kv_store") == 0 && nis(b, *vm[0], "rope") == 2);
+        const auto vv = run_passes(b, qwen35_exl3::step, { ver.get() });
+        assert(steps_ok(vv) && report_lint(lint_step(b, view(vv))) == 0);
+        assert(nis(b, *vv[0], "gdn_conv_recurrent_update") == 0 && nis(b, *vv[0], "gdn_recurrent_update") == 3);
+        assert(nis(b, *vv[0], "qk_norm_rope_gate_kv_store") == 1);
+        printf("  -> OK (512-row prefill / 102-row mixed: the prologue's chain, mixed decode rows folded; 9-token verify: "
+               "the GDN pair; lint clean)\n");
+    }
+    auto chain = [&](RadBuilder& b0, bool add, bool gdn, bool qk) {
+        assert((nops(b0, "add_rmsnorm") > 0) == add && (nops(b0, "gdn_conv_recurrent_update") > 0) == gdn);
+        assert((nops(b0, "qk_norm_rope_gate_kv_store") > 0) == qk && (nops(b0, "rope_table") > 0) == qk);
+        const auto d0 = kit(b0, { 1, 1, 1, 1 }, {});
+        const auto v = run_passes(b0, qwen35_exl3::step, { d0.get() });
+        assert(steps_ok(v) && report_lint(lint_step(b0, view(v))) == 0);
+        const RadCtx& c = *v[0];
+        assert(nis(b0, c, "add") == (add ? 0 : 8) && nis(b0, c, "rmsnorm") == (add ? 1 : 9) + (qk ? 0 : 2));
+        assert(nis(b0, c, "gdn_conv_update") == (gdn ? 0 : 3) && nis(b0, c, "kv_store") == (qk ? 0 : 1));
+        assert(nis(b0, c, "act_mul") == (qk ? 1 : 0) && nis(b0, c, "sigmoid") == (qk ? 0 : 1));   /* gate rides with qk */
+    };
+    {
+        setenv("QWEN35_EXL3_FUSE", "0", 1);
+        RadBuilder b0;
+        assert(build(b0) == RAD_OK);
+        chain(b0, false, false, false);
+        setenv("QWEN35_EXL3_FUSE", "gdn,qk,gate", 1);
+        RadBuilder b1;
+        assert(build(b1) == RAD_OK);
+        chain(b1, false, true, true);
+        setenv("QWEN35_EXL3_FUSE", "addnorm", 1);
+        RadBuilder b2;
+        assert(build(b2) == RAD_OK);
+        chain(b2, true, false, false);
+        unsetenv("QWEN35_EXL3_FUSE");
+        printf("  -> OK (QWEN35_EXL3_FUSE=0 / gdn,qk,gate / addnorm: the chain where off; lint clean)\n");
+    }
+    {
+        RadBuilder b3;
+        b3.refuse = { "add_rmsnorm", "gdn_conv_recurrent_update", "qk_norm_rope_gate_kv_store", "act_mul" };
+        assert(build(b3) == RAD_OK);
+        for (const auto& o : b3.ops) assert(o.resolved || b3.refuse.count(o.op));
+        const auto d3 = kit(b3, { 1, 1, 1, 1 }, {});
+        const auto v = run_passes(b3, qwen35_exl3::step, { d3.get() });
+        assert(steps_ok(v) && report_lint(lint_step(b3, view(v))) == 0);
+        const RadCtx& c = *v[0];
+        /* the adds left to the next norm are issued alone: 7 by the next blocks, the last before the final norm */
+        assert(nis(b3, c, "add") == 8 && nis(b3, c, "rmsnorm") == 9 + 2 && nis(b3, c, "gdn_conv_update") == 3);
+        assert(nis(b3, c, "kv_store") == 1 && nis(b3, c, "rope_table") == 0 && nis(b3, c, "sigmoid") == 1);
+        printf("  -> OK (no library resolves the fused ops: adds alone before the norms, the GDN pair, the chain)\n");
+    }
 }
 
 /* The GDN's a | b as one trellis weight (#178-02): ssm_ab exl3i K4 mul1i8 [128, 5120] in layers 0 and 2 (layer 1 keeps its
@@ -620,13 +767,14 @@ void test_ab() {
     {
         RadCtx c{};
         run(1, true, c);
-        check_gdn(c, "gdn_recurrent_update", 3, 4, 1);
+        check_gdn(c, "gdn_conv_recurrent_update", 5, 6, 1);   /* exl3_fuse.h gdn: the fold reads a / b at decode */
+        assert(count(c, "gdn_recurrent_update", 0) == 0);
         assert(count(c, qwen35_exl3::kExl3iDenseOp, 128) == 2 && count(c, "gemm_nt", 48) == 2);
         const auto lint = lint_step(b, { &c });
         assert(report_lint(lint) == 0);
     }
     printf("  -> OK (2 fused layers: one exl3i_dense N 128 on AQ plane 2 of 3, the site writes no h, a / b column views "
-           "of gdn_ab at prefill 16 / 1024 and decode; the plain layer as before; lint clean)\n");
+           "of gdn_ab at prefill 16 / 1024 and decode (the GDN fold); the plain layer as before; lint clean)\n");
 
     /* refusals */
     {
@@ -886,6 +1034,7 @@ int main() {
     test_act_modes();
     test_exl3i();
     test_aq();
+    test_fuse();
     test_ab();
     test_media_and_dflash2();
     printf("ALL TESTS PASSED.\n");
