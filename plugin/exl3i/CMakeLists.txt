@@ -50,7 +50,7 @@ set_tests_properties(exl3i_plan_tab_test PROPERTIES LABELS "host")
 # the int8 plane against radiance's own r4d_fp8_frag.h; EXL3I_XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c adds the
 # quantizer side's oracle as a cross-check.
 set(EXL3I_XREF_C "" CACHE FILEPATH "rad-exl3-mix's v3/infer/ref/exl3i_ref.c, for the host test's oracle cross-check")
-set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c nt.c rows.c
+set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c nt.c rows.c rerank.c
     ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
 set(EXL3I_TP_DEFS "")
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../libr4d/r4d_fp8_frag.h)
@@ -74,6 +74,19 @@ endif()
 add_test(NAME exl3i_twopass_host_test COMMAND exl3i_twopass_host_test)
 set_tests_properties(exl3i_twopass_host_test PROPERTIES LABELS "host")
 
+# exl3i_rerank's host reference (rerank_ref.c) against the decode form's value in double and the oracle's weight
+# (tests/exl3i_rerank_host_test.c). No device.
+add_executable(exl3i_rerank_host_test tests/exl3i_rerank_host_test.c rerank_ref.c ${EXL3I_COMMON}/exl3i_decode.c
+               ${EXL3I_COMMON}/exl3_decode.c)
+target_include_directories(exl3i_rerank_host_test PRIVATE ${EXL3I_INCLUDES})
+target_compile_options(exl3i_rerank_host_test PRIVATE -ffp-contract=off)
+target_link_libraries(exl3i_rerank_host_test radiance::abi)
+if(EXL3I_LIBM)
+  target_link_libraries(exl3i_rerank_host_test ${EXL3I_LIBM})
+endif()
+add_test(NAME exl3i_rerank_host_test COMMAND exl3i_rerank_host_test)
+set_tests_properties(exl3i_rerank_host_test PROPERTIES LABELS "host")
+
 set(EXL3I_HIP OFF)
 if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
   rad_plugin_gpu_targets(EXL3I_TARGETS "^gfx1201$")
@@ -94,9 +107,9 @@ if(EXL3I_HIP)
     enable_language(HIP)
   endif()
   rad_add_plugin(exl3i kernels
-    SOURCES rows.c nt.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
+    SOURCES rows.c nt.c rerank.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
     HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_nt_cb2.hip exl3i_nt_cb3.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
-                exl3i_a4_prep.hip exl3i_a4_gemm.hip
+                exl3i_a4_prep.hip exl3i_a4_gemm.hip exl3i_rerank.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})
   set_target_properties(exl3i PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -161,6 +174,11 @@ if(EXL3I_HIP)
   add_executable(test_aq tests/test_aq.hip tests/exl3i_twopass_ref.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
   set_source_files_properties(tests/test_aq.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(test_aq PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
+  # exl3i_rerank (tests/test_rerank.hip): the device row == rerank_ref.c bit for bit, vs exl3i_dense's logits, its time.
+  add_executable(test_rerank tests/test_rerank.hip rerank_ref.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
+  set_source_files_properties(tests/test_rerank.hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(rerank_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  target_include_directories(test_rerank PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
   add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip exl3i_a4_prep.hip
                  exl3i_a4_gemm.hip)
   set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
@@ -168,7 +186,7 @@ if(EXL3I_HIP)
   # its copies of the A8 passes (the phases rows) compiled as the plugin's are: the device level, -ffp-contract=off,
   # the VOPD setting (without, CMake's default HIP flags: -O2 and the compiler's VOPD pairing)
   rad_hipify(bench_twopass ${EXL3I_TARGETS})
-  foreach(t test_twopass test_a4 test_ks test_r16 test_aq bench_twopass)
+  foreach(t test_twopass test_a4 test_ks test_r16 test_aq test_rerank bench_twopass)
     target_link_libraries(${t} PRIVATE radiance::abi)
     if(EXL3I_DL)
       target_link_libraries(${t} PRIVATE ${EXL3I_DL})
@@ -194,4 +212,6 @@ if(EXL3I_HIP)
   set_tests_properties(test_r16 PROPERTIES LABELS "gpu")
   add_test(NAME test_aq COMMAND test_aq $<TARGET_FILE:exl3i>)
   set_tests_properties(test_aq PROPERTIES LABELS "gpu")
+  add_test(NAME test_rerank COMMAND test_rerank $<TARGET_FILE:exl3i> --quick)
+  set_tests_properties(test_rerank PROPERTIES LABELS "gpu" TIMEOUT 900)
 endif()

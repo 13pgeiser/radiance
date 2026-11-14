@@ -820,6 +820,64 @@ void test_media_and_dflash2() {
     }
     printf("  -> OK (rescoring head: none without the recipe line; an int8 / block-fp8 copy of lm_head -> logit_rerank "
            "over 32 candidates in the query pass)\n");
+    /* #180-02: an exl3i head and no copy -> exl3i_rerank over the head's own record / suh / svh (the handles exl3i_dense
+     * reads), 32 candidates, issued once in the query pass; a copy wins (logit_rerank); QWEN35_EXL3_RERANK=0, an exl3i
+     * library without the op, or no kernel for it -> the coarse head's own scores, sel_topk wide */
+    {
+        RadEncoding he{};
+        assert(exl3i_encoding_make_r16(64, EXL3I_CB_MAD, 0, 248320, 5120, &he) == RAD_OK);
+        enum { PLAIN, OFF, UNDECLARED, NOKERNEL, COPY };
+        for (int mode : { PLAIN, OFF, UNDECLARED, NOKERNEL, COPY }) {
+            RadBuilder b3;
+            /* the fakes match by substring, first entry first: attn_output keeps the trunk's encoding */
+            b3.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx },
+                        { "attn_output", enc4 }, { "output.", he }, { "", enc4 } };
+            if (mode == COPY) b3.encs.insert(b3.encs.begin(), { "dflash.rerank_head", rad_enc_affine(RAD_I8, RAD_F16, 1, 128) });
+            if (mode == UNDECLARED) b3.undeclared.insert(EXL3I_OP_RERANK);
+            if (mode == NOKERNEL) b3.refuse.insert(EXL3I_OP_RERANK);
+            if (mode == OFF) setenv("QWEN35_EXL3_RERANK", "0", 1);
+            RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+            ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
+            assert(qwen35_exl3::declare(&b3, mk.meta(), &ctx) == RAD_OK);
+            unsetenv("QWEN35_EXL3_RERANK");
+            const RecOp* rr = nullptr;
+            int nrr = 0;
+            for (const auto& o : b3.ops) if (o.op == EXL3I_OP_RERANK && o.resolved) { rr = &o; ++nrr; }
+            if (mode == PLAIN) {
+                assert(nrr == 1 && n_op(b3, "logit_rerank") == 0 && cand_width(b3) == qwen35_exl3::Dflash2::kRerankR);
+                std::string rate, cbn;
+                int64_t R = 0, N = 0, K = 0;
+                for (const auto& p : rr->p) {
+                    if (p.key == "rate") rate = p.sval;
+                    if (p.key == "codebook") cbn = p.sval;
+                    if (p.key == "R") R = p.ival;
+                    if (p.key == "N") N = p.ival;
+                    if (p.key == "K") K = p.ival;
+                }
+                assert(rate == "4" && cbn == "mad" && R == 32 && N == 248320 && K == 5120);
+                /* the head's own planes: the weights exl3i_dense (the logits op) reads */
+                const RecOp* lg = nullptr;
+                for (const auto& o : b3.ops)
+                    if (o.op == "exl3i_dense") for (const auto& p : o.p) if (p.key == "N" && p.ival == 248320) lg = &o;
+                assert(lg && rr->w.size() == 3 && lg->w.size() >= 3);
+                for (int i = 0; i < 3; ++i) assert(rr->w[i] == lg->w[i]);
+            } else if (mode == COPY) {
+                assert(nrr == 0 && n_op(b3, "logit_rerank") == 1 && cand_width(b3) == qwen35_exl3::Dflash2::kRerankR);
+            } else {
+                assert(nrr == 0 && n_op(b3, "logit_rerank") == 0 && cand_width(b3) == 8);
+            }
+            const auto ver3 = kit(b3, std::vector<int>(4, 8), {});
+            const auto cx3  = context_pass(b3, *ver3);
+            const auto qp3  = query_pass(b3, 4, 8, 7);
+            const auto v3 = run_passes(b3, qwen35_exl3::step, { ver3.get(), cx3.get(), qp3.get() });
+            assert(steps_ok(v3) && report_lint(lint_step(b3, view(v3))) == 0);
+            int issued = 0;
+            for (const auto& is : v3[2]->issues) { const auto* o = b3.op_of(is.op); issued += o && o->op == EXL3I_OP_RERANK; }
+            assert(issued == (mode == PLAIN ? 1 : 0));
+        }
+    }
+    printf("  -> OK (an exl3i head without a copy -> exl3i_rerank over output.weight's own planes, 32 candidates, issued "
+           "once in the query pass; a copy -> logit_rerank; off / undeclared / no kernel -> no rescoring)\n");
 }
 
 int main() {

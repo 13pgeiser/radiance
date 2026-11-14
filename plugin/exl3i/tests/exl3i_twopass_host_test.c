@@ -21,6 +21,7 @@
 #define _POSIX_C_SOURCE 200809L   /* posix_memalign, setenv */
 #include "exl3i.h"
 #include "exl3i_dev.h"
+#include "exl3i_rerank_dev.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
 #include "exl3i_decode.h"
@@ -56,6 +57,8 @@ int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* s) { (void)npw; (v
 int exl3i_launch_nt_mul1i4(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[2]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
+/* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
+int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; return RAD_OK; }
 int exl3i_a4_actq(const Exl3iA8Args* a, void* s) { (void)s; ++n_actq4; last_actq4 = *a; return RAD_OK; }
 int exl3i_a4_wdec4(const Exl3iA8Args* a, void* s) { (void)s; if (n_wdec4 < 64) wdec4_log[n_wdec4] = *a; ++n_wdec4; return RAD_OK; }
 int exl3i_a4_gemm(const Exl3iA8Args* a, void* s) { (void)s; if (n_gemm4 < 64) gemm4_log[n_gemm4] = *a; ++n_gemm4; return RAD_OK; }

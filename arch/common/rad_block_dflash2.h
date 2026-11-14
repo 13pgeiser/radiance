@@ -63,7 +63,8 @@
  * The head reads the 2-bit copy of the lm_head, as the MTP head does (rad_block_mtp_fp8.h,
  * op_dlogits): the target verifies every draft with its own head, so a coarser draft costs only
  * acceptance, never an emitted token. Candidates are rescored against the target's head when it
- * is fp8 or int8 (op_drerank), so coarseness affects only which candidates are proposed.
+ * is fp8 or int8 (op_drerank), or by a plugin's own op over a head logit_rerank cannot read
+ * (op_rr_ext), so coarseness affects only which candidates are proposed.
  *
  * ============================== PLAIN NORMS ==============================
  *
@@ -348,6 +349,13 @@ struct Dflash2 {
     /* The target's lm_head, set by the plugin before declare when logit_rerank can read it (fp8 or
      * int8 rows); 0 keeps the coarse head's scores. */
     rad_weight w_lm = 0;
+    /* A rescoring op the plugin declares itself, for a head logit_rerank cannot read (qwen35_exl3's exl3i trellis head:
+     * exl3i_rerank). Its operands are logit_rerank's with the head as up to three weights, rr_w[0..]: x, head..., idx_in,
+     * idx, val, pairs. The plugin declares it over this block's buffers (sel_h, cand -> cand, unary[, dpair]) with its
+     * reads and writes, leaves w_lm 0 and sets op_rr_ext before declare; the block issues it where it would issue
+     * logit_rerank. 0: none. */
+    rad_op     op_rr_ext = 0;
+    rad_weight rr_w[3] = {};
     /* Candidates the coarse head proposes for the rerank (logit_rerank's and row_topk's ceiling).
      * Rescoring is exact, so a wider set can only find more of the exact top sel_topk. */
     static constexpr int64_t kRerankR = 32;
@@ -1051,7 +1059,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     /* Sharded, the top-R runs over this rank's plane, reports global ids and also writes the pair
      * plane the gather moves. Replicated, `vocab_off` is omitted: an optional parameter present
      * with value 0 is a different declaration from an absent one. */
-    const bool rerank = w_lm && (dh_shard || g.world <= 1);   /* see op_drerank below */
+    const bool rerank = (w_lm || op_rr_ext) && (dh_shard || g.world <= 1);   /* see op_drerank below */
     if (!rerank) top_w = cfg.sel_topk;
     op_dtopk = dh_shard
         ? rw(b, RAD_OP(b, "row_topk",
@@ -1073,7 +1081,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      *
      * Sharded, each rank rescores only ids it owns and the merge below ranks exact values. A
      * replicated head above one rank proposes ids other ranks own, so it keeps its own scores. */
-    if (rerank) {
+    if (rerank && op_rr_ext) {
+        op_drerank = op_rr_ext;   /* the plugin's own (op_rr_ext above), declared with its reads and writes */
+    } else if (rerank) {
         op_drerank = RAD_OP(b, "logit_rerank",
                         RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("R", top_w),
                                    RAD_INT("n_vocab", head_rows(g)), RAD_INT("n_embd", g.n_embd),
@@ -1414,7 +1424,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     if (op_dmerge) {
         RAD_ISSUE_N(c, op_dtopk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
                     brows(w.dpair, S));
-        if (op_drerank)
+        if (op_drerank && op_rr_ext)
+            RAD_ISSUE_N(c, op_drerank, S, brows(w.sel_h, S), RAD_W(rr_w[0]), RAD_W(rr_w[1]), RAD_W(rr_w[2]),
+                        brows(w.cand, S), brows(w.cand, S), brows(w.unary, S), brows(w.dpair, S));
+        else if (op_drerank)
             RAD_ISSUE_N(c, op_drerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.cand, S),
                         brows(w.cand, S), brows(w.unary, S), brows(w.dpair, S));
         RAD_ISSUE(c, op_dgather, brows(w.dpair, S), brows(w.dgath, S));
@@ -1422,7 +1435,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     } else {
         RAD_ISSUE_N(c, op_dtopk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
                     RAD_NONE);
-        if (op_drerank)
+        if (op_drerank && op_rr_ext)
+            RAD_ISSUE_N(c, op_drerank, S, brows(w.sel_h, S), RAD_W(rr_w[0]), RAD_W(rr_w[1]), RAD_W(rr_w[2]),
+                        brows(w.cand, S), brows(w.cand, S), brows(w.unary, S), RAD_NONE);
+        else if (op_drerank)
             RAD_ISSUE_N(c, op_drerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.cand, S),
                         brows(w.cand, S), brows(w.unary, S), RAD_NONE);
     }
