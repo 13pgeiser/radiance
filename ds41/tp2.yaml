@@ -1,5 +1,5 @@
 # DeepSeek-V4.1-Flash 1017 (uncensored .rad) on two 32 GB RDNA4 cards, Radiance 2.0.
-# Run from the repo root:  build/bin/radiance --config ds41/ds41-tp2.yaml      (http://127.0.0.1:8010)
+# Run from the repo root:  build/bin/radiance --config ds41/tp2.yaml      (http://127.0.0.1:8010)
 # Edit before the first run:
 #   model:          where you downloaded the .rad file
 #   cards:          the two cards to use (HIP device order, as `rocm-smi` lists them); prefer slots with the widest PCIe link
@@ -7,15 +7,20 @@
 #                   of experts overflow VRAM and must all fit here: 73728 is measured (machine with 121 GiB RAM);
 #                   below about 61440 startup stops with "out of memory". With less RAM see ds41/README.md
 #                   (weights-disk-tier).
-# The author's tuned version is ds41/this-machine/ds41-tp2.yaml.
+# The author's tuned version is ds41/this-machine/tp2.yaml.
 server:
   host: "127.0.0.1"
   port: 8010
 cards: [0,1]
 memory:
   gpu-headroom-mib: 96
+# Two models, one process: a request picks one by "model"; one without it gets "default" (bakon3's).
+# Only one fits the cards at a time, so naming the other unloads the first (park: ram never) and
+# loads the other from disk (about a minute). Their LiveBench scores tie (86.2 / 86.5 on 100 questions).
 models:
-  deepseek-v4.1-flash-uncensored:
+  deepseek-v4.1-flash:             # bakon3's uncensored 2.83 bpw GGUF experts
+    aliases: ["default"]
+    park: {ram: never}
     model: "models/deepseek-v4.1-flash-1017-uncensored.rad"
     tp: 2
     tp-wire: "exact"
@@ -23,6 +28,25 @@ models:
     max-model-len: 262144
     placement: "expert_tiered"
     host-pool-mib: 73728
+    kv-cache-dtype: "fp8"          # exact for this model: the same answers as "bf16", half the cache
+    ngram-placement: "disk"
+    prefix-resume: "nearest"
+    num-speculative-tokens: 16
+    spec-ngram: 16
+    spec-ngram-max: 8
+    draft-window: "adaptive"
+    max-num-batched-tokens: 2048
+    expert-profile: "ds41/expert-train.json"
+    chat-template-kwargs: {"enable_thinking":false}
+  deepseek-v4.1-flash-exl3:        # mikoskinen's EXL3 2.25 bpw experts (needs the exl3r4d kernels, built by default)
+    park: {ram: never}
+    model: "models/deepseek-v4.1-flash-1017-exl3-2.25bpw.rad"
+    tp: 2
+    tp-wire: "exact"
+    max-num-seqs: 4
+    max-model-len: 262144
+    placement: "expert_tiered"
+    host-pool-mib: 81920
     kv-cache-dtype: "fp8"          # exact for this model: the same answers as "bf16", half the cache
     ngram-placement: "disk"
     prefix-resume: "nearest"

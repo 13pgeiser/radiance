@@ -5,7 +5,7 @@
 # At 86 a layer the x4 cards hold only about 72 of their experts in VRAM and stream the rest.
 # The routed experts are served by moe_exl3_gate_up / moe_exl3_down, whole experts on their rank.
 # Run from the repo root:
-#   RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/ds41-exl3-tp4.yaml
+#   RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/tp4-exl3.yaml
 # The startup notes say "EXL3 experts gate_up exl3k2h / down exl3k2h (mul1)" for layers 0-5 and 35-39
 # and exl3k2 for the rest.
 # Expert sizes: 362 MiB a rank's expert across the 40 layers (bakon3's: 349), 136.0 GiB in all (133.5),

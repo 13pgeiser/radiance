@@ -2,7 +2,7 @@
 """Where a long cold prefill's wall time goes: poll /stats while one prompt prefills, print each chunk's wall time
    against the step time the server counted.   gap.py TOKENS"""
 import json, random, sys, threading, time, urllib.request
-B = 'http://127.0.0.1:8010'; M = 'deepseek-v4.1-flash-uncensored'; N = int(sys.argv[1])
+B = 'http://127.0.0.1:8010'; M = 'deepseek-v4.1-flash'; N = int(sys.argv[1])
 def flat(o, p=''):
     r = {}
     for k, v in o.items():

@@ -1,0 +1,29 @@
+# DeepSeek V4.1 Flash 1017, EXL3 2.25 bpw (mikoskinen), TP2 on this machine: the TP2 profile with the EXL3 file and an 80 GiB host pool.
+# multi-row GEMV: ds41-compact decode 52.5 tok/s, 2/3 streams 67.8/74.9. See ds41/README.md.
+# Run from the repo root: radiance --config ds41/this-machine/tp2.yaml (this machine's paths and slots)
+# The tuned config for the author's machine; the generic one is ds41/tp2.yaml.
+server:
+  host: "127.0.0.1"
+  port: 8010
+cards: [0,2]
+memory:
+  gpu-headroom-mib: 96
+models:
+  deepseek-v4.1-flash-exl3:
+    model: "/run/media/adam-zhang/SERVE/models/hf/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad/deepseek-v4.1-flash-1017-exl3-2.25bpw.rad"
+    tp: 2
+    tp-wire: "exact"
+    max-num-seqs: 4
+    max-model-len: 262144
+    placement: "expert_tiered"
+    host-pool-mib: 81920
+    kv-cache-dtype: "fp8"          # exact for this model (answers identical to "bf16"), half the cache
+    ngram-placement: "disk"
+    prefix-resume: "nearest"
+    num-speculative-tokens: 16
+    spec-ngram: 16
+    spec-ngram-max: 8
+    draft-window: "adaptive"
+    max-num-batched-tokens: 2048
+    expert-profile: "ds41/expert-train.json"
+    chat-template-kwargs: {"enable_thinking":false}

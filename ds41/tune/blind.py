@@ -5,7 +5,7 @@
    edits   why BetterBench's edits run slower than plain ones: temperature or prompt
    blind.py OUT [depth] [turns] [edits]   (no sections named: all three)"""
 import json, random, statistics as st, sys, time, urllib.request
-B = 'http://127.0.0.1:8010'; M = 'deepseek-v4.1-flash-uncensored'
+B = 'http://127.0.0.1:8010'; M = 'deepseek-v4.1-flash'
 OUT = sys.argv[1]; WHICH = sys.argv[2:] or ['depth', 'turns', 'edits']
 out = open(OUT, 'a')
 def flat(o, p=''):
