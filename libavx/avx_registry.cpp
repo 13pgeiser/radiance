@@ -453,12 +453,14 @@ static const RadOperandSpec oQuantRoundtrip[] = { INOUT("x") };
 static const RadParamSpec pSoftmaxPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype") };
 static const RadOperandSpec oSoftmaxPool[] = { OPD("stage"), OUT("out"), OPD_O("page") };
 static const RadParamSpec pAttnSparseSink[] = { P_INT("M"), P_INT("heads"), P_INT("dim"),
-    P_INT("window"), P_INT("ratio"), P_INT("topk"), P_F64("scale"), P_STR("dtype") };
+    P_INT("window"), P_INT("ratio"), P_INT("topk"), P_F64("scale"), P_STR("dtype"),
+    P_STRO("latent_format") };
 static const RadOperandSpec oAttnSparseSink[] = { OPD("q"), OPD("window_cache"), OPD("window_bt"),
     OPD("window_used"), OPD_O("comp_cache"), OPD_O("comp_bt"), OPD_O("sel"), OPD("positions"),
     OPD("cu_seqlens"), WGT("sinks"), OUT("out") };
 static const RadParamSpec pIndexScore[] = { P_INT("M"), P_INT("heads"), P_INT("dim"),
-    P_INT("ratio"), P_INT("width"), P_F64("wscale"), P_STR("dtype"), P_INTO("row_part") };
+    P_INT("ratio"), P_INT("width"), P_F64("wscale"), P_STR("dtype"), P_INTO("row_part"),
+    P_STRO("key_format") };
 static const RadOperandSpec oIndexScore[] = { OPD("q"), OPD("w"), OPD("index_cache"), OPD("bt"),
     OPD("positions"), OPD("cu_seqlens"), OUT("score") };
 static const RadParamSpec pIndexCand[] = { P_INT("M"), P_INT("width"), P_INT("block"),
@@ -467,7 +469,8 @@ static const RadOperandSpec oIndexCand[] = { OPD("score"), OPD("positions"), OUT
 static const RadParamSpec pIndexTopk[] = { P_INT("M"), P_INT("width"), P_INT("topk"), P_INT("ratio"),
     P_INTO("block") };
 static const RadOperandSpec oIndexTopk[] = { OPD("score"), OPD_O("keep"), OPD("positions"), OUT("sel") };
-static const RadParamSpec pEntryStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_STR("dtype") };
+static const RadParamSpec pEntryStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_STR("dtype"),
+    P_STRO("format") };
 static const RadOperandSpec oEntryStore[] = { OPD("x"), OPD("page"), INOUT("cache") };
 static const RadParamSpec pTokenMap[] = { P_INT("M"), P_INT("n_vocab") };
 static const RadOperandSpec oTokenMap[] = { OPD("ids"), WGT("table"), OUT("mapped") };
@@ -1289,17 +1292,20 @@ static const RadOpSchema kSchemas[] = {
 { "softmax_pool", ARR(pSoftmaxPool), ARR(oSoftmaxPool),
   "channel-wise softmax pooling of `ratio` rows into one entry; a negative page skips it." },
 { "attn_sparse_sink", ARR(pAttnSparseSink), ARR(oAttnSparseSink),
-  "latent attention with a per-head sink over the window and the selected compressed entries." },
+  "latent attention with a per-head sink over the window and the selected compressed entries; "
+  "latent_format: bf16 or block-scaled E4M3 entries." },
 { "index_score", ARR(pIndexScore), ARR(oIndexScore),
   "the indexer's relu-gated head sum per row and compressed position, -inf where not passed; "
-  "with row_part p, score row i is step row p M + i." },
+  "with row_part p, score row i is step row p M + i; key_format: bf16 or block-scaled E4M3 "
+  "entries." },
 { "index_candidates", ARR(pIndexCand), ARR(oIndexCand),
   "level one of the two-level top-k: the kept blocks, the newest reachable pinned; keep a bit a "
   "block." },
 { "index_topk", ARR(pIndexTopk), ARR(oIndexTopk),
   "the topk best passed positions inside keep's blocks of `block`, in position order, then -1." },
 { "entry_store", ARR(pEntryStore), ARR(oEntryStore),
-  "x[w] into the whole of block page[w] of a paged cache; a negative page writes nothing." },
+  "x[w] into the whole of block page[w] of a paged cache; a negative page writes nothing; "
+  "format: bf16 or block-scaled E4M3 entries." },
 { "token_map", ARR(pTokenMap), ARR(oTokenMap),
   "mapped[m] = table[ids[m]], -1 for an id outside [0, n_vocab)." },
 { "stream_gate_add", ARR(pStreamGate), ARR(oStreamGate),

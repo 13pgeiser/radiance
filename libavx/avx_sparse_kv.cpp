@@ -17,6 +17,7 @@
  * team size. */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "rad_kv_fp8.h"
 
 #include <algorithm>
 #include <vector>
@@ -224,8 +225,13 @@ AVX_KERNEL(attn_sparse_sink) {
     const int64_t ratio = p_int(a, "ratio", 0), topk = p_int(a, "topk", 0);
     const float scale = p_f32(a, "scale", 0.0f);
     const bool comp = ratio > 0;
+    /* latent_format: bf16 or block-scaled E4M3 entries (rad_kv_fp8.h), cslots elements an entry */
+    const int lf = rad_kvf_parse(p_str(a, "latent_format", "bf16"));
+    if (lf < 0) return RAD_E_UNSUPPORTED;
+    const int64_t cslots = lf ? rad_kvf_bytes(lf, D) : D;
     if (H < 1 || D < 2 || D > 4096 || win < 1 || ratio < 0 || topk < 0 || !std::isfinite(scale) ||
-        scale <= 0 || (comp && (!cc || !cbt || !sel || topk < 1 || D % ratio)))
+        scale <= 0 || (comp && (!cc || !cbt || !sel || topk < 1 || D % ratio || cslots < 1 ||
+                                cslots % ratio)))
         return RAD_E_SHAPE;
     if (!q.data || !wc.data || !wbt.data || !wused.data || !pos.data || !cu.data || !sink.data ||
         !out.data || q.rank != 2 || q.shape[0] < 1 || q.shape[1] != H * D || out.rank != 2 ||
@@ -234,10 +240,11 @@ AVX_KERNEL(attn_sparse_sink) {
         sink.dtype != RAD_F32 || numel(&cu) < 2 || numel(&wused) < numel(&cu) - 1)
         return RAD_E_SHAPE;
     const int64_t cbs = comp ? cc->shape[2] : 0;
-    if (comp && (cc->rank != 4 || cc->shape[1] != 1 || cc->shape[3] * ratio != D || cbs % ratio ||
+    if (comp && (cc->rank != 4 || cc->shape[1] != 1 || cc->shape[3] * ratio != cslots || cbs % ratio ||
                  cbt->rank != 2 || sel->rank != 2 || sel->shape[0] != q.shape[0] ||
                  sel->shape[1] != topk || cbt->shape[0] != wbt.shape[0]))
         return RAD_E_SHAPE;
+    if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc))) return RAD_E_SHAPE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
     const int64_t nkeys = win + (comp ? topk : 0);
     const int64_t qs = laststride(&q), os = laststride(&out);
@@ -269,7 +276,14 @@ AVX_KERNEL(attn_sparse_sink) {
             const int64_t blk =
                 ldi(cbt, rowoff(cbt, s, cbt->shape[1]) + ((c * ratio) / cbs) * laststride(cbt));
             if (blk < 0 || blk >= cc->shape[0]) continue;
-            widen_flat(*cc, (blk * cbs + (c * ratio) % cbs) * (D / ratio), D, keys + nk * D);
+            const int64_t ko = (blk * cbs + (c * ratio) % cbs) * (cslots / ratio);
+            if (lf) {
+                /* code x scale, the f32 libref reads */
+                const uint8_t* e = (const uint8_t*)cc->data + ko;
+                for (int64_t d = 0; d < D; ++d) keys[nk * D + d] = rad_kvf_value(lf, e, D, d);
+            } else {
+                widen_flat(*cc, ko, D, keys + nk * D);
+            }
             ++nk;
         }
         for (int64_t h = 0; h < H; ++h) {
@@ -316,13 +330,19 @@ AVX_KERNEL(index_score) {
     const int64_t H = p_int(a, "heads", 0), Dm = p_int(a, "dim", 0), ratio = p_int(a, "ratio", 0);
     const int64_t part = p_int(a, "row_part", -1);
     const float wscale = p_f32(a, "wscale", 0.0f);
-    if (H < 1 || Dm < 1 || ratio < 1 || Dm % ratio || !std::isfinite(wscale) || q.rank != 2 ||
+    /* key_format: bf16 or block-scaled E4M3 entries (rad_kv_fp8.h), kslots elements an entry */
+    const int kf = rad_kvf_parse(p_str(a, "key_format", "bf16"));
+    if (kf < 0) return RAD_E_UNSUPPORTED;
+    const int64_t kslots = kf ? rad_kvf_bytes(kf, Dm) : Dm;
+    if (H < 1 || Dm < 1 || ratio < 1 || Dm % ratio || kslots < 1 || kslots % ratio ||
+        !std::isfinite(wscale) || q.rank != 2 ||
         q.shape[0] < 1 || q.shape[1] != H * Dm || w.rank != 2 || w.shape[0] != q.shape[0] ||
-        w.shape[1] != H || kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != Dm ||
+        w.shape[1] != H || kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != kslots ||
         kc.shape[2] % ratio || bt.rank != 2 || numel(&pos) != q.shape[0] || numel(&cu) < 2 ||
         sc.rank != 2 || sc.shape[0] < 1 || (part < 0 && sc.shape[0] != q.shape[0]) ||
         sc.shape[1] < 1 || sc.dtype != RAD_F32)
         return RAD_E_SHAPE;
+    if (kf && (kc.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&kc))) return RAD_E_SHAPE;
     const int64_t Mq = q.shape[0], M = sc.shape[0], C = sc.shape[1], S = numel(&cu) - 1;
     const int64_t cbs = kc.shape[2], row0 = part > 0 ? part * M : 0;
     const uint32_t dt = q.dtype;
@@ -353,7 +373,13 @@ AVX_KERNEL(index_score) {
             if (j < reach && col < bt.shape[1]) {
                 const int64_t blk = ldi(&bt, rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));
                 if (blk >= 0 && blk < kc.shape[0]) {
-                    widen_flat(kc, (blk * cbs + (j * ratio) % cbs) * (Dm / ratio), Dm, kv);
+                    const int64_t ko = (blk * cbs + (j * ratio) % cbs) * (kslots / ratio);
+                    if (kf) {
+                        const uint8_t* e = (const uint8_t*)kc.data + ko;
+                        for (int64_t d = 0; d < Dm; ++d) kv[d] = rad_kvf_value(kf, e, Dm, d);
+                    } else {
+                        widen_flat(kc, ko, Dm, kv);
+                    }
                     float acc = 0;
                     for (int64_t h = 0; h < H; ++h) {
                         float dot = dotf(qr + h * Dm, kv, Dm);
@@ -493,10 +519,15 @@ AVX_KERNEL(entry_store) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &page = a->t[1], &cache = a->t[2];
     const int64_t n = p_int(a, "n", 0), bs = p_int(a, "block_size", 0);
-    if (n < 1 || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
+    /* format: bf16, or each entry packed as block-scaled E4M3 (rad_kv_fp8.h, libref's packing) */
+    const int f = rad_kvf_parse(p_str(a, "format", "bf16"));
+    if (f < 0) return RAD_E_UNSUPPORTED;
+    const int64_t ne = f ? rad_kvf_bytes(f, n) : n;
+    if (n < 1 || ne < 1 || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
         numel(&page) < x.shape[0] || cache.rank != 4 || cache.shape[2] != bs ||
-        cache.shape[1] * cache.shape[2] * cache.shape[3] != n)
+        cache.shape[1] * cache.shape[2] * cache.shape[3] != ne)
         return RAD_E_SHAPE;
+    if (f && (cache.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&cache))) return RAD_E_SHAPE;
     const int64_t W = x.shape[0];
     for (int64_t w = 0; w < W; ++w)
         if (ldi(&page, offlin(&page, w)) >= cache.shape[0]) return RAD_E_INVAL;
@@ -506,7 +537,8 @@ AVX_KERNEL(entry_store) {
         if (pg < 0) continue;
         float* row = scratch_f32((size_t)n);
         const float* in = in_row(&x, rowoff(&x, w, n), n, row);
-        row_from_f32(cache.dtype, in, (void*)byte_at(cache.data, cache.dtype, pg * n), n);
+        if (f) rad_kvf_pack(f, in, n, (uint8_t*)cache.data + pg * ne);
+        else row_from_f32(cache.dtype, in, (void*)byte_at(cache.data, cache.dtype, pg * n), n);
     }
     return RAD_OK;
 }

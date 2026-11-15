@@ -999,11 +999,11 @@ as the weight's GEMM stored them and claims no form. It changes no value.
 | `rope_rows_roundtrip` | `M`(range) `n_head` `head_dim` `rot` `off` `mode` `inverse` `block` `format`:str `scale`:str `dtype` | `x`:inout, `cos_sin`, `positions` (device-only: rope_rows then quant_roundtrip over n_head * head_dim columns) |
 | `rmsnorm_rope_roundtrip` | `M`(range) `n` `eps`:f64 `n_head` `head_dim` `rot` `off` `mode` `inverse` `block` `format`:str `scale`:str `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`, `w`w → `y`; `cos_sin`, `positions` (device-only: rmsnorm, then rope_rows and quant_roundtrip over y; n = n_head * head_dim) |
 | `softmax_pool` | `M`(range) `n` `ratio` `dtype` | `stage` → `out`; `page`? |
-| `attn_sparse_sink` | `M`(range) `heads` `dim` `window` `ratio` `topk` `scale`:f64 `dtype` | `q`, `window_cache`, `window_bt`, `window_used`, `comp_cache`?, `comp_bt`?, `sel`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
-| `index_score` | `M`(range) `heads` `dim` `ratio` `width` `wscale`:f64 `dtype` `row_part`/opt | `q`, `w`, `index_cache`, `bt`, `positions`, `cu_seqlens` → `score` |
+| `attn_sparse_sink` | `M`(range) `heads` `dim` `window` `ratio` `topk` `scale`:f64 `dtype` `latent_format`/opt | `q`, `window_cache`, `window_bt`, `window_used`, `comp_cache`?, `comp_bt`?, `sel`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
+| `index_score` | `M`(range) `heads` `dim` `ratio` `width` `wscale`:f64 `dtype` `row_part`/opt `key_format`/opt | `q`, `w`, `index_cache`, `bt`, `positions`, `cu_seqlens` → `score` |
 | `index_candidates` | `M`(range) `width` `block` `topk_blocks` `ratio` | `score`, `positions` → `keep` |
 | `index_topk` | `M`(range) `width` `topk` `ratio` `block`/opt | `score`, `keep`?, `positions` → `sel` |
-| `entry_store` | `M`(range) `n` `block_size` `dtype` | `x`, `page`, `cache`:inout |
+| `entry_store` | `M`(range) `n` `block_size` `dtype` `format`/opt | `x`, `page`, `cache`:inout |
 | `token_map` | `M`(range) `n_vocab` | `ids`, `table`w → `mapped` |
 | `stream_gate_add` | `M`(range) `n` `hc` `eps`:f64 `gate_eps`:f64 `dtype` | `h`, `k`, `v`, `w`w → `out` |
 | `position_scale` | `M`(range) `n` `original` `beta`:f64 `dtype` | `x`:inout, `positions` |
@@ -1053,6 +1053,21 @@ equal height score the step bit for bit. `keep` lives from the candidate layer t
 reads it, for every row of the step, so it is one bit a block: i32 `[M, ceil(ceil(width / block) /
 32)]`, bit `b % 32` of word `b / 32` set when block `b` is kept and the bits past the last block 0.
 `index_topk` reads it with the same `block`.
+
+**Block-scaled E4M3 cache entries** (`abi/rad_kv_fp8.h`). `entry_store`'s `format`,
+`attn_sparse_sink`'s `latent_format` and `index_score`'s `key_format` name how a compressed or index
+cache holds an entry of `n` values: `bf16` (absent: `n` bf16 values), `e4m3_e4m3_16` (`n` E4M3
+codes, then an E4M3 scale a block of 16) or `e4m3_ue8m0_32` (`n` codes, then a power-of-two scale
+byte `2^(b-127)` a block of 32), zero-padded to 16 bytes: 544 bytes for a 512-wide latent, 144 for
+128 index keys. The cache is then E4M3 `[blocks, 1, block_size, bytes / block_size]`, contiguous. A
+value is code x scale in f32; a reader computes on that value exactly as on the bf16 cache's. The
+packer looks for a scale that gives back every value of the block bit for bit (for `e4m3_e4m3_16`
+amax/c over c in 6, 4, 3, 2, 1.5, 1, 0.5; for `e4m3_ue8m0_32` the smallest power of two at or above
+amax/448), and an all-zero block keeps each sign with scale byte 0. quant_roundtrip's fp4_e2m1 values
+(e2m1 codes x an E4M3 scale a 16, or x a power of two a 32) always find one, so over them the format
+is exact: DeepSeek-V4.1's `--kv-cache-dtype fp8` stores its compressed latent as `e4m3_e4m3_16`
+and its index keys as `e4m3_ue8m0_32`, and attends to the bf16 cache's bits. Any other value takes
+amax/6 rounded to E4M3, which is lossy.
 
 **`attn_dense`** serves vision towers and encoders: nothing paged, `cu_seqlens` bounding one image
 or one input per entry so a whole batch is one launch. `window` is `attn_paged`'s rule over a
