@@ -8,6 +8,7 @@ server:
 cards: [0,2]
 memory:
   gpu-headroom-mib: 96
+  host-mib: 100352               # 98 GiB: the 88 GiB pool is past the default cap (75% of RAM)
 models:
   deepseek-v4.1-flash-exl3:
     model: "/run/media/adam-zhang/SERVE/models/hf/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad/deepseek-v4.1-flash-1017-exl3-2.25bpw.rad"
@@ -16,7 +17,7 @@ models:
     max-num-seqs: 4
     max-model-len: 262144
     placement: "expert_tiered"
-    host-pool-mib: 81920
+    host-pool-mib: 90112
     kv-cache-dtype: "fp8"          # exact for this model (answers identical to "bf16"), half the cache
     ngram-placement: "disk"
     prefix-resume: "nearest"

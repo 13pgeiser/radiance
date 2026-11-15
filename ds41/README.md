@@ -8,7 +8,7 @@ how the fork's changes work, and every measurement.
 
 | file | for |
 |---|---|
-| `ds41/tp2.yaml` | two cards, generic: `cards: [0,1]`, both models (72 GiB host pool for the GGUF file, 80 GiB for EXL3) |
+| `ds41/tp2.yaml` | two cards, generic: `cards: [0,1]`, both models (72 GiB host pool for the GGUF file, 88 GiB for EXL3) |
 | `ds41/tp4.yaml` | four cards, generic: `cards: [0,1,2,3]`, even expert split, both models (16 / 48 GiB host pool) |
 | `ds41/this-machine/` | `tp2.yaml`, `tp4.yaml` (GGUF), `tp2-exl3.yaml`, `tp4-exl3.yaml`, `tp4-dspark.yaml`, `tp4-x8x4.env`, `tp4-dspark.env`: one model a file, since the split and sidecar switches are process-wide; the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
 
@@ -175,7 +175,7 @@ Tested on one machine (Ryzen 9 9950X3D, 4x R9700, ROCm 10.1), 2026-11-14 and 202
   (79 s first load, 58 s to EXL3, 25 s back). LiveBench, 100 questions, thinking on: 86.2 (GGUF, our
   engine), 86.5 (EXL3, mikoskinen's engine). drafter_mx: `r4d_selftest --mxcheck` 260 cases, 0 differ;
   DSpark, drafter_mx, sidecar, W1 and D7 all return the same greedy answers as prompt lookup.
-- Not run for v1.1: TP2 with the EXL3 file (`tp2-exl3.yaml`, 80 GiB pool, untested), LiveBench on this
+- Not run for v1.1: LiveBench on this
   engine's EXL3 path, more than one benchmark run per row.
 
 - TP2 and TP4 start from the README commands as written and answer correctly.

@@ -39,7 +39,7 @@ The first release under this name. It replaces `ds41-v2.0.0`.
   - The tuning detail stays in `ds41/README.md`.
 - **Model ids changed:** the GGUF model's id changed from `deepseek-v4.1-flash-uncensored` to
   `deepseek-v4.1-flash`. Clients that named the old id must use the new one or `default`.
-- **Not tested:** the EXL3 file at two cards, LiveBench for the EXL3 file on this engine, and D7 with
+- **Not tested:** LiveBench for the EXL3 file on this engine, and D7 with
   several users.
 
 ## ds41-v2.0.0 (2026-11-14)

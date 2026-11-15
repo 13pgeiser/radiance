@@ -14,6 +14,7 @@ server:
 cards: [0,1]
 memory:
   gpu-headroom-mib: 96
+  host-mib: 100352               # 98 GiB: the EXL3 entry's 88 GiB pool is past the default cap (75% of RAM)
 # Two models, one process: a request picks one by "model"; one without it gets "default" (bakon3's).
 # Only one fits the cards at a time, so naming the other unloads the first (park: ram never) and
 # loads the other from disk (about a minute). Their LiveBench scores tie (86.2 / 86.5 on 100 questions).
@@ -46,7 +47,7 @@ models:
     max-num-seqs: 4
     max-model-len: 262144
     placement: "expert_tiered"
-    host-pool-mib: 81920
+    host-pool-mib: 90112
     kv-cache-dtype: "fp8"          # exact for this model: the same answers as "bf16", half the cache
     ngram-placement: "disk"
     prefix-resume: "nearest"
