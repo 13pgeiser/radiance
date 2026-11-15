@@ -3550,8 +3550,8 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
      * another order. */
     (void)gemv;
     if (M <= kGgDecodeRows) {
-        /* lever D2 (r4d_ds41_ggml_mr.hip): the multi-row form when it is switched on or pinned, for the block types
-         * and widths it takes (it declines the rest to the stock kernel below); the same bits as the stock form. */
+        /* lever D2 (r4d_ds41_ggml_mr.hip): the multi-row form at the shapes its measured table names (on unless
+         * RADIANCE_DS41_GG_GEMV=0) or when pinned; it declines the rest to the stock kernel below; the same bits. */
         if (r4d_gg_mr_on()) {
             const R4dGgMrCall c{ ty, logits, (const uint16_t*)x->data, x_ld, x_al, (const uint8_t*)w->data, w_ld,
                                  y->data, y_ld, (int)M, (int)N, (int)K };
