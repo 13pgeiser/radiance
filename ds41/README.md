@@ -117,6 +117,14 @@ On four equal links, leave both unset.
   bf16. At TP2 the KV cache drops from 37.1 KB to 20.0 KB per token per card.
 - The DSpark drafter's MXFP4 experts load (a GGUF import is checked before MXFP4). DSpark is
   not enabled in these configs: on this machine it measured 38 tok/s against 49 without it.
+  - **`RADIANCE_DS41_DRAFTER_MX=1`** (lever drafter_mx, port of mikoskinen 61815e67, Apache-2.0):
+    the drafter's MXFP4 grouped GEMM in multi-row forms that launch only live experts' work and
+    dequantise each block once for all of an expert's rows, in the stock kernels' summation order,
+    so the bytes are the same. Off by default. `r4d_selftest --mxcheck` byte-compares it on a card;
+    `tests/r4d_emu ds41mx` on the host.
+  - To run DSpark: `num-speculative-tokens: 5` (the container's `dspark.block_size`; any other
+    value is refused), no `spec-ngram` (prompt lookup turns the draft head off), `draft-window:
+    adaptive` optional.
 
 - **EXL3 routed experts** (port of mikoskinen's radiance-exl3, Apache-2.0, in `exl3/`): the
   [EXL3 2.25 bpw container](https://huggingface.co/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad)
