@@ -585,9 +585,12 @@ struct MoeFP8 {
 };
 
 inline int MoeFP8::format_of(const RadEncoding& e) {
+    /* A GGUF import's llama.cpp blocks first, as the port had it: the DSpark drafter's experts are OCP MXFP4
+     * planes that ggml_type_of names (ggml type 39) and r4d_ds41_mxfp4 serves, so they must not reach the
+     * retired-MXFP4 refusal below. Any other MXFP4 container still does. */
+    if (ggml_type_of(e)) return 12;
     if (linear_is_mxfp4(e)) return 8;
     if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return 3;
-    if (ggml_type_of(e)) return 12;
     /* The computed trellis under one f32 scale a row, rotated (IQR-V4's feed-forward form). */
     if (rad_enc_is(&e, "trellis"))
         return std::strcmp(e.transform, "fwht128") == 0 && linear_w8h_mad(e) &&
