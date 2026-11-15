@@ -154,19 +154,19 @@ void r4d_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, i
 }
 /* `chain`: the chained form (r4d_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
 /* `lda` / `ldc`: the rows' pitches in elements (K and N for contiguous planes). A's fragments are
- * 8-byte loads, so its pitch is a multiple of 4; the offsets are 32-bit, so its last row is
- * addressable in 2^32 elements. */
+ * 8-byte loads, so its pitch is a multiple of 4; its offsets are 32-bit from each launch's base,
+ * so a launch takes at most 2^32 / lda rows (r4d_bf16_gemm_chunk_rows_lda). */
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
                                  int MB, long stream, bool chain, long long lda, long long ldc) {
   if (M < 1) throw std::runtime_error("r4d gemm_bf16_nt_m64: M out of range");
-  if (lda < K || ldc < N || lda % 4 || (long long)(M - 1) * lda + K >= (1ll << 32) || ldc > INT32_MAX)
+  if (lda < K || ldc < N || lda % 4 || ldc > INT32_MAX)
     throw std::runtime_error("r4d gemm_bf16_nt_m64: row pitch unsupported");
   if (WV < 1 || SK < 1 || (int64_t)WV * SK > 1024 / WAVE32)
     throw std::runtime_error("r4d gemm_bf16_nt_m64: invalid threads/block");
   if (K % ((int64_t)SK * 16))
     throw std::runtime_error("r4d gemm_bf16_nt_m64: K must be divisible by SK*16");
   if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_bf16_nt_m64: MB must be 1..4");
-  const int chunk = r4d_bf16_gemm_chunk_rows(M, N, K, MB * 16, WV * 16);
+  const int chunk = r4d_bf16_gemm_chunk_rows_lda(M, N, K, lda, MB * 16, WV * 16);
   if (!chunk) throw std::runtime_error("r4d gemm_bf16_nt_m64: invalid dimensions or weight span");
   // A chained op must publish one completion, not one per rebased launch. Existing chained
   // decode shapes (M <= 64) fit one launch; do not silently change their synchronization law.
@@ -219,12 +219,12 @@ extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
     if (rc != RAD_OK) return rc;
     if (!r4d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 16, 16)) return R4D_NO(RAD_E_SHAPE);
-    if (g.lda % 4 || (g.M - 1) * g.lda + g.K >= (1ll << 32) || g.ldc > INT32_MAX) return R4D_NO(RAD_E_STRIDE);
+    if (g.lda % 4 || g.ldc > INT32_MAX) return R4D_NO(RAD_E_STRIDE);
     Cfg c;
     rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);  /* "K divisible by SK*16" */
     if (rc != RAD_OK) return rc;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    if (chain && r4d_bf16_gemm_chunk_rows(g.M, g.N, g.K, c.mb * 16, c.wv * 16) < g.M)
+    if (chain && r4d_bf16_gemm_chunk_rows_lda(g.M, g.N, g.K, g.lda, c.mb * 16, c.wv * 16) < g.M)
       return R4D_NO(RAD_E_UNSUPPORTED);
     R4D_TRY("gemm_bf16_nt_m64",
         gemm_bf16_m64_launch(r4d_addr(g.a), r4d_addr(g.b), r4d_addr(g.y),

@@ -193,11 +193,11 @@ static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK
   if (lda < K || ldc < N || lda % 8 || ldc > INT32_MAX) return -1;
   if (SK < 1 || K % ((int64_t)SK * 16)) return -1;
   if (tile != 1 && tile != 2) return -1;
-  // 32-bit element offsets: the last row of either operand has to be addressable.
-  if ((long long)M * lda >= (1ll << 32) || (long long)N * K >= (1ll << 32)) return -1;
+  // 32-bit element offsets: W whole, and A from each launch's base (a chunk of rows).
+  if ((long long)N * K >= (1ll << 32)) return -1;
   const int spk = K / SK / 16;
   const int bt = tile == 1 ? 128 : 64;
-  const int chunk = r4d_bf16_gemm_chunk_rows(M, N, K, bt, bt);
+  const int chunk = r4d_bf16_gemm_chunk_rows_lda(M, N, K, lda, bt, bt);
   if (!chunk) return -1;
   dim3 block(256);
   auto Wp = (const unsigned short*)w;
