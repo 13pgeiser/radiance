@@ -32,7 +32,7 @@ thead th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; c
 thead th .u { display: block; text-transform: none; letter-spacing: 0; font-weight: 400; }
 tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
 tbody tr:nth-child(2) th, tbody tr:nth-child(2) td { border-bottom: 2px solid var(--line); }
-.q { font-weight: 600; }
+.q { font-weight: 600; overflow-wrap: anywhere; min-width: 200px; }
 .sub2 { font-size: 13px; color: var(--muted); }
 .id { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
 .tp { font-weight: 600; }
@@ -60,10 +60,10 @@ td.cfg code { color: var(--ink); font-size: 12px; }
         <th>Model id and config</th>
       </tr></thead>
       <tbody>
-<tr><th scope="row"><div class="q">bakon3</div><div class="sub2">GGUF · 2.83 bpw</div></th><td class="tp">TP2</td><td class="num win">47.9</td><td class="num win">91.4</td><td class="num win">1,648</td><td class="num win">1,858</td><td class="cfg"><code>deepseek-v4.1-flash</code><div>this-machine/tp2.yaml, cards 0 + 2 (both x8), 72 GiB pool, exact wire</div></td></tr>
-<tr><th scope="row"><div class="q">mikoskinen</div><div class="sub2">EXL3 · 2.25 bpw</div></th><td class="tp">TP2</td><td class="num">38.9</td><td class="num">62.3</td><td class="num">1,057</td><td class="num">1,582</td><td class="cfg"><code>deepseek-v4.1-flash-exl3</code><div>this-machine/tp2-exl3.yaml, cards 0 + 2 (both x8), 88 GiB pool, exact wire</div></td></tr>
-<tr><th scope="row"><div class="q">bakon3</div><div class="sub2">GGUF · 2.83 bpw</div></th><td class="tp">TP4</td><td class="num win">70.8</td><td class="num win">168.9</td><td class="num win">2,376</td><td class="num win">2,232</td><td class="cfg"><code>deepseek-v4.1-flash</code><div>this-machine/tp4.yaml, split 104,88,104,88, 32 GiB pool, wht6</div></td></tr>
-<tr><th scope="row"><div class="q">mikoskinen</div><div class="sub2">EXL3 · 2.25 bpw</div></th><td class="tp">TP4</td><td class="num">57.2</td><td class="num">143.4</td><td class="num">1,576</td><td class="num">2,107</td><td class="cfg"><code>deepseek-v4.1-flash-exl3</code><div>this-machine/tp4-exl3.yaml, split 106,86,106,86, 48 GiB pool, wht6</div></td></tr>
+<tr><th scope="row"><div class="q">bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad</div><div class="sub2">GGUF · 2.83 bpw</div></th><td class="tp">TP2</td><td class="num win">47.9</td><td class="num win">91.4</td><td class="num win">1,648</td><td class="num win">1,858</td><td class="cfg"><code>deepseek-v4.1-flash</code><div>this-machine/tp2.yaml, cards 0 + 2 (both x8), 72 GiB pool, exact wire</div></td></tr>
+<tr><th scope="row"><div class="q">mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad</div><div class="sub2">EXL3 · 2.25 bpw</div></th><td class="tp">TP2</td><td class="num">38.9</td><td class="num">62.3</td><td class="num">1,057</td><td class="num">1,582</td><td class="cfg"><code>deepseek-v4.1-flash-exl3</code><div>this-machine/tp2-exl3.yaml, cards 0 + 2 (both x8), 88 GiB pool, exact wire</div></td></tr>
+<tr><th scope="row"><div class="q">bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad</div><div class="sub2">GGUF · 2.83 bpw</div></th><td class="tp">TP4</td><td class="num win">70.8</td><td class="num win">168.9</td><td class="num win">2,376</td><td class="num win">2,232</td><td class="cfg"><code>deepseek-v4.1-flash</code><div>this-machine/tp4.yaml, split 104,88,104,88, 32 GiB pool, wht6</div></td></tr>
+<tr><th scope="row"><div class="q">mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad</div><div class="sub2">EXL3 · 2.25 bpw</div></th><td class="tp">TP4</td><td class="num">57.2</td><td class="num">143.4</td><td class="num">1,576</td><td class="num">2,107</td><td class="cfg"><code>deepseek-v4.1-flash-exl3</code><div>this-machine/tp4-exl3.yaml, split 106,86,106,86, 48 GiB pool, wht6</div></td></tr>
 
       </tbody>
     </table>
