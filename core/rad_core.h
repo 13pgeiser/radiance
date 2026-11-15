@@ -444,6 +444,7 @@ public:
     struct AudioGenStrings {
         /* "" for an absent template; tmpl_ref and ref_item RadAudioGenDecl's references */
         std::string name, tmpl, tmpl_plain, neg_tmpl, tmpl_ref, ref_item;
+        std::string tmpl_ref_instruct, neg_tmpl_ref;
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
@@ -848,6 +849,9 @@ struct Config {
     bool    prefill_interleave_set = false;
     int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
+    /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
+     * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
+    int64_t mixed_step_target_ms = 0;
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
@@ -1057,6 +1061,22 @@ struct Config {
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
+
+    /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------
+     *
+     * A mode, like the KL mode: the engine starts as it would to serve, then runs a fixed workload
+     * on itself -- decode by prompt category, a concurrency sweep, a prefill sweep with decode at
+     * each depth, a prompt arriving into running streams -- and writes DIR/diagnose.json and
+     * DIR/diagnose.md instead of listening. Every point is run once unmeasured and then
+     * `diagnose_runs` times. */
+    std::string diagnose;               /* --diagnose DIR */
+    int diagnose_tokens = 256;          /* --diagnose-tokens N: tokens a decode stream generates */
+    int diagnose_runs = 3;              /* --diagnose-runs N: measured runs a point */
+    std::vector<int> diagnose_concurrency = { 1, 2, 4, 8 };          /* --diagnose-concurrency */
+    std::vector<int> diagnose_prefill = { 1024, 4096, 16384, 65536 }; /* --diagnose-prefill */
+    std::string diagnose_corpus;        /* --diagnose-corpus FILE; empty is the built-in one */
+    std::string diagnose_baseline;      /* --diagnose-baseline FILE: an earlier diagnose.json to compare outputs with */
+    bool diagnose_mode() const { return !diagnose.empty(); }
 
     /* --mm-max-patches: the most patches one encoder pass carries, which bounds the largest image
      * (one image is one pass) and sizes the encoder's activations. -1 is `auto`: the default below
