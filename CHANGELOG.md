@@ -10,8 +10,8 @@ The first release under this name. It replaces `ds41-v2.0.0`.
 - **Base:** Radiance 2.0.0 with the `deepseek41` plugin (upstream PR #266). Radiance 1.17 support has
   been removed from this repository.
 - **Two model files**, each served under its own id:
-  - `deepseek-v4.1-flash` (alias `default`): bakon3's uncensored GGUF file, 2.83 bpw.
-  - `deepseek-v4.1-flash-exl3`: mikoskinen's EXL3 file, 2.25 bpw. This needs the EXL3 expert kernels,
+  - `deepseek-v4.1-flash` (alias `default`): `bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad` (GGUF, 2.83 bpw, uncensored).
+  - `deepseek-v4.1-flash-exl3`: `mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad` (EXL3, 2.25 bpw). This needs the EXL3 expert kernels,
     ported from radiance-exl3 / r9700-exact-serving into `exl3/`.
   - LiveBench (100 questions): 86.2 and 86.5, a tie.
 - **New configs:**
