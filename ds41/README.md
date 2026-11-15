@@ -118,6 +118,12 @@ On four equal links, leave both unset.
 - The DSpark drafter's MXFP4 experts load (a GGUF import is checked before MXFP4). DSpark is
   not enabled in these configs: on this machine it measured 38 tok/s against 49 without it.
 
+- **EXL3 routed experts** (port of mikoskinen's radiance-exl3, Apache-2.0, in `exl3/`): the
+  [EXL3 2.25 bpw container](https://huggingface.co/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad)
+  loads, its experts served by `exl3r4d`'s `moe_exl3_gate_up` / `moe_exl3_down`, whole on their card.
+  Its experts are 136.0 GiB against 133.5 for the uncensored container, and its K 2.5 layers' experts
+  are larger, so the uncensored split above does not carry over: `ds41/this-machine/ds41-exl3-tp4.yaml`
+  starts from the even split. Not yet measured on this machine.
 - `--spec-ngram` works on this container.
 - Two kernel grids in `libr4d/r4d_ds41_ggml.hip`: `gg_gemm` runs one block per row group, and the
   MoE dot path runs one block a CU on single-token steps.

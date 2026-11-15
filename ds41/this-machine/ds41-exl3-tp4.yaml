@@ -1,0 +1,39 @@
+# DeepSeek V4.1 Flash 1017, EXL3 2.25 bpw (mikoskinen's .rad: routed experts EXL3 from turboderp's
+# 2.25bpw branch, K 2 in layers 6-34 and K 2.5 in 0-5 and 35-39; everything else bakon3's uncensored
+# bytes) at TP4 on Radiance 2.0 with the radiance-exl3 kernels (exl3/: exl3r4d). UNMEASURED.
+# The routed experts are served by moe_exl3_gate_up / moe_exl3_down, whole experts on their rank.
+# Run from the repo root:
+#   RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/ds41-exl3-tp4.yaml
+# The startup notes say "EXL3 experts gate_up exl3k2h / down exl3k2h (mul1)" for layers 0-5 and 35-39
+# and exl3k2 for the rest.
+# Expert sizes: 362 MiB a rank's expert across the 40 layers (bakon3's: 349), 136.0 GiB in all (133.5),
+# so bakon3's split 104,88,104,88 no longer keeps the x4 cards' experts all in VRAM (88 needs about
+# 1.1 GiB more a card). Start with the even split (no environment file). For x8/x4 links try
+#   RADIANCE_EXPERT_SPLIT=106,86,106,86 R4D_AR4_SHARD_WEIGHTS=1,0,1,0
+# (an estimate from the unit sizes; a split that does not fit is refused at startup, then try
+# 108,84,108,84). host-pool-mib as the uncensored config: the even split overflows about 10 GiB.
+# The DSpark sidecars (dspark-dlw-q8_0.rad, dspark-conf.f32) are not used: DSpark is off here.
+server:
+  host: "127.0.0.1"
+  port: 8010
+cards: [0,1,2,3]
+memory:
+  gpu-headroom-mib: 96
+models:
+  deepseek-v4.1-flash-exl3:
+    model: "/run/media/adam-zhang/SERVE/models/hf/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad/deepseek-v4.1-flash-1017-exl3-2.25bpw.rad"
+    tp: 4
+    tp-wire: "wht6"               # lossy int8 for prefill all-reduce; "exact" for bit-exact output
+    max-num-seqs: 4
+    max-model-len: 262144
+    placement: "expert_tiered"
+    host-pool-mib: 32768
+    kv-cache-dtype: "fp8"          # exact for this model; frees VRAM for experts beside the 4 x 262K cache
+    ngram-placement: "disk"
+    prefix-resume: "nearest"
+    num-speculative-tokens: 16
+    spec-ngram: 16
+    spec-ngram-max: 8
+    draft-window: "adaptive"
+    max-num-batched-tokens: 2048
+    expert-profile: "ds41/expert-train.json"
