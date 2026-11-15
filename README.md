@@ -5,7 +5,8 @@
 > on two Radeon AI PRO R9700s. It is
 > [upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266) plus tuning, and it does not
 > track upstream `main`. This branch, `main-2.0`, is Radiance 2.0 (YAML configs); `main` is the
-> Radiance 1.17 version (command-line flags). See [`ds41/README.md`](ds41/README.md).
+> Radiance 1.17 version (command-line flags). To try it on two or four 32 GB RDNA4 cards, follow the
+> [Quickstart in `ds41/README.md`](ds41/README.md#quickstart): build, download, check, serve.
 
 An inference server for AMD GPUs, in C++ and HIP: language models, and image, video, speech and
 music generation. Its HTTP API speaks OpenAI's chat, completions, Responses, images, audio and video
