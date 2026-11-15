@@ -1,0 +1,28 @@
+# bakon3 TP4 with the DSpark drafter (opt-in): faster for one user, slower for several.
+# std14 on this machine (2026-11-15, x8/x4 split): decode 91.1 vs 76.0 tok/s, c1 82.2 vs 74.5, code 111 vs 74,
+# file edit 135 vs 89, but c4 125 vs 158 and prose 65 vs 72. Answers byte-identical to tp4.yaml.
+# Start it with tp4-dspark.env (drafter_mx + the q8_0 drafter sidecar, made with rad-sidecar; see README).
+server:
+  host: "127.0.0.1"
+  port: 8010
+cards: [0,1,2,3]
+memory:
+  gpu-headroom-mib: 96
+models:
+  deepseek-v4.1-flash:
+    aliases: ["default"]
+    model: "/run/media/adam-zhang/SERVE/models/hf/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad/deepseek-v4.1-flash-1017-uncensored.rad"
+    tp: 4
+    tp-wire: "wht6"               # lossy int8 for prefill all-reduce; "exact" for bit-exact output
+    max-num-seqs: 4
+    max-model-len: 262144
+    placement: "expert_tiered"
+    host-pool-mib: 32768
+    kv-cache-dtype: "fp8"          # exact for this model; frees VRAM for experts beside the 4 x 262K cache
+    ngram-placement: "disk"
+    prefix-resume: "nearest"
+    num-speculative-tokens: 5
+    draft-window: "adaptive"
+    max-num-batched-tokens: 2048
+    expert-profile: "ds41/expert-train.json"
+    chat-template-kwargs: {"enable_thinking":false}
