@@ -1675,6 +1675,13 @@ int Engine::declare() {
                  : fmt("'%s' drafts %d token(s) a step in %d serial pass(es); prompt lookup fills "
                        "in for any sequence it declines",
                        drafter_.name, drafter_.depth, drafter_.depth).c_str());
+    } else if (cfg_.n_spec > 0 && cfg_.spec_ngram > 0) {
+        /* --spec-ngram leaves the head out (RadBuildCtx::draft_head_off); the probe still names the
+         * container's head, by its stated depth, though nothing declared it. */
+        RAD_INFO("speculation: prompt lookup only (--spec-ngram %d) -- %s", cfg_.spec_ngram,
+                 arch_probe_.draft_depth > 0
+                 ? "the container's draft head is left out: not declared, loaded or placed"
+                 : "this container declares no draft head");
     } else if (cfg_.n_spec > 0) {
         RAD_INFO("speculation: prompt lookup only -- this container declares no draft head");
     }
