@@ -3,8 +3,10 @@
 # Edit before the first run:
 #   model:          where you downloaded the .rad file
 #   cards:          the two cards to use (HIP device order, as `rocm-smi` lists them); prefer slots with the widest PCIe link
-#   host-pool-mib:  pinned RAM for the experts that do not fit in VRAM, for the model in all (see ds41/README.md):
-#                   32768 suits a 64 GB machine; 73728 (all of the overflow in RAM) wants about 128 GB
+#   host-pool-mib:  pinned RAM for the experts that do not fit in VRAM, for the model in all. At TP2 about 60 GiB
+#                   of experts overflow VRAM and must all fit here: 73728 is measured (machine with 121 GiB RAM);
+#                   below about 61440 startup stops with "out of memory". With less RAM see ds41/README.md
+#                   (weights-disk-tier).
 # The author's tuned version is ds41/this-machine/ds41-tp2.yaml.
 server:
   host: "127.0.0.1"
@@ -20,7 +22,7 @@ models:
     max-num-seqs: 4
     max-model-len: 262144
     placement: "expert_tiered"
-    host-pool-mib: 32768
+    host-pool-mib: 73728
     kv-cache-dtype: "fp8"          # exact for this model: the same answers as "bf16", half the cache
     ngram-placement: "disk"
     prefix-resume: "nearest"

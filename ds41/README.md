@@ -22,9 +22,10 @@ Use `main` if you need block-FP8 or MXFP4 linear weights from another model, whi
 - **Cards:** AMD RDNA4 (`gfx1201`: Radeon AI PRO R9700, RX 9070 family), 32 GB each, two or four
   of them. The `deepseek41` kernels use RDNA4 WMMA and FP8 and are built for gfx12 only; no other
   family has been tried. 16 GB cards are untested and would hold far fewer experts.
-- **RAM:** the configs pin a host pool for the experts that do not fit in VRAM: 72 GiB at TP2,
-  32 GiB at TP4. Measured on 121 GiB; lower `host-pool-mib` on a smaller machine (more experts are
-  then read from the model file per step, which is slower).
+- **RAM:** the experts that do not fit in VRAM must fit in a pinned host pool. At TP2 that is about
+  60 GiB (the config pins 72 GiB; measured on a 121 GiB machine, so plan on 96-128 GB). At TP4 with
+  an even split it is about 8 GiB (the config pins 16 GiB). A smaller machine needs
+  `weights-disk-tier` (see Configuration).
 - **Disk:** the 251 GiB model is read in place from its file, so it should sit on a fast NVMe drive.
 - **Software:** Linux, ROCm (measured with 10.1), gcc 14, CMake and Ninja. Started from a plain shell with default
   limits (memlock 8 MB) and no extra environment, both configs serve.
@@ -58,8 +59,8 @@ Five steps from nothing to a running server on two cards. Run them from the repo
 
        build/bin/radiance --config ds41/ds41-tp2.yaml --check
 
-   Edit `ds41/ds41-tp2.yaml` first if your cards are not HIP devices 0 and 1, or if the machine has
-   about 128 GB of RAM (then set `host-pool-mib: 73728`; see Configuration).
+   Edit `ds41/ds41-tp2.yaml` first if your cards are not HIP devices 0 and 1. TP2 pins 72 GiB of RAM
+   (see Requirements); with less, see `host-pool-mib` under Configuration.
 
 5. Serve and ask:
 
@@ -75,17 +76,18 @@ For four cards, use `ds41/ds41-tp4.yaml` in steps 4 and 5.
 
 | file | for |
 |---|---|
-| `ds41/ds41-tp2.yaml` | two cards, generic: `cards: [0,1]`, 32 GiB host pool |
+| `ds41/ds41-tp2.yaml` | two cards, generic: `cards: [0,1]`, 72 GiB host pool |
 | `ds41/ds41-tp4.yaml` | four cards, generic: `cards: [0,1,2,3]`, even expert split, 16 GiB host pool |
 | `ds41/this-machine/` | the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
 
 What to change, and why:
 
 - **`host-pool-mib`** is the pinned RAM, for the whole model, that holds the experts VRAM cannot fit.
-  2.0 splits it evenly across the cards (1.17 took it per card). At TP2 about 60 GiB of experts
-  overflow VRAM: with `73728` all of them sit in RAM (the measured setup, about 128 GB of RAM);
-  with the generic `32768` the rest is read from the model file as needed, which is slower. At TP4
-  with an even split about 8 GiB overflow.
+  2.0 splits it evenly across the cards (1.17 took it per card). Every expert must sit in VRAM or in
+  this pool: at TP2 about 60 GiB overflow VRAM, so below about `61440` startup stops with "out of
+  memory" and names the shortfall. On a machine without that much RAM, `weights-disk-tier: true`
+  reads the experts that fit neither from the model file instead; each step then waits on the drive
+  (untested here). At TP4 with an even split about 8 GiB overflow.
 - **`cards`**: at TP2 use the two slots with the widest PCIe link. Experts move over it every step.
 - **`kv-cache-dtype: fp8`** gives the same answers as `bf16` with half the cache (see below).
 - **`tp-wire`**: `exact` is bit-exact. `wht6` sends the large prefill all-reduce messages as int8:
