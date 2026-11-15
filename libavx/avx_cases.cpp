@@ -1312,6 +1312,17 @@ std::vector<Case> build_cases() {
                              HI("width", 13), HF("wscale", 0.25), HS("dtype", dt),
                              HI("row_part", 2) });
         add("entry_store", { HI("M", 5), HI("n", 128), HI("block_size", 4), HS("dtype", dt) });
+        /* Block-scaled E4M3 entries (rad_kv_fp8.h): stored, attended and scored. */
+        for (const char* kf : { "e4m3_e4m3_16", "e4m3_ue8m0_32" }) {
+            add("attn_sparse_sink", { HI("M", 9), HI("heads", 3), HI("dim", 64), HI("window", 8),
+                                      HI("ratio", 4), HI("topk", 5), HF("scale", 0.125), HS("dtype", dt),
+                                      HS("latent_format", kf) });
+            add("index_score", { HI("M", 9), HI("heads", 4), HI("dim", 64), HI("ratio", 4),
+                                 HI("width", 13), HF("wscale", 0.25), HS("dtype", dt),
+                                 HS("key_format", kf) });
+            add("entry_store", { HI("M", 5), HI("n", 128), HI("block_size", 4), HS("dtype", dt),
+                                 HS("format", kf) });
+        }
         add("stream_gate_add", { HI("M", 5), HI("n", 129), HI("hc", 4), HF("eps", 1e-6),
                                  HF("gate_eps", 1e-6), HS("dtype", dt) });
         for (const char* ty : { "q8_0", "q6_K", "iq4_nl" }) {

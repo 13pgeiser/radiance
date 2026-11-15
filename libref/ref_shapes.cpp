@@ -65,6 +65,7 @@
 
 /* rad_param_find / rad_param_getdim / rad_param_gets / rad_dtype_parse. */
 #include "rad_builder.h"   /* rad_kv_row_elems */
+#include "rad_kv_fp8.h"
 #include "rad_plugin.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_N */
 #include "rad_sample.h"
@@ -1920,6 +1921,11 @@ int ref_attn_sparse_sink_shape(const RadParam* p, int n_p, int operand, RadOpdDe
     if (M <= 0 || H < 1 || Dm < 2 || win < 1 || ratio < 0 || (ratio > 0 && (topk < 1 || Dm % ratio)))
         return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
+    /* latent_format: an E4M3 entry is its rad_kv_fp8.h bytes */
+    const RadParam* lfp = rad_param_find(p, n_p, "latent_format");
+    const int lf = rad_kvf_parse(lfp && lfp->kind == RAD_P_STR ? lfp->sval : nullptr);
+    const int64_t cslots = lf > 0 ? rad_kvf_bytes(lf, Dm) : Dm;
+    if (lf < 0 || cslots < 1 || (ratio > 0 && cslots % ratio)) return RAD_E_UNSUPPORTED;
     /* One sequence; window blocks of 4 slots covering every position a row may hold. */
     const int64_t bs = 4, nb = (M + bs - 1) / bs + 1, ncb = M + 1;
     Opd o;
@@ -1928,7 +1934,7 @@ int ref_attn_sparse_sink_shape(const RadParam* p, int n_p, int operand, RadOpdDe
     o.t_idx({ 1, nb }, nb, -1, 0);                      /* window block table */
     o.t_idx({ 1 }, M + 1, -1, 0);                       /* window tokens held from the table's start */
     if (ratio > 0) {
-        o.t(D, { ncb, 1, ratio, Dm / ratio });          /* compressed cache: an entry a block */
+        o.t(lf > 0 ? (uint32_t)RAD_F8E4M3 : D, { ncb, 1, ratio, cslots / ratio });  /* compressed cache: an entry a block */
         o.t_idx({ 1, ncb }, ncb, -1, 0);                /* compressed block table */
         o.t_idx({ M, topk }, ncb, -1, 0);               /* selected compressed positions */
     } else {
@@ -1947,12 +1953,17 @@ int ref_index_score_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     if (M <= 0 || H < 1 || Dm < 1 || ratio < 1 || Dm % ratio || C < 1) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     const int64_t ncb = C + 1;
+    /* key_format: an E4M3 entry is its rad_kv_fp8.h bytes */
+    const RadParam* kfp = rad_param_find(p, n_p, "key_format");
+    const int kf = rad_kvf_parse(kfp && kfp->kind == RAD_P_STR ? kfp->sval : nullptr);
+    const int64_t kslots = kf > 0 ? rad_kvf_bytes(kf, Dm) : Dm;
+    if (kf < 0 || kslots < 1 || kslots % ratio) return RAD_E_UNSUPPORTED;
     /* A run (row_part p) scores rows [p M, p M + M) of a step that holds them. */
     const int64_t part = gi(p, n_p, "row_part", 0), Mq = part > 0 ? (part + 1) * M : M;
     Opd o;
     o.t(D, { Mq, H * Dm });                             /* q */
     o.t(D, { Mq, H });                                  /* head weights */
-    o.t(D, { ncb, 1, ratio, Dm / ratio });              /* index cache: an entry a block */
+    o.t(kf > 0 ? (uint32_t)RAD_F8E4M3 : D, { ncb, 1, ratio, kslots / ratio });  /* index cache: an entry a block */
     o.t_idx({ 1, ncb }, ncb, -1, 0);                    /* block table */
     o.t_idx({ Mq }, Mq, -1, 0);                         /* positions */
     o.t_idx({ 2 }, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU); /* cu_seqlens */
@@ -1989,10 +2000,15 @@ int ref_entry_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bs = gi(p, n_p, "block_size", 0);
     if (M <= 0 || n < 1 || bs < 1 || n % bs) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
+    /* format: an E4M3 entry is its rad_kv_fp8.h bytes */
+    const RadParam* fp = rad_param_find(p, n_p, "format");
+    const int f = rad_kvf_parse(fp && fp->kind == RAD_P_STR ? fp->sval : nullptr);
+    const int64_t ne = f > 0 ? rad_kvf_bytes(f, n) : n;
+    if (f < 0 || ne < 1 || ne % bs) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(D, { M, n });                                   /* x */
     o.t_idx({ M }, M, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE); /* page: distinct blocks */
-    o.t(D, { M, 1, bs, n / bs });                       /* cache */
+    o.t(f > 0 ? (uint32_t)RAD_F8E4M3 : D, { M, 1, bs, ne / bs });  /* cache */
     return o.finish("entry_store", operand, out);
 }
 

@@ -5,6 +5,7 @@
  * a model. */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_kv_fp8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -164,8 +165,14 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
     const int64_t ratio = p_int(a, "ratio", 0), topk = p_int(a, "topk", 0);
     const float scale = p_f32(a, "scale", 0.0f);
     const bool comp = ratio > 0;
+    /* latent_format: the compressed entries as bf16 values or block-scaled E4M3 (rad_kv_fp8.h),
+     * cslots elements of the cache's dtype an entry */
+    const int lf = rad_kvf_parse(p_str(a, "latent_format", "bf16"));
+    if (lf < 0) return RAD_E_UNSUPPORTED;
+    const int64_t cslots = lf ? rad_kvf_bytes(lf, D) : D;
     if (H < 1 || D < 2 || D > 4096 || win < 1 || ratio < 0 || topk < 0 || !std::isfinite(scale) ||
-        scale <= 0 || (comp && (!cc || !cbt || !sel || topk < 1 || D % ratio)))
+        scale <= 0 || (comp && (!cc || !cbt || !sel || topk < 1 || D % ratio || cslots < 1 ||
+                                cslots % ratio)))
         return RAD_E_SHAPE;
     if (!q.data || !wc.data || !wbt.data || !wused.data || !pos.data || !cu.data || !sink.data || !out.data ||
         q.rank != 2 || q.shape[0] < 1 || q.shape[1] != H * D || out.rank != 2 ||
@@ -174,10 +181,11 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
         sink.dtype != RAD_F32 || numel(&cu) < 2 || numel(&wused) < numel(&cu) - 1)
         return RAD_E_SHAPE;
     const int64_t cbs = comp ? cc->shape[2] : 0;
-    if (comp && (cc->rank != 4 || cc->shape[1] != 1 || cc->shape[3] * ratio != D || cbs % ratio ||
+    if (comp && (cc->rank != 4 || cc->shape[1] != 1 || cc->shape[3] * ratio != cslots || cbs % ratio ||
                  cbt->rank != 2 || sel->rank != 2 || sel->shape[0] != q.shape[0] ||
                  sel->shape[1] != topk || cbt->shape[0] != wbt.shape[0]))
         return RAD_E_SHAPE;
+    if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc))) return RAD_E_SHAPE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
     const int64_t nkeys = win + (comp ? topk : 0);
 #pragma omp parallel for schedule(dynamic)
@@ -205,8 +213,13 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
                                                                   ((c * ratio) / cbs) * laststride(cbt));
             if (blk < 0 || blk >= cc->shape[0]) continue;
             kt[(size_t)(win + t)] = cc;
-            ko[(size_t)(win + t)] = (blk * cbs + (c * ratio) % cbs) * (D / ratio);
+            ko[(size_t)(win + t)] = (blk * cbs + (c * ratio) % cbs) * (cslots / ratio);
         }
+        /* Key k's value d: its cache element, or (an E4M3 entry) code x scale, the same f32 */
+        auto kval = [&](int64_t k, int64_t d) {
+            return lf && k >= win ? rad_kvf_value(lf, (const uint8_t*)cc->data + ko[(size_t)k], D, d)
+                                  : ldt(kt[(size_t)k], ko[(size_t)k] + d);
+        };
         std::vector<float> sc((size_t)nkeys), acc((size_t)D);
         for (int64_t h = 0; h < H; ++h) {
             const int64_t qb = rowoff(&q, m, H * D) + h * D * laststride(&q);
@@ -215,7 +228,7 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
                 if (!kt[(size_t)k]) continue;
                 float dot = 0;
                 for (int64_t d = 0; d < D; ++d)
-                    dot += ldt(&q, qb + d * laststride(&q)) * ldt(kt[(size_t)k], ko[(size_t)k] + d);
+                    dot += ldt(&q, qb + d * laststride(&q)) * kval(k, d);
                 sc[(size_t)k] = dot * scale;
                 mx = std::max(mx, sc[(size_t)k]);
             }
@@ -225,7 +238,7 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
                 if (!kt[(size_t)k]) continue;
                 const float pk = std::exp(sc[(size_t)k] - mx);
                 den += pk;
-                for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += pk * ldt(kt[(size_t)k], ko[(size_t)k] + d);
+                for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += pk * kval(k, d);
             }
             den += std::exp(ldt(&sink, h * laststride(&sink)) - mx);
             const int64_t ob = rowoff(&out, m, H * D) + h * D * laststride(&out);
@@ -254,13 +267,20 @@ int ref_index_score(const RadArgs* a, RadStream) {
     const int64_t H = p_int(a, "heads", 0), Dm = p_int(a, "dim", 0), ratio = p_int(a, "ratio", 0);
     const int64_t part = p_int(a, "row_part", -1);
     const float wscale = p_f32(a, "wscale", 0.0f);
-    if (H < 1 || Dm < 1 || ratio < 1 || Dm % ratio || !std::isfinite(wscale) || q.rank != 2 ||
+    /* key_format: the index entries as bf16 values or block-scaled E4M3 (rad_kv_fp8.h), kslots
+     * elements of the cache's dtype an entry */
+    const int kf = rad_kvf_parse(p_str(a, "key_format", "bf16"));
+    if (kf < 0) return RAD_E_UNSUPPORTED;
+    const int64_t kslots = kf ? rad_kvf_bytes(kf, Dm) : Dm;
+    if (H < 1 || Dm < 1 || ratio < 1 || Dm % ratio || kslots < 1 || kslots % ratio ||
+        !std::isfinite(wscale) || q.rank != 2 ||
         q.shape[0] < 1 || q.shape[1] != H * Dm || w.rank != 2 || w.shape[0] != q.shape[0] ||
-        w.shape[1] != H || kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != Dm ||
+        w.shape[1] != H || kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != kslots ||
         kc.shape[2] % ratio || bt.rank != 2 || numel(&pos) != q.shape[0] || numel(&cu) < 2 ||
         sc.rank != 2 || sc.shape[0] < 1 || (part < 0 && sc.shape[0] != q.shape[0]) ||
         sc.shape[1] < 1 || sc.dtype != RAD_F32)
         return RAD_E_SHAPE;
+    if (kf && (kc.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&kc))) return RAD_E_SHAPE;
     const int64_t Mq = q.shape[0], M = sc.shape[0], C = sc.shape[1], S = numel(&cu) - 1, cbs = kc.shape[2];
     const int64_t row0 = part > 0 ? part * M : 0;
     const uint32_t dt = q.dtype;
@@ -280,12 +300,16 @@ int ref_index_score(const RadArgs* a, RadStream) {
             if (j < reach && col < bt.shape[1]) {
                 const int64_t blk = ld_int(bt.dtype, bt.data, rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));
                 if (blk >= 0 && blk < kc.shape[0]) {
-                    const int64_t ko = (blk * cbs + (j * ratio) % cbs) * (Dm / ratio);
+                    const int64_t ko = (blk * cbs + (j * ratio) % cbs) * (kslots / ratio);
+                    /* value d: the cache element, or (an E4M3 entry) code x scale, the same f32 */
+                    const auto kval = [&](int64_t d) {
+                        return kf ? rad_kvf_value(kf, (const uint8_t*)kc.data + ko, Dm, d) : ldt(&kc, ko + d);
+                    };
                     float acc = 0;
                     for (int64_t h = 0; h < H; ++h) {
                         float dot = 0;
                         for (int64_t d = 0; d < Dm; ++d)
-                            dot += ldt(&q, qb + (h * Dm + d) * qs) * ldt(&kc, ko + d);
+                            dot += ldt(&q, qb + (h * Dm + d) * qs) * kval(d);
                         dot = round_dt(dt, dot);
                         const float wh =
                             round_dt(dt, ldt(&w, rowoff(&w, m, H) + h * laststride(&w)) * wscale);
@@ -402,15 +426,26 @@ int ref_entry_store(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &page = a->t[1], &cache = a->t[2];
     const int64_t n = p_int(a, "n", 0), bs = p_int(a, "block_size", 0);
-    if (n < 1 || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
+    /* format: bf16 values, or each entry packed as block-scaled E4M3 (rad_kv_fp8.h) */
+    const int f = rad_kvf_parse(p_str(a, "format", "bf16"));
+    if (f < 0) return RAD_E_UNSUPPORTED;
+    const int64_t ne = f ? rad_kvf_bytes(f, n) : n;
+    if (n < 1 || ne < 1 || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
         numel(&page) < x.shape[0] || cache.rank != 4 || cache.shape[2] != bs ||
-        cache.shape[1] * cache.shape[2] * cache.shape[3] != n)
+        cache.shape[1] * cache.shape[2] * cache.shape[3] != ne)
         return RAD_E_SHAPE;
+    if (f && (cache.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&cache))) return RAD_E_SHAPE;
+    std::vector<float> row((size_t)n);
     for (int64_t w = 0; w < x.shape[0]; ++w) {
         const int64_t pg = ld_int(page.dtype, page.data, offlin(&page, w));
         if (pg < 0) continue;
         if (pg >= cache.shape[0]) return RAD_E_INVAL;
         const int64_t xb = rowoff(&x, w, n), xs = laststride(&x);
+        if (f) {
+            for (int64_t i = 0; i < n; ++i) row[(size_t)i] = ldt(&x, xb + i * xs);
+            rad_kvf_pack(f, row.data(), n, (uint8_t*)cache.data + pg * ne);
+            continue;
+        }
         for (int64_t i = 0; i < n; ++i) stt(&cache, pg * n + i, ldt(&x, xb + i * xs));
     }
     return RAD_OK;

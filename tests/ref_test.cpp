@@ -23,6 +23,7 @@
 #include "rad_philox.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_* */
 #include "rad_planes.h"
+#include "rad_kv_fp8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -621,6 +622,155 @@ TEST(index_score_gates_relu_dots_per_head_and_masks_the_future) {
     }
     CHECK(std::isinf(sc.at(2)) && sc.at(2) < 0);
     for (int j = 0; j < 3; ++j) CHECK(std::isinf(sc.at(3 + j)) && sc.at(3 + j) < 0);
+}
+
+/* Block-scaled E4M3 cache entries (rad_kv_fp8.h): DeepSeek-V4.1's compressed latent (quant_roundtrip
+ * fp4_e2m1 / e4m3 / 16) and index keys (fp4_e2m1 / ue8m0 / 32) stored by entry_store into an E4M3
+ * cache give back every bf16 value bit for bit, and attn_sparse_sink / index_score over them are
+ * the bf16 caches' bits. Blocks span magnitudes down to subnormal E4M3 scales, with all-zero and
+ * negative-zero blocks. A block quant_roundtrip did not produce still packs (lossy). */
+namespace kvf {
+/* Values of blocks of `blk` with per-block magnitudes from 2^-14 to 2^4, some zero, some -0. */
+void draw(T& x, int64_t n_rows, int64_t n, int64_t blk, uint32_t seed) {
+    uint32_t s = seed;
+    auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (float)((s >> 8) & 0xffffff) / 16777216.0f; };
+    for (int64_t r = 0; r < n_rows; ++r)
+        for (int64_t b = 0; b < n / blk; ++b) {
+            const int k = (int)(rnd() * 20.0f);
+            const float amp = k == 0 ? 0.0f : std::ldexp(1.0f, k - 15);
+            for (int64_t i = 0; i < blk; ++i) {
+                float v = (rnd() * 2.0f - 1.0f) * amp;
+                if (k <= 1 && (i & 1)) v = -0.0f;
+                x.set(r * n + b * blk + i, v);
+            }
+        }
+}
+uint32_t bits(float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; }
+}  // namespace kvf
+
+TEST(fp8_cache_entries_give_the_bf16_caches_bits) {
+    /* the packing: every quant_roundtrip block back bit for bit, the padding zero */
+    for (int f : { (int)RAD_KVF_E4M3_E4M3_16, (int)RAD_KVF_E4M3_UE8M0_32 }) {
+        const int64_t n = 512, ne = rad_kvf_bytes(f, n), rows = 64;
+        CHECK_EQ(ne, f == RAD_KVF_E4M3_E4M3_16 ? 544 : 528);
+        T x(RAD_BF16, {rows, n});
+        kvf::draw(x, rows, n, rad_kvf_block(f), 7u + (uint32_t)f);
+        for (const char* fmt : { "fp4_e2m1", "fp8_e4m3" }) {
+            if (f == RAD_KVF_E4M3_E4M3_16 && !std::strcmp(fmt, "fp8_e4m3")) continue;
+            T y(RAD_BF16, {rows, n});
+            for (int64_t i = 0; i < rows * n; ++i) y.set(i, x.at(i));
+            A q; q.t(y).i("M", rows).i("n", n).i("block", rad_kvf_block(f)).s("format", fmt)
+                .s("scale", f == RAD_KVF_E4M3_E4M3_16 ? "e4m3" : "ue8m0").s("dtype", "bf16");
+            REQUIRE_EQ(run("quant_roundtrip", q), RAD_OK);
+            std::vector<float> row((size_t)n);
+            std::vector<uint8_t> e((size_t)ne, 0xee);
+            int bad = 0;
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t i = 0; i < n; ++i) row[(size_t)i] = y.at(r * n + i);
+                rad_kvf_pack(f, row.data(), n, e.data());
+                for (int64_t i = 0; i < n; ++i)
+                    bad += kvf::bits(rad_kvf_value(f, e.data(), n, i)) != kvf::bits(row[(size_t)i]);
+                for (int64_t i = n + n / rad_kvf_block(f); i < ne; ++i) bad += e[(size_t)i] != 0;
+            }
+            CHECK_EQ(bad, 0);
+        }
+    }
+    /* not quant_roundtrip output: packed by the rule, every value close */
+    {
+        float v[16];
+        for (int i = 0; i < 16; ++i) v[i] = 0.1f + 0.01f * (float)i;
+        uint8_t c[16];
+        const uint8_t sb = rad_kvf_pack_block(RAD_KVF_E4M3_E4M3_16, v, c);
+        for (int i = 0; i < 16; ++i) {
+            const float d = rad_fp8e4m3_to_f32(c[i]) * rad_fp8e4m3_to_f32(sb);
+            CHECK(std::fabs(d - v[i]) <= 0.07f * v[i]);
+        }
+    }
+
+    /* entry_store, then attn_sparse_sink (latent, ratio 2) and index_score (keys, ratio 2) over
+     * the bf16 and the E4M3 caches: the same bits. Entry e sits in block e. */
+    const int64_t D = 512, DI = 128, H = 3, HI = 4, win = 4, ratio = 2, topk = 6, M = 5, NE = 12;
+    T lat(RAD_BF16, {NE, D}), ik(RAD_BF16, {NE, DI});
+    kvf::draw(lat, NE, D, 16, 11u);
+    kvf::draw(ik, NE, DI, 32, 13u);
+    {
+        A q; q.t(lat).i("M", NE).i("n", D).i("block", 16).s("format", "fp4_e2m1").s("scale", "e4m3").s("dtype", "bf16");
+        REQUIRE_EQ(run("quant_roundtrip", q), RAD_OK);
+        A k; k.t(ik).i("M", NE).i("n", DI).i("block", 32).s("format", "fp4_e2m1").s("scale", "ue8m0").s("dtype", "bf16");
+        REQUIRE_EQ(run("quant_roundtrip", k), RAD_OK);
+    }
+    const int64_t le = rad_kvf_bytes(RAD_KVF_E4M3_E4M3_16, D), ie = rad_kvf_bytes(RAD_KVF_E4M3_UE8M0_32, DI);
+    T page(RAD_I32, {NE});
+    for (int64_t e = 0; e < NE; ++e) st_int(RAD_I32, page.t.data, e, e);
+    T cb(RAD_BF16, {NE, 1, ratio, D / ratio}), cf(RAD_F8E4M3, {NE, 1, ratio, le / ratio});
+    T kb(RAD_BF16, {NE, 1, ratio, DI / ratio}), kf(RAD_F8E4M3, {NE, 1, ratio, ie / ratio});
+    {
+        A s1; s1.t(lat).t(page).t(cb).i("M", NE).i("n", D).i("block_size", ratio).s("dtype", "bf16");
+        REQUIRE_EQ(run("entry_store", s1), RAD_OK);
+        A s2; s2.t(lat).t(page).t(cf).i("M", NE).i("n", D).i("block_size", ratio).s("dtype", "bf16")
+            .s("format", "e4m3_e4m3_16");
+        REQUIRE_EQ(run("entry_store", s2), RAD_OK);
+        A s3; s3.t(ik).t(page).t(kb).i("M", NE).i("n", DI).i("block_size", ratio).s("dtype", "bf16");
+        REQUIRE_EQ(run("entry_store", s3), RAD_OK);
+        A s4; s4.t(ik).t(page).t(kf).i("M", NE).i("n", DI).i("block_size", ratio).s("dtype", "bf16")
+            .s("format", "e4m3_ue8m0_32");
+        REQUIRE_EQ(run("entry_store", s4), RAD_OK);
+        /* the wrong cache width is refused */
+        A s5; s5.t(lat).t(page).t(cb).i("M", NE).i("n", D).i("block_size", ratio).s("dtype", "bf16")
+            .s("format", "e4m3_e4m3_16");
+        CHECK_EQ(run("entry_store", s5), RAD_E_SHAPE);
+    }
+    int bad = 0;
+    for (int64_t e = 0; e < NE; ++e) {
+        for (int64_t d = 0; d < D; ++d)
+            bad += kvf::bits(rad_kvf_value(RAD_KVF_E4M3_E4M3_16, (const uint8_t*)cf.t.data + e * le, D, d)) !=
+                   kvf::bits(cb.at(e * D + d));
+        for (int64_t d = 0; d < DI; ++d)
+            bad += kvf::bits(rad_kvf_value(RAD_KVF_E4M3_UE8M0_32, (const uint8_t*)kf.t.data + e * ie, DI, d)) !=
+                   kvf::bits(kb.at(e * DI + d));
+    }
+    CHECK_EQ(bad, 0);
+
+    T q(RAD_BF16, {M, H * D}), wc(RAD_BF16, {4, 1, 4, D});
+    kvf::draw(q, M, H * D, 64, 17u);
+    kvf::draw(wc, 16, D, 64, 19u);
+    T wbt(RAD_I32, {1, 4}); wbt.n({3, 2, 1, 0});
+    T cbt(RAD_I32, {1, NE});
+    for (int64_t e = 0; e < NE; ++e) st_int(RAD_I32, cbt.t.data, e, (e * 5) % NE);
+    T sel(RAD_I32, {M, topk});
+    for (int64_t i = 0; i < M * topk; ++i) st_int(RAD_I32, sel.t.data, i, (i * 7) % 9 == 8 ? -1 : (i * 7) % 9);
+    T pos(RAD_I32, {M}); pos.n({8, 9, 10, 11, 12});
+    T cu(RAD_I32, {2}); cu.n({0, M});
+    T used(RAD_I32, {1}); used.n({13});
+    T sink(RAD_F32, {H}); sink.f({0.3f, -0.5f, 1.0f});
+    T ob(RAD_BF16, {M, H * D}), of(RAD_BF16, {M, H * D});
+    auto attn = [&](T& cc, T& out, const char* lf) {
+        A a; a.t(q).t(wc).t(wbt).t(used).t(cc).t(cbt).t(sel).t(pos).t(cu).t(sink).t(out).i("M", M).i("heads", H)
+            .i("dim", D).i("window", win).i("ratio", ratio).i("topk", topk).d("scale", 0.0441941738)
+            .s("dtype", "bf16");
+        if (lf) a.s("latent_format", lf);
+        return run("attn_sparse_sink", a);
+    };
+    REQUIRE_EQ(attn(cb, ob, nullptr), RAD_OK);
+    REQUIRE_EQ(attn(cf, of, "e4m3_e4m3_16"), RAD_OK);
+    CHECK(std::memcmp(ob.t.data, of.t.data, (size_t)(M * H * D * 2)) == 0);
+    CHECK_EQ(attn(cb, of, "e4m3_e4m3_16"), RAD_E_SHAPE);     /* a bf16 cache under the fp8 format */
+    CHECK_EQ(attn(cf, of, "fp4"), RAD_E_UNSUPPORTED);
+
+    T iq(RAD_BF16, {M, HI * DI}), iw(RAD_BF16, {M, HI});
+    kvf::draw(iq, M, HI * DI, 32, 23u);
+    iw.f({0.5f, -1.0f, 2.0f, 0.25f, 1.0f, 1.0f, -0.5f, 0.75f, 0.1f, 0.2f, 0.3f, 0.4f,
+          1.5f, -2.0f, 0.5f, 1.0f, 0.6f, 0.7f, 0.8f, 0.9f});
+    T sb(RAD_F32, {M, NE}), sf(RAD_F32, {M, NE});
+    auto score = [&](T& kc, T& sc, const char* kfmt) {
+        A a; a.t(iq).t(iw).t(kc).t(cbt).t(pos).t(cu).t(sc).i("M", M).i("heads", HI).i("dim", DI)
+            .i("ratio", ratio).i("width", NE).d("wscale", 0.125).s("dtype", "bf16");
+        if (kfmt) a.s("key_format", kfmt);
+        return run("index_score", a);
+    };
+    REQUIRE_EQ(score(kb, sb, nullptr), RAD_OK);
+    REQUIRE_EQ(score(kf, sf, "e4m3_ue8m0_32"), RAD_OK);
+    CHECK(std::memcmp(sb.t.data, sf.t.data, (size_t)(M * NE * 4)) == 0);
 }
 
 /* index_candidates: blocks of 8 over 20 positions. Row 0 (position 17, ratio 1) pins block 2 and

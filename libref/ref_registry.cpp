@@ -540,12 +540,14 @@ static const RadOperandSpec oQuantRoundtrip[] = { INOUT("x") };
 static const RadParamSpec pSoftmaxPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype") };
 static const RadOperandSpec oSoftmaxPool[] = { OPD("stage"), OUT("out"), OPD_O("page") };
 static const RadParamSpec pAttnSparseSink[] = { P_INT("M"), P_INT("heads"), P_INT("dim"),
-    P_INT("window"), P_INT("ratio"), P_INT("topk"), P_F64("scale"), P_STR("dtype") };
+    P_INT("window"), P_INT("ratio"), P_INT("topk"), P_F64("scale"), P_STR("dtype"),
+    P_STRO("latent_format") };
 static const RadOperandSpec oAttnSparseSink[] = { OPD("q"), OPD("window_cache"), OPD("window_bt"),
     OPD("window_used"), OPD_O("comp_cache"), OPD_O("comp_bt"), OPD_O("sel"), OPD("positions"), OPD("cu_seqlens"),
     WGT("sinks"), OUT("out") };
 static const RadParamSpec pIndexScore[] = { P_INT("M"), P_INT("heads"), P_INT("dim"),
-    P_INT("ratio"), P_INT("width"), P_F64("wscale"), P_STR("dtype"), P_INTO("row_part") };
+    P_INT("ratio"), P_INT("width"), P_F64("wscale"), P_STR("dtype"), P_INTO("row_part"),
+    P_STRO("key_format") };
 static const RadOperandSpec oIndexScore[] = { OPD("q"), OPD("w"), OPD("index_cache"), OPD("bt"),
     OPD("positions"), OPD("cu_seqlens"), OUT("score") };
 static const RadParamSpec pIndexCand[] = { P_INT("M"), P_INT("width"), P_INT("block"),
@@ -569,7 +571,8 @@ static const RadOperandSpec oLogitsGgml[] = { OPD("x"), WGT("lm_head"), OUT("log
 static const RadParamSpec pEmbedGgml[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"), P_STR("type"),
     P_STR("dtype"), P_INTO("vocab_offset"), P_F64O("mult") };
 static const RadOperandSpec oEmbedGgml[] = { OPD("tokens"), WGT("wte"), OUT("x") };
-static const RadParamSpec pEntryStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_STR("dtype") };
+static const RadParamSpec pEntryStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_STR("dtype"),
+    P_STRO("format") };
 static const RadOperandSpec oEntryStore[] = { OPD("x"), OPD("page"), INOUT("cache") };
 static const RadParamSpec pIndexTopk[] = { P_INT("M"), P_INT("width"), P_INT("topk"), P_INT("ratio"),
     P_INTO("block") };
@@ -1696,13 +1699,17 @@ static const RadOpSchema kSchemas[] = {
   "window_used[s]: block wbt[s][(j-first)/bs], cache [blocks,1,bs,dim]) and, with ratio > 0, "
   "the selected compressed entries c (tokens [c ratio, (c+1) ratio), block cbt[s][c ratio/cbs], "
   "cache [blocks,1,cbs,dim/ratio]). f32 scores q.k*scale, max floored at -1e30, "
-  "out = sum p k / (sum p + exp(sink - max)), rounded once; a row with no key is zero." },
+  "out = sum p k / (sum p + exp(sink - max)), rounded once; a row with no key is zero. "
+  "latent_format e4m3_e4m3_16 / e4m3_ue8m0_32: the compressed cache holds block-scaled E4M3 "
+  "entries (rad_kv_fp8.h; E4M3 [blocks,1,cbs,bytes/ratio]), a value code x scale in f32." },
 { "index_score", ARR(pIndexScore), ARR(oIndexScore),
   "Per row and compressed position j: sum_h relu(q_h . k_j) w_h with k_j entry j of the paged "
   "index cache and w_h = round(w * wscale); the dot, relu(dot) w_h and the f32 head sum each "
   "rounded once to dtype. "
   "j >= (pos+1)/ratio or an unmapped block scores -inf. score is f32 [M, width]. With row_part "
-  "p, score row i is step row p M + i (q, w, positions the step's; past the step -inf)." },
+  "p, score row i is step row p M + i (q, w, positions the step's; past the step -inf). "
+  "key_format e4m3_e4m3_16 / e4m3_ue8m0_32: the index cache holds block-scaled E4M3 entries "
+  "(rad_kv_fp8.h), a value code x scale in f32." },
 { "index_candidates", ARR(pIndexCand), ARR(oIndexCand),
   "Blocks of `block` positions scored by their maximum, the newest reachable block pinned to "
   "+inf, the topk_blocks highest (ties to the lower block) kept unless -inf; keep is a bit a "
@@ -1731,7 +1738,9 @@ static const RadOpSchema kSchemas[] = {
 { "entry_store", ARR(pEntryStore), ARR(oEntryStore),
   "x[w] (n values) into the whole of block page[w] of a paged cache [blocks, heads, block_size, "
   "slot], heads*block_size*slot == n, rounded once to the cache dtype; a negative page writes "
-  "nothing. Declared right after its group, its block_size sets the group's." },
+  "nothing. Declared right after its group, its block_size sets the group's. format "
+  "e4m3_e4m3_16 / e4m3_ue8m0_32: each entry packed as block-scaled E4M3 (rad_kv_fp8.h) into an "
+  "E4M3 cache, heads*block_size*slot its bytes; exact for quant_roundtrip's output." },
 { "token_map", ARR(pTokenMap), ARR(oTokenMap),
   "mapped[m] = table[ids[m]], -1 for an id outside [0, n_vocab): ids through an id table." },
 { "stream_gate_add", ARR(pStreamGate), ARR(oStreamGate),
