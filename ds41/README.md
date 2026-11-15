@@ -134,6 +134,15 @@ On four equal links, leave both unset.
     Lossy for the drafter only; the trunk verifies, so answers stay the same. `rad-sidecar` writes
     one (`rad-info --recipe` prints the recipe a sidecar was made with); a sidecar is tied to the
     container size it was read from.
+  - **`RADIANCE_DS41_DSPARK_WALK=1`** or **`=2`** (lever W1 / W1b, port of mikoskinen f28b8139,
+    be5bf4c3, 0281f7cc, eecd93af, Apache-2.0): the DSpark Markov walk over the whole vocabulary,
+    as the reference does, instead of re-ranking only the head's top `markov_top_k`. Each rank
+    scores its vocabulary shard and the ranks agree on each step's token through one all-gather
+    of a 16-byte key a sequence (`dspark_walk_step`, libr4d). `2` reads the succ rows through LDS
+    as whole lines; same bits as `1`. Unset or `0`: today's walk. The drafter only proposes, so
+    answers are unchanged; it raises acceptance (their record: +30 % tokens a step at a fixed
+    window, essay +11.9 % tok/s). `r4d_selftest --case dspark_walk_step_f32` checks it on a card
+    (its gather part needs four), `tests/r4d_emu ds41walk` on the host.
   - To run DSpark: `num-speculative-tokens: 5` (the container's `dspark.block_size`; any other
     value is refused), no `spec-ngram` (prompt lookup turns the draft head off), `draft-window:
     adaptive` optional.
