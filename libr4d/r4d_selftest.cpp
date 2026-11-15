@@ -43,6 +43,7 @@
 #include "r4d_fp8_lm.h"
 #include "r4d_iqr.h"
 #include "rad_encoding.h"
+#include "rad_kv_fp8.h"
 #include "rad_philox.h"
 #include "rad_sample.h"
 #include "rad_yarn.h"
@@ -11246,6 +11247,241 @@ void iota_cases(const Plugin& pl) {
         for (int64_t i = 0; i < n; ++i) want[(size_t)i] = (int32_t)(3 + (period ? i % period : i) * 2);
         const int64_t bad = differ(down_i32(dy, (size_t)n), want);
         ok((nm + " exact").c_str(), bad == 0, fmt("%lld entries differ", (long long)bad));
+    }
+}
+
+
+/* DeepSeek-V4.1's E4M3 KV entries (rad_kv_fp8.h). entry_store packs each entry on the device into
+ * the bytes the host packer gives; attn_sparse_sink (latent_format e4m3_e4m3_16) and index_score
+ * (key_format e4m3_ue8m0_32) over that E4M3 cache give the bf16 cache's outputs bit for bit, in
+ * every kernel form: the decode band's tiled forms (one head group a band), WMMA prefill heights,
+ * and the scalar kernel (a q row pitch off 16 bytes). The values are quant_roundtrip's: e2m1 codes
+ * x an E4M3 scale a block of 16 (the latent, subnormal scales included) or x a power of two a
+ * block of 32 (the index keys); some blocks are zero, some hold -0. */
+namespace kvf8 {
+uint32_t g_s = 0x5eed1u;
+uint32_t nxt() { g_s = g_s * 1664525u + 1013904223u; return g_s >> 8; }
+std::vector<float> draw(int64_t rows, int64_t n, int fmt) {
+    static const float e2m1[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    const int64_t blk = rad_kvf_block(fmt);
+    std::vector<float> x((size_t)(rows * n), 0.0f);
+    for (int64_t b = 0; b < rows * n / blk; ++b) {
+        const uint32_t k = nxt() % 24;
+        float sc;
+        if (fmt == RAD_KVF_E4M3_E4M3_16)
+            sc = rad_kvf_e4m3((uint8_t)(k == 2 ? 1 + nxt() % 7 : 0x10 + nxt() % 0x48));
+        else
+            sc = std::ldexp(1.0f, (int)(nxt() % 30) - 20);
+        for (int64_t i = 0; i < blk; ++i) {
+            float v = e2m1[nxt() % 8] * sc * ((nxt() & 1) ? -1.0f : 1.0f);
+            if (k == 0) v = 0.0f;
+            if (k == 1) v = (i & 1) ? -0.0f : 0.0f;
+            x[(size_t)(b * blk + i)] = v;
+        }
+    }
+    return x;
+}
+void* up_bytes(const std::vector<uint8_t>& h) {
+    void* d = dalloc(h.size());
+    if (d) st_memcpy(d, h.data(), h.size(), hipMemcpyHostToDevice);
+    return d;
+}
+std::vector<uint8_t> down_bytes(void* d, size_t n) {
+    std::vector<uint8_t> h(n);
+    st_memcpy(h.data(), d, n, hipMemcpyDeviceToHost);
+    return h;
+}
+
+/* NE entries of n values stored by entry_store into a bf16 cache and an E4M3 cache, entry e in
+ * block perm(e) (one entry a block, as DeepSeek-V4.1's groups hold them). The E4M3 cache's bytes
+ * are checked against the host packer. */
+struct Caches { void* b = nullptr; void* f = nullptr; int64_t eb = 0; bool ok = false; };
+Caches store(const Plugin& pl, const char* what, int kf, int64_t NE, int64_t n, int64_t ratio,
+             const std::vector<int32_t>& perm) {
+    Caches c;
+    const RadKernelInfo* r = find(pl, "entry_store_bf16");
+    if (!r) { ok("entry_store_bf16", false, "row absent"); return c; }
+    std::vector<float> x = draw(NE, n, kf);
+    const int64_t eb = rad_kvf_bytes(kf, n);
+    void* dx = up_bf16(x);
+    void* dp = up_i32(perm);
+    c.b = dalloc((size_t)(NE * n * 2));
+    c.f = dalloc((size_t)(NE * eb));
+    c.eb = eb;
+    if (!dx || !dp || !c.b || !c.f) { ok(what, false, "alloc"); return c; }
+    const char* fs = kf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : "e4m3_ue8m0_32";
+    const int rb = launch(r, { T(dx, RAD_BF16, { NE, n }), T(dp, RAD_I32, { NE }),
+                               T(c.b, RAD_BF16, { NE, 1, ratio, n / ratio }) },
+                          { PI("M", NE), PI("n", n), PI("block_size", ratio), PS("dtype", "bf16") });
+    const int rf = launch(r, { T(dx, RAD_BF16, { NE, n }), T(dp, RAD_I32, { NE }),
+                               T(c.f, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }) },
+                          { PI("M", NE), PI("n", n), PI("block_size", ratio), PS("dtype", "bf16"),
+                            PS("format", fs) });
+    const std::string nm = fmt("entry_store %s, %s ratio %lld", fs, what, (long long)ratio);
+    if (rb != RAD_OK || rf != RAD_OK) {
+        ok(nm.c_str(), false, fmt("rc %d / %d", rb, rf));
+        return c;
+    }
+    std::vector<uint8_t> want((size_t)(NE * eb));
+    for (int64_t e = 0; e < NE; ++e)
+        rad_kvf_pack(kf, x.data() + e * n, (int)n, want.data() + perm[(size_t)e] * eb);
+    const std::vector<uint8_t> got = down_bytes(c.f, want.size());
+    int64_t bad = 0;
+    for (size_t i = 0; i < want.size(); ++i) bad += got[i] != want[i];
+    ok((nm + ": the host packer's bytes").c_str(), bad == 0, fmt("%lld bytes differ", (long long)bad));
+    /* every entry decodes to the bf16 cache's bits */
+    const std::vector<float> cb = down_bf16(c.b, (size_t)(NE * n));
+    int64_t dif = 0;
+    for (int64_t e = 0; e < NE; ++e)
+        for (int64_t d = 0; d < n; ++d) {
+            const float v = rad_kvf_value(kf, got.data() + e * eb, (int)n, (int)d);
+            dif += std::memcmp(&v, &cb[(size_t)(e * n + d)], 4) != 0;
+        }
+    ok((nm + ": decodes to the bf16 cache's bits").c_str(), dif == 0,
+       fmt("%lld values differ", (long long)dif));
+    c.ok = bad == 0 && dif == 0;
+    return c;
+}
+
+std::vector<int32_t> perm_of(int64_t NE) {
+    std::vector<int32_t> p((size_t)NE);
+    for (int64_t e = 0; e < NE; ++e) p[(size_t)e] = (int32_t)((e * 7 + 3) % NE);
+    return p;
+}
+
+/* attn_sparse_sink at M rows of H heads (one sequence at position P0..), window 128 in blocks of
+ * 16, topk of NE compressed entries; `pitch` pads q's rows by 2 elements (the scalar kernel). */
+void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t topk, bool pitch) {
+    const RadKernelInfo* r = find(pl, "ds41_attn_sparse_sink_d512_bf16");
+    if (!r) { ok("ds41_attn_sparse_sink_d512_bf16", false, "row absent"); return; }
+    const int64_t D = 512, win = 128, bs = 16, NE = 600, P0 = 2000;
+    const std::vector<int32_t> perm = perm_of(NE);
+    const Caches c = store(pl, "latent", RAD_KVF_E4M3_E4M3_16, NE, D, ratio, perm);
+    if (!c.ok) return;
+    const int64_t used = win + M - 1, nwbt = (used + bs - 1) / bs;
+    std::vector<float> wcv = randv((size_t)(nwbt * bs * D), 1.0f);
+    std::vector<int32_t> wbt((size_t)nwbt);
+    for (int64_t i = 0; i < nwbt; ++i) wbt[(size_t)i] = (int32_t)(nwbt - 1 - i);
+    std::vector<int32_t> sel((size_t)(M * topk));
+    for (int64_t m = 0; m < M; ++m) {
+        const uint32_t st = nxt() % (uint32_t)NE;
+        for (int64_t t = 0; t < topk; ++t)
+            sel[(size_t)(m * topk + t)] = nxt() % 17 == 0 ? -1 : (int32_t)((st + t * 13) % NE);
+    }
+    std::vector<int32_t> pos((size_t)M), cu = { 0, (int32_t)M }, wu = { (int32_t)used };
+    for (int64_t m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)(P0 + m);
+    std::vector<float> sink = randv((size_t)H, 1.0f);
+    const int64_t qr = H * D + (pitch ? 2 : 0);
+    std::vector<float> q = randv((size_t)(M * qr), 1.0f);
+    void* dq = up_bf16(q);
+    void* dwc = up_bf16(wcv);
+    void* dwbt = up_i32(wbt);
+    void* dwu = up_i32(wu);
+    void* dcbt = up_i32(perm);
+    void* dsel = up_i32(sel);
+    void* dpos = up_i32(pos);
+    void* dcu = up_i32(cu);
+    void* dsk = up_f32(sink);
+    void* ob = dalloc((size_t)(M * H * D * 2));
+    void* of = dalloc((size_t)(M * H * D * 2));
+    const std::string nm = fmt("ds41 attn E4M3 latent: M %lld, %lld heads, ratio %lld, topk %lld%s",
+                               (long long)M, (long long)H, (long long)ratio, (long long)topk,
+                               pitch ? ", pitched q" : "");
+    if (!dq || !dwc || !ob || !of) { ok(nm.c_str(), false, "alloc"); return; }
+    RadTensor tq = T(dq, RAD_BF16, { M, H * D });
+    tq.stride[0] = qr;
+    auto run = [&](void* cc, void* out, bool f8) {
+        std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("window", win),
+                                     PI("ratio", ratio), PI("topk", topk), PF("scale", 0.0441941738),
+                                     PS("dtype", "bf16") };
+        if (f8) ps.push_back(PS("latent_format", "e4m3_e4m3_16"));
+        return launch(r, { tq, T(dwc, RAD_BF16, { nwbt, 1, bs, D }), T(dwbt, RAD_I32, { 1, nwbt }),
+                           T(dwu, RAD_I32, { 1 }),
+                           f8 ? T(cc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
+                              : T(cc, RAD_BF16, { NE, 1, ratio, D / ratio }),
+                           T(dcbt, RAD_I32, { 1, NE }), T(dsel, RAD_I32, { M, topk }),
+                           T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 2 }), T(dsk, RAD_F32, { H }),
+                           T(out, RAD_BF16, { M, H * D }) },
+                      ps);
+    };
+    const int rb = run(c.b, ob, false), rf = run(c.f, of, true);
+    if (rb != RAD_OK || rf != RAD_OK) { ok(nm.c_str(), false, fmt("rc %d / %d", rb, rf)); return; }
+    const std::vector<float> yb = down_bf16(ob, (size_t)(M * H * D)), yf = down_bf16(of, (size_t)(M * H * D));
+    int64_t nz = 0;
+    for (float v : yb) nz += v != 0.0f;
+    const int64_t bad = differ(yf, yb);
+    ok((nm + ": the bf16 cache's bits").c_str(), bad == 0 && nz > 0,
+       fmt("%lld of %lld differ, %lld nonzero", (long long)bad, (long long)yb.size(), (long long)nz));
+}
+
+/* index_score at M rows of H index heads over NE compressed keys. */
+void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio) {
+    const RadKernelInfo* r = find(pl, "ds41_index_score_d128_bf16");
+    if (!r) { ok("ds41_index_score_d128_bf16", false, "row absent"); return; }
+    const int64_t D = 128, NE = 600, P0 = 2000;
+    const std::vector<int32_t> perm = perm_of(NE);
+    const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
+    if (!c.ok) return;
+    std::vector<float> q = randv((size_t)(M * H * D), 1.0f), w = randv((size_t)(M * H), 1.0f);
+    std::vector<int32_t> pos((size_t)M), cu = { 0, (int32_t)M };
+    for (int64_t m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)(P0 + m);
+    void* dq = up_bf16(q);
+    void* dw = up_bf16(w);
+    void* dbt = up_i32(perm);
+    void* dpos = up_i32(pos);
+    void* dcu = up_i32(cu);
+    void* sb = dalloc((size_t)(M * NE * 4));
+    void* sf = dalloc((size_t)(M * NE * 4));
+    const std::string nm = fmt("ds41 index_score E4M3 keys: M %lld, %lld heads, ratio %lld",
+                               (long long)M, (long long)H, (long long)ratio);
+    if (!dq || !dw || !sb || !sf) { ok(nm.c_str(), false, "alloc"); return; }
+    auto run = [&](void* kc, void* sc, bool f8) {
+        std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("ratio", ratio),
+                                     PI("width", NE), PF("wscale", 0.125), PS("dtype", "bf16") };
+        if (f8) ps.push_back(PS("key_format", "e4m3_ue8m0_32"));
+        return launch(r, { T(dq, RAD_BF16, { M, H * D }), T(dw, RAD_BF16, { M, H }),
+                           f8 ? T(kc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
+                              : T(kc, RAD_BF16, { NE, 1, ratio, D / ratio }),
+                           T(dbt, RAD_I32, { 1, NE }), T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 2 }),
+                           T(sc, RAD_F32, { M, NE }) },
+                      ps);
+    };
+    const int rb = run(c.b, sb, false), rf = run(c.f, sf, true);
+    if (rb != RAD_OK || rf != RAD_OK) { ok(nm.c_str(), false, fmt("rc %d / %d", rb, rf)); return; }
+    const std::vector<float> yb = down_f32(sb, (size_t)(M * NE)), yf = down_f32(sf, (size_t)(M * NE));
+    int64_t fin = 0;
+    for (float v : yb) fin += std::isfinite(v) && v != 0.0f;
+    const int64_t bad = differ(yf, yb);
+    ok((nm + ": the bf16 cache's bits").c_str(), bad == 0 && fin > 0,
+       fmt("%lld of %lld differ, %lld finite nonzero", (long long)bad, (long long)yb.size(), (long long)fin));
+}
+}  // namespace kvf8
+
+void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
+    for (const int64_t ratio : { (int64_t)1, (int64_t)2 }) {
+        if (attn) {
+            /* the decode band: M x H at each of the tiled forms' bands (32, 64, 128, more) */
+            kvf8::attn_case(pl, 1, 16, ratio, 512, false);
+            kvf8::attn_case(pl, 1, 64, ratio, 512, false);
+            kvf8::attn_case(pl, 2, 32, ratio, 512, false);
+            kvf8::attn_case(pl, 4, 32, ratio, 300, false);
+            kvf8::attn_case(pl, 48, 64, ratio, 512, false);
+            /* WMMA heights and the scalar kernel */
+            kvf8::attn_case(pl, 64, 16, ratio, 512, false);
+            kvf8::attn_case(pl, 80, 64, ratio, 512, false);
+            kvf8::attn_case(pl, 64, 32, ratio, 512, true);
+            kvf8::attn_case(pl, 50, 8, ratio, 64, true);
+            kvf8::attn_case(pl, 49, 16, ratio, 512, true);
+        }
+        if (score) {
+            kvf8::score_case(pl, 1, 32, ratio);
+            kvf8::score_case(pl, 3, 1, ratio);
+            kvf8::score_case(pl, 3, 2, ratio);
+            kvf8::score_case(pl, 5, 64, ratio);
+            kvf8::score_case(pl, 64, 16, ratio);
+            kvf8::score_case(pl, 80, 32, ratio);
+            kvf8::score_case(pl, 64, 64, ratio);
+        }
     }
 }
 
@@ -36242,6 +36478,12 @@ static void device_phase(const Plugin& pl) {
         sel("gemm_f32_nt") || sel("layernorm_f32") || sel("gelu_f32") || sel("attn_dense_h64_f32"))
         au::breeze_reference_cases(pl);
     if (sel("frame_store")) au::frame_store_cases(pl);
+    /* DeepSeek-V4.1's E4M3 KV cache entries against its bf16 cache, bit for bit */
+    {
+        const bool es = sel("entry_store_bf16"), at = sel("ds41_attn_sparse_sink_d512_bf16");
+        const bool sc = sel("ds41_index_score_d128_bf16");
+        if (es || at || sc) au::ds41_fp8_kv_cases(pl, at || es, sc || es);
+    }
     if (sel("iota")) au::iota_cases(pl);
     if (sel("sub_i32")) au::sub_i32_cases(pl);
     if (sel("gelu_bf16")) au::gelu_case(pl);

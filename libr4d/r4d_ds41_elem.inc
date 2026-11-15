@@ -81,7 +81,7 @@ static const RadConstraint cDs41SoftmaxPool[] = {
 };
 
 static const RadParamSpec pDs41EntryStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"),
-                                                P_STR("dtype") };
+                                                P_STR("dtype"), P_STRO("format") };
 static const RadOperandSpec oDs41EntryStore[] = {
     { "x", RAD_OPD_IN, 0 }, { "page", RAD_OPD_IN, 0 }, { "cache", RAD_OPD_INOUT, 0 },
 };
@@ -211,7 +211,9 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
     SCHEMA("entry_store", pDs41EntryStore, oDs41EntryStore,
            "x[w] (n values) into the whole of block page[w] of a paged cache [blocks, heads, block_size, "
            "slot], heads*block_size*slot == n, rounded once to the cache dtype; a negative page writes "
-           "nothing. Declared right after its group, its block_size sets the group's."),
+           "nothing. Declared right after its group, its block_size sets the group's. format "
+           "e4m3_e4m3_16 / e4m3_ue8m0_32: each entry packed as block-scaled E4M3 (rad_kv_fp8.h) into an "
+           "E4M3 cache, heads*block_size*slot its bytes; exact for quant_roundtrip's output."),
     SCHEMA("router_scored_topk", pDs41RouterScored, oDs41RouterScored,
            "router_sigmoid_topk with the score function a required name: sigmoid, sqrtsoftplus "
            "(sqrt(softplus(logit)), softplus linear above 20) or softmax over all n_expert logits."),
@@ -284,7 +286,8 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41SoftmaxPool), NOTUNE,
   nullptr, nullptr, r4d_rad_softmax_pool, nullptr, nullptr, nullptr, r4d_shape_softmax_pool },
 { "entry_store_bf16", "entry_store", "attn", "one entry a block into a paged cache",
-  "any M, n and block_size; one thread an element", "bf16 x and cache, i32 page",
+  "any M, n and block_size; one thread an element (format e4m3_*: a block of an entry, packed by "
+  "rad_kv_fp8.h, libref's bytes)", "bf16 x, bf16 or E4M3 cache, i32 page",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41EntryStore), NOTUNE,
   nullptr, nullptr, r4d_rad_entry_store, nullptr, nullptr, nullptr, r4d_shape_entry_store },
 { "router_scored_topk_f32", "router_scored_topk", "moe",
