@@ -121,8 +121,14 @@ On four equal links, leave both unset.
   entries (`abi/rad_kv_fp8.h`). The model writes those values already rounded to fp8, so the cache
   holds the same numbers as bf16 and the answers are byte-identical. The sliding-window cache stays
   bf16. At TP2 the KV cache drops from 37.1 KB to 20.0 KB per token per card.
-- The DSpark drafter's MXFP4 experts load (a GGUF import is checked before MXFP4). DSpark is
-  not enabled in these configs: on this machine it measured 38 tok/s against 49 without it.
+- The DSpark drafter's MXFP4 experts load (a GGUF import is checked before MXFP4). DSpark is off in
+  the default configs and on in `this-machine/tp4-dspark.yaml` (+ `tp4-dspark.env`): with drafter_mx and
+  the q8_0 sidecar it is faster for one user and slower for four (Measured). Without drafter_mx it
+  measured 38 tok/s against 49. Make the GGUF file's sidecar once with
+  `rad-info --recipe <exl3 dir>/dspark-dlw-q8_0.rad > dlw.recipe` and
+  `rad-sidecar <uncensored .rad> -o dspark-dlw-q8_0.rad --recipe dlw.recipe --home build/radiance_home`
+  (the EXL3 repo ships its own). W1 (`DSPARK_WALK`) and D7 (`DRAFT_DEPTH0`, `DRAFT_HYBRID`) below are
+  experimental: answers byte-identical, no one-user gain measured, their four-user effect not yet measured.
   - **`RADIANCE_DS41_DRAFTER_MX=1`** (lever drafter_mx, port of mikoskinen 61815e67, Apache-2.0):
     the drafter's MXFP4 grouped GEMM in multi-row forms that launch only live experts' work and
     dequantise each block once for all of an expert's rows, in the stock kernels' summation order,
@@ -212,9 +218,29 @@ at Gen4 throughout, 2026-11-14:
 | 108,84,108,84 | 77.5 | 73.3 / 154.3 | 2,342 / 2,361 / 2,393 / 2,159 | 92 ms | 359 / 337 GB | 0 |
 | 104,88,104,88 | 78.0 | 73.7 / 158.9 | 2,351 / 2,377 / 2,399 / 2,156 | 91 ms | 266 / 246 GB | 0 |
 
+v1.1, four cards (x8/x4 split 104,88,104,88, wht6, fp8 KV), `ds41-std14`, 2026-11-15, one run each:
+
+| bakon3 GGUF | decode | 1 / 4 streams | prefill 2K / 32K / 128K | code | file edit | prose |
+|---|---|---|---|---|---|---|
+| `tp4.yaml` (prompt lookup) | 76.0 | 74.5 / 158.1 | 2,360 / 2,392 / 2,153 | 74 | 89 | 72 |
+| `tp4-dspark.yaml` (DSpark + drafter_mx + sidecar) | 91.1 | 82.2 / 125.4 | 2,114 / 2,375 / 2,143 | 111 | 135 | 65 |
+
+EXL3 at TP4 (`tp4-exl3.yaml`, split 106,86,106,86, 48 GiB pool): 57 tok/s on five greedy prompts against
+70 for the GGUF file; the x4 cards hold only about 72 of their experts a layer and stream the rest. For
+reference, mikoskinen's own engine (Docker image, their 70 switches, ETP) runs the same EXL3 file here at
+125.6 decode, 108.9 / 172.6 at 1 / 4 streams on the same benchmark. Its remaining levers (P, ETP, the
+VRAM set) are not in v1.1.
+
 ## What has and has not been tested
 
-Tested on one machine (Ryzen 9 9950X3D, 4x R9700, ROCm 10.1), 2026-11-14:
+Tested on one machine (Ryzen 9 9950X3D, 4x R9700, ROCm 10.1), 2026-11-14 and 2026-11-15:
+
+- v1.1: both files load and answer at TP4; the two-model `tp4.yaml` swaps between them on request
+  (79 s first load, 58 s to EXL3, 25 s back). LiveBench, 100 questions, thinking on: 86.2 (GGUF, our
+  engine), 86.5 (EXL3, mikoskinen's engine). drafter_mx: `r4d_selftest --mxcheck` 260 cases, 0 differ;
+  DSpark, drafter_mx, sidecar, W1 and D7 all return the same greedy answers as prompt lookup.
+- Not run for v1.1: TP2 with the EXL3 file (`tp2-exl3.yaml`, 80 GiB pool, untested), LiveBench on this
+  engine's EXL3 path, more than one benchmark run per row.
 
 - TP2 and TP4 start from the README commands as written and answer correctly.
 - BetterBench runs above: up to 4 concurrent sequences, prompts up to 94K tokens, thinking off.
