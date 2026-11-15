@@ -23,7 +23,7 @@ models:
     max-model-len: 262144
     placement: "expert_tiered"
     host-pool-mib: 32768
-    kv-cache-dtype: "bf16"
+    kv-cache-dtype: "fp8"          # exact for this model; frees VRAM for experts beside the 4 x 262K cache
     ngram-placement: "disk"
     prefix-resume: "nearest"
     num-speculative-tokens: 16
