@@ -53,14 +53,10 @@ endif()
 add_test(NAME exl3_c_vs_ref COMMAND ${_py} ${_tests}/test_c_vs_ref.py $<TARGET_FILE:exl3_common_shared>)
 add_test(NAME exl3_golden_header
          COMMAND ${_py} ${_tests}/gen_golden_h.py ${_tests}/data/exl3_golden.npz ${_tests}/exl3_golden.h --check)
-# The twin against trellis.py itself: give EXL3_TRELLIS_PY (exl3-moe's exl3_moe/kernels/trellis.py) in the
-# environment ctest runs in; SKIPPED otherwise.
-add_test(NAME exl3_ref_vs_trellis_py COMMAND ${_py} ${_tests}/test_ref_vs_trellis_py.py)
-# Real turboderp tensors: give EXL3_REAL_EXTRACT (a .safetensors of exllamav3 tensors); SKIPPED otherwise.
-add_test(NAME exl3_real_extract COMMAND ${_py} ${_tests}/test_real_extract.py $<TARGET_FILE:exl3_common_shared>)
-
-set_tests_properties(exl3_decode_test exl3_layout_test exl3_link_test exl3_c_vs_ref exl3_golden_header exl3_ref_vs_trellis_py
-                     exl3_real_extract PROPERTIES LABELS host SKIP_RETURN_CODE 77)
+# Upstream's exl3_ref_vs_trellis_py (needs torch and exl3-moe's trellis.py) and exl3_real_extract (needs real
+# turboderp tensors) are not part of radiance's tree.
+set_tests_properties(exl3_decode_test exl3_layout_test exl3_link_test exl3_c_vs_ref exl3_golden_header
+                     PROPERTIES LABELS host SKIP_RETURN_CODE 77)
 # no __pycache__ written into the source tree by a test run
-set_tests_properties(exl3_c_vs_ref exl3_golden_header exl3_ref_vs_trellis_py exl3_real_extract
+set_tests_properties(exl3_c_vs_ref exl3_golden_header
                      PROPERTIES ENVIRONMENT PYTHONDONTWRITEBYTECODE=1)

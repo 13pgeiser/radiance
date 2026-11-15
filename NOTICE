@@ -266,3 +266,12 @@ f88f8d9104726747791283ab156d2fcdb29e90a7:
 https://huggingface.co/nvidia/Nemotron-3.5-Rerank-8B-BF16/tree/f88f8d9104726747791283ab156d2fcdb29e90a7
 It is covered by the same retained OpenMDW-1.1 license.
 Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+radiance-exl3
+-------------
+
+exl3/ is radiance-exl3 (Copyright 2026 Dylan Johnston, Apache-2.0; exl3/LICENSE and exl3/NOTICE),
+imported from mikoskinen/r9700-exact-serving: the EXL3 kernel libraries exl3r4d and exl3ref, the
+exl3 quantiser and their common decode. arch/common/exl3/ carries copies of three of its headers.
+Its EXL3 decode is a transcription of exllamav3's (Copyright (c) 2025 Turboderp, MIT License), whose
+notice exl3/NOTICE reproduces.
