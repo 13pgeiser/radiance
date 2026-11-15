@@ -1,6 +1,8 @@
 # DeepSeek V4.1 Flash 1017, EXL3 2.25 bpw (mikoskinen's .rad: routed experts EXL3 from turboderp's
 # 2.25bpw branch, K 2 in layers 6-34 and K 2.5 in 0-5 and 35-39; everything else bakon3's uncensored
-# bytes) at TP4 on Radiance 2.0 with the radiance-exl3 kernels (exl3/: exl3r4d). UNMEASURED.
+# bytes) at TP4 on Radiance 2.0 with the radiance-exl3 kernels (exl3/: exl3r4d).
+# First run 2026-11-15 (split 106,86,106,86, pool 48 GiB): coherent answers, 56.6 tok/s probe decode.
+# At 86 a layer the x4 cards hold only about 72 of their experts in VRAM and stream the rest.
 # The routed experts are served by moe_exl3_gate_up / moe_exl3_down, whole experts on their rank.
 # Run from the repo root:
 #   RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/ds41-exl3-tp4.yaml
@@ -27,7 +29,7 @@ models:
     max-num-seqs: 4
     max-model-len: 262144
     placement: "expert_tiered"
-    host-pool-mib: 32768
+    host-pool-mib: 49152
     kv-cache-dtype: "fp8"          # exact for this model; frees VRAM for experts beside the 4 x 262K cache
     ngram-placement: "disk"
     prefix-resume: "nearest"
@@ -37,3 +39,4 @@ models:
     draft-window: "adaptive"
     max-num-batched-tokens: 2048
     expert-profile: "ds41/expert-train.json"
+    chat-template-kwargs: {"enable_thinking":false}
