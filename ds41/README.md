@@ -60,11 +60,15 @@ engine promoting the hot experts.
 
 ### Four cards (`ds41-tp4.yaml` + `ds41-tp4.env`)
 
-Not yet run on 2.0. It carries over the 1.17 four-card profile that measured 80.7 tok/s: cards in
-slot order `[0,1,2,3]`, `host-pool-mib: 32768`, and the two link settings in `ds41-tp4.env`, which
-must be in the environment:
+Cards in slot order `[0,1,2,3]` (x8, x4 riser, x8, x4 riser), `host-pool-mib: 32768`, `tp-wire:
+"wht6"`, `kv-cache-dtype: "fp8"`, and the two link settings in `ds41-tp4.env`, which must be in the
+environment:
 
-    set -a; . ds41/ds41-tp4.env; set +a      # RADIANCE_EXPERT_SPLIT=108,84,108,84  R4D_AR4_SHARD_WEIGHTS=1,0,1,0
+    set -a; . ds41/ds41-tp4.env; set +a      # RADIANCE_EXPERT_SPLIT=104,88,104,88  R4D_AR4_SHARD_WEIGHTS=1,0,1,0
+
+The split gives each x4 card only as many experts as fit in its VRAM, so no expert is ever copied
+over a riser link; the x8 cards hold the rest and stream their overflow from RAM. With the fp8 cache a
+card holds 3,573 expert units, so the riser cards take 88 experts a layer (1.17's bf16 cache: 84).
     RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp4.yaml
 
 ## What this fork changes
@@ -119,8 +123,17 @@ Ryzen 9 9950X3D, 121 GiB RAM, R9700 32 GiB cards at 240 W, ROCm 10.1. BetterBenc
 between runs. The multi-row GEMV pays off when several requests decode together: 2.0 serves 2 and 3
 streams 7% faster than 1.17.
 
-Four cards on 1.17 (link-safe profile, exact wire): 80.7 tok/s decode, aggregate 77.0 / 110.7 /
-134.2, prefill 2,400 / 2,475 / 2,457, first token 102 ms.
+Four cards (link-safe profile), standard BetterBench at concurrency 1 and 4 (`ds41-std14`), M2B link
+at Gen4 throughout, 2026-11-14:
+
+| split (2.0, wht6, fp8 KV) | decode | 1 / 4 streams | prefill 1.5K / 5.9K / 23.5K / 94K | first token | experts into each x8 card | into x4 cards |
+|---|---|---|---|---|---|---|
+| 108,84,108,84 | 77.5 | 73.3 / 154.3 | 2,342 / 2,361 / 2,393 / 2,159 | 92 ms | 359 / 337 GB | 0 |
+| 104,88,104,88 | 78.0 | 73.7 / 158.9 | 2,351 / 2,377 / 2,399 / 2,156 | 91 ms | 266 / 246 GB | 0 |
+
+Four cards on 1.17 (compact BetterBench, every link at Gen5): 80.7 tok/s decode, aggregate 77.0 /
+110.7 / 134.2 at 1 / 2 / 3 streams, prefill 2,579 / 2,697 / 2,726 with wht6, first token about 100 ms.
+The two benchmarks differ in corpus passes and concurrency, and M2B was at Gen4 for the 2.0 runs.
 
 ## Known problems
 
