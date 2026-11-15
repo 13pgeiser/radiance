@@ -1,11 +1,17 @@
 # DeepSeek-V4.1-Flash on R9700s
 
-This fork runs
-[bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad)
-(`deepseek-v4.1-flash-1017-uncensored.rad`, 251 GiB) on Radeon AI PRO R9700s. It is
-[upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266) (the `deepseek41` plugin)
-plus tuning, on Radiance 2.0: one YAML file configures a server (`radiance --config FILE`), and every
-other model and feature behaves as upstream 2.0.
+Radiance-DS4.1 v1.1 runs DeepSeek-V4.1-Flash-1017 on Radeon AI PRO R9700s, in either of two files:
+
+| model id | file | experts | LiveBench (100 q) |
+|---|---|---|---|
+| `deepseek-v4.1-flash` (alias `default`) | [bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad), `deepseek-v4.1-flash-1017-uncensored.rad`, 251 GiB | GGUF, 2.83 bpw | 86.2 |
+| `deepseek-v4.1-flash-exl3` | [mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad](https://huggingface.co/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad), `deepseek-v4.1-flash-1017-exl3-2.25bpw.rad` | EXL3, 2.25 bpw | 86.5 |
+
+The scores tie within noise (difference +0.2, 95% range -4.0 to +4.8); on this fork the GGUF file is the
+faster one, so it is the default. It is [upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266)
+(the `deepseek41` plugin) plus tuning, the EXL3 expert kernels ported from mikoskinen's radiance-exl3 and
+r9700-exact-serving (Apache-2.0), on Radiance 2.0: one YAML file configures a server
+(`radiance --config FILE`), and every other model and feature behaves as upstream 2.0.
 
 ## Requirements
 
@@ -47,28 +53,28 @@ Five steps from nothing to a running server on two cards. Run them from the repo
 
 4. Check the config. It parses, validates and plans, but serves nothing:
 
-       build/bin/radiance --config ds41/ds41-tp2.yaml --check
+       build/bin/radiance --config ds41/tp2.yaml --check
 
-   Edit `ds41/ds41-tp2.yaml` first if your cards are not HIP devices 0 and 1. TP2 pins 72 GiB of RAM
+   Edit `ds41/tp2.yaml` first if your cards are not HIP devices 0 and 1. TP2 pins 72 GiB of RAM
    (see Requirements); with less, see `host-pool-mib` under Configuration.
 
 5. Serve and ask:
 
-       RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp2.yaml
+       RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/tp2.yaml
        curl -s http://127.0.0.1:8010/v1/chat/completions -H 'Content-Type: application/json' \
-         -d '{"model":"deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"Name three primes."}],"max_tokens":40}'
+         -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Name three primes."}],"max_tokens":40}'
 
    The first start reads the model file, so it takes longer than later ones.
 
-For four cards, use `ds41/ds41-tp4.yaml` in steps 4 and 5.
+For four cards, use `ds41/tp4.yaml` in steps 4 and 5.
 
 ## Configuration
 
 | file | for |
 |---|---|
-| `ds41/ds41-tp2.yaml` | two cards, generic: `cards: [0,1]`, 72 GiB host pool |
-| `ds41/ds41-tp4.yaml` | four cards, generic: `cards: [0,1,2,3]`, even expert split, 16 GiB host pool |
-| `ds41/this-machine/` | the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
+| `ds41/tp2.yaml` | two cards, generic: `cards: [0,1]`, both models (72 GiB host pool for the GGUF file, 80 GiB for EXL3) |
+| `ds41/tp4.yaml` | four cards, generic: `cards: [0,1,2,3]`, even expert split, both models (16 / 48 GiB host pool) |
+| `ds41/this-machine/` | `tp2.yaml`, `tp4.yaml` (GGUF), `tp2-exl3.yaml`, `tp4-exl3.yaml`, `tp4-x8x4.env`: one model a file, since the split and sidecar switches are process-wide; the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
 
 What to change, and why:
 
@@ -88,11 +94,11 @@ What to change, and why:
 ### Four cards on unequal links
 
 On a board where some cards sit on narrower links (here two x8 slots and two x4 M.2 risers), two
-environment settings keep the slow links nearly idle. `ds41/this-machine/ds41-tp4-x8x4.env` holds
+environment settings keep the slow links nearly idle. `ds41/this-machine/tp4-x8x4.env` holds
 them for slots in the order x8, x4, x8, x4:
 
-    set -a; . ds41/this-machine/ds41-tp4-x8x4.env; set +a
-    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/ds41-tp4.yaml
+    set -a; . ds41/this-machine/tp4-x8x4.env; set +a
+    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/tp4.yaml
 
 - `RADIANCE_EXPERT_SPLIT=104,88,104,88` sets how many experts per layer each card holds, in card
   order. A card given 88 holds all of its experts in VRAM, so none are ever copied over its link.
@@ -136,7 +142,7 @@ On four equal links, leave both unset.
   [EXL3 2.25 bpw container](https://huggingface.co/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad)
   loads, its experts served by `exl3r4d`'s `moe_exl3_gate_up` / `moe_exl3_down`, whole on their card.
   Its experts are 136.0 GiB against 133.5 for the uncensored container, and its K 2.5 layers' experts
-  are larger, so the uncensored split above does not carry over: `ds41/this-machine/ds41-exl3-tp4.yaml`
+  are larger, so the uncensored split above does not carry over: `ds41/this-machine/tp4-exl3.yaml`
   starts from the even split. Not yet measured on this machine.
 - `--spec-ngram` works on this container.
 - Two kernel grids in `libr4d/r4d_ds41_ggml.hip`: `gg_gemm` runs one block per row group, and the
@@ -202,8 +208,8 @@ other card families, other machines. The TP4 split and shard weights assume this
 
 ## Files
 
-- `ds41-tp2.yaml`, `ds41-tp4.yaml`: the generic 2.0 configs (Quickstart).
-- `this-machine/`: the author's tuned 2.0 configs and `ds41-tp4-x8x4.env` for x8/x4/x8/x4 slots.
+- `tp2.yaml`, `tp4.yaml`: the generic 2.0 configs (Quickstart).
+- `this-machine/`: the author's tuned 2.0 configs and `tp4-x8x4.env` for x8/x4/x8/x4 slots.
 - `expert-train.json`: the warm-start expert ranking the configs load.
 - `bench-ds41.sh`, `ds41-compact.json`: one compact BetterBench run against a server on port 8010.
 - `compact_report.py`: trims a BetterBench `results.html` to a short header and uniform result cards.
