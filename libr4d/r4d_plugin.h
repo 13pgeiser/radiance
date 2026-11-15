@@ -1096,6 +1096,7 @@ int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadF
 #include "r4d_ds41_sparse.h"
 #include "r4d_ds41_ggml.h"
 #include "r4d_ds41_mxfp4.h"
+#include "r4d_ds41_walk.h"
 
 }  /* extern "C" */
 
