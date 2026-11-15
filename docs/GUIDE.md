@@ -3954,7 +3954,7 @@ non-commercial use only, and BreezeBlue counts hosting it as an API as commercia
 
 #### Speech: drama-3
 
-drama-3's published container is listed under README.md's "Not served by this version"; what
+drama-3's published container is listed under RADIANCE.md's "Not served by this version"; what
 follows is the route a drama-3 container answers.
 
 ```yaml

@@ -1,72 +1,8 @@
-# DeepSeek-V4.1-Flash on R9700s
+# DS4.1 notes: configuration, tuning and measurements
 
-Radiance-DS4.1 v1.1 runs DeepSeek-V4.1-Flash-1017 on Radeon AI PRO R9700s, in either of two files:
-
-| model id | file | experts | LiveBench (100 q) |
-|---|---|---|---|
-| `deepseek-v4.1-flash` (alias `default`) | [bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad), `deepseek-v4.1-flash-1017-uncensored.rad`, 251 GiB | GGUF, 2.83 bpw | 86.2 |
-| `deepseek-v4.1-flash-exl3` | [mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad](https://huggingface.co/mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad), `deepseek-v4.1-flash-1017-exl3-2.25bpw.rad` | EXL3, 2.25 bpw | 86.5 |
-
-The scores tie within noise (difference +0.2, 95% range -4.0 to +4.8); on this fork the GGUF file is the
-faster one, so it is the default. It is [upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266)
-(the `deepseek41` plugin) plus tuning, the EXL3 expert kernels ported from mikoskinen's radiance-exl3 and
-r9700-exact-serving (Apache-2.0), on Radiance 2.0: one YAML file configures a server
-(`radiance --config FILE`), and every other model and feature behaves as upstream 2.0.
-
-## Requirements
-
-- **Cards:** AMD RDNA4 (`gfx1201`: Radeon AI PRO R9700, RX 9070 family), 32 GB each, two or four
-  of them. The `deepseek41` kernels use RDNA4 WMMA and FP8 and are built for gfx12 only; no other
-  family has been tried. 16 GB cards are untested and would hold far fewer experts.
-- **RAM:** the experts that do not fit in VRAM must fit in a pinned host pool. At TP2 that is about
-  60 GiB (the config pins 72 GiB; measured on a 121 GiB machine, so plan on 96-128 GB). At TP4 with
-  an even split it is about 8 GiB (the config pins 16 GiB). A smaller machine needs
-  `weights-disk-tier` (see Configuration).
-- **Disk:** the 251 GiB model is read in place from its file, so it should sit on a fast NVMe drive.
-- **Software:** Linux, ROCm (measured with 10.1), gcc 14, CMake and Ninja. Started from a plain shell with default
-  limits (memlock 8 MB) and no extra environment, both configs serve.
-
-## Quickstart
-
-Five steps from nothing to a running server on two cards. Run them from the repo root.
-
-1. Get the code:
-
-       git clone https://codeberg.org/Dad_Vibes/radiance-ds4.1-vibes.git
-       cd radiance-ds4.1-vibes
-
-2. Build. Set `ROCM` to your ROCm install:
-
-       ROCM=/opt/rocm
-       export ROCM_PATH=$ROCM HIP_PATH=$ROCM PATH=$ROCM/bin:$PATH CC=gcc-14 CXX=g++-14
-       cmake -S . -B build -G Ninja -DRAD_WITH_HIP=ON -DRAD_GPU_TARGETS=gfx1201 \
-           -DCMAKE_PREFIX_PATH=$ROCM -DCMAKE_HIP_COMPILER=$ROCM/lib/llvm/bin/clang++ \
-           -DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM -DCMAKE_HIP_FLAGS=--rocm-path=$ROCM
-       cmake --build build
-
-3. Download the model (251 GiB) into `models/`, where the configs look for it:
-
-       pip install -U huggingface_hub
-       hf download bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad --local-dir models
-
-   To keep it elsewhere, change `model:` in the config instead.
-
-4. Check the config. It parses, validates and plans, but serves nothing:
-
-       build/bin/radiance --config ds41/tp2.yaml --check
-
-   Edit `ds41/tp2.yaml` first if your cards are not HIP devices 0 and 1. TP2 pins 72 GiB of RAM
-   (see Requirements); with less, see `host-pool-mib` under Configuration.
-
-5. Serve and ask:
-
-       RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/tp2.yaml
-       curl -s http://127.0.0.1:8010/v1/chat/completions -H 'Content-Type: application/json' \
-         -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Name three primes."}],"max_tokens":40}'
-
-   The first start reads the model file, so it takes longer than later ones.
-
-For four cards, use `ds41/tp4.yaml` in steps 4 and 5.
+The fork's overview, install steps, model list and the full list of flags are in the
+[top-level README](../README.md). This file holds the detail behind them: what each config setting does,
+how the fork's changes work, and every measurement.
 
 ## Configuration
 
@@ -74,7 +10,7 @@ For four cards, use `ds41/tp4.yaml` in steps 4 and 5.
 |---|---|
 | `ds41/tp2.yaml` | two cards, generic: `cards: [0,1]`, both models (72 GiB host pool for the GGUF file, 80 GiB for EXL3) |
 | `ds41/tp4.yaml` | four cards, generic: `cards: [0,1,2,3]`, even expert split, both models (16 / 48 GiB host pool) |
-| `ds41/this-machine/` | `tp2.yaml`, `tp4.yaml` (GGUF), `tp2-exl3.yaml`, `tp4-exl3.yaml`, `tp4-x8x4.env`: one model a file, since the split and sidecar switches are process-wide; the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
+| `ds41/this-machine/` | `tp2.yaml`, `tp4.yaml` (GGUF), `tp2-exl3.yaml`, `tp4-exl3.yaml`, `tp4-dspark.yaml`, `tp4-x8x4.env`, `tp4-dspark.env`: one model a file, since the split and sidecar switches are process-wide; the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
 
 What to change, and why:
 
@@ -261,8 +197,8 @@ other card families, other machines. The TP4 split and shard weights assume this
 
 ## Files
 
-- `tp2.yaml`, `tp4.yaml`: the generic 2.0 configs (Quickstart).
-- `this-machine/`: the author's tuned 2.0 configs and `tp4-x8x4.env` for x8/x4/x8/x4 slots.
+- `tp2.yaml`, `tp4.yaml`: the generic 2.0 configs (see the top-level README, Install).
+- `this-machine/`: the author's tuned configs: `tp2.yaml`, `tp4.yaml` (GGUF), `tp2-exl3.yaml`, `tp4-exl3.yaml`, `tp4-dspark.yaml` (opt-in DSpark), with `tp4-x8x4.env` for x8/x4/x8/x4 slots and `tp4-dspark.env`.
 - `expert-train.json`: the warm-start expert ranking the configs load.
 - `bench-ds41.sh`, `ds41-compact.json`: one compact BetterBench run against a server on port 8010.
 - `compact_report.py`: trims a BetterBench `results.html` to a short header and uniform result cards.
