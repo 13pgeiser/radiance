@@ -1107,9 +1107,13 @@ drafter at 1 / 4 / 8 sequences on two R9700s: Qwen3.6-35B-A3B 10.22 / 11.56 / 12
 Qwen3.8-Flash-Next 10.40 / 12.85 / 15.58. The row's layout and the kernels that read it are in
 [OPS.md](OPS.md#the-kv-cache-operand).
 
-`kv-cache-dtype: fp8` is GLM-5.3-Flash's alone (`glm5next`): it narrows the latent-attention cache
-to E4M3 at a descale of 1 (half its bf16 size); the DSA index, its key tail and the KDA caches keep
-their own widths. Every other model refuses it, naming `i8`.
+`kv-cache-dtype: fp8` serves two models. On GLM-5.3-Flash (`glm5next`) it narrows the
+latent-attention cache to E4M3 at a descale of 1 (half its bf16 size); the DSA index, its key tail and
+the KDA caches keep their own widths. On DeepSeek-V4.1 (`deepseek41`) it stores the compressed latent
+and the index keys as block-scaled E4M3 entries (544 bytes for the latent's 1024, 144 for the keys'
+256; [OPS.md](OPS.md#attention)), which hold quant_roundtrip's values exactly: the output is the
+bf16 cache's bit for bit. Its window and the compressor's tail stay bf16 and f32. Every other model
+refuses it, naming `i8`.
 
 **Many sequences.** Every model here serves `max-num-seqs` up to 32. A sequence holds only the
 blocks its tokens occupy, but two costs exist per sequence regardless:
@@ -2628,7 +2632,7 @@ switch is set with `true`. The fleet's own keys (a model's `aliases`, `priority`
 |---|---|---|
 | `memory.gpu-headroom-mib: N` | 96 | VRAM left unclaimed on every card |
 | `memory.gpu-memory-mib: N` | 0 (use `memory.gpu-headroom-mib`) | VRAM claimed on every card; inverse of `memory.gpu-headroom-mib`. Give one (§4.3) |
-| `kv-cache-dtype: T` | bf16 | `bf16` or `i8`, the int8 cache at half the bytes; `fp8` on GLM-5.3-Flash alone (§4.4) |
+| `kv-cache-dtype: T` | bf16 | `bf16` or `i8`, the int8 cache at half the bytes; `fp8` on GLM-5.3-Flash and DeepSeek-V4.1 (exact there) alone (§4.4) |
 | `state-cache-dtype: T` | f32 | `f32` or `f16`: the recurrent (delta-net) state cache; f16 halves the state memory and is lossy, `qwen35` plugins only (§4.4) |
 | `host-pool-mib: N` | 0 | pinned host tier for weights, in all: the ranks of a model pin equal shares of it (N / `tp` each) |
 | `kv-resident: N` | 0 (off) | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing. Ignored with a warning on an architecture that cannot stream (§4.4.1, [KV-STREAMING.md](KV-STREAMING.md)) |
