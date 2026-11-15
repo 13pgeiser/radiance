@@ -1,5 +1,5 @@
 #!/bin/sh
-# One compact BetterBench run against ds41/serve-ds41.sh (port 8010), with the vendored harness.
+# One compact BetterBench run against a DS4.1 server on port 8010, with the vendored harness.
 # Results: <SERVE>/bench/radiance-linux/<YYYYMMDD>-radiance-<ver>-srcbuild-ds41-compact/runs/<time>-<label>/
 #   ds41/bench-ds41.sh [label]
 set -eu
