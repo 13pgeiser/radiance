@@ -122,6 +122,12 @@ On four equal links, leave both unset.
     dequantise each block once for all of an expert's rows, in the stock kernels' summation order,
     so the bytes are the same. Off by default. `r4d_selftest --mxcheck` byte-compares it on a card;
     `tests/r4d_emu ds41mx` on the host.
+  - **`RADIANCE_WEIGHT_SIDECAR=FILE`** (lever DLW, port of mikoskinen df860485): a small `.rad`
+    whose entries stand in for the container's of the same name and shape. The EXL3 container's
+    `dspark-dlw-q8_0.rad` serves the drafter's bf16 linears as q8_0 (572 MiB instead of about 1.05 GiB of bf16).
+    Lossy for the drafter only; the trunk verifies, so answers stay the same. `rad-sidecar` writes
+    one (`rad-info --recipe` prints the recipe a sidecar was made with); a sidecar is tied to the
+    container size it was read from.
   - To run DSpark: `num-speculative-tokens: 5` (the container's `dspark.block_size`; any other
     value is refused), no `spec-ngram` (prompt lookup turns the draft head off), `draft-window:
     adaptive` optional.
