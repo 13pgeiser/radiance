@@ -939,8 +939,9 @@ struct Config {
     /* --kv-cache-dtype bf16|i8|fp8. i8 keeps K and V as int8 codes with one f16 scale each per
      * (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
      * production context. fp8 is an E4M3 cache, served only where the plugin's probe says so
-     * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention). Each changes the model's output
-     * slightly, so it is explicit and bf16 is the default. No "auto": it would always resolve to
+     * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention; DeepSeek-V4.1's compressed latent
+     * and index keys, which E4M3 entries hold exactly). i8 and GLM-5.3's fp8 change the model's
+     * output slightly, so the dtype is explicit and bf16 is the default. No "auto": it would always resolve to
      * bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";
     std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 */

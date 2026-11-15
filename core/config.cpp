@@ -99,7 +99,8 @@ static const Flag g_flags[] = {
                                         "Not with --gpu-memory-mib" },
     { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | fp8 -- i8 halves what a token of\n"
                                         "context costs: K and V as int8 with one scale each per token\n"
-                                        "and head. fp8 (E4M3) is GLM-5.3's latent cache only" },
+                                        "and head. fp8 (E4M3): GLM-5.3's latent cache; DeepSeek-V4.1's\n"
+                                        "compressed latent and index keys, exact (the bf16 cache's bits)" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
                                         "f16 halves the state pool, its checkpoints and its traffic,\n"
                                         "and is lossy; the qwen35 plugins serve it" },

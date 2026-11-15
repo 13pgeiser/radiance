@@ -1708,7 +1708,8 @@ typedef struct RadArchProbe {
      * keeps no KV. */
     int32_t gen_video;
     /* Nonzero when the plugin serves an E4M3 cache for this model (--kv-cache-dtype fp8,
-     * RadBuildCtx::kv_dtype RAD_F8E4M3): GLM-5.3's latent attention. The engine refuses the flag
+     * RadBuildCtx::kv_dtype RAD_F8E4M3): GLM-5.3's latent attention, DeepSeek-V4.1's compressed
+     * latent and index keys (block-scaled entries, rad_kv_fp8.h). The engine refuses the flag
      * for a plugin that leaves it zero, naming the int8 cache every paged attention serves. */
     int32_t kv_fp8_ok;
 

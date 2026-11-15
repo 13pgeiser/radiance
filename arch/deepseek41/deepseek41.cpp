@@ -26,6 +26,7 @@
 #include <arch/rad_block_moe_fp8.h>
 #include <arch/rad_deepseek41_chat.h>
 #include <arch/rad_expert_split.h>
+#include <rad_kv_fp8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -411,6 +412,9 @@ struct Model {
     /* KV groups */
     rad_kvgroup win = 0, tok = 0;
     std::map<int64_t, rad_kvgroup> comp, index, tail;
+    /* --kv-cache-dtype fp8: the compressed latent and index-key entries as block-scaled E4M3
+     * (rad_kv_fp8.h; kv_fmt()), the very values the bf16 cache holds. 0 keeps them bf16. */
+    int lat_kvf = 0, idx_kvf = 0;
     /* The GGUF type of each linear weight the model ships in llama.cpp's blocks (lw()). */
     std::map<rad_weight, const char*> wty;
     /* IQR dense weights: lw()'s code view is `w`, its scale view `wsc`; `wdt` is the GEMM's dtype
@@ -694,11 +698,11 @@ static rad_op roundtrip(RadBuilder* b, int64_t rows, int64_t n, int64_t block, c
               {}, { x }, { x });
 }
 static rad_op entry_store(RadBuilder* b, int64_t rows, int64_t n, int64_t bs, rad_buf x,
-                          rad_buf page) {
-    return op(b, "entry_store",
-              { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("block_size", bs),
-                RAD_STR("dtype", "bf16") },
-              {}, { x, page }, {});
+                          rad_buf page, const char* format) {
+    std::vector<RadParam> ps = { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("block_size", bs),
+                                 RAD_STR("dtype", "bf16") };
+    if (format) ps.push_back(RAD_STR("format", format));
+    return op(b, "entry_store", ps, {}, { x, page }, {});
 }
 
 /* ---- fused chains (docs/OPS.md rmsnorm_rope_roundtrip, rope_rows_roundtrip,
@@ -1010,12 +1014,23 @@ static rad_kvgroup tail_group(RadBuilder* b, Model& m, int64_t r) {
     d.state_dim[1] = 2 * m.c.head_dim;
     return rad_decl_kv_group(b, m.nm.f("kv_comp_tail_r%lld", (long long)r), &d);
 }
-static rad_kvgroup full_group(RadBuilder* b, Model& m, const char* fmt, int64_t n, int64_t r) {
+/* An entry format `kvf` (rad_kv_fp8.h) for a group of n values one entry a block of r slots: kvf
+ * when its bytes fill the r slots' K and V halves evenly, else 0 (bf16). */
+static int kv_fmt(int kvf, int64_t n, int64_t r) {
+    if (kvf <= 0 || r < 1) return 0;
+    const int64_t e = rad_kvf_bytes(kvf, n);
+    return e % (2 * r) == 0 ? kvf : 0;
+}
+static const char* kv_fmt_name(int kvf) {
+    return kvf == RAD_KVF_E4M3_E4M3_16 ? "e4m3_e4m3_16" : (kvf == RAD_KVF_E4M3_UE8M0_32 ? "e4m3_ue8m0_32" : nullptr);
+}
+/* A compressed or index group: bf16 rows of n values, or (kvf) E4M3 rows of the entry's bytes. */
+static rad_kvgroup full_group(RadBuilder* b, Model& m, const char* fmt, int64_t n, int64_t r, int kvf) {
     RadKVGroupDecl d{};
     d.kind = RAD_KV_FULL;
-    d.dtype = RAD_BF16;
+    d.dtype = kvf ? RAD_F8E4M3 : RAD_BF16;
     d.n_head_kv = 1;
-    d.head_dim = n / r / 2;
+    d.head_dim = (kvf ? rad_kvf_bytes(kvf, n) : n) / r / 2;
     return rad_decl_kv_group(b, m.nm.f(fmt, (long long)r), &d);
 }
 
@@ -1197,13 +1212,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                  * copy of the ring is small and never written. */
                 DS_TRY(rad_bind_layer_kv(b, l, m.tail[r]));
             }
-            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", c.idim, r))) return RAD_E_INVAL;
-            L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page);
+            const int ikf = kv_fmt(m.idx_kvf, c.idim, r), lkf = kv_fmt(m.lat_kvf, hd, r);
+            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", c.idim, r, ikf))) return RAD_E_INVAL;
+            L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, kv_fmt_name(ikf));
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
             DS_TRY(rad_kv_group_zero(b, m.index[r]));
-            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", hd, r))) return RAD_E_INVAL;
-            L.l_st = entry_store(b, rows, hd, r, m.lat, m.page);
+            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", hd, r, lkf))) return RAD_E_INVAL;
+            L.l_st = entry_store(b, rows, hd, r, m.lat, m.page, kv_fmt_name(lkf));
             if (rad_kv_block_size(b, m.comp[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.comp[r]));
             DS_TRY(rad_kv_group_zero(b, m.comp[r]));
@@ -1295,8 +1311,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 L.k_rope = rope_rows(b, m, rows, 1, c.idim, 0, m.ikn, m.cs_b);
                 L.k_q = roundtrip(b, rows, c.idim, 32, "fp4_e2m1", "ue8m0", m.ikn);
             }
-            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", c.idim, r))) return RAD_E_INVAL;
-            L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page);
+            const int ikf = kv_fmt(m.idx_kvf, c.idim, r), lkf = kv_fmt(m.lat_kvf, hd, r);
+            if (!m.index.count(r) && !(m.index[r] = full_group(b, m, "kv_index_r%lld", c.idim, r, ikf))) return RAD_E_INVAL;
+            L.k_st = entry_store(b, rows, c.idim, r, m.ikn, m.page, kv_fmt_name(ikf));
             if (rad_kv_block_size(b, m.index[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.index[r]));
             L.l_f = rope_rt(b, m, rows, 1, hd, 0, 16, "fp4_e2m1", "e4m3", m.lat, m.cs_b);
@@ -1304,8 +1321,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 L.l_rope = rope_rows(b, m, rows, 1, hd, 0, m.lat, m.cs_b);
                 L.l_q = roundtrip(b, rows, hd, 16, "fp4_e2m1", "e4m3", m.lat);
             }
-            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", hd, r))) return RAD_E_INVAL;
-            L.l_st = entry_store(b, rows, hd, r, m.lat, m.page);
+            if (!m.comp.count(r) && !(m.comp[r] = full_group(b, m, "kv_compressed_r%lld", hd, r, lkf))) return RAD_E_INVAL;
+            L.l_st = entry_store(b, rows, hd, r, m.lat, m.page, kv_fmt_name(lkf));
             if (rad_kv_block_size(b, m.comp[r]) != r) return RAD_E_INVAL;
             DS_TRY(rad_bind_layer_kv(b, l, m.comp[r]));
             if (r > 1)
@@ -1330,13 +1347,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             const int64_t width = g.max_ctx / r + 1, IR = m.irows;
             /* One index_score a run of rows (index_runs()): run p scores step rows [p R, p R + R)
              * into the score plane's first R rows. */
+            const char* ikf = kv_fmt_name(kv_fmt(m.idx_kvf, c.idim, r));
             for (int64_t p = 0; p < m.iparts; ++p) {
-                const rad_op h = op(b, "index_score",
-                                    { RAD_RANGE("M", 1, IR), RAD_INT("heads", c.ih), RAD_INT("dim", c.idim),
-                                      RAD_INT("ratio", r), RAD_INT("width", width),
-                                      RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
-                                      RAD_STR("dtype", "bf16"), RAD_INT("row_part", p) },
-                                    {}, { m.iq, m.iw }, { m.score });
+                std::vector<RadParam> ps = { RAD_RANGE("M", 1, IR), RAD_INT("heads", c.ih), RAD_INT("dim", c.idim),
+                                             RAD_INT("ratio", r), RAD_INT("width", width),
+                                             RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
+                                             RAD_STR("dtype", "bf16"), RAD_INT("row_part", p) };
+                if (ikf) ps.push_back(RAD_STR("key_format", ikf));
+                const rad_op h = op(b, "index_score", ps, {}, { m.iq, m.iw }, { m.score });
                 if (!h) return RAD_E_INVAL;
                 L.i_runs.push_back(h);
             }
@@ -1369,11 +1387,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         /* ---- the sparse attention and the output projection */
         L.sinks = wts(b, g, nm.f("blk.%d.attn_sinks.weight", l), RAD_F32, { g.n_head }, grp, RAD_SHARD_ROW,
                       m.ar * g.n_head, (m.ar + 1) * g.n_head);
-        L.attn = op(b, "attn_sparse_sink",
-                    { RAD_RANGE("M", 1, T), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
-                      RAD_INT("window", c.window), RAD_INT("ratio", r),
-                      RAD_INT("topk", r > 0 ? c.itopk : 0),
-                      RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") },
+        std::vector<RadParam> aps = { RAD_RANGE("M", 1, T), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
+                                      RAD_INT("window", c.window), RAD_INT("ratio", r),
+                                      RAD_INT("topk", r > 0 ? c.itopk : 0),
+                                      RAD_F64("scale", 1.0 / std::sqrt((double)hd)), RAD_STR("dtype", "bf16") };
+        if (const char* lkf = r > 0 ? kv_fmt_name(kv_fmt(m.lat_kvf, hd, r)) : nullptr)
+            aps.push_back(RAD_STR("latent_format", lkf));
+        L.attn = op(b, "attn_sparse_sink", aps,
                     { L.sinks },
                     r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel }
                           : std::initializer_list<rad_buf>{ m.q },
@@ -1881,14 +1901,23 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
-    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
-        fprintf(stderr, "radiance: deepseek41: its caches hold bf16 (lossless for the fp8 and fp4 "
-                        "values the model writes); run with --kv-cache-dtype bf16\n");
+    /* fp8: the compressed latent and index-key entries as block-scaled E4M3 (rad_kv_fp8.h). Each
+     * holds quant_roundtrip's values (e2m1 codes x an E4M3 scale a 16; x a power of two a 32), which
+     * E4M3 codes and a scale byte a block hold exactly, so the attention reads the bf16 cache's
+     * bits. The window, the compressor's tail, the Engram and the drafter stay as they are. */
+    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3) {
+        fprintf(stderr, "radiance: deepseek41: --kv-cache-dtype %s; its caches hold bf16, or with "
+                        "fp8 the compressed latent and index keys as exact E4M3 entries\n",
+                rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }
     auto& slot = models[ctx->rank];
     slot = std::make_unique<Model>();
     auto& m = *slot;
+    if (ctx->kv_dtype == RAD_F8E4M3) {
+        m.lat_kvf = RAD_KVF_E4M3_E4M3_16;
+        m.idx_kvf = RAD_KVF_E4M3_UE8M0_32;
+    }
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
@@ -2054,6 +2083,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
              c.idx_src.size(), (long long)c.n_expert, (long long)c.top_k, c.ple.size());
+    if (m.lat_kvf)
+        rad_note(b, "KV cache fp8: the compressed latent (E4M3, an E4M3 scale a 16) and the index keys "
+                    "(E4M3, a power-of-two scale a 32) as exact entries; the window and the compressor's "
+                    "tail stay bf16 / f32");
     if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
         rad_note(b, "routed experts split unevenly (RADIANCE_EXPERT_SPLIT): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
@@ -2582,6 +2615,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    /* --kv-cache-dtype fp8: the compressed latent and index keys as exact E4M3 entries (declare) */
+    out->kv_fp8_ok = 1;
     /* A DSpark drafter proposes the block it was trained at, every row predicting (block = depth). */
     const int64_t ns = gi(meta, "nextn_predict_layers", 0), blk = gi(meta, "dspark.block_size", 0);
     if (ns > 0 && blk > 0) {
