@@ -17,8 +17,8 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 enable_language(C)
 
-if(NOT RADIANCE_ABI_VERSION EQUAL 37)
-  message(FATAL_ERROR "exl3r4d is written against radiance ABI 37; the radiance found is ABI "
+if(NOT RADIANCE_ABI_VERSION EQUAL 39)
+  message(FATAL_ERROR "exl3r4d is written against radiance ABI 39; the radiance found is ABI "
                       "${RADIANCE_ABI_VERSION}")
 endif()
 
@@ -79,5 +79,8 @@ if(EXL3R4D_HIP)
   endif()
 endif()
 
-add_subdirectory(${EXL3_ROOT}/tests/gpu ${CMAKE_CURRENT_BINARY_DIR}/tests-gpu)
-add_subdirectory(${EXL3_ROOT}/tests/gpu/prefill ${CMAKE_CURRENT_BINARY_DIR}/tests-gpu-prefill)   # P5
+# The device tests (tests/gpu, tests/gpu/prefill upstream) are not part of radiance's tree.
+if(EXISTS ${EXL3_ROOT}/tests/gpu/CMakeLists.txt)
+  add_subdirectory(${EXL3_ROOT}/tests/gpu ${CMAKE_CURRENT_BINARY_DIR}/tests-gpu)
+  add_subdirectory(${EXL3_ROOT}/tests/gpu/prefill ${CMAKE_CURRENT_BINARY_DIR}/tests-gpu-prefill)   # P5
+endif()

@@ -60,6 +60,10 @@ run "$W/logs/install.log" cmake --install "$B" --prefix "$P"
 dirs="libref libquant"
 [ -d "$S/libavx" ] && [ -f "$B/radiance_home/kernels/libavx.so" ] && dirs="$dirs libavx"
 small=""
+# radiance-exl3's host plugins (exl3/): the reference kernels and the quantiser.
+for d in exl3/kernels/exl3ref exl3/quantizers/exl3; do
+  [ -f "$S/$d/CMakeLists.txt" ] && dirs="$dirs $d"
+done
 for d in "$S"/arch/*/ "$S"/plugin/*/; do
   [ -f "$d/CMakeLists.txt" ] || continue
   # A plugin under plugin/ that the tree's build does not make (a source drop, built by hand) is
@@ -71,12 +75,14 @@ done
 # comparison below without it. Each declares the family it serves, so a tree built for one family
 # produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11, and the
 # checks below compare the two builds of the same list, not a fixed list.
+# A device library by name; dir_of gives its directory under the source and build trees.
+dir_of() { case "$1" in exl3r4d) echo exl3/kernels/exl3r4d ;; *) echo "$1" ;; esac; }
 devlibs=""
-for d in libr4d libr3d; do
-  [ -f "$S/$d/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.so" ] && devlibs="$devlibs $d"
+for d in libr4d libr3d exl3r4d; do
+  [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.so" ] && devlibs="$devlibs $d"
 done
 devdirs=""
-[ -n "$HIPC" ] && devdirs="$devlibs"
+[ -n "$HIPC" ] && for d in $devlibs; do devdirs="$devdirs $(dir_of $d)"; done
 is_dev() { case " $devlibs " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # Each plugin installs its plugin file under $H and anything else it ships (libr4d's r4d_selftest)
@@ -267,7 +273,7 @@ if [ -n "$HIPC" ]; then
     cksum < "$W/co/.rodata"
   }
   for lib in $devlibs; do
-    td="$B/$lib/CMakeFiles/$lib.dir"
+    td="$B/$(dir_of $lib)/CMakeFiles/$lib.dir"
     od="$W/b/$lib/CMakeFiles/$lib.dir"
     [ "$(ls "$td"/*.hip.o | wc -l)" = "$(ls "$od"/*.hip.o | wc -l)" ] ||
       fail "$lib compiles a different set of HIP sources out of tree"

@@ -20,8 +20,8 @@ endif()
 enable_language(C)
 
 # R1: refuse at configure time what the loader would refuse at dlopen.
-if(NOT RADIANCE_ABI_VERSION EQUAL 37)
-  message(FATAL_ERROR "exl3ref is written against radiance ABI 37; the radiance found is ABI "
+if(NOT RADIANCE_ABI_VERSION EQUAL 39)
+  message(FATAL_ERROR "exl3ref is written against radiance ABI 39; the radiance found is ABI "
                       "${RADIANCE_ABI_VERSION}")
 endif()
 
@@ -106,8 +106,12 @@ add_test(NAME exl3ref_schemas COMMAND exl3ref_run $<TARGET_FILE:exl3ref> --schem
 set_tests_properties(exl3ref_schemas PROPERTIES LABELS host)
 
 set(RADIANCE_SRC "" CACHE PATH "radiance source checkout at the installed release (for the docs check)")
-get_filename_component(_rad_prefix "${RADIANCE_INCLUDE_DIR}/../.." ABSOLUTE)
-set(_rad_schemas "${_rad_prefix}/bin/rad-schemas")
+if(EXL3_IN_TREE)   # radiance's own tree (exl3/CMakeLists.txt): its rad-schemas target
+  set(_rad_schemas $<TARGET_FILE:rad-schemas>)
+else()
+  get_filename_component(_rad_prefix "${RADIANCE_INCLUDE_DIR}/../.." ABSOLUTE)
+  set(_rad_schemas "${_rad_prefix}/bin/rad-schemas")
+endif()
 if(RADIANCE_SRC AND EXISTS "${RADIANCE_SRC}/tools/ops_doc_check.sh")
   add_test(NAME exl3ref_ops_doc
            COMMAND sh ${RADIANCE_SRC}/tools/ops_doc_check.sh ${EXL3_ROOT}/docs/OPS-exl3.md
