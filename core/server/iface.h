@@ -116,12 +116,24 @@ struct SchedMetrics {
     int64_t lookup_held = 0;
     int64_t lookup_held_drafts = 0;
     int64_t lookup_held_hits = 0;
+<<<<<<< HEAD
     /* --draft-suffix: verifies that carried a suffix chain, their rows and accepted drafts, and the
      * decode steps kept from being issued ahead by a recurring pattern. */
     int64_t suffix_steps = 0;
     int64_t suffix_rows = 0;
     int64_t suffix_accepted = 0;
     int64_t suffix_held_ahead = 0;
+=======
+    /* Depth 0 and the hybrid (draft.h, scheduler.h; RADIANCE_DRAFT_DEPTH0 / RADIANCE_DRAFT_HYBRID),
+     * zero while off: cycles planned at D = 0, probe cycles, moves between 0 and drafting; proposals
+     * the hybrid took from the lookup and left to the head, and steps it kept from issuing ahead. */
+    int64_t draft_zero_cycles = 0;
+    int64_t draft_probe_cycles = 0;
+    int64_t draft_zero_moves = 0;
+    int64_t hybrid_lookup = 0;
+    int64_t hybrid_head = 0;
+    int64_t hybrid_unahead = 0;
+>>>>>>> 293c47db (sched: depth 0 under the adaptive window, probe back-off and the lookup / head hybrid (lever D7, port of mikoskinen 4675795f, 1b8848a2, 6e02708b))
     /* Per-position draft acceptance. The pooled `draft_acceptance` cannot tell a drafter that
      * decays with depth from one whose later rounds are broken. Per position j: verifies that
      * reached j (every earlier position accepted) and how many of those took j. */

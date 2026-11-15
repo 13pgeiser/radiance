@@ -200,10 +200,19 @@ void Metrics::sample(const SchedMetrics& m) {
     c_lookup_held_.advance_to(m.lookup_held);
     c_lookup_held_drafts_.advance_to(m.lookup_held_drafts);
     c_lookup_held_hits_.advance_to(m.lookup_held_hits);
+<<<<<<< HEAD
     c_suffix_steps_.advance_to(m.suffix_steps);
     c_suffix_rows_.advance_to(m.suffix_rows);
     c_suffix_accepted_.advance_to(m.suffix_accepted);
     c_suffix_held_ahead_.advance_to(m.suffix_held_ahead);
+=======
+    c_draft_zero_cycles_.advance_to(m.draft_zero_cycles);
+    c_draft_probe_cycles_.advance_to(m.draft_probe_cycles);
+    c_draft_zero_moves_.advance_to(m.draft_zero_moves);
+    c_hybrid_lookup_.advance_to(m.hybrid_lookup);
+    c_hybrid_head_.advance_to(m.hybrid_head);
+    c_hybrid_unahead_.advance_to(m.hybrid_unahead);
+>>>>>>> 293c47db (sched: depth 0 under the adaptive window, probe back-off and the lookup / head hybrid (lever D7, port of mikoskinen 4675795f, 1b8848a2, 6e02708b))
     c_attn_cached_.advance_to(m.attn_cached_tokens);
     c_linear_cached_.advance_to(m.linear_cached_tokens);
     c_prefix_queries_.advance_to(m.prefix_queries);
@@ -478,6 +487,7 @@ std::string Metrics::render() const {
               "Of the held-back proposals scored against the text that followed, the drafts "
               "that came true: what verifying them would have accepted.",
               L, c_lookup_held_hits_.get());
+<<<<<<< HEAD
     w.counter("radiance:suffix_steps_total",
               "Verify steps that carried a --draft-suffix chain of the sequence's own history.",
               L, c_suffix_steps_.get());
@@ -488,6 +498,30 @@ std::string Metrics::render() const {
     w.counter("radiance:suffix_held_ahead_total",
               "Decode steps not issued ahead of the previous commit because the sequence's "
               "history ended in a recurring pattern (--draft-suffix).", L, c_suffix_held_ahead_.get());
+=======
+    /* Depth 0 and the hybrid (RADIANCE_DRAFT_DEPTH0 / RADIANCE_DRAFT_HYBRID), once either acted. */
+    if (c_draft_zero_cycles_.get() > 0 || c_draft_probe_cycles_.get() > 0 ||
+        c_draft_zero_moves_.get() > 0) {
+        w.counter("radiance:draft_zero_cycles_total",
+                  "Cycles the adaptive window ran at depth 0: no head pass, no verify row.",
+                  L, c_draft_zero_cycles_.get());
+        w.counter("radiance:draft_probe_cycles_total",
+                  "Probe cycles of depth 0: the drafting depth from 0, or plain steps measured "
+                  "while drafting.", L, c_draft_probe_cycles_.get());
+        w.counter("radiance:draft_zero_moves_total",
+                  "Moves between depth 0 and the drafting depth.", L, c_draft_zero_moves_.get());
+    }
+    if (c_hybrid_lookup_.get() > 0 || c_hybrid_head_.get() > 0 || c_hybrid_unahead_.get() > 0) {
+        w.counter("radiance:draft_hybrid_lookup_total",
+                  "Proposals the hybrid took from prompt lookup over the head's (a long match).",
+                  L, c_hybrid_lookup_.get());
+        w.counter("radiance:draft_hybrid_head_total",
+                  "Proposals the hybrid left to the head.", L, c_hybrid_head_.get());
+        w.counter("radiance:draft_hybrid_unahead_total",
+                  "Steps the hybrid kept from issuing ahead: a running sequence matched long.",
+                  L, c_hybrid_unahead_.get());
+    }
+>>>>>>> 293c47db (sched: depth 0 under the adaptive window, probe back-off and the lookup / head hybrid (lever D7, port of mikoskinen 4675795f, 1b8848a2, 6e02708b))
 
     /* Decoupled prefix caching (spec §7.3). vllm:gpu_prefix_cache_hit_rate is the attention hit
      * rate, as in vLLM. The linear side hits at a different granularity (whole checkpoints, not

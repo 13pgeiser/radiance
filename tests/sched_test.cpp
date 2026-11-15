@@ -4971,6 +4971,551 @@ TEST(the_adaptive_window_is_not_fed_by_prompt_lookup) {
     CHECK_NEAR(f.sch.metrics().draft_depth_adaptive, 1.0, 1e-6);
 }
 
+/* ------------------------------------------------------------------ depth 0 (draft.h)
+ * Lever D7, ported from mikoskinen/r9700-exact-serving (Apache-2.0), commits 4675795f, 1b8848a2
+ * and 6e02708b (probe back-off), on this tree's row-count step costs. The adaptive policy may also
+ * choose D = 0 -- no head pass, no verify row -- where a measured plain step emits more tokens a
+ * millisecond than the window. Never on the prior: a plain step is measured first, by a plain probe
+ * once the window is measured. At 0 a probe at the drafting depth every probe_every cycles keeps
+ * the estimates measured, and a probe that finds the window paying again leaves 0. */
+namespace {
+DraftController depth0_controller(int max_depth, int probe_every = 0, int backoff = 0) {
+    DraftController c;
+    DraftController::Params p;
+    p.max_depth = max_depth;
+    p.adapt = true;
+    p.depth0 = true;
+    p.probe_every = probe_every;
+    p.backoff = backoff;
+    CHECK_OK(c.configure(p));
+    return c;
+}
+/* Four sequences' drafting steps at depth d (each verifies min(d, 4) drafts): 4 + 4 d query rows,
+ * measured at 20 + 10 d ms, four times each. */
+void time_four_windows(DraftController& c) {
+    for (int d = 1; d <= 5; ++d)
+        for (int k = 0; k < 4; ++k) c.step_time(4 + 4 * d, 20.0 + 10.0 * d, 4);
+}
+}  /* namespace */
+
+TEST(depth_zero_is_taken_only_where_a_measured_plain_step_beats_the_window) {
+    /* Four sequences at 0.6 a position stop at 4 drafts (0.6^5 < 0.1). */
+    DraftController u0 = depth0_controller(5);
+    CHECK(u0.depth0());
+    CHECK_EQ(u0.probe_every(), DraftController::kProbeEvery);
+    DraftAdapt w[4];
+    DraftAdapt* wf[4];
+    for (int i = 0; i < 4; ++i) { w[i] = estimate(u0, 0.6, 0.6); wf[i] = &w[i]; }
+    CHECK_EQ(w[0].depth, 4);
+    /* Nothing measured: never 0, and no plain probe before the window has a price here. */
+    for (int t = 0; t < 3; ++t) {
+        CHECK(u0.plan_step(wf, 4, 4) > 0);
+        CHECK(u0.head_runs());
+    }
+    CHECK_EQ(u0.probe_cycles(), (int64_t)0);
+
+    /* Their windows measured: d = 1 pays best, 4 x 1.6 tokens in 30 ms (0.213 a ms). The plain
+     * step not measured: a plain probe, 1 + kPlainWarm + 3 cycles the first time, in which the
+     * head does not run and nothing verifies; its first kPlainWarm plain steps are no samples. */
+    DraftController c = depth0_controller(5);
+    DraftAdapt s[4];
+    DraftAdapt* four[4];
+    for (int i = 0; i < 4; ++i) { s[i] = estimate(c, 0.6, 0.6); four[i] = &s[i]; }
+    time_four_windows(c);
+    CHECK_EQ(c.plan_step(four, 4, 4), 0);
+    CHECK(!c.head_runs());
+    CHECK_EQ(c.step_window(), 0);
+    CHECK_EQ(c.window_for(s[0]), 0);
+    const int P0 = 1 + DraftController::kPlainWarm + 3;
+    for (int t = 1; t < P0; ++t) {
+        CHECK_EQ(c.plan_step(four, 4, 4), 0);
+        c.plain_time(4, 28.0);                       /* plain: 4 tokens in 28 ms, 0.143 a ms */
+    }
+    CHECK_EQ(c.plain_samples(4), (int64_t)3);
+    CHECK_EQ(c.probe_cycles(), (int64_t)P0);
+    /* 0.143 a ms against the window's 0.213: the window stays. */
+    CHECK_EQ(c.plan_step(four, 4, 4), 1);
+    CHECK(c.head_runs());
+    CHECK_EQ(c.window_for(s[0]), 1);
+    CHECK_EQ(c.zero_moves(), (int64_t)0);
+
+    /* The same with a plain step of 15 ms (0.267 a ms): 0, at once (the hold starts spent). */
+    DraftController z = depth0_controller(5);
+    DraftAdapt u[4];
+    DraftAdapt* zf[4];
+    for (int i = 0; i < 4; ++i) { u[i] = estimate(z, 0.6, 0.6); zf[i] = &u[i]; }
+    time_four_windows(z);
+    for (int t = 0; t < P0; ++t) {
+        CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+        if (t > 0) z.plain_time(4, 15.0);
+    }
+    CHECK_EQ(z.plain_samples(4), (int64_t)3);
+    CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+    CHECK_EQ(z.zero_moves(), (int64_t)1);
+    CHECK(!z.head_runs());
+    CHECK_EQ(z.step_depth(), 0);
+    CHECK_EQ(z.window_for(u[0]), 0);
+    /* At 0: kProbeEvery cycles in all, then kProbeSteps at the drafting depth (the head runs, each
+     * sequence verifies its window), then 0 again while the plain step still pays. */
+    const int64_t probes = z.probe_cycles();
+    for (int t = 2; t < DraftController::kProbeEvery; ++t) {
+        CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+        z.plain_time(4, 15.0);
+    }
+    for (int t = 0; t < DraftController::kProbeSteps; ++t) {
+        CHECK_EQ(z.plan_step(zf, 4, 4), 1);
+        CHECK(z.head_runs());
+        CHECK_EQ(z.window_for(u[0]), 1);
+    }
+    CHECK_EQ(z.probe_cycles(), probes + DraftController::kProbeSteps);
+    CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+    CHECK(z.zero_cycles() >= (int64_t)DraftController::kProbeEvery);
+    /* A probe whose verifies find the text predictable again (every sequence at 0.98 a position,
+     * the window 5 deep: 4 x 5.7 tokens in 70 ms, 0.33 a ms) leaves 0 when it ends. */
+    for (int t = 0; t < DraftController::kProbeEvery && !z.head_runs(); ++t)
+        (void)z.plan_step(zf, 4, 4);
+    REQUIRE(z.head_runs());
+    for (int i = 0; i < 4; ++i) u[i] = estimate(z, 0.98, 0.98);
+    int d = 0;
+    for (int t = 0; t < DraftController::kProbeSteps; ++t) d = z.plan_step(zf, 4, 4);
+    CHECK(d > 1);
+    CHECK(z.head_runs());
+    CHECK_EQ(z.zero_moves(), (int64_t)2);
+    CHECK(z.plan_step(zf, 4, 4) > 0);
+    /* Off between steps: the drafting depth at once, and a plain step is no sample. */
+    z.set_depth0(false);
+    CHECK(z.head_runs());
+    CHECK(z.plan_step(zf, 4, 4) > 0);
+    const int64_t n0 = z.plain_samples(4);
+    z.plain_time(4, 15.0);
+    CHECK_EQ(z.plain_samples(4), n0);
+    /* A probe interval of its own. */
+    DraftController p = depth0_controller(5, 4);
+    CHECK_EQ(p.probe_every(), 4);
+    p.set_probe_every(0);
+    CHECK_EQ(p.probe_every(), DraftController::kProbeEvery);
+    /* Without the adaptive policy depth 0 is inert. */
+    DraftController f;
+    DraftController::Params fp;
+    fp.max_depth = 5;
+    fp.depth0 = true;
+    CHECK_OK(f.configure(fp));
+    CHECK(f.head_runs());
+    f.plain_time(4, 15.0);
+    CHECK_EQ(f.plain_samples(4), (int64_t)0);
+}
+
+/* Off (the default), the controller plans exactly as it did: the same depths, windows and step
+ * windows cycle by cycle as a controller that never heard of depth 0, whatever is timed. */
+TEST(depth_zero_off_plans_every_cycle_as_before) {
+    DraftController::Params p;
+    p.max_depth = 5;
+    p.adapt = true;
+    DraftController a, b;
+    CHECK_OK(a.configure(p));
+    p.probe_every = 4;          /* inert without depth 0 */
+    p.backoff = 3;
+    CHECK_OK(b.configure(p));
+    CHECK(!b.depth0());
+    DraftAdapt sa[4], sb[4];
+    DraftAdapt* fa[4];
+    DraftAdapt* fb[4];
+    for (int i = 0; i < 4; ++i) {
+        sa[i] = estimate(a, 0.5 + 0.1 * i, 0.45 + 0.1 * i);
+        sb[i] = sa[i];
+        fa[i] = &sa[i];
+        fb[i] = &sb[i];
+    }
+    for (int t = 0; t < 300; ++t) {
+        const int n = 1 + t % 4;
+        const int da = a.plan_step(fa, n, n + (t % 3));
+        const int db = b.plan_step(fb, n, n + (t % 3));
+        CHECK_EQ(da, db);
+        CHECK_EQ(a.step_depth(), b.step_depth());
+        CHECK_EQ(a.step_window(), b.step_window());
+        CHECK(b.head_runs());
+        for (int i = 0; i < n; ++i) {
+            CHECK_EQ(a.window_for(sa[i]), b.window_for(sb[i]));
+            const int acc = (t + i) % (da + 1);
+            CHECK_EQ(a.adapt_observe(sa[i], da, acc), b.adapt_observe(sb[i], da, acc));
+        }
+        const double ms = 20.0 + 3.0 * da + (t % 7);
+        a.step_time(n * (1 + da), ms);
+        b.step_time(n * (1 + da), ms, n, 1.0 + n);
+        b.plain_time(n, 5.0);                    /* no sample: depth 0 is off */
+    }
+    CHECK_EQ(b.plain_samples(1), (int64_t)0);
+    CHECK_EQ(b.zero_cycles(), (int64_t)0);
+    CHECK_EQ(b.probe_cycles(), (int64_t)0);
+}
+
+/* The situations their gpu02 run measured (hc-depth0, 10.11.2026; DeepSeek-V4.1 EXL3 2.25 TP4,
+ * DSpark NST 5 adaptive), replayed on the controller with synthetic step times: each cycle plans,
+ * then is fed what its step would measure -- a drafting step that verifies (the head ran this
+ * cycle and the one before) its time and its tokens; a plain step (the head ran in neither) its
+ * time, the first kPlainWarm of each run 2.5x slower as a pass shape's first sightings run;
+ * nothing for the transition steps. The estimates are held at what the policy starts from, more
+ * optimistic than the measured tokens, as a new sequence's prior is.
+ *   c1 essay  drafting 1.45 tokens in 26 ms, plain 16.5 ms: 0 pays 9 %
+ *   c1 code   drafting 3.10 tokens in 32 ms: drafting pays 60 %, and stays
+ *   c4        drafting 10.3 tokens in 79 ms, plain 27 ms: 0 pays 14 %
+ *   c8        drafting 19 tokens in 117 ms, plain 40 ms: 0 pays 23 % */
+namespace {
+double zero_share(int rows, double a0, double rest, double draft_ms, double draft_tok,
+                  double plain_ms, int cycles, int tail, int64_t* moves = nullptr) {
+    DraftController c = depth0_controller(5);
+    std::vector<DraftAdapt> s((size_t)rows);
+    std::vector<DraftAdapt*> sp((size_t)rows);
+    for (int i = 0; i < rows; ++i) {
+        s[(size_t)i] = estimate(c, a0, rest);
+        sp[(size_t)i] = &s[(size_t)i];
+    }
+    bool prev = true;
+    int plain_run = 0, at0 = 0;
+    for (int t = 0; t < cycles; ++t) {
+        (void)c.plan_step(sp.data(), rows, rows);
+        const bool head = c.head_runs();
+        if (head && prev)
+            c.step_time(rows * (1 + c.window_of(s[0])), draft_ms, rows, draft_tok);
+        if (!head && !prev) {
+            ++plain_run;
+            c.plain_time(rows, plain_run <= DraftController::kPlainWarm ? 2.5 * plain_ms
+                                                                        : plain_ms);
+        }
+        if (head) plain_run = 0;
+        if (!head && t >= cycles - tail) ++at0;
+        prev = head;
+    }
+    if (moves) *moves = c.zero_moves();
+    return (double)at0 / (double)tail;
+}
+}  /* namespace */
+
+TEST(depth_zero_fires_where_the_measured_plain_step_pays_and_not_where_drafting_does) {
+    int64_t mv = 0;
+    const double essay = zero_share(1, 0.5, 0.45, 26.0, 1.45, 16.5, 600, 300, &mv);
+    CHECK(essay >= 0.8);
+    CHECK(mv <= 2);
+    const double code = zero_share(1, 0.75, 0.7, 32.0, 3.10, 16.5, 600, 300, &mv);
+    CHECK_NEAR(code, 0.0, 0.03);                     /* plain probes only */
+    const double c4 = zero_share(4, 0.5, 0.45, 79.0, 10.3, 27.0, 600, 300, &mv);
+    CHECK(c4 >= 0.8);
+    CHECK(mv <= 2);
+    const double c8 = zero_share(8, 0.5, 0.45, 117.0, 19.0, 40.0, 600, 300, &mv);
+    CHECK(c8 >= 0.8);
+    CHECK(mv <= 2);
+    fprintf(stderr, "    share of cycles at 0: c1 essay %.2f, c1 code %.2f, c4 %.2f, c8 %.2f\n",
+            essay, code, c4, c8);
+}
+
+/* Through the scheduler: at D = 0 a block drafter's rows are not asked to draft (the context pass
+ * runs alone), a published proposal is cut to nothing, and the step verifies nothing. */
+TEST(depth_zero_leaves_a_block_drafter_its_context_pass_and_verifies_nothing) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    CHECK_OK(f.start());
+    REQUIRE(f.sch.draft().adaptive());
+    CHECK(!f.sch.draft().depth0());                  /* off unless asked */
+    CHECK_EQ(f.sch.set_draft_depth0(1), 1);
+    CHECK_EQ(f.sch.set_draft_probe(1), DraftController::kProbeEvery);   /* below 2: unchanged */
+    CHECK_EQ(f.sch.set_draft_probe(64), 64);
+    const uint64_t a = f.submit(160, 2000);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    int32_t draft[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    CHECK_EQ(f.sch.find(a)->n_draft, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_spec, 4);
+    /* Measured: one-row windows cost 40 ms and more, a plain step 5 ms. Plain probes, then 0. */
+    DraftController& dc = f.sch.draft();
+    for (int d = 1; d <= 4; ++d)
+        for (int k = 0; k < 4; ++k) dc.step_time(1 + d, 40.0 + d, 1);
+    f.commit_plain(12);
+    /* What step_finished would feed: a plain step wherever the head did not run. */
+    bool zero = false;
+    for (int t = 0; t < 4 * DraftController::kHold && !zero; ++t) {
+        REQUIRE(f.sch.step() != nullptr);
+        if (!f.sch.draft().head_runs()) dc.plain_time(1, 5.0);
+        zero = f.sch.draft().zero_moves() > 0 && !f.sch.draft().head_runs();
+        f.commit_plain(13);
+    }
+    REQUIRE(zero);
+    /* The proposal a drafter published before the move is cut to nothing; the step verifies none. */
+    CHECK_OK(f.sch.set_draft(a, draft, 4));
+    CHECK_EQ(f.sch.find(a)->n_draft, 0);
+    REQUIRE(f.sch.step() != nullptr);
+    if (!f.sch.draft().head_runs()) {
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 0);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(5, 4, 0, 0, rows, 4, /*on_card=*/false), 0);
+        f.sch.block_end();
+    }
+    f.commit_plain(14);
+    CHECK(f.sch.metrics().draft_zero_cycles > 0);
+    CHECK_EQ(f.sch.set_draft_depth0(0), 0);
+    CHECK(f.sch.draft().head_runs());
+    /* Refused without the adaptive window. */
+    Fixture n;
+    n.build(/*blocks=*/4096, /*states=*/64);
+    n.cfg.n_spec = 4;
+    n.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    n.prog.drafter.depth = 4;
+    CHECK_OK(n.start());
+    CHECK_EQ(n.sch.set_draft_depth0(1), 0);
+}
+
+/* ------------------------------------------------------------------ probe back-off (draft.h)
+ * Probe back-off doubles the interval at 0 after each probe that leaves 0 in place, up to
+ * probe_every << N, and a move starts it over. */
+namespace {
+/* A controller settled at 0: four rows, the window's steps measured at 20 + 10 d ms, the plain step
+ * at 15 ms (as depth_zero_is_taken_only_where_a_measured_plain_step_beats_the_window). */
+DraftController zero_controller(int backoff, DraftAdapt* u, DraftAdapt** zf) {
+    DraftController z = depth0_controller(5, 0, backoff);
+    for (int i = 0; i < 4; ++i) { u[i] = estimate(z, 0.6, 0.6); zf[i] = &u[i]; }
+    time_four_windows(z);
+    const int P0 = 1 + DraftController::kPlainWarm + 3;
+    for (int t = 0; t < P0; ++t) {
+        CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+        if (t > 0) z.plain_time(4, 15.0);
+    }
+    CHECK_EQ(z.plan_step(zf, 4, 4), 0);
+    CHECK_EQ(z.zero_moves(), (int64_t)1);
+    return z;
+}
+/* Cycles between the starts of consecutive probes at the drafting depth over `n` cycles, each
+ * plain cycle measured at 15 ms. */
+std::vector<int> probe_gaps(DraftController& z, DraftAdapt** zf, int n) {
+    std::vector<int> starts;
+    bool prev = false;
+    for (int t = 0; t < n; ++t) {
+        (void)z.plan_step(zf, 4, 4);
+        const bool head = z.head_runs();
+        if (head && !prev) starts.push_back(t);
+        if (!head) z.plain_time(4, 15.0);
+        prev = head;
+    }
+    std::vector<int> g;
+    for (size_t i = 1; i < starts.size(); ++i) g.push_back(starts[i] - starts[i - 1]);
+    return g;
+}
+}  /* namespace */
+
+TEST(probe_back_off_doubles_the_interval_while_depth_zero_keeps_winning) {
+    DraftAdapt u[4];
+    DraftAdapt* zf[4];
+    /* Off: a probe every kProbeEvery cycles at 0, its two cycles at the drafting depth included. */
+    DraftController a = zero_controller(0, u, zf);
+    CHECK_EQ(a.backoff(), 0);
+    const std::vector<int> ga = probe_gaps(a, zf, 200);
+    CHECK(ga.size() >= 4);
+    for (int g : ga) CHECK_EQ(g, DraftController::kProbeEvery + 1);
+    CHECK_EQ(a.probe_interval(), DraftController::kProbeEvery);
+
+    /* Three doublings: 16 -> 32 -> 64 -> 128, then 128. */
+    DraftController b = zero_controller(3, u, zf);
+    CHECK_EQ(b.backoff(), 3);
+    const std::vector<int> gb = probe_gaps(b, zf, 700);
+    REQUIRE(gb.size() >= 4);
+    CHECK_EQ(gb[0], 2 * DraftController::kProbeEvery + 1);
+    CHECK_EQ(gb[1], 4 * DraftController::kProbeEvery + 1);
+    CHECK_EQ(gb[2], 8 * DraftController::kProbeEvery + 1);
+    CHECK_EQ(gb[3], 8 * DraftController::kProbeEvery + 1);
+    CHECK_EQ(b.backoff_k(), 3);
+    CHECK_EQ(b.probe_interval(), 8 * DraftController::kProbeEvery);
+    CHECK_EQ(b.zero_moves(), (int64_t)1);
+
+    /* A probe that finds the window paying again (0.98 a position) leaves 0 and starts the
+     * back-off over. */
+    for (int t = 0; t < 300 && !b.head_runs(); ++t) (void)b.plan_step(zf, 4, 4);
+    REQUIRE(b.head_runs());
+    for (int i = 0; i < 4; ++i) u[i] = estimate(b, 0.98, 0.98);
+    for (int t = 0; t < DraftController::kProbeSteps; ++t) (void)b.plan_step(zf, 4, 4);
+    CHECK(b.head_runs());
+    CHECK_EQ(b.zero_moves(), (int64_t)2);
+    CHECK_EQ(b.backoff_k(), 0);
+    CHECK_EQ(b.probe_interval(), DraftController::kProbeEvery);
+
+    /* Clamped, and a change starts over. */
+    b.set_backoff(99);
+    CHECK_EQ(b.backoff(), DraftController::kBackoffMax);
+    b.set_backoff(-1);
+    CHECK_EQ(b.backoff(), 0);
+    /* The interval never exceeds what RADIANCE_DRAFT_PROBE takes. */
+    DraftController c = zero_controller(DraftController::kBackoffMax, u, zf);
+    c.set_probe_every(4096);
+    (void)probe_gaps(c, zf, 50);
+    CHECK(c.probe_interval() <= 4096);
+}
+
+/* ------------------------------------------------------------------ the hybrid (scheduler.h)
+ * Beside a head drafting chains, a sequence whose prompt lookup matches at least the threshold
+ * back verifies the lookup's proposal, the whole window, instead of the head's; a short match or
+ * none leaves the head's. Off, the head's always. A tree head cannot take it. */
+TEST(the_hybrid_takes_a_long_lookup_match_over_the_heads_proposal) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    CHECK_OK(f.start());
+    CHECK(!f.sch.hybrid_enabled());                  /* off unless asked */
+    CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+    CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+
+    auto r = std::make_unique<Request>();
+    r->id = f.next_id++;
+    r->max_tokens = 2000;
+    r->prompt.resize(160);
+    for (int i = 0; i < 160; ++i) r->prompt[(size_t)i] = 100 + i % 8;   /* a period of 8 */
+    const uint64_t rep = r->id;
+    CHECK_OK(f.sch.add(std::move(r)));
+    const uint64_t other = f.submit(160, 2000);                         /* 1000 + i: no repeat */
+    /* Each step commits what continues each text: the period for one, a new id for the other. */
+    auto len = [&](uint64_t id) {
+        const Request* q = f.sch.find(id);
+        return (int64_t)(q->prompt.size() + q->output.size());
+    };
+    auto commit_next = [&]() {
+        const StepPlan& p = f.sch.plan();
+        std::vector<int32_t> a(p.e.size(), 0), t(p.e.size(), 0);
+        std::vector<uint8_t> e(p.e.size(), 0);
+        for (size_t i = 0; i < p.e.size(); ++i)
+            t[i] = p.e[i].seq == rep ? (int32_t)(100 + len(rep) % 8)
+                                     : (int32_t)(2000 + len(other));
+        Scheduler::StepResult res;
+        res.n_seq = (int)p.e.size();
+        res.n_accepted = a.data();
+        res.token = t.data();
+        res.eos = e.data();
+        CHECK_OK(f.sch.commit(res));
+    };
+    for (int t = 0;
+         t < 8 && (f.sch.find(rep)->output.empty() || f.sch.find(other)->output.empty()); ++t) {
+        REQUIRE(f.sch.step() != nullptr);
+        commit_next();
+    }
+    REQUIRE(!f.sch.find(rep)->output.empty());
+    REQUIRE(!f.sch.find(other)->output.empty());
+    auto entry = [&](uint64_t id) -> const StepEntry* {
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == id) return &e;
+        return nullptr;
+    };
+    int32_t head[4] = { 21, 22, 23, 24 };
+    CHECK_OK(f.sch.set_draft(rep, head, 4));
+    CHECK_OK(f.sch.set_draft(other, head, 4));
+    const int64_t L = len(rep);
+    REQUIRE(f.sch.step() != nullptr);
+    const StepEntry* er = entry(rep);
+    const StepEntry* eo = entry(other);
+    REQUIRE(er != nullptr);
+    REQUIRE(eo != nullptr);
+    /* The periodic one continues its period: the lookup's, the whole window. */
+    CHECK(er->ngram);
+    CHECK_EQ(er->n_spec, 4);
+    CHECK_EQ(er->draft[0], (int32_t)(100 + L % 8));
+    CHECK_EQ(er->draft[3], (int32_t)(100 + (L + 3) % 8));
+    /* The other has no match: the head's. */
+    CHECK(!eo->ngram);
+    CHECK(eo->n_spec > 0);
+    CHECK_EQ(eo->draft[0], 21);
+    CHECK(f.sch.hybrid_lookups() >= 1);
+    CHECK(f.sch.hybrid_heads() >= 1);
+    /* A step issued ahead is not: the periodic sequence's last match is long. */
+    CHECK(f.sch.step_next() == nullptr);
+    CHECK(f.sch.hybrid_unahead() >= 1);
+    commit_next();
+    /* A threshold past the match the text gives (counted at most that far, 256): the head's. */
+    CHECK_EQ(f.sch.set_draft_hybrid_match(256), 256);
+    CHECK_OK(f.sch.set_draft(rep, head, 4));
+    REQUIRE(f.sch.step() != nullptr);
+    er = entry(rep);
+    REQUIRE(er != nullptr);
+    CHECK(!er->ngram);
+    CHECK_EQ(er->draft[0], 21);
+    commit_next();
+    /* Off: the head's. */
+    CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+    CHECK_EQ(f.sch.set_draft_hybrid(0), 0);
+    CHECK_OK(f.sch.set_draft(rep, head, 4));
+    REQUIRE(f.sch.step() != nullptr);
+    er = entry(rep);
+    REQUIRE(er != nullptr);
+    CHECK(!er->ngram);
+    CHECK_EQ(er->draft[0], 21);
+    commit_next();
+
+    /* A tree head cannot take it. */
+    Fixture t;
+    adaptive_fixture(t, 4);
+    t.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    t.prog.drafter_tree = true;
+    CHECK_OK(t.start());
+    CHECK_EQ(t.sch.set_draft_hybrid(1), 0);
+    /* Nor a deployment with no head. */
+    Fixture n;
+    adaptive_fixture(n, 4);
+    n.prog.drafter.kind = RAD_DRAFT_NONE;
+    n.prog.drafter.depth = 0;
+    CHECK_OK(n.start());
+    CHECK_EQ(n.sch.set_draft_hybrid(1), 0);
+}
+
+/* The switches are read from the environment at load, each off (today's behaviour) when unset;
+ * a value out of range is ignored with a warning. */
+TEST(depth_zero_and_the_hybrid_are_read_from_the_environment_at_load) {
+    const char* names[] = { "RADIANCE_DRAFT_DEPTH0", "RADIANCE_DRAFT_PROBE",
+                            "RADIANCE_DRAFT_PROBE_BACKOFF", "RADIANCE_DRAFT_HYBRID",
+                            "RADIANCE_DRAFT_HYBRID_MATCH" };
+    for (const char* v : names) unsetenv(v);
+    {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        CHECK_OK(f.start());
+        CHECK(!f.sch.draft().depth0());
+        CHECK_EQ(f.sch.draft().probe_every(), DraftController::kProbeEvery);
+        CHECK_EQ(f.sch.draft().backoff(), 0);
+        CHECK(!f.sch.hybrid_enabled());
+        CHECK_EQ(f.sch.hybrid_match(), LookupGate::kLongMatch);
+    }
+    setenv("RADIANCE_DRAFT_DEPTH0", "1", 1);
+    setenv("RADIANCE_DRAFT_PROBE", "32", 1);
+    setenv("RADIANCE_DRAFT_PROBE_BACKOFF", "3", 1);
+    setenv("RADIANCE_DRAFT_HYBRID", "1", 1);
+    setenv("RADIANCE_DRAFT_HYBRID_MATCH", "12", 1);
+    {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        CHECK_OK(f.start());
+        CHECK(f.sch.draft().depth0());
+        CHECK_EQ(f.sch.draft().probe_every(), 32);
+        CHECK_EQ(f.sch.draft().backoff(), 3);
+        CHECK(f.sch.hybrid_enabled());
+        CHECK_EQ(f.sch.hybrid_match(), 12);
+        /* A tree head: the hybrid is refused at load. */
+        Fixture t;
+        adaptive_fixture(t, 4);
+        t.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        t.prog.drafter_tree = true;
+        CHECK_OK(t.start());
+        CHECK(!t.sch.hybrid_enabled());
+    }
+    setenv("RADIANCE_DRAFT_PROBE", "1", 1);          /* below 2 */
+    setenv("RADIANCE_DRAFT_HYBRID_MATCH", "x", 1);
+    {
+        Fixture f;
+        adaptive_fixture(f, 4);
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        CHECK_OK(f.start());
+        CHECK_EQ(f.sch.draft().probe_every(), DraftController::kProbeEvery);
+        CHECK_EQ(f.sch.hybrid_match(), LookupGate::kLongMatch);
+    }
+    for (const char* v : names) unsetenv(v);
+}
+
 /* With prompt lookup the only drafter, its drafts are what the adaptive window measures: refused
  * lookups bring each sequence's window, and the lookup's proposals, down to one draft. */
 TEST(prompt_lookup_alone_follows_its_own_acceptance) {

@@ -188,6 +188,15 @@ struct SchedMetrics {
     int64_t lookup_proposals = 0;
     int64_t lookup_held = 0;
     int64_t lookup_held_drafts = 0;
+    /* Depth 0 and the hybrid (draft.h, scheduler.h; RADIANCE_DRAFT_DEPTH0 / RADIANCE_DRAFT_HYBRID),
+     * zero while off: cycles planned at D = 0, probe cycles, moves between 0 and drafting; proposals
+     * the hybrid took from the lookup and left to the head, and steps it kept from issuing ahead. */
+    int64_t draft_zero_cycles = 0;
+    int64_t draft_probe_cycles = 0;
+    int64_t draft_zero_moves = 0;
+    int64_t hybrid_lookup = 0;
+    int64_t hybrid_head = 0;
+    int64_t hybrid_unahead = 0;
     int64_t lookup_held_hits = 0;
     /* --draft-suffix (suffix.h): verifies that carried a suffix chain, the rows they carried and the
      * drafts accepted; decode steps not issued ahead because the sequence was in a recurring

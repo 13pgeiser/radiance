@@ -56,6 +56,44 @@ void Scheduler::queue_erase(std::vector<int32_t>& q, int32_t slot) {
 }
 
 /* ------------------------------------------------------------------ init */
+/* Depth 0 and the hybrid between steps (scheduler.h): for tests; a deployment sets them at load. */
+int Scheduler::set_draft_depth0(int v) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (v == 1 && !draft_.adaptive())
+        RAD_WARN("draft depth 0 refused: it acts only under the adaptive window "
+                 "(--draft-window adaptive)");
+    else
+        draft_.set_depth0(v == 1);
+    return draft_.depth0() ? 1 : 0;
+}
+
+int Scheduler::set_draft_probe(int v) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (v >= 2 && v <= 4096) draft_.set_probe_every(v);
+    return draft_.probe_every();
+}
+
+int Scheduler::set_draft_probe_backoff(int v) {
+    std::lock_guard<std::mutex> lk(mu_);
+    draft_.set_backoff(v);
+    return draft_.backoff();
+}
+
+int Scheduler::set_draft_hybrid(int v) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (v == 1 && !draft_head_)
+        RAD_WARN("draft hybrid refused: this deployment has no draft head that drafts chains");
+    else
+        hybrid_ = v == 1;
+    return hybrid_ ? 1 : 0;
+}
+
+int Scheduler::set_draft_hybrid_match(int v) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (v >= 1 && v <= 256) hybrid_match_ = v;
+    return hybrid_match_;
+}
+
 int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCache* pc,
                     const std::vector<BatchBuilder::RankIO>& ranks, const ChunkGeometry* geo) {
     if (!kv || !pc) return RAD_E_INVAL;
@@ -273,6 +311,44 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                          "proposed whole, and each sequence verifies the first min(D, its stop) "
                          "of it", dd.depth);
         }
+    }
+    /* Depth 0, its probes and the hybrid (draft.h; hybrid_ in scheduler.h): read from the
+     * environment at load, each off (today's behaviour) when unset. Lever D7, ported from
+     * mikoskinen/r9700-exact-serving (Apache-2.0), commits 4675795f and 6e02708b, whose fn4
+     * runtime switches these replace. */
+    draft_head_ = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_SERIAL ||
+                                     prog.drafter.kind == RAD_DRAFT_BLOCK) &&
+                  prog.drafter.depth > 0 && !tree_;
+    {
+        const auto env_int = [](const char* name, int lo, int hi, int dflt) {
+            const char* e = std::getenv(name);
+            if (!e || !*e) return dflt;
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end == e || *end || v < lo || v > hi) {
+                RAD_WARN("%s=%s is not %d .. %d; ignored", name, e, lo, hi);
+                return dflt;
+            }
+            return (int)v;
+        };
+        dp.depth0 = env_int("RADIANCE_DRAFT_DEPTH0", 0, 1, 0) == 1;
+        dp.probe_every = env_int("RADIANCE_DRAFT_PROBE", 2, 4096, DraftController::kProbeEvery);
+        dp.backoff = env_int("RADIANCE_DRAFT_PROBE_BACKOFF", 0, DraftController::kBackoffMax, 0);
+        hybrid_ = env_int("RADIANCE_DRAFT_HYBRID", 0, 1, 0) == 1;
+        hybrid_match_ = env_int("RADIANCE_DRAFT_HYBRID_MATCH", 1, 256, LookupGate::kLongMatch);
+        if (dp.depth0 && !dp.adapt)
+            RAD_WARN("RADIANCE_DRAFT_DEPTH0=1: depth 0 acts only under the adaptive window, which "
+                     "is off (--draft-window)");
+        if (hybrid_ && !draft_head_) {
+            RAD_WARN("RADIANCE_DRAFT_HYBRID=1: this deployment has no draft head that drafts "
+                     "chains%s; off", tree_ ? " (a tree head is verified only ahead)" : "");
+            hybrid_ = false;
+        }
+        if (hybrid_)
+            RAD_INFO("draft hybrid: a sequence whose prompt lookup matches %d or more tokens back "
+                     "verifies the lookup's proposal instead of the head's, and its next step is "
+                     "planned after the commit", hybrid_match_);
+        hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = 0;
     }
     RAD_TRY(draft_.configure(dp));
     /* Prompt lookup as the deployment's only drafter verifies a proposal only when it pays
@@ -1113,6 +1189,9 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
 int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     if (match) *match = -1;
     if (!s.req) return 0;
+int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int match_cap) const {
+    *match = 0;
+    if (depth <= 0 || !s.req) return 0;
     const Request& r = *s.req;
     TokenSeq seq;
     seq.a = r.prompt.data();
@@ -1125,6 +1204,14 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
                             cfg_.draft_suffix_min_score, out);
     if (match && o.n > 0) *match = o.match;
     return o.n;
+    if (seq.size() < 2) return 0;
+    if (depth > RAD_SCHED_MAX_SPEC) depth = RAD_SCHED_MAX_SPEC;
+    if (s.ngram_ix.owner() != r.id) s.ngram_ix.reset(r.id);
+    int m = -1;
+    const int n = s.ngram_ix.propose(seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max, depth, out, &m,
+                                     match_cap);
+    *match = n > 0 && m > 0 ? m : 0;
+    return n;
 }
 
 /* ------------------------------------------------------------------ chunking */
@@ -2366,6 +2453,20 @@ const RadBatch* Scheduler::step() {
                         ngram = false;
                     }
                 }
+            } else if (hybrid_on() && draft_.head_runs()) {
+                /* The hybrid (scheduler.h): the head proposed; a long lookup match takes the
+                 * window instead, the whole of it. */
+                int32_t look[RAD_SCHED_MAX_SPEC];
+                int match = 0;
+                const int k = lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_);
+                if (k > 0 && match >= hybrid_match_) {
+                    for (int j = 0; j < k; ++j) s.draft[j] = look[j];
+                    s.n_draft = k;
+                    ngram = true;
+                    ++hybrid_lookup_;
+                } else {
+                    ++hybrid_head_;
+                }
             }
             if (!ngram && s.n_draft > cap) s.n_draft = cap;
             s.draft_ngram = ngram;
@@ -2964,6 +3065,23 @@ const RadBatch* Scheduler::step_next_locked() {
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
+    /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
+     * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
+     * is never entered and every step issues ahead as before. */
+    if (hybrid_on() && draft_.head_runs()) {
+        for (const StepEntry& e : plan_.e) {
+            if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            SchedReq& s = *reqs_[(size_t)e.slot];
+            if (!s.req || !s.req->may_speculate) continue;
+            int32_t look[RAD_SCHED_MAX_SPEC];
+            int match = 0;
+            if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 &&
+                match >= hybrid_match_) {
+                ++hybrid_unahead_;
+                return nullptr;
+            }
+        }
+    }
 
     plan_next_.reset();
     plan_next_.spec_is_tree = tree_;
@@ -3432,11 +3550,27 @@ void Scheduler::step_finished() {
     }
     /* The step's cost by query rows, for the adaptive window (draft.h): the same wall time,
      * including the draft rounds after it, with a step issued ahead counted once. Drafting decode
-     * steps only: a step that verified nothing ran no head round. */
-    if (draft_.adaptive() && plan_.phase == RAD_PHASE_DECODE && plan_.n_spec > 0 && wall > 0) {
+     * steps only: a step that verified nothing ran no head round. Under depth 0 the cycle decides
+     * as well: a step verifying drafts while the head no longer runs (the step after a move to 0)
+     * lacks the head's pass and is not a drafting step's time, and a step verifying none while
+     * the head runs (the step after a move from 0) carries a pass it does not verify. A plain step
+     * at D = 0 is depth 0's price (plain_time). With depth 0 off, `zero` is false and this is the
+     * drafting sample it always was. */
+    if (draft_.adaptive() && plan_.phase == RAD_PHASE_DECODE && wall > 0) {
+        const bool head = draft_.head_runs();
+        const bool zero = draft_.depth0();
         int64_t rows = 0;
-        for (const StepEntry& e : plan_.e) rows += e.is_prefill ? 0 : e.n_tokens;
-        if (rows > 0) draft_.step_time((int)rows, wall * 1e3);
+        int n_rows = 0;
+        for (const StepEntry& e : plan_.e) {
+            rows += e.is_prefill ? 0 : e.n_tokens;
+            n_rows += (e.produces_token && !e.is_prefill) ? 1 : 0;
+        }
+        if (plan_.n_spec > 0 && (head || !zero)) {
+            if (rows > 0)
+                draft_.step_time((int)rows, wall * 1e3, n_rows, (double)step_decode_tok_);
+        } else if (plan_.n_spec == 0 && !head && zero && n_rows > 0) {
+            draft_.plain_time(n_rows, wall * 1e3);
+        }
     }
     last_step_at_ = step_end;
     /* So a second call, or one on a loop iteration that ran no step, charges nothing. */
@@ -3504,7 +3638,8 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
      * take the recurrent path. Neither answer skips the history pass: the head's K and V must be
      * filled either way, e.g. for a sequence still in the middle of a long prompt. */
     const int depth = draft_.next_depth();
-    bool may_draft = depth > 0;
+    /* Depth 0 holds D at 0 (draft.h): the history pass only. */
+    bool may_draft = depth > 0 && draft_.head_runs();
     if (depth > 0 && *rounds > depth) *rounds = depth;
     if (*rounds > RAD_SCHED_MAX_SPEC) *rounds = RAD_SCHED_MAX_SPEC;
 
@@ -3754,8 +3889,8 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     block_mask_.assign((size_t)(block - 1), mask);
 
     /* Not the drafter's declared `depth`: whether the draft policy wants any tokens this step
-     * (0 when it has backed off). */
-    const bool may_draft = draft_.next_depth() > 0;
+     * (0 when it has backed off, or depth 0 holds D at 0: then the context pass runs alone). */
+    const bool may_draft = draft_.head_runs();
     /* The query pass is `block` tokens per drafting sequence, and the builder's staging arrays
      * are sized at max_tok. Unlike a decode step it can put more rows than sequences in a batch,
      * which on a small token budget would overrun h_tok. Under --prefill-span a step of several
@@ -4136,6 +4271,12 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.lookup_held        = lookup_.held_count();
     m.lookup_held_drafts = lookup_.held_drafts();
     m.lookup_held_hits   = lookup_.held_hits();
+    m.draft_zero_cycles  = draft_.zero_cycles();
+    m.draft_probe_cycles = draft_.probe_cycles();
+    m.draft_zero_moves   = draft_.zero_moves();
+    m.hybrid_lookup      = hybrid_lookup_;
+    m.hybrid_head        = hybrid_head_;
+    m.hybrid_unahead     = hybrid_unahead_;
     if (draft_.adaptive()) {
         m.draft_adaptive = true;
         /* Over the running sequences whose estimate has started; one that has not drafted yet

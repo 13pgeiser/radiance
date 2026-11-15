@@ -493,6 +493,23 @@ public:
     const StepPlan&      plan() const { return plan_; }
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
+    /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the environment
+     * (RADIANCE_DRAFT_DEPTH0, RADIANCE_DRAFT_PROBE, RADIANCE_DRAFT_PROBE_BACKOFF,
+     * RADIANCE_DRAFT_HYBRID, RADIANCE_DRAFT_HYBRID_MATCH). These change them between steps, for
+     * tests; each returns the value the scheduler now runs, refusing what the deployment cannot
+     * (depth 0 without the adaptive window, the hybrid without a head that drafts chains). */
+    int      set_draft_depth0(int v);
+    int      set_draft_probe(int v);
+    int      set_draft_probe_backoff(int v);
+    int      set_draft_hybrid(int v);
+    int      set_draft_hybrid_match(int v);
+    /* The hybrid's counts: steps whose proposal for a sequence was the lookup's, the head's, and
+     * steps not issued ahead because of a long match. */
+    bool     hybrid_enabled() const { return hybrid_on(); }
+    int      hybrid_match() const { return hybrid_match_; }
+    int64_t  hybrid_lookups() const { return hybrid_lookup_; }
+    int64_t  hybrid_heads() const { return hybrid_head_; }
+    int64_t  hybrid_unahead() const { return hybrid_unahead_; }
     LookupGate&          lookup_gate() { return lookup_; }
     SchedMetrics         metrics() const;
 
@@ -687,6 +704,33 @@ private:
     /* --draft-suffix: the suffix proposal for `s`'s next step, over its committed history, into
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
     int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
+    /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
+     * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
+     * takes the lookup's. */
+    int lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int match_cap) const;
+
+    /* The hybrid (RADIANCE_DRAFT_HYBRID=1 at load; their DS-L228-b / DS-L358, a port of
+     * mikoskinen/r9700-exact-serving (Apache-2.0), commit 4675795f): beside a draft head, a
+     * sequence whose prompt lookup matches at least hybrid_match_ tokens back verifies the
+     * lookup's proposal instead of the head's. A long match is a copy (an edit re-emitting a
+     * region, a quoted block, a repeated structure), where the lookup's drafts come true far more
+     * often than a head's, and cost no head pass. The head still drafts every sequence; its
+     * proposal is the one replaced. The lookup needs the sequence's text up to the anchor, which
+     * the host has only after the commit, so a step issued ahead (which verifies the card's
+     * proposals before the commit) is not issued while a running sequence's last match was long:
+     * that step is planned by step() instead, after the commit, where the lookup and the head's
+     * proposal are both known. hybrid_match_ is RADIANCE_DRAFT_HYBRID_MATCH, LookupGate's
+     * kLongMatch by default. A lookup proposal is the whole window (next_depth()), not the head's
+     * estimate of the sequence, and stays out of that estimate (commit). Off (the default), none
+     * of this runs: hybrid_on() is false at both sites. */
+    bool    hybrid_ = false;
+    int     hybrid_match_ = LookupGate::kLongMatch;
+    int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
+    bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
+    /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
+     * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the
+     * steps behind a long match after the commit, where a neighbour's tree could not be verified. */
+    bool    draft_head_ = false;
     /* Prompt lookup is the deployment's only drafter and --draft-window adaptive is on: its
      * proposals feed each sequence's estimate and are capped by its window, as a head's are. */
     bool lookup_adapt_ = false;

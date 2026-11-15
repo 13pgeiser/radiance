@@ -143,6 +143,24 @@ On four equal links, leave both unset.
     answers are unchanged; it raises acceptance (their record: +30 % tokens a step at a fixed
     window, essay +11.9 % tok/s). `r4d_selftest --case dspark_walk_step_f32` checks it on a card
     (its gather part needs four), `tests/r4d_emu ds41walk` on the host.
+  - **`RADIANCE_DRAFT_DEPTH0=1`** (lever D7, port of mikoskinen 4675795f, 1b8848a2, Apache-2.0;
+    needs `draft-window: adaptive`): the adaptive window may also choose depth 0 -- no query pass,
+    no verify row, a plain step (the DSpark context pass still runs) -- where a measured plain step
+    emits more tokens a millisecond than the drafting depth's measured yield. Probes at the drafting
+    depth every `RADIANCE_DRAFT_PROBE` cycles at 0 (default 16, 2..4096) keep the estimates
+    measured. **`RADIANCE_DRAFT_PROBE_BACKOFF=N`** (port of 6e02708b's back-off, 0..8): each probe
+    that leaves 0 in place doubles the interval, up to 16 << N. Their record: c8 +4.1 %, back-off
+    c4 +2.9 %; one sequence always drafts.
+  - **`RADIANCE_DRAFT_HYBRID=1`** (port of 4675795f): beside DSpark, a sequence whose prompt lookup
+    matches at least `RADIANCE_DRAFT_HYBRID_MATCH` tokens back (default 8, 1..256) verifies the
+    lookup's 5 drafts instead of DSpark's; the next step is then planned after the commit rather
+    than issued ahead. The lookup is the built-in index (`spec-ngram-min` / `-max` set its
+    patterns); do not set `spec-ngram`, which turns DSpark off. Their record: one-user edit
+    +12.3 %. Both levers only choose which drafts are verified and every emitted token is the
+    trunk's (their record: byte-identical; here as exact as `draft-window: adaptive` itself).
+    Unset: today's scheduler. `/metrics` shows `radiance:draft_zero_cycles_total`,
+    `radiance:draft_probe_cycles_total`, `radiance:draft_hybrid_lookup_total` and
+    `radiance:draft_hybrid_unahead_total` once either acts.
   - To run DSpark: `num-speculative-tokens: 5` (the container's `dspark.block_size`; any other
     value is refused), no `spec-ngram` (prompt lookup turns the draft head off), `draft-window:
     adaptive` optional.
