@@ -417,7 +417,7 @@ TEST(rope_rows_rotates_a_window_of_each_head_and_inverts) {
     for (int64_t i = 0; i < M * nh * hd; ++i) { x.set(i, std::sin(0.7f * (float)i + 0.1f)); x0.set(i, x.at(i)); }
     A a; a.t(x).t(cs).t(pos).i("M", M).i("n_head", nh).i("head_dim", hd).i("rot", rot).i("off", off)
         .s("mode", "gptj").i("inverse", 0).s("dtype", "f32");
-    REQUIRE_EQ(run("rope_rows", a), RAD_OK);
+    REQUIRE_EQ(run("ds41_rope_rows", a), RAD_OK);
     for (int64_t m = 0; m < M; ++m)
         for (int64_t h = 0; h < nh; ++h) {
             const int64_t b = m * nh * hd + h * hd;
@@ -432,14 +432,14 @@ TEST(rope_rows_rotates_a_window_of_each_head_and_inverts) {
             }
         }
     a.ps[6].ival = 1;   /* inverse */
-    REQUIRE_EQ(run("rope_rows", a), RAD_OK);
+    REQUIRE_EQ(run("ds41_rope_rows", a), RAD_OK);
     for (int64_t i = 0; i < M * nh * hd; ++i) CHECK(std::fabs(x.at(i) - x0.at(i)) < 1e-5f);
     /* neox pairs i with i + rot/2. */
     T y(RAD_F32, {M, nh * hd});
     for (int64_t i = 0; i < M * nh * hd; ++i) y.set(i, x0.at(i));
     A n; n.t(y).t(cs).t(pos).i("M", M).i("n_head", nh).i("head_dim", hd).i("rot", rot).i("off", off)
         .s("mode", "neox").i("inverse", 0).s("dtype", "f32");
-    REQUIRE_EQ(run("rope_rows", n), RAD_OK);
+    REQUIRE_EQ(run("ds41_rope_rows", n), RAD_OK);
     {
         const int64_t b = 1 * nh * hd + 2 * hd;   /* row 1 (position 5), head 2 */
         const float va = x0.at(b + off + 1), vb = x0.at(b + off + 1 + rot / 2);
@@ -450,10 +450,10 @@ TEST(rope_rows_rotates_a_window_of_each_head_and_inverts) {
     /* A window past the head is refused, as is an unknown mode. */
     A w; w.t(x).t(cs).t(pos).i("M", M).i("n_head", nh).i("head_dim", hd).i("rot", rot).i("off", off + 2)
         .s("mode", "gptj").i("inverse", 0).s("dtype", "f32");
-    CHECK_EQ(run("rope_rows", w), RAD_E_SHAPE);
+    CHECK_EQ(run("ds41_rope_rows", w), RAD_E_SHAPE);
     A u; u.t(x).t(cs).t(pos).i("M", M).i("n_head", nh).i("head_dim", hd).i("rot", rot).i("off", off)
         .s("mode", "spiral").i("inverse", 0).s("dtype", "f32");
-    CHECK_EQ(run("rope_rows", u), RAD_E_UNSUPPORTED);
+    CHECK_EQ(run("ds41_rope_rows", u), RAD_E_UNSUPPORTED);
 }
 
 /* quant_roundtrip against hand-worked blocks: fp8 with a power-of-two scale, fp4 with an e4m3
@@ -2147,8 +2147,7 @@ TEST(op_vocabulary) {
     static const char* kOps[] = {
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
         "mtp_enter",
-        "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract",
-        "mhc_mix", "mhc_collapse", "swiglu_clamped", "router_sigmoid_topk", "router_scored_topk", "rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml", "embed_lookup_planes", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
+        "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         "kda_update", "ssd_update",
@@ -11481,7 +11480,7 @@ std::vector<Geo> geometries() {
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("stream_gate_add", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("gate_eps", 1e-6)
                                      .s("dtype", "bf16")),
-        G("rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)
+        G("ds41_rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)
                                .s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
         G("qsa_block_key", "M", 2, a.i("M", R).i("n", 32).i("ratio", 4).i("rotary_dim", 8)
                                    .d("eps", 1e-6).d("theta", 1e4).s("dtype", "bf16")),
