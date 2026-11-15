@@ -235,6 +235,9 @@ set(R4D_UNITS
   # drafter_mx (port of mikoskinen 61815e67): the MXFP4 grouped GEMM's multi-row forms, the stock kernels' bits;
   # off unless RADIANCE_DS41_DRAFTER_MX=1 at load.
   "r4d_ds41_mxfp4_mr|"
+  # Lever W1 (port of mikoskinen f28b8139..eecd93af): the DSpark Markov walk over the whole vocabulary, a step on
+  # a vocabulary shard (dspark_walk_step); declared by deepseek41 only under RADIANCE_DS41_DSPARK_WALK.
+  "r4d_ds41_walk|"
 )
 
 set(R4D_SRC "")
