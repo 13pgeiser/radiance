@@ -17,6 +17,18 @@ Radiance 2.0 takes its settings from YAML only, so the 1.17 flag launcher and th
 it (`ds41/serve-ds41.sh`, `ds41/tune/tune.py`) are kept here for reference but serve only on `main`.
 Use `main` if you need block-FP8 or MXFP4 linear weights from another model, which 2.0 retired.
 
+## Requirements
+
+- **Cards:** AMD RDNA4 (`gfx1201`: Radeon AI PRO R9700, RX 9070 family), 32 GB each, two or four
+  of them. The `deepseek41` kernels use RDNA4 WMMA and FP8 and are built for gfx12 only; no other
+  family has been tried. 16 GB cards are untested and would hold far fewer experts.
+- **RAM:** the configs pin a host pool for the experts that do not fit in VRAM: 72 GiB at TP2,
+  32 GiB at TP4. Measured on 121 GiB; lower `host-pool-mib` on a smaller machine (more experts are
+  then read from the model file per step, which is slower).
+- **Disk:** the 251 GiB model is read in place from its file, so it should sit on a fast NVMe drive.
+- **Software:** ROCm 10.1, gcc 14, CMake and Ninja, Linux. Started from a plain shell with default
+  limits (memlock 8 MB) and no extra environment, both configs serve.
+
 ## Get the model
 
     pip install -U huggingface_hub
@@ -134,6 +146,20 @@ at Gen4 throughout, 2026-11-14:
 Four cards on 1.17 (compact BetterBench, every link at Gen5): 80.7 tok/s decode, aggregate 77.0 /
 110.7 / 134.2 at 1 / 2 / 3 streams, prefill 2,579 / 2,697 / 2,726 with wht6, first token about 100 ms.
 The two benchmarks differ in corpus passes and concurrency, and M2B was at Gen4 for the 2.0 runs.
+
+## What has and has not been tested
+
+Tested on one machine (Ryzen 9 9950X3D, 4x R9700, ROCm 10.1), 2026-11-14:
+
+- TP2 and TP4 start from the README commands as written and answer correctly.
+- BetterBench runs above: up to 4 concurrent sequences, prompts up to 94K tokens, thinking off.
+- `kv-cache-dtype: fp8` returns byte-identical text to `bf16` (four prompts, greedy).
+- The multi-row GEMV returns bit-identical results to the stock kernel (`r4d_selftest --mrcheck`).
+
+Not tested: thinking mode, contexts near the 262K limit, more than 4 sequences, tool calls, images,
+other card families, other machines. The TP4 split and shard weights assume this slot layout
+(x8, x4, x8, x4); on four equal links use an even split (leave `RADIANCE_EXPERT_SPLIT` and
+`R4D_AR4_SHARD_WEIGHTS` unset).
 
 ## Known problems
 

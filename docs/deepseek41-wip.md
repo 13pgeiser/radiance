@@ -1,5 +1,12 @@
 # DeepSeek-V4.1-Flash (`deepseek41`): work in progress
 
+> **In this fork (radiance-ds4.1-vibes, branch `main-2.0`):** this page is the upstream PR's own
+> description, kept as written, and some of it describes the 1.17 branch it was made on. Here the
+> plugin runs on Radiance 2.0 with YAML configs (`ds41/ds41-tp2.yaml`, `ds41/ds41-tp4.yaml`), TP2 and
+> TP4 are both served on cards, and the fork adds a few environment switches
+> (`RADIANCE_EXPERT_SPLIT`, `R4D_AR4_SHARD_WEIGHTS`, `RADIANCE_DS41_GG_GEMV`) and
+> `kv-cache-dtype: fp8`. See [`ds41/README.md`](../ds41/README.md) for what is measured here.
+
 This is a working branch, not a finished PR. I'm sharing it so others can test it, read it and help split it. Everything
 below was measured on 4× (and earlier 3×) Radeon AI PRO R9700 (gfx1201, 32 GiB each, PCIe Gen5, no P2P bridge),
 62 GiB of host RAM.
