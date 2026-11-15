@@ -11,6 +11,9 @@
 #include <tuple>
 #include <vector>
 
+/* a unit that names its dynamic LDS at file scope (extern __shared__, which the host lacks) reads
+ * the launch's instead when this is defined (r4d_ds41_ggml.hip, r4d_ds41_ggml_mr.hip) */
+#define R4D_EMU_HOST 1
 #define __global__
 #define __device__
 #define __host__
