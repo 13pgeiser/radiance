@@ -2,7 +2,7 @@
 """Blind-spot checks against a running DS4.1 server (port 8010):
    depth   decode tok/s with long context, first turn (after prefill) and follow-up turn (prefix hit)
    turns   first-token time of follow-ups, with another conversation interleaved
-   edits   why BetterBench's edits run slower than the tune.py ones: temperature or prompt
+   edits   why BetterBench's edits run slower than plain ones: temperature or prompt
    blind.py OUT [depth] [turns] [edits]   (no sections named: all three)"""
 import json, random, statistics as st, sys, time, urllib.request
 B = 'http://127.0.0.1:8010'; M = 'deepseek-v4.1-flash-uncensored'

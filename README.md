@@ -3,10 +3,10 @@
 > **radiance-ds4.1-vibes:** a personal fork for running
 > [DeepSeek-V4.1-Flash-1017-uncensored](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad)
 > on two Radeon AI PRO R9700s. It is
-> [upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266) plus tuning, and it does not
-> track upstream `main`. This branch, `main-2.0`, is Radiance 2.0 (YAML configs); `main` is the
-> Radiance 1.17 version (command-line flags). To try it on two or four 32 GB RDNA4 cards, follow the
-> [Quickstart in `ds41/README.md`](ds41/README.md#quickstart): build, download, check, serve.
+> [upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266) plus tuning, on Radiance
+> 2.0 (YAML configs). Everything else behaves as upstream 2.0. To try it on two or four 32 GB RDNA4
+> cards, follow the [Quickstart in `ds41/README.md`](ds41/README.md#quickstart): build, download,
+> check, serve.
 
 An inference server for AMD GPUs, in C++ and HIP: language models, and image, video, speech and
 music generation. Its HTTP API speaks OpenAI's chat, completions, Responses, images, audio and video

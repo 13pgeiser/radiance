@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash (`deepseek41`): work in progress
 
-> **In this fork (radiance-ds4.1-vibes, branch `main-2.0`):** this page is the upstream PR's own
-> description, kept as written, and some of it describes the 1.17 branch it was made on. Here the
+> **In this fork (radiance-ds4.1-vibes):** this page is the upstream PR's own description, kept as
+> written, and some of it describes the older Radiance it was made on (command-line flags). Here the
 > plugin runs on Radiance 2.0 with YAML configs (`ds41/ds41-tp2.yaml`, `ds41/ds41-tp4.yaml`), TP2 and
 > TP4 are both served on cards, and the fork adds a few environment switches
 > (`RADIANCE_EXPERT_SPLIT`, `R4D_AR4_SHARD_WEIGHTS`, `RADIANCE_DS41_GG_GEMV`) and
