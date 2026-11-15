@@ -10,7 +10,7 @@ plus tuning, and it does not track upstream `main`.
 
 | Radiance core | branch | configured by | DeepSeek launcher |
 |---|---|---|---|
-| 2.0.x | `main-2.0` (this one, the default) | one YAML file: `radiance --config FILE` | `ds41/ds41-tp2.yaml`, `ds41/ds41-tp4.yaml` |
+| 2.0.x | `main-2.0` (this one, the default) | one YAML file: `radiance --config FILE` | `ds41/ds41-tp2.yaml`, `ds41/ds41-tp4.yaml` (Quickstart below) |
 | 1.17.x | `main` | command-line flags | `ds41/serve-ds41.sh` |
 
 Radiance 2.0 takes its settings from YAML only, so the 1.17 flag launcher and the tools that restart
@@ -26,62 +26,91 @@ Use `main` if you need block-FP8 or MXFP4 linear weights from another model, whi
   32 GiB at TP4. Measured on 121 GiB; lower `host-pool-mib` on a smaller machine (more experts are
   then read from the model file per step, which is slower).
 - **Disk:** the 251 GiB model is read in place from its file, so it should sit on a fast NVMe drive.
-- **Software:** ROCm 10.1, gcc 14, CMake and Ninja, Linux. Started from a plain shell with default
+- **Software:** Linux, ROCm (measured with 10.1), gcc 14, CMake and Ninja. Started from a plain shell with default
   limits (memlock 8 MB) and no extra environment, both configs serve.
 
-## Get the model
+## Quickstart
 
-    pip install -U huggingface_hub
-    hf download bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad --local-dir /path/to/models/DeepSeek-V4.1-Flash-1017-uncensored-rad
+Five steps from nothing to a running server on two cards. Run them from the repo root.
 
-## Build and serve
+1. Get the code (the `main-2.0` branch):
 
-    ROCM=/opt/rocm/core-10.1
-    export ROCM_PATH=$ROCM HIP_PATH=$ROCM PATH=$ROCM/bin:$PATH CC=gcc-14 CXX=g++-14
-    cmake -S . -B build -G Ninja -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_GPU_TARGETS=gfx1201 \
-        -DCMAKE_PREFIX_PATH=$ROCM -DCMAKE_HIP_COMPILER=$ROCM/lib/llvm/bin/clang++ \
-        -DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM -DCMAKE_HIP_FLAGS=--rocm-path=$ROCM
-    cmake --build build
-    build/bin/radiance --config ds41/ds41-tp2.yaml --check   # parse, validate and plan; serves nothing
-    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp2.yaml   # http://127.0.0.1:8010
+       git clone -b main-2.0 https://codeberg.org/Dad_Vibes/radiance-ds4.1-vibes.git
+       cd radiance-ds4.1-vibes
 
-Edit `model:` in the YAML to your download path and `cards:` to your GPU indices. The configs carry
-this machine's choices: two 32 GB cards per pair at a 240 W cap, the model on a separate NVMe drive,
-121 GiB of RAM. `host-pool-mib` is the model's total host pool in 2.0 (1.17 took it per card).
-Leave `deterministic` unset: this model does not fit in VRAM, and pinning the placement stops the
-engine promoting the hot experts.
+2. Build. Set `ROCM` to your ROCm install:
 
-### Two cards (`ds41-tp2.yaml`)
+       ROCM=/opt/rocm
+       export ROCM_PATH=$ROCM HIP_PATH=$ROCM PATH=$ROCM/bin:$PATH CC=gcc-14 CXX=g++-14
+       cmake -S . -B build -G Ninja -DRAD_WITH_HIP=ON -DRAD_GPU_TARGETS=gfx1201 \
+           -DCMAKE_PREFIX_PATH=$ROCM -DCMAKE_HIP_COMPILER=$ROCM/lib/llvm/bin/clang++ \
+           -DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM -DCMAKE_HIP_FLAGS=--rocm-path=$ROCM
+       cmake --build build
 
-    cards: [0,2]                   # both x8 slots on this board
-    models:
-      deepseek-v4.1-flash-uncensored:
-        model: "/path/to/deepseek-v4.1-flash-1017-uncensored.rad"
-        tp: 2
-        tp-wire: "exact"
-        max-num-seqs: 4
-        max-model-len: 262144
-        placement: "expert_tiered"
-        host-pool-mib: 73728
-        kv-cache-dtype: "fp8"      # exact here, half the cache of bf16 (see below)
-        prefix-resume: "nearest"
-        spec-ngram: 16
-        draft-window: "adaptive"
-        expert-profile: "ds41/expert-train.json"
-        chat-template-kwargs: {"enable_thinking":false}
+3. Download the model (251 GiB) into `models/`, where the configs look for it:
 
-### Four cards (`ds41-tp4.yaml` + `ds41-tp4.env`)
+       pip install -U huggingface_hub
+       hf download bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad --local-dir models
 
-Cards in slot order `[0,1,2,3]` (x8, x4 riser, x8, x4 riser), `host-pool-mib: 32768`, `tp-wire:
-"wht6"`, `kv-cache-dtype: "fp8"`, and the two link settings in `ds41-tp4.env`, which must be in the
-environment:
+   To keep it elsewhere, change `model:` in the config instead.
 
-    set -a; . ds41/ds41-tp4.env; set +a      # RADIANCE_EXPERT_SPLIT=104,88,104,88  R4D_AR4_SHARD_WEIGHTS=1,0,1,0
+4. Check the config. It parses, validates and plans, but serves nothing:
 
-The split gives each x4 card only as many experts as fit in its VRAM, so no expert is ever copied
-over a riser link; the x8 cards hold the rest and stream their overflow from RAM. With the fp8 cache a
-card holds 3,573 expert units, so the riser cards take 88 experts a layer (1.17's bf16 cache: 84).
-    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp4.yaml
+       build/bin/radiance --config ds41/ds41-tp2.yaml --check
+
+   Edit `ds41/ds41-tp2.yaml` first if your cards are not HIP devices 0 and 1, or if the machine has
+   about 128 GB of RAM (then set `host-pool-mib: 73728`; see Configuration).
+
+5. Serve and ask:
+
+       RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp2.yaml
+       curl -s http://127.0.0.1:8010/v1/chat/completions -H 'Content-Type: application/json' \
+         -d '{"model":"deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"Name three primes."}],"max_tokens":40}'
+
+   The first start reads the model file, so it takes longer than later ones.
+
+For four cards, use `ds41/ds41-tp4.yaml` in steps 4 and 5.
+
+## Configuration
+
+| file | for |
+|---|---|
+| `ds41/ds41-tp2.yaml` | two cards, generic: `cards: [0,1]`, 32 GiB host pool |
+| `ds41/ds41-tp4.yaml` | four cards, generic: `cards: [0,1,2,3]`, even expert split, 16 GiB host pool |
+| `ds41/this-machine/` | the author's tuned configs for the machine measured below (two x8 and two x4 slots, 121 GiB RAM); its paths and slots will not match yours |
+
+What to change, and why:
+
+- **`host-pool-mib`** is the pinned RAM, for the whole model, that holds the experts VRAM cannot fit.
+  2.0 splits it evenly across the cards (1.17 took it per card). At TP2 about 60 GiB of experts
+  overflow VRAM: with `73728` all of them sit in RAM (the measured setup, about 128 GB of RAM);
+  with the generic `32768` the rest is read from the model file as needed, which is slower. At TP4
+  with an even split about 8 GiB overflow.
+- **`cards`**: at TP2 use the two slots with the widest PCIe link. Experts move over it every step.
+- **`kv-cache-dtype: fp8`** gives the same answers as `bf16` with half the cache (see below).
+- **`tp-wire`**: `exact` is bit-exact. `wht6` sends the large prefill all-reduce messages as int8:
+  5-10% faster prefill on four cards, with slightly different wording.
+- Leave **`deterministic`** unset. This model does not fit in VRAM, and pinning the placement stops
+  the engine from promoting the hot experts.
+
+### Four cards on unequal links
+
+On a board where some cards sit on narrower links (here two x8 slots and two x4 M.2 risers), two
+environment settings keep the slow links nearly idle. `ds41/this-machine/ds41-tp4-x8x4.env` holds
+them for slots in the order x8, x4, x8, x4:
+
+    set -a; . ds41/this-machine/ds41-tp4-x8x4.env; set +a
+    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/this-machine/ds41-tp4.yaml
+
+- `RADIANCE_EXPERT_SPLIT=104,88,104,88` sets how many experts per layer each card holds, in card
+  order. A card given 88 holds all of its experts in VRAM, so none are ever copied over its link.
+  With the fp8 cache a 32 GB card holds 3,573 expert units, enough for 89 a layer, rounded down to an
+  even 88. The x8 cards take the rest and stream their overflow from RAM. A split that does not fit
+  is refused at startup.
+- `R4D_AR4_SHARD_WEIGHTS=1,0,1,0`: the x4 cards own no all-reduce shard, so each large message
+  reaches them once instead of 1.5 times.
+
+On four equal links, leave both unset.
 
 ## What this fork changes
 
@@ -107,7 +136,7 @@ Carried from the 1.17 work (both branches):
 - `prefix-resume: nearest`: follow-ups start much faster, but their wording can differ from exact
   resume. Cold prompts are unaffected.
 - Four cards on unequal links:
-  - **`RADIANCE_EXPERT_SPLIT=108,84,108,84`**: the experts per layer each rank holds.
+  - **`RADIANCE_EXPERT_SPLIT`** (2.0 value `104,88,104,88`, 1.17 `108,84,108,84`): the experts per layer each rank holds.
     - A rank given 84 holds all of them in VRAM, so nothing is streamed to it.
     - A split that does not fit is refused at startup.
     - Answers differ in wording from the even split's (mean KL 0.052).
@@ -170,7 +199,8 @@ other card families, other machines. The TP4 split and shard weights assume this
 
 ## Files
 
-- `ds41-tp2.yaml`, `ds41-tp4.yaml`, `ds41-tp4.env`: the 2.0 configs.
+- `ds41-tp2.yaml`, `ds41-tp4.yaml`: the generic 2.0 configs (Quickstart).
+- `this-machine/`: the author's tuned 2.0 configs and `ds41-tp4-x8x4.env` for x8/x4/x8/x4 slots.
 - `expert-train.json`: the warm-start expert ranking the configs load.
 - `bench-ds41.sh`, `ds41-compact.json`: one compact BetterBench run against a server on port 8010.
 - `compact_report.py`: trims a BetterBench `results.html` to a short header and uniform result cards.
