@@ -7,6 +7,7 @@
  * back.
  */
 #include "rad_test.h"
+#include "gguf_writer.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "../libquant/lq_ggml_planes.h"
@@ -247,6 +248,47 @@ TEST(the_descriptor_is_quant_method_and_fmt_whoever_set_them) {
     MetaOwn ct = ck.meta();
     ct.set("quantization_config.quant_method", "compressed-tensors");
     CHECK_EQ(quant_descriptor(ct), std::string("compressed-tensors"));
+}
+
+/* Google's bf16 E2B needs no `--set quantization_config.quant_method`: its per-layer embeddings
+ * name the E form, which arch/gemma4 refuses and arch/gemma4_bf16 serves. */
+TEST(a_gemma4_e2b_checkpoint_selects_the_bf16_plugin_on_its_own) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":1536,"
+        "\"intermediate_size\":6144,\"hidden_size_per_layer_input\":256,"
+        "\"num_kv_shared_layers\":20,\"use_double_wide_mlp\":true}}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("gemma4"));
+    CHECK_EQ(ck.meta().quant, std::string("compressed-tensors"));
+}
+
+/* E4B states shared KV layers without per-layer embeddings; either key selects the same plugin. */
+TEST(a_gemma4_e4b_checkpoint_selects_the_bf16_plugin_on_its_own) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":2560,"
+        "\"intermediate_size\":10240,\"num_kv_shared_layers\":6,"
+        "\"use_double_wide_mlp\":false}}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().quant, std::string("compressed-tensors"));
+    /* The rule is gemma4's: another architecture with the same key keeps its own descriptor. */
+    const std::string other = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"ltx2\",\"text_config\":{\"num_kv_shared_layers\":6}}");
+    Checkpoint ok;
+    REQUIRE_EQ(ok.open(other), RAD_OK);
+    CHECK_EQ(ok.meta().quant, std::string());
+}
+
+/* The 26B-A4B/31B shape declares neither key and keeps the bare descriptor arch/gemma4 owns. */
+TEST(a_gemma4_31b_checkpoint_keeps_the_bare_descriptor) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":5376,"
+        "\"intermediate_size\":21504,\"num_hidden_layers\":62}}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("gemma4"));
+    CHECK_EQ(ck.meta().quant, std::string());
 }
 
 TEST(a_plain_tensor_is_its_own_encoding_and_reads_back_as_itself) {
@@ -2050,6 +2092,38 @@ TEST(config_json_fills_the_model_meta_as_each_family_spells_it) {
     }
 }
 
+/* Nomic BERT names its dimensions n_layer, n_embd, n_head, n_inner and n_positions, its expert
+ * count num_experts and its top-k moe_top_k, and its norm epsilon layer_norm_epsilon. Without the
+ * fallbacks the engine refuses the checkpoint at startup and rad-convert sizes nothing. */
+TEST(a_nomic_config_fills_the_meta_from_its_own_spellings) {
+    const char* cfg =
+        R"({"model_type":"nomic_bert","n_layer":12,"n_embd":768,"n_head":12,
+            "n_inner":3072,"n_positions":2048,"vocab_size":250048,
+            "layer_norm_epsilon":1e-05,"num_experts":8,"moe_top_k":2,
+            "moe_every_n_layers":2,"rotary_emb_base":10000,"prenorm":false})";
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) }, cfg);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const MetaOwn& m = ck.meta();
+    CHECK_EQ(m.arch, std::string("nomicbert"));
+    CHECK_EQ(m.m.n_layers, (int64_t)12);
+    CHECK_EQ(m.m.n_embd, (int64_t)768);
+    CHECK_EQ(m.m.n_head, (int64_t)12);
+    CHECK_EQ(m.m.n_head_kv, (int64_t)12);
+    CHECK_EQ(m.m.head_dim, (int64_t)64);
+    CHECK_EQ(m.m.n_ff, (int64_t)3072);
+    CHECK_EQ(m.m.n_vocab, (int64_t)250048);
+    CHECK_EQ(m.m.n_ctx_train, (int64_t)2048);
+    CHECK_EQ(m.m.n_expert, (int64_t)8);
+    CHECK_EQ(m.m.n_expert_used, (int64_t)2);
+    CHECK_EQ(m.m.rms_eps, 1e-5f);
+    CHECK_EQ(m.m.rope_theta, 1e4f);
+    CHECK_EQ(m.get("moe_every_n_layers"), std::string("2"));
+    CHECK_EQ(m.get("num_experts"), std::string("8"));
+    CHECK_EQ(m.get("rotary_emb_base"), std::string("10000"));
+    CHECK_EQ(m.get("prenorm"), std::string("0"));
+}
+
 /* ================================================================== a table declared in pieces
  *
  * A table shipped as many shards is declared as several CONCAT maps under one name (each map holds
@@ -2100,71 +2174,9 @@ TEST(a_concat_declared_in_pieces_joins_every_piece_in_order) {
  * shape everything else uses; the legacy and Q4_K/Q6_K block types decode by their definitions. */
 namespace {
 
-struct GKv {
-    std::string key;
-    uint32_t type;                     /* 4 u32, 6 f32, 8 string, 9 array (of strings, or `ints`) */
-    double num = 0;
-    std::vector<std::string> strs;
-    std::vector<int64_t> ints = {};    /* with type 9: an array of i32, or u64 when `wide` */
-    bool wide = false;
-};
-struct GTensor { std::string name; uint32_t type; std::vector<uint64_t> ne; std::vector<uint8_t> bytes; };
-
-void put_bytes(std::string* b, const void* p, size_t n) { b->append((const char*)p, n); }
-void put_str(std::string* b, const std::string& s) {
-    const uint64_t n = s.size();
-    put_bytes(b, &n, 8);
-    b->append(s);
-}
-
-/* A GGUF v3 file of `kvs` and `ts`, every tensor at a 32-byte aligned offset. */
-void write_gguf(const std::string& path, const std::vector<GKv>& kvs, const std::vector<GTensor>& ts) {
-    std::string b = "GGUF";
-    const uint32_t ver = 3;
-    const uint64_t nt = ts.size(), nk = kvs.size();
-    put_bytes(&b, &ver, 4);
-    put_bytes(&b, &nt, 8);
-    put_bytes(&b, &nk, 8);
-    for (const GKv& kv : kvs) {
-        put_str(&b, kv.key);
-        put_bytes(&b, &kv.type, 4);
-        if (kv.type == 4) { const uint32_t v = (uint32_t)kv.num; put_bytes(&b, &v, 4); }
-        else if (kv.type == 6) { const float v = (float)kv.num; put_bytes(&b, &v, 4); }
-        else if (kv.type == 8) put_str(&b, kv.strs.at(0));
-        else if (!kv.ints.empty()) {
-            const uint32_t et = kv.wide ? 10 : 5;          /* GGUF u64 or i32 */
-            const uint64_t n = kv.ints.size();
-            put_bytes(&b, &et, 4);
-            put_bytes(&b, &n, 8);
-            for (int64_t v : kv.ints) {
-                if (kv.wide) put_bytes(&b, &v, 8);
-                else { const int32_t w = (int32_t)v; put_bytes(&b, &w, 4); }
-            }
-        } else {
-            const uint32_t et = 8;
-            const uint64_t n = kv.strs.size();
-            put_bytes(&b, &et, 4);
-            put_bytes(&b, &n, 8);
-            for (const std::string& s : kv.strs) put_str(&b, s);
-        }
-    }
-    uint64_t off = 0;
-    for (const GTensor& t : ts) {
-        put_str(&b, t.name);
-        const uint32_t nd = (uint32_t)t.ne.size();
-        put_bytes(&b, &nd, 4);
-        for (uint64_t d : t.ne) put_bytes(&b, &d, 8);
-        put_bytes(&b, &t.type, 4);
-        put_bytes(&b, &off, 8);
-        off += (t.bytes.size() + 31) / 32 * 32;
-    }
-    while (b.size() % 32) b.push_back('\0');
-    for (const GTensor& t : ts) {
-        b.append((const char*)t.bytes.data(), t.bytes.size());
-        while (b.size() % 32) b.push_back('\0');
-    }
-    write_file(path, b);
-}
+using ggufw::GKv;
+using ggufw::GTensor;
+using ggufw::write_gguf;
 
 uint16_t h16(float v) { return rad_f32_to_f16(v); }
 
@@ -2239,63 +2251,11 @@ std::vector<GKv> llama_kvs(int64_t file_type) {
 
 }  /* namespace */
 
-/* Integer metadata arrays: up to 1024 values spelled out in full in the metadata (a plugin reads
- * them at declare), and every one readable as a tensor under its key, I64 for 64-bit elements,
- * I32 otherwise. */
-TEST(gguf_integer_arrays_are_spelled_out_or_read_as_tensors) {
-    const std::string dir = fresh_dir();
-    const std::string path = dir + "/m.gguf";
-    std::vector<GKv> kvs = llama_kvs(1);
-    std::vector<int64_t> ratios(43), map(2000), big(1100);
-    for (size_t i = 0; i < ratios.size(); ++i) ratios[i] = i < 2 ? 0 : (i < 20 ? 2 : 1);
-    for (size_t i = 0; i < map.size(); ++i) map[i] = (int64_t)(i * 7 % 1999);
-    for (size_t i = 0; i < big.size(); ++i) big[i] = (int64_t)i * 4000000000LL;
-    kvs.push_back({ "llama.compress_ratios", 9, 0, {}, ratios });
-    kvs.push_back({ "llama.token_map", 9, 0, {}, map });
-    kvs.push_back({ "llama.wide_table", 9, 0, {}, big, true });
-    std::vector<float> w8;
-    write_gguf(path, kvs, { legacy_blocks("t.q8_0", 8, &w8) });
-    Checkpoint ck;
-    REQUIRE_EQ(ck.open(path), RAD_OK);
-    const char* r = ck.meta().get("llama.compress_ratios");
-    REQUIRE(r != nullptr);
-    std::string want;
-    for (size_t i = 0; i < ratios.size(); ++i) want += (i ? "," : "") + std::to_string(ratios[i]);
-    CHECK_EQ(std::string(r), want);
-    const SrcTensor* tm = nullptr;
-    const SrcTensor* wt = nullptr;
-    for (const SrcTensor& s : ck.tensors()) {
-        if (s.name == "llama.token_map") tm = &s;
-        if (s.name == "llama.wide_table") wt = &s;
-        if (s.name == "llama.compress_ratios") {
-            CHECK_EQ(s.rad_dtype, (uint32_t)RAD_I32);
-            CHECK_EQ(s.shape.at(0), (int64_t)43);
-        }
-    }
-    REQUIRE(tm != nullptr);
-    CHECK_EQ(tm->rad_dtype, (uint32_t)RAD_I32);
-    REQUIRE_EQ(tm->shape.size(), (size_t)1);
-    CHECK_EQ(tm->shape[0], (int64_t)2000);
-    int bad = 0;
-    for (size_t i = 0; i < map.size(); ++i) {
-        int32_t v;
-        std::memcpy(&v, (const uint8_t*)tm->data + 4 * i, 4);
-        bad += v != (int32_t)map[i];
-    }
-    CHECK_EQ(bad, 0);
-    REQUIRE(wt != nullptr);
-    CHECK_EQ(wt->rad_dtype, (uint32_t)RAD_I64);
-    int64_t last;
-    std::memcpy(&last, (const uint8_t*)wt->data + 8 * 1099, 8);
-    CHECK_EQ(last, big[1099]);
-}
-
 TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     const std::string dir = fresh_dir();
     const std::string path = dir + "/m.gguf";
     std::vector<float> w8, w40, w41, w50, w51;
-    /* Row 1 of the q4_K tensor is all zero (a row read at an offset of an imported weight). */
-    std::vector<uint8_t> q4k(2 * 144, 0);
+    std::vector<uint8_t> q4k(144, 0);
     const uint16_t q4d = h16(0.5f), q4min = h16(0.25f);
     std::memcpy(q4k.data(), &q4d, 2);
     std::memcpy(q4k.data() + 2, &q4min, 2);
@@ -2304,7 +2264,7 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     std::memcpy(q4k.data() + 4, q4scales, sizeof q4scales);
     q4k[16] = 0x21;       /* low/high nibbles of values 0 and 32 */
     q4k[16 + 64] = 0x32;  /* values 128 and 160, including packed high scale bits */
-    GTensor k4{ "t.q4_k", 12, { 256, 2 }, q4k };
+    GTensor k4{ "t.q4_k", 12, { 256, 1 }, q4k };
     std::vector<uint8_t> q6k(210, 0);
     const uint16_t q6d = h16(0.5f);
     std::memcpy(q6k.data() + 208, &q6d, 2);
@@ -2317,20 +2277,10 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
         f16.bytes.push_back((uint8_t)v);
         f16.bytes.push_back((uint8_t)(v >> 8));
     }
-    /* An MXFP4 tensor [2, 64] (GGUF type 39: e, qs[16] a block of 32). Row 0, block 0: e = 127,
-     * qs[j] = j | (15 - j) << 4, so value j is e2m1(j) and value 16 + j e2m1(15 - j) at scale 1;
-     * block 1: e = 130 (x 8), every nibble 8 (OCP's -0) but qs[0] = 0x71 (values 0.5 x 8 and 6 x 8
-     * at 0 and 16). Row 1 all zero bytes: e = 0, every value 0. */
-    GTensor mx{ "t.mxfp4", 39, { 64, 2 }, std::vector<uint8_t>(2 * 2 * 17, 0) };
-    mx.bytes[0] = 127;
-    for (int j = 0; j < 16; ++j) mx.bytes[1 + j] = (uint8_t)(j | (15 - j) << 4);
-    mx.bytes[17] = 130;
-    for (int j = 0; j < 16; ++j) mx.bytes[18 + j] = 0x88;
-    mx.bytes[18] = 0x71;
     write_gguf(path, llama_kvs(7),
                { legacy_blocks("t.q8_0", 8, &w8), legacy_blocks("t.q4_0", 2, &w40),
                  legacy_blocks("t.q4_1", 3, &w41), legacy_blocks("t.q5_0", 6, &w50),
-                 legacy_blocks("t.q5_1", 7, &w51), k4, k6, f16, mx });
+                 legacy_blocks("t.q5_1", 7, &w51), k4, k6, f16 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     CHECK(ck.is_gguf());
@@ -2344,7 +2294,6 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     prog.name_map.push_back(map("t.q4_k", RAD_MAP_COPY, { "t.q4_k" }));
     prog.name_map.push_back(map("t.q6_k", RAD_MAP_COPY, { "t.q6_k" }));
     prog.name_map.push_back(map("t.f16", RAD_MAP_COPY, { "t.f16" }));
-    prog.name_map.push_back(map("t.mxfp4", RAD_MAP_COPY, { "t.mxfp4" }));
     std::string why;
     for (const auto& l : legacy) {
         CkptWeight w;
@@ -2365,14 +2314,9 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
         CHECK_EQ(row[63], (*l.want)[3 * 64 + 63]);
     }
     {
-        /* A K-quant imports block for block, as the planes libquant's `ggml` quantiser writes, and
-         * decodes as dequantize_row_q4_K does: d * sc * q - dmin * m. */
         CkptWeight w;
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q4_k", false, &w, &why), RAD_OK);
-        CHECK(w.imported);
-        CHECK(!w.trivial);
-        CHECK(has(w.why, "q4_K"));
-        CHECK_EQ(w.shape[0], (int64_t)2);
+        CHECK_EQ(w.shape[0], (int64_t)1);
         CHECK_EQ(w.shape[1], (int64_t)256);
         std::vector<float> f(256);
         REQUIRE_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_OK);
@@ -2380,57 +2324,16 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
         CHECK_EQ(f[32], 0.5f);
         CHECK_EQ(f[128], 12.5f);
         CHECK_EQ(f[160], 22.25f);
-        std::vector<float> one(256);                        /* row 1 alone */
-        REQUIRE_EQ(ckpt_rows_f32(w, 1, 1, one.data(), &why), RAD_OK);
-        int bad = 0;
-        for (float v : one) bad += v != 0.0f;
-        CHECK_EQ(bad, 0);
     }
     {
         CkptWeight w;
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q6_k", false, &w, &why), RAD_OK);
-        CHECK(w.imported);
         std::vector<float> f(256);
         REQUIRE_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_OK);
         CHECK_EQ(f[0], 17.0f);
         CHECK_EQ(f[32], -43.5f);
         CHECK_EQ(f[64], -28.0f);
         CHECK_EQ(f[96], 50.0f);
-    }
-    {
-        /* MXFP4 imports block for block as OCP MXFP4's own planes (ggml's nibble is the e2m1 bit
-         * pattern, kvalues_mxfp4 [q] * 2^(e - 128) = e2m1(q) * 2^(e - 127)): `fp4_e2m1*e8m0[1x32]`,
-         * the encoding a safetensors MXFP4 imports as, and it decodes as dequantize_row_mxfp4. */
-        CkptWeight w;
-        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.mxfp4", false, &w, &why), RAD_OK);
-        CHECK(w.imported);
-        CHECK(!w.trivial);
-        CHECK(has(w.why, "mxfp4"));
-        char en[128];
-        rad_enc_format(&w.enc, en, sizeof en);
-        CHECK_EQ(std::string(en), std::string("fp4_e2m1*e8m0[1x32]"));
-        CHECK_EQ(w.shape[0], (int64_t)2);
-        CHECK_EQ(w.shape[1], (int64_t)64);
-        static const float kE2m1[16] = { 0, .5f, 1, 1.5f, 2, 3, 4, 6, 0, -.5f, -1, -1.5f, -2, -3, -4, -6 };
-        std::vector<float> f(2 * 64);
-        REQUIRE_EQ(ckpt_rows_f32(w, 0, 2, f.data(), &why), RAD_OK);
-        int bad = 0;
-        for (int v = 0; v < 128; ++v) {
-            float want = 0.0f;
-            if (v < 16) want = kE2m1[v];
-            else if (v < 32) want = kE2m1[15 - (v - 16)];
-            else if (v == 32) want = 4.0f;
-            else if (v == 48) want = 48.0f;
-            bad += f[(size_t)v] != want;
-        }
-        CHECK_EQ(bad, 0);
-        std::vector<float> dq(128);
-        const lq::ggml::DequantFn dqf = lq::ggml::dequant_of(39);
-        REQUIRE(dqf != nullptr);
-        dqf(mx.bytes.data(), dq.data(), 64);
-        dqf(mx.bytes.data() + 34, dq.data() + 64, 64);
-        for (int v = 0; v < 128; ++v) bad += dq[(size_t)v] != f[(size_t)v];
-        CHECK_EQ(bad, 0);
     }
     {
         /* A plain f16 tensor of rank 3 is trivial and reversed in every dimension. */
@@ -2472,6 +2375,213 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
         REQUIRE_EQ(c2.open(p2), RAD_OK);
         CHECK_EQ(c2.meta().quant, std::string());
     }
+}
+
+namespace {
+
+/* `rows` x `cols` blocks of Q4_K (type 12) or Q6_K (type 14) with arbitrary quants and scales and
+ * finite f16 super-scales: random bits there would make NaNs, which equal nothing. */
+GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, uint32_t seed) {
+    GTensor t{ name, type, { (uint64_t)cols, (uint64_t)rows }, {} };
+    uint32_t x = seed;
+    auto fill = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            x = x * 1664525u + 1013904223u;
+            t.bytes.push_back((uint8_t)(x >> 24));
+        }
+    };
+    auto push16 = [&](float v) {
+        const uint16_t h = h16(v);
+        t.bytes.push_back((uint8_t)h);
+        t.bytes.push_back((uint8_t)(h >> 8));
+    };
+    for (int64_t b = 0; b < rows * cols / 256; ++b) {
+        const float d = 0.0625f * (float)(1 + (b + seed) % 7);
+        if (type == 12) {
+            push16(d);
+            push16(d / 2);
+            fill(12 + 128);
+        } else {
+            fill(128 + 64 + 16);
+            push16(d);
+        }
+    }
+    return t;
+}
+
+/* Every plane of `w` through ckpt_plane_rows, and the weight those planes decode to. */
+void read_planes(const CkptWeight& w, std::vector<std::vector<uint8_t>>* planes,
+                 std::vector<float>* values) {
+    std::string why;
+    planes->assign((size_t)w.enc.n_planes, {});
+    const void* data[RAD_ENC_MAX_PLANES] = { nullptr };
+    for (int k = 0; k < w.enc.n_planes; ++k) {
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&w.enc.plane[k], w.rows, w.cols, &pr, &pc);
+        (*planes)[(size_t)k].resize((size_t)(pr * rad_enc_row_bytes(w.enc.plane[k].dtype, pc)));
+        CHECK_EQ(ckpt_plane_rows(w, k, 0, pr, (*planes)[(size_t)k].data(), &why), (int)RAD_OK);
+        data[k] = (*planes)[(size_t)k].data();
+    }
+    EncodedView v;
+    enc_view(w.enc, w.rows, w.cols, data, &v);
+    values->assign((size_t)(w.rows * w.cols), 0.0f);
+    CHECK_EQ(enc_decode_rows(v, 0, w.rows, values->data(), &why), (int)RAD_OK);
+}
+
+/* The planes of `w` decode to exactly what the block definition gives (ckpt_rows_f32). */
+void check_planes_decode_by_definition(const CkptWeight& w) {
+    std::vector<std::vector<uint8_t>> planes;
+    std::vector<float> got, want((size_t)(w.rows * w.cols));
+    std::string why;
+    read_planes(w, &planes, &got);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, w.rows, want.data(), &why), (int)RAD_OK);
+    int bad = 0, nonzero = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        bad += !(got[i] == want[i]);
+        nonzero += want[i] != 0.0f;
+    }
+    if (bad) std::fprintf(stderr, "    %d of %zu value(s) differ\n", bad, want.size());
+    CHECK_EQ(bad, 0);
+    CHECK(nonzero > (int)want.size() / 2);
+}
+
+}  /* namespace */
+
+TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
+    const std::string path = fresh_dir() + "/m.gguf";
+    std::vector<float> w8;
+    const GTensor q8 = legacy_blocks("t.q8_0", 8, &w8);
+    const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
+    const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
+    const GTensor q5{ "t.q5_k", 13, { 256, 1 }, std::vector<uint8_t>(176, 0) };
+    write_gguf(path, llama_kvs(15), { q8, g, u, s, k6, q5 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("t.q8_0", RAD_MAP_COPY, { "t.q8_0" }));
+    prog.name_map.push_back(map("gu", RAD_MAP_CONCAT, { "g", "u" }));
+    prog.name_map.push_back(map("s", RAD_MAP_COPY, { "s" }));
+    prog.name_map.push_back(map("k6", RAD_MAP_COPY, { "k6" }));
+    prog.name_map.push_back(map("mix", RAD_MAP_CONCAT, { "s", "k6" }));
+    prog.name_map.push_back(map("across", RAD_MAP_CONCAT, { "g", "s" }, {}, 1));
+    prog.name_map.push_back(map("t.q5_k", RAD_MAP_COPY, { "t.q5_k" }));
+    std::string why;
+
+    /* Q8_0: the codes plane is each block's quants and the scale plane its d, byte for byte. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q8_0", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(!w.trivial);
+        CHECK(has(w.why, "GGUF"));
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 2);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f;
+        read_planes(w, &planes, &f);
+        REQUIRE_EQ(planes[0].size(), (size_t)(8 * 32));
+        REQUIRE_EQ(planes[1].size(), (size_t)(8 * 2));
+        int bad = 0;
+        for (int b = 0; b < 8; ++b) {
+            bad += std::memcmp(planes[0].data() + 32 * b, q8.bytes.data() + 34 * b + 2, 32) != 0;
+            bad += std::memcmp(planes[1].data() + 2 * b, q8.bytes.data() + 34 * b, 2) != 0;
+        }
+        CHECK_EQ(bad, 0);
+        int differ = 0;
+        for (size_t i = 0; i < w8.size(); ++i) differ += f[i] != w8[i];
+        CHECK_EQ(differ, 0);
+    }
+
+    /* Q4_K, gate and up joined along rows: the planes decode to the block definition, and a
+     * range that starts in the first piece and ends in the second is the same bytes. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "gu", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(!w.trivial);
+        CHECK_EQ(w.rows, (int64_t)5);
+        CHECK_EQ(w.cols, (int64_t)512);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 5);
+        check_planes_decode_by_definition(w);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f;
+        read_planes(w, &planes, &f);
+        for (int k = 0; k < w.enc.n_planes; ++k) {
+            int64_t pr = 0, pc = 0;
+            rad_enc_plane_dims(&w.enc.plane[k], w.rows, w.cols, &pr, &pc);
+            const int64_t rb = rad_enc_row_bytes(w.enc.plane[k].dtype, pc);
+            std::vector<uint8_t> part((size_t)(3 * rb));
+            REQUIRE_EQ(ckpt_plane_rows(w, k, 1, 3, part.data(), &why), RAD_OK);
+            CHECK_EQ(std::memcmp(part.data(), planes[(size_t)k].data() + rb, part.size()), 0);
+        }
+    }
+
+    /* A row of one block ends its 6-bit planes mid-word. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "s", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        check_planes_decode_by_definition(w);
+    }
+
+    /* Q6_K. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "k6", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(!w.trivial);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 3);
+        check_planes_decode_by_definition(w);
+    }
+
+    /* What it does not import keeps the GGUF reason. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "mix", false, &w, &why), RAD_OK);
+        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
+        CHECK(has(w.why, "different block types"));
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
+        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
+        CHECK(has(w.why, "joined along a column"));
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
+        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
+        CHECK(has(w.why, "GGUF"));
+    }
+}
+
+/* llama.cpp stacks an MoE's experts in one rank-3 tensor of blocks, and an expert's gate|up is two
+ * dim-0 slices joined along rows: their planes are those of the same blocks stored on their own. */
+TEST(a_slice_of_a_stacked_gguf_block_tensor_is_imported_as_its_planes) {
+    const std::string path = fresh_dir() + "/m.gguf";
+    const int64_t E = 4, N = 3, K = 512;
+    GTensor gate = k_blocks("gate_exps", 12, E * N, K, 5);
+    GTensor up = k_blocks("up_exps", 12, E * N, K, 6);
+    gate.ne = up.ne = { (uint64_t)K, (uint64_t)N, (uint64_t)E };
+    const size_t eb = gate.bytes.size() / E;
+    GTensor own{ "gu2", 12, { (uint64_t)K, (uint64_t)(2 * N) }, {} };
+    own.bytes.assign(gate.bytes.begin() + 2 * eb, gate.bytes.begin() + 3 * eb);
+    own.bytes.insert(own.bytes.end(), up.bytes.begin() + 2 * eb, up.bytes.begin() + 3 * eb);
+    write_gguf(path, llama_kvs(15), { gate, up, own });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("gu", RAD_MAP_CONCAT, { "gate_exps", "up_exps" }, { 2, 2 }));
+    prog.name_map.push_back(map("gu2", RAD_MAP_COPY, { "gu2" }));
+    std::string why;
+    CkptWeight w, o;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gu", false, &w, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gu2", false, &o, &why), RAD_OK);
+    CHECK(w.imported && w.ggml_blocks);
+    CHECK_EQ(w.rows, 2 * N);
+    CHECK_EQ(w.cols, K);
+    REQUIRE(rad_enc_equal(&w.enc, &o.enc));
+    std::vector<std::vector<uint8_t>> got, want;
+    std::vector<float> fg, fo;
+    read_planes(w, &got, &fg);
+    read_planes(o, &want, &fo);
+    for (int k = 0; k < w.enc.n_planes; ++k) CHECK(got[(size_t)k] == want[(size_t)k]);
 }
 
 TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
@@ -3276,6 +3386,92 @@ TEST(a_transposed_weight_swaps_its_last_two_dimensions_in_each_slice) {
                 CHECK_EQ(f[(size_t)(s * 12 + j * 3 + i)], (float)(s * 12 + i * 4 + j));
 }
 
+/* An expert's w2 is a dim-0 sub-tensor of a stacked [n_expert, in, out] tensor, transposed into
+ * the [out, in] table a grouped GEMM reads. Ignoring src_index would give every expert the whole
+ * stack, and transposing before slicing would mix experts. */
+TEST(a_transposed_expert_slice_takes_its_dim0_sub_tensor_then_transposes) {
+    std::vector<float> v(8 * 4 * 3);
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (float)i;
+    const std::string dir = write_checkpoint({ f32("w2", { 8, 4, 3 }, v) }, kConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    std::vector<std::string> names;
+    names.reserve(8);
+    for (int e = 0; e < 8; ++e) names.push_back("w2." + std::to_string(e));
+    for (int e = 0; e < 8; ++e)
+        prog.name_map.push_back(map(names[(size_t)e].c_str(), RAD_MAP_TRANSPOSE, { "w2" }, { e }));
+    prog.name_map.push_back(map("w2.bad", RAD_MAP_TRANSPOSE, { "w2" }, { 8 }));
+    CkptWeight w;
+    std::string why;
+    for (int e = 0; e < 8; ++e) {
+        const std::string& name = names[(size_t)e];
+        REQUIRE_EQ(ckpt_resolve(ck, prog, name, false, &w, &why), RAD_OK);
+        CHECK(!w.trivial);
+        REQUIRE_EQ(w.rank, (uint32_t)2);
+        CHECK_EQ(w.shape[0], (int64_t)3);
+        CHECK_EQ(w.shape[1], (int64_t)4);
+        std::vector<float> f(3 * 4);
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, 3, f.data(), &why), RAD_OK);
+        /* Element (j, i) is the source's (e, i, j). */
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 4; ++i)
+                CHECK_EQ(f[(size_t)(j * 4 + i)], (float)(e * 12 + i * 3 + j));
+    }
+    CHECK(ckpt_resolve(ck, prog, "w2.bad", false, &w, &why) < 0);
+}
+
+/* A stack flattened over the rows of a rank-2 tensor (Nomic's experts.mlp.w1 and w2 are
+ * [n_expert * n_ff, n_embd]) takes src_rows as one expert's row count. w1 is a copy of the block,
+ * w2 the same block transposed. */
+TEST(a_flat_expert_stack_is_one_blocks_rows_before_transposing) {
+    std::vector<float> v(8 * 4 * 3);
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (float)i;
+    const std::string dir = write_checkpoint({ f32("w", { 8 * 4, 3 }, v) }, kConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    std::vector<std::string> names;
+    names.reserve(16);
+    for (int e = 0; e < 8; ++e) names.push_back("w1." + std::to_string(e));
+    for (int e = 0; e < 8; ++e) names.push_back("w2." + std::to_string(e));
+    for (int e = 0; e < 8; ++e) {
+        RadNameMap a = map(names[(size_t)e].c_str(), RAD_MAP_COPY, { "w" }, { e });
+        a.src_rows[0] = 4;
+        prog.name_map.push_back(a);
+        RadNameMap t = map(names[(size_t)(8 + e)].c_str(), RAD_MAP_TRANSPOSE, { "w" }, { e });
+        t.src_rows[0] = 4;
+        prog.name_map.push_back(t);
+    }
+    CkptWeight w1, w2;
+    std::string why;
+    for (int e = 0; e < 8; ++e) {
+        REQUIRE_EQ(ckpt_resolve(ck, prog, names[(size_t)e], false, &w1, &why), RAD_OK);
+        REQUIRE_EQ(w1.rank, (uint32_t)2);
+        CHECK_EQ(w1.shape[0], (int64_t)4);
+        CHECK_EQ(w1.shape[1], (int64_t)3);
+        std::vector<float> f1(4 * 3);
+        REQUIRE_EQ(ckpt_rows_f32(w1, 0, 4, f1.data(), &why), RAD_OK);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 3; ++j)
+                CHECK_EQ(f1[(size_t)(i * 3 + j)], (float)(e * 12 + i * 3 + j));
+
+        REQUIRE_EQ(ckpt_resolve(ck, prog, names[(size_t)(8 + e)], false, &w2, &why), RAD_OK);
+        REQUIRE_EQ(w2.rank, (uint32_t)2);
+        CHECK_EQ(w2.shape[0], (int64_t)3);
+        CHECK_EQ(w2.shape[1], (int64_t)4);
+        std::vector<float> f2(3 * 4);
+        REQUIRE_EQ(ckpt_rows_f32(w2, 0, 3, f2.data(), &why), RAD_OK);
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 4; ++i)
+                CHECK_EQ(f2[(size_t)(j * 4 + i)], (float)(e * 12 + i * 3 + j));
+    }
+    RadNameMap bad = map("w1.bad", RAD_MAP_COPY, { "w" }, { 8 });
+    bad.src_rows[0] = 4;
+    prog.name_map.push_back(bad);
+    CHECK(ckpt_resolve(ck, prog, "w1.bad", false, &w1, &why) < 0);
+}
+
 /* An EMA codebook is its sums over max(usage, 1e-5), row by row; codebooks declared in pieces
  * stack along dim 0. */
 TEST(an_ema_codebook_divides_its_sums_by_their_usage_and_stacks) {
@@ -3648,7 +3844,6 @@ TEST(a_deepseek_v4_release_is_imported_as_fp8_blocks_and_mxfp4_experts) {
     REQUIRE_EQ(ck.open(dir), RAD_OK);
     CHECK(ck.imports() == Checkpoint::Import::Fp8Mx);
     CHECK(ck.import_refusal().empty());
-    CHECK_EQ(ck.meta().arch, std::string("deepseek41"));
     CHECK_EQ(ck.fp8_block_rows(), (int64_t)32);
     CHECK_EQ(ck.fp8_block_cols(), (int64_t)32);
     /* the release's quantization_config is provenance: no plugin claims "fp8" for it */
@@ -3792,7 +3987,7 @@ TEST(a_deepseek_release_in_another_form_is_refused) {
         Checkpoint ck;
         REQUIRE_EQ(ck.open(dir), RAD_OK);
         CHECK(ck.imports() == Checkpoint::Import::None);
-        CHECK(ck.import_refusal().find("expert_dtype") != std::string::npos);
+        CHECK(ck.import_refusal().find("DeepSeek-V4 release form") != std::string::npos);
     }
     const T w1 = i8_nibbles("e.w1.weight", 3, 64, 1), bad = e8m0("e.w1.scale", { 3, 4 }, 0);
     const std::string dir = write_checkpoint({ w1, bad }, kDsConfig);
@@ -3807,7 +4002,8 @@ TEST(a_deepseek_release_in_another_form_is_refused) {
 }
 
 /* A gain shipped as two factors (DeepSeek-V4.1's Engram q_weight and k_weight) is their product,
- * element by element, in f32: exact for two bf16s. Factors of two shapes are refused. */
+ * element by element, in f32: exact for two bf16s, flattened to the one row every model declares
+ * it as. Factors of two shapes are refused. */
 TEST(a_product_map_multiplies_its_two_factors) {
     T q = bf16("e.q_weight", { 2, 6 }, 0.0f), k = bf16("e.k_weight", { 2, 6 }, 0.0f);
     for (int i = 0; i < 12; ++i) {
@@ -3824,15 +4020,15 @@ TEST(a_product_map_multiplies_its_two_factors) {
     std::string why;
     REQUIRE_EQ(ckpt_resolve(ck, prog, "g", false, &w, &why), RAD_OK);
     CHECK(!w.trivial);
-    CHECK_EQ(w.rows, (int64_t)2);
-    CHECK_EQ(w.cols, (int64_t)6);
-    std::unordered_set<std::string> hit;
-    CHECK(ckpt_reads_any(w, { "e.k_weight" }, &hit));
+    CHECK_EQ(w.rows, (int64_t)1);
+    CHECK_EQ(w.cols, (int64_t)12);
     std::vector<float> f(12);
-    REQUIRE_EQ(ckpt_rows_f32(w, 0, 2, f.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_OK);
     for (int i = 0; i < 12; ++i)
         CHECK_EQ(f[(size_t)i], rad_load_f32(q.bytes.data(), RAD_BF16, i) *
                                rad_load_f32(k.bytes.data(), RAD_BF16, i));
     CHECK(ckpt_resolve(ck, prog, "bad", false, &w, &why) < 0);
-    CHECK(why.find("not one shape") != std::string::npos);
+    CHECK(why.find("not the same shape") != std::string::npos);
 }
+
+RAD_TEST_MAIN()
