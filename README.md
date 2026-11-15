@@ -4,7 +4,8 @@
 > [DeepSeek-V4.1-Flash-1017-uncensored](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad)
 > on two Radeon AI PRO R9700s. It is
 > [upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266) plus tuning, and it does not
-> track upstream `main`. See [`ds41/README.md`](ds41/README.md).
+> track upstream `main`. This branch, `main-2.0`, is Radiance 2.0 (YAML configs); `main` is the
+> Radiance 1.17 version (command-line flags). See [`ds41/README.md`](ds41/README.md).
 
 An inference server for AMD GPUs, in C++ and HIP: language models, and image, video, speech and
 music generation. Its HTTP API speaks OpenAI's chat, completions, Responses, images, audio and video

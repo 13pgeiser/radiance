@@ -1,13 +1,26 @@
-# DeepSeek-V4.1-Flash on two R9700s
+# DeepSeek-V4.1-Flash on R9700s
 
-Launch, benchmark and tuning scripts for this fork, as run on Linux. The model is
+This fork runs
 [bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad)
-(`deepseek-v4.1-flash-1017-uncensored.rad`, 251 GiB).
+(`deepseek-v4.1-flash-1017-uncensored.rad`, 251 GiB) on Radeon AI PRO R9700s. It is
+[upstream PR #266](https://codeberg.org/StillDeadcode/radiance/pulls/266) (the `deepseek41` plugin)
+plus tuning, and it does not track upstream `main`.
 
-The scripts carry this machine's paths and settings: the model under `/run/media/adam-zhang/SERVE`,
-ROCm 10.1 in `/opt/rocm/core-10.1`, `gfx1201` kernels, TP2 on two 32 GB cards at a 240 W cap. Set
-`MODEL` for another model path; `bench-ds41.sh` also expects BetterBench and writes results on that
-drive.
+## Which branch
+
+| Radiance core | branch | configured by | DeepSeek launcher |
+|---|---|---|---|
+| 2.0.x | `main-2.0` (this one, the default) | one YAML file: `radiance --config FILE` | `ds41/ds41-tp2.yaml`, `ds41/ds41-tp4.yaml` |
+| 1.17.x | `main` | command-line flags | `ds41/serve-ds41.sh` |
+
+Radiance 2.0 takes its settings from YAML only, so the 1.17 flag launcher and the tools that restart
+it (`ds41/serve-ds41.sh`, `ds41/tune/tune.py`) are kept here for reference but serve only on `main`.
+Use `main` if you need block-FP8 or MXFP4 linear weights from another model, which 2.0 retired.
+
+## Get the model
+
+    pip install -U huggingface_hub
+    hf download bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad --local-dir /path/to/models/DeepSeek-V4.1-Flash-1017-uncensored-rad
 
 ## Build and serve
 
@@ -17,77 +30,113 @@ drive.
         -DCMAKE_PREFIX_PATH=$ROCM -DCMAKE_HIP_COMPILER=$ROCM/lib/llvm/bin/clang++ \
         -DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM -DCMAKE_HIP_FLAGS=--rocm-path=$ROCM
     cmake --build build
-    ds41/serve-ds41.sh          # http://127.0.0.1:8010, flags explained at the top of the script
+    build/bin/radiance --config ds41/ds41-tp2.yaml --check   # parse, validate and plan; serves nothing
+    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp2.yaml   # http://127.0.0.1:8010
+
+Edit `model:` in the YAML to your download path and `cards:` to your GPU indices. The configs carry
+this machine's choices: two 32 GB cards per pair at a 240 W cap, the model on a separate NVMe drive,
+121 GiB of RAM. `host-pool-mib` is the model's total host pool in 2.0 (1.17 took it per card).
+Leave `deterministic` unset: this model does not fit in VRAM, and pinning the placement stops the
+engine promoting the hot experts.
+
+### Two cards (`ds41-tp2.yaml`)
+
+    cards: [0,2]                   # both x8 slots on this board
+    models:
+      deepseek-v4.1-flash-uncensored:
+        model: "/path/to/deepseek-v4.1-flash-1017-uncensored.rad"
+        tp: 2
+        tp-wire: "exact"
+        max-num-seqs: 4
+        max-model-len: 262144
+        placement: "expert_tiered"
+        host-pool-mib: 73728
+        kv-cache-dtype: "fp8"      # exact here, half the cache of bf16 (see below)
+        prefix-resume: "nearest"
+        spec-ngram: 16
+        draft-window: "adaptive"
+        expert-profile: "ds41/expert-train.json"
+        chat-template-kwargs: {"enable_thinking":false}
+
+### Four cards (`ds41-tp4.yaml` + `ds41-tp4.env`)
+
+Not yet run on 2.0. It carries over the 1.17 four-card profile that measured 80.7 tok/s: cards in
+slot order `[0,1,2,3]`, `host-pool-mib: 32768`, and the two link settings in `ds41-tp4.env`, which
+must be in the environment:
+
+    set -a; . ds41/ds41-tp4.env; set +a      # RADIANCE_EXPERT_SPLIT=108,84,108,84  R4D_AR4_SHARD_WEIGHTS=1,0,1,0
+    RADIANCE_HOME=build/radiance_home build/bin/radiance --config ds41/ds41-tp4.yaml
 
 ## What this fork changes
 
-- `--spec-ngram` works on this container (`core/engine_bringup.cpp`, one line).
-- Two kernel grids in `libr4d/r4d_ds41_ggml.hip`: `gg_gemm` runs one block per row group, and the MoE
-  dot path runs one block a CU on single-token steps.
-- `--prefix-resume nearest` in the serve script: follow-ups start much faster, but their wording can
-  differ from exact resume. Delete that line to go back. Cold prompts are unaffected.
+On 2.0 (`main-2.0`):
 
-## Measured, 2026-11-06
+- **Multi-row decode GEMV** for the GGUF k-quant dense weights (q5_K, q6_K, q8_0), ported from
+  [mikoskinen/r9700-exact-serving](https://github.com/mikoskinen/r9700-exact-serving) (Apache-2.0).
+  One block computes several output rows, so a small decode batch reads each weight row once. The
+  output is bit-identical. A generated table (`tools/gg_mr_forms.py`) picks the form for each TP2 and
+  TP4 shape. It is on by default; `RADIANCE_DS41_GG_GEMV=0` restores the stock kernel.
+- **`kv-cache-dtype: fp8`**: the compressed latent and indexer-key caches store block-scaled E4M3
+  entries (`abi/rad_kv_fp8.h`). The model writes those values already rounded to fp8, so the cache
+  holds the same numbers as bf16 and the answers are byte-identical. The sliding-window cache stays
+  bf16. At TP2 the KV cache drops from 37.1 KB to 20.0 KB per token per card.
+- The DSpark drafter's MXFP4 experts load (a GGUF import is checked before MXFP4). DSpark is
+  not enabled in these configs: on this machine it measured 38 tok/s against 49 without it.
 
-Ryzen 9 9950X3D, 121 GiB RAM, 2x Radeon AI PRO R9700 32 GiB, ROCm 10.1, 240 W cap. BetterBench compact
-(`ds41-compact.json`, 6 passes, too thin to publish as a ranking):
+Carried from the 1.17 work (both branches):
 
-| | |
-|---|---|
-| Combined decode | 53.6 tok/s |
-| Update p99 | 57.5 ms |
-| First token, median | 430 ms |
-| Aggregate at 1 / 2 / 3 streams | 48.3 / 63.6 / 70.0 tok/s |
-| Prefill at 1.5K / 5.9K / 23.6K tokens | 1,226 / 1,891 / 2,109 tok/s |
+- `--spec-ngram` works on this container.
+- Two kernel grids in `libr4d/r4d_ds41_ggml.hip`: `gg_gemm` runs one block per row group, and the
+  MoE dot path runs one block a CU on single-token steps.
+- `prefix-resume: nearest`: follow-ups start much faster, but their wording can differ from exact
+  resume. Cold prompts are unaffected.
+- Four cards on unequal links:
+  - **`RADIANCE_EXPERT_SPLIT=108,84,108,84`**: the experts per layer each rank holds.
+    - A rank given 84 holds all of them in VRAM, so nothing is streamed to it.
+    - A split that does not fit is refused at startup.
+    - Answers differ in wording from the even split's (mean KL 0.052).
+  - **`R4D_AR4_SHARD_WEIGHTS=1,0,1,0`**: the four-rank exact all-reduce's shard weights.
+    - A rank weighted 0 owns no shard and receives each message once instead of 1.5 times.
+    - Results are the same as the even shards (mean KL 2e-7, top-1 identical).
+  - **`tp-wire: wht6`** is honoured: lossy int8 for messages from 128 KiB up. It is off in these configs.
+  - **`/stats` reports `link.ranks`**: all-reduce payload, promotion, demotion and streamed bytes, rank by rank.
 
-Tuning workload (`tune/tune.py`) on the final build with `nearest`: new prompts 52.64 tok/s, repeat
-56.40, copy-heavy code edit 89.52, copy-heavy config edit 100.55. Follow-up decode: 53.4 tok/s at 8K
-context, 51.6 at 32K, 48.3 at 130K.
+## Measured
 
-## Four cards on unequal links
+Ryzen 9 9950X3D, 121 GiB RAM, R9700 32 GiB cards at 240 W, ROCm 10.1. BetterBench compact
+(`ds41-compact.json`, 6 passes; too few to publish as a ranking). Two cards, both x8 (cards 0 and 2):
 
-At `--tp 4` each rank owns a quarter of the routed experts, and on this box (two cards at x8, two at
-x4 on M.2 risers) about 12% of every rank's experts do not fit in VRAM beside a 4 x 262K context
-cache, so every card streams and promotes experts over its own link. These additions let the slow
-or weak links carry less:
+| | 1.17 (`main`) | 2.0 port | 2.0 + multi-row GEMV + fp8 KV |
+|---|---|---|---|
+| Combined decode | 53.9 tok/s | 53.4 | 52.5 |
+| Update p99 | 54.1 ms | 54.3 | 56.6 |
+| First token, median | 428 ms | 439 | 396 |
+| Aggregate at 1 / 2 / 3 streams | 48.8 / 63.3 / 69.9 | 48.2 / 64.4 / 71.8 | 48.4 / 67.8 / 74.9 |
+| Prefill at 1.5K / 5.9K / 23.5K | 1,240 / 1,873 / 2,101 | 1,201 / 1,519 / 1,978 | 1,231 / 1,865 / 2,056 |
+| KV cache per token per card | 37.1 KB | 37.1 KB | 20.0 KB |
 
-- `RADIANCE_DS41_EXPERT_SPLIT=108,84,108,84` (the plugin): the experts a layer each rank holds, in
-  rank order, even counts summing to the model's 384. A rank given 84 holds all 3,360 of its units in
-  VRAM, so nothing is streamed or promoted to it; the others take more and stream the overflow. A
-  list that does not fit is refused at startup by name. Answers differ in wording from the even
-  split's, as two ranks' do from four's (mean KL 0.052 over 24 documents either way); a split is
-  deterministic.
-- `R4D_AR4_SHARD_WEIGHTS=1,0,1,0` (libr4d): the four-rank exact two-shot all-reduce's shard weights,
-  the table the eight-rank two-shot already had. A rank weighted 0 owns no shard and receives each
-  two-shot message once instead of 1.5 times; the weighted ranks receive 1 + 2 x their share. Same
-  results (mean KL 2e-7, top-1 identical; `r4d_selftest`'s nine four-rank rows pass bit for bit under
-  1,0,1,0, 2,1,2,0 and 0,0,0,1, except the case that expects a 5-word message refused).
-  `R4D_AR4_SHARD_WEIGHTS_MIN` keeps messages under that many elements even; `R4D_AR4_TS_MIN` replaces
-  the one-shot row's `ts_min`, so smaller messages go two-shot too (1024: about 3% of decode speed).
-- `--tp-wire wht6` is honoured (the branch pinned the wire exact): all-reduce messages from 128 KiB
-  up, the prefill chunks, go as tiered int8 with even shards. Lossy, off by default.
-- `/stats` gives `link.ranks`: all-reduce payload, promotion, demotion and streamed bytes and the
-  expert units by tier, rank by rank. The all-reduce figure is the payload: a rank receives three
-  times it for a one-shot message and 1.5 times for an even two-shot.
+1.17 measured 2026-11-11; 2.0 measured 2026-11-14. Single-stream decode differs by less than the spread
+between runs. The multi-row GEMV pays off when several requests decode together: 2.0 serves 2 and 3
+streams 7% faster than 1.17.
 
-Compact BetterBench at four ranks, 240 W, every link at Gen5 (combined decode; prefill at 1.5K / 5.9K
-/ 23.5K tokens): `108,84,108,84` with even shards 80.3 tok/s and 2,449 / 2,459 / 2,538; with
-`1,0,1,0` 80.7 and 2,448 / 2,453 / 2,477; with `wht6` 80.7 and 2,579 / 2,697 / 2,726. The even expert
-split measured 79.5 and 1,521 / 1,976 / 2,111 with one x4 link at Gen4, where it sent that card 120 GB
-of experts in the run; the uneven split sends it none.
+Four cards on 1.17 (link-safe profile, exact wire): 80.7 tok/s decode, aggregate 77.0 / 110.7 /
+134.2, prefill 2,400 / 2,475 / 2,457, first token 102 ms.
 
-## Known problem
+## Known problems
 
-Some launches run new prompts at 37-39 tok/s instead of about 52 (about 25 ms a step instead of 19)
-for that server's whole life, with repeat prompts unaffected. It hit 3 of the last 15 or so test runs,
-and a restart has appeared to clear it. The cause is unknown: free memory, cached files and CPU
-pinning did not explain it.
+- Some launches run new prompts at 37-39 tok/s instead of about 52 for that server's whole life,
+  with repeat prompts unaffected; a restart has appeared to clear it. Cause unknown. Seen on 1.17.
+- At startup on 2.0 the all-reduce link copy can stall for 5 s ("no queue advance for 5 s",
+  `aql_copy_link`) on both cards. It has recovered each time before the first request.
 
 ## Files
 
-- `serve-ds41.sh`, `expert-train.json`: launch, and the warm-start expert ranking it loads.
-- `bench-ds41.sh`, `ds41-compact.json`: one compact BetterBench run.
-- `compact_report.py`: trims a BetterBench `results.html` to the short header and uniform result cards.
-- `tune/`: `tune.py` restarts the server and runs the fixed workload, `show.py` prints its ledger,
-  `blind.py` covers long context, follow-ups and edits, `train.py` drives the expert ranking, `gap.py`
-  and `thread_flt.py` measure prefill and page faults, and `stamp_*.py` read `RADIANCE_AQL_STAMP` traces.
+- `ds41-tp2.yaml`, `ds41-tp4.yaml`, `ds41-tp4.env`: the 2.0 configs.
+- `expert-train.json`: the warm-start expert ranking the configs load.
+- `bench-ds41.sh`, `ds41-compact.json`: one compact BetterBench run against a server on port 8010.
+- `compact_report.py`: trims a BetterBench `results.html` to a short header and uniform result cards.
+- `serve-ds41.sh`, `tune/`: the 1.17 flag launcher and tuning tools (serve on `main` only).
+  - `tune/tune.py` restarts the server and runs a fixed workload.
+  - `blind.py` covers long context, follow-ups and edits.
+  - `train.py` drives the expert ranking.
+  - `stamp_*.py` read `RADIANCE_AQL_STAMP` traces.
