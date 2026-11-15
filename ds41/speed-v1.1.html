@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radiance-DS4.1 v1.1 Speed</title>
+<style>
+:root {
+  --bg: #f7f6f3; --card: #ffffff; --ink: #1d1c1a; --muted: #6b6862; --line: #e4e1db;
+  --win: #1a7f37; --na: #9a968f;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --card: #1f1f1d; --ink: #ecebe7; --muted: #a29f98; --line: #34332f;
+    --win: #4ac26b; --na: #77736c;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161615; --card: #1f1f1d; --ink: #ecebe7; --muted: #a29f98; --line: #34332f;
+  --win: #4ac26b; --na: #77736c;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 32px 16px 48px; }
+h1 { font-size: 24px; margin: 0 0 4px; letter-spacing: -0.01em; }
+.sub { color: var(--muted); margin: 0 0 24px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 760px; }
+th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: middle; }
+thead th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
+thead th .u { display: block; text-transform: none; letter-spacing: 0; font-weight: 400; }
+tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
+tbody tr:nth-child(2) th, tbody tr:nth-child(2) td { border-bottom: 2px solid var(--line); }
+.q { font-weight: 600; }
+.sub2 { font-size: 13px; color: var(--muted); }
+.id { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+.tp { font-weight: 600; }
+td.num { font-variant-numeric: tabular-nums; font-weight: 500; }
+td.num.win { color: var(--win); font-weight: 700; }
+td.na { color: var(--na); font-style: italic; }
+td.cfg { font-size: 13px; color: var(--muted); }
+td.cfg code { color: var(--ink); font-size: 12px; }
+.notes { margin-top: 20px; color: var(--muted); font-size: 13.5px; }
+.notes li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Radiance-DS4.1 v1.1: speed of the two quants</h1>
+  <p class="sub">DeepSeek-V4.1-Flash-1017 on Radeon AI PRO R9700s, measured 2026-11-15 with the v1.1 release build, all four setups by the same method</p>
+  <div class="card">
+    <table>
+      <thead><tr>
+        <th>Model file</th><th>Cards</th>
+        <th>Decode<span class="u">1 user, tok/s</span></th>
+        <th>4 users<span class="u">aggregate tok/s</span></th>
+        <th>Prefill 8K<span class="u">tok/s</span></th>
+        <th>Prefill 32K<span class="u">tok/s</span></th>
+        <th>Model id and config</th>
+      </tr></thead>
+      <tbody>
+<tr><th scope="row"><div class="q">bakon3</div><div class="sub2">GGUF · 2.83 bpw</div></th><td class="tp">TP2</td><td class="num win">47.9</td><td class="num win">91.4</td><td class="num win">1,648</td><td class="num win">1,858</td><td class="cfg"><code>deepseek-v4.1-flash</code><div>this-machine/tp2.yaml, cards 0 + 2 (both x8), 72 GiB pool, exact wire</div></td></tr>
+<tr><th scope="row"><div class="q">mikoskinen</div><div class="sub2">EXL3 · 2.25 bpw</div></th><td class="tp">TP2</td><td class="num">38.9</td><td class="num">62.3</td><td class="num">1,057</td><td class="num">1,582</td><td class="cfg"><code>deepseek-v4.1-flash-exl3</code><div>this-machine/tp2-exl3.yaml, cards 0 + 2 (both x8), 88 GiB pool, exact wire</div></td></tr>
+<tr><th scope="row"><div class="q">bakon3</div><div class="sub2">GGUF · 2.83 bpw</div></th><td class="tp">TP4</td><td class="num win">70.8</td><td class="num win">168.9</td><td class="num win">2,376</td><td class="num win">2,232</td><td class="cfg"><code>deepseek-v4.1-flash</code><div>this-machine/tp4.yaml, split 104,88,104,88, 32 GiB pool, wht6</div></td></tr>
+<tr><th scope="row"><div class="q">mikoskinen</div><div class="sub2">EXL3 · 2.25 bpw</div></th><td class="tp">TP4</td><td class="num">57.2</td><td class="num">143.4</td><td class="num">1,576</td><td class="num">2,107</td><td class="cfg"><code>deepseek-v4.1-flash-exl3</code><div>this-machine/tp4-exl3.yaml, split 106,86,106,86, 48 GiB pool, wht6</div></td></tr>
+
+      </tbody>
+    </table>
+  </div>
+  <ul class="notes">
+    <li><b>Decode, 1 user:</b> the median wall-clock rate of four greedy 400-token answers (essay, code, explanation, list) with thinking off. It includes time to first token.</li>
+    <li><b>4 users:</b> four of those prompts sent at once; total output tokens divided by the time until the last one finished.</li>
+    <li><b>Prefill:</b> one fresh prompt of about 8K or 32K tokens, with 1 output token; prompt tokens divided by the request time.</li>
+    <li><b>Machine:</b> Ryzen 9 9950X3D, 121 GiB RAM, R9700 32 GB cards at 240 W in x8/x4/x8/x4 slots, ROCm 10.1. TP2 uses the two x8 cards.</li>
+    <li><b>Speculation:</b> prompt lookup (the default configs). The opt-in DSpark config is faster for one user and slower for several; see the README.</li>
+    <li><b>Quality:</b> the two quants tie on LiveBench (86.2 GGUF, 86.5 EXL3, 100 questions).</li>
+    <li><b>Green:</b> the faster of the two files at the same card count (TP2 and TP4 judged separately).</li>
+    <li><b>Runs:</b> one run each. Earlier repeats on this machine varied by about ±3% at 4 users.</li>
+  </ul>
+</main>
+</body>
+</html>
