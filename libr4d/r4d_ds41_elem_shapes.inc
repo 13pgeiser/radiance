@@ -91,10 +91,15 @@ extern "C" int r4d_shape_entry_store(const RadParam* p, int n_p, int operand, Ra
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), bs = pi(p, n_p, "block_size");
     if (M <= 0 || n < 1 || bs < 1 || n % bs) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
+    /* format: an E4M3 entry is its rad_kv_fp8.h bytes */
+    const RadParam* fp = rad_param_find(p, n_p, "format");
+    const int f = rad_kvf_parse(fp && fp->kind == RAD_P_STR ? fp->sval : nullptr);
+    const int64_t ne = f > 0 ? rad_kvf_bytes(f, n) : n;
+    if (f < 0 || ne < 1 || ne % bs) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd(D, M, n),                                       /* x */
         opd_idx(M, 0, M, -1, RAD_OPD_F_IDX_UNIQUE),         /* page: distinct blocks */
-        opd(D, M, 1, bs, n / bs),                           /* cache */
+        opd(f > 0 ? (uint32_t)RAD_F8E4M3 : D, M, 1, bs, ne / bs),  /* cache */
     };
     R4D_PICK(l);
 }

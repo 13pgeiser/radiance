@@ -21,6 +21,7 @@
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
+#include "rad_kv_fp8.h"
 
 #include <climits>
 #include <cmath>
@@ -1250,19 +1251,54 @@ __global__ __launch_bounds__(256) void entry_store_kernel(const uint16_t* x, lon
     }
 }
 
+/* format e4m3_e4m3_16 / e4m3_ue8m0_32: one thread a block of an entry packs it with
+ * rad_kv_fp8.h's own code (libref's bytes); the entry's last thread zeroes its padding. */
+__global__ __launch_bounds__(256) void entry_store_fp8_kernel(const uint16_t* x, long xp,
+                                                              const int32_t* page, long pgs,
+                                                              uint8_t* cache, long blocks, int n,
+                                                              long ne, int f, long W) {
+    const int nb = (int)rad_kvf_block(f), nblk = n / nb;
+    const int b = blockIdx.x * 256 + threadIdx.x;
+    if (b >= nblk) return;
+    for (long w = blockIdx.y; w < W; w += gridDim.y) {
+        const long pg = page[w * pgs];
+        if (pg < 0 || pg >= blocks) continue;
+        float v[32];
+        const uint16_t* xr = x + w * xp + (long)b * nb;
+        for (int i = 0; i < nb; ++i) v[i] = ds_bf(xr[i]);
+        uint8_t c[32];
+        uint8_t* e = cache + pg * ne;
+        e[n + b] = rad_kvf_pack_block(f, v, c);
+        for (int i = 0; i < nb; ++i) e[(long)b * nb + i] = c[i];
+        if (b == nblk - 1)
+            for (long i = n + nblk; i < ne; ++i) e[i] = 0;
+    }
+}
+
 int entry_store_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &page = a->t[1], &cache = a->t[2];
     const long n = (long)r4d_geti_or(a, "n", 0), bs = (long)r4d_geti_or(a, "block_size", 0);
-    if (n < 1 || n > INT_MAX || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
+    const int f = rad_kvf_parse(r4d_gets(a, "format"));
+    if (f < 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long ne = f ? (long)rad_kvf_bytes(f, n) : n;
+    if (n < 1 || n > INT_MAX || ne < 1 || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
         rad_tensor_numel(&page) < x.shape[0] || cache.rank != 4 || cache.shape[2] != bs ||
-        cache.shape[1] * cache.shape[2] * cache.shape[3] != n)
+        cache.shape[1] * cache.shape[2] * cache.shape[3] != ne)
         return R4D_NO(RAD_E_SHAPE);
-    if (x.dtype != RAD_BF16 || page.dtype != RAD_I32 || cache.dtype != RAD_BF16)
+    if (x.dtype != RAD_BF16 || page.dtype != RAD_I32 || cache.dtype != (f ? RAD_F8E4M3 : RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
     const long W = x.shape[0];
     long pgs;
     if (!mat(x, RAD_BF16, W, n) || !lin_step(page, &pgs)) return R4D_NO(RAD_E_SHAPE);
+    if (f) {
+        if (!rad_tensor_is_contiguous(&cache)) return R4D_NO(RAD_E_SHAPE);
+        const long nblk = n / rad_kvf_block(f);
+        return R4D_EMIT(stream, entry_store_fp8_kernel, dim3((unsigned)((nblk + 255) / 256), grid_rows(W)),
+                        dim3(256), 0, (const uint16_t*)x.data, (long)x.stride[0],
+                        (const int32_t*)page.data, pgs, (uint8_t*)cache.data, (long)cache.shape[0],
+                        (int)n, ne, f, W);
+    }
     return R4D_EMIT(stream, entry_store_kernel, dim3((unsigned)((n + 255) / 256), grid_rows(W)),
                     dim3(256), 0, (const uint16_t*)x.data, (long)x.stride[0],
                     (const int32_t*)page.data, pgs, (uint16_t*)cache.data, (long)cache.shape[0],

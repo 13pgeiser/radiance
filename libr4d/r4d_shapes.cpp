@@ -70,6 +70,7 @@
 #include "r4d_plugin.h"
 
 #include "rad_sample.h"
+#include "rad_kv_fp8.h"
 
 namespace {
 
