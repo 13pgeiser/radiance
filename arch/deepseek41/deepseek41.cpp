@@ -28,6 +28,8 @@
 #include <arch/rad_expert_split.h>
 #include <rad_kv_fp8.h>
 
+#include "ds41_walk_geom.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -344,8 +346,9 @@ struct Layer {
  *                 arch/common/rad_block_dspark.h) into the proposal buffer. Every row predicts the token
  *                 after it (forward_head: logits[i] + bias(output_ids[i]) -> output_ids[i + 1]), so the
  *                 block is the depth.
- *   not applied   the confidence head (adaptive block length; it changes no proposal), and the bias
- *                 from outside the head's top `cand` (the walk's only approximation, acceptance only). */
+ *   not applied   the confidence head (adaptive block length; it changes no proposal), and, by default,
+ *                 the bias from outside the head's top `cand` (the walk's only approximation, acceptance
+ *                 only); RADIANCE_DS41_DSPARK_WALK walks the whole vocabulary instead (lever W1, below). */
 struct Dsp {
     bool on = false;
     int base = 0, n_stage = 0;            /* stages at absolute layers base .. base + n_stage - 1 */
@@ -366,6 +369,16 @@ struct Dsp {
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
     rad_op contract = 0, fnorm = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0;
+    /* Lever W1, the full-vocabulary walk (RADIANCE_DS41_DSPARK_WALK; dsp_walk_env). world > 1: a
+     * dspark_walk_step a step (wstep[0 .. block - 1], at `wform`) + the last merge (wstep[block]); the
+     * keys a step [block * wseqs, 4] f32 (a u64 in a 16-byte slot, ds41_walk_geom.h) zeroed by wfill and
+     * gathered by wag into wgath [block * wseqs, world * 4]. world 1: dflash_markov_greedy_f32 (wmarkov)
+     * with its tile scratch. All zero: today's top-`cand` walk. */
+    int64_t wseqs = 0;
+    int wform = 0;
+    rad_buf wkeys = 0, wgath = 0, wts = 0, wtt = 0;
+    rad_op wfill = 0, wag = 0, wmarkov = 0;
+    std::vector<rad_op> wstep;
     std::vector<Layer> st;
 };
 
@@ -1681,6 +1694,24 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
 
 /* Everything of the drafter past the trunk's head (declaration order is the buffer planner's
  * liveness: the drafter's passes run after the whole trunk step, as arch/llama_fp8 declares its own). */
+/* Lever W1 (port of mikoskinen f28b8139 / be5bf4c3 / 0281f7cc / eecd93af, Apache-2.0): the DSpark Markov walk over
+ * the whole vocabulary (libr4d dspark_walk_step, r4d_ds41_walk.hip), the reference's walk, in place of today's
+ * re-rank of the head's top `cand`. RADIANCE_DS41_DSPARK_WALK at load: unset / 0 / off today's walk; 1 / on the
+ * full walk (form 0: a thread reads its succ row); 2 the same walk with each block's succ rows staged through LDS
+ * as whole lines (form 1, lever W1b; the same fma chain an id, so the same bits and tokens as 1). 2.0 has no
+ * runtime switch table, so the value holds for the process. The drafter only proposes and the trunk verifies,
+ * so the greedy text does not depend on it; returns -1 for unset / off, else the kernel form. */
+static int dsp_walk_env(const RadBuildCtx* ctx) {
+    const char* e = std::getenv("RADIANCE_DS41_DSPARK_WALK");
+    if (!e || !*e || !std::strcmp(e, "0") || !std::strcmp(e, "off")) return -1;
+    if (!std::strcmp(e, "1") || !std::strcmp(e, "on")) return 0;
+    if (!std::strcmp(e, "2")) return 1;
+    if (ctx->rank == 0)
+        fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_WALK=%s is not 0 / off, 1 / on or 2: the "
+                        "full-vocabulary walk is not declared\n", e);
+    return -1;
+}
+
 static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1875,6 +1906,75 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                     RAD_STR("dtype", "bf16") },
                   { d.mk1, d.mk2 }, { d.cand_, d.unary }, { d.tokens });
     if (!d.contract || !d.fnorm || !d.gather || !d.head || !d.topk || !d.select) return RAD_E_INVAL;
+    /* Lever W1: the full-vocabulary walk beside it, when RADIANCE_DS41_DSPARK_WALK asks (dsp_walk_env). Every
+     * rank scores its own vocabulary shard (the head's logits are vocab-sharded) and the ranks agree on each
+     * step's token through one all_gather of a u64 key (in a 16-byte slot) a sequence: the score's ordered bits
+     * and the id's complement, ties to the lower id, so every rank derives the same token from the same gathered
+     * bytes. A step costs a shard scan and a gather; the last merge writes the last token. One rank: the
+     * reference op dflash_markov_greedy_f32 over the whole vocabulary. Declared after the top-K walk, so the
+     * planner keeps the logits live to the last step. Where no loaded kernel serves it, nothing is issued and
+     * the walk is today's. */
+    if (const int wform = dsp_walk_env(ctx); wform >= 0) {
+        d.wseqs = Q / d.block;
+        d.wform = wform;
+        const int64_t KR = ds41walk::plane_rows(d.block, d.wseqs);
+        bool wok = d.wseqs >= 1;
+        if (wok && g.world > 1 && !rad_op_declared(b, "dspark_walk_step")) {
+            wok = false;   /* no loaded kernel plugin declares it (libr4d does) */
+        } else if (wok && g.world > 1) {
+            /* 16-byte key slots (ds41_walk_geom.h): the card's all-gather moves whole 16-byte words a row. */
+            d.wkeys = decl_b(b, nm.f("dspark_walk_keys"), RAD_F32, { KR, ds41walk::keys_cols() });
+            d.wgath = decl_b(b, nm.f("dspark_walk_keys_all"), RAD_F32, { KR, ds41walk::gath_cols(g.world) });
+            d.wfill = op(b, "fill", { RAD_RANGE("M", 1, KR), RAD_INT("n", ds41walk::keys_cols()), RAD_STR("dtype", "f32"),
+                                      RAD_F64("value", 0.0) },
+                         {}, {}, { d.wkeys });
+            d.wag = op(b, "all_gather", { RAD_INT("world_size", g.world), RAD_INT("numel", ds41walk::gather_numel(d.wseqs)),
+                                          RAD_STR("dtype", "f32"), RAD_INT("row", ds41walk::gather_row()) },
+                       {}, { d.wkeys }, { d.wgath });
+            for (int64_t l = 0; l <= d.block; ++l) {
+                const rad_op w = op(b, "dspark_walk_step",
+                                    { RAD_RANGE("M", 1, d.wseqs), RAD_INT("step", l), RAD_INT("steps", d.block),
+                                      RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("N", g.n_vocab),
+                                      RAD_INT("vocab_off", g.vocab_off), RAD_INT("world", g.world),
+                                      RAD_INT("anchor_stride", d.block), RAD_STR("dtype", "f32"),
+                                      RAD_INT("form", wform) },
+                                    { d.mk1, d.mk2 }, { d.logits, d.wgath, d.wkeys }, { d.wkeys, d.tokens });
+                wok = wok && w && rad_op_resolved(b, w);   /* declared, and a kernel serves it on this device */
+                d.wstep.push_back(w);
+            }
+            wok = wok && d.wkeys && d.wgath && d.wfill && d.wag && rad_op_resolved(b, d.wfill) &&
+                  rad_op_resolved(b, d.wag);
+        } else if (wok) {
+            const int64_t tiles = (c.n_vocab + 63) / 64;
+            d.wts = decl_b(b, nm.f("dspark_walk_tile_scores"), RAD_F32, { d.wseqs, tiles });
+            d.wtt = decl_b(b, nm.f("dspark_walk_tile_tokens"), RAD_I32, { d.wseqs, tiles });
+            d.wmarkov = op(b, "dflash_markov_greedy_f32",
+                           { RAD_RANGE("M", 1, d.wseqs), RAD_INT("steps", d.block), RAD_INT("rank", d.rank),
+                             RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block), RAD_STR("dtype", "bf16") },
+                           { d.mk1, d.mk2 }, { d.logits }, { d.wts, d.wtt, d.tokens });
+            wok = d.wts && d.wtt && d.wmarkov && rad_op_resolved(b, d.wmarkov);
+        }
+        if (wok) {
+            rad_note(b, "DSpark lever W1: the full-vocabulary Markov walk (%s, form %d), %lld sequences a pass",
+                     d.wfill ? "a dspark_walk_step a step on the rank's shard + an all_gather of the keys"
+                             : "dflash_markov_greedy_f32", wform, (long long)d.wseqs);
+            if (ctx->rank == 0)
+                fprintf(stderr, "radiance: deepseek41: DSpark lever W1: the full-vocabulary Markov walk (%s over %d "
+                                "rank(s), form %d, %lld sequences a pass; RADIANCE_DS41_DSPARK_WALK)\n",
+                        d.wfill ? "dspark_walk_step a step + all_gather" : "dflash_markov_greedy_f32", g.world, wform,
+                        (long long)d.wseqs);
+        } else {
+            /* Anything declared stays unissued: the walk is today's. */
+            d.wfill = d.wag = d.wmarkov = 0;
+            d.wstep.clear();
+            rad_note(b, "DSpark lever W1 NOT declared: no kernel serves %s here; the top-%lld walk only",
+                     g.world > 1 ? "dspark_walk_step" : "dflash_markov_greedy_f32", (long long)R);
+            if (ctx->rank == 0)
+                fprintf(stderr, "radiance: deepseek41: RADIANCE_DS41_DSPARK_WALK is set but no loaded kernel serves %s: "
+                                "the walk stays the head's top %lld\n",
+                        g.world > 1 ? "dspark_walk_step" : "dflash_markov_greedy_f32", (long long)R);
+        }
+    }
 
     RadDrafterDecl drf{};
     drf.name = "dspark";
@@ -2196,6 +2296,30 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     if (N <= 0) return;
     RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
     RAD_ISSUE_N(x, d.head, N, brows(d.rows, N), RAD_W(m.head), brows(d.logits, N));
+    /* Lever W1: the full-vocabulary walk when declared (RADIANCE_DS41_DSPARK_WALK) and the pass is whole blocks
+     * of at most wseqs sequences; otherwise today's walk below. */
+    if ((!d.wstep.empty() || d.wmarkov) && N == S * d.block && S <= d.wseqs) {
+        const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
+        if (d.wmarkov) {
+            RAD_ISSUE_N(x, d.wmarkov, S, brows(d.logits, N), anchor, RAD_W(d.mk1), RAD_W(d.mk2), brows(d.wts, S),
+                        brows(d.wtt, S), brows(d.tokens, S));
+            return;
+        }
+        const int64_t WS = d.wseqs, KC = ds41walk::keys_cols(), GW = ds41walk::gath_cols(g.world);
+        const int64_t KR = ds41walk::plane_rows(d.block, WS);
+        RAD_ISSUE_N(x, d.wfill, KR, brows(d.wkeys, KR));
+        for (int64_t l = 0; l < d.block; ++l) {
+            const int64_t r0 = ds41walk::step_row(l, WS);
+            RAD_ISSUE_N(x, d.wstep[(size_t)l], S, brows(d.logits, N), anchor,
+                        l ? brow_slice(d.wgath, ds41walk::step_row(l - 1, WS), S, GW) : RAD_NONE, RAD_W(d.mk1),
+                        RAD_W(d.mk2), brow_slice(d.wkeys, r0, S, KC), brows(d.tokens, S));
+            RAD_ISSUE(x, d.wag, brow_slice(d.wkeys, r0, S, KC), brow_slice(d.wgath, r0, S, GW));
+        }
+        RAD_ISSUE_N(x, d.wstep[(size_t)d.block], S, brows(d.logits, N), anchor,
+                    brow_slice(d.wgath, ds41walk::step_row(d.block - 1, WS), S, GW), RAD_W(d.mk1), RAD_W(d.mk2),
+                    RAD_NONE, brows(d.tokens, S));
+        return;
+    }
     if (d.merge) {
         RAD_ISSUE_N(x, d.topk, N, brows(d.logits, N), brows(d.cand_, N), brows(d.unary, N), brows(d.pairs, N));
         RAD_ISSUE(x, d.pgather, brows(d.pairs, N), brows(d.gath, N));
