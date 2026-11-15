@@ -86,6 +86,22 @@ __attribute__((visibility("default"))) int rad_fn4_value(const char* name, int* 
     if (!strcmp(name, "exl3_xr")) { *applied = g_fn4_xr; return 1; }
     return 0;
 }
+/* Radiance 2.0 has no /admin/fn4: the switches are read once from the environment when the plugin loads.
+ * RADIANCE_EXL3_X3D (exl3_x3d), RADIANCE_EXL3_DNG (exl3_dng), RADIANCE_EXL3_XR (exl3_xr); a refused value is ignored
+ * with a note on stderr, an unset one keeps 0 (today's kernels). */
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void exl3r4d_fn4_from_env(void) {
+    static const char* const map[][2] = {{"RADIANCE_EXL3_X3D", "exl3_x3d"}, {"RADIANCE_EXL3_DNG", "exl3_dng"},
+                                         {"RADIANCE_EXL3_XR", "exl3_xr"}};
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; ++i) {
+        const char* e = getenv(map[i][0]);
+        if (!e || !*e) continue;
+        const int v = atoi(e);
+        if (rad_fn4_switch(map[i][1], v) == 1) fprintf(stderr, "exl3r4d: %s %d (%s)\n", map[i][1], v, map[i][0]);
+        else fprintf(stderr, "exl3r4d: %s=%s refused, %s stays 0\n", map[i][0], e, map[i][1]);
+    }
+}
 #if EXL3R4D_ROUTEDUMP
 int exl3r4d_routedump(const void* off, int n, long long rows, void* stream);
 #endif
