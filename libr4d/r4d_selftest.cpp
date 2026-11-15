@@ -38000,6 +38000,10 @@ int main(int argc, char** argv) {
     }
     if (mrc || mrp) {
     if (mrc || mrp) {
+        /* The unpinned path is the reference ("stock"): the stock kernel unless RADIANCE_DS41_GG_GEMV is set
+         * (=2: the table's forms, so --mrcheck then holds every pinned form to the switch's default path). Read
+         * once at plugin load, so before it. */
+        setenv("RADIANCE_DS41_GG_GEMV", "0", 0);
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
         if (mrc) ds_mr_check(pl, mr_t);
