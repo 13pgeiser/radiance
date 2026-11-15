@@ -156,7 +156,7 @@ and Compose substitutes nothing in it, so the port is the
 stays in the container's environment, read through `server.api-key-env`, and never appears in the
 configuration. An entry's name under `models:` is the model id a request gives in `model`. Delete
 the entries of the containers you do not have; any other model is added as an entry with its keys
-from the table in [`README.md`](../README.md#run-without-docker) (a `memory:` key holds for the
+from the table in [`RADIANCE.md`](RADIANCE.md#run-without-docker) (a `memory:` key holds for the
 whole file). To change a setting, edit the model's entry.
 
 The entries carry no `priority`, so the model used least recently gives way to the one a request
@@ -166,7 +166,7 @@ On `tp1.yaml`, Flash-Next pins a 42 GiB expert pool in host memory and the fleet
 host free; on a host with 61 GB of memory it is unloaded when another model loads and answered its
 next request after 17 to 19 s, loaded from its container again (its entry's `prefix-cache-mib: 1024`
 keeps its host pins within that host). Qwen-Image's `max-model-len` in both files keeps its cache
-grant within the cards beside the other models ([`README.md`](../README.md#run-without-docker)).
+grant within the cards beside the other models ([`RADIANCE.md`](RADIANCE.md#run-without-docker)).
 
 Copy the directory to the serving host and fill in `.env` from `.env.example`. It sets the image,
 the models directory (mounted read-only at `/models`), the API key, the user and GPU
