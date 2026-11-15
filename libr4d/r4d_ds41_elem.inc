@@ -252,7 +252,7 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41StreamGate), NOTUNE,
   nullptr, nullptr, r4d_rad_stream_gate_add, nullptr, nullptr, nullptr,
   r4d_shape_stream_gate_add },
-{ "rope_rows_bf16", "ds41_rope_rows", "attn",
+{ "ds41_rope_rows_bf16", "ds41_rope_rows", "attn",
   "rotary from a rope_table plane over columns [off, off+rot) of each head, in place",
   "any M, heads and head_dim, gptj or neox, inverse 0/1; one thread a pair",
   "bf16 x, f32 cos_sin, i32 positions", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41RopeRows),

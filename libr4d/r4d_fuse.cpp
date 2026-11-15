@@ -853,10 +853,10 @@ extern "C" int r4d_fuse_ar_rmsnorm(const RadParam* p, int n_p, uint64_t present,
  * DeepSeek-V4.1's chains (kernels: libr4d/r4d_ds41_elem.hip, "fused chains").
  *
  * rmsnorm_rope_roundtrip  [0] x  [1] w  [2] y  [3] cos_sin  [4] positions
- *     rmsnorm_bf16 (x, w -> y), rope_rows_bf16 over y, quant_roundtrip over y. The kernel takes
- *     the norm's width from r4d_act_threads(M, n) as rmsnorm_bf16 does, so `M` is mirrored.
+ *     rmsnorm_bf16 (x, w -> y), ds41_rope_rows_bf16 over y, quant_roundtrip over y. The kernel
+ *     takes the norm's width from r4d_act_threads(M, n) as rmsnorm_bf16 does, so `M` is mirrored.
  * rope_rows_roundtrip     [0] x  [1] cos_sin  [2] positions
- *     rope_rows_bf16 then quant_roundtrip over x's n_head * head_dim columns, in place.
+ *     ds41_rope_rows_bf16 then quant_roundtrip over x's n_head * head_dim columns, in place.
  * mhc_collapse_rmsnorm    [0] h  [1] pre  [2] x  [3] w  [4] y
  *     mhc_collapse_bf16 (h, pre -> x), then rmsnorm_bf16 (x, w -> y).
  * mhc_post_collapse_rmsnorm  [0] x  [1] h  [2] post  [3] comb  [4] out  [5] pre  [6] xc  [7] w  [8] y
