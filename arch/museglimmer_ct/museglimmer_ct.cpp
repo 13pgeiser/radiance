@@ -7,9 +7,9 @@
  * gemm_nt_q at w4a8 / w8a8; asymmetric int4/int5 affine per
  * [1 x 128] (`codes=u4/u5 zero=u8 group=128 scale=f16`) rides quant_act_i8g + gemm_nt_q at
  * w4a8i8_asym / w5a8i8, with the a16 low-latency decode form w4a16_asym / w5a16 under 64 rows;
- * int8 a 128 (i8g) rides gemm_nt_q at i8a8. Anything else is refused by name. The tower and its
- * adapter stay bf16 whatever the trunk does: the recipes never touch them, and a container that
- * quantised tower weights is refused naming the weight.
+ * int8 a 128 (i8g) rides gemm_nt_q at i8a8. Anything else in the trunk is refused by name. Every
+ * vision-tower and adapter linear independently accepts plain bf16 or unrotated E4M3 weights with
+ * bf16 scales per 128x128 block; the patch stem, positional table, norms and biases remain bf16.
  *
  * Rotated i8a8h trunks are whole-trunk forms, detected from layer 0's q projection before any
  * activation is declared. IQ8R uses a 256-column scale group; computed-trellis IQR (including
@@ -1270,7 +1270,7 @@ RAD_ARCH_PLUGIN(museglimmer_ct, "museglimmer", "compressed-tensors", "0.1.0",
                 "Meta Muse Glimmer 30B dense under compressed-tensors: encoding-aware trunk "
                 "linears (bf16, asymmetric/symmetric integer, IQ8R, or fwht128 computed-MAD "
                 "IQR-V4 at i8a8h), gated attention alternating sliding-window (rotary) and NoPE "
-                "full-attention layers, Gemma-2 style double norms, bf16 vision tower, and DFlash "
-                "or DFlash2 drafter")
+                "full-attention layers, Gemma-2 style double norms, a bf16 or block-FP8 vision "
+                "tower, and DFlash or DFlash2 drafter")
 RAD_ARCH_CHAT_FORMAT(museglimmer_ct)
 #endif
