@@ -22,7 +22,7 @@ HIPFLAGS=${HIPFLAGS:---offload-arch=gfx1201 -O3 -DNDEBUG -g0 -std=c++17 -ffp-con
 LINK=${LINK:-$CXX}
 LINKFLAGS=${LINKFLAGS:-}
 mkdir -p "$OUT"
-I="-I$HERE -I$HERE/tests -I$HERE/../exl3r4d -I$HERE/../exl3import/include -I$HERE/../exl3import/common -I$ROOT/abi"
+I="-I$HERE -I$HERE/tests -I$HERE/../exl3import/include -I$HERE/../exl3import/common -I$ROOT/abi"
 COMMON="$HERE/../exl3import/common"
 ID=$(git -C "$HERE" describe --always --dirty=+dirty --abbrev=12 2>/dev/null || echo nogit)
 step() { echo "== $*"; }
