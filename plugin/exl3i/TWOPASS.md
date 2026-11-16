@@ -79,8 +79,8 @@ Knobs for benches/tests only (read by both the scratch hook and the launch): `EX
 cmake -S plugin/exl3i -B build-tp -DCMAKE_PREFIX_PATH=<radiance prefix> -DEXL3I_XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c
 cmake --build build-tp -j8 && (cd build-tp && ctest -L host)
 SO=build-tp/radiance_home/kernels/exl3i.so
-build-tp/exl3i_gpu_test $SO [exl3_r4d.so]          # the f16 row still passes (sections A-F); exl3_r4d.so of the same
-                                                   # ABI (cmake -S plugin/exl3r4d ...): an ABI 33 build is refused
+build-tp/exl3i_gpu_test $SO                        # the f16 row still passes (sections A-D, F; E, the comparison with
+                                                   # exl3_r4d.so, went with plugin/exl3r4d)
 build-tp/test_twopass $SO                          # [--quick]
 build-tp/bench_twopass $SO --m 2048 --csv tp-2048.csv
 build-tp/bench_twopass $SO --sweep --modes f16,a8x,phases --csv tp-sweep.csv

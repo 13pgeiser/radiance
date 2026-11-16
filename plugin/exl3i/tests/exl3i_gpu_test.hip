@@ -1,6 +1,6 @@
 // exl3i_gpu_test.hip -- the exl3i row's device selftest: the row through its plugin ABI (layout / relayout hooks,
 // scratch hook, launch) against the C oracle (common/exl3i_decode.c), plus the decode policies alone. Usage:
-//   exl3i_gpu_test EXL3I.so [EXL3_R4D.so]
+//   exl3i_gpu_test EXL3I.so
 // Sections (each prints its own line; the last line is PASS or FAIL with the count):
 //   A  decode: every rate m = 2..128 (even) x the four codebooks, the policy the launcher picks (RateInt / RateFrac),
 //      every lane's fragment of 128 random tiles, bit for bit against exl3i_decode_tile; mad's madh (the byte-sum GEMV's
@@ -13,7 +13,7 @@
 //      neighbours), y bf16 / f16 / f32, a f16 / bf16 (a padded row pitch), the stacked seam (suh.1), the GDN
 //      ssm_out input [T, 48, 128] read as [T, 6144]
 //   D  T2 (two-pass prefill) and nt_pass byte-identical at M = 600 (EXL3I_T2_OFF)
-//   E  integer K, mul1: byte-identical to exl3r4d's row (V2's kernel) on the same weight, when EXL3_R4D.so is given
+//   (E, the byte comparison with exl3r4d's row, went with plugin/exl3r4d: no optional .so argument any more)
 //   F  refusals: bad rate / codebook / act strings (A8 on mul1), a rate that disagrees with the encoding, suh.1 with N % 256,
 //      operands of the wrong dtype or shape
 // The plugin's build id (rad_plugin_info) is printed first: a result belongs to that build.
@@ -158,7 +158,7 @@ static Plugin open_plugin(const char* path, const char* op) {
     return P;
 }
 
-static Plugin PI, PR;   // exl3i, exl3r4d (optional)
+static Plugin PI;   // exl3i
 
 struct Weight {   // host copies
     int m, cb, N, K;
@@ -342,13 +342,6 @@ static bool check_y(const Weight& w, const std::vector<float>& xf, const Run& r,
     return ok;
 }
 
-// the container's row-major tile table -> exllamav3's k-major tile order (nt.c's relayout, written out again here)
-static void rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out) {
-    const int64_t nt = rows / 16, kt = cols / 16, W = m / 2;
-    for (int64_t tn = 0; tn < nt; ++tn)
-        for (int64_t tk = 0; tk < kt; ++tk) std::memcpy(out + (tk * nt + tn) * W, rec + (tn * kt + tk) * W, (size_t)W * 4);
-}
-
 static std::string rate_s(int m) { char b[16]; return exl3i_rate_str(m, b); }
 
 // One case end to end: weight -> hooks -> launch -> check. y returned for byte comparisons.
@@ -455,56 +448,6 @@ static void test_t2() {
     std::printf("D T2 vs nt_pass at M 600: %d pairs, %d not byte-identical\n", n, bad);
 }
 
-// ============================================================================= E: integer K = exl3r4d (V2's kernel)
-static void test_vs_r4d() {
-    if (!PR.row) { std::printf("E vs exl3r4d: skipped (no EXL3_R4D.so given)\n"); return; }
-    int n = 0, bad = 0;
-    for (int bits = 1; bits <= 8; ++bits)
-        for (int M : { 1, 17, 600 }) {
-            const bool stacked = M == 17;
-            const int N = 512, K = 512;
-            std::vector<char> yi;
-            Weight w;
-            std::vector<float> xf;
-            void* dx = nullptr;
-            const Run r{M, RAD_F16, RAD_BF16, 0, false};
-            gemm_case(16 * bits, 0, N, K, stacked, r, &yi, &w, &xf, &dx);
-            // the same weight as canonical exl3 codes, through exl3r4d's hooks and launch
-            std::vector<uint32_t> tiles(w.rec.size());
-            rows_to_tiles(w.rec.data(), N, K, 16 * bits, tiles.data());
-            const int64_t rb = exl3_codes_row_bytes(K, bits);
-            std::vector<uint8_t> codes((size_t)N * rb, 0);
-            exl3_record_to_codes((const uint16_t*)tiles.data(), N, K, bits, codes.data(), rb);
-            RadEncoding e;
-            exl3_encoding_make(bits, EXL3_CB_MUL1, stacked, &e);
-            char dt[16];
-            std::snprintf(dt, sizeof dt, "exl3k%d", bits);
-            std::vector<RadParam> p = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K), RAD_STR("dtype", dt),
-                                        RAD_STR("codebook", "mul1"), RAD_STR("act", "f16") };
-            RadTensor pl = tensor(codes.data(), exl3_codes_dtype(bits), N, K);
-            pl.stride[0] = rb;
-            RadLayout L;
-            int sel = 0;
-            int rc = PR.row->layout(p.data(), (int)p.size(), 1, &e, &sel, &pl, 1, &L);
-            std::vector<char> buf(rc == RAD_OK ? (size_t)L.bytes : 0);
-            if (rc == RAD_OK) rc = PR.row->relayout(p.data(), (int)p.size(), 1, &e, &sel, &pl, 1, buf.data(), L.bytes);
-            if (rc != RAD_OK) { fail("E exl3r4d's hooks refused K" + std::to_string(bits)); ++bad; ++n; dfree(dx); continue; }
-            void* drec = upload(buf.data(), buf.size());
-            void* dsuh = upload(w.suh.data(), w.suh.size() * 2);
-            void* dsvh = upload(w.svh.data(), w.svh.size() * 2);
-            void* dsuh1 = stacked ? upload(w.suh1.data(), w.suh1.size() * 2) : nullptr;
-            Params dummy(M, N, K, "1", "mul1", "f16");
-            dummy.p = p;
-            std::vector<char> yr;
-            rc = launch(PR, dummy, w, drec, dsuh, dsuh1, dsvh, r, dx, &yr, L.dtype, N, K);
-            const bool same = rc == RAD_OK && yr == yi;
-            if (!same) fail("E K" + std::to_string(bits) + " M " + std::to_string(M) + ": exl3i and exl3r4d differ (rc " + std::to_string(rc) + ")");
-            bad += !same; ++n;
-            dfree(drec); dfree(dsuh); dfree(dsvh); dfree(dsuh1); dfree(dx);
-        }
-    std::printf("E vs exl3r4d (integer K1-8, mul1, M 1 / 17 stacked / 600): %d, %d not byte-identical\n", n, bad);
-}
-
 // ============================================================================= F: refusals
 static void test_refusals() {
     int n = 0, bad = 0;
@@ -565,19 +508,16 @@ static void test_refusals() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: exl3i_gpu_test EXL3I.so [EXL3_R4D.so]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: exl3i_gpu_test EXL3I.so\n"); return 2; }
     PI = open_plugin(argv[1], EXL3I_OP_NT);
-    if (argc > 2) PR = open_plugin(argv[2], "exl3_dense");
     hipDeviceProp_t prop;
     HIPCHECK(hipGetDeviceProperties(&prop, 0));
     std::printf("exl3i %s -- %s (%s); device %s %s\n", PI.info->version, PI.info->description, PI.info->build_target, prop.name,
                 prop.gcnArchName);
-    if (PR.row) std::printf("exl3r4d %s -- %s\n", PR.info->version, PR.info->description);
     test_decode();
     test_rates();
     test_shapes();
     test_t2();
-    test_vs_r4d();
     test_refusals();
     std::printf("EXL3I GPU TEST %s", FAILS ? "FAIL" : "PASS");
     if (FAILS) std::printf(" (%d)", FAILS);
