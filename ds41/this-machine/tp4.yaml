@@ -1,4 +1,4 @@
-# DeepSeek V4.1 Flash 1017 at TP4 on Radiance 2.0, the best profile for x8/x4 links. Measured 2026-11-14
+# DeepSeek V4.1 Flash 1017 at TP4 on Radiance 2.1, the best profile for x8/x4 links. Measured 2026-11-14 on 2.0
 # (standard BetterBench, concurrency 1 and 4, M2B at Gen4): decode 78.0 tok/s, 4 streams 158.9, prefill ~2,350-2,400 to 47K.
 # Slots, from link-safety's ds41-flash-2.0 profile:
 #   rank 0 PCIEX16 x8 | rank 1 M2A x4 | rank 2 PCIEX8 x8 | rank 3 M2B x4   (cards in this order)

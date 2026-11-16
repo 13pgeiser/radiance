@@ -7,8 +7,12 @@ are in its repository.
 
 The first release under this name. It replaces `ds41-v2.0.0`.
 
-- **Base:** Radiance 2.0.0 with the `deepseek41` plugin (upstream PR #266). Radiance 1.17 support has
+- **Base:** Radiance 2.1.0 with the `deepseek41` plugin (upstream PR #266). Radiance 1.17 support has
   been removed from this repository.
+- **What Radiance 2.1.0 brings:** new models (Recursive Flint, Meta Muse Glimmer 30B, Ling-3.0-tiny on
+  `bailing_hybrid`), Breeze-TTS-2 voice cloning, `diagnose:` reports, the scheduler's
+  `mixed-step-target-ms` and `scheduler.stuck-exit`, fixes (draft trees with the int8 KV cache, the
+  expert loan, the mapped tier's page cache) and plugin ABI 40.
 - **Two model files**, each served under its own id:
   - `deepseek-v4.1-flash` (alias `default`): `bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad` (GGUF, 2.83 bpw, uncensored).
   - `deepseek-v4.1-flash-exl3`: `mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad` (EXL3, 2.25 bpw). This needs the EXL3 expert kernels,
@@ -34,7 +38,7 @@ The first release under this name. It replaces `ds41-v2.0.0`.
   (`RADIANCE_EXPERT_SPLIT`) and the weighted all-reduce shards (`R4D_AR4_*`) for cards on unequal links.
 - **Documentation:**
   - A new top-level README covers installation, models, configs, support, and every flag and feature
-    added on top of Radiance 2.0.
+    added on top of Radiance 2.1.
   - Upstream's README is kept as `docs/RADIANCE.md`.
   - The tuning detail stays in `ds41/README.md`.
 - **Model ids changed:** the GGUF model's id changed from `deepseek-v4.1-flash-uncensored` to
