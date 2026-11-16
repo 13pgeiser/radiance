@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash 1017 (uncensored .rad) on two 32 GB RDNA4 cards, Radiance 2.0.
+# DeepSeek-V4.1-Flash 1017 (uncensored .rad) on two 32 GB RDNA4 cards, Radiance 2.1.
 # Run from the repo root:  build/bin/radiance --config ds41/tp2.yaml      (http://127.0.0.1:8010)
 # Edit before the first run:
 #   model:          where you downloaded the .rad file
