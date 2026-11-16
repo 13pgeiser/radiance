@@ -1,6 +1,7 @@
 /* gemma4_exl3_test.cpp -- the declared graph of the gemma4_exl3 architecture plugin, with the fakes of
  * tests/arch_fakes.h (no GPU, no model file): an EXL3-V3 container's trunk linears become exl3i_dense ops,
- * no int8 junction feeds them, tensor parallelism above 1 is refused, and a step issues them.
+ * the residual junctions write the bf16 norm row they read, tensor parallelism above 1 is refused, and a step
+ * issues them.
  */
 
 #define RAD_ARCH_NO_EXPORTS 1
@@ -103,7 +104,7 @@ std::string param_s(const RecOp& op, const char* key) {
 }
 
 void test_container_declares_exl3i_ops() {
-    printf("[TEST] every trunk linear of an EXL3-V3 container is an exl3i_dense op, no int8 junction...\n");
+    printf("[TEST] every trunk linear of an EXL3-V3 container is an exl3i_dense op, fed by the junctions...\n");
     fill_container(0, 12, 40);   /* K2.5 */
     RadBuilder b;
     RadModelMeta meta = base_meta();
@@ -114,9 +115,12 @@ void test_container_declares_exl3i_ops() {
     assert(count_op(b, "exl3i_dense") == 70);
     assert(count_op(b, "gemm_nt") == 0);
     assert(count_op(b, "exl3_dense") == 0);
-    /* nothing quantises an activation or fuses a norm into an int8 pair: the exl3 linears read bf16 */
+    /* nothing quantises an activation for an exl3 linear: they read bf16. The residual junctions fuse
+     * the norms: the entry, then attention -> feed-forward in 12 layers and feed-forward -> attention in 11,
+     * each writing the bf16 norm row (out_bf16) the next block's linears read. */
     assert(count_prefix(b, "quant_act") == 0);
-    assert(count_prefix(b, "rmsnorm_quant") == 0);
+    assert(count_op(b, "rmsnorm_quant_i8g") == 24);
+    assert(count_op(b, "rmsnorm_quant_i8") == 0);
     assert(count_prefix(b, "ar_rmsnorm_quant") == 0);
     assert(count_prefix(b, "gelu_mul_quant") == 0);
     assert(count_op(b, "gelu_mul") == 12);
@@ -206,7 +210,21 @@ void test_step_issues_the_exl3_ops() {
     assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
     run_step(b, prefill_batch(), 70);
     run_step(b, decode_batch(), 70);
-    printf("  -> OK (prefill and decode steps)\n");
+    /* the junctions are issued, and nothing of the chains they replace: no add into the residual
+     * stream and no layer scalar between blocks */
+    for (RadBatch batch : { prefill_batch(), decode_batch() }) {
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+        gemma4_exl3::step(&c, &batch);
+        int junc = 0, add = 0, scale = 0;
+        for (const std::string& o : issued_ops(b, c)) {
+            junc  += o == "rmsnorm_quant_i8g";
+            add   += o == "add";
+            scale += o == "scale";
+        }
+        assert(junc == 24);
+        assert(add == 1 && scale == 1);   /* the last layer closes on its own: one add, one scalar */
+    }
+    printf("  -> OK (prefill and decode steps, 24 junctions)\n");
 }
 
 void test_mixed_container() {
@@ -218,8 +236,11 @@ void test_mixed_container() {
     assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
     assert(count_op(b, "exl3i_dense") == 6);
     assert(count_op(b, "gemm_nt") == 64);
+    /* a bf16 linear reads neither a pair nor a junction's row: no junction anywhere, every block
+     * keeps its own norm, post-norm and add */
+    assert(count_prefix(b, "rmsnorm_quant") == 0);
     run_step(b, prefill_batch(), 6);
-    printf("  -> OK (6 exl3i_dense, 64 gemm_nt)\n");
+    printf("  -> OK (6 exl3i_dense, 64 gemm_nt, no junction)\n");
 }
 
 } /* namespace */

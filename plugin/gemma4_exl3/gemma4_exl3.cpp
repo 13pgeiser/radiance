@@ -168,8 +168,8 @@ struct G4Linear {
     bool       shared_in = false;
     /* true: an EXL3-V3 trellis weight (exl3i, exl3_dense_op.h). One dense EXL3 op reads the bf16
      * input row and applies the weight's activation mode (the container's, per weight) itself, so
-     * there is no int8 pair: pair() stays false, no junction feeds this linear, and the block runs
-     * its own norm as for a bf16 weight. Whole weights only (tensor parallelism 1). */
+     * there is no int8 pair: pair() stays false, and a junction into this linear writes the bf16
+     * norm row `in` (G4Junction). Whole weights only (tensor parallelism 1). */
     bool       exl3 = false;
     qwen35_exl3::Exl3DenseWeight xw{};
 
@@ -405,7 +405,7 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
 }
 
 inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
-    if (exl3) {   /* no junction writes an EXL3 linear's input: the norm output is `in` */
+    if (exl3) {   /* the norm output is `in`: a junction or the block's own norm wrote it */
         qwen35_exl3::issue_exl3_proj(c, op, T, xw, in, y);
         return;
     }
@@ -520,12 +520,17 @@ struct Gemma4Attn {
     rad_op     op_pfd = 0;
     rad_weight pfd_w  = 0;
 
-    /* The linear whose int8 pair a junction writes, and whether every projection reads it. */
+    /* The linear whose int8 pair a junction writes, and whether every projection reads it. EXL3
+     * linears read no pair but the bf16 norm row `in`, which the junction writes too (out_bf16):
+     * q, k and v then read that one row. */
     const G4Linear& ln_in() const { return fused ? ln_qkv : ln_q; }
     bool reads_pair() const {
-        if (shared) return ln_q.pair();
-        return fused ? ln_qkv.pair()
-                     : ln_q.pair() && ln_k.shared_in && (!cls.has_v || ln_v.shared_in);
+        if (shared) return ln_q.pair() || ln_q.exl3;
+        if (fused) return ln_qkv.pair();
+        if (ln_q.exl3)
+            return ln_k.exl3 && ln_k.in == ln_q.in &&
+                   (!cls.has_v || (ln_v.exl3 && ln_v.in == ln_q.in));
+        return ln_q.pair() && ln_k.shared_in && (!cls.has_v || ln_v.shared_in);
     }
 
     /* `kv_src` < 0: the layer keeps its own cache; else the layer whose cache it reads. */
@@ -1377,19 +1382,32 @@ struct G4Junction {
     int64_t    y_hi = 0;    /* ...that band's most rows */
 
     /* `full_res`: something besides the next junction reads the residual stream after this one,
-     * so the split form must leave it on every row. */
+     * so the split form must leave it on every row. `jq8` / `js8`: the model's scratch pair for a
+     * junction into an EXL3 linear, which reads the bf16 norm row and no pair: the op still writes
+     * its int8 codes, there, and nothing reads them. Writing them costs a row of bytes a token;
+     * leaving the junction out costs the unfused chain's five dispatches between two blocks. */
     int declare(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
-                rad_weight wp_, rad_weight sc_, const G4Linear& into, bool full_res = false) {
+                rad_weight wp_, rad_weight sc_, const G4Linear& into, bool full_res = false,
+                rad_buf jq8 = 0, rad_buf js8 = 0) {
         x = x_; res = res_; w = w_; wp = wp_; sc = sc_; q8 = into.q8; s8 = into.s8;
         sw = into.scale_w();
-        if (!into.pair() || into.shared_in || !q8 || !s8 || !w || (sc && !wp) || ((wp || sc) && !res))
+        if (into.exl3) {
+            q8 = jq8; s8 = js8;
+            sw = g.n_embd / RAD_FP8_BLOCK;
+            y = into.in;
+            y_hi = g.max_tok;
+            if (!y) return RAD_E_INVAL;
+        } else if (!into.pair()) {
+            return RAD_E_INVAL;
+        }
+        if (into.shared_in || !q8 || !s8 || !w || (sc && !wp) || ((wp || sc) && !res))
             return RAD_E_INVAL;
         if (into.a4) {
             y = into.in;
             y_hi = into.a4_split;
             if (!y) return RAD_E_INVAL;
         }
-        const bool grp = into.grouped();
+        const bool grp = into.grouped() || into.exl3;
         const char* rq  = grp ? "rmsnorm_quant_i8g" : "rmsnorm_quant_i8";
         const char* arq = grp ? "ar_rmsnorm_quant_i8g" : "ar_rmsnorm_quant_i8";
         const RadParam p[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -2760,10 +2778,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.n_main > 0) {
         bool ok = true;
         for (const Layer& lay : m.layers)
-            ok = ok && lay.attn.reads_pair() && lay.mlp.ln_gu.pair();
+            ok = ok && lay.attn.reads_pair() && (lay.mlp.ln_gu.pair() || lay.mlp.ln_gu.exl3);
+        /* One scratch pair for every junction into an EXL3 linear: the codes are written and
+         * never read, so one buffer of the junction's shape serves them all. */
+        rad_buf jq8 = 0, js8 = 0;
+        bool any_exl3 = false;
+        for (const Layer& lay : m.layers)
+            any_exl3 = any_exl3 || lay.attn.ln_in().exl3 || lay.mlp.ln_gu.exl3;
+        if (ok && any_exl3) {
+            jq8 = decl_b(b, nm.f("junction.q8"), RAD_I8,  { g.max_tok, g.n_embd });
+            js8 = decl_b(b, nm.f("junction.s8"), RAD_F32, { g.max_tok, g.n_embd / RAD_FP8_BLOCK });
+            ok = jq8 && js8;
+        }
         if (ok) {
             RAD_ARCH_TRY(m.j0.declare(b, g, m.b_x, 0, m.layers[0].attn.w_norm, 0, 0,
-                                         m.layers[0].attn.ln_in()));
+                                         m.layers[0].attn.ln_in(), false, jq8, js8));
             ok = m.j0.op != 0;
             for (int64_t l = 0; ok && l < m.n_main; ++l) {
                 Layer& lay = m.layers[(size_t)l];
@@ -2775,7 +2804,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 /* every row also where the per-layer branch follows: the feed-forward then closes
                  * with its own all-reduce, post-norm and add */
                 RAD_ARCH_TRY(lay.j_am.declare(b, g, m.b_h, m.b_x, lay.mlp.w_norm, lay.attn.w_post, 0,
-                                              lay.mlp.ln_gu, l + 1 == m.n_main || m.n_ple > 0));
+                                              lay.mlp.ln_gu, l + 1 == m.n_main || m.n_ple > 0,
+                                              jq8, js8));
                 ok = lay.j_am.op != 0;
                 if (ok && l + 1 < m.n_main) {
                     const Layer& nx = m.layers[(size_t)l + 1];
@@ -2784,7 +2814,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      * its add, the scalar, the next norm and quantiser, in the reference's order. */
                     RAD_ARCH_TRY(lay.j_ma.declare(b, g, m.b_h, m.b_x, nx.attn.w_norm,
                                                   m.n_ple > 0 ? lay.w_ple_post : lay.mlp.w_post,
-                                                  lay.w_scalar, nx.attn.ln_in(), tapped));
+                                                  lay.w_scalar, nx.attn.ln_in(), tapped, jq8, js8));
                     ok = lay.j_ma.op != 0;
                 }
             }
