@@ -53,6 +53,7 @@ set_tests_properties(exl3i_plan_tab_test PROPERTIES LABELS "host")
 # quantizer side's oracle as a cross-check.
 set(EXL3I_XREF_C "" CACHE FILEPATH "rad-exl3-mix's v3/infer/ref/exl3i_ref.c, for the host test's oracle cross-check")
 set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c nt.c rows.c rerank.c
+    embed_exl3i.cpp embed_tq.cpp  # rows.c's table lists the two embedding gathers, so their objects link here too
     ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
 set(EXL3I_TP_DEFS "")
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../libr4d/r4d_fp8_frag.h)
@@ -69,6 +70,7 @@ add_executable(exl3i_twopass_host_test ${EXL3I_TP_SRC})
 target_include_directories(exl3i_twopass_host_test PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_compile_definitions(exl3i_twopass_host_test PRIVATE ${EXL3I_TP_DEFS})
 target_compile_options(exl3i_twopass_host_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-ffp-contract=off>)
+target_compile_options(exl3i_twopass_host_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
 target_link_libraries(exl3i_twopass_host_test radiance::abi)
 if(EXL3I_LIBM)
   target_link_libraries(exl3i_twopass_host_test ${EXL3I_LIBM})
