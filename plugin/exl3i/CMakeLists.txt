@@ -9,6 +9,8 @@
 # passes (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile
 # carried as exl3i_8a8.hip.h), apart because the two device libraries share helper names. The A4 path (exl3i_a4.h:
 # mul1i4 with an int4 activation mode) likewise: exl3i_a4_prep.hip and exl3i_a4_gemm.hip (exl3i_4a4.hip.h).
+# The token-embedding gathers (embed_exl3i.*, embed_tq.*: moved in from exl3dense, which V3 no longer needs) are in this
+# library too: their device rows in the HIP build (with their host rows, the references), their host test without a device.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(exl3i LANGUAGES C CXX)
@@ -87,6 +89,19 @@ endif()
 add_test(NAME exl3i_rerank_host_test COMMAND exl3i_rerank_host_test)
 set_tests_properties(exl3i_rerank_host_test PROPERTIES LABELS "host")
 
+# The embedding gathers' host rows against their oracles (exl3i_decode_rows + one RNE bf16), every codebook, rate and
+# row order; the layout and the malformed calls. No device.
+add_executable(embed_exl3i_test tests/embed_exl3i_test.cpp embed_exl3i.cpp ${EXL3I_COMMON}/exl3_decode.c
+               ${EXL3I_COMMON}/exl3i_decode.c)
+target_include_directories(embed_exl3i_test PRIVATE ${EXL3I_INCLUDES})
+target_compile_options(embed_exl3i_test PRIVATE -ffp-contract=off)
+target_link_libraries(embed_exl3i_test PRIVATE radiance::abi)
+if(EXL3I_LIBM)
+  target_link_libraries(embed_exl3i_test PRIVATE ${EXL3I_LIBM})
+endif()
+add_test(NAME embed_exl3i_test COMMAND embed_exl3i_test)
+set_tests_properties(embed_exl3i_test PROPERTIES LABELS "host")
+
 set(EXL3I_HIP OFF)
 if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
   rad_plugin_gpu_targets(EXL3I_TARGETS "^gfx1201$")
@@ -107,9 +122,9 @@ if(EXL3I_HIP)
     enable_language(HIP)
   endif()
   rad_add_plugin(exl3i kernels
-    SOURCES rows.c nt.c rerank.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
+    SOURCES rows.c nt.c rerank.c embed_exl3i.cpp embed_tq.cpp ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
     HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_nt_cb2.hip exl3i_nt_cb3.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
-                exl3i_a4_prep.hip exl3i_a4_gemm.hip exl3i_rerank.hip
+                exl3i_a4_prep.hip exl3i_a4_gemm.hip exl3i_rerank.hip embed_exl3i.hip embed_tq.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})
   set_target_properties(exl3i PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -214,4 +229,19 @@ if(EXL3I_HIP)
   set_tests_properties(test_aq PROPERTIES LABELS "gpu")
   add_test(NAME test_rerank COMMAND test_rerank $<TARGET_FILE:exl3i> --quick)
   set_tests_properties(test_rerank PROPERTIES LABELS "gpu" TIMEOUT 900)
+  # The embedding gathers' device rows against their host rows, bit for bit, and their time at the 27B's table beside
+  # embed_tq's (tests/embed_exl3i_gpu_test.hip; label gpu, needs the card).
+  add_executable(embed_exl3i_gpu_test tests/embed_exl3i_gpu_test.hip embed_exl3i.hip embed_exl3i.cpp embed_tq.hip
+                 embed_tq.cpp ${EXL3I_COMMON}/exl3_decode.c ${EXL3I_COMMON}/exl3i_decode.c)
+  set_source_files_properties(tests/embed_exl3i_gpu_test.hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(embed_exl3i_gpu_test PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
+  target_link_libraries(embed_exl3i_gpu_test PRIVATE radiance::abi)
+  if(EXL3I_DL)
+    target_link_libraries(embed_exl3i_gpu_test PRIVATE ${EXL3I_DL})
+  endif()
+  if(EXL3I_LIBM)
+    target_link_libraries(embed_exl3i_gpu_test PRIVATE ${EXL3I_LIBM})
+  endif()
+  add_test(NAME embed_exl3i_gpu_test COMMAND embed_exl3i_gpu_test)
+  set_tests_properties(embed_exl3i_gpu_test PROPERTIES LABELS "gpu")
 endif()
