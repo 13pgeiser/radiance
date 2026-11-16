@@ -250,6 +250,11 @@ private:
     std::string import_why_;
     /* add_draft's drafter, when it ships a quantisation of its own: the form and the prefix. */
     Import      draft_import_ = Import::None;
+    /* ModelOpt MIXED_PRECISION: a layer's base name -> the GGUF type of its `.weight` blocks
+     * (IQ2_XXS 16, Q8_0 8), from quantized_layers; retag_modelopt_blocks reads them as GGUF block
+     * tensors. */
+    std::unordered_map<std::string, uint32_t> mo_blocks_;
+    void retag_modelopt_blocks();
     std::string draft_prefix_;
     int64_t     ct_group_ = 0;   /* CtInt4: the group every weight's config states */
     bool        ct_asym_  = false;   /* CtInt4: the config states asymmetric weights */
