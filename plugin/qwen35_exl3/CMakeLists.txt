@@ -31,7 +31,6 @@ rad_add_plugin(qwen35_exl3 architectures
     ${CMAKE_CURRENT_SOURCE_DIR}/qwen35_exl3.cpp
   INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../exl3dense
     ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/common
 )
@@ -43,7 +42,6 @@ add_executable(qwen35_exl3_test
 )
 target_include_directories(qwen35_exl3_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/../exl3dense
   ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/include
   ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/common
   ${RADIANCE_INCLUDE_DIR}
