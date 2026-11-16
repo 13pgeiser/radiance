@@ -1,7 +1,7 @@
 /* embed_exl3i_gpu_test.hip -- the device row of embed_exl3i against its host row, bit for bit, then its time at the 27B's
  * token table (n_vocab 248320, n_embd 5120) beside embed_tq's (the Lloyd table it replaces), on one card.
  *
- *   exl3dense_embed_exl3i_gpu_test [--bench-only] [--ids N] [--tokens FILE.i32] [--host]
+ *   embed_exl3i_gpu_test [--bench-only] [--ids N] [--tokens FILE.i32] [--host]
  *
  * Check: random tables (every codebook; m 2 / 8 / 36 / 40 / 64 / 104 / 112 / 128; natural and R16 rows), every token,
  * then 300 repeats of earlier ids and out-of-range ids (the repeated-token path), device x == host x in every bit.
