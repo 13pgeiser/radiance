@@ -201,9 +201,9 @@ TEST(progress_lines_follow_documents_and_leave_the_rows_unchanged) {
     }
     const std::string prog = t.path + "/prog.jsonl";
     auto lines = [&] {
-        std::vector<nlohmann::json> v;
+        std::vector<Json> v;
         std::ifstream in(prog);
-        for (std::string l; std::getline(in, l);) if (!l.empty()) v.push_back(nlohmann::json::parse(l));
+        for (std::string l; std::getline(in, l);) if (!l.empty()) v.push_back(Json::parse(l));
         return v;
     };
     Kld k;
@@ -241,7 +241,7 @@ TEST(progress_lines_follow_documents_and_leave_the_rows_unchanged) {
     const std::vector<float> kl = read_rows(prog + ".kl");
     REQUIRE_EQ(kl.size(), (size_t)55);
     for (const auto& j : L) {
-        const int64_t row0 = j["row0"], nr = j["rows"], off = j["kl_off"];
+        const int64_t row0 = j["row0"].get<int64_t>(), nr = j["rows"].get<int64_t>(), off = j["kl_off"].get<int64_t>();
         double s = 0;
         int64_t t1 = 0;
         for (int64_t r = 0; r < nr; ++r) {
