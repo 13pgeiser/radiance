@@ -3,7 +3,7 @@
 radiance-exl3 (Apache-2.0, `LICENSE` and `NOTICE` here), imported from
 [mikoskinen/r9700-exact-serving](https://github.com/mikoskinen/r9700-exact-serving) branch
 `exl3/current` at ce9e7a6d (15.11.2026), built in this tree. Upstream pinned radiance 1.17
-(plugin ABI 37); here it builds against this tree's ABI 39.
+(plugin ABI 37); here it builds against this tree's ABI 40.
 
 | Directory | What it is |
 |---|---|
