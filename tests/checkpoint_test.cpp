@@ -10,6 +10,7 @@
 #include "gguf_writer.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/ggml_planes.h"
 #include "rad_plugin.h"
 
 #include <cmath>
@@ -2261,7 +2262,83 @@ std::vector<GKv> llama_kvs(int64_t file_type) {
     return kvs;
 }
 
+/* llama.cpp's dequantize_row_iq2_xxs (ggml-quants.c at 06938ac12, the commit libquant's port
+ * names), over the core's copies of its tables: quant_ggml_test holds those to libquant's, which
+ * are llama.cpp's. `k` values, a whole number of 66-byte blocks. */
+void ref_dequant_iq2_xxs(const uint8_t* blocks, float* y, int64_t k) {
+    static const uint8_t kmask_iq2xs[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    for (int64_t i = 0; i < k / 256; ++i) {
+        const uint8_t* x = blocks + 66 * i;
+        const float d = rad_f16_to_f32((uint16_t)(x[0] | x[1] << 8));
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            uint32_t aux32[2];
+            std::memcpy(aux32, x + 2 + 8 * ib32, 8);
+            const uint8_t* aux8 = (const uint8_t*)aux32;
+            const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* grid = (const uint8_t*)(ggml_planes::kIq2xxsGrid + aux8[l]);
+                const uint8_t signs = ggml_planes::kSignsIq2xs[(aux32[1] >> (7 * l)) & 127];
+                for (int j = 0; j < 8; ++j)
+                    y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                y += 8;
+            }
+        }
+    }
+}
+
 }  /* namespace */
+
+/* The IQ2_XXS GGUF (Nemotron-3.5-Bolt's 2-bit release ships in this format) imports as the
+ * engine's affine planes, and its decode gives llama.cpp's dequantize_row_iq2_xxs values. */
+TEST(a_gguf_iq2_xxs_tensor_imports_and_decodes_as_llama_cpp) {
+    const std::string dir = fresh_dir();
+    const std::string path = dir + "/m.gguf";
+    /* [2, 512]: two rows of two blocks each; seeded random blocks, finite f16 scales. */
+    const int R = 2, C = 512, nb = R * (C / 256);
+    uint64_t seed = 0x4951325858535F43ull;
+    auto rnd = [&]() {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return seed >> 33;
+    };
+    std::vector<uint8_t> blocks((size_t)nb * 66);
+    for (uint8_t& b : blocks) b = (uint8_t)rnd();
+    for (int b = 0; b < nb; ++b) {
+        const uint16_t d = rad_f32_to_f16(0.5f + 0.125f * (float)b);
+        blocks[b * 66] = (uint8_t)d;
+        blocks[b * 66 + 1] = (uint8_t)(d >> 8);
+    }
+    GTensor t{ "t.iq2_xxs", 16, { 512, 2 }, blocks };
+    write_gguf(path, llama_kvs(1), { t });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("t.iq2_xxs", RAD_MAP_COPY, { "t.iq2_xxs" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "t.iq2_xxs", false, &w, &why), RAD_OK);
+    CHECK(w.imported);
+    CHECK(!w.trivial);
+    CHECK(has(w.why, "iq2_xxs"));
+    CHECK_EQ(w.shape[0], (int64_t)R);
+    CHECK_EQ(w.shape[1], (int64_t)C);
+    CHECK_EQ(w.enc.plane[1].kind, (uint32_t)RAD_PLANE_TABLE);
+    char en[128];
+    rad_enc_format(&w.enc, en, sizeof en);
+    CHECK(has(en, "grid"));
+    std::vector<float> f((size_t)R * C);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, R, f.data(), &why), RAD_OK);
+    std::vector<float> ref(f.size());
+    ref_dequant_iq2_xxs(blocks.data(), ref.data(), R * C);
+    int bad = 0;
+    for (size_t i = 0; i < f.size(); ++i) bad += f[i] != ref[i];
+    CHECK_EQ(bad, 0);
+    /* A row range inside the second row: the table's requested rows come out of the table. */
+    std::vector<float> one(C);
+    REQUIRE_EQ(ckpt_rows_f32(w, 1, 1, one.data(), &why), RAD_OK);
+    bad = 0;
+    for (int j = 0; j < C; ++j) bad += one[j] != ref[C + j];
+    CHECK_EQ(bad, 0);
+}
 
 TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     const std::string dir = fresh_dir();

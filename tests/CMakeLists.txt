@@ -317,6 +317,13 @@ foreach(t ${RAD_TESTS})
   endif()
 endforeach()
 
+# quant_ggml_test holds the reader's IQ2 tables (core/format/ggml_iq2_tables.h) to libquant's. The
+# test loads libquant as a plugin, which exports no tables, so it compiles libquant's table source.
+if(TARGET quant_ggml_test)
+  target_sources(quant_ggml_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
+  target_include_directories(quant_ggml_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+endif()
+
 # ================================================================== perf_ cases
 #
 # A case named perf_... asserts a wall-clock cost, which tests running beside it would distort. The
