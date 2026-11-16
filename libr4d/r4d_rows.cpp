@@ -8552,14 +8552,26 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
  * the weight bytes.
  */
 
-/* The same narrow row with the short-prompt split rule (narrow_ksplit's `short_unsplit`), whose
- * declaration the model owns: the scratch hook matches, so the split the launch takes is the one
- * the arena was sized for. */
+/* The vision tower uses the block-FP8 tiles independently of the text model's format policy. */
+{ "gemm_fp8a8_nt_m16", "gemm_nt_q", "gemm",
+  "block-FP8 narrow GEMM for up to 64 rows",
+  "M <= 64; K a multiple of 128; N a multiple of 16",
+  "E4M3 A with f32 row scales, E4M3 W with BF16 128x128 scales, BF16 C",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
+  ROW(cGemmNtFp8A8M16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_fp8a8_m16, r4d_rad_gemm_fp8a8_m16_scratch,
+  r4d_rad_layout_fp8_block, r4d_rad_relayout_fp8_block,
+  nullptr, r4d_rad_unrelayout_fp8_block },
 
-/* The same fold at every M: the narrow tile to 64 rows, past them the gated prefill tile (128
- * gate and 128 up rows against 64 activation rows a block), whose accumulators are the unfused
- * prefill GEMM's. An op name of its own, which the model declares when it wants the whole prompt
- * in the fold. */
+{ "gemm_fp8a8_tiled", "gemm_nt_q", "gemm",
+  "block-FP8 tiled GEMM for vision encoder rows",
+  "any M; K and N multiples of 128",
+  "E4M3 A with f32 row scales, E4M3 W with BF16 128x128 scales, BF16 C",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtFp8A8Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_fp8a8_tiled, nullptr,
+  r4d_rad_layout_fp8_block, r4d_rad_relayout_fp8_block,
+  nullptr, r4d_rad_unrelayout_fp8_block },
 
 { "gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
   "gemm_fp8a8_nt_m16 at INT8 codes: the same narrow tile, staging and split-K, with the iu8 WMMA "

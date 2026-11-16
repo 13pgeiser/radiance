@@ -1354,6 +1354,48 @@ enum { GQB_A = 0, GQB_AS = 1, GQB_B = 2, GQB_BS = 3, GQB_BIAS = 4, GQB_Y = 5 };
  * `gemm_nt_q_gated`'s (oGemmNtQGated in r4d_rows.cpp). */
 enum { GG_A = 0, GG_AS = 1, GG_B = 2, GG_BS = 3, GG_Q = 4, GG_S = 5, GG_Y = 6 };
 
+/* The block-FP8 rows used by vision: the same existing tiles as the int8 twins below, but with
+ * E4M3 activations and weights and one BF16 weight scale per 128x128 block. */
+extern "C" int64_t r4d_rad_gemm_fp8a8_m16_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0), N = r4d_geti_or(a, "N", 0),
+                    K = r4d_geti_or(a, "K", 0), sn = r4d_geti_or(a, "split_n", 0);
+    if (M < 1 || N < 1 || K < 1 || M > r4d_gemm_fp8a8_nt_m16_max_m()) return 0;
+    return (int64_t)m16_scratch((int)M, (int)K, (int)N, (int)sn);
+}
+
+static int vision_fp8_ops(const RadArgs* a, Fp8Ops* g) {
+    const int rc = fp8_ops(a, g, 1);
+    if (rc != RAD_OK) return rc;
+    if (g->a->dtype != RAD_F8E4M3 || g->ascale->dtype != RAD_F32 ||
+        g->b->dtype != RAD_F8E4M3 || g->bscale->dtype != RAD_BF16 || g->y->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_gemm_fp8a8_m16(const RadArgs* a, RadStream stream) {
+    Fp8Ops g;
+    int rc = vision_fp8_ops(a, &g);
+    if (rc != RAD_OK) return rc;
+    if (g.M > r4d_gemm_fp8a8_nt_m16_max_m()) return R4D_NO(RAD_E_SHAPE);
+    const int e = gemm_fp8a8_nt_m16_emit(
+        r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+        (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+        (long)(uintptr_t)a->scratch, (long)a->scratch_bytes, stream, 0,
+        (int)r4d_geti_or(a, "split_n", 0), r4d_geti_or(a, "chain", 0) != 0);
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+}
+
+extern "C" int r4d_rad_gemm_fp8a8_tiled(const RadArgs* a, RadStream stream) {
+    Fp8Ops g;
+    int rc = vision_fp8_ops(a, &g);
+    if (rc != RAD_OK) return rc;
+    const int e = r4d_gemm_fp8a8_tiled(
+        r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
+        (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+        (long)(uintptr_t)stream);
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+}
+
 /* ---- the int8 twins' shims: the same operands with i8 codes and the weight's scale plane per
  * row, which fp8_ops checks at [N][K/128] when asked (FP8_OPS_ROW_SCALE). */
 extern "C" int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs* a) {

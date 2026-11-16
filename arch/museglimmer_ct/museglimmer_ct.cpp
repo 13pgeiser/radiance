@@ -1041,31 +1041,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (double)m.softcap);
     }
 
-    /* ---- media: the vision tower, declared last so its activations share the arena with every
-     * buffer above (the trunk's weights were mapped and declared first). The tower stays bf16
-     * whatever the trunk does -- the recipes never touch it -- so a container that quantised a
-     * tower weight is refused naming the weight. */
-    if (m.media) {
-        const char* tower_srcs[] = {
-            nm.ckpt("model.vision_tower.patch_embedder.patch_embedding.weight"),
-            nm.ckpt("model.vision_tower.layers.0.attn.q_proj.weight"),
-            nm.ckpt("model.vision_tower.layers.0.mlp.fc1.weight"),
-            nm.ckpt("model.vision_adapter.fc1.weight"),
-            nm.ckpt("model.vision_projection.weight"),
-        };
-        for (const char* src : tower_srcs) {
-            RadEncoding te{};
-            if (weight_enc(b, src, &te) &&
-                !(rad_enc_is(&te, "plain") && te.n_planes == 1 && te.plane[0].dtype == RAD_BF16)) {
-                char ten[256];
-                rad_enc_format(&te, ten, sizeof ten);
-                fprintf(stderr, "radiance: '%s' is %s; museglimmer_ct serves the vision tower in "
-                                "bf16 only, like every recipe for this family\n", src, ten);
-                return RAD_E_DTYPE;
-            }
-        }
+    /* ---- media: the shared tower validates each BF16 or block-FP8 linear itself. Declared last
+     * so its activations share the arena with the trunk's. */
+    if (m.media)
         RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer));
-    }
 
     /* ---- the drafter is declared last so its buffers cannot overlap trunk temporaries. */
     if (m.taps.n > 0) {

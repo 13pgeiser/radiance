@@ -634,6 +634,10 @@ int r4d_rad_rope_table            (const RadArgs*, RadStream);
  *
  * These return a negative code instead of throwing, unlike the rest of libr4d's GEMMs, so their
  * shims carry no R4D_TRY. */
+/* Block-FP8 linears, used by the Muse vision tower. */
+int r4d_rad_gemm_fp8a8_m16(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_fp8a8_m16_scratch(const RadArgs*);
+int r4d_rad_gemm_fp8a8_tiled(const RadArgs*, RadStream);
 /* `gemm_nt_q_short`: the narrow row with the short-prompt split rule (narrow_ksplit). */
 int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);

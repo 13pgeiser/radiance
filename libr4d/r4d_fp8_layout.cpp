@@ -168,7 +168,60 @@ bool fp8_block_enc(const RadEncoding* e) {
     return r4d_enc::affine(e, RAD_F8E4M3, RAD_BF16, R4D_FP8_BLOCK, R4D_FP8_BLOCK);
 }
 
+/* The scale stays row-major; only the E4M3 codes move to WMMA fragment order. */
+int fp8_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                   const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    FGeom g;
+    const int rc = fgeom(p, n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (operand != FL_B && operand != FL_BSCALE) return RAD_E_UNSUPPORTED;
+    if (!fp8_block_enc(enc)) return RAD_E_DTYPE;
+    if (operand == FL_BSCALE) {
+        if (!r4d_enc::selects(enc, sel, n, "scale") || !r4d_enc::dims(pl[0], g.sn, g.sk))
+            return RAD_E_SHAPE;
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!r4d_enc::selects(enc, sel, n, "codes") || !r4d_enc::dims(pl[0], g.N, g.K))
+        return RAD_E_SHAPE;
+    if (g.K % R4D_FP8_SUPER_K || g.N % r4d_fp8::kFragRows) return RAD_E_SHAPE;
+    ffill(out, "r4d.fp8.w.frag64", RAD_F8E4M3, g.N, g.K, r4d_fp8::frag_bytes(g.N, g.K));
+    return RAD_OK;
+}
+
 }  /* namespace */
+
+extern "C" int r4d_rad_layout_fp8_block(const RadParam* p, int np, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, RadLayout* out) {
+    return fp8_enc_layout(p, np, operand, enc, sel, pl, n, out);
+}
+
+extern "C" int r4d_rad_relayout_fp8_block(const RadParam* p, int np, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const RadTensor* pl, int n, void* dst, int64_t bytes) {
+    RadLayout L;
+    const int rc = fp8_enc_layout(p, np, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (bytes != L.bytes || !pl[0].data || !dst) return RAD_E_SHAPE;
+    frag_tiles((const uint8_t*)pl[0].data, pl[0].shape[0], pl[0].shape[1], (uint8_t*)dst);
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_unrelayout_fp8_block(const RadParam* p, int np, int operand,
+                                              const RadEncoding* enc, const int* sel,
+                                              const void* src, int64_t bytes,
+                                              const RadTensor* pl, int n) {
+    RadLayout L;
+    const int rc = fp8_enc_layout(p, np, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (bytes != L.bytes || !pl[0].data || !src) return RAD_E_SHAPE;
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* d = (uint8_t*)pl[0].data;
+    frag_walk(pl[0].shape[0], pl[0].shape[1],
+              [&](int64_t at, int64_t from) { std::memcpy(d + from, s + at, 8); });
+    return RAD_OK;
+}
 
 /* ---- the int8 twin: i8 codes in the same fragment order as E4M3, with a bf16 scale per row per
  * 128 K.

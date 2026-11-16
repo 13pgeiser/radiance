@@ -1,0 +1,37 @@
+# Muse Glimmer IQ4R-S-V4 with block-FP8 vision and a quantised DFlash2 drafter.
+#
+# This uses the same text and DFlash2 rules as museglimmer-30b-iq4r-s-v4.recipe; the large
+# vision-tower/adapter/projection linears additionally use E4M3 with BF16 128x128 block scales.
+# The patch stem (K=1176), position table, all norms and all biases remain BF16.
+#
+# To keep an earlier BF16-vision candidate's text and drafter bytes rather than refitting them,
+# pass --reuse <muse-glimmer-30b-iq4r-s-v4-df2-bf16vision.rad>. The earlier container must have
+# been converted from the same checkpoint and with the same options as these rules. Use a separate
+# -o; never use --in-place on the kept model. CALIB must name the same MLP RADGRAM2 directory.
+# Requires the Muse FP8-vision architecture and libr4d kernel support; validate image input after
+# conversion. This recipe is independent of the text-only IQ4R-V4 recipe.
+
+blk.*.attn_q.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_gate.weight    gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_k.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128  block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_v.weight       gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128  block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1
+blk.*.attn_output.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 tcq_gain=1.12 damp=0.01
+blk.*.ffn_gate_up.weight  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ffn_down.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256  block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 calib=$CALIB tcq_order=1
+
+dflash.draft_head.weight                    rtn  codes=u2 zero=u8 group=128 scale=f16
+dflash.fc.weight                            gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_q.weight                  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_k.weight                  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_v.weight                  gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.attn_output.weight             gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.ffn_gate_up.weight             gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+dflash.blk.*.ffn_down.weight                gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01
+
+v.blk.*.qkv.weight       rtn codes=fp8_e4m3 block=128x128 scale=bf16
+v.blk.*.proj.weight      rtn codes=fp8_e4m3 block=128x128 scale=bf16
+v.blk.*.fc1.weight       rtn codes=fp8_e4m3 block=128x128 scale=bf16
+v.blk.*.fc2.weight       rtn codes=fp8_e4m3 block=128x128 scale=bf16
+v.mlp.fc1.weight         rtn codes=fp8_e4m3 block=128x128 scale=bf16
+v.mlp.fc2.weight         rtn codes=fp8_e4m3 block=128x128 scale=bf16
+v.proj.weight            rtn codes=fp8_e4m3 block=128x128 scale=bf16

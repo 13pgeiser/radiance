@@ -1044,9 +1044,8 @@ TEST(museglimmer_ct_refuses_block_fp8_and_mxfp4_by_name) {
     }
 }
 
-/* What the encodings cannot serve is refused naming the weight: a grid outside the forms the
- * plugin takes, and a container that quantised a tower weight the recipes never touch -- the
- * tower stays bf16 whatever the trunk does. */
+/* What the encodings cannot serve is refused naming the weight: a trunk grid outside the forms
+ * the plugin takes, or a vision linear that is neither BF16 nor block-FP8. */
 TEST(museglimmer_ct_refuses_encodings_it_does_not_serve_by_name) {
     {
         RadBuilder b;
@@ -1059,12 +1058,114 @@ TEST(museglimmer_ct_refuses_encodings_it_does_not_serve_by_name) {
     }
     {
         RadBuilder b;
-        b.encs = { { "vision_tower", muse_a4_enc(RAD_U4) } };
+        b.encs = { { "v.blk.0.qkv.weight", muse_a4_enc(RAD_U4) } };
         RadBuildCtx ctx = muse_ctx(0, 1, 64);
         const int rc = stderr_of_rc([&] {
             return museglimmer_ct::declare(&b, with_vision(muse_meta_quant()).meta(), &ctx);
         });
         CHECK_EQ(rc, RAD_E_DTYPE);
+    }
+}
+
+/* Both text plugins share the same independently quantised vision tower. Test the complete encoder
+ * step at more than 64 patch rows, including QKV's three scale-plane parts, bias/GELU/residual
+ * ordering, and the adapter's smaller row count. */
+TEST(museglimmer_vision_serves_block_fp8_linears_and_issues_the_encoder) {
+    const RadEncoding fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    for (bool ct : { false, true }) {
+        MetaKV mk = with_vision(ct ? muse_meta_quant() : muse_meta());
+        mk.set("vision_config.hidden_size", "128").set("out_hidden_size", "512");
+        RadBuilder b;
+        for (int l = 0; l < 4; ++l)
+            for (const char* name : { "qkv", "proj", "fc1", "fc2" })
+                b.encs.push_back({ "v.blk." + std::to_string(l) + "." + name + ".weight", fp8 });
+        for (const char* name : { "v.mlp.fc1.weight", "v.mlp.fc2.weight", "v.proj.weight" })
+            b.encs.push_back({ name, fp8 });
+        RadBuildCtx ctx = muse_ctx(0, 1, 128);
+        REQUIRE_EQ(ct ? museglimmer_ct::declare(&b, mk.meta(), &ctx)
+                      : museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const RecWeight* qkv = find_w(b, "v.blk.0.qkv.weight");
+        const RecWeight* scale = find_w(b, "v.blk.0.qkv.scale");
+        REQUIRE(qkv && scale);
+        CHECK_EQ(qkv->d.dtype, (uint32_t)RAD_F8E4M3);
+        CHECK_EQ(qkv->d.shape[0], 384);
+        CHECK_EQ(scale->d.dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(scale->d.shape[0], 3);
+        CHECK_EQ(scale->d.shape[1], 1);
+        REQUIRE_EQ(scale->d.n_row_parts, 3);
+        CHECK_EQ(scale->d.row_parts[0], 1);
+        CHECK_EQ(scale->d.row_parts[1], 1);
+        CHECK_EQ(scale->d.row_parts[2], 1);
+        CHECK(find_b(b, "v.fp8_width.q") != nullptr);
+        CHECK(find_b(b, "v.fp8_ff.q") != nullptr);
+        CHECK(find_b(b, "v.fp8_merged.q") != nullptr);
+        CHECK(find_b(b, "v.fp8_projector.q") != nullptr);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 19);
+        CHECK_EQ(count_op(b, "table_add"), 16);
+
+        static uint16_t pix[128 * 1176];
+        static int32_t coord[4 * 128];
+        static const int32_t cu[] = { 0, 128 }, sh[] = { 16 }, sw[] = { 8 };
+        RadBatch batch{};
+        batch.enc = 1; batch.enc_n_patch = 128; batch.enc_pixels = pix; batch.enc_coord = coord;
+        batch.enc_n_seg = 1; batch.enc_cu = cu; batch.enc_seg_h = sh; batch.enc_seg_w = sw;
+        batch.enc_max_seg = 128;
+        RadCtx c{ .b = &b, .batch = &batch };
+        c.rank = 0; c.world = 1;
+        if (ct) museglimmer_ct::step(&c, &batch); else museglimmer::step(&c, &batch);
+        CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        std::vector<std::string> want = { "gemm_nt", "grid_embed_pad", "layernorm", "window_order",
+                                          "gather_rows" };
+        for (int l = 0; l < 4; ++l)
+            for (const char* op : { "layernorm", "quant_act_fp8", "gemm_nt_q", "table_add",
+                                    "rope", "attn_dense", "quant_act_fp8", "gemm_nt_q",
+                                    "table_add", "add", "layernorm", "quant_act_fp8",
+                                    "gemm_nt_q", "table_add", "gelu", "quant_act_fp8",
+                                    "gemm_nt_q", "table_add", "add" })
+                want.push_back(op);
+        for (const char* op : { "gather_rows", "layernorm", "pixtral_merge", "quant_act_fp8",
+                                "gemm_nt_q", "gelu", "quant_act_fp8", "gemm_nt_q", "gelu",
+                                "quant_act_fp8", "gemm_nt_q", "rmsnorm" })
+            want.push_back(op);
+        CHECK_EQ(join(issued_ops(b, c)), join(want));
+        const RecIssue* first = issue_of(b, c, "gemm_nt_q");
+        REQUIRE(first != nullptr);
+        CHECK_EQ(first->n, 128);
+        CHECK_EQ(first->opd[0].handle, b_h(b, "v.fp8_width.q"));
+        CHECK_EQ(first->opd[1].handle, b_h(b, "v.fp8_width.s"));
+        const RecIssue* adapter = issue_of(b, c, "gemm_nt_q", 16);
+        REQUIRE(adapter != nullptr);
+        CHECK_EQ(adapter->n, 32);
+    }
+}
+
+TEST(museglimmer_vision_can_mix_bf16_and_fp8_and_refuses_other_grids) {
+    MetaKV mk = with_vision(muse_meta());
+    mk.set("vision_config.hidden_size", "128").set("out_hidden_size", "512");
+    RadBuildCtx ctx = muse_ctx(0, 1, 128);
+    {
+        RadBuilder b;
+        b.encs = { { "v.blk.0.fc1.weight", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) } };
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 1);
+        CHECK(find_b(b, "v.fp8_width.q") != nullptr);
+        CHECK(find_b(b, "v.fp8_ff.q") == nullptr);
+        CHECK_EQ(find_w(b, "v.blk.0.qkv.weight")->d.dtype, (uint32_t)RAD_BF16);
+    }
+    for (RadEncoding e : { rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128),
+                           rad_enc_affine(RAD_I8, RAD_BF16, 128, 128),
+                           rad_enc_affine(RAD_F8E4M3, RAD_BF16, 1, 128) }) {
+        RadBuilder b;
+        b.encs = { { "v.blk.0.qkv.weight", e } };
+        CHECK_EQ(stderr_of_rc([&] { return museglimmer::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_DTYPE);
+    }
+    {
+        RadBuilder b;
+        b.encs = { { "v.patch.weight", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) } };
+        CHECK_EQ(stderr_of_rc([&] { return museglimmer::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_INVAL);
     }
 }
 
