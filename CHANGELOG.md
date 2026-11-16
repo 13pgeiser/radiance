@@ -5,7 +5,9 @@ are in its repository.
 
 ## v1.1 (2026-11-15)
 
-The first release under this name. It replaces `ds41-v2.0.0`.
+The first release under this name. It replaces `ds41-v2.0.0`. Published first on Radiance 2.0.0, then
+rebased onto Radiance 2.1.0 the same day; the tag points at the 2.1.0 build. Both files give byte-identical
+answers on the two builds at two and four cards; the speed numbers are from the 2.0.0 build.
 
 - **Base:** Radiance 2.1.0 with the `deepseek41` plugin (upstream PR #266). Radiance 1.17 support has
   been removed from this repository.

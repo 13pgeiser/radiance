@@ -192,12 +192,12 @@ other card families, other machines. The TP4 split and shard weights assume this
 
 - Some launches run new prompts at 37-39 tok/s instead of about 52 for that server's whole life,
   with repeat prompts unaffected; a restart has appeared to clear it. Cause unknown. Seen since the first port.
-- At startup on 2.0 the all-reduce link copy can stall for 5 s ("no queue advance for 5 s",
+- At startup on 2.0 and later the all-reduce link copy can stall for 5 s ("no queue advance for 5 s",
   `aql_copy_link`) on both cards. It has recovered each time before the first request.
 
 ## Files
 
-- `tp2.yaml`, `tp4.yaml`: the generic 2.0 configs (see the top-level README, Install).
+- `tp2.yaml`, `tp4.yaml`: the generic configs (see the top-level README, Install).
 - `this-machine/`: the author's tuned configs: `tp2.yaml`, `tp4.yaml` (GGUF), `tp2-exl3.yaml`, `tp4-exl3.yaml`, `tp4-dspark.yaml` (opt-in DSpark), with `tp4-x8x4.env` for x8/x4/x8/x4 slots and `tp4-dspark.env`.
 - `expert-train.json`: the warm-start expert ranking the configs load.
 - `bench-ds41.sh`, `ds41-compact.json`: one compact BetterBench run against a server on port 8010.
