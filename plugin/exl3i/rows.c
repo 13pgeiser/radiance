@@ -16,9 +16,14 @@
  * (nt.c): the same again plus N % 256 with suh.1, the alignments, and an A8 launch past the rows its scratch was
  * sized for.
  * And exl3i_rerank (include/exl3i_rerank.h, #180-02): the drafter's candidates rescored against an exl3i head in the form
- * exl3i_dense stores it (its layout hooks: one copy of the head). */
+ * exl3i_dense stores it (its layout hooks: one copy of the head).
+ * And the two token-embedding gathers, moved in from exl3dense (embed_exl3i.h: the token table as an exl3i trellis,
+ * embed_tq.h: the rtn fwht128 table): a device row and a host row each, the same ops, priorities and domains exl3dense
+ * served them with. The host rows are the references (rad_kernel_reference); neither gather is concurrent. */
 #include "exl3i.h"
 #include "exl3i_rerank.h"
+#include "embed_exl3i.h"
+#include "embed_tq.h"
 #include "rad_abi_layout.h"
 
 #include <string.h>
@@ -107,6 +112,23 @@ static const RadConstraint c_rr[] = {
 };
 #define N_RR (int)(sizeof c_rr / sizeof c_rr[0])
 
+/* embed_tq / embed_exl3i (embed_tq.h, embed_exl3i.h): the token-embedding gathers, one row a token; the same constraints
+ * as exl3dense's rows. */
+static const RadConstraint c_embed_tq[] = {
+    RAD_CDIV("n_embd", 128),
+};
+#define N_EMBED_TQ (int)(sizeof c_embed_tq / sizeof c_embed_tq[0])
+
+static const RadConstraint c_embed_exl3i[] = {
+    RAD_CDIV("n_embd", 128),
+    RAD_CDIV("n_vocab", 128),
+};
+#define N_EMBED_EXL3I (int)(sizeof c_embed_exl3i / sizeof c_embed_exl3i[0])
+
+/* rows 0 .. 4 are the dense, quant and rerank rows above; 5 .. 8 the embedding gathers (embed_tq and embed_exl3i, device
+ * then host) */
+#define EXL3I_N_DENSE_ROWS 5
+
 static const RadKernelInfo k_rows[] = {
     {
         .name = "exl3i_gemm_nt", .op = EXL3I_OP_NT, .family = "gemm",
@@ -186,6 +208,45 @@ static const RadKernelInfo k_rows[] = {
         .launch = rr_launch, .opd_shape = exl3i_rerank_shape,
         .layout = exl3i_nt_layout, .relayout = exl3i_nt_relayout, .unrelayout = exl3i_nt_unrelayout,
     },
+    {
+        .name = "embed_tq_gather", .op = EMBED_TQ_OP, .family = "vocab",
+        .computes = "x[m] = bf16(H128(table[code] * scale)) of row tokens[m], one workgroup a token, the core's decode order",
+        .shape = "n_embd % 128 == 0, bits 1..8; an id outside [0, n_vocab) writes a zero row",
+        .dtypes = "i32 tokens, uB codes, bf16 scale per 128, f32 table, bf16 x",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 50,
+        .constraints = c_embed_tq, .n_constraints = N_EMBED_TQ,
+        .launch = embed_tq_device_launch, .layout = embed_tq_layout, .opd_shape = embed_tq_shape,
+    },
+    {
+        .name = "ref_embed_tq", .op = EMBED_TQ_OP, .family = "vocab",
+        .computes = "the host row: the same decode, products and butterfly in the same order",
+        .shape = "n_embd % 128 == 0, bits 1..8",
+        .dtypes = "i32 tokens, uB codes, bf16 scale per 128, f32 table, bf16 x",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_embed_tq, .n_constraints = N_EMBED_TQ,
+        .launch = embed_tq_host_launch, .layout = embed_tq_layout, .opd_shape = embed_tq_shape,
+    },
+    {
+        .name = "embed_exl3i_gather", .op = EMBED_EXL3I_OP, .family = "vocab",
+        .computes = "x[m] = the exl3i table's row tokens[m]: a workgroup a (token, 128 columns) decodes its block's 64 tiles "
+                    "from the stored record, folds the 128 rows with the token's Hadamard signs, rotates, scales; the host "
+                    "row's order",
+        .shape = "n_embd, n_vocab % 128 == 0, m even 2..128, mul1 / mul1i8 / mul1i4, natural or R16 rows; an id outside "
+                 "[0, n_vocab) writes a zero row",
+        .dtypes = "i32 tokens, u32 record, f16 suh, f16 svh, bf16 x",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 50,
+        .constraints = c_embed_exl3i, .n_constraints = N_EMBED_EXL3I,
+        .launch = embed_exl3i_device_launch, .layout = embed_exl3i_layout, .opd_shape = embed_exl3i_shape,
+    },
+    {
+        .name = "ref_embed_exl3i", .op = EMBED_EXL3I_OP, .family = "vocab",
+        .computes = "the host row: the oracle's tile decode, then the same fold, butterfly and products in the same order",
+        .shape = "n_embd, n_vocab % 128 == 0, m even 2..128",
+        .dtypes = "i32 tokens, u32 record, f16 suh, f16 svh, bf16 x",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_embed_exl3i, .n_constraints = N_EMBED_EXL3I,
+        .launch = embed_exl3i_host_launch, .layout = embed_exl3i_layout, .opd_shape = embed_exl3i_shape,
+    },
 };
 
 #ifndef EXL3I_BUILD_TARGET
@@ -207,12 +268,19 @@ uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
-int                rad_kernel_schema_count(void) { return exl3i_schema_count() + 1; }
+int                rad_kernel_schema_count(void) { return exl3i_schema_count() + 3; }
 const RadOpSchema* rad_kernel_schema_at(int i) {
-    return i == exl3i_schema_count() ? exl3i_rerank_schema() : exl3i_schema_at(i);
+    const int n = exl3i_schema_count();
+    if (i < n) return exl3i_schema_at(i);
+    if (i == n) return exl3i_rerank_schema();
+    if (i == n + 1) return embed_tq_schema();
+    return i == n + 2 ? embed_exl3i_schema() : 0;
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
 
 /* as exl3r4d's row: reads its operands and its scratch slice, keeps nothing between launches */
-int rad_kernel_concurrent(int i) { return i >= 0 && i < rad_kernel_count(); }
+int rad_kernel_concurrent(int i) { return i >= 0 && i < EXL3I_N_DENSE_ROWS; }
+
+/* the host rows of the two embedding gathers (rows 6 and 8) are their references; every other row serves */
+int rad_kernel_reference(int i) { return i == EXL3I_N_DENSE_ROWS + 1 || i == EXL3I_N_DENSE_ROWS + 3; }
