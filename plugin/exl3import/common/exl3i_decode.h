@@ -86,7 +86,7 @@ uint16_t exl3i_codebook_value(uint32_t state, int cb);
 uint32_t exl3i_mad_sum(uint32_t state);
 int exl3i_codebook_q(uint32_t state, int cb);
 
-/* mul1i4's grid step and its inverse (f32, as the quantizer's constants fold). */
+/* the int4 grid's step and its inverse (f32, as the quantizer's constants fold). */
 #define EXL3I_I4_ST (2.6f / 7.5f)
 #define EXL3I_I4_INV (7.5f / 2.6f)
 
