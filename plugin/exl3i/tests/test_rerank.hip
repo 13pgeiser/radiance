@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < scnt(); ++i) schema |= !std::strcmp(sat(i)->op, EXL3I_OP_RERANK);
     if (!RR || !RF || !schema) { std::fprintf(stderr, "no exl3i_rerank row / schema\n"); return 2; }
     const Case big[] = { { 248320, 5120, "4", "mul1i8", 1, 0 }, { 248320, 5120, "4.125", "mad", 1, 0 } };
-    const Case small[] = { { 4096, 5120, "2.5", "mad", 0, 0 }, { 2048, 1024, "7", "mul1", 0, 1 }, { 4096, 2048, "2.5", "mul1i4", 1, 0 },
+    const Case small[] = { { 4096, 5120, "2.5", "mad", 0, 0 }, { 2048, 1024, "7", "mad", 0, 1 }, { 4096, 2048, "2.5", "mul1i8", 1, 0 },
                            { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mul1i8", 1, 0 } };
     if (!std::getenv("TEST_RERANK_SMALL"))
         for (const Case& c : big) run(c, quick ? std::vector<int>{ 7 } : std::vector<int>{ 1, 7, 16 }, true);

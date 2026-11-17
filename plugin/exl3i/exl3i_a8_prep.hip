@@ -1,7 +1,7 @@
 // exl3i_a8_prep.hip -- the A8 path's two producer passes (exl3i_a8.h): the rows' rotation and int8 quantisation
 // (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use exl3r4d's / exl3i's device
 // code as is: rotate128_math (so a row's rotated values are the f16 path's, bit for bit, before they are quantised)
-// and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mul1i8, mad or mul1i4), whose values
+// and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mul1i8 or mad), whose values
 // the plane holds as their int8 grid index. Kernel names carry exl3i_ (exl3i_nt.hip.h).
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -364,8 +364,8 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
 
 // ============================================================================= wdec8
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
-// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mul1i8
-// q, mul1i4 2q + 1)
+// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mul1i8's
+// q, mad's q)
 // (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form, or with EXL3I_I8_CLOSED 0 exl3i_a8_wq of the
 // f16 values), one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
 // stored whole: a wave writes its 1 KiB supertile contiguously.
@@ -419,7 +419,7 @@ static int wdec8_go(const Exl3iA8Args* a, void* stream) {
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// The rate's policy, as exl3i_launch_cb picks it (codebook mul1i8, or mul1i4: its index 2q + 1).
+// The rate's policy, as exl3i_launch_cb picks it (codebook mul1i8 or mad).
 template <int CB>
 static int wdec8_cb(const Exl3iA8Args* a, void* stream) {
   const int m = a->m;
@@ -444,7 +444,6 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
-  if (a->cb == EXL3I_DEV_CB_MUL1I4) return wdec8_cb<EXL3I_DEV_CB_MUL1I4>(a, stream);
   if (a->cb == EXL3I_DEV_CB_MAD) return wdec8_cb<EXL3I_DEV_CB_MAD>(a, stream);
   return wdec8_cb<EXL3I_DEV_CB_MUL1I8>(a, stream);   /* mul1i8 (0: an older caller's zeroed block) */
 }

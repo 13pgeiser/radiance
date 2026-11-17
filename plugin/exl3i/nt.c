@@ -3,7 +3,7 @@
  * hooks.
  *
  * THE PATHS. act f16 (row exl3i_gemm_nt): nt_pass, T2 from EXL3R4D_T2_MIN rows. act a8t / a8g<G> (row
- * exl3i_gemm_nt_a8, codebook mul1i8 or mul1i4): at a launch of EXL3I_A8_MIN_ROWS real rows or more the A8 path (actq,
+ * exl3i_gemm_nt_a8, codebook mul1i8 or mad): at a launch of EXL3I_A8_MIN_ROWS real rows or more the A8 path (actq,
  * then per column chunk wdec8 and the i8a8 GEMM); below, the f16 path's nt_pass (never T2: the A8 arena is sized
  * for the A8 path), the same stored weight.
  *
@@ -40,8 +40,8 @@ static int64_t flat_width(const RadTensor* t) {
 }
 
 /* The geometry and the operands: exl3r4d's checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
- * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 mode on mul1i8 or mul1i4 (the int8 plane
- * is their grid; mul1's values are not on it) whose group divides K. */
+ * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 mode on mul1i8 or mad (the int8 plane is
+ * their grid) whose group divides K. */
 static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
                 const RadTensor** ts, const RadTensor** ts1, const RadTensor** tv) {
     if (a->n_t < EXL3I_N_OPD_MIN) return RAD_E_INVAL;   /* aq (version 3) may be absent from an older launch */
@@ -55,7 +55,7 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
     const int rc = exl3i_geom_parse(a->p, a->n_p, g);
     if (rc != RAD_OK) return rc;
     if (g->act.kind != EXL3_ACT_F16) {
-        if (g->cb != EXL3I_CB_MUL1I8 && g->cb != EXL3I_CB_MUL1I4 && g->cb != EXL3I_CB_MAD) return RAD_E_UNSUPPORTED;
+        if (g->cb != EXL3I_CB_MUL1I8 && g->cb != EXL3I_CB_MAD) return RAD_E_UNSUPPORTED;
         if (!exl3i_a8_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
     }
     if (*ts1 && g->N % 256) return RAD_E_SHAPE;
@@ -354,8 +354,7 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     }
     if (!q.g.xr) return RAD_E_INVAL;
     if (cb == EXL3I_CB_MAD) return exl3i_launch_nt_mad(&q, EXL3I_NPW, s);
-    if (cb == EXL3I_CB_MUL1I4) return exl3i_launch_nt_mul1i4(&q, EXL3I_NPW, s);
-    return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : exl3i_launch_nt_mul1(&q, EXL3I_NPW, s);
+    return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : RAD_E_UNSUPPORTED;
 }
 
 /* At most 16 rows, room for KS's partial sums past the region (at the declared M, which bounds a launch's T). */
@@ -374,7 +373,7 @@ int64_t exl3i_nt_scratch(const RadArgs* a) {
         /* the hook sees no operands (rad_builder.cpp: a scratch hook depends only on geometry), so whether suh.1 is
          * there is unknown: a shape that could be stacked (N % 256) is sized for both halves' activation planes */
         const int stacked = g.N % 256 == 0;
-        if (g.cb != EXL3I_CB_MUL1I8 && g.cb != EXL3I_CB_MUL1I4 && g.cb != EXL3I_CB_MAD) return -1;
+        if (g.cb != EXL3I_CB_MUL1I8 && g.cb != EXL3I_CB_MAD) return -1;
         if (exl3i_a8_plan(g.M, g.N, g.K, stacked, exl3i_a8_group(g.act.kind, g.act.group, g.K), a8_chunk_bytes(),
                           a8_min_rows(), &pl) != 0)
             return -1;
