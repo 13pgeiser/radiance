@@ -400,7 +400,7 @@ void usage() {
         "      --report N       the worst N quantisation errors to print (default 20)\n"
         "      --no-error       measure nothing: no quantised weight is decoded back for the error\n"
         "                       report (the container's bytes are the same; a pack that only\n"
-        "                       needs the container runs ~15x faster: k3 2083 s -> 140 s)\n"
+        "                       needs the container runs ~15x faster: 2083 s -> 140 s)\n"
         "  -v, --verbose\n"
         "  -h, --help\n");
 }
