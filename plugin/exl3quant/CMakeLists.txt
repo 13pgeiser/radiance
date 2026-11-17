@@ -1,8 +1,8 @@
-# exl3quant -- the `exl3` quantiser plugin: imports an exllamav3 export (turboderp's Qwen3.8-27B
-# size ladder) into the canonical EXL3 encoding. Host code only; builds the same with or without HIP.
+# exl3quant -- the `exl3i` quantiser plugin: imports EXL3-V3 levels (our quantizer's trellises, any rate in 1/8
+# steps, codebook mul1i8 or mad) into the exl3i encoding. Host code only; builds the same with or without HIP.
 #
 # Standalone against an installed radiance 2.1.0 (plugin ABI 40):
-#   cmake -S plugin/exl3quant -B build-exl3quant -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-1.12.0
+#   cmake -S plugin/exl3quant -B build-exl3quant -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-2.1.0
 #   cmake --build build-exl3quant -j4
 # In radiance's tree it is an ordinary quantiser plugin (rad_add_plugin is already defined).
 if(NOT COMMAND rad_add_plugin)
@@ -43,8 +43,8 @@ set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c ${EXL3IMPORT}/com
                                        C_STANDARD 99 C_STANDARD_REQUIRED ON)
 target_compile_options(exl3quant PRIVATE -ffp-contract=off)
 
-# The quantiser through its plugin ABI: a synthetic exllamav3 export, imported and decoded against
-# the fixture's own numbers.
+# The quantiser through its plugin ABI: a synthetic level (fractional trellises, stamp.json), imported and decoded
+# against the fixture's own numbers.
 add_executable(exl3quant_test tests/exl3quant_test.cpp
     ${EXL3IMPORT}/common/exl3_layout.c
     ${EXL3IMPORT}/common/exl3_decode.c
