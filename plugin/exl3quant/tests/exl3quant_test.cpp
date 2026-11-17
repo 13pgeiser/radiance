@@ -1,8 +1,7 @@
 /* exl3quant_test.cpp -- the `exl3i` quantiser (EXL3-V3's imports) through its plugin ABI, the way rad-convert drives
  * it: dlopen the built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built
  * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mul1i8
- * codebook, the mad and hash stamp forms, and the rows=r16 head. The V1 `exl3` importer is off this branch; its tests
- * went with it. */
+ * codebook, the mad and hash stamp forms, and the rows=r16 head. */
 #include "rad_quant.h"
 #include "exl3_encoding.h"
 #include "exl3i_encoding.h"
@@ -499,7 +498,7 @@ int main(int argc, char** argv) {
     check(nq() == 1, "one quantiser");
     QI = at(0);
     check(QI && !std::strcmp(QI->name, "exl3i") && QI->decode, "rad_quant_at(0) is exl3i, with a decoder");
-    check(at(1) == nullptr, "no second quantiser (the V1 exl3 importer is off this branch)");
+    check(at(1) == nullptr, "no second quantiser");
 
     test_exl3i();
     test_exl3i_mad();

@@ -7,8 +7,7 @@ exllamav3's layout, plus ourq's `stamp.json`. This plugin reads a level from `sr
 map, the rate, the planes, the stacked gate_up's suh.1, the R16 row order of the head, and the decode hook the oracle
 (and rad-kbench) uses.
 
-The V1 importer (exllamav3's own `exl3` export, codebooks mul1 / mcg / 3inst) is not on this branch: its containers
-have no provider here. It stays on `qc-exl3-ladder`.
+Containers of the older `exl3` export (codebooks mul1 / mcg / 3inst) have no importer in this tree.
 
 ## `rad_quant_at(0)`: `exl3i` (EXL3-V3)
 
