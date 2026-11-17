@@ -289,7 +289,7 @@ void test_exl3i() {
               std::vector<float>(got.begin() + 256 * 128, got.end()) == u, "exl3i: gate rows then up rows");
         check(pl.size() == 5 && pl[EXL3I_PLANE_SUH1].size() == 256, "exl3i: suh.1 present");
     }
-    /* the GDN's fused a | b (#178-02): ssm_ab imports the quantizer's in_proj_ab key, one trellis */
+    /* the GDN's fused a | b : ssm_ab imports the quantizer's in_proj_ab key, one trellis */
     {
         check(enc_i("blk.1.ssm_ab.weight", 128, 256, o, &e) == RAD_OK &&
               exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && cb == EXL3I_CB_MUL1I8 && !stk &&
@@ -335,7 +335,7 @@ void build_level_i4(std::string* dir, const char* stamp, bool full) {
     DIR = save;
 }
 
-/* ------------------------------------------------------------------ exl3i, codebook mad (#177-02 / -03) */
+/* ------------------------------------------------------------------ exl3i, codebook mad  */
 
 #define EXL3I_A8_WS_TEST 0.027069091796875f   /* 4 K_INV (fp16 0x1EEE), exact */
 std::string DIRM[6];   /* mad / hash levels, one a stamp form (good and bad constants) */
@@ -344,7 +344,7 @@ void test_exl3i_mad() {
     static const char* const stamps[6] = {
         "[{\"stamp\": \"r\", \"args\": {\"codebook\": \"mad\", \"mad\": {\"a\": \"0xd0474b\", \"b\": \"0x2545f491\"}}}]",   /* rxq */
         "[{\"stamp\": \"o\", \"args\": {\"codebook\": \"mad\", \"mad_a\": 13649739, \"mad_b\": 625341585}}]",          /* ourq */
-        "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"hash\", \"hash\": \"d0474b-2545f491\"}}]",                      /* w139 */
+        "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"hash\", \"hash\": \"d0474b-2545f491\"}}]",
         "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mad\", \"mad\": {\"a\": \"0xb5297b\", \"b\": \"0x2545f491\"}}}]",   /* other a */
         "[{\"stamp\": \"y\", \"args\": {\"codebook\": \"mad\", \"mad_a\": 13649739, \"mad_b\": 1}}]",                  /* other b */
         "[{\"stamp\": \"z\", \"args\": {\"codebook\": \"hash\", \"hash\": \"d0474b-2545f491-m1bdfe861\"}}]",            /* a map */
@@ -399,7 +399,7 @@ void test_exl3i_mad() {
     check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i mad: decode hook = the oracle");
 }
 
-/* ------------------------------------------------------------------ exl3i, rows=r16 (the head in R16 order, #155) */
+/* ------------------------------------------------------------------ exl3i, rows=r16 (the head in R16 order) */
 
 std::string DIRR, DIRR_BAD;   /* ourq head levels stamped with head_perm: the R16 file / an identity file */
 
