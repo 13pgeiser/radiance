@@ -25,8 +25,7 @@ and **mad** (IQR's computed code on the same int8 grid, byte-sum form; the serve
 Per-weight activation modes come from the container's `exl3.act.<weight>` key (`include/exl3_act.h`): `f16`, `a8t`,
 `a8g<N>` (N a multiple of 128). A value the parser does not know is refused, never read as f16.
 
-Not in this plugin: the A4 path (W4A4, int4 activations on mul1i4) lives on branch `feat/exl3i-a4`; the V1 / V2 f16
-kernels (exl3r4d) are on `qc-exl3-ladder`.
+Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
 ## Files
 
