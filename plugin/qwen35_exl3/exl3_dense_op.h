@@ -67,7 +67,7 @@ inline int exl3_act_of(const char* name, char* out) {
     const char* v = rad_meta_gets(m, key, nullptr);
     if (!v) return RAD_OK;
     if (exl3_act_parse(v, &a) != 0) {
-        std::fprintf(stderr, "radiance: qwen35_exl3: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>, a4g<N>)\n", key, v);
+        std::fprintf(stderr, "radiance: qwen35_exl3: '%s' = '%s': not an activation mode (f16, a8t, a8g<N>)\n", key, v);
         return RAD_E_FORMAT;
     }
     exl3_act_str(&a, out);
@@ -267,7 +267,7 @@ inline int64_t exl3_aq_min_rows() {   /* exl3i nt.c's env_i("EXL3I_A8_MIN_ROWS",
 }
 
 /* The row buffer every site shares (u8 [max_tok, width]), declared by the first site that turns on: a container AQ
- * serves nowhere (f16, a4g, V2 weights) carries none. The decode band's (exl3i_abi.h version 4, form xb: the mad GEMV's
+ * serves nowhere (f16, V2 weights) carries none. The decode band's (exl3i_abi.h version 4, form xb: the mad GEMV's
  * rows, at most EXL3I_AQ_XB_MAX_ROWS) is its own small buffer, [rows_xb, width_xb], declared likewise. */
 struct Exl3AqBuf {
     const char* name = nullptr;

@@ -8,8 +8,6 @@
 //   decode(w)           the lane's v8h A fragment from its words w[run][x] = tile word woff[run][x]
 //   decode8(w, d)       the same eight values as int8 grid indices (wdec8; mul1i8: q, mul1i4: 2q + 1): d[hw] byte e =
 //                       element 4 hw + e
-//   decode4(w)          the same eight values as mul1i4's int4 grid indices q (wdec4, A4), one dword: nibbles
-//                       e0 e2 e4 e6 e1 e3 e5 e7 (exl3i_pack4)
 //   madh(w, h)          mad only: the same eight positions' masked hashes (s A + B) & 0x3F3F3F3F, h[e] for element e
 //                       (k = exl3i_frag16_k(lane, e)): the byte-sum GEMV's operands (exl3i_mad.hip.h), q = bytesum - 126
 //
@@ -87,7 +85,7 @@ static __constant__ exl3i_pt::Tab exl3i_plan_tab = exl3i_pt::build();
 // Its fp16 value fp16(f32(q + 1/2) ST4) (fin16): 2q + 1 made exact in fp16 (fp16(1024 + 2n + 1) by its bits, - 1040),
 // then fma(2q + 1, A1, (2q + 1) A2) with A1 + A2 = ST4 / 2 to 22 bits (A1 fp16 0x318C, A2 the subnormal 0x806D): the
 // oracle's bits for all 16 levels (a single fp16 FMA from n has none). The int8 plane's index (fin8, A8 on mul1i4)
-// is 2q + 1 (values (2q + 1) ST4 / 2), the int4 plane's (decode4) q.
+// is 2q + 1 (values (2q + 1) ST4 / 2).
 // The packed constants are in the asm text (an inline constant read for both halves with op_sel_hi 0, or one literal),
 // never "s" operands: see hash_pair (exl3r4d_common.hip.h) for the SGPR hazard an asm's SGPR read hides (#175 w137).
 static __device__ __forceinline__ unsigned exl3i_i4n(unsigned h0, unsigned h1) {
@@ -356,21 +354,6 @@ struct RateInt {
       d[1] = exl3i_pack8(p[2], p[3]);
     }
   }
-  __device__ __forceinline__ unsigned decode4(const unsigned (&w)[2][NW]) const {
-    if constexpr (EXL3I_ABLATE_DECODE) {
-      return w[0][0] ^ w[1][NW - 1];
-    } else {
-      unsigned p[4];
-#pragma unroll
-      for (int r = 0; r < 2; r++) {
-        unsigned h[4];
-        exl3i_hash_run<BITS, NW>(w[r], shift[r], h);
-        p[r] = exl3i_i4n(h[0], h[1]);
-        p[2 + r] = exl3i_i4n(h[2], h[3]);
-      }
-      return exl3i_pack4(p[0], p[1], p[2], p[3]);
-    }
-  }
   // mad: the eight masked hashes in element order (the byte-sum GEMV)
   __device__ __forceinline__ void madh(const unsigned (&w)[2][NW], unsigned (&h)[8]) const {
     static_assert(CB == EXL3I_DEV_CB_MAD, "madh is mad's");
@@ -520,23 +503,6 @@ struct RateFrac {
       }
       d[0] = exl3i_pack8(p[0], p[1]);
       d[1] = exl3i_pack8(p[2], p[3]);
-    }
-  }
-  __device__ __forceinline__ unsigned decode4(const unsigned (&w)[2][NW]) const {
-    if constexpr (EXL3I_ABLATE_DECODE) {
-      return w[0][0] ^ w[1][NW - 1];
-    } else {
-      unsigned p[4];
-#pragma unroll
-      for (int r = 0; r < 2; r++) {
-        unsigned p01, p23, h[4];
-        pairs(w[r], r, p01, p23);
-        hash_p(p01, h[0], h[1]);
-        hash_p(p23, h[2], h[3]);
-        p[r] = exl3i_i4n(h[0], h[1]);
-        p[2 + r] = exl3i_i4n(h[2], h[3]);
-      }
-      return exl3i_pack4(p[0], p[1], p[2], p[3]);
     }
   }
 };

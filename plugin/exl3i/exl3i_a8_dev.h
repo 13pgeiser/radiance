@@ -1,6 +1,6 @@
 /* exl3i_a8_dev.h -- what exl3i's host side (nt.c) hands the two-pass paths' device side: the A8 path (exl3i_a8_prep.hip,
- * exl3i_a8_gemm.hip; exl3i_a8.h) and the A4 path (exl3i_a4_prep.hip, exl3i_a4_gemm.hip; exl3i_a4.h): one plain argument
- * block, passed by value (< 768 B), and their launches. No radiance types cross this line. */
+ * exl3i_a8_gemm.hip; exl3i_a8.h): one plain argument block, passed by value (< 768 B), and their launches. No radiance
+ * types cross this line. */
 #ifndef EXL3I_A8_DEV_H
 #define EXL3I_A8_DEV_H
 
@@ -17,10 +17,9 @@ typedef struct Exl3iA8Args {
     const void*  suh1;      /* f16 [K], the up half's (stacked gate_up), or null */
     const void*  svh;       /* f16 [N] */
     void*        y;         /* [M][y_pitch] of y_dt */
-    int8_t*      aq;        /* the arena (exl3i_a8.h Exl3iA8Plan at M): int8 [mats][M][K]; A4: int4 [mats][M][K / 2] */
-    float*       sa;        /* f32 [mats][M][K / 128]; A4: [mats][M][K / group] */
-    int8_t*      wq;        /* the chunk's int8 plane [nc / 16][K / 64][1024]; A4: int4 plane [nc / 16][K / 128][1024] */
-    float*       ra;        /* A4: f32 [mats][M], the rows' half-step term (exl3i_a4.h); A8: unused */
+    int8_t*      aq;        /* the arena (exl3i_a8.h Exl3iA8Plan at M): int8 [mats][M][K] */
+    float*       sa;        /* f32 [mats][M][K / 128] */
+    int8_t*      wq;        /* the chunk's int8 plane [nc / 16][K / 64][1024] */
     int64_t      x_pitch, y_pitch;   /* elements */
     int32_t      M, N, K;   /* real rows; the weight [N, K] */
     int32_t      m;         /* rate m / 16 */
@@ -29,7 +28,7 @@ typedef struct Exl3iA8Args {
     int32_t      x_bf16;    /* a is bf16 (else f16) */
     int32_t      y_dt;      /* 0 bf16, 1 f32, 2 f16 */
     int32_t      c0, nc;    /* the current column chunk [c0, c0 + nc), both multiples of 128 */
-    int32_t      cb;        /* EXL3I_CB_*: mul1i8 or mul1i4 (A8: the int8 plane's index and step; A4: mul1i4) */
+    int32_t      cb;        /* EXL3I_CB_*: mul1i8 or mul1i4 (the int8 plane's index and step) */
     /* A8: where the GEMM reads the activation planes -- row pitches (int8 elements of aq, floats of sa) and the second
      * plane's offset (a stacked gate_up's suh.1). 0: the arena's own [mats][M][K] / [mats][M][K / 128] (actq's). AQ
      * (exl3i_abi.h version 3): the producer's packed rows, aq / sa at this weight's first plane. */
@@ -70,13 +69,6 @@ int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream);
  * (exl3i_a8_prep.hip). On by default (EXL3I_A8_FUSE=0 turns it off).
  * RAD_E_UNSUPPORTED: turned off or not applicable (another codebook) -- run the two passes. */
 int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream);
-
-/* The A4 path's: actq4 the rows into aq / sa / ra (group 64 or 128), wdec4 chunk [c0, c0 + nc) into the int4 plane
- * (mul1i4), gemm the chunk's output columns. exl3i_a4_rbf: the tile's bias flush the build has (EXL3I_A4_RBF). */
-int exl3i_a4_actq(const Exl3iA8Args* a, void* stream);
-int exl3i_a4_wdec4(const Exl3iA8Args* a, void* stream);
-int exl3i_a4_gemm(const Exl3iA8Args* a, void* stream);
-int exl3i_a4_rbf(void);
 
 #ifdef __cplusplus
 }  /* extern "C" */
