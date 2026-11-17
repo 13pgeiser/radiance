@@ -14,7 +14,7 @@
 //      several chunks (EXL3I_A8_CHUNK_MB), two scratch sizes byte-identical, a replay byte-identical, finite outputs;
 //      below 512 rows the A8 row's output byte-identical to the f16 row's
 //   D  refusals through the ABI: A8 on mul1, a group that does not divide K, rows past the scratch, act spellings
-//   M  mad (#177-02): A and B run mad too; the byte-sum GEMV (a8g128, 1 .. 8 rows, exl3i_mad.hip.h): M1 every rate,
+//   M  mad: A and B run mad too; the byte-sum GEMV (a8g128, 1 .. 8 rows, exl3i_mad.hip.h): M1 every rate,
 //      [512, 1024] / stacked [512, 512]: its rows in the scratch (xb, sa, bias) byte for byte against the reference's
 //      int8 activations, y (f32) against the exact GEMM of the quantised operands (|d| <= 2e-6 max |y|: the f32 fold
 //      only); M2 the trunk shapes x rates x T 1..8 against the device's A8 path on the same rows (EXL3I_A8_MIN_ROWS=1;
@@ -584,7 +584,7 @@ static void test_refusals() {
 }
 
 
-// ============================================================================= M: mad's byte-sum GEMV (#177-02)
+// ============================================================================= M: mad's byte-sum GEMV
 static float f32_at(const std::vector<char>& y, size_t i) { float f; std::memcpy(&f, y.data() + 4 * i, 4); return f; }
 
 // The exact GEMM of the quantised operands for output rows [c0, c0 + 128) of a mad weight (the activation plane of the

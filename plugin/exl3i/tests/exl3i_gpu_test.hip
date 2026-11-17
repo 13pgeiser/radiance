@@ -13,7 +13,6 @@
 //      neighbours), y bf16 / f16 / f32, a f16 / bf16 (a padded row pitch), the stacked seam (suh.1), the GDN
 //      ssm_out input [T, 48, 128] read as [T, 6144]
 //   D  T2 (two-pass prefill) and nt_pass byte-identical at M = 600 (EXL3I_T2_OFF)
-//   (E, the byte comparison with exl3r4d's row, went with plugin/exl3r4d: no optional .so argument any more)
 //   F  refusals: bad rate / codebook / act strings (A8 on mul1), a rate that disagrees with the encoding, suh.1 with N % 256,
 //      operands of the wrong dtype or shape
 // The plugin's build id (rad_plugin_info) is printed first: a result belongs to that build.

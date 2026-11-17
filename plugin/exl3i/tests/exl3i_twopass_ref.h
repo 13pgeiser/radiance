@@ -50,7 +50,7 @@ void exl3i_ref_a8_gemm_cb(const int8_t* aq, const float* sa, const int8_t* w8, c
 
 /* The same GEMM as the device computes it, operation for operation, so its output is the device's byte for byte: the
  * exact int8 sums of each 128-K block (WMMA, int32) read as f32 12582912 + sum, folded with one f32 FMA a block by the
- * row's scale, the bias 12582912 x the summed scales taken out every 8 blocks and at the end (RB 32's fold,
+ * row's scale, the bias 12582912 x the summed scales taken out every 8 blocks and at the end (the fold,
  * exl3i_8a8.hip.h), the output Hadamard in the epilogue's order (bits 0-2 butterflies, bit 3, bit 4, then bits 5-6
  * as one signed sum over the four weight waves in wave order), x C = f32(WS x f32(1/sqrt(128))), x svh, then y_dt
  * 0 bf16 (RNE), 1 f32, 2 f16 (RNE) into y [M][y_pitch]. */

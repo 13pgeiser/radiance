@@ -4,7 +4,7 @@
  * refusals. Sections (each prints a line; the last line is PASS or FAIL with the count):
  *   A  codebook: mul1i8's 65536 values on the int8 grid (q = value / WS exactly, fp16(q WS) = value); the oracle against
  *      rad-exl3-mix's v3/infer/ref/exl3i_ref.c (values, ring order, tile permutation; when built with EXL3I_XREF_C);
- *      the device's closed forms (exl3i_rate.hip.h, EXL3I_I8_CLOSED) emulated: int8 index and fp16 bits, every state
+ *      the device's closed forms (exl3i_rate.hip.h) emulated: int8 index and fp16 bits, every state
  *   B  the int8 plane: the reference (exl3i_ref_i8plane) against radiance's own fragment map (libr4d/r4d_fp8_frag.h
  *      frag_src, when built with it) and the oracle's W_hat, every rate; wdec8 emulated lane by lane (decode_frag's
  *      element map, the lane ^ 16 exchange, the 32-byte store), byte for byte
@@ -49,7 +49,7 @@ static float h2f(uint16_t h) { return exl3_half_to_float(h); }
 static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad;
 static Exl3iGemm last_nt, last_mad;
 static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
-static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
+static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[0]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[1]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
@@ -138,7 +138,7 @@ static void test_codebook(void) {
 #ifdef EXL3I_HAVE_XREF
     {
         int xb = 0, m, i, t;
-        for (s = 0; s < 65536; ++s)   /* mul1 and mul1i8: the file's indices 0 and 1 (its mul1i4, index 2, is not served here) */
+        for (s = 0; s < 65536; ++s)   /* mul1 and mul1i8: the file's indices 0 and 1 (its index 2, the int4 grid, is not served here) */
             for (i = 0; i < 2; ++i) xb += xref_codebook((uint32_t)s, i) != exl3i_codebook_value((uint32_t)s, i);
         for (i = 0; i < 256; ++i) { int r, c; exl3_pos_to_tile(i, &r, &c); xb += xref_perm(i) != r * 16 + c; }
         for (m = 2; m <= 128; m += 2)
@@ -161,7 +161,7 @@ static void test_codebook(void) {
 #endif
 }
 
-/* decode element e of lane `lane` in a tile = the ring position (exl3r4d decode_frag; exl3i_gpu_test's k_dec map) */
+/* decode element e of lane `lane` in a tile = the ring position (decode_frag; exl3i_gpu_test's k_dec map) */
 static int lane_pos(int lane, int e) {
     const int n = lane & 15, h = lane >> 4, base = 32 * (n & 7) + 4 * (n >> 3) + 16 * h;
     return base + 8 * ((e >> 1) & 1) + (e & 1) + 2 * (e >> 2);
@@ -468,7 +468,7 @@ static void test_plan(void) {
         printf("  head-shaped [248320, 5120] at M 2048: chunk %lld columns, %lld chunks, plane %.1f MB\n", (long long)p.chunk,
                (long long)((248320 + p.chunk - 1) / p.chunk), p.w_bytes / 1048576.0);
     }
-    {   /* the f16 row's answer is unchanged (exl3r4d's region + T2's chunk) */
+    {   /* the f16 row's answer is unchanged (the region + T2's chunk) */
         RadArgs a;
         memset(&a, 0, sizeof a);
         a.p = params(2048, 5120, 17408, "4", "mul1i8", "f16");
@@ -709,7 +709,7 @@ static void test_refusals(void) {
         rad_enc_copy_str(e.transform, "mul1i8/h64/k2.5");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: h64 refused");
         rad_enc_copy_str(e.transform, "mul1i4/h128/k2.5");
-        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i4 refused (not served on this branch)");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i4 refused (not served)");
         rad_enc_copy_str(e.transform, "mul1i2/h128/k2.5");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i2 refused");
         rad_enc_copy_str(e.transform, "mul1i8/h128/k2.25");
@@ -784,7 +784,7 @@ static void test_aq(void) {
         /* 511 rows: below the A8 threshold, aq given: refused, nothing launched */
         a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
         t7[0].shape[0] = 511; t7[5].shape[0] = 511; t7[6].shape[0] = 511; reset_calls();
-        bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[0] + n_nt[1] + n_nt[2] != 0; ++n;
+        bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[0] + n_nt[1] != 0; ++n;
         /* ... and without aq there the f16 path as before */
         t7[6].data = 0; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 0 || n_gemm != 0 || n_nt[1] != 1; ++n;
@@ -910,7 +910,7 @@ static void test_aq(void) {
     printf("L AQ: %d cases, %d wrong (the A8 path on the producer's planes, no own actq; the refusals; exl3i_actq's rows)\n", n, bad);
 }
 
-/* ================================================================ M: mad (#177-02) */
+/* ================================================================ M: mad */
 static void test_mad(void) {
     const RadKernelInfo* rf = row_named("exl3i_gemm_nt");
     const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");

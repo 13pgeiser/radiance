@@ -15,8 +15,6 @@
 // valid code), a and y bf16 (the graph's). mad's a8 row at M 1..8 is the byte-sum GEMV (exl3i_mad.hip.h). --cold: each
 // launch reads its own copy of the record, enough copies for 256 MB (the R9700's 64 MB of L2 + MALL never holds the
 // weight a launch reads, as in a step that streams every layer past it; madgemv.hip's rule). The A8 and f16 rows take either.
-// The decode a build carries (exl3i_rate.hip.h's EXL3I_I8_CLOSED / EXL3I_BENCH_IQRH / EXL3I_ABLATE_DECODE, set for the
-// plugin and this binary alike) is printed in the header; the #100 comparison (w29) builds one tree per decode.
 // Each row also prints an FNV-1a digest of y after its last launch (codes and inputs are seeded: two builds whose outputs
 // agree bit for bit print the same digest). Each timing is the median of --reps launches (events around each, after 3
 // warm-ups), with the minimum. The summary at
@@ -192,17 +190,6 @@ int main(int argc, char** argv) {
     if (cbi < 0) { std::fprintf(stderr, "codebook %s: not an exl3i codebook\n", CB.c_str()); return 2; }
     std::printf("exl3i %s -- %s; device %s %s; rate K%s %s, a / y bf16, %d reps\n", INFO->version, INFO->description, prop.name,
                 prop.gcnArchName, rate.c_str(), CB.c_str(), reps);
-#ifndef EXL3I_I8_CLOSED
-#define EXL3I_I8_CLOSED 1
-#endif
-#ifndef EXL3I_BENCH_IQRH
-#define EXL3I_BENCH_IQRH 0
-#endif
-#ifndef EXL3I_ABLATE_DECODE
-#define EXL3I_ABLATE_DECODE 0
-#endif
-    std::printf("decode build: EXL3I_I8_CLOSED %d, EXL3I_BENCH_IQRH %d, EXL3I_ABLATE_DECODE %d\n", EXL3I_I8_CLOSED,
-                EXL3I_BENCH_IQRH, EXL3I_ABLATE_DECODE);
     FILE* csv = csvp.empty() ? nullptr : std::fopen(csvp.c_str(), "w");
     if (csv) std::fprintf(csv, "shape,N,K,M,mode,us_median,us_min,tflops,rc,y_fnv\n");
     std::printf("%-8s %6s %6s %5s  %-7s %10s %10s %7s\n", "shape", "N", "K", "M", "mode", "us_med", "us_min", "TFLOP/s");
