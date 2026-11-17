@@ -22,7 +22,7 @@ int main(void) {
             uint32_t w[64];
             uint16_t val[256], st[256];
             for (int i = 0; i < W; ++i) { seed = seed * 1664525u + 1013904223u; w[i] = seed ^ (seed >> 13); }
-            exl3i_decode_tile(w, m, EXL3I_CB_MUL1I8, val, st);
+            exl3i_decode_tile(w, m, EXL3I_CB_MUL1, val, st);
             for (int lane = 0; lane < 32; ++lane) {
                 Exl3iPlan P;
                 exl3i_plan(&P, lane, ka, mask);

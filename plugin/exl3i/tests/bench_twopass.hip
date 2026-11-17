@@ -11,7 +11,7 @@
 //           before the timing, as serving's producer replaces its norm / silu_mul / mul): the GEMV alone
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
 //           the plugin's sources): actq, wdec8 (the whole weight, one chunk where it fits), gemm
-// Weights are random trellis codes at --rate in --codebook (mul1i8 or mad; every value is a
+// Weights are random trellis codes at --rate in --codebook (mul1, mul1i8 or mad; every value is a
 // valid code), a and y bf16 (the graph's). mad's a8 row at M 1..8 is the byte-sum GEMV (exl3i_mad.hip.h). --cold: each
 // launch reads its own copy of the record, enough copies for 256 MB (the R9700's 64 MB of L2 + MALL never holds the
 // weight a launch reads, as in a step that streams every layer past it; madgemv.hip's rule). The A8 and f16 rows take either.

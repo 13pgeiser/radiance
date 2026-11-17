@@ -13,7 +13,7 @@
 //      [T, 48, 128], the stacked seam, groups a8t / a8g256 / a8g512 / a8g1024, K2..K8 and fractional / sub-1 rates,
 //      several chunks (EXL3I_A8_CHUNK_MB), two scratch sizes byte-identical, a replay byte-identical, finite outputs;
 //      below 512 rows the A8 row's output byte-identical to the f16 row's
-//   D  refusals through the ABI: a codebook not served (mul1), a group that does not divide K, rows past the scratch, act spellings
+//   D  refusals through the ABI: A8 on mul1, a group that does not divide K, rows past the scratch, act spellings
 //   M  mad (#177-02): A and B run mad too; the byte-sum GEMV (a8g128, 1 .. 8 rows, exl3i_mad.hip.h): M1 every rate,
 //      [512, 1024] / stacked [512, 512]: its rows in the scratch (xb, sa, bias) byte for byte against the reference's
 //      int8 activations, y (f32) against the exact GEMM of the quantised operands (|d| <= 2e-6 max |y|: the f32 fold
@@ -402,7 +402,7 @@ static void test_a8_planes() {
 static void test_t2_planes() {
     int n = 0, bad = 0;
     const int rates[] = { 2, 14, 32, 40, 64, 84, 112, 128 };
-    for (int cb : { 1, 3 })
+    for (int cb : { 0, 1, 3 })
         for (int m : rates) {
             const int N = cb == 1 ? 512 : 256, K = 256, M = 512;   // stacked: the seam on T2's 256-column block
             Weight w = make_weight(m, cb, N, K, cb == 1);
@@ -435,7 +435,7 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    std::printf("B T2 planes: %d (8 rates x mul1i8 / mad, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
+    std::printf("B T2 planes: %d (8 rates x mul1 / mul1i8 / mad, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
                 n, bad);
 }
 
@@ -545,25 +545,25 @@ static void test_refusals() {
     { Params p(2048, 256, 1536, "2.5", "mul1i8", "a8g1024"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
       want(RA->scratch(&a) < 0, 1, "scratch: a8g1024 with K 1536"); }
     { Params p(2048, 256, 256, "2.5", "mul1", "a8g128"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
-      want(RA->scratch(&a) < 0, 1, "scratch: codebook mul1 (not served)"); }
-    Weight w = make_weight(40, EXL3I_CB_MUL1I8, 256, 256, false);
-    Params pf(2048, 256, 256, "2.5", "mul1i8", "f16");
+      want(RA->scratch(&a) < 0, 1, "scratch: A8 on mul1"); }
+    Weight w = make_weight(40, EXL3I_CB_MUL1, 256, 256, false);
+    Params pf(2048, 256, 256, "2.5", "mul1", "f16");
     Dev d;
     store_weight(RF, w, pf, &d);
     const Run r{600, RAD_F16, RAD_BF16, 0, false};
     Xin x;
     make_x(r, 256, &x);
-    {   // a codebook not served (mul1) at launch: refused by name
+    {   // A8 on mul1 at launch (the scratch the f16 row's)
         Params pa(2048, 256, 256, "2.5", "mul1", "a8g128");
         Out o = launch(RF, pf, w, d, r, x, false);   // a sane launch first
-        want(o.rc, RAD_OK, "the f16 row on mul1i8");
+        want(o.rc, RAD_OK, "the f16 row on mul1");
         RadTensor t[6]{};
         t[0] = tensor(x.dev, RAD_F16, 600, 256); t[1] = tensor(d.rec, EXL3I_DT_TILES, 16, exl3i_row_words(256, 40));
         t[2] = tensor(d.suh, RAD_F16, 1, 256); t[3] = tensor(d.svh, RAD_F16, 256, 1); t[4] = tensor(nullptr, RAD_F16, 1, 256);
         void* dy; HIPCHECK(hipMalloc(&dy, 600 * 256 * 2)); t[5] = tensor(dy, RAD_BF16, 600, 256);
         void* sc; HIPCHECK(hipMalloc(&sc, 64 << 20));
         RadArgs a{}; a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = 6; a.scratch = sc; a.scratch_bytes = 64 << 20; a.world_size = 1;
-        want(RA->launch(&a, nullptr), RAD_E_DTYPE, "launch: codebook mul1 (not served)");
+        want(RA->launch(&a, nullptr), RAD_E_UNSUPPORTED, "launch: A8 on mul1");
         // rows past the band the scratch was sized for (A8 on mul1i8, declared 512, launched at 4096 rows)
         Weight w8 = make_weight(40, EXL3I_CB_MUL1I8, 256, 256, false);
         Params p8(512, 256, 256, "2.5", "mul1i8", "a8g128");

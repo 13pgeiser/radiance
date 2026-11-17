@@ -1,5 +1,5 @@
 /* exl3i_encoding.h -- EXL3-V3's weight encoding, "exl3i": the EXL3 trellis at any rate K = m / 16 (m even, 2..128: the
- * fractional rates, 1/8 steps, sub-1 K), in the int8-rounded mul1 codebook (mul1i8) or in mad.
+ * fractional rates, 1/8 steps, sub-1 K), in the plain mul1 codebook, its int8-rounded form (mul1i8) or in mad.
  * Header-only; owner Q.
  *
  * Why not the canonical "exl3" encoding (exl3_encoding.h): that one keeps one K-bit symbol a weight in a uK plane, which
@@ -8,10 +8,10 @@
  * every row, so no core dtype and block makes a TILED plane of it. The record does: exllamav3's own tile stream.
  *
  *   scheme     "exl3i"
- *   transform  "<codebook>/h128/k<rate>"      "mul1i8/h128/k0.5", "mul1i8/h128/k4", "mad/h128/k2.625": the codebook
- *                                              (mul1i8: each value rounded to the int8 grid, what V3's int8
+ *   transform  "<codebook>/h128/k<rate>"      "mul1/h128/k2.25", "mul1i8/h128/k0.5", "mul1i8/h128/k4": the codebook
+ *                                              (mul1, or mul1i8: each value rounded to the int8 grid, what V3's int8
  *                                              GEMM multiplies and what our quantizer searched with, or mad: IQR's
- *                                              computed code on mul1i8's int8 grid, version 4:
+ *                                              computed code on mul1i8's int8 grid, "mad/h128/k2.625", version 4:
  *                                              a reader older than that refuses it), the rotation
  *                                              (Hadamard block 128, both sides), the rate in canonical %g form
  *   plane 0    codes   u1  TILED [1 x cols]   one bit a row, zero: the core's encoding rule wants a "codes" plane

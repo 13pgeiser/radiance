@@ -54,7 +54,7 @@ fi
 if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   step "device: the plugin's objects (gfx1201)"
   pids=()
-  for f in exl3i_nt_cb1 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
+  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
     $CXX $HIPFLAGS -fPIC -falign-functions=4096 $I -c "$HERE/$f.hip" -o "$OUT/$f.o" -Rpass-analysis=kernel-resource-usage \
         > "$OUT/$f.log" 2>&1 & pids+=($!)
   done
@@ -68,7 +68,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   done
   $CC -std=c11 -O2 -ffp-contract=off $I -c "$HERE/tests/exl3i_twopass_ref.c" -o "$OUT/tp_ref.o"
   step "device: exl3i.so"
-  $LINK -shared -fPIC "$OUT"/exl3i_nt_cb1.o "$OUT"/exl3i_nt_cb3.o "$OUT"/exl3i_a8_prep.o \
+  $LINK -shared -fPIC "$OUT"/exl3i_nt_cb0.o "$OUT"/exl3i_nt_cb1.o "$OUT"/exl3i_nt_cb3.o "$OUT"/exl3i_a8_prep.o \
       "$OUT"/exl3i_a8_gemm.o \
       "$OUT"/nt.o "$OUT"/rows.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -lm -o "$OUT/exl3i.so"
   step "device: exl3i_gpu_test, test_twopass, test_ks, test_r16, test_aq, bench_twopass"
@@ -88,7 +88,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
       "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm -o "$OUT/bench_twopass"
   step "device: gfx1201 code in every device object"
   BUNDLER=${BUNDLER:-clang-offload-bundler}
-  for f in exl3i_nt_cb1 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
+  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
     if command -v llvm-objcopy > /dev/null && command -v "$BUNDLER" > /dev/null; then
       llvm-objcopy --dump-section=.hip_fatbin="$OUT/$f.fatbin" "$OUT/$f.o"
       "$BUNDLER" --list --type=o --input="$OUT/$f.fatbin" | grep -q 'gfx1201' || { echo "$f: no gfx1201 code"; exit 1; }
