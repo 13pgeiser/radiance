@@ -8,7 +8,7 @@
  * of j), adjacent rows first -- the exact additions the oracle's in-place butterfly over n makes for element j; the 4
  * passes' partials meet at h = 32 and 64; x (float)(1/sqrt(128)), x svh, one RNE to bf16. Every codebook's value is a
  * function of the state's byte sum S = bytesum(state * 0x83DCD12D) in [0, 1020] alone (mul1's fp16(fp16(1024 + S) K_INV
- * + K_BIAS), mul1i8 / mul1i4 that value on their grids), so each workgroup first tabulates the 1021 values in LDS by the
+ * + K_BIAS), mul1i8 that value on its grid), so each workgroup first tabulates the 1021 values in LDS by the
  * oracle's arithmetic and a value is a multiply, a byte sum and one LDS read.
  * A batch repeats tokens (spaces, punctuation, common words): from EMBED_EXL3I_DEDUP_M tokens on, a workgroup takes a
  * token, one whose id already occurs earlier in the batch returns at once, and a second launch copies each repeated
@@ -33,22 +33,15 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
     return 8 * lane + j;
 }
 
-/* exl3i_codebook_value's f32 value of a state whose byte sum is S (mul1's fp16, its int8 grid or its int4 grid). */
+/* exl3i_codebook_value's f32 value of a state whose byte sum is S (mul1's fp16, on mul1i8's int8 grid). */
 template <int CB>
 __device__ __forceinline__ float cb_value_s(unsigned S) {
+    static_assert(CB == EXL3I_CB_MUL1I8, "the embedding gather serves mul1i8");
     const __half a = __float2half_rn((float)(1024u + S));
     const float v = half_to_float(__half_as_ushort(__hfma(a, __ushort_as_half(kMul1KInv), __ushort_as_half(kMul1KBias))));
-    if constexpr (CB == EXL3I_CB_MUL1) {
-        return v;
-    } else if constexpr (CB == EXL3I_CB_MUL1I8) {
-        const float s4 = 4.0f * half_to_float(kMul1KInv), inv = 1.0f / s4;
-        const float q = fminf(fmaxf(rintf(__fmul_rn(v, inv)), -127.0f), 127.0f);
-        return half_to_float(f32_to_f16(__fmul_rn(q, s4)));
-    } else {
-        const float st = EXL3I_I4_ST, inv4 = EXL3I_I4_INV;
-        const float q = fminf(fmaxf(rintf(__fsub_rn(__fmul_rn(v, inv4), 0.5f)), -8.0f), 7.0f);
-        return half_to_float(f32_to_f16(__fmul_rn(__fadd_rn(q, 0.5f), st)));
-    }
+    const float s4 = 4.0f * half_to_float(kMul1KInv), inv = 1.0f / s4;
+    const float q = fminf(fmaxf(rintf(__fmul_rn(v, inv)), -127.0f), 127.0f);
+    return half_to_float(f32_to_f16(__fmul_rn(q, s4)));
 }
 
 /* From this many tokens a launch takes a token a workgroup and decodes each distinct id once (below it, a (token,
@@ -230,17 +223,13 @@ extern "C" int embed_exl3i_device_launch(const RadArgs* a, RadStream stream) {
     if (c.M < EMBED_EXL3I_DEDUP_M) {
         const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
         switch (c.cb) {
-        case EXL3I_CB_MUL1:   hipLaunchKernelGGL(embed_exl3i_cols<EXL3I_CB_MUL1>, grid, dim3(256), 0, st, c); break;
         case EXL3I_CB_MUL1I8: hipLaunchKernelGGL(embed_exl3i_cols<EXL3I_CB_MUL1I8>, grid, dim3(256), 0, st, c); break;
-        case EXL3I_CB_MUL1I4: hipLaunchKernelGGL(embed_exl3i_cols<EXL3I_CB_MUL1I4>, grid, dim3(256), 0, st, c); break;
         default: return RAD_E_INVAL;
         }
     } else {
         const dim3 grid((unsigned)c.M);
         switch (c.cb) {
-        case EXL3I_CB_MUL1:   hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_MUL1>, grid, dim3(256), 0, st, c); break;
         case EXL3I_CB_MUL1I8: hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_MUL1I8>, grid, dim3(256), 0, st, c); break;
-        case EXL3I_CB_MUL1I4: hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_MUL1I4>, grid, dim3(256), 0, st, c); break;
         default: return RAD_E_INVAL;
         }
         hipLaunchKernelGGL(embed_exl3i_copy, grid, dim3(256), 0, st, c);

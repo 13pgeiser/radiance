@@ -219,7 +219,7 @@ void bench(int64_t ids, const char* tokfile) {
         }
         (void)hipFree(dc); (void)hipFree(ds); (void)hipFree(dt);
     }
-    for (int cb : { EXL3I_CB_MUL1I8, EXL3I_CB_MUL1 })
+    for (int cb : { EXL3I_CB_MUL1I8 })
         for (int m : { 32, 40, 64, 104, 112, 128 }) {
             uint32_t* drec;
             uint16_t *dsuh, *dsvh;
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
     }
     if (!bench_only) {
         unsigned seed = 1;
-        for (int cb : { EXL3I_CB_MUL1, EXL3I_CB_MUL1I8, EXL3I_CB_MUL1I4 })
+        for (int cb : { EXL3I_CB_MUL1I8 })
             for (int m : { 2, 8, 36, 40, 64, 104, 112, 128 })
                 for (int r16 = 0; r16 < 2; ++r16) check_one(512, 256, m, cb, r16, seed++);
         std::printf(failures ? "%d FAILURES\n" : "embed_exl3i device == host: all bit-exact\n", failures);

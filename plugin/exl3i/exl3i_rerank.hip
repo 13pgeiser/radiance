@@ -12,7 +12,7 @@
 //             read whole before anything is written (idx may be idx_in), pads last
 //
 // The arithmetic and order are exl3i_rerank.h's; rerank_ref.c computes the same bits on the host. Values by codebook:
-// mad q = bytesum((state A + B) & 0x3F3F3F3F) - 126; mul1 / mul1i8 / mul1i4 by the byte sum S = bytesum(state *
+// mad q = bytesum((state A + B) & 0x3F3F3F3F) - 126; mul1i8 by the byte sum S = bytesum(state *
 // 0x83DCD12D), tabulated per workgroup (mul1's fp16 fma(fp16(1024 + S), K_INV, K_BIAS): the product and the sum are
 // exact in f32, so one f32 -> f16 rounding is the oracle's one fp16 rounding).
 #include <hip/hip_runtime.h>
@@ -39,22 +39,15 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
   return 8 * lane + j;
 }
 
-// The value a dot takes for byte sum S (mul1, mul1i8's grid index, mul1i4): exl3i_decode.c's arithmetic.
+// The value a dot takes for byte sum S (mul1i8's grid index): exl3i_decode.c's arithmetic.
 template <int CB>
 __device__ float lut_value(unsigned S) {
+  static_assert(CB == EXL3I_CB_MUL1I8, "lut_value serves mul1i8 (mad's values are its own form)");
   const float kinv = h2f(0x1EEE), kbias = h2f(0xC931);
   const float a = (float)(1024u + S);
   const float v = h2f(f2h(__fadd_rn(__fmul_rn(a, kinv), kbias)));   // exact in f32, one rounding to fp16
-  if constexpr (CB == EXL3I_CB_MUL1) {
-    return v;
-  } else if constexpr (CB == EXL3I_CB_MUL1I8) {
-    const float s4 = 4.0f * kinv, inv = 1.0f / s4;
-    return fminf(fmaxf(rintf(__fmul_rn(v, inv)), -127.0f), 127.0f);
-  } else {
-    const float st = EXL3I_I4_ST, inv4 = EXL3I_I4_INV;
-    const float q = fminf(fmaxf(rintf(__fsub_rn(__fmul_rn(v, inv4), 0.5f)), -8.0f), 7.0f);
-    return h2f(f2h(__fmul_rn(__fadd_rn(q, 0.5f), st)));
-  }
+  const float s4 = 4.0f * kinv, inv = 1.0f / s4;
+  return fminf(fmaxf(rintf(__fmul_rn(v, inv)), -127.0f), 127.0f);
 }
 
 template <int CB>
@@ -265,9 +258,7 @@ extern "C" int exl3i_launch_rerank(const Exl3iRerankCall* c, void* stream) {
   if (lds > 65536) return RAD_E_SHAPE;
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
   switch (c->cb) {
-  case EXL3I_CB_MUL1:   hipLaunchKernelGGL(rr_score<EXL3I_CB_MUL1>, grid, dim3(256), lds, st, *c); break;
   case EXL3I_CB_MUL1I8: hipLaunchKernelGGL(rr_score<EXL3I_CB_MUL1I8>, grid, dim3(256), lds, st, *c); break;
-  case EXL3I_CB_MUL1I4: hipLaunchKernelGGL(rr_score<EXL3I_CB_MUL1I4>, grid, dim3(256), lds, st, *c); break;
   case EXL3I_CB_MAD:    hipLaunchKernelGGL(rr_score<EXL3I_CB_MAD>, grid, dim3(256), lds, st, *c); break;
   default: return RAD_E_INVAL;
   }
