@@ -4,13 +4,13 @@
  * THE OP. exl3_dense's arithmetic (include/exl3_abi.h) over an exl3i weight: per row m, a[m] scaled by suh (suh.1 for
  * the second half when the optional suh.1 operand is present) and rotated, times W_hat (the trellis decoded at rate
  * m / 16 in the codebook `codebook`), rotated back and scaled by svh; bf16 / f16 / f32 out. A separate op, not new
- * dtypes of exl3_dense: the V1 / V2 rows (exl3r4d, exl3dense) and their schema stay as they are.
+ * dtypes of exl3_dense: the older rows keep their schema.
  *
  * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" | "mul1i8" |
  * "mad"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
  * weight's planes sit in the aq operand's rows). Operands: a, record, suh, svh, suh1 (optional), y, aq (optional,
- * version 3). Version 2: codebook mul1i4 and the a4g<N> act modes. Version 3: the producer-quantised activation.
- * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid, #177), and exl3i_actq's `form` xb
+ * version 3). Version 3: the producer-quantised activation.
+ * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid), and exl3i_actq's `form` xb
  * for it: the decode band's rows (1 .. EXL3I_AQ_XB_MAX_ROWS) in the byte-sum GEMV's form, read by a mad a8g128 dense op
  * at that many rows (below). Version 5: exl3i_actq's residual add (res / xo, below).
  *
@@ -35,7 +35,7 @@
  * [M, exl3i_aq_row_bytes(K, planes)]), x2 (optional, bf16 [M, K]: mul's second factor), g (optional weight, f32 | bf16
  * [K]: rmsnorm's gain), h (optional out, bf16 [M, K]: the pre stage's value, written when given).
  * `pre` folds the producer into the quantiser, the value quantised being radiance's unfused op's bf16 output byte for
- * byte (libr4d r4d_model_bf16.hip at v1.17.0, its arithmetic copied): "rmsnorm" bf16(x rsqrt(mean(x^2) + eps)
+ * byte (libr4d r4d_model_bf16.hip, its arithmetic copied): "rmsnorm" bf16(x rsqrt(mean(x^2) + eps)
  * (g + wadd)), the sum of squares in rmsnorm_kernel's kR4dSumLanes partition and wave order; "silu_mul" bf16(silu(x[:,
  * :K]) x[:, K:]); "mul" bf16(x x2). x is bf16 for every pre but "none".
  *
