@@ -1,10 +1,10 @@
 // exl3r4d_common.hip.h -- the device code every kernel of this library shares: types, the trellis decode in
 // registers, the 128-point rotations, WTAB addressing and run finding, the input rotation of one prep task, the LDS
-// split-K reduction and the per-16-row-block epilogue. Included by exl3r4d.hip (the decode band) and by the prefill
-// band's kernel file (P5). Device code only; nothing here launches. Owner: P4 (exl3r4d.hip's owner) -- a change here
-// moves every kernel's bits, so it is re-verified with tests/gpu's device suite and asked for in notes/p4.md.
+// split-K reduction and the per-16-row-block epilogue. Included by the kernel files (exl3i_nt.hip.h, exl3i_a8_prep.hip,
+// exl3i_rate.hip.h, ...). Device code only; nothing here launches. A change here moves every kernel's bits, so the
+// device suite (tests/exl3i_gpu_test.hip) re-verifies it.
 //
-// Provenance of every function: exl3r4d.hip's header (Dylan's exl3_moe_wmma.hip, tcclaviger's libr4d skeleton).
+// Provenance: the wmma form of the MoE library's decode, and the libr4d skeleton (Dylan, tcclaviger).
 // Everything is `static __device__ __forceinline__`: each kernel file gets its own copy, so one translation unit's
 // code object is the same whether or not the other includes this.
 #ifndef EXL3R4D_COMMON_HIP_H
@@ -16,32 +16,11 @@
 #include "rad_types.h"
 #include "exl3r4d_dev.h"
 
-// THE CLASS COUNT THIS TRANSLATION UNIT IS BUILT FOR (interface v6). 2: the parity ops' kernels, this source as it
-// always was. 4: the _mod4 ops' -- exl3r4d_mod4.hip and exl3r4d_prefill_mod4.hip compile the two kernel files again
-// with EXL3R4D_NCLS 4, and the names below make the same code take the four-class argument blocks (exl3r4d_dev.h,
-// Exl3r4dGemm4) and export its launches under their own names. Every place the code reads a class goes through
-// EXL3R4D_CLS_F / EXL3R4D_CLS_MAX, which at 2 are the field-by-field expressions the parity code always used.
-// One weight, two class records in the argument block (the dense op uses class 0), plain blockDim.
+// The class count this translation unit is built for: 2 (one weight, two class records in the argument block; the dense
+// op uses class 0). The four-class form, with its own kernel files, is not part of this tree.
 #define EXL3R4D_NCLS 2
 #define EXL3R4D_GD4 0
 #define EXL3R4D_BDIM blockDim.x
-
-#ifndef EXL3R4D_ABLATE_EPI     // 1: skip the output rotation (had16_lane + had_tiles), store raw sums
-#define EXL3R4D_ABLATE_EPI 0
-#endif
-#ifndef EXL3R4D_ABLATE_PREP    // 1: skip the input rotation (fused prep copies x into LDS unrotated)
-#define EXL3R4D_ABLATE_PREP 0
-#endif
-#ifndef EXL3R4D_ABLATE_DECODE  // 1: skip the trellis decode (the raw words are the fragment)
-#define EXL3R4D_ABLATE_DECODE 0
-#endif
-// DIAGNOSTIC, never shipped (KL decomposition, 2026-10-16): 1 rounds every expert GEMM input -- each rotated
-// 128-feature block of x (gate, up) and of h (down) -- through the baseline's E4M3 quantiser (libr4d
-// r4d_quant_act_fp8.hip: scale amax/448, 1 for a zero block, clamp +-448, v_cvt_pk_fp8_f32) and back, so the KL
-// mode measures what fp8 expert activations would cost EXL3. See diag_fp8act.
-#ifndef EXL3R4D_DIAG_FP8ACT
-#define EXL3R4D_DIAG_FP8ACT 0
-#endif
 
 #define WAVE32 32
 #define EXL3_BLOCK 16
@@ -53,12 +32,10 @@ typedef float v4f __attribute__((ext_vector_type(4)));
 typedef unsigned v4u __attribute__((ext_vector_type(4)));
 typedef unsigned v2u __attribute__((ext_vector_type(2)));
 
-// P10-K1 (EXL3R4D_STH_XR / _H / _Y): the gfx12 temporal hint of the routed ops' ROW stores, per buffer -- XR the prep's
-// rotated rows (dead after the GEMM), H gate_up's h (read by down), Y down's y (read by the gather) -- as the th field's
-// code (llvm-mc, gfx1201: 0 RT (plain), 1 NT, 2 HT, 3 WB, 4 NT_RT, 5 RT_NT, 6 NT_HT, 7 NT_WB). Same bytes stored, only
-// the cache policy: bit-identical by construction. EXL3R4D_STH sets all three (the arms). These are the decode band's;
-// exl3r4d_prefill.hip sets its own from EXL3R4D_PF_STH_* before including this header. WHY (P9-L10, P10-K1): the op
-// after ours ran +3..9 us slower than after libr4d's; the lab notes in exl3r4d_prefill.hip have the readings.
+// Cache-policy hints (EXL3R4D_STH_XR / _H / _Y) of the routed ops' row stores, per buffer: XR the prep's rotated rows
+// (dead after the GEMM), H gate_up's h (read by down), Y down's y (read by the gather). Each is the th field's code
+// (llvm-mc, gfx1201: 0 RT (plain), 1 NT, 2 HT, 3 WB, 4 NT_RT, 5 RT_NT, 6 NT_HT, 7 NT_WB). Same bytes stored; only the
+// cache policy changes. EXL3R4D_STH sets all three.
 #ifndef EXL3R4D_STH
 #define EXL3R4D_STH 0
 #endif
@@ -99,32 +76,24 @@ static __device__ __forceinline__ void st_row(void* dst, V v) {
   st_th<BUF == kStXr ? EXL3R4D_STH_XR : BUF == kStH ? EXL3R4D_STH_H : EXL3R4D_STH_Y>(dst, v);
 }
 
-// Global-qualified so loads stay global_load (a flat load also bumps dscnt on gfx12; libr4d's note).
+// Global-qualified so loads stay global_load (a flat load also bumps dscnt on gfx12).
 typedef __attribute__((address_space(1))) const unsigned* gu32;
 typedef __attribute__((address_space(1))) const unsigned long long* gu64;
 typedef __attribute__((address_space(1))) const unsigned char* gu8;
 
 static __device__ __forceinline__ void lds_barrier() {
-  // libr4d's lds_barrier: order LDS only, so the barrier does not invalidate the vector cache.
+  // Order LDS only, so the barrier does not invalidate the vector cache.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-// lane ^ 16 for the epilogue's 16-point stage. __shfl_xor compiles to ds_bpermute_b32 (an LDS-crossbar round trip a
-// value, 16 a wave a tile pair); EXL3R4D_EPI_PLX 1 uses v_permlanex16_b32, one VALU op, as rotate128's x16_f does --
-// the same values moved, bit-identical.
-#ifndef EXL3R4D_EPI_PLX  // REFUTED (runs/plx): down 0.00..+0.37 us, gate_up -0.11 at tp2 M=1..16 -- not on the path
-#define EXL3R4D_EPI_PLX 0
-#endif
+// lane ^ 16 for the epilogue's 16-point stage (__shfl_xor: ds_bpermute_b32, an LDS-crossbar round trip per value).
 static __device__ __forceinline__ float swap16(float x) {
-  if constexpr (EXL3R4D_EPI_PLX)
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, x), __builtin_bit_cast(int, x),
-                                                                  0x76543210, (int)0xFEDCBA98, false, false));
   return __shfl_xor(x, 16, 32);
 }
 
-static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even (libr4d)
+static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even
   const unsigned u = __builtin_bit_cast(unsigned, f);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
@@ -145,35 +114,15 @@ static __device__ __forceinline__ void fwht_lane_stage(float (&v)[4], float sgn)
   for (int q = 0; q < 4; q++) v[q] = fmaf(v[q], sgn, dpp_f<CTRL>(v[q]));
 }
 
-// EXL3R4D_DIAG_FP8ACT: one rotated 128-feature block (the wave's, four values a lane, final scale applied) through
-// the baseline's E4M3 activation quantiser and back to f32. The absmax uses the transform's own lane exchanges, so
-// it needs exactly the full wave rotate128_math already needs.
-static __device__ __forceinline__ void diag_fp8act(float (&v)[4]) {
-  float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-  m = fmaxf(m, dpp_f<0x161>(m));
-  m = fmaxf(m, dpp_f<0x162>(m));
-  m = fmaxf(m, dpp_f<0x164>(m));
-  m = fmaxf(m, dpp_f<0x168>(m));
-  m = fmaxf(m, x16_f(m));
-  const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f, inv = 1.0f / sc;
-#pragma unroll
-  for (int q = 0; q < 4; q += 2) {
-    const int pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[q] * inv, -448.0f), 448.0f),
-                                                   fminf(fmaxf(v[q + 1] * inv, -448.0f), 448.0f), 0, false);
-    v[q] = __builtin_amdgcn_cvt_f32_fp8(pk, 0) * sc;
-    v[q + 1] = __builtin_amdgcn_cvt_f32_fp8(pk, 1) * sc;
-  }
-}
-
 // One 128-feature block of one row's input rotation, by one wave: had128(fp16(x * suh)) * 1/sqrt(128) as fp16,
 // four consecutive features per lane (rounding points: x * suh rounded to fp16, the transform in fp32, the result
 // rounded to fp16 -- exl3_abi.h's f16(had(f16(x * suh)))). The stage order is exl3_had128's (h = 1, 2, .. 64) and
 // each stage is exact-sign a +- b. NOT bit-identical to the reference's prologue: the final x 1/sqrt(128) and fp32
-// rounding inside the transform differ in the last place on ~4e-5 of elements (1 f16 ulp, P5's measurement); every
-// device path (prep kernel, in-GEMM rotation, gate_up's h_rot epilogue) uses this same function, so the device's
-// h_rot pair is bit-identical to its h_rot = 0 pair. Feature bits 0, 1
-// in the lane, 2..5 through DPP row_xmask, 6 through v_permlanex16_b32. Verbatim from exl3_moe_wmma.hip:275-306.
-// rotate128 in two halves for a pipelined caller (the staged K loop, lever L11): the lane's loads, then the math on
+// rounding inside the transform differ in the last place on ~4e-5 of elements (1 f16 ulp); every device path (prep
+// kernel, in-GEMM rotation, gate_up's h_rot epilogue) uses this same function, so the device's h_rot pair is
+// bit-identical to its h_rot = 0 pair. Feature bits 0, 1 in the lane, 2..5 through DPP row_xmask, 6 through
+// v_permlanex16_b32.
+// rotate128 in two halves for a pipelined caller (the staged K loop): the lane's loads, then the math on
 // what they returned. rotate128 itself is the two back to back.
 static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16, int lane);
 static __device__ __forceinline__ v2u rotate128(const unsigned short* x_blk, bool x_f16, const _Float16* suh_blk,
@@ -192,11 +141,6 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
     const float xv = x_f16 ? (float)__builtin_bit_cast(_Float16, xb) : __builtin_bit_cast(float, (unsigned)xb << 16);
     v[q] = (float)(_Float16)(xv * (float)__builtin_bit_cast(_Float16, sb));
   }
-#if EXL3R4D_ABLATE_PREP
-  { union { _Float16 h[4]; v2u u; } o;
-    for (int q = 0; q < 4; q++) o.h[q] = (_Float16)v[q];
-    return o.u; }
-#endif
   { const float a = v[0], b = v[1], c = v[2], d = v[3];
     v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
     const float e0 = v[0], e1 = v[1];
@@ -212,20 +156,12 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
   }
   constexpr float RS = 0.08838834764831845f;
   union { _Float16 h[4]; v2u u; } o;
-#if EXL3R4D_DIAG_FP8ACT
-#pragma unroll
-  for (int q = 0; q < 4; q++) v[q] *= RS;
-  diag_fp8act(v);
-#pragma unroll
-  for (int q = 0; q < 4; q++) o.h[q] = (_Float16)v[q];
-  return o.u;
-#endif
 #pragma unroll
   for (int q = 0; q < 4; q++) o.h[q] = (_Float16)(v[q] * RS);
   return o.u;
 }
 
-// ----------------------------------------------------------------------------- trellis decode (verbatim)
+// ----------------------------------------------------------------------------- trellis decode
 
 #ifndef EXL3_MUL24
 #define EXL3_MUL24 0  // 1: the state hash as two v_mul_u32_u24 + v_lshl_add_u32 instead of one v_mul_lo_u32 (lever L7)
@@ -284,28 +220,27 @@ struct Plan {
   }
 };
 
-#ifndef EXL3R4D_KX_PAIR  // R23: K != 4 states hashed in packed pairs too (1) or one v_mul_lo_u32 each (0)
+#ifndef EXL3R4D_KX_PAIR  // K != 4 states hashed in packed pairs (1) or one v_mul_lo_u32 each (0)
 #define EXL3R4D_KX_PAIR 1
 #endif
 #ifndef EXL3_HASH
-#define EXL3_HASH 2  // 1: one v_mul_lo_u32 a state (the reference form); 2 (adopted, V1a): states extracted in packed pairs (v_perm_b32) and hashed two at a time (playbook V1a)
+#define EXL3_HASH 2  // 1: one v_mul_lo_u32 a state (the reference form); 2: states extracted in packed pairs (v_perm_b32), hashed two at a time
 #endif
 // EXL3_HASH 2: two 16-bit states packed in one dword (a | b << 16) -> their two 32-bit hashes, exactly
 // state * 0x83DCD12D mod 2^32 = state * 0xD12D + (lo16(state * 0x83DC) << 16): one v_pk_mul_lo_u16 for both high
 // parts, then one v_mad_u32_u16 each (op_sel picks the high state). Five full-rate ops for two states against two
 // quarter-rate v_mul_lo_u32 (8 cycles). Inline assembly: the combiner folds the plain-C form back into v_mul_lo_u32.
-// V1CD (second opinion, notes/decode-second-opinion.md): V1c -- the two high products come out of v_pk_mul_lo_u16
-// already in place: against 0x83DC0000 the low lane multiplies by 0, op_sel_hi:[0,1] puts lo16(a 0x83DC) in the high
-// half and the default lo16(b 0x83DC) -- no shift, no mask (the same integers for every input, every K). V1d (K = 4,
-// decode_run): the byte-aligned state pair straight from the two loaded words with one v_perm_b32 (s is 0 or 16 at
-// K = 4, so the selector is a lane constant) and lo >> 4 as one alignbit at s + 4.
-#ifndef EXL3R4D_V1CD  // ADOPTED (runs/v1cd): 312/312 suite outputs byte-identical; chain tp2 -1.13 / -2.10 / -2.56 us
-#define EXL3R4D_V1CD 1  // at M=1/2/4 (M=8 unchanged); gate_up K loop 405 -> 354 a 8 tiles, down 206 -> 182 a 4
+// EXL3R4D_V1CD 1 (the default): the two high products come out of v_pk_mul_lo_u16 already in place -- against 0x83DC0000
+// the low lane multiplies by 0, op_sel_hi:[0,1] puts lo16(a 0x83DC) in the high half and the default lo16(b 0x83DC) --
+// no shift, no mask (the same integers for every input, every K). At K = 4 (decode_run) the byte-aligned state pair comes
+// straight from the two loaded words with one v_perm_b32 (s is 0 or 16 at K = 4, so the selector is a lane constant) and
+// lo >> 4 as one alignbit at s + 4.
+#ifndef EXL3R4D_V1CD  // 1: the form above; 0: the one-product form. Same bits either way.
+#define EXL3R4D_V1CD 1
 #endif
-// The constants are literals in the asm text, never "s" operands: LLVM's GFX12 SGPR hazard pass (AMDGPUWaitSGPRHazards)
-// does not see an inline asm's VALU read of an SGPR, so the pair it reads goes untracked and later SALU writes to it get
-// no s_wait_alu depctr_sa_sdst(0) (radisa MISSING_ALU_WAIT: 1,130-1,404 sites in exl3i / exl3r4d per toolchain, 0 after,
-// #175 w137). Same bits (w137 asmlit: every form, 2^26 inputs, both toolchains; whole-model KLD rows byte-identical).
+// The constants are literals in the asm text, never "s" operands: LLVM's GFX12 SGPR hazard pass does not see an inline
+// asm's VALU read of an SGPR, so a later SALU write to that SGPR gets no s_wait_alu depctr_sa_sdst(0) (1,130-1,404 sites
+// per toolchain). Same bits for every form (2^26 inputs, both toolchains).
 static __device__ __forceinline__ void hash_pair(unsigned ab, unsigned& ha, unsigned& hb) {
 #if EXL3R4D_V1CD
   unsigned pa, pb;
@@ -359,7 +294,7 @@ static __device__ __forceinline__ void decode_run(const unsigned (&w)[NW], unsig
     st[i] = off + 16 <= 32 ? __builtin_amdgcn_ubfe(lo, off, 16) : __builtin_amdgcn_ubfe(mid, off - 16, 16);
   }
   if constexpr (EXL3_HASH == 2 && EXL3R4D_KX_PAIR) {
-    // R23, any K: V1a's packed hash on the extracted states -- (s3 | s1 << 16) and (s2 | s0 << 16), one
+    // Any K: the packed hash on the extracted states -- (s3 | s1 << 16) and (s2 | s0 << 16), one
     // v_lshl_or each, then hash_pair and the codebook exactly as the K = 4 form (bit-identical to codebook_pair).
     unsigned h0, h1, h2, h3;
     hash_pair(st[3] | st[1] << 16, h3, h1);
@@ -381,21 +316,8 @@ static __device__ __forceinline__ void decode_run(const unsigned (&w)[NW], unsig
 template <int BITS, int NW>
 static __device__ __forceinline__ v8h decode_frag(const unsigned (&w)[2][NW], const unsigned (&shift)[2]) {
   union { unsigned u[4]; v8h f; } x;
-#if EXL3R4D_ABLATE_DECODE
-  x.u[0] = w[0][0]; x.u[1] = w[1][0]; x.u[2] = w[0][NW - 1]; x.u[3] = w[1][NW - 1];
-  (void)shift;
-  return x.f;
-#endif
   decode_run<BITS, NW>(w[0], shift[0], x.u[0], x.u[2]);  // positions base + 0, 1 | base + 2, 3  -> e 0, 1 | 4, 5
   decode_run<BITS, NW>(w[1], shift[1], x.u[1], x.u[3]);  // positions base + 8, 9 | base + 10, 11 -> e 2, 3 | 6, 7
-  return x.f;
-}
-
-// libr4d's fragA (two 8-byte groups 16 bytes apart) from a uniform base plus a per-lane byte offset.
-static __device__ __forceinline__ v8h frag_a8(gu8 base, unsigned off) {
-  union { unsigned long long w[2]; v8h f; } x;
-  x.w[0] = *(gu64)(base + off);
-  x.w[1] = *(gu64)(base + off + 16);
   return x.f;
 }
 
@@ -410,7 +332,7 @@ static __device__ __forceinline__ v8f mma(v8h wf, v8h af, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wf, af, c);
 }
 
-// ----------------------------------------------------------------------------- epilogue helpers (verbatim)
+// ----------------------------------------------------------------------------- epilogue helpers
 
 static __device__ __forceinline__ void had8(float (&v)[8]) {  // unnormalized natural-order 8-point Hadamard
 #pragma unroll
@@ -495,7 +417,7 @@ static __device__ __forceinline__ Planes planes_of(const Exl3r4dGemm& p, int e) 
   return q;
 }
 
-// libr4d's LDS split-K: the partials of waves ksplit > 0 through LDS into the ksplit-0 waves, summed in wave order
+// LDS split-K: the partials of waves ksplit > 0 through LDS into the ksplit-0 waves, summed in wave order
 // (deterministic). Workgroup-wide (two barriers); every wave calls it. Needs (SK - 1) * NPW * 256 floats a column
 // group of LDS at `lds`.
 template <int NPW>
@@ -563,15 +485,15 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // then c ^ 2 (write its own 16 floats a lane, barrier, read the partner's; the half with the bit set takes partner
 // - mine). 48 adds and 2 x 32 floats of LDS a lane instead of 128 FMAs and 16 + 128; each wave stores its own tiles.
 // The sums are in the butterfly order (exllamav3's, the transcription's), not had_tiles' sequential one: bits move
-// inside the tolerance (a numerics decision). LDS: two [8][32][8] f32 exchange buffers, 16 KB (exl3r4d_gemm_lds).
-// Callers that do not ask (P5's prefill) keep had_tiles.
+// inside the tolerance (a numerics decision). LDS: two [8][32][8] f32 exchange buffers, 16 KB.
+// Callers that do not ask keep had_tiles.
 // EPIC (opt-in, `EPIC`; down, two output tiles a wave): the wave's tiles 2c and 2c + 1 differ only in tile bit 0, so
 // both come from ONE pass over the 8 staged tiles -- E = the even tiles' signed sum, O = the odd tiles', out(2c) =
 // E + O, out(2c + 1) = E - O: 16 LDS loads and 64 FMAs + 16 adds a lane instead of had_tiles twice (32 and 128).
 // The sum is paired (E, O) instead of sequential over all 8: bits move inside the tolerance (a numerics decision).
 // yr16 (exl3i, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (exl3i_encoding.h); svh stays
-// indexed by s. 0 (every exl3r4d caller): n0.
+// indexed by s. 0: n0.
 template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false>
 static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
@@ -645,9 +567,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
       float v[8];
 #pragma unroll
       for (int e = 0; e < 8; e++) v[e] = acc[j][e];
-#if !EXL3R4D_ABLATE_EPI
       had16_lane(v, sgn_h);
-#endif
       lds_put(xs + (col_local * NPW + j) * 256 + lane * 8, v);
     }
   }
@@ -660,12 +580,8 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
       const int n0 = cb * 128 + 16 * t + 8 * h;
       if constexpr (MATS == 2) {  // EPI 1: h = f16(silu(gate) * up), gate rows [0, width), up rows [width, 2 width)
         float g[8], u[8], sg[8], su[8];
-#if EXL3R4D_ABLATE_EPI
-        for (int e = 0; e < 8; e++) { g[e] = xs[t * 256 + lane * 8 + e]; u[e] = xs[(8 + t) * 256 + lane * 8 + e]; }
-#else
         had_tiles(xs, t, lane, g);
         had_tiles(xs + 8 * 256, t, lane, u);
-#endif
         if constexpr (PRE) {
 #pragma unroll
           for (int e = 0; e < 8; e++) { sg[e] = (float)svp[o][0][e]; su[e] = (float)svp[o][1][e]; }
@@ -685,9 +601,6 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out.u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
         float r[8], sv[8];
-#if EXL3R4D_ABLATE_EPI
-        for (int e = 0; e < 8; e++) r[e] = xs[t * 256 + lane * 8 + e];
-#else
         if constexpr (EPIC && OPW % 2 == 0) {  // each pair of the wave's tiles from one pass (even o computes, odd o reuses)
           if (o % 2 == 0) {
 #pragma unroll
@@ -710,7 +623,6 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
         } else {
           had_tiles(xs, t, lane, r);
         }
-#endif
         if constexpr (PRE) {
 #pragma unroll
           for (int e = 0; e < 8; e++) sv[e] = (float)svp[o][0][e];
