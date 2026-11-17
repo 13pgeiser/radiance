@@ -1,6 +1,7 @@
 /* gemma4_exl3_test.cpp -- the declared graph of the gemma4_exl3 architecture plugin, with the fakes of
  * tests/arch_fakes.h (no GPU, no model file): an EXL3-V3 container's trunk linears become exl3i_dense ops,
- * the residual junctions write the bf16 norm row they read, tensor parallelism above 1 is refused, and a step
+ * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its
+ * share (a KV head shared by some ranks is refused), and a step
  * issues them.
  */
 
@@ -73,11 +74,11 @@ RadModelMeta base_meta() {
 
 /* The trunk's container weights for layers [l0, l1): attn_q / attn_k / attn_v (none on a global layer) / attn_o,
  * the stacked ffn_gate_up and ffn_down, each at the rate m (16 K, exl3i_encoding.h) and codebook mad. */
-void fill_container(int l0, int l1, int m) {
+void fill_container(int l0, int l1, int m, int64_t kv_g = kKvG) {
     g_v3.clear();
     for (int l = l0; l < l1; ++l) {
         const bool global = (l + 1) % 6 == 0;
-        const int64_t qd = kHeads * (global ? kHdG : kHdS), kvd = (global ? kKvG * kHdG : kKvS * kHdS);
+        const int64_t qd = kHeads * (global ? kHdG : kHdS), kvd = (global ? kv_g * kHdG : kKvS * kHdS);
         auto add = [&](const char* n, int stacked, int64_t rows, int64_t cols) {
             g_v3.push_back({ "blk." + std::to_string(l) + "." + n + ".weight", m, EXL3I_CB_MAD, stacked, rows, cols });
         };
@@ -148,16 +149,73 @@ void test_container_declares_exl3i_ops() {
     printf("  -> OK (70 exl3i_dense ops, record planes of the 70 container weights)\n");
 }
 
-void test_tp_above_one_is_refused() {
-    printf("[TEST] tensor parallelism above 1 over exl3i weights is refused...\n");
+/* Tensor parallelism 2 and 4 over an EXL3-V3 container: every trunk linear is still one exl3i_dense op a rank,
+ * declared at this rank's extents (exl3_dense_op.h: the loader cuts each plane). q, k, v and the stacked ffn_gate_up
+ * split their rows, attn_o and ffn_down their columns. A row split cuts the record by 16-row groups and svh with it
+ * (gate_up's record and svh with their two parts) and reads suh whole; a column split cuts the record's K and suh and
+ * reads svh whole. */
+void test_tp_two_and_four_declare_each_rank_s_share() {
+    printf("[TEST] at tensor parallelism 2 and 4 each rank declares its share of every exl3i weight...\n");
     fill_container(0, 12, 40);
     for (int world : { 2, 4 }) {
-        RadBuilder b;
-        RadModelMeta meta = base_meta();
-        RadBuildCtx ctx = build_ctx(0, world);
-        assert(gemma4_exl3::declare(&b, &meta, &ctx) != RAD_OK);
+        for (int rank : { 0, world - 1 }) {
+            RadBuilder b;
+            RadModelMeta meta = base_meta();
+            RadBuildCtx ctx = build_ctx(rank, world);
+            assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(count_op(b, "exl3i_dense") == 70);
+            int n_row = 0, n_col = 0;
+            for (const auto& op : b.ops) {
+                if (op.op != "exl3i_dense") continue;
+                const auto& rec = b.weights[op.w[0] - 1];
+                const V3Weight* w = nullptr;
+                for (const auto& v : g_v3) if (rec.name == v.name + ".record") w = &v;
+                assert(w);
+                long long N = 0, K = 0;
+                for (const auto& p : op.p) {
+                    if (p.key == "N") N = p.ival;
+                    if (p.key == "K") K = p.ival;
+                }
+                const bool by_cols = rec.d.shard == RAD_SHARD_COL;
+                assert(by_cols || rec.d.shard == RAD_SHARD_ROW);
+                const bool o_or_down = w->name.find(".attn_o.") != std::string::npos ||
+                                       w->name.find(".ffn_down.") != std::string::npos;
+                assert(by_cols == o_or_down);
+                assert(by_cols ? (N == w->rows && K * world == w->cols) : (N * world == w->rows && K == w->cols));
+                assert(rec.d.shape[0] == N / 16 && rec.d.shape[1] == exl3i_row_words(K, w->m));
+                assert(rec.d.n_row_parts == (w->stacked ? 2 : 0));
+                if (w->stacked) assert(rec.d.row_parts[0] == kFf / world / 16);
+                const auto& suh = b.weights[op.w[1] - 1];
+                const auto& svh = b.weights[op.w[2] - 1];
+                assert(svh.d.shard == (by_cols ? RAD_SHARD_NONE : RAD_SHARD_ROW));
+                assert(suh.d.shard == (by_cols ? RAD_SHARD_COL : RAD_SHARD_NONE));
+                if (w->stacked) assert(svh.d.n_row_parts == 2 && svh.d.row_parts[0] == kFf / world);
+                if (by_cols) ++n_col; else ++n_row;
+            }
+            /* 12 layers: o and down by columns (24); q, k, v (no v on the 2 global layers) and gate_up by rows (46) */
+            assert(n_col == 24 && n_row == 46);
+        }
     }
-    printf("  -> OK\n");
+    printf("  -> OK (TP2 and TP4, first and last rank: 70 exl3i_dense ops, 46 row shares, 24 column shares)\n");
+}
+
+/* A KV head shared by some ranks but not all (two global KV heads at four ranks) gives a rank rows that are neither
+ * the whole k weight nor an even share of it, which an exl3i record cannot be cut to: refused at declare. The same
+ * container at two ranks (one head a rank, an even share) declares. */
+void test_a_kv_head_shared_by_some_ranks_is_refused() {
+    printf("[TEST] a KV head shared by some ranks over exl3i weights is refused, an even share is not...\n");
+    fill_container(0, 12, 40, 2);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    vals[2] = "2";   /* num_global_key_value_heads */
+    for (int world : { 2, 4 }) {
+        RadBuilder b;
+        RadModelMeta meta = make_meta(keys, vals);
+        RadBuildCtx ctx = build_ctx(0, world);
+        const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
+        assert(world == 2 ? rc == RAD_OK : rc != RAD_OK);
+    }
+    printf("  -> OK (two ranks declare, four refused)\n");
 }
 
 void test_act_modes_reach_the_op() {
@@ -247,7 +305,8 @@ void test_mixed_container() {
 
 int main() {
     test_container_declares_exl3i_ops();
-    test_tp_above_one_is_refused();
+    test_tp_two_and_four_declare_each_rank_s_share();
+    test_a_kv_head_shared_by_some_ranks_is_refused();
     test_act_modes_reach_the_op();
     test_step_issues_the_exl3_ops();
     test_mixed_container();

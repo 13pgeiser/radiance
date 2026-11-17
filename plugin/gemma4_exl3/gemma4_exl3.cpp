@@ -1,6 +1,8 @@
 /* gemma4_exl3.cpp -- gemma4_bf16.cpp with EXL3-V3 trellis trunk linears (see "EXL3" in G4Linear).
  * The rest is stock: the diff against arch/gemma4_bf16/gemma4_bf16.cpp is the G4Linear branch, the
- * activation scope in declare and the registration.
+ * activation scope in declare and the registration. At tensor parallelism above 1 an EXL3-V3 linear is this rank's
+ * even share, declared at the rank's extents (exl3_dense_op.h: the loader cuts the record and its scales); rows that
+ * are not an even share (a KV head replicated on some ranks but not all) are refused.
  *
  * Original header, unchanged:
  *
@@ -169,7 +171,7 @@ struct G4Linear {
     /* true: an EXL3-V3 trellis weight (exl3i, exl3_dense_op.h). One dense EXL3 op reads the bf16
      * input row and applies the weight's activation mode (the container's, per weight) itself, so
      * there is no int8 pair: pair() stays false, and a junction into this linear writes the bf16
-     * norm row `in` (G4Junction). Whole weights only (tensor parallelism 1). */
+     * norm row `in` (G4Junction). Above one rank an exl3i weight is this rank's share. */
     bool       exl3 = false;
     qwen35_exl3::Exl3DenseWeight xw{};
 
@@ -236,12 +238,11 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
     for (int64_t p : row_parts) if (np < RAD_MAX_ROW_PARTS) parts[np++] = p;
 
     if (known && rad_enc_is(&enc, EXL3I_SCHEME)) {
-        if (g.world > 1) {
-            fprintf(stderr, "radiance: '%s' is an EXL3 weight, and EXL3 weights serve whole (tensor "
-                            "parallelism 1); this serve runs %d ranks\n", wn, g.world);
-            return RAD_E_UNSUPPORTED;
-        }
-        RAD_ARCH_TRY(qwen35_exl3::decl_exl3_weight(b, wn, N, K, shard, grp, np, np ? parts : nullptr, &xw));
+        /* N or K is this rank's share at tensor parallelism above 1: the helper declares the share at
+         * the rank's extents (the loader cuts the record and its scales) and refuses rows that are
+         * not an even share */
+        RAD_ARCH_TRY(qwen35_exl3::decl_exl3_weight(b, wn, N, K, shard, grp, np, np ? parts : nullptr, &xw,
+                                                   g.world));
         op = qwen35_exl3::decl_exl3_proj(b, g.max_tok, N, K, g.dtype, xw, a, y);
         exl3 = true;
         return op ? RAD_OK : RAD_E_INVAL;
@@ -3411,7 +3412,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PLUGIN(gemma4_exl3, "gemma4", "exl3", "0.1.0",
-                "Gemma 4 dense with EXL3-V3 trunk linears (tensor parallelism 1): sliding-window and "
+                "Gemma 4 dense with EXL3-V3 trunk linears: sliding-window and "
                 "proportional-RoPE global attention over a plain RMSNorm stream with GELU feed-forward, "
                 "per-layer scalar scaling and soft-capped logits; the rest as gemma4_bf16")
 RAD_ARCH_CHAT_FORMAT(gemma4_exl3)
