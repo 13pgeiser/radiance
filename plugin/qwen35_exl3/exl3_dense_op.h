@@ -75,7 +75,7 @@ inline int exl3_act_of(const char* name, char* out) {
 }
 
 /* A shared-input group (attention q / k / v, GDN qkv / z; gate_up is one weight) runs one activation mode (design v3.md
- * §1b.4, #46-03): the mix writes one mode for the group, and a container whose metadata gives its members different
+ * §1b.4): the mix writes one mode for the group, and a container whose metadata gives its members different
  * modes is refused here, by name, instead of serving a mode mix no search priced. */
 inline int exl3_act_same(const char* group, int layer, std::initializer_list<const Exl3DenseWeight*> ws) {
     const Exl3DenseWeight* first = nullptr;
