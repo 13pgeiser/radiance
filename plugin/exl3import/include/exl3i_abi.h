@@ -6,7 +6,7 @@
  * m / 16 in the codebook `codebook`), rotated back and scaled by svh; bf16 / f16 / f32 out. A separate op, not new
  * dtypes of exl3_dense: the older rows keep their schema.
  *
- * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" | "mul1i8" |
+ * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" |
  * "mad"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
  * weight's planes sit in the aq operand's rows). Operands: a, record, suh, svh, suh1 (optional), y, aq (optional,
  * version 3). Version 3: the producer-quantised activation.
@@ -145,7 +145,7 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
     };
     static const RadOpSchema s[2] = {
         { EXL3I_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, EXL3I_N_OPD,
-          "EXL3-V3 dense linears (exl3i weights: any rate in 1/8 steps, mul1 / mul1i8 / mad): per row, a[m] scaled by suh "
+          "EXL3-V3 dense linears (exl3i weights: any rate in 1/8 steps, mul1 / mad): per row, a[m] scaled by suh "
           "(suh.1 for the second half when present) and rotated, times W_hat, rotated back and scaled by svh -- "
           "exl3_dense's arithmetic; with aq (version 3) the A8 path reads the producer-quantised planes. "
           "include/exl3i_abi.h." },

@@ -11,12 +11,12 @@ Containers of the older `exl3` export (codebooks mul1 / mcg / 3inst) have no imp
 
 ## `rad_quant_at(0)`: `exl3i` (EXL3-V3)
 
-Recipe form: `blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mul1i8 [rate=2.5]`.
+Recipe form: `blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mad [rate=2.5]`.
 
 | option     | meaning |
 |------------|---------|
 | `src`      | the level directory: ourq's output (or any exllamav3 layout): `config.json`, `model.safetensors.index.json` and the safetensors shards. Required. |
-| `codebook` | `mul1i8` (the int8-rounded mul1 grid: the trellis embedding and the served linears) or `mad` (IQR's computed code on the same int8 grid). Required: the trellis does not say which. |
+| `codebook` | `mul1i8` (the int8-rounded mul1 grid: the trellis embedding; the dense op does not serve it) or `mad` (IQR's computed code on the same int8 grid). Required: the trellis does not say which. |
 | `rate`     | K as text (`2.25`, `0.5`, `4`). Absent, K is the trellis' own. Given, every imported trellis must be at this rate. |
 | `rows`     | `natural` (default) or `r16`: the rows were quantized in R16 order (the head; `ourq --head-perm`), and stay so. |
 
@@ -43,7 +43,7 @@ The `qwen35_exl3` architecture's (this tree) container names, mapped to the chec
 
 `blk.<L>.ssm_in.weight` is REFUSED by name: this model's fused q\|k\|v\|a\|b is 10416 rows, not in 128s, so the
 architecture serves `ssm_qkv` (exl3) beside plain bf16 `ssm_a` / `ssm_b`. A layer may hold its a / b as one trellis
-instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mul1i8 rate=4`): rows a, b, then a's first rows
+instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
 again up to 128. The MoE forms (`ffn_*_exps`) are kept for the `qwen4exp` architecture. A name that maps to
 nothing declines with `RAD_E_UNSUPPORTED` and the next recipe rule decides it.
 
