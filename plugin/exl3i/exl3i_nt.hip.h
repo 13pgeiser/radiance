@@ -2,7 +2,7 @@
 // byte for byte where the rate allows) with the trellis decode a template parameter R, a rate policy
 // (exl3i_rate.hip.h): exl3r4d's own Plan / decode_frag at integer K, the run-time plan at fractional and sub-1 rates,
 // the int8-rounded codebook (mul1i8) on either. Everything else -- the GSCR rotation, MT / ALDS prefill form, T2's
-// two-pass prefill, the epilogue -- is exl3r4d's, unchanged. Included by exl3i_nt_cb0.hip / exl3i_nt_cb1.hip, which
+// two-pass prefill, the epilogue -- is exl3r4d's, unchanged. Included by exl3i_nt_cb1.hip / exl3i_nt_cb3.hip, which
 // set EXL3I_CB_T (the codebook) and export that codebook's launch.
 //
 // Kernel names carry exl3i_ (two plugins in one process must not export the same kernel symbols).
