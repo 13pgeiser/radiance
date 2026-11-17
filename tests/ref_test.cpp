@@ -20,6 +20,9 @@
 #include "rad_runtime.h"   /* RAD_VGEOM_* */
 #include "rad_planes.h"
 #include "rad_umt5_attention.h"
+#include "../libquant/lq_ggml_dequant.h"
+#include "../libquant/lq_ggml_planes.h"
+#include "../libquant/lq_ggml_port.h"
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cstddef>
 #include <cstdlib>
 #include <dlfcn.h>
 
@@ -153,6 +157,7 @@ struct T {
         for (size_t i = 0; i < v.size(); ++i) st_int(t.dtype, t.data, (int64_t)i, v[i]);
         return *this;
     }
+    void     set(int64_t i, float v) { st_dt(t.dtype, t.data, i, v); }
     float    at(int64_t i) const  { return ld_dt(t.dtype, t.data, i); }
     int64_t  iat(int64_t i) const { return ld_int(t.dtype, t.data, i); }
 };
@@ -537,6 +542,212 @@ TEST(ssd_anchor_replays_only_the_accepted_prefix_of_the_previous_window) {
         CHECK_EQ(run("ssd_update", a), RAD_E_SHAPE);
         CHECK(anchor.mem == saved);
     }
+}
+
+/* gemm_nt_ggml over native blocks of every type it reads: each weight row dequantised as
+ * llama.cpp's dequantize_row_<type> does, dotted in f32 in index order, so the product equals a
+ * dot over those dequantised values bit for bit -- and the logical f32 form of the same weight
+ * gives the same bits. Random blocks, each f16 super-scale set finite. */
+TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
+    struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
+    const Ty types[] = {
+        { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
+        { "q5_K",    13, { offsetof(lq::ggml::block_q5_K, d), offsetof(lq::ggml::block_q5_K, dmin) } },
+        { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
+        { "iq4_nl",  20, { offsetof(lq::ggml::block_iq4_nl, d) } },
+        { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
+        { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
+    };
+    uint64_t seed = 0x2545F4914F6CDD1Dull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    for (const Ty& ty : types) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty.type);
+        REQUIRE(k != nullptr);
+        const int64_t M = 3, N = 4, K = 2 * k->block, nb = K / k->block;
+        const int64_t rb = nb * (int64_t)k->block_bytes;
+        std::vector<uint8_t> blocks((size_t)(N * rb));
+        for (uint8_t& b : blocks) b = (uint8_t)rnd();
+        for (int64_t i = 0; i < N * nb; ++i)
+            for (size_t off : ty.f16_at) {
+                const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+                std::memcpy(blocks.data() + i * (int64_t)k->block_bytes + off, &h, 2);
+            }
+        T w(RAD_U8, {N, rb}); w.raw(blocks);
+        T wl(RAD_F32, {N, K});
+        std::vector<float> deq((size_t)(N * K));
+        for (int64_t n = 0; n < N; ++n) lq::ggml::dequant_of(ty.type)(blocks.data() + n * rb, deq.data() + n * K, K);
+        for (int64_t i = 0; i < N * K; ++i) wl.set(i, deq[(size_t)i]);
+        T x(RAD_F32, {M, K});
+        for (int64_t i = 0; i < M * K; ++i) x.set(i, std::sin(0.37f * (float)i + 0.1f));
+        T y(RAD_F32, {M, N}), yl(RAD_F32, {M, N});
+        A a; a.t(x).t(w).t(y).i("M", M).i("N", N).i("K", K).s("type", ty.name).s("dtype", "f32");
+        REQUIRE_EQ(run("gemm_nt_ggml", a), RAD_OK);
+        A b; b.t(x).t(wl).t(yl).i("M", M).i("N", N).i("K", K).s("type", ty.name).s("dtype", "f32");
+        REQUIRE_EQ(run("gemm_nt_ggml", b), RAD_OK);
+        /* the engine's form: the relayouted bytes at the declared shape [N, K] (core/runtime/ctx.cpp) */
+        T we(RAD_U8, {N, rb}); we.raw(blocks);              /* the stored bytes ... */
+        we.t.shape[1] = K;                                   /* ... at the declared shape */
+        we.t.stride[0] = K;
+        T ye(RAD_F32, {M, N});
+        A e; e.t(x).t(we).t(ye).i("M", M).i("N", N).i("K", K).s("type", ty.name).s("dtype", "f32");
+        REQUIRE_EQ(run("gemm_nt_ggml", e), RAD_OK);
+        for (int64_t i = 0; i < M * N; ++i) CHECK_EQ(ye.at(i), y.at(i));
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int64_t i = 0; i < K; ++i) acc += x.at(m * K + i) * deq[(size_t)(n * K + i)];
+                CHECK_EQ(y.at(m * N + n), acc);
+                CHECK_EQ(yl.at(m * N + n), acc);
+            }
+        /* a K that is not whole blocks is refused */
+        A c; c.t(x).t(w).t(y).i("M", M).i("N", N).i("K", K - 1).s("type", ty.name).s("dtype", "f32");
+        CHECK(run("gemm_nt_ggml", c) < 0);
+    }
+}
+
+/* moe_gemm_ggml over native blocks of every type it reads: real routing from moe_scatter (one slot
+ * then dropped), both activation orders, and the float logical form. Each live row must equal the
+ * f32 index-order dot of its activation row with its expert's dequantised weight row, bit for bit;
+ * a dropped row is zeros. */
+TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
+    struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
+    const Ty types[] = {
+        { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
+        { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
+        { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
+        { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
+    };
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    const int64_t M = 3, TK = 2, NE = 3, NR = M * TK;
+    /* token 0 -> experts 2, 0; token 1 -> 0, 1; token 2 -> 2, 1 */
+    T ids(RAD_I32, {M, TK}); ids.n({2, 0, 0, 1, 2, 1});
+    T sorted(RAD_I32, {NR}), off(RAD_I32, {NE + 1}), cnt(RAD_I32, {NE});
+    A sc; sc.t(ids).t(sorted).t(off).t(cnt).i("M", M).i("n_expert", NE).i("top_k", TK);
+    REQUIRE_EQ(run("moe_scatter", sc), RAD_OK);
+    const int64_t dropped = 3;                       /* a sorted position whose slot is dropped */
+    st_int(sorted.t.dtype, sorted.t.data, dropped, -1);
+    for (const Ty& ty : types) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty.type);
+        REQUIRE(k != nullptr);
+        const int64_t N = 4, K = 2 * k->block, nb = K / k->block;
+        const int64_t rb = nb * (int64_t)k->block_bytes;
+        std::vector<uint8_t> blocks((size_t)(NE * N * rb));
+        for (uint8_t& b : blocks) b = (uint8_t)rnd();
+        for (int64_t i = 0; i < NE * N * nb; ++i)
+            for (size_t o : ty.f16_at) {
+                const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+                std::memcpy(blocks.data() + i * (int64_t)k->block_bytes + o, &h, 2);
+            }
+        T w(RAD_U8, {NE, N, rb}); w.raw(blocks);
+        std::vector<float> deq((size_t)(NE * N * K));
+        for (int64_t r = 0; r < NE * N; ++r)
+            lq::ggml::dequant_of(ty.type)(blocks.data() + r * rb, deq.data() + r * K, K);
+        T wl(RAD_F32, {NE, N, K});
+        for (int64_t i = 0; i < NE * N * K; ++i) wl.set(i, deq[(size_t)i]);
+        for (const char* order : { "token", "sorted" }) {
+            const bool srt = !std::strcmp(order, "sorted");
+            const int64_t AR = srt ? NR : M;
+            T x(RAD_F32, {AR, K});
+            for (int64_t i = 0; i < AR * K; ++i) x.set(i, std::sin(0.29f * (float)i + 0.3f));
+            T y(RAD_F32, {NR, N}), yl(RAD_F32, {NR, N});
+            for (int64_t i = 0; i < NR * N; ++i) { y.set(i, 7.0f); yl.set(i, 7.0f); }  /* stale bytes */
+            A a; a.t(x).t(w).t(sorted).t(off).t(y).i("M", M).i("N", N).i("K", K).i("n_expert", NE)
+                 .i("top_k", TK).s("a_order", order).s("type", ty.name).s("dtype", "f32");
+            REQUIRE_EQ(run("moe_gemm_ggml", a), RAD_OK);
+            A b; b.t(x).t(wl).t(sorted).t(off).t(yl).i("M", M).i("N", N).i("K", K).i("n_expert", NE)
+                 .i("top_k", TK).s("a_order", order).s("type", ty.name).s("dtype", "f32");
+            REQUIRE_EQ(run("moe_gemm_ggml", b), RAD_OK);
+            /* the engine's form: a WEIGHT TABLE (leading stride 0, one pointer an expert) whose
+             * entries are relayouted bytes at the declared shape [N, K] */
+            std::vector<void*> ptrs((size_t)NE);
+            for (int64_t e = 0; e < NE; ++e) ptrs[(size_t)e] = blocks.data() + e * N * rb;
+            T tab(RAD_U8, {NE, N, K});
+            tab.t.data = ptrs.data();
+            tab.t.stride[0] = 0;
+            T yt(RAD_F32, {NR, N});
+            A tb; tb.t(x).t(tab).t(sorted).t(off).t(yt).i("M", M).i("N", N).i("K", K).i("n_expert", NE)
+                  .i("top_k", TK).s("a_order", order).s("type", ty.name).s("dtype", "f32");
+            REQUIRE_EQ(run("moe_gemm_ggml", tb), RAD_OK);
+            for (int64_t i = 0; i < NR * N; ++i) CHECK_EQ(yt.at(i), y.at(i));
+            for (int64_t i = 0; i < NR; ++i) {
+                const int64_t flat = sorted.iat(i);
+                int64_t e = 0;
+                while (e + 1 < NE && off.iat(e + 1) <= i) ++e;
+                const int64_t row = srt ? i : flat / TK;
+                for (int64_t n = 0; n < N; ++n) {
+                    float want = 0.0f;
+                    if (flat >= 0)
+                        for (int64_t c = 0; c < K; ++c) want += x.at(row * K + c) * deq[(size_t)((e * N + n) * K + c)];
+                    CHECK_EQ(y.at(i * N + n), want);
+                    CHECK_EQ(yl.at(i * N + n), want);
+                }
+            }
+        }
+        /* a K that is not whole blocks, or a table narrower than N, is refused */
+        T x(RAD_F32, {M, K}), y(RAD_F32, {NR, N});
+        A c; c.t(x).t(w).t(sorted).t(off).t(y).i("M", M).i("N", N).i("K", K - 1).i("n_expert", NE)
+             .i("top_k", TK).s("a_order", "token").s("type", ty.name).s("dtype", "f32");
+        CHECK(run("moe_gemm_ggml", c) < 0);
+        T y5(RAD_F32, {NR, N + 1});
+        A d; d.t(x).t(w).t(sorted).t(off).t(y5).i("M", M).i("N", N + 1).i("K", K).i("n_expert", NE)
+             .i("top_k", TK).s("a_order", "token").s("type", ty.name).s("dtype", "f32");
+        CHECK(run("moe_gemm_ggml", d) < 0);
+    }
+}
+
+/* The vocabulary ops over native blocks, in the engine's form (relayouted bytes at the declared
+ * shape): logits_gemm_ggml equals gemm_nt_ggml over the same head bit for bit (f32 logits), and
+ * embed_lookup_ggml writes each id's dequantised row times `mult`, zeros for padding and for ids
+ * outside a vocab-parallel slice, and refuses an id past a whole vocabulary. */
+TEST(vocab_ggml_ops_read_native_blocks) {
+    const uint32_t type = 14;                                  /* q6_K */
+    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+    REQUIRE(k != nullptr);
+    uint64_t seed = 0x51AB7E5u;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    const int64_t V = 6, E = k->block, M = 4, rb = (int64_t)k->block_bytes;
+    std::vector<uint8_t> blocks((size_t)(V * rb));
+    for (uint8_t& b : blocks) b = (uint8_t)rnd();
+    for (int64_t r = 0; r < V; ++r) {
+        const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+        std::memcpy(blocks.data() + r * rb + offsetof(lq::ggml::block_q6_K, d), &h, 2);
+    }
+    std::vector<float> deq((size_t)(V * E));
+    for (int64_t r = 0; r < V; ++r) lq::ggml::dequant_of(type)(blocks.data() + r * rb, deq.data() + r * E, E);
+    T w(RAD_U8, {V, rb}); w.raw(blocks); w.t.shape[1] = E; w.t.stride[0] = E;
+    T x(RAD_F32, {M, E});
+    for (int64_t i = 0; i < M * E; ++i) x.set(i, std::cos(0.13f * (float)i));
+    T lg(RAD_F32, {M, V}), y(RAD_F32, {M, V});
+    A a; a.t(x).t(w).t(lg).i("M", M).i("n_vocab", V).i("n_embd", E).s("type", "q6_K").s("dtype", "f32");
+    REQUIRE_EQ(run("logits_gemm_ggml", a), RAD_OK);
+    A g; g.t(x).t(w).t(y).i("M", M).i("N", V).i("K", E).s("type", "q6_K").s("dtype", "f32");
+    REQUIRE_EQ(run("gemm_nt_ggml", g), RAD_OK);
+    for (int64_t i = 0; i < M * V; ++i) CHECK_EQ(lg.at(i), y.at(i));
+    /* the gather: ids 4, -1 (padding), 0, 5 on the whole vocabulary, mult 0.5 */
+    T tok(RAD_I32, {M}); tok.n({4, -1, 0, 5});
+    T e(RAD_F32, {M, E});
+    A b; b.t(tok).t(w).t(e).i("M", M).i("n_embd", E).i("n_vocab", V).s("type", "q6_K").s("dtype", "f32").d("mult", 0.5);
+    REQUIRE_EQ(run("embed_lookup_ggml", b), RAD_OK);
+    const int64_t ids[] = {4, -1, 0, 5};
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < E; ++i)
+            CHECK_EQ(e.at(m * E + i), ids[m] < 0 ? 0.0f : deq[(size_t)(ids[m] * E + i)] * 0.5f);
+    /* a slice [3, 6) of a larger vocabulary: id 4 is its row 1, ids 0 and -1 zeros */
+    T e2(RAD_F32, {M, E});
+    A c; c.t(tok).t(w).t(e2).i("M", M).i("n_embd", E).i("n_vocab", 3).i("vocab_offset", 3)
+           .s("type", "q6_K").s("dtype", "f32");
+    REQUIRE_EQ(run("embed_lookup_ggml", c, 0, 2), RAD_OK);
+    for (int64_t i = 0; i < E; ++i) {
+        CHECK_EQ(e2.at(0 * E + i), deq[(size_t)(1 * E + i)]);
+        CHECK_EQ(e2.at(1 * E + i), 0.0f);
+        CHECK_EQ(e2.at(2 * E + i), 0.0f);
+        CHECK_EQ(e2.at(3 * E + i), deq[(size_t)(2 * E + i)]);
+    }
+    /* an id past a whole vocabulary fails */
+    T bad(RAD_I32, {M}); bad.n({0, 1, 6, 2});
+    A d; d.t(bad).t(w).t(e).i("M", M).i("n_embd", E).i("n_vocab", V).s("type", "q6_K").s("dtype", "f32");
+    CHECK(run("embed_lookup_ggml", d) < 0);
 }
 
 /* Head h reads group h / (heads / groups): heads 0 and 1 share group 0, not heads 0 and 2. */
@@ -1381,6 +1592,8 @@ TEST(op_vocabulary) {
         "position_scale", "embed_attn", "ministral_rope", "pixtral_rope", "pixtral_merge",
         /* LiLiCorr's candidate correlator (Nemotron-3.5-Bolt's drafter). */
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
+        /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
+        "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -10630,6 +10843,7 @@ std::vector<Geo> geometries() {
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
+        G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),
         G("gemm_nt_q_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128)
@@ -10695,6 +10909,8 @@ std::vector<Geo> geometries() {
         G("moe_scatter", "M", 3, a.i("M", R).i("n_expert", 6).i("top_k", 2)),
         G("moe_gemm", "M", 3, a.i("M", R).i("N", 16).i("K", 32).i("n_expert", 4).i("top_k", 2)
                               .s("a_order", "token").s("dtype", "f32")),
+        G("moe_gemm_ggml", "M", 3, a.i("M", R).i("N", 16).i("K", 64).i("n_expert", 4).i("top_k", 2)
+                                   .s("a_order", "token").s("type", "q8_0").s("dtype", "f32")),
         G("moe_gemm_q", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 4).i("top_k", 2)
                                 .i("group", 128).s("a_order", "token").s("dtype", "fp8a8")),
         G("moe_gemm_q", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 4).i("top_k", 2)
@@ -10738,6 +10954,8 @@ std::vector<Geo> geometries() {
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
                                     .s("dtype", "fp8_e4m3")),
         G("logits_gemm", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 8).s("dtype", "f32")),
+        G("logits_gemm_ggml", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 64).s("type", "q8_0").s("dtype", "f32")),
+        G("embed_lookup_ggml", "M", 3, a.i("M", R).i("n_embd", 64).i("n_vocab", 20).s("type", "q8_0").s("dtype", "f32")),
         G("sample_penalties", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_dry", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_ngram_ban", "M", 2, a.i("M", R).i("n_vocab", 64)),

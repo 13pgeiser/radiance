@@ -1125,6 +1125,9 @@ int r4d_rad_timestep_embed_f64(const RadArgs*, RadStream);
 
 int r4d_rad_flow_unipc_step(const RadArgs*, RadStream);
 
+/* The GEMMs over llama.cpp's native blocks: launches (r4d_ds41_ggml.hip) and shapes (r4d_ds41_ggml_shapes.inc). */
+#include "r4d_ds41_ggml.h"
+
 }  /* extern "C" */
 
 #endif /* RAD_R4D_PLUGIN_H */

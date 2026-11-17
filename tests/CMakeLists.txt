@@ -324,6 +324,18 @@ if(TARGET quant_ggml_test)
   target_include_directories(quant_ggml_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
 endif()
 
+# ref_test and checkpoint_test hold the ggml ops and the plane decode to llama.cpp's blocks through
+# libquant's definition of them (lq_ggml_planes, lq_ggml_dequant). Nothing exports it, so each test
+# compiles its sources, as libref and libr4d do.
+foreach(t ref_test checkpoint_test)
+  if(TARGET ${t})
+    target_sources(${t} PRIVATE ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
+                   ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_dequant.cpp
+                   ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
+    target_include_directories(${t} PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+  endif()
+endforeach()
+
 # ================================================================== perf_ cases
 #
 # A case named perf_... asserts a wall-clock cost, which tests running beside it would distort. The

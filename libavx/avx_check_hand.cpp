@@ -4942,6 +4942,94 @@ void audio_cases(std::vector<Hand>& hs) {
     }
 }
 
+/* ================================================================== llama.cpp's native blocks
+ *
+ * The ops' descriptions draw the weight in its float logical form, not as llama.cpp's native
+ * blocks, which is what a model hands them. */
+void ggml_cases(std::vector<Hand>& hs) {
+    /* Random blocks, each f16 scale set to a finite value near 1, so every dequantised value is a
+     * number of the size the type stores. The offsets are the types' llama.cpp block layouts
+     * (libquant/lq_ggml_port.h). */
+    struct Ty { const char* name; int64_t block, bytes; std::vector<int64_t> f16_at; };
+    const Ty types[] = {
+        { "q8_0",    32,  34,  { 0 } },
+        { "q5_K",    256, 176, { 0, 2 } },
+        { "q6_K",    256, 210, { 208 } },
+        { "iq4_nl",  32,  18,  { 0 } },
+        { "iq2_xxs", 256, 66,  { 0 } },
+        { "iq1_s",   256, 50,  { 0 } },
+    };
+    uint64_t seed = 0x2545F4914F6CDD1Dull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    auto blocks = [&](const Ty& ty, int64_t rows, int64_t K) {
+        const int64_t nb = K / ty.block;
+        std::vector<uint8_t> b((size_t)(rows * nb * ty.bytes));
+        for (uint8_t& v : b) v = (uint8_t)rnd();
+        for (int64_t i = 0; i < rows * nb; ++i) {
+            for (int64_t off : ty.f16_at) {
+                const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+                std::memcpy(b.data() + i * ty.bytes + off, &h, 2);
+            }
+        }
+        return b;
+    };
+    for (const Ty& ty : types) {
+        for (const char* dt : { "f32", "bf16" }) {
+            const uint32_t D = std::strcmp(dt, "f32") ? RAD_BF16 : RAD_F32;
+            const double tol = D == RAD_F32 ? 2e-5 : 8e-3;
+            const int64_t K = 2 * ty.block, N = 37, M = 5, rb = K / ty.block * ty.bytes;
+            {
+                const std::vector<uint8_t> w = blocks(ty, N, K);
+                std::string nm = std::string("native ") + ty.name + " blocks, " + dt;
+                Hand h(nm.c_str(), "gemm_nt_ggml", tol);
+                h.dense(D, { M, K }, hfill(51))
+                 .raw(RAD_U8, { N, rb }, w.data())
+                 .dense(D, { M, N }, hfill(52), true)
+                 .pi("M", M).pi("N", N).pi("K", K).ps("type", ty.name).ps("dtype", dt);
+                hs.push_back(std::move(h));
+            }
+            {
+                /* The engine's form: the stored bytes at the declared shape [N, K]. */
+                const std::vector<uint8_t> w = blocks(ty, N, K);
+                std::string nm = std::string("native ") + ty.name + " blocks at the declared shape, " + dt;
+                Hand h(nm.c_str(), "logits_gemm_ggml", tol);
+                h.dense(D, { 1, K }, hfill(53))
+                 .bytes(RAD_U8, { N, K }, { K, 1 }, N * rb, w, false)
+                 .dense(RAD_F32, { 1, N }, hfill(54), true)
+                 .pi("M", 1).pi("n_vocab", N).pi("n_embd", K).ps("type", ty.name).ps("dtype", dt);
+                hs.push_back(std::move(h));
+            }
+            {
+                const int64_t V = 11;
+                const std::vector<uint8_t> w = blocks(ty, V, K);
+                std::string nm = std::string("native ") + ty.name + " rows, a padded id, mult, " + dt;
+                Hand h(nm.c_str(), "embed_lookup_ggml", D == RAD_F32 ? 0.0 : 4e-3);
+                h.idx({ 3, 10, -1, 0, 7, 3 })
+                 .raw(RAD_U8, { V, rb }, w.data())
+                 .dense(D, { 6, K }, hfill(55), true)
+                 .pi("M", 6).pi("n_embd", K).pi("n_vocab", V).ps("type", ty.name).ps("dtype", dt)
+                 .pf("mult", 1.75);
+                hs.push_back(std::move(h));
+            }
+            {
+                /* Five tokens, top 2, four experts stacked; one dropped slot, one expert idle. */
+                const int64_t NE = 4, TK = 2, T = M * TK, NN = 24;
+                const std::vector<uint8_t> w = blocks(ty, NE * NN, K);
+                std::string nm = std::string("native ") + ty.name + " experts stacked, " + dt;
+                Hand h(nm.c_str(), "moe_gemm_ggml", tol);
+                h.dense(D, { M, K }, hfill(56))
+                 .raw(RAD_U8, { NE, NN, rb }, w.data())
+                 .idx({ 7, 0, 4, 9, -1, 2, 5, 1, 8, 3 })
+                 .idx({ 0, 4, 4, 7, T })
+                 .dense(D, { T, NN }, hfill(57), true)
+                 .pi("M", M).pi("N", NN).pi("K", K).pi("n_expert", NE).pi("top_k", TK)
+                 .ps("a_order", "token").ps("type", ty.name).ps("dtype", dt);
+                hs.push_back(std::move(h));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
@@ -4959,6 +5047,7 @@ bool hand_cases(const Check& ck) {
     kvstream_cases(hs);
     encoder_cases(hs);
     audio_cases(hs);
+    ggml_cases(hs);
     Broken broken;
     planes_cases(ck, hs, broken);
 

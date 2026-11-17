@@ -2280,6 +2280,8 @@ extern "C" int r4d_shape_dflash_select(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+/* The GEMMs over llama.cpp's native blocks, in this unit for the helpers above. */
+#include "r4d_ds41_ggml_shapes.inc"
 extern "C" int r4d_shape_dflash_markov(const RadParam* p, int n_p, int operand,
                                          RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M");

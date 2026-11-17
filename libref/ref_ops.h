@@ -336,6 +336,12 @@ int ref_sample_mask        (const RadArgs*, RadStream);
 int ref_sample_pick        (const RadArgs*, RadStream);
 int ref_sample_argmax      (const RadArgs*, RadStream);
 int ref_sample_logprobs    (const RadArgs*, RadStream);
+#ifdef REF_HAVE_GGML
+int ref_gemm_nt_ggml       (const RadArgs*, RadStream);
+int ref_moe_gemm_ggml      (const RadArgs*, RadStream);
+int ref_logits_gemm_ggml   (const RadArgs*, RadStream);
+int ref_embed_lookup_ggml  (const RadArgs*, RadStream);
+#endif
 
 /* ============================== Operand description ==============================
  *
@@ -598,6 +604,12 @@ REF_SHAPE_FN(ref_sample_mask);
 REF_SHAPE_FN(ref_sample_pick);
 REF_SHAPE_FN(ref_sample_argmax);
 REF_SHAPE_FN(ref_sample_logprobs);
+#ifdef REF_HAVE_GGML
+REF_SHAPE_FN(ref_gemm_nt_ggml);
+REF_SHAPE_FN(ref_moe_gemm_ggml);
+REF_SHAPE_FN(ref_logits_gemm_ggml);
+REF_SHAPE_FN(ref_embed_lookup_ggml);
+#endif
 
 int ref_attn_umt5(const RadArgs*, RadStream);
 int ref_gelu_umt5(const RadArgs*, RadStream);

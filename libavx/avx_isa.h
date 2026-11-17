@@ -83,6 +83,8 @@ int         avx_par_force(int threads);
     X(mla_project)                                                                                \
     X(dsa_score)                                                                                  \
     X(mla_attn)                                                                                   \
+    X(gemm_nt_ggml)         X(moe_gemm_ggml)                                                      \
+    X(logits_gemm_ggml)     X(embed_lookup_ggml)                                                  \
     X(mla_attn_paged)                                                                             \
     X(add)                  X(grid_embed)           X(grid_embed_aa)        X(causal_conv1d)      \
     X(grid_embed_cpe)       X(grid_embed_pad)       X(window_order)                               \

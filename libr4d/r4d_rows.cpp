@@ -3245,6 +3245,11 @@ static const RadOperandSpec oFlowUniPC[] = {
     { "negative", RAD_OPD_IN, 1 }, { "guidance", RAD_OPD_IN, 1 },
 };
 
+/* The GEMMs over llama.cpp's native blocks (r4d_ds41_ggml.inc): parameter and operand specs, constraints. */
+#define R4D_DS41_SPECS
+#include "r4d_ds41_ggml.inc"
+#undef R4D_DS41_SPECS
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("flow_unipc_step", pGenMn, oFlowUniPC,
            "Flow-prediction UniPC BH2 corrector and predictor. F32 history per row is "
@@ -3275,6 +3280,9 @@ static const RadOpSchema kSchemas[] = {
 
     SCHEMA("gelu_umt5", pGenMn, oGenUnary, "Wan UMT5's tanh GELU with BF16 intermediates."),
 
+#define R4D_DS41_SCHEMAS
+#include "r4d_ds41_ggml.inc"
+#undef R4D_DS41_SCHEMAS
 { "embed_attn", ROW(pEmbedAttn), ROW(oEmbedAttn),
   "Whole noncausal segments with QK, scaled scores and probabilities rounded to activation dtype." },
 { "ministral_rope", ROW(pMinistralRope), ROW(oMinistralRope),
@@ -6359,6 +6367,9 @@ static const RadKernelInfo kKernels[] = {
   ROW(cAttnDenseH1024), NOTUNE,
   nullptr, nullptr, r4d_rad_attn_dense_wide },
 
+#define R4D_DS41_ROWS
+#include "r4d_ds41_ggml.inc"
+#undef R4D_DS41_ROWS
 { "gemm_bf16_pixtral_patch", "gemm_nt", "gemm", "RGB 14x14 patch projection with ordered f32 dots",
   "K=588, M<=INT_MAX, N<=INT_MAX, pitched bf16 rows", "bf16",
   RAD_DOMAIN_DEVICE, 10, ROW(cPixtralPatch), NOTUNE,
