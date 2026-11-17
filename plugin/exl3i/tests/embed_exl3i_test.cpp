@@ -176,10 +176,28 @@ void layout_hook() {
               RAD_E_DTYPE, "layout: another rate");
     check(embed_exl3i_layout(pc.data(), (int)pc.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_DTYPE, "layout: another codebook");
+    {   /* mad is served: a mad encoding lays out under codebook=mad, and not under mul1i8's */
+        RadEncoding em{};
+        check(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 1024, 256, &em) == RAD_OK, "mad encoding");
+        auto pmad = params(64, "mad", 0);
+        check(embed_exl3i_layout(pmad.data(), (int)pmad.size(), EMBED_EXL3I_RECORD, &em, sel_rec, nullptr, 0, nullptr) ==
+              RAD_E_UNSUPPORTED, "layout: codebook=mad on a mad encoding (as stored)");
+        check(embed_exl3i_layout(pmad.data(), (int)pmad.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
+              RAD_E_DTYPE, "layout: codebook=mad on a mul1i8 encoding");
+    }
     RadEncoding st{};
     check(exl3i_encoding_make(64, EXL3I_CB_MUL1I8, 1, 1024, 256, &st) == RAD_OK, "stacked encoding");
     check(embed_exl3i_layout(p.data(), (int)p.size(), EMBED_EXL3I_RECORD, &st, sel_rec, nullptr, 0, nullptr) !=
               RAD_E_UNSUPPORTED, "layout: a stacked weight is refused");
+}
+
+/* mad (the codebook the importer takes for token_embd too): small synthetic tables at the edge rates and both row
+ * orders, the host gather against the oracle (one() checks every element bit for bit, rows read from the record) */
+void mad_table() {
+    const int ms[] = { 2, 16, 40, 128 };
+    unsigned seed = 0x3AD;
+    for (int m : ms)
+        for (int r16 = 0; r16 < 2; ++r16) one(128, 128, m, EXL3I_CB_MAD, r16, seed++);
 }
 
 void refusals() {
@@ -247,12 +265,13 @@ void refusals() {
 }  // namespace
 
 int main() {
-    const int cbs[1] = { EXL3I_CB_MUL1I8 };
+    const int cbs[2] = { EXL3I_CB_MUL1I8, EXL3I_CB_MAD };
     const int ms[] = { 2, 8, 32, 36, 40, 64, 72, 104, 112, 128 };   /* K 0.125 0.5 2 2.25 2.5 4 4.5 6.5 7 8 */
     unsigned seed = 1;
     for (int m : ms)
         for (int cb : cbs)
             for (int r16 = 0; r16 < 2; ++r16) one(256, 256, m, cb, r16, seed++);
+    mad_table();
     layout_hook();
     refusals();
     if (failures) {

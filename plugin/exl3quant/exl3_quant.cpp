@@ -178,7 +178,7 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype, std::vect
  * --codebook hash, exl3hashm's default A and B with no output map; ourq's args.hash tag, when there, must say so); any
  * other, e.g. i8c, has no exl3i codebook and is refused) when the directory has one. Same weight names as `exl3`, plus
  * token_embd.weight (the source's model.language_model.embed_tokens trellis, e.g. ourq's head path run on the token
- * table with an identity input Hessian and its keys renamed): served by exl3dense's embed_exl3i, which decodes the
+ * table with an identity input Hessian and its keys renamed): served by exl3i's embed_exl3i, which decodes the
  * token's 128-row block from the stored record (no load-time expansion). */
 
 struct OptsI {

@@ -203,7 +203,7 @@ static const RadKernelInfo k_rows[] = {
         .computes = "x[m] = the exl3i table's row tokens[m]: a workgroup a (token, 128 columns) decodes its block's 64 tiles "
                     "from the stored record, folds the 128 rows with the token's Hadamard signs, rotates, scales; the host "
                     "row's order",
-        .shape = "n_embd, n_vocab % 128 == 0, m even 2..128, mul1i8, natural or R16 rows; an id outside "
+        .shape = "n_embd, n_vocab % 128 == 0, m even 2..128, mul1i8 or mad, natural or R16 rows; an id outside "
                  "[0, n_vocab) writes a zero row",
         .dtypes = "i32 tokens, u32 record, f16 suh, f16 svh, bf16 x",
         .domain = RAD_DOMAIN_DEVICE, .priority = 50,
