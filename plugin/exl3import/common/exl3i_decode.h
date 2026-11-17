@@ -20,6 +20,9 @@
  * 0x3F3F3F3F) - 126 in [-126, 126], value fp16(q 4 K_INV) -- mul1i8's grid and step, another q a state (what ourq.py
  * --codebook hash writes: rad-exl3-mix v3/e3/hash177/exl3hashm, A 0xD0474B, B 0x2545F491, no output map).
  *
+ * Served on this branch (exl3i_codebook_from_name, what the importers accept): mul1i8 and mad. mul1 and mul1i4 stay
+ * here as the oracle's values (mul1 is mul1i8's base; mul1i4 is the A4 path's, off this branch).
+ *
  * The weight is W = diag(suh) . Hb . W_hat . Hb . diag(svh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
  * cols = k] view. Build with -ffp-contract=off. Reentrant. */
 #ifndef EXL3I_DECODE_H
@@ -47,9 +50,7 @@ static inline const char* exl3i_codebook_name(int cb) {
 static inline int exl3i_codebook_from_name(const char* s) {
     if (!s) return -1;
     if (s[0] == 'm' && s[1] == 'u' && s[2] == 'l' && s[3] == '1') {
-        if (!s[4]) return EXL3I_CB_MUL1;
-        if (s[4] == 'i' && s[5] == '8' && !s[6]) return EXL3I_CB_MUL1I8;
-        if (s[4] == 'i' && s[5] == '4' && !s[6]) return EXL3I_CB_MUL1I4;
+        if (s[4] == 'i' && s[5] == '8' && !s[6]) return EXL3I_CB_MUL1I8;   /* the served names: mul1i8 and mad */
     }
     if (s[0] == 'm' && s[1] == 'a' && s[2] == 'd' && !s[3]) return EXL3I_CB_MAD;
     return -1;
