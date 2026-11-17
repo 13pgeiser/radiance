@@ -16,7 +16,7 @@
  *      disjoint, sizes, the threshold, the scratch hook's answer (params only, as the engine calls it)
  *   G  dispatch through rows.c's rows and nt.c's launch: f16 / T2 / A8 by act and real rows, the argument blocks,
  *      multi-chunk launches, the threshold knob
- *   H  refusals: act spellings, a codebook not served (mul1), a group that does not divide K, the rows' constraints, rows past the
+ *   H  refusals: act spellings, A8 on mul1, a group that does not divide K, the rows' constraints, rows past the
  *      scratch, encodings */
 #define _POSIX_C_SOURCE 200809L   /* posix_memalign, setenv */
 #include "exl3i.h"
@@ -50,6 +50,7 @@ static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad;
 static Exl3iGemm last_nt, last_mad;
 static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
 static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
+int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[0]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[1]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
@@ -137,21 +138,21 @@ static void test_codebook(void) {
 #ifdef EXL3I_HAVE_XREF
     {
         int xb = 0, m, i, t;
-        for (s = 0; s < 65536; ++s)   /* mul1i8 only: the file's index 1 (its mul1 and mul1i4 are not served here) */
-            xb += xref_codebook((uint32_t)s, EXL3I_CB_MUL1I8) != exl3i_codebook_value((uint32_t)s, EXL3I_CB_MUL1I8);
+        for (s = 0; s < 65536; ++s)   /* mul1 and mul1i8: the file's indices 0 and 1 (its mul1i4, index 2, is not served here) */
+            for (i = 0; i < 2; ++i) xb += xref_codebook((uint32_t)s, i) != exl3i_codebook_value((uint32_t)s, i);
         for (i = 0; i < 256; ++i) { int r, c; exl3_pos_to_tile(i, &r, &c); xb += xref_perm(i) != r * 16 + c; }
         for (m = 2; m <= 128; m += 2)
             for (t = 0; t < 8; ++t) {
                 uint32_t wd[64];
                 uint16_t a[256], b[256];
-                const int cb = EXL3I_CB_MUL1I8;
+                const int cb = t % 2;   /* mul1, mul1i8 */
                 for (i = 0; i < m / 2; ++i) wd[i] = rnd() ^ (rnd() << 16);
                 exl3i_decode_tile(wd, m, cb, a, 0);
                 xref_decode_tile(wd, m / 16, xref_frac_mask(m % 16), cb, 0, b);
                 xb += memcmp(a, b, sizeof a) != 0;
             }
         check(xb == 0, "A: the plugin's oracle = rad-exl3-mix v3/infer/ref/exl3i_ref.c");
-        printf("A codebook: 65536 mul1i8 states on the grid, %d off; oracle vs v3/infer/ref/exl3i_ref.c (values in mul1i8, "
+        printf("A codebook: 65536 mul1i8 states on the grid, %d off; oracle vs v3/infer/ref/exl3i_ref.c (values in mul1 / mul1i8, "
                "permutation, 64 rates x 8 tiles): %d differ\n", bad, xb);
     }
 #else
@@ -250,8 +251,8 @@ static void test_i8plane(void) {
 static void test_f16plane(void) {
     int m, cb, bad_ref = 0, bad_emu = 0, n_cases = 0;
     const int64_t N = 256, K = 128, c0 = 0, nc = 256;
-    cb = EXL3I_CB_MUL1I8;   /* the served codebook (mul1 is off this branch) */
-    for (m = 2; m <= 128; m += 6, ++n_cases) {
+    for (cb = 0; cb < 2; ++cb)
+        for (m = 2; m <= 128; m += 6, ++n_cases) {
             Wt w = make_w(m, cb, N, K, 0);
             Exl3iView v = view_of(&w);
             uint16_t* pl = (uint16_t*)malloc((size_t)(nc * K) * 2);
@@ -545,8 +546,8 @@ static void test_dispatch(void) {
     rc = run(rf, 2048, 2048, 5120, 17408, "4", 64, "mul1i8", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[1] == 1 && n_actq == 0 && last_nt.g.raw != 0, "G: f16 at 2048 rows: the f16 kernel with T2's chunk");
     free_ops(&o);
-    rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mul1i8", "f16", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_OK && n_nt[1] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
+    rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mul1", "f16", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_nt[0] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
     free_ops(&o);
     /* a8g128, every trunk shape, declared 4096: real rows 1 / 511 the f16 kernel, 512 / 513 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
@@ -664,22 +665,21 @@ static void test_refusals(void) {
     for (i = 0; i < (int)(sizeof good_act / sizeof good_act[0]); ++i) {
         const int f = !strcmp(good_act[i], "f16");
         char msg[96];
-        snprintf(msg, sizeof msg, "H: act %s: exactly one row takes it with mul1i8 and one with mad", good_act[i]);
+        snprintf(msg, sizeof msg, "H: act %s: exactly one row takes it with mul1i8, %s with mul1", good_act[i], f ? "the f16 row" : "none");
         check(exl3_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mul1i8", good_act[i]) + row_takes(ra, "mul1i8", good_act[i]) == 1 &&
-              row_takes(rf, "mad", good_act[i]) + row_takes(ra, "mad", good_act[i]) == 1, msg);
-        (void)f;
+              row_takes(rf, "mul1", good_act[i]) == f && !row_takes(ra, "mul1", good_act[i]), msg);
     }
     check(!row_takes(rf, "mul1i8", "a8g2048") && !row_takes(ra, "mul1i8", "a8g2048"), "H: a8g2048 (parses) has no row");
-    /* a codebook this branch does not serve (mul1): refused by the scratch hook (declare) and at launch */
+    /* A8 on mul1: refused by the scratch hook (declare) and at launch */
     rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "mul1", "a8g128", 0, RAD_BF16, 1 << 20, &o);
-    check(rc != RAD_OK && n_actq + n_nt[0] + n_nt[1] == 0, "H: codebook mul1 (not served) refused at launch");
+    check(rc == RAD_E_UNSUPPORTED && n_actq + n_nt[0] + n_nt[1] == 0, "H: A8 on mul1 refused at launch");
     free_ops(&o);
     {
         RadArgs a;
         memset(&a, 0, sizeof a);
         a.p = params(2048, 5120, 5120, "4", "mul1", "a8g128");
         a.n_p = 6;
-        check(ra->scratch(&a) < 0, "H: codebook mul1 (not served) refused by the scratch hook");
+        check(ra->scratch(&a) < 0, "H: A8 on mul1 refused by the scratch hook");
         a.p = params(2048, 5120, 1536, "4", "mul1i8", "a8g1024");
         check(ra->scratch(&a) < 0, "H: a8g1024 with K 1536 refused by the scratch hook");
     }

@@ -354,7 +354,8 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     }
     if (!q.g.xr) return RAD_E_INVAL;
     if (cb == EXL3I_CB_MAD) return exl3i_launch_nt_mad(&q, EXL3I_NPW, s);
-    return cb == EXL3I_CB_MUL1I8 ? exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s) : RAD_E_UNSUPPORTED;
+    if (cb == EXL3I_CB_MUL1I8) return exl3i_launch_nt_mul1i8(&q, EXL3I_NPW, s);
+    return cb == EXL3I_CB_MUL1 ? exl3i_launch_nt_mul1(&q, EXL3I_NPW, s) : RAD_E_UNSUPPORTED;
 }
 
 /* At most 16 rows, room for KS's partial sums past the region (at the declared M, which bounds a launch's T). */

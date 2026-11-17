@@ -17,9 +17,10 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 | `embed_exl3i_gather` / `ref_embed_exl3i` | (token table) | the token embedding gathered from an exl3i trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
-Codebooks: **mul1i8** (mul1's value rounded to the int8 grid; the served linears and the token table, `token_embd`)
-and **mad** (IQR's computed code on the same int8 grid, byte-sum form; the served linears). Any other codebook name is
-refused by name (`RAD_E_DTYPE`, at the encoding read as `RAD_E_FORMAT`).
+Codebooks: **mul1** (the plain fp16 value: the f16 path only, A8 is refused on it; the 6.0-7.0 bpw picks' heads and some
+embeddings), **mul1i8** (mul1's value rounded to the int8 grid; the served linears and the token table, `token_embd`)
+and **mad** (IQR's computed code on the same int8 grid, byte-sum form; the served linears). Any other codebook name
+(mul1i4) is refused by name (`RAD_E_DTYPE`, at the encoding read as `RAD_E_FORMAT`).
 
 Per-weight activation modes come from the container's `exl3.act.<weight>` key (`include/exl3_act.h`): `f16`, `a8t`,
 `a8g<N>` (N a multiple of 128). A value the parser does not know is refused, never read as f16.
@@ -53,7 +54,7 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
 
 - Host (no device): `ctest --test-dir build-exl3i -L host` -- `exl3i_plan_test`, `exl3i_plan_tab_test`,
   `exl3i_twopass_host_test` (the A8 arithmetic, the arena, dispatch and refusals with the launchers stubbed),
-  `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mul1i8 and mad).
+  `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mul1, mul1i8 and mad).
 - Device (gfx1201): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `test_twopass` (with and without the
   fused GEMM), `test_ks`, `test_r16`, `test_aq`, `test_rerank`, `embed_exl3i_gpu_test`.
 - Timing: `bench_twopass EXL3I.so --rate 4 --codebook mul1i8 --modes f16,a8,a8x,phases` (a driver, not a test).
