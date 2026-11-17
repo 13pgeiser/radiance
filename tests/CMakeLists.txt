@@ -336,6 +336,16 @@ foreach(t ref_test checkpoint_test)
   endif()
 endforeach()
 
+# nemotronh_test compiles the plugin's source, which names a weight's llama.cpp block type
+# through libquant's definition of the blocks (arch/common/rad_ggml.h), as the plugin's own
+# build does (arch/nemotronh/CMakeLists.txt).
+if(TARGET nemotronh_test)
+  target_sources(nemotronh_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
+                 ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
+  target_include_directories(nemotronh_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+  target_compile_definitions(nemotronh_test PRIVATE RAD_ARCH_HAVE_GGML=1)
+endif()
+
 # ================================================================== perf_ cases
 #
 # A case named perf_... asserts a wall-clock cost, which tests running beside it would distort. The

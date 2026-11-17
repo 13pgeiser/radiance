@@ -58,6 +58,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <utility>
 
 namespace nemotronh {
@@ -296,9 +297,10 @@ struct LatentMoe {
         RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.h, w.lat.x));
-        /* The routed arm reads the latent's E4M3 codes unless its experts are bf16 or rotated
-         * (rotated ones read the int8 copy MoeFP8 writes, `hr`). */
-        if (!ms.cfg.expert_bf16 && !ms.cfg.expert_rot)
+        /* The routed arm reads the latent's E4M3 codes unless its experts are bf16 or
+         * llama.cpp's blocks (both read the bf16 plane) or rotated (rotated ones read the int8
+         * copy MoeFP8 writes, `hr`). */
+        if (!ms.cfg.expert_bf16 && !ms.cfg.expert_ggml && !ms.cfg.expert_rot)
             RAD_ARCH_TRY(lat_in.declare(b, g, w.lat, s.latent));
         Geom ge = g;
         ge.n_embd = s.latent;
@@ -315,8 +317,9 @@ struct LatentMoe {
         /* The shared expert over the hidden state, this rank's slice of its 5376 columns. */
         if (sh_w > 0) {
             const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
-            RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
-                                       { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
+            if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
+                RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
+                                           { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
             RAD_ARCH_TRY(sh_up.declare(b, nm, g, nm.f("blk.%d.ffn_up_shexp", l), sh_w, g.n_embd,
                                        RAD_SHARD_ROW, grp,
                                        { nm.ckpt("%s.shared_experts.up_proj.weight", pre) }, w.h,
@@ -384,6 +387,8 @@ struct Model {
     /* The routed arm's planes by (experts, width): layers of one class share them. */
     std::map<std::pair<int64_t, int64_t>, MoeFP8::Wire> classes;
     rad_weight token = 0, head = 0, final_gain = 0;
+    /* The llama.cpp block type the head is stored as (rad_ggml.h); null for a plain weight. */
+    const char* head_type = nullptr;
     rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0;
     /* The vision encoder (C-RADIO and its projector) and the scatter of its rows over the token
      * embeddings they replace. */
@@ -778,7 +783,7 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
     lw.ast    = decl_b(b, nm.f("lili_ast"),   A, {dg.max_seqs, lc.hs});
     lw.an     = decl_b(b, nm.f("lili_an"),    A, {dg.max_seqs, lc.hs});
     lw.aout   = decl_b(b, nm.f("lili_aout"),  A, {dg.max_seqs, lc.fdim});
-    RAD_ARCH_TRY(m.lili.declare(b, nm, dg, lc, m.head, m.token, "draft", lw));
+    RAD_ARCH_TRY(m.lili.declare(b, nm, dg, lc, m.head, m.token, "draft", lw, m.head_type));
     m.have_df = true;
 
     RadDrafterDecl drf{};
@@ -882,10 +887,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.router_bias = nm.ckpt("%s.gate.e_score_correction_bias", pre);
         ms.experts = nm.ckpt("%s.experts", pre);
         RAD_ARCH_TRY(MoeFP8::probe(b, nm, l, ms, &c));
-        any_bf16 = any_bf16 || c.expert_bf16;
+        any_bf16 = any_bf16 || c.expert_bf16 || c.expert_ggml;
     }
-    /* Whole experts per rank for a calibration run and for bf16 experts: rank r owns experts
-     * [r E/W, (r+1) E/W) of each layer. */
+    /* Whole experts per rank for a calibration run, for bf16 experts and for experts stored as
+     * llama.cpp's blocks (one table of whole experts too): rank r owns experts [r E/W, (r+1) E/W)
+     * of each layer. */
     if (world > 1 && (calib || any_bf16))
         for (int l = 0; l < (int)s.n_layer; ++l) {
             if (s.kind[(size_t)l] != kMoe) continue;
@@ -914,8 +920,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The shared expert's slice: even, or slice_of's whole scale groups. Its down projection
      * reads the slice along K, and an int8 trunk keeps one scale a group of K there: 128 columns,
      * or IQ8R's 256 (asked after the probe above). Bolt's 5376 is 42 blocks of 128 but 21 groups
-     * of 256, so two ranks hold 11 and 10 groups, not 2688 columns each. */
-    const int64_t sg = m.trunk_i8 ? m.trunk_g8 : (int64_t)RAD_FP8_BLOCK;
+     * of 256, so two ranks hold 11 and 10 groups, not 2688 columns each.
+     *
+     * A down projection stored as llama.cpp's blocks is read in whole blocks along K as well
+     * (gemm_nt_ggml), so the unit is then also a multiple of the block: NVIDIA's 2-bit release
+     * stores it IQ2_XXS, 256 values a block. Each layer's is probed here, before the layers, which
+     * makes its name map. */
+    int64_t sg = m.trunk_i8 ? m.trunk_g8 : (int64_t)RAD_FP8_BLOCK;
+    for (int l = 0; s.ff_shared > 0 && l < (int)s.n_layer; ++l) {
+        if (s.kind[(size_t)l] != kMoe) continue;
+        const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
+        RAD_ARCH_TRY(m.layers[(size_t)l].moe.sh_down.probe(
+            b, nm, g, dn,
+            { nm.ckpt("language_model.backbone.layers.%d.mixer.shared_experts.down_proj.weight",
+                      l) }));
+        RadEncoding e{};
+        int64_t blk = 0;
+        if (weight_enc(b, nm.f("%s.weight", dn), &e) && ggml_type_of(e, &blk))
+            sg = std::lcm(sg, blk);
+    }
     if (s.ff_shared % sg) {
         fprintf(stderr, "radiance: nemotronh: the shared expert's %lld columns are not whole "
                         "%lld-column scale groups\n", (long long)s.ff_shared, (long long)sg);
@@ -965,8 +988,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           nm.ckpt("language_model.backbone.norm_f.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    /* The head as the release holds it: when its planes are a llama.cpp block type (rad_ggml.h) it
+     * is declared at the codes' dtype and served by logits_gemm_ggml; m.head_type names the type
+     * for the op, and stays null for a plain weight. */
+    RadEncoding he{};
+    m.head_type = weight_enc(b, nm.f("output.weight"), &he) ? ggml_type_of(he) : nullptr;
+    m.head = decl_w(b, nm.f("output.weight"),
+                    m.head_type ? ggml_codes_dtype(he) : (uint32_t)RAD_BF16,
+                    { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     m.embed = rw(b,
@@ -1059,13 +1088,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_STR("dtype", "bf16")),
                          RAD_NOWEIGHTS),
                   { m.final_hidden }, { m.logit_input });
-    m.head_op =
-        rw(b,
-           RAD_OP(b, "logits_gemm",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                             RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", "bf16")),
-                  RAD_WEIGHTS(m.head)),
-           { m.logit_input }, { m.logits });
+    if (m.head_type)
+        m.head_op =
+            rw(b,
+               RAD_OP(b, "logits_gemm_ggml",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                                 RAD_INT("n_embd", g.n_embd), RAD_STR("type", m.head_type),
+                                 RAD_STR("dtype", "bf16")),
+                      RAD_WEIGHTS(m.head)),
+               { m.logit_input }, { m.logits });
+    else
+        m.head_op =
+            rw(b,
+               RAD_OP(b, "logits_gemm",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                                 RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", "bf16")),
+                      RAD_WEIGHTS(m.head)),
+               { m.logit_input }, { m.logits });
     if (!m.embed || !m.norm || !m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.n_taps > 0) RAD_ARCH_TRY(declare_lilicorr(b, meta, ctx, m, (int)s.n_layer));
     int64_t n_m = 0, n_e = 0, n_a = 0;
