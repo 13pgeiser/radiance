@@ -630,7 +630,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
             if (m.tok_bits < 1 || m.tok_bits > 8) return RAD_E_DTYPE;
         } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, EXL3I_SCHEME)) {
-            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mul1i8 [rows=r16]` (#174-02) */
+            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mul1i8 | mad [rows=r16]` (#174-02) */
             int st = 0;
             int64_t er = 0, ec = 0;
             if (exl3i_encoding_read_r16(&te, &m.tok_m, &m.tok_cb, &st, &er, &ec, &m.tok_r16) != RAD_OK || st ||
