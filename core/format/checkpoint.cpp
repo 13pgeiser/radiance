@@ -1190,6 +1190,31 @@ int Checkpoint::open_safetensors(const std::string& path) {
     RAD_TRY(meta_from_config_json(md, &meta_));
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
+    /* Both Qwen3 retrieval releases advertise Qwen3ForCausalLM. Their sentence-transformers
+     * modules distinguish the task; preserve those contracts in .rad metadata. Never infer
+     * a retrieval task from the directory name or from model_type alone. */
+    if (meta_.arch == "qwen3") {
+        for (const auto& entry : {std::pair{"1_Pooling", "pooling"},
+                                  std::pair{"1_LogitScore", "logit_score"}}) {
+            const std::string file = md + "/" + entry.first + "/config.json";
+            if (!path_exists(file)) continue;
+            std::ifstream in(file);
+            Json j;
+            try { in >> j; }
+            catch (const std::exception& e) {
+                RAD_ERR("%s: %s", file.c_str(), e.what());
+                return RAD_E_FORMAT;
+            }
+            if (!j.is_object()) return RAD_E_FORMAT;
+            flatten_json(j, entry.second, &meta_);
+            const char* role = !std::strcmp(entry.second, "pooling") ? "embedding" : "rerank";
+            if (meta_.has("retrieval.type") && std::strcmp(meta_.get("retrieval.type"), role)) {
+                RAD_ERR("%s: conflicting retrieval modules", md.c_str());
+                return RAD_E_FORMAT;
+            }
+            meta_.set("retrieval.type", role);
+        }
+    }
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
