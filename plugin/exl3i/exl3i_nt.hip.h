@@ -1,12 +1,11 @@
-// exl3i_nt.hip.h -- exl3i's dense linear (exl3i_dense) on gfx1201's f16 matrix cores: exl3r4d_nt.hip (V2's kernel,
-// byte for byte where the rate allows) with the trellis decode a template parameter R, a rate policy
-// (exl3i_rate.hip.h): exl3r4d's own Plan / decode_frag at integer K, the run-time plan at fractional and sub-1 rates,
-// the int8-rounded codebook (mul1i8) on either. Everything else -- the GSCR rotation, MT / ALDS prefill form, T2's
-// two-pass prefill, the epilogue -- is exl3r4d's, unchanged. Included by exl3i_nt_cb0.hip / exl3i_nt_cb1.hip / exl3i_nt_cb3.hip, which
-// set EXL3I_CB_T (the codebook) and export that codebook's launch.
+// exl3i_nt.hip.h -- exl3i's dense linear (exl3i_dense) on gfx1201's f16 matrix cores, with the trellis decode a template
+// parameter R, a rate policy (exl3i_rate.hip.h): Plan / decode_frag at integer K, the run-time plan at fractional and
+// sub-1 rates, the int8-rounded codebook (mul1i8) on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
+// T2's two-pass prefill, the epilogue -- is shared with the other kernels (exl3r4d_common.hip.h), unchanged. Included by
+// exl3i_nt_cb0.hip / exl3i_nt_cb1.hip / exl3i_nt_cb3.hip, which set EXL3I_CB_T (the codebook) and export that codebook's
+// launch.
 //
 // Kernel names carry exl3i_ (two plugins in one process must not export the same kernel symbols).
-// LINEAGE: exl3r4d_nt.hip (git log there); the decode is Dylan's exl3-moe kernel's by way of exl3r4d.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -27,12 +26,11 @@
 #define EXL3R4D_EPIC 1
 #endif
 
-// ============================================================================= gemm_exl3_nt (interface v8): the dense linear
+// ============================================================================= the dense linear (exl3i_gemm_nt)
 //
-// One weight [N, K], no routing: moe_exl3_down's arithmetic over token-ordered rows in P1c's GSCR form (each
-// workgroup rotates its rows into the rotated-rows region, the K loop reads buffer loads from it), K 1..8, mul1,
-// any M (one 16-row tile a workgroup at M <= 16, EXL3R4D_NT_MT tiles past it -- below), split-K 1 (the down's
-// fit logic, launch.c L7, is the tuning arm).
+// One weight [N, K], no routing: token-ordered rows in the GSCR form (each workgroup rotates its rows into the
+// rotated-rows region, the K loop reads buffer loads from it), K 1..8, mul1, any M (one 16-row tile a workgroup at
+// M <= 16, EXL3R4D_NT_MT tiles past it -- below), split-K 1 only (the fit logic that would pick a split is not in this form).
 //
 // THE SEAM: when the weight has plane 3 (suh.1 -- the operand's RadTensor.data is null when it does not),
 // the output rows [0, N/2) are scaled by suh and [N/2, N) by suh.1 (the stacked gate_up's rule; the
@@ -45,11 +43,9 @@
 //
 // THE ARITHMETIC, word for word the decode band's: a[m] x suh (or suh.1) rotated by rotate128, the W_hat
 // trellis decoded in registers (Plan), f16 WMMAs, the split-K LDS reduction (sk > 1), the 128-point output
-// rotation x 1/sqrt(128) x svh, bf16 / f16 / f32 out (the epilogue_block MATS 1 arm, EPIC as adopted for down;
-// EPIB refuted for down). One dispatch, no prep kernel, no counters, no scratch past the region.
+// rotation x 1/sqrt(128) x svh, bf16 / f16 / f32 out (the epilogue_block MATS 1 arm, EPIC on, EPIB off). One dispatch, no prep kernel, no counters, no scratch past the region.
 #if EXL3R4D_NCLS == 2 && !EXL3R4D_GD4
-// The levers (first pass): the adopted down's configuration (EXL3_PF 2, buffer loads, KX_BUF; EPIC on,
-// EPIB off, no SGB).
+// Defaults of the decode form: EXL3R4D_NT_PF 2 load stages, buffer loads, EPIC on, EPIB off.
 #ifndef EXL3R4D_NT_PF
 #define EXL3R4D_NT_PF 2
 #endif
@@ -59,8 +55,8 @@
 #define EXL3I_DEC_Q 1
 #endif
 // The decode form's (MT 1, no PREP) load stages: k steps of weight words and activation fragments in flight a wave.
-// 3 (#175 w137; was the prefill forms' 2): at T 1 on the R9700 the 48 : 16 layer x0.94-0.996 at every K from 2 to 7 and
-// the LM head x0.92-0.96 at fractional K from 4.125 (K4.125 531 -> 577 GB/s; the ablation's floor 621), x1.05 at K2,
+// 3 (the prefill forms use 2): at T 1 on the R9700 the 48 : 16 layer x0.94-0.996 at every K from 2 to 7 and
+// the LM head x0.92-0.96 at fractional K from 4.125 (K4.125 531 -> 577 GB/s), x1.05 at K2,
 // +-1.5% at K2.5 / K4 / K6: a fractional tile's decode (more VALU, a fourth word) no longer hides behind two stages of
 // loads. T 4 / 8 +-1.5% (K6.5 x0.93-0.97). Same bits.
 #ifndef EXL3I_DEC_PF
@@ -69,7 +65,7 @@
 #ifndef EXL3R4D_NT_KX_BUF
 #define EXL3R4D_NT_KX_BUF 1
 #endif
-// The three-word runs (integer K7, fractional K5.125-7.875) by buffer loads too (#175 w137): they took the global form,
+// The three-word runs (integer K7, fractional K5.125-7.875) by buffer loads too: they took the global form,
 // a 64-bit address add a word (12 a K step at NPW 2), and 140 VGPRs against 88-94 at the two-word rates.
 #ifndef EXL3I_NW3_BUF
 #define EXL3I_NW3_BUF 1
@@ -88,10 +84,10 @@
 #endif
 
 // MT (the prefill form): a workgroup owns MT consecutive 16-row tiles, so one decoded weight fragment feeds MT
-// WMMAs (exl3r4d_prefill.hip's MTX idea without its run map: one weight, token-ordered rows). MT 1 is the decode
+// WMMAs (one weight, token-ordered rows, no run map). MT 1 is the decode
 // band's arithmetic exactly; every tile's sums run in the same order whatever MT is, so the bits do not depend on it
 // (measured: the 2k-token KLD record identical at MT 1, 2, 4, 8). Measured on gfx1201, Qwen3.8-27B 4.00 bpw, 2143-token
-// prefill, exl3_dense total: MT 2 2805 ms, MT 4 2454 ms, MT 8 4038 ms (spills) -- 4 adopted.
+// prefill, dense op total: MT 2 2805 ms, MT 4 2454 ms, MT 8 4038 ms (spills) -- 4 adopted.
 #ifndef EXL3R4D_NT_MT
 #define EXL3R4D_NT_MT 4
 #endif
@@ -99,7 +95,7 @@
 // loads, double-buffered, one barrier a slab) instead of each wave loading the same fragments from global -- the 4
 // waves of a workgroup read identical A, and a 16-row fragment load uses a quarter of each line. Same values, same
 // sums in the same order.
-// The row's own launch bound: it launches at most 8 waves (EXL3R4D_LB's 1024 caps every wave's registers).
+// Launch bound: at most 8 waves a workgroup.
 #ifndef EXL3R4D_NT_LB
 #define EXL3R4D_NT_LB 256
 #endif
@@ -171,7 +167,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 
   // GSCR: rotate this workgroup's rows into the shared region [T][2K], this workgroup's half, a batch of 4 with
   // every load of the batch first (the down's P1c loop, the sorted indirection gone -- dense row m is token m).
-  // PREP: exl3r4d_nt_prep_kernel rotated every row once before this dispatch (the same function, the same bits);
+  // PREP: exl3i_nt_prep_kernel rotated every row once before this dispatch (the same function, the same bits);
   // in-workgroup, every column block would rotate the same rows again (272 times over at gate_up).
   if constexpr (!PREP) {
     const int nrows = min(EXL3_BLOCK * MT, r1 - rc);
@@ -223,17 +219,14 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   for (int t = 0; t < MT; t++)
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
-  [[maybe_unused]] v8h svp[epi_opw<NPW, 1>()][1];   /* the epilogue's svh-early form (SVH_EARLY 0: unused) */
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
   // DQ (the decode form, mul1i8 / mad, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step
   // once after the K loop (exl3i_fin16q).
-  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && EXL3I_DEV_CB_I8GRID(R::CBV) && !EXL3I_ABLATE_DECODE &&
-                      !EXL3I_BENCH_IQRH;
+  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && EXL3I_DEV_CB_I8GRID(R::CBV);
 
-  // The K loop: the down's adopted PF-stage buffer form (V1b; the three-word form is K = 4's, every other K
-  // the four-word one, R23).
+  // The K loop: the buffer form with EXL3R4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)wexp, (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t ars =
@@ -376,7 +369,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 #undef NT_LOADW
   } else {
   // The loads are unconditional (the step index clamps to the last one) -- a branch around the prefetch
-  // serialised it with the math (exl3_moe_wmma.hip:714-716; FACTS-exl3 trap 11).
+  // serialised it with the math.
   unsigned wb[PF][NPW][2][NW];
   v8h ab[PF][MT];
 #pragma unroll
@@ -449,13 +442,13 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
     epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
-                                                        in_run[t], true, lds + rg * 4096, svp, r16);   // 16 KB a group
+                                                        in_run[t], true, lds + rg * 4096, nullptr, r16);   // 16 KB a group
   }
 }
 
 // One workgroup = (128-column block blockIdx.x, MT 16-row tiles from blockIdx.y * 16 MT): one pass, its own rows.
 // Column blocks fastest: the resident workgroups share one row block's activations. REFUTED, the swap (row blocks
-// fastest, to share a column block's weights): 2k prefill exl3_dense 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
+// fastest, to share a column block's weights): 2k prefill 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
 template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false>
 __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_nt_kernel(Exl3iGemm q) {
@@ -693,8 +686,6 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   const int wv = 8 / npw;
   const int K = a->cls[0].cols;
   int64_t smem = 8 * 256 * 4;   // the epilogue's tiles (one matrix, split-K 1)
-  (void)K;
-  if (smem < 0) return (int)smem;
   // MT: one 16-row tile a workgroup at decode, EXL3R4D_NT_MT of them past 16 rows (NPW 2, the shipped arm)
   const int mt = a->T > 16 && npw == 2 ? EXL3R4D_NT_MT : 1;
   const int rg = mt > 1 ? EXL3R4D_NT_RG : 1;
