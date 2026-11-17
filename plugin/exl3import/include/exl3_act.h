@@ -10,8 +10,7 @@
  *          "a8t"     int8, one scale a token row
  *          "a8g<N>"  int8, one scale a token row and N inputs, N a multiple of 128 (a8g128: the measured one)
  *
- * (The int4 mode a4g<N> was the A4 path's; that path is off this branch, A4.md on feat/exl3i-a4. Its spelling is now
- * refused like any other unknown value.)
+ * (The int4 modes are not served: any other spelling is refused like any unknown value.)
  *
  * The architecture plugin reads the key per weight (exl3_act_of) and hands the mode to the op as its parameter
  * "act" (include/exl3_abi.h), every declaration, f16 included: a kernel row constrains "act" to the modes it
