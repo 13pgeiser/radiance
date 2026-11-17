@@ -30,11 +30,6 @@ EXL3I_CX int bpb(int ka, unsigned mask) {
     for (int i = 0; i < 16; i++) b += (int)((mask >> i) & 1u);
     return b;
 }
-EXL3I_CX int S(int q, int ka, unsigned mask) {   /* exl3i_S (the test's reference form) */
-    int s = (q >> 4) * bpb(ka, mask);
-    for (int j = 0; j <= (q & 15); j++) s += d(j, ka, mask);
-    return s;
-}
 EXL3I_CX unsigned salt16(int q) { return (0x9E37u * (unsigned)((q & 15) + 1)) & 0xFFFFu; }
 
 struct Tab {
