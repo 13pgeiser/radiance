@@ -1,8 +1,7 @@
 /* exl3_quant.cpp -- the `exl3i` quantiser: IMPORTS EXL3-V3 trellises (any rate m / 16 in 1/8 steps, codebook mul1i8 or
  * mad) from one exllamav3-layout level directory (src=DIR) into the exl3i encoding (exl3import/include/exl3i_encoding.h)
  * for the qwen35_exl3 architecture of this tree. Nothing is quantised here: the trellis is the level's (our quantizer
- * writes it). The V1 `exl3` importer (exllamav3's mul1 / mcg / 3inst) is not on this branch: its containers have no
- * provider here.
+ * writes it).
  *
  * A name that is not one of the mapped weights is DECLINED (RAD_E_UNSUPPORTED) and the next recipe rule decides it.
  *
