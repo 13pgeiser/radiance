@@ -18,6 +18,9 @@ To support the development of radiance: [Patreon](https://patreon.com/StillDeadC
 
 ## Models
 
+Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B can be converted and served at BF16,
+TP1; see [Qwen3 retrieval](docs/QWEN3-RETRIEVAL.md) for commands and API examples.
+
 | model | container | get it | fleet file |
 |---|---|---|---|
 | Qwen3.8-Flash-Next: IQR-V4 experts, int8 trunk, MTP, vision | `qwen3.8-next-flash-iqr-v4.rad` (113 GiB) | [download](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `tp1.yaml`, `tp2.yaml` |

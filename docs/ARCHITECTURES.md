@@ -7,6 +7,7 @@ plugin claims.
 
 | plugin | id | quantisation | what it serves |
 |---|---|---|---|
+| `arch/qwen3_embed` | `qwen3` | *(empty)* | Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B: causal BF16 text retrieval at TP1, last-token pooling and tied yes/no head ([details](QWEN3-RETRIEVAL.md)) |
 | `arch/llama_fp8` | `llama` | `fp8_e4m3` | the plain LLaMA decoder under the `fp8_e4m3` descriptor; its linears go through `LinearFP8` (`arch/common/rad_fp8.h`), which refuses a block-fp8 weight at load |
 | `arch/llama_dense_fp8` | `llama` | *(empty)* | the same graph from a bf16 checkpoint, linears made IQ8R by a recipe (`data/recipes/minicpm5-2b-iq8r.recipe`) or kept bf16. MiniCPM5-2B |
 | `arch/qwen35_bf16` | `qwen35` | *(empty)* | the Qwen3.5/3.6/3.8 dense hybrid, served bf16 |
