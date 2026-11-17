@@ -1,8 +1,8 @@
-/* exl3quant_test.cpp -- the `exl3` quantiser through its plugin ABI, the way rad-convert drives it: dlopen the
- * built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built here,
- * in C++ (no python): a three-layer EXL3 export in turboderp's layout with a K per tensor
- * (1, 2, 3, 4, 5, 8), one 3inst tensor, one .bias defect, so the one-recipe ladder path (bits absent:
- * K from the source) is what is exercised, beside the explicit-bits checks and the R12 refusals. */
+/* exl3quant_test.cpp -- the `exl3i` quantiser (EXL3-V3's imports) through its plugin ABI, the way rad-convert drives
+ * it: dlopen the built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built
+ * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mul1i8
+ * codebook, the mad and hash stamp forms, and the rows=r16 head. The V1 `exl3` importer is off this branch; its tests
+ * went with it. */
 #include "rad_quant.h"
 #include "exl3_encoding.h"
 #include "exl3i_encoding.h"
@@ -29,10 +29,8 @@ void check(bool ok, const char* what) {
     }
 }
 
-const RadQuantizerInfo* Q = nullptr;
 std::string DIR;   /* the fixture directory */
 
-int64_t trellis_elts(int k, int n, int K) { return (int64_t)(k / 16) * (n / 16) * (16 * K); }
 
 void put(const std::string& rel, const void* p, size_t n) {
     FILE* f = std::fopen((DIR + "/" + rel).c_str(), "wb");
@@ -74,69 +72,6 @@ void st_num(const std::string& name, const std::string& dtype, const std::vector
     st_tensor(name, dtype, shape, b);
 }
 
-/* A fixture projection: the trellis (a symbol per (i, j) by `sym`), suh, svh and the marker. */
-void proj(const std::string& base, int k, int n, int K, const std::string& marker,
-          bool bias = false) {
-    const int64_t nw = trellis_elts(k, n, K);
-    std::vector<char> tr(nw * 2);
-    const int mod = 1 << K;
-    for (int64_t a = 0; a < k / 16; ++a)
-        for (int64_t b = 0; b < n / 16; ++b)
-            for (int w = 0; w < 16; ++w) {
-                const int s = ((int)(a * 16 + w) * 7 + (int)(b * 16) * 3) % mod;
-                const int16_t v = (int16_t)(s * (1 << (K - 1)));   /* any 16*K-bit window: valid */
-                std::memcpy(tr.data() + (a * (n / 16) + b) * (16 * K) * 2 + w * 2, &v, 2);
-            }
-    st_tensor(base + ".trellis", "I16", {k / 16, n / 16, 16 * K}, tr);
-    std::vector<int16_t> suh(k);
-    for (int i = 0; i < k; ++i) suh[i] = (int16_t)(1024 + i);
-    st_num(base + ".suh", "F16", {k}, suh);
-    std::vector<int16_t> svh(n);
-    for (int i = 0; i < n; ++i) svh[i] = (int16_t)(2048 + i);
-    st_num(base + ".svh", "F16", {n}, svh);
-    if (!marker.empty() && marker != "3inst") {
-        const uint32_t m = marker == "mul1" ? 0x83DCD12Du : 0xCBAC1FEDu;
-        st_num(base + "." + marker, "I32", {}, std::vector<int32_t>{(int32_t)m});
-    }
-    if (bias) {
-        std::vector<int16_t> bz(n, 7);
-        st_num(base + ".bias", "F16", {n}, bz);
-    }
-}
-
-void build_fixture() {
-    DIR = std::tmpnam(nullptr);
-    std::string d = DIR;
-    if (std::system(("mkdir -p '" + d + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
-
-    const std::string cfg =
-        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, "
-        "  \"text_config\": { \"num_hidden_layers\": 3 } }";
-    put_str("config.json", cfg);
-
-    proj("model.language_model.layers.0.self_attn.q_proj", 256, 256, 3, "mul1");
-    proj("model.language_model.layers.0.self_attn.k_proj", 256, 256, 2, "mul1");
-    proj("model.language_model.layers.0.self_attn.v_proj", 256, 256, 3, "mul1", true);   /* the .bias defect */
-    proj("model.language_model.layers.1.mlp.gate_proj",   256, 512, 4, "mul1");
-    proj("model.language_model.layers.1.mlp.up_proj",     256, 512, 4, "mul1");
-    proj("model.language_model.layers.1.mlp.down_proj",   256, 256, 4, "mul1");
-    proj("model.language_model.layers.1.linear_attn.in_proj_qkv", 256, 1024, 5, "mul1");
-    proj("model.language_model.layers.1.linear_attn.in_proj_z",   256, 256,  8, "3inst");
-    proj("lm_head", 256, 128, 1, "mul1");
-
-    /* model.safetensors: [8: header len][header json][data] */
-    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
-    for (size_t i = 0; i < st_all.size(); ++i) h += "," + st_all[i].header;
-    h += "}";
-    uint64_t len = (uint64_t)h.size();
-    std::string body;
-    body.append(8, (char)0);
-    for (int i = 0; i < 8; ++i) body[i] = (char)(len >> (8 * i));
-    body += h;
-    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
-    put("model.safetensors", body.data(), body.size());
-}
-
 /* The options, with the string pointers fixed up. */
 struct Opts {
     std::vector<RadParam> p;
@@ -170,159 +105,6 @@ RadQuantWeight weight(const char* name, int64_t rows, int64_t cols) {
     w.cols = cols;
     w.rank = 2;
     return w;
-}
-
-int enc(const std::string& name, int64_t rows, int64_t cols, Opts& o, RadEncoding* e) {
-    RadQuantWeight w = weight(name.c_str(), rows, cols);
-    return Q->encoding(o.data(), o.n(), &w, e);
-}
-
-int dec(const RadEncoding* e, const std::string& name, int64_t rows, int64_t cols,
-       const void* const* planes, std::vector<float>* out) {
-    RadQuantWeight w = weight(name.c_str(), rows, cols);
-    out->assign((size_t)rows * cols, 0.f);
-    return Q->decode(e, &w, planes, 0, rows, out->data());
-}
-
-void test_auto() {   /* bits absent: K from the source, per weight (the ladder path) */
-    Opts o = base(DIR);
-    RadEncoding e;
-
-    check(enc("blk.0.attn_qg.weight", 256, 256, o, &e) == RAD_OK, "auto: attn_qg encodes");
-    int bits = 0, cb = 0, stk = 0;
-    check(exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 3 && cb == EXL3_CB_MUL1,
-          "auto: attn_qg is K=3 mul1");
-    check(enc("blk.0.attn_k.weight", 256, 256, o, &e) == RAD_OK &&
-          exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 2, "auto: attn_k is K=2");
-    check(enc("blk.1.ffn_down.weight", 256, 256, o, &e) == RAD_OK &&
-          exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 4, "auto: ffn_down is K=4");
-    check(enc("blk.1.ssm_qkv.weight", 1024, 256, o, &e) == RAD_OK &&
-          exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 5, "auto: ssm_qkv is K=5");
-    Opts o3 = base(DIR).s("codebook", "3inst");
-    check(enc("blk.1.ssm_z.weight", 256, 256, o3, &e) == RAD_OK &&
-          exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 8 && cb == EXL3_CB_3INST,
-          "auto: ssm_z is K=8 3inst (codebook=3inst)");
-    check(enc("output.weight", 128, 256, o, &e) == RAD_OK &&
-          exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 1, "auto: output.weight is K=1");
-    check(enc("blk.1.ffn_gate_up.weight", 1024, 256, o, &e) == RAD_OK &&
-          exl3_encoding_read(&e, &bits, &cb, &stk) == RAD_OK && bits == 4 && stk == 1 &&
-          e.n_planes == 4, "auto: stacked gate_up is K=4 with the suh.1 plane");
-
-    /* K=1 through the full path: the trellis of the all-zero-symbol head */
-    Opts o1 = base(DIR);
-    RadQuantWeight h = weight("output.weight", 128, 256);
-    check(enc("output.weight", 128, 256, o1, &e) == RAD_OK, "k1: encodes");
-    std::vector<std::vector<char>> plane(4, std::vector<char>(1, 0));
-    const int64_t rb = exl3_codes_row_bytes(256, 1);
-    plane[EXL3_PLANE_CODES].assign((size_t)128 * rb, 0);
-    plane[EXL3_PLANE_SUH].assign(256 * 2, 0);
-    plane[EXL3_PLANE_SVH].assign(128 * 2, 0);
-    void* ptr[4] = { plane[0].data(), plane[1].data(), plane[2].data(), plane[3].data() };
-    check(Q->quantize(o1.data(), o1.n(), &h, nullptr, 0, 128, ptr) == RAD_OK, "k1: quantises");
-
-    /* the imported planes: the codes are the fixture's own trellis through the layout */
-    {
-        std::vector<char> tr(trellis_elts(256, 128, 1) * 2, 0);
-        for (int a = 0; a < 16; ++a)
-            for (int b = 0; b < 8; ++b)
-                for (int w = 0; w < 16; ++w) {
-                    const int s = ((a * 16 + w) * 7 + (b * 16) * 3) % 2;
-                    const int16_t v = (int16_t)(s * 1);
-                    std::memcpy(tr.data() + (a * 8 + b) * 16 * 2 + w * 2, &v, 2);
-                }
-        std::vector<char> want((size_t)128 * rb);
-        check(exl3_record_to_codes(reinterpret_cast<const uint16_t*>(tr.data()), 128, 256, 1,
-                                  reinterpret_cast<uint8_t*>(want.data()), rb) == EXL3_OK,
-              "k1: the layout repacks the fixture");
-        check(std::memcmp(want.data(), plane[EXL3_PLANE_CODES].data(), want.size()) == 0,
-              "k1: the imported codes plane is the source trellis");
-    }
-    /* suh/svh verbatim: the fixture's suh[i] = 1024+i, svh[i] = 2048+i, f16 */
-    {
-        int16_t v;
-        std::memcpy(&v, plane[EXL3_PLANE_SUH].data() + 10 * 2, 2);
-        check(v == 1034, "k1: suh is the source's");
-        std::memcpy(&v, plane[EXL3_PLANE_SVH].data() + 5 * 2, 2);
-        check(v == 2053, "k1: svh is the source's");
-    }
-    std::vector<float> out;
-    check(dec(&e, "output.weight", 128, 256,
-              (const void* const*)ptr, &out) == RAD_OK, "k1: the plugin decodes");
-    /* the substrate's own decode of the same planes agrees */
-    Exl3View vv;
-    std::memset(&vv, 0, sizeof vv);
-    vv.rows = 128; vv.cols = 256; vv.bits = 1; vv.codebook = EXL3_CB_MUL1;
-    vv.codes = reinterpret_cast<const uint8_t*>(plane[EXL3_PLANE_CODES].data());
-    vv.suh = reinterpret_cast<const uint16_t*>(plane[EXL3_PLANE_SUH].data());
-    vv.svh = reinterpret_cast<const uint16_t*>(plane[EXL3_PLANE_SVH].data());
-    std::vector<float> ref(128 * 256);
-    check(exl3_decode_rows(&vv, 0, 128, ref.data()) == EXL3_OK, "k1: the substrate decodes");
-    float mx = 0;
-    for (size_t i = 0; i < out.size(); ++i) mx = std::fmax(mx, std::fabs(out[i] - ref[i]));
-    check(mx < 1e-30f, "k1: plugin decode equals the substrate's on the same planes");
-}
-
-void test_explicit() {
-    Opts ok2 = base(DIR).i("bits", 3);
-    Opts bad2 = base(DIR).i("bits", 2);
-    RadEncoding e;
-    check(enc("blk.0.attn_qg.weight", 256, 256, ok2, &e) == RAD_OK, "explicit: bits=3 on the K=3 tensor");
-    check(enc("blk.0.attn_qg.weight", 256, 256, bad2, &e) == RAD_E_DTYPE,
-          "explicit: bits=2 on the K=3 tensor is E_DTYPE");
-    Opts bad9 = base(DIR).i("bits", 9);
-    check(enc("blk.0.attn_qg.weight", 256, 256, bad9, &e) == RAD_E_INVAL, "bits=9 is E_INVAL");
-    Opts mcg = base(DIR).s("codebook", "mcg");
-    check(enc("blk.0.attn_qg.weight", 256, 256, mcg, &e) == RAD_E_DTYPE,
-          "codebook=mcg on a mul1 source is E_DTYPE");
-    Opts no3 = base(DIR).s("codebook", "3inst");
-    check(enc("blk.1.ssm_z.weight", 256, 256, no3, &e) == RAD_OK, "codebook=3inst on the 3inst tensor");
-    Opts nosrc;
-    nosrc.i("bits", 3);
-    check(enc("blk.0.attn_qg.weight", 256, 256, nosrc, &e) == RAD_E_INVAL, "src= required");
-}
-
-void test_refusals() {
-    Opts o = base(DIR);
-    RadEncoding e;
-    /* the .bias is refused in quantize (the encoding sees name + shape + options alone) */
-    check(enc("blk.0.attn_v.weight", 256, 256, o, &e) == RAD_OK, "attn_v (with .bias) encodes");
-    {
-        std::vector<std::vector<char>> plane(4, std::vector<char>(1, 0));
-        const int64_t rb = exl3_codes_row_bytes(256, 3);
-        plane[EXL3_PLANE_CODES].assign((size_t)256 * rb, 0);
-        plane[EXL3_PLANE_SUH].assign(256 * 2, 0);
-        plane[EXL3_PLANE_SVH].assign(256 * 2, 0);
-        void* ptr[4] = { plane[0].data(), plane[1].data(), plane[2].data(), plane[3].data() };
-        RadQuantWeight w = weight("blk.0.attn_v.weight", 256, 256);
-        check(Q->quantize(o.data(), o.n(), &w, nullptr, 0, 256, ptr) == RAD_E_UNSUPPORTED,
-              "a .bias in the source is E_UNSUPPORTED in quantize");
-    }
-    check(enc("blk.7.attn_qg.weight", 256, 256, o, &e) == RAD_E_NOTFOUND,
-          "layer 7 of a 3-layer source is E_NOTFOUND");
-    check(enc("foo.weight", 256, 256, o, &e) == RAD_E_UNSUPPORTED, "an unmapped name is E_UNSUPPORTED");
-    check(enc("blk.0.ssm_in.weight", 10416, 256, o, &e) == RAD_E_UNSUPPORTED,
-          "ssm_in is refused by name");
-    check(enc("blk.0.attn_qg.weight", 300, 256, o, &e) == RAD_E_SHAPE,
-          "rows not in 128s is E_SHAPE");
-    check(enc("blk.0.attn_qg.weight", 256, 257, o, &e) == RAD_E_SHAPE, "cols not in 128s is E_SHAPE");
-    RadQuantWeight rbw = weight("blk.0.attn_qg.weight", 256, 256);
-    check(Q->row_block(nullptr, 0, &rbw) == 0, "row_block is 0");
-}
-
-void test_quantize_partial() {
-    Opts o = base(DIR);
-    RadEncoding e;
-    check(enc("blk.0.attn_qg.weight", 256, 256, o, &e) == RAD_OK, "enc");
-    std::vector<std::vector<char>> plane(4, std::vector<char>(1, 0));
-    const int64_t rb = exl3_codes_row_bytes(256, 3);
-    plane[EXL3_PLANE_CODES].assign((size_t)256 * rb, 0);
-    plane[EXL3_PLANE_SUH].assign(256 * 2, 0);
-    plane[EXL3_PLANE_SVH].assign(256 * 2, 0);
-    void* ptr[4] = { plane[0].data(), plane[1].data(), plane[2].data(), plane[3].data() };
-    RadQuantWeight w = weight("blk.0.attn_qg.weight", 256, 256);
-    check(Q->quantize(o.data(), o.n(), &w, nullptr, 0, 128, ptr) == RAD_E_STATE,
-          "a partial row range is E_STATE");
-    check(Q->quantize(o.data(), o.n(), &w, nullptr, 0, 256, ptr) == RAD_OK, "whole: quantises");
 }
 
 /* ------------------------------------------------------------------ exl3i (any rate, mul1 / mul1i8) */
@@ -445,8 +227,8 @@ void test_exl3i() {
     Opts nocb = base(DIRI);
     check(enc_i("blk.0.ffn_down.weight", 128, 256, nocb, &e) == RAD_E_INVAL, "exl3i: codebook= is required");
     Opts plain = base(DIRI);
-    plain.s("codebook", "mul1");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i: codebook against stamp.json");
+    plain.s("codebook", "mad");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i: codebook against stamp.json (mad on an i8 level)");
     Opts r25 = base(DIRI), r225 = base(DIRI), rbad = base(DIRI);
     r25.s("codebook", "mul1i8").s("rate", "2.5");
     r225.s("codebook", "mul1i8").s("rate", "2.25");
@@ -524,9 +306,8 @@ void test_exl3i() {
     }
 }
 
-/* ------------------------------------------------------------------ exl3i, codebook mul1i4 (ourq --codebook i4) */
+/* ------------------------------------------------------------------ the level builder (mad's and the i4 stamp's sources) */
 
-std::string DIRI4, DIRI8C;   /* ourq levels stamped i4 (the i4 ladder) and i8c (no exl3i codebook) */
 std::vector<char> TR4_DOWN, TR4_GATE, TR4_UP, TR4_O;
 
 /* a one-file level in `dir` with the given stamp.json; fills the trellises it is asked for */
@@ -552,110 +333,6 @@ void build_level_i4(std::string* dir, const char* stamp, bool full) {
     for (auto& t : st_all) body.append(t.data.data(), t.data.size());
     put("model.safetensors", body.data(), body.size());
     DIR = save;
-}
-
-/* the int4 grid: 16 half-integer levels (q + 0.5) ST4, q in -8..7 */
-bool on_i4_grid(const std::vector<float>& w) {
-    for (float x : w) {
-        const float q = x / EXL3I_I4_ST - 0.5f;
-        const float r = std::nearbyint(q);
-        if (r < -8 || r > 7 || std::fabs(q - r) > 1e-2f) return false;
-    }
-    return true;
-}
-
-void test_exl3i_i4() {
-    build_level_i4(&DIRI4, "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"i8\"}}, "
-                          "{\"stamp\": \"y\", \"args\": {\"codebook\": \"i4\"}}]", true);
-    build_level_i4(&DIRI8C, "[{\"stamp\": \"z\", \"args\": {\"codebook\": \"i8c\"}}]", false);
-    Opts o = base(DIRI4);
-    o.s("codebook", "mul1i4");
-    RadEncoding e;
-    int m = 0, cb = 0, stk = 0;
-    int64_t r = 0, c = 0;
-
-    /* encodings: the transform names the codebook, the rate from the trellis */
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i i4: down encodes");
-    check(exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 32 && cb == EXL3I_CB_MUL1I4 && !stk &&
-          r == 128 && c == 256, "exl3i i4: down is K2 mul1i4 [128, 256]");
-    check(!std::strcmp(e.transform, "mul1i4/h128/k2"), "exl3i i4: transform spelling mul1i4/h128/k2");
-    check(rad_enc_valid(&e) == 1, "exl3i i4: the encoding is valid for the core");
-    check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, o, &e) == RAD_OK &&
-          exl3i_encoding_read(&e, &m, &cb, &stk, nullptr, nullptr) == RAD_OK && m == 48 && stk == 1 &&
-          cb == EXL3I_CB_MUL1I4 && !std::strcmp(e.transform, "mul1i4/h128/k3"), "exl3i i4: gate_up stacked K3");
-    check(enc_i("blk.0.attn_output.weight", 128, 128, o, &e) == RAD_OK &&
-          !std::strcmp(e.transform, "mul1i4/h128/k0.5"), "exl3i i4: sub-1 K0.5");
-
-    /* refusals: the stamp says i4, so mul1 / mul1i8 are refused; an i8c level has no exl3i codebook */
-    Opts o8 = base(DIRI4), o1 = base(DIRI4), oc = base(DIRI8C), oc8 = base(DIRI8C), obad = base(DIRI4);
-    o8.s("codebook", "mul1i8");
-    o1.s("codebook", "mul1");
-    oc.s("codebook", "mul1i4");
-    oc8.s("codebook", "mul1i8");
-    obad.s("codebook", "mul1i2");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, o8, &e) == RAD_E_DTYPE, "exl3i i4: codebook=mul1i8 on an i4 level");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, o1, &e) == RAD_E_DTYPE, "exl3i i4: codebook=mul1 on an i4 level");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, oc, &e) == RAD_E_DTYPE, "exl3i i4: an i8c level, codebook=mul1i4");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, oc8, &e) == RAD_E_DTYPE, "exl3i i4: an i8c level, codebook=mul1i8");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, obad, &e) == RAD_E_INVAL, "exl3i i4: codebook=mul1i2 is E_INVAL");
-    /* the i8 level (test_exl3i's) refuses mul1i4 */
-    Opts o48 = base(DIRI);
-    o48.s("codebook", "mul1i4");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, o48, &e) == RAD_E_DTYPE, "exl3i i4: codebook=mul1i4 on an i8 level");
-
-    /* the import: down K2, W_hat = the source's tiles in mul1i4, every value on the int4 grid; decode hook = oracle */
-    {
-        check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i i4: down encodes (2)");
-        std::vector<std::vector<char>> pl;
-        check(quant_i(e, "blk.0.ffn_down.weight", 128, 256, o, &pl) == RAD_OK, "exl3i i4: down imports");
-        const auto ref = what_from_source(TR4_DOWN, 256, 128, 32, EXL3I_CB_MUL1I4);
-        Exl3iView v{};
-        v.rows = 128; v.cols = 256; v.m = 32; v.cb = EXL3I_CB_MUL1I4;
-        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
-        std::vector<float> got((size_t)128 * 256);
-        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref,
-              "exl3i i4: W_hat from the record = W_hat from the source's tiles");
-        check(on_i4_grid(got), "exl3i i4: every W_hat value is on the int4 grid");
-        const auto ref8 = what_from_source(TR4_DOWN, 256, 128, 32, EXL3I_CB_MUL1I8);
-        check(ref8 != ref, "exl3i i4: the mul1i8 reading of the same record differs");
-        std::vector<const void*> cp;
-        for (auto& p : pl) cp.push_back(p.data());
-        RadQuantWeight w = weight("blk.0.ffn_down.weight", 128, 256);
-        std::vector<float> full((size_t)128 * 256), want((size_t)128 * 256);
-        v.suh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SUH].data());
-        v.svh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SVH].data());
-        check(QI->decode(&e, &w, cp.data(), 0, 128, full.data()) == RAD_OK, "exl3i i4: the decode hook decodes");
-        check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i i4: decode hook = the oracle");
-    }
-    /* stacked K3: gate rows then up rows, in mul1i4 */
-    {
-        check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, o, &e) == RAD_OK, "exl3i i4: gate_up encodes (2)");
-        std::vector<std::vector<char>> pl;
-        check(quant_i(e, "blk.0.ffn_gate_up.weight", 512, 128, o, &pl) == RAD_OK, "exl3i i4: gate_up imports");
-        const auto g = what_from_source(TR4_GATE, 128, 256, 48, EXL3I_CB_MUL1I4);
-        const auto u = what_from_source(TR4_UP, 128, 256, 48, EXL3I_CB_MUL1I4);
-        Exl3iView v{};
-        v.rows = 512; v.cols = 128; v.m = 48; v.cb = EXL3I_CB_MUL1I4;
-        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
-        std::vector<float> got((size_t)512 * 128);
-        check(exl3i_decode_what_rows(&v, 0, 512, got.data()) == 0 &&
-              std::vector<float>(got.begin(), got.begin() + 256 * 128) == g &&
-              std::vector<float>(got.begin() + 256 * 128, got.end()) == u, "exl3i i4: gate rows then up rows");
-        check(on_i4_grid(got), "exl3i i4: gate_up on the int4 grid");
-    }
-    /* sub-1 K0.5: the salted 0-bit steps read the int4 grid too */
-    {
-        check(enc_i("blk.0.attn_output.weight", 128, 128, o, &e) == RAD_OK, "exl3i i4: attn_output encodes");
-        std::vector<std::vector<char>> pl;
-        check(quant_i(e, "blk.0.attn_output.weight", 128, 128, o, &pl) == RAD_OK, "exl3i i4: attn_output imports");
-        const auto ref = what_from_source(TR4_O, 128, 128, 8, EXL3I_CB_MUL1I4);
-        Exl3iView v{};
-        v.rows = 128; v.cols = 128; v.m = 8; v.cb = EXL3I_CB_MUL1I4;
-        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
-        std::vector<float> got((size_t)128 * 128);
-        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref && on_i4_grid(got),
-              "exl3i i4: K0.5 W_hat = the source's tiles, on the grid");
-    }
 }
 
 /* ------------------------------------------------------------------ exl3i, codebook mad (#177-02 / -03) */
@@ -819,23 +496,16 @@ int main(int argc, char** argv) {
     check(ver() == RAD_ABI_VERSION, "the plugin's ABI matches this radiance");
     const RadPluginInfo* pi = inf();
     check(pi && pi->kind == RAD_PLUGIN_QUANT && !std::strcmp(pi->name, "exl3_quant"), "it is the quant plugin");
-    check(nq() == 2, "two quantisers");
-    Q = at(0);
-    check(Q && !std::strcmp(Q->name, "exl3"), "rad_quant_at(0) is exl3");
-    QI = at(1);
-    check(QI && !std::strcmp(QI->name, "exl3i") && QI->decode, "rad_quant_at(1) is exl3i, with a decoder");
+    check(nq() == 1, "one quantiser");
+    QI = at(0);
+    check(QI && !std::strcmp(QI->name, "exl3i") && QI->decode, "rad_quant_at(0) is exl3i, with a decoder");
+    check(at(1) == nullptr, "no second quantiser (the V1 exl3 importer is off this branch)");
 
-    build_fixture();
-    test_auto();
-    test_explicit();
-    test_refusals();
-    test_quantize_partial();
     test_exl3i();
-    test_exl3i_i4();
     test_exl3i_mad();
     test_exl3i_r16();
 
-    for (const std::string* d : {&DIR, &DIRI, &DIRI4, &DIRI8C, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
+    for (const std::string* d : {&DIRI, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());
