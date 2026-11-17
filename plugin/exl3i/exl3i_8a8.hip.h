@@ -1,8 +1,6 @@
-// exl3i_8a8.hip.h -- radiance's i8a8 prefill tile (libr4d/r4d_gemm_8a8_prefill.h gemm_8a8_prefill_body, with the
-// pieces of libr4d/r4d_fp8_wmma.h, r4d_fp8_frag.h and r4d_common.h it uses), copied from radiance v1.17.0
-// (19d4e8fe), Apache-2.0 (the repository's LICENSE), for exl3i's A8 path (exl3i_a8.h). A plugin links only the ABI
-// headers, so the tile is carried here; libr4d's own measurements and layout notes are in that header and are not
-// repeated. What is the same, line for line: the block (128 weight rows x 128 activation rows, eight waves as 4
+// exl3i_8a8.hip.h -- the i8a8 prefill tile for exl3i's A8 path (exl3i_a8.h): a radiance tile copied here (Apache-2.0,
+// the repository's LICENSE), because a plugin links only the ABI headers. The tile's measurements and layout notes are in
+// the radiance source and are not repeated. What is the same, line for line: the block (128 weight rows x 128 activation rows, eight waves as 4
 // weight x 2 activation, a wave 2 x 4 tiles of 16 x 16), the weight read from the fragment-order plane straight into
 // registers, the activation staged through LDS (two threads a row, double-buffered, padded pitch, one barrier a
 // staged tile), the raster grouping (kGroupM), the int8 WMMA, and the RB 32 fold (each 128-K block's int32 sums
@@ -21,7 +19,7 @@
 
 namespace exl3i_8a8 {
 
-// ---- r4d_common.h / r4d_fp8_wmma.h / r4d_fp8_frag.h (the parts used) --------------------------------------------
+// ---- the device helpers the tile uses ---------------------------------------------------------------------------
 typedef int   i2v __attribute__((ext_vector_type(2)));
 typedef float f8v __attribute__((ext_vector_type(8)));
 typedef int   i8v __attribute__((ext_vector_type(8)));
@@ -107,12 +105,12 @@ __device__ __forceinline__ uint32_t bf16x2_rne(float lo, float hi) {
     return __builtin_amdgcn_perm(bf16_hi_rne(hi), bf16_hi_rne(lo), 0x07060302u);
 }
 
-__device__ __forceinline__ float x16(float v) {   // lane ^ 16 (v_permlanex16_b32, as exl3r4d's x16_f)
+__device__ __forceinline__ float x16(float v) {   // lane ^ 16 (v_permlanex16_b32, as x16_f in exl3r4d_common.hip.h)
     return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v),
                                                                   0x76543210, (int)0xFEDCBA98, false, false));
 }
 
-// ---- the prefill tile's geometry (r4d_gemm_8a8_prefill.h) --------------------------------------------------------
+// ---- the prefill tile's geometry --------------------------------------------------------
 constexpr uint32_t kPTW = 2, kPTA = 4, kPWW = 4, kPWA = 2;
 constexpr uint32_t kPBN = kPWW * kPTW * 16, kPBM = kPWA * kPTA * 16;
 constexpr uint32_t kPWaves = kPWW * kPWA;

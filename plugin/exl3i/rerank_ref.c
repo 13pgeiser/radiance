@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const float kRS = 0.08838834764831845f;   /* exl3r4d's RS, 1 / sqrt(128) */
+static const float kRS = 0.08838834764831845f;   /* 1 / sqrt(128) */
 
 static float act_f(uint16_t b, int f16) {
     if (f16) return exl3_half_to_float(b);

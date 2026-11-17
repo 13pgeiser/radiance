@@ -1,5 +1,5 @@
-/* nt.c -- exl3i_dense's host side: the operand checks, the argument block (exl3r4d's, filled as exl3r4d's nt.c fills
- * it, plus the rate), the GSCR region's scratch, the A8 path's dispatch and arena (exl3i_a8.h), and the weight's layout
+/* nt.c -- exl3i_dense's host side: the operand checks, the argument block (the GEMM kernels'
+ * layout, plus the rate), the GSCR region's scratch, the A8 path's dispatch and arena (exl3i_a8.h), and the weight's layout
  * hooks.
  *
  * THE PATHS. act f16 (row exl3i_gemm_nt): nt_pass, T2 from EXL3R4D_T2_MIN rows. act a8t / a8g<G> (row
@@ -7,14 +7,14 @@
  * then per column chunk wdec8 and the i8a8 GEMM); below, the f16 path's nt_pass (never T2: the A8 arena is sized
  * for the A8 path), the same stored weight.
  *
- * R16 (exl3i_encoding.h version 3): a weight whose rows are stored in R16 order (the head) gets the record dtype
+ * R16 (the encoding's /r16 row order): a weight whose rows are stored in R16 order (the head) gets the record dtype
  * EXL3I_DT_TILES_R16 from the layout hook; the f16 row's launch then writes output s at row exl3i_r16_row(s, N)
- * (Exl3iGemm.r16, the epilogue's store). The A8 row refuses it, but for a mad weight at a8g128 (#177-02): the
+ * (Exl3iGemm.r16, the epilogue's store). The A8 row refuses it, but for a mad weight at a8g128: the
  * byte-sum GEMV at 1 .. 8 rows (its epilogue is nt_pass's), the f16 path above (the A8 tile has no R16 store).
  *
  * THE STORED RECORD. The container's record plane (include/exl3i_encoding.h) is a table of 16-row groups, each its
  * cols/16 tiles in k order: tile (tk, tn) at word (tn kt + tk) W, W = m / 2 (row-sliceable). The kernel reads
- * exl3r4d's order, k-major: tile (tk, tn) at (tk nt + tn) W. The relayout moves whole tiles (W words each), nothing
+ * the kernels' k-major order: tile (tk, tn) at (tk nt + tn) W. The relayout moves whole tiles (W words each), nothing
  * inside a tile changes; unrelayout moves them back. */
 #include "exl3i.h"
 #include "exl3i_dev.h"
@@ -25,7 +25,7 @@
 #include <string.h>
 
 #ifndef EXL3I_NPW
-#define EXL3I_NPW 2   /* column tiles a wave (exl3r4d's shipped arm) */
+#define EXL3I_NPW 2   /* column tiles a wave (the shipped arm) */
 #endif
 #ifndef EXL3I_MAD_NPW
 #define EXL3I_MAD_NPW 2   /* the byte-sum GEMV's (exl3i_mad.hip.h; the same macro there) */
@@ -39,7 +39,7 @@ static int64_t flat_width(const RadTensor* t) {
     return t->stride[0] >= w ? w : -1;
 }
 
-/* The geometry and the operands: exl3r4d's checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
+/* The geometry and the operands: the checks (K, N in 128s, N in 256s with suh.1, f16 / bf16 a, bf16 / f16 / f32
  * y, the alignments) plus the rate, the codebook and the act mode: f16; an A8 mode on mul1i8 or mad (the int8 plane is
  * their grid) whose group divides K. */
 static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTensor** y, const RadTensor** tr,
@@ -364,7 +364,7 @@ static int64_t ks_scratch(const Exl3iGeom* g, int64_t total) {
     return kb > 0 && need > total ? need : total;
 }
 
-/* act f16, exl3r4d's: the region [T][2K] f16, 256-B aligned, and T2's decoded chunk from EXL3R4D_T2_MIN rows.
+/* act f16: the region [T][2K] f16, 256-B aligned, and T2's decoded chunk from EXL3R4D_T2_MIN rows.
  * An A8 mode: the A8 arena at M (exl3i_a8.h; the region alone below EXL3I_A8_MIN_ROWS). -1: a geometry no path serves. */
 int64_t exl3i_nt_scratch(const RadArgs* a) {
     Exl3iGeom g;
@@ -582,7 +582,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
 
 /* exl3i_actq's weights: s0 .. s3 are exl3i weights' suh / suh.1 planes, which exl3i_dense stores as "exl3i.f16.vec" (a
  * copy, 256-B aligned: exl3i_nt_layout); a weight is stored once, so this row asks for the same form. The rmsnorm gain g
- * is read as it is (libr4d's rmsnorm row reads it so too). */
+ * is read as it is (the rmsnorm row reads it so too). */
 static int aq_check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
                     const RadTensor* planes, int n_planes) {
     int64_t M, K, er, ec;

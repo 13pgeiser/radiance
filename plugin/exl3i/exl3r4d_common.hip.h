@@ -164,7 +164,7 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
 // ----------------------------------------------------------------------------- trellis decode
 
 #ifndef EXL3_MUL24
-#define EXL3_MUL24 0  // 1: the state hash as two v_mul_u32_u24 + v_lshl_add_u32 instead of one v_mul_lo_u32 (lever L7)
+#define EXL3_MUL24 0  // 1: the state hash as two v_mul_u32_u24 + v_lshl_add_u32 instead of one v_mul_lo_u32
 #endif
 static __device__ __forceinline__ unsigned state_hash(unsigned x) {  // x < 2^16
 #if EXL3_MUL24
@@ -462,7 +462,7 @@ constexpr int kHrotStage = 16384;
 template <int NPW, int MATS>
 static __host__ __device__ constexpr int epi_opw() { return 8 * MATS / NPW >= 8 ? 1 : 8 / (8 * MATS / NPW); }
 
-// Playbook E1 (EXL3R4D_SVH_EARLY): the epilogue's svh loads issued in the prologue, before the K loop, and carried
+// EXL3R4D_SVH_EARLY: the epilogue's svh loads issued in the prologue, before the K loop, and carried
 // as raw f16 (svp[o][m]: output tile o of the wave, matrix m), instead of a global round trip after the reduction
 // barrier on every workgroup's tail. A wave past the block's 8 tiles (WV 16) loads tile 7's: never used.
 template <int NPW, int MATS>
@@ -630,12 +630,12 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           load_h8(w.svh + n0, sv);
         }
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
-        if (p.y_dt == 2) {  // gemm_exl3_nt's f16 y
+        if (p.y_dt == 2) {  // the dense GEMM's f16 y
           union { _Float16 hv[8]; v4u u; } oh;
 #pragma unroll
           for (int e = 0; e < 8; e++) oh.hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
           *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = oh.u;
-        } else if (p.y_dt == 1) {  // gemm_exl3_nt's f32 y (the logits): the same values, unrounded
+        } else if (p.y_dt == 1) {  // the dense GEMM's f32 y (the logits): the same values, unrounded
           v4f o0, o1;
 #pragma unroll
           for (int e = 0; e < 4; e++) {

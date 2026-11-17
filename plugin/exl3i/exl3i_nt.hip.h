@@ -491,8 +491,8 @@ __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
 // barrier a chunk; row blocks grouped (GROUP) so the workgroups in flight share a column block's weight in L2.
 // Per output: one WMMA a 16 k in ascending order from zero, the same fragments as nt_pass; the epilogue is
 // epilogue_block with nt_pass's EPIC sum order, so the output is BYTE-IDENTICAL to nt_pass (checked: ntbench
-// out-hash at 600..2048 rows, every K, gate_up/down/GDN/head shapes; calib-A KLD scores byte-identical at TP1 and TP2,
-// and on a 64k-token document). Below EXL3R4D_T2_MIN rows nt_pass is faster (the whole weight's decode is a fixed
+// out-hash at 600..2048 rows, every K, gate_up/down/GDN/head shapes; KLD scores byte-identical at TP1 and TP2, and on a 64k-token
+// document). Below EXL3R4D_T2_MIN rows nt_pass is faster (the whole weight's decode is a fixed
 // cost; crossover ~450-512 rows). EXL3R4D_T2_OFF=1 (env) forces nt_pass.
 // gfx1201: gate_up 2048x34816x5120 k4 8.08 -> 6.74 ms, down 4.33 -> 3.65, head 248320 rows 65.9 -> 48.1; the GEMM core
 // alone ~130-137 TFLOPS (85% of the card's sustained f16 WMMA peak, 158). Standalone core: kldtool/bench/tlgemm.hip.
@@ -674,9 +674,9 @@ static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false) {
   }
 }
 
-// The dense linear over one weight at rate policy R: exl3r4d_launch_nt's body (any M, MT tiles past 16 rows, T2 from
+// The dense linear over one weight at rate policy R (any M, MT tiles past 16 rows, T2 from
 // EXL3R4D_T2_MIN rows when the scratch holds the decoded chunk). The nt / wdec kernels take the Exl3iGemm (the rate),
-// the prep and T2 GEMM kernels exl3r4d's block. EXL3I_T2_OFF=1 (env) forces nt_pass. RAD_OK or a negative RAD_E_*.
+// the prep and T2 GEMM kernels share its block. EXL3I_T2_OFF=1 (env) forces nt_pass. RAD_OK or a negative RAD_E_*.
 template <class R>
 static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   const Exl3r4dGemm* a = &qa->g;
@@ -697,7 +697,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   Exl3iGemm q = *qa;
   q.g.sk = sk;
   Exl3r4dGemm& p = q.g;
-  void* args[] = {&p};    // the prep and T2 GEMM kernels: exl3r4d's block
+  void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
   void* qargs[] = {&q};   // the nt and wdec kernels: the block and the rate
   // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
   bool ks = mt == 1 && a->T <= 16 && qa->ksn > 1 && qa->part && a->y_cols / 128 <= EXL3I_KCTR_N;
@@ -709,9 +709,9 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   const void* fn = nt_fn<R>(npw, mt, ks, dot);
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
-  // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3r4d_nt_scratch sizes both).
+  // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3i_nt_scratch sizes both).
   // T2 picks a workgroup's activation half once per T2_BN columns, so a stacked weight takes it only with its seam on a
-  // block boundary (N/2 % 256; every trunk gate_up has it); otherwise nt_pass, whose seam is per 128 columns (w34: at
+  // block boundary (N/2 % 256; every trunk gate_up has it); otherwise nt_pass, whose seam is per 128 columns (at
   // N 256 stacked T2 read the gate half for the up rows)
   if (a->T >= EXL3R4D_T2_MIN && a->raw && !getenv("EXL3I_T2_OFF") && a->y_cols % T2_BN == 0 && K % (16 * T2_KC) == 0 &&
       (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
@@ -759,7 +759,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
 }
 #endif  // EXL3R4D_NCLS == 2 && !EXL3R4D_GD4
 
-// Every rate of codebook CB: integer K through exl3r4d's plan, the rest through the run-time plan.
+// Every rate of codebook CB: integer K through Plan<BITS>, the rest through the plan table.
 template <int CB>
 static int exl3i_launch_cb(const Exl3iGemm* a, int npw, void* stream) {
   const int m = a->m;

@@ -110,7 +110,7 @@ EXL3I_A8_HD int64_t exl3i_i8plane_off(int64_t n, int64_t k, int64_t K) {
     return (rt * (K >> 6) + ks) * 1024 + lane * 32 + 8 * t + j;
 }
 
-/* ---- the f16 decode fragment (exl3r4d decode_frag, the T2 plane's unit) ----
+/* ---- the f16 decode fragment (decode_frag of exl3r4d_common.hip.h, the T2 plane's unit) ----
  * Lane l's element e of a 16 x 16 tile is W_hat[k = 8 (e >> 2) + 4 (l >> 4) + (e & 3)][n = l & 15]. */
 EXL3I_A8_HD int exl3i_frag16_k(int lane, int e) { return 8 * (e >> 2) + 4 * (lane >> 4) + (e & 3); }
 

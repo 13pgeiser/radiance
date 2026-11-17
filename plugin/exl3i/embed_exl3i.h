@@ -1,6 +1,6 @@
 /* embed_exl3i.h -- `embed_exl3i`, the token-embedding gather from an exl3i (EXL3-V3 trellis) table, served from the
  * stored form: the record, suh and svh exactly as the container holds them (exl3import/include/exl3i_encoding.h), no
- * load-time expansion (#174-02).
+ * load-time expansion.
  *
  * The table is what the exl3i importer writes for
  *

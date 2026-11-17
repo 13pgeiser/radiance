@@ -26,7 +26,7 @@
 
 namespace {
 
-constexpr float kRS = 0.08838834764831845f;   // exl3r4d's RS
+constexpr float kRS = 0.08838834764831845f;   // 1 / sqrt(128)
 constexpr unsigned kMul1Marker = 0x83DCD12Du;
 
 __device__ __forceinline__ float h2f(uint16_t b) { return (float)__builtin_bit_cast(_Float16, b); }

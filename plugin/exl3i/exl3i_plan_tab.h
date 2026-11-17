@@ -1,9 +1,9 @@
 /* exl3i_plan_tab.h -- the fractional and sub-1 rates' lane plans (exl3i_plan.h) as a table built at compile time, so
  * a kernel reads its lane's plan (four dwords) instead of computing it: RateFrac's run-time plan was ~1000 VALU a lane
  * (S() loops, % WORDS), paid once a wave, and wdec8 / T2's wdec run a wave per 1-4 tiles, so at K2.5 the plan
- * cost more than the decode (#147: wdec8 K2.5 1.35x K4's time per layer, up to 2.85x on gdn_z).
+ * cost more than the decode (wdec8 at K2.5 takes 1.35x K4's time per layer, up to 2.85x on gdn_z).
  *
- * Entry [m / 2][lane], m even 2..126 (integer m's rows are zero: RateInt keeps exl3r4d's plan): per run r,
+ * Entry [m / 2][lane], m even 2..126 (integer m's rows are zero: RateInt keeps Plan<BITS>): per run r,
  * d[2r] = woff[r][0] | woff[r][1] << 8 | woff[r][2] << 16 | shift[r] << 24 and d[2r + 1] = off[r][0..3] as bytes;
  * xr (sub-1 only, m < 16) in its own table [m / 2][lane][r] = xr[r][0..1] | ..., two dwords a run. Bit for bit
  * exl3i_plan()'s fields (tests/exl3i_plan_tab_test.cpp checks every rate and lane on the host). C++17 constexpr: the

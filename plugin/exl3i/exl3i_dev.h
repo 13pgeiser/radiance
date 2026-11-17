@@ -1,5 +1,5 @@
-/* exl3i_dev.h -- what exl3i's host side (nt.c) hands its device side (exl3i_nt_cb*.hip): exl3r4d's argument block
- * (exl3r4d_dev.h, the dense op's fields exactly as exl3r4d fills them) and the rate. Passed by value (< 768 B). */
+/* exl3i_dev.h -- what exl3i's host side (nt.c) hands its device side (exl3i_nt_cb*.hip): the dense GEMM's argument
+ * block (exl3r4d_dev.h: the dense op's fields) and the rate. Passed by value (< 768 B). */
 #ifndef EXL3I_DEV_H
 #define EXL3I_DEV_H
 
