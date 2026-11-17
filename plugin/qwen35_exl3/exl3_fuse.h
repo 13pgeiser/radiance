@@ -1,4 +1,4 @@
-/* exl3_fuse.h -- the step's small-op fusions (#179): radiance ops libr4d serves that replace a chain of the blocks' own
+/* exl3_fuse.h -- the step's small-op fusions: radiance ops libr4d serves that replace a chain of the blocks' own
  * unfused ops, each declared only where a loaded library resolves it (the chain runs otherwise).
  *
  *   addnorm  a block's residual add (x += h) folded into the next block's input norm, or the final norm: add_rmsnorm,

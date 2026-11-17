@@ -7,7 +7,7 @@
  * The gate and beta projections (a / b) are plain bf16 by default, two gemm_nt launches. A container that holds
  * them as one trellis weight `ssm_ab` (Config::ab_rows > 0: a's rows, b's, then padding to a multiple of 128, as the
  * quantizer's LDLQ needs) serves them as one exl3 / exl3i projection in the qkv / z input group (its activation
- * mode, its plane of the group's AQ site), and the GDN ops read a and b as column views of its output (#178-02).
+ * mode, its plane of the group's AQ site), and the GDN ops read a and b as column views of its output.
  */
 #ifndef RAD_BLOCK_GDN_EXL3_H
 #define RAD_BLOCK_GDN_EXL3_H
@@ -36,7 +36,6 @@ struct GdnEXL3 {
         int64_t k_dim()    const { return n_head_k * head_k; }
         int64_t v_dim()    const { return n_head_v * head_v; }
         int64_t conv_dim() const { return 2 * k_dim() + v_dim(); }
-        int64_t in_dim()   const { return conv_dim() + a_rows + b_rows; }
     };
 
     struct Wire {
@@ -60,8 +59,6 @@ struct GdnEXL3 {
     struct Src {
         const char* norm     = nullptr;   /* input_layernorm.weight */
         const char* in_qkv   = nullptr;   /* linear_attn.in_proj_qkv.weight */
-        const char* in_a     = nullptr;   /* linear_attn.in_proj_a.weight */
-        const char* in_b     = nullptr;   /* linear_attn.in_proj_b.weight */
         const char* in_z     = nullptr;   /* linear_attn.in_proj_z.weight */
         const char* conv1d   = nullptr;   /* linear_attn.conv1d.weight */
         const char* a_log    = nullptr;   /* linear_attn.A_log */

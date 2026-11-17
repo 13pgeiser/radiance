@@ -13,7 +13,7 @@
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
  * a/b as plain bf16 [48, 5120] and everything else as the fakes do. */
 /* A mixed container (test_exl3i): these weights answer exl3i encodings, every other the fakes' exl3 one. The GDN's fused
- * a | b (ssm_ab) is absent unless listed (a container of plain a / b, as every one before #178-02). */
+ * a | b (ssm_ab) is absent unless listed (a container of plain a / b, as every container before the ssm_ab form). */
 struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
@@ -555,7 +555,7 @@ void test_aq() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
-/* The step's fusions (exl3_fuse.h, #179): a 4-layer trunk (GDN 0-2, attention 3), TP1. Declared: an add_rmsnorm a block
+/* The step's fusions (exl3_fuse.h): a 4-layer trunk (GDN 0-2, attention 3), TP1. Declared: an add_rmsnorm a block
  * plus the final norm's, gdn_conv_recurrent_update in each GDN layer, the rope table with its fill and
  * qk_norm_rope_gate_kv_store in the attention layer. A decode step issues the residual adds only inside add_rmsnorm (one
  * plain rmsnorm: layer 0's input norm), the GDN fold in place of conv + recurrent update, the prologue in place of the q /
@@ -671,7 +671,7 @@ void test_fuse() {
     }
 }
 
-/* The GDN's a | b as one trellis weight (#178-02): ssm_ab exl3i K4 mul1i8 [128, 5120] in layers 0 and 2 (layer 1 keeps its
+/* The GDN's a | b as one trellis weight: ssm_ab exl3i K4 mul1i8 [128, 5120] in layers 0 and 2 (layer 1 keeps its
  * plain a / b), every trunk weight a8g128. A fused layer declares one exl3i_dense of N 128 and no a / b gemm_nt, the
  * GDN norm's site serves three planes (qkv 0, z 1, ab 2) and writes no h, and the GDN ops read a and b as 48-column
  * views of gdn_ab at prefill (16 and 1024 rows) and decode; layer 1 is as before. Refused: ssm_ab at another act mode
@@ -851,7 +851,7 @@ void test_ab() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
-/* Media and DFlash2 (#164 scope 3): an 8-layer trunk with the Qwen3.8 vision tower cut to two blocks and a DFlash2
+/* Media and DFlash2: an 8-layer trunk with the Qwen3.8 vision tower cut to two blocks and a DFlash2
  * drafter merged under `draft.` (two layers reading trunk layers 1, 3, 5; block 8; selector rank 64 over 8), its
  * linears MXFP4, the trunk exl3. Declared: the encoder "vision" and the scatter, the taps into dflash_src (one `cast`),
  * the block drafter at depth 7, and the probe's fixed depth 7. Every pass an engine step runs -- decode, prefill, a
@@ -979,7 +979,7 @@ void test_media_and_dflash2() {
         assert(steps_ok(v1) && report_lint(lint_step(b1, view(v1))) == 0);
         printf("  -> OK (a text-only container with vision_config: no tower, no scatter, the drafter still declared)\n");
     }
-    /* the rescoring head (#180): absent from a container without the recipe line (above: mapped, not declared, no
+    /* the rescoring head: absent from a container without the recipe line (above: mapped, not declared, no
      * logit_rerank, candidates sel_topk wide); an int8 copy of lm_head turns logit_rerank on at kRerankR candidates */
     auto cand_width = [](const RadBuilder& bb) {
         for (const auto& bf : bb.bufs) if (bf.name == "df_cand") return bf.d.shape[1];
@@ -1022,7 +1022,7 @@ void test_media_and_dflash2() {
     }
     printf("  -> OK (rescoring head: none without the recipe line; an int8 / block-fp8 copy of lm_head -> logit_rerank "
            "over 32 candidates in the query pass)\n");
-    /* #180-02: an exl3i head and no copy -> exl3i_rerank over the head's own record / suh / svh (the handles exl3i_dense
+    /* an exl3i head and no copy -> exl3i_rerank over the head's own record / suh / svh (the handles exl3i_dense
      * reads), 32 candidates, issued once in the query pass; a copy wins (logit_rerank); QWEN35_EXL3_RERANK=0, an exl3i
      * library without the op, or no kernel for it -> the coarse head's own scores, sel_topk wide */
     {
@@ -1080,7 +1080,7 @@ void test_media_and_dflash2() {
     }
     printf("  -> OK (an exl3i head without a copy -> exl3i_rerank over output.weight's own planes, 32 candidates, issued "
            "once in the query pass; a copy -> logit_rerank; off / undeclared / no kernel -> no rescoring)\n");
-    /* #174-03: an exl3i trellis token table (K2.5 mul1i8) and the drafter -> the query pass embeds its block through
+    /* an exl3i trellis token table (K2.5 mul1i8) and the drafter -> the query pass embeds its block through
      * embed_exl3i over the trunk's own record / suh / svh (M up to the query rows, 4 x 8), writing df_x, no embed_lookup
      * anywhere and no all-reduce; issued once in the query pass, lint clean */
     {

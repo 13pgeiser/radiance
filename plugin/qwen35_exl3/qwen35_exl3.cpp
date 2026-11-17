@@ -5,7 +5,7 @@
  * (rad_block_gdn_exl3.h, rad_block_attn_gated_exl3.h, rad_block_mlp_exl3.h),
  * replacing projection gemm_nt declarations with dense EXL3 op (exl3_dense).
  *
- * Media and speculation are stock radiance's, unchanged (#164 scope 3, w124): the vision tower and the scatter
+ * Media and speculation are stock radiance's, unchanged: the vision tower and the scatter
  * of its rows (arch/common/rad_block_vit.h, bf16, as qwen35_bf16 declares them: only when the container
  * carries a tower and the deployment asked for media), and the DFlash2 drafter (arch/common/rad_block_dflash2.h,
  * declared as qwen35_fp8 declares it: only when the container carries a `draft.` DFlash2 and the deployment
@@ -105,11 +105,11 @@ struct Model {
 
 static Model g_model[MAX_RANKS];
 
-/* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2 (radiance 1.17.0), unchanged but for what this trunk does not
+/* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2, unchanged but for what this trunk does not
  * have: no prefetch beside all-reduces (exl3i weights serve at tp 1), and candidates are rescored against a copy of
  * the original lm_head the recipe adds (`dflash.rerank_head`, below) instead of the target's head (logit_rerank reads
  * an fp8 or int8 head; this one is exl3 / exl3i or bf16) -- or, with no copy and an exl3i head, against that head
- * itself by exl3i_rerank (#180-02). The draft head (`dflash.draft_head`, the block's) maps the
+ * itself by exl3i_rerank. The draft head (`dflash.draft_head`, the block's) maps the
  * checkpoint's lm_head too, so both come from the bf16 original whatever head the trunk imports. Its geometry, KV
  * group (the window, at absolute layers base_layer..), activations, the selector's planes and the drafter declaration
  * are stock's. */
@@ -206,7 +206,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* The rescoring head (#180, w153): logit_rerank reads fp8 or int8 rows and this trunk's head is exl3 / exl3i, so
+    /* The rescoring head: logit_rerank reads fp8 or int8 rows and this trunk's head is exl3 / exl3i, so
      * the container may carry its own copy, `dflash.rerank_head.weight`, made by the recipe from the checkpoint's
      * lm_head -- the original bf16 one, never the trunk's quantised output.weight (which is an import of its own) --
      * as `codes=i8 group=128 scale=f16 clamp=sym` or block fp8. Then the coarse head proposes kRerankR candidates and
@@ -223,7 +223,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             m.df.top_w = Dflash2::kRerankR;
         }
     }
-    /* No copy and an exl3i head (#180-02, w155): exl3i_rerank rescores the candidates against the trunk's own
+    /* No copy and an exl3i head: exl3i_rerank rescores the candidates against the trunk's own
      * output.weight, read where exl3i_dense's layout put it (the same stored form, so no byte more of VRAM): the value
      * exl3i_dense's decode form -- what scores the verify rows -- writes at that row, to f32 rounding
      * (include/exl3i_rerank.h). Only where a kernel serves it, at tp 1 (exl3i heads serve whole); QWEN35_EXL3_RERANK=0
@@ -243,7 +243,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             }
         }
     }
-    /* A trellis token table (#174-03, w157): the drafter embeds its block (the anchor and the mask tokens) through
+    /* A trellis token table: the drafter embeds its block (the anchor and the mask tokens) through
      * embed_exl3i, the rows the trunk's own embedding gives, decoded exactly from the stored record -- the mask token's
      * row too, so no bf16 row is kept beside the trellis. */
     if (m.tok_m) {
@@ -456,7 +456,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (48 and 128 at 27B): map every GDN layer's a/b (the buffer plan needs them before the
      * layer loop) and read the source extents.
      *
-     * A layer may instead hold them as one trellis weight, ssm_ab (#178-02): a's rows, b's, then the first rows of a
+     * A layer may instead hold them as one trellis weight, ssm_ab: a's rows, b's, then the first rows of a
      * again up to a multiple of 128 (the quantizer's LDLQ takes 128s; the padding is stored and its outputs unread),
      * one row per value head each. It is mapped for every GDN layer; a layer whose ssm_ab is an exl3 / exl3i weight (a
      * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. */
@@ -540,7 +540,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
     /* Media: the vision tower (rad_block_vit.h, bf16) and the scatter of its rows into x (MediaRows), as qwen35_bf16
      * declares them, when the deployment asked for media and the container carries the tower's weights -- not only its
-     * config: a container packed text-only (this plugin before #164 scope 3, or a recipe without the tower) keeps the
+     * config: a container packed text-only (an older build of this plugin, or a recipe without the tower) keeps the
      * checkpoint's vision_config. The tower's own gate (gate_weights: the stem's map, then its encoding, which convert
      * answers from the checkpoint and load from the container) decides, so it is declared here, ahead of the trunk
      * (the stock archs declare it last; its encoder pass runs alone and hands its rows over through the engine's media
@@ -630,7 +630,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
             if (m.tok_bits < 1 || m.tok_bits > 8) return RAD_E_DTYPE;
         } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, EXL3I_SCHEME)) {
-            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mul1i8 | mad [rows=r16]` (#174-02) */
+            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mul1i8 | mad [rows=r16]` */
             int st = 0;
             int64_t er = 0, ec = 0;
             if (exl3i_encoding_read_r16(&te, &m.tok_m, &m.tok_cb, &st, &er, &ec, &m.tok_r16) != RAD_OK || st ||
@@ -753,8 +753,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             GdnEXL3::Src gs{};
             gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
             gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight",   pre, (long long)l);
-            gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",     pre, (long long)l);
-            gs.in_b     = nm.ckpt("%s.%lld.linear_attn.in_proj_b.weight",     pre, (long long)l);
             gs.in_z     = nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight",     pre, (long long)l);
             gs.conv1d   = nm.ckpt("%s.%lld.linear_attn.conv1d.weight",        pre, (long long)l);
             gs.a_log    = nm.ckpt("%s.%lld.linear_attn.A_log",                pre, (long long)l);
@@ -816,7 +814,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The DFlash2 drafter at absolute layers n_main.. of its own KV group (n_taps > 0 only when the container
      * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
-     * as a bf16 table, or an exl3i trellis one through embed_exl3i (op_embed_ext, #174-03): a table-quantised one
+     * as a bf16 table, or an exl3i trellis one through embed_exl3i (op_embed_ext): a table-quantised one
      * (embed_tq) is refused by name. */
     if (m.n_taps > 0) {
         if (m.tok_bits) {
