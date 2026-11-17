@@ -171,7 +171,7 @@ void layout_hook() {
     auto p16 = params(64, "mul1i8", 1);
     check(embed_exl3i_layout(p16.data(), (int)p16.size(), EMBED_EXL3I_RECORD, &e16, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_UNSUPPORTED, "layout: r16");
-    auto pm = params(72, "mul1i8", 0), pc = params(64, "mad", 0);
+    auto pm = params(72, "mul1i8", 0), pc = params(64, "mul1", 0);
     check(embed_exl3i_layout(pm.data(), (int)pm.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_DTYPE, "layout: another rate");
     check(embed_exl3i_layout(pc.data(), (int)pc.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
@@ -265,7 +265,7 @@ void refusals() {
 }  // namespace
 
 int main() {
-    const int cbs[2] = { EXL3I_CB_MUL1I8, EXL3I_CB_MAD };
+    const int cbs[3] = { EXL3I_CB_MUL1, EXL3I_CB_MUL1I8, EXL3I_CB_MAD };
     const int ms[] = { 2, 8, 32, 36, 40, 64, 72, 104, 112, 128 };   /* K 0.125 0.5 2 2.25 2.5 4 4.5 6.5 7 8 */
     unsigned seed = 1;
     for (int m : ms)

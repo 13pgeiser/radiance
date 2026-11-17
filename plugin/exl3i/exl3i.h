@@ -1,5 +1,5 @@
 /* exl3i.h -- what exl3i's host files share. The exl3i kernel library serves `exl3i_dense` (include/exl3i_abi.h):
- * EXL3-V3's weights at any rate in 1/8 steps, mul1i8 or mad, on gfx1201 (exl3r4d's kernel with the decode a rate
+ * EXL3-V3's weights at any rate in 1/8 steps, mul1, mul1i8 or mad, on gfx1201 (exl3r4d's kernel with the decode a rate
  * policy, exl3i_nt.hip.h). V1 / V2 containers never reach it: their weights are `exl3` and their op exl3_dense. */
 #ifndef EXL3I_H
 #define EXL3I_H

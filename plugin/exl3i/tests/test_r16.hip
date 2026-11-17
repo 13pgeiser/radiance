@@ -46,8 +46,8 @@ int main(int argc, char** argv) {
     if (!RF) { std::fprintf(stderr, "no exl3i_gemm_nt\n"); return 2; }
     std::printf("exl3i %s -- test_r16\n", inf()->version);
     struct Case { int N, K; const char* rate; const char* cb; };
-    // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mul1i8 (the i8 donors) and mad K7 (the K7 head)
-    const Case cases[] = { { 4096, 5120, "4", "mul1i8" }, { 4096, 5120, "2.5", "mul1i8" }, { 2048, 5120, "7", "mad" },
+    // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mul1i8 (the i8 donors) and mul1 K7 (the K7 head)
+    const Case cases[] = { { 4096, 5120, "4", "mul1i8" }, { 4096, 5120, "2.5", "mul1i8" }, { 2048, 5120, "7", "mul1" },
                            { 248320, 1024, "6.5", "mul1i8" }, { 4096, 5120, "2.5", "mad" }, { 248320, 1024, "4.125", "mad" } };
     int n = 0;
     for (const Case& c : cases) {

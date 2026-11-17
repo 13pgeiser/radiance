@@ -30,6 +30,7 @@ typedef struct Exl3iGemm {
 
 /* One launch per codebook translation unit (compiled in parallel). RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. npw: column tiles a wave (1, 2, 4). */
+int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* stream);
 int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* stream);
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* stream);
 
