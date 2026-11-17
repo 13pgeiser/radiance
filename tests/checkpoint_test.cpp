@@ -547,6 +547,30 @@ TEST(alternatives_take_the_first_tensor_present) {
     CHECK_EQ(ckpt_resolve(ck, prog, "unmapped", false, &w, &why), RAD_E_NOTFOUND);
 }
 
+TEST(qwen3_retrieval_modules_preserve_task_and_namespaced_metadata) {
+    for (bool rerank : {false, true}) {
+        const std::string dir = fresh_dir();
+        write_file(dir + "/config.json", R"({"model_type":"qwen3","hidden_size":1024})");
+        write_shard(dir + "/model.safetensors", {bf16("a.weight", {2, 3}, 0.0f)});
+        const std::string module = dir + (rerank ? "/1_LogitScore" : "/1_Pooling");
+        REQUIRE(std::filesystem::create_directory(module));
+        write_file(module + "/config.json", rerank
+            ? R"({"true_token_id":9693,"false_token_id":2152})"
+            : R"({"pooling_mode_lasttoken":true,"word_embedding_dimension":1024})");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        REQUIRE(ck.meta().get("retrieval.type"));
+        CHECK_EQ(std::string(ck.meta().get("retrieval.type")), rerank ? "rerank" : "embedding");
+        const char* key = rerank ? "logit_score.true_token_id" : "pooling.word_embedding_dimension";
+        REQUIRE(ck.meta().get(key));
+        CHECK_EQ(std::string(ck.meta().get(key)), rerank ? "9693" : "1024");
+        CHECK(!ck.meta().has("true_token_id"));
+        write_file(module + "/config.json", "{broken");
+        Checkpoint bad;
+        CHECK_EQ(bad.open(dir), RAD_E_FORMAT);
+    }
+}
+
 /* Not trivial, with a reason: FP8 with no scale beside it, and pieces of different dtypes. */
 TEST(what_is_not_served_as_it_is_says_why) {
     const std::string dir = write_checkpoint({ fp8("bare", { 128, 128 }),
