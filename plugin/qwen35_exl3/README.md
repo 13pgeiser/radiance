@@ -10,7 +10,7 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   layers, the gated MLP, rmsnorm, rope. The blocks are `rad_block_attn_gated_exl3.h`, `rad_block_gdn_exl3.h`,
   `rad_block_mlp_exl3.h`.
 - **The linears**: each EXL3-V3 weight is served through `exl3i_dense` at the rate its container carries (any rate in
-  1/8 steps), with codebook mul1i8 or mad, and the activation mode of its `exl3.act.<weight>` key (f16, a8t, a8g<N>).
+  1/8 steps), with codebook mul1 or mad, and the activation mode of its `exl3.act.<weight>` key (f16, a8t, a8g<N>).
   `exl3_dense_op.h` checks each weight's encoding and picks its mode; a mode no kernel serves fails the load by name.
 - **The token embedding**: `token_embd.weight` as an exl3i trellis table (`embed_exl3i`, codebook mul1i8 or mad, rows
   natural or R16), as a table-quantised fwht128 table (`embed_tq`), or as a plain bf16 table.

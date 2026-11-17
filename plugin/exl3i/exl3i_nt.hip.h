@@ -1,9 +1,8 @@
 // exl3i_nt.hip.h -- exl3i's dense linear (exl3i_dense) on gfx1201's f16 matrix cores, with the trellis decode a template
 // parameter R, a rate policy (exl3i_rate.hip.h): Plan / decode_frag at integer K, the run-time plan at fractional and
-// sub-1 rates, the int8-rounded codebook (mul1i8) on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
+// sub-1 rates, the codebook mul1 or mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
 // T2's two-pass prefill, the epilogue -- is shared with the other kernels (exl3r4d_common.hip.h), unchanged. Included by
-// exl3i_nt_cb0.hip / exl3i_nt_cb1.hip / exl3i_nt_cb3.hip, which set EXL3I_CB_T (the codebook) and export that codebook's
-// launch.
+// exl3i_nt_cb0.hip / exl3i_nt_cb3.hip, which set EXL3I_CB_T (the codebook) and export that codebook's launch.
 //
 // Kernel names carry exl3i_ (two plugins in one process must not export the same kernel symbols).
 #pragma once
@@ -49,7 +48,7 @@
 #ifndef EXL3R4D_NT_PF
 #define EXL3R4D_NT_PF 2
 #endif
-// The decode form's (MT 1, no PREP) mul1i8 decode: 1 the grid indices into the WMMAs and the step after the sums (DQ in
+// The decode form's (MT 1, no PREP) mad decode: 1 the grid indices into the WMMAs and the step after the sums (DQ in
 // nt_pass), 0 the codebook's fp16 values (the prefill forms' decode).
 #ifndef EXL3I_DEC_Q
 #define EXL3I_DEC_Q 1
@@ -222,9 +221,9 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   [[maybe_unused]] float dacc[NPW];                     /* DOT: this lane's column (n = lane % 16) over its k half */
 #pragma unroll
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
-  // DQ (the decode form, mul1i8 / mad, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step
-  // once after the K loop (exl3i_fin16q).
-  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && EXL3I_DEV_CB_I8GRID(R::CBV);
+  // DQ (the decode form, mad, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step once
+  // after the K loop (exl3i_fin16q).
+  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && R::CBV == EXL3I_DEV_CB_MAD;
 
   // The K loop: the buffer form with EXL3R4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =

@@ -26,13 +26,13 @@ static int chunk_ok(const Exl3iView* v, int64_t c0, int64_t nc) {
            c0 % 16 == 0 && nc % 16 == 0 && c0 + nc <= v->rows;
 }
 
-float exl3i_ref_a8_ws(int cb) { (void)cb; return EXL3I_A8_WS; }   /* mul1i8's step (the served codebooks share it) */
+float exl3i_ref_a8_ws(int cb) { (void)cb; return EXL3I_A8_WS; }   /* the A8 plane's step (4 K_INV; mad's grid) */
 
 int exl3i_ref_i8plane(const Exl3iView* v, int64_t c0, int64_t nc, int8_t* out) {
     uint16_t val[256];
     int tr[256], tc[256], p;
     int64_t tn, tk;
-    if (!chunk_ok(v, c0, nc) || (v->cb != EXL3I_CB_MUL1I8 && v->cb != EXL3I_CB_MAD) || !out) return -1;
+    if (!chunk_ok(v, c0, nc) || v->cb != EXL3I_CB_MAD || !out) return -1;
     for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &tr[p], &tc[p]);
     for (tn = c0 / 16; tn < (c0 + nc) / 16; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {
@@ -113,7 +113,7 @@ void exl3i_ref_actq(const uint16_t* x, int64_t x_pitch, int x_bf16, const uint16
 
 void exl3i_ref_a8_gemm(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
                        int64_t N, int64_t K, double* out) {
-    exl3i_ref_a8_gemm_cb(aq, sa, w8, svh, mats, M, N, K, EXL3I_CB_MUL1I8, out);
+    exl3i_ref_a8_gemm_cb(aq, sa, w8, svh, mats, M, N, K, EXL3I_CB_MAD, out);
 }
 
 void exl3i_ref_a8_gemm_cb(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
@@ -155,7 +155,7 @@ void exl3i_ref_a8_gemm_cb(const int8_t* aq, const float* sa, const int8_t* w8, c
 
 void exl3i_ref_a8_gemm_dev(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats, int64_t M,
                            int64_t N, int64_t K, int y_dt, void* y, int64_t y_pitch) {
-    exl3i_ref_a8_gemm_dev_cb(aq, sa, w8, svh, mats, M, N, K, EXL3I_CB_MUL1I8, y_dt, y, y_pitch);
+    exl3i_ref_a8_gemm_dev_cb(aq, sa, w8, svh, mats, M, N, K, EXL3I_CB_MAD, y_dt, y, y_pitch);
 }
 
 void exl3i_ref_a8_gemm_dev_cb(const int8_t* aq, const float* sa, const int8_t* w8, const uint16_t* svh, int mats,

@@ -6,14 +6,13 @@
 //   R::words(m)         u32 a tile (a constant for integer K, so the addressing folds)
 //   R(lane, m)          the lane's plan: woff[2][NW] (word indices), the decode's state
 //   decode(w)           the lane's v8h A fragment from its words w[run][x] = tile word woff[run][x]
-//   decode8(w, d)       the same eight values as int8 grid indices (wdec8; mul1i8: q): d[hw] byte e =
+//   decode8(w, d)       the same eight values as int8 grid indices (wdec8; mad: q): d[hw] byte e =
 //                       element 4 hw + e
 //   madh(w, h)          mad only: the same eight positions' masked hashes (s A + B) & 0x3F3F3F3F, h[e] for element e
 //                       (k = exl3i_frag16_k(lane, e)): the byte-sum GEMV's operands (exl3i_mad.hip.h), q = bytesum - 126
 //
 // RateInt<BITS, CB>: integer K. Plan<BITS> (exl3r4d_common.hip.h) gives the lane's words and shifts; mul1 decodes by
-// decode_frag unchanged (its tuned forms), mul1i8 by the same state extraction and hash (exl3i_hash_run) and its closed
-// forms (below), the values bit for bit the quantizer's codebook.cuh mul1_i8_round.
+// decode_frag unchanged (its tuned forms), mad by the same state extraction (exl3i_hash_run) and its byte-sum hash.
 // RateFrac<CB, MODE>: fractional and sub-1 rates, the plan (exl3i_plan.h, host-checked by tests/exl3i_plan_test.c) read
 // from a table the compiler builds (exl3i_plan_tab.h, tests/exl3i_plan_tab_test.cpp): MODE 0 KA 1..4 (two words), 1 KA 0
 // (two words, the 0-bit steps' salt), 2 KA 5..7 (three).
@@ -25,10 +24,9 @@
 #include "exl3i_a8.h"
 #include "exl3i_decode.h"   // EXL3I_MAD_A / _B
 
-// Value 2 is not served (no codebook maps to it); the numbering of the others is kept.
+// The numbering is kept. The dense kernels serve mul1 (0) and mad (3). Value 1 (mul1i8) is the embedding gather's, which
+// has its own LUT (embed_exl3i.hip) and does not use this header; value 2 (mul1i4) is served by no code.
 enum { EXL3I_DEV_CB_MUL1 = 0, EXL3I_DEV_CB_MUL1I8 = 1, EXL3I_DEV_CB_MUL1I4 = 2, EXL3I_DEV_CB_MAD = 3 };
-// The int8-grid codebooks (value q 4 K_INV): the decode form's DQ and the A8 plane take their q.
-#define EXL3I_DEV_CB_I8GRID(cb) ((cb) == EXL3I_DEV_CB_MUL1I8 || (cb) == EXL3I_DEV_CB_MAD)
 
 // mad (exl3i_decode.h): one 16-bit state's masked hash, ((s A + B) mod 2^32) & 0x3F3F3F3F, A = 0xD0474B < 2^24. Plain C:
 // every caller's s is a ubfe / mask of 16 bits, so LLVM proves s A fits the u24 multiply and selects v_mad_u32_u24 itself,
@@ -40,14 +38,8 @@ static __device__ __forceinline__ unsigned exl3i_mad_hash(unsigned s) {
 // RateFrac's lane plans, built by the compiler (exl3i_plan_tab.h; one copy a translation unit).
 static __constant__ exl3i_pt::Tab exl3i_plan_tab = exl3i_pt::build();
 
-// mul1i8's decode. S = bytesum(state * 0x83DCD12D) in [0, 1020]; mul1's value is
-// fp16(fp16(1024 + S) K_INV + K_BIAS), mul1i8's its int8 grid index q = clamp(rint(value / 4 K_INV), +-127) and
-// value fp16(q 4 K_INV). Closed forms, checked for every S (tests/exl3i_twopass_host_test.c, section A2):
-//   int8: q = max((S - 509) >> 2, -127), i.e. n = q + 128 = max((S + 3) >> 2, 1) and the byte n ^ 0x80;
-//   f16:  fp16(1024 + n') = fp16((1024 + S)(1/4 + 2^-12) + 768) exactly (n' = (S + 3) >> 2, one FMA rounding to the
-//         integers of [1024, 2048)), q = max(n' - 1152, -127) and fp16(q 4 K_INV) (exact steps), then the sign bit of
-//         S <= 510: mul1's value is negative there, so rint gives -0 for q = 0 at S 509, 510 (the oracle's bits).
-#define EXL3I_I8_STEP 0x26EEu   /* fp16 4 K_INV, mul1i8's (and mad's) grid step */
+// mad's grid step: its values are q 4 K_INV for the int8 index q (common/exl3i_decode.h).
+#define EXL3I_I8_STEP 0x26EEu   /* fp16 4 K_INV */
 
 // mul1's fp16 pair from two hashes (h0 low): the byte sums and one FMA.
 static __device__ __forceinline__ unsigned exl3i_mul1_fin(unsigned h0, unsigned h1) {
@@ -58,52 +50,28 @@ static __device__ __forceinline__ unsigned exl3i_mul1_fin(unsigned h0, unsigned 
                                                                 (v2h){kbias, kbias}));
 }
 
-// The codebook's fp16 pair from two hashes (h0 low).
+// The codebook's fp16 pair from two hashes (h0 low): mul1 or mad.
 template <int CB>
 static __device__ __forceinline__ unsigned exl3i_fin16(unsigned h0, unsigned h1) {
+  static_assert(CB == EXL3I_DEV_CB_MUL1 || CB == EXL3I_DEV_CB_MAD, "the dense kernels serve mul1 and mad");
   if constexpr (CB == EXL3I_DEV_CB_MUL1) return exl3i_mul1_fin(h0, h1);
-  else if constexpr (CB == EXL3I_DEV_CB_MAD) {
+  else {
     // fp16(q 4 K_INV), q = S - 126 exact in fp16 (fp16(1024 + S) - 1150), one rounding of q times the step: the oracle's
     // bits (q 4 K_INV is exact in f32; a zero is +0 both ways)
     const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
     const _Float16 ws = __builtin_bit_cast(_Float16, (unsigned short)0x26EE);   // 4 K_INV
     const v2h q = __builtin_bit_cast(v2h, a) - (v2h){(_Float16)1150.0f, (_Float16)1150.0f};
     return __builtin_bit_cast(unsigned, q * (v2h){ws, ws});
-  } else {
-    const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
-    const _Float16 m = __builtin_bit_cast(_Float16, (unsigned short)0x3401);   // 1/4 + 2^-12
-    const _Float16 ws = __builtin_bit_cast(_Float16, (unsigned short)0x26EE);  // 4 K_INV
-    const v2h y = __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){m, m}, (v2h){(_Float16)768.0f, (_Float16)768.0f});
-    const v2h d = y - (v2h){(_Float16)1152.0f, (_Float16)1152.0f}, lo = {(_Float16)-127.0f, (_Float16)-127.0f};
-#if __has_builtin(__builtin_elementwise_maxnum)
-    const v2h q = __builtin_elementwise_maxnum(d, lo);
-#else
-    const v2h q = __builtin_elementwise_max(d, lo);
-#endif
-    const unsigned v = __builtin_bit_cast(unsigned, q * (v2h){ws, ws});
-    unsigned sg;   // bit 15 of each half: S <= 510, i.e. fp16(1024 + S) < 0x65FF as u16
-    asm("v_pk_sub_u16 %0, %1, 0x65ff65ff" : "=v"(sg) : "v"(a));
-    return v | (sg & 0x80008000u);
   }
 }
 
-// DQ (the decode form, mul1i8): the pair's int8 grid indices q as exact fp16 integers, unscaled -- exl3i_fin16's closed
-// form without the step's multiply and the zero's sign (the kernel multiplies its f32 sums by EXL3I_I8_STEP once).
-// Two packed ops fewer a pair than fin16 and no sign fix: the weight is q * step exactly instead of fp16(q * step).
-// mad: q = S - 126, one packed subtract.
+// DQ (the decode form, mad): the pair's int8 grid indices q = S - 126 as exact fp16 integers, unscaled -- the kernel
+// multiplies its f32 sums by EXL3I_I8_STEP once, so the weight is q * step exactly. One packed subtract.
 template <int CB>
 static __device__ __forceinline__ unsigned exl3i_fin16q(unsigned h0, unsigned h1) {
+  static_assert(CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
   const unsigned a = sad_hi(h1, sad_lo(h0, 0x64006400u));   // fp16(1024 + S)
-  if constexpr (CB == EXL3I_DEV_CB_MAD)
-    return __builtin_bit_cast(unsigned, __builtin_bit_cast(v2h, a) - (v2h){(_Float16)1150.0f, (_Float16)1150.0f});
-  const _Float16 m = __builtin_bit_cast(_Float16, (unsigned short)0x3401);   // 1/4 + 2^-12
-  const v2h y = __builtin_elementwise_fma(__builtin_bit_cast(v2h, a), (v2h){m, m}, (v2h){(_Float16)768.0f, (_Float16)768.0f});
-  const v2h d = y - (v2h){(_Float16)1152.0f, (_Float16)1152.0f}, lo = {(_Float16)-127.0f, (_Float16)-127.0f};
-#if __has_builtin(__builtin_elementwise_maxnum)
-  return __builtin_bit_cast(unsigned, __builtin_elementwise_maxnum(d, lo));
-#else
-  return __builtin_bit_cast(unsigned, __builtin_elementwise_max(d, lo));
-#endif
+  return __builtin_bit_cast(unsigned, __builtin_bit_cast(v2h, a) - (v2h){(_Float16)1150.0f, (_Float16)1150.0f});
 }
 template <int CB, bool Q>
 static __device__ __forceinline__ unsigned exl3i_fin16x(unsigned h0, unsigned h1) {
@@ -111,17 +79,11 @@ static __device__ __forceinline__ unsigned exl3i_fin16x(unsigned h0, unsigned h1
   else return exl3i_fin16<CB>(h0, h1);
 }
 
-// The codebook's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 in [1, 255] (exl3i_pack8 makes bytes).
+// mad's int8 indices of two hashes as (n0 | n1 << 16), n = q + 128 = S + 2 in [2, 254] (exl3i_pack8 makes bytes).
 template <int CB>
 static __device__ __forceinline__ unsigned exl3i_fin8(unsigned h0, unsigned h1) {
-  if constexpr (CB == EXL3I_DEV_CB_MAD) {   // mad: S + 2 = q + 128, S in [0, 252]
-    return sad_hi(h1, sad_lo(h0, 0x00020002u));
-  } else {
-    unsigned a = sad_hi(h1, sad_lo(h0, 0x00030003u)), n;   // S + 3
-    asm("v_pk_lshrrev_b16 %0, 2, %1 op_sel_hi:[0,1]" : "=v"(n) : "v"(a));
-    asm("v_pk_max_u16 %0, %1, 1 op_sel_hi:[1,0]" : "=v"(a) : "v"(n));
-    return a;
-  }
+  static_assert(CB == EXL3I_DEV_CB_MAD, "the int8 indices are mad's");
+  return sad_hi(h1, sad_lo(h0, 0x00020002u));
 }
 
 // Two exl3i_fin8 pairs (elements 0, 1 in lo, 2, 3 in hi) -> four int8 bytes.
@@ -144,7 +106,7 @@ static __device__ __forceinline__ void exl3i_hash4(const unsigned (&st)[4], unsi
 // The run's state extraction up to the hashes (the same words and shifts as decode_frag), for the codebooks past mul1:
 // the run's four positions q0 .. q0 + 3 -> h[0..3]. mad hashes a state at a time from its own 16 bits (a ubfe each), so
 // K = 4's packed-pair perm form is mul1's only.
-template <int BITS, int NW, int CB = EXL3I_DEV_CB_MUL1I8>
+template <int BITS, int NW, int CB = EXL3I_DEV_CB_MUL1>
 static __device__ __forceinline__ void exl3i_hash_run(const unsigned (&w)[NW], unsigned s, unsigned (&h)[4]) {
   const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], s);   // the 32 stream bits ending at e3
   if constexpr (BITS == 4 && CB != EXL3I_DEV_CB_MAD) {
@@ -194,10 +156,10 @@ struct RateInt {
       for (int x = 0; x < NW; x++) woff[r][x] = P.woff[r][x];
     }
   }
-  // Q: mul1i8's unscaled indices (exl3i_fin16q; the decode form's DQ), else the codebook's fp16 values.
+  // Q: mad's unscaled indices (exl3i_fin16q; the decode form's DQ), else the codebook's fp16 values.
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || EXL3I_DEV_CB_I8GRID(CB), "DQ is the int8-grid codebooks'");
+    static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
     if constexpr (CB == EXL3I_DEV_CB_MUL1) {
       return decode_frag<BITS, NW>(w, shift);
     } else {
@@ -330,7 +292,7 @@ struct RateFrac {
   // element order as decode_frag: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
-    static_assert(!Q || EXL3I_DEV_CB_I8GRID(CB), "DQ is the int8-grid codebooks'");
+    static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
     union { unsigned u[4]; v8h f; } x;
 #pragma unroll
     for (int r = 0; r < 2; r++) {

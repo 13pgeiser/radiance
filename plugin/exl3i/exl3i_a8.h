@@ -2,7 +2,7 @@
  * side and its host tests share. Plain C; the index maps and the quantiser's arithmetic are EXL3I_HD (host and device
  * compile the same lines, so the host tests check what the kernels compute).
  *
- * THE PATH. A weight in codebook mul1i8 whose activation mode (op parameter act, include/exl3_act.h) is a8t or
+ * THE PATH. A weight in codebook mad whose activation mode (op parameter act, include/exl3_act.h) is a8t or
  * a8g<G> takes it at a launch of M >= EXL3I_A8_MIN_ROWS real rows; below, the f16 path (nt_pass) as for act f16.
  * One prefill step, per weight:
  *   1. actq (exl3i_a8_prep.hip): each row's x scaled by suh (suh.1 for a stacked gate_up's up half, a second plane)
@@ -11,13 +11,13 @@
  *      group, so the GEMM folds one scale a 128-K block whatever G is);
  *   2. per column chunk of the weight (EXL3I_A8_CHUNK_BYTES of plane at most; one chunk at every trunk shape):
  *      wdec8 (exl3i_a8_prep.hip): the trellis decoded once into the int8 plane radiance's i8a8 prefill tile reads
- *      (libr4d/r4d_fp8_frag.h's fragment order, exl3i_i8plane_off below), each value q = the mul1i8 value / WS;
+ *      (libr4d/r4d_fp8_frag.h's fragment order, exl3i_i8plane_off below), each value q = the mad value / WS;
  *   3. gemm (exl3i_a8_gemm.hip): radiance's i8a8 prefill tile (a copy, exl3i_8a8.hip.h) over aq and the plane:
  *      per 128-K block one FMA a slot with the row's activation scale (the biased-int fold), no weight scale in the
  *      loop; at the store the block's 128 output rows rotated back (the output Hadamard of EXL3's
  *      W = diag(suh) Hb W_hat Hb diag(svh)), times WS / sqrt(128), times svh.
  *
- * WS, the int8 grid's step: mul1i8's value is fp16(q * 4 K_INV), K_INV = fp16 0x1EEE (common/exl3i_decode.h), so
+ * WS, the int8 grid's step: mad's value is fp16(q * 4 K_INV), K_INV = fp16 0x1EEE (common/exl3i_decode.h), so
  * q = rint(value / WS) exactly (|q| <= 127; checked for all 65536 states by tests/exl3i_twopass_host_test.c). */
 #ifndef EXL3I_A8_H
 #define EXL3I_A8_H
@@ -142,7 +142,7 @@ EXL3I_A8_HD int exl3i_a8_q(float v, float inv) {
     return (int)rintf(q);
 }
 
-/* A decoded mul1i8 value (as f32) -> its int8 grid index. */
+/* A decoded int8-grid value (as f32) -> its int8 grid index (the test references and the plane's writers). */
 EXL3I_A8_HD int exl3i_a8_wq(float v) { return (int)rintf(v * (1.0f / EXL3I_A8_WS)); }
 
 #ifdef __cplusplus
