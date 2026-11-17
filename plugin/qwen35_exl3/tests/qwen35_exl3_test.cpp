@@ -249,9 +249,9 @@ void test_act_modes() {
 void test_exl3i() {
     printf("[TEST] Checking exl3i (EXL3-V3) weights beside exl3 ones...\n");
     static const V3Weight v3[] = {
-        { "blk.0.ffn_down.weight", 40, EXL3I_CB_MUL1I8, 0, 5120, 17408 },          /* K2.5 */
-        { "blk.0.ffn_gate_up.weight", 36, EXL3I_CB_MUL1I8, 1, 34816, 5120 },      /* K2.25, stacked */
-        { "blk.3.attn_qg.weight", 8, EXL3I_CB_MUL1I8, 0, 12288, 5120 },          /* K0.5 */
+        { "blk.0.ffn_down.weight", 40, EXL3I_CB_MAD, 0, 5120, 17408 },            /* K2.5 */
+        { "blk.0.ffn_gate_up.weight", 36, EXL3I_CB_MAD, 1, 34816, 5120 },        /* K2.25, stacked */
+        { "blk.3.attn_qg.weight", 8, EXL3I_CB_MAD, 0, 12288, 5120 },            /* K0.5 */
         { "blk.1.ssm_out.weight", 100, EXL3I_CB_MUL1, 0, 5120, 6144 },           /* K6.25, plain mul1 */
     };
     V3_WEIGHTS = v3; N_V3 = 4;
@@ -303,7 +303,7 @@ void test_exl3i() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
-/* AQ (exl3i_abi.h version 3): every trunk weight exl3i a8g128 mul1i8 (layer 1's gate_up mul1, which AQ does not serve).
+/* AQ (exl3i_abi.h version 3): every trunk weight exl3i a8g128 mad (layer 1's gate_up mul1, which AQ does not serve).
  * Declared: one exl3i_actq a producer site (GDN norm -> qkv / z with h; attention norm -> qg / k / v; gate mul -> o; MLP
  * norm -> gate_up; silu_mul -> down), each consumer's aq_plane / aq_planes, the shared buffer once at the widest row.
  * A step of 16 rows issues as before; one of 1024 rows issues the sites in place of their producers and the consumers
@@ -339,7 +339,7 @@ void test_aq() {
     for (size_t i = 0; i < all.size(); ++i) {
         const Sh& x = *all[i].first;
         const bool mul1 = all[i].second == 1 && x.stacked;   /* layer 1's gate_up: codebook mul1 */
-        v3.push_back({ names[i].c_str(), 64, mul1 ? EXL3I_CB_MUL1 : EXL3I_CB_MUL1I8, x.stacked, x.rows, x.cols });
+        v3.push_back({ names[i].c_str(), 64, mul1 ? EXL3I_CB_MUL1 : EXL3I_CB_MAD, x.stacked, x.rows, x.cols });
         keys.push_back(keys_s[i].c_str());
         vals.push_back("a8g128");
     }
@@ -513,11 +513,12 @@ void test_aq() {
          * add: version 5's xb form with res) and the gate's product as at 1024 rows (sigmoid then the site); 2 rows are
          * past the band: no site, 8 add_rmsnorm, act_mul */
         std::vector<V3Weight> v3m(v3);
-        for (auto& w : v3m) if (w.cb == EXL3I_CB_MUL1I8) w.cb = EXL3I_CB_MAD;
         V3_WEIGHTS = v3m.data();
         RadBuilder b5{};
         b5.encs.push_back({"", enc4});
+        unsetenv("QWEN35_EXL3_AQ_XB");   /* the decode band's xb sites on (main turns them off for the other tests) */
         assert(qwen35_exl3::declare(&b5, &m, &ctx) == RAD_OK);
+        setenv("QWEN35_EXL3_AQ_XB", "0", 1);
         int n_xb = 0, n_xb_res = 0, n_res = 0;   /* the 7 rmsnorm sites have both forms with the add (version 5) too */
         for (const auto& op : b5.ops) {
             if (op.op != EXL3I_OP_ACTQ) continue;
@@ -562,7 +563,7 @@ void test_aq() {
  * k norms, ropes and kv_store; a 512-row prefill chunk (past the prologue's band) and a mixed step of 102 rows the chain
  * there (the mixed step's decode rows the fold); a verify of 9 tokens a sequence the GDN pair (past the fold's window)
  * and the prologue. Every pass lints clean. QWEN35_EXL3_FUSE=0, a subset, a library that resolves none of the fused ops:
- * the chain where off. With AQ (every trunk weight exl3i a8g128 mul1i8): at 1024 rows the add is issued alone before each
+ * the chain where off. With AQ (every trunk weight exl3i a8g128 mad): at 1024 rows the add is issued alone before each
  * site after the first, at 16 rows inside add_rmsnorm. */
 void test_fuse() {
     printf("[TEST] Checking the step's fusions (addnorm, gdn conv + recurrent, qk prologue)...\n");
@@ -671,7 +672,7 @@ void test_fuse() {
     }
 }
 
-/* The GDN's a | b as one trellis weight: ssm_ab exl3i K4 mul1i8 [128, 5120] in layers 0 and 2 (layer 1 keeps its
+/* The GDN's a | b as one trellis weight: ssm_ab exl3i K4 mad [128, 5120] in layers 0 and 2 (layer 1 keeps its
  * plain a / b), every trunk weight a8g128. A fused layer declares one exl3i_dense of N 128 and no a / b gemm_nt, the
  * GDN norm's site serves three planes (qkv 0, z 1, ab 2) and writes no h, and the GDN ops read a and b as 48-column
  * views of gdn_ab at prefill (16 and 1024 rows) and decode; layer 1 is as before. Refused: ssm_ab at another act mode
@@ -705,7 +706,7 @@ void test_ab() {
     }
     for (size_t i = 0; i < all.size(); ++i) {
         const Sh& x = *all[i].first;
-        v3.push_back({ names[i].c_str(), 64, EXL3I_CB_MUL1I8, x.stacked, x.rows, x.cols });
+        v3.push_back({ names[i].c_str(), 64, EXL3I_CB_MAD, x.stacked, x.rows, x.cols });
         keys.push_back(keys_s[i].c_str());
         vals.push_back("a8g128");
     }
@@ -1128,6 +1129,9 @@ void test_media_and_dflash2() {
 }
 
 int main() {
+    /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
+     * them (their trunk consumers were mul1i8), so they run with QWEN35_EXL3_AQ_XB=0. test_aq's mad-consumer block turns it on. */
+    setenv("QWEN35_EXL3_AQ_XB", "0", 1);
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
     test_act_modes();

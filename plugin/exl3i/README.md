@@ -18,8 +18,8 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
 Codebooks: **mul1** (the plain fp16 value: the f16 path only, A8 is refused on it; the 6.0-7.0 bpw picks' heads and some
-embeddings), **mul1i8** (mul1's value rounded to the int8 grid; the served linears and the token table, `token_embd`)
-and **mad** (IQR's computed code on the same int8 grid, byte-sum form; the served linears). Any other codebook name
+embeddings), **mul1i8** (mul1's value rounded to the int8 grid; the token table, `token_embd`, only: the dense op does not
+serve it) and **mad** (IQR's computed code on the same int8 grid, byte-sum form; the served linears and the A8 path). Any other codebook name
 (mul1i4) is refused by name (`RAD_E_DTYPE`, at the encoding read as `RAD_E_FORMAT`).
 
 Per-weight activation modes come from the container's `exl3.act.<weight>` key (`include/exl3_act.h`): `f16`, `a8t`,
@@ -31,7 +31,7 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
 - `rows.c`: the rows, their constraints (codebook, act, K and N in 128s), and the shape hook.
 - `nt.c`: the host side of `exl3i_gemm_nt` and `_a8`: operands, dispatch, the scratch arenas, the record's layout hooks.
-- `exl3i_nt.hip.h`, `exl3i_nt_cb1.hip`, `exl3i_nt_cb3.hip`: the f16 kernel per codebook. `exl3i_rate.hip.h`: the decode
+- `exl3i_nt.hip.h`, `exl3i_nt_cb0.hip`, `exl3i_nt_cb3.hip`: the f16 kernel per codebook (mul1, mad). `exl3i_rate.hip.h`: the decode
   policies (integer and fractional rates, the lane plans in `exl3i_plan*.h`).
 - `exl3i_a8*.hip`, `exl3i_8a8.hip.h`, `exl3i_a8.h`, `exl3i_a8_dev.h`: the A8 path. `exl3i_mad.hip.h`: the mad GEMV.
 - `exl3i_rerank.hip`, `rerank.c`, `rerank_ref.c`: the rerank row and its host reference.
@@ -56,7 +56,7 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
   `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mul1, mul1i8 and mad).
 - Device (gfx1201): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `test_twopass` (with and without the
   fused GEMM), `test_ks`, `test_r16`, `test_aq`, `test_rerank`, `embed_exl3i_gpu_test`.
-- Timing: `bench_twopass EXL3I.so --rate 4 --codebook mul1i8 --modes f16,a8,a8x,phases` (a driver, not a test).
+- Timing: `bench_twopass EXL3I.so --rate 4 --codebook mad --modes f16,a8,a8x,phases` (a driver, not a test).
 
 Knobs that change the path, read from the environment at launch (the defaults are the shipped ones; the tests and
 benches set them to compare paths): `EXL3I_A8_MIN_ROWS` (the A8 threshold, default 512), `EXL3I_A8_CHUNK_MB` (the int8

@@ -1,7 +1,7 @@
 /* exl3i_rerank_host_test.c -- exl3i_rerank's host reference (rerank_ref.c, include/exl3i_rerank.h) against two
  * independent evaluations of the head, no device:
  *   (A) the decode form's value in double: every row of the head from the oracle's W_hat (exl3i_decode_what_rows; the
- *       grid index q and the step for mul1i8 / mad), dotted with the same f16 rotated row, the whole output Hadamard
+ *       grid index q and the step for mad), dotted with the same f16 rotated row, the whole output Hadamard
  *       (exl3_had128's sign rule), x 1/sqrt(128) x svh, read at the candidate's vocabulary row (R16 or natural): the
  *       reference must be within the f32 summation bound K u L1 of it (L1 = the sum of the terms' magnitudes);
  *   (B) the oracle's weight (exl3i_decode_rows: W = diag(svh) Hb W_hat Hb diag(suh)) times the bf16 row in double: the
@@ -36,7 +36,7 @@ static void had_d(double* v) {   /* exl3_had128's sign rule, unnormalised, in do
 
 static void run(int64_t N, int64_t K, const char* rate, const char* cbn, int r16, int64_t M, int64_t R, int x_f16) {
     const int m = exl3i_rate_parse(rate), cb = exl3i_codebook_from_name(cbn);
-    const int dq = cb == EXL3I_CB_MUL1I8 || cb == EXL3I_CB_MAD;
+    const int dq = cb == EXL3I_CB_MAD;
     const int64_t rw = exl3i_row_words(K, m);
     uint32_t* rec = malloc((size_t)(N / 16) * rw * 4);
     uint16_t *suh = malloc((size_t)K * 2), *svh = malloc((size_t)N * 2), *x = malloc((size_t)M * K * 2);
@@ -148,11 +148,11 @@ static void run(int64_t N, int64_t K, const char* rate, const char* cbn, int r16
 int main(void) {
     run(1024, 512, "4.125", "mad", 1, 3, 32, 0);
     run(1024, 512, "2.5", "mad", 0, 2, 32, 0);
-    run(1024, 384, "4", "mul1i8", 1, 3, 32, 0);
+    run(1024, 384, "4", "mad", 1, 3, 32, 0);
     run(1024, 256, "7", "mul1", 0, 2, 16, 1);
     run(512, 256, "2.5", "mad", 1, 2, 32, 0);
     run(1024, 256, "0.5", "mad", 1, 2, 8, 0);
-    run(2048, 256, "6.5", "mul1i8", 1, 2, 64, 0);
+    run(2048, 256, "6.5", "mad", 1, 2, 64, 0);
     printf("%s (%d failures)\n", FAILS ? "EXL3I_RERANK_HOST FAIL" : "EXL3I_RERANK_HOST PASS", FAILS);
     return FAILS ? 1 : 0;
 }

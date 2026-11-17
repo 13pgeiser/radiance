@@ -58,11 +58,11 @@ int exl3i_rerank_ref(const uint16_t* x, int64_t x_pitch, int x_f16, const uint32
                      const uint16_t* svh, const int32_t* idx_in, int32_t* idx, float* val, float* pairs, int64_t M,
                      int64_t R, int64_t N, int64_t K, int64_t voff, int m, int cb, int r16) {
     if (!x || !record || !suh || !svh || !idx_in || !idx || !val || M < 0 || R < 1 || R > EXL3I_RERANK_MAX_R ||
-        N < 128 || N % 128 || K < 128 || K % 128 || !exl3i_rate_ok(m) || !exl3i_codebook_name(cb))
+        N < 128 || N % 128 || K < 128 || K % 128 || !exl3i_rate_ok(m) || (cb != EXL3I_CB_MUL1 && cb != EXL3I_CB_MAD))
         return -1;
     const int W = m / 2;
     const int64_t kt = K / 16;
-    const int dq = cb == EXL3I_CB_MUL1I8 || cb == EXL3I_CB_MAD;
+    const int dq = cb == EXL3I_CB_MAD;
     const float s4 = 4.0f * exl3_half_to_float(0x1EEE), step = exl3_half_to_float(0x26EE);
     uint16_t* xr = (uint16_t*)malloc((size_t)K * 2);
     float* xf = (float*)malloc((size_t)K * 4);

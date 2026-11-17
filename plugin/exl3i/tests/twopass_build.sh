@@ -44,6 +44,12 @@ if [ "$WHAT" = host ] || [ "$WHAT" = all ]; then
     $CC -std=c11 -O2 -ffp-contract=off -w "-DEXL3I_XREF_C=\"$XREF_C\"" -c "$HERE/tests/exl3i_twopass_xref.c" -o "$OUT/tp_xref.o"
     EXTRA+=("$OUT/tp_xref.o"); DEFS="$DEFS -DEXL3I_HAVE_XREF"
   fi
+  # rows.c's table names the rerank row and the two embedding gathers, so their objects link here too (as CMake's
+  # EXL3I_TP_SRC does)
+  $CC -std=c11 -O2 -ffp-contract=off -Wall -Wextra $I -c "$HERE/rerank.c" -o "$OUT/tp_rerank.o"
+  ${CXXHOST:-c++} -std=c++17 -O2 -ffp-contract=off $I -c "$HERE/embed_exl3i.cpp" -o "$OUT/tp_embed_exl3i.o"
+  ${CXXHOST:-c++} -std=c++17 -O2 -ffp-contract=off $I -c "$HERE/embed_tq.cpp" -o "$OUT/tp_embed_tq.o"
+  EXTRA+=("$OUT/tp_rerank.o" "$OUT/tp_embed_exl3i.o" "$OUT/tp_embed_tq.o")
   $CC -std=c11 -O2 -ffp-contract=off -Wall -Wextra $I $DEFS "$HERE/tests/exl3i_twopass_host_test.c" \
       "$HERE/tests/exl3i_twopass_ref.c" "$HERE/nt.c" "$HERE/rows.c" \
       "$COMMON/exl3i_decode.c" "$COMMON/exl3_decode.c" \
@@ -54,7 +60,7 @@ fi
 if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   step "device: the plugin's objects (gfx1201)"
   pids=()
-  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
+  for f in exl3i_nt_cb0 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
     $CXX $HIPFLAGS -fPIC -falign-functions=4096 $I -c "$HERE/$f.hip" -o "$OUT/$f.o" -Rpass-analysis=kernel-resource-usage \
         > "$OUT/$f.log" 2>&1 & pids+=($!)
   done
@@ -68,7 +74,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
   done
   $CC -std=c11 -O2 -ffp-contract=off $I -c "$HERE/tests/exl3i_twopass_ref.c" -o "$OUT/tp_ref.o"
   step "device: exl3i.so"
-  $LINK -shared -fPIC "$OUT"/exl3i_nt_cb0.o "$OUT"/exl3i_nt_cb1.o "$OUT"/exl3i_nt_cb3.o "$OUT"/exl3i_a8_prep.o \
+  $LINK -shared -fPIC "$OUT"/exl3i_nt_cb0.o "$OUT"/exl3i_nt_cb3.o "$OUT"/exl3i_a8_prep.o \
       "$OUT"/exl3i_a8_gemm.o \
       "$OUT"/nt.o "$OUT"/rows.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -lm -o "$OUT/exl3i.so"
   step "device: exl3i_gpu_test, test_twopass, test_ks, test_r16, test_aq, bench_twopass"
@@ -88,7 +94,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
       "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm -o "$OUT/bench_twopass"
   step "device: gfx1201 code in every device object"
   BUNDLER=${BUNDLER:-clang-offload-bundler}
-  for f in exl3i_nt_cb0 exl3i_nt_cb1 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
+  for f in exl3i_nt_cb0 exl3i_nt_cb3 exl3i_a8_prep exl3i_a8_gemm; do
     if command -v llvm-objcopy > /dev/null && command -v "$BUNDLER" > /dev/null; then
       llvm-objcopy --dump-section=.hip_fatbin="$OUT/$f.fatbin" "$OUT/$f.o"
       "$BUNDLER" --list --type=o --input="$OUT/$f.fatbin" | grep -q 'gfx1201' || { echo "$f: no gfx1201 code"; exit 1; }

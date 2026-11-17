@@ -22,7 +22,7 @@ namespace qwen35_exl3 {
 #endif
 
 constexpr const char* kExl3DenseOp = EXL3_DENSE_OP_NAME;
-/* EXL3-V3's weights (include/exl3i_encoding.h: any rate in 1/8 steps, mul1 / mul1i8) go to their own op, served by the
+/* EXL3-V3's weights (include/exl3i_encoding.h: any rate in 1/8 steps, mul1 / mad) go to their own op, served by the
  * exl3i kernel library (include/exl3i_abi.h); a container may mix them with exl3 weights, weight by weight. */
 constexpr const char* kExl3iDenseOp = "exl3i_dense";
 
@@ -240,14 +240,14 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
 
 /* ---- AQ (exl3i_abi.h version 3): the producer writes its consumers' int8 planes.
  * At a prefill step of EXL3I_AQ_MIN_ROWS rows or more (the A8 path's threshold, env EXL3I_A8_MIN_ROWS as exl3i reads
- * it) a producer whose consumers are all exl3i A8 weights (a8g128, mul1i8 or mad: exl3_aq_weight) runs as exl3i_actq with its
+ * it) a producer whose consumers are all exl3i A8 weights (a8g128, mad: exl3_aq_weight) runs as exl3i_actq with its
  * stage folded in (pre rmsnorm / silu_mul / mul: the same bf16 values, exl3i_abi.h), writing each consumer's plane to the
  * shared row buffer `aq`; the consumers read their planes there instead of quantising the bf16 output themselves. Below
  * the threshold (decode) the producer and the consumers are issued as before -- except at EXL3I_AQ_XB_ISSUE_ROWS (1) row
  * when every consumer is mad (version 4): the site's xb op writes the GEMV's rows (form xb) to its own small buffer.
  * QWEN35_EXL3_AQ=0 turns AQ off, QWEN35_EXL3_AQ_XB=0 the decode band's alone. */
 inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
-    return w.is_exl3i && (w.codebook == EXL3I_CB_MUL1I8 || w.codebook == EXL3I_CB_MAD) && std::strcmp(w.act, "a8g128") == 0;
+    return w.is_exl3i && w.codebook == EXL3I_CB_MAD && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool exl3_aq_enabled() {
     const char* v = std::getenv("QWEN35_EXL3_AQ");
@@ -343,8 +343,8 @@ struct Exl3Aq {
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
         min_rows = exl3_aq_min_rows();
         this->max_tok = max_tok; this->K = K; this->eps = eps; this->wadd = wadd;
-        /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad (a mul1i8 consumer at
-         * decode reads the producer's bf16 value, which the site would not write) */
+        /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad (a consumer of another
+         * codebook at decode reads the producer's bf16 value, which the site would not write) */
         bool all_mad = true;
         for (const Exl3DenseWeight* w : ws) all_mad = all_mad && w->codebook == EXL3I_CB_MAD;
         if (all_mad && exl3_aq_xb_enabled()) {

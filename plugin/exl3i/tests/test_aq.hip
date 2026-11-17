@@ -399,9 +399,9 @@ int main(int argc, char** argv) {
                 const int m = 40, K = c.K, N = c.N, np = c.planes;
                 const int64_t rb = exl3i_aq_row_bytes(K, np), nkb = K / 128;
                 const int64_t ld = T == 600 ? rb + 2048 : rb;   // T 600: rows padded (a buffer shared by several sites)
-                // the weight (random trellis, mul1i8, K2.5) through the hooks
+                // the weight (random trellis, mad, K2.5) through the hooks
                 RadEncoding e;
-                exl3i_encoding_make(m, EXL3I_CB_MUL1I8, c.stacked, N, K, &e);
+                exl3i_encoding_make(m, EXL3I_CB_MAD, c.stacked, N, K, &e);
                 const int W = exl3i_row_words(K, m);
                 std::vector<uint32_t> rec((size_t)(N / 16) * W);
                 for (auto& x : rec) x = rnd() ^ (rnd() << 16);
@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
                 exl3i_rate_str(m, rt);
                 auto params = [&](bool with_aq) {
                     std::vector<RadParam> p = { RAD_INT("M", 2048), RAD_INT("N", N), RAD_INT("K", K), RAD_STR("rate", rt),
-                                                RAD_STR("codebook", "mul1i8"), RAD_STR("act", "a8g128") };
+                                                RAD_STR("codebook", "mad"), RAD_STR("act", "a8g128") };
                     if (with_aq) { p.push_back(RAD_INT("aq_plane", c.plane)); p.push_back(RAD_INT("aq_planes", np)); }
                     return p;
                 };

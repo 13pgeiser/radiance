@@ -50,7 +50,7 @@ struct Case { int64_t N, K; const char* rate; const char* cb; int r16; int x_f16
 
 static void run(const Case& c, const std::vector<int>& Ms, bool time_it) {
     const int m = exl3i_rate_parse(c.rate), cb = exl3i_codebook_from_name(c.cb), W = m / 2;
-    const bool dq = cb == EXL3I_CB_MUL1I8 || cb == EXL3I_CB_MAD;
+    const bool dq = cb == EXL3I_CB_MAD;
     const int64_t N = c.N, K = c.K, rw = exl3i_row_words(K, m), R = 32;
     RadEncoding enc;
     if ((c.r16 ? exl3i_encoding_make_r16(m, cb, 0, N, K, &enc) : exl3i_encoding_make(m, cb, 0, N, K, &enc)) != RAD_OK) {
@@ -259,9 +259,9 @@ int main(int argc, char** argv) {
     bool schema = false;
     for (int i = 0; i < scnt(); ++i) schema |= !std::strcmp(sat(i)->op, EXL3I_OP_RERANK);
     if (!RR || !RF || !schema) { std::fprintf(stderr, "no exl3i_rerank row / schema\n"); return 2; }
-    const Case big[] = { { 248320, 5120, "4", "mul1i8", 1, 0 }, { 248320, 5120, "4.125", "mad", 1, 0 } };
-    const Case small[] = { { 4096, 5120, "2.5", "mad", 0, 0 }, { 2048, 1024, "7", "mul1", 0, 1 }, { 4096, 2048, "2.5", "mul1i8", 1, 0 },
-                           { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mul1i8", 1, 0 } };
+    const Case big[] = { { 248320, 5120, "4", "mad", 1, 0 }, { 248320, 5120, "4.125", "mad", 1, 0 } };
+    const Case small[] = { { 4096, 5120, "2.5", "mad", 0, 0 }, { 2048, 1024, "7", "mul1", 0, 1 }, { 4096, 2048, "2.5", "mad", 1, 0 },
+                           { 4096, 1024, "0.5", "mad", 1, 0 }, { 2048, 1024, "6.5", "mad", 1, 0 } };
     if (!std::getenv("TEST_RERANK_SMALL"))
         for (const Case& c : big) run(c, quick ? std::vector<int>{ 7 } : std::vector<int>{ 1, 7, 16 }, true);
     for (const Case& c : small) run(c, { 1, 7 }, false);

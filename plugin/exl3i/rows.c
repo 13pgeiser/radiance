@@ -3,11 +3,11 @@
  *
  * Two rows of exl3i_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
  * exl3i_actq (version 3: the producer-side A8 quantiser, AQ):
- *   exl3i_gemm_nt     act f16, codebook mul1 / mul1i8 / mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
- *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mul1i8 / mad: the A8 path (exl3i_a8.h) at launches
+ *   exl3i_gemm_nt     act f16, codebook mul1 / mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
+ *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mad: the A8 path (exl3i_a8.h) at launches
  *                     of 512 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
  *                     (exl3i_mad.hip.h, the rows quantised as the A8 path quantises them)
- * Refused at selection, by constraint: a codebook other than mul1 / mul1i8 / mad, an act no row lists (an A8 mode on
+ * Refused at selection, by constraint: a codebook other than mul1 / mad, an act no row lists (an A8 mode on
  * mul1 among them: no row computes it), K or N not a multiple of
  * 128; by the shape hook and at launch: a rate
  * exl3i_rate_parse refuses (1/8 steps, 0.125 .. 8); by the scratch hook (declare) and at launch: an A8 group that does
@@ -60,7 +60,7 @@ static int64_t nt_scratch(const RadArgs* a) { return exl3i_nt_scratch(a); }
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mul1 mul1i8 mad"),
+    RAD_CIN("codebook", "mul1 mad"),
     RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
@@ -70,7 +70,7 @@ static const RadConstraint c_nt[] = {
 /* The A8 modes the row lists (exl3_act.h spells any multiple of 128; these are the solver's options, v3.md §1b.3). */
 static const RadConstraint c_a8[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mul1i8 mad"),
+    RAD_CIN("codebook", "mad"),
     RAD_CIN("act", "a8t a8g128 a8g256 a8g512 a8g1024"),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
@@ -95,7 +95,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", EXL3I_RERANK_MAX_R),
-    RAD_CIN("codebook", "mul1 mul1i8 mad"),
+    RAD_CIN("codebook", "mul1 mad"),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
 };
@@ -124,9 +124,9 @@ static const RadKernelInfo k_rows[] = {
         .computes = "EXL3-V3 dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
-                    "mul1, its int8-rounded form mul1i8 or IQR's computed code mad",
+                    "mul1 or IQR's computed code mad (on the int8 grid)",
         .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "exl3i (rate=, codebook= mul1 | mul1i8 | mad); a f16 or bf16; y bf16, f16 or f32",
+        .dtypes = "exl3i (rate=, codebook= mul1 | mad); a f16 or bf16; y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = nt_launch, .scratch = nt_scratch,
@@ -136,7 +136,7 @@ static const RadKernelInfo k_rows[] = {
     {
         .name = "exl3i_gemm_nt_a8", .op = EXL3I_OP_NT, .family = "gemm",
         .computes = "EXL3-V3 dense linear, int8 activations (A8): from 512 real rows a two-pass prefill -- the rows x suh "
-                    "/ suh.1 rotated and quantised to int8 with one f32 scale a (row, G inputs), the mul1i8 trellis "
+                    "/ suh.1 rotated and quantised to int8 with one f32 scale a (row, G inputs), the mad trellis "
                     "decoded once into radiance's i8a8 fragment plane (int8 grid index q), radiance's i8a8 prefill tile "
                     "(activation scale folded a 128-K block), the output rotation x the grid step (4 K_INV) / sqrt(128) "
                     "x svh at the store; below 512 rows "
@@ -145,7 +145,7 @@ static const RadKernelInfo k_rows[] = {
                     "rows' sums)",
         .shape = "any M (A8 from 512 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 "
                  "steps",
-        .dtypes = "exl3i (rate=, codebook= mul1i8 | mad); act a8t | a8g128 | a8g256 | a8g512 | a8g1024; a f16 or bf16; "
+        .dtypes = "exl3i (rate=, codebook= mad); act a8t | a8g128 | a8g256 | a8g512 | a8g1024; a f16 or bf16; "
                   "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_a8, .n_constraints = N_A8,
@@ -171,11 +171,11 @@ static const RadKernelInfo k_rows[] = {
         .name = "exl3i_rerank", .op = EXL3I_OP_RERANK, .family = "moe",
         .computes = "logit_rerank against an exl3i head (include/exl3i_rerank.h): per row, x x suh rotated to f16 "
                     "(the dense op's rotation), each candidate's 128-row output-Hadamard block of the stored trellis decoded "
-                    "(grid indices x the step for mul1i8 / mad, as the decode form's DQ) and dotted in f32, its element of the "
+                    "(grid indices x the step for mad, as the decode form's DQ) and dotted in f32, its element of the "
                     "output rotation x 1/sqrt(128) x svh -- exl3i_dense's decode-form logit at that row to f32 rounding; "
                     "then the R re-sorted descending, ties to the lower id, pads last",
         .shape = "any M; R 1 .. 256; K % 128, N % 128; rates 0.125 .. 8 in 1/8 steps; R16 rows by the record's dtype",
-        .dtypes = "exl3i (rate=, codebook= mul1 | mul1i8 | mad); x bf16 or f16; idx i32; val, pairs f32",
+        .dtypes = "exl3i (rate=, codebook= mul1 | mad); x bf16 or f16; idx i32; val, pairs f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_rr, .n_constraints = N_RR,
         .launch = rr_launch, .opd_shape = exl3i_rerank_shape,
@@ -231,8 +231,8 @@ static const RadKernelInfo k_rows[] = {
 
 static const RadPluginInfo k_info = {
     RAD_PLUGIN_KERNEL, "exl3i", "0.3.0",
-    "EXL3-V3's dense linear (exl3i_dense) on gfx1201: any rate in 1/8 steps, mul1 / mul1i8 / mad, f16 WMMA, A8 "
-    "two-pass prefill on mul1i8 / mad (build "
+    "EXL3-V3's dense linear (exl3i_dense) on gfx1201: any rate in 1/8 steps, mul1 / mad, f16 WMMA, A8 "
+    "two-pass prefill on mad (build "
     EXL3I_BUILD_ID ")",
     EXL3I_BUILD_TARGET,
 };
