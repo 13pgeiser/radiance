@@ -2752,16 +2752,32 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                             [](char c) { return c >= '0' && c <= '9'; }))
                 if ((sc = ck.find(n.substr(0, at) + ".weight_scale"))) shard_scaled = true;
         }
-        /* A weight shipped in an imported form is read through that form's views. */
+        /* A weight shipped in an imported form is read through that form's views. A row piece
+         * of an NVFP4 import (e2m1 codes beside an f32 scale plane with one row a weight row, as
+         * import_piece makes ModelOpt's and compressed-tensors' NVFP4) takes those rows of both
+         * planes: a weight row's values depend on its own rows alone, and the second level is
+         * already folded into the f32 scale. Nemotron-H's in_proj, z | x|B|C | dt, is three row
+         * pieces of one NVFP4 tensor in NVIDIA's 2-bit release. Any other slice of an imported
+         * tensor is read whole. */
+        bool imported_rows = false;
         {
             const SrcTensor *ic = nullptr, *is = nullptr;
             std::string iw;
             const int ir = ck.import_piece(s1.name, &ic, &is, &iw);
             if (ir == RAD_OK) {
-                if (s1.index >= 0)
-                    return refuse(RAD_E_UNSUPPORTED, "it is a slice of '" + std::string(s1.name) +
-                                                     "', which the checkpoint ships quantised; an "
-                                                     "imported tensor is read whole");
+                if (s1.index >= 0) {
+                    const bool nvfp4_rows = row_pieces && ic->rad_dtype == RAD_FP4E2M1 && is &&
+                                            is->rad_dtype == RAD_F32 && ic->shape.size() == 2 &&
+                                            is->shape.size() == 2 && is->shape[0] == ic->shape[0];
+                    if (!nvfp4_rows)
+                        return refuse(RAD_E_UNSUPPORTED, "it is a slice of '" + std::string(s1.name) +
+                                                         "', which the checkpoint ships quantised; "
+                                                         "an imported tensor is read whole");
+                    ic = ck.rows(*ic, s1.index, s1.rows, name.c_str());
+                    is = ic ? ck.rows(*is, s1.index, s1.rows, name.c_str()) : nullptr;
+                    if (!ic || !is) return refuse(RAD_E_SHAPE, "the rows it names are not there");
+                    imported_rows = true;
+                }
                 st = ic;
                 sc = is;
             } else if (ir != RAD_E_NOTFOUND) {
@@ -2769,7 +2785,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             }
         }
         /* A row piece (RAD_MAP_ROWS) of a plain tensor; a scale plane has no rows to match. */
-        if (st && row_pieces) {
+        if (st && row_pieces && !imported_rows) {
             if (sc)
                 return refuse(RAD_E_UNSUPPORTED, "it takes rows of '" + std::string(s1.name) +
                                                  "', which the checkpoint ships block-scaled");
@@ -2779,7 +2795,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         /* A sub-tensor index is always applied (ignoring it would give every expert the whole
          * stack). Its scale plane is sliced at the same index. A stack flattened into the rows of
          * a rank-2 tensor takes src_rows as the sub-tensor's row count. */
-        else if (st && s1.index >= 0) {
+        else if (st && s1.index >= 0 && !imported_rows) {
             if (s1.rows > 0 && st->shape.size() == 2)
                 st = ck.rows(*st, (int64_t)s1.index * s1.rows, s1.rows, name.c_str());
             else

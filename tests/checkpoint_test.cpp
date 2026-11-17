@@ -3696,6 +3696,49 @@ TEST(row_pieces_over_several_maps_join_in_order) {
         for (int c = 0; c < 3; ++c) CHECK_EQ(f[(size_t)(r * 3 + c)], (float)(order[r] * 3 + c));
 }
 
+/* A row piece of a ModelOpt NVFP4 weight is those rows of its codes and of its scale plane, so
+ * Nemotron-H's z | x|B|C | dt pieces of one NVFP4 in_proj resolve: rows 1 and 2 of a 4-row weight
+ * whose rows have their own block scales decode to rows 1 and 2 of the whole weight. Rows past the
+ * weight are refused. */
+TEST(a_row_piece_of_an_nvfp4_weight_is_those_rows_of_its_codes_and_scales) {
+    const int64_t N = 4, K = 32;
+    std::vector<T> ts;
+    T p{ "g.weight", "U8", { N, K / 2 }, {} };
+    for (int64_t i = 0; i < N * K / 2; ++i) p.bytes.push_back((uint8_t)((i * 37 + 11) & 0xFF));
+    ts.push_back(p);
+    T s{ "g.weight_scale", "F8_E4M3", { N, K / 16 }, {} };
+    static const uint8_t kScale[4][2] = { { 0x40, 0x30 }, { 0x38, 0x48 }, { 0x30, 0x40 }, { 0x48, 0x38 } };
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t b = 0; b < 2; ++b) s.bytes.push_back(kScale[n][b]);
+    ts.push_back(s);
+    ts.push_back(f32_scalar("g.weight_scale_2", 0.25f));
+    const std::string dir = write_checkpoint(ts, kModelOptConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("whole", RAD_MAP_COPY, { "g.weight" }));
+    prog.name_map.push_back(ranged("mid", RAD_MAP_ROWS, { "g.weight" }, { 1 }, { 2 }));
+    prog.name_map.push_back(ranged("past", RAD_MAP_ROWS, { "g.weight" }, { 3 }, { 2 }));
+    CkptWeight whole, mid;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "whole", false, &whole, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "mid", false, &mid, &why), RAD_OK);
+    CHECK(mid.imported && !mid.trivial);
+    CHECK_EQ(mid.shape[0], (int64_t)2);
+    CHECK_EQ(mid.shape[1], K);
+    char en[96];
+    rad_enc_format(&mid.enc, en, sizeof en);
+    CHECK_EQ(std::string(en), std::string("fp4_e2m1*f32[1x16]"));
+    std::vector<float> a((size_t)(N * K)), b((size_t)(2 * K));
+    REQUIRE_EQ(ckpt_rows_f32(whole, 0, N, a.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_rows_f32(mid, 0, 2, b.data(), &why), RAD_OK);
+    int bad = 0;
+    for (int64_t i = 0; i < 2 * K; ++i) bad += b[(size_t)i] != a[(size_t)(K + i)];
+    CHECK_EQ(bad, 0);
+    CkptWeight past;
+    CHECK_EQ(ckpt_resolve(ck, prog, "past", false, &past, &why), (int)RAD_E_SHAPE);
+}
+
 /* A release split into single files merges them under their own names; a name two files share
  * is refused. The metadata and tokenizer come from the directory set before open(). */
 TEST(single_files_merge_by_name_and_read_their_metadata_elsewhere) {
