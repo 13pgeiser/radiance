@@ -2,7 +2,7 @@
  * mad) from one exllamav3-layout level directory (src=DIR) into the exl3i encoding (exl3import/include/exl3i_encoding.h)
  * for the qwen35_exl3 architecture of this tree. Nothing is quantised here: the trellis is the level's (our quantizer
  * writes it). The V1 `exl3` importer (exllamav3's mul1 / mcg / 3inst) is not on this branch: its containers have no
- * provider here (exl3r4d and exl3dense are gone; it stays on qc-exl3-ladder).
+ * provider here.
  *
  * A name that is not one of the mapped weights is DECLINED (RAD_E_UNSUPPORTED) and the next recipe rule decides it.
  *
@@ -18,7 +18,7 @@
  *   blk.<L>.ssm_z.weight      ->  linear_attn.in_proj_z
  *   blk.<L>.ssm_out.weight    ->  linear_attn.out_proj
  *   blk.<L>.ssm_ab.weight     ->  linear_attn.in_proj_ab      (a | b | padding to 128 rows, as one trellis: the
- *                                                              quantizer's fused key; qwen35_exl3 maps it, #178-02)
+ *                                                              quantizer's fused key; qwen35_exl3 maps it)
  *   output.weight             ->  lm_head                     (top-level; the embed fallback is plain)
  *   token_embd.weight         ->  model.language_model.embed_tokens   (exl3i only: a trellis token table, served by
  *                                 exl3i's embed_exl3i from the stored record)
@@ -75,7 +75,7 @@ static const DenseRule kDense[] = {
     { "ssm_inz", { "linear_attn.in_proj_qkv", nullptr }, false },   /* legacy: qkv only, the rest plain */
     { "ssm_z", { "linear_attn.in_proj_z", nullptr }, false },
     { "ssm_out", { "linear_attn.out_proj", nullptr }, false },
-    { "ssm_ab", { "linear_attn.in_proj_ab", nullptr }, false },   /* a | b | padding, one trellis (#178-02) */
+    { "ssm_ab", { "linear_attn.in_proj_ab", nullptr }, false },   /* a | b | padding, one trellis */
 };
 
 bool parse_name(const char* s, Name* out) {
@@ -173,9 +173,9 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype, std::vect
  * The rate comes from the trellis' last dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree;
  * rate= checks it when given). The codebook cannot be read off the trellis -- the int8-rounded one and the int4 grid
  * leave the same mul1 marker -- so codebook= is required, and checked against the level's stamp.json (ourq's settings:
- * codebook i8 = mul1i8, mad = mad (#177-03: rxq / ourq --codebook mad; the a / b the stamp
- * records, args.mad or args.mad_a / mad_b, must be exl3i's), hash = mad (#177 w139's stage-3 levels: ourq / rxq
- * --codebook hash, exl3hashm's default A and B with no output map; ourq's args.hash tag, when there, must say so); any
+ * codebook i8 = mul1i8, mad = mad (rxq / ourq --codebook mad; the a / b the stamp
+ * records, args.mad or args.mad_a / mad_b, must be exl3i's), hash = mad (the stage-3 levels: ourq / rxq
+ * --codebook hash, the default A and B with no output map; ourq's args.hash tag, when there, must say so); any
  * other, e.g. i8c, has no exl3i codebook and is refused) when the directory has one. Same weight names as `exl3`, plus
  * token_embd.weight (the source's model.language_model.embed_tokens trellis, e.g. ourq's head path run on the token
  * table with an identity input Hessian and its keys renamed): served by exl3i's embed_exl3i, which decodes the
@@ -185,7 +185,7 @@ struct OptsI {
     std::string src;
     int m = -1;    /* rate=: m / 16, or -1 (the source's) */
     int cb = -1;   /* codebook=, required */
-    int r16 = 0;   /* rows=r16: the rows are stored in R16 order (the head, #155; exl3i_encoding.h version 3) */
+    int r16 = 0;   /* rows=r16: the rows are stored in R16 order (the head; exl3i_encoding.h, the /r16 transform) */
 };
 
 const char kNameI[] = "exl3i";
@@ -242,7 +242,7 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
                  : have == "mad" || have == "hash" ? EXL3I_CB_MAD : -1;
     if (hc == EXL3I_CB_MAD && args) {
         /* the code's constants where the level records them -- rxq: args.mad {a, b} as hex text; ourq --codebook mad:
-         * args.mad_a / mad_b; ourq --codebook hash (#177 w139): args.hash "A-B[-map]" -- must be exl3i's (no output map) */
+         * args.mad_a / mad_b; ourq --codebook hash: args.hash "A-B[-map]" -- must be exl3i's (no output map) */
         char want[32];
         std::snprintf(want, sizeof want, "%06x-%08x", (unsigned)EXL3I_MAD_A, (unsigned)EXL3I_MAD_B);
         auto num = [](const exl3::Json* j, unsigned long long* v) {

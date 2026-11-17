@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,7 +27,7 @@ struct Json {
     double num = 0;
     std::string str;
     std::vector<Json> arr;
-    std::vector<std::pair<std::string, Json>> obj;
+    std::deque<std::pair<std::string, Json>> obj;   /* a deque: vector's element checks need a complete pair<string, Json> (clang) */
     const Json* get(const char* key) const;   /* an object's member, or null */
 };
 /* Parse [p, end). False with `why` on malformed text or nesting deeper than 64. */
