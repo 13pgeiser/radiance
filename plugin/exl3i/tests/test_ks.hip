@@ -1,6 +1,6 @@
 // test_ks.hip -- the decode form's K split across workgroups (KS, exl3i_nt.hip.h / nt.c ks_slices) against the unsplit
 // nt_pass, through the plugin ABI on random trellis weights at the trunk shapes. Usage:
-//   test_ks EXL3I.so [--rates 0.5,1,2.5,4,6.5] [--codebooks mul1i8,mul1]
+//   test_ks EXL3I.so [--rates 0.5,1,2.5,4,6.5] [--codebooks mad,mul1]
 // Per (shape, rate, codebook, T in 1 4 8 16): y with EXL3I_KSPLIT=1 (off) and with the shipped choice (auto), bf16 out;
 // reported: the slices, max |y_ks - y_off|, that over max |y_off| (rel), and the count of bf16 values that differ.
 // Checks: rel <= 2^-7 (a few bf16 ulps at the output's scale: one f32 reorder of a K-long sum), the KS run byte-identical
@@ -44,7 +44,7 @@ static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_ks EXL3I.so [--rates a,b] [--codebooks a,b]\n"); return 2; }
-    std::string rates = "0.5,1,1.5,2.5,4,6.5", cbs = "mul1i8,mul1";
+    std::string rates = "0.5,1,1.5,2.5,4,6.5", cbs = "mad,mul1";
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--rates")) rates = argv[i + 1];
         else if (!std::strcmp(argv[i], "--codebooks")) cbs = argv[i + 1];

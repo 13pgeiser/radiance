@@ -4,9 +4,8 @@
 // Per (N, K, rate, codebook, T, y dtype): the same random record launched as a natural weight and as an R16 one
 // (the hooks of both encodings; the bytes are equal): y_r16[:, exl3i_r16_row(s, N)] must equal y_nat[:, s] byte for byte
 // for every s and every row, through every path the f16 row takes (T 1 the decode form's DOT + KS, T 4 / 16 KS + DQ,
-// T 17 MT 4, T 600 T2). Plus: the A8 row refuses an R16 mul1i8 record; a mad one it takes at a8g128: the
-// byte-sum GEMV at T 1 / 3 / 8 (natural vs R16 at a8g128), the f16 path above (T 16 the same; T 600 the R16 a8g128
-// launch against the natural f16 one: nt_pass vs T2, the same bytes). Last line PASS / FAIL.
+// T 17 MT 4, T 600 T2). Plus: a mad R16 record at a8g128 takes the byte-sum GEMV at T 1 / 3 / 8 (natural vs R16), and the
+// f16 path above (the A8 path has no R16 store: an R16 weight never takes it, at any T). Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_decode.h"
@@ -46,9 +45,9 @@ int main(int argc, char** argv) {
     if (!RF) { std::fprintf(stderr, "no exl3i_gemm_nt\n"); return 2; }
     std::printf("exl3i %s -- test_r16\n", inf()->version);
     struct Case { int N, K; const char* rate; const char* cb; };
-    // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mul1i8 (the i8 donors) and mul1 K7 (the K7 head)
-    const Case cases[] = { { 4096, 5120, "4", "mul1i8" }, { 4096, 5120, "2.5", "mul1i8" }, { 2048, 5120, "7", "mul1" },
-                           { 248320, 1024, "6.5", "mul1i8" }, { 4096, 5120, "2.5", "mad" }, { 248320, 1024, "4.125", "mad" } };
+    // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mad (the i8 donors) and mul1 K7 (the K7 head)
+    const Case cases[] = { { 4096, 5120, "4", "mad" }, { 4096, 5120, "2.5", "mad" }, { 2048, 5120, "7", "mul1" },
+                           { 248320, 1024, "6.5", "mad" }, { 4096, 5120, "2.5", "mad" }, { 248320, 1024, "4.125", "mad" } };
     int n = 0;
     for (const Case& c : cases) {
         const int m = exl3i_rate_parse(c.rate), cb = exl3i_codebook_from_name(c.cb);
@@ -143,12 +142,6 @@ int main(int argc, char** argv) {
                 FAILS += bad != 0;
                 ++n;
             }
-        if (RA && !std::strcmp(c.cb, "mul1i8")) {   // the A8 row refuses an R16 record (the head stays f16)
-            int rc;
-            run(RA, 600, RAD_BF16, EXL3I_DT_TILES_R16, "a8g128", &rc);
-            std::printf("A8 row on an R16 record: rc %d (want refused)%s\n", rc, rc == RAD_OK ? "  FAIL" : "");
-            FAILS += rc == RAD_OK;
-        }
         HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(suh)); HIPCHECK(hipFree(svh)); HIPCHECK(hipFree(x)); HIPCHECK(hipFree(y));
     }
     std::printf("%d comparisons\n%s (%d failures)\n", n, FAILS ? "TEST_R16 FAIL" : "TEST_R16 PASS", FAILS);

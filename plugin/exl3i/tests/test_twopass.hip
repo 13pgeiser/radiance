@@ -3,7 +3,7 @@
 // reference (tests/exl3i_twopass_ref.c) byte for byte, then the GEMMs against references. Usage:
 //   test_twopass EXL3I.so [--quick]
 // Sections (each prints its line; the last line is PASS or FAIL with the count, FAIL also when nothing was checked):
-//   A  A8 planes, every rate m = 2..128 (even), mul1i8, [256, 256], M 512: the int8 weight plane (wdec8), the int8
+//   A  A8 planes, every rate m = 2..128 (even), mad, [256, 256], M 512: the int8 weight plane (wdec8), the int8
 //      activations and their f32 scales (actq) byte for byte; y byte for byte against the device arithmetic's emulation
 //      (exl3i_ref_a8_gemm_dev), against the quantised operands' exact GEMM (rel rms) and x . W^T (loose)
 //   B  T2's planes (the f16 path), rates x both codebooks, M 512: the rotated rows (the region) against rotate128's
@@ -291,7 +291,7 @@ static std::vector<uint16_t> x_rows(const Xin& x, int M, int K) {
 
 // ============================================================================= an A8 case end to end
 struct A8Case {
-    int m = 64, N = 256, K = 256, Md = 2048, cb = EXL3I_CB_MUL1I8;
+    int m = 64, N = 256, K = 256, Md = 2048, cb = EXL3I_CB_MAD;
     bool stacked = false;
     const char* act = "a8g128";
     int64_t group = 128;
@@ -382,7 +382,7 @@ static A8Res a8_case(const A8Case& c, const std::string& tag) {
 
 // ============================================================================= A: the A8 planes at every rate
 static void test_a8_planes() {
-  for (int cb : { (int)EXL3I_CB_MUL1I8, (int)EXL3I_CB_MAD }) {
+  for (int cb : { (int)EXL3I_CB_MAD }) {
     int n = 0, bad = 0;
     double wq = 0, wx = 0;
     for (int m = 2; m <= 128; m += QUICK ? 14 : 2) {
@@ -402,10 +402,10 @@ static void test_a8_planes() {
 static void test_t2_planes() {
     int n = 0, bad = 0;
     const int rates[] = { 2, 14, 32, 40, 64, 84, 112, 128 };
-    for (int cb : { 0, 1, 3 })
+    for (int cb : { 0, 3 })
         for (int m : rates) {
-            const int N = cb == 1 ? 512 : 256, K = 256, M = 512;   // stacked: the seam on T2's 256-column block
-            Weight w = make_weight(m, cb, N, K, cb == 1);
+            const int N = cb == 3 ? 512 : 256, K = 256, M = 512;   // stacked (mad): the seam on T2's 256-column block
+            Weight w = make_weight(m, cb, N, K, cb == 3);
             Params pa(M, N, K, rate_s(m).c_str(), exl3i_codebook_name(cb), "f16");
             Dev d;
             if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, "B hooks")) continue;
@@ -435,7 +435,7 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    std::printf("B T2 planes: %d (8 rates x mul1 / mul1i8 / mad, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
+    std::printf("B T2 planes: %d (8 rates x mul1 / mad, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
                 n, bad);
 }
 
@@ -458,8 +458,8 @@ static void test_matrix() {
     }
     // below 512: the A8 row's output = the f16 row's (the same kernel, the same stored weight)
     for (int M : { 1, 17, 511 }) {
-        Weight w = make_weight(48, EXL3I_CB_MUL1I8, 256, 512, false);
-        Params pa(2048, 256, 512, "3", "mul1i8", "a8g128"), pf(2048, 256, 512, "3", "mul1i8", "f16");
+        Weight w = make_weight(48, EXL3I_CB_MAD, 256, 512, false);
+        Params pa(2048, 256, 512, "3", "mad", "a8g128"), pf(2048, 256, 512, "3", "mad", "f16");
         Dev da, df;
         store_weight(RA, w, pa, &da);
         store_weight(RF, w, pf, &df);
@@ -512,8 +512,8 @@ static void test_matrix() {
         const A8Res b = go(c, "C M 2048, scratch + 64 MB");
         ++n;
         bad += !expect(a.ok && b.ok && a.y == b.y, "C two scratch sizes: outputs differ");
-        Weight w = make_weight(64, EXL3I_CB_MUL1I8, 768, 1024, false);
-        Params pa(4096, 768, 1024, "4", "mul1i8", "a8g128");
+        Weight w = make_weight(64, EXL3I_CB_MAD, 768, 1024, false);
+        Params pa(4096, 768, 1024, "4", "mad", "a8g128");
         Dev d;
         store_weight(RA, w, pa, &d);
         const Run r{4096, RAD_BF16, RAD_BF16, 0, false};
@@ -539,10 +539,10 @@ static void test_refusals() {
     int n = 0, bad = 0;
     auto want = [&](int got, int w, const std::string& what) { ++n; bad += !expect(got == w, "D " + what + ": got " + std::to_string(got) + ", want " + std::to_string(w)); };
     Exl3iGeom g;
-    { Params p(1, 256, 256, "2.5", "mul1i8", "a8g0128"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g0128"); }
-    { Params p(1, 256, 256, "2.5", "mul1i8", "A8T"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act A8T"); }
-    { Params p(1, 256, 256, "2.5", "mul1i8", "a8g64"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g64"); }
-    { Params p(2048, 256, 1536, "2.5", "mul1i8", "a8g1024"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
+    { Params p(1, 256, 256, "2.5", "mad", "a8g0128"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g0128"); }
+    { Params p(1, 256, 256, "2.5", "mad", "A8T"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act A8T"); }
+    { Params p(1, 256, 256, "2.5", "mad", "a8g64"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g64"); }
+    { Params p(2048, 256, 1536, "2.5", "mad", "a8g1024"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
       want(RA->scratch(&a) < 0, 1, "scratch: a8g1024 with K 1536"); }
     { Params p(2048, 256, 256, "2.5", "mul1", "a8g128"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
       want(RA->scratch(&a) < 0, 1, "scratch: A8 on mul1"); }
@@ -564,9 +564,9 @@ static void test_refusals() {
         void* sc; HIPCHECK(hipMalloc(&sc, 64 << 20));
         RadArgs a{}; a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = 6; a.scratch = sc; a.scratch_bytes = 64 << 20; a.world_size = 1;
         want(RA->launch(&a, nullptr), RAD_E_UNSUPPORTED, "launch: A8 on mul1");
-        // rows past the band the scratch was sized for (A8 on mul1i8, declared 512, launched at 4096 rows)
-        Weight w8 = make_weight(40, EXL3I_CB_MUL1I8, 256, 256, false);
-        Params p8(512, 256, 256, "2.5", "mul1i8", "a8g128");
+        // rows past the band the scratch was sized for (A8 on mad, declared 512, launched at 4096 rows)
+        Weight w8 = make_weight(40, EXL3I_CB_MAD, 256, 256, false);
+        Params p8(512, 256, 256, "2.5", "mad", "a8g128");
         Dev d8;
         store_weight(RA, w8, p8, &d8);
         void* dx; HIPCHECK(hipMalloc(&dx, 4096 * 256 * 2)); HIPCHECK(hipMemset(dx, 0, 4096 * 256 * 2));

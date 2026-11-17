@@ -1,6 +1,6 @@
 // bench_twopass.hip -- the two-pass prefill's timing driver at the board's trunk shapes (Qwen3.8-27B): the exl3i op
 // through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
-//   bench_twopass EXL3I.so [--rate 4] [--codebook mul1i8] [--reps 20] [--shapes gate_up,down,...,head]
+//   bench_twopass EXL3I.so [--rate 4] [--codebook mad] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
 //                          [--cold]
 // Modes (each a row of the output):
@@ -11,7 +11,7 @@
 //           before the timing, as serving's producer replaces its norm / silu_mul / mul): the GEMV alone
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
 //           the plugin's sources): actq, wdec8 (the whole weight, one chunk where it fits), gemm
-// Weights are random trellis codes at --rate in --codebook (mul1, mul1i8 or mad; every value is a
+// Weights are random trellis codes at --rate in --codebook (mul1 or mad; every value is a
 // valid code), a and y bf16 (the graph's). mad's a8 row at M 1..8 is the byte-sum GEMV (exl3i_mad.hip.h). --cold: each
 // launch reads its own copy of the record, enough copies for 256 MB (the R9700's 64 MB of L2 + MALL never holds the
 // weight a launch reads, as in a step that streams every layer past it; madgemv.hip's rule). The A8 and f16 rows take either.
@@ -51,7 +51,7 @@ static uint64_t RNG = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
 
 static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RQ = nullptr;
-static std::string CB = "mul1i8";
+static std::string CB = "mad";
 static const RadPluginInfo* INFO = nullptr;
 
 static void open_plugin(const char* path) {

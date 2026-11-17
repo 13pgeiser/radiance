@@ -1,7 +1,7 @@
 // exl3i_a8_prep.hip -- the A8 path's two producer passes (exl3i_a8.h): the rows' rotation and int8 quantisation
 // (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use the shared device
 // code as is: rotate128_math (so a row's rotated values are the f16 path's, bit for bit, before they are quantised)
-// and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mul1i8 or mad), whose values
+// and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mad), whose values
 // the plane holds as their int8 grid index. Kernel names carry exl3i_ (exl3i_nt.hip.h).
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -364,8 +364,7 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
 
 // ============================================================================= wdec8
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
-// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mul1i8's
-// q, mad's q)
+// tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mad's q)
 // (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form),
 // one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
 // stored whole: a wave writes its 1 KiB supertile contiguously.
@@ -419,7 +418,7 @@ static int wdec8_go(const Exl3iA8Args* a, void* stream) {
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// The rate's policy, as exl3i_launch_cb picks it (codebook mul1i8 or mad).
+// The rate's policy, as exl3i_launch_cb picks it (codebook mad).
 template <int CB>
 static int wdec8_cb(const Exl3iA8Args* a, void* stream) {
   const int m = a->m;
@@ -444,11 +443,11 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
-  if (a->cb == EXL3I_DEV_CB_MAD) return wdec8_cb<EXL3I_DEV_CB_MAD>(a, stream);
-  return wdec8_cb<EXL3I_DEV_CB_MUL1I8>(a, stream);   /* mul1i8 (0: an older caller's zeroed block) */
+  if (a->cb != EXL3I_DEV_CB_MAD) return RAD_E_UNSUPPORTED;   /* the A8 plane is mad's (a zeroed block's cb 0 is mul1: refused) */
+  return wdec8_cb<EXL3I_DEV_CB_MAD>(a, stream);
 }
 
-// ============================================================================= the fused A8 GEMM (FUSE, mul1i8)
+// ============================================================================= the fused A8 GEMM (FUSE, mad)
 // The GEMM (exl3i_8a8.hip.h, exl3i_a8_gemm.hip's tile) decodes its own weight: a block first claims 16-row strips of
 // its 128-row weight tile bn (counters ctl[3 bn]: claimed, decoded, finished) and decodes each into the plane as
 // wdec8 does (its eight waves over the strip's 64-k supertiles), until none is left; then it waits for the tile's
@@ -526,7 +525,7 @@ static unsigned* exl3i_a8d_ctl_for(void* stream) {
 template <class R>
 static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
   using namespace exl3i_8a8;
-  Tile p;   // as exl3i_a8_gemm (exl3i_a8_gemm.hip) fills it; mul1i8's step
+  Tile p;   // as exl3i_a8_gemm (exl3i_a8_gemm.hip) fills it; mad's step
   p.A = (const uint8_t*)a->aq;
   p.Sa = a->sa;
   p.W = (const uint8_t*)a->wq;
@@ -553,7 +552,7 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
                  hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8, mad); RAD_E_UNSUPPORTED when it does not apply (another
+// wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mad); RAD_E_UNSUPPORTED when it does not apply (another
 // codebook, no counter block, K > 8192 at M <= 512) or is turned off: the caller runs the two passes.
 // ON by default (opt-out EXL3I_A8_FUSE=0). It was opt-in before: built with ROCm
 // 7.14 / AMD clang 23 the kernel hung the R9700 on its first launch -- the claim loop's thread-0 branches (above).
@@ -561,7 +560,7 @@ template <int CB>
 static int gemmd_cb(const Exl3iA8Args* a, unsigned* ctl, void* stream);
 extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   const char* e = getenv("EXL3I_A8_FUSE");
-  if ((e && *e && atoi(e) == 0) || !a || !EXL3I_DEV_CB_I8GRID(a->cb)) return RAD_E_UNSUPPORTED;
+  if ((e && *e && atoi(e) == 0) || !a || a->cb != EXL3I_DEV_CB_MAD) return RAD_E_UNSUPPORTED;
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
       (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
     return RAD_E_SHAPE;
@@ -571,8 +570,7 @@ extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   if (a->K > 8192 && a->M <= 4 * (int)exl3i_8a8::kPBM) return RAD_E_UNSUPPORTED;
   unsigned* const ctl = exl3i_a8d_ctl_for(stream);
   if (!ctl) return RAD_E_UNSUPPORTED;
-  return a->cb == EXL3I_DEV_CB_MAD ? gemmd_cb<EXL3I_DEV_CB_MAD>(a, ctl, stream)
-                                     : gemmd_cb<EXL3I_DEV_CB_MUL1I8>(a, ctl, stream);
+  return gemmd_cb<EXL3I_DEV_CB_MAD>(a, ctl, stream);
 }
 
 template <int CB>

@@ -16,10 +16,10 @@ extern "C" {
  * before its fp16(q x 4 K_INV)). */
 int exl3i_ref_q8(uint32_t state);
 
-/* The int8 grid's step of the A8 plane: mul1i8 WS = 4 K_INV (mad's grid is the same). */
+/* The int8 grid's step of the A8 plane: WS = 4 K_INV (mad's grid; the same step as mul1i8's). */
 float exl3i_ref_a8_ws(int cb);
 
-/* W_hat's int8 indices of rows [c0, c0 + nc) (a chunk) of a mul1i8 or mad weight in the i8a8 fragment plane:
+/* W_hat's int8 indices of rows [c0, c0 + nc) (a chunk) of a mad weight in the i8a8 fragment plane:
  * [nc/16][K/64][1024] bytes, exl3i_i8plane_off. Built tile by tile from exl3i_decode_tile (ring order, then
  * exl3_pos_to_tile), each value's index recovered from its fp16 value (exl3i_a8_wq). 0, or -1 (arguments). */
 int exl3i_ref_i8plane(const Exl3iView* v, int64_t c0, int64_t nc, int8_t* out);

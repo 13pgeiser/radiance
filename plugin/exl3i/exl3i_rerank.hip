@@ -6,13 +6,13 @@
 //             then the candidate's 128-row output-Hadamard block: per 128-feature chunk its 8 strips x 8 tiles staged
 //             in LDS (an odd tile stride), thread (row i, half h) decoding the 16 k positions of its row in 4 of the 8
 //             tiles from the ring (exl3i_decode.h's windows) and fma-ing them against xr; the two halves summed, x the
-//             grid step for mul1i8 / mad (their values are the grid indices q, as nt_pass's DQ); one thread folds the
+//             grid step for mad (its values are the grid indices q, as nt_pass's DQ); one thread folds the
 //             128 sums by the cone of element j and writes ((. x 1/sqrt(128)) x svh) to val[m, r]
 //   rr_sort   a workgroup a row: every slot's rank (larger value first, ties to the lower id, then the earlier slot),
 //             read whole before anything is written (idx may be idx_in), pads last
 //
 // The arithmetic and order are exl3i_rerank.h's; rerank_ref.c computes the same bits on the host. Values by codebook:
-// mad q = bytesum((state A + B) & 0x3F3F3F3F) - 126; mul1 / mul1i8 by the byte sum S = bytesum(state *
+// mad q = bytesum((state A + B) & 0x3F3F3F3F) - 126; mul1 by the byte sum S = bytesum(state *
 // 0x83DCD12D), tabulated per workgroup (mul1's fp16 fma(fp16(1024 + S), K_INV, K_BIAS): the product and the sum are
 // exact in f32, so one f32 -> f16 rounding is the oracle's one fp16 rounding).
 #include <hip/hip_runtime.h>
@@ -39,20 +39,13 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
   return 8 * lane + j;
 }
 
-// The value a dot takes for byte sum S (mul1's fp16 value, mul1i8's grid index): exl3i_decode.c's arithmetic.
+// The value a dot takes for byte sum S (mul1's fp16 value): exl3i_decode.c's arithmetic. mad's values are its own form.
 template <int CB>
 __device__ float lut_value(unsigned S) {
-  static_assert(CB == EXL3I_CB_MUL1 || CB == EXL3I_CB_MUL1I8,
-                "lut_value serves mul1 and mul1i8 (mad's values are its own form)");
+  static_assert(CB == EXL3I_CB_MUL1, "lut_value serves mul1 (mad's values are its own form)");
   const float kinv = h2f(0x1EEE), kbias = h2f(0xC931);
   const float a = (float)(1024u + S);
-  const float v = h2f(f2h(__fadd_rn(__fmul_rn(a, kinv), kbias)));   // exact in f32, one rounding to fp16
-  if constexpr (CB == EXL3I_CB_MUL1) {
-    return v;
-  } else {
-    const float s4 = 4.0f * kinv, inv = 1.0f / s4;
-    return fminf(fmaxf(rintf(__fmul_rn(v, inv)), -127.0f), 127.0f);
-  }
+  return h2f(f2h(__fadd_rn(__fmul_rn(a, kinv), kbias)));   // exact in f32, one rounding to fp16
 }
 
 template <int CB>
@@ -180,7 +173,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   __syncthreads();
   if (!hf) {
     const float a = __fadd_rn(acc, part[i]);
-    constexpr bool dq = CB == EXL3I_CB_MUL1I8 || CB == EXL3I_CB_MAD;
+    constexpr bool dq = CB == EXL3I_CB_MAD;
     part[i] = dq ? __fmul_rn(a, h2f(0x26EE)) : a;   // own slot: read above by this thread only
   }
   __syncthreads();
@@ -264,7 +257,6 @@ extern "C" int exl3i_launch_rerank(const Exl3iRerankCall* c, void* stream) {
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
   switch (c->cb) {
   case EXL3I_CB_MUL1:   hipLaunchKernelGGL(rr_score<EXL3I_CB_MUL1>, grid, dim3(256), lds, st, *c); break;
-  case EXL3I_CB_MUL1I8: hipLaunchKernelGGL(rr_score<EXL3I_CB_MUL1I8>, grid, dim3(256), lds, st, *c); break;
   case EXL3I_CB_MAD:    hipLaunchKernelGGL(rr_score<EXL3I_CB_MAD>, grid, dim3(256), lds, st, *c); break;
   default: return RAD_E_INVAL;
   }

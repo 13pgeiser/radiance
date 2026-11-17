@@ -28,7 +28,7 @@ typedef struct Exl3iA8Args {
     int32_t      x_bf16;    /* a is bf16 (else f16) */
     int32_t      y_dt;      /* 0 bf16, 1 f32, 2 f16 */
     int32_t      c0, nc;    /* the current column chunk [c0, c0 + nc), both multiples of 128 */
-    int32_t      cb;        /* EXL3I_CB_*: mul1i8 or mad (the int8 plane's index and step) */
+    int32_t      cb;        /* EXL3I_CB_*: mad (the int8 plane's index and step) */
     /* A8: where the GEMM reads the activation planes -- row pitches (int8 elements of aq, floats of sa) and the second
      * plane's offset (a stacked gate_up's suh.1). 0: the arena's own [mats][M][K] / [mats][M][K / 128] (actq's). AQ
      * (exl3i_abi.h version 3): the producer's packed rows, aq / sa at this weight's first plane. */
@@ -60,12 +60,12 @@ typedef struct Exl3iAqArgs {
 int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream);
 
 /* RAD_OK or a negative RAD_E_* (RAD_E_DEVICE a failed launch, RAD_E_SHAPE a geometry the kernels do not take); stream-
- * ordered, never allocate or synchronise. actq: the rows into aq / sa. wdec8: chunk [c0, c0 + nc) into wq (mul1i8
- * only: the codebook the int8 plane exists for). gemm: the chunk's output columns. */
+ * ordered, never allocate or synchronise. actq: the rows into aq / sa. wdec8: chunk [c0, c0 + nc) into wq (mad only:
+ * the codebook the int8 plane exists for). gemm: the chunk's output columns. */
 int exl3i_a8_actq(const Exl3iA8Args* a, void* stream);
 int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream);
 int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream);
-/* FUSE (mul1i8): wdec8 + gemm of the chunk as one launch, the GEMM's blocks decoding their weight tiles first
+/* FUSE (mad): wdec8 + gemm of the chunk as one launch, the GEMM's blocks decoding their weight tiles first
  * (exl3i_a8_prep.hip). On by default (EXL3I_A8_FUSE=0 turns it off).
  * RAD_E_UNSUPPORTED: turned off or not applicable (another codebook) -- run the two passes. */
 int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream);
