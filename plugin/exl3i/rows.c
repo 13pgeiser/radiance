@@ -14,11 +14,11 @@
  * not divide K; at declare, by the layout hook: an encoding whose rate, codebook or shape is not the op's; at launch
  * (nt.c): the same again plus N % 256 with suh.1, the alignments, and an A8 launch past the rows its scratch was
  * sized for.
- * And exl3i_rerank (include/exl3i_rerank.h, #180-02): the drafter's candidates rescored against an exl3i head in the form
+ * And exl3i_rerank (include/exl3i_rerank.h): the drafter's candidates rescored against an exl3i head in the form
  * exl3i_dense stores it (its layout hooks: one copy of the head).
- * And the two token-embedding gathers, moved in from exl3dense (embed_exl3i.h: the token table as an exl3i trellis,
- * embed_tq.h: the rtn fwht128 table): a device row and a host row each, the same ops, priorities and domains exl3dense
- * served them with. The host rows are the references (rad_kernel_reference); neither gather is concurrent. */
+ * And the two token-embedding gathers (embed_exl3i.h: the token table as an exl3i trellis,
+ * embed_tq.h: the rtn fwht128 table): a device row and a host row each, with the same ops, priorities and domains as
+ * the dense op's rows. The host rows are the references (rad_kernel_reference); neither gather is concurrent. */
 #include "exl3i.h"
 #include "exl3i_rerank.h"
 #include "embed_exl3i.h"
@@ -102,7 +102,7 @@ static const RadConstraint c_rr[] = {
 #define N_RR (int)(sizeof c_rr / sizeof c_rr[0])
 
 /* embed_tq / embed_exl3i (embed_tq.h, embed_exl3i.h): the token-embedding gathers, one row a token; the same constraints
- * as exl3dense's rows. */
+ * as the dense op's rows. */
 static const RadConstraint c_embed_tq[] = {
     RAD_CDIV("n_embd", 128),
 };
@@ -121,9 +121,9 @@ static const RadConstraint c_embed_exl3i[] = {
 static const RadKernelInfo k_rows[] = {
     {
         .name = "exl3i_gemm_nt", .op = EXL3I_OP_NT, .family = "gemm",
-        .computes = "EXL3-V3 dense linear: exl3r4d_gemm_nt's arithmetic (a x suh / suh.1 rotated, trellis decode in "
+        .computes = "EXL3-V3 dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
-                    "decode at any rate m / 16 (integer K exl3r4d's plan, fractional and sub-1 a run-time plan) in "
+                    "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
                     "mul1, its int8-rounded form mul1i8 or IQR's computed code mad",
         .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
         .dtypes = "exl3i (rate=, codebook= mul1 | mul1i8 | mad); a f16 or bf16; y bf16, f16 or f32",
@@ -159,7 +159,7 @@ static const RadKernelInfo k_rows[] = {
                     "and consumer i, x x s_i rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own "
                     "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32; with pre "
                     "rmsnorm / silu_mul / mul of the producer's bf16 output (libr4d's arithmetic), optionally stored to h; "
-                    "with res (version 5) rmsnorm's input is x + res, stored to xo (libr4d's add_rmsnorm)",
+                    "with res rmsnorm's input is x + res, stored to xo (libr4d's add_rmsnorm)",
         .shape = "any M; K % 128; planes 1 .. 4",
         .dtypes = "x f16 or bf16 (bf16 with a pre stage); s_i f16; out u8; g f32 or bf16; x2, h, res, xo bf16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
@@ -170,7 +170,7 @@ static const RadKernelInfo k_rows[] = {
     {
         .name = "exl3i_rerank", .op = EXL3I_OP_RERANK, .family = "moe",
         .computes = "logit_rerank against an exl3i head (include/exl3i_rerank.h): per row, x x suh rotated to f16 "
-                    "(exl3_dense's rotation), each candidate's 128-row output-Hadamard block of the stored trellis decoded "
+                    "(the dense op's rotation), each candidate's 128-row output-Hadamard block of the stored trellis decoded "
                     "(grid indices x the step for mul1i8 / mad, as the decode form's DQ) and dotted in f32, its element of the "
                     "output rotation x 1/sqrt(128) x svh -- exl3i_dense's decode-form logit at that row to f32 rounding; "
                     "then the R re-sorted descending, ties to the lower id, pads last",
@@ -252,7 +252,7 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
 
-/* as exl3r4d's row: reads its operands and its scratch slice, keeps nothing between launches */
+/* as the dense GEMM's row: reads its operands and its scratch slice, keeps nothing between launches */
 int rad_kernel_concurrent(int i) { return i >= 0 && i < EXL3I_N_DENSE_ROWS; }
 
 /* the host rows of the two embedding gathers (rows 6 and 8) are their references; every other row serves */

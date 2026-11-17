@@ -1,6 +1,6 @@
 // exl3i_a8_gemm.hip -- the A8 path's GEMM (exl3i_a8.h): radiance's i8a8 prefill tile with EXL3's store
-// (exl3i_8a8.hip.h) over one column chunk's int8 plane. Its own translation unit: the tile's helpers are libr4d's
-// and must not meet exl3r4d's of the same names (exl3r4d_common.hip.h).
+// (exl3i_8a8.hip.h) over one column chunk's int8 plane. Its own translation unit: the tile's helpers must not meet the
+// helpers of exl3r4d_common.hip.h of the same names.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
