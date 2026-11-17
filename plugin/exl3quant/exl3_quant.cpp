@@ -165,7 +165,7 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype, std::vect
 
 /* ================================================================== exl3i: EXL3-V3's weights (any rate m / 16)
  *
- *   blk.*.ffn_down.weight    exl3i src=$LEVEL_DIR codebook=mul1i8
+ *   blk.*.ffn_down.weight    exl3i src=$LEVEL_DIR codebook=mad
  *
  * IMPORTS a trellis written by our quantizer (rad-exl3-mix quantize/ourq.py: exllamav3's layout, one level a directory,
  * fractional K included) or by exllamav3 into the exl3i encoding (include/exl3i_encoding.h). Nothing is quantised.
