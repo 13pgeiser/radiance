@@ -3,7 +3,7 @@
  * include/exl3_encoding.h.
  *
  * Every library that implements `exl3_dense` must declare the same schema (the loader refuses a second plugin
- * declaring it differently); exl3r4d exports exl3_schema_at(), exl3dense declares the same one.
+ * declaring it differently).
  *
  * THE OP. Per row m: a[m] scaled by suh (suh.1 for the weight's second half when the optional `suh.1` operand is
  * present: a stacked gate_up's halves, rows [0, N/2) with suh, rows [N/2, N) with suh.1) and rotated (128-point
@@ -11,8 +11,7 @@
  * M rows are the tokens. `suh.1` is the last weight operand and OPTIONAL (a null RadTensor.data when the weight has
  * no plane 3), so a 3-weight declaration (codes, suh, svh) and a 4-weight one (codes, suh, svh, suh.1) both serve.
  *
- * Both sides check EXL3_IFACE_VERSION; bump it on any change below. Versions 1-7 were the routed-expert (MoE) ops
- * of the library this was cut from; 8 added this dense op, which is all that remains; 9 added the parameter "act",
+ * Both sides check EXL3_IFACE_VERSION; bump it on any change below. Version 8 added this dense op; 9 added the parameter "act",
  * the weight's activation mode (include/exl3_act.h: "f16", "a8t", "a8g<N>"), which the architecture passes on every
  * declaration and a kernel row constrains to the modes it computes.
  */

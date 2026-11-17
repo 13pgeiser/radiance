@@ -1,5 +1,5 @@
 /* exl3i_rerank.h -- `exl3i_rerank`, logit_rerank over an exl3i (EXL3-V3 trellis) head read where it lies: the drafter's
- * candidates rescored against the trunk's own output.weight, no copy of the head (#180-02). Header-only C; the op
+ * candidates rescored against the trunk's own output.weight, no copy of the head. Header-only C; the op
  * lives in the exl3i kernel library (plugin/exl3i: rerank.c, exl3i_rerank.hip), next to exl3i_dense, and reads the
  * head's record in the form exl3i_dense's layout hook stores it (one stored copy: the same tags).
  *
@@ -7,7 +7,7 @@
  * (nt_pass at 1 .. 16 rows, act f16, or a mad / mul1i8 head's A8 rows below the A8 threshold, which take nt_pass too
  * past the GEMV's 1 .. 2 rows) writes at that vocabulary row:
  *
- *   per row m:  xr = f16(had128(f16(x[m] x suh)) x 1/sqrt(128))         (exl3r4d's rotate128: the stages h = 1 .. 64
+ *   per row m:  xr = f16(had128(f16(x[m] x suh)) x 1/sqrt(128))         (rotate128 of exl3r4d_common.hip.h: the stages h = 1 .. 64
  *                                                                          in f32, each exact a +- b)
  *   per candidate id = idx_in[m, r] (global; local = id - vocab_off, a pad when outside [0, N)):
  *     s = the stored row of local (R16 order: (local % (N/8)) / 16 x 128 + local / (N/8) x 16 + local % 16, else

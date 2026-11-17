@@ -12,16 +12,13 @@
  *
  * Codebooks: mul1, v = fp16(fma(fp16(1024 + bytesum(state * 0x83DCD12D)), K_INV, K_BIAS)), one rounding, K_INV =
  * fp16 0x1EEE, K_BIAS = fp16 0xC931 (exllamav3's); mul1i8, q = clamp(rint(f32(v) * (1 / (4 K_INV))), -127, 127), value
- * fp16(q * 4 K_INV) (exllamav3 fork codebook.cuh mul1_i8_round: what V3's quantizer searched with); mul1i4, the int4
- * grid (fork patch 0006, EXL3_MUL1_I4: the i4 ladder, the codebook A4 runs on): q = clamp(rint(f32(v) * INV4 - 0.5),
- * -8, 7), value fp16(f32(q + 0.5) * ST4), ST4 = f32(2.6f / 7.5f), INV4 = f32(7.5f / 2.6f) -- 16 half-integer levels;
- * q is the same whether v * INV4 - 0.5 is one FMA or two roundings (checked for every state); mad (#177, version 3:
- * IQR's computed code, the codebook V3 serves since 2026-11-13), q = bytesum(((state * MAD_A + MAD_B) mod 2^32) &
- * 0x3F3F3F3F) - 126 in [-126, 126], value fp16(q 4 K_INV) -- mul1i8's grid and step, another q a state (what ourq.py
- * --codebook hash writes: rad-exl3-mix v3/e3/hash177/exl3hashm, A 0xD0474B, B 0x2545F491, no output map).
+ * fp16(q * 4 K_INV) (exllamav3 fork codebook.cuh mul1_i8_round: what V3's quantizer searched with); mad (the codebook V3 serves:
+ * IQR's computed code), q = bytesum(((state * MAD_A + MAD_B) mod 2^32) &
+ * 0x3F3F3F3F) - 126 in [-126, 126], value fp16(q 4 K_INV) -- mul1i8's grid and step, another q a state (the constants
+ * A 0xD0474B, B 0x2545F491, no output map).
  *
- * Served on this branch (exl3i_codebook_from_name, what the importers accept): mul1, mul1i8 and mad. mul1i4 stays here
- * as the oracle's value (the A4 path's, off this branch).
+ * Served (exl3i_codebook_from_name, what the importers accept): mul1, mul1i8 and mad. Value 2 (EXL3I_CB_MUL1I4) is
+ * reserved: the oracle decodes it as an int4 grid, and no served weight carries it.
  *
  * The weight is W = diag(suh) . Hb . W_hat . Hb . diag(svh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
  * cols = k] view. Build with -ffp-contract=off. Reentrant. */
@@ -35,7 +32,7 @@
 extern "C" {
 #endif
 
-#define EXL3I_DECODE_API_VERSION 3   /* 2: codebook mul1i4; 3: codebook mad */
+#define EXL3I_DECODE_API_VERSION 3   /* 3: codebook mad */
 
 enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1, EXL3I_CB_MUL1I4 = 2, EXL3I_CB_MAD = 3 };
 /* mad's constants: the hash's multiplier (< 2^24) and addend */

@@ -26,7 +26,7 @@
  *   plane 4    suh.1   f16 TILED [0 x 1]      STACKED gate_up only: the up half's input scales
  *
  * Row order (version 3): a transform ending "/r16" ("mul1i8/h128/k4/r16") says the weight's rows are stored in R16
- * order (#155, the output head): stored row s holds vocabulary row ((s >> 4) & 7) N / 8 + (s >> 7) 16 + (s & 15), i.e.
+ * order (the output head): stored row s holds vocabulary row ((s >> 4) & 7) N / 8 + (s >> 7) 16 + (s & 15), i.e.
  * each 128-row Hadamard block takes one 16-row run from each eighth of the rows (rows a multiple of 128, not stacked).
  * The codes were searched in that basis, so the order stays; the kernel writes output s at that row. A reader older
  * than version 3 refuses the transform (rather than serve the rows permuted).
@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#define EXL3I_ENCODING_VERSION 4   /* 2: codebook mul1i4; 3: the R16 row order (transform suffix /r16); 4: codebook mad */
+#define EXL3I_ENCODING_VERSION 4   /* 3: the R16 row order (transform suffix /r16); 4: codebook mad */
 #define EXL3I_ROWS_R16_SUFFIX "/r16"
 #define EXL3I_SCHEME "exl3i"
 
