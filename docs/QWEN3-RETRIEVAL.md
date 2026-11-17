@@ -59,6 +59,55 @@ as high as the longest permitted input. Native context limits are 32768 for
 embeddings and 40960 for reranking. Overlong requests are rejected, not truncated.
 This implementation is text-only, without tensor parallelism, drafting or scaled rotary.
 
+## Build and run on a Linux AMD GPU server
+
+From the local checkout on the server, build the runtime image from the working
+tree. `docker/build.sh` builds from a Git commit, so it picks up these changes
+once they are committed and present in the server checkout. The default Docker
+targets cover `gfx1201`, `gfx11-generic` and `gfx1151`. See [Docker](DOCKER.md)
+for the host driver requirement and the `GPU_TARGETS` build argument.
+
+```sh
+docker buildx build --load --build-arg JOBS=4 -t radiance:qwen3-local .
+```
+
+Save the YAML above as `qwen3.radiance.yaml` in the checkout. Replace
+`kernels: libavx` with `host: 0.0.0.0` under `server` to bind inside the
+container and let Radiance select its installed GPU kernels. Put both `.rad`
+files in `/srv/models/rad` or set `MODELS` to their directory on the server.
+The files already contain the tokenizer and retrieval settings.
+
+To regenerate the files with the converter from this image, mount the original
+checkpoints and an empty output directory. The conversion works without GPU
+device passthrough.
+
+```sh
+mkdir -p "$PWD/qwen3-rad"
+for task in Embedding Reranker; do
+  docker run --rm --user "$(id -u):$(id -g)" --entrypoint rad-convert \
+    -v /srv/models/huggingface:/checkpoints:ro -v "$PWD/qwen3-rad:/out" \
+    radiance:qwen3-local "/checkpoints/Qwen3-${task}-0.6B" \
+    -o "/out/qwen3-$(printf '%s' "$task" | tr '[:upper:]' '[:lower:]')-0.6b-bf16.rad" \
+    --max-ctx 4096 || break
+done
+```
+
+```sh
+MODELS=/srv/models/rad
+docker run --rm --init --name radiance-qwen3 \
+  --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined \
+  --ulimit memlock=-1 -e ROCR_VISIBLE_DEVICES=0 -p 127.0.0.1:8000:8000 \
+  -v "$MODELS:/models:ro" \
+  -v "$PWD/qwen3.radiance.yaml:/etc/radiance/radiance.yaml:ro" \
+  radiance:qwen3-local --config /etc/radiance/radiance.yaml
+```
+
+Run the requests below from another shell on the server. Check the container log
+for the expected GPU and kernel library. The library document should rank above
+the football document. If you generated the files above, set `MODELS="$PWD/qwen3-rad"`
+in the serving command. For Compose, use the same local image tag and model YAML
+with the one-card setup in [Docker](DOCKER.md#compose).
+
 ## Requests and outputs
 
 ```sh
@@ -72,6 +121,9 @@ curl http://localhost:8000/v1/rerank -H 'Content-Type: application/json' \
 
 Embeddings select the last valid token after the final norm and return a
 normalised 1024-dimensional vector. `dimensions` truncates and renormalises it.
+The encoded text ends with the tokenizer's post-processor token, `<|endoftext|>`.
+The config names `<|im_end|>` as EOS, but the post-processor's token is the one
+HuggingFace appends and the embedding model pools over.
 `prompt_name: query` uses the checkpoint's instruction prefix; `document` adds
 nothing. Raw token arrays are already formatted and receive no prefix.
 
@@ -94,4 +146,17 @@ dimension truncation, scores, sorting, token usage and context rejection on
 ```sh
 ctest --test-dir build -R checkpoint_test --output-on-failure
 RADIANCE_HOME="$PWD/build/radiance_home" build/tests/engine_e2e_test qwen3
+```
+
+Against the released checkpoints, `tests/qwen3_retrieval_reference.py` generates
+a Transformers reference (BF16, SDPA) and compares it with a running server.
+It checks exact prompt token counts, absolute rerank score error below 0.015,
+and embedding cosine similarity above 0.999.
+
+```sh
+CHECKPOINT=/srv/models/Qwen3-Embedding-0.6B
+python3 tests/qwen3_retrieval_reference.py "$CHECKPOINT" /tmp/emb-reference.json
+python3 tests/qwen3_retrieval_reference.py \
+  "$CHECKPOINT" /tmp/emb-reference.json \
+  --url http://127.0.0.1:8000 --model qwen3-embedding
 ```

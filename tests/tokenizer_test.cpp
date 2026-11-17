@@ -24,6 +24,7 @@
 #include "llama/src/unicode.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -593,6 +594,82 @@ TEST(a_text_that_opens_with_bos_gets_no_second_one) {
     CHECK(enc("<|end|>ab", false, true) == (std::vector<int32_t>{ 12, 4 }));
     /* Not parsed, the spelling is not the token, so the BOS is still owed. */
     CHECK(enc("<|end|>x", true, false) == (std::vector<int32_t>{ 12, 11 }));
+}
+
+/* Newer transformers dumps wrap the post-processor in a Sequence ([ByteLevel, ...,
+ * TemplateProcessing]); the trailing-special-token rule must fire through the wrapper, and it must
+ * record the id the template appends -- an embedding model pools exactly that token, the one
+ * HuggingFace's encode leaves last. */
+TEST(a_sequence_wrapped_template_processor_states_the_appended_token) {
+    static const char* k_seq = R"JSON({
+  "added_tokens": [ {"id": 5, "content": "</turn>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "decoder": { "type": "ByteLevel" },
+  "model": { "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġa": 4},
+    "merges": ["a b", "Ġ a"] },
+  "post_processor": { "type": "Sequence", "processors": [
+      { "type": "ByteLevel" },
+      { "type": "TemplateProcessing",
+        "single": [ { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ],
+        "pair":  [ { "Sequence": { "id": "A", "type_id": 0 } },
+                   { "Sequence": { "id": "B", "type_id": 0 } },
+                   { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ] } ] }
+})JSON";
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json_buf(k_seq, "test.json", vb) >= 0);
+    CHECK(vb.add_eos);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.eos, 5);
+    CHECK_EQ(vb.bos, -1);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    std::vector<int32_t> ids;
+    t.encode("a", ids, true, true);
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.back(), 5);
+}
+
+/* The post-processor's own token is what HuggingFace's encode appends, so where the config names
+ * a different eos (Qwen3's post-processor ends on <|endoftext|>; tokenizer_config.json names
+ * <|im_end|> as eos_token) the post-processor's id stays. The config supplies the token only where
+ * the post-processor said nothing. */
+TEST(the_post_processor_eos_beats_the_config_name) {
+    std::string tmpl = radtest::tmpdir() + "/tok_pp_cfg.XXXXXX";
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    const std::string dir = tmpl;
+    static const char* k_seq = R"JSON({
+  "added_tokens": [ {"id": 5, "content": "<|endoftext|>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "decoder": { "type": "ByteLevel" },
+  "model": { "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġa": 4, "<|im_end|>": 6},
+    "merges": ["a b", "Ġ a"] },
+  "post_processor": { "type": "Sequence", "processors": [
+      { "type": "ByteLevel" },
+      { "type": "TemplateProcessing",
+        "single": [ { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "<|endoftext|>", "type_id": 0 } } ] } ] }
+})JSON";
+    static const char* k_cfg = R"JSON({"add_bos_token": false, "eos_token": "<|im_end|>"})JSON";
+    auto w = [&](const char* name, const char* body) {
+        FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const bool ok = std::fwrite(body, 1, std::strlen(body), f) == std::strlen(body);
+        std::fclose(f);
+        REQUIRE(ok);
+    };
+    w("tokenizer.json", k_seq);
+    w("tokenizer_config.json", k_cfg);
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb) >= 0);
+    CHECK(vb.add_eos);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.eos, 5);   /* <|endoftext|>, not the config's <|im_end|> (id 6) */
+    CHECK_EQ(vb.eot, 6);
 }
 
 /* Special tokens are claimed longest first, not leftmost: "bcde" beats "ab" in "abcde" even
