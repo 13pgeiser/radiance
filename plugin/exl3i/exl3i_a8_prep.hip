@@ -1,5 +1,5 @@
 // exl3i_a8_prep.hip -- the A8 path's two producer passes (exl3i_a8.h): the rows' rotation and int8 quantisation
-// (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use exl3r4d's / exl3i's device
+// (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use the shared device
 // code as is: rotate128_math (so a row's rotated values are the f16 path's, bit for bit, before they are quantised)
 // and the rate policies' decode (exl3i_rate.hip.h: RateInt / RateFrac, codebook mul1i8 or mad), whose values
 // the plane holds as their int8 grid index. Kernel names carry exl3i_ (exl3i_nt.hip.h).
@@ -89,10 +89,10 @@ extern "C" int exl3i_a8_actq(const Exl3iA8Args* a, void* stream) {
 // For each consumer i the plane exactly as exl3i_a8_actq_kernel<1> makes it at a8g128 (rotate128_math with s_i, the
 // wave's absmax, exl3i_a8_scale / _inv, quant4): planes byte for byte the dense op's own. Packed rows: [planes][K] int8,
 // then [planes][K / 128] f32. The 128 values a wave quantises are x's, or the producer stage's (pre), computed as
-// radiance's unfused op computes them and rounded to bf16 as it stores them (libr4d r4d_model_bf16.hip at v1.17.0:
+// radiance's unfused op computes them and rounded to bf16 as it stores them (libr4d r4d_model_bf16.hip:
 // rmsnorm_body, silu_mul_kernel, binary_kernel; the arithmetic below is theirs, -ffp-contract=off on both sides).
 
-// libr4d r4d_common.h's f32_to_bf16 / bf16_to_f32 (round to nearest even in software; a shift back)
+// f32_to_bf16 / bf16_to_f32 (round to nearest even in software; a shift back)
 static __device__ __forceinline__ unsigned short aq_f2bf(float f) {
   const unsigned u = __builtin_bit_cast(unsigned, f);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
@@ -184,7 +184,7 @@ static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsign
 // sums added from the first), its scale rsqrtf(ss / n + eps), its store bf16(x s (g + wadd)); then each wave its blocks.
 // A few rows (the decode band: gridDim.y > 1) spread each row over gridDim.y workgroups, each summing the row's squares
 // itself (the same order, so the same scale) and taking blocks blockIdx.y 8 + wave, + 8 gridDim.y, ...: one workgroup
-// a row left the decode step's norm one workgroup long (14 us a site against rmsnorm's 9, #177-02).
+// a row left the decode step's norm one workgroup long (14 us a site against rmsnorm's 9).
 // With res (version 5) the row is x + res (aq_add) throughout, written to xo; xo may be x and h may be res (in place:
 // exl3i_abi.h). One workgroup a row writes xo and h block by block, its reads of the sum of squares behind the barrier;
 // over several, each reads the whole row, so the row's last workgroup to finish (rctr[row], reset by it) writes xo and h
@@ -366,8 +366,8 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
 // One wave a (16-row tile, 64-k supertile) of the chunk, row tiles fastest (a block's eight waves read eight adjacent
 // tiles of the k-major record): the four 16 x 16 tiles decoded by the rate policy straight to their int8 indices (mul1i8's
 // q, mad's q)
-// (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form, or with EXL3I_I8_CLOSED 0 exl3i_a8_wq of the
-// f16 values), one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
+// (decode8, decode_frag's element order: exl3i_rate.hip.h's closed form),
+// one dword exchanged with lane ^ 16 a tile (exl3i_a8.h exl3i_wdec8_send / _frag), and the lane's 32 bytes
 // stored whole: a wave writes its 1 KiB supertile contiguously.
 // One wave's (16-row tile rt of the chunk, 64-k supertile ks): wdec8's unit, also the fused GEMM's (below).
 template <class R>
@@ -460,8 +460,7 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
 // Every branch in the claim loop is wave-uniform: wave 0 claims and releases with all its lanes (lane 0 adds 1, the
 // others 0; readfirstlane takes lane 0's old value) and st is read with readfirstlane. With `if (tid == 0)` there,
 // ROCm 7.14 / clang 23 split thread 0 off into an outer loop (its release, then its next claim, behind the loop's
-// barriers) while the block's other threads looped through the barriers on the same stale s_v: the hang (#175 w137,
-// the ISA in docs/plugins/exl3i/PERF.md of rad-exl3-mix). ROCm 10.1 / clang 24 kept the one loop; both now get uniform branches.
+// barriers) while the block's other threads looped through the barriers on the same stale s_v: the hang. ROCm 10.1 / clang 24 kept the one loop; both now get uniform branches.
 template <class R>
 __global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
@@ -556,7 +555,7 @@ static int gemmd_go(const Exl3iA8Args* a, unsigned* ctl, void* stream) {
 
 // wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mul1i8, mad); RAD_E_UNSUPPORTED when it does not apply (another
 // codebook, no counter block, K > 8192 at M <= 512) or is turned off: the caller runs the two passes.
-// ON by default again since #175 (w137, 11-13; opt-out EXL3I_A8_FUSE=0). It was opt-in from d517103: built with ROCm
+// ON by default (opt-out EXL3I_A8_FUSE=0). It was opt-in before: built with ROCm
 // 7.14 / AMD clang 23 the kernel hung the R9700 on its first launch -- the claim loop's thread-0 branches (above).
 template <int CB>
 static int gemmd_cb(const Exl3iA8Args* a, unsigned* ctl, void* stream);

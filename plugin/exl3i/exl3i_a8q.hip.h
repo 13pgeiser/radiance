@@ -1,13 +1,13 @@
 // exl3i_a8q.hip.h -- the A8 activation quantiser's per-wave pieces (exl3i_a8.h's arithmetic on rotate128_math's values):
 // what exl3i_a8_prep.hip's actq / AQ kernels and the mad GEMV (exl3i_mad.hip.h) share, so a row's int8 values are the
-// same bytes on every path. Moved here from exl3i_a8_prep.hip unchanged (#177-02, w150).
+// same bytes on every path.
 #pragma once
 #include "exl3r4d_common.hip.h"
 #include "exl3i_a8.h"
 
 // The lane's four rotated halves as two v2h. NB: each dword is copied out of the vector before the bit cast:
 // __builtin_bit_cast(v2h, v[1]) on an ext_vector element reads the vector's first element under the card's ROCm
-// clang (core-10.1, 24.0.0git: the cast takes the base's address), so features 2, 3 came back as 0, 1 (w28).
+// clang (core-10.1, 24.0.0git: the cast takes the base's address), so features 2, 3 came back as 0, 1.
 static __device__ __forceinline__ void halves4(v2u v, v2h* a, v2h* b) {
   const unsigned w0 = v[0], w1 = v[1];
   *a = __builtin_bit_cast(v2h, w0);

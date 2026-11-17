@@ -1,4 +1,4 @@
-// exl3i_mad.hip.h -- the byte-sum GEMV (#177-02, w150): exl3i_dense on a mad weight with an int8 activation mode
+// exl3i_mad.hip.h -- the byte-sum GEMV: exl3i_dense on a mad weight with an int8 activation mode
 // (a8g128) at 1 .. 8 rows, the decode band of a step. mad's value is q = bytesum(h) - 126 with h = (s A + B) &
 // 0x3F3F3F3F the state's masked hash (exl3i_decode.h), so a weight times an int8 activation x is
 //     sudot4(h, x * 0x01010101) - 126 x
@@ -26,7 +26,7 @@
 #include "exl3i_a8q.hip.h"
 
 #ifndef EXL3I_MAD_PF   // weight load stages in flight (a divisor of 8: a block's eight k steps). 2: at 4 the registers cost
-#define EXL3I_MAD_PF 2  // more than the depth gains above K2 (K2.625 gate_up 140 -> 122, K6.5 312 -> 242 us; K2 +-1%)
+#define EXL3I_MAD_PF 2  // more than the depth gains above K2
 #endif
 #ifndef EXL3I_MAD_NPW  // column tiles a wave
 #define EXL3I_MAD_NPW 2
@@ -60,7 +60,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
   }
   // The rows' int8 form, row t at xq + t xq_ld, this matrix's plane xq_plane + mat: the producer's (AQ, exl3i_actq form
   // xb) or the launch's pre-pass (exl3i_mad_rows_kernel). Not quantised in the workgroup: compiled in, that prologue held
-  // the K loop's registers (K6.5 gate_up 314 vs 238 us without it) for work every workgroup repeated.
+  // the K loop's registers for work every workgroup repeated.
   const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
   unsigned char* const reg = (unsigned char*)q.xq + (size_t)(q.xq_plane + mat_a) * RB;
   const size_t xld = (size_t)q.xq_ld;
@@ -294,7 +294,7 @@ static int exl3i_mad_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   return hipLaunchKernel(fn, grid, block, qargs, (size_t)16384, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// Every rate of mad: integer K through exl3r4d's plan, the rest through the plan table (exl3i_launch_cb's split).
+// Every rate of mad: integer K through Plan<BITS>, the rest through the plan table (exl3i_launch_cb's split).
 static int exl3i_mad_launch(const Exl3iGemm* a, int npw, void* stream) {
   constexpr int CB = EXL3I_DEV_CB_MAD;
   const int m = a->m;

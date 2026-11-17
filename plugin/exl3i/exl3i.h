@@ -1,6 +1,6 @@
 /* exl3i.h -- what exl3i's host files share. The exl3i kernel library serves `exl3i_dense` (include/exl3i_abi.h):
- * EXL3-V3's weights at any rate in 1/8 steps, mul1, mul1i8 or mad, on gfx1201 (exl3r4d's kernel with the decode a rate
- * policy, exl3i_nt.hip.h). V1 / V2 containers never reach it: their weights are `exl3` and their op exl3_dense. */
+ * EXL3-V3's weights at any rate in 1/8 steps, mul1, mul1i8 or mad, on gfx1201 (the dense GEMM kernel with the decode a rate
+ * policy, exl3i_nt.hip.h). Containers of the older `exl3` format (the exl3_dense op) never reach it. */
 #ifndef EXL3I_H
 #define EXL3I_H
 
@@ -18,7 +18,7 @@ extern "C" {
 #endif
 
 /* The stored record: tiles k-major (nt.c), [rows/16, row words] as the container's plane. Plugin-private dtypes:
- * EXL3I_DT_TILES_R16 the same bytes of a weight whose rows are in R16 order (exl3i_encoding.h version 3), so the
+ * EXL3I_DT_TILES_R16 the same bytes of a weight whose rows are in R16 order (the encoding's /r16 row order), so the
  * launch writes output s at row exl3i_r16_row(s, N). */
 enum { EXL3I_DT_TILES = RAD_DT_PLUGIN_BASE + 0, EXL3I_DT_TILES_R16 = RAD_DT_PLUGIN_BASE + 1 };
 

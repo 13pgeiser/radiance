@@ -3,13 +3,13 @@
 #
 #   cmake -S plugin/exl3i -B build-exl3i -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #
-# DEVICE ONLY (exl3r4d's rules: a device build targeting gfx1201). The kernel is exl3r4d's (its common device header and
-# argument block: exl3r4d_common.hip.h, exl3r4d_dev.h, exl3r4d_gemm_fields.h, kept in this directory) with the decode a rate policy; the three codebooks (mul1, mul1i8, mad) compile as three translation
-# units (mad's with its byte-sum GEMV, exl3i_mad.hip.h). The A8 path (exl3i_a8.h: mul1i8 with an int8 activation mode, from 512 rows) is two more: its producer
-# passes (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile
-# carried as exl3i_8a8.hip.h), apart because the two device libraries share helper names. (The A4 path, W4A4, is off
-# this branch: A4.md on feat/exl3i-a4.)
-# The token-embedding gathers (embed_exl3i.*, embed_tq.*: moved in from exl3dense, which V3 no longer needs) are in this
+# DEVICE ONLY (a device build targeting gfx1201). The kernel is the dense GEMM over the device headers kept in this
+# directory (exl3r4d_common.hip.h, exl3r4d_dev.h, exl3r4d_gemm_fields.h) with the decode a rate policy; the three codebooks
+# (mul1, mul1i8, mad) compile as three translation units (mad's with its byte-sum GEMV, exl3i_mad.hip.h). The A8 path
+# (exl3i_a8.h: mul1i8 with an int8 activation mode, from 512 rows) is two more: its producer passes (exl3i_a8_prep.hip) and
+# its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile carried as exl3i_8a8.hip.h), apart because the two device
+# libraries share helper names.
+# The token-embedding gathers (embed_exl3i.*, embed_tq.*) are in this
 # library too: their device rows in the HIP build (with their host rows, the references), their host test without a device.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
@@ -131,7 +131,7 @@ if(EXL3I_HIP)
     GPU_TARGETS ${EXL3I_TARGETS})
   set_target_properties(exl3i PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
   target_compile_options(exl3i PRIVATE $<$<COMPILE_LANGUAGE:C>:${EXL3I_C_FLAGS}>)
-  option(EXL3I_ALIGN_PAGE "start every exl3i device function on a 4 KB boundary (exl3r4d's P9-L7)" ON)
+  option(EXL3I_ALIGN_PAGE "start every exl3i device function on a 4 KB boundary " ON)
   if(EXL3I_ALIGN_PAGE)
     target_compile_options(exl3i PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-falign-functions=4096>)
   endif()
