@@ -4,7 +4,7 @@
 // Per (N, K, rate, codebook, T, y dtype): the same random record launched as a natural weight and as an R16 one
 // (the hooks of both encodings; the bytes are equal): y_r16[:, exl3i_r16_row(s, N)] must equal y_nat[:, s] byte for byte
 // for every s and every row, through every path the f16 row takes (T 1 the decode form's DOT + KS, T 4 / 16 KS + DQ,
-// T 17 MT 4, T 600 T2). Plus: the A8 row refuses an R16 mul1i8 record; a mad one it takes at a8g128 (#177-02): the
+// T 17 MT 4, T 600 T2). Plus: the A8 row refuses an R16 mul1i8 record; a mad one it takes at a8g128: the
 // byte-sum GEMV at T 1 / 3 / 8 (natural vs R16 at a8g128), the f16 path above (T 16 the same; T 600 the R16 a8g128
 // launch against the natural f16 one: nt_pass vs T2, the same bytes). Last line PASS / FAIL.
 #include <hip/hip_runtime.h>

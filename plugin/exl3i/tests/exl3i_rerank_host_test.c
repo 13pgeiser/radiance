@@ -35,7 +35,7 @@ static void had_d(double* v) {   /* exl3_had128's sign rule, unnormalised, in do
 }
 
 static void run(int64_t N, int64_t K, const char* rate, const char* cbn, int r16, int64_t M, int64_t R, int x_f16) {
-    const int m = exl3i_rate_parse(rate), cb = exl3i_codebook_from_name(cbn), W = m / 2;
+    const int m = exl3i_rate_parse(rate), cb = exl3i_codebook_from_name(cbn);
     const int dq = cb == EXL3I_CB_MUL1I8 || cb == EXL3I_CB_MAD;
     const int64_t rw = exl3i_row_words(K, m);
     uint32_t* rec = malloc((size_t)(N / 16) * rw * 4);
@@ -45,7 +45,6 @@ static void run(int64_t N, int64_t K, const char* rate, const char* cbn, int r16
     float *what = malloc((size_t)N * K * 4), *wfull = malloc((size_t)N * K * 4);
     double *A = malloc((size_t)N * 8), *L = malloc((size_t)N * 8), *B = malloc((size_t)N * 8), *BL = malloc((size_t)N * 8);
     uint16_t* xr = malloc((size_t)K * 2);
-    (void)W;
     for (int64_t i = 0; i < (N / 16) * rw; ++i) rec[i] = rnd() ^ (rnd() << 16);
     for (int64_t k = 0; k < K; ++k) suh[k] = exl3_half_from_double((rnd() & 1 ? -1.0 : 1.0) * (0.5 + (rnd() & 1023) / 1024.0));
     for (int64_t n = 0; n < N; ++n) svh[n] = exl3_half_from_double((rnd() & 1 ? -1.0 : 1.0) * (0.25 + (rnd() & 1023) / 2048.0));
