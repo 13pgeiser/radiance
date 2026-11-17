@@ -1,7 +1,7 @@
 // bench_twopass.hip -- the two-pass prefill's timing driver at the board's trunk shapes (Qwen3.8-27B): the exl3i op
-// through its plugin ABI, f16 row against A8 row against A4 row, and the A8 / A4 paths' three passes alone. Usage:
+// through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
 //   bench_twopass EXL3I.so [--rate 4] [--codebook mul1i8] [--reps 20] [--shapes gate_up,down,...,head]
-//                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a4,a4g128,a4x,phases4] [--csv FILE]
+//                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
 //                          [--cold]
 // Modes (each a row of the output):
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
@@ -11,13 +11,10 @@
 //           before the timing, as serving's producer replaces its norm / silu_mul / mul): the GEMV alone
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
 //           the plugin's sources): actq, wdec8 (the whole weight, one chunk where it fits), gemm
-//   a4, a4g128   row exl3i_gemm_nt_a4, act a4g64 / a4g128 (codebook mul1i4 only): the A4 path from 512 rows
-//   a4x     a4 with EXL3I_A8_MIN_ROWS=16
-//   phases4 the A4 path's passes alone (a4g64): actq4, wdec4, gemm4
-// Weights are random trellis codes at --rate in --codebook (mul1i8, mad, or mul1i4 for the A4 rows; every value is a
+// Weights are random trellis codes at --rate in --codebook (mul1i8, mad, or mul1i4; every value is a
 // valid code), a and y bf16 (the graph's). mad's a8 row at M 1..8 is the byte-sum GEMV (exl3i_mad.hip.h). --cold: each
 // launch reads its own copy of the record, enough copies for 256 MB (the R9700's 64 MB of L2 + MALL never holds the
-// weight a launch reads, as in a step that streams every layer past it; madgemv.hip's rule). The A4 rows need --codebook mul1i4; the A8 and f16 rows take either.
+// weight a launch reads, as in a step that streams every layer past it; madgemv.hip's rule). The A8 and f16 rows take either.
 // The decode a build carries (exl3i_rate.hip.h's EXL3I_I8_CLOSED / EXL3I_BENCH_IQRH / EXL3I_ABLATE_DECODE, set for the
 // plugin and this binary alike) is printed in the header; the #100 comparison (w29) builds one tree per decode.
 // Each row also prints an FNV-1a digest of y after its last launch (codes and inputs are seeded: two builds whose outputs
@@ -31,7 +28,6 @@
 #include "exl3i.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
-#include "exl3i_a4.h"
 #include "exl3i_decode.h"
 
 #include <algorithm>
@@ -56,7 +52,7 @@ static const Shape SHAPES[] = {
 static uint64_t RNG = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
 
-static const RadKernelInfo *RF = nullptr, *RA = nullptr, *R4 = nullptr, *RQ = nullptr;
+static const RadKernelInfo *RF = nullptr, *RA = nullptr, *RQ = nullptr;
 static std::string CB = "mul1i8";
 static const RadPluginInfo* INFO = nullptr;
 
@@ -72,7 +68,6 @@ static void open_plugin(const char* path) {
     for (int i = 0; i < cnt(); ++i) {
         if (!std::strcmp(at(i)->name, "exl3i_gemm_nt")) RF = at(i);
         if (!std::strcmp(at(i)->name, "exl3i_gemm_nt_a8")) RA = at(i);
-        if (!std::strcmp(at(i)->name, "exl3i_gemm_nt_a4")) R4 = at(i);
         if (!std::strcmp(at(i)->name, "exl3i_actq")) RQ = at(i);
     }
     if (!RF || !RA) { std::fprintf(stderr, "%s: rows exl3i_gemm_nt and exl3i_gemm_nt_a8 wanted\n", path); std::exit(2); }
@@ -197,9 +192,6 @@ int main(int argc, char** argv) {
     if (cbi < 0) { std::fprintf(stderr, "codebook %s: not an exl3i codebook\n", CB.c_str()); return 2; }
     std::printf("exl3i %s -- %s; device %s %s; rate K%s %s, a / y bf16, %d reps\n", INFO->version, INFO->description, prop.name,
                 prop.gcnArchName, rate.c_str(), CB.c_str(), reps);
-    const bool i4 = cbi == EXL3I_CB_MUL1I4 && R4;
-    if (!i4 && (has(modes, "a4") || has(modes, "a4g128") || has(modes, "a4x") || has(modes, "phases4")))
-        std::printf("(the A4 modes need --codebook mul1i4 and a plugin with exl3i_gemm_nt_a4: skipped)\n");
 #ifndef EXL3I_I8_CLOSED
 #define EXL3I_I8_CLOSED 1
 #endif
@@ -308,35 +300,6 @@ int main(int argc, char** argv) {
                 HIPCHECK(hipFree(aqb));
                 report("a8q", st);
             }
-            if (i4 && has(modes, "a4")) report("a4", op(R4, "a4g64"));
-            if (i4 && has(modes, "a4g128")) report("a4g128", op(R4, "a4g128"));
-            if (i4 && has(modes, "a4x")) {
-                setenv("EXL3I_A8_MIN_ROWS", "16", 1);
-                if (M >= 16) report("a4x", op(R4, "a4g64"));
-                unsetenv("EXL3I_A8_MIN_ROWS");
-            }
-            if (i4 && has(modes, "phases4")) {
-                Exl3iA4Plan pl;
-                if (exl3i_a4_plan(M, s.N, s.K, s.stacked, 64, EXL3I_A8_CHUNK_BYTES, 1, &pl) == 0) {
-                    void* ar; HIPCHECK(hipMalloc(&ar, (size_t)pl.total));
-                    Exl3iA8Args q{};
-                    q.x = x; q.codes = d.rec; q.suh = d.suh; q.suh1 = d.suh1; q.svh = d.svh; q.y = y;
-                    q.aq = (int8_t*)((char*)ar + pl.aq_off); q.sa = (float*)((char*)ar + pl.sa_off);
-                    q.ra = (float*)((char*)ar + pl.ra_off); q.wq = (int8_t*)((char*)ar + pl.w_off);
-                    q.x_pitch = s.K; q.y_pitch = s.N; q.M = M; q.N = s.N; q.K = s.K; q.m = m; q.group = 64; q.mats = pl.mats;
-                    q.x_bf16 = 1; q.y_dt = 0; q.c0 = 0; q.nc = (int)std::min<int64_t>(pl.chunk, s.N); q.cb = EXL3I_CB_MUL1I4;
-                    report("actq4", time_it([&]() { return exl3i_a4_actq(&q, nullptr) != RAD_OK; }, reps));
-                    report("wdec4", time_it([&]() {
-                        int rc = 0;
-                        for (int c0 = 0; c0 < s.N; c0 += (int)pl.chunk) { Exl3iA8Args c = q; c.c0 = c0; c.nc = (int)std::min<int64_t>(pl.chunk, s.N - c0); rc |= exl3i_a4_wdec4(&c, nullptr); }
-                        return rc != RAD_OK; }, reps));
-                    report("gemm4", time_it([&]() {
-                        int rc = 0;
-                        for (int c0 = 0; c0 < s.N; c0 += (int)pl.chunk) { Exl3iA8Args c = q; c.c0 = c0; c.nc = (int)std::min<int64_t>(pl.chunk, s.N - c0); rc |= exl3i_a4_gemm(&c, nullptr); }
-                        return rc != RAD_OK; }, reps));
-                    HIPCHECK(hipFree(ar));
-                }
-            }
             if (has(modes, "a8")) report("a8", op(RA, "a8g128"));
             if (has(modes, "a8x")) {
                 setenv("EXL3I_A8_MIN_ROWS", "16", 1);
@@ -373,7 +336,7 @@ int main(int argc, char** argv) {
     const char* gdn[] = { "gdn_qkv", "gdn_z", "ssm_out", "gate_up", "down" };
     const char* att[] = { "attn_qg", "attn_k", "attn_v", "attn_o", "gate_up", "down" };
     for (int M : Ms)
-        for (const char* mode : { "f16", "a8", "a8q", "a8x", "a4", "a4g128", "a4x", "actq", "wdec8", "gemm", "actq4", "wdec4", "gemm4" }) {
+        for (const char* mode : { "f16", "a8", "a8q", "a8x", "actq", "wdec8", "gemm" }) {
             double g = 0, a = 0;
             bool all = true;
             for (const char* n : gdn) { auto it = T[n][M].find(mode); if (it == T[n][M].end()) all = false; else g += it->second; }

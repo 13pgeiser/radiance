@@ -1,7 +1,6 @@
 /* exl3i_twopass_ref.c -- the two-pass prefill planes' C reference (exl3i_twopass_ref.h). Build with -ffp-contract=off. */
 #include "exl3i_twopass_ref.h"
 #include "exl3i_a8.h"
-#include "exl3i_a4.h"
 #include "exl3_decode.h"
 
 #include <math.h>
@@ -29,7 +28,7 @@ static int chunk_ok(const Exl3iView* v, int64_t c0, int64_t nc) {
 
 int exl3i_ref_i4q(uint16_t value) { return (int)rintf(exl3_half_to_float(value) * EXL3I_I4_INV - 0.5f); }
 
-float exl3i_ref_a8_ws(int cb) { return cb == EXL3I_CB_MUL1I4 ? EXL3I_A4_ST * 0.5f : EXL3I_A8_WS; }
+float exl3i_ref_a8_ws(int cb) { return cb == EXL3I_CB_MUL1I4 ? EXL3I_I4_ST * 0.5f : EXL3I_A8_WS; }
 
 int exl3i_ref_i8plane(const Exl3iView* v, int64_t c0, int64_t nc, int8_t* out) {
     uint16_t val[256];

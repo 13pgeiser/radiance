@@ -27,8 +27,6 @@
 #include "exl3i_decode.h"
 #include "exl3_decode.h"
 #include "exl3i_twopass_ref.h"
-#include "exl3i_a4.h"
-#include "exl3i_a4_ref.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -48,10 +46,10 @@ static uint16_t f2h(float f) { return exl3_half_from_double((double)f); }
 static float h2f(uint16_t h) { return exl3_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
-static int n_nt[4], n_actq, n_wdec, n_gemm, n_actq4, n_wdec4, n_gemm4, n_mad;
+static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad;
 static Exl3iGemm last_nt, last_mad;
-static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64], last_actq4, wdec4_log[64], gemm4_log[64];
-static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_nt[3] = n_actq = n_wdec = n_gemm = n_actq4 = n_wdec4 = n_gemm4 = n_mad = 0; }
+static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
+static void reset_calls(void) { n_nt[0] = n_nt[1] = n_nt[2] = n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[0]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mul1i8(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[1]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_nt_mul1i4(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[2]; last_nt = *a; return RAD_OK; }
@@ -63,10 +61,6 @@ int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; r
  * exercised by this test (their host rows are checked by tests/embed_exl3i_test.cpp) */
 int embed_exl3i_device_launch(const RadArgs* a, RadStream s) { (void)a; (void)s; return RAD_OK; }
 int embed_tq_device_launch(const RadArgs* a, RadStream s) { (void)a; (void)s; return RAD_OK; }
-int exl3i_a4_actq(const Exl3iA8Args* a, void* s) { (void)s; ++n_actq4; last_actq4 = *a; return RAD_OK; }
-int exl3i_a4_wdec4(const Exl3iA8Args* a, void* s) { (void)s; if (n_wdec4 < 64) wdec4_log[n_wdec4] = *a; ++n_wdec4; return RAD_OK; }
-int exl3i_a4_gemm(const Exl3iA8Args* a, void* s) { (void)s; if (n_gemm4 < 64) gemm4_log[n_gemm4] = *a; ++n_gemm4; return RAD_OK; }
-int exl3i_a4_rbf(void) { return EXL3I_A4_RBF; }
 int exl3i_a8_actq(const Exl3iA8Args* a, void* s) { (void)s; ++n_actq; last_actq = *a; return RAD_OK; }
 int exl3i_a8_wdec8(const Exl3iA8Args* a, void* s) { (void)s; if (n_wdec < 64) wdec_log[n_wdec] = *a; ++n_wdec; return RAD_OK; }
 int exl3i_a8_gemm(const Exl3iA8Args* a, void* s) { (void)s; if (n_gemm < 64) gemm_log[n_gemm] = *a; ++n_gemm; return RAD_OK; }
@@ -749,365 +743,6 @@ static void test_refusals(void) {
     printf("H refusals: %d checks\n", CHECKS - n0);
 }
 
-/* ================================================================ I: mul1i4, the int4 plane, actq4, the A4 GEMM */
-static double rel_rms(const double* a, const double* ref, int64_t n) {
-    double e = 0, r = 0;
-    int64_t i;
-    for (i = 0; i < n; ++i) { e += (a[i] - ref[i]) * (a[i] - ref[i]); r += ref[i] * ref[i]; }
-    return r > 0 ? sqrt(e / r) : 0;
-}
-static double bf16d(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f; }
-
-static void test_i4(void) {
-    const float st = EXL3I_I4_ST;
-    uint16_t T[16];
-    int s, q, bad = 0, bn = 0, b16 = 0, b8 = 0, bmap = 0, bord = 0, m, rates = 0, bad_ref = 0, bad_emu = 0;
-    for (q = -8; q < 8; ++q) T[q + 8] = f2h((q + 0.5f) * st);
-    check(EXL3I_A4_ST == st, "I: exl3i_a4.h's ST4 is the oracle's");
-    for (s = 0; s < 65536; ++s) {
-        const uint16_t v = exl3i_codebook_value((uint32_t)s, EXL3I_CB_MUL1I4);
-        const float mv = h2f(exl3i_codebook_value((uint32_t)s, EXL3I_CB_MUL1));
-        const float qa = fminf(fmaxf(rintf(mv * EXL3I_I4_INV - 0.5f), -8.0f), 7.0f);
-        const float qb = fminf(fmaxf(rintf(fmaf(mv, EXL3I_I4_INV, -0.5f)), -8.0f), 7.0f);   /* nvcc's contraction */
-        const uint32_t h = (uint32_t)s * 0x83DCD12Du;
-        const int S = (int)(h & 255) + (int)(h >> 8 & 255) + (int)(h >> 16 & 255) + (int)(h >> 24);
-        int n = ((5 * S - 504 + 512) >> 8) - 2;   /* (5 S - 504) >> 8, arithmetic (v_pk_ashrrev_i16) */
-        uint16_t y, mp, in, o;
-        n = n < 0 ? 0 : n > 15 ? 15 : n;
-        q = exl3i_ref_i4q(v);
-        bad += q != (int)qa || qa != qb || q < -8 || q > 7 || v != T[q + 8];
-        bn += n != q + 8;
-        y = (uint16_t)(0x6400 + 2 * n + 1);
-        mp = f2h(h2f(y) - 1040.0f);
-        in = exl3_half_from_double((double)h2f(mp) * (double)h2f(0x806D));
-        o = exl3_half_from_double((double)h2f(mp) * (double)h2f(0x318C) + (double)h2f(in));
-        b16 += o != v;
-        b8 += (int)(int8_t)(uint8_t)((2 * n + 113) ^ 0x80) != 2 * q + 1;
-    }
-    check(bad == 0, "I: mul1i4 = the fork's int4 grid (fused or not), 16 levels (q + 1/2) ST4, every state");
-    check(bn == 0, "I: n = clamp((5 S - 504) >> 8, 0, 15) = q + 8, every state");
-    check(b16 == 0, "I: mul1i4's fp16 closed form (fin16) = the oracle's bits, every state");
-    check(b8 == 0, "I: mul1i4's int8 index (fin8) = 2q + 1, every state");
-    {   /* the nibble order: bijections, and the decoder's own element order */
-        int p, lane, i;
-        for (p = 0; p < 16; ++p) bmap += exl3i_i4_pos(exl3i_i4_kl(p)) != p || exl3i_i4_kl(exl3i_i4_pos(p)) != p;
-        for (lane = 0; lane < 32; ++lane)
-            for (i = 0; i < 8; ++i) {   /* exl3i_pack4: nibble i of lane half h' is element (i < 4 ? 2i : 2i - 7) */
-                const int e = i < 4 ? 2 * i : 2 * (i - 4) + 1;
-                bord += exl3i_frag16_k(lane, e) != exl3i_i4_kl(8 * (lane >> 4) + i);
-            }
-        {
-            const int64_t N = 32, K = 256;
-            unsigned char* seen = (unsigned char*)calloc((size_t)(N * K), 1);
-            int64_t n, k;
-            int nib;
-            for (n = 0; n < N; ++n)
-                for (k = 0; k < K; ++k) {
-                    const int64_t off = exl3i_i4plane_off(n, k, K, &nib);
-                    if (off < 0 || off >= N * K / 2) ++bmap; else seen[2 * off + nib]++;
-                }
-            for (n = 0; n < N * K; ++n) bmap += seen[n] != 1;
-            memset(seen, 0, (size_t)K);
-            for (k = 0; k < K; ++k) { const int64_t off = exl3i_i4act_off(k, &nib); if (off < 0 || off >= K / 2) ++bmap; else seen[2 * off + nib]++; }
-            for (k = 0; k < K; ++k) bmap += seen[k] != 1;
-            free(seen);
-        }
-    }
-    check(bmap == 0, "I: the int4 plane's and rows' nibble maps are bijections");
-    check(bord == 0, "I: the nibble order is the decoder's element order (exl3i_pack4)");
-    {   /* the int4 plane: the reference vs W_hat, and wdec4's lane arithmetic (decode4, the exchange, the store) */
-        static const int ms[] = { 2, 8, 16, 24, 30, 32, 40, 48, 64, 80, 128 };
-        const int64_t N = 256, K = 256, c0 = 128, nc = 128;
-        int mi;
-        for (mi = 0; mi < (int)(sizeof ms / sizeof ms[0]); ++mi, ++rates) {
-            Wt w;
-            Exl3iView v;
-            uint8_t *pl, *emu;
-            float* what;
-            int64_t n, k, rt, ks;
-            const int64_t rw = exl3i_row_words(K, ms[mi]);
-            m = ms[mi];
-            w = make_w(m, EXL3I_CB_MUL1I4, N, K, 0);
-            v = view_of(&w);
-            pl = (uint8_t*)malloc((size_t)(nc * K / 2));
-            emu = (uint8_t*)calloc((size_t)(nc * K / 2), 1);
-            what = (float*)malloc((size_t)(N * K) * sizeof(float));
-            exl3i_ref_i4plane(&v, c0, nc, pl);
-            exl3i_decode_what_rows(&v, 0, N, what);
-            for (n = 0; n < nc; ++n)
-                for (k = 0; k < K; ++k) {
-                    int nib;
-                    const int64_t off = exl3i_i4plane_off(n, k, K, &nib);
-                    const float wv = what[(c0 + n) * K + k];
-                    const int qq = exl3i_ref_nib(pl, off, nib);
-                    bad_ref += qq != (int)rintf(wv * EXL3I_I4_INV - 0.5f) || fabsf((qq + 0.5f) * st - wv) > 0.0017f * st;
-                }
-            for (rt = 0; rt < nc / 16; ++rt)
-                for (ks = 0; ks < K / 128; ++ks) {
-                    uint32_t o[32][8];
-                    int t, u, lane, e;
-                    for (t = 0; t < 4; ++t) {
-                        uint32_t d[2][32];
-                        for (u = 0; u < 2; ++u) {
-                            uint16_t val[256];
-                            exl3i_decode_tile(w.rec + (c0 / 16 + rt) * rw + (8 * ks + 2 * t + u) * (m / 2), m, w.cb, val, 0);
-                            for (lane = 0; lane < 32; ++lane) {
-                                uint32_t pr[4];
-                                int nn[8];
-                                for (e = 0; e < 8; ++e) nn[e] = exl3i_ref_i4q(val[lane_pos(lane, e)]) + 8;
-                                for (e = 0; e < 4; ++e) pr[e] = (uint32_t)nn[2 * e] | (uint32_t)nn[2 * e + 1] << 16;
-                                d[u][lane] = (pr[0] | pr[1] << 4 | pr[2] << 8 | pr[3] << 12) ^ 0x88888888u;
-                            }
-                        }
-                        for (lane = 0; lane < 32; ++lane) {
-                            const int pp = lane ^ 16;
-                            const uint32_t recv = exl3i_wdec8_send(pp, d[0][pp], d[1][pp]);
-                            exl3i_wdec8_frag(lane, d[0][lane], d[1][lane], recv, &o[lane][2 * t], &o[lane][2 * t + 1]);
-                        }
-                    }
-                    for (lane = 0; lane < 32; ++lane) memcpy(emu + (rt * (K / 128) + ks) * 1024 + lane * 32, o[lane], 32);
-                }
-            bad_emu += memcmp(emu, pl, (size_t)(nc * K / 2)) != 0;
-            free(pl); free(emu); free(what); free_w(&w);
-        }
-    }
-    check(bad_ref == 0, "I: the int4 plane holds W_hat's q where exl3i_i4plane_off says ((q + 1/2) ST4 within 0.0017 step)");
-    check(bad_emu == 0, "I: wdec4's lane arithmetic gives the reference plane");
-    printf("I mul1i4: 65536 states, %d off the grid, closed forms n %d / fp16 %d / int8 %d off; nibble maps %d / order %d "
-           "off; int4 plane: %d rates, %d nibbles off W_hat, %d rates' wdec4 emulation differ\n", bad, bn, b16, b8, bmap,
-           bord, rates, bad_ref, bad_emu);
-    {   /* actq4: the reference, and the device's lane arithmetic (the rows' packing, the scales, R in its order) */
-        const int64_t M = 5, K = 512, xp = 520;
-        int G, bad_q = 0, bad_lane = 0, bad_inv = 0;
-        uint16_t* x = (uint16_t*)malloc((size_t)(M * xp) * 2);
-        uint16_t *su = (uint16_t*)malloc((size_t)K * 2), *su1 = (uint16_t*)malloc((size_t)K * 2);
-        int64_t i;
-        for (i = 0; i < M * xp; ++i) { const float f = rndn() * (i % 97 == 0 ? 8.0f : 1.0f); uint32_t u; memcpy(&u, &f, 4); x[i] = (uint16_t)(u >> 16); }
-        for (i = 0; i < K; ++i) { su[i] = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f)); su1[i] = f2h(0.75f); }
-        for (G = 64; G <= 128; G += 64) {
-            uint8_t* aq = (uint8_t*)malloc((size_t)(2 * M * K / 2));
-            float *sa = (float*)malloc((size_t)(2 * M * (K / G)) * 4), *ra = (float*)malloc((size_t)(2 * M) * 4);
-            int mat;
-            int64_t r, b, k;
-            exl3i_ref_actq4(x, xp, 1, su, su1, 2, M, K, G, aq, sa, ra);
-            for (mat = 0; mat < 2; ++mat)
-                for (r = 0; r < M; ++r) {
-                    uint16_t rot[128];
-                    uint8_t row[256];
-                    float R = 0.0f;
-                    const uint8_t* ref = aq + (mat * M + r) * (K / 2);
-                    memset(row, 0, sizeof row);
-                    for (b = 0; b < K / 128; ++b) {
-                        float sc[2], rr[2];
-                        uint32_t part[32];
-                        int lane, hh, ii;
-                        exl3i_ref_rotate128(x + r * xp + b * 128, 1, (mat ? su1 : su) + b * 128, rot);
-                        for (hh = 0; hh < (G == 64 ? 2 : 1); ++hh) {   /* a 16-lane row (G 64) or the wave */
-                            const int l0 = G == 64 ? 16 * hh : 0, l1 = G == 64 ? l0 + 16 : 32;
-                            float amax = 0, inv;
-                            int S = 0;
-                            for (lane = l0; lane < l1; ++lane)
-                                for (ii = 0; ii < 4; ++ii) amax = fmaxf(amax, fabsf(h2f(rot[4 * lane + ii])));
-                            inv = exl3i_a4_inv(amax);
-                            sc[hh] = exl3i_a4_scale(amax);
-                            for (lane = l0; lane < l1; ++lane) {
-                                part[lane] = 0;
-                                for (ii = 0; ii < 4; ++ii) {
-                                    const int qq = exl3i_a4_q(h2f(rot[4 * lane + ii]), inv);
-                                    S += qq;
-                                    part[lane] |= (uint32_t)(qq & 15) << (4 * (exl3i_i4_pos(4 * (lane & 3) + ii) & 7));
-                                }
-                            }
-                            rr[hh] = sc[hh] * (float)S;
-                        }
-                        for (lane = 0; lane < 32; ++lane)
-                            if ((lane & 3) < 2) {
-                                const uint32_t dw = part[lane] | part[lane ^ 2];
-                                memcpy(row + b * 64 + (lane >> 2) * 8 + (lane & 1) * 4, &dw, 4);
-                            }
-                        if (G == 64) {
-                            bad_lane += sa[(mat * M + r) * (K / 64) + 2 * b] != sc[0] || sa[(mat * M + r) * (K / 64) + 2 * b + 1] != sc[1];
-                            R = (R + rr[0]) + rr[1];
-                        } else {
-                            bad_lane += sa[(mat * M + r) * (K / 128) + b] != sc[0];
-                            R = R + rr[0];
-                        }
-                    }
-                    bad_lane += memcmp(row, ref, (size_t)(K / 2)) != 0 || R != ra[mat * M + r];
-                    for (k = 0; k < K; ++k) {   /* the planes' invariants: |q| <= 7, q scale within half a step */
-                        int nib;
-                        const int64_t off = exl3i_i4act_off(k, &nib);
-                        const int qq = exl3i_ref_nib(ref, off, nib);
-                        bad_q += qq < -7 || qq > 7;
-                    }
-                }
-            for (i = 0; i < 2 * M * (K / G); ++i) bad_inv += !(sa[i] > 0.0f);
-            free(aq); free(sa); free(ra);
-        }
-        check(bad_q == 0 && bad_inv == 0, "I: actq4's planes: |q| <= 7, every scale > 0");
-        check(bad_lane == 0, "I: actq4's lane arithmetic (packing, scales, R in group order) = the reference, g64 and g128");
-        printf("I actq4: %d q / %d scales out of range, %d lane-emulation differences (g64, g128, two planes)\n", bad_q,
-               bad_inv, bad_lane);
-        free(x); free(su); free(su1);
-    }
-    {   /* the A4 GEMM: the device's arithmetic emulated vs the exact GEMM of the quantised operands, and vs x W^T */
-        const int64_t M = 24, N = 256, K = 512;
-        int G, rbf;
-        Wt w = make_w(32, EXL3I_CB_MUL1I4, N, K, 1);
-        Exl3iView v = view_of(&w);
-        uint16_t* x = (uint16_t*)malloc((size_t)(M * K) * 2);
-        uint8_t* w4 = (uint8_t*)malloc((size_t)(N * K / 2));
-        float* W = (float*)malloc((size_t)(N * K) * 4);
-        double *ex = (double*)malloc((size_t)(M * N) * 8), *yt = (double*)malloc((size_t)(M * N) * 8), *yd = (double*)malloc((size_t)(M * N) * 8);
-        float* yf = (float*)malloc((size_t)(M * N) * 4);
-        int64_t i, mm, n, k;
-        for (i = 0; i < M * K; ++i) { const float f = rndn(); uint32_t u; memcpy(&u, &f, 4); x[i] = (uint16_t)(u >> 16); }
-        exl3i_ref_i4plane(&v, 0, N, w4);
-        exl3i_decode_rows(&v, 0, N, W);
-        for (mm = 0; mm < M; ++mm)
-            for (n = 0; n < N; ++n) {
-                double acc = 0;
-                for (k = 0; k < K; ++k) acc += bf16d(x[mm * K + k]) * W[n * K + k];
-                yt[mm * N + n] = acc;
-            }
-        for (G = 64; G <= 128; G += 64) {
-            uint8_t* aq = (uint8_t*)malloc((size_t)(2 * M * K / 2));
-            float *sa = (float*)malloc((size_t)(2 * M * (K / G)) * 4), *ra = (float*)malloc((size_t)(2 * M) * 4);
-            exl3i_ref_actq4(x, K, 1, w.suh, w.suh1, 2, M, K, G, aq, sa, ra);
-            exl3i_ref_a4_gemm(aq, sa, w4, w.svh, 2, M, N, K, G, ex);
-            for (rbf = 1; rbf <= 4; rbf *= 4) {
-                double e_ex, e_true;
-                char msg[128];
-                exl3i_ref_a4_gemm_dev(aq, sa, ra, w4, w.svh, 2, M, N, K, G, rbf, 1, yf, N);   /* f32 out: the fold alone */
-                for (i = 0; i < M * N; ++i) yd[i] = yf[i];
-                e_ex = rel_rms(yd, ex, M * N);
-                e_true = rel_rms(yd, yt, M * N);
-                snprintf(msg, sizeof msg, "I: A4 g%d rbf %d: the device's arithmetic within %s of the exact quantised GEMM", G,
-                         rbf, rbf == 1 ? "8e-3" : "4e-2");
-                check(e_ex < (rbf == 1 ? 8e-3 : 4e-2), msg);
-                snprintf(msg, sizeof msg, "I: A4 g%d rbf %d vs x W^T: an int4 activation error (0.03 .. 0.25 rel rms)", G, rbf);
-                check(e_true > 0.03 && e_true < 0.25, msg);
-                printf("I A4 GEMM g%d rbf %d (M %lld N %lld K %lld, stacked, rate 2, f32 out): rel rms vs the exact quantised "
-                       "GEMM %.2e (%.2f%% of A4's own error power), vs x W^T %.3f\n", G, rbf, (long long)M, (long long)N,
-                       (long long)K, e_ex, 100.0 * (e_ex / e_true) * (e_ex / e_true), e_true);
-            }
-            free(aq); free(sa); free(ra);
-        }
-        free(x); free(w4); free(W); free(ex); free(yt); free(yd); free(yf); free_w(&w);
-    }
-}
-
-/* the A4 row: arena, dispatch, refusals */
-static void test_a4_path(void) {
-    const RadKernelInfo* rf = row_named("exl3i_gemm_nt");
-    const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");
-    const RadKernelInfo* r4 = row_named("exl3i_gemm_nt_a4");
-    static const char* const bad_act[] = { "a4g32", "a4g96", "a4g0064", "A4G64", "a4g", "a4", "a4g64 ", "a4t" };
-    static const char* const ok_act[] = { "a4g64", "a4g128", "a4g192" };
-    Ops o;
-    int rc, s, i, bad = 0, n = 0;
-    Exl3Act am;
-    const int n0 = CHECKS;
-    check(rf && ra && r4, "I: three rows");
-    if (!rf || !ra || !r4) return;
-    check(r4->launch == rf->launch && r4->layout == rf->layout && r4->relayout == rf->relayout && r4->scratch == rf->scratch,
-          "I: the A4 row shares the launch, scratch and stored form");
-    check(exl3i_a4_rbf() == EXL3I_A4_RBF, "I: the plugin reports its bias flush");
-    /* arena at the trunk shapes */
-    for (s = 0; s < N_TRUNK; ++s) {
-        static const int64_t Ms[] = { 511, 512, 2048, 4096 };
-        int j;
-        for (j = 0; j < 4; ++j) {
-            Exl3iA4Plan p4 = { 0 };
-            Exl3iA8Plan p8 = { 0 };
-            const int r = exl3i_a4_plan(Ms[j], TRUNK[s].N, TRUNK[s].K, TRUNK[s].stacked, 64, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &p4);
-            exl3i_a8_plan(Ms[j], TRUNK[s].N, TRUNK[s].K, TRUNK[s].stacked, 128, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &p8);
-            bad += r != 0 || p4.total > p8.total || (Ms[j] >= 512) != (p4.a4_bytes > 0) || p4.chunk != TRUNK[s].N;
-            if (j == 3 && (s == 0 || s == 1))
-                printf("I arena: %s at 4096 rows: A4 %.1f MB (A8 %.1f MB)\n", TRUNK[s].name, p4.total / 1048576.0, p8.total / 1048576.0);
-        }
-    }
-    check(bad == 0, "I: the A4 arena at every trunk shape: one chunk, no larger than A8's, none below 512 rows");
-    /* dispatch: every trunk shape at real rows 1 / 511 / 512 / 2048 / 4096, declared 4096 */
-    bad = 0;
-    for (s = 0; s < N_TRUNK; ++s) {
-        const Shape* sh = &TRUNK[s];
-        static const int64_t Ts[] = { 1, 511, 512, 2048, 4096 };
-        for (i = 0; i < 5; ++i, ++n) {
-            const int64_t T = Ts[i];
-            const int G = s % 2 ? 128 : 64;
-            Exl3iA4Plan p = { 0 };
-            int ok;
-            rc = run(r4, 4096, T, sh->N, sh->K, "2", 32, "mul1i4", G == 64 ? "a4g64" : "a4g128", sh->stacked, RAD_BF16, -1, &o);
-            exl3i_a4_plan(T, sh->N, sh->K, sh->stacked, G, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &p);
-            if (T < EXL3I_A8_MIN_ROWS) {
-                ok = rc == RAD_OK && n_nt[2] == 1 && n_actq4 + n_actq == 0 && last_nt.g.raw == 0 && last_nt.g.T == T && last_nt.cb == EXL3I_CB_MUL1I4;
-            } else {
-                const Exl3iA8Args* q = &last_actq4;
-                const char* base = (const char*)o.scratch;
-                ok = rc == RAD_OK && n_nt[0] + n_nt[1] + n_nt[2] == 0 && n_actq == 0 && n_actq4 == 1 && n_wdec4 == 1 && n_gemm4 == 1;
-                ok = ok && q->M == T && q->N == sh->N && q->K == sh->K && q->m == 32 && q->group == G && q->cb == EXL3I_CB_MUL1I4 &&
-                     q->mats == (sh->stacked ? 2 : 1) && (q->suh1 != 0) == sh->stacked && (const char*)q->aq == base + p.aq_off &&
-                     (const char*)q->sa == base + p.sa_off && (const char*)q->ra == base + p.ra_off &&
-                     (const char*)q->wq == base + p.w_off && gemm4_log[0].c0 == 0 && gemm4_log[0].nc == sh->N;
-            }
-            bad += !ok;
-            free_ops(&o);
-        }
-    }
-    check(bad == 0, "I: A4 dispatch at the trunk shapes (f16 below 512 rows, actq4 + wdec4 + gemm from 512)");
-    printf("I dispatch: %d trunk launches (9 shapes x 1 / 511 / 512 / 2048 / 4096 rows), %d wrong\n", n, bad);
-    setenv("EXL3I_A8_CHUNK_MB", "4", 1);   /* three chunks of the 10240-row weight (4 MB / 2560 B = 1536 rows) */
-    rc = run(r4, 2048, 2048, 10240, 5120, "2", 32, "mul1i4", "a4g64", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_OK && n_actq4 == 1 && n_wdec4 == 7 && n_gemm4 == 7 && gemm4_log[6].c0 == 9216 && gemm4_log[6].nc == 1024,
-          "I: A4 multi-chunk (EXL3I_A8_CHUNK_MB 4: 7 chunks)");
-    free_ops(&o);
-    unsetenv("EXL3I_A8_CHUNK_MB");
-    /* A8 and f16 on mul1i4 */
-    rc = run(ra, 2048, 2048, 5120, 5120, "2", 32, "mul1i4", "a8g128", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_OK && n_actq == 1 && n_wdec == 1 && last_actq.cb == EXL3I_CB_MUL1I4 && gemm_log[0].cb == EXL3I_CB_MUL1I4,
-          "I: A8 on mul1i4: the A8 path with cb mul1i4");
-    free_ops(&o);
-    rc = run(rf, 2048, 2048, 5120, 5120, "2.5", 40, "mul1i4", "f16", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_OK && n_nt[2] == 1 && last_nt.g.raw != 0, "I: f16 on mul1i4 at 2048 rows: the mul1i4 kernel with T2's chunk");
-    free_ops(&o);
-    /* refusals */
-    for (i = 0; i < (int)(sizeof bad_act / sizeof bad_act[0]); ++i) {
-        char msg[64];
-        snprintf(msg, sizeof msg, "I: act '%s' refused by the parse", bad_act[i]);
-        check(exl3_act_parse(bad_act[i], &am) != 0, msg);
-    }
-    for (i = 0; i < (int)(sizeof ok_act / sizeof ok_act[0]); ++i) {
-        char msg[96], buf[EXL3_ACT_STR];
-        const int listed = i < 2;
-        snprintf(msg, sizeof msg, "I: act %s parses (canonical), %s", ok_act[i], listed ? "the A4 row takes it on mul1i4 only" : "no row");
-        check(exl3_act_parse(ok_act[i], &am) == 0 && am.kind == EXL3_ACT_A4G && !strcmp(exl3_act_str(&am, buf), ok_act[i]) &&
-              row_takes(r4, "mul1i4", ok_act[i]) == listed && !row_takes(r4, "mul1i8", ok_act[i]) && !row_takes(r4, "mul1", ok_act[i]) &&
-              !row_takes(ra, "mul1i4", ok_act[i]) && !row_takes(rf, "mul1i4", ok_act[i]), msg);
-    }
-    check(row_takes(rf, "mul1i4", "f16") && row_takes(ra, "mul1i4", "a8g128") && !row_takes(r4, "mul1i4", "a8g128") &&
-          !row_takes(r4, "mul1i4", "f16"), "I: mul1i4 has the f16, A8 and A4 rows, each for its modes");
-    rc = run(r4, 2048, 2048, 5120, 5120, "2", 32, "mul1i8", "a4g64", 0, RAD_BF16, 64 << 20, &o);
-    check(rc == RAD_E_UNSUPPORTED && n_actq4 + n_nt[1] == 0, "I: A4 on mul1i8 refused at launch");
-    free_ops(&o);
-    {
-        RadArgs a;
-        memset(&a, 0, sizeof a);
-        a.p = params(2048, 5120, 5120, "2", "mul1i8", "a4g64");
-        a.n_p = 6;
-        check(r4->scratch(&a) < 0, "I: A4 on mul1i8 refused by the scratch hook");
-        a.p = params(2048, 5120, 1152, "2", "mul1i4", "a4g64");
-        check(r4->scratch(&a) < 0, "I: A4 with K % 256 refused by the scratch hook");
-    }
-    rc = run(r4, 2048, 600, 5120, 1152, "2", 32, "mul1i4", "a4g64", 0, RAD_BF16, 64 << 20, &o);
-    check(rc == RAD_E_SHAPE && n_actq4 == 0, "I: A4 with K % 256 refused at launch");
-    free_ops(&o);
-    rc = run(r4, 1024, 4096, 5120, 5120, "2", 32, "mul1i4", "a4g64", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_E_SCRATCH && n_actq4 + n_nt[2] == 0, "I: A4 rows past the scratch's refused");
-    free_ops(&o);
-    printf("I A4 row: %d checks\n", CHECKS - n0);
-}
-
 /* ================================================================ L: AQ (exl3i_abi.h version 3) */
 /* The dense op given aq + aq_plane / aq_planes takes the A8 path without its own actq, the GEMM pointed at its planes in
  * the producer's packed rows; without aq_planes it is as before; below 512 rows or on another group with aq it refuses
@@ -1319,7 +954,7 @@ static void test_mad(void) {
         check(exl3i_encoding_make_r16(66, EXL3I_CB_MAD, 0, 248320, 5120, &e) == RAD_OK && !strcmp(e.transform, "mad/h128/k4.125/r16"),
               "M: a mad R16 encoding");
     }
-    /* rows: mad takes the f16 row and the A8 row, not the A4 one */
+    /* rows: mad takes the f16 row and the A8 row */
     for (i = 0; i < 6; ++i) {
         static const char* const acts[] = { "f16", "a8t", "a8g128", "a8g256", "a8g512", "a8g1024" };
         snprintf(msg, sizeof msg, "M: act %s with mad: exactly one row", acts[i]);
@@ -1404,8 +1039,6 @@ int main(void) {
     test_dispatch();
     test_aq();
     test_refusals();
-    test_i4();
-    test_a4_path();
     test_mad();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);

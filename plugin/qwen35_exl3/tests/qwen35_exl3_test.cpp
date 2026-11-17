@@ -226,7 +226,7 @@ void test_act_modes() {
         printf("  -> OK (%d exl3_dense ops: 1 a8g128, 2 a8t, %d f16)\n", n, n_f16);
     }
     {
-        const char* mixed[] = { "a8g128", "a8t", "a4g64" };   /* ssm qkv a8t, ssm z a4g64: one group, two modes */
+        const char* mixed[] = { "a8g128", "a8t", "a8g256" };   /* ssm qkv a8t, ssm z a8g256: one group, three modes */
         m.kv_val = mixed;
         RadBuilder b{};
         b.encs.push_back({"", enc4});

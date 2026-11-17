@@ -141,7 +141,7 @@ struct Tile {
     uint64_t a_ld, a_ms, sa_ld, sa_ms;
 };
 
-template <class TileT>   // Tile, or the A4 tile's (exl3i_4a4.hip.h): the same store fields
+template <class TileT>   // Tile (the A8 tile): the store's fields
 __device__ __forceinline__ void exl3_store(const TileT& p, uint32_t m, uint32_t n, const float (&r)[8]) {
     float sv[8];
     {
