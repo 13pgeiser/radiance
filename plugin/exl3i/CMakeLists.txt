@@ -7,8 +7,8 @@
 # argument block: exl3r4d_common.hip.h, exl3r4d_dev.h, exl3r4d_gemm_fields.h, kept in this directory) with the decode a rate policy; the four codebooks compile as four translation
 # units (mad's with its byte-sum GEMV, exl3i_mad.hip.h). The A8 path (exl3i_a8.h: mul1i8 / mul1i4 with an int8 activation mode, from 512 rows) is two more: its producer
 # passes (exl3i_a8_prep.hip, exl3r4d's device code) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile
-# carried as exl3i_8a8.hip.h), apart because the two device libraries share helper names. The A4 path (exl3i_a4.h:
-# mul1i4 with an int4 activation mode) likewise: exl3i_a4_prep.hip and exl3i_a4_gemm.hip (exl3i_4a4.hip.h).
+# carried as exl3i_8a8.hip.h), apart because the two device libraries share helper names. (The A4 path, W4A4, is off
+# this branch: A4.md on feat/exl3i-a4.)
 # The token-embedding gathers (embed_exl3i.*, embed_tq.*: moved in from exl3dense, which V3 no longer needs) are in this
 # library too: their device rows in the HIP build (with their host rows, the references), their host test without a device.
 if(NOT COMMAND rad_add_plugin)
@@ -52,7 +52,7 @@ set_tests_properties(exl3i_plan_tab_test PROPERTIES LABELS "host")
 # the int8 plane against radiance's own r4d_fp8_frag.h; EXL3I_XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c adds the
 # quantizer side's oracle as a cross-check.
 set(EXL3I_XREF_C "" CACHE FILEPATH "rad-exl3-mix's v3/infer/ref/exl3i_ref.c, for the host test's oracle cross-check")
-set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c nt.c rows.c rerank.c
+set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c nt.c rows.c rerank.c
     embed_exl3i.cpp embed_tq.cpp  # rows.c's table lists the two embedding gathers, so their objects link here too
     ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
 set(EXL3I_TP_DEFS "")
@@ -126,7 +126,7 @@ if(EXL3I_HIP)
   rad_add_plugin(exl3i kernels
     SOURCES rows.c nt.c rerank.c embed_exl3i.cpp embed_tq.cpp ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
     HIP_SOURCES exl3i_nt_cb0.hip exl3i_nt_cb1.hip exl3i_nt_cb2.hip exl3i_nt_cb3.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
-                exl3i_a4_prep.hip exl3i_a4_gemm.hip exl3i_rerank.hip embed_exl3i.hip embed_tq.hip
+                exl3i_rerank.hip embed_exl3i.hip embed_tq.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})
   set_target_properties(exl3i PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -174,11 +174,6 @@ if(EXL3I_HIP)
   set_source_files_properties(tests/test_twopass.hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(tests/exl3i_twopass_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_twopass PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
-  add_executable(test_a4 tests/test_a4.hip tests/exl3i_twopass_ref.c tests/exl3i_a4_ref.c ${EXL3I_COMMON}/exl3i_decode.c
-                 ${EXL3I_COMMON}/exl3_decode.c)
-  set_source_files_properties(tests/test_a4.hip PROPERTIES LANGUAGE HIP)
-  set_source_files_properties(tests/exl3i_a4_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-  target_include_directories(test_a4 PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
   # The decode form's K split across workgroups (tests/test_ks.hip): split vs unsplit at the trunk shapes, repeatability.
   add_executable(test_ks tests/test_ks.hip ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
   set_source_files_properties(tests/test_ks.hip PROPERTIES LANGUAGE HIP)
@@ -196,14 +191,13 @@ if(EXL3I_HIP)
   set_source_files_properties(tests/test_rerank.hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(rerank_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_rerank PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
-  add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip exl3i_a4_prep.hip
-                 exl3i_a4_gemm.hip)
+  add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip)
   set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(bench_twopass PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
   # its copies of the A8 passes (the phases rows) compiled as the plugin's are: the device level, -ffp-contract=off,
   # the VOPD setting (without, CMake's default HIP flags: -O2 and the compiler's VOPD pairing)
   rad_hipify(bench_twopass ${EXL3I_TARGETS})
-  foreach(t test_twopass test_a4 test_ks test_r16 test_aq test_rerank bench_twopass)
+  foreach(t test_twopass test_ks test_r16 test_aq test_rerank bench_twopass)
     target_link_libraries(${t} PRIVATE radiance::abi)
     if(EXL3I_DL)
       target_link_libraries(${t} PRIVATE ${EXL3I_DL})
@@ -221,8 +215,6 @@ if(EXL3I_HIP)
   set_tests_properties(test_twopass_fuse PROPERTIES LABELS "gpu" ENVIRONMENT "EXL3I_A8_FUSE=1" TIMEOUT 600)
   add_test(NAME test_twopass_nofuse COMMAND test_twopass $<TARGET_FILE:exl3i>)
   set_tests_properties(test_twopass_nofuse PROPERTIES LABELS "gpu" ENVIRONMENT "EXL3I_A8_FUSE=0")
-  add_test(NAME test_a4 COMMAND test_a4 $<TARGET_FILE:exl3i>)
-  set_tests_properties(test_a4 PROPERTIES LABELS "gpu")
   add_test(NAME test_ks COMMAND test_ks $<TARGET_FILE:exl3i>)
   set_tests_properties(test_ks PROPERTIES LABELS "gpu")
   add_test(NAME test_r16 COMMAND test_r16 $<TARGET_FILE:exl3i>)

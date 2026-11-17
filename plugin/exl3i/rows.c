@@ -1,16 +1,14 @@
 /* rows.c -- exl3i, the gfx1201 kernel library for EXL3-V3's dense linear (exl3i_dense): its identity, its rows, the
  * shape hook.
  *
- * Three rows of exl3i_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
+ * Two rows of exl3i_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
  * exl3i_actq (version 3: the producer-side A8 quantiser, AQ):
  *   exl3i_gemm_nt     act f16, codebook mul1 / mul1i8 / mul1i4 / mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mul1i8 / mul1i4 / mad: the A8 path (exl3i_a8.h) at launches
  *                     of 512 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
  *                     (exl3i_mad.hip.h, the rows quantised as the A8 path quantises them)
- *   exl3i_gemm_nt_a4  act a4g64 / a4g128, codebook mul1i4: the A4 path (exl3i_a4.h) from 512 rows, nt_pass below
  * Refused at selection, by constraint: a codebook other than mul1 / mul1i8 / mul1i4 / mad, an act no row lists (an A8 mode
- * on mul1, an A4 mode on anything but mul1i4 among them: no row computes it), K or N not a multiple of 128 (K of 256
- * for A4); by the shape hook and at launch: a rate
+ * on mul1 among them: no row computes it), K or N not a multiple of 128; by the shape hook and at launch: a rate
  * exl3i_rate_parse refuses (1/8 steps, 0.125 .. 8); by the scratch hook (declare) and at launch: an A8 group that does
  * not divide K; at declare, by the layout hook: an encoding whose rate, codebook or shape is not the op's; at launch
  * (nt.c): the same again plus N % 256 with suh.1, the alignments, and an A8 launch past the rows its scratch was
@@ -78,16 +76,6 @@ static const RadConstraint c_a8[] = {
 };
 #define N_A8 (int)(sizeof c_a8 / sizeof c_a8[0])
 
-/* The A4 modes (#46-03's a4g64; a4g128 the faster option, A4.md): int4-grid weights only. */
-static const RadConstraint c_a4[] = {
-    RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mul1i4"),
-    RAD_CIN("act", "a4g64 a4g128"),
-    RAD_CDIV("K", 256),
-    RAD_CDIV("N", 128),
-};
-#define N_A4 (int)(sizeof c_a4 / sizeof c_a4[0])
-
 static int aq_launch(const RadArgs* a, RadStream s) { return exl3i_aq_launch(a, s); }
 
 /* exl3i_actq: K in 128s, 1 .. 4 planes */
@@ -125,9 +113,9 @@ static const RadConstraint c_embed_exl3i[] = {
 };
 #define N_EMBED_EXL3I (int)(sizeof c_embed_exl3i / sizeof c_embed_exl3i[0])
 
-/* rows 0 .. 4 are the dense, quant and rerank rows above; 5 .. 8 the embedding gathers (embed_tq and embed_exl3i, device
+/* rows 0 .. 3 are the dense, quant and rerank rows above; 4 .. 7 the embedding gathers (embed_tq and embed_exl3i, device
  * then host) */
-#define EXL3I_N_DENSE_ROWS 5
+#define EXL3I_N_DENSE_ROWS 4
 
 static const RadKernelInfo k_rows[] = {
     {
@@ -160,22 +148,6 @@ static const RadKernelInfo k_rows[] = {
                   "y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_a8, .n_constraints = N_A8,
-        .launch = nt_launch, .scratch = nt_scratch,
-        .layout = exl3i_nt_layout, .relayout = exl3i_nt_relayout, .opd_shape = nt_shape,
-        .unrelayout = exl3i_nt_unrelayout,
-    },
-    {
-        .name = "exl3i_gemm_nt_a4", .op = EXL3I_OP_NT, .family = "gemm",
-        .computes = "EXL3-V3 dense linear, int4 activations (A4, W4A4): from 512 real rows a two-pass prefill -- the "
-                    "rows x suh / suh.1 rotated and quantised to int4 with one f32 scale a (row, G = 64 or 128 inputs), "
-                    "the mul1i4 trellis decoded once into an int4 fragment plane (grid index q, value (q + 1/2) ST4), "
-                    "an iu4 x iu4 WMMA tile (the A8 tile at the byte level, the activation scale folded every G "
-                    "inputs), the output rotation, the half step's row term, x ST4 / sqrt(128) x svh at the store; "
-                    "below 512 rows exl3i_gemm_nt's f16 kernel on the same weight",
-        .shape = "any M (A4 from 512 rows); K % 256, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "exl3i (rate=, codebook= mul1i4); act a4g64 | a4g128; a f16 or bf16; y bf16, f16 or f32",
-        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
-        .constraints = c_a4, .n_constraints = N_A4,
         .launch = nt_launch, .scratch = nt_scratch,
         .layout = exl3i_nt_layout, .relayout = exl3i_nt_relayout, .opd_shape = nt_shape,
         .unrelayout = exl3i_nt_unrelayout,
@@ -258,8 +230,8 @@ static const RadKernelInfo k_rows[] = {
 
 static const RadPluginInfo k_info = {
     RAD_PLUGIN_KERNEL, "exl3i", "0.3.0",
-    "EXL3-V3's dense linear (exl3i_dense) on gfx1201: any rate in 1/8 steps, mul1 / mul1i8 / mul1i4, f16 WMMA, A8 "
-    "two-pass prefill on mul1i8 / mul1i4, A4 (W4A4) on mul1i4 (build "
+    "EXL3-V3's dense linear (exl3i_dense) on gfx1201: any rate in 1/8 steps, mul1 / mul1i8 / mul1i4 / mad, f16 WMMA, A8 "
+    "two-pass prefill on mul1i8 / mul1i4 (build "
     EXL3I_BUILD_ID ")",
     EXL3I_BUILD_TARGET,
 };
