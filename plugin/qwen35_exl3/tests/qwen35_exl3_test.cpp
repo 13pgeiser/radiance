@@ -1371,6 +1371,7 @@ int main() {
     test_aq();
     test_fuse();
     test_ab();
+    test_tp();
     test_media_and_dflash2();
     printf("ALL TESTS PASSED.\n");
     return 0;
