@@ -1,5 +1,5 @@
 # exl3quant -- the `exl3i` quantiser plugin: imports EXL3-V3 levels (our quantizer's trellises, any rate in 1/8
-# steps, codebook mul1i8 or mad) into the exl3i encoding. Host code only; builds the same with or without HIP.
+# steps, codebook mad) into the exl3i encoding. Host code only; builds the same with or without HIP.
 #
 # Standalone against an installed radiance 2.1.0 (plugin ABI 40):
 #   cmake -S plugin/exl3quant -B build-exl3quant -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-2.1.0
