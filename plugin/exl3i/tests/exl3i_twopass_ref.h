@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/* The int8 grid's step of the A8 plane: WS = 4 K_INV (mad's grid; the same step as mul1i8's). */
+/* The int8 grid's step of the A8 plane: WS = 4 K_INV (mad's grid). */
 float exl3i_ref_a8_ws(int cb);
 
 /* W_hat's int8 indices of rows [c0, c0 + nc) (a chunk) of a mad weight in the i8a8 fragment plane:

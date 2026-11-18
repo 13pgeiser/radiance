@@ -90,19 +90,6 @@ static inline int exl3i_encoding_make_r16(int m, int cb, int stacked, int64_t ro
     rad_enc_copy_str(out->transform, t);
     return RAD_OK;
 }
-/* The retired codebook a transform names ("mul1", "mul1i8" or "mul1i4" before the "/"), or null: such an encoding is
- * refused at load (the readers' RAD_E_FORMAT); this names it in the refusal's message. */
-static inline const char* exl3i_retired_codebook(const RadEncoding* e) {
-    static const char* const names[] = { "mul1i8", "mul1i4", "mul1" };
-    unsigned i;
-    if (!e || !rad_enc_is(e, EXL3I_SCHEME)) return 0;
-    for (i = 0; i < sizeof names / sizeof names[0]; ++i) {
-        const size_t n = strlen(names[i]);
-        if (!strncmp(e->transform, names[i], n) && e->transform[n] == '/') return names[i];
-    }
-    return 0;
-}
-
 /* Read one back: RAD_E_UNSUPPORTED when the scheme is not exl3i (a decoder answers that and the core asks the next);
  * RAD_E_FORMAT when it says exl3i but is not exactly what exl3i_encoding_make writes for some rate, codebook,
  * stacking and shape; RAD_OK with the fields filled (any pointer may be null). */
