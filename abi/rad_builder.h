@@ -10,7 +10,24 @@
 #include "rad_abi.h"
 
 #ifdef __cplusplus
+extern "C++" {
+#include <initializer_list>
+
+namespace rad::detail {
+template <typename T, size_t N>
+auto argument_array(const T (&)[N]) -> const T (&)[N];
+}
+}
+
+/* The initializer list keeps the values alive through the enclosing call. Count the
+ * elements without evaluating them again. The extra element makes an empty list valid. */
+#define RAD_DETAIL_LIST(T, ...) ::std::initializer_list<T>{ __VA_ARGS__ }.begin(), \
+    (int)(sizeof(::rad::detail::argument_array<T>({ {}, __VA_ARGS__ })) / sizeof(T)) - 1
+
 extern "C" {
+#else
+#define RAD_DETAIL_LIST(T, ...) ((const T[]){ __VA_ARGS__ }), \
+    (int)(sizeof((const T[]){ __VA_ARGS__ }) / sizeof(T))
 #endif
 
 typedef struct RadBuilder RadBuilder;
@@ -498,11 +515,9 @@ rad_op rad_decl_op(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
-#define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
-                          (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
+#define RAD_PARAMS(...)   RAD_DETAIL_LIST(RadParam, __VA_ARGS__)
 #define RAD_NOPARAMS      ((const RadParam*)0), 0
-#define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
-                          (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#define RAD_WEIGHTS(...)  RAD_DETAIL_LIST(rad_weight, __VA_ARGS__)
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...) rad_decl_op((b), (op), __VA_ARGS__)
 
@@ -589,8 +604,7 @@ int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
  * Additive export. */
 int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
 
-#define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
-                       (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#define RAD_BUFS(...)  RAD_DETAIL_LIST(rad_buf, __VA_ARGS__)
 
 /* Did the last rad_decl_op resolve? A plugin asks for the fused op first and emits the unfused
  * sequence when it does not, which makes fusion a selection rather than a compiler pass
