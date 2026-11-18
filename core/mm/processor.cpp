@@ -1478,7 +1478,7 @@ void patchify(const VisionConfig& c, const std::vector<const Frame*>& frames, It
  * rounded to bf16.
  */
 void patchify_muse(const VisionConfig& c, const std::vector<const Frame*>& frames, Item* it) {
-    const int P = c.patch, T = c.temporal, M = c.merge;
+    const int P = c.patch, T = c.temporal;
     const int gh = it->grid_h, gw = it->grid_w;
     float m255[3], s255[3];
     for (int ch = 0; ch < 3; ++ch) {

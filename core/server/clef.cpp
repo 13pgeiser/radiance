@@ -168,8 +168,8 @@ int parse_clef_request(const std::string& body, const OaiDeps& d, const OaiLimit
         ids("\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:");
     const int64_t n = (int64_t)(prefix.size() + state.size() + schema.size() + suffix.size());
     /* The context, or the head's own bound where that is less (abi/rad_clef.h). */
-    const int64_t cap = lim.max_ctx > 0 && lim.max_ctx < RAD_CLEF_MAX_PROMPT ? lim.max_ctx
-                                                                             : RAD_CLEF_MAX_PROMPT;
+    const int64_t max_prompt = RAD_CLEF_MAX_PROMPT;
+    const int64_t cap = lim.max_ctx > 0 ? std::min(lim.max_ctx, max_prompt) : max_prompt;
     if (n > cap) {
         ApiError e = err_bad("state", "the prompt is " + std::to_string(n) + " tokens; " +
                              (cap == lim.max_ctx ? "this deployment's context holds "

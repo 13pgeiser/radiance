@@ -890,8 +890,8 @@ public:
 
     /* The bounded read core/server's parse_json_bounded is built on: at most `budget`
      * values (containers count once, keys not at all), nothing nested deeper than
-     * max_depth below the root (root depth 0). Sets *over/*deep and returns null instead
-     * of a tree when a bound trips; returns discarded on a syntax error. */
+     * max_depth below the root (root depth 0). Sets `*over` or `*deep` and returns null
+     * when a bound trips. Returns discarded on a syntax error. */
     static Json parse_bounded(std::string_view text, int64_t budget, int max_depth, bool* over,
                               bool* deep);
     /* A JSON file the container, an adapter or a download supplied. The wire's bounded read,

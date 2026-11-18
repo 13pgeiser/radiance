@@ -61,7 +61,8 @@ target_compile_definitions(rad_vendor_httplib PUBLIC
   # A WebSocket read waits this long for a frame. The server pings every 30 s, so a live peer --
   # one that answers the ping -- is never cut off; one that stops answering holds its socket,
   # and a server shutdown waiting on it, for a minute rather than httplib's five.
-  CPPHTTPLIB_WEBSOCKET_READ_TIMEOUT_SECOND=60
+  CPPHTTPLIB_WEBSOCKET_CLIENT_READ_TIMEOUT_SECOND=60
+  CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND=60
   # The largest WebSocket message, its fragments together. A realtime client sends audio a few
   # hundred milliseconds a message; a larger message closes the connection.
   CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH=2097152)
