@@ -14,7 +14,7 @@
 //     sa   f32   [K / 128]    the block's scale
 //     bias int32 [K / 128][2] 126 x (sum of the block's columns of lane half h: k % 16 in 4h .. 4h + 3, 8 + 4h ..)
 // THE WEIGHT. exl3i's stored tiles and nt_pass's lane plan (exl3i_rate.hip.h madh: lane (n = lane % 16, h) decodes the
-// eight positions of decode_frag's fragment, column n, k = exl3i_frag16_k(lane, e)), the same buffer loads; a wave
+// eight positions of the decode fragment, column n, k = exl3i_frag16_k(lane, e)), the same buffer loads; a wave
 // NPW tiles (16 NPW output columns) of the workgroup's 128, the K loop over its slice's 128-feature blocks (KS: the K
 // split across workgroups, nt_pass's scheme and counters). Per block and row: an exact int32 sum a lane (its 64
 // columns), minus its bias, folded into f32 with the row's scale; the lane pair added, x the grid step (4 K_INV),

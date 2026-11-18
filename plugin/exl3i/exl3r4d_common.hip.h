@@ -162,23 +162,7 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
 }
 
 // ----------------------------------------------------------------------------- trellis decode
-
-#ifndef EXL3_MUL24
-#define EXL3_MUL24 0  // 1: the state hash as two v_mul_u32_u24 + v_lshl_add_u32 instead of one v_mul_lo_u32
-#endif
-static __device__ __forceinline__ unsigned state_hash(unsigned x) {  // x < 2^16
-#if EXL3_MUL24
-  // Both products fit v_mul_u32_u24 (x has 16 known bits). Written as plain multiplies -- or with __umul24, which
-  // lowers to masked multiplies -- the combiner folds them straight back into one v_mul_lo_u32 (measured: the same
-  // code object, sha256 06f291ec...), and clang has no 24-bit multiply builtin; so the two are inline assembly.
-  unsigned lo, hi;
-  asm("v_mul_u32_u24 %0, 0xdcd12d, %1" : "=v"(lo) : "v"(x));
-  asm("v_mul_u32_u24 %0, 0x83, %1" : "=v"(hi) : "v"(x));
-  return lo + (hi << 24);
-#else
-  return x * 0x83DCD12Du;
-#endif
-}
+// The lane plan (Plan<BITS>) and the byte sums; the codebook's hash lives in exl3i_rate.hip.h (mad).
 
 static __device__ __forceinline__ unsigned sad_lo(unsigned x, unsigned acc) {  // acc + byte sum of x
   return __builtin_amdgcn_sad_u8(x, 0u, acc);
@@ -186,17 +170,6 @@ static __device__ __forceinline__ unsigned sad_lo(unsigned x, unsigned acc) {  /
 
 static __device__ __forceinline__ unsigned sad_hi(unsigned x, unsigned acc) {  // acc + (byte sum of x) << 16
   return __builtin_amdgcn_sad_hi_u8(x, 0u, acc);
-}
-
-// Two states -> one dword of two fp16 weights (first state in the low half), exllamav3's mul1 codebook:
-// fp16(1024 + bytesum(state * 0x83DCD12D)) * K_INV + K_BIAS in one fp16 FMA each (exact as exllamav3's __hfma).
-static __device__ __forceinline__ unsigned codebook_pair(unsigned s0, unsigned s1) {
-  unsigned acc = sad_lo(state_hash(s0), 0x64006400u);  // 1024.0 in both halves
-  acc = sad_hi(state_hash(s1), acc);
-  const _Float16 kinv = __builtin_bit_cast(_Float16, (unsigned short)0x1EEE);
-  const _Float16 kbias = __builtin_bit_cast(_Float16, (unsigned short)0xC931);
-  const v2h r = __builtin_elementwise_fma(__builtin_bit_cast(v2h, acc), (v2h){kinv, kinv}, (v2h){kbias, kbias});
-  return __builtin_bit_cast(unsigned, r);
 }
 
 template <int BITS>
@@ -219,107 +192,6 @@ struct Plan {
     }
   }
 };
-
-#ifndef EXL3R4D_KX_PAIR  // K != 4 states hashed in packed pairs (1) or one v_mul_lo_u32 each (0)
-#define EXL3R4D_KX_PAIR 1
-#endif
-#ifndef EXL3_HASH
-#define EXL3_HASH 2  // 1: one v_mul_lo_u32 a state (the reference form); 2: states extracted in packed pairs (v_perm_b32), hashed two at a time
-#endif
-// EXL3_HASH 2: two 16-bit states packed in one dword (a | b << 16) -> their two 32-bit hashes, exactly
-// state * 0x83DCD12D mod 2^32 = state * 0xD12D + (lo16(state * 0x83DC) << 16): one v_pk_mul_lo_u16 for both high
-// parts, then one v_mad_u32_u16 each (op_sel picks the high state). Five full-rate ops for two states against two
-// quarter-rate v_mul_lo_u32 (8 cycles). Inline assembly: the combiner folds the plain-C form back into v_mul_lo_u32.
-// EXL3R4D_V1CD 1 (the default): the two high products come out of v_pk_mul_lo_u16 already in place -- against 0x83DC0000
-// the low lane multiplies by 0, op_sel_hi:[0,1] puts lo16(a 0x83DC) in the high half and the default lo16(b 0x83DC) --
-// no shift, no mask (the same integers for every input, every K). At K = 4 (decode_run) the byte-aligned state pair comes
-// straight from the two loaded words with one v_perm_b32 (s is 0 or 16 at K = 4, so the selector is a lane constant) and
-// lo >> 4 as one alignbit at s + 4.
-#ifndef EXL3R4D_V1CD  // 1: the form above; 0: the one-product form. Same bits either way.
-#define EXL3R4D_V1CD 1
-#endif
-// The constants are literals in the asm text, never "s" operands: LLVM's GFX12 SGPR hazard pass does not see an inline
-// asm's VALU read of an SGPR, so a later SALU write to that SGPR gets no s_wait_alu depctr_sa_sdst(0) (1,130-1,404 sites
-// per toolchain). Same bits for every form (2^26 inputs, both toolchains).
-static __device__ __forceinline__ void hash_pair(unsigned ab, unsigned& ha, unsigned& hb) {
-#if EXL3R4D_V1CD
-  unsigned pa, pb;
-  asm("v_pk_mul_lo_u16 %0, %1, 0x83dc0000 op_sel_hi:[0,1]" : "=v"(pa) : "v"(ab));
-  asm("v_pk_mul_lo_u16 %0, %1, 0x83dc0000" : "=v"(pb) : "v"(ab));
-#else
-  unsigned ph;
-  asm("v_pk_mul_lo_u16 %0, %1, 0x83dc83dc" : "=v"(ph) : "v"(ab));
-  const unsigned pa = ph << 16, pb = ph & 0xFFFF0000u;
-#endif
-  asm("v_mad_u32_u16 %0, %1, 0xd12d, %2" : "=v"(ha) : "v"(ab), "v"(pa));
-  asm("v_mad_u32_u16 %0, %1, 0xd12d, %2 op_sel:[1,0,0,0]" : "=v"(hb) : "v"(ab), "v"(pb));
-}
-
-// The run's four positions q0..q0 + 3 -> two dwords of fp16 pairs (q0, q0 + 1), (q0 + 2, q0 + 3).
-template <int BITS, int NW>
-static __device__ __forceinline__ void decode_run(const unsigned (&w)[NW], unsigned s, unsigned& p01, unsigned& p23) {
-  const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], s);  // the 32 stream bits ending at e3
-  if constexpr (EXL3_HASH == 2 && BITS == 4) {
-    // K = 4: state i is lo[(3 - i) 4, +16). (s3 | s1 << 16) is bytes 0,1 | 1,2 of lo; (s2 | s0 << 16) the same of
-    // lo >> 4. Then the codebook exactly as codebook_pair does it.
-#if EXL3R4D_V1CD
-    const unsigned p31 = __builtin_amdgcn_perm(w[NW - 2], w[NW - 1], 0x02010100u + (s >> 4) * 0x02020202u);
-    const unsigned lo4 = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], s + 4u);
-#else
-    const unsigned p31 = __builtin_amdgcn_perm(lo, lo, 0x02010100u);
-    const unsigned lo4 = lo >> 4;
-#endif
-    const unsigned p20 = __builtin_amdgcn_perm(lo4, lo4, 0x02010100u);
-    unsigned h0, h1, h2, h3;
-    hash_pair(p31, h3, h1);
-    hash_pair(p20, h2, h0);
-    const _Float16 kinv = __builtin_bit_cast(_Float16, (unsigned short)0x1EEE);
-    const _Float16 kbias = __builtin_bit_cast(_Float16, (unsigned short)0xC931);
-    const unsigned a01 = sad_hi(h1, sad_lo(h0, 0x64006400u)), a23 = sad_hi(h3, sad_lo(h2, 0x64006400u));
-    p01 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a01), (v2h){kinv, kinv},
-                                                                 (v2h){kbias, kbias}));
-    p23 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a23), (v2h){kinv, kinv},
-                                                                 (v2h){kbias, kbias}));
-    return;
-  }
-  unsigned mid = 0;
-  if constexpr (3 * BITS + 16 > 32) {
-    const unsigned hi = NW == 3 ? __builtin_amdgcn_alignbit(w[0], w[1], s) : (w[0] >> s);
-    mid = __builtin_amdgcn_alignbit(hi, lo, 16);  // bits 16..47 above e3 - 48
-  }
-  unsigned st[4];
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const int off = (3 - i) * BITS;  // state i ends off bits below e3
-    st[i] = off + 16 <= 32 ? __builtin_amdgcn_ubfe(lo, off, 16) : __builtin_amdgcn_ubfe(mid, off - 16, 16);
-  }
-  if constexpr (EXL3_HASH == 2 && EXL3R4D_KX_PAIR) {
-    // Any K: the packed hash on the extracted states -- (s3 | s1 << 16) and (s2 | s0 << 16), one
-    // v_lshl_or each, then hash_pair and the codebook exactly as the K = 4 form (bit-identical to codebook_pair).
-    unsigned h0, h1, h2, h3;
-    hash_pair(st[3] | st[1] << 16, h3, h1);
-    hash_pair(st[2] | st[0] << 16, h2, h0);
-    const _Float16 kinv = __builtin_bit_cast(_Float16, (unsigned short)0x1EEE);
-    const _Float16 kbias = __builtin_bit_cast(_Float16, (unsigned short)0xC931);
-    const unsigned a01 = sad_hi(h1, sad_lo(h0, 0x64006400u)), a23 = sad_hi(h3, sad_lo(h2, 0x64006400u));
-    p01 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a01), (v2h){kinv, kinv},
-                                                                 (v2h){kbias, kbias}));
-    p23 = __builtin_bit_cast(unsigned, __builtin_elementwise_fma(__builtin_bit_cast(v2h, a23), (v2h){kinv, kinv},
-                                                                 (v2h){kbias, kbias}));
-    return;
-  }
-  p01 = codebook_pair(st[0], st[1]);
-  p23 = codebook_pair(st[2], st[3]);
-}
-
-// The lane's 16-bit A fragment of one tile: element e is W_hat[k = 8 (e >> 2) + 4 h + (e & 3)][n = lane % 16].
-template <int BITS, int NW>
-static __device__ __forceinline__ v8h decode_frag(const unsigned (&w)[2][NW], const unsigned (&shift)[2]) {
-  union { unsigned u[4]; v8h f; } x;
-  decode_run<BITS, NW>(w[0], shift[0], x.u[0], x.u[2]);  // positions base + 0, 1 | base + 2, 3  -> e 0, 1 | 4, 5
-  decode_run<BITS, NW>(w[1], shift[1], x.u[1], x.u[3]);  // positions base + 8, 9 | base + 10, 11 -> e 2, 3 | 6, 7
-  return x.f;
-}
 
 static __device__ __forceinline__ v8h frag_lds(const _Float16* p) {  // fragA from LDS (halfs 0..3 and 8..11)
   union { unsigned long long w[2]; v8h f; } x;
