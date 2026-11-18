@@ -250,7 +250,6 @@ public:
     /* The deepest window a step at depth D carries: D capped at the deepest stop it was chosen
      * over; the ceiling before the first choice or with the policy off. Proposals from outside
      * the head (prompt lookup) are held to it, so they add no deeper pass shape. */
-    int  step_window() const { return adapt_ && step_w_ > 0 ? step_w_ : next_depth(); }
     int  step_window() const {
         if (zero_now()) return 0;
         return adapt_ && step_w_ > 0 ? step_w_ : p_.max_depth;

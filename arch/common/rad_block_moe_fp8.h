@@ -634,7 +634,7 @@ inline int MoeFP8::format_of(const RadEncoding& e) {
         if (t->extent[1] == 32 && e.plane[0].dtype == RAD_U5 && sc->block[1] == RAD_FP8_BLOCK / 2)
             return 7;
         if (t->extent[1] == 64 && e.plane[0].dtype == RAD_U6 && sc->block[1] == RAD_FP8_BLOCK / 2)
-            return 12;
+            return 14;
         return RAD_E_DTYPE;
     }
     if (!sc) return RAD_E_DTYPE;
@@ -753,8 +753,8 @@ inline int MoeFP8::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config
             return linear_refuse_retired(guw, f == 8 ? "MXFP4" : "block fp8");
         if (f != 3) break;
     }
-    cfg->expert_w4   = (f == 1 || f == 2 || f == 4 || f == 5 || f == 6 || f == 7 || f == 12) ? 1 : 0;
-    cfg->expert_rot  = (f == 2 || f == 4 || f == 5 || f == 6 || f == 7 || f == 10 || f == 11 || f == 12) ? 1 : 0;
+    cfg->expert_w4   = (f == 1 || f == 2 || f == 4 || f == 5 || f == 6 || f == 7) ? 1 : 0;
+    cfg->expert_rot  = (f == 2 || f == 4 || f == 5 || f == 6 || f == 7 || f == 10 || f == 11) ? 1 : 0;
     cfg->expert_i8   = f == 10 ? 1 : 0;
     cfg->expert_iqr  = f == 11 ? 1 : 0;
     cfg->expert_ggml = f == 12 ? 1 : 0;
@@ -762,7 +762,7 @@ inline int MoeFP8::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config
     cfg->expert_nl   = (f == 4 || f == 5 || f == 6 || f == 7) ? 1 : 0;
     cfg->expert_g64  = (f == 5 || f == 7) ? 2 : f == 6 ? 4 : 0;
     cfg->expert_w5   = f == 7 ? 1 : 0;
-    cfg->expert_w6   = f == 12 ? 1 : 0;
+    cfg->expert_w6   = f == 14 ? 1 : 0;
     cfg->expert_bf16 = f == 3 ? 1 : 0;
     cfg->expert_mx   = f == 8 ? 1 : 0;
     cfg->expert_f32_scale = f == 9 ? 1 : 0;
@@ -870,7 +870,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const bool a8f = a8;
         auto family = [a8f](int f) {
             return a8f ? (f == 2 || f == 5 || f == 6 || f == 10 || f == 11)
-                       : (f == 5 || f == 6 || f == 7 || f == 12);
+                       : (f == 5 || f == 6 || f == 7);
         };
         fmt[0] = fmt[1] = want;
         fenc[0] = fenc[1] = RadEncoding{};
@@ -2236,9 +2236,9 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
-    if (c.expert_bf16)
     if (c.expert_exl3)
         issue_exl3(c_, op_dn, EXL3_DOWN, rows, brows(b_x3h, rows * k), brows(w.edn, rows * k));
+    else if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
     else if (ncls == 4) {

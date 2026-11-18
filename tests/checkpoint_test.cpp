@@ -3652,7 +3652,6 @@ TEST(a_bailing_gguf_must_promise_a_walkable_layer_count) {
     REQUIRE_EQ(ck5.open(deep_rank), RAD_E_FORMAT);
 }
 
-RAD_TEST_MAIN()
 
 /* pack_of inverts unpack for the native-layout types: any bytes as blocks, unpacked into their
  * planes and packed again, come back unchanged (every bit pattern is a valid block of these

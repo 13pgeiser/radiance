@@ -190,9 +190,6 @@ double DraftController::yield(const DraftAdapt& s, int d) const {
 }
 
 int DraftController::window_of(const DraftAdapt& s) const {
-    if (!adapt_) return next_depth();
-    if (s.depth <= 0) return 0;
-    const int D = step_d_ > 0 ? step_d_ : p_.max_depth;
     if (!adapt_) return p_.max_depth;
     if (s.depth <= 0 || zero_now()) return 0;
     const int d = step_depth();

@@ -183,6 +183,7 @@ set(R4D_UNITS
   "r4d_sample_ngram_f32|"
   "r4d_quant_act_i8|"
   "r4d_rmsnorm_quant_i8|"
+  "r4d_ar_mhc_pcn|"
   "r4d_qkv_norm_rope|"
   # A batch's context lengths less a runtime trim (the 31B's per-slice prefill attention).
   "r4d_kv_len_trim|"

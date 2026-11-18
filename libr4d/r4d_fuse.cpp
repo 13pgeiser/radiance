@@ -896,3 +896,29 @@ extern "C" int r4d_fuse_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, ui
     default: return RAD_E_NOTFOUND;
     }
 }
+
+extern "C" int r4d_fuse_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, uint64_t present,
+                                                     int step, RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t world = pi(p, n_p, "world_size");
+    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 || world != 4)
+        return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "all_reduce");
+        s.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+         .mirror(p, n_p, "dtype").pint("exact", 1);
+        return s.wire({ 0, RAD_FUSE_NONE });        /* x (inout), y */
+    }
+    case 1: {
+        Step s(out, "mhc_post_collapse_rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc")
+         .mirror(p, n_p, "eps").mirror(p, n_p, "dtype")
+         .mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "mult");
+        return s.wire({ 0, 1, 2, 3, 4, 5, 6, 7, 8 });
+    }
+    default: return RAD_E_NOTFOUND;
+    }
+}

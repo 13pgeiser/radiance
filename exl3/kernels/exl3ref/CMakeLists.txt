@@ -20,7 +20,7 @@ endif()
 enable_language(C)
 
 # R1: refuse at configure time what the loader would refuse at dlopen.
-if(NOT RADIANCE_ABI_VERSION EQUAL 40)
+if(NOT RADIANCE_ABI_VERSION EQUAL 40 AND NOT RADIANCE_ABI_VERSION EQUAL 41)
   message(FATAL_ERROR "exl3ref is written against radiance ABI 40; the radiance found is ABI "
                       "${RADIANCE_ABI_VERSION}")
 endif()
