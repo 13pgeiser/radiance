@@ -150,14 +150,14 @@ void one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
 
 void layout_hook() {
     RadEncoding e{}, e16{};
-    check(exl3i_encoding_make(64, EXL3I_CB_MUL1I8, 0, 1024, 256, &e) == RAD_OK, "encoding");
-    check(exl3i_encoding_make_r16(64, EXL3I_CB_MUL1I8, 0, 1024, 256, &e16) == RAD_OK, "encoding r16");
+    check(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 1024, 256, &e) == RAD_OK, "encoding");
+    check(exl3i_encoding_make_r16(64, EXL3I_CB_MAD, 0, 1024, 256, &e16) == RAD_OK, "encoding r16");
     auto params = [](int m, const char* cb, int r16) {
         return std::vector<RadParam>{ RAD_INT("M", 4), RAD_INT("n_embd", 256), RAD_INT("n_vocab", 1024), RAD_INT("m", m),
                                       RAD_STR("codebook", cb), RAD_INT("r16", r16) };
     };
     const int sel_rec[1] = { EXL3I_PLANE_RECORD }, sel_suh[1] = { EXL3I_PLANE_SUH }, sel_svh[1] = { EXL3I_PLANE_SVH };
-    auto p = params(64, "mul1i8", 0);
+    auto p = params(64, "mad", 0);
     check(embed_exl3i_layout(p.data(), (int)p.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_UNSUPPORTED, "layout: the record as stored");
     check(embed_exl3i_layout(p.data(), (int)p.size(), EMBED_EXL3I_SUH, &e, sel_suh, nullptr, 0, nullptr) ==
@@ -168,25 +168,23 @@ void layout_hook() {
               RAD_E_SHAPE, "layout: the record operand on the suh plane");
     check(embed_exl3i_layout(p.data(), (int)p.size(), EMBED_EXL3I_RECORD, &e16, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_DTYPE, "layout: r16 encoding, natural params");
-    auto p16 = params(64, "mul1i8", 1);
+    auto p16 = params(64, "mad", 1);
     check(embed_exl3i_layout(p16.data(), (int)p16.size(), EMBED_EXL3I_RECORD, &e16, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_UNSUPPORTED, "layout: r16");
-    auto pm = params(72, "mul1i8", 0), pc = params(64, "mul1", 0);
+    auto pm = params(72, "mad", 0), pc = params(64, "mul1", 0);
     check(embed_exl3i_layout(pm.data(), (int)pm.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_DTYPE, "layout: another rate");
     check(embed_exl3i_layout(pc.data(), (int)pc.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_DTYPE, "layout: another codebook");
-    {   /* mad is served: a mad encoding lays out under codebook=mad, and not under mul1i8's */
+    {   /* a mad encoding lays out under codebook=mad (as stored) */
         RadEncoding em{};
         check(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 1024, 256, &em) == RAD_OK, "mad encoding");
         auto pmad = params(64, "mad", 0);
         check(embed_exl3i_layout(pmad.data(), (int)pmad.size(), EMBED_EXL3I_RECORD, &em, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_UNSUPPORTED, "layout: codebook=mad on a mad encoding (as stored)");
-        check(embed_exl3i_layout(pmad.data(), (int)pmad.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
-              RAD_E_DTYPE, "layout: codebook=mad on a mul1i8 encoding");
     }
     RadEncoding st{};
-    check(exl3i_encoding_make(64, EXL3I_CB_MUL1I8, 1, 1024, 256, &st) == RAD_OK, "stacked encoding");
+    check(exl3i_encoding_make(64, EXL3I_CB_MAD, 1, 1024, 256, &st) == RAD_OK, "stacked encoding");
     check(embed_exl3i_layout(p.data(), (int)p.size(), EMBED_EXL3I_RECORD, &st, sel_rec, nullptr, 0, nullptr) !=
               RAD_E_UNSUPPORTED, "layout: a stacked weight is refused");
 }
@@ -201,63 +199,63 @@ void mad_table() {
 }
 
 void refusals() {
-    Table T = make(256, 128, 64, EXL3I_CB_MUL1I8, 0, 7);
+    Table T = make(256, 128, 64, EXL3I_CB_MAD, 0, 7);
     std::vector<int32_t> tok = { 0, 1, 2 };
     std::vector<uint16_t> x(3 * 128);
     {
-        Call c; bind(c, T, tok, x, "mul1i8");
+        Call c; bind(c, T, tok, x, "mad");
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_OK, "the well-formed call");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i9");
+        Call c; bind(c, T, tok, x, "mad9");
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "unknown codebook");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.p[3] = RAD_INT("m", 63);
+        Call c; bind(c, T, tok, x, "mad"); c.p[3] = RAD_INT("m", 63);
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "odd m");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.p[3] = RAD_INT("m", 130);
+        Call c; bind(c, T, tok, x, "mad"); c.p[3] = RAD_INT("m", 130);
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "m past 128");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.p[2] = RAD_INT("n_vocab", 240);
+        Call c; bind(c, T, tok, x, "mad"); c.p[2] = RAD_INT("n_vocab", 240);
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "n_vocab not in 128s");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.p[5] = RAD_INT("r16", 2);
+        Call c; bind(c, T, tok, x, "mad"); c.p[5] = RAD_INT("r16", 2);
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "r16 not 0 / 1");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.p[3] = RAD_INT("m", 72);
+        Call c; bind(c, T, tok, x, "mad"); c.p[3] = RAD_INT("m", 72);
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "record of another rate");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.t[1].dtype = RAD_I32;
+        Call c; bind(c, T, tok, x, "mad"); c.t[1].dtype = RAD_I32;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_DTYPE, "record not u32");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.t[2].dtype = RAD_BF16;
+        Call c; bind(c, T, tok, x, "mad"); c.t[2].dtype = RAD_BF16;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_DTYPE, "suh not f16");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.t[4].dtype = RAD_F16;
+        Call c; bind(c, T, tok, x, "mad"); c.t[4].dtype = RAD_F16;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_DTYPE, "x not bf16");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.t[3].shape[0] = 128;
+        Call c; bind(c, T, tok, x, "mad"); c.t[3].shape[0] = 128;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "svh too short");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.t[4].shape[0] = 2;
+        Call c; bind(c, T, tok, x, "mad"); c.t[4].shape[0] = 2;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_SHAPE, "x has fewer rows than tokens");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.t[1].data = nullptr;
+        Call c; bind(c, T, tok, x, "mad"); c.t[1].data = nullptr;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_INVAL, "no record");
     }
     {
-        Call c; bind(c, T, tok, x, "mul1i8"); c.a.n_t = 4;
+        Call c; bind(c, T, tok, x, "mad"); c.a.n_t = 4;
         check(embed_exl3i_host_launch(&c.a, nullptr) == RAD_E_INVAL, "an operand short");
     }
 }
@@ -265,7 +263,7 @@ void refusals() {
 }  // namespace
 
 int main() {
-    const int cbs[3] = { EXL3I_CB_MUL1, EXL3I_CB_MUL1I8, EXL3I_CB_MAD };
+    const int cbs[1] = { EXL3I_CB_MAD };
     const int ms[] = { 2, 8, 32, 36, 40, 64, 72, 104, 112, 128 };   /* K 0.125 0.5 2 2.25 2.5 4 4.5 6.5 7 8 */
     unsigned seed = 1;
     for (int m : ms)
