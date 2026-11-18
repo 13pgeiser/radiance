@@ -452,6 +452,13 @@ rad-convert /srv/models/ukisai/Swift-1.5-Qwen3.8-27b -o swift-27b-iq8r.rad \
 rad-convert /srv/models/google/gemma-4-26B-A4B-it -o gemma4-26b-a4b-dflash-i8.rad \
     --draft-model /srv/models/z-lab/gemma-4-26B-A4B-it-DFlash --recipe data/recipes/gemma4-26b-a4b-df-i8.recipe
 
+# NVIDIA's 2-bit Nemotron-3.5-Bolt-74B-A9B with its LiLiCorr drafter: the IQ2_XXS experts and Q8_0
+# linears as the release stores them, its NVFP4 linears again (served by arch/nemotronh;
+# docs/ARCHITECTURES.md has the list)
+rad-convert /srv/models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB -o nemotron74-2bit.rad \
+    --draft-model /srv/models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr \
+    --recipe data/recipes/nemotron74-nvidia-24gb-iq8r.recipe
+
 # Qwen-Image 2.1 or 2.1-Turbo, an image model (§5.6): the diffusers pipeline directory is the
 # checkpoint (text encoder, DiT, VAE and tokenizer). IQ8R for the text encoder and the DiT (rotated
 # int8), or the checkpoint's bf16 (31 GB, two cards)

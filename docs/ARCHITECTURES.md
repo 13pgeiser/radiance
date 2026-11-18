@@ -28,7 +28,7 @@ plugin claims.
 | `arch/bailing_hybrid_gguf_q4km` | `bailinghybrid` | `gguf_ftype_15` | the same tiny family, Q4_K_M GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q5km` | `bailinghybrid` | `gguf_ftype_17` | the same tiny family, Q5_K_M GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q6k` | `bailinghybrid` | `gguf_ftype_18` | the same tiny family, Q6_K GGUF release, served whole |
-| `arch/nemotronh` | `nemotronh` | *(empty)* | Nemotron-3.5-Bolt-74B-A9B (`nemotron_h_omni` around `nemotron_h_puzzle`), its language model from the bf16 checkpoint: 40 Mamba-2, 40 latent-MoE and 8 NoPE attention blocks in the order `layers_block_type` gives, 240 to 496 ungated relu^2 experts a layer in a 1024-wide latent with a relu^2 shared expert; linears and experts as the recipe stores them; pictures and video through its C-RADIO tower (`arch/nemotronh/radio.h`); bf16 KV |
+| `arch/nemotronh` | `nemotronh` | *(empty)* | Nemotron-3.5-Bolt-74B-A9B (`nemotron_h_omni` around `nemotron_h_puzzle`), its language model from the bf16 checkpoint or NVIDIA's 2-bit release (IQ2_XXS experts and Q8_0 linears as stored): 40 Mamba-2, 40 latent-MoE and 8 NoPE attention blocks in the order `layers_block_type` gives, 240 to 496 ungated relu^2 experts a layer in a 1024-wide latent with a relu^2 shared expert; linears and experts as the recipe stores them; pictures and video through its C-RADIO tower (`arch/nemotronh/radio.h`); bf16 KV |
 | `arch/lfm2_bf16` | `lfm2` | *(empty)* | LiquidAI's LFM2 and LFM2-VL, bf16 or IQ8R, one rank |
 | `arch/lfm3_bf16` | `lfm3` | *(empty)* | LiquidAI's LFM3 (LFM3-1.7B), bf16 or IQ8R, one rank: LFM2's short convolutions with full and sliding-window (256) GQA attention, sandwich norms, a partial rotary on the full layers and a sigmoid gate per query head. Text only |
 | `arch/spark25_bf16` | `spark25` | *(empty)* | Spark X2.6, bf16 checkpoint, mixed sliding/full attention, TP1 or TP with exact collectives ([geometry](#spark25-spark-x26)). Optional DSpark drafter when the container already holds `draft.*` tensors, TP1 only. |
@@ -2631,6 +2631,28 @@ greedy text, as `ident.sh` allows ([TOOLS](TOOLS.md)).
 **Vision.** `arch/nemotronh/radio.h` serves the C-RADIO (v4-H) tower and its `mlp1` projector when
 the container holds them (`vision_config.model_type` `radio`): pictures, and video in tubelets of
 two frames, through `core/mm`'s `Radio` family.
+
+**NVIDIA's 2-bit release.** `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` is ModelOpt `MIXED_PRECISION`
+safetensors: the routed and shared experts are llama.cpp's IQ2_XXS blocks, the latent, attention and
+head linears Q8_0, the Mamba projections and the LiLiCorr drafter's linears NVFP4.
+`data/recipes/nemotron74-nvidia-24gb-iq8r.recipe` keeps the blocks as the release stores them,
+served by `moe_gemm_ggml`, `gemm_nt_ggml` and `logits_gemm_ggml`. It quantises only the NVFP4
+linears again, since 2.x serves no NVFP4: the Mamba projections to IQ8R, `in_proj`'s dt rows to
+bf16, the drafter's linears to rotated int8. The container holds 26.66 GiB of weights and serves on
+one R9700.
+
+- **Block experts are whole per rank.** A layer's experts are one table of one block type (a layer
+  of two types is refused); at two ranks each holds half of the experts whole, as for bf16 experts.
+- **The routed arm reads the bf16 latent.** Block experts read the latent's bf16 plane, so it is
+  not quantised to E4M3 for them, as for bf16 experts.
+- **The shared expert splits in whole blocks.** Its down projection is read in whole 256-value
+  blocks along K, so the slice unit is also a multiple of the block: 5376 columns are 21 blocks,
+  and two ranks hold 11 and 10 (2816 and 2560 columns).
+- **`in_proj` is read in three row pieces** (z, x|B|C, dt), and the release stores it NVFP4. A row
+  piece of an NVFP4 import is those rows of its codes and of its scale plane (`ckpt_resolve`), so
+  each piece is quantised again on its own.
+- **The head stays Q8_0.** It is declared at the codes' dtype and served by `logits_gemm_ggml`; the
+  drafter's logits read the same head.
 
 # `minimaxmusic3`: MiniMax-Music3, songs
 
