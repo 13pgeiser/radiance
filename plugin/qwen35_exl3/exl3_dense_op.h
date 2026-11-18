@@ -84,8 +84,8 @@ inline int exl3_act_same(const char* group, int layer, std::initializer_list<con
 
 /* Helper to declare weight planes for EXL3 or fallback to BF16 */
 inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64_t cols,
-                            int shard, RadWeightGroup grp, const char* source,
-                            int n_parts, const int64_t* parts, Exl3DenseWeight* out) {
+                            int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
+                            Exl3DenseWeight* out) {
     if (!b || !name || !out) return RAD_E_INVAL;
     *out = Exl3DenseWeight{};
 
@@ -125,11 +125,10 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
             return RAD_E_SHAPE;
         }
 
-        /* The record table: one row a 16 weight rows, (cols / 16) m / 2 words. `source` names the
-         * logical weight these planes are a view OF -- the builder answers the weight's encoding from it
-         * (a null source would look up the 'name.record' view itself, find nothing, and hand the hook a
-         * plain single-plane encoding it cannot read). The 6th parameter (the checkpoint's source name)
-         * is for the name map only; the encoding is the container entry's. */
+        /* The record table: one row a 16 weight rows, (cols / 16) m / 2 words. `source` names the logical
+         * weight these planes are a view OF -- the builder answers the weight's encoding from it (looking up
+         * the 'name.record' view itself would find nothing and hand the hook a plain single-plane encoding it
+         * cannot read); the encoding is the container entry's. */
         RadWeightDecl dc{};
         dc.source = name;
         dc.planes = "record";
