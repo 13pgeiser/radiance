@@ -31,6 +31,10 @@ struct Exl3DenseWeight {
 
     bool is_exl3 = false;   /* an exl3i trellis weight with suh / svh, served by the dense op */
     bool is_exl3i = false;  /* the op is exl3i_dense (== is_exl3: exl3i is the only trellis scheme served) */
+    int  r16 = 0;           /* exl3i: the rows are stored in R16 order (the head) */
+    bool replicated = false; /* exl3i, R16 at world > 1: an R16 head's rows are permuted in stored form, so a rank's
+                             * vocab slice is not a slice of the record; the weight serves whole on every rank
+                             * (the engine's whole-vocab logits layout, read from rank 0) */
     char rate[16] = "";     /* exl3i: the rate's canonical text */
     int bits = 4;
     int codebook = EXL3I_CB_MAD;
@@ -82,11 +86,16 @@ inline int exl3_act_same(const char* group, int layer, std::initializer_list<con
     return RAD_OK;
 }
 
-/* Helper to declare weight planes for EXL3 or fallback to BF16 */
+/* Helper to declare weight planes for exl3i (record / suh / svh) or fallback to BF16. `world` is the serve's
+ * tensor parallelism: a sharded exl3i weight's planes are this rank's slice of the container's (record rows /16,
+ * svh rows, suh K along the weight's shard; the core cuts a single-plane declaration in the plane's own elements
+ * at load), so `rows` / `cols` are the rank's extents and the container's are `rows * world` / `cols * world`
+ * down the sharded dimension. An R16 weight (the head's row order) cannot be cut that way: at world > 1 it serves
+ * whole on every rank (out->replicated) with the container's extents. */
 inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64_t cols,
                             int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
-                            Exl3DenseWeight* out) {
-    if (!b || !name || !out) return RAD_E_INVAL;
+                            Exl3DenseWeight* out, int world = 1) {
+    if (!b || !name || !out || world < 1) return RAD_E_INVAL;
     *out = Exl3DenseWeight{};
 
     RadEncoding enc{};
@@ -99,17 +108,27 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
      * checkpoint's own) and fall every weight back to a gemm_nt. */
     int status = rad_weight_encoding(b, name, &enc, logical_shape, &rank);
     if (status == RAD_OK && rad_enc_is(&enc, EXL3I_SCHEME)) {
-        int m = 0, cb = 0;
+        int m = 0, cb = 0, r16 = 0;
         int64_t er = 0, ec = 0;
-        if (exl3i_encoding_read(&enc, &m, &cb, &stacked, &er, &ec) != RAD_OK) {
+        if (exl3i_encoding_read_r16(&enc, &m, &cb, &stacked, &er, &ec, &r16) != RAD_OK) {
             std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight with an encoding exl3i does not serve "
                                  "(mad, any rate in 1/8 steps): refused at load\n", name);
             return RAD_E_FORMAT;
         }
-        if (er != rows || ec != cols) {   /* this rank's share: a split of the record is not written yet */
-            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld]: "
-                                 "exl3i weights serve whole (tensor parallelism 1)\n", name, (long long)er,
-                         (long long)ec, (long long)rows, (long long)cols);
+        out->r16 = r16;
+        if (r16 && world > 1) {   /* the R16 head: its stored rows are not the vocab's, so a rank's slice is not one */
+            rows = er;
+            cols = ec;
+            shard = RAD_SHARD_NONE;
+            out->replicated = true;
+        }
+        const int64_t erw = (shard == RAD_SHARD_ROW) ? rows * world : rows;
+        const int64_t ecw = (shard == RAD_SHARD_COL) ? cols * world : cols;
+        if (er != erw || ec != ecw) {
+            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld] "
+                                 "at %d rank(s): the record splits by row (and the scales follow it) only along the "
+                                 "shard, and an R16 weight serves whole\n", name, (long long)er, (long long)ec,
+                         (long long)rows, (long long)cols, world);
             return RAD_E_SHAPE;
         }
         out->is_exl3 = true;

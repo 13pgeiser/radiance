@@ -1,6 +1,7 @@
 /* qwen35_exl3_test.cpp -- Integration test proving the exl3i linears, Radiance block code structure (GDN,
- * AttnGated, MLP), and step execution, world 1 (the exl3i weights serve at one rank; the tensor-parallel refusal is
- * test_exl3i's).
+ * AttnGated, MLP), and step execution: the main suite at world 1, plus test_exl3i's TP2 arm (the exl3i planes at
+ * the rank's extents) and test_tp -- the whole container at TP2 / TP4 (the trunk sharded, ssm_ab / the R16 head /
+ * the trellis table whole).
  */
 
 #define RAD_ARCH_NO_EXPORTS 1
@@ -13,8 +14,8 @@
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
  * V3_WEIGHTS' exact names as exl3i, a/b as plain bf16 [48, 5120] (a container of plain a / b, as every container
  * before the ssm_ab form) and everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless
- * listed. */
-struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; };
+ * listed. r16: the rows are stored in R16 order (exl3i_encoding_make_r16; the head). */
+struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
@@ -22,8 +23,10 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
         if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
             if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
             if (rank) *rank = 2;
-            return exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked, V3_WEIGHTS[i].rows,
-                                       V3_WEIGHTS[i].cols, out);
+            return V3_WEIGHTS[i].r16 ? exl3i_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
+                                                               V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out)
+                                     : exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
+                                                            V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out);
         }
     if (source && std::strstr(source, ".ssm_ab.")) return RAD_E_NOTFOUND;
     if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
@@ -325,10 +328,50 @@ void test_exl3i() {
         printf("  -> OK (22 exl3i_dense ops: the four rates 0.5 / 2.25 / 2.5 / 6.25 beside K4, every record plane)\n");
     }
     {
+        /* TP2: the same container serves sharded -- the loader cuts each plane in its own elements (the record by
+         * 16-row groups, the scales along their axis), so the declarations are the rank's extents: a row shard's
+         * record [rows / 2 / 16, words(K)] with the suh whole and the svh halved, a column shard's record
+         * [rows / 16, words(K / 2)] with the suh halved and the svh whole. */
         RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
         RadBuilder b{};
-        assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);   /* the encodings hold the whole weight's extents */
-        printf("  -> OK (TP2 over exl3i weights refused)\n");
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        const RecWeight* recw = [&](const char* n) {
+            for (const auto& w : b.weights) if (w.name == n) return &w;
+            return nullptr;
+        };
+        {   /* ffn_down: column shard, [5120, 17408] -> the rank's K 8704 */
+            const RecWeight* c = recw("blk.0.ffn_down.weight.record");
+            assert(c && c->d.shard == RAD_SHARD_COL && c->d.shape[0] == 5120 / 16 &&
+                   c->d.shape[1] == exl3i_row_words(8704, 40));
+            const RecWeight* s = recw("blk.0.ffn_down.weight.suh");
+            const RecWeight* v = recw("blk.0.ffn_down.weight.svh");
+            assert(s && s->d.shard == RAD_SHARD_COL && s->d.shape[1] == 8704 &&
+                   v && v->d.shard == RAD_SHARD_NONE && v->d.shape[0] == 5120);
+        }
+        {   /* ffn_gate_up: row shard in two parts, [34816, 5120] -> the rank's 17408 rows (8704 a part) */
+            const RecWeight* c = recw("blk.0.ffn_gate_up.weight.record");
+            assert(c && c->d.shard == RAD_SHARD_ROW && c->d.n_row_parts == 2 && c->d.row_parts[0] == 8704 / 16 &&
+                   c->d.shape[0] == 17408 / 16 && c->d.shape[1] == exl3i_row_words(5120, 36));
+            const RecWeight* s = recw("blk.0.ffn_gate_up.weight.suh");
+            const RecWeight* v = recw("blk.0.ffn_gate_up.weight.svh");
+            assert(s && s->d.shard == RAD_SHARD_NONE && s->d.shape[1] == 5120 &&
+                   v && v->d.shard == RAD_SHARD_ROW && v->d.n_row_parts == 2 && v->d.row_parts[0] == 8704 &&
+                   v->d.shape[0] == 17408);
+        }
+        {   /* attn_qg: row shard, [12288, 5120] -> 6144 rows */
+            const RecWeight* c = recw("blk.3.attn_qg.weight.record");
+            assert(c && c->d.shard == RAD_SHARD_ROW && c->d.shape[0] == 6144 / 16 &&
+                   c->d.shape[1] == exl3i_row_words(5120, 8));
+        }
+        {   /* ssm_out: column shard, [5120, 6144] -> the rank's K 3072 */
+            const RecWeight* c = recw("blk.1.ssm_out.weight.record");
+            assert(c && c->d.shard == RAD_SHARD_COL && c->d.shape[0] == 5120 / 16 &&
+                   c->d.shape[1] == exl3i_row_words(3072, 100));
+        }
+        int nsh = 0;
+        for (const auto& o : b.ops) if (o.op == "all_reduce" && o.resolved) ++nsh;
+        assert(nsh == 8);   /* 3 GDN out + 1 attention o + 4 MLP down: the trellis embed is exl3i, whole at TP2 (no all_reduce) */
+        printf("  -> OK (TP2: the exl3i planes declared at the rank's extents, record cut by 16-row groups, 8 all_reduces)\n");
     }
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
@@ -789,13 +832,13 @@ void test_ab() {
             assert(rd_ab != rd_a);
         }
 
-    auto run = [&](int64_t T, bool decode, RadCtx& c) {
+    auto run = [&](int64_t T, bool decode, RadCtx& c, int rank = 0) {
         static std::vector<int32_t> toks;
         toks.assign((size_t)T, 0);
         static int32_t out1[1] = { 0 };
         static int32_t cu[3];
         cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
-        c.rank = 0;
+        c.rank = rank;
         RadBatch batch{};
         batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
         batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
@@ -804,7 +847,7 @@ void test_ab() {
         qwen35_exl3::step(&c, &batch);
     };
     /* the a / b operands of the GDN ops at one step: column views of gdn_ab (fused) or the plain buffers */
-    auto check_gdn = [&](const RadCtx& c, const char* opn, size_t ia, size_t ib, int64_t rows) {
+    auto check_gdn = [&](const RadCtx& c, const char* opn, size_t ia, size_t ib, int64_t rows, int a_off, int b_off) {
         int n_fused = 0, n_plain = 0;
         for (const auto& is : c.issues) {
             const auto* d = b.op_of(is.op);
@@ -813,7 +856,7 @@ void test_ab() {
             const RadOperand& bb = is.opd[ib];
             if (a.handle == gab) {
                 ++n_fused;
-                assert(bb.handle == gab && a.offset == 0 && a.cols == 48 && bb.offset == 48 && bb.cols == 48);
+                assert(bb.handle == gab && a.offset == a_off && a.cols == 48 && bb.offset == b_off && bb.cols == 48);
                 assert(a.rows == rows && bb.rows == rows);
             } else {
                 ++n_plain;
@@ -833,7 +876,7 @@ void test_ab() {
     for (int64_t T : { (int64_t)16, (int64_t)1024 }) {
         RadCtx c{};
         run(T, false, c);
-        check_gdn(c, "gdn_conv_prep", 7, 8, T);
+        check_gdn(c, "gdn_conv_prep", 7, 8, T, 0, 48);
         assert(count(c, qwen35_exl3::kExl3iDenseOp, 128) == 2 && count(c, "gemm_nt", 48) == 2);
         assert(count(c, EXL3I_OP_ACTQ, 0) == (T >= 512 ? 13 : 0));   /* 3 GDN + 1 attention + 4 MLP norms, 4 silu_mul, 1 mul */
         const auto lint = lint_step(b, { &c });
@@ -842,7 +885,7 @@ void test_ab() {
     {
         RadCtx c{};
         run(1, true, c);
-        check_gdn(c, "gdn_conv_recurrent_update", 5, 6, 1);   /* exl3_fuse.h gdn: the fold reads a / b at decode */
+        check_gdn(c, "gdn_conv_recurrent_update", 5, 6, 1, 0, 48);   /* exl3_fuse.h gdn: the fold reads a / b at decode */
         assert(count(c, "gdn_recurrent_update", 0) == 0);
         assert(count(c, qwen35_exl3::kExl3iDenseOp, 128) == 2 && count(c, "gemm_nt", 48) == 2);
         const auto lint = lint_step(b, { &c });
@@ -861,10 +904,54 @@ void test_ab() {
         RadBuilder b2{};
         assert(qwen35_exl3::declare(&b2, &m, &ctx) == RAD_E_SHAPE);
         for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 128;
+        printf("  -> OK (refused: an act mode other than qkv / z's, a 256-row ssm_ab)\n");
+    }
+
+    /* TP2: ssm_ab serves whole on every rank (its a / b rows are not a slice of the trellis record); the rank's gate and
+     * beta are its own value heads' columns -- a at rank * 24, b at 48 + rank * 24 of the full 128-wide output. */
+    {
         RadBuildCtx ctx2 = make_ctx(0, 2, 4096, 262144);
-        RadBuilder b3{};
-        assert(qwen35_exl3::declare(&b3, &m, &ctx2) == RAD_E_UNSUPPORTED);
-        printf("  -> OK (refused: an act mode other than qkv / z's, a 256-row ssm_ab, TP2)\n");
+        RadBuilder b2{};
+        assert(qwen35_exl3::declare(&b2, &m, &ctx2) == RAD_OK);
+        int n_whole = 0;
+        for (const auto& w : b2.weights)
+            if (w.name.find(".ssm_ab.weight.record") != std::string::npos) {
+                ++n_whole;
+                assert(w.d.shard == RAD_SHARD_NONE && w.d.shape[0] == 128 / 16 &&
+                       w.d.shape[1] == exl3i_row_words(5120, 64));
+            }
+        assert(n_whole == 2);
+        const RecBuf* ab2 = nullptr;
+        for (const auto& bf : b2.bufs) if (bf.name == "gdn_ab") ab2 = &bf;
+        assert(ab2 && ab2->d.shape[1] == 128);   /* the full a | b | padding on every rank */
+        int nar = 0;
+        for (const auto& o : b2.ops) if (o.op == "all_reduce" && o.resolved) ++nar;
+        assert(nar == 8);   /* 3 GDN out + 1 attention o + 4 MLP down */
+        for (int rank : { 0, 1 }) {
+            RadBuildCtx ctxr = make_ctx(rank, 2, 4096, 262144);
+            RadBuilder br{};
+            assert(qwen35_exl3::declare(&br, &m, &ctxr) == RAD_OK);
+            rad_buf gabr = 0;
+            for (size_t i = 0; i < br.bufs.size(); ++i) if (br.bufs[i].name == "gdn_ab") gabr = (rad_buf)(i + 1);
+            assert(gabr);
+            RadCtx c{};
+            run(16, false, c, rank);
+            int n_fused = 0;
+            for (const auto& is : c.issues) {
+                const auto* d = br.op_of(is.op);
+                if (!d || d->op != "gdn_conv_prep") continue;
+                const RadOperand& a = is.opd[7];
+                const RadOperand& bb = is.opd[8];
+                if (a.handle != gabr) continue;   /* the plain layer's */
+                ++n_fused;
+                assert(bb.handle == gabr && a.offset == rank * 24 && a.cols == 24 &&
+                       bb.offset == 48 + rank * 24 && bb.cols == 24 && a.rows == 16 && bb.rows == 16);
+            }
+            assert(n_fused == 2);
+            const auto lint = lint_step(br, { &c });
+            assert(report_lint(lint) == 0);
+        }
+        printf("  -> OK (TP2: ssm_ab whole on both ranks, a / b the rank's columns (offsets 0 / 48 and 24 / 72 of 24))\n");
     }
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
@@ -1142,6 +1229,135 @@ void test_media_and_dflash2() {
     }
     printf("  -> OK (an exl3i token table: the drafter's block embedded by embed_exl3i over the trunk's planes, no "
            "embed_lookup, issued once in the query pass)\n");
+}
+
+/* The whole container at tensor parallelism (world 2 and 4): every trunk weight exl3i mad a8g128 (the one
+ * codebook), ssm_ab fused in layers 0 and 2, the head exl3i R16 (serves whole, whole-vocab logits), the token table an
+ * exl3i trellis (whole on every rank, no all-reduce after the embed). The trunk's record / suh / svh are the rank's
+ * extents (the loader cuts them), one all_reduce on every row-parallel output, the step lint clean at both ranks. */
+void test_tp() {
+    printf("[TEST] Checking the whole exl3i container at TP2 and TP4 (sharded trunk, whole R16 head, whole trellis embed)...\n");
+    static std::vector<V3Weight> v3;
+    static std::vector<std::string> names, keys_s;
+    static std::vector<const char*> keys, vals;
+    auto reset = [&]() {
+        v3.clear(); names.clear(); keys_s.clear(); keys.clear(); vals.clear();
+        names.reserve(64);
+    };
+    struct Sh { const char* fmt; int64_t rows, cols; int stacked; };
+    const Sh gdn[] = { { "blk.%d.ssm_qkv.weight", 10240, 5120, 0 }, { "blk.%d.ssm_z.weight", 6144, 5120, 0 },
+                       { "blk.%d.ssm_out.weight", 5120, 6144, 0 } };
+    const Sh ab = { "blk.%d.ssm_ab.weight", 128, 5120, 0 };
+    const Sh att[] = { { "blk.%d.attn_qg.weight", 12288, 5120, 0 }, { "blk.%d.attn_k.weight", 1024, 5120, 0 },
+                       { "blk.%d.attn_v.weight", 1024, 5120, 0 }, { "blk.%d.attn_output.weight", 5120, 6144, 0 } };
+    const Sh mlp[] = { { "blk.%d.ffn_gate_up.weight", 34816, 5120, 1 }, { "blk.%d.ffn_down.weight", 5120, 17408, 0 } };
+    for (int world : { 2, 4 }) {
+        reset();
+        std::vector<std::pair<const Sh*, int>> all;
+        for (int l = 0; l < 4; ++l) {
+            if (l == 3) for (const Sh& x : att) all.push_back({ &x, l });
+            else for (const Sh& x : gdn) all.push_back({ &x, l });
+            if (l == 0 || l == 2) all.push_back({ &ab, l });
+            for (const Sh& x : mlp) all.push_back({ &x, l });
+        }
+        for (auto& e : all) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, e.first->fmt, e.second);
+            names.push_back(nm);
+            keys_s.push_back(std::string("exl3.act.") + nm);
+        }
+        for (size_t i = 0; i < all.size(); ++i) {
+            const Sh& x = *all[i].first;
+            v3.push_back({ names[i].c_str(), 64, EXL3I_CB_MAD, x.stacked, x.rows, x.cols });
+            keys.push_back(keys_s[i].c_str());
+            vals.push_back("a8g128");
+        }
+        v3.push_back({ "output.weight", 56, EXL3I_CB_MAD, 0, 248320, 5120, 1 });   /* the R16 head, K3.5 */
+        v3.push_back({ "token_embd.weight", 30, EXL3I_CB_MAD, 0, 248320, 5120, 0 });
+        V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+
+        RadModelMeta m = make_qwen35_meta(4);
+        m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+
+        RadBuildCtx ctx = make_ctx(0, world, 4096, 262144);
+        RadBuilder b{};
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+
+        const RecWeight* recw = [&](const char* n) {
+            for (const auto& w : b.weights) if (w.name == n) return &w;
+            return nullptr;
+        };
+        const int64_t W = world;
+        {   /* the rank's extents: row shards cut the rows (record / 16, suh whole, svh with the rows), column shards
+             * the K (record whole, suh with the K, svh whole) */
+            const struct { const char* w; int64_t rr, rc; bool col; } want[] = {
+                { "blk.0.ssm_qkv.weight", 10240, 5120, false },
+                { "blk.0.ssm_z.weight",   6144, 5120, false },
+                { "blk.0.ssm_out.weight", 5120, 6144, true },
+                { "blk.3.attn_qg.weight", 12288, 5120, false },
+                { "blk.3.attn_k.weight",  1024, 5120, false },
+                { "blk.0.ffn_gate_up.weight", 34816, 5120, false },
+                { "blk.0.ffn_down.weight", 5120, 17408, true },
+            };
+            for (const auto& x : want) {
+                char n[128];
+                std::snprintf(n, sizeof n, "%s.record", x.w);
+                const RecWeight* c = recw(n);
+                const int64_t nr = x.col ? x.rr : x.rr / W;
+                const int64_t nk = x.col ? x.rc / W : x.rc;
+                assert(c && c->d.shard == (x.col ? RAD_SHARD_COL : RAD_SHARD_ROW) && c->d.shape[0] == nr / 16 &&
+                       c->d.shape[1] == exl3i_row_words(nk, 64));
+                std::snprintf(n, sizeof n, "%s.suh", x.w);
+                const RecWeight* s = recw(n);
+                assert(s && s->d.shard == (x.col ? RAD_SHARD_COL : RAD_SHARD_NONE) && s->d.shape[1] == nk);
+                std::snprintf(n, sizeof n, "%s.svh", x.w);
+                const RecWeight* v = recw(n);
+                assert(v && v->d.shard == (x.col ? RAD_SHARD_NONE : RAD_SHARD_ROW) && v->d.shape[0] == nr);
+            }
+        }
+        {   /* ssm_ab whole on every rank; the head R16 whole with the whole-vocab logits; the trellis table whole */
+            for (int l : { 0, 2 }) {
+                char n[128];
+                std::snprintf(n, sizeof n, "blk.%d.ssm_ab.weight.record", l);
+                const RecWeight* c = recw(n);
+                assert(c && c->d.shard == RAD_SHARD_NONE && c->d.shape[0] == 128 / 16 &&
+                       c->d.shape[1] == exl3i_row_words(5120, 64));
+            }
+            const RecWeight* h = recw("output.weight.record");
+            assert(h && h->d.shard == RAD_SHARD_NONE && h->d.shape[0] == 248320 / 16 &&
+                   h->d.shape[1] == exl3i_row_words(5120, 56));
+            const RecWeight* e = recw("token_embd.record");
+            assert(e && e->d.shard == RAD_SHARD_NONE && e->d.shape[0] == 248320 / 16 &&
+                   e->d.shape[1] == exl3i_row_words(5120, 30));
+            const RecBuf* lg = nullptr;
+            for (const auto& bf : b.bufs) if (bf.name == "logits") lg = &bf;
+            assert(lg && lg->d.shape[1] == 248320 && lg->d.dtype == RAD_F32);
+            int n_ar = 0;
+            for (const auto& o : b.ops) if (o.op == "all_reduce" && o.resolved) ++n_ar;
+            assert(n_ar == 8);   /* 3 GDN out + 1 attention o + 4 MLP down; the embed (whole table) reduces nothing */
+        }
+        for (int rank : { 0, (int)W - 1 }) {
+            RadBuildCtx ctxr = make_ctx(rank, world, 4096, 262144);
+            RadBuilder br{};
+            assert(qwen35_exl3::declare(&br, &m, &ctxr) == RAD_OK);
+            RadCtx c{};
+            static std::vector<int32_t> toks;
+            toks.assign(16, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3] = { 0, 16, 16 };
+            c.rank = rank;
+            RadBatch batch{};
+            batch.n_tok = 16; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            batch.phase = RAD_PHASE_PREFILL;
+            qwen35_exl3::step(&c, &batch);
+            const auto lint = lint_step(br, { &c });
+            assert(report_lint(lint) == 0);
+        }
+        printf("  -> OK (world %d: the trunk's planes at the rank's extents, ssm_ab / R16 head / trellis table whole, "
+               "8 all_reduces, lint clean at both edge ranks)\n", world);
+    }
+    V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
 int main() {
