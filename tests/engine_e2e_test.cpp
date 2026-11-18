@@ -2614,6 +2614,55 @@ double psnr(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
 
 }  /* namespace */
 
+/* A transformed input must carry the adapter through the same public request path as its base.
+ * Basis reconstruction is covered separately in gen_lora_test; this verifies it reaches pixels. */
+TEST(rotated_generator_lora_changes_pixels_and_leaves_base_requests_exact) {
+    if (!rad::mm::decoder_available()) SKIP("this build has no image codec");
+    const auto& model = qwen_image();
+    REQUIRE(!model.i8.empty());
+    tiny::TempDir dir("e2e_qimg_rotated_lora");
+    REQUIRE(dir.ok());
+    const std::string adapter = dir / "rotated.safetensors";
+    tiny::Rng rng(81);
+    const std::string key = "transformer.transformer_blocks.0.attn.to_q";
+    REQUIRE(tiny::write_safetensors(adapter, {
+        tiny::noise(key + ".lora_A.weight", {1, 128}, rng, 1.0f, 0, "F32"),
+        tiny::noise(key + ".lora_B.weight", {128, 1}, rng, 1.0f, 0, "F32")}));
+    Server server;
+    const bool started = server.start(model.i8, {"--lora", "rotated=" + adapter,
+        "--max-loras", "1", "--max-lora-rank", "1", "--image-gen-max-pixels", "4096"},
+        device_env(2048));
+    if (!started) fprintf(stderr, "generator startup failed:\n%s\n", server.output().c_str());
+    REQUIRE(started);
+    std::vector<std::vector<uint8_t>> pixels;
+    for (bool adapted : {false, true, true, false}) {
+        json request = {{"prompt", "a red cat on a blue mat"}, {"size", "64x64"},
+            {"seed", 7}, {"num_inference_steps", 2}, {"true_cfg_scale", 1.0},
+            {"output_format", "png"}};
+        if (adapted) request["loras"] = json::array({"rotated"});
+        int status = 0;
+        const json response = post(server.port, "/v1/images/generations", request, &status);
+        if (status != 200) fprintf(stderr, "image request failed (%d): %s\n%s\n", status,
+            response.dump().c_str(), tail(server.output()).c_str());
+        REQUIRE_EQ(status, 200);
+        REQUIRE(response.contains("data") && response["data"].size() == 1);
+        std::vector<uint8_t> png;
+        REQUIRE(rad::server::base64_decode(response["data"][0].value("b64_json", std::string()), &png));
+        rad::mm::FrameRGBA image;
+        std::string why;
+        REQUIRE_EQ(rad::mm::decode_image_rgba(png.data(), png.size(), 1 << 20, &image, &why), RAD_OK);
+        REQUIRE_EQ(image.w, 64); REQUIRE_EQ(image.h, 64);
+        pixels.push_back(std::move(image.rgba));
+    }
+    CHECK(pixels[0] == pixels[3]);
+    CHECK(pixels[1] == pixels[2]);
+    bool rgb_changed = false;
+    for (size_t i = 0; i < pixels[0].size(); ++i)
+        if (i % 4 != 3 && pixels[0][i] != pixels[1][i]) rgb_changed = true;
+    CHECK(rgb_changed);
+    CHECK_EQ(server.stop(), 0);
+}
+
 /* Qwen-Image on the host backend with libavx alone, no reference library loaded: every op the
  * generator declares has a libavx row, the picture comes back, a seed repeats it byte for byte, and
  * it agrees with libref's within rounding (the two libraries round the DiT's and the decoder's

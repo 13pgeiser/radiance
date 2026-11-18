@@ -256,11 +256,27 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
                    "of its activation and output are not known at declare");
             continue;
         }
-        const uint32_t a_dt = P.buffers[reads[0]].decl.dtype;
+        const RadBufDecl& a = P.buffers[reads[0]].decl;
+        const uint32_t a_dt = a.dtype;
         const uint32_t y_dt = P.buffers[writes[0]].decl.dtype;
         const bool coded = is_coded(a_dt);
         if (coded && oas < 0) { refuse("a coded activation and no `a_scale` operand"); continue; }
         const int64_t a_grid = coded ? activation_grid(P, reads) : 0;
+        if (x.fwht128_input) {
+            long long group = 0;
+            if (a_dt != RAD_I8 || a.rank != 2 || a.shape[1] != x.K_r ||
+                reads.size() != 2 || !g.base.get_i("group", &group) || group <= 0 ||
+                x.K_r % group != 0) {
+                refuse("Hadamard LoRA requires a full row of int8 activation codes");
+                continue;
+            }
+            const RadBufDecl& scales = P.buffers[reads[1]].decl;
+            if (scales.dtype != RAD_F32 || scales.rank != 2 || scales.shape[0] != a.shape[0] ||
+                scales.shape[1] != x.K_r / group) {
+                refuse("Hadamard LoRA requires one f32 activation scale per code group");
+                continue;
+            }
+        }
         if (coded && a_grid <= 0) {
             refuse("a coded activation whose read set holds no single f32 scale stream beside the "
                    "codes, so the grid lora_shrink reads it at is not known at declare");

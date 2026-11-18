@@ -656,4 +656,87 @@ TEST(scalar_truncation_deflates_dependent_columns_without_changing_scale) {
         }
 }
 
+TEST(rotated_generators_pack_lora_in_the_activation_basis) {
+    const std::string path = new_dir("genlora-fwht128") + "/one.safetensors";
+    const std::string block = "transformer.transformer_blocks.0.";
+    const TW q = tensor(block + "attn.to_q.lora_A.weight", "F32", {1, kD}, 71);
+    const TW down = tensor(block + "ff.net.2.lora_A.weight", "F32", {1, kF}, 72);
+    write_st(path, {q, down,
+        tensor(block + "attn.to_q.lora_B.weight", "BF16", {kQ, 1}, 73),
+        tensor(block + "ff.net.2.lora_B.weight", "BF16", {kD, 1}, 74)});
+    auto adapter = std::make_shared<lora::AdapterFile>();
+    std::string err;
+    REQUIRE_EQ(adapter->open(path, &err), RAD_OK);
+    for (int rank : {0, 1}) {
+        Program program;
+        std::map<std::string, Truth> truth;
+        REQUIRE_EQ(build_gen(rank, 2, &program, &truth), RAD_OK);
+        for (OpInfo& op : program.ops) {
+            if (op.op != "gemm_nt_q") continue;
+            WeightInfo& w = program.weights[op.weights[0]];
+            if (w.name != "dit.0.qkv.weight" && w.name != "dit.0.down.weight") continue;
+            const bool u4 = w.name == "dit.0.down.weight";
+            w.enc_known = true;
+            rad_enc_clear(&w.enc);
+            rad_enc_copy_str(w.enc.scheme, "affine");
+            rad_enc_copy_str(w.enc.transform, "fwht128");
+            rad_enc_add_plane(&w.enc, "codes", u4 ? RAD_U4 : RAD_I8, 1, 1);
+            if (u4) {
+                rad_enc_add_plane(&w.enc, "scale", RAD_F16, 1, 128);
+                rad_enc_add_plane(&w.enc, "zero", RAD_U8, 1, 128);
+            }
+            op.base.set_s("dtype", u4 ? "w4a8i8_asym" : "i8a8h");
+            op.base.set_i("group", 256);
+            CHECK_EQ(lora::op_is_site(program, op, nullptr, nullptr), !u4);
+            op.base.set_i("group", 128);
+            CHECK(lora::op_is_site(program, op, nullptr, nullptr));
+            if (u4) {
+                w.enc.plane[1].block[1] = 64;
+                CHECK(!lora::op_is_site(program, op, nullptr, nullptr));
+                w.enc.plane[1].block[1] = 128;
+            }
+            op.base.set_i("pb1", 16);
+            CHECK(!lora::op_is_site(program, op, nullptr, nullptr));
+            op.base.set_i("pb1", 0);
+            std::strcpy(w.enc.transform, "fwht64");
+            CHECK(!lora::op_is_site(program, op, nullptr, nullptr));
+            std::strcpy(w.enc.transform, "fwht128");
+        }
+        std::vector<lora::Site> sites;
+        REQUIRE_EQ(lora::build_sites(program, {"*"}, 16, &sites, &err), RAD_OK);
+        const lora::KeyMap keys(program, sites);
+        std::map<std::string, lora::Composite> modules;
+        lora::ComposeReport report;
+        REQUIRE_EQ(lora::compose(keys, {{"one", adapter, 1.0}}, 16, &modules, &report, &err),
+                   RAD_OK);
+        CHECK_EQ(report.exact, 2);
+        CHECK(report.unplaced.empty());
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        REQUIRE_EQ(lora::pack_modules(sites, 16, lora::as_modules(modules, keys), &info,
+                                      &packed, &err, /*compact=*/true), RAD_OK);
+        int rotated_sites = 0;
+        for (const lora::Site& site : sites) {
+            if (!site.fwht128_input) continue;
+            ++rotated_sites;
+            const auto& slot = packed[(size_t)site.pool];
+            CHECK(!slot.empty);
+            CHECK_EQ(slot.r_used, 1);
+            const auto& original = site.weight == "dit.0.qkv.weight" ? q.v : down.v;
+            const auto& columns = truth.at(site.weight).cols;
+            for (int64_t i = 0; i < site.K_r; ++i) {
+                const int64_t start = (i / 128) * 128;
+                double value = 0;
+                for (uint32_t j = 0; j < 128; ++j) {
+                    const double coefficient = rad_bf16_to_f32(slot.a[(size_t)(start + j)]);
+                    const auto parity = std::popcount(uint32_t(i % 128) & j) % 2;
+                    value += parity ? -coefficient : coefficient;
+                }
+                CHECK_NEAR(value, original[(size_t)columns[(size_t)i]], 0.002);
+            }
+        }
+        CHECK_EQ(rotated_sites, 2);
+    }
+}
+
 RAD_TEST_MAIN()
