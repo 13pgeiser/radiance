@@ -2,7 +2,7 @@
 # twopass_build.sh -- build exl3i (the plugin .so), its host tests and its device tests / bench by hand, as
 # plugin/exl3i/CMakeLists.txt does, for a machine without the radiance CMake tree (a compile check) or for a quick card run.
 #   OUT=<dir> [CXX=<hip clang++>] [HIPFLAGS="..."] [LINK=<c++>] [LINKFLAGS="..."] [CC=cc] \
-#     [XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c] plugin/exl3i/tests/twopass_build.sh [host|device|all]
+#     plugin/exl3i/tests/twopass_build.sh [host|device|all]
 # CXX / HIPFLAGS default to hipcc with the plugin's device flags (cmake/RadAddPlugin.cmake: -O3 -DNDEBUG -g0,
 # -ffp-contract=off, VOPD off, uncompressed): hipcc --offload-arch=gfx1201 -std=c++17 + those (with a bare clang: -x hip
 # --offload-arch=gfx1201 --rocm-path=<rocm>). Without -ffp-contract=off the A8 arithmetic differs from the C reference;
@@ -40,10 +40,6 @@ if [ "$WHAT" = host ] || [ "$WHAT" = all ]; then
   if [ -f "$ROOT/libr4d/r4d_fp8_frag.h" ]; then
     ${CXXHOST:-c++} -std=c++17 -O2 -c "$HERE/tests/exl3i_twopass_frag.cpp" -o "$OUT/tp_frag.o"; EXTRA+=("$OUT/tp_frag.o")
   else DEFS="$DEFS -DEXL3I_NO_LIBR4D"; fi
-  if [ -n "${XREF_C:-}" ] && [ -f "$XREF_C" ]; then
-    $CC -std=c11 -O2 -ffp-contract=off -w "-DEXL3I_XREF_C=\"$XREF_C\"" -c "$HERE/tests/exl3i_twopass_xref.c" -o "$OUT/tp_xref.o"
-    EXTRA+=("$OUT/tp_xref.o"); DEFS="$DEFS -DEXL3I_HAVE_XREF"
-  fi
   # rows.c's table names the rerank row and the two embedding gathers, so their objects link here too (as CMake's
   # EXL3I_TP_SRC does)
   $CC -std=c11 -O2 -ffp-contract=off -Wall -Wextra $I -c "$HERE/rerank.c" -o "$OUT/tp_rerank.o"

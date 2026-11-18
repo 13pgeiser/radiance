@@ -461,6 +461,8 @@ static void test_refusals() {
     { Params p(1, 256, 256, "2.5", "mad", "a8g100"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g100"); }
     { Params p(1, 256, 200, "2.5", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_SHAPE, "K 200"); }
     { Params p(1, 256, 256, "2.5", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 4, &g), RAD_E_SCHEMA, "no codebook"); }
+    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "codebook mul1 (retired)"); }
+    { Params p(1, 256, 256, "2.5", "mul1i8", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "codebook mul1i8 (retired)"); }
     // the layout hook: the op's rate or codebook against the encoding's
     Weight w = make_weight(40, EXL3I_CB_MAD, 256, 256, false);
     RadEncoding e;
@@ -469,7 +471,7 @@ static void test_refusals() {
     RadLayout L;
     int sel = EXL3I_PLANE_RECORD;
     { Params p(1, 256, 256, "2.25", "mad", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_DTYPE, "layout: op rate 2.25, encoding 2.5"); }
-    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_DTYPE, "layout: op mul1, encoding mad"); }
+    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_SHAPE, "layout: op codebook mul1 (retired): the parse names none"); }
     { Params p(1, 512, 256, "2.5", "mad", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_SHAPE, "layout: N 512 on a [256, 256] weight"); }
     { Params p(1, 256, 256, "2.5", "mad", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_A, &e, &sel, &pl, 1, &L), RAD_E_UNSUPPORTED, "layout: operand a"); }
     { Params p(1, 256, 256, "2.5", "mad", "f16"); RadTensor b = pl; b.dtype = RAD_I32;

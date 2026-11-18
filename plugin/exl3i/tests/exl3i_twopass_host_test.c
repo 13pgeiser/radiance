@@ -2,8 +2,7 @@
  * device passes' index arithmetic emulated lane by lane, the arena plan at every trunk shape, the dispatch of the
  * real nt.c / rows.c (compiled in, the device launchers stubbed: they record their argument blocks), and the
  * refusals. Sections (each prints a line; the last line is PASS or FAIL with the count):
- *   A  codebook: mad's 65536 values on the int8 grid (q = value / WS exactly, fp16(q WS) = value); the oracle against
- *      rad-exl3-mix's v3/infer/ref/exl3i_ref.c (values, ring order, tile permutation; when built with EXL3I_XREF_C);
+ *   A  codebook: mad's 65536 values on the int8 grid (q = value / WS exactly, fp16(q WS) = value);
  *      the device's closed forms (exl3i_rate.hip.h) emulated: int8 index and fp16 bits, every state
  *   B  the int8 plane: the reference (exl3i_ref_i8plane) against radiance's own fragment map (libr4d/r4d_fp8_frag.h
  *      frag_src, when built with it) and the oracle's W_hat, every rate; wdec8 emulated lane by lane (the fragment's
@@ -72,12 +71,6 @@ int exl3i_a8_gemmd(const Exl3iA8Args* a, void* s) { int rc = exl3i_a8_wdec8(a, s
 void exl3i_test_frag_src(int64_t rt, int64_t ks, int64_t lane, int64_t t, int64_t j, int64_t* row, int64_t* k);
 int exl3i_test_frag_consts(void);   /* kSuperK, kTileBytes, kLaneBytes as 64 / 1024 / 32 */
 #endif
-#ifdef EXL3I_HAVE_XREF
-uint16_t xref_codebook(uint32_t state, int cb);
-int xref_perm(int i);
-int xref_frac_mask(int n);
-int xref_decode_tile(const uint32_t* words, int ka, int mask, int cb, uint16_t* states, uint16_t* values);
-#endif
 
 typedef struct { int m, cb; int64_t N, K; int stacked; uint32_t* rec; uint16_t *suh, *suh1, *svh; } Wt;
 
@@ -107,36 +100,15 @@ static void test_codebook(void) {
     const float ws = 4.0f * h2f(0x1EEE);
     check(ws == EXL3I_A8_WS, "A: EXL3I_A8_WS is 4 x fp16 0x1EEE");
     for (s = 0; s < 65536; ++s) {
-        const uint16_t v = exl3i_codebook_value((uint32_t)s, EXL3I_CB_MUL1I8);
-        const int q = exl3i_ref_q8((uint32_t)s);
+        const uint16_t v = exl3i_codebook_value((uint32_t)s, EXL3I_CB_MAD);
+        const int q = exl3i_codebook_q((uint32_t)s, EXL3I_CB_MAD);
         /* as values: the oracle's q = rint(-0.3) is -0, so v may be fp16 -0 where q ws is +0 */
         if (q < -127 || q > 127 || exl3i_a8_wq(h2f(v)) != q || h2f(exl3_half_from_double((double)((float)q * ws))) != h2f(v)) ++bad;
     }
-    check(bad == 0, "A: mul1i8 values on the int8 grid");
-#ifdef EXL3I_HAVE_XREF
-    {
-        int xb = 0, m, i, t;
-        for (s = 0; s < 65536; ++s)   /* mul1 and mul1i8: the file's indices 0 and 1 (its index 2, the int4 grid, is not served here) */
-            for (i = 0; i < 2; ++i) xb += xref_codebook((uint32_t)s, i) != exl3i_codebook_value((uint32_t)s, i);
-        for (i = 0; i < 256; ++i) { int r, c; exl3_pos_to_tile(i, &r, &c); xb += xref_perm(i) != r * 16 + c; }
-        for (m = 2; m <= 128; m += 2)
-            for (t = 0; t < 8; ++t) {
-                uint32_t wd[64];
-                uint16_t a[256], b[256];
-                const int cb = t % 2;   /* mul1, mul1i8 */
-                for (i = 0; i < m / 2; ++i) wd[i] = rnd() ^ (rnd() << 16);
-                exl3i_decode_tile(wd, m, cb, a, 0);
-                xref_decode_tile(wd, m / 16, xref_frac_mask(m % 16), cb, 0, b);
-                xb += memcmp(a, b, sizeof a) != 0;
-            }
-        check(xb == 0, "A: the plugin's oracle = rad-exl3-mix v3/infer/ref/exl3i_ref.c");
-        printf("A codebook: 65536 mul1i8 states on the grid, %d off; oracle vs v3/infer/ref/exl3i_ref.c (values in mul1 / mul1i8, "
-               "permutation, 64 rates x 8 tiles): %d differ\n", bad, xb);
-    }
-#else
-    printf("A codebook: 65536 mul1i8 states on the grid, %d off; v3/infer/ref/exl3i_ref.c cross-check skipped (build "
-           "with -DEXL3I_XREF_C=<path>)\n", bad);
-#endif
+    check(bad == 0, "A: mad values on the int8 grid");
+    check(exl3i_codebook_value(0u, EXL3I_CB_MUL1) == 0 && exl3i_codebook_value(0u, EXL3I_CB_MUL1I8) == 0,
+          "A: the retired codebooks have no value");
+    printf("A codebook: 65536 mad states on the grid, %d off\n", bad);
 }
 
 /* decode element e of lane `lane` in a tile = the ring position (the fragment's order; exl3i_gpu_test's k_dec map) */
@@ -229,7 +201,7 @@ static void test_i8plane(void) {
 static void test_f16plane(void) {
     int m, cb, bad_ref = 0, bad_emu = 0, n_cases = 0;
     const int64_t N = 256, K = 128, c0 = 0, nc = 256;
-    for (cb = 0; cb < 2; ++cb)
+    for (cb = EXL3I_CB_MAD; cb <= EXL3I_CB_MAD; ++cb)   /* mad: the one codebook */
         for (m = 2; m <= 128; m += 6, ++n_cases) {
             Wt w = make_w(m, cb, N, K, 0);
             Exl3iView v = view_of(&w);
@@ -256,7 +228,7 @@ static void test_f16plane(void) {
         }
     check(bad_ref == 0, "C: the f16 plane holds W_hat where exl3i_f16plane_off says");
     check(bad_emu == 0, "C: T2's wdec lane order gives the reference plane");
-    printf("C f16 plane (T2's wdec): %d cases (2 codebooks x 22 rates), %d values off W_hat, %d emulations differ\n", n_cases,
+    printf("C f16 plane (T2's wdec): %d cases (mad x 22 rates), %d values off W_hat, %d emulations differ\n", n_cases,
            bad_ref, bad_emu);
 }
 
@@ -650,10 +622,10 @@ static void test_refusals(void) {
     /* the retired codebooks: no dense or A8 row takes them (mad is the one) */
     check(!row_takes(rf, "mul1i8", "f16") && !row_takes(ra, "mul1i8", "a8g128") && !row_takes(ra, "mul1i8", "a8t") &&
           !row_takes(rf, "mul1", "f16") && !row_takes(ra, "mul1", "a8g128") && row_takes(rf, "mad", "f16"),
-          "H: no dense / A8 row takes mul1 or mul1i8 (mad is the one codebook)");
-    /* A8 on a retired codebook (mul1): refused by the scratch hook (declare) and at launch */
+          "H: no dense / A8 row takes a retired codebook (mul1 or mul1i8; mad is the one)");
+    /* A8 on a retired codebook (mul1): refused by the scratch hook (declare) and at launch (the parse names no codebook) */
     rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "mul1", "a8g128", 0, RAD_BF16, 1 << 20, &o);
-    check(rc == RAD_E_UNSUPPORTED && n_actq + n_nt[3] == 0, "H: A8 on mul1 refused at launch");
+    check(rc == RAD_E_DTYPE && n_actq + n_nt[3] == 0, "H: A8 on mul1 refused at launch");
     free_ops(&o);
     {
         RadArgs a;
@@ -693,6 +665,15 @@ static void test_refusals(void) {
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i4 refused (not served)");
         rad_enc_copy_str(e.transform, "mul1i2/h128/k2.5");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i2 refused");
+        /* the retired codebooks mul1 and mul1i8: refused at the read, named by exl3i_retired_codebook */
+        rad_enc_copy_str(e.transform, "mul1/h128/k2.5");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT && !strcmp(exl3i_retired_codebook(&e), "mul1"),
+              "H: codebook mul1 (retired) refused and named");
+        rad_enc_copy_str(e.transform, "mul1i8/h128/k4/r16");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT && !strcmp(exl3i_retired_codebook(&e), "mul1i8"),
+              "H: codebook mul1i8 (retired) refused and named");
+        rad_enc_copy_str(e.transform, "mad/h128/k2.5");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_OK && exl3i_retired_codebook(&e) == 0, "H: a mad encoding names no retired codebook");
         rad_enc_copy_str(e.transform, "mad/h128/k2.25");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: a rate that disagrees with the record's width refused");
         {   /* version 3: the R16 row order */

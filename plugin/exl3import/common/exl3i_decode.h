@@ -10,15 +10,14 @@
  * r (k axis) and column c (n axis) of exl3_pos_to_tile(i) -- exllamav3's tensor_core_perm. Integer K (m % 16 = 0) is
  * exllamav3's own trellis exactly.
  *
- * Codebooks: mul1, v = fp16(fma(fp16(1024 + bytesum(state * 0x83DCD12D)), K_INV, K_BIAS)), one rounding, K_INV =
- * fp16 0x1EEE, K_BIAS = fp16 0xC931 (exllamav3's); mul1i8, q = clamp(rint(f32(v) * (1 / (4 K_INV))), -127, 127), value
- * fp16(q * 4 K_INV) (exllamav3 fork codebook.cuh mul1_i8_round: what V3's quantizer searched with); mad (the codebook V3 serves:
- * IQR's computed code), q = bytesum(((state * MAD_A + MAD_B) mod 2^32) &
- * 0x3F3F3F3F) - 126 in [-126, 126], value fp16(q 4 K_INV) -- mul1i8's grid and step, another q a state (the constants
- * A 0xD0474B, B 0x2545F491, no output map).
+ * Codebook: mad (the one codebook V3 serves: IQR's computed code), q = bytesum(((state * MAD_A + MAD_B) mod 2^32) &
+ * 0x3F3F3F3F) - 126 in [-126, 126], value fp16(q 4 K_INV) with K_INV = fp16 0x1EEE (the int8 grid, step 4 K_INV; the
+ * constants A 0xD0474B, B 0x2545F491, no output map).
  *
- * Served (exl3i_codebook_from_name, what the importers accept): mul1, mul1i8 and mad. Value 2 (EXL3I_CB_MUL1I4) is
- * reserved: the oracle decodes it as an int4 grid, and no served weight carries it.
+ * Served (exl3i_codebook_from_name, what the readers accept): mad only. The retired codebooks (since 11-17, one codebook:
+ * mad) keep their numbers so the ids do not move: 0 mul1 (the plain fp16 value), 1 mul1i8 (its int8-rounded form), 2 mul1i4
+ * (an int4 grid). A container that names one is refused at load (exl3i_retired_codebook names it), and the oracle has no
+ * value for one (exl3i_codebook_value returns 0).
  *
  * The weight is W = diag(suh) . Hb . W_hat . Hb . diag(svh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
  * cols = k] view. Build with -ffp-contract=off. Reentrant. */
@@ -34,6 +33,7 @@ extern "C" {
 
 #define EXL3I_DECODE_API_VERSION 3   /* 3: codebook mad */
 
+/* 0..2: retired (refused at load, no value); 3: mad, the one codebook served */
 enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1, EXL3I_CB_MUL1I4 = 2, EXL3I_CB_MAD = 3 };
 /* mad's constants: the hash's multiplier (< 2^24) and addend */
 #define EXL3I_MAD_A 0xD0474Bu
@@ -41,17 +41,12 @@ enum { EXL3I_CB_MUL1 = 0, EXL3I_CB_MUL1I8 = 1, EXL3I_CB_MUL1I4 = 2, EXL3I_CB_MAD
 enum { EXL3I_M_MIN = 2, EXL3I_M_MAX = 128 };   /* rates 1/8 .. 8 */
 
 static inline const char* exl3i_codebook_name(int cb) {
-    return cb == EXL3I_CB_MUL1 ? "mul1" : cb == EXL3I_CB_MUL1I8 ? "mul1i8" : cb == EXL3I_CB_MUL1I4 ? "mul1i4"
-         : cb == EXL3I_CB_MAD ? "mad" : 0;
+    return cb == EXL3I_CB_MAD ? "mad" : 0;
 }
 static inline int exl3i_codebook_from_name(const char* s) {
     if (!s) return -1;
-    if (s[0] == 'm' && s[1] == 'u' && s[2] == 'l' && s[3] == '1') {
-        if (!s[4]) return EXL3I_CB_MUL1;
-        if (s[4] == 'i' && s[5] == '8' && !s[6]) return EXL3I_CB_MUL1I8;   /* the served names: mul1, mul1i8 and mad */
-    }
     if (s[0] == 'm' && s[1] == 'a' && s[2] == 'd' && !s[3]) return EXL3I_CB_MAD;
-    return -1;
+    return -1;   /* mul1, mul1i8 and mul1i4 are retired */
 }
 /* A rate this format has: m even, 2 <= m <= 128 (at m = 128 no extra bits, K8). */
 static inline int exl3i_rate_ok(int m) { return m >= EXL3I_M_MIN && m <= EXL3I_M_MAX && m % 2 == 0; }
@@ -79,10 +74,10 @@ static inline int exl3i_rate_parse(const char* s) {
  * floor((i + 1) n / 16) - floor(i n / 16) = 1. n = 0: integer K. */
 int exl3i_mask(int n);
 
-/* A 16-bit state's value in codebook cb, as fp16 bits. */
+/* A 16-bit state's value in codebook cb, as fp16 bits (mad; 0 for any other cb). */
 uint16_t exl3i_codebook_value(uint32_t state, int cb);
-/* mad: S, the byte sum of a state's masked hash (q = S - 126); the int8 grid index q of a state's value in an int8-grid
- * codebook (mul1i8, mad: value fp16(q 4 K_INV)), what the integer kernels multiply; 0 for the others. */
+/* mad: S, the byte sum of a state's masked hash (q = S - 126); the int8 grid index q of a state's value (mad: value
+ * fp16(q 4 K_INV)), what the integer kernels multiply; 0 for any other cb. */
 uint32_t exl3i_mad_sum(uint32_t state);
 int exl3i_codebook_q(uint32_t state, int cb);
 
