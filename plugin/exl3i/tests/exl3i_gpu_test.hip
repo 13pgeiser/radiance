@@ -107,26 +107,26 @@ static void test_decode() {
     HIPCHECK(hipMalloc(&dw, (size_t)T * 64 * 4));
     HIPCHECK(hipMalloc(&dout, (size_t)T * 256 * 2));
     long bad = 0, n = 0, badq = 0;
-    for (int cb : { 3, 4 })   // 3: mad; 4: mad's madh (the masked-hash form)
+    for (int form = 0; form < 2; ++form)   // 0: the decode (fp16 values); 1: mad's madh (the masked-hash form)
         for (int m = 2; m <= 128; m += 2) {
             const int W = m / 2;
             std::vector<uint32_t> h((size_t)T * W);
             for (auto& x : h) x = rnd() ^ (rnd() << 16);
             HIPCHECK(hipMemcpy(dw, h.data(), h.size() * 4, hipMemcpyHostToDevice));
             void* args[] = { &dw, (void*)&m, &dout };
-            const void* fn = cb == 4 ? dec_fn<3, k_madh_t>(m) : dec_fn<3, k_dec_t>(m);
+            const void* fn = form ? dec_fn<EXL3I_DEV_CB_MAD, k_madh_t>(m) : dec_fn<EXL3I_DEV_CB_MAD, k_dec_t>(m);
             HIPCHECK(hipLaunchKernel(fn, dim3(T), dim3(32), args, 0, 0));
             std::vector<uint16_t> o((size_t)T * 256);
             HIPCHECK(hipMemcpy(o.data(), dout, o.size() * 2, hipMemcpyDeviceToHost));
             long b = 0;
             for (int t = 0; t < T; ++t) {
                 uint16_t va[256];
-                exl3i_decode_tile(&h[(size_t)t * W], m, cb == 4 ? 3 : cb, va, nullptr);
+                exl3i_decode_tile(&h[(size_t)t * W], m, EXL3I_CB_MAD, va, nullptr);
                 for (int p = 0; p < 256; ++p)
-                    b += cb == 4 ? (int)(int16_t)o[(size_t)t * 256 + p] != exl3i_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
+                    b += form ? (int)(int16_t)o[(size_t)t * 256 + p] != exl3i_a8_wq(h2f(va[p])) : o[(size_t)t * 256 + p] != va[p];
             }
-            if (b) { char s[96]; std::snprintf(s, sizeof s, "A decode m %d cb %d: %ld values differ", m, cb, b); fail(s); }
-            (cb == 4 ? badq : bad) += b; n += cb == 4 ? 0 : (long)T * 256;
+            if (b) { char s[96]; std::snprintf(s, sizeof s, "A decode m %d form %d: %ld values differ", m, form, b); fail(s); }
+            (form ? badq : bad) += b; n += form ? 0 : (long)T * 256;
         }
     dfree(dw); dfree(dout);
     std::printf("A decode: %ld values over 64 rates x mad, %ld differ; mad's madh: %ld of %ld grid indices differ\n", n, bad,
@@ -457,12 +457,10 @@ static void test_refusals() {
     { Params p(1, 256, 256, "2.3", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "rate 2.3"); }
     { Params p(1, 256, 256, "2.50", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "rate 2.50 (not canonical)"); }
     { Params p(1, 256, 256, "8.125", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "rate 8.125"); }
-    { Params p(1, 256, 256, "2.5", "mcg", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "codebook mcg"); }
+    { Params p(1, 256, 256, "2.5", "other", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "a codebook other than mad"); }
     { Params p(1, 256, 256, "2.5", "mad", "a8g100"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g100"); }
     { Params p(1, 256, 200, "2.5", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_SHAPE, "K 200"); }
     { Params p(1, 256, 256, "2.5", "mad", "f16"); expect(exl3i_geom_parse(p.p.data(), 4, &g), RAD_E_SCHEMA, "no codebook"); }
-    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "codebook mul1 (retired)"); }
-    { Params p(1, 256, 256, "2.5", "mul1i8", "f16"); expect(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "codebook mul1i8 (retired)"); }
     // the layout hook: the op's rate or codebook against the encoding's
     Weight w = make_weight(40, EXL3I_CB_MAD, 256, 256, false);
     RadEncoding e;
@@ -471,7 +469,7 @@ static void test_refusals() {
     RadLayout L;
     int sel = EXL3I_PLANE_RECORD;
     { Params p(1, 256, 256, "2.25", "mad", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_DTYPE, "layout: op rate 2.25, encoding 2.5"); }
-    { Params p(1, 256, 256, "2.5", "mul1", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_SHAPE, "layout: op codebook mul1 (retired): the parse names none"); }
+    { Params p(1, 256, 256, "2.5", "other", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_SHAPE, "layout: op codebook other than mad: the parse names none"); }
     { Params p(1, 512, 256, "2.5", "mad", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L), RAD_E_SHAPE, "layout: N 512 on a [256, 256] weight"); }
     { Params p(1, 256, 256, "2.5", "mad", "f16"); expect(PI.row->layout(p.p.data(), 6, EXL3I_OPD_A, &e, &sel, &pl, 1, &L), RAD_E_UNSUPPORTED, "layout: operand a"); }
     { Params p(1, 256, 256, "2.5", "mad", "f16"); RadTensor b = pl; b.dtype = RAD_I32;
