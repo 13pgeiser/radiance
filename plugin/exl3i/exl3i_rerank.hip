@@ -11,10 +11,8 @@
 //   rr_sort   a workgroup a row: every slot's rank (larger value first, ties to the lower id, then the earlier slot),
 //             read whole before anything is written (idx may be idx_in), pads last
 //
-// The arithmetic and order are exl3i_rerank.h's; rerank_ref.c computes the same bits on the host. Values by codebook:
-// mad q = bytesum((state A + B) & 0x3F3F3F3F) - 126; mul1 by the byte sum S = bytesum(state *
-// 0x83DCD12D), tabulated per workgroup (mul1's fp16 fma(fp16(1024 + S), K_INV, K_BIAS): the product and the sum are
-// exact in f32, so one f32 -> f16 rounding is the oracle's one fp16 rounding).
+// The arithmetic and order are exl3i_rerank.h's; rerank_ref.c computes the same bits on the host. The one codebook (mad):
+// q = bytesum((state A + B) & 0x3F3F3F3F) - 126, the grid index, x the grid step after the sum.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <math.h>
@@ -27,7 +25,6 @@
 namespace {
 
 constexpr float kRS = 0.08838834764831845f;   // 1 / sqrt(128)
-constexpr unsigned kMul1Marker = 0x83DCD12Du;
 
 __device__ __forceinline__ float h2f(uint16_t b) { return (float)__builtin_bit_cast(_Float16, b); }
 __device__ __forceinline__ uint16_t f2h(float f) { return __builtin_bit_cast(uint16_t, (_Float16)f); }
@@ -39,23 +36,12 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
   return 8 * lane + j;
 }
 
-// The value a dot takes for byte sum S (mul1's fp16 value): exl3i_decode.c's arithmetic. mad's values are its own form.
+// A state's value: mad's grid index q (the int8 grid; the step is applied after the sum).
 template <int CB>
-__device__ float lut_value(unsigned S) {
-  static_assert(CB == EXL3I_CB_MUL1, "lut_value serves mul1 (mad's values are its own form)");
-  const float kinv = h2f(0x1EEE), kbias = h2f(0xC931);
-  const float a = (float)(1024u + S);
-  return h2f(f2h(__fadd_rn(__fmul_rn(a, kinv), kbias)));   // exact in f32, one rounding to fp16
-}
-
-template <int CB>
-__device__ __forceinline__ float value_of(unsigned state, const float* lut) {
-  if constexpr (CB == EXL3I_CB_MAD) {
-    const unsigned h = (state * EXL3I_MAD_A + EXL3I_MAD_B) & 0x3F3F3F3Fu;
-    return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
-  } else {
-    return lut[__builtin_amdgcn_sad_u8(state * kMul1Marker, 0u, 0u)];
-  }
+__device__ __forceinline__ float value_of(unsigned state) {
+  static_assert(CB == EXL3I_CB_MAD, "the rerank row serves mad");
+  const unsigned h = (state * EXL3I_MAD_A + EXL3I_MAD_B) & 0x3F3F3F3Fu;
+  return (float)((int)__builtin_amdgcn_sad_u8(h, 0u, 0u) - 126);
 }
 
 __device__ __forceinline__ bool rr_valid(int64_t g, const Exl3iRerankCall& c) {
@@ -114,14 +100,10 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   }
   const int W = c.m >> 1, TW = W + 1;
   const int64_t K = c.K, nt = c.N / 16;
-  // LDS: xr f16 [K] | words u32 [64 TW] | lut f32 [1024] | part f32 [128]
+  // LDS: xr f16 [K] | words u32 [64 TW] | part f32 [128]
   uint16_t* xr = (uint16_t*)lds_raw;
   unsigned* words = (unsigned*)(lds_raw + ((K * 2 + 15) / 16) * 16);
-  float* lut = (float*)(words + 64 * TW);
-  float* part = lut + 1024;
-
-  if constexpr (CB != EXL3I_CB_MAD)
-    for (int i = t; i < 1021; i += 256) lut[i] = lut_value<CB>((unsigned)i);
+  float* part = (float*)(words + 64 * TW);
 
   rr_rotate(c, mi, xr, lane, wave);
 
@@ -151,7 +133,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   float acc = 0.0f;
   const int sw = 8 * W;   // one k step's 8 strips, contiguous in the k-major form
   for (int64_t cc = 0; cc < K / 128; ++cc) {
-    __syncthreads();   // the previous chunk's words read (and, the first time, xr / lut written)
+    __syncthreads();   // the previous chunk's words read (and, the first time, xr written)
     for (int e = t; e < 8 * sw; e += 256) {   // (W is loop-invariant: the divisions' reciprocals are hoisted)
       const int tkl = e / sw, o = e - tkl * sw, ss = o / W;
       words[(tkl * 8 + ss) * TW + (o - ss * W)] = c.tiles[((cc * 8 + tkl) * nt + b * 8) * W + o];
@@ -165,7 +147,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
 #pragma unroll
       for (int rt = 0; rt < 16; ++rt) {
         const unsigned state = (__builtin_amdgcn_alignbit(tw[wa[rt]], tw[wb[rt]], sh[rt]) & 0xFFFFu) ^ salt[rt];
-        acc = fmaf(value_of<CB>(state, lut), h2f(xk[rt]), acc);
+        acc = fmaf(value_of<CB>(state), h2f(xk[rt]), acc);
       }
     }
   }
@@ -173,8 +155,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   __syncthreads();
   if (!hf) {
     const float a = __fadd_rn(acc, part[i]);
-    constexpr bool dq = CB == EXL3I_CB_MAD;
-    part[i] = dq ? __fmul_rn(a, h2f(0x26EE)) : a;   // own slot: read above by this thread only
+    part[i] = __fmul_rn(a, h2f(0x26EE));   // the grid step (mad's DQ form); own slot: read above by this thread only
   }
   __syncthreads();
   if (t == 0) {
@@ -252,11 +233,10 @@ extern "C" int exl3i_launch_rerank(const Exl3iRerankCall* c, void* stream) {
   if (c->M > 65535) return RAD_E_SHAPE;
   const hipStream_t st = (hipStream_t)stream;
   const int TW = c->m / 2 + 1;
-  const size_t lds = (size_t)((c->K * 2 + 15) / 16) * 16 + (size_t)64 * TW * 4 + 1024 * 4 + 128 * 4;
+  const size_t lds = (size_t)((c->K * 2 + 15) / 16) * 16 + (size_t)64 * TW * 4 + 128 * 4;
   if (lds > 65536) return RAD_E_SHAPE;
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
   switch (c->cb) {
-  case EXL3I_CB_MUL1:   hipLaunchKernelGGL(rr_score<EXL3I_CB_MUL1>, grid, dim3(256), lds, st, *c); break;
   case EXL3I_CB_MAD:    hipLaunchKernelGGL(rr_score<EXL3I_CB_MAD>, grid, dim3(256), lds, st, *c); break;
   default: return RAD_E_INVAL;
   }

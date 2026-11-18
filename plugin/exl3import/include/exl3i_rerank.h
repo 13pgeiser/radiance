@@ -14,7 +14,7 @@
  *         local), b = s / 128, j = s % 128
  *     z_i (the 128 rows i of block b) = sum over k of v(i, k) xr_k, in f32: v the decoded trellis value -- for the
  *         the int8-grid codebook (mad) its grid index q, the sum then x the grid step (fp16 0x26EE), as nt_pass's
- *         DQ; for mul1 the fp16 value. Each product is exact in f32; the order is fixed (below)
+ *         DQ. Each product is exact in f32; the order is fixed (below)
  *     val = ((sum over i of (-1)^popcount(i & j) z_i) x 1/sqrt(128)) x svh[s]    (the output rotation's element j)
  *   then the R (id, val) re-sorted descending, ties to the lower id, pads (id -1, val -inf) last: idx, val, and the
  *   pair plane (f32 [M, R, 2], id bits then value) when given.
@@ -29,7 +29,7 @@
  *         to bit 6 -- the cone of element j of exl3_had128's in-place butterfly.
  *
  *   params    M (rows, a range), R (candidates a row), N (n_vocab rows of this rank's head), K (n_embd), rate (exl3i's
- *             canonical text), codebook (mul1 | mad), vocab_off (optional, 0)
+ *             canonical text), codebook (mad), vocab_off (optional, 0)
  *   operands  x (in bf16 | f16 [M, K]), record / suh / svh (weights: exl3i_dense's planes and positions, its stored
  *             form), idx_in (in i32 [M, R]), idx (out i32 [M, R]), val (out f32 [M, R]), pairs (out, optional,
  *             f32 [M, R, 2]). idx may be idx_in (in place) and val may be any f32 plane of [M, R].
