@@ -368,6 +368,15 @@ void test_exl3i() {
             assert(c && c->d.shard == RAD_SHARD_COL && c->d.shape[0] == 5120 / 16 &&
                    c->d.shape[1] == exl3i_row_words(3072, 100));
         }
+        {   /* ssm_qkv: row shard in three parts, [10240, 5120] -> the rank's 5120 rows, a slice of each of q / k / v */
+            const RecWeight* c = recw("blk.1.ssm_qkv.weight.record");
+            assert(c && c->d.shard == RAD_SHARD_ROW && c->d.n_row_parts == 3 && c->d.row_parts[0] == 1024 / 16 &&
+                   c->d.row_parts[1] == 1024 / 16 && c->d.row_parts[2] == 3072 / 16 && c->d.shape[0] == 5120 / 16 &&
+                   c->d.shape[1] == exl3i_row_words(5120, 64));
+            const RecWeight* v = recw("blk.1.ssm_qkv.weight.svh");
+            assert(v && v->d.shard == RAD_SHARD_ROW && v->d.n_row_parts == 3 && v->d.row_parts[0] == 1024 &&
+                   v->d.row_parts[1] == 1024 && v->d.row_parts[2] == 3072 && v->d.shape[0] == 5120);
+        }
         int nsh = 0;
         for (const auto& o : b.ops) if (o.op == "all_reduce" && o.resolved) ++nsh;
         assert(nsh == 9);   /* 3 GDN out + 1 attention o + 4 MLP down, plus the row-sharded bf16 embed (this test's table) */
@@ -1314,6 +1323,22 @@ void test_tp() {
                 const RecWeight* v = recw(n);
                 assert(v && v->d.shard == (x.col ? RAD_SHARD_NONE : RAD_SHARD_ROW) && v->d.shape[0] == nr);
             }
+        }
+        {   /* row parts: a rank owns a slice of each stacked projection (the record by 16-row groups, the svh rows) --
+             * without the parts the loader cuts one contiguous slice and the rank's k / v rows are the q rows' */
+            char n[128];
+            std::snprintf(n, sizeof n, "blk.0.ssm_qkv.weight.record");
+            const RecWeight* c = recw(n);
+            assert(c && c->d.n_row_parts == 3 && c->d.row_parts[0] == 2048 / W / 16 && c->d.row_parts[1] == 2048 / W / 16 &&
+                   c->d.row_parts[2] == 6144 / W / 16);
+            std::snprintf(n, sizeof n, "blk.0.ssm_qkv.weight.svh");
+            const RecWeight* v = recw(n);
+            assert(v && v->d.n_row_parts == 3 && v->d.row_parts[0] == 2048 / W && v->d.row_parts[1] == 2048 / W &&
+                   v->d.row_parts[2] == 6144 / W);
+            const int64_t ff = 17408 / W;
+            std::snprintf(n, sizeof n, "blk.0.ffn_gate_up.weight.record");
+            const RecWeight* gu = recw(n);
+            assert(gu && gu->d.n_row_parts == 2 && gu->d.row_parts[0] == ff / 16 && gu->d.row_parts[1] == ff / 16);
         }
         {   /* ssm_ab whole on every rank; the head R16 whole with the whole-vocab logits; the trellis table whole */
             for (int l : { 0, 2 }) {
