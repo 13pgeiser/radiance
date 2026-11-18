@@ -480,7 +480,7 @@ void test_aq() {
         return n;
     };
     {   /* with the step's fusions (test_fuse): the add inside each AQ site but the first (actq's res), inside add_rmsnorm
-         * where the norm is a plain one (layer 1's gate_up norm, the final norm, every norm at 16 rows) */
+         * where the norm is a plain one (the final norm, every norm at 16 rows) */
         RadBuilder b4{};
         b4.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b4, &m, &ctx) == RAD_OK);
@@ -501,12 +501,12 @@ void test_aq() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_exl3::step(&c, &batch);
-            if (T == 1024) assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 2 && n4(c, EXL3I_OP_ACTQ) == 12 &&
-                                  is_res(b4, c, "") == 6);
+            if (T == 1024) assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 1 && n4(c, EXL3I_OP_ACTQ) == 13 &&
+                                  is_res(b4, c, "") == 7);
             else           assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 8 && n4(c, EXL3I_OP_ACTQ) == 0);
             assert(report_lint(lint_step(b4, { &c })) == 0);
         }
-        printf("  -> OK (with the fusions: 1024 rows no add alone, 6 sites with the add + 2 add_rmsnorm, 16 rows 8 "
+        printf("  -> OK (with the fusions: 1024 rows no add alone, 7 sites with the add + 1 add_rmsnorm, 16 rows 8 "
                "add_rmsnorm)\n");
     }
     {   /* mad consumers (version 4): at 1 row the sites issue their xb op, so the fusions leave them the norm (with the
@@ -525,7 +525,9 @@ void test_aq() {
             const bool xb = pstr(op, "form") == "xb", res = pint(op, "res", 0) == 1;
             n_xb += xb && !res; n_xb_res += xb && res; n_res += !xb && res;
         }
-        assert(n_xb == 12 && n_xb_res == 7 && n_res == 7);
+        /* layer 1's gate_up is an AQ site now (mad, after a residual add): one more site, so one more op in each class (the
+         * xb form without res from declare, the xb and plain forms with res from declare_res) */
+        assert(n_xb == 13 && n_xb_res == 8 && n_res == 8);
         auto n5 = [&](const RadCtx& c, const char* opn) {
             int n = 0;
             for (const auto& is : c.issues) { const auto* d = b5.op_of(is.op); n += d && d->op == opn; }
@@ -543,14 +545,14 @@ void test_aq() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_exl3::step(&c, &batch);
-            if (T == 1) assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 2 && n5(c, EXL3I_OP_ACTQ) == 12 &&
-                               is_res(b5, c, "xb") == 6 && n5(c, "sigmoid") == 1 && n5(c, "act_mul") == 0 &&
+            if (T == 1) assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 1 && n5(c, EXL3I_OP_ACTQ) == 13 &&
+                               is_res(b5, c, "xb") == 7 && n5(c, "sigmoid") == 1 && n5(c, "act_mul") == 0 &&
                                n5(c, "mul") == 0);
             else        assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 8 && n5(c, EXL3I_OP_ACTQ) == 0 &&
                                n5(c, "sigmoid") == 0 && n5(c, "act_mul") == 1);
             assert(report_lint(lint_step(b5, { &c })) == 0);
         }
-        printf("  -> OK (mad, with the fusions: 1 row 6 xb sites with the add + 2 add_rmsnorm, no add alone, the gate's "
+        printf("  -> OK (mad, with the fusions: 1 row 7 xb sites with the add + 1 add_rmsnorm, no add alone, the gate's "
                "sigmoid then o's site; 2 rows 8 add_rmsnorm, 1 act_mul)\n");
     }
     V3_WEIGHTS = nullptr; N_V3 = 0;
