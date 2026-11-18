@@ -9,6 +9,7 @@
  * and skip without it.
  */
 #include "server_fakes.h"
+#include "server/front.h"
 
 #include "mm/media.h"
 
@@ -630,5 +631,58 @@ TEST(stopping_the_server_releases_all_image_adapter_waiters) {
     CHECK_EQ(second.get(), 429);
     CHECK_EQ(f.srv->in_flight(), 0);
 }
+TEST(adapter_validation_uses_the_selected_model_without_generating_or_holding_a_slot) {
+    int validations = 0;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps&) {
+        o.api_key = "fixture";
+        o.gen_lora_validate = [&](const auto& choices, std::string* why) {
+            ++validations;
+            if (choices.front().first != "turbo") {
+                *why = "unmatched adapter";
+                return RAD_E_NOTFOUND;
+            }
+            CHECK_EQ(choices.front().second, 0.6);
+            return RAD_OK;
+        };
+    }});
+    auto validate = [&](const char* model, const json& adapters) {
+        return f.post("/v1/loras/validate", json{{"model", model}, {"loras", adapters}}.dump());
+    };
+    CHECK_EQ(validate("missing", {"turbo"}).status, 404);
+    CHECK_EQ(validate("test-model", json::array()).status, 400);
+    CHECK_EQ(validations, 0);
+    const auto answer = validate("test-model", {{"turbo", 0.6}});
+    REQUIRE_EQ(answer.status, 200);
+    CHECK_EQ(json::parse(answer.body)["compatibility"].get<std::string>(), std::string("compatible"));
+    CHECK_EQ(validate("test-model", {"unknown"}).status, 404);
+    CHECK_EQ(f.srv->in_flight(), 0);
+    CHECK_EQ(validations, 2);
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(fleet_validation_targets_the_parsed_model_or_alias_without_waking_a_cold_model) {
+    Front front(TransportOptions{}, 0);
+    Fixture image(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "image";
+        o.api_key = "fixture";
+        d.front = &front;
+        o.gen_lora_validate = [](const auto&, std::string*) { return RAD_OK; };
+    }});
+    front.add("cold", {"default"}, 0, false);
+    front.attach("image", {"edit"}, image.srv.get());
+    auto validate = [&](std::string body) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/loras/validate";
+        q.body = std::move(body);
+        return front.forward(std::move(q)).status;
+    };
+    CHECK_EQ(validate(R"({"mod\u0065l":"edit","loras":["style"]})"), 200);
+    CHECK_EQ(validate(R"({"model":"cold","model":"image","loras":["style"]})"), 200);
+    CHECK_EQ(validate(R"({"model":"cold","loras":["style"]})"), 409);
+    CHECK_EQ(validate(R"({"model":"image:missing","loras":["style"]})"), 404);
+    CHECK_EQ(front.activity("image").uses, 0);
+}
+
 
 RAD_TEST_MAIN()

@@ -407,6 +407,9 @@ public:
         std::string module;
     };
     std::map<rad_weight, LoraReplacement> lora_replacements;
+    // Strict adapter validation: resolved local readers that cannot apply a matrix delta.
+    std::map<std::string, std::string> lora_placement_issues;
+
 
     /* The declared draft head (rad_declare_drafter). `kind == RAD_DRAFT_NONE` when none, the
      * normal case: the engine then speculates with the scheduler's prompt-lookup drafter or not at

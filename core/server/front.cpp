@@ -656,7 +656,20 @@ HttpResponse Front::forward(HttpRequest q) {
     const bool names_job = id_route(canonical);
     if (names_job) q.path = std::move(canonical);
     if (Handler kept = kept_job(q)) return kept(q);
-    const std::string model = requested_model(q);
+    const bool validation = q.method == "POST" && path_canonical(q.path) == "/v1/loras/validate";
+    std::string model;
+    if (validation) {
+        bool over = false, deep = false;
+        const json body = parse_json_bounded(q.body, 0, &over, &deep);
+        if (!body.is_object() || !body.contains("model") || !body["model"].is_string() ||
+            body["model"] == "")
+            return refuse(q.path, 400, "invalid_request_error", "expected a nonempty model ID");
+        model = body["model"].get<std::string>();
+        if (auto it = q.query.find("model"); it != q.query.end() && it->second != model)
+            return refuse(q.path, 400, "invalid_request_error", "query and body name different models");
+    } else {
+        model = requested_model(q);
+    }
     if (model.empty() && names_job) {
         /* The default model is irrelevant to a job id. Polling must never start a cold model. */
         for (auto& [entry, hold] : hold_open(/*include_draining_jobs=*/true)) {
@@ -671,12 +684,15 @@ HttpResponse Front::forward(HttpRequest q) {
     }
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
-    if (dashboard_read(q)) {
+    if (dashboard_read(q) || validation) {
         Entry* r = nullptr;
         std::shared_ptr<void> hold;
         {
             std::lock_guard<std::mutex> lk(mu_);
             r = resolve(model);
+            if (validation && (!r || (r->name != model &&
+                std::find(r->aliases.begin(), r->aliases.end(), model) == r->aliases.end())))
+                return refuse(q.path, 404, "not_found_error", "unknown model");
             if (r && r->state != State::Open)
                 return refuse(q.path, 409, "model_not_open", "model '" + r->name + "' is " +
                                                                  state_name(r->state) +
@@ -699,7 +715,7 @@ HttpResponse Front::forward(HttpRequest q) {
                     return kept;
                 }
             }
-            strip_base(&q, model);
+            if (!validation) strip_base(&q, model);
             HttpResponse resp = r->server->router().dispatch(std::move(q));
             if (sessions && resp.status == 200) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);

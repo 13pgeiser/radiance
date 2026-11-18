@@ -4901,3 +4901,13 @@ name in the source and read the comment beside it.
 | [IMPLEMENTATION.md](IMPLEMENTATION.md) | layout, build and conventions for working on the engine |
 | [KERNELS.md](KERNELS.md) | what `rad-kbench` last measured |
 | [QSA.md](QSA.md), [MOE-W4.md](MOE-W4.md) | the sparse-attention indexer; the four-bit expert format |
+
+### Validate a generator adapter combination
+
+Send `POST /v1/loras/validate` with the model ID and the same local adapter names and strengths used for generation.
+
+```json
+{"model":"image","loras":{"film":0.6,"style":1.0}}
+```
+
+Validation composes and packs the combination on the CPU. It succeeds when every requested delta can be placed and its structural rank bound fits the configured slot, without reserving a GPU adapter slot or generating an image. A cold fleet model returns HTTP 409. Generation retains its ability to approximate combinations above the slot rank.

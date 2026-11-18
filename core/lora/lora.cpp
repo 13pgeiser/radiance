@@ -1250,6 +1250,89 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
     return RAD_OK;
 }
 
+std::map<std::string, std::string> generator_placement_issues(
+    const Program& prog, const TargetSet& targets, const std::set<uint32_t>& resolved) {
+    const MapIndex maps(prog);
+    std::map<std::string, std::string> issues;
+    for (uint32_t index : resolved) {
+        if (index == 0 || index >= prog.ops.size()) continue;
+        const auto& op = prog.ops[index];
+        if (op.anchor >= 0) continue; // Core adapter ops read pools, not checkpoint matrices.
+        for (rad_weight weight : op.weights) {
+            if (!targeted_idx(prog, maps, weight, targets)) continue;
+            const auto& info = prog.weights[weight];
+            bool carries = false;
+            if (op.lora_site >= 0 && (size_t)op.lora_site < prog.lora_sites.size()) {
+                const auto& site = prog.lora_sites[(size_t)op.lora_site];
+                const rad_weight base = b_weight(op);
+                carries = site.gemm == index && site.pool >= 0 &&
+                          (size_t)site.pool < prog.lora_pools.size() &&
+                          base > 0 && base < prog.weights.size() &&
+                          prog.lora_pools[(size_t)site.pool].weight == prog.weights[base].name &&
+                          prog.weights[base].source == info.source;
+            }
+            if (op.op == "mix_rows") {
+                const auto replacement = prog.lora_replacements.find(weight);
+                carries = replacement != prog.lora_replacements.end() &&
+                          replacement->second.row_mixer;
+            }
+            if (carries) continue;
+            if (const auto* entries = maps.find(info.source))
+                for (const auto* entry : *entries)
+                    for (int k = 0; k < entry->n_src && k < 8; ++k) {
+                        if (!entry->src[k] || !source_targeted(prog, targets, entry->src[k])) continue;
+                        const std::string module = module_of(entry->src[k], nullptr);
+                        issues.try_emplace(module, fmt("resolved op %u '%s' over '%s' has no "
+                                                       "adapter path", index, op.op.c_str(),
+                                                       info.name.c_str()));
+                    }
+        }
+    }
+    return issues;
+}
+
+int check_generator_placement(const std::vector<AdapterInfo>& per_rank,
+    const std::vector<std::map<std::string, std::string>>& issues,
+    const std::set<std::string>& row_mixers, std::string* err,
+    const std::vector<std::set<std::string>>& required_slices) {
+    if (per_rank.empty() || per_rank.size() != issues.size())
+        return fail(err, RAD_E_STATE, "adapter placement has no matching rank reports");
+    if (!required_slices.empty() && required_slices.size() != per_rank.size())
+        return fail(err, RAD_E_STATE, "adapter placement has no matching slice reports");
+    for (const auto& requested : per_rank.front().modules) {
+        std::string module = requested.name.substr(0, requested.name.find('@'));
+        std::vector<std::string> spellings{module};
+        if (module.starts_with("model.") && !module.starts_with("model.language_model."))
+            spellings.push_back("model.language_model." + module.substr(6));
+        if (module.starts_with("model.language_model."))
+            spellings.push_back("model." + module.substr(21));
+        bool packed = false;
+        for (size_t rank = 0; rank < per_rank.size(); ++rank) {
+            for (const auto& spelling : spellings)
+                if (const auto found = issues[rank].find(spelling); found != issues[rank].end())
+                    return fail(err, RAD_E_INVAL, fmt("rank %zu: %s: %s", rank,
+                        requested.name.c_str(), found->second.c_str()));
+            for (const auto& placed : per_rank[rank].modules)
+                if (placed.name == requested.name && placed.pool >= 0) packed = true;
+            if (!required_slices.empty())
+                for (const auto& slice : required_slices[rank]) {
+                    const auto canonical = slice.substr(0, slice.find('@'));
+                    if (std::find(spellings.begin(), spellings.end(), canonical) == spellings.end()) continue;
+                    bool found = false;
+                    for (const auto& placed : per_rank[rank].modules)
+                        found = found || (placed.base == slice && placed.pool >= 0);
+                    if (!found)
+                        return fail(err, RAD_E_INVAL, fmt("rank %zu: required matrix slice %s "
+                                                        "was not packed", rank, slice.c_str()));
+                }
+        }
+        if (!packed && !row_mixers.count(module))
+            return fail(err, RAD_E_INVAL, "adapter module " + requested.name +
+                        " has no packed matrix site or all-rank row-mixer replacement");
+    }
+    return RAD_OK;
+}
+
 int check_placed(const std::vector<AdapterInfo>& per_rank, std::string* err, const Program* prog,
                  const TargetSet* targets) {
     if (per_rank.empty()) return RAD_OK;

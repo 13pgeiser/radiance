@@ -382,7 +382,13 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
         for (size_t i = 1; i < P.ops.size(); ++i)
             if (P.ops[i].op == "mix_rows" && b.op_resolved((rad_op)i))
                 RAD_TRY(declare_replacement_slots(b, P.ops[i], S));
-    if (gen) P.lora_rused.assign(P.lora_pools.size() * (size_t)S, 0);
+    if (gen) {
+        std::set<uint32_t> resolved;
+        for (size_t i = 1; i < P.ops.size(); ++i)
+            if (b.op_resolved((rad_op)i)) resolved.insert((uint32_t)i);
+        P.lora_placement_issues = lora::generator_placement_issues(P, d.targets, resolved);
+        P.lora_rused.assign(P.lora_pools.size() * (size_t)S, 0);
+    }
     if (d.sites_out) {
         std::vector<lora::Site> kept;
         for (size_t i = 0; i < sites.size(); ++i)

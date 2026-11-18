@@ -898,4 +898,92 @@ TEST(composing_biases_still_rejects_a_known_full_source_size_mismatch) {
                                   &skipped, &biases, &why), RAD_E_SHAPE);
 }
 
+TEST(validation_detects_a_small_discarded_rank_even_when_retained_energy_rounds_to_exact) {
+    const auto path = new_dir("genlora_rank") + "/two.safetensors";
+    const std::string module = "transformer.transformer_blocks.0.attn.to_out.0";
+    TW a{module + ".lora_A.weight", "F32", {2, kQ}, std::vector<float>(2 * kQ)};
+    TW b{module + ".lora_B.weight", "F32", {kD, 2}, std::vector<float>(2 * kD)};
+    a.v[0] = a.v[kQ + 1] = b.v[0] = 1;
+    b.v[3] = 0.001f;
+    write_st(path, {a, b});
+    auto file = std::make_shared<lora::AdapterFile>();
+    std::string err;
+    REQUIRE_EQ(file->open(path, &err), RAD_OK);
+    Program program;
+    std::map<std::string, Truth> truth;
+    REQUIRE_EQ(build_gen(0, 1, &program, &truth), RAD_OK);
+    std::vector<lora::Site> sites;
+    REQUIRE_EQ(lora::build_sites(program, {"*"}, 1, &sites, &err), RAD_OK);
+    lora::KeyMap keys(program, sites);
+    std::map<std::string, lora::Composite> matrices;
+    lora::ComposeReport report;
+    REQUIRE_EQ(lora::compose(keys, {{"two", file, 1.0}}, 1, &matrices, &report, &err), RAD_OK);
+    CHECK_EQ(report.exact, 1);
+    CHECK_EQ(report.over_rank, module);
+}
+
+
+TEST(strict_validation_rejects_an_unwired_resolved_reader_even_when_a_pool_was_packed) {
+    Program program;
+    program.weights.resize(3);
+    auto& weight = program.weights[1];
+    weight.name = weight.source = "dit.weight";
+    weight.decl.rank = 2;
+    weight.decl.shape[0] = weight.decl.shape[1] = 128;
+    program.weights[2] = weight;
+    program.weights[2].name = "dit.scale";
+    program.lora_roots.push_back({"transformer.", {""}});
+    RadNameMap map{};
+    map.declared = "dit.weight";
+    map.mode = RAD_MAP_COPY;
+    map.n_src = 1;
+    map.src[0] = "transformer.test.weight";
+    map.src_index[0] = -1;
+    program.name_map.push_back(map);
+    program.ops.resize(3);
+    for (size_t i = 1; i < program.ops.size(); ++i) {
+        program.ops[i].op = "gemm_nt";
+        program.ops[i].weights = {1,2};
+    }
+    program.ops[1].lora_site = 0;
+    program.lora_sites.resize(1);
+    program.lora_sites[0].gemm = 1;
+    program.lora_sites[0].pool = 0;
+    program.lora_pools.resize(1);
+    program.lora_pools[0].weight = "dit.weight";
+    lora::AdapterInfo packed;
+    lora::AdapterInfo::Module module;
+    module.name = "transformer.test";
+    module.pool = 0;
+    module.base = module.name;
+    packed.modules.push_back(module);
+    std::string why;
+    const auto missing = lora::generator_placement_issues(program, {"*"}, {1,2});
+    REQUIRE_EQ(missing.size(), (size_t)1);
+    CHECK_EQ(lora::check_generator_placement({packed}, {missing}, {}, &why), RAD_E_INVAL);
+    CHECK(why.find("resolved op 2") != std::string::npos);
+    // The unwired alternative is not resolved. Its wired fallback is sufficient.
+    const auto complete = lora::generator_placement_issues(program, {"*"}, {1});
+    CHECK(complete.empty());
+    CHECK_EQ(lora::check_generator_placement({packed}, {complete}, {}, &why), RAD_OK);
+    // A second TP rank with no local reader legitimately packs no slice.
+    auto absent = packed;
+    absent.modules[0].pool = -1;
+    Program no_reader;
+    const auto no_requirement = lora::generator_placement_issues(no_reader, {"*"}, {});
+    CHECK_EQ(lora::check_generator_placement({packed, absent}, {complete,no_requirement}, {}, &why), RAD_OK);
+    CHECK_EQ(lora::check_generator_placement({absent, absent}, {complete,no_requirement}, {}, &why), RAD_E_INVAL);
+    // Rank-specific row pieces must be packed on the rank that actually reads them.
+    auto piece0 = packed, piece1 = packed;
+    piece0.modules[0].name = piece0.modules[0].base = "transformer.test@0+2";
+    piece1.modules[0].name = piece1.modules[0].base = "transformer.test@2+2";
+    const std::vector<std::set<std::string>> pieces = {{"transformer.test@0+2"}, {"transformer.test@2+2"}};
+    CHECK_EQ(lora::check_generator_placement({piece0, absent}, {complete,no_requirement}, {}, &why, pieces), RAD_E_INVAL);
+    CHECK(why.find("required matrix slice") != std::string::npos);
+    CHECK_EQ(lora::check_generator_placement({piece0, piece1}, {complete,no_requirement}, {}, &why, pieces), RAD_OK);
+    // A row mixer has no GEMM pool: only an eligible all-rank replacement can satisfy it.
+    CHECK_EQ(lora::check_generator_placement({absent, absent}, {complete,no_requirement},
+                                            {"transformer.test"}, &why), RAD_OK);
+}
+
 RAD_TEST_MAIN()

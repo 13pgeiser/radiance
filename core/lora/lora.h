@@ -181,6 +181,19 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                  const std::map<std::string, AdModule>& mods, AdapterInfo* info,
                  std::vector<PackedSite>* packed, std::string* err, bool compact = false);
 
+/* Capture every resolved original reader once, at the end of declaration. A missing reader on
+ * a TP rank imposes no requirement; an existing reader without adapter wiring does. */
+std::map<std::string, std::string> generator_placement_issues(
+    const Program& prog, const TargetSet& targets, const std::set<uint32_t>& resolved);
+
+/* Require each requested matrix to reach all its resolved readers and at least one packed pool.
+ * Row mixers use replacement buffers instead of pools; `row_mixers` lists those eligible on all
+ * ranks after host-reader pruning. Legitimate rank-local omissions are allowed. */
+int check_generator_placement(const std::vector<AdapterInfo>& per_rank,
+    const std::vector<std::map<std::string, std::string>>& issues,
+    const std::set<std::string>& row_mixers, std::string* err,
+    const std::vector<std::set<std::string>>& required_slices = {});
+
 /* After load_adapter on every rank: refuse a module that no rank placed. With `prog`/`targets`
  * (any one rank's) the message says why it is not a site (base lacks it, scope, target list, op). */
 int check_placed(const std::vector<AdapterInfo>& per_rank, std::string* err,

@@ -167,6 +167,9 @@ public:
     void stop();
     bool stopping() const { return stopping_.load(std::memory_order_acquire); }
 
+    /* Forward a per-model HTTP request through the same dispatch path as the listener. */
+    HttpResponse forward(HttpRequest q);
+
     /* The model a request names, as read before any parsing (see the file header), or "". */
     static std::string requested_model(const HttpRequest& q);
     /* A read the dashboard polls. It reports on a model and is no reason to bring one back, so it
@@ -241,7 +244,6 @@ private:
      * the model itself: the lease then marks no adapter. */
     std::shared_ptr<void> lease_entry(Entry* e, const std::string& adapter = "");
     std::shared_ptr<void> lease_quiet(Entry* e);
-    HttpResponse forward(HttpRequest q);
     HttpResponse forward_waiting(HttpRequest q, const std::string& model);
     void         forward_socket(const HttpRequest& q, WsConn& c);
     HttpResponse models(const HttpRequest& q);

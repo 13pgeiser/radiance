@@ -319,11 +319,17 @@ public:
     struct LoraUse { std::string name; double weight = 1.0; };
     int gen_lora_acquire(const std::vector<LoraUse>& uses, int32_t* slot,
                          std::shared_ptr<void>* hold, std::string* note, std::string* err);
+    /* Strict CPU compatibility check through the same composition/packing path. It takes no
+     * adapter slot, uploads nothing and keeps existing holds intact. Unsupported components or
+     * a structural rank bound above capacity fail; an uncached acquire may wait for its CPU work. */
+    int gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err);
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
     std::vector<std::string> gen_lora_names() const;
 private:
     /* A generator keeps explicitly loaded files and snapshots discovered files on a cache miss. */
     int gen_lora_start();
+    int gen_lora_request(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
+                         std::string* note, std::string* err, bool validate_only);
     struct LoraReplacement {
         rad_buf buffer;
         std::vector<uint16_t> values;
