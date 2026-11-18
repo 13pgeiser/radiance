@@ -1,5 +1,5 @@
-/* exl3dense_device.hip.h -- the device helpers the token-embedding gathers (embed_exl3i.hip) share: the mul1 codebook's
- * fp16 constants, the fp16 and bf16 roundings, and the fp16 conversion. The gather's own decode and rotation are in
+/* exl3dense_device.hip.h -- the device helpers the token-embedding gathers (embed_exl3i.hip) share: the codebook's fp16
+ * constant K_INV (mad's grid step is 4 K_INV), the fp16 and bf16 roundings, and the fp16 conversion. The gather's own decode and rotation are in
  * embed_exl3i.hip; the rounding functions here are the host's (rad_f32_to_bf16, rad_f32_to_f16), written out.
  */
 #ifndef EXL3DENSE_DEVICE_HIP_H
@@ -12,9 +12,8 @@
 
 namespace exl3dense_kernel {
 
-/* exl3_decode.c's two fp16 constants, by their bits (codebook.cuh). */
+/* exl3i_decode.h's K_INV, by its bits (the constant the int8 grid's step, 4 K_INV, is built from). */
 constexpr unsigned short kMul1KInv  = 0x1EEEu;   /* ~1/147.7 */
-constexpr unsigned short kMul1KBias = 0xC931u;   /* ~-10.39 */
 
 __device__ __forceinline__ float half_to_float(unsigned short h) {
     return __half2float(__ushort_as_half(h));
