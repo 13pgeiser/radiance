@@ -30,6 +30,7 @@
 
 #include "ds41_walk_geom.h"
 #include "ds41_vision.h"
+#include <arch/rad_block_vit.h>
 
 #include <algorithm>
 #include <cmath>
@@ -454,6 +455,8 @@ struct Model {
     rad_weight ple_codes = 0, ple_scale = 0, ple_tab = 0;
     int64_t ple_group = 0;
     rad_op embed = 0, expand = 0, pre0 = 0, pre1 = 0, rope_a = 0, rope_b_step = 0, tok_map = 0;
+    /* The encoder rows overwrite the token lookup before its reduction (MediaRows). */
+    MediaRows mrows{};
     rad_op contract = 0, fnorm = 0, gather = 0, head_op = 0, embed_ar = 0;
     rad_op cn_fin = 0;   /* contract + fnorm fused (fused()), or 0 */
     rad_op pcn_fin = 0;  /* the last post_f + contract + fnorm fused, or 0 */
@@ -2112,6 +2115,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      { RAD_RANGE("M", 1, T), RAD_INT("n_embd", D), RAD_INT("n_vocab", g.n_vocab),
                        RAD_STR("dtype", "bf16"), RAD_INT("vocab_offset", g.vocab_off) },
                      { m.token }, {}, { m.xcol });
+    /* The encoder's rows overwrite the lookup before its reduction, so the all-reduce counts
+     * each image row once (rank 0 holds them, the others zeros). */
+    if (ctx->max_enc_patches > 0) RAD_ARCH_TRY(m.mrows.declare(b, T, D, m.xcol));
     if (g.world > 1)
         m.embed_ar = op(b, "all_reduce",
                         { RAD_INT("world_size", g.world), RAD_RANGE("numel", D, T * D),
@@ -2447,6 +2453,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const RadOperand wused = praw(wb->seqused, RAD_I32, S);
 
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
+    m.mrows.step(x, batch, m.xcol, T);
     if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
     for (int64_t i = 0; i < c.hc; ++i)
         RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
