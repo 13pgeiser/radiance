@@ -252,7 +252,7 @@ void test_exl3i() {
         { "blk.0.ffn_down.weight", 40, EXL3I_CB_MAD, 0, 5120, 17408 },            /* K2.5 */
         { "blk.0.ffn_gate_up.weight", 36, EXL3I_CB_MAD, 1, 34816, 5120 },        /* K2.25, stacked */
         { "blk.3.attn_qg.weight", 8, EXL3I_CB_MAD, 0, 12288, 5120 },            /* K0.5 */
-        { "blk.1.ssm_out.weight", 100, EXL3I_CB_MUL1, 0, 5120, 6144 },           /* K6.25, plain mul1 */
+        { "blk.1.ssm_out.weight", 100, EXL3I_CB_MAD, 0, 5120, 6144 },           /* K6.25, mad */
     };
     V3_WEIGHTS = v3; N_V3 = 4;
     RadModelMeta m = make_qwen35_meta(4);
@@ -303,7 +303,7 @@ void test_exl3i() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
-/* AQ (exl3i_abi.h version 3): every trunk weight exl3i a8g128 mad (layer 1's gate_up mul1, which AQ does not serve).
+/* AQ (exl3i_abi.h version 3): every trunk weight exl3i a8g128 mad (the one codebook).
  * Declared: one exl3i_actq a producer site (GDN norm -> qkv / z with h; attention norm -> qg / k / v; gate mul -> o; MLP
  * norm -> gate_up; silu_mul -> down), each consumer's aq_plane / aq_planes, the shared buffer once at the widest row.
  * A step of 16 rows issues as before; one of 1024 rows issues the sites in place of their producers and the consumers
@@ -338,8 +338,7 @@ void test_aq() {
     for (auto& e : all) add(e.first->fmt, e.second);
     for (size_t i = 0; i < all.size(); ++i) {
         const Sh& x = *all[i].first;
-        const bool mul1 = all[i].second == 1 && x.stacked;   /* layer 1's gate_up: codebook mul1 */
-        v3.push_back({ names[i].c_str(), 64, mul1 ? EXL3I_CB_MUL1 : EXL3I_CB_MAD, x.stacked, x.rows, x.cols });
+        v3.push_back({ names[i].c_str(), 64, EXL3I_CB_MAD, x.stacked, x.rows, x.cols });
         keys.push_back(keys_s[i].c_str());
         vals.push_back("a8g128");
     }
@@ -361,7 +360,8 @@ void test_aq() {
         for (const auto& p : op.p) if (p.key == k) return p.sval;
         return std::string();
     };
-    /* the sites: 3 GDN layers x (norm, silu_mul) + layers 0 and 2's gate_up norm, layer 3: norm, mul, gate_up norm, silu */
+    /* the sites (every trunk weight mad, so every layer's gate_up is served by AQ): 4 layers' gate_up norms, 3 GDN and 1
+     * attention norms, layer 3's gate mul, 4 silu_mul (down) */
     int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0;
     for (const auto& op : b.ops) {
         if (op.op != EXL3I_OP_ACTQ) continue;
@@ -375,7 +375,7 @@ void test_aq() {
         else assert(0);
         for (size_t i = (size_t)pl; i < 4; ++i) assert(op.w[i] == op.w[0]);   /* s0 stands in for the absent planes */
     }
-    assert(n_rms == 3 + 1 + 2 + 1 && n_silu == 4 && n_mul == 1 && n_site == 12);
+    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_site == 13);
     /* the consumers' planes */
     int n_aq = 0, n_plain = 0;
     for (const auto& op : b.ops) {
@@ -389,10 +389,10 @@ void test_aq() {
         else if (w.find("attn_v.") != std::string::npos) assert(p0 == 2 && np == 3);
         else if (w.find("ssm_qkv") != std::string::npos) assert(p0 == 0 && np == 2);
         else if (w.find("ssm_z") != std::string::npos) assert(p0 == 1 && np == 2);
-        else if (w.find("gate_up") != std::string::npos) assert(p0 == 0 && np == 2 && w.find("blk.1.") == std::string::npos);
+        else if (w.find("gate_up") != std::string::npos) assert(p0 == 0 && np == 2);
         else assert(p0 == 0 && np == 1);   /* down, o */
     }
-    assert(n_aq == 3 * 2 + 4 + 3 + 4 && n_plain == 3 + 1);   /* ssm_out x 3 and layer 1's gate_up */
+    assert(n_aq == 3 * 2 + 4 + 4 + 4 && n_plain == 3);   /* ssm_out x 3 stay plain */
     int n_aqbuf = 0;
     for (const auto& bf : b.bufs)
         if (bf.name == "aq") {
@@ -439,13 +439,13 @@ void test_aq() {
         RadCtx c{};
         run(1024, c);
         int wa = 0;
-        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 12);
-        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 17);
+        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 13);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 18);
         assert(count(c, "silu_mul", nullptr) == 0 && count(c, "mul", nullptr) == 0);
         const int n_norm = count(c, "rmsnorm", nullptr);
         RadCtx c16{};
         run(16, c16);
-        assert(n_norm == count(c16, "rmsnorm", nullptr) - 7);   /* layer 1's gate_up norm stays */
+        assert(n_norm == count(c16, "rmsnorm", nullptr) - 8);   /* the 8 norm sites are AQ's producers */
         const auto lint = lint_step(b, { &c });
         assert(report_lint(lint) == 0);
         printf("  -> OK (1024 rows: 12 exl3i_actq in place of 7 norms, 4 silu_mul, 1 mul; 17 of 21 exl3i_dense on aq; lint "
@@ -1081,12 +1081,12 @@ void test_media_and_dflash2() {
     }
     printf("  -> OK (an exl3i head without a copy -> exl3i_rerank over output.weight's own planes, 32 candidates, issued "
            "once in the query pass; a copy -> logit_rerank; off / undeclared / no kernel -> no rescoring)\n");
-    /* an exl3i trellis token table (K2.5 mul1i8) and the drafter -> the query pass embeds its block through
+    /* an exl3i trellis token table (K2.5 mad) and the drafter -> the query pass embeds its block through
      * embed_exl3i over the trunk's own record / suh / svh (M up to the query rows, 4 x 8), writing df_x, no embed_lookup
      * anywhere and no all-reduce; issued once in the query pass, lint clean */
     {
         RadEncoding te{};
-        assert(exl3i_encoding_make_r16(40, EXL3I_CB_MUL1I8, 0, 248320, 5120, &te) == RAD_OK);
+        assert(exl3i_encoding_make_r16(40, EXL3I_CB_MAD, 0, 248320, 5120, &te) == RAD_OK);
         RadBuilder b4;
         b4.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx },
                     { "token_embd.", te }, { "", enc4 } };
@@ -1107,7 +1107,7 @@ void test_media_and_dflash2() {
                 if (p.key == "n_vocab") nv = p.ival;
                 if (p.key == "codebook") cbn = p.sval;
             }
-            assert(mm == 40 && nv == 248320 && cbn == "mul1i8" && em[i]->w.size() == 3);
+            assert(mm == 40 && nv == 248320 && cbn == "mad" && em[i]->w.size() == 3);
         }
         for (int i = 0; i < 3; ++i) assert(em[0]->w[i] == em[1]->w[i]);   /* one table, the trunk's */
         const RecOp* dq = mmax[0] == 32 ? em[0] : em[1];
@@ -1130,7 +1130,7 @@ void test_media_and_dflash2() {
 
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
-     * them (their trunk consumers were mul1i8), so they run with QWEN35_EXL3_AQ_XB=0. test_aq's mad-consumer block turns it on. */
+     * them (before the trunk was all mad), so they run with QWEN35_EXL3_AQ_XB=0. test_aq's mad-consumer block turns it on. */
     setenv("QWEN35_EXL3_AQ_XB", "0", 1);
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
