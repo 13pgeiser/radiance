@@ -22,7 +22,7 @@ namespace qwen35_exl3 {
 #endif
 
 constexpr const char* kExl3DenseOp = EXL3_DENSE_OP_NAME;
-/* EXL3-V3's weights (include/exl3i_encoding.h: any rate in 1/8 steps, mul1 / mad) go to their own op, served by the
+/* EXL3-V3's weights (include/exl3i_encoding.h: any rate in 1/8 steps, mad) go to their own op, served by the
  * exl3i kernel library (include/exl3i_abi.h); a container may mix them with exl3 weights, weight by weight. */
 constexpr const char* kExl3iDenseOp = "exl3i_dense";
 
@@ -114,7 +114,12 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
         if (v3) {
             int m = 0, cb = 0;
             int64_t er = 0, ec = 0;
-            if (exl3i_encoding_read(&enc, &m, &cb, &stacked, &er, &ec) != RAD_OK) return RAD_E_FORMAT;
+            if (exl3i_encoding_read(&enc, &m, &cb, &stacked, &er, &ec) != RAD_OK) {
+                if (const char* ret = exl3i_retired_codebook(&enc))
+                    std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight in the retired codebook %s (exl3i serves "
+                                         "mad only): refused at load\n", name, ret);
+                return RAD_E_FORMAT;
+            }
             if (er != rows || ec != cols) {   /* this rank's share: a split of the record is not written yet */
                 std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld]: "
                                      "exl3i weights serve whole (tensor parallelism 1)\n", name, (long long)er,
