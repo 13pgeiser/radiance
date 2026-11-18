@@ -1,6 +1,6 @@
 /* exl3quant_test.cpp -- the `exl3i` quantiser (EXL3-V3's imports) through its plugin ABI, the way rad-convert drives
  * it: dlopen the built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built
- * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mul1i8
+ * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mad
  * codebook, the mad and hash stamp forms, and the rows=r16 head. */
 #include "rad_quant.h"
 #include "exl3_encoding.h"
@@ -106,10 +106,19 @@ RadQuantWeight weight(const char* name, int64_t rows, int64_t cols) {
     return w;
 }
 
-/* ------------------------------------------------------------------ exl3i (any rate, mul1 / mul1i8) */
+/* ------------------------------------------------------------------ exl3i (any rate, mul1 / mad) */
 
 const RadQuantizerInfo* QI = nullptr;
-std::string DIRI;   /* an ourq-style level: fractional trellises, stamp.json codebook i8 */
+std::string DIRI;   /* an ourq-style level: fractional trellises, stamp.json codebook mad */
+
+/* the level's stamp.json, its last run's codebook set (a mul1 level, for the stamp check) */
+void stamp_codebook(const std::string& dir, const char* cb) {
+    const std::string save = DIR;
+    DIR = dir;
+    put_str("stamp.json", std::string("[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mul1\"}}, "
+                                    "{\"stamp\": \"y\", \"args\": {\"codebook\": \"") + cb + "\"}}]");
+    DIR = save;
+}
 
 /* A projection at rate m / 16: pseudo-random record words (any bit ring is a valid trellis) */
 std::vector<char> proj_i(const std::string& base, int k, int n, int m, const std::string& marker, uint32_t seed) {
@@ -134,7 +143,7 @@ void build_fixture_i() {
     std::string save = DIR; DIR = DIRI;
     if (std::system(("mkdir -p '" + DIRI + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 2 } }");
-    put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mul1\"}}, {\"stamp\": \"y\", \"args\": {\"codebook\": \"i8\"}}]");
+    put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mul1\"}}, {\"stamp\": \"y\", \"args\": {\"codebook\": \"mad\"}}]");
     TR_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 40, "mul1", 1);     /* K2.5 */
     TR_GATE = proj_i("model.language_model.layers.0.mlp.gate_proj", 128, 256, 36, "mul1", 2);     /* K2.25 */
     TR_UP   = proj_i("model.language_model.layers.0.mlp.up_proj",   128, 256, 36, "mul1", 3);
@@ -196,7 +205,7 @@ std::vector<float> what_from_source(const std::vector<char>& tr, int k, int n, i
 void test_exl3i() {
     build_fixture_i();
     Opts o = base(DIRI);
-    o.s("codebook", "mul1i8");
+    o.s("codebook", "mad");
     RadEncoding e;
     int m = 0, cb = 0, stk = 0;
     int64_t r = 0, c = 0;
@@ -204,9 +213,9 @@ void test_exl3i() {
 
     /* encodings */
     check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i: down encodes");
-    check(exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 40 && cb == EXL3I_CB_MUL1I8 && !stk &&
-          r == 128 && c == 256, "exl3i: down is K2.5 mul1i8 [128, 256]");
-    check(!std::strcmp(e.transform, "mul1i8/h128/k2.5"), "exl3i: transform spelling");
+    check(exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 40 && cb == EXL3I_CB_MAD && !stk &&
+          r == 128 && c == 256, "exl3i: down is K2.5 mad [128, 256]");
+    check(!std::strcmp(e.transform, "mad/h128/k2.5"), "exl3i: transform spelling");
     check(rad_enc_valid(&e) == 1, "exl3i: the encoding is valid for the core");
     std::snprintf(ts, sizeof ts, "%lld", (long long)e.plane[EXL3I_PLANE_RECORD].extent[1]);
     check(e.plane[EXL3I_PLANE_RECORD].extent[0] == 8 && e.plane[EXL3I_PLANE_RECORD].extent[1] == 16 * 20,
@@ -215,7 +224,7 @@ void test_exl3i() {
           exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 36 && stk == 1, "exl3i: gate_up stacked K2.25");
     check(enc_i("blk.0.attn_qg.weight", 128, 128, o, &e) == RAD_OK &&
           exl3i_encoding_read(&e, &m, nullptr, nullptr, nullptr, nullptr) == RAD_OK && m == 2 &&
-          !std::strcmp(e.transform, "mul1i8/h128/k0.125"), "exl3i: sub-1 K0.125");
+          !std::strcmp(e.transform, "mad/h128/k0.125"), "exl3i: sub-1 K0.125");
     check(enc_i("blk.0.attn_k.weight", 128, 128, o, &e) == RAD_OK &&
           exl3i_encoding_read(&e, &m, nullptr, nullptr, nullptr, nullptr) == RAD_OK && m == 128, "exl3i: integer K8");
 
@@ -227,17 +236,26 @@ void test_exl3i() {
     check(enc_i("blk.0.ffn_down.weight", 128, 256, nocb, &e) == RAD_E_INVAL, "exl3i: codebook= is required");
     Opts plain = base(DIRI);
     plain.s("codebook", "mad");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i: codebook against stamp.json (mad on an i8 level)");
+    stamp_codebook(DIRI, "mul1");   /* a level that names mul1 refuses mad */
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i: codebook=mad against a stamp that names mul1 is E_DTYPE");
+    stamp_codebook(DIRI, "mad");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_OK, "exl3i: codebook=mad against the mad stamp");
     Opts r25 = base(DIRI), r225 = base(DIRI), rbad = base(DIRI);
-    r25.s("codebook", "mul1i8").s("rate", "2.5");
-    r225.s("codebook", "mul1i8").s("rate", "2.25");
-    rbad.s("codebook", "mul1i8").s("rate", "2.50");
+    r25.s("codebook", "mad").s("rate", "2.5");
+    r225.s("codebook", "mad").s("rate", "2.25");
+    rbad.s("codebook", "mad").s("rate", "2.50");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, r25, &e) == RAD_OK, "exl3i: rate=2.5 on the K2.5 tensor");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, r225, &e) == RAD_E_DTYPE, "exl3i: rate=2.25 on K2.5 is E_DTYPE");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, rbad, &e) == RAD_E_INVAL, "exl3i: rate=2.50 (not canonical) is E_INVAL");
     Opts xc = base(DIRI);
     xc.s("codebook", "mcg");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, xc, &e) == RAD_E_INVAL, "exl3i: codebook=mcg is E_INVAL");
+    /* the retired codebooks (mul1, mul1i8): refused, E_INVAL (the option names no codebook) */
+    Opts rm = base(DIRI), rm8 = base(DIRI);
+    rm.s("codebook", "mul1");
+    rm8.s("codebook", "mul1i8");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, rm, &e) == RAD_E_INVAL, "exl3i: codebook=mul1 (retired) is E_INVAL");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, rm8, &e) == RAD_E_INVAL, "exl3i: codebook=mul1i8 (retired) is E_INVAL");
     check(enc_i("blk.0.ffn_down.weight", 100, 256, o, &e) == RAD_E_SHAPE, "exl3i: rows not in 128s");
 
     /* the import: down, record rows in k order, scales copied; the decode against the source's tiles */
@@ -248,9 +266,9 @@ void test_exl3i() {
         bool zero = true;
         for (char b : pl[EXL3I_PLANE_CODES]) zero = zero && !b;
         check(zero, "exl3i: the codes plane is zero");
-        const auto ref = what_from_source(TR_DOWN, 256, 128, 40, EXL3I_CB_MUL1I8);
+        const auto ref = what_from_source(TR_DOWN, 256, 128, 40, EXL3I_CB_MAD);
         Exl3iView v{};
-        v.rows = 128; v.cols = 256; v.m = 40; v.cb = EXL3I_CB_MUL1I8;
+        v.rows = 128; v.cols = 256; v.m = 40; v.cb = EXL3I_CB_MAD;
         v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
         std::vector<float> got((size_t)128 * 256);
         check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 && got == ref,
@@ -277,10 +295,10 @@ void test_exl3i() {
         check(enc_i("blk.0.ffn_gate_up.weight", 512, 128, o, &e) == RAD_OK, "exl3i: gate_up encodes (2)");
         std::vector<std::vector<char>> pl;
         check(quant_i(e, "blk.0.ffn_gate_up.weight", 512, 128, o, &pl) == RAD_OK, "exl3i: gate_up imports");
-        const auto g = what_from_source(TR_GATE, 128, 256, 36, EXL3I_CB_MUL1I8);
-        const auto u = what_from_source(TR_UP, 128, 256, 36, EXL3I_CB_MUL1I8);
+        const auto g = what_from_source(TR_GATE, 128, 256, 36, EXL3I_CB_MAD);
+        const auto u = what_from_source(TR_UP, 128, 256, 36, EXL3I_CB_MAD);
         Exl3iView v{};
-        v.rows = 512; v.cols = 128; v.m = 36; v.cb = EXL3I_CB_MUL1I8;
+        v.rows = 512; v.cols = 128; v.m = 36; v.cb = EXL3I_CB_MAD;
         v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
         std::vector<float> got((size_t)512 * 128);
         check(exl3i_decode_what_rows(&v, 0, 512, got.data()) == 0, "exl3i: gate_up W_hat decodes");
@@ -291,16 +309,16 @@ void test_exl3i() {
     /* the GDN's fused a | b : ssm_ab imports the quantizer's in_proj_ab key, one trellis */
     {
         check(enc_i("blk.1.ssm_ab.weight", 128, 256, o, &e) == RAD_OK &&
-              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && cb == EXL3I_CB_MUL1I8 && !stk &&
-              r == 128 && c == 256, "exl3i: ssm_ab is K4 mul1i8 [128, 256] from in_proj_ab");
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && cb == EXL3I_CB_MAD && !stk &&
+              r == 128 && c == 256, "exl3i: ssm_ab is K4 mad [128, 256] from in_proj_ab");
         std::vector<std::vector<char>> pl;
         check(quant_i(e, "blk.1.ssm_ab.weight", 128, 256, o, &pl) == RAD_OK, "exl3i: ssm_ab imports");
         Exl3iView v{};
-        v.rows = 128; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MUL1I8;
+        v.rows = 128; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
         v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
         std::vector<float> got((size_t)128 * 256);
         check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 &&
-              got == what_from_source(TR_AB, 256, 128, 64, EXL3I_CB_MUL1I8), "exl3i: ssm_ab W_hat = the source's tiles");
+              got == what_from_source(TR_AB, 256, 128, 64, EXL3I_CB_MAD), "exl3i: ssm_ab W_hat = the source's tiles");
         check(enc_i("blk.0.ssm_ab.weight", 128, 256, o, &e) != RAD_OK, "exl3i: a layer without in_proj_ab is refused");
     }
 }
@@ -362,12 +380,9 @@ void test_exl3i_mad() {
                     : rc == RAD_E_DTYPE, msg);
         Opts o8 = base(DIRM[i]);
         o8.s("codebook", "mul1i8");
-        std::snprintf(msg, sizeof msg, "exl3i mad: stamp form %d refuses codebook=mul1i8", i);
-        check(enc_i("blk.0.ffn_down.weight", 128, 256, o8, &e) == RAD_E_DTYPE, msg);
+        std::snprintf(msg, sizeof msg, "exl3i mad: stamp form %d refuses the retired codebook=mul1i8 (E_INVAL)", i);
+        check(enc_i("blk.0.ffn_down.weight", 128, 256, o8, &e) == RAD_E_INVAL, msg);
     }
-    Opts oi8 = base(DIRI);   /* an i8 level refuses mad */
-    oi8.s("codebook", "mad");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, oi8, &e) == RAD_E_DTYPE, "exl3i mad: codebook=mad on an i8 level");
     /* the import: W_hat = the source's tiles read in mad, every value on the int8 grid; decode hook = the oracle */
     Opts o = base(DIRM[0]);
     o.s("codebook", "mad");
@@ -424,7 +439,7 @@ void build_level_head(std::string* dir, const std::vector<int64_t>& perm, bool n
     std::string save = DIR; DIR = *dir;
     if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
-    put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"i8\", \"head_perm\": \"" + *dir + "/R16.npy\"}}]");
+    put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"mad\", \"head_perm\": \"" + *dir + "/R16.npy\"}}]");
     if (npy) put_npy_i64(*dir + "/R16.npy", perm);
     TRH = proj_i("lm_head", 128, 256, 64, "mul1", 21);
     std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
@@ -445,15 +460,15 @@ void test_exl3i_r16() {
     build_level_head(&DIRR_BAD, ident, true);
     build_level_head(&DIRR, r16, true);   /* last: TRH is this level's trellis */
     Opts o = base(DIRR), nat = base(DIRR), bad = base(DIRR_BAD), plain = base(DIRI), junk = base(DIRR);
-    o.s("codebook", "mul1i8").s("rows", "r16");
-    nat.s("codebook", "mul1i8");
-    bad.s("codebook", "mul1i8").s("rows", "r16");
-    plain.s("codebook", "mul1i8").s("rows", "r16");
-    junk.s("codebook", "mul1i8").s("rows", "r8");
+    o.s("codebook", "mad").s("rows", "r16");
+    nat.s("codebook", "mad");
+    bad.s("codebook", "mad").s("rows", "r16");
+    plain.s("codebook", "mad").s("rows", "r16");
+    junk.s("codebook", "mad").s("rows", "r8");
     RadEncoding e;
     int r = -1, m = 0;
     check(enc_i("output.weight", N, K, o, &e) == RAD_OK && exl3i_encoding_read_r16(&e, &m, 0, 0, 0, 0, &r) == RAD_OK && r == 1 &&
-          m == 64 && !std::strcmp(e.transform, "mul1i8/h128/k4/r16"), "exl3i r16: the head encodes as mul1i8/h128/k4/r16");
+          m == 64 && !std::strcmp(e.transform, "mad/h128/k4/r16"), "exl3i r16: the head encodes as mad/h128/k4/r16");
     check(enc_i("output.weight", N, K, nat, &e) == RAD_E_DTYPE, "exl3i r16: a head_perm level without rows=r16 is refused");
     check(enc_i("output.weight", N, K, bad, &e) == RAD_E_DTYPE, "exl3i r16: a head_perm file that is not R16 is refused");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i r16: rows=r16 without a head_perm is refused");
@@ -463,7 +478,7 @@ void test_exl3i_r16() {
     std::vector<std::vector<char>> pl;
     check(quant_i(e, "output.weight", N, K, o, &pl) == RAD_OK, "exl3i r16: imports");
     Exl3iView v{};
-    v.rows = N; v.cols = K; v.m = 64; v.cb = EXL3I_CB_MUL1I8;
+    v.rows = N; v.cols = K; v.m = 64; v.cb = EXL3I_CB_MAD;
     v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
     v.suh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SUH].data());
     v.svh = reinterpret_cast<const uint16_t*>(pl[EXL3I_PLANE_SVH].data());
