@@ -1,5 +1,5 @@
-/* exl3_quant.cpp -- the `exl3i` quantiser: IMPORTS EXL3-V3 trellises (any rate m / 16 in 1/8 steps, codebook mad
- * mad) from one exllamav3-layout level directory (src=DIR) into the exl3i encoding (exl3import/include/exl3i_encoding.h)
+/* exl3_quant.cpp -- the `exl3i` quantiser: IMPORTS EXL3-V3 trellises (any rate m / 16 in 1/8 steps, codebook mad)
+ * from one exllamav3-layout level directory (src=DIR) into the exl3i encoding (exl3import/include/exl3i_encoding.h)
  * for the qwen35_exl3 architecture of this tree. Nothing is quantised here: the trellis is the level's (our quantizer
  * writes it).
  *
@@ -27,8 +27,7 @@
  */
 #include "rad_quant.h"
 #include "rad_abi_layout.h"
-#include "exl3_encoding.h"
-#include "exl3_layout.h"
+#include "exl3_decode.h"
 #include "exl3_src.h"
 #include "exl3i_encoding.h"
 
@@ -170,13 +169,15 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype, std::vect
  * IMPORTS a trellis written by our quantizer (rad-exl3-mix quantize/ourq.py: exllamav3's layout, one level a directory,
  * fractional K included) or by exllamav3 into the exl3i encoding (include/exl3i_encoding.h). Nothing is quantised.
  * The rate comes from the trellis' last dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree;
- * rate= checks it when given). The codebook cannot be read off the trellis -- the int8-rounded one and the int4 grid
- * leave the same mul1 marker -- so codebook= is required (mad: the one codebook since 11-17; mul1 and mul1i8 are refused),
- * and checked against the level's stamp.json (ourq's settings:
+ * rate= checks it when given). The codebook cannot be read off the trellis -- levels of any codebook leave the same
+ * trellis -- so codebook= is required (mad: the one codebook) and checked against the level's stamp.json (ourq's
+ * settings:
  * mad = mad (rxq / ourq --codebook mad; the a / b the stamp
  * records, args.mad or args.mad_a / mad_b, must be exl3i's), hash = mad (the stage-3 levels: ourq / rxq
  * --codebook hash, the default A and B with no output map; ourq's args.hash tag, when there, must say so); any
- * other (mul1, i8 = mul1i8, i8c, ...) has no exl3i codebook here and is refused) when the directory has one. Same weight names as `exl3`, plus
+ * other value has no exl3i codebook here and is refused) when the directory has one. A level's `<name>.mul1` file
+ * (the exllamav3 layout's marker, written by the exporter) is not read: codebook= and the stamp are authoritative. Same weight
+ * names as listed above, plus
  * token_embd.weight (the source's model.language_model.embed_tokens trellis, e.g. ourq's head path run on the token
  * table with an identity input Hessian and its keys renamed): served by exl3i's embed_exl3i, which decodes the
  * token's 128-row block from the stored record (no load-time expansion). */
@@ -194,7 +195,7 @@ const RadQuantOption kOptionsI[] = {
      "the level directory the planes are imported from: ourq.py's output (or any exllamav3 layout): config.json, "
      "model.safetensors.index.json and safetensors shards"},
     {"codebook", RAD_P_STR, nullptr,
-     "mad (required: the trellis does not say which; checked against src/stamp.json when present; mul1 and mul1i8 are retired)"},
+     "mad (required: the trellis does not say which; checked against src/stamp.json when present)"},
     {"rate", RAD_P_STR, nullptr, "K as text (2.25, 0.5, 4): every imported trellis must be at this rate"},
     {"rows", RAD_P_STR, nullptr,
      "natural (default) | r16: the rows were quantized in R16 order (ourq --head-perm R16.npy, the head; checked against "
@@ -207,7 +208,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         if (!std::strcmp(k, "src") && o[i].kind == RAD_P_STR && o[i].sval) out->src = o[i].sval;
         else if (!std::strcmp(k, "codebook") && o[i].kind == RAD_P_STR && o[i].sval) {
             out->cb = exl3i_codebook_from_name(o[i].sval);
-            if (out->cb < 0) { *why = std::string("codebook=") + o[i].sval + " is not mad (the one codebook: mul1 and mul1i8 are retired)"; return false; }
+            if (out->cb < 0) { *why = std::string("codebook=") + o[i].sval + " is not mad (the one codebook)"; return false; }
         } else if (!std::strcmp(k, "rate") && o[i].kind == RAD_P_STR && o[i].sval) {
             out->m = exl3i_rate_parse(o[i].sval);
             if (out->m < 0) { *why = std::string("rate=") + o[i].sval + " is not a rate (1/8 steps, 0.125 .. 8)"; return false; }
@@ -237,8 +238,9 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
     }
     const exl3::Json* args = j.arr.back().get("args");
     const exl3::Json* c = args ? args->get("codebook") : nullptr;
-    const std::string have = c && c->kind == exl3::Json::Str ? c->str : "mul1";   /* ourq's default */
-    const int hc = have == "mad" || have == "hash" ? EXL3I_CB_MAD : -1;   /* mul1, i8 (mul1i8) and the rest: no codebook here */
+    const std::string have = c && c->kind == exl3::Json::Str ? c->str : std::string();
+    if (have.empty()) { *why = dir + "/stamp.json: the last run records no codebook (the level's codebook is not readable)"; return false; }
+    const int hc = have == "mad" || have == "hash" ? EXL3I_CB_MAD : -1;   /* anything else: no codebook here */
     if (hc == EXL3I_CB_MAD && args) {
         /* the code's constants where the level records them -- rxq: args.mad {a, b} as hex text; ourq --codebook mad:
          * args.mad_a / mad_b; ourq --codebook hash: args.hash "A-B[-map]" -- must be exl3i's (no output map) */
@@ -333,7 +335,7 @@ bool perm_agrees(const std::string& dir, int r16, int64_t rows, std::string* why
     return true;
 }
 
-/* m of one projection's trellis (I16 [k/16, n/16, m]) and its marker (the source's mul1 marker, which every ourq trellis carries). */
+/* m of one projection's trellis (I16 [k/16, n/16, m]). */
 int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, exl3::Tensor* t, std::string* why) {
     const int f = s->find(base + ".trellis", t, why);
     if (f < 0) return RAD_E_IO;
@@ -352,14 +354,6 @@ int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, ex
                std::to_string(m) + "]: tiles of a [" + std::to_string(t->shape[0] * 16) + ", " + std::to_string(t->shape[1] * 16) +
                "] weight; this part is k=" + std::to_string(k) + " in, n=" + std::to_string(n) + " out";
         return RAD_E_SHAPE;
-    }
-    exl3::Tensor mt;
-    uint32_t v = 0;
-    const int mf = s->find(base + ".mul1", &mt, why);
-    if (mf < 0) return RAD_E_IO;
-    if (mf == 0 || mt.dtype != "I32" || mt.bytes() != 4 || !s->read(mt, &v, why) || v != EXL3_MUL1_MARKER) {
-        *why = base + " has no mul1 marker (exl3i reads the trellis of an ourq level: the marker's codebook is the recipe's, mad)";
-        return RAD_E_DTYPE;
     }
     return (int)m;
 }

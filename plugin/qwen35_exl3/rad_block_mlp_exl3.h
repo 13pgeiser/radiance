@@ -57,7 +57,7 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
 
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_norm.weight", l), src.norm));
     /* The stacked entry is sized by map_concat (spec §2.4: the checkpoint's gate and up
-     * concatenated along dim 0); its data is the exl3 import's stacked gate|up. */
+     * concatenated along dim 0); its data is the exl3i import's stacked gate|up. */
     RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ffn_gate_up.weight", l), { src.gate, src.up }, 0));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_down.weight", l), src.down));
 

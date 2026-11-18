@@ -11,9 +11,9 @@
 
 /* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
- * a/b as plain bf16 [48, 5120] and everything else as the fakes do. */
-/* A mixed container (test_exl3i): these weights answer exl3i encodings, every other the fakes' exl3 one. The GDN's fused
- * a | b (ssm_ab) is absent unless listed (a container of plain a / b, as every container before the ssm_ab form). */
+ * V3_WEIGHTS' exact names as exl3i, a/b as plain bf16 [48, 5120] (a container of plain a / b, as every container
+ * before the ssm_ab form) and everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless
+ * listed. */
 struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
@@ -76,16 +76,53 @@ RadBuildCtx make_ctx(int rank = 0, int world = 2, int64_t max_tok = 128, int64_t
     return c;
 }
 
+/* Every projection weight of the model as an exl3i trellis (K4 = m 64, mad): the per-rank extents follow the
+ * architecture's own declarations -- the attention / GDN heads split over the world, the MLP's rows and the head do
+ * not; the GDN's 16 key / 48 value heads of 128 dims and the attention interval 4 are the meta's absent-key
+ * defaults. V3_WEIGHTS points at the result for the wrapper; the names outlive the table. */
+static std::vector<std::string> V3_ALL_NAMES;
+static std::vector<V3Weight> V3_ALL;
+static void reg_all_exl3i(const RadModelMeta& m, int world, bool with_head = true) {
+    V3_ALL.clear(); V3_ALL_NAMES.clear();
+    V3_ALL_NAMES.reserve((size_t)m.n_layers * 7 + 2);
+    const int64_t ne = m.n_embd, nf = m.n_ff;
+    const int64_t qd = (m.n_head / world) * m.head_dim, kvd = (m.n_head_kv / world) * m.head_dim;
+    const int64_t kh = (16 / world) * 128, vh = (48 / world) * 128;   /* the GDN's k / v dims per rank */
+    auto add = [&](const char* fmt, int l, int64_t rows, int64_t cols, int stacked) {
+        char nm[96];
+        std::snprintf(nm, sizeof nm, fmt, l);
+        V3_ALL_NAMES.push_back(nm);
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, stacked, rows, cols });
+    };
+    for (int l = 0; l < (int)m.n_layers; ++l) {
+        if (rad::arch::is_full_attention(l, 4)) {
+            add("blk.%d.attn_qg.weight", l, 2 * qd, ne, 0);
+            add("blk.%d.attn_k.weight", l, kvd, ne, 0);
+            add("blk.%d.attn_v.weight", l, kvd, ne, 0);
+            add("blk.%d.attn_output.weight", l, ne, qd, 0);
+        } else {
+            add("blk.%d.ssm_qkv.weight", l, 2 * kh + vh, ne, 0);
+            add("blk.%d.ssm_z.weight", l, vh, ne, 0);
+            add("blk.%d.ssm_out.weight", l, ne, vh, 0);
+        }
+        add("blk.%d.ffn_gate_up.weight", l, 2 * nf, ne, 1);
+        add("blk.%d.ffn_down.weight", l, ne, nf, 0);
+    }
+    if (with_head) {
+        V3_ALL_NAMES.push_back("output.weight");
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 0, m.n_vocab, ne });
+    }
+    V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+}
+
 void test_64_layers_declare_and_blocks() {
     printf("[TEST] Checking full 64-layer declaration with derived Radiance blocks and EXL3 op...\n");
     RadBuilder b{};
     RadModelMeta m = make_qwen35_meta(64);
     RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
 
-    /* Register synthetic EXL3 encoding for weights */
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
-    b.encs.push_back({"", enc4});
+    /* Every projection weight an exl3i trellis (per-rank extents) */
+    reg_all_exl3i(m, 2);
 
     int res = qwen35_exl3::declare(&b, &m, &ctx);
     assert(res == RAD_OK);
@@ -93,7 +130,7 @@ void test_64_layers_declare_and_blocks() {
     /* Verify Radiance blocks declared their intrinsic ops:
      * - GDN: gdn_conv_prep, gdn_kkt_solve, gdn_chunk_scan, gdn_gated_rmsnorm, gdn_conv_update, gdn_recurrent_update
      * - AttnGated: attn_paged, kv_store, sigmoid, mul, rmsnorm
-     * - Projections: exl3_dense
+     * - Projections: exl3i_dense
      */
     int exl3_op_count = 0;
     int gdn_prep_count = 0;
@@ -103,7 +140,7 @@ void test_64_layers_declare_and_blocks() {
     int sigmoid_count = 0;
 
     for (const auto& op : b.ops) {
-        if (op.op == qwen35_exl3::kExl3DenseOp) {
+        if (op.op == qwen35_exl3::kExl3iDenseOp) {
             exl3_op_count++;
             long long N = 0, K = 0;
             for (const auto& p : op.p) {
@@ -134,17 +171,17 @@ void test_64_layers_declare_and_blocks() {
     assert(sigmoid_count == 16);
 
     /*
-     * Projections declared via exl3_dense:
+     * Projections declared via exl3i_dense:
      * - 16 Attn layers * 4 linears (qg, k, v, o) = 64
      * - 48 GDN layers * 3 linears (in, z, out) = 144
      * - 64 MLP layers * 2 linears (gate_up stacked, down) = 128
      * - 1 LM Head linear = 1
-     * Total = 64 + 144 + 128 + 1 = 337 exl3_dense ops (the model's 337 linears).
+     * Total = 64 + 144 + 128 + 1 = 337 exl3i_dense ops (the model's 337 linears).
      */
-    if (exl3_op_count != 337) fprintf(stderr, "exl3_dense ops: %d\n", exl3_op_count);
+    if (exl3_op_count != 337) fprintf(stderr, "exl3i_dense ops: %d\n", exl3_op_count);
     assert(exl3_op_count == 337);
     printf("  -> OK (Verified 48 GDN blocks with conv/recurrence, 16 AttnGated blocks with RoPE/sigmoid, 337 %s ops)\n",
-           qwen35_exl3::kExl3DenseOp);
+           qwen35_exl3::kExl3iDenseOp);
 }
 
 void test_step_execution_and_ordering() {
@@ -153,9 +190,7 @@ void test_step_execution_and_ordering() {
     RadModelMeta m = make_qwen35_meta(4);
     RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
 
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
-    b.encs.push_back({"", enc4});
+    reg_all_exl3i(m, 2);
 
     int res = qwen35_exl3::declare(&b, &m, &ctx);
     assert(res == RAD_OK);
@@ -176,7 +211,7 @@ void test_step_execution_and_ordering() {
     qwen35_exl3::step(&c, &batch);
     assert(c.issues.size() > 0);
 
-    /* Verify op issues: GDN chunk scan & recurrent update, attn_paged, and exl3_dense */
+    /* Verify op issues: GDN chunk scan & recurrent update, attn_paged, and exl3i_dense */
     bool saw_gdn = false;
     bool saw_attn = false;
     bool saw_exl3 = false;
@@ -186,12 +221,12 @@ void test_step_execution_and_ordering() {
         if (!op_desc) continue;
         if (op_desc->op == "gdn_chunk_scan" || op_desc->op == "gdn_conv_prep") saw_gdn = true;
         if (op_desc->op == "attn_paged") saw_attn = true;
-        if (op_desc->op == qwen35_exl3::kExl3DenseOp) saw_exl3 = true;
+        if (op_desc->op == qwen35_exl3::kExl3iDenseOp) saw_exl3 = true;
     }
     assert(saw_gdn);
     assert(saw_attn);
     assert(saw_exl3);
-    printf("  -> OK (Verified execution of block ops and %s projections in step)\n", qwen35_exl3::kExl3DenseOp);
+    printf("  -> OK (Verified execution of block ops and %s projections in step)\n", qwen35_exl3::kExl3iDenseOp);
 }
 
 } /* namespace */
@@ -205,31 +240,28 @@ void test_act_modes() {
     const char* vals[] = { "a8g128", "a8t", "a8t" };
     m.n_kv = 3; m.kv_key = keys; m.kv_val = vals;
     RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    reg_all_exl3i(m, 1);
     {
         RadBuilder b{};
-        b.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
         int n = 0, n_a8g = 0, n_a8t = 0, n_f16 = 0;
         for (const auto& op : b.ops) {
-            if (op.op != qwen35_exl3::kExl3DenseOp) continue;
+            if (op.op != qwen35_exl3::kExl3iDenseOp) continue;
             ++n;
             std::string act;
             for (const auto& p : op.p) if (p.key == "act") act = p.sval;
-            const std::string w = b.weights[op.w[0] - 1].name;   /* the codes plane: "<weight>.codes" */
-            if (w == "blk.3.ffn_down.weight.codes") { assert(act == "a8g128"); ++n_a8g; }
-            else if (w == "blk.0.ssm_qkv.weight.codes" || w == "blk.0.ssm_z.weight.codes") { assert(act == "a8t"); ++n_a8t; }
+            const std::string w = b.weights[op.w[0] - 1].name;   /* the record plane: "<weight>.record" */
+            if (w == "blk.3.ffn_down.weight.record") { assert(act == "a8g128"); ++n_a8g; }
+            else if (w == "blk.0.ssm_qkv.weight.record" || w == "blk.0.ssm_z.weight.record") { assert(act == "a8t"); ++n_a8t; }
             else { assert(act == "f16"); ++n_f16; }
         }
         assert(n_a8g == 1 && n_a8t == 2 && n_f16 == n - 3);
-        printf("  -> OK (%d exl3_dense ops: 1 a8g128, 2 a8t, %d f16)\n", n, n_f16);
+        printf("  -> OK (%d exl3i_dense ops: 1 a8g128, 2 a8t, %d f16)\n", n, n_f16);
     }
     {
         const char* mixed[] = { "a8g128", "a8t", "a8g256" };   /* ssm qkv a8t, ssm z a8g256: one group, three modes */
         m.kv_val = mixed;
         RadBuilder b{};
-        b.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);
         printf("  -> OK (a shared-input group with two modes refused)\n");
     }
@@ -237,35 +269,34 @@ void test_act_modes() {
         const char* bad[] = { "a8g100", "a8t", "a8t" };
         m.kv_val = bad;
         RadBuilder b{};
-        b.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);
         printf("  -> OK (a8g100 refused)\n");
     }
 }
 
-/* EXL3-V3 weights beside exl3 ones: an exl3i weight declares its record plane (u32 [rows/16, (cols/16) m/2], a stacked
- * weight's row parts in 16-row groups) and an exl3i_dense op with rate / codebook / act and no dtype; every other weight
- * stays on exl3_dense; a tensor-parallel split of an exl3i weight is refused. */
+/* The trunk (and the head) as exl3i weights: each declares its record plane (u32 [rows/16, (cols/16) m/2], a stacked
+ * weight's row parts in 16-row groups) and an exl3i_dense op with rate / codebook / act and no dtype; a
+ * tensor-parallel split of an exl3i weight is refused. */
 void test_exl3i() {
-    printf("[TEST] Checking exl3i (EXL3-V3) weights beside exl3 ones...\n");
+    printf("[TEST] Checking exl3i (EXL3-V3) weights: the rates in 1/8 steps, their record planes, the TP refusal...\n");
+    /* four rates beside the K4 default, on an otherwise all-K4 trunk */
     static const V3Weight v3[] = {
         { "blk.0.ffn_down.weight", 40, EXL3I_CB_MAD, 0, 5120, 17408 },            /* K2.5 */
         { "blk.0.ffn_gate_up.weight", 36, EXL3I_CB_MAD, 1, 34816, 5120 },        /* K2.25, stacked */
         { "blk.3.attn_qg.weight", 8, EXL3I_CB_MAD, 0, 12288, 5120 },            /* K0.5 */
-        { "blk.1.ssm_out.weight", 100, EXL3I_CB_MAD, 0, 5120, 6144 },           /* K6.25, mad */
+        { "blk.1.ssm_out.weight", 100, EXL3I_CB_MAD, 0, 5120, 6144 },           /* K6.25 */
     };
-    V3_WEIGHTS = v3; N_V3 = 4;
     RadModelMeta m = make_qwen35_meta(4);
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    reg_all_exl3i(m, 1);
+    for (int i = 0; i < 4; ++i)
+        for (auto& w : V3_ALL)
+            if (std::strcmp(w.name, v3[i].name) == 0) { w.m = v3[i].m; w.cb = v3[i].cb; }
     {
         RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
         RadBuilder b{};
-        b.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
-        int n3 = 0, ni = 0, seen = 0;
+        int ni = 0, seen = 0;
         for (const auto& op : b.ops) {
-            if (op.op == qwen35_exl3::kExl3DenseOp) { ++n3; continue; }
             if (op.op != qwen35_exl3::kExl3iDenseOp) continue;
             ++ni;
             std::string rate, cb, act;
@@ -290,14 +321,13 @@ void test_exl3i() {
                 assert(op.w.size() == (size_t)(v3[i].stacked ? 4 : 3));
             }
         }
-        assert(ni == 4 && seen == 4);
-        printf("  -> OK (4 exl3i_dense ops with rate / codebook and their record planes, %d exl3_dense ops)\n", n3);
+        assert(ni == 22 && seen == 4);   /* the 21 trunk weights + the head, all exl3i; the four rates kept */
+        printf("  -> OK (22 exl3i_dense ops: the four rates 0.5 / 2.25 / 2.5 / 6.25 beside K4, every record plane)\n");
     }
     {
         RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
         RadBuilder b{};
-        b.encs.push_back({"", enc4});
-        assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);
+        assert(qwen35_exl3::declare(&b, &m, &ctx) != RAD_OK);   /* the encodings hold the whole weight's extents */
         printf("  -> OK (TP2 over exl3i weights refused)\n");
     }
     V3_WEIGHTS = nullptr; N_V3 = 0;
@@ -345,11 +375,8 @@ void test_aq() {
     V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
     RadModelMeta m = make_qwen35_meta(4);
     m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
     RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
     RadBuilder b{};
-    b.encs.push_back({"", enc4});
     assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
 
     auto pint = [](const RecOp& op, const char* k, long long dflt) {
@@ -392,7 +419,7 @@ void test_aq() {
         else if (w.find("gate_up") != std::string::npos) assert(p0 == 0 && np == 2);
         else assert(p0 == 0 && np == 1);   /* down, o */
     }
-    assert(n_aq == 3 * 2 + 4 + 4 + 4 && n_plain == 3);   /* ssm_out x 3 stay plain */
+    assert(n_aq == 3 * 2 + 4 + 4 + 4 && n_plain == 4);   /* ssm_out x 3 and the head stay plain */
     int n_aqbuf = 0;
     for (const auto& bf : b.bufs)
         if (bf.name == "aq") {
@@ -429,18 +456,18 @@ void test_aq() {
         run(16, c);
         int wa = 0;
         assert(count(c, EXL3I_OP_ACTQ, nullptr) == 0);
-        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 0);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 22 && wa == 0);   /* the 21 trunk weights + the head */
         assert(count(c, "silu_mul", nullptr) == 4);
         const auto lint = lint_step(b, { &c });
         assert(report_lint(lint) == 0);
-        printf("  -> OK (16 rows: no exl3i_actq, 21 exl3i_dense without aq, lint clean)\n");
+        printf("  -> OK (16 rows: no exl3i_actq, 22 exl3i_dense without aq, lint clean)\n");
     }
     {
         RadCtx c{};
         run(1024, c);
         int wa = 0;
         assert(count(c, EXL3I_OP_ACTQ, nullptr) == 13);
-        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 18);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 22 && wa == 18);   /* + the head, off aq */
         assert(count(c, "silu_mul", nullptr) == 0 && count(c, "mul", nullptr) == 0);
         const int n_norm = count(c, "rmsnorm", nullptr);
         RadCtx c16{};
@@ -448,13 +475,12 @@ void test_aq() {
         assert(n_norm == count(c16, "rmsnorm", nullptr) - 8);   /* the 8 norm sites are AQ's producers */
         const auto lint = lint_step(b, { &c });
         assert(report_lint(lint) == 0);
-        printf("  -> OK (1024 rows: 12 exl3i_actq in place of 7 norms, 4 silu_mul, 1 mul; 17 of 21 exl3i_dense on aq; lint "
+        printf("  -> OK (1024 rows: 12 exl3i_actq in place of 7 norms, 4 silu_mul, 1 mul; 18 of 22 exl3i_dense on aq; lint "
                "clean)\n");
     }
     {
         setenv("QWEN35_EXL3_AQ", "0", 1);
         RadBuilder b0{};
-        b0.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b0, &m, &ctx) == RAD_OK);
         unsetenv("QWEN35_EXL3_AQ");
         for (const auto& op : b0.ops) assert(op.op != EXL3I_OP_ACTQ && pint(op, "aq_planes", 0) == 0);
@@ -463,7 +489,6 @@ void test_aq() {
     }
     {
         RadBuilder b1{};
-        b1.encs.push_back({"", enc4});
         b1.undeclared.insert(EXL3I_OP_ACTQ);   /* an exl3i from before version 3 */
         assert(qwen35_exl3::declare(&b1, &m, &ctx) == RAD_OK);
         for (const auto& op : b1.ops) assert(op.op != EXL3I_OP_ACTQ && pint(op, "aq_planes", 0) == 0);
@@ -482,7 +507,6 @@ void test_aq() {
     {   /* with the step's fusions (test_fuse): the add inside each AQ site but the first (actq's res), inside add_rmsnorm
          * where the norm is a plain one (the final norm, every norm at 16 rows) */
         RadBuilder b4{};
-        b4.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b4, &m, &ctx) == RAD_OK);
         auto n4 = [&](const RadCtx& c, const char* opn) {
             int n = 0;
@@ -515,7 +539,6 @@ void test_aq() {
         std::vector<V3Weight> v3m(v3);
         V3_WEIGHTS = v3m.data();
         RadBuilder b5{};
-        b5.encs.push_back({"", enc4});
         unsetenv("QWEN35_EXL3_AQ_XB");   /* the decode band's xb sites on (main turns them off for the other tests) */
         assert(qwen35_exl3::declare(&b5, &m, &ctx) == RAD_OK);
         setenv("QWEN35_EXL3_AQ_XB", "0", 1);
@@ -570,10 +593,8 @@ void test_aq() {
 void test_fuse() {
     printf("[TEST] Checking the step's fusions (addnorm, gdn conv + recurrent, qk prologue)...\n");
     RadModelMeta m = make_qwen35_meta(4);
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    reg_all_exl3i(m, 1);
     auto build = [&](RadBuilder& b) {
-        b.encs.push_back({"", enc4});
         RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
         ctx.max_seqs = 4;
         ctx.max_spec = 8;   /* a verify's rows sampled */
@@ -715,11 +736,8 @@ void test_ab() {
     V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
     RadModelMeta m = make_qwen35_meta(4);
     m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
     RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
     RadBuilder b{};
-    b.encs.push_back({"", enc4});
     assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
 
     auto pint = [](const RecOp& op, const char* k, long long dflt) {
@@ -837,17 +855,14 @@ void test_ab() {
     {
         vals[2 * 0 + 0] = "f16";   /* layer 0's ssm_qkv f16 against z / ab a8g128 */
         RadBuilder b1{};
-        b1.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b1, &m, &ctx) == RAD_E_FORMAT);
         vals[0] = "a8g128";
         for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 256;
         RadBuilder b2{};
-        b2.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b2, &m, &ctx) == RAD_E_SHAPE);
         for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 128;
         RadBuildCtx ctx2 = make_ctx(0, 2, 4096, 262144);
         RadBuilder b3{};
-        b3.encs.push_back({"", enc4});
         assert(qwen35_exl3::declare(&b3, &m, &ctx2) == RAD_E_UNSUPPORTED);
         printf("  -> OK (refused: an act mode other than qkv / z's, a 256-row ssm_ab, TP2)\n");
     }
@@ -856,7 +871,7 @@ void test_ab() {
 
 /* Media and DFlash2: an 8-layer trunk with the Qwen3.8 vision tower cut to two blocks and a DFlash2
  * drafter merged under `draft.` (two layers reading trunk layers 1, 3, 5; block 8; selector rank 64 over 8), its
- * linears MXFP4, the trunk exl3. Declared: the encoder "vision" and the scatter, the taps into dflash_src (one `cast`),
+ * linears MXFP4, the trunk exl3i. Declared: the encoder "vision" and the scatter, the taps into dflash_src (one `cast`),
  * the block drafter at depth 7, and the probe's fixed depth 7. Every pass an engine step runs -- decode, prefill, a
  * mixed step, a verify followed by the drafter's context and query passes, an encoder pass -- runs without a step
  * failure and lints clean. Without --max-spec no drafter or taps; without media no tower. */
@@ -876,7 +891,7 @@ static std::unique_ptr<EncKit> enc_pass(int32_t mod, int64_t n, int64_t patch_di
 }
 
 void test_media_and_dflash2() {
-    printf("[TEST] Checking the vision tower and the DFlash2 drafter (stock blocks over the exl3 trunk)...\n");
+    printf("[TEST] Checking the vision tower and the DFlash2 drafter (stock blocks over the exl3i trunk)...\n");
     MetaKV mk(make_qwen35_meta(8));
     mk.set("rope_parameters.mrope_section", "11 11 10").set("rope_parameters.mrope_interleaved", "1")
       .set("vision_config.depth", "2").set("vision_config.hidden_size", "1152").set("vision_config.num_heads", "16")
@@ -892,12 +907,11 @@ void test_media_and_dflash2() {
       .set("draft.dflash_config.block_size", "8").set("draft.dflash_config.mask_token_id", "248070")
       .set("draft.dflash_config.selector_rank", "64").set("draft.dflash_config.selector_top_k", "8")
       .set("draft.dflash_config.conv_kernel_size", "2").set("draft.dflash_config.conv_group_size", "16");
-    RadEncoding enc4{};
-    exl3_encoding_make(4, EXL3_CB_MUL1, 0, &enc4);
+    reg_all_exl3i(*mk.meta(), 1, false);   /* the 8-layer trunk exl3i (per-rank extents at world 1); the head stays plain */
     const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
     auto build = [&](RadBuilder& b, int max_spec, int64_t patches) {
         b.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) },
-                   { "dflash.", mx }, { "", enc4 } };
+                   { "dflash.", mx } };
         RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
         ctx.max_seqs = 4;
         ctx.max_spec = max_spec;
@@ -968,7 +982,7 @@ void test_media_and_dflash2() {
     }
     {   /* media asked for, but the container packed text-only (vision_config kept, no v.* weights): text only */
         RadBuilder b1;
-        b1.encs = { { "blk.", enc4 }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        b1.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
         ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
         assert(qwen35_exl3::declare(&b1, mk.meta(), &ctx) == RAD_OK);
@@ -1003,7 +1017,7 @@ void test_media_and_dflash2() {
     for (const RadEncoding& re : { rad_enc_affine(RAD_I8, RAD_F16, 1, 128), rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) }) {
         RadBuilder b2;
         b2.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.rerank_head", re },
-                    { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx }, { "", enc4 } };
+                    { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
         ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
         assert(qwen35_exl3::declare(&b2, mk.meta(), &ctx) == RAD_OK);
@@ -1034,9 +1048,9 @@ void test_media_and_dflash2() {
         enum { PLAIN, OFF, UNDECLARED, NOKERNEL, COPY };
         for (int mode : { PLAIN, OFF, UNDECLARED, NOKERNEL, COPY }) {
             RadBuilder b3;
-            /* the fakes match by substring, first entry first: attn_output keeps the trunk's encoding */
+            /* the trunk stays exl3i (the wrapper's table); the head answers the R16 encoding he */
             b3.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx },
-                        { "attn_output", enc4 }, { "output.", he }, { "", enc4 } };
+                        { "output.", he } };
             if (mode == COPY) b3.encs.insert(b3.encs.begin(), { "dflash.rerank_head", rad_enc_affine(RAD_I8, RAD_F16, 1, 128) });
             if (mode == UNDECLARED) b3.undeclared.insert(EXL3I_OP_RERANK);
             if (mode == NOKERNEL) b3.refuse.insert(EXL3I_OP_RERANK);
@@ -1091,7 +1105,7 @@ void test_media_and_dflash2() {
         assert(exl3i_encoding_make_r16(40, EXL3I_CB_MAD, 0, 248320, 5120, &te) == RAD_OK);
         RadBuilder b4;
         b4.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx },
-                    { "token_embd.", te }, { "", enc4 } };
+                    { "token_embd.", te } };
         RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
         ctx.max_seqs = 4; ctx.max_spec = 7; ctx.max_enc_patches = 1024;
         assert(qwen35_exl3::declare(&b4, mk.meta(), &ctx) == RAD_OK);

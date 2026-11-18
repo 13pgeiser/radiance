@@ -3,9 +3,8 @@
  * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mad
  * codebook, the mad and hash stamp forms, and the rows=r16 head. */
 #include "rad_quant.h"
-#include "exl3_encoding.h"
+#include "exl3_decode.h"
 #include "exl3i_encoding.h"
-#include "exl3_layout.h"
 
 #include <cmath>
 #include <cstdint>
@@ -106,22 +105,22 @@ RadQuantWeight weight(const char* name, int64_t rows, int64_t cols) {
     return w;
 }
 
-/* ------------------------------------------------------------------ exl3i (any rate, mul1 / mad) */
+/* ------------------------------------------------------------------ exl3i (any rate, mad) */
 
 const RadQuantizerInfo* QI = nullptr;
 std::string DIRI;   /* an ourq-style level: fractional trellises, stamp.json codebook mad */
 
-/* the level's stamp.json, its last run's codebook set (a mul1 level, for the stamp check) */
+/* the level's stamp.json, its last run's codebook set (a level named for another codebook, for the stamp check) */
 void stamp_codebook(const std::string& dir, const char* cb) {
     const std::string save = DIR;
     DIR = dir;
-    put_str("stamp.json", std::string("[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mul1\"}}, "
+    put_str("stamp.json", std::string("[{\"stamp\": \"x\", \"args\": {\"codebook\": \"other\"}}, "
                                     "{\"stamp\": \"y\", \"args\": {\"codebook\": \"") + cb + "\"}}]");
     DIR = save;
 }
 
 /* A projection at rate m / 16: pseudo-random record words (any bit ring is a valid trellis) */
-std::vector<char> proj_i(const std::string& base, int k, int n, int m, const std::string& marker, uint32_t seed) {
+std::vector<char> proj_i(const std::string& base, int k, int n, int m, uint32_t seed) {
     std::vector<char> tr((size_t)(k / 16) * (n / 16) * m * 2);
     uint32_t x = seed;
     for (size_t i = 0; i + 4 <= tr.size(); i += 4) { x = x * 1664525u + 1013904223u; std::memcpy(tr.data() + i, &x, 4); }
@@ -131,7 +130,6 @@ std::vector<char> proj_i(const std::string& base, int k, int n, int m, const std
     for (int i = 0; i < n; ++i) svh[i] = (int16_t)(0x3C00 - (i % 32));
     st_num(base + ".suh", "F16", {k}, suh);
     st_num(base + ".svh", "F16", {n}, svh);
-    if (!marker.empty()) st_num(base + "." + marker, "I32", {}, std::vector<int32_t>{(int32_t)(marker == "mul1" ? 0x83DCD12Du : 0xCBAC1FEDu)});
     return tr;
 }
 
@@ -143,17 +141,17 @@ void build_fixture_i() {
     std::string save = DIR; DIR = DIRI;
     if (std::system(("mkdir -p '" + DIRI + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 2 } }");
-    put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mul1\"}}, {\"stamp\": \"y\", \"args\": {\"codebook\": \"mad\"}}]");
-    TR_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 40, "mul1", 1);     /* K2.5 */
-    TR_GATE = proj_i("model.language_model.layers.0.mlp.gate_proj", 128, 256, 36, "mul1", 2);     /* K2.25 */
-    TR_UP   = proj_i("model.language_model.layers.0.mlp.up_proj",   128, 256, 36, "mul1", 3);
-    proj_i("model.language_model.layers.0.self_attn.q_proj", 128, 128, 2,   "mul1", 4);           /* K0.125 */
-    proj_i("model.language_model.layers.0.self_attn.k_proj", 128, 128, 128, "mul1", 5);           /* K8 */
-    proj_i("model.language_model.layers.0.self_attn.v_proj", 128, 128, 37,  "mul1", 6);           /* odd: no rate */
-    proj_i("model.language_model.layers.0.linear_attn.in_proj_z", 128, 128, 40, "", 7);           /* 3inst */
-    proj_i("model.language_model.layers.1.mlp.gate_proj", 128, 256, 36, "mul1", 8);               /* parts disagree */
-    proj_i("model.language_model.layers.1.mlp.up_proj",   128, 256, 40, "mul1", 9);
-    TR_AB = proj_i("model.language_model.layers.1.linear_attn.in_proj_ab", 256, 128, 64, "mul1", 10);   /* a | b, K4 */
+    put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"other\"}}, {\"stamp\": \"y\", \"args\": {\"codebook\": \"mad\"}}]");
+    TR_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 40, 1);     /* K2.5 */
+    TR_GATE = proj_i("model.language_model.layers.0.mlp.gate_proj", 128, 256, 36, 2);     /* K2.25 */
+    TR_UP   = proj_i("model.language_model.layers.0.mlp.up_proj",   128, 256, 36, 3);
+    proj_i("model.language_model.layers.0.self_attn.q_proj", 128, 128, 2, 4);           /* K0.125 */
+    proj_i("model.language_model.layers.0.self_attn.k_proj", 128, 128, 128, 5);           /* K8 */
+    proj_i("model.language_model.layers.0.self_attn.v_proj", 128, 128, 37, 6);           /* odd: no rate */
+    proj_i("model.language_model.layers.0.linear_attn.in_proj_z", 128, 128, 40, 7);               /* no marker file */
+    proj_i("model.language_model.layers.1.mlp.gate_proj", 128, 256, 36, 8);               /* parts disagree */
+    proj_i("model.language_model.layers.1.mlp.up_proj",   128, 256, 40, 9);
+    TR_AB = proj_i("model.language_model.layers.1.linear_attn.in_proj_ab", 256, 128, 64, 10);   /* a | b, K4 */
     std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
     for (auto& t : st_all) h += "," + t.header;
     h += "}";
@@ -230,14 +228,14 @@ void test_exl3i() {
 
     /* refusals */
     check(enc_i("blk.0.attn_v.weight", 128, 128, o, &e) == RAD_E_FORMAT, "exl3i: an odd 16 K (37) is E_FORMAT");
-    check(enc_i("blk.0.ssm_z.weight", 128, 128, o, &e) == RAD_E_DTYPE, "exl3i: no mul1 marker (3inst) is E_DTYPE");
+    check(enc_i("blk.0.ssm_z.weight", 128, 128, o, &e) == RAD_OK, "exl3i: a trellis without the old marker file encodes (the marker is not read)");
     check(enc_i("blk.1.ffn_gate_up.weight", 512, 128, o, &e) == RAD_E_DTYPE, "exl3i: stacked parts at two rates");
     Opts nocb = base(DIRI);
     check(enc_i("blk.0.ffn_down.weight", 128, 256, nocb, &e) == RAD_E_INVAL, "exl3i: codebook= is required");
     Opts plain = base(DIRI);
     plain.s("codebook", "mad");
-    stamp_codebook(DIRI, "mul1");   /* a level that names mul1 refuses mad */
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i: codebook=mad against a stamp that names mul1 is E_DTYPE");
+    stamp_codebook(DIRI, "other");   /* a level that named another codebook refuses mad */
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_E_DTYPE, "exl3i: codebook=mad against a stamp that names another codebook is E_DTYPE");
     stamp_codebook(DIRI, "mad");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, plain, &e) == RAD_OK, "exl3i: codebook=mad against the mad stamp");
     Opts r25 = base(DIRI), r225 = base(DIRI), rbad = base(DIRI);
@@ -248,14 +246,8 @@ void test_exl3i() {
     check(enc_i("blk.0.ffn_down.weight", 128, 256, r225, &e) == RAD_E_DTYPE, "exl3i: rate=2.25 on K2.5 is E_DTYPE");
     check(enc_i("blk.0.ffn_down.weight", 128, 256, rbad, &e) == RAD_E_INVAL, "exl3i: rate=2.50 (not canonical) is E_INVAL");
     Opts xc = base(DIRI);
-    xc.s("codebook", "mcg");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, xc, &e) == RAD_E_INVAL, "exl3i: codebook=mcg is E_INVAL");
-    /* the retired codebooks (mul1, mul1i8): refused, E_INVAL (the option names no codebook) */
-    Opts rm = base(DIRI), rm8 = base(DIRI);
-    rm.s("codebook", "mul1");
-    rm8.s("codebook", "mul1i8");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, rm, &e) == RAD_E_INVAL, "exl3i: codebook=mul1 (retired) is E_INVAL");
-    check(enc_i("blk.0.ffn_down.weight", 128, 256, rm8, &e) == RAD_E_INVAL, "exl3i: codebook=mul1i8 (retired) is E_INVAL");
+    xc.s("codebook", "other");
+    check(enc_i("blk.0.ffn_down.weight", 128, 256, xc, &e) == RAD_E_INVAL, "exl3i: a codebook other than mad is E_INVAL (the option names no codebook)");
     check(enc_i("blk.0.ffn_down.weight", 100, 256, o, &e) == RAD_E_SHAPE, "exl3i: rows not in 128s");
 
     /* the import: down, record rows in k order, scales copied; the decode against the source's tiles */
@@ -286,7 +278,8 @@ void test_exl3i() {
         check(QI->decode(&e, &w, cp.data(), 0, 128, full.data()) == RAD_OK, "exl3i: the decode hook decodes");
         check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i: decode hook = the oracle");
         RadEncoding ex;
-        exl3_encoding_make(3, EXL3_CB_MUL1, 0, &ex);
+        rad_enc_clear(&ex);
+        rad_enc_copy_str(ex.scheme, "exl3");
         check(QI->decode(&ex, &w, cp.data(), 0, 128, full.data()) == RAD_E_UNSUPPORTED,
               "exl3i: the decode hook declines an exl3 encoding");
     }
@@ -335,11 +328,11 @@ void build_level_i4(std::string* dir, const char* stamp, bool full) {
     if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
     put_str("stamp.json", stamp);
-    TR4_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 32, "mul1", 11);    /* K2 */
+    TR4_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 32, 11);    /* K2 */
     if (full) {
-        TR4_GATE = proj_i("model.language_model.layers.0.mlp.gate_proj", 128, 256, 48, "mul1", 12);  /* K3 */
-        TR4_UP   = proj_i("model.language_model.layers.0.mlp.up_proj",   128, 256, 48, "mul1", 13);
-        TR4_O    = proj_i("model.language_model.layers.0.self_attn.o_proj", 128, 128, 8, "mul1", 14);  /* K0.5 */
+        TR4_GATE = proj_i("model.language_model.layers.0.mlp.gate_proj", 128, 256, 48, 12);  /* K3 */
+        TR4_UP   = proj_i("model.language_model.layers.0.mlp.up_proj",   128, 256, 48, 13);
+        TR4_O    = proj_i("model.language_model.layers.0.self_attn.o_proj", 128, 128, 8, 14);  /* K0.5 */
     }
     std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
     for (auto& t : st_all) h += "," + t.header;
@@ -379,8 +372,8 @@ void test_exl3i_mad() {
                           cb == EXL3I_CB_MAD && m == 32 && !std::strcmp(e.transform, "mad/h128/k2")
                     : rc == RAD_E_DTYPE, msg);
         Opts o8 = base(DIRM[i]);
-        o8.s("codebook", "mul1i8");
-        std::snprintf(msg, sizeof msg, "exl3i mad: stamp form %d refuses the retired codebook=mul1i8 (E_INVAL)", i);
+        o8.s("codebook", "other");
+        std::snprintf(msg, sizeof msg, "exl3i mad: stamp form %d refuses a codebook other than mad (E_INVAL)", i);
         check(enc_i("blk.0.ffn_down.weight", 128, 256, o8, &e) == RAD_E_INVAL, msg);
     }
     /* the import: W_hat = the source's tiles read in mad, every value on the int8 grid; decode hook = the oracle */
@@ -441,7 +434,7 @@ void build_level_head(std::string* dir, const std::vector<int64_t>& perm, bool n
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
     put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"mad\", \"head_perm\": \"" + *dir + "/R16.npy\"}}]");
     if (npy) put_npy_i64(*dir + "/R16.npy", perm);
-    TRH = proj_i("lm_head", 128, 256, 64, "mul1", 21);
+    TRH = proj_i("lm_head", 128, 256, 64, 21);
     std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
     for (auto& t : st_all) h += "," + t.header;
     h += "}";

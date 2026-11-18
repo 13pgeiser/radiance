@@ -1,6 +1,7 @@
 /* exl3i.h -- what exl3i's host files share. The exl3i kernel library serves `exl3i_dense` (include/exl3i_abi.h):
  * EXL3-V3's weights at any rate in 1/8 steps, mad, on gfx1201 (the dense GEMM kernel with the decode a rate
- * policy, exl3i_nt.hip.h). Containers of the older `exl3` format (the exl3_dense op) never reach it. */
+ * policy, exl3i_nt.hip.h). Containers of the older `exl3` format have no importer in this tree, so they never reach
+ * it. */
 #ifndef EXL3I_H
 #define EXL3I_H
 
@@ -9,8 +10,8 @@
 #if EXL3I_IFACE_VERSION != 5
 #error "exl3i is written against EXL3I_IFACE_VERSION 5 (include/exl3i_abi.h: aq, exl3i_actq, codebook mad, actq's res)"
 #endif
-#if EXL3I_DECODE_API_VERSION != 3 || EXL3I_ENCODING_VERSION != 4
-#error "exl3i is written against EXL3I_DECODE_API_VERSION 3 and EXL3I_ENCODING_VERSION 4"
+#if EXL3I_DECODE_API_VERSION != 4 || EXL3I_ENCODING_VERSION != 4
+#error "exl3i is written against EXL3I_DECODE_API_VERSION 4 and EXL3I_ENCODING_VERSION 4"
 #endif
 
 #ifdef __cplusplus
