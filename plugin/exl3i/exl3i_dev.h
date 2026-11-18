@@ -28,9 +28,8 @@ typedef struct Exl3iGemm {
     int32_t     xq_plane;
 } Exl3iGemm;
 
-/* One launch per codebook translation unit (compiled in parallel). RAD_OK or a negative RAD_E_*; never allocates or
+/* The dense launch (mad, the one codebook; exl3i_nt_cb3.hip). RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. npw: column tiles a wave (1, 2, 4). */
-int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* stream);
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* stream);
 
 /* The byte-sum GEMV (exl3i_mad.hip.h; mad, act a8g128, 1 .. 8 rows): the rows quantised into g.xr, per matrix (2 for a

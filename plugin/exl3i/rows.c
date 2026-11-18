@@ -3,12 +3,11 @@
  *
  * Two rows of exl3i_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
  * exl3i_actq (version 3: the producer-side A8 quantiser, AQ):
- *   exl3i_gemm_nt     act f16, codebook mul1 / mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
+ *   exl3i_gemm_nt     act f16, codebook mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mad: the A8 path (exl3i_a8.h) at launches
  *                     of 512 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
  *                     (exl3i_mad.hip.h, the rows quantised as the A8 path quantises them)
- * Refused at selection, by constraint: a codebook other than mul1 / mad, an act no row lists (an A8 mode on
- * mul1 among them: no row computes it), K or N not a multiple of
+ * Refused at selection, by constraint: a codebook other than mad, an act no row lists, K or N not a multiple of
  * 128; by the shape hook and at launch: a rate
  * exl3i_rate_parse refuses (1/8 steps, 0.125 .. 8); by the scratch hook (declare) and at launch: an A8 group that does
  * not divide K; at declare, by the layout hook: an encoding whose rate, codebook or shape is not the op's; at launch
@@ -60,7 +59,7 @@ static int64_t nt_scratch(const RadArgs* a) { return exl3i_nt_scratch(a); }
 
 static const RadConstraint c_nt[] = {
     RAD_CGE("M", 1),
-    RAD_CIN("codebook", "mul1 mad"),
+    RAD_CIN("codebook", "mad"),
     RAD_CIN("act", "f16"),      /* the f16 WMMA row; the int8 / int4 activation modes are other rows' */
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
@@ -124,9 +123,9 @@ static const RadKernelInfo k_rows[] = {
         .computes = "EXL3-V3 dense linear: the dense GEMM's arithmetic (a x suh / suh.1 rotated, trellis decode in "
                     "registers, f16 WMMA, output rotation, x svh, bf16 / f16 / f32 y; T2 two-pass prefill) with the "
                     "decode at any rate m / 16 (integer K Plan<BITS>, fractional and sub-1 the plan table) in "
-                    "mul1 or IQR's computed code mad (on the int8 grid)",
+                    "IQR's computed code mad (on the int8 grid)",
         .shape = "any M; K % 128, N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 steps",
-        .dtypes = "exl3i (rate=, codebook= mul1 | mad); a f16 or bf16; y bf16, f16 or f32",
+        .dtypes = "exl3i (rate=, codebook= mad); a f16 or bf16; y bf16, f16 or f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_nt, .n_constraints = N_NT,
         .launch = nt_launch, .scratch = nt_scratch,
@@ -231,7 +230,7 @@ static const RadKernelInfo k_rows[] = {
 
 static const RadPluginInfo k_info = {
     RAD_PLUGIN_KERNEL, "exl3i", "0.3.0",
-    "EXL3-V3's dense linear (exl3i_dense) on gfx1201: any rate in 1/8 steps, mul1 / mad, f16 WMMA, A8 "
+    "EXL3-V3's dense linear (exl3i_dense) on gfx1201: any rate in 1/8 steps, mad, f16 WMMA, A8 "
     "two-pass prefill on mad (build "
     EXL3I_BUILD_ID ")",
     EXL3I_BUILD_TARGET,

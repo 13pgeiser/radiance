@@ -6,7 +6,7 @@
  *      rad-exl3-mix's v3/infer/ref/exl3i_ref.c (values, ring order, tile permutation; when built with EXL3I_XREF_C);
  *      the device's closed forms (exl3i_rate.hip.h) emulated: int8 index and fp16 bits, every state
  *   B  the int8 plane: the reference (exl3i_ref_i8plane) against radiance's own fragment map (libr4d/r4d_fp8_frag.h
- *      frag_src, when built with it) and the oracle's W_hat, every rate; wdec8 emulated lane by lane (decode_frag's
+ *      frag_src, when built with it) and the oracle's W_hat, every rate; wdec8 emulated lane by lane (the fragment's
  *      element map, the lane ^ 16 exchange, the 32-byte store), byte for byte
  *   C  the f16 plane (T2's wdec): the reference against the oracle's W_hat and T2's wdec emulated lane by lane
  *   D  the activation side: rotate128's transcription against the oracle's exl3_had128; the quantiser's invariants
@@ -16,7 +16,7 @@
  *      disjoint, sizes, the threshold, the scratch hook's answer (params only, as the engine calls it)
  *   G  dispatch through rows.c's rows and nt.c's launch: f16 / T2 / A8 by act and real rows, the argument blocks,
  *      multi-chunk launches, the threshold knob
- *   H  refusals: act spellings, A8 on mul1, a group that does not divide K, the rows' constraints, rows past the
+ *   H  refusals: act spellings, A8 on a retired codebook, a group that does not divide K, the rows' constraints, rows past the
  *      scratch, encodings */
 #define _POSIX_C_SOURCE 200809L   /* posix_memalign, setenv */
 #include "exl3i.h"
@@ -49,8 +49,7 @@ static float h2f(uint16_t h) { return exl3_half_to_float(h); }
 static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad;
 static Exl3iGemm last_nt, last_mad;
 static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
-static void reset_calls(void) { n_nt[0] = n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
-int exl3i_launch_nt_mul1(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[0]; last_nt = *a; return RAD_OK; }
+static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
 /* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
@@ -140,7 +139,7 @@ static void test_codebook(void) {
 #endif
 }
 
-/* decode element e of lane `lane` in a tile = the ring position (decode_frag; exl3i_gpu_test's k_dec map) */
+/* decode element e of lane `lane` in a tile = the ring position (the fragment's order; exl3i_gpu_test's k_dec map) */
 static int lane_pos(int lane, int e) {
     const int n = lane & 15, h = lane >> 4, base = 32 * (n & 7) + 4 * (n >> 3) + 16 * h;
     return base + 8 * ((e >> 1) & 1) + (e & 1) + 2 * (e >> 2);
@@ -154,7 +153,7 @@ static void test_i8plane(void) {
         int lane, e;
         for (lane = 0; lane < 32; ++lane)
             for (e = 0; e < 8; ++e) { int r, c; exl3_pos_to_tile(lane_pos(lane, e), &r, &c); bad_map += r != exl3i_frag16_k(lane, e) || c != (lane & 15); }
-        check(bad_map == 0, "B: decode_frag's element map = exl3_pos_to_tile");
+        check(bad_map == 0, "B: the fragment's element map = exl3_pos_to_tile");
     }
 #ifndef EXL3I_NO_LIBR4D
     check(exl3i_test_frag_consts() == 1, "B: r4d_fp8_frag.h's kSuperK / kTileBytes / kLaneBytes are 64 / 1024 / 32");
@@ -525,8 +524,8 @@ static void test_dispatch(void) {
     rc = run(rf, 2048, 2048, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[3] == 1 && n_actq == 0 && last_nt.g.raw != 0, "G: f16 at 2048 rows: the f16 kernel with T2's chunk");
     free_ops(&o);
-    rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mul1", "f16", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_OK && n_nt[0] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
+    rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
     free_ops(&o);
     /* a8g128, every trunk shape, declared 4096: real rows 1 / 511 the f16 kernel, 512 / 513 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
@@ -545,7 +544,7 @@ static void test_dispatch(void) {
             } else {
                 const Exl3iA8Args* q = &last_actq;
                 const char* base = (const char*)o.scratch;
-                ok = rc == RAD_OK && n_nt[0] + n_nt[3] == 0 && n_actq == 1 && n_wdec == n_gemm &&
+                ok = rc == RAD_OK && n_nt[3] == 0 && n_actq == 1 && n_wdec == n_gemm &&
                      n_wdec == (int)((sh->N + p.chunk - 1) / p.chunk);
                 ok = ok && q->M == T && q->N == sh->N && q->K == sh->K && q->m == 40 && q->group == 128 &&
                      q->mats == (sh->stacked ? 2 : 1) && (q->suh1 != 0) == sh->stacked && q->x_bf16 == 1 &&
@@ -564,8 +563,8 @@ static void test_dispatch(void) {
                 }
             }
             if (!ok) {
-                snprintf(msg, sizeof msg, "G a8g128 %s T %lld (declared 4096): rc %d nt %d/%d actq %d wdec %d gemm %d", sh->name,
-                         (long long)T, rc, n_nt[0], n_nt[3], n_actq, n_wdec, n_gemm);
+                snprintf(msg, sizeof msg, "G a8g128 %s T %lld (declared 4096): rc %d nt %d actq %d wdec %d gemm %d", sh->name,
+                         (long long)T, rc, n_nt[3], n_actq, n_wdec, n_gemm);
                 check(0, msg);
                 ++bad;
             }
@@ -644,21 +643,17 @@ static void test_refusals(void) {
     for (i = 0; i < (int)(sizeof good_act / sizeof good_act[0]); ++i) {
         const int f = !strcmp(good_act[i], "f16");
         char msg[96];
-        snprintf(msg, sizeof msg, "H: act %s: exactly one row takes it with mad, %s with mul1", good_act[i], f ? "the f16 row" : "none");
-        check(exl3_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) + row_takes(ra, "mad", good_act[i]) == 1 &&
-              row_takes(rf, "mul1", good_act[i]) == f && !row_takes(ra, "mul1", good_act[i]), msg);
+        snprintf(msg, sizeof msg, "H: act %s: taken by %s (mad)", good_act[i], f ? "the f16 row" : "the A8 row");
+        check(exl3_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) == f && row_takes(ra, "mad", good_act[i]) == !f, msg);
     }
     check(!row_takes(rf, "mad", "a8g2048") && !row_takes(ra, "mad", "a8g2048"), "H: a8g2048 (parses) has no row");
-    /* mul1i8 is the token table's codebook alone (the embedding gather, its own rows): no dense, A8 or rerank row takes it */
-    {
-        const RadKernelInfo* rr = row_named("exl3i_rerank");
-        check(!row_takes(rf, "mul1i8", "f16") && !row_takes(ra, "mul1i8", "a8g128") && !row_takes(ra, "mul1i8", "a8t") &&
-              (!rr || !row_takes(rr, "mul1i8", "f16")) && row_takes(rf, "mul1", "f16") && row_takes(rf, "mad", "f16"),
-              "H: mul1i8 is no dense / A8 / rerank row's codebook (mul1 and mad are)");
-    }
-    /* A8 on mul1: refused by the scratch hook (declare) and at launch */
+    /* the retired codebooks: no dense or A8 row takes them (mad is the one) */
+    check(!row_takes(rf, "mul1i8", "f16") && !row_takes(ra, "mul1i8", "a8g128") && !row_takes(ra, "mul1i8", "a8t") &&
+          !row_takes(rf, "mul1", "f16") && !row_takes(ra, "mul1", "a8g128") && row_takes(rf, "mad", "f16"),
+          "H: no dense / A8 row takes mul1 or mul1i8 (mad is the one codebook)");
+    /* A8 on a retired codebook (mul1): refused by the scratch hook (declare) and at launch */
     rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "mul1", "a8g128", 0, RAD_BF16, 1 << 20, &o);
-    check(rc == RAD_E_UNSUPPORTED && n_actq + n_nt[0] + n_nt[3] == 0, "H: A8 on mul1 refused at launch");
+    check(rc == RAD_E_UNSUPPORTED && n_actq + n_nt[3] == 0, "H: A8 on mul1 refused at launch");
     free_ops(&o);
     {
         RadArgs a;
@@ -675,7 +670,7 @@ static void test_refusals(void) {
     /* more real rows than the scratch was sized for: refused, never a silent f16 (4096 rows in a band sized at 1024 for
      * both halves' planes) */
     rc = run(ra, 1024, 4096, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_E_SCRATCH && n_actq + n_nt[0] + n_nt[3] == 0, "H: rows past the scratch's refused");
+    check(rc == RAD_E_SCRATCH && n_actq + n_nt[3] == 0, "H: rows past the scratch's refused");
     free_ops(&o);
     /* a declared band under the threshold has no A8 arena; a launch of 512 rows in it is refused */
     rc = run(ra, 511, 512, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
@@ -770,7 +765,7 @@ static void test_aq(void) {
         /* 511 rows: below the A8 threshold, aq given: refused, nothing launched */
         a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
         t7[0].shape[0] = 511; t7[5].shape[0] = 511; t7[6].shape[0] = 511; reset_calls();
-        bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[0] + n_nt[3] != 0; ++n;
+        bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[3] != 0; ++n;
         /* ... and without aq there the f16 path as before */
         t7[6].data = 0; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 0 || n_gemm != 0 || n_nt[3] != 1; ++n;
