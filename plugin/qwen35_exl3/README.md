@@ -25,8 +25,17 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   (`QWEN35_EXL3_AQ=0` and `QWEN35_EXL3_AQ_XB=0` turn it off, the second for the decode band's mad GEMV).
 
 Not served on this branch: the V1 / V2 `exl3` containers (no importer for them in this tree; they stay on
-`qc-exl3-ladder`). Tensor parallel: the exl3i weights serve at one rank; the rerank and the embedding gather need the
-whole row on every rank.
+`qc-exl3-ladder`).
+
+**Tensor parallel (TP2 / TP4).** The trunk's exl3i weights serve sharded: the loader cuts each plane in its own
+elements (the record by 16-row groups, suh / suh.1 along K, svh along the rows), so the rank owns its rows of a
+row-parallel projection (q|k|v, z, gate|up, qg) or its K of a column-parallel one (o, ssm_out, down); the row-parallel
+outputs carry an `all_reduce`. The fused GDN a | b (`ssm_ab`) serves whole on every rank -- its a / b rows are not a
+slice of the trellis record -- and the block reads the rank's own value heads' gate and beta as column views of the
+full output. The R16 head (the rows stored permuted) likewise serves whole on every rank, over the whole vocabulary
+(the engine reads rank 0); a natural-order exl3i head row-shards with the vocabulary. The trellis token table is read
+whole on every rank, as at one rank. `exl3i_rerank` (the drafter's rescoring against the trunk's head) stays at one
+rank.
 
 ## Files
 
@@ -45,9 +54,12 @@ ctest --test-dir build-qwen35 -R qwen35_exl3_test --output-on-failure
 ```
 
 The test (`tests/qwen35_exl3_test.cpp`) is host-only: it declares the architecture on fake containers (a mixed
-container whose weights answer exl3i encodings) and checks the refusals: an unknown act value, a shared-input group
-given two act modes, a tensor-parallel split of an exl3i weight. It needs no GPU; the device rows are checked by the
-exl3i tests.
+container whose weights answer exl3i encodings) and checks the refusals (an unknown act value, a shared-input group
+given two act modes, a 256-row ssm_ab) and the tensor-parallel split: the exl3i planes declared at the rank's extents
+(TP2, row and column shards), the whole container at TP2 / TP4 (sharded trunk, whole R16 head with the whole-vocab
+logits, whole ssm_ab and trellis table, one all_reduce a row-parallel output, the step lint clean at both edge
+ranks). It needs no GPU; the device rows are checked by the exl3i tests (which cover the sliced planes through the
+layout hooks and a launch).
 
 ## Numbers and history
 
