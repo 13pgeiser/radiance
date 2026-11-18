@@ -335,7 +335,7 @@ void test_exl3i() {
         RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
         RadBuilder b{};
         assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
-        const RecWeight* recw = [&](const char* n) -> const RecWeight* {
+        auto recw = [&](const char* n) -> const RecWeight* {
             for (const auto& w : b.weights) if (w.name == n) return &w;
             return nullptr;
         };
@@ -1283,7 +1283,7 @@ void test_tp() {
         RadBuilder b{};
         assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
 
-        const RecWeight* recw = [&](const char* n) -> const RecWeight* {
+        auto recw = [&](const char* n) -> const RecWeight* {
             for (const auto& w : b.weights) if (w.name == n) return &w;
             return nullptr;
         };
