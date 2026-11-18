@@ -136,12 +136,10 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     /* ssm_qkv EXL3 / BF16 weight: the three parts so rank r owns its slice of each of q, k, v. */
     int64_t qkv_parts[3] = {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()};
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_qkv.weight", l), cfg.conv_dim(), g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.in_qkv,
-                                  3, qkv_parts, &wt_in));
+                                  RAD_SHARD_ROW, grp_layer(l), 3, qkv_parts, &wt_in));
     if (cfg.ab_rows > 0) {
         RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_ab.weight", l), cfg.ab_rows, g.n_embd,
-                                      RAD_SHARD_ROW, grp_layer(l), nm.f("blk.%d.ssm_ab.weight", l),
-                                      0, nullptr, &wt_ab));
+                                      RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_ab));
         if (!wt_ab.is_exl3) return RAD_E_FORMAT;
     } else {
         w_a = decl_w(b, nm.f("blk.%d.ssm_a.weight", l), RAD_BF16, {cfg.a_rows, g.n_embd},
@@ -152,8 +150,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
 
     /* ssm_z EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_z.weight", l), v_dim, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.in_z,
-                                  0, nullptr, &wt_z));
+                                  RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_z));
     if (cfg.ab_rows > 0) RAD_ARCH_TRY(exl3_act_same("ssm qkv / z / ab", l, {&wt_in, &wt_z, &wt_ab}));
     else                 RAD_ARCH_TRY(exl3_act_same("ssm qkv / z", l, {&wt_in, &wt_z}));
 
@@ -170,8 +167,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
 
     /* ssm_out EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_out.weight", l), g.n_embd, v_dim,
-                                  RAD_SHARD_COL, grp_layer(l), src.out,
-                                  0, nullptr, &wt_out));
+                                  RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_out));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),

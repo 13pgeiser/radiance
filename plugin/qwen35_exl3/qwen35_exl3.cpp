@@ -669,8 +669,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* LM Head projection */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
-                                  RAD_SHARD_ROW, grp_model(), nm.f("output.weight"),
-                                  0, nullptr, &m.wt_head));
+                                  RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head));
 
     if (m.tok_bits) {
         const rad_weight wt[3] = { m.w_tok, m.w_tok_scale, m.w_tok_table };
