@@ -27,6 +27,7 @@ struct GdnEXL3 {
         int64_t n_head_k   = 0;    /* per rank -- q and k share these */
         int64_t head_k     = 0;    /* the recurrent state's key width */
         int64_t n_head_v   = 0;    /* per rank; a multiple of n_head_k, 3x it on this model */
+        int64_t n_head_v_all = 0;  /* the value heads in the container: ssm_ab's a | b split, the rank offsets' base */
         int64_t head_v     = 0;
         int64_t conv_width = 4;
         int64_t chunk      = 64;   /* the chunked-scan interval, and checkpoint interval */
@@ -136,10 +137,13 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     /* ssm_qkv EXL3 / BF16 weight: the three parts so rank r owns its slice of each of q, k, v. */
     int64_t qkv_parts[3] = {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()};
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_qkv.weight", l), cfg.conv_dim(), g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), 3, qkv_parts, &wt_in));
+                                  RAD_SHARD_ROW, grp_layer(l), 0, qkv_parts, &wt_in, g.world));
     if (cfg.ab_rows > 0) {
+        /* a | b | padding as one trellis weight: its rows are jointly quantized, and a rank's a / b rows (one per
+         * value head) are not a slice of the stored 16-row blocks, so it serves whole on every rank at world > 1 --
+         * 128 rows of GEMM, and the ops read the rank's gate and beta as column views of the full output (step). */
         RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_ab.weight", l), cfg.ab_rows, g.n_embd,
-                                      RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_ab));
+                                      RAD_SHARD_NONE, grp_layer(l), 0, nullptr, &wt_ab, g.world));
         if (!wt_ab.is_exl3) return RAD_E_FORMAT;
     } else {
         w_a = decl_w(b, nm.f("blk.%d.ssm_a.weight", l), RAD_BF16, {cfg.a_rows, g.n_embd},
@@ -150,7 +154,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
 
     /* ssm_z EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_z.weight", l), v_dim, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_z));
+                                  RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_z, g.world));
     if (cfg.ab_rows > 0) RAD_ARCH_TRY(exl3_act_same("ssm qkv / z / ab", l, {&wt_in, &wt_z, &wt_ab}));
     else                 RAD_ARCH_TRY(exl3_act_same("ssm qkv / z", l, {&wt_in, &wt_z}));
 
@@ -167,7 +171,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
 
     /* ssm_out EXL3 / BF16 weight */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_out.weight", l), g.n_embd, v_dim,
-                                  RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_out));
+                                  RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_out, g.world));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -316,9 +320,12 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defe
         RAD_ISSUE(c, op_b, brows(w.h, T), RAD_W(w_b), brows(w.b, T));
     }
     issue_exl3_proj(c, op_z,  T, wt_z,  w.h, w.z, aqi);
-    /* the gate and beta over n rows: column views of ssm_ab's output, or the plain buffers */
-    auto ga = [&](int64_t n) { return fused ? bcol(w.ab, 0, cfg.a_rows, n) : brows(w.a, n); };
-    auto gb = [&](int64_t n) { return fused ? bcol(w.ab, cfg.a_rows, cfg.b_rows, n) : brows(w.b, n); };
+    /* the gate and beta over n rows: column views of ssm_ab's output (the rank's own value heads: a's rows at
+     * rank * a_rows, b's at n_head_v_all + rank * b_rows; world 1: 0 / a_rows), or the plain buffers */
+    const int64_t av0 = g.rank * cfg.a_rows;
+    const int64_t bv0 = cfg.n_head_v_all + g.rank * cfg.b_rows;
+    auto ga = [&](int64_t n) { return fused ? bcol(w.ab, av0, cfg.a_rows, n) : brows(w.a, n); };
+    auto gb = [&](int64_t n) { return fused ? bcol(w.ab, bv0, cfg.b_rows, n) : brows(w.b, n); };
 
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);

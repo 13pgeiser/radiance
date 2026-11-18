@@ -106,10 +106,12 @@ struct Model {
 static Model g_model[MAX_RANKS];
 
 /* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2, unchanged but for what this trunk does not
- * have: no prefetch beside all-reduces (exl3i weights serve at tp 1), and candidates are rescored against a copy of
- * the original lm_head the recipe adds (`dflash.rerank_head`, below) instead of the target's head (logit_rerank reads
- * an fp8 or int8 head; this one is exl3i or bf16) -- or, with no copy and an exl3i head, against that head
- * itself by exl3i_rerank. The draft head (`dflash.draft_head`, the block's) maps the
+ * have: no prefetch beside all-reduces (the trunk's exl3i weights are sharded by the loader's plane slices), and
+ * candidates are rescored against a copy of the original lm_head the recipe adds (`dflash.rerank_head`, below)
+ * instead of the target's head (logit_rerank reads an fp8 or int8 head; this one is exl3i or bf16) -- or, with
+ * no copy and an exl3i head, against that head itself by exl3i_rerank (tp 1 only: its kernel reads the head where
+ * exl3i_dense's layout put it, and a replicated R16 head's per-rank geometry it does not know). The draft head
+ * (`dflash.draft_head`, the block's) maps the
  * checkpoint's lm_head too, so both come from the bf16 original whatever head the trunk imports. Its geometry, KV
  * group (the window, at absolute layers base_layer..), activations, the selector's planes and the drafter declaration
  * are stock's. */
@@ -226,7 +228,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* No copy and an exl3i head: exl3i_rerank rescores the candidates against the trunk's own
      * output.weight, read where exl3i_dense's layout put it (the same stored form, so no byte more of VRAM): the value
      * exl3i_dense's decode form -- what scores the verify rows -- writes at that row, to f32 rounding
-     * (include/exl3i_rerank.h). Only where a kernel serves it, at tp 1 (exl3i heads serve whole); QWEN35_EXL3_RERANK=0
+     * (include/exl3i_rerank.h). Only where a kernel serves it, at tp 1 (an R16 head serves whole, but the rerank
+     * kernel does not take a replicated head's geometry); QWEN35_EXL3_RERANK=0
      * keeps the coarse head's own scores (the A/B). */
     if (!m.df.w_lm && m.wt_head.is_exl3i && dg.world <= 1 && rad_op_declared(b, EXL3I_OP_RERANK)) {
         const char* ev = std::getenv("QWEN35_EXL3_RERANK");
@@ -420,6 +423,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     int s;
     if ((s = divide_or_fail(n_head_k_all, g.world, "linear_num_key_heads",   &gc.n_head_k)) < 0) return s;
     if ((s = divide_or_fail(n_head_v_all, g.world, "linear_num_value_heads", &gc.n_head_v)) < 0) return s;
+    gc.n_head_v_all = n_head_v_all;   /* ssm_ab's a | b split: the rank's a / b column views within the full output */
 
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
@@ -486,11 +490,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);
                     return RAD_E_SHAPE;
                 }
-                if (g.world > 1) {
-                    fprintf(stderr, "qwen35_exl3: blk.%d.ssm_ab (a | b as one trellis weight) serves at tensor "
-                                    "parallelism 1 only\n", l);
-                    return RAD_E_UNSUPPORTED;
-                }
+                /* At world > 1 the weight serves whole on every rank (decl_exl3_weight; its GEMM is 128 rows
+                 * and the rank's a / b rows are not a slice of the trellis record): the block reads its
+                 * v heads' gate and beta as column views of the full output. */
                 m.ab_rows[(size_t)l] = ab_rows;
                 ++n_fused;
                 continue;
@@ -524,7 +526,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
         gc.b_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
-        if (n_fused > 0 && (gc.a_rows != n_head_v_all || gc.b_rows != n_head_v_all)) {
+        if (n_fused > 0 && (gc.a_rows * g.world != n_head_v_all || gc.b_rows * g.world != n_head_v_all)) {
             fprintf(stderr, "qwen35_exl3: in_proj_a / in_proj_b are %lld / %lld rows, not one a value head (%lld): "
                             "ssm_ab's split would not be theirs\n", (long long)gc.a_rows, (long long)gc.b_rows,
                     (long long)n_head_v_all);
@@ -607,8 +609,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
-    m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, g.n_vocab});
-    RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* Vocabulary edges */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
@@ -667,9 +667,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
 
-    /* LM Head projection */
+    /* LM Head projection. An R16 exl3i head (the release heads: the rows stored permuted) cannot be
+     * row-sharded -- a rank's vocab slice is not a slice of the stored rows -- so decl_exl3_weight serves it
+     * whole on every rank at world > 1 (wt_head.replicated); the engine's whole-vocab logits layout then
+     * reads rank 0 only (KLD) and every rank samples the same full distribution (serve). */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
-                                  RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head));
+                                  RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
+    const int64_t head_vocab = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
+    m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, head_vocab});
+    RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     if (m.tok_bits) {
         const rad_weight wt[3] = { m.w_tok, m.w_tok_scale, m.w_tok_table };
@@ -802,7 +808,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* An unquantized head writes the f32 logits buffer: logits_gemm, as in the bf16 arch (gemm_nt's output is the
      * activation dtype, which would leave bf16 bytes in an f32 buffer). The issue call is the same for both. */
     if (m.wt_head.is_exl3)
-        m.op_logits = decl_exl3_proj(b, g.max_logit_rows, g.n_vocab, g.n_embd, g.dtype, m.wt_head, m.b_hout, m.b_logits);
+        m.op_logits = decl_exl3_proj(b, g.max_logit_rows, head_vocab, g.n_embd, g.dtype, m.wt_head, m.b_hout, m.b_logits);
     else
         m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
