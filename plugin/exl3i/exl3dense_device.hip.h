@@ -12,8 +12,8 @@
 
 namespace exl3dense_kernel {
 
-/* exl3i_decode.h's K_INV, by its bits (the constant the int8 grid's step, 4 K_INV, is built from). */
-constexpr unsigned short kMul1KInv  = 0x1EEEu;   /* ~1/147.7 */
+/* K_INV, by its bits: the int8 grid's step is 4 K_INV (mad's value, exl3i_decode.h). */
+constexpr unsigned short kKInv = 0x1EEEu;   /* ~1/147.7 */
 
 __device__ __forceinline__ float half_to_float(unsigned short h) {
     return __half2float(__ushort_as_half(h));

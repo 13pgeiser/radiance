@@ -12,7 +12,7 @@
 //                       (k = exl3i_frag16_k(lane, e)): the byte-sum GEMV's operands (exl3i_mad.hip.h), q = bytesum - 126
 //
 // RateInt<BITS, CB>: integer K. Plan<BITS> (exl3r4d_common.hip.h) gives the lane's words and shifts; mad decodes by the
-// same state extraction (exl3i_hash_run) and its byte-sum hash. The codebook parameter is mad's alone (one codebook since 11-17).
+// same state extraction (exl3i_hash_run) and its byte-sum hash. The codebook parameter is mad's alone (one codebook).
 // RateFrac<CB, MODE>: fractional and sub-1 rates, the plan (exl3i_plan.h, host-checked by tests/exl3i_plan_test.c) read
 // from a table the compiler builds (exl3i_plan_tab.h, tests/exl3i_plan_tab_test.cpp): MODE 0 KA 1..4 (two words), 1 KA 0
 // (two words, the 0-bit steps' salt), 2 KA 5..7 (three).
@@ -24,9 +24,8 @@
 #include "exl3i_a8.h"
 #include "exl3i_decode.h"   // EXL3I_MAD_A / _B
 
-// The numbering is kept (exl3i_encoding.h). The kernels serve mad (3) alone: 0 (mul1), 1 (mul1i8) and 2 (mul1i4) are
-// retired codebooks, refused at load and served by no code.
-enum { EXL3I_DEV_CB_MAD = 3 };
+// mad, the one codebook (common/exl3i_decode.h).
+enum { EXL3I_DEV_CB_MAD = 0 };
 
 // mad (exl3i_decode.h): one 16-bit state's masked hash, ((s A + B) mod 2^32) & 0x3F3F3F3F, A = 0xD0474B < 2^24. Plain C:
 // every caller's s is a ubfe / mask of 16 bits, so LLVM proves s A fits the u24 multiply and selects v_mad_u32_u24 itself,

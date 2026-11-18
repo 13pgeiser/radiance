@@ -5,7 +5,7 @@
 #
 # DEVICE ONLY (a device build targeting gfx1201). The kernel is the dense GEMM over the device headers kept in this
 # directory (exl3r4d_common.hip.h, exl3r4d_dev.h, exl3r4d_gemm_fields.h) with the decode a rate policy; the one codebook
-# (mad, the byte-sum GEMV in exl3i_mad.hip.h) compiles as one translation unit (exl3i_nt_cb3.hip). The A8 path
+# (mad, the byte-sum GEMV in exl3i_mad.hip.h) compiles as one translation unit (exl3i_nt_mad.hip). The A8 path
 # (exl3i_a8.h: mad with an int8 activation mode, from 512 rows) is one more: its producer passes (exl3i_a8_prep.hip) and
 # its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile carried as exl3i_8a8.hip.h), apart because the two device
 # libraries share helper names.
@@ -118,7 +118,7 @@ if(EXL3I_HIP)
   endif()
   rad_add_plugin(exl3i kernels
     SOURCES rows.c nt.c rerank.c embed_exl3i.cpp embed_tq.cpp ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-    HIP_SOURCES exl3i_nt_cb3.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
+    HIP_SOURCES exl3i_nt_mad.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
                 exl3i_rerank.hip embed_exl3i.hip embed_tq.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})

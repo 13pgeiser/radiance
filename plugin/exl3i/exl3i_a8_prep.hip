@@ -443,7 +443,7 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
   if ((size_t)(a->nc / 16) * (a->K / 64) / 8 + 1 > 0x7FFFFFFFu) return RAD_E_SHAPE;
-  if (a->cb != EXL3I_DEV_CB_MAD) return RAD_E_UNSUPPORTED;   /* the A8 plane is mad's (a zeroed block's cb 0 is refused too) */
+  if (a->cb != EXL3I_DEV_CB_MAD) return RAD_E_UNSUPPORTED;   /* the A8 plane is mad's */
   return wdec8_cb<EXL3I_DEV_CB_MAD>(a, stream);
 }
 

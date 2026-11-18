@@ -32,7 +32,7 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
 - `rows.c`: the rows, their constraints (codebook, act, K and N in 128s), and the shape hook.
 - `nt.c`: the host side of `exl3i_gemm_nt` and `_a8`: operands, dispatch, the scratch arenas, the record's layout hooks.
-- `exl3i_nt.hip.h`, `exl3i_nt_cb3.hip`: the f16 kernel (mad). `exl3i_rate.hip.h`: the decode
+- `exl3i_nt.hip.h`, `exl3i_nt_mad.hip`: the f16 kernel (mad). `exl3i_rate.hip.h`: the decode
   policies (integer and fractional rates, the lane plans in `exl3i_plan*.h`).
 - `exl3i_a8*.hip`, `exl3i_8a8.hip.h`, `exl3i_a8.h`, `exl3i_a8_dev.h`: the A8 path. `exl3i_mad.hip.h`: the mad GEMV.
 - `exl3i_rerank.hip`, `rerank.c`, `rerank_ref.c`: the rerank row and its host reference.

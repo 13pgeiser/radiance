@@ -28,7 +28,7 @@ typedef struct Exl3iGemm {
     int32_t     xq_plane;
 } Exl3iGemm;
 
-/* The dense launch (mad, the one codebook; exl3i_nt_cb3.hip). RAD_OK or a negative RAD_E_*; never allocates or
+/* The dense launch (mad, the one codebook; exl3i_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. npw: column tiles a wave (1, 2, 4). */
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* stream);
 
