@@ -111,6 +111,7 @@ int         avx_par_force(int threads);
     X(rel_sinusoid)         X(seg_sinusoid)         X(conv2d_unfold)                              \
     X(position_scale)                                                                            \
     X(embed_attn)           X(ministral_rope)        X(pixtral_rope)         X(pixtral_merge)      \
+    X(ds41_vit_rope2d)      X(ds41_pack3x3)          X(ds41_span_rows)       X(router_scored_topk_vl) \
     /* ---- quantisation and rotation */                                                          \
     X(quant_act_i8)         X(quant_act_i8g)        X(had_quant_act_i8)     X(quant_act_fp8)      \
     X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8) \

@@ -105,7 +105,7 @@ enum class Kind { Image, Video, Audio };
  *           and <|video|>*N rows, the groups separated by <|vid_frame_separator|> and closed by
  *           <vid_end>, T the group's first frame time (the reference stamps a group once, after
  *           repeating the last frame to a whole group). */
-enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer };
+enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer, DeepSeek41 };
 
 struct VisionConfig {
     Family  family = Family::QwenVL;
@@ -175,7 +175,11 @@ struct VisionConfig {
     int64_t patch_dim() const {
         /* Radio's row is a tubelet's frames and then the picture's patch (Family::Radio). */
         if (family == Family::Radio) return 3LL * (1 + radio_tubelet) * patch * patch;
-        return 3LL * temporal * patch * patch;
+        int64_t d = 3LL * temporal * patch * patch;
+        /* DeepSeek's patch embed is a GEMM whose device kernel stages 8-wide. 3*14*14 = 588,
+         * so the row is padded with zero columns to the next multiple of 8. */
+        if (family == Family::DeepSeek41) d = (d + 7) & ~7LL;
+        return d;
     }
     int32_t factor() const { return patch * merge; }
 
@@ -311,12 +315,14 @@ struct Item {
     /* The one-output-row view separator (Unlimited-OCR stages it as a merge-grid cell of zeros).
      * A square segment is not enough: a chunked line of one tile is q x q too. */
     bool seg_is_sep(int32_t s) const { return !segments.empty() && segments[(size_t)s].sep; }
-    /* Segment s's first patch and first output row; s == n_seg is the end of the item. */
     int64_t patch_at(int32_t s) const {
         if (segments.empty()) return (int64_t)s * (seg_prefix + (int64_t)grid_h * grid_w);
         return s >= n_seg ? n_patch : segments[(size_t)s].patch0;
     }
     int64_t row_at(int32_t s) const {
+        /* A typed span (DeepSeek-V4.1) is one segment whose output rows are the aligner's cells;
+         * its grids are padded, so rows are not patch_at / merge^2. */
+        if (!types.empty()) return (int64_t)s * seg_rows;
         if (segments.empty()) return (int64_t)s * seg_rows;
         const int64_t m = rows_h > 0 ? grid_h / rows_h : 1;
         return patch_at(s) / (m * m);
@@ -332,6 +338,14 @@ struct Item {
      * Pixtral uses this because each grid row ends with a separator token that keeps its own
      * language embedding. Empty preserves the existing contiguous per-segment representation. */
     std::vector<int32_t> row_tokens;
+
+    /* DeepSeek-V4.1's span: one placeholder id repeated, every position told apart by its type
+     * (0 image_start, 1 image row, 2 image_newline, 3 image_end), the reference's layout
+     * [START] + (IMAGE * rows_w + NEWLINE) * rows_h + [END]. `types` is one byte a position;
+     * `span_rows` [4, n_embd] holds the learned rows the core copies from the encoder decl
+     * (span_rows), so the engine builds the span's embeddings from types alone. */
+    std::vector<uint8_t> types;
+    std::vector<uint16_t> span_rows;
 
     /* Content key over the patches and the grid, taken before the encoder runs, so a prefix-cache
      * hit over this item skips the encoder as well as the prefill. The patches already reflect
@@ -472,6 +486,7 @@ private:
                            std::string* why) const;
     int image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_muse(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int video_radio(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;

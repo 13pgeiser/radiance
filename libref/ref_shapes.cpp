@@ -4515,3 +4515,54 @@ int ref_bwe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     o.t(D, { M, ch });                                         /* y */
     return o.finish("bwe_up", operand, out);
 }
+
+/* ---- DeepSeek V4.1's tower ops (ref_pixtral.cpp, ref_glm.cpp) ---- */
+
+int ref_ds41_vit_rope2d_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), D = gi(p, n_p, "head_dim", 0),
+                  H = gi(p, n_p, "n_head", 0);
+    if (M <= 0 || D <= 0 || D % 4 || H <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(act_dt(p, n_p), {M, 3 * H * D});
+    o.t_idx({2, M}, 80, -1, 0);
+    return o.finish("ds41_vit_rope2d", operand, out);
+}
+
+int ref_ds41_pack3x3_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), m = gi(p, n_p, "merge", 3);
+    if (M <= 0 || n <= 0 || m < 2 || m > 8) return RAD_E_UNSUPPORTED;
+    const int64_t mm = m * m, R = M;
+    if ((R % mm) != 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, n });                                         /* h: M patches of n */
+    o.t(D, { R / mm, mm * n });                               /* packed: one row per merge block */
+    return o.finish("ds41_pack3x3", operand, out);
+}
+
+int ref_ds41_span_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t n = gi(p, n_p, "n", 0);
+    if (n <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { n });                                            /* start */
+    o.t(D, { n });                                            /* nl */
+    o.t(D, { n });                                            /* end */
+    o.t(D, { 4, n });                                         /* span_rows */
+    return o.finish("ds41_span_rows", operand, out);
+}
+
+int ref_router_scored_topk_vl_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_expert", 0),
+                  k = gi(p, n_p, "top_k", 0);
+    if (M < 1 || ne < 1 || ne > 512 || k < 1 || k > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne });                                         /* logits */
+    o.t(RAD_F32, { ne });                                      /* bias */
+    o.t(RAD_F32, { ne });                                      /* bias_vl */
+    o.t((uint32_t)RAD_I32, { M });                             /* mask: 1 inside an image span */
+    o.t_idx({ M, k }, ne, -1, 0);                              /* ids */
+    o.t(D, { M, k });                                          /* weights */
+    return o.finish("router_scored_topk_vl", operand, out);
+}

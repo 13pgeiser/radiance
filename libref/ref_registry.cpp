@@ -225,6 +225,10 @@ static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_
 static const RadOperandSpec oRouterSigmoid[] = { OPD("logits"), WGT("bias"), OUT("ids"), OUT("weights") };
 static const RadParamSpec pRouterScored[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
     P_INT("norm"), P_F64("route_scale"), P_STR("score"), P_STR("dtype") };
+/* router_scored_topk_vl (ref_glm.cpp): the same gate with a second correction bias, swapped in per
+ * row by `mask` -- HF's MoEGate keeps bias_vl for image-span tokens. Selection moves, weights don't. */
+static const RadOperandSpec oRouterScoredVL[] = { OPD("logits"), WGT("bias"), WGT("bias_vl"),
+                                                  OPD("mask"), OUT("ids"), OUT("weights") };
 static const RadParamSpec pRouterSigmoidGroup[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
     P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadParamSpec pMnD[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
@@ -521,6 +525,20 @@ static const RadParamSpec pPixtralRope[] = { P_INT("M"), P_INT("head_dim"), P_IN
 static const RadOperandSpec oPixtralRope[] = { INOUT("qkv"), OPD("coord") };
 static const RadParamSpec pPixtralMerge[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
 static const RadOperandSpec oPixtralMerge[] = { OPD("x"), OPD("coord"), OUT("y") };
+
+/* DeepSeek-V4.1's own tower geometry (ref_pixtral.cpp): a rotary where BOTH axes ride one ladder,
+ * and the aligner's zero-padded 3x3 pack. Neither is pixtral_rope/pixtral_merge: the frequencies
+ * differ and the pack is 3x3 zero-padded over a raster grid, not channel-major 2x2 blocks. */
+static const RadParamSpec pDs41VitRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
+                                             P_F64("theta"), P_STR("dtype") };
+static const RadOperandSpec oDs41VitRope[] = { INOUT("qkv"), OPD("coord") };
+static const RadParamSpec pDs41Pack[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
+static const RadOperandSpec oDs41Pack[] = { OPD("x"), OPD("coord"), OUT("y") };
+/* ds41_span_rows (ref_pixtral.cpp): the learned rows an image span's typed positions take. Row 0
+ * start, 2 newline, 3 end; row 1 is the encoder's own rows and stays untouched. A copy, no math. */
+static const RadParamSpec pDs41SpanRows[] = { P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oDs41SpanRows[] = { WGT("start"), WGT("nl"), WGT("end"),
+                                                OUT("span_rows") };
 
 /* The cos/sin plane a fused prologue reads instead of theta, at each position's own row of a
  * [max_ctx, rot] table. `rot`, `theta` and `scale` are spelled as on `rope`, which must compute the
@@ -1747,10 +1765,21 @@ static const RadOpSchema kSchemas[] = {
   "Per row and stream s: dot = sum h w k * rsqrt(mean h^2 + eps) rsqrt(mean k^2 + eps) / sqrt(n), "
   "gate = sigmoid(copysign(sqrt(max(|dot|, gate_eps)), dot)), out = h + gate v; f32, rounded "
   "once. v is one [n] row a token shared by the hc streams; w is f32 [hc*n]." },
+{ "ds41_pack3x3", ARR(pDs41Pack), ARR(oDs41Pack),
+  "Pack each complete raster patch grid into 3x3 zero-padded blocks: the grid is padded to a "
+  "multiple of merge on both axes with zeros, then each cell of the padded grid becomes one row "
+  "of merge*merge patch rows in (dy, dx) order; a cell under the padded edge is zero." },
+{ "ds41_span_rows", ARR(pDs41SpanRows), ARR(oDs41SpanRows),
+  "Copy three learned rows into a span table: span_rows[0] = start, [2] = nl, [3] = end; row 1 "
+  "(the encoder's own rows) is not written. bf16 rows of n." },
 { "ds41_rope_rows", ARR(pRopeRows), ARR(oRopeRows),
   "rope from a rope_table plane over columns [off, off+rot) of each head_dim-wide head of x, in "
   "place: gptj pairs adjacent columns, neox i with i+rot/2; (a,b)(c+is) in f32, rounded once; "
   "inverse 1 conjugates the rotation. A negative or out-of-table position leaves its row." },
+{ "ds41_vit_rope2d", ARR(pDs41VitRope), ARR(oDs41VitRope),
+  "DeepSeek-V4.1 tower rotary: rotate-half on q and k of qkv [M, 3*H*D], both axes on ONE "
+  "theta^(-2j/(D/2)) ladder -- half the rotary width tracks coord[0] and half coord[1]; v is "
+  "unchanged; f32 products rounded once to the stored dtype." },
 { "rope_table", ARR(pRopeTable), ARR(oRopeTable),
   "cos/sin for the positions a step names, at each position's own row of a [max_ctx, rot] plane: "
   "rot values a row, cos for the first half and sin for the second. The angles are `rope`'s "
@@ -1833,6 +1862,9 @@ static const RadOpSchema kSchemas[] = {
 { "router_scored_topk", ARR(pRouterScored), ARR(oRouterSigmoid),
   "router_sigmoid_topk with the score function a required name: sigmoid, sqrtsoftplus "
   "(sqrt(softplus(logit)), softplus linear above 20) or softmax over all n_expert logits." },
+{ "router_scored_topk_vl", ARR(pRouterScored), ARR(oRouterScoredVL),
+  "router_scored_topk with two correction biases: rows with mask 1 (an image span) select by "
+  "score + bias_vl, other rows by score + bias; weights are the unbiased scores either way." },
 { "router_topk", ARR(pRouter), ARR(oRouter),
   "Softmax over ALL n_expert logits, then the top_k by probability with ties to the lower expert "
   "id, then -- if `norm` -- renormalise the kept weights to sum to one." },
@@ -2778,6 +2810,9 @@ SIMPLE("ref_embed_attn", "embed_attn", "attn", "BF16 materialized encoder attent
 SIMPLE("ref_ministral_rope", "ministral_rope", "attn", "Ministral BF16 rotary", "bf16/f32 inout, i32 positions", ref_ministral_rope),
 SIMPLE("ref_pixtral_rope", "pixtral_rope", "attn", "Pixtral interleaved axial rotary", "bf16/f32 inout, i32 coordinates", ref_pixtral_rope),
 SIMPLE("ref_pixtral_merge", "pixtral_merge", "vision", "channel-major patch merger packing", "bf16/f32, i32 coordinates", ref_pixtral_merge),
+SIMPLE("ref_ds41_pack3x3", "ds41_pack3x3", "vision", "3x3 zero-padded raster patch packing", "bf16/f32, i32 coordinates", ref_ds41_pack3x3),
+SIMPLE("ref_ds41_span_rows", "ds41_span_rows", "vision", "learned span rows into the typed-row table", "bf16 weights and table", ref_ds41_span_rows),
+SIMPLE("ref_ds41_vit_rope2d", "ds41_vit_rope2d", "attn", "DeepSeek-V4.1 tower shared-ladder 2-D rotary", "bf16/f32 inout, i32 coordinates", ref_ds41_vit_rope2d),
 SIMPLE("ref_position_scale", "position_scale", "attn", "Ministral position-dependent query scale", "bf16/f32 inout, i32 positions", ref_position_scale),
 SIMPLE("ref_qk_norm_rope", "qk_norm_rope", "attn", "per-head QK norm then rotary embedding",
        DT_FLOAT, ref_qk_norm_rope),
@@ -2790,6 +2825,8 @@ SIMPLE("ref_router_sigmoid_topk", "router_sigmoid_topk", "moe", "sigmoid correct
        ref_router_sigmoid_topk),
 SIMPLE("ref_router_scored_topk", "router_scored_topk", "moe", "correction-bias routing over named scores", DT_FLOAT,
        ref_router_scored_topk),
+SIMPLE("ref_router_scored_topk_vl", "router_scored_topk_vl", "moe", "correction-bias routing with a second bias for image-span rows", DT_FLOAT,
+       ref_router_scored_topk_vl),
 SIMPLE("ref_router_topk", "router_topk", "moe", "softmax then exact top-k routing", DT_FLOAT,
        ref_router_topk),
 SIMPLE("ref_moe_scatter", "moe_scatter", "moe", "stable counting sort of routing slots by expert",

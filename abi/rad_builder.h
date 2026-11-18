@@ -938,6 +938,14 @@ typedef struct RadEncoderDecl {
      * causally. The core then ends no prefill chunk inside such a run and states each trunk pass's
      * runs (RadBatch::n_bidi). 0 for an audio encoder. */
     int32_t     bidirectional;
+
+    /* ---- appended in ABI 42 (typed span rows) */
+    /* A span the language model embeds by position type, not contiguously: `span_rows` is the
+     * learned row each non-image position takes -- [4, n_embd] bf16, index 0 image_start, 1 unused
+     * (the encoder's own rows), 2 image_newline, 3 image_end. DeepSeek-V4.1's span is one
+     * placeholder id repeated, so the engine needs these rows to build the span's embeddings
+     * (Item::types says which row a position takes). Null: contiguous spans, as before. */
+    rad_buf     span_rows;
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);

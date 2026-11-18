@@ -2252,6 +2252,7 @@ TEST(op_vocabulary) {
         /* A pipelined prefill's first-piece KV length, a device length less a device offset. */
         "sub_i32",
         "position_scale", "embed_attn", "ministral_rope", "pixtral_rope", "pixtral_merge",
+        "ds41_vit_rope2d", "ds41_pack3x3", "ds41_span_rows", "router_scored_topk_vl",
         /* LiLiCorr's candidate correlator (Nemotron-3.5-Bolt's drafter). */
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
     };
@@ -11327,6 +11328,13 @@ std::vector<Geo> geometries() {
         G("pixtral_rope", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2)
                                      .d("theta", 10000.0).s("dtype", "f32")),
         G("pixtral_merge", "M", 4, a.i("M", R).i("n", 8).i("merge", 2).s("dtype", "f32")),
+        G("ds41_vit_rope2d", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2)
+                                        .d("theta", 10000.0).s("dtype", "bf16")),
+        G("ds41_pack3x3", "M", 4, a.i("M", R).i("n", 8).i("merge", 2).s("dtype", "bf16")),
+        G("ds41_span_rows", "n", 8, a.i("n", R).s("dtype", "bf16")),
+        G("router_scored_topk_vl", "M", 3, a.i("M", R).i("n_expert", 6).i("top_k", 2).i("norm", 1)
+                                            .d("route_scale", 1.5).s("score", "sqrtsoftplus")
+                                            .s("dtype", "f32")),
         G("rmsnorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
         G("rmsnorm_rows", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
         G("rmsnorm_p", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
@@ -11750,7 +11758,7 @@ std::vector<Geo> geometries() {
 bool undrawable(const char* op) {
     // Complete raster grids need the hand-built cases in nemotron35_test, not random indices.
     return !std::strcmp(op, "sample_merge_topk") || !std::strcmp(op, "gather_rows2") ||
-           !std::strcmp(op, "pixtral_merge") ||
+           !std::strcmp(op, "pixtral_merge") || !std::strcmp(op, "ds41_pack3x3") ||
            /* sample_logprobs rows (sorted pairs, positive sums): avx_check_hand.cpp builds them */
            !std::strcmp(op, "lili_cand") ||
            /* Whole raster grids with segment boundaries: the window_order cases here and in

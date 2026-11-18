@@ -191,6 +191,8 @@ static const RadOperandSpec oDsaPool[] = { OPD("kg"), WGT("ape"), OUT("q"), OUT(
 static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
     P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadOperandSpec oRouterSigmoid[] = { OPD("logits"), WGT("bias"), OUT("ids"), OUT("weights") };
+static const RadOperandSpec oRouterScoredVL[] = { OPD("logits"), WGT("bias"), WGT("bias_vl"),
+                                                  OPD("mask"), OUT("ids"), OUT("weights") };
 static const RadParamSpec pRouterScored[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
     P_INT("norm"), P_F64("route_scale"), P_STR("score"), P_STR("dtype") };
 static const RadParamSpec pRouterSigmoidGroup[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
@@ -435,6 +437,13 @@ static const RadParamSpec pPixtralRope[] = { P_INT("M"), P_INT("head_dim"), P_IN
 static const RadOperandSpec oPixtralRope[] = { INOUT("qkv"), OPD("coord") };
 static const RadParamSpec pPixtralMerge[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
 static const RadOperandSpec oPixtralMerge[] = { OPD("x"), OPD("coord"), OUT("y") };
+static const RadParamSpec pDs41VitRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
+                                             P_F64("theta"), P_STR("dtype") };
+static const RadOperandSpec oDs41VitRope[] = { INOUT("qkv"), OPD("coord") };
+static const RadParamSpec pDs41Pack[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
+static const RadOperandSpec oDs41Pack[] = { OPD("x"), OPD("coord"), OUT("y") };
+static const RadParamSpec pDs41SpanRows[] = { P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oDs41SpanRows[] = { WGT("start"), WGT("nl"), WGT("end"), OUT("span_rows") };
 
 static const RadParamSpec pRopeTable[]   = { P_INT("M"), P_INT("rot"), P_F64("theta"),
                                              P_F64("scale"), P_STR("dtype"),
@@ -1346,6 +1355,14 @@ static const RadOpSchema kSchemas[] = {
   "Pixtral axial rotary with interleaved height/width frequencies and BF16 product rounding." },
 { "pixtral_merge", ARR(pPixtralMerge), ARR(oPixtralMerge),
   "Pack full raster patch grids into channel-major spatial merge blocks, without mixing images." },
+{ "ds41_vit_rope2d", ARR(pDs41VitRope), ARR(oDs41VitRope),
+  "DeepSeek ViT 2D rotary: both axes on one ladder, rotate-half, V untouched." },
+{ "ds41_pack3x3", ARR(pDs41Pack), ARR(oDs41Pack),
+  "Zero-padded 3x3 unfold, pixel-major, over a raster grid." },
+{ "ds41_span_rows", ARR(pDs41SpanRows), ARR(oDs41SpanRows),
+  "Copy learned start/newline/end rows into a typed span table." },
+{ "router_scored_topk_vl", ARR(pRouterScored), ARR(oRouterScoredVL),
+  "router_scored_topk with a second correction bias selected per row by mask." },
 { "position_scale", ARR(pPositionScale), ARR(oPositionScale),
   "Ministral position-dependent query scaling, with the scale rounded before multiplication." },
 { "qk_norm_rope", ARR(pQkNormRope), ARR(oQkNormRope), "per-head QK norm then rotary embedding." },
@@ -2119,6 +2136,10 @@ SIMPLE("avx_embed_attn", "embed_attn", "attn", "BF16 materialized encoder attent
 SIMPLE("avx_ministral_rope", "ministral_rope", "attn", "Ministral BF16 rotary", "bf16/f32 inout, i32 positions", L(ministral_rope)),
 SIMPLE("avx_pixtral_rope", "pixtral_rope", "attn", "Pixtral interleaved axial rotary", "bf16/f32 inout, i32 coordinates", L(pixtral_rope)),
 SIMPLE("avx_pixtral_merge", "pixtral_merge", "vision", "channel-major patch merger packing", "bf16/f32, i32 coordinates", L(pixtral_merge)),
+SIMPLE("avx_ds41_vit_rope2d", "ds41_vit_rope2d", "vision", "DeepSeek ViT 2D rotary", "bf16/f32 inout, i32 coordinates", L(ds41_vit_rope2d)),
+SIMPLE("avx_ds41_pack3x3", "ds41_pack3x3", "vision", "zero-padded 3x3 unfold", "bf16/f32, i32 coordinates", L(ds41_pack3x3)),
+SIMPLE("avx_ds41_span_rows", "ds41_span_rows", "vision", "learned span rows", "bf16 weights and table", L(ds41_span_rows)),
+SIMPLE("avx_router_scored_topk_vl", "router_scored_topk_vl", "moe", "scored routing with an image-span bias", DT_FLOAT, L(router_scored_topk_vl)),
 SIMPLE("avx_position_scale", "position_scale", "attn", "Ministral position-dependent query scale", "bf16/f32 inout, i32 positions", L(position_scale)),
 SIMPLE("avx_rope_table", "rope_table", "attn", "cos/sin at each position's own row", DT_FLOAT,
        L(rope_table)),
