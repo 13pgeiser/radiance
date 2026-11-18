@@ -94,7 +94,7 @@ static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
     RAD_CGE("R", 1),
     RAD_CLE("R", EXL3I_RERANK_MAX_R),
-    RAD_CIN("codebook", "mul1 mad"),
+    RAD_CIN("codebook", "mad"),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 128),
 };
@@ -174,7 +174,7 @@ static const RadKernelInfo k_rows[] = {
                     "output rotation x 1/sqrt(128) x svh -- exl3i_dense's decode-form logit at that row to f32 rounding; "
                     "then the R re-sorted descending, ties to the lower id, pads last",
         .shape = "any M; R 1 .. 256; K % 128, N % 128; rates 0.125 .. 8 in 1/8 steps; R16 rows by the record's dtype",
-        .dtypes = "exl3i (rate=, codebook= mul1 | mad); x bf16 or f16; idx i32; val, pairs f32",
+        .dtypes = "exl3i (rate=, codebook= mad); x bf16 or f16; idx i32; val, pairs f32",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_rr, .n_constraints = N_RR,
         .launch = rr_launch, .opd_shape = exl3i_rerank_shape,
