@@ -2,7 +2,7 @@
 // parameter R, a rate policy (exl3i_rate.hip.h): Plan at integer K, the run-time plan at fractional and sub-1 rates,
 // the codebook mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
 // T2's two-pass prefill, the epilogue -- is shared with the other kernels (exl3r4d_common.hip.h), unchanged. Included by
-// exl3i_nt_cb3.hip, which sets the codebook (mad) and exports its launch.
+// exl3i_nt_mad.hip, which sets the codebook (mad) and exports its launch.
 //
 // Kernel names carry exl3i_ (two plugins in one process must not export the same kernel symbols).
 #pragma once

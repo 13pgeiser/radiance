@@ -8,7 +8,7 @@
  * of j), adjacent rows first -- the exact additions the oracle's in-place butterfly over n makes for element j; the 4
  * passes' partials meet at h = 32 and 64; x (float)(1/sqrt(128)), x svh, one RNE to bf16. Every codebook's value is a
  * function of one byte sum alone: mad's T = bytesum((state A + B) & 0x3F3F3F3F) in [0, 252] (q = T - 126, the value
- * fp16(q 4 K_INV)); mad is the one codebook (the mul1 forms are retired). Each workgroup first tabulates the values in LDS by the
+ * fp16(q 4 K_INV)); mad is the one codebook. Each workgroup first tabulates the values in LDS by the
  * oracle's arithmetic, and a value is a multiply-free index (a byte sum) and one LDS read.
  * A batch repeats tokens (spaces, punctuation, common words): from EMBED_EXL3I_DEDUP_M tokens on, a workgroup takes a
  * token, one whose id already occurs earlier in the batch returns at once, and a second launch copies each repeated
@@ -37,7 +37,7 @@ __device__ __forceinline__ int tile_pos(int r, int c) {
 template <int CB>
 __device__ __forceinline__ float cb_value_s(unsigned S) {
     static_assert(CB == EXL3I_CB_MAD, "the embedding gather serves mad");
-    const float s4 = 4.0f * half_to_float(kMul1KInv);
+    const float s4 = 4.0f * half_to_float(kKInv);
     return half_to_float(f32_to_f16(__fmul_rn((float)((int)S - 126), s4)));   /* q 4 K_INV: exact, one rounding */
 }
 
