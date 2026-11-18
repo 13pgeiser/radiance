@@ -1,7 +1,7 @@
 /* rad_block_attn_gated_exl3.h -- gated grouped-query attention with EXL3 dense projections.
  *
  * Derived from Radiance's arch/common/rad_block_attn_gated.h:
- * Replaces projection gemm_nt declarations (op_qg, op_kp, op_vp, op_o) with exl3_dense.
+ * Replaces projection gemm_nt declarations (op_qg, op_kp, op_vp, op_o) with exl3i_dense.
  * Keeps RMSNorm, RoPE (M-RoPE partial rotary), Q/K head norms, sigmoid/gate, kv_store, attn_paged.
  * At decode heights the head norms, the rotary and kv_store may run as one qk_norm_rope_gate_kv_store (exl3_fuse.h qk),
  * and the output gate's sigmoid and product as one act_mul (exl3_fuse.h gate).

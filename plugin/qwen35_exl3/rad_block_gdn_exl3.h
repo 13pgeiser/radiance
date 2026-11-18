@@ -1,12 +1,12 @@
 /* rad_block_gdn_exl3.h -- gated-delta-net block with EXL3 dense projections.
  *
  * Derived from Radiance's arch/common/rad_block_gdn.h:
- * Replaces projection gemm_nt declarations (op_in, op_z, op_out) with exl3_dense.
+ * Replaces projection gemm_nt declarations (op_in, op_z, op_out) with exl3i_dense.
  * Keeps RMSNorm, conv prep / update, kkt solve, chunk scan, gated rmsnorm, and recurrent update.
  *
  * The gate and beta projections (a / b) are plain bf16 by default, two gemm_nt launches. A container that holds
  * them as one trellis weight `ssm_ab` (Config::ab_rows > 0: a's rows, b's, then padding to a multiple of 128, as the
- * quantizer's LDLQ needs) serves them as one exl3 / exl3i projection in the qkv / z input group (its activation
+ * quantizer's LDLQ needs) serves them as one exl3i projection in the qkv / z input group (its activation
  * mode, its plane of the group's AQ site), and the GDN ops read a and b as column views of its output.
  */
 #ifndef RAD_BLOCK_GDN_EXL3_H

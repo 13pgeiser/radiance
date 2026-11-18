@@ -146,8 +146,7 @@ if(EXL3I_HIP)
   endif()
 
   # The device selftest (tests/exl3i_gpu_test.hip): the row through its plugin ABI against the C oracle.
-  add_executable(exl3i_gpu_test tests/exl3i_gpu_test.hip ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-                 ${EXL3I_COMMON}/exl3_layout.c)
+  add_executable(exl3i_gpu_test tests/exl3i_gpu_test.hip ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
   set_source_files_properties(tests/exl3i_gpu_test.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(exl3i_gpu_test PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
   find_library(EXL3I_DL dl)

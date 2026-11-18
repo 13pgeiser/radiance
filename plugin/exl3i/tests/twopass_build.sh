@@ -65,7 +65,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
     $CC -std=c11 -O2 -fPIC -ffp-contract=off -Wall -Wextra $I "-DEXL3I_BUILD_TARGET=\"gfx1201\"" "-DEXL3I_BUILD_ID=\"$ID\"" \
         -c "$HERE/$f.c" -o "$OUT/$f.o"
   done
-  for f in exl3i_decode exl3_decode exl3_layout; do
+  for f in exl3i_decode exl3_decode; do
     $CC -std=c11 -O2 -fPIC -ffp-contract=off $I -c "$COMMON/$f.c" -o "$OUT/c_$f.o"
   done
   $CC -std=c11 -O2 -ffp-contract=off $I -c "$HERE/tests/exl3i_twopass_ref.c" -o "$OUT/tp_ref.o"
@@ -79,7 +79,7 @@ if [ "$WHAT" = device ] || [ "$WHAT" = all ]; then
     $CXX $HIPFLAGS $I -c "$HERE/tests/$f.hip" -o "$OUT/t_$f.o" > "$OUT/t_$f.log" 2>&1 & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || { grep -hE 'error' "$OUT"/t_*.log | head -20; exit 1; }; done
-  $LINK "$OUT"/t_exl3i_gpu_test.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o "$OUT"/c_exl3_layout.o $LINKFLAGS -ldl -lm \
+  $LINK "$OUT"/t_exl3i_gpu_test.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm \
       -o "$OUT/exl3i_gpu_test"
   $LINK "$OUT"/t_test_twopass.o "$OUT"/tp_ref.o "$OUT"/c_exl3i_decode.o "$OUT"/c_exl3_decode.o $LINKFLAGS -ldl -lm \
       -o "$OUT/test_twopass"

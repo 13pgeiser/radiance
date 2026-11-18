@@ -20,8 +20,6 @@
 #include "exl3i_rate.hip.h"
 #include "exl3i.h"
 #include "exl3i_dev.h"
-#include "exl3_encoding.h"
-#include "exl3_layout.h"
 #include "exl3i_decode.h"
 #include "exl3_decode.h"
 
