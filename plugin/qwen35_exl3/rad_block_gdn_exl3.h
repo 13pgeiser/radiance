@@ -137,7 +137,7 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     /* ssm_qkv EXL3 / BF16 weight: the three parts so rank r owns its slice of each of q, k, v. */
     int64_t qkv_parts[3] = {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()};
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_qkv.weight", l), cfg.conv_dim(), g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), 0, qkv_parts, &wt_in, g.world));
+                                  RAD_SHARD_ROW, grp_layer(l), 3, qkv_parts, &wt_in, g.world));
     if (cfg.ab_rows > 0) {
         /* a | b | padding as one trellis weight: its rows are jointly quantized, and a rank's a / b rows (one per
          * value head) are not a slice of the stored 16-row blocks, so it serves whole on every rank at world > 1 --
