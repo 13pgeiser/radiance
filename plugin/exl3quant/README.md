@@ -16,12 +16,12 @@ Recipe form: `blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mad [rate=2.5]`.
 | option     | meaning |
 |------------|---------|
 | `src`      | the level directory: ourq's output (or any exllamav3 layout): `config.json`, `model.safetensors.index.json` and the safetensors shards. Required. |
-| `codebook` | `mul1i8` (the int8-rounded mul1 grid: the trellis embedding; the dense op does not serve it) or `mad` (IQR's computed code on the same int8 grid). Required: the trellis does not say which. |
+| `codebook` | `mad` (IQR's computed code on the int8 grid): the one codebook. Required: the trellis does not say which. `mul1` and `mul1i8` are retired (11-17) and refused. |
 | `rate`     | K as text (`2.25`, `0.5`, `4`). Absent, K is the trellis' own. Given, every imported trellis must be at this rate. |
 | `rows`     | `natural` (default) or `r16`: the rows were quantized in R16 order (the head; `ourq --head-perm`), and stay so. |
 
 `codebook` is checked against the level's `stamp.json` when there is one: its last run's `args.codebook` must name
-the same codebook (`i8` = mul1i8; `mad`, or `hash` with the exl3i constants, = mad). Any other value (`mul1`, `i4`,
+the same codebook (`mad`, or `hash` with the exl3i constants, = mad). Any other value (`mul1`, `i8` = mul1i8, `i4`,
 `i8c`, ...) has no codebook served here and is refused with `RAD_E_DTYPE`. A codebook name the plugin does not know
 at all is refused with `RAD_E_INVAL`.
 
