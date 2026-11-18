@@ -1189,9 +1189,6 @@ int Scheduler::draft_ngram(SchedReq& s, int depth, int* match) const {
 int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     if (match) *match = -1;
     if (!s.req) return 0;
-int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int match_cap) const {
-    *match = 0;
-    if (depth <= 0 || !s.req) return 0;
     const Request& r = *s.req;
     TokenSeq seq;
     seq.a = r.prompt.data();
@@ -1204,6 +1201,17 @@ int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int
                             cfg_.draft_suffix_min_score, out);
     if (match && o.n > 0) *match = o.match;
     return o.n;
+}
+
+int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int match_cap) const {
+    *match = 0;
+    if (depth <= 0 || !s.req) return 0;
+    const Request& r = *s.req;
+    TokenSeq seq;
+    seq.a = r.prompt.data();
+    seq.na = (int64_t)r.prompt.size();
+    seq.b = r.output.data();
+    seq.nb = (int64_t)r.output.size();
     if (seq.size() < 2) return 0;
     if (depth > RAD_SCHED_MAX_SPEC) depth = RAD_SCHED_MAX_SPEC;
     if (s.ngram_ix.owner() != r.id) s.ngram_ix.reset(r.id);
@@ -2008,6 +2016,7 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
      * no new block. */
     const int64_t hit = (cfg_.prefix_cache && pc_) ? pc_->lookup(r, nullptr, nullptr).n_attn_tokens : 0;
 
+    auto enough = [&](int64_t hit) {
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];
         /* FULL groups grow with the prompt. WINDOW/RING recycle past their window, so counting
@@ -2028,8 +2037,10 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
             const int64_t held = (int64_t)kv_->block_table(rr.id, (int32_t)g).size();
             if (rows > held) need += rows - held;
             need += 1;                       /* one block past that, so the next step is not the victim */
+            if (need > kv_->available_blocks((int32_t)g)) return false;
         }
         return true;
+    }
     };
 
     /* The hash-chain lookup costs the request's length in CPU, and this gate runs per waiting

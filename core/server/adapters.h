@@ -127,15 +127,12 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.draft_refills = m.draft_refills;     o.draft_refill_tokens = m.draft_refill_tokens;
     o.lookup_proposals = m.lookup_proposals;     o.lookup_held = m.lookup_held;
     o.lookup_held_drafts = m.lookup_held_drafts; o.lookup_held_hits = m.lookup_held_hits;
-<<<<<<< HEAD
     o.suffix_steps = m.suffix_steps;             o.suffix_rows = m.suffix_rows;
     o.suffix_accepted = m.suffix_accepted;       o.suffix_held_ahead = m.suffix_held_ahead;
-=======
     o.draft_zero_cycles = m.draft_zero_cycles;   o.draft_probe_cycles = m.draft_probe_cycles;
     o.draft_zero_moves = m.draft_zero_moves;
     o.hybrid_lookup = m.hybrid_lookup;           o.hybrid_head = m.hybrid_head;
     o.hybrid_unahead = m.hybrid_unahead;
->>>>>>> 293c47db (sched: depth 0 under the adaptive window, probe back-off and the lookup / head hybrid (lever D7, port of mikoskinen 4675795f, 1b8848a2, 6e02708b))
     o.linear_hit_rate = m.linear_hit_rate;
     o.attn_cached_tokens = m.attn_cached_tokens;
     o.linear_cached_tokens = m.linear_cached_tokens;

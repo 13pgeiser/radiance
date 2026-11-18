@@ -313,6 +313,9 @@ struct Layer {
      * col_f + norm_f, issued for post_a; pcn_a = the previous layer's post_f + this layer's col_a +
      * norm_a, issued for that post_f (so before this layer's Engram-free tap and mix_a). */
     rad_op pcn_f = 0, pcn_a = 0;
+    /* The four-rank fused form of pcn_a (ar_post_collapse_norm). Zero where the world is not
+     * four. Declared beside pcn_a; the step takes it only while the row count is inside its cap. */
+    rad_op ar_pcn_a = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
     MoeFP8 moe{};
@@ -775,6 +778,32 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
                  { w }, { in, h, m.post, m.comb, pre }, { out, x, y });
 }
 
+/* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm. Declaration and the row the MoE block hands
+ * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
+static constexpr int64_t kArPcnMaxRows = 32;
+
+/* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
+ * is the exact sum, wire 6 the tiered int8 one. Zero where the world is not four, or the shape is
+ * outside the kernel's. The plain post_collapse_norm stays declared beside it and is what runs
+ * when this one is not taken. */
+static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, int wire,
+                                    rad_weight w, rad_buf in, rad_buf h, rad_buf post, rad_buf comb,
+                                    rad_buf out, rad_buf pre, rad_buf x, rad_buf y) {
+    if (m.g.world != 4 || rows < 1 || m.c.n_embd < 16 || m.c.n_embd > 16384 ||
+        (m.c.n_embd % 16) != 0 || m.c.hc < 2 || m.c.hc > 8)
+        return 0;
+    if (wire == 6 && (m.g.wire_exact || m.c.n_embd < 128 || (m.c.n_embd % 32) != 0))
+        return 0;
+    if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
+    const int64_t ar_rows = std::min<int64_t>(rows, kArPcnMaxRows);
+    if (ar_rows < 1) return 0;
+    return fused(b, "ar_mhc_post_collapse_rmsnorm",
+                 { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
+                   RAD_F64("eps", m.c.eps), RAD_INT("world_size", m.g.world),
+                   RAD_STR("dtype", "bf16"), RAD_INT("wire", wire) },
+                 { w }, { in, h, post, comb, pre }, { out, in, x, y });
+}
+
 /* The shared expert is split by width, and a rank's K slice of its down projection must fall on
  * the encoding's block boundary along K: 256 columns for the GGUF k- and i-quant superblocks, 128 for
  * block fp8, 32 for legacy GGUF and MXFP4, 1 for bf16. A slice on a 256-column boundary is on every
@@ -1200,6 +1229,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (l > 0 && !L.e_ids)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
+        if (l > 0 && !L.e_ids && m.g.world == 4)
+            L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
+                                               m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
     }
     if (!L.cn_a && !L.pcn_a) L.col_a = op(b, "mhc_collapse", hcp, {}, { m.h0, m.pre_f }, { m.xcol });
@@ -2152,6 +2184,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
+     * skips its own all-reduce only while the step is inside that form's row cap, so a wide
+     * prefill still reduces on its own and the plain post_collapse_norm runs. */
+    if (m.g.world == 4) {
+        for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
+            if (!m.layers[i + 1].ar_pcn_a) continue;
+            m.layers[i].moe.ar_out = true;
+            m.layers[i].moe.ar_out_take = kArOutExact;
+        }
+    }
     m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
                                    m.final_hidden);
     if (!m.pcn_fin)
@@ -2709,7 +2751,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
         L.moe.step(x, batch, bs);
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
-        if (nx && nx->pcn_a)
+        /* The fused form only while the step fits its cap. A wider prefill keeps the plain op,
+         * and the MoE block has not skipped its all-reduce (ar_taken uses the same row bound). */
+        if (nx && nx->ar_pcn_a && T <= kArPcnMaxRows)
+            RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                        RAD_W(nx->attn_norm), brows(m.xn, T));
+        else if (nx && nx->pcn_a)
             RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));

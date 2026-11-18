@@ -1289,8 +1289,39 @@ static int embed_planes_impl(const RadArgs* a) {
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
 #endif
 
-    AVX_PARALLEL_FOR_IF(M * E >= AVX_PAR_MIN)
+#ifdef _OPENMP
+    const int ws = a->world_size > 1 ? a->world_size : 1;
+    const int ep_team = avx_par_forced() ? avx_team_size() : std::max(1, avx_team_size() / ws);
+#else
+    const int ep_team = 1;
+#endif
+    const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
+#if AVX_LEVEL >= 1
+    const int64_t sb_bytes = ss > 0
+        ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)
+        : 0;
+#endif
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par_decode || avx_par_forced()) num_threads(ep_team)
+#else
+    (void)par_decode;
+#endif
     for (int64_t m = 0; m < M; ++m) {
+#if AVX_LEVEL >= 1
+        if (m + 4 < M) {
+            const int64_t pf_id = ldi(tok, offlin(tok, m + 4)) - voff;
+            if (pf_id >= 0 && pf_id < V) {
+                const uint8_t* pf_row = (const uint8_t*)cd->data + pf_id * rb;
+                for (int64_t off = 0; off < rb; off += 64)
+                    _mm_prefetch((const char*)(pf_row + off), _MM_HINT_T0);
+                const uint8_t* pf_sc =
+                    (const uint8_t*)byte_at(sc->data, sc->dtype, rowoff(sc, pf_id, E / G));
+                for (int64_t off = 0; off < sb_bytes; off += 64)
+                    _mm_prefetch((const char*)(pf_sc + off), _MM_HINT_T0);
+            }
+        }
+#endif
         const int64_t id = ldi(tok, offlin(tok, m)) - voff;
         const int64_t xb = rowoff(x, m, E);
         float* s = scratch_f32((size_t)E);

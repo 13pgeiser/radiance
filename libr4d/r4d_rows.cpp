@@ -28,6 +28,13 @@
 #include <dirent.h>
 
 #include <cstdio>
+/* Unified 4-rank mHC collective init/host_init (r4d_ar_entry.hip) replacing r4d_rad_ar_mhc_post_*
+ * without modifying the shared r4d_plugin.h header. */
+extern "C" {
+int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** out);
+int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
+}
+
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -1710,6 +1717,43 @@ static const RadParamSpec pArRmsNormQuantI8g[] = {
     { "world_size", RAD_P_INT, RAD_REQUIRED },
     { "dtype",      RAD_P_STR, RAD_REQUIRED },
     P_F64O("wadd"),
+};
+static const RadParamSpec pArMhcPostCollapseRmsNorm[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "n",          RAD_P_INT, RAD_REQUIRED },
+    { "hc",         RAD_P_INT, RAD_REQUIRED },
+    P_F64("eps"),
+    { "world_size", RAD_P_INT, RAD_REQUIRED },
+    { "dtype",      RAD_P_STR, RAD_REQUIRED },
+    P_INTO("wire"),
+    P_F64O("wadd"),
+    P_F64O("mult"),
+};
+static const RadOperandSpec oArMhcPostCollapseRmsNorm[] = {
+    { "x",    RAD_OPD_INOUT,  0 },
+    { "h",    RAD_OPD_IN,     0 },
+    { "post", RAD_OPD_IN,     0 },
+    { "comb", RAD_OPD_IN,     0 },
+    { "out",  RAD_OPD_OUT,    0 },
+    { "pre",  RAD_OPD_IN,     0 },
+    { "xc",   RAD_OPD_OUT,    0 },
+    { "w",    RAD_OPD_WEIGHT, 0 },
+    { "y",    RAD_OPD_OUT,    0 },
+};
+static const RadParamSpec pArMhcPost[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("hc"),
+    P_INT("world_size"),
+    P_STR("dtype"),
+    P_INTO("wire"),
+};
+static const RadOperandSpec oArMhcPost[] = {
+    { "x",    RAD_OPD_INOUT, 0 },
+    { "h",    RAD_OPD_IN,    0 },
+    { "post", RAD_OPD_IN,    0 },
+    { "comb", RAD_OPD_IN,    0 },
+    { "out",  RAD_OPD_OUT,   0 },
 };
 
 static const RadParamSpec pGatedQuantFp8[] = {
@@ -3828,6 +3872,10 @@ static const RadOpSchema kSchemas[] = {
            "the two- or four-rank exact all-reduce of x and rmsnorm_quant_i8 after it, in one kernel."),
     SCHEMA("ar_rmsnorm_quant_i8g", pArRmsNormQuantI8g, oArRmsNormQuantI8,
            "the two-rank exact all-reduce of x and rmsnorm_quant_i8g after it, in one kernel."),
+    SCHEMA("ar_mhc_post_collapse_rmsnorm", pArMhcPostCollapseRmsNorm, oArMhcPostCollapseRmsNorm,
+           "the four-rank all-reduce of x (wire 0 exact or wire 6 tiered-int8) and mhc_post_collapse_rmsnorm after it, in one kernel."),
+    SCHEMA("ar_mhc_post", pArMhcPost, oArMhcPost,
+           "the four-rank all-reduce of x (wire 0 exact or wire 6 tiered-int8) and mhc_post after it, in one kernel."),
     SCHEMA("gated_quant_fp8", pGatedQuantFp8, oGatedQuantFp8,
            "silu(a)*b or sigmoid(a)*b, then the same quantiser, in one pass."),
     SCHEMA("gated_had_quant_fp8", pGatedQuantFp8, oGatedQuantFp8,
@@ -5608,6 +5656,25 @@ static const RadConstraint cArRmsNormQuantI8g[] = {
 /* The same at four ranks, on the wide family's transport. */
 static const RadConstraint cArRmsNormQuantI84[] = {
     C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+};
+static const RadConstraint cArMhcPcn4[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+};
+static const RadConstraint cArMhcPcn4Ti8[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
+};
+static const RadConstraint cArMhcPost4Exact[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPost4Ti8[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
 };
 static const RadConstraint cHadQuantActI8[] = {
     C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
@@ -9823,6 +9890,55 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr,
   nullptr, nullptr },
 
+{ "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "the four-rank exact all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse "
+  "-> rmsnorm) after it, in one kernel",
+  "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 16 (n <= 16384) and x "
+  "unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for "
+  "5..32 rows; cudagraph-safe",
+  "bf16 in and out; exact ascending-rank fp32 fold into x, then mhc_post -> mhc_collapse -> "
+  "rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArMhcPcn4), ROW(tArQ84), nullptr,
+  r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr,
+  nullptr, nullptr,
+  r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm },
+
+{ "ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "the four-rank tiered-int8 all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> "
+  "mhc_collapse -> rmsnorm) after it, in one kernel",
+  "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n a multiple of 32 "
+  "(128..16384) and x unpitched 16-byte aligned; hc 2..8; two-shot tiered-int8 all-reduce "
+  "before mhc_post -> mhc_collapse -> rmsnorm; cudagraph-safe",
+  "bf16 in and out; two-shot tiered-int8 all-reduce into x, then mhc_post -> mhc_collapse -> "
+  "rmsnorm into out, xc, y",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 1,
+  ROW(cArMhcPcn4Ti8), ROW(tArQ84), nullptr,
+  r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr,
+  nullptr, nullptr,
+  r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr },
+
+{ "ar_mhc_post_4rank", "ar_mhc_post", "norm",
+  "the four-rank exact all-reduce of x and mhc_post after it, in one kernel",
+  "exactly 4 ranks, all peer-accessible; wire 0 (exact); M 1..32, n a multiple of 16 "
+  "(16..16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot "
+  "tail (`tail`) for 5..32 rows; cudagraph-safe",
+  "bf16 in and out; exact ascending-rank fp32 fold into x, then mhc_post into out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArMhcPost4Exact), ROW(tArQ84), nullptr,
+  r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_4rank, nullptr,
+  nullptr, nullptr, r4d_shape_mhc_post },
+
+{ "ar_mhc_post_4rank_ti8", "ar_mhc_post", "norm",
+  "the four-rank tiered-int8 all-reduce of x and mhc_post after it, in one kernel",
+  "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n a multiple of 32 "
+  "(128..16384) and x unpitched 16-byte aligned; hc 2..8; cudagraph-safe",
+  "bf16 in and out; two-shot tiered-int8 all-reduce into x, then mhc_post into out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArMhcPost4Ti8), ROW(tArQ84), nullptr,
+  r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_4rank, nullptr,
+  nullptr, nullptr, r4d_shape_mhc_post },
+
 { "had_quant_act_i8", "had_quant_act_i8", "quant",
   "block Hadamard along K then per-row symmetric int8 quantisation; the rotation is what makes "
   "int8 activations usable at all: unrotated, the per-row absmax is set by a few outlier channels "
@@ -11136,9 +11252,10 @@ struct HostTwin {
 };
 
 RadInitFn host_init_for(RadInitFn f) {
-    if (f == r4d_rad_ar_init)         return r4d_rad_ar_host_init;
-    if (f == r4d_rad_ar_ln_init)      return r4d_rad_ar_ln_host_init;
-    if (f == r4d_rad_ar_hc_wide_init) return r4d_rad_ar_hc_wide_host_init;
+    if (f == r4d_rad_ar_init)          return r4d_rad_ar_host_init;
+    if (f == r4d_rad_ar_ln_init)       return r4d_rad_ar_ln_host_init;
+    if (f == r4d_rad_ar_hc_wide_init)  return r4d_rad_ar_hc_wide_host_init;
+    if (f == r4d_rad_ar_mhc_wide_init) return r4d_rad_ar_mhc_wide_host_init;
     return nullptr;
 }
 
@@ -11259,11 +11376,15 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",
         /* the fused junction: at two ranks its one-shot form at the decode width (a wider launch
          * stays plain), on the per-row, the grouped and the rotated int8 grids; at four ranks its
-         * tail form (the two-shot with the junction after it) only */
+         * tail form (the two-shot with the junction after it) only. The mHC pair's four-rank
+         * forms (ar_mhc_post_collapse_rmsnorm, ar_mhc_post) chain too: wide at M <= 4, tail at
+         * M = 5..32, ti8 where the wire is 6. */
         "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8_4rank",
         "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r",
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",
+        "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
+        "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -11389,7 +11510,8 @@ extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr || k->init == r4d_rad_ar_host_init ||
-                      k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init;
+                      k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init ||
+                      k->init == r4d_rad_ar_mhc_wide_host_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
@@ -11407,7 +11529,8 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
-        r4d_rad_ar_rmsnorm_quant_i8_4rank,
+        r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_mhc_post_collapse_rmsnorm,
+        r4d_rad_ar_mhc_post_4rank,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;
