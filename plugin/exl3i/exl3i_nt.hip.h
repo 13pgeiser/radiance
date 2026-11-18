@@ -1,8 +1,8 @@
 // exl3i_nt.hip.h -- exl3i's dense linear (exl3i_dense) on gfx1201's f16 matrix cores, with the trellis decode a template
-// parameter R, a rate policy (exl3i_rate.hip.h): Plan / decode_frag at integer K, the run-time plan at fractional and
-// sub-1 rates, the codebook mul1 or mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
+// parameter R, a rate policy (exl3i_rate.hip.h): Plan at integer K, the run-time plan at fractional and sub-1 rates,
+// the codebook mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
 // T2's two-pass prefill, the epilogue -- is shared with the other kernels (exl3r4d_common.hip.h), unchanged. Included by
-// exl3i_nt_cb0.hip / exl3i_nt_cb3.hip, which set EXL3I_CB_T (the codebook) and export that codebook's launch.
+// exl3i_nt_cb3.hip, which sets the codebook (mad) and exports its launch.
 //
 // Kernel names carry exl3i_ (two plugins in one process must not export the same kernel symbols).
 #pragma once
@@ -28,7 +28,7 @@
 // ============================================================================= the dense linear (exl3i_gemm_nt)
 //
 // One weight [N, K], no routing: token-ordered rows in the GSCR form (each workgroup rotates its rows into the
-// rotated-rows region, the K loop reads buffer loads from it), K 1..8, mul1, any M (one 16-row tile a workgroup at
+// rotated-rows region, the K loop reads buffer loads from it), K 1..8, mad, any M (one 16-row tile a workgroup at
 // M <= 16, EXL3R4D_NT_MT tiles past it -- below), split-K 1 only (the fit logic that would pick a split is not in this form).
 //
 // THE SEAM: when the weight has plane 3 (suh.1 -- the operand's RadTensor.data is null when it does not),
@@ -463,7 +463,7 @@ __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_
 
 // The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
 // (rotate128_math's DPP stages need every lane), the region [T][2K] as the GEMM reads it (half 1 only with suh.1).
-// Templated on the codebook only so the two translation units define distinct kernels (the body does not read it).
+// Templated on the codebook only so the codebook's kernels are distinct (the body does not read it).
 template <int CB>
 __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
   const Planes w = planes_of(p, 0);
@@ -483,7 +483,7 @@ __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
 
 // ============================================================================= T2: the two-pass prefill form (2026-10-30)
 // Pass 1 (wdec): every 16 x 16 tile of a column chunk of the weight decoded ONCE into its WMMA fragment order,
-// [ksteps][chunk tiles][32 lanes] v8h (decode_frag's bits), in the op's scratch. Pass 2 (t2 GEMM): a workgroup is
+// [ksteps][chunk tiles][32 lanes] v8h (the fragment's bits), in the op's scratch. Pass 2 (t2 GEMM): a workgroup is
 // 128 rows x 256 columns, 8 waves (2 along M x 4 along N), each 64 rows x 64 columns (MT 4 x NPW 4 WMMA tiles):
 // the rotated activation rows (the prep kernel's region) staged through LDS in fragment order (one 16-B read a
 // fragment), the decoded weight fragments read straight from global a chunk (KC steps) ahead into registers, one
