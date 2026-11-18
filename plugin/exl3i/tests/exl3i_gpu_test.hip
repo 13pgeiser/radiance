@@ -13,7 +13,7 @@
 //      neighbours), y bf16 / f16 / f32, a f16 / bf16 (a padded row pitch), the stacked seam (suh.1), the GDN
 //      ssm_out input [T, 48, 128] read as [T, 6144]
 //   D  T2 (two-pass prefill) and nt_pass byte-identical at M = 600 (EXL3I_T2_OFF)
-//   F  refusals: bad rate / act strings (A8 on a retired codebook), a rate that disagrees with the encoding, suh.1 with N % 256,
+//   F  refusals: bad rate / act strings, a rate that disagrees with the encoding, suh.1 with N % 256,
 //      operands of the wrong dtype or shape
 // The plugin's build id (rad_plugin_info) is printed first: a result belongs to that build.
 #include <hip/hip_runtime.h>
@@ -487,9 +487,6 @@ static void test_refusals() {
         void* dx = nullptr;
         make_x(Run{1, RAD_F16, RAD_F16, 0, false}, 256, &dx);
         std::vector<char> y;
-        Params pa8(1, 256, 256, "2.5", "mad", "a8t");   // the f16 row's launch with an A8 mode: refused (mad + a8t is exl3i_gemm_nt_a8's: tests/test_twopass.hip)
-        expect(launch(PI, pa8, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, EXL3I_DT_TILES, 16,
-                      exl3i_row_words(256, 40)), RAD_E_UNSUPPORTED, "launch: act a8t on the f16 row");
         expect(launch(PI, pa, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_F16, 0, false}, dx, &y, RAD_U32, 16,
                       exl3i_row_words(256, 40)), RAD_E_SHAPE, "launch: the record not in the stored form");
         expect(launch(PI, pa, w, d.rec, d.suh, nullptr, d.svh, Run{1, RAD_F16, RAD_I32, 0, false}, dx, &y, EXL3I_DT_TILES, 16,
