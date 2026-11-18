@@ -1,6 +1,6 @@
 # exl3quant -- the `exl3i` quantiser plugin (radiance 2.1.0, plugin ABI 40)
 
-One codebook: **mad** (mul1 and mul1i8 are retired and refused).
+One codebook: **mad**.
 
 The quantiser the `qwen35_exl3` architecture's recipes call for EXL3-V3 weights. It does not quantise: it IMPORTS.
 Our quantizer (rad-exl3-mix `quantize/ourq.py`) writes a level: one directory of fractional-rate trellises in
@@ -9,7 +9,7 @@ exllamav3's layout, plus ourq's `stamp.json`. This plugin reads a level from `sr
 map, the rate, the planes, the stacked gate_up's suh.1, the R16 row order of the head, and the decode hook the oracle
 (and rad-kbench) uses.
 
-Containers of the older `exl3` export (codebooks mul1 / mcg / 3inst) have no importer in this tree.
+Containers of the older `exl3` export have no importer in this tree.
 
 ## `rad_quant_at(0)`: `exl3i` (EXL3-V3)
 
@@ -18,13 +18,13 @@ Recipe form: `blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mad [rate=2.5]`.
 | option     | meaning |
 |------------|---------|
 | `src`      | the level directory: ourq's output (or any exllamav3 layout): `config.json`, `model.safetensors.index.json` and the safetensors shards. Required. |
-| `codebook` | `mad` (IQR's computed code on the int8 grid): the one codebook. Required: the trellis does not say which. `mul1` and `mul1i8` are retired (11-17) and refused. |
+| `codebook` | `mad` (IQR's computed code on the int8 grid): the one codebook. Required: the trellis does not say which; any other name is refused. |
 | `rate`     | K as text (`2.25`, `0.5`, `4`). Absent, K is the trellis' own. Given, every imported trellis must be at this rate. |
 | `rows`     | `natural` (default) or `r16`: the rows were quantized in R16 order (the head; `ourq --head-perm`), and stay so. |
 
 `codebook` is checked against the level's `stamp.json` when there is one: its last run's `args.codebook` must name
-the same codebook (`mad`, or `hash` with the exl3i constants, = mad). Any other value (`mul1`, `i8` = mul1i8, `i4`,
-`i8c`, ...) has no codebook served here and is refused with `RAD_E_DTYPE`. A codebook name the plugin does not know
+the same codebook (`mad`, or `hash` with the exl3i constants, = mad). Any other value has no codebook served
+here and is refused with `RAD_E_DTYPE`. A codebook name the plugin does not know
 at all is refused with `RAD_E_INVAL`.
 
 The rate is the trellis' own: its last dimension is 16 K, and `rate=` checks it.

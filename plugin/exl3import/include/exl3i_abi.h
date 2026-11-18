@@ -1,10 +1,9 @@
 /* exl3i_abi.h -- the interface of EXL3-V3's dense linear, `exl3i_dense`: its schema, its operand positions, the
  * weight planes it reads (include/exl3i_encoding.h), and one parse of its geometry. Header-only C.
  *
- * THE OP. exl3_dense's arithmetic (include/exl3_abi.h) over an exl3i weight: per row m, a[m] scaled by suh (suh.1 for
+ * THE OP. The EXL3 dense GEMM over an exl3i weight: per row m, a[m] scaled by suh (suh.1 for
  * the second half when the optional suh.1 operand is present) and rotated, times W_hat (the trellis decoded at rate
- * m / 16 in the codebook `codebook`), rotated back and scaled by svh; bf16 / f16 / f32 out. A separate op, not new
- * dtypes of exl3_dense: the older rows keep their schema.
+ * m / 16 in the codebook `codebook`), rotated back and scaled by svh; bf16 / f16 / f32 out.
  *
  * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mad"; anything
  * else is refused, RAD_E_DTYPE), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
@@ -146,8 +145,8 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
     static const RadOpSchema s[2] = {
         { EXL3I_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, EXL3I_N_OPD,
           "EXL3-V3 dense linears (exl3i weights: any rate in 1/8 steps, mad): per row, a[m] scaled by suh "
-          "(suh.1 for the second half when present) and rotated, times W_hat, rotated back and scaled by svh -- "
-          "exl3_dense's arithmetic; with aq (version 3) the A8 path reads the producer-quantised planes. "
+          "(suh.1 for the second half when present) and rotated, times W_hat, rotated back and scaled by svh; "
+          "with aq (version 3) the A8 path reads the producer-quantised planes. "
           "include/exl3i_abi.h." },
         { EXL3I_OP_ACTQ, p_aq, (int)(sizeof p_aq / sizeof p_aq[0]), aq_opd, EXL3I_AQ_N_OPD,
           "EXL3-V3's activation quantiser for the A8 path, one x for up to four consumers: per row and consumer i, x scaled "
