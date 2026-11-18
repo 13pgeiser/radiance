@@ -171,11 +171,11 @@ void layout_hook() {
     auto p16 = params(64, "mad", 1);
     check(embed_exl3i_layout(p16.data(), (int)p16.size(), EMBED_EXL3I_RECORD, &e16, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_UNSUPPORTED, "layout: r16");
-    auto pm = params(72, "mad", 0), pc = params(64, "mul1", 0);
+    auto pm = params(72, "mad", 0), pc = params(64, "other", 0);
     check(embed_exl3i_layout(pm.data(), (int)pm.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_DTYPE, "layout: another rate");
     check(embed_exl3i_layout(pc.data(), (int)pc.size(), EMBED_EXL3I_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
-              RAD_E_SHAPE, "layout: a retired codebook (mul1) is refused (the parse names none)");
+              RAD_E_SHAPE, "layout: a codebook other than mad is refused (the parse names none)");
     {   /* a mad encoding lays out under codebook=mad (as stored) */
         RadEncoding em{};
         check(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 1024, 256, &em) == RAD_OK, "mad encoding");

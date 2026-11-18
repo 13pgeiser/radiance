@@ -13,7 +13,7 @@
 //      [T, 48, 128], the stacked seam, groups a8t / a8g256 / a8g512 / a8g1024, K2..K8 and fractional / sub-1 rates,
 //      several chunks (EXL3I_A8_CHUNK_MB), two scratch sizes byte-identical, a replay byte-identical, finite outputs;
 //      below 512 rows the A8 row's output byte-identical to the f16 row's
-//   D  refusals through the ABI: A8 on a retired codebook, a group that does not divide K, rows past the scratch, act spellings
+//   D  refusals through the ABI: A8 on a codebook other than mad, a group that does not divide K, rows past the scratch, act spellings
 //   M  mad: A and B run mad too; the byte-sum GEMV (a8g128, 1 .. 8 rows, exl3i_mad.hip.h): M1 every rate,
 //      [512, 1024] / stacked [512, 512]: its rows in the scratch (xb, sa, bias) byte for byte against the reference's
 //      int8 activations, y (f32) against the exact GEMM of the quantised operands (|d| <= 2e-6 max |y|: the f32 fold
@@ -544,8 +544,8 @@ static void test_refusals() {
     { Params p(1, 256, 256, "2.5", "mad", "a8g64"); want(exl3i_geom_parse(p.p.data(), 6, &g), RAD_E_DTYPE, "act a8g64"); }
     { Params p(2048, 256, 1536, "2.5", "mad", "a8g1024"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
       want(RA->scratch(&a) < 0, 1, "scratch: a8g1024 with K 1536"); }
-    { Params p(2048, 256, 256, "2.5", "mul1", "a8g128"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
-      want(RA->scratch(&a) < 0, 1, "scratch: A8 on a retired codebook (mul1)"); }
+    { Params p(2048, 256, 256, "2.5", "other", "a8g128"); RadArgs a{}; a.p = p.p.data(); a.n_p = 6;
+      want(RA->scratch(&a) < 0, 1, "scratch: A8 on a codebook other than mad"); }
     Weight w = make_weight(40, EXL3I_CB_MAD, 256, 256, false);
     Params pf(2048, 256, 256, "2.5", "mad", "f16");
     Dev d;

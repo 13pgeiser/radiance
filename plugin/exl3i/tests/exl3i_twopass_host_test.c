@@ -15,7 +15,7 @@
  *      disjoint, sizes, the threshold, the scratch hook's answer (params only, as the engine calls it)
  *   G  dispatch through rows.c's rows and nt.c's launch: f16 / T2 / A8 by act and real rows, the argument blocks,
  *      multi-chunk launches, the threshold knob
- *   H  refusals: act spellings, A8 on a retired codebook, a group that does not divide K, the rows' constraints, rows past the
+ *   H  refusals: act spellings, A8 on a codebook other than mad, a group that does not divide K, the rows' constraints, rows past the
  *      scratch, encodings */
 #define _POSIX_C_SOURCE 200809L   /* posix_memalign, setenv */
 #include "exl3i.h"
@@ -106,8 +106,7 @@ static void test_codebook(void) {
         if (q < -127 || q > 127 || exl3i_a8_wq(h2f(v)) != q || h2f(exl3_half_from_double((double)((float)q * ws))) != h2f(v)) ++bad;
     }
     check(bad == 0, "A: mad values on the int8 grid");
-    check(exl3i_codebook_value(0u, EXL3I_CB_MUL1) == 0 && exl3i_codebook_value(0u, EXL3I_CB_MUL1I8) == 0,
-          "A: the retired codebooks have no value");
+    check(exl3i_codebook_value(0u, 1) == 0, "A: a codebook other than mad has no value");
     printf("A codebook: 65536 mad states on the grid, %d off\n", bad);
 }
 
@@ -619,20 +618,20 @@ static void test_refusals(void) {
         check(exl3_act_parse(good_act[i], &am) == 0 && row_takes(rf, "mad", good_act[i]) == f && row_takes(ra, "mad", good_act[i]) == !f, msg);
     }
     check(!row_takes(rf, "mad", "a8g2048") && !row_takes(ra, "mad", "a8g2048"), "H: a8g2048 (parses) has no row");
-    /* the retired codebooks: no dense or A8 row takes them (mad is the one) */
-    check(!row_takes(rf, "mul1i8", "f16") && !row_takes(ra, "mul1i8", "a8g128") && !row_takes(ra, "mul1i8", "a8t") &&
-          !row_takes(rf, "mul1", "f16") && !row_takes(ra, "mul1", "a8g128") && row_takes(rf, "mad", "f16"),
-          "H: no dense / A8 row takes a retired codebook (mul1 or mul1i8; mad is the one)");
-    /* A8 on a retired codebook (mul1): refused by the scratch hook (declare) and at launch (the parse names no codebook) */
-    rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "mul1", "a8g128", 0, RAD_BF16, 1 << 20, &o);
-    check(rc == RAD_E_DTYPE && n_actq + n_nt[3] == 0, "H: A8 on mul1 refused at launch");
+    /* a codebook other than mad: no dense or A8 row takes it */
+    check(!row_takes(rf, "other", "f16") && !row_takes(ra, "other", "a8g128") && !row_takes(ra, "other", "a8t") &&
+          row_takes(rf, "mad", "f16"),
+          "H: no dense / A8 row takes a codebook other than mad");
+    /* A8 on a codebook other than mad: refused by the scratch hook (declare) and at launch (the parse names no codebook) */
+    rc = run(ra, 2048, 2048, 5120, 5120, "4", 64, "other", "a8g128", 0, RAD_BF16, 1 << 20, &o);
+    check(rc == RAD_E_DTYPE && n_actq + n_nt[3] == 0, "H: A8 on a codebook other than mad refused at launch");
     free_ops(&o);
     {
         RadArgs a;
         memset(&a, 0, sizeof a);
-        a.p = params(2048, 5120, 5120, "4", "mul1", "a8g128");
+        a.p = params(2048, 5120, 5120, "4", "other", "a8g128");
         a.n_p = 6;
-        check(ra->scratch(&a) < 0, "H: A8 on mul1 refused by the scratch hook");
+        check(ra->scratch(&a) < 0, "H: A8 on a codebook other than mad refused by the scratch hook");
         a.p = params(2048, 5120, 1536, "4", "mad", "a8g1024");
         check(ra->scratch(&a) < 0, "H: a8g1024 with K 1536 refused by the scratch hook");
     }
@@ -661,19 +660,12 @@ static void test_refusals(void) {
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: rate 2.3 refused");
         rad_enc_copy_str(e.transform, "mad/h64/k2.5");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: h64 refused");
-        rad_enc_copy_str(e.transform, "mul1i4/h128/k2.5");
-        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i4 refused (not served)");
-        rad_enc_copy_str(e.transform, "mul1i2/h128/k2.5");
-        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: codebook mul1i2 refused");
-        /* the retired codebooks mul1 and mul1i8: refused at the read, named by exl3i_retired_codebook */
-        rad_enc_copy_str(e.transform, "mul1/h128/k2.5");
-        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT && !strcmp(exl3i_retired_codebook(&e), "mul1"),
-              "H: codebook mul1 (retired) refused and named");
-        rad_enc_copy_str(e.transform, "mul1i8/h128/k4/r16");
-        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT && !strcmp(exl3i_retired_codebook(&e), "mul1i8"),
-              "H: codebook mul1i8 (retired) refused and named");
+        rad_enc_copy_str(e.transform, "other/h128/k2.5");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: a codebook other than mad refused");
+        rad_enc_copy_str(e.transform, "other/h128/k4/r16");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: a codebook other than mad refused with the r16 suffix");
         rad_enc_copy_str(e.transform, "mad/h128/k2.5");
-        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_OK && exl3i_retired_codebook(&e) == 0, "H: a mad encoding names no retired codebook");
+        check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_OK, "H: a mad encoding reads");
         rad_enc_copy_str(e.transform, "mad/h128/k2.25");
         check(exl3i_encoding_read(&e, 0, 0, 0, 0, 0) == RAD_E_FORMAT, "H: a rate that disagrees with the record's width refused");
         {   /* version 3: the R16 row order */
