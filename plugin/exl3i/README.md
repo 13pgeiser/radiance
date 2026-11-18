@@ -1,5 +1,7 @@
 # exl3i -- EXL3-V3 linears and token embeddings on gfx1201
 
+One codebook: **mad** (since 11-17; mul1 and mul1i8 are retired and refused at load).
+
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
 to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance 2.1.0, plugin ABI 40, interface version 5
 (`include/exl3i_abi.h`). Device code is gfx1201 only; the host parts build and test without a GPU.
@@ -17,10 +19,9 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 | `embed_exl3i_gather` / `ref_embed_exl3i` | (token table) | the token embedding gathered from an exl3i trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
-Codebooks: **mul1** (the plain fp16 value: the f16 path only, A8 is refused on it; the 6.0-7.0 bpw picks' heads and some
-embeddings), **mul1i8** (mul1's value rounded to the int8 grid; the token table, `token_embd`, only: the dense op does not
-serve it) and **mad** (IQR's computed code on the same int8 grid, byte-sum form; the served linears and the A8 path). Any other codebook name
-(mul1i4) is refused by name (`RAD_E_DTYPE`, at the encoding read as `RAD_E_FORMAT`).
+Codebook: **mad** (IQR's computed code on the int8 grid, byte-sum form; the linears, the A8 path and the token table). Any other
+codebook name (mul1, mul1i8, mul1i4: retired) is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding
+read), so a container that names one fails at load.
 
 Per-weight activation modes come from the container's `exl3.act.<weight>` key (`include/exl3_act.h`): `f16`, `a8t`,
 `a8g<N>` (N a multiple of 128). A value the parser does not know is refused, never read as f16.
@@ -31,7 +32,7 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
 - `rows.c`: the rows, their constraints (codebook, act, K and N in 128s), and the shape hook.
 - `nt.c`: the host side of `exl3i_gemm_nt` and `_a8`: operands, dispatch, the scratch arenas, the record's layout hooks.
-- `exl3i_nt.hip.h`, `exl3i_nt_cb0.hip`, `exl3i_nt_cb3.hip`: the f16 kernel per codebook (mul1, mad). `exl3i_rate.hip.h`: the decode
+- `exl3i_nt.hip.h`, `exl3i_nt_cb3.hip`: the f16 kernel (mad). `exl3i_rate.hip.h`: the decode
   policies (integer and fractional rates, the lane plans in `exl3i_plan*.h`).
 - `exl3i_a8*.hip`, `exl3i_8a8.hip.h`, `exl3i_a8.h`, `exl3i_a8_dev.h`: the A8 path. `exl3i_mad.hip.h`: the mad GEMV.
 - `exl3i_rerank.hip`, `rerank.c`, `rerank_ref.c`: the rerank row and its host reference.
@@ -53,7 +54,7 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
 
 - Host (no device): `ctest --test-dir build-exl3i -L host` -- `exl3i_plan_test`, `exl3i_plan_tab_test`,
   `exl3i_twopass_host_test` (the A8 arithmetic, the arena, dispatch and refusals with the launchers stubbed),
-  `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mul1, mul1i8 and mad).
+  `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mad).
 - Device (gfx1201): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `test_twopass` (with and without the
   fused GEMM), `test_ks`, `test_r16`, `test_aq`, `test_rerank`, `embed_exl3i_gpu_test`.
 - Timing: `bench_twopass EXL3I.so --rate 4 --codebook mad --modes f16,a8,a8x,phases` (a driver, not a test).
