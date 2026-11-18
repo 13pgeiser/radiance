@@ -278,10 +278,10 @@ void test_act_modes() {
 }
 
 /* The trunk (and the head) as exl3i weights: each declares its record plane (u32 [rows/16, (cols/16) m/2], a stacked
- * weight's row parts in 16-row groups) and an exl3i_dense op with rate / codebook / act and no dtype; a
- * tensor-parallel split of an exl3i weight is refused. */
+ * weight's row parts in 16-row groups) and an exl3i_dense op with rate / codebook / act and no dtype; at TP2 the
+ * planes are the rank's extents. */
 void test_exl3i() {
-    printf("[TEST] Checking exl3i (EXL3-V3) weights: the rates in 1/8 steps, their record planes, the TP refusal...\n");
+    printf("[TEST] Checking exl3i (EXL3-V3) weights: the rates in 1/8 steps, their record planes, TP2 at the rank's extents...\n");
     /* four rates beside the K4 default, on an otherwise all-K4 trunk */
     static const V3Weight v3[] = {
         { "blk.0.ffn_down.weight", 40, EXL3I_CB_MAD, 0, 5120, 17408 },            /* K2.5 */
@@ -370,8 +370,8 @@ void test_exl3i() {
         }
         int nsh = 0;
         for (const auto& o : b.ops) if (o.op == "all_reduce" && o.resolved) ++nsh;
-        assert(nsh == 8);   /* 3 GDN out + 1 attention o + 4 MLP down: the trellis embed is exl3i, whole at TP2 (no all_reduce) */
-        printf("  -> OK (TP2: the exl3i planes declared at the rank's extents, record cut by 16-row groups, 8 all_reduces)\n");
+        assert(nsh == 9);   /* 3 GDN out + 1 attention o + 4 MLP down, plus the row-sharded bf16 embed (this test's table) */
+        printf("  -> OK (TP2: the exl3i planes declared at the rank's extents, record cut by 16-row groups, 9 all_reduces)\n");
     }
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
@@ -926,7 +926,7 @@ void test_ab() {
         assert(ab2 && ab2->d.shape[1] == 128);   /* the full a | b | padding on every rank */
         int nar = 0;
         for (const auto& o : b2.ops) if (o.op == "all_reduce" && o.resolved) ++nar;
-        assert(nar == 8);   /* 3 GDN out + 1 attention o + 4 MLP down */
+        assert(nar == 9);   /* 3 GDN out + 1 attention o + 4 MLP down, plus the row-sharded bf16 embed (this test's table) */
         for (int rank : { 0, 1 }) {
             RadBuildCtx ctxr = make_ctx(rank, 2, 4096, 262144);
             RadBuilder br{};
