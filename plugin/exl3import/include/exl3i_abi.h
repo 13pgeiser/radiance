@@ -6,11 +6,11 @@
  * m / 16 in the codebook `codebook`), rotated back and scaled by svh; bf16 / f16 / f32 out. A separate op, not new
  * dtypes of exl3_dense: the older rows keep their schema.
  *
- * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mul1" |
- * "mad"), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
+ * Parameters: M (rows), N, K, rate (exl3i_rate_str's canonical text: "2.25", "0.5", "4"), codebook ("mad"; the
+ * retired mul1 and mul1i8 are refused, RAD_E_DTYPE), act (include/exl3_act.h; absent = "f16"), aq_plane / aq_planes (version 3, optional: where the
  * weight's planes sit in the aq operand's rows). Operands: a, record, suh, svh, suh1 (optional), y, aq (optional,
  * version 3). Version 3: the producer-quantised activation.
- * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on mul1i8's int8 grid), and exl3i_actq's `form` xb
+ * Version 4: codebook mad (exl3i_decode.h: IQR's computed code on the int8 grid), and exl3i_actq's `form` xb
  * for it: the decode band's rows (1 .. EXL3I_AQ_XB_MAX_ROWS) in the byte-sum GEMV's form, read by a mad a8g128 dense op
  * at that many rows (below). Version 5: exl3i_actq's residual add (res / xo, below).
  *

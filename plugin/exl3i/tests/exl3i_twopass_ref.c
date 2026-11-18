@@ -7,13 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int exl3i_ref_q8(uint32_t state) {
-    const float v = exl3_half_to_float(exl3_codebook_value(state, EXL3_CB_MUL1));
-    const float s4 = 4.0f * exl3_half_to_float(0x1EEE), inv = 1.0f / s4;
-    float q = rintf(v * inv);
-    q = fminf(fmaxf(q, -127.0f), 127.0f);
-    return (int)q;
-}
 
 /* tile (tn, tk) of the container's record table: its values in ring order */
 static void tile_values(const Exl3iView* v, int64_t tn, int64_t tk, uint16_t val[256]) {
