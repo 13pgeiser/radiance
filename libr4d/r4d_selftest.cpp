@@ -7194,7 +7194,7 @@ static void mxd_overlap_case(const Plugin& pl) {
  * bf16 steps of the element or of the product before its residual (the f32 accumulation order is
  * the kernel's own) and a rel_l2 of 4e-3 over the tensor. */
 static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int act,
-                              bool res, bool bias_f32) {
+                              bool res, bool bias_f32, bool uniform = false) {
     if (!sel("gemm_bf16_nt_bias_tiled")) return;
     char nm[192];
     static const char* acts[] = { "none", "gelu", "gelu_tanh" };
@@ -7204,7 +7204,7 @@ static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K,
     const RadKernelInfo* r = find(pl, "gemm_bf16_nt_bias_tiled");
     if (!r) { ok(nm, false, "row absent"); return; }
     std::vector<uint16_t> ha((size_t)(M * K)), hw((size_t)(N * K)), hr((size_t)(M * N));
-    for (size_t i = 0; i < ha.size(); ++i) ha[i] = st_rand_bf16((uint32_t)i);
+    for (size_t i = 0; i < ha.size(); ++i) ha[i] = uniform ? h_to_bf16(1.0f) : st_rand_bf16((uint32_t)i);
     for (size_t i = 0; i < hw.size(); ++i) hw[i] = h_to_bf16(0.25f * h_bf16(st_rand_bf16((uint32_t)i + 0x5bd1e995u)));
     for (size_t i = 0; i < hr.size(); ++i) hr[i] = st_rand_bf16((uint32_t)i + 0x27d4eb2fu);
     std::vector<float> hb((size_t)N);
@@ -36501,6 +36501,9 @@ static void device_phase(const Plugin& pl) {
         bias_gemm_numeric(pl, 520, 1040, 1104, 0, true, true);
         bias_gemm_numeric(pl, 2050, 600, 40, 2, false, true);
         bias_gemm_numeric(pl, 200, 300, 136, 2, true, false);
+        bias_gemm_numeric(pl, 1521, 1024, 592, 0, false, false);
+        bias_gemm_numeric(pl, 1521, 1024, 592, 0, false, false, true);
+        bias_gemm_numeric(pl, 169, 5120, 9216, 0, false, false);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);

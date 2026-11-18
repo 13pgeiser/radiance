@@ -359,6 +359,9 @@ struct MoeFP8 {
         const char* norm        = nullptr;
         const char* router      = nullptr;   /* mlp.gate.weight, [n_expert, n_embd] bf16 */
         const char* router_bias = nullptr;   /* GLM noaux_tc correction bias */
+        /* DeepSeek-V4.1's image-span correction (layers.*.ffn.gate.bias_vl): selects experts on
+         * rows whose RadBatch::vl_mask is 1 instead of `router_bias`. Null: the text bias only. */
+        const char* router_bias_vl = nullptr;
         const char* experts     = nullptr;   /* prefix; ".<e>.{gate,up,down}_proj.weight" */
         /* The per-expert tensors' names under `experts` (".<e>.<name>.weight"): Hugging Face's
          * spelling unless a family ships its own (DeepSeek's release: w1, w3, w2). */
@@ -387,6 +390,9 @@ struct MoeFP8 {
     Geom   g{};
     Config c{};
     Wire   w{};
+    /* RadBatch::vl_mask for the pass step() is issuing (mutable: a step assigns it before pass(),
+     * the unmasked select runs when it is null). */
+    mutable const int32_t* vl_mask_ = nullptr;
     int    layer = 0;
 
     rad_weight w_norm = 0, w_router = 0, w_sgate = 0;
@@ -1012,8 +1018,9 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rc.score = c.router_score;
         rc.groups = c.n_group;
         rc.topk_groups = c.topk_group;
+        rc.vl = src.router_bias_vl != nullptr ? 1 : 0;
         const GlmRouter::Wire wire{ c.router_k ? w.route : w.h.x, w.logits, w.ids, w.ew };
-        const GlmRouter::Src rs{ src.router, src.router_bias };
+        const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
         RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
@@ -2134,7 +2141,10 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     sigmoid_scatter_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
     } else if (c.sigmoid_router) {
-        glm_router.step(c_, r0, rows, r0);
+        if (glm_router.masked() && vl_mask_)
+            glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask_ + r0, RAD_I32, rows));
+        else
+            glm_router.step(c_, r0, rows, r0);
     } else if (rfused)
         RAD_ISSUE_N(c_, op_router_fused, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_W(w_router), router_fused_gate ? RAD_W(w_sgate) : RAD_NONE,
@@ -2403,6 +2413,7 @@ inline void MoeFP8::calib_experts_pass(RadCtx* c_, int64_t slots) const {
 }
 
 inline void MoeFP8::step(RadCtx* c_, const RadBatch* batch) const {
+    vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
     if (cut && T > c.rows) {
@@ -2425,6 +2436,7 @@ inline void MoeFP8::step(RadCtx* c_, const RadBatch* batch) const {
 }
 
 inline void MoeFP8::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) const {
+    vl_mask_ = batch->vl_mask;
     step_rows(c_, batch->n_tok, &beside);
 }
 

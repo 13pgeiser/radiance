@@ -104,6 +104,52 @@ static const RadConstraint cDs41RouterScored[] = {
     C_IN("dtype", "f32"),
 };
 
+/* router_scored_topk_vl: HF's gate swaps its correction bias for bias_vl on image-span rows (the
+ * `mask`). Same limits; selection moves, weights don't. */
+static const RadParamSpec pDs41RouterScoredVL[] = { P_INT("M"),           P_INT("n_expert"),
+                                                    P_INT("top_k"),       P_INT("norm"),
+                                                    P_F64("route_scale"), P_STR("score"),
+                                                    P_STR("dtype") };
+static const RadOperandSpec oDs41RouterScoredVL[] = {
+    { "logits", RAD_OPD_IN, 0 },  { "bias", RAD_OPD_WEIGHT, 0 },
+    { "bias_vl", RAD_OPD_WEIGHT, 0 }, { "mask", RAD_OPD_IN, 0 },
+    { "ids", RAD_OPD_OUT, 0 },    { "weights", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cDs41RouterScoredVL[] = {
+    C_GE("M", 1),     C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),   C_IN("score", "sigmoid sqrtsoftplus softmax"),
+    C_IN("dtype", "f32"),
+};
+
+/* ds41_vit_rope2d / ds41_pack3x3: DeepSeek-V4.1's tower geometry -- both rotary axes on one ladder,
+ * and the aligner's 3x3 zero-padded pack. */
+static const RadParamSpec pDs41VitRope[] = { P_INT("M"),        P_INT("head_dim"),
+                                             P_INT("n_head"),   P_F64("theta"),
+                                             P_STR("dtype") };
+static const RadOperandSpec oDs41VitRope[] = {
+    { "qkv", RAD_OPD_INOUT, 0 }, { "coord", RAD_OPD_IN, 0 },
+};
+static const RadConstraint cDs41VitRope[] = {
+    C_GE("M", 1), C_GE("head_dim", 4), C_GE("n_head", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadParamSpec pDs41Pack[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
+static const RadOperandSpec oDs41Pack[] = {
+    { "x", RAD_OPD_IN, 0 }, { "coord", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cDs41Pack[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("merge", 2), C_IN("dtype", "bf16 f32"),
+};
+/* ds41_span_rows: the learned rows a typed image span takes -- row 0 start, 2 newline, 3 end;
+ * row 1 is the encoder's own rows and is not written. A copy, no arithmetic. */
+static const RadParamSpec pDs41SpanRows[] = { P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oDs41SpanRows[] = {
+    { "start", RAD_OPD_WEIGHT, 0 }, { "nl", RAD_OPD_WEIGHT, 0 }, { "end", RAD_OPD_WEIGHT, 0 },
+    { "span_rows", RAD_OPD_OUT, 0 },
+};
+static const RadConstraint cDs41SpanRows[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+
 static const RadParamSpec pDs41EmbedPlanes[] = { P_INT("M"),     P_INT("n_embd"),
                                                  P_INT("n_vocab"), P_INT("group"),
                                                  P_STR("dtype"), P_INTO("vocab_offset"),
@@ -217,6 +263,20 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
     SCHEMA("router_scored_topk", pDs41RouterScored, oDs41RouterScored,
            "router_sigmoid_topk with the score function a required name: sigmoid, sqrtsoftplus "
            "(sqrt(softplus(logit)), softplus linear above 20) or softmax over all n_expert logits."),
+    SCHEMA("router_scored_topk_vl", pDs41RouterScoredVL, oDs41RouterScoredVL,
+           "router_scored_topk with two correction biases: rows with mask 1 (an image span) select "
+           "by score + bias_vl, other rows by score + bias; weights are the unbiased scores."),
+    SCHEMA("ds41_vit_rope2d", pDs41VitRope, oDs41VitRope,
+           "DeepSeek-V4.1 tower rotary: rotate-half on q and k of qkv [M, 3*H*D], both axes on ONE "
+           "theta^(-2j/(D/2)) ladder -- half the rotary width tracks coord[0], half coord[1]; v is "
+           "unchanged; f32 products rounded once to the stored dtype."),
+    SCHEMA("ds41_pack3x3", pDs41Pack, oDs41Pack,
+           "Pack each complete raster patch grid into 3x3 zero-padded blocks: the grid is padded to "
+           "a multiple of merge on both axes with zeros, each cell of the padded grid becomes one "
+           "row of merge*merge patch rows in (dy, dx) order; a cell under the padded edge is zero."),
+    SCHEMA("ds41_span_rows", pDs41SpanRows, oDs41SpanRows,
+           "Copy three learned rows into a span table: span_rows[0] = start, [2] = nl, [3] = end; "
+           "row 1 (the encoder's own rows) is not written."),
     SCHEMA("embed_lookup_planes", pDs41EmbedPlanes, oDs41EmbedPlanes,
            "A gather from a table stored as single-level affine planes, read in place: x[m, i] = v * "
            "scale[id, i / group] * mult, v = table[code] when a table is given, else the code. Codes are i8, "
@@ -296,6 +356,30 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   "f32 logits, bias and weights; i32 ids", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDs41RouterScored), NOTUNE, nullptr, nullptr, r4d_rad_router_scored_topk, nullptr, nullptr,
   nullptr, r4d_shape_router_scored_topk },
+{ "router_scored_topk_vl_f32", "router_scored_topk_vl", "moe",
+  "correction-bias routing with a second bias for image-span rows",
+  "single group, experts <= 512, top_k <= 32; one wave a row",
+  "f32 logits, bias and bias_vl and weights; i32 mask and ids", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41RouterScoredVL), NOTUNE, nullptr, nullptr, r4d_rad_router_scored_topk_vl, nullptr,
+  nullptr, nullptr, r4d_shape_router_scored_topk_vl },
+{ "ds41_vit_rope2d_bf16", "ds41_vit_rope2d", "attn",
+  "DeepSeek-V4.1 tower shared-ladder 2-D rotary, q and k of a fused qkv",
+  "one workgroup a row; head_dim a multiple of 4",
+  "bf16 or f32 qkv in place; i32 coordinates", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41VitRope), NOTUNE, nullptr, nullptr, r4d_rad_ds41_vit_rope2d, nullptr, nullptr, nullptr,
+  r4d_shape_ds41_vit_rope2d },
+{ "ds41_pack3x3_bf16", "ds41_pack3x3", "vision",
+  "3x3 zero-padded pack of complete raster patch grids",
+  "one workgroup an output row; merge 2 or 3",
+  "bf16 or f32 x and y; i32 coordinates", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41Pack), NOTUNE, nullptr, nullptr, r4d_rad_ds41_pack3x3, nullptr, nullptr, nullptr,
+  r4d_shape_ds41_pack3x3 },
+{ "ds41_span_rows_bf16", "ds41_span_rows", "vision",
+  "learned span rows into the typed-row table",
+  "n <= 16384; one thread an element",
+  "bf16 weights and table", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cDs41SpanRows), NOTUNE, nullptr, nullptr, r4d_rad_ds41_span_rows, nullptr, nullptr, nullptr,
+  r4d_shape_ds41_span_rows },
 { "embed_lookup_planes_bf16", "embed_lookup_planes", "vocab",
   "embedding gather from a table's affine planes, read in place (no layout hook)",
   "any M, n_embd a multiple of group; one thread an element of a gathered row",

@@ -210,3 +210,67 @@ int ref_swiglu_clamped(const RadArgs* a, RadStream) {
         }
     return RAD_OK;
 }
+
+/* router_scored_topk_vl: router_scored_topk with a per-row bias swap. HF's MoE gate swaps its
+ * correction bias for `bias_vl` on image-span tokens (image_mask in model.py's MoEGate.forward);
+ * the swap changes selection only, the weights stay the unbiased scores. `mask` is i32 [rows]. */
+int ref_router_scored_topk_vl(const RadArgs* a, RadStream) {
+    if (!have(a, 6)) return RAD_E_INVAL;
+    const char* sc = p_str(a, "score", "");
+    Score score;
+    if (!std::strcmp(sc, "sigmoid")) score = Score::Sigmoid;
+    else if (!std::strcmp(sc, "sqrtsoftplus")) score = Score::SqrtSoftplus;
+    else if (!std::strcmp(sc, "softmax")) score = Score::Softmax;
+    else return RAD_E_UNSUPPORTED;
+    const auto &lg = a->t[0], &bias = a->t[1], &vl = a->t[2], &mask = a->t[3], &ids = a->t[4],
+               &weights = a->t[5];
+    const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
+    const float scale = p_f32(a, "route_scale", 0);
+    const bool norm = p_int(a, "norm", 0) != 0;
+    if (ne < 1 || ne > 512 || k < 1 || k > ne || !std::isfinite(scale) || scale <= 0 ||
+        lg.rank != 2 || lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 ||
+        bias.shape[0] != ne || bias.dtype != RAD_F32 || vl.rank != 1 || vl.shape[0] != ne ||
+        vl.dtype != RAD_F32 || mask.rank != 1 || mask.shape[0] < lg.shape[0] ||
+        mask.dtype != RAD_I32 || ids.dtype != RAD_I32 || ids.rank != 2 ||
+        weights.rank != 2 || ids.shape[0] != lg.shape[0] || weights.shape[0] != lg.shape[0] ||
+        ids.shape[1] != k || weights.shape[1] != k || !lg.data || !bias.data || !vl.data ||
+        !mask.data || !ids.data || !weights.data)
+        return RAD_E_SHAPE;
+    for (int64_t r = 0; r < lg.shape[0]; ++r) {
+        const RadTensor* bsel = ld_int(mask.dtype, mask.data, r * laststride(&mask)) != 0 ? &vl : &bias;
+        float scores[512], select[512], chosen[512];
+        int index[512];
+        float mx = -INFINITY, den = 0;
+        for (int64_t e = 0; e < ne; ++e) {
+            const float l = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+            scores[e] = l;
+            mx = std::max(mx, l);
+        }
+        for (int64_t e = 0; e < ne; ++e) {
+            if (score == Score::Sigmoid) scores[e] = act_sigmoid(scores[e]);
+            else if (score == Score::SqrtSoftplus) scores[e] = std::sqrt(softplus(scores[e]));
+            else { scores[e] = std::exp(scores[e] - mx); den += scores[e]; }
+        }
+        for (int64_t e = 0; e < ne; ++e) {
+            if (score == Score::Softmax) scores[e] /= den;
+            select[e] = scores[e] + ldt(bsel, e * laststride(bsel));
+        }
+        float sum = 0;
+        for (int64_t j = 0; j < k; ++j) {
+            int best = -1;
+            for (int64_t e = 0; e < ne; ++e)
+                if (select[e] > -INFINITY && (best < 0 || select[e] > select[best])) best = (int)e;
+            if (best < 0) return RAD_E_SHAPE;
+            index[j] = best;
+            chosen[j] = scores[best];
+            sum += chosen[j];
+            select[best] = -INFINITY;
+        }
+        for (int64_t j = 0; j < k; ++j) {
+            st_int(ids.dtype, ids.data, rowoff(&ids, r, k) + j * laststride(&ids), index[j]);
+            stt(&weights, rowoff(&weights, r, k) + j * laststride(&weights),
+                chosen[j] * (norm ? scale / (sum + 1e-20f) : scale));
+        }
+    }
+    return RAD_OK;
+}

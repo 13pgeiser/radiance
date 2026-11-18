@@ -1469,9 +1469,152 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
     }
 }
 
-/* ==================================================================== embed_lookup_planes
- * One thread an element of a gathered row, rows over grid.y. The code rows are read in place, at
- * id * rb bytes as libref reads them; only the gathered rows are touched. */
+/* ==================================================================== router_scored_topk_vl
+ * router_scored_topk (above) with HF's per-row bias swap: a row whose `mask` is nonzero selects by
+ * bias_vl, others by bias. The kernel and its rounding are the same; only the loaded bias plane
+ * changes per row, so the ranks and weights stay libref's. */
+
+template <int OWN, int SCORE>
+__global__ __launch_bounds__(128) void router_scored_vl_kernel(
+    const float* logits, long lp, const float* bias, long bp, const float* bias_vl, long bpv,
+    const int32_t* mask, long mp, int32_t* ids, long ip, float* weights, long wp, long m, int ne,
+    int k, int norm, float factor) {
+    const int lane = threadIdx.x & 31;
+    const long r = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= m) return;
+    const float* bsel = mask[r * mp] != 0 ? bias_vl : bias;
+    const long bs = mask[r * mp] != 0 ? bpv : bp;
+    float p[OWN], bv[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i, ec = e < ne ? e : 0;
+        const float x = logits[r * lp + ec];
+        bv[i] = bsel[(long)ec * bs];
+        p[i] = e < ne ? x : 0.0f;
+    }
+    if (SCORE == kSoftmax) {
+        float mx = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i)
+            if (lane + 32 * i < ne) mx = fmaxf(mx, p[i]);
+        mx = r4d_wave_max(mx);
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) p[i] = lane + 32 * i < ne ? ds_exp(p[i] - mx) : 0.0f;
+        float den = 0.0f;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i)
+            for (int l = 0; l < 32; ++l)
+                if (32 * i + l < ne)
+                    den += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(p[i]), l));
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) p[i] = p[i] / den;
+    } else if (SCORE == kSigmoid) {
+        float t[OWN];
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) t[i] = -p[i];
+        ds_exp_n(t);
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) p[i] = 1.0f / (1.0f + t[i]);
+    } else {
+        float t[OWN];
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) t[i] = p[i];
+        ds_exp_n(t);
+        ds_log1p_n(t);
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) p[i] = sqrtf(p[i] > 20.0f ? p[i] : t[i]);
+    }
+    unsigned long long key[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i;
+        key[i] = e < ne ? ds_rank_key(p[i] + bv[i], e) : 0ull;
+    }
+    unsigned long long below = ~0ull, mine = 0;
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = 0;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const unsigned long long c = key[i] < below ? key[i] : 0ull;
+            best = c > best ? c : best;
+        }
+        best = ds_wave_max_u64(best);
+        if (lane == j) mine = best;
+        below = best;
+    }
+    const int e = mine ? (int)~(uint32_t)mine : 0;
+    float chosen = 0;
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const float v = __shfl(p[i], e & 31, 32);
+        if ((e >> 5) == i) chosen = v;
+    }
+    float total = 0;
+    for (int j = 0; j < k; ++j)
+        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+    const float mult = norm ? factor / (total + 1e-20f) : factor;
+    if (lane < k) {
+        ids[r * ip + lane] = e;
+        weights[r * wp + lane] = chosen * mult;
+    }
+}
+
+template <int SCORE>
+int router_vl_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
+                   const RadTensor& vl, const RadTensor& mask, const RadTensor& ids,
+                   const RadTensor& w, int ne, int k, int norm, float factor) {
+    const long m = lg.shape[0];
+    const dim3 grid((unsigned)((m + 3) / 4));
+#define ROUTER(OWN)                                                                                \
+    return R4D_EMIT(stream, (router_scored_vl_kernel<OWN, SCORE>), grid, dim3(128), 0,             \
+                    (const float*)lg.data, (long)lg.stride[0], (const float*)bias.data,            \
+                    (long)bias.stride[0], (const float*)vl.data, (long)vl.stride[0],               \
+                    (const int32_t*)mask.data, (long)mask.stride[0], (int32_t*)ids.data,           \
+                    (long)ids.stride[0], (float*)w.data, (long)w.stride[0], m, ne, k, norm, factor)
+    if (ne <= 128) ROUTER(4);
+    if (ne <= 256) ROUTER(8);
+    if (ne <= 384) ROUTER(12);
+    ROUTER(16);
+#undef ROUTER
+}
+
+int router_scored_vl_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 6) return RAD_E_INVAL;
+    const char* sc = r4d_gets(a, "score");
+    if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
+    int score;
+    if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
+    else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
+    else return R4D_NO(RAD_E_UNSUPPORTED);
+    const RadTensor &lg = a->t[0], &bias = a->t[1], &vl = a->t[2], &mask = a->t[3], &ids = a->t[4],
+                    &w = a->t[5];
+    const long ne = (long)r4d_geti_or(a, "n_expert", 0), k = (long)r4d_geti_or(a, "top_k", 0);
+    const float factor = (float)r4d_getf(a, "route_scale", 0);
+    const int norm = r4d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
+        !lg.data || !bias.data || !vl.data || !mask.data || !ids.data || !w.data || lg.rank != 2 ||
+        lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 || bias.shape[0] != ne ||
+        vl.rank != 1 || vl.shape[0] != ne || mask.rank != 1 || mask.shape[0] < lg.shape[0] ||
+        ids.rank != 2 || w.rank != 2 || ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] ||
+        ids.shape[1] != k || w.shape[1] != k)
+        return R4D_NO(RAD_E_SHAPE);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || vl.dtype != RAD_F32 ||
+        ids.dtype != RAD_I32 || w.dtype != RAD_F32 || mask.dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    switch (score) {
+        case kSigmoid:
+            return router_vl_emit<kSigmoid>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k, norm,
+                                            factor);
+        case kSqrtSoftplus:
+            return router_vl_emit<kSqrtSoftplus>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k,
+                                                 norm, factor);
+        default:
+            return router_vl_emit<kSoftmax>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k, norm,
+                                            factor);
+    }
+}
 
 __global__ __launch_bounds__(256) void embed_planes_kernel(
     const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,
@@ -2129,6 +2272,162 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
 #undef FZ_PCN
 }
 
+/* ===================== ds41_vit_rope2d / ds41_pack3x3 (the tower's own geometry, ref_pixtral.cpp)
+ * rope2d: one workgroup a row. Each column i of the rotary half carries (axis, j) -- axis = i /
+ * (D/4) picks coord[0] or coord[1], and the angle is pos * theta^(-2j/(D/2)) -- so the two axes
+ * ride one ladder as HF's apply_rotary does. Both q and k are rotated, v is untouched, and each
+ * product narrows once. pack3x3: one workgroup an output row; the workgroup first walks the
+ * segments' grids (h*w patches each, ceil(h/K) * ceil(w/K) rows each) to find its segment and
+ * cell, then fills K*K*N values, zeros where the padded grid runs past the true grid. */
+
+template <uint32_t DT>
+__device__ __forceinline__ void ds_put(void* p, long i, float v) {
+    if (DT == RAD_BF16) ((uint16_t*)p)[i] = ds_bf16(v);
+    else ((float*)p)[i] = v;
+}
+
+template <uint32_t DT>
+__global__ __launch_bounds__(64) void ds41_vit_rope2d_kernel(void* x, long xp, const int32_t* crd,
+                                                             long ca, long cb, long m, int D, int H,
+                                                             float theta) {
+    const long p = blockIdx.x;
+    if (p >= m) return;
+    const int rot = D / 2, quad = D / 4;
+    const int row = crd[0 * ca + p * cb], col = crd[1 * ca + p * cb];
+    for (int h = 0; h < 2 * H; ++h)
+        for (int i = threadIdx.x; i < rot; i += blockDim.x) {
+            const int axis = i / quad, j = i % quad;
+            const float pos = (float)(axis ? col : row);
+            const float inv = 1.0f / __powf(theta, (float)(2 * j) / (float)rot);
+            const float ang = pos * inv;
+            const float c = cosf(ang), s = sinf(ang);
+            const long u = p * xp + (long)(h * D + i), v = u + rot;
+            const float a = ds_ld(DT, x, u), b = ds_ld(DT, x, v);
+            ds_put<DT>(x, u, a * c - b * s);
+            ds_put<DT>(x, v, b * c + a * s);
+        }
+}
+
+template <uint32_t DT>
+__global__ __launch_bounds__(256) void ds41_pack3x3_kernel(const void* x, long xp,
+                                                            const int32_t* crd, long ca, long cb,
+                                                            void* y, long yp, long M, long N, int K) {
+    const long r = blockIdx.x;
+    long p = 0, rr = 0, h = 0, w = 0, seg = 0;
+    int oy = 0, ox = 0;
+    while (p < M) {
+        const long hh = crd[2 * ca + p * cb], ww = crd[3 * ca + p * cb];
+        if (hh <= 0 || ww <= 0) break;
+        const long oh = (hh + K - 1) / K, ow = (ww + K - 1) / K;
+        if (r < rr + oh * ow) {
+            seg = p;
+            h = hh;
+            w = ww;
+            oy = (int)((r - rr) / ow);
+            ox = (int)((r - rr) % ow);
+            break;
+        }
+        rr += oh * ow;
+        p += hh * ww;
+    }
+    const long nb = (long)K * K * (long)N;
+    /* Column order is the checkpoint's (channel, kernel row, kernel column): one merged block's
+     * row is N pixels' worth of K*K patches, pixel-major, matching HF's unfold of the
+     * (channel, row, col) view -- not patch-major. */
+    for (long j = threadIdx.x; j < nb; j += blockDim.x) {
+        const long cell = j % (long)(K * K), jj = j / (long)(K * K);
+        const long yy = (long)oy * K + cell / K, xx = (long)ox * K + cell % K;
+        float v = 0.0f;
+        if (yy < h && xx < w) v = ds_ld(DT, x, (seg + yy * w + xx) * xp + jj);
+        ds_put<DT>(y, r * yp + j, v);
+    }
+}
+
+int vit_rope2d_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 2 || !a->t[0].data || !a->t[1].data) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &crd = a->t[1];
+    /* The ranged M in the args is the band's upper bound, not this issue's rows. The view's
+     * leading dimension is the count (brows / praw2). */
+    const long m = x.rank == 2 ? (long)x.shape[0] : 0;
+    const int D = (int)r4d_geti_or(a, "head_dim", 0), H = (int)r4d_geti_or(a, "n_head", 0);
+    const float theta = (float)r4d_getf(a, "theta", 0);
+    if (m < 1 || D < 4 || D % 4 || H < 1 || !std::isfinite(theta) || theta <= 0)
+        return R4D_NO(RAD_E_SHAPE);
+    if (x.rank != 2 || x.shape[0] < m || x.shape[1] != (long)3 * H * D || crd.rank != 2 ||
+        crd.shape[0] < 2 || crd.shape[1] < m)
+        return R4D_NO(RAD_E_SHAPE);
+    if (crd.dtype != RAD_I32 || (x.dtype != RAD_BF16 && x.dtype != RAD_F32))
+        return R4D_NO(RAD_E_DTYPE);
+    const dim3 grid((unsigned)m);
+    if (x.dtype == RAD_BF16)
+        return R4D_EMIT(stream, ds41_vit_rope2d_kernel<RAD_BF16>, grid, dim3(64), 0, x.data,
+                        (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1], m, D,
+                        H, theta);
+    return R4D_EMIT(stream, ds41_vit_rope2d_kernel<RAD_F32>, grid, dim3(64), 0, x.data,
+                    (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1], m, D, H,
+                    theta);
+}
+
+/* ds41_span_rows: copy the three learned vectors into the typed-row table (row 0 start, 2
+ * newline, 3 end; row 1 is the encoder's own rows and is not written). No arithmetic: one bf16
+ * pair moves per element. */
+__global__ __launch_bounds__(256) void ds41_span_rows_kernel(
+    const uint16_t* __restrict__ s, const uint16_t* __restrict__ nl,
+    const uint16_t* __restrict__ e, uint16_t* __restrict__ y, unsigned n, unsigned pitch) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        y[i] = s[i];
+        y[2u * pitch + i] = nl[i];
+        y[3u * pitch + i] = e[i];
+    }
+}
+
+int span_rows_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4 || !a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[3].data)
+        return R4D_NO(RAD_E_INVAL);
+    const RadTensor &s = a->t[0], &nl = a->t[1], &e = a->t[2], &y = a->t[3];
+    const long n = (long)r4d_geti_or(a, "n", 0);
+    if (n < 1 || y.rank != 2 || y.shape[0] != 4 || y.shape[1] != n) return R4D_NO(RAD_E_SHAPE);
+    if (y.dtype != RAD_BF16 || s.dtype != RAD_BF16 || nl.dtype != RAD_BF16 || e.dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    if (y.stride[1] != 1 || y.stride[0] <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (rad_tensor_numel(&s) < n || rad_tensor_numel(&nl) < n || rad_tensor_numel(&e) < n)
+        return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)((n + 255) / 256));
+    return R4D_EMIT(stream, ds41_span_rows_kernel, grid, dim3(256), 0, s.data, nl.data, e.data,
+                    y.data, (unsigned)n, (unsigned)y.stride[0]);
+}
+
+int pack3x3_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &crd = a->t[1], &y = a->t[2];
+    const long m = x.rank == 2 ? (long)x.shape[0] : 0, N = (long)r4d_geti_or(a, "n", 0);
+    const int K = (int)r4d_geti_or(a, "merge", 0);
+    if (m < 1 || N < 1 || K < 2 || x.rank != 2 || x.shape[0] != m || x.shape[1] != N ||
+        crd.rank != 2 || crd.shape[0] != 4 || crd.shape[1] != m || y.rank != 2 ||
+        y.shape[1] != N * K * K)
+        return R4D_NO(RAD_E_SHAPE);
+    if (crd.dtype != RAD_I32 || x.dtype != y.dtype || (x.dtype != RAD_BF16 && x.dtype != RAD_F32))
+        return R4D_NO(RAD_E_DTYPE);
+    if (y.stride[1] != 1 || x.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    long rows = 0;
+    for (long p = 0; p < m;) {
+        const long h = (long)((const int32_t*)crd.data)[2 * (long)crd.stride[0] + p * (long)crd.stride[1]];
+        const long w = (long)((const int32_t*)crd.data)[3 * (long)crd.stride[0] + p * (long)crd.stride[1]];
+        if (h <= 0 || w <= 0 || h * w > m - p) return R4D_NO(RAD_E_SHAPE);
+        rows += ((h + K - 1) / K) * ((w + K - 1) / K);
+        p += h * w;
+    }
+    if (rows != y.shape[0]) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)rows);
+    if (x.dtype == RAD_BF16)
+        return R4D_EMIT(stream, ds41_pack3x3_kernel<RAD_BF16>, grid, dim3(256), 0, x.data,
+                        (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1],
+                        y.data, (long)y.stride[0], m, N, K);
+    return R4D_EMIT(stream, ds41_pack3x3_kernel<RAD_F32>, grid, dim3(256), 0, x.data,
+                    (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1], y.data,
+                    (long)y.stride[0], m, N, K);
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_token_map(const RadArgs* a, RadStream s) { return token_map_body(a, s); }
@@ -2155,6 +2454,14 @@ extern "C" int r4d_rad_entry_store(const RadArgs* a, RadStream s) { return entry
 extern "C" int r4d_rad_router_scored_topk(const RadArgs* a, RadStream s) {
     return router_scored_body(a, s);
 }
+extern "C" int r4d_rad_router_scored_topk_vl(const RadArgs* a, RadStream s) {
+    return router_scored_vl_body(a, s);
+}
+extern "C" int r4d_rad_ds41_vit_rope2d(const RadArgs* a, RadStream s) {
+    return vit_rope2d_body(a, s);
+}
+extern "C" int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream s) { return pack3x3_body(a, s); }
+extern "C" int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream s) { return span_rows_body(a, s); }
 extern "C" int r4d_rad_embed_lookup_planes(const RadArgs* a, RadStream s) {
     return embed_planes_body(a, s);
 }

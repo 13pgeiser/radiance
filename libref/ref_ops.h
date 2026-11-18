@@ -88,6 +88,12 @@ int ref_silu_mul           (const RadArgs*, RadStream);
 int ref_swiglu_clamped     (const RadArgs*, RadStream);
 int ref_router_sigmoid_topk(const RadArgs*, RadStream);
 int ref_router_scored_topk(const RadArgs*, RadStream);
+int ref_router_scored_topk_vl(const RadArgs*, RadStream);
+/* DeepSeek-V4.1's vision tower: its own 2-D rotary (both axes one ladder) and the aligner's
+ * 3x3 zero-padded pack, plus the gate's per-row bias swap. */
+int ref_ds41_vit_rope2d(const RadArgs*, RadStream);
+int ref_ds41_pack3x3(const RadArgs*, RadStream);
+int ref_ds41_span_rows(const RadArgs*, RadStream);
 int ref_router_sigmoid_group_topk(const RadArgs*, RadStream);
 int ref_swiglu_step        (const RadArgs*, RadStream);
 int ref_dsa_pool(const RadArgs*, RadStream);
@@ -408,6 +414,10 @@ REF_SHAPE_FN(ref_silu_mul);
 REF_SHAPE_FN(ref_swiglu_clamped);
 REF_SHAPE_FN(ref_router_sigmoid_topk);
 REF_SHAPE_FN(ref_router_scored_topk);
+REF_SHAPE_FN(ref_router_scored_topk_vl);
+REF_SHAPE_FN(ref_ds41_vit_rope2d);
+REF_SHAPE_FN(ref_ds41_pack3x3);
+REF_SHAPE_FN(ref_ds41_span_rows);
 REF_SHAPE_FN(ref_router_sigmoid_group_topk);
 REF_SHAPE_FN(ref_swiglu_step);
 REF_SHAPE_FN(ref_dsa_pool);

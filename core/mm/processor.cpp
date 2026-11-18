@@ -56,7 +56,31 @@ static const float kMuseDefaultMean[3] = { 0.5f, 0.5f, 0.5f };
 static const float kMuseDefaultStd[3]  = { 0.5f, 0.5f, 0.5f };
 
 int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
-    /* Only the requested noncausal Mistral3/Ministral3 wrapper selects this new path. */
+    /* DeepSeek-V4.1's own tower (vision_config.model_type deepseek_v41_vision): 14-pixel patches,
+     * a 3x3 aligner (downsample_ratio 3), pad to a multiple of 14 on grey 127, ((u / 255) - 0.5) /
+     * 0.5 in bf16, patches (channel, y, x) raster order. The prompt holds ONE placeholder id
+     * (image_token_id, 129264) expanded into the span; the span's rows are the aligner's rows plus
+     * learned image_start / image_end / image_newline vectors (types 0..3). max_image_tokens caps
+     * a span's LLM rows, so the preprocessor shrinks a picture until its aligner grid fits:
+     * n_llm_h * (n_llm_w + 1) + 2. */
+    if (!std::strcmp(rad_meta_gets(&m, "vision_config.model_type", ""), "deepseek_v41_vision")) {
+        family = Family::DeepSeek41;
+        patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 14);
+        merge = (int32_t)rad_meta_geti(&m, "vision_config.downsample_ratio", 3);
+        temporal = 1;
+        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
+        max_image_tokens = (int32_t)rad_meta_geti(&m, "vision_config.max_image_tokens", 1024);
+        image_token = rad_meta_gets(&m, "processor.image_token", "<image>");
+        mean[0] = mean[1] = mean[2] = 0.5f;
+        stdv[0] = stdv[1] = stdv[2] = 0.5f;
+        image_min_pixels = (int64_t)rad_meta_geti(&m, "vision_config.min_pixels", 295936);
+        /* The aligner's cap: max_image_tokens rows of 14*downsample pixels a side is the largest
+         * grid a span may hold. The build shrinks a picture to it (image_processor.py 46-66). */
+        const int64_t cap = (int64_t)max_image_tokens * merge * merge * patch * patch;
+        image_max_pixels = video_max_pixels = cap;
+        video_min_pixels = image_min_pixels;
+        return check(why);
+    }
     if (!std::strcmp(rad_meta_gets(&m, "model_type", ""), "mistral3") &&
         !std::strcmp(rad_meta_gets(&m, "text_config.model_type", ""), "ministral3") &&
         !std::strcmp(rad_meta_gets(&m, "vision_config.model_type", ""), "pixtral") &&
@@ -475,6 +499,15 @@ int VisionConfig::check(std::string* why) const {
     if (max_frames < min_frames)
         return no("max_frames " + std::to_string(max_frames) + " is below min_frames " +
                   std::to_string(min_frames));
+    if (family == Family::DeepSeek41 &&
+        (patch != 14 || merge != 3 || temporal != 1 || tok_image < 0 || max_image_tokens < 1 ||
+         image_token.empty()))
+        return no("DeepSeek-V4.1 requires 14-pixel patches, downsample 3, an image token id and "
+                   "max_image_tokens");
+    if (family == Family::DeepSeek41)
+        for (int i = 0; i < 3; ++i)
+            if (!std::isfinite(mean[i]) || !std::isfinite(stdv[i]))
+                return no("DeepSeek-V4.1 requires finite image means and deviations");
     if (family == Family::Pixtral &&
         (patch != 14 || merge != 2 || temporal != 1 || tok_image < 0 ||
          pixtral_longest_edge < factor() || pixtral_longest_edge % factor() ||
@@ -2254,6 +2287,120 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
     return RAD_OK;
 }
 
+/* DeepSeek-V4.1's ViT grid plan, image_processor.py's plan_image_grid + safe_resize: sides ceil
+ * to whole patches, then the largest aspect-preserving multiple of patch * downsample whose span
+ * n_llm_h * (n_llm_w + 1) + 2 fits vision_max_image_tokens (solve_resize_ratio's formula). */
+static int64_t ds41_side(int64_t px, int64_t cell) { return px / cell + (px % cell ? 1 : 0); }
+
+static void ds41_plan(int64_t h, int64_t w, int64_t p, int64_t merge, int64_t max_n, int64_t* bh,
+                      int64_t* bw) {
+    *bh = *bw = 0;
+    if (h <= 0 || w <= 0 || max_n <= 3) return;
+    const int64_t cell = p * merge;
+    int64_t ch = (h + p - 1) / p * p, cw = (w + p - 1) / p * p;
+    if (ds41_side(ch, cell) * (ds41_side(cw, cell) + 1) + 2 <= max_n) {
+        *bh = ch;
+        *bw = cw;
+        return;
+    }
+    const double r = (double)h / (double)w;
+    const double mw = std::sqrt((double)(max_n - 2) / r + 0.25) - 0.5;
+    const double mh = mw * r;
+    if (mw < 1.0) {
+        *bh = (max_n - 2) / 2 * cell;
+        *bw = cell;
+        return;
+    }
+    if (mh < 1.0) {
+        *bh = cell;
+        *bw = (max_n - 3) * cell;
+        return;
+    }
+    const double beta = std::min(std::floor(mw) * (double)cell / (double)w,
+                                 std::floor(mh) * (double)cell / (double)h);
+    *bh = std::max<int64_t>(1, (int64_t)((double)h * beta / (double)p)) * p;
+    *bw = std::max<int64_t>(1, (int64_t)((double)w * beta / (double)p)) * p;
+}
+
+/* DeepSeek-V4.1's image: grow under min_pixels by sqrt, pad to the planned size on grey 127,
+ * ((u / 255) - 0.5) / 0.5 in bf16, patches (channel, y, x) in raster order. The span is one
+ * placeholder id repeated with its type array, as image_token_types writes it. */
+int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
+    const VisionConfig& c = cfg_;
+    if (!out || f.h <= 0 || f.w <= 0 || (int64_t)f.h * f.w > c.max_source_pixels ||
+        f.rgb.size() != (uint64_t)f.h * f.w * 3) {
+        if (why) *why = "invalid DeepSeek-V4.1 RGB frame or source pixel limit exceeded";
+        return RAD_E_INVAL;
+    }
+    int64_t h = f.h, w = f.w;
+    if (w * h < c.image_min_pixels) {
+        const double s = std::sqrt((double)c.image_min_pixels / (double)(w * h));
+        w = (int64_t)((double)w * s);
+        h = (int64_t)((double)h * s);
+    }
+    int64_t bh = 0, bw = 0;
+    ds41_plan(h, w, c.patch, c.merge, c.max_image_tokens, &bh, &bw);
+    if (bh <= 0 || bw <= 0 || (bh / c.patch) * (bw / c.patch) > c.max_patches) {
+        if (why) *why = "DeepSeek-V4.1 image is empty after resize or exceeds one encoder pass";
+        return RAD_E_INVAL;
+    }
+    Frame padded;
+    pad_bicubic(f, (int32_t)bw, (int32_t)bh, 127, &padded);
+    auto it = std::make_shared<Item>();
+    it->kind = Kind::Image;
+    it->grid_t = 1;
+    it->grid_h = (int32_t)(bh / c.patch);
+    it->grid_w = (int32_t)(bw / c.patch);
+    it->rope_1d = true;
+    it->patch_raster = true;
+    finish_item(c, it.get());
+    /* gemm_nt_bias stages 8-wide; 3*14*14 = 588 is not a multiple of 8. The extra columns stay
+     * zero (the pixel buffer is value-initialised below). */
+    it->patch_dim = (it->patch_dim + 7) & ~7LL;
+    it->rows_h = (it->grid_h + c.merge - 1) / c.merge;
+    it->rows_w = (it->grid_w + c.merge - 1) / c.merge;
+    it->seg_rows = it->rows_h * it->rows_w;
+    uint16_t lut[3][256];
+    for (int ch = 0; ch < 3; ++ch)
+        for (int v = 0; v < 256; ++v)
+            lut[ch][v] = rad_f32_to_bf16((float)v * (2.0f / 255.0f) - 1.0f);
+    const int64_t raw = 3LL * c.temporal * c.patch * c.patch, tail = it->patch_dim - raw;
+    it->pixels.resize((size_t)it->n_patch * it->patch_dim, 0);
+    auto* dst = it->pixels.data();
+    for (int py = 0; py < it->grid_h; ++py)
+        for (int px = 0; px < it->grid_w; ++px) {
+            for (int ch = 0; ch < 3; ++ch)
+                for (int y = 0; y < c.patch; ++y)
+                    for (int x = 0; x < c.patch; ++x)
+                        *dst++ = lut[ch][padded.rgb[
+                            ((size_t)(py * c.patch + y) * bw + px * c.patch + x) * 3 + ch]];
+            dst += tail;
+        }
+    it->seg_at.push_back(0);
+    it->types.push_back(0);
+    it->row_tokens.push_back((int32_t)it->expand.size());
+    it->expand.push_back(c.tok_image);
+    for (int32_t y = 0; y < it->rows_h; ++y) {
+        for (int32_t x = 0; x < it->rows_w; ++x) {
+            it->types.push_back(1);
+            /* Every span position is an explicit placeholder row: the span's embeddings are
+             * assembled by type (image rows from the encoder, the rest from the learned table),
+             * so the whole span stages from Item::embd as one flat run. */
+            it->row_tokens.push_back((int32_t)it->expand.size());
+            it->expand.push_back(c.tok_image);
+        }
+        it->types.push_back(2);
+        it->row_tokens.push_back((int32_t)it->expand.size());
+        it->expand.push_back(c.tok_image);
+    }
+    it->types.push_back(3);
+    it->row_tokens.push_back((int32_t)it->expand.size());
+    it->expand.push_back(c.tok_image);
+    content_key(*it, &it->key_hi, &it->key_lo);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
 /* NVIDIA's Nemotron-H Omni image processor: one tile, sized by radio_size, resized with torch's
  * antialiased bicubic on float pixels (none when the size already fits). */
 int Processor::image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
@@ -2446,6 +2593,7 @@ int Processor::image_from(const Frame& f, std::shared_ptr<Item>* out, std::strin
     }
     if (c.family == Family::Gemma4) return image_gemma4(f, c.image_soft_tokens, out, why);
     if (c.family == Family::Pixtral) return image_pixtral(f, out, why);
+    if (c.family == Family::DeepSeek41) return image_deepseek41(f, out, why);
     if (c.family == Family::Lfm2) return image_lfm2(f, out, why);
     if (c.family == Family::Glm5Next) return image_glm5next(f, out, why);
     if (c.family == Family::Radio) return image_radio(f, out, why);

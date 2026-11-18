@@ -29,6 +29,7 @@
 #include <rad_kv_fp8.h>
 
 #include "ds41_walk_geom.h"
+#include "ds41_vision.h"
 
 #include <algorithm>
 #include <cmath>
@@ -438,6 +439,10 @@ struct Model {
     std::map<rad_weight, rad_weight>   wsc;
     std::map<rad_weight, const char*>  wdt;
     std::map<rad_weight, int64_t>      wrb;
+    /* The vision tower (config's vision_config): its encoder pass writes `vis.out` rows, which the
+     * processor stages into the image-span token rows. Declared at TP1, replicated, like every
+     * 0.9 GiB tower. */
+    Ds41Vision vis;
     /* The quantiser each dense GEMM waits for (linear()): the op and the K its pair was declared at. */
     std::map<rad_op, IqrQOp>           qops;
     rad_buf iqr_q8 = 0, iqr_s8 = 0;   /* [max_tok, widest K] i8; [max_tok, widest K / 128] f32 */
@@ -495,6 +500,7 @@ static const char* ckpt_name(const char* declared) {
         { "indexer.proj.weight", "attn.indexer.weights_proj.weight" },
         { "ffn_gate_inp.weight", "ffn.gate.weight" },
         { "exp_probs_b.bias", "ffn.gate.bias" },
+        { "exp_probs_b_vl.bias", "ffn.gate.bias_vl" },
         { "ffn_gate_shexp.weight", "ffn.shared_experts.w1.weight" },
         { "ffn_up_shexp.weight", "ffn.shared_experts.w3.weight" },
         { "ffn_down_shexp.weight", "ffn.shared_experts.w2.weight" },
@@ -1083,6 +1089,10 @@ static void moe_names(Model& m, int l, MoeFP8::Src* s) {
     auto& nm = m.nm;
     s->router = ckpt_name(nm.f("blk.%d.ffn_gate_inp.weight", l));
     s->router_bias = ckpt_name(nm.f("blk.%d.exp_probs_b.bias", l));
+    s->router_bias_vl = m.release
+        ? (l < m.c.n_layer ? nm.ckpt("layers.%d.ffn.gate.bias_vl", l)
+                           : nm.ckpt("mtp.%d.ffn.gate.bias_vl", l - (int)m.c.n_layer))
+        : ckpt_name(nm.f("blk.%d.exp_probs_b_vl.bias", l));
     s->shared_mlp_gate = ckpt_name(nm.f("blk.%d.ffn_gate_shexp.weight", l));
     s->shared_mlp_up = ckpt_name(nm.f("blk.%d.ffn_up_shexp.weight", l));
     s->shared_mlp_down = ckpt_name(nm.f("blk.%d.ffn_down_shexp.weight", l));
@@ -1123,12 +1133,19 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * release's, which the core derives from its config.json and tokenizer as
          * inference/engram.py does at load (core/format/engram.h). One layout either way. */
         const char* tab = m.release ? "engram." : "deepseek41.ple.";
+        /* The GGUF carries these three as flattened arrays (one row a bucket a layer); the
+         * release lays one layer's values in the row at its own index, so the piece is one row
+         * (the declared weight's own shape), not the ngram/heads of rows the GGUF packs. */
+        const int mult0 = m.release ? (int)pi : (int)(pi * c.ngram);
+        const int64_t multn = m.release ? 1 : c.ngram;
+        const int head0 = m.release ? (int)pi : (int)(pi * H);
+        const int64_t headn = m.release ? 1 : H;
         DS_TRY(map_rows(b, nm.f("blk.%d.engram_mult", l),
-                        { { nm.ckpt("%slayer_multipliers", tab), (int)(pi * c.ngram), c.ngram } }));
+                        { { nm.ckpt("%slayer_multipliers", tab), mult0, multn } }));
         DS_TRY(map_rows(b, nm.f("blk.%d.engram_vsz", l),
-                        { { nm.ckpt("%shead_vocab_sizes", tab), (int)(pi * H), H } }));
+                        { { nm.ckpt("%shead_vocab_sizes", tab), head0, headn } }));
         DS_TRY(map_rows(b, nm.f("blk.%d.engram_off", l),
-                        { { nm.ckpt("%shead_offsets", tab), (int)(pi * H), H } }));
+                        { { nm.ckpt("%shead_offsets", tab), head0, headn } }));
         L.e_mult = decl_w(b, nm.f("blk.%d.engram_mult", l), RAD_I64, { c.ngram },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         L.e_vsz = decl_w(b, nm.f("blk.%d.engram_vsz", l), RAD_I64, { H }, RAD_ACCESS_PER_TOKEN,
@@ -2221,6 +2238,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The drafter after everything the trunk step issues (llama_fp8's rule: declaration order is
      * liveness, and its passes run behind the step). */
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
+    /* The vision tower last: its blocks are separate movement units after every language layer. */
+    DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd, (int)c.n_layer));
     rad_note(b, "DeepSeek-V4.1: %lld layers, hc %lld, window %lld, %zu kv sources, %zu index "
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
@@ -2399,6 +2418,16 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         if (batch->draft_pass > 0) dsp_query(x, m, batch);
         else dsp_context(x, m, batch);
+        return;
+    }
+    /* An encoder pass: one image's patches through the tower, no text tokens and no KV. */
+    if (batch->enc_n_patch > 0) {
+        if (!m.vis.on) {
+            rad_step_fail(x, "deepseek41: an encoder pass and no vision tower is declared (the "
+                             "container carries no vision_config, or declare ran at max_enc_patches 0)");
+            return;
+        }
+        m.vis.step(x, batch);
         return;
     }
     const auto& c = m.c;
@@ -2795,6 +2824,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         out->draft_depth = (int)blk;
         out->draft_depth_fixed = 1;
     }
+    /* The tower downsamples 3x3 patches into one row, so a media pass stages whole rows: the
+     * engine and rad-convert trim --mm-max-patches to a multiple of merge*merge (9). */
+    const int64_t vd = rad_meta_geti(meta, "vision_config.downsample_ratio", 0);
+    if (vd > 1 && vd <= 8) out->enc_merge = (int)(vd * vd);
     return RAD_OK;
 }
 

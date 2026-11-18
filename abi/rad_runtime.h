@@ -298,6 +298,12 @@ typedef struct RadBatch {
     const int32_t* enc_seg_h;
     const int32_t* enc_seg_w;
 
+    /* [n_tok] i32 device: 1 for a token inside an image span (every row of the span -- the aligner
+     * row, image_start, image_end and image_newline), 0 for text. The MoE gate selects experts by
+     * `bias_vl` on those rows (router_scored_topk_vl) and by `bias` elsewhere. Null on a step with
+     * no image span, and the gate then runs its unmasked select. */
+    const int32_t* vl_mask;
+
     /* ================================================ scored steps */
 
     /* Non-zero when every row the sampler wants is a scored row (a /v1/systemone question: the raw
