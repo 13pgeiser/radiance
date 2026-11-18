@@ -4,7 +4,7 @@
  *
  * The table is what the exl3i importer writes for
  *
- *   token_embd.weight  exl3i src=<ourq level of the embedding> codebook=mul1i8 [rows=r16]
+ *   token_embd.weight  exl3i src=<ourq level of the embedding> codebook=mad [rows=r16]
  *
  * W = diag(svh) . Hb_n . (W_hat . Hb_k) . diag(suh) in radiance's [rows = n_vocab, cols = n_embd] view, W_hat the
  * trellis (16 x 16 tiles, one 16-row strip a record row, its tiles in k order). The output Hadamard runs over 128
@@ -21,7 +21,7 @@
  * order); the host row runs the oracle's own functions. Both give the oracle's bits (tests/embed_exl3i_test.cpp: host
  * row == exl3i_decode_rows + RNE bf16 in every bit; tests/embed_exl3i_gpu_test.hip: device row == host row).
  *
- *   params    M (tokens), n_embd (% 128), n_vocab (% 128), m (the rate 16 K: even, 2 .. 128), codebook (mul1, mul1i8 or mad),
+ *   params    M (tokens), n_embd (% 128), n_vocab (% 128), m (the rate 16 K: even, 2 .. 128), codebook (mad),
  *             r16 (0 / 1: the encoding's /r16 row order)
  *   operands  tokens (in i32 [M]), record (w u32 [n_vocab / 16, n_embd / 16 * m / 2]), suh (w f16 [1, n_embd]),
  *             svh (w f16 [n_vocab, 1]), x (out bf16 [M, n_embd])
