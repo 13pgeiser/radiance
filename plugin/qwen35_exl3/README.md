@@ -1,5 +1,7 @@
 # qwen35_exl3 -- the Qwen3.5 / 3.6 / 3.8 dense architecture with EXL3-V3 weights
 
+One codebook for the exl3i weights: **mad** (mul1 and mul1i8 are retired; a container that names one is refused at load).
+
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
 EXL3-V3 weights (plugin `exl3i`). Radiance 2.1.0, plugin ABI 40. It declares the model's graph (the names map, the
 blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` and the token table is `embed_exl3i`.
@@ -12,7 +14,7 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
 - **The linears**: each EXL3-V3 weight is served through `exl3i_dense` at the rate its container carries (any rate in
   1/8 steps), with codebook mad (the one codebook; mul1 and mul1i8 are retired and refused at load), and the activation mode of its `exl3.act.<weight>` key (f16, a8t, a8g<N>).
   `exl3_dense_op.h` checks each weight's encoding and picks its mode; a mode no kernel serves fails the load by name.
-- **The token embedding**: `token_embd.weight` as an exl3i trellis table (`embed_exl3i`, codebook mul1i8 or mad, rows
+- **The token embedding**: `token_embd.weight` as an exl3i trellis table (`embed_exl3i`, codebook mad, rows
   natural or R16), as a table-quantised fwht128 table (`embed_tq`), or as a plain bf16 table.
 - **The head**: `output.weight` as an exl3i head in R16 row order (the rows of the head are stored permuted), and the
   drafter's candidates rescored against it by `exl3i_rerank` (on one rank only; `QWEN35_EXL3_RERANK=0` turns it off).
