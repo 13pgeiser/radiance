@@ -1,6 +1,6 @@
 # qwen35_exl3 -- the Qwen3.5 / 3.6 / 3.8 dense architecture with EXL3-V3 weights
 
-One codebook for the exl3i weights: **mad** (mul1 and mul1i8 are retired; a container that names one is refused at load).
+One codebook for the exl3i weights: **mad**.
 
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
 EXL3-V3 weights (plugin `exl3i`). Radiance 2.1.0, plugin ABI 40. It declares the model's graph (the names map, the
@@ -12,7 +12,7 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   layers, the gated MLP, rmsnorm, rope. The blocks are `rad_block_attn_gated_exl3.h`, `rad_block_gdn_exl3.h`,
   `rad_block_mlp_exl3.h`.
 - **The linears**: each EXL3-V3 weight is served through `exl3i_dense` at the rate its container carries (any rate in
-  1/8 steps), with codebook mad (the one codebook; mul1 and mul1i8 are retired and refused at load), and the activation mode of its `exl3.act.<weight>` key (f16, a8t, a8g<N>).
+  1/8 steps), with codebook mad (the one codebook), and the activation mode of its `exl3.act.<weight>` key (f16, a8t, a8g<N>).
   `exl3_dense_op.h` checks each weight's encoding and picks its mode; a mode no kernel serves fails the load by name.
 - **The token embedding**: `token_embd.weight` as an exl3i trellis table (`embed_exl3i`, codebook mad, rows
   natural or R16), as a table-quantised fwht128 table (`embed_tq`), or as a plain bf16 table.
@@ -24,7 +24,7 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   fusions off, a comma list of `addnorm`, `gdn`, `qk`, `gate` selects which). The A8 activation quantiser (AQ) feeds the linears its rows directly
   (`QWEN35_EXL3_AQ=0` and `QWEN35_EXL3_AQ_XB=0` turn it off, the second for the decode band's mad GEMV).
 
-Not served on this branch: the V1 / V2 `exl3` containers (their op `exl3_dense` has no provider here: they stay on
+Not served on this branch: the V1 / V2 `exl3` containers (no importer for them in this tree; they stay on
 `qc-exl3-ladder`). Tensor parallel: the exl3i weights serve at one rank; the rerank and the embedding gather need the
 whole row on every rank.
 
