@@ -403,7 +403,12 @@ void exl3i_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int 
             memcpy(out + (tn * kt + tk) * W, tiles + (tk * nt + tn) * W, (size_t)W * 4);
 }
 
-/* Operand -> its plane, checked against the encoding and the geometry: *q the operand, rows / cols / m the weight's. */
+/* Operand -> its plane, checked against the encoding and the geometry: *q the operand, rows / cols / m the
+ * weight's, in the op's (per rank) geometry. Under tensor parallelism the planes are this rank's slice of the
+ * container's (the loader cuts a single-plane declaration in the plane's own elements, core/format/share.cpp):
+ * a row shard's record is [N / 16, words(K)] of N the rank's rows, a column shard's words(K) of the rank's K, the
+ * suh / suh.1 numel the rank's K, the svh numel the rank's N; the whole weight (world 1, a replicated R16 head)
+ * has the container's extents. The op geometry is the slice, so the checks run against it. */
 static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,
                  const RadTensor* planes, int n_planes, int64_t* rows, int64_t* cols, int* m, int* r16) {
     static const char* const role[EXL3I_N_OPD] = { 0, "record", "suh", "svh", "suh.1", 0, 0 };
@@ -415,20 +420,20 @@ static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc
     Exl3iGeom g;
     if (exl3i_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
     if (g.m != em || g.cb != ecb) return RAD_E_DTYPE;
-    if (g.N != er || g.K != ec) return RAD_E_SHAPE;
+    if (g.N > er || g.K > ec || er % g.N || ec % g.K) return RAD_E_SHAPE;
     if (operand == EXL3I_OPD_SUH1 && !stacked) return RAD_E_SHAPE;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, role[operand]) != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2) return RAD_E_SHAPE;
     if (operand == EXL3I_OPD_RECORD) {
         if (planes[0].dtype != RAD_U32) return RAD_E_DTYPE;
-        if (planes[0].shape[0] != er / 16 || planes[0].shape[1] != exl3i_row_words(ec, em)) return RAD_E_SHAPE;
+        if (planes[0].shape[0] != g.N / 16 || planes[0].shape[1] != exl3i_row_words(g.K, em)) return RAD_E_SHAPE;
     } else {
         if (planes[0].dtype != RAD_F16) return RAD_E_DTYPE;
-        if (planes[0].shape[0] * planes[0].shape[1] != (operand == EXL3I_OPD_SVH ? er : ec)) return RAD_E_SHAPE;
+        if (planes[0].shape[0] * planes[0].shape[1] != (operand == EXL3I_OPD_SVH ? g.N : g.K)) return RAD_E_SHAPE;
     }
-    *rows = er;
-    *cols = ec;
+    *rows = g.N;
+    *cols = g.K;
     *m = em;
     return RAD_OK;
 }
@@ -589,7 +594,9 @@ static int aq_check(int operand, const RadParam* p, int n_p, const RadEncoding* 
     if (operand < EXL3I_AQ_S0 || operand >= EXL3I_AQ_S0 + EXL3I_AQ_MAX_PLANES) return RAD_E_UNSUPPORTED;
     if (exl3i_aq_parse(p, n_p, &M, &K, &planes_n, &pre) != RAD_OK) return RAD_E_SHAPE;
     if (exl3i_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
-    if (ec != K) return RAD_E_SHAPE;
+    /* The producer's K is the consumer's K as the consumer's rank reads it (its suh's numel): a column-sharded
+     * consumer's container has the full K, the plane holds the rank's slice, checked below. */
+    (void) er; (void) ec;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, "suh") != 0 && strcmp(enc->plane[sel[0]].role, "suh.1") != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2 || planes[0].dtype != RAD_F16) return RAD_E_DTYPE;

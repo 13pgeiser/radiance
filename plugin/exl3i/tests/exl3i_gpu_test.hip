@@ -444,6 +444,90 @@ static void test_t2() {
     std::printf("D T2 vs nt_pass at M 600: %d pairs, %d not byte-identical\n", n, bad);
 }
 
+// ============================================================================= G: TP slices
+// The op geometry is the rank's (rows over `world` for a row shard, K for a column shard), the planes the
+// core's dense cut of the container's (the record by 16-row groups, by word per record row; suh / suh.1 / svh
+// along their axes). The hooks accept the slice and transpose it (the tiles are block-local, so the slice's
+// transpose is the transposed slice), and the launch computes the slice's rows (row shard) or the partial dot
+// over the rank's K (column shard) of the full oracle.
+static void test_tp_slices() {
+    const int m = 40, cb = EXL3I_CB_MAD, N = 512, K = 512, W = 2;
+    Weight w = make_weight(m, cb, N, K, false);
+    RadEncoding e;
+    exl3i_encoding_make(m, cb, 0, N, K, &e);
+    const int64_t words = exl3i_row_words(K, m);
+    int n = 0, bad = 0;
+    for (bool col : { false, true })
+    for (int rank : { 0, 1 }) {
+        const int64_t nr = col ? N : N / W;   // the rank's rows
+        const int64_t nk = col ? K / W : K;   // the rank's K
+        // the core's dense share of each plane
+        std::vector<uint32_t> rec((size_t)(nr / 16) * exl3i_row_words(nk, m));
+        if (col)
+            for (int64_t t = 0; t < N / 16; ++t)
+                std::memcpy(rec.data() + t * exl3i_row_words(nk, m), w.rec.data() + t * words + rank * exl3i_row_words(nk, m),
+                            exl3i_row_words(nk, m) * 4);
+        else
+            std::memcpy(rec.data(), w.rec.data() + rank * (nr / 16) * words, rec.size() * 4);
+        std::vector<uint16_t> suh(col ? w.suh.begin() + rank * (K / W) : w.suh.begin(),
+                                  col ? w.suh.begin() + (rank + 1) * (K / W) : w.suh.end());
+        std::vector<uint16_t> svh(col ? w.svh.begin() : w.svh.begin() + rank * (N / W),
+                                  col ? w.svh.end() : w.svh.begin() + (rank + 1) * (N / W));
+        Params pa(1, nr, nk, rate_s(m).c_str(), exl3i_codebook_name(cb), "f16");
+        // the hooks over the slice, operand by operand (as the loader runs them)
+        struct { int opd, plane; const void* data; uint32_t dt; int64_t r, c; } ops[3] = {
+            { EXL3I_OPD_RECORD, EXL3I_PLANE_RECORD, rec.data(), RAD_U32, nr / 16, exl3i_row_words(nk, m) },
+            { EXL3I_OPD_SUH, EXL3I_PLANE_SUH, suh.data(), RAD_F16, 1, nk },
+            { EXL3I_OPD_SVH, EXL3I_PLANE_SVH, svh.data(), RAD_F16, nr, 1 },
+        };
+        void* d[3] = { nullptr, nullptr, nullptr };
+        bool ok = true;
+        for (int i = 0; i < 3 && ok; ++i) {
+            RadTensor pl = tensor((void*)ops[i].data, ops[i].dt, ops[i].r, ops[i].c);
+            RadLayout L;
+            int sel = ops[i].plane;
+            if (PI.row->layout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, &pl, 1, &L) != RAD_OK) { ok = false; break; }
+            std::vector<char> buf((size_t)L.bytes);
+            if (PI.row->relayout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, &pl, 1, buf.data(), L.bytes) != RAD_OK) { ok = false; break; }
+            std::vector<char> back(ops[i].r * rad_enc_row_bytes(ops[i].dt, ops[i].c));
+            RadTensor pb = pl; pb.data = back.data();
+            if (PI.row->unrelayout(pa.p.data(), (int)pa.p.size(), ops[i].opd, &e, &sel, buf.data(), L.bytes, &pb, 1) != RAD_OK) { ok = false; break; }
+            if (std::memcmp(back.data(), ops[i].data, back.size())) { ok = false; break; }
+            d[i] = upload(buf.data(), buf.size());
+        }
+        char tag[160];
+        std::snprintf(tag, sizeof tag, "G %s shard rank %d [%lld, %lld]", col ? "col" : "row", rank, (long long)nr, (long long)nk);
+        if (!ok) { fail(std::string(tag) + ": the layout hooks refused the slice"); ++bad; continue; }
+        // the launch: the row shard reads the full x and writes the rank's rows; the column shard reads the
+        // rank's own input (its per-rank K) and writes the partial over its K
+        Run r{ 1, RAD_F16, RAD_F16, 0, false };
+        void* dx = nullptr;
+        std::vector<float> xf = make_x(r, (int)nk, &dx);
+        Weight w2 = w; w2.N = nr; w2.K = nk;
+        std::vector<char> y;
+        int rc = launch(PI, pa, w2, d[0], d[1], nullptr, d[2], r, dx, &y, EXL3I_DT_TILES, nr / 16, exl3i_row_words(nk, m));
+        dfree(d[0]); dfree(d[1]); dfree(d[2]); dfree(dx);
+        if (rc != RAD_OK) { fail(std::string(tag) + ": the launch refused"); ++bad; continue; }
+        double se = 0, sr = 0;
+        std::vector<double> ref((size_t)nr);
+        for (int64_t i = 0; i < nr; ++i) {
+            double s = 0;
+            for (int k = 0; k < nk; ++k)
+                s += (double)xf[k] * w.W[(size_t)(col ? i : rank * nr + i) * K + (col ? rank * nk + k : k)];
+            ref[i] = s; sr += s * s;
+        }
+        const double rms = std::sqrt(sr / ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float v = out_val(y, RAD_F16, i);
+            se += (double)(v - ref[i]) * (v - ref[i]);
+        }
+        const double rel = std::sqrt(se / ref.size()) / rms;
+        if (rel > 2e-3) { char s2[128]; std::snprintf(s2, sizeof s2, "%s: rel rms err %.3g", tag, rel); fail(s2); ++bad; }
+        ++n;
+    }
+    std::printf("G TP slices: %d launches (row / column shard, ranks 0 / 1), %d failed\n", n, bad);
+}
+
 // ============================================================================= F: refusals
 static void test_refusals() {
     int n = 0, bad = 0;
@@ -511,6 +595,7 @@ int main(int argc, char** argv) {
     test_rates();
     test_shapes();
     test_t2();
+    test_tp_slices();
     test_refusals();
     std::printf("EXL3I GPU TEST %s", FAILS ? "FAIL" : "PASS");
     if (FAILS) std::printf(" (%d)", FAILS);

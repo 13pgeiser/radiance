@@ -33,8 +33,10 @@
  * and a rate below 1 reads its 0-bit steps salted (exl3i_decode.h). The file is the format; a reader that does not
  * know a rate refuses the encoding.
  *
- * Note: a TABLE plane goes whole to every slice of the weight, so a tensor-parallel split would hand each rank the
- * whole record; the kernel's layout hook must cut its rank's rows (not done: V3 serves at TP1). */
+ * Note: a TABLE plane of a weight declared over several planes goes whole to every slice; the dense op declares each
+ * exl3i plane as its own single-plane weight, which the loader cuts in the plane's own elements (core/format/share.cpp)
+ * -- the record by 16-row groups, suh / suh.1 along K, svh along the rows -- so a tensor-parallel split is the rank's
+ * planes, and the kernel's layout hook (plugin/exl3i/nt.c) checks and transposes them at the op's per-rank geometry. */
 #ifndef EXL3I_ENCODING_H
 #define EXL3I_ENCODING_H
 
