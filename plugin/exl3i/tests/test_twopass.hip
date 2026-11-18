@@ -572,6 +572,7 @@ static void test_refusals() {
         t[0] = tensor(dx, RAD_F16, 4096, 256); t[1] = tensor(d8.rec, EXL3I_DT_TILES, 16, exl3i_row_words(256, 40));
         t[2] = tensor(d8.suh, RAD_F16, 1, 256); t[3] = tensor(d8.svh, RAD_F16, 256, 1); t[5] = tensor(dy2, RAD_BF16, 4096, 256);
         a.p = p8.p.data();
+        a.n_p = 6;
         const int64_t sb = RA->scratch(&a);
         a.scratch_bytes = sb;
         want(RA->launch(&a, nullptr), RAD_E_SCRATCH, "launch: 4096 rows in a band sized at 512");
