@@ -49,9 +49,7 @@ set_tests_properties(exl3i_plan_tab_test PROPERTIES LABELS "host")
 
 # The two-pass prefill's host test (tests/exl3i_twopass_host_test.c): the planes' layout, the passes' lane arithmetic, the
 # arena, nt.c / rows.c's dispatch with the device launchers stubbed. No device. With libr4d in the tree it also checks
-# the int8 plane against radiance's own r4d_fp8_frag.h; EXL3I_XREF_C=<rad-exl3-mix>/v3/infer/ref/exl3i_ref.c adds the
-# quantizer side's oracle as a cross-check.
-set(EXL3I_XREF_C "" CACHE FILEPATH "rad-exl3-mix's v3/infer/ref/exl3i_ref.c, for the host test's oracle cross-check")
+# the int8 plane against radiance's own r4d_fp8_frag.h.
 set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c nt.c rows.c rerank.c
     embed_exl3i.cpp embed_tq.cpp  # rows.c's table lists the two embedding gathers, so their objects link here too
     ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
@@ -60,11 +58,6 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../libr4d/r4d_fp8_frag.h)
   list(APPEND EXL3I_TP_SRC tests/exl3i_twopass_frag.cpp)
 else()
   list(APPEND EXL3I_TP_DEFS EXL3I_NO_LIBR4D)
-endif()
-if(EXL3I_XREF_C AND EXISTS "${EXL3I_XREF_C}")
-  list(APPEND EXL3I_TP_SRC tests/exl3i_twopass_xref.c)
-  list(APPEND EXL3I_TP_DEFS EXL3I_HAVE_XREF)
-  set_source_files_properties(tests/exl3i_twopass_xref.c PROPERTIES COMPILE_DEFINITIONS "EXL3I_XREF_C=\"${EXL3I_XREF_C}\"")
 endif()
 add_executable(exl3i_twopass_host_test ${EXL3I_TP_SRC})
 target_include_directories(exl3i_twopass_host_test PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests)

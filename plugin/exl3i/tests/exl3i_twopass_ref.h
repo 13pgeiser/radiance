@@ -12,10 +12,6 @@
 extern "C" {
 #endif
 
-/* A state's int8 grid index in mul1i8: q = clamp(rint(f32(mul1 value) / (4 K_INV)), +-127) (the oracle's rounding,
- * before its fp16(q x 4 K_INV)). */
-int exl3i_ref_q8(uint32_t state);
-
 /* The int8 grid's step of the A8 plane: WS = 4 K_INV (mad's grid; the same step as mul1i8's). */
 float exl3i_ref_a8_ws(int cb);
 

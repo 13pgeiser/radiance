@@ -1,6 +1,6 @@
 /* exl3i_encoding.h -- EXL3-V3's weight encoding, "exl3i": the EXL3 trellis at any rate K = m / 16 (m even, 2..128: the
- * fractional rates, 1/8 steps, sub-1 K), in the plain mul1 codebook, its int8-rounded form (mul1i8) or in mad.
- * Header-only; owner Q.
+ * fractional rates, 1/8 steps, sub-1 K), in its one codebook, mad. (The plain mul1 and its int8-rounded form mul1i8 were
+ * retired on 11-17: a transform that names them is refused.) Header-only; owner Q.
  *
  * Why not the canonical "exl3" encoding (exl3_encoding.h): that one keeps one K-bit symbol a weight in a uK plane, which
  * needs a whole number of bits a weight. At a fractional rate, position i of a tile takes D(i) = KA or KA + 1 bits,
@@ -8,12 +8,10 @@
  * every row, so no core dtype and block makes a TILED plane of it. The record does: exllamav3's own tile stream.
  *
  *   scheme     "exl3i"
- *   transform  "<codebook>/h128/k<rate>"      "mul1/h128/k2.25", "mul1i8/h128/k0.5", "mul1i8/h128/k4": the codebook
- *                                              (mul1, or mul1i8: each value rounded to the int8 grid, what V3's int8
- *                                              GEMM multiplies and what our quantizer searched with, or mad: IQR's
- *                                              computed code on mul1i8's int8 grid, "mad/h128/k2.625", version 4:
- *                                              a reader older than that refuses it), the rotation
- *                                              (Hadamard block 128, both sides), the rate in canonical %g form
+ *   transform  "<codebook>/h128/k<rate>"      "mad/h128/k2.625", "mad/h128/k0.5": the codebook (mad: IQR's computed
+ *                                              code on the int8 grid; version 4: a reader older than that refuses
+ *                                              it), the rotation (Hadamard block 128, both sides), the rate in
+ *                                              canonical %g form
  *   plane 0    codes   u1  TILED [1 x cols]   one bit a row, zero: the core's encoding rule wants a "codes" plane
  *                                              first; this scheme's data is the record (plane 1)
  *   plane 1    record  u32 TABLE [rows/16 x (cols/16) m/2]
@@ -25,7 +23,7 @@
  *   plane 3    svh     f16 TILED [1 x 0]      output scales
  *   plane 4    suh.1   f16 TILED [0 x 1]      STACKED gate_up only: the up half's input scales
  *
- * Row order (version 3): a transform ending "/r16" ("mul1i8/h128/k4/r16") says the weight's rows are stored in R16
+ * Row order (version 3): a transform ending "/r16" ("mad/h128/k4/r16") says the weight's rows are stored in R16
  * order (the output head): stored row s holds vocabulary row ((s >> 4) & 7) N / 8 + (s >> 7) 16 + (s & 15), i.e.
  * each 128-row Hadamard block takes one 16-row run from each eighth of the rows (rows a multiple of 128, not stacked).
  * The codes were searched in that basis, so the order stays; the kernel writes output s at that row. A reader older
@@ -92,6 +90,19 @@ static inline int exl3i_encoding_make_r16(int m, int cb, int stacked, int64_t ro
     rad_enc_copy_str(out->transform, t);
     return RAD_OK;
 }
+/* The retired codebook a transform names ("mul1", "mul1i8" or "mul1i4" before the "/"), or null: such an encoding is
+ * refused at load (the readers' RAD_E_FORMAT); this names it in the refusal's message. */
+static inline const char* exl3i_retired_codebook(const RadEncoding* e) {
+    static const char* const names[] = { "mul1i8", "mul1i4", "mul1" };
+    unsigned i;
+    if (!e || !rad_enc_is(e, EXL3I_SCHEME)) return 0;
+    for (i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        const size_t n = strlen(names[i]);
+        if (!strncmp(e->transform, names[i], n) && e->transform[n] == '/') return names[i];
+    }
+    return 0;
+}
+
 /* Read one back: RAD_E_UNSUPPORTED when the scheme is not exl3i (a decoder answers that and the core asks the next);
  * RAD_E_FORMAT when it says exl3i but is not exactly what exl3i_encoding_make writes for some rate, codebook,
  * stacking and shape; RAD_OK with the fields filled (any pointer may be null). */
