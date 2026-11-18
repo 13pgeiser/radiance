@@ -630,9 +630,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
             if (m.tok_bits < 1 || m.tok_bits > 8) return RAD_E_DTYPE;
         } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, EXL3I_SCHEME)) {
-            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mul1i8 | mad [rows=r16]` */
+            /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mad [rows=r16]` */
             int st = 0;
             int64_t er = 0, ec = 0;
+            if (const char* ret = exl3i_retired_codebook(&te)) {
+                fprintf(stderr, "qwen35_exl3: token_embd.weight is exl3i in the retired codebook %s (exl3i serves mad only): "
+                                "refused at load\n", ret);
+                return RAD_E_FORMAT;
+            }
             if (exl3i_encoding_read_r16(&te, &m.tok_m, &m.tok_cb, &st, &er, &ec, &m.tok_r16) != RAD_OK || st ||
                 er != g.n_vocab_all || ec != g.n_embd) {
                 fprintf(stderr, "qwen35_exl3: token_embd is exl3i but not a [%lld, %lld] unstacked table\n",
