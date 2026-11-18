@@ -226,12 +226,19 @@ extern "C" int r4d_shape_ds41_vit_rope2d(const RadParam* p, int n_p, int operand
 extern "C" int r4d_shape_ds41_pack3x3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), m = pi(p, n_p, "merge", 3);
     if (M <= 0 || n <= 0 || m < 2 || m > 8) return RAD_E_UNSUPPORTED;
-    const int64_t mm = m * m;
-    if ((M % mm) != 0) return RAD_E_UNSUPPORTED;
+    /* No M % merge^2 test. The band is resolved at its upper bound, and issue re-runs this
+     * function at the real M: a grid of h*w patches is not a multiple of merge^2, and the
+     * kernel pads. The output row count comes from the coordinates, which a shape probe does
+     * not have, so the description only has to admit the input. */
     const uint32_t D = dt_act(p, n_p, "dtype");
+    /* The output row count is the sum of padded grids, not M/merge^2: a grid of h*w patches
+     * pads to ceil(h/merge)*ceil(w/merge) rows, and the coordinates carry h and w. The kernel
+     * checks that sum against y. A shape probe has no coordinates, so it cannot name the row
+     * count; it only has to admit the input. */
     const RadOpdDesc l[] = {
         opd(D, M, n),                    /* h: M patches of n */
-        opd(D, M / mm, mm * n),          /* packed: one row per merge block */
+        opd_idx(4, M, 80),               /* coord: origin, grid height, grid width */
+        opd(D, M, m * m * n),            /* packed: at most one row a patch */
     };
     R4D_PICK(l);
 }

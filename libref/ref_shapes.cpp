@@ -4532,11 +4532,10 @@ int ref_ds41_pack3x3_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), m = gi(p, n_p, "merge", 3);
     if (M <= 0 || n <= 0 || m < 2 || m > 8) return RAD_E_UNSUPPORTED;
-    const int64_t mm = m * m, R = M;
-    if ((R % mm) != 0) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(D, { M, n });                                         /* h: M patches of n */
-    o.t(D, { R / mm, mm * n });                               /* packed: one row per merge block */
+    o.t_idx({4, M}, 80, -1, 0);                               /* coord: origin, height, width */
+    o.t(D, { M, m * m * n });                                 /* packed: at most one row a patch */
     return o.finish("ds41_pack3x3", operand, out);
 }
 
