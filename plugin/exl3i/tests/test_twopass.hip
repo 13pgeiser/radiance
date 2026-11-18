@@ -402,10 +402,10 @@ static void test_a8_planes() {
 static void test_t2_planes() {
     int n = 0, bad = 0;
     const int rates[] = { 2, 14, 32, 40, 64, 84, 112, 128 };
-    for (int cb : { 3 })
+    for (int cb : { (int)EXL3I_CB_MAD })
         for (int m : rates) {
-            const int N = cb == 3 ? 512 : 256, K = 256, M = 512;   // stacked (mad): the seam on T2's 256-column block
-            Weight w = make_weight(m, cb, N, K, cb == 3);
+            const int N = cb == (int)EXL3I_CB_MAD ? 512 : 256, K = 256, M = 512;   // stacked (mad): the seam on T2's 256-column block
+            Weight w = make_weight(m, cb, N, K, cb == (int)EXL3I_CB_MAD);
             Params pa(M, N, K, rate_s(m).c_str(), exl3i_codebook_name(cb), "f16");
             Dev d;
             if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, "B hooks")) continue;
