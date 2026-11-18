@@ -68,13 +68,11 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
      * (N = 2 * g.n_ff per rank; the kernel's stacked path reads the suh.1 plane for the up half) */
     const int64_t gu_parts[2] = {g.n_ff, g.n_ff};
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_gate_up.weight", l), 2 * g.n_ff, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.gate,
-                                  2, gu_parts, &wt_gate_up));
+                                  RAD_SHARD_ROW, grp_layer(l), 2, gu_parts, &wt_gate_up));
 
     /* down projection: col-sharded, N = g.n_embd, K = g.n_ff */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ffn_down.weight", l), g.n_embd, g.n_ff,
-                                  RAD_SHARD_COL, grp_layer(l), src.down,
-                                  0, nullptr, &wt_down));
+                                  RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_down));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),

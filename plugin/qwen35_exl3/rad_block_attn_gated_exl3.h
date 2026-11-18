@@ -104,11 +104,11 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
 
     /* EXL3 projection weights */
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_qg.weight", l), qg_dim, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.qg, 0, nullptr, &wt_qg));
+                                  RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_qg));
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_k.weight", l), kv_dim, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.k, 0, nullptr, &wt_k));
+                                  RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_k));
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_v.weight", l), kv_dim, g.n_embd,
-                                  RAD_SHARD_ROW, grp_layer(l), src.v, 0, nullptr, &wt_v));
+                                  RAD_SHARD_ROW, grp_layer(l), 0, nullptr, &wt_v));
     RAD_ARCH_TRY(exl3_act_same("attn qg / k / v", l, {&wt_qg, &wt_k, &wt_v}));
 
     w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32,  {g.head_dim},
@@ -117,7 +117,7 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_output.weight", l), g.n_embd, q_dim,
-                                  RAD_SHARD_COL, grp_layer(l), src.o, 0, nullptr, &wt_o));
+                                  RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_o));
 
     /* ops */
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
