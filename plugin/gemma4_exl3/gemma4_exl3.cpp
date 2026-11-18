@@ -1477,10 +1477,14 @@ struct G4Junction {
                     wp ? RAD_W(wp) : RAD_NONE, sc ? RAD_W(sc) : RAD_NONE);
     }
     /* Rows [r0, r0 + n), without the all-reduce: a slice of the prefill overlap, whose reduction
-     * rode the second lane. A slice is above every decode band, so no bf16 row. */
+     * rode the second lane. A slice is above every decode band, so an a4 linear reads no bf16 row
+     * there (y_hi is its band); an EXL3 linear reads the bf16 row on every row (y_hi is max_tok),
+     * so the slice writes it: without it the EXL3 linears of a tensor-parallel prefill read a
+     * stale row. */
     void step_rows(RadCtx* c, int64_t E, int64_t r0, int64_t n) const {
         RAD_ISSUE_N(c, op, n, brow_slice(x, r0, n, E), res ? brow_slice(res, r0, n, E) : RAD_NONE,
-                    RAD_W(w), brow_slice(q8, r0, n, E), brow_slice(s8, r0, n, sw), RAD_NONE,
+                    RAD_W(w), brow_slice(q8, r0, n, E), brow_slice(s8, r0, n, sw),
+                    y && r0 + n <= y_hi ? brow_slice(y, r0, n, E) : RAD_NONE,
                     wp ? RAD_W(wp) : RAD_NONE, sc ? RAD_W(sc) : RAD_NONE);
     }
 };

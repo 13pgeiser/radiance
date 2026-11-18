@@ -218,6 +218,37 @@ void test_a_kv_head_shared_by_some_ranks_is_refused() {
     printf("  -> OK (two ranks declare, four refused)\n");
 }
 
+/* The prefill overlap (two ranks, a step past two slices) issues the junctions as row slices. An EXL3 linear reads
+ * the bf16 norm row on every row, so each slice writes that row (the junction's out_bf16): without it the EXL3
+ * linears of a tensor-parallel prefill read a stale row. The test fails if no slice is issued at all. */
+void test_overlap_slices_write_the_bf16_row() {
+    printf("[TEST] the tensor-parallel prefill overlap's junction slices write the bf16 row the exl3i linears read...\n");
+    fill_container(0, 12, 40);
+    RadBuilder b;
+    RadModelMeta meta = base_meta();
+    RadBuildCtx ctx = build_ctx(0, 2);
+    ctx.max_tok = 4096;   /* past two slices of the overlap */
+    assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+    const int64_t T = 2048;
+    const int32_t out[1] = { (int32_t)(T - 1) };
+    RadBatch batch{};
+    batch.phase = RAD_PHASE_PREFILL; batch.n_tok = T; batch.n_seq = 1; batch.max_q_len = T;
+    batch.max_ctx_len = T; batch.n_out = 1; batch.out_ids = out;
+    RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &batch;
+    gemma4_exl3::step(&c, &batch);
+    int slices = 0, without = 0;
+    for (const auto& i : c.issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (!o || o->op != "rmsnorm_quant_i8g" || i.n < 0 || i.n >= T) continue;
+        ++slices;
+        if (i.opd.size() < 6 || i.opd[5].kind != RAD_OPK_BUF || i.opd[5].handle == 0) ++without;
+    }
+    printf("  junction slices %d, without the bf16 row %d\n", slices, without);
+    assert(slices > 0);
+    assert(without == 0);
+    printf("  -> OK\n");
+}
+
 void test_act_modes_reach_the_op() {
     printf("[TEST] exl3.act.* keys reach the op as act...\n");
     fill_container(0, 12, 40);
@@ -307,6 +338,7 @@ int main() {
     test_container_declares_exl3i_ops();
     test_tp_two_and_four_declare_each_rank_s_share();
     test_a_kv_head_shared_by_some_ranks_is_refused();
+    test_overlap_slices_write_the_bf16_row();
     test_act_modes_reach_the_op();
     test_step_issues_the_exl3_ops();
     test_mixed_container();
