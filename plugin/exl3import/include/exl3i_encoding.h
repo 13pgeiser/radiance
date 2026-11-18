@@ -2,7 +2,7 @@
  * fractional rates, 1/8 steps, sub-1 K), in its one codebook, mad. A transform that names any other codebook is
  * refused. Header-only; owner Q.
  *
- * Why not the canonical "exl3" encoding (exl3_encoding.h): that one keeps one K-bit symbol a weight in a uK plane, which
+ * Why not a TILED plane of the trellis: the plain `exl3` encoding keeps one K-bit symbol a weight in a uK plane, which
  * needs a whole number of bits a weight. At a fractional rate, position i of a tile takes D(i) = KA or KA + 1 bits,
  * and under the 1/8-step patterns the 16 positions a weight row owns in a tile do not even sum to the same count on
  * every row, so no core dtype and block makes a TILED plane of it. The record does: exllamav3's own tile stream.

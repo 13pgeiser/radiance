@@ -1,6 +1,6 @@
 # exl3i -- EXL3-V3 linears and token embeddings on gfx1201
 
-One codebook: **mad** (since 11-17; mul1 and mul1i8 are retired and refused at load).
+One codebook: **mad**.
 
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
 to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance 2.1.0, plugin ABI 40, interface version 5
@@ -20,7 +20,7 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
 Codebook: **mad** (IQR's computed code on the int8 grid, byte-sum form; the linears, the A8 path and the token table). Any other
-codebook name (mul1, mul1i8, mul1i4: retired) is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding
+codebook name is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding
 read), so a container that names one fails at load.
 
 Per-weight activation modes come from the container's `exl3.act.<weight>` key (`include/exl3_act.h`): `f16`, `a8t`,
