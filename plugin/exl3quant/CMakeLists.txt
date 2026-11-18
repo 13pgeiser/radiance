@@ -27,8 +27,7 @@ set(EXL3QUANT_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3_quant.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exl3_src.cpp
     ${EXL3IMPORT}/common/exl3_decode.c
-    ${EXL3IMPORT}/common/exl3i_decode.c
-    ${EXL3IMPORT}/common/exl3_layout.c)
+    ${EXL3IMPORT}/common/exl3i_decode.c)
 set(EXL3QUANT_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${EXL3IMPORT}/common
@@ -46,7 +45,6 @@ target_compile_options(exl3quant PRIVATE -ffp-contract=off)
 # The quantiser through its plugin ABI: a synthetic level (fractional trellises, stamp.json), imported and decoded
 # against the fixture's own numbers.
 add_executable(exl3quant_test tests/exl3quant_test.cpp
-    ${EXL3IMPORT}/common/exl3_layout.c
     ${EXL3IMPORT}/common/exl3_decode.c
     ${EXL3IMPORT}/common/exl3i_decode.c)
 set_source_files_properties(${EXL3IMPORT}/common/exl3_decode.c

@@ -3,7 +3,7 @@
  * Implements out-of-tree architecture plugin for ABI 40 (radiance 2.1.0).
  * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
  * (rad_block_gdn_exl3.h, rad_block_attn_gated_exl3.h, rad_block_mlp_exl3.h),
- * replacing projection gemm_nt declarations with dense EXL3 op (exl3_dense).
+ * replacing projection gemm_nt declarations with the dense EXL3-V3 op (exl3i_dense).
  *
  * Media and speculation are stock radiance's, unchanged: the vision tower and the scatter
  * of its rows (arch/common/rad_block_vit.h, bf16, as qwen35_bf16 declares them: only when the container
@@ -108,7 +108,7 @@ static Model g_model[MAX_RANKS];
 /* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2, unchanged but for what this trunk does not
  * have: no prefetch beside all-reduces (exl3i weights serve at tp 1), and candidates are rescored against a copy of
  * the original lm_head the recipe adds (`dflash.rerank_head`, below) instead of the target's head (logit_rerank reads
- * an fp8 or int8 head; this one is exl3 / exl3i or bf16) -- or, with no copy and an exl3i head, against that head
+ * an fp8 or int8 head; this one is exl3i or bf16) -- or, with no copy and an exl3i head, against that head
  * itself by exl3i_rerank. The draft head (`dflash.draft_head`, the block's) maps the
  * checkpoint's lm_head too, so both come from the bf16 original whatever head the trunk imports. Its geometry, KV
  * group (the window, at absolute layers base_layer..), activations, the selector's planes and the drafter declaration
@@ -206,7 +206,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
     dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* The rescoring head: logit_rerank reads fp8 or int8 rows and this trunk's head is exl3 / exl3i, so
+    /* The rescoring head: logit_rerank reads fp8 or int8 rows and this trunk's head is exl3i, so
      * the container may carry its own copy, `dflash.rerank_head.weight`, made by the recipe from the checkpoint's
      * lm_head -- the original bf16 one, never the trunk's quantised output.weight (which is an import of its own) --
      * as `codes=i8 group=128 scale=f16 clamp=sym` or block fp8. Then the coarse head proposes kRerankR candidates and
@@ -458,7 +458,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *
      * A layer may instead hold them as one trellis weight, ssm_ab: a's rows, b's, then the first rows of a
      * again up to a multiple of 128 (the quantizer's LDLQ takes 128s; the padding is stored and its outputs unread),
-     * one row per value head each. It is mapped for every GDN layer; a layer whose ssm_ab is an exl3 / exl3i weight (a
+     * one row per value head each. It is mapped for every GDN layer; a layer whose ssm_ab is an exl3i weight (a
      * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. */
     const int64_t ab_pair = 2 * n_head_v_all;
     const int64_t ab_rows = (ab_pair + 127) / 128 * 128;
@@ -480,7 +480,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             int64_t sh[RAD_MAX_RANK] = {0};
             uint32_t rk = 0;
             if (rad_weight_encoding(b, nm.f("blk.%d.ssm_ab.weight", l), &enc, sh, &rk) == RAD_OK &&
-                (rad_enc_is(&enc, EXL3_SCHEME) || rad_enc_is(&enc, EXL3I_SCHEME))) {
+                rad_enc_is(&enc, EXL3I_SCHEME)) {
                 if (rk != 2 || sh[0] != ab_rows || sh[1] != g.n_embd) {
                     fprintf(stderr, "qwen35_exl3: blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
                             (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);

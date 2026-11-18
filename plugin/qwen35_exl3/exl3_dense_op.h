@@ -1,7 +1,6 @@
 #ifndef EXL3_DENSE_OP_H
 #define EXL3_DENSE_OP_H
 
-#include "exl3_encoding.h"
 #include "exl3i_encoding.h"
 #include "exl3_act.h"
 #include "exl3i_abi.h"   /* AQ: exl3i_actq's operands, EXL3I_AQ_* */
@@ -16,19 +15,13 @@
 
 namespace qwen35_exl3 {
 
-/* One-line op name switch for dense EXL3 projections */
-#ifndef EXL3_DENSE_OP_NAME
-#define EXL3_DENSE_OP_NAME "exl3_dense"
-#endif
-
-constexpr const char* kExl3DenseOp = EXL3_DENSE_OP_NAME;
-/* EXL3-V3's weights (include/exl3i_encoding.h: any rate in 1/8 steps, mad) go to their own op, served by the
- * exl3i kernel library (include/exl3i_abi.h); a container may mix them with exl3 weights, weight by weight. */
+/* The dense op for EXL3-V3's weights (include/exl3i_encoding.h: any rate in 1/8 steps, mad), served by the
+ * exl3i kernel library (include/exl3i_abi.h). */
 constexpr const char* kExl3iDenseOp = "exl3i_dense";
 
 /* Holds declared weight handles for an EXL3 linear projection */
 struct Exl3DenseWeight {
-    rad_weight w_codes = 0;
+    rad_weight w_codes = 0;   /* exl3i: the record plane */
     rad_weight w_suh = 0;
     rad_weight w_svh = 0;
     rad_weight w_suh1 = 0; /* optional, present when stacked */
@@ -36,13 +29,12 @@ struct Exl3DenseWeight {
     /* BF16 fallback if unquantized */
     rad_weight w_bf16 = 0;
 
-    bool is_exl3 = false;   /* exl3 OR exl3i: a trellis weight with suh / svh, served by a dense EXL3 op */
-    bool is_exl3i = false;  /* exl3i: w_codes is the record plane, the op exl3i_dense */
+    bool is_exl3 = false;   /* an exl3i trellis weight with suh / svh, served by the dense op */
+    bool is_exl3i = false;  /* the op is exl3i_dense (== is_exl3: exl3i is the only trellis scheme served) */
     char rate[16] = "";     /* exl3i: the rate's canonical text */
     int bits = 4;
-    int codebook = EXL3_CB_MUL1;
-    const char* cb_name = "mul1";
-    const char* dtype_str = "exl3k4";
+    int codebook = EXL3I_CB_MAD;
+    const char* cb_name = "mad";
     char act[EXL3_ACT_STR] = "f16";   /* the activation mode (exl3_act.h), from the container's metadata */
 };
 
@@ -100,46 +92,32 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
     RadEncoding enc{};
     int64_t logical_shape[RAD_MAX_RANK] = {0};
     uint32_t rank = 0;
-    int bits = 4;
-    int codebook = EXL3_CB_MUL1;
     int stacked = 0;
 
     /* The encoding is the container entry's: at convert time the recipe decides it, at load time
      * it is the entry itself. Querying the checkpoint's source name would answer bf16 (the
      * checkpoint's own) and fall every weight back to a gemm_nt. */
     int status = rad_weight_encoding(b, name, &enc, logical_shape, &rank);
-    const bool v3 = status == RAD_OK && rad_enc_is(&enc, EXL3I_SCHEME);
-    if (status == RAD_OK && (rad_enc_is(&enc, EXL3_SCHEME) || v3)) {
-        out->is_exl3 = true;
-        if (v3) {
-            int m = 0, cb = 0;
-            int64_t er = 0, ec = 0;
-            if (exl3i_encoding_read(&enc, &m, &cb, &stacked, &er, &ec) != RAD_OK) {
-                std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight with an encoding exl3i does not serve "
-                                     "(mad, any rate in 1/8 steps): refused at load\n", name);
-                return RAD_E_FORMAT;
-            }
-            if (er != rows || ec != cols) {   /* this rank's share: a split of the record is not written yet */
-                std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld]: "
-                                     "exl3i weights serve whole (tensor parallelism 1)\n", name, (long long)er,
-                             (long long)ec, (long long)rows, (long long)cols);
-                return RAD_E_SHAPE;
-            }
-            out->is_exl3i = true;
-            exl3i_rate_str(m, out->rate);
-            out->bits = m;   /* exl3i: 16 K */
-            out->codebook = cb;
-            out->cb_name = exl3i_codebook_name(cb);
-            out->dtype_str = "exl3i";
-        } else {
-            if (exl3_encoding_read(&enc, &bits, &codebook, &stacked) != RAD_OK) {
-                return RAD_E_FORMAT;
-            }
-            out->bits = bits;
-            out->codebook = codebook;
-            out->cb_name = exl3_codebook_name(codebook);
-            out->dtype_str = exl3_gemm_dtype(bits);
+    if (status == RAD_OK && rad_enc_is(&enc, EXL3I_SCHEME)) {
+        int m = 0, cb = 0;
+        int64_t er = 0, ec = 0;
+        if (exl3i_encoding_read(&enc, &m, &cb, &stacked, &er, &ec) != RAD_OK) {
+            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight with an encoding exl3i does not serve "
+                                 "(mad, any rate in 1/8 steps): refused at load\n", name);
+            return RAD_E_FORMAT;
         }
+        if (er != rows || ec != cols) {   /* this rank's share: a split of the record is not written yet */
+            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld]: "
+                                 "exl3i weights serve whole (tensor parallelism 1)\n", name, (long long)er,
+                         (long long)ec, (long long)rows, (long long)cols);
+            return RAD_E_SHAPE;
+        }
+        out->is_exl3 = true;
+        out->is_exl3i = true;
+        exl3i_rate_str(m, out->rate);
+        out->bits = m;   /* exl3i: 16 K */
+        out->codebook = cb;
+        out->cb_name = exl3i_codebook_name(cb);
         if (exl3_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
 
         /* Enforce 128-alignment */
@@ -147,37 +125,30 @@ inline int decl_exl3_weight(RadBuilder* b, const char* name, int64_t rows, int64
             return RAD_E_SHAPE;
         }
 
-        /* The plane views: `source` names the logical weight these planes are a view OF -- the
-         * builder answers the weight's encoding from it (a null source would look up the
-         * 'name.codes' view itself, find nothing, and hand the hook a plain single-plane
-         * encoding it cannot read). The 6th parameter (the checkpoint's source name) is for the
-         * name map only; the encoding is the container entry's. */
+        /* The record table: one row a 16 weight rows, (cols / 16) m / 2 words. `source` names the
+         * logical weight these planes are a view OF -- the builder answers the weight's encoding from it
+         * (a null source would look up the 'name.record' view itself, find nothing, and hand the hook a
+         * plain single-plane encoding it cannot read). The 6th parameter (the checkpoint's source name)
+         * is for the name map only; the encoding is the container entry's. */
         RadWeightDecl dc{};
         dc.source = name;
-        dc.planes = "codes";
-        dc.dtype = exl3_codes_dtype(bits);
+        dc.planes = "record";
+        dc.dtype = RAD_U32;
         dc.rank = 2;
-        dc.shape[0] = rows;
-        dc.shape[1] = cols;
+        dc.shape[0] = rows / 16;
+        dc.shape[1] = exl3i_row_words(cols, m);
         dc.access = RAD_ACCESS_PER_TOKEN;
         dc.shard = shard;
         dc.group = grp;
         if (n_parts > 0 && parts) {
             dc.n_row_parts = n_parts;
-            for (int i = 0; i < n_parts; ++i) dc.row_parts[i] = parts[i];
-        }
-        if (out->is_exl3i) {   /* the record table: one row a 16 weight rows, (cols / 16) m / 2 words */
-            dc.planes = "record";
-            dc.dtype = RAD_U32;
-            dc.shape[0] = rows / 16;
-            dc.shape[1] = exl3i_row_words(cols, out->bits);
-            for (int i = 0; i < dc.n_row_parts; ++i) {
-                if (dc.row_parts[i] % 16) return RAD_E_SHAPE;
-                dc.row_parts[i] /= 16;
+            for (int i = 0; i < n_parts; ++i) {
+                if (parts[i] % 16) return RAD_E_SHAPE;
+                dc.row_parts[i] = parts[i] / 16;
             }
         }
         char wname[256];
-        snprintf(wname, sizeof wname, "%s.%s", name, out->is_exl3i ? "record" : "codes");
+        snprintf(wname, sizeof wname, "%s.record", name);
         out->w_codes = rad_decl_weight(b, wname, &dc);
 
         /* 2. suh [1, K] */
@@ -432,7 +403,7 @@ inline int64_t exl3_aq_xb_row_width(std::initializer_list<std::pair<int64_t, int
     return w;
 }
 
-/* Helper to declare projection op: exl3_dense (if EXL3) or gemm_nt (if BF16). aq (a site that is on, so every consumer
+/* Helper to declare projection op: exl3i_dense (if exl3i) or gemm_nt (if BF16). aq (a site that is on, so every consumer
  * an AQ weight): the op also reads the producer-quantised rows, its planes from aq_plane (exl3i_abi.h). */
 inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K,
                              const char* default_dtype, const Exl3DenseWeight& wt,
@@ -447,13 +418,13 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
             RAD_RANGE("M", 1, max_tok),
             RAD_INT("N", N),
             RAD_INT("K", K),
-            wt.is_exl3i ? RAD_STR("rate", wt.rate) : RAD_STR("dtype", wt.dtype_str),
+            RAD_STR("rate", wt.rate),
             RAD_STR("codebook", wt.cb_name),
-            RAD_STR("act", wt.act),         /* exl3_abi.h v9 / exl3i_abi.h: every declaration, f16 included */
+            RAD_STR("act", wt.act),         /* exl3i_abi.h: every declaration, f16 included */
             RAD_INT("aq_plane", aq_plane),
             RAD_INT("aq_planes", aq ? site->planes : 0)
         };
-        rad_op op = rad_decl_op(b, wt.is_exl3i ? kExl3iDenseOp : kExl3DenseOp, params, aq ? 8 : 6, wts.data(), (int)wts.size());
+        rad_op op = rad_decl_op(b, kExl3iDenseOp, params, aq ? 8 : 6, wts.data(), (int)wts.size());
         /* with aq the rows `a` names are the site's input (Exl3Aq::rows): read for its row count only */
         if (aq && site->aq_xb) return rad::arch::rw(b, op, { in_act, site->aq, site->aq_xb, site->x }, { out_act });
         if (aq) return rad::arch::rw(b, op, { in_act, site->aq, site->x }, { out_act });
