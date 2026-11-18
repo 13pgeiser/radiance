@@ -1,5 +1,7 @@
 # exl3quant -- the `exl3i` quantiser plugin (radiance 2.1.0, plugin ABI 40)
 
+One codebook: **mad** (mul1 and mul1i8 are retired and refused).
+
 The quantiser the `qwen35_exl3` architecture's recipes call for EXL3-V3 weights. It does not quantise: it IMPORTS.
 Our quantizer (rad-exl3-mix `quantize/ourq.py`) writes a level: one directory of fractional-rate trellises in
 exllamav3's layout, plus ourq's `stamp.json`. This plugin reads a level from `src=DIR` into the `exl3i` encoding
