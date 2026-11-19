@@ -999,7 +999,8 @@ TEST(a_child_sees_exactly_its_cards_and_nothing_inherited_widens_it) {
             CHECK_EQ(v, std::string("R4D_SELFTEST_CARDS=0000:03:00.0,0000:23:00.0"));
     }
     CHECK_EQ(rocr, 1);
-    CHECK_EQ(e.size(), (size_t)4);
+    CHECK_EQ(e.size(), (size_t)5);
+    CHECK_EQ(e.back(), "R4D_SELFTEST_PARENT=" + std::to_string((long)getpid()));
 }
 
 TEST(the_child_checks_what_it_was_given) {
@@ -1257,6 +1258,36 @@ TEST(a_killed_child_takes_what_it_started_with_it) {
     }
     if (!dead) ::kill(g, SIGKILL);  /* leave nothing behind, then fail */
     CHECK(dead);
+}
+
+/* The child's parent check: registered, and still the parent that started it, or exit 5. */
+TEST(a_child_whose_parent_is_not_the_one_that_started_it_runs_nothing) {
+    std::string why;
+    CHECK_EQ(r4d_child_parent_ok("4242", true, 4242, &why), (int)R4D_CH_OK);
+    /* The parent died between the spawn and the registration: init or a subreaper adopted it. */
+    CHECK_EQ(r4d_child_parent_ok("4242", true, 1, &why), (int)R4D_CH_ORPHAN);
+    CHECK(why.find("the parent is 1, not 4242") != std::string::npos);
+    CHECK_EQ(r4d_child_parent_ok("4242", false, 4242, &why), (int)R4D_CH_ORPHAN);
+    CHECK(why.find("PR_SET_PDEATHSIG") != std::string::npos);
+    CHECK_EQ(r4d_child_parent_ok(nullptr, true, 4242, &why), (int)R4D_CH_ORPHAN);
+    CHECK_EQ(r4d_child_parent_ok("", true, 4242, &why), (int)R4D_CH_ORPHAN);
+    CHECK_EQ(r4d_child_parent_ok("42x", true, 42, &why), (int)R4D_CH_ORPHAN);
+    CHECK_EQ(r4d_child_parent_ok("-1", true, -1, &why), (int)R4D_CH_ORPHAN);
+
+    /* The parent's side: a fake child that exits 5 is a fault, and the rows behind it never start. */
+    Run r(2, 1);
+    Script orphan;
+    orphan.status = exited(R4D_CH_ORPHAN);
+    orphan.out = "  FAIL  x -- the parent is 1, not 4242: the run that started this child has gone\n";
+    const int f = r.add(req(R4D_PLAN_ONE, 0, 2), orphan);
+    r.add(req(R4D_PLAN_ONE, 0, 2), Script{ 3.0 });
+    for (int i = 0; i < 4; ++i) r.add(req(R4D_PLAN_ONE, 0, 2), Script{ 3.0 });
+    R4DSched& s = r.go();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, f);
+    CHECK(s.fault.why.find("tie its life") != std::string::npos);
+    CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAULT);
+    CHECK_EQ(r.count(R4D_ROW_NOT_RUN), 4);
 }
 
 RAD_TEST_MAIN()

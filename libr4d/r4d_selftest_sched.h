@@ -24,6 +24,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -407,7 +408,7 @@ inline std::vector<std::string> r4d_vis_child_env(const char* const* envp,
                                                   const std::vector<std::string>& bdfs) {
   static const char* drop[] = { "HIP_VISIBLE_DEVICES=", "CUDA_VISIBLE_DEVICES=",
                                 "ROCR_VISIBLE_DEVICES=", "GPU_DEVICE_ORDINAL=",
-                                "R4D_SELFTEST_CARDS=" };
+                                "R4D_SELFTEST_CARDS=", "R4D_SELFTEST_PARENT=" };
   std::vector<std::string> out;
   for (const char* const* e = envp; e && *e; ++e) {
     bool keep = true;
@@ -420,6 +421,8 @@ inline std::vector<std::string> r4d_vis_child_env(const char* const* envp,
   for (size_t i = 0; i < bdfs.size(); ++i) b += (i ? "," : "") + bdfs[i];
   out.push_back("ROCR_VISIBLE_DEVICES=" + u);
   out.push_back("R4D_SELFTEST_CARDS=" + b);
+  // Who the child must find as its parent once it has asked to die with it (r4d_child_parent_ok).
+  out.push_back("R4D_SELFTEST_PARENT=" + std::to_string((long)::getpid()));
   return out;
 }
 
@@ -482,7 +485,38 @@ inline std::string r4d_fault_line(const std::string& out) {
 // its mask (it ran nothing), 4 the device or the runtime failed under it (a status that says so,
 // whatever the row printed). Anything else, or a signal, is a crash. Only 1 is a row result that
 // may be run again; 3, 4 and crashes stop the run.
-enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3, R4D_CH_DEVICE = 4 };
+enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3, R4D_CH_DEVICE = 4,
+       R4D_CH_ORPHAN = 5 };
+
+// The child's check that it will die with the parent, made before any HIP call: the
+// PR_SET_PDEATHSIG registration succeeded (`registered`), and its parent is still the process
+// that started it (`expected`, R4D_SELFTEST_PARENT, against getppid()). The registration covers
+// a parent that dies after it; the parent check covers one that died between the spawn and the
+// registration, when the child was already handed to another parent. R4D_CH_OK, or R4D_CH_ORPHAN
+// with the reason: the child must run nothing.
+inline int r4d_child_parent_ok(const char* expected, bool registered, long ppid, std::string* why) {
+  if (!registered) {
+    if (why) *why = "PR_SET_PDEATHSIG failed";
+    return R4D_CH_ORPHAN;
+  }
+  if (!expected || !*expected) {
+    if (why) *why = "no R4D_SELFTEST_PARENT";
+    return R4D_CH_ORPHAN;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long want = std::strtol(expected, &end, 10);
+  if (errno || end == expected || *end || want <= 0) {
+    if (why) *why = std::string("R4D_SELFTEST_PARENT=") + expected + " is not a pid";
+    return R4D_CH_ORPHAN;
+  }
+  if (ppid != want) {
+    if (why) *why = "the parent is " + std::to_string(ppid) + ", not " + std::to_string(want) +
+                    ": the run that started this child has gone";
+    return R4D_CH_ORPHAN;
+  }
+  return R4D_CH_OK;
+}
 
 // ------------------------------------------------------------------ device faults in the child
 
@@ -1038,6 +1072,12 @@ class R4DSched {
     }
     if (code == R4D_CH_VIS) {
       const std::string why = "the child saw cards outside its mask";
+      note_fault(r, x.pid, x.cards, why);
+      finish(r, R4D_ROW_FAULT, why);
+      return;
+    }
+    if (code == R4D_CH_ORPHAN) {
+      const std::string why = "the child could not tie its life to the parent's";
       note_fault(r, x.pid, x.cards, why);
       finish(r, R4D_ROW_FAULT, why);
       return;

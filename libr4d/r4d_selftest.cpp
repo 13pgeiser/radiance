@@ -105,11 +105,13 @@ static bool sel(const char* name) {
 /* Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards other than
  * the ones it was given and ran nothing, 4 a device or runtime error was returned to it (a plugin
  * entry point's RAD_E_DEVICE, or a HIP error that means the device or runtime failed; see
- * hip_device_error), whatever the case made of it (r4d_selftest_sched.h's R4D_CH_*). Anything
+ * hip_device_error), whatever the case made of it, 5 the child could not make sure it dies with
+ * the parent (r4d_child_parent_ok) and ran nothing (r4d_selftest_sched.h's R4D_CH_*). Anything
  * else, or a signal, is a crash, which the parent reports as a device fault for that row. */
-enum { CH_OK = 0, CH_FAIL = 1, CH_SKIP = 2, CH_VIS = 3, CH_DEVICE = 4 };
+enum { CH_OK = 0, CH_FAIL = 1, CH_SKIP = 2, CH_VIS = 3, CH_DEVICE = 4, CH_ORPHAN = 5 };
 static_assert(CH_OK == R4D_CH_OK && CH_FAIL == R4D_CH_FAIL && CH_SKIP == R4D_CH_SKIP &&
-              CH_VIS == R4D_CH_VIS && CH_DEVICE == R4D_CH_DEVICE, "the scheduler reads these codes");
+              CH_VIS == R4D_CH_VIS && CH_DEVICE == R4D_CH_DEVICE && CH_ORPHAN == R4D_CH_ORPHAN,
+              "the scheduler reads these codes");
 static_assert(RAD_E_DEVICE == kR4DRadEDevice, "r4d_selftest_sched.h restates RAD_E_DEVICE");
 
 static void ok(const char* what, bool cond, const std::string& detail = std::string()) {
@@ -36832,8 +36834,18 @@ int main(int argc, char** argv) {
             std::setvbuf(stdout, nullptr, _IOLBF, 0);
             /* Each child leads its own process group (so the parent's kill reaches anything it
              * starts), which also takes it out of the parent's: a terminal's ^C or a test
-             * runner's kill of the parent no longer reaches it. It dies with the parent instead. */
-            prctl(PR_SET_PDEATHSIG, SIGKILL);
+             * runner's kill of the parent no longer reaches it. It dies with the parent instead:
+             * registered, then checked against the pid the parent gave, before any HIP call, so a
+             * parent that died before the registration is caught too. */
+            const bool reg = prctl(PR_SET_PDEATHSIG, SIGKILL) == 0;
+            std::string why;
+            const int pc = r4d_child_parent_ok(std::getenv("R4D_SELFTEST_PARENT"), reg,
+                                               (long)getppid(), &why);
+            if (pc != CH_OK) {
+                std::printf("  FAIL  %s -- %s\n", g_case, why.c_str());
+                std::fflush(stdout);
+                return pc;
+            }
         }
         if (!load(&pl, path)) return CH_FAIL;
         g_plugin = path;
