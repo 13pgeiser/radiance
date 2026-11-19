@@ -8,7 +8,8 @@
 //   /sys/class/kfd/kfd/topology/nodes/N/gpu_id       0 for a CPU node
 //   /sys/class/kfd/kfd/topology/nodes/N/properties   "key value" lines: location_id, domain,
 //                                                    unique_id, num_sdma_engines, ...
-//   /sys/class/kfd/kfd/proc/<pid>/queues/<q>/type    0 compute, 1 SDMA, 4 SDMA by engine (XGMI)
+//   /sys/class/kfd/kfd/proc/<pid>/queues/<q>/type    0 compute, 1 SDMA, 4 SDMA over XGMI,
+//                                                    5 SDMA on a named engine
 //   /sys/class/kfd/kfd/proc/<pid>/queues/<q>/gpuid
 //
 // Nothing a file does not say is guessed. A count that could not be read is -1, never 0, and a
@@ -40,7 +41,7 @@ struct R4DKfdNode {
   long long cp_queues = -1;
   long long gfx_target_version = -1;
 
-  // The regular (type 1) and by-engine (type 4) SDMA queues the topology reports, kept apart:
+  // The regular (type 1) and XGMI (type 4) SDMA queues the topology reports, kept apart:
   // the driver allocates them from separate pools. -1 when either factor is unknown.
   long long sdma_queues() const {
     return sdma_engines < 0 || sdma_queues_per_engine < 0 ? -1
@@ -228,7 +229,7 @@ inline const R4DKfdNode* r4d_kfd_by_gpu_id(const R4DKfdTopology& t, uint32_t id)
 
 struct R4DKfdQueue {
   uint32_t gpu_id = 0;
-  int type = -1;  // 0 compute, 1 SDMA, 4 SDMA by engine; others as the driver numbers them
+  int type = -1;  // the driver's kfd_queue_type: 0 compute, 1 SDMA, 4 SDMA over XGMI, 5 SDMA by id
 };
 
 enum R4DKfdRead {
@@ -298,8 +299,10 @@ inline bool r4d_kfd_pids(const std::string& root, std::vector<long>* pids, std::
   return true;
 }
 
-// Queues by card and type: [card][0] compute, [1] SDMA, [2] SDMA by engine, [3] any other type.
-// `cards` lists each card's gpu_id; a queue on a gpu_id not listed is not counted here.
+// Queues by card and type: [card][0] compute, [1] SDMA, [2] SDMA over XGMI, [3] any other type.
+// A queue on a named engine (type 5) is counted as SDMA: the driver takes it from the engines the
+// regular queues use, unless the engine is an XGMI one, which no card here has. `cards` lists each
+// card's gpu_id; a queue on a gpu_id not listed is not counted here.
 struct R4DKfdCounts {
   std::vector<std::vector<int>> n;  // [card][4]
   explicit R4DKfdCounts(size_t cards = 0) : n(cards, std::vector<int>(4, 0)) {}
@@ -310,7 +313,7 @@ inline void r4d_kfd_count(const std::vector<R4DKfdQueue>& qs, const std::vector<
   for (const R4DKfdQueue& q : qs)
     for (size_t i = 0; i < cards.size(); ++i) {
       if (cards[i] != q.gpu_id) continue;
-      const int slot = q.type == 0 ? 0 : q.type == 1 ? 1 : q.type == 4 ? 2 : 3;
+      const int slot = q.type == 0 ? 0 : q.type == 1 || q.type == 5 ? 1 : q.type == 4 ? 2 : 3;
       ++c->n[i][(size_t)slot];
     }
 }

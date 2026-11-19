@@ -409,7 +409,7 @@ struct R4DSchedIO {
   virtual std::string output(long pid) = 0;
   virtual double now() = 0;
   virtual void sleep(double s) = 0;
-  // Live queues on each card, [compute, SDMA, SDMA by engine], counted over every process. False
+  // Live queues on each card, [compute, SDMA, XGMI SDMA], counted over every process. False
   // when they cannot all be read.
   virtual bool sample(std::vector<std::array<int, 3>>* per_card, std::string* why) {
     (void)per_card;
@@ -689,7 +689,7 @@ class R4DSched {
             for (const int r : running)
               for (const int k : res[(size_t)r].cards)
                 if (k == c && on < 0) on = r;
-            const std::string what = over1 ? "SDMA" : "SDMA-by-engine";
+            const std::string what = over1 ? "SDMA" : "XGMI SDMA";
             const int have = over1 ? q[(size_t)c][1] : q[(size_t)c][2];
             const int lim = over1 ? b1 : b4;
             note_fault(on, on >= 0 ? res[(size_t)on].pid : 0, std::vector<int>{ c },

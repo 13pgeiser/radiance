@@ -6,7 +6,7 @@
  * Values are written without a trailing newline where the driver writes them that way.
  *
  *   Topology  every card by PCI address with its domain, its gpu_id and unique id, the SDMA
- *             and by-engine SDMA counts kept apart; any partial node makes it unknown
+ *             and XGMI SDMA counts kept apart; any partial node makes it unknown
  *   Queues    by pid, a vanished process is "none", an unreadable one "unknown", never zero
  */
 #include "rad_test.h"
@@ -235,10 +235,12 @@ TEST(live_queues_are_read_by_pid_type_and_card) {
     queue(r, 4242, 3, 1, 3701);
     queue(r, 4242, 10, 4, 3701);
     queue(r, 4242, 11, 0, 44339);
+    queue(r, 4242, 12, 5, 44339);  /* on a named engine: counted with SDMA */
+    queue(r, 4242, 13, 2, 44339);  /* any other type: counted apart */
     std::vector<R4DKfdQueue> qs;
     std::string why;
     REQUIRE_EQ((int)r4d_kfd_queues(r.dir, 4242, &qs, &why), (int)R4D_KFD_OK);
-    REQUIRE_EQ(qs.size(), (size_t)6);
+    REQUIRE_EQ(qs.size(), (size_t)8);
     const std::vector<uint32_t> cards = { 23810, 3701, 33599, 44339 };
     R4DKfdCounts c(cards.size());
     r4d_kfd_count(qs, cards, &c);
@@ -248,6 +250,8 @@ TEST(live_queues_are_read_by_pid_type_and_card) {
     CHECK_EQ(c.n[1][2], 1);
     CHECK_EQ(c.n[2][0] + c.n[2][1] + c.n[2][2] + c.n[2][3], 0);
     CHECK_EQ(c.n[3][0], 1);
+    CHECK_EQ(c.n[3][1], 1);
+    CHECK_EQ(c.n[3][3], 1);
     /* A card the caller does not list is not counted. */
     R4DKfdCounts one(1);
     r4d_kfd_count(qs, { 3701 }, &one);
