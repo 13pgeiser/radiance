@@ -4,25 +4,10 @@
  * even share, declared at the rank's extents (exl3_dense_op.h: the loader cuts the record and its scales); rows that
  * are not an even share (a KV head replicated on some ranks but not all) are refused.
  *
- * Original header, unchanged:
- *
- * gemma4_exl3.cpp -- Gemma 4 dense, bf16, with its vision tower (rad_block_gemma4_vision.h) and,
- * for E2B/E4B, its audio encoder (rad_block_gemma4_audio.h); for the 12B ("unified"), its image and
- * audio embedders in their place (rad_block_gemma4_unified.h).
- *
- * Two attention classes over one residual stream, alternating by layer. A "sliding" layer is
- * sliding-window attention over head_dim 256 with a v projection and standard RoPE; a "global"
- * layer is windowless attention over head_dim 512 with no v projection (k == v) and proportional
- * RoPE (the "head" ladder) over the partial rotary width. Norms are plain RMSNorm, x_hat * w (see
- * declare), with a second norm on each projection's output before its residual, a weightless RMS
- * norm on the value, and a GELU (not SwiGLU) feed-forward. The final logits are soft-capped to
- * cap * tanh(x / cap).
- *
- * Three draft models, whichever the container carries under `draft.`: Google's assistant head (a
- * serial head over the trunk's own cache, the Gemma4Head below), z-lab's DFlash drafter (a
- * five-layer block drafter with its own cache, reading the trunk's residual stream at six layers,
- * arch/common/rad_gemma4_dflash.h; 15 tokens a pass on the 31B), or a DFlash2 drafter such as
- * RedHatAI's gemma-4-31B-it-speculator.dflash2 (arch/common/rad_block_dflash2.h; 7 a pass).
+ * The stock header's prose -- the attention classes, the norms and soft-capped logits, the three
+ * draft models, the vision tower -- is arch/gemma4_bf16/gemma4_bf16.cpp's own; this file copies
+ * that file's content (as of ddcb9c69, "radiance 2.0.0", unchanged since), so read it there. Keep
+ * the copy in step: port its fixes here and regenerate the diff (README.md, "the copy").
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_gemma4_audio.h>
