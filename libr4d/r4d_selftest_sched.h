@@ -1068,8 +1068,9 @@ class R4DSched {
 
 // ------------------------------------------------------------------ the real hands
 
-// posix_spawn with the child narrowed to its cards (r4d_vis_child_env) and its stdout and stderr
-// in a memfd of its own, waitpid without blocking, SIGKILL by pid, and the KFD's live queues on
+// posix_spawn with the child narrowed to its cards (r4d_vis_child_env), leading a process group of
+// its own, and its stdout and stderr in a memfd of its own, waitpid without blocking, SIGKILL to
+// the child's process group, and the KFD's live queues on
 // the run's cards, read under `root` ("" on a real machine). `argv(row)` is the child's command
 // line; argv[0] is the file executed. posix_spawn, not fork: the parent's HIP runtime has threads
 // up, and only exec resets them.
@@ -1103,8 +1104,14 @@ struct R4DProcessIO : R4DSchedIO {
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fd, 1);
     posix_spawn_file_actions_adddup2(&fa, fd, 2);
+    // Each child leads a process group of its own, so a kill reaches anything it started too.
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
     pid_t p = 0;
-    const int rc = posix_spawn(&p, av[0], &fa, nullptr, av.data(), env.data());
+    const int rc = posix_spawn(&p, av[0], &fa, &at, av.data(), env.data());
+    posix_spawnattr_destroy(&at);
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) {
       ::close(fd);
@@ -1122,7 +1129,12 @@ struct R4DProcessIO : R4DSchedIO {
     *err = errno;
     return -1;
   }
-  void kill(long pid) override { ::kill((pid_t)pid, SIGKILL); }
+  // The child's whole process group (it leads one), then the child itself in case the group was
+  // already gone.
+  void kill(long pid) override {
+    ::kill(-(pid_t)pid, SIGKILL);
+    ::kill((pid_t)pid, SIGKILL);
+  }
   bool peek(long pid, std::string* text) override {
     for (const auto& f : fds) {
       if (f.first != pid) continue;

@@ -52,6 +52,7 @@
 #include <dlfcn.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -36815,7 +36816,13 @@ int main(int argc, char** argv) {
         /* Started by the parent, the child writes into a capture the parent searches while it
          * runs: a line at a time, so a FAIL naming a device error is there before the child exits
          * or hangs. ROCr's own fault lines go to stderr, which is unbuffered. */
-        if (std::getenv("R4D_SELFTEST_CARDS")) std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        if (std::getenv("R4D_SELFTEST_CARDS")) {
+            std::setvbuf(stdout, nullptr, _IOLBF, 0);
+            /* Each child leads its own process group (so the parent's kill reaches anything it
+             * starts), which also takes it out of the parent's: a terminal's ^C or a test
+             * runner's kill of the parent no longer reaches it. It dies with the parent instead. */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+        }
         if (!load(&pl, path)) return CH_FAIL;
         g_plugin = path;
 #ifdef RAD_HAVE_HIP

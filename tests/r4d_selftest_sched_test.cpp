@@ -20,6 +20,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <unistd.h>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -1224,6 +1227,36 @@ TEST(a_real_child_s_fault_line_is_seen_while_it_runs) {
     CHECK(not_run >= 15);
     CHECK(took < 5.0);
     CHECK(sh.io.fds.empty());
+}
+
+/* A child that started a process of its own: the kill reaches both, since each child leads its
+ * own process group and the group is what is killed. */
+TEST(a_killed_child_takes_what_it_started_with_it) {
+    Shell sh;
+    sh.cfg.row_timeout = 0.4;
+    const int h = sh.add(req(R4D_PLAN_ONE, 0, 2),
+                         "sleep 60 & echo \"grandchild $!\"; exec sleep 60");
+    R4DSched& s = sh.go();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ((int)s.res[(size_t)h].state, (int)R4D_ROW_FAULT);
+    const std::string& out = s.res[(size_t)h].out;
+    REQUIRE(out.rfind("grandchild ", 0) == 0);
+    const pid_t g = (pid_t)std::atol(out.c_str() + 11);
+    REQUIRE(g > 0);
+    /* Gone, or a zombie waiting for whoever adopted it: never still running. */
+    bool dead = false;
+    for (int i = 0; i < 200 && !dead; ++i) {
+        FILE* f = std::fopen(("/proc/" + std::to_string(g) + "/stat").c_str(), "r");
+        if (!f) { dead = true; break; }
+        char buf[512] = { 0 };
+        const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+        std::fclose(f);
+        const char* rp = std::strrchr(buf, ')');
+        if (n && rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X')) dead = true;
+        else usleep(10000);
+    }
+    if (!dead) ::kill(g, SIGKILL);  /* leave nothing behind, then fail */
+    CHECK(dead);
 }
 
 RAD_TEST_MAIN()
