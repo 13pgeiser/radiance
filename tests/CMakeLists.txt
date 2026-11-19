@@ -46,10 +46,11 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test)
 # relayout_parity_test checks each kernel library's relayout of libquant's planes against a
 # recorded hash of the stored bytes. libr4d's layout sources are host-only, so they are compiled in,
 # with -ffp-contract=off as libr4d uses, so scale conversions round identically.
-# r4d_ar_links_test checks libr4d's header-only link reader, so it needs only the include path.
+# r4d_ar_links_test checks libr4d's header-only link reader, and r4d_kfd_test its KFD topology and
+# queue reader (r4d_kfd.h), so they need only the include path.
 # relayout_iqr_test holds the IQR relayout to the stored form r4d_iqr.h describes, so it also
 # compiles r4d_iqr_layout.cpp.
-set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test)
+set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test r4d_kfd_test relayout_iqr_test)
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
