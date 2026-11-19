@@ -2048,6 +2048,7 @@ int ref_stream_gate_add_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     o.t(D, { M, n });                                   /* v */
     o.t((uint32_t)RAD_F32, { hc * n });                 /* w */
     o.t(D, { M, hc * n });                              /* out */
+    o.t((uint32_t)RAD_I32, { M });                      /* mask, absent for a text batch */
     return o.finish("stream_gate_add", operand, out);
 }
 
