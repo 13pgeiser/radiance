@@ -166,7 +166,9 @@ inline R4DRequest r4d_plan_request(const R4DPlanRow* row, int cards, bool one_ca
 
 // Inherited device filters (HIP_VISIBLE_DEVICES, CUDA_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES,
 // GPU_DEVICE_ORDINAL; null when unset). The parent's own device list already reflects them; this
-// only says whether they are well formed and whether one of them is explicitly empty.
+// only says whether they are well formed and whether one of them is explicitly empty. The check is
+// syntax only: the narrowing comes from the set of cards HIP itself reports to the parent, which
+// is all a child is ever given, so an entry the runtime ignored can only shrink that set.
 struct R4DVisEnv {
   bool empty = false;      // a filter is set to "": no card at all, never every card
   bool malformed = false;  // a filter the parent cannot vouch for: refuse to start GPU children
