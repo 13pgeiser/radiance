@@ -543,6 +543,84 @@ TEST(any_device_or_runtime_fault_stops_the_pass) {
     }
 }
 
+namespace {
+
+int g_rc = 0;
+int g_calls = 0;
+int fake_launch(const void* args, void* stream) { (void)args; (void)stream; ++g_calls; return g_rc; }
+int fake_init(const void* p, int n, int rank, int world, void** inst) {
+    (void)p; (void)n; (void)rank; (void)world; (void)inst;
+    return g_rc;
+}
+
+}  // namespace
+
+/* RAD_E_DEVICE from a guarded entry point marks the child, with nothing printed by the case;
+ * RAD_E_NOMEM, a refused shape and RAD_OK do not. */
+TEST(a_device_status_is_recorded_where_it_is_returned) {
+    using L = R4DStatusGuard<int (*)(const void*, void*)>;
+    using I = R4DStatusGuard<int (*)(const void*, int, int, int, void**)>;
+    r4d_device_fault_reset();
+    auto l = L::wrap(7, fake_launch, "gemm_x");
+    auto in = I::wrap(7, fake_init, "gemm_x");
+    CHECK(l != fake_launch);
+    std::string what;
+    for (const int rc : { 0, -6, -1, -18 }) {  /* ok, RAD_E_NOMEM, RAD_E_SHAPE, RAD_E_UNSUPPORTED */
+        g_rc = rc;
+        CHECK_EQ(l(nullptr, nullptr), rc);
+        CHECK_EQ(in(nullptr, 0, 0, 1, nullptr), rc);
+        CHECK(!r4d_device_fault_seen(&what));
+    }
+    CHECK_EQ(r4d_child_exit(1, 0, false), (int)R4D_CH_FAIL);  /* a mismatch or OOM stays a FAIL */
+    g_rc = kR4DRadEDevice;
+    CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+    REQUIRE(r4d_device_fault_seen(&what));
+    CHECK_EQ(what, std::string("gemm_x returned RAD_E_DEVICE"));
+    CHECK_EQ(r4d_child_exit(0, 0, true), (int)R4D_CH_DEVICE);
+    CHECK_EQ(r4d_child_exit(3, 1, true), (int)R4D_CH_DEVICE);
+    /* The first fault is the one named. */
+    r4d_device_fault_note("later");
+    CHECK(r4d_device_fault_seen(&what));
+    CHECK_EQ(what, std::string("gemm_x returned RAD_E_DEVICE"));
+    r4d_device_fault_reset();
+    CHECK(!r4d_device_fault_seen(&what));
+    /* Each slot calls its own function; no slot or past the table is left as it was. */
+    CHECK(L::wrap(1024, fake_launch, "x") == fake_launch);
+    CHECK(L::wrap(3, nullptr, "x") == nullptr);
+    CHECK_EQ(g_calls, 5);
+}
+
+/* The parent's side: exit 4 with nothing a pattern would catch is a fault and stops the pass;
+ * an out-of-memory FAIL is retried, not a fault. */
+TEST(a_device_exit_status_stops_the_pass_and_oom_does_not) {
+    {
+        Run r(2, 1);
+        Script dev;
+        dev.status = exited(R4D_CH_DEVICE);
+        dev.out = "  FAIL  moe_gather, a column a thread -- rc=-15\n";
+        const int f = r.add(req(R4D_PLAN_ONE, 0, 2), dev);
+        for (int i = 0; i < 6; ++i) r.add(req(R4D_PLAN_ONE, 0, 2), Script{ 3.0 });
+        R4DSched& s = r.go();
+        REQUIRE(s.fault.hit);
+        CHECK_EQ(s.fault.row, f);
+        CHECK(s.fault.why.find("device or runtime error") != std::string::npos);
+        CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAULT);
+        CHECK(r.count(R4D_ROW_NOT_RUN) >= 4);
+    }
+    {
+        Run r(2, 1);
+        Script oom;
+        oom.status = exited(R4D_CH_FAIL);
+        oom.out = "  FAIL  hipMalloc at r4d_selftest.cpp:9: out of memory\n  FAIL  x -- rc=-6\n";
+        const int f = r.add(req(R4D_PLAN_ONE, 0, 2), oom);
+        for (int i = 0; i < 6; ++i) r.add(req(R4D_PLAN_ONE, 0, 2));
+        R4DSched& s = r.go();
+        CHECK(!s.fault.hit);
+        CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAIL);
+        CHECK_EQ(r.count(R4D_ROW_OK), 6);
+    }
+}
+
 /* An ordinary FAIL is not a fault: the pass goes on, and the row can be run again alone. */
 TEST(an_ordinary_failure_does_not_stop_the_pass) {
     Run r(2, 2);

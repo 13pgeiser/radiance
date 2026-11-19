@@ -27,7 +27,9 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <spawn.h>
@@ -475,8 +477,91 @@ inline std::string r4d_fault_line(const std::string& out) {
 // ------------------------------------------------------------------ the scheduler
 
 // Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards outside
-// its mask (it ran nothing). Anything else, or a signal, is a crash.
-enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3 };
+// its mask (it ran nothing), 4 the device or the runtime failed under it (a status that says so,
+// whatever the row printed). Anything else, or a signal, is a crash. Only 1 is a row result that
+// may be run again; 3, 4 and crashes stop the run.
+enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3, R4D_CH_DEVICE = 4 };
+
+// ------------------------------------------------------------------ device faults in the child
+
+// The plugin ABI's RAD_E_DEVICE (rad_types.h): "the device layer refused or faulted". This header
+// does not include the ABI, so the value is restated, and r4d_selftest.cpp checks it.
+constexpr int kR4DRadEDevice = -15;
+
+// A status's meaning where it is returned: RAD_E_DEVICE is a device fault. Every other negative
+// status (a shape refused, RAD_E_NOMEM, a mismatch the case reports) is the row's own result.
+inline bool r4d_rad_status_is_device(int rc) { return rc == kR4DRadEDevice; }
+
+// The child's record of a device or runtime fault: set from any thread (the collective cases run
+// a thread a rank), read once at exit.
+struct R4DDeviceFault {
+  std::mutex mu;
+  bool hit = false;
+  std::string what;  // the first one
+};
+inline R4DDeviceFault& r4d_device_fault() {
+  static R4DDeviceFault f;
+  return f;
+}
+inline void r4d_device_fault_note(const std::string& what) {
+  R4DDeviceFault& f = r4d_device_fault();
+  std::lock_guard<std::mutex> g(f.mu);
+  if (!f.hit) f.what = what;
+  f.hit = true;
+}
+inline bool r4d_device_fault_seen(std::string* what) {
+  R4DDeviceFault& f = r4d_device_fault();
+  std::lock_guard<std::mutex> g(f.mu);
+  if (what) *what = f.what;
+  return f.hit;
+}
+inline void r4d_device_fault_reset() {
+  R4DDeviceFault& f = r4d_device_fault();
+  std::lock_guard<std::mutex> g(f.mu);
+  f.hit = false;
+  f.what.clear();
+}
+
+// The child's exit code: a device fault outranks the row's own FAIL and skip lines.
+inline int r4d_child_exit(int fails, int skips, bool device_fault) {
+  if (device_fault) return R4D_CH_DEVICE;
+  return fails ? R4D_CH_FAIL : skips ? R4D_CH_SKIP : R4D_CH_OK;
+}
+
+// Status guards for a plugin's entry points: `wrap(i, f, name)` returns a function with f's
+// signature that calls f and records RAD_E_DEVICE from it, so a launch or init that fails on the
+// device is caught however the case reports the status (or whether it prints it at all). Plain C
+// function pointers carry no context, so each slot `i` is its own instantiation; rows past the
+// table's size are left unwrapped. Fn is the entry point's type, returning int.
+template <class Fn> struct R4DStatusGuard;
+template <class... A> struct R4DStatusGuard<int (*)(A...)> {
+  using Fn = int (*)(A...);
+  static constexpr int kSlots = 1024;
+  static Fn& real(int i) {
+    static Fn t[kSlots] = {};
+    return t[i];
+  }
+  static const char*& name(int i) {
+    static const char* t[kSlots] = {};
+    return t[i];
+  }
+  template <int I> static int call(A... a) {
+    const int rc = real(I)(a...);
+    if (r4d_rad_status_is_device(rc))
+      r4d_device_fault_note(std::string(name(I) ? name(I) : "a row") + " returned RAD_E_DEVICE");
+    return rc;
+  }
+  template <int... I> static Fn slot(int i, std::integer_sequence<int, I...>) {
+    static const Fn t[] = { &call<I>... };
+    return t[i];
+  }
+  static Fn wrap(int i, Fn f, const char* nm) {
+    if (!f || i < 0 || i >= kSlots) return f;
+    real(i) = f;
+    name(i) = nm;
+    return slot(i, std::make_integer_sequence<int, kSlots>{});
+  }
+};
 
 // What the scheduler does to the world. The real one starts processes; the tests' fake does not.
 struct R4DSchedIO {
@@ -951,6 +1036,14 @@ class R4DSched {
     }
     if (code == R4D_CH_VIS) {
       const std::string why = "the child saw cards outside its mask";
+      note_fault(r, x.pid, x.cards, why);
+      finish(r, R4D_ROW_FAULT, why);
+      return;
+    }
+    if (code == R4D_CH_DEVICE) {
+      const std::string line = r4d_fault_line(x.out);
+      const std::string why = "the child reported a device or runtime error" +
+                              (line.empty() ? std::string() : ": " + line);
       note_fault(r, x.pid, x.cards, why);
       finish(r, R4D_ROW_FAULT, why);
       return;

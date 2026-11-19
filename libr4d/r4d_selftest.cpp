@@ -102,11 +102,14 @@ static bool sel(const char* name) {
 }
 
 /* Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards other than
- * the ones it was given and ran nothing (r4d_selftest_sched.h's R4D_CH_*). Anything else, or a
- * signal, is a crash, which the parent reports as a device fault for that row. */
-enum { CH_OK = 0, CH_FAIL = 1, CH_SKIP = 2, CH_VIS = 3 };
+ * the ones it was given and ran nothing, 4 a device or runtime error was returned to it (a plugin
+ * entry point's RAD_E_DEVICE, or a HIP error that means the device or runtime failed; see
+ * hip_device_error), whatever the case made of it (r4d_selftest_sched.h's R4D_CH_*). Anything
+ * else, or a signal, is a crash, which the parent reports as a device fault for that row. */
+enum { CH_OK = 0, CH_FAIL = 1, CH_SKIP = 2, CH_VIS = 3, CH_DEVICE = 4 };
 static_assert(CH_OK == R4D_CH_OK && CH_FAIL == R4D_CH_FAIL && CH_SKIP == R4D_CH_SKIP &&
-              CH_VIS == R4D_CH_VIS, "the scheduler reads these codes");
+              CH_VIS == R4D_CH_VIS && CH_DEVICE == R4D_CH_DEVICE, "the scheduler reads these codes");
+static_assert(RAD_E_DEVICE == kR4DRadEDevice, "r4d_selftest_sched.h restates RAD_E_DEVICE");
 
 static void ok(const char* what, bool cond, const std::string& detail = std::string()) {
     if (cond) { std::printf("  ok    %s\n", what); return; }
@@ -210,6 +213,16 @@ static bool sym(void* h, const char* n, T* out) {
     return true;
 }
 
+/* The child's view of the plugin's rows: copies whose launch and init go through status guards
+ * (r4d_selftest_sched.h), so RAD_E_DEVICE from any row the case calls, on any thread, marks the
+ * child's exit as a device fault (CH_DEVICE) however the case reported the status. Every other
+ * field, and the plugin's own table, is unchanged. */
+static std::vector<RadKernelInfo> g_guarded;
+static const RadKernelInfo* guarded_at(int i) {
+    return i < 0 || i >= (int)g_guarded.size() ? nullptr : &g_guarded[(size_t)i];
+}
+static int guarded_count(void) { return (int)g_guarded.size(); }
+
 static bool load(Plugin* pl, const char* path) {
     pl->h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!pl->h) { std::printf("  FAIL  dlopen(%s): %s\n", path, dlerror()); ++g_fail; return false; }
@@ -259,6 +272,18 @@ static const char* cop_name(int op) {
 }
 
 /* ------------------------------------------------------------------ the catalogue */
+
+static void guard_rows(Plugin* pl) {
+    g_guarded.clear();
+    for (int k = 0; k < pl->kernel_count(); ++k) {
+        RadKernelInfo r = *pl->kernel_at(k);
+        r.launch = R4DStatusGuard<RadLaunchFn>::wrap(k, r.launch, r.name);
+        r.init = R4DStatusGuard<RadInitFn>::wrap(k, r.init, r.name);
+        g_guarded.push_back(r);
+    }
+    pl->kernel_at = guarded_at;
+    pl->kernel_count = guarded_count;
+}
 
 static void dump(const Plugin& pl) {
     const RadPluginInfo* i = pl.info();
@@ -541,10 +566,27 @@ static bool st_one_card() {
  * which main() returns. The wrapper returns int, not hipError_t: ROCm puts `nodiscard` on the type
  * itself, so a hipError_t return would warn at every macro. hipSuccess is 0, so sites that test the
  * result read unchanged. */
+/* Whether a HIP error means the device or the runtime failed, rather than this call's arguments
+ * or a recoverable shortage: a fault, a lost or uninitialised device, a sticky launch error. Out of
+ * memory is not one (a row beside others can lose a race for VRAM and pass alone). */
+static bool hip_device_error(hipError_t e) {
+    switch (e) {
+        case hipErrorIllegalAddress: case hipErrorLaunchFailure: case hipErrorNoDevice:
+        case hipErrorInvalidDevice: case hipErrorNotInitialized: case hipErrorECCNotCorrectable:
+        case hipErrorLaunchTimeOut: case hipErrorContextIsDestroyed: case hipErrorDeinitialized:
+        case hipErrorAssert: case hipErrorUnknown: case hipErrorRuntimeOther:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static int hip_ck(hipError_t e, const char* what, int line) {
     if (e != hipSuccess) {
         std::printf("  FAIL  %s at r4d_selftest.cpp:%d: %s\n", what, line, hipGetErrorString(e));
         ++g_fail;
+        if (hip_device_error(e))
+            r4d_device_fault_note(fmt("%s at r4d_selftest.cpp:%d: %s", what, line, hipGetErrorName(e)));
     }
     return (int)e;
 }
@@ -36797,10 +36839,14 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        guard_rows(&pl);
         device_phase(pl);
         if (!g_matched) skip(g_case, "no smoke case");
+        std::string dev;
+        const bool device = r4d_device_fault_seen(&dev);
+        if (device) std::printf("  FAIL  %s -- device or runtime error: %s\n", g_case, dev.c_str());
         std::fflush(stdout);
-        return g_fail ? CH_FAIL : (g_skip ? CH_SKIP : CH_OK);
+        return r4d_child_exit(g_fail, g_skip, device);
     }
 
     std::printf("r4d_selftest  %s\n\n", path);
