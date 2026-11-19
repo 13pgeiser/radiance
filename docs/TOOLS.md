@@ -806,12 +806,16 @@ child checks that it sees exactly them. Every card a child will see is reserved 
 and returned when it is reaped (`libr4d/r4d_selftest_sched.h`): one-card rows run `--jobs` at a
 time on each card (2 by default), a collective row alone on its cards and one at a time, an
 unplanned row alone on the machine. A row that fails there runs again afterwards, one child at a
-time on the same cards, and only that run counts; `--jobs 0` runs every row that way from the start.
+time on the same physical cards in the same order, and only that run counts; `--jobs 0` runs every
+row that way from the start.
 
 A device or runtime fault stops the run: a child killed by a signal, a ROCr fault line in its
-output, a child still running after `--row-timeout` seconds (600 by default), a child that saw
-other cards than its own, or more live SDMA queues on a card than the KFD topology's count less 4
-(the queue monitor, a backstop). Nothing more starts, the running children get 30 s and then
+output (searched while it runs, not only when it exits), a device error returned to it (a row's
+RAD_E_DEVICE or a HIP error meaning the device or runtime failed: the child exits 4), a child still
+running after `--row-timeout` seconds (600 by default), a child that saw other cards than its own,
+or more live SDMA queues on a card than the KFD topology's count less 4 (the queue monitor, a
+backstop, which also samples before the first child). A failed HIP device query fails the run
+before any child starts; only "no device" or an unsupported arch skips. Nothing more starts, the running children get 30 s and then
 SIGKILL, the rows left are listed NOT RUN, and the run fails. Without the KFD topology the run
 goes one child at a time and unmonitored. The run ends with the queues and children each card
 held at most, its wall time and its slowest rows.
