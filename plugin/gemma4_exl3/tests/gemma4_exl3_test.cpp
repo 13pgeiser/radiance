@@ -44,17 +44,23 @@ const char* k_vals[] = { "1024", "512", "4", "10000", "1000000", "0.25", "0", "3
 
 constexpr int64_t kEmbd = 5376, kFf = 21504, kHeads = 32, kKvS = 16, kKvG = 4, kHdS = 256, kHdG = 512;
 
-RadModelMeta make_meta(const std::vector<const char*>& keys, const std::vector<const char*>& vals) {
+/* A model's text geometry: Gemma 4 31B (the constants above) and Gemma 4 12B, whose global layers have one KV head. */
+struct Geo { int64_t embd, ff, heads, kv_s, hd_s, hd_g; };
+constexpr Geo k31{ kEmbd, kFf, kHeads, kKvS, kHdS, kHdG };
+constexpr Geo k12{ 3840, 15360, 16, 8, 256, 512 };
+
+RadModelMeta make_meta(const std::vector<const char*>& keys, const std::vector<const char*>& vals,
+                       const Geo& geo = k31) {
     RadModelMeta m{};
     m.arch_id     = "gemma4";
-    m.name        = "test-gemma4-31b-exl3";
+    m.name        = "test-gemma4-exl3";
     m.quant       = "exl3";
     m.n_layers    = 12;
-    m.n_embd      = kEmbd;
-    m.n_head      = kHeads;
-    m.n_head_kv   = kKvS;
-    m.head_dim    = kHdS;
-    m.n_ff        = kFf;
+    m.n_embd      = geo.embd;
+    m.n_head      = geo.heads;
+    m.n_head_kv   = geo.kv_s;
+    m.head_dim    = geo.hd_s;
+    m.n_ff        = geo.ff;
     m.n_vocab     = 262144;
     m.n_ctx_train = 262144;
     m.rms_eps     = 1e-6f;
@@ -74,20 +80,21 @@ RadModelMeta base_meta() {
 
 /* The trunk's container weights for layers [l0, l1): attn_q / attn_k / attn_v (none on a global layer) / attn_o,
  * the stacked ffn_gate_up and ffn_down, each at the rate m (16 K, exl3i_encoding.h) and codebook mad. */
-void fill_container(int l0, int l1, int m, int64_t kv_g = kKvG) {
+void fill_container(int l0, int l1, int m, int64_t kv_g = kKvG, const Geo& geo = k31) {
     g_v3.clear();
     for (int l = l0; l < l1; ++l) {
         const bool global = (l + 1) % 6 == 0;
-        const int64_t qd = kHeads * (global ? kHdG : kHdS), kvd = (global ? kv_g * kHdG : kKvS * kHdS);
+        const int64_t qd = geo.heads * (global ? geo.hd_g : geo.hd_s);
+        const int64_t kvd = global ? kv_g * geo.hd_g : geo.kv_s * geo.hd_s;
         auto add = [&](const char* n, int stacked, int64_t rows, int64_t cols) {
             g_v3.push_back({ "blk." + std::to_string(l) + "." + n + ".weight", m, EXL3I_CB_MAD, stacked, rows, cols });
         };
-        add("attn_q", 0, qd, kEmbd);
-        add("attn_k", 0, kvd, kEmbd);
-        if (!global) add("attn_v", 0, kvd, kEmbd);
-        add("attn_o", 0, kEmbd, qd);
-        add("ffn_gate_up", 1, 2 * kFf, kEmbd);
-        add("ffn_down", 0, kEmbd, kFf);
+        add("attn_q", 0, qd, geo.embd);
+        add("attn_k", 0, kvd, geo.embd);
+        if (!global) add("attn_v", 0, kvd, geo.embd);
+        add("attn_o", 0, geo.embd, qd);
+        add("ffn_gate_up", 1, 2 * geo.ff, geo.embd);
+        add("ffn_down", 0, geo.embd, geo.ff);
     }
 }
 
@@ -249,6 +256,57 @@ void test_overlap_slices_write_the_bf16_row() {
     printf("  -> OK\n");
 }
 
+/* Gemma 4 12B's geometry (hidden 3840, ffn 15360, 16 q heads, 8 sliding KV heads of 256, one global KV head of 512).
+ * At one rank every trunk linear is an exl3i_dense op at its container's extents. At two and four ranks each rank
+ * holds the one global KV head whole: its k weight serves whole on every rank (no row share), and the other linears
+ * split as at 31B. */
+void test_the_12b_s_one_global_kv_head_serves_whole_on_every_rank() {
+    printf("[TEST] Gemma 4 12B's geometry: exl3i_dense ops at tp 1, the one global KV head whole on every rank...\n");
+    fill_container(0, 12, 40, 1, k12);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    vals[2] = "1";   /* num_global_key_value_heads */
+    for (int world : { 1, 2, 4 }) {
+        for (int rank : { 0, world - 1 }) {
+            RadBuilder b;
+            RadModelMeta meta = make_meta(keys, vals, k12);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
+            printf("  tp %d rank %d: declare rc %d\n", world, rank, rc);
+            assert(rc == RAD_OK);
+            assert(count_op(b, "exl3i_dense") == 70);
+            int whole = 0;
+            for (const auto& op : b.ops) {
+                if (op.op != "exl3i_dense") continue;
+                const auto& rec = b.weights[op.w[0] - 1];
+                const V3Weight* w = nullptr;
+                for (const auto& v : g_v3) if (rec.name == v.name + ".record") w = &v;
+                assert(w);
+                long long N = 0, K = 0;
+                for (const auto& p : op.p) {
+                    if (p.key == "N") N = p.ival;
+                    if (p.key == "K") K = p.ival;
+                }
+                assert(N % 128 == 0 && K % 128 == 0);
+                if (rec.d.shard == RAD_SHARD_NONE) {
+                    assert(N == w->rows && K == w->cols);
+                    if (world > 1) {
+                        /* only a global layer's k: 2 of the 12 layers */
+                        assert(w->name.find(".attn_k.") != std::string::npos && w->rows == k12.hd_g);
+                        ++whole;
+                    }
+                } else if (rec.d.shard == RAD_SHARD_COL) {
+                    assert(N == w->rows && K * world == w->cols);
+                } else {
+                    assert(rec.d.shard == RAD_SHARD_ROW && N * world == w->rows && K == w->cols);
+                }
+            }
+            assert(whole == (world > 1 ? 2 : 0));
+        }
+    }
+    printf("  -> OK (70 exl3i_dense ops at tp 1, 2 and 4; at tp 2 and 4 the two global k weights whole)\n");
+}
+
 void test_act_modes_reach_the_op() {
     printf("[TEST] exl3.act.* keys reach the op as act...\n");
     fill_container(0, 12, 40);
@@ -338,6 +396,7 @@ int main() {
     test_container_declares_exl3i_ops();
     test_tp_two_and_four_declare_each_rank_s_share();
     test_a_kv_head_shared_by_some_ranks_is_refused();
+    test_the_12b_s_one_global_kv_head_serves_whole_on_every_rank();
     test_overlap_slices_write_the_bf16_row();
     test_act_modes_reach_the_op();
     test_step_issues_the_exl3_ops();

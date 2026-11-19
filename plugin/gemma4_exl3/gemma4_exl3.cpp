@@ -173,6 +173,10 @@ struct G4Linear {
      * there is no int8 pair: pair() stays false, and a junction into this linear writes the bf16
      * norm row `in` (G4Junction). Above one rank an exl3i weight is this rank's share. */
     bool       exl3 = false;
+    /* true: every rank holds this weight whole (a KV head replicated on every rank, e.g. Gemma 4 12B's
+     * one global KV head at tensor parallelism 2 or 4). An exl3i weight then serves whole on every rank:
+     * its rows are not a share the loader can cut. Only the exl3i path reads it. */
+    bool       whole_rows = false;
     qwen35_exl3::Exl3DenseWeight xw{};
 
     int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
@@ -241,8 +245,8 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         /* N or K is this rank's share at tensor parallelism above 1: the helper declares the share at
          * the rank's extents (the loader cuts the record and its scales) and refuses rows that are
          * not an even share */
-        RAD_ARCH_TRY(qwen35_exl3::decl_exl3_weight(b, wn, N, K, shard, grp, np, np ? parts : nullptr, &xw,
-                                                   g.world));
+        RAD_ARCH_TRY(qwen35_exl3::decl_exl3_weight(b, wn, N, K, whole_rows ? RAD_SHARD_NONE : shard, grp, np,
+                                                   np ? parts : nullptr, &xw, g.world));
         op = qwen35_exl3::decl_exl3_proj(b, g.max_tok, N, K, g.dtype, xw, a, y);
         exl3 = true;
         return op ? RAD_OK : RAD_E_INVAL;
@@ -632,6 +636,8 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
         RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), { q_src },
                                   qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
         const G4Linear* qin = &ln_q;   /* k and v read q's int8 pair */
+        /* a KV head on every rank: this rank's k and v rows are the whole weight */
+        ln_k.whole_rows = ln_v.whole_rows = cls.kv_rep && kvd == cls.n_head_kv_all * cls.head_dim;
         RAD_ARCH_TRY(ln_k.declare(b, nm, g, nm.f("blk.%d.attn_k", l), { k_src },
                                   kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin));
         if (cls.has_v)
