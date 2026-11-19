@@ -3,7 +3,8 @@
  * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its
  * share (a KV head shared by some ranks is refused), a step
  * issues them, and two engines in one process keep
- * their own g_model slots.
+ * their own g_model slots. Geometries: Gemma 4 31B and 12B cut to twelve layers, and E4B whole (KV-shared layers,
+ * per-layer embeddings).
  */
 
 #define RAD_ARCH_NO_EXPORTS 1
@@ -691,6 +692,143 @@ void test_token_tables_the_gathers_do_not_serve_are_refused() {
     printf("  -> OK (four refusals by name; the served form declares)\n");
 }
 
+/* Gemma 4 E4B's text geometry, all 42 layers: global layers at (l + 1) % 6 == 0, two KV heads in both classes
+ * (no num_global_key_value_heads, so the global layers take num_key_value_heads), a global layer with its own v
+ * (attention_k_eq_v 0), the last 18 layers KV-shared, per-layer embeddings 256 wide. */
+const char* k_e4b_keys[] = {
+    "sliding_window", "global_head_dim", "num_key_value_heads",
+    "rope_parameters.sliding_attention.rope_theta", "rope_parameters.full_attention.rope_theta",
+    "rope_parameters.full_attention.partial_rotary_factor", "num_kv_shared_layers",
+    "final_logit_softcapping", "full_attention_interval", "attention_k_eq_v", "hidden_size_per_layer_input",
+};
+const char* k_e4b_vals[] = { "512", "512", "2", "10000", "1000000", "0.25", "18", "30", "6", "0", "256" };
+constexpr Geo kE4b{ 2560, 10240, 8, 2, 256, 512 };
+constexpr int kE4bLayers = 42, kE4bOwn = 24;   /* layers 24..41 share KV */
+
+RadModelMeta e4b_meta() {
+    static std::vector<const char*> keys(std::begin(k_e4b_keys), std::end(k_e4b_keys));
+    static std::vector<const char*> vals(std::begin(k_e4b_vals), std::end(k_e4b_vals));
+    RadModelMeta m = make_meta(keys, vals, kE4b);
+    m.n_layers = kE4bLayers;
+    return m;
+}
+
+/* E4B's container: a layer with a cache of its own holds q, k, v (a global layer too), o, gate_up and down; a
+ * KV-shared layer holds q, o, gate_up and down (the checkpoint's k and v of these layers are unused). The
+ * per-layer branch's linears are not in it: they stay bf16. */
+void fill_e4b(int m) {
+    g_v3.clear();
+    for (int l = 0; l < kE4bLayers; ++l) {
+        const bool global = (l + 1) % 6 == 0;
+        const int64_t qd = kE4b.heads * (global ? kE4b.hd_g : kE4b.hd_s);
+        const int64_t kvd = kE4b.kv_s * (global ? kE4b.hd_g : kE4b.hd_s);
+        auto add = [&](const char* n, int stacked, int64_t rows, int64_t cols) {
+            g_v3.push_back({ "blk." + std::to_string(l) + "." + n + ".weight", m, EXL3I_CB_MAD, stacked, rows, cols });
+        };
+        add("attn_q", 0, qd, kE4b.embd);
+        if (l < kE4bOwn) {
+            add("attn_k", 0, kvd, kE4b.embd);
+            add("attn_v", 0, kvd, kE4b.embd);
+        }
+        add("attn_o", 0, kE4b.embd, qd);
+        add("ffn_gate_up", 1, 2 * kE4b.ff, kE4b.embd);
+        add("ffn_down", 0, kE4b.embd, kE4b.ff);
+    }
+}
+
+/* Gemma 4 E4B at one rank: every container weight is an exl3i_dense op, a KV-shared layer declares no k or v
+ * and binds no cache, and its attention reads the last earlier layer of its class that keeps one (sliding 22,
+ * global 23). The per-layer branch (each layer's gate and projection, the model projection) stays bf16 gemm_nt.
+ * A prefill and a decode step issue every exl3i op and lint clean. */
+void test_the_e4b_s_shared_layers_hold_no_k_or_v_and_its_per_layer_branch_stays_bf16() {
+    printf("[TEST] Gemma 4 E4B at tp 1: exl3i_dense ops, no k or v on the 18 KV-shared layers, the per-layer branch bf16...\n");
+    fill_e4b(40);
+    /* 24 layers x 6 (q, k, v, o, gate_up, down) + 18 KV-shared x 4 (q, o, gate_up, down) */
+    const int want = kE4bOwn * 6 + (kE4bLayers - kE4bOwn) * 4;
+    assert((int)g_v3.size() == want);
+    RadBuilder b;
+    RadModelMeta meta = e4b_meta();
+    RadBuildCtx ctx = build_ctx();
+    assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+    assert(count_op(b, "exl3i_dense") == want);
+    /* the per-layer branch: a gate and a projection a layer, and the model projection of the embedding */
+    assert(count_op(b, "gemm_nt") == 2 * kE4bLayers + 1);
+    assert(count_op(b, "act_mul") == kE4bLayers);
+    assert(count_op(b, "embed_lookup") == 2);   /* the token table and the per-layer table */
+    assert((int)b.binds.size() == kE4bOwn);
+    for (const auto& bd : b.binds) assert((int)bd.first < kE4bOwn);
+    for (const auto& w : b.weights)
+        for (int l = kE4bOwn; l < kE4bLayers; ++l)
+            for (const char* kv : { ".attn_k.", ".attn_v.", ".attn_k_norm." })
+                assert(w.name.rfind("blk." + std::to_string(l) + kv, 0) != 0);
+    for (const auto& op : b.ops) {
+        if (op.op != "exl3i_dense") continue;
+        const auto& rec = b.weights[op.w[0] - 1];
+        const V3Weight* w = nullptr;
+        for (const auto& v : g_v3) if (rec.name == v.name + ".record") w = &v;
+        assert(w);
+        long long N = 0, K = 0;
+        for (const auto& p : op.p) { if (p.key == "N") N = p.ival; if (p.key == "K") K = p.ival; }
+        assert(N == w->rows && K == w->cols && N % 128 == 0 && K % 128 == 0);
+    }
+    run_step(b, prefill_batch(), want);
+    run_step(b, decode_batch(), want);
+
+    RadBatch batch = decode_batch();
+    RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+    gemma4_exl3::step(&c, &batch);
+    std::vector<int64_t> src;
+    for (const auto& i : c.issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (!o || o->op != "attn_paged") continue;
+        assert(i.opd.size() > 1 && i.opd[1].kind == RAD_OPK_KV);
+        src.push_back(i.opd[1].offset);
+    }
+    assert((int)src.size() == kE4bLayers);
+    for (int l = 0; l < kE4bLayers; ++l)
+        assert(src[(size_t)l] == (l < kE4bOwn ? l : (l + 1) % 6 == 0 ? 23 : 22));
+    printf("  -> OK (%d exl3i_dense ops, %d gemm_nt in the per-layer branch, %d caches, shared layers read 22 / 23)\n",
+           want, 2 * kE4bLayers + 1, kE4bOwn);
+}
+
+/* Gemma 4 E4B above one rank: at two ranks each rank holds one KV head of each class, an even share, and every
+ * exl3i weight declares this rank's share. At four ranks each KV head is held by two of the four ranks: a k or v
+ * weight's rows are then neither the whole weight nor an even share, which an exl3i record cannot be cut to, so
+ * the declaration is refused (as 31B's two global KV heads at four ranks). */
+void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
+    printf("[TEST] Gemma 4 E4B: tp 2 declares each rank's share, tp 4 (KV heads held by some ranks) is refused...\n");
+    fill_e4b(40);
+    const int want = kE4bOwn * 6 + (kE4bLayers - kE4bOwn) * 4;
+    for (int rank : { 0, 1 }) {
+        RadBuilder b;
+        RadModelMeta meta = e4b_meta();
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(count_op(b, "exl3i_dense") == want);
+        int n_row = 0, n_col = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != "exl3i_dense") continue;
+            const auto& rec = b.weights[op.w[0] - 1];
+            const V3Weight* w = nullptr;
+            for (const auto& v : g_v3) if (rec.name == v.name + ".record") w = &v;
+            assert(w);
+            long long N = 0, K = 0;
+            for (const auto& p : op.p) { if (p.key == "N") N = p.ival; if (p.key == "K") K = p.ival; }
+            if (rec.d.shard == RAD_SHARD_COL) { assert(N == w->rows && K * 2 == w->cols); ++n_col; }
+            else { assert(rec.d.shard == RAD_SHARD_ROW && N * 2 == w->rows && K == w->cols); ++n_row; }
+        }
+        /* o and down by columns (2 a layer); q, gate_up and, on the 24 layers with a cache, k and v by rows */
+        assert(n_col == 2 * kE4bLayers && n_row == want - 2 * kE4bLayers);
+    }
+    RadBuilder b;
+    RadModelMeta meta = e4b_meta();
+    RadBuildCtx ctx = build_ctx(0, 4);
+    const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
+    printf("  tp 4: declare rc %d\n", rc);
+    assert(rc != RAD_OK);
+    printf("  -> OK (tp 2 ranks 0 and 1: %d exl3i_dense ops, each a share; tp 4 refused)\n", want);
+}
+
 } /* namespace */
 
 int main() {
@@ -698,6 +836,8 @@ int main() {
     test_tp_two_and_four_declare_each_rank_s_share();
     test_a_kv_head_shared_by_some_ranks_is_refused();
     test_the_12b_s_one_global_kv_head_serves_whole_on_every_rank();
+    test_the_e4b_s_shared_layers_hold_no_k_or_v_and_its_per_layer_branch_stays_bf16();
+    test_the_e4b_declares_at_two_ranks_and_is_refused_at_four();
     test_overlap_slices_write_the_bf16_row();
     test_act_modes_reach_the_op();
     test_step_issues_the_exl3_ops();
