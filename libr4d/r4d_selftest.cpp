@@ -35995,9 +35995,12 @@ static void usage(void) {
                 "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
                 "  --plan:    every row's cards from the row plan, and the rows it does not name;\n"
                 "             reads the plugin's table only (no HIP call)\n"
-                "  --jobs N:  rows run N at a time on each card, each on its card alone, and a row\n"
-                "             that does not pass there runs again alone with every card (default 6;\n"
-                "             0 runs every row alone)\n"
+                "  --jobs N:  one-card rows run N at a time on each card (default 2, at most 64).\n"
+                "             Every child sees only the cards its row needs (the row plan, --plan):\n"
+                "             a multi-card row runs alone on its cards, one such row at a time, and\n"
+                "             a row the plan does not name alone on the machine with every card. A\n"
+                "             row that fails there runs again afterwards, one child at a time, on\n"
+                "             the same cards. 0 runs every row that way from the start.\n"
                 "  --row-timeout S:  a child still running after S seconds (default 600) is\n"
                 "             killed, and like any device or runtime fault it stops the run: no\n"
                 "             further child starts, and the rows left are reported NOT RUN.\n"
@@ -36189,9 +36192,10 @@ int main(int argc, char** argv) {
     int mf_it = 200;
     long long kda_m = 0, proj_m = 0;
     int kda_it = 50, proj_it = 100;
-    /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
-     * SDMA queue to allocate") and a run is barely shorter. */
-    int jobs = 6;
+    /* Two one-card children a card. Each child holds its own queues on every card it opens, and
+     * the card's SDMA pool is small: at six a card, with every child seeing every card, it ran out
+     * ("No more SDMA queue to allocate") and an MES hang followed that only a reboot cleared. */
+    int jobs = 2;
     double row_timeout = 600;
     bool plan_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -36452,8 +36456,14 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') sop_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--jobs")) {
             if (i + 1 >= argc) { usage(); return 2; }
-            jobs = std::atoi(argv[++i]);
-            if (jobs < 0) { usage(); return 2; }
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(argv[++i], &end, 10);
+            if (errno || end == argv[i] || *end || v < 0 || v > 64) {
+                std::fprintf(stderr, "--jobs: a whole number from 0 to 64\n");
+                return 2;
+            }
+            jobs = (int)v;
         } else if (!std::strcmp(argv[i], "--row-timeout")) {
             if (i + 1 >= argc) { usage(); return 2; }
             char* end = nullptr;
