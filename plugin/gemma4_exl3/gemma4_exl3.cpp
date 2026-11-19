@@ -3407,6 +3407,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }
 
 #ifndef RAD_ARCH_NO_EXPORTS
+/* As gemma4_bf16, multi-instance: every per-instance state is indexed by slot (rad_build_slot /
+ * rad_slot). The EXL3 state sits in Model with the rest (the records, the junction scratch pair),
+ * and the one piece outside it -- exl3_act_meta, exl3_dense_op.h -- is thread_local, held only
+ * while a declare runs, so several engines may share this plugin at once. */
+RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(gemma4_exl3, "gemma4", "exl3", "0.1.0",
                 "Gemma 4 dense with EXL3-V3 trunk linears: sliding-window and "
                 "proportional-RoPE global attention over a plain RMSNorm stream with GELU feed-forward, "

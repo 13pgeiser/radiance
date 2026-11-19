@@ -1,8 +1,9 @@
 /* gemma4_exl3_test.cpp -- the declared graph of the gemma4_exl3 architecture plugin, with the fakes of
  * tests/arch_fakes.h (no GPU, no model file): an EXL3-V3 container's trunk linears become exl3i_dense ops,
  * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its
- * share (a KV head shared by some ranks is refused), and a step
- * issues them.
+ * share (a KV head shared by some ranks is refused), a step
+ * issues them, and two engines in one process keep
+ * their own g_model slots.
  */
 
 #define RAD_ARCH_NO_EXPORTS 1
@@ -390,6 +391,44 @@ void test_mixed_container() {
     printf("  -> OK (6 exl3i_dense, 64 gemm_nt, no junction)\n");
 }
 
+/* Two engines in one process (rad_arch_multi_instance): each declare writes its own slot of g_model
+ * (RadBuildCtx::slot_base), and each step reads its own, so a second engine neither clobbers the first's
+ * state nor serves it. Engine A holds a full EXL3-V3 container (70 exl3i ops), engine B a layer-0-only one
+ * (6): one shared slot would fail the counts. The fakes' rad_slot honours slot_base (arch_fakes.h); at
+ * slot_base zero, every other test, the slot stays the rank. */
+void test_two_engines_in_one_process() {
+    printf("[TEST] two engines in one process keep their own g_model slots...\n");
+    fill_container(0, 12, 40);
+    RadBuilder b0;
+    RadModelMeta meta = base_meta();
+    RadBuildCtx ctx0 = build_ctx();                     /* slot 0 */
+    assert(gemma4_exl3::declare(&b0, &meta, &ctx0) == RAD_OK);
+    assert(count_op(b0, "exl3i_dense") == 70);
+
+    fill_container(0, 1, 40);
+    RadBuilder b1;
+    RadBuildCtx ctx1 = build_ctx();
+    ctx1.slot_base = 1;                                 /* slot 1: the second engine's */
+    assert(gemma4_exl3::declare(&b1, &meta, &ctx1) == RAD_OK);
+    assert(count_op(b1, "exl3i_dense") == 6);
+
+    for (int round = 0; round < 2; ++round) {           /* twice, in either order */
+        RadBatch p0 = prefill_batch(), p1 = prefill_batch();
+        RadCtx c0; c0.b = &b0; c0.rank = 0; c0.world = 1; c0.slot_base = 0; c0.batch = &p0;
+        RadCtx c1; c1.b = &b1; c1.rank = 0; c1.world = 1; c1.slot_base = 1; c1.batch = &p1;
+        gemma4_exl3::step(&c0, &p0);
+        gemma4_exl3::step(&c1, &p1);
+        assert(c0.step_fail.empty() && c1.step_fail.empty());
+        assert(report_lint(lint_step(b0, { &c0 })) == 0);
+        assert(report_lint(lint_step(b1, { &c1 })) == 0);
+        int n0 = 0, n1 = 0;
+        for (const std::string& o : issued_ops(b0, c0)) n0 += o == "exl3i_dense";
+        for (const std::string& o : issued_ops(b1, c1)) n1 += o == "exl3i_dense";
+        assert(n0 == 70 && n1 == 6);
+    }
+    printf("  -> OK (70 and 6 exl3i ops a step, from each engine's own slot, twice)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -401,6 +440,7 @@ int main() {
     test_act_modes_reach_the_op();
     test_step_issues_the_exl3_ops();
     test_mixed_container();
+    test_two_engines_in_one_process();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
