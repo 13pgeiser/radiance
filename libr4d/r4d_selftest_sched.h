@@ -231,6 +231,77 @@ struct R4DHipCard {
   std::string uuid;  // hipDeviceGetUuid's 16 bytes when they are hex digits, else ""
 };
 
+// What the parent's HIP runtime answered, call by call, before any of it is trusted: the selftest
+// fills it from HIP, the tests by hand. An error string is empty when the call succeeded.
+struct R4DHipProbe {
+  std::string count_err;        // hipGetDeviceCount's error, "" on success
+  bool count_no_device = false; // that error is hipErrorNoDevice: no card, not a failure
+  int count = 0;
+  struct Dev {
+    int ordinal = -1;
+    std::string props_err;  // hipGetDeviceProperties
+    std::string arch;       // gcnArchName
+    std::string bus_err;    // hipDeviceGetPCIBusId
+    std::string bus;
+    std::string uuid_err;   // hipDeviceGet or hipDeviceGetUuid
+    std::string uuid;       // the 16 bytes as text
+  };
+  std::vector<Dev> devs;
+};
+
+enum R4DDiscovery {
+  R4D_DISC_OK = 0,  // `cards` is every supported card the runtime has
+  R4D_DISC_NONE,    // no card, or none of a supported arch: the device rows skip
+  R4D_DISC_ERROR,   // a query failed: no GPU child may start, and the run fails
+};
+
+inline bool r4d_arch_supported(const std::string& a) {
+  return a.compare(0, 7, "gfx1201") == 0 || a.compare(0, 7, "gfx1200") == 0;
+}
+
+// The run's cards from the probe. Only an explicit "no device" or an unsupported arch skips; any
+// other failed query fails closed, naming the call and the ordinal, so a discovery error is never
+// read as "no card" and a card is never silently left out (which would turn a four-card row into
+// a no-fit skip).
+inline R4DDiscovery r4d_hip_discover(const R4DHipProbe& p, std::vector<R4DHipCard>* cards,
+                                     std::string* why) {
+  cards->clear();
+  if (!p.count_err.empty() && !p.count_no_device) {
+    *why = "hipGetDeviceCount: " + p.count_err;
+    return R4D_DISC_ERROR;
+  }
+  if (p.count_no_device || p.count <= 0) {
+    *why = "no HIP device";
+    return R4D_DISC_NONE;
+  }
+  if ((int)p.devs.size() != p.count) {
+    *why = "hipGetDeviceCount says " + std::to_string(p.count) + " devices, " +
+           std::to_string(p.devs.size()) + " were queried";
+    return R4D_DISC_ERROR;
+  }
+  for (const R4DHipProbe::Dev& d : p.devs) {
+    const std::string at = "(device " + std::to_string(d.ordinal) + "): ";
+    if (!d.props_err.empty()) { *why = "hipGetDeviceProperties" + at + d.props_err; cards->clear(); return R4D_DISC_ERROR; }
+    if (!r4d_arch_supported(d.arch)) continue;
+    if (!d.bus_err.empty()) { *why = "hipDeviceGetPCIBusId" + at + d.bus_err; cards->clear(); return R4D_DISC_ERROR; }
+    if (!d.uuid_err.empty()) { *why = "hipDeviceGetUuid" + at + d.uuid_err; cards->clear(); return R4D_DISC_ERROR; }
+    R4DHipCard c;
+    c.ordinal = d.ordinal;
+    c.bus = d.bus;
+    // HIP's 16 bytes are the KFD unique id in hex on ROCm; anything else is not used, and the
+    // KFD's id stands alone.
+    bool hex = d.uuid.size() == 16;
+    for (char ch : d.uuid) hex = hex && std::isxdigit((unsigned char)ch) != 0;
+    if (hex) c.uuid = d.uuid;
+    cards->push_back(c);
+  }
+  if (cards->empty()) {
+    *why = "no gfx1200/gfx1201 device";
+    return R4D_DISC_NONE;
+  }
+  return R4D_DISC_OK;
+}
+
 // A card of the run: what the child is told to see, and what the monitor reads.
 struct R4DVisCard {
   int ordinal = -1;   // the parent's HIP ordinal

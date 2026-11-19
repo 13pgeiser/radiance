@@ -35687,34 +35687,42 @@ static std::string signame(int sig) {
     return std::string(n) + " (" + std::to_string(sig) + ")";
 }
 
-/* The discrete cards the parent's HIP runtime sees, with the PCI address and the id a child can
- * be narrowed to. An integrated GPU is left out on its arch, as device_phase leaves it out. */
-static std::vector<R4DHipCard> hip_cards() {
-    std::vector<R4DHipCard> out;
+/* What the parent's HIP runtime says about every device, call by call (r4d_hip_discover decides
+ * what it means). Each device's arch is printed as before. */
+static R4DHipProbe hip_probe() {
+    R4DHipProbe p;
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess) return out;
-    for (int d = 0; d < n; ++d) {
-        hipDeviceProp_t p;
-        if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
-        std::printf("  device %d: %s\n", d, p.gcnArchName);
-        if (std::strncmp(p.gcnArchName, "gfx1201", 7) && std::strncmp(p.gcnArchName, "gfx1200", 7))
-            continue;
-        R4DHipCard c;
-        c.ordinal = d;
-        char bus[64] = { 0 };
-        if (hipDeviceGetPCIBusId(bus, (int)sizeof bus, d) == hipSuccess) c.bus = bus;
-        /* HIP's 16 bytes are the KFD unique id in hex on ROCm; anything else is not used. */
-        hipDevice_t hd;
-        hipUUID u;
-        if (hipDeviceGet(&hd, d) == hipSuccess && hipDeviceGetUuid(&u, hd) == hipSuccess) {
-            std::string s(u.bytes, sizeof u.bytes);
-            bool hex = true;
-            for (char ch : s) hex &= std::isxdigit((unsigned char)ch) != 0;
-            if (hex) c.uuid = s;
-        }
-        out.push_back(c);
+    const hipError_t ce = hipGetDeviceCount(&n);
+    if (ce != hipSuccess) {
+        p.count_err = std::string(hipGetErrorName(ce)) + " (" + hipGetErrorString(ce) + ")";
+        p.count_no_device = ce == hipErrorNoDevice;
+        return p;
     }
-    return out;
+    p.count = n;
+    for (int d = 0; d < n; ++d) {
+        R4DHipProbe::Dev v;
+        v.ordinal = d;
+        auto err = [](hipError_t e) { return std::string(hipGetErrorName(e)) + " (" + hipGetErrorString(e) + ")"; };
+        hipDeviceProp_t pr;
+        const hipError_t pe = hipGetDeviceProperties(&pr, d);
+        if (pe != hipSuccess) { v.props_err = err(pe); p.devs.push_back(v); continue; }
+        v.arch = pr.gcnArchName;
+        std::printf("  device %d: %s\n", d, pr.gcnArchName);
+        if (r4d_arch_supported(v.arch)) {
+            char bus[64] = { 0 };
+            const hipError_t be = hipDeviceGetPCIBusId(bus, (int)sizeof bus, d);
+            if (be != hipSuccess) v.bus_err = err(be);
+            else v.bus = bus;
+            hipDevice_t hd;
+            hipUUID uu;
+            const hipError_t ge = hipDeviceGet(&hd, d);
+            const hipError_t ue = ge == hipSuccess ? hipDeviceGetUuid(&uu, hd) : ge;
+            if (ue != hipSuccess) v.uuid_err = err(ue);
+            else v.uuid.assign(uu.bytes, sizeof uu.bytes);
+        }
+        p.devs.push_back(v);
+    }
+    return p;
 }
 
 /* Queues the monitor keeps free below the topology's count on each card (design notes: margin 4).
@@ -35775,10 +35783,16 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
         for (const std::string& n : names) skip(n.c_str(), "no device (an empty device filter)");
         return;
     }
-    const std::vector<R4DHipCard> hip = hip_cards();
-    if (hip.empty()) {
-        std::printf("\ndevice smoke tests: none\n");
-        for (const std::string& n : names) skip(n.c_str(), "no gfx1200/gfx1201 device");
+    std::vector<R4DHipCard> hip;
+    std::string disc_why;
+    const R4DDiscovery disc = r4d_hip_discover(hip_probe(), &hip, &disc_why);
+    if (disc == R4D_DISC_ERROR) {
+        ok("device discovery", false, disc_why + "; no row is run");
+        return;
+    }
+    if (disc == R4D_DISC_NONE) {
+        std::printf("\ndevice smoke tests: none, %s\n", disc_why.c_str());
+        for (const std::string& n : names) skip(n.c_str(), disc_why.c_str());
         return;
     }
     const R4DKfdTopology topo = r4d_kfd_topology("");

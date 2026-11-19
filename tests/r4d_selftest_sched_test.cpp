@@ -764,6 +764,83 @@ R4DKfdTopology topo4() {
 
 }  // namespace
 
+namespace {
+
+R4DHipProbe probe4() {
+    R4DHipProbe p;
+    p.count = 4;
+    const char* bus[] = { "0000:03:00.0", "0000:23:00.0", "0000:43:00.0", "0000:46:00.0" };
+    for (int d = 0; d < 4; ++d) {
+        R4DHipProbe::Dev v;
+        v.ordinal = d;
+        v.arch = "gfx1201";
+        v.bus = bus[d];
+        v.uuid = "e5add3c57998466f";
+        p.devs.push_back(v);
+    }
+    return p;
+}
+
+}  // namespace
+
+TEST(discovery_fails_closed_on_any_error_but_no_device) {
+    std::vector<R4DHipCard> cards;
+    std::string why;
+    CHECK_EQ((int)r4d_hip_discover(probe4(), &cards, &why), (int)R4D_DISC_OK);
+    CHECK_EQ(cards.size(), (size_t)4);
+    /* The count query failed for another reason than "no device": not a skip. */
+    R4DHipProbe p;
+    p.count_err = "hipErrorNotInitialized (initialization error)";
+    CHECK_EQ((int)r4d_hip_discover(p, &cards, &why), (int)R4D_DISC_ERROR);
+    CHECK(why.find("hipGetDeviceCount") != std::string::npos);
+    /* hipErrorNoDevice, or a count of 0: the rows skip. */
+    p.count_no_device = true;
+    CHECK_EQ((int)r4d_hip_discover(p, &cards, &why), (int)R4D_DISC_NONE);
+    R4DHipProbe z;
+    CHECK_EQ((int)r4d_hip_discover(z, &cards, &why), (int)R4D_DISC_NONE);
+    /* One card's properties failed: the run fails naming the call and the ordinal, rather than
+     * running on three cards. */
+    R4DHipProbe q = probe4();
+    q.devs[2].props_err = "hipErrorInvalidDevice (invalid device ordinal)";
+    q.devs[2].arch.clear();
+    CHECK_EQ((int)r4d_hip_discover(q, &cards, &why), (int)R4D_DISC_ERROR);
+    CHECK(why.find("hipGetDeviceProperties(device 2)") != std::string::npos);
+    CHECK(cards.empty());
+    q = probe4();
+    q.devs[1].bus_err = "hipErrorUnknown";
+    CHECK_EQ((int)r4d_hip_discover(q, &cards, &why), (int)R4D_DISC_ERROR);
+    CHECK(why.find("hipDeviceGetPCIBusId(device 1)") != std::string::npos);
+    q = probe4();
+    q.devs[3].uuid_err = "hipErrorNotSupported";
+    CHECK_EQ((int)r4d_hip_discover(q, &cards, &why), (int)R4D_DISC_ERROR);
+    CHECK(why.find("hipDeviceGetUuid(device 3)") != std::string::npos);
+    /* Fewer devices queried than counted. */
+    q = probe4();
+    q.devs.pop_back();
+    CHECK_EQ((int)r4d_hip_discover(q, &cards, &why), (int)R4D_DISC_ERROR);
+    /* An unsupported arch is left out: an integrated GPU beside the cards, or only it. */
+    q = probe4();
+    q.devs[0].arch = "gfx1151";
+    q.devs[0].bus_err = "never asked";
+    CHECK_EQ((int)r4d_hip_discover(q, &cards, &why), (int)R4D_DISC_OK);
+    CHECK_EQ(cards.size(), (size_t)3);
+    CHECK_EQ(cards[0].ordinal, 1);
+    R4DHipProbe igpu;
+    igpu.count = 1;
+    R4DHipProbe::Dev v;
+    v.ordinal = 0;
+    v.arch = "gfx1151";
+    igpu.devs.push_back(v);
+    CHECK_EQ((int)r4d_hip_discover(igpu, &cards, &why), (int)R4D_DISC_NONE);
+    CHECK(why.find("no gfx1200/gfx1201") != std::string::npos);
+    /* An id HIP gives that is not hex is not used (the KFD's stands alone), and is no error. */
+    q = probe4();
+    q.devs[0].uuid = std::string("\x01\x02 not hex at all", 16);
+    CHECK_EQ((int)r4d_hip_discover(q, &cards, &why), (int)R4D_DISC_OK);
+    CHECK(cards[0].uuid.empty());
+    CHECK_EQ(cards[1].uuid, std::string("e5add3c57998466f"));
+}
+
 TEST(each_card_maps_to_one_address_and_one_id) {
     /* HIP's order is bus order; the topology's is not. */
     const std::vector<R4DHipCard> hip = { { 0, "0000:03:00.0", "e5add3c57998466f" },
