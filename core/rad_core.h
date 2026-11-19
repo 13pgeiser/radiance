@@ -909,10 +909,6 @@ struct Config {
     /* --preempt-wait-ms: how long a preempted prefill may wait for the whole-recompute gate
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
-    /* --prefill-room-gate: a fresh prefill starts only when its whole prompt plus one decode
-     * position, beside every runner's remaining prompt and next-token headroom, fits the pool.
-     * Off admits the first chunk alone (the old behaviour); on is the default. */
-    bool  prefill_room_gate = true;
     int64_t preempt_wait_ms = 5000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
