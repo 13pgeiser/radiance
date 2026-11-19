@@ -36050,12 +36050,13 @@ static void run_isolated(const Plugin&, const char*, const char*, int, double) {
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
-    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N] [--row-timeout S] [--plan]\n"
+    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N [--jobs-unsafe]] [--row-timeout S] [--plan]\n"
                 "  no --case: the catalogue, the static checks, then one child process per row\n"
                 "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
                 "  --plan:    every row's cards from the row plan, and the rows it does not name;\n"
                 "             reads the plugin's table only (no HIP call)\n"
-                "  --jobs N:  one-card rows run N at a time on each card (default 2, at most 64).\n"
+                "  --jobs N:  one-card rows run N at a time on each card (default 2; above 2 only\n"
+                "             with --jobs-unsafe, up to 64: no queue-capacity promise there).\n"
                 "             Every child sees only the cards its row needs (the row plan, --plan):\n"
                 "             a multi-card row runs alone on its cards, one such row at a time, and\n"
                 "             a row the plan does not name alone on the machine with every card. A\n"
@@ -36256,6 +36257,7 @@ int main(int argc, char** argv) {
      * the card's SDMA pool is small: at six a card, with every child seeing every card, it ran out
      * ("No more SDMA queue to allocate") and an MES hang followed that only a reboot cleared. */
     int jobs = 2;
+    bool jobs_unsafe = false;
     double row_timeout = 600;
     bool plan_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -36524,6 +36526,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             jobs = (int)v;
+        } else if (!std::strcmp(argv[i], "--jobs-unsafe")) {
+            jobs_unsafe = true;
         } else if (!std::strcmp(argv[i], "--row-timeout")) {
             if (i + 1 >= argc) { usage(); return 2; }
             char* end = nullptr;
@@ -36550,6 +36554,14 @@ int main(int argc, char** argv) {
         }
     }
     if (!path) path = "libr4d.so";
+    /* Two a card is the gated default. The scheduler bounds which cards a child opens, not how many
+     * queues it holds on them, so above two the queue count is only watched (the monitor stops
+     * the run after an allocation over its limit, not before). */
+    if (jobs > 2 && !jobs_unsafe) {
+        std::fprintf(stderr, "--jobs %d: above 2 needs --jobs-unsafe; above the gated default there "
+                     "is no queue-capacity promise\n", jobs);
+        return 2;
+    }
 
     Plugin pl;
 
@@ -36874,6 +36886,10 @@ int main(int argc, char** argv) {
         return g_fail;
     }
     self[n] = '\0';
+    if (jobs > 2)
+        std::printf("\n--jobs %d --jobs-unsafe: above the gated default of 2 there is no "
+                    "queue-capacity promise; the monitor can stop the run only after a card's "
+                    "queues pass its limit\n", jobs);
     run_isolated(pl, self, path, jobs, row_timeout);
 
     std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
