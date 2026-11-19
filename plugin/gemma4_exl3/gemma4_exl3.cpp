@@ -194,7 +194,8 @@ struct G4Linear {
      * whole step's (see "the prefill overlap" below). */
     void step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n) const;
     void gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n) const;
-    /* The dense EXL3 op over rows [r0, r0 + n) of `a`. */
+    /* The dense EXL3 op over rows [r0, r0 + n) of `a`: issue_exl3_proj's operand order
+     * (exl3_dense_op.h) over this rank's slices of the prefill overlap. */
     void exl3_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n) const;
     /* This rank's rows of each row part where they are not an even share (a replicated KV head),
      * on the weight and on its scale plane: every grid here keeps one scale row a weight row. */
