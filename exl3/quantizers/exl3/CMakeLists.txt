@@ -19,11 +19,13 @@ if(NOT COMMAND rad_add_plugin)
   enable_testing()
 endif()
 enable_language(C)
-if(NOT RADIANCE_ABI_VERSION EQUAL 40 AND NOT RADIANCE_ABI_VERSION EQUAL 41)
-  message(FATAL_ERROR "the exl3 quantiser is written against radiance ABI 40; the radiance found has ABI "
-                      "${RADIANCE_ABI_VERSION}. Point CMAKE_PREFIX_PATH at the release RADIANCE_VERSION pins.")
-endif()
 if(NOT RADIANCE_ABI_VERSION EQUAL 40)
+  # ABI 41 and later keep the engine build moving: this quantiser was written for 40 and is not
+  # part of the DeepSeek serve. A release older than 40 is the wrong install.
+  if(RADIANCE_ABI_VERSION LESS 40)
+    message(FATAL_ERROR "the exl3 quantiser is written against radiance ABI 40; the radiance found has ABI "
+                        "${RADIANCE_ABI_VERSION}. Point CMAKE_PREFIX_PATH at the release RADIANCE_VERSION pins.")
+  endif()
   message(STATUS "exl3 quantiser: ABI ${RADIANCE_ABI_VERSION} is past the 40 it was written for; not built")
   return()
 endif()

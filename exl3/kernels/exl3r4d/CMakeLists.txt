@@ -18,6 +18,10 @@ endif()
 enable_language(C)
 
 if(NOT RADIANCE_ABI_VERSION EQUAL 40 AND NOT RADIANCE_ABI_VERSION EQUAL 41)
+  if(RADIANCE_ABI_VERSION GREATER 41)
+    message(STATUS "exl3r4d: ABI ${RADIANCE_ABI_VERSION} is past the 41 it was written for; not built")
+    return()
+  endif()
   message(FATAL_ERROR "exl3r4d is written against radiance ABI 40; the radiance found is ABI "
                       "${RADIANCE_ABI_VERSION}")
 endif()

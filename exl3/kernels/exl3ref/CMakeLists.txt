@@ -21,6 +21,10 @@ enable_language(C)
 
 # R1: refuse at configure time what the loader would refuse at dlopen.
 if(NOT RADIANCE_ABI_VERSION EQUAL 40 AND NOT RADIANCE_ABI_VERSION EQUAL 41)
+  if(RADIANCE_ABI_VERSION GREATER 41)
+    message(STATUS "exl3ref: ABI ${RADIANCE_ABI_VERSION} is past the 41 it was written for; not built")
+    return()
+  endif()
   message(FATAL_ERROR "exl3ref is written against radiance ABI 40; the radiance found is ABI "
                       "${RADIANCE_ABI_VERSION}")
 endif()
