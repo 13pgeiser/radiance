@@ -540,6 +540,45 @@ class R4DSched {
       done(r);
     };
 
+    // The queue monitor: a sample of every card's live queues. Unreadable means one child at a
+    // time from then on; over the limit is a fault. It runs once before the first child is
+    // admitted, so neither is found only after a burst of admissions.
+    auto monitor = [&]() {
+      if (monitor_off || aborting) return;
+      std::vector<std::array<int, 3>> q;
+      std::string why;
+      if (!io_->sample(&q, &why) || (int)q.size() != C) {
+        monitor_off = true;
+        if (cfg_.max_running != 1) {
+          cfg_.max_running = 1;
+          log("queue monitor: " + (why.empty() ? std::string("unreadable") : why) +
+              "; one child at a time from here on");
+        }
+      } else {
+        for (int c = 0; c < C && !aborting; ++c) {
+          for (int t = 0; t < 3; ++t)
+            peak_queues[(size_t)c][(size_t)t] =
+                std::max(peak_queues[(size_t)c][(size_t)t], q[(size_t)c][(size_t)t]);
+          const int b1 = c < (int)cfg_.sdma_budget.size() ? cfg_.sdma_budget[(size_t)c] : -1;
+          const int b4 = c < (int)cfg_.xgmi_budget.size() ? cfg_.xgmi_budget[(size_t)c] : -1;
+          const bool over1 = b1 >= 0 && q[(size_t)c][1] > b1;
+          const bool over4 = b4 >= 0 && q[(size_t)c][2] > b4;
+          if (!over1 && !over4) continue;
+          int on = -1;
+          for (const int r : running)
+            for (const int k : res[(size_t)r].cards)
+              if (k == c && on < 0) on = r;
+          const std::string what = over1 ? "SDMA" : "XGMI SDMA";
+          const int have = over1 ? q[(size_t)c][1] : q[(size_t)c][2];
+          const int lim = over1 ? b1 : b4;
+          note_fault(on, on >= 0 ? res[(size_t)on].pid : 0, std::vector<int>{ c },
+                     "card " + std::to_string(c) + " holds " + std::to_string(have) + " live " +
+                         what + " queues, over the monitor's limit of " + std::to_string(lim));
+        }
+      }
+    };
+    monitor();
+
     for (;;) {
       // ---- admit
       if (!aborting) {
@@ -675,39 +714,7 @@ class R4DSched {
       }
 
       // ---- the queue monitor: a backstop, not the budget
-      if (!monitor_off && !aborting) {
-        std::vector<std::array<int, 3>> q;
-        std::string why;
-        if (!io_->sample(&q, &why) || (int)q.size() != C) {
-          monitor_off = true;
-          if (cfg_.max_running != 1) {
-            cfg_.max_running = 1;
-            log("queue monitor: " + (why.empty() ? std::string("unreadable") : why) +
-                "; one child at a time from here on");
-          }
-        } else {
-          for (int c = 0; c < C && !aborting; ++c) {
-            for (int t = 0; t < 3; ++t)
-              peak_queues[(size_t)c][(size_t)t] =
-                  std::max(peak_queues[(size_t)c][(size_t)t], q[(size_t)c][(size_t)t]);
-            const int b1 = c < (int)cfg_.sdma_budget.size() ? cfg_.sdma_budget[(size_t)c] : -1;
-            const int b4 = c < (int)cfg_.xgmi_budget.size() ? cfg_.xgmi_budget[(size_t)c] : -1;
-            const bool over1 = b1 >= 0 && q[(size_t)c][1] > b1;
-            const bool over4 = b4 >= 0 && q[(size_t)c][2] > b4;
-            if (!over1 && !over4) continue;
-            int on = -1;
-            for (const int r : running)
-              for (const int k : res[(size_t)r].cards)
-                if (k == c && on < 0) on = r;
-            const std::string what = over1 ? "SDMA" : "XGMI SDMA";
-            const int have = over1 ? q[(size_t)c][1] : q[(size_t)c][2];
-            const int lim = over1 ? b1 : b4;
-            note_fault(on, on >= 0 ? res[(size_t)on].pid : 0, std::vector<int>{ c },
-                       "card " + std::to_string(c) + " holds " + std::to_string(have) + " live " +
-                           what + " queues, over the monitor's limit of " + std::to_string(lim));
-          }
-        }
-      }
+      monitor();
 
       if (!reaped) io_->sleep(cfg_.tick);
     }

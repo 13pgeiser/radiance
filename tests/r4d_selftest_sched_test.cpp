@@ -602,9 +602,28 @@ TEST(an_unreadable_monitor_serialises_the_rest) {
     CHECK_EQ(r.count(R4D_ROW_OK), 12);
     REQUIRE(!r.log.empty());
     CHECK(r.log[0].find("one child at a time") != std::string::npos);
-    /* After the first tick, at most one child: every spawn after it saw nothing live. */
-    for (size_t i = 0; i < r.io.spawned.size(); ++i)
-        if (r.io.spawned[i].first > 0) CHECK(r.io.seen_live_at_spawn[i].empty());
+    /* The first sample is taken before any child: one at a time from the very first spawn. */
+    CHECK_EQ(s.peak_running, 1);
+    CHECK_EQ(r.io.peak_live, 1);
+    for (size_t i = 0; i < r.io.spawned.size(); ++i) CHECK(r.io.seen_live_at_spawn[i].empty());
+    CHECK_EQ(r.io.samples, 1);  /* and it is not read again once it has proved unreadable */
+}
+
+/* Over the limit before anything starts (another process holds the queues): no child at all. */
+TEST(a_card_over_the_limit_before_the_first_spawn_starts_nothing) {
+    Run r(4, 2);
+    r.cfg.monitor = true;
+    r.cfg.sdma_budget.assign(4, 8);
+    r.cfg.xgmi_budget.assign(4, 0);
+    r.io.spike_at = 0;
+    r.io.spike = 12;
+    for (int i = 0; i < 6; ++i) r.add(req(R4D_PLAN_ONE, 0, 4));
+    R4DSched& s = r.go();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, -1);
+    CHECK(s.fault.why.find("card 0 holds 12 live SDMA queues") != std::string::npos);
+    CHECK(r.io.spawned.empty());
+    CHECK_EQ(r.count(R4D_ROW_NOT_RUN), 6);
 }
 
 /* ------------------------------------------------------------------ visibility */
