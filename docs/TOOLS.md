@@ -789,7 +789,7 @@ serves fails in either case: the selector would resolve to it and the step would
 ## r4d_selftest
 
 ```
-r4d_selftest <libr4d.so> [--case <row>] [--jobs N] [--row-timeout S]
+r4d_selftest <libr4d.so> [--case <row>] [--jobs N [--jobs-unsafe]] [--row-timeout S]
 r4d_selftest <libr4d.so> --plan
 r4d_selftest <libr4d.so> --perfmxd N K M [iters]   (and the other --perf* modes in its usage text)
 ```
@@ -804,7 +804,8 @@ collective row its world's cards, a row the plan does not name every card. The p
 child's `ROCR_VISIBLE_DEVICES` to those cards' ids, which only narrows an inherited filter, and the
 child checks that it sees exactly them. Every card a child will see is reserved before it starts
 and returned when it is reaped (`libr4d/r4d_selftest_sched.h`): one-card rows run `--jobs` at a
-time on each card (2 by default), a collective row alone on its cards and one at a time, an
+time on each card (2 by default; above 2 only with `--jobs-unsafe`, since the scheduler bounds
+which cards a child opens, not how many queues it holds there), a collective row alone on its cards and one at a time, an
 unplanned row alone on the machine. A row that fails there runs again afterwards, one child at a
 time on the same physical cards in the same order, and only that run counts; `--jobs 0` runs every
 row that way from the start.
@@ -816,7 +817,15 @@ running after `--row-timeout` seconds (600 by default), a child that saw other c
 or more live SDMA queues on a card than the KFD topology's count less 4 (the queue monitor, a
 backstop, which also samples before the first child). A failed HIP device query fails the run
 before any child starts; only "no device" or an unsupported arch skips. Nothing more starts, the running children get 30 s and then
-SIGKILL, the rows left are listed NOT RUN, and the run fails. Without the KFD topology the run
+SIGKILL to each child's process group (every child leads one, and dies with the parent), the rows
+left are listed NOT RUN, and the run fails.
+
+A fault line is one of a short list of texts that mean the device or the runtime failed: ROCr's
+`Memory access fault` and any `HSA_STATUS_ERROR`, the driver's `No more SDMA queue`, and HIP's
+illegal-address and launch-failure errors by text or name. Everything else a row prints, an
+out-of-memory error included, is the row's own result: a row that lost a race for VRAM beside the
+others is what the serial retry is for. A device status that a case reports without one of those
+texts is caught where it is returned instead (exit 4). Without the KFD topology the run
 goes one child at a time and unmonitored. The run ends with the queues and children each card
 held at most, its wall time and its slowest rows.
 The `--perf*` modes time rows at one shape on a card. Two that cover the dense GEMMs:
