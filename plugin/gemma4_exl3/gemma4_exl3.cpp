@@ -2973,14 +2973,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (const Layer& lay : m.layers)
             ok = ok && lay.attn.reads_pair() && (lay.mlp.ln_gu.pair() || lay.mlp.ln_gu.exl3);
         /* One scratch pair for every junction into an EXL3 linear: the codes are written and
-         * never read, so one buffer of the junction's shape serves them all. */
+         * never read, so one buffer of the junction's shape serves them all. It is persistent,
+         * not transient: liveness runs over the declared op list, where the junctions come after
+         * every layer, but a step issues them between the layers. A transient pair could then
+         * share bytes with a buffer the layers read across the step (the per-layer embeddings'
+         * `ple_in`, written once and read by every layer) and overwrite it. Its cost is the
+         * pair's size once, max_tok x n_embd bytes and the scales. */
         rad_buf jq8 = 0, js8 = 0;
         bool any_exl3 = false;
         for (const Layer& lay : m.layers)
             any_exl3 = any_exl3 || lay.attn.ln_in().exl3 || lay.mlp.ln_gu.exl3;
         if (ok && any_exl3) {
-            jq8 = decl_b(b, nm.f("junction.q8"), RAD_I8,  { g.max_tok, g.n_embd });
-            js8 = decl_b(b, nm.f("junction.s8"), RAD_F32, { g.max_tok, g.n_embd / RAD_FP8_BLOCK });
+            jq8 = decl_b(b, nm.f("junction.q8"), RAD_I8,  { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+            js8 = decl_b(b, nm.f("junction.s8"), RAD_F32, { g.max_tok, g.n_embd / RAD_FP8_BLOCK },
+                         RAD_BUF_PERSIST);
             ok = jq8 && js8;
         }
         if (ok) {
