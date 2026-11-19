@@ -276,16 +276,23 @@ static const char* cop_name(int op) {
 
 /* ------------------------------------------------------------------ the catalogue */
 
-static void guard_rows(Plugin* pl) {
+/* False, with the reason, when the child's own row (`name`) could not be wrapped: the child must
+ * then run nothing. Other rows past the slots stay unwrapped; the static phase has failed the run
+ * for them already (plan_check). */
+static bool guard_rows(Plugin* pl, const char* name, std::string* why) {
     g_guarded.clear();
+    bool mine = true;
     for (int k = 0; k < pl->kernel_count(); ++k) {
         RadKernelInfo r = *pl->kernel_at(k);
+        if (name && !std::strcmp(r.name, name))
+            mine = r4d_guard_row_ok(k, r.launch || r.init, why);
         r.launch = R4DStatusGuard<RadLaunchFn>::wrap(k, r.launch, r.name);
         r.init = R4DStatusGuard<RadInitFn>::wrap(k, r.init, r.name);
         g_guarded.push_back(r);
     }
     pl->kernel_at = guarded_at;
     pl->kernel_count = guarded_count;
+    return mine;
 }
 
 static void dump(const Plugin& pl) {
@@ -35703,6 +35710,8 @@ static void plan_check(const Plugin& pl) {
     for (const std::string& n : stale) list += (list.empty() ? "" : ", ") + n;
     std::printf("\nthe row plan\n");
     ok("every row-plan entry names a row of the plugin", stale.empty(), list);
+    std::string slots;
+    ok("every row has a status-guard slot", r4d_guard_rows_fit((int)rows.size(), &slots), slots);
     const size_t miss = r4d_plan_missing(st_plan().data(), st_plan().size(), rows).size();
     std::printf("  %zu of %zu rows are not in the plan and run alone with every card "
                 "(--plan lists them)\n", miss, rows.size());
@@ -36849,6 +36858,13 @@ int main(int argc, char** argv) {
         }
         if (!load(&pl, path)) return CH_FAIL;
         g_plugin = path;
+        /* Before any HIP call: a row whose entry points could not be guarded runs nothing. */
+        std::string unguarded;
+        if (!guard_rows(&pl, g_case, &unguarded)) {
+            std::printf("  FAIL  %s -- %s\n", g_case, unguarded.c_str());
+            std::fflush(stdout);
+            return CH_FAIL;
+        }
 #ifdef RAD_HAVE_HIP
         /* Started by the parent, the child was given its cards (R4D_SELFTEST_CARDS): it runs
          * nothing unless its runtime lists exactly those, so a filter the runtime did not apply
@@ -36870,7 +36886,6 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        guard_rows(&pl);
         device_phase(pl);
         if (!g_matched) skip(g_case, "no smoke case");
         std::string dev;

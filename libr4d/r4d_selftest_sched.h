@@ -567,12 +567,35 @@ inline int r4d_child_exit(int fails, int skips, bool device_fault) {
 // Status guards for a plugin's entry points: `wrap(i, f, name)` returns a function with f's
 // signature that calls f and records RAD_E_DEVICE from it, so a launch or init that fails on the
 // device is caught however the case reports the status (or whether it prints it at all). Plain C
-// function pointers carry no context, so each slot `i` is its own instantiation; rows past the
-// table's size are left unwrapped. Fn is the entry point's type, returning int.
+// function pointers carry no context, so each slot `i` is its own instantiation, and a row past
+// the table's size cannot be wrapped: r4d_guard_rows_fit fails the static phase for such a
+// plugin, and a child refuses a row it could not wrap (r4d_guard_row_ok). Fn is the entry point's
+// type, returning int.
+constexpr int kR4DGuardSlots = 1024;
+
+// Whether every one of a plugin's `rows` gets a guard slot; false with the count when not.
+inline bool r4d_guard_rows_fit(int rows, std::string* why) {
+  if (rows <= kR4DGuardSlots) return true;
+  if (why)
+    *why = std::to_string(rows) + " rows, " + std::to_string(kR4DGuardSlots) +
+           " status-guard slots: raise kR4DGuardSlots";
+  return false;
+}
+
+// Whether a child may run row `index`: its entry points were wrapped (an index within the slots,
+// or a row with neither launch nor init to wrap). False with the reason: the child runs nothing.
+inline bool r4d_guard_row_ok(int index, bool has_entry, std::string* why) {
+  if (!has_entry || (index >= 0 && index < kR4DGuardSlots)) return true;
+  if (why)
+    *why = "row " + std::to_string(index) + " has no status-guard slot (" +
+           std::to_string(kR4DGuardSlots) + "): a device error from it could pass as a FAIL";
+  return false;
+}
+
 template <class Fn> struct R4DStatusGuard;
 template <class... A> struct R4DStatusGuard<int (*)(A...)> {
   using Fn = int (*)(A...);
-  static constexpr int kSlots = 1024;
+  static constexpr int kSlots = kR4DGuardSlots;
   static Fn& real(int i) {
     static Fn t[kSlots] = {};
     return t[i];

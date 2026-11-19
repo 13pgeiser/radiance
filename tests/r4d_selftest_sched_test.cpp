@@ -1290,4 +1290,23 @@ TEST(a_child_whose_parent_is_not_the_one_that_started_it_runs_nothing) {
     CHECK_EQ(r.count(R4D_ROW_NOT_RUN), 4);
 }
 
+/* More rows than guard slots fails the static phase, naming the count; a child refuses a row it
+ * could not wrap, and one with no entry point has nothing to wrap. */
+TEST(rows_past_the_guard_slots_fail_closed) {
+    std::string why;
+    CHECK(r4d_guard_rows_fit(599, &why));
+    CHECK(r4d_guard_rows_fit(kR4DGuardSlots, &why));
+    CHECK(!r4d_guard_rows_fit(kR4DGuardSlots + 1, &why));
+    CHECK(why.find("1025 rows, 1024 status-guard slots") != std::string::npos);
+    CHECK(r4d_guard_row_ok(0, true, &why));
+    CHECK(r4d_guard_row_ok(kR4DGuardSlots - 1, true, &why));
+    CHECK(!r4d_guard_row_ok(kR4DGuardSlots, true, &why));
+    CHECK(why.find("row 1024 has no status-guard slot") != std::string::npos);
+    CHECK(r4d_guard_row_ok(kR4DGuardSlots + 5, false, &why));
+    /* And the guard itself leaves such a row's function as it was, which is why it is refused. */
+    using L = R4DStatusGuard<int (*)(const void*, void*)>;
+    CHECK(L::wrap(kR4DGuardSlots, fake_launch, "x") == fake_launch);
+    CHECK(L::wrap(kR4DGuardSlots - 1, fake_launch, "x") != fake_launch);
+}
+
 RAD_TEST_MAIN()
