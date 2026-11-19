@@ -18,6 +18,7 @@ static const RadParamSpec pDs41StreamGate[] = { P_INT("M"), P_INT("n"), P_INT("h
 static const RadOperandSpec oDs41StreamGate[] = {
     { "h", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 },       { "v", RAD_OPD_IN, 0 },
     { "w", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },
+    { "mask", RAD_OPD_IN, RAD_OPD_F_ABSENT },
 };
 static const RadConstraint cDs41StreamGate[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 16), C_IN("dtype", "bf16"),

@@ -454,12 +454,19 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
                                                           const uint16_t* v, long vp,
                                                           const float* w, long wst, uint16_t* out,
                                                           long op, int n, long rows, float eps,
-                                                          float ge) {
+                                                          float ge, const int32_t* mask) {
     __shared__ float red[3][8];
     __shared__ float gate_s;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, s = blockIdx.x;
     const float* ws = w + (long)s * n * wst;
     for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+        /* Image-span rows (mask != 0) take no Engram update: the reference zeros that gate. */
+        if (mask && mask[r]) {
+            const uint16_t* src = h + r * hp + (long)s * n;
+            uint16_t* dst = out + r * op + (long)s * n;
+            for (int i = tid; i < n; i += 256) dst[i] = src[i];
+            continue;
+        }
         const uint16_t* hr = h + r * hp + (long)s * n;
         const uint16_t* kr = k + r * kp + (long)s * n;
         float sh = 0, sk = 0, dot = 0;
@@ -516,11 +523,12 @@ int stream_gate_body(const RadArgs* a, RadStream stream) {
         !mat(v, RAD_BF16, rows, n) || !mat(out, RAD_BF16, rows, hc * n) || !w.data ||
         rad_tensor_numel(&w) != hc * n || !(w.rank == 1 || rad_tensor_is_contiguous(&w)))
         return R4D_NO(RAD_E_SHAPE);
+    const int32_t* mask = a->n_t >= 6 && a->t[5].data ? (const int32_t*)a->t[5].data : nullptr;
     return R4D_EMIT(stream, stream_gate_kernel, dim3((unsigned)hc, grid_rows(rows)), dim3(256), 0,
                     (const uint16_t*)h.data, (long)h.stride[0], (const uint16_t*)k.data,
                     (long)k.stride[0], (const uint16_t*)v.data, (long)v.stride[0],
                     (const float*)w.data, last_stride(w), (uint16_t*)out.data, (long)out.stride[0],
-                    (int)n, rows, eps, ge);
+                    (int)n, rows, eps, ge, mask);
 }
 
 /* ==================================================================== rope_rows

@@ -26,6 +26,7 @@ extern "C" int r4d_shape_stream_gate_add(const RadParam* p, int n_p, int operand
         opd(D, M, n),                      /* v */
         opd((uint32_t)RAD_F32, hc * n),    /* w */
         opd(D, M, hc * n),                 /* out */
+        opd((uint32_t)RAD_I32, M),         /* mask: 1 shuts the gate on that row */
     };
     R4D_PICK(l);
 }

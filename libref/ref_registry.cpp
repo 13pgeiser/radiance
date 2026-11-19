@@ -575,7 +575,8 @@ static const RadParamSpec pTokenMap[] = { P_INT("M"), P_INT("n_vocab") };
 static const RadOperandSpec oTokenMap[] = { OPD("ids"), WGT("table"), OUT("mapped") };
 static const RadParamSpec pStreamGate[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"),
     P_F64("gate_eps"), P_STR("dtype") };
-static const RadOperandSpec oStreamGate[] = { OPD("h"), OPD("k"), OPD("v"), WGT("w"), OUT("out") };
+static const RadOperandSpec oStreamGate[] = { OPD("h"), OPD("k"), OPD("v"), WGT("w"), OUT("out"),
+                                              OPD_O("mask") };
 static const RadParamSpec pGemmGgml[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("type"),
     P_STR("dtype") };
 static const RadOperandSpec oGemmGgml[] = { OPD("a"), WGT("w"), OUT("y") };
