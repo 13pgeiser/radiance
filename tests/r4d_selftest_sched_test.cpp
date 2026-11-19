@@ -1,0 +1,754 @@
+/* r4d_selftest_sched_test.cpp -- r4d_selftest's row plan, card visibility and child scheduler
+ * (libr4d/r4d_selftest_sched.h), on the host, with a fake spawner and fake children.
+ *
+ * No process is started and no card is touched. The fake keeps its own clock and its own list of
+ * live children, and from that list it measures what each physical card actually carried; the
+ * cases assert those peaks, not only the scheduler's own count.
+ *
+ *   Plan        each row kind's request; unknown rows take every card alone; no-fit is a skip
+ *   Admission   one-card rows at most `jobs` a card; multi-card rows alone on their cards and one
+ *               at a time; exclusive rows alone on the machine; a waiting wide row holds its cards
+ *   Failure     a failed spawn returns its cards at once; EINTR is retried; a hung child is
+ *               killed at its deadline; any fault stops the pass and the rest are NOT RUN
+ *   Visibility  inherited filters checked, never widened; an empty one stays empty
+ */
+#include "rad_test.h"
+
+#include "r4d_kfd.h"
+#include "r4d_selftest_sched.h"
+
+#include <cerrno>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+/* Linux wait statuses, as waitpid writes them. */
+int exited(int code) { return (code & 0xff) << 8; }
+int signalled(int sig) { return sig & 0x7f; }
+
+/* A fake child's script. */
+struct Script {
+    Script() {}
+    Script(double s) : secs(s) {}  /* a run time alone */
+    double secs = 1.0;     /* run time */
+    int status = 0;        /* wait status when it ends by itself */
+    std::string out;       /* what it writes */
+    bool spawn_fails = false;
+    bool hangs = false;    /* never ends by itself */
+    bool stuck = false;    /* does not go even after SIGKILL */
+};
+
+struct Live {
+    int row;
+    std::vector<int> cards;
+    double end;      /* when it ends; < 0 never */
+    int status;
+};
+
+struct FakeIO : R4DSchedIO {
+    int cards = 4;
+    std::map<int, Script> script;  /* by row; absent rows take the defaults */
+    double t = 0;
+    long next_pid = 1000;
+    std::map<long, Live> live;
+    std::map<long, std::string> outs;
+    std::vector<int> peak;           /* per card, the most live children seeing it */
+    int peak_live = 0;
+    int eintr = 0;                   /* reaps that fail with EINTR before the real ones */
+    std::vector<std::pair<double, int>> spawned;  /* (time, row) */
+    std::vector<std::vector<int>> seen_live_at_spawn;  /* the rows live when each spawned */
+    std::vector<long> killed;
+    /* The monitor: SDMA queues each child holds on each card it sees, and the parent's. */
+    int sdma_per_child = 2, parent_sdma = 0;
+    bool sample_fails = false;
+    double spike_at = -1;            /* from this time, card 0 reports `spike` SDMA queues */
+    int spike = 0;
+    int samples = 0;
+
+    explicit FakeIO(int c) : cards(c), peak((size_t)c, 0) {}
+
+    bool spawn(int row, const std::vector<int>& cs, long* pid, std::string* why) override {
+        const Script s = script.count(row) ? script[row] : Script();
+        if (s.spawn_fails) { *why = "posix_spawn: Resource temporarily unavailable"; return false; }
+        std::vector<int> rows;
+        for (const auto& kv : live) rows.push_back(kv.second.row);
+        seen_live_at_spawn.push_back(rows);
+        *pid = next_pid++;
+        live[*pid] = { row, cs, s.hangs ? -1.0 : t + s.secs, s.status };
+        outs[*pid] = s.out;
+        spawned.push_back({ t, row });
+        measure();
+        return true;
+    }
+    int reap(long* pid, int* status, int* err) override {
+        if (eintr > 0) { --eintr; *err = EINTR; return -1; }
+        for (auto it = live.begin(); it != live.end(); ++it) {
+            if (it->second.end < 0 || it->second.end > t) continue;
+            *pid = it->first;
+            *status = it->second.status;
+            live.erase(it);
+            return 1;
+        }
+        if (live.empty()) { *err = ECHILD; return -1; }
+        return 0;
+    }
+    void kill(long pid) override {
+        killed.push_back(pid);
+        auto it = live.find(pid);
+        if (it == live.end()) return;
+        const Script s = script.count(it->second.row) ? script[it->second.row] : Script();
+        if (s.stuck) return;
+        it->second.end = t;
+        it->second.status = signalled(9);
+    }
+    std::string output(long pid) override { return outs[pid]; }
+    double now() override { return t; }
+    void sleep(double s) override { t += s; }
+    bool sample(std::vector<std::array<int, 3>>* q, std::string* why) override {
+        ++samples;
+        if (sample_fails) { *why = "proc/77/queues: Permission denied"; return false; }
+        q->assign((size_t)cards, std::array<int, 3>{ { 0, 0, 0 } });
+        for (int c = 0; c < cards; ++c) (*q)[(size_t)c][1] = parent_sdma;
+        for (const auto& kv : live)
+            for (const int c : kv.second.cards) {
+                (*q)[(size_t)c][0] += 1;
+                (*q)[(size_t)c][1] += sdma_per_child;
+            }
+        if (spike_at >= 0 && t >= spike_at) (*q)[0][1] = spike;
+        return true;
+    }
+    void measure() {
+        std::vector<int> n((size_t)cards, 0);
+        for (const auto& kv : live)
+            for (const int c : kv.second.cards) ++n[(size_t)c];
+        for (int c = 0; c < cards; ++c) peak[(size_t)c] = std::max(peak[(size_t)c], n[(size_t)c]);
+        peak_live = std::max(peak_live, (int)live.size());
+    }
+};
+
+/* Requests through the plan, as the selftest makes them. */
+R4DRequest req(R4DPlanKind kind, int world, int cards, unsigned flags = 0, bool one_card = false) {
+    static R4DPlanRow row;
+    row = { "x", kind, world, flags };
+    return r4d_plan_request(&row, cards, one_card);
+}
+
+struct Run {
+    R4DSchedConfig cfg;
+    FakeIO io;
+    std::vector<R4DRequest> reqs;
+    std::vector<int> order;     /* rows in the order done() saw them */
+    std::vector<std::string> log;
+    R4DSched* s = nullptr;
+    explicit Run(int cards, int jobs = 2) : io(cards) {
+        cfg.cards = cards;
+        cfg.jobs = jobs;
+        cfg.row_timeout = 600;
+        cfg.abort_grace = 30;
+        cfg.kill_wait = 10;
+        cfg.tick = 0.5;
+    }
+    int add(const R4DRequest& q, const Script& sc = Script()) {
+        reqs.push_back(q);
+        io.script[(int)reqs.size() - 1] = sc;
+        return (int)reqs.size() - 1;
+    }
+    R4DSched& go() {
+        std::vector<int> rows;
+        for (int i = 0; i < (int)reqs.size(); ++i) rows.push_back(i);
+        s = new R4DSched(cfg, &io);
+        s->run(rows, reqs, [&](int r) { order.push_back(r); },
+               [&](const std::string& l) { log.push_back(l); });
+        return *s;
+    }
+    ~Run() { delete s; }
+    int count(R4DRowState st) const {
+        int n = 0;
+        for (const R4DRowRun& x : s->res) n += x.state == st;
+        return n;
+    }
+};
+
+}  // namespace
+
+/* ------------------------------------------------------------------ the plan */
+
+TEST(each_plan_kind_makes_its_request) {
+    R4DRequest q = req(R4D_PLAN_ONE, 0, 4);
+    CHECK_EQ(q.k, 1);
+    CHECK(!q.lock_own && !q.lock_all && !q.nofit);
+    q = req(R4D_PLAN_ONE, 0, 4, R4D_PLAN_EXCLUSIVE);
+    CHECK_EQ(q.k, 1);
+    CHECK(q.lock_all);
+    q = req(R4D_PLAN_WORLD, 2, 4);
+    CHECK_EQ(q.k, 2);
+    CHECK(q.lock_own && !q.lock_all);
+    q = req(R4D_PLAN_WORLD, 3, 4);
+    CHECK_EQ(q.k, 3);
+    q = req(R4D_PLAN_ALL, 0, 4);
+    CHECK_EQ(q.k, 4);
+    CHECK(q.lock_all);
+    /* A row the plan does not name: every card, alone. */
+    q = r4d_plan_request(nullptr, 4, false);
+    CHECK_EQ(q.k, 4);
+    CHECK(q.lock_all);
+    CHECK_EQ(std::string(q.klass), std::string("unknown"));
+    /* A WORLD row with no width is not trusted. */
+    q = req(R4D_PLAN_WORLD, 0, 4);
+    CHECK_EQ(q.k, 4);
+    CHECK(q.lock_all);
+}
+
+TEST(a_world_wider_than_the_run_does_not_fit) {
+    R4DRequest q = req(R4D_PLAN_WORLD, 8, 4);
+    CHECK(q.nofit);
+    CHECK(q.why.find("needs 8") != std::string::npos);
+    /* No cards at all: nothing fits, unknown rows included. */
+    CHECK(r4d_plan_request(nullptr, 0, false).nofit);
+    CHECK(req(R4D_PLAN_ONE, 0, 0).nofit);
+}
+
+/* R4D_SELFTEST_ONE_CARD runs the eight-rank pattern rows as streams on one card, alone on it;
+ * with eight cards, or without the flag on the row, the row needs its eight cards. */
+TEST(one_card_mode_is_its_own_class) {
+    R4DRequest q = req(R4D_PLAN_WORLD, 8, 4, R4D_PLAN_ONE_CARD, true);
+    CHECK_EQ(q.k, 1);
+    CHECK(q.lock_own);
+    CHECK(!q.lock_all);
+    CHECK_EQ(std::string(q.klass), std::string("one-card"));
+    CHECK(req(R4D_PLAN_WORLD, 8, 4, R4D_PLAN_ONE_CARD, false).nofit);
+    CHECK(req(R4D_PLAN_WORLD, 8, 4, 0, true).nofit);
+    CHECK_EQ(req(R4D_PLAN_WORLD, 8, 8, R4D_PLAN_ONE_CARD, true).k, 8);
+}
+
+TEST(the_coverage_check_lists_rows_missing_from_the_plan_and_stale_entries) {
+    static const R4DPlanRow t[] = {
+        { "a", R4D_PLAN_ONE, 0, 0 }, { "b", R4D_PLAN_WORLD, 2, 0 }, { "gone", R4D_PLAN_ONE, 0, 0 },
+        { "a", R4D_PLAN_ONE, 0, 0 },
+    };
+    const std::vector<std::string> rows = { "a", "b", "c", "d" };
+    const std::vector<std::string> miss = r4d_plan_missing(t, 4, rows);
+    REQUIRE_EQ(miss.size(), (size_t)2);
+    CHECK_EQ(miss[0], std::string("c"));
+    CHECK_EQ(miss[1], std::string("d"));
+    const std::vector<std::string> stale = r4d_plan_stale(t, 4, rows);
+    REQUIRE_EQ(stale.size(), (size_t)2);
+    CHECK_EQ(stale[0], std::string("gone"));
+    CHECK_EQ(stale[1], std::string("a (twice)"));
+    CHECK(r4d_plan_find(t, 4, "b") == &t[1]);
+    CHECK(r4d_plan_find(t, 4, "c") == nullptr);
+}
+
+/* ------------------------------------------------------------------ admission */
+
+TEST(one_card_rows_run_at_most_jobs_a_card) {
+    for (const int jobs : { 1, 2, 3 }) {
+        Run r(4, jobs);
+        for (int i = 0; i < 40; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 1.0 + (i % 5) * 0.7 });
+        R4DSched& s = r.go();
+        CHECK_EQ(r.count(R4D_ROW_OK), 40);
+        CHECK_EQ(r.io.peak_live, 4 * jobs);
+        for (int c = 0; c < 4; ++c) {
+            CHECK_EQ(r.io.peak[(size_t)c], jobs);
+            CHECK_EQ(s.peak_used[(size_t)c], jobs);
+        }
+        /* Each child saw one card. */
+        for (const R4DRowRun& x : s.res) CHECK_EQ(x.cards.size(), (size_t)1);
+        CHECK(r.io.live.empty());
+    }
+}
+
+TEST(multi_card_rows_are_alone_on_their_cards_and_one_at_a_time) {
+    Run r(4, 2);
+    std::vector<int> w2, w3, w4;
+    for (int i = 0; i < 3; ++i) w2.push_back(r.add(req(R4D_PLAN_WORLD, 2, 4), Script{ 3.0 }));
+    for (int i = 0; i < 2; ++i) w3.push_back(r.add(req(R4D_PLAN_WORLD, 3, 4), Script{ 2.0 }));
+    w4.push_back(r.add(req(R4D_PLAN_WORLD, 4, 4), Script{ 2.0 }));
+    for (int i = 0; i < 12; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 1.5 });
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), (int)r.reqs.size());
+    for (const int k : w2) CHECK_EQ(s.res[(size_t)k].cards.size(), (size_t)2);
+    for (const int k : w3) CHECK_EQ(s.res[(size_t)k].cards.size(), (size_t)3);
+    CHECK_EQ(s.res[(size_t)w4[0]].cards.size(), (size_t)4);
+    /* Whenever a multi-card row started, no other child shared any of its cards, and no other
+     * multi-card row was running anywhere. */
+    for (size_t i = 0; i < r.io.spawned.size(); ++i) {
+        const int row = r.io.spawned[i].second;
+        if (r.reqs[(size_t)row].k < 2) continue;
+        for (const int other : r.io.seen_live_at_spawn[i]) {
+            CHECK(r.reqs[(size_t)other].k < 2);
+            for (const int c : s.res[(size_t)other].cards)
+                for (const int m : s.res[(size_t)row].cards) CHECK(c != m);
+        }
+    }
+    /* A card never carried more than `jobs` children, a multi-card one counting once. */
+    for (int c = 0; c < 4; ++c) CHECK(r.io.peak[(size_t)c] <= 2);
+}
+
+TEST(exclusive_and_unknown_rows_run_alone_on_the_machine) {
+    Run r(4, 2);
+    const int u = r.add(r4d_plan_request(nullptr, 4, false), Script{ 2.0 });
+    const int a = r.add(req(R4D_PLAN_ALL, 0, 4), Script{ 2.0 });
+    const int e = r.add(req(R4D_PLAN_ONE, 0, 4, R4D_PLAN_EXCLUSIVE), Script{ 2.0 });
+    for (int i = 0; i < 10; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 1.0 });
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 13);
+    for (size_t i = 0; i < r.io.spawned.size(); ++i) {
+        const int row = r.io.spawned[i].second;
+        if (row == u || row == a || row == e) CHECK(r.io.seen_live_at_spawn[i].empty());
+    }
+    /* And nothing started while one of them ran: each ran from its start to its end alone. */
+    for (const int x : { u, a, e }) {
+        const double t0 = s.res[(size_t)x].t0, t1 = t0 + s.res[(size_t)x].secs;
+        for (const auto& sp : r.io.spawned)
+            if (sp.second != x) CHECK(sp.first < t0 || sp.first >= t1);
+    }
+    CHECK_EQ(s.res[(size_t)u].cards.size(), (size_t)4);
+    CHECK_EQ(s.res[(size_t)a].cards.size(), (size_t)4);
+    CHECK_EQ(s.res[(size_t)e].cards.size(), (size_t)1);
+}
+
+/* An unknown row sees every card, and a card is never shared with it. */
+TEST(an_unknown_row_takes_every_card) {
+    Run r(4, 2);
+    for (int i = 0; i < 3; ++i) r.add(r4d_plan_request(nullptr, 4, false), Script{ 1.0 });
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 3);
+    CHECK_EQ(r.io.peak_live, 1);
+    for (int c = 0; c < 4; ++c) CHECK_EQ(s.peak_used[(size_t)c], 1);
+}
+
+TEST(a_one_card_mode_row_is_alone_on_its_card_but_not_the_machine) {
+    Run r(2, 2);
+    const int x = r.add(req(R4D_PLAN_WORLD, 8, 2, R4D_PLAN_ONE_CARD, true), Script{ 5.0 });
+    for (int i = 0; i < 6; ++i) r.add(req(R4D_PLAN_ONE, 0, 2), Script{ 1.0 });
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 7);
+    const int card = s.res[(size_t)x].cards[0];
+    const double t0 = s.res[(size_t)x].t0, t1 = t0 + s.res[(size_t)x].secs;
+    bool beside = false;
+    for (int k = 0; k < 7; ++k) {
+        if (k == x) continue;
+        const R4DRowRun& o = s.res[(size_t)k];
+        const bool overlap = o.t0 < t1 && o.t0 + o.secs > t0;
+        if (overlap) {
+            beside = true;
+            CHECK(o.cards[0] != card);
+        }
+    }
+    CHECK(beside);  /* the other card kept working */
+}
+
+TEST(serial_runs_one_child_at_a_time) {
+    Run r(4, 2);
+    r.cfg.max_running = 1;
+    for (int i = 0; i < 8; ++i) r.add(req(R4D_PLAN_ONE, 0, 4));
+    r.add(req(R4D_PLAN_WORLD, 2, 4));
+    r.add(r4d_plan_request(nullptr, 4, false));
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 10);
+    CHECK_EQ(r.io.peak_live, 1);
+    CHECK_EQ(s.peak_running, 1);
+    /* Still narrowed: the serial pass gives each row its own cards, not every card. */
+    CHECK_EQ(s.res[0].cards.size(), (size_t)1);
+    CHECK_EQ(s.res[8].cards.size(), (size_t)2);
+    CHECK_EQ(s.res[9].cards.size(), (size_t)4);
+}
+
+/* Two three-card rows on four cards: while the first runs, the second waits for the multi-card
+ * slot and holds the cards it would take, so no one-card row starts on the free card. */
+TEST(a_waiting_multi_card_row_holds_its_cards_against_one_card_rows) {
+    Run r(4, 2);
+    const int w1 = r.add(req(R4D_PLAN_WORLD, 3, 4), Script{ 4.0 });
+    const int w2 = r.add(req(R4D_PLAN_WORLD, 3, 4), Script{ 4.0 });
+    for (int i = 0; i < 6; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 1.0 });
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 8);
+    const double w2_start = s.res[(size_t)w2].t0;
+    CHECK(w2_start > s.res[(size_t)w1].t0);
+    for (const auto& sp : r.io.spawned)
+        if (sp.second != w1 && sp.second != w2) CHECK(sp.first >= w2_start);
+}
+
+/* Listed last, a four-card row is still not left waiting behind a stream of one-card rows. */
+TEST(a_wide_row_listed_last_is_not_starved) {
+    Run r(4, 2);
+    for (int i = 0; i < 30; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 2.0 + (i % 3) });
+    const int w = r.add(req(R4D_PLAN_WORLD, 4, 4), Script{ 1.0 });
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 31);
+    CHECK_EQ(r.io.spawned.front().second, w);
+    CHECK_EQ(s.res[(size_t)w].cards.size(), (size_t)4);
+}
+
+TEST(a_row_that_does_not_fit_is_skipped_without_a_child) {
+    Run r(4, 2);
+    const int w8 = r.add(req(R4D_PLAN_WORLD, 8, 4));
+    r.add(req(R4D_PLAN_ONE, 0, 4));
+    R4DSched& s = r.go();
+    CHECK_EQ((int)s.res[(size_t)w8].state, (int)R4D_ROW_NOFIT);
+    CHECK(s.res[(size_t)w8].why.find("needs 8") != std::string::npos);
+    CHECK_EQ(r.io.spawned.size(), (size_t)1);
+    CHECK_EQ(r.count(R4D_ROW_OK), 1);
+}
+
+/* A request no placement can hold (here a card cap of 0) ends the run instead of waiting. */
+TEST(a_request_nothing_can_place_is_reported_not_waited_on) {
+    Run r(4, 0);
+    r.add(req(R4D_PLAN_ONE, 0, 4));
+    R4DRequest bad;
+    bad.k = 5;
+    r.add(bad);
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_NOT_RUN), 2);
+    CHECK(r.io.spawned.empty());
+    CHECK(!s.fault.hit);
+}
+
+/* ------------------------------------------------------------------ failure */
+
+TEST(a_failed_spawn_returns_its_cards_at_once) {
+    Run r(1, 1);
+    Script bad;
+    bad.spawn_fails = true;
+    const int x = r.add(req(R4D_PLAN_ONE, 0, 1), bad);
+    const int w = r.add(r4d_plan_request(nullptr, 1, false), bad);
+    for (int i = 0; i < 4; ++i) r.add(req(R4D_PLAN_ONE, 0, 1));
+    R4DSched& s = r.go();
+    CHECK_EQ((int)s.res[(size_t)x].state, (int)R4D_ROW_SPAWN_FAILED);
+    CHECK_EQ((int)s.res[(size_t)w].state, (int)R4D_ROW_SPAWN_FAILED);
+    CHECK(s.res[(size_t)x].why.find("posix_spawn") != std::string::npos);
+    CHECK_EQ(r.count(R4D_ROW_OK), 4);
+    /* The card was free again the same instant: the next row started at time 0. */
+    CHECK_EQ(r.io.spawned.front().first, 0.0);
+    CHECK_EQ(r.io.peak[0], 1);
+    CHECK(!s.fault.hit);
+}
+
+TEST(an_interrupted_wait_is_retried) {
+    Run r(2, 2);
+    r.io.eintr = 5;
+    for (int i = 0; i < 6; ++i) r.add(req(R4D_PLAN_ONE, 0, 2));
+    R4DSched& s = r.go();
+    CHECK_EQ(r.count(R4D_ROW_OK), 6);
+    CHECK_EQ(r.io.eintr, 0);
+    CHECK(!s.fault.hit);
+}
+
+TEST(a_hung_child_is_killed_at_its_deadline_and_stops_the_pass) {
+    Run r(4, 2);
+    r.cfg.row_timeout = 20;
+    Script hang;
+    hang.hangs = true;
+    const int h = r.add(req(R4D_PLAN_ONE, 0, 4), hang);
+    for (int i = 0; i < 40; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 15.0 });
+    R4DSched& s = r.go();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, h);
+    CHECK_EQ(s.fault.pid, s.res[(size_t)h].pid);
+    CHECK(s.fault.why.find("no exit after 20 s") != std::string::npos);
+    CHECK_EQ((int)s.res[(size_t)h].state, (int)R4D_ROW_FAULT);
+    /* Nothing started after the deadline; the rows started at 15 s were let finish inside the
+     * grace, after it. */
+    for (const auto& sp : r.io.spawned) CHECK(sp.first <= 20.0 + r.cfg.tick);
+    int after = 0;
+    for (const R4DRowRun& x : s.res)
+        if (x.state == R4D_ROW_OK && x.t0 + x.secs > 20.0 + r.cfg.tick) ++after;
+    CHECK(after > 0);
+    CHECK(r.count(R4D_ROW_NOT_RUN) > 0);
+    CHECK_EQ(r.count(R4D_ROW_PENDING) + r.count(R4D_ROW_RUNNING), 0);
+    for (const R4DRowRun& x : s.res)
+        if (x.state == R4D_ROW_NOT_RUN && x.pid == 0)
+            CHECK(x.why.find("NOT RUN: device fault in row 0") != std::string::npos);
+    CHECK(r.io.live.empty());
+}
+
+/* After a fault the others get the grace period, then SIGKILL; one that ignores even that is
+ * given up on, and the run still ends. */
+TEST(children_that_outlive_the_grace_are_killed_and_a_stuck_one_is_given_up) {
+    Run r(4, 2);
+    Script crash;
+    crash.secs = 1;
+    crash.status = signalled(11);
+    Script longer;
+    longer.secs = 1000;
+    Script stuck;
+    stuck.hangs = true;
+    stuck.stuck = true;
+    const int c = r.add(req(R4D_PLAN_ONE, 0, 4), crash);
+    const int l = r.add(req(R4D_PLAN_ONE, 0, 4), longer);
+    const int st = r.add(req(R4D_PLAN_ONE, 0, 4), stuck);
+    R4DSched& s = r.go();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, c);
+    CHECK(s.fault.why.find("signal 11") != std::string::npos);
+    CHECK_EQ((int)s.res[(size_t)l].state, (int)R4D_ROW_NOT_RUN);
+    CHECK_EQ((int)s.res[(size_t)st].state, (int)R4D_ROW_NOT_RUN);
+    CHECK(s.res[(size_t)st].why.find("not reaped") != std::string::npos);
+    CHECK_EQ(r.io.killed.size(), (size_t)2);
+    /* Grace (30 s) and the kill wait (10 s) after the crash at 1 s. */
+    CHECK(r.io.t >= 41.0 && r.io.t < 43.0);
+}
+
+TEST(any_device_or_runtime_fault_stops_the_pass) {
+    struct Case { const char* what; Script s; const char* expect; };
+    Script sig;
+    sig.status = signalled(6);
+    Script line;
+    line.status = exited(0);
+    line.out = "  ok    x\nMemory access fault by GPU node-2 (Agent handle: 0x1) on address 0x0.\n";
+    Script hsa;
+    hsa.status = exited(1);
+    hsa.out = "  FAIL  y\nHSA_STATUS_ERROR_OUT_OF_RESOURCES: The runtime failed to allocate\n";
+    Script vis;
+    vis.status = exited(R4D_CH_VIS);
+    Script odd;
+    odd.status = exited(127);
+    const Case cases[] = {
+        { "signal", sig, "signal 6" },
+        { "ROCr page fault line", line, "Memory access fault" },
+        { "queue allocation", hsa, "OUT_OF_RESOURCES" },
+        { "visibility", vis, "outside its mask" },
+        { "odd exit", odd, "child exit 127" },
+    };
+    for (const Case& k : cases) {
+        Run r(2, 1);
+        Script first = k.s;
+        first.secs = 1;
+        const int f = r.add(req(R4D_PLAN_ONE, 0, 2), first);
+        r.add(req(R4D_PLAN_ONE, 0, 2), Script{ 3.0 });
+        for (int i = 0; i < 10; ++i) r.add(req(R4D_PLAN_ONE, 0, 2), Script{ 3.0 });
+        R4DSched& s = r.go();
+        REQUIRE(s.fault.hit);
+        CHECK_EQ(s.fault.row, f);
+        CHECK(s.fault.why.find(k.expect) != std::string::npos);
+        CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAULT);
+        /* The row beside it finished; the ten behind were never started. */
+        CHECK_EQ((int)s.res[1].state, (int)R4D_ROW_OK);
+        CHECK_EQ(r.count(R4D_ROW_NOT_RUN), 10);
+        CHECK_EQ(r.io.spawned.size(), (size_t)2);
+    }
+}
+
+/* An ordinary FAIL is not a fault: the pass goes on, and the row can be run again alone. */
+TEST(an_ordinary_failure_does_not_stop_the_pass) {
+    Run r(2, 2);
+    Script fail;
+    fail.status = exited(1);
+    fail.out = "  FAIL  z -- 3 elements differ\n";
+    const int f = r.add(req(R4D_PLAN_ONE, 0, 2), fail);
+    for (int i = 0; i < 5; ++i) r.add(req(R4D_PLAN_ONE, 0, 2));
+    Script skip;
+    skip.status = exited(2);
+    const int k = r.add(req(R4D_PLAN_ONE, 0, 2), skip);
+    R4DSched& s = r.go();
+    CHECK(!s.fault.hit);
+    CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAIL);
+    CHECK_EQ(s.res[(size_t)f].out, fail.out);  /* its output is kept for the report */
+    CHECK_EQ((int)s.res[(size_t)k].state, (int)R4D_ROW_SKIP);
+    CHECK_EQ(r.count(R4D_ROW_OK), 5);
+}
+
+/* ------------------------------------------------------------------ the queue monitor */
+
+TEST(the_monitor_stops_the_pass_over_its_limit) {
+    Run r(4, 2);
+    r.cfg.monitor = true;
+    r.cfg.sdma_budget.assign(4, 8);
+    r.cfg.xgmi_budget.assign(4, 0);
+    r.io.spike_at = 3.0;
+    r.io.spike = 9;
+    for (int i = 0; i < 40; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 2.0 });
+    R4DSched& s = r.go();
+    REQUIRE(s.fault.hit);
+    CHECK(s.fault.why.find("card 0 holds 9 live SDMA queues") != std::string::npos);
+    REQUIRE_EQ(s.fault.cards.size(), (size_t)1);
+    CHECK_EQ(s.fault.cards[0], 0);
+    for (const auto& sp : r.io.spawned) CHECK(sp.first <= 3.0);
+    CHECK(r.count(R4D_ROW_NOT_RUN) > 0);
+    CHECK_EQ(s.peak_queues[0][1], 9);
+}
+
+TEST(the_monitor_records_peaks_within_its_limit) {
+    Run r(4, 2);
+    r.cfg.monitor = true;
+    r.cfg.sdma_budget.assign(4, 8);
+    r.cfg.xgmi_budget.assign(4, 0);
+    r.io.parent_sdma = 1;
+    for (int i = 0; i < 16; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 2.0 });
+    R4DSched& s = r.go();
+    CHECK(!s.fault.hit);
+    CHECK_EQ(r.count(R4D_ROW_OK), 16);
+    for (int c = 0; c < 4; ++c) {
+        CHECK_EQ(s.peak_queues[(size_t)c][1], 1 + 2 * 2);  /* the parent and two children */
+        CHECK_EQ(s.peak_queues[(size_t)c][0], 2);
+    }
+    CHECK(r.io.samples > 0);
+}
+
+/* An unreadable sample is not zero: the rest of the pass runs one child at a time. */
+TEST(an_unreadable_monitor_serialises_the_rest) {
+    Run r(4, 2);
+    r.cfg.monitor = true;
+    r.io.sample_fails = true;
+    for (int i = 0; i < 12; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 2.0 });
+    R4DSched& s = r.go();
+    CHECK(!s.fault.hit);
+    CHECK_EQ(r.count(R4D_ROW_OK), 12);
+    REQUIRE(!r.log.empty());
+    CHECK(r.log[0].find("one child at a time") != std::string::npos);
+    /* After the first tick, at most one child: every spawn after it saw nothing live. */
+    for (size_t i = 0; i < r.io.spawned.size(); ++i)
+        if (r.io.spawned[i].first > 0) CHECK(r.io.seen_live_at_spawn[i].empty());
+}
+
+/* ------------------------------------------------------------------ visibility */
+
+TEST(inherited_filters_are_checked_and_an_empty_one_stays_empty) {
+    R4DVisEnv v = r4d_vis_check_env(nullptr, nullptr, nullptr, nullptr);
+    CHECK(!v.empty && !v.malformed);
+    v = r4d_vis_check_env("0,2", nullptr, "GPU-f40ab8ec1cc96f1e,1", nullptr);
+    CHECK(!v.empty && !v.malformed);
+    v = r4d_vis_check_env("", nullptr, nullptr, nullptr);
+    CHECK(v.empty);
+    CHECK(!v.malformed);
+    v = r4d_vis_check_env(nullptr, nullptr, "", nullptr);
+    CHECK(v.empty);
+    for (const char* bad : { "0,,1", "0,", ",0", "a", "-1", "0 1", "GPU-", "GPU-xyz", "1,1",
+                             "GPU-AB,gpu-ab", "99999" }) {
+        v = r4d_vis_check_env(nullptr, nullptr, bad, nullptr);
+        CHECK(v.malformed);
+        CHECK(v.why.find("ROCR_VISIBLE_DEVICES") != std::string::npos);
+    }
+    CHECK(r4d_vis_check_env(nullptr, "0,0", nullptr, nullptr).malformed);
+    CHECK(r4d_vis_check_env(nullptr, nullptr, nullptr, "x").malformed);
+}
+
+namespace {
+
+R4DKfdTopology topo4() {
+    R4DKfdTopology t;
+    t.known = true;
+    const struct { uint32_t id; const char* bdf; uint64_t u; } n[] = {
+        { 23810, "0000:43:00.0", 0xf40ab8ec1cc96f1eULL }, { 3701, "0000:46:00.0", 0x783d84d57b40d60cULL },
+        { 33599, "0000:23:00.0", 0x8c12340f4375d7d7ULL }, { 44339, "0000:03:00.0", 0xe5add3c57998466fULL },
+    };
+    for (const auto& x : n) {
+        R4DKfdNode g;
+        g.gpu_id = x.id;
+        g.bdf = x.bdf;
+        g.unique_id = x.u;
+        g.sdma_engines = 2;
+        g.sdma_xgmi_engines = 0;
+        g.sdma_queues_per_engine = 6;
+        g.cp_queues = 4;
+        t.gpus.push_back(g);
+    }
+    return t;
+}
+
+}  // namespace
+
+TEST(each_card_maps_to_one_address_and_one_id) {
+    /* HIP's order is bus order; the topology's is not. */
+    const std::vector<R4DHipCard> hip = { { 0, "0000:03:00.0", "e5add3c57998466f" },
+                                          { 1, "0000:23:00.0", "" },
+                                          { 2, "0000:43:00.0", "F40AB8EC1CC96F1E" },
+                                          { 3, "46:00.0", "" } };
+    const R4DVisMap m = r4d_vis_map(hip, topo4());
+    REQUIRE(m.known);
+    CHECK(m.capacity_known);
+    REQUIRE_EQ(m.cards.size(), (size_t)4);
+    CHECK_EQ(m.cards[0].gpu_id, (uint32_t)44339);
+    CHECK_EQ(m.cards[0].uuid, std::string("GPU-e5add3c57998466f"));
+    CHECK_EQ(m.cards[2].uuid, std::string("GPU-f40ab8ec1cc96f1e"));
+    CHECK_EQ(m.cards[3].bdf, std::string("0000:46:00.0"));
+    CHECK_EQ(m.cards[3].gpu_id, (uint32_t)3701);
+    CHECK_EQ(m.cards[1].sdma, 12LL);
+    CHECK_EQ(m.cards[1].sdma_xgmi, 0LL);
+}
+
+TEST(an_ambiguous_or_unmatched_card_is_unknown_visibility) {
+    /* Two HIP devices at one address. */
+    CHECK(!r4d_vis_map(std::vector<R4DHipCard>{ { 0, "0000:03:00.0", "" }, { 1, "0000:03:00.0", "" } },
+                       topo4()).known);
+    /* A bus id that is not one. */
+    CHECK(!r4d_vis_map(std::vector<R4DHipCard>{ { 0, "pci-3", "" } }, topo4()).known);
+    /* HIP and the KFD disagree on the id. */
+    const R4DVisMap d = r4d_vis_map(std::vector<R4DHipCard>{ { 0, "0000:03:00.0", "0000000000000001" } }, topo4());
+    CHECK(!d.known);
+    CHECK(d.why.find("HIP names it") != std::string::npos);
+    /* A card the topology does not list. */
+    CHECK(!r4d_vis_map(std::vector<R4DHipCard>{ { 0, "0001:03:00.0", "" } }, topo4()).known);
+    /* No topology and no id from HIP: nothing to narrow a child to. */
+    R4DKfdTopology none;
+    none.why = "no KFD";
+    const R4DVisMap n = r4d_vis_map(std::vector<R4DHipCard>{ { 0, "0000:03:00.0", "" } }, none);
+    CHECK(!n.known);
+    /* Two cards with one id. */
+    R4DKfdTopology t = topo4();
+    t.gpus[1].unique_id = t.gpus[0].unique_id;
+    CHECK(!r4d_vis_map(std::vector<R4DHipCard>{ { 0, "0000:43:00.0", "" }, { 1, "0000:46:00.0", "" } }, t).known);
+}
+
+/* Without the KFD topology the cards can still be narrowed by HIP's ids, but the capacity is
+ * unknown (the selftest then runs one child at a time). */
+TEST(an_unknown_topology_leaves_visibility_but_not_capacity) {
+    R4DKfdTopology none;
+    none.why = "nodes: No such file or directory";
+    const R4DVisMap m = r4d_vis_map(std::vector<R4DHipCard>{ { 0, "0000:03:00.0", "e5add3c57998466f" } }, none);
+    CHECK(m.known);
+    CHECK(!m.capacity_known);
+    CHECK(m.capacity_why.find("No such file") != std::string::npos);
+    CHECK_EQ(m.cards[0].uuid, std::string("GPU-e5add3c57998466f"));
+    CHECK_EQ(m.cards[0].gpu_id, (uint32_t)0);
+}
+
+TEST(a_child_sees_exactly_its_cards_and_nothing_inherited_widens_it) {
+    const char* env[] = { "PATH=/usr/bin", "HIP_VISIBLE_DEVICES=0,1,2,3", "CUDA_VISIBLE_DEVICES=1",
+                          "ROCR_VISIBLE_DEVICES=GPU-aaaa,GPU-bbbb", "GPU_DEVICE_ORDINAL=0",
+                          "R4D_SELFTEST_CARDS=old", "HOME=/x", nullptr };
+    const std::vector<std::string> e =
+        r4d_vis_child_env(env, { "GPU-e5add3c57998466f", "GPU-8c12340f4375d7d7" },
+                          { "0000:03:00.0", "0000:23:00.0" });
+    int rocr = 0;
+    for (const std::string& v : e) {
+        CHECK(v.rfind("HIP_VISIBLE_DEVICES=", 0) != 0);
+        CHECK(v.rfind("CUDA_VISIBLE_DEVICES=", 0) != 0);
+        CHECK(v.rfind("GPU_DEVICE_ORDINAL=", 0) != 0);
+        if (v.rfind("ROCR_VISIBLE_DEVICES=", 0) == 0) {
+            ++rocr;
+            CHECK_EQ(v, std::string("ROCR_VISIBLE_DEVICES=GPU-e5add3c57998466f,GPU-8c12340f4375d7d7"));
+        }
+        if (v.rfind("R4D_SELFTEST_CARDS=", 0) == 0)
+            CHECK_EQ(v, std::string("R4D_SELFTEST_CARDS=0000:03:00.0,0000:23:00.0"));
+    }
+    CHECK_EQ(rocr, 1);
+    CHECK_EQ(e.size(), (size_t)4);
+}
+
+TEST(the_child_checks_what_it_was_given) {
+    std::string why;
+    CHECK(r4d_vis_child_ok("0000:03:00.0", { "0000:03:00.0" }, &why));
+    CHECK(r4d_vis_child_ok("0000:03:00.0,0000:23:00.0", { "0000:03:00.0", "0000:23:00.0" }, &why));
+    /* HIP's bus id spelling, upper case, is the same card. */
+    CHECK(r4d_vis_child_ok("0000:4a:00.0", { "0000:4A:00.0" }, &why));
+    CHECK(!r4d_vis_child_ok("0000:03:00.0", { "0000:03:00.0", "0000:23:00.0" }, &why));
+    CHECK(why.find("sees 0000:03:00.0,0000:23:00.0") != std::string::npos);
+    CHECK(!r4d_vis_child_ok("0000:03:00.0", {}, &why));
+    CHECK(why.find("no card") != std::string::npos);
+    CHECK(!r4d_vis_child_ok("0000:03:00.0,0000:23:00.0", { "0000:23:00.0", "0000:03:00.0" }, &why));
+}
+
+TEST(fault_lines_are_found_and_ordinary_output_is_not_one) {
+    CHECK(r4d_fault_line("  ok    a\n  FAIL  b -- 3 differ\n  skip  c -- no peer\n").empty());
+    CHECK(r4d_fault_line("  FAIL  hipMemcpy at r4d_selftest.cpp:9: out of memory\n").empty());
+    CHECK_EQ(r4d_fault_line("x\n  FAIL  hipMemcpy at r4d_selftest.cpp:9: an illegal memory access was encountered\ny\n"),
+             std::string("  FAIL  hipMemcpy at r4d_selftest.cpp:9: an illegal memory access was encountered"));
+    CHECK(!r4d_fault_line("Memory access fault by GPU node-1").empty());
+    CHECK(!r4d_fault_line("HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception.").empty());
+}
+
+RAD_TEST_MAIN()

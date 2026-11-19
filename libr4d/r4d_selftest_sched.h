@@ -1,0 +1,821 @@
+#pragma once
+// r4d_selftest_sched.h: r4d_selftest's row plan, card visibility and child scheduler (host only).
+//
+// r4d_selftest runs every row in a child process of its own. Each child opens the HIP runtime on
+// every card it can see, and each process holds queues on each card it opens; the driver's queue
+// pools are per card and small (16 SDMA queues on an R9700), and on this driver an exhausted
+// pool has been followed by an MES hang that only a reboot clears. So the parent bounds what its
+// children can open before it starts them, never by retrying after a refusal:
+//
+//   - the row plan says how many cards each row needs (one, a world of n, all, or unknown);
+//   - each child sees exactly its cards (ROCR_VISIBLE_DEVICES, by the cards' stable ids);
+//   - a child is started only when every card it will see has room, and its reservation is
+//     returned only when it is reaped;
+//   - after any device or runtime fault nothing more is started.
+//
+// Nothing here calls HIP or touches a card, so all of it is checked on the host
+// (tests/r4d_selftest_sched_test.cpp, with a fake spawner and fake children).
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+// ------------------------------------------------------------------ the row plan
+
+enum R4DPlanKind {
+  R4D_PLAN_UNKNOWN = 0,  // not audited: every card, alone on the machine
+  R4D_PLAN_ONE,          // one card, any one
+  R4D_PLAN_WORLD,        // `world` cards, one rank on each
+  R4D_PLAN_ALL,          // every card, alone on the machine
+};
+
+enum : unsigned {
+  // Alone on the machine, whatever it sees.
+  R4D_PLAN_EXCLUSIVE = 1u,
+  // A WORLD row that, with R4D_SELFTEST_ONE_CARD set and fewer cards than its world, runs its
+  // ranks as streams on one card (ar_pattern_run): one card, nothing else on it.
+  R4D_PLAN_ONE_CARD = 2u,
+};
+
+struct R4DPlanRow {
+  const char* name;
+  R4DPlanKind kind;
+  int world;       // WORLD only
+  unsigned flags;  // R4D_PLAN_EXCLUSIVE, R4D_PLAN_ONE_CARD
+};
+
+inline const R4DPlanRow* r4d_plan_find(const R4DPlanRow* t, size_t n, const std::string& name) {
+  for (size_t i = 0; i < n; ++i)
+    if (name == t[i].name) return &t[i];
+  return nullptr;
+}
+
+// The plugin rows the plan does not name. They run as UNKNOWN; listing them keeps a stale plan
+// visible.
+inline std::vector<std::string> r4d_plan_missing(const R4DPlanRow* t, size_t n,
+                                                 const std::vector<std::string>& rows) {
+  std::vector<std::string> out;
+  for (const std::string& r : rows)
+    if (!r4d_plan_find(t, n, r)) out.push_back(r);
+  return out;
+}
+
+// Plan entries no plugin row has (a renamed or removed row), and names the plan gives twice.
+inline std::vector<std::string> r4d_plan_stale(const R4DPlanRow* t, size_t n,
+                                               const std::vector<std::string>& rows) {
+  std::vector<std::string> out;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::find(rows.begin(), rows.end(), std::string(t[i].name)) == rows.end())
+      out.push_back(t[i].name);
+    for (size_t j = 0; j < i; ++j)
+      if (!std::strcmp(t[i].name, t[j].name)) out.push_back(std::string(t[i].name) + " (twice)");
+  }
+  return out;
+}
+
+// What one child asks of the scheduler.
+struct R4DRequest {
+  int k = 0;              // cards the child sees
+  bool lock_own = false;  // nothing else on its cards while it runs
+  bool lock_all = false;  // nothing else on the machine while it runs
+  bool nofit = false;     // the run cannot place it; `why` says so
+  std::string why;
+  const char* klass = "unknown";  // for the report: one, world, all, unknown, one-card
+};
+
+// A row's request on a run of `cards` cards. A null `row` is UNKNOWN.
+inline R4DRequest r4d_plan_request(const R4DPlanRow* row, int cards, bool one_card_mode) {
+  R4DRequest q;
+  if (cards <= 0) {
+    q.nofit = true;
+    q.why = "no gfx1200/gfx1201 device";
+    return q;
+  }
+  const R4DPlanKind kind = row ? row->kind : R4D_PLAN_UNKNOWN;
+  const unsigned flags = row ? row->flags : 0u;
+  switch (kind) {
+    case R4D_PLAN_ONE:
+      q.k = 1;
+      q.klass = "one";
+      break;
+    case R4D_PLAN_WORLD:
+      if (row->world < 1) {  // a plan that names no width cannot be trusted
+        q.k = cards;
+        q.lock_all = true;
+        q.klass = "unknown";
+        return q;
+      }
+      if ((flags & R4D_PLAN_ONE_CARD) && one_card_mode && cards < row->world) {
+        q.k = 1;
+        q.lock_own = true;
+        q.klass = "one-card";
+        break;
+      }
+      if (row->world > cards) {
+        q.nofit = true;
+        q.why = "needs " + std::to_string(row->world) + " gfx1201 cards, the run has " +
+                std::to_string(cards);
+        q.klass = "world";
+        return q;
+      }
+      q.k = row->world;
+      q.lock_own = true;
+      q.klass = "world";
+      break;
+    case R4D_PLAN_ALL:
+      q.k = cards;
+      q.lock_all = true;
+      q.klass = "all";
+      return q;
+    case R4D_PLAN_UNKNOWN:
+    default:
+      q.k = cards;
+      q.lock_all = true;
+      q.klass = "unknown";
+      return q;
+  }
+  if (flags & R4D_PLAN_EXCLUSIVE) q.lock_all = true;
+  return q;
+}
+
+// ------------------------------------------------------------------ visibility
+
+// Inherited device filters (HIP_VISIBLE_DEVICES, CUDA_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES,
+// GPU_DEVICE_ORDINAL; null when unset). The parent's own device list already reflects them; this
+// only says whether they are well formed and whether one of them is explicitly empty.
+struct R4DVisEnv {
+  bool empty = false;      // a filter is set to "": no card at all, never every card
+  bool malformed = false;  // a filter the parent cannot vouch for: refuse to start GPU children
+  std::string why;
+};
+
+// One filter entry: a decimal ordinal or GPU-<hex>.
+inline bool r4d_vis_token_ok(const std::string& t) {
+  if (t.empty()) return false;
+  if (t.size() > 4 && (t.compare(0, 4, "GPU-") == 0 || t.compare(0, 4, "gpu-") == 0)) {
+    if (t.size() - 4 > 32) return false;
+    for (size_t i = 4; i < t.size(); ++i)
+      if (!std::isxdigit((unsigned char)t[i])) return false;
+    return true;
+  }
+  if (t.size() > 4) return false;
+  for (char c : t)
+    if (c < '0' || c > '9') return false;
+  return true;
+}
+
+inline R4DVisEnv r4d_vis_check_env(const char* hip, const char* cuda, const char* rocr,
+                                   const char* gpu_ordinal) {
+  R4DVisEnv v;
+  const char* names[] = { "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+                          "GPU_DEVICE_ORDINAL" };
+  const char* vals[] = { hip, cuda, rocr, gpu_ordinal };
+  for (int i = 0; i < 4; ++i) {
+    if (!vals[i]) continue;
+    const std::string s = vals[i];
+    if (s.empty()) {
+      v.empty = true;
+      if (v.why.empty()) v.why = std::string(names[i]) + " is set and empty";
+      continue;
+    }
+    std::vector<std::string> seen;
+    size_t at = 0;
+    for (;;) {
+      const size_t c = s.find(',', at);
+      std::string t = s.substr(at, c == std::string::npos ? std::string::npos : c - at);
+      if (!r4d_vis_token_ok(t)) {
+        v.malformed = true;
+        v.why = std::string(names[i]) + "=" + s + ": \"" + t + "\" is not an ordinal or GPU-<hex>";
+        return v;
+      }
+      for (char& ch : t) ch = (char)std::tolower((unsigned char)ch);
+      if (std::find(seen.begin(), seen.end(), t) != seen.end()) {
+        v.malformed = true;
+        v.why = std::string(names[i]) + "=" + s + ": \"" + t + "\" twice";
+        return v;
+      }
+      seen.push_back(t);
+      if (c == std::string::npos) break;
+      at = c + 1;
+    }
+  }
+  return v;
+}
+
+// A card as the parent's HIP runtime reports it.
+struct R4DHipCard {
+  int ordinal = -1;
+  std::string bus;   // hipDeviceGetPCIBusId's text, e.g. "0000:03:00.0"
+  std::string uuid;  // hipDeviceGetUuid's 16 bytes when they are hex digits, else ""
+};
+
+// A card of the run: what the child is told to see, and what the monitor reads.
+struct R4DVisCard {
+  int ordinal = -1;   // the parent's HIP ordinal
+  std::string bdf;    // canonical: "dddd:bb:dd.f", lower case
+  std::string uuid;   // "GPU-<16 hex>", lower case: the child's ROCR_VISIBLE_DEVICES entry
+  uint32_t gpu_id = 0;  // the KFD's id, 0 when the topology is unknown
+  long long sdma = -1, sdma_xgmi = -1, cp = -1;  // the topology's queue counts, -1 unknown
+};
+
+struct R4DVisMap {
+  bool known = false;  // every card has one address and one id: children can be narrowed
+  std::string why;
+  bool capacity_known = false;  // the KFD topology covers every card (the monitor can run)
+  std::string capacity_why;
+  std::vector<R4DVisCard> cards;
+};
+
+// "0000:03:00.0" in any case, or a bus id without its domain ("03:00.0", domain 0), to the
+// canonical form. False for anything else.
+inline bool r4d_vis_bdf(const std::string& s, std::string* out) {
+  unsigned d = 0, b = 0, dv = 0, f = 0;
+  char tail = 0;
+  int n = std::sscanf(s.c_str(), "%x:%x:%x.%x%c", &d, &b, &dv, &f, &tail);
+  if (n != 4) {
+    d = 0;
+    n = std::sscanf(s.c_str(), "%x:%x.%x%c", &b, &dv, &f, &tail);
+    if (n != 3 || std::count(s.begin(), s.end(), ':') != 1) return false;
+  } else if (std::count(s.begin(), s.end(), ':') != 2) {
+    return false;
+  }
+  if (d > 0xffff || b > 0xff || dv > 0x1f || f > 7) return false;
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%04x:%02x:%02x.%x", d, b, dv, f);
+  *out = buf;
+  return true;
+}
+
+// Each card's address and id, from the parent's HIP list and the KFD topology (r4d_kfd.h's
+// R4DKfdTopology; a template so this header does not need it). Unknown visibility (a malformed or
+// repeated address, two cards with one id, a card the topology lists under another id, or no id
+// at all) is `known` false: no GPU child may start. An unknown topology alone leaves the
+// visibility known when HIP names every card's id, but the capacity unknown.
+template <class Topology>
+inline R4DVisMap r4d_vis_map(const std::vector<R4DHipCard>& hip, const Topology& topo) {
+  R4DVisMap m;
+  m.capacity_known = topo.known;
+  if (!topo.known) m.capacity_why = "KFD topology: " + topo.why;
+  for (const R4DHipCard& h : hip) {
+    R4DVisCard c;
+    c.ordinal = h.ordinal;
+    if (!r4d_vis_bdf(h.bus, &c.bdf)) {
+      m.why = "HIP device " + std::to_string(h.ordinal) + ": bus id \"" + h.bus + "\"";
+      return m;
+    }
+    for (const R4DVisCard& o : m.cards)
+      if (o.bdf == c.bdf) { m.why = "two HIP devices at " + c.bdf; return m; }
+    std::string hu;
+    if (!h.uuid.empty()) {
+      hu = "GPU-";
+      for (char ch : h.uuid) hu += (char)std::tolower((unsigned char)ch);
+    }
+    std::string ku;
+    if (topo.known) {
+      const auto* n = [&]() -> decltype(&topo.gpus[0]) {
+        for (const auto& g : topo.gpus)
+          if (g.bdf == c.bdf) return &g;
+        return nullptr;
+      }();
+      if (!n) {
+        m.why = "HIP device " + std::to_string(h.ordinal) + " (" + c.bdf +
+                ") is not in the KFD topology";
+        return m;
+      }
+      c.gpu_id = n->gpu_id;
+      c.sdma = n->sdma_queues();
+      c.sdma_xgmi = n->sdma_xgmi_queues();
+      c.cp = n->cp_queues;
+      ku = n->uuid();
+    }
+    if (!hu.empty() && !ku.empty() && hu != ku) {
+      m.why = c.bdf + ": HIP names it " + hu + ", the KFD " + ku;
+      return m;
+    }
+    c.uuid = !ku.empty() ? ku : hu;
+    if (c.uuid.empty()) {
+      m.why = c.bdf + ": no unique id from HIP or the KFD, so a child cannot be narrowed to it";
+      return m;
+    }
+    for (const R4DVisCard& o : m.cards)
+      if (o.uuid == c.uuid) { m.why = c.bdf + " and " + o.bdf + " share " + c.uuid; return m; }
+    m.cards.push_back(c);
+  }
+  m.known = true;
+  return m;
+}
+
+// The child's environment: the parent's, with every device filter replaced by exactly its cards
+// (ROCR_VISIBLE_DEVICES by id, in rank order) and R4D_SELFTEST_CARDS naming their addresses so
+// the child can check what it sees. HIP's and CUDA's ordinals are dropped: in the child they
+// would index the narrowed list, so an inherited value no longer means what it meant.
+inline std::vector<std::string> r4d_vis_child_env(const char* const* envp,
+                                                  const std::vector<std::string>& uuids,
+                                                  const std::vector<std::string>& bdfs) {
+  static const char* drop[] = { "HIP_VISIBLE_DEVICES=", "CUDA_VISIBLE_DEVICES=",
+                                "ROCR_VISIBLE_DEVICES=", "GPU_DEVICE_ORDINAL=",
+                                "R4D_SELFTEST_CARDS=" };
+  std::vector<std::string> out;
+  for (const char* const* e = envp; e && *e; ++e) {
+    bool keep = true;
+    for (const char* d : drop)
+      if (!std::strncmp(*e, d, std::strlen(d))) keep = false;
+    if (keep) out.emplace_back(*e);
+  }
+  std::string u, b;
+  for (size_t i = 0; i < uuids.size(); ++i) u += (i ? "," : "") + uuids[i];
+  for (size_t i = 0; i < bdfs.size(); ++i) b += (i ? "," : "") + bdfs[i];
+  out.push_back("ROCR_VISIBLE_DEVICES=" + u);
+  out.push_back("R4D_SELFTEST_CARDS=" + b);
+  return out;
+}
+
+// The child's check of what it was given: every device its runtime lists, in order, against the
+// parent's R4D_SELFTEST_CARDS. A child that sees a card outside its mask, or misses one, has
+// escaped the budget; it must not run.
+inline bool r4d_vis_child_ok(const std::string& expected, const std::vector<std::string>& seen,
+                             std::string* why) {
+  std::vector<std::string> want;
+  size_t at = 0;
+  while (at <= expected.size()) {
+    const size_t c = expected.find(',', at);
+    const std::string t = expected.substr(at, c == std::string::npos ? std::string::npos : c - at);
+    if (!t.empty()) want.push_back(t);
+    if (c == std::string::npos) break;
+    at = c + 1;
+  }
+  std::vector<std::string> got;
+  for (const std::string& s : seen) {
+    std::string b;
+    got.push_back(r4d_vis_bdf(s, &b) ? b : s);
+  }
+  if (got == want) return true;
+  std::string w, g;
+  for (size_t i = 0; i < want.size(); ++i) w += (i ? "," : "") + want[i];
+  for (size_t i = 0; i < got.size(); ++i) g += (i ? "," : "") + got[i];
+  if (why) *why = "sees " + (g.empty() ? std::string("no card") : g) + ", was given " + w;
+  return false;
+}
+
+// ------------------------------------------------------------------ faults in a child's output
+
+// The first line of a child's output that says the device or the runtime failed, or "". A row
+// that printed one is a fault even if it exited cleanly: its card is suspect.
+inline std::string r4d_fault_line(const std::string& out) {
+  static const char* pats[] = {
+    "Memory access fault",         // ROCr's GPU page fault
+    "HSA_STATUS_ERROR",            // any ROCr runtime error, OUT_OF_RESOURCES included
+    "No more SDMA queue",          // the driver's queue allocator, if it reaches the child
+    "illegal memory access",       // hipErrorIllegalAddress's text
+    "unspecified launch failure",  // hipErrorLaunchFailure's text
+    "hipErrorIllegalAddress",
+    "hipErrorLaunchFailure",
+  };
+  size_t at = 0;
+  while (at < out.size()) {
+    size_t nl = out.find('\n', at);
+    if (nl == std::string::npos) nl = out.size();
+    const std::string l = out.substr(at, nl - at);
+    for (const char* p : pats)
+      if (l.find(p) != std::string::npos) return l;
+    at = nl + 1;
+  }
+  return std::string();
+}
+
+// ------------------------------------------------------------------ the scheduler
+
+// Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards outside
+// its mask (it ran nothing). Anything else, or a signal, is a crash.
+enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3 };
+
+// What the scheduler does to the world. The real one starts processes; the tests' fake does not.
+struct R4DSchedIO {
+  virtual ~R4DSchedIO() {}
+  // Start `row` seeing `cards` (indices into the run's cards, in rank order). False, with the
+  // reason, when nothing was started.
+  virtual bool spawn(int row, const std::vector<int>& cards, long* pid, std::string* why) = 0;
+  // One finished child, without blocking: 1 with its pid and wait status, 0 when none has
+  // finished, -1 with the errno (EINTR is retried; ECHILD means no child is left).
+  virtual int reap(long* pid, int* status, int* err) = 0;
+  virtual void kill(long pid) = 0;
+  // What the child wrote; asked once, when it is reaped or given up on.
+  virtual std::string output(long pid) = 0;
+  virtual double now() = 0;
+  virtual void sleep(double s) = 0;
+  // Live queues on each card, [compute, SDMA, SDMA by engine], counted over every process. False
+  // when they cannot all be read.
+  virtual bool sample(std::vector<std::array<int, 3>>* per_card, std::string* why) {
+    (void)per_card;
+    (void)why;
+    return false;
+  }
+};
+
+struct R4DSchedConfig {
+  int cards = 0;
+  int jobs = 2;               // one-card rows at once on a card
+  int max_running = 0;        // children at once on the machine; 0 no cap beyond the cards'
+  double row_timeout = 600;   // seconds a child may run
+  double abort_grace = 30;    // after a fault, seconds the running children may take to finish
+  double kill_wait = 10;      // after SIGKILL, seconds to wait for the reap
+  double tick = 0.05;         // seconds between polls
+  bool monitor = false;       // sample the queues every tick
+  // Per card, the most live queues of each SDMA kind before the pass is stopped; -1 no limit.
+  std::vector<int> sdma_budget, xgmi_budget;
+};
+
+enum R4DRowState {
+  R4D_ROW_PENDING = 0,
+  R4D_ROW_RUNNING,
+  R4D_ROW_OK,
+  R4D_ROW_SKIP,
+  R4D_ROW_FAIL,          // the row's own FAIL lines: may be run again alone
+  R4D_ROW_SPAWN_FAILED,  // never started: may be tried again alone
+  R4D_ROW_FAULT,         // a device or runtime fault: the pass stops
+  R4D_ROW_NOT_RUN,       // not started, or stopped, because of a fault elsewhere
+  R4D_ROW_NOFIT,         // the run's cards cannot hold it (its request says why): a skip
+};
+
+struct R4DRowRun {
+  R4DRowState state = R4D_ROW_PENDING;
+  long pid = 0;
+  std::vector<int> cards;
+  double t0 = 0, secs = 0;
+  std::string out;  // what the child wrote
+  std::string why;  // for FAIL, FAULT, NOT_RUN and SPAWN_FAILED
+  int status = 0;
+  bool killed = false;
+  double kill_t = 0;
+};
+
+struct R4DFault {
+  bool hit = false;
+  int row = -1;
+  long pid = 0;
+  std::vector<int> cards;
+  std::string why;
+};
+
+// The pending order: a request that locks every card first, then the widest, then one that locks
+// its card before one that shares it, each in row order. The larger mask goes first.
+inline int r4d_sched_rank(const R4DRequest& q, int cards) {
+  return (q.lock_all ? (cards + 1) * 2 : q.k * 2) + (q.lock_own ? 1 : 0);
+}
+
+class R4DSched {
+ public:
+  R4DSched(const R4DSchedConfig& cfg, R4DSchedIO* io) : cfg_(cfg), io_(io) {}
+
+  // Runs `rows` (indices into `req`, which holds every row's request). `done(row)` is called once
+  // per row as soon as its final state is known; `log` gets one line per event worth printing.
+  void run(const std::vector<int>& rows, const std::vector<R4DRequest>& req,
+           const std::function<void(int)>& done, const std::function<void(const std::string&)>& log) {
+    const int C = cfg_.cards;
+    res.assign(req.size(), R4DRowRun());
+    used_.assign((size_t)C, 0);
+    locked_.assign((size_t)C, 0);
+    peak_used.assign((size_t)C, 0);
+    peak_queues.assign((size_t)C, std::array<int, 3>{ { 0, 0, 0 } });
+    lock_all_ = false;
+    multi_ = 0;
+    peak_running = 0;
+    fault = R4DFault();
+    std::vector<int> pending;
+    for (const int r : rows) {
+      if (!req[(size_t)r].nofit) { pending.push_back(r); continue; }
+      res[(size_t)r].why = req[(size_t)r].why;
+      res[(size_t)r].state = R4D_ROW_NOFIT;
+      done(r);
+    }
+    std::stable_sort(pending.begin(), pending.end(), [&](int a, int b) {
+      return r4d_sched_rank(req[(size_t)a], C) > r4d_sched_rank(req[(size_t)b], C);
+    });
+    std::vector<int> running;
+    bool aborting = false, monitor_off = !cfg_.monitor;
+    double abort_t0 = 0;
+    auto note_fault = [&](int r, long pid, const std::vector<int>& cards, const std::string& why) {
+      if (fault.hit) {
+        log("also: " + why);
+        return;
+      }
+      fault.hit = true;
+      fault.row = r;
+      fault.pid = pid;
+      fault.cards = cards;
+      fault.why = why;
+      aborting = true;
+      abort_t0 = io_->now();
+      log("device fault: " + why + "; nothing more is started");
+    };
+    auto release = [&](int r) {
+      const R4DRequest& q = req[(size_t)r];
+      for (const int c : res[(size_t)r].cards) {
+        --used_[(size_t)c];
+        if (q.lock_own || q.lock_all) locked_[(size_t)c] = 0;
+      }
+      if (q.lock_all) lock_all_ = false;
+      if (q.k > 1 && !q.lock_all) --multi_;
+    };
+    auto finish = [&](int r, R4DRowState st, const std::string& why) {
+      R4DRowRun& x = res[(size_t)r];
+      x.state = st;
+      if (!why.empty()) x.why = why;
+      done(r);
+    };
+
+    for (;;) {
+      // ---- admit
+      if (!aborting) {
+        const bool idle = running.empty();
+        const size_t before = pending.size();
+        std::vector<char> blocked((size_t)C, 0);
+        for (size_t i = 0; i < pending.size();) {
+          if (cfg_.max_running > 0 && (int)running.size() >= cfg_.max_running) break;
+          const int r = pending[i];
+          const R4DRequest& q = req[(size_t)r];
+          std::vector<int> pick;
+          if (!choose(q, blocked, running.empty(), &pick)) {
+            // A waiting row that needs its cards to itself holds them against later, smaller
+            // rows, so a stream of one-card rows cannot starve it.
+            if (q.lock_all) break;
+            if (q.lock_own) for (const int c : prospective(q.k)) blocked[(size_t)c] = 1;
+            ++i;
+            continue;
+          }
+          pending.erase(pending.begin() + (long)i);
+          R4DRowRun& x = res[(size_t)r];
+          x.cards = pick;
+          for (const int c : pick) {
+            ++used_[(size_t)c];
+            if (q.lock_own || q.lock_all) locked_[(size_t)c] = 1;
+            peak_used[(size_t)c] = std::max(peak_used[(size_t)c], used_[(size_t)c]);
+          }
+          if (q.lock_all) lock_all_ = true;
+          if (q.k > 1 && !q.lock_all) ++multi_;
+          long pid = 0;
+          std::string why;
+          if (!io_->spawn(r, pick, &pid, &why)) {
+            release(r);  // never started: its reservation goes back now
+            finish(r, R4D_ROW_SPAWN_FAILED, why.empty() ? "could not start the child" : why);
+            continue;
+          }
+          x.pid = pid;
+          x.t0 = io_->now();
+          x.state = R4D_ROW_RUNNING;
+          running.push_back(r);
+          peak_running = std::max(peak_running, (int)running.size());
+        }
+        // Nothing running and nothing placed: what is left can never be placed. Said, not
+        // waited on.
+        if (idle && running.empty() && !pending.empty() && pending.size() == before) {
+          for (const int r : pending) {
+            log("row " + std::to_string(r) + ": no placement fits it on " + std::to_string(C) +
+                " card(s)");
+            finish(r, R4D_ROW_NOT_RUN, "no placement fits it");
+          }
+          pending.clear();
+        }
+      }
+      if (running.empty() && (aborting || pending.empty())) break;
+
+      // ---- reap
+      bool reaped = false;
+      for (;;) {
+        long pid = 0;
+        int st = 0, err = 0;
+        const int rc = io_->reap(&pid, &st, &err);
+        if (rc == 0) break;
+        if (rc < 0) {
+          if (err == EINTR) continue;
+          if (err == ECHILD && !running.empty()) {
+            // Children the parent started and can no longer wait for: their state is unknown.
+            for (const int r : running) {
+              release(r);
+              res[(size_t)r].out = io_->output(res[(size_t)r].pid);
+              note_fault(r, res[(size_t)r].pid, res[(size_t)r].cards, "lost track of a child");
+              finish(r, R4D_ROW_FAULT, "lost: waitpid has no child");
+            }
+            running.clear();
+            reaped = true;
+          }
+          break;
+        }
+        auto it = std::find_if(running.begin(), running.end(),
+                               [&](int r) { return res[(size_t)r].pid == pid; });
+        if (it == running.end()) continue;
+        const int r = *it;
+        running.erase(it);
+        reaped = true;
+        release(r);
+        R4DRowRun& x = res[(size_t)r];
+        x.secs = io_->now() - x.t0;
+        x.status = st;
+        x.out = io_->output(pid);
+        classify(r, st, aborting, note_fault, finish);
+      }
+      if (running.empty() && (aborting || pending.empty())) break;
+
+      // ---- deadlines
+      const double now = io_->now();
+      for (const int r : running) {
+        R4DRowRun& x = res[(size_t)r];
+        if (x.killed) continue;
+        if (now - x.t0 > cfg_.row_timeout) {
+          char b[64];
+          std::snprintf(b, sizeof b, "no exit after %.0f s", cfg_.row_timeout);
+          x.why = b;
+          x.killed = true;
+          x.kill_t = now;
+          io_->kill(x.pid);
+          note_fault(r, x.pid, x.cards, describe(r, b));
+        } else if (aborting && now - abort_t0 > cfg_.abort_grace) {
+          x.why = "stopped: the pass stopped at a device fault";
+          x.killed = true;
+          x.kill_t = now;
+          io_->kill(x.pid);
+          log("killed pid " + std::to_string(x.pid) + " (row " + std::to_string(r) + ")");
+        }
+      }
+      // A child that does not go after SIGKILL is stuck in the driver; it keeps its reservation
+      // and, once every child left has been killed and waited for, the run gives up on them.
+      bool stuck = !running.empty();
+      for (const int r : running) {
+        const R4DRowRun& x = res[(size_t)r];
+        if (!x.killed || now - x.kill_t <= cfg_.kill_wait) stuck = false;
+      }
+      if (stuck) {
+        for (const int r : running) {
+          R4DRowRun& x = res[(size_t)r];
+          x.secs = now - x.t0;
+          x.out = io_->output(x.pid);
+          log("pid " + std::to_string(x.pid) + " was not reaped; giving up on it");
+          finish(r, r == fault.row ? R4D_ROW_FAULT : R4D_ROW_NOT_RUN,
+                 x.why.empty() ? "not reaped" : x.why + ", not reaped");
+        }
+        running.clear();
+        aborting = true;
+        break;
+      }
+
+      // ---- the queue monitor: a backstop, not the budget
+      if (!monitor_off && !aborting) {
+        std::vector<std::array<int, 3>> q;
+        std::string why;
+        if (!io_->sample(&q, &why) || (int)q.size() != C) {
+          monitor_off = true;
+          if (cfg_.max_running != 1) {
+            cfg_.max_running = 1;
+            log("queue monitor: " + (why.empty() ? std::string("unreadable") : why) +
+                "; one child at a time from here on");
+          }
+        } else {
+          for (int c = 0; c < C && !aborting; ++c) {
+            for (int t = 0; t < 3; ++t)
+              peak_queues[(size_t)c][(size_t)t] =
+                  std::max(peak_queues[(size_t)c][(size_t)t], q[(size_t)c][(size_t)t]);
+            const int b1 = c < (int)cfg_.sdma_budget.size() ? cfg_.sdma_budget[(size_t)c] : -1;
+            const int b4 = c < (int)cfg_.xgmi_budget.size() ? cfg_.xgmi_budget[(size_t)c] : -1;
+            const bool over1 = b1 >= 0 && q[(size_t)c][1] > b1;
+            const bool over4 = b4 >= 0 && q[(size_t)c][2] > b4;
+            if (!over1 && !over4) continue;
+            int on = -1;
+            for (const int r : running)
+              for (const int k : res[(size_t)r].cards)
+                if (k == c && on < 0) on = r;
+            const std::string what = over1 ? "SDMA" : "SDMA-by-engine";
+            const int have = over1 ? q[(size_t)c][1] : q[(size_t)c][2];
+            const int lim = over1 ? b1 : b4;
+            note_fault(on, on >= 0 ? res[(size_t)on].pid : 0, std::vector<int>{ c },
+                       "card " + std::to_string(c) + " holds " + std::to_string(have) + " live " +
+                           what + " queues, over the monitor's limit of " + std::to_string(lim));
+          }
+        }
+      }
+
+      if (!reaped) io_->sleep(cfg_.tick);
+    }
+    for (const int r : pending) finish(r, R4D_ROW_NOT_RUN, not_run_why());
+  }
+
+  std::vector<R4DRowRun> res;     // by row
+  R4DFault fault;
+  std::vector<int> peak_used;     // per card: the most children holding it at once
+  int peak_running = 0;
+  std::vector<std::array<int, 3>> peak_queues;  // per card: the monitor's highest counts
+
+  std::string not_run_why() const {
+    if (!fault.hit) return "not run";
+    std::string s = "NOT RUN: device fault in ";
+    s += fault.row >= 0 ? "row " + std::to_string(fault.row) : std::string("the pass");
+    if (fault.pid) s += ", pid " + std::to_string(fault.pid);
+    s += ", card(s) " + cards_text(fault.cards);
+    return s;
+  }
+
+  static std::string cards_text(const std::vector<int>& cards) {
+    std::string s;
+    for (size_t i = 0; i < cards.size(); ++i) s += (i ? "," : "") + std::to_string(cards[i]);
+    return s.empty() ? std::string("-") : s;
+  }
+
+ private:
+  R4DSchedConfig cfg_;
+  R4DSchedIO* io_;
+  std::vector<int> used_;     // per card: children that see it
+  std::vector<char> locked_;  // per card: held by a child that needs it alone
+  bool lock_all_ = false;     // a child holds the machine
+  int multi_ = 0;             // multi-card children running
+
+  std::string describe(int r, const std::string& why) const {
+    return "row " + std::to_string(r) + " (pid " + std::to_string(res[(size_t)r].pid) +
+           ", card(s) " + cards_text(res[(size_t)r].cards) + "): " + why;
+  }
+
+  // The cards a waiting lock_own request would take: the least used, lowest index first.
+  std::vector<int> prospective(int k) const {
+    std::vector<int> idx((size_t)cfg_.cards);
+    for (int c = 0; c < cfg_.cards; ++c) idx[(size_t)c] = c;
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int a, int b) { return used_[(size_t)a] < used_[(size_t)b]; });
+    idx.resize((size_t)std::min(k, cfg_.cards));
+    return idx;
+  }
+
+  bool choose(const R4DRequest& q, const std::vector<char>& blocked, bool idle,
+              std::vector<int>* pick) const {
+    const int C = cfg_.cards;
+    pick->clear();
+    if (q.k < 1 || q.k > C) return false;
+    if (q.lock_all) {
+      if (!idle || lock_all_) return false;
+      for (int c = 0; c < C; ++c)
+        if (blocked[(size_t)c]) return false;
+      for (int c = 0; c < q.k; ++c) pick->push_back(c);
+      return true;
+    }
+    if (lock_all_) return false;
+    if (q.lock_own) {
+      if (q.k > 1 && multi_ > 0) return false;  // one multi-card row at a time
+      for (int c = 0; c < C && (int)pick->size() < q.k; ++c)
+        if (!used_[(size_t)c] && !blocked[(size_t)c]) pick->push_back(c);
+      if ((int)pick->size() == q.k) return true;
+      pick->clear();
+      return false;
+    }
+    int best = -1;
+    for (int c = 0; c < C; ++c) {
+      if (locked_[(size_t)c] || blocked[(size_t)c] || used_[(size_t)c] >= cfg_.jobs) continue;
+      if (best < 0 || used_[(size_t)c] < used_[(size_t)best]) best = c;
+    }
+    if (best < 0) return false;
+    pick->push_back(best);
+    return true;
+  }
+
+  template <class NoteFault, class Finish>
+  void classify(int r, int st, bool aborting, NoteFault& note_fault, Finish& finish) {
+    R4DRowRun& x = res[(size_t)r];
+    if (x.killed) {
+      // Killed by the parent: for its deadline (already the fault), or after another's fault.
+      finish(r, fault.row == r ? R4D_ROW_FAULT : R4D_ROW_NOT_RUN, x.why);
+      return;
+    }
+    const bool exited = (st & 0x7f) == 0;
+    const int code = (st >> 8) & 0xff;
+    const int sig = st & 0x7f;
+    if (!exited) {
+      const std::string why = "child died: signal " + std::to_string(sig);
+      note_fault(r, x.pid, x.cards, describe(r, why));
+      finish(r, R4D_ROW_FAULT, why);
+      return;
+    }
+    if (code == R4D_CH_VIS) {
+      const std::string why = "the child saw cards outside its mask";
+      note_fault(r, x.pid, x.cards, describe(r, why));
+      finish(r, R4D_ROW_FAULT, why);
+      return;
+    }
+    if (code != R4D_CH_OK && code != R4D_CH_FAIL && code != R4D_CH_SKIP) {
+      const std::string why = "child exit " + std::to_string(code);
+      note_fault(r, x.pid, x.cards, describe(r, why));
+      finish(r, R4D_ROW_FAULT, why);
+      return;
+    }
+    const std::string line = r4d_fault_line(x.out);
+    if (!line.empty()) {
+      note_fault(r, x.pid, x.cards, describe(r, line));
+      finish(r, R4D_ROW_FAULT, line);
+      return;
+    }
+    (void)aborting;
+    finish(r, code == R4D_CH_OK ? R4D_ROW_OK : code == R4D_CH_SKIP ? R4D_ROW_SKIP : R4D_ROW_FAIL,
+           std::string());
+  }
+};
