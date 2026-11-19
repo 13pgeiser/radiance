@@ -592,6 +592,59 @@ TEST(a_fault_line_from_a_live_child_stops_admissions_at_once) {
     CHECK(r.io.t < 2.0 + 5.0 + 2.0 + 1.0);
 }
 
+/* A ONE row that fails on card 2 is retried on card 2, not on the idle card 0 the chooser would
+ * pick; a WORLD row keeps its cards and their order; a failed spawn is placed afresh. */
+TEST(a_retry_runs_on_the_cards_the_failed_run_had) {
+    Run r(4, 1);
+    for (int i = 0; i < 2; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 1.0 });
+    Script fail;
+    fail.status = exited(1);
+    const int f = r.add(req(R4D_PLAN_ONE, 0, 4), fail);
+    R4DSched& s = r.go();
+    REQUIRE_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAIL);
+    REQUIRE_EQ(s.res[(size_t)f].cards.size(), (size_t)1);
+    CHECK_EQ(s.res[(size_t)f].cards[0], 2);
+
+    /* The serial retry pass, as the selftest runs it. */
+    R4DSchedConfig lone = r.cfg;
+    lone.max_running = 1;
+    FakeIO io(4);
+    std::vector<R4DRequest> again = r.reqs;
+    again[(size_t)f] = r4d_retry_request(r.reqs[(size_t)f], s.res[(size_t)f]);
+    R4DSched s2(lone, &io);
+    s2.run({ f }, again, [](int) {}, [](const std::string&) {});
+    CHECK_EQ((int)s2.res[(size_t)f].state, (int)R4D_ROW_OK);
+    REQUIRE_EQ(s2.res[(size_t)f].cards.size(), (size_t)1);
+    CHECK_EQ(s2.res[(size_t)f].cards[0], 2);
+
+    /* A WORLD(2) pin keeps its order; a spawn failure keeps none. */
+    R4DRowRun w;
+    w.state = R4D_ROW_FAIL;
+    w.cards = { 3, 1 };
+    const R4DRequest wq = r4d_retry_request(req(R4D_PLAN_WORLD, 2, 4), w);
+    REQUIRE_EQ(wq.pin.size(), (size_t)2);
+    FakeIO io2(4);
+    R4DSched s3(lone, &io2);
+    std::vector<R4DRequest> one = { wq };
+    s3.run({ 0 }, one, [](int) {}, [](const std::string&) {});
+    REQUIRE_EQ(s3.res[0].cards.size(), (size_t)2);
+    CHECK_EQ(s3.res[0].cards[0], 3);
+    CHECK_EQ(s3.res[0].cards[1], 1);
+    R4DRowRun sf;
+    sf.state = R4D_ROW_SPAWN_FAILED;
+    sf.cards = { 2 };
+    CHECK(r4d_retry_request(req(R4D_PLAN_ONE, 0, 4), sf).pin.empty());
+    /* A pin naming a card the run does not have is never placed, and is said. */
+    R4DRequest bad = req(R4D_PLAN_ONE, 0, 4);
+    bad.pin = { 7 };
+    FakeIO io3(4);
+    R4DSched s4(lone, &io3);
+    std::vector<R4DRequest> b = { bad };
+    s4.run({ 0 }, b, [](int) {}, [](const std::string&) {});
+    CHECK_EQ((int)s4.res[0].state, (int)R4D_ROW_NOT_RUN);
+    CHECK(io3.spawned.empty());
+}
+
 /* ------------------------------------------------------------------ the queue monitor */
 
 TEST(the_monitor_stops_the_pass_over_its_limit) {

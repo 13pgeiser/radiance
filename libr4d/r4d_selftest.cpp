@@ -35868,6 +35868,8 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
 
     std::vector<int> again;
     std::vector<std::string> beside((size_t)n_rows);
+    /* The retry pass's requests: a row that failed while running keeps its cards (pinned). */
+    std::vector<R4DRequest> retry_req = req;
     std::vector<int> all((size_t)n_rows);
     for (int k = 0; k < n_rows; ++k) all[(size_t)k] = k;
     if (jobs > 0) {
@@ -35899,6 +35901,7 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
                     break;
                 case R4D_ROW_FAIL:
                     beside[(size_t)k] = x.out;
+                    retry_req[(size_t)k] = r4d_retry_request(req[(size_t)k], x);
                     again.push_back(k);
                     break;
                 case R4D_ROW_SPAWN_FAILED:
@@ -35941,7 +35944,7 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
         R4DSchedConfig lone = cfg;
         lone.max_running = 1;
         R4DSched s(lone, &io);
-        s.run(again, req, [&](int k) {
+        s.run(again, retry_req, [&](int k) {
             const R4DRowRun& x = s.res[(size_t)k];
             secs[(size_t)k] += x.secs;
             if (!beside[(size_t)k].empty()) {

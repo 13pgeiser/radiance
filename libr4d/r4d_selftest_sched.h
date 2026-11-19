@@ -100,6 +100,9 @@ struct R4DRequest {
   bool nofit = false;     // the run cannot place it; `why` says so
   std::string why;
   const char* klass = "unknown";  // for the report: one, world, all, unknown, one-card
+  // When set, exactly these cards in this rank order, not any `k` the scheduler picks: a retry
+  // runs where the failed run ran.
+  std::vector<int> pin;
 };
 
 // A row's request on a run of `cards` cards. A null `row` is UNKNOWN.
@@ -481,6 +484,15 @@ struct R4DFault {
   std::string why;
 };
 
+// The request a row's retry makes: a row that failed while running keeps its physical cards and
+// their rank order, so a card-specific failure is not hidden by a pass on another card. A row
+// that never started (a failed spawn) had no placement to keep, and is placed afresh.
+inline R4DRequest r4d_retry_request(const R4DRequest& q, const R4DRowRun& x) {
+  R4DRequest r = q;
+  if (x.state == R4D_ROW_FAIL && !x.cards.empty()) r.pin = x.cards;
+  return r;
+}
+
 // The pending order: a request that locks every card first, then the widest, then one that locks
 // its card before one that shares it, each in row order. The larger mask goes first.
 inline int r4d_sched_rank(const R4DRequest& q, int cards) {
@@ -622,7 +634,8 @@ class R4DSched {
             // A waiting row that needs its cards to itself holds them against later, smaller
             // rows, so a stream of one-card rows cannot starve it.
             if (q.lock_all) break;
-            if (q.lock_own) for (const int c : prospective(q.k)) blocked[(size_t)c] = 1;
+            if (q.lock_own)
+              for (const int c : q.pin.empty() ? prospective(q.k) : q.pin) blocked[(size_t)c] = 1;
             ++i;
             continue;
           }
@@ -798,6 +811,30 @@ class R4DSched {
     const int C = cfg_.cards;
     pick->clear();
     if (q.k < 1 || q.k > C) return false;
+    if (!q.pin.empty()) {
+      // A pinned placement: the same cards in the same order, under the same rules.
+      if ((int)q.pin.size() != q.k) return false;
+      for (size_t i = 0; i < q.pin.size(); ++i) {
+        const int c = q.pin[i];
+        if (c < 0 || c >= C) return false;
+        for (size_t j = 0; j < i; ++j)
+          if (q.pin[j] == c) return false;
+      }
+      if (q.lock_all) {
+        if (!idle || lock_all_) return false;
+        for (int c = 0; c < C; ++c)
+          if (blocked[(size_t)c]) return false;
+      } else {
+        if (lock_all_) return false;
+        if (q.lock_own && q.k > 1 && multi_ > 0) return false;
+        for (const int c : q.pin) {
+          if (blocked[(size_t)c] || locked_[(size_t)c]) return false;
+          if (q.lock_own ? used_[(size_t)c] != 0 : used_[(size_t)c] >= cfg_.jobs) return false;
+        }
+      }
+      *pick = q.pin;
+      return true;
+    }
     if (q.lock_all) {
       if (!idle || lock_all_) return false;
       for (int c = 0; c < C; ++c)
