@@ -42,6 +42,7 @@
 #include "r4d_fp8_frag.h"
 #include "r4d_fp8_lm.h"
 #include "r4d_iqr.h"
+#include "r4d_kfd.h"
 #include "r4d_selftest_sched.h"
 #include "rad_encoding.h"
 #include "rad_philox.h"
@@ -100,9 +101,12 @@ static bool sel(const char* name) {
     return true;
 }
 
-/* Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips. Anything else, or a signal, is a
- * crash, which the parent reports as a FAIL for that row. */
-enum { CH_OK = 0, CH_FAIL = 1, CH_SKIP = 2 };
+/* Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards other than
+ * the ones it was given and ran nothing (r4d_selftest_sched.h's R4D_CH_*). Anything else, or a
+ * signal, is a crash, which the parent reports as a device fault for that row. */
+enum { CH_OK = 0, CH_FAIL = 1, CH_SKIP = 2, CH_VIS = 3 };
+static_assert(CH_OK == R4D_CH_OK && CH_FAIL == R4D_CH_FAIL && CH_SKIP == R4D_CH_SKIP &&
+              CH_VIS == R4D_CH_VIS, "the scheduler reads these codes");
 
 static void ok(const char* what, bool cond, const std::string& detail = std::string()) {
     if (cond) { std::printf("  ok    %s\n", what); return; }
@@ -35683,40 +35687,10 @@ static std::string signame(int sig) {
     return std::string(n) + " (" + std::to_string(sig) + ")";
 }
 
-/* A child's verdict from its wait status, counted into g_fail / g_skip; the child printed its own
- * ok, FAIL or skip lines, and a crash is reported here. Returns the status code, -1 for a crash. */
-static int child_verdict(const std::string& name, int st) {
-    if (WIFSIGNALED(st)) {
-        ok(name.c_str(), false, std::string("child died: ") + signame(WTERMSIG(st)));
-        return -1;
-    }
-    if (!WIFEXITED(st)) { ok(name.c_str(), false, "child did not exit normally"); return -1; }
-    switch (WEXITSTATUS(st)) {
-        case CH_OK:   return CH_OK;
-        case CH_FAIL: ++g_fail; return CH_FAIL;
-        case CH_SKIP: ++g_skip; return CH_SKIP;
-        default:
-            ok(name.c_str(), false, "child exit " + std::to_string(WEXITSTATUS(st)));
-            return -1;
-    }
-}
-
-/* The discrete cards as device indices a child's HIP_VISIBLE_DEVICES names: the parent's own
- * index d, or the d-th entry of a HIP_VISIBLE_DEVICES (or CUDA_VISIBLE_DEVICES) it was started
- * with, since a child's setting replaces the parent's rather than narrowing it. */
-static std::vector<std::string> child_cards() {
-    std::vector<std::string> inherited;
-    const char* e = std::getenv("HIP_VISIBLE_DEVICES");
-    if (!e || !*e) e = std::getenv("CUDA_VISIBLE_DEVICES");
-    if (e && *e) {
-        std::string cur;
-        for (const char* c = e;; ++c) {
-            if (*c == ',' || !*c) { inherited.push_back(cur); cur.clear(); }
-            else cur += *c;
-            if (!*c) break;
-        }
-    }
-    std::vector<std::string> out;
+/* The discrete cards the parent's HIP runtime sees, with the PCI address and the id a child can
+ * be narrowed to. An integrated GPU is left out on its arch, as device_phase leaves it out. */
+static std::vector<R4DHipCard> hip_cards() {
+    std::vector<R4DHipCard> out;
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess) return out;
     for (int d = 0; d < n; ++d) {
@@ -35725,78 +35699,185 @@ static std::vector<std::string> child_cards() {
         std::printf("  device %d: %s\n", d, p.gcnArchName);
         if (std::strncmp(p.gcnArchName, "gfx1201", 7) && std::strncmp(p.gcnArchName, "gfx1200", 7))
             continue;
-        if (!inherited.empty()) {
-            if ((size_t)d < inherited.size()) out.push_back(inherited[(size_t)d]);
-        } else {
-            out.push_back(std::to_string(d));
+        R4DHipCard c;
+        c.ordinal = d;
+        char bus[64] = { 0 };
+        if (hipDeviceGetPCIBusId(bus, (int)sizeof bus, d) == hipSuccess) c.bus = bus;
+        /* HIP's 16 bytes are the KFD unique id in hex on ROCm; anything else is not used. */
+        hipDevice_t hd;
+        hipUUID u;
+        if (hipDeviceGet(&hd, d) == hipSuccess && hipDeviceGetUuid(&u, hd) == hipSuccess) {
+            std::string s(u.bytes, sizeof u.bytes);
+            bool hex = true;
+            for (char ch : s) hex &= std::isxdigit((unsigned char)ch) != 0;
+            if (hex) c.uuid = s;
         }
+        out.push_back(c);
     }
     return out;
 }
 
-/* Every row runs in a child of its own (the file's header says why). Rows are independent, so
- * they first run `jobs` at a time on each card: a child sees every card, its own first (the
- * device order rotated to start at it, so a one-card row lands there and a several-card row still
- * finds its peers), and writes into a buffer of its own that is printed whole when it exits, in
- * row order. A row that passes or skips there is done. A row that fails or crashes is run again,
- * after the parallel pass, the way a lone run does: one child at a time, printing straight to
- * stdout. Only that second run counts, so a row that lost a race for VRAM or a queue to its
- * neighbours reports what it reports alone. `jobs` 0 is the lone run for every row. */
-static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, int jobs) {
-    const std::vector<std::string> cards = child_cards();
-    /* Each card's device list for its children: every card, that one first. */
-    std::vector<std::string> lists(cards.size());
-    for (size_t c = 0; c < cards.size(); ++c)
-        for (size_t k = 0; k < cards.size(); ++k)
-            lists[c] += (k ? "," : "") + cards[(c + k) % cards.size()];
+/* Queues the monitor keeps free below the topology's count on each card (design notes: margin 4).
+ * The monitor is a backstop: the row plan and the reservations are what bound the children. */
+static constexpr int kQueueMargin = 4;
+
+/* Every row runs in a child of its own (the file's header says why), seeing only the cards its
+ * plan gives it (r4d_selftest_sched.h): a one-card row its card, a WORLD row its world's cards,
+ * a row the plan does not name every card. The child is told them by id in ROCR_VISIBLE_DEVICES,
+ * which replaces any inherited device filter and can only narrow it, and checks on start that it
+ * sees exactly them.
+ *
+ * Rows are independent, so they first run side by side: one-card rows `jobs` at a time on each
+ * card, a multi-card row alone on its cards and one at a time, an unplanned row alone on the
+ * machine. Cards are reserved before a child starts and returned when it is reaped. A child
+ * writes into a buffer of its own that is printed whole when it exits, in row order. A row that
+ * passes or skips there is done. A row that fails is run again, after that pass, one child at a
+ * time, and only that second run counts, so a row that lost a race for VRAM to its neighbours
+ * reports what it reports alone; what it printed beside the others is shown with it. `jobs` 0
+ * runs every row that way from the start.
+ *
+ * A device or runtime fault (a signal, a hung child past its deadline, a ROCr fault line, a child
+ * that saw cards outside its plan, or the queue monitor over its limit) is not a row result: the
+ * card may be wedged. Nothing more is started, retries included; the running children get a grace
+ * period, then SIGKILL by pid; every row not run is listed NOT RUN; and the run fails. */
+static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, int jobs,
+                         double row_timeout) {
     using clk = std::chrono::steady_clock;
     const auto t_all = clk::now();
-
     const int n_rows = pl.kernel_count();
     std::vector<std::string> names((size_t)n_rows);
     for (int k = 0; k < n_rows; ++k) names[(size_t)k] = pl.kernel_at(k)->name;
     std::vector<double> secs((size_t)n_rows, 0.0);
+    auto timing = [&]() {
+        /* Where the run's time went, so a slow row is visible without a profiler. */
+        std::vector<int> order((size_t)n_rows);
+        for (int k = 0; k < n_rows; ++k) order[(size_t)k] = k;
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return secs[(size_t)a] > secs[(size_t)b]; });
+        std::printf("\n%d rows in %.1f s; the slowest:", n_rows,
+                    std::chrono::duration<double>(clk::now() - t_all).count());
+        for (int i = 0; i < std::min(n_rows, 8); ++i)
+            std::printf(" %s %.1f s%s", names[(size_t)order[(size_t)i]].c_str(), secs[(size_t)order[(size_t)i]],
+                        i + 1 < std::min(n_rows, 8) ? "," : "\n");
+    };
 
-    auto spawn = [&](int k, const std::string* card, int out_fd, pid_t* pid) {
-        char* const argv[] = { const_cast<char*>(exe), const_cast<char*>(plugin),
-                               const_cast<char*>("--case"), const_cast<char*>(names[(size_t)k].c_str()),
-                               nullptr };
-        std::vector<std::string> env_s;
-        std::vector<char*> env;
-        char** envp = environ;
-        if (card) {
-            for (char** e = environ; *e; ++e)
-                if (std::strncmp(*e, "HIP_VISIBLE_DEVICES=", 20) && std::strncmp(*e, "CUDA_VISIBLE_DEVICES=", 21))
-                    env_s.emplace_back(*e);
-            env_s.push_back("HIP_VISIBLE_DEVICES=" + *card);   /* the rotated device list */
-            for (std::string& v : env_s) env.push_back(v.data());
-            env.push_back(nullptr);
-            envp = env.data();
-        }
-        posix_spawn_file_actions_t fa;
-        posix_spawn_file_actions_init(&fa);
-        if (out_fd >= 0) {
-            posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
-            posix_spawn_file_actions_adddup2(&fa, out_fd, 2);
-        }
-        /* posix_spawn, not fork: the HIP runtime's threads are up, and only exec resets them. */
-        const int rc = posix_spawn(pid, exe, &fa, nullptr, argv, envp);
-        posix_spawn_file_actions_destroy(&fa);
-        return rc == 0;
+    /* The device filters the parent was started with. A malformed one is refused, never read as
+     * "every card"; an empty one means no card. */
+    const R4DVisEnv ve = r4d_vis_check_env(std::getenv("HIP_VISIBLE_DEVICES"),
+                                           std::getenv("CUDA_VISIBLE_DEVICES"),
+                                           std::getenv("ROCR_VISIBLE_DEVICES"),
+                                           std::getenv("GPU_DEVICE_ORDINAL"));
+    if (ve.malformed) {
+        ok("device visibility", false, ve.why + "; no row is run");
+        return;
+    }
+    if (ve.empty) {
+        std::printf("\ndevice smoke tests: none, %s\n", ve.why.c_str());
+        for (const std::string& n : names) skip(n.c_str(), "no device (an empty device filter)");
+        return;
+    }
+    const std::vector<R4DHipCard> hip = hip_cards();
+    if (hip.empty()) {
+        std::printf("\ndevice smoke tests: none\n");
+        for (const std::string& n : names) skip(n.c_str(), "no gfx1200/gfx1201 device");
+        return;
+    }
+    const R4DKfdTopology topo = r4d_kfd_topology("");
+    const R4DVisMap vis = r4d_vis_map(hip, topo);
+    if (!vis.known) {
+        ok("device visibility", false, vis.why + "; no row is run");
+        return;
+    }
+    std::string proc_why;
+    std::vector<long> kfd_pids;
+    const bool proc_ok = r4d_kfd_pids("", &kfd_pids, &proc_why);
+    const bool capacity = vis.capacity_known && proc_ok;
+    const int C = (int)vis.cards.size();
+
+    R4DSchedConfig cfg;
+    cfg.cards = C;
+    cfg.jobs = std::max(jobs, 1);
+    cfg.max_running = jobs == 0 || !capacity ? 1 : 0;
+    cfg.row_timeout = row_timeout;
+    cfg.monitor = capacity;
+    for (const R4DVisCard& c : vis.cards) {
+        cfg.sdma_budget.push_back(c.sdma < 0 ? -1 : (int)std::max(0LL, c.sdma - kQueueMargin));
+        cfg.xgmi_budget.push_back(c.sdma_xgmi < 0 ? -1 : (int)std::max(0LL, c.sdma_xgmi - kQueueMargin));
+    }
+    std::printf("\ncards (each child sees only its own, by ROCR_VISIBLE_DEVICES):\n");
+    for (int c = 0; c < C; ++c) {
+        const R4DVisCard& v = vis.cards[(size_t)c];
+        std::printf("  card %d: HIP device %d, %s, %s", c, v.ordinal, v.bdf.c_str(), v.uuid.c_str());
+        if (v.gpu_id)
+            std::printf(", gpu_id %u, %lld SDMA + %lld XGMI SDMA queues, monitor limit %d + %d",
+                        v.gpu_id, v.sdma, v.sdma_xgmi, cfg.sdma_budget[(size_t)c],
+                        cfg.xgmi_budget[(size_t)c]);
+        std::printf("\n");
+    }
+    if (!capacity)
+        std::printf("  queue capacity unknown (%s): one child at a time, no monitor\n",
+                    !vis.capacity_known ? vis.capacity_why.c_str() : proc_why.c_str());
+
+    const bool one_card = st_one_card();
+    std::vector<R4DRequest> req((size_t)n_rows);
+    int n_unknown = 0;
+    for (int k = 0; k < n_rows; ++k) {
+        const R4DPlanRow* p = st_plan_find(names[(size_t)k]);
+        n_unknown += !p;
+        req[(size_t)k] = r4d_plan_request(p, C, one_card);
+    }
+
+    R4DProcessIO io;
+    io.argv = [&](int k) {
+        return std::vector<std::string>{ exe, plugin, "--case", names[(size_t)k] };
+    };
+    io.cards = vis.cards;
+    auto cards_text = [&](const std::vector<int>& cs) {
+        std::string s;
+        for (size_t i = 0; i < cs.size(); ++i) s += (i ? "," : "") + vis.cards[(size_t)cs[i]].bdf;
+        return s.empty() ? std::string("-") : s;
+    };
+    auto log = [&](const std::string& l) { std::printf("  -- %s\n", l.c_str()); std::fflush(stdout); };
+
+    /* The fault, once one is seen, with the row's name; every row not run says it. */
+    R4DFault fault;
+    std::vector<int> not_run;
+    auto fault_text = [&]() {
+        std::string s = "device fault in ";
+        s += fault.row >= 0 ? names[(size_t)fault.row] : std::string("the pass");
+        if (fault.pid) s += ", pid " + std::to_string(fault.pid);
+        return s + ", card(s) " + cards_text(fault.cards);
+    };
+    /* A FAULT row's verdict: what it printed, then why. */
+    auto fault_verdict = [&](const R4DRowRun& x) -> std::string {
+        std::string why = x.why;
+        if (!x.killed && !WIFEXITED(x.status) && WIFSIGNALED(x.status))
+            why = std::string("child died: ") + signame(WTERMSIG(x.status));
+        return why + " (pid " + std::to_string(x.pid) + ", card(s) " + cards_text(x.cards) + ")";
+    };
+
+    /* What the pass held: the monitor's highest queue counts and the children per card. */
+    auto peaks = [&](const R4DSched& s) {
+        std::printf("\n  queues at most (compute / SDMA / XGMI SDMA, every process):");
+        if (!cfg.monitor) std::printf(" not monitored");
+        for (int c = 0; c < C && cfg.monitor; ++c)
+            std::printf(" card %d %d/%d/%d%s", c, s.peak_queues[(size_t)c][0], s.peak_queues[(size_t)c][1],
+                        s.peak_queues[(size_t)c][2], c + 1 < C ? "," : "");
+        std::printf("\n  children at most: %d at once;", s.peak_running);
+        for (int c = 0; c < C; ++c) std::printf(" card %d %d%s", c, s.peak_used[(size_t)c], c + 1 < C ? "," : "\n");
     };
 
     std::vector<int> again;
-    if (jobs > 0 && !cards.empty()) {
-        const int slots = jobs * (int)cards.size();
-        std::printf("\ndevice smoke tests (one child process per row, %d at a time on %zu card(s))\n",
-                    slots, cards.size());
+    std::vector<std::string> beside((size_t)n_rows);
+    std::vector<int> all((size_t)n_rows);
+    for (int k = 0; k < n_rows; ++k) all[(size_t)k] = k;
+    if (jobs > 0) {
+        std::printf("\ndevice smoke tests (one child process per row: one-card rows %d at a time on "
+                    "each of %d card(s)%s; %d row(s) not in the row plan run alone)\n",
+                    cfg.jobs, C, cfg.max_running == 1 ? ", but one child at a time" : "", n_unknown);
         std::fflush(stdout);
-        struct Run { pid_t pid; int k; int fd; clk::time_point t0; };
-        std::vector<Run> running;
-        std::vector<int> card_load(cards.size(), 0), card_of((size_t)n_rows, -1);
         std::vector<std::string> out((size_t)n_rows);
         std::vector<char> done((size_t)n_rows, 0);
-        int next = 0, flushed = 0;
+        int flushed = 0;
         auto flush_ready = [&]() {
             while (flushed < n_rows && done[(size_t)flushed]) {
                 std::fwrite(out[(size_t)flushed].data(), 1, out[(size_t)flushed].size(), stdout);
@@ -35805,92 +35886,103 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
             }
             std::fflush(stdout);
         };
-        while (next < n_rows || !running.empty()) {
-            while (next < n_rows && (int)running.size() < slots) {
-                const int k = next++;
-                int c = 0;
-                for (size_t i = 1; i < cards.size(); ++i)
-                    if (card_load[i] < card_load[(size_t)c]) c = (int)i;
-                const int fd = memfd_create("r4d_selftest_row", MFD_CLOEXEC);
-                pid_t pid = 0;
-                if (fd < 0 || !spawn(k, &lists[(size_t)c], fd, &pid)) {
-                    if (fd >= 0) close(fd);
+        R4DSched s(cfg, &io);
+        s.run(all, req, [&](int k) {
+            const R4DRowRun& x = s.res[(size_t)k];
+            secs[(size_t)k] = x.secs;
+            switch (x.state) {
+                case R4D_ROW_OK: out[(size_t)k] = x.out; break;
+                case R4D_ROW_SKIP: out[(size_t)k] = x.out; ++g_skip; break;
+                case R4D_ROW_NOFIT:
+                    out[(size_t)k] = "  skip  " + names[(size_t)k] + " -- " + x.why + "\n";
+                    ++g_skip;
+                    break;
+                case R4D_ROW_FAIL:
+                    beside[(size_t)k] = x.out;
                     again.push_back(k);
-                    done[(size_t)k] = 1;
-                    continue;
-                }
-                ++card_load[(size_t)c];
-                card_of[(size_t)k] = c;
-                running.push_back({ pid, k, fd, clk::now() });
+                    break;
+                case R4D_ROW_SPAWN_FAILED:
+                    beside[(size_t)k] = "  (not started: " + x.why + ")\n";
+                    again.push_back(k);
+                    break;
+                case R4D_ROW_FAULT:
+                    out[(size_t)k] = x.out + "  FAIL  " + names[(size_t)k] + " -- " + fault_verdict(x) + "\n";
+                    ++g_fail;
+                    break;
+                default:
+                    not_run.push_back(k);
+                    break;
             }
+            done[(size_t)k] = 1;
             flush_ready();
-            if (running.empty()) continue;
-            int st = 0;
-            const pid_t pid = waitpid(-1, &st, 0);
-            if (pid < 0) {
-                if (errno == EINTR) continue;
-                /* No child left to wait for: whatever is still listed goes to the lone run. */
-                for (const Run& r : running) { close(r.fd); again.push_back(r.k); done[(size_t)r.k] = 1; }
-                running.clear();
-                continue;
-            }
-            auto it = std::find_if(running.begin(), running.end(), [&](const Run& r) { return r.pid == pid; });
-            if (it == running.end()) continue;
-            const Run r = *it;
-            running.erase(it);
-            --card_load[(size_t)card_of[(size_t)r.k]];
-            secs[(size_t)r.k] = std::chrono::duration<double>(clk::now() - r.t0).count();
-            if (WIFEXITED(st) && (WEXITSTATUS(st) == CH_OK || WEXITSTATUS(st) == CH_SKIP)) {
-                if (WEXITSTATUS(st) == CH_SKIP) ++g_skip;
-                std::string& o = out[(size_t)r.k];
-                const off_t len = lseek(r.fd, 0, SEEK_END);
-                if (len > 0) {
-                    o.resize((size_t)len);
-                    if (pread(r.fd, o.data(), (size_t)len, 0) != len) o.clear();
-                }
-            } else {
-                again.push_back(r.k);
-            }
-            close(r.fd);
-            done[(size_t)r.k] = 1;
-        }
+        }, log);
         flush_ready();
+        fault = s.fault;
+        peaks(s);
         std::sort(again.begin(), again.end());
-        if (!again.empty())
+        if (!again.empty() && !fault.hit)
             std::printf("\n%zu row(s) did not pass beside the others; each again alone\n", again.size());
+        /* After a fault nothing is retried: a row that failed beside the others is not run again,
+         * and what it printed there is all there is. */
+        if (fault.hit)
+            for (const int k : again) {
+                std::printf("  -- %s, beside the others:\n", names[(size_t)k].c_str());
+                std::fwrite(beside[(size_t)k].data(), 1, beside[(size_t)k].size(), stdout);
+                not_run.push_back(k);
+            }
     } else {
-        std::printf("\ndevice smoke tests (one child process per row)\n");
-        for (int k = 0; k < n_rows; ++k) again.push_back(k);
+        std::printf("\ndevice smoke tests (one child process per row, one at a time; %d row(s) not in "
+                    "the row plan see every card)\n", n_unknown);
+        again = all;
     }
     std::fflush(stdout);
 
-    for (const int k : again) {
-        const auto t0 = clk::now();
-        pid_t pid = 0;
-        if (!spawn(k, nullptr, -1, &pid)) { ok(names[(size_t)k].c_str(), false, "posix_spawn failed"); continue; }
-        int st = 0;
-        pid_t w;
-        while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
-        if (w < 0) { ok(names[(size_t)k].c_str(), false, "waitpid failed"); continue; }
-        secs[(size_t)k] += std::chrono::duration<double>(clk::now() - t0).count();
-        std::fflush(stdout);
-        child_verdict(names[(size_t)k], st);
+    if (!fault.hit && !again.empty()) {
+        R4DSchedConfig lone = cfg;
+        lone.max_running = 1;
+        R4DSched s(lone, &io);
+        s.run(again, req, [&](int k) {
+            const R4DRowRun& x = s.res[(size_t)k];
+            secs[(size_t)k] += x.secs;
+            if (!beside[(size_t)k].empty()) {
+                std::printf("  -- %s, beside the others:\n", names[(size_t)k].c_str());
+                std::fwrite(beside[(size_t)k].data(), 1, beside[(size_t)k].size(), stdout);
+                std::printf("  -- %s, alone:\n", names[(size_t)k].c_str());
+            }
+            switch (x.state) {
+                case R4D_ROW_OK: std::fwrite(x.out.data(), 1, x.out.size(), stdout); break;
+                case R4D_ROW_SKIP: std::fwrite(x.out.data(), 1, x.out.size(), stdout); ++g_skip; break;
+                case R4D_ROW_FAIL: std::fwrite(x.out.data(), 1, x.out.size(), stdout); ++g_fail; break;
+                case R4D_ROW_NOFIT: skip(names[(size_t)k].c_str(), x.why.c_str()); break;
+                case R4D_ROW_SPAWN_FAILED: ok(names[(size_t)k].c_str(), false, x.why); break;
+                case R4D_ROW_FAULT:
+                    std::fwrite(x.out.data(), 1, x.out.size(), stdout);
+                    ok(names[(size_t)k].c_str(), false, fault_verdict(x));
+                    break;
+                default: not_run.push_back(k); break;
+            }
+            std::fflush(stdout);
+        }, log);
+        if (s.fault.hit) fault = s.fault;
+        peaks(s);
     }
 
-    /* Where the run's time went, so a slow row is visible without a profiler. */
-    std::vector<int> order((size_t)n_rows);
-    for (int k = 0; k < n_rows; ++k) order[(size_t)k] = k;
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return secs[(size_t)a] > secs[(size_t)b]; });
-    std::printf("\n%d rows in %.1f s; the slowest:", n_rows,
-                std::chrono::duration<double>(clk::now() - t_all).count());
-    for (int i = 0; i < std::min(n_rows, 8); ++i)
-        std::printf(" %s %.1f s%s", names[(size_t)order[(size_t)i]].c_str(), secs[(size_t)order[(size_t)i]],
-                    i + 1 < std::min(n_rows, 8) ? "," : "\n");
+    if (!not_run.empty()) {
+        std::sort(not_run.begin(), not_run.end());
+        std::printf("\n%zu row(s) not run%s\n", not_run.size(),
+                    fault.hit ? (": " + fault_text() + ": " + fault.why).c_str() : "");
+        for (const int k : not_run)
+            std::printf("  NOT RUN  %s%s\n", names[(size_t)k].c_str(),
+                        fault.hit ? (" -- " + fault_text()).c_str() : "");
+        if (!fault.hit) g_fail += (int)not_run.size();
+    }
+    if (fault.hit && g_fail == 0) ++g_fail;  /* a fault never passes, whatever the rows said */
+    timing();
 }
 
 #else   /* !RAD_HAVE_HIP */
 static void device_phase(const Plugin&) { skip("device phase", "built without HIP"); }
-static void run_isolated(const Plugin&, const char*, const char*, int) {
+static void run_isolated(const Plugin&, const char*, const char*, int, double) {
     skip("device phase", "built without HIP");
 }
 #endif
@@ -35898,7 +35990,7 @@ static void run_isolated(const Plugin&, const char*, const char*, int) {
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
-    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N] [--plan]\n"
+    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N] [--row-timeout S] [--plan]\n"
                 "  no --case: the catalogue, the static checks, then one child process per row\n"
                 "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
                 "  --plan:    every row's cards from the row plan, and the rows it does not name;\n"
@@ -35906,6 +35998,9 @@ static void usage(void) {
                 "  --jobs N:  rows run N at a time on each card, each on its card alone, and a row\n"
                 "             that does not pass there runs again alone with every card (default 6;\n"
                 "             0 runs every row alone)\n"
+                "  --row-timeout S:  a child still running after S seconds (default 600) is\n"
+                "             killed, and like any device or runtime fault it stops the run: no\n"
+                "             further child starts, and the rows left are reported NOT RUN.\n"
                 "  --perfwpa N K M [iters] [pb1]:  the int5 and int4 x int8 tiled GEMMs (gemm_w5a8i8_tiled,\n"
                 "             gemm_w4a8i8_tiled), warmed, min / median time and a hash of the output.\n"
                 "  --perfiqr N K M B [iters]:  the IQR row over a B-bit V4 trunk form (B + 10: the head-fed\n"
@@ -36097,6 +36192,7 @@ int main(int argc, char** argv) {
     /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
      * SDMA queue to allocate") and a run is barely shorter. */
     int jobs = 6;
+    double row_timeout = 600;
     bool plan_only = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--perfwpa")) {
@@ -36358,6 +36454,16 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { usage(); return 2; }
             jobs = std::atoi(argv[++i]);
             if (jobs < 0) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--row-timeout")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(argv[++i], &end);
+            if (errno || end == argv[i] || *end || !(v >= 1.0 && v <= 86400.0)) {
+                std::fprintf(stderr, "--row-timeout: seconds from 1 to 86400\n");
+                return 2;
+            }
+            row_timeout = v;
         } else if (!std::strcmp(argv[i], "--case")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_case = argv[++i];
@@ -36639,6 +36745,27 @@ int main(int argc, char** argv) {
     if (g_case) {
         if (!load(&pl, path)) return CH_FAIL;
         g_plugin = path;
+#ifdef RAD_HAVE_HIP
+        /* Started by the parent, the child was given its cards (R4D_SELFTEST_CARDS): it runs
+         * nothing unless its runtime lists exactly those, so a filter the runtime did not apply
+         * is caught here instead of as a queue exhaustion. */
+        if (const char* want = std::getenv("R4D_SELFTEST_CARDS")) {
+            std::vector<std::string> seen;
+            int n = 0;
+            if (hipGetDeviceCount(&n) != hipSuccess) n = 0;
+            for (int d = 0; d < n; ++d) {
+                char bus[64] = { 0 };
+                seen.push_back(hipDeviceGetPCIBusId(bus, (int)sizeof bus, d) == hipSuccess
+                                   ? std::string(bus) : "device " + std::to_string(d));
+            }
+            std::string why;
+            if (!r4d_vis_child_ok(want, seen, &why)) {
+                std::printf("  FAIL  %s -- visibility: %s\n", g_case, why.c_str());
+                std::fflush(stdout);
+                return CH_VIS;
+            }
+        }
+#endif
         device_phase(pl);
         if (!g_matched) skip(g_case, "no smoke case");
         std::fflush(stdout);
@@ -36663,7 +36790,7 @@ int main(int argc, char** argv) {
         return g_fail;
     }
     self[n] = '\0';
-    run_isolated(pl, self, path, jobs);
+    run_isolated(pl, self, path, jobs, row_timeout);
 
     std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
     return g_fail;
