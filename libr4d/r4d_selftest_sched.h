@@ -14,17 +14,30 @@
 //   - after any device or runtime fault nothing more is started.
 //
 // Nothing here calls HIP or touches a card, so all of it is checked on the host
-// (tests/r4d_selftest_sched_test.cpp, with a fake spawner and fake children).
+// (tests/r4d_selftest_sched_test.cpp): the scheduler with a fake spawner and fake children, and
+// the real spawner (R4DProcessIO) with shell children and a fake sysfs tree.
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <string>
 #include <vector>
+
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "r4d_kfd.h"
+
+extern char** environ;
 
 // ------------------------------------------------------------------ the row plan
 
@@ -219,7 +232,7 @@ struct R4DHipCard {
 struct R4DVisCard {
   int ordinal = -1;   // the parent's HIP ordinal
   std::string bdf;    // canonical: "dddd:bb:dd.f", lower case
-  std::string uuid;   // "GPU-<16 hex>", lower case: the child's ROCR_VISIBLE_DEVICES entry
+  std::string uuid;   // "GPU-<16 hex>": the child's ROCR_VISIBLE_DEVICES entry
   uint32_t gpu_id = 0;  // the KFD's id, 0 when the topology is unknown
   long long sdma = -1, sdma_xgmi = -1, cp = -1;  // the topology's queue counts, -1 unknown
 };
@@ -252,13 +265,11 @@ inline bool r4d_vis_bdf(const std::string& s, std::string* out) {
   return true;
 }
 
-// Each card's address and id, from the parent's HIP list and the KFD topology (r4d_kfd.h's
-// R4DKfdTopology; a template so this header does not need it). Unknown visibility (a malformed or
+// Each card's address and id, from the parent's HIP list and the KFD topology. Unknown visibility (a malformed or
 // repeated address, two cards with one id, a card the topology lists under another id, or no id
 // at all) is `known` false: no GPU child may start. An unknown topology alone leaves the
 // visibility known when HIP names every card's id, but the capacity unknown.
-template <class Topology>
-inline R4DVisMap r4d_vis_map(const std::vector<R4DHipCard>& hip, const Topology& topo) {
+inline R4DVisMap r4d_vis_map(const std::vector<R4DHipCard>& hip, const R4DKfdTopology& topo) {
   R4DVisMap m;
   m.capacity_known = topo.known;
   if (!topo.known) m.capacity_why = "KFD topology: " + topo.why;
@@ -271,18 +282,16 @@ inline R4DVisMap r4d_vis_map(const std::vector<R4DHipCard>& hip, const Topology&
     }
     for (const R4DVisCard& o : m.cards)
       if (o.bdf == c.bdf) { m.why = "two HIP devices at " + c.bdf; return m; }
-    std::string hu;
-    if (!h.uuid.empty()) {
-      hu = "GPU-";
-      for (char ch : h.uuid) hu += (char)std::tolower((unsigned char)ch);
-    }
+    // HIP's id comes from ROCr's own name for the agent, so its spelling is the one
+    // ROCR_VISIBLE_DEVICES will be compared with; the KFD's is the cross-check.
+    const std::string hu = h.uuid.empty() ? std::string() : "GPU-" + h.uuid;
+    auto lower = [](std::string x) {
+      for (char& ch : x) ch = (char)std::tolower((unsigned char)ch);
+      return x;
+    };
     std::string ku;
     if (topo.known) {
-      const auto* n = [&]() -> decltype(&topo.gpus[0]) {
-        for (const auto& g : topo.gpus)
-          if (g.bdf == c.bdf) return &g;
-        return nullptr;
-      }();
+      const R4DKfdNode* n = r4d_kfd_by_bdf(topo, c.bdf);
       if (!n) {
         m.why = "HIP device " + std::to_string(h.ordinal) + " (" + c.bdf +
                 ") is not in the KFD topology";
@@ -294,17 +303,17 @@ inline R4DVisMap r4d_vis_map(const std::vector<R4DHipCard>& hip, const Topology&
       c.cp = n->cp_queues;
       ku = n->uuid();
     }
-    if (!hu.empty() && !ku.empty() && hu != ku) {
+    if (!hu.empty() && !ku.empty() && lower(hu) != lower(ku)) {
       m.why = c.bdf + ": HIP names it " + hu + ", the KFD " + ku;
       return m;
     }
-    c.uuid = !ku.empty() ? ku : hu;
+    c.uuid = !hu.empty() ? hu : ku;
     if (c.uuid.empty()) {
       m.why = c.bdf + ": no unique id from HIP or the KFD, so a child cannot be narrowed to it";
       return m;
     }
     for (const R4DVisCard& o : m.cards)
-      if (o.uuid == c.uuid) { m.why = c.bdf + " and " + o.bdf + " share " + c.uuid; return m; }
+      if (lower(o.uuid) == lower(c.uuid)) { m.why = c.bdf + " and " + o.bdf + " share " + c.uuid; return m; }
     m.cards.push_back(c);
   }
   m.known = true;
@@ -501,8 +510,9 @@ class R4DSched {
     bool aborting = false, monitor_off = !cfg_.monitor;
     double abort_t0 = 0;
     auto note_fault = [&](int r, long pid, const std::vector<int>& cards, const std::string& why) {
+      const std::string said = r >= 0 ? describe(r, why) : why;
       if (fault.hit) {
-        log("also: " + why);
+        log("also: " + said);
         return;
       }
       fault.hit = true;
@@ -512,7 +522,7 @@ class R4DSched {
       fault.why = why;
       aborting = true;
       abort_t0 = io_->now();
-      log("device fault: " + why + "; nothing more is started");
+      log("device fault: " + said + "; nothing more is started");
     };
     auto release = [&](int r) {
       const R4DRequest& q = req[(size_t)r];
@@ -634,7 +644,7 @@ class R4DSched {
           x.killed = true;
           x.kill_t = now;
           io_->kill(x.pid);
-          note_fault(r, x.pid, x.cards, describe(r, b));
+          note_fault(r, x.pid, x.cards, b);
         } else if (aborting && now - abort_t0 > cfg_.abort_grace) {
           x.why = "stopped: the pass stopped at a device fault";
           x.killed = true;
@@ -792,30 +802,134 @@ class R4DSched {
     const int sig = st & 0x7f;
     if (!exited) {
       const std::string why = "child died: signal " + std::to_string(sig);
-      note_fault(r, x.pid, x.cards, describe(r, why));
+      note_fault(r, x.pid, x.cards, why);
       finish(r, R4D_ROW_FAULT, why);
       return;
     }
     if (code == R4D_CH_VIS) {
       const std::string why = "the child saw cards outside its mask";
-      note_fault(r, x.pid, x.cards, describe(r, why));
+      note_fault(r, x.pid, x.cards, why);
       finish(r, R4D_ROW_FAULT, why);
       return;
     }
     if (code != R4D_CH_OK && code != R4D_CH_FAIL && code != R4D_CH_SKIP) {
       const std::string why = "child exit " + std::to_string(code);
-      note_fault(r, x.pid, x.cards, describe(r, why));
+      note_fault(r, x.pid, x.cards, why);
       finish(r, R4D_ROW_FAULT, why);
       return;
     }
     const std::string line = r4d_fault_line(x.out);
     if (!line.empty()) {
-      note_fault(r, x.pid, x.cards, describe(r, line));
+      note_fault(r, x.pid, x.cards, line);
       finish(r, R4D_ROW_FAULT, line);
       return;
     }
     (void)aborting;
     finish(r, code == R4D_CH_OK ? R4D_ROW_OK : code == R4D_CH_SKIP ? R4D_ROW_SKIP : R4D_ROW_FAIL,
            std::string());
+  }
+};
+
+// ------------------------------------------------------------------ the real hands
+
+// posix_spawn with the child narrowed to its cards (r4d_vis_child_env) and its stdout and stderr
+// in a memfd of its own, waitpid without blocking, SIGKILL by pid, and the KFD's live queues on
+// the run's cards, read under `root` ("" on a real machine). `argv(row)` is the child's command
+// line; argv[0] is the file executed. posix_spawn, not fork: the parent's HIP runtime has threads
+// up, and only exec resets them.
+struct R4DProcessIO : R4DSchedIO {
+  std::function<std::vector<std::string>(int)> argv;
+  std::vector<R4DVisCard> cards;
+  std::string root;
+  std::vector<std::pair<long, int>> fds;  // pid, memfd
+
+  ~R4DProcessIO() override {
+    for (const auto& f : fds) ::close(f.second);
+  }
+  bool spawn(int row, const std::vector<int>& cs, long* pid, std::string* why) override {
+    std::vector<std::string> a = argv(row);
+    if (a.empty()) { *why = "no command line"; return false; }
+    std::vector<char*> av;
+    for (std::string& x : a) av.push_back(x.data());
+    av.push_back(nullptr);
+    std::vector<std::string> uuids, bdfs;
+    for (const int c : cs) {
+      uuids.push_back(cards[(size_t)c].uuid);
+      bdfs.push_back(cards[(size_t)c].bdf);
+    }
+    std::vector<std::string> env_s = r4d_vis_child_env(environ, uuids, bdfs);
+    std::vector<char*> env;
+    for (std::string& v : env_s) env.push_back(v.data());
+    env.push_back(nullptr);
+    const int fd = memfd_create("r4d_selftest_row", MFD_CLOEXEC);
+    if (fd < 0) { *why = std::string("memfd_create: ") + std::strerror(errno); return false; }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd, 1);
+    posix_spawn_file_actions_adddup2(&fa, fd, 2);
+    pid_t p = 0;
+    const int rc = posix_spawn(&p, av[0], &fa, nullptr, av.data(), env.data());
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) {
+      ::close(fd);
+      *why = std::string("posix_spawn: ") + std::strerror(rc);
+      return false;
+    }
+    fds.push_back({ (long)p, fd });
+    *pid = (long)p;
+    return true;
+  }
+  int reap(long* pid, int* status, int* err) override {
+    const pid_t w = ::waitpid(-1, status, WNOHANG);
+    if (w > 0) { *pid = (long)w; return 1; }
+    if (w == 0) return 0;
+    *err = errno;
+    return -1;
+  }
+  void kill(long pid) override { ::kill((pid_t)pid, SIGKILL); }
+  std::string output(long pid) override {
+    std::string o;
+    for (size_t i = 0; i < fds.size(); ++i) {
+      if (fds[i].first != pid) continue;
+      const int fd = fds[i].second;
+      const off_t len = ::lseek(fd, 0, SEEK_END);
+      if (len > 0) {
+        o.resize((size_t)len);
+        if (::pread(fd, &o[0], (size_t)len, 0) != len) o = "(the child's output could not be read)\n";
+      }
+      ::close(fd);
+      fds.erase(fds.begin() + (long)i);
+      break;
+    }
+    return o;
+  }
+  double now() override {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  void sleep(double s) override {
+    timespec ts{ (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };
+    while (::nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+  }
+  // Every process's live queues on the run's cards, the parent's and other users' included: the
+  // driver's pools do not care whose a queue is. A process that is gone holds none; one that
+  // cannot be read makes the sample unknown.
+  bool sample(std::vector<std::array<int, 3>>* per_card, std::string* why) override {
+    std::vector<long> pids;
+    if (!r4d_kfd_pids(root, &pids, why)) return false;
+    std::vector<uint32_t> ids;
+    for (const R4DVisCard& c : cards) {
+      if (!c.gpu_id) { *why = c.bdf + " has no KFD gpu_id"; return false; }
+      ids.push_back(c.gpu_id);
+    }
+    R4DKfdCounts n(ids.size());
+    for (const long p : pids) {
+      std::vector<R4DKfdQueue> qs;
+      if (r4d_kfd_queues(root, p, &qs, why) == R4D_KFD_UNKNOWN) return false;
+      r4d_kfd_count(qs, ids, &n);
+    }
+    per_card->assign(ids.size(), std::array<int, 3>{ { 0, 0, 0 } });
+    for (size_t c = 0; c < ids.size(); ++c)
+      for (int t = 0; t < 3; ++t) (*per_card)[c][(size_t)t] = n.n[c][(size_t)t];
+    return true;
   }
 };

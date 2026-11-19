@@ -18,6 +18,9 @@
 #include "r4d_selftest_sched.h"
 
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -663,7 +666,9 @@ TEST(each_card_maps_to_one_address_and_one_id) {
     REQUIRE_EQ(m.cards.size(), (size_t)4);
     CHECK_EQ(m.cards[0].gpu_id, (uint32_t)44339);
     CHECK_EQ(m.cards[0].uuid, std::string("GPU-e5add3c57998466f"));
-    CHECK_EQ(m.cards[2].uuid, std::string("GPU-f40ab8ec1cc96f1e"));
+    /* HIP's spelling is kept (it is ROCr's); the KFD's only checks it. */
+    CHECK_EQ(m.cards[2].uuid, std::string("GPU-F40AB8EC1CC96F1E"));
+    CHECK_EQ(m.cards[1].uuid, std::string("GPU-8c12340f4375d7d7"));
     CHECK_EQ(m.cards[3].bdf, std::string("0000:46:00.0"));
     CHECK_EQ(m.cards[3].gpu_id, (uint32_t)3701);
     CHECK_EQ(m.cards[1].sdma, 12LL);
@@ -749,6 +754,190 @@ TEST(fault_lines_are_found_and_ordinary_output_is_not_one) {
              std::string("  FAIL  hipMemcpy at r4d_selftest.cpp:9: an illegal memory access was encountered"));
     CHECK(!r4d_fault_line("Memory access fault by GPU node-1").empty());
     CHECK(!r4d_fault_line("HSA_STATUS_ERROR_EXCEPTION: An HSAIL operation resulted in a hardware exception.").empty());
+}
+
+/* ------------------------------------------------------------------ the real spawner
+ *
+ * R4DProcessIO with /bin/sh children: real posix_spawn, memfd output, waitpid and SIGKILL, and no
+ * card (the children run shell, never HIP). */
+
+namespace {
+
+std::vector<R4DVisCard> two_cards() {
+    std::vector<R4DVisCard> v(2);
+    v[0].bdf = "0000:03:00.0";
+    v[0].uuid = "GPU-e5add3c57998466f";
+    v[0].gpu_id = 44339;
+    v[1].bdf = "0000:23:00.0";
+    v[1].uuid = "GPU-8c12340f4375d7d7";
+    v[1].gpu_id = 33599;
+    return v;
+}
+
+struct Shell {
+    R4DSchedConfig cfg;
+    R4DProcessIO io;
+    std::vector<std::string> scripts;
+    std::vector<R4DRequest> reqs;
+    std::vector<std::string> log;
+    R4DSched* s = nullptr;
+    Shell() {
+        cfg.cards = 2;
+        cfg.jobs = 2;
+        cfg.tick = 0.01;
+        cfg.row_timeout = 20;
+        cfg.abort_grace = 0.5;
+        cfg.kill_wait = 2;
+        io.cards = two_cards();
+        io.argv = [this](int k) {
+            if (scripts[(size_t)k] == "@missing") return std::vector<std::string>{ "/nonexistent/r4d_selftest" };
+            return std::vector<std::string>{ "/bin/sh", "-c", scripts[(size_t)k] };
+        };
+    }
+    ~Shell() { delete s; }
+    int add(const R4DRequest& q, const std::string& sh) {
+        reqs.push_back(q);
+        scripts.push_back(sh);
+        return (int)reqs.size() - 1;
+    }
+    R4DSched& go() {
+        std::vector<int> rows;
+        for (int i = 0; i < (int)reqs.size(); ++i) rows.push_back(i);
+        s = new R4DSched(cfg, &io);
+        s->run(rows, reqs, [](int) {}, [this](const std::string& l) { log.push_back(l); });
+        return *s;
+    }
+};
+
+}  // namespace
+
+TEST(real_children_are_narrowed_and_their_output_and_codes_kept) {
+    /* What the parent was started with must not reach the child. */
+    setenv("HIP_VISIBLE_DEVICES", "0,1,2,3", 1);
+    setenv("CUDA_VISIBLE_DEVICES", "3", 1);
+    Shell sh;
+    const char* show = "echo \"rocr=$ROCR_VISIBLE_DEVICES cards=$R4D_SELFTEST_CARDS "
+                       "hip=${HIP_VISIBLE_DEVICES-unset} cuda=${CUDA_VISIBLE_DEVICES-unset}\"";
+    const int a = sh.add(req(R4D_PLAN_ONE, 0, 2), std::string(show) + "; exit 0");
+    const int w = sh.add(req(R4D_PLAN_WORLD, 2, 2), std::string(show) + "; exit 2");
+    const int f = sh.add(req(R4D_PLAN_ONE, 0, 2), "echo '  FAIL  x -- differs' >&2; exit 1");
+    R4DSched& s = sh.go();
+    unsetenv("HIP_VISIBLE_DEVICES");
+    unsetenv("CUDA_VISIBLE_DEVICES");
+    CHECK(!s.fault.hit);
+    CHECK_EQ((int)s.res[(size_t)a].state, (int)R4D_ROW_OK);
+    CHECK_EQ((int)s.res[(size_t)w].state, (int)R4D_ROW_SKIP);
+    CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAIL);
+    /* The two-card row ran first, so the one-card row had card 0 to itself. */
+    CHECK_EQ(s.res[(size_t)w].out, std::string("rocr=GPU-e5add3c57998466f,GPU-8c12340f4375d7d7 "
+                                                "cards=0000:03:00.0,0000:23:00.0 hip=unset cuda=unset\n"));
+    CHECK(s.res[(size_t)a].out.find(" hip=unset cuda=unset\n") != std::string::npos);
+    CHECK_EQ(s.res[(size_t)a].out.find("rocr=GPU-"), (size_t)0);
+    CHECK(s.res[(size_t)a].out.find(",") == std::string::npos);  /* one card */
+    CHECK_EQ(s.res[(size_t)f].out, std::string("  FAIL  x -- differs\n"));  /* stderr kept too */
+    CHECK(sh.io.fds.empty());
+}
+
+TEST(real_children_never_exceed_jobs_a_card) {
+    Shell sh;
+    for (int i = 0; i < 12; ++i) sh.add(req(R4D_PLAN_ONE, 0, 2), "sleep 0.05");
+    R4DSched& s = sh.go();
+    CHECK(!s.fault.hit);
+    int ok_rows = 0;
+    for (const R4DRowRun& x : s.res) ok_rows += x.state == R4D_ROW_OK;
+    CHECK_EQ(ok_rows, 12);
+    CHECK(s.peak_used[0] <= 2 && s.peak_used[1] <= 2);
+    CHECK(s.peak_running <= 4);
+}
+
+TEST(a_real_hung_child_is_killed_and_the_rest_are_not_run) {
+    Shell sh;
+    sh.cfg.row_timeout = 0.3;
+    sh.cfg.max_running = 1;
+    const int h = sh.add(req(R4D_PLAN_ONE, 0, 2), "echo started; exec sleep 30");
+    for (int i = 0; i < 3; ++i) sh.add(req(R4D_PLAN_ONE, 0, 2), "exit 0");
+    const auto t0 = std::chrono::steady_clock::now();
+    R4DSched& s = sh.go();
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, h);
+    CHECK_EQ((int)s.res[(size_t)h].state, (int)R4D_ROW_FAULT);
+    CHECK_EQ(s.res[(size_t)h].out, std::string("started\n"));  /* what it printed is kept */
+    for (int i = 1; i < 4; ++i) CHECK_EQ((int)s.res[(size_t)i].state, (int)R4D_ROW_NOT_RUN);
+    CHECK(took < 5.0);
+}
+
+TEST(a_real_crash_and_a_failed_spawn) {
+    {
+        Shell sh;
+        sh.cfg.max_running = 1;
+        const int c = sh.add(req(R4D_PLAN_ONE, 0, 2), "kill -SEGV $$");
+        sh.add(req(R4D_PLAN_ONE, 0, 2), "exit 0");
+        R4DSched& s = sh.go();
+        REQUIRE(s.fault.hit);
+        CHECK_EQ(s.fault.row, c);
+        CHECK(s.fault.why.find("signal 11") != std::string::npos);
+        CHECK_EQ((int)s.res[1].state, (int)R4D_ROW_NOT_RUN);
+    }
+    {
+        Shell sh;
+        const int m = sh.add(req(R4D_PLAN_ONE, 0, 2), "@missing");
+        sh.add(req(R4D_PLAN_ONE, 0, 2), "exit 0");
+        R4DSched& s = sh.go();
+        CHECK(!s.fault.hit);
+        CHECK_EQ((int)s.res[(size_t)m].state, (int)R4D_ROW_SPAWN_FAILED);
+        CHECK(s.res[(size_t)m].why.find("posix_spawn") != std::string::npos);
+        CHECK_EQ((int)s.res[1].state, (int)R4D_ROW_OK);
+        CHECK(sh.io.fds.empty());
+    }
+}
+
+/* The monitor's sample from a fake sysfs tree: every process's queues on the run's cards. */
+TEST(the_real_monitor_reads_every_process_on_the_run_s_cards) {
+    std::string tmpl = radtest::tmp_path("kfdproc.XXXXXX");
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    auto put = [&](const std::string& rel, const std::string& text) {
+        const std::string p = tmpl + rel;
+        std::filesystem::create_directories(std::filesystem::path(p).parent_path());
+        FILE* f = std::fopen(p.c_str(), "w");
+        std::fputs(text.c_str(), f);
+        std::fclose(f);
+    };
+    auto q = [&](long pid, int n, int type, unsigned gpu) {
+        const std::string d = "/sys/class/kfd/kfd/proc/" + std::to_string(pid) + "/queues/" + std::to_string(n);
+        put(d + "/type", std::to_string(type));
+        put(d + "/gpuid", std::to_string(gpu));
+    };
+    q(100, 0, 0, 44339);
+    q(100, 1, 1, 44339);
+    q(100, 2, 1, 33599);
+    q(200, 0, 1, 44339);
+    q(200, 1, 4, 33599);
+    q(200, 2, 1, 9999);  /* a card outside the run */
+    R4DProcessIO io;
+    io.cards = two_cards();
+    io.root = tmpl;
+    std::vector<std::array<int, 3>> per;
+    std::string why;
+    REQUIRE(io.sample(&per, &why));
+    REQUIRE_EQ(per.size(), (size_t)2);
+    CHECK_EQ(per[0][0], 1);
+    CHECK_EQ(per[0][1], 2);
+    CHECK_EQ(per[1][1], 1);
+    CHECK_EQ(per[1][2], 1);
+    /* A process whose queues cannot be read makes the sample unknown, not zero. */
+    put("/sys/class/kfd/kfd/proc/300/queues/0/type", "x");
+    put("/sys/class/kfd/kfd/proc/300/queues/0/gpuid", "44339");
+    CHECK(!io.sample(&per, &why));
+    CHECK(!why.empty());
+    /* A card without a KFD id cannot be monitored. */
+    R4DProcessIO io2;
+    io2.cards = two_cards();
+    io2.cards[1].gpu_id = 0;
+    io2.root = tmpl;
+    CHECK(!io2.sample(&per, &why));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpl, ec);
 }
 
 RAD_TEST_MAIN()
