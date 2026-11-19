@@ -36753,6 +36753,10 @@ int main(int argc, char** argv) {
     /* The child: one row, no catalogue or static checks, and an exit code for the parent, since
      * a faulting row may print nothing. */
     if (g_case) {
+        /* Started by the parent, the child writes into a capture the parent searches while it
+         * runs: a line at a time, so a FAIL naming a device error is there before the child exits
+         * or hangs. ROCr's own fault lines go to stderr, which is unbuffered. */
+        if (std::getenv("R4D_SELFTEST_CARDS")) std::setvbuf(stdout, nullptr, _IOLBF, 0);
         if (!load(&pl, path)) return CH_FAIL;
         g_plugin = path;
 #ifdef RAD_HAVE_HIP

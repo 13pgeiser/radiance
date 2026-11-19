@@ -41,6 +41,7 @@ struct Script {
     bool spawn_fails = false;
     bool hangs = false;    /* never ends by itself */
     bool stuck = false;    /* does not go even after SIGKILL */
+    double print_at = 0;   /* when its output becomes visible to peek() */
 };
 
 struct Live {
@@ -81,6 +82,7 @@ struct FakeIO : R4DSchedIO {
         *pid = next_pid++;
         live[*pid] = { row, cs, s.hangs ? -1.0 : t + s.secs, s.status };
         outs[*pid] = s.out;
+        print_at[*pid] = t + s.print_at;
         spawned.push_back({ t, row });
         measure();
         return true;
@@ -107,6 +109,12 @@ struct FakeIO : R4DSchedIO {
         it->second.status = signalled(9);
     }
     std::string output(long pid) override { return outs[pid]; }
+    std::map<long, double> print_at;
+    bool peek(long pid, std::string* text) override {
+        if (!live.count(pid) || t < print_at[pid]) { text->clear(); return true; }
+        *text = outs[pid];
+        return true;
+    }
     double now() override { return t; }
     void sleep(double s) override { t += s; }
     bool sample(std::vector<std::array<int, 3>>* q, std::string* why) override {
@@ -554,6 +562,36 @@ TEST(an_ordinary_failure_does_not_stop_the_pass) {
     CHECK_EQ(r.count(R4D_ROW_OK), 5);
 }
 
+/* A child that prints a fault line and stays alive: admissions stop when the line appears, not
+ * at its exit or deadline, and it is killed after the grace period. */
+TEST(a_fault_line_from_a_live_child_stops_admissions_at_once) {
+    Run r(4, 1);
+    r.cfg.row_timeout = 600;
+    r.cfg.abort_grace = 5;
+    r.cfg.kill_wait = 2;
+    Script f;
+    f.hangs = true;
+    f.print_at = 2.0;
+    f.out = "  ok    first check\nMemory access fault by GPU node-2 (Agent handle: 0x1) on address 0x0.\n";
+    const int x = r.add(req(R4D_PLAN_ONE, 0, 4), f);
+    for (int i = 0; i < 30; ++i) r.add(req(R4D_PLAN_ONE, 0, 4), Script{ 0.75 });
+    R4DSched& s = r.go();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, x);
+    CHECK(s.fault.why.find("Memory access fault") != std::string::npos);
+    CHECK_EQ((int)s.res[(size_t)x].state, (int)R4D_ROW_FAULT);
+    CHECK_EQ(s.res[(size_t)x].out, f.out);  /* kept for the report */
+    /* Other cards' rows kept starting until the line appeared, and none after. */
+    double last = 0;
+    for (const auto& sp : r.io.spawned) last = std::max(last, sp.first);
+    CHECK(last >= 1.0);
+    CHECK(last <= 2.0);
+    CHECK(r.count(R4D_ROW_NOT_RUN) > 0);
+    /* Killed after the grace, not at the 600 s deadline; the run ended soon after. */
+    CHECK_EQ(r.io.killed.size(), (size_t)1);
+    CHECK(r.io.t < 2.0 + 5.0 + 2.0 + 1.0);
+}
+
 /* ------------------------------------------------------------------ the queue monitor */
 
 TEST(the_monitor_stops_the_pass_over_its_limit) {
@@ -957,6 +995,27 @@ TEST(the_real_monitor_reads_every_process_on_the_run_s_cards) {
     CHECK(!io2.sample(&per, &why));
     std::error_code ec;
     std::filesystem::remove_all(tmpl, ec);
+}
+
+TEST(a_real_child_s_fault_line_is_seen_while_it_runs) {
+    Shell sh;
+    sh.cfg.abort_grace = 0.3;
+    sh.cfg.kill_wait = 2;
+    const int f = sh.add(req(R4D_PLAN_ONE, 0, 2),
+                         "echo 'HSA_STATUS_ERROR_OUT_OF_RESOURCES: queue'; exec sleep 30");
+    for (int i = 0; i < 20; ++i) sh.add(req(R4D_PLAN_ONE, 0, 2), "sleep 0.2");
+    const auto t0 = std::chrono::steady_clock::now();
+    R4DSched& s = sh.go();
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(s.fault.hit);
+    CHECK_EQ(s.fault.row, f);
+    CHECK_EQ((int)s.res[(size_t)f].state, (int)R4D_ROW_FAULT);
+    CHECK(s.res[(size_t)f].out.find("OUT_OF_RESOURCES") != std::string::npos);
+    int not_run = 0;
+    for (const R4DRowRun& x : s.res) not_run += x.state == R4D_ROW_NOT_RUN;
+    CHECK(not_run >= 15);
+    CHECK(took < 5.0);
+    CHECK(sh.io.fds.empty());
 }
 
 RAD_TEST_MAIN()

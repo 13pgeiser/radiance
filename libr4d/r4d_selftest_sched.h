@@ -416,6 +416,13 @@ struct R4DSchedIO {
   virtual void kill(long pid) = 0;
   // What the child wrote; asked once, when it is reaped or given up on.
   virtual std::string output(long pid) = 0;
+  // What a running child has written so far, without consuming it, so a fault line is seen while
+  // the child is still alive. False when it cannot be read (then only the reap sees it).
+  virtual bool peek(long pid, std::string* text) {
+    (void)pid;
+    (void)text;
+    return false;
+  }
   virtual double now() = 0;
   virtual void sleep(double s) = 0;
   // Live queues on each card, [compute, SDMA, XGMI SDMA], counted over every process. False
@@ -461,6 +468,8 @@ struct R4DRowRun {
   std::string why;  // for FAIL, FAULT, NOT_RUN and SPAWN_FAILED
   int status = 0;
   bool killed = false;
+  bool live_fault = false;  // a fault line was seen while it ran
+  size_t scanned = 0;       // how far its output has been searched for one
   double kill_t = 0;
 };
 
@@ -579,7 +588,26 @@ class R4DSched {
     };
     monitor();
 
+    // A running child's output, searched as it grows: a fault line stops admissions now, not at
+    // the child's exit or deadline. The text stays in the capture for the report.
+    auto watch = [&]() {
+      for (const int r : running) {
+        R4DRowRun& x = res[(size_t)r];
+        if (x.killed || x.live_fault) continue;
+        std::string text;
+        if (!io_->peek(x.pid, &text) || text.size() <= x.scanned) continue;
+        const std::string line = r4d_fault_line(text.substr(x.scanned));
+        const size_t nl = text.rfind('\n');
+        if (nl != std::string::npos && nl + 1 > x.scanned) x.scanned = nl + 1;
+        if (line.empty()) continue;
+        x.live_fault = true;
+        x.why = line;
+        note_fault(r, x.pid, x.cards, line);
+      }
+    };
+
     for (;;) {
+      watch();
       // ---- admit
       if (!aborting) {
         const bool idle = running.empty();
@@ -801,7 +829,7 @@ class R4DSched {
     R4DRowRun& x = res[(size_t)r];
     if (x.killed) {
       // Killed by the parent: for its deadline (already the fault), or after another's fault.
-      finish(r, fault.row == r ? R4D_ROW_FAULT : R4D_ROW_NOT_RUN, x.why);
+      finish(r, fault.row == r || x.live_fault ? R4D_ROW_FAULT : R4D_ROW_NOT_RUN, x.why);
       return;
     }
     const bool exited = (st & 0x7f) == 0;
@@ -894,6 +922,20 @@ struct R4DProcessIO : R4DSchedIO {
     return -1;
   }
   void kill(long pid) override { ::kill((pid_t)pid, SIGKILL); }
+  bool peek(long pid, std::string* text) override {
+    for (const auto& f : fds) {
+      if (f.first != pid) continue;
+      const off_t len = ::lseek(f.second, 0, SEEK_END);
+      text->clear();
+      if (len <= 0) return len == 0;
+      text->resize((size_t)len);
+      const ssize_t got = ::pread(f.second, &(*text)[0], (size_t)len, 0);
+      if (got < 0) return false;
+      text->resize((size_t)got);
+      return true;
+    }
+    return false;
+  }
   std::string output(long pid) override {
     std::string o;
     for (size_t i = 0; i < fds.size(); ++i) {
