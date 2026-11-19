@@ -298,12 +298,6 @@ typedef struct RadBatch {
     const int32_t* enc_seg_h;
     const int32_t* enc_seg_w;
 
-    /* [n_tok] i32 device: 1 for a token inside an image span (every row of the span -- the aligner
-     * row, image_start, image_end and image_newline), 0 for text. The MoE gate selects experts by
-     * `bias_vl` on those rows (router_scored_topk_vl) and by `bias` elsewhere. Null on a step with
-     * no image span, and the gate then runs its unmasked select. */
-    const int32_t* vl_mask;
-
     /* ================================================ scored steps */
 
     /* Non-zero when every row the sampler wants is a scored row (a /v1/systemone question: the raw
@@ -382,6 +376,12 @@ typedef struct RadBatch {
      * ckpt_cut is 0. */
     int32_t        ckpt_cut;
     const int32_t* ckpt_cu;
+    /* ---- appended in ABI 44 (image-span rows) ---- */
+    /* [n_tok] i32 device: 1 for a token inside an image span (every row of the span -- the aligner
+     * row, image_start, image_end and image_newline), 0 for text. The MoE gate selects experts by
+     * `bias_vl` on those rows and by `bias` elsewhere. Null on a step with no image span, and the
+     * gate then runs its unmasked select. Trailing, so ABI 43's checkpoint fields stay put. */
+    const int32_t* vl_mask;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
