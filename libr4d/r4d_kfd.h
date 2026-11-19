@@ -238,8 +238,37 @@ enum R4DKfdRead {
   R4D_KFD_UNKNOWN = 2,  // something could not be read; the count is not known, not zero
 };
 
+// One listed queue `q` under the queues directory `qdir`: R4D_KFD_OK with *out filled,
+// R4D_KFD_NONE when the queue was destroyed after it was listed (its directory is gone), and
+// R4D_KFD_UNKNOWN for anything else. A missing attribute in a queue directory that is still there
+// is an incomplete view, not a destroyed queue, so it is unknown.
+inline R4DKfdRead r4d_kfd_queue_one(const std::string& qdir, const std::string& q, R4DKfdQueue* out,
+                                    std::string* why) {
+  std::string ty, id;
+  int e1 = 0, e2 = 0;
+  const bool a = r4d_kfd_slurp(qdir + "/" + q + "/type", &ty, &e1);
+  const bool b = a && r4d_kfd_slurp(qdir + "/" + q + "/gpuid", &id, &e2);
+  if (!a || !b) {
+    const int e = !a ? e1 : e2;
+    struct stat st;
+    if (e == ENOENT && ::stat((qdir + "/" + q).c_str(), &st) != 0 && errno == ENOENT)
+      return R4D_KFD_NONE;  // destroyed while read
+    if (why) *why = qdir + "/" + q + (!a ? "/type: " : "/gpuid: ") + std::strerror(e);
+    return R4D_KFD_UNKNOWN;
+  }
+  uint64_t t = 0, g = 0;
+  if (!r4d_kfd_u64(ty, &t) || !r4d_kfd_u64(id, &g) || t > 255 || g > UINT32_MAX) {
+    if (why) *why = qdir + "/" + q + ": not a type and gpuid";
+    return R4D_KFD_UNKNOWN;
+  }
+  out->type = (int)t;
+  out->gpu_id = (uint32_t)g;
+  return R4D_KFD_OK;
+}
+
 // The live user queues of `pid`. A queue destroyed while it is read is left out (it no longer
-// counts); any other failure, a permission error included, is R4D_KFD_UNKNOWN with the reason.
+// counts); any other failure, a permission error or a partial queue directory included, is
+// R4D_KFD_UNKNOWN with the reason.
 inline R4DKfdRead r4d_kfd_queues(const std::string& root, long pid, std::vector<R4DKfdQueue>* out,
                                  std::string* why) {
   out->clear();
@@ -261,24 +290,10 @@ inline R4DKfdRead r4d_kfd_queues(const std::string& root, long pid, std::vector<
   }
   for (const std::string& q : qs) {
     if (!r4d_kfd_is_number(q)) continue;
-    std::string ty, id;
-    int e1 = 0, e2 = 0;
-    const bool a = r4d_kfd_slurp(qdir + "/" + q + "/type", &ty, &e1);
-    const bool b = a && r4d_kfd_slurp(qdir + "/" + q + "/gpuid", &id, &e2);
-    if (!a || !b) {
-      const int e = !a ? e1 : e2;
-      if (e == ENOENT) continue;  // destroyed while read
-      if (why) *why = qdir + "/" + q + ": " + std::strerror(e);
-      return R4D_KFD_UNKNOWN;
-    }
-    uint64_t t = 0, g = 0;
-    if (!r4d_kfd_u64(ty, &t) || !r4d_kfd_u64(id, &g) || t > 255 || g > UINT32_MAX) {
-      if (why) *why = qdir + "/" + q + ": not a type and gpuid";
-      return R4D_KFD_UNKNOWN;
-    }
     R4DKfdQueue x;
-    x.type = (int)t;
-    x.gpu_id = (uint32_t)g;
+    const R4DKfdRead rd = r4d_kfd_queue_one(qdir, q, &x, why);
+    if (rd == R4D_KFD_NONE) continue;
+    if (rd == R4D_KFD_UNKNOWN) return R4D_KFD_UNKNOWN;
     out->push_back(x);
   }
   return R4D_KFD_OK;

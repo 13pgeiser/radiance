@@ -317,15 +317,41 @@ TEST(an_unreadable_or_malformed_queue_is_unknown_never_zero) {
     }
 }
 
-/* A queue directory that has lost its files was destroyed while it was read: not counted. */
+/* A queue listed and then destroyed (its directory gone by the time its files are read) is not
+ * counted. r4d_kfd_queue_one is handed the listed name, as r4d_kfd_queues hands it after listing. */
 TEST(a_queue_destroyed_while_read_is_left_out) {
     Root r;
     queue(r, 93, 0, 1, 100);
-    r.mkdir(std::string(kProc) + "93/queues/1");
-    std::vector<R4DKfdQueue> qs;
+    const std::string qdir = r.dir + kProc + "93/queues";
+    R4DKfdQueue x;
     std::string why;
-    CHECK_EQ((int)r4d_kfd_queues(r.dir, 93, &qs, &why), (int)R4D_KFD_OK);
-    CHECK_EQ(qs.size(), (size_t)1);
+    CHECK_EQ((int)r4d_kfd_queue_one(qdir, "0", &x, &why), (int)R4D_KFD_OK);
+    CHECK_EQ(x.type, 1);
+    CHECK_EQ(x.gpu_id, (uint32_t)100);
+    CHECK_EQ((int)r4d_kfd_queue_one(qdir, "7", &x, &why), (int)R4D_KFD_NONE);
+}
+
+/* A queue directory that is still there but lacks an attribute is an incomplete view: unknown,
+ * never a lower count. */
+TEST(a_present_but_incomplete_queue_is_unknown) {
+    {
+        Root r;
+        queue(r, 94, 0, 1, 100);
+        r.mkdir(std::string(kProc) + "94/queues/1");
+        std::vector<R4DKfdQueue> qs;
+        std::string why;
+        CHECK_EQ((int)r4d_kfd_queues(r.dir, 94, &qs, &why), (int)R4D_KFD_UNKNOWN);
+        CHECK(why.find("queues/1/type") != std::string::npos);
+    }
+    {
+        Root r;
+        queue(r, 95, 0, 1, 100);
+        r.rm(std::string(kProc) + "95/queues/0/gpuid");
+        std::vector<R4DKfdQueue> qs;
+        std::string why;
+        CHECK_EQ((int)r4d_kfd_queues(r.dir, 95, &qs, &why), (int)R4D_KFD_UNKNOWN);
+        CHECK(why.find("queues/0/gpuid") != std::string::npos);
+    }
 }
 
 TEST(sysfs_numbers_parse_whole_or_not_at_all) {
