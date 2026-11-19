@@ -789,16 +789,32 @@ serves fails in either case: the selector would resolve to it and the step would
 ## r4d_selftest
 
 ```
-r4d_selftest <libr4d.so> [--case <row>] [--jobs N]
+r4d_selftest <libr4d.so> [--case <row>] [--jobs N] [--row-timeout S]
+r4d_selftest <libr4d.so> --plan
 r4d_selftest <libr4d.so> --perfmxd N K M [iters]   (and the other --perf* modes in its usage text)
 ```
 
 With no mode it runs libr4d's catalogue and static checks, then each row's smoke and numeric cases
 in a child process of its own, the fusion claims compared byte for byte (ctest runs it as
 `r4d_selftest`, labels `slow`, `gpu`); `--case` runs one row in this process, as the reproducer.
-The children run `--jobs` at a time on each card (6 by default; at 8 the cards run out of SDMA queues), each seeing every card with its own
-first; a row that fails or crashes there runs again alone, and only that run counts. `--jobs 0` runs
-every row alone. The run ends with its wall time and its slowest rows.
+
+Each child sees only the cards its row needs, by the row plan beside the case dispatch
+(`--plan` prints it against the plugin's rows without a HIP call): a one-card row one card, a
+collective row its world's cards, a row the plan does not name every card. The parent sets the
+child's `ROCR_VISIBLE_DEVICES` to those cards' ids, which only narrows an inherited filter, and the
+child checks that it sees exactly them. Every card a child will see is reserved before it starts
+and returned when it is reaped (`libr4d/r4d_selftest_sched.h`): one-card rows run `--jobs` at a
+time on each card (2 by default), a collective row alone on its cards and one at a time, an
+unplanned row alone on the machine. A row that fails there runs again afterwards, one child at a
+time on the same cards, and only that run counts; `--jobs 0` runs every row that way from the start.
+
+A device or runtime fault stops the run: a child killed by a signal, a ROCr fault line in its
+output, a child still running after `--row-timeout` seconds (600 by default), a child that saw
+other cards than its own, or more live SDMA queues on a card than the KFD topology's count less 4
+(the queue monitor, a backstop). Nothing more starts, the running children get 30 s and then
+SIGKILL, the rows left are listed NOT RUN, and the run fails. Without the KFD topology the run
+goes one child at a time and unmonitored. The run ends with the queues and children each card
+held at most, its wall time and its slowest rows.
 The `--perf*` modes time rows at one shape on a card. Two that cover the dense GEMMs:
 
 | | |
