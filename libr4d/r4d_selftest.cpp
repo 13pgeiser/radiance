@@ -42,6 +42,7 @@
 #include "r4d_fp8_frag.h"
 #include "r4d_fp8_lm.h"
 #include "r4d_iqr.h"
+#include "r4d_selftest_sched.h"
 #include "rad_encoding.h"
 #include "rad_philox.h"
 #include "rad_sample.h"
@@ -35465,6 +35466,201 @@ static void device_phase(const Plugin& pl) {
     dfree_all();
 }
 
+#endif  /* RAD_HAVE_HIP */
+
+/* ------------------------------------------------------------------ the row plan
+ *
+ * The cards each row's child needs (r4d_selftest_sched.h), so the parent can narrow the child to
+ * them and reserve them before it starts. It sits beside the dispatch above because it restates
+ * it, and is audited against it rather than guessed from names:
+ *
+ *   WORLD  the collective dispatch's rows at their width (the `world` each case takes, three and
+ *          eight included), and their `_host` twins, which run the same ranks on the same cards
+ *          with the mailbox in host memory. The rows skip_pair skips are WORLD(2) too: they touch
+ *          no peer today, but a peer is what they wait for. The eight-rank pattern rows run on one
+ *          card under R4D_SELFTEST_ONE_CARD (ar_pattern_run), and say so.
+ *   ONE    rows whose smoke case names them outside that dispatch. Every such case runs on
+ *          devs[0]: device_phase's st_set_device(devs[0]) is the only device it selects, the only
+ *          other hipSetDevice is the rank workers', and ar_peer_path_ok (peer discovery) is
+ *          called only from the collective cases, all of which are WORLD.
+ *
+ * A row in neither list is UNKNOWN and runs alone with every card: the rows whose cases build
+ * their names (the attention families, the samplers, ...), and the collective rows with no case.
+ * `r4d_selftest <plugin.so> --plan` lists every row's class and the rows the plan does not name. */
+static const char* const kPlanOne[] = {
+    "embed_lookup_iqr", "embed_lookup_q_bf16", "ngram_ids_i32", "ngram_hint_i32", "gather_rows_u8",
+    "scatter_rows_u8", "cast_bf16_bf16", "cast_f32_f32", "cast_bf16_f32", "cast_bf16_f16",
+    "act_mul_bf16", "seg_mean_bf16", "seg_softmax_pool_bf16", "qk_norm_rope_bf16", "relu_bf16",
+    "silu_bf16", "silu_f32", "gelu_bf16", "clamp_bf16", "conv2d_bf16", "conv2d_unfold_bf16",
+    "conv1d_dw_bf16", "rel_sinusoid_bf16", "seg_sinusoid_bf16", "attn_local_rel_bf16",
+    "pool_rows_bf16", "pool_cols_bf16", "point_fourier_f32", "rmsnorm_bf16", "rmsnorm_p_bf16",
+    "layernorm_bf16", "gemm_bf16_nt_bias_tiled", "gemm_f32_nt_bias", "gemm_f32_nt",
+    "layernorm_f32", "gelu_f32", "attn_dense_h64_f32", "add_bf16", "add_f32", "mul_bf16",
+    "mul_weight_bf16", "mul_weight_f32", "fill_bf16", "fill_f32", "sigmoid_bf16",
+    "logit_softcap_bf16", "logit_softcap_f32", "scale_bf16", "mla_attn_rows_bf16",
+    "mla_attn_matrix_bf16", "mla_attn_bf16", "mla_attn_rows_fp8kv", "mla_attn_matrix_fp8kv",
+    "mla_attn_fp8kv", "dsa_score_fp8", "mla_attn_paged_bf16", "mla_project_bf16", "dsa_query_fp8",
+    "gemm_nt_f32_bf16", "dsa_pool_fp8", "swiglu_step_bf16", "swiglu_clamped_bf16", "silu_mul_bf16",
+    "gelu_mul_bf16", "rope_bf16", "kv_store_bf16", "kv_store_fp8", "kv_store_i8",
+    "kv_store_streamed_fp8", "kv_store_streamed_i8", "kv_store_streamed_bf16", "logits_gemm_bf16",
+    "logits_gemm_bf16_cols", "logits_gemm_i8", "logits_gemm_vocab_iqr", "logits_gemm_iqr",
+    "sample_ngram_ban_f32", "sample_argmax_f32", "attn_prefill_h256_gqa6_i8",
+    "attn_prefill_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_i8", "attn_decode_h256_gqa6_bf16kv",
+    "attn_decode_h128_gqa4_i8", "attn_decode_h128_gqa4_bf16kv", "attn_prefill_h256_gqa2_i8",
+    "attn_prefill_h256_gqa2_bf16kv", "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
+    "attn_prefill_h128_gqa2w_i8", "attn_prefill_h128_gqa2w_bf16kv", "attn_decode_h128_gqa2w_i8",
+    "attn_decode_h128_gqa2w_bf16kv", "attn_qrow_decode_h256_gqa2_i8",
+    "attn_qrow_decode_h256_gqa2_bf16kv", "attn_qrow_h128_gqa8_i8", "attn_qrow_h128_gqa8_bf16kv",
+    "attn_prefill_h128_gqa1_i8", "attn_prefill_h128_gqa1_bf16kv", "attn_decode_h128_gqa1_i8",
+    "attn_decode_h128_gqa1_bf16kv", "attn_prefill_h256_gqa8_bf16kv", "attn_prefill_h256_gqa4_i8",
+    "attn_prefill_h256_gqa4_bf16kv", "attn_decode_h256_gqa4_i8", "attn_prefill_h64_gqa4_bf16kv",
+    "attn_window_h128_gqa4_bf16kv", "attn_window_h128_gqa4_i8kv", "attn_window_h256_gqa2_i8kv",
+    "attn_window_h512_gqa8_bf16kv", "attn_window_h512_gqa8_i8kv", "attn_qrow_h512_gqa8_i8kv",
+    "attn_window_h512_gqa16_bf16kv", "attn_window_h512_gqa16_i8kv",
+    "attn_prefill_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_bf16kv",
+    "attn_decode_ghq_h256_gqa12_bf16kv", "attn_prefill_h256_gqa6_bs4_bf16kv",
+    "attn_prefill_h256_gqa12_i8", "attn_decode_h256_gqa12_i8", "attn_prefill_h256_gqa6_bs4_i8",
+    "attn_decode_h256_gqa6_bs4_i8", "attn_prefill_h256_gqa8_i8", "attn_decode_h256_gqa8_i8",
+    "attn_decode_h128_gqa8_bf16kv", "attn_prefill_h128_gqa8_i8", "attn_decode_h128_gqa8_i8",
+    "attn_prefill_h128_gqa2_i8", "attn_prefill_h128_gqa2_bf16kv", "attn_decode_h128_gqa2_i8",
+    "attn_decode_h128_gqa2_bf16kv", "attn_prefill_h128_gqa16_i8", "attn_prefill_h128_gqa16_bf16kv",
+    "attn_decode_h128_gqa16_i8", "attn_decode_h128_gqa16_bf16kv", "attn_vit_h72_bf16",
+    "sam_attn_bf16", "attn_dense_h64_bf16", "attn_dense_h80_bf16", "attn_dense_h256_bf16",
+    "attn_dense_h256_gqa2_bf16", "attn_dense_h256_gqa4_bf16", "attn_dense_h512_gqa4_bf16",
+    "gdn_chunk_scan_k128_v128_c64_bf16", "gdn_conv_prep_w4_h128_bf16",
+    "gdn_conv_update_w4_h128_bf16", "gdn_kkt_solve_k128_c64_bf16",
+    "gdn_recurrent_update_k128_v128_bf16_fp32state", "gdn_conv_recurrent_update_k128_v128_bf16",
+    "gdn_conv_recurrent_update_had_k128_v128_bf16", "kda_update_k128_v128_bf16",
+    "ssd_update_n128_bf16", "mhc_pre_bf16", "mhc_pre_partial_bf16", "mhc_pre_finish_bf16",
+    "mhc_post_bf16", "mhc_contract_bf16", "hc_project_bf16", "mtp_enter_bf16", "mtp_enter_e4m3",
+    "hc_read_bf16", "hc_read_e4m3", "gdn_gated_rmsnorm_h128_bf16", "gemm_bf16_nt_m16",
+    "gemm_bf16_nt_m64", "gemm_bf16_nt_tiled", "gemm_w4a16_nt_m64", "gemm_w5a16_nt_m64",
+    "gemm_w4a16_asym_nt_m64", "gemm_w4a8i8_tiled", "gemm_w5a8i8_tiled", "gemm_w8a16_nt_m64",
+    "gemm_w4a8_nt_m64", "gemm_i8a8_nt_m16", "gemm_i8a8_tiled", "gemm_iq8r_nt_m16",
+    "gemm_iq8r_tiled", "gemm_i8a8_rb8_tiled", "gemm_i8a8_rb32_tiled", "gemm_iqr_nt_m64",
+    "gemm_iqr_gated", "gemm_iqr_tiled", "gemm_w8a8_nt_m64", "gemm_w2a8_nt", "gemm_mxfp4a8_nt_m64",
+    "gemm_mxfp4a8_gemv", "gemm_mxfp4a8_gemv_wide", "gemm_mxfp4a8_decode",
+    "gemm_mxfp4a8_decode_shortk", "gemm_mxfp4a8_tiled", "gemm_w4a8_prefill", "gemm_w4a8_tiled",
+    "gemm_w8a8_tiled", "dequant_w4_bf16", "router_sigmoid_group_topk_f32",
+    "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32", "router_topk_bf16",
+    "router_topk_scatter_bf16", "router_gemm_topk_scatter_bf16", "moe_scatter_i32",
+    "moe_scatter_inv_i32", "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_i8a8",
+    "moe_gemm_i8a8_mod4", "moe_gemm_iqr", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
+    "moe_gemm_bf16", "moe_gather_bf16", "moe_gather_inv_bf16", "rowtopk_bf16", "logit_rerank_i8",
+    "logit_rerank_iqr", "rowtopk_merge", "quant_act_fp8", "quant_act_i8g", "had_quant_act_i8g",
+    "had_quant_act_iq8r", "qsa_work_bf16", "qsa_tail_store_bf16", "qsa_select_i32",
+    "kv_resolve_i32", "qsa_score_bf16", "qsa_block_key_bf16", "gram_accum", "gram_accum_bf16",
+    "rmsnorm_quant_fp8", "rmsnorm_had_quant_i8g", "rmsnorm_had_quant_iq8r", "gated_quant_fp8",
+    "gated_had_quant_fp8", "gated_had_quant_i8g", "gated_had_quant_iq8r", "gate_quant_fp8",
+    "gate_had_quant_i8g", "gate_had_quant_iq8r", "sample_chain_f32", "quant_act_i8",
+    "rmsnorm_quant_i8", "rmsnorm_quant_i8g", "qkv_norm_rope_bf16", "qkv_norm_rope_kv_store_i8",
+    "qkv_norm_rope_kv_store_bf16", "qkv_norm_rope_kv_store_h128_bf16", "add_rmsnorm_bf16",
+    "kv_len_trim", "prefetch", "gelu_mul_quant_i8", "gelu_mul_quant_i8g", "had_quant_act_i8",
+    "rmsnorm_had_quant_i8", "qk_norm_rope_gate", "qk_norm_rope_gate_kv_store_streamed_i8",
+    "qk_norm_rope_gate_kv_store_streamed_bf16", "qk_norm_rope_gate_kv_store_i8",
+    "qk_norm_rope_gate_kv_store_bf16", "rope_table_f32", "gated_had_quant_i8",
+    "gdn_gated_norm_had_quant_i8", "dflash_conv_t2_g16_bf16", "dflash_select_bf16",
+    "lora_shrink_scalar", "lora_expand_scalar", "lora_shrink_wmma", "lora_shrink_wmma_q",
+    "lora_expand_tiled", "attn_prefix_self_h128_bf16", "attn_dense_h128_bf16",
+    "attn_cross_h128_bf16", "attn_cross_h64_bf16", "attn_na3d_h64", "attn_dense_h384_bf16",
+    "attn_dense_h512_bf16", "ln_mod_had_quant_i8g_bf16", "ln_mod_bf16", "table_add_bf16",
+    "chan_stats_bf16", "chan_stats_f32", "mix_rows_bf16", "gate_add_bf16", "timestep_embed_bf16",
+    "timestep_embed_f32", "randn_lanes_f32", "kd_input_bf16", "kd_step_bf16", "chan_affine_bf16",
+    "chan_affine_f32", "gelu_quick_bf16", "conv2d_nhwc_bf16", "im2col_nhwc_bf16", "conv1d_bf16",
+    "conv1d_f32", "conv_t1d_bf16", "conv_t1d_f32", "snake_bf16", "cfg_topk_sample",
+    "rvq_embed_bf16", "vq_encode", "vq_euclidean_f32", "elu_f32", "ras_pick", "frame_store",
+    "interleave2_bf16", "iota", "sub_i32", "int_affine", "attn_dense_small_h256_bf16",
+    "quant_cols_fp8_bf16", "vsa_select_h128_bf16", "attn_vsa_h128_bf16", "rms_mod_bf16",
+    "rms_mod_had_quant_i8g_bf16", "flow_x0_step_f32", "flow_res_multistep_f32", "patch_unfold_f32",
+    "vtile_gather", "vtile_stitch", "vtile_plan", "vtile_crop", "vtile_join", "grid_pos3",
+    "snake_aa_f32", "conv3d_ndhwc_bf16", "group_norm", "tconv_dw_bf16", "resize_bilinear",
+    "patch_fold_f32", "flow_renoise_f32", "cond_aug_f32", "rope_split", "head_gate", "ltx_guide",
+    "pixel_norm", "d2s3d", "s2d3d", "pix_patch", "vol_index", "tile_grid", "tile_crop",
+    "tile_stitch", "stft_logmel", "bwe_up",
+};
+
+/* Each WORLD row with its width; every one also has its `_host` twin. */
+static const struct { const char* base; int world; unsigned flags; } kPlanWorld[] = {
+    { "ar_oneshot_2rank_exact", 2, 0 },     { "ar_gather_2rank", 2, 0 },
+    { "ar_hc_write", 2, 0 },                { "ar_gather_hc_write", 2, 0 },
+    { "ar_rmsnorm_quant_i8", 2, 0 },        { "ar_rmsnorm_quant_i8g", 2, 0 },
+    { "ar_oneshot_2rank_wht6", 2, 0 },      { "ar_ln_had_quant_i8", 2, 0 },
+    { "ar_rmsnorm_quant_fp8", 2, 0 },       { "ar_rmsnorm_had_quant_i8g", 2, 0 },
+    { "ar_rmsnorm_had_quant_iq8r", 2, 0 },
+    { "ar_oneshot_3rank_exact", 3, 0 },     { "ar_twoshot_3rank_exact", 3, 0 },
+    { "ar_twoshot_3rank_ti8", 3, 0 },       { "ar_gather_3rank", 3, 0 },
+    { "ar_oneshot_4rank_exact", 4, 0 },     { "ar_twoshot_4rank_exact", 4, 0 },
+    { "ar_twoshot_4rank_ti8", 4, 0 },       { "ar_gather_4rank", 4, 0 },
+    { "ar_twoshot_4rank_exact_lane", 4, 0 }, { "ar_hc_write_4rank", 4, 0 },
+    { "ar_gather_hc_write_4rank", 4, 0 },   { "ar_rmsnorm_quant_i8_4rank", 4, 0 },
+    { "ar_oneshot_8rank_exact", 8, R4D_PLAN_ONE_CARD },
+    { "ar_twoshot_8rank_exact", 8, R4D_PLAN_ONE_CARD },
+    { "ar_gather_8rank", 8, 0 },
+};
+
+/* The plan as r4d_selftest_sched.h reads it. The names point into the tables above or into a
+ * vector of twin names kept alive beside it. */
+static const std::vector<R4DPlanRow>& st_plan() {
+    static std::vector<std::string> twins;
+    static const std::vector<R4DPlanRow> plan = [] {
+        std::vector<R4DPlanRow> p;
+        for (const char* n : kPlanOne) p.push_back({ n, R4D_PLAN_ONE, 0, 0u });
+        twins.reserve(sizeof(kPlanWorld) / sizeof(kPlanWorld[0]));
+        for (const auto& w : kPlanWorld) {
+            twins.push_back(std::string(w.base) + "_host");
+            p.push_back({ w.base, R4D_PLAN_WORLD, w.world, w.flags });
+        }
+        for (size_t i = 0; i < twins.size(); ++i)
+            p.push_back({ twins[i].c_str(), R4D_PLAN_WORLD, kPlanWorld[i].world, kPlanWorld[i].flags });
+        return p;
+    }();
+    return plan;
+}
+
+static const R4DPlanRow* st_plan_find(const std::string& name) {
+    return r4d_plan_find(st_plan().data(), st_plan().size(), name);
+}
+
+/* --plan: every row's class, then the rows the plan does not name and the entries no row has.
+ * Reads the plugin's table only: no HIP call, no card. */
+static int print_plan(const Plugin& pl) {
+    std::vector<std::string> rows;
+    for (int k = 0; k < pl.kernel_count(); ++k) rows.push_back(pl.kernel_at(k)->name);
+    int n_one = 0, n_world = 0, n_unknown = 0;
+    for (const std::string& r : rows) {
+        const R4DPlanRow* p = st_plan_find(r);
+        if (!p) { ++n_unknown; std::printf("  %-44s unknown (every card, alone)\n", r.c_str()); continue; }
+        if (p->kind == R4D_PLAN_ONE) { ++n_one; std::printf("  %-44s one\n", r.c_str()); continue; }
+        ++n_world;
+        std::printf("  %-44s world %d%s\n", r.c_str(), p->world,
+                    p->flags & R4D_PLAN_ONE_CARD ? " (one card under R4D_SELFTEST_ONE_CARD)" : "");
+    }
+    const std::vector<std::string> miss = r4d_plan_missing(st_plan().data(), st_plan().size(), rows);
+    const std::vector<std::string> stale = r4d_plan_stale(st_plan().data(), st_plan().size(), rows);
+    std::printf("\n%zu rows: %d one-card, %d multi-card, %d not in the plan\n", rows.size(), n_one,
+                n_world, n_unknown);
+    for (const std::string& m : miss) std::printf("  not in the plan: %s\n", m.c_str());
+    for (const std::string& s : stale) std::printf("  plan entry without a row: %s\n", s.c_str());
+    return stale.empty() ? 0 : 1;
+}
+
+/* The static phase's view of the plan: an entry for a row the plugin no longer has is a FAIL (the
+ * plan has gone stale), and the rows it does not name are counted, since each runs alone. */
+static void plan_check(const Plugin& pl) {
+    std::vector<std::string> rows;
+    for (int k = 0; k < pl.kernel_count(); ++k) rows.push_back(pl.kernel_at(k)->name);
+    const std::vector<std::string> stale = r4d_plan_stale(st_plan().data(), st_plan().size(), rows);
+    std::string list;
+    for (const std::string& n : stale) list += (list.empty() ? "" : ", ") + n;
+    std::printf("\nthe row plan\n");
+    ok("every row-plan entry names a row of the plugin", stale.empty(), list);
+    const size_t miss = r4d_plan_missing(st_plan().data(), st_plan().size(), rows).size();
+    std::printf("  %zu of %zu rows are not in the plan and run alone with every card "
+                "(--plan lists them)\n", miss, rows.size());
+}
+
+#ifdef RAD_HAVE_HIP
+
 /* ------------------------------------------------------------------ the isolating driver
  *
  * The row table is the case list. Every case is named for a row, so a row no case mentions comes
@@ -35702,9 +35898,11 @@ static void run_isolated(const Plugin&, const char*, const char*, int) {
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
-    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N]\n"
+    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N] [--plan]\n"
                 "  no --case: the catalogue, the static checks, then one child process per row\n"
                 "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
+                "  --plan:    every row's cards from the row plan, and the rows it does not name;\n"
+                "             reads the plugin's table only (no HIP call)\n"
                 "  --jobs N:  rows run N at a time on each card, each on its card alone, and a row\n"
                 "             that does not pass there runs again alone with every card (default 6;\n"
                 "             0 runs every row alone)\n"
@@ -35899,6 +36097,7 @@ int main(int argc, char** argv) {
     /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
      * SDMA queue to allocate") and a run is barely shorter. */
     int jobs = 6;
+    bool plan_only = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--perfwpa")) {
             if (i + 3 >= argc) { usage(); return 2; }
@@ -36162,6 +36361,8 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--case")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_case = argv[++i];
+        } else if (!std::strcmp(argv[i], "--plan")) {
+            plan_only = true;
         } else if (!std::strcmp(argv[i], "-h") || !std::strcmp(argv[i], "--help")) {
             usage();
             return 0;
@@ -36175,6 +36376,12 @@ int main(int argc, char** argv) {
     if (!path) path = "libr4d.so";
 
     Plugin pl;
+
+    /* The row plan against the plugin's rows, and nothing else: no HIP call. */
+    if (plan_only) {
+        if (!load(&pl, path)) return 1;
+        return print_plan(pl);
+    }
 
     /* Timing modes run alone, without the catalogue. */
     if (us_t > 0 && us_ctx > 0) {
@@ -36445,6 +36652,7 @@ int main(int argc, char** argv) {
     }
     dump(pl);
     cross_check(pl);
+    plan_check(pl);
 
     /* /proc/self/exe rather than argv[0], which the caller may set to anything. */
     char self[4096];
