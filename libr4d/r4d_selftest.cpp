@@ -14056,6 +14056,57 @@ void cond_aug_cases(const Plugin& pl) {
     }
 }
 
+void conv3d_plain_case(const Plugin& pl, bool rgb, int32_t frames) {
+    const char* name = rgb ? "conv3d_ndhwc_rgb" : "conv3d_ndhwc_pointwise";
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok(name, false, "row absent"); return; }
+    const Vol v{ frames, 2, 5 };
+    const int64_t m = v.T * v.H * v.W, cin = rgb ? 3 : 48, cout = 5;
+    const int64_t taps = rgb ? 27 : 1, k = rgb ? 3 : 1;
+    const int64_t ldx = cin + 3, ldy = cout + 2;
+    std::vector<float> x(m * cin), weights(cout * cin * taps), bias(cout), residual(m * cout);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = ((int)(i % 7) - 3) / 16.f;
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = ((int)(i % 11) - 5) / 32.f;
+    for (size_t i = 0; i < bias.size(); ++i) bias[i] = ((int)i - 2) / 64.f;
+    for (size_t i = 0; i < residual.size(); ++i) residual[i] = ((int)(i % 5) - 2) / 8.f;
+    void* dx = up_rows(x, m, cin, ldx, m);
+    void* dw = up_f32(weights);
+    void* db = up_f32(bias);
+    void* dy = up_rows(residual, m + 1, cout, ldy, m);
+    if (!dx || !dw || !db || !dy) { ok(name, false, "hipMalloc failed"); return; }
+    const auto dst = pitched(dy, RAD_BF16, m + 1, cout, ldy);
+    const int rc = launch(r, { pitched(dx, RAD_BF16, m, cin, ldx),
+                               T(dw, RAD_F32, { cout, cin, k, k, k }), T(db, RAD_F32, { cout }),
+                               TI32({ 3 }, { frames, (int32_t)v.H, (int32_t)v.W }), dst, dst },
+                          { PI("M", m), PI("cin", cin), PI("cout", cout), PI("k", k), PI("kt", k),
+                            PS("dtype", "bf16"), PI("causal", rgb), PI("reflect", rgb) });
+    if (rc != RAD_OK) { ok(name, false, "rc " + std::to_string(rc)); return; }
+    std::vector<float> tap_major(weights.size());
+    for (int64_t o = 0; o < cout; ++o)
+        for (int64_t c = 0; c < cin; ++c)
+            for (int64_t t = 0; t < taps; ++t)
+                tap_major[(o * taps + t) * cin + c] = weights[(o * cin + c) * taps + t];
+    const auto result = down_u16(dy, (m + 1) * ldy);
+    std::vector<float> want(m * cout), got(want.size());
+    for (int64_t row = 0; row < m; ++row) {
+        if (rgb) {
+            conv3d_row(x, cin, tap_major, bias, &residual[row * cout], v, v, 1, 1,
+                       1, 0, 1, cout, row, &want[row * cout]);
+        }
+        for (int64_t o = 0; o < cout; ++o) {
+            const int64_t idx = row * cout + o;
+            if (!rgb) {
+                float sum = 0.f;
+                for (int64_t c = 0; c < cin; ++c) sum += x[row * cin + c] * weights[o * cin + c];
+                want[idx] = bfr(bfr(sum + bias[o]) + residual[idx]);
+            }
+            got[idx] = h_bf16(result[row * ldy + o]);
+        }
+    }
+    check(fmt("%s, %d frames, pitched rows with in-place residual", name, frames), got, want, 0.f);
+    ok(name, marks_moved(result, m + 1, cout, ldy, m) == 0, "padding changed");
+}
+
 }  /* namespace ups */
 
 /* ---- a video generator's f32 forms, its biased GEMMs and its rotary, against libref's arithmetic
@@ -34172,6 +34223,11 @@ static void device_phase(const Plugin& pl) {
     if (sel("umt5_attention")) umt5_attention_cases(pl);
     if (sel("gelu_umt5")) gelu_umt5_cases(pl);
     if (sel("attn_dense_h640_bf16") || sel("attn_dense_h1024_bf16")) g3::attn_wide_cases(pl, {640, 1024});
+    if (sel("conv3d_ndhwc_rgb")) {
+        ups::conv3d_plain_case(pl, true, 1);
+        ups::conv3d_plain_case(pl, true, 4);
+    }
+    if (sel("conv3d_ndhwc_pointwise")) ups::conv3d_plain_case(pl, false, 3);
 
 
     if (!g_case) std::printf("\ndevice smoke tests (device %d)\n", devs[0]);

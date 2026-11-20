@@ -365,10 +365,8 @@ enum : int {
     kGrpTower   = 3300,
     kGrpVenc    = 3400,
     kGrpAenc    = 3500,
-    /* The encoders' weights only a host kernel reads (conv_in, the k=1 convs, the snake alphas):
-     * placement keeps a group with a host-only reader in host memory whole, so they are a group
-     * of their own. */
-    kGrpVencH   = 3450,
+    /* A host-only reader keeps its entire group in host memory. Keep the audio encoder's
+     * host-only weights apart from the weights read by GPU kernels. */
     kGrpAencH   = 3550,
 };
 
@@ -2259,9 +2257,24 @@ static rad_op venc_conv(RadBuilder* b, int64_t M, int64_t cin, int64_t cout, int
                              RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("cin", cin),
                                         RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("kt", k),
                                         RAD_INT("causal", 1), RAD_INT("reflect", 1),
+                                        RAD_INT("stride", 1), RAD_INT("stride_t", 1),
+                                        RAD_STR("pad", "same"), RAD_STR("tpad", "zero"),
+                                        RAD_INT("tpre", 0),
                                         RAD_STR("dtype", "bf16")),
                              RAD_WEIGHTS(w, bias));
     return res ? rw(b, op, { x, res }, { y }) : rw(b, op, { x }, { y });
+}
+
+static rad_op venc_pointwise(RadBuilder* b, int64_t rows, int64_t cin, int64_t cout,
+                            rad_weight w, rad_weight bias) {
+    if (!w || !bias) return 0;
+    return RAD_OP(b, "conv3d_ndhwc",
+                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin), RAD_INT("cout", cout),
+                             RAD_INT("k", 1), RAD_INT("kt", 1), RAD_INT("causal", 0),
+                             RAD_INT("reflect", 0), RAD_INT("stride", 1), RAD_INT("stride_t", 1),
+                             RAD_STR("pad", "same"), RAD_STR("tpad", "zero"), RAD_INT("tpre", 0),
+                             RAD_STR("dtype", "bf16")),
+                  RAD_WEIGHTS(w, bias));
 }
 
 /* GroupNorm over a level's whole clip volume, then SiLU. */
@@ -2273,7 +2286,9 @@ static rad_op venc_gn(RadBuilder* b, int64_t M, int64_t n, int64_t G, double eps
                                         RAD_INT("groups", G), RAD_F64("eps", eps),
                                         RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
                              RAD_WEIGHTS(w, bias));
-    return rw(b, op, { x, st }, { y, st });
+    /* Statistics are workspace initialized by this launch, not an input from a
+     * previous op. Recording them as a read creates a false external dependency. */
+    return rw(b, op, { x }, { y, st });
 }
 
 /* The video VAE's encoder (AutoencoderKLMiniMaxH3), when the container carries it: pixels in
@@ -2308,12 +2323,17 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                         "levels of two blocks, 17-frame clips, reflect padding)\n");
         return RAD_E_UNSUPPORTED;
     }
+    /* venc_geom and the issued level volumes implement this released stride pattern. */
+    static constexpr int kSpaceDown[] = {2, 2, 2, 2, 1, 1};
+    static constexpr int kTimeDown[] = {1, 2, 2, 1, 1, 1};
     for (size_t i = 0; i < 6; ++i)
-        if ((int64_t)dims[i] % G || ((int64_t)sds[i] != 1 && (int64_t)sds[i] != 2) ||
-            ((int64_t)tds[i] != 1 && (int64_t)tds[i] != 2))
+        if ((int64_t)dims[i] % G || sds[i] != kSpaceDown[i] || tds[i] != kTimeDown[i]) {
+            fprintf(stderr, "radiance: minimaxh3: video encoder channels must divide the "
+                            "normalization groups and downsample factors must match the release\n");
             return RAD_E_UNSUPPORTED;
+        }
     m.venc = true;
-    /* Read once a media, so they live in pinned host memory like the text encoder. */
+    /* Read once per media; placement can serve the device or reference CPU reader. */
     const int acc = RAD_ACCESS_PER_REQUEST;
     const int gv = kGrpVenc;
     auto wt = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape) {
@@ -2323,11 +2343,6 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     auto wb = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape) {
         return wcopy(b, dn, src, RAD_BF16, shape, acc, gv);
     };
-    /* conv_in's and the k=1 convolutions', f32, read by a host kernel (kGrpVencH). */
-    auto wh = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape) {
-        return wcopy(b, dn, src, RAD_F32, shape, acc, kGrpVencH);
-    };
-
     /* Each level's frames, rows and rows a frame: a full clip at 256 x 256, or a frame of the
      * canvas, whichever is more. */
     int64_t tf[6], sd[6] = { 1, 1, 1, 1, 1, 1 }, R[6], PF[6];
@@ -2359,9 +2374,8 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ve_fold_mul = join_list(fm);
     m.ve_fold_add = join_list(fa);
     m.b_epix32 = decl_b(b, nm.f("venc.pix32"), RAD_F32, { Rmax, 3 });
-    /* conv_in and the k=1 projections run on the host. Their activation operands must be
-     * pinned host buffers too: joining a device queue does not make its VRAM CPU-readable.
-     * Device convolutions can read/write these boundary buffers over the link in place. */
+    /* Boundary buffers remain pinned and GPU-addressable, so the reference CPU rows and
+     * device convolutions can use the same graph without treating VRAM as CPU-readable. */
     m.b_epix = decl_b(b, nm.f("venc.pix"), RAD_BF16, { Rmax, 3 },
                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_egn = decl_b(b, nm.f("venc.gn"), RAD_F32, { G * (2 + 3 * 1024) });
@@ -2382,15 +2396,11 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_eqt = decl_b(b, nm.f("venc.qt"), RAD_BF16, { m.enc_tiles * (int64_t)kTile * kTile, 48 },
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-    m.ve_qw = wh(nm.f("venc.q.weight"), nm.ckpt("vae.quant_conv.weight"), { 48, 48, 1, 1, 1 });
-    m.ve_qb = wh(nm.f("venc.q.bias"), nm.ckpt("vae.quant_conv.bias"), { 48 });
+    m.ve_qw = wt(nm.f("venc.q.weight"), nm.ckpt("vae.quant_conv.weight"), { 48, 48, 1, 1, 1 });
+    m.ve_qb = wt(nm.f("venc.q.bias"), nm.ckpt("vae.quant_conv.bias"), { 48 });
     /* The whole-canvas pass writes b_eq2; the tiled pass writes a tile's slice of b_eqt, which
      * op_vt_join blends into b_eq2. */
-    m.op_ve_q = rw(b, RAD_OP(b, "conv3d_ndhwc",
-                             RAD_PARAMS(RAD_RANGE("M", 1, R[5]), RAD_INT("cin", 48),
-                                        RAD_INT("cout", 48), RAD_INT("k", 1), RAD_INT("kt", 1),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(m.ve_qw, m.ve_qb)),
+    m.op_ve_q = rw(b, venc_pointwise(b, R[5], 48, 48, m.ve_qw, m.ve_qb),
                    { m.b_eq48 }, { m.b_eq2, m.b_eqt });
     if (!m.op_ve_q) return RAD_E_INVAL;
     m.op_ve_pix = rw(b, RAD_OP(b, "chan_affine",
@@ -2408,8 +2418,8 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                        { m.b_epix32 }, { m.b_epix });
     /* Mapped by the presence check above. */
     m.ve_cinw = decl_w(b, nm.f("venc.cin.weight"), RAD_F32, { (int64_t)dims[0], 3, 3, 3, 3 },
-                       acc, RAD_SHARD_NONE, grp_layer(kGrpVencH));
-    m.ve_cinb = wh(nm.f("venc.cin.bias"), nm.ckpt("vae.encoder.conv_in.bias"), { (int64_t)dims[0] });
+                       acc, RAD_SHARD_NONE, grp_layer(gv));
+    m.ve_cinb = wt(nm.f("venc.cin.bias"), nm.ckpt("vae.encoder.conv_in.bias"), { (int64_t)dims[0] });
     if (!m.op_ve_pix || !m.op_ve_pcast) return RAD_E_INVAL;
     m.v_lv.reserve(6);
     for (int L = 0; L < 6; ++L) {
@@ -2418,7 +2428,11 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         const int64_t cout = (int64_t)dims[L], cin = L == 0 ? cout : (int64_t)dims[L - 1];
         const bool sc = L > 0 && cout != cin;
         E.cin = cin, E.cout = cout, E.rows = R[L], E.pf = PF[L], E.frames = tf[L];
-        E.a = decl_b(b, nm.f("venc.l%d.a", L), RAD_BF16, { R[L], cout },
+        const bool downsampled = L > 0 && (sds[L - 1] == 2 || tds[L - 1] == 2);
+        /* Without a downsample or channel shortcut, this level continues the previous
+         * residual stream directly; a fresh buffer would have no producer. */
+        E.a = L > 0 && !sc && !downsampled ? m.v_lv[(size_t)L - 1].a :
+              decl_b(b, nm.f("venc.l%d.a", L), RAD_BF16, { R[L], cout },
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         E.b = decl_b(b, nm.f("venc.l%d.b", L), RAD_BF16, { R[L], cout });
         E.c = decl_b(b, nm.f("venc.l%d.c", L), RAD_BF16, { R[L], cout });
@@ -2426,20 +2440,15 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
          * downsampler before it writes, or which is the level before's stream where there is
          * none. */
         if (sc) {
-            const bool dn_in = (int64_t)sds[L - 1] == 2 || (int64_t)tds[L - 1] == 2;
-            E.in = dn_in ? decl_b(b, nm.f("venc.l%d.in", L), RAD_BF16, { R[L], cin },
+            E.in = downsampled ? decl_b(b, nm.f("venc.l%d.in", L), RAD_BF16, { R[L], cin },
                                  RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST)
                          : m.v_lv[(size_t)L - 1].a;
             const char* sc_src = nm.ckpt("vae.encoder.down_blocks.%d.resnets.0.conv_shortcut", L);
-            E.scw = wh(nm.f("venc.l%d.sc.weight", L), nm.ckpt("%s.weight", sc_src),
+            E.scw = wt(nm.f("venc.l%d.sc.weight", L), nm.ckpt("%s.weight", sc_src),
                        { cout, cin, 1, 1, 1 });
-            E.scb = wh(nm.f("venc.l%d.sc.bias", L), nm.ckpt("%s.bias", sc_src), { cout });
+            E.scb = wt(nm.f("venc.l%d.sc.bias", L), nm.ckpt("%s.bias", sc_src), { cout });
             if (!E.scw || !E.scb) return RAD_E_INVAL;
-            E.op_sc = rw(b, RAD_OP(b, "conv3d_ndhwc",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, R[L]), RAD_INT("cin", cin),
-                                              RAD_INT("cout", cout), RAD_INT("k", 1),
-                                              RAD_INT("kt", 1), RAD_STR("dtype", "bf16")),
-                                   RAD_WEIGHTS(E.scw, E.scb)),
+            E.op_sc = rw(b, venc_pointwise(b, R[L], cin, cout, E.scw, E.scb),
                          { E.in }, { E.a });
             if (!E.op_sc) return RAD_E_INVAL;
         }
@@ -2584,7 +2593,7 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* Read once a media, as the video encoder's. */
     const int acc = RAD_ACCESS_PER_REQUEST;
     const int ga = kGrpAenc;
-    /* The snake alphas: `snake` in f32 is a host kernel (kGrpVencH). */
+    /* The snake alphas are read by a host kernel. */
     const int gh = kGrpAencH;
     static const int64_t kStr[5] = { 2, 4, 4, 5, 5 };
     for (int i = 0; i < 5; ++i)
@@ -3774,14 +3783,71 @@ static void step_upscale(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC));
 }
 
+/* Encode one causal volume, with GPU-readable pinned geometry and host-side issue sizes. */
+static void step_venc_volume(RadCtx* c, const Model& m, const int32_t* geom, int64_t frames,
+                             int64_t height, int64_t width, RadOperand pixels, RadOperand moments) {
+    const RadOperand stats = RAD_B(m.b_egn);
+    const int64_t half_t = (frames + 1) / 2, quarter_t = (half_t + 1) / 2;
+    const int64_t times[] = { frames, frames, half_t, quarter_t, quarter_t, quarter_t };
+    RadOperand level_geom[6];
+    int64_t rows[6];
+    for (int level = 0; level < 6; ++level) {
+        const int level_shape = std::min(level, 4);
+        const int scale = 1 << level_shape;
+        rows[level] = times[level] * (height / scale) * (width / scale);
+        level_geom[level] = praw(geom + 3 * level_shape, RAD_I32, 3);
+    }
+    const int64_t input_rows = rows[0];
+    RAD_ISSUE_N(c, m.op_ve_pix, input_rows, pixels, brows(m.b_epix32, input_rows));
+    RAD_ISSUE_N(c, m.op_ve_pcast, input_rows, brows(m.b_epix32, input_rows),
+                brows(m.b_epix, input_rows));
+    RAD_ISSUE_N(c, m.op_ve_cin, input_rows, brows(m.b_epix, input_rows), RAD_W(m.ve_cinw),
+                RAD_W(m.ve_cinb), level_geom[0], RAD_NONE, brows(m.v_lv[0].a, input_rows));
+    for (int level = 0; level < 6; ++level) {
+        const Model::VEncLevel& layer = m.v_lv[(size_t)level];
+        const int64_t n = rows[level];
+        const RadOperand gg = level_geom[level];
+        for (int blk = 0; blk < 2; ++blk) {
+            const Model::VEncBlock& block = layer.blk[blk];
+            const bool shortcut = blk == 0 && layer.op_sc;
+            const rad_buf input = shortcut ? layer.in : layer.a;
+            const rad_buf normalized = shortcut ? layer.in : layer.b;
+            /* The shortcut reads the raw input before norm1 overwrites it. */
+            if (shortcut)
+                RAD_ISSUE_N(c, layer.op_sc, n, brows(layer.in, n), RAD_W(layer.scw),
+                            RAD_W(layer.scb), gg, RAD_NONE, brows(layer.a, n));
+            RAD_ISSUE_N(c, block.op_n1, n, brows(input, n), RAD_W(block.n1w), RAD_W(block.n1b),
+                        RAD_NONE, stats, brows(normalized, n));
+            RAD_ISSUE_N(c, block.op_c1, n, brows(normalized, n), RAD_W(block.c1w), RAD_W(block.c1b),
+                        gg, RAD_NONE, brows(layer.c, n));
+            RAD_ISSUE_N(c, block.op_n2, n, brows(layer.c, n), RAD_W(block.n2w), RAD_W(block.n2b),
+                        RAD_NONE, stats, brows(layer.b, n));
+            RAD_ISSUE_N(c, block.op_c2, n, brows(layer.b, n), RAD_W(block.c2w), RAD_W(block.c2b),
+                        gg, brows(layer.a, n), brows(layer.a, n));
+        }
+        if (level < 4) {
+            const Model::VEncLevel& next = m.v_lv[(size_t)level + 1];
+            const rad_buf output = next.op_sc ? next.in : next.a;
+            RAD_ISSUE_N(c, layer.op_dn, rows[level + 1], brows(layer.a, n), RAD_W(layer.dnw),
+                        RAD_W(layer.dnb), gg, RAD_NONE, brows(output, rows[level + 1]));
+        }
+    }
+    const int64_t n = rows[5];
+    RAD_ISSUE_N(c, m.op_ve_nout, n, brows(m.v_lv[5].a, n), RAD_W(m.ve_now), RAD_W(m.ve_nob),
+                RAD_NONE, stats, brows(m.v_lv[5].b, n));
+    RAD_ISSUE_N(c, m.op_ve_cout, n, brows(m.v_lv[5].b, n), RAD_W(m.ve_coutw), RAD_W(m.ve_coutb),
+                level_geom[5], RAD_NONE, brows(m.b_eq48, n));
+    RAD_ISSUE_N(c, m.op_ve_q, n, brows(m.b_eq48, n), RAD_W(m.ve_qw), RAD_W(m.ve_qb),
+                level_geom[5], RAD_NONE, moments);
+}
+
 /* A picture larger than a tile, encoded as ComfyUI's vae.py tiled_encode does: overlapping tiles,
  * each through the trunk alone (GroupNorm sees only its tile), and each tile's moments blended
  * with its unblended top and left neighbours into the canvas (vtile_join). A tile's geometries are
  * its row of b_tplan, which vtile_plan writes as vae.py splits. Returns the slot row past the
  * media's latents. */
 static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model& m,
-                               const int32_t* gd, int64_t H, int64_t W, int64_t ppc,
-                               const RadOperand st, int64_t row0) {
+                               const int32_t* gd, int64_t H, int64_t W, int64_t ppc, int64_t row0) {
     const int64_t lat_h = H / kVaeRatio, lat_w = W / kVaeRatio;
     const std::vector<int64_t> ty = tile_starts(lat_h), tx = tile_starts(lat_w);
     const int64_t nh = (int64_t)ty.size(), nw = (int64_t)tx.size(), nt = nh * nw;
@@ -3812,54 +3878,9 @@ static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model
         const Tile& T = tl[t];
         const int64_t th = T.ny * kVaeRatio, tw = T.nx * kVaeRatio;   /* the tile, in pixels */
         const int64_t Rpix = th * tw, R5 = T.ny * T.nx;
-        int64_t R[6];
-        for (int L = 0; L < 6; ++L) {
-            const int64_t d = 1 << std::min(L, 4);   /* the level's spatial divisor */
-            R[L] = (th / d) * (tw / d);
-        }
-        /* The tile's plan row: its six {1, side, side} geometry entries, one frame deep. */
-        const int32_t* tr = tp + 22 * (int64_t)t;
-        const RadOperand gg[6] = { praw(tr + 4, RAD_I32, 3), praw(tr + 7, RAD_I32, 3),
-                                   praw(tr + 10, RAD_I32, 3), praw(tr + 13, RAD_I32, 3),
-                                   praw(tr + 16, RAD_I32, 3), praw(tr + 19, RAD_I32, 3) };
-        RAD_ISSUE_N(c, m.op_ve_pix, Rpix, brow_slice(m.b_vtile, T.prow, Rpix, 3),
-                    brows(m.b_epix32, Rpix));
-        RAD_ISSUE_N(c, m.op_ve_pcast, Rpix, brows(m.b_epix32, Rpix), brows(m.b_epix, Rpix));
-        RAD_ISSUE_N(c, m.op_ve_cin, Rpix, brows(m.b_epix, Rpix), RAD_W(m.ve_cinw),
-                    RAD_W(m.ve_cinb), gg[0], RAD_NONE, brows(m.v_lv[0].a, Rpix));
-        for (int L = 0; L < 6; ++L) {
-            const Model::VEncLevel& E = m.v_lv[(size_t)L];
-            const bool sc = E.op_sc;
-            for (int blk = 0; blk < 2; ++blk) {
-                const Model::VEncBlock& B = E.blk[blk];
-                const bool f0 = blk == 0 && sc;
-                const rad_buf xa = f0 ? E.in : E.a, nb = f0 ? E.in : E.b;
-                /* The shortcut convolves the raw input, before norm1 (as in the plain loop). */
-                if (f0)
-                    RAD_ISSUE_N(c, E.op_sc, R[L], brows(E.in, R[L]), RAD_W(E.scw), RAD_W(E.scb),
-                                gg[L], RAD_NONE, brows(E.a, R[L]));
-                RAD_ISSUE_N(c, B.op_n1, R[L], brows(xa, R[L]), RAD_W(B.n1w), RAD_W(B.n1b),
-                            RAD_NONE, st, brows(nb, R[L]));
-                RAD_ISSUE_N(c, B.op_c1, R[L], brows(nb, R[L]), RAD_W(B.c1w), RAD_W(B.c1b),
-                            gg[L], RAD_NONE, brows(E.c, R[L]));
-                RAD_ISSUE_N(c, B.op_n2, R[L], brows(E.c, R[L]), RAD_W(B.n2w), RAD_W(B.n2b),
-                            RAD_NONE, st, brows(E.b, R[L]));
-                RAD_ISSUE_N(c, B.op_c2, R[L], brows(E.b, R[L]), RAD_W(B.c2w), RAD_W(B.c2b),
-                            gg[L], brows(E.a, R[L]), brows(E.a, R[L]));
-            }
-            if (L < 4) {
-                const Model::VEncLevel& X = m.v_lv[(size_t)L + 1];
-                const rad_buf y = X.op_sc ? X.in : X.a;
-                RAD_ISSUE_N(c, E.op_dn, R[L + 1], brows(E.a, R[L]), RAD_W(E.dnw), RAD_W(E.dnb),
-                            gg[L], RAD_NONE, brows(y, R[L + 1]));
-            }
-        }
-        RAD_ISSUE_N(c, m.op_ve_nout, R5, brows(m.v_lv[5].a, R5), RAD_W(m.ve_now), RAD_W(m.ve_nob),
-                    RAD_NONE, st, brows(m.v_lv[5].b, R5));
-        RAD_ISSUE_N(c, m.op_ve_cout, R5, brows(m.v_lv[5].b, R5), RAD_W(m.ve_coutw),
-                    RAD_W(m.ve_coutb), gg[5], RAD_NONE, brows(m.b_eq48, R5));
-        RAD_ISSUE_N(c, m.op_ve_q, R5, brows(m.b_eq48, R5), RAD_W(m.ve_qw), RAD_W(m.ve_qb), gg[5],
-                    RAD_NONE, brow_slice(m.b_eqt, T.mrow, R5, 48));
+        /* Skip the origin and extents in the tile plan to reach the volume geometries. */
+        step_venc_volume(c, m, tp + 22 * (int64_t)t + 4, 1, th, tw,
+                         brow_slice(m.b_vtile, T.prow, Rpix, 3), brow_slice(m.b_eqt, T.mrow, R5, 48));
     }
     /* The blend over the canvas (gd's level-4/5 entry, in latents), then the plain path's fold:
      * the canvas has a one-clip encode's b_eq2 layout. */
@@ -3901,65 +3922,19 @@ static void step_venc(RadCtx* c, const RadBatch* batch, const Model& m) {
         rad_step_fail(c, "minimaxh3: a Vencode pass whose latents overflow the lane's slot");
         return;
     }
-    const RadOperand st = RAD_B(m.b_egn);
-    /* Each level's volume in the geometry; the last two levels have no downsampler between
-     * them. */
-    static const int kVOrg[6] = { 0, 3, 6, 9, 12, 12 };
     int64_t frow = row0;
     /* A one-frame media larger than a tile goes through the tiled path, as vae.py tiles its image
      * encodes; a clip never does, since venc_geom bounds its sides to kEncMaxSide. */
     const bool tiled = V->enc_frames == 1 && (H / kVaeRatio > kTile || W / kVaeRatio > kTile);
     if (tiled)
-        frow = step_venc_tiled(c, V, m, gd, H, W, ppc, st, row0);
+        frow = step_venc_tiled(c, V, m, gd, H, W, ppc, row0);
     else
     for (int64_t cc = 0; cc < n_clips; ++cc) {
         const bool last = cc == n_clips - 1;
         const int64_t R0 = (int64_t)g[0] * H * W;
-        const RadOperand gg[6] = { praw(gd + kVOrg[0], RAD_I32, 3), praw(gd + kVOrg[1], RAD_I32, 3),
-                                   praw(gd + kVOrg[2], RAD_I32, 3), praw(gd + kVOrg[3], RAD_I32, 3),
-                                   praw(gd + kVOrg[4], RAD_I32, 3), praw(gd + kVOrg[5], RAD_I32, 3) };
-        RAD_ISSUE_N(c, m.op_ve_pix, R0, praw2(V->enc_pixels + cc * R0 * 3, RAD_F32, R0, 3),
-                    brows(m.b_epix32, R0));
-        RAD_ISSUE_N(c, m.op_ve_pcast, R0, brows(m.b_epix32, R0), brows(m.b_epix, R0));
-        RAD_ISSUE_N(c, m.op_ve_cin, R0, brows(m.b_epix, R0), RAD_W(m.ve_cinw), RAD_W(m.ve_cinb),
-                    gg[0], RAD_NONE, brows(m.v_lv[0].a, R0));
-        for (int L = 0; L < 6; ++L) {
-            const Model::VEncLevel& E = m.v_lv[(size_t)L];
-            const int64_t R = (int64_t)g[kVOrg[L]] * g[kVOrg[L] + 1] * g[kVOrg[L] + 2];
-            const bool sc = E.op_sc;
-            for (int blk = 0; blk < 2; ++blk) {
-                const Model::VEncBlock& B = E.blk[blk];
-                const bool f0 = blk == 0 && sc;
-                const rad_buf xa = f0 ? E.in : E.a, nb = f0 ? E.in : E.b;
-                /* The shortcut convolves the raw input, so it runs before norm1 normalises `in` in
-                 * place. */
-                if (f0)
-                    RAD_ISSUE_N(c, E.op_sc, R, brows(E.in, R), RAD_W(E.scw), RAD_W(E.scb), gg[L],
-                                RAD_NONE, brows(E.a, R));
-                RAD_ISSUE_N(c, B.op_n1, R, brows(xa, R), RAD_W(B.n1w), RAD_W(B.n1b), RAD_NONE, st,
-                            brows(nb, R));
-                RAD_ISSUE_N(c, B.op_c1, R, brows(nb, R), RAD_W(B.c1w), RAD_W(B.c1b), gg[L],
-                            RAD_NONE, brows(E.c, R));
-                RAD_ISSUE_N(c, B.op_n2, R, brows(E.c, R), RAD_W(B.n2w), RAD_W(B.n2b), RAD_NONE, st,
-                            brows(E.b, R));
-                RAD_ISSUE_N(c, B.op_c2, R, brows(E.b, R), RAD_W(B.c2w), RAD_W(B.c2b), gg[L],
-                            brows(E.a, R), brows(E.a, R));
-            }
-            if (L < 4) {
-                const Model::VEncLevel& X = m.v_lv[(size_t)L + 1];
-                const int64_t RX = (int64_t)g[3 * (L + 1)] * g[3 * (L + 1) + 1] * g[3 * (L + 1) + 2];
-                const rad_buf y = X.op_sc ? X.in : X.a;
-                RAD_ISSUE_N(c, E.op_dn, RX, brows(E.a, R), RAD_W(E.dnw), RAD_W(E.dnb), gg[L],
-                            RAD_NONE, brows(y, RX));
-            }
-        }
         const int64_t R5 = (int64_t)g[12] * g[13] * g[14];
-        RAD_ISSUE_N(c, m.op_ve_nout, R5, brows(m.v_lv[5].a, R5), RAD_W(m.ve_now), RAD_W(m.ve_nob),
-                    RAD_NONE, st, brows(m.v_lv[5].b, R5));
-        RAD_ISSUE_N(c, m.op_ve_cout, R5, brows(m.v_lv[5].b, R5), RAD_W(m.ve_coutw),
-                    RAD_W(m.ve_coutb), gg[5], RAD_NONE, brows(m.b_eq48, R5));
-        RAD_ISSUE_N(c, m.op_ve_q, R5, brows(m.b_eq48, R5), RAD_W(m.ve_qw), RAD_W(m.ve_qb), gg[5],
-                    RAD_NONE, brows(m.b_eq2, R5));
+        step_venc_volume(c, m, gd, g[0], H, W,
+                         praw2(V->enc_pixels + cc * R0 * 3, RAD_F32, R0, 3), brows(m.b_eq2, R5));
         const int64_t flat = last ? short_last : full;
         RAD_ISSUE_N(c, m.op_ve_fold, flat * ppc,
                     bcol(m.b_eq2, 0, kC, flat * (H / kVaeRatio) * (W / kVaeRatio)),

@@ -6407,6 +6407,12 @@ static const RadConstraint cAttnDenseH1024[] = {
     C_EQ("head_dim", 1024), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
 
+static const RadConstraint cConv3dRgb[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 3), C_EQ("kt", 3),
+                                           C_EQ("cin", 3), C_EQ("causal", 1), C_EQ("reflect", 1) };
+
+static const RadConstraint cConv3dPointwise[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 1), C_EQ("kt", 1),
+    C_GE("cin", 1), C_LE("cin", 16384), C_EQ("causal", 0), C_EQ("reflect", 0) };
+
 static const RadKernelInfo kKernels[] = {
 { "flow_unipc_step_f32", "flow_unipc_step", "elem",
   "flow-prediction UniPC BH2 corrector and predictor", "any M, row pitches honoured",
@@ -6496,6 +6502,18 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cAttnDenseH1024), NOTUNE,
   nullptr, nullptr, r4d_rad_attn_dense_wide },
+{ "conv3d_ndhwc_rgb", "conv3d_ndhwc", "conv",
+  "3 x 3 x 3 RGB convolution with causal temporal padding and spatial reflection",
+  "one thread per output value, device geometry and unit strides",
+  "bf16 voxels with plain f32 weights and bias",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cConv3dRgb), NOTUNE,
+  nullptr, nullptr, r4d_rad_conv3d_plain, nullptr },
+{ "conv3d_ndhwc_pointwise", "conv3d_ndhwc", "conv",
+  "1 x 1 x 1 convolution over device geometry",
+  "one thread per output value, unit strides",
+  "bf16 voxels with plain f32 weights and bias",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cConv3dPointwise), NOTUNE,
+  nullptr, nullptr, r4d_rad_conv3d_plain, nullptr },
 
 { "gemm_bf16_pixtral_patch", "gemm_nt", "gemm", "RGB 14x14 patch projection with ordered f32 dots",
   "K=588, M<=INT_MAX, N<=INT_MAX, pitched bf16 rows", "bf16",
