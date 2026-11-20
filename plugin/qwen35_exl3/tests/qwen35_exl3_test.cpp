@@ -13,9 +13,12 @@
 /* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
  * V3_WEIGHTS' exact names as exl3i, a/b as plain bf16 [48, 5120] (a container of plain a / b, as every container
- * before the ssm_ab form) and everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless
- * listed. r16: the rows are stored in R16 order (exl3i_encoding_make_r16; the head). */
-struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; };
+ * before the ssm_ab form), the routed build's plain bf16 shared expert (the stock block's dense arm over the same
+ * normed input: the shared gate [1, n_embd], the stacked gate_up [2 n_ff, n_embd], down [n_embd, n_ff]) and
+ * everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless listed. r16: the rows are stored
+ * in R16 order (exl3i_encoding_make_r16; the head). bad_cb: a transform the read refuses, to drive the codebook
+ * class of the routed refusals. */
+struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; int bad_cb = 0; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
@@ -23,15 +26,38 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
         if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
             if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
             if (rank) *rank = 2;
-            return V3_WEIGHTS[i].r16 ? exl3i_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
-                                                               V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out)
-                                     : exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
-                                                            V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out);
+            const int s = V3_WEIGHTS[i].r16 ? exl3i_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
+                                                                     V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out)
+                                           : exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
+                                                                  V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out);
+            if (s == RAD_OK && V3_WEIGHTS[i].bad_cb)
+                rad_enc_copy_str(out->transform, "fake/h128/k2.625");
+            return s;
         }
     if (source && std::strstr(source, ".ssm_ab.")) return RAD_E_NOTFOUND;
     if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
         *out = rad_enc_plain(RAD_BF16);
         if (shape) { shape[0] = 48; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    /* the routed build's shared expert: plain bf16, the stock block's own arm (a small weight
+     * stays dense, and the exl3i routed experts read the same normed input) */
+    if (source && std::strstr(source, ".ffn_gate_up_shexp.")) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 1024; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && std::strstr(source, ".ffn_down_shexp.")) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 5120; shape[1] = 512; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && std::strstr(source, ".ffn_gate_shexp.")) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 1; shape[1] = 5120; }
         if (rank) *rank = 2;
         return RAD_OK;
     }
@@ -41,12 +67,30 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include "../qwen35_exl3.cpp"
 #undef rad_weight_encoding
 
+/* The routed build of the same source, the engine's own two-CU shape (qwen35moe_exl3.cpp in the
+ * real build): the wrappers and the fake builder shared, the namespaces apart so both builds'
+ * statics sit in the one test mirror. The stock MoE block comes from the radiance install the
+ * plugin pins (arch/common/rad_block_moe_fp8.h). */
+#undef QWEN35_EXL3_MOE
+#undef QWEN35_EXL3_NS
+#define rad_weight_encoding test_weight_encoding
+#define QWEN35_EXL3_MOE 1
+#define QWEN35_EXL3_NS qwen35moe_exl3
+#include "../qwen35_exl3.cpp"
+#undef QWEN35_EXL3_NS
+#undef QWEN35_EXL3_MOE
+#undef rad_weight_encoding
+
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
+#include <sstream>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -1385,6 +1429,557 @@ void test_tp() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+
+/* ============================================================ the routed build */
+/* the shared expert's width and the layer count the container names: file-scope, so the meta
+ * struct's pointers outlive the helper */
+static const char* k_moe_kv_k[] = { "shared_expert_intermediate_size" };
+static const char* k_moe_kv_v[] = { "512" };
+RadModelMeta make_qwen35moe_meta(int64_t n_layers = 4) {
+    RadModelMeta m{};
+    m.arch_id       = "qwen35moe";
+    m.name          = "test-ornith-mini";
+    m.quant         = "exl3";
+    m.n_layers      = n_layers;
+    m.n_embd        = 5120;
+    m.n_ff          = 512;    /* moe_intermediate_size: one expert's width */
+    m.n_head        = 24;
+    m.n_head_kv     = 4;
+    m.head_dim      = 256;
+    m.n_vocab       = 512;
+    m.n_expert       = 4;    /* the 256 of Ornith shrunk; even, a class a parity table */
+    m.n_expert_used  = 2;
+    m.rms_eps       = 1e-6f;
+    m.rope_theta    = 1e7f;
+    m.rope_scale    = 1.0f;
+    m.n_kv = 1; m.kv_key = k_moe_kv_k; m.kv_val = k_moe_kv_v;
+    return m;
+}
+
+/* the fixture's container: the routed experts exl3i records on mad (gate_up stacked gate rows
+ * first, down plain, one rate a projection across the experts -- a table of experts takes one
+ * encoding), the shared expert and the trunk named plainly, the layer probes' concat names, and
+ * the checkpoint-side probe of moe_expert_sources, so the fixture resolves the per-expert form
+ * as the exl3quant rule writes it. The shared expert's names are answered by the wrapper as
+ * plain bf16 (the stock block's own arm). The names sit in a deque: the table holds their
+ * c_str, and a deque keeps them through later pushes (a vector re-allocation frees the
+ * old block and leaves the captured short names dangling). */
+static std::deque<std::string> V3_MOE_NAMES;
+static void reg_moe_exl3i(const RadModelMeta& m, int m_gu = 42, int m_dn = 26) {
+    V3_ALL.clear(); V3_ALL_NAMES.clear(); V3_MOE_NAMES.clear();
+    const int64_t ne = m.n_embd, nf = m.n_ff;
+    const int64_t qd = m.n_head * m.head_dim, kvd = m.n_head_kv * m.head_dim;
+    const int64_t kh = 16 * 128, vh = 48 * 128;
+    auto add1 = [&](const char* fmt, int64_t a, int64_t rows, int64_t cols, int stacked,
+                    int rate) {
+        char nm[192];
+        std::snprintf(nm, sizeof nm, fmt, (int)a);
+        V3_MOE_NAMES.push_back(nm);
+        V3_ALL.push_back({ V3_MOE_NAMES.back().c_str(), rate, EXL3I_CB_MAD, stacked, rows, cols });
+    };
+    auto add2 = [&](const char* fmt, int64_t a, int64_t e, int64_t rows, int64_t cols, int stacked,
+                    int rate) {
+        char nm[192];
+        std::snprintf(nm, sizeof nm, fmt, (int)a, (long long)e);
+        V3_MOE_NAMES.push_back(nm);
+        V3_ALL.push_back({ V3_MOE_NAMES.back().c_str(), rate, EXL3I_CB_MAD, stacked, rows, cols });
+    };
+    for (int64_t l = 0; l < m.n_layers; ++l) {
+        if (rad::arch::is_full_attention((int)l, 4)) {
+            add1("blk.%d.attn_qg.weight", l, 2 * qd, ne, 0, 64);
+            add1("blk.%d.attn_k.weight",  l, kvd, ne, 0, 64);
+            add1("blk.%d.attn_v.weight",  l, kvd, ne, 0, 64);
+            add1("blk.%d.attn_output.weight", l, ne, qd, 0, 64);
+        } else {
+            add1("blk.%d.ssm_qkv.weight", l, 2 * kh + vh, ne, 0, 64);
+            add1("blk.%d.ssm_z.weight",   l, vh, ne, 0, 64);
+            add1("blk.%d.ssm_out.weight", l, ne, vh, 0, 64);
+        }
+        for (int64_t e = 0; e < m.n_expert; ++e) {
+            add2("blk.%d.ffn_gate_up_exps.%lld.weight", l, e, 2 * nf, ne, 1, m_gu);
+            add2("blk.%d.ffn_down_exps.%lld.weight", l, e, ne, nf, 0, m_dn);
+        }
+        char nm[192];
+        std::snprintf(nm, sizeof nm, "probe.layer.model.language_model.layers.%d.mlp.experts.0", (int)l);
+        V3_MOE_NAMES.push_back(nm);
+        V3_ALL.push_back({ V3_MOE_NAMES.back().c_str(), m_gu, EXL3I_CB_MAD, 1, 2 * nf, ne });
+    }
+    V3_MOE_NAMES.push_back("probe.format.model.language_model.layers.0.mlp.experts.0");
+    V3_ALL.push_back({ V3_MOE_NAMES.back().c_str(), m_gu, EXL3I_CB_MAD, 1, 2 * nf, ne });
+    V3_MOE_NAMES.push_back("output.weight");
+    V3_ALL.push_back({ V3_MOE_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 0, m.n_vocab, ne });
+    V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+}
+
+/* Capture stderr around a refused declare, so the refusal's status and the name it points at are
+ * both asserted (the issue's ask: one test a refused input class, status and field name).
+ * The capture never hides a sanitizer report. The ctor names the capture file on fd 2 before
+ * the redirect: if the test dies inside the window, the trail points to the report. text()
+ * copies a capture with a sanitizer marker back to the real fd 2, so ctest still sees a report
+ * that the window swallowed. The dtor does the same for a window nobody read. */
+struct CapErr {
+    int         saved_fd = -1, cap_fd = -1;
+    std::string path;
+    explicit CapErr() {
+        char nm[] = "/tmp/qwen35_exl3_test_err.XXXXXX";
+        cap_fd = mkstemp(nm);
+        path = nm;
+        dprintf(2, "qwen35_exl3_test: fd 2 capture -> %s\n", path.c_str());
+        saved_fd = dup(2);
+        dup2(cap_fd, 2);
+    }
+    ~CapErr() {
+        dup2(saved_fd, 2);
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::remove(path.c_str());   /* the usual path: text() already read and removed it */
+        pass_sanitizer_text_through(ss.str());
+        close(saved_fd);
+        close(cap_fd);
+    }
+    std::string text() const {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        pass_sanitizer_text_through(ss.str());
+        std::remove(path.c_str());
+        return ss.str();
+    }
+private:
+    /* a report the window swallowed reaches ctest again: the caller reads the capture for its
+     * refusal asserts; from the first sanitizer-marked line to the end of the window, copy it
+     * back to the real fd 2 (the refusal lines before the marker stay captured, as before). */
+    void pass_sanitizer_text_through(const std::string& t) const {
+        std::string mark;
+        for (const std::string& l : {"ERROR: AddressSanitizer", "ERROR: LeakSanitizer",
+                                    "ERROR: ThreadSanitizer", "runtime error:"})
+            if (t.find(l) != std::string::npos && (mark.empty() || t.find(l) < t.find(mark)))
+                mark = l;
+        if (mark.empty()) return;
+        dprintf(saved_fd, "%s", t.substr(t.find(mark)).c_str());
+    }
+};
+
+/* the mini-Ornith container accepted at the stock block: the plugin's norm leg, the routed
+ * planes, the two exl3i ops' params and their parity tables (class 0's even experts then class
+ * 1's odd ones, gate_up's fifth run DOWN's suh), f16 h between them, the shared expert as plain
+ * bf16 dense linears, and the residual add */
+void test_qwen35moe_declare() {
+    printf("[TEST] Checking the routed declare over the mini-Ornith container (qwen35moe, exl3)...\n");
+    RadModelMeta m = make_qwen35moe_meta();
+    RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+    reg_moe_exl3i(m);      /* the rates: gate_up m 42 (2.625), down m 26 (1.625) */
+    RadBuilder b{};
+    std::string err;
+    int res = 0;
+    {
+        CapErr cap;
+        res = qwen35moe_exl3::declare(&b, &m, &ctx);
+        err = cap.text();
+    }
+    assert(res == RAD_OK);
+    assert(err.empty());
+
+    const int NL = (int)m.n_layers, NE = (int)m.n_expert;
+    int n_gu = 0, n_dn = 0, n_router = 0, n_topk = 0, n_scatter = 0, n_gather = 0, n_norm = 0,
+        n_sgate = 0, n_add = 0;
+    const RecOp* gu = nullptr;
+    const RecOp* dn = nullptr;
+    for (const auto& op : b.ops) {
+        if (op.op == "moe_exl3_gate_up") { if (!gu) gu = &op; ++n_gu; }
+        if (op.op == "moe_exl3_down")    { if (!dn) dn = &op; ++n_dn; }
+        if (op.op == "gemm_nt") {
+            std::string nn;
+            for (const auto& q : op.p) if (q.key == "N") nn = std::to_string(q.ival);
+            if (nn == std::to_string(m.n_expert)) ++n_router;   /* the router's, one a layer */
+            if (nn == "1") ++n_sgate;                            /* the shared gate's */
+        }
+        if (op.op == "router_topk") ++n_topk;
+        if (op.op == "moe_scatter") ++n_scatter;
+        if (op.op == "moe_gather")  ++n_gather;
+        if (op.op == "rmsnorm")     ++n_norm;   /* the plugin's norm legs (the block takes ext_in) */
+        if (op.op == "add")         ++n_add;    /* the block's own residual add (add_out) */
+    }
+    assert(n_gu == NL && n_dn == NL);           /* the two ops of format 14, one of each a layer */
+    assert(n_router == NL && n_topk == NL && n_scatter == NL && n_gather == NL);
+    int n_ffn_norm = 0;
+    for (const auto& op : b.ops) {
+        if (op.op == "rmsnorm" && !op.w.empty() &&
+            std::strstr(b.weights[op.w[0] - 1].name.c_str(), "ffn_norm.weight"))
+            ++n_ffn_norm;   /* the plugin's routed norm leg, one a layer */
+    }
+    assert(n_ffn_norm == NL);                   /* the attention / GDN trunk norms carry their own */
+    assert(n_norm >= NL);                       /* the stock block itself declares none (ext_in) */
+    assert(n_sgate >= NL);                     /* the shared gate, plain or later-fused */
+    /* the plain "add" count is the whole trunk's (attention / GDN / the block's add_out), not
+     * separable by name -- the step test asserts the block's own per pass instead */
+
+    /* the two ops' schemas, on layer 0's: the rates and codebook of the encodings the fixture
+     * registered (one a projection), h_rot 1 both (down's input domain), the counts */
+    auto iv = [](const RecOp& op, const char* key) -> int64_t {
+        for (const auto& q : op.p) if (q.key == key && q.kind == RAD_P_INT) return q.ival;
+        return (int64_t)-999;
+    };
+    auto sv = [](const RecOp& op, const char* key) {
+        for (const auto& q : op.p) if (q.key == key && q.kind == RAD_P_STR) return std::string(q.sval);
+        return std::string();
+    };
+    auto rng = [](const RecOp& op) {
+        int lo = -1, hi = -1;
+        for (const auto& q : op.p)
+            if (q.key == "M" && q.kind == RAD_P_RANGE) { lo = (int)q.ival; hi = (int)q.ihi; }
+        return std::pair<int, int>(lo, hi);
+    };
+    assert(iv(*gu, "N") == 2 * m.n_ff);
+    assert(iv(*gu, "K") == m.n_embd);
+    assert(iv(*gu, "n_expert") == m.n_expert);
+    assert(iv(*gu, "top_k") == m.n_expert_used);
+    assert(sv(*gu, "rate") == "2.625");
+    assert(sv(*gu, "codebook") == "mad");
+    assert(iv(*gu, "h_rot") == 1);
+    assert(rng(*gu).first == 1 && rng(*gu).second == 128);   /* the pass height */
+    assert(iv(*dn, "N") == m.n_embd);
+    assert(iv(*dn, "K") == m.n_ff);
+    assert(sv(*dn, "rate") == "1.625");
+    assert(sv(*dn, "codebook") == "mad");
+    assert(iv(*dn, "h_rot") == 1);
+
+    /* the tables in the ops' operand order (rad_block_moe_fp8.h's declare_exl3i): a class a
+     * plane, its half of the layer's experts a run -- class 0's even experts in planes
+     * [record, suh, suh.1, svh, DOWN's suh], then class 1's odd ones; down three planes a class
+     * -- the entries name the expert they view */
+    auto tab_name = [&](const RecOp& op, int i) { return b.weights[op.w[i] - 1].name; };
+    const int half = NE / 2;
+    assert((int)gu->w.size() == 5 * NE);
+    auto at = [&](int q, int t, int j) { return tab_name(*gu, (q * 5 + t) * half + j); };
+    assert(at(0, 0, 0) == "blk.0.ffn_gate_up_exps.0.weight.record");
+    assert(at(0, 0, half - 1) == "blk.0.ffn_gate_up_exps.2.weight.record");
+    assert(at(1, 0, 0) == "blk.0.ffn_gate_up_exps.1.weight.record");
+    assert(at(1, 0, half - 1) == "blk.0.ffn_gate_up_exps.3.weight.record");
+    assert(at(0, 1, 0) == "blk.0.ffn_gate_up_exps.0.weight.suh");
+    assert(at(0, 2, 0) == "blk.0.ffn_gate_up_exps.0.weight.suh.1");
+    assert(at(0, 3, 0) == "blk.0.ffn_gate_up_exps.0.weight.svh");
+    assert(at(0, 4, 0) == "blk.0.ffn_down_exps.0.weight.suh");
+    assert(at(1, 4, 0) == "blk.0.ffn_down_exps.1.weight.suh");
+    assert((int)dn->w.size() == 3 * NE);
+    auto atd = [&](int q, int t, int j) { return tab_name(*dn, (q * 3 + t) * half + j); };
+    assert(atd(0, 0, 0) == "blk.0.ffn_down_exps.0.weight.record");
+    assert(atd(1, 0, 0) == "blk.0.ffn_down_exps.1.weight.record");
+    assert(atd(0, 1, 0) == "blk.0.ffn_down_exps.0.weight.suh");
+    assert(atd(0, 2, 0) == "blk.0.ffn_down_exps.0.weight.svh");
+    assert(atd(1, 2, 0) == "blk.0.ffn_down_exps.1.weight.svh");
+
+    /* the record views' shapes: [rows / 16, the rate's row words] on the whole expert */
+    const auto& r0 = b.weights[gu->w[0] - 1];
+    assert(r0.d.dtype == (uint32_t)RAD_U32);
+    assert(r0.d.shape[0] == 2 * m.n_ff / 16);
+    assert(r0.d.shape[1] == exl3i_row_words(m.n_embd, 42));
+    const auto& d0 = b.weights[dn->w[0] - 1];
+    assert(d0.d.dtype == (uint32_t)RAD_U32);
+    assert(d0.d.shape[0] == m.n_embd / 16);
+    assert(d0.d.shape[1] == exl3i_row_words(m.n_ff, 26));
+
+    /* the routed planes: the shared-by-layers buffers at the pass height, and the f16 h the
+     * block itself declares between the two ops (h_rot 1) */
+    const int64_t K = 128 * m.n_expert_used;   /* mc.rows (128) * top_k */
+    auto buf_shape = [&](const char* name) -> const RadBufDecl* {
+        for (const auto& x : b.bufs)
+            if (x.name == std::string(name)) return &x.d;
+        return nullptr;
+    };
+    {
+        const RadBufDecl* bl = buf_shape("moe_logits");
+        assert(bl && bl->shape[0] == 128 && bl->shape[1] == NE);
+        bl = buf_shape("moe_ids");    assert(bl && bl->shape[0] == 128 && bl->shape[1] == 2);
+        bl = buf_shape("moe_w");      assert(bl && bl->shape[0] == 128 && bl->shape[1] == 2);
+        bl = buf_shape("moe_sorted"); assert(bl && bl->shape[0] == K);
+        bl = buf_shape("moe_off");    assert(bl && bl->shape[0] == NE + 1);
+        bl = buf_shape("moe_cnt");    assert(bl && bl->shape[0] == NE);
+        bl = buf_shape("moe_down");    assert(bl && bl->shape[0] == K && bl->shape[1] == m.n_embd);
+        bl = buf_shape("shexp_gate_up"); assert(bl && bl->shape[0] == 128 && bl->shape[1] == 1024);
+        bl = buf_shape("shexp_ffn");     assert(bl && bl->shape[0] == 128 && bl->shape[1] == 512);
+        bl = buf_shape("shexp_out");    assert(bl && bl->shape[0] == 128 && bl->shape[1] == 5120);
+        bl = buf_shape("blk.0.moe_exl3_h");
+        assert(bl && bl->dtype == (uint32_t)RAD_F16 && bl->shape[0] == K &&
+               bl->shape[1] == m.n_ff);
+        (void)bl;
+    }
+    printf("  -> OK (the stock block over the mini container: two ops, parity tables, the planes, the shared arm)\n");
+}
+
+/* the routed step: every layer's issues in order -- the plugin's norm, the router, the topk +
+ * scatter, gate_up, the shared arm beside it, down, the folded gather (the shared gate applied
+ * at it), the add -- decode and a two-pass prefill alike */
+void test_qwen35moe_step() {
+    printf("[TEST] Checking the routed step (decode and a two-pass prefill)...\n");
+    const int64_t max_tok = 4096;
+    RadModelMeta m = make_qwen35moe_meta();
+    RadBuildCtx ctx = make_ctx(0, 1, max_tok, 262144);
+    reg_moe_exl3i(m);
+    RadBuilder b{};
+    assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+
+    for (int pass_case = 0; pass_case < 2; ++pass_case) {
+        const int64_t T = pass_case == 0 ? 16 : 3000;   /* decode; a prefill over two passes */
+        RadCtx c{};
+        c.rank = 0;
+        std::vector<int32_t> toks((size_t)T, 0);
+        int32_t out1[1] = {0};
+        static std::vector<int32_t> cu;
+        cu = {0, (int32_t)T, (int32_t)T};
+        RadBatch batch{};
+        batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu.data();
+        batch.phase = pass_case == 0 ? RAD_PHASE_DECODE : RAD_PHASE_PREFILL;
+        qwen35moe_exl3::step(&c, &batch);
+        assert(c.issues.size() > 0);
+
+        std::vector<std::string> names;
+        for (const auto& i : c.issues) {
+            const RecOp* o = b.op_of(i.op);
+            names.push_back(o ? o->op : std::string("?"));
+        }
+        /* the moe ops' count whole-step: the pair, the gather and the shared arm's act never
+         * fold; the routing takes whichever form resolved and fit the pass */
+        const int exp_pass = pass_case == 0 ? 1 : 2;
+        int gu = 0, dn = 0, gather = 0, norm = 0, addnorm = 0, routing = 0, silu = 0, sgate = 0,
+            add = 0, shared_gu = 0, shared_dn = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const RecOp* oo = b.op_of(c.issues[i].op);
+            if (names[i] == "rmsnorm" && oo && !oo->w.empty() &&
+                std::strstr(b.weights[oo->w[0] - 1].name.c_str(), "ffn_norm.weight"))
+                ++norm;   /* the routed layer's own leg, plain form; the attention / GDN norms are theirs */
+            if (names[i] == "add_rmsnorm" && oo && !oo->w.empty() &&
+                std::strstr(b.weights[oo->w[0] - 1].name.c_str(), "ffn_norm.weight"))
+                ++addnorm;   /* the routed leg's fold: the trunk's parked delta meets x here (#24) */
+            if (names[i] == "moe_exl3_gate_up") ++gu;
+            if (names[i] == "moe_exl3_down") ++dn;
+            if (names[i] == "moe_gather") ++gather;
+            if (names[i] == "silu_mul") ++silu;
+            if (names[i] == "add") ++add;
+            if (names[i] == "moe_scatter" || names[i] == "router_topk" ||
+                names[i] == "router_topk_scatter" || names[i] == "router_gemm_topk_scatter")
+                ++routing;
+            const RecOp* o = b.op_of(c.issues[i].op);
+            if (o && o->op == "gemm_nt") {
+                std::string nn, kn;
+                for (const auto& q : o->p) {
+                    if (q.key == "N") nn = std::to_string(q.ival);
+                    if (q.key == "K") kn = std::to_string(q.ival);
+                }
+                if (nn == "1") ++sgate;
+                if (nn == std::to_string(m.n_expert)) ++routing;   /* the router GEMM, unfused */
+                if (nn == "1024") ++shared_gu;   /* the shared expert's stacked gate_up */
+                if (kn == "512") ++shared_dn;    /* the shared expert's down, K its width */
+            }
+        }
+        const int L = (int)m.n_layers;
+        assert(addnorm == L);   /* the leg folds the trunk's parked delta: add_rmsnorm, one issue
+                                 * a layer over the step's rows (the plain leg dropped
+                                 * that delta instead, so the layers added nothing to x) */
+        assert(norm == 0);      /* the plain form at the leg: only a serve without add_rmsnorm */
+        assert(gu == exp_pass * L);
+        assert(dn == exp_pass * L);
+        assert(gather == exp_pass * L);
+        assert(silu == exp_pass * L);           /* the shared arm's gated product */
+        assert(routing >= exp_pass * L);        /* the router, the topk and the scatter, however folded */
+        /* the fused router (router_gemm_topk_scatter) folds the router GEMM, the topk, the
+         * scatter and the shared gate into one issue when the pass fits it (the decode does);
+         * its weight then carries the gate's, so only the plain form issues sgate's gemm */
+        int fused_router = 0;
+        for (size_t i = 0; i < names.size(); ++i)
+            if (names[i] == "router_gemm_topk_scatter" || names[i] == "router_topk_scatter")
+                ++fused_router;
+        assert(sgate + fused_router >= exp_pass * L);   /* the shared gate: plain or folded */
+        assert(shared_gu == exp_pass * L);
+        assert(shared_dn == exp_pass * L);
+        assert(add == exp_pass * L);            /* the block's add_out */
+        /* the order inside a pass: the norm before the router, gate_up before down, down before
+         * the gather, the shared arm's first stage after gate_up and before down (the stock's
+         * placement), the gather before the add */
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] != "moe_exl3_gate_up") continue;
+            size_t j = i + 1;
+            for (; j < names.size() && names[j] != "moe_exl3_down"; ++j)
+                assert(names[j] != "moe_gather" && names[j] != "add");
+            assert(j < names.size());
+            size_t k = j + 1;
+            for (; k < names.size() && names[k] != "moe_gather"; ++k) assert(names[k] != "add");
+            assert(k < names.size());
+            assert(names[k + 1] == "add");
+        }
+        printf("  -> OK (%s: %lld tokens, %d pass(es) a layer, the ops ordered)\n",
+               pass_case == 0 ? "decode" : "prefill", (long long)T, exp_pass);
+    }
+
+    /* the other side of the #24 fold: a serve that resolves no add_rmsnorm keeps m.defer_add
+     * off, so the trunks keep their tail adds and the routed leg norms plain -- one plain ffn
+     * rmsnorm a layer, no fold, and the tape's adds are the trunks' tails plus the block's own
+     * add_out a pass. */
+    {
+        const int L = (int)m.n_layers;
+        RadBuilder b2{};
+        b2.refuse = { "add_rmsnorm" };
+        reg_moe_exl3i(m);
+        assert(qwen35moe_exl3::declare(&b2, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        RadCtx c2{};
+        c2.rank = 0;
+        std::vector<int32_t> toks2(16, 0);
+        int32_t out2[1] = {0};
+        static std::vector<int32_t> cu2 = {0, 16, 16};
+        RadBatch batch2{};
+        batch2.n_tok = 16; batch2.n_seq = 1; batch2.n_out = 1;
+        batch2.token_ids = toks2.data(); batch2.out_ids = out2; batch2.cu_seqlens = cu2.data();
+        batch2.phase = RAD_PHASE_DECODE;
+        qwen35moe_exl3::step(&c2, &batch2);
+        int n_fold = 0, n_plain = 0, n_add2 = 0;
+        for (const auto& is : c2.issues) {
+            const RecOp* oo = b2.op_of(is.op);
+            if (!oo) continue;
+            const bool ffn = !oo->w.empty() &&
+                std::strstr(b2.weights[oo->w[0] - 1].name.c_str(), "ffn_norm.weight");
+            if (oo->op == "add_rmsnorm" && ffn) ++n_fold;
+            if (oo->op == "rmsnorm" && ffn) ++n_plain;
+            if (oo->op == "add") ++n_add2;
+        }
+        assert(n_fold == 0 && n_plain == L);   /* defers off: the plain chain, no fold */
+        assert(n_add2 == L + L);              /* the trunks' tail adds plus the block's add_out */
+        printf("  -> OK (add_rmsnorm refused: the trunk tails add, the leg norms plain)\n");
+    }
+}
+
+/* the routed refusals, one a class: the status and the field it names */
+void test_qwen35moe_refusals() {
+    printf("[TEST] Checking the routed refusals, one a class (status and the field's name)...\n");
+    auto refuse = [&](RadModelMeta m, RadBuildCtx ctx, std::function<void(RadBuilder&)> set_up,
+                      int expect, const char* need) {
+        reg_moe_exl3i(m);
+        RadBuilder b{};
+        set_up(b);
+        std::string err;
+        int res = 0;
+        {
+            CapErr cap;
+            res = qwen35moe_exl3::declare(&b, &m, &ctx);
+            err = cap.text();
+        }
+        if (res != expect || err.find(need) == std::string::npos)
+            fprintf(stderr, "REFUSE-MISMATCH: expect %d got %d; need [%s] got:\n%s\n",
+                    expect, res, need, err.c_str());
+        assert(res == expect);
+        assert(err.find(need) != std::string::npos);
+        return err;
+    };
+    auto noop = [](RadBuilder&) {};
+
+    /* the container's own classes: no experts, a world past 1, the top_k missing or out of
+     * range, the counts' parity, the widths not in 128s */
+    {
+        RadModelMeta m = make_qwen35moe_meta(); m.n_expert = 0; m.n_expert_used = 0;
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_UNSUPPORTED, "num_experts");
+    }
+    {
+        refuse(make_qwen35moe_meta(), make_ctx(0, 2, 128), noop, RAD_E_UNSUPPORTED,
+               "tensor parallelism");
+    }
+    {
+        static const char* vk[] = { "shared_expert_intermediate_size" };
+        static const char* vv[] = { "480" };
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_kv = 1; m.kv_key = vk; m.kv_val = vv;
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_INVAL, "shared_expert_intermediate_size");
+    }
+    {
+        RadModelMeta m = make_qwen35moe_meta(); m.n_expert_used = 0;   /* no num_experts_per_tok */
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_INVAL, "num_experts_per_tok");
+    }
+    {
+        RadModelMeta m = make_qwen35moe_meta(); m.n_expert_used = 9;   /* past num_experts */
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_INVAL, "num_experts_per_tok");
+    }
+    {
+        RadModelMeta m = make_qwen35moe_meta(); m.n_expert = 3; m.n_expert_used = 2;
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_INVAL, "even");
+    }
+    {
+        RadModelMeta m = make_qwen35moe_meta(); m.n_ff = 480;
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_INVAL, "moe_intermediate_size");
+    }
+    printf("  -> OK (the geometry: no experts, world 2, the shared width, missing and "
+           "out-of-range top_k, the odd count, the width not in 128s)\n");
+
+    /* the experts' own classes, each named: a plain bf16 checkpoint tensor in an expert's place
+     * (this build serves the exl3i form), a transform the format has no name of, the R16 row
+     * order, a rate off its layer's first expert, a stacked down */
+    printf("  .. plain-bf16-expert class\n");
+    {
+        RadModelMeta m = make_qwen35moe_meta();
+        const std::string e = refuse(m, make_ctx(0, 1, 128), [](RadBuilder& b) {
+            /* every expert of the layer out of the container, plain bf16 checkpoint tensors in
+             * their place (the fake's own table answers by substring): the probe reads the
+             * whole run of them, and all-bf16 is the model the build refuses by name */
+            for (int64_t e = 0; e < 4; ++e) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "blk.0.ffn_gate_up_exps.%lld.weight", (long long)e);
+                for (size_t i = 0; i < V3_ALL.size(); ++i)
+                    if (V3_ALL[i].name == std::string(nm)) {
+                        V3_ALL.erase(V3_ALL.begin() + (long)i);
+                        break;
+                    }
+                b.encs.push_back({ nm, rad_enc_plain(RAD_BF16) });
+            }
+            V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+        }, RAD_E_UNSUPPORTED, "plain bf16");
+        assert(e.find("exl3quant") != std::string::npos);
+    }
+    {
+        refuse(make_qwen35moe_meta(), make_ctx(0, 1, 128), [](RadBuilder&) {
+            for (auto& w : V3_ALL)
+                if (w.name == std::string("blk.0.ffn_gate_up_exps.0.weight")) w.bad_cb = 1;
+        }, RAD_E_DTYPE, "the EXL3-V3 expert ops do not read");
+    }
+    /* The R16 row order is a class the WRITER refuses, not this reader: the exl3quant rule
+     * declines rows=r16 for a routed expert at the source (exl3_quant.cpp's front_i, the MoE
+     * source arms), so an /r16-suffixed expert record cannot arrive through it. The stock's
+     * declare reads the transform by its own parser and does not name the suffix -- one for the
+     * upstream's own refusals, noted in the PR. */
+    {
+        refuse(make_qwen35moe_meta(), make_ctx(0, 1, 128), [](RadBuilder&) {
+            for (auto& w : V3_ALL)
+                if (w.name == std::string("blk.1.ffn_gate_up_exps.2.weight")) w.m = 30;
+        }, RAD_E_DTYPE, "takes one encoding");
+    }
+    {
+        refuse(make_qwen35moe_meta(), make_ctx(0, 1, 128), [](RadBuilder&) {
+            for (auto& w : V3_ALL)
+                if (w.name == std::string("blk.0.ffn_down_exps.0.weight")) w.stacked = 1;
+        }, RAD_E_DTYPE, "plain down");
+    }
+    /* a vision tower or a drafter on the routed build, by the container's own keys */
+    {
+        static const char* vk[] = { "vision_config.depth", "shared_expert_intermediate_size" };
+        static const char* vv[] = { "3", "512" };
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_kv = 2; m.kv_key = vk; m.kv_val = vv;
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_UNSUPPORTED, "vision");
+    }
+    {
+        /* the drafter half of the class above: the container's own draft key names a
+         * DFlash2 drafter and the routed build answers with its class (trunk only) */
+        static const char* dk[] = { "draft.architectures", "shared_expert_intermediate_size" };
+        static const char* dv[] = { "DFlash2DraftModel", "512" };
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_kv = 2; m.kv_key = dk; m.kv_val = dv;
+        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_UNSUPPORTED, "serves the trunk only");
+    }
+    printf("  -> OK (the expert classes: plain bf16, the codebook, the rate mismatch, the "
+           "stacked down -- and the vision and drafter refusals; the R16 rows the exl3quant rule declines "
+           "cannot arrive)\n");
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with QWEN35_EXL3_AQ_XB=0. test_aq's mad-consumer block turns it on. */
@@ -1398,6 +1993,9 @@ int main() {
     test_ab();
     test_tp();
     test_media_and_dflash2();
+    test_qwen35moe_declare();
+    test_qwen35moe_step();
+    test_qwen35moe_refusals();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

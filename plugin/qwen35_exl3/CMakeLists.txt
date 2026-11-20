@@ -35,6 +35,18 @@ rad_add_plugin(qwen35_exl3 architectures
     ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/common
 )
 
+# The routed build of the same source (qwen35moe_exl3.cpp): one .so an (arch_id, quant) key, the
+# engine's own two-CU shape (arch/qwen35moe_fp8's). The stock MoE block and the exl3i MoE ABI come
+# from the radiance install the plugin pins (arch/common/rad_block_moe_fp8.h, routed experts).
+rad_add_plugin(qwen35moe_exl3 architectures
+  SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/qwen35moe_exl3.cpp
+  INCLUDES
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/common
+)
+
 # Test executable for qwen35_exl3 architecture static declaration and synthetic tests
 enable_testing()
 add_executable(qwen35_exl3_test
@@ -49,3 +61,4 @@ target_include_directories(qwen35_exl3_test PRIVATE
 )
 target_link_libraries(qwen35_exl3_test PRIVATE stdc++)
 add_test(NAME qwen35_exl3_test COMMAND qwen35_exl3_test)
+set_tests_properties(qwen35_exl3_test PROPERTIES LABELS "host")
