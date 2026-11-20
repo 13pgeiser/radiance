@@ -483,7 +483,8 @@ inline std::string r4d_fault_line(const std::string& out) {
 
 // Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards outside
 // its mask (it ran nothing), 4 the device or the runtime failed under it (a sticky HIP error, or
-// RAD_E_DEVICE with a card the probe finds broken, whatever the row printed). Anything else, or a signal, is a crash. Only 1 is a row result that
+// RAD_E_DEVICE outside an expected refusal, or inside one when the probe does not find every
+// card healthy, whatever the row printed). Anything else, or a signal, is a crash. Only 1 is a row result that
 // may be run again; 3, 4 and crashes stop the run.
 enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3, R4D_CH_DEVICE = 4,
        R4D_CH_ORPHAN = 5 };
@@ -561,27 +562,102 @@ inline void r4d_device_fault_reset() {
 
 // RAD_E_DEVICE alone does not tell a refusal from a fault: libr4d returns it for any exception an
 // entry point catches (R4D_TRY in r4d_gemm_args.h), a caller error that a case provokes on purpose
-// included. So the guard asks the probe: it checks every card the child sees for a sticky error
-// and returns false, with what it found, when one is broken. A healthy probe leaves the status as
-// the row's own result. With no probe installed (a host test, a build without HIP), the status
-// is a fault, as before: fail closed. A real fault also leaves a sticky error that the case's own
-// checked HIP calls report.
-using R4DDeviceProbe = bool (*)(std::string* what);
+// included. A clean card afterwards does not prove a refusal either: an entry point may consume a
+// non-sticky HIP error (hipGetLastError) before it returns RAD_E_DEVICE. So RAD_E_DEVICE stays a
+// fault everywhere except inside an expected-refusal scope (R4DExpectRefusal), which a case opens
+// around one call it makes invalid on purpose and whose check accepts any non-OK status. There,
+// and only there, the device probe decides: HEALTHY makes the status the case's own result; FAULT
+// or UNKNOWN is a fault. No probe installed (a host test, a build without HIP) is a fault: fail
+// closed. Collectives never open the scope, so the probe never waits on a peer rank.
+enum R4DProbeResult { R4D_PROBE_HEALTHY = 0, R4D_PROBE_FAULT = 1, R4D_PROBE_UNKNOWN = 2 };
+using R4DDeviceProbe = int (*)(std::string* what);
 inline R4DDeviceProbe& r4d_device_probe() {
   static R4DDeviceProbe p = nullptr;
   return p;
 }
+inline int& r4d_refusal_depth() {
+  thread_local int d = 0;
+  return d;
+}
+struct R4DExpectRefusal {
+  R4DExpectRefusal() { ++r4d_refusal_depth(); }
+  ~R4DExpectRefusal() { --r4d_refusal_depth(); }
+  R4DExpectRefusal(const R4DExpectRefusal&) = delete;
+  R4DExpectRefusal& operator=(const R4DExpectRefusal&) = delete;
+};
+
+// The probe over the runtime's calls, so each outcome is testable without HIP. Every card the
+// thread sees is selected and synchronised, the thread's saved error is peeked (non-consuming: the
+// case's own checks still see it), and the thread's device is restored. HEALTHY only when every call succeeded and at
+// least one card was checked; a device-class error from any call is FAULT; any other failure,
+// including a failed restore, is UNKNOWN. `what` names the call, the card and the error.
+struct R4DProbeApi {
+  int (*get_device)(int* d);
+  int (*count)(int* n);
+  int (*set_device)(int d);
+  int (*sync)();
+  int (*peek)();
+  bool (*is_device_error)(int e);
+  const char* (*name)(int e);
+};
+inline int r4d_probe_devices(const R4DProbeApi& api, std::string* what) {
+  int verdict = R4D_PROBE_HEALTHY;
+  std::string first;
+  // FAULT outranks UNKNOWN outranks HEALTHY; `first` is the call that set the verdict.
+  auto rank = [](int v) { return v == R4D_PROBE_FAULT ? 2 : v == R4D_PROBE_UNKNOWN ? 1 : 0; };
+  auto note = [&](const char* call, int d, int e) {
+    const int v = api.is_device_error(e) ? R4D_PROBE_FAULT : R4D_PROBE_UNKNOWN;
+    if (rank(v) <= rank(verdict)) return;
+    verdict = v;
+    first = std::string(call) + (d >= 0 ? " on device " + std::to_string(d) : std::string()) +
+            ": " + api.name(e);
+  };
+  int cur = -1, n = 0, e = 0;
+  if ((e = api.get_device(&cur)) != 0) note("hipGetDevice", -1, e);
+  if ((e = api.count(&n)) != 0) {
+    note("hipGetDeviceCount", -1, e);
+    n = 0;
+  } else if (n <= 0 && verdict == R4D_PROBE_HEALTHY) {
+    verdict = R4D_PROBE_UNKNOWN;
+    first = "hipGetDeviceCount: no device to check";
+  }
+  for (int d = 0; d < n && verdict != R4D_PROBE_FAULT; ++d) {
+    if ((e = api.set_device(d)) != 0) {
+      note("hipSetDevice", d, e);
+      continue;
+    }
+    if ((e = api.sync()) != 0) note("hipDeviceSynchronize", d, e);
+  }
+  // The saved error is the thread's, not a card's: one peek, no card named.
+  if ((e = api.peek()) != 0) note("hipPeekAtLastError (this thread)", -1, e);
+  if (cur >= 0) {
+    if ((e = api.set_device(cur)) != 0) note("hipSetDevice (restore)", cur, e);
+  } else if (verdict == R4D_PROBE_HEALTHY) {
+    verdict = R4D_PROBE_UNKNOWN;
+    first = "hipGetDevice: the thread's device is unknown, so it cannot be restored";
+  }
+  if (what) *what = first;
+  return verdict;
+}
+
 // Whether RAD_E_DEVICE from `who` is a device fault; when it is, `what` says why.
 inline bool r4d_device_status_faulted(const char* who, std::string* what) {
   const std::string w = std::string(who ? who : "a row") + " returned RAD_E_DEVICE";
-  R4DDeviceProbe p = r4d_device_probe();
-  if (!p) {
+  if (r4d_refusal_depth() <= 0) {
     if (what) *what = w;
     return true;
   }
+  R4DDeviceProbe p = r4d_device_probe();
+  if (!p) {
+    if (what) *what = w + " in an expected refusal, with no device probe";
+    return true;
+  }
   std::string found;
-  if (p(&found)) return false;
-  if (what) *what = w + ", then " + found;
+  const int v = p(&found);
+  if (v == R4D_PROBE_HEALTHY) return false;
+  if (what)
+    *what = w + " in an expected refusal, then the probe found " +
+            (v == R4D_PROBE_FAULT ? "a fault: " : "no proof of health: ") + found;
   return true;
 }
 
@@ -592,9 +668,9 @@ inline int r4d_child_exit(int fails, int skips, bool device_fault) {
 }
 
 // Status guards for a plugin's entry points: `wrap(i, f, name)` returns a function with f's
-// signature that calls f and records RAD_E_DEVICE from it when the probe finds a card broken, so a
-// launch or init that fails on the device is caught however the case reports the status (or
-// whether it prints it at all). Plain C
+// signature that calls f and records RAD_E_DEVICE from it (unless r4d_device_status_faulted clears
+// an expected refusal), so a launch or init that fails on the device is caught however the case
+// reports the status (or whether it prints it at all). Plain C
 // function pointers carry no context, so each slot `i` is its own instantiation, and a row past
 // the table's size cannot be wrapped: r4d_guard_rows_fit fails the static phase for such a
 // plugin, and a child refuses a row it could not wrap (r4d_guard_row_ok). Fn is the entry point's

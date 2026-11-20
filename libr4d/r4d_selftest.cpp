@@ -600,30 +600,23 @@ static int hip_ck(hipError_t e, const char* what, int line) {
     }
     return (int)e;
 }
-/* The child's device probe (r4d_device_probe): after RAD_E_DEVICE, every card the child sees is
- * synchronised and asked for its last error, so a refusal libr4d reports as RAD_E_DEVICE (any
- * exception R4D_TRY catches) is told from a card that faulted. The calling thread's device is put
- * back. A wedged card hangs here, and the row's deadline kills the child. */
-static bool device_probe(std::string* what) {
-    int cur = 0, n = 0;
-    (void)hipGetDevice(&cur);
-    hipError_t e = hipGetDeviceCount(&n);
-    if (e != hipSuccess) {
-        if (what) *what = fmt("hipGetDeviceCount: %s", hipGetErrorName(e));
-        return false;
-    }
-    bool healthy = true;
-    for (int d = 0; d < n && healthy; ++d) {
-        if ((e = hipSetDevice(d)) == hipSuccess && (e = hipDeviceSynchronize()) == hipSuccess)
-            e = hipPeekAtLastError();
-        if (e != hipSuccess && hip_device_error(e)) {
-            if (what) *what = fmt("device %d: %s", d, hipGetErrorName(e));
-            healthy = false;
-        }
-    }
-    (void)hipSetDevice(cur);
-    return healthy;
-}
+/* The child's device probe (r4d_device_probe): r4d_probe_devices over the HIP runtime. It runs
+ * only inside an expected refusal (R4DExpectRefusal, single-card cases), after RAD_E_DEVICE. A
+ * wedged card hangs in the synchronise, and the row's deadline kills the child. */
+static const R4DProbeApi kHipProbe = {
+    [](int* d) { return (int)hipGetDevice(d); },
+    [](int* n) { return (int)hipGetDeviceCount(n); },
+    [](int d) { return (int)hipSetDevice(d); },
+    [] { return (int)hipDeviceSynchronize(); },
+    [] { return (int)hipPeekAtLastError(); },
+    [](int e) { return hip_device_error((hipError_t)e); },
+    [](int e) { return hipGetErrorName((hipError_t)e); },
+};
+static int device_probe(std::string* what) { return r4d_probe_devices(kHipProbe, what); }
+
+/* A call a case makes invalid on purpose, whose check accepts any non-OK status: RAD_E_DEVICE from
+ * it is the case's own result only when the probe finds every card healthy (r4d_selftest_sched.h). */
+#define ST_REFUSAL(...) ([&] { R4DExpectRefusal r4d_refusal_; return (__VA_ARGS__); }())
 
 #define st_memcpy(...)      hip_ck(hipMemcpy(__VA_ARGS__), "hipMemcpy", __LINE__)
 #define st_memcpy2d(...)    hip_ck(hipMemcpy2D(__VA_ARGS__), "hipMemcpy2D", __LINE__)
@@ -7071,7 +7064,7 @@ static void mxd_overlap_case(const Plugin& pl) {
        "zero)", again);
     /* A split given less scratch than its partial is refused, not run unsplit: the hook sized it
      * for the whole band, so a short one is a caller error. */
-    const int rc = mxd_overlap_launch(r, g[0], base + off[0], nullptr, g[0].scratch / 2);
+    const int rc = ST_REFUSAL(mxd_overlap_launch(r, g[0], base + off[0], nullptr, g[0].scratch / 2));
     (void)st_stream_sync(nullptr);
     ok("gemm_mxfp4a8_decode: a split with half its scratch is refused", rc != RAD_OK,
        "rc=" + std::to_string(rc));
@@ -14570,12 +14563,12 @@ void ln_mod_had_quant_cases(const Plugin& pl) {
         void* dxb = up_bf16(xb);
         void* dq = dalloc((size_t)(M * n));
         void* ds = dalloc((size_t)(M * (n / 128) * 4));
-        const int rc = launch(f, { T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}),
+        const int rc = ST_REFUSAL(launch(f, { T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}),
                                    T(dsc, RAD_BF16, { 2, n }), T(dcu, RAD_I32, { 3 }),
                                    T(dxb, RAD_BF16, { M, n }), T(dq, RAD_F8E4M3, { M, n }),
                                    T(ds, RAD_F32, { M, n / 128 }), T(nullptr, RAD_BF16, {}) },
                               { PI("M", M), PI("n", n), PF("eps", 1e-6), PI("group", 128),
-                                PI("gated", 0), PS("dtype", "bf16") });
+                                PI("gated", 0), PS("dtype", "bf16") }));
         ok("ln_mod_had_quant_i8g refuses E4M3 codes", rc != RAD_OK, "rc=" + std::to_string(rc));
     }
 }
@@ -14666,21 +14659,21 @@ void rms_mod_had_quant_cases(const Plugin& pl) {
         void* dxb = up_bf16(xb);
         void* dq = dalloc((size_t)(M * n));
         void* ds = dalloc((size_t)(M * (n / 128) * 4));
-        int rc = launch(f, { T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}),
+        int rc = ST_REFUSAL(launch(f, { T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}),
                              T(dsc, RAD_BF16, { 2, 2 * n }), T(nullptr, RAD_BF16, {}),
                              T(dcu, RAD_I32, { 3 }), T(dxb, RAD_BF16, { M, n }),
                              T(dq, RAD_F8E4M3, { M, n }), T(ds, RAD_F32, { M, n / 128 }),
                              T(nullptr, RAD_BF16, {}) },
                         { PI("M", M), PI("n", n), PF("eps", 1e-6), PI("group", 128),
-                          PI("gated", 0), PS("dtype", "bf16") });
+                          PI("gated", 0), PS("dtype", "bf16") }));
         ok("rms_mod_had_quant_i8g refuses E4M3 codes", rc != RAD_OK, "rc=" + std::to_string(rc));
-        rc = launch(f, { T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}),
+        rc = ST_REFUSAL(launch(f, { T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}),
                          T(dsc, RAD_BF16, { 2, 2 * n }), T(nullptr, RAD_BF16, {}),
                          T(dcu, RAD_I32, { 3 }), T(dxb, RAD_BF16, { M, 384 }),
                          T(dq, RAD_I8, { M, 384 }), T(ds, RAD_F32, { M, 2 }),
                          T(nullptr, RAD_BF16, {}) },
                     { PI("M", M), PI("n", 384), PF("eps", 1e-6), PI("group", 256),
-                      PI("gated", 0), PS("dtype", "bf16") });
+                      PI("gated", 0), PS("dtype", "bf16") }));
         ok("rms_mod_had_quant_i8g refuses a row of one and a half 256-wide groups", rc != RAD_OK,
            "rc=" + std::to_string(rc));
     }
@@ -16399,10 +16392,10 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
             ok("gated_had_quant_fp8 without bf16 output keeps codes and scales",
                rc == RAD_OK && codes == saved_codes && scales == saved_scales);
         }
-        rc = launch_row(ghf, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_I8, { M, K }),
+        rc = ST_REFUSAL(launch_row(ghf, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_I8, { M, K }),
                                T(d_s[1], RAD_F32, { M, nkb }), T(nullptr, RAD_BF16, {}) },
                         { PI("M", M), PI("n", K), PI("group", 128),
-                          PS("dtype", "bf16"), PS("act", "silu") });
+                          PS("dtype", "bf16"), PS("act", "silu") }));
         ok("gated_had_quant_fp8 refuses int8 codes", rc != RAD_OK);
     } else {
         ok("gated_had_quant_fp8 is registered", false, "row absent");
@@ -16433,11 +16426,11 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
                                  "rc=" + std::to_string(rc));
             else same("rmsnorm_had_quant_i8g is byte-identical to rmsnorm + had_quant_act_i8g");
 
-            rc = launch_row(rh, { T(d_x, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}),
+            rc = ST_REFUSAL(launch_row(rh, { T(d_x, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}),
                                   T(d_w, RAD_F32, { K }),
                                   T(d_q[1], RAD_F8E4M3, { M, K }), T(d_s[1], RAD_F32, { M, nkb }) },
                             { PI("M", M), PI("n", K), PF("eps", eps), PI("group", 128),
-                              PS("dtype", "bf16"), PF("wadd", wadd) });
+                              PS("dtype", "bf16"), PF("wadd", wadd) }));
             ok("rmsnorm_had_quant_i8g refuses E4M3 codes", rc != RAD_OK, "rc=" + std::to_string(rc));
         }
         if (const RadKernelInfo* gh = find(pl, "gated_had_quant_i8g")) {
@@ -16456,10 +16449,10 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
                                  "rc=" + std::to_string(rc));
             else same("gated_had_quant_i8g is byte-identical to silu_mul + had_quant_act_i8g");
 
-            rc = launch_row(gh, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_F8E4M3, { M, K }),
+            rc = ST_REFUSAL(launch_row(gh, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_F8E4M3, { M, K }),
                                   T(d_s[1], RAD_F32, { M, nkb }) },
                             { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"),
-                              PS("act", "silu") });
+                              PS("act", "silu") }));
             ok("gated_had_quant_i8g refuses E4M3 codes", rc != RAD_OK, "rc=" + std::to_string(rc));
         }
     }
@@ -28536,7 +28529,7 @@ static void gram_accum_bf16_case(const Plugin& pl, int64_t M, int64_t K) {
 
     /* A scale handed to the bf16 form is refused. */
     ts[1] = T(d_h, RAD_F32, { M, 1 });
-    rc = g->launch(&a, nullptr);
+    rc = ST_REFUSAL(g->launch(&a, nullptr));
     ok((what + ": refuses a scale operand").c_str(), rc != RAD_OK, "rc=" + std::to_string(rc));
     dfree_all();
 }

@@ -17,12 +17,14 @@
 #include "r4d_kfd.h"
 #include "r4d_selftest_sched.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
 #include <unistd.h>
+#include <thread>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -593,51 +595,158 @@ TEST(a_device_status_is_recorded_where_it_is_returned) {
     CHECK_EQ(g_calls, 5);
 }
 
-/* RAD_E_DEVICE is a fault only when the probe finds a card broken: libr4d returns it for a
- * refusal a case provokes on purpose (a split given half its scratch, r4d_gemm_args.h R4D_TRY).
- * No probe installed fails closed. */
-static bool g_probe_healthy = true;
+/* RAD_E_DEVICE is a fault except inside an expected refusal (a case's deliberate invalid call),
+ * and there only HEALTHY clears it: libr4d returns it for a refusal (R4D_TRY), and a clean card
+ * afterwards does not prove one elsewhere. */
+static int g_probe_verdict = R4D_PROBE_HEALTHY;
 static int g_probes = 0;
-static bool fake_probe(std::string* what) {
+static int fake_probe(std::string* what) {
     ++g_probes;
-    if (!g_probe_healthy && what) *what = "device 1: hipErrorIllegalAddress";
-    return g_probe_healthy;
+    if (what) *what = g_probe_verdict == R4D_PROBE_FAULT ? "hipDeviceSynchronize on device 1: "
+                                                           "hipErrorIllegalAddress"
+                                                         : "hipGetDevice: hipErrorInvalidValue";
+    return g_probe_verdict;
 }
-TEST(a_device_status_is_a_fault_only_when_the_probe_finds_a_broken_card) {
+TEST(a_device_status_is_cleared_only_in_an_expected_refusal_on_healthy_cards) {
     using L = R4DStatusGuard<int (*)(const void*, void*)>;
     auto l = L::wrap(9, fake_launch, "gemm_mxfp4a8_decode");
     std::string what;
     r4d_device_fault_reset();
     r4d_device_probe() = fake_probe;
     g_probes = 0;
-    /* A refusal on a healthy card: the row's own result, the case decides ok or FAIL. */
-    g_probe_healthy = true;
+    g_probe_verdict = R4D_PROBE_HEALTHY;
     g_rc = kR4DRadEDevice;
+    /* Outside a refusal scope: a fault, healthy cards or not, and the probe is not asked. */
     CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
-    CHECK_EQ(g_probes, 1);
-    CHECK(!r4d_device_fault_seen(&what));
-    CHECK_EQ(r4d_child_exit(0, 0, r4d_device_fault_seen(nullptr)), (int)R4D_CH_OK);
-    /* Other statuses never probe. */
-    for (const int rc : { 0, -6, -1, -18 }) {
-        g_rc = rc;
-        CHECK_EQ(l(nullptr, nullptr), rc);
-    }
-    CHECK_EQ(g_probes, 1);
-    /* The same status with a broken card is a fault, named with what the probe found. */
-    g_probe_healthy = false;
-    g_rc = kR4DRadEDevice;
-    CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+    CHECK_EQ(g_probes, 0);
     REQUIRE(r4d_device_fault_seen(&what));
-    CHECK_EQ(what, std::string("gemm_mxfp4a8_decode returned RAD_E_DEVICE, then device 1: "
-                               "hipErrorIllegalAddress"));
+    CHECK_EQ(what, std::string("gemm_mxfp4a8_decode returned RAD_E_DEVICE"));
+    r4d_device_fault_reset();
+    /* Inside one, healthy: the case's own result. Other statuses never probe. */
+    {
+        R4DExpectRefusal scope;
+        CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+        CHECK_EQ(g_probes, 1);
+        CHECK(!r4d_device_fault_seen(&what));
+        for (const int rc : { 0, -6, -1, -18 }) {
+            g_rc = rc;
+            CHECK_EQ(l(nullptr, nullptr), rc);
+        }
+        CHECK_EQ(g_probes, 1);
+        g_rc = kR4DRadEDevice;
+    }
+    CHECK_EQ(r4d_refusal_depth(), 0);
+    /* The scope has closed: strict again. */
+    CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+    CHECK_EQ(g_probes, 1);
+    CHECK(r4d_device_fault_seen(nullptr));
+    r4d_device_fault_reset();
+    /* The scope is the thread's own: a rank thread beside it stays strict. */
+    {
+        R4DExpectRefusal scope;
+        bool other = false;
+        std::thread t([&] { l(nullptr, nullptr); other = r4d_refusal_depth() == 0; });
+        t.join();
+        CHECK(other);
+        CHECK(r4d_device_fault_seen(nullptr));
+    }
+    r4d_device_fault_reset();
+    /* FAULT and UNKNOWN inside a refusal are faults, named with what the probe found. */
+    {
+        R4DExpectRefusal scope;
+        g_probe_verdict = R4D_PROBE_FAULT;
+        CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+        REQUIRE(r4d_device_fault_seen(&what));
+        CHECK_EQ(what, std::string("gemm_mxfp4a8_decode returned RAD_E_DEVICE in an expected "
+                                   "refusal, then the probe found a fault: hipDeviceSynchronize "
+                                   "on device 1: hipErrorIllegalAddress"));
+        r4d_device_fault_reset();
+        g_probe_verdict = R4D_PROBE_UNKNOWN;
+        CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+        REQUIRE(r4d_device_fault_seen(&what));
+        CHECK(what.find("no proof of health: hipGetDevice") != std::string::npos);
+        r4d_device_fault_reset();
+        /* No probe installed: fail closed. */
+        r4d_device_probe() = nullptr;
+        CHECK(r4d_device_status_faulted("x", &what));
+        CHECK_EQ(what, std::string("x returned RAD_E_DEVICE in an expected refusal, with no "
+                                   "device probe"));
+    }
     CHECK_EQ(r4d_child_exit(0, 0, true), (int)R4D_CH_DEVICE);
-    /* No probe: fail closed. */
+    g_probe_verdict = R4D_PROBE_HEALTHY;
     r4d_device_fault_reset();
-    r4d_device_probe() = nullptr;
-    CHECK(r4d_device_status_faulted("x", &what));
-    CHECK_EQ(what, std::string("x returned RAD_E_DEVICE"));
-    g_probe_healthy = true;
-    r4d_device_fault_reset();
+}
+
+/* r4d_probe_devices over a fake runtime: each call's failure, by kind. 0 is success; 700 is a
+ * device-class error (illegal address), 1 an ordinary one (invalid value). */
+struct FakeHip {
+    int get_rc = 0, cur = 1, count_rc = 0, n = 2, set_rc = 0, set_fail_at = -1, sync_rc = 0,
+        sync_fail_at = -1, peek_rc = 0, restore_rc = 0;
+    std::vector<int> sets, syncs;
+    int now = -1;
+};
+static FakeHip g_hip;
+static const R4DProbeApi kFakeHip = {
+    [](int* d) { *d = g_hip.get_rc ? -1 : g_hip.cur; return g_hip.get_rc; },
+    [](int* n) { *n = g_hip.n; return g_hip.count_rc; },
+    [](int d) {
+        const bool restore = g_hip.sets.size() >= (size_t)std::max(g_hip.n, 0) && d == g_hip.cur;
+        g_hip.sets.push_back(d);
+        if (restore && g_hip.restore_rc) return g_hip.restore_rc;
+        if (d == g_hip.set_fail_at) return g_hip.set_rc;
+        g_hip.now = d;
+        return 0;
+    },
+    [] { g_hip.syncs.push_back(g_hip.now); return g_hip.now == g_hip.sync_fail_at ? g_hip.sync_rc : 0; },
+    [] { return g_hip.peek_rc; },
+    [](int e) { return e == 700; },
+    [](int e) { return e == 700 ? "hipErrorIllegalAddress" : e == 1 ? "hipErrorInvalidValue" : "?"; },
+};
+static int probe_with(const FakeHip& h, std::string* what) {
+    g_hip = h;
+    return r4d_probe_devices(kFakeHip, what);
+}
+TEST(the_probe_is_healthy_only_when_every_call_succeeded) {
+    std::string what;
+    FakeHip h;
+    /* Every card synchronised, the thread's device put back. */
+    CHECK_EQ(probe_with(h, &what), (int)R4D_PROBE_HEALTHY);
+    CHECK(g_hip.syncs == std::vector<int>({ 0, 1 }));
+    REQUIRE(!g_hip.sets.empty());
+    CHECK_EQ(g_hip.sets.back(), 1);
+    { FakeHip x = h; x.get_rc = 1;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN);
+      CHECK_EQ(what, std::string("hipGetDevice: hipErrorInvalidValue")); }
+    { FakeHip x = h; x.count_rc = 1;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN);
+      CHECK(g_hip.syncs.empty()); }
+    { FakeHip x = h; x.n = 0;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN);
+      CHECK_EQ(what, std::string("hipGetDeviceCount: no device to check")); }
+    { FakeHip x = h; x.set_fail_at = 0; x.set_rc = 1;  /* card 0 not selected: not checked */
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN);
+      CHECK_EQ(what, std::string("hipSetDevice on device 0: hipErrorInvalidValue")); }
+    { FakeHip x = h; x.set_fail_at = 0; x.set_rc = 700;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_FAULT); }
+    { FakeHip x = h; x.sync_fail_at = 1; x.sync_rc = 1;  /* an unlisted sync error proves nothing */
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN);
+      CHECK_EQ(what, std::string("hipDeviceSynchronize on device 1: hipErrorInvalidValue")); }
+    { FakeHip x = h; x.sync_fail_at = 0; x.sync_rc = 700;  /* a fault stops the loop */
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_FAULT);
+      CHECK(g_hip.syncs == std::vector<int>({ 0 }));
+      CHECK_EQ(g_hip.sets.back(), 1);  /* and the device is still put back */ }
+    { FakeHip x = h; x.peek_rc = 700;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_FAULT);
+      CHECK_EQ(what, std::string("hipPeekAtLastError (this thread): hipErrorIllegalAddress")); }
+    { FakeHip x = h; x.peek_rc = 1;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN); }
+    { FakeHip x = h; x.restore_rc = 1;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_UNKNOWN);
+      CHECK_EQ(what, std::string("hipSetDevice (restore) on device 1: hipErrorInvalidValue")); }
+    /* FAULT outranks an earlier UNKNOWN, and names the call that found it. */
+    { FakeHip x = h; x.set_fail_at = 0; x.set_rc = 1; x.sync_fail_at = 1; x.sync_rc = 700;
+      CHECK_EQ(probe_with(x, &what), (int)R4D_PROBE_FAULT);
+      CHECK_EQ(what, std::string("hipDeviceSynchronize on device 1: hipErrorIllegalAddress")); }
 }
 
 /* The parent's side: exit 4 with nothing a pattern would catch is a fault and stops the pass;

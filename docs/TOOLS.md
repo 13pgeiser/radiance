@@ -812,8 +812,7 @@ every row that way from the start.
 
 A device or runtime fault stops the run: a child killed by a signal, a ROCr fault line in its output
 (searched while it runs, not only when it exits), a device error returned to it (a HIP error
-meaning the device or runtime failed, or a row's RAD_E_DEVICE after which a card the child sees
-reports a sticky error: the child exits 4), a child still
+meaning the device or runtime failed, or a row's RAD_E_DEVICE: the child exits 4), a child still
 running after `--row-timeout` seconds (600 by default), a child that saw other cards than its own,
 or more live SDMA queues on a card than the KFD topology's count less 4 (the queue monitor, a
 backstop, which also samples before the first child). A failed HIP device query fails the run before
@@ -828,10 +827,11 @@ A fault line is one of a short list of texts that mean the device or the runtime
 illegal-address and launch-failure errors by text or name. Everything else a row prints, an
 out-of-memory error included, is the row's own result: a row that lost a race for VRAM beside the
 others is what the serial retry is for. A device status that a case reports without one of those
-texts is caught where it is returned instead (exit 4). RAD_E_DEVICE alone is not proof: libr4d
-returns it for any exception an entry point catches, a refusal a case provokes on purpose included.
-So the child then synchronises every card it sees and asks each for its last error; a healthy card
-leaves the status as the row's own result.
+texts is caught where it is returned instead (exit 4). The one exception is a call a case makes
+invalid on purpose and whose check accepts any refusal: libr4d returns RAD_E_DEVICE for any
+exception an entry point catches, such a refusal included. Inside that call only, the child then
+synchronises every card it sees, peeks its thread's saved error and restores its device; the status
+is the case's own result only if every one of those calls succeeded, and a fault otherwise.
 
 The `--perf*` modes time rows at one shape on a card. Two that cover the dense GEMMs:
 
