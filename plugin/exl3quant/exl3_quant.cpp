@@ -32,7 +32,10 @@
  *                            ->  mlp.experts.<E>.down_proj   (one expert, K at the expert's width; the
  *                                 qwen4exp architecture's declared MoE containers, the row rule of design
  *                                 3.1: per expert exl3i planes, imported whole like the dense twin)
- * The MTP twin of an expert (layer = the source's layer count) maps to mtp.layers.0.mlp.experts.<E>.
+ * The MTP layer is refused by name, both arms that once read it: the dense mtp.mlp_gate_up /
+ * mtp.mlp_down names, and an expert twin at layer = n_layers (blk.<n>.ffn_gate_up_exps.<E> /
+ * ffn_down_exps.<E>, once mtp.layers.0.mlp.experts.<E>) -- the routed build serves no drafter.
+ * The visual tower is skipped: model.visual.* has no mapped recipe weight, nothing asks for it.
  * A routed expert is never rows=r16: the R16 row order is the output head's.
  */
 #include "rad_quant.h"
@@ -133,7 +136,7 @@ bool parse_name(const char* s, Name* out) {
              { DenseRule{ "mlp_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true },
                DenseRule{ "mlp_down", { "mlp.down_proj", nullptr }, false } }) {
             if (std::strcmp(part, r.name)) continue;
-            out->kind = Name::kMtp;
+            out->kind = Name::kMtp;   /* recognised, refused by name in front_i: the routed build serves no drafter */
             out->stacked = r.stacked;
             out->part[0] = r.part[0];
             out->part[1] = r.part[1];
@@ -151,8 +154,15 @@ int prefix_for(const Name& nm, exl3::Source* s, char* prefix, size_t n) {
         if (nm.layer < s->n_layers())
             std::snprintf(prefix, n, "model.language_model.layers.%d.mlp.experts.%lld", nm.layer,
                           nm.expert);
-        else if (nm.layer == s->n_layers())
-            std::snprintf(prefix, n, "mtp.layers.0.mlp.experts.%lld", nm.expert);
+        else if (nm.layer == s->n_layers()) {
+            say("", "blk." + std::to_string(nm.layer) + "." +
+                     (std::strcmp(nm.part[0], "down_proj") == 0 ? "ffn_down_exps" : "ffn_gate_up_exps") +
+                     "." + std::to_string(nm.expert) + ".weight is the MTP twin of expert " +
+                     std::to_string(nm.expert) + " (layer " + std::to_string(nm.layer) +
+                     " = the source's layer count): the MTP layer is not imported, the routed build "
+                     "serves no drafter");
+            return RAD_E_UNSUPPORTED;
+        }
         else {
             say(nm.layer >= 0 ? "" : "?", "layer " + std::to_string(nm.layer) + " is past the source's " +
                                             std::to_string(s->n_layers()) + " layers and its MTP head (layer " +
@@ -422,6 +432,10 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     std::string why;
     if (!parse_name(w->name, nm)) return RAD_E_UNSUPPORTED;
     if (nm->fused) { say(w->name, "ssm_in is served as ssm_qkv beside plain a/b"); return RAD_E_UNSUPPORTED; }
+    if (nm->kind == Name::kMtp) {
+        say(w->name, "the MTP layer is not imported: the routed build serves no drafter");
+        return RAD_E_UNSUPPORTED;
+    }
     if (!read_opts_i(o, n_o, op, &why)) { say(w->name, why); return RAD_E_INVAL; }
     if (nm->kind == Name::kMoE && op->r16) {
         say(w->name, "rows=r16: the experts' rows are natural (the R16 order is the output head's)");
