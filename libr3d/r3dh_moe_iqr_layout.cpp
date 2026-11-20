@@ -15,17 +15,18 @@ int config(const RadParam* params, int count, Config* output, bool allow_band) {
     const int64_t tokens = rad_param_getdim(params, count, "M", 0);
     const int64_t width = rad_param_geti(params, count, "N", 0);
     const int64_t odd = rad_param_geti(params, count, "N_odd", width);
+    const int64_t experts = rad_param_geti(params, count, "n_expert", 0);
     if (tokens < 1 || tokens > 2048 || !((width == 1280 && odd == 1280)
-        || (width == 512 && odd == 768) || (width == 768 && odd == 512))
+        || ((width == 512 || width == 768) && (odd == 512 || odd == 768)))
         || rad_param_geti(params, count, "K", 0) != 2560
         || rad_param_geti(params, count, "K_odd", 2560) != 2560
-        || rad_param_geti(params, count, "n_expert", 0) != 512
+        || (experts != 512 && experts != 510 && experts != 508)
         || rad_param_geti(params, count, "top_k", 0) != 10
         || rad_param_geti(params, count, "group", 128) != 128
         || rad_param_geti(params, count, "a_group", 128) != 128
         || rad_param_geti(params, count, "parts", 2) != 2) return RAD_E_SHAPE;
     *output = Config{static_cast<int>(tokens), {static_cast<int>(width), static_cast<int>(odd)},
-                     2560, 512, 10, static_cast<int>(width > odd ? width : odd)};
+                     2560, static_cast<int>(experts), 10, static_cast<int>(width > odd ? width : odd)};
     return RAD_OK;
 }
 }
