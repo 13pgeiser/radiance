@@ -328,10 +328,12 @@ static double now_us() {
 }
 template <class F>
 static double time_us(F&& f, int iters) {
-    for (int i = 0; i < 3; ++i) f();
-    HIPCHECK(hipDeviceSynchronize());
+    {   // warm up for 30 ms: the card's clocks ramp (the first measurements of a cold card read up to 2x high)
+        const double t0 = now_us();
+        do { for (int i = 0; i < 4; ++i) f(); HIPCHECK(hipDeviceSynchronize()); } while (now_us() - t0 < 30000.0);
+    }
     double best = 1e30;
-    for (int rep = 0; rep < 5; ++rep) {
+    for (int rep = 0; rep < 7; ++rep) {
         const double t0 = now_us();
         for (int i = 0; i < iters; ++i) f();
         HIPCHECK(hipDeviceSynchronize());
@@ -348,7 +350,7 @@ static void bench(int m, int64_t W, int64_t D, int64_t ne, int64_t k) {
     std::printf("\nK %s, experts %lld x [gate_up %lldx%lld, down %lldx%lld], top_k %lld (us; dense = exl3i_dense f16 row on one "
                 "expert's weight)\n", rate, (long long)ne, (long long)(2 * W), (long long)D, (long long)D, (long long)W, (long long)k);
     std::printf("%6s %6s %5s | %9s %9s %9s | %9s %9s | %10s %10s | %9s\n", "tokens", "rows", "live", "gate_up", "down", "pair",
-                "gu/expert", "dn/expert", "dense gu", "dense dn", "tok/s");
+                "gu/expert", "dn/expert", "dense gu", "dense dn", "tok/s/lyr");
     for (int64_t ntok : {1, 2, 4, 8, 16, 64, 256, 1024}) {
         RNG = 0x1234567ull + (uint64_t)ntok;
         Case c = make_case(m, W, D, ne, k, ntok, 1);
