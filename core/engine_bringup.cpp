@@ -4664,8 +4664,33 @@ int Engine::configure_kv() {
      * reference rather than the pool's capacity, so the comparison would be about the wrong
      * number. */
     {
-        const int64_t want = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
         const KVManager& kv = ranks_[0]->kv;
+        int64_t min_cap = 0;   /* the tightest of those pools, 0 when none applies */
+        std::string tightest;
+        for (int32_t g = 0; g < kv.n_groups(); ++g) {
+            const KVGroupPlan* p = kv.plan(g);
+            if (!p || !p->paged() || p->window_blocks > 0 || p->runtime_win) continue;
+            const int64_t cap = p->n_blocks * p->block_size;
+            if (min_cap == 0 || cap < min_cap) {
+                min_cap = cap;
+                tightest = p->name;
+            }
+        }
+        const int64_t asked = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+        /* The context limit is the operator's only when they set it; the default is the engine's,
+         * and what the engine serves is what this machine can run. When the pool holds less than
+         * the default, the served context is the pool's: the server then reports a length one
+         * sequence can run to, and a longer prompt is refused at the door (400, context_length_
+         * exceeded) instead of failing mid-reply out of kv. A set limit stays as the operator
+         * gave it, and the mismatch is warned for below. */
+        if (min_cap > 0 && asked > min_cap && !cfg_.given.count("--max-model-len")) {
+            cfg_.max_ctx = min_cap;
+            decide("--max-model-len", std::to_string(min_cap),
+                   fmt("the KV pool (group '%s') holds one %lld-token sequence at most, and %lld "
+                       "does not fit this machine",
+                       tightest.c_str(), (long long)min_cap, (long long)asked));
+        }
+        const int64_t want = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
         for (int32_t g = 0; g < kv.n_groups(); ++g) {
             const KVGroupPlan* p = kv.plan(g);
             if (!p || !p->paged() || p->window_blocks > 0 || p->runtime_win) continue;

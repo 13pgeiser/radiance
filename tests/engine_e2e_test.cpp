@@ -109,6 +109,11 @@ int64_t pool_tokens(const std::string& log) {
     return at == std::string::npos ? -1 : std::atoll(log.c_str() + at + kTag.size());
 }
 
+/* A server decoding one token a step, and one verifying up to four prompt-lookup drafts a step;
+ * neither caches prefixes, so every request runs cold and the KV pool is all sequence. */
+const std::vector<std::string> kPlain = { "--num-speculative-tokens", "0", "--no-prefix-cache" };
+const std::vector<std::string> kSpec = { "--num-speculative-tokens", "4", "--no-prefix-cache" };
+
 /* A device size, in MiB, whose KV pool lies in [lo, hi): at least the longest request, fewer
  * tokens than the requests reach together. `probe(mib)` starts the engine on a device of that size
  * and returns its pool, or -1 when it does not start; bisection finds the smallest size with a
@@ -894,6 +899,74 @@ TEST(a_kl_document_longer_than_the_kv_pool_is_refused_up_front) {
     CHECK(r.status != 124);
     CHECK(has(r.log, want));
     CHECK(!has(r.log, "document 2 is"));   /* 210 tokens: it fits, and is not named */
+}
+
+/* The served context is what this machine can run: when the KV pool holds fewer tokens than the
+ * model's training context and --max-model-len is not given, the context is the pool's capacity,
+ * so a reply is cut at the pool's edge (max_tokens clamped) rather than failed into it, and a
+ * prompt that does not fit on its own is refused at the door. A limit the operator set stays as
+ * set, warned for. */
+TEST(the_default_context_clamps_to_a_smaller_kv_pool) {
+    const World& w = world();
+    REQUIRE(w.ok);
+    auto pool_at = [&](int mib) -> int64_t {
+        Server probe;
+        probe.quiet = true;
+        if (!probe.start(w.qwen35, kPlain, device_env(mib))) return -1;
+        return pool_tokens(probe.output());
+    };
+    /* The smallest pool of at least 256 tokens: qwen35's 4096-token training context does not fit
+     * it. */
+    int64_t pool = 0;
+    std::string why;
+    const int mib = small_device(pool_at, 256, 4096, false, &pool, &why);
+    if (!mib) fprintf(stderr, "    no pool: %s\n", why.c_str());
+    REQUIRE(mib > 0);
+
+    Server s;
+    REQUIRE(s.start(w.qwen35, kPlain, device_env(mib)));
+
+    /* The report names the clamp, /props serves the pool, and the mismatch is not warned for:
+     * there is none to warn about. */
+    CHECK(has(s.output(), "does not fit this machine"));
+    CHECK(!has(s.output(), "but the context limit is"));
+    Call c;
+    std::string out;
+    REQUIRE(c.send(s.port, "GET", "/props", ""));
+    REQUIRE(c.read(&out) == 200);
+    CHECK_EQ(json::parse(out)["default_generation_settings"].value("n_ctx", -1), pool);
+
+    /* A reply asked past the pool's edge is cut to it, not failed into it: prompt + the full ask
+     * is longer than the pool, the reply is exactly what the pool leaves, and nothing exhausts. */
+    const int64_t prompt_len = pool - 16;
+    int status = 0;
+    const json r = post(s.port, "/completion",
+                        completion(prompt_ids(5, (size_t)prompt_len), 64), &status);
+    CHECK_EQ(status, 200);
+    CHECK_EQ(tokens_of(r).size(), (size_t)16);
+    CHECK(!has(s.output(), "kv_exhausted"));
+
+    /* A prompt that does not fit on its own is refused at the door, naming the served context. */
+    const json e = post(s.port, "/completion",
+                        completion(prompt_ids(6, (size_t)(pool + 8)), 8), &status);
+    CHECK_EQ(status, 400);
+    CHECK_EQ(e["error"].value("code", std::string()), std::string("context_length_exceeded"));
+    CHECK_EQ(s.stop(), 0);
+
+    /* A limit the operator set stays as set, with the mismatch warned for: the model's full
+     * context, the same ask as the default, so the pool is the same pool. */
+    Server x;
+    std::vector<std::string> a = kPlain;
+    a.push_back("--max-model-len");
+    a.push_back("4096");   /* qwen35's training context, tiny_model.h */
+    REQUIRE(x.start(w.qwen35, a, device_env(mib)));
+    Call d;
+    std::string p2;
+    REQUIRE(d.send(x.port, "GET", "/props", ""));
+    REQUIRE(d.read(&p2) == 200);
+    CHECK_EQ(json::parse(p2)["default_generation_settings"].value("n_ctx", -1), 4096);
+    CHECK(has(x.output(), "but the context limit is"));
+    CHECK_EQ(x.stop(), 0);
 }
 
 /* A checkpoint served directly whose quantization_config is a tool's form the import does not
@@ -1835,11 +1908,6 @@ TEST(libavx_alone_serves_an_int4_release_within_rounding_of_libref) {
 /* ================================================================== HTTP */
 
 namespace {
-
-/* A server decoding one token a step, and one verifying up to four prompt-lookup drafts a step;
- * neither caches prefixes, so every request runs cold. */
-const std::vector<std::string> kPlain = { "--num-speculative-tokens", "0", "--no-prefix-cache" };
-const std::vector<std::string> kSpec = { "--num-speculative-tokens", "4", "--no-prefix-cache" };
 
 int64_t timing(const json& reply, const char* field) {
     return reply.value(json::json_pointer(std::string("/timings/") + field), (int64_t)-1);
