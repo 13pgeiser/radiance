@@ -51,6 +51,9 @@ static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
 static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
+/* the routed-expert rows' (rows.c lists them; moe.c is compiled in): not exercised here (tests/test_moe.hip) */
+struct Exl3iMoe;
+int exl3i_launch_moe_mad(const struct Exl3iMoe* a, void* s) { (void)a; (void)s; return RAD_OK; }
 /* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
 int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; return RAD_OK; }
 /* the embedding gathers' device launchers (embed_exl3i.hip, embed_tq.hip; rows.c lists their rows): not built here, and not
