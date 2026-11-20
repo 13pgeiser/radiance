@@ -13,6 +13,11 @@
  *   blk.<L>.ffn_gate.weight   ->  mlp.gate_proj
  *   blk.<L>.ffn_up.weight     ->  mlp.up_proj
  *   blk.<L>.ffn_down.weight   ->  mlp.down_proj
+ *   blk.<L>.ffn_gate_up_exps.<E>.weight
+ *                              ->  mlp.experts.<E>.gate_proj | mlp.experts.<E>.up_proj (one expert,
+ *                                   stacked like the dense twin, gate rows first; the qwen4exp
+ *                                   architecture's routed experts, the rule of design 3.1 -- whose
+ *                                   one-rate-for-all-experts half holds only under rate=, see resolve_i)
  *   blk.<L>.ssm_qkv.weight    ->  linear_attn.in_proj_qkv
  *   blk.<L>.ssm_z.weight      ->  linear_attn.in_proj_z
  *   blk.<L>.ssm_out.weight    ->  linear_attn.out_proj
@@ -23,7 +28,12 @@
  *                                 exl3i's embed_exl3i from the stored record)
  *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
  *   architecture serves ssm_qkv exl3 beside plain a/b (the GDN ops' optional gate/beta operands).
- * The MoE forms (blk.<L>.ffn_*_exps.<E>.weight) are kept for the qwen4exp architecture.
+ *   blk.<L>.ffn_down_exps.<E>.weight
+ *                            ->  mlp.experts.<E>.down_proj   (one expert, K at the expert's width; the
+ *                                 qwen4exp architecture's declared MoE containers, the row rule of design
+ *                                 3.1: per expert exl3i planes, imported whole like the dense twin)
+ * The MTP twin of an expert (layer = the source's layer count) maps to mtp.layers.0.mlp.experts.<E>.
+ * A routed expert is never rows=r16: the R16 row order is the output head's.
  */
 #include "rad_quant.h"
 #include "rad_abi_layout.h"
@@ -91,13 +101,17 @@ bool parse_name(const char* s, Name* out) {
     }
     if (std::sscanf(s, "blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer, &out->expert, &at) == 2 &&
         at > 0 && s[at] == 0) {
-        out->stacked = true;
+        out->stacked = true;    /* the routed experts, gate rows first (design notes 3.1) */
+        out->part[0] = "gate_proj";
+        out->part[1] = "up_proj";
         return out->layer >= 0 && out->expert >= 0;
     }
     if (at = -1, std::sscanf(s, "blk.%d.ffn_down_exps.%lld.weight%n", &out->layer, &out->expert, &at) ==
                2 &&
-        at > 0 && s[at] == 0)
+        at > 0 && s[at] == 0) {
+        out->part[0] = "down_proj";
         return out->layer >= 0 && out->expert >= 0;
+    }
     char part[4104];
     /* %[^...] rather than %[!...]: this host's scanf does not treat `!` as the set negator. */
     if (at = -1, std::sscanf(s, "blk.%d.ssm_in.weight%n", &out->layer, &at) == 1 && at > 0 &&
@@ -133,6 +147,20 @@ int prefix_for(const Name& nm, exl3::Source* s, char* prefix, size_t n) {
     if (nm.kind == Name::kHead || nm.kind == Name::kEmbed)
         prefix[0] = 0;   /* the head and the token table are top-level tensors (lm_head, the full embed_tokens name) */
     else if (nm.kind == Name::kMtp) std::snprintf(prefix, n, "mtp.layers.0");
+    else if (nm.kind == Name::kMoE) {   /* one expert's projections, at the checkpoint's MoE path (design 3.1) */
+        if (nm.layer < s->n_layers())
+            std::snprintf(prefix, n, "model.language_model.layers.%d.mlp.experts.%lld", nm.layer,
+                          nm.expert);
+        else if (nm.layer == s->n_layers())
+            std::snprintf(prefix, n, "mtp.layers.0.mlp.experts.%lld", nm.expert);
+        else {
+            say(nm.layer >= 0 ? "" : "?", "layer " + std::to_string(nm.layer) + " is past the source's " +
+                                            std::to_string(s->n_layers()) + " layers and its MTP head (layer " +
+                                            std::to_string(s->n_layers()) + ")");
+            return RAD_E_NOTFOUND;
+        }
+        return RAD_OK;
+    }
     else if (nm.layer < s->n_layers())
         std::snprintf(prefix, n, "model.language_model.layers.%d", nm.layer);
     else {
@@ -358,6 +386,12 @@ int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, ex
     return (int)m;
 }
 
+/* The rate agreement this checks is the one a weight can see: the parts of ONE stacked weight
+ * (gate vs up of the same expert) must agree. Design 3.1 point 4 asks more -- every expert of the
+ * layer at the same rate -- but the importer resolves one weight at a time and never sees a second
+ * expert, so the cross-expert half holds exactly when the recipe names rate=: the op.m check below
+ * then turns any expert off the recipe's rate into a refusal. Without rate= the source's rates pass
+ * expert by expert, mixed across experts as they please. */
 int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::Source* s, const char* prefix, int* m,
               std::string* why) {
     const int n_part = nm.part[1] ? 2 : 1;
@@ -386,9 +420,13 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
 int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI* op, exl3::Source** s, char* prefix,
             size_t np, int* m) {
     std::string why;
-    if (!parse_name(w->name, nm) || nm->kind == Name::kMoE) return RAD_E_UNSUPPORTED;
+    if (!parse_name(w->name, nm)) return RAD_E_UNSUPPORTED;
     if (nm->fused) { say(w->name, "ssm_in is served as ssm_qkv beside plain a/b"); return RAD_E_UNSUPPORTED; }
     if (!read_opts_i(o, n_o, op, &why)) { say(w->name, why); return RAD_E_INVAL; }
+    if (nm->kind == Name::kMoE && op->r16) {
+        say(w->name, "rows=r16: the experts' rows are natural (the R16 order is the output head's)");
+        return RAD_E_UNSUPPORTED;
+    }
     if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % EXL3_HAD || w->cols % EXL3_HAD ||
         (nm->stacked && w->rows % (2 * EXL3_HAD))) {
         say(w->name, "a [" + std::to_string(w->rows) + ", " + std::to_string(w->cols) + "] weight: EXL3 needs rows and "
