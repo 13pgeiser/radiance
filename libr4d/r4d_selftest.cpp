@@ -600,6 +600,31 @@ static int hip_ck(hipError_t e, const char* what, int line) {
     }
     return (int)e;
 }
+/* The child's device probe (r4d_device_probe): after RAD_E_DEVICE, every card the child sees is
+ * synchronised and asked for its last error, so a refusal libr4d reports as RAD_E_DEVICE (any
+ * exception R4D_TRY catches) is told from a card that faulted. The calling thread's device is put
+ * back. A wedged card hangs here, and the row's deadline kills the child. */
+static bool device_probe(std::string* what) {
+    int cur = 0, n = 0;
+    (void)hipGetDevice(&cur);
+    hipError_t e = hipGetDeviceCount(&n);
+    if (e != hipSuccess) {
+        if (what) *what = fmt("hipGetDeviceCount: %s", hipGetErrorName(e));
+        return false;
+    }
+    bool healthy = true;
+    for (int d = 0; d < n && healthy; ++d) {
+        if ((e = hipSetDevice(d)) == hipSuccess && (e = hipDeviceSynchronize()) == hipSuccess)
+            e = hipPeekAtLastError();
+        if (e != hipSuccess && hip_device_error(e)) {
+            if (what) *what = fmt("device %d: %s", d, hipGetErrorName(e));
+            healthy = false;
+        }
+    }
+    (void)hipSetDevice(cur);
+    return healthy;
+}
+
 #define st_memcpy(...)      hip_ck(hipMemcpy(__VA_ARGS__), "hipMemcpy", __LINE__)
 #define st_memcpy2d(...)    hip_ck(hipMemcpy2D(__VA_ARGS__), "hipMemcpy2D", __LINE__)
 #define st_memset(...)      hip_ck(hipMemset(__VA_ARGS__), "hipMemset", __LINE__)
@@ -36886,6 +36911,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        r4d_device_probe() = device_probe;
         device_phase(pl);
         if (!g_matched) skip(g_case, "no smoke case");
         std::string dev;

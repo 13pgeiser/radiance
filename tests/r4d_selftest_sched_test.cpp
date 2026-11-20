@@ -593,6 +593,53 @@ TEST(a_device_status_is_recorded_where_it_is_returned) {
     CHECK_EQ(g_calls, 5);
 }
 
+/* RAD_E_DEVICE is a fault only when the probe finds a card broken: libr4d returns it for a
+ * refusal a case provokes on purpose (a split given half its scratch, r4d_gemm_args.h R4D_TRY).
+ * No probe installed fails closed. */
+static bool g_probe_healthy = true;
+static int g_probes = 0;
+static bool fake_probe(std::string* what) {
+    ++g_probes;
+    if (!g_probe_healthy && what) *what = "device 1: hipErrorIllegalAddress";
+    return g_probe_healthy;
+}
+TEST(a_device_status_is_a_fault_only_when_the_probe_finds_a_broken_card) {
+    using L = R4DStatusGuard<int (*)(const void*, void*)>;
+    auto l = L::wrap(9, fake_launch, "gemm_mxfp4a8_decode");
+    std::string what;
+    r4d_device_fault_reset();
+    r4d_device_probe() = fake_probe;
+    g_probes = 0;
+    /* A refusal on a healthy card: the row's own result, the case decides ok or FAIL. */
+    g_probe_healthy = true;
+    g_rc = kR4DRadEDevice;
+    CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+    CHECK_EQ(g_probes, 1);
+    CHECK(!r4d_device_fault_seen(&what));
+    CHECK_EQ(r4d_child_exit(0, 0, r4d_device_fault_seen(nullptr)), (int)R4D_CH_OK);
+    /* Other statuses never probe. */
+    for (const int rc : { 0, -6, -1, -18 }) {
+        g_rc = rc;
+        CHECK_EQ(l(nullptr, nullptr), rc);
+    }
+    CHECK_EQ(g_probes, 1);
+    /* The same status with a broken card is a fault, named with what the probe found. */
+    g_probe_healthy = false;
+    g_rc = kR4DRadEDevice;
+    CHECK_EQ(l(nullptr, nullptr), kR4DRadEDevice);
+    REQUIRE(r4d_device_fault_seen(&what));
+    CHECK_EQ(what, std::string("gemm_mxfp4a8_decode returned RAD_E_DEVICE, then device 1: "
+                               "hipErrorIllegalAddress"));
+    CHECK_EQ(r4d_child_exit(0, 0, true), (int)R4D_CH_DEVICE);
+    /* No probe: fail closed. */
+    r4d_device_fault_reset();
+    r4d_device_probe() = nullptr;
+    CHECK(r4d_device_status_faulted("x", &what));
+    CHECK_EQ(what, std::string("x returned RAD_E_DEVICE"));
+    g_probe_healthy = true;
+    r4d_device_fault_reset();
+}
+
 /* The parent's side: exit 4 with nothing a pattern would catch is a fault and stops the pass;
  * an out-of-memory FAIL is retried, not a fault. */
 TEST(a_device_exit_status_stops_the_pass_and_oom_does_not) {

@@ -482,8 +482,8 @@ inline std::string r4d_fault_line(const std::string& out) {
 // ------------------------------------------------------------------ the scheduler
 
 // Child exit codes: 0 clean, 1 at least one FAIL, 2 only skips, 3 the child saw cards outside
-// its mask (it ran nothing), 4 the device or the runtime failed under it (a status that says so,
-// whatever the row printed). Anything else, or a signal, is a crash. Only 1 is a row result that
+// its mask (it ran nothing), 4 the device or the runtime failed under it (a sticky HIP error, or
+// RAD_E_DEVICE with a card the probe finds broken, whatever the row printed). Anything else, or a signal, is a crash. Only 1 is a row result that
 // may be run again; 3, 4 and crashes stop the run.
 enum { R4D_CH_OK = 0, R4D_CH_FAIL = 1, R4D_CH_SKIP = 2, R4D_CH_VIS = 3, R4D_CH_DEVICE = 4,
        R4D_CH_ORPHAN = 5 };
@@ -524,8 +524,9 @@ inline int r4d_child_parent_ok(const char* expected, bool registered, long ppid,
 // does not include the ABI, so the value is restated, and r4d_selftest.cpp checks it.
 constexpr int kR4DRadEDevice = -15;
 
-// A status's meaning where it is returned: RAD_E_DEVICE is a device fault. Every other negative
-// status (a shape refused, RAD_E_NOMEM, a mismatch the case reports) is the row's own result.
+// A status's meaning where it is returned: RAD_E_DEVICE says the device layer refused or faulted.
+// Every other negative status (a shape refused, RAD_E_NOMEM, a mismatch the case reports) is the
+// row's own result.
 inline bool r4d_rad_status_is_device(int rc) { return rc == kR4DRadEDevice; }
 
 // The child's record of a device or runtime fault: set from any thread (the collective cases run
@@ -558,6 +559,32 @@ inline void r4d_device_fault_reset() {
   f.what.clear();
 }
 
+// RAD_E_DEVICE alone does not tell a refusal from a fault: libr4d returns it for any exception an
+// entry point catches (R4D_TRY in r4d_gemm_args.h), a caller error that a case provokes on purpose
+// included. So the guard asks the probe: it checks every card the child sees for a sticky error
+// and returns false, with what it found, when one is broken. A healthy probe leaves the status as
+// the row's own result. With no probe installed (a host test, a build without HIP), the status
+// is a fault, as before: fail closed. A real fault also leaves a sticky error that the case's own
+// checked HIP calls report.
+using R4DDeviceProbe = bool (*)(std::string* what);
+inline R4DDeviceProbe& r4d_device_probe() {
+  static R4DDeviceProbe p = nullptr;
+  return p;
+}
+// Whether RAD_E_DEVICE from `who` is a device fault; when it is, `what` says why.
+inline bool r4d_device_status_faulted(const char* who, std::string* what) {
+  const std::string w = std::string(who ? who : "a row") + " returned RAD_E_DEVICE";
+  R4DDeviceProbe p = r4d_device_probe();
+  if (!p) {
+    if (what) *what = w;
+    return true;
+  }
+  std::string found;
+  if (p(&found)) return false;
+  if (what) *what = w + ", then " + found;
+  return true;
+}
+
 // The child's exit code: a device fault outranks the row's own FAIL and skip lines.
 inline int r4d_child_exit(int fails, int skips, bool device_fault) {
   if (device_fault) return R4D_CH_DEVICE;
@@ -565,8 +592,9 @@ inline int r4d_child_exit(int fails, int skips, bool device_fault) {
 }
 
 // Status guards for a plugin's entry points: `wrap(i, f, name)` returns a function with f's
-// signature that calls f and records RAD_E_DEVICE from it, so a launch or init that fails on the
-// device is caught however the case reports the status (or whether it prints it at all). Plain C
+// signature that calls f and records RAD_E_DEVICE from it when the probe finds a card broken, so a
+// launch or init that fails on the device is caught however the case reports the status (or
+// whether it prints it at all). Plain C
 // function pointers carry no context, so each slot `i` is its own instantiation, and a row past
 // the table's size cannot be wrapped: r4d_guard_rows_fit fails the static phase for such a
 // plugin, and a child refuses a row it could not wrap (r4d_guard_row_ok). Fn is the entry point's
@@ -606,8 +634,9 @@ template <class... A> struct R4DStatusGuard<int (*)(A...)> {
   }
   template <int I> static int call(A... a) {
     const int rc = real(I)(a...);
-    if (r4d_rad_status_is_device(rc))
-      r4d_device_fault_note(std::string(name(I) ? name(I) : "a row") + " returned RAD_E_DEVICE");
+    std::string what;
+    if (r4d_rad_status_is_device(rc) && r4d_device_status_faulted(name(I), &what))
+      r4d_device_fault_note(what);
     return rc;
   }
   template <int... I> static Fn slot(int i, std::integer_sequence<int, I...>) {
