@@ -307,7 +307,7 @@ void r4d_ar_host_free(long p);
 void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                                 long dtype, long stream, long nblocks, long nthreads, long drain,
-                                long acq, long stage = 0, long chain = 0);
+                                long acq, long stage = 0, long chain = 0, long coded = 0);
 // Same topology, with the wire payload Walsh-Hadamard rotated and quantised to 6 bits per element
 // in groups of 64 (plus a bf16 scale per group). Lossy; bf16 / fp16 payload only. loc_pack is this
 // rank's own packed copy, so the reduce folds exactly the bytes it sent.

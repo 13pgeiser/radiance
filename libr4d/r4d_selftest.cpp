@@ -30452,7 +30452,10 @@ static void ar_two_rank(const Plugin& pl, const std::vector<int>& devs, const ch
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!std::strstr(name, "_host") && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
 
     /* 8192 fp32 elements: whole 16-byte pushes, small enough to exercise the handshake rather
      * than the link. */
@@ -30564,7 +30567,10 @@ static void ar_two_rank_sweep(const Plugin& pl, const std::vector<int>& devs, co
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!std::strstr(name, "_host") && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
     std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
     ta.join();
@@ -30589,7 +30595,10 @@ static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, con
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!std::strstr(name, "_host") && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     pl.pin_late_push(1);
     ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
     std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
@@ -30606,6 +30615,163 @@ static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, con
        "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch) + ", " +
        std::to_string(a.bad + b.bad) + " elements wrong");
     if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
+}
+
+static uint16_t ar_hc_coded_bits(int pat, int rank, int64_t i, uint64_t r);
+
+static void ar_two_rank_bf16_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    const std::string nm = std::string(name) + " bf16 forms";
+    if (!row) { ok(nm.c_str(), false, "row absent"); return; }
+    if (devs.size() < 2) { skip(nm.c_str(), "fewer than two gfx1201 cards"); return; }
+    if (!std::strstr(name, "_host") && !ar_peer_path_ok(devs, 2)) {
+        skip(nm.c_str(), "no peer path between the cards (device.p2p)");
+        return;
+    }
+    if (!pl.pin_late_push || !pl.pin_ar_stages || !pl.pin_ar_form) {
+        skip(nm.c_str(), "pin hooks absent");
+        return;
+    }
+
+    struct BfShape { int64_t numel; int pat; const char* tag; };
+    const BfShape shapes[] = {
+        { 384,          2, "384 non-wave paths" },
+        { 1L * 2304,    0, "M1 uniform" },
+        { 2L * 2304,    1, "M2 rough" },
+        { 8L * 2304,    2, "M8 paths" },
+        { 64L * 2304,   2, "M64 paths" },
+        { 256L * 2304,  1, "M256 rough" },
+        { 1024L * 2304, 2, "M1024 paths" },
+        { 4096L * 2304, 2, "M4096 paths" },
+    };
+    int64_t max_numel = 0;
+    for (const auto& s : shapes) max_numel = std::max(max_numel, s.numel);
+
+    /* Arms: 0=plain ref, 1=reg(form=1), 2=coded S=0, 3=coded S=3, 4=coded S=8, 5=coded S=16,
+     * 6=coded late_push, 7=mixed sequence in-place + out-of-place */
+    struct Arm { const char* desc; int form; int coded; int stages; int late; bool mixed; };
+    const Arm arms[] = {
+        { "plain ref",                0, 0, -1, 0, false },
+        { "register form",            1, 0, -1, 0, false },
+        { "coded single-phase",      -1, 1,  0, 0, false },
+        { "coded staged S=3",        -1, 1,  3, 0, false },
+        { "coded staged S=8",        -1, 1,  8, 0, false },
+        { "coded staged S=16",       -1, 1, 16, 0, false },
+        { "coded late_push (drain4)",-1, 1,  0, 1, false },
+        { "mixed+inplace sequence",  -1, 1,  8, 0, true  },
+    };
+    constexpr int kNShapes = (int)(sizeof(shapes) / sizeof(shapes[0]));
+    constexpr int kNArms   = (int)(sizeof(arms) / sizeof(arms[0]));
+
+    struct WorkerRes {
+        int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+        std::vector<std::vector<uint16_t>> out;
+    };
+    std::vector<WorkerRes> results[(size_t)kNArms];
+
+    for (int arm = 0; arm < kNArms; ++arm) {
+        pl.pin_ar_form(arms[arm].form);
+        pl.pin_ar_stages(arms[arm].stages);
+        pl.pin_late_push(arms[arm].late);
+        results[arm].resize(2);
+
+        auto run_rank = [&](int r) {
+            WorkerRes& res = results[arm][(size_t)r];
+            res.out.resize(kNShapes);
+            if (st_set_device(devs[(size_t)r]) != hipSuccess) { res.rc_init = RAD_E_DEVICE; return; }
+            std::vector<RadParam> ps_init = {
+                PI("world_size", 2), PI("numel", max_numel), PS("dtype", "bf16"), PI("exact", 1),
+            };
+            void* inst = nullptr;
+            res.rc_init = row->init(ps_init.data(), (int)ps_init.size(), r, 2, &inst);
+            if (res.rc_init != RAD_OK) return;
+
+            /* The host side of every copy is pinned. HIP pins a large pageable buffer in place for
+             * the copy engine, and with both ranks' threads doing so at once the engine's write
+             * into it faults now and then (SDMA0 permission fault at the 18.9 MB shape, about one
+             * run in four; none with GPU_PINNED_MIN_XFER_SIZE past the message). */
+            void *d_in = nullptr, *d_out = nullptr, *h_pin = nullptr;
+            if (hipMalloc(&d_in, (size_t)max_numel * 2) != hipSuccess ||
+                hipMalloc(&d_out, (size_t)max_numel * 2) != hipSuccess ||
+                hipHostMalloc(&h_pin, (size_t)max_numel * 2, hipHostMallocDefault) != hipSuccess) {
+                res.rc_launch = RAD_E_NOMEM;
+                if (d_in) st_free(d_in);
+                if (d_out) st_free(d_out);
+                if (row->fini) row->fini(inst);
+                return;
+            }
+            uint16_t* const h = static_cast<uint16_t*>(h_pin);
+            for (int si = 0; si < kNShapes && res.rc_launch == RAD_OK; ++si) {
+                const int64_t numel = shapes[si].numel;
+                uint64_t rs = 0x517cc1b727220a95ull ^ ((uint64_t)(r + 1) * 1315423911ull) ^ (uint64_t)si;
+                auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+                for (int64_t i = 0; i < numel; ++i)
+                    h[(size_t)i] = ar_hc_coded_bits(shapes[si].pat, r, i, rnd());
+                st_memcpy(d_in, h, (size_t)numel * 2, hipMemcpyHostToDevice);
+                st_memset(d_out, 0, (size_t)numel * 2);
+
+                auto launch_once = [&](void* in_p, void* out_p, int coded_pin) {
+                    RadTensor ts[2] = { T(in_p, RAD_BF16, { numel }), T(out_p, RAD_BF16, { numel }) };
+                    std::vector<RadParam> lp = {
+                        PI("world_size", 2), PI("numel", numel), PS("dtype", "bf16"),
+                        PI("exact", 1), PI("coded", coded_pin),
+                    };
+                    RadArgs a;
+                    std::memset(&a, 0, sizeof(a));
+                    a.t = ts; a.n_t = 2;
+                    a.p = lp.data(); a.n_p = (int)lp.size();
+                    a.instance = inst; a.rank = r; a.world_size = 2;
+                    return row->launch(&a, nullptr);
+                };
+
+                if (!arms[arm].mixed) {
+                    res.rc_launch = launch_once(d_in, d_out, arms[arm].coded);
+                    st_stream_sync(nullptr);
+                    st_memcpy(h, d_out, (size_t)numel * 2, hipMemcpyDeviceToHost);
+                    res.out[(size_t)si].assign(h, h + numel);
+                } else {
+                    /* Mixed sequence on one ArInst: reg -> coded staged -> plain -> in-place reg/coded */
+                    res.rc_launch = launch_once(d_in, d_out, 0);
+                    if (res.rc_launch == RAD_OK) res.rc_launch = launch_once(d_in, d_out, 1);
+                    if (res.rc_launch == RAD_OK) res.rc_launch = launch_once(d_in, d_out, 0);
+                    if (res.rc_launch == RAD_OK) {
+                        /* In-place final pass on d_in */
+                        res.rc_launch = launch_once(d_in, d_in, numel >= 256L * 1024L ? 1 : 0);
+                    }
+                    st_stream_sync(nullptr);
+                    st_memcpy(h, d_in, (size_t)numel * 2, hipMemcpyDeviceToHost);
+                    res.out[(size_t)si].assign(h, h + numel);
+                }
+            }
+            st_free(d_in);
+            st_free(d_out);
+            hip_ck(hipHostFree(h_pin), "hipHostFree", __LINE__);
+            if (row->fini) row->fini(inst);
+        };
+        std::thread t0(run_rank, 0), t1(run_rank, 1);
+        t0.join(); t1.join();
+    }
+    pl.pin_ar_stages(-1);
+    pl.pin_ar_form(-1);
+    pl.pin_late_push(0);
+
+    for (int arm = 0; arm < kNArms; ++arm) {
+        const bool ran_ok = results[arm][0].rc_init == RAD_OK && results[arm][1].rc_init == RAD_OK &&
+                            results[arm][0].rc_launch == RAD_OK && results[arm][1].rc_launch == RAD_OK;
+        ok((nm + ": " + arms[arm].desc + " launched").c_str(), ran_ok);
+        if (!ran_ok || arm == 0) continue;
+        int64_t bad = 0;
+        for (int si = 0; si < kNShapes; ++si) {
+            for (int r = 0; r < 2; ++r) {
+                const auto& ref = results[0][(size_t)r].out[(size_t)si];
+                const auto& got = results[arm][(size_t)r].out[(size_t)si];
+                for (size_t i = 0; i < ref.size(); ++i)
+                    if (ref[i] != got[i]) ++bad;
+            }
+        }
+        ok((nm + ": " + arms[arm].desc + " bit-exact vs plain").c_str(), bad == 0,
+           std::to_string(bad) + " elements differ");
+    }
 }
 
 /* ------------------------------------------------------------------ the two-rank all-gather */
@@ -30678,7 +30844,10 @@ static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, cons
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!std::strstr(name, "_host") && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
 
     const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
     ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel };
@@ -37581,6 +37750,7 @@ static void device_phase(const Plugin& pl) {
                     ar_two_rank(pl, devs, n.c_str());
                     ar_two_rank_sweep(pl, devs, n.c_str());
                     ar_two_rank_late(pl, devs, n.c_str());
+                    ar_two_rank_bf16_forms(pl, devs, n.c_str());
                 } else {
                     gather_two_rank(pl, devs, n.c_str());
                 }

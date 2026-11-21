@@ -295,10 +295,10 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->esize = r4d_ar_esize(dtype_code);
     in->max_numel = (long)max_numel;
     in->slot_bytes = align16((long)max_numel * in->esize);
-    /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
-     * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
-     * more than the message. */
-    if (world == 2 && dtype_code == 0 && !host) {
+    /* A two-rank bf16 slot also holds the coded form of its largest message (the fused writes and
+     * 2-rank exact one-shot coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte
+     * word, 1/128 more than the message. Sized for both P2P and host mailbox (and its mirror). */
+    if (world == 2 && dtype_code == 0) {
         const long coded = align16(r4d_ar_coded2_bytes(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
@@ -912,17 +912,39 @@ extern "C" int r4d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
 
 /* ------------------------------------------------------------------ 2-rank one-shot */
 
+enum { R4D_AR_CODED_MIN_BYTES = 512 * 1024 };
+enum { R4D_AR_CODED_NB_CAP = 48, R4D_AR_CODED_THREADS = 1024 };
+static long long ar_coded_min_bytes() { return (long long)R4D_AR_CODED_MIN_BYTES; }
+
 extern "C" int r4d_rad_ar_oneshot_2rank_exact(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 0);
     if (rc != RAD_OK) return rc;
     if (c.in->world != 2) return RAD_E_SHAPE;
+    const long words16 = c.numel * c.in->esize / 16;
+    const long long msg_b = (long long)c.numel * c.in->esize;
+    long coded = 0;
+    if (c.in->dtype == 0 && words16 > 0 && (words16 % 32) == 0 &&
+        r4d_ar_coded2_bytes(words16) <= c.in->slot16 * 16) {
+        const long long pin = r4d_geti_or(a, "coded", -1);
+        coded = (pin >= 0) ? (pin != 0 ? 1L : 0L) : (msg_b >= ar_coded_min_bytes() ? 1L : 0L);
+    }
+    if (coded) {
+        R4dArCfg cfgv;
+        r4d_cfg_ar(a, &cfgv);
+        c.nthreads = R4D_AR_CODED_THREADS;
+        if (cfgv.nblocks <= 0) {
+            int nb = nb_for(words16, R4D_AR_CODED_NB_CAP);
+            if (nb > c.in->max_blocks) nb = c.in->max_blocks;
+            c.nblocks = nb;
+        }
+    }
     R4D_TRY("ar_oneshot_2rank_exact",
         r4d_ar_oneshot_2rank_exact(c.in->peer_scratch[0], c.in->my_scratch,
                                    c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
                                    c.in->slot16, c.inp, c.out, c.numel, c.in->dtype,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.in->my_stage, ar_chain(a, c.numel)));
+                                   c.in->my_stage, ar_chain(a, c.numel), coded));
     return RAD_OK;
 }
 
@@ -964,18 +986,7 @@ enum { R4D_AR_WHT6_FUSED_THREADS = 512 };
  * 12.16 and 12.13 bits a value.
  *
  * `coded` (0 or 1), a launch parameter no declaration carries, pins one launch: r4d_selftest's
- * arms. */
-enum { R4D_AR_CODED_MIN_BYTES = 512 * 1024 };
-
-/* The coded form's grid. Its blocks code and decode in waves of 32 words, so it runs 1024 threads
- * a block whatever the row's tuned `nthreads` (at 512 a 10 MiB reduction takes 536 us against 435),
- * and with a quarter of the bytes off the link the memory behind it shows: up to 48 blocks instead
- * of 24 (the gather form at 2048 rows 559 us at 24 blocks and 513 at 48, at 192 rows 53 and 42;
- * 3% slower at 384 to 512 rows, nothing else). Part of the table's 0.75 and 0.71 is that grid: the
- * plain gather at 192 rows takes 59 us at 24 blocks and 49 at 48, where coding alone gives 0.87. */
-enum { R4D_AR_CODED_NB_CAP = 48, R4D_AR_CODED_THREADS = 1024 };
-
-static long long ar_coded_min_bytes() { return (long long)R4D_AR_CODED_MIN_BYTES; }
+ * arms. (`R4D_AR_CODED_*` and `ar_coded_min_bytes` live above `r4d_rad_ar_oneshot_2rank_exact`.) */
 
 /* Whether a fused write of `words16` 16-byte words takes the coded push: asked for (the floor, or
  * the launch's `coded`) and fitting the form (r4d_ar_coded2_ok; the gather's launcher adds its

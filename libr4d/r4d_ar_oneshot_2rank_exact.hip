@@ -572,6 +572,27 @@ __device__ __forceinline__ unsigned r4d_arc2_sum(const R4dArc2& s, int k0) {
     h += r4d_archk_mix(s.spill[k0 + lane], R4D_ARC2_SPILL + (unsigned)(k0 + lane));
   return h;
 }
+template <bool MIRROR>
+__device__ __forceinline__ unsigned r4d_arc2_sum_keep(const R4dArc2& s, int k0, long md) {
+  const int lane = (int)(threadIdx.x & 31u);
+  const unsigned bw = s.bases[k0 >> 5];
+  if constexpr (MIRROR) {
+    if (lane == 0)
+      *reinterpret_cast<unsigned*>(reinterpret_cast<uintptr_t>(&s.bases[k0 >> 5]) + md) = bw;
+  }
+  unsigned h = lane == 0 ? r4d_archk_mix(bw, R4D_ARC2_BASES + (unsigned)(k0 >> 5)) : 0u;
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const unsigned at = 3u * (unsigned)k0 + (unsigned)(32 * j + lane);
+    const unsigned pv = MIRROR ? r4d_archk_keep(&s.packed[at], md) : s.packed[at];
+    h += r4d_archk_mix(pv, at);
+  }
+  if (((bw >> ((lane >> 3) * 8)) & 0xffu) == 0xFFu) {
+    const unsigned sv = MIRROR ? r4d_archk_keep(&s.spill[k0 + lane], md) : s.spill[k0 + lane];
+    h += r4d_archk_mix(sv, R4D_ARC2_SPILL + (unsigned)(k0 + lane));
+  }
+  return h;
+}
 // This lane's chunk of the wave's chunks [k0, k0 + 32) back from a slot; every lane calls.
 __device__ __forceinline__ int4 r4d_arc2_get(const R4dArc2& s, int k0) {
   const int lane = (int)(threadIdx.x & 31u);
@@ -1213,11 +1234,182 @@ void r4d_ar_ipc_enable_peer(long peer) {
     throw std::runtime_error(std::string("enable_peer: ") + hipGetErrorString(e));
 }
 
+static inline bool ar_exact_coded_ok(long n16, long slot_stride16) {
+  return n16 > 0 && (n16 % 32) == 0 && r4d_arc2_bytes(n16) <= (size_t)slot_stride16 * 16;
+}
+
+template <typename T, int LANES, class CH>
+__global__ void r4d_ar_oneshot_2rank_exact_reg_kernel(
+    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int slot_stride16, int drain, unsigned int nbw) {
+  r4d_ar_link_wake(peer_flags, nbw);
+  if (CH::on) r4d_chain_wait();
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  int end = start + w; if (end > n16) end = n16;
+  const int k = start + tid;
+  const bool live = k < end;
+  const int4 v = live ? in4[k] : make_int4(0, 0, 0, 0);
+
+  r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+  int4* ps = peer_base + (size_t)slot * slot_stride16;
+  const int4* ms = my_base + (size_t)slot * slot_stride16;
+
+  int4 m = make_int4(0, 0, 0, 0);
+  r4d_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
+      [&](unsigned int& hh) {
+        if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * (unsigned)k); }
+      },
+      [&](unsigned int& hh) {
+        if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * (unsigned)k); }
+      });
+  if (live) out4[k] = vadd<T, LANES>(v, m);
+  if (CH::on) r4d_chain_done();
+}
+
+template <bool MIRROR, class CH>
+__global__ void r4d_ar_oneshot_2rank_exact_coded_kernel(
+    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
+  if (CH::on) r4d_chain_wait();
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int slot = (int)s_slot;
+  const char* ms_raw = reinterpret_cast<const char*>(my_base + (size_t)slot * slot_stride16);
+  const R4dArc2 ps = r4d_arc2_at(peer_base + (size_t)slot * slot_stride16, n16);
+  const R4dArc2 ms = r4d_arc2_at(ms_raw, n16);
+  const long md = MIRROR ? r4d_archk_md(stage, my_base) : 0L;
+  const R4dArc2 ms_dec = MIRROR ? r4d_arc2_at(r4d_archk_moved(ms_raw, md), n16) : ms;
+
+  const int w = ((n16 + nb - 1) / nb + 31) & ~31;
+  int start = b * w; if (start > n16) start = n16;
+  int end = start + w; if (end > n16) end = n16;
+  const int lane = tid & 31;
+  unsigned int hck = 0u;
+
+  if (drain == 4) {
+    if (tid == 0) store_sys_rel(&peer_flags[b], s);
+    const unsigned long long t0 = wall_clock64();
+    while (wall_clock64() - t0 < 2000ull) __builtin_amdgcn_s_sleep(8);
+  }
+  for (int k = start + tid; k < end; k += nt)
+    hck += r4d_arc2_put(ps, k - lane, in4[k]);
+  r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s, drain == 4);
+  if (drain == 1) __threadfence_system();
+  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  __syncthreads();
+  if (tid == 0) {
+    if (drain == 2) __threadfence_system();
+    if (drain != 4) store_sys_rel(&peer_flags[b], s);
+    unsigned long long z = 0;
+    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+    }
+  }
+  __syncthreads();
+  if (acq) __threadfence_system();
+  r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
+    for (int k = start + tid; k < end; k += nt)
+      hh += r4d_arc2_sum_keep<MIRROR>(ms, k - lane, md);
+  });
+  for (int k = start + tid; k < end; k += nt)
+    out4[k] = vadd<__hip_bfloat16, 8>(in4[k], r4d_arc2_get(ms_dec, k - lane));
+  if (CH::on) r4d_chain_done();
+}
+
+template <bool MIRROR, class CH>
+__global__ void r4d_ar_oneshot_2rank_exact_coded_staged_kernel(
+    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    int n16, int slot_stride16, int drain, int acq, unsigned int nbw, long stage, int S) {
+  if (CH::on) r4d_chain_wait();
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seqv[R4D_ARC_STAGES_MAX], s_slot;
+  {
+    unsigned int* const par = seq_ctrs + nbw;
+    const unsigned int pt = nt > 32 ? 32u : 0u;
+    if (tid < S) s_seqv[tid] = atomicAdd(&seq_ctrs[b * S + tid], 1u) + 1u;
+    if ((unsigned)tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
+    for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
+    r4d_lds_barrier();
+  }
+  const int slot = (int)s_slot;
+  const char* ms_raw = reinterpret_cast<const char*>(my_base + (size_t)slot * slot_stride16);
+  const R4dArc2 ps = r4d_arc2_at(peer_base + (size_t)slot * slot_stride16, n16);
+  const R4dArc2 ms = r4d_arc2_at(ms_raw, n16);
+  const long md = MIRROR ? r4d_archk_md(stage, my_base) : 0L;
+  const R4dArc2 ms_dec = MIRROR ? r4d_arc2_at(r4d_archk_moved(ms_raw, md), n16) : ms;
+
+  const int w = ((n16 + nb - 1) / nb + 31) & ~31;
+  int start = b * w; if (start > n16) start = n16;
+  int end = start + w; if (end > n16) end = n16;
+  const int ws = ((w + S - 1) / S + 31) & ~31;
+  const int lane = tid & 31;
+  auto lo_of = [&](int j) { const int x = start + j * ws; return x < end ? x : end; };
+
+  auto push = [&](int j) -> unsigned int {
+    unsigned int hck = 0u;
+    const int e = lo_of(j + 1);
+    for (int k = lo_of(j) + tid; k < e; k += nt)
+      hck += r4d_arc2_put(ps, k - lane, in4[k]);
+    return hck;
+  };
+  auto publish = [&](int j, unsigned int hck) {
+    const unsigned int v = (unsigned)(b * S + j);
+    r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, v, s_seqv[j]);
+    if (drain == 1) __threadfence_system();
+    else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+      if (drain == 2) __threadfence_system();
+      store_sys_rel(&peer_flags[v], s_seqv[j]);
+    }
+  };
+  auto fold = [&](int j) {
+    const unsigned int v = (unsigned)(b * S + j);
+    const unsigned int sq = s_seqv[j];
+    const int s0 = lo_of(j), e = lo_of(j + 1);
+    if (tid == 0) {
+      unsigned long long z = 0;
+      while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[v], __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
+        if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+        __builtin_amdgcn_s_sleep(1);
+      }
+    }
+    __syncthreads();
+    if (acq) __threadfence_system();
+    r4d_archk_wait(my_flags, nbw, (unsigned)slot, v, sq, [&](unsigned int& hh) {
+      for (int k = s0 + tid; k < e; k += nt)
+        hh += r4d_arc2_sum_keep<MIRROR>(ms, k - lane, md);
+    });
+    for (int k = s0 + tid; k < e; k += nt)
+      out4[k] = vadd<__hip_bfloat16, 8>(in4[k], r4d_arc2_get(ms_dec, k - lane));
+  };
+
+  publish(0, push(0));
+  for (int j = 1; j < S; ++j) {
+    const unsigned int hck = push(j);
+    fold(j - 1);
+    publish(j, hck);
+  }
+  fold(S - 1);
+  if (CH::on) r4d_chain_done();
+}
+
 void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags,
                             long my_flags, long seq_ctrs, long slot_stride16,
                             long inp, long out, long n_elem, long dtype,
                             long stream_i, long nblocks, long nthreads,
-                            long drain, long acq, long stage, long chain) {
+                            long drain, long acq, long stage, long chain, long coded) {
   hipStream_t st = (hipStream_t)stream_i;
   const int esize = (dtype == 2) ? 4 : 2;
   const long nbytes = (long)n_elem * esize;
@@ -1239,6 +1431,48 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
   // Tests only: every push lands after its flag (drain 4 above). Not in the tuning table, so no
   // tuner can pick it.
   if (g_ar_late_push) drain = 4;
+
+  if (coded && dtype == 0 && ar_exact_coded_ok(n16, slot_stride16)) {
+    if (nb > n16 / 32) nb = n16 / 32;
+    const int S = (drain == 4) ? 0 : ar_coded_stages(n16, nb, nbw, false);
+    const bool mirror = stage != 0;
+#define LKC(CH_, MIR_) r4d_ar_oneshot_2rank_exact_coded_kernel<MIR_, CH_><<<nb, nt, 0, st>>>( \
+    (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,              \
+    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,                    \
+    (int)slot_stride16, (int)drain, (int)acq, nbw, stage)
+#define LKCS(CH_, MIR_) r4d_ar_oneshot_2rank_exact_coded_staged_kernel<MIR_, CH_><<<nb, nt, 0, st>>>( \
+    (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,                     \
+    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,                           \
+    (int)slot_stride16, (int)drain, (int)acq, nbw, stage, S)
+    if (S >= 2) {
+      if (mirror) { if (chain) LKCS(r4dchain, true);  else LKCS(R4dUnchained, true);  }
+      else        { if (chain) LKCS(r4dchain, false); else LKCS(R4dUnchained, false); }
+    } else {
+      if (mirror) { if (chain) LKC(r4dchain, true);  else LKC(R4dUnchained, true);  }
+      else        { if (chain) LKC(r4dchain, false); else LKC(R4dUnchained, false); }
+    }
+#undef LKCS
+#undef LKC
+    return;
+  }
+
+  /* The register form, P2P instances only like the fused writes' (ar_reg_form): its
+   * handshake has no mirror, and on a host mailbox it hangs (ar_two_rank_late, ~1 run in 3). */
+  if (!acq && !stage && g_ar_form != 0 && (n16 + nb - 1) / nb <= nt) {
+#define LKR(T, LN, CH_) r4d_ar_oneshot_2rank_exact_reg_kernel<T, LN, CH_><<<nb, nt, 0, st>>>( \
+    (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,               \
+    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,                     \
+    (int)slot_stride16, (int)drain, nbw)
+#define LR(T, LN) do { if (chain) LKR(T, LN, r4dchain); else LKR(T, LN, R4dUnchained); } while (0)
+    if (dtype == 0) LR(__hip_bfloat16, 8);
+    else if (dtype == 1) LR(__half, 8);
+    else if (dtype == 2) LR(float, 4);
+    else throw std::runtime_error("all_reduce: bad dtype");
+#undef LR
+#undef LKR
+    return;
+  }
+
 #define LK(T, LN, CH_) r4d_ar_oneshot_2rank_exact_kernel<T, LN, CH_><<<nb, nt, 0, st>>>(   \
     (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,        \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,              \
