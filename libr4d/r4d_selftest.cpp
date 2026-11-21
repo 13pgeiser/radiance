@@ -24747,6 +24747,170 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     moe_dec_variants(pl, r4, a4, d_y, (size_t)(Tr * N), fk2, what4);
 }
 
+/* moe_gemm_q at nvfp4a8i8 (r4d_moe_nvfp4.hip) on the card: NVFP4 experts stored as the hooks leave
+ * them (codes as shipped, the E4M3 scales and each expert's f32 level in one blob), against an int8
+ * activation at one f32 scale per `ag` of K, held to an f64 host decode of the same planes: value
+ * e2m1 * e4m3 * level, times the activation. Two classes, a token-order gather, and a dropped tail. */
+static void moe_nvfp4_case(const Plugin& pl, int64_t Tr, int64_t N, int64_t K, int64_t ne,
+                           int64_t top_k, int64_t ag) {
+    const std::string what = "moe_gemm_nvfp4a8i8 vs a host decode (T=" + std::to_string(Tr) +
+                             ", N " + std::to_string(N) + ", K " + std::to_string(K) + ", " +
+                             std::to_string(ne) + " experts, top " + std::to_string(top_k) +
+                             ", a scale per " + std::to_string(ag) + ")";
+    const RadKernelInfo* r = find(pl, "moe_gemm_nvfp4a8i8");
+    if (!r || !r->layout || !r->relayout) {
+        ok(what.c_str(), false, "row or hooks absent");
+        return;
+    }
+    const int64_t M = (Tr + top_k - 1) / top_k, kb = K / ag, kg = K / 16;
+    const int64_t nec[2] = { (ne + 1) / 2, ne / 2 };
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
+                                 PI("group", ag), PS("dtype", "nvfp4a8i8") };
+
+    /* Each expert's planes: e2m1 codes, E4M3 scales per 16 of K, and its level (a binade apart). */
+    RadEncoding enc;
+    rad_enc_clear(&enc);
+    rad_enc_copy_str(enc.scheme, "affine");
+    rad_enc_add_plane(&enc, "codes", RAD_FP4E2M1, 1, 1);
+    rad_enc_add_plane(&enc, "scale", RAD_F8E4M3, 1, 16);
+    rad_enc_add_plane(&enc, "scale.1", RAD_F32, 0, 0);
+    std::vector<float> sv((size_t)(ne * N * kg)), lev((size_t)ne);
+    std::vector<uint8_t> wq[2], ws[2];
+    for (int c = 0; c < 2; ++c) {
+        wq[c].assign((size_t)(std::max<int64_t>(1, nec[c]) * N * K / 2), 0);
+        ws[c].assign((size_t)(std::max<int64_t>(1, nec[c]) * (N + 1) * kg), 0);
+    }
+    for (int64_t e = 0; e < ne; ++e) {
+        lev[(size_t)e] = 0.5f + 0.25f * (float)e;
+        Planes p;
+        p.enc = enc;
+        p.size(N, K);
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t k = 0; k < K; ++k)
+                rad_store_code(p.data[0].data() + n * p.row_bytes(0), RAD_FP4E2M1, k,
+                               (int)((e * 7 + n * 5 + k * 3) % 16));
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t g = 0; g < kg; ++g) {
+                const float v = std::ldexp(1.0f, (int)((e + n + g) % 4) - 2);
+                rad_store_f32(p.data[1].data(), RAD_F8E4M3, n * kg + g, v);
+                sv[(size_t)((e * N + n) * kg + g)] = v;
+            }
+        rad_store_f32(p.data[2].data(), RAD_F32, 0, lev[(size_t)e]);
+        const int c = (int)(e & 1), x = (int)(e / 2);
+        std::vector<uint8_t> w, sc;
+        if (stored(r, lp, 2 + 4 * c, p, { "codes" }, &w) != RAD_E_UNSUPPORTED ||
+            stored(r, lp, 3 + 4 * c, p, { "scale", "scale.1" }, &sc) != RAD_OK) {
+            ok(what.c_str(), false, "the stored planes do not relayout");
+            return;
+        }
+        std::memcpy(wq[c].data() + (size_t)x * N * K / 2, w.data(), w.size());
+        std::memcpy(ws[c].data() + (size_t)x * (N + 1) * kg, sc.data(), sc.size());
+    }
+
+    /* The activation: int8 codes both signs along a row, one scale per (row, ag) that varies. */
+    std::vector<int8_t> aq((size_t)(M * K));
+    std::vector<float>  as((size_t)(M * kb));
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t g = 0; g < kb; ++g)
+            as[(size_t)(m * kb + g)] = 0.011f + 0.003f * (float)g + 0.0007f * (float)(m % 11);
+        for (int64_t k = 0; k < K; ++k) aq[(size_t)(m * K + k)] = (int8_t)(((m * 13 + k * 29) % 255) - 127);
+    }
+
+    /* Uneven runs and a dropped tail, token order: sorted slot f names token f / top_k. */
+    std::vector<int32_t> off((size_t)(ne + 1), 0), sorted((size_t)Tr, -1);
+    const int64_t live = Tr - 3;
+    for (int64_t e = 0; e <= ne; ++e) off[(size_t)e] = (int32_t)((live * e) / ne);
+    off[(size_t)ne] = (int32_t)live;
+    for (int64_t i = 0; i < live; ++i) sorted[(size_t)i] = (int32_t)((i * 7 + 3) % (M * top_k));
+
+    /* The reference, in f64 over the same planes. */
+    std::vector<double> ref((size_t)(Tr * N), 0.0);
+    for (int64_t i = 0; i < live; ++i) {
+        const int32_t f = sorted[(size_t)i];
+        if (f < 0) continue;
+        int64_t e = 0;
+        while (e + 1 < ne && off[(size_t)(e + 1)] <= i) ++e;
+        const int64_t tok = f / top_k;
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < K; ++k) {
+                const int c = (int)(e & 1);
+                const int64_t x = e / 2;
+                const uint8_t byte = wq[c][(size_t)(x * N * K / 2 + n * K / 2 + k / 2)];
+                const uint8_t nib = (uint8_t)(k & 1 ? byte >> 4 : byte & 15);
+                const double sc = (double)sv[(size_t)((e * N + n) * kg + k / 16)];
+                acc += (double)rad_fp4e2m1_to_f32(nib) * sc * (double)lev[(size_t)e] *
+                       (double)aq[(size_t)(tok * K + k)] * (double)as[(size_t)(tok * kb + k / ag)];
+            }
+            ref[(size_t)(i * N + n)] = acc;
+        }
+    }
+
+    void* d_a  = dalloc(aq.size());
+    void* d_as = dalloc(as.size() * 4);
+    void* d_w[2]  = { dalloc(wq[0].size()), dalloc(wq[1].size()) };
+    void* d_ws[2] = { dalloc(ws[0].size()), dalloc(ws[1].size()) };
+    void* d_s  = dalloc(sorted.size() * 4);
+    void* d_o  = dalloc(off.size() * 4);
+    void* d_y  = dalloc((size_t)(Tr * N * 2));
+    st_memcpy(d_a,  aq.data(), aq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_as, as.data(), as.size() * 4, hipMemcpyHostToDevice);
+    for (int c = 0; c < 2; ++c) {
+        st_memcpy(d_w[c], wq[c].data(), wq[c].size(), hipMemcpyHostToDevice);
+        st_memcpy(d_ws[c], ws[c].data(), ws[c].size(), hipMemcpyHostToDevice);
+    }
+    st_memcpy(d_s, sorted.data(), sorted.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_o, off.data(), off.size() * 4, hipMemcpyHostToDevice);
+    {
+        std::vector<uint16_t> junk((size_t)(Tr * N), 0x7f7fu);
+        st_memcpy(d_y, junk.data(), junk.size() * 2, hipMemcpyHostToDevice);
+    }
+    std::vector<RadTensor> ts = {
+        T(d_a,    RAD_I8,       { M, K }),
+        T(d_as,   RAD_F32,      { M, kb }),
+        T(d_w[0], RAD_FP4E2M1,  { std::max<int64_t>(1, nec[0]), N, K }),
+        T(d_ws[0], RAD_U8,      { std::max<int64_t>(1, nec[0]), N + 1, kg }),
+        T(d_s,    RAD_I32,      { Tr }),
+        T(d_o,    RAD_I32,      { ne + 1 }),
+        T(d_w[1], RAD_FP4E2M1,  { std::max<int64_t>(1, nec[1]), N, K }),
+        T(d_ws[1], RAD_U8,      { std::max<int64_t>(1, nec[1]), N + 1, kg }),
+        T(d_y,    RAD_BF16,     { Tr, N }),
+    };
+    std::vector<RadParam> ps = {
+        PI("M", M), PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K), PI("parts", 1),
+        PI("n_expert", ne), PI("top_k", top_k), PI("group", ag), PS("a_order", "token"),
+        PS("dtype", "nvfp4a8i8"),
+    };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data();
+    a.n_t = (int)ts.size();
+    a.p = ps.data();
+    a.n_p = (int)ps.size();
+    const int rc = r->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    if (rc != RAD_OK) {
+        ok(what.c_str(), false, "launch rc=" + std::to_string(rc));
+        return;
+    }
+    std::vector<uint16_t> got((size_t)(Tr * N));
+    st_memcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost);
+    int64_t bad = 0;
+    double worst = 0.0;
+    for (int64_t i = 0; i < Tr; ++i)
+        for (int64_t n = 0; n < N; ++n) {
+            const double want = ref[(size_t)(i * N + n)];
+            const uint32_t u = (uint32_t)got[(size_t)(i * N + n)] << 16;
+            float gf;
+            std::memcpy(&gf, &u, 4);
+            const double err = std::fabs((double)gf - want);
+            if (!(err <= 0.004 * std::fabs(want) + 1e-3)) ++bad;
+            if (!(err <= worst)) worst = err;
+        }
+    ok(what.c_str(), bad == 0, std::to_string(bad) + " of " + std::to_string(Tr * N) +
+                               " elements off, worst abs error " + std::to_string(worst));
+}
+
 static void moe_w6_cases(const Plugin& pl) {
     const MoeW4Shape sh[] = {
         { "w6 gate/up", 256, 256, 128, 256, 2, 5 },
@@ -34817,6 +34981,12 @@ static void device_phase(const Plugin& pl) {
             { "down, sorted rows, 512:256 x K 256:128", 512, 256, 256, 128, 1, 10, true },
             { "512 experts, down, sorted rows, 256 x K 128", 256, 128, 256, 128, 1, 512, true },
         };
+        if (sel("moe_gemm_nvfp4a8i8")) {
+            if (!g_case) std::printf("\nthe grouped MoE GEMM over NVFP4 experts, against a host decode\n");
+            moe_nvfp4_case(pl, 24, 64, 128, 4, 2, 64);
+            moe_nvfp4_case(pl, 200, 128, 256, 8, 2, 128);
+            moe_nvfp4_case(pl, 600, 256, 512, 16, 2, 256);
+        }
         if (sel("moe_gemm_iqr")) {
             if (!g_case) std::printf("\nthe grouped MoE GEMM over IQR experts, against the dense IQR GEMM\n");
             static const MoeIqrShape kIqr[] = {

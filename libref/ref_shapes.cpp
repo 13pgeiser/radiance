@@ -2122,6 +2122,8 @@ static MoeScaleGrid moe_scale_grid(const RadParam* p, int n_p, int64_t g) {
     if (is("i8a8") || is("i8a8h") || is("w4a8i8") || is("w4a8i8h")) return { 1, g };
     if (is("w4nl64a8i8h")) return { 1, g / 2 };
     if (is("w4nl32a8i8h")) return { 1, g / 4 };
+    /* NVFP4: one E4M3 scale per 16 of K, whatever the group. */
+    if (is("nvfp4a8i8")) return { 1, 16 };
     return { 0, 0 };
 }
 /* The operands' code dtypes `dtype` names: an int8 activation for the `a8i8` and `i8a8` names and
@@ -2132,7 +2134,8 @@ static MoeCodes moe_codes(const RadParam* p, int n_p) {
     const char* d = gs(p, n_p, "dtype");
     auto is = [&](const char* s) { return d && std::strcmp(d, s) == 0; };
     const bool w8 = is("i8a8") || is("i8a8h");
-    const bool a8 = w8 || is("w4a8i8") || is("w4a8i8h") || is("w4nl64a8i8h") || is("w4nl32a8i8h");
+    const bool a8 = w8 || is("w4a8i8") || is("w4a8i8h") || is("w4nl64a8i8h") || is("w4nl32a8i8h") ||
+                    is("nvfp4a8i8");
     return { a8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3,
              w8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3 };
 }
@@ -2166,6 +2169,8 @@ int ref_moe_gemm_q_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     const int64_t AR = sorted_a_order(p, n_p) ? M * k : M;
     const char* kind = gs(p, n_p, "dtype");
     const bool mx = kind && !std::strcmp(kind, "mxfp4a8");
+    /* nvfp4a8i8's scale is the logical product of the E4M3 scale and the expert's f32 level. */
+    const bool nv = kind && !std::strcmp(kind, "nvfp4a8i8");
     const auto SD = kind && !std::strcmp(kind, "fp8a8f32") ? (uint32_t)RAD_F32 : D;
     const MoeCodes cd = moe_codes(p, n_p);
     /* The K one activation scale covers: `a_group` where stated, else `group`. */
@@ -2173,14 +2178,16 @@ int ref_moe_gemm_q_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     o.t(cd.a, { AR, K });                             /* a -- E4M3 or int8 codes, see `a_order` */
     o.t((uint32_t)RAD_F32, { AR, (K + ag - 1) / ag }); /* a_scale */
     /* w -- the even experts; mxfp4a8 carries e2m1 codes with an E8M0 byte per (row, 32 of K) */
-    o.t(mx ? (uint32_t)RAD_FP4E2M1 : cd.w, { ne0, N0, K0 });
+    o.t(mx || nv ? (uint32_t)RAD_FP4E2M1 : cd.w, { ne0, N0, K0 });
     if (mx) o.t_idx_dt(RAD_U8, { ne0, N0, (K0 + 31) / 32 }, 0, 127, 0);    /* w_scale */
+    else if (nv) o.t((uint32_t)RAD_F32, { ne0, N0, (K0 + 15) / 16 });
     else    o.t(SD, { ne0, (N0 + sg.rows - 1) / sg.rows, (K0 + sg.k - 1) / sg.k });
     o.t_idx({ M * k }, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* sorted_tok */
     o.t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);   /* expert_offset */
     /* w_odd -- the odd experts */
-    o.t(mx ? (uint32_t)RAD_FP4E2M1 : cd.w, { ne1, N1, K1 });
+    o.t(mx || nv ? (uint32_t)RAD_FP4E2M1 : cd.w, { ne1, N1, K1 });
     if (mx) o.t_idx_dt(RAD_U8, { ne1, N1, (K1 + 31) / 32 }, 0, 127, 0);    /* w_odd_scale */
+    else if (nv) o.t((uint32_t)RAD_F32, { ne1, N1, (K1 + 15) / 16 });
     else    o.t(SD, { ne1, (N1 + sg.rows - 1) / sg.rows, (K1 + sg.k - 1) / sg.k });
     o.t(D, { M * k, N });                             /* y -- in sorted order */
     o.skip();                                         /* split -- optional */

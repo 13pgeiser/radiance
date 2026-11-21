@@ -2351,6 +2351,35 @@ E8M0 exponent per (row, 32 of K), typed `e8m0` or raw `u8`; either way a byte is
 an integer multiplier. `a` and `a_scale` are `quant_act_fp8`'s pair, and `group` is that
 activation's scale group, independent of the weight's 32-wide grid.
 
+**`moe_gemm_q` at `dtype=nvfp4a8i8`** is the NVFP4 expert (the ModelOpt and Inkling 2 form) against an
+int8 activation. `a` and `a_scale` are the int8 pair above, one f32 scale per (row, `a_group` of K)
+with `a_group` a multiple of 16 (`group` is its default). Each expert is three things, held in the
+planes the encoding `fp4_e2m1*fp8_e4m3[1x16]*f32[*x*]` names (abi/rad_encoding.h, `affine`):
+`codes` (`fp4_e2m1`, [N, K]: e2m1 nibbles, two a byte, element k in the low nibble of byte k / 2),
+`scale` (`fp8_e4m3`, one per (row, 16 of K)) and `scale.1` (`f32`, one per expert). `w` and `w_odd`
+take the codes as their plane alone (one plane is stored as it is); `w_scale` and `w_odd_scale` take
+the joined `scale,scale.1` form (abi/rad_planes.h). Element (n, k) of an expert is
+`e2m1(code) * e4m3(scale[n, k / 16]) * level`, where the level is the checkpoint's amax over its
+divisor (for Inkling 2, `amax[e] / denominator`). The e2m1 magnitudes are {0, 0.5, 1, 1.5, 2, 3, 4, 6},
+so twice them are the integers {0, 1, 2, 3, 4, 6, 8, 12}, exact in int8, and the output is
+
+    y[i, n] = bf16( sum over 16-wide groups g of
+                    (sum over k in g of L(code[n, k]) * a[k]) * sa[k / a_group] * (e4m3[n, g] * level) / 2 )
+
+with L the doubled e2m1 level (sign from bit 3; code 8 is negative zero). The 16-wide sums are exact
+integers; libref folds them in the order `(sub * sa) * sb` with `sb` the scale times its level, and
+libr4d folds the same products in f32 per group (no WMMA: the kernel is a column per thread, one
+block a sorted row, and takes no run map, so it serves every band). No rotation: the checkpoints are
+unrotated, and the `h` forms' fwht128 lives in the stored weight and the activation's producer, neither
+of which this dtype uses, so the GEMM applies none.
+
+libref and libavx read the codes through the codebook path (u4 codes into the sixteen e2m1 levels,
+`kE2m1Table`, `kCbE2m1`) and the scale view as any codebook scale view, so one tile serves the
+codebook forms and this one. libr4d stores the codes as they are and the scale view as a blob per
+expert: N rows of K / 16 E4M3 bytes, then one row whose first four bytes are the level (rank-2
+`[N + 1, K / 16]` U8; `r4d_layout.cpp`, `nvfp4`). K is a multiple of 64 so the level is four-aligned.
+A scale or level that is NaN is refused at import (`import_expert`), not read.
+
 **`moe_gemm_q_mod4`** is the same GEMM over four classes by the expert's number mod 4. `w`/`w_scale`
 hold class 0 at `[N, K]` and `w_q`/`w_q_scale` class `q` at `[N_q, K_q]` (defaulting to `N`, `K`);
 expert `e` is entry `e / 4` of class `e % 4`, so class `q` holds `ceil((n_expert - q) / 4)` of them.

@@ -11610,3 +11610,123 @@ TEST(op_sam_attn_refuses_malformed_geometry) {
           .i("grid_w", in.gw).i("window", 0).d("scale", 0.5).s("dtype", "bf16");
     CHECK_EQ(run("sam_attn", a5), (int)RAD_E_SHAPE);
 }
+
+/* NVFP4 experts (moe_gemm_q at nvfp4a8i8): e2m1 codes, an E4M3 scale per (row, 16 of K) and the
+ * expert's f32 level, value = e2m1 * e4m3 * level, against an int8 activation with one f32 scale
+ * per (row, 64 of K). Two forms are read: the stored one, a joined `scale,scale.1` blob per expert
+ * beside a plain e2m1 plane, and the logical one, a plain f32 product per (row, 16). Every scale
+ * and level is exact in f32, so the only rounding is the bf16 output's. */
+TEST(op_moe_gemm_q_nvfp4a8i8_matches_the_oracle) {
+    constexpr int64_t M = 3, N = 8, K = 64, NE = 2, G = 64;
+    const float kSc[6] = { 0.25f, 0.5f, 1.0f, 2.0f, 3.0f, 4.0f };
+    const float kLv[2] = { 0.75f, 1.5f };
+    const double kE2m1[8] = { 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+    uint32_t seed = 12345;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+
+    std::vector<uint8_t> codes((size_t)(NE * N * K));           /* [expert][n][k], 0..15 */
+    std::vector<float>   scales((size_t)(NE * N * (K / 16)));   /* [expert][n][k / 16] */
+    std::vector<float>   act((size_t)(M * K));                  /* int8 codes */
+    std::vector<float>   sa((size_t)M);
+    for (auto& c : codes) c = (uint8_t)(rnd() & 15);
+    for (auto& s : scales) s = kSc[rnd() % 6];
+    for (auto& a : act) a = (float)((int)(rnd() % 255) - 127);
+    for (auto& s : sa) s = 0.0625f * (float)(1 + rnd() % 4);
+    /* expert 0 owns sorted rows 0 and 1 (tokens 0 and 2), expert 1 row 2 (token 1) */
+    const int32_t sorted_tok[M] = { 0, 2, 1 };
+    const int32_t off[NE + 1] = { 0, 2, 3 };
+
+    std::vector<double> want((size_t)(M * N));
+    for (int64_t i = 0; i < M; ++i) {
+        const int64_t e = i < 2 ? 0 : 1, tok = sorted_tok[i];
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < K; ++k) {
+                const uint8_t c = codes[(size_t)((e * N + n) * K + k)];
+                const double lv = (c & 8 ? -kE2m1[c & 7] : kE2m1[c & 7]) * kLv[e];
+                const double ws = scales[(size_t)((e * N + n) * (K / 16) + k / 16)];
+                acc += lv * ws * act[(size_t)(tok * K + k)] * sa[(size_t)tok];
+            }
+            want[(size_t)(i * N + n)] = acc;
+        }
+    }
+
+    for (int form = 0; form < 2; ++form) {
+        T w0(RAD_FP4E2M1, { 1, N, K }), w1(RAD_FP4E2M1, { 1, N, K });
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t k = 0; k < K; ++k) {
+                rad_store_code(w0.t.data, RAD_FP4E2M1, n * K + k, codes[(size_t)(n * K + k)]);
+                rad_store_code(w1.t.data, RAD_FP4E2M1, n * K + k, codes[(size_t)((N + n) * K + k)]);
+            }
+        T a(RAD_I8, { M, K }), asc(RAD_F32, { M, K / G }), y(RAD_BF16, { M, N });
+        T sorted(RAD_I32, { M }), offt(RAD_I32, { NE + 1 });
+        a.f(act);
+        asc.f(sa);
+        sorted.n({ sorted_tok[0], sorted_tok[1], sorted_tok[2] });
+        offt.n({ off[0], off[1], off[2] });
+
+        /* The two scale operands of the classes: each expert's own scale blob. */
+        std::vector<std::vector<uint8_t>> blobs;
+        std::deque<T> plain;
+        std::vector<RadTensor> tabs;
+        std::vector<void*> ptr;
+        ptr.reserve(NE);
+        for (int e = 0; e < NE; ++e) {
+            if (form == 0) {
+                RadEncoding enc = rad_enc_affine(RAD_FP4E2M1, RAD_F8E4M3, 1, 16);
+                rad_enc_add_plane(&enc, "scale.1", RAD_F32, 0, 0);
+                T sp(RAD_F8E4M3, { N, K / 16 }), lv(RAD_F32, { 1, 1 });
+                for (int64_t n = 0; n < N; ++n)
+                    for (int64_t g = 0; g < K / 16; ++g)
+                        st_dt(RAD_F8E4M3, sp.t.data, n * (K / 16) + g,
+                              scales[(size_t)((e * N + n) * (K / 16) + g)]);
+                lv.f({ kLv[e] });
+                const int selected[] = { 1, 2 };
+                RadTensor planes[] = { sp.t, lv.t };
+                RadLayout layout{};
+                REQUIRE_EQ(rad_planes_layout(&enc, selected, planes, 2, &layout), RAD_OK);
+                blobs.emplace_back((size_t)layout.bytes);
+                REQUIRE_EQ(rad_planes_relayout(&enc, selected, planes, 2, blobs.back().data(),
+                                               layout.bytes), RAD_OK);
+                /* a one-entry pointer table: rank 2, stride 0 on the expert axis */
+                RadTensor tab{};
+                tab.data = nullptr;
+                tab.dtype = RAD_U8; tab.rank = 2;
+                /* the entry is the joined blob: its shape must cover the blob's bytes */
+                tab.shape[0] = 1; tab.shape[1] = (int64_t)layout.bytes; tab.stride[0] = 0; tab.stride[1] = 1;
+                tabs.push_back(tab);
+            } else {
+                T sc(RAD_F32, { 1, N, K / 16 });
+                for (int64_t n = 0; n < N; ++n)
+                    for (int64_t g = 0; g < K / 16; ++g)
+                        st_dt(RAD_F32, sc.t.data, n * (K / 16) + g,
+                              scales[(size_t)((e * N + n) * (K / 16) + g)] * kLv[e]);
+                plain.push_back(std::move(sc));
+            }
+        }
+        if (form == 0) {
+            for (int e = 0; e < NE; ++e) {
+                ptr.push_back(blobs[(size_t)e].data());
+                tabs[(size_t)e].data = &ptr[(size_t)e];
+            }
+        }
+        /* The two classes' scale tensors: the logical form is a stacked F32 per class, the
+         * stored form a pointer table of one blob each. */
+        RadTensor t0 = form == 0 ? tabs[0] : plain[0].t;
+        RadTensor t1 = form == 0 ? tabs[1] : plain[1].t;
+        A x;
+        x.t(a).t(asc).t(w0).ts.push_back(t0);
+        x.t(sorted).t(offt).t(w1).ts.push_back(t1);
+        x.t(y);
+        x.i("M", M).i("N", N).i("K", K).i("n_expert", NE).i("top_k", 1).i("group", G)
+         .s("a_order", "token").s("dtype", "nvfp4a8i8");
+        CHECK_OK(run("moe_gemm_q", x));
+        for (int64_t i = 0; i < M * N; ++i) {
+            const double got = y.at(i), w = want[(size_t)i];
+            if (std::fabs(got - w) > 0.01 * std::fabs(w) + 1e-3)
+                std::fprintf(stderr, "    form %d row %lld col %lld: %g, want %g\n", form,
+                             (long long)(i / N), (long long)(i % N), got, w);
+            CHECK(std::fabs(got - w) <= 0.01 * std::fabs(w) + 1e-3);
+        }
+    }
+}

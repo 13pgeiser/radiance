@@ -215,6 +215,15 @@ std::vector<Case> build_cases() {
         add("moe_gemm_q",
             { HI("M", 9), HI("N", 64), HI("K", 128), HI("n_expert", 8), HI("top_k", 2),
               HI("group", 128), HS("a_order", order), HS("dtype", "mxfp4a8") });
+    /* NVFP4 experts: e2m1 codes, an E4M3 scale per 16 of K and a level, against an int8
+     * activation at one scale per 64 of K (the scale grid is libref's logical description). */
+    for (const char* order : { "token", "sorted" })
+        add("moe_gemm_q",
+            { HI("M", 9), HI("N", 64), HI("K", 128), HI("n_expert", 8), HI("top_k", 2),
+              HI("group", 64), HS("a_order", order), HS("dtype", "nvfp4a8i8") });
+    add("moe_gemm_q",
+        { HI("M", 9), HI("N", 128), HI("K", 256), HI("N_odd", 64), HI("n_expert", 8),
+          HI("top_k", 2), HI("group", 64), HS("a_order", "token"), HS("dtype", "nvfp4a8i8") });
     /* One scale per column over the rows: no group. */
     add("quant_cols_fp8", { HI("M", 5), HI("n", 256), HS("dtype", "bf16") }, EB(5, 256, 2, 1.5));
     add("quant_cols_fp8", { HI("M", 7), HI("n", 96), HS("dtype", "f32") }, EB(7, 96, 4, 1.25));
