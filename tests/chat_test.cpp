@@ -227,6 +227,38 @@ TEST(a_concatenated_string_equals_its_text) {
     CHECK(p.prompt.find("eq eq 1 in") != std::string::npos);
 }
 
+/* Inkling 2's template writes a block per content part, and a picture has its own; the chat layer
+ * joins a message's parts around the media marker, so the marker lands inside a text block. The
+ * render cuts it out into a block of its own, the text on each side keeping one (llama.cpp's
+ * inkling_split_media). The template here is the release's shape, reduced to what the cut reads. */
+TEST(an_inkling_picture_gets_its_own_message_block) {
+    ChatTemplate t;
+    REQUIRE(t.load(
+        "{# <|message_user|> <|content_image|> #}{% for m in messages %}<|message_{{ m.role }}|><|content_text|>"
+        "{{ m.content }}<|end_message|>{% endfor %}",
+        "", "") >= 0);
+    auto render = [&](const json& content) {
+        ChatPrompt p;
+        json msgs = json::array({ { { "role", "user" }, { "content", content } } });
+        CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
+        return p.prompt;
+    };
+    const json marker = { { "type", "media_marker" }, { "text", "<__media__>" } };
+    CHECK_EQ(render(json::array({ { { "type", "text" }, { "text", "Describe" } }, marker,
+                                  { { "type", "text" }, { "text", "briefly" } } })),
+             std::string("<|message_user|><|content_text|>Describe<|end_message|>"
+                         "<|message_user|><__media__><|end_message|>"
+                         "<|message_user|><|content_text|>briefly<|end_message|>"));
+    /* A picture alone, and two in a row: no empty text block. */
+    CHECK_EQ(render(json::array({ marker })),
+             std::string("<|message_user|><__media__><|end_message|>"));
+    CHECK_EQ(render(json::array({ marker, marker, { { "type", "text" }, { "text", "x" } } })),
+             std::string("<|message_user|><__media__><|end_message|><|message_user|><__media__>"
+                         "<|end_message|><|message_user|><|content_text|>x<|end_message|>"));
+    /* Text with no picture is untouched. */
+    CHECK_EQ(render("hi"), std::string("<|message_user|><|content_text|>hi<|end_message|>"));
+}
+
 /* Tool-call arguments sent as an object reach a template that only takes them as text as their
  * compact JSON, as when the request sent that text. */
 TEST(a_refused_request_cannot_grow_an_unbounded_dom_in_its_tool_call_arguments) {

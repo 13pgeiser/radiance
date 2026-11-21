@@ -17,7 +17,8 @@
 #     calibration data is read.
 #   - Every other weight stays as the checkpoint ships it: the attention projections, the short
 #     convolutions, the router, the cross-pass queries, the norms, the embedding and the lm_head
-#     (bf16 in the release). The vision tower (model.visual) is not converted by this recipe.
+#     (bf16 in the release). The vision tower (model.visual) is not converted by this recipe;
+#     `rad-convert CKPT --add-vision inkling2-mini.rad -o inkling2-mini-vl.rad` adds it, bf16.
 #   - The rules name the expert tensors as the plugin declares them: `blk.L.eE.gu` (gate and up,
 #     [2 F, H]) and `blk.L.eE.dn` (down, [H, F]), one weight per expert.
 

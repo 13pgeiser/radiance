@@ -366,6 +366,38 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         }
         return RAD_OK;
     }
+    /* Thinking Machines' Inkling 2: the tower states its patch and merge; the processor config
+     * names the placeholder (image_token) and the vocabulary spells it and <|content_image|>
+     * (resolved at Processor::init). The reference processor has no token cap; llama.cpp's mtmd
+     * bounds a picture at 4096 cells, which is kept as the deployment's ceiling. */
+    if (mt && !std::strcmp(mt, "inkling2_vision")) {
+        family   = Family::Inkling2;
+        patch    = (int32_t)rad_meta_geti(&m, "vision_config.native_patch_size", 0);
+        merge    = (int32_t)rad_meta_geti(&m, "vision_config.adapter_merge_size", 0);
+        temporal = 1;
+        if (patch <= 0 || merge <= 0) {
+            if (why) *why = "the container states no Inkling 2 tower geometry (vision_config."
+                            "native_patch_size, adapter_merge_size)";
+            return RAD_E_NOTFOUND;
+        }
+        image_token = rad_meta_gets(&m, "processor.image_token", "<|unused_200054|>");
+        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens",
+                                                  4096);
+        read_triple(m, "processor.image_processor.image_mean", mean);
+        read_triple(m, "processor.image_processor.image_std", stdv);
+        const int64_t f2 = (int64_t)factor() * factor();
+        image_min_pixels = video_min_pixels = f2;
+        image_max_pixels = video_max_pixels = std::max<int64_t>(f2, (int64_t)max_image_tokens * f2);
+        std::string bad;
+        if (max_image_tokens < 1) bad = "max_image_tokens must be positive";
+        if (bad.empty() && check(&bad) < 0) bad = "the container's Inkling 2 processor "
+                                                  "configuration is inconsistent: " + bad;
+        if (!bad.empty()) {
+            if (why) *why = bad;
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
     /* Gemma 4 12B ("unified") has no tower: its embedder takes a whole 48 x 48 pooling window as
      * one patch, so a patch is a row (merge 1), and its values are u / 255. The sizes are the
      * same: a window is 48 pixels a side either way. */
@@ -1712,6 +1744,19 @@ int Processor::init(const VisionConfig& cfg,
         encode_text_ = std::move(encode_text);
         return RAD_OK;
     }
+    if (cfg.family == Family::Inkling2) {
+        /* Both markers are vocabulary words. A picture is one segment of one pass with its class
+         * row, so the cap is lowered to the cells a pass holds. */
+        if (!token_id) return RAD_E_INVAL;
+        cfg_.tok_image = token_id(cfg.image_token);
+        cfg_.tok_start = token_id("<|content_image|>");
+        if (cfg_.tok_image < 0 || cfg_.tok_start < 0) return RAD_E_NOTFOUND;
+        const int64_t pass_tok = (cfg.max_patches - 1) / ((int64_t)cfg.merge * cfg.merge);
+        if (pass_tok < 1) return RAD_E_INVAL;
+        if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
+        encode_text_ = std::move(encode_text);
+        return RAD_OK;
+    }
     if (cfg.family == Family::UnlimitedOcr) {
         /* The vocabulary spells the marker (`processor.image_token`), and every placeholder of a
          * picture is that same id: there is nothing else to resolve. */
@@ -2374,6 +2419,107 @@ int Processor::image_muse(const Frame& f, std::shared_ptr<Item>* out, std::strin
     return RAD_OK;
 }
 
+/* Inkling 2's picture (Family::Inkling2): its cells, ceil(h / 40) x ceil(w / 40), are what the
+ * reference encodes with no resize; past the cap it is shrunk first, aspect kept, until its cells
+ * fit (mtmd's bound -- the reference has none). */
+int inkling2_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int64_t* oh,
+                  int64_t* ow, std::string* why) {
+    if (h <= 0 || w <= 0) { if (why) *why = "the picture has no size"; return RAD_E_INVAL; }
+    if (max_tokens < 1 || factor < 1) {
+        if (why) *why = "the token budget is empty";
+        return RAD_E_INVAL;
+    }
+    auto cells = [&](int64_t a, int64_t b) {
+        return ((a + factor - 1) / factor) * ((b + factor - 1) / factor);
+    };
+    int64_t rh = h, rw = w;
+    if (cells(h, w) > max_tokens) {
+        const double s = std::sqrt((double)max_tokens * factor * factor / ((double)h * (double)w));
+        rh = std::max<int64_t>(1, (int64_t)std::floor((double)h * s));
+        rw = std::max<int64_t>(1, (int64_t)std::floor((double)w * s));
+        /* The ceilings can still overshoot by a row or a column: shrink the longer side a
+         * pixel at a time, keeping the aspect as near as whole pixels allow. */
+        while (cells(rh, rw) > max_tokens) {
+            if (rh * w > rw * h) --rh; else --rw;
+            if (rh < 1 || rw < 1) { if (why) *why = "the picture cannot fit its cap"; return RAD_E_INVAL; }
+        }
+    }
+    *oh = rh;
+    *ow = rw;
+    return RAD_OK;
+}
+
+/* Inkling 2's patch rows: one zero row (the class token's), then the patches in merge-block order,
+ * each (y, x, channel), the canvas padded bottom and right with the raw value -1. Every value goes
+ * through vLLM's gather_patches arithmetic, which a byte table and the padding's own value hold. */
+int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
+    const VisionConfig& c = cfg_;
+    const int32_t F = c.factor(), P = c.patch, M = c.merge;
+    int64_t h = 0, w = 0;
+    RAD_TRY(inkling2_size(f.h, f.w, F, c.max_image_tokens, &h, &w, why));
+    Frame r;
+    const Frame* src = &f;
+    if (h != f.h || w != f.w) {
+        resize_bicubic(f, (int32_t)w, (int32_t)h, &r);
+        src = &r;
+    }
+    const int64_t rows = (h + F - 1) / F, cols = (w + F - 1) / F;
+    auto it = std::make_shared<Item>();
+    it->kind       = Kind::Image;
+    it->grid_t     = 1;
+    it->grid_h     = (int32_t)(rows * M);
+    it->grid_w     = (int32_t)(cols * M);
+    it->rope_1d    = true;
+    it->patch_dim  = c.patch_dim();
+    it->seg_prefix = 1;
+    it->prefix_at_origin = true;
+    it->rows_h     = (int32_t)rows;
+    it->rows_w     = (int32_t)cols;
+    it->seg_rows   = it->rows_h * it->rows_w;
+    it->n_seg      = 1;
+    it->n_patch    = 1 + (int64_t)it->grid_h * it->grid_w;
+    if (it->n_patch > c.max_patches) {
+        if (why) *why = "the image is more patches than one encoder pass holds";
+        return RAD_E_INVAL;
+    }
+    /* vLLM's constants: CLIP's mean, the processor's CLIP deviation, CLIP's own deviation. */
+    static const float kMean[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
+    static const float kPStd[3] = { 0.26862954f, 0.2613026f, 0.2757771f };
+    static const float kStd[3]  = { 0.26862954f, 0.26130258f, 0.27577711f };
+    auto value = [&](float u, int ch) {
+        const float v = rad_bf16_to_f32(rad_f32_to_bf16((u / 255.0f - kMean[ch]) / kPStd[ch]));
+        return rad_f32_to_bf16(2.0f * (v * kStd[ch] + kMean[ch]) - 1.0f);
+    };
+    uint16_t lut[3][256], pad[3];
+    for (int ch = 0; ch < 3; ++ch) {
+        for (int v = 0; v < 256; ++v) lut[ch][v] = value((float)v, ch);
+        pad[ch] = value(-1.0f, ch);
+    }
+    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
+    uint16_t* dst = it->pixels.data() + it->patch_dim;   /* the class row stays zero */
+    for (int64_t bh = 0; bh < rows; ++bh)
+        for (int64_t bw = 0; bw < cols; ++bw)
+            for (int mh = 0; mh < M; ++mh)
+                for (int mw = 0; mw < M; ++mw) {
+                    const int64_t py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
+                    for (int y = 0; y < P; ++y)
+                        for (int x = 0; x < P; ++x)
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const int64_t py = py0 + y, px = px0 + x;
+                                *dst++ = py < h && px < w
+                                    ? lut[ch][src->rgb[((size_t)py * w + px) * 3 + ch]]
+                                    : pad[ch];
+                            }
+                }
+    content_key(*it, &it->key_hi, &it->key_lo);
+    it->expand.reserve((size_t)it->seg_rows + 1);
+    it->expand.push_back(c.tok_start);
+    it->seg_at.push_back(1);
+    it->expand.insert(it->expand.end(), (size_t)it->seg_rows, c.tok_image);
+    *out = std::move(it);
+    return RAD_OK;
+}
+
 /* Its video processor: every frame at the first frame's muse_size grid under the per-frame token
  * cap (the reference resizes the whole stack once), the frames padded to whole temporal groups by
  * repeating the last, and per group one "Time: T s" stamp -- the group's first frame's time at
@@ -2451,6 +2597,7 @@ int Processor::image_from(const Frame& f, std::shared_ptr<Item>* out, std::strin
     if (c.family == Family::Radio) return image_radio(f, out, why);
     if (c.family == Family::MuseGlimmer) return image_muse(f, out, why);
     if (c.family == Family::UnlimitedOcr) return image_unlimitedocr(f, mode, out, why);
+    if (c.family == Family::Inkling2) return image_inkling2(f, out, why);
     int64_t h = 0, w = 0;
     RAD_TRY(smart_resize_image(f.h, f.w, c.factor(), c.image_min_pixels, c.image_max_pixels,
                                &h, &w, why));
@@ -2801,7 +2948,7 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
                      std::string* why) const {
     if (cfg_.family == Family::Lfm2 || cfg_.family == Family::Glm5Next ||
-        cfg_.family == Family::Pixtral) {
+        cfg_.family == Family::Pixtral || cfg_.family == Family::Inkling2) {
         if (why) *why = "this model's processor takes pictures, not video";
         return RAD_E_UNSUPPORTED;
     }

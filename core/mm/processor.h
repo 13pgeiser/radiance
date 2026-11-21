@@ -105,7 +105,19 @@ enum class Kind { Image, Video, Audio };
  *           and <|video|>*N rows, the groups separated by <|vid_frame_separator|> and closed by
  *           <vid_end>, T the group's first frame time (the reference stamps a group once, after
  *           repeating the last frame to a whole group). */
-enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer };
+/*   Inkling2  Thinking Machines' Inkling 2: no resize -- the picture is padded bottom and right to
+ *           whole patch * merge (40 px) cells with the raw value -1, anchored top left (vLLM's
+ *           inkling2 processing.py; a picture past the token cap is first shrunk to it, as
+ *           llama.cpp's mtmd does, aspect kept). Values are vLLM's gather_patches arithmetic,
+ *           2 (bf16((u / 255 - m) / s) s' + m) - 1 with CLIP's mean m, the processor's CLIP
+ *           deviation s and CLIP's own s', in f32, rounded to bf16 (about 2 u / 255 - 1, the
+ *           config's mean and deviation of 0.5). Patches (y, x, channel) in merge-block order
+ *           behind one zero row a picture, coordinate (-1, -1), that the tower fills with its class
+ *           token. A picture is spelled <|content_image|> then one <|unused_200054|> a cell
+ *           (the processor's image_token), no end marker: the chat layer gives the picture a
+ *           message block of its own. Images only, the tokens at their positions. */
+enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer,
+                    Inkling2 };
 
 struct VisionConfig {
     Family  family = Family::QwenVL;
@@ -305,6 +317,9 @@ struct Item {
      * class and register tokens): zero pixels, coordinate (-1, k), counted in patch_at and
      * n_patch but never in a segment's output rows. */
     int32_t seg_prefix = 0;
+    /* The prefix rows' coordinate is (-1, -1) rather than (-1, k) (Family::Inkling2: its one class
+     * row, whose 2-D rotary position, column + 1 and row + 1, is then the reference's (0, 0)). */
+    bool prefix_at_origin = false;
 
     int32_t seg_h(int32_t s) const { return segments.empty() ? grid_h : segments[(size_t)s].h; }
     int32_t seg_w(int32_t s) const { return segments.empty() ? grid_w : segments[(size_t)s].w; }
@@ -474,6 +489,7 @@ private:
     int image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_muse(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int video_radio(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
     /* Lfm2's markers: <|img_thumbnail|>, and <|img_row_R_col_C|> at (R-1) * max_tiles + C-1. */
     int32_t              tok_thumbnail_ = -1;
@@ -520,6 +536,11 @@ int gemma4_size(int64_t h, int64_t w, int32_t patch, int32_t pool, int64_t max_p
  * doubles. A picture over the cap scales to the cap first. */
 int muse_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int64_t* oh, int64_t* ow,
               std::string* why);
+
+/* Inkling 2's picture size: the picture itself while its ceil(h / factor) * ceil(w / factor)
+ * cells are within `max_tokens`, else the largest aspect-kept size that is (mtmd's bound). */
+int inkling2_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int64_t* oh,
+                  int64_t* ow, std::string* why);
 
 /* MuseGlimmerVideoProcessor.sample_frames: `total * fps / native` frames, truncated, clamped to
  * [temporal, min(num_frames, total)] and floored to a whole temporal group, then torch's

@@ -3909,7 +3909,8 @@ int Engine::run_server() {
          * are refused by name: LFM2-VL takes pictures only, and a token-budget processor (Gemma
          * 4's) sizes by soft tokens (--image-tokens, --video-max-frame-tokens), not pixel
          * bands. */
-        if ((vc.family == mm::Family::Lfm2 || vc.family == mm::Family::Glm5Next) &&
+        if ((vc.family == mm::Family::Lfm2 || vc.family == mm::Family::Glm5Next ||
+             vc.family == mm::Family::Inkling2) &&
             (cfg_.video_min_pixels || cfg_.video_max_pixels || cfg_.video_min_frames ||
              cfg_.video_max_frames || cfg_.video_fps || cfg_.video_max_frame_tokens)) {
             RAD_ERR("media: this model's processor takes pictures, not video, so the --video-* "
@@ -3959,6 +3960,16 @@ int Engine::run_server() {
                 RAD_ERR("media: this model's processor sizes images by a token budget, so "
                         "--image-min-pixels and --image-max-pixels do nothing; use "
                         "--image-tokens");
+                return RAD_E_INVAL;
+            }
+            if (cfg_.image_tokens) vc.max_image_tokens = *cfg_.image_tokens;
+        } else if (vc.family == mm::Family::Inkling2) {
+            /* Inkling 2 pads rather than resizes, so only the cap in cells (--image-tokens)
+             * applies; the pixel bands would do nothing. */
+            if (cfg_.image_min_pixels || cfg_.image_max_pixels) {
+                RAD_ERR("media: this model's processor pads a picture to whole 40-pixel cells "
+                        "rather than resizing it, so --image-min-pixels and --image-max-pixels "
+                        "do nothing; use --image-tokens to cap its cells");
                 return RAD_E_INVAL;
             }
             if (cfg_.image_tokens) vc.max_image_tokens = *cfg_.image_tokens;
@@ -4075,6 +4086,12 @@ int Engine::run_server() {
                      ranks_[0]->program.encoder_name.c_str(), mm_proc->config().image_soft_tokens,
                      mm_proc->config().video_soft_tokens, mm_proc->config().fps,
                      mm_proc->config().max_frames, (long long)encd.max_patches);
+        else if (mm_proc->config().family == mm::Family::Inkling2)
+            RAD_INFO("media: images through '%s'; a picture is padded to whole %d-pixel cells, "
+                     "one token a cell, at most %d cells (larger pictures shrink to that); %lld "
+                     "patches a pass", ranks_[0]->program.encoder_name.c_str(),
+                     mm_proc->config().factor(), mm_proc->config().max_image_tokens,
+                     (long long)encd.max_patches);
         else if (mm_proc->config().family == mm::Family::Radio)
             RAD_INFO("media: %s%s through '%s'; an image becomes one tile of %d..%d patches "
                      "(a quarter as many tokens), a video frame about %d patches, %d frames a "

@@ -1210,6 +1210,87 @@ TEST(muse_pictures_patchify_as_the_reference_does) {
     }
 }
 
+/* Inkling 2: no resize, the picture padded bottom and right to whole 40-pixel cells with the raw
+ * value -1, one zero class row ahead of the patches, (y, x, channel) patches in merge-block order,
+ * vLLM's normalisation (the bf16 bits below are torch's evaluation of gather_patches' formula), and
+ * <|content_image|> then one placeholder a cell. */
+TEST(inkling2_pictures_patchify_as_the_reference_does) {
+    const char* keys[] = { "vision_config.model_type", "vision_config.native_patch_size",
+                           "vision_config.adapter_merge_size", "processor.image_token",
+                           "processor.image_processor.image_mean",
+                           "processor.image_processor.image_std" };
+    const char* vals[] = { "inkling2_vision", "20", "2", "<|unused_200054|>", "0.5 0.5 0.5",
+                           "0.5 0.5 0.5" };
+    RadModelMeta m{};
+    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
+    m.kv_key = keys;
+    m.kv_val = vals;
+    VisionConfig c;
+    std::string why;
+    CHECK_OK(c.from_meta(m, &why));
+    CHECK(c.family == Family::Inkling2);
+    CHECK_EQ(c.patch_dim(), (int64_t)1200);
+    CHECK_EQ(c.factor(), 40);
+    CHECK_EQ(c.max_image_tokens, 4096);
+    c.max_patches = 16384;
+    Processor p;
+    REQUIRE(p.init(c, [](const std::string&) { return std::vector<int32_t>{ 1 }; },
+                   [](const std::string& t) {
+                       return t == "<|unused_200054|>" ? 200054 : t == "<|content_image|>" ? 200005 : -1;
+                   }) >= 0);
+    /* 50 x 90: 2 x 3 cells, 4 x 6 patches; every pixel (37, 128, 255). */
+    Frame f;
+    f.h = 50;
+    f.w = 90;
+    f.rgb.resize((size_t)f.h * f.w * 3);
+    for (size_t i = 0; i < f.rgb.size(); i += 3) { f.rgb[i] = 37; f.rgb[i + 1] = 128; f.rgb[i + 2] = 255; }
+    std::shared_ptr<Item> it;
+    CHECK_OK(p.image_from(f, &it, &why));
+    REQUIRE(it != nullptr);
+    CHECK_EQ(it->grid_h, 4);
+    CHECK_EQ(it->grid_w, 6);
+    CHECK_EQ(it->seg_prefix, 1);
+    CHECK_EQ(it->n_patch, (int64_t)25);
+    CHECK_EQ(it->n_rows(), (int64_t)6);
+    REQUIRE_EQ(it->pixels.size(), (size_t)25 * 1200);
+    static const uint16_t kIn[3] = { 0xBF35, 0x3B81, 0x3F7F }, kPad[3] = { 0xBF81, 0xBF81, 0xBF81 };
+    for (int i = 0; i < 1200; ++i) CHECK_EQ(it->pixels[(size_t)i], 0);
+    int64_t bad = 0;
+    for (int k = 0; k < 24; ++k) {
+        const int blk = k / 4, py = (blk / 3) * 2 + (k / 2) % 2, px = (blk % 3) * 2 + k % 2;
+        for (int y = 0; y < 20; ++y)
+            for (int x = 0; x < 20; ++x)
+                for (int ch = 0; ch < 3; ++ch) {
+                    const bool in = py * 20 + y < 50 && px * 20 + x < 90;
+                    bad += it->pixels[(size_t)(1 + k) * 1200 + (y * 20 + x) * 3 + ch] !=
+                           (in ? kIn[ch] : kPad[ch]);
+                }
+    }
+    CHECK_EQ(bad, (int64_t)0);
+    REQUIRE_EQ(it->expand.size(), (size_t)7);
+    CHECK_EQ(it->expand[0], 200005);
+    for (int i = 1; i < 7; ++i) CHECK_EQ(it->expand[(size_t)i], 200054);
+    REQUIRE_EQ(it->seg_at.size(), (size_t)1);
+    CHECK_EQ(it->seg_at[0], 1);
+    /* The class row's coordinate is (-1, -1); patch 3 is (1, 1) of the 4 x 6 grid. */
+    std::vector<int32_t> crd(4 * 25);
+    it->coords(0, 25, crd.data());
+    CHECK_EQ(crd[0], -1);
+    CHECK_EQ(crd[25], -1);
+    CHECK_EQ(crd[4], 1);
+    CHECK_EQ(crd[25 + 4], 1);
+    CHECK_EQ(crd[50 + 4], 4);
+    CHECK_EQ(crd[75 + 4], 6);
+    /* Past the cap a picture shrinks, aspect kept, until its cells fit. */
+    int64_t h = 0, w = 0;
+    CHECK_OK(inkling2_size(4000, 3000, 40, 4096, &h, &w, &why));
+    CHECK(((h + 39) / 40) * ((w + 39) / 40) <= 4096);
+    CHECK(h > 2000 && w > 1500);
+    CHECK_OK(inkling2_size(50, 90, 40, 4096, &h, &w, &why));
+    CHECK_EQ(h, (int64_t)50);
+    CHECK_EQ(w, (int64_t)90);
+}
+
 TEST(muse_reads_its_processor_from_the_container) {
     const char* keys[] = { "vision_config.model_type", "vision_config.patch_size",
                            "vision_config.patch_temporal", "vision_config.merge_size",
