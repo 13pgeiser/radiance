@@ -2016,6 +2016,18 @@ int ref_scale_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     return o.finish("scale_rows", operand, out);
 }
 
+int ref_l2_clip_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, n });                                /* x */
+    o.t(D, { n });                                   /* w -- the optional scale, one per column */
+    o.t(RAD_I32, { M });                             /* positions -- optional, one per row */
+    o.t(D, { M, n });                                /* y */
+    return o.finish("l2_clip", operand, out);
+}
+
 int ref_router_topk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M  = gi(p, n_p, "M", 0);
     const int64_t ne = gi(p, n_p, "n_expert", 0);

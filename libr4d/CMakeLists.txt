@@ -128,6 +128,7 @@ set(R4D_UNITS
   "r4d_ngram_ids|"
   "r4d_ple_gate_bf16|"
   "r4d_ple_conv_bf16|"
+  "r4d_l2_clip_bf16|"
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
   # live in r4d_ar_entry. Spreading them across the kernel units would give each its own copy.

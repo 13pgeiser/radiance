@@ -53,6 +53,9 @@
 
 /* ---- elementwise and norms ---------------------------------------------------------------- */
 /* rmsnorm_add has no `mult`: no fused residual-norm site uses a scaled branch. */
+static const RadParamSpec pL2Clip[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_F64("threshold"),
+                                       P_STR("dtype"), P_F64O("floor"), P_F64O("alpha") };
+static const RadOperandSpec oL2Clip[] = { OPD("x"), WGT_O("w"), OPD_O("positions"), OUT("y") };
 static const RadParamSpec pRmsnormAdd[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"),
                                           P_F64O("wadd") };
 static const RadParamSpec pRmsnorm[]   = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"),
@@ -992,6 +995,8 @@ static const RadOpSchema kSchemas[] = {
 { "rmsnorm", ARR(pRmsnorm), ARR(oRmsnorm),
   "y = x * rsqrt(mean(x^2) + eps) * (w + wadd); the sum of squares is a four-accumulator vector "
   "reduction, in a different order from libref's." },
+{ "l2_clip", ARR(pL2Clip), ARR(oL2Clip),
+  "per-group L2 clip with an optional scale and a position tau: libref's l2_clip." },
 { "rmsnorm_p", ARR(pLayernorm), ARR(oUnary),
   "y = x * rsqrt(mean(x^2) + eps): rmsnorm with no gain, summed as rmsnorm sums." },
 { "rmsnorm_add", ARR(pRmsnormAdd), ARR(oRmsnormAdd),
@@ -1676,6 +1681,8 @@ static const RadKernelInfo kKernels[] = {
 SIMPLE("avx_rmsnorm", "rmsnorm", "norm", "root-mean-square norm with a gain", DT_FLOAT, L(rmsnorm)),
 SIMPLE("avx_rmsnorm_p", "rmsnorm_p", "norm", "weightless RMS norm (no gain)", DT_FLOAT,
        L(rmsnorm_p)),
+SIMPLE("avx_l2_clip", "l2_clip", "elem", "per-group L2 clip with a scale and a position tau",
+       DT_FLOAT, L(l2_clip)),
 SIMPLE("avx_rmsnorm_add", "rmsnorm_add", "norm", "residual add then RMS norm", DT_FLOAT,
        L(rmsnorm_add)),
 SIMPLE("avx_hc_enter", "hc_enter", "norm", "gated residual entry: hc copies of x", DT_FLOAT,

@@ -2321,6 +2321,71 @@ TEST(op_sconv_res) {
     sconv_steps(false);
 }
 
+/* l2_clip against the formula, in double: the scale before the norm, each group's norm, the
+ * position tau after the clip. */
+static std::vector<double> l2_ref(const std::vector<float>& x, int64_t M, int64_t n, int64_t g,
+                                  const std::vector<float>& w, bool has_w, const std::vector<int>& pos,
+                                  bool has_pos, double thr, double flr, double alpha) {
+    std::vector<double> y((size_t)(M * n));
+    for (int64_t r = 0; r < M; ++r) {
+        const double tau = has_pos ? 1.0 + alpha * std::log(std::max(1.0, (pos[r] + 1.0) / flr)) : 1.0;
+        for (int64_t g0 = 0; g0 < n; g0 += g) {
+            double ss = 0;
+            for (int64_t i = g0; i < g0 + g; ++i) {
+                const double v = (double)x[r * n + i] * (has_w ? (double)w[i] : 1.0);
+                ss += v * v;
+            }
+            const double f = std::min(1.0, thr / (std::sqrt(ss) + 1e-6));
+            for (int64_t i = g0; i < g0 + g; ++i)
+                y[r * n + i] = (double)x[r * n + i] * (has_w ? (double)w[i] : 1.0) * f * tau;
+        }
+    }
+    return y;
+}
+
+/* One launch with the scale and positions present or absent, the views pitched, and y either a
+ * separate tensor or x itself. The output is read through its own pitch. */
+static void l2_check(bool has_w, bool has_pos, bool pitched, bool inplace) {
+    const int64_t M = 5, n = 24, g = 8, P = pitched ? n + 5 : n;
+    std::vector<float> X((size_t)(M * n)), W((size_t)n);
+    for (size_t i = 0; i < X.size(); ++i) X[i] = 3.0f * std::sin(0.7 * (double)i + 0.3);
+    for (size_t i = 0; i < W.size(); ++i) W[i] = 0.5f + 0.5f * std::cos((double)i);
+    const std::vector<int> pos = { 0, 3, 10, 100, 1000 };
+    const double thr = 1.5, flr = 2.0, alpha = 0.3;
+
+    T x(RAD_F32, { M, P });
+    x.t.shape[1] = n; x.t.stride[0] = P; x.t.stride[1] = 1;
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < n; ++c) st_dt(RAD_F32, x.t.data, r * P + c, X[r * n + c]);
+    T wt(RAD_F32, { n }); wt.f(W);
+    T pt(RAD_I32, { M }); pt.n(std::vector<int64_t>(pos.begin(), pos.end()));
+    T y(RAD_F32, { M, P });
+    y.t.shape[1] = n; y.t.stride[0] = P; y.t.stride[1] = 1;
+
+    A a;
+    a.t(x);
+    if (has_w) a.t(wt); else a.tnull();
+    if (has_pos) a.t(pt); else a.tnull();
+    if (inplace) a.t(x); else a.t(y);
+    a.i("M", M).i("n", n).i("group", g).d("threshold", thr).s("dtype", "f32");
+    a.d("floor", flr).d("alpha", alpha);
+    CHECK_OK(run("l2_clip", a));
+
+    const std::vector<double> ref = l2_ref(X, M, n, g, W, has_w, pos, has_pos, thr, flr, alpha);
+    const T& out = inplace ? x : y;
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < n; ++c)
+            CHECK_NEAR(out.at(r * P + c), ref[r * n + c], 2e-5);
+}
+
+TEST(op_l2_clip) {
+    l2_check(true, true, false, false);    /* the model's shape: scale, positions */
+    l2_check(false, false, false, false);  /* the plain clip */
+    l2_check(true, true, true, false);     /* pitched views */
+    l2_check(true, true, false, true);     /* in place */
+    l2_check(false, true, true, true);     /* in place, pitched, positions only */
+}
+
 /* PLE's n-gram ids, on the real checkpoint constants.
  *
  * The multipliers, vocab sizes and offsets below are the bytes of

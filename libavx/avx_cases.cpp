@@ -208,6 +208,11 @@ std::vector<Case> build_cases() {
         add("ple_conv",  { HI("M", 9), HI("n", 128), HI("width", 4), HI("dilation", 2),
                            HS("dtype", dt) });
         add("causal_conv1d", { HI("M", 9), HI("n", 128), HI("width", 3), HS("dtype", dt) });
+        /* Inkling 2's QK clip: per-head norms of 16 over 8 heads, with positions. */
+        add("l2_clip", { HI("M", 9), HI("n", 128), HI("group", 16), HF("threshold", 1.5),
+                          HS("dtype", dt), HF("floor", 2.0), HF("alpha", 0.3) });
+        add("l2_clip", { HI("M", 9), HI("n", 128), HI("group", 128), HF("threshold", 0.5),
+                          HS("dtype", dt) });
         /* Inkling 2's short convolution: the dynamic form at 8 heads (head width 16 here), and the
          * plain form at the stream's own width. */
         add("sconv_res", { HI("M", 9), HI("n", 128), HI("width", 4), HI("heads", 8),
