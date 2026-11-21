@@ -543,12 +543,13 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     if (emb_max == 0) {
         if (emb == TablePlacement::Ram && emb_asked) {
             RAD_ERR("--embedding-placement ram: this model has no token embedding table that only "
-                    "embed_lookup reads. An output head tied to the table reads it too, and would "
-                    "stream it over the link every step.");
+                    "a token gather (embed_lookup, embed_tq, embed_exl3i) reads. An output head "
+                    "tied to the table reads it too, and would stream it over the link every "
+                    "step.");
             return RAD_E_INVAL;
         }
         emb = TablePlacement::Vram;
-        emb_why = "no table only embed_lookup reads (an output head tied to it reads it too, "
+        emb_why = "no table only a token gather reads (an output head tied to it reads it too, "
                   "whole, every step)";
     } else if (emb == TablePlacement::Ram) {
         if (!emb_room()) {

@@ -3738,6 +3738,95 @@ TEST(embedding_ram_goes_to_the_pinned_pool_read_in_place_and_costs_no_vram) {
     CHECK_EQ(plan2.embedding_host_bytes, 0ll);
 }
 
+/* A quantised token table as plugin/exl3i serves it: several model-level weights, each read only by
+ * its gather (embed_tq: the codes, a scale per 128 columns and a codebook; embed_exl3i: the record,
+ * suh and svh). Each is a table, and with the embedding in RAM all of them leave the statics for the
+ * host pool. The layers and the head are build_dense_lookup's, without its plain table. */
+std::vector<rad_weight> build_dense_quantised(Fixture& f, const char* gather) {
+    const std::vector<rad_weight> t = {
+        f.weight("token_embd.codes", 3 * MiB, RAD_ACCESS_VOCAB, -1, -1),
+        f.weight("token_embd.scale", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1),
+        f.weight("token_embd.table", 1 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1),
+    };
+    f.op(gather, t, true);
+    for (int l = 0; l < 2; ++l) {
+        const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_down.weight", 4 * MiB,
+                                      RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm", {w}, false);
+    }
+    const rad_weight o = f.weight("output.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("logits_gemm", {o}, false);
+    return t;
+}
+
+TEST(a_quantised_token_table_s_planes_are_tables_by_their_gather) {
+    for (const char* gather : { "embed_tq", "embed_exl3i" }) {
+        Fixture f;
+        const std::vector<rad_weight> t = build_dense_quantised(f, gather);
+        for (rad_weight w : t) CHECK(is_embedding_table(f.prog, w));
+        CHECK(!is_embedding_table(f.prog, (rad_weight)(f.prog.weights.size() - 1)));   /* the head */
+
+        WeightFootprint fp;
+        weight_footprint(f.prog, &fp, TablePlacement::Vram, TablePlacement::Disk, false, true);
+        CHECK_EQ(fp.embedding, 5 * MiB);
+        CHECK_EQ(fp.hosted, 0ll);
+        CHECK_EQ(fp.statics, 2 * 4 * MiB + 1 * MiB + 5 * MiB);
+        weight_footprint(f.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+        CHECK_EQ(fp.embedding, 5 * MiB);
+        CHECK_EQ(fp.hosted, 5 * MiB);
+        CHECK_EQ(fp.statics, 2 * 4 * MiB + 1 * MiB);
+    }
+}
+
+/* The reader test stays strict: a plane another op reads too is not a table and stays with the
+ * statics (as a tied head keeps the plain table on the card), while its sibling planes still are;
+ * and a weight two different gathers read is no table either. */
+TEST(a_quantised_table_s_plane_another_op_reads_stays_on_the_card) {
+    Fixture f;
+    const rad_weight c = f.weight("token_embd.codes", 3 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    const rad_weight s = f.weight("token_embd.scale", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    const rad_weight m = f.weight("mixed.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed_tq", {c, s}, true);
+    f.op("logits_gemm", {c}, false);
+    f.op("embed_lookup", {m}, false);
+    f.op("embed_exl3i", {m}, true);
+    CHECK(!is_embedding_table(f.prog, c));
+    CHECK(is_embedding_table(f.prog, s));
+    CHECK(!is_embedding_table(f.prog, m));
+
+    WeightFootprint fp;
+    weight_footprint(f.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.embedding, 1 * MiB);
+    CHECK_EQ(fp.hosted, 1 * MiB);
+    CHECK_EQ(fp.statics, 3 * MiB + 1 * MiB);
+}
+
+/* Planned with the embedding in RAM, every plane of a quantised table goes to the pinned pool and
+ * is read in place, as the plain table is; the layers and the head stay on the card. */
+TEST(a_quantised_token_table_goes_to_the_pinned_pool_read_in_place) {
+    for (const char* gather : { "embed_tq", "embed_exl3i" }) {
+        Fixture f;
+        const std::vector<rad_weight> t = build_dense_quantised(f, gather);
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.vram_weights_mib = 9;           /* exactly the layers and the head */
+        cfg.host_pool_mib = 8;
+        cfg.embedding_placement = TablePlacement::Ram;
+        cfg.embedding_resolved = TablePlacement::Ram;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        CHECK_OK(Planner(in).plan(&plan));
+        for (rad_weight w : t) {
+            CHECK(plan.weight[w].tier == Tier::HostPinned);
+            CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
+            CHECK(!plan.units[(size_t)plan.weight[w].unit].movable);
+        }
+        CHECK_EQ(plan.embedding_host_bytes, 5 * MiB);
+        for (rad_weight w = t.back() + 1; (size_t)w < f.prog.weights.size(); ++w)
+            CHECK(plan.weight[w].tier == Tier::VRAM);
+    }
+}
+
 /* The embedding gets its own room: the resolver sizes Config::embedding_host_mib on top of
  * --host-pool-mib, so a dense model with no pool still places the table, and the experts keep all
  * of --host-pool-mib after the table is pinned. */

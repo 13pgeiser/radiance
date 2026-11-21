@@ -936,10 +936,12 @@ server with the reason.
 *The token embedding* is a dense model's largest model-level weight: 248320 x 5120 in bf16 is 1.18
 GiB a card at `tp: 2`. Under `ram` each rank pins its own shard in host memory on top of
 `host-pool-mib`, and the lookup reads a step's rows over the link, so the table costs no VRAM. The
-table is the model-level weight only `embed_lookup` reads. A model whose head is tied to it keeps it
-on the card (the head's GEMM would stream it whole every step), and so does a host that cannot pin
-it (available memory and memory cgroups, after the pools, with `memory.host-headroom-mib` to spare,
-default 4 GiB); startup says which.
+table is the model-level weight that only a token gather reads: `embed_lookup` for a plain table,
+`embed_tq` or `embed_exl3i` for one quantised by plugin `exl3i` (each of its planes counts). A
+quantised table is not sharded, so under `ram` each rank pins all of it. A model whose head is
+tied to it keeps it on the card (the head's GEMM would stream it whole every step), and so does a
+host that cannot pin it (available memory and memory cgroups, after the pools, with
+`memory.host-headroom-mib` to spare, default 4 GiB); startup says which.
 An explicit `ram` turns either case into a refusal. `disk` is refused: the lookup writes activations
 the card reads, which a host kernel reading the container cannot do.
 

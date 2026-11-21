@@ -431,13 +431,18 @@ int64_t expert_vram_floor_draft_hosted(const WeightFootprint& wf, int64_t host_r
 int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
 
 /* The tables the placement flags move, identified by their readers rather than by name: a
- * model-level weight read by at least one op, and only by `embed_lookup`, is a token embedding;
- * only by `embed_lookup_q`, an n-gram table. A lookup reads M rows a step, so a tier below the
- * card is usable; a weight a GEMM also reads (an output head tied to the embedding) would stream
- * whole every step and is neither. Shared by the budget resolver and the planner. */
+ * model-level weight read by at least one op, and only by one token gather, is a token embedding;
+ * only by `embed_lookup_q`, an n-gram table. The token gathers are `embed_lookup` (a plain table)
+ * and the two gathers of a quantised table that plugin/exl3i serves, `embed_tq` and `embed_exl3i`.
+ * Each plane of a quantised table is a model-level weight of its own, so each is a table here, and
+ * none is sharded: a rank holds all of it. A gather reads a step's rows (embed_exl3i the 16-row
+ * group of each), so a tier below the card is usable; a weight a GEMM also reads (an output head
+ * tied to the embedding) would stream whole every step and is neither. Shared by the budget
+ * resolver and the planner. */
 bool read_only_by(const Program& prog, rad_weight w, const char* op);
 inline bool is_embedding_table(const Program& prog, rad_weight w) {
-    return read_only_by(prog, w, "embed_lookup");
+    return read_only_by(prog, w, "embed_lookup") || read_only_by(prog, w, "embed_tq") ||
+           read_only_by(prog, w, "embed_exl3i");
 }
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup_q");
