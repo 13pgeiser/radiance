@@ -313,7 +313,7 @@ static int cb_check(const RadParam* p, int n_p, int operand, const RadEncoding* 
     const bool codes = operand == 2 || operand == 6 || operand == 8 || operand == 10;
     const bool scale = operand == 3 || operand == 7 || operand == 9 || operand == 11;
     if (!f.bits || (!codes && !scale) || !enc || !sel || n_planes != 2 ||
-        std::strcmp(enc->transform, "fwht128") != 0)
+        (!f.fp4 && std::strcmp(enc->transform, "fwht128") != 0))
         return RAD_E_DTYPE;
     for (int i = 0; i < 2; ++i)
         if (sel[i] < 0 || sel[i] >= enc->n_planes) return RAD_E_SHAPE;
