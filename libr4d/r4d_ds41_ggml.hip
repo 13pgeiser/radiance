@@ -115,6 +115,41 @@ __constant__ __attribute__((aligned(16))) uint64_t kGgIq2xxsGrid[256] = {
     0x2b2b082b08080808ull, 0x2b2b190808192b08ull, 0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
 };
 
+__constant__ __attribute__((aligned(16))) uint32_t kGgIq3xxsGrid[256] = {
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+};
+
 __constant__ __attribute__((aligned(16))) uint64_t kGgIq1sGridP1[2048] = {
     0x0000000000000000ull, 0x0000000000000002ull, 0x0000000000000101ull, 0x0000000000000200ull,
     0x0000000000000202ull, 0x0000000000010001ull, 0x0000000000010101ull, 0x0000000000020000ull,
@@ -636,7 +671,7 @@ __constant__ __attribute__((aligned(16))) float kGgIq4nlValues[16] = { -127.0f, 
 
 /* The block types and the float logical form. Block offsets are only 2-byte aligned for every type
  * but Q5_K (176-byte blocks), so those types read 16-bit words; Q5_K reads dwords. */
-enum : int { GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_F32, GG_NTYPES };
+enum : int { GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_F32, GG_NTYPES };
 
 typedef __attribute__((address_space(1))) const uint32_t* gg_gu32;
 typedef __attribute__((address_space(1))) const r4d_u32x4* gg_gu128;
@@ -832,6 +867,41 @@ template <> struct Gg<GG_IQ2_XXS> {
     }
 };
 
+/* IQ3_XXS: d, qs[96]. Eight 32-value sub-blocks: codes[8] (two grid indices a group of eight)
+ * then scales_and_signs[4] (aux32 = five scale bits << 28 and four seven-bit sign masks). db =
+ * d * (0.5 + (aux32 >> 28)) * 0.5. Group G (8 values) is grid[code 2G][0..3] then
+ * grid[code 2G + 1][0..3], negated by bit G of ksigns(aux). */
+template <> struct Gg<GG_IQ3_XXS> {
+    static constexpr int QK = 256, BB = 98, UPB = 8, NR = 4, TB = 1024;
+    __device__ static __forceinline__ void load(const uint8_t* b, int u, uint32_t* r) {
+        r[0] = gg_u16(b);
+        r[1] = gg_d32a2(b + 2 + 8 * u);
+        r[2] = gg_d32a2(b + 6 + 8 * u);
+        r[3] = gg_d32a2(b + 66 + 4 * u);
+    }
+    __device__ static __forceinline__ void load_w(const uint8_t* b, int u, uint32_t* r) {
+        load(b, u, r);
+    }
+    __device__ static __forceinline__ int goff(int u, int g) { return 32 * u + 8 * g; }
+    template <int G>
+    __device__ static __forceinline__ void dec(const uint32_t* r, int, const void* tab, float* w) {
+        const uint32_t* grid = (const uint32_t*)tab;
+        const uint32_t aux = r[3];
+        const float db = gg_h2f(r[0]) * (0.5f + (float)(aux >> 28)) * 0.5f;
+        const uint32_t cw = r[1 + (G >> 1)];
+        const uint32_t gi0 = gg_byte(cw, 2 * (G & 1));
+        const uint32_t gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+        const uint32_t g0 = grid[gi0], g1 = grid[gi1];
+        const uint32_t sx = (aux >> (7 * G)) & 127u;
+        const uint32_t sg = sx | ((__builtin_popcount(sx) & 1u) << 7);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float m = db * (float)gg_byte(t < 4 ? g0 : g1, t % 4);
+            w[t] = ((sg >> t) & 1u) ? -m : m;
+        }
+    }
+};
+
 /* IQ1_S: d, qs[32], qh[8] u16. Sub-block ib: dl = d * (2 ((qh >> 12) & 7) + 1), delta = -+0.125
  * by qh's top bit, grid index qs | 3 qh bits << 8; y = dl * (grid + delta). The table holds
  * grid + 1 (0, 1, 2), so grid + delta = byte + (delta - 1), exact either way. */
@@ -883,6 +953,7 @@ __device__ __forceinline__ void gg_load_table(uint8_t* lds) {
     if constexpr (TB > 0) {
         const r4d_u32x4* src = (T == GG_IQ1_S)    ? (const r4d_u32x4*)(const void*)kGgIq1sGridP1
                              : (T == GG_IQ2_XXS) ? (const r4d_u32x4*)(const void*)kGgIq2xxsGrid
+                             : (T == GG_IQ3_XXS) ? (const r4d_u32x4*)(const void*)kGgIq3xxsGrid
                                                  : (const r4d_u32x4*)(const void*)kGgIq4nlValues;
         r4d_u32x4* dst = (r4d_u32x4*)lds;
         for (int i = (int)threadIdx.x; i < TB / 16; i += (int)blockDim.x) dst[i] = src[i];
@@ -2665,6 +2736,77 @@ template <> struct Wq<GG_IQ2_XXS> : WqBase {
     }
 };
 
+/* IQ3_XXS. Slab s is half s & 1 of block s >> 1; four 32-value sub-blocks a slab. K step J is
+ * sub-block J >> 1, group 2 (J & 1) + h. Table: the 256 grid entries as bf16 pairs (four values
+ * each), then 128 sign masks (0x8000 a negated value). Scale is per two K steps. */
+template <> struct Wq<GG_IQ3_XXS> : WqBase {
+    static constexpr int RAW = 13, SPG = 2, TB = 4096;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
+        const uint8_t* b = row + (long long)(s >> 1) * 98;
+        const int u0 = 4 * (s & 1);
+        r[0] = gg_u16(b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int u = u0 + i;
+            const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 2 + 8 * u);
+            r[1 + 3 * i] = q.x;
+            r[2 + 3 * i] = q.y;
+            r[3 + 3 * i] = gg_d32a2(b + 66 + 4 * u);
+        }
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
+        return gg_wm_fin(gg_h2f(r[0])) * (0.5f + (float)(r[3 + 3 * q] >> 28)) * 0.5f;
+    }
+    struct Pf { gg_u32x2 g0, g1; r4d_u32x4 sm; };
+    template <int J>
+    __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
+        constexpr int SB = J >> 1;
+        const int G = 2 * (J & 1) + h;
+        const uint32_t cw = G < 2 ? r[1 + 3 * SB] : r[2 + 3 * SB];
+        const uint32_t gi0 = gg_byte(cw, 2 * (G & 1));
+        const uint32_t gi1 = gg_byte(cw, 2 * (G & 1) + 1);
+        const uint32_t sx = (r[3 + 3 * SB] >> (7 * G)) & 127u;
+        f.g0 = *(const gg_u32x2*)(const void*)(tab + 8 * gi0);
+        f.g1 = *(const gg_u32x2*)(const void*)(tab + 8 * gi1);
+        f.sm = *(const r4d_u32x4*)(const void*)(tab + 2048 + 16 * sx);
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t*, int, const Pf& f, int) {
+        r4d_u32x4 b;
+        b[0] = f.g0.x;
+        b[1] = f.g0.y;
+        b[2] = f.g1.x;
+        b[3] = f.g1.y;
+        return b ^ f.sm;
+    }
+    __device__ static __forceinline__ void table(uint8_t* lds) {
+        const int tid = (int)threadIdx.x;
+        for (int i = tid; i < 256; i += (int)blockDim.x) {
+            const uint32_t g = kGgIq3xxsGrid[i];
+            uint32_t w[2] = { 0u, 0u };
+#pragma unroll
+            for (int p = 0; p < 2; ++p)
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    const uint32_t by = gg_byte(g, 2 * p + t);
+                    w[p] |= (__float_as_uint((float)by) >> 16) << (16 * t);
+                }
+            gg_u32x2 v;
+            v.x = w[0];
+            v.y = w[1];
+            ((gg_u32x2*)(void*)lds)[i] = v;
+        }
+        for (int i = tid; i < 128; i += (int)blockDim.x) {
+            const uint32_t sg = (uint32_t)i | ((__builtin_popcount((uint32_t)i) & 1u) << 7);
+            r4d_u32x4 v;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) v[p] = (((sg >> (2 * p)) & 1u) << 15) | (((sg >> (2 * p + 1)) & 1u) << 31);
+            ((r4d_u32x4*)(void*)(lds + 2048))[i] = v;
+        }
+    }
+};
+
 /* Two f32 values exact in bf16 as a bf16 pair, `a` low. */
 __device__ __forceinline__ uint32_t gg_wm_pk(float a, float b) {
     return __builtin_amdgcn_perm(__float_as_uint(b), __float_as_uint(a), 0x07060302u);
@@ -3284,6 +3426,7 @@ constexpr GgType kGgTypes[] = {
     { "q8_0", GG_Q8_0, 32, 34, 0 },        { "q5_K", GG_Q5_K, 256, 176, 0 },
     { "q6_K", GG_Q6_K, 256, 210, 0 },      { "iq4_nl", GG_IQ4_NL, 32, 18, 64 },
     { "iq2_xxs", GG_IQ2_XXS, 256, 66, 2048 }, { "iq1_s", GG_IQ1_S, 256, 50, 16384 },
+    { "iq3_xxs", GG_IQ3_XXS, 256, 98, 1024 },
 };
 const GgType* gg_type(const char* s) {
     if (!s) return nullptr;
@@ -3296,6 +3439,7 @@ int gg_tab_bytes(int t) {
     case GG_IQ4_NL: return Gg<GG_IQ4_NL>::TB;
     case GG_IQ2_XXS: return Gg<GG_IQ2_XXS>::TB;
     case GG_IQ1_S: return Gg<GG_IQ1_S>::TB;
+    case GG_IQ3_XXS: return Gg<GG_IQ3_XXS>::TB;
     default: return 0;
     }
 }
@@ -3361,6 +3505,7 @@ int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const Gg
     case GG_IQ4_NL: return GG_CALL_GEMV(GG_IQ4_NL);
     case GG_IQ2_XXS: return GG_CALL_GEMV(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_GEMV(GG_IQ1_S);
+    case GG_IQ3_XXS: return GG_CALL_GEMV(GG_IQ3_XXS);
     case GG_F32: return GG_CALL_GEMV(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3417,6 +3562,7 @@ int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsign
     case GG_IQ4_NL: return GG_CALL_MD(GG_IQ4_NL);
     case GG_IQ2_XXS: return GG_CALL_MD(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_MD(GG_IQ1_S);
+    case GG_IQ3_XXS: return GG_CALL_MD(GG_IQ3_XXS);
     case GG_F32: return GG_CALL_MD(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3446,6 +3592,7 @@ int gg_launch_tiled(RadStream s, int ty, int bm, bool moe, bool f32out, const Gg
     case GG_IQ4_NL: return GG_CALL_TILED(GG_IQ4_NL);
     case GG_IQ2_XXS: return GG_CALL_TILED(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_TILED(GG_IQ1_S);
+    case GG_IQ3_XXS: return GG_CALL_TILED(GG_IQ3_XXS);
     case GG_F32: return GG_CALL_TILED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3477,6 +3624,7 @@ int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& 
     case GG_Q8_0: return gg_launch_wm_t<GG_Q8_0>(moe, f32out, s, A, grid);
     case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
     case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
+    case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
 }
@@ -3494,6 +3642,7 @@ int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, l
     case GG_IQ4_NL: return GG_CALL_EMBED(GG_IQ4_NL);
     case GG_IQ2_XXS: return GG_CALL_EMBED(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_EMBED(GG_IQ1_S);
+    case GG_IQ3_XXS: return GG_CALL_EMBED(GG_IQ3_XXS);
     case GG_F32: return GG_CALL_EMBED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3782,7 +3931,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
     /* The WMMA kernel for the I-quants (every DeepSeek-V4.1 expert): 16 MT-row tiles. */
-    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS) && K % (2 * kWmS) == 0) {
+    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);

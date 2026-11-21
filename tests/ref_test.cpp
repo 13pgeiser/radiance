@@ -940,6 +940,7 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
         { "iq4_nl",  20, { offsetof(lq::ggml::block_iq4_nl, d) } },
         { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
+        { "iq3_xxs", 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
         { "mxfp4",   39, {}, { offsetof(lq::ggml::block_mxfp4, e) } },
     };
     uint64_t seed = 0x2545F4914F6CDD1Dull;
@@ -1003,6 +1004,7 @@ TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
+        { "iq3_xxs", 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
         { "mxfp4",   39, {}, { offsetof(lq::ggml::block_mxfp4, e) } },
     };
     uint64_t seed = 0x9E3779B97F4A7C15ull;

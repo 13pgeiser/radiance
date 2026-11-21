@@ -3672,7 +3672,7 @@ TEST(a_bailing_gguf_must_promise_a_walkable_layer_count) {
  * types: codes, scales and signs are copied, never interpreted). */
 TEST(ggml_pack_inverts_unpack_for_every_block) {
     const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
-                               16 /* iq2_xxs */, 19 /* iq1_s */, 39 /* mxfp4 */ };
+                               16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */, 39 /* mxfp4 */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);
@@ -3741,6 +3741,7 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 20, { offsetof(lq::ggml::block_iq4_nl, d) } },
         { 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { 19, { offsetof(lq::ggml::block_iq1_s, d) } },
+        { 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
         { 39, {}, { offsetof(lq::ggml::block_mxfp4, e) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;

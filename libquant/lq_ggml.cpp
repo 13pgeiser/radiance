@@ -13,10 +13,12 @@
 #include "lq_ggml.h"
 #include "lq_ggml_planes.h"
 #include "lq_ggml_port.h"
+#include "lq_ggml_gpu.h"
 #include "lq_quant.h"
 #include "rad_plugin.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -101,6 +103,34 @@ int ggml_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
 /* Rows are independent in every type: a block never spans rows, and the imatrix is per column. */
 int64_t ggml_row_block(const RadParam*, int, const RadQuantWeight*) { return 1; }
 
+/* The f32 size a GGML card rule must reach; tests and benchmarks lower it explicitly. */
+static int64_t gpu_min_f32_bytes() {
+    static const int64_t v = []() {
+        int64_t n = (int64_t)32 << 20;
+        if (const char* e = std::getenv("RAD_GGML_GPU_MIN_F32_BYTES")) {
+            const long long x = std::strtoll(e, nullptr, 10);
+            if (x >= 0) n = (int64_t)x;
+        }
+        return n;
+    }();
+    return v;
+}
+
+/* Unpack a band of GGUF blocks the card wrote into the planes the host loop writes. */
+static void unpack_gpu_blocks(const Kind* k, const RadEncoding& e, const int64_t* row_bytes,
+                              const bool* per_row, const uint8_t* blocks, int64_t rsz,
+                              int64_t rows, int64_t C, void* const* planes) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* row[RAD_ENC_MAX_PLANES] = {};
+        for (int i = 0; i < e.n_planes; ++i)
+            if (per_row[i]) row[i] = (uint8_t*)planes[i] + r * row_bytes[i];
+        plane_kind((uint32_t)k->type)->unpack(blocks + r * rsz, C / k->block, row);
+    }
+}
+
 int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src, int64_t row0,
                   int64_t rows, void* const* planes) {
     const Kind* k = nullptr;
@@ -132,6 +162,29 @@ int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
 
     const size_t rsz = ggml_row_size(k->type, C);
     const float* imp = w->importance;
+#if defined(LQ_CARD)
+    /* The card path is for the two GGML I types whose search is expensive and whose layouts this
+     * build has a tested kernel for. Small weights stay on the host: rad-convert already gives
+     * large weights a worker per card, and this keeps the many small-weight threads off the quiet
+     * cards. A card failure other than an unsupported shape is loud, so a broken kernel cannot
+     * silently become a different conversion. */
+    const bool gpu_rule = rad_param_geti(o, n_o, "gpu", 1) != 0;
+    const bool gpu_big = w->rows * C * 4 >= gpu_min_f32_bytes();
+    if (gpu_rule && gpu_big && (k->type == GGML_TYPE_IQ2_XXS || k->type == GGML_TYPE_IQ3_XXS) &&
+        ggml::gpu_available()) {
+        std::vector<uint8_t> gblocks((size_t)rows * rsz);
+        std::string why;
+        const int gs = ggml::quantize_gpu(k->type, src, gblocks.data(), rows, C, imp, &why);
+        if (gs == RAD_OK) {
+            unpack_gpu_blocks(k, e, row_bytes, per_row, gblocks.data(), (int64_t)rsz, rows, C,
+                              planes);
+            return RAD_OK;
+        }
+        if (gs != RAD_E_UNSUPPORTED)
+            return refuse(w, why.empty() ? "the GGML card path failed" : why.c_str());
+        /* The card has no path for this shape or has no room: fall back to the host oracle. */
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -156,6 +209,9 @@ const RadQuantOption kOptions[] = {
       "the llama.cpp type, any case: q4_0 q4_1 q5_0 q5_1 q8_0 q2_K q3_K q4_K q5_K q6_K iq4_nl "
       "iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m mxfp4. iq2_xxs, iq2_xs and iq1_s need an "
       "imatrix; mxfp4 (one round-to-nearest path, as upstream) ignores one" },
+    { "gpu", RAD_P_INT, "1",
+      "0: keep this rule on the host even when --gpus names cards; 1: let large IQ2_XXS/IQ3_XXS "
+      "weights use one card. The host path remains the fallback for small or unsupported weights" },
 };
 
 }  /* namespace */
