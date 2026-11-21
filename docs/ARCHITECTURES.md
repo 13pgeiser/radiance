@@ -2752,6 +2752,17 @@ held whole and each rank reads its columns of r. At two ranks on GPUs 1 and 2 of
 0.00314 (bf16 container) and 0.00321 (int8 trunk), as at one rank; the exact all-reduce is that
 pair's prefill bottleneck (60% of the time), which `tp-wire: wht6` relieves at KLD 0.0040.
 
+DSpark drafting (`mtp.safetensors`, `rad-convert ... --draft-model`, `arch/inkling2/inkling2_dspark.h`):
+a 3-layer dense transformer denoises an 8-row block (anchor plus 7 masks, proposing 7 tokens) over
+context K/V mixed from four tapped trunk streams (`target_layer_ids` 5, 23, 41 and the final norm),
+followed by the rank-256 recurrent Markov head (`markov_rnn_greedy`, `docs/OPS.md`). `fuse_alpha`
+and the folded head (`hidden_out` folded into `unembed` in f64) are derived at convert time
+(`core/format/checkpoint.cpp`). The target verifies the block as a multi-row decode whose short
+convolutions roll back to `num_accepted`. Proposals match the float32 torch reference (`dspark.py`
+semantics) 7/7 on both prefill and subsequent verify steps; `rad-kbench` passes `markov_rnn_greedy`
+8/8 (`worst rel_l2 = 1.38e-4`). At TP > 1 the three drafter layers, context K/V and target `lm_head`
+shard across ranks with exact `all_reduce` and `all_gather` before the replicated greedy Markov walk.
+
 ---
 
 # `minimaxmusic3`: MiniMax-Music3, songs

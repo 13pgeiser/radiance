@@ -26,14 +26,19 @@
  * ============================== WHAT IT DOES NOT SERVE ==============================
  *
  * Quantised linears other than rotated int8 attention linears and an int8 head (NVFP4, MXFP8,
- * IQ8R), the DSpark draft and a loop schedule other than the release's. Each is refused by name.
- * The vision tower (rad_block_inkling2_tower.h) is served when the container carries it; its rows
- * replace the placeholders after the embedding norm. The release's
+ * IQ8R), a tree verify and a loop schedule other than the release's. Each is refused by name. The
+ * vision tower (rad_block_inkling2_tower.h) is served when the container carries it; its rows
+ * replace the placeholders after the embedding norm. The DSpark drafter (`mtp.safetensors`) is
+ * inkling2_dspark.h: the trunk copies the streams it reads (Dspark::tap) and verifies its block as
+ * a multi-row decode, whose short convolutions roll back to `num_accepted` (sconv_res) and whose
+ * rejected K and V the next step overwrites. The release's
  * full-attention `static_w` convolutions are rewritten to the conv1d layout at import
  * (core/format/checkpoint.cpp, regroup_inkling_static_w), so the plugin reads one layout.
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_inkling2_tower.h>
+
+#include "inkling2_dspark.h"
 
 #include <cmath>
 #include <cstring>
@@ -170,6 +175,11 @@ struct Model {
      * (the reference norms token rows only). */
     Inkling2Tower vit;
     rad_op op_media_rows = 0;
+
+    /* The DSpark drafter (inkling2_dspark.h), declared when the container carries it and the serve
+     * speculates; `b_taps` is the four streams it reads, written by the trunk. */
+    Dspark  ds{};
+    rad_buf b_taps = 0;
 };
 
 static Model g_model[MAX_SLOTS];
@@ -1394,9 +1404,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.all_ctl_fused  = all_fused;
         m.all_ctl_blend  = all_blend;
     }
-
-    /* ---- media: the vision tower, last, so its activations share the arena with every buffer
-     * above; its groups follow the 24 physical layers. */
+    /* ---- media: the vision tower, after the trunk so its activations share the arena with every
+     * buffer above; its groups follow the 24 physical layers. */
     RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, m.H, kLayers));
     if (m.vit.on) {
         m.op_media_rows = rw(b, RAD_OP(b, "scatter_rows",
@@ -1405,6 +1414,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_NOWEIGHTS),
                              {m.b_s}, {m.b_s});
         if (!m.op_media_rows) return RAD_E_INVAL;
+    }
+
+    /* The drafter last: its passes run after the whole trunk, and the planner lays lifetimes out in
+     * declaration order. The tap buffer is written at three applications and the final norm and
+     * read by both drafter passes, so it is live for the whole step (see the trunk's own). */
+    if (dspark_present(meta) && ctx->max_spec > 0) {
+        m.b_taps = decl_b(b, nm.f("ds_taps"), RAD_BF16, {T, (int64_t)Dspark::kTaps * m.H});
+        if (!m.b_taps) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_taps));
+        RAD_ARCH_TRY(m.ds.declare(b, nm, meta, ctx, g, kApps, kApps, m.b_taps, m.b_s, m.b_yn,
+                                  m.w_embed, m.w_embed_norm, m.w_head, m.VR, m.fcap));
     }
     return RAD_OK;
 }
@@ -1732,10 +1752,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.vit.step(c, batch);
         return;
     }
+    /* A drafter pass: negative is the context pass over the trunk step just run, positive the
+     * query pass over the blocks (inkling2_dspark.h). */
+    if (batch->draft_pass != 0 && m.ds.on) {
+        if (batch->draft_pass < 0) m.ds.context(c, batch);
+        else                       m.ds.query(c, batch);
+        return;
+    }
     if (batch->draft_pass || batch->spec_parent || batch->enc ||
         (batch->n_mm_rows > 0 && !m.op_media_rows)) {
-        rad_step_fail(c, "inkling2: this step asks for an encoder, a draft pass or media rows, and "
-                         "the program declares none of them");
+        rad_step_fail(c, "inkling2: this step asks for an encoder, a draft pass, a tree verify or "
+                         "media rows, and the program declares none of them");
         return;
     }
     const int64_t T = batch->n_tok;
@@ -1775,6 +1802,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
         }
         const bool control = a >= 18 && a < 42;
+        m.ds.tap(c, m.b_s, T, a);
         run_layer(c, m, batch, a, control);
     }
 
@@ -1787,6 +1815,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_yo, T));
         RAD_ISSUE_N(c, m.op_out_norm, T, brows(m.b_yo, T), RAD_W(m.w_out_norm), brows(m.b_yn, T));
     }
+    m.ds.tap(c, m.b_yn, T, -1);
     if (batch->n_out > 0) {
         const int64_t N = batch->n_out;
         RAD_ISSUE_N(c, m.op_rows, N, brows(m.b_yn, T), praw(batch->out_ids, RAD_I32, N), brows(m.b_hout, N));
@@ -1823,11 +1852,23 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
     return &f;
 }
 
+/* The tower's merge factor (4 patches per merged row) and the drafter's fixed depth (one proposal
+ * per mask row). */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_ALWAYS;
-    /* The tower merges 4 patches into a row, so an automatic --mm-max-patches rounds to whole
-     * merged rows. */
     if (meta && Inkling2Tower::present(meta)) out->enc_merge = 4;
+    out->draft_depth = 0;
+    out->draft_depth_fixed = 0;
+    if (meta && dspark_present(meta)) {
+        const int64_t d = dspark_depth(meta);
+        if (d < 1) {
+            fprintf(stderr, "radiance: inkling2: the container carries a drafter with no "
+                            "draft.block_size\n");
+            return RAD_E_FORMAT;
+        }
+        out->draft_depth = (int)d;
+        out->draft_depth_fixed = 1;
+    }
     return RAD_OK;
 }
 
