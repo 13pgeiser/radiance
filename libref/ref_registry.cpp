@@ -178,6 +178,10 @@ static const RadParamSpec pLayernorm[] = { P_INT("M"), P_INT("n"), P_F64("eps"),
 static const RadOperandSpec oLayernorm[] = { OPD("x"), WGT("w"), WGT_O("b"), OUT("y") };
 /* A learned position table resampled to each row's grid and added in (a vision tower's). */
 static const RadParamSpec pGridEmbed[] = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype") };
+/* posemb_resample (ref_elementwise.cpp): a position table resampled to a grid, as a table. */
+static const RadParamSpec pPosembResample[] = { P_INT("S_h"), P_INT("S_w"), P_INT("T_h"), P_INT("T_w"),
+                                                P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oPosembResample[] = { WGT("table"), OUT("y") };
 static const RadOperandSpec oGridEmbed[] = { INOUT("x"), WGT("table"), OPD("coord") };
 /* window_order: the window permutation of one pass, from the coordinate planes alone. */
 static const RadParamSpec pWindowOrder[] = { P_INT("M"), P_INT("window") };
@@ -1367,6 +1371,20 @@ static const RadOpSchema kSchemas[] = {
   "top-left part: RADIO's cropped position embedding (CPE). Per axis two taps at (i + 0.5) * side / "
   "d - 0.5, clamped at 0 and into the table, blended along the row first; f32, rounded once before "
   "the add. A row whose coordinate row is negative is the k-th of `n_prefix` learned rows ahead of its segment (RADIO's class and register tokens), k its column: it gets `prefix[k]` instead, rounded the same way." },
+{ "grid_embed_hw", ARR(pGridEmbedCpe), ARR(oGridEmbedCpe),
+  "x += the side x side table resampled as torch's F.interpolate(size=(grid height, grid width), "
+  "bilinear, align_corners=False) -- no antialias -- each axis onto its own extent: Inkling 2's "
+  "position embedding. Per axis two taps at (i + 0.5) * side / d - 0.5, d that axis's grid "
+  "extent, clamped at 0 and into the table, blended along the row first; f32, rounded once "
+  "before the add. A row whose coordinate row is negative is the k-th of `n_prefix` learned rows "
+  "ahead of its segment, k its column: it gets `prefix[k]` instead, rounded the same way." },
+{ "posemb_resample", ARR(pPosembResample), ARR(oPosembResample),
+  "y [T_h * T_w, n] = the learned S_h x S_w table (`table` [S_h * S_w, n], row-major) resampled "
+  "bilinearly to a T_h x T_w grid, row i_h * T_w + i_w: per axis coord = S * (i + 0.5) / T - 0.5 "
+  "clamped to [0, S - 1], taps floor(coord) and the next one clamped at S - 1, linear weights. "
+  "align_corners=False with edge taps clamped. The four taps are summed in f32 (top-left, "
+  "top-right, bottom-left, bottom-right), each weighted by its row and column weights, and y is "
+  "rounded once to its dtype. Added to x by the caller, or read as a table of its own." },
 { "situ_mul", ARR(pSituMul), ARR(oGateUp),
   "SiTU, Inkling 2's expert activation, over a fused gate_up with the gate in the first half: "
   "y = gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap), the sigmoid on the raw gate. "
@@ -2557,6 +2575,12 @@ SIMPLE("ref_grid_embed_aa", "grid_embed_aa", "elem",
 SIMPLE("ref_grid_embed_cpe", "grid_embed_cpe", "elem",
        "half-pixel bilinear resample of a position grid onto a square, cropped, added in", DT_FLOAT,
        ref_grid_embed_cpe),
+SIMPLE("ref_grid_embed_hw", "grid_embed_hw", "elem",
+       "half-pixel bilinear resample of a position grid onto the grid's own height and width, "
+       "added in", DT_FLOAT, ref_grid_embed_hw),
+SIMPLE("ref_posemb_resample", "posemb_resample", "elem",
+       "bilinear resample of a position table to a T_h x T_w grid, as a table", DT_FLOAT,
+       ref_posemb_resample),
 SIMPLE("ref_situ_mul", "situ_mul", "elem", "SiTU gated product over a fused gate_up", DT_FLOAT,
        ref_situ_mul),
 SIMPLE("ref_attn_res_mix", "attn_res_mix", "norm",

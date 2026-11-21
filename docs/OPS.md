@@ -210,6 +210,8 @@ at once. Run it before adding a kernel plugin; the loader names only the first c
 | `window_order` | `M`(range) `window` | `coord`, `cu` → `idx`, `inv`, `pos`, `cuw` |
 | `grid_embed_aa` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_cpe` | `M`(range) `n` `side` `dtype` `n_prefix`/opt | `x`:inout, `table`w, `coord`, `prefix`w? |
+| `grid_embed_hw` | `M`(range) `n` `side` `dtype` `n_prefix`/opt | `x`:inout, `table`w, `coord`, `prefix`w? |
+| `posemb_resample` | `S_h` `S_w` `T_h` `T_w` `n` `dtype` | `table`w → `y` |
 | `add` | `M`(range) `n` `dtype` `div`:f64/opt | `a`, `b` → `y` |
 | `mul` | `M`(range) `n` `dtype` | `a`, `b` → `y` |
 | `silu_mul` | `M`(range) `n` `dtype` | `gate_up` → `y` (splits `[M,2n]` into gate·up) |
@@ -377,6 +379,28 @@ the grid's larger one, of which the grid keeps the top-left `h x w`. Per axis tw
 kernel does; f32, rounded once before the add. A row whose row coordinate is negative is one of
 `n_prefix` learned rows a segment carries ahead of its patches (RADIO's class and register tokens),
 the column naming which: it gets `prefix[k]` instead.
+
+**`grid_embed_hw`** is `grid_embed_cpe` with each axis resampled onto the grid's own extent rather
+than onto the square of its larger side: torch's `F.interpolate(size=(h, w), mode="bilinear",
+align_corners=False)` with no antialias, the row axis at `(i + 0.5) * side / h - 0.5` and the
+column axis at `(j + 0.5) * side / w - 0.5`, each clamped at 0, its upper tap clamped into the
+table, blended along the row first; f32, rounded once before the add. Prefix rows (a negative row
+coordinate) take `prefix[k]` as `grid_embed_cpe`'s do. For a square grid the two ops agree. Inkling
+2's vision tower adds its `32 x 32` table this way (vLLM's `inkling2/nvidia/ops/vision.py`), its
+class token being the one prefix row.
+
+**`posemb_resample`** resamples a learned position table to a grid and writes the result out as a
+table of its own, which the caller adds or reads: `table` is `[S_h * S_w, n]` row-major, `y` is
+`[T_h * T_w, n]` with row `i_h * T_w + i_w`. Per axis, for target index `i` of `T` over a source of
+size `S`, the coordinate is `S * (i + 0.5) / T - 0.5` in f32, clamped to `[0, S - 1]`; the taps are
+`floor(coord)` and the next one clamped at `S - 1`, weighted by the fraction and its complement. That
+is `align_corners=False` with the edge taps clamped (torch's bilinear, vLLM's kernel at
+`inkling2/nvidia/ops/vision.py`). The four taps are summed in f32 in the order top-left, top-right,
+bottom-left, bottom-right, each weighted by the product of its row and column weights, and `y` is
+rounded once to its dtype. A grid of the table's own size is the table, bit for bit, since every
+coordinate is a row. Refused as `RAD_E_SHAPE`: a `T_h` or `T_w` below 1, an `S_h`, `S_w` or `n` at or
+below 0, and a table whose rows are not `S_h * S_w`. The vision tower of Inkling 2 resamples its
+`32 x 32` table to the image's grid this way before its position add.
 
 ### Hyper-connections
 

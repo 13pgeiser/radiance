@@ -713,6 +713,17 @@ std::vector<Case> build_cases() {
         add("grid_embed_cpe", { HI("M", 40), HI("n", 72), HI("side", 4), HS("dtype", dt) });
         add("grid_embed_cpe", { HI("M", 24), HI("n", 72), HI("side", 8), HI("n_prefix", 3),
                                 HS("dtype", dt) });
+        add("grid_embed_hw", { HI("M", 20), HI("n", 72), HI("side", 16), HS("dtype", dt) });
+        add("grid_embed_hw", { HI("M", 24), HI("n", 72), HI("side", 8), HI("n_prefix", 1),
+                               HS("dtype", dt) });
+        /* The table resample as its own table: the identity grid, a grid that shrinks the table
+         * and one that grows it past it. */
+        add("posemb_resample", { HI("S_h", 8), HI("S_w", 8), HI("T_h", 8), HI("T_w", 8),
+                                 HI("n", 72), HS("dtype", dt) });
+        add("posemb_resample", { HI("S_h", 6), HI("S_w", 6), HI("T_h", 3), HI("T_w", 11),
+                                 HI("n", 72), HS("dtype", dt) });
+        add("posemb_resample", { HI("S_h", 4), HI("S_w", 6), HI("T_h", 13), HI("T_w", 9),
+                                 HI("n", 72), HS("dtype", dt) });
     }
 
     /* SiTU at the model's caps, uncapped on one side, and at a width past the vector body. */

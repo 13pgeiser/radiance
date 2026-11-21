@@ -2242,6 +2242,13 @@ static const RadOperandSpec oLayernorm[] = {
 static const RadParamSpec pGridEmbed[] = {
     P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype"),
 };
+static const RadParamSpec pPosembResample[] = {
+    P_INT("S_h"), P_INT("S_w"), P_INT("T_h"), P_INT("T_w"), P_INT("n"), P_STR("dtype"),
+};
+static const RadOperandSpec oPosembResample[] = {
+    { "table", RAD_OPD_WEIGHT, 0 },
+    { "y",     RAD_OPD_OUT,    0 },
+};
 static const RadOperandSpec oGridEmbed[] = {
     { "x",     RAD_OPD_INOUT,  0 },
     { "table", RAD_OPD_WEIGHT, 0 },
@@ -3617,12 +3624,23 @@ static const RadOpSchema kSchemas[] = {
            "position embedding: per axis a triangle filter on half-pixel centres, widened by the "
            "scale when shrinking, its in-table taps normalised. Separable, f32, rounded once "
            "before the add; coordinates clamp into their grid."),
+    SCHEMA("posemb_resample", pPosembResample, oPosembResample,
+           "y [T_h * T_w, n] = the S_h x S_w table (`table` [S_h * S_w, n]) resampled bilinearly "
+           "to a T_h x T_w grid, row i_h * T_w + i_w: per axis coord = S * (i + 0.5) / T - 0.5 "
+           "clamped to [0, S - 1], taps floor and the next clamped at S - 1; align_corners=False. "
+           "The four taps are summed in f32 and y rounded once to its dtype."),
     SCHEMA("grid_embed_cpe", pGridEmbedCpe, oGridEmbedCpe,
            "x += the side x side table resampled as torch's F.interpolate(bilinear, "
            "align_corners=False) -- no antialias -- onto a square of side max(grid height, grid "
            "width), of which the grid keeps the top-left part: RADIO's cropped position embedding. "
            "Two taps an axis, the row blended first; f32, rounded once before the add. A row "
            "whose row coordinate is negative gets the learned prefix row its column names."),
+    SCHEMA("grid_embed_hw", pGridEmbedCpe, oGridEmbedCpe,
+           "x += the side x side table resampled as torch's F.interpolate(size=(grid height, "
+           "grid width), bilinear, align_corners=False) -- no antialias -- each axis onto its own "
+           "extent: Inkling 2's position embedding. Two taps an axis, the row blended first; f32, "
+           "rounded once before the add. A row whose row coordinate is negative gets the learned "
+           "prefix row its column names."),
     SCHEMA("gemm_nt_bias", pGemmBias, oGemmBias,
            "y = res + act(a @ b^T + bias), rounded to bf16 after the biased product, after the "
            "activation and after the residual -- the unfused chain's three tensors."),
@@ -6376,6 +6394,9 @@ static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
  * the position embedding take any width. */
 static const RadConstraint cLayernorm[] = { C_GE("n", 1), C_IN("dtype", "bf16") };
 static const RadConstraint cGridEmbed[] = { C_GE("n", 1), C_GE("side", 1), C_IN("dtype", "bf16") };
+/* posemb_resample takes a bf16 or f32 table and writes bf16 or f32; any grid and width. */
+static const RadConstraint cPosembResample[] = { C_GE("S_h", 1), C_GE("S_w", 1), C_GE("T_h", 1),
+                                                C_GE("T_w", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32") };
 /* window_order has no dtype of its own: its operands are i32 by schema, `M` the only band. */
 static const RadConstraint cWindowOrder[] = { C_GE("M", 1) };
 static const RadConstraint cGemmBias[]  = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
@@ -7069,6 +7090,25 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGridEmbed), NOTUNE,
   nullptr, nullptr, r4d_rad_grid_embed_cpe, nullptr, nullptr, nullptr,
   r4d_shape_grid_embed_cpe },
+
+{ "grid_embed_hw_bf16", "grid_embed_hw", "elem",
+  "a learned position grid resampled half-pixel bilinear onto the grid's own height and width "
+  "(Inkling 2)",
+  "any n and side; coord [4, M] dense; one workgroup a row",
+  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGridEmbed), NOTUNE,
+  nullptr, nullptr, r4d_rad_grid_embed_hw, nullptr, nullptr, nullptr,
+  r4d_shape_grid_embed_cpe },
+
+{ "posemb_resample", "posemb_resample", "elem",
+  "a learned position table resampled bilinearly to a T_h x T_w grid, written as a table",
+  "any S, T and n; table [S_h * S_w, n] and y contiguous",
+  "bf16 or f32 table, bf16 or f32 y, f32 taps",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cPosembResample), NOTUNE,
+  nullptr, nullptr, r4d_rad_posemb_resample, nullptr, nullptr, nullptr,
+  r4d_shape_posemb_resample },
 
 { "grid_embed_pad_bf16", "grid_embed_pad", "elem",
   "the position grid resampled half-pixel bilinear with zero-padded off-table taps and added in "

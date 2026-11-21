@@ -1307,7 +1307,7 @@ TEST(op_vocabulary) {
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
-        "grid_embed_aa", "grid_embed_cpe", "grid_embed_pad", "window_order",
+        "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
         "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
@@ -2255,6 +2255,56 @@ TEST(op_grid_embed_cpe_is_torchs_bilinear_on_a_square_cropped) {
     CHECK_NEAR(x.at(0), 20.5f, 1e-6); CHECK_NEAR(x.at(1), 21.5f, 1e-6);   /* 0.5 + prefix row 1 */
     CHECK_NEAR(x.at(2), 10.0f, 1e-6); CHECK_NEAR(x.at(3), 11.0f, 1e-6);   /* prefix row 0 */
     CHECK_NEAR(x.at(4), -0.25f, 2e-5); CHECK_NEAR(x.at(5), 0.25f, 2e-5);  /* torch's (1, 0) */
+}
+
+/* grid_embed_hw: torch's F.interpolate(size=(h, w), bilinear, align_corners=False) of the same
+ * 4 x 4 table, each axis onto its own extent (values from torch 2.11). 3 x 5 and 5 x 3 grow one axis
+ * and shrink the other, which grid_embed_cpe's square would not; 2 x 2 is square and agrees with
+ * grid_embed_cpe's. The prefix row (Inkling 2's class token) takes its learned row. */
+TEST(op_grid_embed_hw_is_torchs_bilinear_on_the_grid) {
+    const int side = 4, n = 2;
+    T tab(RAD_F32, {side * side, n});
+    tab.f({ -5.0f, -1.75f, 2.0f, 5.25f, -2.0f, 1.25f, 5.0f, -2.75f, 1.0f, 4.25f, -3.0f, 0.25f,
+            4.0f, -3.75f, 0.0f, 3.25f, -4.0f, -0.75f, 3.0f, -4.75f, -1.0f, 2.25f, -5.0f, -1.75f,
+            2.0f, 5.25f, -2.0f, 1.25f, 5.0f, -2.75f, 1.0f, 4.25f });
+    struct G { int h, w; std::vector<float> want; };
+    const G cases[] = {
+        { 3, 5, { -4.0f, -0.75f, -0.383333f, 2.866667f, 0.083333f, 2.416667f, 0.55f, -0.233333f,
+                  4.166667f, -1.75f, -1.5f, 1.75f, -0.45f, -1.05f, 0.75f, -1.5f, 0.3f, -0.3f,
+                  -2.5f, 0.75f, 1.0f, 4.25f, -0.516667f, 1.45f, 1.416667f, -0.833333f, 2.8f,
+                  -0.366667f, 0.0f, 3.25f } },
+        { 5, 3, { -3.833333f, -0.583333f, 0.0f, 3.25f, 3.833334f, -2.083334f, -0.916666f,
+                  2.333333f, 0.35f, -0.25f, 1.616666f, 0.833334f, -1.25f, 1.083333f, 0.75f, -1.5f,
+                  -1.833334f, 0.5f, -1.583333f, 0.383333f, 1.15f, -1.1f, -2.533334f, 0.166666f,
+                  1.333333f, 4.583333f, 1.5f, -0.75f, 1.666666f, 3.083334f } },
+        { 2, 2, { -1.25f, 2.0f, 1.75f, -0.5f, -0.25f, 0.25f, 0.0f, 0.5f } },
+    };
+    for (const G& g : cases) {
+        const int M = g.h * g.w;
+        T x(RAD_F32, {M, n});
+        std::vector<float> zero((size_t)(M * n), 0.0f);
+        x.f(zero);
+        T crd(RAD_I32, {4, M});
+        std::vector<int64_t> c((size_t)(4 * M));
+        for (int r = 0; r < M; ++r) {
+            c[(size_t)r] = r / g.w;
+            c[(size_t)(M + r)] = r % g.w;
+            c[(size_t)(2 * M + r)] = g.h;
+            c[(size_t)(3 * M + r)] = g.w;
+        }
+        crd.n(c);
+        A a; a.t(x).t(tab).t(crd).i("M", M).i("n", n).i("side", side).s("dtype", "f32");
+        CHECK_OK(run("grid_embed_hw", a));
+        for (int i = 0; i < M * n; ++i) CHECK_NEAR(x.at(i), g.want[(size_t)i], 2e-5);
+    }
+    T pre(RAD_F32, {1, n}); pre.f({ 10.0f, 11.0f });
+    T x(RAD_F32, {2, n}); x.f({ 0.5f, 0.5f, 0.0f, 0.0f });
+    T crd(RAD_I32, {4, 2}); crd.n({ -1, 1,   0, 0,   2, 2,   2, 2 });
+    A a; a.t(x).t(tab).t(crd).t(pre).i("M", 2).i("n", n).i("side", side).i("n_prefix", 1)
+            .s("dtype", "f32");
+    CHECK_OK(run("grid_embed_hw", a));
+    CHECK_NEAR(x.at(0), 10.5f, 1e-6); CHECK_NEAR(x.at(1), 11.5f, 1e-6);   /* 0.5 + the prefix row */
+    CHECK_NEAR(x.at(2), -0.25f, 2e-5); CHECK_NEAR(x.at(3), 0.25f, 2e-5);  /* torch's (1, 0) */
 }
 
 /* LFM2's short convolution: ple_conv's window at dilation one, with no activation. */
@@ -5077,6 +5127,136 @@ TEST(op_rope_ladder) {
         CHECK_OK(run("rope", a));
         const float ang = pos * (1.0f / std::pow(100.0f, (float)(2 * 1) / (float)rot));
         CHECK_NEAR(got.at(1), std::cos(ang) - std::sin(ang), 1e-5);
+    }
+}
+
+/* posemb_resample: the vision tower's position table resampled to a grid and written as a table of
+ * its own (align_corners=False, edge taps clamped). The oracle below writes the formula out in
+ * double, tap by tap, and shares no loop with the kernel. */
+static std::vector<float> posemb_table(int64_t Sh, int64_t Sw, int64_t n) {
+    std::vector<float> v((size_t)(Sh * Sw * n));
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (float)std::sin(0.37 * (double)i + 0.5);
+    return v;
+}
+
+static std::vector<double> posemb_direct(const std::vector<float>& tab, int64_t Sh, int64_t Sw,
+                                         int64_t Th, int64_t Tw, int64_t n) {
+    auto axis = [](int64_t i, int64_t S, int64_t T, int64_t* lo, int64_t* hi, double* w1) {
+        double c = (double)S * ((double)i + 0.5) / (double)T - 0.5;
+        c = std::min(std::max(c, 0.0), (double)(S - 1));
+        const int64_t f = (int64_t)std::floor(c);
+        *lo = f;
+        *hi = std::min<int64_t>(f + 1, S - 1);
+        *w1 = c - (double)f;
+    };
+    std::vector<double> out((size_t)(Th * Tw * n));
+    for (int64_t ih = 0; ih < Th; ++ih)
+        for (int64_t iw = 0; iw < Tw; ++iw) {
+            int64_t h0, h1, w0, w1;
+            double fh, fw;
+            axis(ih, Sh, Th, &h0, &h1, &fh);
+            axis(iw, Sw, Tw, &w0, &w1, &fw);
+            for (int64_t c = 0; c < n; ++c) {
+                auto at = [&](int64_t h, int64_t w) { return (double)tab[(size_t)((h * Sw + w) * n + c)]; };
+                out[(size_t)((ih * Tw + iw) * n + c)] =
+                    (1 - fh) * (1 - fw) * at(h0, w0) + (1 - fh) * fw * at(h0, w1) +
+                    fh * (1 - fw) * at(h1, w0) + fh * fw * at(h1, w1);
+            }
+        }
+    return out;
+}
+
+/* The same grid is the table itself: every coordinate is exactly its own row, so the weights are
+ * 1 and 0 and the output is the input bit for bit. */
+TEST(op_posemb_resample_same_grid_is_the_table) {
+    const int64_t S = 32, n = 3;
+    const std::vector<float> tab = posemb_table(S, S, n);
+    T table(RAD_F32, {S * S, n}); table.f(tab);
+    T y(RAD_F32, {S * S, n}); y.f(std::vector<float>((size_t)(S * S * n), -7.0f));
+    A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", S).i("T_w", S).i("n", n).s("dtype", "f32");
+    CHECK_OK(run("posemb_resample", a));
+    for (int64_t i = 0; i < S * S * n; ++i) CHECK_EQ(y.at(i), tab[(size_t)i]);
+}
+
+/* One cell: the coordinate is 32 * 0.5 - 0.5 = 15.5 on both axes, so the cell is the mean of the
+ * table's four centre rows. */
+TEST(op_posemb_resample_one_cell_is_the_centre_four) {
+    const int64_t S = 32, n = 2;
+    const std::vector<float> tab = posemb_table(S, S, n);
+    T table(RAD_F32, {S * S, n}); table.f(tab);
+    T y(RAD_F32, {1, n}); y.f({0, 0});
+    A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", 1).i("T_w", 1).i("n", n).s("dtype", "f32");
+    CHECK_OK(run("posemb_resample", a));
+    for (int64_t c = 0; c < n; ++c) {
+        const double want = 0.25 * ((double)tab[(size_t)((15 * S + 15) * n + c)] +
+                                    (double)tab[(size_t)((15 * S + 16) * n + c)] +
+                                    (double)tab[(size_t)((16 * S + 15) * n + c)] +
+                                    (double)tab[(size_t)((16 * S + 16) * n + c)]);
+        CHECK_NEAR(y.at(c), want, 1e-6);
+    }
+}
+
+/* The shapes the tower draws: a 32 x 32 table onto 15 x 25 (both axes resampled, neither an
+ * integer ratio), 103 x 103 (a 4096 px image cut into 40 px cells), 2 x 7 (a strong shrink on one
+ * axis), and 1 x 32 (the whole table along one axis). Every cell against the double formula. */
+TEST(op_posemb_resample_matches_the_formula_in_double) {
+    const int64_t S = 32, n = 4;
+    const std::vector<float> tab = posemb_table(S, S, n);
+    T table(RAD_F32, {S * S, n}); table.f(tab);
+    const int64_t shapes[][2] = { { 15, 25 }, { 103, 103 }, { 2, 7 }, { 1, 32 } };
+    for (const auto& g : shapes) {
+        const int64_t Th = g[0], Tw = g[1];
+        T y(RAD_F32, {Th * Tw, n});
+        A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", Th).i("T_w", Tw).i("n", n).s("dtype", "f32");
+        CHECK_OK(run("posemb_resample", a));
+        const std::vector<double> want = posemb_direct(tab, S, S, Th, Tw, n);
+        double worst = 0.0;
+        for (int64_t i = 0; i < Th * Tw * n; ++i)
+            worst = std::max(worst, std::fabs((double)y.at(i) - want[(size_t)i]));
+        if (worst > 1e-5) std::fprintf(stderr, "    posemb_resample %lldx%lld: worst %g\n", (long long)Th, (long long)Tw, worst);
+        CHECK(worst <= 1e-5);
+    }
+}
+
+/* bf16 operands: the table is read as stored, the four taps summed in f32, and y rounded once to
+ * bf16 (relative error 2^-9 on the output). The oracle reads the same stored table. */
+TEST(op_posemb_resample_bf16_rounds_once) {
+    const int64_t S = 16, Th = 15, Tw = 25, n = 3;
+    T table(RAD_BF16, {S * S, n}); table.f(posemb_table(S, S, n));
+    std::vector<float> stored((size_t)(S * S * n));
+    for (size_t i = 0; i < stored.size(); ++i) stored[i] = table.at((int64_t)i);
+    T y(RAD_BF16, {Th * Tw, n});
+    A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", Th).i("T_w", Tw).i("n", n).s("dtype", "bf16");
+    CHECK_OK(run("posemb_resample", a));
+    const std::vector<double> want = posemb_direct(stored, S, S, Th, Tw, n);
+    for (int64_t i = 0; i < Th * Tw * n; ++i) CHECK_NEAR(y.at(i), want[(size_t)i], 4e-3 * std::fabs(want[(size_t)i]) + 1e-6);
+}
+
+/* Refused as RAD_E_SHAPE: an empty grid, an empty source, a table whose rows are not S_h * S_w,
+ * and a width that disagrees with n. */
+TEST(op_posemb_resample_refuses_bad_shapes) {
+    const int64_t S = 4, n = 2;
+    T table(RAD_F32, {S * S, n}); table.f(posemb_table(S, S, n));
+    T y(RAD_F32, {9, n});
+    {
+        A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", 0).i("T_w", 3).i("n", n).s("dtype", "f32");
+        CHECK_EQ(run("posemb_resample", a), RAD_E_SHAPE);
+    }
+    {
+        A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", 3).i("T_w", 0).i("n", n).s("dtype", "f32");
+        CHECK_EQ(run("posemb_resample", a), RAD_E_SHAPE);
+    }
+    {
+        A a; a.t(table).t(y).i("S_h", 0).i("S_w", S).i("T_h", 3).i("T_w", 3).i("n", n).s("dtype", "f32");
+        CHECK_EQ(run("posemb_resample", a), RAD_E_SHAPE);
+    }
+    {
+        A a; a.t(table).t(y).i("S_h", 3).i("S_w", S).i("T_h", 3).i("T_w", 3).i("n", n).s("dtype", "f32");
+        CHECK_EQ(run("posemb_resample", a), RAD_E_SHAPE);
+    }
+    {
+        A a; a.t(table).t(y).i("S_h", S).i("S_w", S).i("T_h", 3).i("T_w", 3).i("n", n + 1).s("dtype", "f32");
+        CHECK_EQ(run("posemb_resample", a), RAD_E_SHAPE);
     }
 }
 
@@ -11065,6 +11245,9 @@ std::vector<Geo> geometries() {
         G("window_order", "M", 12, a.i("M", R).i("window", 4)),
         G("grid_embed_aa", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
         G("grid_embed_cpe", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
+        G("grid_embed_hw", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
+        G("posemb_resample", "T_h", 3, a.i("S_h", 4).i("S_w", 4).i("T_h", R).i("T_w", 5)
+                                       .i("n", 8).s("dtype", "f32")),
         G("lili_cand", "M", 3, a.i("M", R).i("k", 4).i("world", 1).i("steps", 3).i("n", 8)
                                 .s("dtype", "f32")),
         G("lili_attn", "M", 8, a.i("M", R).i("steps", 2).i("k", 2).i("n_head", 2).i("head_dim", 4)

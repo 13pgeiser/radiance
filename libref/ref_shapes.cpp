@@ -526,6 +526,19 @@ int ref_grid_embed_pad_shape(const RadParam* p, int n_p, int operand, RadOpdDesc
     return o.finish("grid_embed_pad", operand, out);
 }
 
+/* posemb_resample: the source table [S_h * S_w, n] and the grid's table [T_h * T_w, n]. A grid or
+ * source the op cannot resample is refused here, as its launch refuses it. */
+int ref_posemb_resample_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t Sh = gi(p, n_p, "S_h", 0), Sw = gi(p, n_p, "S_w", 0);
+    const int64_t Th = gi(p, n_p, "T_h", 0), Tw = gi(p, n_p, "T_w", 0), n = gi(p, n_p, "n", 0);
+    if (Sh <= 0 || Sw <= 0 || Th < 1 || Tw < 1 || n <= 0) return RAD_E_SHAPE;
+    Opd o;
+    o.t(D, { Sh * Sw, n });        /* table */
+    o.t(D, { Th * Tw, n });        /* y */
+    return o.finish("posemb_resample", operand, out);
+}
+
 /* window_order declines: its `crd` rows, segment grids and `cu` boundaries must describe whole
  * raster grids, and an index draw cannot; avx_check_hand.cpp and the unit tests build them. */
 int ref_window_order_shape(const RadParam*, int, int, RadOpdDesc*) { return RAD_E_UNSUPPORTED; }
@@ -542,6 +555,20 @@ int ref_grid_embed_cpe_shape(const RadParam* p, int n_p, int operand, RadOpdDesc
     o.t_idx({ 4, M }, side, -1, 0);
     o.t(D, { npre > 0 ? npre : 1, n });   /* prefix */
     return o.finish("grid_embed_cpe", operand, out);
+}
+
+/* grid_embed_hw: grid_embed_cpe's operands; only the resample's targets differ. */
+int ref_grid_embed_hw_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), side = gi(p, n_p, "side", 0);
+    const int64_t npre = gi(p, n_p, "n_prefix", 0);
+    if (M <= 0 || n <= 0 || side <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, n });              /* x, INOUT */
+    o.t(D, { side * side, n });    /* table */
+    o.t_idx({ 4, M }, side, -1, 0);
+    o.t(D, { npre > 0 ? npre : 1, n });   /* prefix */
+    return o.finish("grid_embed_hw", operand, out);
 }
 
 /* attn_res_mix: the planes of `states` are the first n_state of a [max_blocks, max_tok, n] buffer,

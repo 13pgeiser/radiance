@@ -938,8 +938,11 @@ int r4d_rad_layernorm       (const RadArgs*, RadStream);
 int r4d_rad_grid_embed      (const RadArgs*, RadStream);
 int r4d_rad_grid_embed_aa    (const RadArgs*, RadStream);
 int r4d_rad_grid_embed_cpe   (const RadArgs*, RadStream);
+int r4d_rad_grid_embed_hw    (const RadArgs*, RadStream);
 /* Muse's vision-tower coordinate ops (r4d_vit_muse.hip). */
 int r4d_rad_grid_embed_pad   (const RadArgs*, RadStream);
+/* The position table resampled to a grid as its own table (r4d_posemb.hip). */
+int r4d_rad_posemb_resample (const RadArgs*, RadStream);
 int r4d_rad_window_order     (const RadArgs*, RadStream);
 int r4d_rad_gemm_nt_bias    (const RadArgs*, RadStream);
 /* gemm_nt_bias at f32 (r4d_gemm_f32_nt_bias.hip). */
@@ -1009,6 +1012,7 @@ int r4d_shape_grid_embed     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_grid_embed_cpe (const RadParam*, int, int operand, RadOpdDesc*);
 /* Muse's vision-tower coordinate ops. */
 int r4d_shape_grid_embed_pad (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_posemb_resample (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_window_order   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gemm_nt_bias   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_unary          (const RadParam*, int, int operand, RadOpdDesc*);

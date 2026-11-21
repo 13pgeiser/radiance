@@ -267,7 +267,9 @@ static void cpe_taps(int64_t at, int64_t d, int64_t side, int64_t t[2], float w[
     w[0] = 1.0f - w[1];
 }
 
-int ref_grid_embed_cpe(const RadArgs* a, RadStream) {
+/* grid_embed_cpe and grid_embed_hw differ only in the target an axis is resampled onto: the
+ * square of the grid's larger side (cropped), or the grid's own height and width. */
+static int grid_embed_bilinear(const RadArgs* a, bool square) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
     const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
@@ -300,8 +302,8 @@ int ref_grid_embed_cpe(const RadArgs* a, RadStream) {
         const int64_t d = g[2] > g[3] ? g[2] : g[3];
         int64_t th[2], tw[2];
         float wh[2], ww[2];
-        cpe_taps(g[0], d, side, th, wh);
-        cpe_taps(g[1], d, side, tw, ww);
+        cpe_taps(g[0], square ? d : g[2], side, th, wh);
+        cpe_taps(g[1], square ? d : g[3], side, tw, ww);
         const int64_t xb = rowoff(x, r, n), xs = laststride(x);
         auto at = [&](int64_t y, int64_t c, int64_t i) {
             return ldt(tab, rowoff(tab, y * side + c, n) + i * ts);
@@ -315,6 +317,13 @@ int ref_grid_embed_cpe(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+int ref_grid_embed_cpe(const RadArgs* a, RadStream) { return grid_embed_bilinear(a, true); }
+
+/* grid_embed_hw: the same resample onto the grid itself, height and width each their own target
+ * (torch's F.interpolate(size=(h, w), bilinear, align_corners=False), no antialias) -- Inkling 2's
+ * position embedding, vLLM's inkling2 kernel. Prefix rows as grid_embed_cpe's. */
+int ref_grid_embed_hw(const RadArgs* a, RadStream) { return grid_embed_bilinear(a, false); }
 
 /* ------------------------------------------------------------------ grid_embed_pad */
 /* The same learned table and operands as grid_embed's, resampled in the half-pixel-centre form
@@ -369,6 +378,54 @@ int ref_grid_embed_pad(const RadArgs* a, RadStream) {
                            (wh[ki] * ww[kj]);
             const float pe = round_dt(x->dtype, acc);
             stt(x, xb + i * xs, ldt(x, xb + i * xs) + pe);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ posemb_resample */
+/* A learned S_h x S_w position table resampled to a T_h x T_w grid and written out as a table of
+ * its own, not added into rows: the vision tower adds it once per image, and a grid other than the
+ * checkpoint's needs it first. Per axis, for target index i of T over a source of size S, the
+ * coordinate is S * (i + 0.5) / T - 0.5 clamped to [0, S - 1]; the taps are floor(coord) and the
+ * next one clamped at S - 1, weighted by the fraction and its complement. That is align_corners =
+ * False with the edge taps clamped (torch's bilinear, vLLM's kernel). The four taps are summed in
+ * f32 in the order top-left, top-right, bottom-left, bottom-right, each weighted by the product of
+ * its row and column weights, and y is rounded once to its dtype. */
+static void posemb_taps(int64_t i, int64_t S, int64_t T, int64_t* lo, int64_t* hi, float* frac) {
+    const float c = (float)S * ((float)i + 0.5f) / (float)T - 0.5f;
+    const float cc = c < 0.0f ? 0.0f : (c > (float)(S - 1) ? (float)(S - 1) : c);
+    const int64_t f = (int64_t)std::floor(cc);
+    *lo = f;
+    *hi = f + 1 < S ? f + 1 : S - 1;
+    *frac = cc - (float)f;
+}
+
+int ref_posemb_resample(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *tab = &a->t[0], *y = &a->t[1];
+    const int64_t Sh = p_int(a, "S_h", 0), Sw = p_int(a, "S_w", 0);
+    const int64_t Th = p_int(a, "T_h", 0), Tw = p_int(a, "T_w", 0);
+    const int64_t n = p_int(a, "n", 0);
+    if (Sh <= 0 || Sw <= 0 || Th < 1 || Tw < 1 || n <= 0) return RAD_E_SHAPE;
+    if (tab->rank != 2 || tab->shape[0] != Sh * Sw || tab->shape[1] != n) return RAD_E_SHAPE;
+    if (numel(y) < Th * Tw * n) return RAD_E_SHAPE;
+    const int64_t ts = laststride(tab), ys = laststride(y), rows = Th * Tw;
+
+    REF_PAR_FOR(rows * n * 4)
+    for (int64_t r = 0; r < rows; ++r) {
+        int64_t h[2], w[2];
+        float fh, fw;
+        posemb_taps(r / Tw, Sh, Th, &h[0], &h[1], &fh);
+        posemb_taps(r % Tw, Sw, Tw, &w[0], &w[1], &fw);
+        const float wh[2] = { 1.0f - fh, fh }, ww[2] = { 1.0f - fw, fw };
+        const int64_t yb = rowoff(y, r, n);
+        for (int64_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (int p = 0; p < 2; ++p)
+                for (int q = 0; q < 2; ++q)
+                    acc += ldt(tab, rowoff(tab, h[p] * Sw + w[q], n) + i * ts) * (wh[p] * ww[q]);
+            stt(y, yb + i * ys, acc);
         }
     }
     return RAD_OK;

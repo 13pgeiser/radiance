@@ -595,6 +595,17 @@ void shape_cases(std::vector<Hand>& hs) {
           .pi("M", 6).pi("n", N).pi("side", 4).pi("n_prefix", 3).ps("dtype", "f32");
         hs.push_back(std::move(gc));
 
+        /* Inkling 2's per-axis resample: the same rows as RADIO's case, each axis onto its own
+         * extent (3 rows of 5 grow the 4 x 4 table unequally), so the two ops differ here. */
+        Hand gh("prefix rows and a 4 x 4 table onto 3 x 5 and 2 x 2 grids, per axis",
+                "grid_embed_hw", 1e-6);
+        gh.dense(RAD_F32, { 6, N }, hfill(61), true)
+          .dense(RAD_F32, { 16, N }, hfill(62))
+          .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kCpeCrd[i / 6][i % 6]; })
+          .dense(RAD_F32, { 3, N }, hfill(63))
+          .pi("M", 6).pi("n", N).pi("side", 4).pi("n_prefix", 3).ps("dtype", "f32");
+        hs.push_back(std::move(gh));
+
         /* Muse's zero-padded resample: a 4 x 4 table onto rows of an 8 x 8 grid, whose top row
          * and right column reach taps off the table (zero-weight) and blend the rest. */
         static const int32_t kPadCrd[4][6] = { { 0, 7, 1, 4, 7, 3 }, { 0, 7, 3, 2, 0, 7 },
@@ -606,6 +617,31 @@ void shape_cases(std::vector<Hand>& hs) {
           .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kPadCrd[i / 6][i % 6]; })
           .pi("M", 6).pi("n", N).pi("side", 4).ps("dtype", "f32");
         hs.push_back(std::move(gp));
+
+        /* posemb_resample: the position table resampled to a grid as a table of its own. A 4 x 4
+         * table onto 3 x 5 (both axes shrink and grow), a non-square 3 x 4 table onto a single
+         * cell, and a 4 x 4 table onto 2 x 7 (the coordinates clamp at both edges of the wide one). */
+        {
+            Hand pr("a 4 x 4 table onto a 3 x 5 grid", "posemb_resample", 1e-6);
+            pr.dense(RAD_F32, { 16, N }, hfill(66))
+              .dense(RAD_F32, { 15, N }, hfill(67), true)
+              .pi("S_h", 4).pi("S_w", 4).pi("T_h", 3).pi("T_w", 5).pi("n", N).ps("dtype", "f32");
+            hs.push_back(std::move(pr));
+        }
+        {
+            Hand pr("a 3 x 4 table onto a single cell", "posemb_resample", 1e-6);
+            pr.dense(RAD_F32, { 12, N }, hfill(68))
+              .dense(RAD_F32, { 1, N }, hfill(69), true)
+              .pi("S_h", 3).pi("S_w", 4).pi("T_h", 1).pi("T_w", 1).pi("n", N).ps("dtype", "f32");
+            hs.push_back(std::move(pr));
+        }
+        {
+            Hand pr("a 4 x 4 table onto a 2 x 7 grid", "posemb_resample", 1e-6);
+            pr.dense(RAD_F32, { 16, N }, hfill(70))
+              .dense(RAD_F32, { 14, N }, hfill(71), true)
+              .pi("S_h", 4).pi("S_w", 4).pi("T_h", 2).pi("T_w", 7).pi("n", N).ps("dtype", "f32");
+            hs.push_back(std::move(pr));
+        }
 
         /* Muse's window permutation: a 12 x 10 segment and an 8 x 8 one, window 8 (the first
          * segment's right and bottom windows are ragged). */

@@ -388,6 +388,15 @@ extern "C" int r4d_shape_grid_embed_cpe(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+/* posemb_resample: the source table [S_h * S_w, n] and the grid's table [T_h * T_w, n]. */
+extern "C" int r4d_shape_posemb_resample(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t Sh = pi(p, n_p, "S_h"), Sw = pi(p, n_p, "S_w");
+    const int64_t Th = pi(p, n_p, "T_h"), Tw = pi(p, n_p, "T_w"), n = pi(p, n_p, "n");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, Sh * Sw, n), opd(D, Th * Tw, n) };
+    R4D_PICK(l);
+}
+
 /* grid_embed_pad's: the same operands and drawing as grid_embed's. */
 extern "C" int r4d_shape_grid_embed_pad(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), side = pi(p, n_p, "side");

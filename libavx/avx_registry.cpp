@@ -152,6 +152,10 @@ static const RadParamSpec pLayernorm[]   = { P_INT("M"), P_INT("n"), P_F64("eps"
 static const RadOperandSpec oLayernorm[] = { OPD("x"), WGT("w"), WGT_O("b"), OUT("y") };
 static const RadParamSpec pGridEmbed[]   = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype") };
 static const RadOperandSpec oGridEmbed[] = { INOUT("x"), WGT("table"), OPD("coord") };
+/* posemb_resample (avx_norm.cpp): the same table resampled to a grid, as a table of its own. */
+static const RadParamSpec pPosembResample[] = { P_INT("S_h"), P_INT("S_w"), P_INT("T_h"), P_INT("T_w"),
+                                                P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oPosembResample[] = { WGT("table"), OUT("y") };
 static const RadParamSpec pWindowOrder[] = { P_INT("M"), P_INT("window") };
 static const RadOperandSpec oWindowOrder[] = { OPD("crd"), OPD_O("cu"), OUT("idx"), OUT("inv"),
                                                OUT("pos"), OUT("cuw") };
@@ -1086,6 +1090,13 @@ static const RadOpSchema kSchemas[] = {
   "x += the table resampled half-pixel bilinear (no antialias) onto a square of the grid's larger "
   "side and cropped to the grid: RADIO's cropped position embedding. A row with a negative row "
   "coordinate gets the learned prefix row its column names." },
+{ "grid_embed_hw", ARR(pGridEmbedCpe), ARR(oGridEmbedCpe),
+  "x += the table resampled half-pixel bilinear (no antialias) onto the grid's own height and "
+  "width, each axis its own extent: Inkling 2's position embedding. A row with a negative row "
+  "coordinate gets the learned prefix row its column names." },
+{ "posemb_resample", ARR(pPosembResample), ARR(oPosembResample),
+  "y [T_h * T_w, n] = the S_h x S_w table resampled bilinearly to a T_h x T_w grid, row "
+  "i_h * T_w + i_w, align_corners=False with edge taps clamped; as libref's." },
 { "add", ARR(pAdd), ARR(oBinary),
   "y = a + b; a `b` of exactly n elements against a taller output broadcasts along rows. With "
   "`div`, y = rd(rd(a + b) / div), bit for bit libref's." },
@@ -1764,6 +1775,12 @@ SIMPLE("avx_grid_embed_aa", "grid_embed_aa", "elem",
 SIMPLE("avx_grid_embed_cpe", "grid_embed_cpe", "elem",
        "half-pixel bilinear resample of a position grid onto a square, cropped, added in", DT_FLOAT,
        L(grid_embed_cpe)),
+SIMPLE("avx_grid_embed_hw", "grid_embed_hw", "elem",
+       "half-pixel bilinear resample of a position grid onto the grid's own height and width, "
+       "added in", DT_FLOAT, L(grid_embed_hw)),
+SIMPLE("avx_posemb_resample", "posemb_resample", "elem",
+       "bilinear resample of a position table to a T_h x T_w grid, as a table", DT_FLOAT,
+       L(posemb_resample)),
 SIMPLE("avx_situ_mul", "situ_mul", "elem", "SiTU gated product over a fused gate_up", DT_FLOAT,
        L(situ_mul)),
 SIMPLE("avx_attn_res_mix", "attn_res_mix", "norm",
