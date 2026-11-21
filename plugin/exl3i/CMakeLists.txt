@@ -21,8 +21,8 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 enable_language(C)
 
-if(NOT RADIANCE_ABI_VERSION EQUAL 40)
-  message(FATAL_ERROR "exl3i is written against radiance ABI 40; the radiance found is ABI ${RADIANCE_ABI_VERSION}")
+if(NOT RADIANCE_ABI_VERSION EQUAL 43)
+  message(FATAL_ERROR "exl3i is written against radiance ABI 43; the radiance found is ABI ${RADIANCE_ABI_VERSION}")
 endif()
 
 set(EXL3I_C_FLAGS -ffp-contract=off -Wall -Wextra)

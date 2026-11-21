@@ -1,4 +1,4 @@
-# exl3quant -- the `exl3i` quantiser plugin (radiance 2.1.0, plugin ABI 40)
+# exl3quant -- the `exl3i` quantiser plugin (radiance 2.2.0, plugin ABI 43)
 
 One codebook: **mad**.
 
@@ -70,7 +70,7 @@ the weight's, a `rate=` that disagrees with the trellis, a stacked weight whose 
 ## build
 
 ```
-cmake -S plugin/exl3quant -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-2.1.0
+cmake -S plugin/exl3quant -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-2.2.0
 cmake --build build -j4 && ctest --test-dir build --output-on-failure
 ```
 
