@@ -2739,6 +2739,19 @@ Checked against llama.cpp origin/master at 29b52d398 (the Inkling 2 Mini commit,
 |Δlogp| over the common top-5 entries is 7.5e-4. The same prompt through the float32 torch reference
 (`tests/mkinkling2golden.py real`) gives the same top-5 at every position, with the same bound.
 
+Tensor parallelism (`tp: N`, N dividing the 24 query and 8 KV heads; the plugin's TENSOR
+PARALLELISM comment): each rank takes its query and KV heads (q, k, v, r, the gate, the sink, the
+clip scales, a full layer's dynamic taps and the K/V short convolutions, bf16 or int8 views alike),
+wo's matching columns, a slice of every routed expert's 1152 columns by parity class (nine 128-blocks:
+at two ranks five of the experts of its parity and four of the others) and its vocabulary rows. The
+depth mixes, controllers, norms and router are replicated. A layer application issues two
+all-reduces (after wo and after moe_gather, before the short convolutions), 96 a token, plus one for
+the embedding a step. An int8 wr whose share is not whole 128-row tiles (192 rows at two ranks) is
+held whole and each rank reads its columns of r. At two ranks on GPUs 1 and 2 of the test rig
+(no peer access, the second card at PCIe 3.0 x4) the KLD against the chunk-16 bf16 reference is
+0.00314 (bf16 container) and 0.00321 (int8 trunk), as at one rank; the exact all-reduce is that
+pair's prefill bottleneck (60% of the time), which `tp-wire: wht6` relieves at KLD 0.0040.
+
 ---
 
 # `minimaxmusic3`: MiniMax-Music3, songs
