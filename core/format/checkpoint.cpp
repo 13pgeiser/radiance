@@ -3602,10 +3602,14 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
             const float lv = k < w.levels.size() && w.levels[k]
                                  ? rad_load_f32(w.levels[k]->data, RAD_F32, 0) : 1.0f;
             for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + pr); ++r)
-                for (int64_t c = 0; c < w.cols; ++c)
+                for (int64_t c = 0; c < w.cols; ++c) {
+                    /* Scale, then level: the order the golden reference multiplies in, so the
+                     * product rounds the same way (a combined factor differs in the last bit). */
                     out[(r - r0) * w.cols + c] *=
                         rad_load_f32(sk.data, sk.rad_dtype,
-                                     one ? 0 : ((r - base) / br) * sc + c / bc) * lv;
+                                     one ? 0 : ((r - base) / br) * sc + c / bc);
+                    out[(r - r0) * w.cols + c] *= lv;
+                }
             base += pr;
         }
     }
