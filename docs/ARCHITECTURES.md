@@ -29,7 +29,7 @@ plugin claims.
 | `arch/bailing_hybrid_gguf_q5km` | `bailinghybrid` | `gguf_ftype_17` | the same tiny family, Q5_K_M GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q6k` | `bailinghybrid` | `gguf_ftype_18` | the same tiny family, Q6_K GGUF release, served whole |
 | `arch/nemotronh` | `nemotronh` | *(empty)* | Nemotron-3.5-Bolt-74B-A9B (`nemotron_h_omni` around `nemotron_h_puzzle`), its language model from the bf16 checkpoint: 40 Mamba-2, 40 latent-MoE and 8 NoPE attention blocks in the order `layers_block_type` gives, 240 to 496 ungated relu^2 experts a layer in a 1024-wide latent with a relu^2 shared expert; linears and experts as the recipe stores them; pictures and video through its C-RADIO tower (`arch/nemotronh/radio.h`); bf16 KV |
-| `arch/inkling2` | `inkling2` | `nvfp4` experts, `mxfp8` experts | Inkling 2 Mini (`inkling2_loop`), NVFP4 and MXFP8 experts, text only: a 24-layer loop (prelude, core run three times, coda) over 48 applications with their own KV and convolution states, sliding (1024) and full attention, block attention residuals, loop controllers, 128 sigmoid-routed SiTU experts at top-8. BF16 or rotated int8 attention/head with NVFP4/int8 experts and int8 KV cache ([geometry](#inkling2-inkling-2-mini)) |
+| `arch/inkling2` | `inkling2` | `nvfp4` experts, `mxfp8` experts | Inkling 2 Mini (`inkling2_loop`), text and images, NVFP4 and rotated int8 attention/experts: a 24-layer loop (prelude, core run three times, coda) over 48 applications with their own KV and convolution states, sliding (1024) and full attention, block attention residuals, loop controllers, 128 sigmoid-routed SiTU experts at top-8. BF16 or rotated int8 attention/head, vision tower (`--add-vision`), and int8 KV cache ([geometry](#inkling2-inkling-2-mini)) |
 | `arch/lfm2_bf16` | `lfm2` | *(empty)* | LiquidAI's LFM2 and LFM2-VL, bf16 or IQ8R, one rank |
 | `arch/lfm3_bf16` | `lfm3` | *(empty)* | LiquidAI's LFM3 (LFM3-1.7B), bf16 or IQ8R, one rank: LFM2's short convolutions with full and sliding-window (256) GQA attention, sandwich norms, a partial rotary on the full layers and a sigmoid gate per query head. Text only |
 | `arch/spark25_bf16` | `spark25` | *(empty)* | Spark X2.6, bf16 checkpoint, mixed sliding/full attention, TP1 or TP with exact collectives ([geometry](#spark25-spark-x26)). Optional DSpark drafter when the container already holds `draft.*` tensors, TP1 only. |
@@ -2638,8 +2638,8 @@ two frames, through `core/mm`'s `Radio` family.
 # `inkling2`: Inkling 2 Mini
 
 `arch/inkling2` serves Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, `model_type:
-inkling2_loop`) from its bf16 release with NVFP4 and MXFP8 experts, text only, at one rank. The
-reference is `tests/mkinkling2golden.py`, a
+inkling2_loop`) from its bf16 release or `data/recipes/inkling2-mini-i8.recipe` (rotated int8
+attention + head, NVFP4 experts kept as stored) with its vision tower (`rad-convert --add-vision`). The reference is `tests/mkinkling2golden.py`, a
 float32 torch forward that follows llama.cpp's graph (`src/models/inkling2-loop.cpp`) op for op.
 transformers has no class for the model, and vLLM has no loop.
 
@@ -2673,7 +2673,7 @@ MoE: 128 experts, top-8, intermediate 1152, router sigmoid over f32 logits; sele
   SiTU on the expert: a = 4 tanh(g / 4) sigmoid(g) (sigmoid of the raw gate), u = 25 tanh(u / 25),
     y = (a u) w2; w13 holds gate and up interleaved by row
   no shared expert; mlp_sconv, then the residual add
-vision: not served yet; the checkpoint's vision tower is a follow-up (text only here)
+vision: a 23-block ViT tower, a 2 x 2 merge to 2304 (**Pictures** below)
 quantisation: NVFP4 experts on physical layers 0..19 (w13, w2: u8 codes, e4m3 scale per 16 of K,
   per-expert amax over outer_scale_denominator); MXFP8 experts on 20..23 (e4m3 codes, ue8m0 scale
   per 32 of K); everything else bf16, except 74 tensors kept f32 (the AttnRes queries among them)
@@ -2711,17 +2711,33 @@ blocks, an f32 router (`gemm_nt_f32`, `router_sigmoid_topk`), and the experts as
 `nvfp4a8i8` with the SiTU product through `gated_quant_i8`; the 4 MXFP8 layers (20 to 23) as rotated
 int8, `moe_gemm_q` at `i8a8h` with the product through `situ_mul` and `had_quant_act_i8g`.
 
+**Pictures.** The vision tower (`model.visual`, 23 pre-norm ViT blocks of 1024 with layer scale,
+a class token, the 32 x 32 learned table resampled per axis, a 2-D rotary at theta 1e4, exact GELU,
+patch 20, a 2 x 2 merge, `proj_out(gelu(proj_in))` to 2304) runs on the card from
+`arch/common/rad_block_inkling2_tower.h`; `rad-convert --add-vision inkling2-mini.rad` adds its bf16
+weights to a text container. The processor (core/mm `Family::Inkling2`) follows vLLM's: no resize,
+the picture padded to whole 40-pixel cells with the raw value -1, one `<|unused_200054|>` a cell
+after `<|content_image|>`, in a message block of its own. Traps:
+
+- **Image rows enter the stream raw.** `embed_norm` applies to token rows only; the encoder's rows
+  replace the placeholders after it.
+- **The rotary pairs adjacent channels in each half of a head** (the first half by column + 1, the
+  second by row + 1, the class token at (0, 0)); rope's `axial` pairs across the halves, so q and k
+  rows are stored permuted within each head.
+- **The position table is resampled per axis** (`grid_embed_hw`), not onto the square of the longer
+  side (`grid_embed_cpe`): the two agree only on a square grid.
+
+Against the float32 reference (`tests/mkinkling2vision.py`) on the release's weights, a 630 x 410
+picture (176 cells): relative L2 3.9e-2 over the projector's output, per-row cosine at least 0.9925
+(a bf16 torch run with a bf16 residual stream is 3.2e-2 from the same reference); a 1260 x 820
+picture (672 cells): 5.6e-2 against that run's 5.1e-2. The staged pixels equal vLLM's arithmetic
+bit for bit.
+
 Checked against llama.cpp origin/master at 29b52d398 (the Inkling 2 Mini commit, #32694) on a
 12-token prompt (ids 371, 151451, 149879, 151194, 149884, 152717, 13, 149917, 151451, 149879,
 153067, 149884): the top-5 sets and their order are identical at all 12 positions, and the largest
 |Δlogp| over the common top-5 entries is 7.5e-4. The same prompt through the float32 torch reference
 (`tests/mkinkling2golden.py real`) gives the same top-5 at every position, with the same bound.
-
-The converted release (17.6 GiB) against that reference on the same prompt, `--kld-record`'s
-top-16 at each of the 12 positions: on one R9700 the top-1 agrees at 12 of 12, the ordered top-4 at
-10, the mean |Δlogp| over the reference's top-16 is 0.036 and the largest 0.23; on the host backend
-12, 10, 0.045 and 0.24. The stream after each of the 48 layer applications stays within 1 to 6% of
-the reference's (relative L2), the bf16 activations and the experts' int8 inputs.
 
 ---
 

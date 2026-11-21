@@ -25,12 +25,14 @@
  * ============================== WHAT IT DOES NOT SERVE ==============================
  *
  * Quantised linears other than rotated int8 attention linears and an int8 head (NVFP4, MXFP8,
- * IQ8R), tensor parallelism, the vision tower, the
- * DSpark draft and a loop schedule other than the release's. Each is refused by name. The release's
+ * IQ8R), tensor parallelism, the DSpark draft and a loop schedule other than the release's. Each
+ * is refused by name. The vision tower (rad_block_inkling2_tower.h) is served when the container
+ * carries it; its rows replace the placeholders after the embedding norm. The release's
  * full-attention `static_w` convolutions are rewritten to the conv1d layout at import
  * (core/format/checkpoint.cpp, regroup_inkling_static_w), so the plugin reads one layout.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_inkling2_tower.h>
 
 #include <cmath>
 #include <cstring>
@@ -144,6 +146,12 @@ struct Model {
     bool   use_plane_copy = false, all_ctl_fused = false, all_ctl_blend = false;
 
     std::vector<Layer> layers;
+
+    /* The vision tower (arch/common/rad_block_inkling2_tower.h), declared last, and the scatter
+     * of its rows over the placeholders: after the embedding norm, so a picture's rows go in raw
+     * (the reference norms token rows only). */
+    Inkling2Tower vit;
+    rad_op op_media_rows = 0;
 };
 
 static Model g_model[MAX_SLOTS];
@@ -1169,6 +1177,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.all_ctl_fused  = all_fused;
         m.all_ctl_blend  = all_blend;
     }
+
+    /* ---- media: the vision tower, last, so its activations share the arena with every buffer
+     * above; its groups follow the 24 physical layers. */
+    RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, m.H, kLayers));
+    if (m.vit.on) {
+        m.op_media_rows = rw(b, RAD_OP(b, "scatter_rows",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", m.H),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS),
+                             {m.b_s}, {m.b_s});
+        if (!m.op_media_rows) return RAD_E_INVAL;
+    }
     return RAD_OK;
 }
 
@@ -1485,7 +1505,13 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
 
 static void step(RadCtx* c, const RadBatch* batch) {
     const Model& m = g_model[rad_slot(c)];
-    if (batch->draft_pass || batch->spec_parent || batch->enc || batch->n_mm_rows > 0) {
+    /* An encoder pass runs only the vision tower (RadBatch::enc). */
+    if (batch->enc && m.vit.on) {
+        m.vit.step(c, batch);
+        return;
+    }
+    if (batch->draft_pass || batch->spec_parent || batch->enc ||
+        (batch->n_mm_rows > 0 && !m.op_media_rows)) {
         rad_step_fail(c, "inkling2: this step asks for an encoder, a draft pass or media rows, and "
                          "the program declares none of them");
         return;
@@ -1497,6 +1523,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_minus, T, brows(m.b_minus1, T));
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_embed), brows(m.b_s, T));
     RAD_ISSUE(c, m.op_embed_norm, brows(m.b_s, T), RAD_W(m.w_embed_norm), brows(m.b_s, T));
+    /* A picture's rows replace its placeholders' after the norm: image rows enter raw. */
+    if (batch->n_mm_rows > 0)
+        RAD_ISSUE_N(c, m.op_media_rows, batch->n_mm_rows,
+                    praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.H),
+                    praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_s, T));
 
     for (int a = 0; a < kApps; ++a) {
         /* the prelude's output is kept for every pass to restart from; a pass boundary banks the
@@ -1569,8 +1600,11 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
     return &f;
 }
 
-static int probe(const RadModelMeta*, RadArchProbe* out) {
+static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* The tower merges 4 patches into a row, so an automatic --mm-max-patches rounds to whole
+     * merged rows. */
+    if (meta && Inkling2Tower::present(meta)) out->enc_merge = 4;
     return RAD_OK;
 }
 

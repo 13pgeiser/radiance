@@ -180,6 +180,7 @@ endif()
 # A card test takes a plugin's path and is registered below, on the card only.
 list(FILTER RAD_TESTS EXCLUDE REGEX "/sconv_device_test\\.cpp$")
 list(FILTER RAD_TESTS EXCLUDE REGEX "/l2clip_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/posemb_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_TESTS_NO_CORE)
@@ -364,6 +365,22 @@ if(RAD_HIP_FOUND AND TARGET libr4d)
   add_dependencies(l2clip_device_test libr4d)
   add_test(NAME l2clip_device_test_card COMMAND l2clip_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
   set_tests_properties(l2clip_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# posemb_resample on the card: libr4d's row against libref's over the vision tower's grids and the
+# dtype pairs (tests/posemb_device_test.cpp).
+if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
+  add_executable(posemb_device_test ${CMAKE_CURRENT_SOURCE_DIR}/posemb_device_test.cpp)
+  set_target_properties(posemb_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(posemb_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(posemb_device_test libr4d libref)
+  add_test(NAME posemb_device_test_card COMMAND posemb_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so
+                                        ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(posemb_device_test_card PROPERTIES
     LABELS gpu
     RUN_SERIAL TRUE
     TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -652,7 +669,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_keyed.hip ${R4D_DIR}/r4d_lili.hip
-                ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
+                ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_posemb.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
                 ${R4D_DIR}/r4d_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${R4D_DIR}/r4d_moe_nvfp4.hip ${R4D_DIR}/r4d_attn_res.hip ${R4D_DIR}/r4d_situ.hip
                 ${R4D_DIR}/r4d_gated_quant_i8.hip ${R4D_DIR}/r4d_inkling.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres gated_quant
