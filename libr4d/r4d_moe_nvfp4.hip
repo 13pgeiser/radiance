@@ -157,6 +157,20 @@ bool nv_table(const RadTensor* t, uint32_t dtype, int64_t entries, int64_t rows,
     return true;
 }
 
+/* A class's scale blobs (r4d.nvfp4.s): `rows` rows of `cols` bytes, then the level's row. The pitch
+ * is derived, not read, as moe_gemm_launch derives the codebook forms': the core hands the view at
+ * the extent the plugin declared, the logical [N, K] with row stride K, while a stacked plane may
+ * carry the blob's own [N + 1, K / 16]. The layout tag checked at load is what makes the bytes the
+ * blob; here the entries need only be distinct. */
+bool nv_scale_table(const RadTensor* t, int64_t entries, int64_t rows, int64_t cols, NvTab* out) {
+    if (!t || !t->data || t->rank != 3 || t->dtype != RAD_U8) return false;
+    if (t->shape[0] < entries || t->shape[1] < rows || t->stride[2] != 1) return false;
+    if (t->stride[0] != 0 && t->stride[0] < (rows + 1) * cols) return false;
+    out->data = (const uint8_t*)t->data;
+    out->s0 = (size_t)t->stride[0];
+    return true;
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_moe_gemm_nvfp4a8i8(const RadArgs* a, RadStream stream) {
@@ -230,7 +244,7 @@ extern "C" int r4d_rad_moe_gemm_nvfp4a8i8(const RadArgs* a, RadStream stream) {
          * bytes, each expert's last row holding its f32 level */
         if (!nv_table(Wc[q], RAD_FP4E2M1, entries, Nc[q], Kc[q], 4, &p.w[q]))
             return R4D_NO(RAD_E_SHAPE);
-        if (!nv_table(Ws[q], RAD_U8, entries, Nc[q] + 1, Kc[q] / 16, 8, &p.ws[q]))
+        if (!nv_scale_table(Ws[q], entries, Nc[q], Kc[q] / 16, &p.ws[q]))
             return R4D_NO(RAD_E_SHAPE);
     }
 

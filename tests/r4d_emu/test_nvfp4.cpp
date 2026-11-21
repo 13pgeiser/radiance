@@ -59,6 +59,8 @@ struct Case {
     int N, K, E, top_k, rows;   /* output width, K, experts, slots per token, sorted rows */
     bool pointer_scales;        /* the scale operands as a pointer table, not stacked */
     bool token_order;           /* a_order "token" (else "sorted") */
+    bool declared_extent;       /* the pointer table at the plugin's declared [N, K], as the core
+                                 * issues a view whose stored blob is [N + 1, K / 16] */
 };
 
 int run_case(const Case& c, unsigned seed) {
@@ -143,7 +145,8 @@ int run_case(const Case& c, unsigned seed) {
             for (int e = q; e < E; e += 2)
                 ptr[q].push_back(sw[q].data() + (size_t)((e / 2) * blob));
             if (ptr[q].empty()) ptr[q].push_back(sw[q].data());
-            ws[q] = tensor(ptr[q].data(), RAD_U8, { ne, N + 1, K / 16 });
+            ws[q] = c.declared_extent ? tensor(ptr[q].data(), RAD_U8, { ne, N, K })
+                                      : tensor(ptr[q].data(), RAD_U8, { ne, N + 1, K / 16 });
             ws[q].stride[0] = 0;
         } else {
             ws[q] = tensor(sw[q].data(), RAD_U8, { ne, N + 1, K / 16 });
@@ -196,14 +199,16 @@ int main() {
         { 16, 64, 2, 1, 5, true, true },     /* the same with a pointer table of scales */
         { 16, 128, 3, 1, 6, false, false },  /* sorted order, three experts */
         { 32, 64, 4, 2, 9, false, true },    /* top 2, four experts */
+        { 16, 64, 2, 1, 5, true, true, true },   /* the pointer table as the core issues it */
     };
     int fails = 0, n = 0;
     for (const Case& c : cases) {
         ++n;
         const int rc = run_case(c, 77u + (unsigned)n);
         if (rc) ++fails;
-        std::printf("  case %d (N %d K %d experts %d top %d rows %d%s%s): %s\n", n, c.N, c.K, c.E,
+        std::printf("  case %d (N %d K %d experts %d top %d rows %d%s%s%s): %s\n", n, c.N, c.K, c.E,
                     c.top_k, c.rows, c.pointer_scales ? " pointer" : "",
+                    c.declared_extent ? " at the declared extent" : "",
                     c.token_order ? "" : " sorted", rc ? "FAIL" : "ok");
     }
     std::printf("%d case(s), %d failure(s)\n", n, fails);
