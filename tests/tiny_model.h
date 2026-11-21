@@ -494,7 +494,7 @@ inline bool write_lfm3(const std::string& dir, const Lfm3& s) {
 struct Inkling2 {
     int64_t layers = 24, hidden = 64, heads = 6, kv_heads = 2, head_dim = 16, d_rel = 8;
     int64_t ffn = 32, experts = 8, top_k = 2, rank = 8;
-    int64_t vocab = 320, vocab_real = 300, extent = 64, window = 32, conv = 4;
+    int64_t vocab = 300, vocab_real = 300, extent = 32, window = 32, conv = 4;
     int64_t core_start = 6, core_end = 18, passes = 3, block = 6;
     int64_t tau_floor = 32;
     float    qk_clip = 3.0f, rel_clip = 2.0f, tau_alpha = 0.1f, route_scale = 2.5f;
@@ -545,6 +545,7 @@ inline bool write_inkling2(const std::string& dir, const Inkling2& s) {
     c["o_bias"] = false;
     c["vocab_size"] = s.vocab;
     c["unpadded_vocab_size"] = s.vocab_real;
+    c["max_position_embeddings"] = 4096;
     c["tie_word_embeddings"] = false;
     c["eos_token_id"] = (int)kEndOfText;
     c["loop_config"] = { { "core_start", s.core_start }, { "core_end", s.core_end },
