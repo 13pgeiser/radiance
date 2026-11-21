@@ -683,6 +683,10 @@ std::vector<Case> build_cases() {
                           HF("up_cap", 0.0) });
     }
 
+    /* The rotated gated op with act "situ" at the caps; libavx's SiTU runs scalar, so the rotation
+     * and the quantiser see the same values the reference does. */
+    add("gated_had_quant_i8", { HI("M", 3), HI("n", 64), HI("group", 32), HS("dtype", "f32"),
+                                HS("act", "situ"), HF("gate_cap", 4.0), HF("up_cap", 25.0) });
 
     /* Block attention residuals at the model's depths (0 to 8 states) and query counts. */
     for (const char* dt : { "f32", "bf16" }) {

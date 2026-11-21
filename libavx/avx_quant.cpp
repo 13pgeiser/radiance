@@ -272,10 +272,13 @@ AVX_KERNEL(gated_had_quant_i8) {
     if (!ga->data || !q->data || !s->data) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
-    static const char* kActs[] = { "silu", "sigmoid" };
-    const int act = p_enum(a, "act", kActs, 2, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
-    if (act != 0 && act != 1) return RAD_E_INVAL;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
     const int64_t rows = numel(q) / n;
     if (rows <= 0 || numel(s) < rows) return RAD_E_SHAPE;
@@ -293,13 +296,21 @@ AVX_KERNEL(gated_had_quant_i8) {
         const float* uv = up ? in_row(up, rowoff(up, r, n), n, ubuf) : gv + n;
 
         int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N) {
-            const vf gt = vf_loadu(gv + i);
-            const vf act_v = (act == 1) ? vf_sigmoid(gt) : vf_silu(gt);
-            vf_storeu(out + i, vf_mul(act_v, vf_loadu(uv + i)));
-        }
+        /* SiTU runs scalar: its tanh is libm's, not the vector approximation silu uses. */
+        if (act != 2)
+            for (; i + VF_N <= n; i += VF_N) {
+                const vf gt = vf_loadu(gv + i);
+                const vf act_v = (act == 1) ? vf_sigmoid(gt) : vf_silu(gt);
+                vf_storeu(out + i, vf_mul(act_v, vf_loadu(uv + i)));
+            }
         for (; i < n; ++i) {
             const float gt = gv[i];
+            if (act == 2) {
+                const float ga_ = gcap > 0 ? gcap * std::tanh(gt / gcap) : gt;
+                const float ua_ = ucap > 0 ? ucap * std::tanh(uv[i] / ucap) : uv[i];
+                out[i] = ga_ * (1.0f / (1.0f + std::exp(-gt))) * ua_;
+                continue;
+            }
             const float sg = 1.0f / (1.0f + sc_exp(-gt));
             out[i] = (act == 1 ? sg : gt * sg) * uv[i];
         }

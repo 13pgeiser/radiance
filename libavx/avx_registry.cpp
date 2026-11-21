@@ -295,7 +295,8 @@ static const RadOperandSpec oRmsHadQuant[] = { OPD("x"), INOUT_O("residual"), WG
                                                OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 
 static const RadParamSpec pGatedQuant[]   = { P_INT("M"), P_INT("n"), P_INT("group"),
-                                              P_STR("dtype"), P_STRO("act"), P_INTO("mode") };
+                                              P_STR("dtype"), P_STRO("act"), P_INTO("mode"),
+                                              P_F64O("gate_cap"), P_F64O("up_cap") };
 static const RadOperandSpec oGatedQuant[] = { OPD("a"), OPD_O("b"), OUT("q"), OUT("scale") };
 
 /* `a_scale` is optional: a "bf16" activation has none. */

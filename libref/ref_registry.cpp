@@ -370,6 +370,10 @@ static const RadOperandSpec oRmsHadQuant[] = { OPD("x"), INOUT_O("residual"), WG
 static const RadParamSpec pGatedQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
                                             P_STRO("act"), P_INTO("mode") };
 static const RadOperandSpec oGatedQuant[] = { OPD("a"), OPD_O("b"), OUT("q"), OUT("scale") };
+/* The SiTU caps are optional: absent or 0 is no softcap on that side. */
+static const RadParamSpec pGatedQuantCap[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                               P_STRO("act"), P_INTO("mode"), P_F64O("gate_cap"),
+                                               P_F64O("up_cap") };
 
 /* `h` is INOUT: the caller zeroes it once and each launch over the calibration corpus adds its
  * block. `a`/`a_scale` are gemm_nt_q's first two operands, the activation this op characterises;
@@ -1551,11 +1555,12 @@ static const RadOpSchema kSchemas[] = {
   "int8. The fused form a w4a8 layer asks for before falling back to the unfused ops. `residual` "
   "is INOUT and receives x + residual; `out_bf16` is the post-norm tensor for a layer that has a "
   "bf16 consumer of it as well." },
-{ "gated_had_quant_i8", ARR(pGatedQuant), ARR(oGatedQuant),
+{ "gated_had_quant_i8", ARR(pGatedQuantCap), ARR(oGatedQuant),
   "act(a) * b, then the rotation and the int8 quantiser. `b` ABSENT MEANS THE PACKED FORM: `a` is "
   "[M, 2n] and b is its second half, which is what the MLP actually produces. `act` is \"silu\" "
-  "(down_proj's input) or \"sigmoid\" (a gated-attention o_proj's), and `mode` is libr4d's integer "
-  "spelling of the same choice -- 0 silu, 1 sigmoid. `act` wins where both are given." },
+  "(down_proj's input), \"sigmoid\" (a gated-attention o_proj's), or \"situ\" (Inkling 2's expert "
+  "activation, with gate_cap/up_cap; 0 is no cap). `mode` is libr4d's integer spelling of the "
+  "first two -- 0 silu, 1 sigmoid. `act` wins where both are given." },
 { "dequant", ARR(pDequant), ARR(oDequant),
   "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
 

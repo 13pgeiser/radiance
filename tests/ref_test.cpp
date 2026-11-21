@@ -2984,6 +2984,19 @@ TEST(op_gated_had_quant_i8) {
     CHECK_NEAR(s2.at(0), 6.0f / 127.0f / 1.41421356f, 1e-9);
 }
 
+TEST(op_gated_had_quant_i8_situ) {
+    /* One element, so the rotation is the identity: the code is the sign and the scale is |v|/127,
+     * with v = gcap tanh(g/gcap) sigmoid(g) ucap tanh(u/ucap) at gate 1, up 2, caps 4 and 25. */
+    T gu(RAD_F32, {1, 2}); gu.f({1.0f, 2.0f});
+    T q(RAD_I8, {1, 1}), s(RAD_F32, {1});
+    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 1).i("group", 1).s("act", "situ")
+          .d("gate_cap", 4.0).d("up_cap", 25.0);
+    CHECK_OK(run("gated_had_quant_i8", a));
+    const double sig = 1.0 / (1.0 + std::exp(-1.0));
+    const double v = 4.0 * std::tanh(1.0 / 4.0) * sig * 25.0 * std::tanh(2.0 / 25.0);
+    CHECK_EQ(q.iat(0), 127LL);
+    CHECK_NEAR(s.at(0), v / 127.0, 1e-6);
+}
 
 
 TEST(op_dequant) {
