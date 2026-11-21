@@ -1024,6 +1024,47 @@ TEST(qwen35_two_ranks_agree_with_one_within_rounding) {
         { "RADIANCE_HOST_DEVICES=2" }));
 }
 
+/* Inkling 2 at two ranks (arch/inkling2, TENSOR PARALLELISM): the heads, the experts' columns and
+ * the vocabulary split, the depth mixes, controllers and router replicated, and two all-reduces a
+ * layer application. Its padded head puts the padding on the second rank only, which fills it; a
+ * fill at the first rank's offset would leave 20 untrained columns in the softmax and move the KL.
+ * At 64 tokens a chunk the convolution states and the window cross chunk boundaries on each rank's
+ * own channels.
+ *
+ * The random tiny model amplifies rounding over its 48 applications far more than a trained one:
+ * its router has near ties, and a pick flipped by the all-reduce's other rounding moves the logits
+ * by nats (mean KL 3.6 against one rank, the same as with one split alone). Its router biases are
+ * therefore spread so that the picks are fixed, and its head is gentler (logits about 1 apart).
+ * What remains is the rounding carried through the loop: a stream about 0.7% off after the first
+ * application and 15% after the 48th, mean KL about 0.008, where a wrong head, channel or vocabulary
+ * cut is wrong from the first application and scores in nats. */
+TEST(inkling2_two_ranks_agree_with_one_within_rounding) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_inkling2_tp");
+    const std::string model = d / "inkling2";
+    REQUIRE(::mkdir(model.c_str(), 0755) == 0);
+    tiny::Inkling2 s;
+    s.vocab = 320;
+    s.vocab_real = 300;
+    s.route_bias = 2.0f;
+    s.head = 1.0f;
+    REQUIRE(tiny::write_inkling2(model, s));
+    for (const char* chunk : { "512", "64" }) {
+        const json rep = score_against_reference(
+            model, w.corpus_short,
+            { "--tp", "2", "--max-num-batched-tokens", chunk, "--max-num-seqs", "1" },
+            { "RADIANCE_HOST_DEVICES=2" });
+        REQUIRE(rep.is_object() && rep.contains("all"));
+        const double mean = rep["all"]["kld"]["mean"].get<double>();
+        const double ratio = rep["all"]["ppl"]["ratio"].get<double>();
+        fprintf(stderr, "    inkling2 at two ranks, chunks of %s: mean KL %.2g, perplexity ratio %.4f\n",
+                chunk, mean, ratio);
+        CHECK(mean < 0.03);
+        CHECK(std::fabs(ratio - 1.0) < 0.02);
+    }
+}
+
 /* ================================================================== runtime LoRA */
 
 /* A PEFT adapter over the qwen35 checkpoint on every linear runtime LoRA follows (the gated
