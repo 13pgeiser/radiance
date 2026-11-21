@@ -334,11 +334,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_ones  = decl_b(b, nm.f("ones"),  RAD_BF16, {T, m.H});
     m.b_minus1 = decl_b(b, nm.f("minus1"), RAD_BF16, {T, m.H});
     for (int j = 0; j < 3; ++j) {
-        m.b_y[j]  = decl_b(b, nm.f("mix%d", j), RAD_BF16, {1, T, m.H});
+        m.b_y[j]  = decl_b(b, nm.f("mix%d", j), RAD_BF16, {T, m.H});
         m.b_h[j]  = decl_b(b, nm.f("norm%d", j), RAD_BF16, {T, m.H});
         m.b_cy[j] = decl_b(b, nm.f("ctl%d", j), RAD_BF16, {T, m.H});
     }
-    for (int j = 0; j < 4; ++j) m.b_msg[j] = decl_b(b, nm.f("msg%d", j), RAD_BF16, {1, T, m.H});
+    for (int j = 0; j < 4; ++j) m.b_msg[j] = decl_b(b, nm.f("msg%d", j), RAD_BF16, {T, m.H});
     m.b_gxm = decl_b(b, nm.f("gxm"), RAD_BF16, {T, 2 * m.H});
     m.b_g1  = decl_b(b, nm.f("g1"), RAD_BF16, {T, m.RANK});
     m.b_g2  = decl_b(b, nm.f("g2"), RAD_BF16, {T, m.RANK});
@@ -370,7 +370,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_attg = decl_b(b, nm.f("attg"), RAD_BF16, {T, NHD});
     m.b_ao  = decl_b(b, nm.f("ao"), RAD_BF16, {T, m.H});
     m.b_ax  = decl_b(b, nm.f("ax"), RAD_BF16, {T, m.H});
-    m.b_mx  = decl_b(b, nm.f("mx"), RAD_BF16, {1, T, m.H});
+    m.b_mx  = decl_b(b, nm.f("mx"), RAD_BF16, {T, m.H});
     m.b_cym = decl_b(b, nm.f("cym"), RAD_BF16, {T, m.H});
     m.b_fm  = decl_b(b, nm.f("fm"), RAD_BF16, {T, m.H});
     m.b_rl  = decl_b(b, nm.f("rl"), RAD_F32, {T, m.E});
@@ -389,7 +389,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_dn  = decl_b(b, nm.f("dn"), RAD_BF16, {T * m.K, m.H});
     m.b_mo  = decl_b(b, nm.f("mo"), RAD_BF16, {T, m.H});
     m.b_zc  = decl_b(b, nm.f("zc"), RAD_BF16, {T, m.H});
-    m.b_yo  = decl_b(b, nm.f("yo"), RAD_BF16, {1, T, m.H});
+    m.b_yo  = decl_b(b, nm.f("yo"), RAD_BF16, {T, m.H});
     m.b_yn  = decl_b(b, nm.f("yn"), RAD_BF16, {T, m.H});
     m.b_hout = decl_b(b, nm.f("hout"), RAD_BF16, {g.max_logit_rows, m.H});
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
@@ -881,29 +881,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     return RAD_OK;
 }
 
-/* A mix's output is [1, max_tok, H] (the kernel's y is rank 3): one plane, its rows are the step's. */
-static RadOperand plane(rad_buf h) { return RAD_B_N(h, 0, 1); }
 
 /* A controller on one input: the fourteen ops of Layer::ctl, in order. */
 
 static void run_control(RadCtx* c, const Model& m, const Layer& L, int j, rad_buf x, rad_buf msg,
                         rad_buf y, int64_t T) {
-    /* the mixes' planes are max_tok rows, so the controller runs over all of them */
-    const int64_t MT = m.g.max_tok;
-    (void)T;
+    const int64_t MT = T;   /* the step's rows: the mixes' outputs are [max_tok, H], trimmed */
     const rad_op* o = L.ctl[j];
     /* the two norm halves: rms x in columns [0, H), rms msg in [H, 2H) */
-    RAD_ISSUE_N(c, o[0], MT, plane(x), RAD_NONE, bcol(m.b_gxm, 0, m.H, MT));
-    RAD_ISSUE_N(c, o[1], MT, plane(msg), RAD_NONE, bcol(m.b_gxm, m.H, m.H, MT));
+    RAD_ISSUE_N(c, o[0], MT, brows(x, MT), RAD_NONE, bcol(m.b_gxm, 0, m.H, MT));
+    RAD_ISSUE_N(c, o[1], MT, brows(msg, MT), RAD_NONE, bcol(m.b_gxm, m.H, m.H, MT));
     RAD_ISSUE_N(c, o[2], MT, brows(m.b_gxm, MT), RAD_W(L.w_dx[j]), brows(m.b_g1, MT));
     RAD_ISSUE_N(c, o[3], MT, brows(m.b_g1, MT), RAD_W(L.w_cgain[j]), brows(m.b_gp, MT));
     RAD_ISSUE_N(c, o[4], MT, brows(m.b_gp, MT), brows(m.b_gt, MT));
     RAD_ISSUE_N(c, o[5], MT, brows(m.b_g1, MT), RAD_W(L.w_cforget[j]), brows(m.b_fp, MT));
     RAD_ISSUE_N(c, o[6], MT, brows(m.b_fp, MT), brows(m.b_ft, MT));
     RAD_ISSUE_N(c, o[7], MT, brows(m.b_ft, MT), brows(m.b_minus1, MT), brows(m.b_nft, MT));
-    RAD_ISSUE_N(c, o[8], MT, brows(m.b_nft, MT), plane(x), brows(m.b_t1, MT));
-    RAD_ISSUE_N(c, o[9], MT, brows(m.b_t1, MT), plane(x), brows(m.b_t2, MT));
-    RAD_ISSUE_N(c, o[10], MT, brows(m.b_gt, MT), plane(msg), brows(m.b_t3, MT));
+    RAD_ISSUE_N(c, o[8], MT, brows(m.b_nft, MT), brows(x, MT), brows(m.b_t1, MT));
+    RAD_ISSUE_N(c, o[9], MT, brows(m.b_t1, MT), brows(x, MT), brows(m.b_t2, MT));
+    RAD_ISSUE_N(c, o[10], MT, brows(m.b_gt, MT), brows(msg, MT), brows(m.b_t3, MT));
     RAD_ISSUE_N(c, o[11], MT, brows(m.b_t2, MT), brows(m.b_t3, MT), brows(y, MT));
 }
 
@@ -950,20 +946,20 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
         hin[1] = hin[2] = m.b_h[0];
     } else {
         for (int q = 0; q < L.n_mix; ++q)
-            RAD_ISSUE_N(c, L.op_mix[q], MT, RAD_B_N(m.b_blk, 0, L.n_state_attn), brows(m.b_s, MT), RAD_NONE,
-                        RAD_W(L.w_mix[q]), RAD_NONE, plane(m.b_y[q]));
+            RAD_ISSUE_N(c, L.op_mix[q], T, RAD_B_N(m.b_blk, 0, L.n_state_attn), brows(m.b_s, T), RAD_NONE,
+                        RAD_W(L.w_mix[q]), RAD_NONE, brows(m.b_y[q], T));
         if (!control) {
             if (L.full) {
                 for (int j = 0; j < 3; ++j)
-                    RAD_ISSUE_N(c, L.op_norm[j], MT, plane(m.b_y[j]), RAD_W(L.w_norm[j]), brows(m.b_h[j], MT));
+                    RAD_ISSUE_N(c, L.op_norm[j], T, brows(m.b_y[j], T), RAD_W(L.w_norm[j]), brows(m.b_h[j], T));
             } else {
-                RAD_ISSUE_N(c, L.op_norm[0], MT, plane(m.b_y[0]), RAD_W(L.w_norm[0]), brows(m.b_h[0], MT));
+                RAD_ISSUE_N(c, L.op_norm[0], T, brows(m.b_y[0], T), RAD_W(L.w_norm[0]), brows(m.b_h[0], T));
                 hin[1] = hin[2] = m.b_h[0];
             }
         } else {
             for (int j = 0; j < 4; ++j)
-                RAD_ISSUE_N(c, L.op_msg[j], MT, RAD_B_N(m.b_bank0, 0, 1), brows(m.b_bank1, MT), RAD_NONE,
-                            RAD_W(L.w_msg[j]), RAD_NONE, plane(m.b_msg[j]));
+                RAD_ISSUE_N(c, L.op_msg[j], T, RAD_B_N(m.b_bank0, 0, 1), brows(m.b_bank1, T), RAD_NONE,
+                            RAD_W(L.w_msg[j]), RAD_NONE, brows(m.b_msg[j], T));
             for (int j = 0; j < 3; ++j) {
                 const rad_buf x = m.b_y[L.full ? j : 0];
                 run_control(c, m, L, j, x, m.b_msg[j], m.b_cy[j], T);
@@ -1017,13 +1013,13 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
     }
 
     /* the feed-forward: its mix, the controller, the norm, the router and the experts */
-    RAD_ISSUE_N(c, L.op_mlp_mix, MT, RAD_B_N(m.b_blk, 0, L.n_state_mlp), brows(m.b_s, MT), RAD_NONE, RAD_W(L.w_mlp_q),
-                RAD_NONE, plane(m.b_mx));
+    RAD_ISSUE_N(c, L.op_mlp_mix, T, RAD_B_N(m.b_blk, 0, L.n_state_mlp), brows(m.b_s, T), RAD_NONE, RAD_W(L.w_mlp_q),
+                RAD_NONE, brows(m.b_mx, T));
     if (control) {
         run_control(c, m, L, 3, m.b_mx, m.b_msg[3], m.b_cym, T);
         RAD_ISSUE_N(c, L.op_mlp_norm_ctl, T, brows(m.b_cym, T), RAD_W(L.w_mlp_norm), brows(m.b_fm, T));
     } else {
-        RAD_ISSUE_N(c, L.op_mlp_norm, MT, plane(m.b_mx), RAD_W(L.w_mlp_norm), brows(m.b_fm, MT));
+        RAD_ISSUE_N(c, L.op_mlp_norm, T, brows(m.b_mx, T), RAD_W(L.w_mlp_norm), brows(m.b_fm, T));
     }
     if (L.ex_form != kExpBf16)
         RAD_ISSUE_N(c, L.op_q8, T, brows(m.b_fm, T), brows(m.b_q8, T), brows(m.b_s8, T));
@@ -1090,9 +1086,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     /* the output: a mix over the four blocks and the stream, the final norm, and the rows read */
-    RAD_ISSUE_N(c, m.op_out_mix, MT, RAD_B_N(m.b_blk, 0, 4), brows(m.b_s, MT), RAD_NONE, RAD_W(m.w_out_q), RAD_NONE,
-                plane(m.b_yo));
-    RAD_ISSUE_N(c, m.op_out_norm, MT, plane(m.b_yo), RAD_W(m.w_out_norm), brows(m.b_yn, MT));
+    RAD_ISSUE_N(c, m.op_out_mix, T, RAD_B_N(m.b_blk, 0, 4), brows(m.b_s, T), RAD_NONE, RAD_W(m.w_out_q), RAD_NONE,
+                brows(m.b_yo, T));
+    RAD_ISSUE_N(c, m.op_out_norm, T, brows(m.b_yo, T), RAD_W(m.w_out_norm), brows(m.b_yn, T));
     if (batch->n_out > 0) {
         const int64_t N = batch->n_out;
         RAD_ISSUE_N(c, m.op_rows, N, brows(m.b_yn, T), praw(batch->out_ids, RAD_I32, N), brows(m.b_hout, N));

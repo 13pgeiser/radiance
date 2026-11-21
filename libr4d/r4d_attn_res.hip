@@ -178,8 +178,12 @@ int r4d_rad_attn_res_mix(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     if (w && (w->rank != 2 || w->shape[1] != n || w->stride[1] != 1 || w->shape[0] < nQ))
         return RAD_E_SHAPE;
-    if (y->rank != 3 || y->shape[0] != nQ || y->shape[1] < M || y->shape[2] != n ||
-        y->stride[2] != 1)
+    /* y is [nQ, rows, n]; with one query it may be a plain [rows, n], which a caller can trim to
+     * the step's rows (a rank-3 view trims only its leading axis). */
+    const bool y2 = y->rank == 2 && nQ == 1;
+    if (y2 ? (y->shape[0] < M || y->shape[1] != n || y->stride[1] != 1)
+           : (y->rank != 3 || y->shape[0] != nQ || y->shape[1] < M || y->shape[2] != n ||
+              y->stride[2] != 1))
         return RAD_E_SHAPE;
     if (nS > 0 && (st->rank != 3 || st->shape[2] != n || st->stride[2] != 1 || st->shape[1] < M ||
                    st->shape[0] < nS))
@@ -195,7 +199,7 @@ int r4d_rad_attn_res_mix(const RadArgs* a, RadStream stream) {
     A.q = (const float*)q->data; A.q_rs = q->stride[0];
     A.w = w ? (const float*)w->data : nullptr;
     A.w_rs = w ? w->stride[0] : 0;
-    A.y = (uint16_t*)y->data; A.y_ps = y->stride[0]; A.y_rs = y->stride[1];
+    A.y = (uint16_t*)y->data; A.y_ps = y2 ? 0 : y->stride[0]; A.y_rs = y2 ? y->stride[0] : y->stride[1];
     A.M = (int)M; A.n = (int)n; A.nS = (int)nS; A.nQ = (int)nQ;
     A.eps = eps;
     R4D_KLAUNCH(R4D_KNAME(attn_res_kernel), dim3((unsigned)M), dim3(kThr), (hipStream_t)stream, A);

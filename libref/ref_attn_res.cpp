@@ -8,6 +8,7 @@
  * The planes of `states` may sit further apart than M rows: a caller keeps a [max_blocks, max_tok, n]
  * buffer and passes its first n_state planes, so the plane stride is the tensor's own.
  */
+#include <cstdint>
 #include "ref_common.h"
 #include "ref_ops.h"
 
@@ -23,14 +24,19 @@ int ref_attn_res_mix(const RadArgs* a, RadStream) {
     const RadTensor* add = t_in(a, 2);
     const RadTensor* wt = t_in(a, 4);
     if (!cur->data || !qry->data || !y->data) return RAD_E_INVAL;
-    const int64_t M = p_int(a, "M", 0), n = p_int(a, "n", 0);
+    const int64_t m_cap = p_int(a, "M", 0), n = p_int(a, "n", 0);
+    /* The rows are cur's, `M` only a ceiling: a launch sees it at its band's upper bound. */
+    const int64_t M = n > 0 ? std::min<int64_t>(rows_of(cur, n), m_cap > 0 ? m_cap : INT64_MAX) : 0;
     const int64_t nS = p_int(a, "n_state", 0), nQ = p_int(a, "n_query", 0);
     const float eps = p_f32(a, "eps", 1e-6f);
     if (M <= 0 || n <= 0 || nS < 0 || nQ <= 0) return RAD_E_SHAPE;
     if (nS > 0 && (!st->data || st->rank != 3 || st->shape[2] != n || st->shape[1] < M ||
                    st->shape[0] < nS))
         return RAD_E_SHAPE;
-    if (y->rank != 3 || y->shape[0] != nQ || y->shape[1] < M || y->shape[2] != n)
+    /* y is [nQ, rows, n], or a plain [rows, n] with one query. */
+    const bool y2 = y->rank == 2 && nQ == 1;
+    if (y2 ? (y->shape[0] < M || y->shape[1] != n)
+           : (y->rank != 3 || y->shape[0] != nQ || y->shape[1] < M || y->shape[2] != n))
         return RAD_E_SHAPE;
     if (numel(cur) < M * n || numel(qry) < nQ * n) return RAD_E_SHAPE;
     if (add && numel(add) < M * n) return RAD_E_SHAPE;
@@ -94,7 +100,7 @@ int ref_attn_res_mix(const RadArgs* a, RadStream) {
                 for (int64_t c = 0; c < n; ++c)
                     m[(size_t)c] = m[(size_t)c] * r * ldt(wt, q * wt->stride[0] + c * ws);
             }
-            const int64_t yb = q * y->stride[0] + t * y->stride[1];
+            const int64_t yb = y2 ? t * y->stride[0] : q * y->stride[0] + t * y->stride[1];
             for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, m[(size_t)c]);
         }
     }

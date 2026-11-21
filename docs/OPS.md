@@ -3785,7 +3785,8 @@ The values of row `t` are `V = [states[0][t], .., states[n_state-1][t], cur[t] +
 rms-normalised without a gain: `v_hat = v * rsqrt(mean(v^2) + eps)`. For each query `q` (`query` is
 `[n_query, n]`), with `p = softmax_i((v_hat_i . query[q]) / sqrt(n))` over the depth,
 `m = sum_i p_i v_hat_i`, and `y[q][t] = m` when `w` is absent, or `rms(m) * w[q]` when it is present
-(`w` is `[n_query, n]` as well, the caller's post-norm gain). `y` is `[n_query, M, n]`. Everything is
+(`w` is `[n_query, n]` as well, the caller's post-norm gain). `y` is `[n_query, M, n]`, or `[M, n]`
+when `n_query` is 1, which a caller trims to the step's rows. Rows are `cur`'s, `M` a ceiling. Everything is
 f32 and `y` is rounded once to its dtype. The scores and the mixed values both read the normalised
 form, as the Inkling 2 reference does; the unnormalised states are never mixed.
 
