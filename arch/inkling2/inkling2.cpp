@@ -371,9 +371,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_mx  = decl_b(b, nm.f("mx"), RAD_BF16, {1, T, m.H});
     m.b_cym = decl_b(b, nm.f("cym"), RAD_BF16, {T, m.H});
     m.b_fm  = decl_b(b, nm.f("fm"), RAD_BF16, {T, m.H});
-    m.b_rl  = decl_b(b, nm.f("rl"), RAD_BF16, {T, m.E});
+    m.b_rl  = decl_b(b, nm.f("rl"), RAD_F32, {T, m.E});
     m.b_ids = decl_b(b, nm.f("ids"), RAD_I32, {T, m.K});
-    m.b_wts = decl_b(b, nm.f("wts"), RAD_BF16, {T, m.K});
+    m.b_wts = decl_b(b, nm.f("wts"), RAD_F32, {T, m.K});
     m.b_sorted = decl_b(b, nm.f("sorted"), RAD_I32, {T * m.K});
     m.b_eoff = decl_b(b, nm.f("eoff"), RAD_I32, {m.E + 1});
     m.b_ecnt = decl_b(b, nm.f("ecnt"), RAD_I32, {m.E});
@@ -472,7 +472,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         L.w_mlp_q = decl_w(b, nm.f("blk.%d.mlpq", l), RAD_F32, {1, m.H}, RAD_ACCESS_PER_TOKEN,
                            RAD_SHARD_NONE, grp_layer(l));
         RAD_ARCH_TRY(one(&L.w_mlp_norm, "blk.%d.mlp_norm", pre + "mlp_norm.weight", RAD_BF16, {m.H}));
-        RAD_ARCH_TRY(one(&L.w_router, "blk.%d.router", pre + "mlp.gate.weight", RAD_BF16, {m.E, m.H}));
+        RAD_ARCH_TRY(one(&L.w_router, "blk.%d.router", pre + "mlp.gate.weight", RAD_F32, {m.E, m.H}));
         RAD_ARCH_TRY(one(&L.w_bias, "blk.%d.router_bias", pre + "mlp.gate.bias", RAD_F32, {m.E}));
         /* the experts: the maps first, then the handles consecutively, as a table needs them */
         {
@@ -732,11 +732,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             L.op_mlp_mix = mix(L.n_state_mlp, m.b_s, L.w_mlp_q, m.b_mx, m.b_blk);
             L.op_mlp_norm = rms(T, m.H, L.w_mlp_norm, m.b_mx, m.b_fm);
             L.op_mlp_norm_ctl = rms(T, m.H, L.w_mlp_norm, m.b_cym, m.b_fm);
-            L.op_router = gemm(m.E, m.H, L.w_router, m.b_fm, m.b_rl);
+            /* The routing is f32, as GlmRouter's: the card's router_sigmoid_topk reads f32 logits
+             * only. A bf16 router resolves a host kernel alone, and the planner then keeps the
+             * layer's whole weight group in the container's mapping, so the layer's ops run on the
+             * host against buffers that live on the card. The weight is widened at load. */
+            L.op_router = rw(b, RAD_OP(b, "gemm_nt_f32", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", m.E),
+                                                                RAD_INT("K", m.H), RAD_STR("dtype", "bf16")),
+                                       RAD_WEIGHTS(L.w_router)), {m.b_fm}, {m.b_rl});
             L.op_topk = rw(b, RAD_OP(b, "router_sigmoid_topk", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_expert", m.E),
                                                                      RAD_INT("top_k", m.K), RAD_INT("norm", 1),
                                                                      RAD_F64("route_scale", m.route_scale),
-                                                                     RAD_STR("dtype", "bf16")),
+                                                                     RAD_STR("dtype", "f32")),
                                         RAD_WEIGHTS(L.w_bias)), {m.b_rl}, {m.b_ids, m.b_wts});
             L.op_scatter = rw(b, RAD_OP(b, "moe_scatter", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_expert", m.E),
                                                                 RAD_INT("top_k", m.K)), RAD_NOWEIGHTS),
