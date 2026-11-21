@@ -1851,6 +1851,158 @@ void test_qwen35moe_step() {
     }
 }
 
+/* The routed build at tensor parallelism 2: each rank owns one contiguous run of
+ * whole experts (class 0 and 1 of the rank's run in the parity tables), the router gemm still
+ * reads the model's expert count, the shared compute slices its columns over the replicated
+ * weights (the shexp buffers halve), and each layer's tape ends gather -> all_reduce -> the
+ * residual add: one collective a layer sums the routed and shared partials. */
+void test_qwen35moe_tp2() {
+    printf("[TEST] Checking the routed build at tensor parallelism 2...\n");
+    const int64_t NL = 4;
+    /* The single-rank declare of the same container gives the planes' shapes as the checkpoint
+     * wrote them: at tp2 each rank's whole-expert records must equal them (the card acceptance
+     * caught the records declared at half their rows when the geometry's per-rank n_ff slipped
+     * into the expert's width); the shared expert's planes instead legitimately slice -- the
+     * checks below pin their spans complementary, its width its own meta key. */
+    RadModelMeta m1 = make_qwen35moe_meta();
+    reg_moe_exl3i(m1);
+    RadBuildCtx ctx1 = make_ctx(0, 1, 4096, 262144);
+    RadBuilder b1{};
+    assert(qwen35moe_exl3::declare(&b1, &m1, &ctx1) == RAD_OK);
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+    auto refw = [&](const std::string& n) -> const RecWeight* {
+        for (const auto& w : b1.weights) if (w.name == n) return &w;
+        return nullptr;
+    };
+    auto same_shape = [](const RecWeight* a, const RecWeight* b) {
+        if (!a || !b || a->d.rank != b->d.rank || a->d.dtype != b->d.dtype ||
+            a->d.shard != b->d.shard || a->d.n_row_parts != b->d.n_row_parts)
+            return false;
+        for (int i = 0; i < (int)a->d.rank && i < RAD_MAX_RANK; ++i)
+            if (a->d.shape[i] != b->d.shape[i]) return false;
+        for (int i = 0; i < a->d.n_row_parts && i < RAD_MAX_ROW_PARTS; ++i)
+            if (a->d.row_parts[i] != b->d.row_parts[i]) return false;
+        return true;
+    };
+    for (int rnk = 0; rnk < 2; ++rnk) {
+        RadModelMeta m = make_qwen35moe_meta();
+        reg_moe_exl3i(m);
+        RadBuildCtx ctx = make_ctx(rnk, 2, 4096, 262144);
+        RadBuilder b{};
+        assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        const RecOp *gu = nullptr, *dn = nullptr;
+        int n_ar_decl = 0, n_route_gemm = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "moe_exl3_gate_up" && !gu) gu = &op;   /* layer 0's */
+            if (op.op == "moe_exl3_down"    && !dn) dn = &op;
+            if (op.op == "all_reduce") ++n_ar_decl;
+            if (op.op == "gemm_nt") {
+                std::string nn;
+                for (const auto& q : op.p)
+                    if (q.key == "N") nn = std::to_string(q.ival);
+                if (nn == std::to_string(m.n_expert)) ++n_route_gemm;   /* the router, model-wide */
+            }
+        }
+        assert(gu && dn);
+        /* the rank's parity tables name its own experts, in its run's order */
+        assert((int)gu->w.size() == 5 * 2);
+        const auto gu_name = [&](int i) { return b.weights[gu->w[(size_t)i] - 1].name; };
+        assert(gu_name(0) == "blk.0.ffn_gate_up_exps." + std::to_string(2 * rnk) +
+                             ".weight.record");
+        assert(gu_name(5) == "blk.0.ffn_gate_up_exps." + std::to_string(2 * rnk + 1) +
+                             ".weight.record");
+        assert((int)dn->w.size() == 3 * 2);
+        const auto dn_name = [&](int i) { return b.weights[dn->w[(size_t)i] - 1].name; };
+        assert(dn_name(0) == "blk.0.ffn_down_exps." + std::to_string(2 * rnk) +
+                             ".weight.record");
+        assert(dn_name(3) == "blk.0.ffn_down_exps." + std::to_string(2 * rnk + 1) +
+                             ".weight.record");
+        /* whole experts: the rank's records carry the single-rank shapes, the container's */
+        auto recw2 = [&](const std::string& n) -> const RecWeight* {
+            for (const auto& w : b.weights) if (w.name == n) return &w;
+            return nullptr;
+        };
+        for (int e2 = 0; e2 < 2; ++e2) {
+            char gu_nm[96], dn_nm[96];
+            std::snprintf(gu_nm, sizeof gu_nm, "blk.0.ffn_gate_up_exps.%d.weight.record",
+                          2 * rnk + e2);
+            std::snprintf(dn_nm, sizeof dn_nm, "blk.0.ffn_down_exps.%d.weight.record",
+                          2 * rnk + e2);
+            assert(same_shape(refw(gu_nm), recw2(gu_nm)) && !recw2(gu_nm)->span_set);
+            assert(same_shape(refw(dn_nm), recw2(dn_nm)) && !recw2(dn_nm)->span_set);
+        }
+        /* The shared arm under the same rule, never the geometry's per-rank n_ff (its width is
+         * the meta's shared_expert_intermediate_size): the weights map whole on every rank, the
+         * rank's planes declare the slice it computes -- gate_up half the rows, its span the
+         * rank's half of a [gate|up] part, down half the columns over the same span, the gate
+         * whole -- and it is the spans, not the extents alone, that must be complementary. */
+        const RecWeight* sgu1 = refw("blk.0.ffn_gate_up_shexp.weight");
+        const RecWeight* sdn1 = refw("blk.0.ffn_down_shexp.weight");
+        const RecWeight* sgt1 = refw("blk.0.ffn_gate_shexp.weight");
+        const RecWeight* sgu2 = recw2("blk.0.ffn_gate_up_shexp.weight");
+        const RecWeight* sdn2 = recw2("blk.0.ffn_down_shexp.weight");
+        const RecWeight* sgt2 = recw2("blk.0.ffn_gate_shexp.weight");
+        assert(sgu1 && sdn1 && sgt1 && sgu2 && sdn2 && sgt2);
+        const int64_t sh_half = sdn1->d.shape[1] / 2;   /* the model's shared width halved */
+        assert(sgu2->d.shard == RAD_SHARD_ROW && sgu2->span_set &&
+               sgu2->d.shape[0] == sgu1->d.shape[0] / 2 &&
+               sgu2->d.shape[1] == sgu1->d.shape[1] &&
+               sgu2->span_lo == rnk * sh_half && sgu2->span_hi == (rnk + 1) * sh_half);
+        assert(sdn2->d.shard == RAD_SHARD_COL && sdn2->span_set &&
+               sdn2->d.shape[0] == sdn1->d.shape[0] &&
+               sdn2->d.shape[1] == sdn1->d.shape[1] / 2 &&
+               sdn2->span_lo == rnk * sh_half && sdn2->span_hi == (rnk + 1) * sh_half);
+        assert(!sgt2->span_set && sgt2->d.shape[0] == sgt1->d.shape[0] &&
+               sgt2->d.shape[1] == sgt1->d.shape[1]);
+        /* the router gemm reads the model's expert count; the collective is declared a layer */
+        assert(n_route_gemm == NL);
+        assert(n_ar_decl >= NL);
+        /* the shared compute halves its columns over the replicated weights */
+        const RadBufDecl* bl = nullptr;
+        for (const auto& x : b.bufs)
+            if (x.name == std::string("shexp_gate_up")) bl = &x.d;
+        assert(bl && bl->shape[1] == 512);   /* 2 * (512 / 2): the rank's columns */
+        bl = nullptr;
+        for (const auto& x : b.bufs)
+            if (x.name == std::string("shexp_ffn")) bl = &x.d;
+        assert(bl && bl->shape[1] == 256);   /* 512 / 2 */
+
+        /* a decode step: the fold's gather, the collective, the residual add, in that order */
+        RadCtx c{};
+        c.rank = rnk;
+        std::vector<int32_t> toks(16, 0);
+        int32_t out1[1] = {0};
+        static std::vector<int32_t> cu2 = {0, 16, 16};
+        RadBatch batch{};
+        batch.n_tok = 16; batch.n_seq = 1; batch.n_out = 1;
+        batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu2.data();
+        batch.phase = RAD_PHASE_DECODE;
+        qwen35moe_exl3::step(&c, &batch);
+        std::vector<std::string> names;
+        for (const auto& i : c.issues) {
+            const RecOp* o = b.op_of(i.op);
+            names.push_back(o ? o->op : std::string("?"));
+        }
+        int n_issue_gu = 0, n_fixed_order = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == "moe_exl3_gate_up") ++n_issue_gu;
+            if (names[i] != "moe_gather") continue;
+            size_t j = i + 1, k = j;
+            for (; j < names.size() && names[j] != "all_reduce"; ++j)
+                assert(names[j] != "add");   /* the collective before the residual add */
+            for (; k < names.size() && names[k] != "add"; ++k) {}
+            if (j < names.size() && k < names.size()) ++n_fixed_order;
+        }
+        assert(n_issue_gu == NL);
+        assert(n_fixed_order == NL);   /* one gather -> all_reduce -> add chain a layer */
+        printf("  -> OK (rank %d: the run's experts in the tables at the single-rank shapes, "
+               "the router model-wide, the shared arm sliced over complementary spans, "
+               "%d collectives)\n", rnk, n_fixed_order);
+    }
+}
+
 /* the routed refusals, one a class: the status and the field it names */
 void test_qwen35moe_refusals() {
     printf("[TEST] Checking the routed refusals, one a class (status and the field's name)...\n");
@@ -1882,8 +2034,19 @@ void test_qwen35moe_refusals() {
         refuse(m, make_ctx(0, 1, 128), noop, RAD_E_UNSUPPORTED, "num_experts");
     }
     {
-        refuse(make_qwen35moe_meta(), make_ctx(0, 2, 128), noop, RAD_E_UNSUPPORTED,
-               "tensor parallelism");
+        /* world covers whole experts: an uneven split refuses */
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_expert = 6; m.n_expert_used = 2;
+        refuse(m, make_ctx(0, 4, 128), noop, RAD_E_UNSUPPORTED, "do not divide over 4");
+    }
+    {
+        /* the shared compute slices by columns over the replicated weights; a width that
+         * cannot halve into 128-blocks refuses */
+        static const char* vk[] = { "shared_expert_intermediate_size" };
+        static const char* vv[] = { "384" };
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_kv = 1; m.kv_key = vk; m.kv_val = vv;
+        refuse(m, make_ctx(0, 2, 128), noop, RAD_E_INVAL, "128-blocks over 2");
     }
     {
         static const char* vk[] = { "shared_expert_intermediate_size" };
@@ -1995,6 +2158,7 @@ int main() {
     test_media_and_dflash2();
     test_qwen35moe_declare();
     test_qwen35moe_step();
+    test_qwen35moe_tp2();
     test_qwen35moe_refusals();
     printf("ALL TESTS PASSED.\n");
     return 0;
